@@ -2047,11 +2047,13 @@ pub(crate) unsafe fn register_rw_region(
 
 /// Unregister the region `[va, va + len)` this process registered with
 /// memmgr (`UNREGISTER_REGION`), memmgr unmapping and reclaiming every frame
-/// it backed there. Returns `true` once memmgr has answered, when the range
-/// is no longer registered: a refusal of an exact range means no region
-/// matches it, which is also the outcome of a repeat after an interrupted
-/// call that memmgr carried out. Returns `false` when no answer came, and the
-/// range may still be registered.
+/// it backed there. memmgr takes the region from its top a bounded span a
+/// call and replies the length left, so the call is made again until that is
+/// 0 (services/memmgr/docs/ipc-interface.md § Label 9). Returns `true` once
+/// memmgr has answered so, when the range is no longer registered: a refusal
+/// means no region matches the range, which is also the outcome of a repeat
+/// after an interrupted call that memmgr carried out to the end. Returns
+/// `false` when no answer came, and the range may still be registered.
 ///
 /// # Safety
 /// `ipc_buf` is the calling thread's registered IPC buffer page.
@@ -2060,12 +2062,17 @@ unsafe fn unregister_rw_region(memmgr_ep: u64, ipc_buf: *mut u64, va: u64, len: 
         .word(0, va)
         .word(1, len)
         .build();
-    // SAFETY: the caller passes the registered IPC buffer page.
-    matches!(
-        unsafe { memmgr_call_until_answered(memmgr_ep, &msg, ipc_buf) },
-        Ok(reply) if reply.label == ipc::memmgr_errors::SUCCESS
-            || reply.label == ipc::memmgr_errors::INVALID_ARGUMENT
-    )
+    loop {
+        // SAFETY: the caller passes the registered IPC buffer page.
+        match unsafe { memmgr_call_until_answered(memmgr_ep, &msg, ipc_buf) } {
+            Ok(reply) if reply.label == ipc::memmgr_errors::SUCCESS && reply.word(0) != 0 => {}
+            Ok(reply) => {
+                return reply.label == ipc::memmgr_errors::SUCCESS
+                    || reply.label == ipc::memmgr_errors::INVALID_ARGUMENT;
+            }
+            Err(_) => return false,
+        }
+    }
 }
 
 /// Default usable pages of a demand-paged stack (2 MiB), for a spawned thread

@@ -969,8 +969,9 @@ pub unsafe fn mem_unmap(aspace_cap: u64, virt: u64, page_count: u64) -> Result<(
 /// invalidation each time the cleared frames overflow the kernel's frame-map
 /// release batch.
 ///
-/// Intended for region teardown (memmgr `UNREGISTER_REGION`): pass the whole
-/// region span in one call so a wholly-covered intermediate table is reclaimed.
+/// Intended for region teardown (memmgr `UNREGISTER_REGION`): a table the
+/// span covers only in part is reclaimed by the call that clears its last
+/// entry, so a region unmapped in spans gives back every table it emptied.
 ///
 /// # Safety
 /// The contract of [`mem_unmap`].
@@ -1104,8 +1105,8 @@ pub fn memory_split(memory_cap: u64, split_offset: u64) -> Result<u64, i64>
 /// `MemoryObject` is dec-ref'd without buddy-freeing the underlying
 /// physical region (parent now covers it).
 ///
-/// Used by memmgr to coalesce free-pool runs after `RELEASE_MEMORY_CAPS` and
-/// `PROCESS_DIED` reclamation.
+/// Used by memmgr to merge a run joining its free pool with each adjacent
+/// pooled run.
 ///
 /// # Errors
 /// Returns a negative `i64` error code: `InvalidArgument` (same slot or

@@ -5,8 +5,9 @@
 
 //! The bytes of svcmgr's emergency print, and the serial-driver calls that
 //! write them. When no log sink will take svcmgr's lines (the log sink is down
-//! for good with no init-logd serving, a restarted one has not opened its
-//! gate within its bound, an instance is killed as hung with no init-logd
+//! for good with no init-logd serving, an instance svcmgr reports has not
+//! opened its gate within its bound, an instance with no receiver certain
+//! before its gate dies before it opens it, an instance is killed as hung with no init-logd
 //! known to serve: `crate::sink_watch::kill_lines`, or the log sink ends down
 //! after a kill inside an instance's handover whose destroy procmgr does not
 //! make: `crate::sink_watch::not_destroyed_lines`),

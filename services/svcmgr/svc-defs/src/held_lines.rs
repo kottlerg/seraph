@@ -8,8 +8,8 @@
 //! words on every path. For the log sink, whose lines svcmgr holds until a
 //! next instance runs (`services/svcmgr/docs/restart-protocol.md`
 //! § Supervision hierarchy), [`HeldLines`] gives the lines to log once one
-//! runs, and the lines svcmgr writes when none will: logged while init-logd
-//! may still serve, else printed to the serial driver itself
+//! runs, and the lines svcmgr writes when none will: logged while svcmgr
+//! knows init-logd serves, else printed to the serial driver itself
 //! (`crate::emergency`).
 
 use core::fmt;
@@ -90,7 +90,7 @@ pub enum Line<'a>
     {
         service: &'a str, lost: bool
     },
-    /// A restarted log sink did not open its gate within its bound
+    /// A log-sink instance svcmgr reports did not open its gate within its bound
     /// ([`NotOpenLine`]).
     NotOpen(NotOpenLine<'a>),
     /// svcmgr killed a hung log-sink instance ([`HungLine`]).

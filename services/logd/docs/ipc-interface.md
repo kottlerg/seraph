@@ -915,8 +915,8 @@ both are decisions, not defects:
   persistent-store sink keeps them across the warm reset that follows, when the platform keeps
   RAM: the next boot shows them ([sinks.md](sinks.md) § Persistent store).
 - **logd's own death.** The entries logd holds unwritten die with it. When no next instance
-  follows, svcmgr's own lines about the death are not lost: svcmgr logs them while init-logd may
-  still serve the log endpoint, and otherwise prints them on the serial driver itself (svcmgr
+  follows, svcmgr's own lines about the death are not lost: svcmgr logs them while it knows
+  init-logd serves the log endpoint, and otherwise prints them on the serial driver itself (svcmgr
   restart protocol,
   [§ Log sink start and emergency print](../../svcmgr/docs/restart-protocol.md#log-sink-start-and-emergency-print)),
   while the entries the dead instance held stay lost. A restarted logd starts with a history of its

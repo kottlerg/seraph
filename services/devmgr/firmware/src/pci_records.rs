@@ -6,8 +6,8 @@
 //! The PCI device records: every PCI function devmgr knows, the boot scan's
 //! in record order (segment, bus, device, function), then each function
 //! appended later in its order of arrival, with each record's place in the
-//! bind passes ([`RecordState`]) and the pin and device number its `INTx`
-//! reaches its root bus with ([`host_intx`])
+//! bind passes ([`RecordState`]), and where a record's `INTx` is routed
+//! through the records' bridges ([`intx_route`])
 //! ([docs/driver-binding.md](../../../../docs/driver-binding.md) § Device
 //! Records).
 //!
@@ -61,8 +61,7 @@ pub struct PciRecords
 impl PciRecords
 {
     /// The records of the boot scan's `devices`, sorted into record order,
-    /// none bound, each given its `INTx` route to its root bus
-    /// ([`host_intx`]); `None` when the states cannot be allocated.
+    /// none bound; `None` when the states cannot be allocated.
     #[must_use]
     pub fn new(mut devices: Vec<PciDevice>) -> Option<Self>
     {
@@ -70,16 +69,6 @@ impl PciRecords
         let mut states = Vec::new();
         states.try_reserve_exact(devices.len()).ok()?;
         states.resize(devices.len(), RecordState::Unbound);
-        // In place, with no temporary to allocate: `host_intx` reads no
-        // record's route, only its address, pin and bridge buses.
-        for index in 0..devices.len()
-        {
-            let route = devices.get(index).and_then(|d| host_intx(&devices, d));
-            if let Some(device) = devices.get_mut(index)
-            {
-                device.host_intx = route;
-            }
-        }
         Some(Self { devices, states })
     }
 
@@ -151,8 +140,7 @@ impl PciRecords
     }
 
     /// Append `device`, a function that arrived after the boot scan, as an
-    /// unbound record after every other, given its `INTx` route through the
-    /// records' bridges, and return its index.
+    /// unbound record after every other, and return its index.
     ///
     /// # Errors
     /// [`AppendError::Present`] when a record that is not removed holds its
@@ -168,11 +156,7 @@ impl PciRecords
 
     /// [`Self::append`], with `reserve` making room for one more record in
     /// each list before anything is changed.
-    fn append_reserving<R>(
-        &mut self,
-        mut device: PciDevice,
-        reserve: R,
-    ) -> Result<usize, AppendError>
+    fn append_reserving<R>(&mut self, device: PciDevice, reserve: R) -> Result<usize, AppendError>
     where
         R: FnOnce(&mut Vec<PciDevice>, &mut Vec<RecordState>) -> Result<(), TryReserveError>,
     {
@@ -186,7 +170,6 @@ impl PciRecords
             return Err(AppendError::Present);
         }
         reserve(&mut self.devices, &mut self.states).map_err(|_| AppendError::NoMemory)?;
-        device.host_intx = host_intx(&self.devices, &device);
         let index = self.devices.len();
         self.devices.push(device);
         self.states.push(RecordState::Unbound);
@@ -198,14 +181,6 @@ impl PciRecords
 fn address(device: &PciDevice) -> (u16, u8, u8, u8)
 {
     (device.segment, device.bus, device.dev, device.func)
-}
-
-/// The `INTx` pin and device number `function`'s interrupt pin reaches its
-/// root bus with ([`intx_route`] with no bridge routing it).
-#[must_use]
-pub fn host_intx(records: &[PciDevice], function: &PciDevice) -> Option<(u8, u8)>
-{
-    intx_route(records, function, |_| false).map(|route| (route.pin, route.dev))
 }
 
 /// Where a function's `INTx` is routed: on the secondary bus of a
@@ -314,10 +289,16 @@ pub(crate) mod tests
             irq_pin: pin,
             virtio_info: VirtioPciStartupInfo::default(),
             bridge_buses: bridge,
-            host_intx: None,
             msi: None,
             msix: None,
         }
+    }
+
+    /// The `INTx` pin and device number `device`'s interrupt reaches its root
+    /// bus with, through every bridge of `records`.
+    fn root_pin_and_dev(records: &PciRecords, device: &PciDevice) -> Option<(u8, u8)>
+    {
+        intx_route(records.devices(), device, |_| false).map(|route| (route.pin, route.dev))
     }
 
     fn addresses(records: &PciRecords) -> Vec<(u16, u8, u8, u8)>
@@ -413,10 +394,10 @@ pub(crate) mod tests
         let records = boot();
         for device in records.devices()
         {
-            assert_eq!(device.host_intx, Some((1, device.dev)));
+            assert_eq!(root_pin_and_dev(&records, device), Some((1, device.dev)));
         }
         let none = PciRecords::new(vec![function((0, 0, 4, 0), 0, None)]).expect("allocated");
-        assert_eq!(none.devices()[0].host_intx, None);
+        assert_eq!(root_pin_and_dev(&none, &none.devices()[0]), None);
     }
 
     #[test]
@@ -435,7 +416,7 @@ pub(crate) mod tests
                 .devices()
                 .iter()
                 .find(|d| address(d) == at)
-                .and_then(|d| d.host_intx)
+                .and_then(|d| root_pin_and_dev(&records, d))
         };
         // 01:00.1 INTB: device 0 leaves it INTB at the root port 00:03.
         assert_eq!(route((0, 1, 0, 1)), Some((2, 3)));
@@ -507,7 +488,10 @@ pub(crate) mod tests
             .append(function((0, 7, 0, 0), 4, None))
             .expect("appended");
         // INTD of device 0 is INTD at the port 00:02.
-        assert_eq!(records.devices()[index].host_intx, Some((4, 2)));
+        assert_eq!(
+            root_pin_and_dev(&records, &records.devices()[index]),
+            Some((4, 2))
+        );
     }
 
     #[test]
@@ -523,7 +507,7 @@ pub(crate) mod tests
         .expect("allocated");
         for device in records.devices()
         {
-            assert_eq!(device.host_intx, Some((1, device.dev)));
+            assert_eq!(root_pin_and_dev(&records, device), Some((1, device.dev)));
         }
     }
 

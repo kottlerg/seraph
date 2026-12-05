@@ -1136,7 +1136,6 @@ mod tests
             irq_pin: pin,
             virtio_info: VirtioPciStartupInfo::default(),
             bridge_buses: None,
-            host_intx: (pin != 0).then_some((pin, at.2)),
             msi: None,
             msix: None,
         }
@@ -1629,12 +1628,11 @@ mod tests
         // device 4: its interrupt reaches the root bus as INTA of device 4.
         let mut port = function((0, 0, 4, 0), 0);
         port.bridge_buses = Some((1, 1));
-        let mut leaf = function((0, 1, 0, 0), 1);
-        leaf.host_intx = Some((1, 4));
+        let leaf = function((0, 1, 0, 0), 1);
         let functions = [port, leaf];
         let swizzle = |f: &PciDevice| {
-            f.host_intx
-                .map(|(pin, dev)| 32 + (u32::from(pin) - 1 + u32::from(dev)) % 4)
+            intx_route(&functions, f, |_| false)
+                .map(|route| 32 + (u32::from(route.pin) - 1 + u32::from(route.dev)) % 4)
         };
         let riscv = PrtRule {
             after: None,

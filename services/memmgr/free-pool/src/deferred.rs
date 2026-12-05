@@ -10,8 +10,10 @@
 //! joins the free pool only when memmgr's quiescence check passes; a frame
 //! that fails it is parked here as a [`Node::Deferred`] in the slot its frame
 //! descriptor occupied, still charged to its budget node, and a later recheck
-//! releases the charge and moves it to the pool once the check passes. The
-//! check itself is a kernel query, injected as a closure. See
+//! releases the charge and moves it to the pool once the check passes. A
+//! donated run another process can still reach waits here too, charged to no
+//! budget node (`NODE_NULL`). The check itself is a kernel query, injected
+//! as a closure. See
 //! `services/memmgr/docs/memory-pool.md` § Reclamation.
 
 use crate::FreeRun;
@@ -43,7 +45,10 @@ fn deferred_of<S: SlotStore>(arena: &Arena<S>, idx: NodeIdx) -> Option<DeferredR
         | Node::ZeroFrame(_)
         | Node::Reclaim(_)
         | Node::Cache(_)
+        | Node::Grant(_)
         | Node::Cells(_)
+        | Node::Badge(_)
+        | Node::Owned(_)
         | Node::Holder(_) => None,
     }
 }
@@ -227,6 +232,18 @@ mod tests
         a
     }
 
+    /// A pool merge that refuses every pair, so each run moved stays a run.
+    const fn refuse_merge(_: u64, _: u64) -> bool
+    {
+        false
+    }
+
+    /// A pool merge that accepts every pair.
+    const fn accept_merge(_: u64, _: u64) -> bool
+    {
+        true
+    }
+
     /// Every run costs one unit.
     fn unit(_: &FreeRun) -> u64
     {
@@ -264,7 +281,7 @@ mod tests
     fn recheck_pools_only_the_runs_the_check_accepts()
     {
         let mut a = arena();
-        let mut pool = FreePool::new();
+        let mut pool = FreePool::new(refuse_merge);
         let mut d = DeferredList::new();
         park_run(&mut a, &mut d, 1, 2);
         park_run(&mut a, &mut d, 2, 3);
@@ -284,11 +301,38 @@ mod tests
         assert_eq!(pool.free_pages(), 10);
     }
 
+    // Defect caught: a run parked while the kernel refused its merges (a
+    // donated run another cap still reached, charged to no budget node) that
+    // the recheck pools without merging it into its free neighbour.
+    #[test]
+    fn a_run_the_recheck_pools_merges_with_its_free_neighbour()
+    {
+        let mut a = arena();
+        let mut pool = FreePool::new(accept_merge);
+        let mut d = DeferredList::new();
+        // Cap 1's 256 pages end where cap 2's run, parked, starts.
+        let below = FreeRun {
+            cap_slot: 1,
+            page_count: 256,
+            phys_base: 0x10_0000,
+        };
+        pool.push(&mut a, below).unwrap();
+        park_run(&mut a, &mut d, 2, 3);
+        let free = a.free_count();
+        assert_eq!(
+            d.recheck(&mut a, &mut pool, RecheckBudget::UNBOUNDED, unit, |_| true),
+            3
+        );
+        assert_eq!((pool.free_pages(), pool.run_count()), (259, 1));
+        // The parked run's slot went with the merge.
+        assert_eq!(a.free_count(), free + 1);
+    }
+
     #[test]
     fn a_bounded_recheck_visits_every_run_in_turn()
     {
         let mut a = arena();
-        let mut pool = FreePool::new();
+        let mut pool = FreePool::new(refuse_merge);
         let mut d = DeferredList::new();
         for cap in 1..=4
         {
@@ -314,7 +358,7 @@ mod tests
     fn recheck_of_an_empty_list_moves_nothing()
     {
         let mut a = arena();
-        let mut pool = FreePool::new();
+        let mut pool = FreePool::new(refuse_merge);
         let mut d = DeferredList::new();
         assert_eq!(d.recheck(&mut a, &mut pool, runs(8), unit, |_| true), 0);
         // Once emptied, the list takes a new run at its head again.
@@ -329,7 +373,7 @@ mod tests
     fn a_run_costlier_than_the_whole_budget_is_still_checked_at_the_head()
     {
         let mut a = arena();
-        let mut pool = FreePool::new();
+        let mut pool = FreePool::new(refuse_merge);
         let mut d = DeferredList::new();
         park_run(&mut a, &mut d, 1, 40);
         park_run(&mut a, &mut d, 2, 1);
@@ -356,7 +400,7 @@ mod tests
     fn runs_past_a_spent_budget_stay_at_the_head_for_the_next_recheck()
     {
         let mut a = arena();
-        let mut pool = FreePool::new();
+        let mut pool = FreePool::new(refuse_merge);
         let mut d = DeferredList::new();
         for cap in 1..=4
         {

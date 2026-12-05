@@ -4,12 +4,13 @@
 // services/memmgr/free-pool/src/lib.rs
 
 //! Pure bookkeeping logic for memmgr: the metadata arena, the free pool, the
-//! deferred list of reclaimed frames not yet pooled, the process index, the
-//! budget nodes processes are charged to, the chunk table of each demand
-//! region, the commitment bounds of a committed region, the memory-pressure
-//! levels, the demand-region interval arithmetic and protection check, the
-//! chunks a `FILL_REGION` request names, and the leaf-table windows memmgr
-//! makes a map in.
+//! deferred list of reclaimed frames not yet pooled, the process and grant
+//! indexes, the budget nodes processes are charged to, the chunk table of each
+//! demand region, the commitment bounds of a committed region, the
+//! memory-pressure levels, the demand-region interval arithmetic and protection
+//! check, the chunks a `FILL_REGION` request names, the pages of a range in each
+//! residency state a `QUERY_RESIDENCY` request counts, and the leaf-table
+//! windows memmgr makes a map in.
 //!
 //! The crate performs no IPC and issues no syscalls. Storage arrives through
 //! the [`SlotStore`] and [`WordStore`] traits (mapped pool pages in memmgr, a
@@ -23,6 +24,7 @@
 
 #![cfg_attr(not(test), no_std)]
 
+pub mod aa;
 pub mod arena;
 pub mod budget;
 pub mod chunk;
@@ -39,14 +41,17 @@ mod lock_model;
 pub mod object_va;
 pub mod pool;
 pub mod pressure;
+#[cfg(test)]
+mod reserve_model;
+pub mod residency;
 pub mod short_draw;
 pub mod store;
 
 pub use arena::{
-    Arena, ArenaLayout, Attachment, Commitment, DeferredRun, DiskNode, DiskState, FrameDesc,
-    HolderLink, MemObject, NO_REGION_ID, NODE_NULL, Node, NodeHandle, NodeIdx,
-    OBJECT_MAX_ATTACHMENTS, ProcessCaps, ProcessRecord, RegionIds, RegionNode, SLOT_CACHE_SLOTS,
-    SLOTS_PER_PAGE, Share, SlotCache, SlotStore, ZERO_FRAME_SPAN, ZeroFrame,
+    Arena, ArenaLayout, Attachment, BadgeLink, Commitment, DeferredRun, DiskNode, DiskState,
+    FrameDesc, GrantLink, HolderLink, MemObject, NO_REGION_ID, NODE_NULL, Node, NodeHandle,
+    NodeIdx, OBJECT_MAX_ATTACHMENTS, ProcessCaps, ProcessRecord, RegionIds, RegionNode,
+    SLOT_CACHE_SLOTS, SLOTS_PER_PAGE, Share, SlotCache, SlotStore, ZERO_FRAME_SPAN, ZeroFrame,
 };
 pub use budget::{
     BudgetCells, BudgetNode, ChargeError, Count, NO_MAX, NodeError, NodeSpec,
@@ -60,10 +65,12 @@ pub use disk::{
     WantList, capture_source, fault_path, pending_from, resident_path,
 };
 pub use fill::{FILL_CHUNKS, FillChunk, FillPath, fill_chunks, fill_path};
-pub use index::{BUCKETS_PER_PAGE, ProcessIndex, WordStore, key_of};
+pub use index::{BUCKETS_PER_PAGE, ProcessIndex, WordStore, grant_key, key_of};
 pub use ledger::{
-    BackError, ClockHand, Commit, Finds, Ledger, Membership, PROCESS_SLOTS, RegionError,
-    ResizeError, SUB_NODE_SLOTS, SWEEP_SPAN_CHUNKS, SealError, SectionState, SwapError, Victim,
+    BackError, ClockHand, Commit, Escalate, Finds, GRANT_RUN_SLOTS, HANDLE_SLOTS, Ledger,
+    Membership, NO_LEND_VISITS, NoLendStep, PROCESS_SLOTS, RegionError, ResizeError,
+    SUB_NODE_SLOTS, SWEEP_SPAN_CHUNKS, SealError, SectionState, SwapError, Teardown,
+    TeardownBudget, Victim,
 };
 pub use object_va::ObjectVa;
 pub use pool::{
@@ -71,9 +78,10 @@ pub use pool::{
     RefillRuns, SelectError, cache_bound,
 };
 pub use pressure::{
-    PRESSURE_BAND_DIVISOR, PRESSURE_LOW_DIVISOR, PressureBits, PressureLevel, PressureSignal,
-    PressureState, band, normal_room, pressure_level,
+    PRESSURE_BAND_DIVISOR, PRESSURE_LOW_DIVISOR, PRESSURE_SLICE, PassStep, PressureBits,
+    PressureLevel, PressurePass, PressureSignal, PressureState, band, normal_room, pressure_level,
 };
+pub use residency::{RESIDENCY_VISITS, Residency};
 pub use short_draw::{SHORT_DRAW_PROTECTED, ShortDraw};
 
 use syscall_abi::{FAULT_ACCESS_EXEC, FAULT_ACCESS_WRITE, MAP_EXECUTABLE, MAP_WRITABLE, PAGE_SIZE};
@@ -88,6 +96,33 @@ pub const DEMAND_CHUNK_PAGES: u32 = 16;
 
 /// Bytes of one demand chunk.
 pub const CHUNK_BYTES: u64 = DEMAND_CHUNK_PAGES as u64 * PAGE_SIZE;
+
+/// Chunks one `UNREGISTER_REGION`, `SHRINK_REGION` or `DISCARD_RANGE` call
+/// unmaps and cuts at most (services/memmgr/docs/ipc-interface.md § Labels 9,
+/// 13 and 20): one unmap of at most `REGION_SPAN_CHUNKS` x
+/// `DEMAND_CHUNK_PAGES` pages, and one quiescence check and one pool insert
+/// per run of the chunks cut, at most `DEMAND_CHUNK_PAGES` a chunk, so a
+/// call's hold of the ledger lock is bounded whatever the region's size
+/// (docs/limits.md § memmgr). A tuning value that bounds no capacity: the
+/// caller sends the call again for the rest.
+pub const REGION_SPAN_CHUNKS: u64 = 64;
+
+/// Bytes of [`REGION_SPAN_CHUNKS`] chunks.
+pub const REGION_SPAN_BYTES: u64 = REGION_SPAN_CHUNKS * CHUNK_BYTES;
+
+/// The length a region of `len` bytes keeps after one span's cut from its
+/// top toward `floor`: `floor`, or the lowest chunk multiple that leaves at
+/// most [`REGION_SPAN_BYTES`] cut, whichever is greater. Below `len` when
+/// `floor` is, and a chunk multiple when `floor` is.
+#[must_use]
+pub const fn span_top(len: u64, floor: u64) -> u64
+{
+    let top = len
+        .saturating_sub(REGION_SPAN_BYTES)
+        .div_ceil(CHUNK_BYTES)
+        .saturating_mul(CHUNK_BYTES);
+    if top > floor { top } else { floor }
+}
 
 /// One free run: a Memory cap memmgr owns, covering `page_count` pages
 /// starting at physical address `phys_base`. The page count is `u64`, so a
@@ -253,10 +288,80 @@ pub fn leaf_windows(va: u64, pages: u64) -> impl Iterator<Item = (u64, u64)>
     })
 }
 
+/// Replace the value of `cell` by what `f` makes of it, as one
+/// compare-and-swap retried while another thread changed the cell in
+/// between: `Ok` with the value replaced, or `Err` with the value `f`
+/// refused, nothing then changed. The compare-and-swap is the strong one, so
+/// a retry follows only another thread's change, never a spurious failure,
+/// and a thread alone on the cell makes one attempt. A proof runs one
+/// thread: it checks that no attempt fails there and follows no retry, so
+/// the loop unrolls once.
+pub(crate) fn cas_update(
+    cell: &core::sync::atomic::AtomicU64,
+    mut f: impl FnMut(u64) -> Option<u64>,
+) -> Result<u64, u64>
+{
+    use core::sync::atomic::Ordering;
+    let mut cur = cell.load(Ordering::Relaxed);
+    loop
+    {
+        let Some(next) = f(cur)
+        else
+        {
+            return Err(cur);
+        };
+        match cell.compare_exchange(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+        {
+            Ok(prev) => return Ok(prev),
+            Err(seen) =>
+            {
+                #[cfg(kani)]
+                {
+                    kani::assert(false, "a compare-and-swap failed with one thread");
+                    kani::assume(false);
+                }
+                cur = seen;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests
 {
     use super::*;
+
+    // The defect caught: a span step that cuts more than a span, stops
+    // above its floor's reach, cuts below its floor, or leaves a top off a
+    // chunk, which `SHRINK_REGION` and `UNREGISTER_REGION` would then send
+    // to the ledger as a length it refuses, or never finish.
+    #[test]
+    fn span_top_cuts_at_most_a_span_toward_its_floor()
+    {
+        for len_pages in 0..=3 * REGION_SPAN_BYTES / PAGE_SIZE + 40
+        {
+            let len = len_pages * PAGE_SIZE;
+            let mut floor = 0;
+            while floor <= len
+            {
+                let top = span_top(len, floor);
+                assert!(top >= floor && top <= len, "{len} {floor}");
+                assert!(len - top <= REGION_SPAN_BYTES, "{len} {floor}");
+                assert_eq!(top % CHUNK_BYTES, 0, "{len} {floor}");
+                if floor < len
+                {
+                    assert!(top < len, "{len} {floor}");
+                }
+                // A step from a chunk multiple cuts the whole span unless it
+                // reaches the floor.
+                if len.is_multiple_of(CHUNK_BYTES) && top > floor
+                {
+                    assert_eq!(len - top, REGION_SPAN_BYTES);
+                }
+                floor += CHUNK_BYTES;
+            }
+        }
+    }
 
     #[test]
     fn leaf_windows_tile_a_span_without_crossing_a_leaf_table()

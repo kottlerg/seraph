@@ -4,8 +4,9 @@
 // services/memmgr/free-pool/src/ledger.rs
 
 //! memmgr's whole bookkeeping state: the arena, the free pool over it, the
-//! deferred list beside it, and the process index, with the per-process frame
-//! and region list operations and the chunk tables of the regions.
+//! deferred list beside it, and the process and grant indexes, with the
+//! per-process frame and region list operations and the chunk tables of the
+//! regions.
 //!
 //! A [`Ledger`] owns no global state and is mutated only through `&mut`, so
 //! the service holds one instance today and a sharded pager can hold one per
@@ -57,27 +58,29 @@
 //! `services/memmgr/docs/memory-pool.md` § Distribution policy, Floors and
 //! weights).
 
+use core::cell::Cell;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use crate::aa;
 use crate::arena::{
-    Arena, Attachment, Commitment, DeferredRun, DiskNode, DiskState, FrameDesc, HolderLink,
-    LimitReg, MemObject, NO_REGION_ID, NODE_NULL, Node, NodeHandle, NodeIdx,
-    OBJECT_MAX_ATTACHMENTS, ProcessCaps, ProcessRecord, RegionIds, RegionNode, Share, Slot,
-    SlotCache, SlotStore, ZERO_FRAME_SPAN, ZeroFrame,
+    Arena, Attachment, BadgeLink, Commitment, DeferredRun, DiskNode, DiskState, FrameDesc,
+    GrantLink, HolderLink, LimitReg, MemObject, NO_REGION_ID, NODE_NULL, Node, NodeHandle, NodeIdx,
+    OBJECT_MAX_ATTACHMENTS, OwnedLink, ProcessCaps, ProcessRecord, RegionIds, RegionNode, Share,
+    Slot, SlotCache, SlotStore, ZERO_FRAME_SPAN, ZeroFrame,
 };
 use crate::budget::{self, BudgetCells, BudgetNode, ChargeError, NodeError, NodeSpec};
 use crate::chunk::{self, ChunkEntry, ChunkError, ChunkState, RECLAIM_IDLE_SWEEPS, SealTag};
 use crate::commit::{self, CommitNeed};
 use crate::deferred::{DeferredList, RecheckBudget};
 use crate::disk::SwapSlots;
-use crate::index::{ProcessIndex, WordStore};
+use crate::index::{ProcessIndex, WordStore, grant_key};
 use crate::object_va::ObjectVa;
-use crate::pool::FreePool;
+use crate::pool::{FreePool, MAX_GRANT_RUNS};
 use crate::short_draw::{ShortDraw, Weighed};
 use crate::{
-    CHUNK_BYTES, DEMAND_CHUNK_PAGES, DemandRegion, Evict, FreeRun, PressureBits, PressureLevel,
-    PressureSignal, PressureState, chunk_count, chunk_for, chunk_index, region_contains,
-    regions_overlap,
+    CHUNK_BYTES, DEMAND_CHUNK_PAGES, DemandRegion, Evict, FreeRun, PassStep, PressureBits,
+    PressureLevel, PressurePass, PressureSignal, PressureState, chunk_count, chunk_for,
+    chunk_index, region_contains, regions_overlap,
 };
 
 use syscall_abi::{MAX_HARVEST_PAGES, PAGE_SIZE};
@@ -156,6 +159,38 @@ impl Commit
     }
 }
 
+/// The limits of one batch of a teardown ([`Ledger::teardown`]) or of the
+/// retire step ([`Ledger::retire_drained`]): the steps it takes, and the cost
+/// its quiescence checks may spend, in the caller's unit (for memmgr the
+/// kernel's mapping-count windows), past which it begins no step. The step
+/// that spends the last of the cost ends whole.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TeardownBudget
+{
+    pub steps: u64,
+    pub cost: u64,
+}
+
+#[cfg(test)]
+impl TeardownBudget
+{
+    /// A budget that bounds neither steps nor cost.
+    pub const UNBOUNDED: Self = Self {
+        steps: u64::MAX,
+        cost: u64::MAX,
+    };
+}
+
+/// What a batch of a process's teardown ([`Ledger::teardown`]) left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Teardown
+{
+    /// No dying record has the badge: its teardown ended, or it had none.
+    Gone,
+    /// The dying record is left, smaller, for the next batch.
+    More,
+}
+
 /// Why [`Ledger::extend_region`], [`Ledger::shrink_region`] or
 /// [`Ledger::discard_range`] changed nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -208,6 +243,28 @@ pub enum BackError
     Chunk(ChunkError),
 }
 
+/// Why a demand fault served with the ledger lock held shared
+/// ([`Ledger::fault_shared`]) recorded no run, and goes to an exclusive hold
+/// instead; nothing changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Escalate
+{
+    /// Not the common fault: the record or region slot holds none, the region
+    /// is committed (an attachment is), the page lies outside it, its chunk is
+    /// shorter than [`DEMAND_CHUNK_PAGES`], or the chunk is not unbacked.
+    Path,
+    /// The thread's slot cache holds fewer slots than the chunk's path in the
+    /// table takes.
+    Slots,
+    /// The thread's run cache is empty.
+    Cache,
+    /// The chunk's pages would pass a max of the record's chain.
+    Limit,
+    /// The chunk's pages would leave fewer free pages outside `promised` than
+    /// the charge must leave.
+    Reserve,
+}
+
 /// Why an eviction or restore step ([`Ledger::begin_evict`],
 /// [`Ledger::cancel_evict`], [`Ledger::finish_evict`],
 /// [`Ledger::begin_restore`]) changed nothing.
@@ -237,6 +294,24 @@ pub enum SwapError
     NoSwapSlot,
     /// The swap slot named holds no write in the state the step needs.
     NotWriting,
+}
+
+/// Regions and chunks with an entry one [`Ledger::mark_no_lend`] step visits at
+/// most: a tuning value that bounds a `MARK_NO_LEND` request's hold of the
+/// ledger lock to a walk of as many slots as a `QUERY_RESIDENCY` request's
+/// ([`crate::residency::RESIDENCY_VISITS`]). A process with more is unlent over
+/// several requests.
+pub const NO_LEND_VISITS: u32 = 64;
+
+/// Where a [`Ledger::mark_no_lend`] step left the walk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoLendStep
+{
+    /// Every chunk of the process is unlent.
+    Done,
+    /// The walk stopped at its bound; the next step goes on from this
+    /// address.
+    From(u64),
 }
 
 /// Chunks one harvest of a [`Ledger::sweep`] covers: as many as
@@ -355,16 +430,6 @@ struct Released
     resident: u64,
 }
 
-/// How many matching frames [`Ledger::return_frames_where`] moves.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Take
-{
-    /// The first match only.
-    First,
-    /// Every match.
-    Every,
-}
-
 /// The turn state of one exclusive hold of the ledger lock, a section of a
 /// memmgr turn: the chain its limit check reads and whether its deferred
 /// recheck has run. The policy that reads it (when a section checks its
@@ -437,12 +502,23 @@ impl SectionState
 }
 
 /// The slots a process takes ([`Ledger::insert_process`]): its record, its
-/// caps and its budget node ([`budget::NODE_SLOTS`]).
-pub const PROCESS_SLOTS: u64 = budget::NODE_SLOTS + 2;
+/// caps, its node of the record tree and its budget node
+/// ([`budget::NODE_SLOTS`]).
+pub const PROCESS_SLOTS: u64 = budget::NODE_SLOTS + 3;
 
 /// The slots a sub-node takes ([`Ledger::create_sub_node`]): the node
-/// ([`budget::NODE_SLOTS`]) and its handle state.
-pub const SUB_NODE_SLOTS: u64 = budget::NODE_SLOTS + 1;
+/// ([`budget::NODE_SLOTS`]), its handle state and the state's link on its
+/// owner's list ([`HANDLE_SLOTS`]).
+pub const SUB_NODE_SLOTS: u64 = budget::NODE_SLOTS + HANDLE_SLOTS;
+
+/// The slots a handle state takes, a node handle state or a memory object
+/// ([`Ledger::attach_record_handle`], [`Ledger::seal_object`]): the state and
+/// its [`OwnedLink`] on its owner's list.
+pub const HANDLE_SLOTS: u64 = 2;
+
+/// The slots a grant of [`MAX_GRANT_RUNS`] runs takes, two a run
+/// ([`Ledger::push_grant`]): its frame descriptor and its grant-index link.
+pub const GRANT_RUN_SLOTS: u64 = 2 * MAX_GRANT_RUNS as u64;
 
 /// The bookkeeping state.
 pub struct Ledger<S, W>
@@ -453,6 +529,11 @@ pub struct Ledger<S, W>
     /// caller's quiescence check accepts them.
     pub deferred: DeferredList,
     pub index: ProcessIndex<W>,
+    /// The grant index: one [`Node::Grant`] link for each grant on a
+    /// record's frame list, found by its owner's badge and region id
+    /// ([`Ledger::granted_frame`]), and one, marked sealed, for each grant
+    /// sealed into a memory object ([`Ledger::seal_object`]).
+    pub grants: ProcessIndex<W>,
     /// The turn state of the exclusive holder of the ledger lock
     /// ([`SectionState`]).
     pub section: SectionState,
@@ -511,8 +592,23 @@ pub struct Ledger<S, W>
     object_va: ObjectVa,
     /// The first memory object that nothing names any more and whose frames
     /// wait for memmgr to unmap its own view of them, the others chained
-    /// through [`MemObject::owned_next`] ([`Self::retiring_object`]).
+    /// through [`MemObject::owned`] ([`Self::retiring_object`]).
     retiring: NodeIdx,
+    /// The first memory object off that list whose view memmgr has unmapped
+    /// and whose frames wait to go to the pool, the others chained the same
+    /// way ([`Self::retire_drained`]).
+    draining: NodeIdx,
+    /// The first node handle state dropped with processes in its holder
+    /// tree, whose links wait for their donation-end sends, the others
+    /// chained through [`NodeHandle::owned`] ([`Self::retire_released`]).
+    released: NodeIdx,
+    /// The root of the record tree, the records in badge order
+    /// ([`BadgeLink`]; [`Self::next_record`]), [`NODE_NULL`] for none.
+    records: NodeIdx,
+    /// The pass telling the registrants of a change of pressure level and of
+    /// an opening of the draw room, over the record tree
+    /// ([`Self::pressure_step`]).
+    pressure_pass: PressurePass,
     /// The eviction clock's passes ended, wrapping: the pass a node's sweep
     /// is decided for ([`budget::visit`]).
     pass: u32,
@@ -526,15 +622,24 @@ pub struct Ledger<S, W>
 
 impl<S: SlotStore, W: WordStore> Ledger<S, W>
 {
-    /// A ledger over the arena storage `slots`, the process index's `words`
-    /// and the swap slot map's `swap_words`.
-    pub const fn new(slots: S, words: W, swap_words: W) -> Self
+    /// A ledger over the arena storage `slots`, the process index's `words`,
+    /// the grant index's `grant_words` and the swap slot map's `swap_words`,
+    /// whose free pool merges runs through `merge`, the kernel's
+    /// `memory_merge` ([`FreePool::new`]).
+    pub const fn new(
+        slots: S,
+        words: W,
+        grant_words: W,
+        swap_words: W,
+        merge: fn(u64, u64) -> bool,
+    ) -> Self
     {
         Self {
             arena: Arena::new(slots),
-            pool: FreePool::new(),
+            pool: FreePool::new(merge),
             deferred: DeferredList::new(),
             index: ProcessIndex::new(words),
+            grants: ProcessIndex::new(grant_words),
             section: SectionState::NEW,
             promised: AtomicU64::new(0),
             in_flight: AtomicU64::new(0),
@@ -552,6 +657,10 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             own_pages: 0,
             object_va: ObjectVa::new(),
             retiring: NODE_NULL,
+            draining: NODE_NULL,
+            released: NODE_NULL,
+            records: NODE_NULL,
+            pressure_pass: PressurePass::NEW,
             pass: 0,
             q_max: 0,
             q_next: 0,
@@ -580,7 +689,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     }
 
     /// Pool pages memmgr holds as its own metadata, charged to no node: the
-    /// arena's pages, the process index's, the swap slot map's, the zero
+    /// arena's pages, the process and grant indexes', the swap slot map's, the zero
     /// frames, and the pages retyped into its own kernel objects
     /// ([`Self::add_own_pages`]). None goes back to the pool but a zero
     /// frame a refused request took ([`Self::remove_zero_frame`]).
@@ -590,6 +699,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         self.arena
             .pages()
             .saturating_add(self.index.pages())
+            .saturating_add(self.grants.pages())
             .saturating_add(self.slots.pages())
             .saturating_add(self.zero_frame_count)
             .saturating_add(self.own_pages)
@@ -741,7 +851,18 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     #[must_use]
     pub fn uncommitted_free(&self) -> u64
     {
-        self.promise_free().min(self.pool.selectable_pages())
+        self.uncommitted_free_at(self.pool.selectable_pages())
+    }
+
+    /// [`Self::uncommitted_free`] with `selectable` selectable pages, which a
+    /// shared fault's take of cached pages checks its room against
+    /// ([`FreePool::reserve_listed`]); it never falls as they rise.
+    fn uncommitted_free_at(&self, selectable: u64) -> u64
+    {
+        selectable
+            .saturating_add(self.allowance())
+            .saturating_sub(self.promised())
+            .min(selectable)
     }
 
     /// The pages a cache refill may take off the pool with the pressure level
@@ -1025,13 +1146,14 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         self.swapped_pages.saturating_sub(self.committed_swapped)
     }
 
-    /// The record slot keyed by `badge`, the badge of a process.
+    /// The record slot keyed by `badge`, the badge of a process, unless its
+    /// teardown has begun ([`Self::begin_teardown`]): a dying record is
+    /// found by its teardown alone ([`Self::find_dying`]).
     #[must_use]
     pub fn find(&self, badge: u64) -> Option<NodeIdx>
     {
-        self.index
-            .find(&self.arena, badge)
-            .filter(|&rec| self.record(rec).is_some())
+        self.find_any(badge)
+            .filter(|&rec| self.record(rec).is_some_and(|r| !r.region_ids.dying()))
     }
 
     /// The record slot keyed by `badge`, as [`Ledger::find`], moved to the
@@ -1042,6 +1164,24 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     {
         self.index
             .find_front(&mut self.arena, badge)
+            .filter(|&rec| self.record(rec).is_some_and(|r| !r.region_ids.dying()))
+    }
+
+    /// The slot of the dying record keyed by `badge`, for its teardown
+    /// ([`Self::teardown`]).
+    #[must_use]
+    pub fn find_dying(&self, badge: u64) -> Option<NodeIdx>
+    {
+        self.find_any(badge)
+            .filter(|&rec| self.record(rec).is_some_and(|r| r.region_ids.dying()))
+    }
+
+    /// The record slot keyed by `badge`, dying or not: for the ledger's own
+    /// unlinks from its lists.
+    fn find_any(&self, badge: u64) -> Option<NodeIdx>
+    {
+        self.index
+            .find(&self.arena, badge)
             .filter(|&rec| self.record(rec).is_some())
     }
 
@@ -1070,7 +1210,10 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             | Node::ZeroFrame(_)
             | Node::Reclaim(_)
             | Node::Cache(_)
+            | Node::Grant(_)
             | Node::Cells(_)
+            | Node::Badge(_)
+            | Node::Owned(_)
             | Node::Holder(_) => None,
         }
     }
@@ -1099,6 +1242,9 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             | Node::ZeroFrame(_)
             | Node::Reclaim(_)
             | Node::Cache(_)
+            | Node::Grant(_)
+            | Node::Badge(_)
+            | Node::Owned(_)
             | Node::Cells(_)
             | Node::Holder(_) => None,
         }
@@ -1129,6 +1275,9 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             | Node::ZeroFrame(_)
             | Node::Reclaim(_)
             | Node::Cache(_)
+            | Node::Badge(_)
+            | Node::Owned(_)
+            | Node::Grant(_)
             | Node::Cells(_)
             | Node::Holder(_) => None,
         }
@@ -1182,7 +1331,10 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             | Node::Object(_)
             | Node::ZeroFrame(_)
             | Node::Reclaim(_)
+            | Node::Badge(_)
+            | Node::Owned(_)
             | Node::Cache(_)
+            | Node::Grant(_)
             | Node::Cells(_)
             | Node::Holder(_) => None,
         }
@@ -1208,9 +1360,9 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// # Errors
     /// [`NodeError::Parent`] for a parent the node cannot take;
     /// [`NodeError::NoSlot`] when the arena has fewer than the
-    /// [`PROCESS_SLOTS`] free slots outside its reserve the record, its caps
-    /// and its node take, or the index has no bucket storage. Nothing is left
-    /// allocated then.
+    /// [`PROCESS_SLOTS`] free slots outside its reserve the record, its caps,
+    /// its node of the record tree and its budget node take, or the index has
+    /// no bucket storage. Nothing is left allocated then.
     pub fn insert_process(&mut self, badge: u64, spec: NodeSpec) -> Result<NodeIdx, NodeError>
     {
         if self.arena.available() < PROCESS_SLOTS
@@ -1235,7 +1387,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         let record = Node::Process(ProcessRecord {
             badge,
             frame_head: NODE_NULL,
-            region_head: NODE_NULL,
+            region_root: NODE_NULL,
             caps,
             region_ids: RegionIds::FIRST,
             budget: node,
@@ -1247,13 +1399,25 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             budget::unref(&mut self.arena, node);
             return Err(NodeError::NoSlot);
         };
-        if !self.index.insert(&mut self.arena, rec)
+        let Some(link) = self
+            .arena
+            .alloc(Node::Badge(BadgeLink::new(badge, rec)), NODE_NULL)
+        else
         {
             self.arena.free(rec);
             self.arena.free(caps);
             budget::unref(&mut self.arena, node);
             return Err(NodeError::NoSlot);
+        };
+        if !self.index.insert(&mut self.arena, rec)
+        {
+            self.arena.free(link);
+            self.arena.free(rec);
+            self.arena.free(caps);
+            budget::unref(&mut self.arena, node);
+            return Err(NodeError::NoSlot);
         }
+        self.records = aa::insert::<BadgeLink, _>(&mut self.arena, self.records, link);
         Ok(rec)
     }
 
@@ -1380,13 +1544,14 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
 
     // ── Budget-node handles ─────────────────────────────────────────────────
 
-    /// The handle state in slot `h`.
+    /// The handle state in slot `h`; `None` for a state dropped and queued
+    /// for its holders' sends ([`Self::drop_handle`]), which names no node.
     #[must_use]
     pub fn handle(&self, h: NodeIdx) -> Option<NodeHandle>
     {
         match self.arena.get(h).node
         {
-            Node::Handle(s) => Some(s),
+            Node::Handle(s) => (s.node != NODE_NULL).then_some(s),
             Node::Free
             | Node::Run(_)
             | Node::Pooled(_)
@@ -1403,8 +1568,11 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             | Node::Disk(_)
             | Node::Object(_)
             | Node::ZeroFrame(_)
+            | Node::Badge(_)
+            | Node::Owned(_)
             | Node::Reclaim(_)
             | Node::Cache(_)
+            | Node::Grant(_)
             | Node::Cells(_)
             | Node::Holder(_) => None,
         }
@@ -1433,21 +1601,28 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             | Node::Handle(_)
             | Node::Disk(_)
             | Node::Object(_)
+            | Node::Badge(_)
+            | Node::Owned(_)
             | Node::ZeroFrame(_)
             | Node::Reclaim(_)
             | Node::Cache(_)
+            | Node::Grant(_)
             | Node::Cells(_)
             | Node::Holder(_) => None,
         }
     }
 
-    /// The handle-state slot keyed by `badge`, the badge of a node handle.
+    /// The handle-state slot keyed by `badge`, the badge of a node handle,
+    /// unless the teardown of the process that owns it has begun
+    /// ([`Self::begin_teardown`]): from then on a request finds nothing the
+    /// dying process owns, as once its teardown has dropped it.
     #[must_use]
     pub fn find_handle(&self, badge: u64) -> Option<NodeIdx>
     {
-        self.index
-            .find(&self.arena, badge)
-            .filter(|&h| self.handle(h).is_some())
+        self.index.find(&self.arena, badge).filter(|&h| {
+            self.handle(h)
+                .is_some_and(|s| self.find_dying(s.owner).is_none())
+        })
     }
 
     /// Whether `badge` keys a record or a handle state.
@@ -1473,8 +1648,9 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     ///
     /// # Errors
     /// [`NodeError::Parent`] when `rec` holds no record;
-    /// [`NodeError::NoSlot`] when the arena has no free slot outside its
-    /// reserve or the index no bucket storage.
+    /// [`NodeError::NoSlot`] when the arena has fewer than the
+    /// [`HANDLE_SLOTS`] free slots outside its reserve the state and its owned
+    /// link take, or the index no bucket storage.
     pub fn attach_record_handle(&mut self, rec: NodeIdx, key: u64) -> Result<NodeIdx, NodeError>
     {
         let node = self.record(rec).ok_or(NodeError::Parent)?.budget;
@@ -1548,13 +1724,20 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     fn attach(&mut self, rec: NodeIdx, node: NodeIdx, key: u64) -> Result<NodeIdx, NodeError>
     {
         let r = self.record(rec).ok_or(NodeError::Parent)?;
-        let caps = self.caps(rec).ok_or(NodeError::Parent)?;
+        if self.caps(rec).is_none()
+        {
+            return Err(NodeError::Parent);
+        }
+        if self.arena.available() < HANDLE_SLOTS
+        {
+            return Err(NodeError::NoSlot);
+        }
         let state = Node::Handle(NodeHandle {
             key,
             node,
             owner: r.badge,
             limit: NODE_NULL,
-            owned_next: caps.handles,
+            owned: NODE_NULL,
             holders: NODE_NULL,
         });
         let h = self
@@ -1566,36 +1749,58 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             self.arena.free(h);
             return Err(NodeError::NoSlot);
         }
-        self.update_caps(rec, |c| c.handles = h);
+        let Some(link) = self.link_owned(rec, h)
+        else
+        {
+            let _ = self.index.remove(&mut self.arena, key);
+            self.arena.free(h);
+            return Err(NodeError::NoSlot);
+        };
+        if let Some(mut s) = self.handle(h)
+        {
+            s.owned = link;
+            self.arena.set_node(h, Node::Handle(s));
+        }
         budget::set_handle(&mut self.arena, node, h);
         Ok(h)
     }
 
     /// Drop the handle state in slot `h`: unindex it, so every handle
     /// carrying its key is refused from then on, unlink it from its owner's
-    /// list, free it, and drop its reference on its node, which frees the node
-    /// when no record, child node or charge refers to it any more
-    /// ([`budget::unref`]), with its limit registration and its holder links.
-    /// A grant charged to the node keeps its charge there, and the node with
-    /// it, until its holder lets it go. Returns the limit cap, `0` for none,
-    /// for the caller to delete; `None` when `h` holds no handle state.
+    /// list, take its limit registration off, and drop its reference on its
+    /// node, which frees the node when no record, child node or charge refers
+    /// to it any more ([`budget::unref`]). A grant charged to the node keeps
+    /// its charge there, and the node with it, until its holder lets it go.
+    /// A state with no holder is freed; one with holders is detached (no
+    /// lookup finds it, [`Self::handle`] included) and queued with its holder
+    /// links, for the retire step to send each holder its donation-end
+    /// Notification and free the links a bounded batch at a time
+    /// ([`Self::retire_released`]). Returns the limit cap, `0` for none, for
+    /// the caller to delete; `None` when `h` holds no handle state.
     pub fn drop_handle(&mut self, h: NodeIdx) -> Option<u64>
     {
         let s = self.handle(h)?;
         let limit = self.clear_limit(h);
-        let mut link = s.holders;
-        while let Node::Holder(_) = self.arena.get(link).node
-        {
-            let next = self.arena.get(link).next;
-            self.arena.free(link);
-            link = next;
-        }
         let _ = self.index.remove(&mut self.arena, s.key);
-        if let Some(rec) = self.find(s.owner)
+        self.unlink_owned(s.owner, s.owned);
+        if s.holders == NODE_NULL
         {
-            self.unlink_owned(rec, h, s.owned_next);
+            self.arena.free(h);
         }
-        self.arena.free(h);
+        else
+        {
+            self.arena.set_node(
+                h,
+                Node::Handle(NodeHandle {
+                    key: 0,
+                    node: NODE_NULL,
+                    limit: NODE_NULL,
+                    owned: self.released,
+                    ..s
+                }),
+            );
+            self.released = h;
+        }
         if budget::node(&self.arena, s.node).is_some()
         {
             budget::set_handle(&mut self.arena, s.node, NODE_NULL);
@@ -1604,90 +1809,148 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         Some(limit)
     }
 
-    /// Unlink the handle state `h`, whose successor is `next`, from the
-    /// list of the record `rec`.
-    fn unlink_owned(&mut self, rec: NodeIdx, h: NodeIdx, next: NodeIdx)
+    /// One step of the retire step's work on the node handle states dropped
+    /// with holders ([`Self::drop_handle`]), at most `steps` of them: each
+    /// takes the first holder link of the first state, calls `send` with the
+    /// cap and bits of that holder's donation-end registration when it has
+    /// one ([`Self::set_donation_end`]), and frees the link, or frees a state
+    /// left with no link. A holder whose process is gone, or dying, is sent
+    /// nothing. Returns the steps taken.
+    pub fn retire_released(&mut self, steps: u64, mut send: impl FnMut(u64, u64)) -> u64
     {
-        let Some(caps) = self.caps(rec)
+        let mut taken: u64 = 0;
+        while taken < steps
+        {
+            let h = self.released;
+            let Node::Handle(mut s) = self.arena.get(h).node
+            else
+            {
+                // An entry that is no handle state cannot arise; cut the list
+                // there rather than loop on it.
+                self.released = NODE_NULL;
+                break;
+            };
+            taken = taken.saturating_add(1);
+            // The tree is taken whole and nothing else reaches it, so the
+            // rest need not stay balanced ([`aa::pop_first`]).
+            let Some((link, rest)) = aa::pop_first::<HolderLink, _>(&mut self.arena, s.holders)
+            else
+            {
+                self.released = s.owned;
+                self.arena.free(h);
+                continue;
+            };
+            if let Some((hl, _, _)) = aa::read::<HolderLink, _>(&self.arena, link)
+                && let Some((_, l)) = self
+                    .find(hl.badge)
+                    .and_then(|rec| self.donation_end_reg(rec))
+            {
+                send(l.cap, l.bits);
+            }
+            s.holders = rest;
+            self.arena.set_node(h, Node::Handle(s));
+            self.arena.free(link);
+        }
+        taken
+    }
+
+    /// Whether the retire step has work: a memory object to retire
+    /// ([`Self::retiring_object`], [`Self::retire_drained`]) or a dropped
+    /// node handle state's holders ([`Self::retire_released`]).
+    #[must_use]
+    pub fn retire_due(&self) -> bool
+    {
+        self.retiring != NODE_NULL || self.draining != NODE_NULL || self.released != NODE_NULL
+    }
+
+    /// Link the handle state `state`, a node handle state or a memory object,
+    /// first on the list of the record `rec`: a new [`OwnedLink`] slot,
+    /// which the caller records in the state ([`NodeHandle::owned`],
+    /// [`MemObject::owned`]). `None`, changing nothing, when the arena has
+    /// no free slot outside its reserve or `rec` holds no record.
+    fn link_owned(&mut self, rec: NodeIdx, state: NodeIdx) -> Option<NodeIdx>
+    {
+        let head = self.caps(rec)?.handles;
+        let link = self.arena.alloc(
+            Node::Owned(OwnedLink {
+                state,
+                prev: NODE_NULL,
+            }),
+            head,
+        )?;
+        if let Node::Owned(o) = self.arena.get(head).node
+        {
+            self.arena
+                .set_node(head, Node::Owned(OwnedLink { prev: link, ..o }));
+        }
+        self.update_caps(rec, |c| c.handles = link);
+        Some(link)
+    }
+
+    /// Unlink the [`OwnedLink`] slot `link` from the list of the process
+    /// `owner` and free it, in O(1): the link names the one before it and
+    /// its slot the one after. A slot that holds no link is left alone.
+    fn unlink_owned(&mut self, owner: u64, link: NodeIdx)
+    {
+        let Node::Owned(o) = self.arena.get(link).node
         else
         {
             return;
         };
-        if caps.handles == h
+        let next = self.arena.get(link).next;
+        if let Node::Owned(n) = self.arena.get(next).node
+        {
+            self.arena
+                .set_node(next, Node::Owned(OwnedLink { prev: o.prev, ..n }));
+        }
+        if o.prev != NODE_NULL
+        {
+            self.arena.set_next(o.prev, next);
+        }
+        else if let Some(rec) = self.find_any(owner)
         {
             self.update_caps(rec, |c| c.handles = next);
-            return;
         }
-        let mut cur = caps.handles;
-        while let Some(after) = self.owned_next(cur)
-        {
-            if after == h
-            {
-                self.set_owned_next(cur, next);
-                return;
-            }
-            cur = after;
-        }
+        self.arena.free(link);
     }
 
-    /// The next slot of the owner's list after the handle state `h`, a node
-    /// handle state or a memory object; `None` when `h` holds neither.
-    fn owned_next(&self, h: NodeIdx) -> Option<NodeIdx>
+    /// Drop the handle state that the first link on the list of the record
+    /// `rec`, `link`, names: a node handle state ([`Ledger::drop_handle`]),
+    /// calling `release` with its limit cap when it has one, or a memory
+    /// object's ([`Ledger::release_object`]), which retires once no region
+    /// attaches it. Either unlinks and frees `link`. One step of a teardown
+    /// ([`Self::teardown`]).
+    fn drop_first_owned(&mut self, rec: NodeIdx, link: NodeIdx, release: &mut impl FnMut(u64))
     {
-        if let Some(s) = self.handle(h)
+        let h = if let Node::Owned(o) = self.arena.get(link).node
         {
-            return Some(s.owned_next);
-        }
-        self.object(h).map(|o| o.owned_next)
-    }
-
-    /// Link `next` after the handle state `h` on its owner's list.
-    fn set_owned_next(&mut self, h: NodeIdx, next: NodeIdx)
-    {
-        if let Some(mut s) = self.handle(h)
-        {
-            s.owned_next = next;
-            self.arena.set_node(h, Node::Handle(s));
+            o.state
         }
         else
         {
-            self.set_object(h, |o| o.owned_next = next);
-        }
-    }
-
-    /// Drop every handle state the record `rec` owns: each node handle state
-    /// ([`Ledger::drop_handle`]), calling `release` with each nonzero limit
-    /// cap, and each memory object's ([`Ledger::release_object`]), which
-    /// retires once no region attaches it.
-    pub fn drop_owned_handles(&mut self, rec: NodeIdx, mut release: impl FnMut(u64))
-    {
-        while let Some(h) = self
-            .caps(rec)
-            .map(|c| c.handles)
-            .filter(|&h| h != NODE_NULL)
+            NODE_NULL
+        };
+        if self.release_object(h)
         {
-            if self.release_object(h)
+            return;
+        }
+        match self.drop_handle(h)
+        {
+            Some(0) =>
+            {}
+            Some(cap) => release(cap),
+            None =>
             {
-                continue;
-            }
-            match self.drop_handle(h)
-            {
-                Some(0) =>
-                {}
-                Some(cap) => release(cap),
-                None =>
-                {
-                    // A list entry that is no handle state cannot arise; cut
-                    // the list there rather than loop on it.
-                    self.update_caps(rec, |c| c.handles = NODE_NULL);
-                }
+                // A list entry that names no handle state cannot arise; cut
+                // the list there rather than loop on it.
+                self.update_caps(rec, |c| c.handles = NODE_NULL);
             }
         }
     }
 
     /// Register `cap` as the limit Notification of the handle state `h`,
     /// signalled with `bits`, made by the record `by`, with which it goes
-    /// ([`Ledger::drop_limits`]), in place of any earlier registration on `h`.
+    /// ([`Ledger::teardown`]), in place of any earlier registration on `h`.
     /// Returns the cap it replaces, `0` for none, for the caller to delete.
     ///
     /// # Errors
@@ -1703,7 +1966,10 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     ) -> Result<u64, NodeError>
     {
         let mut s = self.handle(h).ok_or(NodeError::Parent)?;
-        let caps = self.caps(by).ok_or(NodeError::Parent)?;
+        if self.caps(by).is_none()
+        {
+            return Err(NodeError::Parent);
+        }
         let reg = self
             .arena
             .alloc(
@@ -1712,12 +1978,17 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
                     bits,
                     handle: h,
                     by,
-                    by_next: caps.limits,
+                    by_next: NODE_NULL,
+                    by_prev: NODE_NULL,
                 }),
                 NODE_NULL,
             )
             .ok_or(NodeError::NoSlot)?;
-        self.update_caps(by, |c| c.limits = reg);
+        // After the donation-end registration, which stays the head.
+        let after = self
+            .donation_end_reg(by)
+            .map_or(NODE_NULL, |(head, _)| head);
+        self.link_limit(by, reg, after);
         let prior = self.clear_limit(h);
         s.limit = reg;
         self.arena.set_node(h, Node::Handle(s));
@@ -1742,77 +2013,101 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         let reg = s.limit;
         s.limit = NODE_NULL;
         self.arena.set_node(h, Node::Handle(s));
-        self.unlink_limit(l.by, reg, l.by_next);
+        self.unlink_limit(reg, l);
         self.arena.free(reg);
         l.cap
     }
 
-    /// Unlink the registration `reg`, whose successor is `next`, from the
-    /// list of the record `by`.
-    fn unlink_limit(&mut self, by: NodeIdx, reg: NodeIdx, next: NodeIdx)
+    /// Link the registration `reg` into the list of the record `by`, after
+    /// the registration `after`, or at the head for [`NODE_NULL`].
+    fn link_limit(&mut self, by: NodeIdx, reg: NodeIdx, after: NodeIdx)
     {
-        let Some(caps) = self.caps(by)
+        let (prev, next) = if let Some(mut prev) = self.limit_reg(after)
+        {
+            let next = prev.by_next;
+            prev.by_next = reg;
+            self.arena.set_node(after, Node::Limit(prev));
+            (after, next)
+        }
         else
         {
-            return;
+            let next = self.caps(by).map_or(NODE_NULL, |c| c.limits);
+            self.update_caps(by, |c| c.limits = reg);
+            (NODE_NULL, next)
         };
-        if caps.limits == reg
+        if let Some(mut n) = self.limit_reg(next)
         {
-            self.update_caps(by, |c| c.limits = next);
-            return;
+            n.by_prev = reg;
+            self.arena.set_node(next, Node::Limit(n));
         }
-        let mut cur = caps.limits;
-        while let Some(mut l) = self.limit_reg(cur)
+        if let Some(mut l) = self.limit_reg(reg)
         {
-            if l.by_next == reg
-            {
-                l.by_next = next;
-                self.arena.set_node(cur, Node::Limit(l));
-                return;
-            }
-            cur = l.by_next;
+            l.by_prev = prev;
+            l.by_next = next;
+            self.arena.set_node(reg, Node::Limit(l));
         }
     }
 
-    /// Drop every limit registration the record `rec` made, on whichever
-    /// handle state it is, and its donation-end registration
-    /// ([`Ledger::set_donation_end`]), calling `release` with each cap.
-    pub fn drop_limits(&mut self, rec: NodeIdx, mut release: impl FnMut(u64))
+    /// Unlink the registration `l` in slot `reg` from its registrant's
+    /// list, through its two links.
+    fn unlink_limit(&mut self, reg: NodeIdx, l: LimitReg)
     {
-        while let Some(reg) = self
-            .caps(rec)
-            .map(|c| c.limits)
-            .filter(|&reg| reg != NODE_NULL)
+        match self.limit_reg(l.by_prev)
         {
-            match self.limit_reg(reg)
+            Some(mut prev) =>
             {
-                Some(l) if l.handle == NODE_NULL =>
+                prev.by_next = l.by_next;
+                self.arena.set_node(l.by_prev, Node::Limit(prev));
+            }
+            None =>
+            {
+                if self.caps(l.by).is_some_and(|c| c.limits == reg)
                 {
-                    self.update_caps(rec, |c| c.limits = l.by_next);
-                    self.arena.free(reg);
-                    release(l.cap);
+                    self.update_caps(l.by, |c| c.limits = l.by_next);
                 }
-                Some(l) if self.handle(l.handle).is_some_and(|s| s.limit == reg) =>
-                {
-                    release(self.clear_limit(l.handle));
-                }
-                _ =>
-                {
-                    // A list entry that is no registration of a live handle
-                    // state cannot arise; cut the list there rather than loop
-                    // on it.
-                    self.update_caps(rec, |c| c.limits = NODE_NULL);
-                }
+            }
+        }
+        if let Some(mut next) = self.limit_reg(l.by_next)
+        {
+            next.by_prev = l.by_prev;
+            self.arena.set_node(l.by_next, Node::Limit(next));
+        }
+    }
+
+    /// Drop the first registration on the list of the record `rec`, `reg`: a
+    /// limit registration, on whichever handle state it is, or its
+    /// donation-end registration ([`Ledger::set_donation_end`]), calling
+    /// `release` with its cap. One step of a teardown ([`Self::teardown`]).
+    fn drop_first_limit(&mut self, rec: NodeIdx, reg: NodeIdx, release: &mut impl FnMut(u64))
+    {
+        match self.limit_reg(reg)
+        {
+            Some(l) if l.handle == NODE_NULL =>
+            {
+                self.unlink_limit(reg, l);
+                self.arena.free(reg);
+                release(l.cap);
+            }
+            Some(l) if self.handle(l.handle).is_some_and(|s| s.limit == reg) =>
+            {
+                release(self.clear_limit(l.handle));
+            }
+            _ =>
+            {
+                // A list entry that is no registration of a live handle state
+                // cannot arise; cut the list there rather than loop on it.
+                self.update_caps(rec, |c| c.limits = NODE_NULL);
             }
         }
     }
 
     /// Register `cap` as the donation-end Notification of the record `rec`,
     /// signalled with `bits` when the handle state of a node it holds grants
-    /// charged to ends ([`Ledger::for_each_donation_end`]), in place of any
-    /// earlier one. The registration is a [`LimitReg`] on no handle state, on
-    /// the record's [`ProcessCaps::limits`] list, and goes with the record
-    /// ([`Ledger::drop_limits`]). Returns the cap it replaces, `0` for none,
+    /// charged to ends ([`Ledger::retire_released`]), in place of any
+    /// earlier one. The registration is a [`LimitReg`] on no handle state, at
+    /// the head of the record's [`ProcessCaps::limits`] list, where
+    /// [`Self::donation_end_reg`] reads it, and goes with the record
+    /// ([`Ledger::teardown`]). Returns the cap it replaces, `0` for none,
     /// for the caller to delete.
     ///
     /// # Errors
@@ -1822,7 +2117,10 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     pub fn set_donation_end(&mut self, rec: NodeIdx, cap: u64, bits: u64)
     -> Result<u64, NodeError>
     {
-        let caps = self.caps(rec).ok_or(NodeError::Parent)?;
+        if self.caps(rec).is_none()
+        {
+            return Err(NodeError::Parent);
+        }
         if let Some((reg, l)) = self.donation_end_reg(rec)
         {
             self.arena
@@ -1837,80 +2135,29 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
                     bits,
                     handle: NODE_NULL,
                     by: rec,
-                    by_next: caps.limits,
+                    by_next: NODE_NULL,
+                    by_prev: NODE_NULL,
                 }),
                 NODE_NULL,
             )
             .ok_or(NodeError::NoSlot)?;
-        self.update_caps(rec, |c| c.limits = reg);
+        self.link_limit(rec, reg, NODE_NULL);
         Ok(0)
     }
 
     /// The donation-end registration of the record `rec`
-    /// ([`Ledger::set_donation_end`]), with its slot.
+    /// ([`Ledger::set_donation_end`]), with its slot: the head of its limit
+    /// list when that is on no handle state.
     fn donation_end_reg(&self, rec: NodeIdx) -> Option<(NodeIdx, LimitReg)>
     {
-        let mut cur = self.caps(rec)?.limits;
-        while let Some(l) = self.limit_reg(cur)
-        {
-            if l.handle == NODE_NULL
-            {
-                return Some((cur, l));
-            }
-            cur = l.by_next;
-        }
-        None
-    }
-
-    /// Call `f` with the cap and bits of the donation-end registration of
-    /// each process on the holder list of the handle state `h` that has one
-    /// ([`Ledger::set_donation_end`]): each process holding grants charged to
-    /// its node, once.
-    pub fn for_each_donation_end(&self, h: NodeIdx, mut f: impl FnMut(u64, u64))
-    {
-        let Some(s) = self.handle(h)
-        else
-        {
-            return;
-        };
-        let mut link = s.holders;
-        while let Node::Holder(hl) = self.arena.get(link).node
-        {
-            if let Some((_, l)) = self
-                .find(hl.badge)
-                .and_then(|rec| self.donation_end_reg(rec))
-            {
-                f(l.cap, l.bits);
-            }
-            link = self.arena.get(link).next;
-        }
-    }
-
-    /// [`Ledger::for_each_donation_end`] for every node handle state the
-    /// record `rec` owns.
-    pub fn for_each_owned_donation_end(&self, rec: NodeIdx, mut f: impl FnMut(u64, u64))
-    {
-        let mut cur = self.caps(rec).map_or(NODE_NULL, |c| c.handles);
-        while cur != NODE_NULL
-        {
-            if let Some(s) = self.handle(cur)
-            {
-                self.for_each_donation_end(cur, &mut f);
-                cur = s.owned_next;
-            }
-            else if let Some(o) = self.object(cur)
-            {
-                cur = o.owned_next;
-            }
-            else
-            {
-                break;
-            }
-        }
+        let head = self.caps(rec)?.limits;
+        self.limit_reg(head)
+            .filter(|l| l.handle == NODE_NULL)
+            .map(|l| (head, l))
     }
 
     /// Count one more frame charged to the budget node `node` held by the
-    /// process `badge` on the holder list of the node's handle state, adding
+    /// process `badge` in the holder tree of the node's handle state, adding
     /// a link for a first frame. Returns `false`, changing nothing, when the
     /// node has no handle state or the link takes a slot the arena has not
     /// outside its reserve.
@@ -1926,25 +2173,21 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         {
             return false;
         };
-        if let Some((link, _, hl)) = self.holder_link(s.holders, badge)
+        if let Some((link, hl)) = self.holder_link(s.holders, badge)
         {
-            self.arena.set_node(
-                link,
-                Node::Holder(HolderLink {
-                    frames: hl.frames.saturating_add(1),
-                    ..hl
-                }),
-            );
+            let frames = hl.frames.saturating_add(1);
+            self.arena
+                .set_node(link, Node::Holder(hl.with_frames(frames)));
             return true;
         }
         let Some(link) = self
             .arena
-            .alloc(Node::Holder(HolderLink { badge, frames: 1 }), s.holders)
+            .alloc(Node::Holder(HolderLink::new(badge, 1)), NODE_NULL)
         else
         {
             return false;
         };
-        s.holders = link;
+        s.holders = aa::insert::<HolderLink, _>(&mut self.arena, s.holders, link);
         self.arena.set_node(h, Node::Handle(s));
         true
     }
@@ -1964,51 +2207,29 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         {
             return;
         };
-        let Some((link, prev, hl)) = self.holder_link(s.holders, badge)
+        let Some((link, hl)) = self.holder_link(s.holders, badge)
         else
         {
             return;
         };
         if hl.frames > 1
         {
-            self.arena.set_node(
-                link,
-                Node::Holder(HolderLink {
-                    frames: hl.frames.saturating_sub(1),
-                    ..hl
-                }),
-            );
+            let frames = hl.frames.saturating_sub(1);
+            self.arena
+                .set_node(link, Node::Holder(hl.with_frames(frames)));
             return;
         }
-        let next = self.arena.get(link).next;
-        if prev == NODE_NULL
-        {
-            s.holders = next;
-            self.arena.set_node(h, Node::Handle(s));
-        }
-        else
-        {
-            self.arena.set_next(prev, next);
-        }
+        s.holders = aa::remove::<HolderLink, _>(&mut self.arena, s.holders, link);
+        self.arena.set_node(h, Node::Handle(s));
         self.arena.free(link);
     }
 
-    /// The link of the process `badge` on the holder list headed by `head`,
-    /// with its slot and its predecessor's, [`NODE_NULL`] for the head.
-    fn holder_link(&self, head: NodeIdx, badge: u64) -> Option<(NodeIdx, NodeIdx, HolderLink)>
+    /// The link of the process `badge` in the holder tree rooted at `root`,
+    /// with its slot: one descent of the tree.
+    fn holder_link(&self, root: NodeIdx, badge: u64) -> Option<(NodeIdx, HolderLink)>
     {
-        let mut prev = NODE_NULL;
-        let mut cur = head;
-        while let Node::Holder(hl) = self.arena.get(cur).node
-        {
-            if hl.badge == badge
-            {
-                return Some((cur, prev, hl));
-            }
-            prev = cur;
-            cur = self.arena.get(cur).next;
-        }
-        None
+        let link = aa::find::<HolderLink, _>(&self.arena, root, badge)?;
+        aa::read::<HolderLink, _>(&self.arena, link).map(|(hl, _, _)| (link, hl))
     }
 
     /// Set the max of the budget node `node` to `max`, clamped to its
@@ -2070,32 +2291,348 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         }
     }
 
-    /// Unindex and free the record keyed by `badge`, with its caps slot,
-    /// after dropping every handle state it owns ([`Ledger::drop_owned_handles`])
-    /// and every limit registration it made ([`Ledger::drop_limits`]),
-    /// `release` taking each limit cap, then taking back every frame and
-    /// freeing every region ([`Ledger::reclaim_all`]). Returns the record and
-    /// its caps as they stood, or `None` for an unknown badge. Deleting the
-    /// caps is the caller's.
-    pub fn remove_process(
+    /// Begin the teardown of the record `rec`, whose process is dead: mark it
+    /// dying, so that no lookup but its teardown's finds it ([`Self::find`],
+    /// [`Self::find_dying`]) while its badge stays taken
+    /// ([`Self::key_in_use`]); take it out of the record tree, so the
+    /// eviction clock and the pressure pass no longer reach it
+    /// ([`Self::next_record`]); clear its delegated address-space cap, which
+    /// the process's teardown revoked; and take its pressure
+    /// registration ([`Self::take_pressure`]). Returns the pressure cap, `0`
+    /// for none, for the caller to delete. Nothing changes, and `0` is
+    /// returned, for a slot that holds no record or a dying one.
+    pub fn begin_teardown(&mut self, rec: NodeIdx) -> u64
+    {
+        let Some(mut r) = self.record(rec).filter(|r| !r.region_ids.dying())
+        else
+        {
+            return 0;
+        };
+        r.region_ids = r.region_ids.doomed();
+        self.set_record(rec, r);
+        self.unlink_record(r.badge);
+        self.set_aspace_cap(rec, 0);
+        self.take_pressure(rec)
+    }
+
+    /// One batch of the teardown of the dying record keyed by `badge`
+    /// ([`Self::begin_teardown`]): at most `budget.steps` steps, none begun
+    /// once the quiescence checks have spent `budget.cost`, each check
+    /// costing `cost` of its run. The batch ends at a step after which a
+    /// memory object waits to retire ([`Self::retiring_object`]), so a batch
+    /// begun with none waiting queues one object at most, which the caller
+    /// retires whole before the next batch. Each step takes the head of a
+    /// list, or the lowest-based region of its region tree, so the record
+    /// needs no cursor, in this order: a handle state it owns
+    /// ([`Self::drop_first_owned`]); a registration it made
+    /// ([`Self::drop_first_limit`]), `release` taking each cap the two free;
+    /// a frame of its frame list, taken back with its grant link; a leaf of
+    /// its first region's chunk table, cut from the top, or the region, taken
+    /// out of the tree and freed with its commitment once its table is empty
+    /// ([`Self::cut_dying_region`]); and last the record, unindexed and
+    /// freed with its caps slot, and its reference on its budget node
+    /// dropped. Every run taken back is pooled or deferred as `quiescent`
+    /// decides ([`retire`]). Between batches the record is a valid record
+    /// holding less, whose pages stay charged to its node until a batch takes
+    /// them back. Returns [`Teardown::More`] while the record is left,
+    /// [`Teardown::Gone`] once no dying record has the badge.
+    pub fn teardown(
         &mut self,
         badge: u64,
+        budget: TeardownBudget,
+        cost: impl Fn(&FreeRun) -> u64,
         mut quiescent: impl FnMut(&FreeRun) -> bool,
         mut release: impl FnMut(u64),
-    ) -> Option<(ProcessRecord, ProcessCaps)>
+    ) -> Teardown
     {
-        let rec = self.find(badge)?;
-        self.drop_owned_handles(rec, &mut release);
-        self.drop_limits(rec, &mut release);
-        let rec = self.index.remove(&mut self.arena, badge)?;
-        self.reclaim_all(rec, &mut quiescent);
-        let r = self.record(rec);
-        let c = self.caps(rec);
-        self.arena.free(rec);
-        let r = r?;
-        self.arena.free(r.caps);
-        budget::unref(&mut self.arena, r.budget);
-        Some((r, c?))
+        let Some(rec) = self.find_dying(badge)
+        else
+        {
+            return Teardown::Gone;
+        };
+        let left = Cell::new(budget.cost);
+        let mut checked = |run: &FreeRun| {
+            left.set(left.get().saturating_sub(cost(run)));
+            quiescent(run)
+        };
+        let mut steps = budget.steps;
+        while steps > 0 && left.get() > 0
+        {
+            let (Some(r), Some(caps)) = (self.record(rec), self.caps(rec))
+            else
+            {
+                return Teardown::Gone;
+            };
+            if caps.handles != NODE_NULL
+            {
+                steps = steps.saturating_sub(1);
+                self.drop_first_owned(rec, caps.handles, &mut release);
+            }
+            else if caps.limits != NODE_NULL
+            {
+                steps = steps.saturating_sub(1);
+                self.drop_first_limit(rec, caps.limits, &mut release);
+            }
+            else if let Node::Frame(f) = self.arena.get(r.frame_head).node
+            {
+                steps = steps.saturating_sub(1);
+                self.return_first_frame(rec, &r, &f, &mut checked);
+            }
+            else if let Some(reg) = self.first_region(rec)
+                && self.region_node(reg).is_some()
+            {
+                self.cut_dying_region(rec, reg, &mut steps, &left, &mut checked);
+            }
+            else
+            {
+                let _ = self.index.remove(&mut self.arena, badge);
+                self.arena.free(rec);
+                self.arena.free(r.caps);
+                budget::unref(&mut self.arena, r.budget);
+                return Teardown::Gone;
+            }
+            if self.retiring != NODE_NULL
+            {
+                break;
+            }
+        }
+        Teardown::More
+    }
+
+    /// Take the first frame of the frame list of `rec`, `f`, back, with its
+    /// grant link, pooled or deferred as `quiescent` decides ([`retire`]).
+    fn return_first_frame(
+        &mut self,
+        rec: NodeIdx,
+        r: &ProcessRecord,
+        f: &FrameDesc,
+        quiescent: &mut impl FnMut(&FreeRun) -> bool,
+    )
+    {
+        if let Some(link) = self.grant_link(r.badge, f.region_id)
+        {
+            self.drop_link(link);
+        }
+        let idx = self.detach_frame(rec, r.frame_head);
+        let charged = self.unhold(r, f);
+        retire(
+            &mut self.arena,
+            &mut self.pool,
+            &mut self.deferred,
+            idx,
+            f,
+            charged,
+            quiescent,
+        );
+    }
+
+    /// Steps of a teardown on the first region of the dying record `rec`, in
+    /// slot `reg`: cut leaves off its chunk table from the top
+    /// ([`Self::cut_top`]), each a step taken from `steps`, until `steps` or
+    /// the cost `left` is spent; lower the region's length to the chunk past
+    /// the highest leaf left; and, with the table empty, free the region,
+    /// within the step that cut its last leaf, or a step of its own for a
+    /// region found with no leaf. Between steps the region is a valid region
+    /// of its new length.
+    fn cut_dying_region(
+        &mut self,
+        rec: NodeIdx,
+        reg: NodeIdx,
+        steps: &mut u64,
+        left: &Cell<u64>,
+        quiescent: &mut impl FnMut(&FreeRun) -> bool,
+    )
+    {
+        let Some((leaves, len)) = self.cut_top(
+            rec,
+            reg,
+            0,
+            |len, top| len.min(top.saturating_mul(CHUNK_BYTES)),
+            quiescent,
+            || {
+                *steps = steps.saturating_sub(1);
+                *steps > 0 && left.get() > 0
+            },
+        )
+        else
+        {
+            return;
+        };
+        if len == 0 && leaves == 0
+        {
+            *steps = steps.saturating_sub(1);
+        }
+    }
+
+    /// Lower the top of the region `reg` of `rec` to `new_len` bytes, for
+    /// any kind of region, and free it at 0: one call of an
+    /// `UNREGISTER_REGION` cut into spans (services/memmgr/docs/ipc-interface.md
+    /// § Label 9). The chunks at or past the chunk `new_len` falls in are cut
+    /// from the chunk table ([`Self::cut_top`]), each run of theirs taken back,
+    /// pooled or deferred as `quiescent` decides, and the commitment of the
+    /// pages cut released; at 0 the region, its table and the rest of its
+    /// commitment go as [`Self::remove_region`] frees them. memmgr unmaps the
+    /// pages cut first, reclaiming their page tables, so their mappings keep no
+    /// run deferred. Returns the region's length now.
+    ///
+    /// # Errors
+    /// [`ResizeError::NoRegion`] when `reg` is not one of `rec`'s regions, and
+    /// [`ResizeError::Length`] for a `new_len` past the length, or neither 0
+    /// nor a chunk multiple. Nothing changes then.
+    pub fn cut_region(
+        &mut self,
+        rec: NodeIdx,
+        reg: NodeIdx,
+        new_len: u64,
+        mut quiescent: impl FnMut(&FreeRun) -> bool,
+    ) -> Result<u64, ResizeError>
+    {
+        let have = self.own_region(rec, reg).ok_or(ResizeError::NoRegion)?;
+        if new_len > have.region().len || !new_len.is_multiple_of(CHUNK_BYTES)
+        {
+            return Err(ResizeError::Length);
+        }
+        let keep = new_len / crate::CHUNK_BYTES;
+        self.cut_top(rec, reg, keep, |_, _| new_len, &mut quiescent, || true)
+            .map(|(_, len)| len)
+            .ok_or(ResizeError::NoRegion)
+    }
+
+    /// Cut leaves off the top of the chunk table of the region in slot `reg`
+    /// of `rec`, none below the chunk `keep` ([`chunk::cut`]), until `more`
+    /// returns `false` after a leaf: each chunk's runs and store taken back as
+    /// [`retire_entry`] takes them, charged to `rec`'s budget node, and
+    /// accounted as [`Self::settle`] accounts them. Then set the region's
+    /// length to `len_of` of its length and the chunk past the highest leaf
+    /// left, releasing the commitment of the pages cut ([`Self::uncommit_cut`]);
+    /// at length 0 free the region, out of `rec`'s region tree, and the rest
+    /// of its commitment, as [`Self::release_region`] does. Returns the leaves
+    /// cut and the length, `None`, changing nothing, when `reg` holds no
+    /// region of a record `rec`.
+    fn cut_top(
+        &mut self,
+        rec: NodeIdx,
+        reg: NodeIdx,
+        keep: u64,
+        len_of: impl FnOnce(u64, u64) -> u64,
+        quiescent: &mut impl FnMut(&FreeRun) -> bool,
+        mut more: impl FnMut() -> bool,
+    ) -> Option<(u64, u64)>
+    {
+        let mut node = self.region_node(reg)?;
+        let charged = self.record(rec)?.budget;
+        let height = chunk::table_height(chunk_count(&node.region()));
+        let mut released = Released::default();
+        let mut leaves: u64 = 0;
+        let top = {
+            let Self {
+                arena,
+                pool,
+                deferred,
+                slots,
+                ..
+            } = self;
+            chunk::cut(arena, &mut node.table, height, keep, |arena, entry| {
+                retire_entry(
+                    arena,
+                    pool,
+                    deferred,
+                    slots,
+                    entry,
+                    charged,
+                    quiescent,
+                    &mut released,
+                );
+                leaves = leaves.saturating_add(1);
+                more()
+            })
+        };
+        self.count_resident(rec, &node, 0, released.resident);
+        let commitment = self.commit_at(node.commit);
+        self.settle(rec, charged, released, Commit::of(commitment));
+        let len = len_of(node.region().len, top);
+        let cut = node.region().len.saturating_sub(len) / PAGE_SIZE;
+        if let Some(c) = commitment
+        {
+            let zero = self.uncommit_cut(charged, &c, cut, &released);
+            if len == 0
+            {
+                budget::uncharge(&mut self.arena, charged, c.pt_left);
+                *self.promised.get_mut() = self
+                    .promised()
+                    .saturating_sub(c.pt_left.saturating_add(c.meta_left));
+                self.arena.free(node.commit);
+                if let Some(source) = c.source
+                    && !zero
+                {
+                    self.detach(source.object);
+                }
+            }
+        }
+        if len == 0
+        {
+            if let Some(mut now) = self.record(rec)
+            {
+                now.region_root =
+                    aa::remove::<RegionNode, _>(&mut self.arena, now.region_root, reg);
+                self.set_record(rec, now);
+            }
+            self.arena.free(reg);
+        }
+        else
+        {
+            node.set_len(len);
+            self.arena.set_node(reg, Node::Region(node));
+        }
+        Some((leaves, len))
+    }
+
+    /// The accounting of a dying region's teardown for the `cut` pages its
+    /// last cut took off its top, `released` holding what the cut's chunks
+    /// gave back, under its commitment `c`, charged to `charged`
+    /// ([`Self::cut_dying_region`]): the commitment of the pages cut, as
+    /// [`Self::shrink_region`] releases it, and the span of its zero frame.
+    /// Returns whether the commitment's source has a zero frame.
+    fn uncommit_cut(
+        &mut self,
+        charged: NodeIdx,
+        c: &Commitment,
+        cut: u64,
+        released: &Released,
+    ) -> bool
+    {
+        // The chunks cut lay in the pages cut, so the pages that held
+        // data, in runs or in the store, are at most those; `promised`
+        // held every page cut that held no run, the evicted ones among
+        // them, whose charge went with them ([`Self::settle`]). A shared
+        // attachment promised no data page: it never takes one.
+        let unbacked = cut.saturating_sub(released.run_pages.saturating_add(released.swapped));
+        budget::uncharge(&mut self.arena, charged, unbacked);
+        let unpromised = match c.source
+        {
+            Some(Attachment {
+                share: Share::Shared,
+                ..
+            }) => 0,
+            Some(Attachment {
+                share: Share::Private,
+                ..
+            })
+            | None => cut.saturating_sub(released.run_pages),
+        };
+        *self.promised.get_mut() = self.promised().saturating_sub(unpromised);
+        // An attachment's pages are those it added to its zero frame's
+        // span, so those cut leave it.
+        let zero = c
+            .source
+            .and_then(|s| self.zero_frame(s.object).map(|z| (s.object, z)));
+        if let Some((object, z)) = zero
+        {
+            let span = z.span.saturating_sub(cut);
+            self.arena
+                .set_node(object, Node::ZeroFrame(ZeroFrame { span, ..z }));
+        }
+        zero.is_some()
     }
 
     // ── Memory objects ──────────────────────────────────────────────────────
@@ -2121,10 +2658,13 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             | Node::Commit(_)
             | Node::Handle(_)
             | Node::Limit(_)
+            | Node::Badge(_)
+            | Node::Owned(_)
             | Node::Disk(_)
             | Node::ZeroFrame(_)
             | Node::Reclaim(_)
             | Node::Cache(_)
+            | Node::Grant(_)
             | Node::Cells(_)
             | Node::Holder(_) => None,
         }
@@ -2141,32 +2681,139 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     }
 
     /// The frame of the frame list of `rec` that the grant `region_id`
-    /// returned, with its slot; `None` for [`NO_REGION_ID`] or an id that
-    /// names no frame of `rec`.
+    /// returned, with its slot, found through the grant index; `None` for
+    /// [`NO_REGION_ID`], an id that names no grant of `rec`, or a grant
+    /// sealed into an object.
     #[must_use]
     pub fn granted_frame(&self, rec: NodeIdx, region_id: u64) -> Option<(NodeIdx, FrameDesc)>
+    {
+        let r = self.record(rec)?;
+        let link = self.grant_link(r.badge, region_id)?;
+        let idx = self.link(link)?.frame;
+        if let Node::Frame(f) = self.arena.get(idx).node
+        {
+            Some((idx, f))
+        }
+        else
+        {
+            None
+        }
+    }
+
+    /// The slot of the grant index's link of the grant `region_id` of the
+    /// process `owner`, not sealed; `None` for [`NO_REGION_ID`] or an id
+    /// that names no grant of `owner`. A lookup in the grant index, so it
+    /// reads its bucket's chain, whatever grants `owner` holds.
+    fn grant_link(&self, owner: u64, region_id: u64) -> Option<NodeIdx>
     {
         if region_id == NO_REGION_ID
         {
             return None;
         }
-        let mut cur = self.record(rec)?.frame_head;
-        while let Node::Frame(f) = self.arena.get(cur).node
+        self.grants.find_by(&self.arena, grant_key(owner, region_id), |n| {
+            matches!(n, Node::Grant(g) if g.owner == owner && g.region_id == region_id && !g.sealed)
+        })
+    }
+
+    /// The slot of the sealed link of the grant `region_id` of the process
+    /// `owner` whose frame is the slot `frame` ([`Self::seal_object`]);
+    /// `None` for [`NO_REGION_ID`].
+    fn sealed_link(&self, owner: u64, region_id: u64, frame: NodeIdx) -> Option<NodeIdx>
+    {
+        if region_id == NO_REGION_ID
         {
-            if f.region_id == region_id
-            {
-                return Some((cur, f));
-            }
-            cur = self.arena.get(cur).next;
+            return None;
         }
-        None
+        self.grants
+            .find_by(&self.arena, grant_key(owner, region_id), |n| {
+                matches!(n, Node::Grant(g)
+                if g.owner == owner && g.region_id == region_id && g.sealed && g.frame == frame)
+            })
+    }
+
+    /// The grant link in slot `link`.
+    fn link(&self, link: NodeIdx) -> Option<GrantLink>
+    {
+        if let Node::Grant(g) = self.arena.get(link).node
+        {
+            Some(g)
+        }
+        else
+        {
+            None
+        }
+    }
+
+    /// Unindex the grant link in slot `link` and free its slot.
+    fn drop_link(&mut self, link: NodeIdx)
+    {
+        if let Some(g) = self.link(link)
+        {
+            let _ = self
+                .grants
+                .remove_slot(&mut self.arena, grant_key(g.owner, g.region_id), link);
+            self.arena.free(link);
+        }
+    }
+
+    /// Take the frame in slot `idx` off the frame list of `rec` in constant
+    /// time, and return the slot that holds it then, off the list: `idx` when
+    /// it is the head; else the head's slot, the head's frame taking its place
+    /// in `idx`, with the head's grant link, when it is a grant, pointed at
+    /// `idx`. The list's order below the head changes, its frames do not.
+    /// `idx` MUST be on the list of `rec`; nothing changes when `rec` holds
+    /// no record.
+    fn detach_frame(&mut self, rec: NodeIdx, idx: NodeIdx) -> NodeIdx
+    {
+        let Some(mut r) = self.record(rec)
+        else
+        {
+            return idx;
+        };
+        let head = r.frame_head;
+        let taken = self.arena.get(idx);
+        if head == idx
+        {
+            r.frame_head = taken.next;
+            self.set_record(rec, r);
+            self.arena.set_next(idx, NODE_NULL);
+            return idx;
+        }
+        let top = self.arena.get(head);
+        // The head's link is found before the move, while the frame it names
+        // is still at the head.
+        let head_link = if let Node::Frame(f) = top.node
+        {
+            self.grant_link(r.badge, f.region_id)
+        }
+        else
+        {
+            None
+        };
+        self.arena.set_node(idx, top.node);
+        self.arena.set_node(head, taken.node);
+        self.arena.set_next(head, NODE_NULL);
+        r.frame_head = top.next;
+        self.set_record(rec, r);
+        if let Some(link) = head_link
+            && let Some(g) = self.link(link)
+        {
+            self.arena
+                .set_node(link, Node::Grant(GrantLink { frame: idx, ..g }));
+        }
+        head
     }
 
     /// Seal the frames of `rec` that the grants `region_ids` returned into a
     /// new memory object keyed by `key` (a badge no slot is keyed by), its
     /// pages in the order of the ids, owned by `rec` and live. The frames
     /// leave the record's frame list and keep their charge on its budget node,
-    /// which the object names. That no process can still write a frame (the
+    /// which the object names; their grant links stay in the grant index,
+    /// marked sealed, so no lookup finds them, for as long as the frames are
+    /// the object's: [`Self::retire_drained`] frees them with the frames, and
+    /// [`Self::unseal_object`] clears the marks, so an undone seal takes no
+    /// slot. That
+    /// no process can still write a frame (the
     /// caller's quiescence check) is the caller's to establish first, and so
     /// is memmgr's own read-only mapping of the frames, in object page order,
     /// from `own_va`, a span of [`Self::take_object_va`]: each frame's `va`
@@ -2177,9 +2824,9 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// names no frame of `rec` or a grant charged to a node handle's node
     /// ([`FrameDesc::charge`]), whose charge an object could not carry, or an
     /// id named twice;
-    /// [`SealError::NoSlot`] when the arena has no free slot outside its
-    /// reserve for the object or the index no bucket storage. Nothing changes
-    /// then.
+    /// [`SealError::NoSlot`] when the arena has fewer than the [`HANDLE_SLOTS`]
+    /// free slots outside its reserve the object and its owned link take, or
+    /// the index no bucket storage. Nothing changes then.
     pub fn seal_object(
         &mut self,
         rec: NodeIdx,
@@ -2189,7 +2836,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     ) -> Result<NodeIdx, SealError>
     {
         let r = self.record(rec).ok_or(SealError::NoRecord)?;
-        let caps = self.caps(rec).ok_or(SealError::NoRecord)?;
+        self.caps(rec).ok_or(SealError::NoRecord)?;
         if region_ids.is_empty()
         {
             return Err(SealError::Grants);
@@ -2205,10 +2852,14 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
                 return Err(SealError::Grants);
             }
         }
+        if self.arena.available() < HANDLE_SLOTS
+        {
+            return Err(SealError::NoSlot);
+        }
         let object = Node::Object(MemObject {
             key,
             owner: r.badge,
-            owned_next: caps.handles,
+            owned: NODE_NULL,
             runs: NODE_NULL,
             budget: r.budget,
             attached: 0,
@@ -2224,6 +2875,13 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             self.arena.free(obj);
             return Err(SealError::NoSlot);
         }
+        let Some(link) = self.link_owned(rec, obj)
+        else
+        {
+            let _ = self.index.remove(&mut self.arena, key);
+            self.arena.free(obj);
+            return Err(SealError::NoSlot);
+        };
         // Each frame's address in memmgr's own view, in the order of the ids.
         let mut va = own_va;
         for &id in region_ids
@@ -2235,28 +2893,42 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             }
         }
         // The last id's frame first, each put at the head, so the list runs in
-        // the order of the ids.
+        // the order of the ids. Each link is marked as its frame leaves the
+        // list, so a later detach, which re-points only the head's unsealed
+        // link, leaves it alone.
         let mut runs = NODE_NULL;
         for &id in region_ids.iter().rev()
         {
-            if let Some((idx, _)) = self.granted_frame(rec, id)
+            if let Some(link) = self.grant_link(r.badge, id)
+                && let Some(g) = self.link(link)
             {
-                self.unlink_frame(rec, idx);
+                let idx = self.detach_frame(rec, g.frame);
                 self.arena.set_next(idx, runs);
                 runs = idx;
+                self.arena.set_node(
+                    link,
+                    Node::Grant(GrantLink {
+                        frame: idx,
+                        sealed: true,
+                        ..g
+                    }),
+                );
             }
         }
-        self.set_object(obj, |o| o.runs = runs);
-        self.update_caps(rec, |c| c.handles = obj);
+        self.set_object(obj, |o| {
+            o.runs = runs;
+            o.owned = link;
+        });
         Ok(obj)
     }
 
     /// Undo the seal of the memory object `obj`, which no region attaches,
     /// whose reply did not reach its sealer `rec`: its frames go back onto
     /// the record's frame list under the region ids they had, still charged,
-    /// each with `va` the caller-owned-mapping marker a grant carries, so the
+    /// each with `va` the caller-owned-mapping marker a grant carries, and
+    /// their grant links lose the sealed mark, so the
     /// sealer holds its grants as before the seal and a repeat of the call
-    /// finds them. memmgr unmaps its own view of them first, and gives its span
+    /// finds them; no slot is taken. memmgr unmaps its own view of them first, and gives its span
     /// back to the object zone ([`Self::give_object_va`]) once that unmap
     /// holds. Returns `false`, changing nothing, when `obj` holds no live object of
     /// `rec` or one a region attaches.
@@ -2272,7 +2944,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             return false;
         }
         let _ = self.index.remove(&mut self.arena, o.key);
-        self.unlink_owned(rec, obj, o.owned_next);
+        self.unlink_owned(o.owner, o.owned);
         let Some(mut r) = self.record(rec)
         else
         {
@@ -2282,6 +2954,12 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         while let Node::Frame(f) = self.arena.get(cur).node
         {
             let next = self.arena.get(cur).next;
+            if let Some(link) = self.sealed_link(o.owner, f.region_id, cur)
+                && let Some(g) = self.link(link)
+            {
+                self.arena
+                    .set_node(link, Node::Grant(GrantLink { sealed: false, ..g }));
+            }
             self.arena.set_node(cur, Node::Frame(FrameDesc { va, ..f }));
             self.arena.set_next(cur, r.frame_head);
             r.frame_head = cur;
@@ -2290,35 +2968,6 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         self.set_record(rec, r);
         self.arena.free(obj);
         true
-    }
-
-    /// Take the frame slot `idx` off the frame list of `rec`, leaving the
-    /// slot and its charge as they are.
-    fn unlink_frame(&mut self, rec: NodeIdx, idx: NodeIdx)
-    {
-        let Some(mut r) = self.record(rec)
-        else
-        {
-            return;
-        };
-        let next = self.arena.get(idx).next;
-        if r.frame_head == idx
-        {
-            r.frame_head = next;
-            self.set_record(rec, r);
-            return;
-        }
-        let mut cur = r.frame_head;
-        while let Node::Frame(_) = self.arena.get(cur).node
-        {
-            let after = self.arena.get(cur).next;
-            if after == idx
-            {
-                self.arena.set_next(cur, next);
-                return;
-            }
-            cur = after;
-        }
     }
 
     /// Rewrite the memory object in slot `obj` with `f`; a slot that holds
@@ -2413,13 +3062,10 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             return false;
         };
         let _ = self.index.remove(&mut self.arena, o.key);
-        if let Some(rec) = self.find(o.owner)
-        {
-            self.unlink_owned(rec, obj, o.owned_next);
-        }
+        self.unlink_owned(o.owner, o.owned);
         self.set_object(obj, |o| {
             o.live = false;
-            o.owned_next = NODE_NULL;
+            o.owned = NODE_NULL;
         });
         if o.attached == 0
         {
@@ -2446,21 +3092,22 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     }
 
     /// Put the memory object `obj`, which nothing names any more, on the list
-    /// of objects to retire, chained through its `owned_next`, which its
-    /// owner's list no longer uses.
+    /// of objects to retire, chained through its `owned`, which names no link
+    /// on its owner's list any more.
     fn queue_retire(&mut self, obj: NodeIdx)
     {
         let next = self.retiring;
-        self.set_object(obj, |o| o.owned_next = next);
+        self.set_object(obj, |o| o.owned = next);
         self.retiring = obj;
     }
 
     /// The first memory object nothing names any more, with the span of
     /// memmgr's own view of its frames, `(slot, own_va, pages)`: memmgr
-    /// unmaps that span from its address space, so no mapping of its own
-    /// keeps a frame from the quiescence check, then retires the object
-    /// ([`Self::retire_object`]) and gives the span back
-    /// ([`Self::give_object_va`]). `None` when no object waits.
+    /// takes it off the list ([`Self::take_retiring`]), unmaps that span from
+    /// its address space, so no mapping of its own keeps a frame from the
+    /// quiescence check, gives the span back ([`Self::give_object_va`]), and
+    /// puts the object on the list whose frames go to the pool
+    /// ([`Self::drain_object`]). `None` when no object waits.
     #[must_use]
     pub fn retiring_object(&self) -> Option<(NodeIdx, u64, u64)>
     {
@@ -2470,6 +3117,91 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             self.object_va(self.retiring),
             self.object_pages(self.retiring),
         ))
+    }
+
+    /// Take the first memory object nothing names any more off the list of
+    /// those to retire, with the span of its view ([`Self::retiring_object`]).
+    /// memmgr unmaps that span, then hands the object to
+    /// [`Self::drain_object`].
+    pub fn take_retiring(&mut self) -> Option<(NodeIdx, u64, u64)>
+    {
+        let first = self.retiring_object()?;
+        self.retiring = self.object(first.0).map_or(NODE_NULL, |o| o.owned);
+        Some(first)
+    }
+
+    /// Put the memory object `obj`, taken off the list of those to retire
+    /// ([`Self::take_retiring`]) and its view unmapped, on the list whose
+    /// frames go to the pool ([`Self::retire_drained`]).
+    pub fn drain_object(&mut self, obj: NodeIdx)
+    {
+        let next = self.draining;
+        if self.object(obj).is_some()
+        {
+            self.set_object(obj, |o| o.owned = next);
+            self.draining = obj;
+        }
+    }
+
+    /// Retire the frames of the memory objects whose view memmgr has unmapped
+    /// ([`Self::drain_object`]), at most `budget.steps` steps, none begun
+    /// once the quiescence checks have spent `budget.cost`, each check costing
+    /// `cost` of its run. A step takes the first frame of the first object:
+    /// the frame moves to the free pool, its charge on the object's budget
+    /// node released, when `quiescent` accepts it, else to the deferred list,
+    /// still charged ([`retire`]), and its sealed grant link is freed
+    /// ([`Self::seal_object`]); or it frees an object left with no frame.
+    /// Returns the steps taken.
+    pub fn retire_drained(
+        &mut self,
+        budget: TeardownBudget,
+        cost: impl Fn(&FreeRun) -> u64,
+        mut quiescent: impl FnMut(&FreeRun) -> bool,
+    ) -> u64
+    {
+        let mut left = budget.cost;
+        let mut taken: u64 = 0;
+        while taken < budget.steps && left > 0
+        {
+            let obj = self.draining;
+            let Some(o) = self.object(obj)
+            else
+            {
+                // An entry that is no object cannot arise; cut the list there
+                // rather than loop on it.
+                self.draining = NODE_NULL;
+                break;
+            };
+            taken = taken.saturating_add(1);
+            let cur = o.runs;
+            let Node::Frame(frame) = self.arena.get(cur).node
+            else
+            {
+                self.draining = o.owned;
+                self.arena.free(obj);
+                continue;
+            };
+            let next = self.arena.get(cur).next;
+            self.set_object(obj, |o| o.runs = next);
+            if let Some(link) = self.sealed_link(o.owner, frame.region_id, cur)
+            {
+                self.drop_link(link);
+            }
+            let mut checked = |run: &FreeRun| {
+                left = left.saturating_sub(cost(run));
+                quiescent(run)
+            };
+            retire(
+                &mut self.arena,
+                &mut self.pool,
+                &mut self.deferred,
+                cur,
+                &frame,
+                o.budget,
+                &mut checked,
+            );
+        }
+        taken
     }
 
     /// The first address of memmgr's own view of the frames of the memory
@@ -2482,45 +3214,6 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             first = first.or(Some(f.va));
         });
         first.unwrap_or(0)
-    }
-
-    /// Free the memory object `obj`, first on the list of objects to retire
-    /// ([`Self::retiring_object`]), once memmgr has unmapped its own view of
-    /// it: each of its frames moves to the free pool, its charge on the
-    /// object's budget node released, when `quiescent` accepts it, else to
-    /// the deferred list, still charged ([`retire`]). Giving its span back to
-    /// the object zone ([`Self::give_object_va`]) is memmgr's, once its unmap
-    /// of the span holds. Returns `false`, changing nothing, when `obj` is not
-    /// the first object to retire.
-    pub fn retire_object(
-        &mut self,
-        obj: NodeIdx,
-        mut quiescent: impl FnMut(&FreeRun) -> bool,
-    ) -> bool
-    {
-        let Some(o) = self.object(obj).filter(|_| obj == self.retiring)
-        else
-        {
-            return false;
-        };
-        self.retiring = o.owned_next;
-        let mut cur = o.runs;
-        while let Node::Frame(frame) = self.arena.get(cur).node
-        {
-            let next = self.arena.get(cur).next;
-            retire(
-                &mut self.arena,
-                &mut self.pool,
-                &mut self.deferred,
-                cur,
-                &frame,
-                o.budget,
-                &mut quiescent,
-            );
-            cur = next;
-        }
-        self.arena.free(obj);
-        true
     }
 
     /// Add the span of `pages` pages at `va` to the free spans of memmgr's
@@ -2877,21 +3570,57 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         prior
     }
 
-    /// Call `f` with the cap of every pressure registration that `signal`
-    /// sends bits to, and those bits ([`PressureBits::for_signal`]).
-    pub fn for_each_pressure(&self, signal: PressureSignal, mut f: impl FnMut(u64, u64))
+    /// Start the pressure pass of each kind `signal` names, or start it again
+    /// from where the pass stands ([`PressurePass::note`]).
+    pub const fn note_pressure(&mut self, signal: PressureSignal)
     {
-        self.index.for_each(&self.arena, |rec| {
-            if let Some(c) = self.caps(rec)
-                && c.pressure != 0
+        self.pressure_pass.note(signal);
+    }
+
+    /// Whether a pressure pass runs ([`Self::pressure_step`]).
+    #[must_use]
+    pub const fn pressure_due(&self) -> bool
+    {
+        self.pressure_pass.due()
+    }
+
+    /// At most `steps` steps of the pressure pass over the record tree, each
+    /// a record visited or the pass's wrap past the last: `f` is called with
+    /// the cap of each registration visited that its signal sends bits to,
+    /// and those bits ([`PressureBits::for_signal`]). Returns the steps
+    /// taken, fewer than `steps` once the pass ends.
+    pub fn pressure_step(&mut self, steps: u64, mut f: impl FnMut(u64, u64)) -> u64
+    {
+        let mut taken: u64 = 0;
+        while taken < steps
+        {
+            let mut pass = self.pressure_pass;
+            let step = pass.step(|after| {
+                self.record_link_after(after)
+                    .map(|(badge, link)| (badge, link.record()))
+            });
+            self.pressure_pass = pass;
+            match step
             {
-                let bits = c.pressure_bits.for_signal(signal);
-                if bits != 0
+                PassStep::Idle => break,
+                PassStep::Wrapped =>
+                {}
+                PassStep::Visit(rec, signal) =>
                 {
-                    f(c.pressure, bits);
+                    if let Some(c) = self.caps(rec)
+                        && c.pressure != 0
+                    {
+                        let bits = c.pressure_bits.for_signal(signal);
+                        if bits != 0
+                        {
+                            f(c.pressure, bits);
+                        }
+                    }
                 }
             }
-        });
+            taken = taken.saturating_add(1);
+        }
+        taken
     }
 
     /// Account `frame` to `rec`, charged to its budget node. Returns `false`
@@ -2918,11 +3647,13 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// held by memmgr's `cap_slot`, to `rec`, marked with `va` (the
     /// service's caller-owned-mapping marker) and the record's next region
     /// id, which it returns for the grant reply. The grant is charged to the
-    /// budget node `charge`, a node with handle state, on whose holder list
+    /// budget node `charge`, a node with handle state, in whose holder tree
     /// `rec` is counted ([`HolderLink`]), or to the record's own node for
-    /// [`NODE_NULL`]. `None` when the arena has no free slot outside its
-    /// reserve, `charge` is a node without handle state, or the record's id
-    /// sequence is spent; nothing changes then.
+    /// [`NODE_NULL`]. The grant takes two slots: its frame, and its link in the
+    /// grant index ([`GrantLink`]). `None` when the arena has no two free
+    /// slots outside its reserve, the grant index has no bucket storage,
+    /// `charge` is a node without handle state, or the record's id sequence
+    /// is spent; nothing changes then.
     pub fn push_grant(
         &mut self,
         rec: NodeIdx,
@@ -2945,8 +3676,31 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             charge,
         };
         let idx = self.arena.alloc(Node::Frame(frame), r.frame_head)?;
+        let link = GrantLink {
+            owner: r.badge,
+            region_id,
+            frame: idx,
+            sealed: false,
+        };
+        let Some(link) = self.arena.alloc(Node::Grant(link), NODE_NULL)
+        else
+        {
+            self.arena.free(idx);
+            return None;
+        };
         if charge != NODE_NULL && !self.note_holder(charge, r.badge)
         {
+            self.arena.free(link);
+            self.arena.free(idx);
+            return None;
+        }
+        if !self.grants.insert(&mut self.arena, link)
+        {
+            if charge != NODE_NULL
+            {
+                self.drop_holder_frame(charge, r.badge);
+            }
+            self.arena.free(link);
             self.arena.free(idx);
             return None;
         }
@@ -2998,8 +3752,8 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         }
     }
 
-    /// Take the frame `f` off the count of its holder, the record `r`, on the
-    /// holder list of its charge node ([`Ledger::drop_holder_frame`]), and
+    /// Take the frame `f` off the count of its holder, the record `r`, in the
+    /// holder tree of its charge node ([`Ledger::drop_holder_frame`]), and
     /// return the node it is charged to ([`Ledger::charged_node`]), for the
     /// caller to release the charge from.
     fn unhold(&mut self, r: &ProcessRecord, f: &FrameDesc) -> NodeIdx
@@ -3011,9 +3765,9 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         Self::charged_node(r, f)
     }
 
-    /// Undo the most recent [`Ledger::push_frame`] on `rec`, releasing its
-    /// charge, and return the descriptor. The frame's cap is the caller's to
-    /// return to the pool.
+    /// Undo the most recent [`Ledger::push_frame`] or [`Ledger::push_grant`]
+    /// on `rec`, releasing its charge, and a grant's link, and return the
+    /// descriptor. The frame's cap is the caller's to return to the pool.
     pub fn pop_frame(&mut self, rec: NodeIdx) -> Option<FrameDesc>
     {
         let mut r = self.record(rec)?;
@@ -3023,6 +3777,10 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         {
             return None;
         };
+        if let Some(link) = self.grant_link(r.badge, f.region_id)
+        {
+            self.drop_link(link);
+        }
         self.arena.free(r.frame_head);
         r.frame_head = slot.next;
         self.set_record(rec, r);
@@ -3066,7 +3824,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         Ok(idx)
     }
 
-    /// Put `region` first on the region list of `rec` with an empty chunk
+    /// Insert `region` into the region tree of `rec` with an empty chunk
     /// table and, when `commitment` is given, a slot of its own for it.
     /// Returns the region's slot and the record's budget node; charging it is
     /// the caller's.
@@ -3085,19 +3843,9 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         {
             return Err(RegionError::NoRecord);
         };
-        let mut cur = r.region_head;
-        while let Some(have) = self.region_node(cur)
+        if self.region_overlaps(r.region_root, region.va_base, region.len, NODE_NULL)
         {
-            if regions_overlap(
-                region.va_base,
-                region.len,
-                have.region.va_base,
-                have.region.len,
-            )
-            {
-                return Err(RegionError::Overlap);
-            }
-            cur = self.arena.get(cur).next;
+            return Err(RegionError::Overlap);
         }
         let slots = if commitment.is_some() { 2 } else { 1 };
         if self.arena.available() < slots
@@ -3112,18 +3860,14 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
                 .ok_or(RegionError::NoSlot)?,
             None => NODE_NULL,
         };
-        let node = RegionNode {
-            region,
-            table: NODE_NULL,
-            commit: commit_slot,
-        };
-        let Some(idx) = self.arena.alloc(Node::Region(node), r.region_head)
+        let node = RegionNode::new(region, NODE_NULL, commit_slot);
+        let Some(idx) = self.arena.alloc(Node::Region(node), NODE_NULL)
         else
         {
             self.arena.free(commit_slot);
             return Err(RegionError::NoSlot);
         };
-        r.region_head = idx;
+        r.region_root = aa::insert::<RegionNode, _>(&mut self.arena, r.region_root, idx);
         self.set_record(rec, r);
         Ok((idx, r.budget))
     }
@@ -3132,16 +3876,42 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     #[must_use]
     pub fn region_based(&self, rec: NodeIdx, va_base: u64) -> Option<(NodeIdx, RegionNode)>
     {
-        let mut cur = self.record(rec)?.region_head;
-        while let Some(have) = self.region_node(cur)
-        {
-            if have.region.va_base == va_base
-            {
-                return Some((cur, have));
-            }
-            cur = self.arena.get(cur).next;
-        }
-        None
+        let root = self.record(rec)?.region_root;
+        let reg = aa::find::<RegionNode, _>(&self.arena, root, va_base)?;
+        self.region_node(reg).map(|have| (reg, have))
+    }
+
+    /// The slot of the region of `rec` with the lowest base, `None` when it has
+    /// none.
+    #[must_use]
+    pub fn first_region(&self, rec: NodeIdx) -> Option<NodeIdx>
+    {
+        aa::first::<RegionNode, _>(&self.arena, self.record(rec)?.region_root)
+    }
+
+    /// The region node in slot `reg` when it is one of `rec`'s regions: the
+    /// one `rec`'s region tree holds at its base.
+    fn own_region(&self, rec: NodeIdx, reg: NodeIdx) -> Option<RegionNode>
+    {
+        let have = self.region_node(reg)?;
+        let (at, _) = self.region_based(rec, have.region().va_base)?;
+        (at == reg).then_some(have)
+    }
+
+    /// Whether `[va_base, va_base + len)` meets a region of the tree rooted at
+    /// `root` other than `except`. Regions do not overlap, so only two can:
+    /// the last one based at or below `va_base`, and the first one based
+    /// above it.
+    fn region_overlaps(&self, root: NodeIdx, va_base: u64, len: u64, except: NodeIdx) -> bool
+    {
+        let below = aa::at_or_below::<RegionNode, _>(&self.arena, root, va_base);
+        let above = aa::above::<RegionNode, _>(&self.arena, root, va_base);
+        [below, above].into_iter().flatten().any(|reg| {
+            reg != except
+                && self.region_node(reg).is_some_and(|have| {
+                    regions_overlap(va_base, len, have.region().va_base, have.region().len)
+                })
+        })
     }
 
     /// The committed region `reg` of `rec` with its commitment, or why it is
@@ -3152,23 +3922,18 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         reg: NodeIdx,
     ) -> Result<(RegionNode, Commitment), ResizeError>
     {
-        let mut cur = self.record(rec).ok_or(ResizeError::NoRegion)?.region_head;
-        while let Some(have) = self.region_node(cur)
+        let have = self
+            .own_region(rec, reg)
+            .filter(|have| !have.unregistering())
+            .ok_or(ResizeError::NoRegion)?;
+        let c = self
+            .commit_at(have.commit)
+            .ok_or(ResizeError::NotCommitted)?;
+        if c.source.is_some()
         {
-            if cur == reg
-            {
-                let c = self
-                    .commit_at(have.commit)
-                    .ok_or(ResizeError::NotCommitted)?;
-                if c.source.is_some()
-                {
-                    return Err(ResizeError::Attached);
-                }
-                return Ok((have, c));
-            }
-            cur = self.arena.get(cur).next;
+            return Err(ResizeError::Attached);
         }
-        Err(ResizeError::NoRegion)
+        Ok((have, c))
     }
 
     /// Grow the committed region `reg` of `rec` to `new_len` bytes in place,
@@ -3193,8 +3958,8 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     ) -> Result<(), ResizeError>
     {
         let (mut node, c) = self.committed_region(rec, reg)?;
-        let old_len = node.region.len;
-        let base = node.region.va_base;
+        let old_len = node.region().len;
+        let base = node.region().va_base;
         if !new_len.is_multiple_of(PAGE_SIZE)
             || new_len < old_len
             || base.checked_add(new_len).is_none()
@@ -3210,30 +3975,26 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             new_len.saturating_sub(old_len),
         );
         let r = self.record(rec).ok_or(ResizeError::NoRegion)?;
-        let mut cur = r.region_head;
-        while let Some(have) = self.region_node(cur)
+        if self.region_overlaps(r.region_root, grown.0, grown.1, reg)
         {
-            if cur != reg && regions_overlap(grown.0, grown.1, have.region.va_base, have.region.len)
-            {
-                return Err(ResizeError::Overlap);
-            }
-            cur = self.arena.get(cur).next;
+            return Err(ResizeError::Overlap);
         }
         let new_region = DemandRegion {
             len: new_len,
-            ..node.region
+            ..node.region()
         };
+        let old_height = chunk::table_height(chunk_count(&node.region()));
         if !chunk::raise(
             &mut self.arena,
             &mut node.table,
-            chunk::table_height(chunk_count(&node.region)),
+            old_height,
             chunk::table_height(chunk_count(&new_region)),
         )
         {
             return Err(ResizeError::NoSlot);
         }
         let need = commit::regrow_need(old_len, c.high_len, new_len);
-        node.region = new_region;
+        node.set_len(new_len);
         self.arena.set_node(reg, Node::Region(node));
         self.set_commitment(
             reg,
@@ -3277,7 +4038,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     ) -> Result<(), ResizeError>
     {
         let (mut node, c) = self.committed_region(rec, reg)?;
-        let old_len = node.region.len;
+        let old_len = node.region().len;
         if new_len == 0 || !new_len.is_multiple_of(PAGE_SIZE) || new_len > old_len
         {
             return Err(ResizeError::Length);
@@ -3288,14 +4049,14 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         }
         let new_region = DemandRegion {
             len: new_len,
-            ..node.region
+            ..node.region()
         };
         let keep = chunk_count(&new_region);
         // A chunk the new top cuts stays whole: it may hold no page past it.
         let in_chunk = new_len % crate::CHUNK_BYTES / PAGE_SIZE;
         if in_chunk != 0
         {
-            let base = node.region.va_base.saturating_add(new_len);
+            let base = node.region().va_base.saturating_add(new_len);
             let past = u32::try_from(in_chunk).map_or(0, |p| {
                 self.chunk_at(reg, base)
                     .backed()
@@ -3308,7 +4069,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             }
         }
         let charged = self.record(rec).ok_or(ResizeError::NoRegion)?.budget;
-        let height = chunk::table_height(chunk_count(&node.region));
+        let height = chunk::table_height(chunk_count(&node.region()));
         let mut released = Released::default();
         {
             let Self {
@@ -3343,7 +4104,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             .saturating_sub(released.run_pages.saturating_add(released.swapped));
         let unpromised = cut.pages.saturating_sub(released.run_pages);
         let meta = cut.meta.min(c.meta_left);
-        node.region = new_region;
+        node.set_len(new_len);
         self.arena.set_node(reg, Node::Region(node));
         self.set_commitment(
             reg,
@@ -3414,7 +4175,10 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         len: u64,
     ) -> Result<(NodeIdx, DemandRegion), ResizeError>
     {
-        let (reg, region) = self.region_for(rec, va).ok_or(ResizeError::NoRegion)?;
+        let (reg, region) = self
+            .region_for(rec, va)
+            .filter(|&(reg, _)| self.region_node(reg).is_some_and(|n| !n.unregistering()))
+            .ok_or(ResizeError::NoRegion)?;
         if self.attachment(reg).is_some()
         {
             return Err(ResizeError::Attached);
@@ -3636,16 +4400,52 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     #[must_use]
     pub fn region_for(&self, rec: NodeIdx, va: u64) -> Option<(NodeIdx, DemandRegion)>
     {
-        let mut cur = self.record(rec)?.region_head;
-        while let Some(have) = self.region_node(cur)
+        let root = self.record(rec)?.region_root;
+        // Regions do not overlap, so only the last one based at or below `va`
+        // can hold it.
+        let reg = aa::at_or_below::<RegionNode, _>(&self.arena, root, va)?;
+        let region = self.region_node(reg)?.region();
+        region_contains(region.va_base, region.len, va).then_some((reg, region))
+    }
+
+    /// The region in slot `reg`, or `None` when the slot holds no region.
+    #[must_use]
+    pub fn region(&self, reg: NodeIdx) -> Option<DemandRegion>
+    {
+        self.region_node(reg).map(|node| node.region())
+    }
+
+    /// The slot of the region of `rec` an `UNREGISTER_REGION` of `[va_base,
+    /// va_base + len)` names, with its length: the region exactly matching
+    /// the range, or the region based at `va_base` that an earlier call of the
+    /// same unregistration cut to a length within `len`
+    /// ([`Self::mark_unregistering`]).
+    #[must_use]
+    pub fn region_to_unregister(
+        &self,
+        rec: NodeIdx,
+        va_base: u64,
+        len: u64,
+    ) -> Option<(NodeIdx, u64)>
+    {
+        self.region_based(rec, va_base)
+            .filter(|(_, have)| {
+                have.region().len == len || (have.unregistering() && have.region().len <= len)
+            })
+            .map(|(reg, have)| (reg, have.region().len))
+    }
+
+    /// Mark the region in slot `reg` as one an `UNREGISTER_REGION` has begun
+    /// to cut ([`RegionNode::unregistering`]): from then on it takes no
+    /// resize and no discard, and the calls after the first find it by its base
+    /// within the length they name ([`Self::region_to_unregister`]).
+    pub fn mark_unregistering(&mut self, reg: NodeIdx)
+    {
+        if let Some(mut node) = self.region_node(reg)
         {
-            if region_contains(have.region.va_base, have.region.len, va)
-            {
-                return Some((cur, have.region));
-            }
-            cur = self.arena.get(cur).next;
+            node.mark_unregistering();
+            self.arena.set_node(reg, Node::Region(node));
         }
-        None
     }
 
     /// The slot of the region of `rec` exactly matching `[va_base, va_base +
@@ -3653,16 +4453,9 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     #[must_use]
     pub fn region_exact(&self, rec: NodeIdx, va_base: u64, len: u64) -> Option<NodeIdx>
     {
-        let mut cur = self.record(rec)?.region_head;
-        while let Some(have) = self.region_node(cur)
-        {
-            if have.region.va_base == va_base && have.region.len == len
-            {
-                return Some(cur);
-            }
-            cur = self.arena.get(cur).next;
-        }
-        None
+        self.region_based(rec, va_base)
+            .filter(|(_, have)| have.region().len == len)
+            .map(|(reg, _)| reg)
     }
 
     /// The entry of the chunk of region `reg` holding `page_base`, which lies
@@ -3676,8 +4469,8 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             chunk::entry(
                 &self.arena,
                 node.table,
-                chunk::table_height(chunk_count(&node.region)),
-                chunk_index(&node.region, page_base),
+                chunk::table_height(chunk_count(&node.region())),
+                chunk_index(&node.region(), page_base),
             )
         })
     }
@@ -3695,11 +4488,11 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         let (i, _) = chunk::next_entry(
             &self.arena,
             node.table,
-            chunk::table_height(chunk_count(&node.region)),
-            chunk_index(&node.region, va),
+            chunk::table_height(chunk_count(&node.region())),
+            chunk_index(&node.region(), va),
         )?;
         Some(
-            node.region
+            node.region()
                 .va_base
                 .saturating_add(i.saturating_mul(CHUNK_BYTES)),
         )
@@ -3727,8 +4520,8 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         chunk::set_entry(
             &mut self.arena,
             &mut table,
-            chunk::table_height(chunk_count(&node.region)),
-            chunk_index(&node.region, page_base),
+            chunk::table_height(chunk_count(&node.region())),
+            chunk_index(&node.region(), page_base),
             entry.sweep(accessed),
         );
         true
@@ -3745,8 +4538,8 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             chunk::missing_slots(
                 &self.arena,
                 node.table,
-                chunk::table_height(chunk_count(&node.region)),
-                chunk_index(&node.region, page_base),
+                chunk::table_height(chunk_count(&node.region())),
+                chunk_index(&node.region(), page_base),
             )
         });
         path.saturating_add(1)
@@ -3825,7 +4618,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     {
         let charged = self.record(rec).ok_or(BackError::NoRecord)?.budget;
         let mut node = self.region_node(reg).ok_or(BackError::NoRegion)?;
-        let region = node.region;
+        let region = node.region();
         let end = u64::from(frame.page_count)
             .checked_mul(PAGE_SIZE)
             .and_then(|bytes| frame.va.checked_add(bytes))
@@ -3901,8 +4694,8 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         {
             return;
         };
-        let height = chunk::table_height(chunk_count(&node.region));
-        let index = chunk_index(&node.region, va);
+        let height = chunk::table_height(chunk_count(&node.region()));
+        let index = chunk_index(&node.region(), va);
         let entry = chunk::entry(&self.arena, node.table, height, index);
         let unpinned = entry.unpin();
         if unpinned == entry
@@ -3912,6 +4705,179 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         }
         self.arena.set_node(reg, Node::Region(node));
         self.count_entry(rec, &node, entry, unpinned);
+    }
+
+    /// Record a run for a demand fault on the chunk of region `reg` of `rec`
+    /// holding `page_base` with the ledger lock G held shared, as
+    /// [`Ledger::back_chunk_pinned`] records a run selected under an exclusive
+    /// hold: the first run of the calling thread's run cache `cache` becomes
+    /// the chunk's one run, charged to the budget node of `rec`, the chunk
+    /// pinned (`services/memmgr/docs/memory-pool.md` § Demand faults,
+    /// § Concurrency). Only the common fault is served: in an uncommitted
+    /// region, on an unbacked chunk of [`DEMAND_CHUNK_PAGES`] pages, the run
+    /// from the cache, the missing nodes of the chunk's path in the table from
+    /// `slots`, and a charge that both the max of every node of the record's
+    /// chain and the free pages outside `promised` admit, of which a charge
+    /// to a node outside the system reserve must leave `reserve`
+    /// ([`Self::growth_floor`]; [`Ledger::admit`]).
+    ///
+    /// The admission is all or nothing, each part one compare-and-swap that
+    /// checks its bound: the charge raises the chain's counts
+    /// ([`budget::reserve`]), and the run's pages leave the selectable pages
+    /// ([`FreePool::reserve_listed`]); a refusal of the second takes back the
+    /// first. Shared faults admitted at once thus never pass a max or the
+    /// floor together. The run's slot on the cache becomes its frame
+    /// descriptor, so the record takes no slot of the free list. Returns the
+    /// run's descriptor; the fault ends with [`Ledger::unpin_shared`] once
+    /// the run is mapped, or, under an exclusive hold, with
+    /// [`Ledger::unback_chunk`] when it is not.
+    ///
+    /// # Safety
+    /// The caller holds G, shared or exclusive, and the stripe of `rec`, so
+    /// no other thread reaches the record's region, chunk table or run lists;
+    /// `cache` is the calling thread's run cache and `slots` its slot cache,
+    /// which no other thread uses meanwhile. Every other write of the ledger
+    /// (a counters slot whole, a budget node, the pool's lists, another
+    /// thread's cache) is made only under an exclusive hold of G.
+    ///
+    /// # Errors
+    /// The [`Escalate`] that sends the fault to an exclusive hold; nothing
+    /// changes then.
+    pub unsafe fn fault_shared(
+        &self,
+        rec: NodeIdx,
+        reg: NodeIdx,
+        page_base: u64,
+        cache: NodeIdx,
+        slots: &mut SlotCache,
+        reserve: u64,
+    ) -> Result<FrameDesc, Escalate>
+    {
+        const PAGES: u64 = DEMAND_CHUNK_PAGES as u64;
+        let charged = self.record(rec).ok_or(Escalate::Path)?.budget;
+        let mut node = self.region_node(reg).ok_or(Escalate::Path)?;
+        let region = node.region();
+        if node.commit != NODE_NULL || !region_contains(region.va_base, region.len, page_base)
+        {
+            return Err(Escalate::Path);
+        }
+        let (chunk_base, chunk_pages) = chunk_for(&region, page_base);
+        let height = chunk::table_height(chunk_count(&region));
+        let index = chunk_index(&region, page_base);
+        let entry = chunk::entry(&self.arena, node.table, height, index);
+        if chunk_pages != DEMAND_CHUNK_PAGES
+            || entry.state() != ChunkState::Unbacked
+            || entry.back(0, DEMAND_CHUNK_PAGES, NODE_NULL).is_err()
+        {
+            return Err(Escalate::Path);
+        }
+        if slots.len() < chunk::missing_slots(&self.arena, node.table, height, index)
+        {
+            return Err(Escalate::Slots);
+        }
+        let (run, slot) = self
+            .pool
+            .cache_first(&self.arena, cache)
+            .ok_or(Escalate::Cache)?;
+        // SAFETY: the caller's contract: every other write of the chain's
+        // counters, max and links is made under an exclusive hold of G.
+        unsafe { budget::reserve(&self.arena, charged, PAGES) }.map_err(|_| Escalate::Limit)?;
+        let floor = budget::floor(&self.arena, charged, reserve);
+        if !self.pool.reserve_listed(PAGES, |selectable| {
+            self.uncommitted_free_at(selectable).saturating_sub(floor)
+        })
+        {
+            // SAFETY: as above; the pages were reserved just now.
+            unsafe { budget::unreserve(&self.arena, charged, PAGES) };
+            return Err(Escalate::Reserve);
+        }
+        // SAFETY: the caller's contract makes every slot written below the
+        // calling thread's alone: those of `slots`, the run's slot and the
+        // cache node of its own run cache, and the region node, the chunk
+        // table and the run list of `rec`, whose stripe it holds.
+        let mut owned = unsafe { self.arena.owned() };
+        let backed = entry
+            .back(0, DEMAND_CHUNK_PAGES, slot)
+            .map_err(|_| Escalate::Path)
+            .map(ChunkEntry::pin);
+        // The checks above make both the entry and the path's slots certain;
+        // a refusal all the same takes the admission back.
+        let Ok(backed) = backed
+        else
+        {
+            self.pool.unreserve_listed(PAGES);
+            // SAFETY: as above.
+            unsafe { budget::unreserve(&self.arena, charged, PAGES) };
+            return Err(Escalate::Path);
+        };
+        if !chunk::set_entry_from(&mut owned, slots, &mut node.table, height, index, backed)
+        {
+            self.pool.unreserve_listed(PAGES);
+            // SAFETY: as above.
+            unsafe { budget::unreserve(&self.arena, charged, PAGES) };
+            return Err(Escalate::Slots);
+        }
+        // Only this thread pops its cache, so the pop takes the run
+        // `cache_first` found.
+        let popped = self.pool.cache_pop_owned(&owned, cache);
+        debug_assert_eq!(popped, Some((run, slot)));
+        let frame = FrameDesc {
+            cap_slot: run.cap_slot,
+            page_count: DEMAND_CHUNK_PAGES,
+            phys_base: run.phys_base,
+            va: chunk_base,
+            region_id: NO_REGION_ID,
+            charge: NODE_NULL,
+        };
+        owned.set(
+            slot,
+            Slot {
+                node: Node::Frame(frame),
+                next: entry.runs(),
+            },
+        );
+        owned.set_node(reg, Node::Region(node));
+        // SAFETY: as above.
+        unsafe { self.count_entry_shared(rec, &node, entry, backed) };
+        Ok(frame)
+    }
+
+    /// [`Ledger::unpin_chunk`] with the ledger lock G held shared, for a run
+    /// [`Ledger::fault_shared`] recorded once it is mapped.
+    ///
+    /// # Safety
+    /// As [`Ledger::fault_shared`]'s.
+    pub unsafe fn unpin_shared(&self, rec: NodeIdx, reg: NodeIdx, va: u64)
+    {
+        let Some(mut node) = self.region_node(reg)
+        else
+        {
+            return;
+        };
+        let height = chunk::table_height(chunk_count(&node.region()));
+        let index = chunk_index(&node.region(), va);
+        let entry = chunk::entry(&self.arena, node.table, height, index);
+        let unpinned = entry.unpin();
+        // SAFETY: the caller's contract makes the region node and the chunk
+        // table of `rec` the calling thread's alone.
+        let mut owned = unsafe { self.arena.owned() };
+        // The chunk's leaf exists, so the write takes no slot.
+        let mut no_slots = SlotCache::EMPTY;
+        if unpinned == entry
+            || !chunk::set_entry_from(
+                &mut owned,
+                &mut no_slots,
+                &mut node.table,
+                height,
+                index,
+                unpinned,
+            )
+        {
+            return;
+        }
+        owned.set_node(reg, Node::Region(node));
+        // SAFETY: as above.
+        unsafe { self.count_entry_shared(rec, &node, entry, unpinned) };
     }
 
     /// Take back the record of `frame` that [`Ledger::back_chunk_pinned`]
@@ -3937,7 +4903,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     {
         let charged = self.record(rec).ok_or(BackError::NoRecord)?.budget;
         let mut node = self.region_node(reg).ok_or(BackError::NoRegion)?;
-        let region = node.region;
+        let region = node.region();
         if frame.va < region.va_base || frame.va >= region.va_base.saturating_add(region.len)
         {
             return Err(BackError::Outside);
@@ -4009,7 +4975,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         let budget = self.record(rec)?.budget;
         let commitment = self.commit_at(node.commit);
         (commitment.is_none_or(|c| c.source.is_none())
-            && node.region.evict == Evict::Allowed
+            && node.region().evict == Evict::Allowed
             && budget::node(&self.arena, budget).is_some_and(|b| !b.reserve()))
         .then_some((budget, Commit::of(commitment)))
     }
@@ -4020,6 +4986,30 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     fn count_entry(&mut self, rec: NodeIdx, node: &RegionNode, old: ChunkEntry, new: ChunkEntry)
     {
         self.count_resident(rec, node, resident_pages(new), resident_pages(old));
+    }
+
+    /// [`Ledger::count_entry`] through a shared reference to the ledger.
+    ///
+    /// # Safety
+    /// As [`Ledger::fault_shared`]'s.
+    unsafe fn count_entry_shared(
+        &self,
+        rec: NodeIdx,
+        node: &RegionNode,
+        old: ChunkEntry,
+        new: ChunkEntry,
+    )
+    {
+        let (gained, lost) = (resident_pages(new), resident_pages(old));
+        if gained == lost
+        {
+            return;
+        }
+        if let Some((budget, commit)) = self.resident_class(rec, node)
+        {
+            // SAFETY: the caller's contract.
+            unsafe { budget::count_resident_shared(&self.arena, budget, commit, gained, lost) };
+        }
     }
 
     /// Count `gained` resident pages more and `lost` fewer of the region
@@ -4133,37 +5123,48 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// frame of their own leaving [`Self::lent_pages`], so they count again
     /// in the headroom the committed draws leave and their restores draw on
     /// the restore headroom (`services/memmgr/docs/memory-pool.md` § Eviction,
-    /// Lent chunks). The walk visits the chunks of its regions that have an
-    /// entry, once: a record marked already has none lent. Returns `false`,
-    /// changing nothing, when `rec` holds no record.
-    pub fn mark_no_lend(&mut self, rec: NodeIdx) -> bool
+    /// Lent chunks). The mark is set at once; the walk of the chunks of its
+    /// regions that have an entry starts at `from` and visits at most
+    /// [`NO_LEND_VISITS`] regions and such chunks, so one step holds the
+    /// ledger lock for a bounded walk, and the caller asks again from where a
+    /// step stopped until one is done. A chunk the walk passed stays unlent,
+    /// since no lend starts once the mark is set; one it has not reached yet
+    /// stays lent until it does. Returns `None`, changing nothing, when `rec`
+    /// holds no record.
+    pub fn mark_no_lend(&mut self, rec: NodeIdx, from: u64) -> Option<NoLendStep>
     {
-        let Some(mut r) = self.record(rec)
-        else
+        let mut r = self.record(rec)?;
+        if !r.region_ids.no_lend()
         {
-            return false;
-        };
-        if r.region_ids.no_lend()
-        {
-            // No chunk of it has been lent since it was marked.
-            return true;
+            r.region_ids = r.region_ids.marked();
+            self.set_record(rec, r);
         }
-        r.region_ids = r.region_ids.marked();
-        self.set_record(rec, r);
-        let mut reg = r.region_head;
-        while let Some(node) = self.region_node(reg)
+        let mut visits = 0u32;
+        let mut va = from;
+        while let Some((reg, node)) = self.region_from(rec, va)
         {
-            let end = node.region.va_base.saturating_add(node.region.len);
-            let mut va = node.region.va_base;
+            let region = node.region();
+            va = va.max(region.va_base);
+            if visits >= NO_LEND_VISITS
+            {
+                return Some(NoLendStep::From(va));
+            }
+            visits = visits.saturating_add(1);
+            let end = region.va_base.saturating_add(region.len);
             while va < end
                 && let Some(base) = self.next_chunk_with_entry(reg, va)
             {
+                if visits >= NO_LEND_VISITS
+                {
+                    return Some(NoLendStep::From(base));
+                }
+                visits = visits.saturating_add(1);
                 self.unlend_chunk(rec, reg, base);
                 va = base.saturating_add(CHUNK_BYTES);
             }
-            reg = self.arena.get(reg).next;
+            va = end;
         }
-        true
+        Some(NoLendStep::Done)
     }
 
     /// Make the chunk of region `reg` of `rec` at `base` lent no more
@@ -4237,23 +5238,13 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         page_base: u64,
     ) -> Result<(RegionNode, u32, u64, ChunkEntry), SwapError>
     {
-        let r = self.record(rec).ok_or(SwapError::NoRegion)?;
-        let mut cur = r.region_head;
-        while cur != reg
-        {
-            if self.region_node(cur).is_none()
-            {
-                return Err(SwapError::NoRegion);
-            }
-            cur = self.arena.get(cur).next;
-        }
-        let node = self.region_node(reg).ok_or(SwapError::NoRegion)?;
-        if !region_contains(node.region.va_base, node.region.len, page_base)
+        let node = self.own_region(rec, reg).ok_or(SwapError::NoRegion)?;
+        if !region_contains(node.region().va_base, node.region().len, page_base)
         {
             return Err(SwapError::NoRegion);
         }
-        let height = chunk::table_height(chunk_count(&node.region));
-        let index = chunk_index(&node.region, page_base);
+        let height = chunk::table_height(chunk_count(&node.region()));
+        let index = chunk_index(&node.region(), page_base);
         Ok((
             node,
             height,
@@ -4603,7 +5594,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     {
         let (node, height, index, entry) = self.swap_chunk(rec, reg, page_base)?;
         entry.begin_restore(NODE_NULL).map_err(SwapError::Chunk)?;
-        let (chunk_base, _) = chunk_for(&node.region, page_base);
+        let (chunk_base, _) = chunk_for(&node.region(), page_base);
         // The runs back the chunk's pages exactly when backing an empty chunk
         // with each in turn accepts every one and yields the chunk's mask.
         let mut cover = ChunkEntry::UNBACKED;
@@ -4785,9 +5776,10 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// (`SWAP_TAKE`): a walk over the chunks with an entry of every record's
     /// regions, in record order and, within a record, in address order, of at
     /// most `budget` steps, a step being a chunk visited or a region or record
-    /// passed. Leaves the hand past the chunk found, or where the walk stopped;
-    /// a walk that reaches the last record goes on from the first, once.
-    /// `None` when it finds none within the budget.
+    /// passed. A dying record ([`Self::begin_teardown`]) is passed as one
+    /// holding no region. Leaves the hand past the chunk found, or where the
+    /// walk stopped; a walk that reaches the last record goes on from the
+    /// first, once. `None` when it finds none within the budget.
     pub fn next_to_write(&self, hand: &mut ClockHand, budget: u64) -> Option<Victim>
     {
         // A hand whose process was the last and is gone has reached the end:
@@ -4799,7 +5791,11 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         while left > 0
         {
             left = left.saturating_sub(1);
-            let found = self.region_from(rec, hand.va);
+            // A dying record's chunks go with its teardown, not to swap.
+            let found = self
+                .record(rec)
+                .filter(|r| !r.region_ids.dying())
+                .and_then(|_| self.region_from(rec, hand.va));
             let Some((reg, node)) = found
             else
             {
@@ -4817,17 +5813,17 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
                 };
                 continue;
             };
-            let height = chunk::table_height(chunk_count(&node.region));
+            let height = chunk::table_height(chunk_count(&node.region()));
             let chunk_va = |i: u64| {
-                node.region
+                node.region()
                     .va_base
                     .saturating_add(i.saturating_mul(CHUNK_BYTES))
             };
-            let mut index = chunk_index(&node.region, hand.va.max(node.region.va_base));
-            hand.va = node.region.va_base.saturating_add(node.region.len);
+            let mut index = chunk_index(&node.region(), hand.va.max(node.region().va_base));
+            hand.va = node.region().va_base.saturating_add(node.region().len);
             while left > 0
                 && let Some((i, entry)) = chunk::next_entry(&self.arena, node.table, height, index)
-                && i < chunk_count(&node.region)
+                && i < chunk_count(&node.region())
             {
                 left = left.saturating_sub(1);
                 index = i.saturating_add(1);
@@ -4881,7 +5877,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         entry
             .begin_write(NODE_NULL, tag)
             .map_err(SwapError::Chunk)?;
-        let (chunk_base, _) = chunk_for(&node.region, page_base);
+        let (chunk_base, _) = chunk_for(&node.region(), page_base);
         let disk = DiskNode {
             rec,
             reg,
@@ -5316,9 +6312,9 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         va: u64,
     ) -> u64
     {
-        let region_end = node.region.va_base.saturating_add(node.region.len);
-        let height = chunk::table_height(chunk_count(&node.region));
-        let from = chunk_index(&node.region, va.max(node.region.va_base));
+        let region_end = node.region().va_base.saturating_add(node.region().len);
+        let height = chunk::table_height(chunk_count(&node.region()));
+        let from = chunk_index(&node.region(), va.max(node.region().va_base));
         let first = if self.evictable(rec, reg)
         {
             chunk::next_entry(&self.arena, node.table, height, from)
@@ -5334,9 +6330,9 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         };
         let span_end = first
             .saturating_add(SWEEP_SPAN_CHUNKS)
-            .min(chunk_count(&node.region));
+            .min(chunk_count(&node.region()));
         let chunk_va = |i: u64| {
-            node.region
+            node.region()
                 .va_base
                 .saturating_add(i.saturating_mul(CHUNK_BYTES))
         };
@@ -5518,20 +6514,35 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     }
 
     /// The record of the least badge above `after`, or of the least badge
-    /// for `None`: record order ([`ClockHand`]), which a walk of every
-    /// indexed slot finds whatever order the index chains hold them in.
+    /// for `None`: record order ([`ClockHand`]), a descent of the record
+    /// tree.
     fn next_record(&self, after: Option<u64>) -> Option<NodeIdx>
     {
-        let mut next: Option<(u64, NodeIdx)> = None;
-        self.index.for_each(&self.arena, |idx| {
-            if let Some(r) = self.record(idx)
-                && after.is_none_or(|a| r.badge > a)
-                && next.is_none_or(|(b, _)| r.badge < b)
-            {
-                next = Some((r.badge, idx));
-            }
-        });
-        next.map(|(_, idx)| idx)
+        self.record_link_after(after).map(|(_, link)| link.record())
+    }
+
+    /// The badge and the record slot of the least badge above `after`, or of
+    /// the least badge for `None`, from the record tree; `None` past the
+    /// last.
+    fn record_link_after(&self, after: Option<u64>) -> Option<(u64, BadgeLink)>
+    {
+        let at = match after
+        {
+            Some(badge) => aa::above::<BadgeLink, _>(&self.arena, self.records, badge),
+            None => aa::first::<BadgeLink, _>(&self.arena, self.records),
+        }?;
+        aa::read::<BadgeLink, _>(&self.arena, at).map(|(link, _, _)| (link.badge(), link))
+    }
+
+    /// Take the node of the process `badge` out of the record tree and free
+    /// its slot.
+    fn unlink_record(&mut self, badge: u64)
+    {
+        if let Some(link) = aa::find::<BadgeLink, _>(&self.arena, self.records, badge)
+        {
+            self.records = aa::remove::<BadgeLink, _>(&mut self.arena, self.records, link);
+            self.arena.free(link);
+        }
     }
 
     /// The region of `rec` that holds `va`, else the lowest-based one above
@@ -5539,21 +6550,20 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     #[must_use]
     pub fn region_from(&self, rec: NodeIdx, va: u64) -> Option<(NodeIdx, RegionNode)>
     {
-        let mut best: Option<(NodeIdx, RegionNode)> = None;
-        let mut cur = self.record(rec)?.region_head;
-        while let Some(have) = self.region_node(cur)
+        let root = self.record(rec)?.region_root;
+        // Regions do not overlap, so only the last one based at or below `va`
+        // can hold it; else the first one based above it is the answer.
+        if let Some(reg) = aa::at_or_below::<RegionNode, _>(&self.arena, root, va)
+            && let Some(have) = self.region_node(reg)
+            && have.region().va_base.saturating_add(have.region().len) > va
         {
-            let end = have.region.va_base.saturating_add(have.region.len);
-            if end > va && best.is_none_or(|(_, b)| have.region.va_base < b.region.va_base)
-            {
-                best = Some((cur, have));
-            }
-            cur = self.arena.get(cur).next;
+            return Some((reg, have));
         }
-        best
+        let reg = aa::above::<RegionNode, _>(&self.arena, root, va)?;
+        self.region_node(reg).map(|have| (reg, have))
     }
 
-    /// Unlink the region in slot `reg` from `rec`'s region list and free its
+    /// Take the region in slot `reg` out of `rec`'s region tree and free its
     /// slot and its chunk table, taking each run of the table back, pooled or
     /// deferred as `quiescent` decides. memmgr unmaps the region first, so the
     /// region's own mappings do not keep a run deferred. Returns the region,
@@ -5566,30 +6576,12 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     ) -> Option<DemandRegion>
     {
         let mut r = self.record(rec)?;
-        let mut prev = NODE_NULL;
-        let mut cur = r.region_head;
-        while let Some(have) = self.region_node(cur)
-        {
-            let next = self.arena.get(cur).next;
-            if cur == reg
-            {
-                if prev == NODE_NULL
-                {
-                    r.region_head = next;
-                    self.set_record(rec, r);
-                }
-                else
-                {
-                    self.arena.set_next(prev, next);
-                }
-                self.release_region(&have, rec, r.budget, quiescent);
-                self.arena.free(cur);
-                return Some(have.region);
-            }
-            prev = cur;
-            cur = next;
-        }
-        None
+        let have = self.own_region(rec, reg)?;
+        r.region_root = aa::remove::<RegionNode, _>(&mut self.arena, r.region_root, reg);
+        self.set_record(rec, r);
+        self.release_region(&have, rec, r.budget, quiescent);
+        self.arena.free(reg);
+        Some(have.region())
     }
 
     /// Free every node of the chunk table of the region `node` of the record
@@ -5640,7 +6632,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             // runs or in the store, are at most its own. `promised` held every
             // page that held no run, the evicted ones among them, whose charge
             // went with them.
-            let pages = node.region.len / PAGE_SIZE;
+            let pages = node.region().len / PAGE_SIZE;
             let unbacked =
                 pages.saturating_sub(released.run_pages.saturating_add(released.swapped));
             let held = unbacked.saturating_add(c.pt_left);
@@ -5682,100 +6674,48 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         }
     }
 
-    /// Take every frame of `rec`'s frame list that `pick` selects off the
-    /// list, pooled or deferred as `quiescent` decides ([`retire`]). Returns
-    /// how many frames moved.
-    fn return_frames_where(
-        &mut self,
-        rec: NodeIdx,
-        pick: impl Fn(&FrameDesc) -> bool,
-        take: Take,
-        mut quiescent: impl FnMut(&FreeRun) -> bool,
-    ) -> u64
-    {
-        let Some(mut r) = self.record(rec)
-        else
-        {
-            return 0;
-        };
-        let mut moved: u64 = 0;
-        let mut prev = NODE_NULL;
-        let mut cur = r.frame_head;
-        while let Node::Frame(f) = self.arena.get(cur).node
-        {
-            let next = self.arena.get(cur).next;
-            if !pick(&f)
-            {
-                prev = cur;
-                cur = next;
-                continue;
-            }
-            if prev == NODE_NULL
-            {
-                r.frame_head = next;
-            }
-            else
-            {
-                self.arena.set_next(prev, next);
-            }
-            let charged = self.unhold(&r, &f);
-            retire(
-                &mut self.arena,
-                &mut self.pool,
-                &mut self.deferred,
-                cur,
-                &f,
-                charged,
-                &mut quiescent,
-            );
-            // Each pass moves one frame descriptor, so `moved` is below the slot count.
-            moved = moved.saturating_add(1);
-            if take == Take::First
-            {
-                break;
-            }
-            cur = next;
-        }
-        self.set_record(rec, r);
-        moved
-    }
-
     /// Take back the grant of `rec` that [`Ledger::push_grant`] gave
-    /// `region_id`, pooled or deferred as `quiescent` decides. Returns
-    /// whether one matched; [`NO_REGION_ID`] matches none.
+    /// `region_id`, found through the grant index and taken off the frame
+    /// list in constant time ([`Self::detach_frame`]), pooled or deferred as
+    /// `quiescent` decides. Returns whether one matched; [`NO_REGION_ID`], an
+    /// id of another process and a sealed grant's id match none.
     pub fn release_frame_by_region(
         &mut self,
         rec: NodeIdx,
         region_id: u64,
-        quiescent: impl FnMut(&FreeRun) -> bool,
+        mut quiescent: impl FnMut(&FreeRun) -> bool,
     ) -> bool
     {
-        region_id != NO_REGION_ID
-            && self.return_frames_where(rec, |f| f.region_id == region_id, Take::First, quiescent)
-                == 1
-    }
-
-    /// Take back every frame of `rec`, on its frame list and in its regions'
-    /// chunk tables, pooled or deferred as `quiescent` decides, and free every
-    /// region slot and table node, leaving both lists empty.
-    pub fn reclaim_all(&mut self, rec: NodeIdx, mut quiescent: impl FnMut(&FreeRun) -> bool)
-    {
-        self.return_frames_where(rec, |_| true, Take::Every, &mut quiescent);
-        let Some(mut r) = self.record(rec)
+        let Some(r) = self.record(rec)
         else
         {
-            return;
+            return false;
         };
-        let mut cur = r.region_head;
-        while let Some(have) = self.region_node(cur)
+        let Some((link, g)) = self
+            .grant_link(r.badge, region_id)
+            .and_then(|link| self.link(link).map(|g| (link, g)))
+        else
         {
-            let next = self.arena.get(cur).next;
-            self.release_region(&have, rec, r.budget, &mut quiescent);
-            self.arena.free(cur);
-            cur = next;
-        }
-        r.region_head = NODE_NULL;
-        self.set_record(rec, r);
+            return false;
+        };
+        self.drop_link(link);
+        let idx = self.detach_frame(rec, g.frame);
+        let Node::Frame(f) = self.arena.get(idx).node
+        else
+        {
+            return false;
+        };
+        let charged = self.unhold(&r, &f);
+        retire(
+            &mut self.arena,
+            &mut self.pool,
+            &mut self.deferred,
+            idx,
+            &f,
+            charged,
+            &mut quiescent,
+        );
+        true
     }
 
     /// Check deferred runs within `budget`, charging each `cost`, and move
@@ -6009,6 +6949,47 @@ mod tests
         true
     }
 
+    /// A whole teardown, as memmgr makes it over its `PROCESS_DIED` calls
+    /// and the retire steps after them, with no budget:
+    /// [`Ledger::begin_teardown`], [`Ledger::teardown`] until the record is
+    /// gone, then [`Ledger::retire_released`], its sends dropped. Returns
+    /// the record and its caps as they stood, or `None` for a badge no live
+    /// record has.
+    trait Remove
+    {
+        fn remove_process(
+            &mut self,
+            badge: u64,
+            quiescent: impl FnMut(&FreeRun) -> bool,
+            release: impl FnMut(u64),
+        ) -> Option<(ProcessRecord, ProcessCaps)>;
+    }
+
+    impl Remove for Ledger<VecStore, VecWords>
+    {
+        fn remove_process(
+            &mut self,
+            badge: u64,
+            mut quiescent: impl FnMut(&FreeRun) -> bool,
+            mut release: impl FnMut(u64),
+        ) -> Option<(ProcessRecord, ProcessCaps)>
+        {
+            let rec = self.find(badge)?;
+            let before = (self.record(rec)?, self.caps(rec)?);
+            let _ = self.begin_teardown(rec);
+            while self.teardown(
+                badge,
+                TeardownBudget::UNBOUNDED,
+                |_| 0,
+                &mut quiescent,
+                &mut release,
+            ) == Teardown::More
+            {}
+            let _ = self.retire_released(u64::MAX, |_, _| {});
+            Some(before)
+        }
+    }
+
     /// A whole restore, as a fault makes it with nothing failing between its
     /// sections: [`Ledger::begin_restore`], then
     /// [`Ledger::complete_restore`]. Returns the store pages freed.
@@ -6059,12 +7040,21 @@ mod tests
         }
     }
 
+    /// The test ledgers' merge: every merge refused, so a run the ledger
+    /// returns to the pool stays a run of its own there.
+    const fn refuse_merge(_parent: u64, _tail: u64) -> bool
+    {
+        false
+    }
+
     fn ledger() -> Ledger<VecStore, VecWords>
     {
         let mut l = Ledger::new(
             VecStore::default(),
             VecWords::default(),
             VecWords::default(),
+            VecWords::default(),
+            refuse_merge,
         );
         // SAFETY: the test slot store grows on write, so it accepts every
         // index of the page.
@@ -6072,6 +7062,20 @@ mod tests
         // SAFETY: the test word store grows on write, so it accepts every
         // word of the page.
         unsafe { l.index.add_page(&mut l.arena) };
+        // SAFETY: as for the process index.
+        unsafe { l.grants.add_page(&mut l.arena) };
+        l
+    }
+
+    /// A test ledger whose arena has `pages` pages of slots.
+    fn ledger_with_arena_pages(pages: u32) -> Ledger<VecStore, VecWords>
+    {
+        let mut l = ledger();
+        for _ in 1..pages
+        {
+            // SAFETY: as in `ledger`.
+            unsafe { l.arena.add_page() };
+        }
         l
     }
 
@@ -6085,6 +7089,26 @@ mod tests
             region_id: NO_REGION_ID,
             charge: NODE_NULL,
         }
+    }
+
+    /// Mark `rec` no-lend with the steps procmgr asks for, each from where the
+    /// last stopped, checking that each step moves the walk on. Returns the
+    /// steps taken.
+    fn mark_no_lend_all<S: SlotStore, W: WordStore>(l: &mut Ledger<S, W>, rec: NodeIdx) -> usize
+    {
+        let mut from = 0;
+        let mut steps = 1;
+        while let Some(NoLendStep::From(at)) = l.mark_no_lend(rec, from)
+        {
+            assert!(
+                at > from || (steps == 1 && at >= from),
+                "a step moved the walk back"
+            );
+            from = at;
+            steps += 1;
+        }
+        assert!(l.no_lend(rec));
+        steps
     }
 
     fn region(va_base: u64, len: u64) -> DemandRegion
@@ -6104,6 +7128,8 @@ mod tests
             VecStore::default(),
             VecWords::default(),
             VecWords::default(),
+            VecWords::default(),
+            refuse_merge,
         );
         assert_eq!(l.insert_process(1, NodeSpec::TOP), Err(NodeError::NoSlot));
         // SAFETY: VecStore grows on write.
@@ -6181,9 +7207,7 @@ mod tests
         assert_eq!(l.set_pressure(rec, 20, level(0b10)), Some(0));
         // The first cap comes back for the caller to delete.
         assert_eq!(l.set_pressure(rec, 21, level(0b100)), Some(20));
-        let mut seen = Vec::new();
-        l.for_each_pressure(LEVEL, |cap, bits| seen.push((cap, bits)));
-        assert_eq!(seen, [(21, 0b100)]);
+        assert_eq!(pressure_sends(&mut l, LEVEL), [(21, 0b100)]);
         // The address-space cap beside it is untouched.
         assert_eq!(l.aspace_cap(rec), 5);
         // An index that names no record registers nothing.
@@ -6205,9 +7229,105 @@ mod tests
         l.set_pressure(b, 31, bits).unwrap();
         assert_eq!(l.take_pressure(a), 30);
         assert_eq!(l.take_pressure(a), 0);
+        assert_eq!(pressure_sends(&mut l, LEVEL), [(31, 1)]);
+    }
+
+    /// A pass over more records than a slice takes several slices, each of at
+    /// most the steps it is given; a record that goes mid-pass is sent
+    /// nothing more, one that comes mid-pass may be sent or not, and every
+    /// other registrant is sent once.
+    #[test]
+    fn a_pressure_pass_runs_in_slices_over_the_record_tree()
+    {
+        const SLICE: u64 = 4;
+        let mut l = ledger_with_arena_pages(2);
+        let bits = PressureBits {
+            level: 1,
+            draw_room: 0,
+        };
+        let records = 2 * SLICE + 2;
+        for badge in 1..=records
+        {
+            let rec = l.insert_process(badge, NodeSpec::TOP).unwrap();
+            l.set_pressure(rec, 1000 + badge, bits).unwrap();
+        }
+        l.note_pressure(LEVEL);
         let mut seen = Vec::new();
-        l.for_each_pressure(LEVEL, |cap, _| seen.push(cap));
-        assert_eq!(seen, [31]);
+        let mut slices = 0;
+        while l.pressure_due()
+        {
+            let taken = l.pressure_step(SLICE, |cap, _| seen.push(cap));
+            assert!(taken <= SLICE);
+            slices += 1;
+            if slices == 1
+            {
+                // Past the first slice: one record visited goes, one not
+                // yet visited goes, and a new one comes.
+                l.remove_process(1, pool_all, |_| {}).unwrap();
+                l.remove_process(records, pool_all, |_| {}).unwrap();
+                let rec = l.insert_process(records + 1, NodeSpec::TOP).unwrap();
+                l.set_pressure(rec, 1000 + records + 1, bits).unwrap();
+            }
+        }
+        assert_eq!(slices, 3);
+        let mut expect: Vec<u64> = (1..records).map(|b| 1000 + b).collect();
+        expect.push(1000 + records + 1);
+        assert_eq!(seen, expect);
+    }
+
+    /// The record tree holds every live record once, in badge order, under
+    /// inserts and removals in any order, and gives each node back.
+    #[test]
+    fn the_record_tree_orders_every_live_record_by_badge()
+    {
+        let mut l = ledger_with_arena_pages(6);
+        let free = l.arena.free_count();
+        let mut live = std::collections::BTreeSet::new();
+        let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+        for _ in 0..300
+        {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let badge = seed % 40 + 1;
+            if live.contains(&badge)
+            {
+                l.remove_process(badge, pool_all, |_| {}).unwrap();
+                let _ = live.remove(&badge);
+            }
+            else
+            {
+                l.insert_process(badge, NodeSpec::TOP).unwrap();
+                let _ = live.insert(badge);
+            }
+            let mut order = Vec::new();
+            let mut after = None;
+            while let Some(rec) = l.next_record(after)
+            {
+                let badge = l.record(rec).unwrap().badge;
+                assert_eq!(l.find(badge), Some(rec));
+                order.push(badge);
+                after = Some(badge);
+            }
+            assert!(order.iter().copied().eq(live.iter().copied()));
+        }
+        for badge in core::mem::take(&mut live)
+        {
+            l.remove_process(badge, pool_all, |_| {}).unwrap();
+        }
+        assert_eq!(l.records, NODE_NULL);
+        assert_eq!(l.arena.free_count(), free);
+    }
+
+    /// A whole pressure pass for `signal`: what it sends, in record order.
+    fn pressure_sends(l: &mut Ledger<VecStore, VecWords>, signal: PressureSignal)
+    -> Vec<(u64, u64)>
+    {
+        l.note_pressure(signal);
+        let mut seen = Vec::new();
+        l.pressure_step(u64::MAX, |cap, bits| seen.push((cap, bits)));
+        assert!(!l.pressure_due());
+        seen
     }
 
     /// A change of level alone.
@@ -6232,23 +7352,22 @@ mod tests
         };
         l.set_pressure(a, 40, both).unwrap();
         l.set_pressure(b, 41, level_only).unwrap();
-        let sent = |l: &Ledger<VecStore, VecWords>, signal| {
-            let mut seen = Vec::new();
-            l.for_each_pressure(signal, |cap, bits| seen.push((cap, bits)));
+        let sent = |l: &mut Ledger<VecStore, VecWords>, signal| {
+            let mut seen = pressure_sends(l, signal);
             seen.sort_unstable();
             seen
         };
-        assert_eq!(sent(&l, LEVEL), [(40, 0b01), (41, 0b100)]);
+        assert_eq!(sent(&mut l, LEVEL), [(40, 0b01), (41, 0b100)]);
         let opened = PressureSignal {
             level: false,
             draw_room: true,
         };
-        assert_eq!(sent(&l, opened), [(40, 0b10)]);
+        assert_eq!(sent(&mut l, opened), [(40, 0b10)]);
         let both_changed = PressureSignal {
             level: true,
             draw_room: true,
         };
-        assert_eq!(sent(&l, both_changed), [(40, 0b11), (41, 0b100)]);
+        assert_eq!(sent(&mut l, both_changed), [(40, 0b11), (41, 0b100)]);
     }
 
     #[test]
@@ -6335,6 +7454,900 @@ mod tests
         assert_eq!(l.pool.free_pages(), 12);
     }
 
+    /// Slots a release or a seal of one grant reads ([`grant_op_reads`])
+    /// at most, whatever grants the caller holds: the record, its caps and
+    /// the object's index chain for a seal, the grant index's chain, the
+    /// grant's frame and link, the head frame moved into its place, and the
+    /// run's way to the deferred list.
+    const GRANT_OP_READS: u64 = 64;
+
+    /// The slots `RELEASE_MEMORY_CAPS` and `SEAL_OBJECT` read to take one
+    /// grant of a caller that holds `n` (`n` at least 2), the oldest, which
+    /// lies deepest on its frame list: `(release, seal)`.
+    fn grant_op_reads(n: u64) -> (u64, u64)
+    {
+        let mut l = Ledger::new(
+            CountingStore::default(),
+            VecWords::default(),
+            VecWords::default(),
+            VecWords::default(),
+            refuse_merge,
+        );
+        for _ in 0..(2 * n / crate::SLOTS_PER_PAGE + 8)
+        {
+            // SAFETY: the counting store's vector grows on write.
+            unsafe { l.arena.add_page() };
+        }
+        // SAFETY: the test word store grows on write.
+        unsafe { l.index.add_page(&mut l.arena) };
+        assert!(l.give_object_va(OWN_VA, 4096));
+        let rec = l.insert_process(1, NodeSpec::TOP).unwrap();
+        let mut ids = Vec::new();
+        for i in 0..n
+        {
+            if l.grants.wants_page()
+            {
+                // SAFETY: the test word store grows on write.
+                unsafe { l.grants.add_page(&mut l.arena) };
+            }
+            ids.push(
+                l.push_grant(rec, i, 1, i * PAGE_SIZE, UNMAPPED, NODE_NULL)
+                    .unwrap(),
+            );
+        }
+        let reads = |l: &Ledger<CountingStore, VecWords>| l.arena.store().reads.get();
+        let before = reads(&l);
+        assert!(l.release_frame_by_region(rec, ids[0], |_| false));
+        let release = reads(&l) - before;
+        let before = reads(&l);
+        l.seal_object(rec, &[ids[1]], 77, OWN_VA).unwrap();
+        (release, reads(&l) - before)
+    }
+
+    // The defect caught: a release or a seal that walks the caller's frame
+    // list to find the grant its id names, so the time it holds the ledger
+    // lock grows with the grants the caller holds (#2063).
+    #[test]
+    fn a_release_and_a_seal_read_a_bounded_number_of_slots_whatever_grants_the_caller_holds()
+    {
+        for n in [2, 64, 4096]
+        {
+            let (release, seal) = grant_op_reads(n);
+            assert!(
+                release <= GRANT_OP_READS && seal <= GRANT_OP_READS,
+                "{n} grants: a release read {release} slots, a seal {seal}"
+            );
+        }
+    }
+
+    /// A generator of test choices (xorshift64).
+    struct Rng(u64);
+
+    impl Rng
+    {
+        fn below(&mut self, n: u64) -> u64
+        {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n
+        }
+    }
+
+    /// A memory object of the grant model: its slot, its grants' ids and
+    /// pages, and its span of the object zone.
+    struct ModelObject
+    {
+        obj: NodeIdx,
+        grants: Vec<(u64, u64)>,
+    }
+
+    /// What the grant model holds of one process: its live grants by id, with
+    /// their pages, the pages of its frames that carry no id, and its sealed
+    /// objects.
+    struct ModelProcess
+    {
+        badge: u64,
+        rec: NodeIdx,
+        grants: Vec<(u64, u64)>,
+        plain_pages: u64,
+        sealed: Vec<ModelObject>,
+    }
+
+    impl ModelProcess
+    {
+        fn new(l: &mut Ledger<VecStore, VecWords>, badge: u64) -> Self
+        {
+            Self {
+                badge,
+                rec: l.insert_process(badge, NodeSpec::TOP).unwrap(),
+                grants: Vec::new(),
+                plain_pages: 0,
+                sealed: Vec::new(),
+            }
+        }
+    }
+
+    /// The grant model: three processes, and the counters that make each
+    /// cap, badge and object key new.
+    struct GrantModel
+    {
+        procs: Vec<ModelProcess>,
+        next_badge: u64,
+        next_key: u64,
+        cap: u64,
+    }
+
+    impl GrantModel
+    {
+        /// One random step on the process `p`: a grant, a frame with no id, a
+        /// grant undone at once, a release (with releases that must miss), a
+        /// seal kept or undone, an object's release and retirement, or the
+        /// process's death and a new one in its place.
+        fn step(&mut self, l: &mut Ledger<VecStore, VecWords>, rng: &mut Rng, p: usize)
+        {
+            self.cap += 1;
+            let cap = self.cap;
+            let (rec, badge) = (self.procs[p].rec, self.procs[p].badge);
+            match rng.below(9)
+            {
+                0 | 1 if self.procs[p].grants.len() < 24 =>
+                {
+                    let pages = rng.below(3) + 1;
+                    let id = l
+                        .push_grant(
+                            rec,
+                            cap,
+                            u32::try_from(pages).unwrap(),
+                            cap << 20,
+                            UNMAPPED,
+                            NODE_NULL,
+                        )
+                        .unwrap();
+                    self.procs[p].grants.push((id, pages));
+                }
+                2 =>
+                {
+                    assert!(l.push_frame(rec, frame(cap, 1, cap << 20, UNMAPPED)));
+                    self.procs[p].plain_pages += 1;
+                }
+                3 =>
+                {
+                    // A grant undone at once, as a failed reply's undo does.
+                    let id = l
+                        .push_grant(rec, cap, 1, cap << 20, UNMAPPED, NODE_NULL)
+                        .unwrap();
+                    assert_eq!(l.pop_frame(rec).map(|f| f.region_id), Some(id));
+                    assert_eq!(l.granted_frame(rec, id), None);
+                }
+                4 | 5 if !self.procs[p].grants.is_empty() => self.release(l, rng, p),
+                6 if !self.procs[p].grants.is_empty() =>
+                {
+                    let n = self.procs[p].grants.len().min(3);
+                    let grants: Vec<(u64, u64)> = self.procs[p].grants.drain(..n).collect();
+                    let span: u64 = grants.iter().map(|g| g.1).sum();
+                    let va = l.take_object_va(span).unwrap();
+                    self.next_key += 1;
+                    let ids: Vec<u64> = grants.iter().map(|g| g.0).collect();
+                    let obj = l.seal_object(rec, &ids, self.next_key, va).unwrap();
+                    if rng.below(2) == 0
+                    {
+                        // The reply was not delivered.
+                        assert!(l.unseal_object(rec, obj, UNMAPPED));
+                        assert!(l.give_object_va(va, span));
+                        self.procs[p].grants.extend(grants);
+                    }
+                    else
+                    {
+                        self.procs[p].sealed.push(ModelObject { obj, grants });
+                    }
+                }
+                7 if !self.procs[p].sealed.is_empty() =>
+                {
+                    let gone = self.procs[p].sealed.remove(0);
+                    assert!(l.release_object(gone.obj));
+                    assert_eq!(retire_waiting(l, pool_all), 1);
+                }
+                8 if rng.below(4) == 0 =>
+                {
+                    l.remove_process(badge, pool_all, |_| {}).unwrap();
+                    retire_waiting(l, pool_all);
+                    self.next_badge += 1;
+                    self.procs[p] = ModelProcess::new(l, self.next_badge);
+                }
+                _ =>
+                {}
+            }
+        }
+
+        /// Release a random live grant of the process `p`, then the same id
+        /// again, another process's id, an id never issued and
+        /// [`NO_REGION_ID`], which must all miss.
+        fn release(&mut self, l: &mut Ledger<VecStore, VecWords>, rng: &mut Rng, p: usize)
+        {
+            let rec = self.procs[p].rec;
+            let n = self.procs[p].grants.len() as u64;
+            let (id, _) = self.procs[p]
+                .grants
+                .swap_remove(usize::try_from(rng.below(n)).unwrap());
+            assert!(l.release_frame_by_region(rec, id, pool_all));
+            assert!(!l.release_frame_by_region(rec, id, pool_all));
+            let foreign = self.procs[(p + 1) % 3]
+                .grants
+                .first()
+                .map(|g| g.0)
+                .filter(|f| !self.procs[p].grants.iter().any(|g| g.0 == *f));
+            if let Some(f) = foreign
+            {
+                assert!(!l.release_frame_by_region(rec, f, pool_all));
+            }
+            assert!(!l.release_frame_by_region(rec, 1 << 40, pool_all));
+            assert!(!l.release_frame_by_region(rec, NO_REGION_ID, pool_all));
+        }
+    }
+
+    /// Check the grant index against the model: every grant on a record's
+    /// frame list is found by its id through one unsealed link naming its
+    /// slot, and no other id is (G1); every sealed grant has a sealed link
+    /// and is found by no lookup (G2); the index counts every link slot and
+    /// nothing else (G3); and the pages the frames hold are the model's (G4).
+    fn check_grant_index(l: &Ledger<VecStore, VecWords>, model: &[ModelProcess])
+    {
+        let mut pages = 0;
+        let (mut live, mut sealed) = (0, 0);
+        for p in model
+        {
+            let r = l.record(p.rec).unwrap();
+            assert_eq!(r.badge, p.badge);
+            let mut on_list = Vec::new();
+            let mut plain = 0;
+            let mut cur = r.frame_head;
+            while let Node::Frame(f) = l.arena.get(cur).node
+            {
+                if f.region_id == NO_REGION_ID
+                {
+                    plain += u64::from(f.page_count);
+                }
+                else
+                {
+                    assert_eq!(l.granted_frame(p.rec, f.region_id), Some((cur, f)));
+                    on_list.push((f.region_id, u64::from(f.page_count)));
+                }
+                cur = l.arena.get(cur).next;
+            }
+            on_list.sort_unstable();
+            let mut want = p.grants.clone();
+            want.sort_unstable();
+            assert_eq!(on_list, want);
+            assert_eq!(plain, p.plain_pages);
+            pages += plain + want.iter().map(|g| g.1).sum::<u64>();
+            live += want.len();
+            for o in &p.sealed
+            {
+                let object_pages = l.object_pages(o.obj);
+                assert_eq!(object_pages, o.grants.iter().map(|g| g.1).sum::<u64>());
+                pages += object_pages;
+                for &(id, _) in &o.grants
+                {
+                    assert_eq!(l.granted_frame(p.rec, id), None);
+                }
+                sealed += o.grants.len();
+            }
+        }
+        let (mut unsealed_links, mut sealed_links) = (0, 0);
+        for idx in 0..l.arena.pages() * crate::SLOTS_PER_PAGE
+        {
+            if let Node::Grant(g) = l.arena.get(idx).node
+            {
+                let Node::Frame(f) = l.arena.get(g.frame).node
+                else
+                {
+                    panic!("grant link {idx} names no frame");
+                };
+                assert_eq!(f.region_id, g.region_id);
+                if g.sealed
+                {
+                    sealed_links += 1;
+                }
+                else
+                {
+                    unsealed_links += 1;
+                }
+            }
+        }
+        assert_eq!((unsealed_links, sealed_links), (live, sealed));
+        assert_eq!(l.grants.len(), (live + sealed) as u64);
+        assert_eq!(l.held_pages(), pages);
+    }
+
+    // The defect caught: a grant index that drifts from the frame lists it
+    // indexes under some order of grants, releases, pops, seals, undone seals,
+    // retirements and deaths: a lookup that finds a released, sealed or
+    // foreign grant, misses a live one, or names a moved frame's old slot; a
+    // link leaked or freed twice; or pages lost or counted twice.
+    #[test]
+    fn the_grant_index_follows_every_grant_through_a_random_history()
+    {
+        for seed in 1..=8u64
+        {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let mut l = object_ledger(4000);
+            for _ in 0..8
+            {
+                // SAFETY: VecStore grows on write.
+                unsafe { l.arena.add_page() };
+            }
+            let procs = (1..=3)
+                .map(|badge| ModelProcess::new(&mut l, badge))
+                .collect();
+            let mut model = GrantModel {
+                procs,
+                next_badge: 100,
+                next_key: 10_000,
+                cap: 1,
+            };
+            for _ in 0..600
+            {
+                let p = usize::try_from(rng.below(3)).unwrap();
+                model.step(&mut l, &mut rng, p);
+                check_grant_index(&l, &model.procs);
+            }
+        }
+    }
+
+    #[test]
+    fn the_dying_mark_leaves_the_region_id_sequence_and_the_no_lend_mark_as_they_are()
+    {
+        let ids = RegionIds::FIRST.advanced().unwrap().marked();
+        let dying = ids.doomed();
+        assert!(dying.dying() && dying.no_lend() && !ids.dying());
+        assert_eq!(dying.next(), ids.next());
+        let on = dying.advanced().unwrap();
+        assert!(on.dying() && on.no_lend() && on.next() == ids.next() + 1);
+        // The last id stays below both marks, so neither is ever an id.
+        assert_eq!(RegionIds::SPENT.next(), (1 << 62) - 1);
+        assert_eq!(RegionIds::SPENT.doomed().next(), RegionIds::SPENT.next());
+        assert_eq!(RegionIds::SPENT.doomed().marked().advanced(), None);
+        assert!(!RegionIds::SPENT.marked().dying());
+    }
+
+    // The defect caught: a request naming a process whose teardown has begun,
+    // or a node handle state it owns, that finds its record or the state
+    // between two batches and acts on a record half torn down; a badge drawn
+    // again while its record is left; or a continuation that tears down a
+    // live record that took the badge since.
+    #[test]
+    fn a_dying_badge_and_its_states_are_found_by_no_lookup_but_the_teardown()
+    {
+        let mut l = roomy_ledger(1000);
+        let rec = l.insert_process(1, NodeSpec::TOP).unwrap();
+        let own = l.attach_record_handle(rec, KEY_A).unwrap();
+        let parent = l.record(rec).unwrap().budget;
+        let sub = l
+            .create_sub_node(rec, parent, NO_MAX, KEY_B, Membership::Outside)
+            .unwrap();
+        for _ in 0..6
+        {
+            let (cap, pages, phys) = take(&mut l, 2, crate::Fit::Contiguous);
+            l.push_grant(rec, cap, pages, phys, UNMAPPED, NODE_NULL)
+                .unwrap();
+        }
+        assert_eq!(
+            (l.find(1), l.find_handle(KEY_A), l.find_handle(KEY_B)),
+            (Some(rec), Some(own), Some(sub))
+        );
+        assert_eq!(l.find_dying(1), None);
+        assert_eq!(l.begin_teardown(rec), 0);
+        // A second start changes nothing.
+        let r = l.record(rec).unwrap();
+        assert_eq!(l.begin_teardown(rec), 0);
+        assert_eq!(l.record(rec), Some(r));
+        let one = TeardownBudget {
+            steps: 1,
+            cost: u64::MAX,
+        };
+        let mut batches = 0;
+        loop
+        {
+            // Every lookup a request makes by a badge: its caller's
+            // (`find_front`, `find`), a badge a word names (`find`), a node
+            // handle's (`find_handle`), and a new badge's draw (`key_in_use`).
+            assert_eq!(l.find(1), None);
+            assert_eq!(l.find_front(1), None);
+            assert_eq!(l.find_handle(KEY_A), None);
+            assert_eq!(l.find_handle(KEY_B), None);
+            assert!(l.key_in_use(1));
+            assert_eq!(l.find_dying(1), Some(rec));
+            batches += 1;
+            if l.teardown(1, one, |_| 1, pool_all, |_| {}) == Teardown::Gone
+            {
+                break;
+            }
+        }
+        // Two states, six frames and the record, a step each.
+        assert_eq!(batches, 9);
+        assert_eq!(l.find_dying(1), None);
+        assert!(!l.key_in_use(1) && !l.key_in_use(KEY_A) && !l.key_in_use(KEY_B));
+        // The badge is free for a new record, which a late continuation of the
+        // teardown leaves alone.
+        let again = l.insert_process(1, NodeSpec::TOP).unwrap();
+        assert_eq!(
+            l.teardown(1, TeardownBudget::UNBOUNDED, |_| 1, pool_all, |_| {}),
+            Teardown::Gone
+        );
+        assert_eq!(l.find(1), Some(again));
+    }
+
+    /// The badge of the process the teardown model tears down.
+    const VICTIM: u64 = 1;
+
+    /// The teardown model's quiescence check, a function of the run alone so
+    /// that two ledgers built alike decide alike: about one run in five is
+    /// still reachable and waits on the deferred list.
+    fn model_quiescent(run: &FreeRun) -> bool
+    {
+        (run.phys_base / PAGE_SIZE) % 5 != 0
+    }
+
+    /// One world of the teardown model, built alike from a seed
+    /// ([`teardown_world`]).
+    struct TeardownWorld
+    {
+        l: Ledger<VecStore, VecWords>,
+        /// The pool's pages ([`pool_pages`]).
+        total: u64,
+        victim: NodeIdx,
+        others: Vec<NodeIdx>,
+        /// The keys of the victim's handle states.
+        keys: Vec<u64>,
+        /// Each grant another process holds charged to a node of the
+        /// victim's, as (holder, region id).
+        held: Vec<(NodeIdx, u64)>,
+        /// The handle states the others own, which the victim holds grants
+        /// charged to and registered limits on.
+        foreign: Vec<NodeIdx>,
+        /// Every cap the world gave back: by the teardown's `release`, or by
+        /// a release of a foreign state.
+        released: Vec<u64>,
+        /// Every donation-end send of the retire step, as (cap, bits).
+        sends: Vec<(u64, u64)>,
+    }
+
+    /// A world for the teardown model: the victim, with handle states that
+    /// two other processes hold grants charged to and register limits on;
+    /// grants it holds charged to the others' states, with limits it
+    /// registered on them; plain grants, some sealed into two objects; and
+    /// regions committed and not, with chunks resident, compressed and never
+    /// touched, some committed ones shrunk part of the way, as a client that
+    /// stopped midway leaves them.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one world of the model, built a kind of holding at a time"
+    )]
+    fn teardown_world(seed: u64) -> TeardownWorld
+    {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let mut l = object_ledger(40_000);
+        for _ in 0..96
+        {
+            // SAFETY: VecStore grows on write.
+            unsafe { l.arena.add_page() };
+        }
+        let victim = l.insert_process(VICTIM, NodeSpec::TOP).unwrap();
+        let others: Vec<NodeIdx> = [2, 3]
+            .iter()
+            .map(|&b| l.insert_process(b, NodeSpec::TOP).unwrap())
+            .collect();
+        for (bit, &o) in others.iter().enumerate()
+        {
+            l.set_donation_end(o, 50 + bit as u64, 1 << bit).unwrap();
+        }
+        l.set_donation_end(victim, 60, 8).unwrap();
+        let parent = l.record(victim).unwrap().budget;
+        let (mut keys, mut held) = (Vec::new(), Vec::new());
+        for k in 0..=rng.below(4)
+        {
+            let key = (1 << 62) | (0x100 + k);
+            let h = l
+                .create_sub_node(victim, parent, NO_MAX, key, Membership::Outside)
+                .unwrap();
+            keys.push(key);
+            let node = l.handle(h).unwrap().node;
+            for _ in 0..rng.below(5)
+            {
+                let o = others[usize::try_from(rng.below(2)).unwrap()];
+                let want = u32::try_from(1 + rng.below(3)).unwrap();
+                let (cap, pages, phys) = take(&mut l, want, crate::Fit::Contiguous);
+                let id = l.push_grant(o, cap, pages, phys, UNMAPPED, node).unwrap();
+                held.push((o, id));
+            }
+            if rng.below(2) == 0
+            {
+                assert_eq!(l.set_limit(h, others[0], 70 + k, 1), Ok(0));
+            }
+        }
+        let mut foreign = Vec::new();
+        for (i, &o) in others.iter().enumerate()
+        {
+            let p = l.record(o).unwrap().budget;
+            let key = (1 << 62) | (0x200 + i as u64);
+            let h = l
+                .create_sub_node(o, p, NO_MAX, key, Membership::Outside)
+                .unwrap();
+            let node = l.handle(h).unwrap().node;
+            let (cap, pages, phys) = take(&mut l, 2, crate::Fit::Contiguous);
+            l.push_grant(victim, cap, pages, phys, UNMAPPED, node)
+                .unwrap();
+            assert_eq!(l.set_limit(h, victim, 80 + i as u64, 2), Ok(0));
+            foreign.push(h);
+        }
+        let mut ids = Vec::new();
+        for _ in 0..rng.below(40)
+        {
+            let want = u32::try_from(1 + rng.below(4)).unwrap();
+            let (cap, pages, phys) = take(&mut l, want, crate::Fit::Contiguous);
+            ids.push(
+                l.push_grant(victim, cap, pages, phys, UNMAPPED, NODE_NULL)
+                    .unwrap(),
+            );
+        }
+        for _ in 0..2
+        {
+            if ids.len() > 3
+            {
+                let sealed: Vec<u64> = ids.drain(..3).collect();
+                seal(&mut l, victim, &sealed).unwrap();
+            }
+        }
+        for r in 0..=rng.below(3)
+        {
+            let base = BASE + r * 256 * CHUNK;
+            let chunks = 1 + rng.below(64);
+            let commit = if rng.below(2) == 0
+            {
+                Commit::Committed
+            }
+            else
+            {
+                Commit::Uncommitted
+            };
+            let reg = l
+                .add_region(victim, region(base, chunks * CHUNK), commit)
+                .unwrap();
+            for c in 0..chunks
+            {
+                let va = base + c * CHUNK;
+                if rng.below(3) == 0
+                {
+                    continue;
+                }
+                let (cap, pages, phys) = take(&mut l, 16, crate::Fit::Contiguous);
+                l.back_chunk(victim, reg, frame(cap, pages, phys, va))
+                    .unwrap();
+                if rng.below(3) == 0 && l.begin_evict(victim, reg, va, 0, None).is_ok()
+                {
+                    let store = [store_run(&mut l, 1 + u32::try_from(rng.below(3)).unwrap())];
+                    l.finish_evict(victim, reg, va, 0, &store, pool_all)
+                        .unwrap();
+                }
+            }
+            if commit == Commit::Committed && chunks > 1 && rng.below(2) == 0
+            {
+                l.shrink_region(victim, reg, chunks / 2 * CHUNK, pool_all)
+                    .unwrap();
+            }
+        }
+        let total = pool_pages(&l);
+        TeardownWorld {
+            l,
+            total,
+            victim,
+            others,
+            keys,
+            held,
+            foreign,
+            released: Vec::new(),
+            sends: Vec::new(),
+        }
+    }
+
+    /// The steps the teardown of `badge` has left: a step for each handle
+    /// state or object it owns, each registration it made, each frame on its
+    /// frame list, each leaf of each region's chunk table, or the region
+    /// itself when it has none, and the record; `0` once no dying record has
+    /// the badge.
+    fn teardown_work(l: &Ledger<VecStore, VecWords>, badge: u64) -> u64
+    {
+        let Some(rec) = l.find_dying(badge)
+        else
+        {
+            return 0;
+        };
+        let (r, caps) = (l.record(rec).unwrap(), l.caps(rec).unwrap());
+        let mut n = 1;
+        let mut cur = caps.handles;
+        while let Node::Owned(_) = l.arena.get(cur).node
+        {
+            n += 1;
+            cur = l.arena.get(cur).next;
+        }
+        cur = caps.limits;
+        while let Some(reg) = l.limit_reg(cur)
+        {
+            n += 1;
+            cur = reg.by_next;
+        }
+        cur = r.frame_head;
+        while let Node::Frame(_) = l.arena.get(cur).node
+        {
+            n += 1;
+            cur = l.arena.get(cur).next;
+        }
+        cur = l.first_region(rec).unwrap_or(NODE_NULL);
+        while let Some(node) = l.region_node(cur)
+        {
+            let height = chunk::table_height(chunk_count(&node.region()));
+            let (mut leaves, mut from) = (0, 0);
+            while let Some((i, _)) = chunk::next_entry(&l.arena, node.table, height, from)
+            {
+                leaves += 1;
+                from = i + 1;
+            }
+            n += u64::max(leaves, 1);
+            cur = crate::aa::after::<RegionNode, _>(&l.arena, r.region_root, cur)
+                .unwrap_or(NODE_NULL);
+        }
+        n
+    }
+
+    /// Check the state of a world whose victim is dying, between two batches:
+    /// every page in one account, no lookup but the teardown's finding the
+    /// victim or a state it owns, and each region left a valid region whose
+    /// table holds no leaf past its length.
+    fn check_dying(w: &mut TeardownWorld)
+    {
+        assert_eq!(pool_pages(&w.l), w.total);
+        assert_eq!(w.l.find(VICTIM), None);
+        assert_eq!(w.l.find_front(VICTIM), None);
+        assert!(w.l.key_in_use(VICTIM));
+        for &key in &w.keys
+        {
+            assert_eq!(w.l.find_handle(key), None);
+        }
+        let r = w.l.record(w.victim).unwrap();
+        assert!(r.region_ids.dying());
+        let mut cur = w.l.first_region(w.victim).unwrap_or(NODE_NULL);
+        while let Some(node) = w.l.region_node(cur)
+        {
+            assert_eq!(node.region().len % PAGE_SIZE, 0);
+            assert!(node.region().len > 0 || node.table == NODE_NULL);
+            let height = chunk::table_height(chunk_count(&node.region()));
+            let past = node.region().len.div_ceil(CHUNK);
+            assert_eq!(
+                chunk::next_entry(&w.l.arena, node.table, height, past),
+                None
+            );
+            cur = crate::aa::after::<RegionNode, _>(&w.l.arena, r.region_root, cur)
+                .unwrap_or(NODE_NULL);
+        }
+    }
+
+    /// The work of the others that follows the victim's teardown in both
+    /// ledgers: each holder releases its grants charged to the victim's
+    /// nodes, each foreign state is released, and the retire step runs out.
+    fn finish_world(w: &mut TeardownWorld)
+    {
+        for (holder, id) in std::mem::take(&mut w.held)
+        {
+            assert!(w.l.release_frame_by_region(holder, id, pool_all));
+        }
+        for h in std::mem::take(&mut w.foreign)
+        {
+            if let Some(cap) = w.l.drop_handle(h).filter(|&cap| cap != 0)
+            {
+                w.released.push(cap);
+            }
+        }
+        let sends = &mut w.sends;
+        let _ =
+            w.l.retire_released(u64::MAX, |cap, bits| sends.push((cap, bits)));
+        let _ = retire_waiting(&mut w.l, model_quiescent);
+        assert!(!w.l.retire_due());
+        assert_eq!(pool_pages(&w.l), w.total);
+    }
+
+    // The defect caught: a teardown in batches that takes more steps, or
+    // spends more of its windows, than its budget; a batch boundary at which
+    // a page is in no account or two, a dying record is found, or a region
+    // is left with a leaf past its length; a dropped state whose holder is
+    // told twice or not at all; or a history that ends with other pages,
+    // charges, caps or slots than one whole teardown of the same world ends
+    // with; or a batch that queues two memory objects, which the turn's
+    // retire step would then retire in one turn. Between the batches the
+    // others' grants come and go, the holders' part of the retire step runs
+    // part of the way, and once the victim's states are dropped
+    // their holders release their grants and the others release their own
+    // states, as requests interleave with a teardown.
+    #[test]
+    fn a_teardown_in_bounded_batches_ends_as_one_whole_teardown_does()
+    {
+        for seed in 1..=40u64
+        {
+            let mut whole = teardown_world(seed);
+            assert_eq!(whole.l.begin_teardown(whole.victim), 0);
+            let released = &mut whole.released;
+            while whole.l.teardown(
+                VICTIM,
+                TeardownBudget::UNBOUNDED,
+                |_| 0,
+                model_quiescent,
+                |cap| released.push(cap),
+            ) == Teardown::More
+            {}
+            finish_world(&mut whole);
+
+            let mut w = teardown_world(seed);
+            let mut rng = Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
+            assert_eq!(w.l.begin_teardown(w.victim), 0);
+            loop
+            {
+                check_dying(&mut w);
+                let budget = TeardownBudget {
+                    steps: 1 + rng.below(8),
+                    cost: if rng.below(3) == 0
+                    {
+                        u64::MAX
+                    }
+                    else
+                    {
+                        1 + rng.below(40)
+                    },
+                };
+                let before = teardown_work(&w.l, VICTIM);
+                let (mut spent, mut late) = (0, 0);
+                let released = &mut w.released;
+                let out = w.l.teardown(
+                    VICTIM,
+                    budget,
+                    |run| run.page_count,
+                    |run| {
+                        if spent >= budget.cost
+                        {
+                            late += 1;
+                        }
+                        spent += run.page_count;
+                        model_quiescent(run)
+                    },
+                    |cap| released.push(cap),
+                );
+                let done = before - teardown_work(&w.l, VICTIM);
+                assert!(done >= 1 && done <= budget.steps, "{done} of {budget:?}");
+                // A batch ends at the step that queues an object, and the
+                // turn's retire step retires that one whole.
+                let queued = w.l.take_retiring();
+                if let Some((obj, va, pages)) = queued
+                {
+                    assert_eq!(w.l.retiring_object(), None, "a batch queued two objects");
+                    assert!(w.l.give_object_va(va, pages));
+                    w.l.drain_object(obj);
+                    let _ =
+                        w.l.retire_drained(TeardownBudget::UNBOUNDED, |_| 0, model_quiescent);
+                }
+                else if budget.cost == u64::MAX
+                {
+                    assert_eq!(done, budget.steps.min(before));
+                }
+                // Checks begun with the windows spent are the rest of one
+                // chunk's runs, the step that spent the last made whole.
+                assert!(late < crate::CHUNK_BYTES / PAGE_SIZE, "{late} late checks");
+                if out == Teardown::Gone
+                {
+                    assert_eq!(before, done);
+                    break;
+                }
+                interleave(&mut w, &mut rng);
+            }
+            assert_eq!(w.l.find_dying(VICTIM), None);
+            assert!(!w.l.key_in_use(VICTIM));
+            finish_world(&mut w);
+
+            assert_eq!(w.l.pool.free_pages(), whole.l.pool.free_pages());
+            assert_eq!(w.l.deferred.pages(), whole.l.deferred.pages());
+            assert_eq!(w.l.held_pages(), whole.l.held_pages());
+            assert_eq!(w.l.promised(), whole.l.promised());
+            // The pool's runs split and merge otherwise under the other
+            // grants of the batched history; no other slot differs.
+            let (mut a, mut b) = (census(&w.l), census(&whole.l));
+            let pool_and_free = |m: &mut std::collections::BTreeMap<String, u64>| {
+                m.remove("Free").unwrap_or(0) + m.remove("Pooled").unwrap_or(0)
+            };
+            assert_eq!(pool_and_free(&mut a), pool_and_free(&mut b));
+            assert_eq!(a, b, "seed {seed}");
+            for (&a, &b) in w.others.iter().zip(&whole.others)
+            {
+                assert_eq!(w.l.counts(a), whole.l.counts(b));
+            }
+            for x in [&mut w.released, &mut whole.released]
+            {
+                x.sort_unstable();
+            }
+            assert_eq!(w.released, whole.released);
+            for x in [&mut w.sends, &mut whole.sends]
+            {
+                x.sort_unstable();
+            }
+            assert_eq!(w.sends, whole.sends);
+        }
+    }
+
+    /// The slots of the arena by what they hold.
+    fn census(l: &Ledger<VecStore, VecWords>) -> std::collections::BTreeMap<String, u64>
+    {
+        let mut m = std::collections::BTreeMap::new();
+        for idx in 0..l.arena.pages() * crate::SLOTS_PER_PAGE
+        {
+            let d = format!("{:?}", l.arena.get(idx).node);
+            let kind = d.split(['(', ' ']).next().unwrap_or("").to_string();
+            *m.entry(kind).or_insert(0) += 1;
+        }
+        m
+    }
+
+    /// One request of another process between two batches of the victim's
+    /// teardown: a grant taken and released, a part of the retire step, or,
+    /// once the victim's states are dropped, a holder's release of a grant
+    /// charged to one of them or a release of a foreign state.
+    fn interleave(w: &mut TeardownWorld, rng: &mut Rng)
+    {
+        let states_left = w.l.caps(w.victim).is_some_and(|c| c.handles != NODE_NULL);
+        match rng.below(5)
+        {
+            0 =>
+            {
+                let o = w.others[usize::try_from(rng.below(2)).unwrap()];
+                let (cap, pages, phys) = take(&mut w.l, 1, crate::Fit::Contiguous);
+                let id =
+                    w.l.push_grant(o, cap, pages, phys, UNMAPPED, NODE_NULL)
+                        .unwrap();
+                assert!(w.l.release_frame_by_region(o, id, pool_all));
+            }
+            1 =>
+            {
+                let sends = &mut w.sends;
+                let _ =
+                    w.l.retire_released(1 + rng.below(3), |cap, bits| sends.push((cap, bits)));
+            }
+            2 =>
+            {
+                if let Some((obj, va, pages)) = w.l.take_retiring()
+                {
+                    assert!(w.l.give_object_va(va, pages));
+                    w.l.drain_object(obj);
+                }
+                let budget = TeardownBudget {
+                    steps: 1 + rng.below(3),
+                    cost: u64::MAX,
+                };
+                let _ = w.l.retire_drained(budget, |_| 1, model_quiescent);
+            }
+            3 if !states_left && !w.held.is_empty() =>
+            {
+                let (holder, id) = w.held.swap_remove(0);
+                assert!(w.l.release_frame_by_region(holder, id, pool_all));
+            }
+            4 if !states_left && !w.foreign.is_empty() =>
+            {
+                let h = w.foreign.swap_remove(0);
+                if let Some(cap) = w.l.drop_handle(h).filter(|&cap| cap != 0)
+                {
+                    w.released.push(cap);
+                }
+            }
+            _ =>
+            {}
+        }
+    }
+
     #[test]
     fn a_record_never_reissues_a_region_id()
     {
@@ -6362,7 +8375,9 @@ mod tests
         let first = l
             .push_grant(rec, 1, 1, 0x1000, UNMAPPED, NODE_NULL)
             .unwrap();
-        assert!(l.mark_no_lend(rec));
+        assert_eq!(l.mark_no_lend(rec, 0), Some(NoLendStep::Done));
+        // A second mark finds it marked and its walk unlends nothing more.
+        assert_eq!(l.mark_no_lend(rec, 0), Some(NoLendStep::Done));
         let second = l
             .push_grant(rec, 1, 1, 0x1000, UNMAPPED, NODE_NULL)
             .unwrap();
@@ -6418,6 +8433,20 @@ mod tests
         assert!(l.remove_region(rec, reg, pool_all).is_none());
         assert!(l.region_for(rec, 0x3800).is_none());
         assert!(l.region_for(rec, 0x1000).is_some());
+    }
+
+    #[test]
+    fn region_reads_the_region_a_slot_holds_and_nothing_from_another_slot()
+    {
+        let mut l = ledger();
+        let rec = l.insert_process(1, NodeSpec::TOP).unwrap();
+        let reg = l
+            .add_region(rec, region(0x1000, 0x2000), Commit::Uncommitted)
+            .unwrap();
+        assert_eq!(l.region(reg), Some(region(0x1000, 0x2000)));
+        assert_eq!(l.region(rec), None);
+        assert!(l.remove_region(rec, reg, pool_all).is_some());
+        assert_eq!(l.region(reg), None);
     }
 
     /// The base of the region [`backed_ledger`] registers.
@@ -6702,10 +8731,369 @@ mod tests
             Err(ChargeError::Reserve)
         );
         let mut runs = refill.split(&mut split);
-        l.pool
-            .end_refill(&mut l.arena, cache, 32, &mut runs, |_, _| true);
+        l.pool.end_refill(&mut l.arena, cache, 32, &mut runs);
         assert_eq!(l.uncommitted_free(), free);
         l.admit(rec, free - taken + 1, 0, 0).unwrap();
+    }
+
+    /// A ledger whose record `rec` has an uncommitted region `reg` of 64
+    /// chunks at `BASE`, a run cache `cache` of `runs` chunk runs, and a full
+    /// slot cache: `(ledger, rec, reg, cache, slots)`.
+    fn shared_fault_ledger(
+        runs: u64,
+    ) -> (
+        Ledger<VecStore, VecWords>,
+        NodeIdx,
+        NodeIdx,
+        NodeIdx,
+        SlotCache,
+    )
+    {
+        let mut l = roomy_ledger(4096);
+        let rec = l.insert_process(1, NodeSpec::TOP).unwrap();
+        l.add_region(rec, region(BASE, 64 * CHUNK), Commit::Uncommitted)
+            .unwrap();
+        let reg = l.region_exact(rec, BASE, 64 * CHUNK).unwrap();
+        let cache = l.pool.add_cache(&mut l.arena).unwrap();
+        for i in 0..runs
+        {
+            l.pool
+                .cache_push(
+                    &mut l.arena,
+                    cache,
+                    FreeRun {
+                        cap_slot: 500 + i,
+                        page_count: u64::from(DEMAND_CHUNK_PAGES),
+                        phys_base: 0x8000_0000 + i * CHUNK,
+                    },
+                )
+                .unwrap();
+        }
+        let mut slots = SlotCache::EMPTY;
+        l.arena.fill_cache(&mut slots);
+        (l, rec, reg, cache, slots)
+    }
+
+    /// What a shared fault changes, and what an escalated one must leave as
+    /// it was: the slots free and cached, the frame pages, the record's
+    /// counts, the free, selectable, listed and cached pages, the runs on the
+    /// cache, and the chunk's entry at `va` with the frame record at the head
+    /// of its run list, wherever the record's slot is.
+    #[expect(
+        clippy::type_complexity,
+        reason = "one tuple of the states two ledgers compare, read in place"
+    )]
+    fn shared_fault_state(
+        l: &Ledger<VecStore, VecWords>,
+        rec: NodeIdx,
+        reg: NodeIdx,
+        cache: NodeIdx,
+        slots: &SlotCache,
+        va: u64,
+    ) -> (
+        u64,
+        u64,
+        BudgetCells,
+        [u64; 4],
+        u32,
+        (u16, ChunkState, bool, Option<FrameDesc>),
+    )
+    {
+        let entry = l.chunk_at(reg, va);
+        let head = if entry.runs() != NODE_NULL
+            && let Node::Frame(f) = l.arena.get(entry.runs()).node
+        {
+            Some(f)
+        }
+        else
+        {
+            None
+        };
+        (
+            l.arena.free_count() + slots.len(),
+            l.arena.frame_pages(),
+            l.counts(rec).unwrap_or_default(),
+            [
+                l.pool.free_pages(),
+                l.pool.selectable_pages(),
+                l.pool.listed_pages(),
+                l.pool.cached_pages(),
+            ],
+            l.pool.cache_len(&l.arena, cache),
+            (entry.backed(), entry.state(), entry.pinned(), head),
+        )
+    }
+
+    #[test]
+    fn a_shared_fault_records_what_a_pinned_back_of_the_cached_run_records()
+    {
+        let (mut a, rec, reg, cache, mut sa) = shared_fault_ledger(2);
+        let (mut b, _, _, _, mut sb) = shared_fault_ledger(2);
+        let total = pool_pages(&a);
+        let va = BASE + 3 * CHUNK;
+        // SAFETY: one thread, which owns the caches, reaches the ledger.
+        let frame =
+            unsafe { a.fault_shared(rec, reg, va + 5 * PAGE_SIZE, cache, &mut sa, 0) }.unwrap();
+        let run = b.pool.cache_pop(&mut b.arena, cache).unwrap();
+        assert_eq!(
+            (frame.cap_slot, frame.phys_base, frame.va, frame.page_count),
+            (run.cap_slot, run.phys_base, va, DEMAND_CHUNK_PAGES)
+        );
+        b.back_chunk_pinned(rec, reg, frame, &mut sb).unwrap();
+        let entry = a.chunk_at(reg, va);
+        assert!(entry.pinned());
+        assert!(matches!(a.arena.get(entry.runs()).node, Node::Frame(f) if f == frame));
+        assert_eq!(
+            shared_fault_state(&a, rec, reg, cache, &sa, va),
+            shared_fault_state(&b, rec, reg, cache, &sb, va)
+        );
+        assert_eq!(pool_pages(&a), total);
+        // SAFETY: as above.
+        unsafe { a.unpin_shared(rec, reg, va) };
+        b.unpin_chunk(rec, reg, va);
+        assert!(!a.chunk_at(reg, va).pinned());
+        assert_eq!(
+            shared_fault_state(&a, rec, reg, cache, &sa, va),
+            shared_fault_state(&b, rec, reg, cache, &sb, va)
+        );
+        assert_eq!(pool_pages(&a), total);
+        // A fault takes the slots of its chunk's missing path, and none for
+        // its descriptor, which is the run's slot on the cache.
+        let before = a.arena.free_count() + sa.len();
+        let path = a.back_slots(reg, va + CHUNK) - 1;
+        assert!(path > 0);
+        // SAFETY: as above.
+        unsafe { a.fault_shared(rec, reg, va + CHUNK, cache, &mut sa, 0) }.unwrap();
+        assert_eq!(a.arena.free_count() + sa.len(), before - path);
+        // An unmapped run is taken back as one an exclusive fault recorded.
+        let Node::Frame(second) = a.arena.get(a.chunk_at(reg, va + CHUNK).runs()).node
+        else
+        {
+            panic!("the second chunk holds no frame record");
+        };
+        a.unback_chunk(rec, reg, second).unwrap();
+        a.pool
+            .push(
+                &mut a.arena,
+                FreeRun {
+                    cap_slot: second.cap_slot,
+                    page_count: u64::from(second.page_count),
+                    phys_base: second.phys_base,
+                },
+            )
+            .unwrap();
+        assert_eq!(a.chunk_at(reg, va + CHUNK), ChunkEntry::UNBACKED);
+        assert_eq!(pool_pages(&a), total);
+    }
+
+    /// Every region slot of `rec` in order, with its slot's `next` link and
+    /// its node's left child and level: the region tree's shape.
+    fn region_tree_links(
+        l: &Ledger<VecStore, VecWords>,
+        rec: NodeIdx,
+    ) -> Vec<(NodeIdx, NodeIdx, NodeIdx, u64)>
+    {
+        let root = l.record(rec).unwrap().region_root;
+        let mut links = Vec::new();
+        let mut cur = l.first_region(rec);
+        while let Some(reg) = cur
+        {
+            let (node, left, _) = aa::read::<RegionNode, _>(&l.arena, reg).unwrap();
+            links.push((reg, l.arena.get(reg).next, left, aa::AaNode::level(&node)));
+            cur = aa::after::<RegionNode, _>(&l.arena, root, reg);
+        }
+        links
+    }
+
+    /// Regions registered out of order, with gaps, against a list of them:
+    /// the region holding an address, the first ending above it, the one based
+    /// at an address and an exact match agree with a scan of the list, and an
+    /// overlapping registration or growth is refused.
+    #[test]
+    fn region_lookups_match_a_scan_of_the_regions()
+    {
+        let mut l = roomy_ledger(4096);
+        let rec = l.insert_process(1, NodeSpec::TOP).unwrap();
+        let mut have = Vec::new();
+        for k in [7u64, 2, 11, 5, 0, 9, 3, 13, 1]
+        {
+            let (base, len) = (BASE + k * 2 * CHUNK, CHUNK + k * PAGE_SIZE);
+            let reg = l
+                .add_region(rec, region(base, len), Commit::Uncommitted)
+                .unwrap();
+            have.push((base, len, reg));
+        }
+        for probe in (BASE - CHUNK..BASE + 30 * CHUNK).step_by(usize::try_from(PAGE_SIZE).unwrap())
+        {
+            let holds = have
+                .iter()
+                .find(|&&(b, n, _)| b <= probe && probe < b + n)
+                .map(|&(_, _, r)| r);
+            assert_eq!(l.region_for(rec, probe).map(|(r, _)| r), holds);
+            let from = have
+                .iter()
+                .filter(|&&(b, n, _)| b + n > probe)
+                .min_by_key(|&&(b, _, _)| b)
+                .map(|&(_, _, r)| r);
+            assert_eq!(l.region_from(rec, probe).map(|(r, _)| r), from);
+            let based = have
+                .iter()
+                .find(|&&(b, _, _)| b == probe)
+                .map(|&(_, _, r)| r);
+            assert_eq!(l.region_based(rec, probe).map(|(r, _)| r), based);
+        }
+        for &(base, len, reg) in &have
+        {
+            assert_eq!(l.region_exact(rec, base, len), Some(reg));
+            assert_eq!(l.region_exact(rec, base, len + PAGE_SIZE), None);
+            // Each gap is a chunk at least, so a region a page into the next
+            // one's base, or spanning a gap and a neighbour, overlaps.
+            assert_eq!(
+                l.add_region(
+                    rec,
+                    region(base + len - PAGE_SIZE, CHUNK),
+                    Commit::Uncommitted
+                ),
+                Err(RegionError::Overlap)
+            );
+            assert_eq!(
+                l.add_region(
+                    rec,
+                    region(base - CHUNK, CHUNK + PAGE_SIZE),
+                    Commit::Uncommitted
+                ),
+                Err(RegionError::Overlap)
+            );
+        }
+        // A region at each one's end fits, and the tree then holds them all.
+        for &(base, len, _) in &have
+        {
+            l.add_region(rec, region(base + len, PAGE_SIZE), Commit::Uncommitted)
+                .unwrap();
+        }
+        assert_eq!(region_tree_links(&l, rec).len(), 2 * have.len());
+    }
+
+    // The invariant the shared fault relies on: it holds the ledger lock
+    // shared and writes its region node back with a new chunk-table root, so
+    // the write must leave the region tree's links and levels as it read
+    // them, which no one changes under a shared hold.
+    #[test]
+    fn a_shared_fault_leaves_the_region_tree_as_it_was()
+    {
+        let (mut l, rec, reg, cache, mut slots) = shared_fault_ledger(4);
+        for k in 1..=20
+        {
+            l.add_region(rec, region(k * PAGE_SIZE, PAGE_SIZE), Commit::Uncommitted)
+                .unwrap();
+            l.add_region(
+                rec,
+                region(BASE + (64 + k) * CHUNK, CHUNK),
+                Commit::Uncommitted,
+            )
+            .unwrap();
+        }
+        let before = region_tree_links(&l, rec);
+        assert_eq!(before.len(), 41);
+        assert!(
+            before
+                .iter()
+                .any(|&(at, _, _, level)| at == reg && level > 1)
+        );
+        for c in 0..2
+        {
+            let va = BASE + c * CHUNK;
+            // SAFETY: one thread, which owns the caches, reaches the ledger.
+            unsafe { l.fault_shared(rec, reg, va, cache, &mut slots, 0) }.unwrap();
+            assert_ne!(l.region_node(reg).unwrap().table, NODE_NULL);
+            assert_eq!(region_tree_links(&l, rec), before);
+            // SAFETY: as above.
+            unsafe { l.unpin_shared(rec, reg, va) };
+            assert_eq!(region_tree_links(&l, rec), before);
+            assert_eq!(l.region_for(rec, va).map(|(at, _)| at), Some(reg));
+        }
+    }
+
+    #[test]
+    fn a_shared_fault_it_cannot_serve_changes_nothing()
+    {
+        let va = BASE + 3 * CHUNK;
+        let refused = |l: &Ledger<VecStore, VecWords>,
+                       rec,
+                       reg,
+                       cache,
+                       slots: &mut SlotCache,
+                       page: u64,
+                       reserve: u64| {
+            let before = shared_fault_state(l, rec, reg, cache, slots, page);
+            // SAFETY: one thread, which owns the caches, reaches the ledger.
+            let got = unsafe { l.fault_shared(rec, reg, page, cache, slots, reserve) };
+            assert_eq!(shared_fault_state(l, rec, reg, cache, slots, page), before);
+            got.unwrap_err()
+        };
+        // No slot for the chunk's path.
+        let (l, rec, reg, cache, _) = shared_fault_ledger(2);
+        let mut none = SlotCache::EMPTY;
+        assert_eq!(
+            refused(&l, rec, reg, cache, &mut none, va, 0),
+            Escalate::Slots
+        );
+        // No run on the cache.
+        let (l, rec, reg, cache, mut slots) = shared_fault_ledger(0);
+        assert_eq!(
+            refused(&l, rec, reg, cache, &mut slots, va, 0),
+            Escalate::Cache
+        );
+        // A max of the record's chain, and a floor, refuse the chunk.
+        let (mut l, rec, reg, cache, mut slots) = shared_fault_ledger(2);
+        l.set_max(rec, u64::from(DEMAND_CHUNK_PAGES) - 1);
+        assert_eq!(
+            refused(&l, rec, reg, cache, &mut slots, va, 0),
+            Escalate::Limit
+        );
+        l.set_max(rec, NO_MAX);
+        let free = l.uncommitted_free();
+        let floor = free - u64::from(DEMAND_CHUNK_PAGES) + 1;
+        assert_eq!(
+            refused(&l, rec, reg, cache, &mut slots, va, floor),
+            Escalate::Reserve
+        );
+        // SAFETY: as above.
+        unsafe { l.fault_shared(rec, reg, va, cache, &mut slots, floor - 1) }.unwrap();
+        // A backed chunk, a page outside the region, a short last chunk and a
+        // committed region are not the common fault.
+        assert_eq!(
+            refused(&l, rec, reg, cache, &mut slots, va, 0),
+            Escalate::Path
+        );
+        assert_eq!(
+            refused(&l, rec, reg, cache, &mut slots, BASE + 64 * CHUNK, 0),
+            Escalate::Path
+        );
+        let short = BASE + 128 * CHUNK;
+        l.add_region(
+            rec,
+            region(short, CHUNK + 4 * PAGE_SIZE),
+            Commit::Uncommitted,
+        )
+        .unwrap();
+        let short_reg = l.region_exact(rec, short, CHUNK + 4 * PAGE_SIZE).unwrap();
+        assert_eq!(
+            refused(&l, rec, short_reg, cache, &mut slots, short + CHUNK, 0),
+            Escalate::Path
+        );
+        let committed = BASE + 256 * CHUNK;
+        l.add_region(rec, region(committed, 4 * CHUNK), Commit::Committed)
+            .unwrap();
+        let committed_reg = l.region_exact(rec, committed, 4 * CHUNK).unwrap();
+        assert_eq!(
+            refused(&l, rec, committed_reg, cache, &mut slots, committed, 0),
+            Escalate::Path
+        );
+        assert_eq!(
+            refused(&l, NODE_NULL, reg, cache, &mut slots, va + CHUNK, 0),
+            Escalate::Path
+        );
     }
 
     /// A next value of the xorshift generator `x`.
@@ -6844,8 +9232,7 @@ mod tests
                             let mut l = g.write();
                             audit(&l);
                             let l = &mut *l;
-                            l.pool
-                                .end_refill(&mut l.arena, cache, BOUND, &mut runs, |_, _| true);
+                            l.pool.end_refill(&mut l.arena, cache, BOUND, &mut runs);
                             assert_eq!(runs.pop(), None);
                         }
                     })
@@ -6897,6 +9284,220 @@ mod tests
         }));
     }
 
+    /// Demand faults served with the ledger lock held shared, on host threads
+    /// under the real lock (`services/memmgr/docs/memory-pool.md`
+    /// § Concurrency, § Demand faults): each faulting thread acts for its own
+    /// process, as its stripe makes it, and records a run from its own cache
+    /// under a shared hold ([`Ledger::fault_shared`]); a fault that escalates
+    /// takes the lock exclusive, refills the thread's caches and backs the
+    /// chunk as the exclusive path does, when the admission allows it. The run
+    /// is mapped with the lock released, then unpinned under a shared hold
+    /// ([`Ledger::unpin_shared`]), or, for one fault in four, taken back
+    /// under an exclusive one, as a run the map refused is. A checker's
+    /// exclusive sections find every page in one account, every record's
+    /// charge within the max it set, and the free pages outside `promised` at
+    /// the floor or above, and lower and lift the maxes and drain the caches.
+    /// The pool holds fewer pages than the faults ask for, so the floor
+    /// refuses some. At the end every chunk is unpinned, the charges are the
+    /// backed chunks', and every resident count matches its chunks.
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one model: the setup, the faulting threads, the checker and the final audit share its state"
+    )]
+    fn shared_faults_beside_exclusive_sections_keep_every_bound_and_account()
+    {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        use crate::FreeRun;
+        use crate::lock::{ReaderSlot, SpinRwLock};
+
+        const THREADS: u64 = 8;
+        const FAULTS: u64 = 48;
+        const BOUND: u32 = 4;
+        const FLOOR: u64 = 256;
+        const PAGES: u64 = DEMAND_CHUNK_PAGES as u64;
+        let mut l = ledger();
+        for _ in 0..64
+        {
+            // SAFETY: VecStore grows on write.
+            unsafe { l.arena.add_page() };
+        }
+        let total = THREADS * FAULTS * PAGES / 2 + FLOOR;
+        l.pool
+            .push(
+                &mut l.arena,
+                FreeRun {
+                    cap_slot: 1,
+                    page_count: total,
+                    phys_base: 0,
+                },
+            )
+            .unwrap();
+        let mut setup = Vec::new();
+        for t in 0..THREADS
+        {
+            let rec = l.insert_process(10 + t, NodeSpec::TOP).unwrap();
+            let base = BASE + t * FAULTS * CHUNK;
+            l.add_region(rec, region(base, FAULTS * CHUNK), Commit::Uncommitted)
+                .unwrap();
+            let reg = l.region_exact(rec, base, FAULTS * CHUNK).unwrap();
+            let cache = l.pool.add_cache(&mut l.arena).unwrap();
+            setup.push((rec, reg, base, cache));
+        }
+        let readers: &'static [ReaderSlot] =
+            Box::leak((0..THREADS).map(|_| ReaderSlot::new()).collect());
+        let g = SpinRwLock::new(l);
+        assert!(g.install_readers(readers).is_ok());
+        let caps = AtomicU64::new(100);
+        let split = |_: u64, _: u64| Some(caps.fetch_add(1, Ordering::Relaxed));
+        let (shared, refused) = (AtomicU64::new(0), AtomicU64::new(0));
+        let done = AtomicBool::new(false);
+        let audit = |l: &Ledger<VecStore, VecWords>| {
+            let charged: u64 = setup.iter().map(|s| l.counts(s.0).unwrap().own).sum();
+            assert_eq!(l.pool.free_pages() + charged, total);
+            assert!(l.pool.listed_pages() <= l.pool.cached_pages());
+            assert!(l.uncommitted_free() >= FLOOR);
+            for s in &setup
+            {
+                let c = l.counts(s.0).unwrap();
+                assert_eq!(c.own, c.subtree);
+            }
+        };
+        std::thread::scope(|s| {
+            let faulting: Vec<_> = setup
+                .iter()
+                .enumerate()
+                .map(|(t, &(rec, reg, base, cache))| {
+                    let (g, split, shared, refused) = (&g, &split, &shared, &refused);
+                    s.spawn(move || {
+                        let mut x = 0x9E37_79B9_7F4A_7C15 ^ (t as u64 + 1);
+                        let mut slots = SlotCache::EMPTY;
+                        for i in 0..FAULTS
+                        {
+                            let va = base + i * CHUNK;
+                            let got = {
+                                let l = g.read(t);
+                                // SAFETY: the thread holds G shared and acts
+                                // for its own process alone, as its stripe
+                                // makes it; `cache` and `slots` are its own.
+                                unsafe { l.fault_shared(rec, reg, va, cache, &mut slots, FLOOR) }
+                            };
+                            let f = if let Ok(f) = got
+                            {
+                                shared.fetch_add(1, Ordering::Relaxed);
+                                f
+                            }
+                            else
+                            {
+                                let mut l = g.write();
+                                let l = &mut *l;
+                                l.arena.fill_cache(&mut slots);
+                                let room = l.normal_room(total);
+                                if let Some(refill) =
+                                    l.pool.begin_refill(&mut l.arena, cache, BOUND, room, split)
+                                {
+                                    let mut runs = refill.split(split);
+                                    l.pool.end_refill(&mut l.arena, cache, BOUND, &mut runs);
+                                    assert_eq!(runs.pop(), None);
+                                }
+                                let run = l
+                                    .admit(rec, PAGES, 0, FLOOR)
+                                    .ok()
+                                    .and_then(|()| l.pool.cache_pop(&mut l.arena, cache));
+                                let Some(run) = run
+                                else
+                                {
+                                    refused.fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                };
+                                let f = frame(run.cap_slot, 16, run.phys_base, va);
+                                l.back_chunk_pinned(rec, reg, f, &mut slots).unwrap();
+                                f
+                            };
+                            // The write and the map, with G released.
+                            std::thread::yield_now();
+                            if xorshift(&mut x) % 4 == 0
+                            {
+                                let mut l = g.write();
+                                let l = &mut *l;
+                                l.unback_chunk(rec, reg, f).unwrap();
+                                l.pool
+                                    .push(
+                                        &mut l.arena,
+                                        FreeRun {
+                                            cap_slot: f.cap_slot,
+                                            page_count: PAGES,
+                                            phys_base: f.phys_base,
+                                        },
+                                    )
+                                    .unwrap();
+                            }
+                            else
+                            {
+                                let l = g.read(t);
+                                // SAFETY: as for the record above.
+                                unsafe { l.unpin_shared(rec, reg, va) };
+                            }
+                        }
+                    })
+                })
+                .collect();
+            s.spawn(|| {
+                let mut x = 0x2545_F491_4F6C_DD1D;
+                let mut limits = vec![NO_MAX; setup.len()];
+                while !done.load(Ordering::Relaxed)
+                {
+                    let mut l = g.write();
+                    audit(&l);
+                    for (s, &limit) in setup.iter().zip(&limits)
+                    {
+                        assert!(l.counts(s.0).unwrap().own <= limit);
+                    }
+                    let l = &mut *l;
+                    let pick = xorshift(&mut x);
+                    let t = (pick % THREADS) as usize;
+                    limits[t] = if limits[t] == NO_MAX
+                    {
+                        l.counts(setup[t].0).unwrap().own + 2 * PAGES
+                    }
+                    else
+                    {
+                        NO_MAX
+                    };
+                    l.set_max(setup[t].0, limits[t]);
+                    if pick % 8 == 0
+                    {
+                        l.pool.drain_caches(&mut l.arena);
+                    }
+                }
+            });
+            for t in faulting
+            {
+                t.join().unwrap();
+            }
+            done.store(true, Ordering::Relaxed);
+        });
+        let l = g.write();
+        audit(&l);
+        assert!(shared.load(Ordering::Relaxed) > 0);
+        assert!(refused.load(Ordering::Relaxed) > 0);
+        let backed: u64 = setup
+            .iter()
+            .map(|&(_, reg, base, _)| {
+                (0..FAULTS)
+                    .filter(|i| l.chunk_at(reg, base + i * CHUNK).backed() == 0xFFFF)
+                    .count() as u64
+            })
+            .sum();
+        let charged: u64 = setup.iter().map(|s| l.counts(s.0).unwrap().own).sum();
+        assert_eq!(charged, backed * PAGES);
+        assert!(setup.iter().all(|&(_, reg, base, _)| {
+            (0..FAULTS).all(|i| !l.chunk_at(reg, base + i * CHUNK).pinned())
+        }));
+        assert_eq!(pool_pages(&l), total);
+    }
+
     #[test]
     fn next_chunk_with_entry_skips_the_chunks_with_none()
     {
@@ -6937,7 +9538,7 @@ mod tests
         chunk::set_entry(
             &mut l.arena,
             &mut table,
-            chunk::table_height(chunk_count(&node.region)),
+            chunk::table_height(chunk_count(&node.region())),
             63,
             aged,
         );
@@ -7076,6 +9677,8 @@ mod tests
             CountingStore::default(),
             VecWords::default(),
             VecWords::default(),
+            VecWords::default(),
+            refuse_merge,
         );
         for _ in 0..128
         {
@@ -7084,6 +9687,8 @@ mod tests
         }
         // SAFETY: the test word store grows on write.
         unsafe { l.index.add_page(&mut l.arena) };
+        // SAFETY: as for the process index.
+        unsafe { l.grants.add_page(&mut l.arena) };
         let rec = l.insert_process(1, NodeSpec::TOP).unwrap();
         for i in 0..200
         {
@@ -7213,17 +9818,17 @@ mod tests
                 pages += u64::from(f.page_count);
                 cur = l.arena.get(cur).next;
             }
-            let mut reg = r.region_head;
+            let mut reg = l.first_region(idx).unwrap_or(NODE_NULL);
             while let Some(have) = l.region_node(reg)
             {
                 // A committed region is charged its length and reservation,
                 // its runs within them.
                 pages += match l.commit_at(have.commit)
                 {
-                    Some(c) => have.region.len / PAGE_SIZE + c.pt_left,
+                    Some(c) => have.region().len / PAGE_SIZE + c.pt_left,
                     None => run_pages(l, &have) + swapped_in(l, &have),
                 };
-                reg = l.arena.get(reg).next;
+                reg = aa::after::<RegionNode, _>(&l.arena, r.region_root, reg).unwrap_or(NODE_NULL);
             }
         }
         pages
@@ -7233,8 +9838,8 @@ mod tests
     fn run_pages(l: &Ledger<VecStore, VecWords>, have: &RegionNode) -> u64
     {
         let mut pages = 0;
-        let height = chunk::table_height(chunk_count(&have.region));
-        for c in 0..chunk_count(&have.region)
+        let height = chunk::table_height(chunk_count(&have.region()));
+        for c in 0..chunk_count(&have.region())
         {
             let mut run = chunk::entry(&l.arena, have.table, height, c).runs();
             while let Node::Frame(f) = l.arena.get(run).node
@@ -7251,8 +9856,8 @@ mod tests
     /// write ends, whose runs [`run_pages`] counts.
     fn swapped_in(l: &Ledger<VecStore, VecWords>, have: &RegionNode) -> u64
     {
-        let height = chunk::table_height(chunk_count(&have.region));
-        (0..chunk_count(&have.region))
+        let height = chunk::table_height(chunk_count(&have.region()));
+        (0..chunk_count(&have.region()))
             .map(|c| chunk::entry(&l.arena, have.table, height, c))
             .filter(|e| e.is_evicted() && e.runs() == NODE_NULL)
             .map(|e| u64::from(e.backed().count_ones()))
@@ -7262,8 +9867,8 @@ mod tests
     /// The part of [`swapped_in`] in lent chunks ([`ChunkEntry::is_lent`]).
     fn lent_in(l: &Ledger<VecStore, VecWords>, have: &RegionNode) -> u64
     {
-        let height = chunk::table_height(chunk_count(&have.region));
-        (0..chunk_count(&have.region))
+        let height = chunk::table_height(chunk_count(&have.region()));
+        (0..chunk_count(&have.region()))
             .map(|c| chunk::entry(&l.arena, have.table, height, c))
             .filter(|e| e.is_evicted() && e.runs() == NODE_NULL && e.is_lent())
             .map(|e| u64::from(e.backed().count_ones()))
@@ -7273,8 +9878,8 @@ mod tests
     /// The raw chunks of the region `have` waiting for a swap slot.
     fn raw_in(l: &Ledger<VecStore, VecWords>, have: &RegionNode) -> u64
     {
-        let height = chunk::table_height(chunk_count(&have.region));
-        let raw = (0..chunk_count(&have.region))
+        let height = chunk::table_height(chunk_count(&have.region()));
+        let raw = (0..chunk_count(&have.region()))
             .filter(|c| chunk::entry(&l.arena, have.table, height, *c).state() == ChunkState::Raw)
             .count();
         u64::try_from(raw).unwrap()
@@ -7298,7 +9903,7 @@ mod tests
                         share: Share::Shared,
                         ..
                     }) => 0,
-                    _ => have.region.len / PAGE_SIZE - run_pages(l, &have),
+                    _ => have.region().len / PAGE_SIZE - run_pages(l, &have),
                 };
                 pages += data + c.pt_left + c.meta_left;
             }
@@ -7606,12 +10211,12 @@ mod tests
                 {
                     continue;
                 }
-                let mut reg = r.region_head;
+                let mut reg = l.first_region(idx).unwrap_or(NODE_NULL);
                 while let Some(have) = l.region_node(reg)
                 {
                     if let Some((_, commit)) = l.resident_class(idx, &have)
                     {
-                        let height = chunk::table_height(chunk_count(&have.region));
+                        let height = chunk::table_height(chunk_count(&have.region()));
                         let mut pages = 0;
                         let mut from = 0;
                         while let Some((i, e)) =
@@ -7626,7 +10231,8 @@ mod tests
                             Commit::Uncommitted => want.0 += pages,
                         }
                     }
-                    reg = l.arena.get(reg).next;
+                    reg = aa::after::<RegionNode, _>(&l.arena, r.region_root, reg)
+                        .unwrap_or(NODE_NULL);
                 }
             }
             let r = budget::counts(&l.arena, node);
@@ -7678,8 +10284,8 @@ mod tests
                     swapped += swapped_in(l, &have);
                     lent += lent_in(l, &have);
                     raw += raw_in(l, &have);
-                    let height = chunk::table_height(chunk_count(&have.region));
-                    for c in 0..chunk_count(&have.region)
+                    let height = chunk::table_height(chunk_count(&have.region()));
+                    for c in 0..chunk_count(&have.region())
                     {
                         l.for_each_store_run(chunk::entry(&l.arena, have.table, height, c), |r| {
                             store += r.page_count;
@@ -7696,11 +10302,14 @@ mod tests
                 | Node::Commit(_)
                 | Node::Handle(_)
                 | Node::Limit(_)
+                | Node::Badge(_)
+                | Node::Owned(_)
                 | Node::Disk(_)
                 | Node::Object(_)
                 | Node::ZeroFrame(_)
                 | Node::Reclaim(_)
                 | Node::Cache(_)
+                | Node::Grant(_)
                 | Node::Cells(_)
                 | Node::Holder(_)
                 | Node::ChunkDir(_)
@@ -8444,11 +11053,6 @@ mod tests
             },
         )
         .unwrap();
-        let sent = |l: &Ledger<VecStore, VecWords>, signal| {
-            let mut seen = Vec::new();
-            l.for_each_pressure(signal, |cap, bits| seen.push((cap, bits)));
-            seen
-        };
         // The draw room taken to 0 pages: the turn reads it closed, and its
         // closing is signalled to no one.
         let room = l.draw_room(l.draw_floor(total));
@@ -8462,26 +11066,26 @@ mod tests
             level,
             draw_open: true,
         };
-        let mut turn = |l: &Ledger<VecStore, VecWords>| {
+        let mut turn = |l: &mut Ledger<VecStore, VecWords>| {
             let now = l.pressure_state(last, total);
             let signal = last.signal(now);
             last = now;
-            (now.draw_open, sent(l, signal))
+            (now.draw_open, pressure_sends(l, signal))
         };
-        assert_eq!(turn(&l), (false, vec![]));
+        assert_eq!(turn(&mut l), (false, vec![]));
         // An eviction for the draw lends an uncommitted chunk and frees its
         // frames: the room is a demand chunk, open, and the opening is
         // signalled with the draw-room bits, once.
         assert!(evict_for_draw(&mut l, rec, open, 0, 1, 0, total));
         assert_eq!(l.draw_room(l.draw_floor(total)), 16);
-        assert_eq!(turn(&l), (true, vec![(40, 0b10)]));
-        assert_eq!(turn(&l), (true, vec![]));
+        assert_eq!(turn(&mut l), (true, vec![(40, 0b10)]));
+        assert_eq!(turn(&mut l), (true, vec![]));
         // A page short of a demand chunk is closed again, unsignalled, and the
         // next opening is signalled again.
         take(&mut l, 1, crate::Fit::Contiguous);
-        assert_eq!(turn(&l), (false, vec![]));
+        assert_eq!(turn(&mut l), (false, vec![]));
         assert!(evict_for_draw(&mut l, rec, open, 1, 2, 0, total));
-        assert_eq!(turn(&l), (true, vec![(40, 0b10)]));
+        assert_eq!(turn(&mut l), (true, vec![(40, 0b10)]));
         assert_eq!(l.pressure_level(level, total), level);
     }
 
@@ -8496,9 +11100,9 @@ mod tests
         let (mut m, [m_rec, m_open, _], _) = short_draw_ledger(total);
         let band = crate::band(total).max(16);
         assert!(!l.no_lend(rec));
-        assert!(l.mark_no_lend(rec));
+        mark_no_lend_all(&mut l, rec);
         assert!(l.no_lend(rec) && !l.no_lend(NODE_NULL));
-        assert!(!l.mark_no_lend(NODE_NULL));
+        assert!(l.mark_no_lend(NODE_NULL, 0).is_none());
         let room = l.draw_room(l.draw_floor(total));
         // The clock finds the uncommitted chunks alone, as in the test above,
         // and none opens the draw room: not lent, its eviction would raise
@@ -8594,11 +11198,30 @@ mod tests
         );
         assert_eq!(l.lent_pages(), 5 * 16);
         assert_eq!(pool_pages(&l), total);
-        // The mark unlends each: the four that hold no frame of their own
-        // take their pages off `lent_pages`, the raw and the evicting one
-        // had none counted. The other record's stays lent.
+        // Regions below the lent chunks, more than one step visits: the first
+        // step sets the mark and stops among them, leaving every lent chunk
+        // lent, and none is lent anew while the walk is between steps.
+        for k in 1..=u64::from(NO_LEND_VISITS) + 6
+        {
+            l.add_region(rec, region(k * PAGE_SIZE, PAGE_SIZE), Commit::Uncommitted)
+                .unwrap();
+        }
         let floor = l.draw_floor(size);
-        assert!(l.mark_no_lend(rec));
+        let Some(NoLendStep::From(at)) = l.mark_no_lend(rec, 0)
+        else
+        {
+            panic!("one step walked more regions than its bound");
+        };
+        assert_eq!(at, (u64::from(NO_LEND_VISITS) + 1) * PAGE_SIZE);
+        assert!(l.no_lend(rec) && !l.lends(rec, reg, size));
+        assert!((0..6).all(|c| l.chunk_at(reg, va(c)).is_lent()));
+        assert_eq!(l.lent_pages(), 5 * 16);
+        assert_eq!(l.draw_floor(size), floor);
+        // The mark unlends each, in the step that reaches it: the four that
+        // hold no frame of their own take their pages off `lent_pages`, the
+        // raw and the evicting one had none counted. The other record's stays
+        // lent.
+        assert_eq!(l.mark_no_lend(rec, at), Some(NoLendStep::Done));
         assert!((0..6).all(|c| !l.chunk_at(reg, va(c)).is_lent()));
         assert!(l.chunk_at(other_reg, BASE).is_lent());
         assert_eq!(l.lent_pages(), 16);
@@ -10665,15 +13288,338 @@ mod tests
         assert_eq!(limits(&l, 7), [(42, 2), (41, 1)]);
     }
 
+    /// The limit list of the record `rec`, walked forward, each link's back
+    /// link checked against the walk.
+    fn limit_list(l: &Ledger<VecStore, VecWords>, rec: NodeIdx) -> Vec<(NodeIdx, LimitReg)>
+    {
+        let mut out = Vec::new();
+        let mut prev = NODE_NULL;
+        let mut cur = l.caps(rec).unwrap().limits;
+        while let Some(reg) = l.limit_reg(cur)
+        {
+            assert_eq!(reg.by_prev, prev, "a back link that is not the walk's");
+            assert_eq!(reg.by, rec);
+            out.push((cur, reg));
+            prev = cur;
+            cur = reg.by_next;
+        }
+        assert_eq!(cur, NODE_NULL);
+        out
+    }
+
+    /// Under limit registrations set, replaced and taken in any order, and a
+    /// donation-end registration set and replaced, the registrant's list is
+    /// linked both ways, holds every registration once, keeps the
+    /// donation-end one at its head, and a teardown's drop of each frees
+    /// every slot.
+    #[test]
+    fn the_limit_list_stays_doubly_linked_with_the_donation_end_at_its_head()
+    {
+        let mut l = ledger_with_arena_pages(2);
+        let rec = l.insert_process(1, spec_max(64)).unwrap();
+        let parent = l.record(rec).unwrap().budget;
+        let mut states = vec![l.attach_record_handle(rec, KEY_A).unwrap()];
+        for key in 0..5
+        {
+            let h = l
+                .create_sub_node(rec, parent, 4, KEY_B + (key << 8), Membership::Outside)
+                .unwrap();
+            states.push(h);
+        }
+        let free = l.arena.free_count();
+        // The model: the cap each state's registration holds, and the
+        // donation-end cap.
+        let mut caps: Vec<u64> = vec![0; states.len()];
+        let mut donation = 0;
+        let mut seed: u64 = 0xD1B5_4A32_D192_ED03;
+        for step in 1..=400u64
+        {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let i = usize::try_from(seed % 6).unwrap();
+            match (seed >> 8) % 3
+            {
+                0 =>
+                {
+                    assert_eq!(l.set_limit(states[i], rec, step, 1), Ok(caps[i]));
+                    caps[i] = step;
+                }
+                1 =>
+                {
+                    assert_eq!(l.clear_limit(states[i]), caps[i]);
+                    caps[i] = 0;
+                }
+                _ =>
+                {
+                    assert_eq!(l.set_donation_end(rec, step, 2), Ok(donation));
+                    donation = step;
+                }
+            }
+            let list = limit_list(&l, rec);
+            let mut want: Vec<u64> = caps.iter().copied().filter(|&c| c != 0).collect();
+            if donation != 0
+            {
+                want.push(donation);
+                assert_eq!(list[0].1.handle, NODE_NULL);
+                assert_eq!(l.donation_end_reg(rec).map(|(_, r)| r.cap), Some(donation));
+            }
+            else
+            {
+                assert!(l.donation_end_reg(rec).is_none());
+            }
+            assert!(list.iter().skip(1).all(|(_, r)| r.handle != NODE_NULL));
+            let mut have: Vec<u64> = list.iter().map(|(_, r)| r.cap).collect();
+            have.sort_unstable();
+            want.sort_unstable();
+            assert_eq!(have, want);
+        }
+        let mut released = Vec::new();
+        while let Some(reg) = l.caps(rec).map(|c| c.limits).filter(|&r| r != NODE_NULL)
+        {
+            l.drop_first_limit(rec, reg, &mut |cap| released.push(cap));
+            let _ = limit_list(&l, rec);
+        }
+        assert_eq!(l.caps(rec).unwrap().limits, NODE_NULL);
+        assert_eq!(
+            released.len(),
+            caps.iter().filter(|&&c| c != 0).count() + usize::from(donation != 0)
+        );
+        assert_eq!(l.arena.free_count(), free);
+    }
+
+    /// Under grants and releases by many holders in any order, the holder
+    /// tree holds one link per holder with frames, in badge order, with its
+    /// count; once the state is dropped, the retire step sends each holder
+    /// that registered one its donation-end Notification and frees every
+    /// link.
+    #[test]
+    fn the_holder_tree_counts_each_holder_and_retires_whole()
+    {
+        let mut l = ledger_with_arena_pages(3);
+        let owner = l.insert_process(1, spec_max(64)).unwrap();
+        let parent = l.record(owner).unwrap().budget;
+        let h = l
+            .create_sub_node(owner, parent, 64, KEY_A, Membership::Outside)
+            .unwrap();
+        let node = l.handle(h).unwrap().node;
+        for badge in 10..30
+        {
+            let rec = l.insert_process(badge, NodeSpec::TOP).unwrap();
+            if badge % 3 == 0
+            {
+                l.set_donation_end(rec, 100 + badge, 1).unwrap();
+            }
+        }
+        let free = l.arena.free_count();
+        let mut model = std::collections::BTreeMap::<u64, u64>::new();
+        let mut seed: u64 = 0x94D0_49BB_1331_11EB;
+        for _ in 0..600
+        {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let badge = 10 + seed % 20;
+            if (seed >> 8) % 2 == 0
+            {
+                assert!(l.note_holder(node, badge));
+                *model.entry(badge).or_default() += 1;
+            }
+            else
+            {
+                l.drop_holder_frame(node, badge);
+                if let Some(n) = model.get_mut(&badge)
+                {
+                    *n -= 1;
+                    if *n == 0
+                    {
+                        let _ = model.remove(&badge);
+                    }
+                }
+            }
+            let want: Vec<(u64, u64)> = model.iter().map(|(&b, &n)| (b, n)).collect();
+            assert_eq!(holders(&l, h), want);
+        }
+        let used = u64::try_from(model.len()).unwrap();
+        assert_eq!(l.arena.free_count(), free - used);
+        let want_sent: Vec<u64> = model
+            .keys()
+            .filter(|&&b| b % 3 == 0)
+            .map(|&b| 100 + b)
+            .collect();
+        assert_eq!(l.drop_handle(h), Some(0));
+        let mut sent = Vec::new();
+        while l.retire_released(1, |cap, _| sent.push(cap)) > 0
+        {}
+        sent.sort_unstable();
+        assert_eq!(sent, want_sent);
+        // The holder links, the state and its owned link are freed, and the
+        // node, which nothing charges.
+        assert_eq!(l.arena.free_count(), free + SUB_NODE_SLOTS);
+    }
+
+    /// The states the owned links of the record `rec` name, head first, each
+    /// link checked to name the one before it and to be the one its state
+    /// names.
+    fn owned(l: &Ledger<VecStore, VecWords>, rec: NodeIdx) -> Vec<NodeIdx>
+    {
+        let mut out = Vec::new();
+        let mut prev = NODE_NULL;
+        let mut cur = l.caps(rec).unwrap().handles;
+        while let Node::Owned(o) = l.arena.get(cur).node
+        {
+            assert_eq!(o.prev, prev);
+            let back = l
+                .handle(o.state)
+                .map(|s| s.owned)
+                .or_else(|| l.object(o.state).map(|ob| ob.owned));
+            assert_eq!(back, Some(cur));
+            out.push(o.state);
+            prev = cur;
+            cur = l.arena.get(cur).next;
+        }
+        assert_eq!(cur, NODE_NULL);
+        out
+    }
+
+    /// As node handle states and memory objects are made and dropped in any
+    /// order, the owner's list holds a link for each live one, newest first,
+    /// linked both ways; a teardown's drops from the head empty it.
+    #[test]
+    fn the_owned_list_stays_doubly_linked_as_states_come_and_go()
+    {
+        let mut l = ledger_with_arena_pages(16);
+        // SAFETY: the test word store grows on write.
+        unsafe { l.index.add_page(&mut l.arena) };
+        let rec = l.insert_process(1, spec_max(1 << 20)).unwrap();
+        let parent = l.record(rec).unwrap().budget;
+        let mut model: Vec<NodeIdx> = Vec::new();
+        let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut key = 0x100;
+        let mut id = 0;
+        for _ in 0..400
+        {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            if model.is_empty() || seed % 3 != 0
+            {
+                key += 1;
+                if l.index.wants_page()
+                {
+                    // SAFETY: the test word store grows on write.
+                    unsafe { l.index.add_page(&mut l.arena) };
+                }
+                let s = if seed % 4 == 1
+                {
+                    if l.grants.wants_page()
+                    {
+                        // SAFETY: the test word store grows on write.
+                        unsafe { l.grants.add_page(&mut l.arena) };
+                    }
+                    let g = l
+                        .push_grant(rec, id, 1, id * PAGE_SIZE, UNMAPPED, NODE_NULL)
+                        .unwrap();
+                    id += 1;
+                    l.seal_object(rec, &[g], key, 0x10_0000).unwrap()
+                }
+                else
+                {
+                    l.create_sub_node(rec, parent, 1, key, Membership::Outside)
+                        .unwrap()
+                };
+                model.insert(0, s);
+            }
+            else
+            {
+                let i = usize::try_from(seed >> 8).unwrap() % model.len();
+                let s = model.remove(i);
+                if !l.release_object(s)
+                {
+                    assert_eq!(l.drop_handle(s), Some(0));
+                }
+            }
+            assert_eq!(owned(&l, rec), model);
+        }
+        while let Some(head) = l.caps(rec).map(|c| c.handles).filter(|&h| h != NODE_NULL)
+        {
+            l.drop_first_owned(rec, head, &mut |_| panic!("no limit cap"));
+            let _ = model.remove(0);
+            assert_eq!(owned(&l, rec), model);
+        }
+        assert_eq!(model, Vec::<NodeIdx>::new());
+    }
+
+    /// The slots a drop of a node handle state reads at most, whatever its
+    /// owner owns: the state, its owned link and the links beside it, the
+    /// index chain its key is on, and its node's slots.
+    const OWNED_DROP_READS: u64 = 64;
+
+    /// The slots a drop of the oldest of `n` node handle states of one owner,
+    /// the deepest on its list, reads.
+    fn owned_drop_reads(n: u64) -> u64
+    {
+        let mut l = Ledger::new(
+            CountingStore::default(),
+            VecWords::default(),
+            VecWords::default(),
+            VecWords::default(),
+            refuse_merge,
+        );
+        for _ in 0..(8 * n / crate::SLOTS_PER_PAGE + 8)
+        {
+            // SAFETY: the counting store's vector grows on write.
+            unsafe { l.arena.add_page() };
+        }
+        // SAFETY: the test word store grows on write.
+        unsafe { l.index.add_page(&mut l.arena) };
+        let rec = l.insert_process(1, spec_max(1 << 20)).unwrap();
+        let parent = l.record(rec).unwrap().budget;
+        let mut first = NODE_NULL;
+        for i in 0..n
+        {
+            if l.index.wants_page()
+            {
+                // SAFETY: the test word store grows on write.
+                unsafe { l.index.add_page(&mut l.arena) };
+            }
+            let h = l
+                .create_sub_node(rec, parent, 1, 0x100 + i, Membership::Outside)
+                .unwrap();
+            if i == 0
+            {
+                first = h;
+            }
+        }
+        let before = l.arena.store().reads.get();
+        assert_eq!(l.drop_handle(first), Some(0));
+        l.arena.store().reads.get() - before
+    }
+
+    // The defect caught: a drop of a node handle state, or a release of a
+    // memory object, that walks its owner's list to unlink it, so the time it
+    // holds the ledger lock grows with what the owner owns (#2063).
+    #[test]
+    fn a_handle_state_leaves_its_owners_list_in_a_bounded_number_of_slots()
+    {
+        for n in [2, 64, 4096]
+        {
+            let reads = owned_drop_reads(n);
+            assert!(reads <= OWNED_DROP_READS, "{n} states: {reads} reads");
+        }
+    }
+
     /// The holder links of the handle state `h`, as (badge, frames).
     fn holders(l: &Ledger<VecStore, VecWords>, h: NodeIdx) -> Vec<(u64, u64)>
     {
         let mut out = Vec::new();
-        let mut cur = l.handle(h).unwrap().holders;
-        while let Node::Holder(hl) = l.arena.get(cur).node
+        let root = l.handle(h).unwrap().holders;
+        let mut cur = aa::first::<HolderLink, _>(&l.arena, root);
+        while let Some(link) = cur
         {
+            let (hl, _, _) = aa::read::<HolderLink, _>(&l.arena, link).unwrap();
             out.push((hl.badge, hl.frames));
-            cur = l.arena.get(cur).next;
+            cur = aa::after::<HolderLink, _>(&l.arena, root, link);
         }
         out
     }
@@ -10761,18 +13707,28 @@ mod tests
         let u1 = l
             .push_grant(unregistered, 4, 1, 0x5000, UNMAPPED, sub)
             .unwrap();
-        let mut seen = Vec::new();
-        l.for_each_donation_end(h, |cap, bits| seen.push((cap, bits)));
-        seen.sort_unstable();
-        assert_eq!(seen, [(50, 4), (60, 8)]);
 
         // The owner sheds nothing by releasing the node: the charge stays on
         // it, inside the owner's subtree, until each holder lets go.
         let free = l.arena.free_count();
         assert_eq!(l.drop_handle(h), Some(0));
-        // The state's slot and its three holder links.
-        assert_eq!(l.arena.free_count(), free + 4);
         assert_eq!(l.find_handle(KEY_A), None);
+        assert_eq!(l.handle(h), None);
+        // The retire step tells each holder with a registration, a step for
+        // each of the three holder links, and a last one frees the state.
+        // Only the state's owned link is free by now.
+        assert!(l.retire_due());
+        assert_eq!(l.arena.free_count(), free + 1);
+        let mut seen = Vec::new();
+        assert_eq!(l.retire_released(2, |cap, bits| seen.push((cap, bits))), 2);
+        assert_eq!(
+            l.retire_released(u64::MAX, |cap, bits| seen.push((cap, bits))),
+            2
+        );
+        seen.sort_unstable();
+        assert_eq!(seen, [(50, 4), (60, 8)]);
+        assert!(!l.retire_due());
+        assert_eq!(l.arena.free_count(), free + 5);
         assert_eq!(budget::counts(&l.arena, sub).own, 5);
         assert_eq!(l.counts(client).unwrap().subtree, 5);
         for (rec, id) in [(a, a1), (a, a2), (b, b1), (unregistered, u1)]
@@ -10800,12 +13756,17 @@ mod tests
         l.push_grant(server, 2, 3, 0x4000, UNMAPPED, parent)
             .unwrap();
         assert_eq!(holders(&l, own), [(2, 1)]);
-        // Each holder of each node the owner's states name, once per state.
+        // Each holder of each node the owner's states name, once per state,
+        // by the retire step after the teardown.
+        assert_eq!(l.begin_teardown(client), 0);
+        assert_eq!(
+            l.teardown(1, TeardownBudget::UNBOUNDED, |_| 0, pool_all, |_| {}),
+            Teardown::Gone
+        );
         let mut seen = Vec::new();
-        l.for_each_owned_donation_end(client, |cap, bits| seen.push((cap, bits)));
+        let _ = l.retire_released(u64::MAX, |cap, bits| seen.push((cap, bits)));
         assert_eq!(seen, [(50, 4), (50, 4)]);
 
-        l.remove_process(1, pool_all, |_| {}).unwrap();
         assert!(!l.key_in_use(KEY_A) && !l.key_in_use(KEY_B));
         assert_eq!(budget::counts(&l.arena, sub).own, 2);
         assert_eq!(budget::counts(&l.arena, parent).own, 3);
@@ -10839,7 +13800,13 @@ mod tests
         // A donation-end registration names no handle state; the limit
         // registration beside it on the list is dropped all the same.
         let mut released = Vec::new();
-        l.drop_limits(rec, |cap| released.push(cap));
+        while let Some(reg) = l
+            .caps(rec)
+            .map(|c| c.limits)
+            .filter(|&reg| reg != NODE_NULL)
+        {
+            l.drop_first_limit(rec, reg, &mut |cap| released.push(cap));
+        }
         released.sort_unstable();
         assert_eq!(released, [40, 51]);
         assert_eq!(l.arena.free_count(), free + 1);
@@ -11584,6 +14551,19 @@ mod tests
         );
     }
 
+    // The defect caught: the swap service's walk taking a chunk of a dying
+    // record, whose teardown is freeing it, for a disk write and a swap slot.
+    #[test]
+    fn the_write_hand_passes_a_dying_record_over()
+    {
+        let (mut l, rec, _) = disk_ledger();
+        let mut hand = ClockHand::START;
+        assert!(l.next_to_write(&mut hand, 64).is_some());
+        let _ = l.begin_teardown(rec);
+        let mut hand = ClockHand::START;
+        assert_eq!(l.next_to_write(&mut hand, 64), None);
+    }
+
     // ── Memory objects ───────────────────────────────────────────────────────
 
     /// A record with `n` grants of `pages` pages each, and their region ids.
@@ -11654,12 +14634,14 @@ mod tests
     ) -> usize
     {
         let mut n = 0;
-        while let Some((obj, va, pages)) = l.retiring_object()
+        while let Some((obj, va, pages)) = l.take_retiring()
         {
-            assert!(l.retire_object(obj, &mut quiescent));
             assert!(l.give_object_va(va, pages));
+            l.drain_object(obj);
             n += 1;
         }
+        let _ = l.retire_drained(TeardownBudget::UNBOUNDED, |_| 0, &mut quiescent);
+        assert!(!l.retire_due());
         n
     }
 
@@ -11824,7 +14806,6 @@ mod tests
         assert_eq!(l.retiring_object(), Some((obj, OWN_VA, 8)));
         assert_eq!(l.pool.free_pages(), free);
         assert_eq!(usage(&l, sealer).0, 8);
-        assert!(!l.retire_object(NODE_NULL, pool_all));
         assert_eq!(retire_waiting(&mut l, pool_all), 1);
         assert_eq!(l.pool.free_pages(), free + 8);
         assert_eq!(l.object_va_free(), zone + 8);
@@ -11863,7 +14844,9 @@ mod tests
         assert_eq!(l.object(a), None);
         assert_eq!(l.pool.free_pages(), free + 2);
         assert_eq!(l.object_va_free(), zone);
-        assert_eq!(l.arena.free_count(), slots + 1);
+        // The object's slot, its owned link and its grant's sealed link are
+        // free.
+        assert_eq!(l.arena.free_count(), slots + 3);
         assert_eq!(usage(&l, sealer).0, 2);
     }
 
@@ -11885,9 +14868,12 @@ mod tests
         l.remove_process(1, pool_all, |_| {}).unwrap();
         let first = l.retiring_object().unwrap().0;
         assert!(objs.contains(&first));
-        let later = objs.iter().copied().find(|&o| o != first).unwrap();
-        assert!(!l.retire_object(later, pool_all));
-        assert_eq!(retire_waiting(&mut l, pool_all), 3);
+        // Taken off the list, the first leaves the others waiting.
+        let (_, va, pages) = l.take_retiring().unwrap();
+        assert_ne!(l.retiring_object().map(|o| o.0), Some(first));
+        assert!(l.give_object_va(va, pages));
+        l.drain_object(first);
+        assert_eq!(retire_waiting(&mut l, pool_all), 2);
         assert!(objs.iter().all(|&o| l.object(o).is_none()));
         assert_eq!(l.pool.free_pages(), free + 3);
     }
@@ -12063,6 +15049,282 @@ mod tests
             l.admit_attach(rec, 500 * PAGE_SIZE, Share::Private, 0),
             Ok(())
         );
+    }
+
+    /// One process's regions of every kind for the span tests, built alike
+    /// from a seed: an uncommitted and a committed region of up to 200
+    /// chunks, two thirds of their chunks backed and some of those
+    /// compressed, and a committed one shrunk half way after that; a private
+    /// attachment of the zero object of up to 200 chunks; and a shared and a
+    /// private attachment of a sealed object, each with a page copied into a
+    /// run of its own.
+    struct SpanWorld
+    {
+        l: Ledger<VecStore, VecWords>,
+        rec: NodeIdx,
+        /// Each region's slot, base and length.
+        regions: Vec<(NodeIdx, u64, u64)>,
+        zero: NodeIdx,
+        total: u64,
+    }
+
+    fn span_world(seed: u64) -> SpanWorld
+    {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let mut l = object_ledger(40_000);
+        for _ in 0..96
+        {
+            // SAFETY: VecStore grows on write.
+            unsafe { l.arena.add_page() };
+        }
+        let (sealer, ids) = granted(&mut l, 2, 3, 4);
+        let obj = seal(&mut l, sealer, &ids).unwrap();
+        let rec = l.insert_process(1, NodeSpec::TOP).unwrap();
+        let zero = new_zero_frame(&mut l);
+        let mut regions = Vec::new();
+        for kind in 0..6u64
+        {
+            let base = BASE + kind * 256 * CHUNK;
+            let chunks = 1 + rng.below(200);
+            let len = chunks * CHUNK;
+            let reg = match kind
+            {
+                0 => l.add_region(rec, region(base, len), Commit::Uncommitted),
+                1 | 2 => l.add_region(rec, region(base, len), Commit::Committed),
+                3 => l.attach_object(rec, region(base, len), attachment(zero, 0, Share::Private)),
+                4 => l.attach_object(
+                    rec,
+                    region(base, 12 * PAGE_SIZE),
+                    attachment(obj, 0, Share::Shared),
+                ),
+                _ => l.attach_object(
+                    rec,
+                    region(base, 12 * PAGE_SIZE),
+                    attachment(obj, 0, Share::Private),
+                ),
+            }
+            .unwrap();
+            if kind <= 2
+            {
+                for c in 0..chunks
+                {
+                    let va = base + c * CHUNK;
+                    if rng.below(3) == 0
+                    {
+                        continue;
+                    }
+                    let (cap, pages, phys) = take(&mut l, 16, crate::Fit::Contiguous);
+                    l.back_chunk(rec, reg, frame(cap, pages, phys, va)).unwrap();
+                    if rng.below(3) == 0 && l.begin_evict(rec, reg, va, 0, None).is_ok()
+                    {
+                        let store = [store_run(&mut l, 1 + u32::try_from(rng.below(3)).unwrap())];
+                        l.finish_evict(rec, reg, va, 0, &store, pool_all).unwrap();
+                    }
+                }
+                if kind == 2 && chunks > 1
+                {
+                    l.shrink_region(rec, reg, chunks / 2 * CHUNK, pool_all)
+                        .unwrap();
+                }
+            }
+            else
+            {
+                l.promise_copy(rec, reg, 0).unwrap();
+                let (cap, _, phys) = take(&mut l, 1, crate::Fit::Contiguous);
+                l.back_chunk(rec, reg, frame(cap, 1, phys, base + PAGE_SIZE))
+                    .unwrap();
+            }
+            regions.push((reg, base, l.region(reg).unwrap().len));
+        }
+        let total = pool_pages(&l);
+        SpanWorld {
+            l,
+            rec,
+            regions,
+            zero,
+            total,
+        }
+    }
+
+    /// Check that two span worlds end alike: the pool, the deferred list,
+    /// the pages held, `promised`, the process's charge, the zero frame's
+    /// span, and every slot but how the pool's runs split and merge.
+    fn same_end(w: &SpanWorld, whole: &SpanWorld, seed: u64)
+    {
+        assert_eq!(pool_pages(&w.l), w.total);
+        assert_eq!(w.l.pool.free_pages(), whole.l.pool.free_pages());
+        assert_eq!(w.l.deferred.pages(), whole.l.deferred.pages());
+        assert_eq!(w.l.held_pages(), whole.l.held_pages());
+        assert_eq!(w.l.promised(), whole.l.promised());
+        assert_eq!(usage(&w.l, w.rec), usage(&whole.l, whole.rec));
+        assert_eq!(
+            w.l.zero_frame(w.zero).map(|z| z.span),
+            whole.l.zero_frame(whole.zero).map(|z| z.span)
+        );
+        let (mut a, mut b) = (census(&w.l), census(&whole.l));
+        let pool_and_free = |m: &mut std::collections::BTreeMap<String, u64>| {
+            m.remove("Free").unwrap_or(0) + m.remove("Pooled").unwrap_or(0)
+        };
+        assert_eq!(pool_and_free(&mut a), pool_and_free(&mut b));
+        assert_eq!(a, b, "seed {seed}");
+    }
+
+    /// Check a region left between two calls of a cut in spans: of length
+    /// `len`, every page in one account, and no leaf past its length.
+    fn check_span_left(w: &SpanWorld, reg: NodeIdx, len: u64)
+    {
+        assert_eq!(pool_pages(&w.l), w.total);
+        let node = w.l.region_node(reg).unwrap();
+        assert_eq!(node.region().len, len);
+        let height = chunk::table_height(chunk_count(&node.region()));
+        assert_eq!(
+            chunk::next_entry(&w.l.arena, node.table, height, len.div_ceil(CHUNK)),
+            None
+        );
+    }
+
+    // The defect caught: an `UNREGISTER_REGION` in spans that cuts more
+    // than a span a call or never ends; a call boundary at which a page is
+    // in no account or two, or the region is left with a leaf past its
+    // length, takes a resize or a discard, or is not found by the next call
+    // of the same range; or an end with other pages, charges, promises,
+    // zero-frame span or slots than one whole removal of each region ends
+    // with, for a region of any kind.
+    #[test]
+    fn a_region_unregistered_in_spans_ends_as_one_whole_removal_does()
+    {
+        for seed in 1..=24u64
+        {
+            let mut whole = span_world(seed);
+            for &(reg, _, _) in &whole.regions.clone()
+            {
+                whole
+                    .l
+                    .remove_region(whole.rec, reg, model_quiescent)
+                    .unwrap();
+            }
+            let mut w = span_world(seed);
+            for &(reg, base, len) in &w.regions.clone()
+            {
+                let mut calls = 0;
+                loop
+                {
+                    let (at, have) = w.l.region_to_unregister(w.rec, base, len).unwrap();
+                    assert_eq!(at, reg);
+                    let left = crate::span_top(have, 0);
+                    assert!(have - left <= crate::REGION_SPAN_BYTES);
+                    if left > 0
+                    {
+                        w.l.mark_unregistering(reg);
+                    }
+                    assert_eq!(w.l.cut_region(w.rec, reg, left, model_quiescent), Ok(left));
+                    calls += 1;
+                    if left == 0
+                    {
+                        break;
+                    }
+                    check_span_left(&w, reg, left);
+                    assert_eq!(w.l.region_exact(w.rec, base, len), None);
+                    assert_eq!(w.l.region_to_unregister(w.rec, base, left - CHUNK), None);
+                    assert_eq!(
+                        w.l.extend_region(w.rec, reg, len),
+                        Err(ResizeError::NoRegion)
+                    );
+                    assert_eq!(
+                        w.l.shrink_region(w.rec, reg, CHUNK, pool_all),
+                        Err(ResizeError::NoRegion)
+                    );
+                    assert_eq!(
+                        w.l.discard_range(w.rec, base, CHUNK, pool_all),
+                        Err(ResizeError::NoRegion)
+                    );
+                }
+                assert_eq!(calls, len.div_ceil(crate::REGION_SPAN_BYTES));
+                assert_eq!(w.l.region_to_unregister(w.rec, base, len), None);
+                assert_eq!(pool_pages(&w.l), w.total);
+            }
+            same_end(&w, &whole, seed);
+        }
+    }
+
+    // The defect caught: a `SHRINK_REGION` in spans that cuts more than a
+    // span a call, stops short of its length or passes it, leaves a page in
+    // no account or two, or ends with other pages, charges, promises or
+    // slots than one whole shrink to the same length.
+    #[test]
+    fn a_shrink_in_spans_ends_as_one_whole_shrink_does()
+    {
+        for seed in 1..=24u64
+        {
+            let mut whole = span_world(seed);
+            let mut w = span_world(seed);
+            let mut rng = Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
+            for &(reg, _, len) in &w.regions.clone()[1..=2]
+            {
+                let target = CHUNK * (1 + rng.below(len / CHUNK));
+                whole
+                    .l
+                    .shrink_region(whole.rec, reg, target, model_quiescent)
+                    .unwrap();
+                let mut now = len;
+                while now > target
+                {
+                    let top = crate::span_top(now, target);
+                    assert!(now - top <= crate::REGION_SPAN_BYTES);
+                    w.l.shrink_region(w.rec, reg, top, model_quiescent).unwrap();
+                    check_span_left(&w, reg, top);
+                    now = top;
+                }
+                assert_eq!(now, target);
+            }
+            same_end(&w, &whole, seed);
+        }
+    }
+
+    // The defect caught: a `DISCARD_RANGE` in spans whose later calls the
+    // range check refuses, that discards more than a span a call, past the
+    // range or short of it, leaves a page in no account or two, or ends with
+    // other pages, charges, promises or slots than one whole discard of the
+    // same range.
+    #[test]
+    fn a_discard_in_spans_ends_as_one_whole_discard_does()
+    {
+        for seed in 1..=24u64
+        {
+            let mut whole = span_world(seed);
+            let mut w = span_world(seed);
+            let mut rng = Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
+            for &(_, base, len) in &w.regions.clone()[..=2]
+            {
+                let chunks = len.div_ceil(CHUNK);
+                let first = rng.below(chunks);
+                let end = if rng.below(2) == 0
+                {
+                    len
+                }
+                else
+                {
+                    CHUNK * (first + 1 + rng.below(chunks - first))
+                };
+                let (va, range) = (base + first * CHUNK, end - first * CHUNK);
+                whole
+                    .l
+                    .discard_range(whole.rec, va, range, model_quiescent)
+                    .unwrap();
+                let mut at = va;
+                while at < va + range
+                {
+                    let rest = va + range - at;
+                    w.l.discard_region(w.rec, at, rest).unwrap();
+                    let step = rest.min(crate::REGION_SPAN_BYTES);
+                    w.l.discard_range(w.rec, at, step, model_quiescent).unwrap();
+                    assert_eq!(pool_pages(&w.l), w.total);
+                    at += step;
+                }
+                assert_eq!(at, va + range);
+            }
+            same_end(&w, &whole, seed);
+        }
     }
 
     // The defect caught: an attachment evicted (its object pages are not

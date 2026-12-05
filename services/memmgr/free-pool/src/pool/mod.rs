@@ -3,20 +3,21 @@
 
 // services/memmgr/free-pool/src/pool/mod.rs
 
-//! The free pool: arena-backed free runs, filed by physical base and by size.
+//! The free pool: arena-backed free runs, ordered by physical base and by size.
 //!
-//! Each run is a [`Node::Pooled`] slot on two lists at once. One holds every
-//! run, doubly linked in order of `phys_base`, so physically adjacent runs are
-//! list neighbours, coalescing is one linear pass, and a run leaves the list
-//! without a walk. The other is the list of the run's size class: a
-//! two-level segregated fit, whose classes split each power of two of pages
-//! into [`CLASS_SPLIT`] equal parts, with a bitmap of the non-empty classes
-//! of each power and a bitmap of the non-empty powers. A selection reads one
-//! class head and finds the next non-empty class above it by the bitmaps, so
-//! its steps do not depend on how many runs the pool holds or the order they
-//! came back in. The run count is bounded by the arena, that is by RAM, not by
-//! a constant. Grant selection ([`FreePool::select`]) lives here too so its
-//! fit and partial-grant rules are host-tested. See
+//! Each run is a [`Node::Pooled`] slot that is a node of two AA trees (balanced
+//! binary search trees, [`crate::aa`]) at once, threaded through the runs' own
+//! slots, each through its own view of the slot (`ByAddress`, `BySize`). One is
+//! the address tree, ordered by `phys_base`, so a run finds its physical
+//! neighbours, joins the pool and leaves it in `O(log P)` steps, P the runs,
+//! with no slot beyond its own. A run that joins merges with each neighbour it
+//! is adjacent to, when the kernel accepts the merge, so the pool needs no
+//! coalescing pass. The other is the size tree, ordered by page count, so a
+//! selection finds the smallest run that covers a request (best fit) and the
+//! largest run in one descent each, `O(log P)` steps however many runs share
+//! a size. The run count is bounded by the arena, that is by RAM, not by a
+//! constant. Grant selection ([`FreePool::select`]) lives here too so its fit
+//! and partial-grant rules are host-tested. See
 //! `services/memmgr/docs/memory-pool.md` § Free-Pool Data Structure and
 //! § Allocation.
 
@@ -25,6 +26,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use syscall_abi::{MSG_CAP_SLOTS_MAX, PAGE_SIZE};
 
 use crate::FreeRun;
+use crate::aa::{self, AaNode, Side};
 use crate::arena::{Arena, NODE_NULL, Node, NodeIdx, SlotStore};
 
 mod cache;
@@ -85,107 +87,212 @@ pub enum SelectError
     BestEffort,
 }
 
-/// A run on the free pool: the run, its predecessor in physical order (its
-/// successor is the slot's `next` link), and its neighbours on its size
-/// class's list. [`NODE_NULL`] ends each list.
+/// A run on the free pool, a node of the address tree and of the size tree:
+/// the run's cap, base and page count; its levels in the two trees, in the
+/// page-count word's top bits ([`SIZE_LEVEL_SHIFT`], [`ADDRESS_LEVEL_SHIFT`]);
+/// its left child in the address tree, its right child there being the slot's
+/// `next` link; and its two children in the size tree. [`NODE_NULL`] ends
+/// each link.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PooledRun
 {
-    pub run: FreeRun,
-    pub prev: NodeIdx,
-    pub class_prev: NodeIdx,
-    pub class_next: NodeIdx,
+    cap_slot: u64,
+    phys_base: u64,
+    pages: u64,
+    left: NodeIdx,
+    smaller: NodeIdx,
+    larger: NodeIdx,
 }
 
-/// Size classes per power of two of pages, as a power of two: each power
-/// `[2^k, 2^(k+1))` with `k >= CLASS_SPLIT_BITS` splits into [`CLASS_SPLIT`]
-/// classes of equal width, and every count below `2 * CLASS_SPLIT` pages is a
-/// class of its own.
-const CLASS_SPLIT_BITS: u32 = 3;
+/// The page-count bits of a pooled run's page-count word. A run's bytes lie in
+/// the address space, so its page count is below `2^52`.
+const PAGES_MASK: u64 = (1 << 52) - 1;
 
-/// Size classes per power of two of pages.
-pub const CLASS_SPLIT: usize = 1 << CLASS_SPLIT_BITS;
+// Every page count a run's bytes can have fits below the levels.
+const _: () = assert!(u64::MAX / PAGE_SIZE <= PAGES_MASK);
 
-/// [`CLASS_SPLIT`] as a page count.
-const SPLIT_PAGES: u64 = 1 << CLASS_SPLIT_BITS;
+/// The bits of a node's level in one tree. An AA node of level L roots at
+/// least `2^L - 1` nodes, and the arena holds fewer than `2^58` slots of 64
+/// bytes in a 64-bit address space, so no level passes 58.
+const LEVEL_BITS: u32 = 6;
 
-/// Rows of classes: row 0 holds the counts below [`CLASS_SPLIT`], one page
-/// each, and row `k - CLASS_SPLIT_BITS + 1` the power `2^k`, up to the
-/// largest power a `u64` page count has (`k = 63`). A power of two, so a row
-/// number the row bitmap yields indexes the class bitmaps without a bound
-/// check; the rows past the last are always empty.
-const ROWS: usize = 64;
+/// A level's bits, shifted down.
+const LEVEL_MASK: u64 = (1 << LEVEL_BITS) - 1;
 
-/// Size classes: [`CLASS_SPLIT`] per row.
-const CLASSES: usize = ROWS * CLASS_SPLIT;
+/// The bit of a pooled run's page-count word at which its level in the size
+/// tree starts: just above the page count.
+const SIZE_LEVEL_SHIFT: u32 = PAGES_MASK.count_ones();
 
-/// A class word with only the bit past its last class set: the count of
-/// trailing zeros of a word that holds no class at or above some column, with
-/// this bit added, is [`CLASS_SPLIT`], so the count needs no test for zero.
-const PAST_ROW: u64 = 1 << SPLIT_PAGES;
+/// The bit of a pooled run's page-count word at which its level in the address
+/// tree starts: just above its level in the size tree, filling the word.
+const ADDRESS_LEVEL_SHIFT: u32 = SIZE_LEVEL_SHIFT + LEVEL_BITS;
 
-/// The size class of a run of `pages` pages: `row * CLASS_SPLIT + column`,
-/// where the row is the power of two the count lies in and the column the
-/// part of it. Computed without a branch on the count. A count of 0, which no
-/// run has, falls in class 0.
-#[must_use]
-pub fn class_of(pages: u64) -> usize
+// The two levels fill the word above the page count.
+const _: () = assert!(ADDRESS_LEVEL_SHIFT + LEVEL_BITS == u64::BITS);
+// The highest level a tree of the slots an address space holds reaches fits.
+const _: () = assert!((u64::BITS - crate::arena::SLOT_SIZE.trailing_zeros()) as u64 <= LEVEL_MASK);
+
+impl PooledRun
 {
-    // The highest set bit of `pages`, at least `CLASS_SPLIT_BITS`: the
-    // power the count lies in, with the counts below `CLASS_SPLIT` taken as
-    // that power's.
-    let top = 63u32.wrapping_sub((pages | SPLIT_PAGES).leading_zeros());
-    let shift = top.wrapping_sub(CLASS_SPLIT_BITS);
-    // 1 for a count at or above `CLASS_SPLIT`, whose row follows its power;
-    // 0 for one below, all in row 0.
-    let above = pages.wrapping_shr(top) & 1;
-    let row = u64::from(shift).wrapping_add(above);
-    let column = pages.wrapping_shr(shift) & (SPLIT_PAGES - 1);
-    // `row <= 61` and `column < CLASS_SPLIT`, so the class is below `CLASSES`
-    // and the conversion is exact.
-    usize::try_from(row.wrapping_mul(SPLIT_PAGES).wrapping_add(column)).unwrap_or(0)
+    /// `run` as a node of level 1 with no children in either tree.
+    const fn leaf(run: FreeRun) -> Self
+    {
+        Self {
+            cap_slot: run.cap_slot,
+            phys_base: run.phys_base,
+            pages: (run.page_count & PAGES_MASK)
+                | (1 << SIZE_LEVEL_SHIFT)
+                | (1 << ADDRESS_LEVEL_SHIFT),
+            left: NODE_NULL,
+            smaller: NODE_NULL,
+            larger: NODE_NULL,
+        }
+    }
+
+    /// The run.
+    #[must_use]
+    pub const fn run(&self) -> FreeRun
+    {
+        FreeRun {
+            cap_slot: self.cap_slot,
+            page_count: self.pages & PAGES_MASK,
+            phys_base: self.phys_base,
+        }
+    }
+
+    /// Replace the run, keeping the node's levels and links.
+    const fn set_run(&mut self, run: FreeRun)
+    {
+        self.cap_slot = run.cap_slot;
+        self.phys_base = run.phys_base;
+        self.pages = (run.page_count & PAGES_MASK) | (self.pages & !PAGES_MASK);
+    }
+
+    /// The node's level in the tree whose level starts at bit `shift` of the
+    /// page-count word.
+    const fn level(&self, shift: u32) -> u64
+    {
+        self.pages.wrapping_shr(shift) & LEVEL_MASK
+    }
+
+    /// Set the node's level in the tree whose level starts at bit `shift`,
+    /// leaving every other bit of its page-count word.
+    const fn set_level(&mut self, shift: u32, level: u64)
+    {
+        self.pages = (self.pages & !LEVEL_MASK.wrapping_shl(shift))
+            | (level & LEVEL_MASK).wrapping_shl(shift);
+    }
 }
 
-/// The row of class `class`: the power of two of its page counts.
-const fn row_of(class: usize) -> usize
+/// The address tree's view of a pooled run: ordered by physical base, its
+/// level at [`ADDRESS_LEVEL_SHIFT`], its left child in the run's `left`, its
+/// right child in the slot's `next` link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ByAddress(PooledRun);
+
+impl AaNode for ByAddress
 {
-    class.wrapping_shr(CLASS_SPLIT_BITS)
+    fn of(node: &Node) -> Option<Self>
+    {
+        pooled_in(*node).map(Self)
+    }
+
+    fn into_node(self) -> Node
+    {
+        Node::Pooled(self.0)
+    }
+
+    fn key(&self) -> u64
+    {
+        self.0.phys_base
+    }
+
+    fn level(&self) -> u64
+    {
+        self.0.level(ADDRESS_LEVEL_SHIFT)
+    }
+
+    fn set_level(&mut self, level: u64)
+    {
+        self.0.set_level(ADDRESS_LEVEL_SHIFT, level);
+    }
+
+    fn children(&self, next: NodeIdx) -> (NodeIdx, NodeIdx)
+    {
+        (self.0.left, next)
+    }
+
+    fn set_children(&mut self, left: NodeIdx, right: NodeIdx, _next: NodeIdx) -> NodeIdx
+    {
+        self.0.left = left;
+        right
+    }
 }
 
-/// The bit of class `class` in its row's class word.
-fn column_bit(class: usize) -> u8
+/// The size tree's view of a pooled run: ordered by page count, its level at
+/// [`SIZE_LEVEL_SHIFT`], both children in the run (`smaller`, `larger`), so
+/// the slot's `next` link stays the address tree's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BySize(PooledRun);
+
+impl AaNode for BySize
 {
-    // Below `CLASS_SPLIT`, so the conversion is exact.
-    1u8.wrapping_shl(u32::try_from(class & (CLASS_SPLIT - 1)).unwrap_or(0))
+    fn of(node: &Node) -> Option<Self>
+    {
+        pooled_in(*node).map(Self)
+    }
+
+    fn into_node(self) -> Node
+    {
+        Node::Pooled(self.0)
+    }
+
+    fn key(&self) -> u64
+    {
+        self.0.pages & PAGES_MASK
+    }
+
+    fn level(&self) -> u64
+    {
+        self.0.level(SIZE_LEVEL_SHIFT)
+    }
+
+    fn set_level(&mut self, level: u64)
+    {
+        self.0.set_level(SIZE_LEVEL_SHIFT, level);
+    }
+
+    fn children(&self, _next: NodeIdx) -> (NodeIdx, NodeIdx)
+    {
+        (self.0.smaller, self.0.larger)
+    }
+
+    fn set_children(&mut self, left: NodeIdx, right: NodeIdx, next: NodeIdx) -> NodeIdx
+    {
+        self.0.smaller = left;
+        self.0.larger = right;
+        next
+    }
 }
 
-/// The bit of row `row` in the row word.
-fn row_bit(row: usize) -> u64
-{
-    // Below `ROWS`, so the conversion is exact.
-    1u64.wrapping_shl(u32::try_from(row & (ROWS - 1)).unwrap_or(0))
-}
-
-/// The first class of row `row`.
-const fn row_start(row: usize) -> usize
-{
-    row.wrapping_shl(CLASS_SPLIT_BITS)
-}
-
-/// The free pool: the physical-order list's head, the size classes' list
-/// heads and bitmaps, the running totals, and the receive threads' caches of
+/// The free pool: the roots of the address tree and the size tree, the
+/// kernel's merge, the running totals, and the receive threads' caches of
 /// free demand-chunk runs (`cache`). The totals are atomics, so a holder of
-/// the ledger lock shared reads them; each is written through `&mut self`
-/// only.
+/// the ledger lock shared reads them; each is written through `&mut self`,
+/// but for the pages of the cached runs, which a shared demand fault's take
+/// of a cached run lowers through `&self` by a compare-and-swap that checks
+/// the room ([`FreePool::reserve_listed`]).
 pub struct FreePool
 {
-    head: NodeIdx,
-    /// The first run of each size class, [`NODE_NULL`] for an empty one.
-    class_heads: [NodeIdx; CLASSES],
-    /// Bit `c` of row `r`'s word: class `r * CLASS_SPLIT + c` holds a run.
-    class_bits: [u8; ROWS],
-    /// Bit `r`: row `r` holds a run.
-    row_bits: u64,
+    /// The root of the address tree, [`NODE_NULL`] for an empty pool.
+    root: NodeIdx,
+    /// The root of the size tree, [`NODE_NULL`] for an empty pool.
+    sizes: NodeIdx,
+    /// The kernel's `memory_merge`: `merge(parent, tail)` folds the run of
+    /// cap `tail`, which starts where the run of cap `parent` ends, into
+    /// `parent`, and returns whether it did. Every run that joins the pool is
+    /// offered to each neighbour it is adjacent to through it.
+    merge: fn(u64, u64) -> bool,
     /// Pages of the runs on the pool's lists.
     free_pages: AtomicU64,
     /// Runs on the pool's lists.
@@ -200,19 +307,6 @@ pub struct FreePool
     /// Drains so far ([`FreePool::drain_caches`]): a refill that began
     /// before the last drain files no run on a cache.
     drains: u64,
-}
-
-// Every bit of a row's class word names a class of that row.
-const _: () = assert!(CLASS_SPLIT == u8::BITS as usize);
-// Every row has a bit in the row word.
-const _: () = assert!(ROWS == u64::BITS as usize);
-
-impl Default for FreePool
-{
-    fn default() -> Self
-    {
-        Self::new()
-    }
 }
 
 /// The pooled run slot `idx` holds, or `None` when it holds another node
@@ -240,7 +334,10 @@ pub(crate) fn pooled_of<S: SlotStore>(arena: &Arena<S>, idx: NodeIdx) -> Option<
         | Node::ZeroFrame(_)
         | Node::Reclaim(_)
         | Node::Cache(_)
+        | Node::Grant(_)
         | Node::Cells(_)
+        | Node::Badge(_)
+        | Node::Owned(_)
         | Node::Holder(_) => None,
     }
 }
@@ -256,16 +353,38 @@ fn update<S: SlotStore>(arena: &mut Arena<S>, idx: NodeIdx, f: impl FnOnce(&mut 
     }
 }
 
+/// The pooled run `node` is, if it is one.
+const fn pooled_in(node: Node) -> Option<PooledRun>
+{
+    if let Node::Pooled(p) = node
+    {
+        Some(p)
+    }
+    else
+    {
+        None
+    }
+}
+
+/// The first byte past `run`, `None` past the address space.
+fn end_of(run: &FreeRun) -> Option<u64>
+{
+    run.page_count
+        .checked_mul(PAGE_SIZE)
+        .and_then(|bytes| run.phys_base.checked_add(bytes))
+}
+
 impl FreePool
 {
+    /// An empty pool whose joining runs merge through `merge`, the kernel's
+    /// `memory_merge`.
     #[must_use]
-    pub const fn new() -> Self
+    pub const fn new(merge: fn(u64, u64) -> bool) -> Self
     {
         Self {
-            head: NODE_NULL,
-            class_heads: [NODE_NULL; CLASSES],
-            class_bits: [0; ROWS],
-            row_bits: 0,
+            root: NODE_NULL,
+            sizes: NODE_NULL,
+            merge,
             free_pages: AtomicU64::new(0),
             runs: AtomicU64::new(0),
             caches: NODE_NULL,
@@ -321,218 +440,245 @@ impl FreePool
     {
         self.largest(arena)
             .and_then(|idx| pooled_of(arena, idx))
-            .map_or(0, |p| p.run.page_count)
+            .map_or(0, |p| p.run().page_count)
     }
 
-    /// Insert `run` at its sorted position in a fresh slot outside the arena's
-    /// reserve.
+    /// File `run` in the pool: merged into a neighbour it is adjacent to when
+    /// the kernel accepts, else in a fresh slot outside the arena's reserve.
     ///
     /// # Errors
-    /// Returns the run back when the arena has no free slot outside its
-    /// reserve; the owner grows the arena and retries.
+    /// Returns the run back when it merges with no neighbour and the arena has
+    /// no free slot outside its reserve; the owner grows the arena and retries.
     pub fn push<S: SlotStore>(&mut self, arena: &mut Arena<S>, run: FreeRun)
     -> Result<(), FreeRun>
     {
-        let Some(idx) = arena.alloc(Node::Run(run), NODE_NULL)
-        else
-        {
-            return Err(run);
-        };
-        self.link_sorted(arena, idx, run);
-        Ok(())
+        let idx = arena.alloc(Node::Run(run), NODE_NULL).unwrap_or(NODE_NULL);
+        self.insert(arena, run, idx)
     }
 
-    /// Insert `run` like [`FreePool::push`], but into a reserved slot when
-    /// no other is free: for the returns the arena's reserve exists for.
+    /// File `run` like [`FreePool::push`], but into a reserved slot when it
+    /// needs a slot and no other is free: for the returns the arena's reserve
+    /// exists for.
     ///
     /// # Errors
-    /// Returns the run back when the arena has no free slot at all.
+    /// Returns the run back when it merges with no neighbour and the arena has
+    /// no free slot at all.
     pub fn push_reserved<S: SlotStore>(
         &mut self,
         arena: &mut Arena<S>,
         run: FreeRun,
     ) -> Result<(), FreeRun>
     {
-        let Some(idx) = arena.alloc_reserved(Node::Run(run), NODE_NULL)
-        else
-        {
-            return Err(run);
-        };
-        self.link_sorted(arena, idx, run);
-        Ok(())
+        let idx = arena
+            .alloc_reserved(Node::Run(run), NODE_NULL)
+            .unwrap_or(NODE_NULL);
+        self.insert(arena, run, idx)
     }
 
-    /// Insert the run slot `idx` already holds (a [`Node::Run`], such as a
+    /// File the run slot `idx` already holds (a [`Node::Run`], such as a
     /// reclaimed frame rewritten in place), so reclamation never needs a fresh
-    /// slot. A slot that does not hold a run is ignored.
+    /// slot: the run merges into a neighbour, freeing the slot, or the slot
+    /// joins the pool. The slot's `next` link is the pool's from here on, so a
+    /// caller walking a list through it reads the link first. A slot that does
+    /// not hold a run is ignored.
     pub fn push_node<S: SlotStore>(&mut self, arena: &mut Arena<S>, idx: NodeIdx)
     {
         if let Node::Run(run) = arena.get(idx).node
         {
-            self.link_sorted(arena, idx, run);
+            // A held slot is always filed, so the insert cannot fail.
+            let _ = self.insert(arena, run, idx);
         }
     }
 
-    /// File `run` in slot `idx`: at its sorted position on the physical-order
-    /// list, found by a walk, and at the head of its size class.
-    fn link_sorted<S: SlotStore>(&mut self, arena: &mut Arena<S>, idx: NodeIdx, run: FreeRun)
-    {
-        let (prev, cur) = Self::position_after(arena, NODE_NULL, self.head, run.phys_base);
-        self.link_at(arena, idx, run, prev, cur);
-    }
-
-    /// The physical-order position of a run at `phys_base`, walking on from
-    /// `cur`, the run after `prev` ([`NODE_NULL`] and the head from the
-    /// start): the last run at or below `phys_base` and the one after it.
-    fn position_after<S: SlotStore>(
-        arena: &Arena<S>,
-        mut prev: NodeIdx,
-        mut cur: NodeIdx,
-        phys_base: u64,
-    ) -> (NodeIdx, NodeIdx)
-    {
-        while let Some(p) = pooled_of(arena, cur)
-        {
-            if p.run.phys_base > phys_base
-            {
-                break;
-            }
-            prev = cur;
-            cur = arena.get(cur).next;
-        }
-        (prev, cur)
-    }
-
-    /// File `run` in slot `idx` between `prev` and `cur`, its neighbours on
-    /// the physical-order list ([`NODE_NULL`] at an end), and at the head of
-    /// its size class.
-    fn link_at<S: SlotStore>(
+    /// File `run`, held in slot `idx` (a [`Node::Run`], or [`NODE_NULL`]
+    /// for none). One descent of the address tree finds its neighbours. When
+    /// the one below ends where `run` starts and the kernel merges them, it
+    /// absorbs `run`, and then the one above when that starts where the joined
+    /// run ends and merges too; else when the one above starts where `run`
+    /// ends and merges, `run` absorbs it in its slot; else `run` joins the
+    /// tree in `idx`. A merge frees `idx`. At most two merges, `O(log P)`
+    /// steps.
+    ///
+    /// # Errors
+    /// Returns the run back, changing nothing, when it merges with no
+    /// neighbour and `idx` is [`NODE_NULL`].
+    fn insert<S: SlotStore>(
         &mut self,
         arena: &mut Arena<S>,
-        idx: NodeIdx,
         run: FreeRun,
-        prev: NodeIdx,
-        cur: NodeIdx,
-    )
+        idx: NodeIdx,
+    ) -> Result<(), FreeRun>
     {
+        let mut path = aa::Path::new();
+        let (below, above) = self.descend(arena, run.phys_base, idx, &mut path);
+        if self.merge_below(arena, run, below, above) || self.merge_above(arena, run, below, above)
+        {
+            if idx != NODE_NULL
+            {
+                arena.free(idx);
+            }
+            return Ok(());
+        }
+        if idx == NODE_NULL
+        {
+            return Err(run);
+        }
         arena.set(
             idx,
             crate::arena::Slot {
-                node: Node::Pooled(PooledRun {
-                    run,
-                    prev,
-                    class_prev: NODE_NULL,
-                    class_next: NODE_NULL,
-                }),
-                next: cur,
+                node: Node::Pooled(PooledRun::leaf(run)),
+                next: NODE_NULL,
             },
         );
-        if prev == NODE_NULL
-        {
-            self.head = idx;
-        }
-        else
-        {
-            arena.set_next(prev, idx);
-        }
-        update(arena, cur, |p| p.prev = idx);
-        self.link_class(arena, idx, class_of(run.page_count));
+        self.root =
+            aa::rebuild::<ByAddress, S>(arena, &path, idx, aa::insert_rebalance::<ByAddress, S>);
+        self.sizes = aa::insert::<BySize, S>(arena, self.sizes, idx);
         *self.free_pages.get_mut() = self
             .free_pages
             .load(Ordering::Relaxed)
             .saturating_add(run.page_count);
-        // Each linked run holds its own slot, so the count stays below the slot count.
+        // Each filed run holds its own slot, so the count stays below the slot count.
         *self.runs.get_mut() = self.runs.load(Ordering::Relaxed).saturating_add(1);
+        Ok(())
     }
 
-    /// Put the pooled run at `idx` at the head of class `class`'s list and
-    /// mark the class non-empty.
-    fn link_class<S: SlotStore>(&mut self, arena: &mut Arena<S>, idx: NodeIdx, class: usize)
+    /// Descend the address tree to where a node of `phys_base` and slot `idx`
+    /// belongs, recording the path, and return its neighbours: the node of the
+    /// greatest key below and of the least key above (base, then slot index),
+    /// [`NODE_NULL`] for none.
+    fn descend<S: SlotStore>(
+        &self,
+        arena: &Arena<S>,
+        phys_base: u64,
+        idx: NodeIdx,
+        path: &mut aa::Path,
+    ) -> (NodeIdx, NodeIdx)
     {
-        let Some(head) = self.class_heads.get_mut(class)
-        else
+        let (mut below, mut above) = (NODE_NULL, NODE_NULL);
+        let mut cur = self.root;
+        while let Some((n, left, right)) = aa::read::<ByAddress, S>(arena, cur)
         {
-            return;
-        };
-        let old = *head;
-        *head = idx;
-        update(arena, idx, |p| {
-            p.class_prev = NODE_NULL;
-            p.class_next = old;
-        });
-        update(arena, old, |p| p.class_prev = idx);
-        let row = row_of(class);
-        if let Some(bits) = self.class_bits.get_mut(row)
-        {
-            *bits |= column_bit(class);
+            if (n.key(), cur) < (phys_base, idx)
+            {
+                path.push(cur, Side::Right);
+                below = cur;
+                cur = right;
+            }
+            else
+            {
+                path.push(cur, Side::Left);
+                above = cur;
+                cur = left;
+            }
         }
-        self.row_bits |= row_bit(row);
+        (below, above)
     }
 
-    /// Take the pooled run `p` at `idx` off class `class`'s list, marking
-    /// the class, and its row, empty when it was the last.
-    fn unlink_class<S: SlotStore>(
+    /// Fold `run` into `below`, its neighbour below, when `below` ends where
+    /// `run` starts and the kernel merges them; then fold `above`, the
+    /// neighbour above, into the joined run the same way, its slot leaving the
+    /// pool. Returns whether `run` was folded.
+    fn merge_below<S: SlotStore>(
         &mut self,
         arena: &mut Arena<S>,
-        idx: NodeIdx,
-        p: PooledRun,
-        class: usize,
-    )
+        run: FreeRun,
+        below: NodeIdx,
+        above: NodeIdx,
+    ) -> bool
     {
-        if p.class_prev == NODE_NULL
-        {
-            if let Some(head) = self.class_heads.get_mut(class)
-                && *head == idx
-            {
-                *head = p.class_next;
-            }
-        }
+        let Some(b) = pooled_of(arena, below).map(|p| p.run())
         else
         {
-            update(arena, p.class_prev, |q| q.class_next = p.class_next);
-        }
-        update(arena, p.class_next, |q| q.class_prev = p.class_prev);
-        if self.class_heads.get(class) == Some(&NODE_NULL)
+            return false;
+        };
+        if end_of(&b) != Some(run.phys_base) || !(self.merge)(b.cap_slot, run.cap_slot)
         {
-            let row = row_of(class);
-            if let Some(bits) = self.class_bits.get_mut(row)
-            {
-                *bits &= !column_bit(class);
-                if *bits == 0
-                {
-                    self.row_bits &= !row_bit(row);
-                }
-            }
+            return false;
         }
-    }
-
-    /// Take the pooled run `p` at `idx` off both lists, leaving its slot to
-    /// the caller (still holding the run).
-    fn unlink<S: SlotStore>(&mut self, arena: &mut Arena<S>, idx: NodeIdx, p: PooledRun)
-    {
-        let next = arena.get(idx).next;
-        if p.prev == NODE_NULL
+        let mut joined = FreeRun {
+            page_count: b.page_count.saturating_add(run.page_count),
+            ..b
+        };
+        let mut gained = run.page_count;
+        if let Some(a) = pooled_of(arena, above)
+            && end_of(&joined) == Some(a.phys_base)
+            && (self.merge)(b.cap_slot, a.cap_slot)
         {
-            self.head = next;
+            // `above` leaves both trees and the totals; its pages come
+            // back with `below`'s.
+            self.unlink(arena, above, a);
+            arena.free(above);
+            joined.page_count = joined.page_count.saturating_add(a.run().page_count);
+            gained = gained.saturating_add(a.run().page_count);
         }
-        else
-        {
-            arena.set_next(p.prev, next);
-        }
-        update(arena, next, |q| q.prev = p.prev);
-        self.unlink_class(arena, idx, p, class_of(p.run.page_count));
-        // `p` was a linked run, so both counters include it.
+        self.refile(arena, below, joined);
         *self.free_pages.get_mut() = self
             .free_pages
             .load(Ordering::Relaxed)
-            .saturating_sub(p.run.page_count);
+            .saturating_add(gained);
+        true
+    }
+
+    /// Fold `above`, `run`'s neighbour above, into `run` when it starts where
+    /// `run` ends and the kernel merges them: `above`'s slot takes `run`'s cap
+    /// and base and the joined count. Its key moves down to `run`'s base, which
+    /// keeps the tree's order since `below` lies below that base. Returns
+    /// whether `run` was folded.
+    fn merge_above<S: SlotStore>(
+        &mut self,
+        arena: &mut Arena<S>,
+        run: FreeRun,
+        below: NodeIdx,
+        above: NodeIdx,
+    ) -> bool
+    {
+        let Some(a) = pooled_of(arena, above).map(|p| p.run())
+        else
+        {
+            return false;
+        };
+        let below_lower = pooled_of(arena, below).is_none_or(|p| p.phys_base < run.phys_base);
+        if !below_lower
+            || end_of(&run) != Some(a.phys_base)
+            || !(self.merge)(run.cap_slot, a.cap_slot)
+        {
+            return false;
+        }
+        self.refile(
+            arena,
+            above,
+            FreeRun {
+                page_count: run.page_count.saturating_add(a.page_count),
+                ..run
+            },
+        );
+        *self.free_pages.get_mut() = self
+            .free_pages
+            .load(Ordering::Relaxed)
+            .saturating_add(run.page_count);
+        true
+    }
+
+    /// Take the pooled run `p` at `idx` out of both trees, leaving its slot to
+    /// the caller (still holding the run).
+    fn unlink<S: SlotStore>(&mut self, arena: &mut Arena<S>, idx: NodeIdx, p: PooledRun)
+    {
+        self.root = aa::remove::<ByAddress, S>(arena, self.root, idx);
+        self.sizes = aa::remove::<BySize, S>(arena, self.sizes, idx);
+        let pages = p.run().page_count;
+        // `p` was a filed run, so both counters include it.
+        *self.free_pages.get_mut() = self
+            .free_pages
+            .load(Ordering::Relaxed)
+            .saturating_sub(pages);
         *self.runs.get_mut() = self.runs.load(Ordering::Relaxed).saturating_sub(1);
     }
 
-    /// Store `run` in the pooled slot `idx`, at an unchanged physical
-    /// position, and file the slot at the head of `run`'s size class. The
-    /// slot is unlinked and linked again whether or not its class changed,
-    /// so a split costs the same steps wherever its remainder falls.
+    /// Store `run` in the pooled slot `idx`, at an unchanged place in the
+    /// address tree, which `run`'s base must keep in order. In the size tree
+    /// the node keeps its place when its new count still lies between its
+    /// in-order neighbours' (a split's remainder still above every smaller
+    /// run, the usual case), and is taken out and linked again otherwise.
     /// Leaves the totals to the caller.
     fn refile<S: SlotStore>(&mut self, arena: &mut Arena<S>, idx: NodeIdx, run: FreeRun)
     {
@@ -541,100 +687,105 @@ impl FreePool
         {
             return;
         };
-        self.unlink_class(arena, idx, p, class_of(p.run.page_count));
-        update(arena, idx, |q| q.run = run);
-        self.link_class(arena, idx, class_of(run.page_count));
+        let key = (run.page_count, idx);
+        let stays = match run.page_count.cmp(&p.run().page_count)
+        {
+            core::cmp::Ordering::Equal => true,
+            core::cmp::Ordering::Less => self
+                .size_neighbour(arena, idx, Side::Left)
+                .is_none_or(|below| below < key),
+            core::cmp::Ordering::Greater => self
+                .size_neighbour(arena, idx, Side::Right)
+                .is_none_or(|above| key < above),
+        };
+        if stays
+        {
+            update(arena, idx, |q| q.set_run(run));
+            return;
+        }
+        self.sizes = aa::remove::<BySize, S>(arena, self.sizes, idx);
+        update(arena, idx, |q| q.set_run(run));
+        self.sizes = aa::insert::<BySize, S>(arena, self.sizes, idx);
     }
 
-    /// The first run of class `class`, [`NODE_NULL`] when it is empty.
-    fn class_head(&self, class: usize) -> NodeIdx
+    /// The key (page count, slot) of the run next to the one at `idx` in the
+    /// size tree on `side`: the one below for [`Side::Left`], above for
+    /// [`Side::Right`]; `None` when there is none. The nearest node of
+    /// `idx`'s own subtree on that side when it has one, else the nearest
+    /// ancestor on that side; `O(log P)` slots either way.
+    fn size_neighbour<S: SlotStore>(
+        &self,
+        arena: &Arena<S>,
+        idx: NodeIdx,
+        side: Side,
+    ) -> Option<(u64, NodeIdx)>
     {
-        self.class_heads.get(class).copied().unwrap_or(NODE_NULL)
+        let (n, left, right) = aa::read::<BySize, S>(arena, idx)?;
+        let mut at = match side
+        {
+            Side::Left => left,
+            Side::Right => right,
+        };
+        // The child's subtree, if any, holds the neighbour at its edge
+        // nearest `idx`.
+        while let Some((c, l, r)) = aa::read::<BySize, S>(arena, at)
+        {
+            let on = match side
+            {
+                Side::Left => r,
+                Side::Right => l,
+            };
+            if on == NODE_NULL
+            {
+                return Some((c.key(), at));
+            }
+            at = on;
+        }
+        // Else the last node the descent to `idx` leaves toward it from that
+        // side.
+        let key = (n.key(), idx);
+        let mut nearest = None;
+        let mut cur = self.sizes;
+        while cur != idx
+        {
+            let (c, l, r) = aa::read::<BySize, S>(arena, cur)?;
+            let here = (c.key(), cur);
+            if here < key
+            {
+                if side == Side::Left
+                {
+                    nearest = Some(here);
+                }
+                cur = r;
+            }
+            else
+            {
+                if side == Side::Right
+                {
+                    nearest = Some(here);
+                }
+                cur = l;
+            }
+        }
+        nearest
     }
 
-    /// The lowest non-empty class above `class`, found by the bitmaps in a
-    /// fixed number of steps, or `None` when every class above it is empty.
-    fn class_above(&self, class: usize) -> Option<usize>
-    {
-        let row = row_of(class);
-        // The classes of `class`'s row above it.
-        let in_row = u64::from(self.class_bits.get(row).copied().unwrap_or(0))
-            & !u64::from(column_bit(class)).wrapping_shl(1).wrapping_sub(1);
-        let in_row_at = (in_row | PAST_ROW).trailing_zeros() as usize;
-        // The rows above `class`'s; the last row, which no page count reaches,
-        // stands in for none.
-        let rows = self.row_bits & !row_bit(row).wrapping_shl(1).wrapping_sub(1);
-        let up_row = ((rows | row_bit(ROWS - 1)).trailing_zeros() as usize) & (ROWS - 1);
-        let up_bits = u64::from(self.class_bits.get(up_row).copied().unwrap_or(0));
-        let up_at = (up_bits | PAST_ROW).trailing_zeros() as usize;
-        // Choose by mask, so neither outcome takes a branch of its own.
-        let here = usize::from(in_row != 0).wrapping_neg();
-        let found = (row_start(row).wrapping_add(in_row_at) & here)
-            | (row_start(up_row).wrapping_add(up_at) & !here);
-        (in_row != 0 || rows != 0).then_some(found)
-    }
-
-    /// A run covering at least `want` pages: the first run of `want`'s own
-    /// class when it covers `want`, else the first run of the lowest
-    /// non-empty class above it, every run of which does, even when a later
-    /// run of `want`'s class covers `want` too. Neither step depends on the
-    /// runs the pool holds. Only when no class above holds a run does it walk `want`'s own
-    /// class for a covering run. `None` when no run covers `want`.
+    /// The smallest run covering at least `want` pages (best fit), the one in
+    /// the lowest slot among runs of one size: one descent of the size tree,
+    /// `O(log P)` slots however many runs share a size. `None` when no run
+    /// covers `want`.
     #[must_use]
     pub fn covering<S: SlotStore>(&self, arena: &Arena<S>, want: u64) -> Option<NodeIdx>
     {
-        let class = class_of(want);
-        let head = self.class_head(class);
-        if pooled_of(arena, head).is_some_and(|p| p.run.page_count >= want)
-        {
-            return Some(head);
-        }
-        if let Some(above) = self.class_above(class)
-        {
-            return Some(self.class_head(above));
-        }
-        self.class_find(arena, class, |r| r.page_count >= want)
+        aa::at_or_above::<BySize, S>(arena, self.sizes, want)
     }
 
-    /// The largest run: the largest of the highest non-empty class.
+    /// The largest run, the one in the highest slot among runs of its size:
+    /// the size tree's last node, `O(log P)` slots.
     #[must_use]
     pub fn largest<S: SlotStore>(&self, arena: &Arena<S>) -> Option<NodeIdx>
     {
-        let row = 63u32.checked_sub(self.row_bits.leading_zeros())? as usize;
-        let bits = self.class_bits.get(row).copied().unwrap_or(0);
-        let column = 7u32.checked_sub(bits.leading_zeros())? as usize;
-        let class = row_start(row).wrapping_add(column);
-        let mut best: Option<(NodeIdx, u64)> = None;
-        let mut cur = self.class_head(class);
-        while let Some(p) = pooled_of(arena, cur)
-        {
-            if best.is_none_or(|(_, pages)| p.run.page_count > pages)
-            {
-                best = Some((cur, p.run.page_count));
-            }
-            cur = p.class_next;
-        }
-        best.map(|(idx, _)| idx)
-    }
-
-    /// The first run of class `class`'s list that `pick` accepts.
-    fn class_find<S: SlotStore>(
-        &self,
-        arena: &Arena<S>,
-        class: usize,
-        pick: impl Fn(&FreeRun) -> bool,
-    ) -> Option<NodeIdx>
-    {
-        let mut cur = self.class_head(class);
-        while let Some(p) = pooled_of(arena, cur)
-        {
-            if pick(&p.run)
-            {
-                return Some(cur);
-            }
-            cur = p.class_next;
-        }
-        None
+        aa::at_or_below::<BySize, S>(arena, self.sizes, u64::MAX)
     }
 
     /// Peel exactly `want` pages off the pooled run at `idx`.
@@ -643,7 +794,10 @@ impl FreePool
     /// larger run is split by `split(cap_slot, offset)` (the kernel's
     /// `memory_split`: the cap shrinks in place to the first `offset` bytes
     /// and the returned cap covers the rest), and the remainder keeps the
-    /// slot, at an unchanged physical position, filed in its size class.
+    /// slot. Its key in the address tree moves up to the remainder's base,
+    /// which keeps the tree's order with no tree step: the pool's runs are
+    /// disjoint, so no other run starts in between. In the size tree it keeps
+    /// its place unless a smaller run now exceeds it ([`FreePool::refile`]).
     /// Returns the cap covering `want` pages and its physical base, or `None`
     /// when the run is too small or the split fails.
     pub fn take_exactly<S: SlotStore>(
@@ -655,7 +809,7 @@ impl FreePool
     ) -> Option<(u64, u64)>
     {
         let p = pooled_of(arena, idx)?;
-        let run = p.run;
+        let run = p.run();
         let want_pages = u64::from(want);
         if run.page_count == want_pages
         {
@@ -684,57 +838,6 @@ impl FreePool
             .load(Ordering::Relaxed)
             .saturating_sub(want_pages);
         Some((run.cap_slot, run.phys_base))
-    }
-
-    /// Fold physically adjacent runs together.
-    ///
-    /// The list is sorted, so mergeable runs are neighbours: each run absorbs
-    /// its successors while they start where it ends and `merge(parent,
-    /// tail)` (the kernel's `memory_merge`) accepts the pair. A refusal ends
-    /// that run's absorption. One `merge` per adjacent pair, O(P) overall.
-    pub fn coalesce_with<S: SlotStore>(
-        &mut self,
-        arena: &mut Arena<S>,
-        merge: impl Fn(u64, u64) -> bool,
-    )
-    {
-        let mut cur = self.head;
-        while let Some(p) = pooled_of(arena, cur)
-        {
-            let mut run = p.run;
-            loop
-            {
-                let next = arena.get(cur).next;
-                let Some(tail) = pooled_of(arena, next)
-                else
-                {
-                    break;
-                };
-                let adjacent = run
-                    .page_count
-                    .checked_mul(PAGE_SIZE)
-                    .and_then(|b| run.phys_base.checked_add(b))
-                    == Some(tail.run.phys_base);
-                if !adjacent || !merge(run.cap_slot, tail.run.cap_slot)
-                {
-                    break;
-                }
-                // The tail leaves both lists and the totals; its pages come
-                // back with `cur`'s.
-                self.unlink(arena, next, tail);
-                arena.free(next);
-                *self.free_pages.get_mut() = self
-                    .free_pages
-                    .load(Ordering::Relaxed)
-                    .saturating_add(tail.run.page_count);
-                run.page_count = run.page_count.saturating_add(tail.run.page_count);
-            }
-            if run != p.run
-            {
-                self.refile(arena, cur, run);
-            }
-            cur = arena.get(cur).next;
-        }
     }
 
     /// Select runs for a request of `want` pages.
@@ -796,7 +899,7 @@ impl FreePool
             {
                 break;
             };
-            let avail = pooled_of(arena, c).map_or(0, |p| p.run.page_count);
+            let avail = pooled_of(arena, c).map_or(0, |p| p.run().page_count);
             // `avail.min(remaining)` fits u32 because `remaining` does.
             let take = u32::try_from(avail.min(u64::from(remaining))).unwrap_or(remaining);
             let Some((cap, phys)) = self.take_exactly(arena, c, take, &mut split)
@@ -840,7 +943,7 @@ impl FreePool
         let c = self.largest(arena).ok_or(SelectError::Contiguous)?;
         // No run covers the request, so the largest is below it, a `u32`.
         let pages = pooled_of(arena, c)
-            .and_then(|p| u32::try_from(p.run.page_count).ok())
+            .and_then(|p| u32::try_from(p.run().page_count).ok())
             .ok_or(SelectError::Contiguous)?;
         // An exact take unlinks the run whole and never splits.
         let (cap, phys) = self
@@ -851,69 +954,18 @@ impl FreePool
         Ok(grant)
     }
 
-    /// Return `run` to the pool by merging it into the free run that starts
-    /// where it ends (the remainder of the split that produced it), so the
-    /// return needs no fresh slot. `merge(parent, tail)` is the kernel's
-    /// `memory_merge`; on success the follower's slot takes `run`'s cap, base,
-    /// and the joined page count, at an unchanged physical position, filed in
-    /// the joined count's size class. Returns `false`, changing nothing, when
-    /// no free run starts there or the kernel refuses the merge.
-    pub fn absorb_front<S: SlotStore>(
-        &mut self,
-        arena: &mut Arena<S>,
-        run: FreeRun,
-        merge: impl FnOnce(u64, u64) -> bool,
-    ) -> bool
-    {
-        let Some(end) = run
-            .page_count
-            .checked_mul(PAGE_SIZE)
-            .and_then(|b| run.phys_base.checked_add(b))
-        else
-        {
-            return false;
-        };
-        let mut cur = self.head;
-        while let Some(p) = pooled_of(arena, cur)
-        {
-            if p.run.phys_base == end
-            {
-                if !merge(run.cap_slot, p.run.cap_slot)
-                {
-                    return false;
-                }
-                self.refile(
-                    arena,
-                    cur,
-                    FreeRun {
-                        cap_slot: run.cap_slot,
-                        page_count: run.page_count.saturating_add(p.run.page_count),
-                        phys_base: run.phys_base,
-                    },
-                );
-                *self.free_pages.get_mut() = self
-                    .free_pages
-                    .load(Ordering::Relaxed)
-                    .saturating_add(run.page_count);
-                return true;
-            }
-            if p.run.phys_base > end
-            {
-                return false;
-            }
-            cur = arena.get(cur).next;
-        }
-        false
-    }
-
-    /// Every run, in physical order, for diagnostics and tests.
+    /// Every run, in physical order, for diagnostics and tests: the address
+    /// tree from its first node on, `O(P log P)` slots.
     pub fn for_each<S: SlotStore>(&self, arena: &Arena<S>, mut f: impl FnMut(FreeRun))
     {
-        let mut cur = self.head;
-        while let Some(p) = pooled_of(arena, cur)
+        let mut cur = aa::first::<ByAddress, S>(arena, self.root);
+        while let Some(idx) = cur
         {
-            f(p.run);
-            cur = arena.get(cur).next;
+            if let Some((n, ..)) = aa::read::<ByAddress, S>(arena, idx)
+            {
+                f(n.0.run());
+            }
+            cur = aa::after::<ByAddress, S>(arena, self.root, idx);
         }
     }
 }
@@ -954,11 +1006,23 @@ mod tests
         panic!("split must not run")
     }
 
+    /// A merge the kernel refuses.
+    const fn refuse(_: u64, _: u64) -> bool
+    {
+        false
+    }
+
+    /// A merge the kernel accepts.
+    const fn accept(_: u64, _: u64) -> bool
+    {
+        true
+    }
+
     #[test]
     fn push_keeps_runs_sorted_by_phys_base_and_counts_pages()
     {
         let mut a = arena();
-        let mut pool = FreePool::new();
+        let mut pool = FreePool::new(refuse);
         for r in [run(3, 1, 0x3000), run(1, 2, 0x1000), run(2, 4, 0x8000)]
         {
             pool.push(&mut a, r).unwrap();
@@ -972,7 +1036,7 @@ mod tests
     fn push_returns_the_run_when_the_arena_is_full()
     {
         let mut a = Arena::new(VecStore::default());
-        let mut pool = FreePool::new();
+        let mut pool = FreePool::new(refuse);
         assert_eq!(pool.push(&mut a, run(1, 1, 0)).unwrap_err().cap_slot, 1);
         assert_eq!(pool.free_pages(), 0);
     }
@@ -982,7 +1046,7 @@ mod tests
     {
         // A 32 TiB run: the old u32 page count truncated it to 16 TiB.
         let mut a = arena();
-        let mut pool = FreePool::new();
+        let mut pool = FreePool::new(refuse);
         let pages = (1u64 << 33) + 5;
         pool.push(&mut a, run(1, pages, 0)).unwrap();
         assert_eq!(pool.free_pages(), pages);
@@ -994,14 +1058,14 @@ mod tests
     {
         pool.covering(a, want)
             .and_then(|c| pooled_of(a, c))
-            .map(|p| p.run.cap_slot)
+            .map(|p| p.run().cap_slot)
     }
 
     #[test]
-    fn covering_takes_a_run_of_the_smallest_class_that_covers()
+    fn covering_takes_the_smallest_run_that_covers()
     {
         let mut a = arena();
-        let mut pool = FreePool::new();
+        let mut pool = FreePool::new(refuse);
         for r in [run(1, 8, 0x10000), run(2, 4, 0x20000), run(3, 16, 0x30000)]
         {
             pool.push(&mut a, r).unwrap();
@@ -1011,49 +1075,34 @@ mod tests
         assert_eq!(covering_cap(&pool, &a, 17), None);
     }
 
+    // Defect caught: a fit that splits a larger run while a run of the
+    // requested size, or a smaller covering one, is pooled (the anchor reuse
+    // memory-pool.md § Allocation states), whatever order the runs came in.
     #[test]
-    fn size_classes_rise_with_the_count_and_are_exact_below_two_rows()
+    fn covering_prefers_the_closest_run_over_any_larger_one()
     {
-        // A class never holds a count above one of a higher class, so every run
-        // of a class above want's covers it; below `2 * CLASS_SPLIT` each count
-        // is a class of its own, so a small request gets an exact fit.
-        let mut prev = class_of(1);
-        for pages in 2..(1u64 << 16)
+        for order in orders(4)
         {
-            let class = class_of(pages);
-            assert!(
-                class >= prev,
-                "class of {pages} below that of {}",
-                pages - 1
-            );
-            if pages < 2 * SPLIT_PAGES
+            let all = [
+                run(1, 17, 0x10_0000),
+                run(2, 16, 0x40_0000),
+                run(3, 40, 0x80_0000),
+                run(4, 1000, 0x100_0000),
+            ];
+            let mut a = arena();
+            let mut pool = FreePool::new(refuse);
+            for &i in &order
             {
-                assert_eq!(class, prev + 1, "{pages} shares a class below two rows");
+                pool.push(&mut a, all[i]).unwrap();
             }
-            prev = class;
+            assert_eq!(covering_cap(&pool, &a, 16), Some(2));
+            assert_eq!(covering_cap(&pool, &a, 17), Some(1));
+            assert_eq!(covering_cap(&pool, &a, 18), Some(3));
+            assert_eq!(covering_cap(&pool, &a, 41), Some(4));
+            // The run of the requested size leaves whole, with no split.
+            let g = pool.select(&mut a, 16, Fit::Contiguous, no_split).unwrap();
+            assert_eq!(g.entries(), [(2, 16, 0x40_0000)]);
         }
-        for pages in [1u64 << 40, (1u64 << 52) + 5, u64::MAX]
-        {
-            assert!(class_of(pages) < CLASSES);
-            assert!(class_of(pages) > class_of(pages >> 1));
-        }
-    }
-
-    #[test]
-    fn covering_walks_want_s_own_class_only_when_no_class_above_holds_a_run()
-    {
-        // 16 and 17 pages share a class. With the 16-page run at its head and
-        // nothing above, a 17-page request still finds the 17-page run.
-        let mut a = arena();
-        let mut pool = FreePool::new();
-        pool.push(&mut a, run(1, 17, 0x10000)).unwrap();
-        pool.push(&mut a, run(2, 16, 0x40000)).unwrap();
-        assert_eq!(class_of(16), class_of(17));
-        assert_eq!(covering_cap(&pool, &a, 17), Some(1));
-        // With a run in a higher class, that run serves instead, by the bitmaps.
-        pool.push(&mut a, run(3, 40, 0x80000)).unwrap();
-        assert_eq!(covering_cap(&pool, &a, 17), Some(3));
-        assert_eq!(covering_cap(&pool, &a, 16), Some(2));
     }
 
     /// A slot store that counts the slots read and written, the steps a pool
@@ -1096,89 +1145,13 @@ mod tests
         }
     }
 
-    /// The slots one 16-page selection touches, split off a 4096-page run,
-    /// after `small` runs below 16 pages and `large` runs far above the
-    /// 4096-page run's class came back, in the order `stride` permutes them.
-    fn select_cost(small: u64, large: u64, stride: u64) -> u64
-    {
-        let mut a = Arena::new(CountingStore::default());
-        let total = small + large;
-        for _ in 0..=total / SLOTS_PER_PAGE
-        {
-            // SAFETY: VecStore grows on write.
-            unsafe { a.add_page() };
-        }
-        let mut pool = FreePool::new();
-        for i in 0..total
-        {
-            // `stride` is odd and `total` a power of two, so this visits each once.
-            let k = (i * stride) % total;
-            let r = if k < small
-            {
-                run(k, 1 + k % 15, 0x1_0000_0000 + k * 0x10_0000)
-            }
-            else
-            {
-                run(k, 1 << 20, 0x100_0000_0000 + k * 0x1_0000_0000)
-            };
-            pool.push(&mut a, r).unwrap();
-        }
-        pool.push(&mut a, run(999, 4096, 0x8000_0000)).unwrap();
-        a.store().touched.set(0);
-        let g = pool
-            .select(&mut a, 16, Fit::UpTo, |cap, _| Some(cap + 1))
-            .unwrap();
-        assert_eq!(g.entries(), [(999, 16, 0x8000_0000)]);
-        a.store().touched.get()
-    }
-
     #[test]
-    fn a_selection_touches_the_same_slots_whatever_runs_came_back_before()
-    {
-        let alone = select_cost(0, 1, 1);
-        for (small, large, stride) in [(64, 64, 1), (64, 64, 77), (512, 512, 333), (1024, 0, 5)]
-        {
-            assert_eq!(
-                select_cost(small, large, stride),
-                alone,
-                "{small} small and {large} large runs, order {stride}"
-            );
-        }
-    }
-
-    /// The slots a 16-page selection split off a lone run of `pages` pages
-    /// touches.
-    fn split_cost(pages: u64) -> u64
-    {
-        let mut a = Arena::new(CountingStore::default());
-        // SAFETY: VecStore grows on write.
-        unsafe { a.add_page() };
-        let mut pool = FreePool::new();
-        pool.push(&mut a, run(1, pages, 0x8000_0000)).unwrap();
-        a.store().touched.set(0);
-        let g = pool
-            .select(&mut a, 16, Fit::Contiguous, |cap, _| Some(cap + 1))
-            .unwrap();
-        assert_eq!(g.entries(), [(1, 16, 0x8000_0000)]);
-        a.store().touched.get()
-    }
-
-    #[test]
-    fn a_split_costs_the_same_whether_its_remainder_changes_class()
-    {
-        // 4200 - 16 stays in 4200's class; 4096 - 16 falls to the class below.
-        assert_eq!(class_of(4200 - 16), class_of(4200));
-        assert_ne!(class_of(4096 - 16), class_of(4096));
-        assert_eq!(split_cost(4096), split_cost(4200));
-    }
-
-    #[test]
-    fn a_split_remainder_and_a_coalesced_run_are_found_in_their_new_classes()
+    fn a_split_remainder_and_a_merged_run_are_found_at_their_new_sizes()
     {
         let mut a = arena();
-        let mut pool = FreePool::new();
+        let mut pool = FreePool::new(refuse);
         pool.push(&mut a, run(1, 20, 0x10_0000)).unwrap();
-        // 16 off 20 leaves 4, now in the 4-page class.
+        // 16 off 20 leaves 4.
         let g = pool
             .select(&mut a, 16, Fit::Contiguous, |_, _| Some(7))
             .unwrap();
@@ -1186,38 +1159,37 @@ mod tests
         assert_eq!(covering_cap(&pool, &a, 4), Some(7));
         assert_eq!(covering_cap(&pool, &a, 5), None);
         // Three adjacent one-page runs fold into one 3-page run; the freed
-        // tails are gone from the one-page class.
+        // tails are gone from the size tree.
         let mut a = arena();
-        let mut pool = FreePool::new();
+        let mut pool = FreePool::new(accept);
         for r in [run(30, 1, 0x3000), run(10, 1, 0x1000), run(20, 1, 0x2000)]
         {
             pool.push(&mut a, r).unwrap();
         }
-        pool.coalesce_with(&mut a, |_, _| true);
         assert_eq!(covering_cap(&pool, &a, 1), Some(10));
         assert_eq!(covering_cap(&pool, &a, 3), Some(10));
         assert_eq!(covering_cap(&pool, &a, 4), None);
     }
 
     #[test]
-    fn largest_is_the_largest_run_of_the_top_class_whatever_its_order()
+    fn largest_is_the_largest_run_whatever_its_order()
     {
         let mut a = arena();
-        let mut pool = FreePool::new();
+        let mut pool = FreePool::new(refuse);
         for r in [run(1, 17, 0x10000), run(2, 16, 0x40000), run(3, 5, 0x80000)]
         {
             pool.push(&mut a, r).unwrap();
         }
         assert_eq!(pool.largest_pages(&a), 17);
         let c = pool.largest(&a).unwrap();
-        assert_eq!(pooled_of(&a, c).map(|p| p.run.cap_slot), Some(1));
+        assert_eq!(pooled_of(&a, c).map(|p| p.run().cap_slot), Some(1));
     }
 
     #[test]
     fn take_exactly_unlinks_an_exact_run_and_frees_its_slot()
     {
         let mut a = arena();
-        let mut pool = FreePool::new();
+        let mut pool = FreePool::new(refuse);
         pool.push(&mut a, run(1, 2, 0x1000)).unwrap();
         pool.push(&mut a, run(7, 4, 0x8000)).unwrap();
         let free_before = a.free_count();
@@ -1232,7 +1204,7 @@ mod tests
     fn take_exactly_splits_a_larger_run_keeping_the_remainder_in_place()
     {
         let mut a = arena();
-        let mut pool = FreePool::new();
+        let mut pool = FreePool::new(refuse);
         pool.push(&mut a, run(5, 8, 0x1000)).unwrap();
         let c = pool.largest(&a).unwrap();
         let got = pool.take_exactly(&mut a, c, 3, |cap, off| {
@@ -1251,7 +1223,7 @@ mod tests
     fn take_exactly_refuses_a_run_smaller_than_want_or_a_failed_split()
     {
         let mut a = arena();
-        let mut pool = FreePool::new();
+        let mut pool = FreePool::new(refuse);
         pool.push(&mut a, run(5, 3, 0x1000)).unwrap();
         let c = pool.largest(&a).unwrap();
         assert!(pool.take_exactly(&mut a, c, 4, no_split).is_none());
@@ -1260,31 +1232,37 @@ mod tests
     }
 
     #[test]
-    fn coalesce_folds_adjacent_runs_into_the_lowest_and_frees_slots()
+    fn a_run_between_two_adjacent_runs_merges_both_into_the_lower_one_slot()
     {
         let mut a = arena();
-        let mut pool = FreePool::new();
+        let mut pool = FreePool::new(accept);
+        let free_before = a.free_count();
         for r in [run(30, 1, 0x3000), run(10, 1, 0x1000), run(20, 1, 0x2000)]
         {
             pool.push(&mut a, r).unwrap();
         }
-        let free_before = a.free_count();
-        pool.coalesce_with(&mut a, |_, _| true);
-        let rest = runs(&pool, &a);
-        assert_eq!(rest.len(), 1);
-        assert_eq!(
-            (rest[0].cap_slot, rest[0].page_count, rest[0].phys_base),
-            (10, 3, 0x1000)
-        );
-        assert_eq!(a.free_count(), free_before + 2);
+        assert_eq!(runs(&pool, &a), [run(10, 3, 0x1000)]);
+        // The two merged runs' slots are free again.
+        assert_eq!(a.free_count(), free_before - 1);
         assert_eq!((pool.free_pages(), pool.run_count()), (3, 1));
     }
 
+    /// A merge refusing every pair that holds cap 30, and failing the test
+    /// when asked for cap 40, which no run is adjacent to.
+    fn refuse_30(parent: u64, tail: u64) -> bool
+    {
+        assert!(
+            parent != 40 && tail != 40,
+            "a merge asked for a run with no adjacent neighbour"
+        );
+        parent != 30 && tail != 30
+    }
+
     #[test]
-    fn coalesce_skips_gaps_without_asking_and_stops_on_a_refusal()
+    fn a_run_merges_only_with_adjacent_runs_the_kernel_accepts()
     {
         let mut a = arena();
-        let mut pool = FreePool::new();
+        let mut pool = FreePool::new(refuse_30);
         for r in [
             run(10, 1, 0x1000),
             run(20, 1, 0x2000),
@@ -1294,25 +1272,40 @@ mod tests
         {
             pool.push(&mut a, r).unwrap();
         }
-        let asked = core::cell::RefCell::new(Vec::new());
-        // The kernel refuses 20+30; 40 is not adjacent, so it is never asked.
-        pool.coalesce_with(&mut a, |p, t| {
-            asked.borrow_mut().push((p, t));
-            t != 30
-        });
-        assert_eq!(*asked.borrow(), [(10, 20), (10, 30)]);
-        let rest: Vec<(u64, u64)> = runs(&pool, &a)
-            .iter()
-            .map(|r| (r.cap_slot, r.page_count))
-            .collect();
-        assert_eq!(rest, [(10, 2), (30, 1), (40, 1)]);
+        let caps = |pool: &FreePool, a: &Arena<VecStore>| -> Vec<(u64, u64, u64)> {
+            runs(pool, a)
+                .iter()
+                .map(|r| (r.cap_slot, r.page_count, r.phys_base))
+                .collect()
+        };
+        // 20 merged into 10; 30 was refused below and had nothing above.
+        assert_eq!(
+            caps(&pool, &a),
+            [(10, 2, 0x1000), (30, 1, 0x3000), (40, 1, 0x9000)]
+        );
+        // 60 is refused below by 30 and merges 70 above, taking its slot at
+        // its own base.
+        pool.push(&mut a, run(70, 2, 0x5000)).unwrap();
+        let free = a.free_count();
+        pool.push(&mut a, run(60, 1, 0x4000)).unwrap();
+        assert_eq!(
+            caps(&pool, &a),
+            [
+                (10, 2, 0x1000),
+                (30, 1, 0x3000),
+                (60, 3, 0x4000),
+                (40, 1, 0x9000)
+            ]
+        );
+        assert_eq!(a.free_count(), free);
+        assert_eq!((pool.free_pages(), pool.run_count()), (7, 4));
     }
 
     #[test]
     fn select_contiguous_fails_when_no_single_run_covers()
     {
         let mut a = arena();
-        let mut pool = FreePool::new();
+        let mut pool = FreePool::new(refuse);
         pool.push(&mut a, run(1, 2, 0x1000)).unwrap();
         pool.push(&mut a, run(2, 2, 0x8000)).unwrap();
         assert_eq!(
@@ -1328,7 +1321,7 @@ mod tests
     {
         // Six disjoint one-page runs: no single run and no four runs cover 6.
         let mut a = arena();
-        let mut pool = FreePool::new();
+        let mut pool = FreePool::new(refuse);
         for i in 0..6u32
         {
             pool.push(&mut a, run(u64::from(i), 1, u64::from(i) * 0x10000))
@@ -1345,7 +1338,7 @@ mod tests
     fn select_best_effort_fails_unchanged_when_free_pages_fall_short()
     {
         let mut a = arena();
-        let mut pool = FreePool::new();
+        let mut pool = FreePool::new(refuse);
         pool.push(&mut a, run(1, 2, 0x1000)).unwrap();
         pool.push(&mut a, run(2, 2, 0x8000)).unwrap();
         assert_eq!(
@@ -1360,7 +1353,7 @@ mod tests
     fn select_best_effort_covers_from_largest_runs_first()
     {
         let mut a = arena();
-        let mut pool = FreePool::new();
+        let mut pool = FreePool::new(refuse);
         pool.push(&mut a, run(1, 2, 0x1000)).unwrap();
         pool.push(&mut a, run(2, 5, 0x10000)).unwrap();
         pool.push(&mut a, run(3, 1, 0x30000)).unwrap();
@@ -1379,7 +1372,7 @@ mod tests
         for fit in [Fit::Contiguous, Fit::BestEffort]
         {
             let mut a = arena();
-            let mut pool = FreePool::new();
+            let mut pool = FreePool::new(refuse);
             pool.push(&mut a, run(1, 3, 0x1000)).unwrap();
             pool.push(&mut a, run(2, 8, 0x10000)).unwrap();
             // Exact: the 3-page run leaves whole, no split.
@@ -1396,7 +1389,7 @@ mod tests
     fn select_contiguous_fails_unchanged_when_the_split_is_refused()
     {
         let mut a = arena();
-        let mut pool = FreePool::new();
+        let mut pool = FreePool::new(refuse);
         pool.push(&mut a, run(1, 4, 0x1000)).unwrap();
         assert_eq!(
             pool.select(&mut a, 2, Fit::Contiguous, |_, _| None)
@@ -1411,7 +1404,7 @@ mod tests
     {
         // The free pages cover the request, but every split is refused.
         let mut a = arena();
-        let mut pool = FreePool::new();
+        let mut pool = FreePool::new(refuse);
         pool.push(&mut a, run(1, 4, 0x1000)).unwrap();
         assert_eq!(
             pool.select(&mut a, 2, Fit::BestEffort, |_, _| None)
@@ -1425,7 +1418,7 @@ mod tests
     fn select_up_to_takes_the_covering_run_split_to_the_request()
     {
         let mut a = arena();
-        let mut pool = FreePool::new();
+        let mut pool = FreePool::new(refuse);
         pool.push(&mut a, run(1, 3, 0x1000)).unwrap();
         pool.push(&mut a, run(2, 20, 0x10000)).unwrap();
         pool.push(&mut a, run(3, 40, 0x100_000)).unwrap();
@@ -1441,7 +1434,7 @@ mod tests
         // No run covers 16 pages: the largest (7) leaves whole, unsplit, and
         // the free pages and run count fall by exactly that run.
         let mut a = arena();
-        let mut pool = FreePool::new();
+        let mut pool = FreePool::new(refuse);
         pool.push(&mut a, run(1, 3, 0x1000)).unwrap();
         pool.push(&mut a, run(2, 7, 0x10000)).unwrap();
         pool.push(&mut a, run(3, 5, 0x100_000)).unwrap();
@@ -1461,7 +1454,7 @@ mod tests
     fn select_up_to_falls_to_one_page_and_fails_only_on_an_empty_pool()
     {
         let mut a = arena();
-        let mut pool = FreePool::new();
+        let mut pool = FreePool::new(refuse);
         for i in 0..3u64
         {
             pool.push(&mut a, run(i, 1, i * 0x10000)).unwrap();
@@ -1485,7 +1478,7 @@ mod tests
         // A run covers the request but cannot be split: the selection does not
         // fall back to taking it whole, which would exceed the request.
         let mut a = arena();
-        let mut pool = FreePool::new();
+        let mut pool = FreePool::new(refuse);
         pool.push(&mut a, run(1, 3, 0x1000)).unwrap();
         pool.push(&mut a, run(2, 20, 0x10000)).unwrap();
         assert_eq!(
@@ -1495,20 +1488,26 @@ mod tests
         assert_eq!((pool.free_pages(), pool.run_count()), (23, 2));
     }
 
+    /// A merge the kernel accepts only of cap 1 and its split remainder 7.
+    fn merge_1_7(parent: u64, tail: u64) -> bool
+    {
+        (parent, tail) == (1, 7)
+    }
+
     #[test]
-    fn absorb_front_rejoins_a_split_page_without_a_slot()
+    fn a_taken_run_given_back_merges_into_its_remainder_without_a_slot()
     {
         let mut a = arena();
-        let mut pool = FreePool::new();
+        let mut pool = FreePool::new(merge_1_7);
         pool.push(&mut a, run(1, 4, 0x1000)).unwrap();
         let c = pool.largest(&a).unwrap();
         let (cap, phys) = pool.take_exactly(&mut a, c, 1, |_, _| Some(7)).unwrap();
-        let back = run(cap, 1, phys);
-        // A run that does not end where a free run starts is refused.
-        assert!(!pool.absorb_front(&mut a, run(5, 1, 0x9000), |_, _| true));
-        // The kernel refusing the merge changes nothing.
-        assert!(!pool.absorb_front(&mut a, back, |_, _| false));
-        assert!(pool.absorb_front(&mut a, back, |p, t| (p, t) == (1, 7)));
+        // Every slot taken: a run that merges with no neighbour finds none.
+        while a.alloc(Node::Run(run(0, 1, 0)), NODE_NULL).is_some()
+        {}
+        let apart = run(5, 1, 0x9000);
+        assert_eq!(pool.push_reserved(&mut a, apart).unwrap_err(), apart);
+        pool.push_reserved(&mut a, run(cap, 1, phys)).unwrap();
         assert_eq!(runs(&pool, &a), [run(1, 4, 0x1000)]);
         assert_eq!((pool.free_pages(), pool.run_count()), (4, 1));
     }
@@ -1520,7 +1519,7 @@ mod tests
         a.set_reserve(1);
         // SAFETY: VecStore grows on write.
         unsafe { a.add_page() };
-        let mut pool = FreePool::new();
+        let mut pool = FreePool::new(refuse);
         let mut i = 0u32;
         while pool
             .push(&mut a, run(u64::from(i), 1, u64::from(i) * 0x10000))
@@ -1533,6 +1532,537 @@ mod tests
         pool.push_reserved(&mut a, last).unwrap();
         assert_eq!(pool.push_reserved(&mut a, last).unwrap_err(), last);
         assert_eq!(pool.run_count(), u64::from(i) + 1);
+    }
+
+    /// The slot of the run at `phys_base`, found down the address tree.
+    fn find<S: SlotStore>(pool: &FreePool, a: &Arena<S>, phys_base: u64) -> NodeIdx
+    {
+        aa::find::<ByAddress, S>(a, pool.root, phys_base).unwrap_or(NODE_NULL)
+    }
+
+    /// The level of the node at `idx` in tree `N`, 0 for none.
+    fn level_in<N: AaNode, S: SlotStore>(a: &Arena<S>, idx: NodeIdx) -> u64
+    {
+        aa::read::<N, S>(a, idx).map_or(0, |(n, ..)| n.level())
+    }
+
+    /// The subtree at `idx` of tree `N`'s nodes in order, appended to `out`
+    /// with their keys, after checking each against the AA tree's level rules;
+    /// returns its height.
+    fn walk<N: AaNode, S: SlotStore>(
+        a: &Arena<S>,
+        idx: NodeIdx,
+        out: &mut Vec<(NodeIdx, u64, PooledRun)>,
+    ) -> u32
+    {
+        let Some((n, left, right)) = aa::read::<N, S>(a, idx)
+        else
+        {
+            return 0;
+        };
+        let level = n.level();
+        assert_eq!(
+            level_in::<N, S>(a, left) + 1,
+            level,
+            "left child not one level below"
+        );
+        let right_level = level_in::<N, S>(a, right);
+        assert!(
+            right_level == level || right_level + 1 == level,
+            "right child neither at nor one below its parent's level"
+        );
+        let right_right = aa::read::<N, S>(a, right).map_or(NODE_NULL, |(_, _, r)| r);
+        assert!(
+            level_in::<N, S>(a, right_right) < level,
+            "two right links on one level"
+        );
+        let left_height = walk::<N, S>(a, left, out);
+        out.push((idx, n.key(), pooled_of(a, idx).unwrap()));
+        let right_height = walk::<N, S>(a, right, out);
+        1 + left_height.max(right_height)
+    }
+
+    /// The nodes of tree `N` rooted at `root` in order, after checking its
+    /// level rules, its height (at most `2 * log2(n + 1)`), and that its keys,
+    /// then slots, strictly ascend.
+    fn tree<N: AaNode, S: SlotStore>(a: &Arena<S>, root: NodeIdx) -> Vec<(NodeIdx, PooledRun)>
+    {
+        let mut keyed = Vec::new();
+        let height = walk::<N, S>(a, root, &mut keyed);
+        let n = u32::try_from(keyed.len()).unwrap();
+        assert!(
+            height <= 2 * ((n + 1).bit_width() - 1).max(1),
+            "height {height} for {n} runs"
+        );
+        for pair in keyed.windows(2)
+        {
+            assert!(
+                (pair[0].1, pair[0].0) < (pair[1].1, pair[1].0),
+                "{pair:x?} out of order"
+            );
+        }
+        keyed.into_iter().map(|(idx, _, p)| (idx, p)).collect()
+    }
+
+    /// Check every invariant of the pool: each tree keeps the AA rules, its
+    /// order and its height bound; the address tree's runs are disjoint, and
+    /// no two adjacent runs are a pair `merges` accepts; the two trees hold
+    /// the same runs; the totals match the runs.
+    fn check<S: SlotStore>(pool: &FreePool, a: &Arena<S>, merges: fn(u64, u64) -> bool)
+    {
+        let nodes = tree::<ByAddress, S>(a, pool.root);
+        for pair in nodes.windows(2)
+        {
+            let (lo, hi) = (pair[0].1.run(), pair[1].1.run());
+            let end = end_of(&lo).unwrap();
+            assert!(end <= hi.phys_base, "{lo:x?} overlaps or follows {hi:x?}");
+            assert!(
+                end != hi.phys_base || !merges(lo.cap_slot, hi.cap_slot),
+                "{lo:x?} and {hi:x?} left unmerged"
+            );
+        }
+        let sized = tree::<BySize, S>(a, pool.sizes);
+        let mut in_tree: Vec<NodeIdx> = nodes.iter().map(|(idx, _)| *idx).collect();
+        let mut by_size: Vec<NodeIdx> = sized.iter().map(|(idx, _)| *idx).collect();
+        in_tree.sort_unstable();
+        by_size.sort_unstable();
+        assert_eq!(in_tree, by_size, "the two trees hold other runs");
+        let pages: u64 = nodes.iter().map(|(_, p)| p.run().page_count).sum();
+        assert_eq!(
+            (pool.pooled_pages(), pool.run_count()),
+            (pages, nodes.len() as u64)
+        );
+    }
+
+    /// Every order of `0..n`.
+    fn orders(n: usize) -> Vec<Vec<usize>>
+    {
+        if n == 0
+        {
+            return vec![Vec::new()];
+        }
+        let mut all = Vec::new();
+        for rest in orders(n - 1)
+        {
+            for at in 0..n
+            {
+                let mut order = rest.clone();
+                order.insert(at, n - 1);
+                all.push(order);
+            }
+        }
+        all
+    }
+
+    // Defect caught: a rotation or a removal that drops, duplicates or
+    // misorders a node, or leaves the tree unbalanced, for some order of
+    // inserts and removals.
+    #[test]
+    fn every_order_of_inserts_and_removals_keeps_the_tree_ordered_and_balanced()
+    {
+        // Disjoint runs of 1 to 4 pages, some of one size, 256 pages apart, so
+        // none is adjacent to another; each tree sees every order.
+        let at = |i: usize| run(i as u64, 1 + (i as u64 * 3) % 4, 0x10_0000 * (1 + i as u64));
+        for order in orders(7)
+        {
+            let mut a = arena();
+            let mut pool = FreePool::new(refuse);
+            for &i in &order
+            {
+                pool.push(&mut a, at(i)).unwrap();
+                check(&pool, &a, refuse);
+            }
+            assert_eq!(runs(&pool, &a), (0..7).map(at).collect::<Vec<_>>());
+        }
+        for inserts in orders(5)
+        {
+            for removals in orders(5)
+            {
+                let mut a = arena();
+                let mut pool = FreePool::new(refuse);
+                let free = a.free_count();
+                for &i in &inserts
+                {
+                    pool.push(&mut a, at(i)).unwrap();
+                }
+                let mut left: Vec<FreeRun> = (0..5).map(at).collect();
+                for &i in &removals
+                {
+                    let idx = find(&pool, &a, at(i).phys_base);
+                    let pages = u32::try_from(at(i).page_count).unwrap();
+                    assert_eq!(
+                        pool.take_exactly(&mut a, idx, pages, no_split),
+                        Some((at(i).cap_slot, at(i).phys_base))
+                    );
+                    left.retain(|r| *r != at(i));
+                    check(&pool, &a, refuse);
+                    assert_eq!(runs(&pool, &a), left);
+                }
+                assert_eq!(a.free_count(), free);
+            }
+        }
+    }
+
+    // Defect caught: a run that joins between neighbours it is adjacent to
+    // left unmerged with one of them, or a merged run's slot leaked, for some
+    // order of returns.
+    #[test]
+    fn adjacent_runs_merge_into_one_run_and_one_slot_whatever_their_order()
+    {
+        for order in orders(6)
+        {
+            let mut a = arena();
+            let mut pool = FreePool::new(accept);
+            let free = a.free_count();
+            for &i in &order
+            {
+                pool.push(&mut a, run(10 + i as u64, 1, 0x1000 * (1 + i as u64)))
+                    .unwrap();
+                check(&pool, &a, accept);
+            }
+            assert_eq!(runs(&pool, &a), [run(10, 6, 0x1000)]);
+            assert_eq!(a.free_count(), free - 1);
+        }
+    }
+
+    /// A merge the kernel accepts only within a group of ten caps, as it
+    /// refuses runs that are not derivation siblings.
+    const fn same_group(parent: u64, tail: u64) -> bool
+    {
+        parent / 10 == tail / 10
+    }
+
+    // Defect caught: a refused merge that stops the run's other merge, or a
+    // merge made across a refusal.
+    #[test]
+    fn a_refused_boundary_leaves_the_maximal_runs_on_each_side_whatever_the_order()
+    {
+        // Caps 10..13 at pages 1..4 and 20..23 at pages 4..7: all adjacent,
+        // mergeable within each group only.
+        let at = |i: usize| {
+            let i = i as u64;
+            let cap = if i < 3 { 10 + i } else { 17 + i };
+            run(cap, 1, 0x1000 * (1 + i))
+        };
+        for order in orders(6)
+        {
+            let mut a = arena();
+            let mut pool = FreePool::new(same_group);
+            for &i in &order
+            {
+                pool.push(&mut a, at(i)).unwrap();
+                check(&pool, &a, same_group);
+            }
+            assert_eq!(runs(&pool, &a), [run(10, 3, 0x1000), run(20, 3, 0x4000)]);
+        }
+    }
+
+    /// Pages of the differential model's universe, in regions of
+    /// [`REGION`] pages.
+    const UNIVERSE: usize = 192;
+
+    /// Pages of one region of the model's universe: runs of two regions never
+    /// merge, as boot extents of different parents do not.
+    const REGION: u64 = 64;
+
+    /// The model's physical base of page 0.
+    const MODEL_BASE: u64 = 0x1_0000_0000;
+
+    /// `page` as an index of the model's pages.
+    fn ix(page: u64) -> usize
+    {
+        usize::try_from(page).unwrap()
+    }
+
+    /// The model's merge: a cap is its run's first page, so two runs merge
+    /// when they start in one region.
+    const fn same_region(parent: u64, tail: u64) -> bool
+    {
+        parent / REGION == tail / REGION
+    }
+
+    /// The runs a pool holding exactly the free pages of `free` holds when
+    /// every merge within a region is accepted: the maximal free stretches,
+    /// cut at each region's start, each named by its first page.
+    fn maximal_runs(free: &[bool]) -> Vec<FreeRun>
+    {
+        let mut out: Vec<FreeRun> = Vec::new();
+        for (page, _) in free.iter().enumerate().filter(|(_, f)| **f)
+        {
+            let page = page as u64;
+            let joins = !page.is_multiple_of(REGION) && free[ix(page) - 1];
+            match out.last_mut()
+            {
+                Some(last) if joins => last.page_count += 1,
+                _ => out.push(run(page, 1, MODEL_BASE + page * PAGE_SIZE)),
+            }
+        }
+        out
+    }
+
+    // Defect caught: any divergence of the pool from the maximal runs of its
+    // free pages (a merge missed or made across a refusal, a run lost or
+    // duplicated, a remainder misplaced in the tree), a slot leaked by a
+    // merge, or a selection that fails while the pool could serve it.
+    #[test]
+    fn selections_and_returns_keep_the_pool_the_maximal_runs_of_its_free_pages()
+    {
+        for seed in [1u64, 7, 0x9E37_79B9, 0xDEAD_BEEF]
+        {
+            let mut rng = seed;
+            let mut next = move || {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng
+            };
+            let mut a = arena();
+            for _ in 0..4
+            {
+                // SAFETY: VecStore grows on write.
+                unsafe { a.add_page() };
+            }
+            let slots = a.free_count();
+            let mut pool = FreePool::new(same_region);
+            for region in 0..UNIVERSE as u64 / REGION
+            {
+                let page = region * REGION;
+                pool.push(&mut a, run(page, REGION, MODEL_BASE + page * PAGE_SIZE))
+                    .unwrap();
+            }
+            let mut free = [true; UNIVERSE];
+            let mut held: Vec<GrantEntry> = Vec::new();
+            for _ in 0..3000
+            {
+                if next() % 2 == 0
+                {
+                    let want = 1 + u32::try_from(next() % 24).unwrap();
+                    let fit = [Fit::Contiguous, Fit::BestEffort, Fit::UpTo][(next() % 3) as usize];
+                    let expected = maximal_runs(&free);
+                    let longest = expected.iter().map(|r| r.page_count).max().unwrap_or(0);
+                    let total = free.iter().filter(|f| **f).count() as u64;
+                    let best = expected
+                        .iter()
+                        .map(|r| r.page_count)
+                        .filter(|&pages| pages >= u64::from(want))
+                        .min();
+                    let found = pool
+                        .covering(&a, u64::from(want))
+                        .and_then(|c| pooled_of(&a, c))
+                        .map(|p| p.run().page_count);
+                    assert_eq!(found, best, "covering {want} is not the best fit");
+                    assert_eq!(pool.largest_pages(&a), longest);
+                    let grant =
+                        pool.select(&mut a, want, fit, |cap, off| Some(cap + off / PAGE_SIZE));
+                    if let Ok(grant) = grant
+                    {
+                        for &(cap, pages, phys) in grant.entries()
+                        {
+                            let page = (phys - MODEL_BASE) / PAGE_SIZE;
+                            assert_eq!(cap, page, "a run's cap is its first page");
+                            for p in page..page + u64::from(pages)
+                            {
+                                assert!(free[ix(p)], "page {p} granted twice");
+                                free[ix(p)] = false;
+                            }
+                            held.push((cap, pages, phys));
+                        }
+                    }
+                    else
+                    {
+                        let servable = match fit
+                        {
+                            Fit::Contiguous => longest >= u64::from(want),
+                            Fit::BestEffort => total >= u64::from(want),
+                            Fit::UpTo => total > 0,
+                        };
+                        assert!(!servable, "{fit:?} of {want} refused");
+                    }
+                }
+                else if !held.is_empty()
+                {
+                    let (cap, pages, phys) = held.swap_remove(ix(next()) % held.len());
+                    let back = run(cap, u64::from(pages), phys);
+                    match next() % 3
+                    {
+                        0 => pool.push(&mut a, back).unwrap(),
+                        1 => pool.push_reserved(&mut a, back).unwrap(),
+                        _ =>
+                        {
+                            let idx = a.alloc(Node::Run(back), NODE_NULL).unwrap();
+                            pool.push_node(&mut a, idx);
+                        }
+                    }
+                    let page = (phys - MODEL_BASE) / PAGE_SIZE;
+                    for p in page..page + u64::from(pages)
+                    {
+                        free[ix(p)] = true;
+                    }
+                }
+                check(&pool, &a, same_region);
+                assert_eq!(runs(&pool, &a), maximal_runs(&free));
+                assert_eq!(a.free_count(), slots - pool.run_count(), "a slot leaked");
+            }
+        }
+    }
+
+    /// The slots one insert and one removal touch in a pool of `n` runs
+    /// returned in ascending order, none adjacent to another.
+    fn insert_remove_cost(n: u64) -> (u64, u64)
+    {
+        let mut a = Arena::new(CountingStore::default());
+        for _ in 0..=(n + 1) / SLOTS_PER_PAGE
+        {
+            // SAFETY: VecStore grows on write.
+            unsafe { a.add_page() };
+        }
+        let mut pool = FreePool::new(refuse);
+        for i in 0..n
+        {
+            pool.push(&mut a, run(i, 1, i * 0x10000)).unwrap();
+        }
+        let mid = n / 2 * 0x10000 + 0x8000;
+        a.store().touched.set(0);
+        pool.push(&mut a, run(n, 1, mid)).unwrap();
+        let insert = a.store().touched.get();
+        let idx = find(&pool, &a, mid);
+        a.store().touched.set(0);
+        pool.take_exactly(&mut a, idx, 1, no_split).unwrap();
+        (insert, a.store().touched.get())
+    }
+
+    // Defect caught: an insert or a removal that walks the pool.
+    #[test]
+    fn an_insert_and_a_removal_touch_slots_logarithmic_in_the_runs()
+    {
+        for k in 4..=14u64
+        {
+            let (insert, remove) = insert_remove_cost(1 << k);
+            // A bounded number of slots for each level of a tree at most
+            // `2 * (k + 1)` deep; a walk would touch `2^k`.
+            let bound = 32 * 2 * (k + 1);
+            assert!(
+                insert <= bound && remove <= bound,
+                "{insert} and {remove} slots at 2^{k} runs"
+            );
+        }
+    }
+
+    /// The slots a covering lookup, a largest-run lookup and a one-page
+    /// selection touch in a pool of `n` runs of 2 pages each, none adjacent
+    /// to another: every run of one size, which a walk of one size's runs
+    /// would visit whole.
+    fn selection_cost(n: u64) -> (u64, u64, u64)
+    {
+        let mut a = Arena::new(CountingStore::default());
+        for _ in 0..=(n + 1) / SLOTS_PER_PAGE
+        {
+            // SAFETY: VecStore grows on write.
+            unsafe { a.add_page() };
+        }
+        let mut pool = FreePool::new(refuse);
+        for i in 0..n
+        {
+            pool.push(&mut a, run(i, 2, i * 0x10000)).unwrap();
+        }
+        a.store().touched.set(0);
+        assert!(pool.covering(&a, 2).is_some());
+        let covering = a.store().touched.get();
+        a.store().touched.set(0);
+        assert_eq!(pool.largest_pages(&a), 2);
+        let largest = a.store().touched.get();
+        a.store().touched.set(0);
+        // A one-page remainder falls below every other run and moves in the
+        // size tree.
+        let g = pool
+            .select(&mut a, 1, Fit::Contiguous, |cap, _| Some(cap + n))
+            .unwrap();
+        assert_eq!(g.count, 1);
+        let select = a.store().touched.get();
+        check(&pool, &a, refuse);
+        (covering, largest, select)
+    }
+
+    // Defect caught: a selection that walks the runs of one size (the class
+    // walks of `covering` and `largest` this pool's size tree replaced).
+    #[test]
+    fn a_selection_touches_slots_logarithmic_in_the_runs_of_one_size()
+    {
+        for k in 4..=14u64
+        {
+            let (covering, largest, select) = selection_cost(1 << k);
+            let bound = 32 * 2 * (k + 1);
+            assert!(
+                covering <= bound && largest <= bound && select <= bound,
+                "{covering}, {largest} and {select} slots at 2^{k} runs"
+            );
+        }
+    }
+
+    // Defect caught: a write through one tree's view that clobbers the other
+    // tree's links or level in the slot (the address tree's right child is
+    // the slot's `next` link, the size tree's children the run's own words).
+    #[test]
+    fn a_write_through_one_tree_keeps_the_other_tree_s_links_and_level()
+    {
+        let mut a = arena();
+        let mut pool = FreePool::new(refuse);
+        for i in 0..7u64
+        {
+            pool.push(&mut a, run(i, 1 + i % 3, 0x10_0000 * (1 + i)))
+                .unwrap();
+        }
+        check(&pool, &a, refuse);
+        let idx = pool.root;
+        let (by_address, al, ar) = aa::read::<ByAddress, _>(&a, idx).unwrap();
+        let (by_size, sl, sr) = aa::read::<BySize, _>(&a, idx).unwrap();
+        let (a_level, s_level) = (by_address.level(), by_size.level());
+        let run_before = by_address.0.run();
+        // Through the address view: new children and level.
+        let mut addr = by_address;
+        addr.set_level(a_level + 1);
+        aa::write::<ByAddress, _>(&mut a, idx, addr, 7, 9);
+        let (addr, addr_left, addr_right) = aa::read::<ByAddress, _>(&a, idx).unwrap();
+        assert_eq!((addr_left, addr_right, addr.level()), (7, 9, a_level + 1));
+        let (size, size_left, size_right) = aa::read::<BySize, _>(&a, idx).unwrap();
+        assert_eq!((size_left, size_right, size.level()), (sl, sr, s_level));
+        assert_eq!(size.0.run(), run_before);
+        // Through the size view: the slot's link, the address tree's, stays.
+        let mut size = size;
+        size.set_level(s_level + 1);
+        aa::write::<BySize, _>(&mut a, idx, size, 11, 13);
+        let (size, size_left, size_right) = aa::read::<BySize, _>(&a, idx).unwrap();
+        assert_eq!((size_left, size_right, size.level()), (11, 13, s_level + 1));
+        let (addr, addr_left, addr_right) = aa::read::<ByAddress, _>(&a, idx).unwrap();
+        assert_eq!((addr_left, addr_right, addr.level()), (7, 9, a_level + 1));
+        assert_eq!(addr.0.run(), run_before);
+        // Both views, put back, leave the pool whole.
+        let mut size = size;
+        size.set_level(s_level);
+        aa::write::<BySize, _>(&mut a, idx, size, sl, sr);
+        let (mut addr, ..) = aa::read::<ByAddress, _>(&a, idx).unwrap();
+        addr.set_level(a_level);
+        aa::write::<ByAddress, _>(&mut a, idx, addr, al, ar);
+        check(&pool, &a, refuse);
+    }
+
+    // Defect caught: a level that spills into the page count or the other
+    // tree's level at the highest level a tree of the arena reaches.
+    #[test]
+    fn the_levels_and_the_page_count_share_the_word_without_overlap()
+    {
+        let mut by_address = ByAddress(PooledRun::leaf(run(1, PAGES_MASK, 0)));
+        let top = u64::from(u64::BITS - crate::arena::SLOT_SIZE.trailing_zeros());
+        by_address.set_level(top);
+        let mut by_size = BySize(by_address.0);
+        by_size.set_level(top - 1);
+        let mut p = by_size.0;
+        assert_eq!(p.run().page_count, PAGES_MASK);
+        let levels = |p: PooledRun| (ByAddress(p).level(), BySize(p).level());
+        assert_eq!(levels(p), (top, top - 1));
+        p.set_run(run(2, 5, 0x1000));
+        assert_eq!(levels(p), (top, top - 1));
+        assert_eq!(p.run(), run(2, 5, 0x1000));
     }
 
     #[test]

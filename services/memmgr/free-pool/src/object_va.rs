@@ -40,7 +40,7 @@ impl ObjectVa
     pub const fn new() -> Self
     {
         Self {
-            spans: FreePool::new(),
+            spans: FreePool::new(merge_spans),
         }
     }
 
@@ -52,7 +52,7 @@ impl ObjectVa
     }
 
     /// Take a span of `pages` pages, returning its first address: a free
-    /// span that holds it, chosen by the pool's size-class fit
+    /// span that holds it, chosen by the pool's best fit
     /// ([`FreePool::covering`]), split to size. `None` when no free
     /// span holds `pages`, `pages` is 0 or does not fit a `u32`, or the
     /// arena has no slot for the split's remainder (none is needed: the
@@ -68,9 +68,10 @@ impl ObjectVa
     }
 
     /// Give back the span of `pages` pages at `va`, folded into the free
-    /// spans beside it. It takes a reserved slot when no other is free, as the
-    /// returns the arena's reserve exists for do; `false` when the arena has
-    /// no slot at all, which loses the span to the zone.
+    /// spans beside it, which needs no slot. Else it takes a reserved slot when
+    /// no other is free, as the returns the arena's reserve exists for do;
+    /// `false` when the arena has no slot at all, which loses the span to the
+    /// zone.
     pub fn give<S: SlotStore>(&mut self, arena: &mut Arena<S>, va: u64, pages: u64) -> bool
     {
         if pages == 0
@@ -82,18 +83,15 @@ impl ObjectVa
             page_count: pages,
             phys_base: va,
         };
-        if self.spans.absorb_front(arena, span, |_, _| true)
-        {
-            self.spans.coalesce_with(arena, |_, _| true);
-            return true;
-        }
-        if self.spans.push_reserved(arena, span).is_err()
-        {
-            return false;
-        }
-        self.spans.coalesce_with(arena, |_, _| true);
-        true
+        self.spans.push_reserved(arena, span).is_ok()
     }
+}
+
+/// The spans' merge: two adjacent spans are one span, with no capability to
+/// fold.
+const fn merge_spans(_parent: u64, _tail: u64) -> bool
+{
+    true
 }
 
 #[cfg(test)]

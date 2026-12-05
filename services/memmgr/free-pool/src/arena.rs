@@ -17,13 +17,14 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use syscall_abi::PAGE_SIZE;
+use syscall_abi::{MAP_EXECUTABLE, MAP_READ, MAP_WRITABLE, PAGE_SIZE};
 
+use crate::aa::AaNode;
 use crate::budget::{BudgetCells, BudgetNode, Count, Reclaim};
 use crate::chunk::{ChunkEntry, DIR_FANOUT};
 use crate::pool::PooledRun;
 use crate::pressure::PressureBits;
-use crate::{DemandRegion, FreeRun};
+use crate::{DemandRegion, Evict, FreeRun};
 
 /// Arena slot index. `u64` so the index never bounds the arena before the
 /// address space does.
@@ -78,9 +79,9 @@ impl Default for FrameDesc
 /// a record's ids start at 1.
 pub const NO_REGION_ID: u64 = 0;
 
-/// One tracked process: its badge, the heads of its frame and region lists,
-/// the slot of the caps memmgr holds for it, and the budget node its frames
-/// are charged to. The frame list holds every frame memmgr accounts to the
+/// One tracked process: its badge, the head of its frame list, the root of its
+/// region tree, the slot of the caps memmgr holds for it, and the budget node
+/// its frames are charged to. The frame list holds every frame memmgr accounts to the
 /// process outside its demand regions (grants, page-table donations, a
 /// bootstrap arena); a run backing a demand region lives in that region's
 /// chunk table. The record's own slot `next` link chains it in its
@@ -90,24 +91,28 @@ pub struct ProcessRecord
 {
     pub badge: u64,
     pub frame_head: NodeIdx,
-    pub region_head: NodeIdx,
+    /// The root of the record's region tree ([`RegionNode`]), [`NODE_NULL`]
+    /// for none.
+    pub region_root: NodeIdx,
     /// The [`Node::Caps`] slot made with the record and freed with it.
     pub caps: NodeIdx,
     /// The region id the record's next grant takes, a per-process sequence
     /// from 1, so an id names one grant of this process for the record's
     /// life and reveals nothing the process does not already know; and the
-    /// record's no-lend mark ([`RegionIds`]).
+    /// record's no-lend and dying marks ([`RegionIds`]).
     pub region_ids: RegionIds,
     /// The [`BudgetNode`] every frame of the process is charged to, which
     /// counts the record as one of its references.
     pub budget: NodeIdx,
 }
 
-/// A record's region-id sequence and its no-lend mark, in one word so the
-/// record stays within the slot size: the low 63 bits hold the id the
-/// record's next grant takes, and the top bit the mark, set when the process
-/// declared itself undebuggable, after which no eviction lends a chunk of it
-/// ([`crate::Ledger::mark_no_lend`]).
+/// A record's region-id sequence, its no-lend mark and its dying mark, in
+/// one word so the record stays within the slot size: the low 62 bits hold
+/// the id the record's next grant takes; bit 63 the no-lend mark, set when
+/// the process declared itself undebuggable, after which no eviction lends a
+/// chunk of it ([`crate::Ledger::mark_no_lend`]); and bit 62 the dying mark,
+/// set when its teardown begins, after which no lookup but the teardown's
+/// finds the record ([`crate::Ledger::begin_teardown`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RegionIds(u64);
 
@@ -116,27 +121,33 @@ impl RegionIds
     /// The no-lend mark's bit.
     const NO_LEND: u64 = 1 << 63;
 
+    /// The dying mark's bit.
+    const DYING: u64 = 1 << 62;
+
     /// A new record's: its first grant takes id 1, and it is not marked.
     pub const FIRST: Self = Self(1);
 
     /// A spent sequence, not marked: its next grant is refused.
-    pub const SPENT: Self = Self(Self::NO_LEND - 1);
+    pub const SPENT: Self = Self(Self::DYING - 1);
 
     /// The id the record's next grant takes.
     #[must_use]
     pub const fn next(self) -> u64
     {
-        self.0 & !Self::NO_LEND
+        self.0 & !(Self::NO_LEND | Self::DYING)
     }
 
-    /// The sequence past one grant, its mark kept; `None` when it is spent,
-    /// the next id reaching the mark's bit.
+    /// The sequence past one grant, its marks kept; `None` when it is spent,
+    /// the next id reaching the dying mark's bit.
     #[must_use]
     pub const fn advanced(self) -> Option<Self>
     {
         match self.next().checked_add(1)
         {
-            Some(id) if id < Self::NO_LEND => Some(Self((self.0 & Self::NO_LEND) | id)),
+            Some(id) if id < Self::DYING =>
+            {
+                Some(Self((self.0 & (Self::NO_LEND | Self::DYING)) | id))
+            }
             _ => None,
         }
     }
@@ -154,6 +165,20 @@ impl RegionIds
     {
         Self(self.0 | Self::NO_LEND)
     }
+
+    /// Whether the record's teardown has begun.
+    #[must_use]
+    pub const fn dying(self) -> bool
+    {
+        self.0 & Self::DYING != 0
+    }
+
+    /// The same sequence, marked dying.
+    #[must_use]
+    pub const fn doomed(self) -> Self
+    {
+        Self(self.0 | Self::DYING)
+    }
 }
 
 /// The caps memmgr holds for one process, in a slot of their own beside its
@@ -169,17 +194,19 @@ pub struct ProcessCaps
     /// The bits a change of pressure level, and an opening of the draw room,
     /// send on [`ProcessCaps::pressure`].
     pub pressure_bits: PressureBits,
-    /// The first handle-state slot the process owns, a [`Node::Handle`] or a
-    /// [`Node::Object`], chained through [`NodeHandle::owned_next`] and
-    /// [`MemObject::owned_next`]; [`NODE_NULL`] for none. Each goes with the
-    /// record ([`crate::Ledger::remove_process`]).
+    /// The first [`Node::Owned`] link of the list of the handle states the
+    /// process owns, each naming a [`Node::Handle`] or a [`Node::Object`],
+    /// linked both ways ([`OwnedLink`]); [`NODE_NULL`] for none. Each goes
+    /// with the record ([`crate::Ledger::teardown`]).
     pub handles: NodeIdx,
     /// The first [`Node::Limit`] slot of the limit registrations the process
     /// made, and of its donation-end registration (a [`LimitReg`] on no
-    /// handle state: [`crate::Ledger::set_donation_end`]), chained through
-    /// [`LimitReg::by_next`]; [`NODE_NULL`] for none.
+    /// handle state: [`crate::Ledger::set_donation_end`]), which is the
+    /// list's head when the process has one, chained through
+    /// [`LimitReg::by_next`] and [`LimitReg::by_prev`]; [`NODE_NULL`] for
+    /// none.
     /// Each registration goes with the record
-    /// ([`crate::Ledger::remove_process`]).
+    /// ([`crate::Ledger::teardown`]).
     pub limits: NodeIdx,
     /// Pages of the process's evicted demand chunks (compressed, writing or
     /// on disk), which its budget node stays charged for
@@ -199,7 +226,9 @@ pub struct NodeHandle
     /// The badge every handle to the node carries, the key the index finds
     /// the state by.
     pub key: u64,
-    /// The [`BudgetNode`] slot the handles name.
+    /// The [`BudgetNode`] slot the handles name; [`NODE_NULL`] once the
+    /// state is dropped and waits for its holders' donation-end sends
+    /// ([`crate::Ledger::drop_handle`]).
     pub node: NodeIdx,
     /// The badge of the process whose record owns the state: the process of
     /// the node itself, or for a sub-node the owner of the node it was made
@@ -208,32 +237,249 @@ pub struct NodeHandle
     /// The [`Node::Limit`] slot of the limit-event registration, or
     /// [`NODE_NULL`] for none.
     pub limit: NodeIdx,
-    /// The next handle slot of the owner's list ([`ProcessCaps::handles`]).
-    pub owned_next: NodeIdx,
-    /// The first [`Node::Holder`] slot of the processes holding grants
-    /// charged to the node, chained through the slots' `next` links;
-    /// [`NODE_NULL`] for none. The links go with the state
-    /// ([`crate::Ledger::drop_handle`]).
+    /// While the state stands, its [`Node::Owned`] link on the owner's list
+    /// ([`ProcessCaps::handles`]); once it is dropped with holders, the next
+    /// dropped state waiting for its holders' sends
+    /// ([`crate::Ledger::retire_released`]).
+    pub owned: NodeIdx,
+    /// The root [`Node::Holder`] slot of the tree of the processes holding
+    /// grants charged to the node, by badge ([`HolderLink`]); [`NODE_NULL`]
+    /// for none. The links go with the state, each once its holder is sent
+    /// its donation-end Notification ([`crate::Ledger::retire_released`]).
     pub holders: NodeIdx,
 }
 
+/// One node handle state or memory object on its owner's list of handle
+/// states ([`ProcessCaps::handles`]): a slot of its own, made with the state
+/// and freed when the state leaves the list, naming the state and the link
+/// before it, the link after it being the slot's `next` link, so a state
+/// leaves the list without a walk of it ([`NodeHandle::owned`],
+/// [`MemObject::owned`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnedLink
+{
+    /// The [`Node::Handle`] or [`Node::Object`] slot the link names.
+    pub state: NodeIdx,
+    /// The link before this one, [`NODE_NULL`] at the head of the list.
+    pub prev: NodeIdx,
+}
+
 /// One process holding grants charged to a node through its handle state
-/// ([`crate::Ledger::push_grant`]): a slot of its own on the state's
-/// [`NodeHandle::holders`] list, made with the process's first such grant and
-/// freed with its last, or with the state.
+/// ([`crate::Ledger::push_grant`]): a slot of its own, a node of the state's
+/// holder tree ([`NodeHandle::holders`]), an AA tree keyed by the holder's
+/// badge ([`crate::aa`]) whose left child and level are here and whose right
+/// child is the slot's `next` link, so a grant and a release find their
+/// holder's link in O(log h) of the state's h holders. Made with the
+/// process's first such grant and freed with its last, or after the state is
+/// dropped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HolderLink
 {
-    /// The memmgr badge of the holding process.
+    /// The memmgr badge of the holding process, the tree's key.
     pub badge: u64,
     /// The frames charged to the node the process holds.
     pub frames: u64,
+    /// The left child, [`NODE_NULL`] for none.
+    left: NodeIdx,
+    /// The node's level in the tree.
+    level: u64,
+}
+
+impl HolderLink
+{
+    /// A link for the process `badge` holding `frames` frames, in no tree
+    /// yet.
+    #[must_use]
+    pub const fn new(badge: u64, frames: u64) -> Self
+    {
+        Self {
+            badge,
+            frames,
+            left: NODE_NULL,
+            level: 0,
+        }
+    }
+
+    /// The same link, in the same place in its tree, holding `frames`.
+    #[must_use]
+    pub const fn with_frames(self, frames: u64) -> Self
+    {
+        Self { frames, ..self }
+    }
+}
+
+impl AaNode for HolderLink
+{
+    fn of(node: &Node) -> Option<Self>
+    {
+        if let Node::Holder(h) = node
+        {
+            Some(*h)
+        }
+        else
+        {
+            None
+        }
+    }
+
+    fn into_node(self) -> Node
+    {
+        Node::Holder(self)
+    }
+
+    fn key(&self) -> u64
+    {
+        self.badge
+    }
+
+    fn level(&self) -> u64
+    {
+        self.level
+    }
+
+    fn set_level(&mut self, level: u64)
+    {
+        self.level = level;
+    }
+
+    fn children(&self, next: NodeIdx) -> (NodeIdx, NodeIdx)
+    {
+        (self.left, next)
+    }
+
+    fn set_children(&mut self, left: NodeIdx, right: NodeIdx, _next: NodeIdx) -> NodeIdx
+    {
+        self.left = left;
+        right
+    }
+}
+
+/// One process's node of the record tree, the ledger's index of its records
+/// in badge order (`services/memmgr/docs/memory-pool.md` § Per-Process
+/// Tracking): a slot of its own, made with the record and freed when its
+/// teardown begins, holding the record's badge, the record's slot, and its left child and level
+/// in the tree ([`crate::aa`]), its right child being the slot's `next` link.
+/// The clock and the pressure pass walk the tree from a badge, so a record
+/// that goes between two of their steps leaves no cursor dangling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BadgeLink
+{
+    /// The badge of the process, the tree's key.
+    badge: u64,
+    /// The [`Node::Process`] slot of its record.
+    record: NodeIdx,
+    /// The left child, [`NODE_NULL`] for none.
+    left: NodeIdx,
+    /// The node's level in the tree.
+    level: u64,
+}
+
+impl BadgeLink
+{
+    /// A link to the record in slot `record` of the process `badge`, in no
+    /// tree yet.
+    #[must_use]
+    pub const fn new(badge: u64, record: NodeIdx) -> Self
+    {
+        Self {
+            badge,
+            record,
+            left: NODE_NULL,
+            level: 0,
+        }
+    }
+
+    /// The badge of the process.
+    #[must_use]
+    pub const fn badge(&self) -> u64
+    {
+        self.badge
+    }
+
+    /// The slot of the process's record.
+    #[must_use]
+    pub const fn record(&self) -> NodeIdx
+    {
+        self.record
+    }
+}
+
+impl AaNode for BadgeLink
+{
+    fn of(node: &Node) -> Option<Self>
+    {
+        if let Node::Badge(b) = node
+        {
+            Some(*b)
+        }
+        else
+        {
+            None
+        }
+    }
+
+    fn into_node(self) -> Node
+    {
+        Node::Badge(self)
+    }
+
+    fn key(&self) -> u64
+    {
+        self.badge
+    }
+
+    fn level(&self) -> u64
+    {
+        self.level
+    }
+
+    fn set_level(&mut self, level: u64)
+    {
+        self.level = level;
+    }
+
+    fn children(&self, next: NodeIdx) -> (NodeIdx, NodeIdx)
+    {
+        (self.left, next)
+    }
+
+    fn set_children(&mut self, left: NodeIdx, right: NodeIdx, _next: NodeIdx) -> NodeIdx
+    {
+        self.left = left;
+        right
+    }
+}
+
+/// One grant of a process, filed in the grant index by its owner's badge and
+/// its region id ([`crate::Ledger::push_grant`]): a slot of its own beside
+/// the grant's frame, chained in its [`crate::ProcessIndex`] bucket by its
+/// slot `next` link, so `RELEASE_MEMORY_CAPS` and `SEAL_OBJECT` find the
+/// frame without a walk of the frame list (`services/memmgr/docs/memory-pool.md`
+/// § Per-Process Tracking). Made with the grant and freed with it; a grant
+/// sealed into a memory object keeps its link, marked, until the object
+/// retires ([`crate::Ledger::seal_object`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GrantLink
+{
+    /// The memmgr badge of the process the grant was made to.
+    pub owner: u64,
+    /// The grant's region id ([`FrameDesc::region_id`]), never
+    /// [`NO_REGION_ID`].
+    pub region_id: u64,
+    /// The [`Node::Frame`] slot that holds the grant: on the owner's frame
+    /// list, or, while `sealed`, on the runs of the memory object the owner
+    /// sealed it into ([`MemObject::runs`]).
+    pub frame: NodeIdx,
+    /// Whether the grant is sealed into a memory object: no lookup finds it,
+    /// and an undone seal clears the mark ([`crate::Ledger::unseal_object`]).
+    pub sealed: bool,
 }
 
 /// A limit-event registration on one handle state: the Notification and bits
 /// a limit event is sent with, and the process that made it, with which it
-/// goes. A slot of its own, named by [`NodeHandle::limit`] and chained on its
-/// registrant's [`ProcessCaps::limits`] list.
+/// goes. A slot of its own, named by [`NodeHandle::limit`] and chained both
+/// ways on its registrant's [`ProcessCaps::limits`] list, so it is unlinked
+/// without a walk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LimitReg
 {
@@ -249,11 +495,16 @@ pub struct LimitReg
     pub by: NodeIdx,
     /// The next registration of the same process ([`ProcessCaps::limits`]).
     pub by_next: NodeIdx,
+    /// The registration before this one on the same process's list,
+    /// [`NODE_NULL`] at its head.
+    pub by_prev: NodeIdx,
 }
 
-/// A run taken back from a process and parked on the
-/// [`crate::DeferredList`] until no other process can reach it, still
-/// charged to the budget node it was charged to while the process held it.
+/// A run taken back from a process, or donated, and parked on the
+/// [`crate::DeferredList`] until no other process can reach it. A run taken
+/// back stays charged to the budget node it was charged to while the process
+/// held it; a donated run was never charged, and its `budget` is
+/// [`NODE_NULL`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeferredRun
 {
@@ -261,17 +512,181 @@ pub struct DeferredRun
     pub budget: NodeIdx,
 }
 
-/// One registered demand region on its process's region list: the region, the
-/// root of its chunk table ([`crate::chunk`]), [`NODE_NULL`] while no chunk of
-/// it has an entry, and, for a committed region, the slot of its commitment.
+/// One registered demand region, a node of its process's region tree
+/// ([`crate::aa`], keyed by base address; [`ProcessRecord::region_root`]): the
+/// region ([`RegionNode::region`]), the root of its chunk table
+/// ([`crate::chunk`]), [`NODE_NULL`] while no chunk of it has an entry, for a
+/// committed region the slot of its commitment, and its left child in the
+/// tree, its right child being the slot's `next` link. The region's protection,
+/// its eviction class and the node's level share one word, so the node keeps
+/// the slot size with its tree links.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RegionNode
 {
-    pub region: DemandRegion,
+    va_base: u64,
+    len: u64,
+    /// The region's `prot` in the bits of [`REGION_PROT_MASK`],
+    /// [`REGION_NO_EVICT`] for [`Evict::Never`], and the node's level in the
+    /// region tree from [`REGION_LEVEL_SHIFT`].
+    attrs: u64,
     pub table: NodeIdx,
     /// The [`Node::Commit`] slot made with a committed region and freed with
     /// it; [`NODE_NULL`] for an uncommitted region.
     pub commit: NodeIdx,
+    left: NodeIdx,
+}
+
+/// The bits of a region node's attribute word that hold its protection: every
+/// `MAP_*` bit a region takes lies in them.
+const REGION_PROT_MASK: u64 = 0xFFFF_FFFF;
+
+/// The bit of a region node's attribute word set for [`Evict::Never`].
+const REGION_NO_EVICT: u64 = 1 << 32;
+
+/// The bit of a region node's attribute word set once an `UNREGISTER_REGION`
+/// call has cut its top and left the rest for the calls after it
+/// ([`RegionNode::unregistering`]).
+const REGION_UNREGISTERING: u64 = 1 << 33;
+
+/// The bit of a region node's attribute word at which its level in the region
+/// tree starts: a level is at most 65, for the at most `2^64` nodes a tree can
+/// hold, which the 8 bits above fit.
+const REGION_LEVEL_SHIFT: u32 = 56;
+
+// Every protection bit a region takes, the eviction bit and the unregistering
+// bit lie below the level, each apart from the others.
+const _: () = assert!(
+    (MAP_READ | MAP_WRITABLE | MAP_EXECUTABLE) & !REGION_PROT_MASK == 0
+        && REGION_NO_EVICT & REGION_PROT_MASK == 0
+        && REGION_UNREGISTERING & (REGION_PROT_MASK | REGION_NO_EVICT) == 0
+        && REGION_NO_EVICT < 1 << REGION_LEVEL_SHIFT
+        && REGION_UNREGISTERING < 1 << REGION_LEVEL_SHIFT
+);
+
+impl RegionNode
+{
+    /// A node of `region` with chunk-table root `table` and commitment slot
+    /// `commit`, in no tree.
+    #[must_use]
+    pub const fn new(region: DemandRegion, table: NodeIdx, commit: NodeIdx) -> Self
+    {
+        let mut node = Self {
+            va_base: 0,
+            len: 0,
+            attrs: 0,
+            table,
+            commit,
+            left: NODE_NULL,
+        };
+        node.set_region(region);
+        node
+    }
+
+    /// The region.
+    #[must_use]
+    pub const fn region(&self) -> DemandRegion
+    {
+        DemandRegion {
+            va_base: self.va_base,
+            len: self.len,
+            prot: self.attrs & REGION_PROT_MASK,
+            evict: if self.attrs & REGION_NO_EVICT == 0
+            {
+                Evict::Allowed
+            }
+            else
+            {
+                Evict::Never
+            },
+        }
+    }
+
+    /// Set the region's length, keeping its base, which is its key in the
+    /// region tree.
+    pub const fn set_len(&mut self, len: u64)
+    {
+        self.len = len;
+    }
+
+    /// Whether an `UNREGISTER_REGION` call has cut the region's top and left
+    /// the rest for the calls after it: the region then takes only those calls
+    /// and faults, and no resize or discard
+    /// (services/memmgr/docs/ipc-interface.md § Label 9).
+    #[must_use]
+    pub const fn unregistering(&self) -> bool
+    {
+        self.attrs & REGION_UNREGISTERING != 0
+    }
+
+    /// Mark the region as one an `UNREGISTER_REGION` call has begun to cut
+    /// ([`Self::unregistering`]).
+    pub const fn mark_unregistering(&mut self)
+    {
+        self.attrs |= REGION_UNREGISTERING;
+    }
+
+    /// Set the region, before the node is in a tree.
+    const fn set_region(&mut self, region: DemandRegion)
+    {
+        debug_assert!(region.prot & !REGION_PROT_MASK == 0);
+        let evict = match region.evict
+        {
+            Evict::Allowed => 0,
+            Evict::Never => REGION_NO_EVICT,
+        };
+        self.va_base = region.va_base;
+        self.len = region.len;
+        self.attrs = (region.prot & REGION_PROT_MASK)
+            | evict
+            | (self.attrs & !(REGION_PROT_MASK | REGION_NO_EVICT));
+    }
+}
+
+impl AaNode for RegionNode
+{
+    fn of(node: &Node) -> Option<Self>
+    {
+        if let Node::Region(r) = node
+        {
+            Some(*r)
+        }
+        else
+        {
+            None
+        }
+    }
+
+    fn into_node(self) -> Node
+    {
+        Node::Region(self)
+    }
+
+    fn key(&self) -> u64
+    {
+        self.va_base
+    }
+
+    fn level(&self) -> u64
+    {
+        self.attrs.wrapping_shr(REGION_LEVEL_SHIFT)
+    }
+
+    fn set_level(&mut self, level: u64)
+    {
+        let below = (1u64 << REGION_LEVEL_SHIFT).wrapping_sub(1);
+        self.attrs = (self.attrs & below) | level.wrapping_shl(REGION_LEVEL_SHIFT);
+    }
+
+    fn children(&self, next: NodeIdx) -> (NodeIdx, NodeIdx)
+    {
+        (self.left, next)
+    }
+
+    fn set_children(&mut self, left: NodeIdx, right: NodeIdx, _next: NodeIdx) -> NodeIdx
+    {
+        self.left = left;
+        right
+    }
 }
 
 /// The state of a committed region's commitment ([`crate::commit`]): what
@@ -360,8 +775,8 @@ pub enum Share
 /// owner's list of handle states ([`ProcessCaps::handles`]). Its frames stay
 /// charged to the budget node they were charged to when sealed. It lives
 /// while it is live or attached; once it is neither it waits, chained through
-/// `owned_next`, for memmgr to unmap its own view of the frames, and then
-/// its frames retire.
+/// `owned`, for memmgr to unmap its own view of the frames, and then its
+/// frames retire.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemObject
 {
@@ -370,9 +785,10 @@ pub struct MemObject
     /// The badge of the process that sealed it, whose record owns its handle
     /// state.
     pub owner: u64,
-    /// The next handle-state slot of the owner's list while it is live; once
-    /// nothing names it, the next object waiting to retire.
-    pub owned_next: NodeIdx,
+    /// While it is live, its [`Node::Owned`] link on the owner's list
+    /// ([`ProcessCaps::handles`]); once nothing names it, the next object
+    /// waiting to retire.
+    pub owned: NodeIdx,
     /// The first [`Node::Frame`] slot of its frames, chained through the
     /// slot `next` link in object page order. Each frame's `va` is where
     /// memmgr maps its own read-only view of it, from the seal until the
@@ -411,6 +827,9 @@ const _: () = assert!(size_of::<ZeroFrame>() <= size_of::<ProcessRecord>());
 const _: () = assert!(size_of::<Reclaim>() <= size_of::<ProcessRecord>());
 const _: () = assert!(size_of::<FrameDesc>() <= size_of::<ProcessRecord>());
 const _: () = assert!(size_of::<HolderLink>() <= size_of::<ProcessRecord>());
+const _: () = assert!(size_of::<OwnedLink>() <= size_of::<ProcessRecord>());
+const _: () = assert!(size_of::<GrantLink>() <= size_of::<ProcessRecord>());
+const _: () = assert!(size_of::<BadgeLink>() <= size_of::<ProcessRecord>());
 const _: () = assert!(size_of::<PooledRun>() <= size_of::<ProcessRecord>());
 const _: () = assert!(size_of::<CacheNode>() <= size_of::<ProcessRecord>());
 const _: () = assert!(size_of::<BudgetCells>() <= size_of::<ProcessRecord>());
@@ -521,10 +940,17 @@ pub enum Node
     /// The reclaim state of the budget node whose slot names this slot.
     Reclaim(Reclaim),
     /// A process holding grants charged to the node of the handle state
-    /// whose holder list this slot is on.
+    /// whose holder tree this slot is a node of.
     Holder(HolderLink),
+    /// The link of one grant in the grant index.
+    Grant(GrantLink),
     /// A receive thread's cache of free demand-chunk runs.
     Cache(CacheNode),
+    /// A process's node of the record tree.
+    Badge(BadgeLink),
+    /// A node handle state's or memory object's link on its owner's list of
+    /// handle states.
+    Owned(OwnedLink),
     /// The counters of the budget node whose [`BudgetNode::cells`] names this
     /// slot, reached as atomics ([`Arena::count`]).
     Cells(BudgetCells) = CELLS_TAG,
@@ -692,8 +1118,10 @@ impl SlotCache
 /// Every write of a whole slot goes through [`Arena::set`], which keeps the
 /// pages of the frame records the arena holds ([`Arena::frame_pages`]); the
 /// counters of a [`Node::Cells`] slot are written as atomics
-/// ([`Arena::set_count`]), only through `&mut self`, so no write of a counter
-/// overlaps a read of its slot whole.
+/// ([`Arena::set_count`]) through `&mut self`, or by a holder of the arena
+/// shared as the caller of `Arena::cell` contracts, so no write of a
+/// counter overlaps a read of its slot whole. A holder of the arena shared
+/// writes only the slots it owns ([`Arena::owned`]).
 ///
 /// Holds no global state, so several arenas (one per pool shard) can coexist.
 pub struct Arena<S>
@@ -951,7 +1379,7 @@ impl<S: SlotStore> Arena<S>
     /// slot `idx` as a whole ([`Arena::get`], [`Arena::set`]) by another
     /// thread. A load conflicts with none: a write of the slot whole takes
     /// `&mut self`.
-    unsafe fn cell(&self, idx: NodeIdx, count: Count) -> Option<&AtomicU64>
+    pub(crate) unsafe fn cell(&self, idx: NodeIdx, count: Count) -> Option<&AtomicU64>
     {
         if idx >= self.carved
         {
@@ -967,8 +1395,10 @@ impl<S: SlotStore> Arena<S>
         // the storage of carved slot `idx`, aligned and valid for reads,
         // written whole since `add_page`; its first word is the tag of its
         // node (`Slot` is `repr(C)` with the node first, `Node` is
-        // `repr(u64)`), which only a write of the slot whole changes, and
-        // that takes `&mut self`.
+        // `repr(u64)`), which only a write of the slot whole changes: one
+        // through `&mut self`, or one through `OwnedSlots`, whose contract
+        // confines it to slots its owner alone reaches, never a `Node::Cells`
+        // slot another thread's counters live in.
         if unsafe { slot.cast::<u64>().read() } != CELLS_TAG
         {
             return None;
@@ -1028,6 +1458,164 @@ impl<S: SlotStore> Arena<S>
         {
             cell.store(f(cell.load(Ordering::Relaxed)), Ordering::Relaxed);
         }
+    }
+
+    /// A writer of the slots the calling thread owns, through a shared
+    /// reference to the arena ([`OwnedSlots`]): the way a demand fault
+    /// served under the ledger lock held shared records its run
+    /// (services/memmgr/docs/memory-pool.md § Concurrency).
+    ///
+    /// # Safety
+    /// While the writer lives, each slot written through it MUST be the
+    /// calling thread's alone: no other thread reads or writes that slot,
+    /// whole or in part, until the calling thread's shared hold of the arena
+    /// ends; and each [`SlotCache`] it draws from MUST be the calling
+    /// thread's, whose slots no other thread holds.
+    #[must_use]
+    pub const unsafe fn owned(&self) -> OwnedSlots<'_, S>
+    {
+        OwnedSlots { arena: self }
+    }
+}
+
+/// A writer of the slots the calling thread owns, through a shared reference
+/// to their arena ([`Arena::owned`], whose contract every write through it
+/// rests on). It takes slots from a [`SlotCache`] alone, never from the
+/// free list, which only a holder of `&mut Arena` changes.
+pub struct OwnedSlots<'a, S>
+{
+    arena: &'a Arena<S>,
+}
+
+impl<S: SlotStore> OwnedSlots<'_, S>
+{
+    /// The arena, for reads.
+    #[must_use]
+    pub const fn reader(&self) -> &Arena<S>
+    {
+        self.arena
+    }
+
+    /// Overwrite the slot at `idx`, keeping [`Arena::frame_pages`] as
+    /// [`Arena::set`] does. An index the arena never carved is ignored.
+    pub fn set(&self, idx: NodeIdx, slot: Slot)
+    {
+        let arena = self.arena;
+        debug_assert!(idx < arena.carved);
+        if idx >= arena.carved
+        {
+            return;
+        }
+        // SAFETY: `idx < carved`, which `add_page`'s contract made valid.
+        let ptr = unsafe { arena.store.slot_ptr(idx) };
+        if ptr.is_null()
+        {
+            return;
+        }
+        let new = frame_pages_of(&slot.node);
+        // SAFETY: by the `SlotStore` contract, a non-null `ptr` points to
+        // the storage of carved slot `idx`, aligned for `Slot` and valid
+        // for reads and writes through `&self` until the store's next call
+        // through `&mut self`, which cannot come while the arena is borrowed
+        // shared here. `Arena::owned`'s contract makes the slot this
+        // thread's alone, so the read and the write race no other access.
+        let old = frame_pages_of(&unsafe { ptr.replace(slot) }.node);
+        // Every page counted is a frame record's, so the old record's pages
+        // are in the count; other owners move it beside this one, so the
+        // change is one read-modify-write.
+        let _ = crate::cas_update(&arena.frame_pages, |pages| {
+            Some(pages.saturating_sub(old).saturating_add(new))
+        });
+    }
+
+    /// Replace the payload of the slot `idx`, keeping its link.
+    pub fn set_node(&self, idx: NodeIdx, node: Node)
+    {
+        let mut slot = self.arena.get(idx);
+        slot.node = node;
+        self.set(idx, slot);
+    }
+
+    /// Take the last slot `cache` holds for `node` and `next`; `None`
+    /// when it holds none. Unlike [`Arena::take`] it never falls through
+    /// to the free list.
+    pub fn take(&self, cache: &mut SlotCache, node: Node, next: NodeIdx) -> Option<NodeIdx>
+    {
+        let idx = cache.pop()?;
+        self.set(idx, Slot { node, next });
+        Some(idx)
+    }
+}
+
+/// The writes of a walk that both an arena's exclusive holder and an owner
+/// of slots make ([`crate::chunk::set_entry_from`]): through `&mut Arena`,
+/// or through [`OwnedSlots`].
+pub trait SlotWrite
+{
+    /// The slot storage of the arena written.
+    type Store: SlotStore;
+
+    /// The arena, for reads.
+    fn reader(&self) -> &Arena<Self::Store>;
+
+    /// Take a slot for `node` and `next`, from `cache` first
+    /// ([`Arena::take`], [`OwnedSlots::take`]).
+    fn take(&mut self, cache: &mut SlotCache, node: Node, next: NodeIdx) -> Option<NodeIdx>;
+
+    /// Replace the payload of the slot `idx`, keeping its link.
+    fn set_node(&mut self, idx: NodeIdx, node: Node);
+
+    /// Slots [`Self::take`] may draw with `cache`.
+    fn available_with(&self, cache: &SlotCache) -> u64;
+}
+
+impl<S: SlotStore> SlotWrite for Arena<S>
+{
+    type Store = S;
+
+    fn reader(&self) -> &Self
+    {
+        self
+    }
+
+    fn take(&mut self, cache: &mut SlotCache, node: Node, next: NodeIdx) -> Option<NodeIdx>
+    {
+        Self::take(self, cache, node, next)
+    }
+
+    fn set_node(&mut self, idx: NodeIdx, node: Node)
+    {
+        Self::set_node(self, idx, node);
+    }
+
+    fn available_with(&self, cache: &SlotCache) -> u64
+    {
+        Self::available_with(self, cache)
+    }
+}
+
+impl<S: SlotStore> SlotWrite for OwnedSlots<'_, S>
+{
+    type Store = S;
+
+    fn reader(&self) -> &Arena<S>
+    {
+        self.arena
+    }
+
+    fn take(&mut self, cache: &mut SlotCache, node: Node, next: NodeIdx) -> Option<NodeIdx>
+    {
+        Self::take(self, cache, node, next)
+    }
+
+    fn set_node(&mut self, idx: NodeIdx, node: Node)
+    {
+        Self::set_node(self, idx, node);
+    }
+
+    fn available_with(&self, cache: &SlotCache) -> u64
+    {
+        cache.len()
     }
 }
 
@@ -1109,6 +1697,13 @@ pub(crate) mod test_store
             self.0[i].get_mut()
         }
     }
+
+    // SAFETY: the arena reads its slots through `&self` and writes them
+    // through `&mut self`, or, through `&self`, writes only the slots its
+    // caller owns (`Arena::owned`) and the counters of a `Node::Cells` slot
+    // as atomics (`Arena::cell`), whose contracts keep each such write from
+    // racing another access of the slot; so threads may share the store.
+    unsafe impl Sync for VecStore {}
 
     // SAFETY: `slot_ptr` returns the cell of slot `idx`, which `read` and
     // `write` reach, aligned for `Slot` and writable through `UnsafeCell`;

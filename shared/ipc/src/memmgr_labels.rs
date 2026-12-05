@@ -157,9 +157,17 @@ const _: () = core::assert!(
 );
 /// Procmgr-only: notify process death. `data[0]` carries the dead process's
 /// memmgr badge (no cap is required); memmgr reclaims every Memory cap
-/// it had issued to that badge, runs coalescing, and clears the
-/// per-process record. Idempotent on unknown badges.
+/// it had issued to that badge, each run merging with its free neighbours as
+/// it joins the pool, and clears the
+/// per-process record, one bounded batch per call: the reply's `data[0]` is
+/// [`TEARDOWN_MORE`] while the record is left, and procmgr calls again until
+/// it is `0`. From the first call no other request finds the record.
+/// Idempotent on unknown badges. Specified in
+/// `services/memmgr/docs/ipc-interface.md` § Label 4: `PROCESS_DIED`.
 pub const PROCESS_DIED: u64 = 4;
+/// `PROCESS_DIED`'s reply word while the dead process's record is left:
+/// the teardown goes on at the next call.
+pub const TEARDOWN_MORE: u64 = 1;
 /// Procmgr-only: permanently transfer a batch of Memory caps into
 /// memmgr's pool; the caller is procmgr's init reap (donated set:
 /// `docs/process-lifecycle.md` § Init reap). Specified in
@@ -184,8 +192,8 @@ pub const DONATE_MEMORY_CAPS: u64 = 5;
 ///   (`PROCESS_DIED`, `RELEASE_MEMORY_CAPS`, `UNREGISTER_REGION`) of a
 ///   frame no other process can still reach.
 /// * `data[4]` — `deferred_bytes`: the subset of `pool_total_bytes`
-///   reclaimed from a process but held out of the free runs because
-///   another process can still reach it, through a capability to it, a
+///   reclaimed from a process, or donated (`DONATE_MEMORY_CAPS`), but held
+///   out of the free runs because another process can still reach it, through a capability to it, a
 ///   kernel object retyped from it, or a user mapping of it; it moves to
 ///   `free_bytes` once a later reclamation's recheck finds it
 ///   unreachable. A caller polls `free_bytes` and `deferred_bytes`
@@ -279,9 +287,10 @@ pub const DONATE_MEMORY_CAPS: u64 = 5;
 ///   reply, which crashd's hold reads to re-ask a held commit overrun.
 /// * `data[23]` — `cached_bytes`: the part of `data[3]` the receive
 ///   threads' caches of free demand-chunk runs hold.
-/// * `data[24]`, `data[25]` — the takes of memmgr's ledger lock that
-///   found it held, and their spin iterations; `data[26]`, `data[27]` the
-///   same for its per-process stripe locks. Counts that only move up.
+/// * `data[24]`, `data[25]` — the exclusive takes of memmgr's ledger lock
+///   that found it held, or held shared, and their spin iterations;
+///   `data[26]`, `data[27]` the same for its per-process stripe locks.
+///   Counts that only move up.
 /// * `data[28]`, `data[29]` — the restores of evicted chunks memmgr made
 ///   for a fault or a `SWAP_RESTORE`, and the microseconds those restores
 ///   held its ledger lock (their sections only). Counts that only move up.
@@ -291,12 +300,17 @@ pub const DONATE_MEMORY_CAPS: u64 = 5;
 ///   committed draws leave was short of `data[6]`. The growth floor
 ///   (`data[11]`) counts them; the committed draws' floor (`data[16]`) does
 ///   not, and their restores are committed draws.
-/// * `data[31]` to `data[42]` — the holds of memmgr's ledger lock by kind,
-///   three words each: the kind's holds, the holds of them memmgr timed (one
-///   in 16, picked at random), and the ticks of the holder's cycle counter
-///   the timed holds lasted; the kinds are a demand fault's holds until its
-///   map, its hold after it, a cache refill's holds, and every other hold.
-///   Counts that only move up.
+/// * `data[31]` to `data[42]` — the exclusive holds of memmgr's ledger
+///   lock by kind, three words each: the kind's holds, the holds of them
+///   memmgr timed (one in 16, picked at random), and the ticks of the
+///   holder's cycle counter the timed holds lasted; the kinds are a demand
+///   fault's holds until its map, its hold after it, a cache refill's holds,
+///   and every other hold. Counts that only move up.
+/// * `data[43]` to `data[48]` — the shared holds of memmgr's ledger lock by
+///   kind, three words each as above: a demand fault's shared hold until its
+///   map, and its shared hold after it. `data[49]`, `data[50]` — the shared
+///   takes that found an exclusive take served or holding the lock, and their
+///   spin iterations. Counts that only move up.
 ///
 /// The pages in no account are `data[2]` less `data[3]`, `data[4]`,
 /// `data[9]`, `data[20]` and `data[21]`. memmgr keeps each page it owns
@@ -305,7 +319,7 @@ pub const DONATE_MEMORY_CAPS: u64 = 5;
 /// The all-RAM-accounted identity is `data[0] == data[1] + data[2]`: every
 /// page of RAM is either fixed kernel reserve or in memmgr's pool, with no
 /// invisible residue. A nonzero `data[0] - data[1] - data[2]` is leaked
-/// "dark" memory. `data[3]` to `data[42]` are appended fields — readers
+/// "dark" memory. `data[3]` to `data[50]` are appended fields — readers
 /// needing only the identity may ignore them.
 pub const QUERY_POOL_STATUS: u64 = 6;
 /// Register a demand-paged anonymous region for the calling process.
@@ -386,8 +400,13 @@ pub const DELEGATE_ASPACE: u64 = 8;
 /// * `data[0]` — `va_base` (must equal the registered base).
 /// * `data[1]` — `len_bytes` (must equal the registered length).
 ///
-/// Reply: `memmgr_errors::SUCCESS`; `INVALID_ARGUMENT` (unknown badge or no
-/// region matches `[va_base, len)` exactly).
+/// memmgr takes the region from its top a bounded span a call; the caller
+/// sends the same request again until `data[0]` of the reply is 0.
+///
+/// Reply: `memmgr_errors::SUCCESS` with `data[0]` the region's length left,
+/// 0 once it is removed; `INVALID_ARGUMENT` (unknown badge, or no region
+/// matches `[va_base, len)` exactly and no region an earlier call of the same
+/// unregistration marked lies at `va_base` within it).
 pub const UNREGISTER_REGION: u64 = 9;
 
 /// Read the caller's own budget usage, in pages. Universal label,
@@ -455,11 +474,14 @@ pub const EXTEND_REGION: u64 = 12;
 ///   chunk, at most the length).
 ///
 /// memmgr unmaps the pages past the new top, takes back the frames that
-/// backed them, and releases their commitment.
+/// backed them, and releases their commitment, a bounded span a call; the
+/// caller sends the same request again until `data[0]` of the reply is
+/// `new_len_bytes`.
 ///
-/// Reply: `memmgr_errors::SUCCESS` (also for the current length); or
-/// `INVALID_ARGUMENT` (unknown badge, no committed region at `va_base`,
-/// or a length that is zero, not a chunk multiple, or larger). Specified
+/// Reply: `memmgr_errors::SUCCESS` with `data[0]` the length now (also for
+/// the current length); or `INVALID_ARGUMENT` (unknown badge, no committed
+/// region at `va_base` that an `UNREGISTER_REGION` has not marked, or a
+/// length that is zero, not a chunk multiple, or larger). Specified
 /// in `services/memmgr/docs/ipc-interface.md` § Label 13:
 /// `SHRINK_REGION`.
 pub const SHRINK_REGION: u64 = 13;
@@ -520,10 +542,10 @@ pub const NODE_REGISTER_LIMIT: u64 = 17;
 /// [`NODE_CREATE`] or [`CREATE_SUB_NODE`]: every handle to the node is
 /// refused from then on, and the node goes once no process or charge
 /// refers to it. A grant charged to the node ([`REQUEST_CHARGE_NODE`])
-/// stays charged there until its holder releases it; each holder's
-/// [`REGISTER_DONATION_END`] registration is signalled. Refused for a process's own node, whose handle state
-/// goes with the process. Specified in
-/// `services/memmgr/docs/ipc-interface.md` § Label 18: `NODE_RELEASE`.
+/// stays charged there until its holder releases it; after the reply, each
+/// holder's [`REGISTER_DONATION_END`] registration is signalled. Refused for
+/// a process's own node, whose handle state goes with the process. Specified
+/// in `services/memmgr/docs/ipc-interface.md` § Label 18: `NODE_RELEASE`.
 pub const NODE_RELEASE: u64 = 18;
 
 /// Create a sub-node under the caller's own budget node, attributed by
@@ -551,10 +573,15 @@ pub const DEMAND_CHUNK_BYTES: u64 = 64 * 1024;
 /// * `data[1]` — `len_bytes` (nonzero; a whole number of chunks, or
 ///   reaching the region's end).
 ///
-/// Reply: `memmgr_errors::SUCCESS` (also for a range already discarded);
-/// `INVALID_ARGUMENT` (unknown badge, no region holding `va`, or a range
-/// that breaks the rule above or leaves the region); or `UNAUTHORIZED` (a
-/// node handle). Specified in
+/// memmgr discards a bounded span from `va` a call; the caller sends the
+/// rest of the range from `data[0]` of the reply until that is `va +
+/// len_bytes`.
+///
+/// Reply: `memmgr_errors::SUCCESS` with `data[0]` the address past the
+/// pages discarded (also for a range already discarded);
+/// `INVALID_ARGUMENT` (unknown badge, no region holding `va`, a region an
+/// `UNREGISTER_REGION` has marked, or a range that breaks the rule above or
+/// leaves the region); or `UNAUTHORIZED` (a node handle). Specified in
 /// `services/memmgr/docs/ipc-interface.md` § Label 20: `DISCARD_RANGE`.
 pub const DISCARD_RANGE: u64 = 20;
 
@@ -965,12 +992,69 @@ pub const MARK_CHECKPOINT: u64 = 37;
 /// Wire format:
 /// * `data[0]` — the process's memmgr badge (from its `REGISTER_PROCESS`
 ///   reply).
+/// * `data[1]` — the address the walk of its lent chunks goes on from: 0
+///   for the first request, then where the last reply stopped.
 ///
-/// The mark stays with the record for its life; a repeat changes nothing.
-/// Reply: `SUCCESS`; `UNAUTHORIZED` (caller is not procmgr); or
-/// `INVALID_ARGUMENT` (unknown badge). Specified in
+/// The first request sets the mark, which stays with the record for its life.
+/// Each request unlends the lent chunks it reaches, visiting a bounded number
+/// of regions and chunks. Reply: `SUCCESS` with `data[0]` 1 when the walk is
+/// done, else 0 with `data[1]` the address to ask again from; `UNAUTHORIZED`
+/// (caller is not procmgr); or `INVALID_ARGUMENT` (unknown badge). Specified in
 /// `services/memmgr/docs/ipc-interface.md` § Label 38: `MARK_NO_LEND`.
 pub const MARK_NO_LEND: u64 = 38;
+
+/// procmgr only: count the pages of a range of a process's address space by
+/// residency state, for a debugger (`procmgr_labels::QUERY_RESIDENCY`),
+/// changing nothing: no chunk changes state, no age is touched and no charge
+/// moves.
+///
+/// Wire format:
+/// * `data[0]` — the process's memmgr badge (from its `REGISTER_PROCESS`
+///   reply).
+/// * `data[1]` — `va`, page-aligned.
+/// * `data[2]` — `len_bytes`, a nonzero multiple of the page size.
+///
+/// memmgr walks a bounded number of regions and chunks per request, each
+/// request's part counted at one instant under its ledger lock, so a range
+/// counted over several requests is not counted at one instant.
+///
+/// Reply: `memmgr_errors::SUCCESS` with word [`RESIDENCY_STOP`] where
+/// memmgr stopped: `va + len_bytes` when the whole range is counted, else
+/// the address to send the request again from; and the words
+/// [`RESIDENCY_RESIDENT`] to [`RESIDENCY_UNREGISTERED`] the pages from `va`
+/// to there in each state, which sum to those pages; `UNAUTHORIZED` (caller
+/// is not procmgr); or `INVALID_ARGUMENT` (unknown badge, a `va` or length
+/// off a page, a zero length, or a range past the address space). Specified
+/// in `services/memmgr/docs/ipc-interface.md` § Label 39: `QUERY_RESIDENCY`.
+pub const QUERY_RESIDENCY: u64 = 39;
+/// [`QUERY_RESIDENCY`] reply word: where the count stopped.
+pub const RESIDENCY_STOP: usize = 0;
+/// [`QUERY_RESIDENCY`] reply word: pages mapped on runs of the process's
+/// own, a chunk being restored included.
+pub const RESIDENCY_RESIDENT: usize = 1;
+/// [`QUERY_RESIDENCY`] reply word: pages of a chunk whose eviction is in
+/// flight.
+pub const RESIDENCY_EVICTING: usize = 2;
+/// [`QUERY_RESIDENCY`] reply word: pages held raw, waiting for a swap slot.
+pub const RESIDENCY_RAW: usize = 3;
+/// [`QUERY_RESIDENCY`] reply word: pages held compressed in memmgr's store.
+pub const RESIDENCY_COMPRESSED: usize = 4;
+/// [`QUERY_RESIDENCY`] reply word: pages the swap service is writing to a
+/// swap slot.
+pub const RESIDENCY_WRITING: usize = 5;
+/// [`QUERY_RESIDENCY`] reply word: pages held only in a swap slot.
+pub const RESIDENCY_ON_DISK: usize = 6;
+/// [`QUERY_RESIDENCY`] reply word: pages whose bytes failed authentication
+/// when read back from their swap slot.
+pub const RESIDENCY_LOST: usize = 7;
+/// [`QUERY_RESIDENCY`] reply word: pages of a registered region that hold
+/// no data of the process's own: no fault backed them, or, in a memory-object
+/// attachment, no write copied them.
+pub const RESIDENCY_UNBACKED: usize = 8;
+/// [`QUERY_RESIDENCY`] reply word: pages in no registered region.
+pub const RESIDENCY_UNREGISTERED: usize = 9;
+/// Words of a [`QUERY_RESIDENCY`] reply.
+pub const RESIDENCY_WORDS: usize = 10;
 
 /// Whether `opcode` is an object label, served only over an object handle
 /// ([`OBJECT_HANDLE_TAG`]): [`OBJECT_RELEASE`] alone. The labels that

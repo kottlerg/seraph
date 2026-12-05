@@ -136,31 +136,47 @@ which memmgr's receive threads, one per CPU, serve together, each fault's bookke
 of the ledger lock G and its run's write and map with G released ([memmgr Memory Pool §
 Concurrency](../memmgr/docs/memory-pool.md#concurrency)). No one process can time the window, which
 the faults of all of them make, so ubench's thread, pinned to CPU 0, times it as `pipeline`'s
-observer does: per window it reads its counter, writes each process its start byte, reads each one's
-byte that its chunks are backed, and reads its counter again, a window row ([shared/bench/README.md
-§ Window rows](../../shared/bench/README.md#window-rows)). Process 0 shares CPU 0 with the observer,
-which is blocked in its read for most of the window. Every window in which CPU 0 halted is checked
-against the kernel's elapsed microseconds as `pipeline`'s are, the windows left out counted in
-`clock_stopped=`, and a line all of whose windows were left out is the benchmark's FAIL line. Each
-line's extras: `window_ops=`, the chunks a window backs; `clock_stopped=`; `window_us=`, the mean
-elapsed microseconds of a timed window, over every one; and `faults_per_s=`, `window_ops=` per
-`window_us=` in chunks per second, the rate whose ratio between 8 CPUs and 1 judges memmgr's fault
-path's scaling. The line at one CPU gates like every other; the lines at more report. After each
+observer does: per window it reads its counter, writes each process its start byte, `t`, reads each
+one's answer that its chunks are backed, and reads its counter again, a window row
+([shared/bench/README.md § Window rows](../../shared/bench/README.md#window-rows)). Process 0
+shares CPU 0 with the observer, which is blocked in its read for most of the window. Every window in
+which CPU 0 halted is checked against the kernel's elapsed microseconds as `pipeline`'s are, the
+windows left out counted in `clock_stopped=`, and a line all of whose windows were left out is the
+benchmark's FAIL line. The window also holds each process's wake by its start byte and the wait for
+the slowest one's answer, so the rate is not taken from it: each process times its own round on the
+kernel's elapsed clock, from its start byte to its last chunk backed, and answers with that span
+([program-modes § faultstorm](../fixtures/program-modes/README.md#faultstorm)). Each line's
+extras: `window_ops=`, the chunks a window backs; `clock_stopped=`; `window_us=`, the mean
+elapsed microseconds of a timed window, over every one; and `faults_per_s=`, the sum over the
+processes of each one's chunks per its own mean span over the timed windows, in chunks per second
+([shared/bench/README.md § Concurrent spans](../../shared/bench/README.md#concurrent-spans)), the
+rate whose ratio between 8 CPUs and 1 judges memmgr's fault path's scaling. The line at one CPU
+gates like every other; the lines at more report.
+
+`faults_per_s=` is not the window's rate, `window_ops=` × 1000000 / `window_us=`, which counts each
+window's start and finish with its faults. The 8-to-1 ratios #266 and #2071 record from that window
+rate, 0.47 (PR #1780) and 2.32 (after PR #2054), are in the window's measure, which `faults_per_s=`
+took until the processes timed their own spans. Each line still carries both terms, so its window
+rate can be computed; a ratio is compared only with one in its own measure. After each
 result line ubench logs `fault_rate locks: procs=<k> cpus=<n>` with `ledger_contended=`,
-`ledger_spins=`, `stripe_contended=` and `stripe_spins=`: how much memmgr's lock-wait counts grew
-over the timed windows, summed, each window's growth read from two `QUERY_POOL_STATUS` replies
-(`data[24]` to `data[27]`, [memmgr IPC Interface § Label
-6](../memmgr/docs/ipc-interface.md#label-6-query_pool_status)) taken outside its counter reads,
-while every process waits. They count lock takes, not faults: `ledger_contended=` the takes of the
-ledger lock that found it held and `ledger_spins=` the spin iterations they made until it served
-them, `stripe_contended=` and `stripe_spins=` the same of the per-process stripe locks ([memmgr
-Memory Pool § Concurrency](../memmgr/docs/memory-pool.md#concurrency)). A fault takes the ledger
-lock in at least two sections, a cache refill after its reply takes it again, and the counts also
-hold the takes of every other request memmgr served in those windows, so `ledger_contended=` can
-exceed the faults the windows served, `window_ops=` times 16. After the locks line ubench logs one
+`ledger_spins=`, `stripe_contended=`, `stripe_spins=`, `shared_contended=` and `shared_spins=`:
+how much memmgr's lock-wait counts grew over the timed windows, summed, each window's growth read
+from two `QUERY_POOL_STATUS` replies (`data[24]` to `data[27]`, `data[49]` and `data[50]`,
+[memmgr IPC Interface § Label 6](../memmgr/docs/ipc-interface.md#label-6-query_pool_status)) taken
+outside its counter reads, while every process waits. They count lock takes, not faults:
+`ledger_contended=` the exclusive takes of the ledger lock that found it held, or held shared, and
+`ledger_spins=` the spin iterations they made until it served them, `stripe_contended=` and
+`stripe_spins=` the same of the per-process stripe locks, and `shared_contended=` and
+`shared_spins=` the same of the ledger lock's shared takes, which wait for an exclusive hold
+([memmgr Memory Pool § Concurrency](../memmgr/docs/memory-pool.md#concurrency)). A fault takes the
+ledger lock in at least two sections, shared for the common fault and exclusive for any other, a
+cache refill after its reply takes it again, and the counts also hold the takes of every other
+request memmgr served in those windows, so `ledger_contended=` can exceed the faults the windows
+served, `window_ops=` times 16. After the locks line ubench logs one
 `fault_rate holds: procs=<k> cpus=<n> kind=<kind>` line for each kind of hold of memmgr's ledger
-lock, in the order `fault_take`, `fault_end`, `refill` and `other`, which `data[31]` to `data[42]`
-define ([memmgr IPC Interface § Label
+lock, in the order `fault_take`, `fault_end`, `refill` and `other`, its exclusive holds, which
+`data[31]` to `data[42]` define, then `fault_take_shared` and `fault_end_shared`, a fault's
+shared holds, which `data[43]` to `data[48]` define ([memmgr IPC Interface § Label
 6](../memmgr/docs/ipc-interface.md#label-6-query_pool_status)), read with the lock waits: `holds=`,
 how much the kind's holds grew over the timed windows, summed; `timed=`, how much the holds memmgr
 timed grew, one in 16 picked at random; `held_us=`, the microseconds the kind's holds held the lock,
@@ -169,7 +185,10 @@ on each holder's CPU, converted at the rate ubench calibrated on its own CPU's c
 advances at the same rate; and `median_ns=`, the median over the timed windows of a window's ticks
 per timed hold, in nanoseconds, of the windows with a timed hold of the kind. A hold during which
 its CPU stopped running, as a virtual CPU the host deschedules does, adds that time to `held_us=`,
-and moves `median_ns=` only when it falls in half the windows or more. It runs after every benchmark
+and moves `median_ns=` only when it falls in half the windows or more. After the holds lines ubench
+logs `fault_rate spans: procs=<k> cpus=<n>` with `span_us=`, one process's mean span of one timed
+window, and `spread_us=`, the mean over the timed windows of the latest start less the earliest, the
+part of a span in which fewer than k processes were faulting. It runs after every benchmark
 but `tlb_reach`, so that its processes' deaths and the pages memmgr reclaims from them fall in no
 other benchmark's windows: memmgr serves that reclaim before the faults that back `tlb_reach`'s
 region, which precede its first window.

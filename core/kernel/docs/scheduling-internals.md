@@ -432,14 +432,19 @@ is atomic: written by `init` on the boot CPU before any CPU schedules, and by `s
 CPU, under `lock`, and read by any CPU under `lock` or as a lock-free snapshot that a later check
 re-decides or another edge (`context_saved`) orders. `idle` is written once by `init` before the CPU
 schedules. `current_level`, the level `current` was dispatched at, is written only by its own CPU
-with interrupts masked: written at each dispatch (`schedule()`'s dispatch flip under the incoming
-thread's `sched_lock`, its same-thread re-mark under the running thread's, the idle level when it
-switches to idle, and `sched::enter`'s boot dispatch of init) and at the wake preemption's re-record
-of a stale level, under the running thread's `sched_lock`, and read by its `timer_tick`, which may
-not read the running thread's `priority` without that thread's `sched_lock`, and, as a placement
-hint, by an RT wake's placement on any CPU (`PerCpuScheduler::ranks`, § Target CPU selection, "The
-RT rule"). `outranking`, the `non_empty` bits of the queues above `current_level`'s, is written with
-it by the same CPU, and by `sys_thread_set_priority` on any CPU, with every bit only, under the
+with interrupts masked: written at each dispatch (first under `lock` by the dispatch that takes the
+thread, `dequeue_highest` or the direct switch to a passed thread, before `schedule()` names it
+`current`; then `schedule()`'s dispatch flip under the incoming thread's `sched_lock`, its
+same-thread re-mark under the running thread's, the idle level when it switches to idle, and
+`sched::enter`'s boot dispatch of init) and at the wake preemption's re-record of a stale level,
+under the running thread's `sched_lock`, and read by its `timer_tick`, which may not read the
+running thread's `priority` without that thread's `sched_lock`, by a link at the tail of its fair
+queue on any CPU, under `lock`, for the due point ([scheduler.md](scheduler.md) § Run Queue
+Structure), and, as a placement hint, by an RT wake's placement on any CPU
+(`PerCpuScheduler::ranks`, § Target CPU selection, "The RT rule"). `outranking`, the `non_empty`
+bits of the queues above `current_level`'s, is written with it by the same CPU at every record but
+the dispatch's first under `lock`, which leaves it as it was until the flip, and by
+`sys_thread_set_priority` on any CPU, with every bit only, under the
 running thread's `sched_lock`; it is read by `outranked`, by its own CPU at its returns to user
 mode ([scheduler.md](scheduler.md) § Wake Preemption) and between two batches of a `SYS_MEMORY_ZERO`
 or a `SYS_MEMORY_WRITE`, and by the CPU that links a thread on it or moves a queued thread's level
@@ -817,18 +822,19 @@ of its own to a thread's lifecycle:
    source's waiting queues before the push holds the source's lock leaves the pick to find another
    thread of the window or none (`NothingPullable`, or an empty window and `RuleFailed`). A
    dispatch on the target raises its level unseen by the push's scan when the scan's lock-free
-   `ranks` read falls between its dequeue, under the target's lock, and its `mark_dispatched`,
-   which records the level after the lock release. A link on the target after the scan raises its
-   queued rank the same way. A priority change that raises the level of the target's running
+   `ranks` read falls before its dequeue, which records the level of the thread it takes under the
+   target's lock (`dequeue_highest`). A link on the target after the scan raises its queued rank
+   the same way. A priority change that raises the level of the target's running
    thread does too: `sys_thread_set_priority` only marks the recorded level stale
    (`mark_level_stale`), so the scan reads the old level until the target's next return to user
    mode records it again (`preempt_if_outranked`). When the link, or the record of the level by a
    dispatch or after a priority change, comes before the push's re-check, the re-check reads it
-   under the target's lock and refuses (`RuleFailed`), which costs a tick. A record of the level
-   after the re-check, by a dispatch or after a priority change, is one the re-check cannot see:
-   the thread then waits on the target, whose ticks' waiting test finds it and whose pushes move
-   it on from the target's own cursor, within the push's bound again (one tick up to 129 CPUs,
-   ceil((n - 1) / 128) ticks above;
+   under the target's lock and refuses (`RuleFailed`), which costs a tick. A link of a higher
+   thread on the target after the re-check, which the target's next dispatch takes ahead of the
+   moved thread, and a record of the level after a priority change that comes after the re-check,
+   are ones the re-check cannot see: the thread then waits on the target, whose ticks' waiting
+   test finds it and whose pushes move it on from the target's own cursor, within the push's bound
+   again (one tick up to 129 CPUs, ceil((n - 1) / 128) ticks above;
    [scheduler.md § Load Balancing](scheduler.md#load-balancing), "RT push"). The pull's wake of
    the target, the wake IPI to a CPU running a thread, whose idle wake flag is clear (§ Wake
    Protocol Invariants, invariant 4), makes the target's next return to user
@@ -1323,11 +1329,11 @@ Rules:
    posts `PREEMPT` when it leaves `non_empty & outranking` nonzero, under the linked CPU's
    `scheduler.lock`. For a link the CPU makes itself that test is exact. A link another CPU makes
    can read `outranking` before a dispatch on the linked CPU rewrites it, since the dispatch
-   records the level without that lock; every such link is followed by a wake IPI, or, when it
-   cleared the CPU's idle wake flag, precedes the idle loop's dispatch (§ Wake Protocol
-   Invariants, invariant 4), and the IPI's handler posts `PREEMPT` on arrival, so the return after
-   it takes the full decision with the link visible, as the IPI's return did when the test ran at
-   every return.
+   stores `outranking` with the level at its flip, without that lock; every such link is
+   followed by a wake IPI, or, when it cleared the CPU's idle wake flag, precedes the idle loop's
+   dispatch (§ Wake Protocol Invariants, invariant 4), and the IPI's handler posts `PREEMPT` on
+   arrival, so the return after it takes the full decision with the link visible, as the IPI's
+   return did when the test ran at every return.
 7. A sole-reference mark posts its own CPU's bit, a pass that leaves work posts the bit of the CPU
    that made it, and each CPU's timer tick posts its own bit while the table has work. Every mark
    and every leftover is therefore drained by a later return or the idle loop of the CPU that made

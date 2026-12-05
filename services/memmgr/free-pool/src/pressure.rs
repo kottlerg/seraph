@@ -200,9 +200,146 @@ pub fn pressure_level(
     classify(free.saturating_sub(band(pool_total)), pool_total, swapped).min(prev)
 }
 
+/// The records a pressure pass visits in one turn's tail at most
+/// ([`PressurePass`]). A pass of n records takes about `n / PRESSURE_SLICE`
+/// turns, each holding the ledger lock for that many visits and the sends
+/// among them, whatever the number of processes (docs/limits.md § memmgr).
+pub const PRESSURE_SLICE: u64 = 256;
+
+/// Where one kind of signal's pass started: the badge the pass's cursor was
+/// past when the kind was last signalled, `None` for the start of the
+/// record order, and whether the cursor has since wrapped past the last
+/// record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PassEnd
+{
+    at: Option<u64>,
+    wrapped: bool,
+}
+
+/// The pass that tells every registrant of a change of level and of an
+/// opening of the draw room, a few records a turn
+/// (`services/memmgr/docs/memory-pool.md` § Memory pressure): one cursor
+/// over the records in badge order, and for each kind of signal the point
+/// its pass ends at. A kind signalled while its pass runs starts it again
+/// from the cursor, so every registrant is sent each kind at least once
+/// after its last signal, and two kinds that overlap share the visits, one
+/// send carrying both. The cursor and the ends are badges, so a record that
+/// goes between two steps leaves nothing dangling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PressurePass
+{
+    /// The badge of the record the pass visited last, `None` before the
+    /// first.
+    cursor: Option<u64>,
+    level: Option<PassEnd>,
+    draw_room: Option<PassEnd>,
+}
+
+/// What one step of a [`PressurePass`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PassStep<T>
+{
+    /// No pass runs: nothing was visited.
+    Idle,
+    /// The cursor wrapped from past the last record to the start.
+    Wrapped,
+    /// The record `T` is to be sent what the signal names.
+    Visit(T, PressureSignal),
+}
+
+impl PressurePass
+{
+    /// No pass running, the cursor at the start.
+    pub const NEW: Self = Self {
+        cursor: None,
+        level: None,
+        draw_room: None,
+    };
+
+    /// Start the pass of each kind `signal` names from the cursor, or start
+    /// it again there when it runs.
+    pub const fn note(&mut self, signal: PressureSignal)
+    {
+        let end = PassEnd {
+            at: self.cursor,
+            wrapped: false,
+        };
+        if signal.level
+        {
+            self.level = Some(end);
+        }
+        if signal.draw_room
+        {
+            self.draw_room = Some(end);
+        }
+    }
+
+    /// Whether a pass runs.
+    #[must_use]
+    pub const fn due(&self) -> bool
+    {
+        self.level.is_some() || self.draw_room.is_some()
+    }
+
+    /// One step of the pass: `next` gives the record of the least badge above
+    /// the one it is given, or of the least badge for `None`, with that
+    /// badge; `None` past the last. A kind whose pass has come round to
+    /// where it started ends before the record it would visit again.
+    pub fn step<T>(&mut self, next: impl FnOnce(Option<u64>) -> Option<(u64, T)>) -> PassStep<T>
+    {
+        if !self.due()
+        {
+            return PassStep::Idle;
+        }
+        let Some((badge, record)) = next(self.cursor)
+        else
+        {
+            // Past the last record: a pass that started at the start has
+            // visited every record; one that started further on goes on
+            // from the start up to where it started.
+            for end in [&mut self.level, &mut self.draw_room]
+            {
+                if let Some(e) = end
+                {
+                    if e.at.is_none() || e.wrapped
+                    {
+                        *end = None;
+                    }
+                    else
+                    {
+                        e.wrapped = true;
+                    }
+                }
+            }
+            self.cursor = None;
+            return PassStep::Wrapped;
+        };
+        for end in [&mut self.level, &mut self.draw_room]
+        {
+            if end.is_some_and(|e| e.wrapped && e.at.is_none_or(|at| badge > at))
+            {
+                *end = None;
+            }
+        }
+        let signal = PressureSignal {
+            level: self.level.is_some(),
+            draw_room: self.draw_room.is_some(),
+        };
+        if !signal.any()
+        {
+            return PassStep::Idle;
+        }
+        self.cursor = Some(badge);
+        PassStep::Visit(record, signal)
+    }
+}
+
 #[cfg(test)]
 mod tests
 {
+    extern crate std;
+
     use super::PressureLevel::{Critical, Low, Normal};
     use super::*;
     use crate::budget::reserve_pages;
@@ -393,5 +530,156 @@ mod tests
         // An opening and a change of level in one turn send both.
         assert_eq!(closed.signal(state(Low, true)), signal(true, true));
         assert!(closed.signal(state(Low, false)).any());
+    }
+
+    /// A model of the records: the badges present, in order.
+    fn next_of(set: &std::collections::BTreeSet<u64>, after: Option<u64>) -> Option<(u64, u64)>
+    {
+        let b = match after
+        {
+            Some(a) => set.range(a.saturating_add(1)..).next().copied(),
+            None => set.iter().next().copied(),
+        }?;
+        Some((b, b))
+    }
+
+    /// Under random adds, removals and signals, every record present from a
+    /// kind's signal to the end of its pass is visited with that kind after
+    /// the signal, and a pass ends within the records present plus two steps
+    /// of its last signal.
+    #[test]
+    fn a_pass_sends_every_record_each_kind_after_its_last_signal()
+    {
+        use std::collections::{BTreeMap, BTreeSet};
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut rand = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..200
+        {
+            let mut set: BTreeSet<u64> = (0..(rand() % 12)).map(|_| rand() % 32).collect();
+            let mut pass = PressurePass::NEW;
+            // For each kind: the badges owed a visit since the kind's last
+            // signal, and the steps since it.
+            let mut owed: [Option<(BTreeSet<u64>, u64)>; 2] = [None, None];
+            let mut visits: BTreeMap<u64, u32> = BTreeMap::new();
+            for _ in 0..400
+            {
+                match rand() % 10
+                {
+                    0 =>
+                    {
+                        let _ = set.insert(rand() % 32);
+                    }
+                    1 =>
+                    {
+                        let b = rand() % 32;
+                        let _ = set.remove(&b);
+                        for o in owed.iter_mut().flatten()
+                        {
+                            let _ = o.0.remove(&b);
+                        }
+                    }
+                    2 | 3 =>
+                    {
+                        let signal = PressureSignal {
+                            level: rand() % 2 == 0,
+                            draw_room: rand() % 2 == 0,
+                        };
+                        pass.note(signal);
+                        for (k, on) in [signal.level, signal.draw_room].into_iter().enumerate()
+                        {
+                            if on
+                            {
+                                owed[k] = Some((set.clone(), 0));
+                            }
+                        }
+                    }
+                    _ =>
+                    {
+                        let present = set.len() as u64;
+                        match pass.step(|after| next_of(&set, after))
+                        {
+                            PassStep::Visit(b, signal) =>
+                            {
+                                *visits.entry(b).or_default() += 1;
+                                for (k, on) in
+                                    [signal.level, signal.draw_room].into_iter().enumerate()
+                                {
+                                    if on
+                                    {
+                                        let o = owed[k].as_mut().expect("a kind sent with no pass");
+                                        let _ = o.0.remove(&b);
+                                    }
+                                }
+                            }
+                            PassStep::Wrapped | PassStep::Idle =>
+                            {}
+                        }
+                        let ends = [pass.level.is_none(), pass.draw_room.is_none()];
+                        for (k, ended) in ends.into_iter().enumerate()
+                        {
+                            if let Some(o) = owed[k].as_mut()
+                            {
+                                o.1 += 1;
+                                if ended
+                                {
+                                    assert!(o.0.is_empty(), "a pass ended owing {:?}", o.0);
+                                    owed[k] = None;
+                                }
+                                else
+                                {
+                                    assert!(o.1 <= 2 * (present + 2) + 32, "a pass ran on");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// With no change, a pass over n records visits each once and ends
+    /// within n + 2 steps; one signal of both kinds makes one send each.
+    #[test]
+    fn a_pass_visits_each_record_once_and_ends()
+    {
+        let set: std::collections::BTreeSet<u64> = [3, 5, 9].into_iter().collect();
+        let mut pass = PressurePass::NEW;
+        // The cursor mid-way: visited 3 and 5 for an earlier level change.
+        pass.note(PressureSignal {
+            level: true,
+            draw_room: false,
+        });
+        assert_eq!(
+            pass.step(|a| next_of(&set, a)),
+            PassStep::Visit(
+                3,
+                PressureSignal {
+                    level: true,
+                    draw_room: false
+                }
+            )
+        );
+        pass.note(PressureSignal {
+            level: true,
+            draw_room: true,
+        });
+        let mut seen = std::vec::Vec::new();
+        let mut steps = 0;
+        while pass.due()
+        {
+            steps += 1;
+            if let PassStep::Visit(b, s) = pass.step(|a| next_of(&set, a))
+            {
+                seen.push((b, s.level, s.draw_room));
+            }
+        }
+        assert_eq!(seen, [(5, true, true), (9, true, true), (3, true, true)]);
+        assert!(steps <= set.len() + 2);
+        assert_eq!(pass.step(|a| next_of(&set, a)), PassStep::Idle);
     }
 }

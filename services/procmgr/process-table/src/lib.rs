@@ -30,7 +30,8 @@
 //! containment at a process's end ([`ProcessTable::doom_subtree`],
 //! [`ProcessTable::take_ended`]), and the count of the teardowns whose steps
 //! after the table lock still run, which a destroy waits on before it replies
-//! ([`teardowns`]). None of these
+//! ([`teardowns`]), and the steps of a no-lend mark, which succeeds only on
+//! memmgr's reply that its walk is done ([`no_lend`]). None of these
 //! touch a syscall, IPC, or `std::os::seraph` surface — the cap fields are
 //! slot *indices* (plain integers), never live capabilities, and the decoder
 //! reads a stack [`ipc::IpcMessage`] snapshot — so the whole crate is
@@ -53,6 +54,7 @@ pub mod fs_reads;
 pub mod image_share;
 pub mod init_reap;
 pub mod names;
+pub mod no_lend;
 pub mod quiesce;
 pub mod request_caps;
 pub mod restore;

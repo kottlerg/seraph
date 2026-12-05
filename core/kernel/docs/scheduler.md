@@ -158,13 +158,15 @@ pub struct PerCpuScheduler
     /// The idle TCB for this CPU.
     idle: AtomicPtr<ThreadControlBlock>,
 
-    /// Level of `current` as of its dispatch, which `timer_tick` reads for the slice
-    /// bound and refill.
+    /// Level of `current` as of its dispatch, recorded first under `lock` by the
+    /// dispatch that takes it, which `timer_tick` reads for the slice bound and
+    /// refill, and a tail link for the running thread's share of a due point.
     current_level: AtomicU8,
 
-    /// The `non_empty` bits of the queues above `current_level`'s, stored with it,
-    /// which `outranked` ANDs with `non_empty` for the wake preemption; every bit
-    /// while a priority change has left `current_level` stale (§ Wake Preemption).
+    /// The `non_empty` bits of the queues above `current_level`'s, stored with it
+    /// by every record but the dispatch's first under `lock`, which `outranked`
+    /// ANDs with `non_empty` for the wake preemption; every bit while a priority
+    /// change has left `current_level` stale (§ Wake Preemption).
     outranking: AtomicU32,
 
     /// Lock protecting the run queues. Held briefly during enqueue/dequeue.
@@ -265,7 +267,14 @@ thread running there (`PerCpuScheduler::fair_tick`). A thread linked at the tail
 (a slice expiry, a yield, a wake that is no pass, a move from another level or another CPU) is due
 once the clock has passed its link by one turn of the queue as it stood then: the quanta of every
 thread queued there (`queued_quanta`, each counted at its level's quantum) and that of the fair
-thread running there, when that is another thread. While a thread at the tail is due:
+thread running there, when that is another thread, at the level the CPU records for it
+(`current_level`, § Time Slice Policy). The dispatch that takes a thread records its level under
+the CPU's lock, before `schedule()` names it current and releases that lock: the level the queue
+counted it at, its RT queue's, or a pass's level where the dispatch switches to the passed thread
+without a dequeue. A link another CPU makes before the dispatch's flip therefore counts the thread
+the dispatch took, and the flip and the re-record a change of the thread's priority forces record
+its level again.
+While a thread at the tail is due:
 
 - a dispatch takes the first thread behind the segment instead of the head (`dequeue_highest`);
 - no pass is switched to directly (`pass_runs_next`, § Thread Assignment): it links into the
@@ -1143,11 +1152,11 @@ re-check under the locks refuses (`PullOutcome::RuleFailed`) because, between th
 the target's ranks and the re-check, a thread was linked on the target, a dispatch there recorded a
 higher level, or the target recorded again the level of its running thread that a priority change
 raised (`preempt_if_outranked`), adds a tick, since a push that found a target leaves the cursor
-where it was. One that such a dispatch or record on the target overtakes adds the bound again, now
-on the target: a dispatch records its level after it releases its run-queue lock
-(`mark_dispatched`), and a priority change of the running thread leaves its old level recorded
-until the target's next return to user mode records it again, so a push can read a level the
-target is leaving, move the thread there, and find it waiting again, where
+where it was. One that a link or a record on the target overtakes adds the bound again, now on the
+target: a thread linked there after the move, at a level above the moved thread's, is dispatched
+ahead of it, and a priority change of the running thread leaves its old level recorded until the
+target's next return to user mode records it again, so a push can read a level the target is
+leaving, move the thread there, and find it waiting again, where
 that CPU's pushes move it on from its own cursor, within one tick up to 129 CPUs and
 ceil((n - 1) / 128) ticks above. A tick pushes one thread, so each movable waiting thread that the
 pushes take first adds a tick too, and so does a priority change of the running thread, whose stale
@@ -1470,21 +1479,27 @@ wake flag, precedes the idle loop's dispatch
 ([scheduling-internals.md](scheduling-internals.md#wake-protocol-invariants) § Wake Protocol
 Invariants).
 
-A change of a running thread's priority reaches its CPU through that mask.
-`sys_thread_set_priority` writes `priority` and reads `state` under the thread's `sched_lock`,
-and every site that records a level from a thread's `priority` holds the same lock and makes the
-thread `Running` in the same critical section: `schedule()`'s dispatch flip, under the incoming
-thread's lock, and its same-thread re-mark and the decision's re-record below, under the running
-thread's. The other records read no thread's priority: the idle level, and `sched::enter`'s boot
-dispatch of init, before any other thread exists. So a record after the change reads the new
-priority, and a change after a record finds the thread `Running`. The change then marks the
-level of the CPU its `preferred_cpu` names (the CPU running it, written with the flip under the
-same lock) stale before it releases the lock: `PerCpuScheduler::mark_level_stale` stores every
-bit in `outranking`, which no level's mask has. It then prods the CPU, a no-op for the caller's
-own. The next return to user mode there with any thread queued hits. The decision re-records the
-level from `priority` under the thread's `sched_lock` and decides again, so a thread lowered
-below a queued one yields at that return. A later dispatch overwrites the mark with the incoming
-thread's level, read under that thread's lock.
+A change of a running thread's priority reaches its CPU through that mask. `sys_thread_set_priority`
+writes `priority` and reads `state` under the thread's `sched_lock`, and every record of the level a
+thread runs at, each of which also stores `outranking`, holds the same lock and makes the thread
+`Running` in the same critical section: `schedule()`'s dispatch flip, under the incoming thread's
+lock, and its same-thread re-mark and the decision's re-record below, under the running thread's.
+The other records hold no thread's `sched_lock`: the idle level; `sched::enter`'s boot dispatch of
+init, before any other thread exists; and the dispatch's first record of the thread it takes, under
+the CPU's run-queue lock before it names the thread current (§ Run Queue Structure), of the level
+the queue counted it at, its RT queue's, or the level a pass's reservation read, which stores no
+`outranking`. That first record is always replaced before any thread runs on the CPU: every path out
+of the dispatch ends in the flip or the same-thread re-mark, which record the level again from
+`priority` under the thread's lock, or in the idle level, and a change made after the first record's
+level was read finds the thread still `Ready` and is read by the flip. So a flip, re-mark or
+re-record after the change reads the new priority, and a change after one finds the thread
+`Running`. The change then marks the level of the CPU its `preferred_cpu` names (the CPU running it,
+written with the flip under the same lock) stale before it releases the lock:
+`PerCpuScheduler::mark_level_stale` stores every bit in `outranking`, which no level's mask has. It
+then prods the CPU, a no-op for the caller's own. The next return to user mode there with any thread
+queued hits. The decision re-records the level from `priority` under the thread's `sched_lock` and
+decides again, so a thread lowered below a queued one yields at that return. A later dispatch
+overwrites the mark with the incoming thread's level, read under that thread's lock.
 
 A CPU decides at every return to user mode that can follow a link with no wake IPI pending
 (`sched::preempt_if_outranked`), and when a queued thread outranks the running one it calls

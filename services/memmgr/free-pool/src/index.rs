@@ -17,6 +17,13 @@
 //! storage the table keeps working with longer chains: bucket storage tunes
 //! lookup cost and bounds no capacity. See
 //! `services/memmgr/docs/memory-pool.md` § Per-Process Tracking.
+//!
+//! The ledger keeps a second instance over bucket storage of its own, the
+//! grant index: one [`Node::Grant`] link per grant, filed under the
+//! [`grant_key`] of its owner's badge and its region id. Two links can share
+//! a key, so that index finds a link by its fields
+//! ([`ProcessIndex::find_by`]) and unindexes it by its slot
+//! ([`ProcessIndex::remove_slot`]).
 
 use syscall_abi::PAGE_SIZE;
 
@@ -55,8 +62,11 @@ const fn hash(badge: u64) -> u64
 
 /// The key the index files a slot under: a record's badge, the badge a
 /// handle state's node handles carry, or the badge a memory object's handles
-/// carry; `None` for any other payload. One key
-/// names one slot: the owner draws each new key off every key in use.
+/// carry; in the grant index, a grant link's [`grant_key`]; `None` for any
+/// other payload. One key of a record, a handle state or an object names one
+/// slot: the owner draws each new key off every key in use. Grant keys can
+/// collide, so the grant index finds a link by its fields
+/// ([`ProcessIndex::find_by`]).
 #[must_use]
 pub const fn key_of(node: &Node) -> Option<u64>
 {
@@ -65,11 +75,14 @@ pub const fn key_of(node: &Node) -> Option<u64>
         Node::Process(rec) => Some(rec.badge),
         Node::Handle(h) => Some(h.key),
         Node::Object(o) => Some(o.key),
+        Node::Grant(g) => Some(grant_key(g.owner, g.region_id)),
         Node::Free
         | Node::ZeroFrame(_)
         | Node::Reclaim(_)
         | Node::Cache(_)
         | Node::Cells(_)
+        | Node::Badge(_)
+        | Node::Owned(_)
         | Node::Holder(_)
         | Node::Run(_)
         | Node::Pooled(_)
@@ -84,6 +97,14 @@ pub const fn key_of(node: &Node) -> Option<u64>
         | Node::Limit(_)
         | Node::Disk(_) => None,
     }
+}
+
+/// The key the grant index files the grant `region_id` of the process
+/// `owner` under: the two mixed into one word, which two grants can share.
+#[must_use]
+pub const fn grant_key(owner: u64, region_id: u64) -> u64
+{
+    owner ^ region_id.rotate_left(32)
 }
 
 /// The index state: bucket storage plus the linear-hash split state.
@@ -270,21 +291,6 @@ impl<W: WordStore> ProcessIndex<W>
         None
     }
 
-    /// Call `f` with every indexed slot (record or handle state), bucket by
-    /// bucket.
-    pub fn for_each<S: SlotStore>(&self, arena: &Arena<S>, mut f: impl FnMut(NodeIdx))
-    {
-        for bucket in 0..self.buckets().min(self.capacity)
-        {
-            let mut cur = self.head(bucket);
-            while cur != NODE_NULL
-            {
-                f(cur);
-                cur = arena.get(cur).next;
-            }
-        }
-    }
-
     /// Index the keyed slot `idx` (a record or a handle state, [`key_of`],
     /// whose key no indexed slot shares). Returns `false`, indexing nothing,
     /// when the index has no bucket storage or the slot holds no key.
@@ -342,6 +348,75 @@ impl<W: WordStore> ProcessIndex<W>
             cur = slot.next;
         }
         None
+    }
+
+    /// The first slot filed under `key` whose payload `matches` accepts: for
+    /// an index whose keys two slots can share (the grant index,
+    /// [`grant_key`]), whose caller tells its slot by its fields.
+    #[must_use]
+    pub fn find_by<S: SlotStore>(
+        &self,
+        arena: &Arena<S>,
+        key: u64,
+        matches: impl Fn(&Node) -> bool,
+    ) -> Option<NodeIdx>
+    {
+        if self.capacity == 0
+        {
+            return None;
+        }
+        let mut cur = self.head(self.bucket_of(key));
+        while cur != NODE_NULL
+        {
+            let slot = arena.get(cur);
+            if key_of(&slot.node) == Some(key) && matches(&slot.node)
+            {
+                return Some(cur);
+            }
+            cur = slot.next;
+        }
+        None
+    }
+
+    /// Unindex the slot `idx`, filed under `key`, returning whether it was
+    /// indexed. For an index whose keys two slots can share, where removal by
+    /// key alone could take another slot ([`ProcessIndex::find_by`]).
+    pub fn remove_slot<S: SlotStore>(
+        &mut self,
+        arena: &mut Arena<S>,
+        key: u64,
+        idx: NodeIdx,
+    ) -> bool
+    {
+        if self.capacity == 0
+        {
+            return false;
+        }
+        let b = self.bucket_of(key);
+        let mut prev = NODE_NULL;
+        let mut cur = self.head(b);
+        while cur != NODE_NULL
+        {
+            let next = arena.get(cur).next;
+            if cur == idx
+            {
+                if prev == NODE_NULL
+                {
+                    self.set_head(b, next);
+                }
+                else
+                {
+                    arena.set_next(prev, next);
+                }
+                arena.set_next(cur, NODE_NULL);
+                // The slot being unlinked was counted, so `count` is above zero.
+                self.count = self.count.saturating_sub(1);
+                return true;
+            }
+            prev = cur;
+            cur = next;
+        }
+        false
     }
 
     /// Split buckets while the load exceeds [`MAX_LOAD`] and storage allows.
@@ -428,7 +503,7 @@ mod tests
         Node::Process(ProcessRecord {
             badge,
             frame_head: NODE_NULL,
-            region_head: NODE_NULL,
+            region_root: NODE_NULL,
             caps: NODE_NULL,
             region_ids: crate::arena::RegionIds::FIRST,
             budget: NODE_NULL,
@@ -458,6 +533,105 @@ mod tests
         let idx = a.alloc(record(badge), NODE_NULL).unwrap();
         assert!(ix.insert(a, idx));
         idx
+    }
+
+    fn grant(owner: u64, region_id: u64) -> Node
+    {
+        Node::Grant(crate::arena::GrantLink {
+            owner,
+            region_id,
+            frame: NODE_NULL,
+            sealed: false,
+        })
+    }
+
+    fn insert_grant(
+        a: &mut Arena<VecStore>,
+        ix: &mut ProcessIndex<VecWords>,
+        owner: u64,
+        region_id: u64,
+    ) -> NodeIdx
+    {
+        if a.free_count() == 0
+        {
+            // SAFETY: VecStore grows on write.
+            unsafe { a.add_page() };
+        }
+        if ix.wants_page()
+        {
+            // SAFETY: VecWords grows on write.
+            unsafe { ix.add_page(a) };
+        }
+        let idx = a.alloc(grant(owner, region_id), NODE_NULL).unwrap();
+        assert!(ix.insert(a, idx));
+        idx
+    }
+
+    fn find_grant(
+        a: &Arena<VecStore>,
+        ix: &ProcessIndex<VecWords>,
+        owner: u64,
+        region_id: u64,
+    ) -> Option<NodeIdx>
+    {
+        ix.find_by(
+            a,
+            grant_key(owner, region_id),
+            |n| matches!(n, Node::Grant(g) if g.owner == owner && g.region_id == region_id),
+        )
+    }
+
+    // The defect caught: two grant links whose keys collide confused, a link
+    // lost or found twice when its bucket splits, or a removal by slot that
+    // takes another link of the same key or leaves the count wrong.
+    #[test]
+    fn grant_links_sharing_a_key_are_told_apart_across_splits()
+    {
+        let (mut a, mut ix) = setup();
+        let mut links = Vec::new();
+        for i in 1..=3000u64
+        {
+            let (owner, id) = (i % 7 + 1, i);
+            links.push((owner, id, insert_grant(&mut a, &mut ix, owner, id)));
+            // A second owner whose link of another id has the same key.
+            if i % 5 == 0
+            {
+                let other_id = i + 1_000_000;
+                let owner2 = owner ^ id.rotate_left(32) ^ other_id.rotate_left(32);
+                assert_eq!(grant_key(owner2, other_id), grant_key(owner, id));
+                links.push((
+                    owner2,
+                    other_id,
+                    insert_grant(&mut a, &mut ix, owner2, other_id),
+                ));
+            }
+        }
+        assert!(ix.buckets() > BUCKETS_PER_PAGE);
+        assert_eq!(ix.len(), links.len() as u64);
+        for &(owner, id, idx) in &links
+        {
+            assert_eq!(find_grant(&a, &ix, owner, id), Some(idx));
+        }
+        // Remove every other link by its slot, colliding pairs among them.
+        let (gone, kept): (Vec<_>, Vec<_>) =
+            links.iter().enumerate().partition(|(n, _)| n % 2 == 0);
+        for &(_, &(owner, id, idx)) in &gone
+        {
+            assert!(ix.remove_slot(&mut a, grant_key(owner, id), idx));
+            assert!(!ix.remove_slot(&mut a, grant_key(owner, id), idx));
+        }
+        assert_eq!(ix.len(), kept.len() as u64);
+        for &(_, &(owner, id, _)) in &gone
+        {
+            assert_eq!(find_grant(&a, &ix, owner, id), None);
+        }
+        for &(_, &(owner, id, idx)) in &kept
+        {
+            assert_eq!(find_grant(&a, &ix, owner, id), Some(idx));
+        }
+        // An index with no bucket storage finds and removes nothing.
+        let (b, empty) = setup();
+        assert_eq!(find_grant(&b, &empty, 1, 1), None);
     }
 
     #[test]
@@ -516,9 +690,7 @@ mod tests
         {
             assert_eq!(ix.find(&a, b), Some(s));
         }
-        let mut seen = 0;
-        ix.for_each(&a, |_| seen += 1);
-        assert_eq!(seen, 3);
+        assert_eq!(ix.len(), 3);
     }
 
     #[test]
@@ -538,19 +710,19 @@ mod tests
     }
 
     #[test]
-    fn for_each_visits_every_record_once_across_bucket_splits()
+    fn every_record_stays_found_once_across_bucket_splits()
     {
         let (mut a, mut ix) = setup();
         let n = BUCKETS_PER_PAGE * MAX_LOAD * 3;
-        let mut slots: Vec<NodeIdx> = (1..=n).map(|b| insert(&mut a, &mut ix, b)).collect();
+        let slots: Vec<NodeIdx> = (1..=n).map(|b| insert(&mut a, &mut ix, b)).collect();
         assert!(ix.buckets() > BUCKETS_PER_PAGE);
-        let gone = ix.remove(&mut a, 5).unwrap();
-        slots.retain(|&s| s != gone);
-        let mut seen = Vec::new();
-        ix.for_each(&a, |idx| seen.push(idx));
-        seen.sort_unstable();
-        slots.sort_unstable();
-        assert_eq!(seen, slots);
+        assert_eq!(ix.remove(&mut a, 5), Some(slots[4]));
+        for (badge, &slot) in (1..=n).zip(&slots)
+        {
+            let want = (badge != 5).then_some(slot);
+            assert_eq!(ix.find(&a, badge), want);
+        }
+        assert_eq!(ix.len(), n - 1);
     }
 
     #[test]

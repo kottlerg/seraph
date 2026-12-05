@@ -681,10 +681,16 @@ impl RestartCtx
     }
 
     /// Record a log-sink instance of `kind` created at `created_ns`, whose
-    /// bootstrap round was served now.
+    /// bootstrap round was served now. With no open Notification svcmgr
+    /// reads none of its steps, so the kill does not watch it past its round
+    /// (`SinkStart::without_steps`).
     pub(crate) fn sink_started(&self, kind: Kind, created_ns: u64)
     {
         let mut start = SinkStart::new(kind, self.init_logd.get(), created_ns);
+        if self.sink_open_notification == 0
+        {
+            start = start.without_steps();
+        }
         start.round_served(crate::now_ns());
         self.sink_start.set(Some(start));
     }
@@ -752,7 +758,7 @@ pub fn handle_death(
     // svcmgr writes this death's lines once the new instance has started and
     // been served its bootstrap round. When no instance follows, it writes
     // them at once with the down lines (`permanent_death_outcome`): logged
-    // while init-logd may still serve the endpoint, else printed on the
+    // while svcmgr knows init-logd serves the endpoint, else printed on the
     // serial driver.
     //
     // A line svcmgr wrote while the dead instance received nothing (one
@@ -887,7 +893,7 @@ pub fn handle_death(
 /// until a next instance runs, then the death's held lines and its own, as
 /// [`handle_death`] writes them; when none follows it writes them at once
 /// with the given-up line and the last line, as [`permanent_death_outcome`]
-/// writes them: logged while init-logd may still serve the log endpoint,
+/// writes them: logged while svcmgr knows init-logd serves the log endpoint,
 /// printed on the serial driver otherwise. `None` when
 /// the service waits for nothing, or `retry` does not reach its wait
 /// ([`Retry::applies_to`]).

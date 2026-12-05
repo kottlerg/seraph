@@ -10,7 +10,8 @@
 //! with the parser a comparison reads it back with ([`Report`],
 //! [`parse_line`]), the windows of a window row ([`WindowShape`]), and the
 //! check that a window whose CPU may halt counted its elapsed time
-//! ([`CycleRate`]). `shared/bench/README.md` specifies the line.
+//! ([`CycleRate`]), and the rate of concurrent workers' own spans
+//! ([`SpanTally`]). `shared/bench/README.md` specifies the line.
 //!
 //! `no_std`, no allocation. The architecture-specific counter reads live under
 //! `arch/`, built with the default `counters` feature, which adds the
@@ -27,6 +28,7 @@ mod counters;
 mod events;
 mod line;
 mod rate;
+mod spans;
 mod stats;
 mod window;
 
@@ -42,5 +44,6 @@ pub use line::{
     IDLE_HALTS, LineError, ParseError, Parsed, RESERVED_KEYS, Report, TAG, Unit, Value, parse_line,
 };
 pub use rate::{CycleRate, RATE_SLACK_MICROS, RATE_TOLERANCE_PERCENT};
+pub use spans::{Span, SpanError, SpanTally};
 pub use stats::{Samples, Summary, summarize};
 pub use window::{HALTED, MOVED, WINDOW_OPS, WINDOW_OPS_KEY, WindowEnd, WindowShape, WindowTally};

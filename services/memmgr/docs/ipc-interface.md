@@ -36,8 +36,9 @@ Two privilege classes:
 
 - **Procmgr-only** labels (`REGISTER_PROCESS`, `PROCESS_DIED`,
   `DONATE_MEMORY_CAPS`, `DELEGATE_ASPACE`, `MAKE_RESIDENT`,
-  `MAKE_PRIVATE`, `CAPTURE_CHUNKS`, `MARK_CHECKPOINT`, `MARK_NO_LEND`) are callable only
-  over the cap that init transfers to procmgr at procmgr's bootstrap round. memmgr
+  `MAKE_PRIVATE`, `CAPTURE_CHUNKS`, `MARK_CHECKPOINT`, `MARK_NO_LEND`,
+  `QUERY_RESIDENCY`) are callable only over the cap that init transfers to procmgr at procmgr's
+  bootstrap round. memmgr
   identifies this cap by badge and rejects procmgr-only calls received over
   any other badged cap, replying `UNAUTHORIZED`.
 - **Universal** labels (`REQUEST_MEMORY_CAPS`, `RELEASE_MEMORY_CAPS`,
@@ -468,8 +469,12 @@ to record alongside the cap and forward in the eventual `PROCESS_DIED`.
 
 Procmgr signals process death. memmgr looks up the per-process tracking entry
 by badge, deletes the process's `REGISTER_PRESSURE` cap, takes back every
-Memory cap memmgr has issued to that process, and runs coalescing (see
-[`memory-pool.md`](memory-pool.md) §"Reclamation"). A frame another process
+Memory cap memmgr has issued to that process, each run merging with its free
+neighbours as it joins the pool, and frees the entry, one bounded batch per
+call: the reply says whether the entry is left, and procmgr calls again until
+it is gone (see [`memory-pool.md`](memory-pool.md) §"Reclamation"). From the
+first call on, every other request naming the badge, or a node handle state
+the process owns, finds nothing, as once the entry is gone. A frame another process
 can still reach, through a capability to it, a kernel object retyped from it,
 or a user mapping of it, waits on memmgr's deferred list rather than joining
 the free pool, until a later recheck finds it unreachable. Privilege:
@@ -494,6 +499,7 @@ IPC. Idempotent on stale badges (already-reaped or never-registered).
 | Field | Value |
 |---|---|
 | label | 0 (success) |
+| data[0] | `TEARDOWN_MORE` (1) while the entry is left, the next call going on with it; `0` once it is gone and its memory is back |
 
 **Reply (error):**
 
@@ -508,7 +514,13 @@ IPC. Idempotent on stale badges (already-reaped or never-registered).
 | 5 | `UNAUTHORIZED` | Caller is not procmgr |
 
 `PROCESS_DIED` for an unknown badge is not an error — memmgr returns
-success. Reclamation is idempotent.
+success with `data[0]` `0`. Reclamation is idempotent. One call holds
+memmgr's ledger lock for at most one batch of `TEARDOWN_STEPS` steps and
+`TEARDOWN_WINDOWS` mapping-count windows
+([docs/limits.md](../../../docs/limits.md) § memmgr), so a process however
+large is torn down over several calls, between which memmgr serves every
+other request. procmgr repeats the call, and an interrupted one, until
+`data[0]` is `0`, so its reply still means the memory is back.
 
 **When procmgr sends it.** procmgr sends `PROCESS_DIED` after its teardown of
 the process, except for a started process created with
@@ -580,16 +592,17 @@ AP-trampoline frame, and boot-module ELF sources. See
 |---|---|---|
 | 5 | `UNAUTHORIZED` | Caller is not procmgr; every transferred cap is deleted and none is counted |
 
-A procmgr donation always succeeds. memmgr validates each cap with
-`cap_info`; a cap that is not a Memory cap or lacks a required right is
-deleted and not counted. Each accepted cap is owned by memmgr for the rest of its life: it
-is added to `pool_total` (see Label 6) at its whole size, read with `cap_info`
-(a page count of any width), and placed in the free pool, coalescing where
-possible. When no arena node is free outside the arena's reserve and none can
-be carved, the run takes the reserved node; it stays owned and counted but
-out of circulation only when that reserve is already spent and the arena
-cannot grow (see [`memory-pool.md`](memory-pool.md) §"Free-Pool Data
-Structure").
+A procmgr donation always succeeds. memmgr validates each cap with `cap_info`; a
+cap that is not a Memory cap or lacks a required right is deleted and not
+counted. Each accepted cap is owned by memmgr for the rest of its life: it is
+added to `pool_total` (see Label 6) at its whole size, read with `cap_info` (a
+page count of any width), and placed in the free pool, coalescing where
+possible, or on the deferred list while another capability or a kernel object
+still reaches it (see [`memory-pool.md`](memory-pool.md) §"Pool Ingest"). When
+no arena node is free outside the arena's reserve and none can be carved, the
+run takes the reserved node; it stays owned and counted but out of circulation
+only when that reserve is already spent and the arena cannot grow (see
+[`memory-pool.md`](memory-pool.md) §"Free-Pool Data Structure").
 
 ### Label 6: `QUERY_POOL_STATUS`
 
@@ -608,7 +621,7 @@ universal — returns aggregate counts only, no caps and no state change.
 | data[1] | `kernel_reserved_bytes` — the fixed kernel reserve |
 | data[2] | `pool_total_bytes` — every page memmgr owns (free runs, in-use arenas, reap donations); monotonic |
 | data[3] | `free_bytes` — subset of `pool_total_bytes` in free runs, lent to no process |
-| data[4] | `deferred_bytes` — subset of `pool_total_bytes` reclaimed but held out of the free runs while another process can still reach it |
+| data[4] | `deferred_bytes` — subset of `pool_total_bytes` reclaimed or donated but held out of the free runs while another process can still reach it |
 | data[5] | `largest_free_bytes` — the largest single free run, the most one `REQUIRE_CONTIGUOUS` grant can take; 0 when the pool is empty |
 | data[6] | `reserve_bytes` — the system reserve: the free pages only a charge to a reserve node may take ([`memory-pool.md`](memory-pool.md) § Distribution policy) |
 | data[7] | `pressure` — the memory-pressure level: 0 `PRESSURE_NORMAL`, 1 `PRESSURE_LOW`, 2 `PRESSURE_CRITICAL`, at or below the growth floor ([`memory-pool.md`](memory-pool.md) § Memory pressure) |
@@ -624,29 +637,37 @@ universal — returns aggregate counts only, no caps and no state change.
 | data[17] | `uncommitted_free_bytes` — the free pages outside `promised`, which every admission but a commitment's reads and the pressure level is computed from: the lesser of `data[3]` plus `data[15]` less `data[8]`, and `data[3]`; `data[3]` less `data[8]` while `data[15]` is `0` ([`memory-pool.md`](memory-pool.md#commit) § Commit, Promised); it reads `data[3]` less the run of a cache refill in flight, a part of `data[23]` no selection reaches until the refill ends ([`memory-pool.md`](memory-pool.md#per-cpu-caches) § Per-CPU caches) |
 | data[18] | `committed_swapped_bytes` — the part of `data[8]` the evicted chunks of committed regions hold for their restores: the subset of `data[10]` in committed regions, which `promised` holds again once a chunk holds no frame of its own ([`memory-pool.md`](memory-pool.md#commit) § Commit, Overcommit); the rest of `data[8]` is the commitments' pages never backed or discarded and their page-table and metadata bounds |
 | data[19] | `cspace_used_slots` — the used slots of memmgr's own `CSpace` (`CAP_INFO_CSPACE_USED`), a count, not bytes: the caps memmgr holds, its free runs' and grants' among them, so a cap it kept by mistake raises it for good ([`memory-pool.md`](memory-pool.md#cspace-headroom) § CSpace headroom; § Capability Transfer) |
-| data[20] | `metadata_bytes` — subset of `pool_total_bytes` memmgr holds as its own metadata, charged to no node: its arena's pages, its process index's and its swap slot map's, the zero frames it keeps, its receive threads' runs, and the pages it retyped into its own page tables, `CSpace` growth and eviction worker ([`memory-pool.md`](memory-pool.md#metadata-arena) § Metadata Arena); none goes back to the free runs but a zero frame a refused request took |
+| data[20] | `metadata_bytes` — subset of `pool_total_bytes` memmgr holds as its own metadata, charged to no node: its arena's pages, its process and grant indexes' and its swap slot map's, the zero frames it keeps, its receive threads' runs, and the pages it retyped into its own page tables, `CSpace` growth and eviction worker ([`memory-pool.md`](memory-pool.md#metadata-arena) § Metadata Arena); none goes back to the free runs but a zero frame a refused request took |
 | data[21] | `held_bytes` — subset of `pool_total_bytes` the frame records of processes and memory objects hold, each charged to a budget node: grants and page-table donations, the runs backing regions, a copy a make-private drew, and an object's frames, and a grant's runs while memmgr zeroes them, before a record holds them ([`memory-pool.md`](memory-pool.md#concurrency) § Concurrency, A grant's zero); a run on the deferred list or in the store is not counted ([`memory-pool.md`](memory-pool.md#per-process-tracking) § Per-Process Tracking) |
 | data[22] | `draw_short` — 1 while a committed draw has found too few free pages since the draw room (`data[16]`) last opened, which keeps memmgr evicting for frames until it opens again, and 0 from the turn that ends with it open; read with `data[16]` in the one reply. It is that latch alone: with it 0, memmgr may still evict while `data[3]` is below `data[8]` ([`memory-pool.md`](memory-pool.md#commit) § Commit, Overcommit) |
 | data[23] | `cached_bytes` — subset of `data[3]` the receive threads' caches hold: free runs of exactly `DEMAND_CHUNK_PAGES` pages, owned, mapped nowhere and charged to no node, a multiple of `DEMAND_CHUNK_BYTES`; drained into the free runs below `PRESSURE_NORMAL` and before a selection fails ([`memory-pool.md`](memory-pool.md#per-cpu-caches) § Per-CPU caches) |
-| data[24] | `ledger_contended` — the takes of memmgr's ledger lock that found it held, a count that only moves up, wrapping ([`memory-pool.md`](memory-pool.md#concurrency) § Concurrency) |
+| data[24] | `ledger_contended` — the exclusive takes of memmgr's ledger lock that found it held, or held shared, a count that only moves up, wrapping ([`memory-pool.md`](memory-pool.md#concurrency) § Concurrency) |
 | data[25] | `ledger_spins` — the spin iterations those takes made until the lock served them, a count that only moves up, wrapping |
 | data[26] | `stripe_contended` — the takes of a per-process stripe lock that found it held, a count that only moves up, wrapping |
 | data[27] | `stripe_spins` — the spin iterations those takes made, a count that only moves up, wrapping |
 | data[28] | `restores` — the times memmgr made an evicted chunk resident for a fault or a `SWAP_RESTORE`, a count that only moves up, wrapping ([`memory-pool.md`](memory-pool.md#concurrency) § Concurrency) |
 | data[29] | `restore_held_us` — the microseconds those restores held the ledger lock: a restore's sections that admit it, select and record its runs, and complete or undo it, its fill and map running with the lock released, and a remap's whole; a sum that only moves up, wrapping |
 | data[30] | `lent_swapped_bytes` — the part of `data[10]` in the chunks of uncommitted regions lent to the committed draws: evicted for a committed draw that found too few free pages while the restore headroom the committed draws leave was short of `data[6]`; `data[11]` counts them and `data[16]`'s floor does not, and a lent chunk's restore is a committed draw ([`memory-pool.md`](memory-pool.md#eviction) § Eviction, Lent chunks) |
-| data[31] | `fault_take_holds` — the holds of memmgr's ledger lock by a demand fault until its map: the selection and record of its run, the funding of its map, an undo, and the one hold of a fault that maps nothing, with its turn's tail; a count that only moves up, wrapping ([`memory-pool.md`](memory-pool.md#concurrency) § Concurrency) |
+| data[31] | `fault_take_holds` — the exclusive holds of memmgr's ledger lock by a demand fault until its map: the selection and record of its run, the funding of its map, an undo, and the one hold of a fault that maps nothing, with its turn's tail; a count that only moves up, wrapping ([`memory-pool.md`](memory-pool.md#concurrency) § Concurrency) |
 | data[32] | `fault_take_timed` — the holds of `data[31]` that memmgr timed: one hold in 16 on average, picked at random as it is taken; a count that only moves up, wrapping |
 | data[33] | `fault_take_timed_ticks` — the ticks the holds of `data[32]` lasted, a sum that only moves up, wrapping: ticks of the cycle counter of the CPU that held the lock (`rdtsc` on x86-64, `cycle` on RISC-V), each hold taken and released on one CPU, which a reader converts at a rate it measures; `data[33]` / `data[32]` is the mean hold, and that mean times `data[31]` the time the kind held the lock |
-| data[34] | `fault_end_holds` — the holds by a demand fault after its map: the unpin of its chunk and its turn's tail; a count that only moves up, wrapping |
+| data[34] | `fault_end_holds` — the exclusive holds by a demand fault after its map: the unpin of its chunk and its turn's tail; a count that only moves up, wrapping |
 | data[35] | `fault_end_timed` — the holds of `data[34]` that memmgr timed, as `data[32]` |
 | data[36] | `fault_end_timed_ticks` — the ticks those timed holds lasted, as `data[33]` |
 | data[37] | `refill_holds` — the holds by a cache refill, from its reply's send to its end ([`memory-pool.md`](memory-pool.md#per-cpu-caches) § Per-CPU caches); a count that only moves up, wrapping |
 | data[38] | `refill_timed` — the holds of `data[37]` that memmgr timed, as `data[32]` |
 | data[39] | `refill_timed_ticks` — the ticks those timed holds lasted, as `data[33]` |
-| data[40] | `other_holds` — every other hold of the ledger lock; a count that only moves up, wrapping |
+| data[40] | `other_holds` — every other exclusive hold of the ledger lock; a count that only moves up, wrapping |
 | data[41] | `other_timed` — the holds of `data[40]` that memmgr timed, as `data[32]` |
 | data[42] | `other_timed_ticks` — the ticks those timed holds lasted, as `data[33]` |
+| data[43] | `fault_take_shared_holds` — the shared holds of the ledger lock by a demand fault until its map: the record of its run, from its thread's cache, and its charge; a count that only moves up, wrapping ([`memory-pool.md`](memory-pool.md#concurrency) § Concurrency) |
+| data[44] | `fault_take_shared_timed` — the holds of `data[43]` that memmgr timed, as `data[32]` |
+| data[45] | `fault_take_shared_timed_ticks` — the ticks those timed holds lasted, as `data[33]` |
+| data[46] | `fault_end_shared_holds` — the shared holds by a demand fault after its map: the unpin of its chunk and the read of its turn's tail for work; a count that only moves up, wrapping |
+| data[47] | `fault_end_shared_timed` — the holds of `data[46]` that memmgr timed, as `data[32]` |
+| data[48] | `fault_end_shared_timed_ticks` — the ticks those timed holds lasted, as `data[33]` |
+| data[49] | `shared_contended` — the shared takes of the ledger lock that found an exclusive take served or holding it, a count that only moves up, wrapping |
+| data[50] | `shared_spins` — the spin iterations those takes made until the exclusive hold ended, a count that only moves up, wrapping |
 
 The all-RAM-accounted identity is `data[0] == data[1] + data[2]`: every page
 is either fixed kernel reserve or in memmgr's pool. `pool_total` counts owned
@@ -655,9 +676,9 @@ reclamation. `free_bytes` (`data[3]`) is the byte count currently in free
 runs: it falls as `REQUEST_MEMORY_CAPS` lends pages and rises as
 `PROCESS_DIED`, `RELEASE_MEMORY_CAPS`, `UNREGISTER_REGION`, `SHRINK_REGION`
 and `DISCARD_RANGE` return them. `deferred_bytes` (`data[4]`) is the byte
-count those took back but
-hold on the deferred list, because another process can still reach the
-frames (see [`memory-pool.md`](memory-pool.md) §"Reclamation"); it falls as
+count those took back, and `DONATE_MEMORY_CAPS` gave, but hold on the
+deferred list, because another process can still reach the frames (see
+[`memory-pool.md`](memory-pool.md) §"Reclamation"); it falls as
 a later recheck moves them to the free runs. A caller asserting that a dead
 process's pages were reclaimed polls `data[3] + data[9] - data[10]`, the
 free total net of eviction, back to its pre-spawn baseline, and `data[4]`
@@ -711,13 +732,13 @@ zero) has found pages memmgr lost. Each of the five accounts is kept as a
 running sum, so the reply costs no walk.
 `cached_bytes` (`data[23]`) is part of `data[3]`, so no identity above moves
 when a free run enters or leaves a cache. `data[24]` to `data[29]`, and
-`data[31]` to `data[42]`, measure memmgr's locks: a reader takes two
+`data[31]` to `data[50]`, measure memmgr's locks: a reader takes two
 replies around a workload and reads the differences, the lock waits against
 the faults served, and the restores' hold and the holds of each kind against
 the time elapsed. memmgr times a sample of the holds, not each, so that the
 timing costs the holds a sixteenth of what timing every one would; the
 sample's mean hold stands for the kind's.
-`data[3]` to `data[42]` are appended after the identity terms;
+`data[3]` to `data[50]` are appended after the identity terms;
 readers needing only the identity may ignore them.
 
 ### Label 7: `REGISTER_REGION`
@@ -825,16 +846,25 @@ mid-life — e.g. ruststd freeing a joined thread's guarded stack.
 | data[0] | `va_base` (must equal the registered base) |
 | data[1] | `len_bytes` (must equal the registered length) |
 
-memmgr finds the exact-match region and tears the whole span down in one
-`mem_unmap_reclaim` call against the caller's delegated `AddressSpace`: the
-kernel clears the span's leaf PTEs and returns the now-empty intermediate page
-tables to that address space's PT growth budget (observable via
-`CAP_INFO_ASPACE_PT_BUDGET`; see
+memmgr takes the region from its top, at most `REGION_SPAN_CHUNKS` (64) demand chunks, 4 MiB, a
+call, so a call's hold of memmgr's ledger lock is bounded whatever the region's size
+([docs/limits.md](../../../docs/limits.md) § memmgr). Each call tears its span down in one
+`mem_unmap_reclaim` call against the caller's delegated `AddressSpace`: the kernel clears the
+span's leaf PTEs and returns the intermediate page tables it leaves empty to that address space's
+PT growth budget (observable via `CAP_INFO_ASPACE_PT_BUDGET`; see
 [docs/capability-model.md](../../../docs/capability-model.md)
 §"Address-space and CSpace growth budgets") under a single coarse TLB shootdown (plus one span
-invalidation each time the cleared frames overflow the kernel's frame-map release batch).
-memmgr then removes the region and frees its chunk table, returning each run on it to the free
-pool (see [`memory-pool.md`](memory-pool.md) §"Reclamation"). The region
+invalidation each time the cleared frames overflow the kernel's frame-map release batch); a table
+the span shares with the pages below it is returned by the call that clears the last of them.
+memmgr then cuts the span's chunks from the region's chunk table, returning each run on them to
+the free pool (see [`memory-pool.md`](memory-pool.md) §"Reclamation"), and lowers the region's
+length to the span's base; the call that cuts the last span removes the region and frees its
+table. A call that leaves part of the region marks it: the marked region takes no
+`EXTEND_REGION`, `SHRINK_REGION` or `DISCARD_RANGE` (each refuses it as no region), and the
+next call names the same `[va_base, len)`, which matches the marked region based at `va_base`
+whatever length it has been cut to. The caller sends the same request again until the reply's
+`data[0]` is 0; a repeat after an interrupted call that memmgr carried out goes on from where it
+stopped, or, once the region is gone, is refused with `INVALID_ARGUMENT`. The region
 occupies its own VA surface, so the span unmap touches only frames memmgr
 backed on fault; frames the caller mapped itself (e.g. `REQUEST_MEMORY_CAPS`
 grants) live on a disjoint surface and are untouched. The frames return to the
@@ -843,13 +873,14 @@ Unregistering an attachment (§ Label 28) detaches it: its own copies of pages
 return to the pool, its object's frames stay with the object, and its
 commitment is released.
 
-**Reply (success):** `label` 0.
+**Reply (success):** `label` 0, `data[0]` the region's length left: 0 once the region is
+removed, otherwise the length the region keeps, the top of the span the next call takes.
 
 **Error codes:**
 
 | Code | Name | Meaning |
 |---|---|---|
-| 4 | `INVALID_ARGUMENT` | Unknown badge, or no region matches `[va_base, len)` exactly |
+| 4 | `INVALID_ARGUMENT` | Unknown badge, or no region matches `[va_base, len)` exactly and no marked region based at `va_base` lies within it |
 
 ### Label 10: `QUERY_MEMORY_USAGE`
 
@@ -907,11 +938,15 @@ Entry), so a process waits on the signal with no call of its own.
 memmgr keeps one registration per process: a second replaces the first, and
 memmgr deletes the cap the first carried, so a client holds one slot of
 memmgr's `CSpace` however often it registers. `PROCESS_DIED` deletes the cap.
-On each change of level memmgr sends `bits` on the cap once, and on each
+After a change of level memmgr sends `bits` on the cap, and after an
 opening of the draw room (`QUERY_POOL_STATUS` `data[16]` rising to
-`DEMAND_CHUNK_BYTES` or more) `draw_room_bits`, both in one send when one
-turn makes both; the send never blocks: a send to a Notification ORs the bits
-in and never waits, and bits not yet taken coalesce. So with the two masks
+`DEMAND_CHUNK_BYTES` or more) `draw_room_bits`, both in one send when both
+are due. A change reaches the registrants in a pass over the processes, a
+bounded number of them a turn ([`memory-pool.md`](memory-pool.md) § Memory
+pressure), so a registrant hears of it within one pass, and changes that come
+before the pass reaches it share that one send. The send never blocks: a send
+to a Notification ORs the bits in and never waits, and bits not yet taken
+coalesce. So with the two masks
 apart, a wake that carries `bits` says that the level changed at least once
 since the last, perhaps back to where it was, and one that carries
 `draw_room_bits` that the draw room opened; the level is read from
@@ -959,7 +994,7 @@ length.
 |---|---|---|
 | 2 | `OUT_OF_MEMORY_BEST_EFFORT` | The growth's charge would leave fewer of the free pages and the overcommit allowance outside `promised` than the growth floor, for a caller outside the system reserve, or than none ([`memory-pool.md`](memory-pool.md#commit) § Commit, Overcommit) |
 | 3 | `QUOTA` | Tracking-metadata arena could not grow for the chunk table's new levels |
-| 4 | `INVALID_ARGUMENT` | Unknown badge, no committed region other than an attachment (§ Label 28) based at `va_base`, a length unaligned, smaller, or past the address space, or growth that meets another region |
+| 4 | `INVALID_ARGUMENT` | Unknown badge, no committed region other than an attachment (§ Label 28) or a region an `UNREGISTER_REGION` has marked (§ Label 9) based at `va_base`, a length unaligned, smaller, or past the address space, or growth that meets another region |
 | 8 | `LIMIT` | The growth's charge would take the subtree of the caller's budget node, or of an ancestor, over its max |
 
 ### Label 13: `SHRINK_REGION`
@@ -976,24 +1011,25 @@ caller, its base kept. Privilege: universal — attributed to the caller by
 | data[0] | `va_base` (the registered base) |
 | data[1] | `new_len_bytes` (a nonzero multiple of the 64 KiB demand chunk, at most the length) |
 
-memmgr unmaps the pages past the new top from the caller's delegated
-`AddressSpace`, then cuts the chunks past it from the region's chunk table,
+A call lowers the top by at most `REGION_SPAN_CHUNKS` (64) demand chunks, 4 MiB, toward
+`new_len_bytes`, as § Label 9 bounds a call. memmgr unmaps the pages past the call's new top from
+the caller's delegated `AddressSpace`, then cuts the chunks past it from the region's chunk table,
 returning each run on them to the free pool or the deferred list as
 `UNREGISTER_REGION` does (§ Label 9), and releases the commitment of the pages
 cut: their charge and their part of `promised`. It keeps the page tables of
 the pages cut, and with them the region's page-table reservation, until the
-region is unregistered ([`memory-pool.md`](memory-pool.md) § Commit). A repeat of a cut finds the
-region at its new length and succeeds, so an interrupted call is safe to
-repeat.
+region is unregistered ([`memory-pool.md`](memory-pool.md) § Commit). The caller sends the
+same request again until the reply's `data[0]` is `new_len_bytes`. A repeat of a cut finds the
+region at or past its new length and goes on, so an interrupted call is safe to repeat.
 
-**Reply (success):** `label` 0, also for a `new_len_bytes` equal to the
-length.
+**Reply (success):** `label` 0, `data[0]` the region's length now, `new_len_bytes` once the
+cut is done; also for a `new_len_bytes` equal to the length.
 
 **Error codes:**
 
 | Code | Name | Meaning |
 |---|---|---|
-| 4 | `INVALID_ARGUMENT` | Unknown badge, no committed region other than an attachment (§ Label 28) based at `va_base`, or a length that is zero, not a chunk multiple, or larger than the length |
+| 4 | `INVALID_ARGUMENT` | Unknown badge, no committed region other than an attachment (§ Label 28) or a region an `UNREGISTER_REGION` has marked (§ Label 9) based at `va_base`, or a length that is zero, not a chunk multiple, or larger than the length |
 
 ### Label 14: `NODE_SET_MAX`
 
@@ -1147,8 +1183,8 @@ full or charge-only, is refused from then on. The sub-node itself lives on while
 a process, a node below it or a charge refers to it, so a process charged to it
 keeps its budget. A grant charged to it through a handle (§ Label 1) keeps its
 charge there, inside the owner's subtree, until its holder releases it or dies,
-so the release sheds none of it; before it drops the state, memmgr sends the
-donation-end Notification of each process holding such grants (§ Label 34). A
+so the release sheds none of it; after the reply, memmgr sends the donation-end
+Notification of each process holding such grants (§ Label 34). A
 process's own node is refused: its handle state goes with the process.
 
 **Reply (success):** label 0, no words, no caps.
@@ -1203,25 +1239,29 @@ zero-filled page. Privilege: universal — attributed to the caller by
 | data[0] | `va` (a whole number of 64 KiB demand chunks above the base of the region that holds it) |
 | data[1] | `len_bytes` (nonzero; a whole number of chunks, or reaching the region's end) |
 
-memmgr unmaps the pages from the caller's delegated `AddressSpace` without
-reclaiming page tables, then clears the range's chunks from the region's chunk
-table, returning each run on them to the free pool or the deferred list as
+memmgr checks the whole range, then discards at most `REGION_SPAN_CHUNKS` (64) demand chunks,
+4 MiB, of it from `va` a call, as § Label 9 bounds a call. It unmaps the call's pages from the
+caller's delegated `AddressSpace` without reclaiming page tables, then clears their chunks from
+the region's chunk table, returning each run on them to the free pool or the deferred list as
 `UNREGISTER_REGION` does (§ Label 9). The region keeps its length and its
 page tables. In an uncommitted region each run is uncharged from the caller's
 budget node as it rejoins the pool. A committed region (§ Label 7) keeps its
 commitment: its charge stays, and the pages taken back, with the metadata their
 chunks gave back, return to `promised`, so a refault of a discarded page is
 admitted as its first touch was, and declined only in the cases § Committed
-fault declines lists ([`memory-pool.md`](memory-pool.md#commit) § Commit). A range that holds no
-run changes nothing, so an interrupted call is safe to repeat.
+fault declines lists ([`memory-pool.md`](memory-pool.md#commit) § Commit). The caller sends the
+rest of the range, from the reply's `data[0]` to the range's end, until `data[0]` is
+`va + len_bytes`; the rest starts on a chunk and keeps the range's end, so it passes the same
+check. A range that holds no run changes nothing, so an interrupted call is safe to repeat.
 
-**Reply (success):** `label` 0, also for a range already discarded.
+**Reply (success):** `label` 0, `data[0]` the address past the pages the call discarded; also for
+a range already discarded.
 
 **Error codes:**
 
 | Code | Name | Meaning |
 |---|---|---|
-| 4 | `INVALID_ARGUMENT` | Unknown badge, no region holds `va`, the region is an attachment (§ Label 28), or a range that breaks the rule above or leaves the region |
+| 4 | `INVALID_ARGUMENT` | Unknown badge, no region holds `va`, the region is an attachment (§ Label 28) or one an `UNREGISTER_REGION` has marked (§ Label 9), or a range that breaks the rule above or leaves the region |
 | 5 | `UNAUTHORIZED` | The badge is a node handle |
 
 ### Label 21: `MAKE_RESIDENT`
@@ -1800,7 +1840,10 @@ memmgr deletes the cap the first carried. The registration goes with the
 caller's `PROCESS_DIED`. When the handle state of a node goes, on
 `NODE_RELEASE` (§ Label 18) or at its owner's `PROCESS_DIED`, memmgr sends
 `bits` once, without blocking, to the registration of each process that holds
-grants charged to that node (§ Label 1), before it drops the state. The event
+grants charged to that node (§ Label 1), from a later turn than the one that
+drops the state, a bounded batch of holders at a time
+([`memory-pool.md`](memory-pool.md) § Receive loop); a holder whose own
+`PROCESS_DIED` has come is not told. The event
 names no node: a holder with grants charged to several nodes finds the ended
 ones by `NODE_QUERY_USAGE` over its charge-only handles, which an ended state
 refuses with `INVALID_ARGUMENT`. Bits not yet taken coalesce, and a send that
@@ -1956,6 +1999,7 @@ Mark a process no-lend. Privilege: procmgr-only.
 |---|---|
 | label | 38 |
 | data[0] | The process's memmgr badge (from its `REGISTER_PROCESS` reply) |
+| data[1] | The address the walk of its lent chunks goes on from: 0 for the first request, then the reply's `data[1]` |
 
 procmgr sends it when the process declares itself undebuggable, before it removes the process's
 crash binding ([procmgr IPC Interface](../../procmgr/docs/ipc-interface.md) § Label 21:
@@ -1966,15 +2010,85 @@ draw, and each chunk of it lent already is lent no more, its pages leaving the l
 (`QUERY_POOL_STATUS` `data[30]`), so the restore of any of its chunks draws on the restore
 headroom and is never a lent chunk's restore, which memmgr declines with code 11 while the draw room
 is short, a decline only the crash service holds ([`memory-pool.md`](memory-pool.md#eviction)
-§ Eviction, Lent chunks). The mark stays with the record for its life; a repeat changes nothing.
+§ Eviction, Lent chunks). The mark stays with the record for its life.
 
-**Reply (success):** label 0, no words, no caps.
+The first request sets the mark, so no chunk is lent from then on. The walk of the chunks lent
+already goes in address order from `data[1]` and visits at most `NO_LEND_VISITS` regions and chunks
+with an entry in one request, so the request holds the ledger lock for a bounded walk however many
+regions the process has ([docs/limits.md](../../../docs/limits.md) § memmgr). A reply that is not
+done gives the address to ask again from; procmgr asks again until a reply is done, and only then
+removes the crash binding, since a chunk the walk has not reached is still lent. A repeat of a done
+walk unlends nothing more.
+
+**Reply (success):** label 0, no caps.
+
+| Field | Value |
+|---|---|
+| data[0] | 1 when the walk is done; 0 when it stopped at its bound |
+| data[1] | When not done, the address the next request goes on from |
 
 **Error codes:**
 
 | Code | Name | Meaning |
 |---|---|---|
 | 4 | `INVALID_ARGUMENT` | The badge names no process |
+| 5 | `UNAUTHORIZED` | The caller is not procmgr |
+
+### Label 39: `QUERY_RESIDENCY`
+
+Count the pages of a range of a process's address space by residency state, for a debugger or a test
+that must know where a process's pages are ([`memory-pool.md`](memory-pool.md#eviction) § Eviction,
+and § Disk tier). memmgr reads the process's regions and their chunk tables and changes nothing: no
+chunk changes state, no age is touched, no restore is begun and no charge moves. The reply carries
+counts and one address, which lies in the range the sender named. Privilege: procmgr only, which
+sends it for a holder of its debug authority (`services/procmgr/docs/ipc-interface.md` § Label 36:
+`QUERY_RESIDENCY`).
+
+**Request:**
+
+| Field | Value |
+|---|---|
+| label | 39 |
+| data[0] | the process's memmgr badge (from its `REGISTER_PROCESS` reply) |
+| data[1] | `va`, page-aligned |
+| data[2] | `len_bytes`, a nonzero multiple of the page size |
+
+memmgr counts under the ledger lock, taken exclusively after the process's stripe
+([`memory-pool.md`](memory-pool.md#concurrency) § Concurrency), so the part of the range one request
+counts is counted at one instant. It walks the process's regions in address order and, in each, only
+the chunks that have an entry, counting the pages between them by arithmetic, and stops after
+`RESIDENCY_VISITS` (64) regions and chunks with an entry visited
+([docs/limits.md](../../../docs/limits.md) § memmgr), so a request holds the lock no longer than a
+`MAKE_RESIDENT` that finds nothing to restore. A range past that bound is counted over several
+requests, each from where the one before stopped: the parts are disjoint, so no page is counted
+twice, but a range counted over several requests is not counted at one instant, and a chunk can
+change state between two of them. A process with no delegated address space is counted as any other.
+
+**Reply (success):**
+
+| Field | Value |
+|---|---|
+| label | 0 |
+| data[0] | where memmgr stopped: `va + len_bytes` when the whole range is counted, else the address to send the request again from, with the rest of the range |
+| data[1] | pages resident: mapped in the process on runs of its own, a chunk being restored included |
+| data[2] | pages of a chunk whose eviction is in flight |
+| data[3] | pages held raw, waiting for a swap slot |
+| data[4] | pages held compressed in the store |
+| data[5] | pages the swap service is writing to a swap slot, compressed or raw |
+| data[6] | pages held only in a swap slot |
+| data[7] | pages lost: their bytes failed authentication when read back |
+| data[8] | pages of a registered region that hold no data of the process's own: no fault backed them, or, in a memory-object attachment, no write copied them |
+| data[9] | pages in no registered region |
+
+A page of a chunk is counted in the chunk's state when the chunk's backed mask names it, and in
+`data[8]` otherwise. Words 1 to 9 sum to the pages from `va` to `data[0]`.
+`memmgr_labels::RESIDENCY_STOP` to `memmgr_labels::RESIDENCY_UNREGISTERED` name the words.
+
+**Error codes:**
+
+| Code | Name | Meaning |
+|---|---|---|
+| 4 | `INVALID_ARGUMENT` | Unknown badge, a `va` or a length off a page, a zero length, or a range past the address space |
 | 5 | `UNAUTHORIZED` | The caller is not procmgr |
 
 ### Kernel-origin fault message (`FAULT_LABEL`)
@@ -2181,10 +2295,11 @@ back on every reply, and delete it only when that reply cannot reach the caller.
 `cap[0]` and delete it on every path, `NODE_REGISTER_LIMIT` its `cap[1]`, and `MARK_CHECKPOINT` both
 of its caps. An attached cap therefore never outlives the call that carried it unless memmgr takes
 ownership of it, so no client can grow memmgr's `CSpace` by attaching caps. memmgr funds that growth
-from its own pool before every receive ([`memory-pool.md`](memory-pool.md#cspace-headroom) § CSpace
-headroom), so caps it kept would cost the pool a slot page per `CSPACE_SLOTS_PER_PAGE` of them
-rather than wedge its receive threads; `QUERY_POOL_STATUS` `data[19]` counts its used slots, which
-svctest's stray-cap flood reads around each case.
+from its own pool after every turn that can take a slot
+([`memory-pool.md`](memory-pool.md#cspace-headroom) § CSpace headroom), so caps it kept would cost
+the pool a slot page per `CSPACE_SLOTS_PER_PAGE` of them rather than wedge its receive threads;
+`QUERY_POOL_STATUS` `data[19]` counts its used slots, which svctest's stray-cap flood reads around
+each case.
 
 ---
 

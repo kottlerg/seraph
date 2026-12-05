@@ -353,7 +353,7 @@ runs at about 600 MB/s on x86_64 and 120 to 170 MB/s on riscv64. A boot of the d
 verifies twelve objects (the kernel, and the bundle's index and its ten other entries) and the
 signer's certificate once (§ Verification); ten objects took about 16 to 18 ms on x86_64 and 100 to
 120 ms on riscv64, the hashes included. A verification with an empty certificate cache, the
-deepest, uses under 11 KiB of stack, against the 128 KiB of firmware stack the bootloader runs on
+deepest, uses under 11 KiB of stack, against the bootloader's own 128 KiB stack
 ([core/boot/docs/uefi-environment.md](../core/boot/docs/uefi-environment.md) § Stack). The
 figures were measured in the debug and the release build, which differ by little here, at
 4 vCPUs beside no other QEMU; the riscv64 figures are the emulator's, and no rule bounds the cost.

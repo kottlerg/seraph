@@ -43,9 +43,9 @@ use syscall_abi::PAGE_SIZE;
 use crate::chunk_space::{ChunkSpace, Window};
 use crate::{
     Answer, ChunkBuf, FaultDecline, FaultTarget, Held, MapJob, MemLedger, Placed, RestoreClock,
-    coalesce, current_pressure, ensure_slots, insert_run, map_client_chunk, map_self,
-    pool_total_pages, quiescent, recheck_deferred, release_unmapped_chunk, return_taken, select,
-    self_aspace, write_pages,
+    current_pressure, ensure_slots, insert_run, map_client_chunk, map_self, pool_total_pages,
+    quiescent, recheck_deferred, release_unmapped_chunk, return_taken, select, self_aspace,
+    write_pages,
 };
 
 /// Job slots of the compression worker: evictions in flight at once.
@@ -95,8 +95,9 @@ const SWEEP_SLICE_STEPS: u64 = 512;
 const SWEEP_INTERVAL_US: u64 = 10_000;
 
 /// Milliseconds the main receive thread waits for a message while memmgr
-/// reclaims or a job is in flight, so it drains completions and runs slices when no
-/// message arrives.
+/// reclaims or a job is in flight, and any receive thread while its own turn
+/// left the retire step work, so completions drain, slices run and
+/// retirement goes on when no message arrives.
 pub(crate) const RECLAIM_WAIT_MS: u64 = 2;
 
 /// Bytes of the worker's stack, in memmgr's image.
@@ -405,6 +406,14 @@ fn short_band(total: u64) -> u64
 pub(crate) fn clocking() -> bool
 {
     evictor().notify != 0 && current_pressure() != PressureLevel::Normal
+}
+
+/// Whether the worker has finished a job, which a turn's eviction work
+/// drains ([`turn`]). Reads the job slots alone, not the eviction state, so
+/// a holder of G shared reads it too.
+pub(crate) fn jobs_done() -> bool
+{
+    done_jobs().contains(&true)
 }
 
 /// Which job slots the worker has finished, for this turn's drain
@@ -1602,10 +1611,7 @@ fn reclaim(
     {
         return true;
     }
-    if recheck_deferred(l) != 0
-    {
-        coalesce(l);
-    }
+    recheck_deferred(l);
     let mut tried: usize = 0;
     while !fits(l) && tried < MAX_SYNC_VICTIMS
     {

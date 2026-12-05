@@ -460,9 +460,11 @@ the run only once the map has succeeded: the descriptor goes onto the chunk's ru
 into the mask, and any missing node of the path into the tree, all in one step. A declined fault
 leaves the entry as it was.
 
-`UNREGISTER_REGION` and `PROCESS_DIED` free a region's table with a walk that keeps its pending
-nodes on a stack threaded through their own `next` links, which no table node uses otherwise. The
-walk needs no memory and no recursion. It rewrites each run's descriptor into a run node in place,
+`UNREGISTER_REGION` frees a region's table with a walk that keeps its pending nodes on a stack
+threaded through their own `next` links, which no table node uses otherwise. The walk needs no
+memory and no recursion. `PROCESS_DIED` cuts a dying process's tables from the top instead, a
+leaf at a time in bounded batches, freeing each directory node a cut empties (§ Reclamation). Each
+takes a chunk back alike: it rewrites each run's descriptor into a run node in place,
 which joins the free pool or the deferred list as any reclaimed frame does (see
 [Reclamation](#reclamation)), returns each store run of a compressed chunk, writing or not, which no
 process ever mapped, to the free pool, retires each run of a raw chunk, writing or not, as a
@@ -857,7 +859,12 @@ one receive's return to the next receive, in this order:
    for a fault, a `MAKE_RESIDENT` or a `SWAP_RESTORE`, for its runs' fill and map (§ Eviction,
    States), and a `SWAP_RESTORE` for its move to the chunk's process's stripe and its open of the
    slot's bytes (§ Disk tier, Read-back).
-2. **Retire objects.** The objects the request queued are freed (§ Memory objects, Release).
+2. **Retire.** One batch of at most `TEARDOWN_STEPS` (64) steps of the work no caller waits on.
+   Each holder of a node handle state that was dropped with holders is sent its donation-end
+   Notification and its link freed (§ Distribution policy, Charged grants), a step each. Each memory
+   object nothing names any more is taken off its list, memmgr's view of it unmapped with G
+   released and its span given back, a step, and its frames retired, a step each (§ Memory
+   objects, Release). What is left waits for the next turn.
 3. **Eviction.** The compression jobs the worker marked done are drained, and a slice of the clock
    runs when one is due (§ Eviction).
 4. **Pressure signal.** The level and the draw room are recomputed, and every registrant signalled
@@ -868,20 +875,21 @@ one receive's return to the next receive, in this order:
    alone and settled first; the limit events of the section are sent (below), G and then the stripe
    are released, the headroom is read and, when it is short, the reply sent alone and memmgr's
    `CSpace` topped up under G (§ CSpace headroom), and the receive sends the reply still set. The
-   main thread's receive waits a bounded time while the clock runs or a job is in flight (§
-   Eviction), so completions drain and the clock runs with no message arriving; every other thread's
-   waits without bound.
+   main thread's receive waits a bounded time while the clock runs, a job is in flight (§
+   Eviction) or the retire step has work left, so completions drain, the clock runs and retirement
+   goes on with no message arriving; every other thread's waits without bound.
 
-A turn that received no message (the bounded wait ended, or the receive failed) runs steps 3 to 7,
-and one whose receive failed skips step 3, so that the top-up before the retry is what refills a
-spent receive reserve (§ Reclamation). Every thread runs the steps after the request, so a job the
-worker finishes is drained by whichever thread next holds G.
+A turn that received no message (the bounded wait ended, or the receive failed) runs steps 2 to 7,
+and one whose receive failed skips steps 2 and 3, so that the top-up before the retry is what
+refills a spent receive reserve (§ Reclamation). Every thread runs the steps after the request, so
+a job the worker finishes is drained by whichever thread next holds G.
 
 **Sections of G.** A hold of G is a section; a thread's turn is one section, or several when it
 releases G in the middle of it: to send a reply alone, for a demand fault's write, map or unmap of
 its run (§ Demand faults), for a restore's fill and map of an evicted chunk's runs (§ Eviction,
 States), for a `SWAP_RESTORE`'s move to the chunk's process's stripe and its open of the slot's
-bytes (§ Disk tier, Read-back), or for a cache refill's split (§ Per-CPU caches). The limit event of
+bytes (§ Disk tier, Read-back), for the retire step's unmap of an object's view, or for a cache
+refill's split (§ Per-CPU caches). The limit event of
 each node a section's charges marked is sent at the end of that section, before G is released (§
 Distribution policy), so a charge's event goes out before another thread's section can run. A
 shared hold is no section: a fault served under one sends its chain's limit events under it. A
@@ -896,19 +904,19 @@ thread parks, or sooner on an idle CPU that pulls it within the idle pull's boun
 of the same document), which a reply sent after the work would not let it do. The send makes no
 receive: a receive that does not wait would find a call only when every other thread is busy, and
 would bind it to this thread for as long as the step's work lasts, when the next free thread would
-have taken it from the queue (IPC Design § Multi-threaded servers). The checks are: an object queued
-for retirement; a job slot marked done, or a clock slice due (the clock runs and `SWEEP_INTERVAL_US`
-has passed since the last); a change of the level or an opening of the draw room; a cache at half
-its bound or below at `NORMAL`; a slot cache below its mark at `NORMAL` with too few free arena
-slots to fill it, whose work is the arena's growth; the headroom or the growth budget low enough to
-call for a top-up. A reply that rides the receive therefore waits behind the request's own handling
-and, past it, only these checks (an atomic load per job slot, a clock read while the clock runs, the
-three `cap_info` reads of the headroom, and the pressure computation), a slot refill from slots
-already free (at most `SLOT_CACHE_SLOTS` slot writes), and the section's limit sends, one
-Notification send per node of the charged chain that is at its limit or refused the charge, which
-never block. A turn that sent its reply before its work ends in a plain receive, so after it the
-kernel predicts no serving receiver for the next caller; such turns are those that do memmgr's
-background work.
+have taken it from the queue (IPC Design § Multi-threaded servers). The checks are: a dropped handle
+state with a holder left to tell, or an object queued for retirement; a job slot marked done, or a
+clock slice due (the clock runs and `SWEEP_INTERVAL_US` has passed since the last); a change of the
+level or an opening of the draw room; a cache at half its bound or below at `NORMAL`; a slot cache
+below its mark at `NORMAL` with too few free arena slots to fill it, whose work is the arena's
+growth; the headroom or the growth budget low enough to call for a top-up. A reply that rides the
+receive therefore waits behind the request's own handling and, past it, only these checks (an atomic
+load per job slot, a clock read while the clock runs, the three `cap_info` reads of the headroom,
+and the pressure computation), a slot refill from slots already free (at most `SLOT_CACHE_SLOTS`
+slot writes), and the section's limit sends, one Notification send per node of the charged chain
+that is at its limit or refused the charge, which never block. A turn that sent its reply before its
+work ends in a plain receive, so after it the kernel predicts no serving receiver for the next
+caller; such turns are those that do memmgr's background work.
 
 **A reply not delivered.** The kernel wakes a caller that is gone, or whose `CSpace` cannot take a
 reply's caps, with a transfer failure instead of the reply, and moves none of the reply's caps. Each
@@ -1058,33 +1066,59 @@ The frame waits instead, until its holder drops the capability.
 On `PROCESS_DIED(badge)` from procmgr, which procmgr holds back for a started
 `CREATE_DMA_HOLD` process until its creator releases it, the frames staying on
 the record until then (see [`ipc-interface.md`](ipc-interface.md#label-4-process_died)
-§ Label 4):
+§ Label 4), memmgr tears the record down one bounded batch per call:
 
-1. When the badge names a record, take the record's pressure registration
-   and delete the cap it carried ([Memory pressure](#memory-pressure)). The
-   cap keeps the process's Notification, and the frame it was retyped from,
-   alive, so it goes before the reclaim: the frame then passes the quiescence
-   check of step 4 instead of waiting on the deferred list.
+1. When the badge names a live record, mark it dying, clear its delegated
+   address-space cap, which procmgr's revoke already reached, and take the
+   record's pressure registration and delete the cap it carried ([Memory
+   pressure](#memory-pressure)). The cap keeps the process's Notification, and
+   the frame it was retyped from, alive, so it goes before the reclaim: the
+   frame then passes the quiescence check of step 3 instead of waiting on the
+   deferred list. The mark is a bit of the record's region-id word; from then
+   on no lookup but the teardown's finds the record, or a node handle state it
+   owns, so a request naming the badge or such a state finds nothing, as once
+   the record is gone, while the badge stays in the index, so no registration
+   draws it again before the record is gone.
 2. Recheck the deferred list.
-3. Send the donation-end Notification of each process holding grants charged
-   to the node of a node handle state the record owns
-   ([Distribution policy](#distribution-policy)), drop those states and the
-   memory objects the record owns ([Memory objects](#memory-objects)), then
-   remove the per-process record
-   from the index. If absent (untracked badge), stop there — the death
-   notification is idempotent.
-4. For each frame node in the record's frame list and on the run lists of
-   its regions' chunk tables, rewrite the node into a run of the retained
-   Memory cap and insert it into the free pool, merging it with its physical
-   neighbours ([Coalescing](#coalescing)), when the frame is quiescent, else
-   onto the deferred list (no fresh node, so the step cannot fail).
-5. Return every chunk-table node, every region node, the commitment node of
-   each committed region, the record's own node, and its caps node to the
-   arena free list, and drop the record's reference
-   to its budget node, which is freed with it unless a node below it refers
-   to it, or a deferred run, a grant another process holds or a memory
-   object's frames are still charged to it.
+3. Run one batch of at most `TEARDOWN_STEPS` (64) steps, beginning none once
+   the batch's quiescence checks have read `TEARDOWN_WINDOWS` (256)
+   mapping-count windows; the step that reads the last is made whole. Each
+   step takes the head of one of the record's lists, so the record keeps no
+   cursor, in this order:
+   - a node handle state it owns, dropped as `NODE_RELEASE` drops it, with its
+     limit cap deleted; a state with holders goes to the retire step, which
+     sends each holder its donation-end Notification ([Distribution
+     policy](#distribution-policy); § Receive loop); or a memory object it
+     owns, released ([Memory objects](#memory-objects));
+   - a limit registration it made, or its donation-end registration, with its
+     cap deleted;
+   - a frame of its frame list, with its grant link;
+   - the highest leaf of its first region's chunk table, its chunk taken back
+     as the table walk above takes one; the region's length is lowered to the
+     chunk past the highest leaf left, the commitment of the pages cut
+     released as `SHRINK_REGION` releases it, and the region freed, with the
+     rest of its commitment, once its table is empty;
+   - last, the record: its node and its caps node go back to the arena free
+     list, its badge leaves the index, and its reference to its budget node is
+     dropped, which frees the node unless a node below it refers to it, or a
+     deferred run, a grant another process holds or a memory object's frames
+     are still charged to it.
 
+   Each frame taken back, from the frame list or a chunk, is rewritten into a
+   run of the retained Memory cap and inserted into the free pool, merging
+   with its physical neighbours ([Coalescing](#coalescing)), when it is
+   quiescent, else onto the deferred list (no fresh node, so the step cannot
+   fail).
+4. Reply `TEARDOWN_MORE` while the record is left, and `0` once it is gone
+   or when the badge names no record, live or dying: the death notification
+   is idempotent. procmgr calls again until the reply is `0`.
+
+Between two batches the record is a valid record holding less: each region a
+valid region of its lowered length, and every page left on the record still
+charged to its budget node and counted as held, so the all-RAM-accounted
+identity holds and the pressure level counts those pages as not free until a
+batch returns them. A batch holds G and the badge's stripe for its turn alone,
+so other processes' requests, and the eviction steps, run between batches.
 No unmap is performed: the dead process's CSpace is torn down by procmgr
 (which revokes the AddressSpace cap; see
 [`docs/capability-model.md`](../../../docs/capability-model.md) §"Kill
@@ -1324,9 +1358,12 @@ the server charges a grant to the node by passing a copy with `REQUEST_CHARGE_NO
 charged to, so its release, and the server's death, return the charge to that node. The handle
 state counts its holders: a holder link, an arena node on the state's list, names each process
 holding grants charged to the node and how many frame nodes it holds, and goes when the last of them
-returns or with the state. When the state goes, on `NODE_RELEASE` or at its owner's death, memmgr
-sends the donation-end Notification of each process on that list (`REGISTER_DONATION_END`), a
-registration with no handle state on the registrant's limit list, which goes with the registrant;
+returns or with the state. When the state goes, on `NODE_RELEASE` or in its owner's teardown,
+memmgr keeps it, refused to every request, with its list, and the retire step of a later turn
+sends the donation-end Notification of each process on the list (`REGISTER_DONATION_END`) and
+frees its link, a bounded batch at a time (§ Receive loop), then the state. A holder whose teardown
+has begun, or whose record is gone, is sent nothing. The registration is one with no handle state
+on the registrant's limit list, which goes with the registrant;
 the charges stay on the node, which outlives the state while they do, inside its parent's subtree,
 so neither the client nor the owner sheds them by releasing the node or dying, and no server holds
 frames charged to no node. `SEAL_OBJECT` refuses a charged grant, whose charge an object, which
@@ -1590,10 +1627,11 @@ kept for reuse when a view is unmapped.
 its key leaves the index, so every handle is refused from then on. Each attachment holds a
 reference on the object, and the object is freed when it has neither. The request whose turn takes
 the last of them away, whichever it is, queues the object, and memmgr frees every queued object
-after the turn's handler returns: it unmaps its own view, gives the span back to the object zone,
-and then each frame retires through
-the quiescence check as a reclaimed frame does, pooled and uncharged from the sealer's budget node,
-or deferred and still charged to it ([Reclamation](#reclamation)). A charge keeps a budget node
+in the retire step of a turn: it takes the object off the queue, unmaps its own view with G
+released, since nothing names the object any more, gives the span back to the object zone, and
+then each frame retires through the quiescence check as a reclaimed frame does, a bounded batch of
+them per turn (§ Receive loop), pooled and uncharged from the sealer's budget node, or deferred and
+still charged to it ([Reclamation](#reclamation)). A charge keeps a budget node
 alive, so the node outlives the sealer while the object's frames are charged to it.
 
 **Attach.** `ATTACH_OBJECT` registers a region whose pages are the object's, from a first object
@@ -1725,8 +1763,8 @@ node; the std runtime registers every process at start, with a bit for each. The
 record's caps node ([Per-Process Tracking](#per-process-tracking)), so a process holds one slot of
 memmgr's `CSpace`: a second
 registration replaces the first and memmgr deletes the cap the first carried. `PROCESS_DIED`
-deletes the cap before it takes the process's frames back, since the cap keeps the Notification,
-and the frame it was retyped from, alive ([Reclamation](#reclamation)).
+deletes the cap before its teardown takes a frame of the process's back, since the cap keeps the
+Notification, and the frame it was retyped from, alive ([Reclamation](#reclamation)).
 
 Near the end of each turn of a receive thread, after the eviction step and before the cache refill
 and the receive (§ Receive loop), memmgr recomputes the

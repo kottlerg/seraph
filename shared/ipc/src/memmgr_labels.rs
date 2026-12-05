@@ -533,10 +533,10 @@ pub const NODE_REGISTER_LIMIT: u64 = 17;
 /// [`NODE_CREATE`] or [`CREATE_SUB_NODE`]: every handle to the node is
 /// refused from then on, and the node goes once no process or charge
 /// refers to it. A grant charged to the node ([`REQUEST_CHARGE_NODE`])
-/// stays charged there until its holder releases it; each holder's
-/// [`REGISTER_DONATION_END`] registration is signalled. Refused for a process's own node, whose handle state
-/// goes with the process. Specified in
-/// `services/memmgr/docs/ipc-interface.md` § Label 18: `NODE_RELEASE`.
+/// stays charged there until its holder releases it; after the reply, each
+/// holder's [`REGISTER_DONATION_END`] registration is signalled. Refused for
+/// a process's own node, whose handle state goes with the process. Specified
+/// in `services/memmgr/docs/ipc-interface.md` § Label 18: `NODE_RELEASE`.
 pub const NODE_RELEASE: u64 = 18;
 
 /// Create a sub-node under the caller's own budget node, attributed by

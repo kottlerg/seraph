@@ -462,8 +462,11 @@ to record alongside the cap and forward in the eventual `PROCESS_DIED`.
 Procmgr signals process death. memmgr looks up the per-process tracking entry
 by badge, deletes the process's `REGISTER_PRESSURE` cap, takes back every
 Memory cap memmgr has issued to that process, each run merging with its free
-neighbours as it joins the pool (see
-[`memory-pool.md`](memory-pool.md) §"Reclamation"). A frame another process
+neighbours as it joins the pool, and frees the entry, one bounded batch per
+call: the reply says whether the entry is left, and procmgr calls again until
+it is gone (see [`memory-pool.md`](memory-pool.md) §"Reclamation"). From the
+first call on, every other request naming the badge, or a node handle state
+the process owns, finds nothing, as once the entry is gone. A frame another process
 can still reach, through a capability to it, a kernel object retyped from it,
 or a user mapping of it, waits on memmgr's deferred list rather than joining
 the free pool, until a later recheck finds it unreachable. Privilege:
@@ -488,6 +491,7 @@ IPC. Idempotent on stale badges (already-reaped or never-registered).
 | Field | Value |
 |---|---|
 | label | 0 (success) |
+| data[0] | `TEARDOWN_MORE` (1) while the entry is left, the next call going on with it; `0` once it is gone and its memory is back |
 
 **Reply (error):**
 
@@ -502,7 +506,13 @@ IPC. Idempotent on stale badges (already-reaped or never-registered).
 | 5 | `UNAUTHORIZED` | Caller is not procmgr |
 
 `PROCESS_DIED` for an unknown badge is not an error — memmgr returns
-success. Reclamation is idempotent.
+success with `data[0]` `0`. Reclamation is idempotent. One call holds
+memmgr's ledger lock for at most one batch of `TEARDOWN_STEPS` steps and
+`TEARDOWN_WINDOWS` mapping-count windows
+([docs/limits.md](../../../docs/limits.md) § memmgr), so a process however
+large is torn down over several calls, between which memmgr serves every
+other request. procmgr repeats the call, and an interrupted one, until
+`data[0]` is `0`, so its reply still means the memory is back.
 
 **When procmgr sends it.** procmgr sends `PROCESS_DIED` after its teardown of
 the process, except for a started process created with
@@ -1149,8 +1159,8 @@ full or charge-only, is refused from then on. The sub-node itself lives on while
 a process, a node below it or a charge refers to it, so a process charged to it
 keeps its budget. A grant charged to it through a handle (§ Label 1) keeps its
 charge there, inside the owner's subtree, until its holder releases it or dies,
-so the release sheds none of it; before it drops the state, memmgr sends the
-donation-end Notification of each process holding such grants (§ Label 34). A
+so the release sheds none of it; after the reply, memmgr sends the donation-end
+Notification of each process holding such grants (§ Label 34). A
 process's own node is refused: its handle state goes with the process.
 
 **Reply (success):** label 0, no words, no caps.
@@ -1802,7 +1812,10 @@ memmgr deletes the cap the first carried. The registration goes with the
 caller's `PROCESS_DIED`. When the handle state of a node goes, on
 `NODE_RELEASE` (§ Label 18) or at its owner's `PROCESS_DIED`, memmgr sends
 `bits` once, without blocking, to the registration of each process that holds
-grants charged to that node (§ Label 1), before it drops the state. The event
+grants charged to that node (§ Label 1), from a later turn than the one that
+drops the state, a bounded batch of holders at a time
+([`memory-pool.md`](memory-pool.md) § Receive loop); a holder whose own
+`PROCESS_DIED` has come is not told. The event
 names no node: a holder with grants charged to several nodes finds the ended
 ones by `NODE_QUERY_USAGE` over its charge-only handles, which an ended state
 refuses with `INVALID_ARGUMENT`. Bits not yet taken coalesce, and a send that

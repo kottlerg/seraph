@@ -2383,16 +2383,17 @@ fn delete_cap(cap: u64)
 }
 
 /// Remove the record of `badge`, just made, whose registration failed: its
-/// teardown ([`free_pool::Ledger::teardown`]), in one batch, since a record
-/// whose badge procmgr never received holds nothing but, at most, its own
-/// node's handle state, which has no holder.
+/// teardown ([`free_pool::Ledger::teardown`]), whole, which is one batch, since
+/// a record whose badge procmgr never received holds nothing but, at most,
+/// its own node's handle state, which has no holder.
 fn drop_new_record(l: &mut MemLedger, badge: u64)
 {
     if let Some(rec) = l.find(badge)
     {
         let _ = l.begin_teardown(rec);
     }
-    let _ = l.teardown(badge, TEARDOWN_BATCH, run_windows, quiescent, delete_cap);
+    while l.teardown(badge, TEARDOWN_BATCH, run_windows, quiescent, delete_cap) == Teardown::More
+    {}
 }
 
 /// Give the budget node of the record `rec` handle state and derive a node
@@ -7712,10 +7713,11 @@ extern "C" fn receive_entry(ipc_page: u64) -> !
 /// served with G held shared first ([`shared_fault`]), marking reader slot
 /// `slot`; when that serves it and its tail has no work to do, the turn
 /// takes no exclusive hold. The first turn has no receive before it. While
-/// eviction runs, a receive waits `reclaim_wait_ms` milliseconds at most, so
-/// completions drain and the clock runs with no message arriving: the main
-/// thread's (`evict::RECLAIM_WAIT_MS`); every other thread's is `0` and its
-/// receive waits without bound.
+/// eviction runs, or the retire step has work left ([`retire_step`]), a
+/// receive waits `reclaim_wait_ms` milliseconds at most, so completions
+/// drain, the clock runs and retirement goes on with no message arriving: the
+/// main thread's (`evict::RECLAIM_WAIT_MS`); every other thread's is `0` and
+/// its receive waits without bound.
 fn serve(
     reclaim_wait_ms: u64,
     slot: usize,

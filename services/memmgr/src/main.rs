@@ -1244,10 +1244,13 @@ const ARENA_RETURN_RESERVE: u64 = 1;
 
 /// The slots a receive thread's cache of free arena slots holds at least
 /// after its turn's tail ([`refill_slots`]), half its bound
-/// (`free_pool::SLOT_CACHE_SLOTS`): a fault takes at most the run's
-/// descriptor and one node per level of its chunk's path, so the cache
-/// records most faults whole, and one refill in two faults or more keeps it
-/// filled.
+/// (`free_pool::SLOT_CACHE_SLOTS`): a fault takes at most, for each chunk of
+/// its window, the run's descriptor and the nodes of the chunk's path the
+/// table lacks, the chunks sharing their paths' directories. The cache records
+/// most faults of one chunk whole, and one refill in two such faults or more
+/// keeps it filled; a window whose chunks' leaves and directories it cannot
+/// hold goes to an exclusive hold under G held shared
+/// (`free_pool::Ledger::fault_shared_window`), whose turn's tail refills it.
 const SLOT_CACHE_MARK: u64 = SLOT_CACHE_SLOTS / 2;
 
 /// Return `run` to the pool through the arena's reserve: the last resort

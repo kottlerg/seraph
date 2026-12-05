@@ -260,10 +260,13 @@ pub enum Escalate
     /// is committed (an attachment is), the page lies outside it, its chunk is
     /// shorter than [`DEMAND_CHUNK_PAGES`], or the chunk is not unbacked.
     Path,
-    /// The thread's slot cache holds fewer slots than the chunk's path in the
-    /// table takes.
+    /// The thread's slot cache holds fewer slots than the paths in the table
+    /// of the chunks the fault records take: the faulting chunk's, or every
+    /// chunk's of its window ([`Ledger::fault_shared_window`]).
     Slots,
-    /// The thread's run cache is empty.
+    /// The thread's run cache holds fewer runs than the chunks the fault
+    /// records: none, or fewer than its window's chunks
+    /// ([`Ledger::fault_shared_window`]).
     Cache,
     /// The chunk's pages would pass a max of the record's chain.
     Limit,
@@ -5137,6 +5140,8 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         {
             return Err(Escalate::Path);
         }
+        // The caches are checked for a window that may extend; whether it
+        // does is read again once the faulting chunk's charge is taken.
         let extends = self.window_extends(last, pool_total);
         if extends
         {
@@ -5147,7 +5152,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         // SAFETY: as above.
         unsafe { self.set_fault_score_shared(reg, span.score) };
         let mut runs = WindowRuns::one(frame);
-        if !extends
+        if !extends || !self.window_extends(last, pool_total)
         {
             return Ok(runs);
         }
@@ -9432,6 +9437,49 @@ mod tests
             runs.frames().iter().map(|f| f.va).collect::<Vec<u64>>(),
             chunks
         );
+    }
+
+    /// A faulting chunk whose own charge takes the pool off `Normal` pressure
+    /// is recorded alone: the further chunks are a prefetch, read against the
+    /// level the charge left, as the exclusive path reads it.
+    #[test]
+    fn a_shared_window_whose_faulting_chunk_ends_normal_pressure_takes_no_further_chunk()
+    {
+        let (va, page) = (BASE + 4 * CHUNK, 4 * u64::from(DEMAND_CHUNK_PAGES));
+        let (mut a, rec, reg, cache, mut sa) = shared_fault_ledger(16);
+        let (mut b, _, _, _, mut sb) = shared_fault_ledger(16);
+        back_shared_prefix(&a, rec, reg, cache, &mut sa, 4);
+        back_shared_prefix(&b, rec, reg, cache, &mut sb, 4);
+        a.arena.fill_cache(&mut sa);
+        b.arena.fill_cache(&mut sb);
+        assert!(a.demand_window(reg, va).unwrap().further(page).count() >= 2);
+        // SAFETY: one thread, which owns the caches, reaches the ledger.
+        unsafe { b.fault_shared(rec, reg, va, cache, &mut sb, 0) }.unwrap();
+        // A pool total at which the free pages are at `Normal` before the
+        // faulting chunk's charge and below it after.
+        let total = pool_pages(&a);
+        let crossing = (total..total * 64)
+            .find(|&t| {
+                a.window_extends(PressureState::START, t)
+                    && !b.window_extends(PressureState::START, t)
+            })
+            .unwrap();
+        // SAFETY: as above.
+        let runs = unsafe {
+            a.fault_shared_window(
+                rec,
+                reg,
+                va,
+                cache,
+                &mut sa,
+                0,
+                PressureState::START,
+                crossing,
+            )
+        }
+        .unwrap();
+        assert_eq!(runs.frames().len(), 1);
+        assert_eq!(runs.frames()[0].va, va);
     }
 
     /// A further chunk its admission refuses ends the window: the chunks

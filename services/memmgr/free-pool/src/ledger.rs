@@ -1639,8 +1639,9 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     ///
     /// # Errors
     /// [`NodeError::Parent`] when `rec` holds no record;
-    /// [`NodeError::NoSlot`] when the arena has no free slot outside its
-    /// reserve or the index no bucket storage.
+    /// [`NodeError::NoSlot`] when the arena has fewer than the
+    /// [`HANDLE_SLOTS`] free slots outside its reserve the state and its owned
+    /// link take, or the index no bucket storage.
     pub fn attach_record_handle(&mut self, rec: NodeIdx, key: u64) -> Result<NodeIdx, NodeError>
     {
         let node = self.record(rec).ok_or(NodeError::Parent)?.budget;
@@ -2758,9 +2759,9 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// names no frame of `rec` or a grant charged to a node handle's node
     /// ([`FrameDesc::charge`]), whose charge an object could not carry, or an
     /// id named twice;
-    /// [`SealError::NoSlot`] when the arena has no free slot outside its
-    /// reserve for the object or the index no bucket storage. Nothing changes
-    /// then.
+    /// [`SealError::NoSlot`] when the arena has fewer than the [`HANDLE_SLOTS`]
+    /// free slots outside its reserve the object and its owned link take, or
+    /// the index no bucket storage. Nothing changes then.
     pub fn seal_object(
         &mut self,
         rec: NodeIdx,

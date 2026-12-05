@@ -2292,13 +2292,14 @@ fn handle_register_process(
     };
 
     // The record, its caps, its budget node, the node's reclaim state and
-    // counters and, with `REGISTER_NODE_HANDLE`, the node's handle state are
-    // arena nodes and
+    // counters and, with `REGISTER_NODE_HANDLE`, the node's handle state and
+    // its owned link are arena nodes and
     // the index grows with them, so the table refuses for want of room only
     // when the arena cannot grow: system RAM is exhausted.
     let want_handle = flags & memmgr_labels::REGISTER_NODE_HANDLE != 0;
     ensure_index(l);
-    if !ensure_slots(l, PROCESS_SLOTS.saturating_add(u64::from(want_handle)))
+    let handle_slots = if want_handle { HANDLE_SLOTS } else { 0 };
+    if !ensure_slots(l, PROCESS_SLOTS.saturating_add(handle_slots))
     {
         answer.set_status(memmgr_errors::TOO_MANY_PROCESSES);
         return;

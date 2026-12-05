@@ -425,6 +425,18 @@ capability and devmgr gives their driver the line they share
 every x86-64 PCI slot to one of two lines, so in a two-disk x86-64 boot the keyboard shares a
 line with a disk.
 
+Every disk a launch attaches (the boot disk, the second disk, and the data disk behind a hotplug
+port) and every block node the `hotplug` case adds over QMP (`blockdev-add`) drops the guest's
+flushes of its image: `cache.no-flush=on` (`DISK_CACHE_NO_FLUSH`, `src/qemu.rs`), which the
+image's file node inherits. The virtio-blk driver negotiates no `VIRTIO_BLK_F_FLUSH`, so QEMU runs
+the disk writethrough, and with flushes on every guest write would wait for a flush of the host's
+file system, whose latency is the host disk's, or on a host that is itself a virtual machine its own
+host's, and moves with that storage rather than with the system's code: the boots' timings, and the
+`fsbench.write` benchmark's ([docs/testing.md](../docs/testing.md#benchmarks-bench-cell)
+§ Benchmarks), would follow it. A write the device completes is in the host's page cache, which
+every later reader of the image sees, a later boot of it included; only a crash of the host loses
+it. The firmware's flash (`if=pflash`) keeps QEMU's default.
+
 #### Environment variables
 
 These override `cargo xtask run`'s built-in firmware and accelerator

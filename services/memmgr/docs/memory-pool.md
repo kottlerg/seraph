@@ -819,11 +819,13 @@ Death](../../../docs/supervision.md#core-set-and-system-death)). Every turn ends
 resets the count, and the worker's wait resets it too; a spin on G or on a stripe counts, so a
 deadlock faults every spinner. A hold of G for a turn's bookkeeping lasts a few milliseconds, and a
 grant's zero, which no other thread waits on, about a second at `GRANT_REPLY_PAGES`
-([docs/limits.md](../../../docs/limits.md#memmgr) § memmgr). Four stretches under G still grow with
-a process's holdings or the pool's fragmentation: the inserts of a reclamation, the coalescing
-after it, the walk of a frame list for a grant's region id, and the unmap of a whole region. On a
-large machine a legitimate teardown can hold G past the limit there, for the holder and for every
-thread spinning on G; #2063 bounds them.
+([docs/limits.md](../../../docs/limits.md#memmgr) § memmgr). Every other stretch under G is held to
+a batch, a span or an index: a run joins the pool's ordered index in O(log P), merged with its
+neighbours there; a teardown runs in batches of `TEARDOWN_STEPS`, and a region's unmap and cut in
+spans of `REGION_SPAN_CHUNKS`; a grant is found by its region id through the grant index; a size
+class's walk and a record's lists are bounded or indexed. The longest is a seal's map of memmgr's
+whole view of an object, and that view's unmap, one kernel call each over at most the object zone's
+2^24 pages, about a second at an assumed 50 ns a page; #2063 removes both.
 
 ---
 

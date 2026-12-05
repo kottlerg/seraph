@@ -4299,24 +4299,23 @@ pub fn make_resident(
 /// short committed draw and none of it stays lent: memmgr declines the
 /// restore of a lent chunk with code 11, which no crash service holds for a
 /// process that declared itself undebuggable, at its declaration and at the
-/// restore of a checkpoint that declared it. Returns `SUCCESS`,
-/// `INVALID_BADGE` when memmgr holds no record of the badge, and
-/// `OUT_OF_MEMORY` when the call failed or memmgr refused it otherwise.
+/// restore of a checkpoint that declared it. memmgr unlends a bounded number
+/// of chunks a request, so this asks again from where each reply stopped,
+/// and succeeds only on the reply that says the walk is done
+/// (`process_table::no_lend::mark`). Returns `SUCCESS`, `INVALID_BADGE` when
+/// memmgr holds no record of the badge, and `OUT_OF_MEMORY` when a call
+/// failed or memmgr refused it otherwise.
 pub fn mark_no_lend(memmgr_ep: u64, memmgr_badge: u64, ipc_buf: *mut u64) -> u64
 {
-    let msg = IpcMessage::builder(memmgr_labels::MARK_NO_LEND)
-        .word(0, memmgr_badge)
-        .build();
-    // SAFETY: ipc_buf is the registered IPC buffer page.
-    match unsafe { ipc::ipc_call(memmgr_ep, &msg, ipc_buf) }
-    {
-        Ok(reply) if reply.label == memmgr_errors::SUCCESS => procmgr_errors::SUCCESS,
-        Ok(reply) if reply.label == memmgr_errors::INVALID_ARGUMENT =>
-        {
-            procmgr_errors::INVALID_BADGE
-        }
-        _ => procmgr_errors::OUT_OF_MEMORY,
-    }
+    process_table::no_lend::mark(|from| {
+        let msg = IpcMessage::builder(memmgr_labels::MARK_NO_LEND)
+            .word(0, memmgr_badge)
+            .word(1, from)
+            .build();
+        // SAFETY: ipc_buf is the registered IPC buffer page.
+        let reply = unsafe { ipc::ipc_call(memmgr_ep, &msg, ipc_buf) };
+        process_table::no_lend::step_of(reply.ok().as_ref())
+    })
 }
 
 /// Have memmgr give each page of the range `[va, va + len)` of the process its

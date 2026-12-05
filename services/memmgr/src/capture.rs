@@ -163,8 +163,9 @@ fn serve(
 /// chunk's base or a region's end.
 fn at_boundary(l: &MemLedger, rec: NodeIdx, va: u64) -> bool
 {
-    l.region_from(rec, va)
-        .is_none_or(|(_, node)| va <= node.region.va_base || chunk_for(&node.region, va).0 == va)
+    l.region_from(rec, va).is_none_or(|(_, node)| {
+        va <= node.region().va_base || chunk_for(&node.region(), va).0 == va
+    })
 }
 
 /// The class of the region `node`, whose attachment is `att`, with the
@@ -188,7 +189,7 @@ fn region_of(node: &RegionNode, att: Option<Attachment>, class: RegionClass) -> 
     {
         flags |= REGION_COMMITTED;
     }
-    if node.region.evict == Evict::Never
+    if node.region().evict == Evict::Never
     {
         flags |= REGION_NO_EVICT;
     }
@@ -197,10 +198,10 @@ fn region_of(node: &RegionNode, att: Option<Attachment>, class: RegionClass) -> 
         flags |= REGION_PRIVATE;
     }
     Region {
-        va: node.region.va_base,
-        pages: node.region.len / PAGE_SIZE,
+        va: node.region().va_base,
+        pages: node.region().len / PAGE_SIZE,
         class,
-        prot: node.region.prot,
+        prot: node.region().prot,
         flags,
         first_page: att.map_or(0, |a| a.first_page),
     }
@@ -275,12 +276,12 @@ fn walk(
         {
             return end;
         };
-        let base = node.region.va_base;
+        let base = node.region().va_base;
         if base >= end
         {
             return end;
         }
-        let stop = base.saturating_add(node.region.len).min(end);
+        let stop = base.saturating_add(node.region().len).min(end);
         let att = l.attachment(reg);
         let class = class_of(l, att, image);
         visits = visits.saturating_add(1);
@@ -310,7 +311,7 @@ fn walk(
         {
             Some(n) if n == at =>
             {
-                let (chunk_base, pages) = chunk_for(&node.region, n);
+                let (chunk_base, pages) = chunk_for(&node.region(), n);
                 let object = att.map(|a| {
                     let offset = chunk_base.saturating_sub(base) / PAGE_SIZE;
                     (a.object, a.first_page.saturating_add(offset))

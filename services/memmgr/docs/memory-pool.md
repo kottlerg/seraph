@@ -272,9 +272,11 @@ and never reclaims them. Each entry records:
   runs that back its demand regions: its grants, the page-table runs memmgr
   donated to its address space, and, for a reserved record, the bootstrap
   arenas.
-- The head of an intrusive list of the demand-paged regions the process has
+- The root of its region tree: the demand-paged regions the process has
   registered (`REGISTER_REGION`), each with its chunk table, which holds the
-  runs that back the region ([Chunk table](#chunk-table)).
+  runs that back the region ([Chunk table](#chunk-table)), ordered by base
+  address in an AA tree whose links are in the region nodes themselves
+  ([Region tree](#region-tree)).
 - The index of its caps node, an arena node made and freed with the record,
   so the record stays within the arena's slot size: it holds the delegated
   child `AddressSpace` cap, when demand-paged, the Notification cap
@@ -303,6 +305,24 @@ consumer (one region plus many lazily-grown frames per thread) viable: a fixed
 per-process array would cap thread count at a small constant. Allocation fails
 only when the arena cannot grow because system RAM is exhausted, surfaced as
 `QUOTA`.
+
+### Region tree
+
+A process's regions do not overlap, so ordered by base address the region that holds an address is
+the last one based at or below it, and a new or grown region can overlap only that one and the first
+one based above it. memmgr keeps them in an AA tree, a balanced binary search tree whose nodes are
+the region nodes: the slot's `next` link holds the right child, the region node the left child, and
+the node's level shares a word with the region's protection and eviction flag, so a region still
+takes one arena slot. A tree of n regions is at most `2 * log2(n + 1)` deep whatever order they were
+registered in, so a demand fault's lookup of its region, the overlap check of `REGISTER_REGION` and
+`EXTEND_REGION`, a removal, and the walk of a range from an address each visit O(log n) nodes under
+the ledger lock G, however many regions the process registered. A teardown takes the regions off in
+order, rotating the least to the root, O(1) a region.
+
+Every change to a tree (an insert, a removal, the rotations that rebalance it) is made under G held
+exclusive. A shared fault ([Demand faults](#demand-faults)) holds G shared and only reads the links;
+when it writes its region node back with a new chunk-table root, it writes the links it read in the
+same hold, which no one can change meanwhile.
 
 Each record is itself an arena node, so the number of tracked processes is bounded by RAM, not by a
 constant. Records are found by badge, and node handle states and memory objects by the key their
@@ -2007,7 +2027,8 @@ reaches ([docs/fault-handling.md](../../../docs/fault-handling.md) § Crash Repo
 processes), so procmgr marks its record no-lend at the declaration, before it removes the crash
 binding, and at the restore of a checkpoint that declared it, before its entry is inserted
 (`MARK_NO_LEND`, [ipc-interface.md](ipc-interface.md) § Label 38). The mark unlends each
-chunk of the record lent already, so its pages count in `H_d` again and its restore draws on H;
+chunk of the record lent already, a bounded walk a request, procmgr asking again until memmgr
+reports the walk done, so its pages count in `H_d` again and its restore draws on H;
 an uncommitted eviction of a marked record's chunk opens the draw room only once `H_d` reaches R,
 short draw or not. A lent chunk's restore is a committed draw: it reads the draw room above `R +
 H_d`, is declined with code 11 when it finds too few pages, and its chunk is protected from

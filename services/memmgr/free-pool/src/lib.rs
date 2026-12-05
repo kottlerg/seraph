@@ -24,6 +24,7 @@
 
 #![cfg_attr(not(test), no_std)]
 
+pub mod aa;
 pub mod arena;
 pub mod budget;
 pub mod chunk;
@@ -67,8 +68,8 @@ pub use fill::{FILL_CHUNKS, FillChunk, FillPath, fill_chunks, fill_path};
 pub use index::{BUCKETS_PER_PAGE, ProcessIndex, WordStore, grant_key, key_of};
 pub use ledger::{
     BackError, ClockHand, Commit, Escalate, Finds, GRANT_RUN_SLOTS, Ledger, Membership,
-    PROCESS_SLOTS, RegionError, ResizeError, SUB_NODE_SLOTS, SWEEP_SPAN_CHUNKS, SealError,
-    SectionState, SwapError, Victim,
+    NO_LEND_VISITS, NoLendStep, PROCESS_SLOTS, RegionError, ResizeError, SUB_NODE_SLOTS,
+    SWEEP_SPAN_CHUNKS, SealError, SectionState, SwapError, Victim,
 };
 pub use object_va::ObjectVa;
 pub use pool::{

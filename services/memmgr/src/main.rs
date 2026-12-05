@@ -2840,7 +2840,7 @@ fn committed_region(l: &MemLedger, rec: NodeIdx, va_base: u64) -> Option<(NodeId
     l.region_based(rec, va_base).and_then(|(reg, node)| {
         l.commitment(reg)
             .filter(|c| c.source.is_none())
-            .map(|c| (reg, node.region.len, c.high_len))
+            .map(|c| (reg, node.region().len, c.high_len))
     })
 }
 
@@ -3105,11 +3105,11 @@ fn handle_make_resident(held: &mut Held, req: &IpcMessage, answer: &mut Answer, 
         && made < MAKE_RESIDENT_CHUNKS
         && visits < MAKE_RESIDENT_VISITS
         && let Some((reg, node)) = held.region_from(rec, at)
-        && node.region.va_base < end
+        && node.region().va_base < end
     {
         visits = visits.saturating_add(1);
-        let region_end = node.region.va_base.saturating_add(node.region.len);
-        let from = at.max(node.region.va_base);
+        let region_end = node.region().va_base.saturating_add(node.region().len);
+        let from = at.max(node.region().va_base);
         // An attachment's page no write copied has no entry, yet a read maps
         // its origin: the walk visits each of its chunks from `from`.
         let attachment = held.attachment(reg);
@@ -3127,7 +3127,7 @@ fn handle_make_resident(held: &mut Held, req: &IpcMessage, answer: &mut Answer, 
             at = region_end;
             continue;
         };
-        let (chunk_base, chunk_pages) = chunk_for(&node.region, next);
+        let (chunk_base, chunk_pages) = chunk_for(&node.region(), next);
         if chunk_base >= end
         {
             at = end;
@@ -3139,7 +3139,7 @@ fn handle_make_resident(held: &mut Held, req: &IpcMessage, answer: &mut Answer, 
         {
             ResidentPath::Restore =>
             {
-                let at = (rec, reg, &node.region, chunk_base, aspace);
+                let at = (rec, reg, &node.region(), chunk_base, aspace);
                 if !make_resident_for_read(held, at, answer)
                 {
                     answer.set_status(memmgr_errors::OUT_OF_MEMORY_BEST_EFFORT);
@@ -3167,7 +3167,7 @@ fn handle_make_resident(held: &mut Held, req: &IpcMessage, answer: &mut Answer, 
             && matches!(path, ResidentPath::Skip | ResidentPath::Restore)
         {
             let Ok((resume, mapped)) =
-                resident_origin(held, rec, reg, &node.region, att, next, aspace)
+                resident_origin(held, rec, reg, &node.region(), att, next, aspace)
             else
             {
                 answer.set_status(memmgr_errors::OUT_OF_MEMORY_BEST_EFFORT);
@@ -3227,10 +3227,13 @@ const MAKE_PRIVATE_VISITS: u32 = 1024;
 /// [`MAKE_PRIVATE_VISITS`] visits; the reply's word 0 is where it stopped, the
 /// range's end when it is all done, and the sender asks again from there.
 /// `MARK_NO_LEND`, procmgr only: mark the process named by its memmgr badge
-/// in `data[0]` no-lend, unlending each chunk of it lent already
-/// ([`free_pool::Ledger::mark_no_lend`]). procmgr sends it when the process
-/// declares itself undebuggable, before it removes the crash binding, and
-/// when it restores one whose checkpoint declared it
+/// in `data[0]` no-lend, and unlend the chunks of it lent already from the
+/// address in `data[1]` on ([`free_pool::Ledger::mark_no_lend`]), visiting
+/// at most [`free_pool::NO_LEND_VISITS`] regions and chunks with an entry. The
+/// reply's word 0 is 1 when the walk is done, else 0 with word 1 the address
+/// the sender asks again from. procmgr sends it when the process declares
+/// itself undebuggable, before it removes the crash binding, and when it
+/// restores one whose checkpoint declared it
 /// (`services/memmgr/docs/ipc-interface.md` § Label 38: `MARK_NO_LEND`).
 fn handle_mark_no_lend(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer, procmgr_badge: u64)
 {
@@ -3239,12 +3242,24 @@ fn handle_mark_no_lend(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer,
         answer.set_status(memmgr_errors::UNAUTHORIZED);
         return;
     }
-    let status = match l.find(req.word(0))
+    let step = l
+        .find(req.word(0))
+        .and_then(|rec| l.mark_no_lend(rec, req.word(1)));
+    let (done, from) = match step
     {
-        Some(rec) if l.mark_no_lend(rec) => memmgr_errors::SUCCESS,
-        _ => memmgr_errors::INVALID_ARGUMENT,
+        Some(free_pool::NoLendStep::Done) => (1, 0),
+        Some(free_pool::NoLendStep::From(at)) => (0, at),
+        None =>
+        {
+            answer.set_status(memmgr_errors::INVALID_ARGUMENT);
+            return;
+        }
     };
-    answer.set_status(status);
+    let reply = IpcMessage::builder(memmgr_errors::SUCCESS)
+        .word(0, done)
+        .word(1, from)
+        .build();
+    answer.set(reply);
 }
 
 /// `QUERY_RESIDENCY`, procmgr only: count the pages of a range of a
@@ -3319,10 +3334,10 @@ fn handle_make_private(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer,
         && made < MAKE_PRIVATE_PAGES
         && visits < MAKE_PRIVATE_VISITS
         && let Some((reg, node)) = l.region_from(rec, at)
-        && node.region.va_base < end
+        && node.region().va_base < end
     {
         visits = visits.saturating_add(1);
-        let region_end = node.region.va_base.saturating_add(node.region.len);
+        let region_end = node.region().va_base.saturating_add(node.region().len);
         let Some(att) = l.attachment(reg)
         else
         {
@@ -3330,10 +3345,10 @@ fn handle_make_private(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer,
             continue;
         };
         let stop = region_end.min(end);
-        at = at.max(node.region.va_base);
+        at = at.max(node.region().va_base);
         while at < stop && made < MAKE_PRIVATE_PAGES && visits < MAKE_PRIVATE_VISITS
         {
-            match make_page_private(l, rec, aspace, reg, &node.region, att, at)
+            match make_page_private(l, rec, aspace, reg, &node.region(), att, at)
             {
                 Ok(true) => made = made.saturating_add(1),
                 Ok(false) =>

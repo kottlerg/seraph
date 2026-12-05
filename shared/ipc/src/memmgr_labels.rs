@@ -970,10 +970,14 @@ pub const MARK_CHECKPOINT: u64 = 37;
 /// Wire format:
 /// * `data[0]` — the process's memmgr badge (from its `REGISTER_PROCESS`
 ///   reply).
+/// * `data[1]` — the address the walk of its lent chunks goes on from: 0
+///   for the first request, then where the last reply stopped.
 ///
-/// The mark stays with the record for its life; a repeat changes nothing.
-/// Reply: `SUCCESS`; `UNAUTHORIZED` (caller is not procmgr); or
-/// `INVALID_ARGUMENT` (unknown badge). Specified in
+/// The first request sets the mark, which stays with the record for its life.
+/// Each request unlends the lent chunks it reaches, visiting a bounded number
+/// of regions and chunks. Reply: `SUCCESS` with `data[0]` 1 when the walk is
+/// done, else 0 with `data[1]` the address to ask again from; `UNAUTHORIZED`
+/// (caller is not procmgr); or `INVALID_ARGUMENT` (unknown badge). Specified in
 /// `services/memmgr/docs/ipc-interface.md` § Label 38: `MARK_NO_LEND`.
 pub const MARK_NO_LEND: u64 = 38;
 

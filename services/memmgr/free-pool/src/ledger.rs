@@ -63,8 +63,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::aa;
 use crate::arena::{
-    Arena, Attachment, Commitment, DeferredRun, DiskNode, DiskState, FrameDesc, GrantLink,
-    HolderLink, LimitReg, MemObject, NO_REGION_ID, NODE_NULL, Node, NodeHandle, NodeIdx,
+    Arena, Attachment, BadgeLink, Commitment, DeferredRun, DiskNode, DiskState, FrameDesc,
+    GrantLink, HolderLink, LimitReg, MemObject, NO_REGION_ID, NODE_NULL, Node, NodeHandle, NodeIdx,
     OBJECT_MAX_ATTACHMENTS, ProcessCaps, ProcessRecord, RegionIds, RegionNode, Share, Slot,
     SlotCache, SlotStore, ZERO_FRAME_SPAN, ZeroFrame,
 };
@@ -78,9 +78,9 @@ use crate::object_va::ObjectVa;
 use crate::pool::{FreePool, MAX_GRANT_RUNS};
 use crate::short_draw::{ShortDraw, Weighed};
 use crate::{
-    CHUNK_BYTES, DEMAND_CHUNK_PAGES, DemandRegion, Evict, FreeRun, PressureBits, PressureLevel,
-    PressureSignal, PressureState, chunk_count, chunk_for, chunk_index, region_contains,
-    regions_overlap,
+    CHUNK_BYTES, DEMAND_CHUNK_PAGES, DemandRegion, Evict, FreeRun, PassStep, PressureBits,
+    PressureLevel, PressurePass, PressureSignal, PressureState, chunk_count, chunk_for,
+    chunk_index, region_contains, regions_overlap,
 };
 
 use syscall_abi::{MAX_HARVEST_PAGES, PAGE_SIZE};
@@ -502,8 +502,9 @@ impl SectionState
 }
 
 /// The slots a process takes ([`Ledger::insert_process`]): its record, its
-/// caps and its budget node ([`budget::NODE_SLOTS`]).
-pub const PROCESS_SLOTS: u64 = budget::NODE_SLOTS + 2;
+/// caps, its node of the record tree and its budget node
+/// ([`budget::NODE_SLOTS`]).
+pub const PROCESS_SLOTS: u64 = budget::NODE_SLOTS + 3;
 
 /// The slots a sub-node takes ([`Ledger::create_sub_node`]): the node
 /// ([`budget::NODE_SLOTS`]) and its handle state.
@@ -590,6 +591,13 @@ pub struct Ledger<S, W>
     /// list, whose links wait for their donation-end sends, the others
     /// chained through [`NodeHandle::owned_next`] ([`Self::retire_released`]).
     released: NodeIdx,
+    /// The root of the record tree, the records in badge order
+    /// ([`BadgeLink`]; [`Self::next_record`]), [`NODE_NULL`] for none.
+    records: NodeIdx,
+    /// The pass telling the registrants of a change of pressure level and of
+    /// an opening of the draw room, over the record tree
+    /// ([`Self::pressure_step`]).
+    pressure_pass: PressurePass,
     /// The eviction clock's passes ended, wrapping: the pass a node's sweep
     /// is decided for ([`budget::visit`]).
     pass: u32,
@@ -639,6 +647,8 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             retiring: NODE_NULL,
             draining: NODE_NULL,
             released: NODE_NULL,
+            records: NODE_NULL,
+            pressure_pass: PressurePass::NEW,
             pass: 0,
             q_max: 0,
             q_next: 0,
@@ -1187,6 +1197,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             | Node::Cache(_)
             | Node::Grant(_)
             | Node::Cells(_)
+            | Node::Badge(_)
             | Node::Holder(_) => None,
         }
     }
@@ -1216,6 +1227,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             | Node::Reclaim(_)
             | Node::Cache(_)
             | Node::Grant(_)
+            | Node::Badge(_)
             | Node::Cells(_)
             | Node::Holder(_) => None,
         }
@@ -1246,6 +1258,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             | Node::ZeroFrame(_)
             | Node::Reclaim(_)
             | Node::Cache(_)
+            | Node::Badge(_)
             | Node::Grant(_)
             | Node::Cells(_)
             | Node::Holder(_) => None,
@@ -1300,6 +1313,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             | Node::Object(_)
             | Node::ZeroFrame(_)
             | Node::Reclaim(_)
+            | Node::Badge(_)
             | Node::Cache(_)
             | Node::Grant(_)
             | Node::Cells(_)
@@ -1327,9 +1341,9 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// # Errors
     /// [`NodeError::Parent`] for a parent the node cannot take;
     /// [`NodeError::NoSlot`] when the arena has fewer than the
-    /// [`PROCESS_SLOTS`] free slots outside its reserve the record, its caps
-    /// and its node take, or the index has no bucket storage. Nothing is left
-    /// allocated then.
+    /// [`PROCESS_SLOTS`] free slots outside its reserve the record, its caps,
+    /// its node of the record tree and its budget node take, or the index has
+    /// no bucket storage. Nothing is left allocated then.
     pub fn insert_process(&mut self, badge: u64, spec: NodeSpec) -> Result<NodeIdx, NodeError>
     {
         if self.arena.available() < PROCESS_SLOTS
@@ -1366,13 +1380,25 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             budget::unref(&mut self.arena, node);
             return Err(NodeError::NoSlot);
         };
-        if !self.index.insert(&mut self.arena, rec)
+        let Some(link) = self
+            .arena
+            .alloc(Node::Badge(BadgeLink::new(badge, rec)), NODE_NULL)
+        else
         {
             self.arena.free(rec);
             self.arena.free(caps);
             budget::unref(&mut self.arena, node);
             return Err(NodeError::NoSlot);
+        };
+        if !self.index.insert(&mut self.arena, rec)
+        {
+            self.arena.free(link);
+            self.arena.free(rec);
+            self.arena.free(caps);
+            budget::unref(&mut self.arena, node);
+            return Err(NodeError::NoSlot);
         }
+        self.records = aa::insert::<BadgeLink, _>(&mut self.arena, self.records, link);
         Ok(rec)
     }
 
@@ -1523,6 +1549,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             | Node::Disk(_)
             | Node::Object(_)
             | Node::ZeroFrame(_)
+            | Node::Badge(_)
             | Node::Reclaim(_)
             | Node::Cache(_)
             | Node::Grant(_)
@@ -1554,6 +1581,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             | Node::Handle(_)
             | Node::Disk(_)
             | Node::Object(_)
+            | Node::Badge(_)
             | Node::ZeroFrame(_)
             | Node::Reclaim(_)
             | Node::Cache(_)
@@ -2207,9 +2235,10 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// Begin the teardown of the record `rec`, whose process is dead: mark it
     /// dying, so that no lookup but its teardown's finds it ([`Self::find`],
     /// [`Self::find_dying`]) while its badge stays taken
-    /// ([`Self::key_in_use`]); clear its delegated address-space cap, which
-    /// the process's teardown revoked, so the eviction clock passes the
-    /// record over as one with no address space; and take its pressure
+    /// ([`Self::key_in_use`]); take it out of the record tree, so the
+    /// eviction clock and the pressure pass no longer reach it
+    /// ([`Self::next_record`]); clear its delegated address-space cap, which
+    /// the process's teardown revoked; and take its pressure
     /// registration ([`Self::take_pressure`]). Returns the pressure cap, `0`
     /// for none, for the caller to delete. Nothing changes, and `0` is
     /// returned, for a slot that holds no record or a dying one.
@@ -2222,6 +2251,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         };
         r.region_ids = r.region_ids.doomed();
         self.set_record(rec, r);
+        self.unlink_record(r.badge);
         self.set_aspace_cap(rec, 0);
         self.take_pressure(rec)
     }
@@ -2513,6 +2543,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             | Node::Commit(_)
             | Node::Handle(_)
             | Node::Limit(_)
+            | Node::Badge(_)
             | Node::Disk(_)
             | Node::ZeroFrame(_)
             | Node::Reclaim(_)
@@ -3413,21 +3444,57 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         prior
     }
 
-    /// Call `f` with the cap of every pressure registration that `signal`
-    /// sends bits to, and those bits ([`PressureBits::for_signal`]).
-    pub fn for_each_pressure(&self, signal: PressureSignal, mut f: impl FnMut(u64, u64))
+    /// Start the pressure pass of each kind `signal` names, or start it again
+    /// from where the pass stands ([`PressurePass::note`]).
+    pub const fn note_pressure(&mut self, signal: PressureSignal)
     {
-        self.index.for_each(&self.arena, |rec| {
-            if let Some(c) = self.caps(rec)
-                && c.pressure != 0
+        self.pressure_pass.note(signal);
+    }
+
+    /// Whether a pressure pass runs ([`Self::pressure_step`]).
+    #[must_use]
+    pub const fn pressure_due(&self) -> bool
+    {
+        self.pressure_pass.due()
+    }
+
+    /// At most `steps` steps of the pressure pass over the record tree, each
+    /// a record visited or the pass's wrap past the last: `f` is called with
+    /// the cap of each registration visited that its signal sends bits to,
+    /// and those bits ([`PressureBits::for_signal`]). Returns the steps
+    /// taken, fewer than `steps` once the pass ends.
+    pub fn pressure_step(&mut self, steps: u64, mut f: impl FnMut(u64, u64)) -> u64
+    {
+        let mut taken: u64 = 0;
+        while taken < steps
+        {
+            let mut pass = self.pressure_pass;
+            let step = pass.step(|after| {
+                self.record_link_after(after)
+                    .map(|(badge, link)| (badge, link.record()))
+            });
+            self.pressure_pass = pass;
+            match step
             {
-                let bits = c.pressure_bits.for_signal(signal);
-                if bits != 0
+                PassStep::Idle => break,
+                PassStep::Wrapped =>
+                {}
+                PassStep::Visit(rec, signal) =>
                 {
-                    f(c.pressure, bits);
+                    if let Some(c) = self.caps(rec)
+                        && c.pressure != 0
+                    {
+                        let bits = c.pressure_bits.for_signal(signal);
+                        if bits != 0
+                        {
+                            f(c.pressure, bits);
+                        }
+                    }
                 }
             }
-        });
+            taken = taken.saturating_add(1);
+        }
+        taken
     }
 
     /// Account `frame` to `rec`, charged to its budget node. Returns `false`
@@ -6257,20 +6324,35 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     }
 
     /// The record of the least badge above `after`, or of the least badge
-    /// for `None`: record order ([`ClockHand`]), which a walk of every
-    /// indexed slot finds whatever order the index chains hold them in.
+    /// for `None`: record order ([`ClockHand`]), a descent of the record
+    /// tree.
     fn next_record(&self, after: Option<u64>) -> Option<NodeIdx>
     {
-        let mut next: Option<(u64, NodeIdx)> = None;
-        self.index.for_each(&self.arena, |idx| {
-            if let Some(r) = self.record(idx)
-                && after.is_none_or(|a| r.badge > a)
-                && next.is_none_or(|(b, _)| r.badge < b)
-            {
-                next = Some((r.badge, idx));
-            }
-        });
-        next.map(|(_, idx)| idx)
+        self.record_link_after(after).map(|(_, link)| link.record())
+    }
+
+    /// The badge and the record slot of the least badge above `after`, or of
+    /// the least badge for `None`, from the record tree; `None` past the
+    /// last.
+    fn record_link_after(&self, after: Option<u64>) -> Option<(u64, BadgeLink)>
+    {
+        let at = match after
+        {
+            Some(badge) => aa::above::<BadgeLink, _>(&self.arena, self.records, badge),
+            None => aa::first::<BadgeLink, _>(&self.arena, self.records),
+        }?;
+        aa::read::<BadgeLink, _>(&self.arena, at).map(|(link, _, _)| (link.badge(), link))
+    }
+
+    /// Take the node of the process `badge` out of the record tree and free
+    /// its slot.
+    fn unlink_record(&mut self, badge: u64)
+    {
+        if let Some(link) = aa::find::<BadgeLink, _>(&self.arena, self.records, badge)
+        {
+            self.records = aa::remove::<BadgeLink, _>(&mut self.arena, self.records, link);
+            self.arena.free(link);
+        }
     }
 
     /// The region of `rec` that holds `va`, else the lowest-based one above
@@ -6795,6 +6877,18 @@ mod tests
         l
     }
 
+    /// A test ledger whose arena has `pages` pages of slots.
+    fn ledger_with_arena_pages(pages: u32) -> Ledger<VecStore, VecWords>
+    {
+        let mut l = ledger();
+        for _ in 1..pages
+        {
+            // SAFETY: as in `ledger`.
+            unsafe { l.arena.add_page() };
+        }
+        l
+    }
+
     fn frame(cap_slot: u64, page_count: u32, phys_base: u64, va: u64) -> FrameDesc
     {
         FrameDesc {
@@ -6923,9 +7017,7 @@ mod tests
         assert_eq!(l.set_pressure(rec, 20, level(0b10)), Some(0));
         // The first cap comes back for the caller to delete.
         assert_eq!(l.set_pressure(rec, 21, level(0b100)), Some(20));
-        let mut seen = Vec::new();
-        l.for_each_pressure(LEVEL, |cap, bits| seen.push((cap, bits)));
-        assert_eq!(seen, [(21, 0b100)]);
+        assert_eq!(pressure_sends(&mut l, LEVEL), [(21, 0b100)]);
         // The address-space cap beside it is untouched.
         assert_eq!(l.aspace_cap(rec), 5);
         // An index that names no record registers nothing.
@@ -6947,9 +7039,105 @@ mod tests
         l.set_pressure(b, 31, bits).unwrap();
         assert_eq!(l.take_pressure(a), 30);
         assert_eq!(l.take_pressure(a), 0);
+        assert_eq!(pressure_sends(&mut l, LEVEL), [(31, 1)]);
+    }
+
+    /// A pass over more records than a slice takes several slices, each of at
+    /// most the steps it is given; a record that goes mid-pass is sent
+    /// nothing more, one that comes mid-pass may be sent or not, and every
+    /// other registrant is sent once.
+    #[test]
+    fn a_pressure_pass_runs_in_slices_over_the_record_tree()
+    {
+        const SLICE: u64 = 4;
+        let mut l = ledger_with_arena_pages(2);
+        let bits = PressureBits {
+            level: 1,
+            draw_room: 0,
+        };
+        let records = 2 * SLICE + 2;
+        for badge in 1..=records
+        {
+            let rec = l.insert_process(badge, NodeSpec::TOP).unwrap();
+            l.set_pressure(rec, 1000 + badge, bits).unwrap();
+        }
+        l.note_pressure(LEVEL);
         let mut seen = Vec::new();
-        l.for_each_pressure(LEVEL, |cap, _| seen.push(cap));
-        assert_eq!(seen, [31]);
+        let mut slices = 0;
+        while l.pressure_due()
+        {
+            let taken = l.pressure_step(SLICE, |cap, _| seen.push(cap));
+            assert!(taken <= SLICE);
+            slices += 1;
+            if slices == 1
+            {
+                // Past the first slice: one record visited goes, one not
+                // yet visited goes, and a new one comes.
+                l.remove_process(1, pool_all, |_| {}).unwrap();
+                l.remove_process(records, pool_all, |_| {}).unwrap();
+                let rec = l.insert_process(records + 1, NodeSpec::TOP).unwrap();
+                l.set_pressure(rec, 1000 + records + 1, bits).unwrap();
+            }
+        }
+        assert_eq!(slices, 3);
+        let mut expect: Vec<u64> = (1..records).map(|b| 1000 + b).collect();
+        expect.push(1000 + records + 1);
+        assert_eq!(seen, expect);
+    }
+
+    /// The record tree holds every live record once, in badge order, under
+    /// inserts and removals in any order, and gives each node back.
+    #[test]
+    fn the_record_tree_orders_every_live_record_by_badge()
+    {
+        let mut l = ledger_with_arena_pages(6);
+        let free = l.arena.free_count();
+        let mut live = std::collections::BTreeSet::new();
+        let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+        for _ in 0..300
+        {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let badge = seed % 40 + 1;
+            if live.contains(&badge)
+            {
+                l.remove_process(badge, pool_all, |_| {}).unwrap();
+                let _ = live.remove(&badge);
+            }
+            else
+            {
+                l.insert_process(badge, NodeSpec::TOP).unwrap();
+                let _ = live.insert(badge);
+            }
+            let mut order = Vec::new();
+            let mut after = None;
+            while let Some(rec) = l.next_record(after)
+            {
+                let badge = l.record(rec).unwrap().badge;
+                assert_eq!(l.find(badge), Some(rec));
+                order.push(badge);
+                after = Some(badge);
+            }
+            assert!(order.iter().copied().eq(live.iter().copied()));
+        }
+        for badge in core::mem::take(&mut live)
+        {
+            l.remove_process(badge, pool_all, |_| {}).unwrap();
+        }
+        assert_eq!(l.records, NODE_NULL);
+        assert_eq!(l.arena.free_count(), free);
+    }
+
+    /// A whole pressure pass for `signal`: what it sends, in record order.
+    fn pressure_sends(l: &mut Ledger<VecStore, VecWords>, signal: PressureSignal)
+    -> Vec<(u64, u64)>
+    {
+        l.note_pressure(signal);
+        let mut seen = Vec::new();
+        l.pressure_step(u64::MAX, |cap, bits| seen.push((cap, bits)));
+        assert!(!l.pressure_due());
+        seen
     }
 
     /// A change of level alone.
@@ -6974,23 +7162,22 @@ mod tests
         };
         l.set_pressure(a, 40, both).unwrap();
         l.set_pressure(b, 41, level_only).unwrap();
-        let sent = |l: &Ledger<VecStore, VecWords>, signal| {
-            let mut seen = Vec::new();
-            l.for_each_pressure(signal, |cap, bits| seen.push((cap, bits)));
+        let sent = |l: &mut Ledger<VecStore, VecWords>, signal| {
+            let mut seen = pressure_sends(l, signal);
             seen.sort_unstable();
             seen
         };
-        assert_eq!(sent(&l, LEVEL), [(40, 0b01), (41, 0b100)]);
+        assert_eq!(sent(&mut l, LEVEL), [(40, 0b01), (41, 0b100)]);
         let opened = PressureSignal {
             level: false,
             draw_room: true,
         };
-        assert_eq!(sent(&l, opened), [(40, 0b10)]);
+        assert_eq!(sent(&mut l, opened), [(40, 0b10)]);
         let both_changed = PressureSignal {
             level: true,
             draw_room: true,
         };
-        assert_eq!(sent(&l, both_changed), [(40, 0b11), (41, 0b100)]);
+        assert_eq!(sent(&mut l, both_changed), [(40, 0b11), (41, 0b100)]);
     }
 
     #[test]
@@ -9890,6 +10077,7 @@ mod tests
                 | Node::Commit(_)
                 | Node::Handle(_)
                 | Node::Limit(_)
+                | Node::Badge(_)
                 | Node::Disk(_)
                 | Node::Object(_)
                 | Node::ZeroFrame(_)
@@ -10639,11 +10827,6 @@ mod tests
             },
         )
         .unwrap();
-        let sent = |l: &Ledger<VecStore, VecWords>, signal| {
-            let mut seen = Vec::new();
-            l.for_each_pressure(signal, |cap, bits| seen.push((cap, bits)));
-            seen
-        };
         // The draw room taken to 0 pages: the turn reads it closed, and its
         // closing is signalled to no one.
         let room = l.draw_room(l.draw_floor(total));
@@ -10657,26 +10840,26 @@ mod tests
             level,
             draw_open: true,
         };
-        let mut turn = |l: &Ledger<VecStore, VecWords>| {
+        let mut turn = |l: &mut Ledger<VecStore, VecWords>| {
             let now = l.pressure_state(last, total);
             let signal = last.signal(now);
             last = now;
-            (now.draw_open, sent(l, signal))
+            (now.draw_open, pressure_sends(l, signal))
         };
-        assert_eq!(turn(&l), (false, vec![]));
+        assert_eq!(turn(&mut l), (false, vec![]));
         // An eviction for the draw lends an uncommitted chunk and frees its
         // frames: the room is a demand chunk, open, and the opening is
         // signalled with the draw-room bits, once.
         assert!(evict_for_draw(&mut l, rec, open, 0, 1, 0, total));
         assert_eq!(l.draw_room(l.draw_floor(total)), 16);
-        assert_eq!(turn(&l), (true, vec![(40, 0b10)]));
-        assert_eq!(turn(&l), (true, vec![]));
+        assert_eq!(turn(&mut l), (true, vec![(40, 0b10)]));
+        assert_eq!(turn(&mut l), (true, vec![]));
         // A page short of a demand chunk is closed again, unsignalled, and the
         // next opening is signalled again.
         take(&mut l, 1, crate::Fit::Contiguous);
-        assert_eq!(turn(&l), (false, vec![]));
+        assert_eq!(turn(&mut l), (false, vec![]));
         assert!(evict_for_draw(&mut l, rec, open, 1, 2, 0, total));
-        assert_eq!(turn(&l), (true, vec![(40, 0b10)]));
+        assert_eq!(turn(&mut l), (true, vec![(40, 0b10)]));
         assert_eq!(l.pressure_level(level, total), level);
     }
 

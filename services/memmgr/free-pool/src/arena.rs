@@ -260,6 +260,102 @@ pub struct HolderLink
     pub frames: u64,
 }
 
+/// One process's node of the record tree, the ledger's index of its records
+/// in badge order (`services/memmgr/docs/memory-pool.md` § Per-Process
+/// Tracking): a slot of its own, made with the record and freed with it,
+/// holding the record's badge, the record's slot, and its left child and level
+/// in the tree ([`crate::aa`]), its right child being the slot's `next` link.
+/// The clock and the pressure pass walk the tree from a badge, so a record
+/// that goes between two of their steps leaves no cursor dangling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BadgeLink
+{
+    /// The badge of the process, the tree's key.
+    badge: u64,
+    /// The [`Node::Process`] slot of its record.
+    record: NodeIdx,
+    /// The left child, [`NODE_NULL`] for none.
+    left: NodeIdx,
+    /// The node's level in the tree.
+    level: u64,
+}
+
+impl BadgeLink
+{
+    /// A link to the record in slot `record` of the process `badge`, in no
+    /// tree yet.
+    #[must_use]
+    pub const fn new(badge: u64, record: NodeIdx) -> Self
+    {
+        Self {
+            badge,
+            record,
+            left: NODE_NULL,
+            level: 0,
+        }
+    }
+
+    /// The badge of the process.
+    #[must_use]
+    pub const fn badge(&self) -> u64
+    {
+        self.badge
+    }
+
+    /// The slot of the process's record.
+    #[must_use]
+    pub const fn record(&self) -> NodeIdx
+    {
+        self.record
+    }
+}
+
+impl AaNode for BadgeLink
+{
+    fn of(node: &Node) -> Option<Self>
+    {
+        if let Node::Badge(b) = node
+        {
+            Some(*b)
+        }
+        else
+        {
+            None
+        }
+    }
+
+    fn into_node(self) -> Node
+    {
+        Node::Badge(self)
+    }
+
+    fn key(&self) -> u64
+    {
+        self.badge
+    }
+
+    fn level(&self) -> u64
+    {
+        self.level
+    }
+
+    fn set_level(&mut self, level: u64)
+    {
+        self.level = level;
+    }
+
+    fn children(&self, next: NodeIdx) -> (NodeIdx, NodeIdx)
+    {
+        (self.left, next)
+    }
+
+    fn set_children(&mut self, left: NodeIdx, right: NodeIdx, _next: NodeIdx) -> NodeIdx
+    {
+        self.left = left;
+        right
+    }
+}
+
 /// One grant of a process, filed in the grant index by its owner's badge and
 /// its region id ([`crate::Ledger::push_grant`]): a slot of its own beside
 /// the grant's frame, chained in its [`crate::ProcessIndex`] bucket by its
@@ -608,6 +704,7 @@ const _: () = assert!(size_of::<Reclaim>() <= size_of::<ProcessRecord>());
 const _: () = assert!(size_of::<FrameDesc>() <= size_of::<ProcessRecord>());
 const _: () = assert!(size_of::<HolderLink>() <= size_of::<ProcessRecord>());
 const _: () = assert!(size_of::<GrantLink>() <= size_of::<ProcessRecord>());
+const _: () = assert!(size_of::<BadgeLink>() <= size_of::<ProcessRecord>());
 const _: () = assert!(size_of::<PooledRun>() <= size_of::<ProcessRecord>());
 const _: () = assert!(size_of::<CacheNode>() <= size_of::<ProcessRecord>());
 const _: () = assert!(size_of::<BudgetCells>() <= size_of::<ProcessRecord>());
@@ -724,6 +821,8 @@ pub enum Node
     Grant(GrantLink),
     /// A receive thread's cache of free demand-chunk runs.
     Cache(CacheNode),
+    /// A process's node of the record tree.
+    Badge(BadgeLink),
     /// The counters of the budget node whose [`BudgetNode::cells`] names this
     /// slot, reached as atomics ([`Arena::count`]).
     Cells(BudgetCells) = CELLS_TAG,

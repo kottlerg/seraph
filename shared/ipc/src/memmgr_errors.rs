@@ -10,16 +10,21 @@
 
 /// Request handled.
 pub const SUCCESS: u64 = 0;
-/// `REQUIRE_CONTIGUOUS` was set and no free run satisfies `want_pages`.
-/// Caller may retry without the flag, or fail.
+/// `REQUIRE_CONTIGUOUS` was set and no free run satisfies `want_pages`, or
+/// `want_pages` is over the most one reply grants, 2^18 pages (memmgr's
+/// `GRANT_REPLY_PAGES`), which no retry changes. Caller may retry without
+/// the flag, or fail.
 pub const OUT_OF_MEMORY_CONTIGUOUS: u64 = 1;
 /// Pool cannot cover `want_pages` even fragmented. System-wide RAM
 /// exhaustion.
 pub const OUT_OF_MEMORY_BEST_EFFORT: u64 = 2;
 /// memmgr could not allocate per-process tracking metadata for a frame or
 /// region: the self-hosted node arena could not grow because system RAM is
-/// exhausted. Per-process region and frame counts are otherwise RAM-bound,
-/// not capped by a constant.
+/// exhausted. No constant caps per-process region and frame counts: the
+/// slots a region keeps are charged to the caller's budget node as metadata,
+/// so its max and the growth floor bound its regions, refused with `LIMIT`
+/// or `OUT_OF_MEMORY_BEST_EFFORT`, and the pages they record bound its
+/// frames.
 pub const QUOTA: u64 = 3;
 /// A malformed request: the per-label cases are listed in
 /// `services/memmgr/docs/ipc-interface.md` (for example `want_pages == 0`

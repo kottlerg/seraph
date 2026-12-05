@@ -22,6 +22,7 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
+use crate::arch::Arch;
 use crate::error::{Context as _, Result, bail};
 use gdb_rsp::PACKET_SIZE;
 use gdb_rsp::frame::{Event, PacketReader, PacketWriter};
@@ -342,6 +343,34 @@ impl Stub
     {
         self.expect_ok(format!("M{addr:x},8:{}", le_hex(value)).as_bytes())
     }
+
+    /// Write `bytes` at the guest virtual address `addr`.
+    pub fn write_memory(&mut self, addr: u64, bytes: &[u8]) -> Result<()>
+    {
+        self.expect_ok(format!("M{addr:x},{:x}:{}", bytes.len(), bytes_hex(bytes)).as_bytes())
+    }
+}
+
+/// A jump to itself, as it lies in memory: `jmp .` (`EB FE`) on x86-64, `j .`
+/// (`jal x0, 0`) on riscv64. The `wedge` case writes it over a halt
+/// instruction, so it is no longer than one; the `shutdown` case's
+/// `memmgr-loop` cause writes it at a stopped thread's program counter.
+pub fn spin_instruction(arch: Arch) -> &'static [u8]
+{
+    match arch
+    {
+        Arch::X86_64 => &[0xEB, 0xFE],
+        Arch::Riscv64 => &[0x6F, 0x00, 0x00, 0x00],
+    }
+}
+
+/// `bytes` as the remote protocol's hex.
+pub fn bytes_hex(bytes: &[u8]) -> String
+{
+    bytes.iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
 }
 
 #[cfg(test)]

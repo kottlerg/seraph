@@ -160,14 +160,20 @@ const _: () = core::assert!(
 /// it had issued to that badge, each run merging with its free neighbours as
 /// it joins the pool, and clears the
 /// per-process record, one bounded batch per call: the reply's `data[0]` is
-/// [`TEARDOWN_MORE`] while the record is left, and procmgr calls again until
-/// it is `0`. From the first call no other request finds the record.
+/// [`TEARDOWN_MORE`] while the record is left with more to take back,
+/// [`TEARDOWN_WAIT`] while it is left until a grant of it being zeroed has
+/// ended, and procmgr calls again until it is `0`, every page of the process
+/// then back. From the first call no other request finds the record.
 /// Idempotent on unknown badges. Specified in
 /// `services/memmgr/docs/ipc-interface.md` § Label 4: `PROCESS_DIED`.
 pub const PROCESS_DIED: u64 = 4;
 /// `PROCESS_DIED`'s reply word while the dead process's record is left:
 /// the teardown goes on at the next call.
 pub const TEARDOWN_MORE: u64 = 1;
+/// `PROCESS_DIED`'s reply word while the dead process's record is left
+/// holding nothing but grants whose zero runs, which end without the caller:
+/// the next call, after a pause, finds the teardown further on.
+pub const TEARDOWN_WAIT: u64 = 2;
 /// Procmgr-only: permanently transfer a batch of Memory caps into
 /// memmgr's pool; the caller is procmgr's init reap (donated set:
 /// `docs/process-lifecycle.md` § Init reap). Specified in
@@ -276,7 +282,8 @@ pub const DONATE_MEMORY_CAPS: u64 = 5;
 ///   swap slot map's pages, the zero frames it keeps, and the pages it
 ///   retyped into its own page tables, `CSpace` growth and eviction worker.
 /// * `data[21]` — `held_bytes`: the pages the frame records of processes
-///   and memory objects hold, each charged to a budget node; a run on the
+///   and memory objects hold, and a grant's runs while memmgr zeroes them,
+///   before a record holds them, each charged to a budget node; a run on the
 ///   deferred list or in the store is not counted.
 /// * `data[22]` — `draw_short`: 1 while a committed draw has found too few
 ///   free pages since the draw room (`data[16]`) last opened, which keeps
@@ -342,8 +349,9 @@ pub const QUERY_POOL_STATUS: u64 = 6;
 /// Reply: `memmgr_errors::SUCCESS`; `INVALID_ARGUMENT` (bad alignment,
 /// zero length, W^X violation, unknown prot or flag bit, unknown badge, or
 /// overlap); `QUOTA` (metadata arena could not grow — system RAM
-/// exhausted); or, for a committed region, `LIMIT` or
-/// `OUT_OF_MEMORY_BEST_EFFORT` when its commitment is refused. No mapping
+/// exhausted); or `LIMIT` or `OUT_OF_MEMORY_BEST_EFFORT` when the region's
+/// charge is refused: a committed region's commitment, and for any region
+/// the metadata pages its slots add to the caller's budget node. No mapping
 /// is installed here — backing happens lazily on fault, and only once
 /// procmgr has delegated the process `AddressSpace` cap via
 /// [`DELEGATE_ASPACE`]. Reverse with [`UNREGISTER_REGION`]. Specified in
@@ -415,7 +423,9 @@ pub const UNREGISTER_REGION: u64 = 9;
 /// node, `data[1]` its max (`u64::MAX` for none), `data[2]` the pages
 /// charged to it and every node below it, `data[3]` the pages of `data[0]`
 /// resident, and `data[4]` those swapped, in either tier, which the node
-/// stays charged for. `INVALID_ARGUMENT` for an
+/// stays charged for, and `data[5]` those charged for the metadata of its
+/// regions and sub-nodes, which hold no frame and are not in `data[3]`.
+/// `INVALID_ARGUMENT` for an
 /// unknown badge. Specified in `services/memmgr/docs/ipc-interface.md`
 /// § Label 10: `QUERY_MEMORY_USAGE`.
 pub const QUERY_MEMORY_USAGE: u64 = 10;
@@ -498,8 +508,11 @@ pub const NODE_SET_MAX: u64 = 14;
 /// Create a sub-node under the handle's budget node, on a node handle.
 /// `data[0]` is its max in pages, `u64::MAX` for none, clamped as
 /// [`NODE_SET_MAX`] clamps; `data[1]` its flags, [`SUB_NODE_RESERVE`] or
-/// none, any other bit refused `INVALID_ARGUMENT`. Reply (`SUCCESS`):
-/// `data[0]` the max it took, `caps[0]` its node handle. Specified in
+/// none, any other bit refused `INVALID_ARGUMENT`. The sub-node's slots are
+/// charged to the handle's node as metadata before the clamp: `LIMIT` when a
+/// max of its chain refuses them, `QUOTA` when the free pages do. Reply
+/// (`SUCCESS`): `data[0]` the max it took, `caps[0]` its node handle.
+/// Specified in
 /// `services/memmgr/docs/ipc-interface.md` § Label 15: `NODE_CREATE`.
 pub const NODE_CREATE: u64 = 15;
 
@@ -517,8 +530,8 @@ pub const SUB_NODE_RESERVE: u64 = 1;
 /// (`SUCCESS`): as [`QUERY_MEMORY_USAGE`], `data[0]` its own pages,
 /// `data[1]` its max, `data[2]` its subtree's pages; `data[3]` its floor
 /// and `data[4]` its weight ([`NODE_SET_RECLAIM`]), and `data[5]` its
-/// subtree's evictable resident pages, which the floor is held against.
-/// Specified in
+/// subtree's evictable resident pages, which the floor is held against, and
+/// `data[6]` its own pages charged for metadata. Specified in
 /// `services/memmgr/docs/ipc-interface.md` § Label 16: `NODE_QUERY_USAGE`.
 pub const NODE_QUERY_USAGE: u64 = 16;
 
@@ -549,8 +562,9 @@ pub const NODE_RELEASE: u64 = 18;
 
 /// Create a sub-node under the caller's own budget node, attributed by
 /// `recv.badge`, so the caller can charge processes it creates to one
-/// budget they share inside its own. `data[0]`, `data[1]` and the reply as
-/// [`NODE_CREATE`]. Specified in
+/// budget they share inside its own. `data[0]`, `data[1]`, the reply and
+/// the refusals as [`NODE_CREATE`], the caller's node charged for the
+/// sub-node's slots. Specified in
 /// `services/memmgr/docs/ipc-interface.md` § Label 19: `CREATE_SUB_NODE`.
 pub const CREATE_SUB_NODE: u64 = 19;
 
@@ -862,8 +876,9 @@ pub const PRESSURE_CRITICAL: u64 = 2;
 
 /// `REQUEST_MEMORY_CAPS` flag: reply MUST contain exactly one Memory cap
 /// covering all `want_pages`, or fail with
-/// `memmgr_errors::OUT_OF_MEMORY_CONTIGUOUS`. Bit position 0 within
-/// the flags half of `data[0]`.
+/// `memmgr_errors::OUT_OF_MEMORY_CONTIGUOUS`, as it always does for a
+/// `want_pages` over 2^18 (memmgr's `GRANT_REPLY_PAGES`). Bit position 0
+/// within the flags half of `data[0]`.
 pub const REQUIRE_CONTIGUOUS: u32 = 1 << 0;
 
 /// `REQUEST_MEMORY_CAPS` flag (bit 1 of the flags half of `data[0]`):

@@ -26,12 +26,20 @@
 //! fast the eviction clock reclaims from it beside other nodes, the soft
 //! preference ([`rate`], [`visit`]). Neither moves admission: a floor
 //! reserves no free page.
+//!
+//! The arena slots some requests keep (a region's, and those of a sub-node
+//! made under a node) are charged too, as metadata ([`charge_meta`]): counted
+//! in slots on the node ([`BudgetCells::meta`]) and charged as the whole
+//! pages they fill ([`meta_pages`]), inside `own` and `subtree`, so the max
+//! and the reserve bound them as they bound frames. The pages are a claim on
+//! headroom, never a frame of any account: the arena page that holds the slots
+//! left the pool as memmgr's own (§ Metadata Arena).
 
 use core::mem::offset_of;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::arena::{Arena, NODE_NULL, Node, NodeIdx, SlotStore};
-use crate::ledger::Commit;
+use crate::arena::{Arena, NODE_NULL, Node, NodeIdx, SLOTS_PER_PAGE, SlotStore};
+use crate::ledger::{Commit, SUB_NODE_SLOTS};
 
 /// The slots one node takes: the node, its reclaim state ([`Reclaim`]) and
 /// its counters ([`BudgetCells`]), made and freed together ([`create`]).
@@ -51,6 +59,10 @@ const FLAG_RESERVE: u32 = 1 << 0;
 
 /// [`BudgetNode::flags`] bit: the node keeps a finite max ([`set_bounded`]).
 const FLAG_BOUNDED: u32 = 1 << 1;
+
+/// [`BudgetNode::flags`] bit: the node's [`SUB_NODE_SLOTS`] are charged to
+/// its parent as metadata until the node is freed ([`charge_sub_node`]).
+const FLAG_SUB: u32 = 1 << 2;
 
 /// The least weight a node takes ([`set_reclaim`]): the eviction clock
 /// reclaims from it fastest.
@@ -147,6 +159,10 @@ pub struct BudgetCells
     /// The same of the subtree's committed regions that are no attachment,
     /// which eviction takes only while a swap service has registered slots.
     pub resident_committed: u64,
+    /// Arena slots charged to this node as metadata ([`charge_meta`]): its
+    /// records' regions and the sub-nodes made under it. Their
+    /// [`meta_pages`] are part of `own`.
+    pub meta: u64,
 }
 
 impl BudgetCells
@@ -157,6 +173,7 @@ impl BudgetCells
         subtree: 0,
         resident: 0,
         resident_committed: 0,
+        meta: 0,
     };
 }
 
@@ -172,6 +189,8 @@ pub enum Count
     Resident,
     /// [`BudgetCells::resident_committed`].
     ResidentCommitted,
+    /// [`BudgetCells::meta`]. Changed only through `&mut` [`Arena`].
+    Meta,
 }
 
 impl Count
@@ -186,6 +205,7 @@ impl Count
             Self::Subtree => offset_of!(BudgetCells, subtree),
             Self::Resident => offset_of!(BudgetCells, resident),
             Self::ResidentCommitted => offset_of!(BudgetCells, resident_committed),
+            Self::Meta => offset_of!(BudgetCells, meta),
         }
     }
 }
@@ -205,7 +225,7 @@ pub struct BudgetNode
     /// slot, and a [`NodeIdx`] is a `u64`, so the count cannot pass
     /// `u64::MAX`.
     pub refs: u64,
-    /// [`FLAG_RESERVE`] and [`FLAG_BOUNDED`].
+    /// [`FLAG_RESERVE`], [`FLAG_BOUNDED`] and [`FLAG_SUB`].
     pub flags: u32,
 }
 
@@ -223,6 +243,14 @@ impl BudgetNode
     pub const fn bounded(&self) -> bool
     {
         self.flags & FLAG_BOUNDED != 0
+    }
+
+    /// Whether the node's slots are charged to its parent
+    /// ([`charge_sub_node`]).
+    #[must_use]
+    pub const fn sub(&self) -> bool
+    {
+        self.flags & FLAG_SUB != 0
     }
 }
 
@@ -669,6 +697,117 @@ unsafe fn lower_subtrees<C: Chain>(chain: &C, idx: NodeIdx, stop: NodeIdx, pages
 /// when nothing refers to it and nothing is charged to it any more.
 pub fn uncharge<S: SlotStore>(arena: &mut Arena<S>, idx: NodeIdx, pages: u64)
 {
+    lower(arena, idx, pages);
+    release_unused(arena, idx);
+}
+
+/// The pages `slots` arena slots of metadata are charged as: the whole pages
+/// they fill, `ceil(slots / SLOTS_PER_PAGE)`. A node's charge for its
+/// [`BudgetCells::meta`] slots is this, so it covers them and exceeds what
+/// they fill by less than one page.
+#[must_use]
+pub const fn meta_pages(slots: u64) -> u64
+{
+    slots.div_ceil(SLOTS_PER_PAGE)
+}
+
+/// The pages a [`charge_meta`] of `slots` more slots charges the node
+/// `idx`: its [`meta_pages`] with them less those without; 0 when they fit
+/// the pages already charged, and 0 when `idx` is not a node. A request
+/// admits this ([`admit`]) before it takes a slot.
+#[must_use]
+pub fn meta_cost<S: SlotStore>(arena: &Arena<S>, idx: NodeIdx, slots: u64) -> u64
+{
+    match node(arena, idx)
+    {
+        Some(b) =>
+        {
+            let meta = arena.count(b.cells, Count::Meta);
+            meta_pages(meta.saturating_add(slots)).saturating_sub(meta_pages(meta))
+        }
+        None => 0,
+    }
+}
+
+/// Charge `slots` arena slots to the node `idx` as metadata: its
+/// [`BudgetCells::meta`] count, and the pages [`meta_cost`] names as a
+/// [`charge`]. Admission is the caller's ([`admit`] of [`meta_cost`]).
+pub fn charge_meta<S: SlotStore>(arena: &mut Arena<S>, idx: NodeIdx, slots: u64)
+{
+    let pages = meta_cost(arena, idx, slots);
+    if let Some(b) = node(arena, idx)
+    {
+        arena.update_count(b.cells, Count::Meta, |meta| meta.saturating_add(slots));
+    }
+    charge(arena, idx, pages);
+}
+
+/// Release `slots` slots charged to the node `idx` by [`charge_meta`], with
+/// the pages they no longer fill, and free the node when nothing refers to it
+/// and nothing is charged to it any more.
+pub fn uncharge_meta<S: SlotStore>(arena: &mut Arena<S>, idx: NodeIdx, slots: u64)
+{
+    lower_meta(arena, idx, slots);
+    release_unused(arena, idx);
+}
+
+/// Charge the [`SUB_NODE_SLOTS`] of the node `idx` (it, its reclaim state,
+/// its counters, and its handle state's two) to its parent as metadata
+/// ([`charge_meta`]), and flag the node so that freeing it returns them
+/// ([`release_unused`]). The charge stays while the node lives, past its
+/// handle state, so it covers every slot the sub-node holds at each moment.
+/// Admission is the caller's ([`admit`] of [`meta_cost`] of the parent);
+/// nothing for a top-level node or a node already flagged.
+pub fn charge_sub_node<S: SlotStore>(arena: &mut Arena<S>, idx: NodeIdx)
+{
+    if let Some(mut b) = node(arena, idx)
+        && b.parent != NODE_NULL
+        && !b.sub()
+    {
+        b.flags |= FLAG_SUB;
+        arena.set_node(idx, Node::Budget(b));
+        charge_meta(arena, b.parent, SUB_NODE_SLOTS);
+    }
+}
+
+/// [`uncharge_meta`] without freeing the node.
+fn lower_meta<S: SlotStore>(arena: &mut Arena<S>, idx: NodeIdx, slots: u64)
+{
+    let pages = drop_meta(arena, idx, slots);
+    walk(arena, idx, Count::Subtree, |subtree| {
+        subtree.saturating_sub(pages)
+    });
+}
+
+/// Take `slots` slots off the metadata count of the node `idx`
+/// ([`charge_meta`]), and the pages they no longer fill off its own count,
+/// and return those pages, which the caller takes off the subtree of `idx`
+/// and of each ancestor. 0 when `idx` is not a node.
+fn drop_meta<S: SlotStore>(arena: &mut Arena<S>, idx: NodeIdx, slots: u64) -> u64
+{
+    let Some(b) = node(arena, idx)
+    else
+    {
+        return 0;
+    };
+    let meta = arena.count(b.cells, Count::Meta);
+    debug_assert!(
+        meta >= slots,
+        "uncharge_meta: {slots} slots over the node's {meta}"
+    );
+    let left = meta.saturating_sub(slots);
+    arena.set_count(b.cells, Count::Meta, left);
+    let pages = meta_pages(meta).saturating_sub(meta_pages(left));
+    arena.update_count(b.cells, Count::Own, |own| {
+        debug_assert!(own >= pages, "uncharge: {pages} pages over the node's own");
+        own.saturating_sub(pages)
+    });
+    pages
+}
+
+/// [`uncharge`] without freeing the node.
+fn lower<S: SlotStore>(arena: &mut Arena<S>, idx: NodeIdx, pages: u64)
+{
     if let Some(b) = node(arena, idx)
     {
         arena.update_count(b.cells, Count::Own, |own| {
@@ -679,7 +818,6 @@ pub fn uncharge<S: SlotStore>(arena: &mut Arena<S>, idx: NodeIdx, pages: u64)
     walk(arena, idx, Count::Subtree, |subtree| {
         subtree.saturating_sub(pages)
     });
-    release_unused(arena, idx);
 }
 
 /// Drop one reference to the node `idx` (a record that pointed at it is
@@ -1060,16 +1198,27 @@ fn walk<S: SlotStore>(
 }
 
 /// Free the node `idx`, with its reclaim state and its counters, if nothing refers to it and nothing is charged to it,
-/// then drop its reference on its parent, which can free the parent in turn.
+/// then return its slots to its parent when they were charged there
+/// ([`charge_sub_node`]) and drop its reference on the parent, which can free
+/// the parent in turn.
 /// A node with no reference has no child, so its subtree is its own count.
+/// The pages the returned slots free come off each parent's own count as the
+/// chain is freed, and off the subtree of the first node left and of its
+/// ancestors in one walk at the end, so freeing a chain reads each node of it
+/// and each ancestor a bounded number of times, which holds the stretch under
+/// G to the chain's length (`services/memmgr/docs/memory-pool.md`
+/// § Concurrency, Run limit).
 fn release_unused<S: SlotStore>(arena: &mut Arena<S>, idx: NodeIdx)
 {
     let mut cur = idx;
+    // Pages taken off the own count of a node the walk reached, and not yet
+    // off the subtree of the node and of its ancestors.
+    let mut lowered = 0u64;
     while let Some(b) = node(arena, cur)
     {
         if b.refs != 0 || arena.count(b.cells, Count::Own) != 0
         {
-            return;
+            break;
         }
         let reclaim = reclaim_slot(arena, cur);
         arena.free(b.cells);
@@ -1079,11 +1228,21 @@ fn release_unused<S: SlotStore>(arena: &mut Arena<S>, idx: NodeIdx)
             arena.free(reclaim);
         }
         cur = b.parent;
+        if b.sub()
+        {
+            lowered = lowered.saturating_add(drop_meta(arena, cur, SUB_NODE_SLOTS));
+        }
         if let Some(mut p) = node(arena, cur)
         {
             p.refs = p.refs.saturating_sub(1);
             arena.set_node(cur, Node::Budget(p));
         }
+    }
+    if lowered != 0
+    {
+        walk(arena, cur, Count::Subtree, |subtree| {
+            subtree.saturating_sub(lowered)
+        });
     }
 }
 
@@ -1357,6 +1516,382 @@ mod tests
     }
 
     #[test]
+    fn a_metadata_charge_takes_whole_pages_and_returns_them_with_its_slots()
+    {
+        let mut a = arena();
+        let free = a.free_count();
+        let top = create(&mut a, NodeSpec::TOP).unwrap();
+        let n = create(&mut a, under(top, NO_MAX)).unwrap();
+        let c = |a: &Arena<VecStore>, i| {
+            let c = counts(a, i);
+            (c.meta, c.own, c.subtree)
+        };
+        // The first slot charges a page, the 64th none more, the 65th the
+        // second; the parent's subtree counts them.
+        assert_eq!(meta_cost(&a, n, 1), 1);
+        charge_meta(&mut a, n, 1);
+        assert_eq!(meta_cost(&a, n, SLOTS_PER_PAGE - 1), 0);
+        charge_meta(&mut a, n, SLOTS_PER_PAGE - 1);
+        assert_eq!(c(&a, n), (SLOTS_PER_PAGE, 1, 1));
+        assert_eq!(meta_cost(&a, n, 1), 1);
+        charge_meta(&mut a, n, 1);
+        charge(&mut a, n, 3);
+        assert_eq!(c(&a, n), (SLOTS_PER_PAGE + 1, 5, 5));
+        assert_eq!(c(&a, top), (0, 0, 5));
+        // Freeing the slot past the page returns the second page; freeing the
+        // rest, the first.
+        uncharge_meta(&mut a, n, 1);
+        assert_eq!(c(&a, n), (SLOTS_PER_PAGE, 4, 4));
+        uncharge_meta(&mut a, n, SLOTS_PER_PAGE - 1);
+        assert_eq!(c(&a, n), (1, 4, 4));
+        uncharge_meta(&mut a, n, 1);
+        uncharge(&mut a, n, 3);
+        assert_eq!((c(&a, n), c(&a, top)), ((0, 0, 0), (0, 0, 0)));
+        // A charge keeps a node its record no longer refers to, and its
+        // return frees it.
+        charge_meta(&mut a, n, 2);
+        unref(&mut a, n);
+        unref(&mut a, top);
+        assert!(node(&a, n).is_some());
+        uncharge_meta(&mut a, n, 2);
+        assert!(node(&a, n).is_none() && node(&a, top).is_none());
+        assert_eq!(a.free_count(), free);
+        // A node that is no node is charged nothing.
+        assert_eq!(meta_cost(&a, n, 5), 0);
+    }
+
+    // Defect caught: freeing a chain of sub-nodes that walks from each freed
+    // node's parent to the top to return its slots, so a process that nests
+    // sub-nodes deep holds G for time quadratic in the depth, past the run
+    // limit (services/memmgr/docs/memory-pool.md § Concurrency, Run limit).
+    #[test]
+    fn freeing_a_chain_of_sub_nodes_reads_each_node_a_bounded_number_of_times()
+    {
+        const DEPTH: u64 = 512;
+        let mut a = arena();
+        // A node takes `NODE_SLOTS` slots: carve them all up front.
+        for _ in 0..=(DEPTH + 1) * NODE_SLOTS / SLOTS_PER_PAGE
+        {
+            // SAFETY: VecStore grows on write.
+            unsafe { a.add_page() };
+        }
+        let free = a.free_count();
+        let top = create(&mut a, NodeSpec::TOP).unwrap();
+        let mut last = top;
+        for _ in 0..DEPTH
+        {
+            let n = create(&mut a, under(last, NO_MAX)).unwrap();
+            charge_sub_node(&mut a, n);
+            // The handle to the node above goes; its child keeps it.
+            unref(&mut a, last);
+            last = n;
+        }
+        // Each node above the deepest holds the page of its child's slots.
+        let t = counts(&a, top);
+        assert_eq!((t.meta, t.own, t.subtree), (SUB_NODE_SLOTS, 1, DEPTH));
+        let reads = a.store().1.load(Ordering::Relaxed);
+        unref(&mut a, last);
+        let read = a.store().1.load(Ordering::Relaxed) - reads;
+        assert!(node(&a, top).is_none());
+        assert_eq!(a.free_count(), free);
+        assert!(
+            read <= 16 * DEPTH,
+            "freeing a chain of {DEPTH} sub-nodes read {read} slots"
+        );
+    }
+
+    #[test]
+    fn a_sub_node_charges_its_slots_to_its_parent_until_it_is_freed()
+    {
+        let mut a = arena();
+        let free = a.free_count();
+        let top = create(&mut a, NodeSpec::TOP).unwrap();
+        charge_sub_node(&mut a, top);
+        assert!(!node(&a, top).unwrap().sub());
+        let sub = create(&mut a, under(top, NO_MAX)).unwrap();
+        assert_eq!(meta_cost(&a, top, SUB_NODE_SLOTS), 1);
+        charge_sub_node(&mut a, sub);
+        // Flagging twice charges once.
+        charge_sub_node(&mut a, sub);
+        assert!(node(&a, sub).unwrap().sub());
+        let t = counts(&a, top);
+        assert_eq!((t.meta, t.own, t.subtree), (SUB_NODE_SLOTS, 1, 1));
+        assert_eq!(counts(&a, sub), BudgetCells::ZERO);
+        // The creator's record goes: the charge stays while the sub-node
+        // lives, and keeps the parent.
+        unref(&mut a, top);
+        charge(&mut a, sub, 2);
+        unref(&mut a, sub);
+        assert_eq!(counts(&a, top).subtree, 3);
+        // The sub-node's last charge goes: it is freed, its slots return to
+        // the parent, which is freed in turn.
+        uncharge(&mut a, sub, 2);
+        assert!(node(&a, sub).is_none() && node(&a, top).is_none());
+        assert_eq!(a.free_count(), free);
+    }
+
+    /// One node of [`the_metadata_charge_matches_its_slots_through_a_random_history`]'s
+    /// shadow.
+    struct Shadow
+    {
+        idx: NodeIdx,
+        parent: Option<usize>,
+        /// Made under a node and charged to it.
+        sub: bool,
+        /// A record or handle state still refers to it.
+        held: bool,
+        /// Region slots charged to it.
+        regions: u64,
+        /// Frames charged to it.
+        frames: u64,
+        freed: bool,
+    }
+
+    /// A random history of [`the_metadata_charge_matches_its_slots_through_a_random_history`]:
+    /// the arena, its shadow, and a xorshift64 generator.
+    struct History
+    {
+        arena: Arena<VecStore>,
+        shadow: Vec<Shadow>,
+        rng: u64,
+    }
+
+    impl History
+    {
+        /// A next random value.
+        fn next(&mut self) -> u64
+        {
+            self.rng ^= self.rng << 13;
+            self.rng ^= self.rng >> 7;
+            self.rng ^= self.rng << 17;
+            self.rng
+        }
+
+        /// A random one of `nodes`, which is not empty.
+        fn pick(&mut self, nodes: &[usize]) -> usize
+        {
+            let at = self.next() % nodes.len() as u64;
+            nodes[usize::try_from(at).unwrap()]
+        }
+
+        /// Make a node under `parent` (top-level for `None`), a sub-node
+        /// charged to it, with its record's reference.
+        fn make(&mut self, parent: Option<usize>)
+        {
+            let spec = parent.map_or(NodeSpec::TOP, |p| under(self.shadow[p].idx, NO_MAX));
+            let idx = create(&mut self.arena, spec).unwrap();
+            if parent.is_some()
+            {
+                charge_sub_node(&mut self.arena, idx);
+            }
+            self.shadow.push(Shadow {
+                idx,
+                parent,
+                sub: parent.is_some(),
+                held: true,
+                regions: 0,
+                frames: 0,
+                freed: false,
+            });
+        }
+
+        /// One random step: make a top-level node or a sub-node, register or
+        /// unregister region slots, charge or release frames, or drop a
+        /// record's reference.
+        fn step(&mut self)
+        {
+            let live: Vec<usize> = (0..self.shadow.len())
+                .filter(|&i| !self.shadow[i].freed)
+                .collect();
+            let held: Vec<usize> = live
+                .iter()
+                .copied()
+                .filter(|&i| self.shadow[i].held)
+                .collect();
+            let room = live.len() < 40;
+            match self.next() % 8
+            {
+                0 if room => self.make(None),
+                1 | 2 if room && !held.is_empty() =>
+                {
+                    let parent = self.pick(&held);
+                    self.make(Some(parent));
+                }
+                3 | 4 if !held.is_empty() =>
+                {
+                    let n = self.pick(&held);
+                    let slots = 1 + self.next() % 2;
+                    charge_meta(&mut self.arena, self.shadow[n].idx, slots);
+                    self.shadow[n].regions += slots;
+                }
+                5 if !live.is_empty() =>
+                {
+                    let n = self.pick(&live);
+                    let (regions, frames) = (self.shadow[n].regions, self.shadow[n].frames);
+                    if regions > 0
+                    {
+                        let slots = 1 + self.next() % regions.min(2);
+                        uncharge_meta(&mut self.arena, self.shadow[n].idx, slots);
+                        self.shadow[n].regions -= slots;
+                    }
+                    else if frames > 0
+                    {
+                        uncharge(&mut self.arena, self.shadow[n].idx, frames);
+                        self.shadow[n].frames = 0;
+                    }
+                }
+                6 if !held.is_empty() =>
+                {
+                    let n = self.pick(&held);
+                    charge(&mut self.arena, self.shadow[n].idx, 1);
+                    self.shadow[n].frames += 1;
+                }
+                7 if !held.is_empty() =>
+                {
+                    let n = self.pick(&held);
+                    unref(&mut self.arena, self.shadow[n].idx);
+                    self.shadow[n].held = false;
+                }
+                _ =>
+                {}
+            }
+        }
+
+        /// Return every charge of the node `n` and drop its record's
+        /// reference.
+        fn drain(&mut self, n: usize)
+        {
+            let idx = self.shadow[n].idx;
+            uncharge_meta(&mut self.arena, idx, self.shadow[n].regions);
+            uncharge(&mut self.arena, idx, self.shadow[n].frames);
+            (self.shadow[n].regions, self.shadow[n].frames) = (0, 0);
+            if self.shadow[n].held
+            {
+                unref(&mut self.arena, idx);
+                self.shadow[n].held = false;
+            }
+        }
+    }
+
+    #[test]
+    fn the_metadata_charge_matches_its_slots_through_a_random_history()
+    {
+        for seed in 1..=40u64
+        {
+            let mut arena = arena();
+            for _ in 0..3
+            {
+                // SAFETY: VecStore grows on write.
+                unsafe { arena.add_page() };
+            }
+            let free = arena.free_count();
+            let mut h = History {
+                arena,
+                shadow: Vec::new(),
+                rng: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+            };
+            for step in 0..400
+            {
+                h.step();
+                settle(&mut h.shadow);
+                check(&h.arena, &h.shadow, seed, step);
+            }
+            // Every record goes and every charge is returned: every slot
+            // comes back.
+            for n in 0..h.shadow.len()
+            {
+                if !h.shadow[n].freed
+                {
+                    h.drain(n);
+                    settle(&mut h.shadow);
+                    check(&h.arena, &h.shadow, seed, 400 + n);
+                }
+            }
+            assert!(h.shadow.iter().all(|n| n.freed));
+            assert_eq!(h.arena.free_count(), free, "seed {seed}: slots lost");
+        }
+    }
+
+    /// The live sub-nodes made under the shadow node `p`.
+    fn subs(s: &[Shadow], p: usize) -> u64
+    {
+        s.iter()
+            .filter(|n| !n.freed && n.sub && n.parent == Some(p))
+            .count() as u64
+    }
+
+    /// The metadata slots the shadow node `n` is charged: its regions', and
+    /// [`SUB_NODE_SLOTS`] for each live sub-node under it.
+    fn meta_of(s: &[Shadow], n: usize) -> u64
+    {
+        s[n].regions + SUB_NODE_SLOTS * subs(s, n)
+    }
+
+    /// Free, in the shadow, each node nothing refers to and nothing is
+    /// charged to, until none is left.
+    fn settle(s: &mut [Shadow])
+    {
+        loop
+        {
+            let gone = (0..s.len()).find(|&n| {
+                !s[n].freed
+                    && !s[n].held
+                    && !s.iter().any(|c| !c.freed && c.parent == Some(n))
+                    && s[n].frames + meta_pages(meta_of(s, n)) == 0
+            });
+            match gone
+            {
+                Some(n) => s[n].freed = true,
+                None => return,
+            }
+        }
+    }
+
+    /// Check the arena against the shadow: I1, each node's metadata count is
+    /// its regions' and its sub-nodes' slots; I2, its own count is its frames
+    /// and the pages of that count, its subtree its own and its children's;
+    /// liveness; and I5, the pages charged for metadata exceed the pages the
+    /// slots fill by less than one per node charged any.
+    fn check(a: &Arena<VecStore>, s: &[Shadow], seed: u64, step: usize)
+    {
+        fn subtree(s: &[Shadow], n: usize) -> u64
+        {
+            let own = s[n].frames + meta_pages(meta_of(s, n));
+            own + (0..s.len())
+                .filter(|&c| !s[c].freed && s[c].parent == Some(n))
+                .map(|c| subtree(s, c))
+                .sum::<u64>()
+        }
+        let (mut pages, mut slots, mut charging) = (0, 0, 0);
+        for n in 0..s.len()
+        {
+            if s[n].freed
+            {
+                continue;
+            }
+            let meta = meta_of(s, n);
+            let c = counts(a, s[n].idx);
+            assert!(
+                node(a, s[n].idx).is_some(),
+                "seed {seed} step {step}: node {n} freed"
+            );
+            assert_eq!(
+                (c.meta, c.own, c.subtree),
+                (meta, s[n].frames + meta_pages(meta), subtree(s, n)),
+                "seed {seed} step {step}: node {n}"
+            );
+            pages += meta_pages(meta);
+            slots += meta;
+            charging += u64::from(meta > 0);
+        }
+        assert!(pages >= meta_pages(slots));
+        assert!(
+            pages - meta_pages(slots) < charging.max(1),
+            "seed {seed} step {step}: {pages} metadata pages for {slots} slots on {charging} nodes"
+        );
+    }
+
+    #[test]
     fn a_node_lives_while_referred_to_or_charged_then_frees_up_the_chain()
     {
         let mut a = arena();
@@ -1556,6 +2091,24 @@ mod proofs
             };
             Some((cell, self.max[k], parent))
         }
+    }
+
+    // Bounds: any slot counts below [`PAGES_BOUND`]; no loop. The cost of
+    // a charge of slots added to a node's count, in pages, adds up over two
+    // charges to the cost of both at once, so a node's pages are a function
+    // of its count alone, whatever order its slots were charged and returned
+    // in; and the pages cover the slots by less than one page.
+    #[kani::proof]
+    fn a_metadata_charge_adds_up_and_covers_its_slots_within_a_page()
+    {
+        let (held, more, then) = (any_count(), any_count(), any_count());
+        let cost = |held: u64, more: u64| meta_pages(held + more) - meta_pages(held);
+        assert_eq!(
+            cost(held, more) + cost(held + more, then),
+            cost(held, more + then)
+        );
+        let covered = meta_pages(held) * SLOTS_PER_PAGE;
+        assert!(covered >= held && covered < held + SLOTS_PER_PAGE);
     }
 
     // Bounds: a chain of three nodes, each of any max and any subtree and own

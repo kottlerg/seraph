@@ -96,8 +96,9 @@ const SWEEP_INTERVAL_US: u64 = 10_000;
 
 /// Milliseconds the main receive thread waits for a message while memmgr
 /// reclaims or a job is in flight, and any receive thread while its own turn
-/// left the retire step work, so completions drain, slices run and
-/// retirement goes on when no message arrives.
+/// left the retire step work or a pressure pass running, so completions
+/// drain, slices run, retirement goes on and the pass goes on when no message
+/// arrives.
 pub(crate) const RECLAIM_WAIT_MS: u64 = 2;
 
 /// Bytes of the worker's stack, in memmgr's image.
@@ -218,7 +219,8 @@ const fn job_id(slot: usize) -> u8
 /// Notification, at `ipc::sched_policy::MEMMGR_WORKER_PRIORITY` under
 /// memmgr's `SchedControl` cap `sched`, on a stack in memmgr's image. The run
 /// leaves the pool for good and stays in `pool_total` as memmgr's metadata.
-/// Returns `false` when it cannot; memmgr then evicts nothing.
+/// The worker runs under memmgr's run limit (`crate::RUN_LIMIT_TICKS`) from
+/// its start. Returns `false` when it cannot; memmgr then evicts nothing.
 pub(crate) fn start_worker(l: &mut MemLedger, self_cspace: u64, sched: u64) -> bool
 {
     let Ok(thread_bytes) =
@@ -269,7 +271,9 @@ pub(crate) fn start_worker(l: &mut MemLedger, self_cspace: u64, sched: u64) -> b
     // uses; no TLS block is set, and the worker reads none.
     let configured =
         unsafe { syscall::thread_configure(thread, worker_entry as *const () as u64, top, notify) };
-    if configured.is_err() || syscall::thread_start(thread).is_err()
+    if configured.is_err()
+        || !crate::set_run_limit(thread, sched)
+        || syscall::thread_start(thread).is_err()
     {
         return false;
     }

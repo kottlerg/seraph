@@ -184,8 +184,8 @@ pub(crate) fn rebind_fs_sessions()
 ///
 /// # Errors
 /// `QuotaExceeded` when the max of this process's node, or of an ancestor's,
-/// refuses the session's first page; `OutOfMemory` when memmgr cannot make
-/// the sub-node; the error of a failed `FS_SESSION`, or of the kernel's
+/// refuses the session's sub-node, whose slots are charged to the node, or
+/// its first page; `OutOfMemory` when memmgr cannot make the sub-node; the error of a failed `FS_SESSION`, or of the kernel's
 /// inquiry about `node_cap`, which is `StaleNetworkFileHandle` when
 /// `node_cap`'s slot holds no capability, whichever of the two fails.
 pub(crate) fn session_copy(node_cap: u64, ipc_buf: *mut u64) -> io::Result<u64>
@@ -305,6 +305,13 @@ fn start(node_cap: u64, ipc_buf: *mut u64) -> io::Result<Entry>
     let node = match (reply.label, reply.caps().first())
     {
         (memmgr_errors::SUCCESS, Some(&node)) => node,
+        (memmgr_errors::LIMIT, _) =>
+        {
+            return Err(io::const_error!(
+                io::ErrorKind::QuotaExceeded,
+                "seraph fs: a max refuses a session's node"
+            ));
+        }
         (memmgr_errors::QUOTA, _) =>
         {
             return Err(io::const_error!(

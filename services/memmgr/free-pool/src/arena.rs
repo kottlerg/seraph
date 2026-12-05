@@ -201,8 +201,10 @@ pub struct ProcessCaps
     pub handles: NodeIdx,
     /// The first [`Node::Limit`] slot of the limit registrations the process
     /// made, and of its donation-end registration (a [`LimitReg`] on no
-    /// handle state: [`crate::Ledger::set_donation_end`]), chained through
-    /// [`LimitReg::by_next`]; [`NODE_NULL`] for none.
+    /// handle state: [`crate::Ledger::set_donation_end`]), which is the
+    /// list's head when the process has one, chained through
+    /// [`LimitReg::by_next`] and [`LimitReg::by_prev`]; [`NODE_NULL`] for
+    /// none.
     /// Each registration goes with the record
     /// ([`crate::Ledger::teardown`]).
     pub limits: NodeIdx,
@@ -383,8 +385,9 @@ pub struct GrantLink
 
 /// A limit-event registration on one handle state: the Notification and bits
 /// a limit event is sent with, and the process that made it, with which it
-/// goes. A slot of its own, named by [`NodeHandle::limit`] and chained on its
-/// registrant's [`ProcessCaps::limits`] list.
+/// goes. A slot of its own, named by [`NodeHandle::limit`] and chained both
+/// ways on its registrant's [`ProcessCaps::limits`] list, so it is unlinked
+/// without a walk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LimitReg
 {
@@ -400,6 +403,9 @@ pub struct LimitReg
     pub by: NodeIdx,
     /// The next registration of the same process ([`ProcessCaps::limits`]).
     pub by_next: NodeIdx,
+    /// The registration before this one on the same process's list,
+    /// [`NODE_NULL`] at its head.
+    pub by_prev: NodeIdx,
 }
 
 /// A run taken back from a process, or donated, and parked on the

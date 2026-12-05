@@ -1918,7 +1918,10 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     ) -> Result<u64, NodeError>
     {
         let mut s = self.handle(h).ok_or(NodeError::Parent)?;
-        let caps = self.caps(by).ok_or(NodeError::Parent)?;
+        if self.caps(by).is_none()
+        {
+            return Err(NodeError::Parent);
+        }
         let reg = self
             .arena
             .alloc(
@@ -1927,12 +1930,17 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
                     bits,
                     handle: h,
                     by,
-                    by_next: caps.limits,
+                    by_next: NODE_NULL,
+                    by_prev: NODE_NULL,
                 }),
                 NODE_NULL,
             )
             .ok_or(NodeError::NoSlot)?;
-        self.update_caps(by, |c| c.limits = reg);
+        // After the donation-end registration, which stays the head.
+        let after = self
+            .donation_end_reg(by)
+            .map_or(NODE_NULL, |(head, _)| head);
+        self.link_limit(by, reg, after);
         let prior = self.clear_limit(h);
         s.limit = reg;
         self.arena.set_node(h, Node::Handle(s));
@@ -1957,35 +1965,64 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         let reg = s.limit;
         s.limit = NODE_NULL;
         self.arena.set_node(h, Node::Handle(s));
-        self.unlink_limit(l.by, reg, l.by_next);
+        self.unlink_limit(reg, l);
         self.arena.free(reg);
         l.cap
     }
 
-    /// Unlink the registration `reg`, whose successor is `next`, from the
-    /// list of the record `by`.
-    fn unlink_limit(&mut self, by: NodeIdx, reg: NodeIdx, next: NodeIdx)
+    /// Link the registration `reg` into the list of the record `by`, after
+    /// the registration `after`, or at the head for [`NODE_NULL`].
+    fn link_limit(&mut self, by: NodeIdx, reg: NodeIdx, after: NodeIdx)
     {
-        let Some(caps) = self.caps(by)
+        let (prev, next) = if let Some(mut prev) = self.limit_reg(after)
+        {
+            let next = prev.by_next;
+            prev.by_next = reg;
+            self.arena.set_node(after, Node::Limit(prev));
+            (after, next)
+        }
         else
         {
-            return;
+            let next = self.caps(by).map_or(NODE_NULL, |c| c.limits);
+            self.update_caps(by, |c| c.limits = reg);
+            (NODE_NULL, next)
         };
-        if caps.limits == reg
+        if let Some(mut n) = self.limit_reg(next)
         {
-            self.update_caps(by, |c| c.limits = next);
-            return;
+            n.by_prev = reg;
+            self.arena.set_node(next, Node::Limit(n));
         }
-        let mut cur = caps.limits;
-        while let Some(mut l) = self.limit_reg(cur)
+        if let Some(mut l) = self.limit_reg(reg)
         {
-            if l.by_next == reg
+            l.by_prev = prev;
+            l.by_next = next;
+            self.arena.set_node(reg, Node::Limit(l));
+        }
+    }
+
+    /// Unlink the registration `l` in slot `reg` from its registrant's
+    /// list, through its two links.
+    fn unlink_limit(&mut self, reg: NodeIdx, l: LimitReg)
+    {
+        match self.limit_reg(l.by_prev)
+        {
+            Some(mut prev) =>
             {
-                l.by_next = next;
-                self.arena.set_node(cur, Node::Limit(l));
-                return;
+                prev.by_next = l.by_next;
+                self.arena.set_node(l.by_prev, Node::Limit(prev));
             }
-            cur = l.by_next;
+            None =>
+            {
+                if self.caps(l.by).is_some_and(|c| c.limits == reg)
+                {
+                    self.update_caps(l.by, |c| c.limits = l.by_next);
+                }
+            }
+        }
+        if let Some(mut next) = self.limit_reg(l.by_next)
+        {
+            next.by_prev = l.by_prev;
+            self.arena.set_node(l.by_next, Node::Limit(next));
         }
     }
 
@@ -1999,7 +2036,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         {
             Some(l) if l.handle == NODE_NULL =>
             {
-                self.update_caps(rec, |c| c.limits = l.by_next);
+                self.unlink_limit(reg, l);
                 self.arena.free(reg);
                 release(l.cap);
             }
@@ -2019,8 +2056,9 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// Register `cap` as the donation-end Notification of the record `rec`,
     /// signalled with `bits` when the handle state of a node it holds grants
     /// charged to ends ([`Ledger::retire_released`]), in place of any
-    /// earlier one. The registration is a [`LimitReg`] on no handle state, on
-    /// the record's [`ProcessCaps::limits`] list, and goes with the record
+    /// earlier one. The registration is a [`LimitReg`] on no handle state, at
+    /// the head of the record's [`ProcessCaps::limits`] list, where
+    /// [`Self::donation_end_reg`] reads it, and goes with the record
     /// ([`Ledger::teardown`]). Returns the cap it replaces, `0` for none,
     /// for the caller to delete.
     ///
@@ -2031,7 +2069,10 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     pub fn set_donation_end(&mut self, rec: NodeIdx, cap: u64, bits: u64)
     -> Result<u64, NodeError>
     {
-        let caps = self.caps(rec).ok_or(NodeError::Parent)?;
+        if self.caps(rec).is_none()
+        {
+            return Err(NodeError::Parent);
+        }
         if let Some((reg, l)) = self.donation_end_reg(rec)
         {
             self.arena
@@ -2046,29 +2087,25 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
                     bits,
                     handle: NODE_NULL,
                     by: rec,
-                    by_next: caps.limits,
+                    by_next: NODE_NULL,
+                    by_prev: NODE_NULL,
                 }),
                 NODE_NULL,
             )
             .ok_or(NodeError::NoSlot)?;
-        self.update_caps(rec, |c| c.limits = reg);
+        self.link_limit(rec, reg, NODE_NULL);
         Ok(0)
     }
 
     /// The donation-end registration of the record `rec`
-    /// ([`Ledger::set_donation_end`]), with its slot.
+    /// ([`Ledger::set_donation_end`]), with its slot: the head of its limit
+    /// list when that is on no handle state.
     fn donation_end_reg(&self, rec: NodeIdx) -> Option<(NodeIdx, LimitReg)>
     {
-        let mut cur = self.caps(rec)?.limits;
-        while let Some(l) = self.limit_reg(cur)
-        {
-            if l.handle == NODE_NULL
-            {
-                return Some((cur, l));
-            }
-            cur = l.by_next;
-        }
-        None
+        let head = self.caps(rec)?.limits;
+        self.limit_reg(head)
+            .filter(|l| l.handle == NODE_NULL)
+            .map(|l| (head, l))
     }
 
     /// Count one more frame charged to the budget node `node` held by the
@@ -13060,6 +13097,106 @@ mod tests
         budget::charge(&mut l.arena, sub, 1);
         assert_eq!(limits(&l, 0), [(42, 2)]);
         assert_eq!(limits(&l, 7), [(42, 2), (41, 1)]);
+    }
+
+    /// The limit list of the record `rec`, walked forward, each link's back
+    /// link checked against the walk.
+    fn limit_list(l: &Ledger<VecStore, VecWords>, rec: NodeIdx) -> Vec<(NodeIdx, LimitReg)>
+    {
+        let mut out = Vec::new();
+        let mut prev = NODE_NULL;
+        let mut cur = l.caps(rec).unwrap().limits;
+        while let Some(reg) = l.limit_reg(cur)
+        {
+            assert_eq!(reg.by_prev, prev, "a back link that is not the walk's");
+            assert_eq!(reg.by, rec);
+            out.push((cur, reg));
+            prev = cur;
+            cur = reg.by_next;
+        }
+        assert_eq!(cur, NODE_NULL);
+        out
+    }
+
+    /// Under limit registrations set, replaced and taken in any order, and a
+    /// donation-end registration set and replaced, the registrant's list is
+    /// linked both ways, holds every registration once, keeps the
+    /// donation-end one at its head, and a teardown's drop of each frees
+    /// every slot.
+    #[test]
+    fn the_limit_list_stays_doubly_linked_with_the_donation_end_at_its_head()
+    {
+        let mut l = ledger_with_arena_pages(2);
+        let rec = l.insert_process(1, spec_max(64)).unwrap();
+        let parent = l.record(rec).unwrap().budget;
+        let mut states = vec![l.attach_record_handle(rec, KEY_A).unwrap()];
+        for key in 0..5
+        {
+            let h = l
+                .create_sub_node(rec, parent, 4, KEY_B + (key << 8), Membership::Outside)
+                .unwrap();
+            states.push(h);
+        }
+        let free = l.arena.free_count();
+        // The model: the cap each state's registration holds, and the
+        // donation-end cap.
+        let mut caps: Vec<u64> = vec![0; states.len()];
+        let mut donation = 0;
+        let mut seed: u64 = 0xD1B5_4A32_D192_ED03;
+        for step in 1..=400u64
+        {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let i = usize::try_from(seed % 6).unwrap();
+            match (seed >> 8) % 3
+            {
+                0 =>
+                {
+                    assert_eq!(l.set_limit(states[i], rec, step, 1), Ok(caps[i]));
+                    caps[i] = step;
+                }
+                1 =>
+                {
+                    assert_eq!(l.clear_limit(states[i]), caps[i]);
+                    caps[i] = 0;
+                }
+                _ =>
+                {
+                    assert_eq!(l.set_donation_end(rec, step, 2), Ok(donation));
+                    donation = step;
+                }
+            }
+            let list = limit_list(&l, rec);
+            let mut want: Vec<u64> = caps.iter().copied().filter(|&c| c != 0).collect();
+            if donation != 0
+            {
+                want.push(donation);
+                assert_eq!(list[0].1.handle, NODE_NULL);
+                assert_eq!(l.donation_end_reg(rec).map(|(_, r)| r.cap), Some(donation));
+            }
+            else
+            {
+                assert!(l.donation_end_reg(rec).is_none());
+            }
+            assert!(list.iter().skip(1).all(|(_, r)| r.handle != NODE_NULL));
+            let mut have: Vec<u64> = list.iter().map(|(_, r)| r.cap).collect();
+            have.sort_unstable();
+            want.sort_unstable();
+            assert_eq!(have, want);
+        }
+        let mut released = Vec::new();
+        while let Some(reg) = l.caps(rec).map(|c| c.limits).filter(|&r| r != NODE_NULL)
+        {
+            l.drop_first_limit(rec, reg, &mut |cap| released.push(cap));
+            let _ = limit_list(&l, rec);
+        }
+        assert_eq!(l.caps(rec).unwrap().limits, NODE_NULL);
+        assert_eq!(
+            released.len(),
+            caps.iter().filter(|&&c| c != 0).count() + usize::from(donation != 0)
+        );
+        assert_eq!(l.arena.free_count(), free);
     }
 
     /// The holder links of the handle state `h`, as (badge, frames).

@@ -10,8 +10,10 @@
 //! joins the free pool only when memmgr's quiescence check passes; a frame
 //! that fails it is parked here as a [`Node::Deferred`] in the slot its frame
 //! descriptor occupied, still charged to its budget node, and a later recheck
-//! releases the charge and moves it to the pool once the check passes. The
-//! check itself is a kernel query, injected as a closure. See
+//! releases the charge and moves it to the pool once the check passes. A
+//! donated run another process can still reach waits here too, charged to no
+//! budget node (`NODE_NULL`). The check itself is a kernel query, injected
+//! as a closure. See
 //! `services/memmgr/docs/memory-pool.md` § Reclamation.
 
 use crate::FreeRun;

@@ -603,7 +603,7 @@ universal — returns aggregate counts only, no caps and no state change.
 | data[1] | `kernel_reserved_bytes` — the fixed kernel reserve |
 | data[2] | `pool_total_bytes` — every page memmgr owns (free runs, in-use arenas, reap donations); monotonic |
 | data[3] | `free_bytes` — subset of `pool_total_bytes` in free runs, lent to no process |
-| data[4] | `deferred_bytes` — subset of `pool_total_bytes` reclaimed but held out of the free runs while another process can still reach it |
+| data[4] | `deferred_bytes` — subset of `pool_total_bytes` reclaimed or donated but held out of the free runs while another process can still reach it |
 | data[5] | `largest_free_bytes` — the largest single free run, the most one `REQUIRE_CONTIGUOUS` grant can take; 0 when the pool is empty |
 | data[6] | `reserve_bytes` — the system reserve: the free pages only a charge to a reserve node may take ([`memory-pool.md`](memory-pool.md) § Distribution policy) |
 | data[7] | `pressure` — the memory-pressure level: 0 `PRESSURE_NORMAL`, 1 `PRESSURE_LOW`, 2 `PRESSURE_CRITICAL`, at or below the growth floor ([`memory-pool.md`](memory-pool.md) § Memory pressure) |
@@ -658,9 +658,9 @@ reclamation. `free_bytes` (`data[3]`) is the byte count currently in free
 runs: it falls as `REQUEST_MEMORY_CAPS` lends pages and rises as
 `PROCESS_DIED`, `RELEASE_MEMORY_CAPS`, `UNREGISTER_REGION`, `SHRINK_REGION`
 and `DISCARD_RANGE` return them. `deferred_bytes` (`data[4]`) is the byte
-count those took back but
-hold on the deferred list, because another process can still reach the
-frames (see [`memory-pool.md`](memory-pool.md) §"Reclamation"); it falls as
+count those took back, and `DONATE_MEMORY_CAPS` gave, but hold on the
+deferred list, because another process can still reach the frames (see
+[`memory-pool.md`](memory-pool.md) §"Reclamation"); it falls as
 a later recheck moves them to the free runs. A caller asserting that a dead
 process's pages were reclaimed polls `data[3] + data[9] - data[10]`, the
 free total net of eviction, back to its pre-spawn baseline, and `data[4]`

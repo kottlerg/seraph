@@ -251,9 +251,11 @@ pub struct LimitReg
     pub by_next: NodeIdx,
 }
 
-/// A run taken back from a process and parked on the
-/// [`crate::DeferredList`] until no other process can reach it, still
-/// charged to the budget node it was charged to while the process held it.
+/// A run taken back from a process, or donated, and parked on the
+/// [`crate::DeferredList`] until no other process can reach it. A run taken
+/// back stays charged to the budget node it was charged to while the process
+/// held it; a donated run was never charged, and its `budget` is
+/// [`NODE_NULL`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeferredRun
 {

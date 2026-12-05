@@ -82,7 +82,11 @@ The writes take the memory-cap path: the std client sends a `write` of more than
 For each size, 4 KiB and 64 KiB, it runs 8 untimed warm-up iterations, then the timed ones (64,
 or `ITERS`). Each iteration seeks to offset 0 and rewrites the size one page at a time, one
 `write_all` of 4096 bytes each: 1 call for 4 KiB, 16 for 64 KiB. The filesystem writes each
-through to the disk, so a sample includes the wait for the device's completions. Once the timed
+through to the disk, so a sample includes the wait for the device's completions. Under QEMU that
+wait is the device's emulation and a copy into the host's page cache, since xtask has QEMU drop the
+guest's flushes of its disks
+([xtask/README.md § Attached devices](../../../xtask/README.md#attached-devices)), and holds no
+flush of the host's disk. Once the timed
 writes end, `fsbench` reads the 64 KiB back and panics on any page that differs from what it
 wrote.
 

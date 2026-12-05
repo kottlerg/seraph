@@ -1544,13 +1544,17 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         }
     }
 
-    /// The handle-state slot keyed by `badge`, the badge of a node handle.
+    /// The handle-state slot keyed by `badge`, the badge of a node handle,
+    /// unless the teardown of the process that owns it has begun
+    /// ([`Self::begin_teardown`]): from then on a request finds nothing the
+    /// dying process owns, as once its teardown has dropped it.
     #[must_use]
     pub fn find_handle(&self, badge: u64) -> Option<NodeIdx>
     {
-        self.index
-            .find(&self.arena, badge)
-            .filter(|&h| self.handle(h).is_some())
+        self.index.find(&self.arena, badge).filter(|&h| {
+            self.handle(h)
+                .is_some_and(|s| self.find_dying(s.owner).is_none())
+        })
     }
 
     /// Whether `badge` keys a record or a handle state.
@@ -2313,8 +2317,9 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// region's length to the chunk past the highest leaf left, releasing
     /// the commitment of the pages cut as [`Self::shrink_region`] does; and,
     /// with the table empty, free the region and the rest of its commitment
-    /// as [`Self::release_region`] does, a step of its own. Between steps the
-    /// region is a valid region of its new length.
+    /// as [`Self::release_region`] does, within the step that cut its last
+    /// leaf, or a step of its own for a region found with no leaf. Between
+    /// steps the region is a valid region of its new length.
     fn cut_dying_region(
         &mut self,
         rec: NodeIdx,
@@ -2329,6 +2334,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         let charged = r.budget;
         let height = chunk::table_height(chunk_count(&node.region));
         let mut released = Released::default();
+        let mut leaves: u64 = 0;
         let top = {
             let Self {
                 arena,
@@ -2348,6 +2354,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
                     quiescent,
                     &mut released,
                 );
+                leaves = leaves.saturating_add(1);
                 *steps = steps.saturating_sub(1);
                 *steps > 0 && left.get() > 0
             })
@@ -2367,37 +2374,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         let cut = node.region.len.saturating_sub(len) / PAGE_SIZE;
         if let Some(c) = commitment
         {
-            // The chunks cut lay in the pages cut, so the pages that held
-            // data, in runs or in the store, are at most those; `promised`
-            // held every page cut that held no run, the evicted ones among
-            // them, whose charge went with them ([`Self::settle`]). A shared
-            // attachment promised no data page: it never takes one.
-            let unbacked = cut.saturating_sub(released.run_pages.saturating_add(released.swapped));
-            budget::uncharge(&mut self.arena, charged, unbacked);
-            let unpromised = match c.source
-            {
-                Some(Attachment {
-                    share: Share::Shared,
-                    ..
-                }) => 0,
-                Some(Attachment {
-                    share: Share::Private,
-                    ..
-                })
-                | None => cut.saturating_sub(released.run_pages),
-            };
-            *self.promised.get_mut() = self.promised().saturating_sub(unpromised);
-            // An attachment's pages are those it added to its zero frame's
-            // span, so those cut leave it.
-            let zero = c
-                .source
-                .and_then(|s| self.zero_frame(s.object).map(|z| (s.object, z)));
-            if let Some((object, z)) = zero
-            {
-                let span = z.span.saturating_sub(cut);
-                self.arena
-                    .set_node(object, Node::ZeroFrame(ZeroFrame { span, ..z }));
-            }
+            let zero = self.uncommit_cut(charged, &c, cut, &released);
             if emptied
             {
                 budget::uncharge(&mut self.arena, charged, c.pt_left);
@@ -2406,7 +2383,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
                     .saturating_sub(c.pt_left.saturating_add(c.meta_left));
                 self.arena.free(node.commit);
                 if let Some(source) = c.source
-                    && zero.is_none()
+                    && !zero
                 {
                     self.detach(source.object);
                 }
@@ -2414,7 +2391,10 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         }
         if emptied
         {
-            *steps = steps.saturating_sub(1);
+            if leaves == 0
+            {
+                *steps = steps.saturating_sub(1);
+            }
             let next = self.arena.get(reg).next;
             self.set_record(
                 rec,
@@ -2430,6 +2410,54 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             node.region.len = len;
             self.arena.set_node(reg, Node::Region(node));
         }
+    }
+
+    /// The accounting of a dying region's teardown for the `cut` pages its
+    /// last cut took off its top, `released` holding what the cut's chunks
+    /// gave back, under its commitment `c`, charged to `charged`
+    /// ([`Self::cut_dying_region`]): the commitment of the pages cut, as
+    /// [`Self::shrink_region`] releases it, and the span of its zero frame.
+    /// Returns whether the commitment's source has a zero frame.
+    fn uncommit_cut(
+        &mut self,
+        charged: NodeIdx,
+        c: &Commitment,
+        cut: u64,
+        released: &Released,
+    ) -> bool
+    {
+        // The chunks cut lay in the pages cut, so the pages that held
+        // data, in runs or in the store, are at most those; `promised`
+        // held every page cut that held no run, the evicted ones among
+        // them, whose charge went with them ([`Self::settle`]). A shared
+        // attachment promised no data page: it never takes one.
+        let unbacked = cut.saturating_sub(released.run_pages.saturating_add(released.swapped));
+        budget::uncharge(&mut self.arena, charged, unbacked);
+        let unpromised = match c.source
+        {
+            Some(Attachment {
+                share: Share::Shared,
+                ..
+            }) => 0,
+            Some(Attachment {
+                share: Share::Private,
+                ..
+            })
+            | None => cut.saturating_sub(released.run_pages),
+        };
+        *self.promised.get_mut() = self.promised().saturating_sub(unpromised);
+        // An attachment's pages are those it added to its zero frame's
+        // span, so those cut leave it.
+        let zero = c
+            .source
+            .and_then(|s| self.zero_frame(s.object).map(|z| (s.object, z)));
+        if let Some((object, z)) = zero
+        {
+            let span = z.span.saturating_sub(cut);
+            self.arena
+                .set_node(object, Node::ZeroFrame(ZeroFrame { span, ..z }));
+        }
+        zero.is_some()
     }
 
     // ── Memory objects ──────────────────────────────────────────────────────
@@ -7362,6 +7390,554 @@ mod tests
                 model.step(&mut l, &mut rng, p);
                 check_grant_index(&l, &model.procs);
             }
+        }
+    }
+
+    #[test]
+    fn the_dying_mark_leaves_the_region_id_sequence_and_the_no_lend_mark_as_they_are()
+    {
+        let ids = RegionIds::FIRST.advanced().unwrap().marked();
+        let dying = ids.doomed();
+        assert!(dying.dying() && dying.no_lend() && !ids.dying());
+        assert_eq!(dying.next(), ids.next());
+        let on = dying.advanced().unwrap();
+        assert!(on.dying() && on.no_lend() && on.next() == ids.next() + 1);
+        // The last id stays below both marks, so neither is ever an id.
+        assert_eq!(RegionIds::SPENT.next(), (1 << 62) - 1);
+        assert_eq!(RegionIds::SPENT.doomed().next(), RegionIds::SPENT.next());
+        assert_eq!(RegionIds::SPENT.doomed().marked().advanced(), None);
+        assert!(!RegionIds::SPENT.marked().dying());
+    }
+
+    // The defect caught: a request naming a process whose teardown has begun,
+    // or a node handle state it owns, that finds its record or the state
+    // between two batches and acts on a record half torn down; a badge drawn
+    // again while its record is left; or a continuation that tears down a
+    // live record that took the badge since.
+    #[test]
+    fn a_dying_badge_and_its_states_are_found_by_no_lookup_but_the_teardown()
+    {
+        let mut l = roomy_ledger(1000);
+        let rec = l.insert_process(1, NodeSpec::TOP).unwrap();
+        let own = l.attach_record_handle(rec, KEY_A).unwrap();
+        let parent = l.record(rec).unwrap().budget;
+        let sub = l
+            .create_sub_node(rec, parent, NO_MAX, KEY_B, Membership::Outside)
+            .unwrap();
+        for _ in 0..6
+        {
+            let (cap, pages, phys) = take(&mut l, 2, crate::Fit::Contiguous);
+            l.push_grant(rec, cap, pages, phys, UNMAPPED, NODE_NULL)
+                .unwrap();
+        }
+        assert_eq!(
+            (l.find(1), l.find_handle(KEY_A), l.find_handle(KEY_B)),
+            (Some(rec), Some(own), Some(sub))
+        );
+        assert_eq!(l.find_dying(1), None);
+        assert_eq!(l.begin_teardown(rec), 0);
+        // A second start changes nothing.
+        let r = l.record(rec).unwrap();
+        assert_eq!(l.begin_teardown(rec), 0);
+        assert_eq!(l.record(rec), Some(r));
+        let one = TeardownBudget {
+            steps: 1,
+            cost: u64::MAX,
+        };
+        let mut batches = 0;
+        loop
+        {
+            // Every lookup a request makes by a badge: its caller's
+            // (`find_front`, `find`), a badge a word names (`find`), a node
+            // handle's (`find_handle`), and a new badge's draw (`key_in_use`).
+            assert_eq!(l.find(1), None);
+            assert_eq!(l.find_front(1), None);
+            assert_eq!(l.find_handle(KEY_A), None);
+            assert_eq!(l.find_handle(KEY_B), None);
+            assert!(l.key_in_use(1));
+            assert_eq!(l.find_dying(1), Some(rec));
+            batches += 1;
+            if l.teardown(1, one, |_| 1, pool_all, |_| {}) == Teardown::Gone
+            {
+                break;
+            }
+        }
+        // Two states, six frames and the record, a step each.
+        assert_eq!(batches, 9);
+        assert_eq!(l.find_dying(1), None);
+        assert!(!l.key_in_use(1) && !l.key_in_use(KEY_A) && !l.key_in_use(KEY_B));
+        // The badge is free for a new record, which a late continuation of the
+        // teardown leaves alone.
+        let again = l.insert_process(1, NodeSpec::TOP).unwrap();
+        assert_eq!(
+            l.teardown(1, TeardownBudget::UNBOUNDED, |_| 1, pool_all, |_| {}),
+            Teardown::Gone
+        );
+        assert_eq!(l.find(1), Some(again));
+    }
+
+    /// The badge of the process the teardown model tears down.
+    const VICTIM: u64 = 1;
+
+    /// The teardown model's quiescence check, a function of the run alone so
+    /// that two ledgers built alike decide alike: about one run in five is
+    /// still reachable and waits on the deferred list.
+    fn model_quiescent(run: &FreeRun) -> bool
+    {
+        (run.phys_base / PAGE_SIZE) % 5 != 0
+    }
+
+    /// One world of the teardown model, built alike from a seed
+    /// ([`teardown_world`]).
+    struct TeardownWorld
+    {
+        l: Ledger<VecStore, VecWords>,
+        /// The pool's pages ([`pool_pages`]).
+        total: u64,
+        victim: NodeIdx,
+        others: Vec<NodeIdx>,
+        /// The keys of the victim's handle states.
+        keys: Vec<u64>,
+        /// Each grant another process holds charged to a node of the
+        /// victim's, as (holder, region id).
+        held: Vec<(NodeIdx, u64)>,
+        /// The handle states the others own, which the victim holds grants
+        /// charged to and registered limits on.
+        foreign: Vec<NodeIdx>,
+        /// Every cap the world gave back: by the teardown's `release`, or by
+        /// a release of a foreign state.
+        released: Vec<u64>,
+        /// Every donation-end send of the retire step, as (cap, bits).
+        sends: Vec<(u64, u64)>,
+    }
+
+    /// A world for the teardown model: the victim, with handle states that
+    /// two other processes hold grants charged to and register limits on;
+    /// grants it holds charged to the others' states, with limits it
+    /// registered on them; plain grants, some sealed into an object; and
+    /// regions committed and not, with chunks resident, compressed and never
+    /// touched, some committed ones shrunk part of the way, as a client that
+    /// stopped midway leaves them.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one world of the model, built a kind of holding at a time"
+    )]
+    fn teardown_world(seed: u64) -> TeardownWorld
+    {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let mut l = object_ledger(40_000);
+        for _ in 0..96
+        {
+            // SAFETY: VecStore grows on write.
+            unsafe { l.arena.add_page() };
+        }
+        let victim = l.insert_process(VICTIM, NodeSpec::TOP).unwrap();
+        let others: Vec<NodeIdx> = [2, 3]
+            .iter()
+            .map(|&b| l.insert_process(b, NodeSpec::TOP).unwrap())
+            .collect();
+        for (bit, &o) in others.iter().enumerate()
+        {
+            l.set_donation_end(o, 50 + bit as u64, 1 << bit).unwrap();
+        }
+        l.set_donation_end(victim, 60, 8).unwrap();
+        let parent = l.record(victim).unwrap().budget;
+        let (mut keys, mut held) = (Vec::new(), Vec::new());
+        for k in 0..=rng.below(4)
+        {
+            let key = (1 << 62) | (0x100 + k);
+            let h = l
+                .create_sub_node(victim, parent, NO_MAX, key, Membership::Outside)
+                .unwrap();
+            keys.push(key);
+            let node = l.handle(h).unwrap().node;
+            for _ in 0..rng.below(5)
+            {
+                let o = others[usize::try_from(rng.below(2)).unwrap()];
+                let want = u32::try_from(1 + rng.below(3)).unwrap();
+                let (cap, pages, phys) = take(&mut l, want, crate::Fit::Contiguous);
+                let id = l.push_grant(o, cap, pages, phys, UNMAPPED, node).unwrap();
+                held.push((o, id));
+            }
+            if rng.below(2) == 0
+            {
+                assert_eq!(l.set_limit(h, others[0], 70 + k, 1), Ok(0));
+            }
+        }
+        let mut foreign = Vec::new();
+        for (i, &o) in others.iter().enumerate()
+        {
+            let p = l.record(o).unwrap().budget;
+            let key = (1 << 62) | (0x200 + i as u64);
+            let h = l
+                .create_sub_node(o, p, NO_MAX, key, Membership::Outside)
+                .unwrap();
+            let node = l.handle(h).unwrap().node;
+            let (cap, pages, phys) = take(&mut l, 2, crate::Fit::Contiguous);
+            l.push_grant(victim, cap, pages, phys, UNMAPPED, node)
+                .unwrap();
+            assert_eq!(l.set_limit(h, victim, 80 + i as u64, 2), Ok(0));
+            foreign.push(h);
+        }
+        let mut ids = Vec::new();
+        for _ in 0..rng.below(40)
+        {
+            let want = u32::try_from(1 + rng.below(4)).unwrap();
+            let (cap, pages, phys) = take(&mut l, want, crate::Fit::Contiguous);
+            ids.push(
+                l.push_grant(victim, cap, pages, phys, UNMAPPED, NODE_NULL)
+                    .unwrap(),
+            );
+        }
+        if ids.len() > 3
+        {
+            let sealed: Vec<u64> = ids.drain(..3).collect();
+            seal(&mut l, victim, &sealed).unwrap();
+        }
+        for r in 0..=rng.below(3)
+        {
+            let base = BASE + r * 256 * CHUNK;
+            let chunks = 1 + rng.below(64);
+            let commit = if rng.below(2) == 0
+            {
+                Commit::Committed
+            }
+            else
+            {
+                Commit::Uncommitted
+            };
+            let reg = l
+                .add_region(victim, region(base, chunks * CHUNK), commit)
+                .unwrap();
+            for c in 0..chunks
+            {
+                let va = base + c * CHUNK;
+                if rng.below(3) == 0
+                {
+                    continue;
+                }
+                let (cap, pages, phys) = take(&mut l, 16, crate::Fit::Contiguous);
+                l.back_chunk(victim, reg, frame(cap, pages, phys, va))
+                    .unwrap();
+                if rng.below(3) == 0 && l.begin_evict(victim, reg, va, 0, None).is_ok()
+                {
+                    let store = [store_run(&mut l, 1 + u32::try_from(rng.below(3)).unwrap())];
+                    l.finish_evict(victim, reg, va, 0, &store, pool_all)
+                        .unwrap();
+                }
+            }
+            if commit == Commit::Committed && chunks > 1 && rng.below(2) == 0
+            {
+                l.shrink_region(victim, reg, chunks / 2 * CHUNK, pool_all)
+                    .unwrap();
+            }
+        }
+        let total = pool_pages(&l);
+        TeardownWorld {
+            l,
+            total,
+            victim,
+            others,
+            keys,
+            held,
+            foreign,
+            released: Vec::new(),
+            sends: Vec::new(),
+        }
+    }
+
+    /// The steps the teardown of `badge` has left: a step for each handle
+    /// state or object it owns, each registration it made, each frame on its
+    /// frame list, each leaf of each region's chunk table, or the region
+    /// itself when it has none, and the record; `0` once no dying record has
+    /// the badge.
+    fn teardown_work(l: &Ledger<VecStore, VecWords>, badge: u64) -> u64
+    {
+        let Some(rec) = l.find_dying(badge)
+        else
+        {
+            return 0;
+        };
+        let (r, caps) = (l.record(rec).unwrap(), l.caps(rec).unwrap());
+        let mut n = 1;
+        let mut cur = caps.handles;
+        loop
+        {
+            cur = if let Some(s) = l.handle(cur)
+            {
+                s.owned_next
+            }
+            else if let Some(o) = l.object(cur)
+            {
+                o.owned_next
+            }
+            else
+            {
+                break;
+            };
+            n += 1;
+        }
+        cur = caps.limits;
+        while let Some(reg) = l.limit_reg(cur)
+        {
+            n += 1;
+            cur = reg.by_next;
+        }
+        cur = r.frame_head;
+        while let Node::Frame(_) = l.arena.get(cur).node
+        {
+            n += 1;
+            cur = l.arena.get(cur).next;
+        }
+        cur = r.region_head;
+        while let Some(node) = l.region_node(cur)
+        {
+            let height = chunk::table_height(chunk_count(&node.region));
+            let (mut leaves, mut from) = (0, 0);
+            while let Some((i, _)) = chunk::next_entry(&l.arena, node.table, height, from)
+            {
+                leaves += 1;
+                from = i + 1;
+            }
+            n += u64::max(leaves, 1);
+            cur = l.arena.get(cur).next;
+        }
+        n
+    }
+
+    /// Check the state of a world whose victim is dying, between two batches:
+    /// every page in one account, no lookup but the teardown's finding the
+    /// victim or a state it owns, and each region left a valid region whose
+    /// table holds no leaf past its length.
+    fn check_dying(w: &mut TeardownWorld)
+    {
+        assert_eq!(pool_pages(&w.l), w.total);
+        assert_eq!(w.l.find(VICTIM), None);
+        assert_eq!(w.l.find_front(VICTIM), None);
+        assert!(w.l.key_in_use(VICTIM));
+        for &key in &w.keys
+        {
+            assert_eq!(w.l.find_handle(key), None);
+        }
+        let r = w.l.record(w.victim).unwrap();
+        assert!(r.region_ids.dying());
+        let mut cur = r.region_head;
+        while let Some(node) = w.l.region_node(cur)
+        {
+            assert_eq!(node.region.len % PAGE_SIZE, 0);
+            assert!(node.region.len > 0 || node.table == NODE_NULL);
+            let height = chunk::table_height(chunk_count(&node.region));
+            let past = node.region.len.div_ceil(CHUNK);
+            assert_eq!(
+                chunk::next_entry(&w.l.arena, node.table, height, past),
+                None
+            );
+            cur = w.l.arena.get(cur).next;
+        }
+    }
+
+    /// The work of the others that follows the victim's teardown in both
+    /// ledgers: each holder releases its grants charged to the victim's
+    /// nodes, each foreign state is released, and the retire step runs out.
+    fn finish_world(w: &mut TeardownWorld)
+    {
+        for (holder, id) in std::mem::take(&mut w.held)
+        {
+            assert!(w.l.release_frame_by_region(holder, id, pool_all));
+        }
+        for h in std::mem::take(&mut w.foreign)
+        {
+            if let Some(cap) = w.l.drop_handle(h).filter(|&cap| cap != 0)
+            {
+                w.released.push(cap);
+            }
+        }
+        let sends = &mut w.sends;
+        let _ =
+            w.l.retire_released(u64::MAX, |cap, bits| sends.push((cap, bits)));
+        let _ = retire_waiting(&mut w.l, model_quiescent);
+        assert!(!w.l.retire_due());
+        assert_eq!(pool_pages(&w.l), w.total);
+    }
+
+    // The defect caught: a teardown in batches that takes more steps, or
+    // spends more of its windows, than its budget; a batch boundary at which
+    // a page is in no account or two, a dying record is found, or a region
+    // is left with a leaf past its length; a dropped state whose holder is
+    // told twice or not at all; or a history that ends with other pages,
+    // charges, caps or slots than one whole teardown of the same world ends
+    // with. Between the batches the others' grants come and go, the retire
+    // step runs part of the way, and once the victim's states are dropped
+    // their holders release their grants and the others release their own
+    // states, as requests interleave with a teardown.
+    #[test]
+    fn a_teardown_in_bounded_batches_ends_as_one_whole_teardown_does()
+    {
+        for seed in 1..=40u64
+        {
+            let mut whole = teardown_world(seed);
+            assert_eq!(whole.l.begin_teardown(whole.victim), 0);
+            let released = &mut whole.released;
+            assert_eq!(
+                whole.l.teardown(
+                    VICTIM,
+                    TeardownBudget::UNBOUNDED,
+                    |_| 0,
+                    model_quiescent,
+                    |cap| released.push(cap)
+                ),
+                Teardown::Gone
+            );
+            finish_world(&mut whole);
+
+            let mut w = teardown_world(seed);
+            let mut rng = Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
+            assert_eq!(w.l.begin_teardown(w.victim), 0);
+            loop
+            {
+                check_dying(&mut w);
+                let budget = TeardownBudget {
+                    steps: 1 + rng.below(8),
+                    cost: if rng.below(3) == 0
+                    {
+                        u64::MAX
+                    }
+                    else
+                    {
+                        1 + rng.below(40)
+                    },
+                };
+                let before = teardown_work(&w.l, VICTIM);
+                let (mut spent, mut late) = (0, 0);
+                let released = &mut w.released;
+                let out = w.l.teardown(
+                    VICTIM,
+                    budget,
+                    |run| run.page_count,
+                    |run| {
+                        if spent >= budget.cost
+                        {
+                            late += 1;
+                        }
+                        spent += run.page_count;
+                        model_quiescent(run)
+                    },
+                    |cap| released.push(cap),
+                );
+                let done = before - teardown_work(&w.l, VICTIM);
+                assert!(done >= 1 && done <= budget.steps, "{done} of {budget:?}");
+                if budget.cost == u64::MAX
+                {
+                    assert_eq!(done, budget.steps.min(before));
+                }
+                // Checks begun with the windows spent are the rest of one
+                // chunk's runs, the step that spent the last made whole.
+                assert!(late < crate::CHUNK_BYTES / PAGE_SIZE, "{late} late checks");
+                if out == Teardown::Gone
+                {
+                    assert_eq!(before, done);
+                    break;
+                }
+                interleave(&mut w, &mut rng);
+            }
+            assert_eq!(w.l.find_dying(VICTIM), None);
+            assert!(!w.l.key_in_use(VICTIM));
+            finish_world(&mut w);
+
+            assert_eq!(w.l.pool.free_pages(), whole.l.pool.free_pages());
+            assert_eq!(w.l.deferred.pages(), whole.l.deferred.pages());
+            assert_eq!(w.l.held_pages(), whole.l.held_pages());
+            assert_eq!(w.l.promised(), whole.l.promised());
+            // The pool's runs split and merge otherwise under the other
+            // grants of the batched history; no other slot differs.
+            let (mut a, mut b) = (census(&w.l), census(&whole.l));
+            let pool_and_free = |m: &mut std::collections::BTreeMap<String, u64>| {
+                m.remove("Free").unwrap_or(0) + m.remove("Pooled").unwrap_or(0)
+            };
+            assert_eq!(pool_and_free(&mut a), pool_and_free(&mut b));
+            assert_eq!(a, b, "seed {seed}");
+            for (&a, &b) in w.others.iter().zip(&whole.others)
+            {
+                assert_eq!(w.l.counts(a), whole.l.counts(b));
+            }
+            for x in [&mut w.released, &mut whole.released]
+            {
+                x.sort_unstable();
+            }
+            assert_eq!(w.released, whole.released);
+            for x in [&mut w.sends, &mut whole.sends]
+            {
+                x.sort_unstable();
+            }
+            assert_eq!(w.sends, whole.sends);
+        }
+    }
+
+    /// The slots of the arena by what they hold.
+    fn census(l: &Ledger<VecStore, VecWords>) -> std::collections::BTreeMap<String, u64>
+    {
+        let mut m = std::collections::BTreeMap::new();
+        for idx in 0..l.arena.pages() * crate::SLOTS_PER_PAGE
+        {
+            let d = format!("{:?}", l.arena.get(idx).node);
+            let kind = d.split(['(', ' ']).next().unwrap_or("").to_string();
+            *m.entry(kind).or_insert(0) += 1;
+        }
+        m
+    }
+
+    /// One request of another process between two batches of the victim's
+    /// teardown: a grant taken and released, a part of the retire step, or,
+    /// once the victim's states are dropped, a holder's release of a grant
+    /// charged to one of them or a release of a foreign state.
+    fn interleave(w: &mut TeardownWorld, rng: &mut Rng)
+    {
+        let states_left = w.l.caps(w.victim).is_some_and(|c| c.handles != NODE_NULL);
+        match rng.below(5)
+        {
+            0 =>
+            {
+                let o = w.others[usize::try_from(rng.below(2)).unwrap()];
+                let (cap, pages, phys) = take(&mut w.l, 1, crate::Fit::Contiguous);
+                let id =
+                    w.l.push_grant(o, cap, pages, phys, UNMAPPED, NODE_NULL)
+                        .unwrap();
+                assert!(w.l.release_frame_by_region(o, id, pool_all));
+            }
+            1 =>
+            {
+                let sends = &mut w.sends;
+                let _ =
+                    w.l.retire_released(1 + rng.below(3), |cap, bits| sends.push((cap, bits)));
+            }
+            2 =>
+            {
+                if let Some((obj, va, pages)) = w.l.take_retiring()
+                {
+                    assert!(w.l.give_object_va(va, pages));
+                    w.l.drain_object(obj);
+                }
+                let budget = TeardownBudget {
+                    steps: 1 + rng.below(3),
+                    cost: u64::MAX,
+                };
+                let _ = w.l.retire_drained(budget, |_| 1, model_quiescent);
+            }
+            3 if !states_left && !w.held.is_empty() =>
+            {
+                let (holder, id) = w.held.swap_remove(0);
+                assert!(w.l.release_frame_by_region(holder, id, pool_all));
+            }
+            4 if !states_left && !w.foreign.is_empty() =>
+            {
+                let h = w.foreign.swap_remove(0);
+                if let Some(cap) = w.l.drop_handle(h).filter(|&cap| cap != 0)
+                {
+                    w.released.push(cap);
+                }
+            }
+            _ =>
+            {}
         }
     }
 

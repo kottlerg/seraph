@@ -6230,12 +6230,13 @@ fn retire_step(held: &mut Held, answer: &mut Answer)
             break;
         };
         steps = steps.saturating_add(1);
-        // SAFETY: the span is an object's span of the object zone (the zone
-        // map, [`map_object_view`]), which holds only memmgr's view of its
-        // frames; memmgr runs on nothing there, and reads it only to copy a
-        // page in a turn the object stays through. The object is off every
-        // list, so no lookup names it and no turn starts on it any more.
         let unmapped = release_for(held, || {
+            // SAFETY: the span is an object's span of the object zone (the
+            // zone map, [`map_object_view`]), which holds only memmgr's view
+            // of its frames; memmgr runs on nothing there, and reads it only
+            // to copy a page in a turn the object stays through. The object
+            // is off every list, so no lookup names it and no turn starts on
+            // it any more.
             unsafe { syscall::mem_unmap(self_aspace(), own_va, pages) }.is_ok()
         });
         // A span the unmap failed on may still map the frames, so it stays

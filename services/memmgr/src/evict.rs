@@ -43,9 +43,9 @@ use syscall_abi::PAGE_SIZE;
 use crate::chunk_space::{ChunkSpace, Window};
 use crate::{
     Answer, ChunkBuf, FaultDecline, FaultTarget, Held, MapJob, MemLedger, Placed, RestoreClock,
-    coalesce, current_pressure, ensure_slots, insert_run, map_client_chunk, map_self,
-    pool_total_pages, quiescent, recheck_deferred, release_unmapped_chunk, return_taken, select,
-    self_aspace, write_pages,
+    current_pressure, ensure_slots, insert_run, map_client_chunk, map_self, pool_total_pages,
+    quiescent, recheck_deferred, release_unmapped_chunk, return_taken, select, self_aspace,
+    write_pages,
 };
 
 /// Job slots of the compression worker: evictions in flight at once.
@@ -1607,10 +1607,7 @@ fn reclaim(
     {
         return true;
     }
-    if recheck_deferred(l) != 0
-    {
-        coalesce(l);
-    }
+    recheck_deferred(l);
     let mut tried: usize = 0;
     while !fits(l) && tried < MAX_SYNC_VICTIMS
     {

@@ -157,7 +157,8 @@ const _: () = core::assert!(
 );
 /// Procmgr-only: notify process death. `data[0]` carries the dead process's
 /// memmgr badge (no cap is required); memmgr reclaims every Memory cap
-/// it had issued to that badge, runs coalescing, and clears the
+/// it had issued to that badge, each run merging with its free neighbours as
+/// it joins the pool, and clears the
 /// per-process record. Idempotent on unknown badges.
 pub const PROCESS_DIED: u64 = 4;
 /// Procmgr-only: permanently transfer a batch of Memory caps into
@@ -184,8 +185,8 @@ pub const DONATE_MEMORY_CAPS: u64 = 5;
 ///   (`PROCESS_DIED`, `RELEASE_MEMORY_CAPS`, `UNREGISTER_REGION`) of a
 ///   frame no other process can still reach.
 /// * `data[4]` — `deferred_bytes`: the subset of `pool_total_bytes`
-///   reclaimed from a process but held out of the free runs because
-///   another process can still reach it, through a capability to it, a
+///   reclaimed from a process, or donated (`DONATE_MEMORY_CAPS`), but held
+///   out of the free runs because another process can still reach it, through a capability to it, a
 ///   kernel object retyped from it, or a user mapping of it; it moves to
 ///   `free_bytes` once a later reclamation's recheck finds it
 ///   unreachable. A caller polls `free_bytes` and `deferred_bytes`

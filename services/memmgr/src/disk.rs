@@ -37,7 +37,7 @@ use syscall_abi::PAGE_SIZE;
 
 use crate::chunk_space::{ChunkSpace, Window};
 use crate::{
-    Answer, FaultDecline, Held, MemLedger, RestoreClock, coalesce, ensure_slots, evict, map_self,
+    Answer, FaultDecline, Held, MemLedger, RestoreClock, ensure_slots, evict, map_self,
     return_taken, select, write_pages,
 };
 
@@ -600,10 +600,6 @@ fn handle_done(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer)
             l.abandon_write(slot).is_ok()
         }
     });
-    if done
-    {
-        coalesce(l);
-    }
     answer.set_status(
         if done
         {

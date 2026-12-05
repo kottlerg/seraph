@@ -21,13 +21,13 @@
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use free_pool::{
     ArenaLayout, Attachment, CHUNK_BYTES, ChargeError, Commit, CommitNeed, DEMAND_CHUNK_PAGES,
-    DemandRegion, Evict, Fit, FrameDesc, FreeRun, GRANT_RUN_SLOTS, Grant, Ledger, MAX_GRANT_RUNS,
-    NO_MAX, NO_REGION_ID, NODE_NULL, Node, NodeError, NodeHandle, NodeIdx, NodeSpec, PROCESS_SLOTS,
-    PT_DONATION_PAGES, PressureBits, PressureLevel, PressureState, RecheckBudget, RegionError,
-    ResidentPath, ResizeError, SLOT_CACHE_SLOTS, SUB_NODE_SLOTS, SealError, SelectError, Share,
-    SlotCache, SlotStore, WordStore, ZERO_FRAME_SPAN, arena::Slot, chunk::table_height,
-    chunk_count, chunk_for, commit::grow_need, commit::regrow_need, fault_window, leaf_windows,
-    pending_from, region_grants, reserve_pages,
+    DeferredRun, DemandRegion, Evict, Fit, FrameDesc, FreeRun, GRANT_RUN_SLOTS, Grant, Ledger,
+    MAX_GRANT_RUNS, NO_MAX, NO_REGION_ID, NODE_NULL, Node, NodeError, NodeHandle, NodeIdx,
+    NodeSpec, PROCESS_SLOTS, PT_DONATION_PAGES, PressureBits, PressureLevel, PressureState,
+    RecheckBudget, RegionError, ResidentPath, ResizeError, SLOT_CACHE_SLOTS, SUB_NODE_SLOTS,
+    SealError, SelectError, Share, SlotCache, SlotStore, WordStore, ZERO_FRAME_SPAN, arena::Slot,
+    chunk::table_height, chunk_count, chunk_for, commit::grow_need, commit::regrow_need,
+    fault_window, leaf_windows, pending_from, region_grants, reserve_pages,
 };
 
 use free_pool::lock::{
@@ -460,6 +460,7 @@ static LEDGER: SpinRwLock<MemLedger> = SpinRwLock::new(Ledger::new(
     INDEX_WORDS,
     GRANT_INDEX_WORDS,
     SWAP_SLOT_WORDS,
+    merge,
 ));
 
 /// The per-process stripe locks: a request takes the stripe of the process it
@@ -838,6 +839,7 @@ fn ledger_init(self_aspace_cap: u64)
         INDEX_WORDS,
         GRANT_INDEX_WORDS,
         SWAP_SLOT_WORDS,
+        merge,
     );
     l.arena.set_reserve(ARENA_RETURN_RESERVE);
 }
@@ -856,12 +858,6 @@ fn merge(parent: u64, tail: u64) -> bool
     syscall::memory_merge(parent, tail).is_ok()
 }
 
-/// Coalesce the free pool through the kernel's `memory_merge`.
-fn coalesce(l: &mut MemLedger)
-{
-    l.pool.coalesce_with(&mut l.arena, merge);
-}
-
 /// Select runs for `want` pages (see `FreePool::select`), mapping a failure to
 /// its `memmgr_errors` code. Every pool draw comes through here (a grant, a
 /// demand fault, and memmgr's own arena, index, page-table and `CSpace`
@@ -878,7 +874,6 @@ fn select(l: &mut MemLedger, want: u32, fit: Fit) -> Result<Grant, u64>
         if l.pool.listed_pages() > 0
         {
             l.pool.drain_caches(&mut l.arena);
-            coalesce(l);
             if let Ok(grant) = select_pooled(l, want, fit)
             {
                 return Ok(grant);
@@ -888,7 +883,6 @@ fn select(l: &mut MemLedger, want: u32, fit: Fit) -> Result<Grant, u64>
         {
             return Err(code);
         }
-        coalesce(l);
         select_pooled(l, want, fit)
     })
 }
@@ -928,7 +922,6 @@ fn admit(l: &mut MemLedger, rec: NodeIdx, pages: u64, pending: u64) -> Result<()
         {
             return Err(e);
         }
-        coalesce(l);
         l.admit(rec, pages, pending, reserve)
     });
     note_admission(
@@ -960,7 +953,6 @@ fn admit_node(l: &mut MemLedger, node: NodeIdx, pages: u64) -> Result<(), Charge
         {
             return Err(e);
         }
-        coalesce(l);
         l.admit_node(node, pages, 0, reserve)
     });
     note_limit_check(l, node, if r.is_ok() { 0 } else { pages });
@@ -981,7 +973,6 @@ fn admit_commit(l: &mut MemLedger, rec: NodeIdx, need: CommitNeed) -> Result<(),
         {
             return Err(e);
         }
-        coalesce(l);
         l.admit_commit(rec, need, reserve)
     });
     note_admission(l, rec, if r.is_ok() { 0 } else { need.charged() });
@@ -999,7 +990,6 @@ fn admissible(l: &mut MemLedger, rec: NodeIdx, want: u64) -> Result<u64, ChargeE
     let mut r = l.admissible(rec, want, reserve);
     if r != Ok(want) && recheck_deferred(l) != 0
     {
-        coalesce(l);
         r = l.admissible(rec, want, reserve);
     }
     note_admission(l, rec, want.saturating_sub(r.unwrap_or(0)));
@@ -1077,6 +1067,15 @@ const DEFERRED_RECHECK_WINDOWS: u64 = 256;
 /// fails answers no, so the run waits rather than joining the pool.
 fn quiescent(run: &FreeRun) -> bool
 {
+    held_alone(run) && unmapped(run.cap_slot, run.page_count)
+}
+
+/// The reads of [`quiescent`] before the mappings: memmgr's cap in `run` is
+/// the only reference to its Memory object, covers the run's pages, and has
+/// no byte retyped. A run that passes is one the kernel merges with an
+/// adjacent sibling run of the same rights; a query that fails answers no.
+fn held_alone(run: &FreeRun) -> bool
+{
     let Some(bytes) = run.page_count.checked_mul(PAGE_SIZE)
     else
     {
@@ -1085,7 +1084,6 @@ fn quiescent(run: &FreeRun) -> bool
     syscall::cap_info(run.cap_slot, syscall::CAP_INFO_SOLE_REFERENCE) == Ok(1)
         && syscall::cap_info(run.cap_slot, syscall::CAP_INFO_MEMORY_SIZE) == Ok(bytes)
         && syscall::cap_info(run.cap_slot, syscall::CAP_INFO_MEMORY_AVAILABLE) == Ok(bytes)
-        && unmapped(run.cap_slot, run.page_count)
 }
 
 /// Whether no address space maps any of the first `pages` pages of the
@@ -1129,7 +1127,7 @@ fn begin_section(l: &mut MemLedger)
 /// the first time in a section of a turn ([`begin_section`]), so the
 /// rechecks of one hold of G, which every other receive thread may wait on,
 /// are bounded whatever number of its selections fail. Returns the pages
-/// moved; the caller coalesces.
+/// moved.
 fn recheck_deferred(l: &mut MemLedger) -> u64
 {
     if !l.section.take_recheck()
@@ -1188,10 +1186,7 @@ fn return_taken(l: &mut MemLedger, cap_slot: u64, pages: u32, phys_base: u64)
         page_count: u64::from(pages),
         phys_base,
     };
-    if !l.pool.absorb_front(&mut l.arena, run, merge)
-    {
-        push_last_resort(l, run);
-    }
+    push_last_resort(l, run);
 }
 
 /// Pool pages one page-table top-up donates, to memmgr's own address space or
@@ -1877,6 +1872,12 @@ fn grant_rights(badge: u64) -> u64
 /// the inner derivations already minted.
 fn rollback_grant(l: &mut MemLedger, grant: &Grant, inner: &[u64])
 {
+    // The copies go first: a run joins the pool merging with its neighbours,
+    // which the kernel refuses while another slot names the run's object.
+    for &slot in inner
+    {
+        let _ = syscall::cap_delete(slot);
+    }
     for &(o, p, phys) in grant.entries()
     {
         insert_run(
@@ -1887,10 +1888,6 @@ fn rollback_grant(l: &mut MemLedger, grant: &Grant, inner: &[u64])
                 phys_base: phys,
             },
         );
-    }
-    for &slot in inner
-    {
-        let _ = syscall::cap_delete(slot);
     }
 }
 
@@ -2149,10 +2146,6 @@ fn handle_release_memory_caps(l: &mut MemLedger, req: &IpcMessage, answer: &mut 
     {
         let _ = l.release_frame_by_region(rec, req.word(i.saturating_add(1)), quiescent);
     }
-    // Restore contiguity across the released runs, so a release-heavy churn
-    // (ruststd returning Thread-retype slabs on join/reap) does not fragment
-    // the pool monotonically.
-    coalesce(l);
     answer.set_status(memmgr_errors::SUCCESS);
 }
 
@@ -2436,16 +2429,8 @@ fn handle_process_died(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer,
             let _ = syscall::cap_delete(pressure);
         }
     }
-    let rechecked = recheck_deferred(l);
-    if l.remove_process(dead_badge, quiescent, delete_cap)
-        .is_some()
-        || rechecked != 0
-    {
-        // Restore contiguity across all reclaimed runs in one pass, so every
-        // spawn-and-die cycle does not leave the pool more fragmented than it
-        // found it.
-        coalesce(l);
-    }
+    recheck_deferred(l);
+    let _ = l.remove_process(dead_badge, quiescent, delete_cap);
     // Idempotent: missing badge is not an error.
     answer.set_status(memmgr_errors::SUCCESS);
 }
@@ -2498,11 +2483,7 @@ fn handle_donate_memory_caps(
         accepted_caps = accepted_caps.saturating_add(1);
         accepted_pages = accepted_pages.saturating_add(run.page_count);
         pool_total_add(run.page_count);
-        insert_run(l, run);
-    }
-    if accepted_caps > 0
-    {
-        coalesce(l);
+        take_donated(l, run);
     }
     let reply = IpcMessage::builder(memmgr_errors::SUCCESS)
         .word(0, u64::from(accepted_caps))
@@ -2510,6 +2491,40 @@ fn handle_donate_memory_caps(
         .word(2, pool_total_pages())
         .build();
     answer.set(reply);
+}
+
+/// Place a donated run: in the free pool when memmgr's cap is the only
+/// reference to its Memory object and none of its bytes is retyped
+/// ([`held_alone`]), else on the deferred list, charged to no budget node,
+/// until a recheck finds it quiescent. A donated run can still be reached
+/// (devmgr's derivation of a boot module's source, or a kernel object init
+/// retyped that outlives it), and the kernel refuses its merges until then,
+/// so it waits where a recheck pools it, merging it as it joins. With no slot
+/// for the deferred run, even the reserve, it stays owned and counted in
+/// `pool_total` but out of circulation.
+fn take_donated(l: &mut MemLedger, run: FreeRun)
+{
+    if held_alone(&run)
+    {
+        insert_run(l, run);
+        return;
+    }
+    let node = Node::Deferred(DeferredRun {
+        run,
+        budget: NODE_NULL,
+    });
+    let idx = if ensure_slots(l, 1)
+    {
+        l.arena.alloc(node, NODE_NULL)
+    }
+    else
+    {
+        l.arena.alloc_reserved(node, NODE_NULL)
+    };
+    if let Some(idx) = idx
+    {
+        l.deferred.park(&mut l.arena, idx);
+    }
 }
 
 /// The free run a RAM Memory cap in `slot` describes, read from the kernel:
@@ -2959,7 +2974,6 @@ fn handle_shrink_region(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer
         // The region is committed and the length a smaller chunk multiple, so
         // the cut cannot be refused.
         let _ = l.shrink_region(rec, reg, new_len, quiescent);
-        coalesce(l);
     }
     answer.set_status(memmgr_errors::SUCCESS);
 }
@@ -2998,7 +3012,6 @@ fn handle_discard_range(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer
     recheck_deferred(l);
     // The range was checked above, so the discard cannot be refused.
     let _ = l.discard_range(rec, va, len, quiescent);
-    coalesce(l);
     answer.set_status(memmgr_errors::SUCCESS);
 }
 
@@ -3458,9 +3471,6 @@ fn handle_unregister_region(l: &mut MemLedger, req: &IpcMessage, answer: &mut An
     recheck_deferred(l);
     // Free the region and its chunk table, taking back each run on it.
     let _ = l.remove_region(rec, reg, quiescent);
-    // Restore contiguity across the reclaimed runs, so a register/unregister
-    // churn does not drift the run (and tracking-anchor) count up.
-    coalesce(l);
     answer.set_status(memmgr_errors::SUCCESS);
 }
 
@@ -5446,7 +5456,6 @@ fn signal_pressure(held: &mut Held, answer: &mut Answer)
     if now.level != PressureLevel::Normal && l.pool.listed_pages() > 0
     {
         l.pool.drain_caches(&mut l.arena);
-        coalesce(l);
     }
     if now.draw_open
     {
@@ -5928,7 +5937,6 @@ fn admit_attach(l: &mut MemLedger, rec: NodeIdx, len: u64, share: Share)
         {
             return Err(e);
         }
-        coalesce(l);
         l.admit_attach(rec, len, share, reserve)
     });
     let refused = if r.is_ok()
@@ -6146,16 +6154,10 @@ fn retire_objects(held: &mut Held, answer: &mut Answer)
     }
     answer.flush(held);
     let l: &mut MemLedger = held;
-    let mut any = false;
     while let Some((obj, own_va, pages)) = l.retiring_object()
     {
         let _ = drop_object_view(l, own_va, pages);
         let _ = l.retire_object(obj, quiescent);
-        any = true;
-    }
-    if any
-    {
-        coalesce(l);
     }
 }
 
@@ -7504,7 +7506,7 @@ fn add_cache() -> NodeIdx
 /// admission and draw reads, since no selection reaches it; G is released
 /// for its splits into chunk runs; under G again they are filed on the
 /// cache, and what a drain since, a refused split or a full arena leaves
-/// goes back to the pool, coalesced.
+/// goes back to the pool.
 fn refill_cache(held: &mut Held, answer: &mut Answer)
 {
     let cache = answer.cache;
@@ -7530,19 +7532,11 @@ fn refill_cache(held: &mut Held, answer: &mut Answer)
     };
     let mut runs = release_for(held, || refill.split(split));
     let l: &mut MemLedger = held;
-    l.pool
-        .end_refill(&mut l.arena, cache, bound, &mut runs, merge);
-    // Runs no slot took are filed once the arena grows, and coalesced as
-    // `end_refill` coalesced the ones it returned.
-    let mut inserted = false;
+    l.pool.end_refill(&mut l.arena, cache, bound, &mut runs);
+    // Runs no slot took are filed once the arena grows.
     while let Some(run) = runs.pop()
     {
         insert_run(l, run);
-        inserted = true;
-    }
-    if inserted
-    {
-        coalesce(l);
     }
 }
 

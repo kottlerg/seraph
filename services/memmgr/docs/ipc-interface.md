@@ -461,7 +461,8 @@ to record alongside the cap and forward in the eventual `PROCESS_DIED`.
 
 Procmgr signals process death. memmgr looks up the per-process tracking entry
 by badge, deletes the process's `REGISTER_PRESSURE` cap, takes back every
-Memory cap memmgr has issued to that process, and runs coalescing (see
+Memory cap memmgr has issued to that process, each run merging with its free
+neighbours as it joins the pool (see
 [`memory-pool.md`](memory-pool.md) §"Reclamation"). A frame another process
 can still reach, through a capability to it, a kernel object retyped from it,
 or a user mapping of it, waits on memmgr's deferred list rather than joining
@@ -573,16 +574,17 @@ AP-trampoline frame, and boot-module ELF sources. See
 |---|---|---|
 | 5 | `UNAUTHORIZED` | Caller is not procmgr; every transferred cap is deleted and none is counted |
 
-A procmgr donation always succeeds. memmgr validates each cap with
-`cap_info`; a cap that is not a Memory cap or lacks a required right is
-deleted and not counted. Each accepted cap is owned by memmgr for the rest of its life: it
-is added to `pool_total` (see Label 6) at its whole size, read with `cap_info`
-(a page count of any width), and placed in the free pool, coalescing where
-possible. When no arena node is free outside the arena's reserve and none can
-be carved, the run takes the reserved node; it stays owned and counted but
-out of circulation only when that reserve is already spent and the arena
-cannot grow (see [`memory-pool.md`](memory-pool.md) §"Free-Pool Data
-Structure").
+A procmgr donation always succeeds. memmgr validates each cap with `cap_info`; a
+cap that is not a Memory cap or lacks a required right is deleted and not
+counted. Each accepted cap is owned by memmgr for the rest of its life: it is
+added to `pool_total` (see Label 6) at its whole size, read with `cap_info` (a
+page count of any width), and placed in the free pool, coalescing where
+possible, or on the deferred list while another capability or a kernel object
+still reaches it (see [`memory-pool.md`](memory-pool.md) §"Pool Ingest"). When
+no arena node is free outside the arena's reserve and none can be carved, the
+run takes the reserved node; it stays owned and counted but out of circulation
+only when that reserve is already spent and the arena cannot grow (see
+[`memory-pool.md`](memory-pool.md) §"Free-Pool Data Structure").
 
 ### Label 6: `QUERY_POOL_STATUS`
 
@@ -601,7 +603,7 @@ universal — returns aggregate counts only, no caps and no state change.
 | data[1] | `kernel_reserved_bytes` — the fixed kernel reserve |
 | data[2] | `pool_total_bytes` — every page memmgr owns (free runs, in-use arenas, reap donations); monotonic |
 | data[3] | `free_bytes` — subset of `pool_total_bytes` in free runs, lent to no process |
-| data[4] | `deferred_bytes` — subset of `pool_total_bytes` reclaimed but held out of the free runs while another process can still reach it |
+| data[4] | `deferred_bytes` — subset of `pool_total_bytes` reclaimed or donated but held out of the free runs while another process can still reach it |
 | data[5] | `largest_free_bytes` — the largest single free run, the most one `REQUIRE_CONTIGUOUS` grant can take; 0 when the pool is empty |
 | data[6] | `reserve_bytes` — the system reserve: the free pages only a charge to a reserve node may take ([`memory-pool.md`](memory-pool.md) § Distribution policy) |
 | data[7] | `pressure` — the memory-pressure level: 0 `PRESSURE_NORMAL`, 1 `PRESSURE_LOW`, 2 `PRESSURE_CRITICAL`, at or below the growth floor ([`memory-pool.md`](memory-pool.md) § Memory pressure) |
@@ -656,9 +658,9 @@ reclamation. `free_bytes` (`data[3]`) is the byte count currently in free
 runs: it falls as `REQUEST_MEMORY_CAPS` lends pages and rises as
 `PROCESS_DIED`, `RELEASE_MEMORY_CAPS`, `UNREGISTER_REGION`, `SHRINK_REGION`
 and `DISCARD_RANGE` return them. `deferred_bytes` (`data[4]`) is the byte
-count those took back but
-hold on the deferred list, because another process can still reach the
-frames (see [`memory-pool.md`](memory-pool.md) §"Reclamation"); it falls as
+count those took back, and `DONATE_MEMORY_CAPS` gave, but hold on the
+deferred list, because another process can still reach the frames (see
+[`memory-pool.md`](memory-pool.md) §"Reclamation"); it falls as
 a later recheck moves them to the free runs. A caller asserting that a dead
 process's pages were reclaimed polls `data[3] + data[9] - data[10]`, the
 free total net of eviction, back to its pre-spawn baseline, and `data[4]`

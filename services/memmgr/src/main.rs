@@ -4551,6 +4551,8 @@ fn back_fault_span(
         let aspace_cap = target.aspace_cap;
         let before = unmap.take();
         let all = window_jobs(runs.frames(), target.prot);
+        // The closure reads the runs and their maps where they lie.
+        let (runs_at, all_at) = (&runs, &all);
         let placing = release_for(held, move || {
             if let Err(e) = fill_run(fill, &frame, before, aspace_cap)
             {
@@ -4558,14 +4560,14 @@ fn back_fault_span(
             }
             // A further chunk's run whose zero fails ends the window there,
             // its run and those after it mapped nowhere.
-            let zeroed = runs
+            let zeroed = runs_at
                 .frames()
                 .iter()
                 .skip(1)
                 .take_while(|f| zero_run(f.cap_slot, u64::from(f.page_count)).is_ok())
                 .count()
                 .saturating_add(1);
-            let jobs = all.get(..zeroed).unwrap_or(&[]);
+            let jobs = all_at.get(..zeroed).unwrap_or(&[]);
             let mapped = run_map_jobs(aspace_cap, jobs, 0);
             (zeroed, mapped.map_err(|(index, e)| Placing::Map(index, e)))
         });

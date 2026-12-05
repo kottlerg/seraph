@@ -188,6 +188,8 @@ fn span_within(
     let mut r = Masks {
         pages: region_pages,
         backed,
+        recent: [(u64::MAX, 0); 2],
+        next: 0,
     };
     if page >= region_pages
     {
@@ -235,6 +237,13 @@ struct Masks<F>
 {
     pages: u64,
     backed: F,
+    /// The last two chunks read and their masks, `u64::MAX` for none: a
+    /// window reads the chunk below a fault for its neighbour and again for
+    /// the run behind it, and each read of the caller's is a walk of the
+    /// chunk table.
+    recent: [(u64, u16); 2],
+    /// The entry of `recent` the next read replaces.
+    next: usize,
 }
 
 impl<F: FnMut(u64) -> u16> Masks<F>
@@ -248,7 +257,22 @@ impl<F: FnMut(u64) -> u16> Masks<F>
         let valid = u16::MAX
             .checked_shr(DEMAND_CHUNK_PAGES.saturating_sub(in_region))
             .unwrap_or(0);
-        (self.backed)(chunk) & valid
+        let [a, b] = self.recent;
+        if a.0 == chunk
+        {
+            return a.1;
+        }
+        if b.0 == chunk
+        {
+            return b.1;
+        }
+        let mask = (self.backed)(chunk) & valid;
+        if let Some(at) = self.recent.get_mut(self.next)
+        {
+            *at = (chunk, mask);
+        }
+        self.next ^= 1;
+        mask
     }
 
     /// Whether page `page` holds data, `mask` being the mask of chunk

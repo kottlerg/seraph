@@ -3937,7 +3937,10 @@ struct SharedRun
 /// its chunk is unpinned and the turn's tail read for work
 /// ([`tail_due`]). The faulting process's stripe is held throughout. A fault
 /// it does not serve goes to an exclusive hold with nothing changed, so
-/// every decline, clamp and fault-around is [`handle_fault`]'s.
+/// every decline, clamp and fault-around is [`handle_fault`]'s. It takes no
+/// slot of memmgr's `CSpace`: its run's cap was made by the refill that
+/// filled the cache, under an exclusive hold, and its zero and map derive
+/// none, so the headroom read skips its turn ([`Answer::next_request`]).
 fn shared_fault(req: &IpcMessage, answer: &mut Answer, slot: usize) -> SharedFault
 {
     // A forged fault message's caps are deleted under the exclusive hold
@@ -6566,6 +6569,10 @@ struct Answer
     /// and handed to its exclusive hold ([`record_shared`], [`fault_region`]),
     /// cleared at each turn's start.
     found: Option<(NodeIdx, NodeIdx)>,
+    /// memmgr's used `CSpace` slots when the last receive returned, on a
+    /// one-CPU system ([`sole_receiver_cspace_used`]).
+    #[cfg(debug_assertions)]
+    used_at_receive: Option<u64>,
 }
 
 impl Answer
@@ -6591,6 +6598,8 @@ impl Answer
             cache: NODE_NULL,
             slots: SlotCache::EMPTY,
             found: None,
+            #[cfg(debug_assertions)]
+            used_at_receive: None,
         }
     }
 
@@ -6693,7 +6702,12 @@ impl Answer
     /// naming a cap the answer deletes, is sent and settled first
     /// ([`Self::flush`]), and G is released; a turn whose fault was served
     /// with G held shared ends with no hold and a reply that has neither. The
-    /// stripe is released next; a reply still set goes with the receive.
+    /// stripe is released next. After a turn that held G exclusively, the
+    /// headroom of memmgr's `CSpace` is read and, when it is short, topped up
+    /// ([`hold_cspace_headroom`]), the reply first sent alone; a turn served
+    /// under a shared hold alone takes no slot ([`shared_fault`]), so it
+    /// cannot have made the headroom short and skips the read. A reply still
+    /// set goes with the receive.
     ///
     /// # Errors
     /// [`ipc::serve::next_request_timeout`]'s.
@@ -6705,6 +6719,7 @@ impl Answer
         self_cspace: u64,
     ) -> Result<(), i64>
     {
+        let exclusive = held.is_some();
         if let Some(mut held) = held
         {
             if self.undo.is_some() || self.named.is_some()
@@ -6716,7 +6731,17 @@ impl Answer
             drop(held);
         }
         self.stripe = None;
-        if cspace_short(self_cspace)
+        #[cfg(debug_assertions)]
+        if !exclusive
+            && let Some(before) = self.used_at_receive
+            && let Some(now) = sole_receiver_cspace_used(self_cspace)
+        {
+            debug_assert!(
+                now <= before,
+                "a turn served under a shared hold of G took a CSpace slot"
+            );
+        }
+        if exclusive && cspace_short(self_cspace)
         {
             // As a tail step with work to do, the top-up sends the reply
             // first, alone.
@@ -6724,7 +6749,7 @@ impl Answer
             hold_cspace_headroom(self_cspace);
         }
         // SAFETY: as in flush.
-        unsafe {
+        let got = unsafe {
             ipc::serve::next_request_timeout(
                 self.ep,
                 &mut self.reply,
@@ -6732,7 +6757,12 @@ impl Answer
                 timeout_ms,
                 req,
             )
+        };
+        #[cfg(debug_assertions)]
+        {
+            self.used_at_receive = sole_receiver_cspace_used(self_cspace);
         }
+        got
     }
 
     /// After a send: run the undo of a reply that was not delivered, and drop
@@ -6801,17 +6831,37 @@ fn cspace_headroom(self_cspace: u64) -> u64
 /// in `pool_total` as memmgr-owned metadata. memmgr cannot ask anyone else
 /// for this memory, which is why it funds itself from its own pool. A
 /// failed top-up (no contiguous run, or the augment refused) is retried
-/// before the next receive; a refused augment returns the frame to the pool.
+/// after the next turn that holds G exclusively; a refused augment returns
+/// the frame to the pool.
 ///
-/// The headroom is read with G released, after the turn's request and tail
-/// have taken their slots and before the next receive
+/// The headroom is read with G released, after a turn that held G
+/// exclusively has taken its slots and before its thread's next receive
 /// ([`Answer::next_request`], [`cspace_short`]), so a turn holds G across
-/// none of its reads; G is taken here only for a top-up.
+/// none of its reads; G is taken here only for a top-up. Only such a turn
+/// takes slots: one served under a shared hold of G alone takes none
+/// ([`shared_fault`]).
 fn hold_cspace_headroom(self_cspace: u64)
 {
     let mut held = lock_ledger();
     top_up_cspace(&mut held, self_cspace);
     signal_limits(&mut held);
+}
+
+/// memmgr's used `CSpace` slots (`CAP_INFO_CSPACE_USED`) on a system of one
+/// CPU, `None` on a larger one. With one CPU the main thread is memmgr's only
+/// receive thread ([`start_receive_threads`]), so between its receive and
+/// its next nothing but its own turn adds a slot; a revocation by another
+/// process may remove one. A debug build checks with it that a turn served
+/// under a shared hold of G alone takes no slot ([`Answer::next_request`]).
+#[cfg(debug_assertions)]
+fn sole_receiver_cspace_used(self_cspace: u64) -> Option<u64>
+{
+    let cpus = syscall::system_info(syscall_abi::SystemInfoType::CpuCount as u64).ok()?;
+    if cpus != 1
+    {
+        return None;
+    }
+    syscall::cap_info(self_cspace, syscall_abi::CAP_INFO_CSPACE_USED).ok()
 }
 
 /// Whether memmgr's own `CSpace` `self_cspace` is below the headroom

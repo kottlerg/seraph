@@ -2240,10 +2240,11 @@ back on every reply, and delete it only when that reply cannot reach the caller.
 `cap[0]` and delete it on every path, `NODE_REGISTER_LIMIT` its `cap[1]`, and `MARK_CHECKPOINT` both
 of its caps. An attached cap therefore never outlives the call that carried it unless memmgr takes
 ownership of it, so no client can grow memmgr's `CSpace` by attaching caps. memmgr funds that growth
-from its own pool before every receive ([`memory-pool.md`](memory-pool.md#cspace-headroom) § CSpace
-headroom), so caps it kept would cost the pool a slot page per `CSPACE_SLOTS_PER_PAGE` of them
-rather than wedge its receive threads; `QUERY_POOL_STATUS` `data[19]` counts its used slots, which
-svctest's stray-cap flood reads around each case.
+from its own pool after every turn that can take a slot
+([`memory-pool.md`](memory-pool.md#cspace-headroom) § CSpace headroom), so caps it kept would cost
+the pool a slot page per `CSPACE_SLOTS_PER_PAGE` of them rather than wedge its receive threads;
+`QUERY_POOL_STATUS` `data[19]` counts its used slots, which svctest's stray-cap flood reads around
+each case.
 
 ---
 

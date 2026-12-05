@@ -117,9 +117,11 @@ Allocation Contract").
   [`docs/ipc-interface.md`](docs/ipc-interface.md) § Labels 27 to 29 and § Label 30).
 - **Coalescing** — fold adjacent free pages back into larger contiguous
   Memory caps via reverse-`memory_split`, sustaining the success rate of
-  `REQUIRE_CONTIGUOUS` requests as the pool fragments. Runs after every
-  reclamation (death, release, unregister), so reclaimed runs rejoin their
-  physical neighbours instead of accumulating as discrete parked runs (see
+  `REQUIRE_CONTIGUOUS` requests as the pool fragments. Each run merges with
+  its free neighbours as it joins the pool, whatever brings it back (a
+  reclamation, a return, a donation, a drained cache, a deferred recheck), so
+  freed runs never accumulate as discrete parked runs and no pass walks the
+  pool (see
   [`docs/memory-pool.md`](docs/memory-pool.md) §"Coalescing").
 
 ## What memmgr deliberately does NOT do

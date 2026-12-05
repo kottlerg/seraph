@@ -233,6 +233,12 @@ mod tests
         false
     }
 
+    /// A pool merge that accepts every pair.
+    const fn accept_merge(_: u64, _: u64) -> bool
+    {
+        true
+    }
+
     /// Every run costs one unit.
     fn unit(_: &FreeRun) -> u64
     {
@@ -288,6 +294,33 @@ mod tests
         );
         assert_eq!((d.pages(), d.run_count()), (0, 0));
         assert_eq!(pool.free_pages(), 10);
+    }
+
+    // Defect caught: a run parked while the kernel refused its merges (a
+    // donated run another cap still reached, charged to no budget node) that
+    // the recheck pools without merging it into its free neighbour.
+    #[test]
+    fn a_run_the_recheck_pools_merges_with_its_free_neighbour()
+    {
+        let mut a = arena();
+        let mut pool = FreePool::new(accept_merge);
+        let mut d = DeferredList::new();
+        // Cap 1's 256 pages end where cap 2's run, parked, starts.
+        let below = FreeRun {
+            cap_slot: 1,
+            page_count: 256,
+            phys_base: 0x10_0000,
+        };
+        pool.push(&mut a, below).unwrap();
+        park_run(&mut a, &mut d, 2, 3);
+        let free = a.free_count();
+        assert_eq!(
+            d.recheck(&mut a, &mut pool, RecheckBudget::UNBOUNDED, unit, |_| true),
+            3
+        );
+        assert_eq!((pool.free_pages(), pool.run_count()), (259, 1));
+        // The parked run's slot went with the merge.
+        assert_eq!(a.free_count(), free + 1);
     }
 
     #[test]

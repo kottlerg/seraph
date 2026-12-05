@@ -49,7 +49,14 @@ sources, reclaim scratch, AP trampoline; see
 [`services/init/docs/bootstrap.md`](../../init/docs/bootstrap.md#handover)
 §"Handover"). Both entry points feed the same free
 pool, so every pool frame is uniform anonymous RAM: a consumer may map any of
-it read-only, read-write, or read-execute (W^X still enforced at map time).
+it read-only, read-write, or read-execute (W^X still enforced at map time). A
+donated run joins the pool only when memmgr's cap is the only reference to its
+Memory object and none of its bytes is retyped (the first three reads of the
+quiescence check, [Reclamation](#reclamation)), as a reclaimed frame does; one
+that another capability (devmgr's derivation of a boot module's source) or a
+kernel object init retyped still reaches waits on the deferred list, charged to
+no budget node, until a recheck finds it quiescent, since the kernel refuses its
+merges until then ([Coalescing](#coalescing)).
 This requires each pool frame's Memory cap to carry **WRITE, EXECUTE,
 RETYPE, and PHYS** rights — memmgr derives the R/RW/RX inner from the pooled
 outer on demand and `cap_derive` only narrows rights, so a frame whose outer
@@ -1003,7 +1010,8 @@ from the budget node they were charged to. Any other frame joins the **deferred 
 descriptor node is rewritten into a run node in place, as a pooled frame's is, so reclamation still
 never allocates and cannot fail. A deferred run is owned by memmgr and counted in `pool_total`, lent
 to no process, and never granted; it keeps its budget node and stays charged to it until a recheck
-pools it (§ Distribution policy). Before every `PROCESS_DIED`, `RELEASE_MEMORY_CAPS`, and
+pools it (§ Distribution policy), and a donated run, charged to none, waits the same way (§ Pool
+Ingest). Before every `PROCESS_DIED`, `RELEASE_MEMORY_CAPS`, and
 `UNREGISTER_REGION`, and before any selection from the free pool fails (a `REQUEST_MEMORY_CAPS`
 grant, a demand fault's run, or memmgr's own arena, index, page-table, or `CSpace` growth), memmgr
 rechecks the deferred list, oldest run first, after a failed selection has drained the receive

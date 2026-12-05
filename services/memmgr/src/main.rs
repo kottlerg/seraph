@@ -21,8 +21,8 @@
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use free_pool::{
     ArenaLayout, Attachment, CHUNK_BYTES, ChargeError, Commit, CommitNeed, DEMAND_CHUNK_PAGES,
-    DemandRegion, Evict, Fit, FrameDesc, FreeRun, Grant, Ledger, MAX_GRANT_RUNS, NO_MAX,
-    NO_REGION_ID, NODE_NULL, Node, NodeError, NodeHandle, NodeIdx, NodeSpec, PROCESS_SLOTS,
+    DeferredRun, DemandRegion, Evict, Fit, FrameDesc, FreeRun, Grant, Ledger, MAX_GRANT_RUNS,
+    NO_MAX, NO_REGION_ID, NODE_NULL, Node, NodeError, NodeHandle, NodeIdx, NodeSpec, PROCESS_SLOTS,
     PT_DONATION_PAGES, PressureBits, PressureLevel, PressureState, RecheckBudget, RegionError,
     ResidentPath, ResizeError, SLOT_CACHE_SLOTS, SUB_NODE_SLOTS, SealError, SelectError, Share,
     SlotCache, SlotStore, WordStore, ZERO_FRAME_SPAN, arena::Slot, chunk::table_height,
@@ -1048,6 +1048,15 @@ const DEFERRED_RECHECK_WINDOWS: u64 = 256;
 /// fails answers no, so the run waits rather than joining the pool.
 fn quiescent(run: &FreeRun) -> bool
 {
+    held_alone(run) && unmapped(run.cap_slot, run.page_count)
+}
+
+/// The reads of [`quiescent`] before the mappings: memmgr's cap in `run` is
+/// the only reference to its Memory object, covers the run's pages, and has
+/// no byte retyped. A run that passes is one the kernel merges with an
+/// adjacent sibling run of the same rights; a query that fails answers no.
+fn held_alone(run: &FreeRun) -> bool
+{
     let Some(bytes) = run.page_count.checked_mul(PAGE_SIZE)
     else
     {
@@ -1056,7 +1065,6 @@ fn quiescent(run: &FreeRun) -> bool
     syscall::cap_info(run.cap_slot, syscall::CAP_INFO_SOLE_REFERENCE) == Ok(1)
         && syscall::cap_info(run.cap_slot, syscall::CAP_INFO_MEMORY_SIZE) == Ok(bytes)
         && syscall::cap_info(run.cap_slot, syscall::CAP_INFO_MEMORY_AVAILABLE) == Ok(bytes)
-        && unmapped(run.cap_slot, run.page_count)
 }
 
 /// Whether no address space maps any of the first `pages` pages of the
@@ -1809,6 +1817,12 @@ fn grant_rights(badge: u64) -> u64
 /// the inner derivations already minted.
 fn rollback_grant(l: &mut MemLedger, grant: &Grant, inner: &[u64])
 {
+    // The copies go first: a run joins the pool merging with its neighbours,
+    // which the kernel refuses while another slot names the run's object.
+    for &slot in inner
+    {
+        let _ = syscall::cap_delete(slot);
+    }
     for &(o, p, phys) in grant.entries()
     {
         insert_run(
@@ -1819,10 +1833,6 @@ fn rollback_grant(l: &mut MemLedger, grant: &Grant, inner: &[u64])
                 phys_base: phys,
             },
         );
-    }
-    for &slot in inner
-    {
-        let _ = syscall::cap_delete(slot);
     }
 }
 
@@ -2417,7 +2427,7 @@ fn handle_donate_memory_caps(
         accepted_caps = accepted_caps.saturating_add(1);
         accepted_pages = accepted_pages.saturating_add(run.page_count);
         pool_total_add(run.page_count);
-        insert_run(l, run);
+        take_donated(l, run);
     }
     let reply = IpcMessage::builder(memmgr_errors::SUCCESS)
         .word(0, u64::from(accepted_caps))
@@ -2425,6 +2435,40 @@ fn handle_donate_memory_caps(
         .word(2, pool_total_pages())
         .build();
     answer.set(reply);
+}
+
+/// Place a donated run: in the free pool when memmgr's cap is the only
+/// reference to its Memory object and none of its bytes is retyped
+/// ([`held_alone`]), else on the deferred list, charged to no budget node,
+/// until a recheck finds it quiescent. A donated run can still be reached
+/// (devmgr's derivation of a boot module's source, or a kernel object init
+/// retyped that outlives it), and the kernel refuses its merges until then,
+/// so it waits where a recheck pools it, merging it as it joins. With no slot
+/// for the deferred run, even the reserve, it stays owned and counted in
+/// `pool_total` but out of circulation.
+fn take_donated(l: &mut MemLedger, run: FreeRun)
+{
+    if held_alone(&run)
+    {
+        insert_run(l, run);
+        return;
+    }
+    let node = Node::Deferred(DeferredRun {
+        run,
+        budget: NODE_NULL,
+    });
+    let idx = if ensure_slots(l, 1)
+    {
+        l.arena.alloc(node, NODE_NULL)
+    }
+    else
+    {
+        l.arena.alloc_reserved(node, NODE_NULL)
+    };
+    if let Some(idx) = idx
+    {
+        l.deferred.park(&mut l.arena, idx);
+    }
 }
 
 /// The free run a RAM Memory cap in `slot` describes, read from the kernel:

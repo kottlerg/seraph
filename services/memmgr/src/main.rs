@@ -6211,9 +6211,10 @@ fn unseal(l: &mut MemLedger, rec: NodeIdx, obj: NodeIdx)
 /// `SEAL_OBJECT_MAX_GRANTS` runs, and a turn queues one at most: a request
 /// drops the last name of one object at most, and a teardown's batch ends at
 /// the step that queues one (`free_pool::Ledger::teardown`). Run with G held
-/// from the request's handling on, before the reply is sent, and again after
-/// a reply's undo, so no request after the one that dropped an object's last
-/// name finds its frames still charged.
+/// from the request's handling on, before the reply is sent, and again right
+/// after the undo of a reply that was not delivered, at whichever step sent
+/// it ([`Answer::settle`]), so no request after the one that dropped an
+/// object's last name finds its frames still charged.
 fn retire_objects(l: &mut MemLedger)
 {
     while let Some((obj, own_va, pages)) = l.take_retiring()
@@ -6243,8 +6244,6 @@ fn retire_step(held: &mut Held, answer: &mut Answer)
         return;
     }
     answer.flush(held);
-    // An undo the reply ran may have queued an object.
-    retire_objects(held);
     let _ = held.retire_released(TEARDOWN_STEPS, |cap, bits| {
         let _ = syscall::notification_send(cap, bits);
     });
@@ -6799,8 +6798,6 @@ impl Answer
             if self.undo.is_some() || self.named.is_some()
             {
                 self.flush(&mut held);
-                // An undo the reply ran may have queued an object.
-                retire_objects(&mut held);
             }
             signal_limits(&mut held);
             // G before the stripe: the reverse of the order they are taken in.
@@ -6826,15 +6823,17 @@ impl Answer
         }
     }
 
-    /// After a send: run the undo of a reply that was not delivered, and drop
-    /// it otherwise, and delete the cap the reply named; then release the
-    /// request's stripe.
+    /// After a send: run the undo of a reply that was not delivered, and
+    /// retire whole any memory object it queued ([`retire_objects`]), whichever
+    /// step of the tail sent the reply; drop the undo otherwise; delete the
+    /// cap the reply named; then release the request's stripe.
     fn settle(&mut self, l: &mut MemLedger)
     {
         if let Some(undo) = self.undo.take()
             && self.reply.undelivered()
         {
             undo.run(l);
+            retire_objects(l);
         }
         if let Some(cap) = self.named.take()
         {

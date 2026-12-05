@@ -862,10 +862,11 @@ one receive's return to the next receive, in this order:
 2. **Retire.** The memory object the request queued, one at most, retires whole before the reply,
    with G held from the request's handling on: memmgr's view of it is unmapped, its span given back
    and its frames retired (§ Memory objects, Release), at most `SEAL_OBJECT_MAX_GRANTS` (63) of
-   them, so no later request finds them charged; an object a reply's undo queues retires right after
-   the undo the same way. Then, after the reply, one batch of at most `TEARDOWN_STEPS` (64) holders
-   of node handle states dropped with holders are each sent their donation-end Notification and
-   their link freed (§ Distribution policy, Charged grants). What is left waits for the next turn.
+   them, so no later request finds them charged. An object a reply's undo queues retires the same
+   way right after the undo, at whichever step sent the reply. Then, after the reply, one batch of
+   at most `TEARDOWN_STEPS` (64) holders of node handle states dropped with holders are each sent
+   their donation-end Notification and their link freed (§ Distribution policy, Charged grants).
+   What is left waits for the next turn.
 3. **Eviction.** The compression jobs the worker marked done are drained, and a slice of the clock
    runs when one is due (§ Eviction).
 4. **Pressure signal.** The level and the draw room are recomputed, and every registrant signalled

@@ -16,9 +16,11 @@
 //! the child's grants stop at it with `LIMIT`, that the limit event arrives,
 //! that lowering the max below the usage reclaims nothing and refuses the next
 //! grant, and that the handle, and a sub-node's made through it, are refused
-//! at the reply of the child's destroy. Last, it destroys children that have
-//! exited, each as procmgr's reaper may be reaping it, and checks that each
-//! child's handle is refused at the destroy's reply.
+//! at the reply of the child's destroy. It nests sub-nodes until memmgr
+//! refuses the next with `LIMIT` at `memmgr_labels::MAX_NODE_DEPTH`, and checks
+//! that the release of the deepest frees the whole chain. Last, it destroys
+//! children that have exited, each as procmgr's reaper may be reaping it, and
+//! checks that each child's handle is refused at the destroy's reply.
 
 use std::os::seraph::startup_info;
 use std::time::{Duration, Instant};
@@ -108,6 +110,7 @@ fn node_handles_phase(_: &Caps)
     own_sub_node();
     child_node();
     shared_sub_node();
+    depth_bound();
     reaped_children_destroyed();
 }
 
@@ -387,6 +390,89 @@ pub(super) fn release_refused(handle: u64, what: &str)
         reply.label
     );
     let _ = syscall::cap_delete(handle);
+}
+
+/// A chain of sub-nodes made down from one of svctest's own, each through the
+/// handle of the one above, which is then released, until memmgr refuses the
+/// next with `LIMIT`: a budget chain holds at most
+/// `memmgr_labels::MAX_NODE_DEPTH` nodes. Each node holds the page of its
+/// child's slots, and the release of the deepest frees the whole chain below
+/// the top.
+fn depth_bound()
+{
+    let depth = memmgr_labels::MAX_NODE_DEPTH;
+    let reply = expect(
+        startup_info().memmgr_endpoint,
+        memmgr_labels::CREATE_SUB_NODE,
+        &[NO_MAX],
+        memmgr_errors::SUCCESS,
+        "CREATE_SUB_NODE for the deep chain",
+    );
+    let top = handle_of(&reply, "CREATE_SUB_NODE for the deep chain");
+    let mut last = top;
+    let mut below = 0u32;
+    loop
+    {
+        let reply = call(
+            last,
+            &IpcMessage::builder(memmgr_labels::NODE_CREATE)
+                .word(0, NO_MAX)
+                .build(),
+            "NODE_CREATE down the deep chain",
+        );
+        if reply.label == memmgr_errors::LIMIT
+        {
+            assert!(
+                reply.caps().is_empty(),
+                "NODE_CREATE refused at the depth bound carried a cap"
+            );
+            break;
+        }
+        assert_eq!(
+            reply.label,
+            memmgr_errors::SUCCESS,
+            "NODE_CREATE {below} nodes below the deep chain's top: memmgr replied {}",
+            reply.label
+        );
+        let next = handle_of(&reply, "NODE_CREATE down the deep chain");
+        below = below.saturating_add(1);
+        assert!(
+            below < depth,
+            "NODE_CREATE made {below} nodes below a sub-node of svctest, past MAX_NODE_DEPTH ({depth})"
+        );
+        if last != top
+        {
+            expect(
+                last,
+                memmgr_labels::NODE_RELEASE,
+                &[],
+                memmgr_errors::SUCCESS,
+                "NODE_RELEASE down the deep chain",
+            );
+            let _ = syscall::cap_delete(last);
+        }
+        last = next;
+    }
+    // svctest's own node sits a few levels below the top of the tree.
+    assert!(
+        below > depth / 2,
+        "NODE_CREATE was refused {below} nodes below a sub-node of svctest, far short of MAX_NODE_DEPTH ({depth})"
+    );
+    assert_eq!(
+        node_usage(top, "NODE_QUERY_USAGE of the deep chain's top"),
+        (1, NO_MAX, u64::from(below)),
+        "the deep chain's nodes do not each hold the page of their child's slots"
+    );
+    release_refused(last, "the deep chain's deepest sub-node");
+    assert_eq!(
+        node_usage(
+            top,
+            "NODE_QUERY_USAGE of the deep chain's top after its release"
+        ),
+        (0, NO_MAX, 0),
+        "the release of the deepest sub-node did not free the chain"
+    );
+    release_refused(top, "the deep chain's top");
 }
 
 /// A child created with `CREATE_NODE_HANDLE`, controlled through its node

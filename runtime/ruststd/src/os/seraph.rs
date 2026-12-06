@@ -3640,7 +3640,8 @@ pub mod fs {
     ///
     /// # Errors
     /// `QuotaExceeded` when the max of this process's node, or of an
-    /// ancestor's, refuses the session's first page; `OutOfMemory` when
+    /// ancestor's, refuses the session's first page, or when this process's
+    /// node is already `MAX_NODE_DEPTH` deep; `OutOfMemory` when
     /// memmgr cannot make the session's node; the error of a failed
     /// `FS_SESSION`, or of the kernel's inquiry about `node_cap`:
     /// `StaleNetworkFileHandle` when its slot holds no capability (a node an

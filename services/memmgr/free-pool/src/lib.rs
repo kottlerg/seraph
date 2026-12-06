@@ -39,7 +39,6 @@ pub mod ledger;
 pub mod lock;
 #[cfg(test)]
 mod lock_model;
-pub mod object_va;
 pub mod pool;
 pub mod pressure;
 #[cfg(test)]
@@ -75,7 +74,6 @@ pub use ledger::{
     SUB_NODE_SLOTS, SWEEP_SPAN_CHUNKS, SealError, SectionState, SwapError, Teardown,
     TeardownBudget, Victim, region_slots,
 };
-pub use object_va::ObjectVa;
 pub use pool::{
     CACHE_CHUNKS_MAX, CACHE_POOL_SHARE, CacheFill, Fit, FreePool, Grant, GrantEntry,
     MAX_GRANT_RUNS, MAX_NODES, NODE_NONE, NodeOrder, Refill, RefillRuns, SelectError, cache_bound,

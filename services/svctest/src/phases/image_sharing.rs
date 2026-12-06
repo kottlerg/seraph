@@ -11,9 +11,9 @@
 //! svctest spawns `image-sharing` children of its own binary, each of which
 //! prints its image base and waits for a line on stdin. A text write of a
 //! page a default child has run is refused `InvalidState`, since the page is
-//! the image object's, which memmgr's own view maps too; the same write is
-//! made on a child created with a private image and on a pinned one, whose
-//! text is their own. On a text page the default child has not run, which is
+//! the image object's, which memmgr maps with the kernel's shared-text mark;
+//! the same write is made on a child created with a private image and on a
+//! pinned one, whose text is their own. On a text page the default child has not run, which is
 //! not present, a plain read fails and `ipc::read_mem_resident` reads
 //! svctest's own bytes there. A breakpoint written on another such page is
 //! refused `InvalidAddress`, then made after `MAKE_PRIVATE` and read back,

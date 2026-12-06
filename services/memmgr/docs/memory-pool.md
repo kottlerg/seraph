@@ -692,10 +692,9 @@ carved from its own pool:
   page (see [Free-Pool Data Structure](#free-pool-data-structure)).
 
 Arena pages lie in two zones of memmgr's address space. The low zone runs from
-a per-boot drawn base (ASLR) up to the object zone, the 64 GiB below the lowest
-bootstrap window `shared/process-layout` draws where memmgr maps its own view of
-the memory objects' frames ([Memory objects](#memory-objects)), past the std heap
-and reservation-arena zones, which memmgr, having no std runtime, does not use.
+a per-boot drawn base (ASLR) up to the lowest bootstrap window
+`shared/process-layout` draws, past the std heap and reservation-arena zones,
+which memmgr, having no std runtime, does not use.
 The high zone continues above the shared 2^38 layout ceiling and exists only where the boot's paging
 mode has a wider user half (x86-64 4- or 5-level paging, Sv48, Sv57); under Sv39 the
 kernel refuses the map and the arena ends with the low zone, which outlasts any
@@ -703,7 +702,7 @@ RAM such a machine holds. Growth stops when neither zone has a page left or RAM
 is exhausted, surfaced as `QUOTA`.
 
 Each page memmgr maps in its own `AddressSpace` (an arena or index page, a page of a window it
-clears or copies through, its own view of an object's frames) can need new page-table pages there,
+clears or copies through) can need new page-table pages there,
 taken from the page-table pool init seeds at creation. When the kernel reports that pool
 exhausted, memmgr funds it from its own free pool: it donates a contiguous run of
 `ASPACE_TOPUP_PAGES` (4) frames, or two when no such run is free, with augment-mode
@@ -712,10 +711,10 @@ its own reference), and retries the map. memmgr makes each map one leaf-table wi
 the 512 pages (2 MiB) one leaf page table maps under every paging mode, and funds each window at
 most `PT_FUND_ROUNDS` (4) times. A window needs at most one new page table for each level below
 the root, four under 5-level paging and Sv57, and a donation adds at least one, so a map of any
-length, the own view of a grant that spans many leaf tables among them, maps while the pool can
-spare its page tables. The bound stays for the map a donation does not cure: the kernel also
-refuses a map with `OutOfMemory` for a frame already named by 2^31 - 1 mappings, and without a
-bound memmgr would turn its free pool into page tables no map uses. The window that fails ends its
+length maps while the pool can spare its page tables. The bound stays for the map a donation does
+not cure: the kernel also refuses a map with `OutOfMemory` for a frame already named by 2^31 - 1
+mappings, and without a bound memmgr would turn its free pool into page tables no map uses. The
+window that fails ends its
 map, which then unmaps every page it mapped, so a failed map costs at most four donations and
 leaves none of its span mapped. Like arena pages, donated frames leave the free pool for good and
 stay in `pool_total` as memmgr-owned metadata. A receive thread's chunk window ([Receive
@@ -947,9 +946,12 @@ grant's zero, which no other memmgr thread waits on, about a second at `GRANT_RE
 a batch, a span or an index: a run joins the pool's ordered index in O(log P), merged with its
 neighbours there; a teardown runs in batches of `TEARDOWN_STEPS`, and a region's unmap and cut in
 spans of `REGION_SPAN_CHUNKS`; a grant is found by its region id through the grant index; a size
-class's walk and a record's lists are bounded or indexed. The longest is a seal's map of memmgr's
-whole view of an object, and that view's unmap, one kernel call each over at most the object zone's
-2^24 pages, about a second at an assumed 50 ns a page; #2063 removes both.
+class's walk and a record's lists are bounded or indexed; a walk of a budget chain (a charge, its
+admission and a fault's reservation, a resident count, a reclaim rate or floor, a limit event, the
+free of a chain) visits at most `MAX_NODE_DEPTH` (256) nodes (§ Distribution policy), reading at
+most 8 slots a node, so an eviction slice's 512 rate walks read at most about 655 000 slots, about
+7 ms at an assumed 10 ns a slot; a seal maps nothing, and an object's retire unmaps nothing
+([Memory objects](#memory-objects)).
 
 ---
 
@@ -1103,9 +1105,9 @@ one receive's return to the next receive, in this order:
    and a `SWAP_RESTORE` for its move to the chunk's process's stripe and its open of the slot's
    bytes (§ Disk tier, Read-back).
 2. **Retire.** The memory object the request queued, one at most, retires whole before the reply,
-   with G held from the request's handling on: memmgr's view of it is unmapped, its span given back
-   and its frames retired (§ Memory objects, Release), at most `SEAL_OBJECT_MAX_GRANTS` (63) of
-   them, so no later request finds them charged. An object a reply's undo queues retires the same
+   with G held from the request's handling on: its frames retire (§ Memory objects, Release), at
+   most `SEAL_OBJECT_MAX_GRANTS` (63) of them, so no later request finds them charged. An object a
+   reply's undo queues retires the same
    way right after the undo, at whichever step sent the reply. Then, after the reply, one batch of
    at most `TEARDOWN_STEPS` (64) holders of node handle states dropped with holders are each sent
    their donation-end Notification and their link freed (§ Distribution policy, Charged grants).
@@ -1499,21 +1501,26 @@ userspace RAM, is the distributor. The kernel accounts; memmgr decides which cha
 
 **Budget nodes.** memmgr charges every page it lends to a process to a budget node, a memmgr object
 separate from the process record. A node has a parent link, an optional max in pages, and a charge
-counter for its subtree: the pages charged to the node and to every node below it. A process record
-points at a node; nothing assumes one node per process. The charge covers each grant, demand-fault
-run of an uncommitted region and page-table donation memmgr accounts to the process ([Per-Process
-Tracking](#per-process-tracking)), each committed region's pages and what is left of its page-table
-reservation, charged whole when the region is committed whether or not its pages hold frames
-([Commit](#commit)), and each such run on the deferred list until it rejoins the free pool
+counter for its subtree: the pages charged to the node and to every node below it. A chain from a
+node to the top holds at most `MAX_NODE_DEPTH` (256) nodes, a top-level node being 1 deep: memmgr
+refuses a sub-node (`NODE_CREATE`, `CREATE_SUB_NODE`) or a process's node (`REGISTER_PROCESS`) under
+a node that deep with `LIMIT`, so every walk of a chain is bounded (§ Concurrency, Run limit).
+procmgr registers each child under its creator's node (Create-time ceiling, below), so the bound
+holds a spawn chain as well as nested sub-nodes; the deepest chain the default image makes, a
+program a session's shell starts with its file-session and read-session sub-nodes, is about 7. A
+process record points at a node; nothing assumes one node per process. The charge covers each grant,
+demand-fault run of an uncommitted region and page-table donation memmgr accounts to the process
+([Per-Process Tracking](#per-process-tracking)), each committed region's pages and what is left of
+its page-table reservation, charged whole when the region is committed whether or not its pages hold
+frames ([Commit](#commit)), and each such run on the deferred list until it rejoins the free pool
 ([Reclamation](#reclamation)), and the metadata charge of the arena slots the node's regions and
 sub-nodes keep ([Metadata Arena](#metadata-arena)). What memmgr draws from the pool for its own
 metadata (arena and index pages, its page tables and its `CSpace` growth) is charged to no node as
-pages. A node outlives its
-process while a node below it is alive, a run charged to it is on the deferred list, a grant another
-process holds is charged to it (Node handles, below), or a memory object's frames are charged to it
-([Memory objects](#memory-objects)), and its charge stays in its
-parent's subtree meanwhile, so a process cannot hand its frames to another
-process, die, and free its subtree's budget while the frames stay held.
+pages. A node outlives its process while a node below it is alive, a run charged to it is on the
+deferred list, a grant another process holds is charged to it (Node handles, below), or a memory
+object's frames are charged to it ([Memory objects](#memory-objects)), and its charge stays in its
+parent's subtree meanwhile, so a process cannot hand its frames to another process, die, and free
+its subtree's budget while the frames stay held.
 
 **Charging.** A charge is checked against the max of the node and of every ancestor. A request that
 would take a subtree over its max fails with `LIMIT`, distinct from the out-of-memory codes of
@@ -1873,34 +1880,18 @@ off the record's frame list onto the object's, in the order the request names th
 order of the object's pages. Each grant's link stays in the grant index, marked sealed, and is freed
 with its frame when the object retires. It seals only grants that pass the quiescence check
 ([Reclamation](#reclamation)), so no capability but memmgr's own reaches a sealed frame, no byte of
-it is retyped and no address space maps it: no process can write a frame once it is sealed. memmgr
-then maps its own view of the frames (Own view) before it records the seal. A
-phys-class caller is refused, since a device it programmed may still write the frames. The frames
-stay charged to the sealer's budget node, which the object names, until the object is freed;
-procmgr seals the image objects the instances of a binary share on a record of its own, its image
+it is retyped and no address space maps it: no process can write a frame once it is sealed. The
+seal maps nothing: each frame keeps its grant's descriptor, and every copy of it is the kernel's
+(Copies). A phys-class caller is refused, since a device it programmed may still write the frames.
+The frames stay charged to the sealer's budget node, which the object names, until the object is
+freed; procmgr seals the image objects the instances of a binary share on a record of its own, its
+image
 store ([services/procmgr/README.md](../../procmgr/README.md#image-sharing) § Image Sharing). The
 object is an arena node, found through the record index by the key of its handle
 ([ipc-interface.md](ipc-interface.md) § Object Handles) and listed on the sealer's record with its
 node handle states ([Per-Process Tracking](#per-process-tracking)). A seal whose reply does not
-reach the caller is undone: memmgr unmaps its view, and the frames go back onto the record's frame
-list under their region ids, their links losing the sealed mark.
-
-**Own view.** From the seal until the object is freed, memmgr maps each frame of the object
-read-only into its own address space, at a span of its object zone that holds the object's pages in
-their order, and records each page's address there in the frame's descriptor. The object zone is 64
-GiB of memmgr's address space just below the lowest bootstrap window `shared/process-layout` draws,
-so it exists under every paging mode, Sv39 included ([Metadata Arena](#metadata-arena)). Its spans
-come from a free pool of their own, which takes a span that holds an object's pages by the same
-best fit and merges a span given back with its free neighbours. A seal that finds no span is
-refused with `QUOTA`, and one whose map fails with `OUT_OF_MEMORY_BEST_EFFORT`, the part already
-mapped unmapped and its span given back. No copy reads the view (Copies). It is a leaf of each
-object frame that no process holds, so every object frame a process maps has at least two leaves:
-the kernel refuses a text write of `SYS_THREAD_WRITE_MEM` with `InvalidState` on a read-only page
-whose frame is mapped more than once ([docs/fault-handling.md](../../../docs/fault-handling.md) §
-Debugging), which keeps a holder of a process's thread from patching, through an executable
-attachment, a frame other processes map (Attach, Make private). The view's page tables are memmgr's
-own, taken as an arena page's are ([Metadata Arena](#metadata-arena)), about one page per 512 pages
-sealed at once, and kept for reuse when a view is unmapped.
+reach the caller is undone: the frames go back onto the record's frame list under their region ids,
+their links losing the sealed mark.
 
 **Copies.** Every copy of an object page is the kernel's, from memmgr's capability on the frame that
 holds it (`FrameDesc::cap_slot`; [Frame contents](#frame-contents)). An object's frames, and
@@ -1931,11 +1922,11 @@ request is answered `OUT_OF_MEMORY_BEST_EFFORT` ([ipc-interface.md](ipc-interfac
 its key leaves the index, so every handle is refused from then on. Each attachment holds a
 reference on the object, and the object is freed when it has neither. The request whose turn takes
 the last of them away, whichever it is, queues the object, and memmgr retires it whole in the
-retire step of that turn (§ Receive loop): it unmaps its own view, gives the span back to the
-object zone, and then each frame, at most `SEAL_OBJECT_MAX_GRANTS` of them, retires through the
-quiescence check as a reclaimed frame does, pooled and uncharged from the sealer's budget node, or
-deferred and still charged to it ([Reclamation](#reclamation)). A charge keeps a budget node
-alive, so the node outlives the sealer while the object's frames are charged to it.
+retire step of that turn (§ Receive loop): each frame, at most `SEAL_OBJECT_MAX_GRANTS` of them,
+retires through the quiescence check as a reclaimed frame does, pooled and uncharged from the
+sealer's budget node, or deferred and still charged to it ([Reclamation](#reclamation)). A charge
+keeps a budget node alive, so the node outlives the sealer while the object's frames are charged to
+it.
 
 **Attach.** `ATTACH_OBJECT` registers a region whose pages are the object's, from a first object
 page on, or the zero object's. An attachment is a committed region whose commitment names its
@@ -1955,9 +1946,13 @@ both, as a region may not be. An executable map needs a capability with the exec
 leaf mapped through one lets a text write of `SYS_THREAD_WRITE_MEM` change its frame while no other
 leaf maps it
 ([core/kernel/docs/memory-internals.md](../../../core/kernel/docs/memory-internals.md#leaf-grant)
-§ Leaf Grant): memmgr's own view is that other leaf for every object frame (Own view), so the write
-is refused while the page maps the object's frame. A zero-object attachment is never executable,
-since no view of memmgr's maps a zero frame.
+§ Leaf Grant). So memmgr maps an object's pages into an executable attachment with the kernel's
+shared-text mark, `MAP_SHARED_TEXT`
+([core/kernel/docs/syscalls.md](../../../core/kernel/docs/syscalls.md#sys_mem_map-16)
+§ `SYS_MEM_MAP` (16)), and the kernel refuses that write with `InvalidState` while the page maps
+the object's frame, however few leaves map it. An attachment that is not executable maps its origin
+through a capability with the map right alone (Faults), whose leaf the kernel refuses a text write
+already. A zero-object attachment is never executable.
 
 **Faults.** A read fault in an attachment, or a fetch fault in an executable one, maps its origin
 read-only, and executable in an executable attachment, over the part of the faulting page's chunk
@@ -1967,9 +1962,9 @@ maps them through a capability it derives from its own with the map right alone,
 right for an executable attachment, and deletes after the map; the kernel keeps the mapping. A leaf
 records the write and execute rights of the capability it was mapped through as its grant (§ Leaf
 Grant), so no leaf of an origin carries write, and `SYS_MEM_PROTECT` cannot make a frame others map
-writable; a text write, which an executable leaf's grant admits, the frame's other leaves refuse
-(Own view). A write to a private attachment gives the faulting page a page of its own, drawn from
-the commitment as a committed region's fault draws its run (Commit, Faults) and recorded on its
+writable; a text write, which an executable leaf's grant admits, the frame's shared-text mark
+refuses (Attach). A write to a private attachment gives the faulting page a page of its own, drawn
+from the commitment as a committed region's fault draws its run (Commit, Faults) and recorded on its
 chunk as any run is. For an object it is one page: the kernel copies the object page into it from
 the object frame (Copies), which leaves no byte to clear; memmgr unmaps
 the page's read-only leaf from the process, and maps the copy with the region's protection. For the
@@ -1984,10 +1979,10 @@ map that would take the count past it (core/kernel/docs/memory-internals.md §
 [Frame Map Table](../../../core/kernel/docs/memory-internals.md#frame-map-table-mmframe_maprs)),
 so a frame many address spaces map must stay under that count, or one attacher could make
 another's read fail. Each attachment maps a page of its origin at most once. An object takes at
-most `OBJECT_MAX_ATTACHMENTS` (2^30) attachments at once, and memmgr maps an object frame itself
-once, in its own view (Own view), so an object frame carries at most 2^30 + 1 leaves, and besides
-them one pin for each receive thread whose kernel copy reads the frame at once ([Frame
-contents](#frame-contents)), at most `MAX_CPUS`. Each
+most `OBJECT_MAX_ATTACHMENTS` (2^30) attachments at once, and memmgr maps no object frame itself,
+so an object frame carries at most 2^30 leaves, and besides them one pin for each receive thread
+whose kernel copy reads the frame at once ([Frame contents](#frame-contents)), at most `MAX_CPUS`.
+Each
 zero-object attachment maps one zero
 frame, which backs at most `ZERO_FRAME_SPAN` (2^30) pages of the attachments it is chosen for:
 memmgr chooses the fullest whose span still takes the attachment's pages, and takes a new one only
@@ -2002,7 +1997,7 @@ that still maps its origin a page of its own: the page a write fault in a privat
 gives it (Faults), a copy of the object page or a zeroed page for the zero object, mapped with the
 region's protection and recorded on its chunk. A debugger asks for it before it writes a
 breakpoint into text the process maps from an object: the write is refused while the page maps the
-object's frame (Own view), and once the page is the process's own it patches the process alone. A
+object's frame (Attach), and once the page is the process's own it patches the process alone. A
 private attachment promised its pages when it attached, and the copy draws one of them. A shared
 one promised none, so each copy first promises a page, admitted as a committed region's pages are
 against the free pages and the overcommit allowance outside `promised`, less the growth floor

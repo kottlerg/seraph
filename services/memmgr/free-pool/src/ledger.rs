@@ -1382,7 +1382,8 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     ///
     /// # Errors
     /// [`NodeError::Parent`] for a parent the node cannot take;
-    /// [`NodeError::NoSlot`] when the arena has fewer than the
+    /// [`NodeError::Depth`] for a parent already [`budget::MAX_NODE_DEPTH`]
+    /// deep; [`NodeError::NoSlot`] when the arena has fewer than the
     /// [`PROCESS_SLOTS`] free slots outside its reserve the record, its caps,
     /// its node of the record tree and its budget node take, or the index has
     /// no bucket storage. Nothing is left allocated then.
@@ -1751,7 +1752,8 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// # Errors
     /// [`NodeError::Parent`] when `parent` is not a budget node or `owner`
     /// holds no record, or a reserve sub-node is asked for with no max or
-    /// under a parent outside the reserve; [`NodeError::NoSlot`] when the arena has fewer than
+    /// under a parent outside the reserve; [`NodeError::Depth`] for a parent
+    /// already [`budget::MAX_NODE_DEPTH`] deep; [`NodeError::NoSlot`] when the arena has fewer than
     /// the [`SUB_NODE_SLOTS`] free slots outside its reserve the node and its
     /// handle state take, or the index has no bucket storage. Nothing changes
     /// then.
@@ -15066,6 +15068,43 @@ mod tests
         );
         assert_eq!(l.arena.free_count(), free);
         assert!(!l.key_in_use(KEY_A));
+    }
+
+    #[test]
+    fn a_node_at_the_depth_bound_takes_no_sub_node_or_process_and_leaks_nothing()
+    {
+        // A node takes `budget::NODE_SLOTS` slots, and each page holds 64.
+        let mut l = ledger_with_arena_pages(16);
+        let rec = l.insert_process(1, NodeSpec::TOP).unwrap();
+        let mut deepest = l.record(rec).unwrap().budget;
+        for _ in 1..budget::MAX_NODE_DEPTH
+        {
+            deepest = budget::create(
+                &mut l.arena,
+                NodeSpec {
+                    parent: deepest,
+                    max: NO_MAX,
+                    reserve: false,
+                },
+            )
+            .unwrap();
+        }
+        let free = l.arena.free_count();
+        let held = budget::node(&l.arena, deepest);
+        assert_eq!(
+            l.create_sub_node(rec, deepest, NO_MAX, KEY_A, Membership::Outside),
+            Err(NodeError::Depth)
+        );
+        assert!(!l.key_in_use(KEY_A));
+        let spec = NodeSpec {
+            parent: deepest,
+            max: NO_MAX,
+            reserve: false,
+        };
+        assert_eq!(l.insert_process(2, spec), Err(NodeError::Depth));
+        assert!(l.find(2).is_none());
+        assert_eq!(l.arena.free_count(), free);
+        assert_eq!(budget::node(&l.arena, deepest), held);
     }
 
     #[test]

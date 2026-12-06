@@ -2486,6 +2486,11 @@ fn handle_register_process(
             answer.set_status(memmgr_errors::INVALID_ARGUMENT);
             return;
         }
+        Err(NodeError::Depth) =>
+        {
+            answer.set_status(memmgr_errors::LIMIT);
+            return;
+        }
         Err(NodeError::NoSlot) =>
         {
             answer.set_status(memmgr_errors::TOO_MANY_PROCESSES);
@@ -6234,11 +6239,12 @@ fn handle_node_set_max(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer)
     answer.set(reply);
 }
 
-// The weight range the wire states is the one the ledger keeps.
+// The weight range and the depth bound the wire states are the ledger's.
 const _: () = assert!(
     memmgr_labels::NODE_WEIGHT_MIN == free_pool::budget::WEIGHT_MIN
         && memmgr_labels::NODE_WEIGHT_DEFAULT == free_pool::budget::WEIGHT_DEFAULT
         && memmgr_labels::NODE_WEIGHT_MAX == free_pool::budget::WEIGHT_MAX
+        && memmgr_labels::MAX_NODE_DEPTH == free_pool::budget::MAX_NODE_DEPTH
 );
 
 /// `NODE_SET_RECLAIM`: set the floor of the handle's node to `data[0]` pages
@@ -6344,6 +6350,11 @@ fn handle_create_sub_node(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answ
         Err(NodeError::Parent) =>
         {
             answer.set_status(memmgr_errors::INVALID_ARGUMENT);
+            return;
+        }
+        Err(NodeError::Depth) =>
+        {
+            answer.set_status(memmgr_errors::LIMIT);
             return;
         }
         Err(NodeError::NoSlot) =>
@@ -6470,7 +6481,8 @@ fn handle_node_register_limit(
             let label = match e
             {
                 NodeError::NoSlot => memmgr_errors::TOO_MANY_PROCESSES,
-                NodeError::Parent => memmgr_errors::INVALID_ARGUMENT,
+                // `set_limit` makes no node, so no depth refusal reaches here.
+                NodeError::Parent | NodeError::Depth => memmgr_errors::INVALID_ARGUMENT,
             };
             answer.set_status(label);
         }
@@ -6596,7 +6608,9 @@ fn handle_register_donation_end(
             let label = match e
             {
                 NodeError::NoSlot => memmgr_errors::QUOTA,
-                NodeError::Parent => memmgr_errors::INVALID_ARGUMENT,
+                // `set_donation_end` makes no node, so no depth refusal
+                // reaches here.
+                NodeError::Parent | NodeError::Depth => memmgr_errors::INVALID_ARGUMENT,
             };
             answer.set_status(label);
         }

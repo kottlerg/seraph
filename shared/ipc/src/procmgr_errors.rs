@@ -76,7 +76,8 @@ pub const END_QUEUE_PRESENT: u64 = 19;
 pub const SPACE_HELD: u64 = 20;
 /// A charge procmgr made for the request on a process's memmgr account (the
 /// child's for a create, the sender's for a request on its own account) was
-/// refused by the max of that account's budget node or of an ancestor
+/// refused by the max of that account's budget node or of an ancestor, or a
+/// child's `REGISTER_PROCESS` by the depth bound of the budget chain
 /// (`memmgr_errors::LIMIT`): the request asks for more than the node the
 /// creator chose allows, where `OUT_OF_MEMORY` is the system's own
 /// shortage. Nothing the request took is kept.

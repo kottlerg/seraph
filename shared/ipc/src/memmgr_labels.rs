@@ -862,6 +862,14 @@ pub const NODE_WEIGHT_DEFAULT: u32 = 100;
 /// as much above its floor.
 pub const NODE_WEIGHT_MAX: u32 = 10_000;
 
+/// The most budget nodes a chain holds, from a node to the top, both
+/// included: a top-level node is 1 deep. [`NODE_CREATE`] and
+/// [`CREATE_SUB_NODE`] under a node this deep, and [`REGISTER_PROCESS`] of a
+/// process whose node would go under one, are refused with
+/// `memmgr_errors::LIMIT`. procmgr registers each child under its creator's
+/// node, so this bounds a spawn chain as well as nested sub-nodes.
+pub const MAX_NODE_DEPTH: u32 = 256;
+
 /// [`QUERY_POOL_STATUS`] `data[7]`: the free pages no committed region is
 /// promised are at or above the low threshold.
 pub const PRESSURE_NORMAL: u64 = 0;

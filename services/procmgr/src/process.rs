@@ -629,7 +629,7 @@ pub struct ChildSched
 /// What memmgr's `REGISTER_PROCESS` reply gave procmgr for a child
 /// (`crate::register_with_memmgr`): the child-billed SEND cap, the child's
 /// memmgr badge, and the max its budget node took. A failed registration is
-/// [`MemmgrRegistration::NONE`].
+/// [`MemmgrRegistration::NONE`], with memmgr's refusal when memmgr refused it.
 #[derive(Clone, Copy)]
 pub struct MemmgrRegistration
 {
@@ -645,6 +645,9 @@ pub struct MemmgrRegistration
     /// node (`caps[1]` of the reply, with `REGISTER_NODE_HANDLE`); `0` for
     /// none.
     pub node_handle: u64,
+    /// memmgr's error code when it refused the registration, which the create
+    /// answers as [`process_table::memmgr_refusal`] does; `0` otherwise.
+    pub refusal: u64,
 }
 
 impl MemmgrRegistration
@@ -655,6 +658,7 @@ impl MemmgrRegistration
         badge: 0,
         max: u64::MAX,
         node_handle: 0,
+        refusal: 0,
     };
 }
 
@@ -3419,6 +3423,7 @@ pub fn create_process_from_bytes(
             badge: universals.memmgr_badge,
             max: universals.memmgr_max,
             node_handle: 0,
+            refusal: 0,
         },
         process_badge,
         universals.paging,

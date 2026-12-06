@@ -344,7 +344,8 @@ pub(crate) const CSPACE_RETYPE_PAGES: u64 = 7;
 /// the call moves to memmgr or this function deletes). On success returns the registration:
 /// the SEND cap slot, the child's memmgr badge, the max the node took after
 /// memmgr's clamp, and the node handle when asked for. On any failure (memmgr unwired, IPC error, a refused
-/// parent, OOM) returns [`process::MemmgrRegistration::NONE`].
+/// parent, OOM) returns [`process::MemmgrRegistration::NONE`], carrying memmgr's
+/// error code when memmgr refused the call.
 ///
 /// The cap slot lands in procmgr's `CSpace`; procmgr both:
 ///  * uses it for every per-child memory-cap allocation (so memmgr accounts
@@ -405,7 +406,10 @@ pub fn register_with_memmgr(
         {
             std::os::seraph::log!(warn: "memmgr refused the child's registration: label={label:#x}");
         }
-        return process::MemmgrRegistration::NONE;
+        return process::MemmgrRegistration {
+            refusal: label,
+            ..process::MemmgrRegistration::NONE
+        };
     }
     let Ok(reply) = reply
     else
@@ -432,6 +436,7 @@ pub fn register_with_memmgr(
         badge: reply.word(0),
         max: reply.word(1),
         node_handle,
+        refusal: 0,
     }
 }
 
@@ -3033,7 +3038,9 @@ fn create_child(
     let mms = process::MemmgrSendGuard::new(registration, ctx.memmgr_ep, ipc_buf);
     if mms.cap() == 0
     {
-        return Err(procmgr_errors::OUT_OF_MEMORY);
+        // `LIMIT` when the creator's node is as deep as a budget chain goes
+        // (`memmgr_labels::MAX_NODE_DEPTH`); out of memory otherwise.
+        return Err(process_table::memmgr_refusal(registration.refusal));
     }
 
     // A restore's checkpoint, read through a window on the child's account,

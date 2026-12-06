@@ -13,13 +13,13 @@
 //! past the bound, including one whose low 32 bits name a syscall, returns
 //! `UnknownSyscall` and changes nothing.
 
-use syscall::{raw_syscall3, raw_syscall4};
+use syscall::{memory_copy, raw_syscall3, raw_syscall4};
 use syscall_abi::{
     KERNEL_VERSION, SYS_CAP_CREATE_ENDPOINT, SYS_EVENT_POST, SYS_EVENT_RECV, SYS_IPC_CALL,
-    SYS_IPC_RECV, SYS_IPC_REPLY_RECV, SYS_IRQ_ACK, SYS_KERNEL_LOG_BIND, SYS_MEMORY_WRITE,
-    SYS_NOTIFICATION_SEND, SYS_NOTIFICATION_WAIT, SYS_SYSTEM_INFO, SYS_THREAD_SET_RUN_LIMIT,
-    SYS_THREAD_STOP, SYS_THREAD_YIELD, SYS_WAIT_SET_REMOVE, SYS_WAIT_SET_WAIT, SYSCALL_NR_BOUND,
-    SyscallError, SystemInfoType, USER_VA_FLOOR,
+    SYS_IPC_RECV, SYS_IPC_REPLY_RECV, SYS_IRQ_ACK, SYS_KERNEL_LOG_BIND, SYS_MEMORY_COPY,
+    SYS_MEMORY_WRITE, SYS_NOTIFICATION_SEND, SYS_NOTIFICATION_WAIT, SYS_SYSTEM_INFO,
+    SYS_THREAD_SET_RUN_LIMIT, SYS_THREAD_STOP, SYS_THREAD_YIELD, SYS_WAIT_SET_REMOVE,
+    SYS_WAIT_SET_WAIT, SYSCALL_NR_BOUND, SyscallError, SystemInfoType, USER_VA_FLOOR,
 };
 
 use crate::{TestContext, TestResult};
@@ -45,18 +45,19 @@ fn call(nr: u64, a0: u64, a1: u64, a2: u64) -> i64
 /// `SYSCALL_NR_BOUND` and each neighbour of a hot number whose call can fail
 /// with no effect: not `SYS_THREAD_EXIT`, which ends the thread,
 /// `SYS_IPC_BUFFER_SET`, which takes no slot, nor `SYS_SBI_CALL`, which
-/// fails on its other arguments before its slot lookup. The last number,
-/// `SYS_MEMORY_WRITE`, is given one page and a source in the user range,
-/// which it checks before its slot lookup and reads only after it.
+/// fails on its other arguments before its slot lookup. `SYS_MEMORY_WRITE`
+/// is given one page and a source in the user range, which it checks before
+/// its slot lookup and reads only after it. The last number,
+/// `SYS_MEMORY_COPY`, is given one page and two slots no `CSpace` holds.
 /// `SYS_IPC_REPLY` is left out because a reply with a bound caller completes
 /// that caller's call; `SYS_THREAD_YIELD` returns 0 and `SYS_SYSTEM_INFO` has
 /// its own test.
 pub fn hot_and_neighbouring_cold_numbers_reach_their_handlers(_ctx: &TestContext) -> TestResult
 {
     let invalid = SyscallError::InvalidCapability as i64;
-    if SYS_MEMORY_WRITE + 1 != SYSCALL_NR_BOUND
+    if SYS_MEMORY_COPY + 1 != SYSCALL_NR_BOUND
     {
-        return Err("SYS_MEMORY_WRITE is no longer the last syscall: update this test");
+        return Err("SYS_MEMORY_COPY is no longer the last syscall: update this test");
     }
     for (nr, a0, a1) in [
         // Hot.
@@ -90,6 +91,13 @@ pub fn hot_and_neighbouring_cold_numbers_reach_their_handlers(_ctx: &TestContext
     if unsafe { raw_syscall4(SYS_MEMORY_WRITE, NO_SLOT, 0, 1, USER_VA_FLOOR) } != invalid
     {
         return Err("SYS_MEMORY_WRITE on a slot no CSpace holds did not return InvalidCapability");
+    }
+    // SAFETY: a copy of one page between slots no CSpace holds fails at its
+    // first capability lookup, before it writes a page (memory_copy's
+    // contract).
+    if unsafe { memory_copy(NO_SLOT, 0, 1, NO_SLOT, 0) } != Err(invalid)
+    {
+        return Err("SYS_MEMORY_COPY on slots no CSpace holds did not return InvalidCapability");
     }
     if call(SYS_THREAD_YIELD, 0, 0, 0) != 0
     {

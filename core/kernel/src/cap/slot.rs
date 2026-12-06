@@ -372,11 +372,13 @@ define_typed_rights! {
     /// Rights-space marker for `Memory` capabilities.
     MemoryCap, MemRights, Memory
     {
-        /// May map this memory into an address space.
+        /// May map this memory into an address space, and be the source of
+        /// `SYS_MEMORY_COPY`.
         MAP = syscall::RIGHTS_MEM_MAP;
         /// Authority to create writable mappings from this memory, and, with
-        /// `MAP`, to have the kernel zero its pages (`SYS_MEMORY_ZERO`) and write
-        /// the caller's bytes into them (`SYS_MEMORY_WRITE`).
+        /// `MAP`, to have the kernel zero its pages (`SYS_MEMORY_ZERO`), write
+        /// the caller's bytes into them (`SYS_MEMORY_WRITE`) and copy another
+        /// Memory cap's pages into them (`SYS_MEMORY_COPY`).
         WRITE = syscall::RIGHTS_MEM_WRITE;
         /// Authority to create executable mappings from this memory.
         EXECUTE = syscall::RIGHTS_MEM_EXECUTE;

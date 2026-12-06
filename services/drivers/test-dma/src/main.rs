@@ -129,6 +129,13 @@ const FORGED_REMAPPABLE: u64 =
 /// How long one transfer may take: the device starts a transfer on a 100 ms
 /// timer, so a transfer that has not completed in 2 s never will.
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long to sleep between two reads of the command register while a
+/// transfer runs. A sleep, not a yield: the driver runs at the auxiliary
+/// driver level, above logd and svctest, and on one CPU a yield returns to
+/// the polling thread at once, so a poll that never blocked would hold the
+/// CPU from them for the whole transfer, and for good under the DMA stream,
+/// which only svctest stops.
+const TRANSFER_POLL: Duration = Duration::from_millis(1);
 /// How long to wait between two `DMA_FAULTS` requests.
 const FAULT_POLL: Duration = Duration::from_millis(50);
 /// Raises the churn's loop makes before a case's deletes start and after
@@ -459,8 +466,9 @@ impl Driver
 
 /// Copy `len` bytes from `src` to `dst` through the DMA registers of the
 /// BAR page mapped at `regs`, from the device's buffer to memory when
-/// `to_memory`, and wait for the device to complete it; `false` when it
-/// does not within [`TRANSFER_TIMEOUT`].
+/// `to_memory`, and wait for the device to complete it, reading the command
+/// register every [`TRANSFER_POLL`]; `false` when it does not within
+/// [`TRANSFER_TIMEOUT`].
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "`to_memory` is the direction bit of the edu DMA command register"
@@ -489,7 +497,7 @@ fn dma_transfer(regs: u64, src: u64, dst: u64, len: u64, to_memory: bool) -> boo
         {
             return false;
         }
-        let _ = syscall::thread_yield();
+        std::thread::sleep(TRANSFER_POLL);
     }
     true
 }

@@ -165,20 +165,19 @@ A free zeroes every byte it returns before the bytes rejoin the allocator (`rety
 bytes when a free sits at the frontier and when the last retyped byte returns (the drain reset), and
 `SYS_MEM_MAP` maps any range at or above the cursor, so without the clear the holder of the Memory
 capability would read the dead object's state
-([cross-boundary-disclosure.md](cross-boundary-disclosure.md) § Kernel state in donated memory).
-The clear runs before the free takes the object's locks, in batches of 16 pages with the interrupts
+([cross-boundary-disclosure.md](cross-boundary-disclosure.md) § Kernel state in donated memory). The
+clear runs before the free takes the object's locks, in batches of 16 pages with the interrupts
 pending on the CPU taken between batches, so the clear masks interrupts for one batch at a time
-whatever the free's size. `SYS_MEMORY_ZERO` and `SYS_MEMORY_WRITE`, which zero and write a holder's
-pages above the cursor through the direct map, use the same batch (`cap::retype::CLEAR_BATCH_PAGES`;
-[syscalls.md](syscalls.md) § `SYS_MEMORY_ZERO` (79), § `SYS_MEMORY_WRITE` (83)). The only
-kernel-written bytes left in free space are the allocator's own
-free-list words, written after the clear: a free sub-page slot's first 8 bytes (the next slot's
-offset) and the 16-byte header (page count and next run's offset) at the start of every free block
-on the page list, each list ending at an all-ones sentinel. A freed block that joins the free run
-below it gets no header of its own; when it joins the free run above it, that run's header stays
-inside the merged run until its pages are retyped again.
-They are region offsets and counts, which carry no address, and the drain reset leaves them in
-place.
+whatever the free's size. `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` and `SYS_MEMORY_COPY`, which zero,
+write and copy into a holder's pages above the cursor through the direct map, use the same batch
+(`cap::retype::CLEAR_BATCH_PAGES`; [syscalls.md](syscalls.md) § `SYS_MEMORY_ZERO` (79),
+§ `SYS_MEMORY_WRITE` (83), § `SYS_MEMORY_COPY` (84)). The only kernel-written bytes left in free
+space are the allocator's own free-list words, written after the clear: a free sub-page slot's first
+8 bytes (the next slot's offset) and the 16-byte header (page count and next run's offset) at the
+start of every free block on the page list, each list ending at an all-ones sentinel. A freed block
+that joins the free run below it gets no header of its own; when it joins the free run above it,
+that run's header stays inside the merged run until its pages are retyped again. They are region
+offsets and counts, which carry no address, and the drain reset leaves them in place.
 
 Retype and pool allocation are fallible and MUST be handled as fallible at every
 call site; there is no allocation that cannot fail
@@ -223,36 +222,36 @@ code's comments refer here rather than restate it:
 The count belongs to the frame, not to a Memory object, so it follows the frame through
 derivation, split, merge, and the free of the object that mapped it.
 
-**Retype check.** `retype_allocate` publishes its advanced bump cursor, issues a `SeqCst` fence,
-and reads the counts of every page the advance covers; any nonzero count restores the cursor and
-fails the retype with `OutOfMemory` before the ledger, free lists, or region bytes change.
-`SYS_MEM_MAP` pins its range first (raises each frame's count), issues a `SeqCst` fence, then
-reads the cursor and refuses a range below it; the pins drop when the call returns, after each
-installed leaf has raised its own count. With the fences on both sides, of a racing retype and map
-at least one observes the other, so a page is never both carved and mapped. `SYS_MEMORY_ZERO` and
-`SYS_MEMORY_WRITE` make the same pin, fence and cursor read for each 16-page batch before they
-store, so a page is never both carved and stored to. `SYS_MEMORY_WRITE` also pins each source page's
+**Retype check.** `retype_allocate` publishes its advanced bump cursor, issues a `SeqCst` fence, and
+reads the counts of every page the advance covers; any nonzero count restores the cursor and fails
+the retype with `OutOfMemory` before the ledger, free lists, or region bytes change. `SYS_MEM_MAP`
+pins its range first (raises each frame's count), issues a `SeqCst` fence, then reads the cursor and
+refuses a range below it; the pins drop when the call returns, after each installed leaf has raised
+its own count. With the fences on both sides, of a racing retype and map at least one observes the
+other, so a page is never both carved and mapped. `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` and
+`SYS_MEMORY_COPY` make the same pin, fence and cursor read for each 16-page batch before they store,
+so a page is never both carved and stored to. `SYS_MEMORY_COPY` makes them for the frames of both
+its Memory objects, each against its own cursor. `SYS_MEMORY_WRITE` also pins each source page's
 frame, under the caller's `pt_lock` while the leaf that names it is present, and reads the frame
 after the lock is released: the frame's count has stayed nonzero from the leaf to the pin, so no
-retype carves the frame while the copy reads it. Retypes served from a
-free list need no check: their bytes lie below the cursor, which no mapping can reach once the
-cursor has passed them, and the cursor passed them only after the check.
+retype carves the frame while the copy reads it. Retypes served from a free list need no check:
+their bytes lie below the cursor, which no mapping can reach once the cursor has passed them, and
+the cursor passed them only after the check.
 
-**Revoke check.** `SYS_CAP_INFO` with `CAP_INFO_MEMORY_MAPPINGS` sums a Memory region's counts,
-so a server that hands a page out can tell when the client's mappings are gone. For that, a
-revoke of the client's capability must stop new mappings, including a `SYS_MEM_MAP` already
-past its first handle lookup. After pinning its frames and fencing, `SYS_MEM_MAP` resolves the
-Memory handle a second time, and it refuses the map with `InvalidCapability` if the slot no
-longer names the same object. A revoke clears the slot under its CSpace's lock before the
-issuer's later `CAP_INFO_MEMORY_MAPPINGS`, which fences before it reads the counts. Either the
-second lookup sees the cleared slot, or the issuer's count sees the pins and then every leaf
-the map installs. `SYS_MEMORY_ZERO` and `SYS_MEMORY_WRITE` resolve their handle again for each
-batch, after their pins and fence, and store only when the slot still names the same object with Map
-and Write: either the revoke stops the next batch, or the issuer's count sees the pins of the batch
-in flight, which drop only after its stores, so a server that waits for a zero count sees no later
-write to the pages.
-The query reads one count per page of the window it names, at most 512 pages
-of the region; a larger region is read window by window.
+**Revoke check.** `SYS_CAP_INFO` with `CAP_INFO_MEMORY_MAPPINGS` sums a Memory region's counts, so a
+server that hands a page out can tell when the client's mappings are gone. For that, a revoke of the
+client's capability must stop new mappings, including a `SYS_MEM_MAP` already past its first handle
+lookup. After pinning its frames and fencing, `SYS_MEM_MAP` resolves the Memory handle a second
+time, and it refuses the map with `InvalidCapability` if the slot no longer names the same object. A
+revoke clears the slot under its CSpace's lock before the issuer's later `CAP_INFO_MEMORY_MAPPINGS`,
+which fences before it reads the counts. Either the second lookup sees the cleared slot, or the
+issuer's count sees the pins and then every leaf the map installs. `SYS_MEMORY_ZERO`,
+`SYS_MEMORY_WRITE` and `SYS_MEMORY_COPY` resolve their handles again for each batch, after their
+pins and fence, and store only when each slot still names the same object with Map and Write (a
+copy's source with Map): either the revoke stops the next batch, or the issuer's count sees the
+pins of the batch in flight, which drop only after its stores, so a server that waits for a zero
+count sees no later write to the pages. The query reads one count per page of the window it names,
+at most 512 pages of the region; a larger region is read window by window.
 
 **Text-write check.** `SYS_THREAD_WRITE_MEM` with `THREAD_MEM_TEXT` writes a page the thread's
 leaf makes read-only only when the leaf's grant holds Write or Execute (§ Leaf Grant) and its
@@ -733,20 +732,19 @@ hart has run one; on x86-64 nothing. The call sites are:
 The fence is placed per call that makes a mapping executable or writes through a debugger, not at
 every store, for these reasons:
 
-- **Every kernel route to executing written bytes passes a call site, `SYS_MEMORY_ZERO` and
-  `SYS_MEMORY_WRITE` aside.**
-  Bytes stored through a data path become executable through a new executable mapping or a
-  protect to executable, and both synchronise. The kernel's own stores to a user frame through the
-  direct map are the zeroing and filling of frames before they are mapped (the same case), the
-  Phase-9 relocation, `sys_thread_write_mem`, `SYS_MEMORY_ZERO` and `SYS_MEMORY_WRITE`.
-  `sys_thread_write_mem`
-  synchronises after every write, not only one that reaches an executable leaf of the target,
-  since a writable page's frame may be mapped executable in another mapping no leaf of the target
-  shows. `SYS_MEMORY_ZERO` and `SYS_MEMORY_WRITE` need the Write right a writable mapping needs and
-  synchronise nothing: zeroing or writing a frame a mapping shows executable is a store through a
-  writable alias, the next point's case. A frame freed with stale instruction lines and reused for
-  new code is reached only through a new executable mapping, so frame reuse needs no call of its
-  own.
+- **Every kernel route to executing written bytes passes a call site, `SYS_MEMORY_ZERO`,
+  `SYS_MEMORY_WRITE` and `SYS_MEMORY_COPY` aside.**
+  Bytes stored through a data path become executable through a new executable mapping or a protect
+  to executable, and both synchronise. The kernel's own stores to a user frame through the direct
+  map are the zeroing and filling of frames before they are mapped (the same case), the Phase-9
+  relocation, `sys_thread_write_mem`, `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` and `SYS_MEMORY_COPY`.
+  `sys_thread_write_mem` synchronises after every write, not only one that reaches an executable
+  leaf of the target, since a writable page's frame may be mapped executable in another mapping no
+  leaf of the target shows. `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` and `SYS_MEMORY_COPY` need the
+  Write right a writable mapping needs and synchronise nothing: zeroing, writing or copying into a
+  frame a mapping shows executable is a store through a writable alias, the next point's case. A
+  frame freed with stale instruction lines and reused for new code is reached only through a new
+  executable mapping, so frame reuse needs no call of its own.
 - **Code written through a writable alias is the process's to synchronise.** W^X holds per mapping,
   not per frame: a Memory capability may carry both `Write` and `Execute`, so one frame can be
   mapped writable at one address and executable at another, in one space or two. A store through the

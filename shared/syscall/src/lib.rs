@@ -62,10 +62,10 @@ use syscall_abi::{
     SYS_IOPORT_BIND, SYS_IOPORT_SPLIT, SYS_IPC_BUFFER_SET, SYS_IPC_CALL, SYS_IPC_RECV,
     SYS_IPC_REPLY, SYS_IPC_REPLY_RECV, SYS_IRQ_ACK, SYS_IRQ_MSG_ALLOC, SYS_IRQ_REGISTER,
     SYS_IRQ_REMAP, SYS_IRQ_ROUTE, SYS_IRQ_SPLIT, SYS_KERNEL_LOG_BIND, SYS_KERNEL_LOG_READ,
-    SYS_MEM_MAP, SYS_MEM_PROTECT, SYS_MEM_UNMAP, SYS_MEMORY_MERGE, SYS_MEMORY_SPLIT,
-    SYS_MEMORY_WRITE, SYS_MEMORY_ZERO, SYS_MMIO_MAP, SYS_MMIO_MERGE, SYS_MMIO_SPLIT,
-    SYS_NOTIFICATION_SEND, SYS_NOTIFICATION_WAIT, SYS_PMU_BIND, SYS_PMU_CONFIGURE, SYS_PMU_INFO,
-    SYS_SBI_CALL, SYS_SCHED_SPLIT, SYS_SYSTEM_INFO, SYS_THREAD_BIND_NOTIFICATION,
+    SYS_MEM_MAP, SYS_MEM_PROTECT, SYS_MEM_UNMAP, SYS_MEMORY_COPY, SYS_MEMORY_MERGE,
+    SYS_MEMORY_SPLIT, SYS_MEMORY_WRITE, SYS_MEMORY_ZERO, SYS_MMIO_MAP, SYS_MMIO_MERGE,
+    SYS_MMIO_SPLIT, SYS_NOTIFICATION_SEND, SYS_NOTIFICATION_WAIT, SYS_PMU_BIND, SYS_PMU_CONFIGURE,
+    SYS_PMU_INFO, SYS_SBI_CALL, SYS_SCHED_SPLIT, SYS_SYSTEM_INFO, SYS_THREAD_BIND_NOTIFICATION,
     SYS_THREAD_CONFIGURE, SYS_THREAD_EXIT, SYS_THREAD_GET_FAULT_HANDLER,
     SYS_THREAD_INHERIT_FAULT_HANDLER, SYS_THREAD_LIST_PAGES, SYS_THREAD_POST_UPCALL,
     SYS_THREAD_READ_EXT_REGS, SYS_THREAD_READ_MEM, SYS_THREAD_READ_REGS, SYS_THREAD_SET_AFFINITY,
@@ -1315,6 +1315,110 @@ pub unsafe fn memory_write_all(
         // A call that succeeds writes at least one page and at most the
         // pages asked for, so the loop advances and ends at `page_count`.
         done = done.saturating_add(written);
+    }
+    Ok(())
+}
+
+/// Copy `page_count` pages of `src_cap` from page `src_offset` into
+/// `dst_cap` from page `dst_offset`, through the kernel's direct map, in one
+/// call: no mapping of either cap's pages is needed. The source cap needs Map,
+/// the destination Map and Write; each range lies inside its cap and at or
+/// above its page-rounded retype cursor, the source below the top of RAM, and
+/// the two share no frame (`core/kernel/docs/syscalls.md`
+/// § `SYS_MEMORY_COPY` (84)).
+///
+/// Returns the pages copied, from the first of each range: `page_count`, or
+/// fewer when the kernel stopped between two 16-page batches so the caller
+/// could be preempted, stopped or given an upcall. A short count `n` leaves
+/// the first `n` destination pages written and the rest as they were. It is
+/// part of the contract, not an error: a caller that ignores it leaves pages
+/// uncopied and has a bug. [`memory_copy_all`] calls again until the range is
+/// copied and is the wrapper to use.
+///
+/// # Safety
+/// When a page of the destination range is mapped in the calling program's
+/// own address space, at any address, the call changes the program's memory
+/// under whatever the page holds, as [`memory_write`] does: its `# Safety`
+/// conditions hold for the destination range.
+///
+/// # Errors
+/// Returns a negative `i64` error code, only when no page was copied:
+/// `InvalidArgument` (`page_count` zero, a range past its cap's end or
+/// overflowing, below its retype cursor, or the two ranges sharing a frame),
+/// `InvalidAddress` (the source range not wholly below the top of RAM),
+/// `InvalidCapability` (also a handle deleted or revoked before the first
+/// batch), `InsufficientRights` (the source cap lacks Map, or the destination
+/// cap Map or Write), or `OutOfMemory` (a frame's mapping count is
+/// saturated). A batch after the first that fails its checks ends the call
+/// with the count so far; the next call, from there, returns the error.
+#[inline]
+pub unsafe fn memory_copy(
+    dst_cap: u64,
+    dst_offset: u64,
+    page_count: u64,
+    src_cap: u64,
+    src_offset: u64,
+) -> Result<u64, i64>
+{
+    // SAFETY: syscall5 issues the raw syscall instruction; the kernel writes
+    // only the destination cap's frames, which the caller's contract covers,
+    // and reads no memory of the caller.
+    let ret = unsafe {
+        syscall5(
+            SYS_MEMORY_COPY,
+            dst_cap,
+            dst_offset,
+            page_count,
+            src_cap,
+            src_offset,
+        )
+    };
+    if ret < 0
+    {
+        Err(ret)
+    }
+    else
+    {
+        Ok(ret.cast_unsigned())
+    }
+}
+
+/// Copy `page_count` pages of `src_cap` from page `src_offset` into
+/// `dst_cap` from page `dst_offset`, calling [`memory_copy`] again from
+/// where each call stopped until every page is copied. A `page_count` of
+/// zero copies nothing and succeeds.
+///
+/// # Safety
+/// As [`memory_copy`].
+///
+/// # Errors
+/// As [`memory_copy`]. An error from a call after the first leaves the pages
+/// before the failing one copied and the rest as they were.
+#[inline]
+pub unsafe fn memory_copy_all(
+    dst_cap: u64,
+    dst_offset: u64,
+    page_count: u64,
+    src_cap: u64,
+    src_offset: u64,
+) -> Result<(), i64>
+{
+    let mut done = 0;
+    while done < page_count
+    {
+        // SAFETY: the caller's contract, over a part of its range.
+        let copied = unsafe {
+            memory_copy(
+                dst_cap,
+                dst_offset.saturating_add(done),
+                page_count.saturating_sub(done),
+                src_cap,
+                src_offset.saturating_add(done),
+            )
+        }?;
+        // A call that succeeds copies at least one page and at most the
+        // pages asked for, so the loop advances and ends at `page_count`.
+        done = done.saturating_add(copied);
     }
     Ok(())
 }

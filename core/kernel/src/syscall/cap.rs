@@ -1394,6 +1394,10 @@ pub fn sys_cap_create_thread(tf: UserFrame) -> Result<u64, SyscallError>
                     crate::sched::thread::NO_IDLE_HALTS_MARK,
                 ),
                 idle_halts_mark: core::sync::atomic::AtomicU64::new(0),
+                fair_ticks_mark_cpu: core::sync::atomic::AtomicU32::new(
+                    crate::sched::thread::NO_FAIR_TICKS_MARK,
+                ),
+                fair_ticks_mark: core::sync::atomic::AtomicU64::new(0),
                 magic: crate::sched::thread::TCB_MAGIC,
             },
         );

@@ -233,31 +233,35 @@ that work ([services/ubench/README.md](../../ubench/README.md#benchmarks) § Ben
 
 **Written content.** A run memmgr writes whole before it hands it out needs no clear. memmgr maps
 no frame to write it: the kernel writes such a run, and the pages of a Memory capability a request
-carries for memmgr to write into, from a page-aligned source in memmgr's own address space
-(`SYS_MEMORY_WRITE`, core/kernel/docs/syscalls.md § `SYS_MEMORY_WRITE` (83)), which it translates
-and pins for the call. The source is memmgr's own view of an object, for a copy of its pages, or a
-buffer memmgr puts the pages together in. Five request paths write so:
+carries for memmgr to write into, through its direct map. A copy of an object's pages it copies
+from memmgr's capability on the object frame that holds them (`SYS_MEMORY_COPY`,
+core/kernel/docs/syscalls.md § `SYS_MEMORY_COPY` (84); [Memory objects](#memory-objects),
+Copies), which maps neither side. Any other content it writes from a page-aligned buffer memmgr puts
+the pages together in, in memmgr's own address space (`SYS_MEMORY_WRITE`, § `SYS_MEMORY_WRITE`
+(83)), which the kernel translates and pins for the call. Five request paths write so:
 
 - a write fault in a private attachment of an object, and `MAKE_PRIVATE`, which gives a page as
   that fault does: the copy of the object page ([Memory objects](#memory-objects), Faults);
 - `FILL_REGION`: the copies of an object's pages that back the caller's pages (Memory objects,
   Read and fill);
 - `OBJECT_READ`: the caller's destination pages (Memory objects, Read and fill);
-- `CAPTURE_CHUNKS`: the destination pages procmgr's request carries
-  ([`ipc-interface.md`](ipc-interface.md) § Label 31: `CAPTURE_CHUNKS`);
+- `CAPTURE_CHUNKS`: the destination pages procmgr's request carries, a chunk's own pages and an
+  attachment's object pages ([`ipc-interface.md`](ipc-interface.md) § Label 31: `CAPTURE_CHUNKS`);
 - a restore of a compressed or on-disk chunk: each new run ([Eviction](#eviction)).
 
-The first three write from the object's view, one call for each frame of the object the span
-crosses, and a page past the object's end is zeroed (`SYS_MEMORY_ZERO`). The last two put the
-chunk's pages together in the receive thread's chunk buffer, 16 pages, a chunk, mapped in the
-thread's slot when it starts ([Receive threads](#receive-threads)), and write each destination span
-or run from it. Two more writes go out the same way: an eviction's stream into its store runs, from
+The first three copy from the object's frames, one call for each frame of the object the span
+crosses, and a page past the object's end is zeroed (`SYS_MEMORY_ZERO`). `CAPTURE_CHUNKS` copies a
+chunk's object pages the same way, one call for each run of them. It and a restore put a chunk's own
+pages together in the receive thread's chunk buffer, 16 pages, a chunk, mapped in the thread's slot
+when it starts ([Receive threads](#receive-threads)), and write each destination span or run from
+it. Two more writes go out the same way: an eviction's stream into its store runs, from
 the slot's output buffer, and a slot's sealed bytes into the swap service's buffer (`SWAP_TAKE`,
 [Disk tier](#disk-tier)); the call writes whole pages, so each zeroes its buffer from the end of its
 bytes to the end of their last page first. No write maps a page, so none funds page tables, a
 restore under memory pressure among them, which the restore headroom ([Eviction](#eviction))
-counts no page-table page for, and none needs a TLB invalidation. A pinned source page counts as a
-mapping of its frame while the call holds it ([Memory objects](#memory-objects), Mapping bound).
+counts no page-table page for, and none needs a TLB invalidation. A pinned source page, of a write
+or a copy, counts as a mapping of its frame while the call holds it
+([Memory objects](#memory-objects), Mapping bound).
 
 ---
 
@@ -1832,15 +1836,39 @@ so it exists under every paging mode, Sv39 included ([Metadata Arena](#metadata-
 come from a free pool of their own, which takes a span that holds an object's pages by the same
 best fit and merges a span given back with its free neighbours. A seal that finds no span is
 refused with `QUOTA`, and one whose map fails with `OUT_OF_MEMORY_BEST_EFFORT`, the part already
-mapped unmapped and its span given back. The view serves two ends. memmgr copies an object page for
-a private write, or for `MAKE_PRIVATE`, from it (Faults). And it is a leaf of each object frame that
-no process holds, so every object frame a process maps has at least two leaves: the kernel refuses a
-text write of `SYS_THREAD_WRITE_MEM` with `InvalidState` on a read-only page whose frame is mapped
-more than once ([docs/fault-handling.md](../../../docs/fault-handling.md) § Debugging), which keeps
-a holder of a process's thread from patching, through an executable attachment, a frame other
-processes map (Attach, Make private). The view's page tables are memmgr's own, taken as an arena
-page's are ([Metadata Arena](#metadata-arena)), about one page per 512 pages sealed at once, and
-kept for reuse when a view is unmapped.
+mapped unmapped and its span given back. No copy reads the view (Copies). It is a leaf of each
+object frame that no process holds, so every object frame a process maps has at least two leaves:
+the kernel refuses a text write of `SYS_THREAD_WRITE_MEM` with `InvalidState` on a read-only page
+whose frame is mapped more than once ([docs/fault-handling.md](../../../docs/fault-handling.md) §
+Debugging), which keeps a holder of a process's thread from patching, through an executable
+attachment, a frame other processes map (Attach, Make private). The view's page tables are memmgr's
+own, taken as an arena page's are ([Metadata Arena](#metadata-arena)), about one page per 512 pages
+sealed at once, and kept for reuse when a view is unmapped.
+
+**Copies.** Every copy of an object page is the kernel's, from memmgr's capability on the frame that
+holds it (`FrameDesc::cap_slot`; [Frame contents](#frame-contents)). An object's frames, and
+memmgr's capabilities to them, stay the object's from the seal until the retire step that frees the
+object (Release), which runs under G exclusive, for an object with neither handle state nor
+attachment. Every copy runs under G, or under the stripe of the process whose attachment holds the
+object, and an attachment goes only under its process's stripe: its `UNREGISTER_REGION`, or a
+`PROCESS_DIED` call for the process, whose first call ends every lookup of its record
+([Concurrency](#concurrency)). So no copy is in flight when its object retires, and none reads a
+frame the pool has handed on. Each call copies at least one page and at most the pages asked, and
+the site calls again until they are copied. A copy into a run memmgr has just taken from its pool
+(the write fault, `MAKE_PRIVATE`, `FILL_REGION`) fails only on a defect of memmgr's, and then fails
+the request as its other failures do. A copy into a Memory capability the caller presents
+(`OBJECT_READ`, `CAPTURE_CHUNKS`) the kernel also refuses for the caller's own reasons, a
+capability without the map and write rights, revoked, or a range of it the kernel refuses, and the
+request is answered `OUT_OF_MEMORY_BEST_EFFORT` ([ipc-interface.md](ipc-interface.md) § Label 31,
+§ Label 35). The copies, and the most one request copies:
+
+| Copy | Held | Pages a request |
+|---|---|---|
+| A write fault in a private attachment (Faults) | the faulting process's stripe, G released | 1 |
+| `MAKE_PRIVATE` (Make private) | G | `MAKE_PRIVATE_PAGES` (16), one a call |
+| `FILL_REGION` (Read and fill) | G | `FILL_CHUNKS` (4) chunks of 16 |
+| `OBJECT_READ` (Read and fill) | G | `OBJECT_READ_PAGES` (64) |
+| `CAPTURE_CHUNKS` | G | `CAPTURE_SUPPLIED` (4) chunks of 16 |
 
 **Release.** `OBJECT_RELEASE`, or the sealer's `PROCESS_DIED`, drops the object's handle state:
 its key leaves the index, so every handle is refused from then on. Each attachment holds a
@@ -1886,7 +1914,7 @@ writable; a text write, which an executable leaf's grant admits, the frame's oth
 (Own view). A write to a private attachment gives the faulting page a page of its own, drawn from
 the commitment as a committed region's fault draws its run (Commit, Faults) and recorded on its
 chunk as any run is. For an object it is one page: the kernel copies the object page into it from
-memmgr's own view ([Frame contents](#frame-contents)), which leaves no byte to clear; memmgr unmaps
+the object frame (Copies), which leaves no byte to clear; memmgr unmaps
 the page's read-only leaf from the process, and maps the copy with the region's protection. For the
 zero object it is the span a committed region's fault backs, zeroed, mapped once memmgr has unmapped
 the span's leaves of its zero frame. The unmap invalidates each leaf on every CPU before it returns,
@@ -1901,7 +1929,7 @@ so a frame many address spaces map must stay under that count, or one attacher c
 another's read fail. Each attachment maps a page of its origin at most once. An object takes at
 most `OBJECT_MAX_ATTACHMENTS` (2^31) attachments at once, and memmgr maps an object frame itself
 once, in its own view (Own view), so an object frame carries at most 2^31 + 1 leaves, and besides
-them one pin for each receive thread whose kernel write reads the frame at once ([Frame
+them one pin for each receive thread whose kernel copy reads the frame at once ([Frame
 contents](#frame-contents)), at most `MAX_CPUS`. Each
 zero-object attachment maps one zero
 frame, which backs at most `ZERO_FRAME_SPAN` (2^31) pages of the attachments it is chosen for:
@@ -1927,13 +1955,13 @@ pages the attachment is charged for. A copy is never evicted, as no page of an a
 is freed with its attachment.
 
 **Read and fill.** `OBJECT_READ` ([ipc-interface.md](ipc-interface.md) § Label 35) copies pages of
-an object whose handle the caller presents from memmgr's own view into Memory caps it presents,
-through the kernel ([Frame contents](#frame-contents)); a process with no pager, procmgr among them,
+an object whose handle the caller presents into Memory caps it presents, through the kernel
+(Copies); a process with no pager, procmgr among them,
 reads an object so. `FILL_REGION` (§ Label 36) backs pages of the caller's own demand regions, or of
 its private zero-object attachments, with copies of an object's pages, as a write fault backs a
 page: the run selection, the charge to the caller's budget node, the page-table funding and the
-chunk record are the fault's ([Demand faults](#demand-faults)), with the copy from the own view in
-place of the zero. A named page that holds data already is left as it is, so a repeated request,
+chunk record are the fault's ([Demand faults](#demand-faults)), with the copy (Copies) in place of
+the zero. A named page that holds data already is left as it is, so a repeated request,
 after a failure part way or a lost reply, backs only the pages still holding none; a chunk the clock
 has taken takes no run, and a request naming a page of it that holds no data is refused. The pages
 are the caller's own, sharing no frame with the object, so the object can be released once the fill
@@ -2526,4 +2554,5 @@ terminal fault tears down the whole process (see
 [services/gdbstub/README.md](../../gdbstub/README.md),
 [services/memmgr/README.md](../README.md),
 [memmgr IPC Interface](ipc-interface.md)
+
 

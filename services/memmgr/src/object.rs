@@ -13,8 +13,9 @@
 //! `SYS_ENDPOINT_BADGE`, so its answer comes from memmgr whoever handed the
 //! caller the handle
 //! (services/memmgr/docs/ipc-interface.md § Label 35 to § Label 37). Each
-//! reads the object's pages from memmgr's own read-only view of it
-//! ([`free_pool::MemObject::runs`]), which stays mapped while the turn runs.
+//! has the kernel copy the object's pages from memmgr's caps on its frames
+//! (`SYS_MEMORY_COPY`; [`free_pool::MemObject::runs`]), which stay the
+//! object's while the turn runs.
 
 use free_pool::{
     FILL_CHUNKS, FillChunk, FillPath, NodeIdx, SlotCache, chunk_for, fill_chunks, fill_path,
@@ -102,7 +103,7 @@ fn read(
             pages,
             used: 0,
         };
-        dest.write_object(l, obj, first, count)
+        dest.write_object(0, l, obj, first, count)
             .ok_or(memmgr_errors::OUT_OF_MEMORY_BEST_EFFORT)?;
     }
     let flags = if marked
@@ -122,9 +123,10 @@ fn read(
 
 /// Write `pages` pages of the object `obj` from its page `first` on into
 /// the Memory cap `cap` from its page `offset`, through the kernel
-/// (`SYS_MEMORY_WRITE`) from memmgr's own view of the object's frames: one
-/// write for each frame the span crosses. Pages past the object's end, which
-/// no frame holds, are zeroed (`SYS_MEMORY_ZERO`).
+/// (`SYS_MEMORY_COPY`) from memmgr's caps on the object's frames: one copy
+/// for each frame the span crosses. Pages past the object's end, which no
+/// frame holds, are zeroed (`SYS_MEMORY_ZERO`). Runs under G, which keeps the
+/// object from retiring, so every frame copied stays the object's.
 ///
 /// # Safety
 /// No frame of `cap`'s range is mapped in memmgr's own address space.
@@ -158,15 +160,12 @@ pub(crate) unsafe fn write_object(
         let run = u64::from(frame.page_count)
             .saturating_sub(off)
             .clamp(1, left);
-        let src = frame.va.saturating_add(off.saturating_mul(PAGE_SIZE));
         // SAFETY: the caller's contract maps no page of the range in memmgr's
-        // address space, so the write changes no memory memmgr reads.
-        // `frame` is a frame of the live object `obj`, whose `va` is its
-        // first page in memmgr's own read-only view and `off` plus `run` is
-        // at most its page count, so the kernel reads pages of the view,
-        // mapped until the object retires, which no object does inside a
-        // turn.
-        unsafe { syscall::memory_write_all(cap, to, run, src) }?;
+        // address space, so the copy changes no memory memmgr reads. `frame`
+        // is a frame of the object `obj`, `off` plus `run` at most its page
+        // count, and its `cap_slot` stays the object's until the object
+        // retires, which no object does inside a turn.
+        unsafe { syscall::memory_copy_all(cap, to, run, frame.cap_slot, off) }?;
         done = done.saturating_add(run);
     }
     Ok(())

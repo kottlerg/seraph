@@ -17,6 +17,9 @@
 //! thread pinned to CPU 0, and for its per-thread, per-CPU mark: a new
 //! thread's first call and a moved thread's call; the benchmark harnesses read
 //! it around their timed samples (shared/bench/README.md § Idle halts).
+//! `FairTicks` is read here across spins of a thread pinned to CPU 0, and
+//! for the same per-thread, per-CPU mark; `integration::fair_wake_behind_callers`
+//! reads it across each round of a pinned sleeper.
 //! `SchedStages` is read here for the answer each build of the kernel gives;
 //! `bench::thread`'s `context_switch_pair` reports its stage means. `NodeCount`,
 //! `CpuNode` and `NodeDistance` are read, with their refusals, by
@@ -24,8 +27,8 @@
 
 use syscall::{
     MAP_WRITABLE, cap_copy, cap_create_cspace, cap_create_endpoint, cap_create_notification,
-    cap_create_thread, cap_delete, cap_info, idle_halts, mem_map, mem_unmap, memory_merge,
-    memory_split, notification_send, notification_wait, sched_stages, smt_sibling,
+    cap_create_thread, cap_delete, cap_info, fair_ticks, idle_halts, mem_map, mem_unmap,
+    memory_merge, memory_split, notification_send, notification_wait, sched_stages, smt_sibling,
     speculation_controls, system_info, thread_exit, thread_set_affinity, thread_sleep,
     thread_yield,
 };
@@ -35,6 +38,8 @@ use syscall_abi::{
     SPECULATION_VIEW_IN_EFFECT, SPECULATION_VIEW_INPUTS, SPECULATION_VIEW_SELECTED, SyscallError,
     SystemInfoType,
 };
+
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{ChildStack, TestContext, TestResult};
 
@@ -700,24 +705,29 @@ pub fn idle_halts_rise_across_a_sleep(ctx: &TestContext) -> TestResult
     outcome
 }
 
-/// Bit the `idle_halts_mark_per_thread_and_cpu` child always sends, so that
-/// its notification is never empty.
+/// Bit the `mark_per_thread_and_cpu` child always sends, so that its
+/// notification is never empty.
 const MARK_CHILD_RAN: u64 = 1 << 0;
 /// Bit the child sends when its first call returned `InvalidState`.
 const MARK_CHILD_FIRST_UNMARKED: u64 = 1 << 1;
 /// Bit the child sends when its second call returned a count.
 const MARK_CHILD_SECOND_ANSWERED: u64 = 1 << 2;
 
+/// The `SystemInfoType` discriminant the `mark_per_thread_and_cpu` child
+/// queries, stored before the child starts.
+static MARK_QUERY: AtomicU64 = AtomicU64::new(0);
+
 /// The child's stack; one child runs on it at a time, and it has exited when
 /// the test returns.
-static mut STACK_IDLE_HALTS_MARK: ChildStack = ChildStack::ZERO;
+static mut STACK_MARK: ChildStack = ChildStack::ZERO;
 
-/// `idle_halts_mark_per_thread_and_cpu`'s child, pinned to CPU 0: calls
-/// `IdleHalts` twice and reports both outcomes on `sig`.
-extern "C" fn idle_halts_mark_child(sig: u64) -> !
+/// `mark_per_thread_and_cpu`'s child, pinned to CPU 0: makes the
+/// [`MARK_QUERY`] query twice and reports both outcomes on `sig`.
+extern "C" fn mark_child(sig: u64) -> !
 {
-    let first = idle_halts();
-    let second = idle_halts();
+    let query = MARK_QUERY.load(Ordering::Acquire);
+    let first = system_info(query);
+    let second = system_info(query);
     let mut bits = MARK_CHILD_RAN;
     if first == Err(SyscallError::InvalidState as i64)
     {
@@ -742,86 +752,229 @@ extern "C" fn idle_halts_mark_child(sig: u64) -> !
 /// moved thread would read the difference of two CPUs' counts).
 pub fn idle_halts_mark_per_thread_and_cpu(ctx: &TestContext) -> TestResult
 {
+    mark_per_thread_and_cpu(ctx, SystemInfoType::IdleHalts)
+}
+
+/// `system_info(FairTicks)` answers only across two calls of one thread on
+/// one CPU, as `IdleHalts` does: a new thread's first call, and a call after
+/// the thread's previous call ran on another CPU, return `InvalidState` and
+/// mark the CPU, and the next call there returns a count.
+///
+/// Defect caught: a Thread retype that leaves a fair-tick mark naming CPU 0
+/// (a new thread would read a CPU's fair clock since boot, a count from
+/// before it existed), or a mark not tied to its CPU (a moved thread would
+/// read the difference of two CPUs' fair clocks).
+pub fn fair_ticks_mark_per_thread_and_cpu(ctx: &TestContext) -> TestResult
+{
+    mark_per_thread_and_cpu(ctx, SystemInfoType::FairTicks)
+}
+
+/// The mark contract of the per-thread, per-CPU count query `query`: a new
+/// thread's two calls, then the calling thread's calls across a move from
+/// CPU 0 to CPU 1.
+fn mark_per_thread_and_cpu(ctx: &TestContext, query: SystemInfoType) -> TestResult
+{
+    MARK_QUERY.store(query as u64, Ordering::Release);
     let sig = cap_create_notification(ctx.memory_base)
-        .map_err(|_| "sysinfo::idle_halts_mark: create_notification failed")?;
-    let mut child = crate::spawn::new_child(ctx)
-        .map_err(|_| "sysinfo::idle_halts_mark: spawn::new_child failed")?;
+        .map_err(|_| "sysinfo::mark: create_notification failed")?;
+    let mut child =
+        crate::spawn::new_child(ctx).map_err(|_| "sysinfo::mark: spawn::new_child failed")?;
     let child_sig = cap_copy(sig, child.cs, RIGHTS_NTF_NOTIFY)
-        .map_err(|_| "sysinfo::idle_halts_mark: cap_copy of the notification failed")?;
-    // SAFETY: `STACK_IDLE_HALTS_MARK` is a static stack, reached only through `addr_of!`.
-    let stack_top = unsafe { ChildStack::top(core::ptr::addr_of!(STACK_IDLE_HALTS_MARK)) };
-    // SAFETY: the stack is `STACK_IDLE_HALTS_MARK`, this test's own
-    // `ChildStack`, on which no other live thread runs (`ChildStack`'s rule).
+        .map_err(|_| "sysinfo::mark: cap_copy of the notification failed")?;
+    // SAFETY: `STACK_MARK` is a static stack, reached only through `addr_of!`.
+    let stack_top = unsafe { ChildStack::top(core::ptr::addr_of!(STACK_MARK)) };
+    // SAFETY: the stack is `STACK_MARK`, this test's own `ChildStack`, on
+    // which no other live thread runs (`ChildStack`'s rule).
     unsafe {
-        crate::spawn::configure_and_start_pinned(
-            &child,
-            idle_halts_mark_child,
-            stack_top,
-            child_sig,
-            0,
-        )
+        crate::spawn::configure_and_start_pinned(&child, mark_child, stack_top, child_sig, 0)
     }
-    .map_err(|_| "sysinfo::idle_halts_mark: configure_and_start_pinned failed")?;
+    .map_err(|_| "sysinfo::mark: configure_and_start_pinned failed")?;
     let bits = notification_wait(sig);
     child
         .delete_thread()
-        .map_err(|_| "sysinfo::idle_halts_mark: cap_delete of the child failed")?;
-    cap_delete(sig)
-        .map_err(|_| "sysinfo::idle_halts_mark: cap_delete of the notification failed")?;
+        .map_err(|_| "sysinfo::mark: cap_delete of the child failed")?;
+    cap_delete(sig).map_err(|_| "sysinfo::mark: cap_delete of the notification failed")?;
     child
         .delete_cspace()
-        .map_err(|_| "sysinfo::idle_halts_mark: cap_delete of the child's CSpace failed")?;
-    let bits = bits.map_err(|_| "sysinfo::idle_halts_mark: notification_wait failed")?;
+        .map_err(|_| "sysinfo::mark: cap_delete of the child's CSpace failed")?;
+    let bits = bits.map_err(|_| "sysinfo::mark: notification_wait failed")?;
     if bits & MARK_CHILD_FIRST_UNMARKED == 0
     {
-        return Err("a new thread's first IdleHalts call did not return InvalidState");
+        return Err("a new thread's first call of a mark query did not return InvalidState");
     }
     if bits & MARK_CHILD_SECOND_ANSWERED == 0
     {
-        return Err("a new thread's second IdleHalts call on one CPU returned no count");
+        return Err("a new thread's second call of a mark query on one CPU returned no count");
     }
 
     let cpus = system_info(SystemInfoType::CpuCount as u64)
-        .map_err(|_| "sysinfo::idle_halts_mark: system_info(CpuCount) failed")?;
+        .map_err(|_| "sysinfo::mark: system_info(CpuCount) failed")?;
     if cpus < 2
     {
-        crate::log(
-            "sysinfo::idle_halts_mark_per_thread_and_cpu SKIP (the moved-thread half needs 2 CPUs)",
-        );
+        crate::log("sysinfo::mark_per_thread_and_cpu SKIP (the moved-thread half needs 2 CPUs)");
         return Ok(());
     }
-    let outcome = idle_halts_mark_moves(ctx.thread_cap);
+    let outcome = mark_moves(ctx.thread_cap, query as u64);
     let _ = thread_set_affinity(ctx.thread_cap, AFFINITY_ANY);
     outcome
 }
 
-/// The moved-thread half of `idle_halts_mark_per_thread_and_cpu`, on
-/// `thread`, the calling thread: a count on CPU 0, `InvalidState` on the
-/// first call after the move to CPU 1, and a count on the call after it.
-fn idle_halts_mark_moves(thread: u64) -> TestResult
+/// The moved-thread half of `mark_per_thread_and_cpu`, on `thread`, the
+/// calling thread, for the query `query`: a count on CPU 0, `InvalidState`
+/// on the first call after the move to CPU 1, and a count on the call after
+/// it.
+fn mark_moves(thread: u64, query: u64) -> TestResult
 {
     if !run_on(thread, 0)?
     {
-        return Err("sysinfo::idle_halts_mark: the thread never ran on CPU 0");
+        return Err("sysinfo::mark: the thread never ran on CPU 0");
     }
-    let _ = idle_halts();
-    if idle_halts().is_err()
+    let _ = system_info(query);
+    if system_info(query).is_err()
     {
-        return Err("a second IdleHalts call on one CPU returned no count");
+        return Err("a second call of a mark query on one CPU returned no count");
     }
     if !run_on(thread, 1)?
     {
-        return Err("sysinfo::idle_halts_mark: the thread never ran on CPU 1");
+        return Err("sysinfo::mark: the thread never ran on CPU 1");
     }
-    if idle_halts() != Err(SyscallError::InvalidState as i64)
+    if system_info(query) != Err(SyscallError::InvalidState as i64)
     {
-        return Err("an IdleHalts call after a move to another CPU did not return InvalidState");
+        return Err(
+            "a call of a mark query after a move to another CPU did not return InvalidState",
+        );
     }
-    if idle_halts().is_err()
+    if system_info(query).is_err()
     {
-        return Err("the IdleHalts call after the moved one returned no count");
+        return Err("the call of a mark query after the moved one returned no count");
     }
     Ok(())
+}
+
+/// The spin of `fair_ticks_count_a_spin`, in microseconds of `ElapsedUs`:
+/// twenty ticks or more of a 1 ms tick.
+const FAIR_SPIN_US: u64 = 20_000;
+/// Spins `fair_ticks_count_a_spin` takes for a counted tick before it fails:
+/// a host that stops the CPU for a whole spin leaves its ticks uncounted.
+const FAIR_SPINS: u32 = 5;
+
+/// `fair_ticks_count_a_spin`'s child's outcome: no outcome yet, a counted
+/// tick, more ticks than the time held, no tick across every spin, or a
+/// failed syscall.
+const SPIN_NONE: u64 = 0;
+const SPIN_COUNTED: u64 = 1;
+const SPIN_OVERCOUNT: u64 = 2;
+const SPIN_NO_TICK: u64 = 3;
+const SPIN_SYSCALL: u64 = 4;
+
+/// The child's outcome, and the ticks and milliseconds of its last spin.
+static SPIN_OUTCOME: AtomicU64 = AtomicU64::new(SPIN_NONE);
+static SPIN_TICKS: AtomicU64 = AtomicU64::new(0);
+static SPIN_MS: AtomicU64 = AtomicU64::new(0);
+
+/// The spinning child's stack; one child runs on it at a time, and it has
+/// exited when the test returns.
+static mut STACK_FAIR_SPIN: ChildStack = ChildStack::ZERO;
+
+/// `system_info(FairTicks)` counts the ticks that find a fair thread
+/// running: a child at the default fair level, pinned to CPU 0, that spins
+/// for [`FAIR_SPIN_US`] between two calls reads at least one tick, and no
+/// more than the ticks of the time between its calls, one per millisecond
+/// and one for the tick that can fall at either end. The harness itself runs
+/// at a strict-priority level, whose ticks the fair clock does not count, so
+/// a child spins.
+///
+/// Defect caught: a query that reads a clock the fair ticks do not advance
+/// (always zero), or one that counts the ticks of every CPU, or of a unit
+/// finer than the tick, which reads more ticks than the time between the two
+/// calls holds.
+pub fn fair_ticks_count_a_spin(ctx: &TestContext) -> TestResult
+{
+    SPIN_OUTCOME.store(SPIN_NONE, Ordering::Release);
+    let sig = cap_create_notification(ctx.memory_base)
+        .map_err(|_| "sysinfo::fair_ticks: create_notification failed")?;
+    let mut child =
+        crate::spawn::new_child(ctx).map_err(|_| "sysinfo::fair_ticks: spawn::new_child failed")?;
+    let child_sig = cap_copy(sig, child.cs, RIGHTS_NTF_NOTIFY)
+        .map_err(|_| "sysinfo::fair_ticks: cap_copy of the notification failed")?;
+    // SAFETY: `STACK_FAIR_SPIN` is a static stack, reached only through `addr_of!`.
+    let stack_top = unsafe { ChildStack::top(core::ptr::addr_of!(STACK_FAIR_SPIN)) };
+    // SAFETY: the stack is `STACK_FAIR_SPIN`, this test's own `ChildStack`,
+    // on which no other live thread runs (`ChildStack`'s rule).
+    unsafe {
+        crate::spawn::configure_and_start_pinned(&child, fair_spin_child, stack_top, child_sig, 0)
+    }
+    .map_err(|_| "sysinfo::fair_ticks: configure_and_start_pinned failed")?;
+    let bits = notification_wait(sig);
+    child
+        .delete_thread()
+        .map_err(|_| "sysinfo::fair_ticks: cap_delete of the child failed")?;
+    cap_delete(sig).map_err(|_| "sysinfo::fair_ticks: cap_delete of the notification failed")?;
+    child
+        .delete_cspace()
+        .map_err(|_| "sysinfo::fair_ticks: cap_delete of the child's CSpace failed")?;
+    bits.map_err(|_| "sysinfo::fair_ticks: notification_wait failed")?;
+    let (ticks, spun_ms) = (
+        SPIN_TICKS.load(Ordering::Acquire),
+        SPIN_MS.load(Ordering::Acquire),
+    );
+    match SPIN_OUTCOME.load(Ordering::Acquire)
+    {
+        SPIN_COUNTED => Ok(()),
+        SPIN_OVERCOUNT =>
+        {
+            crate::log_args(format_args!(
+                "sysinfo::fair_ticks ticks={ticks} spun_ms={spun_ms}"
+            ));
+            Err("FairTicks counted more ticks than the time between two calls holds")
+        }
+        SPIN_NO_TICK => Err("FairTicks counted no tick across spins of a fair thread"),
+        _ => Err("sysinfo::fair_ticks: a syscall of the spinning child failed"),
+    }
+}
+
+/// `fair_ticks_count_a_spin`'s child, pinned to CPU 0: spins until a spin
+/// counts a tick or [`FAIR_SPINS`] have counted none, records the outcome,
+/// and posts `sig`.
+extern "C" fn fair_spin_child(sig: u64) -> !
+{
+    let outcome = fair_spins().unwrap_or(SPIN_SYSCALL);
+    SPIN_OUTCOME.store(outcome, Ordering::Release);
+    notification_send(sig, 1).ok();
+    thread_exit()
+}
+
+/// The spins of [`fair_spin_child`]: the outcome, or `None` when a syscall
+/// failed.
+fn fair_spins() -> Option<u64>
+{
+    let elapsed = || system_info(SystemInfoType::ElapsedUs as u64).ok();
+    for spin in 1..=FAIR_SPINS
+    {
+        let before = elapsed()?;
+        let _ = fair_ticks();
+        while elapsed()?.wrapping_sub(before) < FAIR_SPIN_US
+        {
+            core::hint::spin_loop();
+        }
+        let ticks = fair_ticks().ok()?;
+        let spun_ms = elapsed()?.wrapping_sub(before) / 1000;
+        SPIN_TICKS.store(ticks, Ordering::Release);
+        SPIN_MS.store(spun_ms, Ordering::Release);
+        if ticks > spun_ms.saturating_add(1)
+        {
+            return Some(SPIN_OVERCOUNT);
+        }
+        if ticks != 0
+        {
+            if spin > 1
+            {
+                crate::log_u64("fair_ticks: tick counted after spins=", u64::from(spin));
+            }
+            return Some(SPIN_COUNTED);
+        }
+    }
+    Some(SPIN_NO_TICK)
 }
 
 /// The kernel synchronised instruction fetch for ktest's own image before

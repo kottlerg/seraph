@@ -16605,6 +16605,118 @@ mod tests
         assert_eq!(l.pool.free_pages(), free + 3);
     }
 
+    // The defect caught: a copy from an object frame that the frame's retire
+    // can overtake, so the kernel copies a frame the pool has handed to
+    // another owner: an object queued to retire on its release while an
+    // attachment still holds it, or an attachment dropped off its process's
+    // stripe. A private write fault holds its process's stripe and copies
+    // from memmgr's cap on the object frame with G released; the sealer
+    // releases the object and runs the retire step meanwhile, and procmgr's
+    // `PROCESS_DIED` for the faulting process waits on the stripe.
+    #[test]
+    fn an_object_frame_a_copy_reads_stays_the_objects_until_the_copy_ends()
+    {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        use crate::lock::{SpinRwLock, Stripes, acted_for};
+
+        const PROCMGR: u64 = 3;
+        let sealer = 1;
+        // A faulting process on a stripe other than the sealer's.
+        let faulter = (2..64)
+            .find(|&k| Stripes::of(k) != Stripes::of(sealer))
+            .unwrap();
+        let mut l = object_ledger(1000);
+        let (rec, ids) = granted(&mut l, sealer, 1, 4);
+        let obj = seal(&mut l, rec, &ids).unwrap();
+        let other = l.insert_process(faulter, NodeSpec::TOP).unwrap();
+        let _ = l
+            .attach_object(
+                other,
+                region(BASE, 4 * PAGE_SIZE),
+                attachment(obj, 0, Share::Private),
+            )
+            .unwrap();
+        let free = l.pool.free_pages();
+        let ledger = Arc::new(SpinRwLock::new(l));
+        let stripes = Arc::new(Stripes::new());
+        let copying = Arc::new(AtomicBool::new(false));
+        let released = Arc::new(AtomicBool::new(false));
+        let died = Arc::new(AtomicU32::new(0));
+
+        let fault = {
+            let (ledger, stripes, copying, released, died) = (
+                Arc::clone(&ledger),
+                Arc::clone(&stripes),
+                Arc::clone(&copying),
+                Arc::clone(&released),
+                Arc::clone(&died),
+            );
+            thread::spawn(move || {
+                let _stripe = stripes.lock(acted_for(faulter, PROCMGR, None));
+                let mut g = ledger.write();
+                let source = g.object_frame(obj, 1).map(|(f, off)| (f.cap_slot, off));
+                let died_during = g.unlocked(|| {
+                    copying.store(true, Ordering::SeqCst);
+                    // The copy: it lasts until the sealer's release and retire
+                    // step have run, or a deadline only a defect reaches.
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !released.load(Ordering::SeqCst) && Instant::now() < deadline
+                    {
+                        thread::yield_now();
+                    }
+                    died.load(Ordering::SeqCst)
+                });
+                (source, died_during)
+            })
+        };
+        while !copying.load(Ordering::SeqCst)
+        {
+            core::hint::spin_loop();
+        }
+        let death = {
+            let (ledger, stripes, died) =
+                (Arc::clone(&ledger), Arc::clone(&stripes), Arc::clone(&died));
+            thread::spawn(move || {
+                let _stripe = stripes.lock(acted_for(PROCMGR, PROCMGR, Some(faulter)));
+                let mut g = ledger.write();
+                assert!(g.remove_process(faulter, pool_all, |_| {}).is_some());
+                let retired = retire_waiting(&mut g, pool_all);
+                died.fetch_add(1, Ordering::SeqCst);
+                retired
+            })
+        };
+        let seen = {
+            let _stripe = stripes.lock(acted_for(sealer, PROCMGR, None));
+            let mut g = ledger.write();
+            assert!(g.release_object(obj));
+            let retired = retire_waiting(&mut g, pool_all);
+            let seen = (
+                retired,
+                g.object(obj).is_some(),
+                g.object_frame(obj, 1).map(|(f, off)| (f.cap_slot, off)),
+                g.pool.free_pages(),
+            );
+            released.store(true, Ordering::SeqCst);
+            seen
+        };
+        let (source, died_during) = fault.join().unwrap();
+        // The death waited on the faulting process's stripe for the copy, and
+        // the release retired nothing while the attachment held the object:
+        // the frame copied from is the object's, out of the pool.
+        assert_eq!(died_during, 0);
+        assert!(source.is_some());
+        assert_eq!(seen, (0, true, source, free));
+        // The death drops the last attachment, and the object retires.
+        assert_eq!(death.join().unwrap(), 1);
+        let g = ledger.write();
+        assert_eq!(g.object(obj), None);
+        assert_eq!(g.pool.free_pages(), free + 4);
+    }
+
     // The defect caught: a make-private copy in a shared attachment that
     // takes a page no promise covers, so a committed draw elsewhere finds
     // the pool short, or one admitted into the reserve; a private one that

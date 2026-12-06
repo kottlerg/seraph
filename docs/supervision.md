@@ -223,8 +223,8 @@ next call that reaches the dead service waits for good (#1185), so the boot hang
 ## Setup Failure
 
 A setup failure (a capability a process needs not delivered, an object it needs not created) never
-waits for a change: nothing repairs it, and a thread that waits by yielding in a loop above the
-default level holds its CPU from every lower level ([Scheduler § Scheduling
+waits for a change: nothing repairs it, and a thread that waits by yielding in a loop in the
+RT class (levels 21–30) holds its CPU from every lower level ([Scheduler § Scheduling
 Classes](../core/kernel/docs/scheduler.md#scheduling-classes)), so on a one-CPU machine nothing
 below it runs again, logd included. devmgr, vfsd, virtio-blk, virtio-rng and virtio-input, and a
 VirtIO driver whose ring or buffer cannot be mapped for its device

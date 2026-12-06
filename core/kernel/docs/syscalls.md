@@ -341,7 +341,8 @@ pub enum SyscallError
     // -14 retired (`DmaUnsafe`, removed with `SYS_DMA_GRANT`); never reuse.
     /// The target object is not in the required state for this operation
     /// (e.g. thread not `Stopped` for `read_regs`/`write_regs`), or the
-    /// calling thread has no `IdleHalts` mark on its CPU.
+    /// calling thread has no `IdleHalts` or `FairTicks` mark on its CPU, the
+    /// one the call queries.
     InvalidState = -15,
     /// A blocking operation was cancelled: the thread was stopped or
     /// interrupted by an upcall, the notification, event queue, or wait set it
@@ -4081,8 +4082,8 @@ unknown `view` for `SpeculationControls`, a `SmtSibling` index at or past `CpuCo
 `word` for `SchedStages`, a `CpuNode` index at or past `CpuCount`, a `NodeDistance` node at or past
 `NodeCount`, or `SchedStages` from a kernel built without its `sched-stages` feature);
 `NotSupported` (`StackHighWater` handoff class, when the kernel could not locate the handoff
-stack; `SpeculationControls` on riscv64); `InvalidState` (`IdleHalts`, when the calling
-thread has made no `IdleHalts` call, or made its previous one on another CPU).
+stack; `SpeculationControls` on riscv64); `InvalidState` (`IdleHalts` or `FairTicks`, when
+the calling thread has made no call of that query, or made its previous one on another CPU).
 
 ### `SystemInfoType`
 
@@ -4256,6 +4257,24 @@ pub enum SystemInfoType
     /// between two distinct nodes. `InvalidArgument` for a node at or past
     /// `NodeCount`.
     NodeDistance        = 20,
+
+    /// Number of ticks of the timer of the CPU the call runs on that found a
+    /// fair thread other than that CPU's idle thread running there since the
+    /// calling thread's previous FairTicks call, when that call ran on the
+    /// same CPU: the CPU's fair clock, the unit in which the scheduler bounds
+    /// the wait of a fair thread linked at the tail of its queue (scheduler.md
+    /// § Run Queue Structure, "The due point"). A tick that finds a
+    /// strict-priority thread or the idle thread running is not counted. Each
+    /// call marks its CPU and that CPU's count in the calling thread's TCB,
+    /// which a thread's creation leaves unmarked, so a thread reads only the
+    /// ticks between two of its own calls on one CPU, never a count since
+    /// boot. InvalidState when the thread has made no call, or made its
+    /// previous one on another CPU: that call marks its CPU too, and the next
+    /// call there answers. Takes no argument and answers for no other CPU. A
+    /// diagnostic, readable by any process with no capability; ktest's
+    /// fair_wake_behind_callers reads it across each round of a sleeper
+    /// pinned to one CPU to judge the round's wait in the scheduler's unit.
+    FairTicks           = 21,
 }
 ```
 

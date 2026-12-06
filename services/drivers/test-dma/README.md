@@ -56,7 +56,11 @@ when the page's device address lies past the device's 28-bit reach), the device 
 IOMMU confines the device, and the faults devmgr has taken for it. `DMA_STREAM_COUNT` reports the
 rounds that arrived and failed so far; `DMA_STREAM_STOP` ends the thread after its round, unmaps the
 page, and reports the rounds, the device address, and the faults. While a stream runs the driver
-refuses `DMA_PROBE`, `INTERRUPT_PROBE`, `INTERRUPT_CHURN` and `MSI_FORGE`.
+refuses `DMA_PROBE`, `INTERRUPT_PROBE`, `INTERRUPT_CHURN` and `MSI_FORGE`. The driver waits
+for every transfer by reading the device's command register with a sleep between reads, never a
+yield: it runs at the auxiliary driver level, above logd and svctest, and on one CPU a loop that
+never blocked would hold the CPU from them, under a stream until svctest, which it starves, stopped
+it.
 
 [svctest](../../svctest/README.md)'s DMA confinement, MSI delivery, forge, and churn, IOMMU driver
 restart, and MSI release phases reach it through the `test-dma` class (`QUERY_DEVICE`) and drive it.

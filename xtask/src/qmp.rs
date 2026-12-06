@@ -10,6 +10,7 @@
 //! and `quit` (snapshot-resume test), `stop` + `pmemsave` (the ACPI table
 //! capture), `blockdev-add`, `device_add` and `device_del` (the hotplug
 //! test), and
+//! `block_set_io_throttle` and `query-pci` (the `blk-stall` case),
 //! `system_powerdown` (the power-button test), `system_reset` (the persistent-store
 //! test); and waits for the
 //! `SHUTDOWN` event (the reboot and power-button tests, and the classified
@@ -487,6 +488,38 @@ pub fn system_reset(socket: &Path) -> Result<()>
     Ok(())
 }
 
+/// Limit the drive `drive` to `bps` bytes a second in total (`block_set_io_throttle`);
+/// 0 lifts the limit, and QEMU then restarts the requests the limit held.
+/// Every other limit of the drive is cleared.
+pub fn block_set_io_throttle(socket: &Path, drive: &str, bps: u64) -> Result<()>
+{
+    let mut client = Client::connect(socket)?;
+    client.send(&io_throttle_message(drive, bps))?;
+    client
+        .read_result()
+        .with_context(|| format!("block_set_io_throttle {drive} bps={bps}"))?;
+    Ok(())
+}
+
+/// The QMP `block_set_io_throttle` command limiting `drive` to `bps` bytes
+/// a second in total and clearing the read, write and operation limits.
+fn io_throttle_message(drive: &str, bps: u64) -> String
+{
+    format!(
+        r#"{{"execute":"block_set_io_throttle","arguments":{{"device":{},"bps":{bps},"bps_rd":0,"bps_wr":0,"iops":0,"iops_rd":0,"iops_wr":0}}}}"#,
+        json_string(drive)
+    )
+}
+
+/// The reply line of `query-pci`: the PCI devices of the machine, each with
+/// its ids and its BARs' addresses.
+pub fn query_pci(socket: &Path) -> Result<String>
+{
+    let mut client = Client::connect(socket)?;
+    client.send(r#"{"execute":"query-pci"}"#)?;
+    client.read_result().context("query-pci")
+}
+
 /// Ask QEMU to exit. The response read is best-effort: QEMU may close the
 /// socket before or instead of acknowledging.
 pub fn quit(socket: &Path) -> Result<()>
@@ -641,6 +674,19 @@ mod tests
                 ]
             ),
             r#"{"execute":"device_add","arguments":{"driver":"virtio-blk-pci","id":"d","bus":"p","drive":"n\"1","iommu_platform":true,"logical_block_size":512}}"#
+        );
+    }
+
+    #[test]
+    fn io_throttle_limits_the_total_rate_and_clears_the_others()
+    {
+        assert_eq!(
+            io_throttle_message("hd0", 1),
+            r#"{"execute":"block_set_io_throttle","arguments":{"device":"hd0","bps":1,"bps_rd":0,"bps_wr":0,"iops":0,"iops_rd":0,"iops_wr":0}}"#
+        );
+        assert_eq!(
+            io_throttle_message("h\"d", 0),
+            r#"{"execute":"block_set_io_throttle","arguments":{"device":"h\"d","bps":0,"bps_rd":0,"bps_wr":0,"iops":0,"iops_rd":0,"iops_wr":0}}"#
         );
     }
 

@@ -1490,6 +1490,9 @@ value_enum! {
         /// the signed storage statement names, and none to a foreign disk or a
         /// copy of the boot disk.
         StorageRoles,
+        /// The virtio-blk driver logs a request that stays in flight, and finds
+        /// a completion whose interrupt never arrives.
+        BlkStall,
         /// The kernel's CET supervisor shadow stacks, under KVM (`x86_64`
         /// only).
         Cet,

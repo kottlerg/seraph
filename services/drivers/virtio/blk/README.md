@@ -384,7 +384,9 @@ each region's requests and unmap once none is left.
 
 The driver keeps one request in flight and waits for the completion of
 that chain, checking the used ring and parking on the completion
-notification, for at most 50 seconds. An interrupt-service thread, the only
+notification, for at most 50 seconds, checking the ring at least once a
+second whatever signals it ([§ Slow requests](#slow-requests)). An
+interrupt-service thread, the only
 waiter on the notification bound to the device's interrupt, signals the
 completion notification: it runs virtio-core's `isr::serve_interrupts`. On
 the wired line that reads the ISR and acknowledges every delivery at once,
@@ -424,26 +426,68 @@ matches the VirtIO 1.2 §2.9.3 driver-notification contract.
 
 ## Slow requests
 
-A region transfer that takes one second or longer, from its submission to the device to its
-completion, is logged before its reply as a warning with what ended the last completion wait
-before the completion was found (`interrupt`, an interrupt the interrupt-service thread relayed;
-`wait-end`, the wait's end with no signal; `wait-failed`, a failed wait; or `first-poll`, no wait
-at all) and how many waits there were. A transfer makes no call to devmgr, so the device's work is
-all of its time (one line, wrapped here):
+While a request is in flight the request path checks the used ring at least once a second
+(`COMPLETION_CHECK`), whether an interrupt signals it or not, and the interrupt-service thread
+records the time of each interrupt it relays. A region transfer that takes one second or longer,
+from its submission to the device to its completion, or whose completion a check found with no
+interrupt, is logged before its reply as a warning that says where its time went (one line, wrapped
+here):
 
 ```text
-slow request: read blocks=8 sector=34816 badge=0x4000000000000003 time=1204 ms
-    completion=interrupt waits=1
+slow request: write blocks=1 sector=136304 badge=0x4000000000000003 time=35279 ms
+    completion=interrupt waits=36 cause=device empty_at=35001 ms relay_at=35278 ms max_gap=1001 ms
 ```
 
-The badge is the region cap's (bit 62 set). A request lost
-after 50 seconds logs this line besides its own. A request takes milliseconds otherwise; the
-bound is a fifth of vfsd's bound on a filesystem driver's answer to `FS_UNMOUNT`
-(`FS_UNMOUNT_TIMEOUT_MS`, 5 s, [docs/limits.md](../../../../docs/limits.md)), the tightest bound a
-client puts on a call that waits on a filesystem driver and so on this driver, since a filesystem
-request makes several block calls. The fatfs driver logs a request it held too long, with the
-time its block calls took ([fat § Slow requests](../../../fs/fat/README.md#slow-requests)). The
-line adds four clock reads to a request and nothing else to its path.
+The badge is the region cap's (bit 62 set). Each time is measured from the submission:
+
+| Field | Value |
+|---|---|
+| `completion` | What ended the last completion wait before the completion was found: `interrupt`, an interrupt the interrupt-service thread relayed; `wait-end`, the wait's end with no signal; `wait-failed`, a failed wait; `first-poll`, no wait at all |
+| `waits` | The completion waits made |
+| `empty_at` | The last check that found the used ring without the completion, `none` when the first found it |
+| `relay_at` | The interrupt relayed for the completion: one after the check before the one that found it, or in the 50 ms the request path gives a completion it found without one (`RELAY_GRACE_MS`), `none` when there was none |
+| `max_gap` | The longest interval between two checks, the submission counting as the first |
+| `cause` | The reading of the fields above |
+
+`cause` names the layer that held the request:
+
+- `device`: the device completed late. The ring held no completion at the check before the one
+  that found it, and its interrupt reached the request path at once; or no completion came within
+  the bound.
+- `interrupt`: no interrupt signalled the completion. A check found it after a wait no interrupt
+  ended, and none was relayed in the grace after. The interrupt did not reach the
+  interrupt-service thread, or that thread did not run; the check recovered the request, and this
+  line is the warning that says so.
+- `wake`: the request path woke late. Its interrupt was relayed for at least half the request's
+  time before the request path found the completion, or the request path went unchecked, past its
+  one-second period, for at least half of the request's time.
+
+A request still in flight five seconds after its submission (`STALLED_REQUEST`) is logged once
+while it lasts, as a warning, at the first one-second check at or past that time. A boot log so
+names a stalled request before a client's bound ends a call waiting on it when more than six seconds
+of that bound are left at the request's submission. A client's bound starts at its call, before the
+submission, and earlier block calls of the same call spend part of it: vfsd's 10 s bound on a call
+that falls through to the root filesystem leaves four seconds for them, the usual case and not a
+guarantee. vfsd's 5 s bound on a filesystem driver's answer to
+`FS_UNMOUNT` starts before the filesystem driver submits its request, so it ends first and the line
+follows it:
+
+```text
+request in flight: write blocks=1 sector=136304 badge=0x4000000000000003 time=5000 ms
+```
+
+A request lost after 50 seconds logs the slow-request line besides its own. A request takes
+milliseconds otherwise; the one-second bound is a fifth of vfsd's bound on a filesystem driver's
+answer to `FS_UNMOUNT` (`FS_UNMOUNT_TIMEOUT_MS`, 5 s, [docs/limits.md](../../../../docs/limits.md)),
+the tightest bound a client puts on a call that waits on a filesystem driver and so on this driver,
+since a filesystem request makes several block calls, and the five-second bound is that bound
+itself. The fatfs driver logs a request it held too long, with the time its block calls took
+([fat § Slow requests](../../../fs/fat/README.md#slow-requests)). A request the device completes
+within its first wait adds four clock reads to its path and a check of the used ring after the
+interrupt; the interrupt-service thread adds a clock read and a store to each interrupt it relays.
+The `blk-stall` case of `cargo xtask test` holds a request at the device and withholds an interrupt
+on a booted system and checks both lines
+([xtask § The `blk-stall` case](../../../../xtask/README.md#the-blk-stall-case)).
 
 ---
 

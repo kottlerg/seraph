@@ -784,27 +784,9 @@ Producing a release for tag `v<X>.<Y>.<Z>`:
 4. Run the release host runs ([testing.md](testing.md#coverage-tiers)
    § Coverage tiers) on the commit to be tagged, a `master` commit that
    contains the bump and the notes file and whose own CI run is green (a
-   release is cut only from a green `master`, § CI Gating): the whole
-   boundary set (riscv64 16 and 128 harts, x86_64 16 and 128 vCPUs) once
-   each in the debug profile and once each in the release profile, and
-   the memory variation, the large-memory cell (svctest at `--mem 8192`,
-   on both architectures), the disk variations (a 4Kn disk and three
-   second-disk boots, on both architectures, and on riscv64 a fourth,
-   the shared-line boot at two NUMA nodes), the no-IOMMU variant
-   (`--iommu absent`, svctest, on both architectures), the framebuffer
-   cell (`--display framebuffer`, svctest, on both architectures), the
-   debug-port cell (`test debug-port`, on both architectures),
-   the hotplug cell (`test hotplug`, on both architectures),
-   the CET cell (`test cet`, on x86_64), and the TPM cell (`test tpm`,
-   on x86_64) once each, the host-mode boots (the release build's
-   bench-only ktest image and its ubench boot, 5 runs each on x86_64 with
-   `--timing`, [testing.md](testing.md#benchmarks-bench-cell)
-   § Benchmarks), every bounded proof (`cargo xtask kani`
-   with no option, which reads no stored pass), and the fuzz campaign: a
-   manual dispatch of `fuzz.yml` on `master` while the commit to be
-   tagged is its head (`gh workflow run fuzz.yml --ref master`), at the
-   default time per target, whose run's head commit is that commit and
-   whose conclusion is `success`. A run at an earlier `master` commit that
+   release is cut only from a green `master`, § CI Gating): each boot,
+   bounded proof and fuzz campaign that section lists under Release host
+   runs, at the count it gives. A run at an earlier `master` commit that
    contains the bump stands for the commit to be tagged when the change between the two is
    documentation or comments only, as [testing.md](testing.md#coverage-tiers)
    § Coverage tiers defines it.

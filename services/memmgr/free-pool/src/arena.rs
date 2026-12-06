@@ -888,8 +888,8 @@ pub struct MemObject
     /// frames in object page order: the view keeps every frame's mapping
     /// count above one while any process maps the frame, so the kernel
     /// refuses a text write to it (`services/memmgr/docs/memory-pool.md`
-    /// § Memory objects, Own view), and it is the source a copy of the
-    /// page reads.
+    /// § Memory objects, Own view). No copy reads the view: the kernel copies
+    /// a page from the frame's `cap_slot` (§ Memory objects, Copies).
     pub runs: NodeIdx,
     /// The [`BudgetNode`] its frames are charged to.
     pub budget: NodeIdx,

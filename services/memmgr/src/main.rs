@@ -4806,12 +4806,12 @@ fn fill_run(
         Fill::Zero => zero_run(cap_slot, pages)?,
         // SAFETY: `cap_slot` is a run just taken from the free pool or a
         // cache, which memmgr maps nowhere in its own address space, so the
-        // write changes no memory memmgr reads. `src` is a page of memmgr's
-        // own view of an object frame the attachment holds
-        // ([`copy_object_page`]), which the kernel reads, mapped until the
+        // copy changes no memory memmgr reads. `cap` is memmgr's cap on a
+        // frame of the object the attachment holds and `page` a page of it
+        // ([`copy_object_page`]): the frame stays the object's until the
         // object retires, which no attached object does while the faulting
-        // process's stripe is held.
-        Fill::Copy(src) => unsafe { syscall::memory_write_all(cap_slot, 0, 1, src) }?,
+        // process's stripe is held, so the copy reads none of another owner's.
+        Fill::Copy { cap, page } => unsafe { syscall::memory_copy_all(cap_slot, 0, 1, cap, page) }?,
     }
     if let Some((va, n)) = before
     {
@@ -5024,9 +5024,15 @@ enum Fill
 {
     /// Zeroes, which the kernel writes (`SYS_MEMORY_ZERO`, [`zero_run`]).
     Zero,
-    /// A copy of the page at this address of memmgr's own view of an object
-    /// frame, which the kernel writes (`SYS_MEMORY_WRITE`).
-    Copy(u64),
+    /// A copy of the page `page` of the object frame memmgr's cap `cap`
+    /// names, which the kernel copies (`SYS_MEMORY_COPY`).
+    Copy
+    {
+        /// memmgr's cap on the object frame.
+        cap: u64,
+        /// The page of the frame.
+        page: u64,
+    },
 }
 
 /// Section A of a fault that backs a run ([`back_fault_span`]), under G:
@@ -5912,7 +5918,7 @@ fn map_origin_released(
 /// a copy of its object page, for a write: draw one page from the region's
 /// commitment ([`select_fault_run`]) and record it on the page's chunk, then
 /// with G released have the kernel copy the object page into it
-/// (`SYS_MEMORY_WRITE`), unmap the page's read-only leaf from the process,
+/// (`SYS_MEMORY_COPY`, one page), unmap the page's read-only leaf from the process,
 /// and map the copy with the region's protection ([`back_fault_span`]). The
 /// unmap invalidates the leaf on every CPU before it returns, so no thread of
 /// the process reads the object page there once the copy is mapped writable
@@ -5929,38 +5935,38 @@ fn copy_object_page(
     slots: &mut SlotCache,
 ) -> Result<(), (FaultDecline, u64)>
 {
-    let src_va = object_page_va(held, target, region, att)?;
+    let (cap, page) = object_page(held, target, region, att)?;
     back_fault_span(
         held,
         target,
         reg,
         1,
-        Fill::Copy(src_va),
+        Fill::Copy { cap, page },
         Some((target.page_base, 1)),
         slots,
     )
 }
 
-/// The faulting page's object page in memmgr's own view of the object of the
-/// attachment `att`: a page of the frame that holds it, whose `va` is its
-/// first page in the view, mapped until the object retires.
+/// The faulting page's object page, of the object of the attachment `att`:
+/// memmgr's cap on the frame that holds it (`FrameDesc::cap_slot`), which
+/// stays the object's until the object retires, and the page's index in it.
 ///
 /// # Errors
 /// [`FaultDecline::NoRegion`] when no frame of the object holds the page,
 /// which an attachment, lying inside its object, never meets.
-fn object_page_va(
+fn object_page(
     l: &MemLedger,
     target: &FaultTarget,
     region: &DemandRegion,
     att: Attachment,
-) -> Result<u64, (FaultDecline, u64)>
+) -> Result<(u64, u64), (FaultDecline, u64)>
 {
     let page = target.page_base.saturating_sub(region.va_base) / PAGE_SIZE;
     let (source, off) = l
         .object_frame(att.object, att.first_page.saturating_add(page))
         .ok_or((FaultDecline::NoRegion, 0))?;
     // `off` is below the frame's page count.
-    Ok(source.va.saturating_add(off.saturating_mul(PAGE_SIZE)))
+    Ok((source.cap_slot, off))
 }
 
 /// Give the page `target.page_base` of the private attachment `att` a page of
@@ -5987,18 +5993,18 @@ fn private_copy_locked(
     }
     else
     {
-        Some(object_page_va(l, target, region, att)?)
+        Some(object_page(l, target, region, att)?)
     };
     back_span_with(l, target, 1, |_, cap, _, pages| {
         match source
         {
-            Some(src_va) =>
+            Some((src, page)) =>
             {
                 // SAFETY: as in [`back_fault_span`]'s copy: `cap` is a run
                 // just taken from the free pool, mapped nowhere in memmgr's
-                // address space, and `src_va` a page of memmgr's own view of
-                // a frame of the attached object.
-                unsafe { syscall::memory_write_all(cap, 0, 1, src_va) }?;
+                // address space, and `src` memmgr's cap on a frame of the
+                // attached object, which stays the object's while G is held.
+                unsafe { syscall::memory_copy_all(cap, 0, 1, src, page) }?;
             }
             None => zero_run(cap, u64::from(pages))?,
         }
@@ -6758,6 +6764,13 @@ fn handle_seal_object(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer, 
 /// object zone the seal took for them (services/memmgr/docs/memory-pool.md
 /// § Memory objects, Own view). On failure the part mapped is unmapped and
 /// the whole span given back ([`drop_object_view`]).
+///
+/// Nothing reads the view: every copy of an object page is the kernel's, from
+/// memmgr's cap on the frame (`SYS_MEMORY_COPY`). It stays mapped as the
+/// second leaf of every object frame, which keeps the text write of
+/// `SYS_THREAD_WRITE_MEM` from patching an object frame one process maps
+/// ([`map_origin`]), and goes only when the kernel refuses that write to an
+/// object frame by a mark of its own.
 ///
 /// # Errors
 /// The error of the map that failed.

@@ -10,14 +10,16 @@
 //! svctest seals one page holding a function that returns [`ANSWER`]
 //! ([`seal_code`]) and attaches it executable and shared: the call returns
 //! the answer. procmgr refuses `MAKE_PRIVATE` without the debug authority,
-//! and for svctest, which declared itself undebuggable. A
-//! `memory-object-text` child attaches the object the same way and calls it.
-//! A breakpoint written over the function through the kernel's text route is
-//! refused `InvalidState`, since memmgr's own view maps the object's frame
-//! too; after `MAKE_PRIVATE` of the page the write is made, and the child
-//! reads the breakpoint back. A second child, attached after it, and svctest
-//! still call the object's function, and the patched child dies of the
-//! breakpoint. Last svctest detaches and releases the object.
+//! and for svctest, which declared itself undebuggable. svctest then detaches,
+//! and a `memory-object-text` child attaches the object the same way and calls
+//! it, so the child's leaf is the only leaf of a process that maps the object's
+//! frame. A breakpoint written over the function through the kernel's text
+//! route is refused `InvalidState` all the same, since memmgr's own view maps
+//! the frame too; after `MAKE_PRIVATE` of the page the write is made, and the
+//! child reads the breakpoint back. A second child, attached after it, and
+//! svctest, attached again, still call the object's function, and the patched
+//! child dies of the breakpoint. Last svctest detaches and releases the
+//! object.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::seraph::process::{ChildExt, CommandExt};
@@ -99,6 +101,9 @@ fn memory_object_text_phase(caps: &Caps)
         "memory_object_text: svctest's call of the object"
     );
     make_private_refusals(authority, own_va);
+    // svctest's leaf goes, so the refusal below rests on no other process's
+    // mapping of the frame.
+    detach_code(own_va);
 
     let before = super::swap::listed_badges(authority);
     let mut patched = TextChild::spawn(handle);
@@ -136,6 +141,12 @@ fn memory_object_text_phase(caps: &Caps)
         .expect("memory_object_text: reading the patched page back failed");
     assert_eq!(&*back, BREAK, "memory_object_text: the patched page reads");
 
+    let got = attach_code(startup_info().memmgr_endpoint, own_va, handle_copy(handle));
+    assert_eq!(
+        got,
+        memmgr_errors::SUCCESS,
+        "memory_object_text: svctest's executable attachment after the patch replied {got:#x}"
+    );
     let mut other = TextChild::spawn(handle);
     let _ = other.ready();
     let status = other.finish();
@@ -157,13 +168,7 @@ fn memory_object_text_phase(caps: &Caps)
          (0 = the call returned the answer)"
     );
 
-    super::heap_commit::expect_region_reply(
-        memmgr_labels::UNREGISTER_REGION,
-        own_va,
-        PAGE_SIZE,
-        memmgr_errors::SUCCESS,
-        "UNREGISTER_REGION of svctest's executable attachment",
-    );
+    detach_code(own_va);
     std::os::seraph::unreserve_pages(own);
     let released = call(
         handle,
@@ -237,6 +242,19 @@ fn attach_code(memmgr: u64, va: u64, copy: u64) -> u64
         .build();
     // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
     unsafe { ipc::ipc_call(memmgr, &msg, current_ipc_buf()) }.map_or(u64::MAX, |r| r.label)
+}
+
+/// `UNREGISTER_REGION` of svctest's attachment of the code object at `va`,
+/// which unmaps its page.
+fn detach_code(va: u64)
+{
+    super::heap_commit::expect_region_reply(
+        memmgr_labels::UNREGISTER_REGION,
+        va,
+        PAGE_SIZE,
+        memmgr_errors::SUCCESS,
+        "UNREGISTER_REGION of svctest's executable attachment",
+    );
 }
 
 /// Call the function the code object's page holds at `va`.

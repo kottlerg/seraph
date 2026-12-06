@@ -20,8 +20,8 @@
 //!
 //! A phase of its own, early in the run ([`early`]), seals one grant
 //! spanning more leaf page tables than one map's page-table funding covers
-//! into an object ([`large_object`]), reads every page back from memmgr's
-//! own view of it, and releases it. It runs before the later phases leave
+//! into an object ([`large_object`]), reads every page back through
+//! `OBJECT_READ`, and releases it. It runs before the later phases leave
 //! the pool's free memory in runs too short for a grant that large at the
 //! default memory size.
 
@@ -1082,8 +1082,8 @@ fn request_large(pages: u32) -> (u64, u64)
 /// for its own view of the grant, most of them new this early in the run,
 /// and maps the view one leaf-table window at a time, funding each window's
 /// page tables. Every page
-/// of the object then reads back through `OBJECT_READ`, which copies from
-/// that view ([`read_back`]), and once the object is released its frames
+/// of the object then reads back through `OBJECT_READ`, which the kernel
+/// copies from the object's frames ([`read_back`]), and once the object is released its frames
 /// leave svctest's charge.
 fn large_object()
 {

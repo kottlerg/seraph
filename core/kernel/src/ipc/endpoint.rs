@@ -1455,8 +1455,8 @@ fn recv_parked_of(cpu: usize) -> &'static super::recv_park::RecvParkTable
 
 /// Claim a receiver of `recv` published in a CPU's slot (`hints`, its
 /// endpoint's slot hints) for a call: on a machine of more than one NUMA node
-/// the calling CPU's node's CPUs first ([`RecvQueue::claim_parked_near`]), so
-/// a call is served on its own node when a receiver is parked there; on one
+/// the calling CPU's node's CPUs first ([`claim_slot_receiver_near`]), so a
+/// call is served on its own node when a receiver is parked there; on one
 /// node the scan is [`RecvQueue::claim_parked`]'s, in index order, the node
 /// count's test its one added step.
 ///
@@ -1464,14 +1464,37 @@ fn recv_parked_of(cpu: usize) -> &'static super::recv_park::RecvParkTable
 /// The endpoint's lock is held, with interrupts off, so the CPU stays this
 /// one; `hints` are its slot hints.
 #[cfg(not(test))]
+#[inline]
 unsafe fn claim_slot_receiver(
     recv: &RecvQueue,
     hints: &[core::sync::atomic::AtomicU8],
 ) -> *mut ThreadControlBlock
 {
-    let cpus = boot_cpu_count();
     if crate::numa::node_count() > 1
-        && let Some(near) = crate::numa::cpu_node(crate::arch::current::cpu::current_cpu() as usize)
+    {
+        // SAFETY: as this function's contract.
+        return unsafe { claim_slot_receiver_near(recv, hints) };
+    }
+    // SAFETY: as this function's contract.
+    unsafe { recv.claim_parked(hints, boot_cpu_count(), recv_parked_of) }
+}
+
+/// [`claim_slot_receiver`] on a machine of more than one NUMA node: the
+/// calling CPU's node's CPUs first ([`RecvQueue::claim_parked_near`]), or,
+/// for a CPU with no node, index order. Out of line, so the one-node call
+/// path keeps its code.
+///
+/// # Safety
+/// As [`claim_slot_receiver`].
+#[cfg(not(test))]
+#[inline(never)]
+unsafe fn claim_slot_receiver_near(
+    recv: &RecvQueue,
+    hints: &[core::sync::atomic::AtomicU8],
+) -> *mut ThreadControlBlock
+{
+    let cpus = boot_cpu_count();
+    if let Some(near) = crate::numa::cpu_node(crate::arch::current::cpu::current_cpu() as usize)
     {
         // SAFETY: as this function's contract.
         return unsafe {

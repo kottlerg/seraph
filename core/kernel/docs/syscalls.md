@@ -2755,8 +2755,9 @@ frame is text its mapper shares with any process that maps it later, which the w
 through this thread's capability. procmgr's ELF loader maps text through an Execute-bearing
 capability ([services/procmgr/README.md](../../../services/procmgr/README.md) § Responsibilities),
 so the text of a process whose image is its own, a private or pinned one, takes the write. Text a
-process shares with the other instances of its binary is mapped more than once and refuses it until
-memmgr gives the process a copy of its own of the page (`MAKE_PRIVATE`), and its read-only data
+process shares with the other instances of its binary carries the shared-text mark memmgr maps it
+with and refuses it, however many instances map it, until memmgr gives the process a copy of its own
+of the page (`MAKE_PRIVATE`), and its read-only data
 segments, mapped through Map-only capabilities, refuse it always. The frame is
 written through the kernel's mapping of it; the thread's mapping is not changed, so W^X holds for
 every user mapping. Every write synchronises instruction fetch on every CPU before the call returns,

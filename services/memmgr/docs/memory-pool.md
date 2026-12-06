@@ -1049,9 +1049,9 @@ one receive's return to the next receive, in this order:
    and a `SWAP_RESTORE` for its move to the chunk's process's stripe and its open of the slot's
    bytes (§ Disk tier, Read-back).
 2. **Retire.** The memory object the request queued, one at most, retires whole before the reply,
-   with G held from the request's handling on: memmgr's view of it is unmapped, its span given back
-   and its frames retired (§ Memory objects, Release), at most `SEAL_OBJECT_MAX_GRANTS` (63) of
-   them, so no later request finds them charged. An object a reply's undo queues retires the same
+   with G held from the request's handling on: its frames retire (§ Memory objects, Release), at
+   most `SEAL_OBJECT_MAX_GRANTS` (63) of them, so no later request finds them charged. An object a
+   reply's undo queues retires the same
    way right after the undo, at whichever step sent the reply. Then, after the reply, one batch of
    at most `TEARDOWN_STEPS` (64) holders of node handle states dropped with holders are each sent
    their donation-end Notification and their link freed (§ Distribution policy, Charged grants).

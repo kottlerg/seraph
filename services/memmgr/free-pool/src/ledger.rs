@@ -74,7 +74,7 @@ use crate::commit::{self, CommitNeed};
 use crate::deferred::{DeferredList, RecheckBudget};
 use crate::disk::SwapSlots;
 use crate::index::{ProcessIndex, WordStore, grant_key};
-use crate::pool::{Fit, FreePool, Grant, MAX_GRANT_RUNS, SelectError};
+use crate::pool::{FreePool, MAX_GRANT_RUNS};
 use crate::short_draw::{ShortDraw, Weighed};
 use crate::window::{self, FaultSpan, WindowRuns};
 use crate::{
@@ -4869,37 +4869,27 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         (found, false)
     }
 
-    /// Select runs for `want` pages as [`FreePool::select`] does, `split`
-    /// being the kernel's `memory_split`, and while the selection comes up
-    /// short and a window holds a reserved chunk, release `batch` windows'
+    /// While a window holds a reserved chunk, release `batch` windows'
     /// reserved runs to the pool, the oldest first
-    /// ([`Ledger::release_windows`]), and select again: no reservation fails
-    /// a draw the pool could meet with it released
-    /// (`services/memmgr/docs/memory-pool.md` § Superpage windows).
-    ///
-    /// # Errors
-    /// The last selection's [`SelectError`], once no window holds a reserved
-    /// chunk.
-    pub fn select_releasing(
+    /// ([`Ledger::release_windows`]), and run the selection `pick` again,
+    /// until it is met: no reservation fails a draw the pool could meet with
+    /// it released (`services/memmgr/docs/memory-pool.md` § Superpage
+    /// windows). The caller's own selection came up short before the call.
+    /// `None` once no window holds a reserved chunk with `pick` unmet.
+    pub fn select_releasing<T, E>(
         &mut self,
-        want: u32,
-        fit: Fit,
         batch: u32,
-        mut split: impl FnMut(u64, u64) -> Option<u64>,
-    ) -> Result<Grant, SelectError>
+        mut pick: impl FnMut(&mut Self) -> Result<T, E>,
+    ) -> Option<T>
     {
-        loop
+        while self.pool.reserved_pages() > 0 && self.release_windows(batch.max(1)) > 0
         {
-            let short = match self.pool.select(&mut self.arena, want, fit, &mut split)
+            if let Ok(found) = pick(self)
             {
-                Ok(grant) => return Ok(grant),
-                Err(short) => short,
-            };
-            if self.pool.reserved_pages() == 0 || self.release_windows(batch.max(1)) == 0
-            {
-                return Err(short);
+                return Some(found);
             }
         }
+        None
     }
 
     /// The base of the first chunk of region `reg` that has an entry, at or
@@ -7799,6 +7789,7 @@ mod tests
     use crate::arena::test_store::VecStore;
     use crate::budget::{NO_MAX, reserve_pages};
     use crate::chunk::{COLD_SWEEPS, ChunkState};
+    use crate::pool::Fit;
 
     const UNMAPPED: u64 = u64::MAX;
 
@@ -9603,11 +9594,13 @@ mod tests
             assert_eq!(l.pool.pooled_pages(), 0);
             assert_eq!(l.pool.selectable_pages(), 31 * 16);
             let mut next = 1000;
-            let split = |_: u64, _: u64| {
+            let mut split = |_: u64, _: u64| {
                 next += 1;
                 Some(next)
             };
-            let grant = l.select_releasing(16, fit, 1, split).unwrap();
+            let grant = l
+                .select_releasing(1, |l| l.pool.select(&mut l.arena, 16, fit, &mut split))
+                .unwrap();
             let pages: u32 = grant.entries[..grant.count].iter().map(|e| e.1).sum();
             assert_eq!(pages, 16, "{fit:?}");
             assert_eq!(l.pool.reserved_pages(), 0);
@@ -9623,10 +9616,14 @@ mod tests
         }
         // With no reservation, a short selection reports short.
         let (mut l, _, _) = window_ledger();
-        assert_eq!(
-            l.select_releasing(16, Fit::Contiguous, 1, |_, _| Some(1))
-                .err(),
-            Some(SelectError::Contiguous)
+        assert!(
+            l.select_releasing(1, |l| l.pool.select(
+                &mut l.arena,
+                16,
+                Fit::Contiguous,
+                |_, _| Some(1)
+            ))
+            .is_none()
         );
     }
 

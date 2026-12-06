@@ -771,6 +771,7 @@ fn restore(
         region: &region,
         page_base: n.page_base,
         aspace,
+        home: None,
     };
     match evict::restore(held, &at, source, answer.space(), clock)
     {

@@ -114,11 +114,11 @@ class ([Coalescing](#coalescing)). The pool holds a size-tree root for each
 value of the class bits, 512 of 8 B (4 KiB), so a run's class indexes the roots
 with no bounds check; the roots past the none class's stay empty.
 
-Selection descends the size trees, never walks the pool, and takes no account of
-nodes: it finds the run one size tree of every run, ordered by page count alone,
-would give, with one descent of class 0's tree on a machine of one node, and on
-a machine of more one descent of each node class's tree up to the highest node
-class filed and of the none class's, at most `MAX_NODES` and one:
+Selection descends the size trees and never walks the pool. A node-blind selection, every one but a
+demand fault's, takes no account of nodes: it finds the run one size tree of every run, ordered by
+page count alone, would give, with one descent of class 0's tree on a machine of one node, and on a
+machine of more one descent of each node class's tree up to the highest node class filed and of the
+none class's, at most `MAX_NODES` and one:
 
 - **Best fit.** A run covering at least `N` pages serves a
   `REQUIRE_CONTIGUOUS` request and the single-run case of best-effort
@@ -432,29 +432,29 @@ covers the faulting chunk's part, that part is backed by one run; each further c
 a run of its own.
 
 The span, the window's part in the faulting chunk, is a fault-around preference, and the process's
-budget node bounds it. memmgr first admits
-as much of the span as the node takes ([Distribution policy](#distribution-policy)): the span,
-clamped to what the max of the node and of every ancestor leaves, and to the free pages outside
-`promised` ([Commit](#commit)) above, for a node outside the system reserve, the growth floor (the
-reserve and, while chunks are swapped, the restore headroom). A fault in a committed region skips
-this admission: its commitment carries the span's charge, and `promised` its pages
-([Commit](#commit)). A fault is declined with code 7 when the growth floor admits not even the
-faulting page. It is declined with code 10 only when the max admits not even the faulting page, or,
-when the map needs page-table funding, not the faulting page and the least donation beside it, and
-with code 9 when the growth floor refuses that donation. A longer run whose funding is refused is
-shortened first ([Client page-table funding](#client-page-table-funding)). It then takes a run
-covering the admitted pages: for a whole chunk, the run reserved for it, or the faulting chunk's
-run of the superpage window its fault opens ([Superpage windows](#superpage-windows)), else the
-first run of the faulting thread's cache ([Per-CPU caches](#per-cpu-caches)); else one from the
-pool, as a `REQUIRE_CONTIGUOUS` request would
-select it, with the caches drained and the deferred list rechecked before it fails (see
-[Reclamation](#reclamation)). When no free run covers them, it takes the largest free run whole,
-which needs no split, and maps it over the part of the span around the faulting page: from the
-faulting page up, moved down only as far as needed to stay inside the span. A later fault on a page
-of the span the run did not cover is backed the same way, so the chunk fills in parts, each part one
-run and one frame record. A fault in an uncommitted region is therefore declined for want of RAM
-(code 7, [`ipc-interface.md`](ipc-interface.md) § Kernel-origin fault message) only when the free
-pool holds no page, when every free page is in the growth floor (the system reserve and, while
+budget node bounds it. memmgr first admits as much of the span as the node takes ([Distribution
+policy](#distribution-policy)): the span, clamped to what the max of the node and of every ancestor
+leaves, and to the free pages outside `promised` ([Commit](#commit)) above, for a node outside the
+system reserve, the growth floor (the reserve and, while chunks are swapped, the restore headroom).
+A fault in a committed region skips this admission: its commitment carries the span's charge, and
+`promised` its pages ([Commit](#commit)). A fault is declined with code 7 when the growth floor
+admits not even the faulting page. It is declined with code 10 only when the max admits not even the
+faulting page, or, when the map needs page-table funding, not the faulting page and the least
+donation beside it, and with code 9 when the growth floor refuses that donation. A longer run whose
+funding is refused is shortened first ([Client page-table funding](#client-page-table-funding)). It
+then takes a run covering the admitted pages: for a whole chunk, the run reserved for it, or the
+faulting chunk's run of the superpage window its fault opens ([Superpage
+windows](#superpage-windows)), else the first run of the faulting thread's cache ([Per-CPU
+caches](#per-cpu-caches)); else one from the pool, as a `REQUIRE_CONTIGUOUS` request would select it
+but in the receiving thread's node order (its own node's best fit first, [Per-CPU
+caches](#per-cpu-caches)), with the caches drained and the deferred list rechecked before it fails
+(see [Reclamation](#reclamation)). When no free run covers them, it takes the largest free run
+whole, which needs no split, and maps it over the part of the span around the faulting page: from
+the faulting page up, moved down only as far as needed to stay inside the span. A later fault on a
+page of the span the run did not cover is backed the same way, so the chunk fills in parts, each
+part one run and one frame record. A fault in an uncommitted region is therefore declined for want
+of RAM (code 7, [`ipc-interface.md`](ipc-interface.md) § Kernel-origin fault message) only when the
+free pool holds no page, when every free page is in the growth floor (the system reserve and, while
 chunks are swapped, the restore headroom) and the process's node is outside the reserve, or when the
 split of a run larger than the pages to back fails. A fault in a committed region is declined with
 code 7 only for that failed split; when its draw finds no page, even after memmgr evicted victims in
@@ -1016,26 +1016,37 @@ without one, and its faults take every run from the pool.
   one Svnapot group
   ([core/kernel/docs/memory-internals.md](../../../core/kernel/docs/memory-internals.md) § NAPOT
   Contiguity (RISC-V)). A chunk backed from the pool, when the cache is empty, takes its run as
-  `REQUIRE_CONTIGUOUS` selects it, with no alignment preference and with no account of nodes, so the
-  pool path keeps to the node-blind best fit. What a refused split leaves whole goes back to the
-  pool, and so does every run of a refill a drain overtook or that no arena slot took, each merging
-  with its neighbours as it joins. The splits' slots are part of the `CSpace` mark (§ CSpace
-  headroom).
+  `REQUIRE_CONTIGUOUS` selects it, with no alignment preference, in the receiving thread's node
+  order: on a pool of more than one node, the best fit among the runs of that thread's own node (the
+  class `NodeOrder::home` names), one descent of its size tree, and with none there among those of
+  each other node in the order the thread's refill takes them, rebuilt from the kernel's distances
+  on that path alone (`free_pool::FreePool::select_near`), then the node-blind selection; on one
+  node the selection is the node-blind one alone. Every pool selection a demand fault makes for its
+  process's pages takes this path: the faulting chunk's span and each further chunk of its window, a
+  write fault's private copy of an attachment page, and the runs of a fault's restore of a
+  compressed chunk. What a refused split leaves whole goes back to the pool, and so does every run
+  of a refill a drain overtook or that no arena slot took, each merging with its neighbours as it
+  joins. The splits' slots are part of the `CSpace` mark (§ CSpace headroom).
 - **Drain.** When the level leaves `NORMAL` (§ Memory pressure), and before any selection from the
   pool fails (§ Reclamation), every cache is returned to the pool, each run merging with its
   neighbours as it joins, so a grant, a fault or memmgr's own growth never goes without a run
   because a cache holds it, and none is admitted against the run of a refill in flight (Free,
   above).
 
-A fault is backed from the cache of the thread that receives it, which is its CPU's thread only when
-the kernel hands it there: the fault message carries no CPU, and the kernel gives a call to the
-receiver its own CPU holds when that CPU queues no other thread, else to the longest-waiting queued
-receiver or one another CPU holds
+A fault is backed from the cache, or the node, of the thread that receives it. The fault message
+carries no CPU; the kernel gives a call to the receiver its own CPU holds when that CPU queues no
+other thread, else to the longest-waiting queued receiver, else to one another CPU holds, those of
+the caller's NUMA node first
 ([core/kernel/docs/ipc-internals.md](../../../core/kernel/docs/ipc-internals.md) § Wait Queues). So
-the node-local refill makes a fault's frame local to the faulting CPU's node when its CPU's thread
-receives the fault, and its cache was not empty: a fault another CPU's thread receives, while
-memmgr's own thread is queued on the faulting CPU, is backed from that thread's node, and a fault on
-an empty cache from the node-blind pool path. This is a limit of this design.
+a fault goes to a receive thread of the faulting CPU's node whenever one is parked there: its own
+CPU's, or, while that one is busy, another thread of the node. Its frame is then local when that
+node has the memory: a run of the thread's cache, which a refill fills from the node while it holds
+a chunk-sized run, or a run of the node covering the request. Otherwise the frame comes from the
+next node in the thread's order, and, when no node has a covering run, from the largest free run of
+any node. A fault taken by a queued receive thread (one whose CPU's table had no slot left for
+memmgr's endpoint), or that finds no thread parked on its node, every one of them busy, goes to a
+thread of any node, and is backed in that thread's order. This is a limit of this design, which
+puts no CPU in the fault message.
 
 Each thread pops from and refills only its own cache; any thread drains them all. Every step is
 made under an exclusive hold of G but a refill's split, which runs with G released on a run no other
@@ -1088,11 +1099,11 @@ the pool before it acts on the chunk, filed as any freed run is, with no fresh s
 fault, `FILL_REGION`, a discard, a shrink, `UNREGISTER_REGION` and the process's teardown
 (`Ledger::release_reserved_chunk`, or the retirement of the chunk's entry). A selection that comes
 up short releases the reservations of `RELEASE_WINDOWS` (8) windows, the oldest first, and selects
-again, until it is met or no chunk is reserved (`Ledger::select_releasing`), before it drains the
-caches and rechecks the deferred runs ([Reclamation](#reclamation)), so no reservation fails an
-allocation, a refill or an admission the pool could meet with it released. The window records are
-chained oldest first, so a release reaches the window whose reservations stood longest, the one its
-process touches least.
+again, until it is met or no chunk is reserved (`Ledger::select_releasing`), after it drains the
+caches and before it rechecks the deferred runs ([Reclamation](#reclamation)), so no reservation
+fails an allocation, a refill or an admission the pool could meet with it released. The window
+records are chained oldest first, so a release reaches the window whose reservations stood longest,
+the one its process touches least.
 
 **Pressure.** Below `NORMAL` memmgr opens no window and completes none: a fault on a reserved chunk
 releases its run and is backed as any other, so no window is made one large leaf while memory is

@@ -4,7 +4,7 @@
 // core/kernel/src/mm/frame_map.rs
 
 //! Frame map table: per-physical-frame counts of the user leaf mappings that
-//! name each frame of RAM.
+//! name each frame of RAM, each with the frame's shared-text mark.
 //!
 //! The invariant the counts keep, the paths that raise and lower them, and the
 //! ordering the retype check relies on are defined in
@@ -13,7 +13,8 @@
 //! `cap::retype::retype_allocate` asks before it carves a page into kernel
 //! objects (docs/capability-model.md § Typed Memory), and whose per-region sum
 //! `SYS_CAP_INFO`'s `CAP_INFO_MEMORY_MAPPINGS` reports to a Memory cap's holder;
-//! `SYS_THREAD_WRITE_MEM` reads one frame's count before a text write.
+//! `SYS_THREAD_WRITE_MEM` reads one frame's count and mark before a text
+//! write.
 //!
 //! Storage is two-level: a table of chunk pointers, one per GiB below the top
 //! of DRAM, each naming a 1 MiB buddy block of [`FRAMES_PER_CHUNK`]
@@ -61,6 +62,67 @@ fn chunks_touched(base: u64, size: u64) -> Option<(usize, usize)>
         usize::try_from(base >> CHUNK_SHIFT).ok()?,
         usize::try_from(last_byte >> CHUNK_SHIFT).ok()?,
     ))
+}
+
+/// A frame word's shared-text mark: set by a `SYS_MEM_MAP` with
+/// `MAP_SHARED_TEXT` while the frame's count is nonzero, and cleared only by
+/// the lowering that takes the count to zero.
+const SHARED_TEXT: u32 = 1 << 31;
+
+/// A frame word's count field, and its ceiling: a saturated count refuses a
+/// further raise.
+const COUNT: u32 = SHARED_TEXT - 1;
+
+/// The word a raise leaves: the count one higher, the mark kept; `None` at
+/// the ceiling.
+fn raised(word: u32) -> Option<u32>
+{
+    // Below the ceiling the increment stays inside the count field.
+    (word & COUNT != COUNT).then(|| word.wrapping_add(1))
+}
+
+/// The word a lowering leaves: the count one lower, the mark kept, and the
+/// whole word zero when the count falls to zero, so the mark is cleared in
+/// the same atomic step; `None` when the count is already zero.
+fn lowered(word: u32) -> Option<u32>
+{
+    match word & COUNT
+    {
+        0 => None,
+        1 => Some(0),
+        // The count field is at least 2, so the decrement stays inside it.
+        _ => Some(word.wrapping_sub(1)),
+    }
+}
+
+/// The word a mark leaves: the mark set, the count kept; `None` when the
+/// count is zero (a mark never stands on an unmapped frame) or the mark is
+/// already set (nothing to store).
+fn marked(word: u32) -> Option<u32>
+{
+    (word & COUNT != 0 && word & SHARED_TEXT == 0).then_some(word | SHARED_TEXT)
+}
+
+/// One frame's state as the text-write check reads it, from one load of its
+/// word.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameUse
+{
+    /// User leaf mappings and pins counted on the frame.
+    pub mappings: u64,
+    /// The frame carries the shared-text mark.
+    pub shared_text: bool,
+}
+
+impl FrameUse
+{
+    fn of(word: u32) -> Self
+    {
+        Self {
+            mappings: u64::from(word & COUNT),
+            shared_text: word & SHARED_TEXT != 0,
+        }
+    }
 }
 
 /// Per-frame user-mapping counters, chunked per GiB of physical address space.
@@ -194,12 +256,12 @@ impl FrameMap
 
     /// Count one more user leaf mapping of the frame holding `phys`.
     ///
-    /// Reaching the `u32` ceiling takes 2^32 leaf PTEs naming one frame, 32 GiB
-    /// of page tables, and a saturated count refuses the map, never wraps
-    /// (docs/limits.md § Kernel: memory management).
+    /// Reaching the count's ceiling, 2^31 - 1, takes as many leaf PTEs naming
+    /// one frame, 16 GiB of page tables, and a saturated count refuses the
+    /// map, never wraps (docs/limits.md § Kernel: memory management).
     ///
     /// # Errors
-    /// `Err(())` when the count is already `u32::MAX`; nothing changes.
+    /// `Err(())` when the count is already at its ceiling; nothing changes.
     pub fn raise(&self, phys: u64) -> Result<(), ()>
     {
         let Some(counter) = self.counter(phys)
@@ -208,12 +270,47 @@ impl FrameMap
             return Ok(());
         };
         counter
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_add(1))
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, raised)
             .map(|_| ())
             .map_err(|_| ())
     }
 
-    /// Count one fewer user leaf mapping of the frame holding `phys`.
+    /// Mark the frame holding `phys` as shared text, for a `SYS_MEM_MAP`
+    /// with `MAP_SHARED_TEXT`. The caller holds a count on the frame (its
+    /// pin), so the mark lasts at least until that count is lowered, and
+    /// then until the frame's last count is; a frame with no count, which only
+    /// a caller breaking that contract presents, is left unmarked. An
+    /// untracked frame is never marked, and the text-write check refuses it
+    /// for its zero count. Returns whether the frame carries the mark after
+    /// the call.
+    pub fn mark_shared_text(&self, phys: u64) -> bool
+    {
+        let Some(counter) = self.counter(phys)
+        else
+        {
+            return false;
+        };
+        match counter.try_update(Ordering::SeqCst, Ordering::SeqCst, marked)
+        {
+            Ok(_) => true,
+            // Refused: the word was already marked, or had no count.
+            Err(word) => word & SHARED_TEXT != 0,
+        }
+    }
+
+    /// The count and the shared-text mark of the frame holding `phys`, from
+    /// one load; an untracked frame reads as no mapping and no mark.
+    #[must_use]
+    pub fn frame_use(&self, phys: u64) -> FrameUse
+    {
+        self.counter(phys).map_or_else(FrameUse::default, |c| {
+            FrameUse::of(c.load(Ordering::SeqCst))
+        })
+    }
+
+    /// Count one fewer user leaf mapping of the frame holding `phys`. The
+    /// lowering that takes the count to zero clears the frame's shared-text
+    /// mark in the same atomic step.
     ///
     /// A count already at zero stays zero; that is an accounting defect (a
     /// removal with no matching raise), reported on the kernel console.
@@ -225,7 +322,7 @@ impl FrameMap
             return;
         };
         if counter
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, lowered)
             .is_err()
         {
             report_underflow(phys);
@@ -238,19 +335,20 @@ impl FrameMap
     {
         frames_of(phys, len).any(|frame| {
             self.counter(frame)
-                .is_some_and(|c| c.load(Ordering::SeqCst) != 0)
+                .is_some_and(|c| c.load(Ordering::SeqCst) & COUNT != 0)
         })
     }
 
-    /// The sum of the counts of every frame of `[phys, phys + len)`,
-    /// saturating at `u64::MAX`; an untracked frame counts zero.
+    /// The sum of the counts of every frame of `[phys, phys + len)`, the
+    /// shared-text marks left out, saturating at `u64::MAX`; an untracked
+    /// frame counts zero.
     #[must_use]
     pub fn mappings_in(&self, phys: u64, len: u64) -> u64
     {
         frames_of(phys, len)
             .filter_map(|frame| self.counter(frame))
             .fold(0, |total, c| {
-                total.saturating_add(u64::from(c.load(Ordering::SeqCst)))
+                total.saturating_add(FrameUse::of(c.load(Ordering::SeqCst)).mappings)
             })
     }
 }
@@ -354,6 +452,20 @@ pub fn raise(phys: u64) -> Result<(), ()>
 pub fn lower(phys: u64)
 {
     FRAME_MAP.lower(phys);
+}
+
+/// Mark `phys` as shared text in [`FRAME_MAP`] ([`FrameMap::mark_shared_text`]);
+/// whether the frame carries the mark after the call.
+pub fn mark_shared_text(phys: u64) -> bool
+{
+    FRAME_MAP.mark_shared_text(phys)
+}
+
+/// The count and shared-text mark of `phys` in [`FRAME_MAP`].
+#[must_use]
+pub fn frame_use(phys: u64) -> FrameUse
+{
+    FRAME_MAP.frame_use(phys)
 }
 
 /// True when [`FRAME_MAP`] counts a mapping of any frame of `[phys, phys + len)`.
@@ -604,11 +716,227 @@ mod tests
     {
         let map = table_with_gib_one();
         let frame = 1 << 30;
+        // Saturated with and without the mark: the ceiling is the count
+        // field's, and the mark is not taken for count.
+        for word in [COUNT, COUNT | SHARED_TEXT]
+        {
+            map.counter(frame).unwrap().store(word, Ordering::SeqCst);
+            assert_eq!(map.raise(frame), Err(()));
+            assert_eq!(map.counter(frame).unwrap().load(Ordering::SeqCst), word);
+        }
+        // One below it, a raise reaches the ceiling and leaves the mark alone.
         map.counter(frame)
             .unwrap()
-            .store(u32::MAX, Ordering::SeqCst);
-        assert_eq!(map.raise(frame), Err(()));
-        assert_eq!(map.counter(frame).unwrap().load(Ordering::SeqCst), u32::MAX);
+            .store((COUNT - 1) | SHARED_TEXT, Ordering::SeqCst);
+        map.raise(frame).unwrap();
+        assert_eq!(
+            map.frame_use(frame),
+            FrameUse {
+                mappings: u64::from(COUNT),
+                shared_text: true
+            }
+        );
+    }
+
+    // Defect caught: a mark that a later lowering clears while the frame is
+    // still mapped (a shared image page then takes a text write), or one that
+    // outlives the frame's last mapping (the frame's next, private use refuses
+    // its breakpoints).
+    #[test]
+    fn a_mark_lasts_until_the_last_mapping_goes_and_goes_with_it()
+    {
+        let map = table_with_gib_one();
+        let frame = 1 << 30;
+        map.raise(frame).unwrap();
+        map.raise(frame).unwrap();
+        assert!(map.mark_shared_text(frame));
+        map.lower(frame);
+        assert_eq!(
+            map.frame_use(frame),
+            FrameUse {
+                mappings: 1,
+                shared_text: true
+            }
+        );
+        map.lower(frame);
+        assert_eq!(map.frame_use(frame), FrameUse::default());
+        map.raise(frame).unwrap();
+        assert_eq!(
+            map.frame_use(frame),
+            FrameUse {
+                mappings: 1,
+                shared_text: false
+            },
+            "the frame's next mapping starts unmarked"
+        );
+    }
+
+    // Defect caught: a mark set on a frame no mapping counts, which would
+    // then stand on the frame's next, unrelated use; or a mark on a frame the
+    // table does not track reported as set.
+    #[test]
+    fn a_mark_needs_a_counted_frame()
+    {
+        let map = table_with_gib_one();
+        let frame = 1 << 30;
+        assert!(!map.mark_shared_text(frame));
+        assert_eq!(map.frame_use(frame), FrameUse::default());
+        assert!(!map.mark_shared_text(5 * P), "an untracked frame");
+        assert_eq!(map.frame_use(5 * P), FrameUse::default());
+    }
+
+    // Defect caught: a reader that takes the mark for count, so that a marked
+    // frame mapped once sums 2^31 + 1 mappings, or a retype reads a frame
+    // whose mappings are gone as mapped.
+    #[test]
+    fn the_count_readers_ignore_the_mark()
+    {
+        let map = table_with_gib_one();
+        let base = 1 << 30;
+        map.raise(base).unwrap();
+        map.raise(base + P).unwrap();
+        assert!(map.mark_shared_text(base));
+        assert_eq!(map.mappings_in(base, 2 * P), 2);
+        map.lower(base);
+        assert!(!map.any_mapped(base, P));
+        assert_eq!(map.mappings_in(base, 2 * P), 1);
+    }
+
+    /// One step of a mapper in [`every_interleaving_keeps_a_held_mark`].
+    #[derive(Clone, Copy)]
+    enum Step
+    {
+        Raise,
+        Mark,
+        Lower,
+    }
+
+    /// A mapper of one frame: its steps, how many it has taken, the counts it
+    /// holds, and whether it holds a mapping made by a marking map.
+    #[derive(Clone, Copy)]
+    struct Mapper
+    {
+        steps: &'static [Step],
+        next: usize,
+        held: u32,
+        marked_hold: bool,
+    }
+
+    /// A `SYS_MEM_MAP` with `MAP_SHARED_TEXT` and its later unmap: pin,
+    /// mark, leaf, unpin, unmap.
+    const FLAGGED: &[Step] = &[
+        Step::Raise,
+        Step::Mark,
+        Step::Raise,
+        Step::Lower,
+        Step::Lower,
+    ];
+    /// The same map without the flag.
+    const UNFLAGGED: &[Step] = &[Step::Raise, Step::Raise, Step::Lower, Step::Lower];
+    /// The last unmap of a mapping that exists when the run starts.
+    const LAST_UNMAP: &[Step] = &[Step::Lower];
+
+    /// Take every interleaving of `mappers`' remaining steps from the frame's
+    /// current word, checking the lifetime model after each step; returns the
+    /// interleavings taken.
+    fn explore(map: &FrameMap, frame: u64, mappers: &mut [Mapper]) -> u64
+    {
+        let word = map.counter(frame).unwrap().load(Ordering::SeqCst);
+        let mut taken = 0;
+        for i in 0..mappers.len()
+        {
+            let before = mappers[i];
+            let Some(&step) = before.steps.get(before.next)
+            else
+            {
+                continue;
+            };
+            let m = &mut mappers[i];
+            m.next += 1;
+            match step
+            {
+                Step::Raise =>
+                {
+                    map.raise(frame).unwrap();
+                    m.held += 1;
+                }
+                Step::Mark =>
+                {
+                    assert!(map.mark_shared_text(frame), "a mapper's pin holds a count");
+                    m.marked_hold = true;
+                }
+                Step::Lower =>
+                {
+                    map.lower(frame);
+                    m.held -= 1;
+                    m.marked_hold &= m.held != 0;
+                }
+            }
+            let now = map.frame_use(frame);
+            let held: u32 = mappers.iter().map(|m| m.held).sum();
+            assert_eq!(now.mappings, u64::from(held), "the count is every hold");
+            assert!(
+                !now.shared_text || held != 0,
+                "a mark stands only on a held frame"
+            );
+            if mappers.iter().any(|m| m.marked_hold)
+            {
+                assert!(
+                    now.shared_text,
+                    "a marked mapping still held reads unmarked"
+                );
+            }
+            taken += explore(map, frame, mappers);
+            mappers[i] = before;
+            map.counter(frame).unwrap().store(word, Ordering::SeqCst);
+        }
+        taken.max(1)
+    }
+
+    // The lifetime model (core/kernel/docs/memory-internals.md § Frame Map
+    // Table, Shared-text mark): each raise, mark and lowering is one atomic
+    // step on the frame's word, so every concurrent run of them is one of
+    // these orders. Two marking maps, or a marking and an unmarking one, race
+    // the last unmap of an older mapping, marked or not. Defect caught: any order in which a
+    // frame a marking map still holds reads unmarked (a lowering that clears
+    // the mark early, a mark lost to a racing fall to zero), or a mark left
+    // on a frame no mapping holds.
+    #[test]
+    fn every_interleaving_keeps_a_held_mark()
+    {
+        let map = table_with_gib_one();
+        let frame = 1 << 30;
+        let mapper = |steps| Mapper {
+            steps,
+            next: 0,
+            held: 0,
+            marked_hold: false,
+        };
+        for older_marked in [false, true]
+        {
+            let older = Mapper {
+                held: 1,
+                marked_hold: older_marked,
+                ..mapper(LAST_UNMAP)
+            };
+            let word = if older_marked { 1 | SHARED_TEXT } else { 1 };
+            map.counter(frame).unwrap().store(word, Ordering::SeqCst);
+            // Two marking maps, then a marking and an unmarking one, each
+            // beside the older mapping's last unmap: 11! / (5! 5! 1!) and
+            // 10! / (5! 4! 1!) orders of their steps.
+            for (second, orders) in [(FLAGGED, 2772), (UNFLAGGED, 1260)]
+            {
+                map.counter(frame).unwrap().store(word, Ordering::SeqCst);
+                let mut mappers = [mapper(FLAGGED), mapper(second), older];
+                assert_eq!(explore(map, frame, &mut mappers), orders);
+                assert_eq!(
+                    map.frame_use(frame).mappings,
+                    1,
+                    "the start word is restored"
+                );
+            }
+            map.counter(frame).unwrap().store(0, Ordering::SeqCst);
+        }
     }
 
     #[test]
@@ -650,5 +978,79 @@ mod tests
             "extending the last run needs no new run"
         );
         assert!(!batch.push(last + 3 * P));
+    }
+}
+
+#[cfg(kani)]
+mod proofs
+{
+    use super::{COUNT, SHARED_TEXT, lowered, marked, raised};
+
+    /// The word invariant: a mark stands only on a nonzero count.
+    fn sound(word: u32) -> bool
+    {
+        word & SHARED_TEXT == 0 || word & COUNT != 0
+    }
+
+    // Every word: a raise adds one to the count and keeps the mark, and is
+    // refused exactly at the ceiling; no input loops, so no unwind bound.
+    #[kani::proof]
+    fn a_raise_counts_one_more_and_keeps_the_mark()
+    {
+        let word: u32 = kani::any();
+        match raised(word)
+        {
+            None => assert_eq!(word & COUNT, COUNT),
+            Some(next) =>
+            {
+                assert_eq!(next & COUNT, (word & COUNT) + 1);
+                assert_eq!(next & SHARED_TEXT, word & SHARED_TEXT);
+                assert!(!sound(word) || sound(next));
+            }
+        }
+    }
+
+    // Every word: a lowering takes one from the count, keeps the mark while
+    // the count stays nonzero, and clears the whole word at the fall to zero;
+    // it is refused exactly at a zero count.
+    #[kani::proof]
+    fn a_lowering_clears_the_mark_only_with_the_last_count()
+    {
+        let word: u32 = kani::any();
+        match lowered(word)
+        {
+            None => assert_eq!(word & COUNT, 0),
+            Some(next) =>
+            {
+                assert_eq!(next & COUNT, (word & COUNT) - 1);
+                if next & COUNT == 0
+                {
+                    assert_eq!(next, 0);
+                }
+                else
+                {
+                    assert_eq!(next & SHARED_TEXT, word & SHARED_TEXT);
+                }
+                assert!(sound(next));
+            }
+        }
+    }
+
+    // Every word: a mark sets the mark and keeps the count, and is refused
+    // exactly on a zero count or a word already marked.
+    #[kani::proof]
+    fn a_mark_sets_only_the_mark_on_a_counted_frame()
+    {
+        let word: u32 = kani::any();
+        match marked(word)
+        {
+            None => assert!(word & COUNT == 0 || word & SHARED_TEXT != 0),
+            Some(next) =>
+            {
+                assert_eq!(next & COUNT, word & COUNT);
+                assert_ne!(next & SHARED_TEXT, 0);
+                assert!(sound(next));
+            }
+        }
     }
 }

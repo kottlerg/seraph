@@ -806,17 +806,17 @@ pub struct Commitment
 
 /// The zero-object attachment pages one zero frame backs at most. Each page
 /// maps its zero frame at most once, so the kernel's per-frame mapping count,
-/// a saturating `u32` that refuses the map at its ceiling, stays below half
-/// of it, and no process can make another's read of the zero object fail. A
-/// larger zero region is attached in several attachments.
-pub const ZERO_FRAME_SPAN: u64 = 1 << 31;
+/// which saturates at 2^31 - 1 and refuses the map there, stays about half
+/// that ceiling at most, and no process can make another's read of the zero object
+/// fail. A larger zero region is attached in several attachments.
+pub const ZERO_FRAME_SPAN: u64 = 1 << 30;
 
 /// The regions that may attach one memory object at once. Each maps an object
 /// frame at most once, and memmgr's own view of the frame once more
 /// ([`MemObject::runs`]), so the kernel's per-frame mapping count of an
-/// object frame stays below its `u32` ceiling and no attacher can make
+/// object frame stays below its ceiling, 2^31 - 1, and no attacher can make
 /// another's read fail.
-pub const OBJECT_MAX_ATTACHMENTS: u32 = 1 << 31;
+pub const OBJECT_MAX_ATTACHMENTS: u32 = 1 << 30;
 
 /// A zero frame (`services/memmgr/docs/memory-pool.md` § Memory objects,
 /// Mapping bound): one zeroed page that every untouched page of the

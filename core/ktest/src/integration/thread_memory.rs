@@ -21,6 +21,11 @@
 //!   derived cap, as a process loader maps text, frame mapped once) refuses a
 //!   write without `THREAD_MEM_TEXT` and takes one with it, and a text page
 //!   whose frame ktest also maps refuses it;
+//! - a text page whose frame a map marked as shared text (`MAP_SHARED_TEXT`)
+//!   refuses a text write while mapped once; the mark stays while a mapping
+//!   made without the flag holds the frame after the marking one is gone, and
+//!   is gone with the frame's last mapping, so the frame mapped again without
+//!   the flag takes the write;
 //! - a page lent read-only (mapped writable through its frame's full-rights
 //!   cap, then mapped again over that writable leaf through a Map-only derived
 //!   cap, so the remap rewrites the leaf's grant) refuses a `mem_protect` to
@@ -44,7 +49,7 @@
 //! same way, the case where the caller's space is the target's.
 
 use syscall::{
-    MAP_EXECUTABLE, MAP_READ, MAP_WRITABLE, cap_create_aspace, cap_create_cspace,
+    MAP_EXECUTABLE, MAP_READ, MAP_SHARED_TEXT, MAP_WRITABLE, cap_create_aspace, cap_create_cspace,
     cap_create_thread, cap_delete, cap_derive, mem_map, mem_protect, mem_unmap, mmio_map,
     mmio_split, system_info, thread_read_mem, thread_write_mem,
 };
@@ -82,6 +87,9 @@ const B_UNMAPPED: u64 = 0x4040_0000;
 const B_DEVICE: u64 = 0x4050_0000;
 /// B's VA of the page lent read-only (mapped through a Map-only cap).
 const B_LENT: u64 = 0x4060_0000;
+/// B's VA of the text frame's second mapping, made without the shared-text
+/// flag.
+const B_TEXT_ALIAS: u64 = 0x4070_0000;
 
 /// The bytes ktest stores in the text page, then the bytes the text write
 /// puts in their place; never executed.
@@ -230,6 +238,7 @@ fn other_space(ctx: &TestContext, frames: &mut Frames) -> TestResult
         .and_then(|()| data_copies(th))
         .and_then(|()| refusals(th))
         .and_then(|()| text_write(th))
+        .and_then(|()| shared_text_mark(b, th, text))
         .and_then(|()| lent_page_refused(b, th, lent))
         .and_then(|()| device_refused(ctx, b, th, lent));
     let deleted = cap_delete(b).is_ok();
@@ -516,6 +525,61 @@ fn text_write(th: u64) -> TestResult
         != Err(err(SyscallError::InvalidState))
     {
         return Err("integration::thread_memory: a text write to a shared frame was taken");
+    }
+    Ok(())
+}
+
+/// Map `text` executable at `va` of `b` through an Execute-bearing,
+/// Write-less copy, with `flags` beside the permissions.
+fn map_text(text: u64, b: u64, va: u64, flags: u64) -> TestResult
+{
+    map_attenuated(text, RIGHTS_MEM_MAP_RX, b, va, flags)
+}
+
+/// Unmap one page of `b`.
+fn unmap_b(b: u64, va: u64) -> TestResult
+{
+    // SAFETY: `b` is an address space this test created, not ktest's own.
+    unsafe { mem_unmap(b, va, 1) }.map_err(|_| "integration::thread_memory: B mem_unmap failed")
+}
+
+/// The shared-text mark on the text page's frame, which only B maps, once,
+/// at `B_TEXT` (`text_write` patched it there): remapped with
+/// `MAP_SHARED_TEXT` alone, whose permissions derive from the cap, a text
+/// write is refused though the frame is mapped once; mapped again without the
+/// flag at `B_TEXT_ALIAS` and unmapped at `B_TEXT`, the write through the
+/// alias is still refused; unmapped there too, the frame is mapped by nothing,
+/// and mapped again without the flag it takes the write.
+fn shared_text_mark(b: u64, th: u64, text: u64) -> TestResult
+{
+    let mut got = [0u8; 8];
+    let shared = Err(err(SyscallError::InvalidState));
+    unmap_b(b, B_TEXT)?;
+    map_text(text, b, B_TEXT, MAP_SHARED_TEXT)?;
+    // SAFETY: the thread's space is B, not ktest's.
+    if unsafe { thread_write_mem(th, B_TEXT, &TEXT_OLD, THREAD_MEM_TEXT) } != shared
+    {
+        return Err("integration::thread_memory: a text write to a marked frame was taken");
+    }
+    map_text(text, b, B_TEXT_ALIAS, MAP_EXECUTABLE)?;
+    unmap_b(b, B_TEXT)?;
+    // SAFETY: the thread's space is B, not ktest's.
+    if unsafe { thread_write_mem(th, B_TEXT_ALIAS, &TEXT_OLD, THREAD_MEM_TEXT) } != shared
+    {
+        return Err("integration::thread_memory: a frame's mark went before its last mapping did");
+    }
+    if thread_read_mem(th, B_TEXT_ALIAS, &mut got) != Ok(8) || got != TEXT_NEW
+    {
+        return Err("integration::thread_memory: a refused text write changed the frame");
+    }
+    unmap_b(b, B_TEXT_ALIAS)?;
+    map_text(text, b, B_TEXT, MAP_EXECUTABLE)?;
+    // SAFETY: the thread's space is B, not ktest's.
+    unsafe { thread_write_mem(th, B_TEXT, &TEXT_OLD, THREAD_MEM_TEXT) }
+        .map_err(|_| "integration::thread_memory: a frame's mark outlived its last mapping")?;
+    if thread_read_mem(th, B_TEXT, &mut got) != Ok(8) || got != TEXT_OLD
+    {
+        return Err("integration::thread_memory: the text write after the mark did not land");
     }
     Ok(())
 }

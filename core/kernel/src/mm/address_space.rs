@@ -304,7 +304,8 @@ unsafe impl Sync for AddressSpace {}
 pub enum TextWrite
 {
     /// `THREAD_MEM_TEXT` set: a read-only page whose leaf grants write or
-    /// execute and whose frame is mapped once takes the write.
+    /// execute and whose frame is mapped once and not marked as shared text
+    /// takes the write.
     Permitted,
     /// `THREAD_MEM_TEXT` clear: a read-only page refuses the write.
     Refused,
@@ -510,26 +511,29 @@ pub fn thread_mem_page_check(
 
 /// Whether `SYS_THREAD_WRITE_MEM` may write a page whose user leaf grants
 /// `leaf` and records `grant`, with `text` as the call's flag gives it;
-/// `mappings` counts the frame's user leaf mappings and is read only for a
-/// read-only leaf.
+/// `frame` reads the frame's mapping count and shared-text mark, and is
+/// called only for a read-only leaf.
 ///
 /// A writable leaf takes any write, as a store of the thread would. A
 /// read-only one, such as text, needs `text`; a grant of write or execute,
 /// so that the capability that mapped it let its holder change or run what
 /// it holds, which a Map-only capability (a firmware table, a page lent
-/// read-only) does not; and its frame mapped exactly once: the frame of a
-/// read-only page mapped elsewhere too may be another process's text or
-/// data, which the write would change through this thread's capability.
+/// read-only) does not; and its frame mapped exactly once and not marked as
+/// shared text: the frame of a read-only page mapped elsewhere too may be
+/// another process's text or data, and a marked frame is text its mapper
+/// shares (an image object's page), which the write would change through this
+/// thread's capability for every process that maps it.
 ///
 /// # Errors
 /// - `InsufficientRights`: the leaf is read-only and `text` is
 ///   [`TextWrite::Refused`], or its grant holds neither write nor execute.
-/// - `InvalidState`: the leaf is read-only and the frame has another mapping.
+/// - `InvalidState`: the leaf is read-only and the frame has another
+///   mapping or carries the shared-text mark.
 pub fn thread_mem_write_check(
     leaf: crate::mm::paging::PageFlags,
     grant: crate::mm::paging::LeafGrant,
     text: TextWrite,
-    mappings: impl FnOnce() -> u64,
+    frame: impl FnOnce() -> crate::mm::frame_map::FrameUse,
 ) -> Result<(), SyscallError>
 {
     if leaf.writable
@@ -540,7 +544,8 @@ pub fn thread_mem_write_check(
     {
         return Err(SyscallError::InsufficientRights);
     }
-    if mappings() != 1
+    let frame = frame();
+    if frame.shared_text || frame.mappings != 1
     {
         return Err(SyscallError::InvalidState);
     }
@@ -2003,7 +2008,7 @@ impl AddressSpace
     /// Each page must be mapped by a 4 KiB user leaf of normal memory below
     /// the top of RAM ([`thread_mem_page_check`]); a
     /// write needs the leaf writable, or [`TextWrite::Permitted`] with a
-    /// grant of write or execute and the frame mapped once
+    /// grant of write or execute and the frame mapped once and unmarked
     /// ([`thread_mem_write_check`]). The thread's own access
     /// rights do not gate a read, so an execute-only page reads. A write's
     /// caller synchronises instruction fetch afterwards, whatever the leaves
@@ -2050,7 +2055,7 @@ impl AddressSpace
                 if let Some(text) = write
                 {
                     thread_mem_write_check(flags, user_leaf_grant(pte), text, || {
-                        crate::mm::frame_map::mappings_in(phys, PAGE_SIZE as u64)
+                        crate::mm::frame_map::frame_use(phys)
                     })?;
                 }
             }
@@ -2550,6 +2555,7 @@ mod active_cpu_words_tests
 mod thread_mem_tests
 {
     use super::*;
+    use crate::mm::frame_map::FrameUse;
 
     // Defect caught: a SYS_MEMORY_WRITE source read from device memory or
     // from a frame the direct map does not reach (the copy would read device
@@ -2767,7 +2773,10 @@ mod thread_mem_tests
             executable: true,
         };
         let check = |writable, text, mappings: u64| {
-            thread_mem_write_check(leaf(writable), rx, text, || mappings)
+            thread_mem_write_check(leaf(writable), rx, text, || FrameUse {
+                mappings,
+                shared_text: false,
+            })
         };
         thread_mem_write_check(leaf(true), rx, TextWrite::Refused, || unreachable!()).unwrap();
         assert_eq!(
@@ -2783,6 +2792,33 @@ mod thread_mem_tests
             check(false, TextWrite::Permitted, 0),
             Err(SyscallError::InvalidState)
         );
+    }
+
+    // Defect caught: a text write that read the mapping count alone would let
+    // a holder of a process's thread patch an image object's page that only
+    // that process maps now, through an Execute-bearing leaf, changing the
+    // text every other instance and later mapper of the object runs.
+    #[test]
+    fn a_text_write_refuses_a_marked_frame_mapped_once()
+    {
+        let text = crate::mm::paging::PageFlags {
+            readable: true,
+            writable: false,
+            executable: true,
+            cache: crate::mm::paging::CacheMode::WriteBack,
+        };
+        let rx = crate::mm::paging::LeafGrant {
+            writable: false,
+            executable: true,
+        };
+        let check = |shared_text| {
+            thread_mem_write_check(text, rx, TextWrite::Permitted, || FrameUse {
+                mappings: 1,
+                shared_text,
+            })
+        };
+        assert_eq!(check(true), Err(SyscallError::InvalidState));
+        check(false).unwrap();
     }
 
     // Defect caught (#869): a text write that took any read-only page mapped
@@ -2801,7 +2837,12 @@ mod thread_mem_tests
             executable: false,
             cache: crate::mm::paging::CacheMode::WriteBack,
         };
-        let check = |grant| thread_mem_write_check(read_only, grant, TextWrite::Permitted, || 1);
+        let check = |grant| {
+            thread_mem_write_check(read_only, grant, TextWrite::Permitted, || FrameUse {
+                mappings: 1,
+                shared_text: false,
+            })
+        };
         assert_eq!(
             check(LeafGrant::default()),
             Err(SyscallError::InsufficientRights)

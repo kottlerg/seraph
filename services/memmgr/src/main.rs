@@ -1285,7 +1285,7 @@ const _: () = assert!(CLIENT_TOPUP_MIN_PAGES as u64 == PT_DONATION_PAGES);
 /// below the root, four under 5-level paging and Sv57, and a top-up adds at
 /// least one, so the rounds fund a window while the pool can spare the pages.
 /// The bound stays for the map they do not cure: the kernel also refuses a map
-/// with `OutOfMemory` for a frame already named by `u32::MAX` mappings, and a
+/// with `OutOfMemory` for a frame already named by 2^31 - 1 mappings, and a
 /// thread of a client can take the pages a top-up gave its address space
 /// before the next round maps. Unbounded, memmgr would turn its free pool into
 /// page tables no map uses; the window that fails ends its map, so a failed

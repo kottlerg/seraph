@@ -472,6 +472,10 @@ pub fn run_all(ctx: &TestContext)
     run_test!("mm::mem_protect_wx_err", mm::mem_protect_wx_err(ctx));
     run_test!("mm::mem_map_wx_prot_err", mm::mem_map_wx_prot_err(ctx));
     run_test!(
+        "mm::mem_prot_unknown_bit_err",
+        mm::mem_prot_unknown_bit_err(ctx)
+    );
+    run_test!(
         "mm::memory_split_at_end_err",
         mm::memory_split_at_end_err(ctx)
     );

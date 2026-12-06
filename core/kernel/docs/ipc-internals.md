@@ -636,7 +636,7 @@ the only cancellation channel.
 Every call rendezvous and every reply wakes the recipient through
 `enqueue_and_wake_at` on the CPU `select_wake_target` chooses
 (`select_reply_target` for a reply), after the
-endpoint lock is released (call) or the `reply_tcb` claim is won (reply, which
+bind, outside any endpoint lock (call), or the `reply_tcb` claim is won (reply, which
 takes no endpoint lock); the run queue decides when it runs. A call rendezvous
 whose caller's park committed, and a `SYS_IPC_REPLY_RECV` whose receive parked,
 wake a pass through `wake_passing` instead, which reserves a pass on the waker's CPU

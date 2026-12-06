@@ -777,6 +777,60 @@ pub fn mem_map_wx_prot_err(ctx: &TestContext) -> TestResult
     Ok(())
 }
 
+// ── SYS_MEM_MAP and SYS_MEM_PROTECT (bits outside the prot word) ───────────────
+
+/// A prot word with a bit its call does not take is refused with
+/// `InvalidArgument`, so no restriction a caller asks for is dropped silently:
+/// `mem_map` with a bit outside the permission bits and `MAP_SHARED_TEXT`,
+/// which maps nothing, and `mem_protect` with `MAP_SHARED_TEXT`, which marks
+/// nothing.
+pub fn mem_prot_unknown_bit_err(ctx: &TestContext) -> TestResult
+{
+    const VA: u64 = 0x1_4400_0000;
+    let invalid = Err(syscall_abi::SyscallError::InvalidArgument as i64);
+    let mut memory_cap = crate::frame_pool::FrameGuard::new(ctx.aspace_cap)
+        .ok_or("mem_prot_unknown_bit_err: frame pool exhausted")?;
+
+    // SAFETY: `VA` is a scratch VA (crate docs § Scratch VAs), so the span holds
+    // no Rust object or IPC page of ktest; a refused call maps nothing.
+    let unknown = unsafe {
+        mem_map(
+            memory_cap.cap(),
+            ctx.aspace_cap,
+            VA,
+            0,
+            1,
+            MAP_WRITABLE | (1 << 9),
+        )
+    };
+    if unknown != invalid
+    {
+        return Err("mem_prot_unknown_bit_err: mem_map took a prot bit it does not know");
+    }
+    if aspace_query(ctx.aspace_cap, VA).is_ok()
+    {
+        return Err("mem_prot_unknown_bit_err: a refused mem_map mapped the page");
+    }
+
+    // SAFETY: as above; the guard's drop unmaps the page.
+    unsafe { memory_cap.map(VA) }.map_err(|_| "mem_prot_unknown_bit_err: mem_map failed")?;
+    // SAFETY: as above.
+    let shared = unsafe {
+        syscall::mem_protect(
+            memory_cap.cap(),
+            ctx.aspace_cap,
+            VA,
+            1,
+            MAP_READ | syscall::MAP_SHARED_TEXT,
+        )
+    };
+    if shared != invalid
+    {
+        return Err("mem_prot_unknown_bit_err: mem_protect took MAP_SHARED_TEXT");
+    }
+    Ok(())
+}
+
 // ── SYS_MEMORY_SPLIT (offset at end) ─────────────────────────────────────────
 
 /// `memory_split` with offset >= `memory_size` must return an error (right half empty).

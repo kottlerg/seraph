@@ -66,8 +66,8 @@ The text writes, of step 5 and of the riscv64 steps of step 2, succeed only beca
 its debuggee process have text frames of their own. procmgr shares a demand-paged process's text and
 read-only data with the other instances of its binary unless its creator asks for a private image
 ([services/procmgr/README.md § Image Sharing](../../procmgr/README.md#image-sharing)), and
-the kernel refuses a text write to a frame mapped more than once. So svctest creates the fixture,
-and the fixture its debuggee, with `CommandExt::private_image`
+the kernel refuses a text write to a frame mapped more than once or marked as shared text. So
+svctest creates the fixture, and the fixture its debuggee, with `CommandExt::private_image`
 (`procmgr_labels::CREATE_PRIVATE_IMAGE`). The GDB stub's target (`--gdb-target`) keeps the default,
 as a debugger meets most processes: the stub gives a page a copy of its own (`MAKE_PRIVATE`) before
 it writes a breakpoint there.

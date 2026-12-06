@@ -45,6 +45,8 @@ const PHASE: &str = "memmgr_superpage";
 
 /// Bytes of a window memmgr backs from one aligned run.
 const WINDOW_LEN: u64 = 2 * 1024 * 1024;
+/// The `QUERY_POOL_STATUS` reply word that counts the windows reserved.
+const WINDOWS_RESERVED_WORD: usize = 52;
 /// The `QUERY_POOL_STATUS` reply word that counts the windows backed whole.
 const WINDOWS_FILLED_WORD: usize = 53;
 /// How long the phase waits, with the hog holding the level at `LOW` and the
@@ -52,9 +54,9 @@ const WINDOWS_FILLED_WORD: usize = 53;
 /// window. A test wait bound.
 const COLD_BOUND: Duration = Duration::from_secs(90);
 
-/// The windows memmgr has backed whole so far, from one
-/// `QUERY_POOL_STATUS` (`data[53]`).
-fn windows_filled() -> u64
+/// The windows memmgr has reserved and those it has backed whole so far,
+/// from one `QUERY_POOL_STATUS` (`data[52]`, `data[53]`).
+fn windows() -> (u64, u64)
 {
     let reply = memmgr_call(
         &IpcMessage::new(memmgr_labels::QUERY_POOL_STATUS),
@@ -66,7 +68,10 @@ fn windows_filled() -> u64
         "{PHASE}: QUERY_POOL_STATUS replied {:#x}",
         reply.label
     );
-    reply.word(WINDOWS_FILLED_WORD)
+    (
+        reply.word(WINDOWS_RESERVED_WORD),
+        reply.word(WINDOWS_FILLED_WORD),
+    )
 }
 
 /// The base of the first 2 MiB-aligned window lying whole in the main region
@@ -140,16 +145,17 @@ fn superpage_phase(caps: &Caps)
     let baseline = phase_baseline(PHASE);
     let reserve = pool().reserve_pages();
     await_normal();
-    let filled0 = windows_filled();
+    let (reserved0, filled0) = windows();
     let (mut fixture, ready, process) = start_fixture(authority, main_pages(reserve), Fill::Page);
-    let filled1 = windows_filled();
+    let (reserved1, filled1) = windows();
     assert!(
         filled1.wrapping_sub(filled0) >= 1,
         "{PHASE}: no window of the fixture's main region was backed whole from an aligned run: \
-         windows filled read {filled0} before and {filled1} after the fixture, region at {:#x}, \
-         {:#x} bytes",
+         windows filled read {filled0} before and {filled1} after the fixture, windows reserved \
+         {reserved0} and {reserved1}, region at {:#x}, {:#x} bytes, level {}",
         ready.region,
-        ready.chunks.saturating_mul(CHUNK_LEN)
+        ready.chunks.saturating_mul(CHUNK_LEN),
+        pool().level
     );
     let w = hot_window(&ready).unwrap_or_else(|| {
         panic!(

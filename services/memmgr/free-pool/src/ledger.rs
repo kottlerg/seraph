@@ -5375,7 +5375,9 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
 
     /// The window a demand fault on `page_base` of region `reg` backs
     /// ([`window::fault_span`]), from the backed masks of the region's chunks
-    /// and its isolation score ([`RegionNode::fault_score`]): `None` when
+    /// and its isolation score ([`RegionNode::fault_score`]), cut in an
+    /// uncommitted region with no attachment to the faulting page's superpage
+    /// window ([`FaultSpan::within_superpage`]): `None` when
     /// `reg` holds no region, or the page lies outside it or is backed. It
     /// reads at most [`window::SPAN_READS`] chunk entries, through one
     /// [`chunk::EntryReader`], so an entry under the directory of the last
@@ -5438,6 +5440,20 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
                 }
             },
         )
+        // A window that could open as a superpage stops at the faulting
+        // page's superpage window: a further chunk past its edge would back a
+        // chunk of the next one before that window's own fault could open it
+        // (`services/memmgr/docs/memory-pool.md` § Superpage windows).
+        .map(|span| {
+            if self.attachment(reg).is_none() && !self.is_committed(reg)
+            {
+                span.within_superpage(page, region.va_base / PAGE_SIZE)
+            }
+            else
+            {
+                span
+            }
+        })
     }
 
     /// Set the isolation score of region `reg` to `score`, the one the
@@ -9405,6 +9421,49 @@ mod tests
         });
         runs[skip].page_count = 0;
         runs
+    }
+
+    // Defect caught: a stream's further chunk past the edge of a superpage
+    // window backed the next window's first chunk from the thread's cache
+    // before that window's own fault, so no window of a region placed an odd
+    // number of chunks off a superpage boundary opened.
+    #[test]
+    fn a_window_of_an_uncommitted_region_stops_at_the_superpage_edge()
+    {
+        for commit in [Commit::Uncommitted, Commit::Committed]
+        {
+            let mut l = ledger_with_arena_pages(2);
+            let rec = l.insert_process(1, NodeSpec::TOP).unwrap();
+            let len = 8 * CHUNK;
+            let base = SP_BASE - 3 * CHUNK;
+            l.add_region(rec, region(base, len), commit).unwrap();
+            let reg = l.region_exact(rec, base, len).unwrap();
+            // Chunks 0 and 1 backed whole: a fault on chunk 2 continues the
+            // stream up over chunk 3, the first chunk of the window at
+            // `SP_BASE`.
+            l.back_chunk(rec, reg, frame(1, 16, 0x1_0000, base))
+                .unwrap();
+            l.back_chunk(rec, reg, frame(2, 16, 0x2_0000, base + CHUNK))
+                .unwrap();
+            let page = u64::from(DEMAND_CHUNK_PAGES);
+            let span = l.demand_window(reg, base + 2 * CHUNK).unwrap();
+            let further: Vec<u64> = span.further(2 * page).collect();
+            match commit
+            {
+                Commit::Uncommitted =>
+                {
+                    assert_eq!((span.first, span.pages), (2 * page, DEMAND_CHUNK_PAGES));
+                    assert_eq!(further, [0u64; 0]);
+                }
+                Commit::Committed => assert_eq!(further, [3]),
+            }
+            // Chunk 2 backed: a fault on chunk 3, at the window's first page,
+            // takes chunk 4 too, inside its window.
+            l.back_chunk(rec, reg, frame(3, 16, 0x3_0000, base + 2 * CHUNK))
+                .unwrap();
+            let span = l.demand_window(reg, SP_BASE).unwrap();
+            assert_eq!(span.further(3 * page).collect::<Vec<u64>>(), [4]);
+        }
     }
 
     #[test]

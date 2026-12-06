@@ -426,10 +426,13 @@ and the region's isolation score, a count kept in its node.
 Within the faulting chunk the window holds the faulting page and no page of a run memmgr mapped
 before: the largest span of the chunk that holds the faulting page and no backed page, cut to the
 window. Past that chunk it covers only whole chunks that hold no data, its further chunks, and stops
-before the first that does. The masks show where every stream stands, so memmgr records no stream,
-and any number of interleaved streams in one region is recognised. On a pool with a free run that
-covers the faulting chunk's part, that part is backed by one run; each further chunk is backed by
-a run of its own.
+before the first that does. In an uncommitted region with no attachment it also stops at the edge of
+the faulting page's 2 MiB-aligned superpage window, so a stream's further chunk never backs the
+first chunk of the next window before that window's own fault can open it ([Superpage
+windows](#superpage-windows)); that costs a stream one fault more per window at most. The masks show
+where every stream stands, so memmgr records no stream, and any number of interleaved streams in one
+region is recognised. On a pool with a free run that covers the faulting chunk's part, that part is
+backed by one run; each further chunk is backed by a run of its own.
 
 The span, the window's part in the faulting chunk, is a fault-around preference, and the process's
 budget node bounds it. memmgr first admits as much of the span as the node takes ([Distribution

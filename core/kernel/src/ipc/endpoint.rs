@@ -1612,9 +1612,10 @@ pub unsafe fn release_if_unreceivable(
 /// (a queued fault delivery with `FAULT_OUTCOME_NO_RECEIVER`, so the fault is
 /// unhandled), and each parked receiver the same way; a timed park's sleep-list
 /// entry goes with it, and `send_nonempty` is republished. The senders go
-/// first, then the queued receivers in their order, then the receivers
-/// published in the CPUs' parked-receiver slots, live or in transit
-/// ([`RecvQueue::claim_parked`]). Once it holds no lock, the drain waits for
+/// first, then the receivers published in the CPUs' parked-receiver slots,
+/// live or in transit ([`RecvQueue::claim_parked`]), until a scan of the
+/// tables finds none, then the queued receivers in their order. Once it holds
+/// no lock, the drain waits for
 /// every transit of a receiver to this endpoint to end
 /// ([`RecvQueue::wait_transits`]), so the endpoint's dealloc frees nothing an
 /// evicting CPU still reaches.
@@ -1675,10 +1676,10 @@ pub unsafe fn release_waiters(ep: *mut EndpointState)
     // its upcall is dropped): its resume runs the fault helper, which reads
     // `fault_outcome`. A caller or a receiver gets NO_RECEIVER, so its
     // syscall's resume returns the error instead of reading the deposit.
-    // The receivers parked in the CPUs' tables go before the queued ones: a
-    // CPU's slot holds the first receiver of the endpoint to park from that
-    // CPU while it waits, so the receivers one CPU parked and no call took are
-    // released in arrival order. Once a scan finds none, the queue goes first.
+    // The receivers parked in the CPUs' tables go before the queued ones:
+    // while a CPU's first receiver of the endpoint stays in its slot, the
+    // receivers that queued behind it from that CPU follow it. Once a scan
+    // finds none in the tables, the queue goes first.
     let mut tables_drained = false;
     let release_next = || {
         // SAFETY: ep is live; ep.lock is held while the drain calls this, and

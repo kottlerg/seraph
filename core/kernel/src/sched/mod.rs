@@ -5568,10 +5568,13 @@ pub enum ParkCommit
     /// A concurrent stop/exit already moved the thread off `Running`/`Ready`,
     /// or an upcall is pending that may end the park
     /// (`syscall::thread::upcall_may_cancel`: never a call's, and never through
-    /// [`commit_blocked_claimed`]); the park is
-    /// refused and the caller's rollback owns the episode (no waker ever saw
-    /// the registration), stamping it interrupted as for a stop, so the
-    /// syscall returns `Interrupted` and the upcall is delivered at its return.
+    /// [`commit_blocked_claimed`]); the park is refused. Through
+    /// [`commit_blocked_under_local_lock`] the caller's rollback owns the
+    /// episode (no waker ever saw the registration), stamping it interrupted as
+    /// for a stop, so the syscall returns `Interrupted` and the upcall is
+    /// delivered at its return. Through [`commit_blocked_claimed`] a claimant
+    /// owns the episode: the caller stamps nothing and leaves the thread to its
+    /// `schedule()`'s drain, which waits out the claimant's pin.
     RefusedStop,
 }
 
@@ -5626,8 +5629,10 @@ pub unsafe fn commit_blocked_under_local_lock(
 /// [`commit_blocked_under_local_lock`] for a park whose episode a claimant
 /// already owns, so that only the claimant's wake may end it: no pending upcall
 /// refuses the commit, which then returns [`ParkCommit::RefusedStop`] only for
-/// a stop or an exit that won. The upcall is delivered at the syscall's return,
-/// as for a call's park. Used by a receiver whose lock-free park lost its
+/// a stop or an exit that won. That refusal leaves the episode with the
+/// claimant: the caller stamps nothing, as its deposit may already stand, and
+/// orders the claimant's pin before the stopped thread's drain reads it. The
+/// upcall is delivered at the syscall's return, as for a call's park. Used by a receiver whose lock-free park lost its
 /// record to a claimant (`ipc::endpoint`'s `park_in_slot`).
 ///
 /// # Safety

@@ -208,23 +208,23 @@ refused for want of a slot.
 **Release when no receiver is left.** `release_if_unreceivable` runs where a slot's reference is
 released after the slot was uncounted: `sys_cap_delete`, a revoke's `dealloc_revoked`
 (`syscall/cap.rs`), `release_moved_object` (`cap/transfer.rs`), and a dying CSpace's teardown
-(`cap/object.rs`). When the endpoint's `receivers` is zero it runs `release_waiters`, which
-releases the waiters of both queues, `DRAIN_BATCH_WAITERS` (16) per hold of `ep.lock`
-(`ipc::drain_in_batches`), with an interrupt window between batches; a waiter not yet released
-stays queued and unclaimed across the gap. For each it dequeues a queued caller, or claims a
-parked receiver (one published in a CPU's table, live or in an untaken transit, until a scan of the
-tables finds none, then a queued one, so the receivers one CPU parked and no call took go in
-arrival order), stamps it `PARK_DISPOSITION_NO_RECEIVER` (a queued fault delivery
-`FAULT_OUTCOME_NO_RECEIVER`), removes a timed park's sleep-list entry, sets `wake_in_flight`, wakes
-it with `enqueue_and_wake`, and republishes `send_nonempty`. The Endpoint's dealloc runs the same
-drain. A
-call or receive that reads zero under `ep.lock` queues nothing, so the release whose decrement made
-the count zero finds every earlier waiter. A later release, or the dealloc, finds the waiters not
-yet released, if any, and drains them alongside it: no waiter joins once the count is zero (a
-receiver that publishes after the drain's scan loads the count after its publish and withdraws), so
-every release returns with both queues and the tables empty of the endpoint's receivers. Once it
-holds no lock, the drain waits out every transit in the slots the endpoint's hints name (above), so
-the endpoint's dealloc frees nothing an evicting CPU still reaches.
+(`cap/object.rs`). When the endpoint's `receivers` is zero it runs `release_waiters`, which releases
+the waiters of both queues, `DRAIN_BATCH_WAITERS` (16) per hold of `ep.lock`
+(`ipc::drain_in_batches`), with an interrupt window between batches; a waiter not yet released stays
+queued and unclaimed across the gap. For each it dequeues a queued caller, or claims a parked
+receiver (one published in a CPU's table, live or in an untaken transit, until a scan of the tables
+finds none, then a queued one, so that while a CPU's first receiver stays in its slot the receivers
+that queued behind it from that CPU follow it), stamps it `PARK_DISPOSITION_NO_RECEIVER` (a queued
+fault delivery `FAULT_OUTCOME_NO_RECEIVER`), removes a timed park's sleep-list entry, sets
+`wake_in_flight`, wakes it with `enqueue_and_wake`, and republishes `send_nonempty`. The Endpoint's
+dealloc runs the same drain. A call or receive that reads zero under `ep.lock` queues nothing, so
+the release whose decrement made the count zero finds every earlier waiter. A later release, or the
+dealloc, finds the waiters not yet released, if any, and drains them alongside it: no waiter joins
+once the count is zero (a receiver that publishes after the drain's scan loads the count after its
+publish and withdraws), so every release returns with both queues and the tables empty of the
+endpoint's receivers. Once it holds no lock, the drain waits out every transit in the slots the
+endpoint's hints name (above), so the endpoint's dealloc frees nothing an evicting CPU still
+reaches.
 
 ### Call Path (Sender)
 

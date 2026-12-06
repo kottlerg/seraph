@@ -6,6 +6,7 @@
 //! The `test` command: the unit tests ([`host`]); a host-driven QEMU case of
 //! the registry ([`cases`]); or every case a CI validate cell runs.
 
+mod blk_stall;
 pub mod cases;
 mod cet;
 mod debug_port;

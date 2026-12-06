@@ -16,7 +16,7 @@ use std::fs::File;
 
 use bench::{Report, Unit, Value};
 
-use crate::{Bench, IdleSpan, WARMUP_ITERS, idle_extras};
+use crate::{Bench, IdleSpan, WARMUP_ITERS, idle_extras, settle};
 
 /// The path the case opens: three components, every one on the root
 /// filesystem.
@@ -35,6 +35,7 @@ pub(crate) fn measure(run: &Bench)
     }
 
     let mut samples = Vec::with_capacity(run.read_iters as usize);
+    settle();
     let idle = IdleSpan::open();
     for _ in 0..run.read_iters
     {

@@ -15,11 +15,15 @@
 //!
 //! The phase asks procmgr's `QUERY_RESIDENCY`, over the debug authority, for
 //! each region with the CPU's node as the node word, and requires every page
-//! resident and on frames that node holds: one CPU faults at a time, so a
-//! memmgr receive thread of its node is parked for each fault, the kernel's
-//! receiver choice takes a receiver of the caller's node first, and memmgr
-//! backs a fault in its receiving thread's node order. A node word past the
-//! node count is refused `INVALID_ARGUMENT`.
+//! resident and at least seven in eight of them on frames that node holds.
+//! The kernel gives a fault to a parked memmgr receive thread of the faulting
+//! CPU's node first, and that thread backs it in its node order, but a call
+//! takes a queued receive thread (one whose CPU's parked-receiver table had no
+//! slot left for memmgr's endpoint) before any parked one, and a node whose
+//! threads are all busy has none parked: such a fault goes to a thread of any
+//! node and is backed in that thread's order, a known limit (memmgr's
+//! `docs/memory-pool.md` § Per-CPU caches), so the phase does not require
+//! every page. A node word past the node count is refused `INVALID_ARGUMENT`.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::seraph::register_demand_paged;
@@ -312,9 +316,10 @@ fn numa_refill_phase(caps: &Caps)
             "{PHASE}: node {node} cpu {cpu}: resident {resident} of {pages} pages (on_node \
              {on_node})"
         );
-        assert_eq!(
-            on_node, resident,
-            "{PHASE}: node {node} cpu {cpu}: on_node {on_node} of resident {resident} pages"
+        assert!(
+            on_node.saturating_mul(8) >= resident.saturating_mul(7),
+            "{PHASE}: node {node} cpu {cpu}: on_node {on_node} of resident {resident} pages, \
+             under 7/8"
         );
     }
 

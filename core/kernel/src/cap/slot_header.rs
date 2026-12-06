@@ -56,6 +56,26 @@ const RIGHTS_SHIFT: u32 = 16;
 /// The low bit of the generation.
 const GEN_SHIFT: u32 = 32;
 
+/// The entries a lookup tries before it takes the `CSpace` lock instead
+/// ([`SlotHeader::enter`]). Each failed entry lost its compare to a change of
+/// the word: another lookup's entry or exit, the in-flight pin, or a close.
+pub const ENTER_TRIES: u8 = 4;
+
+/// What [`SlotHeader::enter`] found.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Entry
+{
+    /// Inside the slot's read section, entered on this word; the caller
+    /// leaves with [`SlotHeader::exit`].
+    Entered(HeaderWord),
+    /// The word read empty, or of another generation than the handle's: the
+    /// handle names no capability, decided on this word without entering.
+    Stale(HeaderWord),
+    /// The slot is closing for a free, its reader count is full, or
+    /// [`ENTER_TRIES`] entries failed: resolve under the `CSpace` lock.
+    Locked,
+}
+
 /// One snapshot of a slot's header word.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct HeaderWord(u64);
@@ -145,6 +165,14 @@ impl HeaderWord
         ((self.0 & READERS_MASK) >> READERS_SHIFT) as u32
     }
 
+    /// Whether the word holds a capability of `generation`: the slot is
+    /// occupied and the handle's generation is the slot's. Evaluated with
+    /// `&`, as a value with no branch.
+    pub const fn live(self, generation: u32) -> bool
+    {
+        (self.0 & TAG_MASK != 0) & (self.generation() == generation)
+    }
+
     /// Whether a lookup may enter on this word: the slot is occupied, not
     /// closing, and its reader count has room.
     pub const fn enterable(self) -> bool
@@ -194,12 +222,42 @@ impl SlotHeader
         self.0
             .compare_exchange(
                 seen.0,
-                seen.0 + READER,
+                // `seen` is enterable, so its count is below `READERS_MAX`
+                // and the add stays inside the count's bits.
+                seen.0.wrapping_add(READER),
                 Ordering::Acquire,
                 Ordering::Acquire,
             )
             .map(|_| seen)
             .map_err(HeaderWord)
+    }
+
+    /// Enter the slot's read section for a lookup of a `generation` handle:
+    /// load the word and enter on it, at most [`ENTER_TRIES`] times, each
+    /// failed entry deciding again on the word it found.
+    ///
+    /// The wait is bounded: [`ENTER_TRIES`] compares, each one atomic
+    /// operation, whatever the CPU count or the other lookups' rate.
+    pub fn enter(&self, generation: u32) -> Entry
+    {
+        let mut word = self.load();
+        for _ in 0..ENTER_TRIES
+        {
+            if !word.live(generation)
+            {
+                return Entry::Stale(word);
+            }
+            if !word.enterable()
+            {
+                return Entry::Locked;
+            }
+            match self.try_enter(word)
+            {
+                Ok(entered) => return Entry::Entered(entered),
+                Err(found) => word = found,
+            }
+        }
+        Entry::Locked
     }
 
     /// Leave the read section a successful [`Self::try_enter`] entered.
@@ -239,7 +297,12 @@ impl SlotHeader
         }
     }
 
-    /// Open a slot a close guard closed and then did not free.
+    /// Open a slot a close guard closed and then did not free: the refusal
+    /// path of a hold that closes, drains and checks an object's count
+    /// before it frees (core/kernel/docs/capability-internals.md § Lockless
+    /// Lookup). No kernel path makes such a hold yet; the schedule model of
+    /// `cap/lookup_model.rs` runs it.
+    #[cfg(test)]
     pub fn reopen(&self)
     {
         self.0.fetch_and(!CLOSING, Ordering::Release);
@@ -420,6 +483,29 @@ mod tests
             "the drain returned before the exit"
         );
         reader.join().unwrap();
+    }
+    // Defect guarded: a lookup that pins through an empty or recycled slot,
+    // enters a closing one, or retries without bound against a word that
+    // keeps changing.
+    #[test]
+    fn enter_decides_on_the_word_it_loads()
+    {
+        let h = SlotHeader::new(HeaderWord::null(4));
+        assert_eq!(h.enter(4), Entry::Stale(HeaderWord::null(4)));
+        let w = HeaderWord::occupied(CapTag::Endpoint, ALL_RIGHTS, 4);
+        let h = SlotHeader::new(w);
+        assert!(
+            matches!(h.enter(3), Entry::Stale(_)),
+            "another generation is stale"
+        );
+        assert_eq!(h.enter(4), Entry::Entered(w));
+        h.exit();
+        h.close();
+        assert_eq!(
+            h.enter(4),
+            Entry::Locked,
+            "a closing slot sends the lookup to the lock"
+        );
     }
 }
 

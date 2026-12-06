@@ -229,7 +229,7 @@ enum SplitStep
 ///
 /// Every exit leaves no pin of the split's behind: `Done` unpins both
 /// children, and `Failed` frees their slots, which clears a slot's pin
-/// (`CapabilitySlot::set_next_free`). Only `Pending` leaves them pinned, for
+/// (`CapabilitySlot::free`). Only `Pending` leaves them pinned, for
 /// the caller's next hold. A child an ancestor's revoke freed meanwhile is
 /// not touched, nor any refill of its slot (`InsertedChild::still_held`).
 ///
@@ -364,13 +364,13 @@ impl Original
         match unsafe { (*cspace).slot(self.idx) }
         {
             Some(slot)
-                if slot.tag == self.tag
+                if slot.tag() == self.tag
                     && slot.generation() == self.generation
-                    && slot.object == Some(self.object)
+                    && slot.object() == Some(self.object)
                     && !slot.pinned() =>
             {
                 Revalidated::Live {
-                    parent: slot.deriv_parent,
+                    parent: slot.deriv_parent.get(),
                 }
             }
             _ => Revalidated::Gone,
@@ -480,7 +480,8 @@ impl InsertedChild
     {
         // SAFETY: caller contract.
         unsafe { (*cspace).slot(self.slot.get()) }.is_some_and(|s| {
-            s.generation() == syscall::cap_handle_gen(self.handle) && s.object == Some(self.object)
+            s.generation() == syscall::cap_handle_gen(self.handle)
+                && s.object() == Some(self.object)
         })
     }
 
@@ -493,7 +494,7 @@ impl InsertedChild
     ///
     /// `cspace` must be valid, and the caller must hold `DERIVATION_LOCK`
     /// while it uses the slot (the in-flight pin is written only under it).
-    unsafe fn held_slot<'a>(self, cspace: *mut CSpace) -> Option<&'a mut CapabilitySlot>
+    unsafe fn held_slot<'a>(self, cspace: *mut CSpace) -> Option<&'a CapabilitySlot>
     {
         // SAFETY: caller contract.
         if !unsafe { self.still_held(cspace) }
@@ -501,7 +502,7 @@ impl InsertedChild
             return None;
         }
         // SAFETY: caller contract.
-        unsafe { (*cspace).slot_mut(self.slot.get()) }
+        unsafe { (*cspace).slot(self.slot.get()) }
     }
 }
 
@@ -575,7 +576,7 @@ unsafe fn insert_children(
         // never stored.
         // SAFETY: caller_cspace validated; DERIVATION_LOCK held by the
         // caller, so the occupied-to-free transition stays atomic against
-        // derivation-side occupancy gates (see `resolve_slot_mut`).
+        // derivation-side occupancy gates (see `resolve_slot`).
         let release1 = unsafe { rollback_child(caller_cspace, cspace_id, child1) };
         // child1_ptr is freed only if rollback_child dropped its last
         // reference; child2_ptr was never stored.
@@ -626,7 +627,8 @@ unsafe fn rollback_child(
     // would go under the child's own parent (the original's parent, or roots
     // if the original was a root), never out of an ancestor's revoke reach.
     // SAFETY: caller_cspace validated; DERIVATION_LOCK held.
-    let child_parent = unsafe { (*caller_cspace).slot(slot.get()) }.and_then(|s| s.deriv_parent);
+    let child_parent =
+        unsafe { (*caller_cspace).slot(slot.get()) }.and_then(|s| s.deriv_parent.get());
     // SAFETY: DERIVATION_LOCK held; child_id occupied (checked above).
     let childless = unsafe { reparent_children(child_id, child_parent, MAX_REPARENT_EDITS) };
     debug_assert!(childless, "a pinned split child gained children");
@@ -708,9 +710,9 @@ mod tests
         // SAFETY: single-threaded test ownership of the leaked CSpace.
         unsafe {
             (*cs)
-                .slot_mut(id.index.get())
+                .slot(id.index.get())
                 .expect("occupied slot")
-                .object = Some(obj);
+                .set_object(obj);
         };
     }
 
@@ -799,7 +801,7 @@ mod tests
         DERIVATION_LOCK.write_lock();
         // SAFETY: DERIVATION_LOCK held; single-threaded test ownership.
         let s = unsafe { (*cs).slot(idx) }
-            .map_or((false, false), |s| (s.tag != CapTag::Null, s.pinned()));
+            .map_or((false, false), |s| (s.tag() != CapTag::Null, s.pinned()));
         DERIVATION_LOCK.write_unlock();
         s
     }
@@ -816,7 +818,7 @@ mod tests
     {
         DERIVATION_LOCK.write_lock();
         // SAFETY: DERIVATION_LOCK held; single-threaded test ownership.
-        let p = unsafe { (*cs).slot(idx) }.and_then(|s| s.deriv_parent);
+        let p = unsafe { (*cs).slot(idx) }.and_then(|s| s.deriv_parent.get());
         DERIVATION_LOCK.write_unlock();
         p
     }
@@ -838,7 +840,7 @@ mod tests
     {
         DERIVATION_LOCK.write_lock();
         // SAFETY: DERIVATION_LOCK held; single-threaded test ownership.
-        let s = unsafe { (*cs).slot_mut(idx) };
+        let s = unsafe { (*cs).slot(idx) };
         let found = s.map(CapabilitySlot::pin).is_some();
         DERIVATION_LOCK.write_unlock();
         assert!(found, "slot {idx} resolves");

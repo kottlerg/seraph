@@ -56,7 +56,6 @@ pub mod object;
 pub mod registry;
 pub mod retype;
 pub mod slot;
-#[cfg(any(test, kani))]
 pub mod slot_header;
 pub mod sole_reference;
 pub mod split;
@@ -3520,7 +3519,9 @@ mod tests
         assert_ne!(procmgr, longest);
         for slot in [procmgr, longest]
         {
-            let tag = cspace.slot(slot as u32).map(|s| s.tag);
+            let tag = cspace
+                .slot(slot as u32)
+                .map(crate::cap::slot::CapabilitySlot::tag);
             assert_eq!(tag, Some(slot::CapTag::Memory), "slot {slot}");
         }
         assert_eq!(init_protocol::find_module_slot(names, b"procmgr"), None);
@@ -3632,7 +3633,7 @@ mod tests
             assert!(
                 cspace
                     .slot(syscall::cap_handle_index(d.slot))
-                    .is_some_and(|s| s.tag == CapTag::Memory)
+                    .is_some_and(|s| s.tag() == CapTag::Memory)
             );
         }
     }
@@ -3799,8 +3800,8 @@ mod tests
         assert!(entropy.next().is_none(), "one EntropyControl descriptor");
         assert_eq!((d.aux0, d.aux1), (0, 0));
         let slot = cspace.slot(d.slot as u32).expect("the descriptor's slot");
-        assert_eq!(slot.tag, slot::CapTag::EntropyControl);
-        assert_eq!(slot.rights, EntropyRights::CONTRIBUTE.erase());
+        assert_eq!(slot.tag(), slot::CapTag::EntropyControl);
+        assert_eq!(slot.rights(), EntropyRights::CONTRIBUTE.erase());
     }
 
     // Defect caught: the `KernelLog` root minted without its descriptor,
@@ -3830,8 +3831,8 @@ mod tests
         assert!(klog.next().is_none(), "one KernelLog descriptor");
         assert_eq!((d.aux0, d.aux1), (0, 0));
         let slot = cspace.slot(d.slot as u32).expect("the descriptor's slot");
-        assert_eq!(slot.tag, slot::CapTag::KernelLog);
-        assert_eq!(slot.rights, KlogRights::READ.erase());
+        assert_eq!(slot.tag(), slot::CapTag::KernelLog);
+        assert_eq!(slot.rights(), KlogRights::READ.erase());
     }
 
     // Defect caught: the `PmuControl` root minted without its descriptor,
@@ -3861,8 +3862,8 @@ mod tests
         assert!(pmu.next().is_none(), "one PmuControl descriptor");
         assert_eq!((d.aux0, d.aux1), (0, 0));
         let slot = cspace.slot(d.slot as u32).expect("the descriptor's slot");
-        assert_eq!(slot.tag, slot::CapTag::PmuControl);
-        assert_eq!(slot.rights, PmuRights::CONFIGURE.erase());
+        assert_eq!(slot.tag(), slot::CapTag::PmuControl);
+        assert_eq!(slot.rights(), PmuRights::CONFIGURE.erase());
     }
 
     // ── split_around_span (reclaim scrub) ─────────────────────────────────────

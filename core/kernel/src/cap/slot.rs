@@ -13,7 +13,8 @@
 //! When a slot is free (`tag == Null`), the `deriv_parent` field is repurposed
 //! to store the next-free index and `deriv_first_child` the previous-free
 //! index (the doubly-linked list makes arbitrary unlinks O(1)). Call
-//! [`CapabilitySlot::set_next_free`] / [`CapabilitySlot::next_free`] and
+//! [`CapabilitySlot::free`] or [`CapabilitySlot::set_free`] /
+//! [`CapabilitySlot::next_free`] and
 //! [`CapabilitySlot::set_prev_free_link`] / [`CapabilitySlot::prev_free`]
 //! to encode/decode; do not read the fields directly on a free slot. The
 //! encoded `SlotId` carries the free-list sentinel epoch `0` (see
@@ -29,8 +30,10 @@
 use core::marker::PhantomData;
 use core::num::NonZeroU32;
 use core::ptr::NonNull;
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use super::object::KernelObjectHeader;
+use super::slot_header::{HeaderWord, SlotHeader};
 
 // ── Identifiers ───────────────────────────────────────────────────────────────
 
@@ -602,6 +605,57 @@ define_typed_rights! {
 
 // ── CapabilitySlot ────────────────────────────────────────────────────────────
 
+/// One derivation link of a slot: an `Option<SlotId>` in three 32-bit atomic
+/// words, the index word zero for `None` (a [`SlotId`]'s index is never
+/// zero).
+///
+/// Written under `DERIVATION_LOCK` on an occupied slot, or under the slot's
+/// `CSpace` lock on a Null slot, where the free list reuses two of the links;
+/// the lock orders every read that acts on a link. The words are atomics
+/// (Relaxed, plain moves on both architectures) so that the slot is shared
+/// only through `&CapabilitySlot`: a lockless lookup of the same slot reads
+/// none of them, and no access to them is a data race.
+#[repr(C)]
+pub struct SlotLink
+{
+    cspace_id: AtomicU32,
+    epoch: AtomicU32,
+    index: AtomicU32,
+}
+
+impl SlotLink
+{
+    /// A link to no slot.
+    pub const fn none() -> Self
+    {
+        Self {
+            cspace_id: AtomicU32::new(0),
+            epoch: AtomicU32::new(0),
+            index: AtomicU32::new(0),
+        }
+    }
+
+    /// The slot this link names, or `None`.
+    pub fn get(&self) -> Option<SlotId>
+    {
+        NonZeroU32::new(self.index.load(Ordering::Relaxed)).map(|index| SlotId {
+            cspace_id: self.cspace_id.load(Ordering::Relaxed),
+            epoch: self.epoch.load(Ordering::Relaxed),
+            index,
+        })
+    }
+
+    /// Make this link name `to`, or no slot.
+    pub fn set(&self, to: Option<SlotId>)
+    {
+        let (cspace_id, epoch, index) =
+            to.map_or((0, 0, 0), |s| (s.cspace_id, s.epoch, s.index.get()));
+        self.cspace_id.store(cspace_id, Ordering::Relaxed);
+        self.epoch.store(epoch, Ordering::Relaxed);
+        self.index.store(index, Ordering::Relaxed);
+    }
+}
+
 /// A single capability slot in a `CSpace` page.
 ///
 /// Fixed at 72 bytes (`#[repr(C)]`). Slot 0 in every `CSpace` is permanently
@@ -612,13 +666,11 @@ define_typed_rights! {
 ///
 /// ```text
 ///  offset  size  field
-///       0     1  tag
-///       1     1  pin    (in-flight pin; see `pinned`)
-///       2     2  rights
-///       4     4  generation (per-slot generation; see `generation`)
+///       0     8  header (`SlotHeader`): tag, in-flight pin, read section,
+///                rights, generation (see cap/slot_header.rs)
 ///       8     8  badge  (caller-identifying label; 0 = unbadged; the
 ///                        free-list marker when tag == Null)
-///      16     8  object (naturally 8-byte aligned at offset 16)
+///      16     8  object (null when tag == Null)
 ///      24    12  deriv_parent   (next_free index when tag == Null)
 ///      36    12  deriv_first_child (prev_free index when tag == Null)
 ///      48    12  deriv_next_sibling
@@ -626,116 +678,193 @@ define_typed_rights! {
 /// total: 72 bytes
 /// ```
 ///
-/// Each `Option<SlotId>` derivation pointer is 12 bytes (3 × u32, niche on
-/// `index: NonZeroU32`). The first word packs the tag, the in-flight pin, the
-/// 16-bit rights word, and the 32-bit per-slot generation with no implicit
-/// padding. The struct alignment is 8 (from `badge` and `object`); 72 is
-/// already a multiple of 8, so no trailing pad is required.
+/// Every field is an atomic, so a slot is shared only through
+/// `&CapabilitySlot` and no `&mut` to a published slot exists. A lookup reads
+/// the header, the badge and the object inside the slot's read section,
+/// without a lock; the fields' writers keep that read whole
+/// (core/kernel/docs/capability-internals.md § Lockless Lookup): only a fill
+/// of a Null slot and a free that has closed and drained the slot write the
+/// badge or the object, and the header's tag, rights and generation change
+/// only with them. The derivation links are written under the lock domains
+/// [`SlotLink`] names. The struct alignment is 8; 72 is a multiple of 8, so no
+/// trailing pad is required.
 #[repr(C)]
 pub struct CapabilitySlot
 {
-    /// Capability type; `Null` means the slot is empty.
-    pub tag: CapTag,
-    /// In-flight pin (see [`CapabilitySlot::pinned`]); non-zero while pinned.
-    pin: u8,
-    /// Rights bitmask (type-specific).
-    pub rights: Rights,
-    /// Per-slot generation counter (see [`CapabilitySlot::generation`]).
-    generation: u32,
-    /// Caller-identifying badge, set via `SYS_CAP_DERIVE_BADGE`. Zero means
-    /// unbadged. Immutable once set — re-badging a capability that already
-    /// has a non-zero badge returns an error. Inherited by derivation and copy.
-    /// For endpoint caps, the kernel delivers the badge to the receiver on
-    /// `ipc_recv`. On a Null slot it holds the intrusive free-list membership
-    /// marker instead ([`FREE_LIST_MARKER`] while the slot is linked on a
-    /// `CSpace` free list, see [`CapabilitySlot::is_on_free_list`]).
-    pub badge: u64,
-    /// Pointer to the kernel object (None when tag == Null).
-    pub object: Option<NonNull<KernelObjectHeader>>,
+    /// Tag, in-flight pin, read section, rights and generation.
+    header: SlotHeader,
+    /// Caller-identifying badge, set when the slot is filled (`SYS_CAP_DERIVE_BADGE`
+    /// and the copies and derivations that inherit it). Zero means
+    /// unbadged. For endpoint caps, the kernel delivers the badge to the
+    /// receiver on `ipc_recv`. On a Null slot it holds the intrusive free-list
+    /// membership marker instead ([`FREE_LIST_MARKER`] while the slot is
+    /// linked on a `CSpace` free list, see [`CapabilitySlot::is_on_free_list`]).
+    badge: AtomicU64,
+    /// The kernel object; null when the slot is Null.
+    object: AtomicPtr<KernelObjectHeader>,
     /// Derivation parent, or next-free index when tag == Null.
-    pub deriv_parent: Option<SlotId>,
+    pub deriv_parent: SlotLink,
     /// First child in the derivation tree (None if leaf), or the
     /// previous-free index when tag == Null.
-    pub deriv_first_child: Option<SlotId>,
+    pub deriv_first_child: SlotLink,
     /// Next sibling in the derivation tree.
-    pub deriv_next_sibling: Option<SlotId>,
+    pub deriv_next_sibling: SlotLink,
     /// Previous sibling in the derivation tree.
-    pub deriv_prev_sibling: Option<SlotId>,
+    pub deriv_prev_sibling: SlotLink,
 }
-
-// SAFETY: CapabilitySlot holds NonNull pointers to kernel objects. Writers
-// are serialised by two lock domains: slot occupancy by the CSpace spinlock,
-// derivation links by DERIVATION_LOCK. A syscall that uses the object a slot
-// names reads the slot under the CSpace spinlock and pins the object there
-// (`syscall::pin_slot`), and the transfer pre-validation
-// (`prevalidate_sender_caps`) reads its slots and their objects' reference
-// counts under the sender's CSpace spinlock; the remaining lock-free readers,
-// the capability-tree syscalls' unlocked pre-checks, read only the tag,
-// generation, and pin bits and dereference no object (see
-// core/kernel/docs/capability-internals.md § Storage: Hybrid Radix Directory).
-unsafe impl Send for CapabilitySlot {}
-// SAFETY: see the Send impl above; shared access follows the same lock
-// domains.
-unsafe impl Sync for CapabilitySlot {}
 
 // The 72-byte size is what lets `L2_SIZE` (56) slots fit a 4 KiB `CSpacePage`
 // (see core/kernel/docs/capability-internals.md § Representation). The
-// per-slot generation shares the first word with the tag, pin, and rights and
-// must not grow the slot.
+// header word packs the tag, the pin, the read section, the rights and the
+// per-slot generation and must not grow the slot.
 const _: () = assert!(core::mem::size_of::<CapabilitySlot>() == 72);
+const _: () = assert!(core::mem::offset_of!(CapabilitySlot, badge) == 8);
+const _: () = assert!(core::mem::offset_of!(CapabilitySlot, object) == 16);
+const _: () = assert!(core::mem::offset_of!(CapabilitySlot, deriv_parent) == 24);
 
-/// Value stamped into `CapabilitySlot::badge` while a Null slot is linked on a
-/// `CSpace` intrusive free list. A free-list **tail** slot has `deriv_parent ==
-/// None`, identical to a freshly-allocated-but-unpopulated Null slot (whose
-/// badge is 0); this marker is the O(1) discriminator that lets `free_slot`
-/// reject a double-free of any slot, not just the current free-list head. A
-/// Null slot carries no badge, so the word is free to hold it.
+/// Value stamped into the badge while a Null slot is linked on a `CSpace`
+/// intrusive free list. A free-list **tail** slot has no `deriv_parent`,
+/// identical to a freshly-allocated-but-unpopulated Null slot (whose badge is
+/// 0); this marker is the O(1) discriminator that lets `free_slot` reject a
+/// double-free of any slot, not just the current free-list head. A Null slot
+/// carries no badge, so the word is free to hold it.
 const FREE_LIST_MARKER: u64 = 1;
+
+/// A free-list link: the `SlotId` encoding with the sentinel `cspace_id` and
+/// epoch `0` (core/kernel/docs/capability-internals.md § Free Slot Tracking).
+fn free_link(index: Option<NonZeroU32>) -> Option<SlotId>
+{
+    index.map(|index| SlotId {
+        cspace_id: 0,
+        epoch: 0,
+        index,
+    })
+}
 
 impl CapabilitySlot
 {
-    /// Construct a canonical null (empty) slot.
-    pub fn null() -> Self
+    /// Construct a canonical null (empty) slot of generation 0.
+    pub const fn null() -> Self
     {
         Self {
-            tag: CapTag::Null,
-            pin: 0,
-            rights: Rights::NONE,
-            generation: 0,
-            badge: 0,
-            object: None,
-            deriv_parent: None,
-            deriv_first_child: None,
-            deriv_next_sibling: None,
-            deriv_prev_sibling: None,
+            header: SlotHeader::new(HeaderWord::null(0)),
+            badge: AtomicU64::new(0),
+            object: AtomicPtr::new(core::ptr::null_mut()),
+            deriv_parent: SlotLink::none(),
+            deriv_first_child: SlotLink::none(),
+            deriv_next_sibling: SlotLink::none(),
+            deriv_prev_sibling: SlotLink::none(),
         }
+    }
+
+    /// The header word, as one snapshot of tag, pin, rights and generation.
+    pub fn word(&self) -> HeaderWord
+    {
+        self.header.load()
+    }
+
+    /// The slot's header, for the lookup's read section
+    /// (`syscall::pin_checked`).
+    pub fn header(&self) -> &SlotHeader
+    {
+        &self.header
+    }
+
+    /// The capability type; `Null` means the slot is empty.
+    pub fn tag(&self) -> CapTag
+    {
+        self.word().tag()
+    }
+
+    /// The rights bitmask (type-specific).
+    pub fn rights(&self) -> Rights
+    {
+        self.word().rights()
+    }
+
+    /// The badge; on a Null slot, the free-list marker or zero.
+    pub fn badge(&self) -> u64
+    {
+        self.badge.load(Ordering::Relaxed)
+    }
+
+    /// The kernel object, `None` on a Null slot.
+    pub fn object(&self) -> Option<NonNull<KernelObjectHeader>>
+    {
+        NonNull::new(self.object.load(Ordering::Relaxed))
     }
 
     /// Return `true` if this slot holds no capability.
     pub fn is_null(&self) -> bool
     {
-        self.tag == CapTag::Null
+        self.tag() == CapTag::Null
     }
 
-    /// Reset all fields to the null state.
-    pub fn clear(&mut self)
-    {
-        *self = Self::null();
-    }
-
-    /// Reset the slot to null but preserve the per-slot generation.
+    /// Make the slot Null, with no links and no marker, keeping its per-slot
+    /// generation. The slot is Null already, under its `CSpace` lock: no
+    /// lookup enters a Null slot.
     ///
-    /// Used on the allocation path: `CSpace::allocate_slot` pops a free slot and
-    /// must hand out the generation the previous `free_slot` left behind, so the
-    /// minted cap handle's generation matches the slot the recipient resolves.
-    /// Contrast [`clear`](Self::clear), which fully zeroes the slot (including the
-    /// generation) and is correct only when the slot is not being recycled into a
-    /// live cap.
-    pub fn clear_keep_generation(&mut self)
+    /// Used on the allocation path: `CSpace::allocate_slot` pops a free slot
+    /// and must hand out the generation the previous `free_slot` left behind,
+    /// so the minted cap handle's generation matches the slot the recipient
+    /// resolves.
+    pub fn clear_keep_generation(&self)
     {
-        let generation = self.generation;
-        *self = Self::null();
-        self.generation = generation;
+        debug_assert!(self.is_null(), "clear_keep_generation on an occupied slot");
+        self.write_null_fields(None, None, 0);
+        self.header.publish(HeaderWord::null(self.generation()));
+    }
+
+    /// Fill this Null slot with a capability, unlinked: the badge and the
+    /// object first, then the header word, published with Release so that a
+    /// lookup's Acquire entry on it reads them. Keeps the slot's generation.
+    /// Called under the slot's `CSpace` lock.
+    pub fn fill(&self, tag: CapTag, rights: Rights, badge: u64, object: NonNull<KernelObjectHeader>)
+    {
+        debug_assert!(self.is_null(), "fill of an occupied slot");
+        debug_assert_ne!(tag, CapTag::Null, "fill with the Null tag");
+        self.badge.store(badge, Ordering::Relaxed);
+        self.object.store(object.as_ptr(), Ordering::Relaxed);
+        for link in self.links()
+        {
+            link.set(None);
+        }
+        self.header
+            .publish(HeaderWord::occupied(tag, rights, self.generation()));
+    }
+
+    /// Give this occupied slot another object, in place. Host tests only: no
+    /// kernel path writes an occupied slot's object in place, since a
+    /// lockless lookup reads it (core/kernel/docs/capability-internals.md
+    /// § Lockless Lookup).
+    #[cfg(test)]
+    pub(crate) fn set_object(&self, object: NonNull<KernelObjectHeader>)
+    {
+        self.object.store(object.as_ptr(), Ordering::Relaxed);
+    }
+
+    /// The four derivation links.
+    fn links(&self) -> [&SlotLink; 4]
+    {
+        [
+            &self.deriv_parent,
+            &self.deriv_first_child,
+            &self.deriv_next_sibling,
+            &self.deriv_prev_sibling,
+        ]
+    }
+
+    /// Write the fields of a Null slot: the free-list successor and
+    /// predecessor links, the badge word (the marker or zero), no object and
+    /// no derivation siblings. The header is the caller's.
+    fn write_null_fields(&self, next: Option<NonZeroU32>, prev: Option<NonZeroU32>, badge: u64)
+    {
+        self.badge.store(badge, Ordering::Relaxed);
+        self.object.store(core::ptr::null_mut(), Ordering::Relaxed);
+        self.deriv_parent.set(free_link(next));
+        self.deriv_first_child.set(free_link(prev));
+        self.deriv_next_sibling.set(None);
+        self.deriv_prev_sibling.set(None);
     }
 
     /// Read this slot's per-slot generation counter.
@@ -747,26 +876,13 @@ impl CapabilitySlot
     /// [`SlotId::epoch`], which is the `CSpace`-registry generation.
     pub fn generation(&self) -> u32
     {
-        self.generation
-    }
-
-    /// Increment the per-slot generation, wrapping at
-    /// `1 << syscall::CAP_GEN_BITS` (2^31), so it always fits the handle's
-    /// generation field and leaves the handle's bit 63 clear.
-    ///
-    /// Called by `CSpace::free_slot` when a slot is recycled, so every handle to
-    /// the prior occupant becomes stale. A handle aliases a later occupant only
-    /// when it is held across exactly a multiple of 2^31 recycles of its index
-    /// (see core/kernel/docs/capability-internals.md § Per-Slot Generation).
-    pub fn bump_generation(&mut self)
-    {
-        self.generation = self.generation.wrapping_add(1) & syscall::CAP_GEN_MASK;
+        self.word().generation()
     }
 
     // ── In-flight pin ─────────────────────────────────────────────────────────
 
     /// Return `true` if a multi-batch operation is in flight on this slot
-    /// (the `pin` byte): a `SYS_CAP_REVOKE` on its root, a
+    /// (the pin bit of the header): a `SYS_CAP_REVOKE` on its root, a
     /// `SYS_CAP_MOVE` / IPC capability transfer on its source and
     /// destination, or a range split on its two children.
     ///
@@ -774,71 +890,61 @@ impl CapabilitySlot
     /// core/kernel/docs/capability-internals.md § Revocation Algorithm and
     /// § Move. Written only under `DERIVATION_LOCK` and read under it by every
     /// path that acts on it; the advisory IPC and capability-tree pre-checks
-    /// read it without that lock, and their locked path re-decides.
-    /// [`set_next_free`](Self::set_next_free) zeroes the pin, so a slot freed
+    /// read it without that lock, and their locked path re-decides. A lookup
+    /// reads no pin. [`free`](Self::free) clears the pin, so a slot freed
     /// while pinned does not carry the pin to its next occupant.
     pub fn pinned(&self) -> bool
     {
-        self.pin != 0
+        self.word().pinned()
     }
 
-    /// Set the in-flight pin (see [`pinned`](Self::pinned)).
-    pub fn pin(&mut self)
+    /// Set the in-flight pin (see [`pinned`](Self::pinned)): one bit of the
+    /// header, set in place.
+    pub fn pin(&self)
     {
-        self.pin = 1;
+        self.header.pin();
     }
 
     /// Clear the in-flight pin (see [`pinned`](Self::pinned)).
-    pub fn unpin(&mut self)
+    pub fn unpin(&self)
     {
-        self.pin = 0;
+        self.header.unpin();
     }
 
-    // ── Intrusive free-list helpers ───────────────────────────────────────────
+    // ── Free and the intrusive free list ──────────────────────────────────────
 
-    /// Encode the next-free-list successor index in `deriv_parent`.
+    /// Free this slot onto the free list, as its new head before `next`, at
+    /// the next generation, under its `CSpace` lock: close the slot to
+    /// lookups, wait until the lookups inside it have left, then write the
+    /// Null slot and publish its word.
     ///
-    /// Sets tag to Null and stores `next` in `deriv_parent` (None = end of
-    /// list). Only call when placing a slot on the free list; `deriv_parent`
-    /// has a different meaning on occupied slots.
+    /// The wait is at most one read section of each lookup inside at the
+    /// close, since none enters after it (core/kernel/docs/capability-internals.md
+    /// § Lockless Lookup). Bumping the generation makes every outstanding
+    /// handle to the prior occupant stale; the generation wraps at
+    /// `1 << syscall::CAP_GEN_BITS` (2^31), so it always fits the handle's
+    /// field. A handle aliases a later occupant only when it is held across
+    /// exactly a multiple of 2^31 recycles of its index (§ Per-Slot
+    /// Generation). Clears the pin: a slot freed while pinned must not carry
+    /// the pin into its next occupant.
+    pub fn free(&self, next: Option<NonZeroU32>)
+    {
+        self.header.close();
+        let drained = self.header.wait_drained();
+        self.write_null_fields(next, None, FREE_LIST_MARKER);
+        self.header
+            .publish(HeaderWord::null(drained.generation().wrapping_add(1)));
+    }
+
+    /// Link this Null slot of a page not yet published onto the free list,
+    /// before `next` and after `prev`, keeping its generation.
     ///
     /// The free list never contains slot 0 (it is permanently null), so the
     /// non-zero invariant is encoded in the argument type.
-    ///
-    /// `cspace_id` and `epoch` in the encoded `SlotId` are sentinel zeros —
-    /// the free-list reader only consults `index` (see
-    /// core/kernel/docs/capability-internals.md § Free Slot Tracking).
-    ///
-    /// Stamps the [`FREE_LIST_MARKER`] into `badge` so [`is_on_free_list`]
-    /// can recognise this slot as a free-list member regardless of whether it
-    /// is the list tail. Leaves the per-slot generation untouched —
-    /// `CSpace::free_slot` bumps it immediately before this call and the next
-    /// allocation must observe the incremented value. Zeroes the pin — a
-    /// slot freed while a revoke, move, IPC capability transfer, or range split had it
-    /// pinned must not carry the pin into its next occupant (see
-    /// [`pinned`](Self::pinned)).
-    ///
-    /// [`is_on_free_list`]: Self::is_on_free_list
-    pub fn set_next_free(&mut self, next: Option<NonZeroU32>)
+    pub fn set_free(&self, next: Option<NonZeroU32>, prev: Option<NonZeroU32>)
     {
-        self.tag = CapTag::Null;
-        self.pin = 0;
-        // The per-slot generation, bumped by `CSpace::free_slot` just before
-        // this call, is preserved across the free so the next
-        // `allocate_slot` hands out the incremented generation.
-        self.rights = Rights::NONE;
-        self.badge = FREE_LIST_MARKER;
-        self.object = None;
-        // deriv_first_child doubles as the free-list predecessor link;
-        // a fresh push always enters at the head, so it starts None.
-        self.deriv_first_child = None;
-        self.deriv_next_sibling = None;
-        self.deriv_prev_sibling = None;
-        self.deriv_parent = next.map(|index| SlotId {
-            cspace_id: 0,
-            epoch: 0,
-            index,
-        });
+        debug_assert!(self.is_null(), "set_free on an occupied slot");
+        self.write_null_fields(next, prev, FREE_LIST_MARKER);
     }
 
     /// Read the next-free-list successor index from `deriv_parent`.
@@ -846,11 +952,8 @@ impl CapabilitySlot
     /// Only valid when `tag == Null`. Returns `None` if end of list.
     pub fn next_free(&self) -> Option<NonZeroU32>
     {
-        debug_assert!(
-            self.tag == CapTag::Null,
-            "next_free called on occupied slot"
-        );
-        self.deriv_parent.map(|s| s.index)
+        debug_assert!(self.is_null(), "next_free called on occupied slot");
+        self.deriv_parent.get().map(|s| s.index)
     }
 
     /// Read the free-list predecessor index from `deriv_first_child`.
@@ -861,51 +964,36 @@ impl CapabilitySlot
     /// [`next_free`](Self::next_free).
     pub fn prev_free(&self) -> Option<NonZeroU32>
     {
-        debug_assert!(
-            self.tag == CapTag::Null,
-            "prev_free called on occupied slot"
-        );
-        self.deriv_first_child.map(|s| s.index)
+        debug_assert!(self.is_null(), "prev_free called on occupied slot");
+        self.deriv_first_child.get().map(|s| s.index)
     }
 
     /// Rewrite only the free-list successor link, leaving the rest of the
-    /// slot (marker, generation, predecessor) untouched. For splices on an
-    /// already-linked slot; the initial push uses
-    /// [`set_next_free`](Self::set_next_free).
-    pub fn set_next_free_link(&mut self, next: Option<NonZeroU32>)
+    /// slot (marker, generation, predecessor) untouched.
+    pub fn set_next_free_link(&self, next: Option<NonZeroU32>)
     {
         debug_assert!(self.is_on_free_list(), "next-link rewrite off-list");
-        self.deriv_parent = next.map(|index| SlotId {
-            cspace_id: 0,
-            epoch: 0,
-            index,
-        });
+        self.deriv_parent.set(free_link(next));
     }
 
     /// Rewrite only the free-list predecessor link; see
     /// [`set_next_free_link`](Self::set_next_free_link).
-    pub fn set_prev_free_link(&mut self, prev: Option<NonZeroU32>)
+    pub fn set_prev_free_link(&self, prev: Option<NonZeroU32>)
     {
         debug_assert!(self.is_on_free_list(), "prev-link rewrite off-list");
-        self.deriv_first_child = prev.map(|index| SlotId {
-            cspace_id: 0,
-            epoch: 0,
-            index,
-        });
+        self.deriv_first_child.set(free_link(prev));
     }
 
     /// Return `true` if this slot is currently linked on a `CSpace` free list.
     ///
     /// True iff the slot is Null-tagged with [`FREE_LIST_MARKER`] set by
-    /// [`set_next_free`]. The tag gate keeps a stale marker on a repopulated
-    /// slot from reading as on-list. Used by `free_slot` to reject a
-    /// double-free of any slot and by `allocate_slot` to assert the popped
-    /// slot was a genuine free-list member.
-    ///
-    /// [`set_next_free`]: Self::set_next_free
+    /// [`free`](Self::free) or [`set_free`](Self::set_free). The tag gate keeps
+    /// a stale marker on a repopulated slot from reading as on-list. Used by
+    /// `free_slot` to reject a double-free of any slot and by `allocate_slot`
+    /// to assert the popped slot was a genuine free-list member.
     pub fn is_on_free_list(&self) -> bool
     {
-        self.tag == CapTag::Null && self.badge == FREE_LIST_MARKER
+        self.is_null() && self.badge() == FREE_LIST_MARKER
     }
 }
 
@@ -1015,20 +1103,53 @@ mod tests
     {
         let s = CapabilitySlot::null();
         assert!(s.is_null());
-        assert_eq!(s.tag, CapTag::Null);
-        assert_eq!(s.rights, Rights::NONE);
-        assert!(s.object.is_none());
-        assert!(s.deriv_parent.is_none());
+        assert_eq!(s.tag(), CapTag::Null);
+        assert_eq!(s.rights(), Rights::NONE);
+        assert!(s.object().is_none());
+        assert!(s.deriv_parent.get().is_none());
+    }
+
+    #[test]
+    fn a_link_round_trips_every_slot_id_and_none()
+    {
+        let link = SlotLink::none();
+        assert_eq!(link.get(), None);
+        let id = SlotId::with_epoch(u32::MAX, 7, NonZeroU32::new(u32::MAX).unwrap());
+        link.set(Some(id));
+        assert_eq!(link.get(), Some(id));
+        link.set(None);
+        assert_eq!(link.get(), None);
+    }
+
+    // Defect guarded: a fill whose badge or object a lookup entering on its
+    // published word could miss, or a fill that keeps a stale link.
+    #[test]
+    fn a_fill_publishes_every_field_and_keeps_the_generation()
+    {
+        let s = CapabilitySlot::null();
+        s.free(None);
+        s.clear_keep_generation();
+        let mut object = KernelObjectHeader::new(super::super::object::ObjectType::Notification);
+        let ptr = NonNull::from(&mut object);
+        s.fill(CapTag::Endpoint, Rights(0x5), 0xBADE, ptr);
+        let word = s.word();
+        assert_eq!(
+            (word.tag(), word.rights(), word.generation()),
+            (CapTag::Endpoint, Rights(0x5), 1)
+        );
+        assert_eq!((s.badge(), s.object()), (0xBADE, Some(ptr)));
+        assert!(s.links().iter().all(|l| l.get().is_none()));
+        assert!(!s.is_on_free_list());
     }
 
     #[test]
     fn free_list_encoding_round_trip()
     {
-        let mut s = CapabilitySlot::null();
+        let s = CapabilitySlot::null();
         let next = NonZeroU32::new(42).unwrap();
-        s.set_next_free(Some(next));
+        s.free(Some(next));
         assert_eq!(s.next_free(), Some(next));
-        assert_eq!(s.tag, CapTag::Null);
+        assert_eq!(s.tag(), CapTag::Null);
         assert!(s.is_on_free_list());
         // A fresh push enters at the head: no predecessor.
         assert_eq!(s.prev_free(), None);
@@ -1044,54 +1165,41 @@ mod tests
         s.set_next_free_link(None);
         assert_eq!(s.next_free(), None);
         assert_eq!(s.prev_free(), Some(prev));
-    }
-
-    #[test]
-    fn free_list_encoding_none_round_trip()
-    {
-        let mut s = CapabilitySlot::null();
-        s.set_next_free(None);
-        assert_eq!(s.next_free(), None);
-        // The list tail is byte-identical to a cleared slot except for the
-        // marker — that is the whole point of the marker.
-        assert!(s.is_on_free_list());
+        // A new page's slot links both ways at once.
+        let t = CapabilitySlot::null();
+        t.set_free(Some(next), Some(prev));
+        assert_eq!((t.next_free(), t.prev_free()), (Some(next), Some(prev)));
+        assert!(t.is_on_free_list());
     }
 
     #[test]
     fn free_list_marker_distinguishes_membership()
     {
         // A canonical null slot is off the list.
-        let mut s = CapabilitySlot::null();
+        let s = CapabilitySlot::null();
         assert!(!s.is_on_free_list());
 
         // Linking sets the marker even at the list tail (next == None).
-        s.set_next_free(None);
+        s.free(None);
         assert!(s.is_on_free_list());
 
-        // clear() drops the marker (as does clear_keep_generation, the
-        // allocate-on-pop path).
-        s.clear();
+        // clear_keep_generation, the allocate-on-pop path, drops the marker.
+        s.clear_keep_generation();
         assert!(!s.is_on_free_list());
     }
 
-    // The per-slot generation (#349) must survive both the free-list encoding
-    // and the allocate-on-pop clear, or a recycled index would hand out a stale
+    // The per-slot generation (#349) must advance on every free and survive
+    // the allocate-on-pop clear, or a recycled index would hand out a stale
     // generation and the backstop would never fire. Mirrors the CSpace
-    // free_slot (bump then set_next_free) / allocate_slot (clear_keep_generation)
-    // sequence; a missing edit on any of the three sites fails here.
+    // free_slot / allocate_slot (clear_keep_generation) sequence.
     #[test]
     fn generation_survives_free_then_alloc_cycle()
     {
-        let mut s = CapabilitySlot::null();
+        let s = CapabilitySlot::null();
         assert_eq!(s.generation(), 0);
-        s.bump_generation();
-        s.set_next_free(None);
+        s.free(None);
         assert!(s.is_on_free_list());
-        assert_eq!(
-            s.generation(),
-            1,
-            "set_next_free must preserve the generation"
-        );
+        assert_eq!(s.generation(), 1, "a free bumps the generation");
         s.clear_keep_generation();
         assert!(!s.is_on_free_list());
         assert_eq!(
@@ -1101,34 +1209,35 @@ mod tests
         );
     }
 
-    // clear() fully zeroes (including the generation); clear_keep_generation does
-    // not. The distinction is what makes the recycle backstop work.
+    // A free clears the in-flight pin, so a slot freed while pinned does not
+    // carry the pin to its next occupant.
     #[test]
-    fn clear_variants_differ_on_generation()
+    fn a_free_clears_the_pin()
     {
-        let mut s = CapabilitySlot::null();
-        s.bump_generation();
-        s.bump_generation();
-        s.clear_keep_generation();
-        assert_eq!(s.generation(), 2);
-        s.clear();
-        assert_eq!(s.generation(), 0, "clear() must zero the generation");
+        let s = CapabilitySlot::null();
+        s.pin();
+        assert!(s.pinned());
+        s.free(None);
+        assert!(!s.pinned());
     }
 
     // The generation passes 255 without wrapping (an 8-bit store would wrap
     // there and reopen the 256-recycle alias window) and wraps at 2^31, never
     // reaching the handle's bit 63.
     #[test]
-    fn bump_generation_passes_255_and_wraps_at_the_handle_field()
+    fn a_free_passes_generation_255_and_wraps_at_the_handle_field()
     {
-        let mut s = CapabilitySlot::null();
+        let s = CapabilitySlot::null();
         for _ in 0..256
         {
-            s.bump_generation();
+            s.free(None);
         }
         assert_eq!(s.generation(), 256);
-        s.generation = syscall::CAP_GEN_MASK;
-        s.bump_generation();
+        let s = CapabilitySlot {
+            header: SlotHeader::new(HeaderWord::null(syscall::CAP_GEN_MASK)),
+            ..CapabilitySlot::null()
+        };
+        s.free(None);
         assert_eq!(s.generation(), 0);
     }
 

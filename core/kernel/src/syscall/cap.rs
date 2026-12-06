@@ -1130,8 +1130,9 @@ pub fn sys_cap_create_thread(tf: UserFrame) -> Result<u64, SyscallError>
     // SAFETY: caller_cspace validated non-null above.
     let as_slot = unsafe { super::lookup_cap(caller_cspace, as_idx, AsRights::MAP) }?;
     // The pinned object pointer: what the TCB binds below and what the
-    // post-registration revalidation compares against (`as_slot` is a
-    // snapshot taken under the CSpace lock; the slot itself may change).
+    // post-registration revalidation compares against (`as_slot` is the
+    // snapshot `lookup_cap` read in the slot's read section, or under the
+    // CSpace lock on its fallback; the slot itself may change).
     let as_object = as_slot.object;
     let as_ptr = {
         use crate::cap::object::AddressSpaceObject;

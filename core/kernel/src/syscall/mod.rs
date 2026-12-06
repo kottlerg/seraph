@@ -1406,12 +1406,16 @@ pub(crate) unsafe fn current_tcb() -> *mut crate::sched::thread::ThreadControlBl
 /// for as long as the value lives.
 ///
 /// [`pin_slot`] reads the slot's tag, generation, rights, badge, and object
-/// under the slot's `CSpace` lock and takes a reference on the object inside
-/// that hold. Every path that frees an occupied slot clears it under the same
-/// lock before it releases the reference the slot held (the pin invariant of
+/// inside the slot's read section, entered with a compare-and-swap on an
+/// occupied, unclosed header word of the handle's generation, and takes a
+/// reference on the object before it leaves; when it cannot enter, it does
+/// the same under the slot's `CSpace` lock. Every path that frees an occupied
+/// slot closes it, waits for the readers inside to leave, and clears it
+/// before it releases the reference the slot held (the pin invariant of
 /// core/kernel/docs/capability-internals.md § Kernel Object Reference
-/// Counting), so a slot still occupied under the lock names an object whose
-/// count is not zero, and the increment cannot revive a freed object. The
+/// Counting and § Lockless Lookup), so a slot entered occupied, or found
+/// occupied under the lock, names an object whose count is not zero, and the
+/// increment cannot revive a freed object. The
 /// reference is a kernel-internal owner: neither a concurrent delete of the
 /// last capability nor a revoke of an ancestor by another holder can free the
 /// object while the handler uses it.
@@ -1572,7 +1576,8 @@ impl Drop for PinnedCap
 /// # Safety
 /// `cspace` must be null or the `CSpace` bound to the calling (running)
 /// thread, and the caller must be in syscall context with interrupts disabled
-/// and hold no lock: the `CSpace` lock is taken here. A bound `CSpace`
+/// and hold no lock: the slot's read section is entered here, and the
+/// `CSpace` lock is taken when the section cannot be. A bound `CSpace`
 /// outlives the call, because its refcount-0 teardown first stops every bound
 /// thread and waits until it is off every CPU (`sched::stop_threads_bound_to`).
 #[cfg(not(test))]
@@ -1607,9 +1612,11 @@ pub(crate) unsafe fn pin_slot(
 /// - Tag mismatch → [`SyscallError::InvalidCapability`].
 /// - Insufficient rights → [`SyscallError::InsufficientRights`].
 ///
-/// Every check reads the snapshot taken under the `CSpace` lock, so a slot
-/// being cleared concurrently answers `InvalidCapability`, never a rights
-/// refusal read from a half-cleared slot.
+/// Every check reads the header word the read section was entered on (or the
+/// one read under the `CSpace` lock on the fallback), a snapshot no writer
+/// changes while the lookup is inside, so a slot being cleared concurrently
+/// answers `InvalidCapability`, never a rights refusal read from a
+/// half-cleared slot.
 ///
 /// # Safety
 /// As for [`pin_slot`]; the returned [`PinnedCap`] carries the drop rules.

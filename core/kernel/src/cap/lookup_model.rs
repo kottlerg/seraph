@@ -9,13 +9,19 @@
 //!
 //! The model checks the pin invariant of
 //! core/kernel/docs/capability-internals.md § Kernel Object Reference
-//! Counting as `pin_checked` keeps it: a lookup resolves the slot and takes
-//! its pin under the `CSpace` lock, and every free clears the slot under that
-//! lock before it releases the slot's reference. No pin then lands on an
-//! object whose last reference is gone. A writer that checks the object's
-//! count under the lock and frees in the same hold also frees only while no
-//! pin it did not count is held. Each known wrong order breaks one of the two,
-//! and the model finds the schedule that does.
+//! Counting under two protocols. The kernel's is the header protocol
+//! ([`HeaderProtocol::Pick`], § Lockless Lookup): a lookup enters the slot's
+//! read section with a compare-and-swap on an occupied, unclosed header word of
+//! the handle's generation, reads the slot and takes its pin inside the
+//! section, and every free closes the slot, waits for the readers inside to
+//! leave and clears it before it releases the slot's reference. The locked
+//! protocol ([`Protocol::Present`]) is the lookup's fallback when it cannot
+//! enter: it resolves the slot and takes its pin under the `CSpace` lock, and
+//! every free clears the slot under that lock before it releases the slot's
+//! reference. Under either, no pin lands on an object whose last reference is
+//! gone, and a writer that checks the object's count and frees in the same
+//! hold frees only while no pin it did not count is held. Each known wrong
+//! order breaks one of the two, and the model finds the schedule that does.
 //!
 //! One slot, holding one reference on its object, is resolved by two lookups
 //! while one writer frees it, or checks the count and frees it only when the
@@ -31,15 +37,18 @@ use crate::cap::object::{KernelObjectHeader, ObjectType, references_in};
 /// The lookups in every schedule.
 const READERS: usize = 2;
 
-/// How the lookups and the writer run. [`Protocol::Present`] is the
-/// kernel's; every other value moves one step to a known wrong place.
+/// How the lookups and the writer run under the locked protocol.
+/// [`Protocol::Present`] is the kernel's lock fallback; every other value
+/// moves one step to a known wrong place.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Protocol
 {
     Present,
     /// A free releases the slot's reference before it clears the slot.
     ReleaseBeforeClear,
-    /// A lookup reads the slot and takes its pin without the `CSpace` lock.
+    /// A lookup reads the slot and takes its pin without the `CSpace` lock,
+    /// while the free neither closes the slot nor waits for its readers:
+    /// what the header protocol's close and drain exist to prevent.
     UnlockedLookup,
     /// A check-then-free writer frees in another hold than its check's.
     CheckInAnotherHold,

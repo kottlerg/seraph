@@ -1697,10 +1697,10 @@ procmgr's reads of its binary reach the disk: a binary spans many pages, and a s
 share its one page with a file read before it, so that its read reached no disk:
 
 1. a device that completes late: QMP `block_set_io_throttle` limits the boot disk (`hd0`) to one
-   byte a second, so a read of the binary stalls in QEMU. The driver must log `request in flight: ` within a
-   minute. The host then lifts the limit, which restarts the held read, and the driver must log
-   `slow request: ` with `cause=device` and `time=` of at least 5000 within 30 seconds, and the
-   shell must show its prompt again;
+   byte a second, so a read of the binary stalls in QEMU. The driver must log `request in flight: `
+   within a minute. The host then lifts the limit, which restarts the held read, and the driver
+   must log `slow request: ` with `cause=device` and `time=` of at least 5000 within 30 seconds,
+   and the shell must show its prompt again;
 2. an interrupt that does not arrive: the host reads the virtio-blk function's BAR 1 address from
    QMP `query-pci` (QEMU's modern virtio-pci puts the MSI-X table at its start, one 16-byte entry
    per vector, and the driver uses vector 0), and sets the mask bit of vector 0 through the

@@ -1115,41 +1115,31 @@ impl FreePool
         Ok(grant)
     }
 
-    /// [`FreePool::select`] for a demand fault's run, in the receiving
-    /// thread's node order: on a pool of more than one node, the smallest run
-    /// covering `want` of class `home`, else of each class of
-    /// `order_of(home)` in turn (one descent of each size tree), split to
-    /// size, as one entry; with none in any, or on a pool of one node, as
-    /// `select` (services/memmgr/docs/memory-pool.md § Per-CPU caches).
-    /// `order_of` is called only when class `home` has no such run.
-    ///
-    /// # Errors
-    /// As [`FreePool::select`].
+    /// A demand fault's run, in the receiving thread's node order: on a pool
+    /// of more than one node, the smallest run covering `want` of class
+    /// `home`, else of each class of `order_of(home)` in turn (one descent of
+    /// each size tree), split to size, as one entry. `None` on a pool of one
+    /// node or when no class has such a run, and the caller selects
+    /// node-blind ([`FreePool::select`]; services/memmgr/docs/memory-pool.md
+    /// § Per-CPU caches). `order_of` is called only when class `home` has no
+    /// such run.
     pub fn select_near<S: SlotStore>(
         &mut self,
         arena: &mut Arena<S>,
         want: u32,
-        fit: Fit,
         (home, order_of): (u16, impl FnOnce(u16) -> NodeOrder),
         mut split: impl FnMut(u64, u64) -> Option<u64>,
-    ) -> Result<Grant, SelectError>
+    ) -> Option<Grant>
     {
-        if self.place.is_none()
-        {
-            return self.select(arena, want, fit, split);
-        }
+        self.place?;
         if let Some(grant) = self.take_covering_in(arena, home, want, &mut split)
         {
-            return Ok(grant);
+            return Some(grant);
         }
-        for class in order_of(home).classes().filter(|&class| class != home)
-        {
-            if let Some(grant) = self.take_covering_in(arena, class, want, &mut split)
-            {
-                return Ok(grant);
-            }
-        }
-        self.select(arena, want, fit, split)
+        order_of(home)
+            .classes()
+            .filter(|&class| class != home)
+            .find_map(|class| self.take_covering_in(arena, class, want, &mut split))
     }
 
     /// The smallest run of class `class` covering `want`, split to size, as
@@ -1506,18 +1496,16 @@ mod tests
         pool.push(&mut a, run(1, 8, 0x10000)).unwrap();
         pool.push(&mut a, run(11, 4, 0x80000)).unwrap();
         let grant = pool
-            .select_near(&mut a, 4, Fit::Contiguous, (0, unasked), |_, _| Some(99))
+            .select_near(&mut a, 4, (0, unasked), |_, _| Some(99))
             .unwrap();
         assert_eq!((grant.count, grant.entries[0]), (1, (1, 4, 0x10000)));
         // From node 1, its own run, which is also the best fit.
-        let grant = pool
-            .select_near(&mut a, 4, Fit::Contiguous, (1, unasked), no_split)
-            .unwrap();
+        let grant = pool.select_near(&mut a, 4, (1, unasked), no_split).unwrap();
         assert_eq!(grant.entries[0], (11, 4, 0x80000));
     }
 
     #[test]
-    fn a_near_selection_with_no_covering_run_at_home_takes_the_next_nodes_then_the_node_blind_one()
+    fn a_near_selection_with_no_run_at_home_takes_the_next_nodes_or_none()
     {
         let mut a = arena();
         let mut pool = FreePool::new(refuse);
@@ -1525,33 +1513,30 @@ mod tests
         pool.push(&mut a, run(1, 2, 0x10000)).unwrap();
         pool.push(&mut a, run(11, 8, 0x80000)).unwrap();
         pool.push(&mut a, run(12, 4, 0xC0000)).unwrap();
-        let grant = pool
-            .select_near(&mut a, 4, Fit::Contiguous, (0, of_two), no_split)
-            .unwrap();
+        let grant = pool.select_near(&mut a, 4, (0, of_two), no_split).unwrap();
         assert_eq!(grant.entries[0], (12, 4, 0xC0000));
-        // No run covers 16 pages: Fit::UpTo takes the largest whole, as
-        // `select` does.
-        let grant = pool
-            .select_near(&mut a, 16, Fit::UpTo, (0, of_two), no_split)
-            .unwrap();
-        assert_eq!(grant.entries[0], (11, 8, 0x80000));
-        assert_eq!(
-            pool.select_near(&mut a, 16, Fit::Contiguous, (0, of_two), no_split)
-                .map(|g| g.count),
-            Err(SelectError::Contiguous)
+        // No run covers 16 pages: the selection is the caller's node-blind
+        // one, and the pool is unchanged.
+        assert!(
+            pool.select_near(&mut a, 16, (0, of_two), no_split)
+                .is_none()
         );
+        let grant = pool.select(&mut a, 16, Fit::UpTo, no_split).unwrap();
+        assert_eq!(grant.entries[0], (11, 8, 0x80000));
     }
 
     #[test]
-    fn a_near_selection_on_one_node_is_the_node_blind_selection()
+    fn a_near_selection_on_one_node_leaves_the_node_blind_selection_to_the_caller()
     {
         let mut a = arena();
         let mut pool = FreePool::new(refuse);
         pool.push(&mut a, run(1, 8, 0x10000)).unwrap();
         pool.push(&mut a, run(2, 4, 0x80000)).unwrap();
-        let grant = pool
-            .select_near(&mut a, 4, Fit::Contiguous, (1, unasked), no_split)
-            .unwrap();
+        assert!(
+            pool.select_near(&mut a, 4, (1, unasked), no_split)
+                .is_none()
+        );
+        let grant = pool.select(&mut a, 4, Fit::Contiguous, no_split).unwrap();
         assert_eq!(grant.entries[0], (2, 4, 0x80000));
     }
 
@@ -1574,7 +1559,7 @@ mod tests
             NodeOrder::by_distance(u32::from(home), 3, |_, to| if to == 2 { 15 } else { 30 })
         };
         let grant = pool
-            .select_near(&mut a, 4, Fit::Contiguous, (0, near), |_, _| Some(99))
+            .select_near(&mut a, 4, (0, near), |_, _| Some(99))
             .unwrap();
         assert_eq!((grant.count, grant.entries[0]), (1, (21, 4, 0xC0000)));
     }

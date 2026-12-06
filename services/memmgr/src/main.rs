@@ -916,31 +916,61 @@ fn merge(parent: u64, tail: u64) -> bool
 }
 
 /// Select runs for `want` pages (see `FreePool::select`), mapping a failure to
-/// its `memmgr_errors` code. Every pool draw comes through here (a grant, a
-/// demand fault, and memmgr's own arena, index, page-table and `CSpace`
-/// growth), so a failed selection first drains the receive threads' caches
-/// into the pool, when they hold a run, and selects once more
-/// (services/memmgr/docs/memory-pool.md § Per-CPU caches), then rechecks the
-/// deferred runs, unless this section of G already has, and, when one moved
-/// to the pool, selects once more (§ Reclamation); a demand fault's draw
-/// comes through [`select_at`], which this calls.
+/// its `memmgr_errors` code. Every pool draw comes through here or, for a
+/// demand fault on a machine of more than one node, through [`select_at`],
+/// and both through [`select_with`], so a failed selection first drains the
+/// receive threads' caches into the pool, when they hold a run, and selects
+/// once more (services/memmgr/docs/memory-pool.md § Per-CPU caches), then
+/// rechecks the deferred runs, unless this section of G already has, and, when
+/// one moved to the pool, selects once more (§ Reclamation).
 fn select(l: &mut MemLedger, want: u32, fit: Fit) -> Result<Grant, u64>
 {
-    select_at(l, want, fit, None)
+    select_with(l, |l| select_pooled(l, want, fit))
 }
 
 /// [`select`] for a demand fault's run, in the node order from class `home`,
-/// the receiving thread's own (`free_pool::FreePool::select_near`), when
-/// given.
+/// the receiving thread's own (`free_pool::FreePool::select_near`), then
+/// node-blind, when given on a machine of more than one node; otherwise
+/// [`select`] itself, so a one-node machine's fault path adds only the node
+/// count's test.
+#[inline]
 fn select_at(l: &mut MemLedger, want: u32, fit: Fit, home: Option<u16>) -> Result<Grant, u64>
 {
-    select_pooled(l, want, fit, home).or_else(|code| {
+    if NODES.load(Ordering::Relaxed) > 1
+        && let Some(home) = home
+    {
+        return select_near_at(l, want, fit, home);
+    }
+    select(l, want, fit)
+}
+
+/// [`select_at`]'s selection in the node order from class `home`. Out of
+/// line, so the one-node fault path keeps [`select`]'s code.
+#[inline(never)]
+fn select_near_at(l: &mut MemLedger, want: u32, fit: Fit, home: u16) -> Result<Grant, u64>
+{
+    select_with(l, |l| {
+        l.pool
+            .select_near(&mut l.arena, want, (home, home_order), split)
+            .map_or_else(|| select_pooled(l, want, fit), Ok)
+    })
+}
+
+/// The selection `pick` on the free pool as it stands, retried as [`select`]
+/// describes when it fails.
+#[inline]
+fn select_with(
+    l: &mut MemLedger,
+    mut pick: impl FnMut(&mut MemLedger) -> Result<Grant, u64>,
+) -> Result<Grant, u64>
+{
+    pick(l).or_else(|code| {
         // The receive threads' caches hold free runs the selection cannot
         // reach: drain them into the pool first (§ Per-CPU caches).
         if l.pool.listed_pages() > 0
         {
             l.pool.drain_caches(&mut l.arena);
-            if let Ok(grant) = select_pooled(l, want, fit, home)
+            if let Ok(grant) = pick(l)
             {
                 return Ok(grant);
             }
@@ -949,26 +979,26 @@ fn select_at(l: &mut MemLedger, want: u32, fit: Fit, home: Option<u16>) -> Resul
         {
             return Err(code);
         }
-        select_pooled(l, want, fit, home)
+        pick(l)
     })
 }
 
-/// One selection from the free pool as it stands, in the node order from
-/// node class `home` when given ([`home_order`]).
-fn select_pooled(l: &mut MemLedger, want: u32, fit: Fit, home: Option<u16>) -> Result<Grant, u64>
+/// One selection from the free pool as it stands.
+fn select_pooled(l: &mut MemLedger, want: u32, fit: Fit) -> Result<Grant, u64>
 {
-    match home
-    {
-        Some(home) => l
-            .pool
-            .select_near(&mut l.arena, want, fit, (home, home_order), split),
-        None => l.pool.select(&mut l.arena, want, fit, split),
-    }
-    .map_err(|e| match e
+    l.pool
+        .select(&mut l.arena, want, fit, split)
+        .map_err(select_error)
+}
+
+/// The `memmgr_errors` code of a failed selection.
+fn select_error(e: SelectError) -> u64
+{
+    match e
     {
         SelectError::Contiguous => memmgr_errors::OUT_OF_MEMORY_CONTIGUOUS,
         SelectError::BestEffort => memmgr_errors::OUT_OF_MEMORY_BEST_EFFORT,
-    })
+    }
 }
 
 /// Admit a charge of `pages` to the budget node of `rec`, beside `pending`
@@ -4090,8 +4120,25 @@ fn select_fault_pages(
         grant.entries[0] = (run.cap_slot, DEMAND_CHUNK_PAGES, run.phys_base);
         return Ok(grant);
     }
-    select_at(l, pages, Fit::Contiguous, target.home)
-        .or_else(|_| select_at(l, pages, Fit::UpTo, target.home))
+    if NODES.load(Ordering::Relaxed) > 1
+        && let Some(home) = target.home
+    {
+        return select_fault_pages_near(l, pages, home);
+    }
+    select(l, pages, Fit::Contiguous)
+        .or_else(|_| select(l, pages, Fit::UpTo))
+        .map_err(|_| FaultDecline::NoFreePage)
+}
+
+/// [`select_fault_pages`]'s pool selection on a machine of more than one
+/// node, in the node order from class `home` ([`select_near_at`]). Out of
+/// line, so the one-node fault path keeps its code.
+#[inline(never)]
+fn select_fault_pages_near(l: &mut MemLedger, pages: u32, home: u16)
+-> Result<Grant, FaultDecline>
+{
+    select_near_at(l, pages, Fit::Contiguous, home)
+        .or_else(|_| select_near_at(l, pages, Fit::UpTo, home))
         .map_err(|_| FaultDecline::NoFreePage)
 }
 

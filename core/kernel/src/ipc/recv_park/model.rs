@@ -21,9 +21,11 @@
 //! The checked properties: each park episode is claimed at most once, and
 //! only by a claimant of the endpoint it parks on; no final state leaves an
 //! endpoint with a queued sender and an unclaimed receiver, or a drained
-//! endpoint with either; no step touches a freed endpoint; no agent waits on
-//! a slot in transit while it holds an endpoint lock; and no state but a
-//! final one has no step.
+//! endpoint with either; no claimed receiver is linked to a queue; a removal
+//! that loses a receiver to a lock-free claim returns only once the claimant
+//! has pinned it; no step touches a freed endpoint; no agent waits on a slot
+//! in transit while it holds an endpoint lock; and no state but a final one
+//! has no step.
 
 use core::sync::atomic::Ordering::Relaxed;
 use std::collections::HashMap;
@@ -58,11 +60,20 @@ struct Protocol
     /// A claim is a compare-and-swap of the record's stamp; when false, of the
     /// receiver word, which a re-park of the same TCB restores.
     stamp_claim: bool,
-    /// A path that meets a slot in transit naming its endpoint waits for it;
-    /// when false it passes the slot by.
-    transit_wait: bool,
-    /// A path releases its endpoint lock before it waits on a transit.
-    unlock_before_wait: bool,
+    /// A holder of an endpoint's lock that meets an untaken record in transit
+    /// naming its endpoint takes it; when false it passes the slot by.
+    take_transit: bool,
+    /// The evicting owner links no receiver for a record a lock holder took.
+    skip_taken: bool,
+    /// The evicting owner marks a record it linked as taken.
+    mark_linked: bool,
+    /// The drain, unlocked, waits out every transit naming its endpoint
+    /// before the dealloc frees it.
+    drain_waits_transits: bool,
+    /// A lock-free claim pins its receiver before it empties the slot, and a
+    /// remover waits out the pin; when false the claim empties the slot at
+    /// once and pins after.
+    pin_wait: bool,
 }
 
 impl Protocol
@@ -73,8 +84,11 @@ impl Protocol
         recheck_after_publish: true,
         rescan_after_queue: true,
         stamp_claim: true,
-        transit_wait: true,
-        unlock_before_wait: true,
+        take_transit: true,
+        skip_taken: true,
+        mark_linked: true,
+        drain_waits_transits: true,
+        pin_wait: true,
     };
 }
 
@@ -190,6 +204,12 @@ struct Thread
     /// The endpoint of its current episode.
     ep: usize,
     loc: Loc,
+    /// Its last record, in the slot its TCB names: the CPU, the slot and the
+    /// stamp.
+    last: Option<(usize, usize, u64)>,
+    /// Whether its claimant pinned it (its `wake_in_flight`), which a
+    /// remover that lost the claim relies on.
+    pinned: bool,
 }
 
 /// What an agent does.
@@ -302,6 +322,17 @@ enum Pc
         idx: usize,
         stamp: u64,
     },
+    LPin
+    {
+        t: usize,
+        idx: usize,
+        stamp: u64,
+    },
+    LEndPin
+    {
+        idx: usize,
+        stamp: u64,
+    },
     // The slow call.
     SLock,
     SCheck,
@@ -325,30 +356,11 @@ enum Pc
     },
     SQueue,
     SSn,
-    SWaitUnlock
-    {
-        k: usize,
-        idx: usize,
-        stamp: u64,
-        queued: bool,
-    },
-    SWait
-    {
-        k: usize,
-        idx: usize,
-        stamp: u64,
-    },
     SQueued,
     // The remover.
     VLock,
     VCheck,
     VClaim
-    {
-        cpu: usize,
-        idx: usize,
-        stamp: u64,
-    },
-    VWait
     {
         cpu: usize,
         idx: usize,
@@ -372,11 +384,15 @@ enum Pc
         idx: usize,
         stamp: u64,
     },
-    DWait
+    DUnlock,
+    DWHint
+    {
+        k: usize,
+    },
+    DWSlot
     {
         k: usize,
         idx: usize,
-        stamp: u64,
     },
     DFree,
     // Every role.
@@ -432,6 +448,8 @@ impl State
                     addr,
                     ep,
                     loc: Loc::Running,
+                    last: None,
+                    pinned: false,
                 })
                 .collect(),
             agents: agents
@@ -457,6 +475,7 @@ impl State
         let stamp = self.last_stamp[cpu];
         let th = &mut self.threads[t];
         th.loc = Loc::Slot { cpu, idx, stamp };
+        th.last = Some((cpu, idx, stamp));
         self.slots[cpu][idx] = Word {
             stamp,
             queue: u8::try_from(th.ep + 1).unwrap(),
@@ -611,8 +630,9 @@ impl State
 
     // Claims.
 
-    /// Claim thread `t`'s episode for a claimant on `ep`.
-    fn claim_thread(&mut self, t: usize, ep: usize)
+    /// Claim thread `t`'s episode for a claimant on `ep`, which pins it in
+    /// the same step when it holds the endpoint's lock.
+    fn claim_thread(&mut self, t: usize, ep: usize, how: Claim)
     {
         let th = self.threads[t];
         if th.loc == Loc::Claimed
@@ -625,11 +645,14 @@ impl State
             self.fail("a claim of a receiver parked on another endpoint");
         }
         self.threads[t].loc = Loc::Claimed;
+        self.threads[t].pinned = how == Claim::Locked;
     }
 
     /// The claim of slot `idx` of `cpu`, read as `rec` (its words `queue`
     /// and `receiver`), by agent `a` for `ep`: a read-modify-write, so the
-    /// agent's buffer drains first. Returns whether it won.
+    /// agent's buffer drains first. A live record is claimed, by
+    /// [`RecvParkSlot::claim_pinning`] when `how` is a lock-free claim's, and
+    /// an untaken transit is taken. Returns whether it won.
     fn claim_slot(
         &mut self,
         p: Protocol,
@@ -637,12 +660,21 @@ impl State
         at: (usize, usize),
         seen: (u8, ParkRecord),
         ep: usize,
+        how: Claim,
     ) -> bool
     {
         let (cpu, idx) = at;
         let (receiver, rec) = seen;
         self.drain_buffer(a);
-        let won = if p.stamp_claim
+        let won = if rec.untaken_transit()
+        {
+            self.slots[cpu][idx].real(|s| s.take_in_transit(rec.stamp))
+        }
+        else if how == Claim::LockFree && p.pin_wait
+        {
+            self.slots[cpu][idx].real(|s| s.claim_pinning(rec.stamp))
+        }
+        else if p.stamp_claim
         {
             self.slots[cpu][idx].real(|s| s.claim(rec.stamp))
         }
@@ -665,7 +697,7 @@ impl State
             });
             match held
             {
-                Some(t) => self.claim_thread(t, ep),
+                Some(t) => self.claim_thread(t, ep, how),
                 None => self.fail("a claim of a slot no parked thread holds"),
             }
         }
@@ -678,6 +710,18 @@ impl State
             .iter()
             .position(|t| t.loc == Loc::Slot { cpu, idx, stamp })
     }
+}
+
+/// Who claims a slot's record.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Claim
+{
+    /// A holder of the endpoint's lock, which pins the receiver under it.
+    Locked,
+    /// A call on the record's own CPU, holding no lock.
+    LockFree,
+    /// A remover, which owns the episode it wins.
+    Remover,
 }
 
 /// How a modelled store reaches memory.
@@ -737,6 +781,8 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
             ns.touch(ep);
             ns.threads[t].ep = ep;
             ns.threads[t].loc = Loc::Running;
+            ns.threads[t].last = None;
+            ns.threads[t].pinned = false;
             if ns.load_receivers(a, ep) == 0
             {
                 Pc::Done
@@ -804,12 +850,25 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
         }
         (Role::Park { .. }, Pc::PEvictLink { idx, x, ep2 }) =>
         {
-            if !ns.eps[ep2].senders.is_empty()
+            let held = ns.slots[cpu][idx].stamp;
+            if held & super::PARK_TAKEN == 0 || !p.skip_taken
             {
-                ns.fail("an evicted receiver linked past a queued sender");
+                if !ns.eps[ep2].senders.is_empty()
+                {
+                    ns.fail("an evicted receiver linked past a queued sender");
+                }
+                if ns.threads[x].loc == Loc::Claimed
+                {
+                    ns.fail("a claimed receiver linked to the queue");
+                }
+                ns.eps[ep2].fifo.push(x);
+                ns.threads[x].loc = Loc::Fifo;
+                ns.threads[x].last = None;
+                if p.mark_linked
+                {
+                    ns.slots[cpu][idx].real(|sw| sw.mark_linked(held));
+                }
             }
-            ns.eps[ep2].fifo.push(x);
-            ns.threads[x].loc = Loc::Fifo;
             Pc::PEvictUnlock { idx, ep2 }
         }
         (Role::Park { .. }, Pc::PEvictUnlock { idx, ep2 }) =>
@@ -835,6 +894,7 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
             word.real(|sw| sw.publish(fake(u8::try_from(ep + 1).unwrap()), fake(addr + 1), stamp));
             ns.store(a, Store::Slot { cpu, idx, word }, order(p.sc_publish));
             ns.threads[t].loc = Loc::Slot { cpu, idx, stamp };
+            ns.threads[t].last = Some((cpu, idx, stamp));
             if p.recheck_after_publish
             {
                 Pc::PReadSn { idx, stamp }
@@ -929,14 +989,42 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
         {
             let (_, receiver, rec) = ns.load_slot(a, cpu, idx).record();
             let rec = ParkRecord { stamp, ..rec };
-            if ns.claim_slot(p, a, (cpu, idx), (receiver, rec), ep)
+            if ns.claim_slot(p, a, (cpu, idx), (receiver, rec), ep, Claim::LockFree)
             {
-                Pc::Done
+                // The thread this step's claim took.
+                let t = (0..ns.threads.len())
+                    .find(|&t| {
+                        ns.threads[t].loc == Loc::Claimed && s.threads[t].loc != Loc::Claimed
+                    })
+                    .unwrap();
+                Pc::LPin { t, idx, stamp }
             }
             else
             {
                 Pc::SLock
             }
+        }
+        (Role::Local { .. }, Pc::LPin { t, idx, stamp }) =>
+        {
+            // The receiver's wake_in_flight pin.
+            ns.threads[t].pinned = true;
+            if p.pin_wait
+            {
+                Pc::LEndPin { idx, stamp }
+            }
+            else
+            {
+                Pc::Done
+            }
+        }
+        (Role::Local { .. }, Pc::LEndPin { idx, stamp }) =>
+        {
+            // A Release store after the pin's: modelled as reaching memory at
+            // once, which keeps the two in program order as TSO does.
+            let mut word = ns.load_slot(a, cpu, idx);
+            word.real(|sw| sw.end_pin(stamp));
+            ns.store(a, Store::Slot { cpu, idx, word }, Order::SeqCst);
+            Pc::Done
         }
 
         // The slow call (and the local call's fallback).
@@ -967,7 +1055,7 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
                 else
                 {
                     let t = ns.eps[ep].fifo.remove(0);
-                    ns.claim_thread(t, ep);
+                    ns.claim_thread(t, ep, Claim::Locked);
                     Pc::Unlock { ep }
                 }
             }
@@ -991,16 +1079,7 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
             {
                 let (queue, _, rec) = ns.load_slot(a, k, idx).record();
                 let named = usize::from(queue) == ep + 1;
-                if named && rec.in_transit() && p.transit_wait
-                {
-                    Pc::SWaitUnlock {
-                        k,
-                        idx,
-                        stamp: rec.stamp,
-                        queued,
-                    }
-                }
-                else if named && rec.is_live()
+                if named && (rec.is_live() || (rec.untaken_transit() && p.take_transit))
                 {
                     Pc::SClaim {
                         k,
@@ -1023,7 +1102,7 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
             {
                 let (_, receiver, rec) = ns.load_slot(a, k, idx).record();
                 let rec = ParkRecord { stamp, ..rec };
-                if ns.claim_slot(p, a, (k, idx), (receiver, rec), ep)
+                if ns.claim_slot(p, a, (k, idx), (receiver, rec), ep, Claim::Locked)
                 {
                     if queued
                     {
@@ -1061,43 +1140,6 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
                     }
                 }
             }
-            Pc::SWaitUnlock {
-                k,
-                idx,
-                stamp,
-                queued,
-            } =>
-            {
-                if queued
-                {
-                    ns.eps[ep].senders.retain(|&x| x != a);
-                    ns.refresh_send_ready(a, ep);
-                }
-                if p.unlock_before_wait
-                {
-                    ns.eps[ep].lock = None;
-                }
-                Pc::SWait { k, idx, stamp }
-            }
-            Pc::SWait { k, idx, stamp } =>
-            {
-                if ns.holds_lock(a)
-                {
-                    ns.fail("a wait on a transit with an endpoint lock held");
-                }
-                if ns.slots[k][idx].stamp == stamp
-                {
-                    return None;
-                }
-                if ns.holds_lock(a)
-                {
-                    Pc::SCheck
-                }
-                else
-                {
-                    Pc::SLock
-                }
-            }
             Pc::Unlock { ep: e } =>
             {
                 ns.eps[e].lock = None;
@@ -1117,17 +1159,20 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
             | Pc::PSlowLock
             | Pc::PSlow
             | Pc::LClaim { .. }
+            | Pc::LPin { .. }
+            | Pc::LEndPin { .. }
             | Pc::SQueued
             | Pc::VLock
             | Pc::VCheck
             | Pc::VClaim { .. }
-            | Pc::VWait { .. }
             | Pc::DLock
             | Pc::DPop
             | Pc::DHint { .. }
             | Pc::DSlot { .. }
             | Pc::DClaim { .. }
-            | Pc::DWait { .. }
+            | Pc::DUnlock
+            | Pc::DWHint { .. }
+            | Pc::DWSlot { .. }
             | Pc::DFree
             | Pc::Done => unreachable!("{pc:?} is not a call's"),
         },
@@ -1145,17 +1190,49 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
         }
         (Role::Remove { t }, Pc::VCheck) =>
         {
-            let ep = ns.threads[t].ep;
-            match ns.threads[t].loc
+            // RecvQueue::remove: the queue, else the slot the TCB names.
+            let th = ns.threads[t];
+            let ep = th.ep;
+            if th.loc == Loc::Fifo
             {
-                Loc::Fifo =>
+                ns.eps[ep].fifo.retain(|&x| x != t);
+                ns.claim_thread(t, ep, Claim::Remover);
+                Pc::Unlock { ep }
+            }
+            else
+            {
+                let held = th
+                    .last
+                    .map(|(c, idx, stamp)| (c, idx, stamp, ns.load_slot(a, c, idx).stamp));
+                match held
                 {
-                    ns.eps[ep].fifo.retain(|&x| x != t);
-                    ns.claim_thread(t, ep);
-                    Pc::Unlock { ep }
+                    Some((_, _, stamp, now))
+                        if now == stamp | super::PARK_PINNING && p.pin_wait =>
+                    {
+                        // A lock-free claimant is pinning it: two stores away.
+                        return None;
+                    }
+                    Some((c, idx, stamp, now))
+                        if now == stamp
+                            || (now == stamp | super::PARK_TRANSIT && p.take_transit) =>
+                    {
+                        Pc::VClaim {
+                            cpu: c,
+                            idx,
+                            stamp: now,
+                        }
+                    }
+                    _ =>
+                    {
+                        // The removal lost: the claimant owns the episode, and
+                        // the dealloc's gate waits on the pin it set.
+                        if th.loc == Loc::Claimed && !th.pinned
+                        {
+                            ns.fail("a removal that lost before the claimant pinned the receiver");
+                        }
+                        Pc::Unlock { ep }
+                    }
                 }
-                Loc::Slot { cpu: c, idx, stamp } => Pc::VClaim { cpu: c, idx, stamp },
-                Loc::Running | Loc::Claimed => Pc::Unlock { ep },
             }
         }
         (Role::Remove { t }, Pc::VClaim { cpu: c, idx, stamp }) =>
@@ -1163,44 +1240,13 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
             let ep = ns.threads[t].ep;
             let (_, receiver, rec) = ns.load_slot(a, c, idx).record();
             let seen = ParkRecord { stamp, ..rec };
-            if ns.claim_slot(p, a, (c, idx), (receiver, seen), ep)
+            if ns.claim_slot(p, a, (c, idx), (receiver, seen), ep, Claim::Remover)
             {
                 Pc::Unlock { ep }
             }
-            else if ns.slots[c][idx].stamp == stamp | super::PARK_TRANSIT && p.transit_wait
-            {
-                if p.unlock_before_wait
-                {
-                    ns.eps[ep].lock = None;
-                }
-                Pc::VWait {
-                    cpu: c,
-                    idx,
-                    stamp: stamp | super::PARK_TRANSIT,
-                }
-            }
             else
             {
                 Pc::VCheck
-            }
-        }
-        (Role::Remove { .. }, Pc::VWait { cpu: c, idx, stamp }) =>
-        {
-            if ns.holds_lock(a)
-            {
-                ns.fail("a wait on a transit with an endpoint lock held");
-            }
-            if ns.slots[c][idx].stamp == stamp
-            {
-                return None;
-            }
-            if ns.holds_lock(a)
-            {
-                Pc::VCheck
-            }
-            else
-            {
-                Pc::VLock
             }
         }
 
@@ -1226,7 +1272,7 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
         {
             for t in core::mem::take(&mut ns.eps[ep].fifo)
             {
-                ns.claim_thread(t, ep);
+                ns.claim_thread(t, ep, Claim::Locked);
             }
             for sender in core::mem::take(&mut ns.eps[ep].senders)
             {
@@ -1239,7 +1285,7 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
         {
             if k == CPUS
             {
-                Pc::DFree
+                Pc::DUnlock
             }
             else
             {
@@ -1253,19 +1299,7 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
         {
             let (queue, _, rec) = ns.load_slot(a, k, idx).record();
             let named = usize::from(queue) == ep + 1;
-            if named && rec.in_transit() && p.transit_wait
-            {
-                if p.unlock_before_wait
-                {
-                    ns.eps[ep].lock = None;
-                }
-                Pc::DWait {
-                    k,
-                    idx,
-                    stamp: rec.stamp,
-                }
-            }
-            else if named && rec.is_live()
+            if named && (rec.is_live() || (rec.untaken_transit() && p.take_transit))
             {
                 Pc::DClaim {
                     k,
@@ -1282,7 +1316,7 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
         {
             let (_, receiver, rec) = ns.load_slot(a, k, idx).record();
             let seen = ParkRecord { stamp, ..rec };
-            if ns.claim_slot(p, a, (k, idx), (receiver, seen), ep)
+            if ns.claim_slot(p, a, (k, idx), (receiver, seen), ep, Claim::Locked)
             {
                 Pc::DHint { k: k + 1 }
             }
@@ -1291,29 +1325,48 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
                 Pc::DSlot { k, idx }
             }
         }
-        (Role::Drain { .. }, Pc::DWait { k, idx, stamp }) =>
+        (Role::Drain { ep, .. }, Pc::DUnlock) =>
+        {
+            ns.eps[ep].lock = None;
+            ns.eps[ep].drained = true;
+            if p.drain_waits_transits
+            {
+                Pc::DWHint { k: 0 }
+            }
+            else
+            {
+                Pc::DFree
+            }
+        }
+        (Role::Drain { ep, .. }, Pc::DWHint { k }) =>
+        {
+            if k == CPUS
+            {
+                Pc::DFree
+            }
+            else
+            {
+                Pc::DWSlot {
+                    k,
+                    idx: ns.load_hint(a, ep, k),
+                }
+            }
+        }
+        (Role::Drain { ep, .. }, Pc::DWSlot { k, idx }) =>
         {
             if ns.holds_lock(a)
             {
                 ns.fail("a wait on a transit with an endpoint lock held");
             }
-            if ns.slots[k][idx].stamp == stamp
+            let (queue, _, rec) = ns.load_slot(a, k, idx).record();
+            if usize::from(queue) == ep + 1 && rec.in_transit()
             {
                 return None;
             }
-            if ns.holds_lock(a)
-            {
-                Pc::DPop
-            }
-            else
-            {
-                Pc::DLock
-            }
+            Pc::DWHint { k: k + 1 }
         }
         (Role::Drain { ep, dealloc }, Pc::DFree) =>
         {
-            ns.eps[ep].lock = None;
-            ns.eps[ep].drained = true;
             if dealloc == Free::Dealloc
             {
                 ns.eps[ep].freed = true;
@@ -1329,10 +1382,6 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
         (role, pc) => unreachable!("{pc:?} is not a {role:?}'s"),
     };
     ns.agents[a].pc = next;
-    if matches!(next, Pc::SWait { .. } | Pc::VWait { .. } | Pc::DWait { .. }) && ns.holds_lock(a)
-    {
-        ns.fail("a wait on a transit with an endpoint lock held");
-    }
     if next == Pc::Done
         && let Some(c) = ag.cpu
     {
@@ -1365,9 +1414,8 @@ fn final_check(s: &State) -> Option<&'static str>
     if s.agents.iter().any(|ag| {
         matches!(
             ag.pc,
-            Pc::SWait { .. }
-                | Pc::VWait { .. }
-                | Pc::DWait { .. }
+            Pc::VCheck
+                | Pc::DWSlot { .. }
                 | Pc::SLock
                 | Pc::VLock
                 | Pc::DLock
@@ -1577,11 +1625,27 @@ fn eviction_against(other: Role) -> State
     .parked(1, 0, 1)
 }
 
+/// 7b: the eviction of 7, against two calls on E1 from CPUs 1 and 2.
+fn eviction_against_two_calls() -> State
+{
+    State::new(
+        &[(0, E1), (1, E2), (2, E0)],
+        &[
+            (Role::Park { t: 2, ep: E0 }, C0, Start::Now),
+            (Role::Slow { ep: E1 }, C1, Start::Now),
+            (Role::Slow { ep: E1 }, C2, Start::Now),
+        ],
+    )
+    .parked(0, 0, 0)
+    .parked(1, 0, 1)
+}
+
 /// 10: a chain of evictions across three CPUs and endpoints. CPU 0, full
 /// with X (E1) and Y (E3), evicts X to park on E0; CPU 1, full with W (E2)
 /// and Z (E3), evicts W to park on E1; a slow call on E2 from CPU 2 meets W
 /// in transit while CPU 1 waits for E2's lock, and one on E1 from no CPU of
-/// these meets X while CPU 0 waits for E1's.
+/// these meets X while CPU 0 waits for E1's: each takes the record under its
+/// lock, and no path waits on a transit holding one.
 fn eviction_chain() -> State
 {
     State::new(
@@ -1700,13 +1764,42 @@ fn an_eviction_against_a_slow_call_loses_no_receiver()
 {
     holds(Protocol::KERNEL, eviction_against(Role::Slow { ep: E1 }));
     let p = Protocol {
-        transit_wait: false,
+        take_transit: false,
         ..Protocol::KERNEL
     };
     breaks(
         p,
         eviction_against(Role::Slow { ep: E1 }),
         "an evicted receiver linked past a queued sender",
+    );
+}
+
+#[test]
+fn an_eviction_links_no_receiver_a_lock_holder_took()
+{
+    let p = Protocol {
+        skip_taken: false,
+        ..Protocol::KERNEL
+    };
+    breaks(
+        p,
+        eviction_against(Role::Slow { ep: E1 }),
+        "a claimed receiver linked to the queue",
+    );
+}
+
+#[test]
+fn a_linked_receiver_is_not_taken_from_its_slot_as_well()
+{
+    holds(Protocol::KERNEL, eviction_against_two_calls());
+    let p = Protocol {
+        mark_linked: false,
+        ..Protocol::KERNEL
+    };
+    breaks(
+        p,
+        eviction_against_two_calls(),
+        "a claim of a slot no parked thread holds",
     );
 }
 
@@ -1721,7 +1814,7 @@ fn an_eviction_against_the_drain_leaves_no_receiver()
         }),
     );
     let p = Protocol {
-        transit_wait: false,
+        take_transit: false,
         ..Protocol::KERNEL
     };
     breaks(
@@ -1745,7 +1838,7 @@ fn an_eviction_against_the_dealloc_touches_no_freed_endpoint()
         }),
     );
     let p = Protocol {
-        transit_wait: false,
+        drain_waits_transits: false,
         ..Protocol::KERNEL
     };
     breaks(
@@ -1768,14 +1861,19 @@ fn an_eviction_against_a_remover_claims_the_episode_once()
 fn an_eviction_chain_across_three_cpus_does_not_deadlock()
 {
     holds(Protocol::KERNEL, eviction_chain());
+}
+
+#[test]
+fn a_removal_that_loses_to_a_local_claim_sees_its_pin()
+{
     let p = Protocol {
-        unlock_before_wait: false,
+        pin_wait: false,
         ..Protocol::KERNEL
     };
     breaks(
         p,
-        eviction_chain(),
-        "a wait on a transit with an endpoint lock held",
+        local_against_remover(),
+        "a removal that lost before the claimant pinned the receiver",
     );
 }
 

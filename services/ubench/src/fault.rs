@@ -241,6 +241,7 @@ pub fn fill(counters: &Counters, cpus: u32) -> Outcome
 fn fill_by_fault(counters: &Counters, cpus: u32, pattern: Pattern) -> Outcome
 {
     let pages = pattern.pages();
+    prime(pattern.region_pages()).map_err(|e| format!("path=fault pages={pages}: {e}"))?;
     let region = register_demand_paged(pattern.region_pages())
         .map_err(|e| format!("path=fault pages={pages}: register the demand region: {e}"))?;
     let base = region.va_start();
@@ -286,6 +287,32 @@ fn fill_by_fault(counters: &Counters, cpus: u32, pattern: Pattern) -> Outcome
         idle_halts,
     )?;
     released
+}
+
+/// Bring the free pool to the frame state every fault row starts from, the
+/// same whatever the rows before it backed: back `pages` pages of a fresh
+/// demand region, a store into each, and release them, outside any timed
+/// window. A row that then draws at most `pages` pages draws frames memmgr
+/// has just freed, whose lines its zero finds in the cache; a row drawing past
+/// them zeroes frames the cache no longer holds, at two to four times the
+/// cycles (ubench's README, § Fault rows).
+fn prime(pages: u64) -> Outcome
+{
+    let region =
+        register_demand_paged(pages).map_err(|e| format!("prime {pages} pages: register: {e}"))?;
+    let base = region.va_start();
+    for page in 0..pages
+    {
+        let va = base.wrapping_add(page.wrapping_mul(PAGE_SIZE));
+        // SAFETY: `va` starts a page of a read-write demand region this
+        // process registered, which holds no Rust object; the store's fault
+        // is backed by the pager.
+        unsafe { core::ptr::write_volatile(va as *mut u64, 1) };
+    }
+    // SAFETY: no reference into the region outlives the stores above, and the
+    // IPC buffer lies outside it.
+    unsafe { unregister_demand_paged(region) }
+        .map_err(|e| format!("prime {pages} pages: unregister: {e}"))
 }
 
 /// The pages charged to this process's budget node (`QUERY_MEMORY_USAGE`
@@ -523,6 +550,8 @@ pub fn scaling(cpus: u32) -> Outcome
             );
             continue;
         }
+        prime(u64::from(threads).saturating_mul(Pattern::Chunk.region_pages()))
+            .map_err(|e| format!("threads={threads}: {e}"))?;
         let (mut samples, idle_halts) = run_workers(threads, "ubench-fault", fault_worker)
             .map_err(|e| format!("threads={threads}: {e}"))?;
         report(

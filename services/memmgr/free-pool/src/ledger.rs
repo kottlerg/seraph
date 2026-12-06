@@ -10558,7 +10558,14 @@ mod tests
     /// exclusive sections find every page in one account, every record's
     /// charge within the max it set, and the free pages outside `promised` at
     /// the floor or above, and lower and lift the maxes and drain the caches.
-    /// The pool holds fewer pages than the faults ask for, so the floor
+    ///
+    /// The test builds the interleaving its shared path depends on rather than
+    /// leave it to the schedule: every cache starts with two runs, each
+    /// thread's first fault is served shared with no checker section before
+    /// it, and the checker's first section runs with every thread's first
+    /// chunk charged and pinned, drains the runs left on the caches, and only
+    /// then lets the threads unpin and fault on in whatever order the schedule
+    /// gives. The pool holds fewer pages than the faults ask for, so the floor
     /// refuses some. At the end every chunk is unpinned, the charges are the
     /// backed chunks', and every resident count matches its chunks.
     #[test]
@@ -10568,6 +10575,8 @@ mod tests
     )]
     fn shared_faults_beside_exclusive_sections_keep_every_bound_and_account()
     {
+        use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+        use std::sync::Barrier;
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
         use crate::FreeRun;
@@ -10578,6 +10587,9 @@ mod tests
         const BOUND: u32 = 4;
         const FLOOR: u64 = 256;
         const PAGES: u64 = DEMAND_CHUNK_PAGES as u64;
+        /// Runs on each cache before the threads start: one for the first
+        /// fault, and one the checker's first section drains.
+        const CACHED: u64 = 2;
         let mut l = ledger();
         for _ in 0..64
         {
@@ -10590,12 +10602,13 @@ mod tests
                 &mut l.arena,
                 FreeRun {
                     cap_slot: 1,
-                    page_count: total,
+                    page_count: total - THREADS * CACHED * PAGES,
                     phys_base: 0,
                 },
             )
             .unwrap();
         let mut setup = Vec::new();
+        let mut first_slots = Vec::new();
         for t in 0..THREADS
         {
             let rec = l.insert_process(10 + t, NodeSpec::TOP).unwrap();
@@ -10604,16 +10617,38 @@ mod tests
                 .unwrap();
             let reg = l.region_exact(rec, base, FAULTS * CHUNK).unwrap();
             let cache = l.pool.add_cache(&mut l.arena).unwrap();
+            for i in 0..CACHED
+            {
+                let k = t * CACHED + i;
+                l.pool
+                    .cache_push(
+                        &mut l.arena,
+                        cache,
+                        FreeRun {
+                            cap_slot: 50 + k,
+                            page_count: PAGES,
+                            phys_base: total * PAGE_SIZE + k * CHUNK,
+                        },
+                    )
+                    .unwrap();
+            }
+            let mut slots = SlotCache::EMPTY;
+            l.arena.fill_cache(&mut slots);
             setup.push((rec, reg, base, cache));
+            first_slots.push(slots);
         }
+        assert_eq!(l.pool.free_pages(), total);
         let readers: &'static [ReaderSlot] =
             Box::leak((0..THREADS).map(|_| ReaderSlot::new()).collect());
         let g = SpinRwLock::new(l);
         assert!(g.install_readers(readers).is_ok());
         let caps = AtomicU64::new(100);
         let split = |_: u64, _: u64| Some(caps.fetch_add(1, Ordering::Relaxed));
-        let (shared, refused) = (AtomicU64::new(0), AtomicU64::new(0));
+        let refused = AtomicU64::new(0);
         let done = AtomicBool::new(false);
+        // Every faulting thread and the checker: once after the first faults,
+        // and once after the checker's first section.
+        let (faulted, checked) = (Barrier::new(setup.len() + 1), Barrier::new(setup.len() + 1));
         let audit = |l: &Ledger<VecStore, VecWords>| {
             // Each node is charged its runs and its region's metadata page.
             let charged: u64 = setup
@@ -10633,25 +10668,50 @@ mod tests
         std::thread::scope(|s| {
             let faulting: Vec<_> = setup
                 .iter()
+                .zip(first_slots)
                 .enumerate()
-                .map(|(t, &(rec, reg, base, cache))| {
-                    let (g, split, shared, refused) = (&g, &split, &shared, &refused);
+                .map(|(t, (&(rec, reg, base, cache), mut slots))| {
+                    let (g, split, refused) = (&g, &split, &refused);
+                    let (faulted, checked) = (&faulted, &checked);
                     s.spawn(move || {
                         let mut x = 0x9E37_79B9_7F4A_7C15 ^ (t as u64 + 1);
-                        let mut slots = SlotCache::EMPTY;
+                        // The first fault: the thread's cache holds runs, no
+                        // max is set, the pool is far above the floor, and no
+                        // exclusive section runs before the checker's, so a
+                        // fault the shared path declines is a defect.
+                        // A panic here is caught until both barriers are
+                        // passed, so it fails the test rather than leave the
+                        // other threads waiting.
+                        let first = catch_unwind(AssertUnwindSafe(|| {
+                            let l = g.read(t);
+                            // SAFETY: the thread holds G shared and acts for
+                            // its own process alone, as its stripe makes it;
+                            // `cache` and `slots` are its own.
+                            unsafe { l.fault_shared(rec, reg, base, cache, &mut slots, FLOOR) }
+                        }));
+                        faulted.wait();
+                        checked.wait();
+                        let first = match first
+                        {
+                            Ok(got) => got.unwrap(),
+                            Err(panic) => resume_unwind(panic),
+                        };
+                        let mut first = Some(first);
                         for i in 0..FAULTS
                         {
                             let va = base + i * CHUNK;
-                            let got = {
+                            let got = if let Some(f) = first.take()
+                            {
+                                Ok(f)
+                            }
+                            else
+                            {
                                 let l = g.read(t);
-                                // SAFETY: the thread holds G shared and acts
-                                // for its own process alone, as its stripe
-                                // makes it; `cache` and `slots` are its own.
+                                // SAFETY: as for the first fault.
                                 unsafe { l.fault_shared(rec, reg, va, cache, &mut slots, FLOOR) }
                             };
                             let f = if let Ok(f) = got
                             {
-                                shared.fetch_add(1, Ordering::Relaxed);
                                 f
                             }
                             else
@@ -10702,7 +10762,7 @@ mod tests
                             else
                             {
                                 let l = g.read(t);
-                                // SAFETY: as for the record above.
+                                // SAFETY: as for the first fault.
                                 unsafe { l.unpin_shared(rec, reg, va) };
                             }
                         }
@@ -10712,15 +10772,12 @@ mod tests
             s.spawn(|| {
                 let mut x = 0x2545_F491_4F6C_DD1D;
                 let mut limits = vec![NO_MAX; setup.len()];
-                while !done.load(Ordering::Relaxed)
-                {
-                    let mut l = g.write();
-                    audit(&l);
+                let mut pass = |l: &mut Ledger<VecStore, VecWords>, drain: bool| {
+                    audit(l);
                     for (s, &limit) in setup.iter().zip(&limits)
                     {
                         assert!(l.counts(s.0).unwrap().own <= limit);
                     }
-                    let l = &mut *l;
                     let pick = xorshift(&mut x);
                     let t = (pick % THREADS) as usize;
                     limits[t] = if limits[t] == NO_MAX
@@ -10732,21 +10789,68 @@ mod tests
                         NO_MAX
                     };
                     l.set_max(setup[t].0, limits[t]);
-                    if pick % 8 == 0
+                    if drain || pick % 8 == 0
                     {
-                        l.pool.drain_caches(&mut l.arena);
+                        l.pool.drain_caches(&mut l.arena)
                     }
+                    else
+                    {
+                        0
+                    }
+                };
+                faulted.wait();
+                // Caught until the faulting threads are let go, as theirs are.
+                let first = catch_unwind(AssertUnwindSafe(|| {
+                    // Every first fault is recorded and its run not yet
+                    // mapped: each thread's chunk is charged and pinned, and
+                    // the other run of its cache is still there to drain.
+                    let mut l = g.write();
+                    assert!(setup.iter().all(|&(rec, reg, base, _)| {
+                        let c = l.counts(rec).unwrap();
+                        c.own - budget::meta_pages(c.meta) == PAGES
+                            && l.chunk_at(reg, base).pinned()
+                    }));
+                    assert_eq!(pass(&mut l, true), THREADS * (CACHED - 1) * PAGES);
+                }));
+                checked.wait();
+                if let Err(panic) = first
+                {
+                    resume_unwind(panic);
+                }
+                // Whatever the schedule, at least one more section, which the
+                // faulting threads' sections may run before or between.
+                loop
+                {
+                    let finished = done.load(Ordering::Relaxed);
+                    pass(&mut g.write(), false);
+                    if finished
+                    {
+                        break;
+                    }
+                    std::thread::yield_now();
                 }
             });
-            for t in faulting
-            {
-                t.join().unwrap();
-            }
+            // Every thread is joined before the checker is stopped, so a
+            // faulting thread's panic fails the test rather than leave the
+            // checker running.
+            let joined: Vec<_> = faulting
+                .into_iter()
+                .map(std::thread::ScopedJoinHandle::join)
+                .collect();
             done.store(true, Ordering::Relaxed);
+            for j in joined
+            {
+                if let Err(panic) = j
+                {
+                    resume_unwind(panic);
+                }
+            }
         });
         let l = g.write();
         audit(&l);
-        assert!(shared.load(Ordering::Relaxed) > 0);
+        // Forced by the pool's size, not by the schedule: with no refusal
+        // every thread would draw its fixed sequence and keep 284 of its 384
+        // chunks, and the pool holds 192 above the floor.
         assert!(refused.load(Ordering::Relaxed) > 0);
         let backed: u64 = setup
             .iter()
@@ -10766,6 +10870,119 @@ mod tests
             (0..FAULTS).all(|i| !l.chunk_at(reg, base + i * CHUNK).pinned())
         }));
         assert_eq!(pool_pages(&l), total);
+    }
+
+    /// Shared faults of eight processes whose shared holds of G all overlap
+    /// (`services/memmgr/docs/memory-pool.md` § Concurrency): each thread takes
+    /// G shared and waits until every other holds it too before it faults, so
+    /// every admission races every other. The pool leaves three chunks above
+    /// the floor, so exactly three are admitted and the other five escalate
+    /// for the floor, whatever order their compare-and-swaps run in, and
+    /// those five change nothing: the floor holds, every page is in one
+    /// account, and each refused thread's run is still on its cache.
+    #[test]
+    fn overlapping_shared_faults_admit_only_the_chunks_the_floor_leaves()
+    {
+        use std::sync::Barrier;
+
+        use crate::FreeRun;
+        use crate::lock::{ReaderSlot, SpinRwLock};
+
+        const THREADS: u64 = 8;
+        const ROOM: u64 = 3;
+        const FLOOR: u64 = 256;
+        const PAGES: u64 = DEMAND_CHUNK_PAGES as u64;
+        let mut l = ledger_with_arena_pages(16);
+        let total = FLOOR + ROOM * PAGES;
+        l.pool
+            .push(
+                &mut l.arena,
+                FreeRun {
+                    cap_slot: 1,
+                    page_count: total - THREADS * PAGES,
+                    phys_base: 0,
+                },
+            )
+            .unwrap();
+        let mut setup = Vec::new();
+        for t in 0..THREADS
+        {
+            let rec = l.insert_process(10 + t, NodeSpec::TOP).unwrap();
+            let base = BASE + t * CHUNK;
+            l.add_region(rec, region(base, CHUNK), Commit::Uncommitted)
+                .unwrap();
+            let reg = l.region_exact(rec, base, CHUNK).unwrap();
+            let cache = l.pool.add_cache(&mut l.arena).unwrap();
+            l.pool
+                .cache_push(
+                    &mut l.arena,
+                    cache,
+                    FreeRun {
+                        cap_slot: 50 + t,
+                        page_count: PAGES,
+                        phys_base: total * PAGE_SIZE + t * CHUNK,
+                    },
+                )
+                .unwrap();
+            let mut slots = SlotCache::EMPTY;
+            l.arena.fill_cache(&mut slots);
+            setup.push((rec, reg, base, cache, slots));
+        }
+        assert_eq!(l.uncommitted_free(), total);
+        let readers: &'static [ReaderSlot] =
+            Box::leak((0..THREADS).map(|_| ReaderSlot::new()).collect());
+        let g = SpinRwLock::new(l);
+        assert!(g.install_readers(readers).is_ok());
+        let held = Barrier::new(setup.len());
+        let got: Vec<_> = std::thread::scope(|s| {
+            let faulting: Vec<_> = setup
+                .iter_mut()
+                .enumerate()
+                .map(|(t, (rec, reg, base, cache, slots))| {
+                    let (g, held) = (&g, &held);
+                    s.spawn(move || {
+                        let l = g.read(t);
+                        // No exclusive taker runs here, so every thread
+                        // passes with G held shared.
+                        held.wait();
+                        // SAFETY: the thread holds G shared and acts for its
+                        // own process alone, as its stripe makes it; `cache`
+                        // and `slots` are its own.
+                        unsafe { l.fault_shared(*rec, *reg, *base, *cache, slots, FLOOR) }
+                    })
+                })
+                .collect();
+            faulting.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert_eq!(got.iter().filter(|r| r.is_ok()).count() as u64, ROOM);
+        assert!(
+            got.iter()
+                .all(|r| r.is_ok() || *r == Err(Escalate::Reserve))
+        );
+        let l = g.write();
+        assert_eq!(l.uncommitted_free(), FLOOR);
+        let mut charged = 0;
+        for ((rec, reg, base, cache, _), r) in setup.iter().zip(&got)
+        {
+            let c = l.counts(*rec).unwrap();
+            let own = c.own - budget::meta_pages(c.meta);
+            let entry = l.chunk_at(*reg, *base);
+            if r.is_ok()
+            {
+                assert_eq!(own, PAGES);
+                assert!(entry.pinned() && entry.backed() == 0xFFFF);
+                assert_eq!(l.pool.cache_len(&l.arena, *cache), 0);
+            }
+            else
+            {
+                assert_eq!(own, 0);
+                assert_eq!(entry.state(), ChunkState::Unbacked);
+                assert_eq!(l.pool.cache_len(&l.arena, *cache), 1);
+            }
+            charged += own;
+        }
+        assert_eq!(l.pool.free_pages() + charged, total);
+        assert_eq!(l.pool.listed_pages(), (THREADS - ROOM) * PAGES);
     }
 
     #[test]

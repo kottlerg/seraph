@@ -1812,6 +1812,10 @@ unsafe fn kernel_entry_post_rebase(
                             sched::thread::NO_IDLE_HALTS_MARK,
                         ),
                         idle_halts_mark: core::sync::atomic::AtomicU64::new(0),
+                        fair_ticks_mark_cpu: core::sync::atomic::AtomicU32::new(
+                            sched::thread::NO_FAIR_TICKS_MARK,
+                        ),
+                        fair_ticks_mark: core::sync::atomic::AtomicU64::new(0),
                         magic: sched::thread::TCB_MAGIC,
                     },
                 );

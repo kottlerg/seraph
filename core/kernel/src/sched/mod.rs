@@ -997,29 +997,80 @@ fn note_idle_halt()
 /// so a thread learns only the halts between two of its own calls on one
 /// CPU, never a count from boot.
 ///
-/// The CPU is the one the caller's syscall entered on: syscall context is not
-/// preemptible and runs with interrupts masked here
-/// (core/kernel/docs/scheduler.md § Kernel-Mode Preemption Points), so the
-/// record chosen, the count loaded and the mark written are of one CPU, whose
-/// idle thread is not running while the caller is. The mark is the calling
-/// thread's own, which no other CPU reads or writes.
+/// The record read is this CPU's ([`count_since_mark`]), whose idle thread
+/// is not running while the caller is.
 #[cfg(not(test))]
 pub fn idle_halts_since_mark() -> Option<u64>
+{
+    let now = this_cpu_diag()
+        .idle_halts
+        .load(core::sync::atomic::Ordering::Relaxed);
+    count_since_mark(now, |caller| {
+        (&caller.idle_halts_mark_cpu, &caller.idle_halts_mark)
+    })
+}
+
+/// `SYS_SYSTEM_INFO`'s `FairTicks`: the ticks of this CPU's timer that found
+/// a fair thread running here (its fair clock,
+/// [`PerCpuScheduler::fair_clock`])
+/// since the calling thread's previous call, when that call ran on this CPU,
+/// or `None` when the thread has made none or made it on another CPU. The
+/// mark ([`ThreadControlBlock::fair_ticks_mark_cpu`]) moves as
+/// [`idle_halts_since_mark`]'s does, so a thread learns only the ticks
+/// between two of its own calls on one CPU, never a count from boot.
+///
+/// The clock's one writer is this CPU's tick, which cannot run while the
+/// syscall does: syscall context is not preemptible and runs with interrupts
+/// masked here (core/kernel/docs/scheduler.md § Kernel-Mode Preemption
+/// Points), so the clock read and the mark written are of one CPU at one
+/// count.
+#[cfg(not(test))]
+pub fn fair_ticks_since_mark() -> Option<u64>
+{
+    // SAFETY: the per-CPU pointer is installed on every CPU that takes a
+    // syscall.
+    let now = unsafe { crate::percpu::current_scheduler() }.fair_clock();
+    count_since_mark(now, |caller| {
+        (&caller.fair_ticks_mark_cpu, &caller.fair_ticks_mark)
+    })
+}
+
+/// The answer of a per-thread, per-CPU count query (`IdleHalts`,
+/// `FairTicks`): `now`, this CPU's count, less the count at the calling
+/// thread's mark when the mark names this CPU, else `None`; either way the
+/// mark, the pair of fields `mark` selects from the caller's TCB, moves to
+/// this CPU and `now`. A count wraps rather than saturate, so the difference
+/// stays right.
+///
+/// The CPU is the one the caller's syscall entered on: syscall context is not
+/// preemptible and runs with interrupts masked here
+/// (core/kernel/docs/scheduler.md § Kernel-Mode Preemption Points), so the CPU
+/// read and the mark written are of one CPU. The mark is the calling thread's
+/// own, which no other CPU reads or writes.
+#[cfg(not(test))]
+fn count_since_mark(
+    now: u64,
+    mark: impl FnOnce(
+        &ThreadControlBlock,
+    ) -> (
+        &core::sync::atomic::AtomicU32,
+        &core::sync::atomic::AtomicU64,
+    ),
+) -> Option<u64>
 {
     use core::sync::atomic::Ordering::Relaxed;
 
     let cpu = crate::arch::current::cpu::current_cpu();
-    let now = this_cpu_diag().idle_halts.load(Relaxed);
     // SAFETY: the per-CPU pointer is installed on every CPU that takes a
     // syscall.
     let current = unsafe { crate::percpu::current_thread() };
     // SAFETY: non-null, `current` names the caller's TCB, this CPU's current
     // thread, which lives at least until the call returns.
     let caller = unsafe { current.as_ref() }?;
-    let since = (caller.idle_halts_mark_cpu.load(Relaxed) == cpu)
-        .then(|| now.wrapping_sub(caller.idle_halts_mark.load(Relaxed)));
-    caller.idle_halts_mark_cpu.store(cpu, Relaxed);
-    caller.idle_halts_mark.store(now, Relaxed);
+    let (mark_cpu, mark_count) = mark(caller);
+    let since = (mark_cpu.load(Relaxed) == cpu).then(|| now.wrapping_sub(mark_count.load(Relaxed)));
+    mark_cpu.store(cpu, Relaxed);
+    mark_count.store(now, Relaxed);
     since
 }
 
@@ -3455,6 +3506,8 @@ fn idle_tcb(cpu: usize, stack_top: u64) -> ThreadControlBlock
         registry: crate::sched::registry_list::RegistryLinks::new(),
         idle_halts_mark_cpu: core::sync::atomic::AtomicU32::new(thread::NO_IDLE_HALTS_MARK),
         idle_halts_mark: core::sync::atomic::AtomicU64::new(0),
+        fair_ticks_mark_cpu: core::sync::atomic::AtomicU32::new(thread::NO_FAIR_TICKS_MARK),
+        fair_ticks_mark: core::sync::atomic::AtomicU64::new(0),
         magic: thread::TCB_MAGIC,
     }
 }

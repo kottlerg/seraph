@@ -264,8 +264,10 @@ other without end: a server whose callers call it in a loop is passed again at e
 callers at each call, so the segment can refill before it empties. A thread linked at the tail is
 therefore given a due point, after which the segment no longer goes ahead of it. Each CPU counts a
 fair clock (`fair_clock`): the ticks of its timer that found a fair thread other than its idle
-thread running there (`PerCpuScheduler::fair_tick`). A thread linked at the tail of the fair queue
-(a slice expiry, a yield, a wake that is no pass, a move from another level or another CPU) is due
+thread running there (`PerCpuScheduler::fair_tick`), whose ticks between two of its own calls a
+thread reads for its CPU with `SYS_SYSTEM_INFO(FairTicks)` ([syscalls.md](syscalls.md)). A thread
+linked at the tail of the fair queue (a slice expiry, a yield, a wake that is no pass, a move from
+another level or another CPU) is due
 once the clock has passed its link by one turn of the queue as it stood then: the quanta of every
 thread queued there (`queued_quanta`, each counted at its level's quantum) and that of the fair
 thread running there, when that is another thread, at the level the CPU records for it

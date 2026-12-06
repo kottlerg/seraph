@@ -1317,7 +1317,9 @@ pub struct PerCpuScheduler
     /// The fair clock: the ticks of this CPU's timer that found a fair thread
     /// running here, by which the due points of its tail threads are counted
     /// (core/kernel/docs/scheduler.md § Run Queue Structure). Written by this
-    /// CPU's tick under `lock`; read under `lock`.
+    /// CPU's tick under `lock`; read under `lock`, and by this CPU's
+    /// `SYS_SYSTEM_INFO(FairTicks)` ([`fair_clock`](Self::fair_clock)), whose
+    /// syscall masks interrupts, so the tick does not write it meanwhile.
     fair_clock: AtomicU64,
 
     /// The thread the last dispatch on this CPU took from the fair queue's
@@ -1390,6 +1392,17 @@ impl PerCpuScheduler
     /// thread, plus the quantum of the fair thread running here when that is
     /// another thread. One turn of the fair queue as it stands at the link
     /// (core/kernel/docs/scheduler.md § Run Queue Structure).
+    /// This CPU's fair clock (the `fair_clock` field): the ticks of its timer
+    /// that found a fair thread other than its idle thread running here, which
+    /// `SYS_SYSTEM_INFO(FairTicks)` answers differences of
+    /// (`sched::fair_ticks_since_mark`). Called on this CPU with interrupts
+    /// masked, so its one writer, this CPU's tick, does not run meanwhile.
+    #[cfg(not(test))]
+    pub fn fair_clock(&self) -> u64
+    {
+        self.fair_clock.load(Ordering::Relaxed)
+    }
+
     #[expect(
         clippy::inline_always,
         reason = "part of `link_tail`, inlined there for the same reason"

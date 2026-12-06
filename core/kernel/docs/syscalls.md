@@ -341,7 +341,8 @@ pub enum SyscallError
     // -14 retired (`DmaUnsafe`, removed with `SYS_DMA_GRANT`); never reuse.
     /// The target object is not in the required state for this operation
     /// (e.g. thread not `Stopped` for `read_regs`/`write_regs`), or the
-    /// calling thread has no `IdleHalts` mark on its CPU.
+    /// calling thread has no `IdleHalts` or `FairTicks` mark on its CPU, the
+    /// one the call queries.
     InvalidState = -15,
     /// A blocking operation was cancelled: the thread was stopped or
     /// interrupted by an upcall, the notification, event queue, or wait set it

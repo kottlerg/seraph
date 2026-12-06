@@ -1387,11 +1387,6 @@ impl PerCpuScheduler
         }
     }
 
-    /// The due point of `tcb`, about to be linked at the tail of `queue`, this
-    /// CPU's fair queue: the fair clock, plus the quanta of every queued
-    /// thread, plus the quantum of the fair thread running here when that is
-    /// another thread. One turn of the fair queue as it stands at the link
-    /// (core/kernel/docs/scheduler.md § Run Queue Structure).
     /// This CPU's fair clock (the `fair_clock` field): the ticks of its timer
     /// that found a fair thread other than its idle thread running here, which
     /// `SYS_SYSTEM_INFO(FairTicks)` answers differences of
@@ -1403,6 +1398,11 @@ impl PerCpuScheduler
         self.fair_clock.load(Ordering::Relaxed)
     }
 
+    /// The due point of `tcb`, about to be linked at the tail of `queue`, this
+    /// CPU's fair queue: the fair clock, plus the quanta of every queued
+    /// thread, plus the quantum of the fair thread running here when that is
+    /// another thread. One turn of the fair queue as it stands at the link
+    /// (core/kernel/docs/scheduler.md § Run Queue Structure).
     #[expect(
         clippy::inline_always,
         reason = "part of `link_tail`, inlined there for the same reason"

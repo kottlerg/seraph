@@ -242,7 +242,8 @@ services/svctest/
         │                      #   with every logd call judged against the per-call bound of
         │                      #   § Service Call Latency for the layout (395 ms) over at
         │                      #   least 10 calls, the load run again (5 runs at most) while
-        │                      #   host stalls leave fewer over less than 2 s outside them,
+        │                      #   host stalls leave fewer (a kernel shortfall only when it
+        │                      #   made fewer calls over 2 s outside the stalls),
         │                      #   the median logged, the slow ones a
         │                      #   host stall overlapped left out, which an RT watcher pinned
         │                      #   beside the probe sees (a hold of its CPU, or of CPU 0,

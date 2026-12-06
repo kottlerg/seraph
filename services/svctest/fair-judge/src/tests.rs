@@ -256,6 +256,29 @@ fn runs_short_over_enough_time_outside_stalls_are_the_kernels()
     );
 }
 
+// Review of PR #2100 at 92f70f4db: short stalls that overlap most of the
+// slow calls leave few judged while the time outside them passes 2 s. The
+// probe made its calls, so the shortfall is the host's, and another run of
+// the load is made, not a failure put down to the kernel.
+#[test]
+fn calls_made_but_left_out_by_stalls_are_the_hosts_shortfall()
+{
+    let window = span(ms(0), ms(2400));
+    let mut all = calls(8, ms(0), ms(10), us(500));
+    let slow = calls(22, ms(100), ms(100), ms(5));
+    let stalls: Vec<Span> = slow.iter().map(|c| span(c.at, us(15_909))).collect();
+    all.extend(slow);
+    assert_eq!(
+        judge_one(&all, &stalls, window),
+        CallVerdict::TooFew {
+            judged: 8,
+            ran: ms(2400).saturating_sub(us(15_909).saturating_mul(22)),
+            stalled: us(15_909).saturating_mul(22),
+            cause: Shortfall::HostStalls,
+        }
+    );
+}
+
 #[test]
 fn a_stall_leaves_out_calls_of_its_own_run_only()
 {

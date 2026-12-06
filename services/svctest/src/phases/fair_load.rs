@@ -59,15 +59,17 @@
 //! the kernel delayed it too; one no stall overlaps stays. With fewer than
 //! [`MIN_JUDGED_CALLS`] calls left, the phase runs the mixed load again and
 //! judges the calls of every run together, until that many are left or the
-//! probe has had [`JUDGE_RAN_FOR`] outside the stalls over the runs; a
-//! shortfall past that is the kernel running the probe too little and fails
-//! the phase (`svctest_fair_judge`). The floor is a liveness check of the
+//! probe has had [`JUDGE_RAN_FOR`] outside the stalls over the runs and made
+//! fewer than that many calls, judged or left out: that shortfall is the
+//! kernel running the probe too little and fails the phase
+//! (`svctest_fair_judge`). The floor is a liveness check of the
 //! probe, which a host stall does not fail: a stall takes calls out of the
 //! count, and the next run makes them up.
 //!
 //! At most [`MIXED_RUNS`] runs are made, which bounds the boot's length. A
 //! host that stalls the probe through all of them, so that they leave it less
-//! than [`JUDGE_RAN_FOR`] to run, fails the phase as host stalls, though the
+//! than [`JUDGE_RAN_FOR`] to run or leave out of the judgement calls it made,
+//! fails the phase as host stalls, though the
 //! phase does not control the host: the phase then judged nothing, and a pass
 //! would let the host's scheduling alone pass it. The watcher's attribution
 //! also rests on the kernel waking an RT sleeper on time, so a kernel that
@@ -163,8 +165,9 @@ const MIN_JUDGED_CALLS: usize = 10;
 /// which the probe is to make [`MIN_JUDGED_CALLS`] logd calls: most of one
 /// probe window (`LOAD_FOR` less `SETTLE` and `MARGIN`, 2.4 s), in which
 /// the probe makes about thirty on a riscv64 debug boot at 4 CPUs under TCG.
-/// Fewer calls over this much are the kernel's shortfall; fewer over less
-/// are the host's, which another run makes up.
+/// Fewer calls made, judged or left out, over this much are the kernel's
+/// shortfall; fewer over less, or enough made of which the stalls left out
+/// too many, are the host's, which another run makes up.
 const JUDGE_RAN_FOR: Duration = Duration::from_secs(2);
 
 /// The runs of the mixed load the phase makes at most to leave

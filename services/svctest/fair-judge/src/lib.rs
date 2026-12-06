@@ -20,9 +20,10 @@
 //!
 //! The calls of several runs of one load are judged together, so that a phase
 //! whose run the host stalls can run the load again and judge the calls of
-//! every run: too few calls are a shortfall of the kernel's only once the
-//! probe has had the rules' `ran_for` outside host stalls, summed over the
-//! runs, to make them in.
+//! every run: too few calls are a shortfall of the kernel's only when the
+//! probe made too few, judged or left out, over the rules' `ran_for` outside
+//! host stalls, summed over the runs. Calls it made that the stalls left out
+//! are the host's shortfall, which another run makes up.
 
 use std::time::Duration;
 
@@ -72,9 +73,10 @@ pub struct CallRules
     /// The length past which a call a host stall overlaps is left out.
     pub slow: Duration,
     /// The time outside host stalls in which a probe the kernel runs makes
-    /// `min_calls` with room to spare: fewer calls over at least this much
-    /// are the kernel's shortfall, and fewer over less are the host's, which
-    /// another run of the load can make up.
+    /// `min_calls` with room to spare: fewer calls made, judged or left out,
+    /// over at least this much are the kernel's shortfall; fewer over less,
+    /// or enough made of which the stalls left out too many, are the host's,
+    /// which another run of the load can make up.
     pub ran_for: Duration,
 }
 
@@ -93,11 +95,12 @@ pub struct Run<'a>
 pub enum Shortfall
 {
     /// The stalls left the probe less than the rules' `ran_for` to run, which
-    /// one window of the phase gives with no stall: the host held the CPUs,
-    /// and another run of the load can make up the calls.
+    /// one window of the phase gives with no stall, or left out of the
+    /// judgement calls the probe made: the host held the CPUs, and another run
+    /// of the load can make up the calls.
     HostStalls,
-    /// The probe made too few calls over at least `ran_for` outside the
-    /// stalls: the kernel ran it too little.
+    /// The probe made too few calls, judged or left out, over at least
+    /// `ran_for` outside the stalls: the kernel ran it too little.
     Kernel,
 }
 
@@ -147,8 +150,9 @@ pub fn stalled_within(stalls: &[Span], window: Span) -> Duration
 /// `rules.slow` that a stall of their run overlaps left out.
 ///
 /// With fewer than `rules.min_calls` left, the shortfall is the kernel's when
-/// the runs' windows, less the stalls in them, add up to `rules.ran_for` or
-/// more, and the host's otherwise.
+/// the runs made fewer than that many calls, judged or left out, and their
+/// windows, less the stalls in them, add up to `rules.ran_for` or more; it is
+/// the host's otherwise.
 #[must_use]
 pub fn judge_calls(runs: &[Run<'_>], rules: &CallRules) -> CallVerdict
 {
@@ -174,7 +178,11 @@ pub fn judge_calls(runs: &[Run<'_>], rules: &CallRules) -> CallVerdict
                         stalled.saturating_add(held),
                     )
                 });
-        let cause = if ran >= rules.ran_for
+        let made = runs
+            .iter()
+            .map(|run| run.calls.len())
+            .fold(0, usize::saturating_add);
+        let cause = if made < rules.min_calls && ran >= rules.ran_for
         {
             Shortfall::Kernel
         }

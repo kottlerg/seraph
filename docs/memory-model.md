@@ -188,16 +188,20 @@ from 2 MiB large pages (x86-64) / megapages (RISC-V); the randomized direct-map 
 is 1 GiB-aligned, which preserves the 2 MiB VA≡PA congruence these leaves require and
 reserves the natural granule for a future 1 GiB gigapage direct map (not used today).
 
-Userspace mappings use 4 KiB pages by default. Large page support for userspace is
-a future optimisation. On RISC-V, user mappings, cacheable and MMIO alike, additionally use
-the Svnapot 64 KiB contiguity hint where a mapping produces an eligible aligned,
-physically-contiguous group of 4 KiB leaves — a TLB-reach optimisation that keeps
-4 KiB granularity at the API (see
+Userspace maps memory in 4 KiB pages. Where a 2 MiB-aligned window of a user address space holds 512
+leaves that are one translation of write-back memory, not executable on x86-64, the kernel makes it
+one 2 MiB large leaf (a megapage on RISC-V), and makes it 512 leaves again before any change that
+would make its pages differ, so the API keeps 4 KiB granularity (see
+[memory-internals.md](../core/kernel/docs/memory-internals.md) § Large Leaves). On RISC-V, user
+mappings, cacheable and MMIO alike, additionally use the Svnapot 64 KiB contiguity hint where a
+mapping produces an eligible aligned, physically-contiguous group of 4 KiB leaves — a TLB-reach
+optimisation that keeps 4 KiB granularity at the API (see
 [memory-internals.md](../core/kernel/docs/memory-internals.md) § NAPOT Contiguity (RISC-V)).
 memmgr backs the demand chunks of a 64 KiB-aligned region from 64 KiB-aligned runs where it can,
 which makes them eligible
 ([services/memmgr/docs/memory-pool.md](../services/memmgr/docs/memory-pool.md) § Per-CPU caches).
-`SYS_ASPACE_HARVEST` reports accessed state per group there
+`SYS_ASPACE_HARVEST` reports accessed state per group there, and per 2 MiB window on a large
+leaf unless the caller asks it to split the leaf
 ([syscalls.md](../core/kernel/docs/syscalls.md) § `SYS_ASPACE_HARVEST`).
 
 ### W^X Enforcement
@@ -437,3 +441,4 @@ Retype and pool allocation MUST be handled as fallible at every call site.
 [Platform Requirements](platform-requirements.md), [Threat Model](threat-model.md),
 [Userspace Memory Model](userspace-memory-model.md),
 [services/oomd/README.md](../services/oomd/README.md), [xtask/README.md](../xtask/README.md)
+

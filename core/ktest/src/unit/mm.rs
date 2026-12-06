@@ -1082,14 +1082,15 @@ pub fn aspace_harvest_refusals(ctx: &TestContext) -> TestResult
         return Err("aspace_harvest below USER_VA_FLOOR should fail with InvalidAddress");
     }
     // SAFETY: a null bitmap, which the kernel refuses before it changes a bit.
-    if unsafe { syscall::aspace_harvest_raw(aspace, HARVEST_VA, 1, core::ptr::null_mut()) } != ADDR
+    if unsafe { syscall::aspace_harvest_raw(aspace, HARVEST_VA, 1, core::ptr::null_mut(), 0) }
+        != ADDR
     {
         return Err("aspace_harvest into a null bitmap should fail with InvalidAddress");
     }
     let kernel_bitmap = 0xFFFF_FFFF_8000_0000u64 as *mut u8;
     // SAFETY: a kernel-half bitmap, which the kernel refuses before it changes
     // a bit.
-    if unsafe { syscall::aspace_harvest_raw(aspace, HARVEST_VA, 1, kernel_bitmap) } != ADDR
+    if unsafe { syscall::aspace_harvest_raw(aspace, HARVEST_VA, 1, kernel_bitmap, 0) } != ADDR
     {
         return Err("aspace_harvest into a kernel-half bitmap should fail with InvalidAddress");
     }
@@ -1128,7 +1129,13 @@ pub fn aspace_harvest_bitmap_fault_clears_nothing(ctx: &TestContext) -> TestResu
     // SAFETY: the bitmap names an unmapped scratch page; the copy-out faults
     // and, with no handler bound, the kernel refuses the call.
     let faulted = unsafe {
-        syscall::aspace_harvest_raw(ctx.aspace_cap, HARVEST_VA, HARVEST_PAGES as u64, unmapped)
+        syscall::aspace_harvest_raw(
+            ctx.aspace_cap,
+            HARVEST_VA,
+            HARVEST_PAGES as u64,
+            unmapped,
+            0,
+        )
     };
     if faulted != Err(SyscallError::InvalidAddress as i64)
     {

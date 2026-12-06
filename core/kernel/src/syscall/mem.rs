@@ -235,7 +235,9 @@ pub fn sys_mem_map(tf: UserFrame) -> Result<u64, SyscallError>
 /// declines, page by page (core/kernel/docs/memory-internals.md § NAPOT
 /// Contiguity (RISC-V)). Either way a call leaves what mapping page by page
 /// leaves: the pages before the first that fails stay mapped, and that one
-/// fails with `OutOfMemory`.
+/// fails with `OutOfMemory`. Once every page is mapped, each 2 MiB window the
+/// range meets that is now one translation becomes one large leaf
+/// (core/kernel/docs/memory-internals.md § Large Leaves).
 ///
 /// # Safety
 /// `aso` is a live `AddressSpaceObject` and `aspace` its `AddressSpace`, both
@@ -288,6 +290,14 @@ unsafe fn map_range(
         // Both stay at most their range's end, which does not wrap.
         virt = virt.wrapping_add(step);
         frame = frame.wrapping_add(step);
+    }
+    // A call's pages and frames share one offset, so a window it completed
+    // can be one translation only when that offset is a multiple of 2 MiB:
+    // one compare spares every other map the walk.
+    if (virts.start ^ phys.start) & (crate::mm::address_space::LARGE_WINDOW_BYTES - 1) == 0
+    {
+        // SAFETY: the caller's contract; no pt_lock is held.
+        unsafe { aspace.promote_windows(virts.start, virt, aso) };
     }
     Ok(())
 }
@@ -556,8 +566,12 @@ pub fn sys_mem_unmap(tf: UserFrame) -> Result<u64, SyscallError>
             // SAFETY: as_ptr is the AddressSpace of the AddressSpaceObject
             // `aspace_slot` pins for the call.
             let aspace = unsafe { &*as_ptr };
-            // SAFETY: virt is in user range (validated above).
-            unsafe { aspace.unmap_page(virt) };
+            // SAFETY: aso_raw is the AddressSpaceObject `aspace_slot` pins for
+            // the call.
+            let aso = unsafe { &*aso_raw };
+            // SAFETY: virt is in user range (validated above); aso wraps
+            // aspace, both resolved from the same capability.
+            unsafe { aspace.unmap_page(virt, aso) };
         }
     }
 
@@ -659,14 +673,14 @@ pub fn sys_mem_protect(tf: UserFrame) -> Result<u64, SyscallError>
 
     // SAFETY: caller_cspace validated; lookup_cap checks tag and rights.
     let aspace_slot = unsafe { super::lookup_cap(caller_cspace, aspace_idx, AsRights::MAP) }?;
-    let as_ptr = {
+    let (as_ptr, aso_raw) = {
         let obj = aspace_slot.object.ok_or(SyscallError::InvalidCapability)?;
         let aso = crate::arch::nospec::select_ptr(permitted, obj.as_ptr(), core::ptr::null_mut())
             .cast::<AddressSpaceObject>();
         // SAFETY: tag confirmed AddressSpace, and the rights refusal above
         // has passed, so aso is the AddressSpaceObject `aspace_slot` pins.
         let as_obj = unsafe { &*aso };
-        as_obj.address_space
+        (as_obj.address_space, aso)
     };
 
     // Making a page executable may expose bytes stored through its earlier
@@ -686,20 +700,39 @@ pub fn sys_mem_protect(tf: UserFrame) -> Result<u64, SyscallError>
     // of the capability that mapped it: the Memory cap named here authorises
     // the call, not the frames under the range. A page that refuses stops the
     // loop with the pages before it already changed.
+    // SAFETY: as_ptr is the AddressSpace of the AddressSpaceObject
+    // `aspace_slot` pins for the call.
+    let aspace = unsafe { &*as_ptr };
+    // SAFETY: aso_raw is that AddressSpaceObject, pinned for the call.
+    let aso = unsafe { &*aso_raw };
+    // The first and last page whose window the protect may have left one
+    // translation.
+    let mut candidates: Option<(u64, u64)> = None;
     for virt in (virt_base..virt_end).step_by(PAGE_SIZE)
     {
-        // SAFETY: as_ptr is the AddressSpace of the AddressSpaceObject
-        // `aspace_slot` pins for the call.
-        let aspace = unsafe { &*as_ptr };
-        // SAFETY: virt is in user range (validated above). Whether it is
-        // mapped is checked by protect_page itself under pt_lock, which
-        // refuses an unmapped page with NotMapped.
-        unsafe { aspace.protect_page(virt, page_flags) }.map_err(|e| match e
+        // SAFETY: virt is in user range (validated above), and aso wraps
+        // aspace. Whether it is mapped is checked by protect_page itself
+        // under pt_lock, which refuses an unmapped page with NotMapped.
+        let may_promote =
+            unsafe { aspace.protect_page(virt, page_flags, aso) }.map_err(|e| match e
+            {
+                PagingError::NotMapped => SyscallError::InvalidAddress,
+                PagingError::NotGranted => SyscallError::InsufficientRights,
+                PagingError::OutOfFrames => SyscallError::InvalidArgument,
+            })?;
+        if may_promote
         {
-            PagingError::NotMapped => SyscallError::InvalidAddress,
-            PagingError::NotGranted => SyscallError::InsufficientRights,
-            PagingError::OutOfFrames => SyscallError::InvalidArgument,
-        })?;
+            candidates = Some((candidates.map_or(virt, |(first, _)| first), virt));
+        }
+    }
+    // A window the protect left one translation again becomes one large
+    // leaf (core/kernel/docs/memory-internals.md § Large Leaves); a window
+    // none of whose pages protect_page flagged cannot be, and is not walked.
+    if let Some((first, last)) = candidates
+    {
+        // SAFETY: both pages lie in the range, which is in the user half
+        // (validated above); aso wraps aspace; no pt_lock is held.
+        unsafe { aspace.promote_windows(first, last.wrapping_add(PAGE_SIZE as u64), aso) };
     }
 
     Ok(0)
@@ -731,7 +764,7 @@ pub fn sys_aspace_harvest(tf: UserFrame) -> Result<u64, crate::uaccess::Restarta
     use crate::cap::object::AddressSpaceObject;
     use crate::cap::slot::AsRights;
     use crate::syscall::current_tcb;
-    use syscall::MAX_HARVEST_PAGES;
+    use syscall::{HARVEST_SPLIT, MAX_HARVEST_PAGES};
 
     /// Bytes of the largest bitmap: one bit per page.
     const BITMAP_MAX: usize = MAX_HARVEST_PAGES.div_ceil(8) as usize;
@@ -740,10 +773,11 @@ pub fn sys_aspace_harvest(tf: UserFrame) -> Result<u64, crate::uaccess::Restarta
     let virt_base = tf.arg(1);
     let pages = tf.arg(2);
     let bitmap_ptr = tf.arg(3);
+    let flags = tf.arg(4);
 
     // ── Validation ────────────────────────────────────────────────────────────
 
-    if pages > MAX_HARVEST_PAGES
+    if pages > MAX_HARVEST_PAGES || flags & !HARVEST_SPLIT != 0
     {
         return Err(SyscallError::InvalidArgument.into());
     }
@@ -816,8 +850,14 @@ pub fn sys_aspace_harvest(tf: UserFrame) -> Result<u64, crate::uaccess::Restarta
     // restartable fault.
     // SAFETY: bitmap is valid for its length; bitmap_ptr is the validated span.
     unsafe { crate::uaccess::copy_to_user_restartable(bitmap_ptr, bitmap.as_ptr(), bitmap.len()) }?;
-    // SAFETY: as for read_accessed; `bitmap` is what it wrote.
-    unsafe { aspace.clear_accessed(virt_base, page_count, bitmap) };
+    // A split demotes each warm large leaf the clear reaches, so the next
+    // harvest reads its pages one by one (core/kernel/docs/memory-internals.md
+    // § Large Leaves).
+    // SAFETY: aso is the AddressSpaceObject `aspace_slot` pins for the call.
+    let split = (flags & HARVEST_SPLIT != 0).then(|| unsafe { &*aso });
+    // SAFETY: as for read_accessed; `bitmap` is what it wrote; split wraps
+    // aspace.
+    unsafe { aspace.clear_accessed(virt_base, page_count, bitmap, split) };
     Ok(accessed)
 }
 

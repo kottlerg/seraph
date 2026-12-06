@@ -325,10 +325,13 @@ skipping levels, risks deadlock.
    the thread still live, coalesced its link, and recorded the wake under `sched_lock`; the helper
    consumes the flag and leaves the thread `Running`, and `schedule()` requeues the runnable thread
    so it resumes and consumes the already-deposited payload). On either refusal the caller MUST roll
-   back the source-side waiter registration. A `RefusedStop` rollback stamps the park episode
-   cancelled (no waker saw the registration, so the rollback owns the episode); a `RefusedWake`
-   rollback MUST NOT clobber the deposited `wakeup_value`/`ipc_msg`. `endpoint_call` treats both
-   refusals as a cancelled call and stamps the episode either way (see
+   back the source-side waiter registration. A `RefusedStop` rollback of a registration published
+   under the source lock stamps the park episode cancelled (no waker saw the registration, so the
+   rollback owns the episode); a receive's slot record, published without a lock, is the
+   rollback's to stamp only once its withdrawal wins, and a lost withdrawal leaves the episode with
+   the claimant, the caller stamping nothing. A `RefusedWake` rollback MUST NOT clobber the
+   deposited `wakeup_value`/`ipc_msg`. `endpoint_call` treats both refusals as a cancelled call and
+   stamps the episode either way (see
    [sched-ipc-redesign.md](sched-ipc-redesign.md) §2.1).
    `sys_thread_sleep` returns `Ok(0)` on `RefusedWake` without calling `schedule()`, and on
    `RefusedStop` deschedules and returns `Interrupted` directly without stamping. A committed park

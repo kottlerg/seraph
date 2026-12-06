@@ -5570,11 +5570,16 @@ pub enum ParkCommit
     /// (`syscall::thread::upcall_may_cancel`: never a call's, and never through
     /// [`commit_blocked_claimed`]); the park is refused. Through
     /// [`commit_blocked_under_local_lock`] the caller's rollback owns the
-    /// episode (no waker ever saw the registration), stamping it interrupted as
-    /// for a stop, so the syscall returns `Interrupted` and the upcall is
-    /// delivered at its return. Through [`commit_blocked_claimed`] a claimant
-    /// owns the episode: the caller stamps nothing and leaves the thread to its
-    /// `schedule()`'s drain, which waits out the claimant's pin.
+    /// episode when no waker saw the registration (the source lock held from
+    /// its publish to the rollback), stamping it interrupted as for a stop, so
+    /// the syscall returns `Interrupted` and the upcall is delivered at its
+    /// return. A registration published without a lock (a receive's slot
+    /// record, `ipc::endpoint::park_in_slot`) is the rollback's only once its
+    /// withdrawal of the record wins; when a claimant won the record first, the
+    /// claimant owns the episode and the caller stamps nothing. Through
+    /// [`commit_blocked_claimed`] a claimant owns the episode: the caller
+    /// stamps nothing and leaves the thread to its `schedule()`'s drain, which
+    /// waits out the claimant's pin.
     RefusedStop,
 }
 

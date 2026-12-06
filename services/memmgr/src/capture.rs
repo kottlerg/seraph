@@ -17,8 +17,8 @@
 //! evicted, or raw ([`evict::read_raw`]), and from its store, decoded, when it
 //! is compressed ([`evict::decode_store`]). The pages of an attachment of an
 //! object that is neither the process's image, which the request names, nor
-//! the zero object, it reads from its own view of the object
-//! ([`free_pool::MemObject::runs`]). It maps nothing into the process, draws
+//! the zero object, the kernel copies from memmgr's caps on the object's
+//! frames (`SYS_MEMORY_COPY`; [`free_pool::MemObject::runs`]). It maps nothing into the process, draws
 //! no frame, and evicts nothing, so a capture of a held process neither
 //! changes the process's chunks nor depends on where an eviction meanwhile
 //! moves them: each chunk's content has one source, read once. A chunk on disk
@@ -521,9 +521,9 @@ fn copy(
 /// Write what memmgr holds of the visited chunk `v` of `rec` into `dest`
 /// after the pages written, and describe it: its own backed pages where it
 /// reads them, and in an attachment of an object neither the image nor the
-/// zero object its other pages from the object, in page order, put together
-/// in the chunk buffer of `space` and written from it by the kernel
-/// ([`Dest::write`]). A chunk on disk it posts to the swap service, pending,
+/// zero object its other pages from the object, in page order: the own pages
+/// read into the chunk buffer of `space` and written from it, the object's
+/// copied by the kernel ([`write_chunk`]). A chunk on disk it posts to the swap service, pending,
 /// when it can.
 fn chunk(
     l: &mut MemLedger,
@@ -589,76 +589,82 @@ fn chunk(
                 evict::decode_store(l, entry, own_dst, &mut window)
             }
         });
+    // An own read that failed writes none of its own pages.
     let own = if read { own } else { 0 };
     let written = own | objects;
-    place(l, v, staged, own, objects);
-    // The pages put together: an own read that failed puts none of its own.
-    let filled = (written.count_ones() as usize).saturating_mul(PAGE_BYTES);
-    dest.write(staged.get(..filled).unwrap_or(&[]))
-        .ok_or(Stop::Unwritten)?;
+    write_chunk(l, v, staged, own, objects, dest).ok_or(Stop::Unwritten)?;
     dest.used = dest.used.saturating_add(u64::from(written.count_ones()));
     described.written = written;
     Ok(described)
 }
 
-/// Put the pages of the visited chunk `v` that `own | objects` names into
-/// `dst` in page order: the `own` pages, read into `dst`'s first pages in
-/// page order, moved up to their places, and each `objects` page copied from
-/// memmgr's own view of the object, or zeroed when no frame of it holds the
-/// page, so no page holds what the buffer held before.
-///
-/// It fills `dst` from its last place down: a moved page's place is never
-/// below its read place, and every page still to move lies below the place
-/// being filled, so no page is overwritten before it moves.
-fn place(l: &MemLedger, v: &Visit, dst: &mut [u8], own: u16, objects: u16)
+/// Write the pages of the visited chunk `v` that `own | objects` names into
+/// `dest` after the pages written, in page order: each run of consecutive
+/// `own` pages from `staged`, the chunk buffer, which holds the own pages in
+/// page order from its first page ([`Dest::write`]), and each run of
+/// consecutive `objects` pages copied by the kernel from memmgr's caps on the
+/// object's frames ([`Dest::write_object`]), so no page written holds what
+/// the buffer held before. One call for each run, at most a chunk's pages
+/// (16) in all, under G, which keeps the object from retiring. `None` as
+/// [`Dest::write`].
+fn write_chunk(
+    l: &MemLedger,
+    v: &Visit,
+    staged: &[u8],
+    own: u16,
+    objects: u16,
+    dest: &Dest<'_>,
+) -> Option<()>
 {
-    let written = own | objects;
-    let mut read = own.count_ones() as usize;
-    let mut slot = written.count_ones() as usize;
-    for i in (0..v.pages.min(u16::BITS)).rev()
+    let pages = v.pages.min(u16::BITS);
+    // Pages written before page `i`, and own pages before it.
+    let (mut slot, mut read) = (0u64, 0usize);
+    let mut i = 0u32;
+    while i < pages
     {
         let bit = 1u16 << i;
-        if written & bit == 0
+        let is_own = own & bit != 0;
+        let kind = if is_own
         {
-            continue;
+            own
         }
-        slot = slot.saturating_sub(1);
-        let to = slot.saturating_mul(PAGE_BYTES);
-        if own & bit != 0
+        else if objects & bit != 0
         {
-            read = read.saturating_sub(1);
-            let from = read.saturating_mul(PAGE_BYTES);
-            if from != to
-            {
-                dst.copy_within(from..from.saturating_add(PAGE_BYTES), to);
-            }
-            continue;
+            objects
         }
-        let Some(page) = dst.get_mut(to..to.saturating_add(PAGE_BYTES))
         else
         {
+            i = i.saturating_add(1);
             continue;
         };
-        let frame = v
-            .object
-            .and_then(|(object, first)| l.object_frame(object, first.saturating_add(u64::from(i))));
-        let Some((frame, off)) = frame
+        let mut end = i.saturating_add(1);
+        while end < pages && kind & (1u16 << end) != 0
+        {
+            end = end.saturating_add(1);
+        }
+        let run = end.saturating_sub(i);
+        if is_own
+        {
+            let next = read.saturating_add((run as usize).saturating_mul(PAGE_BYTES));
+            dest.write(slot, staged.get(read..next)?)?;
+            read = next;
+        }
         else
         {
-            page.fill(0);
-            continue;
-        };
-        let src = frame.va.saturating_add(off.saturating_mul(PAGE_SIZE));
-        // SAFETY: `frame` is a frame of the object the region attaches, whose
-        // `va` is its first page in memmgr's own read-only view and `off` is
-        // below its page count, so `src` is a page of the view, mapped until
-        // the object retires, which no attached object does this turn; the
-        // object is sealed, so nothing writes it, and `page` is a page of the
-        // chunk buffer, apart from the view.
-        unsafe {
-            core::ptr::copy_nonoverlapping(src as *const u8, page.as_mut_ptr(), PAGE_BYTES);
+            // `objects` names only pages a frame of the attached object holds.
+            let (object, first) = v.object?;
+            dest.write_object(
+                slot,
+                l,
+                object,
+                first.saturating_add(u64::from(i)),
+                u64::from(run),
+            )?;
         }
+        slot = slot.saturating_add(u64::from(run));
+        i = end;
     }
+    Some(())
 }
 
 /// A request's destination: its caps, the page offset into the first, the
@@ -679,15 +685,20 @@ impl Dest<'_>
         dest_spans(self.offset, self.pages, self.used, count).is_some()
     }
 
-    /// Write `src`, whole pages, into the pages after those written, through
-    /// the kernel (`SYS_MEMORY_WRITE`): one write for each cap the span
-    /// crosses. `None` when they do not fit or the kernel does not write a
-    /// page, the pages before it written.
-    pub(crate) fn write(&self, src: &[u8]) -> Option<()>
+    /// Write `src`, whole pages, into the pages from `skip` pages after those
+    /// written, through the kernel (`SYS_MEMORY_WRITE`): one write for each
+    /// cap the span crosses. `None` when they do not fit or the kernel does
+    /// not write a page, the pages before it written.
+    fn write(&self, skip: u64, src: &[u8]) -> Option<()>
     {
         let count = (src.len() / PAGE_BYTES) as u64;
         let mut at: usize = 0;
-        for (cap, offset, pages) in dest_spans(self.offset, self.pages, self.used, count)?
+        for (cap, offset, pages) in dest_spans(
+            self.offset,
+            self.pages,
+            self.used.saturating_add(skip),
+            count,
+        )?
         {
             let cap = self.caps.get(cap).copied().unwrap_or(0);
             let end = at.saturating_add((pages as usize).saturating_mul(PAGE_BYTES));
@@ -700,11 +711,13 @@ impl Dest<'_>
         Some(())
     }
 
-    /// Write `count` pages of the object `obj` from its page `first` on into
-    /// the pages after those written, from memmgr's own view of it
-    /// ([`object::write_object`]): `OBJECT_READ`. `None` as [`Self::write`].
+    /// Copy `count` pages of the object `obj` from its page `first` on into
+    /// the pages from `skip` pages after those written, through the kernel
+    /// from memmgr's caps on its frames ([`object::write_object`]): one copy
+    /// for each cap and frame the span crosses. `None` as [`Self::write`].
     pub(crate) fn write_object(
         &self,
+        skip: u64,
         l: &MemLedger,
         obj: NodeIdx,
         first: u64,
@@ -712,7 +725,12 @@ impl Dest<'_>
     ) -> Option<()>
     {
         let mut done: u64 = 0;
-        for (cap, offset, pages) in dest_spans(self.offset, self.pages, self.used, count)?
+        for (cap, offset, pages) in dest_spans(
+            self.offset,
+            self.pages,
+            self.used.saturating_add(skip),
+            count,
+        )?
         {
             let cap = self.caps.get(cap).copied().unwrap_or(0);
             // SAFETY: as in [`Self::write`].

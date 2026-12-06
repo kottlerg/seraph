@@ -1693,13 +1693,13 @@ region is the kernel's page table's, which procmgr reads from the process. memmg
 own pages where it holds them in that turn: from its frames when it is resident, being evicted, or
 held raw, and decoded from its store when it is held compressed, a chunk being written to disk read
 from where it is held meanwhile ([`memory-pool.md`](memory-pool.md#eviction) § Eviction). The pages
-of an attachment of an object other than the process's image and the zero object it reads from its
-own view of the object ([`memory-pool.md`](memory-pool.md#memory-objects) § Memory objects, Own
-view). It maps nothing into the process, draws no frame, and evicts nothing, so no eviction of the
-held process's chunks, before or after the request, can take a chunk's content out of the capture:
-each chunk is read once, from one place. A chunk on disk it posts to the swap service as
-`MAKE_RESIDENT` does (§ Label 21), when the registered swap service gave a want Notification
-(§ Label 22), and reports it pending: the swap service restores it into the process
+of an attachment of an object other than the process's image and the zero object the kernel copies
+from memmgr's capabilities on the object's frames ([`memory-pool.md`](memory-pool.md#memory-objects)
+§ Memory objects, Copies). It maps nothing into the process, draws no frame, and evicts nothing, so
+no eviction of the held process's chunks, before or after the request, can take a chunk's content
+out of the capture: each chunk is read once, from one place. A chunk on disk it posts to the swap
+service as `MAKE_RESIDENT` does (§ Label 21), when the registered swap service gave a want
+Notification (§ Label 22), and reports it pending: the swap service restores it into the process
 (`SWAP_RESTORE`, § Label 25), and procmgr asks for that chunk again. A lost chunk, and a chunk on
 disk with no swap service to ask, it reports with no page written
 ([`memory-pool.md`](memory-pool.md#disk-tier) § Disk tier). Privilege: procmgr only.
@@ -1774,7 +1774,7 @@ could not read.
 
 | Code | Name | Meaning |
 |---|---|---|
-| 2 | `OUT_OF_MEMORY_BEST_EFFORT` | The kernel did not write a destination page (`SYS_MEMORY_WRITE`): a cap without the map and write rights, or a range of it the kernel refuses |
+| 2 | `OUT_OF_MEMORY_BEST_EFFORT` | The kernel did not write a destination page (`SYS_MEMORY_WRITE`, or `SYS_MEMORY_COPY` for an object page): a cap without the map and write rights, or a range of it the kernel refuses |
 | 4 | `INVALID_ARGUMENT` | Unknown badge, an end not past the cursor, a cursor or end not on a page or inside a region off a chunk's base, a flag bit not defined, `CAPTURE_IMAGE` without a cap or with one that names no object, or a destination page count missing for a cap |
 | 5 | `UNAUTHORIZED` | The caller is not procmgr |
 
@@ -1890,8 +1890,9 @@ is not told; its grants keep their charge until it releases them or dies.
 A checkpoint is a memory object procmgr seals from a quiesced process's capture and marks as one
 ([docs/checkpoint-restore.md](../../../docs/checkpoint-restore.md#checkpoint) § Checkpoint); a
 restore reads the object and backs the new process's memory with copies of its pages
-(§ Restore creation there). Each label reads the object's pages from memmgr's own read-only view
-of it ([`memory-pool.md`](memory-pool.md#memory-objects) § Memory objects, Own view).
+(§ Restore creation there). Each label has the kernel copy the object's pages from memmgr's
+capabilities on its frames ([`memory-pool.md`](memory-pool.md#memory-objects) § Memory objects,
+Copies).
 
 #### Label 35: `OBJECT_READ`
 
@@ -1914,8 +1915,8 @@ memmgr deletes every cap, whatever the reply.
 
 memmgr copies the object's pages from `data[0]` on, in order, into the destination, `cap[1]`'s
 pages first, at most `OBJECT_READ_PAGES` (64) of them and none past the object's end. The kernel
-writes the destination from memmgr's own view of the object (`SYS_MEMORY_WRITE`); memmgr maps no
-destination page. A request with the handle alone reads the object's pages and its mark, as
+copies them into the destination from the object's frames (`SYS_MEMORY_COPY`); memmgr maps no
+page of either. A request with the handle alone reads the object's pages and its mark, as
 procmgr's restore does before it reads the layout.
 
 The handle comes as a cap, not as the endpoint the request is sent on, because a process relies on
@@ -1934,7 +1935,7 @@ object's pages; no caps.
 
 | Code | Name | Meaning |
 |---|---|---|
-| 2 | `OUT_OF_MEMORY_BEST_EFFORT` | The kernel did not write a destination page (`SYS_MEMORY_WRITE`): a cap without the map and write rights, or a range of it the kernel refuses |
+| 2 | `OUT_OF_MEMORY_BEST_EFFORT` | The kernel did not copy into a destination page (`SYS_MEMORY_COPY`): a cap without the map and write rights, or a range of it the kernel refuses |
 | 4 | `INVALID_ARGUMENT` | No cap, a `cap[0]` that is not a SEND on memmgr's endpoint carrying a live object handle (one whose state is gone included, § Label 29), `data[0]` past the object's end, or a destination page count missing for a cap |
 | 5 | `UNAUTHORIZED` | The badge is a node handle, the swap authority or an object handle |
 
@@ -2196,8 +2197,8 @@ page holds, or its zero frame at each page, through a capability derived with
 the map right alone, and the execute right for an executable attachment, so no
 leaf of an origin carries a write grant. A write to a private attachment gives
 the faulting page a copy of its object page, a page drawn as a committed
-region's fault draws it, which the kernel writes from memmgr's own view of
-the object (`SYS_MEMORY_WRITE`), mapped once memmgr has
+region's fault draws it, which the kernel copies from the object's frame
+(`SYS_MEMORY_COPY`), mapped once memmgr has
 unmapped the page's read-only leaf; in a zero-object attachment it backs the
 span as a committed region's fault does, once memmgr has unmapped the span's
 leaves of its zero frame ([`memory-pool.md`](memory-pool.md#memory-objects)
@@ -2379,3 +2380,4 @@ grants being zeroed holds P's teardown until it has (§ Label 4), so the
 [services/memmgr/README.md](../README.md),
 [procmgr IPC Interface](../../procmgr/docs/ipc-interface.md),
 [swapd Operation](../../swapd/docs/operation.md)
+

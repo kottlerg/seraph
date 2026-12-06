@@ -1071,14 +1071,16 @@ pub const COMPLETION_CHECK: Duration = Duration::from_secs(1);
 pub const RELAY_GRACE_MS: u64 = 50;
 
 /// A request still in flight this long is logged while it lasts, once, so a
-/// boot log names a stalled request before a client's own bound on its call
-/// ends that call.
+/// boot log names a stalled request before a client's bound of more than this
+/// time on a call waiting on it ends that call, as vfsd's 10 s bound on a call
+/// that falls through to the root filesystem (`FALLTHROUGH_TIMEOUT_MS`,
+/// `services/vfsd/src/main.rs`) does.
 ///
-/// vfsd's `FS_UNMOUNT_TIMEOUT_MS` (5 s, `services/vfsd/src/main.rs`), the
-/// tightest bound a client puts on a call that waits on a filesystem driver
-/// and so on this driver, and below vfsd's 10 s bound on a call that falls
-/// through to the root filesystem (`FALLTHROUGH_TIMEOUT_MS`). A diagnostic
-/// bound that bounds no capacity: it decides only when the line is written.
+/// Equal to vfsd's `FS_UNMOUNT_TIMEOUT_MS` (5 s), the tightest bound a client
+/// puts on a call that waits on a filesystem driver and so on this driver.
+/// That bound starts before the filesystem driver submits its request, so it
+/// ends the call first and the line follows it. A diagnostic bound that bounds
+/// no capacity: it decides only when the line is written.
 pub const STALLED_REQUEST: Duration = Duration::from_secs(5);
 
 /// What ended the last completion wait before the poll that found a

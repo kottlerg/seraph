@@ -463,8 +463,11 @@ The badge is the region cap's (bit 62 set). Each time is measured from the submi
   one-second period, for at least half of the request's time.
 
 A request still in flight five seconds after its submission (`STALLED_REQUEST`) is logged once
-while it lasts, as a warning, so a boot log names a stalled request before a client's bound on its
-call ends that call (vfsd's bound on a call that falls through to the root filesystem is 10 s):
+while it lasts, as a warning, so a boot log names a stalled request before a client's bound of more
+than five seconds on a call waiting on it ends that call, as vfsd's 10 s bound on a call that falls
+through to the root filesystem does. vfsd's 5 s bound on a filesystem driver's answer to
+`FS_UNMOUNT` starts before the filesystem driver submits its request, so it ends first and the line
+follows it:
 
 ```text
 request in flight: write blocks=1 sector=136304 badge=0x4000000000000003 time=5000 ms

@@ -485,7 +485,7 @@ unsafe fn bind_server(
     if committed != crate::sched::ParkCommit::Committed
     {
         // The bind did not commit: the turn goes back.
-        // SAFETY: as for take_turn above.
+        // SAFETY: as for lend_and_take_turn above.
         unsafe { crate::sched::turn::untake_turn(server, caller, prior_turn) };
         // Refused park (a stop won, or a stray coalesced wake; a pending
         // upcall refuses neither a call's park nor a fault delivery's);

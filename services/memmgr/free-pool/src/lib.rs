@@ -85,7 +85,7 @@ pub use pressure::{
     PRESSURE_BAND_DIVISOR, PRESSURE_LOW_DIVISOR, PRESSURE_SLICE, PassStep, PressureBits,
     PressureLevel, PressurePass, PressureSignal, PressureState, band, normal_room, pressure_level,
 };
-pub use residency::{RESIDENCY_VISITS, Residency};
+pub use residency::{RESIDENCY_NODE_READS, RESIDENCY_VISITS, Residency};
 pub use short_draw::{SHORT_DRAW_PROTECTED, ShortDraw};
 
 use syscall_abi::{FAULT_ACCESS_EXEC, FAULT_ACCESS_WRITE, MAP_EXECUTABLE, MAP_WRITABLE, PAGE_SIZE};

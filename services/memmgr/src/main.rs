@@ -854,11 +854,17 @@ fn ledger_init(self_aspace_cap: u64)
     // filed under its node, read once from the kernel; on one, no run's node
     // is read (services/memmgr/docs/memory-pool.md § Free-Pool Data
     // Structure).
-    if syscall::node_count().unwrap_or(1) > 1
+    let nodes = syscall::node_count().unwrap_or(1).max(1);
+    NODES.store(nodes, Ordering::Relaxed);
+    if nodes > 1
     {
         l.pool.place_by(node_of);
     }
 }
+
+/// The NUMA nodes the kernel reports (`SystemInfoType::NodeCount`), at least
+/// 1: read once by [`ledger_init`], before the first request.
+static NODES: AtomicU64 = AtomicU64::new(1);
 
 // ── Pool primitives ──────────────────────────────────────────────────────────
 
@@ -3588,10 +3594,14 @@ fn handle_mark_no_lend(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer,
 /// changes state, no age is touched and no charge moves. procmgr alone sends
 /// it, for a holder of its debug authority. Words are `[badge, va, len]`, the
 /// process named by its memmgr badge, `va` and `len` page-aligned and `len`
-/// nonzero. The walk visits at most [`free_pool::RESIDENCY_VISITS`] regions
-/// and chunks with an entry; the reply's word 0 is where it stopped, the
-/// range's end when it is all done, from which the sender asks again, and its
-/// later words the pages from `va` to there in each state
+/// nonzero, and an optional fourth word naming a NUMA node `n` as `n + 1`, or
+/// none as 0. The walk visits at most [`free_pool::RESIDENCY_VISITS`] regions
+/// and chunks with an entry, and for a node reads the node of at most
+/// [`free_pool::RESIDENCY_NODE_READS`] resident frames from the kernel, none
+/// on a machine of one node, whose node holds every resident page; the
+/// reply's word 0 is where it stopped, the range's end when it is all done,
+/// from which the sender asks again, and its later words the pages from `va`
+/// to there in each state and, for a node, the resident ones on it
 /// (`services/memmgr/docs/ipc-interface.md` § Label 39: `QUERY_RESIDENCY`).
 fn handle_query_residency(l: &MemLedger, req: &IpcMessage, answer: &mut Answer, procmgr_badge: u64)
 {
@@ -3600,15 +3610,40 @@ fn handle_query_residency(l: &MemLedger, req: &IpcMessage, answer: &mut Answer, 
         answer.set_status(memmgr_errors::UNAUTHORIZED);
         return;
     }
-    let (va, len) = (req.word(1), req.word(2));
+    let (va, len, node) = (req.word(1), req.word(2), req.word(3));
+    let nodes = NODES.load(Ordering::Relaxed);
     let aligned = va.is_multiple_of(PAGE_SIZE) && len.is_multiple_of(PAGE_SIZE) && len != 0;
-    let (Some(rec), Some(end), true) = (l.find(req.word(0)), va.checked_add(len), aligned)
+    let (Some(rec), Some(end), true) = (
+        l.find(req.word(0)),
+        va.checked_add(len),
+        aligned && node <= nodes,
+    )
     else
     {
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
         return;
     };
-    let (count, stop) = l.residency(rec, va, end);
+    let (count, stop) = match node.checked_sub(1)
+    {
+        None => l.residency(rec, va, end, None),
+        Some(_) if nodes == 1 =>
+        {
+            let (count, stop) = l.residency(rec, va, end, None);
+            (
+                free_pool::Residency {
+                    on_node: count.resident,
+                    ..count
+                },
+                stop,
+            )
+        }
+        Some(node) =>
+        {
+            let mut on_node =
+                |cap: u64| syscall::cap_info(cap, syscall_abi::CAP_INFO_MEMORY_NODE) == Ok(node);
+            l.residency(rec, va, end, Some(&mut on_node))
+        }
+    };
     let reply = IpcMessage::builder(memmgr_errors::SUCCESS)
         .word(memmgr_labels::RESIDENCY_STOP, stop)
         .word(memmgr_labels::RESIDENCY_RESIDENT, count.resident)
@@ -3620,6 +3655,7 @@ fn handle_query_residency(l: &MemLedger, req: &IpcMessage, answer: &mut Answer, 
         .word(memmgr_labels::RESIDENCY_LOST, count.lost)
         .word(memmgr_labels::RESIDENCY_UNBACKED, count.unbacked)
         .word(memmgr_labels::RESIDENCY_UNREGISTERED, count.unregistered)
+        .word(memmgr_labels::RESIDENCY_ON_NODE, count.on_node)
         .build();
     answer.set(reply);
 }

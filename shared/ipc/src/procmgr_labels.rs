@@ -1113,18 +1113,22 @@ pub const CHECKPOINT: u64 = 35;
 /// touched and no charge moves. Served only on a badge carrying
 /// [`DEBUG_AUTHORITY`]. `data[0]` is the target's process badge, `data[1]`
 /// the address and `data[2]` the length in bytes, both page-aligned, the
-/// length nonzero. Replies `SUCCESS` with memmgr's reply words: `data[0]`
+/// length nonzero, and `data[3]` a NUMA node `n` as `n + 1`, or 0 (or
+/// absent) for none, which procmgr passes on as memmgr's `data[3]`. Replies
+/// `SUCCESS` with memmgr's reply words: `data[0]`
 /// where memmgr stopped, which counts a bounded part of the range per
 /// request: the range's end when it is all counted, else the address to ask
 /// again from; and the words `crate::memmgr_labels::RESIDENCY_RESIDENT` to
 /// `crate::memmgr_labels::RESIDENCY_UNREGISTERED` the pages from `data[1]`
-/// to there in each state. Each request counts its part at one instant, so a
+/// to there in each state, and `crate::memmgr_labels::RESIDENCY_ON_NODE` the
+/// resident ones on the node. Each request counts its part at one instant, so a
 /// range counted over several requests is not counted at one instant.
 /// `UNAUTHORIZED` without the authority; `INVALID_BADGE` when no live
 /// process carries the badge; `NOT_ATTACHABLE` for a process that declared
 /// itself undebuggable ([`DECLARE_NO_DEBUG`]), whose state no debugger may
 /// read; `INVALID_ARGUMENT` for an address or a length off a page, a zero
-/// length, or a range past the address space; `OUT_OF_MEMORY` when the call
+/// length, a range past the address space, or a node at or past the
+/// kernel's node count; `OUT_OF_MEMORY` when the call
 /// to memmgr failed. Specified in `services/procmgr/docs/ipc-interface.md`
 /// § Label 36: `QUERY_RESIDENCY`.
 pub const QUERY_RESIDENCY: u64 = 36;

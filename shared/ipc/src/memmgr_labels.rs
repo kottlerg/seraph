@@ -1026,8 +1026,11 @@ pub const MARK_NO_LEND: u64 = 38;
 ///   reply).
 /// * `data[1]` — `va`, page-aligned.
 /// * `data[2]` — `len_bytes`, a nonzero multiple of the page size.
+/// * `data[3]` — a NUMA node `n` as `n + 1`, whose resident pages
+///   [`RESIDENCY_ON_NODE`] counts; 0 (or absent) for none.
 ///
-/// memmgr walks a bounded number of regions and chunks per request, each
+/// memmgr walks a bounded number of regions and chunks per request, and for a
+/// node reads the node of a bounded number of resident frames, each
 /// request's part counted at one instant under its ledger lock, so a range
 /// counted over several requests is not counted at one instant.
 ///
@@ -1035,9 +1038,10 @@ pub const MARK_NO_LEND: u64 = 38;
 /// memmgr stopped: `va + len_bytes` when the whole range is counted, else
 /// the address to send the request again from; and the words
 /// [`RESIDENCY_RESIDENT`] to [`RESIDENCY_UNREGISTERED`] the pages from `va`
-/// to there in each state, which sum to those pages; `UNAUTHORIZED` (caller
-/// is not procmgr); or `INVALID_ARGUMENT` (unknown badge, a `va` or length
-/// off a page, a zero length, or a range past the address space). Specified
+/// to there in each state, which sum to those pages, and [`RESIDENCY_ON_NODE`];
+/// `UNAUTHORIZED` (caller is not procmgr); or `INVALID_ARGUMENT` (unknown
+/// badge, a `va` or length off a page, a zero length, a range past the
+/// address space, or a node at or past the kernel's node count). Specified
 /// in `services/memmgr/docs/ipc-interface.md` § Label 39: `QUERY_RESIDENCY`.
 pub const QUERY_RESIDENCY: u64 = 39;
 /// [`QUERY_RESIDENCY`] reply word: where the count stopped.
@@ -1066,8 +1070,13 @@ pub const RESIDENCY_LOST: usize = 7;
 pub const RESIDENCY_UNBACKED: usize = 8;
 /// [`QUERY_RESIDENCY`] reply word: pages in no registered region.
 pub const RESIDENCY_UNREGISTERED: usize = 9;
+/// [`QUERY_RESIDENCY`] reply word: of the [`RESIDENCY_RESIDENT`] pages, those
+/// on frames the request's node holds, 0 when it names none. A page of a
+/// frame whose region no one node holds is on none. Not one of the states
+/// the other words sum over.
+pub const RESIDENCY_ON_NODE: usize = 10;
 /// Words of a [`QUERY_RESIDENCY`] reply.
-pub const RESIDENCY_WORDS: usize = 10;
+pub const RESIDENCY_WORDS: usize = 11;
 
 /// Whether `opcode` is an object label, served only over an object handle
 /// ([`OBJECT_HANDLE_TAG`]): [`OBJECT_RELEASE`] alone. The labels that

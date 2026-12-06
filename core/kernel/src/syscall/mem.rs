@@ -705,23 +705,35 @@ pub fn sys_mem_protect(tf: UserFrame) -> Result<u64, SyscallError>
     let aspace = unsafe { &*as_ptr };
     // SAFETY: aso_raw is that AddressSpaceObject, pinned for the call.
     let aso = unsafe { &*aso_raw };
+    // The first and last page whose window the protect may have left one
+    // translation.
+    let mut candidates: Option<(u64, u64)> = None;
     for virt in (virt_base..virt_end).step_by(PAGE_SIZE)
     {
         // SAFETY: virt is in user range (validated above), and aso wraps
         // aspace. Whether it is mapped is checked by protect_page itself
         // under pt_lock, which refuses an unmapped page with NotMapped.
-        unsafe { aspace.protect_page(virt, page_flags, aso) }.map_err(|e| match e
+        let may_promote =
+            unsafe { aspace.protect_page(virt, page_flags, aso) }.map_err(|e| match e
+            {
+                PagingError::NotMapped => SyscallError::InvalidAddress,
+                PagingError::NotGranted => SyscallError::InsufficientRights,
+                PagingError::OutOfFrames => SyscallError::InvalidArgument,
+            })?;
+        if may_promote
         {
-            PagingError::NotMapped => SyscallError::InvalidAddress,
-            PagingError::NotGranted => SyscallError::InsufficientRights,
-            PagingError::OutOfFrames => SyscallError::InvalidArgument,
-        })?;
+            candidates = Some((candidates.map_or(virt, |(first, _)| first), virt));
+        }
     }
     // A window the protect left one translation again becomes one large
-    // leaf (core/kernel/docs/memory-internals.md § Large Leaves).
-    // SAFETY: the range is in the user half (validated above); aso wraps
-    // aspace; no pt_lock is held.
-    unsafe { aspace.promote_windows(virt_base, virt_end, aso) };
+    // leaf (core/kernel/docs/memory-internals.md § Large Leaves); a window
+    // none of whose pages protect_page flagged cannot be, and is not walked.
+    if let Some((first, last)) = candidates
+    {
+        // SAFETY: both pages lie in the range, which is in the user half
+        // (validated above); aso wraps aspace; no pt_lock is held.
+        unsafe { aspace.promote_windows(first, last.wrapping_add(PAGE_SIZE as u64), aso) };
+    }
 
     Ok(0)
 }

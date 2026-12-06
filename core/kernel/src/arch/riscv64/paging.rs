@@ -2652,6 +2652,12 @@ pub unsafe fn flush_kernel_page(virt: u64)
 /// ([`demote_large_leaf`]); [`PagingError::OutOfFrames`] when the demotion
 /// finds no frame, which the demotion stack excludes.
 ///
+/// The `bool` beside the outcome says whether the page's window may now be
+/// one translation, so worth [`promote_user_window`]: the page is a 4 KiB
+/// leaf of a pooled leaf table whose first and last entries are valid, and
+/// its frame is congruent with `virt` modulo 2 MiB. `false` rules the window
+/// out, since every page of a megapage has both.
+///
 /// # Safety
 /// `root_virt` must be the direct-map virtual address of a valid 4 KiB
 /// root frame, `aso` must wrap that page table, and the caller must hold its
@@ -2662,7 +2668,7 @@ pub unsafe fn protect_user_page(
     virt: u64,
     flags: crate::mm::paging::PageFlags,
     aso: &crate::cap::object::AddressSpaceObject,
-) -> Result<crate::mm::paging::MapOutcome, crate::mm::paging::PagingError>
+) -> Result<(crate::mm::paging::MapOutcome, bool), crate::mm::paging::PagingError>
 {
     use crate::mm::paging::{PagingError, phys_to_virt};
     // USER (U) is set below to preserve user accessibility.
@@ -2686,7 +2692,7 @@ pub unsafe fn protect_user_page(
             // 4 KiB leaf does (memory-internals.md § Accessed Bits); D only
             // where the leaf is writable, as `protected` has it.
             leaf_word(slot).fetch_or(protected & MEMBER_OWN, Ordering::Relaxed);
-            return Ok(classify_user_map(member, member));
+            return Ok((classify_user_map(member, member), false));
         }
         // SAFETY: pt_lock is held and aso wraps this table (caller's
         // contract); the slot holds a user megapage.
@@ -2700,6 +2706,7 @@ pub unsafe fn protect_user_page(
     {
         return Err(PagingError::NotMapped);
     };
+    let pooled = slot.0 & POOLED_TABLE != 0;
     // SAFETY: the entry names a live leaf table, reached through the direct map.
     let l0 = unsafe { table_at(phys_to_virt(table_pa)) };
     // Demote-first (core/kernel/docs/memory-internals.md § NAPOT Contiguity
@@ -2732,7 +2739,12 @@ pub unsafe fn protect_user_page(
     // SAFETY: virt is mapped; flush_page is safe for any VA (and kills any
     // cached 64 KiB entry covering it).
     unsafe { flush_page(virt) };
-    Ok(classify_user_map(prior, new_pte.0))
+    let may_promote = pooled
+        && (virt ^ phys) & (LARGE_LEAF_BYTES - 1) == 0
+        && [0, LARGE_LEAF_PAGES - 1]
+            .iter()
+            .all(|&i| l0.get(i).is_some_and(|e| e.is_present()));
+    Ok((classify_user_map(prior, new_pte.0), may_promote))
 }
 
 /// Translate a user virtual address to its mapped physical address and raw PTE.

@@ -1848,7 +1848,9 @@ impl AddressSpace
     /// A page of a large leaf whose rights `flags` leaves as they are changes
     /// nothing; any other protect of one demotes the large leaf first, from
     /// `aso`'s demotion stack (core/kernel/docs/memory-internals.md § Large
-    /// Leaves).
+    /// Leaves). `Ok(true)` when the page's 2 MiB window may now be one
+    /// translation and is worth [`promote_windows`](Self::promote_windows),
+    /// `Ok(false)` when the protect's walk rules that out.
     ///
     /// # Safety
     /// `virt` must be in the user half, and `aso` must wrap *this*
@@ -1861,7 +1863,7 @@ impl AddressSpace
         virt: u64,
         flags: crate::mm::paging::PageFlags,
         aso: &crate::cap::object::AddressSpaceObject,
-    ) -> Result<(), crate::mm::paging::PagingError>
+    ) -> Result<bool, crate::mm::paging::PagingError>
     {
         use crate::arch::current::paging::{flush_page, protect_user_page};
 
@@ -1871,16 +1873,17 @@ impl AddressSpace
         // Change protection bits via arch-specific page table walk.
         // SAFETY: root_virt is valid; virt is in user range and aso wraps this
         // AS (caller's contract); pt_lock is held.
-        let outcome = match unsafe { protect_user_page(self.root_virt, virt, flags, aso) }
-        {
-            Ok(outcome) => outcome,
-            Err(e) =>
+        let (outcome, may_promote) =
+            match unsafe { protect_user_page(self.root_virt, virt, flags, aso) }
             {
-                self.pt_unlock();
-                crate::percpu::preempt_enable();
-                return Err(e);
-            }
-        };
+                Ok(protected) => protected,
+                Err(e) =>
+                {
+                    self.pt_unlock();
+                    crate::percpu::preempt_enable();
+                    return Err(e);
+                }
+            };
 
         // Local TLB invalidation for the protected page, under pt_lock. The
         // current CPU does not IPI itself.
@@ -1903,7 +1906,7 @@ impl AddressSpace
         }
         crate::percpu::preempt_enable();
 
-        Ok(())
+        Ok(may_promote)
     }
 
     /// Set bit `i % 8` of `bitmap[i / 8]` for each mapped page `i` of
@@ -1999,8 +2002,10 @@ impl AddressSpace
     /// large leaf when its 512 pages are one translation of write-back user
     /// memory (and, on x86-64, never executable) and its leaf table came from
     /// `aso`'s pool; returns the number of windows promoted. Run by
-    /// `SYS_MEM_MAP` and `SYS_MEM_PROTECT` over the range they changed
-    /// (core/kernel/docs/memory-internals.md § Large Leaves).
+    /// `SYS_MEM_MAP` over the range it mapped, and by `SYS_MEM_PROTECT` over
+    /// the windows its pages left possibly one translation
+    /// ([`protect_page`](Self::protect_page);
+    /// core/kernel/docs/memory-internals.md § Large Leaves).
     ///
     /// Each `pt_lock` hold examines at most [`PROMOTE_BATCH`] windows and
     /// ends, when it promoted any, with one invalidation of the space on every

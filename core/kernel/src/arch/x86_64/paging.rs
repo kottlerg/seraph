@@ -1753,16 +1753,29 @@ pub unsafe fn read_user_accessed(
     // SAFETY: root_virt is the direct-map VA of a valid root, and pt_lock is
     // held (caller's contract).
     unsafe {
-        for_each_leaf_slot(root_virt, virt_base, page_count, &mut |slot, _, lo, hi| {
-            if slot.is_present() && leaf_word(slot).load(Ordering::Relaxed) & ACCESSED != 0
-            {
-                for va in (lo..hi).step_by(PAGE_SIZE)
+        for_each_leaf_slot(
+            root_virt,
+            virt_base,
+            page_count,
+            &mut |slot, level, lo, hi| {
+                if !slot.is_present() || leaf_word(slot).load(Ordering::Relaxed) & ACCESSED == 0
                 {
-                    on_accessed(va);
+                    return false;
                 }
-            }
-            false
-        });
+                if level == 0
+                {
+                    on_accessed(lo);
+                }
+                else
+                {
+                    for va in (lo..hi).step_by(PAGE_SIZE)
+                    {
+                        on_accessed(va);
+                    }
+                }
+                false
+            },
+        );
     }
 }
 
@@ -2442,6 +2455,12 @@ fn protected_leaf(prior: u64, flags: PageFlags) -> Result<u64, PagingError>
 /// ([`demote_large_leaf`]); [`PagingError::OutOfFrames`] when the demotion
 /// finds no frame, which the demotion stack excludes.
 ///
+/// The `bool` beside the outcome says whether the page's window may now be
+/// one translation, so worth [`promote_user_window`]: the page is a 4 KiB
+/// leaf of a pooled leaf table whose first and last entries are present, and
+/// its frame is congruent with `virt` modulo 2 MiB. `false` rules the window
+/// out, since every page of a large leaf has both.
+///
 /// # Safety
 /// `root_virt` must be the direct-map virtual address of a valid 4 KiB root
 /// frame (PML5 or PML4), `aso` must wrap that page table, and the caller must
@@ -2453,7 +2472,7 @@ pub unsafe fn protect_user_page(
     virt: u64,
     flags: crate::mm::paging::PageFlags,
     aso: &crate::cap::object::AddressSpaceObject,
-) -> Result<crate::mm::paging::MapOutcome, crate::mm::paging::PagingError>
+) -> Result<(crate::mm::paging::MapOutcome, bool), crate::mm::paging::PagingError>
 {
     use crate::mm::paging::{PagingError, phys_to_virt};
 
@@ -2472,7 +2491,7 @@ pub unsafe fn protect_user_page(
             // leaf does (memory-internals.md § Accessed Bits).
             let own = leaf_own_bits(slot.0, protected);
             leaf_word(slot).fetch_or(own, Ordering::Relaxed);
-            return Ok(classify_user_map(member, member));
+            return Ok((classify_user_map(member, member), false));
         }
         // SAFETY: pt_lock is held and aso wraps this table (caller's
         // contract); the slot holds a user large leaf.
@@ -2486,6 +2505,7 @@ pub unsafe fn protect_user_page(
     {
         return Err(PagingError::NotMapped);
     };
+    let pooled = slot.0 & POOLED_TABLE != 0;
     // SAFETY: the entry names a live leaf table, reached through the direct map.
     let pt = unsafe { table_at(phys_to_virt(table_pa)) };
     let leaf = entry_mut(pt, 0, virt).ok_or(PagingError::NotMapped)?;
@@ -2500,7 +2520,12 @@ pub unsafe fn protect_user_page(
 
     // SAFETY: invlpg flushes TLB entry for specified VA; architecture primitive.
     unsafe { flush_page(virt) };
-    Ok(classify_user_map(prior, new_pte.0))
+    let may_promote = pooled
+        && (virt ^ new_pte.phys_addr()) & (LARGE_LEAF_BYTES - 1) == 0
+        && [0, LARGE_LEAF_PAGES - 1]
+            .iter()
+            .all(|&i| pt.get(i).is_some_and(|e| e.is_present()));
+    Ok((classify_user_map(prior, new_pte.0), may_promote))
 }
 
 /// Translate a user virtual address to its mapped physical address and raw PTE.

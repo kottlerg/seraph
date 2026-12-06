@@ -409,7 +409,8 @@ address space, and needs no `AddressSpace` capability. A write to a page the thr
 read-only (its text) is refused unless asked for; refused outright on a page mapped through a
 capability with neither Write nor Execute (a firmware table, a page lent read-only), whose
 contents no capability lets the holder change or run (§ Memory); and refused outright on a frame
-mapped more than once, which could be another process's.
+mapped more than once, which could be another process's, or marked as shared text by its mapper,
+which any process may map later.
 
 ### CSpace
 

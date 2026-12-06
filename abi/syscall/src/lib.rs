@@ -1448,6 +1448,16 @@ pub const MAP_FROM_CAP: u64 = 0;
 /// too.
 pub const MAP_READ: u64 = 0x1;
 
+/// `SYS_MEM_MAP` flag: mark the mapped frames as shared text. A
+/// `SYS_THREAD_WRITE_MEM` text write to a read-only page whose frame carries
+/// the mark is refused, however many mappings the frame has; the mark lasts
+/// until the frame's last mapping is removed (`core/kernel/docs/syscalls.md`
+/// § `SYS_MEM_MAP` (16)). Not a permission: with no permission bit beside it
+/// the permissions derive from the Memory cap as for [`MAP_FROM_CAP`]. Bit 8,
+/// apart from the permission bits, which share the Memory rights layout.
+/// `SYS_MEM_PROTECT` refuses it.
+pub const MAP_SHARED_TEXT: u64 = 1 << 8;
+
 // ── Unmap flags ──────────────────────────────────────────────────────────────
 
 /// `SYS_MEM_UNMAP` flags (arg3): reclaim intermediate page tables.
@@ -2099,7 +2109,8 @@ pub const MAX_THREAD_MEM_COPY: usize = 4096;
 /// mapping does not make writable, such as its text, for a software
 /// breakpoint. The kernel writes through its own mapping of the frame and
 /// refuses a frame mapped more than once (another mapping could be another
-/// process's view of shared text) and refuses a page mapped through a capability
+/// process's view of shared text) or marked as shared text
+/// ([`MAP_SHARED_TEXT`]), and refuses a page mapped through a capability
 /// carrying neither WRITE nor EXECUTE. Every `SYS_THREAD_WRITE_MEM`, with the flag
 /// or without, then makes instruction fetch on every hart see the write
 /// (`docs/fault-handling.md` § Debugging).

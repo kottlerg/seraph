@@ -86,17 +86,17 @@ pub use syscall_abi::{
     EXIT_FAULT_BASE, EXIT_KILLED, EXIT_VOLUNTARY, IPC_REPLY_TRANSFER_FAILED, IRQ_MODE_ACTIVE_LOW,
     IRQ_MODE_LEVEL, IRQ_MODE_MASK, KLOG_FLAG_TRUNCATED, KLOG_HEADER_BYTES, KLOG_LINE_MAX,
     KLOG_READ_MAX, KLOG_RECORD_MAX, KLOG_STALL_MS, KernelLogRecord, KernelLogRecords,
-    MAP_EXECUTABLE, MAP_FROM_CAP, MAP_READ, MAP_WRITABLE, MAX_ENTROPY_CONTRIBUTE_LEN,
-    MAX_GETRANDOM_LEN, MAX_HARVEST_PAGES, MSG_REGS_DATA_MAX, RIGHTS_ALL, RIGHTS_AS_CONTROL,
-    RIGHTS_AS_MAP, RIGHTS_AS_READ, RIGHTS_CS_ALL, RIGHTS_CS_DELETE, RIGHTS_CS_DERIVE,
-    RIGHTS_CS_INSERT, RIGHTS_CS_REVOKE, RIGHTS_ENTROPY_CONTRIBUTE, RIGHTS_EP_GRANT,
-    RIGHTS_EP_IDENTIFY, RIGHTS_EP_RECEIVE, RIGHTS_EP_SEND, RIGHTS_EP_SEND_GRANT, RIGHTS_EQ_POST,
-    RIGHTS_EQ_RECV, RIGHTS_IOPORT_USE, RIGHTS_IRQ_MINT, RIGHTS_IRQ_NOTIFY, RIGHTS_KLOG_READ,
-    RIGHTS_MEM_EXECUTE, RIGHTS_MEM_MAP, RIGHTS_MEM_MAP_RW, RIGHTS_MEM_MAP_RX, RIGHTS_MEM_PHYS,
-    RIGHTS_MEM_RETYPE, RIGHTS_MEM_WRITE, RIGHTS_MMIO_MAP, RIGHTS_MMIO_WRITE, RIGHTS_NTF_NOTIFY,
-    RIGHTS_NTF_WAIT, RIGHTS_PMU_CONFIGURE, RIGHTS_SBI_BASE, RIGHTS_SBI_CPPC, RIGHTS_SBI_RESET,
-    RIGHTS_THREAD, RIGHTS_THREAD_CONTROL, RIGHTS_THREAD_OBSERVE, RIGHTS_THREAD_UPCALL,
-    RIGHTS_WS_MODIFY, RIGHTS_WS_WAIT, WAIT_TRY_ONCE,
+    MAP_EXECUTABLE, MAP_FROM_CAP, MAP_READ, MAP_SHARED_TEXT, MAP_WRITABLE,
+    MAX_ENTROPY_CONTRIBUTE_LEN, MAX_GETRANDOM_LEN, MAX_HARVEST_PAGES, MSG_REGS_DATA_MAX,
+    RIGHTS_ALL, RIGHTS_AS_CONTROL, RIGHTS_AS_MAP, RIGHTS_AS_READ, RIGHTS_CS_ALL, RIGHTS_CS_DELETE,
+    RIGHTS_CS_DERIVE, RIGHTS_CS_INSERT, RIGHTS_CS_REVOKE, RIGHTS_ENTROPY_CONTRIBUTE,
+    RIGHTS_EP_GRANT, RIGHTS_EP_IDENTIFY, RIGHTS_EP_RECEIVE, RIGHTS_EP_SEND, RIGHTS_EP_SEND_GRANT,
+    RIGHTS_EQ_POST, RIGHTS_EQ_RECV, RIGHTS_IOPORT_USE, RIGHTS_IRQ_MINT, RIGHTS_IRQ_NOTIFY,
+    RIGHTS_KLOG_READ, RIGHTS_MEM_EXECUTE, RIGHTS_MEM_MAP, RIGHTS_MEM_MAP_RW, RIGHTS_MEM_MAP_RX,
+    RIGHTS_MEM_PHYS, RIGHTS_MEM_RETYPE, RIGHTS_MEM_WRITE, RIGHTS_MMIO_MAP, RIGHTS_MMIO_WRITE,
+    RIGHTS_NTF_NOTIFY, RIGHTS_NTF_WAIT, RIGHTS_PMU_CONFIGURE, RIGHTS_SBI_BASE, RIGHTS_SBI_CPPC,
+    RIGHTS_SBI_RESET, RIGHTS_THREAD, RIGHTS_THREAD_CONTROL, RIGHTS_THREAD_OBSERVE,
+    RIGHTS_THREAD_UPCALL, RIGHTS_WS_MODIFY, RIGHTS_WS_WAIT, WAIT_TRY_ONCE,
 };
 pub use syscall_abi::{
     EXT_REGS_RISCV64_F0_OFFSET, EXT_REGS_RISCV64_FCSR_OFFSET, EXT_REGS_RISCV64_V0_OFFSET,
@@ -865,8 +865,11 @@ pub fn cap_create_thread(
 /// - `page_count`: number of pages to map.
 /// - `prot_bits`: explicit permission bits (bit 0 = READ, bit 1 = WRITE,
 ///   bit 2 = EXECUTE; bit 0 grants nothing of its own but makes a read-only
-///   request non-zero). Must be a subset of the Memory cap's rights. If zero,
-///   permissions are derived from the Memory cap's rights directly.
+///   request non-zero). Must be a subset of the Memory cap's rights. If no
+///   permission bit is set, permissions are derived from the Memory cap's
+///   rights directly. `MAP_SHARED_TEXT` (bit 8) may join them: it marks the
+///   mapped frames as shared text, so a text write to them is refused until
+///   their last mapping goes. Any other bit is refused.
 ///
 /// W^X is enforced: WRITE and EXECUTE may not both be set. A page already
 /// mapped in the span is remapped to the new frame. The range may not reach
@@ -892,12 +895,13 @@ pub fn cap_create_thread(
 /// # Errors
 /// Returns a negative `i64` error code: `InvalidAddress` (`virt` unaligned,
 /// non-canonical, below `USER_VA_FLOOR`, or the range leaves the user half),
-/// `InvalidArgument` (zero page count, overflow, the range runs past the
-/// memory region, or `offset_pages` lies below the retype cursor),
+/// `InvalidArgument` (`prot_bits` sets an unknown bit, zero page count,
+/// overflow, the range runs past the memory region, or `offset_pages` lies
+/// below the retype cursor),
 /// `InvalidCapability` (also when `memory_cap` is revoked or deleted while
 /// the call runs), `InsufficientRights` (requested permissions exceed the
 /// cap's rights), `WxViolation`, or `OutOfMemory` (page-table
-/// allocation, or a frame already named by `u32::MAX` user mappings).
+/// allocation, or a frame already named by 2^31 - 1 user mappings).
 #[inline]
 pub unsafe fn mem_map(
     memory_cap: u64,
@@ -1000,7 +1004,8 @@ pub unsafe fn mem_unmap_reclaim(aspace_cap: u64, virt: u64, page_count: u64) -> 
 /// Change permission flags on `page_count` existing mappings in `aspace_cap`.
 ///
 /// `memory_cap` authorises the requested permissions: they must be a subset of
-/// the Memory cap's rights. `prot` encoding: bit 1 = WRITE, bit 2 = EXECUTE.
+/// the Memory cap's rights. `prot` encoding: bit 1 = WRITE, bit 2 = EXECUTE;
+/// bit 0 (READ) grants nothing, and any other bit is refused.
 /// Each page is also bounded by the WRITE and EXECUTE rights of the cap that
 /// mapped it: a page mapped through a Map-only cap stays read-only, and an
 /// `mmio_map` page never becomes executable. W^X is enforced. Returns an
@@ -1019,8 +1024,9 @@ pub unsafe fn mem_unmap_reclaim(aspace_cap: u64, virt: u64, page_count: u64) -> 
 /// Returns a negative `i64` error code: `InvalidAddress` (`virt` unaligned,
 /// below `USER_VA_FLOOR`, the range leaves the user half, or a page in it is
 /// not mapped),
-/// `InvalidArgument` (zero page count, overflow, or no free frame during the
-/// page-table walk), `WxViolation`, `InvalidCapability`, or
+/// `InvalidArgument` (`prot` sets a bit other than READ, WRITE and EXECUTE,
+/// zero page count, overflow, or no free frame during the page-table walk),
+/// `WxViolation`, `InvalidCapability`, or
 /// `InsufficientRights` (requested permissions exceed the cap's rights or
 /// those of the cap that mapped a page; earlier pages stay changed).
 #[inline]

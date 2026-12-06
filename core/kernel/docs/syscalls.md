@@ -1544,17 +1544,30 @@ Map pages from a physical memory capability into an address space.
 | 2 | `virt` | Virtual address to map at (page-aligned, user range) |
 | 3 | `offset_pages` | Page offset into the frame |
 | 4 | `page_count` | Number of pages to map (nonzero) |
-| 5 | `prot_bits` | Protection bits: bit 0 = READ, bit 1 = WRITE, bit 2 = EXECUTE. If zero, derived from memory cap rights |
+| 5 | `prot_bits` | Protection bits: bit 0 = READ, bit 1 = WRITE, bit 2 = EXECUTE; if none of them is set, derived from memory cap rights. Bit 8 = `MAP_SHARED_TEXT`, the shared-text mark. Any other bit is refused |
 
 **Return:** `rax`/`a0`: 0 on success; `SyscallError` on failure.
 
-If `prot_bits` is nonzero, the requested permissions must be a subset of the memory
+If `prot_bits` sets a permission bit, the requested permissions must be a subset of the memory
 cap's rights. W^X is enforced: WRITE and EXECUTE may not both be set. Bit 0 (READ)
 carries no permission of its own; it makes an otherwise-empty read-only request
-nonzero so the explicit path is taken instead of deriving from the cap's rights.
+explicit, so that path is taken instead of deriving from the cap's rights.
 
-If `prot_bits` is zero, permissions are derived from the memory cap's rights directly.
-This fails with `WxViolation` if the memory cap has both WRITE and EXECUTE rights.
+If `prot_bits` sets no permission bit, permissions are derived from the memory cap's rights
+directly. This fails with `WxViolation` if the memory cap has both WRITE and EXECUTE rights.
+
+`MAP_SHARED_TEXT` marks every frame the call maps as shared text: a `SYS_THREAD_WRITE_MEM` text
+write to a read-only page whose frame carries the mark is refused, however many mappings the frame
+has, and the mark lasts until the frame's last mapping is removed, whatever flags its other
+mappings were made with. A mapper passes it for a frame other processes may map later, such as a
+page of a shared image, which a process's own thread capability must not patch while it alone maps
+it. The flag only restricts, so any mapper may pass it; it is not a permission, and it does not
+make the derivation above take `prot_bits` as explicit. The frames are marked once every check has
+passed and before the first page is mapped, so a call a check refuses marks nothing; one that runs
+out of memory partway, leaving the pages before the failing one mapped, leaves the mark on each
+frame of its range that a mapping still holds (see
+[memory-internals.md § Frame Map Table](memory-internals.md#frame-map-table-mmframe_maprs),
+Shared-text mark).
 
 Each page records the memory cap's WRITE and EXECUTE rights, whatever `prot_bits` asks for: the
 most a later `SYS_MEM_PROTECT` may make of the page, and what a `THREAD_MEM_TEXT` write of
@@ -1585,12 +1598,14 @@ followed by a mappings count that includes it (see
 **Capability requirements:** `memory_cap` (Map), `aspace_cap` (Map).
 
 **Errors:** `InvalidAddress` (unaligned `virt`, non-canonical address, `virt` below
-`USER_VA_FLOOR`, or mapping range leaves the user half), `InvalidArgument` (zero page count,
+`USER_VA_FLOOR`, or mapping range leaves the user half), `InvalidArgument` (`prot_bits` sets a
+bit other than READ, WRITE, EXECUTE and `MAP_SHARED_TEXT`, checked before the capabilities; zero
+page count,
 size/offset overflow, `offset_pages` + `page_count` past the end of the memory cap's region, or
 `offset_pages` below the page-rounded retype bump cursor), `InvalidCapability` (also:
 `memory_cap` revoked or deleted while the call runs), `InsufficientRights` (requested prot
 exceeds cap rights), `WxViolation` (both WRITE and EXECUTE requested), `OutOfMemory` (page table
-allocation failure, or a frame already named by `u32::MAX` user mappings).
+allocation failure, or a frame already named by 2^31 - 1 user mappings).
 
 ---
 
@@ -1634,7 +1649,7 @@ physical addresses.
 | 1 | `aspace_cap` | Address space capability (Map rights) |
 | 2 | `virt` | Virtual address of the mapping (page-aligned, user range) |
 | 3 | `page_count` | Number of pages to reprotect (nonzero) |
-| 4 | `prot_bits` | New protection bits: bit 1 = WRITE, bit 2 = EXECUTE |
+| 4 | `prot_bits` | New protection bits: bit 1 = WRITE, bit 2 = EXECUTE; bit 0 (READ) grants nothing of its own. Any other bit, `MAP_SHARED_TEXT` included, is refused |
 
 **Return:** `rax`/`a0`: 0 on success; `SyscallError` on failure.
 
@@ -1657,7 +1672,8 @@ writable alias of an executable frame makes the code visible this way (see
 **Capability requirements:** `memory_cap` (Map), `aspace_cap` (Map).
 
 **Errors:** `InvalidAddress` (unaligned `virt`, `virt` below `USER_VA_FLOOR`, range leaves the
-user half, or a page in the range is not mapped), `InvalidArgument` (zero page count, size/range
+user half, or a page in the range is not mapped), `InvalidArgument` (`prot_bits` sets a bit other
+than READ, WRITE and EXECUTE, checked before the capabilities; zero page count, size/range
 overflow, or no free frame during the page-table walk), `WxViolation` (both WRITE and EXECUTE
 requested), `InvalidCapability`, `InsufficientRights` (requested perms exceed `memory_cap`
 rights, or a page's mapping capability lacks WRITE or EXECUTE the request asks for).
@@ -2727,13 +2743,15 @@ then pins the address space as
 `[va, va + len)` before it writes any: each MUST be mapped by a 4 KiB user leaf of normal memory
 whose frame lies below the top of RAM, and either writable by the thread, or read-only with
 `THREAD_MEM_TEXT` set, mapped through a capability that carried WRITE or EXECUTE, and the page's
-frame mapped exactly once across every address space. The write is all or nothing. A read-only
+frame mapped exactly once across every address space and not marked as shared text (§ `SYS_MEM_MAP`
+(16), `MAP_SHARED_TEXT`). The write is all or nothing. A read-only
 page needs the flag so that a write to text, such as a software breakpoint, is asked for; a
 mapping capability with WRITE or EXECUTE, since one with neither (a firmware table, a page lent
 read-only) gave its holder no right to change or run what the page holds (see
-[memory-internals.md § Leaf Grant](memory-internals.md#leaf-grant)); and its frame mapped once,
-since a frame mapped elsewhere too may be another process's text or data, which the write would
-change through this thread's capability. procmgr's ELF loader maps text through an Execute-bearing
+[memory-internals.md § Leaf Grant](memory-internals.md#leaf-grant)); and its frame mapped once and
+unmarked, since a frame mapped elsewhere too may be another process's text or data, and a marked
+frame is text its mapper shares with any process that maps it later, which the write would change
+through this thread's capability. procmgr's ELF loader maps text through an Execute-bearing
 capability ([services/procmgr/README.md](../../../services/procmgr/README.md) § Responsibilities),
 so the text of a process whose image is its own, a private or pinned one, takes the write. Text a
 process shares with the other instances of its binary is mapped more than once and refuses it until
@@ -2755,7 +2773,8 @@ stops the space's threads around a text write
 **Errors:** `InvalidCapability`, `InsufficientRights` (cap lacks Control, or a page is read-only
 and `THREAD_MEM_TEXT` is clear or its mapping capability carried neither WRITE nor EXECUTE),
 `InvalidState` (the thread has exited, has no address space, or
-its address space's teardown has begun, or a read-only page's frame is mapped more than once),
+its address space's teardown has begun, or a read-only page's frame is mapped more than once or
+marked as shared text),
 `InvalidArgument` (`len` 0 or above `MAX_THREAD_MEM_COPY`, or an undefined `flags` bit),
 `InvalidAddress` (as for `SYS_THREAD_READ_MEM`; a fault on the buffer is restartable,
 § Restartable Syscalls).

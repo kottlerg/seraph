@@ -48,6 +48,9 @@ pub fn sys_mem_map(tf: UserFrame) -> Result<u64, SyscallError>
 
     // ── Validation ────────────────────────────────────────────────────────────
 
+    // The permission bits and the shared-text flag; any other bit is refused
+    // before the capability.
+    let (prot_bits, shared_text) = split_prot(prot_bits, syscall::MAP_SHARED_TEXT)?;
     // The range lies wholly in the user range, above `USER_VA_FLOOR`; the
     // walk below covers the range clamped as data (`mm::user_page_range`).
     let (virt_base, virt_end) = crate::mm::user_page_range(virt_base, page_count)?;
@@ -206,6 +209,15 @@ pub fn sys_mem_map(tf: UserFrame) -> Result<u64, SyscallError>
     // SAFETY: aso_raw is non-null and valid for the lifetime of the cap.
     unsafe { (*aso_raw).require_create_donation() }?;
 
+    // Every check has passed: mark the frames as shared text before any leaf
+    // names them, under the pins, which keep each count nonzero so the mark
+    // stands until the frame's last mapping goes
+    // (core/kernel/docs/memory-internals.md § Frame Map Table).
+    if shared_text
+    {
+        pins.mark_shared_text();
+    }
+
     let (virts, frames) = (virt_base..virt_end, phys_base..phys_end);
     // SAFETY: `aspace_slot` pins as_ptr and aso_raw for the call; the range
     // is user, its frames those of the Memory cap checked above, pinned.
@@ -281,8 +293,8 @@ unsafe fn map_range(
 }
 
 /// The `(writable, executable)` permissions of a `SYS_MEM_MAP` leaf, per
-/// `core/kernel/docs/syscalls.md` § `SYS_MEM_MAP` (16): `prot_bits` when
-/// non-zero, else the Memory cap's own `rights`.
+/// `core/kernel/docs/syscalls.md` § `SYS_MEM_MAP` (16): the permission bits
+/// `prot_bits` when non-zero, else the Memory cap's own `rights`.
 ///
 /// # Errors
 /// - `InsufficientRights`: `prot_bits` asks for write or execute that
@@ -323,6 +335,29 @@ fn map_permissions(
         return Err(SyscallError::WxViolation);
     }
     Ok((writable, executable))
+}
+
+/// The permission bits of a `SYS_MEM_MAP` or `SYS_MEM_PROTECT` `prot_bits`.
+const PROT_PERMISSIONS: u64 = syscall::MAP_READ | syscall::MAP_WRITABLE | syscall::MAP_EXECUTABLE;
+
+/// The permission bits of `prot_bits`, and whether it sets
+/// `MAP_SHARED_TEXT`. `flags` holds the bits beside the permission bits that
+/// the call takes: `MAP_SHARED_TEXT` for `SYS_MEM_MAP`, none for
+/// `SYS_MEM_PROTECT`.
+///
+/// # Errors
+/// `InvalidArgument`: `prot_bits` sets a bit outside the permission bits
+/// and `flags`.
+fn split_prot(prot_bits: u64, flags: u64) -> Result<(u64, bool), SyscallError>
+{
+    if prot_bits & !(PROT_PERMISSIONS | flags) != 0
+    {
+        return Err(SyscallError::InvalidArgument);
+    }
+    Ok((
+        prot_bits & PROT_PERMISSIONS,
+        prot_bits & syscall::MAP_SHARED_TEXT != 0,
+    ))
 }
 
 /// The Memory rights a `SYS_MEM_MAP` or `SYS_MEM_PROTECT` `prot_bits` asks
@@ -379,6 +414,19 @@ impl FramePins
             pins.pages = pins.pages.saturating_add(1);
         }
         Ok(pins)
+    }
+
+    /// Mark each pinned frame as shared text (`SYS_MEM_MAP` with
+    /// `MAP_SHARED_TEXT`). Each holds this guard's count, so each mark
+    /// stands until the frame's last count is lowered.
+    fn mark_shared_text(&self)
+    {
+        for frame in (self.phys..self.end)
+            .step_by(crate::mm::PAGE_SIZE)
+            .take(self.pages)
+        {
+            crate::mm::frame_map::mark_shared_text(frame);
+        }
     }
 
     /// The direct-map address of the span's first frame, and the span's
@@ -537,6 +585,9 @@ pub fn sys_mem_protect(tf: UserFrame) -> Result<u64, SyscallError>
     // walk below covers the range clamped as data (`mm::user_page_range`).
     let (virt_base, virt_end) = crate::mm::user_page_range(virt_base, page_count)?;
 
+    // The permission bits; any other bit, `MAP_SHARED_TEXT` included, is
+    // refused before the capability.
+    let (prot_bits, _) = split_prot(prot_bits, 0)?;
     // Parse new protection bits (MAP_WRITABLE / MAP_EXECUTABLE share the Memory
     // rights bit positions; asserted in abi/syscall).
     let writable = (prot_bits & syscall::MAP_WRITABLE) != 0;
@@ -2357,11 +2408,47 @@ mod tests
 {
     use super::{
         BatchFailure, STORE_BATCH_PAGES, STORE_STOP_WORK, StoreEnd, copy_spans_check, phys_span,
-        read_lock_order, requested_rights, store_run, store_stops,
+        read_lock_order, requested_rights, split_prot, store_run, store_stops,
     };
     use crate::cap::slot::{MemRights, Rights};
     use crate::percpu::return_work;
     use syscall::SyscallError;
+
+    // Defect caught: a prot bit the kernel does not know taken silently, so a
+    // caller that asks for a restriction the call does not make sees success;
+    // MAP_SHARED_TEXT taken by SYS_MEM_PROTECT, which marks nothing;
+    // or the flag counted as a permission bit, so that the flag alone maps
+    // read-only instead of deriving the permissions from the capability.
+    #[test]
+    fn a_prot_word_takes_its_permission_bits_and_the_flag_its_call_knows()
+    {
+        use syscall::{MAP_EXECUTABLE, MAP_READ, MAP_SHARED_TEXT, MAP_WRITABLE};
+        assert_eq!(split_prot(0, MAP_SHARED_TEXT), Ok((0, false)));
+        assert_eq!(split_prot(MAP_SHARED_TEXT, MAP_SHARED_TEXT), Ok((0, true)));
+        assert_eq!(
+            split_prot(MAP_SHARED_TEXT | MAP_EXECUTABLE | MAP_READ, MAP_SHARED_TEXT),
+            Ok((MAP_EXECUTABLE | MAP_READ, true))
+        );
+        assert_eq!(
+            split_prot(MAP_WRITABLE | MAP_EXECUTABLE, 0),
+            Ok((MAP_WRITABLE | MAP_EXECUTABLE, false))
+        );
+        assert_eq!(
+            split_prot(MAP_SHARED_TEXT, 0),
+            Err(SyscallError::InvalidArgument)
+        );
+        for stray in [1 << 3, 1 << 7, 1 << 9, 1 << 63]
+        {
+            for flags in [0, MAP_SHARED_TEXT]
+            {
+                assert_eq!(
+                    split_prot(stray | MAP_READ, flags),
+                    Err(SyscallError::InvalidArgument),
+                    "{stray:#x}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn requested_rights_are_the_write_and_execute_of_prot_bits_alone()

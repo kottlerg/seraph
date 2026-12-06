@@ -44,6 +44,7 @@ shared/ipc/
     ├── log_query.rs            # Wire format of logd's QUERY_SLOTS and QUERY_HISTORY labels
     ├── log_record.rs           # Log record codec: RecordWriter, Record, key alphabet
     ├── recv_guard.rs           # RecvGuard backoff and EXIT_RECV_WEDGE policy
+    ├── setup_failure.rs        # EXIT_SETUP_FAILED and the exit of a failed setup
     ├── serve.rs                # Reply slot and next_request: a reply sent with the next receive
     ├── <protocol>_labels.rs    # One file per label module (procmgr_labels.rs, ...)
     ├── <protocol>_errors.rs    # One file per error-code module (procmgr_errors.rs, ...)

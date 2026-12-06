@@ -11,9 +11,9 @@
 //! requests on init's bootstrap endpoint to deliver their per-service
 //! capability set.
 
+use crate::BootChild;
 use crate::log_levels::{ArgvEnv, SpawnEnv};
 use crate::logging::{log, log_parts};
-use crate::{BootChild, idle_loop};
 use crate::{module_name, walk};
 use init_log_levels::Service;
 use init_protocol::{CapType, InitInfo};
@@ -1886,7 +1886,7 @@ pub fn phase3_svcmgr_handover(
             LEVEL_EMERGENCY,
             "phase 3: cannot create svcmgr bootstrap endpoint",
         );
-        idle_loop();
+        syscall::thread_exit();
     };
 
     let Some((svcmgr_handle, svcmgr_child)) = create_svcmgr_from_file(
@@ -1900,7 +1900,7 @@ pub fn phase3_svcmgr_handover(
     else
     {
         log(LEVEL_EMERGENCY, "phase 3: svcmgr create failed");
-        idle_loop();
+        syscall::thread_exit();
     };
 
     // Serve svcmgr its handover endowment: the CAPS rounds carry svcmgr's own

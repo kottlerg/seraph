@@ -184,6 +184,7 @@ pub mod recv_pool;
 pub mod restore;
 pub mod serial_transmit;
 pub mod sessiond;
+pub mod setup_failure;
 pub mod shmem;
 pub mod snapshot;
 pub mod startup;
@@ -264,6 +265,7 @@ fn ordered() -> Vec<Phase>
     out.extend_from_slice(procmgr::logd_forward());
     out.extend_from_slice(process_faults::phases());
     out.extend_from_slice(exit_code::phases());
+    out.extend_from_slice(setup_failure::phases());
     out.extend_from_slice(crashd::faults_and_cores());
     out.extend_from_slice(deadline::phases());
     out.extend_from_slice(debugger::phases());

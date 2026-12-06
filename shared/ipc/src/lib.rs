@@ -401,6 +401,8 @@ pub mod log_record;
 
 pub mod recv_guard;
 
+pub mod setup_failure;
+
 pub mod serve;
 
 pub mod bootstrap_errors;

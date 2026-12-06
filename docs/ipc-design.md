@@ -340,7 +340,8 @@ CSpace — bounded self-recovery. Unsupervised processes die loudly instead of s
 
 The voluntary exit-code space is flat and has no central registry: ruststd reserves
 `0x0F01..=0x0F02` for startup-infrastructure failures; `EXIT_RECV_WEDGE` (`0x0F10`) starts the
-shared/ipc policy block.
+shared/ipc policy block, and `EXIT_SETUP_FAILED` (`0x0F11`), the exit of a service or driver whose
+setup failed ([Supervision § Setup Failure](supervision.md#setup-failure)), follows it.
 
 ---
 

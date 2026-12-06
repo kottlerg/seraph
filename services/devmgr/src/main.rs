@@ -85,10 +85,11 @@ fn main() -> !
     declare_no_core(info.procmgr_endpoint, ipc_buf);
     refuse_translatable_aspace(info.self_aspace);
 
+    // `bootstrap_caps` has logged why it failed.
     let Some(mut caps) = caps::bootstrap_caps(info, ipc_buf)
     else
     {
-        syscall::thread_exit();
+        ipc::setup_failure::exit();
     };
 
     std::os::seraph::log!(
@@ -131,7 +132,7 @@ fn main() -> !
     if caps.registry_ep == 0
     {
         std::os::seraph::log!(emergency: "FATAL: no registry endpoint injected");
-        halt_loop();
+        ipc::setup_failure::exit();
     }
 
     // The drivers the registry serves, by class and instance ordinal, each
@@ -152,7 +153,7 @@ fn main() -> !
     if caps.dma.is_none()
     {
         std::os::seraph::log!(emergency: "FATAL: no DMA service");
-        halt_loop();
+        ipc::setup_failure::exit();
     }
 
     // The IOMMU driver, spawned and settled before any DMA-capable driver:
@@ -269,7 +270,7 @@ fn main() -> !
 /// device record (a record is bound at most once, by whichever pass binds
 /// it) and the IOMMU driver. The watch's first death queue is sized to both
 /// death observers of each; a driver past them, as a record appended later
-/// gets, binds on a further queue (`settle::DriverWatch::new`). Halts,
+/// gets, binds on a further queue (`settle::DriverWatch::new`). Exits,
 /// logged, when the watch cannot be made.
 fn driver_watch(records: &bind::Records) -> settle::DriverWatch
 {
@@ -278,7 +279,7 @@ fn driver_watch(records: &bind::Records) -> settle::DriverWatch
     else
     {
         std::os::seraph::log!(emergency: "FATAL: no driver death watch");
-        halt_loop();
+        ipc::setup_failure::exit();
     };
     watch
 }
@@ -288,7 +289,7 @@ fn driver_watch(records: &bind::Records) -> settle::DriverWatch
 /// PCI Express hotplug slots the scan found, and whether the platform
 /// description table grants native control of them: `None` when no boot
 /// module's table matched, the tables then being read from the root
-/// filesystem. Halts, logged, when no window is scanned or the records
+/// filesystem. Exits, logged, when no window is scanned or the records
 /// cannot be held.
 fn enumerate_records(
     caps: &mut caps::DevmgrCaps,
@@ -311,7 +312,7 @@ fn enumerate_records(
     if windows_scanned == 0
     {
         std::os::seraph::log!(emergency: "FATAL: no PCI ECAM window found");
-        halt_loop();
+        ipc::setup_failure::exit();
     }
     std::os::seraph::log!(
         "PCI functions found: {} in {} ECAM windows",
@@ -333,7 +334,7 @@ fn enumerate_records(
     else
     {
         std::os::seraph::log!(emergency: "FATAL: no memory for the device records");
-        halt_loop();
+        ipc::setup_failure::exit();
     };
     (records, modules, slots, platform_grant)
 }
@@ -350,7 +351,7 @@ fn now_ns() -> u64
 /// Start the registry's workers and let them receive: the
 /// [`REGISTRY_WORKERS`] threads of a [`recv_pool::RecvPool`] on the registry
 /// endpoint, each serving its requests with [`Registry::handle`], which first
-/// holds devmgr's `CSpace` headroom ([`headroom::hold`]). Halts,
+/// holds devmgr's `CSpace` headroom ([`headroom::hold`]). Exits,
 /// logged, when none can be started; fewer serve, logged, when some cannot.
 fn start_registry_workers(registry: &Arc<Registry>)
 {
@@ -377,7 +378,7 @@ fn start_registry_workers(registry: &Arc<Registry>)
         Err(e) =>
         {
             std::os::seraph::log!(emergency: "FATAL: no registry worker started, err={}", e.error);
-            halt_loop();
+            ipc::setup_failure::exit();
         }
     }
     pool.open();
@@ -3150,7 +3151,7 @@ fn retry_driver(
     registry.finish_job(|_| ());
 }
 
-/// Halt when devmgr's own address space cap carries `RIGHTS_AS_READ`, or
+/// Exit when devmgr's own address space cap carries `RIGHTS_AS_READ`, or
 /// its rights cannot be read: procmgr mints every child's address space
 /// without the right, a phys-class child's included, so no process translates
 /// a child's pages (services/devmgr/docs/responsibilities.md § Capabilities
@@ -3166,20 +3167,12 @@ fn refuse_translatable_aspace(self_aspace: u64)
         Ok(_) =>
         {
             std::os::seraph::log!(emergency: "FATAL: own address space carries RIGHTS_AS_READ");
-            halt_loop();
+            ipc::setup_failure::exit();
         }
         Err(e) =>
         {
             std::os::seraph::log!(emergency: "FATAL: own address space rights unreadable, err={e}");
-            halt_loop();
+            ipc::setup_failure::exit();
         }
-    }
-}
-
-fn halt_loop() -> !
-{
-    loop
-    {
-        let _ = syscall::thread_yield();
     }
 }

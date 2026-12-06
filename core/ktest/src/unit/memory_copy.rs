@@ -27,7 +27,7 @@ use syscall::{
     memory_copy_all, memory_merge, memory_split,
 };
 use syscall_abi::{
-    CAP_INFO_MEMORY_SIZE, MAP_WRITABLE, PAGE_SIZE, RIGHTS_MEM_MAP, RIGHTS_MEM_MAP_RW,
+    CAP_INFO_MEMORY_SIZE, MAP_READ, MAP_WRITABLE, PAGE_SIZE, RIGHTS_MEM_MAP, RIGHTS_MEM_MAP_RW,
     RIGHTS_MEM_WRITE, SyscallError,
 };
 
@@ -367,7 +367,7 @@ pub fn a_freed_retype_reads_as_a_mapping_does(ctx: &TestContext) -> TestResult
     // SAFETY: as in copy.
     unsafe { memory_copy_all(dst.cap, 0, PIECE_PAGES, src.cap, 0) }
         .map_err(|_| "memory_copy: a copy of the freed pages failed")?;
-    src.map(PIECE_PAGES, 0)?;
+    src.map(PIECE_PAGES, MAP_READ)?;
     for page in 0..PIECE_PAGES
     {
         if (0..PAGE_WORDS).any(|i| dst.word(page, i) != src.word(page, i))

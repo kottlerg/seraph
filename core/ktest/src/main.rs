@@ -607,7 +607,7 @@ fn spare_ram_slots(info: &init_protocol::InitInfo) -> core::ops::Range<u64>
 /// as init, before it makes any capability body: the kernel seeds that
 /// `CSpace` only with the slots init uses and the one arena page init spends
 /// before it funds itself (`ROOT_CSPACE_BODY_PAGES`, core/kernel/src/cap/mod.rs).
-/// ktest's bodies are `frame_pool`'s 64 permanent splits, the I/O-port
+/// ktest's bodies are `frame_pool`'s at most 65 permanent splits, the I/O-port
 /// subdivider's splits, the binding tables on x86-64
 /// (`syscall_abi::IOPORT_BINDING_TABLE_PAGES` each: the main thread's, for
 /// the serial port, and, while `stress::irq_route_delete_race` runs, its

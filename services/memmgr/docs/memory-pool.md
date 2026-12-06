@@ -1116,9 +1116,10 @@ have taken it from the queue (IPC Design § Multi-threaded servers). The checks 
 state with a holder left to tell, or an object queued for retirement; a job slot marked done, or a
 clock slice due (the clock runs and `SWEEP_INTERVAL_US` has passed since the last); a change of the
 level or an opening of the draw room, or a pressure pass still running; a cache below its refill
-mark at `NORMAL` (§ Per-CPU caches, Refill); a slot cache below its mark at `NORMAL` with too few
-free arena slots to fill it, whose work is the arena's growth; the headroom or the growth budget
-low enough to call for a top-up.
+mark at `NORMAL` (§ Per-CPU caches, Refill); a slot cache below its refill mark at `NORMAL`
+(§ Metadata Arena: `SLOT_CACHE_MARK` after a fault or no request, `SLOT_CACHE_SLOTS` after another
+request) with too few free arena slots to fill it, whose work is the arena's growth; the headroom
+or the growth budget low enough to call for a top-up.
 A reply that rides the receive therefore waits behind the request's own handling and, past it, only
 these checks (an atomic
 load per job slot, a clock read while the clock runs, after an exclusive hold the three `cap_info`

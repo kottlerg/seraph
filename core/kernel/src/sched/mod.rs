@@ -11607,7 +11607,7 @@ unsafe fn tick_switch(cpu: usize, requeue: Requeue)
 /// Whether this CPU's running thread is marked to leave it
 /// ([`current_marked_to_leave`]: stopped, exited, held, or moved by its
 /// affinity). A direct-map store reads it between batches
-/// (`syscall::mem::store_pages`) and ends the call on it, so the stop, hold or
+/// (`syscall::mem::store_stop`) and ends the call on it, so the stop, hold or
 /// move that marked the thread waits for one batch, not the whole call.
 ///
 /// # Safety
@@ -11634,7 +11634,7 @@ pub(crate) unsafe fn current_leaves_cpu() -> bool
 /// and links the moved one on its new CPU, as at the tick; returns whether it
 /// rescheduled. A syscall's return work calls it for a set
 /// `percpu::return_work::STOPPED`, which a direct-map store posts when it
-/// ends between batches for the mark (`syscall::mem::store_pages`), so the
+/// ends between batches for the mark (`syscall::mem::store_stop`), so the
 /// stop, hold or move completes at the call's return. Does nothing during the
 /// BSP boot transient or while preemption is disabled, as
 /// [`preempt_outranked`] does, or for the idle thread.

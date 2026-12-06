@@ -464,19 +464,18 @@ bits of the queues above `current_level`'s, is written with it by the same CPU a
 the dispatch's first under `lock`, which leaves it as it was until the flip, and by
 `sys_thread_set_priority` on any CPU, with every bit only, under the
 running thread's `sched_lock`; it is read by `outranked`, by its own CPU at its returns to user
-mode ([scheduler.md](scheduler.md) § Wake Preemption) and between two batches of a `SYS_MEMORY_ZERO`
-or a `SYS_MEMORY_WRITE`, and by the CPU that links a thread on it or moves a queued thread's level
-there (`link`, `relink`), under its `lock` (§ Return Work). `saved_lock_flags` is the interrupt word
-an
-all-CPU-locks holder parks while it holds that CPU's lock (`lock_saving_flags`,
-`unlock_saved_flags`). `idle_pull_candidate`, the idle pull's confirmation sample,
-`idle_pull_episode`, the backlog episode that sample read, `idle_pull_held`, whether the previous
-idle tick held it for a busy SMT sibling, `idle_pull_cursor`, where its scan starts, and
-`balance_cursor`, where a busy CPU's empty-queue scan starts ([scheduler.md](scheduler.md) § Load
-Balancing, § SMT Awareness), are written and read only by their own CPU's `timer_tick`, after
-`sched::init` sets the cursors at boot. `wake_cursor`, where the placement scans of the wakes a
-CPU makes start, is written and read only by the placements of wakes made on that CPU. The CPU's
-idle wake word, which sits in its own per-CPU slab
+mode ([scheduler.md](scheduler.md) § Wake Preemption) and between two batches of a
+`SYS_MEMORY_ZERO`, a `SYS_MEMORY_WRITE` or a `SYS_MEMORY_COPY`, and by the CPU that links a thread
+on it or moves a queued thread's level there (`link`, `relink`), under its `lock` (§ Return Work).
+`saved_lock_flags` is the interrupt word an all-CPU-locks holder parks while it holds that CPU's
+lock (`lock_saving_flags`, `unlock_saved_flags`). `idle_pull_candidate`, the idle pull's
+confirmation sample, `idle_pull_episode`, the backlog episode that sample read, `idle_pull_held`,
+whether the previous idle tick held it for a busy SMT sibling, `idle_pull_cursor`, where its scan
+starts, and `balance_cursor`, where a busy CPU's empty-queue scan starts
+([scheduler.md](scheduler.md) § Load Balancing, § SMT Awareness), are written and read only by their
+own CPU's `timer_tick`, after `sched::init` sets the cursors at boot. `wake_cursor`, where the
+placement scans of the wakes a CPU makes start, is written and read only by the placements of wakes
+made on that CPU. The CPU's idle wake word, which sits in its own per-CPU slab
 (`sched::IDLE_WAKES_PTR`, read through `sched::idle_wake_for`) beside the scheduler rather than in
 it, is owned by no lock: its idle thread sets and clears its flag, and any CPU's `wake_idle_cpu`
 clears it, each with a read-modify-write (§ Wake Protocol Invariants, invariant 4).
@@ -533,9 +532,9 @@ and its kept-page sort and release, the windows of a death-observer chain's rele
 space's frame release and of an Mmio object's mapping withdrawal, the windows of an exiting
 thread's death posts, the windows between a registry walk's batches (`thread_registry::for_each`)
 and between a multi-waiter drain's batches (`ipc::drain_in_batches`), the windows between the
-batches of a `SYS_MEMORY_ZERO` or a `SYS_MEMORY_WRITE` (`store_pages`), the windows between the
-batches of retype's free clear (`FreedClear` in `cap/retype.rs`), and the windows between the
-derivation-lock holds of
+batches of a `SYS_MEMORY_ZERO`, a `SYS_MEMORY_WRITE` or a `SYS_MEMORY_COPY` (`store_stop`), the
+windows between the batches of retype's free clear (`FreedClear` in `cap/retype.rs`), and the
+windows between the derivation-lock holds of
 revocation, deletion, the range splits, a move, and the teardown drain
 (`interrupt_window` in `cap/object.rs`, through
 `DerivationLock::write_unlock_between_batches` for the last) — runs
@@ -553,9 +552,18 @@ lock kind, a debug build halts, and the idle exemption asserts the zero
 slice it rests on. Their order, outermost first: `DERIVATION_LOCK` → the
 `MemoryObject` write lock(s) of a split or merge (two in pointer order) → the
 SEED `MemoryObject` read lock taken by a retype allocation or free → that
-object's retype-allocator lock. The `CSpace` spinlock is taken after the
+object's retype-allocator lock. A `SYS_MEMORY_COPY` batch holds the read locks of its source's
+and its destination's `MemoryObject` together, taken in the same pointer order as a merge's two
+write locks, and one lock when both are the same object; a reader waits only for a writer that
+holds the lock, never for one that waits, so the pair could close a cycle only with a merge that
+holds the lower object's write lock and waits for the higher one's, which the order rules out.
+The `CSpace` spinlock is taken after the
 object locks by the split and merge paths and inside the derivation lock by
-every tree edit that frees or inserts a slot. The pool locks are innermost:
+every tree edit that frees or inserts a slot. A slot's read section
+([capability-internals.md § Lockless Lookup](capability-internals.md#lockless-lookup)) is
+innermost of all: a lookup enters it with interrupts masked, takes nothing inside it and leaves
+after a bounded few operations, and a free waits on it under the `CSpace` spinlock. The pool locks
+are innermost among the locks:
 the wrapper pool locks inside the `CSpace` spinlock for leaf growth, inside
 `pt_lock` for pooled page-table frames, alone on the augment path, inside
 `DERIVATION_LOCK` and a split's `MemoryObject` write lock, or alone, for a
@@ -1271,7 +1279,7 @@ its own state as it did before the word existed. A bit says only that a check ma
 
 | Bit | Producer | CPU it posts |
 |---|---|---|
-| `STOPPED` | `commit_state_under_all_locks` committing `Exited`, and `dealloc_object(Thread)`'s `Exited` write, for a thread `current` on a CPU; a `SYS_MEMORY_ZERO` or `SYS_MEMORY_WRITE` that ends early with its caller marked to leave its CPU (`syscall::mem::store_pages`, below) | that CPU, found under every CPU lock; its own |
+| `STOPPED` | `commit_state_under_all_locks` committing `Exited`, and `dealloc_object(Thread)`'s `Exited` write, for a thread `current` on a CPU; a `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` or `SYS_MEMORY_COPY` that ends early with its caller marked to leave its CPU (`syscall::mem::store_stop`, below) | that CPU, found under every CPU lock; its own |
 | `RECLAIM` | `cap::object::push_deferred_reclaim` | its own |
 | `SOLE_REF` | a decrement that marks the sole-reference table or fires its observers (`KernelObjectHeader::dec_ref`), a drain pass that leaves work, and the timer tick while the table has work (`sched::timer_tick`) | its own |
 | `UPCALL_SYSCALL`, `UPCALL_ANY` | `ipc::upcall::post` for a `Running`, unmasked target; `schedule()`'s dispatch of a thread with an unmasked upcall pending; the unmask (`upcall::set_mask`) | the target's `preferred_cpu`; the dispatching CPU; its own |
@@ -1296,20 +1304,20 @@ The return points and the bits they handle:
   and `PREEMPT` (`AT_EXCEPTION`): the counter-read grant and the preemption decision, and the
   interrupt return's work after a reschedule.
 
-Two syscalls read the word before their return: `SYS_MEMORY_ZERO` and `SYS_MEMORY_WRITE`, whose
-length the caller chooses, make the one-load test between two of their batches, after an interrupt
-window, and end the call when `STOPPED`, `UPCALL_SYSCALL`, `UPCALL_ANY` or `RUN_LIMIT` is set, or
-when `PREEMPT` is set and `PerCpuScheduler::outranked` or `PerCpuScheduler::owes_displacement`
-holds, the tests the preemption decision makes (a queued thread outranks the caller, or a
-displacement request names it; [scheduler.md](scheduler.md) § Wake Preemption): a riscv64
-shootdown IPI posts `PREEMPT` too, and ends no call (`syscall::mem::store_pages`;
-[syscalls.md](syscalls.md) § `SYS_MEMORY_ZERO` (79), § `SYS_MEMORY_WRITE` (83)). They also end it
-when the caller is marked to leave its CPU (`sched::current_leaves_cpu`, the test the tick makes:
-`Stopped`, held, or moved by its hard affinity), which posts no bit, and then post `STOPPED`
-themselves, whatever else ends the call, so the syscall's return reschedules the caller
-(`sched::leave_if_marked`) and the stop, hold or move completes there rather than at the caller's
-next tick. They clear nothing, so the syscall's return
-that follows takes the bits and runs their checks.
+Three syscalls read the word before their return: `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` and
+`SYS_MEMORY_COPY`, whose length the caller chooses, make the one-load test between two of their
+batches, after an interrupt window, and end the call when `STOPPED`, `UPCALL_SYSCALL`, `UPCALL_ANY`
+or `RUN_LIMIT` is set, or when `PREEMPT` is set and `PerCpuScheduler::outranked` or
+`PerCpuScheduler::owes_displacement` holds, the tests the preemption decision makes (a queued thread
+outranks the caller, or a displacement request names it; [scheduler.md](scheduler.md) § Wake
+Preemption): a riscv64 shootdown IPI posts `PREEMPT` too, and ends no call
+(`syscall::mem::store_stop`; [syscalls.md](syscalls.md) § `SYS_MEMORY_ZERO` (79),
+§ `SYS_MEMORY_WRITE` (83), § `SYS_MEMORY_COPY` (84)). They also end it when the caller is marked to
+leave its CPU (`sched::current_leaves_cpu`, the test the tick makes: `Stopped`, held, or moved by
+its hard affinity), which posts no bit, and then post `STOPPED` themselves, whatever else ends the
+call, so the syscall's return reschedules the caller (`sched::leave_if_marked`) and the stop, hold
+or move completes there rather than at the caller's next tick. They clear nothing, so the syscall's
+return that follows takes the bits and runs their checks.
 
 Rules:
 
@@ -2182,8 +2190,8 @@ take no lock:
 - `backlog` (Acquire load of the mask, then a Relaxed load of the episode): another CPU's idle
   pull, in its scan and its confirmation; its re-check under both CPUs' locks reads it exactly.
 - `outranked` (Relaxed): the owning CPU alone, with interrupts masked, at a return to user mode
-  and between two batches of a `SYS_MEMORY_ZERO` or a `SYS_MEMORY_WRITE`
-  (`syscall::mem::store_pages`, after an interrupt window, when `PREEMPT` is set).
+  and between two batches of a `SYS_MEMORY_ZERO`, a `SYS_MEMORY_WRITE` or a `SYS_MEMORY_COPY`
+  (`syscall::mem::store_stop`, after an interrupt window, when `PREEMPT` is set).
 - `has_queued_thread` (Relaxed), through `has_no_work`: the softlockup watchdog's idle
   sample (`sched::cpu_has_no_work`, a window per BSP tick), the SMT core spread, and the idle
   pull's sibling hold.
@@ -2227,21 +2235,20 @@ Four invariants make their samples sound:
    lock; the idle pull re-reads the episode and both loads under both CPUs' locks. A stale sample
    costs them a halt the IPI ends, a return to user mode the IPI's return re-decides, a futile lock
    round, or one pull the idle pull's bound allows, never a lost thread. The `outranked` sample of
-   `SYS_MEMORY_ZERO` and `SYS_MEMORY_WRITE` between batches decides only whether the call ends
-   early: a link it misses is read again after the wake IPI, taken in the next window, at the next
-   batch's test, or at the syscall's own return, which runs the full decision, so a miss costs at
-   most a batch; a false hit,
-   a stale level, ends the call with a short count the caller already handles. `has_no_work`'s
-   consumers act on one sample with no locked step after it: a missed thread makes the watchdog
-   count the tick idle and restart its stall clock (§ Softlockup Watchdog states the cost), and
-   makes the core spread or the sibling hold count the sibling idle ([scheduler.md § SMT
-   Awareness](scheduler.md#smt-awareness)). `ranks`' consumer acts on one sample too: a missed
-   thread, or a level the CPU has since left, places an RT wake behind a thread it does not outrank
-   (§ Wake Protocol Invariants, "The RT rule"). The RT push's consumer re-reads the target's ranks
-   under its lock, so a stale sample costs it a futile lock round, save a running level the target
-   records after its lock release, which costs the push's bound again (§ ThreadState Transitions,
-   "The RT push"). Invariant 2 keeps `relink` from making any reader miss a thread that stays
-   queued.
+   `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` and `SYS_MEMORY_COPY` between batches decides only whether
+   the call ends early: a link it misses is read again after the wake IPI, taken in the next window,
+   at the next batch's test, or at the syscall's own return, which runs the full decision, so a miss
+   costs at most a batch; a false hit, a stale level, ends the call with a short count the caller
+   already handles. `has_no_work`'s consumers act on one sample with no locked step after it: a
+   missed thread makes the watchdog count the tick idle and restart its stall clock (§ Softlockup
+   Watchdog states the cost), and makes the core spread or the sibling hold count the sibling idle
+   ([scheduler.md § SMT Awareness](scheduler.md#smt-awareness)). `ranks`' consumer acts on one
+   sample too: a missed thread, or a level the CPU has since left, places an RT wake behind a thread
+   it does not outrank (§ Wake Protocol Invariants, "The RT rule"). The RT push's consumer re-reads
+   the target's ranks under its lock, so a stale sample costs it a futile lock round, save a running
+   level the target records after its lock release, which costs the push's bound again
+   (§ ThreadState Transitions, "The RT push"). Invariant 2 keeps `relink` from making any reader
+   miss a thread that stays queued.
 
 A new writer of a CPU's run queues MUST keep all four: in particular, it moves a queued thread
 with `relink`, never by an unlink and a re-link, which shows the queues empty to every reader

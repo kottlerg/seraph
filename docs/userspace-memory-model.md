@@ -543,9 +543,10 @@ access rather than up front — is a userspace-pager policy built on the
 fault-handler protocol ([Fault Handling](fault-handling.md)), not a kernel
 feature. memmgr implements it as the pager: a process reserves and
 registers a range via `std::os::seraph::register_demand_paged`, and on each
-first-touch fault memmgr backs, with zeroed pages, the part of the faulting
-page's chunk of the registered region (up to `DEMAND_CHUNK_PAGES` pages) that no
-earlier run backs (see
+first-touch fault memmgr backs, with zeroed pages, a window that no earlier run
+backs, chosen from the region's access pattern: the part of the faulting page's
+chunk of the registered region (up to `DEMAND_CHUNK_PAGES` pages), and for a
+sequential stream whole chunks past it, up to `WINDOW_MAX` pages (see
 [services/memmgr/docs/ipc-interface.md](../services/memmgr/docs/ipc-interface.md)).
 The process tears the range down with `std::os::seraph::unregister_demand_paged`,
 which unregisters it with memmgr (`UNREGISTER_REGION`), so memmgr unmaps and

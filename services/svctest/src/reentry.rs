@@ -10,8 +10,9 @@
 //! long argv token) to exercise child-side behaviour: namespace and
 //! `/programs`-subtree attenuation, cwd-cap delivery, argv/env delivery,
 //! exit-code propagation (from the main thread and from a spawned one), a
-//! receive loop's fatal exit on a spawned thread, per-process randomness and
-//! ASLR divergence, `Child` kill and drop teardown, procmgr's teardown of a
+//! receive loop's fatal exit and a setup failure's exit, each on a spawned
+//! thread, per-process randomness and ASLR divergence, `Child` kill and
+//! drop teardown, procmgr's teardown of a
 //! child whose create reply it cannot deliver, procmgr's death forward to
 //! logd, procmgr's post of a process's end to its end queue and, once, to its
 //! death relay, the fs release handler's cookie matching, fatfs's release of
@@ -80,6 +81,7 @@ pub fn dispatch(role: &str)
     phases::fs_sessions::reentry_main(role);
     phases::fs_create_open::reentry_main(role);
     phases::exit_code::reentry_main(role);
+    phases::setup_failure::reentry_main(role);
     phases::fair_load::reentry_main(role);
     phases::recv_guard::reentry_main(role);
     phases::no_receiver::reentry_main(role);

@@ -34,14 +34,14 @@
 //! On a Null slot the derivation fields hold free-list state
 //! (core/kernel/docs/capability-internals.md § Free Slot Tracking); do not
 //! read derivation fields on Null slots — every derivation-field access here
-//! resolves through the occupancy gate in `resolve_slot_mut`.
+//! resolves through the occupancy gate in `resolve_slot`.
 //! (`unlink_free_collect` reaches its slot directly for the free itself, on
 //! an id the revoke walk has already gated.)
 //!
 //! ## Adding new operations
 //!
 //! All functions here assume `DERIVATION_LOCK` write lock is held by the caller.
-//! Resolve `SlotId`s via `resolve_slot_mut`, which applies the occupancy
+//! Resolve `SlotId`s via `resolve_slot`, which applies the occupancy
 //! gate on top of [`crate::cap::lookup_cspace`].
 
 use core::ptr::NonNull;
@@ -254,7 +254,7 @@ impl DerivationLock
 
 // ── Tree manipulation ─────────────────────────────────────────────────────────
 
-/// Resolve a [`SlotId`] to a mutable slot reference.
+/// Resolve a [`SlotId`] to a slot reference.
 ///
 /// Returns `None` if the `CSpace` is not registered, the index is invalid,
 /// or the slot is Null (freed — see the occupancy gate below).
@@ -263,14 +263,12 @@ impl DerivationLock
 ///
 /// Caller must hold `DERIVATION_LOCK` (write lock). The returned reference
 /// is valid only while the lock is held and the `CSpace` is live.
-pub(crate) unsafe fn resolve_slot_mut(
-    id: SlotId,
-) -> Option<&'static mut super::slot::CapabilitySlot>
+pub(crate) unsafe fn resolve_slot(id: SlotId) -> Option<&'static super::slot::CapabilitySlot>
 {
     let cs_ptr = crate::cap::lookup_cspace(id.cspace_id, id.epoch)?;
     // SAFETY: cspace registry lookup validated; CSpace pointer lives as long as the registry entry.
-    let cs = unsafe { &mut *cs_ptr };
-    let slot = cs.slot_mut(id.index.get())?;
+    let cs = unsafe { &*cs_ptr };
+    let slot = cs.slot(id.index.get())?;
     // Occupancy gate: a Null slot is not a derivation node — its `deriv_*`
     // fields are free-list state (core/kernel/docs/capability-internals.md
     // § Free Slot Tracking), which a derivation-side write would corrupt
@@ -292,7 +290,7 @@ pub(crate) unsafe fn resolve_slot_mut(
 /// Updates `child.deriv_parent` and the prev/next sibling chain.
 ///
 /// The link is all-or-nothing: if either end fails to resolve (gone, or
-/// freed; see the occupancy gate in `resolve_slot_mut`), neither slot is
+/// freed; see the occupancy gate in `resolve_slot`), neither slot is
 /// mutated and `false` is returned. A one-sided write in either direction
 /// would leave a live slot holding a dangling `SlotId` that a later recycle
 /// of the index could alias onto an unrelated live slot. Callers linking
@@ -312,16 +310,16 @@ pub unsafe fn link_child(parent: SlotId, child: SlotId) -> bool
     // Probe the child before touching the parent: the lock is held for the
     // whole call, so a child that resolves here still resolves below.
     // SAFETY: DERIVATION_LOCK held; ensures exclusive access to derivation tree.
-    if unsafe { resolve_slot_mut(child) }.is_none()
+    if unsafe { resolve_slot(child) }.is_none()
     {
         return false;
     }
 
     // SAFETY: DERIVATION_LOCK held; ensures exclusive access to derivation tree.
-    let old_first = if let Some(parent_slot) = unsafe { resolve_slot_mut(parent) }
+    let old_first = if let Some(parent_slot) = unsafe { resolve_slot(parent) }
     {
-        let old = parent_slot.deriv_first_child;
-        parent_slot.deriv_first_child = Some(child);
+        let old = parent_slot.deriv_first_child.get();
+        parent_slot.deriv_first_child.set(Some(child));
         old
     }
     else
@@ -331,20 +329,20 @@ pub unsafe fn link_child(parent: SlotId, child: SlotId) -> bool
 
     // SAFETY: DERIVATION_LOCK held; the child resolved above and nothing
     // can free it while the lock is held.
-    if let Some(child_slot) = unsafe { resolve_slot_mut(child) }
+    if let Some(child_slot) = unsafe { resolve_slot(child) }
     {
-        child_slot.deriv_parent = Some(parent);
-        child_slot.deriv_prev_sibling = None;
-        child_slot.deriv_next_sibling = old_first;
+        child_slot.deriv_parent.set(Some(parent));
+        child_slot.deriv_prev_sibling.set(None);
+        child_slot.deriv_next_sibling.set(old_first);
     }
 
     // Wire the former first_child's prev pointer to the new child.
     if let Some(old_first_id) = old_first
     {
         // SAFETY: DERIVATION_LOCK held; old_first_id retrieved from parent's child list.
-        if let Some(old_first_slot) = unsafe { resolve_slot_mut(old_first_id) }
+        if let Some(old_first_slot) = unsafe { resolve_slot(old_first_id) }
         {
-            old_first_slot.deriv_prev_sibling = Some(child);
+            old_first_slot.deriv_prev_sibling.set(Some(child));
         }
     }
     true
@@ -372,15 +370,15 @@ pub unsafe fn unlink_node(node: SlotId)
 {
     // Read node's current pointers.
     // SAFETY: DERIVATION_LOCK held; ensures exclusive access to derivation tree.
-    let (parent, prev, next) = if let Some(slot) = unsafe { resolve_slot_mut(node) }
+    let (parent, prev, next) = if let Some(slot) = unsafe { resolve_slot(node) }
     {
-        let p = slot.deriv_parent;
-        let pr = slot.deriv_prev_sibling;
-        let nx = slot.deriv_next_sibling;
+        let p = slot.deriv_parent.get();
+        let pr = slot.deriv_prev_sibling.get();
+        let nx = slot.deriv_next_sibling.get();
         // Clear node's own pointers.
-        slot.deriv_parent = None;
-        slot.deriv_prev_sibling = None;
-        slot.deriv_next_sibling = None;
+        slot.deriv_parent.set(None);
+        slot.deriv_prev_sibling.set(None);
+        slot.deriv_next_sibling.set(None);
         (p, pr, nx)
     }
     else
@@ -392,30 +390,30 @@ pub unsafe fn unlink_node(node: SlotId)
     if let Some(prev_id) = prev
     {
         // SAFETY: DERIVATION_LOCK held; prev_id retrieved from node's sibling pointer.
-        if let Some(prev_slot) = unsafe { resolve_slot_mut(prev_id) }
-            && prev_slot.deriv_next_sibling == Some(node)
+        if let Some(prev_slot) = unsafe { resolve_slot(prev_id) }
+            && prev_slot.deriv_next_sibling.get() == Some(node)
         {
-            prev_slot.deriv_next_sibling = next;
+            prev_slot.deriv_next_sibling.set(next);
         }
     }
     else if let Some(parent_id) = parent
     {
         // node was the first child; update parent's first_child.
         // SAFETY: DERIVATION_LOCK held; parent_id retrieved from node's parent pointer.
-        if let Some(parent_slot) = unsafe { resolve_slot_mut(parent_id) }
-            && parent_slot.deriv_first_child == Some(node)
+        if let Some(parent_slot) = unsafe { resolve_slot(parent_id) }
+            && parent_slot.deriv_first_child.get() == Some(node)
         {
-            parent_slot.deriv_first_child = next;
+            parent_slot.deriv_first_child.set(next);
         }
     }
 
     if let Some(next_id) = next
     {
         // SAFETY: DERIVATION_LOCK held; next_id retrieved from node's sibling pointer.
-        if let Some(next_slot) = unsafe { resolve_slot_mut(next_id) }
-            && next_slot.deriv_prev_sibling == Some(node)
+        if let Some(next_slot) = unsafe { resolve_slot(next_id) }
+            && next_slot.deriv_prev_sibling.get() == Some(node)
         {
-            next_slot.deriv_prev_sibling = prev;
+            next_slot.deriv_prev_sibling.set(prev);
         }
     }
 }
@@ -473,13 +471,13 @@ pub unsafe fn reparent_children(node: SlotId, new_parent: Option<SlotId>, max_ed
     loop
     {
         // SAFETY: DERIVATION_LOCK held; ensures exclusive access to derivation tree.
-        let Some(head) = (unsafe { resolve_slot_mut(node) }).and_then(|s| s.deriv_first_child)
+        let Some(head) = (unsafe { resolve_slot(node) }).and_then(|s| s.deriv_first_child.get())
         else
         {
             return true;
         };
         // SAFETY: DERIVATION_LOCK held (see above).
-        if unsafe { resolve_slot_mut(head) }.is_none()
+        if unsafe { resolve_slot(head) }.is_none()
         {
             // SAFETY: DERIVATION_LOCK held (caller contract).
             unsafe { truncate_dead_link(node, head, "reparent child list") };
@@ -493,7 +491,7 @@ pub unsafe fn reparent_children(node: SlotId, new_parent: Option<SlotId>, max_ed
         // cannot no-op on the head itself.
         unsafe { unlink_node(head) };
         // SAFETY: DERIVATION_LOCK held.
-        let still_head = (unsafe { resolve_slot_mut(node) }).and_then(|s| s.deriv_first_child);
+        let still_head = (unsafe { resolve_slot(node) }).and_then(|s| s.deriv_first_child.get());
         if still_head == Some(head)
         {
             // head's own parent link did not lead back to node, so the pop
@@ -590,7 +588,7 @@ pub unsafe fn revoke_subtree_batch(
     loop
     {
         // SAFETY: DERIVATION_LOCK held; ensures exclusive access to the tree.
-        let Some(head) = (unsafe { resolve_slot_mut(root) }).and_then(|s| s.deriv_first_child)
+        let Some(head) = (unsafe { resolve_slot(root) }).and_then(|s| s.deriv_first_child.get())
         else
         {
             // Childless root: subtree cleared. (An unresolvable root lands
@@ -600,19 +598,19 @@ pub unsafe fn revoke_subtree_batch(
         };
 
         // SAFETY: DERIVATION_LOCK held; ensures exclusive access to the tree.
-        let Some(head_slot) = (unsafe { resolve_slot_mut(head) })
+        let Some(head_slot) = (unsafe { resolve_slot(head) })
         else
         {
             // SAFETY: DERIVATION_LOCK held (see Safety: corruption path).
             unsafe { truncate_dead_link(root, head, "root child list") };
             return (collected(out, out_count), BatchStatus::DeadLink);
         };
-        let grandchild = head_slot.deriv_first_child;
+        let grandchild = head_slot.deriv_first_child.get();
 
         if let Some(g) = grandchild
         {
             // SAFETY: DERIVATION_LOCK held; ensures exclusive access to the tree.
-            if unsafe { resolve_slot_mut(g) }.is_none()
+            if unsafe { resolve_slot(g) }.is_none()
             {
                 // SAFETY: DERIVATION_LOCK held (see Safety: corruption path).
                 unsafe { truncate_dead_link(head, g, "child chain") };
@@ -697,9 +695,9 @@ pub(crate) unsafe fn truncate_dead_link(owner: SlotId, dead: SlotId, context: &s
     #[cfg(test)]
     let _ = (dead, context);
     // SAFETY: DERIVATION_LOCK held (caller contract).
-    if let Some(owner_slot) = unsafe { resolve_slot_mut(owner) }
+    if let Some(owner_slot) = unsafe { resolve_slot(owner) }
     {
-        owner_slot.deriv_first_child = None;
+        owner_slot.deriv_first_child.set(None);
     }
 }
 
@@ -728,8 +726,10 @@ unsafe fn unlink_free_collect(id: SlotId) -> Option<NonNull<KernelObjectHeader>>
     // SAFETY: lock_raw/unlock_raw paired.
     let saved = unsafe { lock.lock_raw() };
     // SAFETY: lock held; aliasing prevented.
-    let cs = unsafe { &mut *cs_ptr };
-    let obj_ptr = cs.slot_mut(id.index.get()).and_then(|slot| slot.object);
+    let cs = unsafe { &*cs_ptr };
+    let obj_ptr = cs
+        .slot(id.index.get())
+        .and_then(super::slot::CapabilitySlot::object);
     cs.free_slot(id.index.get());
     // SAFETY: cspace registry lookup validated; CSpace pointer lives as
     // long as the registry entry.
@@ -782,9 +782,13 @@ pub(crate) mod harness
         // SAFETY: single-threaded test ownership of the leaked CSpace.
         let idx = unsafe { (*cs).allocate_slot() }.expect("allocate slot");
         // SAFETY: as above.
-        let slot = unsafe { (*cs).slot_mut(idx.get()) }.expect("slot_mut");
-        slot.tag = CapTag::Endpoint;
-        slot.object = Some(NonNull::dangling());
+        let slot = unsafe { (*cs).slot(idx.get()) }.expect("slot");
+        slot.fill(
+            CapTag::Endpoint,
+            crate::cap::slot::Rights::NONE,
+            0,
+            NonNull::dangling(),
+        );
         SlotId::current(id, idx)
     }
 
@@ -806,13 +810,13 @@ pub(crate) mod harness
     pub(crate) unsafe fn set_links(id: SlotId, links: Links) -> bool
     {
         // SAFETY: caller contract.
-        match unsafe { resolve_slot_mut(id) }
+        match unsafe { resolve_slot(id) }
         {
             Some(slot) =>
             {
-                slot.deriv_parent = links.parent;
-                slot.deriv_prev_sibling = links.prev;
-                slot.deriv_next_sibling = links.next;
+                slot.deriv_parent.set(links.parent);
+                slot.deriv_prev_sibling.set(links.prev);
+                slot.deriv_next_sibling.set(links.next);
                 true
             }
             None => false,
@@ -968,9 +972,9 @@ mod tests
         );
         assert_eq!(count_populated(cs), 1, "only the root survives");
         // SAFETY: test ownership.
-        let root_slot = unsafe { (*cs).slot_mut(root.index.get()) }.expect("root slot");
-        assert_eq!(root_slot.tag, CapTag::Endpoint, "root untouched");
-        assert_eq!(root_slot.deriv_first_child, None, "root childless");
+        let root_slot = unsafe { (*cs).slot(root.index.get()) }.expect("root slot");
+        assert_eq!(root_slot.tag(), CapTag::Endpoint, "root untouched");
+        assert_eq!(root_slot.deriv_first_child.get(), None, "root childless");
         crate::cap::unregister_cspace(ID);
     }
 
@@ -1029,7 +1033,7 @@ mod tests
         let mut survivors = 0;
         let mut all_hoisted = true;
         // SAFETY: DERIVATION_LOCK held.
-        let mut cur = unsafe { resolve_slot_mut(root) }.and_then(|s| s.deriv_first_child);
+        let mut cur = unsafe { resolve_slot(root) }.and_then(|s| s.deriv_first_child.get());
         let mut all_resolved = true;
         // Bounded: a cyclic list must end the walk, not the suite.
         let expected_survivors = BUDGET_CHAIN - first_freed;
@@ -1037,20 +1041,20 @@ mod tests
         while let Some(node) = cur
         {
             // SAFETY: DERIVATION_LOCK held.
-            let Some(slot) = (unsafe { resolve_slot_mut(node) })
+            let Some(slot) = (unsafe { resolve_slot(node) })
             else
             {
                 all_resolved = false;
                 break;
             };
-            all_hoisted &= slot.deriv_parent == Some(root);
+            all_hoisted &= slot.deriv_parent.get() == Some(root);
             survivors += 1;
             if survivors > expected_survivors
             {
                 walk_bounded = false;
                 break;
             }
-            cur = slot.deriv_next_sibling;
+            cur = slot.deriv_next_sibling.get();
         }
         DERIVATION_LOCK.write_unlock();
 
@@ -1082,9 +1086,9 @@ mod tests
         // SAFETY: DERIVATION_LOCK held; the dead end must be tolerated.
         let dead_linked = unsafe { link_child(root, dead_child) };
         // SAFETY: DERIVATION_LOCK held.
-        let root_first = unsafe { resolve_slot_mut(root) }.and_then(|s| s.deriv_first_child);
+        let root_first = unsafe { resolve_slot(root) }.and_then(|s| s.deriv_first_child.get());
         // SAFETY: DERIVATION_LOCK held.
-        let live_prev = unsafe { resolve_slot_mut(live_child) }.map(|s| s.deriv_prev_sibling);
+        let live_prev = unsafe { resolve_slot(live_child) }.map(|s| s.deriv_prev_sibling.get());
         DERIVATION_LOCK.write_unlock();
 
         assert!(linked, "setup links must land");
@@ -1158,12 +1162,17 @@ mod tests
         // SAFETY: DERIVATION_LOCK held.
         unsafe { unlink_node(orphan) };
         // SAFETY: DERIVATION_LOCK held.
-        let parent_first = unsafe { resolve_slot_mut(parent) }.and_then(|s| s.deriv_first_child);
+        let parent_first = unsafe { resolve_slot(parent) }.and_then(|s| s.deriv_first_child.get());
         // SAFETY: DERIVATION_LOCK held.
-        let next_prev = unsafe { resolve_slot_mut(next) }.map(|s| s.deriv_prev_sibling);
+        let next_prev = unsafe { resolve_slot(next) }.map(|s| s.deriv_prev_sibling.get());
         // SAFETY: DERIVATION_LOCK held.
-        let orphan_links = unsafe { resolve_slot_mut(orphan) }
-            .map(|s| (s.deriv_parent, s.deriv_prev_sibling, s.deriv_next_sibling));
+        let orphan_links = unsafe { resolve_slot(orphan) }.map(|s| {
+            (
+                s.deriv_parent.get(),
+                s.deriv_prev_sibling.get(),
+                s.deriv_next_sibling.get(),
+            )
+        });
 
         // Sibling variant: prev names a predecessor that does not point back.
         // SAFETY: DERIVATION_LOCK held.
@@ -1180,7 +1189,7 @@ mod tests
         // SAFETY: DERIVATION_LOCK held.
         unsafe { unlink_node(orphan) };
         // SAFETY: DERIVATION_LOCK held.
-        let prev_next = unsafe { resolve_slot_mut(prev) }.map(|s| s.deriv_next_sibling);
+        let prev_next = unsafe { resolve_slot(prev) }.map(|s| s.deriv_next_sibling.get());
         DERIVATION_LOCK.write_unlock();
 
         assert!(linked, "setup links must land");
@@ -1230,13 +1239,13 @@ mod tests
         // SAFETY: DERIVATION_LOCK held.
         let second = unsafe { reparent_children(mid, Some(root), 2) };
         // SAFETY: DERIVATION_LOCK held.
-        let mid_children = unsafe { resolve_slot_mut(mid) }.and_then(|s| s.deriv_first_child);
+        let mid_children = unsafe { resolve_slot(mid) }.and_then(|s| s.deriv_first_child.get());
         let mut parents_ok = true;
         for child in &children
         {
             // SAFETY: DERIVATION_LOCK held.
             parents_ok &=
-                unsafe { resolve_slot_mut(*child) }.is_some_and(|s| s.deriv_parent == Some(root));
+                unsafe { resolve_slot(*child) }.is_some_and(|s| s.deriv_parent.get() == Some(root));
         }
         // Bounded: a cyclic list must end the walk, not the suite. The
         // longest legitimate list is `mid` plus its children.
@@ -1244,7 +1253,7 @@ mod tests
         let mut root_list = 0;
         let mut walk_bounded = true;
         // SAFETY: DERIVATION_LOCK held.
-        let mut cur = unsafe { resolve_slot_mut(root) }.and_then(|s| s.deriv_first_child);
+        let mut cur = unsafe { resolve_slot(root) }.and_then(|s| s.deriv_first_child.get());
         while let Some(node) = cur
         {
             root_list += 1;
@@ -1254,7 +1263,7 @@ mod tests
                 break;
             }
             // SAFETY: DERIVATION_LOCK held.
-            cur = unsafe { resolve_slot_mut(node) }.and_then(|s| s.deriv_next_sibling);
+            cur = unsafe { resolve_slot(node) }.and_then(|s| s.deriv_next_sibling.get());
         }
         DERIVATION_LOCK.write_unlock();
 
@@ -1298,14 +1307,14 @@ mod tests
         for child in &children
         {
             // SAFETY: DERIVATION_LOCK held.
-            clean_roots &= unsafe { resolve_slot_mut(*child) }.is_some_and(|s| {
-                s.deriv_parent.is_none()
-                    && s.deriv_prev_sibling.is_none()
-                    && s.deriv_next_sibling.is_none()
+            clean_roots &= unsafe { resolve_slot(*child) }.is_some_and(|s| {
+                s.deriv_parent.get().is_none()
+                    && s.deriv_prev_sibling.get().is_none()
+                    && s.deriv_next_sibling.get().is_none()
             });
         }
         // SAFETY: DERIVATION_LOCK held.
-        let mid_children = unsafe { resolve_slot_mut(mid) }.and_then(|s| s.deriv_first_child);
+        let mid_children = unsafe { resolve_slot(mid) }.and_then(|s| s.deriv_first_child.get());
         DERIVATION_LOCK.write_unlock();
 
         assert!(linked, "setup links must land");
@@ -1334,7 +1343,7 @@ mod tests
         // SAFETY: DERIVATION_LOCK held.
         let done = unsafe { reparent_children(mid, None, MAX_REPARENT_EDITS) };
         // SAFETY: DERIVATION_LOCK held.
-        let mid_children = unsafe { resolve_slot_mut(mid) }.and_then(|s| s.deriv_first_child);
+        let mid_children = unsafe { resolve_slot(mid) }.and_then(|s| s.deriv_first_child.get());
         DERIVATION_LOCK.write_unlock();
 
         assert!(linked, "setup link must land");
@@ -1362,7 +1371,7 @@ mod tests
         let (objects, status) = unsafe { revoke_subtree_batch(root) };
         let collected = objects.len();
         // SAFETY: DERIVATION_LOCK held.
-        let root_child = unsafe { resolve_slot_mut(root) }.and_then(|s| s.deriv_first_child);
+        let root_child = unsafe { resolve_slot(root) }.and_then(|s| s.deriv_first_child.get());
         DERIVATION_LOCK.write_unlock();
 
         assert!(linked, "setup links must land");
@@ -1399,7 +1408,7 @@ mod tests
         let collected = objects.len();
         // No panics while the global lock is held — capture, unlock, assert.
         // SAFETY: DERIVATION_LOCK held.
-        let root_state = unsafe { resolve_slot_mut(root) }.map(|s| s.deriv_first_child);
+        let root_state = unsafe { resolve_slot(root) }.map(|s| s.deriv_first_child.get());
         DERIVATION_LOCK.write_unlock();
 
         assert!(linked, "setup links must land");

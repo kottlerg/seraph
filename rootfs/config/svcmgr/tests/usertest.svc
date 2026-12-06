@@ -5,10 +5,11 @@
 # holds, failing for each one named and absent or present and unnamed; spawns
 # each named one present, sequentially, killing one still running after
 # TESTER_BOUND_MS; then powers off via the pwrmgr.shutdown seed. A new tester
-# is added to TESTERS. The bound is 2.6 times the slowest tester's worst CI
-# pass (shell, 1.46 s on riscv64 debug), rounded up to a second; with the 5 s
-# drain after a kill it stays below the 100 s added bound the CI cells'
-# budgets are derived with, so a change to it that does not re-derives them
+# is added to TESTERS. The bound detects a hung tester and does not judge a
+# tester's speed: 20 s is 13.7 times the slowest tester's worst CI pass (shell,
+# 1.46 s on riscv64 debug); with the 5 s drain after a kill, all three testers
+# hung hold a boot 75 s, below the 100 s added bound the CI cells' budgets are
+# derived with, so a change that takes it past that re-derives them
 # (programs/usertest/README.md § Testers).
 #
 # The later seed is an authority a tester takes: TESTER_SEEDS names, per
@@ -28,5 +29,5 @@ restart   = never
 critical  = no
 namespace = universal
 cwd       = /data
-env       = TESTERS=hello;shell;log TESTER_BOUND_MS=4000 TESTER_SEEDS=hello:1;log:2,3
+env       = TESTERS=hello;shell;log TESTER_BOUND_MS=20000 TESTER_SEEDS=hello:1;log:2,3
 seed      = pwrmgr.shutdown pwrmgr.deny logd.query logd.control

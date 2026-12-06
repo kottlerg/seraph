@@ -301,7 +301,7 @@ fn prevalidate_transfer_slots(cs: &CSpace, handles: &[u64]) -> Result<(), Syscal
             return Err(SyscallError::InvalidArgument);
         }
         let slot = cs.slot(idx).ok_or(SyscallError::InvalidCapability)?;
-        if slot.tag == CapTag::Null
+        if slot.tag() == CapTag::Null
         {
             return Err(SyscallError::InvalidCapability);
         }

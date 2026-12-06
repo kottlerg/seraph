@@ -51,9 +51,9 @@ pub struct CSpace
     /// Triple-indirect region: inline pointers to level-3 directory pages.
     triple: [AtomicPtr<DirPage<DirPage<DirPage<CSpacePage>>>>; L1_TRIPLE],
     /// Grow cursor: leaves 0..next_leaf are allocated, contiguously.
-    next_leaf: u32,
+    next_leaf: AtomicU32,
     /// Total number of slots currently allocated (not necessarily in use).
-    allocated_slots: usize,
+    allocated_slots: AtomicUsize,
 }
 
 /// One page of CSpace slots (a leaf).
@@ -121,11 +121,27 @@ readers. Mutation is split across two lock domains: slot occupancy, the free lis
 and the counters change only under the CSpace spinlock, while the derivation linkage of occupied
 slots changes only under the global derivation write lock (which reaches any registered CSpace's
 slots via registry lookup without taking its spinlock — see Derivation Tree below). Paths crossing
-the families hold the derivation lock outermost, then the spinlock.
+the families hold the derivation lock outermost, then the spinlock. Every field of the `CSpace`
+and of a slot is an atomic (the lock's own state aside), so the `CSpace` and its slots are shared
+only through shared references and every method takes `&self`: a lockless reader and a lock holder
+never hold a `&` and a `&mut` to the same memory at once, and no field is a bare one that a lock
+owns. What serialises each:
+
+| Field | Serialised by |
+|---|---|
+| `direct`, `indirect`, `double`, `triple` and the directory pages' entries | the spinlock for their one write each (Release); read lock-free with Acquire |
+| `next_leaf`, `allocated_slots`, `free_head`, `free_tail`, `free_count` | the spinlock (Relaxed loads and stores, under it) |
+| `pool_exhaustions` | none: a Relaxed diagnostic counter |
+| `kobj` | written once after construction, before the `CSpace` is shared |
+| `draining` | the derivation write lock ([§ Teardown Drain](#teardown-drain)) |
+| a slot's header word | its fill and free under the spinlock, the in-flight pin under the derivation write lock, and the lookups' read sections ([§ Lockless Lookup](#lockless-lookup)) |
+| a slot's badge and object | the spinlock: written only by a fill or a free |
+| a slot's derivation links | the derivation write lock on an occupied slot, the spinlock on a `Null` one (the free list) |
 
 A syscall that uses the object a handle names resolves the handle through `syscall::pin_slot` (or
 `lookup_cap`, its single-type form): it reads the slot's tag, generation, rights, badge, and object
-under the CSpace spinlock and takes a reference on the object inside that hold, the syscall pin of
+inside the slot's read section, without the CSpace spinlock, and takes a reference on the object
+before it leaves the section ([§ Lockless Lookup](#lockless-lookup)), the syscall pin of
 [§ Kernel Object Reference Counting](#kernel-object-reference-counting). The pin keeps the object
 live for as long as the handler uses it, whatever releases the slot's own reference meanwhile: a
 sibling's delete of the last capability, or another holder's revoke of an ancestor. A split child (a
@@ -150,6 +166,70 @@ act on, and the locked path re-decides.
 has grown, but the slot is permanently locked to the null capability,
 enforced at the lookup level (see
 [docs/capability-model.md](../../../docs/capability-model.md) § Capability Spaces).
+
+### Lockless Lookup
+
+A lookup of one slot does not take the `CSpace` spinlock, so lookups of different slots, and of
+the same slot, run in parallel; a free of a slot excludes the lookups of that slot alone. The
+slot's first word is its **header word** (`cap::slot_header::SlotHeader`, one `AtomicU64`):
+
+| Bits | Field |
+|---|---|
+| 0-7 | tag (`CapTag`; 0 is `Null`) |
+| 8 | the in-flight pin ([§ Revocation Algorithm](#revocation-algorithm)) |
+| 9 | closing: a free is in progress |
+| 10-15 | the reader count, 0 to `READERS_MAX` (63) |
+| 16-31 | rights |
+| 32-62 | the per-slot generation ([§ Per-Slot Generation](#per-slot-generation)) |
+| 63 | zero |
+
+**The read section.** `pin_checked` (behind `pin_slot` and `lookup_cap`) loads the word. A word
+that is `Null` or of another generation than the handle's answers `InvalidCapability` at once,
+decided on that word. Otherwise the lookup enters the slot's **read section** with a
+compare-and-swap that adds one reader to the word it read (Acquire), reads the badge and the
+object, takes its reference on the object, and leaves with a `fetch_sub` of its reader (Release).
+The type and rights checks are computed from the word it entered on. A lost compare-and-swap
+decides again on the word it found, at most `ENTER_TRIES` (4) times. A closing word, a full reader
+count, or a fourth lost compare-and-swap sends the lookup to the `CSpace` spinlock instead, under
+which it reads the slot as before; no free runs while it holds that lock.
+
+**The writers.** A slot changes its tag, rights, generation, badge or object only by a fill or a
+free, both under its `CSpace` spinlock; no path writes an occupied slot's fields in place.
+
+- A fill (`CSpace::fill_slot`, behind every insert) writes a `Null` slot, which no lookup enters:
+  the badge, the object and empty links first, then the occupied word, published with Release. The
+  inserts take the new slot's badge, so a copy, a derivation or a move that carries a badge writes
+  it in the fill, before the publication.
+- A free (`CSpace::free_slot`) sets the closing bit, waits until the reader count reads zero
+  (Acquire), writes the `Null` slot and the free-list links, and publishes the `Null` word of the
+  next generation, closing and pin clear. Its caller releases the slot's reference on the object
+  only after `free_slot` returns.
+- The in-flight pin is set and cleared in place (`fetch_or`, `fetch_and` of bit 8) under the
+  derivation write lock. A lookup reads no pin, so a pin neither closes the slot nor waits; a
+  lookup's compare-and-swap that loses to it is one of its tries.
+- The free list and a new leaf's slots are `Null` words, written under the spinlock; the
+  derivation links are written under the derivation write lock, or the spinlock on a `Null` slot,
+  and no lookup reads them.
+
+**The waits.** No lookup enters a closing word, since every compare-and-swap from an earlier word
+fails, so a free waits at most one read section of each lookup already inside: two loads, one
+reference increment and one `fetch_sub`, with interrupts masked. A lookup's read section runs in
+syscall context with interrupts masked (`pin_checked` asserts it in a debug build), takes no lock,
+never parks, and is never preempted, so the wait is bounded whatever the number of CPUs or the
+rate of lookups. A lookup waits for nothing but its at most `ENTER_TRIES` compare-and-swaps, then
+the spinlock. The read section is the innermost of the kernel's waits: the free waits on it under
+the derivation write lock and the spinlock, and nothing is taken inside it
+([scheduling-internals.md § Lock Hierarchy](scheduling-internals.md#lock-hierarchy)).
+
+**Memory ordering.** The fill's Release publication of the word, and the lookup's Acquire
+compare-and-swap that reads it or a later read-modify-write of the word, order the badge and the
+object before the section's reads of them. Each section's Release `fetch_sub` and the free's
+Acquire load that reads the count zero order every read and the reference increment of every
+section before the free's writes of the slot and its caller's release of the slot's reference. So
+a lookup that entered on an occupied word takes its reference while the slot still holds its own,
+and never reads a field of a later fill. The protocol's schedules are checked exhaustively by the
+host model in `cap/lookup_model.rs`, and the header word's operations by the Kani proofs of
+`cap/slot_header.rs`; the memory orderings are argued here, not model-checked.
 
 ### Speculative-Execution Hardening
 
@@ -193,12 +273,12 @@ input is the index or span, whose value the branch does not fix.
 | `CSpace::leaf_ptr`, direct arm | handle index | `direct[leaf]` past the inline root | the leaf index is masked against `L1_DIRECT`; a failed bound selects `SENTINEL_LEAF` |
 | `CSpace::leaf_ptr`, indirect, double-indirect, and triple-indirect arms | handle index | the region's root array past the inline root, then each directory entry | the region-relative index is masked against the region's span (`L1_INDIRECT × DIR_FANOUT`, `L1_DOUBLE × DIR_FANOUT²`, or, in the triple region, the leaves below `MAX_LEAVES`) before any load, and each directory index is reduced below `DIR_FANOUT`; a failed bound selects `SENTINEL_LEAF` |
 | Leaf and directory pointers | handle index | a null leaf or directory dereferenced at an offset below one page | no pointer is null: unallocated entries name `SENTINEL_LEAF`, `SENTINEL_DIR`, `SENTINEL_DIR2`, or `SENTINEL_DIR3`, so the path has no null test |
-| `syscall::pin_checked` (`pin_slot`, `lookup_cap`) | handle | the handler's typed accesses of a slot's object | occupancy, generation, type, and the rights the lookup requires are computed as values and folded into the object through `mask_if`, ahead of the branches that refuse them: on a path past a failed check, the object is null |
+| `syscall::pin_checked` (`pin_slot`, `lookup_cap`) | handle | the handler's typed accesses of a slot's object | occupancy, generation, type, and the rights the lookup requires are computed as values from the header word the lookup entered on (or read under the `CSpace` lock) and folded into the object through `mask_if`, ahead of the branches that refuse them, the read-section entry's own among them: on a path past a failed check, the object is null |
 | `sys_cap_info`, `wait_set_source`, the `sys_wait_set_add` and `sys_wait_set_remove` source dispatch, `object_for_new_slot` | the slot's tag | a cast to the wrong object or state type | each tag arm casts the pointer selected by its own tag against the hidden tag (`PinnedCap::object_of`, `PinnedCap::tag_mask`, or `object_for_new_slot`'s `hidden_tag`) |
 | `sys_wait_set_add` member right | the source's rights | the source's state and header, locked and written | the member right's mask (`PinnedCap::rights_mask`) selects the source pointers; past a failed test they are null |
 | `sys_mem_map` and `sys_mem_protect` Write and Execute | the protection requested against the Memory cap's rights | the page-table walk of the map or protect loop | the requested rights' mask (`PinnedCap::rights_mask`) selects the address-space object the loop walks; past a failed test it is null |
 | `sys_cap_info`, `CAP_INFO_MEMORY_PHYS_BASE` | the queried cap's rights, or the credential handle | the Memory object's `base`, read from a cap held without `PHYS` | the queried cap's `PHYS` mask (`PinnedCap::rights_mask`), or the credential's resolution, whose lookup folds `PHYS` into its object, selects the queried object; past a failed test it is null |
-| `sys_mem_map` offset, each batch of `sys_memory_zero` and `sys_memory_write` (`store_batch`), and the `sys_cap_info` `CAP_INFO_MEMORY_MAPPINGS` window | page offset and count | the frame-map counters of frames past the Memory object (`FramePins::pin` and the mapping loop; `frame_map::mappings_in`), and a batch's direct-map stores past it | the byte span is clamped to the object through `mask_span_u64`; a failed bound gives the empty span |
+| `sys_mem_map` offset, each batch of `sys_memory_zero`, `sys_memory_write` and `sys_memory_copy` (`store_batch`), and the `sys_cap_info` `CAP_INFO_MEMORY_MAPPINGS` window | page offset and count | the frame-map counters of frames past the Memory object (`FramePins::pin` and the mapping loop; `frame_map::mappings_in`), and a batch's direct-map stores past it | the byte span is clamped to the object through `mask_span_u64`; a failed bound gives the empty span |
 | `sys_aspace_query` | virtual address | the page-table walk into the kernel half of the root | the address is masked against `user_va_top` through `mask_index_u64`; a failed bound walks address 0 |
 | `sys_mem_map`, `sys_mem_unmap`, `sys_mem_protect`, `sys_mmio_map` | virtual range | the page-table walk of the map, unmap, or protect loop into the kernel half of the root | `mm::user_page_range` returns the checked range clamped to `user_va_top` through `mask_span_u64`, and the loop walks the range it returns; a failed bound gives the empty range at 0 |
 | `sys_aspace_harvest` | virtual range and page count | the page-table walk of the harvest's read and clear into the kernel half of the root, and the bitmap stores past the 512-byte kernel-stack bitmap | `mm::user_page_range` clamps the range as for `sys_mem_map`, and the walk takes its page count from the clamped range, masked below `MAX_HARVEST_PAGES + 1` through `mask_index`; a failed bound walks the empty range |
@@ -214,18 +294,19 @@ input is the index or span, whose value the branch does not fix.
 | `sys_system_info` `CpuNode` and `NodeDistance` | CPU index, or the two node indices | the per-CPU node slab's loads past the slab, and the distance matrix's past the matrix | `numa::cpu_node` reads its entry through `mask_index` below the slab's CPU count, and `numa::distance_in` its cell through `mask_index` below the matrix's length; a failed bound reads CPU 0's entry or the first cell |
 | `sys_system_info` `SchedStages`, in a kernel built with its `sched-stages` feature | stage word | the stage sums' loads past the recorder's array (`sched::stages`) | the word is refused at or past `SCHED_STAGE_COUNT` unless it names a count or the arm, and the stage index is read through `mask_index` below `SCHED_STAGE_COUNT`; a failed bound reads stage 0 |
 
-The sentinels are four statics in `cap/cspace.rs`. `SENTINEL_LEAF` is an all-`Null` `CSpacePage`
-(4032 bytes) with no interior mutability, so it is placed in read-only data. `SENTINEL_DIR` is one
-page of level-1 directory entries, each naming `SENTINEL_LEAF`; `SENTINEL_DIR2`'s entries name
-`SENTINEL_DIR`, and `SENTINEL_DIR3`'s name `SENTINEL_DIR2`, so a walk through any unallocated
-entry reaches `SENTINEL_LEAF`. A `CSpace` starts with every inline entry naming its region's
-sentinel, and a grow fills a new directory page's entries with the sentinel of the level below
-before publishing it. `slot` and `slot_mut` refuse the sentinel leaf after the loads, so
-architecturally an unallocated index still resolves nothing, and `slot_mut` never hands out the
-shared page. The masked fallback of every `leaf_ptr` arm is the sentinel, never leaf 0, so a
-mispredicted bound reads only `Null` slots and never aliases a live slot of the caller's `CSpace`.
-Every resolution of a handle passes through `slot` or `slot_mut`: `pin_slot`, `lookup_cap`, the
-capability-tree handlers, the IPC transfer pre-validation, and explicit placement.
+The sentinels are four statics in `cap/cspace.rs`. `SENTINEL_LEAF` is 4032 zero bytes, an all-`Null`
+`CSpacePage` when viewed as one, held as a plain byte array with no interior mutability (a slot's
+fields are atomics), so it is placed in read-only data. `SENTINEL_DIR` is one page of level-1
+directory entries, each naming `SENTINEL_LEAF`; `SENTINEL_DIR2`'s entries name `SENTINEL_DIR`, and
+`SENTINEL_DIR3`'s name `SENTINEL_DIR2`, so a walk through any unallocated entry reaches
+`SENTINEL_LEAF`. A `CSpace` starts with every inline entry naming its region's sentinel, and a grow
+fills a new directory page's entries with the sentinel of the level below before publishing it.
+`slot` refuses the sentinel leaf after the loads, so architecturally an unallocated index still
+resolves nothing, and no path writes a slot of the shared page. The masked fallback of every
+`leaf_ptr` arm is the sentinel, never leaf 0, so a mispredicted bound reads only `Null` slots and
+never aliases a live slot of the caller's `CSpace`. Every resolution of a handle passes through
+`slot`: `pin_slot`, `lookup_cap`, the capability-tree handlers, the IPC transfer pre-validation, and
+explicit placement.
 
 A misspeculated use of the null object that `pin_checked` folds a failed lookup into dereferences
 null at a small offset. No address space maps a page below `USER_VA_FLOOR` (64 KiB), which every
@@ -272,17 +353,15 @@ ACPI-region, init-segment, init-stack, and InitInfo-region caps), halting on the
 of place (`cap::extend_slot_run_or_fatal`;
 [initialization.md](initialization.md) § Phase 7 and § Phase 9).
 
-A `Null` tag alone cannot tell a slot that is *linked on the free list* from one that
-was just allocated and not yet populated, and the list tail is byte-identical to a
-cleared slot. Each linked slot therefore also carries an on-free-list marker in
-`CapabilitySlot.badge`, which carries no badge while the slot is `Null`;
-`is_on_free_list()` reports membership in O(1) from `tag == Null && badge == marker`.
-`free_slot` consults it to reject a double-free of
-any slot — re-pushing a slot already on the list would splice it in twice and cycle
-the list, after which allocation could hand back an occupied slot. The marker is set
-when a slot is linked (`set_next_free`) and cleared when it leaves the list (on
-allocation, and when `remove_from_free_list` unlinks a specific index);
-`allocate_slot` debug-asserts the popped slot was a genuine member.
+A `Null` tag alone cannot tell a slot that is *linked on the free list* from one that was just
+allocated and not yet populated, and the list tail is byte-identical to a cleared slot. Each linked
+slot therefore also carries an on-free-list marker in `CapabilitySlot.badge`, which carries no badge
+while the slot is `Null`; `is_on_free_list()` reports membership in O(1) from `tag == Null && badge
+== marker`. `free_slot` consults it to reject a double-free of any slot — re-pushing a slot already
+on the list would splice it in twice and cycle the list, after which allocation could hand back an
+occupied slot. The marker is set when a slot is linked (`free`, or `set_free` for a new leaf's
+slots) and cleared when it leaves the list (on allocation, and when `remove_from_free_list` unlinks
+a specific index); `allocate_slot` debug-asserts the popped slot was a genuine member.
 
 This gives amortised O(1) allocation and O(1) deallocation.
 
@@ -580,37 +659,34 @@ pages returns later, in the call that frees its last chunk, as a one-page `retyp
 ```rust
 pub struct CapabilitySlot
 {
-    /// Discriminant identifying the kind of capability (or Null).
-    tag: CapTag,
-
-    /// In-flight pin (non-zero while pinned).
-    pin: u8,
-
-    /// Rights bitmask for this slot (16 bits). Interpretation is tag-dependent.
-    rights: Rights,
-
-    /// Per-slot generation, wrapping at 2^31.
-    generation: u32,
+    /// Tag, in-flight pin, closing bit, reader count, rights (16 bits,
+    /// interpretation tag-dependent) and per-slot generation (wrapping at
+    /// 2^31): the header word of § Lockless Lookup.
+    header: SlotHeader,
 
     /// Caller-identifying badge (0 = unbadged). Set via SYS_CAP_DERIVE_BADGE.
-    /// Immutable once set; inherited by derivation and copy. On a Null slot
-    /// linked on the free list: the free-list marker.
-    badge: u64,
+    /// Written by the fill, immutable while the slot is occupied; inherited by
+    /// derivation and copy. On a Null slot linked on the free list: the
+    /// free-list marker.
+    badge: AtomicU64,
 
     /// Pointer to the kernel object this capability refers to.
     /// Null when tag == CapTag::Null.
-    object: Option<NonNull<KernelObjectHeader>>,
+    object: AtomicPtr<KernelObjectHeader>,
 
-    /// Derivation tree pointers (intrusive linked list).
-    deriv_parent: Option<SlotId>,
-    deriv_first_child: Option<SlotId>,
-    deriv_next_sibling: Option<SlotId>,
-    deriv_prev_sibling: Option<SlotId>,
+    /// Derivation tree pointers (intrusive linked list); each an
+    /// Option<SlotId> in three AtomicU32 words (`SlotLink`).
+    deriv_parent: SlotLink,
+    deriv_first_child: SlotLink,
+    deriv_next_sibling: SlotLink,
+    deriv_prev_sibling: SlotLink,
 }
 ```
 
-The slot is 72 bytes (`#[repr(C)]`): the tag, pin, rights, and generation fill its
-first word with no implicit padding. 56 slots per CSpace page = 4032 bytes, fitting
+The slot is 72 bytes (`#[repr(C)]`): the header word, the badge, the object, and four 12-byte
+links, with no implicit padding. Every field is an atomic, so a slot is shared only through
+`&CapabilitySlot`; a lock orders the accesses that need ordering, and the Relaxed ones compile to
+plain moves on both architectures. 56 slots per CSpace page = 4032 bytes, fitting
 one 4096-byte pool page with 64 B of tail slack.
 
 `SlotId` is a global identifier combining a CSpace ID, an epoch generation
@@ -647,14 +723,14 @@ the bare index — the backward-compatibility hinge that lets long-lived boot ca
 historical handle values.
 
 The generation is distinct from `SlotId.epoch` (the `CSpace` registry epoch, a random value redrawn
-each time the id is recycled) and from the free-list marker. It must survive the
-free→reallocate transition: `free_slot` bumps it *before* threading the slot onto the free list,
-`set_next_free` preserves it, and `allocate_slot` clears the slot with `clear_keep_generation`
-(which keeps it). The counter wraps after 2^31 recycles of one index, a bounded ABA window: a
-handle held across exactly a multiple of 2^31 recycles of its index matches the slot's generation
-again and resolves to the occupant of the moment. The slot index stays in service at wrap rather
-than being retired, since a retired index is a slot leaked for the `CSpace`'s life and a hot index
-on the LIFO free list is recycled at the rate of its create/delete cycle.
+each time the id is recycled) and from the free-list marker. It must survive the free→reallocate
+transition: `free_slot` publishes the `Null` word of the next generation as it threads the slot onto
+the free list, the free-list edits keep it, and `allocate_slot` clears the slot with
+`clear_keep_generation` (which keeps it). The counter wraps after 2^31 recycles of one index, a
+bounded ABA window: a handle held across exactly a multiple of 2^31 recycles of its index matches
+the slot's generation again and resolves to the occupant of the moment. The slot index stays in
+service at wrap rather than being retired, since a retired index is a slot leaked for the `CSpace`'s
+life and a hot index on the LIFO free list is recycled at the rate of its create/delete cycle.
 
 ### Capability Tags
 
@@ -876,7 +952,8 @@ The principal kernel-internal owners:
   ([§ Interrupt Bindings](#interrupt-bindings)).
 - **Syscall pins.** Every syscall that resolves a handle to use the object it names
   holds a reference on that object for as long as it uses it: `syscall::pin_slot` (and
-  `lookup_cap` through it) takes it under the slot's CSpace lock and returns it as a
+  `lookup_cap` through it) takes it inside the slot's read section, or under the slot's CSpace
+  lock when the section refuses it ([§ Lockless Lookup](#lockless-lookup)), and returns it as a
   `syscall::PinnedCap`, whose drop releases it through `cap::object::release_ref`, or whose
   `release` makes the decrement alone and hands a last reference's teardown
   (`cap::object::LastRef`) to its caller, which runs it later in the same syscall (`sys_ipc_call`,
@@ -906,14 +983,17 @@ The principal kernel-internal owners:
   § Wait Set Add/Remove.
 
 **Pin invariant.** A syscall pin may be taken only on an object whose count is not zero, so
-`pin_slot` takes it under the CSpace lock while the slot it reads is still occupied, and every path
-that frees an occupied slot clears the slot under that CSpace's lock before it releases the
-reference the slot held: `SYS_CAP_DELETE`, the revoke batch's `unlink_free_collect`, the range
-splits' consume of the original (`install_split_children`) and their rollback of a child, the
-`SYS_MEMORY_MERGE` tail, both caps a `SYS_MMIO_MERGE` consumes (`commit_mmio_merge`), and a move's
-freed source (`free_source`, released through `release_moved_object`). A slot observed occupied
-under the lock therefore still holds its reference, and the increment lands before any release can
-reach zero. The one release that clears no slot, the dying CSpace's `for_each_object` drop in its
+`pin_slot` takes it inside the slot's read section, entered on a header word that is occupied, of
+the handle's generation and not closing, or under the slot's CSpace lock while the slot reads
+occupied; and every path that frees an occupied slot, under that CSpace's lock, closes the slot,
+waits until its read section is empty, and clears the slot before it releases the reference the slot
+held (no path writes an occupied slot's tag, rights, generation, badge or object in place):
+`SYS_CAP_DELETE`, the revoke batch's `unlink_free_collect`, the range splits' consume of the
+original (`install_split_children`) and their rollback of a child, the `SYS_MEMORY_MERGE` tail, both
+caps a `SYS_MMIO_MERGE` consumes (`commit_mmio_merge`), and a move's freed source (`free_source`,
+released through `release_moved_object`). A slot observed occupied inside the section or under the
+lock therefore still holds its reference, and the increment lands before any release can reach zero.
+The one release that clears no slot, the dying CSpace's `for_each_object` drop in its
 `dealloc_object` arm, runs only after every thread bound to the CSpace is stopped and off every CPU
 and the CSpace is unregistered, so no `pin_slot` can be reading it.
 
@@ -1305,7 +1385,7 @@ would instead return a live handle to the refill.
 
 Because hoisting destroys intermediate parent→child edges as the flattening
 proceeds, the root is pinned for the whole multi-batch operation with the
-**in-flight pin** (`CapabilitySlot::pinned`, stored in the slot's `pin` byte, written only under
+**in-flight pin** (`CapabilitySlot::pinned`, bit 8 of the slot's header word, written only under
 the derivation write lock and read under it by every path that acts on it; the advisory
 pre-checks of [§ Storage: Hybrid Radix Directory](#storage-hybrid-radix-directory) read it
 without that lock, and their locked path re-decides; a move pins its source and destination
@@ -1629,7 +1709,7 @@ resolve(slot_id):
     // O(1) registry lookup; none if unregistered or the epoch is stale
     cspace = lookup_cspace(slot_id.cspace_id, slot_id.epoch)
     slot = cspace.slot(slot_id.index)        // O(1) lookup (two or three levels)
-    return none if slot is Null, else slot   // occupancy gate (resolve_slot_mut)
+    return none if slot is Null, else slot   // occupancy gate (resolve_slot)
 ```
 
 Resolution does not require holding a lock on the target `CSpace` — the derivation

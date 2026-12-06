@@ -320,7 +320,7 @@ The launch options, the same in both modes:
 | `--arch` | Target architecture (default: `x86_64`) |
 | `--cpus` | Number of vCPUs to expose to the guest (default: `4`; bounded by `1..=8192`, `boot_protocol::MAX_CPUS`, the boot protocol's CPU ceiling) |
 | `--threads-per-core` | Logical CPUs per core in the guest's topology (default: `1`; must divide `--cpus`). Above 1 the launch passes `-smp <cpus>,threads=<n>`, and QEMU derives the cores from it. On x86_64 the guest's `CPUID` leaf 0BH reports the SMT level under TCG and KVM alike, so `2` boots SMT sibling pairs, which the kernel's placement spreads threads across ([core/kernel/docs/scheduler.md](../core/kernel/docs/scheduler.md) § SMT Awareness); ktest's `integration::smt_siblings` logs the cores it finds. On riscv64 the kernel takes each hart as a core of its own whatever the topology says |
-| `--numa-nodes` | NUMA nodes in the guest's machine (default: `1`, which passes no `-numa`; bounded by `1..=256`, `boot_protocol::MAX_NUMA_NODES`). Must divide `--cpus` into whole cores of `--threads-per-core` and `--mem` into whole MiB. Above 1 each node is a socket (`-smp` `sockets=<n>`) with an equal, contiguous share of the vCPUs and the memory, and every pair of nodes is 21 apart, not 20, the distance the kernel takes when the firmware gives none, so a boot's reported distances show that the firmware's were read. The firmware's tables (the ACPI SRAT and SLIT, and the device tree's `numa-node-id` and `distance-map`) name the nodes, which the kernel reports. A multi-node ktest boot runs at `--mem 1024`: ktest's retype cases need about 280 MiB in the largest RAM cap, and at the default 512 MiB split over two nodes the cut at the node boundary leaves each RAM cap under 256 MiB. After `cargo xtask mkdisk --harness ktest`, `cargo xtask run --arch <a> --runs 1 --timeout <s> --cpus 4 --numa-nodes 2 --mem 1024 --require '\[ktest\] numa nodes=2 cpu_nodes=2 ram_nodes=2 remote=21'` boots it and checks ktest's `integration::numa_topology` line |
+| `--numa-nodes` | NUMA nodes in the guest's machine (default: `1`, which passes no `-numa`; bounded by `1..=256`, `boot_protocol::MAX_NUMA_NODES`). Must divide `--cpus` into whole cores of `--threads-per-core` and `--mem` into whole MiB. Above 1 each node is a socket (`-smp` `sockets=<n>`) with an equal, contiguous share of the vCPUs and the memory, and every pair of nodes is 21 apart, not 20, the distance the kernel takes when the firmware gives none, so a boot's reported distances show that the firmware's were read. The firmware's tables (the ACPI SRAT and SLIT, and the device tree's `numa-node-id` and `distance-map`) name the nodes, which the kernel reports. A multi-node ktest boot runs at `--mem 1024`: ktest's retype cases need about 280 MiB in the largest RAM cap, and at the default 512 MiB split over two nodes the cut at the node boundary leaves each RAM cap under 256 MiB. After `cargo xtask mkdisk --harness ktest`, `cargo xtask run --arch <a> --runs 1 --timeout <s> --cpus 4 --numa-nodes 2 --mem 1024 --require '\[ktest\] numa nodes=2 cpu_nodes=2 ram_nodes=2 remote=21'` boots it and checks ktest's `integration::numa_topology` line. A multi-node svctest boot runs svctest's `memmgr_numa_refill` phase, which skips on one node: after `cargo xtask mkdisk --svctest ci`, `cargo xtask run --arch <a> --runs 1 --timeout 900 --cpus 4 --numa-nodes 2 --mem 1024 --test-devices --require '\[svctest\] numa refill nodes=2 local'` boots it and checks the phase's line |
 | `--mem` | Guest memory size in MiB (default: `512`) |
 | `--riscv-mmu` | Guest RISC-V paging-mode ceiling (default: `sv48`; riscv64 only, ignored on x86_64). Sets the QEMU `svNN` CPU properties, which cap the `satp` modes the CPU implements (and the DTB `mmu-type` QEMU authors); the bootloader takes the DTB `mmu-type` as the candidate (Sv57 when the firmware publishes no DTB, as under EDK2) and confirms it with a `satp` write-probe that falls back to the next-narrower mode ([core/boot/docs/page-tables.md](../core/boot/docs/page-tables.md) § Mode negotiation), and the kernel recovers the active mode from `satp`, per [docs/memory-model.md](../docs/memory-model.md) § RISC-V (Sv39 / Sv48 / Sv57). The default pins `sv48` because QEMU ≥ 8.0 otherwise defaults the rv64 CPU to `sv57` |
 | `--riscv-zkr` | Whether the guest RISC-V CPU implements the Zkr entropy source (default: `on`; riscv64 only, ignored on x86_64). Appends `zkr=on` or `zkr=off` to the QEMU `-cpu` model. With it, OpenSBI grants S-mode the `seed` CSR and the kernel's pool seeds from it beside the firmware boot seed (`entropy: seeded from hardware RNG`); `off` boots the path without the source, where the kernel's probe of the CSR traps and the pool seeds from the boot seed and jitter ([core/kernel/docs/entropy.md](../core/kernel/docs/entropy.md) § Sources and graceful degradation). Runs with `off` are manual ([docs/testing.md](../docs/testing.md#coverage-tiers) § Coverage tiers) |
@@ -921,6 +921,7 @@ options it takes:
 | `hotplug` | x86_64 (4), riscv64 (3) | init | host run | none |
 | `storage-roles` | x86_64 (4), riscv64 (4) | init | usertest | none |
 | `blk-stall` | x86_64 (1), riscv64 (1) | init | usertest | none |
+| `launch-stall` | x86_64 (1), riscv64 (1) | init | usertest | none |
 
 Before a case runs, `test` checks that the case runs on the architecture, that the sysroot was built
 for it, and that the recorded harness is the case's bundle (`ktest` for `kaslr`, `pstore` and `cet`,
@@ -1723,6 +1724,40 @@ cargo xtask test blk-stall [--arch x86_64|riscv64] [--cpus N] [--mem MIB]
 
 See [docs/testing.md](../docs/testing.md#block-stall-blk-stall-case) § Block stall for what each
 round covers.
+
+#### The `launch-stall` case
+
+Check that svcmgr retries a restart whose binary was not read while the root filesystem stalls, and
+that the restart completes once the stall ends, on either arch. Stages the GDB stub service naming
+`entropyd`, as `run --debug-target` stages it, and boots the default boot set once, headless, with
+the QMP socket, the debug port and QEMU's stdin on the guest UART. Once the stub's
+`[gdbstub] attached to entropyd` line comes, the host connects over the debug port and detaches,
+releasing `entropyd`, then waits up to five minutes for the terminal's `terminal: READY for
+injection` line, svcmgr's reconciliation line and the shell's `$ ` prompt. Then, in the one boot:
+
+1. QMP `block_set_io_throttle` limits the boot disk (`hd0`) to one byte a second, and the shell runs
+   `fb-charset`, a program every image holds and no boot runs, so procmgr's read of its binary
+   stalls in QEMU. The virtio-blk driver must log `request in flight: ` within a minute;
+2. the host holds `entropyd` again through the stub and moves its main thread to program counter 0,
+   as the `shutdown` case's core-death boots do. svcmgr must log
+   `entropyd: binary not read, retry=` within 40 seconds, while the walk to the binary waits behind
+   the held read until vfsd's bound on it ends. The host then lifts the limit, whatever the outcome;
+3. svcmgr must log `service restarted: entropyd` within a minute, and the shell must show its prompt
+   again within 30 seconds.
+
+A `binary not read after` line of svcmgr (a launch given up), a `request lost` line of the driver,
+QEMU's exit, or a missing line within its bound fails the case, and the failure names what was
+awaited and its bound. The case needs the single-disk layout (`cargo xtask mkdisk --arch A`) and
+refuses images in the split-data layout before it boots. It kills QEMU whatever the outcome, removes
+the stub's recipe and repacks the images in the layout they had. It requires a populated sysroot:
+
+```sh
+cargo xtask build [--arch x86_64|riscv64]
+cargo xtask test launch-stall [--arch x86_64|riscv64] [--cpus N] [--mem MIB]
+```
+
+See [docs/testing.md](../docs/testing.md#launch-stall-launch-stall-case) § Launch stall for what
+each step covers.
 
 ---
 

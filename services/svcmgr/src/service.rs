@@ -29,6 +29,18 @@ pub const POLICY_NEVER: u8 = 2;
 
 // ── Service table ───────────────────────────────────────────────────────────
 
+/// A restart that waits in the launch retry (`svcmgr_defs::launch_retry`):
+/// its next retry, and the exit reason of the death it restarts, which the
+/// lines of a service it leaves down report.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RestartRetry
+{
+    /// The retry it waits for.
+    pub retry: svcmgr_defs::launch_retry::LaunchRetry,
+    /// The exit reason of the death whose restart waits.
+    pub exit_reason: u64,
+}
+
 /// A monitored service entry in svcmgr's service table.
 pub struct ServiceEntry
 {
@@ -85,6 +97,11 @@ pub struct ServiceEntry
     /// `services/svcmgr/docs/restart-protocol.md` § Decision tree). The entry
     /// is inactive and holds no instance meanwhile. `None` otherwise.
     pub memory_wait: Option<svcmgr_defs::memory_wait::MemoryWait>,
+    /// The restart's launch retry, when procmgr's create failed because the
+    /// binary was not read (`svcmgr_defs::launch_retry`;
+    /// `services/svcmgr/docs/restart-protocol.md` § Launch retry). The entry
+    /// is inactive and holds no instance meanwhile. `None` otherwise.
+    pub launch_retry: Option<RestartRetry>,
     /// Whether svcmgr launched the service from its recipe, as against
     /// binding one init started (memmgr, procmgr, devmgr, vfsd). Only a
     /// service svcmgr launched may be stopped
@@ -147,6 +164,7 @@ impl ServiceEntry
             restart_budget: RestartBudget::new(),
             active: false,
             memory_wait: None,
+            launch_retry: None,
             launched: false,
             node_handle: 0,
             bootstrap_badge: 0,

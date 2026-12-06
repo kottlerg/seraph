@@ -94,7 +94,12 @@ endpoint's receivers (below).
 CPU that queues no thread but its idle thread first claims the receiver its own CPU's table holds
 for the endpoint, without the endpoint's lock. Any other call, and one that finds no such receiver,
 takes the lock, then the longest-waiting queued receiver, else a receiver published in a CPU's
-table, scanning the CPUs in index order. A CPU's table holds at most one receiver of an endpoint,
+table, scanning the CPUs in index order; on a machine of more than one NUMA node the CPUs of the
+caller's node are scanned first, in index order, then every other CPU, so a call goes to a receiver
+on its own node whenever one is published there (`RecvQueue::claim_parked_near`). Each CPU is
+scanned once either way, and on one node the locked path adds only the test of the node count. A
+call that finds no receiver queues as a sender, and the receiver that binds it is whichever comes
+to the endpoint first, of any node. A CPU's table holds at most one receiver of an endpoint,
 the first to park on it from that CPU; a later receiver of the endpoint parking from the same CPU
 joins the queue. The occupancy condition is the one under which the synchronous wake rule runs an
 RT receiver on the caller's CPU, a fair one being passed there whatever the CPU queues
@@ -248,10 +253,12 @@ reaches.
    touching the caller or either queue)
 4. if a receiver is queued or published in a table:
    // Fast path: receiver is already waiting
-   a. recv_tcb = the head of the recv queue (dequeued), else the receiver of
-      the first CPU's table that holds one for the endpoint (claimed, live or
-      in an untaken transit: § Wait Queues); the claim owns its receive, so a
-      timed receive's sleep-list entry is removed (cancel_timed_entry)
+   a. recv_tcb = the head of the recv queue (dequeued), else a receiver
+      published for the endpoint in a CPU's table, the CPUs scanned in index
+      order, those of the caller's NUMA node first on a machine of more than
+      one node (claim_slot_receiver; claimed, live or in an untaken transit:
+      § Wait Queues); the claim owns its receive, so a timed receive's
+      sleep-list entry is removed (cancel_timed_entry)
    b. Pin current_tcb for its eventual reply wake (wake_in_flight = 1),
       store a timed call's sleep_deadline, publish the caller binding (the
       server's reply capability): recv_tcb.reply_tcb = current_tcb (Release

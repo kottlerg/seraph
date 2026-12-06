@@ -99,9 +99,9 @@ Allocation Contract").
   §"Reclamation".
 - **Budget accounting** — charge every page lent to a process to its budget
   node, refuse a charge over the max of the node or an ancestor with `LIMIT`
-  (a demand fault with decline code 10), and keep the system reserve for the
-  core (see [`docs/memory-pool.md`](docs/memory-pool.md) § Distribution
-  policy).
+  (a demand fault with decline code 10), refuse a new node under a chain already
+  `MAX_NODE_DEPTH` deep with `LIMIT`, and keep the system reserve for the core (see
+  [`docs/memory-pool.md`](docs/memory-pool.md) § Distribution policy).
 - **Disk tier** — serve the swap service's swap labels on the swap authority alone: hand it
   compressed chunks, and chunks whose stream gains nothing as their pages, sealed under a per-boot
   key that never leaves memmgr, redirect a fault on a chunk on disk to it, and restore the chunk
@@ -209,8 +209,9 @@ The full memmgr IPC specification is in
   committed draw, and unlend its lent chunks from `from`, a bounded walk a request (procmgr-only)
 - `MAKE_PRIVATE(badge, va, len) → reached` — give each page of a range of a process's attachments
   that maps its origin a copy of its own, for a debugger (procmgr-only)
-- `QUERY_RESIDENCY(badge, va, len) → stop, counts…` — count the pages of a range of a process's
-  address space by residency state, for a debugger, changing nothing (procmgr-only)
+- `QUERY_RESIDENCY(badge, va, len, node) → stop, counts…, on_node` — count the pages of a range of
+  a process's address space by residency state, and the resident ones on a NUMA node, for a
+  debugger, changing nothing (procmgr-only)
 - `CAPTURE_CHUNKS(badge, cursor, end, flags, offset, pages…) → cursor, written, need, descriptors`
   — describe a held target's regions, and write what memmgr holds of each into the Memory caps the
   request carries, for procmgr's `SNAPSHOT` (procmgr-only)

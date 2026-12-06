@@ -300,6 +300,13 @@ capabilities name, or its recipe states why its loss is critical.
 | drivers | devmgr | revoke and re-resolve, at the class's next ordinal, within a per-record budget ([devmgr responsibilities](../services/devmgr/docs/responsibilities.md#driver-restart); [restart-budget](../shared/restart-budget/README.md)); a driver's create procmgr refuses with an error a later create can outlive, a start's or a restart's, is retried within a bound of its own, the budget charged nothing ([devmgr responsibilities](../services/devmgr/docs/responsibilities.md#create-retry)); the IOMMU driver restarts beneath its units, not by revoke and re-resolve ([Device Management § IOMMU Driver Restart](device-management.md#iommu-driver-restart)); the driver of the root filesystem's disk never restarts (§ Core Set and System Death) |
 | fs drivers | vfsd | revoke and re-resolve, at the same mount path, within a per-mount budget ([vfsd namespace composition § Driver restart](../services/vfsd/docs/namespace-composition.md#driver-restart); [restart-budget](../shared/restart-budget/README.md)); the root filesystem's driver never restarts (§ Core Set and System Death) |
 
+A launch svcmgr makes, a first launch or a restart, whose create failed because the service's
+binary was not read, the file server having stalled or failed the read, is made again within a bound
+of its own, the restart budget charged nothing, and a first launch that seeds a name of a provider
+waiting so is held until that provider has launched or its retries are given up ([Restart Protocol §
+Launch retry](../services/svcmgr/docs/restart-protocol.md#launch-retry)). A stall of the root
+filesystem shorter than the bound so costs no service its launch.
+
 ---
 
 ## Restart Authority

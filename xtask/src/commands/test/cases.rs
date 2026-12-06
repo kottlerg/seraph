@@ -123,8 +123,8 @@ pub fn case(case: TestCase) -> Case
 {
     use super::dma_confinement;
     use super::{
-        blk_stall, cet, debug_port, enrolment, hotplug, kaslr, pstore, pstore_logd, rollback,
-        secureboot, shutdown, signing, storage_roles, terminal, tpm, vmgenid, wedge,
+        blk_stall, cet, debug_port, enrolment, hotplug, kaslr, launch_stall, pstore, pstore_logd,
+        rollback, secureboot, shutdown, signing, storage_roles, terminal, tpm, vmgenid, wedge,
     };
     match case
     {
@@ -262,6 +262,15 @@ pub fn case(case: TestCase) -> Case
             options: &[],
             weight: Some(60),
             run: blk_stall::run,
+        },
+        // One boot: a stalled disk, then a killed service's retried restart.
+        TestCase::LaunchStall => Case {
+            arches: &[(Arch::X86_64, 1), (Arch::Riscv64, 1)],
+            bundle: Harness::Init,
+            cell: Cell::Ci(Tester::Usertest),
+            options: &[],
+            weight: Some(120),
+            run: launch_stall::run,
         },
         // The ktest boot on shadow stacks, then the corrupted return.
         TestCase::Cet => Case {
@@ -714,6 +723,7 @@ mod tests
                 Vmgenid,
                 StorageRoles,
                 BlkStall,
+                LaunchStall,
                 Shutdown
             ]
         );
@@ -730,6 +740,7 @@ mod tests
                 Wedge,
                 StorageRoles,
                 BlkStall,
+                LaunchStall,
                 Shutdown
             ]
         );

@@ -651,15 +651,19 @@ is therefore the same in every run of one build, whatever the runner's load, unl
 depends on the order in which earlier host-timed events (a device completion, the end of an idle)
 left the system's state, such as the order of a page cache's slots. The timer tick's phase follows
 the end of each earlier idle, which is at host time, so the ticks a long window takes, and any
-switch they cause, can differ from run to run. At more than one CPU the vCPUs share the clock, so a
-window also counts the other vCPUs' instructions. While every vCPU idles, the guest's clock follows
-the host's time up to its next timer deadline (QEMU's `sleep=on`), so a device completion ends the
-idle as it would on hardware, and a window that idles counts host time. It boots each three times
-at one CPU and once at four, the ubench boots with a framebuffer (`--display framebuffer`) and their
-logs saved in `ubench/` beside the ktest boots', and one `cargo xtask bench-check --mode icount`
-over both sets compares each measurement's lowest p50 over the runs that reported its suite with its
-baseline under `xtask/baselines/bench/icount/`
-([xtask/README.md § `cargo xtask bench-check`](../xtask/README.md#cargo-xtask-bench-check)).
+switch they cause, can differ from run to run. A thread an earlier step woke that still waits in the
+CPU's run queue as a window opens is one such switch: until a tick lets it run, each direct switch
+of an IPC call or reply tests the queue at a cost of its own, so ubench and fsbench open each
+measured loop on a settled CPU ([services/ubench/README.md § Settled
+CPU](../services/ubench/README.md#settled-cpu)). At more than one CPU the vCPUs share the clock, so
+a window also counts the other vCPUs' instructions. While every vCPU idles, the guest's clock
+follows the host's time up to its next timer deadline (QEMU's `sleep=on`), so a device completion
+ends the idle as it would on hardware, and a window that idles counts host time. It boots each three
+times at one CPU and once at four, the ubench boots with a framebuffer (`--display framebuffer`) and
+their logs saved in `ubench/` beside the ktest boots', and one `cargo xtask bench-check --mode
+icount` over both sets compares each measurement's lowest p50 over the runs that reported its suite
+with its baseline under `xtask/baselines/bench/icount/` ([xtask/README.md § `cargo xtask
+bench-check`](../xtask/README.md#cargo-xtask-bench-check)).
 
 The one-CPU counts gate: a count further from its baseline than the larger of 1% of it and 8
 instructions, in either direction, fails the cell, as does a measurement whose measured loop idled
@@ -1520,7 +1524,8 @@ that took a second or more with the cause it found, and checks the used ring onc
 request is in flight, so a completion whose interrupt never arrives is found
 ([services/drivers/virtio/blk/README.md](../services/drivers/virtio/blk/README.md) § Slow requests
 names the lines). `cargo xtask test blk-stall [--arch]` (both arches) boots the default boot set
-once and types a read of a file no boot reads at the shell in each of two rounds:
+once and, in each of two rounds, types at the shell the name of a program every image holds and no
+boot runs, so procmgr's reads of its binary reach the disk:
 
 1. Limit the boot disk to one byte a second (QMP `block_set_io_throttle`), a device that completes
    late: the driver logs `request in flight: `. Lifting the limit restarts the read, and the
@@ -1531,6 +1536,30 @@ once and types a read of a file no boot reads at the shell in each of two rounds
 
 A `request lost` line, QEMU's exit, or a missing line within its bound fails the case. See
 [xtask/README.md § The `blk-stall` case](../xtask/README.md#the-blk-stall-case) for the command.
+
+### Launch stall (`launch-stall` case)
+
+svcmgr makes again, within a bound, a launch whose create failed because the service's binary was
+not read, a restart included, and charges the retries to no restart budget
+([services/svcmgr/docs/restart-protocol.md](../services/svcmgr/docs/restart-protocol.md) § Launch
+retry). `cargo xtask test launch-stall [--arch]` (both arches) stages the GDB stub service naming
+`entropyd`, boots the default boot set once, and in that boot:
+
+1. Limits the boot disk to one byte a second (QMP `block_set_io_throttle`) and types at the shell
+   the name of a program no boot runs (`fb-charset`): the virtio-blk driver logs
+   `request in flight: `, and fatfs, which answers on one dispatch thread, holds every later request
+   of the root filesystem behind the read.
+2. Kills `entropyd` through the stub: the walk to the binary of its restart ends at vfsd's bound on
+   a call that falls through to the root filesystem, and svcmgr logs
+   `entropyd: binary not read, retry=`.
+3. Lifts the limit: svcmgr's retry restarts `entropyd` (`service restarted: entropyd`), and the
+   shell shows its prompt again.
+
+svcmgr's `binary not read after` line, a `request lost` line, QEMU's exit, or a missing line within
+its bound fails the case. The stub's recipe is removed and the images repacked in the layout they
+had, whatever the outcome. See
+[xtask/README.md § The `launch-stall` case](../xtask/README.md#the-launch-stall-case) for the
+command.
 
 ### PCI Express hotplug (`hotplug` case)
 
@@ -1705,8 +1734,8 @@ order ([xtask/README.md § Cells](../xtask/README.md#cells)): the `terminal` cas
 boots, the `rollback` case's three boots, the `enrolment` case's six boots, the `secureboot` case's
 four boots, the `wedge` case's boots (two on x86_64, four on riscv64), on x86_64 the `vmgenid`
 case's save/restore boot pair, the `storage-roles` case's five boots, the `blk-stall` case's boot,
-and the `shutdown` case's boots, nine on x86_64 (the reboot, the power button and the seven core
-deaths) and eight on riscv64.
+the `launch-stall` case's boot, and the `shutdown` case's boots, nine on x86_64 (the reboot, the
+power button and the seven core deaths) and eight on riscv64.
 The `ktest` cell's cases are the `kaslr` case's three boots and the `pstore` case's three; the
 `svctest` cell has none. The terminal and wedge boots have *no* shutdown-invoking harness: the
 `terminal` and `wedge` cases compute the verdict host-side and kill QEMU themselves. The reboot
@@ -1794,7 +1823,7 @@ registry runs it on (its `md-test-cells` rule).
 | Cell | Tier | Architectures | Launch | Cases | Covers |
 |---|---|---|---|---|---|
 | `svctest` | Canonical | x86_64, riscv64; debug, release | the main set with the test devices (`--test-devices`); svctest staged with its fixtures (`crasher`, `crasher-worker`, `crasher-boot`, `crasher-once`, `memhog`, `reserve-creator`, `stopsrc`), crashd's test recipe, oomd's test recipe and logdisk's test recipe; in release, QEMU std VGA with no window (`--display framebuffer`), failing on `framebuffer case skipped` | none | the services harness: the main set's drivers and the test devices, in release the framebuffer driver and the framebuffer cases of svctest's drivers and `logd_sinks` phases (Framebuffer cell below), in debug the boot with no display, DMA confinement and MSI delivery, the filesystem, the restart, out-of-memory, and stop-source paths its fixtures drive, the crash reports of its boot ([Crash reports](#crash-reports)), and the console's whole lines ([Console whole lines](#console-whole-lines)) |
-| `usertest` | Canonical | x86_64, riscv64; debug, release | the main set; usertest staged; vfsd at debug (`mkdisk --log-levels`) | `terminal`, `pstore-logd`, `signing`, `dma-confinement`, `rollback`, `enrolment`, `secureboot`, `wedge`, `vmgenid` (x86_64), `storage-roles`, `blk-stall`, `shutdown` | the programs surface, a boot with no crash report ([Crash reports](#crash-reports)), the delivery of log levels ([Log levels](#log-levels-usertest-cell)), and what each case covers (Gating) |
+| `usertest` | Canonical | x86_64, riscv64; debug, release | the main set; usertest staged; vfsd at debug (`mkdisk --log-levels`) | `terminal`, `pstore-logd`, `signing`, `dma-confinement`, `rollback`, `enrolment`, `secureboot`, `wedge`, `vmgenid` (x86_64), `storage-roles`, `blk-stall`, `launch-stall`, `shutdown` | the programs surface, a boot with no crash report ([Crash reports](#crash-reports)), the delivery of log levels ([Log levels](#log-levels-usertest-cell)), and what each case covers (Gating) |
 | `ktest` | Canonical | x86_64, riscv64; debug, release | the composed ktest bundle with the `mapredo` knob; on riscv64 debug with `--idle-wait on`, and on x86_64 debug a second boot, of a focused ktest with `--idle-wait on` | `kaslr`, `pstore` | the kernel tests, the bootloader's redo of steps 6 and 7 ([Steps 6 and 7 redo](#steps-6-and-7-redo-ktest-cell)), KASLR, the persistent-store region across a warm reset ([Persistent store](#persistent-store-pstore-case)), and the monitored idle wait ([Idle wait](#idle-wait-ktest-cell)) |
 | `bench` | Canonical | x86_64, riscv64; release | the bench-only ktest bundle, then the init image with ubench staged and a framebuffer, each under icount (`--icount`), at 1 CPU (three runs) and 4 CPUs (one) | none | each kernel and userspace benchmark's instruction count against its baseline ([Benchmarks](#benchmarks-bench-cell)), and ktest's Tier I counts, exact at 1 CPU ([core/ktest/README.md § Tier I](../core/ktest/README.md#tier-i--archrun_icount)) |
 | boundary | Local and release host runs | x86_64, riscv64; debug, and release at release runs | the ktest bundle at 16 and at 128 CPUs | none | the CPU-count surface (Boundary surface below) |
@@ -1803,7 +1832,7 @@ registry runs it on (its `md-test-cells` rule).
 | one-cpu | Release host runs | x86_64, riscv64; debug | svctest staged as the canonical svctest cell stages it, with the test devices, then usertest staged as Gating stages it, each at 1 CPU (`--cpus 1`) | none | a wait of a thread at an RT level that ends only while another CPU runs the threads below its level (One-CPU cell below) |
 | 4kn | Local and release host runs | x86_64, riscv64; debug | svctest from a 4Kn disk (`mkdisk --block-size 4096`) | none | 4096-byte logical blocks (Disk variations below) |
 | second-disk | Local and release host runs | x86_64, riscv64; debug | svctest with `/data` and swap on a second disk (`mkdisk --split-data`, `--second-disk`) | none | the data and swap partitions on their own disk, named by the storage statement |
-| shared-line | Local and release host runs | x86_64, riscv64; debug | as second-disk, both disks on one `INTx` line (`--second-disk-shared-line`), requiring virtio-blk's first wired delivery; on riscv64 a second boot at two NUMA nodes (`--cpus 4 --numa-nodes 2 --mem 1024`) | none | two virtio-blk devices served on one interrupt line, and its delivery; on riscv64 a wired line of an APLIC domain past the first (Disk variations below) |
+| shared-line | Local and release host runs | x86_64, riscv64; debug | as second-disk, both disks on one `INTx` line (`--second-disk-shared-line`), requiring virtio-blk's first wired delivery; on riscv64 a second boot at two NUMA nodes (`--cpus 4 --numa-nodes 2 --mem 1024`) | none | two virtio-blk devices served on one interrupt line, and its delivery; on riscv64 a wired line of an APLIC domain past the first, and svctest's `memmgr_numa_refill` phase (Disk variations below) |
 | oversize-block | Local and release host runs | x86_64, riscv64; debug | svctest with a second disk at 8192-byte blocks (`--second-disk-block-size 8192`) | none | the refusal of a disk above virtio-blk's largest block size |
 | no-iommu | Local and release host runs | x86_64, riscv64; debug | svctest with the IOMMU detached (`--iommu absent`) | none | devmgr's unconfined path (Release host runs below) |
 | framebuffer | Local and release host runs | x86_64, riscv64; debug | svctest with QEMU std VGA and no window (`--display framebuffer`) | none | the framebuffer driver in the debug profile (Framebuffer cell below) |
@@ -2427,7 +2456,13 @@ follow; a change to these boots' times re-derives it. The boots make the four st
 surfaces above): in the commands below, 4kn is the first `run --runs` boot, second-disk the second,
 shared-line the third (and on riscv64 the fourth), and oversize-block the last, each after the
 `mkdisk` before it; a PR that owes some of the cells runs those boots, and the release host runs run
-every boot of the list.
+every boot of the list. The riscv64 two-node boot also carries svctest's `memmgr_numa_refill`
+phase, which skips on one node and requires seven in eight of the pages of a demand region faulted
+on each node's CPU to be backed from that node, by memmgr's node-local chunk-cache refill and its
+node-ordered pool selection
+([memory-pool.md](../services/memmgr/docs/memory-pool.md#per-cpu-caches) § Per-CPU caches), so
+that phase is gated by the release host runs and by the PRs that owe the shared-line cell, not by
+every PR that changes memmgr.
 
 ```sh
 # Disk variations, per architecture (clean between architectures):
@@ -2441,10 +2476,12 @@ cargo xtask run --arch <arch> --runs 1 --timeout 900 \
 cargo xtask run --arch <arch> --runs 1 --timeout 900 \
     --second-disk disk-data.img --second-disk-shared-line --test-devices \
     --require '\[virtio-blk\] interrupt: first delivery on the wired line'
-# riscv64 only: the shared-line boot at two NUMA nodes
+# riscv64 only: the shared-line boot at two NUMA nodes, which also runs svctest's
+# memmgr_numa_refill phase
 cargo xtask run --arch riscv64 --runs 1 --timeout 900 --cpus 4 --numa-nodes 2 --mem 1024 \
     --second-disk disk-data.img --second-disk-shared-line --test-devices \
-    --require '\[virtio-blk\] interrupt: first delivery on the wired line'
+    --require '\[virtio-blk\] interrupt: first delivery on the wired line' \
+    --require '\[svctest\] numa refill nodes=2 local'
 cargo xtask mkdisk --arch <arch> --repack-only
 cp disk.img target/xtask/second-disk.img
 cargo xtask run --arch <arch> --runs 1 --timeout 900 \

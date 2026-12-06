@@ -24,11 +24,11 @@ use std::hash::RandomState;
 
 use fat_parse::node_slab::{self, NodeSlab};
 
+use crate::alloc::FatError;
 use crate::bpb::{FatState, FatType};
 use crate::cache::PageCache;
 use crate::dir::{
-    DirEntry, DirEntryLocation, MAX_LFN_UTF8, find_in_directory_with_location,
-    read_dir_entry_at_index,
+    DirEntry, DirEntryLocation, MAX_LFN_UTF8, find_in_directory, read_dir_entry_at_index,
 };
 use namespace_protocol::{
     EntryName, EntryTarget, EntryView, MemoryReply, NamespaceBackend, NamespaceRights, NodeId,
@@ -190,6 +190,24 @@ impl NodeTable
     }
 }
 
+/// The namespace protocol's answer to a failed directory walk: the
+/// driver's own heap exhaustion is `OutOfResources`, every other failure
+/// (a block read that failed, a corrupt directory or chain) `IoError`, so
+/// a client tells either from a name the directory does not hold
+/// (`NotFound`). A walk returns only `Io`, `Corrupt` and `NoMemory`.
+fn ns_error(err: FatError) -> NsError
+{
+    match err
+    {
+        FatError::NoMemory => NsError::OutOfResources,
+        FatError::Io
+        | FatError::Corrupt
+        | FatError::NoSpace
+        | FatError::FileTooLarge
+        | FatError::Exists => NsError::IoError,
+    }
+}
+
 /// `NamespaceBackend` over a FAT volume.
 ///
 /// Holds borrowed access to fatfs's long-lived state. Constructed
@@ -284,14 +302,13 @@ impl NamespaceBackend for FatfsBackend<'_>
         // surfaces the on-disk `DirEntryLocation` so the write-side
         // dispatch can patch metadata in place without re-scanning the
         // parent directory.
-        let (entry, loc) = find_in_directory_with_location(
-            dir_cluster,
-            name,
-            self.state,
-            self.cache,
-            self.ipc_buf,
-        )
-        .ok_or(NsError::NotFound)?;
+        let (entry, loc) =
+            match find_in_directory(dir_cluster, name, self.state, self.cache, self.ipc_buf)
+            {
+                Ok(Some(found)) => found,
+                Ok(None) => return Err(NsError::NotFound),
+                Err(e) => return Err(ns_error(e)),
+            };
 
         let kind = Self::entry_kind(&entry);
         let node_id = self
@@ -333,16 +350,17 @@ impl NamespaceBackend for FatfsBackend<'_>
     fn readdir_entry(&mut self, dir: NodeId, idx: u32) -> Result<Option<EntryName>, NsError>
     {
         let dir_cluster = self.cluster_for(dir)?;
-        let Some(entry) = read_dir_entry_at_index(
+        let entry = match read_dir_entry_at_index(
             dir_cluster,
             u64::from(idx),
             self.state,
             self.cache,
             self.ipc_buf,
         )
-        else
         {
-            return Ok(None);
+            Ok(Some(entry)) => entry,
+            Ok(None) => return Ok(None),
+            Err(e) => return Err(ns_error(e)),
         };
         let mut name_buf = [0u8; MAX_LFN_UTF8];
         // A long name past the protocol's name limit is listed under its

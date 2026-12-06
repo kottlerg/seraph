@@ -45,7 +45,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use bench::{Counters, CycleRate, Span, SpanTally, Value, WINDOW_OPS_KEY, summarize};
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels};
 
-use crate::harness::{IdleSpan, Outcome, calibrate, elapsed_us, report, skip};
+use crate::harness::{IdleSpan, Outcome, calibrate, elapsed_us, report, settle, skip};
 
 /// Where the build installs the fixture whose `faultstorm` mode faults.
 const PROGRAM_MODES: &str = "/tests/fixtures/programs/program-modes";
@@ -299,6 +299,7 @@ fn observe(counters: &Counters, storm: &mut Storm) -> Result<Measured, String>
     let mut elapsed = 0u64;
     let mut lock_waits = [0u64; LOCK_WAITS.len()];
     let mut holds: [KindHolds; HOLD_KINDS.len()] = core::array::from_fn(|_| KindHolds::default());
+    settle()?;
     let mut idle = IdleSpan::open();
     let mut spans = Spans::new(storm.faulters.len())
         .map(Box::new)

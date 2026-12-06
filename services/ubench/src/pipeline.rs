@@ -32,7 +32,7 @@ use syscall_abi::{
     THREAD_PLACEMENT_REMOTE_WAKES, THREAD_PLACEMENT_WAKE_MOVES,
 };
 
-use crate::harness::{IdleSpan, Outcome, calibrate, elapsed_us, report};
+use crate::harness::{IdleSpan, Outcome, calibrate, elapsed_us, report, settle};
 
 /// The work values measured: iterations of [`spin`] on each side per item,
 /// from none, where a sample is the handoff alone, to work that dwarfs a
@@ -527,6 +527,7 @@ fn observe(counters: &Counters, chan: &Channel) -> Result<Measured, String>
     let mut clock_stopped = 0u64;
     let mut elapsed = 0u64;
     let mut before = [[0u32; COUNT_VIEWS.len()]; 2];
+    settle()?;
     let mut idle = IdleSpan::open();
     let rate = calibrate(counters, timed)?;
     for i in 0..WARMUP_WINDOWS + WINDOWS

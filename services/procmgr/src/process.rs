@@ -629,7 +629,7 @@ pub struct ChildSched
 /// What memmgr's `REGISTER_PROCESS` reply gave procmgr for a child
 /// (`crate::register_with_memmgr`): the child-billed SEND cap, the child's
 /// memmgr badge, and the max its budget node took. A failed registration is
-/// [`MemmgrRegistration::NONE`].
+/// [`MemmgrRegistration::NONE`], with memmgr's refusal when memmgr refused it.
 #[derive(Clone, Copy)]
 pub struct MemmgrRegistration
 {
@@ -645,6 +645,9 @@ pub struct MemmgrRegistration
     /// node (`caps[1]` of the reply, with `REGISTER_NODE_HANDLE`); `0` for
     /// none.
     pub node_handle: u64,
+    /// memmgr's error code when it refused the registration, which the create
+    /// answers as [`process_table::memmgr_refusal`] does; `0` otherwise.
+    pub refusal: u64,
 }
 
 impl MemmgrRegistration
@@ -655,6 +658,7 @@ impl MemmgrRegistration
         badge: 0,
         max: u64::MAX,
         node_handle: 0,
+        refusal: 0,
     };
 }
 
@@ -3419,6 +3423,7 @@ pub fn create_process_from_bytes(
             badge: universals.memmgr_badge,
             max: universals.memmgr_max,
             node_handle: 0,
+            refusal: 0,
         },
         process_badge,
         universals.paging,
@@ -4355,10 +4360,12 @@ pub fn make_private(
 
 /// Have memmgr count the pages of the range `[va, va + len)` of the process
 /// its badge `memmgr_badge` names by residency state
-/// (`memmgr_labels::QUERY_RESIDENCY`), and return the reply code with, on
-/// `SUCCESS`, memmgr's reply words: where it stopped, the range's end when
-/// it is all counted, else the address to ask again from, memmgr bounding the
-/// walk of one request; and the pages counted in each state. The code is
+/// (`memmgr_labels::QUERY_RESIDENCY`), and the resident ones on the NUMA node
+/// `node` names (`n + 1` for node `n`, 0 for none), and return the reply
+/// code with, on `SUCCESS`, memmgr's reply words: where it stopped, the
+/// range's end when it is all counted, else the address to ask again from,
+/// memmgr bounding the walk of one request; the pages counted in each state;
+/// and those on the node. The code is
 /// `INVALID_ARGUMENT` for a range memmgr refuses, and `OUT_OF_MEMORY` when
 /// the call failed.
 pub fn query_residency(
@@ -4366,6 +4373,7 @@ pub fn query_residency(
     memmgr_badge: u64,
     va: u64,
     len: u64,
+    node: u64,
     ipc_buf: *mut u64,
 ) -> (u64, [u64; memmgr_labels::RESIDENCY_WORDS])
 {
@@ -4373,6 +4381,7 @@ pub fn query_residency(
         .word(0, memmgr_badge)
         .word(1, va)
         .word(2, len)
+        .word(3, node)
         .build();
     let mut words = [0; memmgr_labels::RESIDENCY_WORDS];
     // SAFETY: ipc_buf is the registered IPC buffer page.

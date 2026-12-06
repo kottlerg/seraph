@@ -5,8 +5,9 @@
 
 //! Integration: a call takes the receiver parked in the caller's CPU's slot
 //! when that CPU queues no thread but its idle thread, and otherwise the
-//! longest-waiting queued receiver, else one parked in any CPU's slot
-//! (core/kernel/docs/ipc-internals.md § Wait Queues).
+//! longest-waiting queued receiver, else one parked in another CPU's slot,
+//! those of the caller's NUMA node first (core/kernel/docs/ipc-internals.md
+//! § Wait Queues).
 //!
 //! ## The hazard
 //!
@@ -37,10 +38,13 @@
 //!      queue. Calls from CPUs 1, 2 and 3 reach U1, U2 (the slot's, the first
 //!      park from CPU 2) and U3 (no record, the queue head).
 //!   3. **`fifo_fallback`** — receivers on CPUs 1 and 2 park in that order.
-//!      Four calls from CPU 2 reach CPU 2's receiver; one from CPU 3, with no
-//!      record and an empty queue, reaches the other in CPU 1's slot. A call
-//!      from CPU 2 then holds CPU 2's receiver, and a second call from CPU 2,
-//!      whose record went with the held receiver, reaches CPU 1's.
+//!      Four calls from CPU 2 reach CPU 2's receiver; one from CPU 0, with no
+//!      record and an empty queue, reaches the other in CPU 1's slot: CPU 1 is
+//!      first in index order, and a two-node boot (`--numa-nodes 2`) puts it
+//!      on CPU 0's node or CPU 0 on a node that holds neither CPU 1 nor CPU 2
+//!      (the layouts under `near_node` below). A call from CPU 2 then holds
+//!      CPU 2's receiver, and a second call from CPU 2, whose record went with
+//!      the held receiver, reaches CPU 1's.
 //!   4. **`full_table`** — a receiver on CPU 1 and one on CPU 3 park on one
 //!      endpoint, then four receivers on CPU 3 park on four other endpoints,
 //!      which evicts the CPU 3 record of the first endpoint to its queue. A
@@ -51,6 +55,15 @@
 //!      follows at once) or by its timed receive expiring, [`STRESS_ROUNDS`]
 //!      times each. A receiver on CPU 2 then parks, and a call from CPU 1 must
 //!      reach it.
+//!   6. **`near_node`** — a receiver on CPU 0 and one on CPU 3, which serves
+//!      one call, park in that order. A call from CPU 2 reaches CPU 3's when
+//!      CPU 3 alone of the two shares CPU 2's NUMA node, though CPU 0's comes
+//!      first in index order, and the next call CPU 0's, once CPU 3's has
+//!      left; on any other layout, one node included, both calls reach CPU
+//!      0's, first in index order (`near_first`). A two-node boot
+//!      (`--numa-nodes 2`) pairs CPUs 0 and 1 and CPUs 2 and 3 on x86_64; on
+//!      riscv64 the boot hart is CPU 0, so the node of the boot hart, which
+//!      changes from boot to boot, decides which CPUs share a node.
 //!
 //! ## Pass criterion
 //!
@@ -151,6 +164,9 @@ static HOLDING: [AtomicU32; MAX_IDS] = [const { AtomicU32::new(0) }; MAX_IDS];
 static RESULT_ID: [AtomicU32; MAX_RESULTS] = [const { AtomicU32::new(u32::MAX) }; MAX_RESULTS];
 static RESULT_CPU: [AtomicU32; MAX_RESULTS] = [const { AtomicU32::new(u32::MAX) }; MAX_RESULTS];
 
+/// The receiver id the first `near_node` call must reach ([`near_first`]).
+static NEAR_FIRST: AtomicU32 = AtomicU32::new(1);
+
 /// Syscall failures in the children.
 static CHILD_ERRORS: AtomicU32 = AtomicU32::new(0);
 
@@ -164,6 +180,7 @@ enum Script
     FifoB,
     Full,
     Stress,
+    Near,
 }
 
 /// One call of a script.
@@ -227,13 +244,27 @@ fn step(script: Script, i: u32) -> Option<Step>
         (Script::Full, 0) => Some(Step::to(3, 2)),
         (Script::Full, 1) => Some(Step::to(3, 1)),
         (Script::FifoA, 0..=3) => Some(Step::to(2, 2).after(2, i.saturating_add(1))),
-        (Script::FifoA, 4) => Some(Step::to(3, 1).after(1, 1)),
+        (Script::FifoA, 4) => Some(Step::to(0, 1).after(1, 1)),
         (Script::FifoA, 5) => Some(Step {
             flag: HOLD_FLAG,
             ..Step::to(2, 2).after(2, 5)
         }),
         (Script::FifoB, 0) => Some(Step::to(2, 1).after(1, 2)),
         (Script::Stress, 0) => Some(Step::to(1, 2)),
+        (Script::Near, 0) => Some(Step::to(2, NEAR_FIRST.load(Ordering::Acquire)).after(2, 1)),
+        // CPU 0's receiver parked once, and again after serving the first call.
+        (Script::Near, 1) =>
+        {
+            let parks = if NEAR_FIRST.load(Ordering::Acquire) == 1
+            {
+                2
+            }
+            else
+            {
+                1
+            };
+            Some(Step::to(2, 1).after(1, parks))
+        }
         _ => None,
     }
 }
@@ -310,7 +341,8 @@ pub fn run(ctx: &TestContext) -> TestResult
         .and_then(|()| with_fixture(ctx, |fx| unpinned_pool(ctx, fx)))
         .and_then(|()| with_fixture(ctx, |fx| fifo_fallback(ctx, fx)))
         .and_then(|()| with_fixture(ctx, |fx| full_table(ctx, fx)))
-        .and_then(|()| stress(ctx));
+        .and_then(|()| stress(ctx))
+        .and_then(|()| near(ctx));
     let restored = thread_set_affinity(ctx.thread_cap, AFFINITY_ANY);
     result?;
     restored.map_err(|_| "ipc_receiver_order: restore affinity failed")
@@ -893,6 +925,47 @@ fn stress_round(ctx: &TestContext, fx: &mut Fixture, removal: Removal) -> TestRe
     spawn_caller(ctx, fx, CALLER_A, ep, (Script::Stress, 0, BIT_A))?;
     wait_done(fx, BIT_A)?;
     check_results(Script::Stress, 0)
+}
+
+/// Phase 6: a receiver on CPU 0 parks before one on CPU 3, which serves one
+/// call; two calls from CPU 2 reach the one [`near_first`] names, then CPU 0's.
+fn near(ctx: &TestContext) -> TestResult
+{
+    NEAR_FIRST.store(near_first(), Ordering::Release);
+    with_fixture(ctx, |fx| near_node(ctx, fx))
+}
+
+/// The receiver the first `near_node` call from CPU 2 reaches: CPU 3's (id 2)
+/// when it alone of CPUs 0 and 3 shares CPU 2's NUMA node, else CPU 0's (id 1),
+/// first in index order (core/kernel/docs/ipc-internals.md § Wait Queues).
+fn near_first() -> u32
+{
+    let node = |cpu: u64| syscall::cpu_node(cpu).ok();
+    if node(3) == node(2) && node(0) != node(2)
+    {
+        2
+    }
+    else
+    {
+        1
+    }
+}
+
+fn near_node(ctx: &TestContext, fx: &mut Fixture) -> TestResult
+{
+    let ep = new_ep(ctx, fx, 0)?;
+    spawn_receiver(ctx, fx, ep, Recv::serving(1, FOREVER), 0)?;
+    wait_parked(1, 1)?;
+    spawn_receiver(ctx, fx, ep, Recv::serving(2, 1), 3)?;
+    wait_parked(2, 1)?;
+    spawn_caller(ctx, fx, CALLER_A, ep, (Script::Near, 0, BIT_A))?;
+    wait_done(fx, BIT_A)?;
+    check_results(Script::Near, 0)?;
+    crate::log_args(format_args!(
+        "ipc_receiver_order near_node: calls=2 first={}",
+        NEAR_FIRST.load(Ordering::Acquire)
+    ));
+    Ok(())
 }
 
 /// Wait for the victim (child 0) to exit.

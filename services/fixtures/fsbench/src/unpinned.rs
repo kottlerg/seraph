@@ -28,7 +28,7 @@ use bench::{
 };
 
 use crate::open::{OPEN_DEPTH, OPEN_PATH, open};
-use crate::{BENCH_CPU, Bench, IdleSpan, WARMUP_ITERS, read_inline};
+use crate::{BENCH_CPU, Bench, IdleSpan, WARMUP_ITERS, read_inline, settle};
 
 /// `SYS_THREAD_SET_AFFINITY`'s value for no affinity (`AFFINITY_ANY`).
 const AFFINITY_ANY: u32 = u32::MAX;
@@ -78,7 +78,8 @@ enum Step
 }
 
 /// Time `shape.windows` windows of `body`, each after one untimed
-/// operation. The thread enters and leaves pinned to [`BENCH_CPU`].
+/// operation, the first on a settled CPU ([`settle`]). The thread enters and
+/// leaves pinned to [`BENCH_CPU`].
 ///
 /// The opening read is taken pinned, so it runs on `BENCH_CPU`; the
 /// affinity is cleared after it. Clearing it, and pinning again to the CPU the
@@ -94,6 +95,7 @@ fn run_windows(shape: WindowShape, counters: &Counters, mut body: impl FnMut(Ste
         idle_halts: 0,
         remote_wakes: Some(0),
     };
+    settle();
     for _ in 0..shape.windows
     {
         body(Step::Untimed);

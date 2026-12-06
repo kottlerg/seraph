@@ -18,21 +18,27 @@
 //! that have no LFN entry still surface lower-case rather than as
 //! `BOOT    CON`.
 
-use crate::alloc::{FatError, claim_cluster, find_free_cluster, free_cluster_chain};
+use crate::alloc::{
+    FatError, claim_cluster, find_free_cluster, free_cluster_chain, read_fat_entry,
+};
 use crate::bpb::{FatState, FatType, MAX_SECTOR_SIZE, sector_buffer};
 use crate::cache::PageCache;
 use crate::fat::chain_next;
+use fat_parse::dir_walk::{
+    ChainFault, Dir, DirLayout, DirReader, SectorScan, entry_at_index, find_entry, sector_slots,
+    walk,
+};
 
 // The pure 8.3/LFN decoders, checksum, case folding, entry parse, and removal
 // slot-run scan live in the host-testable `fat_parse` crate; the directory
 // search and mutation engine below consumes them over block I/O.
+pub use fat_parse::dir_walk::DirEntryLocation;
 use fat_parse::{
     ATTR_LFN, FreeRunScan, RemoveRunScan, RemoveStep, TailSet, compose_tailed_name, encode_lfn,
     is_strict_83_char, pack_lfn_slot, short_name_case, strict_83,
 };
 pub use fat_parse::{
-    DirEntry, LfnAccum, MAX_LFN_CHARS, MAX_LFN_UTF8, lfn_checksum, name_matches, parse_dir_entry,
-    to_upper,
+    DirEntry, MAX_LFN_CHARS, MAX_LFN_UTF8, lfn_checksum, parse_dir_entry, to_upper,
 };
 
 // ── Chain walking ─────────────────────────────────────────────────────────
@@ -65,8 +71,7 @@ fn next_dir_cluster(
     );
     if *steps > limit
     {
-        std::os::seraph::log!(warn: "directory chain through cluster {cluster} has a cycle");
-        return Err(FatError::Corrupt);
+        return Err(ChainFault::TooLong { cluster }.into());
     }
     chain_next(state, cluster, cache, ipc_buf)
 }
@@ -90,375 +95,170 @@ fn dir_start_cluster(state: &FatState, dir_cluster: u32) -> Result<u32, FatError
     }
     else
     {
-        std::os::seraph::log!(
-            warn: "directory walk from cluster {dir_cluster} outside data region"
-        );
-        Err(FatError::Corrupt)
+        Err(ChainFault::StartOutsideData {
+            cluster: dir_cluster,
+        }
+        .into())
     }
-}
-
-/// How a scan of one directory sector ended.
-enum SectorScan<T>
-{
-    /// The slot sought was found.
-    Found(T),
-    /// The end-of-directory marker (`0x00`) was reached: no later slot,
-    /// in this sector or any after it, holds an entry.
-    EndOfDir,
-    /// The sector ended without either; the walk goes on.
-    Continue,
 }
 
 // ── Directory search ──────────────────────────────────────────────────────
 
-/// Search a directory's cluster chain for an entry matching `name`.
-///
-/// Walks the cluster chain (or, for `dir_cluster == 0` on FAT16, the
-/// fixed root) up to the end-of-directory marker and matches against
-/// both LFN and 8.3 forms via [`scan_sector_for_name`]. Returns
-/// `Ok(None)` only when the whole directory was read and holds no such
-/// entry, so [`insert_entry`] can rely on it as an existence check.
+/// The block reads of a directory walk ([`walk`]), through the page cache
+/// and the driver's FAT-sector cache.
+struct CacheReader<'a>
+{
+    state: &'a mut FatState,
+    cache: &'a PageCache,
+    ipc_buf: *mut u64,
+    buf: Box<[u8; MAX_SECTOR_SIZE]>,
+}
+
+impl DirReader for CacheReader<'_>
+{
+    type Error = FatError;
+
+    fn read_sector(&mut self, lba: u32) -> Result<&[u8], FatError>
+    {
+        if !self
+            .cache
+            .read_sector(u64::from(lba), &mut *self.buf, self.ipc_buf)
+        {
+            return Err(FatError::Io);
+        }
+        Ok(self.state.sector(&self.buf))
+    }
+
+    fn fat_entry(&mut self, cluster: u32) -> Result<u32, FatError>
+    {
+        read_fat_entry(self.state, cluster, self.cache, self.ipc_buf)
+    }
+}
+
+/// A chain fault is on-disk corruption: logged, and answered as
+/// [`FatError::Corrupt`].
+impl From<ChainFault> for FatError
+{
+    fn from(fault: ChainFault) -> Self
+    {
+        match fault
+        {
+            ChainFault::StartOutsideData { cluster } =>
+            {
+                std::os::seraph::log!(
+                    warn: "directory walk from cluster {cluster} outside data region"
+                );
+            }
+            ChainFault::BadCluster { cluster } =>
+            {
+                std::os::seraph::log!(warn: "FAT chain at cluster {cluster} reaches a bad cluster");
+            }
+            ChainFault::LinkOutsideData { cluster, next } =>
+            {
+                std::os::seraph::log!(
+                    warn: "FAT chain at cluster {cluster} points outside the data region, next={next}"
+                );
+            }
+            ChainFault::TooLong { cluster } =>
+            {
+                std::os::seraph::log!(warn: "directory chain through cluster {cluster} has a cycle");
+            }
+        }
+        FatError::Corrupt
+    }
+}
+
+/// The geometry of the mounted volume's directories and a reader of them
+/// through the page cache, with a sector buffer of its own.
 ///
 /// # Errors
+/// [`FatError::NoMemory`] when the heap cannot hold the sector buffer.
+fn cache_reader<'a>(
+    state: &'a mut FatState,
+    cache: &'a PageCache,
+    ipc_buf: *mut u64,
+) -> Result<(DirLayout, CacheReader<'a>), FatError>
+{
+    let layout = state.dir_layout();
+    let buf = sector_buffer()?;
+    Ok((
+        layout,
+        CacheReader {
+            state,
+            cache,
+            ipc_buf,
+            buf,
+        },
+    ))
+}
+
+/// Walk directory `dir` through the page cache with `scan`
+/// ([`fat_parse::dir_walk::walk`]).
+///
+/// # Errors
+/// [`FatError::NoMemory`] when the heap cannot hold a sector buffer;
 /// [`FatError::Io`] when a directory or FAT sector cannot be read;
 /// [`FatError::Corrupt`] when the directory's first cluster or a link
 /// lies outside the data region, a link is a bad-cluster marker, or the
-/// chain has a cycle.
+/// chain is longer than a directory may be (a cycle).
+fn walk_dir<T>(
+    state: &mut FatState,
+    dir: Dir,
+    cache: &PageCache,
+    ipc_buf: *mut u64,
+    scan: impl FnMut(u32, &[u8]) -> SectorScan<T>,
+) -> Result<Option<T>, FatError>
+{
+    let (layout, mut reader) = cache_reader(state, cache, ipc_buf)?;
+    walk(&layout, dir, &mut reader, scan)
+}
+
+/// Search the directory of node cluster `dir_cluster` (0 the FAT16 fixed
+/// root) for the entry `name` names, by its long or its 8.3 name, and the
+/// location of its 8.3 slot, which a caller patches when a write changes
+/// the entry's `first_cluster` or `size` ([`update_entry_metadata`]).
+///
+/// `Ok(None)` only when the whole directory was read and holds no such
+/// entry, so a caller can rely on it as an existence check
+/// ([`insert_entry`]) and answer it as an absent name.
+///
+/// # Errors
+/// As [`walk_dir`].
 pub fn find_in_directory(
     dir_cluster: u32,
     name: &[u8],
     state: &mut FatState,
     cache: &PageCache,
     ipc_buf: *mut u64,
-) -> Result<Option<DirEntry>, FatError>
+) -> Result<Option<(DirEntry, DirEntryLocation)>, FatError>
 {
-    let mut sector_buf = sector_buffer()?;
-    let mut lfn = LfnAccum::new();
-
-    if dir_cluster == 0 && matches!(state.fat_type, FatType::Fat16)
-    {
-        return find_in_fat16_root(name, state, cache, ipc_buf);
-    }
-
-    let mut cluster = dir_start_cluster(state, dir_cluster)?;
-    let mut steps = 0;
-    loop
-    {
-        for lba in state.cluster_sectors(cluster)
-        {
-            if !cache.read_sector(u64::from(lba), &mut *sector_buf, ipc_buf)
-            {
-                return Err(FatError::Io);
-            }
-            match scan_sector_for_name(state.sector(&sector_buf), name, &mut lfn)
-            {
-                SectorScan::Found((entry, _)) => return Ok(Some(entry)),
-                SectorScan::EndOfDir => return Ok(None),
-                SectorScan::Continue =>
-                {}
-            }
-        }
-
-        match next_dir_cluster(state, cluster, &mut steps, cache, ipc_buf)?
-        {
-            Some(n) => cluster = n,
-            None => return Ok(None),
-        }
-    }
+    let dir = Dir::of_node(state.fat_type, dir_cluster);
+    let (layout, mut reader) = cache_reader(state, cache, ipc_buf)?;
+    find_entry(&layout, dir, name, &mut reader)
 }
 
-/// Search the FAT16 fixed root directory area; errors as
-/// [`find_in_directory`].
-fn find_in_fat16_root(
-    name: &[u8],
-    state: &mut FatState,
-    cache: &PageCache,
-    ipc_buf: *mut u64,
-) -> Result<Option<DirEntry>, FatError>
-{
-    let mut sector_buf = sector_buffer()?;
-    let mut lfn = LfnAccum::new();
-
-    for lba in state.root_sectors()
-    {
-        if !cache.read_sector(u64::from(lba), &mut *sector_buf, ipc_buf)
-        {
-            return Err(FatError::Io);
-        }
-        match scan_sector_for_name(state.sector(&sector_buf), name, &mut lfn)
-        {
-            SectorScan::Found((entry, _)) => return Ok(Some(entry)),
-            SectorScan::EndOfDir => return Ok(None),
-            SectorScan::Continue =>
-            {}
-        }
-    }
-
-    Ok(None)
-}
-
-/// Like [`find_in_directory`], but also returns the on-disk location of
-/// the matching 8.3 entry, used by callers that intend to patch the
-/// entry's metadata fields (`size`, `first_cluster`) later. `None`
-/// covers a failed directory or FAT read, a corrupt or cyclic chain, and
-/// no memory for a sector buffer as well as an absent name, so its callers
-/// reply `NOT_FOUND` in each case.
-#[expect(
-    clippy::large_stack_frames,
-    reason = "`lfn` (an `LfnAccum`, about 530 B) and the `DirEntry` (about 790 B, its 765 B `lfn` \
-              buffer) that each match arm builds into the returned `Option`; on its caller's \
-              stack, 32 KiB at the smallest (fatfs's main thread)"
-)]
-pub fn find_in_directory_with_location(
-    dir_cluster: u32,
-    name: &[u8],
-    state: &mut FatState,
-    cache: &PageCache,
-    ipc_buf: *mut u64,
-) -> Option<(DirEntry, DirEntryLocation)>
-{
-    let mut sector_buf = sector_buffer().ok()?;
-    let mut lfn = LfnAccum::new();
-
-    if dir_cluster == 0 && matches!(state.fat_type, FatType::Fat16)
-    {
-        for sector_lba in state.root_sectors()
-        {
-            if !cache.read_sector(u64::from(sector_lba), &mut *sector_buf, ipc_buf)
-            {
-                return None;
-            }
-            match scan_sector_for_name(state.sector(&sector_buf), name, &mut lfn)
-            {
-                SectorScan::Found((entry, off)) =>
-                {
-                    return Some((
-                        entry,
-                        DirEntryLocation {
-                            sector_lba,
-                            offset_in_sector: off,
-                        },
-                    ));
-                }
-                SectorScan::EndOfDir => return None,
-                SectorScan::Continue =>
-                {}
-            }
-        }
-        return None;
-    }
-
-    let mut cluster = dir_start_cluster(state, dir_cluster).ok()?;
-    let mut steps = 0;
-    loop
-    {
-        for sector_lba in state.cluster_sectors(cluster)
-        {
-            if !cache.read_sector(u64::from(sector_lba), &mut *sector_buf, ipc_buf)
-            {
-                return None;
-            }
-            match scan_sector_for_name(state.sector(&sector_buf), name, &mut lfn)
-            {
-                SectorScan::Found((entry, off)) =>
-                {
-                    return Some((
-                        entry,
-                        DirEntryLocation {
-                            sector_lba,
-                            offset_in_sector: off,
-                        },
-                    ));
-                }
-                SectorScan::EndOfDir => return None,
-                SectorScan::Continue =>
-                {}
-            }
-        }
-        cluster = next_dir_cluster(state, cluster, &mut steps, cache, ipc_buf)
-            .ok()
-            .flatten()?;
-    }
-}
-
-/// The 32-byte directory slots of `sector`, each with its byte offset.
-fn sector_slots(sector: &[u8]) -> impl Iterator<Item = (usize, &[u8; 32])>
-{
-    (0..).step_by(32).zip(sector.as_chunks::<32>().0)
-}
-
-/// Scan a sector's 32-byte directory entries for a name match, returning
-/// the entry and its byte offset in the sector.
+/// The directory entry a listing shows at `index` in the directory of
+/// node cluster `dir_cluster` (0 the FAT16 fixed root): deleted, LFN and
+/// volume-label slots are skipped. The entry carries its assembled long
+/// name when a valid run precedes it; otherwise callers fall back to the
+/// 8.3 form via [`DirEntry::write_display_name`].
 ///
-/// Supports both 8.3 and LFN matching. The `lfn` accumulator carries
-/// LFN state across sector boundaries.
-/// `sector` is one sector's bytes, `bytes_per_sector` long.
-fn scan_sector_for_name(
-    sector: &[u8],
-    name: &[u8],
-    lfn: &mut LfnAccum,
-) -> SectorScan<(DirEntry, usize)>
-{
-    for (offset, raw) in sector_slots(sector)
-    {
-        if raw[0] == 0x00
-        {
-            return SectorScan::EndOfDir;
-        }
-        if raw[0] == 0xE5
-        {
-            lfn.reset();
-            continue;
-        }
-        if raw[11] == ATTR_LFN
-        {
-            lfn.add_lfn_entry(raw);
-            continue;
-        }
-        if let Some(mut entry) = parse_dir_entry(raw)
-        {
-            let lfn_match = lfn.validate(&entry.name) && lfn.matches(name);
-            if lfn_match || name_matches(&entry.name, name)
-            {
-                if lfn.validate(&entry.name)
-                {
-                    populate_lfn(&mut entry, lfn);
-                }
-                return SectorScan::Found((entry, offset));
-            }
-        }
-        lfn.reset();
-    }
-    SectorScan::Continue
-}
-
-/// Scan a sector's 32-byte directory entries for the listed entry `index`,
-/// counting in `listed` the entries earlier sectors listed. The `lfn`
-/// accumulator carries LFN state across sector boundaries.
-fn scan_sector_for_index(
-    sector: &[u8],
-    index: u64,
-    listed: &mut u64,
-    lfn: &mut LfnAccum,
-) -> SectorScan<DirEntry>
-{
-    for (_, raw) in sector_slots(sector)
-    {
-        if raw[0] == 0x00
-        {
-            return SectorScan::EndOfDir;
-        }
-        if raw[0] == 0xE5
-        {
-            lfn.reset();
-            continue;
-        }
-        if raw[11] == ATTR_LFN
-        {
-            lfn.add_lfn_entry(raw);
-            continue;
-        }
-        if let Some(mut entry) = parse_dir_entry(raw)
-        {
-            if lfn.validate(&entry.name)
-            {
-                populate_lfn(&mut entry, lfn);
-            }
-            if *listed == index
-            {
-                return SectorScan::Found(entry);
-            }
-            // A directory holds at most `fat_parse::DIR_ENTRIES_MAX` entries,
-            // so this never saturates.
-            *listed = listed.saturating_add(1);
-        }
-        lfn.reset();
-    }
-    SectorScan::Continue
-}
-
-/// Read a directory entry at a given index.
+/// `Ok(None)` only when the whole directory was read and holds fewer
+/// entries.
 ///
-/// Skips deleted, LFN, and volume-label slots and counts only valid
-/// 8.3 entries; returns `None` at the end-of-directory marker. When a
-/// valid LFN run precedes the 8.3 entry, the assembled UTF-8 name is
-/// attached to the returned [`DirEntry`] for the readdir wire reply;
-/// otherwise callers fall back to the 8.3 form via
-/// [`DirEntry::write_display_name`].
+/// # Errors
+/// As [`walk_dir`].
 pub fn read_dir_entry_at_index(
     dir_cluster: u32,
     index: u64,
     state: &mut FatState,
     cache: &PageCache,
     ipc_buf: *mut u64,
-) -> Option<DirEntry>
+) -> Result<Option<DirEntry>, FatError>
 {
-    let mut sector_buf = sector_buffer().ok()?;
-    let mut lfn = LfnAccum::new();
-    let mut listed: u64 = 0;
-
-    if dir_cluster == 0 && matches!(state.fat_type, FatType::Fat16)
-    {
-        for lba in state.root_sectors()
-        {
-            if !cache.read_sector(u64::from(lba), &mut *sector_buf, ipc_buf)
-            {
-                return None;
-            }
-            match scan_sector_for_index(state.sector(&sector_buf), index, &mut listed, &mut lfn)
-            {
-                SectorScan::Found(entry) => return Some(entry),
-                SectorScan::EndOfDir => return None,
-                SectorScan::Continue =>
-                {}
-            }
-        }
-        return None;
-    }
-
-    let mut cluster = dir_start_cluster(state, dir_cluster).ok()?;
-    let mut steps = 0;
-    loop
-    {
-        for lba in state.cluster_sectors(cluster)
-        {
-            if !cache.read_sector(u64::from(lba), &mut *sector_buf, ipc_buf)
-            {
-                return None;
-            }
-            match scan_sector_for_index(state.sector(&sector_buf), index, &mut listed, &mut lfn)
-            {
-                SectorScan::Found(entry) => return Some(entry),
-                SectorScan::EndOfDir => return None,
-                SectorScan::Continue =>
-                {}
-            }
-        }
-
-        cluster = next_dir_cluster(state, cluster, &mut steps, cache, ipc_buf)
-            .ok()
-            .flatten()?;
-    }
-}
-
-/// Copy the assembled UTF-8 LFN from `lfn` into `entry.lfn`.
-///
-/// Caller MUST have already validated the run via
-/// [`LfnAccum::validate`] against `entry.name`.
-fn populate_lfn(entry: &mut DirEntry, lfn: &LfnAccum)
-{
-    let Some(len) = lfn.assemble_utf8(&mut entry.lfn)
-    else
-    {
-        return;
-    };
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "cast is range-safe: `len <= MAX_LFN_UTF8 = 765 < u16::MAX`"
-    )]
-    {
-        entry.lfn_len = len as u16;
-    }
+    let dir = Dir::of_node(state.fat_type, dir_cluster);
+    let (layout, mut reader) = cache_reader(state, cache, ipc_buf)?;
+    entry_at_index(&layout, dir, index, &mut reader)
 }
 
 // ── Directory mutation ────────────────────────────────────────────────────
@@ -477,19 +277,6 @@ pub enum NewEntryKind
 const ATTR_ARCHIVE: u8 = 0x20;
 /// 8.3 attribute byte for a directory.
 const ATTR_DIRECTORY: u8 = 0x10;
-
-/// Physical location of a 32-byte directory entry on disk.
-///
-/// Returned by [`insert_entry`] so dispatch can later patch the
-/// `first_cluster` and `size` fields via [`update_entry_metadata`]
-/// after a write extends the file. `sector_lba` is a `u32` because FAT32
-/// counts sectors in 32 bits (`BPB_TotSec32`).
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct DirEntryLocation
-{
-    pub sector_lba: u32,
-    pub offset_in_sector: usize,
-}
 
 /// Description of a directory entry that [`remove_entry`] just unlinked.
 ///
@@ -526,7 +313,8 @@ pub struct RemovedEntry
 /// [`FatError::NoSpace`] when no free slot run is left (see
 /// `find_free_slot_run`); [`FatError::Io`] when a
 /// directory or FAT sector read or write fails, possibly after some LFN
-/// slots were written.
+/// slots were written; [`FatError::NoMemory`] when the heap cannot hold a
+/// sector buffer or the short-name tail set.
 #[expect(
     clippy::too_many_arguments,
     reason = "the parent directory, the new entry's name, kind, first cluster, and size, and the \
@@ -660,8 +448,9 @@ pub struct RemoveFailure
 /// entry of that name is found before the end of the directory or of its
 /// cluster chain, or when the directory's first cluster or a link lies
 /// outside the data region, a link is a bad-cluster marker, or the chain
-/// has a cycle; or [`FatError::Io`] when a directory or FAT sector read or
-/// a deletion write fails. Its `touched` list names the slots the
+/// has a cycle; [`FatError::Io`] when a directory or FAT sector read or a
+/// deletion write fails; or [`FatError::NoMemory`] when the heap cannot
+/// hold a sector buffer. Its `touched` list names the slots the
 /// removal wrote or tried to write, with the bytes
 /// [`restore_slot_first_bytes`] puts back.
 pub fn remove_entry(
@@ -680,13 +469,10 @@ pub fn remove_entry(
     let mut touched = Vec::with_capacity(scan.run().len());
     for slot in scan.run()
     {
-        let Ok(mut buf) = sector_buffer()
-        else
+        let mut buf = match sector_buffer()
         {
-            return Err(RemoveFailure {
-                error: FatError::Io,
-                touched,
-            });
+            Ok(buf) => buf,
+            Err(error) => return Err(RemoveFailure { error, touched }),
         };
         if !cache.read_sector(u64::from(slot.sector_lba), &mut *buf, ipc_buf)
         {
@@ -721,7 +507,8 @@ pub fn remove_entry(
 /// stays marked.
 ///
 /// # Errors
-/// [`FatError::Io`] when any slot's sector read or write failed.
+/// [`FatError::Io`] when any slot's sector read or write failed;
+/// [`FatError::NoMemory`] when the heap could not hold a sector buffer.
 pub fn restore_slot_first_bytes(
     slots: &[SlotFirstByte],
     cache: &PageCache,
@@ -731,11 +518,14 @@ pub fn restore_slot_first_bytes(
     let mut result = Ok(());
     for slot in slots
     {
-        let Ok(mut buf) = sector_buffer()
-        else
+        let mut buf = match sector_buffer()
         {
-            result = Err(FatError::Io);
-            continue;
+            Ok(buf) => buf,
+            Err(error) =>
+            {
+                result = Err(error);
+                continue;
+            }
         };
         if !cache.read_sector(u64::from(slot.loc.sector_lba), &mut *buf, ipc_buf)
         {
@@ -827,18 +617,18 @@ pub fn update_entry_metadata(
     Ok(())
 }
 
-/// Check whether a directory cluster chain contains any entries other
-/// than `.` and `..`. Used by `FS_REMOVE` to enforce the
-/// non-empty-directory rejection.
+/// Check whether the directory whose chain starts at `dir_cluster` holds
+/// any entries other than `.` and `..`. Used by `FS_REMOVE` to enforce the
+/// non-empty-directory rejection. `dir_cluster` comes from a directory
+/// entry, so it starts a chain even when it is 0, which no subdirectory's
+/// entry may name: the walk refuses it rather than read the FAT16 fixed
+/// root.
 ///
 /// Returns `Ok(true)` when only `.`, `..`, deleted, LFN, or volume-label
 /// slots precede the end of the directory or of its chain.
 ///
 /// # Errors
-/// [`FatError::Io`] when a directory or FAT sector read fails;
-/// [`FatError::Corrupt`] when the directory's first cluster or a link
-/// lies outside the data region, a link is a bad-cluster marker, or the
-/// chain has a cycle.
+/// As [`walk_dir`].
 pub fn directory_is_empty(
     state: &mut FatState,
     dir_cluster: u32,
@@ -846,23 +636,17 @@ pub fn directory_is_empty(
     ipc_buf: *mut u64,
 ) -> Result<bool, FatError>
 {
-    let mut buf = sector_buffer()?;
-
-    let mut cluster = dir_start_cluster(state, dir_cluster)?;
-    let mut steps = 0;
-    loop
-    {
-        for lba in state.cluster_sectors(cluster)
-        {
-            if !cache.read_sector(u64::from(lba), &mut *buf, ipc_buf)
-            {
-                return Err(FatError::Io);
-            }
-            for (_, raw) in sector_slots(state.sector(&buf))
+    let entry = walk_dir(
+        state,
+        Dir::Clustered(dir_cluster),
+        cache,
+        ipc_buf,
+        |_, sector| {
+            for (_, raw) in sector_slots(sector)
             {
                 if raw[0] == 0x00
                 {
-                    return Ok(true);
+                    return SectorScan::EndOfDir;
                 }
                 // An entry is what readdir lists (parse_dir_entry skips
                 // deleted, LFN, and volume-label slots), less "." and "..".
@@ -870,16 +654,13 @@ pub fn directory_is_empty(
                     && entry.name != *b".          "
                     && entry.name != *b"..         "
                 {
-                    return Ok(false);
+                    return SectorScan::Found(());
                 }
             }
-        }
-        match next_dir_cluster(state, cluster, &mut steps, cache, ipc_buf)?
-        {
-            Some(n) => cluster = n,
-            None => return Ok(true),
-        }
-    }
+            SectorScan::Continue
+        },
+    )?;
+    Ok(entry.is_none())
 }
 
 /// Populate a new directory cluster with the `.` and `..` entries, and
@@ -955,8 +736,9 @@ pub fn write_dot_entries(
 /// a clustered directory, or the directory already holds the most clusters
 /// a directory may ([`fat_parse::dir_chain_limit`]); [`FatError::Corrupt`] when the directory's first
 /// cluster or a link lies outside the data region, a link is a bad-cluster
-/// marker, or the chain has a cycle; any other error of
-/// [`find_free_cluster`] or [`claim_cluster`].
+/// marker, or the chain has a cycle; [`FatError::NoMemory`] when the heap
+/// cannot hold a sector buffer; any other error of [`find_free_cluster`] or
+/// [`claim_cluster`].
 fn find_free_slot_run(
     state: &mut FatState,
     parent_dir_cluster: u32,
@@ -1150,8 +932,8 @@ fn pack_83_entry(name: &[u8; 11], nt_case: u8, attr: u8, cluster: u32, size: u32
 /// always exists below the scheme's `~999999`.
 ///
 /// # Errors
-/// As [`find_in_directory`]; [`FatError::Io`] also when the heap cannot hold
-/// the tail set; [`FatError::NoSpace`] should every tail the scan covers be
+/// As [`find_in_directory`], [`FatError::NoMemory`] also when the heap cannot
+/// hold the tail set; [`FatError::NoSpace`] should every tail the scan covers be
 /// taken, which a well-formed directory cannot reach.
 fn generate_sfn(
     state: &mut FatState,
@@ -1166,7 +948,7 @@ fn generate_sfn(
         return Ok(strict);
     }
     let basis = basis_name(name);
-    let mut tails = TailSet::try_new().ok_or(FatError::Io)?;
+    let mut tails = TailSet::try_new().ok_or(FatError::NoMemory)?;
     for_each_short_name(state, parent_dir_cluster, cache, ipc_buf, |sfn| {
         tails.note(sfn, &basis);
     })?;
@@ -1221,7 +1003,7 @@ fn basis_name(name: &[u8]) -> [u8; 11]
 /// its end-of-directory marker or the end of its chain.
 ///
 /// # Errors
-/// As [`find_in_directory`].
+/// As [`walk_dir`].
 fn for_each_short_name(
     state: &mut FatState,
     parent_dir_cluster: u32,
@@ -1230,80 +1012,37 @@ fn for_each_short_name(
     mut visit: impl FnMut(&[u8; 11]),
 ) -> Result<(), FatError>
 {
-    let mut buf = sector_buffer()?;
-
-    if parent_dir_cluster == 0 && matches!(state.fat_type, FatType::Fat16)
-    {
-        for lba in state.root_sectors()
+    let dir = Dir::of_node(state.fat_type, parent_dir_cluster);
+    walk_dir(state, dir, cache, ipc_buf, |_, sector| {
+        for (_, raw) in sector_slots(sector)
         {
-            let sector = state.sector_mut(&mut buf);
-            if !visit_sector_short_names(lba, cache, ipc_buf, sector, &mut visit)?
+            if raw[0] == 0x00
             {
-                return Ok(());
+                return SectorScan::<()>::EndOfDir;
+            }
+            if raw[0] == 0xE5 || raw[11] == ATTR_LFN
+            {
+                continue;
+            }
+            if let Some((sfn, _)) = raw.split_first_chunk::<11>()
+            {
+                visit(sfn);
             }
         }
-        return Ok(());
-    }
-
-    let mut cluster = dir_start_cluster(state, parent_dir_cluster)?;
-    let mut steps = 0;
-    loop
-    {
-        for lba in state.cluster_sectors(cluster)
-        {
-            let sector = state.sector_mut(&mut buf);
-            if !visit_sector_short_names(lba, cache, ipc_buf, sector, &mut visit)?
-            {
-                return Ok(());
-            }
-        }
-        match next_dir_cluster(state, cluster, &mut steps, cache, ipc_buf)?
-        {
-            Some(n) => cluster = n,
-            None => return Ok(()),
-        }
-    }
-}
-
-/// Read the directory sector at `sector_lba` into `buf` (one sector long)
-/// and call `visit` with each live short entry's 8.3 name. Returns `false`
-/// at the end-of-directory marker.
-///
-/// # Errors
-/// [`FatError::Io`] when the sector cannot be read.
-fn visit_sector_short_names(
-    sector_lba: u32,
-    cache: &PageCache,
-    ipc_buf: *mut u64,
-    buf: &mut [u8],
-    visit: &mut impl FnMut(&[u8; 11]),
-) -> Result<bool, FatError>
-{
-    if !cache.read_sector(u64::from(sector_lba), buf, ipc_buf)
-    {
-        return Err(FatError::Io);
-    }
-    let (slots, _) = buf.as_chunks::<32>();
-    for raw in slots
-    {
-        if raw[0] == 0x00
-        {
-            return Ok(false);
-        }
-        if raw[0] == 0xE5 || raw[11] == ATTR_LFN
-        {
-            continue;
-        }
-        let (sfn, _) = raw.split_first_chunk::<11>().unwrap_or((&[0; 11], &[]));
-        visit(sfn);
-    }
-    Ok(true)
+        SectorScan::Continue
+    })
+    .map(|_| ())
 }
 
 /// Locate an entry by name *and* the disk positions of its LFN run.
 /// Used by [`remove_entry`] so we can mark every LFN slot as deleted
 /// alongside the trailing 8.3 entry. The returned scan's
 /// [`RemoveRunScan::run`] holds exactly the entry's slots.
+///
+/// # Errors
+/// [`FatError::Corrupt`] when no entry of that name lies before the end
+/// of the directory: the caller's lookup found it, so the directory changed
+/// under it or its bytes are inconsistent; otherwise as [`walk_dir`].
 fn locate_entry_with_lfn_run(
     state: &mut FatState,
     parent_dir_cluster: u32,
@@ -1312,106 +1051,32 @@ fn locate_entry_with_lfn_run(
     ipc_buf: *mut u64,
 ) -> Result<(RemovedEntry, RemoveRunScan<DirEntryLocation>), FatError>
 {
-    let mut buf = sector_buffer()?;
     let mut scan = RemoveRunScan::new();
-
-    if parent_dir_cluster == 0 && matches!(state.fat_type, FatType::Fat16)
-    {
-        for lba in state.root_sectors()
+    let dir = Dir::of_node(state.fat_type, parent_dir_cluster);
+    let found = walk_dir(state, dir, cache, ipc_buf, |sector_lba, sector| {
+        for (offset_in_sector, raw) in sector_slots(sector)
         {
-            if let Some(entry) = scan_sector_for_remove(
-                lba,
-                name,
-                cache,
-                ipc_buf,
-                state.sector_mut(&mut buf),
-                &mut scan,
-            )?
+            let loc = DirEntryLocation {
+                sector_lba,
+                offset_in_sector,
+            };
+            match scan.step(raw, loc, name)
             {
-                if entry.start_cluster == u32::MAX
+                RemoveStep::Continue =>
+                {}
+                RemoveStep::EndOfDir => return SectorScan::EndOfDir,
+                RemoveStep::Found { cluster } =>
                 {
-                    return Err(FatError::Corrupt); // not found before EoD
+                    return SectorScan::Found(RemovedEntry {
+                        start_cluster: cluster,
+                    });
                 }
-                return Ok((entry, scan));
             }
         }
-        return Err(FatError::Corrupt);
-    }
-
-    let mut cluster = dir_start_cluster(state, parent_dir_cluster)?;
-    let mut steps = 0;
-    loop
-    {
-        for lba in state.cluster_sectors(cluster)
-        {
-            if let Some(entry) = scan_sector_for_remove(
-                lba,
-                name,
-                cache,
-                ipc_buf,
-                state.sector_mut(&mut buf),
-                &mut scan,
-            )?
-            {
-                if entry.start_cluster == u32::MAX
-                {
-                    return Err(FatError::Corrupt);
-                }
-                return Ok((entry, scan));
-            }
-        }
-        match next_dir_cluster(state, cluster, &mut steps, cache, ipc_buf)?
-        {
-            Some(n) => cluster = n,
-            None => return Err(FatError::Corrupt),
-        }
-    }
-}
-
-/// Per-sector walk for [`locate_entry_with_lfn_run`]. Returns the
-/// matching entry, whose slots [`RemoveRunScan::run`] then lists, or
-/// `None` to continue. On end-of-directory, returns the sentinel
-/// [`RemovedEntry`] `start_cluster == u32::MAX`, which the caller maps to
-/// [`FatError::Corrupt`]: lookup found the entry, and it is gone before
-/// the end of the directory. `buf` is one sector long.
-fn scan_sector_for_remove(
-    sector_lba: u32,
-    name: &[u8],
-    cache: &PageCache,
-    ipc_buf: *mut u64,
-    buf: &mut [u8],
-    scan: &mut RemoveRunScan<DirEntryLocation>,
-) -> Result<Option<RemovedEntry>, FatError>
-{
-    if !cache.read_sector(u64::from(sector_lba), buf, ipc_buf)
-    {
-        return Err(FatError::Io);
-    }
-    for (offset_in_sector, raw) in sector_slots(buf)
-    {
-        let loc = DirEntryLocation {
-            sector_lba,
-            offset_in_sector,
-        };
-        match scan.step(raw, loc, name)
-        {
-            RemoveStep::Continue =>
-            {}
-            RemoveStep::EndOfDir =>
-            {
-                return Ok(Some(RemovedEntry {
-                    start_cluster: u32::MAX,
-                }));
-            }
-            RemoveStep::Found { cluster } =>
-            {
-                return Ok(Some(RemovedEntry {
-                    start_cluster: cluster,
-                }));
-            }
-        }
-    }
-    Ok(None)
+        SectorScan::Continue
+    })?;
+    let entry = found.ok_or(FatError::Corrupt)?;
+    Ok((entry, scan))
 }
 
 /// Free the cluster chain of an entry [`remove_entry`] removed; an entry

@@ -344,7 +344,8 @@ pub(crate) const CSPACE_RETYPE_PAGES: u64 = 7;
 /// the call moves to memmgr or this function deletes). On success returns the registration:
 /// the SEND cap slot, the child's memmgr badge, the max the node took after
 /// memmgr's clamp, and the node handle when asked for. On any failure (memmgr unwired, IPC error, a refused
-/// parent, OOM) returns [`process::MemmgrRegistration::NONE`].
+/// parent, OOM) returns [`process::MemmgrRegistration::NONE`], carrying memmgr's
+/// error code when memmgr refused the call.
 ///
 /// The cap slot lands in procmgr's `CSpace`; procmgr both:
 ///  * uses it for every per-child memory-cap allocation (so memmgr accounts
@@ -405,7 +406,10 @@ pub fn register_with_memmgr(
         {
             std::os::seraph::log!(warn: "memmgr refused the child's registration: label={label:#x}");
         }
-        return process::MemmgrRegistration::NONE;
+        return process::MemmgrRegistration {
+            refusal: label,
+            ..process::MemmgrRegistration::NONE
+        };
     }
     let Ok(reply) = reply
     else
@@ -432,6 +436,7 @@ pub fn register_with_memmgr(
         badge: reply.word(0),
         max: reply.word(1),
         node_handle,
+        refusal: 0,
     }
 }
 
@@ -1386,7 +1391,8 @@ fn handle_make_private(
 
 /// Handle `QUERY_RESIDENCY` — have memmgr count the pages of the range
 /// `data[1]`, `data[2]` (an address and a length) of the process `data[0]`
-/// names by residency state (`services/procmgr/docs/ipc-interface.md`
+/// names by residency state, and the resident ones on the NUMA node `data[3]`
+/// names (`services/procmgr/docs/ipc-interface.md`
 /// § Label 36: `QUERY_RESIDENCY`). A process that declared itself
 /// undebuggable is refused `NOT_ATTACHABLE`: the count reads its layout and
 /// which of its pages went cold, which it withheld from every debugger. The
@@ -1418,10 +1424,14 @@ fn handle_query_residency(
             procmgr_errors::NOT_ATTACHABLE,
             [0; memmgr_labels::RESIDENCY_WORDS],
         ),
-        Some((badge, false)) =>
-        {
-            process::query_residency(memmgr_ep, badge, req.word(1), req.word(2), ipc_buf)
-        }
+        Some((badge, false)) => process::query_residency(
+            memmgr_ep,
+            badge,
+            req.word(1),
+            req.word(2),
+            req.word(3),
+            ipc_buf,
+        ),
         None => (
             procmgr_errors::INVALID_BADGE,
             [0; memmgr_labels::RESIDENCY_WORDS],
@@ -3007,7 +3017,11 @@ struct CreateRequest<'a>
 /// destroys the child (docs/checkpoint-restore.md § Restore creation).
 ///
 /// # Errors
-/// `OUT_OF_MEMORY` when memmgr does not register the child; the argv/env
+/// `LIMIT` when memmgr refuses the registration with `LIMIT` (the node the
+/// child's node would go under, the creator's or the one a
+/// `CREATE_CHARGE_NODE` handle names, is `memmgr_labels::MAX_NODE_DEPTH`
+/// deep), `OUT_OF_MEMORY` when memmgr does not register the child
+/// otherwise; the argv/env
 /// copy's code ([`process::ArgvEnvCopyError::code`]); the read's code;
 /// `SIGNATURE_REFUSED` when the object does not verify; the load's code;
 /// for a restore, the checkpoint's codes (`INVALID_ARGUMENT` for a handle
@@ -3033,7 +3047,11 @@ fn create_child(
     let mms = process::MemmgrSendGuard::new(registration, ctx.memmgr_ep, ipc_buf);
     if mms.cap() == 0
     {
-        return Err(procmgr_errors::OUT_OF_MEMORY);
+        // `LIMIT` when the node the child's node would go under, the
+        // creator's or a `CREATE_CHARGE_NODE` handle's, is as deep as a
+        // budget chain goes (`memmgr_labels::MAX_NODE_DEPTH`); out of memory
+        // otherwise.
+        return Err(process_table::memmgr_refusal(registration.refusal));
     }
 
     // A restore's checkpoint, read through a window on the child's account,

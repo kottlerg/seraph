@@ -24,7 +24,7 @@ use syscall_abi::{MAP_WRITABLE, PAGE_SIZE};
 
 use crate::harness::{
     BENCH_CPU, Gate, IdleSpan, Outcome, Signal, cpu_count, memory_usage, pin_to, report,
-    run_workers, skip,
+    run_workers, settle, skip,
 };
 
 /// Pages in one chunk: `DEMAND_CHUNK_PAGES`.
@@ -249,6 +249,7 @@ fn fill_by_fault(counters: &Counters, cpus: u32, pattern: Pattern) -> Outcome
     let mut faults = 0u64;
     let mut backed_pages = 0u64;
     let mut charged = charged_pages();
+    settle()?;
     let idle = IdleSpan::open();
     for store in 0..pattern.stores()
     {
@@ -336,6 +337,7 @@ fn fill_by_grant(counters: &Counters, cpus: u32) -> Outcome
         .map_err(|e| format!("path=grant: reserve the chunks' pages: {e:?}"))?;
     let base = reservation.va_start();
     let mut samples = Vec::with_capacity(CHUNKS_LEN);
+    settle()?;
     let idle = IdleSpan::open();
     for chunk in 0..TOTAL_CHUNKS
     {
@@ -424,6 +426,7 @@ fn fill_by_grant_unpinned(counters: &Counters, cpus: u32) -> Outcome
         unsafe { core::ptr::write_volatile(va as *mut u64, 1) };
         Ok(())
     };
+    settle()?;
     for _ in 0..WARMUP_CHUNKS
     {
         grant()?;
@@ -584,6 +587,19 @@ fn fault_worker(cpu: u32, gate: &Gate) -> Result<(Vec<u64>, Option<u64>), String
         }
         register_demand_paged(Pattern::Chunk.region_pages())
             .map_err(|e| format!("CPU {cpu}: register the demand region: {e}"))
+    });
+    // Settled last, once pinned and set up, so the measured loop opens with
+    // no other thread waiting on this CPU (`settle`).
+    let setup = setup.and_then(|region| match settle()
+    {
+        Ok(()) => Ok(region),
+        Err(e) =>
+        {
+            // SAFETY: nothing touched the region, and the IPC buffer lies
+            // outside it.
+            let _ = unsafe { unregister_demand_paged(region) };
+            Err(format!("CPU {cpu}: {e}"))
+        }
     });
     let counters = Counters::open();
     let signal = gate.arrive_and_wait();

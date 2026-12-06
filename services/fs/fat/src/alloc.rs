@@ -30,9 +30,12 @@ use crate::fat::chain_next;
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum FatError
 {
-    /// Block-device read or write failure, cache-acquire failure, or no
-    /// memory for a sector buffer.
+    /// Block-device read or write failure, or cache-acquire failure.
     Io,
+    /// The heap cannot hold a buffer the request needs. The namespace
+    /// protocol answers it `OutOfResources`; the fs protocol, `IO_ERROR`
+    /// (`ipc::fs_errors::IO_ERROR`).
+    NoMemory,
     /// No free cluster, directory slot run, or short-name alias remains.
     NoSpace,
     /// A write would end past the largest size a FAT directory entry

@@ -76,13 +76,14 @@ pub use ledger::{
 };
 pub use pool::{
     CACHE_CHUNKS_MAX, CACHE_POOL_SHARE, CacheFill, Fit, FreePool, Grant, GrantEntry,
-    MAX_GRANT_RUNS, Refill, RefillRuns, SelectError, cache_bound,
+    MAX_GRANT_RUNS, MAX_NODES, NODE_NONE, NodeOrder, Refill, RefillRuns, SelectError, cache_bound,
+    node_class,
 };
 pub use pressure::{
     PRESSURE_BAND_DIVISOR, PRESSURE_LOW_DIVISOR, PRESSURE_SLICE, PassStep, PressureBits,
     PressureLevel, PressurePass, PressureSignal, PressureState, band, normal_room, pressure_level,
 };
-pub use residency::{RESIDENCY_VISITS, Residency};
+pub use residency::{RESIDENCY_NODE_READS, RESIDENCY_VISITS, Residency};
 pub use short_draw::{SHORT_DRAW_PROTECTED, ShortDraw};
 
 use syscall_abi::{FAULT_ACCESS_EXEC, FAULT_ACCESS_WRITE, MAP_EXECUTABLE, MAP_WRITABLE, PAGE_SIZE};

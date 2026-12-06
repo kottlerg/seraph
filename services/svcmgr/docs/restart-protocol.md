@@ -252,7 +252,8 @@ System Death](../../../docs/supervision.md#core-set-and-system-death)).
    * On failure: any failure after `CREATE_FROM_FILE` destroys the new
      child via `DESTROY_PROCESS`, as first launch does; then route
      through `permanent_death_outcome`. A create procmgr refuses with
-     `OUT_OF_MEMORY` is decided first, as below (the memory wait). A create
+     `OUT_OF_MEMORY` is decided first, as below (the memory wait), and one whose binary was not
+     read waits to be made again (§ Launch retry). A create
      whose reply caps never reach svcmgr needs no destroy: when the reply's cap transfer into
      svcmgr's CSpace fails, svcmgr receives `IPC_REPLY_TRANSFER_FAILED`
      with no process handle, and procmgr destroys the child it created
@@ -319,7 +320,8 @@ wait is one state machine, `svcmgr_defs::memory_wait` (host-tested over every tr
   (§ Supervision hierarchy), then
   `restart of logd waited <n> timed retries, first_failure=<failure>` and `service restarted`,
   `<failure>` naming the failure of the create that entered the wait:
-  `out-of-memory` for procmgr's refusal for want of memory, `other` for any other. When the wait
+  `out-of-memory` for procmgr's refusal for want of memory, `not-read` for a create whose binary
+  was not read (§ Launch retry), `other` for any other. When the wait
   ends down, svcmgr writes them at once, with `restart of logd given up: create failed` and the
   waited line counting the last refused retry, on the serial driver itself unless svcmgr knows
   init-logd serves (§ Log sink start and emergency print). An instance a
@@ -358,6 +360,90 @@ the actuator not running (its entry inactive, its own permanent death
 included), graceful shutdown is impossible; svcmgr logs the degraded state
 and returns without calling (see
 [service-definitions.md](service-definitions.md#critical)).
+
+---
+
+## Launch retry
+
+A file server that stalls or fails a read (slow hardware, error recovery, a loaded host) fails a
+create that a later one can outlive, so svcmgr makes again a launch whose create failed because
+the service's binary was not read, a first launch or a restart, within a bound of its own. The
+bound, the delays and the hold of a launch behind its provider are `svcmgr_defs::launch_retry`,
+host-tested; `restart.rs`, `definitions/reconcile.rs` and the main loop drive them.
+
+A create's binary was not read (`CreateFailure::NotRead`) when:
+
+- the walk to the binary from svcmgr's root answered an I/O error or did not answer in time
+  (`std::io::ErrorKind::Other` or `TimedOut`): vfsd answers `IoError` for a lookup that falls
+  through to the root filesystem and has not returned within `FALLTHROUGH_TIMEOUT_MS` (10 s)
+  ([vfsd namespace composition § NS_LOOKUP
+  composition](../../vfsd/docs/namespace-composition.md#ns_lookup-composition)), as a file server
+  does for a read it failed, and the std runtime maps that error, and an error label it does not
+  know, to `Other`;
+- procmgr refused the create with `IO_ERROR`, its read of the file having failed
+  ([procmgr IPC interface](../../procmgr/docs/ipc-interface.md) § Label 1).
+
+The same answers come from a failure no retry outlives, a corrupt directory entry or a device gone.
+Such a launch is retried within the bound all the same and given up at its end, about a minute
+later, named; devmgr's create retry makes the same trade
+([devmgr responsibilities § Create retry](../../devmgr/docs/responsibilities.md#create-retry)).
+
+**The retries.** A launch refused so is made again after 1 s, and each later retry after twice the
+delay before it: `LAUNCH_RETRY_LIMIT` (6) retries, at 1, 2, 4, 8, 16 and 32 s, 63 s of delay in
+all. Each refusal is logged `<name>: binary not read, retry=<n> limit=6 delay=<ms> ms` at warn and
+each retry `<name>: launch retried, retry=<n> limit=6` at debug. A launch refused after its last
+retry is given up with `<name>: binary not read after 6 retries` at warn. The restart budget is
+charged nothing: it bounds deaths, and a restart's death was charged when step 1 decided it. The
+main loop waits at most the time left to the earliest retry and makes every retry due once it has
+passed, whatever woke it, as the memory wait's deadline is kept, so no stream of requests on
+svcmgr's endpoint holds a retry off; with none waiting the timer is off.
+
+**A first launch** keeps the service-table slot and death tag its first attempt reserved, inactive,
+and every retry launches into them. A first launch given up is logged `launch failed: <name>` at
+error, as any failed launch, its slot left inactive. Retries run from the main loop, after the
+reconciliation, which launches every other recipe meanwhile.
+
+**A consumer of a waiting provider is held.** A provider whose first launch waits to be retried has
+published none of its names, and a consumer resolves its seeds once, at its launch
+([service-definitions.md § Reconciliation](service-definitions.md#reconciliation)), so a consumer
+launched meanwhile would hold nothing in that seed's slot for the life of its instance. A first
+launch a seed of which names a name provided by a launch before it in launch order that waits, to
+be retried or held itself, is held, logged `<name>: launch held, provider=<provider>`, and is made
+once no launch before it holds it: its provider has launched, or the provider's retries are given
+up and the seed is unresolved, as the seed of any provider whose launch failed is. Only launches
+before it in launch order hold a launch, so a cycle of seeds holds nothing for good. While the
+shutdown actuator's first launch waits, to be retried or held, a graceful shutdown is held, logged
+`graceful shutdown held until the shutdown actuator launches`, and started once it no longer
+waits, as a shutdown is held while the serial clients wait
+([service-definitions.md § Serial clients](service-definitions.md#serial-clients)).
+
+**A waiting first launch keeps what it launches with.** Its slot holds no recipe until it lands, so
+svcmgr reads the first launches that wait, to be retried or held, beside the recipes: while the log
+sink's waits, the serial clients' wait counts a log sink that will run
+([service-definitions.md § Serial clients](service-definitions.md#serial-clients)), and while that
+of a recipe that sets `pmu_authority` waits, svcmgr keeps the `PmuControl` source
+([service-definitions.md § `pmu_authority`](service-definitions.md#pmu_authority)).
+
+**A restart** refused so, the death decided by step 1, waits in the launch retry
+(`ServiceEntry::launch_retry`, the death's exit reason kept): `handle_death` returns
+`WaitingForFile`, on which the caller does nothing more, `critical = yes` or not, and the service
+is not running, as a service in the memory wait is not. A retry (`restart::retry_launch`) ends
+it:
+
+| Retry's outcome | Next state |
+|---|---|
+| the new instance runs | restarted, `service restarted: <name>` |
+| the new instance dies during its bootstrap | a new death: step 1, charged |
+| create refused, the binary not read | the next retry; down once the retries are given up |
+| create refused `OUT_OF_MEMORY` | the memory wait, as a decided restart's refusal (§ Decision tree) |
+| any other failure | down |
+
+Down is `permanent_death_outcome`, whose `critical` flag decides the rest. The log sink's restart
+does not enter the launch retry: its memory wait takes any failure of its create (§ Decision
+tree). A retry of the memory wait refused because the binary was not read ends the service down,
+as any other failure of that retry does, so a restart moves from the launch retry to the memory
+wait and never back, and its retries stay within both bounds.
+
 
 ---
 

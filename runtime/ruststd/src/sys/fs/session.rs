@@ -185,9 +185,11 @@ pub(crate) fn rebind_fs_sessions()
 /// # Errors
 /// `QuotaExceeded` when the max of this process's node, or of an ancestor's,
 /// refuses the session's sub-node, whose slots are charged to the node, or
-/// its first page; `OutOfMemory` when memmgr cannot make the sub-node; the error of a failed `FS_SESSION`, or of the kernel's
-/// inquiry about `node_cap`, which is `StaleNetworkFileHandle` when
-/// `node_cap`'s slot holds no capability, whichever of the two fails.
+/// its first page, or when the node is already `MAX_NODE_DEPTH` deep;
+/// `OutOfMemory` when memmgr cannot make the sub-node; the error of a failed
+/// `FS_SESSION`, or of the kernel's inquiry about `node_cap`, which is
+/// `StaleNetworkFileHandle` when `node_cap`'s slot holds no capability,
+/// whichever of the two fails.
 pub(crate) fn session_copy(node_cap: u64, ipc_buf: *mut u64) -> io::Result<u64>
 {
     if let Some(copy) = find(&mut table(), node_cap, ipc_buf)?

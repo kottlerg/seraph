@@ -1,0 +1,829 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+// services/fs/fat/fat-parse/src/dir_walk.rs
+
+//! Read-only directory walks over a reader the driver supplies.
+//!
+//! [`walk`] visits a directory's sectors in order (the FAT16 fixed root
+//! area, or a clustered directory's chain) and hands each to a per-sector
+//! scan until the scan finds what it seeks, meets the end-of-directory
+//! marker, or the directory ends. The driver supplies the sector and FAT
+//! reads through [`DirReader`]; this module decides what each read's
+//! outcome means. A walk answers `Ok(None)` only when it read the whole
+//! directory up to its end-of-directory marker or the end of its chain; a
+//! failed read is the reader's error, and a chain the walk cannot follow (a
+//! start or link outside the data region, a bad-cluster marker, a chain
+//! longer than any directory may be) is a [`ChainFault`], so a caller tells
+//! a name the directory does not hold from one it could not read.
+
+use crate::{
+    ATTR_LFN, DirEntry, FatType, LfnAccum, cluster_to_sector, dir_chain_limit, is_data_cluster,
+    name_matches, parse_dir_entry,
+};
+
+/// Physical location of a 32-byte directory entry on disk: the sector
+/// holding it and its byte offset in that sector. `sector_lba` is a `u32`
+/// because FAT32 counts sectors in 32 bits (`BPB_TotSec32`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct DirEntryLocation
+{
+    pub sector_lba: u32,
+    pub offset_in_sector: usize,
+}
+
+/// The directory a walk reads.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Dir
+{
+    /// The FAT16 fixed root area before the data region.
+    FixedRoot,
+    /// A directory stored in a cluster chain from this first cluster; the
+    /// FAT32 root is one.
+    Clustered(u32),
+}
+
+impl Dir
+{
+    /// The directory a node's cluster names: cluster 0 is the fixed root
+    /// on FAT16, which a FAT16 directory entry's `..` and the driver's root
+    /// node use; every other cluster, and every cluster on FAT32, starts a
+    /// chain.
+    #[must_use]
+    pub fn of_node(fat_type: FatType, cluster: u32) -> Self
+    {
+        if cluster == 0 && matches!(fat_type, FatType::Fat16)
+        {
+            Self::FixedRoot
+        }
+        else
+        {
+            Self::Clustered(cluster)
+        }
+    }
+}
+
+/// The volume geometry a directory walk needs.
+#[derive(Copy, Clone)]
+pub struct DirLayout
+{
+    pub fat_type: FatType,
+    pub sectors_per_cluster: u8,
+    pub bytes_per_sector: u16,
+    pub data_start_sector: u32,
+    pub total_clusters: u32,
+    /// First sector of the FAT16 fixed root area.
+    pub root_dir_start: u32,
+    /// Sectors of the FAT16 fixed root area (0 on FAT32).
+    pub root_dir_sectors: u32,
+}
+
+impl DirLayout
+{
+    /// The sectors of data cluster `cluster`, in order. A sector number
+    /// past `u32::MAX` saturates there, past every partition bound.
+    fn cluster_sectors(&self, cluster: u32) -> impl Iterator<Item = u32> + use<>
+    {
+        let base = cluster_to_sector(self.data_start_sector, self.sectors_per_cluster, cluster);
+        (0..u32::from(self.sectors_per_cluster)).map(move |s| base.saturating_add(s))
+    }
+
+    /// The sectors of the FAT16 fixed root area, in order.
+    fn root_sectors(&self) -> impl Iterator<Item = u32> + use<>
+    {
+        let start = self.root_dir_start;
+        (0..self.root_dir_sectors).map(move |s| start.saturating_add(s))
+    }
+}
+
+/// A cluster chain a walk cannot follow. Every one is on-disk corruption.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ChainFault
+{
+    /// The directory's first cluster lies outside the data region.
+    StartOutsideData
+    {
+        cluster: u32
+    },
+    /// The FAT entry of `cluster` is the bad-cluster marker.
+    BadCluster
+    {
+        cluster: u32
+    },
+    /// The FAT entry of `cluster` names `next`, outside the data region.
+    LinkOutsideData
+    {
+        cluster: u32, next: u32
+    },
+    /// The chain reached `cluster` past the most clusters a directory holds
+    /// ([`dir_chain_limit`]): a cycle, or a chain no directory may have.
+    TooLong
+    {
+        cluster: u32
+    },
+}
+
+/// The block reads a walk makes, supplied by the driver.
+pub trait DirReader
+{
+    /// The reader's error; a [`ChainFault`] the walk finds converts into it.
+    type Error: From<ChainFault>;
+
+    /// The bytes of sector `lba`, one sector long.
+    ///
+    /// # Errors
+    /// The reader's error when the sector cannot be read.
+    fn read_sector(&mut self, lba: u32) -> Result<&[u8], Self::Error>;
+
+    /// The FAT entry of data cluster `cluster`, as [`crate::read_fat_entry`]
+    /// decodes it.
+    ///
+    /// # Errors
+    /// The reader's error when the entry cannot be read.
+    fn fat_entry(&mut self, cluster: u32) -> Result<u32, Self::Error>;
+}
+
+/// How a scan of one directory sector ended.
+pub enum SectorScan<T>
+{
+    /// The slot sought was found.
+    Found(T),
+    /// The end-of-directory marker (`0x00`) was reached: no later slot,
+    /// in this sector or any after it, holds an entry.
+    EndOfDir,
+    /// The sector ended without either; the walk goes on.
+    Continue,
+}
+
+/// The cluster after `cluster` in its chain, from its FAT entry `value`:
+/// `Ok(None)` at an end-of-chain marker.
+///
+/// # Errors
+/// [`ChainFault::BadCluster`] for the bad-cluster marker;
+/// [`ChainFault::LinkOutsideData`] for an entry naming a cluster outside
+/// the data region of a volume of `total_clusters` clusters (the free
+/// marker 0 and reserved 1 among them).
+pub fn next_link(
+    fat_type: FatType,
+    total_clusters: u32,
+    cluster: u32,
+    value: u32,
+) -> Result<Option<u32>, ChainFault>
+{
+    let (end_of_chain, bad_cluster) = match fat_type
+    {
+        FatType::Fat16 => (0xFFF8, 0xFFF7),
+        FatType::Fat32 => (0x0FFF_FFF8, 0x0FFF_FFF7),
+    };
+    if value >= end_of_chain
+    {
+        return Ok(None);
+    }
+    if value == bad_cluster
+    {
+        return Err(ChainFault::BadCluster { cluster });
+    }
+    if !is_data_cluster(value, total_clusters)
+    {
+        return Err(ChainFault::LinkOutsideData {
+            cluster,
+            next: value,
+        });
+    }
+    Ok(Some(value))
+}
+
+/// Walk directory `dir`, calling `scan` with each sector's number and
+/// bytes in order, until it answers [`SectorScan::Found`] or
+/// [`SectorScan::EndOfDir`] or the directory ends.
+///
+/// Returns `Ok(Some)` with what `scan` found, and `Ok(None)` only when
+/// the walk reached the end-of-directory marker or read every sector of
+/// the directory: the fixed root's last sector, or its chain's end-of-chain
+/// marker. A chain holds at most [`dir_chain_limit`] clusters; the walk
+/// stops at the first cluster past it, so a cyclic chain ends after a
+/// bounded number of reads.
+///
+/// # Errors
+/// The reader's error when a sector or FAT entry cannot be read;
+/// [`ChainFault::StartOutsideData`] when a clustered directory's first
+/// cluster lies outside the data region; the faults of [`next_link`];
+/// [`ChainFault::TooLong`] past the cluster limit. Each [`ChainFault`]
+/// reaches the caller converted into the reader's error.
+pub fn walk<R, T>(
+    layout: &DirLayout,
+    dir: Dir,
+    reader: &mut R,
+    mut scan: impl FnMut(u32, &[u8]) -> SectorScan<T>,
+) -> Result<Option<T>, R::Error>
+where
+    R: DirReader + ?Sized,
+{
+    let mut visit = |lba: u32, reader: &mut R| -> Result<SectorScan<T>, R::Error> {
+        Ok(scan(lba, reader.read_sector(lba)?))
+    };
+    let first = match dir
+    {
+        Dir::FixedRoot =>
+        {
+            for lba in layout.root_sectors()
+            {
+                match visit(lba, reader)?
+                {
+                    SectorScan::Found(found) => return Ok(Some(found)),
+                    SectorScan::EndOfDir => return Ok(None),
+                    SectorScan::Continue =>
+                    {}
+                }
+            }
+            return Ok(None);
+        }
+        Dir::Clustered(cluster) => cluster,
+    };
+    // A cluster outside the data region would clamp onto cluster 2 in
+    // `cluster_to_sector`, so the walk would read another directory.
+    if !is_data_cluster(first, layout.total_clusters)
+    {
+        return Err(ChainFault::StartOutsideData { cluster: first }.into());
+    }
+    let limit = dir_chain_limit(
+        layout.total_clusters,
+        layout.sectors_per_cluster,
+        layout.bytes_per_sector,
+    );
+    let mut cluster = first;
+    let mut clusters: u32 = 1;
+    loop
+    {
+        for lba in layout.cluster_sectors(cluster)
+        {
+            match visit(lba, reader)?
+            {
+                SectorScan::Found(found) => return Ok(Some(found)),
+                SectorScan::EndOfDir => return Ok(None),
+                SectorScan::Continue =>
+                {}
+            }
+        }
+        let value = reader.fat_entry(cluster)?;
+        let Some(next) = next_link(layout.fat_type, layout.total_clusters, cluster, value)?
+        else
+        {
+            return Ok(None);
+        };
+        clusters = clusters.saturating_add(1);
+        if clusters > limit
+        {
+            return Err(ChainFault::TooLong { cluster: next }.into());
+        }
+        cluster = next;
+    }
+}
+
+/// The 32-byte directory slots of `sector`, each with its byte offset.
+pub fn sector_slots(sector: &[u8]) -> impl Iterator<Item = (usize, &[u8; 32])>
+{
+    (0..).step_by(32).zip(sector.as_chunks::<32>().0)
+}
+
+/// Search directory `dir` for the entry `name` names, by its long name or
+/// its 8.3 name, returning the entry, with its long name when a valid run
+/// precedes it, and the location of its 8.3 slot.
+///
+/// `Ok(None)` only when the whole directory was read and holds no such
+/// entry ([`walk`]), so a caller can rely on it as an existence check.
+///
+/// # Errors
+/// As [`walk`].
+pub fn find_entry<R>(
+    layout: &DirLayout,
+    dir: Dir,
+    name: &[u8],
+    reader: &mut R,
+) -> Result<Option<(DirEntry, DirEntryLocation)>, R::Error>
+where
+    R: DirReader + ?Sized,
+{
+    let mut lfn = LfnAccum::new();
+    walk(
+        layout,
+        dir,
+        reader,
+        |sector_lba, sector| match scan_sector_for_name(sector, name, &mut lfn)
+        {
+            SectorScan::Found((entry, offset_in_sector)) => SectorScan::Found((
+                entry,
+                DirEntryLocation {
+                    sector_lba,
+                    offset_in_sector,
+                },
+            )),
+            SectorScan::EndOfDir => SectorScan::EndOfDir,
+            SectorScan::Continue => SectorScan::Continue,
+        },
+    )
+}
+
+/// The directory entry a listing shows at `index` in directory `dir`:
+/// deleted, LFN and volume-label slots are skipped and only live 8.3
+/// entries count. The entry carries its long name when a valid run
+/// precedes it.
+///
+/// `Ok(None)` only when the whole directory was read and holds fewer
+/// entries ([`walk`]).
+///
+/// # Errors
+/// As [`walk`].
+pub fn entry_at_index<R>(
+    layout: &DirLayout,
+    dir: Dir,
+    index: u64,
+    reader: &mut R,
+) -> Result<Option<DirEntry>, R::Error>
+where
+    R: DirReader + ?Sized,
+{
+    let mut lfn = LfnAccum::new();
+    let mut listed: u64 = 0;
+    walk(layout, dir, reader, |_, sector| {
+        scan_sector_for_index(sector, index, &mut listed, &mut lfn)
+    })
+}
+
+/// Scan a sector's 32-byte directory entries for a name match, returning
+/// the entry and its byte offset in the sector. Matches the long name of a
+/// valid LFN run and the 8.3 name; `lfn` carries the run across sector
+/// boundaries.
+fn scan_sector_for_name(
+    sector: &[u8],
+    name: &[u8],
+    lfn: &mut LfnAccum,
+) -> SectorScan<(DirEntry, usize)>
+{
+    for (offset, raw) in sector_slots(sector)
+    {
+        if raw[0] == 0x00
+        {
+            return SectorScan::EndOfDir;
+        }
+        if raw[0] == 0xE5
+        {
+            lfn.reset();
+            continue;
+        }
+        if raw[11] == ATTR_LFN
+        {
+            lfn.add_lfn_entry(raw);
+            continue;
+        }
+        if let Some(mut entry) = parse_dir_entry(raw)
+        {
+            let lfn_valid = lfn.validate(&entry.name);
+            if (lfn_valid && lfn.matches(name)) || name_matches(&entry.name, name)
+            {
+                if lfn_valid
+                {
+                    populate_lfn(&mut entry, lfn);
+                }
+                return SectorScan::Found((entry, offset));
+            }
+        }
+        lfn.reset();
+    }
+    SectorScan::Continue
+}
+
+/// Scan a sector's 32-byte directory entries for the listed entry `index`,
+/// counting in `listed` the entries earlier sectors listed. The `lfn`
+/// accumulator carries LFN state across sector boundaries.
+fn scan_sector_for_index(
+    sector: &[u8],
+    index: u64,
+    listed: &mut u64,
+    lfn: &mut LfnAccum,
+) -> SectorScan<DirEntry>
+{
+    for (_, raw) in sector_slots(sector)
+    {
+        if raw[0] == 0x00
+        {
+            return SectorScan::EndOfDir;
+        }
+        if raw[0] == 0xE5
+        {
+            lfn.reset();
+            continue;
+        }
+        if raw[11] == ATTR_LFN
+        {
+            lfn.add_lfn_entry(raw);
+            continue;
+        }
+        if let Some(mut entry) = parse_dir_entry(raw)
+        {
+            if lfn.validate(&entry.name)
+            {
+                populate_lfn(&mut entry, lfn);
+            }
+            if *listed == index
+            {
+                return SectorScan::Found(entry);
+            }
+            // A directory holds at most `DIR_ENTRIES_MAX` entries, so this
+            // never saturates.
+            *listed = listed.saturating_add(1);
+        }
+        lfn.reset();
+    }
+    SectorScan::Continue
+}
+
+/// Copy the assembled UTF-8 long name from `lfn` into `entry.lfn`. The
+/// caller has validated the run against `entry.name`
+/// ([`LfnAccum::validate`]).
+fn populate_lfn(entry: &mut DirEntry, lfn: &LfnAccum)
+{
+    let Some(len) = lfn.assemble_utf8(&mut entry.lfn)
+    else
+    {
+        return;
+    };
+    // `len <= MAX_LFN_UTF8 = 765`, so it fits a `u16`.
+    entry.lfn_len = u16::try_from(len).unwrap_or(0);
+}
+
+#[cfg(test)]
+mod tests
+{
+    use alloc::collections::BTreeSet;
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    use super::*;
+
+    const SECTOR: usize = 512;
+    /// [`SECTOR`] as the BPB field holds it.
+    const SECTOR_BYTES: u16 = 512;
+    /// Clusters of the test volume, one sector each.
+    const CLUSTERS: u32 = 64;
+    const DATA_START: u32 = 16;
+    const ROOT_START: u32 = 8;
+    const ROOT_SECTORS: u32 = 2;
+
+    /// Why a test reader's read failed, or the chain fault the walk found.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Fail
+    {
+        Io,
+        Chain(ChainFault),
+    }
+
+    impl From<ChainFault> for Fail
+    {
+        fn from(fault: ChainFault) -> Self
+        {
+            Self::Chain(fault)
+        }
+    }
+
+    /// An in-memory volume: its sectors, its FAT, the sectors and FAT
+    /// entries whose reads fail, and the sectors read so far.
+    struct Volume
+    {
+        fat_type: FatType,
+        sectors: Vec<[u8; SECTOR]>,
+        fat: Vec<u32>,
+        bad_sectors: BTreeSet<u32>,
+        bad_fat: BTreeSet<u32>,
+        reads: usize,
+    }
+
+    impl Volume
+    {
+        fn new(fat_type: FatType) -> Self
+        {
+            Self {
+                fat_type,
+                sectors: vec![[0; SECTOR]; (DATA_START + CLUSTERS) as usize],
+                fat: vec![0; (CLUSTERS + 2) as usize],
+                bad_sectors: BTreeSet::new(),
+                bad_fat: BTreeSet::new(),
+                reads: 0,
+            }
+        }
+
+        fn layout(&self) -> DirLayout
+        {
+            DirLayout {
+                fat_type: self.fat_type,
+                sectors_per_cluster: 1,
+                bytes_per_sector: SECTOR_BYTES,
+                data_start_sector: DATA_START,
+                total_clusters: CLUSTERS,
+                root_dir_start: ROOT_START,
+                root_dir_sectors: ROOT_SECTORS,
+            }
+        }
+
+        fn eoc(&self) -> u32
+        {
+            match self.fat_type
+            {
+                FatType::Fat16 => 0xFFFF,
+                FatType::Fat32 => 0x0FFF_FFFF,
+            }
+        }
+
+        /// Chain `clusters` in order, the last one ending the chain.
+        fn chain(&mut self, clusters: &[u32])
+        {
+            for pair in clusters.windows(2)
+            {
+                self.fat[pair[0] as usize] = pair[1];
+            }
+            let last = *clusters.last().unwrap();
+            self.fat[last as usize] = self.eoc();
+        }
+
+        /// Fill `cluster`'s sector with live 8.3 entries named
+        /// `<prefix><n>`, `n` from `first`, one per slot.
+        fn fill(&mut self, cluster: u32, prefix: u8, first: u8)
+        {
+            let lba = DATA_START + cluster - 2;
+            for (slot, n) in (0..SECTOR / 32).zip(first..)
+            {
+                let raw = short(&name(prefix, n), cluster);
+                self.sectors[lba as usize][slot * 32..slot * 32 + 32].copy_from_slice(&raw);
+            }
+        }
+
+        /// Put `raw` in slot `slot` of sector `lba`.
+        fn put(&mut self, lba: u32, slot: usize, raw: [u8; 32])
+        {
+            self.sectors[lba as usize][slot * 32..slot * 32 + 32].copy_from_slice(&raw);
+        }
+    }
+
+    impl DirReader for Volume
+    {
+        type Error = Fail;
+
+        fn read_sector(&mut self, lba: u32) -> Result<&[u8], Fail>
+        {
+            self.reads += 1;
+            if self.bad_sectors.contains(&lba)
+            {
+                return Err(Fail::Io);
+            }
+            Ok(&self.sectors[lba as usize])
+        }
+
+        fn fat_entry(&mut self, cluster: u32) -> Result<u32, Fail>
+        {
+            if self.bad_fat.contains(&cluster)
+            {
+                return Err(Fail::Io);
+            }
+            Ok(self.fat[cluster as usize])
+        }
+    }
+
+    fn name(prefix: u8, n: u8) -> [u8; 11]
+    {
+        let mut sfn = *b"           ";
+        sfn[0] = prefix;
+        sfn[1] = b'0' + n / 10;
+        sfn[2] = b'0' + n % 10;
+        sfn
+    }
+
+    fn short(sfn: &[u8; 11], cluster: u32) -> [u8; 32]
+    {
+        let mut raw = [0u8; 32];
+        raw[..11].copy_from_slice(sfn);
+        raw[11] = 0x20;
+        raw[26..28].copy_from_slice(&cluster.to_le_bytes()[..2]);
+        raw
+    }
+
+    /// A FAT32 directory of three full clusters, 2 -> 5 -> 9: entries A00..A15,
+    /// B00..B15, C00..C15, with no end marker.
+    fn three_cluster_dir() -> Volume
+    {
+        let mut vol = Volume::new(FatType::Fat32);
+        vol.chain(&[2, 5, 9]);
+        vol.fill(2, b'A', 0);
+        vol.fill(5, b'B', 0);
+        vol.fill(9, b'C', 0);
+        vol
+    }
+
+    fn find(vol: &mut Volume, dir: Dir, name: &[u8]) -> Result<Option<DirEntryLocation>, Fail>
+    {
+        let layout = vol.layout();
+        Ok(find_entry(&layout, dir, name, vol)?.map(|(_, loc)| loc))
+    }
+
+    #[test]
+    fn a_name_in_a_later_cluster_is_found_at_its_slot()
+    {
+        let mut vol = three_cluster_dir();
+        assert_eq!(
+            find(&mut vol, Dir::Clustered(2), b"C03"),
+            Ok(Some(DirEntryLocation {
+                sector_lba: DATA_START + 9 - 2,
+                offset_in_sector: 3 * 32,
+            }))
+        );
+    }
+
+    #[test]
+    fn a_name_the_whole_chain_lacks_is_absent()
+    {
+        let mut vol = three_cluster_dir();
+        assert_eq!(find(&mut vol, Dir::Clustered(2), b"D00"), Ok(None));
+        assert_eq!(vol.reads, 3, "every cluster read before the answer");
+    }
+
+    #[test]
+    fn a_name_past_the_end_marker_is_absent_without_reading_further()
+    {
+        let mut vol = three_cluster_dir();
+        // The end marker in cluster 5 hides cluster 9.
+        vol.put(DATA_START + 5 - 2, 4, [0; 32]);
+        assert_eq!(find(&mut vol, Dir::Clustered(2), b"C00"), Ok(None));
+        assert_eq!(vol.reads, 2);
+    }
+
+    #[test]
+    fn a_failed_sector_read_is_the_readers_error_not_an_absent_name()
+    {
+        let mut vol = three_cluster_dir();
+        vol.bad_sectors.insert(DATA_START + 5 - 2);
+        assert_eq!(find(&mut vol, Dir::Clustered(2), b"C00"), Err(Fail::Io));
+    }
+
+    #[test]
+    fn a_failed_fat_read_is_the_readers_error_not_an_absent_name()
+    {
+        let mut vol = three_cluster_dir();
+        vol.bad_fat.insert(5);
+        assert_eq!(find(&mut vol, Dir::Clustered(2), b"C00"), Err(Fail::Io));
+    }
+
+    #[test]
+    fn a_link_outside_the_data_region_is_a_chain_fault()
+    {
+        for next in [0, 1, CLUSTERS + 2, 0x0FFF_FFF0]
+        {
+            let mut vol = three_cluster_dir();
+            vol.fat[5] = next;
+            assert_eq!(
+                find(&mut vol, Dir::Clustered(2), b"C00"),
+                Err(Fail::Chain(ChainFault::LinkOutsideData {
+                    cluster: 5,
+                    next
+                })),
+                "next={next:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bad_cluster_marker_in_the_chain_is_a_chain_fault()
+    {
+        let mut vol = three_cluster_dir();
+        vol.fat[5] = 0x0FFF_FFF7;
+        assert_eq!(
+            find(&mut vol, Dir::Clustered(2), b"C00"),
+            Err(Fail::Chain(ChainFault::BadCluster { cluster: 5 }))
+        );
+    }
+
+    #[test]
+    fn a_cyclic_chain_ends_at_the_directory_cluster_limit()
+    {
+        // A two-cluster cycle with no end marker. At one 512-byte sector a
+        // cluster, the limit is the volume's cluster count.
+        let mut vol = Volume::new(FatType::Fat32);
+        vol.fat[2] = 3;
+        vol.fat[3] = 2;
+        vol.fill(2, b'A', 0);
+        vol.fill(3, b'B', 0);
+        let limit = dir_chain_limit(CLUSTERS, 1, SECTOR_BYTES);
+        assert_eq!(
+            find(&mut vol, Dir::Clustered(2), b"Z00"),
+            Err(Fail::Chain(ChainFault::TooLong {
+                cluster: 2 + limit % 2
+            }))
+        );
+        assert_eq!(
+            vol.reads, limit as usize,
+            "one read per cluster up to the limit"
+        );
+    }
+
+    #[test]
+    fn a_chain_of_exactly_the_cluster_limit_is_read_whole()
+    {
+        let mut vol = Volume::new(FatType::Fat32);
+        let limit = dir_chain_limit(CLUSTERS, 1, SECTOR_BYTES);
+        let clusters: Vec<u32> = (2..2 + limit).collect();
+        vol.chain(&clusters);
+        for &c in &clusters
+        {
+            vol.fill(c, b'A', 0);
+        }
+        assert_eq!(find(&mut vol, Dir::Clustered(2), b"Z00"), Ok(None));
+    }
+
+    #[test]
+    fn a_first_cluster_outside_the_data_region_is_a_chain_fault()
+    {
+        for cluster in [0, 1, CLUSTERS + 2]
+        {
+            let mut vol = Volume::new(FatType::Fat16);
+            assert_eq!(
+                find(&mut vol, Dir::Clustered(cluster), b"A00"),
+                Err(Fail::Chain(ChainFault::StartOutsideData { cluster })),
+                "cluster={cluster}"
+            );
+            assert_eq!(vol.reads, 0);
+        }
+    }
+
+    #[test]
+    fn the_fixed_root_is_read_to_its_last_sector()
+    {
+        let mut vol = Volume::new(FatType::Fat16);
+        for (slot, n) in (0..32).zip(0u8..)
+        {
+            let lba = if slot < 16
+            {
+                ROOT_START
+            }
+            else
+            {
+                ROOT_START + 1
+            };
+            vol.put(lba, slot % 16, short(&name(b'Q', n), 2));
+        }
+        vol.put(ROOT_START + 1, 15, short(&name(b'R', 1), 2));
+        assert_eq!(
+            find(&mut vol, Dir::FixedRoot, b"R01"),
+            Ok(Some(DirEntryLocation {
+                sector_lba: ROOT_START + 1,
+                offset_in_sector: 15 * 32,
+            }))
+        );
+        assert_eq!(find(&mut vol, Dir::FixedRoot, b"S00"), Ok(None));
+        vol.bad_sectors.insert(ROOT_START + 1);
+        assert_eq!(find(&mut vol, Dir::FixedRoot, b"S00"), Err(Fail::Io));
+    }
+
+    #[test]
+    fn node_cluster_zero_names_the_fixed_root_on_fat16_only()
+    {
+        assert_eq!(Dir::of_node(FatType::Fat16, 0), Dir::FixedRoot);
+        assert_eq!(Dir::of_node(FatType::Fat32, 0), Dir::Clustered(0));
+        assert_eq!(Dir::of_node(FatType::Fat16, 7), Dir::Clustered(7));
+    }
+
+    #[test]
+    fn a_listing_counts_entries_across_clusters_and_fails_on_a_failed_read()
+    {
+        let mut vol = three_cluster_dir();
+        // A deleted slot does not count.
+        vol.put(DATA_START, 0, {
+            let mut raw = short(&name(b'X', 0), 2);
+            raw[0] = 0xE5;
+            raw
+        });
+        let layout = vol.layout();
+        let at = |vol: &mut Volume, index| {
+            entry_at_index(&layout, Dir::Clustered(2), index, vol).map(|e| e.map(|e| e.name))
+        };
+        assert_eq!(at(&mut vol, 15), Ok(Some(name(b'B', 0))));
+        assert_eq!(at(&mut vol, 47), Ok(None));
+        vol.bad_sectors.insert(DATA_START + 9 - 2);
+        assert_eq!(at(&mut vol, 40), Err(Fail::Io));
+    }
+
+    #[test]
+    fn end_of_chain_markers_end_the_chain_on_both_fat_types()
+    {
+        for value in [0xFFF8, 0xFFFF]
+        {
+            assert_eq!(next_link(FatType::Fat16, CLUSTERS, 2, value), Ok(None));
+        }
+        for value in [0x0FFF_FFF8, 0x0FFF_FFFF]
+        {
+            assert_eq!(next_link(FatType::Fat32, CLUSTERS, 2, value), Ok(None));
+        }
+        assert_eq!(
+            next_link(FatType::Fat16, CLUSTERS, 2, 0xFFF7),
+            Err(ChainFault::BadCluster { cluster: 2 })
+        );
+        assert_eq!(next_link(FatType::Fat16, CLUSTERS, 2, 3), Ok(Some(3)));
+    }
+}

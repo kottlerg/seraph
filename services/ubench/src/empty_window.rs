@@ -11,7 +11,7 @@
 
 use bench::Counters;
 
-use crate::harness::{IdleSpan, Outcome, report};
+use crate::harness::{IdleSpan, Outcome, report, settle};
 
 /// Untimed windows before the timed ones.
 const WARMUP: usize = 64;
@@ -23,6 +23,7 @@ const ITERS: usize = 1024;
 pub fn run(counters: &Counters, cpus: u32) -> Outcome
 {
     let mut samples = Vec::with_capacity(ITERS);
+    settle()?;
     let idle = IdleSpan::open();
     for i in 0..WARMUP + ITERS
     {

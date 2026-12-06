@@ -24,7 +24,8 @@ use ipc::{IpcMessage, memmgr_errors, memmgr_labels};
 use syscall_abi::{MAP_READ, MAP_WRITABLE, PAGE_SIZE};
 
 use crate::harness::{
-    Gate, IdleSpan, Outcome, Signal, WorkerSamples, cpu_count, pin_to, report, run_workers, skip,
+    Gate, IdleSpan, Outcome, Signal, WorkerSamples, cpu_count, pin_to, report, run_workers, settle,
+    skip,
 };
 
 /// Timed stores per thread.
@@ -278,6 +279,17 @@ fn cow_worker(cpu: u32, handle: u64, gate: &Gate) -> WorkerSamples
             return Err(format!("CPU {cpu} is not online ({online} CPUs)"));
         }
         attach(handle).map_err(|e| format!("CPU {cpu}: {e}"))
+    });
+    // Settled last, once pinned and set up, so the measured loop opens with
+    // no other thread waiting on this CPU (`settle`).
+    let setup = setup.and_then(|range| match settle()
+    {
+        Ok(()) => Ok(range),
+        Err(e) =>
+        {
+            let _ = detach(range);
+            Err(format!("CPU {cpu}: {e}"))
+        }
     });
     let counters = Counters::open();
     let signal = gate.arrive_and_wait();

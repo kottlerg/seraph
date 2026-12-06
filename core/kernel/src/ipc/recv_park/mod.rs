@@ -14,7 +14,8 @@
 //! the endpoint's lock: the receive queue, a first-in first-out list, holds
 //! the receivers that found their CPU's slot for the endpoint taken, and a
 //! call under the lock takes the longest-waiting of them, else scans every
-//! CPU's slot for the endpoint. A CPU finds the endpoint's slot through the
+//! CPU's slot for the endpoint, on a machine of more than one NUMA node its
+//! own node's CPUs first. A CPU finds the endpoint's slot through the
 //! two bits the endpoint keeps for it, its slot hint. The protocol is
 //! specified in core/kernel/docs/ipc-internals.md § Wait Queues.
 //!
@@ -708,8 +709,9 @@ impl RecvQueue
 
     /// Claim a receiver published in a slot for this queue, live or in an
     /// untaken transit, scanning the hinted slot of each of the first `cpus`
-    /// CPUs' tables (`table_of`) through `hints` with `SeqCst` loads; null
-    /// when none holds one. The winner owns the receiver's episode.
+    /// CPUs' tables (`table_of`) through `hints` with `SeqCst` loads, in
+    /// index order; null when none holds one. The winner owns the receiver's
+    /// episode.
     ///
     /// # Safety
     /// The endpoint's lock is held; `hints` are its slot hints.
@@ -720,9 +722,58 @@ impl RecvQueue
         table_of: impl Fn(usize) -> &'t RecvParkTable,
     ) -> *mut ThreadControlBlock
     {
+        // SAFETY: as this function's contract.
+        unsafe { self.claim_where(hints, cpus, table_of, |_| true) }
+    }
+
+    /// [`Self::claim_parked`] with the CPUs `node_of` places on node `near`
+    /// scanned first, in index order, then every other CPU in index order:
+    /// each of the first `cpus` CPUs is scanned once. A call on a machine of
+    /// more than one NUMA node passes its own CPU's node, so it takes a
+    /// receiver of its node when one is parked there.
+    ///
+    /// # Safety
+    /// As [`Self::claim_parked`].
+    pub unsafe fn claim_parked_near<'t>(
+        &self,
+        hints: &[AtomicU8],
+        cpus: usize,
+        table_of: impl Fn(usize) -> &'t RecvParkTable,
+        near: u32,
+        node_of: impl Fn(usize) -> Option<u32>,
+    ) -> *mut ThreadControlBlock
+    {
+        let on_near = |cpu| node_of(cpu) == Some(near);
+        // SAFETY: as this function's contract.
+        let got = unsafe { self.claim_where(hints, cpus, &table_of, on_near) };
+        if !got.is_null()
+        {
+            return got;
+        }
+        // SAFETY: as this function's contract.
+        unsafe { self.claim_where(hints, cpus, &table_of, |cpu| !on_near(cpu)) }
+    }
+
+    /// The scan of [`Self::claim_parked`] over the CPUs `keep` admits, in
+    /// index order.
+    ///
+    /// # Safety
+    /// As [`Self::claim_parked`].
+    unsafe fn claim_where<'t>(
+        &self,
+        hints: &[AtomicU8],
+        cpus: usize,
+        table_of: impl Fn(usize) -> &'t RecvParkTable,
+        keep: impl Fn(usize) -> bool,
+    ) -> *mut ThreadControlBlock
+    {
         let queue = core::ptr::from_ref(self);
         for cpu in 0..cpus
         {
+            if !keep(cpu)
+            {
+                continue;
+            }
             let Some(index) = hint_of(hints, cpu)
             else
             {
@@ -1112,6 +1163,30 @@ mod tests
             self.index_of(got)
         }
 
+        /// The locked call's claim on `q` from a CPU of node `near`, table
+        /// `i`'s CPU on node `nodes[i]`, a CPU below the base on none;
+        /// `visits` counts each CPU's table reads.
+        fn claim_near(
+            &self,
+            q: usize,
+            near: u32,
+            nodes: &[u32],
+            visits: &core::cell::RefCell<Vec<u32>>,
+        ) -> Option<usize>
+        {
+            let cpus = self.base + self.tables.len();
+            let table_of = |c: usize| {
+                visits.borrow_mut()[c] += 1;
+                self.table(c)
+            };
+            let node_of = |c: usize| c.checked_sub(self.base).and_then(|i| nodes.get(i)).copied();
+            // SAFETY: as for claim.
+            let got = unsafe {
+                self.queues[q].claim_parked_near(&self.hints[q], cpus, table_of, near, node_of)
+            };
+            self.index_of(got)
+        }
+
         fn has_parked(&self, q: usize) -> bool
         {
             let cpus = self.base + self.tables.len();
@@ -1207,6 +1282,78 @@ mod tests
             assert!(!f.has_parked(0), "base {base}");
             assert_eq!(f.claim(0), None, "base {base}");
             assert_eq!(f.claim(1), Some(1), "base {base}");
+        }
+    }
+
+    #[test]
+    fn a_near_claim_takes_its_nodes_receiver_before_a_lower_cpus_of_another_node()
+    {
+        for base in bases(4)
+        {
+            let mut f = Fixture::new(3, 1, 4, base);
+            let nodes = [1, 0, 1, 0];
+            let visits = core::cell::RefCell::new(vec![0; f.base + 4]);
+            f.park(0, 0, 0);
+            f.park(0, 1, 3);
+            f.park(0, 2, 1);
+            // Node 0's CPUs in index order (table 1, then 3), then node 1's.
+            assert_eq!(f.claim_near(0, 0, &nodes, &visits), Some(2), "base {base}");
+            assert_eq!(f.claim_near(0, 0, &nodes, &visits), Some(1), "base {base}");
+            assert_eq!(f.claim_near(0, 0, &nodes, &visits), Some(0), "base {base}");
+            assert_eq!(f.claim_near(0, 0, &nodes, &visits), None, "base {base}");
+            // From node 1, its own receiver first though a node-0 CPU is lower.
+            f.park(0, 0, 2);
+            f.park(0, 1, 1);
+            assert_eq!(f.claim_near(0, 1, &nodes, &visits), Some(0), "base {base}");
+            assert_eq!(f.claim_near(0, 1, &nodes, &visits), Some(1), "base {base}");
+        }
+    }
+
+    #[test]
+    fn a_near_claim_scans_every_cpu_once_its_nodes_first()
+    {
+        for base in bases(4)
+        {
+            let f = Fixture::new(0, 1, 4, base);
+            let visits = core::cell::RefCell::new(vec![0; f.base + 4]);
+            assert_eq!(
+                f.claim_near(0, 0, &[1, 0, 1, 0], &visits),
+                None,
+                "base {base}"
+            );
+            // A CPU below the fixture's base is on no node and is scanned in
+            // the second pass, as every CPU of another node.
+            assert!(visits.borrow().iter().all(|&n| n == 1), "base {base}");
+        }
+    }
+
+    #[test]
+    fn a_near_claim_finds_a_receiver_on_another_node_when_its_own_holds_none()
+    {
+        for base in bases(4)
+        {
+            let mut f = Fixture::new(1, 1, 4, base);
+            let visits = core::cell::RefCell::new(vec![0; f.base + 4]);
+            f.park(0, 0, 3);
+            assert_eq!(
+                f.claim_near(0, 0, &[0, 0, 0, 1], &visits),
+                Some(0),
+                "base {base}"
+            );
+            assert!(!f.has_parked(0), "base {base}");
+        }
+    }
+
+    #[test]
+    fn a_plain_claim_scans_in_index_order()
+    {
+        for base in bases(3)
+        {
+            let mut f = Fixture::new(2, 1, 3, base);
+            f.park(0, 0, 2);
+            f.park(0, 1, 0);
+            assert_eq!(f.claim(0), Some(1), "base {base}");
+            assert_eq!(f.claim(0), Some(0), "base {base}");
         }
     }
 

@@ -7,7 +7,9 @@
 //! with an optional max per node and the system reserve.
 //!
 //! A [`BudgetNode`] is an arena slot separate from the process record that
-//! points at it. It carries a parent link and an optional max in pages; its
+//! points at it. It carries a parent link, its depth in the tree (at most
+//! [`MAX_NODE_DEPTH`], so every walk of a chain is bounded) and an optional
+//! max in pages; its
 //! counters, in a slot of their own ([`BudgetCells`]), hold the pages charged
 //! to it directly (`own`) and those charged to it and every node below it
 //! (`subtree`). A charge is admitted ([`admit`]) against the max of
@@ -47,6 +49,19 @@ pub const NODE_SLOTS: u64 = 3;
 
 /// The max of a node with none: only its ancestors and the reserve limit it.
 pub const NO_MAX: u64 = u64::MAX;
+
+/// The most nodes a chain holds, from a node to the top, both included: a
+/// top-level node is 1 deep, and [`create`] refuses a node under one this
+/// deep ([`NodeError::Depth`]). Every walk of a chain (a charge, its
+/// admission and reservation, a resident count, a rate, a floor, a limit
+/// event, the free of a chain) visits at most this many nodes, so each
+/// stretch under the ledger lock that walks chains is bounded by the walks it
+/// makes times this (`services/memmgr/docs/memory-pool.md` § Concurrency, Run
+/// limit). procmgr registers each child under its creator's node, so it
+/// bounds a spawn chain as well as nested sub-nodes. A tuning value: a
+/// nesting depth does not grow with the machine, and the deepest chain the
+/// default image makes is about 7 (docs/limits.md § memmgr).
+pub const MAX_NODE_DEPTH: u32 = 256;
 
 /// The system reserve is `pool_total / SYSTEM_RESERVE_DIVISOR` free pages,
 /// which only a charge to a reserve node may take ([`reserve_pages`]). A
@@ -227,6 +242,10 @@ pub struct BudgetNode
     pub refs: u64,
     /// [`FLAG_RESERVE`], [`FLAG_BOUNDED`] and [`FLAG_SUB`].
     pub flags: u32,
+    /// The nodes of the chain from this node to the top, itself included: 1
+    /// for a top-level node, at most [`MAX_NODE_DEPTH`]. Set at [`create`];
+    /// a node's parent never changes, so neither does its depth.
+    pub depth: u32,
 }
 
 impl BudgetNode
@@ -293,6 +312,9 @@ pub enum NodeError
     Parent,
     /// The arena has no free slot outside its reserve.
     NoSlot,
+    /// The parent is already [`MAX_NODE_DEPTH`] deep: the new node would
+    /// make a chain longer than every walk of one is bounded to.
+    Depth,
 }
 
 /// Why [`admit`] refused a charge.
@@ -407,7 +429,8 @@ pub fn headroom<S: SlotStore>(arena: &Arena<S>, idx: NodeIdx) -> u64
 ///
 /// # Errors
 /// [`NodeError::Parent`] for a parent that is not a node, or a reserve node
-/// under a parent outside the reserve; [`NodeError::NoSlot`] when the arena has fewer than the
+/// under a parent outside the reserve; [`NodeError::Depth`] for a parent
+/// already [`MAX_NODE_DEPTH`] deep; [`NodeError::NoSlot`] when the arena has fewer than the
 /// three free slots the node, its reclaim state and its counters take. Nothing changes then.
 pub fn create<S: SlotStore>(arena: &mut Arena<S>, spec: NodeSpec) -> Result<NodeIdx, NodeError>
 {
@@ -422,6 +445,10 @@ pub fn create<S: SlotStore>(arena: &mut Arena<S>, spec: NodeSpec) -> Result<Node
         if spec.reserve && !p.reserve()
         {
             return Err(NodeError::Parent);
+        }
+        if p.depth >= MAX_NODE_DEPTH
+        {
+            return Err(NodeError::Depth);
         }
         if max != NO_MAX
         {
@@ -448,6 +475,7 @@ pub fn create<S: SlotStore>(arena: &mut Arena<S>, spec: NodeSpec) -> Result<Node
             cells,
             refs: 1,
             flags: if spec.reserve { FLAG_RESERVE } else { 0 },
+            depth: parent.map_or(1, |p| p.depth.saturating_add(1)),
         }),
         reclaim,
     )
@@ -1206,8 +1234,8 @@ fn walk<S: SlotStore>(
 /// chain is freed, and off the subtree of the first node left and of its
 /// ancestors in one walk at the end, so freeing a chain reads each node of it
 /// and each ancestor a bounded number of times, which holds the stretch under
-/// G to the chain's length (`services/memmgr/docs/memory-pool.md`
-/// § Concurrency, Run limit).
+/// G to the chain's length, at most [`MAX_NODE_DEPTH`]
+/// (`services/memmgr/docs/memory-pool.md` § Concurrency, Run limit).
 fn release_unused<S: SlotStore>(arena: &mut Arena<S>, idx: NodeIdx)
 {
     let mut cur = idx;
@@ -1560,17 +1588,15 @@ mod tests
         assert_eq!(meta_cost(&a, n, 5), 0);
     }
 
-    // Defect caught: freeing a chain of sub-nodes that walks from each freed
-    // node's parent to the top to return its slots, so a process that nests
-    // sub-nodes deep holds G for time quadratic in the depth, past the run
-    // limit (services/memmgr/docs/memory-pool.md § Concurrency, Run limit).
-    #[test]
-    fn freeing_a_chain_of_sub_nodes_reads_each_node_a_bounded_number_of_times()
+    /// A chain of sub-nodes in a fresh arena, each charged to its parent and
+    /// held by its child alone, from a top-level node down to one
+    /// [`MAX_NODE_DEPTH`] deep: the arena, the top node, the deepest, and the
+    /// free slots before the chain.
+    fn deepest_chain() -> (Arena<VecStore>, NodeIdx, NodeIdx, u64)
     {
-        const DEPTH: u64 = 512;
         let mut a = arena();
         // A node takes `NODE_SLOTS` slots: carve them all up front.
-        for _ in 0..=(DEPTH + 1) * NODE_SLOTS / SLOTS_PER_PAGE
+        for _ in 0..=u64::from(MAX_NODE_DEPTH) * NODE_SLOTS / SLOTS_PER_PAGE
         {
             // SAFETY: VecStore grows on write.
             unsafe { a.add_page() };
@@ -1578,7 +1604,7 @@ mod tests
         let free = a.free_count();
         let top = create(&mut a, NodeSpec::TOP).unwrap();
         let mut last = top;
-        for _ in 0..DEPTH
+        for _ in 1..MAX_NODE_DEPTH
         {
             let n = create(&mut a, under(last, NO_MAX)).unwrap();
             charge_sub_node(&mut a, n);
@@ -1586,18 +1612,106 @@ mod tests
             unref(&mut a, last);
             last = n;
         }
+        (a, top, last, free)
+    }
+
+    /// The slots `f` reads whole from `a`.
+    fn reads<S>(a: &mut Arena<VecStore>, f: impl FnOnce(&mut Arena<VecStore>) -> S) -> u64
+    {
+        let before = a.store().1.load(Ordering::Relaxed);
+        f(a);
+        a.store().1.load(Ordering::Relaxed) - before
+    }
+
+    // Defect caught: a node made under a chain already `MAX_NODE_DEPTH` deep,
+    // so a chain grows with no bound but the charge and every walk of it
+    // under G with it, past the run limit (services/memmgr/docs/memory-pool.md
+    // § Concurrency, Run limit).
+    #[test]
+    fn a_node_under_a_chain_at_the_depth_bound_is_refused_and_changes_nothing()
+    {
+        let (mut a, _, deepest, _) = deepest_chain();
+        assert_eq!(node(&a, deepest).map(|b| b.depth), Some(MAX_NODE_DEPTH));
+        let free = a.free_count();
+        let held = node(&a, deepest);
+        assert_eq!(
+            create(&mut a, under(deepest, NO_MAX)),
+            Err(NodeError::Depth)
+        );
+        assert_eq!(a.free_count(), free);
+        assert_eq!(node(&a, deepest), held);
+        // One level up there is room for one more.
+        let above = node(&a, deepest).unwrap().parent;
+        let sibling = create(&mut a, under(above, NO_MAX)).unwrap();
+        assert_eq!(node(&a, sibling).map(|b| b.depth), Some(MAX_NODE_DEPTH));
+    }
+
+    // Defect caught: a walk of a chain that reads a node more than a bounded
+    // number of times (as the free of a chain once read every ancestor for
+    // each node it freed), so a stretch under G at the depth bound grows past
+    // a few reads a node.
+    #[test]
+    fn every_walk_of_a_chain_at_the_depth_bound_reads_each_node_a_bounded_number_of_times()
+    {
+        let (mut a, top, deepest, free) = deepest_chain();
         // Each node above the deepest holds the page of its child's slots.
         let t = counts(&a, top);
-        assert_eq!((t.meta, t.own, t.subtree), (SUB_NODE_SLOTS, 1, DEPTH));
-        let reads = a.store().1.load(Ordering::Relaxed);
-        unref(&mut a, last);
-        let read = a.store().1.load(Ordering::Relaxed) - reads;
+        assert_eq!(
+            (t.meta, t.own, t.subtree),
+            (SUB_NODE_SLOTS, 1, u64::from(MAX_NODE_DEPTH) - 1)
+        );
+        // A counter walk reads each node once, a rate or a floor walk five
+        // times (the node, its reclaim link and state), the free of a chain
+        // seven: 8 a node bounds them all.
+        let bound = 8 * u64::from(MAX_NODE_DEPTH);
+        let walks = [
+            ("charge", reads(&mut a, |a| charge(a, deepest, 5))),
+            ("uncharge", reads(&mut a, |a| lower(a, deepest, 5))),
+            ("headroom", reads(&mut a, |a| headroom(a, deepest))),
+            ("admit", reads(&mut a, |a| admit(a, deepest, 1, 0, 100, 0))),
+            ("clamp_max", reads(&mut a, |a| clamp_max(a, deepest, 1))),
+            (
+                "reserve",
+                reads(&mut a, |a| {
+                    // SAFETY: one thread reaches the arena.
+                    unsafe { reserve(a, deepest, 3) }
+                }),
+            ),
+            (
+                "unreserve",
+                reads(&mut a, |a| {
+                    // SAFETY: as above; the 3 pages were reserved for the node.
+                    unsafe { unreserve(a, deepest, 3) };
+                }),
+            ),
+            (
+                "count_resident",
+                reads(&mut a, |a| {
+                    count_resident(a, deepest, Commit::Uncommitted, 2, 0);
+                }),
+            ),
+            (
+                "count_resident_shared",
+                reads(&mut a, |a| {
+                    // SAFETY: one thread reaches the arena.
+                    unsafe { count_resident_shared(a, deepest, Commit::Uncommitted, 0, 2) };
+                }),
+            ),
+            ("rate", reads(&mut a, |a| rate(a, deepest, EvictScope::All))),
+            (
+                "above_floor",
+                reads(&mut a, |a| above_floor(a, deepest, 1, EvictScope::All)),
+            ),
+            // The last reference goes: the whole chain is freed.
+            ("free of the chain", reads(&mut a, |a| unref(a, deepest))),
+        ];
+        let over: Vec<_> = walks.iter().filter(|(_, read)| *read > bound).collect();
+        assert!(
+            over.is_empty(),
+            "at depth {MAX_NODE_DEPTH} walks read more than {bound} slots: {over:?}"
+        );
         assert!(node(&a, top).is_none());
         assert_eq!(a.free_count(), free);
-        assert!(
-            read <= 16 * DEPTH,
-            "freeing a chain of {DEPTH} sub-nodes read {read} slots"
-        );
     }
 
     #[test]

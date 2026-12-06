@@ -138,10 +138,15 @@ services/svctest/
         ├── node_handle.rs     # memmgr node handles: class refusals, sub-node clamp, a max set
         │                      #   while the child runs, LIMIT, limit event, lowering reclaims
         │                      #   nothing, released and dead handles refused; two children
-        │                      #   charged to one sub-node share its budget
+        │                      #   charged to one sub-node share its budget; a sub-node chain
+        │                      #   refused with LIMIT at MAX_NODE_DEPTH, freed by one release
         ├── node_reclaim.rs    # memmgr floors and weights: two sub-nodes of differing weight under
         │                      #   a held `LOW` level, the heavier keeps more resident; weight
         │                      #   refusals; all-RAM-accounted identity
+        ├── numa_refill.rs     # memmgr backs a demand fault from the faulting CPU's NUMA node: a
+        │                      #   child touches a region on the first CPU of each node, and
+        │                      #   `QUERY_RESIDENCY` counts at least 7/8 of its pages on that node;
+        │                      #   a node word past the node count refused; skipped on one node
         ├── heap_commit.rs     # Committed heap growth: max refusal as an allocation error, a grant
         │                      #   past the promised bound, no fault declined, committed region
         │                      #   register, extend, shrink; all-RAM-accounted identity
@@ -376,7 +381,7 @@ zero.
 | `caps[23]` | `logd.follow` (`SEND\|GRANT`) | `logd_follow` phase: `LOG_FOLLOW_AUTHORITY`-badged cap on the master log endpoint; fills the external sinks' subscription pool beside the subscription logdisk holds, requires one more refused `QUERY_FULL`, and a subscription again once a token is deleted; svcmgr seed-only check |
 | `caps[24]` | `logd.control` (`SEND`) | `logd_control` phase: `SINK_LIST` and `SINK_SET`, which sets the framebuffer sink's level and back and turns it off and on again; `logd_follow` phase: `LOG_SUBSCRIBE` on it must refuse `QUERY_DENIED`; `logd_flood` phase: `SINK_LIST`, to read whether the `hold` sinks are served; `logd_sinks` and `logd_flush` phases: `SINK_LIST`, to log the burst before each flush of their running case only while the `hold` sinks are served; svcmgr seed-only check |
 | `caps[25]` | `devmgr.class.block` | `blk_regions` phase: the `block` class SEND, on which `QUERY_DEVICE` answers with the first live device's `MOUNT_AUTHORITY`-badged whole-disk cap, to register a scratch partition in the GPT gap |
-| `caps[26]` | (`debug_authority`) | `crash_endpoint` phase; `logd_reserve` and `logd_restart` phases: find and attach to logd; `logd_flush` phase: finds, attaches to, stops, and starts the serial driver; `logd_sinks` phase: finds, attaches to, stops, and kills the sink drivers, and finds, attaches to, and stops the restarted framebuffer driver; `serial_transmit` phase: finds and attaches to the serial driver, and stops and starts its transmitter thread; drivers hwrng restart phase: kills the virtio-rng driver; `rtc_create_retry` phase: finds devmgr and the RTC driver, attaches to devmgr, stops and starts its main thread, and kills the RTC driver; `timed_rtc_restart` phase: finds and kills the RTC driver and timed; `logdisk` phase: finds and kills logdisk; `vfsd_driver_death` phase: finds and kills the `/data` fatfs driver, `RESTART_BURST` plus one times, the first time by pointing two of its threads at exit syscalls; `memmgr_swap` phase: finds the fixture child and attaches to it and to logd, reads their memory, and sends `MAKE_RESIDENT` for every process; `memmgr_node_reclaim` phase: sends `MAKE_RESIDENT` for every process; `memmgr_swap_client` phase: the same for its fixture child, and every other process's ranges; `memmgr_swap_raw` phase: the same, and `MAKE_RESIDENT` of one chunk of its fixture child, and `QUERY_RESIDENCY` of its main region, and for its badge once it has exited; `swapd` phase: the same, and attaches to, stops, and reads the stacks of swapd, devmgr, virtio-blk, and the IOMMU driver, and kills swapd; `devmgr_iommu_restart` phase: finds and kills the IOMMU driver; `svcmgr_stop_service` phase: `LIST_PROCESSES` for `stopsrc`'s job; `memmgr_memory_object_text` phase: finds its child and svctest itself, and sends `MAKE_PRIVATE` for each; `procmgr_image_sharing` phase: finds its children, and sends `MAKE_RESIDENT` and `MAKE_PRIVATE` for them; `procmgr_snapshot` phase: finds its child and sends `SNAPSHOT` for it, and for its badge once it has exited; `memmgr_swap` and `swapd` phases: send `SNAPSHOT` for the fixture child; svctest declares itself undebuggable at startup |
+| `caps[26]` | (`debug_authority`) | `crash_endpoint` phase; `logd_reserve` and `logd_restart` phases: find and attach to logd; `logd_flush` phase: finds, attaches to, stops, and starts the serial driver; `logd_sinks` phase: finds, attaches to, stops, and kills the sink drivers, and finds, attaches to, and stops the restarted framebuffer driver; `serial_transmit` phase: finds and attaches to the serial driver, and stops and starts its transmitter thread; drivers hwrng restart phase: kills the virtio-rng driver; `rtc_create_retry` phase: finds devmgr and the RTC driver, attaches to devmgr, stops and starts its main thread, and kills the RTC driver; `timed_rtc_restart` phase: finds and kills the RTC driver and timed; `logdisk` phase: finds and kills logdisk; `vfsd_driver_death` phase: finds and kills the `/data` fatfs driver, `RESTART_BURST` plus one times, the first time by pointing two of its threads at exit syscalls; `memmgr_swap` phase: finds the fixture child and attaches to it and to logd, reads their memory, and sends `MAKE_RESIDENT` for every process; `memmgr_node_reclaim` phase: sends `MAKE_RESIDENT` for every process; `memmgr_swap_client` phase: the same for its fixture child, and every other process's ranges; `memmgr_swap_raw` phase: the same, and `MAKE_RESIDENT` of one chunk of its fixture child, and `QUERY_RESIDENCY` of its main region, and for its badge once it has exited; `swapd` phase: the same, and attaches to, stops, and reads the stacks of swapd, devmgr, virtio-blk, and the IOMMU driver, and kills swapd; `devmgr_iommu_restart` phase: finds and kills the IOMMU driver; `svcmgr_stop_service` phase: `LIST_PROCESSES` for `stopsrc`'s job; `memmgr_memory_object_text` phase: finds its child and svctest itself, and sends `MAKE_PRIVATE` for each; `procmgr_image_sharing` phase: finds its children, and sends `MAKE_RESIDENT` and `MAKE_PRIVATE` for them; `procmgr_snapshot` phase: finds its child and sends `SNAPSHOT` for it, and for its badge once it has exited; `memmgr_swap` and `swapd` phases: send `SNAPSHOT` for the fixture child; `memmgr_numa_refill` phase: finds its fixture child and sends `QUERY_RESIDENCY` of its regions by node; svctest declares itself undebuggable at startup |
 | `caps[27]` | (`stop_authority`) | `svcmgr_stop_service` phase: svcmgr's `STOP_CANDIDATE`, `LIST_CANDIDATES` and `LIST_STOP_SOURCES`; `sessiond_operator` and `oom_policy` phases: `LIST_STOP_SOURCES` for sessiond's stop SEND; `oom_policy`, `logd_reserve` and `rtc_create_retry` phases, no-stop case: `LIST_CANDIDATES` and `STOP_CANDIDATE` of memhog |
 | `caps[28]` | (`pmu_authority`) | `pmu_authority` phase: checks the copy carries `Configure` alone, refuses an event set a reading cannot hold, and, pinned, counts a loop's instructions and core cycles through `bench::EventCounters` where the CPU has counters (riscv64 under QEMU), or requires the open refused `NotSupported` where it has none (x86-64 under QEMU) |
 
@@ -591,17 +596,18 @@ during the wait, and its line, written while no logd receives, is dropped, while
 `CRITICAL` can restart logd before the stop. So before the order check the phase fails naming the
 wait when the new instance holds svcmgr's
 `restart of logd waited <n> timed retries, first_failure=<failure>` line stamped after the kill: it
-reports the failure the line names, `out-of-memory` for procmgr's refusal for want of memory and
-`other` for any other, and, when no stop line follows that line, the stop as served during the wait
-or before logd's death reached svcmgr. The kill comes first in the window because logd's death
-reaches svcmgr only once crashd, which every svctest set but `crash-endpoint` stages, has reported
-the fault, and the restart has to come before oomd's stop, its grace after the level reads
-`CRITICAL`. Nothing orders the two: crashd's report is bounded at 2 s (`FAULT_BOUND`), oomd's test
-grace is 2 s, and a death that reaches svcmgr after the stop leaves the stop line to the faulted
-instance, whose history the next one does not hold. The phase then fails naming that order, since
-the new instance holds no stop line after the kill. crashd logs nothing after it declines logd's
-fault until procmgr has torn the old instance down, so a block it reports after logd's, that of the
-worker fault check 3 makes among them, reaches the new instance whole.
+reports the failure the line names, `out-of-memory` for procmgr's refusal for want of memory,
+`not-read` for a create whose binary was not read, and `other` for any other, and, when no stop
+line follows that line, the stop as served during the wait or before logd's death reached svcmgr.
+The kill comes first in the window because logd's death reaches svcmgr only once crashd, which every
+svctest set but `crash-endpoint` stages, has reported the fault, and the restart has to come before
+oomd's stop, its grace after the level reads `CRITICAL`. Nothing orders the two: crashd's report is
+bounded at 2 s (`FAULT_BOUND`), oomd's test grace is 2 s, and a death that reaches svcmgr after the
+stop leaves the stop line to the faulted instance, whose history the next one does not hold. The
+phase then fails naming that order, since the new instance holds no stop line after the kill. crashd
+logs nothing after it declines logd's fault until procmgr has torn the old instance down, so a block
+it reports after logd's, that of the worker fault check 3 makes among them, reaches the new instance
+whole.
 
 In the same window the `logd_reserve` phase makes three more checks (`critical_creates.rs`), the
 second and third skipped, each logging the skip line, when the staged set does not declare their
@@ -766,6 +772,7 @@ unmatched token falls through to the normal run.
 | `budget-child`              | `budget`       | `procmgr_memory_max` (4096-page max)        |
 | `node-handle-child`         | `node_handle`  | `memmgr_node_handles` (max set by handle)   |
 | `node-reclaim-child`        | `node_reclaim` | `memmgr_node_reclaim` (fills a region, parks) |
+| `numa-fixture`              | `numa_refill`  | `memmgr_numa_refill` (touches a region pinned to each node's CPU) |
 | `heap-commit-limited`       | `heap_commit`  | `memmgr_heap_commit` (4096-page max)        |
 | `heap-commit-hog`           | `heap_commit`  | `memmgr_heap_commit` (commits to the bound) |
 | `discard-hog`               | `discard`      | `memmgr_discard_range` (refault at the bound) |
@@ -877,7 +884,11 @@ phases that use the fixture, since no fixture serves the class again in that boo
 delivers it a block endpoint a thread of its own serves from a RAM FAT16 volume, and tears it down
 with `DESTROY_PROCESS`. Its first case checks from the block server's log of writes that a 4 KiB
 `FS_WRITE_MEMORY` over consecutive clusters is one `BLK_WRITE_REGION` of its sectors, and that
-a run write the server drops fails the write and leaves the run's cached sectors as they were. Its
+a run write the server drops fails the write and leaves the run's cached sectors as they were. A
+later case mounts a second driver on a volume the first one wrote and fails the read of a
+directory's sector: `NS_LOOKUP` and `NS_READDIR` must answer `IoError`, and `FS_REMOVE`, `FS_RENAME`
+and an `FS_CREATE` that opens an existing file `IO_ERROR`, never an absent name, the end of the
+listing, or a new entry. Its
 last cases end their driver themselves, each observed through an event queue bound to the driver's
 main thread: the block server revokes every capability derived from its endpoint, two more drivers,
 each on a volume of its own, take `FS_UNMOUNT`, and a fourth loses its service endpoint as vfsd ends

@@ -166,6 +166,7 @@ pub mod namespace;
 pub mod no_receiver;
 pub mod node_handle;
 pub mod node_reclaim;
+pub mod numa_refill;
 pub mod object_io;
 pub mod oom;
 pub mod pager;
@@ -322,6 +323,7 @@ fn ordered() -> Vec<Phase>
     out.extend_from_slice(logd_restart::phases());
     out.extend_from_slice(swap::phases());
     out.extend_from_slice(node_reclaim::phases());
+    out.extend_from_slice(numa_refill::phases());
     // After the swap phases have emptied memmgr's store and swapped total,
     // which its baseline needs.
     out.extend_from_slice(pager::concurrent_faults());

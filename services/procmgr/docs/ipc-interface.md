@@ -164,7 +164,7 @@ holds a handle to it.
 | 12 | `INSUFFICIENT_RIGHTS` | The module cap lacks the map right, or a rights derivation failed during segment load |
 | 14 | `ARGV_ENV_STILL_MAPPED` | A copy window of the argv and env would not unmap; the caller withholds its argv/env run (**argv and env** below) |
 | 18 | `SIGNATURE_REFUSED` | The object does not verify under the name, in a role of the creator's signature policy, for this architecture (§ Image Verification) |
-| 21 | `LIMIT` | The max of the child's budget node or of an ancestor refused a charge procmgr made on the child's account (`memmgr_errors::LIMIT`): a kernel-object slab, a page, the argv and env copy, the copy of the object or a shared attachment, against the node's `CREATE_MEMORY_MAX`, the node a `CREATE_CHARGE_NODE` handle names, or the creator's own node (**Memory max and reserve**, § Label 1); the child is not created and its pages are returned |
+| 21 | `LIMIT` | The max of the child's budget node or of an ancestor refused a charge procmgr made on the child's account (`memmgr_errors::LIMIT`): a kernel-object slab, a page, the argv and env copy, the copy of the object or a shared attachment, against the node's `CREATE_MEMORY_MAX`, the node a `CREATE_CHARGE_NODE` handle names, or the creator's own node (**Memory max and reserve**, § Label 1); or the child's node would go under a node already `memmgr_labels::MAX_NODE_DEPTH` deep (memmgr's `REGISTER_PROCESS` refused with `LIMIT`); the child is not created and its pages are returned |
 | 23 | `NOT_RESTORABLE` | With `CREATE_RESTORE`: the object carries no checkpoint mark, or is not a complete checkpoint of the verified body (**Restore** below) |
 
 **argv and env.** The label's bit 29 (`CREATE_ARGV_ENV`, in the window shared with
@@ -340,7 +340,11 @@ left, and the reply's data[0] carries the max the node took. Without the flag, o
 data[0] is `u64::MAX`. A max too small for the pages procmgr allocates on the child's account fails
 the create with `LIMIT` (21), as does a max of the node's ancestors (the creator's node, or the node
 a `CREATE_CHARGE_NODE` handle names), so a creator tells its own bound from the system's shortage,
-which replies `OUT_OF_MEMORY`. Once the child runs, a grant past
+which replies `OUT_OF_MEMORY`. The child's node goes under that node, so a budget chain, and with it
+a chain of creators, is at most `memmgr_labels::MAX_NODE_DEPTH` (256) nodes deep: a create whose
+node would go under a node that deep fails with `LIMIT` too
+([services/memmgr/docs/memory-pool.md](../../memmgr/docs/memory-pool.md#distribution-policy)
+§ Distribution policy). Once the child runs, a grant past
 the max fails with `memmgr_errors::LIMIT`, and a demand fault past it is declined with code 10,
 which the kernel forwards to the faulting thread's exception handler
 ([services/memmgr/docs/ipc-interface.md](../../memmgr/docs/ipc-interface.md)
@@ -1831,6 +1835,7 @@ child's `QUIESCE`.
 | `data[0]` | The target's process badge |
 | `data[1]` | The first address of the range, page-aligned |
 | `data[2]` | The range's length in bytes, a nonzero multiple of the page size |
+| `data[3]` | Optional: a NUMA node `n` as `n + 1`, whose resident pages the reply's `data[10]` counts; 0 or absent for none. procmgr passes it on unchanged |
 | caps | none; procmgr deletes any cap the message carried |
 
 A debugger or a test that must know where a process's pages are asks here how a range of them lies
@@ -1846,15 +1851,17 @@ which of its pages went cold, which it withheld from every debugger.
 
 Replies `SUCCESS` with memmgr's reply words unchanged: `data[0]` the address memmgr stopped at, the
 range's end when the whole range is counted, else the address the caller asks again from, with the
-rest of the range; and `data[1]` to `data[9]` the pages from the range's start to there in each
-state, as memmgr's § Label 39 lists them (`memmgr_labels::RESIDENCY_*`). Each request's part is
-counted at one instant; a range counted over several requests is not counted at one instant.
-Refusals, in order: `UNAUTHORIZED` without the authority; `INVALID_BADGE` when no live process
-carries the badge; `NOT_ATTACHABLE` for a process that declared itself undebuggable; then memmgr's:
-`INVALID_ARGUMENT` for an address or a length off a page, a zero length, or a range past the address
-space; and `OUT_OF_MEMORY` when the call to memmgr failed. svctest's `memmgr_swap_raw` phase counts
-the pages of its fixture's main region on disk this way, and checks the refusals without the
-authority and for an exited process.
+rest of the range; `data[1]` to `data[9]` the pages from the range's start to there in each state,
+as memmgr's § Label 39 lists them (`memmgr_labels::RESIDENCY_*`); and `data[10]` the resident ones
+on the node `data[3]` names. The node word reads no more than the rest: the same debug authority,
+and the frames of the target's own resident pages. Each request's part is counted at one instant; a
+range counted over several requests is not counted at one instant. Refusals, in order:
+`UNAUTHORIZED` without the authority; `INVALID_BADGE` when no live process carries the badge;
+`NOT_ATTACHABLE` for a process that declared itself undebuggable; then memmgr's: `INVALID_ARGUMENT`
+for an address or a length off a page, a zero length, a range past the address space, or a node at
+or past the kernel's node count; and `OUT_OF_MEMORY` when the call to memmgr failed. svctest's
+`memmgr_swap_raw` phase counts the pages of its fixture's main region on disk this way, and checks
+the refusals without the authority and for an exited process.
 
 ### Snapshot object layout
 
@@ -2005,3 +2012,4 @@ beside its pages and regions
 [Restart Protocol](../../svcmgr/docs/restart-protocol.md),
 [`.svc` Service Definitions](../../svcmgr/docs/service-definitions.md),
 [Synthetic Root and Namespace Composition](../../vfsd/docs/namespace-composition.md)
+

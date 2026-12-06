@@ -182,6 +182,10 @@ pub enum CreateFailure
 {
     /// procmgr replied `OUT_OF_MEMORY`.
     OutOfMemory,
+    /// The binary was not read: the walk to it answered an I/O error, which
+    /// vfsd's bound on a call that falls through to the root filesystem
+    /// answers too, or procmgr replied `IO_ERROR` (`crate::launch_retry`).
+    NotRead,
     /// Any other failure: a walk, a badge mint, a transport error, another
     /// procmgr refusal, a short reply, a step after the create.
     Other,
@@ -196,6 +200,7 @@ impl CreateFailure
         match self
         {
             Self::OutOfMemory => "out-of-memory",
+            Self::NotRead => "not-read",
             Self::Other => "other",
         }
     }
@@ -204,7 +209,7 @@ impl CreateFailure
     /// space, a line's end or the text's end follows it.
     fn read(text: &[u8]) -> Option<Self>
     {
-        [Self::OutOfMemory, Self::Other]
+        [Self::OutOfMemory, Self::NotRead, Self::Other]
             .into_iter()
             .find(|failure| {
                 text.strip_prefix(failure.word().as_bytes())

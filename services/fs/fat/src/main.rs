@@ -103,8 +103,8 @@ use bpb::{FatState, MAX_SECTOR_SIZE};
 use cache::PageCache;
 use dir::{
     DeviceSlotState, DirEntryLocation, NewEntryKind, RemovedEntry, directory_is_empty,
-    find_in_directory_with_location, free_entry_data, insert_entry, remove_entry,
-    update_entry_metadata, write_dot_entries,
+    find_in_directory, free_entry_data, insert_entry, remove_entry, update_entry_metadata,
+    write_dot_entries,
 };
 use eviction::EvictionState;
 use fat::{chain_next, next_cluster, read_file_data};
@@ -2013,8 +2013,10 @@ fn fat_error_to_wire(err: FatError) -> u64
     {
         // I/O and corrupt are both surfaced as IO_ERROR — clients
         // don't distinguish, and "corrupt" without recovery state is
-        // an I/O-level failure from their point of view.
-        FatError::Io | FatError::Corrupt => ipc::fs_errors::IO_ERROR,
+        // an I/O-level failure from their point of view. The fs protocol
+        // answers the driver's own heap exhaustion IO_ERROR too:
+        // OUT_OF_MEMORY is memmgr's refusal of a session's page.
+        FatError::Io | FatError::Corrupt | FatError::NoMemory => ipc::fs_errors::IO_ERROR,
         // A FAT file cannot grow past u32::MAX bytes: no space for it.
         FatError::NoSpace | FatError::FileTooLarge => ipc::fs_errors::NO_SPACE,
         FatError::Exists => ipc::fs_errors::EXISTS,
@@ -2198,8 +2200,9 @@ fn resolve_dir_cluster(node_id: NodeId, state: &FatState, nodes: &NodeTable) -> 
 /// bytes, the largest size a FAT directory entry records, checked before
 /// any cluster is allocated; [`FatError::Corrupt`] when the file's first
 /// cluster or a chain link lies outside the data region; otherwise the
-/// errors of [`allocate_cluster`] and [`FatError::Io`] for a failed FAT or
-/// data sector read or write.
+/// errors of [`allocate_cluster`], [`FatError::Io`] for a failed FAT or
+/// data sector read or write, and [`FatError::NoMemory`] when the heap
+/// cannot hold the write's run buffer.
 fn write_file_bytes(
     start_cluster: u32,
     file_size: u32,
@@ -2259,7 +2262,7 @@ fn write_file_bytes(
     // nested helpers.
     let mut run = Vec::new();
     run.try_reserve_exact(PAGE_BYTES)
-        .map_err(|_| FatError::Io)?;
+        .map_err(|_| FatError::NoMemory)?;
     run.resize(PAGE_BYTES, 0);
     let geometry = fat_parse::file_write::Geometry {
         sectors_per_cluster: state.sectors_per_cluster,
@@ -3148,7 +3151,8 @@ fn prepare_create_open<'a>(
 /// `PERMISSION_DENIED` when those rights lack `LOOKUP`, without which no
 /// request resolves a name in the directory). Otherwise the node is a new
 /// entry, written by [`make_entry`]. The error is the `fs_errors` code to
-/// answer.
+/// answer: a directory that could not be read answers its read's error
+/// rather than falling into a create.
 fn file_to_open(
     open_existing: Option<NamespaceRights>,
     parent_cluster: u32,
@@ -3158,10 +3162,15 @@ fn file_to_open(
     ipc_buf: *mut u64,
 ) -> Result<backend::FatNode, u64>
 {
-    let found = open_existing.and_then(|rights| {
-        find_in_directory_with_location(parent_cluster, name, state, cache, ipc_buf)
-            .map(|found| (rights, found))
-    });
+    // A directory that could not be read is an error, never "absent": a
+    // create past an entry that could not be read would make a duplicate.
+    let found = match open_existing
+    {
+        Some(rights) => find_in_directory(parent_cluster, name, state, cache, ipc_buf)
+            .map_err(fat_error_to_wire)?
+            .map(|found| (rights, found)),
+        None => None,
+    };
     match found
     {
         Some((rights, _)) if !rights.contains(namespace_protocol::rights::LOOKUP) =>
@@ -3232,13 +3241,21 @@ fn handle_remove_node_cap(
         return;
     };
 
-    let Some((entry, removed_loc)) =
-        dir::find_in_directory_with_location(parent_cluster, name, state, cache, ipc_buf)
-    else
-    {
-        reply_err_now(ipc::fs_errors::NOT_FOUND, reply, service, ipc_buf);
-        return;
-    };
+    let (entry, removed_loc) =
+        match dir::find_in_directory(parent_cluster, name, state, cache, ipc_buf)
+        {
+            Ok(Some(found)) => found,
+            Ok(None) =>
+            {
+                reply_err_now(ipc::fs_errors::NOT_FOUND, reply, service, ipc_buf);
+                return;
+            }
+            Err(e) =>
+            {
+                reply_err_now(fat_error_to_wire(e), reply, service, ipc_buf);
+                return;
+            }
+        };
     let is_dir = entry.attr & 0x10 != 0;
     if is_dir
     {
@@ -3404,13 +3421,21 @@ fn handle_rename_node_cap(
         return;
     }
 
-    let Some((entry, src_loc)) =
-        dir::find_in_directory_with_location(parent_cluster, src_name, state, cache, ipc_buf)
-    else
-    {
-        reply_err_now(ipc::fs_errors::NOT_FOUND, reply, service, ipc_buf);
-        return;
-    };
+    let (entry, src_loc) =
+        match dir::find_in_directory(parent_cluster, src_name, state, cache, ipc_buf)
+        {
+            Ok(Some(found)) => found,
+            Ok(None) =>
+            {
+                reply_err_now(ipc::fs_errors::NOT_FOUND, reply, service, ipc_buf);
+                return;
+            }
+            Err(e) =>
+            {
+                reply_err_now(fat_error_to_wire(e), reply, service, ipc_buf);
+                return;
+            }
+        };
 
     let kind = if entry.attr & 0x10 != 0
     {

@@ -87,9 +87,10 @@ faultstorm` takes: 402631 / 650010, about 25164 / 40626 a fault with the bytes t
 processes' pipes that start and end the window. `path=grant` adds the grant's capability
 operations, 27921 / 50912. memmgr sends each reply with its next receive and reads each request in
 place into one buffer
-([memory-pool.md](../../../services/memmgr/docs/memory-pool.md) § Receive loop). memmgr selects
-the run by one descent of its free pool's size tree, at most `2 * log2(P + 1)` deep for P free
-runs ([memory-pool.md](../../../services/memmgr/docs/memory-pool.md) § Free-Pool Data
+([memory-pool.md](../../../services/memmgr/docs/memory-pool.md) § Receive loop). On these rows'
+machine of one NUMA node memmgr selects the run by one descent of its free pool's size tree, at
+most `2 * log2(P + 1)` deep for P free runs
+([memory-pool.md](../../../services/memmgr/docs/memory-pool.md) § Free-Pool Data
 Structure), so these rows follow the depth of that tree, not how many free runs share a size.
 
 ### Shared-Memory Ring

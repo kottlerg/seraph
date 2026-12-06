@@ -1070,11 +1070,16 @@ pub const COMPLETION_CHECK: Duration = Duration::from_secs(1);
 /// that bounds no capacity.
 pub const RELAY_GRACE_MS: u64 = 50;
 
-/// A request still in flight this long is logged while it lasts, once, so a
-/// boot log names a stalled request before a client's bound of more than this
-/// time on a call waiting on it ends that call, as vfsd's 10 s bound on a call
-/// that falls through to the root filesystem (`FALLTHROUGH_TIMEOUT_MS`,
-/// `services/vfsd/src/main.rs`) does.
+/// A request still in flight this long after its submission is logged while
+/// it lasts, once, at the first check at or past this time, so at most one
+/// [`COMPLETION_CHECK`] later. A boot log so names a stalled request before a
+/// client's bound ends a call waiting on it when more than this time and one
+/// check is left of that bound at the request's submission. A client's bound
+/// starts at its call, before the submission, and earlier block calls of the
+/// same call spend part of it: vfsd's 10 s bound on a call that falls through
+/// to the root filesystem (`FALLTHROUGH_TIMEOUT_MS`,
+/// `services/vfsd/src/main.rs`) leaves four seconds for them, the usual case
+/// and not a guarantee.
 ///
 /// Equal to vfsd's `FS_UNMOUNT_TIMEOUT_MS` (5 s), the tightest bound a client
 /// puts on a call that waits on a filesystem driver and so on this driver.

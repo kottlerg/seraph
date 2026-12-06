@@ -1391,7 +1391,8 @@ fn handle_make_private(
 
 /// Handle `QUERY_RESIDENCY` — have memmgr count the pages of the range
 /// `data[1]`, `data[2]` (an address and a length) of the process `data[0]`
-/// names by residency state (`services/procmgr/docs/ipc-interface.md`
+/// names by residency state, and the resident ones on the NUMA node `data[3]`
+/// names (`services/procmgr/docs/ipc-interface.md`
 /// § Label 36: `QUERY_RESIDENCY`). A process that declared itself
 /// undebuggable is refused `NOT_ATTACHABLE`: the count reads its layout and
 /// which of its pages went cold, which it withheld from every debugger. The
@@ -1423,10 +1424,14 @@ fn handle_query_residency(
             procmgr_errors::NOT_ATTACHABLE,
             [0; memmgr_labels::RESIDENCY_WORDS],
         ),
-        Some((badge, false)) =>
-        {
-            process::query_residency(memmgr_ep, badge, req.word(1), req.word(2), ipc_buf)
-        }
+        Some((badge, false)) => process::query_residency(
+            memmgr_ep,
+            badge,
+            req.word(1),
+            req.word(2),
+            req.word(3),
+            ipc_buf,
+        ),
         None => (
             procmgr_errors::INVALID_BADGE,
             [0; memmgr_labels::RESIDENCY_WORDS],

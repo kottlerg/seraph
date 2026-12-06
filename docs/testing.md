@@ -1828,7 +1828,7 @@ registry runs it on (its `md-test-cells` rule).
 | one-cpu | Release host runs | x86_64, riscv64; debug | svctest staged as the canonical svctest cell stages it, with the test devices, then usertest staged as Gating stages it, each at 1 CPU (`--cpus 1`) | none | a wait of a thread at an RT level that ends only while another CPU runs the threads below its level (One-CPU cell below) |
 | 4kn | Local and release host runs | x86_64, riscv64; debug | svctest from a 4Kn disk (`mkdisk --block-size 4096`) | none | 4096-byte logical blocks (Disk variations below) |
 | second-disk | Local and release host runs | x86_64, riscv64; debug | svctest with `/data` and swap on a second disk (`mkdisk --split-data`, `--second-disk`) | none | the data and swap partitions on their own disk, named by the storage statement |
-| shared-line | Local and release host runs | x86_64, riscv64; debug | as second-disk, both disks on one `INTx` line (`--second-disk-shared-line`), requiring virtio-blk's first wired delivery; on riscv64 a second boot at two NUMA nodes (`--cpus 4 --numa-nodes 2 --mem 1024`) | none | two virtio-blk devices served on one interrupt line, and its delivery; on riscv64 a wired line of an APLIC domain past the first (Disk variations below) |
+| shared-line | Local and release host runs | x86_64, riscv64; debug | as second-disk, both disks on one `INTx` line (`--second-disk-shared-line`), requiring virtio-blk's first wired delivery; on riscv64 a second boot at two NUMA nodes (`--cpus 4 --numa-nodes 2 --mem 1024`) | none | two virtio-blk devices served on one interrupt line, and its delivery; on riscv64 a wired line of an APLIC domain past the first, and svctest's `memmgr_numa_refill` phase (Disk variations below) |
 | oversize-block | Local and release host runs | x86_64, riscv64; debug | svctest with a second disk at 8192-byte blocks (`--second-disk-block-size 8192`) | none | the refusal of a disk above virtio-blk's largest block size |
 | no-iommu | Local and release host runs | x86_64, riscv64; debug | svctest with the IOMMU detached (`--iommu absent`) | none | devmgr's unconfined path (Release host runs below) |
 | framebuffer | Local and release host runs | x86_64, riscv64; debug | svctest with QEMU std VGA and no window (`--display framebuffer`) | none | the framebuffer driver in the debug profile (Framebuffer cell below) |
@@ -2452,7 +2452,12 @@ follow; a change to these boots' times re-derives it. The boots make the four st
 surfaces above): in the commands below, 4kn is the first `run --runs` boot, second-disk the second,
 shared-line the third (and on riscv64 the fourth), and oversize-block the last, each after the
 `mkdisk` before it; a PR that owes some of the cells runs those boots, and the release host runs run
-every boot of the list.
+every boot of the list. The riscv64 two-node boot also carries svctest's `memmgr_numa_refill`
+phase, which skips on one node and requires most of a demand region faulted on each node's CPU to
+be backed from that node, by memmgr's node-local chunk-cache refill
+([memory-pool.md](../services/memmgr/docs/memory-pool.md#per-cpu-caches) § Per-CPU caches), so
+that phase is gated by the release host runs and by the PRs that owe the shared-line cell, not by
+every PR that changes memmgr.
 
 ```sh
 # Disk variations, per architecture (clean between architectures):
@@ -2466,10 +2471,12 @@ cargo xtask run --arch <arch> --runs 1 --timeout 900 \
 cargo xtask run --arch <arch> --runs 1 --timeout 900 \
     --second-disk disk-data.img --second-disk-shared-line --test-devices \
     --require '\[virtio-blk\] interrupt: first delivery on the wired line'
-# riscv64 only: the shared-line boot at two NUMA nodes
+# riscv64 only: the shared-line boot at two NUMA nodes, which also runs svctest's
+# memmgr_numa_refill phase
 cargo xtask run --arch riscv64 --runs 1 --timeout 900 --cpus 4 --numa-nodes 2 --mem 1024 \
     --second-disk disk-data.img --second-disk-shared-line --test-devices \
-    --require '\[virtio-blk\] interrupt: first delivery on the wired line'
+    --require '\[virtio-blk\] interrupt: first delivery on the wired line' \
+    --require '\[svctest\] numa refill nodes=2 local'
 cargo xtask mkdisk --arch <arch> --repack-only
 cp disk.img target/xtask/second-disk.img
 cargo xtask run --arch <arch> --runs 1 --timeout 900 \

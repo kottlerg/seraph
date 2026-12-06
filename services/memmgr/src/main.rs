@@ -23,10 +23,10 @@ use free_pool::{
     ArenaLayout, Attachment, CHUNK_BYTES, CacheFill, ChargeError, ChunkState, Commit, CommitNeed,
     DEMAND_CHUNK_PAGES, DeferredRun, DemandRegion, Evict, Fit, FrameDesc, FreeRun, GRANT_RUN_SLOTS,
     Grant, HANDLE_SLOTS, Ledger, MAX_GRANT_RUNS, NO_MAX, NO_REGION_ID, NODE_NULL, Node, NodeError,
-    NodeHandle, NodeIdx, NodeSpec, PRESSURE_SLICE, PROCESS_SLOTS, PT_DONATION_PAGES, PressureBits,
-    PressureLevel, PressureState, RecheckBudget, RegionError, ResidentPath, ResizeError,
-    SLOT_CACHE_MARK, SLOT_CACHE_SLOTS, SUB_NODE_SLOTS, SealError, SelectError, Share, SlotCache,
-    SlotStore, Teardown, TeardownBudget, WordStore, ZERO_FRAME_SPAN, arena::Slot,
+    NodeHandle, NodeIdx, NodeOrder, NodeSpec, PRESSURE_SLICE, PROCESS_SLOTS, PT_DONATION_PAGES,
+    PressureBits, PressureLevel, PressureState, RecheckBudget, RegionError, ResidentPath,
+    ResizeError, SLOT_CACHE_MARK, SLOT_CACHE_SLOTS, SUB_NODE_SLOTS, SealError, SelectError, Share,
+    SlotCache, SlotStore, Teardown, TeardownBudget, WordStore, ZERO_FRAME_SPAN, arena::Slot,
     chunk::table_height, chunk_count, chunk_for, commit::grow_need, commit::regrow_need,
     fault_window, leaf_windows, pending_from, region_grants, region_slots, reserve_pages,
 };
@@ -834,9 +834,58 @@ fn ledger_init(self_aspace_cap: u64)
         merge,
     );
     l.arena.set_reserve(ARENA_RETURN_RESERVE);
+    // On a machine of more than one NUMA node each run that joins the pool is
+    // filed under its node, read once from the kernel; on one, no run's node
+    // is read (services/memmgr/docs/memory-pool.md § Free-Pool Data
+    // Structure).
+    let nodes = syscall::node_count().unwrap_or(1).max(1);
+    NODES.store(nodes, Ordering::Relaxed);
+    if nodes > 1
+    {
+        l.pool.place_by(node_of);
+    }
 }
 
+/// The NUMA nodes the kernel reports (`SystemInfoType::NodeCount`), at least
+/// 1: read once by [`ledger_init`], before the first request.
+static NODES: AtomicU64 = AtomicU64::new(1);
+
 // ── Pool primitives ──────────────────────────────────────────────────────────
+
+/// The node class of the run of Memory cap `cap` (`free_pool::node_class`):
+/// the node the kernel places its region on (`CAP_INFO_MEMORY_NODE`), or the
+/// none class for a region no one node holds or a cap the kernel refuses to
+/// read.
+fn node_of(cap: u64) -> u16
+{
+    free_pool::node_class(
+        syscall::cap_info(cap, syscall_abi::CAP_INFO_MEMORY_NODE)
+            .unwrap_or(syscall_abi::MEMORY_NODE_NONE),
+    )
+}
+
+/// The order in which the receive thread of CPU `cpu` takes the nodes' free
+/// runs for its cache (`free_pool::NodeOrder`): its CPU's node, then the
+/// others by their distance from it. Read from the kernel once, when the
+/// thread starts to serve; on a machine of one node, or a kernel that answers
+/// no topology, node 0 alone.
+fn node_order(cpu: u64) -> NodeOrder
+{
+    let count = syscall::node_count().unwrap_or(1);
+    if count <= 1
+    {
+        return NodeOrder::ONE_NODE;
+    }
+    let home = syscall::cpu_node(cpu).unwrap_or(0);
+    NodeOrder::by_distance(
+        u32::try_from(home).unwrap_or(u32::MAX),
+        u32::try_from(count).unwrap_or(u32::MAX),
+        |from, to| {
+            syscall::node_distance(u64::from(from), u64::from(to))
+                .map_or(u32::MAX, |d| u32::try_from(d).unwrap_or(u32::MAX))
+        },
+    )
+}
 
 /// The kernel's `memory_split` as the pool's injected split.
 fn split(cap: u64, offset: u64) -> Option<u64>
@@ -3535,11 +3584,16 @@ fn handle_mark_no_lend(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer,
 /// changes state, no age is touched and no charge moves. procmgr alone sends
 /// it, for a holder of its debug authority. Words are `[badge, va, len]`, the
 /// process named by its memmgr badge, `va` and `len` page-aligned and `len`
-/// nonzero. The walk visits at most [`free_pool::RESIDENCY_VISITS`] regions
-/// and chunks with an entry; the reply's word 0 is where it stopped, the
+/// nonzero, and an optional fourth word naming a NUMA node `n` as `n + 1`, or
+/// none as 0. The walk visits at most [`free_pool::RESIDENCY_VISITS`] regions
+/// and chunks with an entry, and for a node reads the node of at most
+/// [`free_pool::RESIDENCY_NODE_READS`] resident frames from the kernel, on a
+/// machine of one node too, where a frame outside every range the firmware
+/// gives a node is on none; the reply's word 0 is where it stopped, the
 /// range's end when it is all done, from which the sender asks again, and its
-/// later words the pages from `va` to there in each state
-/// (`services/memmgr/docs/ipc-interface.md` § Label 39: `QUERY_RESIDENCY`).
+/// later words the pages from `va` to there in each state and, for a node,
+/// the resident ones on it (`services/memmgr/docs/ipc-interface.md` § Label
+/// 39: `QUERY_RESIDENCY`).
 fn handle_query_residency(l: &MemLedger, req: &IpcMessage, answer: &mut Answer, procmgr_badge: u64)
 {
     if req.badge != procmgr_badge
@@ -3547,15 +3601,29 @@ fn handle_query_residency(l: &MemLedger, req: &IpcMessage, answer: &mut Answer, 
         answer.set_status(memmgr_errors::UNAUTHORIZED);
         return;
     }
-    let (va, len) = (req.word(1), req.word(2));
+    let (va, len, node) = (req.word(1), req.word(2), req.word(3));
+    let nodes = NODES.load(Ordering::Relaxed);
     let aligned = va.is_multiple_of(PAGE_SIZE) && len.is_multiple_of(PAGE_SIZE) && len != 0;
-    let (Some(rec), Some(end), true) = (l.find(req.word(0)), va.checked_add(len), aligned)
+    let (Some(rec), Some(end), true) = (
+        l.find(req.word(0)),
+        va.checked_add(len),
+        aligned && node <= nodes,
+    )
     else
     {
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
         return;
     };
-    let (count, stop) = l.residency(rec, va, end);
+    let (count, stop) = match node.checked_sub(1)
+    {
+        None => l.residency(rec, va, end, None),
+        Some(node) =>
+        {
+            let mut on_node =
+                |cap: u64| syscall::cap_info(cap, syscall_abi::CAP_INFO_MEMORY_NODE) == Ok(node);
+            l.residency(rec, va, end, Some(&mut on_node))
+        }
+    };
     let reply = IpcMessage::builder(memmgr_errors::SUCCESS)
         .word(memmgr_labels::RESIDENCY_STOP, stop)
         .word(memmgr_labels::RESIDENCY_RESIDENT, count.resident)
@@ -3567,6 +3635,7 @@ fn handle_query_residency(l: &MemLedger, req: &IpcMessage, answer: &mut Answer, 
         .word(memmgr_labels::RESIDENCY_LOST, count.lost)
         .word(memmgr_labels::RESIDENCY_UNBACKED, count.unbacked)
         .word(memmgr_labels::RESIDENCY_UNREGISTERED, count.unregistered)
+        .word(memmgr_labels::RESIDENCY_ON_NODE, count.on_node)
         .build();
     answer.set(reply);
 }
@@ -7185,6 +7254,9 @@ struct Answer
     /// This thread's cache of free demand-chunk runs (`free_pool::FreePool`),
     /// [`NODE_NULL`] while it has none.
     cache: NodeIdx,
+    /// The order of the nodes from which this thread's cache is refilled, its
+    /// CPU's first ([`node_order`]).
+    order: NodeOrder,
     /// This thread's cache of free arena slots, from which its demand faults
     /// record their runs first ([`refill_slots`]).
     slots: SlotCache,
@@ -7224,6 +7296,7 @@ impl Answer
             ipc_buf,
             space,
             cache: NODE_NULL,
+            order: NodeOrder::ONE_NODE,
             slots: SlotCache::EMPTY,
             found: None,
             runs: WindowRuns::EMPTY,
@@ -7994,7 +8067,7 @@ fn main(startup: &StartupInfo, sched_control: u64) -> !
     // runs before. A refused limit leaves the thread serving without one,
     // which only an invalid cap of memmgr's own makes.
     let _ = set_run_limit(startup.self_thread, sched_control);
-    serve(evict::RECLAIM_WAIT_MS, reader_slot(0), ipc_buf, space, boot)
+    serve(evict::RECLAIM_WAIT_MS, 0, ipc_buf, space, boot)
 }
 
 /// The bootstrap init handed memmgr, which every receive thread reads: set by
@@ -8224,9 +8297,9 @@ fn refill_cache(held: &mut Held, answer: &mut Answer, fill: CacheFill)
     }
     let l: &mut MemLedger = held;
     let room = l.normal_room(pool_total_pages());
-    let Some(refill) = l
-        .pool
-        .begin_refill(&mut l.arena, cache, bound, fill, room, split)
+    let Some(refill) =
+        l.pool
+            .begin_refill(&mut l.arena, cache, bound, fill, room, &answer.order, split)
     else
     {
         return;
@@ -8315,16 +8388,17 @@ extern "C" fn receive_entry(ipc_page: u64) -> !
     // it started the thread (`map_chunk_space`); only this thread reaches
     // either.
     let space = unsafe { ChunkSpace::new(chunk_buf as *mut ChunkBuf, chunk_space::window_va(cpu)) };
-    serve(0, reader_slot(cpu), ipc_page as *mut u64, space, boot)
+    serve(0, cpu, ipc_page as *mut u64, space, boot)
 }
 
-/// A receive thread's loop (services/memmgr/docs/memory-pool.md
-/// § Receive loop): a turn runs from one receive's return to the next
+/// The receive loop of CPU `cpu`'s thread (services/memmgr/docs/memory-pool.md
+/// § Receive loop), whose cache refills from its CPU's node first
+/// ([`node_order`]): a turn runs from one receive's return to the next
 /// receive, its request's handling, if any, under its stripe and G, then the
 /// tail under G, whose steps each send the reply first, alone, when they have
 /// work to do; a reply still set rides the next receive. A demand fault is
-/// served with G held shared first ([`shared_fault`]), marking reader slot
-/// `slot`; when that serves it and its tail has no work to do, the turn
+/// served with G held shared first ([`shared_fault`]), marking the CPU's
+/// reader slot ([`reader_slot`]); when that serves it and its tail has no work to do, the turn
 /// takes no exclusive hold. The first turn has no receive before it. While
 /// eviction runs, a receive waits `reclaim_wait_ms` milliseconds at most, so
 /// completions drain and the clock runs with no message arriving: the main
@@ -8335,7 +8409,7 @@ extern "C" fn receive_entry(ipc_page: u64) -> !
 /// and the pass go on with no message arriving.
 fn serve(
     reclaim_wait_ms: u64,
-    slot: usize,
+    cpu: u64,
     ipc_buf: *mut u64,
     space: ChunkSpace,
     boot: &'static InitBootstrap,
@@ -8349,6 +8423,8 @@ fn serve(
     // answer stays on this thread, the only one that sends through it.
     let mut answer = unsafe { Answer::new(boot.service_ep, ipc_buf, space) };
     answer.cache = add_cache();
+    answer.order = node_order(cpu);
+    let slot = reader_slot(cpu);
     // The request buffer every receive reads into, valid while `has_req`.
     let mut req = IpcMessage::new(0);
     let mut has_req = false;

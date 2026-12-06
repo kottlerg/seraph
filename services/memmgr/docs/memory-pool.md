@@ -80,46 +80,73 @@ Each free run (a Memory cap, its page count, and its physical base) is a node
 in the metadata arena (below), in two AA trees (balanced binary search trees)
 at once, both threaded through the runs' own nodes. One is the address tree,
 ordered by physical base: the left child in the run's node, the right child in
-its slot's link. The other is the size tree, ordered by page count and then by
-slot: both children in the run's node, in the two words the address tree
-leaves. Each node's level in each tree takes six bits of the page-count word,
-above a page count below 2^52: a node of level L roots at least 2^L - 1 nodes,
-and the arena holds fewer than 2^58 slots, so no level passes 58. Each tree is
-at most 2 log2(P + 1) deep for P pooled runs, so one descent of the address
-tree finds a run's physical neighbours (see [Coalescing](#coalescing)), and one
-descent of the size tree finds a run by its size, however many runs share a
-size. The run count is therefore bounded by RAM, not by a constant: no run is
-turned away for want of a slot, short of the arena being unable to grow with
-its reserve spent. The pool keeps running totals of its free pages and runs;
-its free pages count the runs the receive threads' caches hold, which are in
-neither tree ([Per-CPU caches](#per-cpu-caches)). Selection descends the size
-tree, never walks the pool:
+its slot's link. The other is its node class's size tree (below), ordered by
+page count, then by slot: both children in the run's node, in the two words the
+address tree leaves. Each node's level in each tree takes six bits of the
+page-count word, above a page count below 2^52: a node of level L roots at least
+2^L - 1 nodes, and the arena holds fewer than 2^58 slots, so no level passes 58.
+Each tree is at most 2 log2(P + 1) deep for P pooled runs, so one descent of the
+address tree finds a run's physical neighbours (see [Coalescing](#coalescing)),
+and one descent of a size tree finds a run of its class by its size, however
+many runs share a size. The run count is therefore bounded by RAM, not by a
+constant: no run is turned away for want of a slot, short of the arena being
+unable to grow with its reserve spent. The pool keeps running totals of its free
+pages and runs; its free pages count the runs the receive threads' caches hold,
+which are in no tree ([Per-CPU caches](#per-cpu-caches)).
+
+**Node classes.** Every pooled run has a node class, kept in the low bits of its
+physical base, which a page-aligned base leaves free: the NUMA node the kernel
+places its region on (`CAP_INFO_MEMORY_NODE`,
+[core/kernel/docs/syscalls.md](../../../core/kernel/docs/syscalls.md)), or the
+none class, after every node's, for a region no one node holds (one across a
+node boundary, or outside every range the firmware gives a node) or a node at
+or past `free_pool::MAX_NODES` (256). On a machine of more than one node
+memmgr reads a run's node once, with one `cap_info` call, as the run joins the
+pool; a split's remainder and a merged run keep their node's class, since they
+hold the memory of the run they came from, so a piece of a none-class run
+stays in that class until it is taken and returned. On a machine of one node
+memmgr reads no node and every run is of class 0, so class 0's size tree is
+the one size tree, as on a machine without classes. Each class has a size tree
+of its own, so one descent finds a class's best fit or its largest run, the
+search a refill makes ([Per-CPU caches](#per-cpu-caches)); the address tree
+holds every class's runs, and a run merges only with a neighbour of its own
+class ([Coalescing](#coalescing)). The pool holds a size-tree root for each
+value of the class bits, 512 of 8 B (4 KiB), so a run's class indexes the roots
+with no bounds check; the roots past the none class's stay empty.
+
+Selection descends the size trees, never walks the pool, and takes no account of
+nodes: it finds the run one size tree of every run, ordered by page count alone,
+would give, with one descent of class 0's tree on a machine of one node, and on
+a machine of more one descent of each node class's tree up to the highest node
+class filed and of the none class's, at most `MAX_NODES` and one:
 
 - **Best fit.** A run covering at least `N` pages serves a
   `REQUIRE_CONTIGUOUS` request and the single-run case of best-effort
   allocation: the smallest run of at least `N` pages, the one in the lowest
-  slot among runs of that size, found by one descent of the size tree. A run
+  slot among runs of that size, the best of each class's best fit. A run
   of exactly `N` pages leaves whole before any larger run is split, so a
   request takes the fewest pages past `N` the pool can give, and a request a
   run covers never fails.
 - **Largest run.** Best-effort allocation falls back to repeatedly taking the
   largest run when no single run is large enough, and a demand fault to
-  taking it once, whole (see [Demand faults](#demand-faults)): the size tree's
-  last node, one descent down its right links.
+  taking it once, whole (see [Demand faults](#demand-faults)): the largest of
+  the last nodes of the classes' size trees, class 0's on a machine of one
+  node.
 
-Taking a whole run frees its node, removed from each tree in one descent;
-splitting one keeps the node for the remainder, whose place in the address tree
-does not change (free runs are disjoint, so its base moves only within its gap)
-and whose place in the size tree does not change either while the run below it
-there is still smaller, which one more descent reads; a remainder smaller than
-that run is taken out of the size tree and linked again. Returning a run
-descends the address tree once to its physical neighbours and merges it with
-each adjacent one the kernel accepts ([Coalescing](#coalescing)); a run that
-merges with neither is linked into the address tree as a leaf, the descent's
-path rebalanced, and linked into the size tree the same way; a run that merges
-keeps its place in the size tree while the run above it there is still larger,
-as a split's remainder keeps it while the run below it is still smaller. A
-descent keeps its path in a stack array of `PATH_MAX` (128) nodes, more than the
+Taking a whole run frees its node, removed from the address tree and its
+class's size tree in one descent each; splitting one keeps the node for the
+remainder, whose place in the address tree does not change (free runs are
+disjoint, so its base moves only within its gap) and whose place in its size
+tree does not change either while the run below it there is still smaller,
+which one more descent reads; a remainder smaller than that run is taken out of
+its size tree and linked again. Returning a run descends the address tree once
+to its physical neighbours and merges it with each adjacent one the kernel
+accepts ([Coalescing](#coalescing)); a run that merges with neither is linked
+into the address tree as a leaf, the descent's path rebalanced, and linked into
+its class's size tree the same way; a run that merges keeps its place in its
+size tree while the run above it there is still larger, as a split's remainder
+keeps it while the run below it is still smaller. A descent
+keeps its path in a stack array of `PATH_MAX` (128) nodes, more than the
 height of a tree of every slot an address space holds. A reclaimed frame's
 descriptor node is rewritten into the run's node in place, and freed when the
 run merges, so reclamation never allocates and cannot fail. A returned run that
@@ -958,35 +985,55 @@ without one, and its faults take every run from the pool.
 - **Refill.** After the pressure step of a turn that ends at `NORMAL` (§ Receive loop), a thread
   refills its cache when it holds fewer than half its bound, in a turn that served a fault or
   received nothing, or fewer than its bound, in a turn that handled any other request
-  (`free_pool::CacheFill`). Faults are memmgr's latency path, and a request turn holds the
-  exclusive section for its request anyway, so refills are prepaid there: faults drawn from full
-  caches take half the bound before one of them pays for a refill, its run's selection from the
-  pool included, and a burst that draws no more pays for none. Faults with no other request
-  between them still refill below half the bound, each refill as large as the cache's room, so
-  their refills are as many as before. A turn that received nothing keeps the fault's mark, since
-  a bounded wait's end, which follows host time, sets when it runs. The reply goes first, alone,
-  and the level is read again past it, the refill made only at `NORMAL` still. Under G, one run of
-  the cache's room leaves the pool, counted as cached, the room halved until a run covers it; with G
-  released, the run is split into chunk runs; under G again, they are filed on the cache. The run
-  is at most what leaves the level at `NORMAL` (`free_pool::normal_room`): of the free pages
-  outside `promised`, the low threshold or one page above the growth floor, whichever is more, stays
-  selectable, so a refill takes no page a committed region is promised and none of the growth floor.
-  A run that covers the chunks from its first 64 KiB-aligned physical address is preferred, when
-  that room holds the pages below that address too: the refill then takes those pages with it,
-  splits them off first and returns them to the pool, so every chunk run it caches starts at a 64
-  KiB-aligned address. A demand chunk of a 64 KiB-aligned region backed from the cache is then
-  congruent with its run, and on RISC-V the kernel maps it as one Svnapot group
+  (`free_pool::CacheFill`). Faults are memmgr's latency path, and a request turn holds the exclusive
+  section for its request anyway, so refills are prepaid there: faults drawn from full caches take
+  half the bound before one of them pays for a refill, its run's selection from the pool included,
+  and a burst that draws no more pays for none. Faults with no other request between them still
+  refill below half the bound, each refill as large as the cache's room, so their refills are as
+  many as before. A turn that received nothing keeps the fault's mark, since a bounded wait's end,
+  which follows host time, sets when it runs. The reply goes first, alone, and the level is read
+  again past it, the refill made only at `NORMAL` still. Under G, one run of the cache's room leaves
+  the pool, counted as cached, the room halved until a run covers it; with G released, the run is
+  split into chunk runs; under G again, they are filed on the cache. The run comes from the thread's
+  CPU's NUMA node first: each thread computes once, when it starts to serve, the order of the node
+  classes it refills from (`free_pool::NodeOrder`), its CPU's node (`SystemInfoType::CpuNode`), then
+  every other node by its distance from that one (`NodeDistance`, the firmware's SLIT), the lower
+  index first among equals, then the none class. The room is halved down to one chunk in the
+  thread's own node before any other is tried; each other class is tried in order only when its
+  largest run holds a chunk, which one descent of its size tree reads, and then searched the same
+  way. So a refill makes at most one descent of a size tree for each class and the halving search
+  of one, and makes no kernel call to choose a node; on a machine of one node it is the halving
+  search alone. The run is at most what leaves the level at `NORMAL`
+  (`free_pool::normal_room`): of the free pages outside `promised`, the low threshold or one page
+  above the growth floor, whichever is more, stays selectable, so a refill takes no page a committed
+  region is promised and none of the growth floor. A run that covers the chunks from its first 64
+  KiB-aligned physical address is preferred, when that room holds the pages below that address too:
+  the refill then takes those pages with it, splits them off first and returns them to the pool, so
+  every chunk run it caches starts at a 64 KiB-aligned address. A demand chunk of a 64 KiB-aligned
+  region backed from the cache is then congruent with its run, and on RISC-V the kernel maps it as
+  one Svnapot group
   ([core/kernel/docs/memory-internals.md](../../../core/kernel/docs/memory-internals.md) § NAPOT
   Contiguity (RISC-V)). A chunk backed from the pool, when the cache is empty, takes its run as
-  `REQUIRE_CONTIGUOUS` selects it, with no alignment preference, so the pool path keeps to one
-  descent of the size tree. What a refused split leaves whole goes back to the pool, and so does
-  every run of a refill a drain overtook or that no arena slot took, each merging with its
-  neighbours as it joins. The splits' slots are part of the `CSpace` mark (§ CSpace headroom).
+  `REQUIRE_CONTIGUOUS` selects it, with no alignment preference and with no account of nodes, so the
+  pool path keeps to the node-blind best fit. What a refused split leaves whole goes back to the
+  pool, and so does every run of a refill a drain overtook or that no arena slot took, each merging
+  with its neighbours as it joins. The splits' slots are part of the `CSpace` mark (§ CSpace
+  headroom).
 - **Drain.** When the level leaves `NORMAL` (§ Memory pressure), and before any selection from the
   pool fails (§ Reclamation), every cache is returned to the pool, each run merging with its
   neighbours as it joins, so a grant, a fault or memmgr's own growth never goes without a run
   because a cache holds it, and none is admitted against the run of a refill in flight (Free,
   above).
+
+A fault is backed from the cache of the thread that receives it, which is its CPU's thread only when
+the kernel hands it there: the fault message carries no CPU, and the kernel gives a call to the
+receiver its own CPU holds when that CPU queues no other thread, else to the longest-waiting queued
+receiver or one another CPU holds
+([core/kernel/docs/ipc-internals.md](../../../core/kernel/docs/ipc-internals.md) § Wait Queues). So
+the node-local refill makes a fault's frame local to the faulting CPU's node when its CPU's thread
+receives the fault, and its cache was not empty: a fault another CPU's thread receives, while
+memmgr's own thread is queued on the faulting CPU, is backed from that thread's node, and a fault on
+an empty cache from the node-blind pool path. This is a limit of this design.
 
 Each thread pops from and refills only its own cache; any thread drains them all. Every step is
 made under an exclusive hold of G but a refill's split, which runs with G released on a run no other
@@ -1402,6 +1449,8 @@ covering physically-contiguous page ranges are merged into one larger
 cap. Eligibility:
 
 - One cap is in the free pool and the other is joining it.
+- Both are of one node class ([Free-Pool Data Structure](#free-pool-data-structure)), so no merge
+  joins two nodes' memory, even where the kernel would accept it.
 - The physical-base addresses are adjacent (`base_a + size_a == base_b`).
 - The kernel's `memory_merge` accepts the operation (see
   [`core/kernel/docs/syscalls.md`](../../../core/kernel/docs/syscalls.md#sys_memory_merge-50)
@@ -1442,7 +1491,8 @@ for a reason that does not pass (they are not derivation siblings, or their
 rights or ownership differ: every pooled run is virgin and named by memmgr's
 slot alone), so a declined pair stays as two discrete runs and no pass retries
 it. An insert therefore reads O(log P) arena slots and makes at most two
-`memory_merge` calls under G, whatever the pool holds.
+`memory_merge` calls under G, and on a machine of more than one node one
+`cap_info` call for the joining run's node, whatever the pool holds.
 
 ---
 
@@ -2561,5 +2611,7 @@ terminal fault tears down the whole process (see
 [services/gdbstub/README.md](../../gdbstub/README.md),
 [services/memmgr/README.md](../README.md),
 [memmgr IPC Interface](ipc-interface.md)
+
+
 
 

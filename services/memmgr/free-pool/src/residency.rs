@@ -12,11 +12,11 @@
 
 use syscall_abi::PAGE_SIZE;
 
-use crate::arena::{NodeIdx, SlotStore};
+use crate::arena::{Node, NodeIdx, SlotStore};
 use crate::chunk::{ChunkEntry, ChunkState};
-use crate::chunk_for;
 use crate::index::WordStore;
 use crate::ledger::Ledger;
+use crate::{DEMAND_CHUNK_PAGES, chunk_for};
 
 /// Chunks with an entry, and regions with none from where the walk reached
 /// them, one `QUERY_RESIDENCY` request visits at most: a tuning value that
@@ -24,6 +24,17 @@ use crate::ledger::Ledger;
 /// a `MAKE_RESIDENT` request that finds nothing to restore. A range past it
 /// is counted over several requests.
 pub const RESIDENCY_VISITS: u32 = 64;
+
+/// Resident frames whose NUMA node one `QUERY_RESIDENCY` request that names a
+/// node reads from the kernel at most, one read each: a tuning value that
+/// bounds the request's kernel calls under the ledger lock beside its
+/// [`RESIDENCY_VISITS`] visits. A walk stops before a chunk whose frames
+/// would pass it, and the next request counts from that chunk.
+pub const RESIDENCY_NODE_READS: u32 = 64;
+
+// A chunk holds at most one frame for each of its pages, so a request that
+// names a node always counts its first chunk.
+const _: () = assert!(RESIDENCY_NODE_READS >= DEMAND_CHUNK_PAGES);
 
 /// The pages of a range in each state memmgr keeps
 /// (services/memmgr/docs/memory-pool.md § Eviction, States, and § Disk tier).
@@ -54,11 +65,16 @@ pub struct Residency
     pub unbacked: u64,
     /// Pages in no registered region.
     pub unregistered: u64,
+    /// Of the [`Self::resident`] pages, those on frames the request's node
+    /// holds, when it names one ([`Ledger::residency`]); a page of a frame
+    /// whose region no one node holds is on none. Not counted in
+    /// [`Self::total`], of which it is a part.
+    pub on_node: u64,
 }
 
 impl Residency
 {
-    /// Every page counted, in any state.
+    /// Every page counted, in any state, each once.
     #[must_use]
     pub const fn total(&self) -> u64
     {
@@ -125,12 +141,25 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// count again from; the count holds exactly the pages from `va` to
     /// there. `va` and `end` are page-aligned; a `rec` that holds no record
     /// has every page in no region.
+    ///
+    /// With `on_node`, the walk also counts in [`Residency::on_node`] the
+    /// resident pages whose frame's cap `on_node` says the request's node
+    /// holds: one call for each frame of a resident chunk in the range, at
+    /// most [`RESIDENCY_NODE_READS`] a walk, which stops before the chunk
+    /// whose frames would pass that bound.
     #[must_use]
-    pub fn residency(&self, rec: NodeIdx, va: u64, end: u64) -> (Residency, u64)
+    pub fn residency(
+        &self,
+        rec: NodeIdx,
+        va: u64,
+        end: u64,
+        mut on_node: Option<&mut dyn FnMut(u64) -> bool>,
+    ) -> (Residency, u64)
     {
         let mut count = Residency::default();
         let mut at = va;
         let mut visits = 0u32;
+        let mut reads = 0u32;
         while at < end && visits < RESIDENCY_VISITS
         {
             visits = visits.saturating_add(1);
@@ -176,14 +205,65 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
                 .saturating_add(u64::from(chunk_pages).saturating_mul(PAGE_SIZE))
                 .min(stop);
             let first = pages(chunk_base, at);
+            let entry = self.chunk_at(reg, chunk_base);
+            if let Some(on_node) = on_node.as_deref_mut()
+                && matches!(entry.state(), ChunkState::Resident | ChunkState::Restoring)
+            {
+                let frames = self.frames_of(&entry);
+                if reads.saturating_add(frames) > RESIDENCY_NODE_READS
+                {
+                    break;
+                }
+                reads = reads.saturating_add(frames);
+                count.on_node = count
+                    .on_node
+                    .saturating_add(self.pages_on_node(&entry, at, chunk_end, on_node));
+            }
             count.add_chunk(
-                &self.chunk_at(reg, chunk_base),
+                &entry,
                 u32::try_from(first).unwrap_or(0),
                 u32::try_from(pages(at, chunk_end)).unwrap_or(0),
             );
             at = chunk_end;
         }
         (count, at)
+    }
+
+    /// The frames on the run list of the chunk `entry` describes.
+    fn frames_of(&self, entry: &ChunkEntry) -> u32
+    {
+        let mut frames = 0u32;
+        let mut run = entry.runs();
+        while let Node::Frame(_) = self.arena.get(run).node
+        {
+            frames = frames.saturating_add(1);
+            run = self.arena.get(run).next;
+        }
+        frames
+    }
+
+    /// The pages of `[from, to)` on the frames of the chunk `entry`
+    /// describes whose cap `on_node` says the node holds, one call for each
+    /// frame.
+    fn pages_on_node(
+        &self,
+        entry: &ChunkEntry,
+        from: u64,
+        to: u64,
+        on_node: &mut dyn FnMut(u64) -> bool,
+    ) -> u64
+    {
+        let mut on = 0u64;
+        self.for_each_run(*entry, |frame| {
+            if on_node(frame.cap_slot)
+            {
+                let frame_end = frame
+                    .va
+                    .saturating_add(u64::from(frame.page_count).saturating_mul(PAGE_SIZE));
+                on = on.saturating_add(pages(frame.va.max(from), frame_end.min(to)));
+            }
+        });
+        on
     }
 }
 
@@ -349,7 +429,7 @@ mod tests
         let b = add(&mut l, rec, BASE + 8 * CHUNK, 2 * CHUNK + 5 * PAGE);
         back(&mut l, rec, b, BASE + 10 * CHUNK, 3);
         let (va, end) = (BASE - 2 * PAGE, BASE + 12 * CHUNK);
-        let (count, stop) = l.residency(rec, va, end);
+        let (count, stop) = l.residency(rec, va, end, None);
         assert_eq!(stop, end);
         assert_eq!(
             count,
@@ -363,7 +443,7 @@ mod tests
         assert_eq!(count.total(), (end - va) / PAGE);
         // A range that starts and ends inside chunks.
         let (va, end) = (BASE + CHUNK + 3 * PAGE, BASE + 3 * CHUNK + 6 * PAGE);
-        let (count, stop) = l.residency(rec, va, end);
+        let (count, stop) = l.residency(rec, va, end, None);
         assert_eq!(stop, end);
         assert_eq!((count.resident, count.unbacked), (13 + 2, 16 + 4));
         assert_eq!(count.total(), (end - va) / PAGE);
@@ -374,7 +454,7 @@ mod tests
     {
         let (mut l, rec) = ledger();
         add(&mut l, rec, BASE, CHUNK);
-        let (count, stop) = l.residency(rec, BASE + CHUNK, BASE + 2 * CHUNK);
+        let (count, stop) = l.residency(rec, BASE + CHUNK, BASE + 2 * CHUNK, None);
         assert_eq!(stop, BASE + 2 * CHUNK);
         assert_eq!(
             count,
@@ -383,7 +463,7 @@ mod tests
                 ..Residency::default()
             }
         );
-        let (count, stop) = l.residency(NODE_NULL, BASE, BASE + CHUNK);
+        let (count, stop) = l.residency(NODE_NULL, BASE, BASE + CHUNK, None);
         assert_eq!((count.unregistered, stop), (16, BASE + CHUNK));
     }
 
@@ -406,22 +486,97 @@ mod tests
         }
         // Exactly the bound: the request counts the whole range.
         let end = BASE + bound * CHUNK;
-        let (count, stop) = l.residency(rec, BASE, end);
+        let (count, stop) = l.residency(rec, BASE, end, None);
         assert_eq!(stop, end);
         assert_eq!((count.resident, count.total()), (bound, bound * 16));
         // The bound then a page more: the next request counts that page.
-        let (count, stop) = l.residency(rec, BASE, end + PAGE);
+        let (count, stop) = l.residency(rec, BASE, end + PAGE, None);
         assert_eq!((stop, count.total()), (end, bound * 16));
-        let (rest, stop) = l.residency(rec, end, end + PAGE);
+        let (rest, stop) = l.residency(rec, end, end + PAGE, None);
         assert_eq!((stop, rest.unregistered, rest.total()), (end + PAGE, 1, 1));
         // One chunk past the bound: two requests, which together count what
         // one walk with no bound would.
         let end = over_base + (bound + 1) * CHUNK;
-        let (first, stop) = l.residency(rec, over_base, end);
+        let (first, stop) = l.residency(rec, over_base, end, None);
         assert_eq!(stop, over_base + bound * CHUNK);
         assert_eq!((first.resident, first.total()), (bound, bound * 16));
-        let (rest, stop) = l.residency(rec, over_base + bound * CHUNK, end);
+        let (rest, stop) = l.residency(rec, over_base + bound * CHUNK, end, None);
         assert_eq!(stop, end);
         assert_eq!((rest.resident, rest.unbacked), (1, 15));
+    }
+
+    /// A node reader that says a frame is on the node when its cap, the
+    /// frame's first page, lies in an even chunk, and counts its calls.
+    fn even_chunks(calls: &mut u64) -> impl FnMut(u64) -> bool + '_
+    {
+        move |cap| {
+            *calls += 1;
+            (cap * PAGE / CHUNK).is_multiple_of(2)
+        }
+    }
+
+    // Defect caught: a count on the node that takes another node's frame, a
+    // page outside the range, or a chunk not resident; or a walk that reads
+    // more nodes than its bound, or skips the chunk it stopped before.
+    #[test]
+    fn a_node_counts_the_resident_pages_on_its_frames_within_the_range()
+    {
+        let (mut l, rec) = ledger();
+        let a = add(&mut l, rec, BASE, 4 * CHUNK);
+        back(&mut l, rec, a, BASE, 16);
+        back(&mut l, rec, a, BASE + CHUNK + 4 * PAGE, 4);
+        back(&mut l, rec, a, BASE + 2 * CHUNK, 8);
+        back(&mut l, rec, a, BASE + 2 * CHUNK + 8 * PAGE, 8);
+        let mut calls = 0;
+        let (count, stop) = l.residency(
+            rec,
+            BASE,
+            BASE + 4 * CHUNK,
+            Some(&mut even_chunks(&mut calls)),
+        );
+        assert_eq!(stop, BASE + 4 * CHUNK);
+        assert_eq!((count.resident, count.on_node, calls), (36, 32, 4));
+        assert_eq!(count.total(), 64);
+        // In part: from page 3 of the first chunk to page 5 of the third.
+        let mut calls = 0;
+        let (count, _) = l.residency(
+            rec,
+            BASE + 3 * PAGE,
+            BASE + 2 * CHUNK + 5 * PAGE,
+            Some(&mut even_chunks(&mut calls)),
+        );
+        assert_eq!((count.resident, count.on_node), (13 + 4 + 5, 13 + 5));
+        // No node named: none counted, no node read.
+        let (count, _) = l.residency(rec, BASE, BASE + 4 * CHUNK, None);
+        assert_eq!((count.resident, count.on_node), (36, 0));
+    }
+
+    #[test]
+    fn a_walk_stops_before_the_chunk_whose_frames_pass_the_read_bound()
+    {
+        let (mut l, rec) = ledger();
+        // Two frames a chunk: the bound is reached inside the chunk past half
+        // of it.
+        let chunks = u64::from(RESIDENCY_NODE_READS) / 2 + 1;
+        let a = add(&mut l, rec, BASE, chunks * CHUNK);
+        for c in 0..chunks
+        {
+            back(&mut l, rec, a, BASE + c * CHUNK, 8);
+            back(&mut l, rec, a, BASE + c * CHUNK + 8 * PAGE, 8);
+        }
+        let end = BASE + chunks * CHUNK;
+        let mut calls = 0;
+        let (first, stop) = l.residency(rec, BASE, end, Some(&mut even_chunks(&mut calls)));
+        assert_eq!(stop, end - CHUNK);
+        assert_eq!(calls, u64::from(RESIDENCY_NODE_READS));
+        assert_eq!(first.total(), (chunks - 1) * 16);
+        let mut calls = 0;
+        let (rest, stop) = l.residency(rec, end - CHUNK, end, Some(&mut even_chunks(&mut calls)));
+        assert_eq!((stop, calls, rest.resident), (end, 2, 16));
+        assert_eq!(
+            first.on_node + rest.on_node,
+            chunks.div_ceil(2) * 16,
+            "every even chunk's pages, once"
+        );
     }
 }

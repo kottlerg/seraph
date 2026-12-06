@@ -128,6 +128,37 @@ fn split_shared_piece(ctx: &TestContext, case: &'static str) -> Result<u64, &'st
     syscall::memory_split(ctx.memory_base, keep).map_err(|_| case)
 }
 
+/// ktest's frame pool is one run of contiguous frames from a 64 KiB-aligned
+/// physical address (`frame_pool::POOL_ALIGN`), so pool frame `i` is page
+/// `i % 16` of its 64 KiB window in every boot, and the benchmarks that map
+/// pool frames take the same riscv64 map, protect and harvest paths in every
+/// environment.
+pub fn frame_pool_placement(_ctx: &TestContext) -> TestResult
+{
+    let case = "frame_pool_placement: pool frames are not one aligned run";
+    let first = crate::frame_pool::frame(0).ok_or("frame_pool_placement: the pool is empty")?;
+    let base = cap_info(first, CAP_INFO_MEMORY_PHYS_BASE).map_err(|_| case)?;
+    if base & (crate::frame_pool::POOL_ALIGN - 1) != 0
+    {
+        return Err(case);
+    }
+    let mut frames = 0usize;
+    while let Some(cap) = crate::frame_pool::frame(frames)
+    {
+        let expected = (frames as u64).wrapping_mul(PAGE_SIZE).wrapping_add(base);
+        if cap_info(cap, CAP_INFO_MEMORY_PHYS_BASE) != Ok(expected)
+        {
+            return Err(case);
+        }
+        frames = frames.saturating_add(1);
+    }
+    if frames != crate::frame_pool::POOL_SIZE
+    {
+        return Err("frame_pool_placement: the pool is not full");
+    }
+    Ok(())
+}
+
 /// The size of the Memory object `cap` names, or 0 when the query fails.
 fn memory_size(cap: u64) -> u64
 {

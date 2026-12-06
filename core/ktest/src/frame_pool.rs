@@ -12,9 +12,11 @@
 //!
 //! ktest receives a set of buddy-backed RAM Memory caps from the kernel
 //! alongside its three segment caps (TEXT, RODATA, BSS/DATA). Before any
-//! tests run, `init()` carves a tail of up to `POOL_SIZE` pages off the
-//! first RAM cap (leaving at least one page in its head), splits that tail
-//! into single-page frames, and stores the capability slots in `POOL_SLOTS`.
+//! tests run, `init()` carves `POOL_SIZE` pages off the top of the first RAM
+//! cap, from the highest `POOL_ALIGN`-aligned physical address that leaves
+//! room for them and at least one page in the cap's head, splits them into
+//! single-page frames, and stores the capability slots in `POOL_SLOTS`. The
+//! fewer than 16 pages above the pool stay in one cap that nothing uses.
 //! Each slot is marked available in `POOL_AVAILABLE` (one bit per slot).
 //! Segment caps are intentionally left intact: the pool never draws from
 //! the binary's own image, so non-zero initialised statics in ktest cannot
@@ -64,8 +66,22 @@ pub(crate) const POOL_SIZE: usize = 64;
 /// Size of one page.
 const PAGE_SIZE: u64 = 0x1000;
 
-/// Bytes the pool carves off the first RAM cap when it is large enough.
+/// Bytes the pool carves off the first RAM cap.
 const POOL_BYTES: u64 = POOL_SIZE as u64 * PAGE_SIZE;
+
+/// Physical alignment of the pool's first frame: 64 KiB, the size of a
+/// riscv64 Svnapot group.
+///
+/// Frame `i` of the pool is therefore page `i % 16` of its 64 KiB window in
+/// every boot. The riscv64 kernel's map, protect and harvest paths depend on
+/// that page: a frame whose page in its window differs from its VA's runs no
+/// promotion check, and only a 64 KiB-aligned run of 16 frames mapped at a
+/// 64 KiB-aligned VA forms a group (core/kernel/docs/memory-internals.md
+/// § NAPOT Contiguity (RISC-V)). Without the alignment the end of the RAM
+/// cap, which the firmware's memory map and the kernel's own allocations
+/// decide, would choose those paths, and with them the instruction counts of
+/// the benchmarks that map pool frames.
+pub(crate) const POOL_ALIGN: u64 = 0x1_0000;
 
 /// Return the byte size of the Memory cap occupying `slot`, or `None` if no
 /// Memory descriptor matches.
@@ -131,6 +147,16 @@ pub fn check_slots()
     }
 }
 
+/// The memory capability of pool frame `index`, whether a test holds it or
+/// not, or `None` past the pool's end.
+#[must_use]
+pub fn frame(index: usize) -> Option<u64>
+{
+    live_slots()
+        .nth(index)
+        .map(|slot| slot.load(Ordering::Relaxed))
+}
+
 /// Whether `cap` is one of the pool's entries.
 pub fn is_pool_frame(cap: u64) -> bool
 {
@@ -173,12 +199,13 @@ unsafe fn split_frame_recursive(memory_cap: u64, count: &mut usize)
 /// Initialize the frame pool by carving a tail off the first RAM cap.
 ///
 /// Called once from `main()` before any tests run. Reads the size of the
-/// first RAM Memory cap from the `CapDescriptor` array, splits a tail of up
-/// to `POOL_SIZE * PAGE_SIZE` off the end, leaving at least one page in the
-/// head (no pool when the cap is two pages or smaller), then recursively
-/// splits that tail into single-page frames. The head of the RAM cap stays in
-/// `info.memory_base` with full retype rights so tests can continue
-/// to create kernel objects from it.
+/// first RAM Memory cap from the `CapDescriptor` array and its physical base
+/// (`CAP_INFO_MEMORY_PHYS_BASE`), splits the cap at the highest
+/// [`POOL_ALIGN`]-aligned address that leaves `POOL_SIZE` pages above it and
+/// at least one page below it (no pool when the cap has no such address),
+/// then recursively splits the tail into single-page frames. The head of the
+/// RAM cap stays in `info.memory_base` with full retype rights so tests can
+/// continue to create kernel objects from it.
 ///
 /// # Safety
 ///
@@ -204,25 +231,25 @@ pub unsafe fn init(info: &init_protocol::InitInfo)
         return;
     };
 
-    // Leave at least one page in the head so retype callers keep a usable
-    // cap. If the cap is small, take whatever fits.
-    let pool_chunk = if ram_size > POOL_BYTES + PAGE_SIZE
-    {
-        POOL_BYTES
-    }
-    else if ram_size > 2 * PAGE_SIZE
-    {
-        ram_size.saturating_sub(PAGE_SIZE)
-    }
+    // The pool's first frame at the highest `POOL_ALIGN` boundary with
+    // `POOL_SIZE` pages above it, which leaves at least one page in the head
+    // so retype callers keep a usable cap: a boundary above `ram_base` is a
+    // page or more above it.
+    let split_at = syscall::cap_info(ram_frame, syscall_abi::CAP_INFO_MEMORY_PHYS_BASE)
+        .ok()
+        .and_then(|ram_base| {
+            let start =
+                ram_base.checked_add(ram_size)?.checked_sub(POOL_BYTES)? & !(POOL_ALIGN - 1);
+            start.checked_sub(ram_base).filter(|&head| head > 0)
+        });
+    let Some(split_at) = split_at
     else
     {
-        crate::log("frame pool: RAM cap too small to carve pool; pool is empty");
+        crate::log("frame pool: RAM cap holds no aligned pool; pool is empty");
         POOL_AVAILABLE.store(0, Ordering::Release);
         POOL_COUNT.store(0, Ordering::Release);
         return;
     };
-    // `pool_chunk` is below `ram_size` on both branches above.
-    let split_at = ram_size.saturating_sub(pool_chunk);
 
     // ram_frame validated above; single-threaded boot.
     let Ok(pool_tail) = syscall::memory_split(ram_frame, split_at)

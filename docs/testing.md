@@ -1751,7 +1751,7 @@ to the tiers below.
 | Canonical | `build-test.yml` | every push / PR: the cells its change owes ([conventions.md § CI Gating](conventions.md#ci-gating)) | full arch × profile × harness at the fixed defaults, and the `bench` cell (Cells below) |
 | Burn-in | `burnin.yml` | tag push; manual dispatch on any ref | each canonical arch × profile × harness `run --runs` boot × 20 iterations, 2-way parallel (no `crasher` co-staging, `memhog`, `reserve-creator` and `stopsrc` co-staged in the svctest cell, the svctest boots headless in both profiles, no `cargo xtask test` case or cell boots), and every bounded proof whose pass no run of the repository stored at the same inputs (the `kani` jobs, [Bounded verification](#bounded-verification)) |
 | Local host runs | developer host, commands below | REQUIRED for a PR whose own diff changes the CPU-count surface, the memory surface, or a device surface, or that states a concurrency-fix purpose as Repeat count defines it and makes a non-inert change (see Boundary surface, Memory surface, Device surfaces, and Repeat count below; a stated concurrency-fix purpose owes the boundary set on its own), once per PR (see When the runs are owed below) | CPU-count and memory variations CI runners cannot reach, and the device cells CI does not boot |
-| Release host runs | local host, commands below | before each tag, on the commit to be tagged or an earlier one with the bump and a documentation- or comment-only change since | every boundary below (riscv64 16 and 128 harts; x86_64 16 and 128 vCPUs) once in the debug profile and once in the release profile, and the memory variation, the large-memory cell, and every device cell (the disk variations, the no-IOMMU variant, the framebuffer cell, the debug-port cell, the hotplug cell, the CET cell, and the TPM cell) once, the host-mode boots of Benchmarks on x86_64, 5 runs each, and every bounded proof, whatever the release's PRs touched, and the fuzz campaign, a manual dispatch of `fuzz.yml` (see Release host runs below) |
+| Release host runs | local host, commands below | before each tag, on the commit to be tagged or an earlier one with the bump and a documentation- or comment-only change since | every boundary below (riscv64 16 and 128 harts; x86_64 16 and 128 vCPUs) once in the debug profile and once in the release profile, and the memory variation, the large-memory cell, the one-CPU cell, and every device cell (the disk variations, the no-IOMMU variant, the framebuffer cell, the debug-port cell, the hotplug cell, the CET cell, and the TPM cell) once, the host-mode boots of Benchmarks on x86_64, 5 runs each, and every bounded proof, whatever the release's PRs touched, and the fuzz campaign, a manual dispatch of `fuzz.yml` (see Release host runs below) |
 
 **Cells.** A cell is one launch configuration and the boots made on it; each differs from every
 other cell in that configuration, which is why it stands alone. The table states every cell, its
@@ -1771,6 +1771,7 @@ registry runs it on (its `md-test-cells` rule).
 | boundary | Local and release host runs | x86_64, riscv64; debug, and release at release runs | the ktest bundle at 16 and at 128 CPUs | none | the CPU-count surface (Boundary surface below) |
 | memory | Local and release host runs | x86_64 or riscv64; debug | the current sysroot at 4 CPUs and 1024 MiB | none | the memory surface (Memory surface below) |
 | large-memory | Release host runs | x86_64, riscv64; debug | svctest staged as the canonical svctest cell stages it, at 4 CPUs and 8192 MiB | none | svctest's phases past the RAM sizes at which a RAM-proportional cost overtakes a fixed margin, and RAM-sized byte counts past 2^32 (Large-memory cell below) |
+| one-cpu | Release host runs | x86_64, riscv64; debug | svctest staged as the canonical svctest cell stages it, with the test devices, then usertest staged as Gating stages it, each at 1 CPU (`--cpus 1`) | none | a wait that ends only while another CPU runs the threads below its level (One-CPU cell below) |
 | 4kn | Local and release host runs | x86_64, riscv64; debug | svctest from a 4Kn disk (`mkdisk --block-size 4096`) | none | 4096-byte logical blocks (Disk variations below) |
 | second-disk | Local and release host runs | x86_64, riscv64; debug | svctest with `/data` and swap on a second disk (`mkdisk --split-data`, `--second-disk`) | none | the data and swap partitions on their own disk, named by the storage statement |
 | shared-line | Local and release host runs | x86_64, riscv64; debug | as second-disk, both disks on one `INTx` line (`--second-disk-shared-line`), requiring virtio-blk's first wired delivery; on riscv64 a second boot at two NUMA nodes (`--cpus 4 --numa-nodes 2 --mem 1024`) | none | two virtio-blk devices served on one interrupt line, and its delivery; on riscv64 a wired line of an APLIC domain past the first (Disk variations below) |
@@ -2526,23 +2527,22 @@ that contains the version bump when the change from it to the commit to be tagge
 or comments only as this section defines that: the whole boundary set (riscv64 16 and 128 harts,
 x86_64 16 and 128 vCPUs) once each (`--runs 1`) in the debug profile and once each in the release
 profile (`cargo xtask build --release`, then the same `run` command, per the boundary commands
-above), and the memory variation, the large-memory cell, and every device cell (the disk
-variations, the no-IOMMU variant, the framebuffer cell, the debug-port cell, the hotplug cell, the
-CET cell, and the TPM cell) once each, the host-mode boots of [Benchmarks](#benchmarks-bench-cell)
-(the release build's bench-only ktest image and its ubench boot, 5 runs each on x86_64 with
-`--timing`), and every bounded proof (`cargo xtask kani` with no
-option, which reads no stored pass, [Bounded
-verification](#bounded-verification)), and the fuzz campaign (§ Fuzzing): a manual dispatch of
-`fuzz.yml` on `master` while the commit to be tagged is its head (`gh workflow run fuzz.yml --ref
-master`), at the default time per target, whose run's head commit is that commit and whose
-conclusion is `success`, the report giving the run's URL as its command, `--runs 1`, and `PASS` as
-its outcome when the conclusion is `success`; so every tag boots at each boundary CPU count in both
-profiles (CI boots release builds only at 4 CPUs), from a 4Kn disk, from two disks, with no IOMMU,
-with a framebuffer, with a debug port, with a hot-added device, on CET shadow stacks, with a TPM,
-and with 8 GiB of RAM under svctest, carries every proof a pull request's selection or a stored
-pass may have left unverified and a campaign of every fuzz target, and runs the timing report on
-the boundary logs and `bench-check --mode host` on the host-mode logs, each of which is reported
-and blocks nothing.
+above), and the memory variation, the large-memory cell, the one-CPU cell, and every device cell
+(the disk variations, the no-IOMMU variant, the framebuffer cell, the debug-port cell, the hotplug
+cell, the CET cell, and the TPM cell) once each, the host-mode boots of
+[Benchmarks](#benchmarks-bench-cell) (the release build's bench-only ktest image and its ubench
+boot, 5 runs each on x86_64 with `--timing`), and every bounded proof (`cargo xtask kani` with no
+option, which reads no stored pass, [Bounded verification](#bounded-verification)), and the fuzz
+campaign (§ Fuzzing): a manual dispatch of `fuzz.yml` on `master` while the commit to be tagged is
+its head (`gh workflow run fuzz.yml --ref master`), at the default time per target, whose run's head
+commit is that commit and whose conclusion is `success`, the report giving the run's URL as its
+command, `--runs 1`, and `PASS` as its outcome when the conclusion is `success`; so every tag boots
+at each boundary CPU count in both profiles (CI boots release builds only at 4 CPUs), from a 4Kn
+disk, from two disks, with no IOMMU, with a framebuffer, with a debug port, with a hot-added device,
+on CET shadow stacks, with a TPM, with 8 GiB of RAM under svctest, and at one CPU under svctest and
+usertest, carries every proof a pull request's selection or a stored pass may have left unverified
+and a campaign of every fuzz target, and runs the timing report on the boundary logs and
+`bench-check --mode host` on the host-mode logs, each of which is reported and blocks nothing.
 A tag's repeated-run check is the burn-in tier, which the tag push starts. The no-IOMMU variant, the
 no-iommu device cell, boots svctest once on each architecture with the machine's IOMMU detached, so
 devmgr's unconfined path still serves every driver (svctest staged as `build-test.yml` stages it, on
@@ -2578,6 +2578,34 @@ cargo xtask build --arch <arch>
 cargo xtask mkdisk --arch <arch> --repack-only --svctest ci
 cargo xtask run --arch <arch> --cpus 4 --mem 8192 --runs 1 --timeout 11340 \
     --test-devices
+```
+
+**One-CPU cell.** One svctest boot and one usertest boot, on each architecture, at one CPU (`--cpus
+1`) on a debug-profile sysroot: svctest staged as the canonical svctest cell stages it, with the
+test devices and its crash reports read (`--crash-reports reports`), and usertest staged as Gating
+stages it; the release host runs boot each once, and no pull request owes it. The scheduler runs the
+highest ready level on each CPU, so a thread that waits by yielding, never blocking, keeps its CPU
+from every thread below its level ([Scheduler § Scheduling
+Classes](../core/kernel/docs/scheduler.md#scheduling-classes)); at more than one CPU another CPU
+runs those threads and the wait ends, so only a boot at one CPU finds such a wait. No changed line
+identifies one, so no surface could owe the cell to a pull request without a judgement call; the
+release host runs boot it whatever the release's pull requests touched. Its budgets, 960 s for
+svctest and 120 s for usertest, are each the larger of three times the slower of two riscv64 boots
+on the reference host (svctest 302 s and 274 s, usertest 19 s and 16 s) and that boot plus 100 s,
+rounded up to a minute, the rule the disk variations' budget follows; a change to those boots' times
+re-derives them. The x86_64 boots, under KVM, take 140 s and 3 s.
+
+```sh
+# One-CPU cell, per architecture (clean between architectures):
+cargo xtask build --arch <arch>
+cargo xtask mkdisk --arch <arch> --repack-only --svctest ci
+cargo xtask run --arch <arch> --cpus 1 --runs 1 --timeout 960 --test-devices \
+    --crash-reports reports
+cargo xtask mkdisk --arch <arch>
+cp sysroot/config/svcmgr/tests/usertest.svc sysroot/config/svcmgr/services/
+rm -f sysroot/config/svcmgr/services/terminal.svc
+cargo xtask mkdisk --arch <arch> --repack-only
+cargo xtask run --arch <arch> --cpus 1 --runs 1 --timeout 120 --crash-reports none
 ```
 
 **Documentation-only and comment-only changes.** A diff that, Markdown

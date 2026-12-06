@@ -51,6 +51,7 @@
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::time::Duration;
 
 use bench::{Counters, IDLE_HALTS, Report, Unit, Value};
 
@@ -198,6 +199,7 @@ fn measure(f: &mut File, size: u64, read_path: ReadPath, buf: &mut [u8], run: &B
     }
 
     let mut samples = Vec::with_capacity(run.read_iters as usize);
+    settle();
     let idle = IdleSpan::open();
     for _ in 0..run.read_iters
     {
@@ -213,6 +215,20 @@ fn measure(f: &mut File, size: u64, read_path: ReadPath, buf: &mut [u8], run: &B
     let idle_halts = idle.close();
     let summary = bench::summarize(&mut samples).expect("the iteration count is positive");
     log_line("read", size, path, run, (summary, idle_halts));
+}
+
+/// Settle [`BENCH_CPU`] before a timed loop (`bench::settle`), the thread
+/// pinned there: sleep until a sleep in which the CPU halted, so no thread an
+/// earlier step woke, such as logd's sink writer after the previous result
+/// line, still waits to run there as the loop opens
+/// (shared/bench/README.md § Settling). Panics when it cannot, rather than
+/// time a loop that opens with a thread waiting.
+fn settle()
+{
+    bench::settle(syscall::idle_halts, || {
+        std::thread::sleep(Duration::from_millis(bench::SETTLE_SLEEP_MS));
+    })
+    .unwrap_or_else(|e| panic!("fsbench: settle: {e}"));
 }
 
 /// The idle-halt count of [`BENCH_CPU`], marked right before a timed loop,
@@ -305,6 +321,7 @@ fn measure_writes(page: &[u8], run: &Bench)
             write_pages(&mut f, size, page);
         }
         let mut samples = Vec::with_capacity(run.write_iters as usize);
+        settle();
         let idle = IdleSpan::open();
         for _ in 0..run.write_iters
         {

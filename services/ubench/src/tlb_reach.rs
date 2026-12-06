@@ -22,7 +22,7 @@ use std::os::seraph::{
 use bench::{Counters, Value};
 use syscall_abi::PAGE_SIZE;
 
-use crate::harness::{IdleSpan, MemoryUsage, Outcome, memory_usage, report, skip};
+use crate::harness::{IdleSpan, MemoryUsage, Outcome, memory_usage, report, settle, skip};
 
 /// The benchmark's name.
 const NAME: &str = "tlb_reach";
@@ -224,6 +224,7 @@ fn case(counters: &Counters, cpus: u32, base: u64, c: Case) -> Outcome
     let mut at = first;
     let mut samples = Vec::with_capacity(ITERS_LEN);
     let before = memory_usage().map_err(|e| format!("mib={mib}: {e}"))?;
+    settle()?;
     let idle = IdleSpan::open();
     for window in 0..WARMUP + ITERS
     {

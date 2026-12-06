@@ -21,6 +21,7 @@ bench/
     ├── line.rs             # Report, Unit, Value, parse_line, Parsed, LineError, ParseError
     ├── window.rs           # WindowShape, WindowEnd, WindowTally
     ├── spans.rs            # Span, SpanError, SpanTally
+    ├── settle.rs           # settle, Unsettled, SETTLE_SLEEPS, SETTLE_SLEEP_MS
     └── arch/
         ├── mod.rs          # Architecture dispatch
         ├── x86_64/mod.rs   # ARCH, the rdtsc read
@@ -229,11 +230,33 @@ where a count says that the loop waited on an event.
 | Harness | Span | CPU |
 |---|---|---|
 | [ktest](../../core/ktest/README.md) Tier 3 | `Harness::recorder`, taken right before the loop, to its `Recorder::summary`, right after; in `fault_round_trip`, `Harness::legs` to `Legs::summaries` | CPU 0 |
-| [ubench](../../services/ubench/README.md) | `IdleSpan::open` and `close` around each loop, its warm-up iterations included; in `fault_scaling`, `cow_fault` and `cap_lookup`, each worker around its own loop, the line summing them; in `fault_fill path=grant affinity=any`, a window row whose reads the measured thread takes, around each window, the line summing the spans that closed (§ Window rows); in `pipeline` and `fault_rate`, one span around the calibration, warm-up and timed windows, split by a mark on each side of each window, whose halts the window's check reads (§ Window rate check), the line summing the parts | `BENCH_CPU` (0); each worker's CPU |
-| [fsbench](../../services/fixtures/fsbench/README.md) | Around each timed loop, after its warm-up; in a window row, around each window, the line summing the spans that closed (§ Window rows) | CPU 0 |
+| [ubench](../../services/ubench/README.md) | `IdleSpan::open` and `close` around each loop, its warm-up iterations included, opened on a settled CPU (§ Settling); in `fault_scaling`, `cow_fault` and `cap_lookup`, each worker around its own loop, the line summing them; in `fault_fill path=grant affinity=any`, a window row whose reads the measured thread takes, around each window, the line summing the spans that closed (§ Window rows); in `pipeline` and `fault_rate`, one span around the calibration, warm-up and timed windows, split by a mark on each side of each window, whose halts the window's check reads (§ Window rate check), the line summing the parts | `BENCH_CPU` (0); each worker's CPU |
+| [fsbench](../../services/fixtures/fsbench/README.md) | Around each timed loop, after its warm-up, opened on a settled CPU (§ Settling); in a window row, around each window, the first opened on a settled CPU, the line summing the spans that closed (§ Window rows) | CPU 0 |
 
 A line whose samples other threads took on their own CPUs (`ktest.tlb_shootdown_concurrent`,
 `ktest.fault_round_trip placement=apart`) carries no count.
+
+---
+
+## Settling
+
+A thread an earlier step woke can still wait in the measuring CPU's run queue as a measured loop
+opens: after a result line, logd's sink writer, which writes the line after the log call has
+returned. Until a timer tick lets that thread run, at a point that follows the tick's phase, which
+under icount is host time, the loop measures a path that finds a thread waiting, which can cost
+more than the same path on an idle queue ([ubench § Settled
+CPU](../../services/ubench/README.md#settled-cpu)). `settle` takes that state out of the loop: it
+sleeps `SETTLE_SLEEP_MS` (1 ms) at a time until a sleep in which the CPU halted, which the CPU does
+only once no thread waits to run there, so every thread an earlier step woke has run until it
+blocked. After `SETTLE_SLEEPS` (100) sleeps none of which saw a halt it returns
+`Unsettled::Busy`, and `Unsettled::Read` when a read after a sleep fails; the caller then does not
+measure.
+
+The caller passes its idle-halt call and its sleep, so the crate makes no syscall. The settle reads
+the halts as § Idle halts does, with the thread pinned to the CPU: a mark before each sleep, whose
+value it does not read, and a read after it. Its last read falls before the loop's span opens, so
+the span counts none of its sleeps. ubench and fsbench settle before each measured loop (§ Idle
+halts), ktest does not.
 
 ---
 

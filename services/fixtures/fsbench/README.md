@@ -76,6 +76,11 @@ blocks on the filesystem driver, and riscv64 keeps no two harts' `cycle` counter
 warm-up iterations, which block on the driver too, leave it running there. A timed iteration that
 reads fewer bytes than the size panics.
 
+Before each timed loop, after its warm-up, and before the first window of each window row, `fsbench`
+settles CPU 0 ([shared/bench § Settling](../../../shared/bench/README.md#settling)): it sleeps until
+a sleep in which the CPU halted, so no thread an earlier step woke, such as logd's sink writer
+after the previous result line, still waits there as the loop opens. A settle that fails panics.
+
 The writes take the memory-cap path: the std client sends a `write` of more than 504 bytes as
 `FS_WRITE_MEMORY`, per
 [Inline-vs-memory-cap crossover](../../fs/docs/fs-driver-protocol.md#inline-vs-memory-cap-crossover-client-policy).
@@ -183,8 +188,8 @@ warm-up and read after its last sample
 ([shared/bench/README.md § Idle halts](../../../shared/bench/README.md#idle-halts)); a read that
 failed leaves it out.
 
-A failed pin or affinity clear, CPU-count read, open, fixture check, seek, read, create, write,
-write read-back, or removal of the scratch file, an `open` case walk of other than one
+A failed pin or affinity clear, CPU-count read, settle, open, fixture check, seek, read, create,
+write, write read-back, or removal of the scratch file, an `open` case walk of other than one
 `NS_LOOKUP`, or an `ITERS` that is not a positive integer, panics, so the process exits
 unsuccessfully and the `fs_crossover_bench` phase fails, as does ubench's `fsbench` benchmark; a
 memory-cap `read` that returns `Interrupted` is retried, not a failure.

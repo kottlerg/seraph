@@ -23,7 +23,7 @@ use bench::{Counters, Value};
 use syscall_abi::CAP_INFO_TAG_RIGHTS;
 
 use crate::harness::{
-    Gate, IdleSpan, Outcome, Signal, cpu_count, pin_to, report, run_workers, skip,
+    Gate, IdleSpan, Outcome, Signal, cpu_count, pin_to, report, run_workers, settle, skip,
 };
 
 /// The thread counts measured.
@@ -203,6 +203,13 @@ fn lookup_worker(
             return Err(format!("CPU {cpu} is not online ({online} CPUs)"));
         }
         handle.ok_or_else(|| format!("CPU {cpu}: no cap"))
+    });
+    // Settled last, once pinned and set up, so the measured loop opens with
+    // no other thread waiting on this CPU (`settle`).
+    let setup = setup.and_then(|handle| {
+        settle()
+            .map(|()| handle)
+            .map_err(|e| format!("CPU {cpu}: {e}"))
     });
     let counters = Counters::open();
     let signal = gate.arrive_and_wait();

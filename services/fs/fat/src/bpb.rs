@@ -13,6 +13,8 @@
 // crate; the geometry/state machine and block I/O below consume them.
 pub use fat_parse::{FatType, FilePosition, MAX_SECTOR_SIZE};
 
+use fat_parse::dir_walk::DirLayout;
+
 use crate::alloc::FatError;
 
 /// A zeroed heap buffer of [`MAX_SECTOR_SIZE`] bytes, which holds a sector of
@@ -22,17 +24,18 @@ use crate::alloc::FatError;
 /// helpers.
 ///
 /// # Errors
-/// [`FatError::Io`] when the heap cannot hold the buffer; the request fails
-/// as an I/O error would.
+/// [`FatError::NoMemory`] when the heap cannot hold the buffer.
 pub fn sector_buffer() -> Result<Box<[u8; MAX_SECTOR_SIZE]>, FatError>
 {
     let mut buf = Vec::new();
     buf.try_reserve_exact(MAX_SECTOR_SIZE)
-        .map_err(|_| FatError::Io)?;
+        .map_err(|_| FatError::NoMemory)?;
     buf.resize(MAX_SECTOR_SIZE, 0);
     // The vector holds exactly MAX_SECTOR_SIZE bytes, so the conversion
     // never fails.
-    buf.into_boxed_slice().try_into().map_err(|_| FatError::Io)
+    buf.into_boxed_slice()
+        .try_into()
+        .map_err(|_| FatError::NoMemory)
 }
 
 /// Parsed FAT filesystem geometry and cached FAT sector.
@@ -206,6 +209,21 @@ impl FatState
     pub fn root_dir_sectors(&self) -> u32
     {
         (u32::from(self.root_entry_count) * 32).div_ceil(u32::from(self.bytes_per_sector))
+    }
+
+    /// The geometry a directory walk reads the volume by
+    /// ([`fat_parse::dir_walk::walk`]).
+    pub fn dir_layout(&self) -> DirLayout
+    {
+        DirLayout {
+            fat_type: self.fat_type,
+            sectors_per_cluster: self.sectors_per_cluster,
+            bytes_per_sector: self.bytes_per_sector,
+            data_start_sector: self.data_start_sector,
+            total_clusters: self.total_clusters,
+            root_dir_start: self.root_dir_start(),
+            root_dir_sectors: self.root_dir_sectors(),
+        }
     }
 
     /// The sectors of the FAT16 fixed root directory, in order (none on

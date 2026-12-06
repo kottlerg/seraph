@@ -12,7 +12,9 @@
 //! ([`FreeRunScan`]), bounds cluster numbers to the data region
 //! ([`is_data_cluster`]), locates, reads and writes FAT entries
 //! ([`fat_entry_location`], [`read_fat_entry`], [`write_fat_entry`]),
-//! places a file offset in its cluster chain ([`file_position`]), walks a
+//! walks a directory's sectors and tells a name it does not hold from a read
+//! or a chain it could not follow ([`dir_walk::walk`], through the driver's
+//! I/O), places a file offset in its cluster chain ([`file_position`]), walks a
 //! file write's sectors and gathers them into runs of contiguous sectors
 //! ([`file_write::write_range`], through the driver's I/O), resumes a
 //! sequential reader's chain walk ([`walk_start`]) and sizes its cache fills
@@ -40,6 +42,7 @@ extern crate alloc;
 
 use core::num::{NonZeroU8, NonZeroU32, NonZeroU64};
 
+pub mod dir_walk;
 pub mod file_write;
 pub mod node_slab;
 pub mod page_index;

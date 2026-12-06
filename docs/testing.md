@@ -2441,10 +2441,12 @@ cargo xtask run --arch <arch> --runs 1 --timeout 900 \
 cargo xtask run --arch <arch> --runs 1 --timeout 900 \
     --second-disk disk-data.img --second-disk-shared-line --test-devices \
     --require '\[virtio-blk\] interrupt: first delivery on the wired line'
-# riscv64 only: the shared-line boot at two NUMA nodes
+# riscv64 only: the shared-line boot at two NUMA nodes, which also runs svctest's
+# memmgr_numa_refill phase
 cargo xtask run --arch riscv64 --runs 1 --timeout 900 --cpus 4 --numa-nodes 2 --mem 1024 \
     --second-disk disk-data.img --second-disk-shared-line --test-devices \
-    --require '\[virtio-blk\] interrupt: first delivery on the wired line'
+    --require '\[virtio-blk\] interrupt: first delivery on the wired line' \
+    --require '\[svctest\] numa refill nodes=2 local'
 cargo xtask mkdisk --arch <arch> --repack-only
 cp disk.img target/xtask/second-disk.img
 cargo xtask run --arch <arch> --runs 1 --timeout 900 \

@@ -101,6 +101,7 @@ pub fn dispatch(role: &str)
     phases::restore::reentry_main(role);
     phases::swap::reentry_main(role);
     phases::swap_commit::reentry_main(role);
+    phases::numa_refill::reentry_main(role);
     phases::unmount::reentry_main(role);
     phases::pwrmgr::reentry_main(role);
     phases::pstore_writer::reentry_main(role);

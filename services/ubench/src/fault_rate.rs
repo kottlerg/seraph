@@ -66,7 +66,15 @@ const SPAN_ANSWER_BYTES: usize = 17;
 const CHUNK_PAGES: u64 = 16;
 
 /// Chunks each process faults per window, each the first touch of a chunk of
-/// a region registered for that window.
+/// a region registered for that window. At one CPU it is at most half the
+/// receive thread's run cache, `CACHE_CHUNKS_MAX` (32) in
+/// `services/memmgr/free-pool/src/pool/cache.rs`, which the untimed region
+/// replacement fills, so a window draws its chunks from the cache and refills
+/// none: the one-CPU line measures demand faults served from the caches. A
+/// 17th chunk would put a refill, whose selection from the pool follows the
+/// pool's layout, in every window, and `line` fails the one-CPU line when
+/// the windows held a refill (`services/memmgr/docs/memory-pool.md` § Per-CPU
+/// caches).
 const CHUNKS: u64 = 16;
 
 /// Untimed windows before the timed ones.
@@ -206,6 +214,10 @@ fn line(counters: &Counters, cpus: u32, procs: u32) -> Outcome
             measured.spans.mean_span_us()
         )
     })?;
+    if cpus == 1
+    {
+        no_refill(&measured.holds)?;
+    }
     let mut samples = measured.samples;
     report(
         "fault_rate",
@@ -254,6 +266,26 @@ fn line(counters: &Counters, cpus: u32, procs: u32) -> Outcome
     }
     log_spans(&measured.spans, cpus, procs);
     Ok(())
+}
+
+/// Fails when the timed windows held a refill of memmgr's run cache: at one
+/// CPU each window draws its [`CHUNKS`] from the receive thread's full cache,
+/// and a refill would put the pool's selection, whose cost follows the pool's
+/// layout, in the gated line.
+fn no_refill(holds: &[KindHolds; HOLD_KINDS.len()]) -> Outcome
+{
+    let refills = HOLD_KINDS
+        .iter()
+        .zip(holds)
+        .find(|((kind, _), _)| *kind == "refill")
+        .map_or(0, |(_, held)| held.holds);
+    if refills == 0
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "the timed windows held {refills} refill holds of memmgr's ledger lock: {CHUNKS} chunks a window exceed half the receive thread's run cache"
+    ))
 }
 
 /// The observer: once every process registered its first region, calibrate

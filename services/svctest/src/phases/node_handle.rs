@@ -284,8 +284,9 @@ fn class_refusals(node: u64)
     }
 }
 
-/// A sub-node made under `node` with a max above `node`'s takes what
-/// `node` has left; its handle.
+/// A sub-node made under the unused `node` with a max above `node`'s
+/// charges `node` a page for its slots and takes what `node` has left
+/// after it; its handle.
 fn sub_node_clamped(node: u64) -> u64
 {
     let reply = expect(
@@ -296,16 +297,21 @@ fn sub_node_clamped(node: u64) -> u64
         "NODE_CREATE",
     );
     assert_eq!(
+        node_usage(node, "NODE_QUERY_USAGE after NODE_CREATE"),
+        (1, SUB_NODE_MAX, 1),
+        "NODE_CREATE: the sub-node's slots did not charge its parent a page"
+    );
+    assert_eq!(
         reply.word(0),
-        SUB_NODE_MAX,
-        "NODE_CREATE: the sub-node's max was not clamped to its parent's"
+        SUB_NODE_MAX - 1,
+        "NODE_CREATE: the sub-node's max was not clamped to what its parent had left"
     );
     handle_of(&reply, "NODE_CREATE")
 }
 
 /// Zero bits, a missing registrant and a node handle as the registrant are
-/// refused; a max set at the usage of the unused node `node` signals its limit
-/// event.
+/// refused; a max set at the usage of `node`, the page its sub-node's slots
+/// hold, signals its limit event.
 fn limit_on_set_max(node: u64)
 {
     let (sig, notify) = notification();
@@ -337,16 +343,17 @@ fn limit_on_set_max(node: u64)
         assert_eq!(refused.label, memmgr_errors::INVALID_ARGUMENT, "{what}");
     }
     register_limit(node, notify, "NODE_REGISTER_LIMIT of the sub-node");
+    let (_, _, used) = node_usage(node, "NODE_QUERY_USAGE before NODE_SET_MAX");
     let reply = expect(
         node,
         memmgr_labels::NODE_SET_MAX,
-        &[0],
+        &[used],
         memmgr_errors::SUCCESS,
         "NODE_SET_MAX to the usage",
     );
     assert_eq!(
         reply.word(0),
-        0,
+        used,
         "NODE_SET_MAX to the usage took another max"
     );
     await_limit(sig, "NODE_SET_MAX to the usage");
@@ -767,38 +774,12 @@ fn await_raised(own: u64) -> !
     exit(CHILD_NOT_RAISED);
 }
 
-/// Take contiguous grants until the child's subtree reaches `max`. Each
-/// grant asks for [`FILL_GRANT_PAGES`] pages, or what is left under the max,
-/// and for half as many after memmgr finds no run so long. A grant refused
-/// with `LIMIT` before the subtree reaches the max fails the fill.
+/// Take contiguous grants of [`FILL_GRANT_PAGES`] pages until the child's
+/// subtree reaches `max` ([`budget::fill_to`]).
 fn fill_to(max: u64)
 {
-    use std::process::exit;
-
-    let mut ask = FILL_GRANT_PAGES;
-    for _ in 0..FILL_MAX_GRANTS
+    if budget::fill_to(max, FILL_GRANT_PAGES, FILL_MAX_GRANTS).is_err()
     {
-        let Some((_, _, subtree)) = budget::memory_usage()
-        else
-        {
-            exit(CHILD_USAGE_QUERY_FAILED)
-        };
-        if subtree >= max
-        {
-            return;
-        }
-        let Ok(pages) = u32::try_from(ask.min(max.saturating_sub(subtree)))
-        else
-        {
-            exit(CHILD_FILL_FAILED)
-        };
-        match crate::phases::memmgr::try_request_contiguous(pages)
-        {
-            Ok(_) =>
-            {}
-            Err(label) if label != memmgr_errors::LIMIT && ask > 1 => ask /= 2,
-            Err(_) => exit(CHILD_FILL_FAILED),
-        }
+        std::process::exit(CHILD_FILL_FAILED);
     }
-    exit(CHILD_FILL_FAILED);
 }

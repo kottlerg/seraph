@@ -59,7 +59,7 @@ use crate::qemu::{
     Execution, Firmware, GdbMode, InterruptRemapping, Iommu, QemuDisplay, QemuLaunchSpec, RiscvMmu,
     RiscvZkr, X86Paging, X86ShadowStack, build_qemu_argv_for, validate_sysroot_for_launch,
 };
-use crate::qemu_gdb::{Span, Stub, field_hex, function_path, le_hex};
+use crate::qemu_gdb::{Span, Stub, bytes_hex, field_hex, function_path, le_hex, spin_instruction};
 use crate::socket_dir::SocketDir;
 use crate::util::{require_tool, step};
 
@@ -632,27 +632,6 @@ fn instruction_align(arch: Arch) -> usize
         Arch::X86_64 => 1,
         Arch::Riscv64 => 2,
     }
-}
-
-/// A jump to itself, as it lies in memory, of the halt instruction's length
-/// or shorter: `jmp .` (`EB FE`) on x86-64, `j .` (`jal x0, 0`) on riscv64.
-fn spin_instruction(arch: Arch) -> &'static [u8]
-{
-    match arch
-    {
-        Arch::X86_64 => &[0xEB, 0xFE],
-        Arch::Riscv64 => &[0x6F, 0x00, 0x00, 0x00],
-    }
-}
-
-/// `bytes` as the remote protocol's hex.
-fn bytes_hex(bytes: &[u8]) -> String
-{
-    use std::fmt::Write as _;
-    bytes.iter().fold(String::new(), |mut s, b| {
-        let _ = write!(s, "{b:02x}");
-        s
-    })
 }
 
 /// Move the CPU with hardware id `hw_id` from the idle loop's halt to

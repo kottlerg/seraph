@@ -106,10 +106,14 @@ pub struct ProcessRecord
     pub budget: NodeIdx,
 }
 
-/// A record's region-id sequence, its no-lend mark and its dying mark, in
-/// one word so the record stays within the slot size: the low 62 bits hold
-/// the id the record's next grant takes; bit 63 the no-lend mark, set when
-/// the process declared itself undebuggable, after which no eviction lends a
+/// A record's region-id sequence, its count of grants being zeroed, its
+/// no-lend mark and its dying mark, in one word so the record stays within
+/// the slot size: the low 48 bits hold the id the record's next grant takes;
+/// bits 48 to 61 the count of its grants whose runs are out of the pool and on
+/// no frame list while their zero runs ([`crate::Ledger::charge_in_flight`]),
+/// which keeps the record through its teardown until each has ended
+/// ([`crate::Ledger::teardown`]); bit 63 the no-lend mark, set when the
+/// process declared itself undebuggable, after which no eviction lends a
 /// chunk of it ([`crate::Ledger::mark_no_lend`]); and bit 62 the dying mark,
 /// set when its teardown begins, after which no lookup but the teardown's
 /// finds the record ([`crate::Ledger::begin_teardown`]).
@@ -124,31 +128,77 @@ impl RegionIds
     /// The dying mark's bit.
     const DYING: u64 = 1 << 62;
 
-    /// A new record's: its first grant takes id 1, and it is not marked.
+    /// The lowest bit of the count of grants being zeroed.
+    const ZEROING_SHIFT: u32 = 48;
+
+    /// The bits of the sequence.
+    const SEQUENCE: u64 = (1 << Self::ZEROING_SHIFT) - 1;
+
+    /// The most grants of one record whose zero runs at once: the count's 14
+    /// bits, below the dying mark.
+    pub const ZEROING_MAX: u64 = (Self::DYING >> Self::ZEROING_SHIFT) - 1;
+
+    /// A new record's: its first grant takes id 1, no grant of it is being
+    /// zeroed, and it is not marked.
     pub const FIRST: Self = Self(1);
 
     /// A spent sequence, not marked: its next grant is refused.
-    pub const SPENT: Self = Self(Self::DYING - 1);
+    pub const SPENT: Self = Self(Self::SEQUENCE);
 
     /// The id the record's next grant takes.
     #[must_use]
     pub const fn next(self) -> u64
     {
-        self.0 & !(Self::NO_LEND | Self::DYING)
+        self.0 & Self::SEQUENCE
     }
 
-    /// The sequence past one grant, its marks kept; `None` when it is spent,
-    /// the next id reaching the dying mark's bit.
+    /// The sequence past one grant, its count and marks kept; `None` when it
+    /// is spent, the next id leaving the sequence's bits.
     #[must_use]
     pub const fn advanced(self) -> Option<Self>
     {
         match self.next().checked_add(1)
         {
-            Some(id) if id < Self::DYING =>
-            {
-                Some(Self((self.0 & (Self::NO_LEND | Self::DYING)) | id))
-            }
+            Some(id) if id <= Self::SEQUENCE => Some(Self((self.0 & !Self::SEQUENCE) | id)),
             _ => None,
+        }
+    }
+
+    /// How many grants of the record are being zeroed.
+    #[must_use]
+    pub const fn zeroing(self) -> u64
+    {
+        (self.0 >> Self::ZEROING_SHIFT) & Self::ZEROING_MAX
+    }
+
+    /// The same, with one more grant being zeroed; `None` at
+    /// [`Self::ZEROING_MAX`].
+    #[must_use]
+    pub const fn zero_begun(self) -> Option<Self>
+    {
+        if self.zeroing() < Self::ZEROING_MAX
+        {
+            // Below `ZEROING_MAX`, the count's increment stays in its bits.
+            Some(Self(self.0.wrapping_add(1 << Self::ZEROING_SHIFT)))
+        }
+        else
+        {
+            None
+        }
+    }
+
+    /// The same, with one grant fewer being zeroed; unchanged with none.
+    #[must_use]
+    pub const fn zero_ended(self) -> Self
+    {
+        if self.zeroing() > 0
+        {
+            // Above zero, the count's decrement stays in its bits.
+            Self(self.0.wrapping_sub(1 << Self::ZEROING_SHIFT))
+        }
+        else
+        {
+            self
         }
     }
 
@@ -543,16 +593,24 @@ const REGION_PROT_MASK: u64 = 0xFFFF_FFFF;
 /// The bit of a region node's attribute word set for [`Evict::Never`].
 const REGION_NO_EVICT: u64 = 1 << 32;
 
+/// The bit of a region node's attribute word set once an `UNREGISTER_REGION`
+/// call has cut its top and left the rest for the calls after it
+/// ([`RegionNode::unregistering`]).
+const REGION_UNREGISTERING: u64 = 1 << 33;
+
 /// The bit of a region node's attribute word at which its level in the region
 /// tree starts: a level is at most 65, for the at most `2^64` nodes a tree can
 /// hold, which the 8 bits above fit.
 const REGION_LEVEL_SHIFT: u32 = 56;
 
-// Every protection bit a region takes, and the eviction bit, lie below the
-// level.
+// Every protection bit a region takes, the eviction bit and the unregistering
+// bit lie below the level, each apart from the others.
 const _: () = assert!(
     (MAP_READ | MAP_WRITABLE | MAP_EXECUTABLE) & !REGION_PROT_MASK == 0
+        && REGION_NO_EVICT & REGION_PROT_MASK == 0
+        && REGION_UNREGISTERING & (REGION_PROT_MASK | REGION_NO_EVICT) == 0
         && REGION_NO_EVICT < 1 << REGION_LEVEL_SHIFT
+        && REGION_UNREGISTERING < 1 << REGION_LEVEL_SHIFT
 );
 
 impl RegionNode
@@ -598,6 +656,23 @@ impl RegionNode
     pub const fn set_len(&mut self, len: u64)
     {
         self.len = len;
+    }
+
+    /// Whether an `UNREGISTER_REGION` call has cut the region's top and left
+    /// the rest for the calls after it: the region then takes only those calls
+    /// and faults, and no resize or discard
+    /// (services/memmgr/docs/ipc-interface.md § Label 9).
+    #[must_use]
+    pub const fn unregistering(&self) -> bool
+    {
+        self.attrs & REGION_UNREGISTERING != 0
+    }
+
+    /// Mark the region as one an `UNREGISTER_REGION` call has begun to cut
+    /// ([`Self::unregistering`]).
+    pub const fn mark_unregistering(&mut self)
+    {
+        self.attrs |= REGION_UNREGISTERING;
     }
 
     /// Set the region, before the node is in a tree.
@@ -1414,6 +1489,7 @@ impl<S: SlotStore> Arena<S>
             subtree: self.count(idx, Count::Subtree),
             resident: self.count(idx, Count::Resident),
             resident_committed: self.count(idx, Count::ResidentCommitted),
+            meta: self.count(idx, Count::Meta),
         }
     }
 
@@ -1651,13 +1727,15 @@ impl ArenaLayout
 pub(crate) mod test_store
 {
     use core::cell::UnsafeCell;
+    use core::sync::atomic::{AtomicU64, Ordering};
 
     use super::{NodeIdx, Slot, SlotStore, VACANT};
 
     /// Slots in cells, so [`SlotStore::slot_ptr`] may hand out a pointer
-    /// that is written through.
+    /// that is written through, and the count of slots read whole
+    /// ([`SlotStore::read`]), which the tests that bound a walk read.
     #[derive(Default)]
-    pub struct VecStore(pub Vec<UnsafeCell<Slot>>);
+    pub struct VecStore(pub Vec<UnsafeCell<Slot>>, pub AtomicU64);
 
     impl VecStore
     {
@@ -1689,6 +1767,7 @@ pub(crate) mod test_store
     {
         unsafe fn read(&self, idx: NodeIdx) -> Slot
         {
+            self.1.fetch_add(1, Ordering::Relaxed);
             // SAFETY: the arena writes a slot whole only through `&mut self`,
             // and its counters only as atomics, which a read does not race.
             unsafe { *self.0[usize::try_from(idx).unwrap()].get() }
@@ -1916,6 +1995,7 @@ mod tests
             subtree: 2,
             resident: 3,
             resident_committed: 4,
+            meta: 5,
         };
         let c = arena.alloc(Node::Cells(cells), NODE_NULL).unwrap();
         // Each counter reads where the slot written whole put it.

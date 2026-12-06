@@ -474,7 +474,7 @@ Options:
       --arch <ARCH>              Target architecture of a case or a cell (default: `x86_64`) [possible values: x86_64, riscv64]
       --cpus <CPUS>              Number of vCPUs a case's boots expose to the guest (QEMU -smp; default: 4)
       --mem <MEM>                Guest memory size in MiB of a case's boots (QEMU -m; default: 512)
-      --cause <CAUSE>            The `shutdown` case's causes, one boot each (default: every cause the architecture has). Repeatable, or comma-separated [possible values: reboot, power-button, memmgr, procmgr, procmgr-reaper, svcmgr, devmgr, vfsd, logd]
+      --cause <CAUSE>            The `shutdown` case's causes, one boot each (default: every cause the architecture has). Repeatable, or comma-separated [possible values: reboot, power-button, memmgr, memmgr-loop, memmgr-deadlock, procmgr, procmgr-reaper, svcmgr, devmgr, vfsd, logd]
       --port <PORT>              The `debug-port` case's host TCP port for the debug port; without it, a port free on `127.0.0.1` when each boot starts
       --gdb <GDB>                The host GDB the `debug-port` case runs, which must debug the architecture (default: `gdb`)
       --release                  Build the bootloader the `signing` case revokes under, or the `rollback` case raises the floor with, in release mode, as the sysroot's was built (default: debug)
@@ -547,15 +547,17 @@ Options:
           The `shutdown` case's causes, one boot each (default: every cause the architecture has). Repeatable, or comma-separated
 
           Possible values:
-          - reboot:         pwrmgr's `REBOOT`, which the `reboot` fixture sends: QMP's reason `guest-reset`
-          - power-button:   The ACPI power button, pressed over QMP (`x86_64` only)
-          - memmgr:         The death of a memmgr receive thread other than the main one, in an allocation
-          - procmgr:        The death of a procmgr request worker, in a create
-          - procmgr-reaper: The death of procmgr's reaper thread, in a reap
-          - svcmgr:         The death of svcmgr's main thread
-          - devmgr:         The permanent death of devmgr's main thread
-          - vfsd:           The permanent death of vfsd's main thread
-          - logd:           The permanent death of logd's main thread: once per restart its budget allows and once more
+          - reboot:          pwrmgr's `REBOOT`, which the `reboot` fixture sends: QMP's reason `guest-reset`
+          - power-button:    The ACPI power button, pressed over QMP (`x86_64` only)
+          - memmgr:          The death of a memmgr receive thread other than the main one, in an allocation
+          - memmgr-loop:     A memmgr thread wedged in a loop with no exit under its ledger lock, which its run limit ends
+          - memmgr-deadlock: memmgr's ledger lock deadlocked, which the run limit of a thread that spins on it ends
+          - procmgr:         The death of a procmgr request worker, in a create
+          - procmgr-reaper:  The death of procmgr's reaper thread, in a reap
+          - svcmgr:          The death of svcmgr's main thread
+          - devmgr:          The permanent death of devmgr's main thread
+          - vfsd:            The permanent death of vfsd's main thread
+          - logd:            The permanent death of logd's main thread: once per restart its budget allows and once more
 
       --port <PORT>
           The `debug-port` case's host TCP port for the debug port; without it, a port free on `127.0.0.1` when each boot starts

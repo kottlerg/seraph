@@ -690,7 +690,11 @@ profiles. [core/kernel/docs/hot-path-account.md](../core/kernel/docs/hot-path-ac
 A one-CPU count gates only when its timed window does not idle. While every vCPU idles, the
 guest's clock follows the host's time, so a window that idles counts host time, which no band
 bounds: one blocked on a device completion, which arrives at host time, counts the host's I/O
-latency, and one waiting on a timer counts the host time its idle took. `fsbench.write`, which
+latency, and one waiting on a timer counts the host time its idle took. Every launch has QEMU drop
+the guest's flushes of its disks ([xtask/README.md](../xtask/README.md#attached-devices)
+§ Attached devices), so in either mode a write's latency is QEMU's emulation of the request and its
+copy into the host's page cache, and holds none of the host disk's flush latency, which moves with
+the host's storage and not with the system's code. `fsbench.write`, which
 writes through the filesystem's page cache to the disk, is such a benchmark at every size, and is
 reported, not gated; a regression of the write path's instructions shows in the cell's report and
 in host mode, not as a failure. `fsbench.read` gates: its untimed open, fixture check and warm-up
@@ -820,7 +824,7 @@ host time under icount too. `bench-check` on each set gives each measurement's l
 the bound compares the two sets' `fsbench.write` lines at 4 KiB and 64 KiB. An icount set's report
 also fails on the four-CPU baselines no run of it measured; its table still gives the one-CPU
 values. The frame-path reads of 4 KiB and 64 KiB, which reach no device, are the control: under
-icount their lowest p50s differ by less than 0.01% between the sets. The count of a smaller
+icount their lowest p50s differ by at most 0.05% between the sets. The count of a smaller
 frame-path read can move by tens of instructions from boot to boot, with the order of earlier
 host-timed events (above), so the control is those two rows alone.
 
@@ -1008,7 +1012,8 @@ service carries a hook that could make it die, so `cargo xtask test shutdown --c
 <cause>[,<cause>...] [--arch]` (both arches; the causes memmgr, procmgr, procmgr-reaper, svcmgr,
 devmgr, vfsd and logd) kills each one from outside the guest, one boot per cause, by moving one of
 its threads to program counter 0, which no process maps; the thread's instruction fetch faults, and
-the fault is terminal. Two routes reach the thread:
+the fault is terminal. Two more causes, memmgr-loop and memmgr-deadlock, wedge memmgr instead
+(below). Two routes reach the thread:
 
 - **The GDB stub service**, for the services procmgr creates: svcmgr, devmgr, vfsd and logd. The
   command stages the stub naming the target, as `run --debug-target` stages it, and boots with the
@@ -1048,16 +1053,33 @@ the fault is terminal. Two routes reach the thread:
   binary's, since another process can run code at the same address, moves that CPU's program
   counter, removes the breakpoint, and resumes the VM.
 
+A memmgr that is alive and serves nothing is system death too, which the run limit on each of its
+threads detects ([supervision.md § Core Set and System
+Death](supervision.md#core-set-and-system-death)). The causes `memmgr-loop` and `memmgr-deadlock`
+wedge memmgr through QEMU's gdbstub, at the breakpoint on `memmgr::admit` that memmgr's kill uses,
+which runs under memmgr's ledger lock, but taking a stop on any memmgr thread, the main one
+included, so a boot of 1 CPU has one. `memmgr-loop` writes a jump to itself (`jmp .` on x86-64, `j
+.` on riscv64) at the stopped program counter, so that thread runs in place for ever holding the
+lock. `memmgr-deadlock` adds one to the ticket dispenser of the lock's exclusive side, at the
+address of `memmgr::LEDGER` in the binary's symbol table, so every later exclusive taker spins in
+the lock's own code for ever, waiting for a ticket no thread holds; a shared taker still passes, but
+the first request or fault that takes the lock exclusively wedges its thread. Either way a memmgr
+thread runs without blocking or yielding until its run limit faults it, and its end is memmgr's
+death. The image carries nothing of either: the wedge is a write the host makes.
+
 A boot passes when, after the kill, QMP's `SHUTDOWN` event gives reason `guest-shutdown` and QEMU
-exits on its own within two minutes. The paths it covers are pwrmgr's core-death power-off for
-memmgr, procmgr and svcmgr (the core-death queue, and the address-space observer for a procmgr
+exits on its own within two minutes; a wedge boot passes only when the event comes at least 4 s
+after the wedge, a second under memmgr's 5 s run limit for what the wedged thread had counted
+before it and for the guest's clock running apart from the host's, so a fault the wedge itself
+made at once does not pass for the run limit. The paths it covers are pwrmgr's core-death power-off
+for memmgr, procmgr and svcmgr (the core-death queue, and the address-space observer for a procmgr
 thread other than the main one; [supervision.md § Observing the Core
-Set](supervision.md#observing-the-core-set)), and svcmgr's `critical service unrecoverable`
-shutdown through the actuator for devmgr, vfsd and logd. See
-[xtask/README.md § The `shutdown` case](../xtask/README.md#the-shutdown-case) for the command.
-Same boot requirements as the `terminal` case (default boot set, terminal autostarted). In CI they
-run as the `shutdown` case's boots after the reboot boot (after the power-button boot on x86_64)
-inside each `usertest` cell (both arches, both profiles).
+Set](supervision.md#observing-the-core-set)), and svcmgr's `critical service unrecoverable` shutdown
+through the actuator for devmgr, vfsd and logd. See [xtask/README.md § The `shutdown`
+case](../xtask/README.md#the-shutdown-case) for the command. Same boot requirements as the
+`terminal` case (default boot set, terminal autostarted). In CI they run as the `shutdown` case's
+boots after the reboot boot (after the power-button boot on x86_64) inside each `usertest` cell
+(both arches, both profiles).
 
 ### Hardware-reduced power-off
 
@@ -1774,7 +1796,10 @@ surface.
   boots mount. Each entry names the cells that exercise
   it, all of them canonical:
   - block: `virtio-blk-pci`, through the virtio-blk driver, which every svctest and usertest cell
-    reads its disk through;
+    reads its disk through. Every launch has QEMU drop the guest's flushes of its disks
+    ([xtask/README.md](../xtask/README.md#attached-devices) § Attached devices), so a write the
+    device completes is in the host's page cache: no cell tests that a completed write survives a
+    crash of the host, nor what a write costs on storage whose flush is slow;
   - console: the machine's 16550-compatible UART (COM1 on `q35`, the NS16550 on `virt`), through
     the serial driver: the output of every svctest and usertest boot, and the serial receive round
     of the `terminal` case;
@@ -2199,7 +2224,7 @@ the cells of every surface a non-inert line of its own diff is on.
 | Surface | Files, directories, and items | Cells it owes |
 |---|---|---|
 | Shared: devmgr, the VirtIO core, the IRQ delivery path, and the devmgr protocol | `services/devmgr/` and the firmware-table formats it decodes with (`shared/firmware-tables/`), `services/drivers/virtio/core/`, `core/kernel/src/irq.rs`, `core/kernel/src/arch/x86_64/ioapic.rs`, `core/kernel/src/arch/riscv64/aia.rs`, `core/kernel/src/arch/riscv64/aia_encoding.rs`, `core/kernel/src/arch/x86_64/msi.rs`, and `core/kernel/src/arch/x86_64/remap.rs`; the IRQ syscalls (`sys_irq_register`, `sys_irq_ack`, `sys_irq_split`, `sys_irq_msg_alloc`, `sys_irq_route`, and `sys_irq_remap`) and the kernel's Interrupt object (`InterruptObject`); the device-interrupt routing and entry (`route_device_irq`, `unroute_device_irq`, `irq_line_count`, `dispatch_device_irq`, the message-signaled targets' slots (`alloc_message_target`, `free_message_target`, and the slot entry a delivery reads, `slot_entry`), and, on x86_64, `irq_dispatch`, `common_irq_trampoline`, `device_irq_stubs`, `ioapics_into`, `select_ioapics`, and the allocation of the per-CPU device-vector rows the routes and targets take (`init_vector_storage`)); the interrupt-remapping switch and the entries it needs (`set_remap`, `remap_entry`, and `remap_handles`); the interrupt controller's acknowledge, mask, and unmask (by definition alone: `acknowledge`, `mask`, and `unmask` in `core/kernel/src/arch/*/interrupts.rs`); the riscv64 external-interrupt dispatch and claim (`dispatch_external`), the allocation of the IMSIC identity rows the routes and targets take (`init_eid_storage`), and the interrupt id range `SYS_IRQ_REGISTER` admits (`MIN_IRQ_ID` and `MAX_IRQ_ID`); and the devmgr protocol modules, as files (`shared/ipc/src/devmgr_labels.rs`, `shared/ipc/src/devmgr_errors.rs`, `shared/ipc/src/devmgr_dma_labels.rs`, `shared/ipc/src/devmgr_dma_errors.rs`, and `shared/ipc/src/device_info_kind.rs`); and the launchers' IOMMU attachment and the irqchip it decides (`Iommu`, `virtio_property`, `RISCV_IOMMU_DEVICE`, `X86_IOMMU_DEVICE`, `X86_IOMMU_DEVICE_DMA_ONLY`, `InterruptRemapping`, `X86Irqchip`, `X86_MACHINE_SPLIT_IRQCHIP`, and `X86_MACHINE_KVM_IRQCHIP`) | every device cell |
-| Storage-wide: vfsd, the storage protocol, and xtask's disk tooling | `services/vfsd/` (its GPT crate, `services/vfsd/gpt/`, included), the storage statement's crate `shared/storage-statement/`, `xtask/src/disk.rs`, its GPT writer `xtask/src/gpt.rs`, its FAT writer `xtask/src/fat.rs`, and `xtask/src/commands/mkdisk.rs`; the protocol modules between vfsd, the filesystem drivers, and the block drivers, as files (`shared/ipc/src/vfsd_labels.rs`, `shared/ipc/src/vfsd_errors.rs`, `shared/ipc/src/fs_labels.rs`, `shared/ipc/src/fs_errors.rs`, `shared/ipc/src/blk_labels.rs`, and `shared/ipc/src/blk_errors.rs`); and the launchers' disk devices and options (`blk_device`, `check_block_size`, `SecondDisk`, `disk_block_size`, `second_disk` and the `second_disk_*` options, `second_src`, `second_dst`, `second_line`, `DiskLine`, `SecondSlot`, `FIRST_DISK_SLOT`, `SECOND_DISK_SLOT`, `SHARED_LINE_FIRST_DISK_SLOT`, `MOVED_DISK_SLOT`, `first_disk_slot`, `SECOND_DISK_LOCATION`, `BlockSize`, and `split_data`) | every storage cell |
+| Storage-wide: vfsd, the storage protocol, and xtask's disk tooling | `services/vfsd/` (its GPT crate, `services/vfsd/gpt/`, included), the storage statement's crate `shared/storage-statement/`, `xtask/src/disk.rs`, its GPT writer `xtask/src/gpt.rs`, its FAT writer `xtask/src/fat.rs`, and `xtask/src/commands/mkdisk.rs`; the protocol modules between vfsd, the filesystem drivers, and the block drivers, as files (`shared/ipc/src/vfsd_labels.rs`, `shared/ipc/src/vfsd_errors.rs`, `shared/ipc/src/fs_labels.rs`, `shared/ipc/src/fs_errors.rs`, `shared/ipc/src/blk_labels.rs`, and `shared/ipc/src/blk_errors.rs`); and the launchers' disk devices and options (`blk_device`, `drive_arg`, `disk_cache`, `DISK_CACHE_NO_FLUSH`, `check_block_size`, `SecondDisk`, `disk_block_size`, `second_disk` and the `second_disk_*` options, `second_src`, `second_dst`, `second_line`, `DiskLine`, `SecondSlot`, `FIRST_DISK_SLOT`, `SECOND_DISK_SLOT`, `SHARED_LINE_FIRST_DISK_SLOT`, `MOVED_DISK_SLOT`, `first_disk_slot`, `SECOND_DISK_LOCATION`, `BlockSize`, and `split_data`) | every storage cell |
 | virtio-blk | `services/drivers/virtio/blk/` | every storage cell, and no-iommu |
 | fatfs | `services/fs/fat/` | 4kn |
 | virtio-input | `services/drivers/virtio/input/` | no-iommu |
@@ -2278,6 +2303,7 @@ D="$D|acpi_hotplug"
 D="$D|gdb_target(_tick|_worker_step)?|handle_list_processes|handle_detach_process"
 D="$D|restore_crash_bindings|watch_debugger|check_debuggers"
 D="$D|blk_device|check_block_size|SecondDisk|disk_block_size|BlockSize|split_data"
+D="$D|drive_arg|disk_cache|DISK_CACHE_NO_FLUSH"
 D="$D|second_disk(_[a-z_]+)?|second_(src|dst|line)|DiskLine"
 D="$D|(FIRST|SECOND|SHARED_LINE_FIRST|MOVED)_DISK_SLOT|first_disk_slot|SecondSlot"
 D="$D|SECOND_DISK_LOCATION"

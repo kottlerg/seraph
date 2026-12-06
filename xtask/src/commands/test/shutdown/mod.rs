@@ -15,8 +15,13 @@
 //! - `memmgr`, `procmgr`, `procmgr-reaper`, `svcmgr`, `devmgr`, `vfsd`,
 //!   `logd` ([`core_death`]): the death of that core or critical service,
 //!   made from outside the guest, powers it off, reason `guest-shutdown`.
+//! - `memmgr-loop`, `memmgr-deadlock` ([`core_death`]): memmgr wedged from
+//!   outside the guest, alive and serving nothing, in a loop with no exit or
+//!   a deadlock of its ledger lock: its run limit ends the wedged thread,
+//!   whose end is memmgr's death, and the machine powers off, reason
+//!   `guest-shutdown`, no sooner than the limit allows.
 //!
-//! The causes run in that order, each whatever another's outcome, and the
+//! The causes run in [`ShutdownCause`]'s order, each whatever another's outcome, and the
 //! case fails naming the causes that failed. A pure runner: requires a
 //! populated sysroot with the default boot set (terminal and shell) packed.
 
@@ -50,6 +55,8 @@ pub fn run(ctx: &Context, args: &CaseArgs) -> Result<()>
             ShutdownCause::Reboot => reboot::run(ctx, args),
             ShutdownCause::PowerButton => power_button::run(ctx, args),
             ShutdownCause::Memmgr => core_death::run(ctx, args, Target::Memmgr),
+            ShutdownCause::MemmgrLoop => core_death::run(ctx, args, Target::MemmgrLoop),
+            ShutdownCause::MemmgrDeadlock => core_death::run(ctx, args, Target::MemmgrDeadlock),
             ShutdownCause::Procmgr => core_death::run(ctx, args, Target::Procmgr),
             ShutdownCause::ProcmgrReaper => core_death::run(ctx, args, Target::ProcmgrReaper),
             ShutdownCause::Svcmgr => core_death::run(ctx, args, Target::Svcmgr),

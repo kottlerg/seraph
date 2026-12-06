@@ -181,7 +181,8 @@ pub struct MemoryUsage
 {
     /// Pages charged to the caller's budget node (`own_pages`).
     pub own: u64,
-    /// The pages of [`MemoryUsage::own`] not swapped (`resident_pages`).
+    /// The pages of [`MemoryUsage::own`] neither swapped nor charged for metadata
+    /// (`resident_pages`).
     pub resident: u64,
     /// The pages of [`MemoryUsage::own`] memmgr evicted (`swapped_pages`).
     pub swapped: u64,

@@ -384,6 +384,7 @@ enum Pc
         idx: usize,
         stamp: u64,
     },
+    DFifo,
     DUnlock,
     DWHint
     {
@@ -1170,6 +1171,7 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
             | Pc::DHint { .. }
             | Pc::DSlot { .. }
             | Pc::DClaim { .. }
+            | Pc::DFifo
             | Pc::DUnlock
             | Pc::DWHint { .. }
             | Pc::DWSlot { .. }
@@ -1251,7 +1253,8 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
         }
 
         // The drain of ep: the receivers count goes to zero, then every
-        // waiter is claimed under the lock.
+        // waiter is claimed under the lock: the senders, the receivers in the
+        // CPUs' tables, then the queued receivers.
         (Role::Drain { ep, .. }, Pc::Init) =>
         {
             ns.touch(ep);
@@ -1270,10 +1273,6 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
         }
         (Role::Drain { ep, .. }, Pc::DPop) =>
         {
-            for t in core::mem::take(&mut ns.eps[ep].fifo)
-            {
-                ns.claim_thread(t, ep, Claim::Locked);
-            }
             for sender in core::mem::take(&mut ns.eps[ep].senders)
             {
                 ns.agents[sender].pc = Pc::Done;
@@ -1285,7 +1284,7 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
         {
             if k == CPUS
             {
-                Pc::DUnlock
+                Pc::DFifo
             }
             else
             {
@@ -1294,6 +1293,14 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
                     idx: ns.load_hint(a, ep, k),
                 }
             }
+        }
+        (Role::Drain { ep, .. }, Pc::DFifo) =>
+        {
+            for t in core::mem::take(&mut ns.eps[ep].fifo)
+            {
+                ns.claim_thread(t, ep, Claim::Locked);
+            }
+            Pc::DUnlock
         }
         (Role::Drain { ep, .. }, Pc::DSlot { k, idx }) =>
         {

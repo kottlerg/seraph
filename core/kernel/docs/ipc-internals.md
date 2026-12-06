@@ -203,10 +203,12 @@ released after the slot was uncounted: `sys_cap_delete`, a revoke's `dealloc_rev
 releases the waiters of both queues, `DRAIN_BATCH_WAITERS` (16) per hold of `ep.lock`
 (`ipc::drain_in_batches`), with an interrupt window between batches; a waiter not yet released
 stays queued and unclaimed across the gap. For each it dequeues a queued caller, or claims a
-parked receiver (a queued one, else one published in a CPU's table, live or in an untaken transit),
-stamps it `PARK_DISPOSITION_NO_RECEIVER` (a queued fault delivery `FAULT_OUTCOME_NO_RECEIVER`),
-removes a timed park's sleep-list entry, sets `wake_in_flight`, wakes it with
-`enqueue_and_wake`, and republishes `send_nonempty`. The Endpoint's dealloc runs the same drain. A
+parked receiver (one published in a CPU's table, live or in an untaken transit, until a scan of the
+tables finds none, then a queued one, so the receivers one CPU parked and no call took go in
+arrival order), stamps it `PARK_DISPOSITION_NO_RECEIVER` (a queued fault delivery
+`FAULT_OUTCOME_NO_RECEIVER`), removes a timed park's sleep-list entry, sets `wake_in_flight`, wakes
+it with `enqueue_and_wake`, and republishes `send_nonempty`. The Endpoint's dealloc runs the same
+drain. A
 call or receive that reads zero under `ep.lock` queues nothing, so the release whose decrement made
 the count zero finds every earlier waiter. A later release, or the dealloc, finds the waiters not
 yet released, if any, and drains them alongside it: no waiter joins once the count is zero (a

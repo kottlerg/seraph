@@ -1602,6 +1602,11 @@ pub unsafe fn release_waiters(ep: *mut EndpointState)
     // its upcall is dropped): its resume runs the fault helper, which reads
     // `fault_outcome`. A caller or a receiver gets NO_RECEIVER, so its
     // syscall's resume returns the error instead of reading the deposit.
+    // The receivers parked in the CPUs' tables go before the queued ones: a
+    // CPU's slot holds the first receiver of the endpoint to park from that
+    // CPU while it waits, so the receivers one CPU parked and no call took are
+    // released in arrival order. Once a scan finds none, the queue goes first.
+    let mut tables_drained = false;
     let release_next = || {
         // SAFETY: ep is live; ep.lock is held while the drain calls this, and
         // the drain calls it only while a queue holds a waiter.
@@ -1617,21 +1622,33 @@ pub unsafe fn release_waiters(ep: *mut EndpointState)
         }
         else
         {
-            // SAFETY: as above.
-            let queued = unsafe { state.recv.pop() };
-            if queued.is_null()
+            let mut tcb = core::ptr::null_mut();
+            if !tables_drained
             {
                 // SAFETY: as above; hints are the endpoint's.
-                unsafe {
+                tcb = unsafe {
                     state
                         .recv
                         .claim_parked(hints, boot_cpu_count(), recv_parked_of)
-                }
+                };
+                tables_drained = tcb.is_null();
             }
-            else
+            if tcb.is_null()
             {
-                queued
+                // SAFETY: as above.
+                tcb = unsafe { state.recv.pop() };
             }
+            if tcb.is_null()
+            {
+                // A receiver has_waiter saw published after the tables' scan.
+                // SAFETY: as above; hints are the endpoint's.
+                tcb = unsafe {
+                    state
+                        .recv
+                        .claim_parked(hints, boot_cpu_count(), recv_parked_of)
+                };
+            }
+            tcb
         };
         if tcb.is_null()
         {

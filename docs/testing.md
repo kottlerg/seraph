@@ -800,6 +800,15 @@ reference host, and the time one session reads bounds no other host's, so its re
 that a PR's body accounts for, not a check its CI run makes. riscv64 has no host mode: the
 reference host has no riscv64 KVM and no riscv64 hardware.
 
+The reference host is itself a KVM guest, so its CPUs cannot be pinned to cores from inside it, and
+they run slower as more of them are busy, whatever the guest runs: on demand-fault stages that touch
+no data another CPU writes, with the guest unchanged, 8 busy host CPUs slowed them by 7 to 8%
+against 4, and 12 by 11% (#2081). A vCPU that does not halt keeps one host CPU busy, so a host-mode
+comparison of lines measured with different numbers of busy vCPUs, such as a row's variants at
+different thread or process counts (`ubench.fault_scaling threads=`, `ubench.fault_rate procs=`) or
+one row at different CPU counts, includes that slowdown beside what the measured threads cost each
+other in the guest. The slowdown is a property of the reference host, not of the system's code.
+
 A PR states a performance purpose when its body states that its purpose is to make a benchmarked
 path faster, or rests a claim on the time a benchmark measures. Such a PR, unless its changes
 outside Markdown are all inert, owes the host-mode runs above, 5 of each boot, at a head that covers

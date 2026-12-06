@@ -152,7 +152,9 @@ extras: `window_ops=`, the chunks a window backs; `clock_stopped=`; `window_us=`
 elapsed microseconds of a timed window, over every one; and `faults_per_s=`, the sum over the
 processes of each one's chunks per its own mean span over the timed windows, in chunks per second
 ([shared/bench/README.md § Concurrent spans](../../shared/bench/README.md#concurrent-spans)), the
-rate whose ratio between 8 CPUs and 1 judges memmgr's fault path's scaling. The line at one CPU
+rate whose ratio between 8 CPUs and 1 judges memmgr's fault path's scaling, and which in host mode
+includes the reference host's own slowdown at 8 busy CPUs ([docs/testing.md §
+Benchmarks](../../docs/testing.md#benchmarks-bench-cell)). The line at one CPU
 gates like every other; the lines at more report.
 
 `faults_per_s=` is not the window's rate, `window_ops=` × 1000000 / `window_us=`, which counts each

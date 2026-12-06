@@ -1325,11 +1325,16 @@ pub struct PerCpuScheduler
     /// [`dequeue_highest`](Self::dequeue_highest), null when it took no
     /// thread from there, and cleared
     /// ([`record_direct_pass`](Self::record_direct_pass)) where `schedule()`
-    /// switches to a passed thread without a dequeue, so it names `current`
-    /// exactly when the dispatch that made `current` took it from the tail,
-    /// which then runs a turn of its own that its slice bounds. Read under
-    /// `lock` by the tick and a hand-back. Never dereferenced: it is compared
-    /// with a thread.
+    /// switches to a passed thread without a dequeue, and where
+    /// [`set_current_level`](Self::set_current_level) records a level above
+    /// the one recorded (the dispatch flip's or a re-record's read of a raised
+    /// priority), so it names `current` exactly when the dispatch that made
+    /// `current` took it from the tail and no higher level has been recorded
+    /// for it since: it then runs a turn of its own that its slice bounds at
+    /// the quantum the threads behind it counted. Read under `lock` by the
+    /// tick and a hand-back. Every access is this CPU's, with interrupts
+    /// masked, so the clear outside `lock` meets no other access. Never
+    /// dereferenced: it is compared with a thread.
     tail_pick: AtomicPtr<ThreadControlBlock>,
 }
 
@@ -1515,10 +1520,11 @@ impl PerCpuScheduler
     /// advance the clock when `current` runs at a fair level, and report
     /// whether `current` is to be displaced for a due tail thread. It is,
     /// unless it was taken from the tail and runs a turn of its own, which its
-    /// slice bounds: a thread passed ahead of the tail, and one on a caller's
-    /// turn, which the slice does not bound, are displaced into the front
-    /// segment, keeping their turns (core/kernel/docs/scheduler.md
-    /// § Timer-Driven Preemption).
+    /// slice bounds at the quantum it was counted at (`tail_pick`, which a
+    /// raise of its level since the dispatch clears): a thread passed ahead of
+    /// the tail, and one on a caller's turn, which the slice does not bound,
+    /// are displaced into the front segment, keeping their turns
+    /// (core/kernel/docs/scheduler.md § Timer-Driven Preemption).
     ///
     /// # Safety
     /// The caller holds `lock`; `current` is this CPU's running thread.
@@ -2271,8 +2277,21 @@ impl PerCpuScheduler
     /// [`tick_outcome`](Self::tick_outcome) and [`outranked`](Self::outranked).
     /// Called only by this CPU, with interrupts masked, at a dispatch or at
     /// the re-record a stale level forces (see the `current_level` field).
+    ///
+    /// A level above the one recorded ends the tail pick (`tail_pick`): the
+    /// thread the dispatch took from the tail, counted in the due points of the
+    /// threads behind it at the level the dispatch recorded, now runs a longer
+    /// slice than that count, so a due tail displaces it as it does a passed
+    /// thread (core/kernel/docs/scheduler.md § Run Queue Structure, "The due
+    /// point"). Whenever this runs, `tail_pick` names the thread being
+    /// dispatched or running here, or none.
     pub fn set_current_level(&self, level: u8)
     {
+        if level > self.current_level.load(Ordering::Relaxed)
+        {
+            self.tail_pick
+                .store(core::ptr::null_mut(), Ordering::Relaxed);
+        }
         self.current_level.store(level, Ordering::Relaxed);
         self.outranking
             .store(queues_above(level), Ordering::Relaxed);
@@ -4702,6 +4721,88 @@ mod tests
         sched.set_current_level(5);
         assert!(tail(&sched, third));
         assert_eq!(due(third), 15);
+    }
+
+    /// Run `current`, taken from the tail, tick by tick from the slice `slice`
+    /// until its slice expires or a due tail displaces it, and return the
+    /// fair ticks it ran.
+    fn ticks_until_it_leaves(
+        s: &PerCpuScheduler,
+        current: *mut ThreadControlBlock,
+        mut slice: u32,
+    ) -> u32
+    {
+        let mut ran = 0;
+        loop
+        {
+            ran += 1;
+            let (left, expired) = s
+                .tick_outcome(slice)
+                .slice_and_reschedule()
+                .expect("a fair thread's slice is never zero");
+            slice = left;
+            // SAFETY: single-threaded test; current is the running thread.
+            let displaced = unsafe { s.fair_tick(current) } && !expired;
+            if expired || displaced
+            {
+                return ran;
+            }
+        }
+    }
+
+    // Defect caught (#1609, PR #2066's review at 6e4acb4fc): a thread taken
+    // from the tail whose priority was raised before its first tick, read by
+    // the dispatch flip or a re-record, ran the rest of its slice at the raised
+    // level's quantum while the threads behind it counted it at the level it
+    // was dispatched at, and no due tail displaced it, so a thread linked
+    // behind it waited past one turn of the queue its link counted.
+    #[test]
+    fn a_tail_pick_raised_after_its_dispatch_is_displaced_by_a_due_tail()
+    {
+        let sched = PerCpuScheduler::new();
+        let (idle, picked, behind) = (fair_tcb(1), fair_tcb(2), fair_tcb(10));
+        let due = |tcb| {
+            // SAFETY: tcb is a valid TCB this queue links, in a
+            // single-threaded test.
+            unsafe { fair_link(tcb) }.due
+        };
+        sched.set_idle(idle);
+        sched.set_current(idle);
+        sched.set_current_level(syscall::PRIORITY_MIN);
+        assert!(tail(&sched, picked));
+        assert!(tail(&sched, behind));
+        // One turn of the queue at behind's link: picked's 2 ticks.
+        assert_eq!(due(behind), 2);
+        assert_eq!(deq(&sched), picked);
+        sched.set_current(picked);
+        // The dispatch flip reads a priority raised to 20 since the dequeue;
+        // picked carries a slice of 20 from a turn at 20 before it was lowered.
+        sched.set_current_level(20);
+        let ran = ticks_until_it_leaves(&sched, picked, 20);
+        // It leaves at the tick past behind's due point: one turn and a tick.
+        assert_eq!(ran, 3);
+        assert_eq!(deq(&sched), behind);
+
+        // Not raised, it keeps its turn of its own, which its slice bounds at
+        // the quantum behind counted, and leaves at its expiry.
+        let (picked, behind) = (fair_tcb(2), fair_tcb(10));
+        sched.set_current(idle);
+        assert!(tail(&sched, picked));
+        assert!(tail(&sched, behind));
+        assert_eq!(deq(&sched), picked);
+        sched.set_current(picked);
+        sched.set_current_level(2);
+        assert!(core::ptr::eq(
+            sched.tail_pick.load(Ordering::Relaxed),
+            picked
+        ));
+        assert_eq!(ticks_until_it_leaves(&sched, picked, 20), 2);
+        // Lowered, it runs less than it was counted at, and keeps its turn.
+        sched.set_current_level(1);
+        assert!(core::ptr::eq(
+            sched.tail_pick.load(Ordering::Relaxed),
+            picked
+        ));
     }
 
     // Defect caught (#1609, the x86_64 ktest boot of PR #2044 at 902789828,

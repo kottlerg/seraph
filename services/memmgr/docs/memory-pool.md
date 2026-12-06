@@ -647,7 +647,9 @@ carved from its own pool:
   array of slot indices in the thread's own state, so a draw from it finds its slot with no read or
   write of any other. A cached slot is off the free list and counts as allocated. In its turn's tail
   ([Receive loop](#receive-loop)), a thread whose cache holds fewer than `SLOT_CACHE_MARK` (6) slots
-  refills it from the free list: at `NORMAL` the arena grows first when too few slots are free, and
+  refills it from the free list, and so does one whose turn handled a request other than a fault
+  and whose cache holds fewer than `SLOT_CACHE_SLOTS` (12) ([Per-CPU caches](#per-cpu-caches),
+  Refill): at `NORMAL` the arena grows first when too few slots are free, and
   at any other level the cache takes only the slots already free, so the pages a growth takes stay
   with the pool. The mark is the most a stream's window takes from the cache, `WINDOW_MAX` /
   `DEMAND_CHUNK_PAGES` + `SLOT_CACHE_LEVELS` (2 + 4): a leaf for each chunk of the window, and,
@@ -950,12 +952,20 @@ without one, and its faults take every run from the pool.
   128 (`free_pool::cache_bound`), so all the caches together hold at most a 128th of the pool. A
   pool of fewer than 128 chunks for each receive thread caches nothing.
 - **Refill.** After the pressure step of a turn that ends at `NORMAL` (§ Receive loop), a thread
-  whose cache holds half its bound or fewer refills it. The reply goes first, alone, and the level
-  is read again past it, the refill made only at `NORMAL` still. Under G, one run of the cache's
-  room leaves the pool, counted as cached, the room halved until a run covers it; with G released,
-  the run is split into chunk runs; under G again, they are filed on the cache. The run is at most
-  what leaves the level at `NORMAL` (`free_pool::normal_room`): of the free pages outside
-  `promised`, the low threshold or one page above the growth floor, whichever is more, stays
+  refills its cache when it holds fewer than half its bound, in a turn that served a fault or
+  received nothing, or fewer than its bound, in a turn that handled any other request
+  (`free_pool::CacheFill`). Faults are memmgr's latency path, and a request turn holds the
+  exclusive section for its request anyway, so refills are prepaid there: faults drawn from full
+  caches take half the bound before one of them pays for a refill, its run's selection from the
+  pool included, and a burst that draws no more pays for none. Faults with no other request
+  between them still refill below half the bound, each refill as large as the cache's room, so
+  their refills are as many as before. A turn that received nothing keeps the fault's mark, since
+  a bounded wait's end, which follows host time, sets when it runs. The reply goes first, alone,
+  and the level is read again past it, the refill made only at `NORMAL` still. Under G, one run of
+  the cache's room leaves the pool, counted as cached, the room halved until a run covers it; with G
+  released, the run is split into chunk runs; under G again, they are filed on the cache. The run
+  is at most what leaves the level at `NORMAL` (`free_pool::normal_room`): of the free pages
+  outside `promised`, the low threshold or one page above the growth floor, whichever is more, stays
   selectable, so a refill takes no page a committed region is promised and none of the growth floor.
   A run that covers the chunks from its first 64 KiB-aligned physical address is preferred, when
   that room holds the pages below that address too: the refill then takes those pages with it,
@@ -1103,9 +1113,11 @@ would bind it to this thread for as long as the step's work lasts, when the next
 have taken it from the queue (IPC Design § Multi-threaded servers). The checks are: a dropped handle
 state with a holder left to tell, or an object queued for retirement; a job slot marked done, or a
 clock slice due (the clock runs and `SWEEP_INTERVAL_US` has passed since the last); a change of the
-level or an opening of the draw room, or a pressure pass still running; a cache at half its bound or
-below at `NORMAL`; a slot cache below its mark at `NORMAL` with too few free arena slots to fill it,
-whose work is the arena's growth; the headroom or the growth budget low enough to call for a top-up.
+level or an opening of the draw room, or a pressure pass still running; a cache below its refill
+mark at `NORMAL` (§ Per-CPU caches, Refill); a slot cache below its refill mark at `NORMAL`
+(§ Metadata Arena: `SLOT_CACHE_MARK` after a fault or no request, `SLOT_CACHE_SLOTS` after another
+request) with too few free arena slots to fill it, whose work is the arena's growth; the headroom
+or the growth budget low enough to call for a top-up.
 A reply that rides the receive therefore waits behind the request's own handling and, past it, only
 these checks (an atomic
 load per job slot, a clock read while the clock runs, after an exclusive hold the three `cap_info`

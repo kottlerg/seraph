@@ -31,7 +31,7 @@ use crate::arena::{Arena, NODE_NULL, Node, NodeIdx, SlotStore};
 
 mod cache;
 
-pub use cache::{CACHE_CHUNKS_MAX, CACHE_POOL_SHARE, Refill, RefillRuns, cache_bound};
+pub use cache::{CACHE_CHUNKS_MAX, CACHE_POOL_SHARE, CacheFill, Refill, RefillRuns, cache_bound};
 
 /// Runs one grant reply can carry: the IPC reply-side cap-slot capacity.
 pub const MAX_GRANT_RUNS: usize = MSG_CAP_SLOTS_MAX;

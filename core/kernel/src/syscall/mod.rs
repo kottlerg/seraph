@@ -1681,14 +1681,17 @@ unsafe fn pin_checked(
         !crate::arch::current::interrupts::are_enabled(),
         "pin_checked: a lookup's read section runs with interrupts masked"
     );
-    // SAFETY: syscall context (contract): the per-CPU current thread is
-    // installed.
-    let tcb = unsafe { current_tcb() };
-    debug_assert!(
-        // SAFETY: a non-null current TCB is the running thread's, live.
-        !tcb.is_null() && cspace == unsafe { (*tcb).cspace },
-        "pin_checked: the CSpace is the running thread's"
-    );
+    #[cfg(debug_assertions)]
+    {
+        // SAFETY: syscall context (contract): the per-CPU current thread is
+        // installed.
+        let tcb = unsafe { current_tcb() };
+        debug_assert!(
+            // SAFETY: a non-null current TCB is the running thread's, live.
+            !tcb.is_null() && cspace == unsafe { (*tcb).cspace },
+            "pin_checked: the CSpace is the running thread's"
+        );
+    }
     let index = syscall::cap_handle_index(handle);
     let generation = syscall::cap_handle_gen(handle);
     // SAFETY: cspace is the running thread's bound CSpace (contract), live for
@@ -1708,20 +1711,36 @@ unsafe fn pin_checked(
             slot.header().exit();
             found
         }
-        Entry::Stale(word) => Snapshot::read(slot, word, generation, tag, required),
-        Entry::Locked =>
-        {
-            let lock = &cs.lock;
-            // SAFETY: lock_raw pairs with the unlock_raw below.
-            let saved = unsafe { lock.lock_raw() };
-            let found = Snapshot::read(slot, slot.word(), generation, tag, required);
-            found.pin();
-            // SAFETY: paired with the lock_raw above.
-            unsafe { lock.unlock_raw(saved) };
-            found
-        }
+        // No capability of the handle's generation: the answer carries no
+        // object, so no check of the word needs folding into one.
+        Entry::Stale(_) => return Err(SyscallError::InvalidCapability),
+        Entry::Locked => pin_locked(cs, slot, generation, tag, required),
     };
     found.into_pinned()
+}
+
+/// [`pin_checked`]'s fallback: read the slot and pin its object under the
+/// `CSpace` lock, under which no free runs. Out of line and cold, so the
+/// lockless path stays small enough to inline into its callers.
+#[cfg(not(test))]
+#[cold]
+#[inline(never)]
+fn pin_locked(
+    cs: &crate::cap::cspace::CSpace,
+    slot: &crate::cap::slot::CapabilitySlot,
+    generation: u32,
+    tag: Option<crate::cap::slot::CapTag>,
+    required: crate::cap::slot::Rights,
+) -> Snapshot
+{
+    let lock = &cs.lock;
+    // SAFETY: lock_raw pairs with the unlock_raw below.
+    let saved = unsafe { lock.lock_raw() };
+    let found = Snapshot::read(slot, slot.word(), generation, tag, required);
+    found.pin();
+    // SAFETY: paired with the lock_raw above.
+    unsafe { lock.unlock_raw(saved) };
+    found
 }
 
 /// One read of a slot for [`pin_checked`]: its checks against the handle,
@@ -1783,10 +1802,9 @@ impl Snapshot
     /// until this one lands.
     fn pin(&self)
     {
-        if self.live
-            && self.typed
-            && self.held
-            && let Some(obj) = self.object
+        // `object` is `Some` only when every check passed: `read` selects it
+        // through them.
+        if let Some(obj) = self.object
         {
             // SAFETY: the slot was read occupied inside its read section or
             // under the held lock. A free closes and drains the section, and

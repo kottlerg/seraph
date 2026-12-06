@@ -2415,6 +2415,24 @@ pub fn idle_halts() -> Result<u64, i64>
     system_info(syscall_abi::SystemInfoType::IdleHalts as u64)
 }
 
+/// The ticks of the timer of the CPU this call runs on that found a fair
+/// thread running there, its fair clock, since the calling thread's previous
+/// call, when that call ran on the same CPU (`SystemInfoType::FairTicks`).
+/// Each call marks its CPU and fair clock in the calling thread, as
+/// [`idle_halts`] does, so a thread pinned to one CPU reads the fair ticks
+/// between two of its calls; the kernel reports no count since boot.
+///
+/// # Errors
+/// Returns a negative `i64` error code: `InvalidState` when the calling
+/// thread has made no call, or made its previous one on another CPU (the call
+/// marks this CPU, and the next call on it answers), and `InvalidArgument`
+/// from a kernel that predates the query.
+#[inline]
+pub fn fair_ticks() -> Result<u64, i64>
+{
+    system_info(syscall_abi::SystemInfoType::FairTicks as u64)
+}
+
 /// One word of the `schedule()` stage breakdown of a kernel built with its
 /// `sched-stages` feature (`SystemInfoType::SchedStages`): the word `word`
 /// names (`syscall_abi::SCHED_STAGE_*`, `SCHED_STAGES_*`). `SCHED_STAGES_ARM`

@@ -19,7 +19,7 @@ use syscall::SyscallError;
 /// answers. A discriminant at or past it is refused before the match;
 /// `SchedStages`, below it, is answered only by a kernel built with the
 /// `sched-stages` feature.
-const SYSTEM_INFO_BOUND: u64 = syscall::SystemInfoType::NodeDistance as u64 + 1;
+const SYSTEM_INFO_BOUND: u64 = syscall::SystemInfoType::FairTicks as u64 + 1;
 
 /// `SYS_SYSTEM_INFO` (43): query kernel/system information.
 ///
@@ -40,7 +40,8 @@ const SYSTEM_INFO_BOUND: u64 = syscall::SystemInfoType::NodeDistance as u64 + 1;
 /// feature, and
 /// `NotSupported` for the handoff class when the kernel could not locate the
 /// handoff stack and for `SpeculationControls` on riscv64, and `InvalidState`
-/// for `IdleHalts` when the caller has no mark on its CPU.
+/// for `IdleHalts` and `FairTicks` when the caller has no mark of the query
+/// on its CPU.
 ///
 /// A discriminant at or past [`SYSTEM_INFO_BOUND`] is refused before the
 /// match, and the match reads it clamped as data (`nospec::mask_index_u64`),
@@ -188,6 +189,16 @@ pub fn sys_system_info(tf: UserFrame) -> Result<u64, SyscallError>
         {
             numa_info(kind, tf.arg(1), tf.arg(2))
         }
+        21 =>
+        // FairTicks — the ticks of this CPU's timer that found a fair thread
+        // running here since the caller's previous FairTicks call on it
+        // (`sched::fair_ticks_since_mark`); `InvalidState` when the caller
+        // has made none, or made it on another CPU, which marks this CPU for
+        // the next. Takes no argument and indexes nothing the caller chooses
+        // (core/kernel/docs/cross-boundary-disclosure.md).
+        {
+            crate::sched::fair_ticks_since_mark().ok_or(SyscallError::InvalidState)
+        }
         _ => Err(SyscallError::InvalidArgument),
     }
 }
@@ -311,6 +322,7 @@ mod tests
             SystemInfoType::NodeCount,
             SystemInfoType::CpuNode,
             SystemInfoType::NodeDistance,
+            SystemInfoType::FairTicks,
         ];
         if cfg!(feature = "sched-stages")
         {

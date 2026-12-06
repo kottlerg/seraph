@@ -10,8 +10,10 @@
 //! [`PageCache::read_sector`] directly; partition-scoping is enforced by
 //! the block driver per the per-badge bound vfsd registered at mount.
 
+use fat_parse::dir_walk::next_link;
+
 use crate::alloc::{FatError, read_fat_entry};
-use crate::bpb::{FatState, FatType, MAX_SECTOR_SIZE};
+use crate::bpb::{FatState, MAX_SECTOR_SIZE};
 use crate::cache::PageCache;
 
 /// Look up the next cluster in the FAT chain, for a reader: `None` for
@@ -55,38 +57,17 @@ pub fn chain_next(
         return Err(FatError::Corrupt);
     }
 
-    let (end_of_chain, bad_cluster) = match state.fat_type
-    {
-        FatType::Fat16 => (0xFFF8, 0xFFF7),
-        FatType::Fat32 => (0x0FFF_FFF8, 0x0FFF_FFF7),
-    };
     let val = read_fat_entry(state, cluster, cache, ipc_buf)?;
-    if val >= end_of_chain
-    {
-        return Ok(None);
-    }
-    if val == bad_cluster
-    {
-        return Err(FatError::Corrupt); // Bad cluster in a chain.
-    }
-
-    // Clusters 0 and 1 are reserved, and a cluster at or past
-    // 2 + total_clusters lies outside the data region; a FAT entry
-    // naming either means the chain is corrupt or the FAT-sector read
-    // returned bad bytes. Log loud and stop walking: a silent return would
-    // mask the real problem, and an out-of-range cluster would address
-    // sectors outside the data region.
-    if !state.is_data_cluster(val)
-    {
-        let (fat_sector, entry_offset) = state.fat_entry_location(cluster).unwrap_or_default();
-        std::os::seraph::log!(
-            warn: "FAT chain at cluster {cluster} points outside the data region, next={val} \
-             fat_sector={fat_sector} entry_offset={entry_offset}"
-        );
-        return Err(FatError::Corrupt);
-    }
-
-    Ok(Some(val))
+    // A bad-cluster marker, or a link to a reserved cluster or past the
+    // volume, means the chain is corrupt or the FAT-sector read returned bad
+    // bytes: an out-of-range cluster would address sectors outside the data
+    // region. The fault is logged where it converts.
+    Ok(next_link(
+        state.fat_type,
+        state.total_clusters,
+        cluster,
+        val,
+    )?)
 }
 
 /// Byte-range location within a file, used by `read_file_data`.

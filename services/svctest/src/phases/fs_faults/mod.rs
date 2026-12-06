@@ -26,6 +26,8 @@
 //! every request leaves the driver serving, and one whose block capability
 //! is revoked ends it once the request in flight is answered
 //! (services/fs/docs/fs-driver-protocol.md § Loss of the block device).
+//! A directory sector the device fails to read is an error on every request
+//! that walks the directory, never an absent name or the end of a listing.
 //! `FS_UNMOUNT` is refused `BUSY` while an open is live, and with
 //! `UNMOUNT_FORCE` releases the opens and ends the driver (§ Label 19:
 //! `FS_UNMOUNT`). A driver whose service endpoint is revoked and deleted, as
@@ -49,7 +51,7 @@ use crate::ipc_util::fs::{
     fs_close, fs_create, fs_mkdir, fs_open, fs_open_in, fs_read_bytes, fs_read_memory, fs_remove,
     fs_rename, fs_session, fs_write_inline,
 };
-use crate::ipc_util::ns::ns_lookup;
+use crate::ipc_util::ns::{ns_lookup, ns_readdir};
 use crate::phases::fs_sessions::{charge_handle, sub_node};
 use crate::phases::node_handle::release_refused;
 use crate::runner::Phase;
@@ -114,10 +116,168 @@ pub fn fs_block_faults_phase(_: &Caps)
     revoked_block_cap_ends_driver(&mut fs, &disk);
     fs.stop();
 
+    failed_directory_read_is_not_absent();
     unmount_busy_while_open_live();
     unmount_forced_releases_opens();
     revoked_service_ends_driver();
     region_limit_fails_mount();
+}
+
+/// Sectors in one page of fatfs's cache, which fills a page by one read
+/// from its first sector.
+const SECTORS_PER_PAGE: usize = 8;
+
+/// A directory sector the device fails to read is an error on every request
+/// that walks the directory, never an absent name or the end of the
+/// listing (shared/namespace-protocol/README.md, `NotFound` and `IoError`;
+/// services/fs/docs/fs-driver-protocol.md § Label 14: `FS_REMOVE` and
+/// § Label 16: `FS_RENAME`): `NS_LOOKUP` and `NS_READDIR` answer
+/// `IoError`, `FS_REMOVE` and `FS_RENAME` `IO_ERROR`, and an `FS_CREATE`
+/// that opens an existing file answers `IO_ERROR` and creates no entry.
+/// Once the device serves again, a missing name is `NotFound`. A second
+/// driver mounts the volume the first one wrote, so its cache holds no page
+/// of the directory and each request reads it from the device.
+fn failed_directory_read_is_not_absent()
+{
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let disk = RamDisk::formatted();
+    let first = OwnFatfs::start(&disk);
+    // Two directories ahead of the case's put its cluster at the start of a
+    // cache page, past the one holding the root's last sectors, so a fault
+    // armed on its sector fails the page's fill.
+    for pad in [&b"P1"[..], b"P2"]
+    {
+        let (cap, _) = fs_mkdir(first.root, pad, ipc_buf).expect("F1: FS_MKDIR of a pad");
+        let _ = syscall::cap_delete(cap);
+    }
+    let (dir, lba) = first.case_dir(&disk, b"F1");
+    let file = create_with_content(dir, b"F1.TXT");
+    let entries = listing(dir);
+    let _ = syscall::cap_delete(file);
+    let _ = syscall::cap_delete(dir);
+    first.stop();
+
+    let fs = OwnFatfs::start(&disk);
+    let (dir, _, _) = ns_lookup(fs.root, b"F1", 0xFFFF, ipc_buf).expect("F1: lookup of F1");
+    assert_eq!(
+        lba % SECTORS_PER_PAGE,
+        0,
+        "F1: the directory's sector does not start a cache page"
+    );
+    let fail_next_read = || lock(&disk).arm(lba, 0, Fault::FailRead);
+    let io_error = NsError::IoError.as_label();
+
+    fail_next_read();
+    let got = ns_lookup(dir, b"F1.TXT", 0xFFFF, ipc_buf).map(|(cap, _, _)| {
+        let _ = syscall::cap_delete(cap);
+    });
+    assert_fired(&disk, "F1 lookup");
+    assert_eq!(
+        got,
+        Err(io_error),
+        "F1: NS_LOOKUP in an unreadable directory"
+    );
+
+    fail_next_read();
+    let got = ns_readdir(dir, 0, ipc_buf).map(|e| e.is_some());
+    assert_fired(&disk, "F1 readdir");
+    assert_eq!(
+        got,
+        Err(io_error),
+        "F1: NS_READDIR of an unreadable directory"
+    );
+
+    fail_next_read();
+    let got = fs_remove(dir, b"F1.TXT", ipc_buf);
+    assert_fired(&disk, "F1 remove");
+    assert_eq!(
+        got,
+        Err(fs_errors::IO_ERROR),
+        "F1: FS_REMOVE in an unreadable directory"
+    );
+
+    fail_next_read();
+    let got = fs_rename(dir, b"F1.TXT", b"F1NEW.TXT", ipc_buf);
+    assert_fired(&disk, "F1 rename");
+    assert_eq!(
+        got,
+        Err(fs_errors::IO_ERROR),
+        "F1: FS_RENAME in an unreadable directory"
+    );
+
+    let (session, liveness, node) = own_session(dir, "F1: the session's node");
+    fail_next_read();
+    let got = create_open_existing(dir, b"F1.TXT", session);
+    assert_fired(&disk, "F1 create");
+    assert_eq!(
+        got,
+        Err(fs_errors::IO_ERROR),
+        "F1: FS_CREATE opening an existing file in an unreadable directory"
+    );
+
+    expect_missing(dir, b"F1NEW.TXT", "F1: the rename's destination");
+    expect_present(dir, b"F1.TXT", "F1: the file every request failed on");
+    assert_eq!(
+        listing(dir),
+        entries,
+        "F1: the directory's entries after the failed requests"
+    );
+    for cap in [liveness, session, dir]
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    fs.stop();
+    release_refused(node, "F1: the session's node");
+}
+
+/// The names `NS_READDIR` lists in `dir`, in order.
+fn listing(dir: u64) -> Vec<Vec<u8>>
+{
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    (0..)
+        .map_while(|idx| {
+            ns_readdir(dir, idx, ipc_buf)
+                .expect("fs_block_faults: NS_READDIR")
+                .map(|(_, name)| name)
+        })
+        .collect()
+}
+
+/// `FS_CREATE` of `name` in `dir` with `CREATE_OPEN` and
+/// `CREATE_OPEN_EXISTING`, in the session `session` names (a copy of it is
+/// moved to the driver); on success the open is closed. The wire error
+/// code on failure.
+fn create_open_existing(dir: u64, name: &[u8], session: u64) -> Result<(), u64>
+{
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let copy = syscall::cap_copy(
+        session,
+        std::os::seraph::startup_info().self_cspace,
+        syscall::RIGHTS_EP_SEND,
+    )
+    .expect("copying a session cap");
+    let label = fs_labels::FS_CREATE
+        | fs_labels::CREATE_OPEN
+        | fs_labels::CREATE_OPEN_EXISTING
+        | ((name.len() as u64) << 16);
+    let msg = IpcMessage::builder(label).bytes(0, name).cap(copy).build();
+    // SAFETY: ipc_buf is the kernel-registered IPC buffer page.
+    let reply = unsafe { ipc::ipc_call(dir, &msg, ipc_buf) };
+    let _ = syscall::cap_delete(copy);
+    let reply = reply.map_err(|_| u64::MAX)?;
+    for &cap in reply.caps()
+    {
+        let _ = fs_close(cap, ipc_buf);
+        let _ = syscall::cap_delete(cap);
+    }
+    if reply.label == fs_errors::SUCCESS
+    {
+        Ok(())
+    }
+    else
+    {
+        Err(reply.label)
+    }
 }
 
 /// A device that refuses fatfs's region registrations at its region bound

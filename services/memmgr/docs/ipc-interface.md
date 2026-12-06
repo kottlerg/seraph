@@ -2078,17 +2078,23 @@ sends it for a holder of its debug authority (`services/procmgr/docs/ipc-interfa
 | data[0] | the process's memmgr badge (from its `REGISTER_PROCESS` reply) |
 | data[1] | `va`, page-aligned |
 | data[2] | `len_bytes`, a nonzero multiple of the page size |
+| data[3] | optional: a NUMA node `n` as `n + 1`, whose resident pages `data[10]` of the reply counts; 0 or absent for none |
 
 memmgr counts under the ledger lock, taken exclusively after the process's stripe
 ([`memory-pool.md`](memory-pool.md#concurrency) § Concurrency), so the part of the range one request
 counts is counted at one instant. It walks the process's regions in address order and, in each, only
 the chunks that have an entry, counting the pages between them by arithmetic, and stops after
 `RESIDENCY_VISITS` (64) regions and chunks with an entry visited
-([docs/limits.md](../../../docs/limits.md) § memmgr), so a request holds the lock no longer than a
-`MAKE_RESIDENT` that finds nothing to restore. A range past that bound is counted over several
-requests, each from where the one before stopped: the parts are disjoint, so no page is counted
-twice, but a range counted over several requests is not counted at one instant, and a chunk can
-change state between two of them. A process with no delegated address space is counted as any other.
+([docs/limits.md](../../../docs/limits.md) § memmgr), so a request that names no node holds the lock
+no longer than a `MAKE_RESIDENT` that finds nothing to restore. A request that names a node also
+reads, with one `cap_info` call each (`CAP_INFO_MEMORY_NODE`), the node of each frame of the
+resident chunks it counts, at most `RESIDENCY_NODE_READS` (64) frames, and stops before the chunk
+whose frames would pass that bound; so its hold is that walk and at most 64 such kernel calls. On a
+machine of one node it reads none: every resident page is on node 0. A range past these bounds is
+counted over several requests, each from where the one before stopped: the parts are disjoint, so no
+page is counted twice, but a range counted over several requests is not counted at one instant, and
+a chunk can change state between two of them. A process with no delegated address space is counted
+as any other.
 
 **Reply (success):**
 
@@ -2105,16 +2111,18 @@ change state between two of them. A process with no delegated address space is c
 | data[7] | pages lost: their bytes failed authentication when read back |
 | data[8] | pages of a registered region that hold no data of the process's own: no fault backed them, or, in a memory-object attachment, no write copied them |
 | data[9] | pages in no registered region |
+| data[10] | of the resident pages (`data[1]`), those on frames the node `data[3]` names holds; 0 when the request names none |
 
 A page of a chunk is counted in the chunk's state when the chunk's backed mask names it, and in
-`data[8]` otherwise. Words 1 to 9 sum to the pages from `va` to `data[0]`.
-`memmgr_labels::RESIDENCY_STOP` to `memmgr_labels::RESIDENCY_UNREGISTERED` name the words.
+`data[8]` otherwise. Words 1 to 9 sum to the pages from `va` to `data[0]`; word 10 is a part of
+word 1. A resident page on a frame whose region no one node holds (`MEMORY_NODE_NONE`) is counted
+for no node. `memmgr_labels::RESIDENCY_STOP` to `memmgr_labels::RESIDENCY_ON_NODE` name the words.
 
 **Error codes:**
 
 | Code | Name | Meaning |
 |---|---|---|
-| 4 | `INVALID_ARGUMENT` | Unknown badge, a `va` or a length off a page, a zero length, or a range past the address space |
+| 4 | `INVALID_ARGUMENT` | Unknown badge, a `va` or a length off a page, a zero length, a range past the address space, or a node at or past the kernel's node count (`SystemInfoType::NodeCount`) |
 | 5 | `UNAUTHORIZED` | The caller is not procmgr |
 
 ### Kernel-origin fault message (`FAULT_LABEL`)
@@ -2380,4 +2388,5 @@ grants being zeroed holds P's teardown until it has (§ Label 4), so the
 [services/memmgr/README.md](../README.md),
 [procmgr IPC Interface](../../procmgr/docs/ipc-interface.md),
 [swapd Operation](../../swapd/docs/operation.md)
+
 

@@ -1830,6 +1830,7 @@ child's `QUIESCE`.
 | `data[0]` | The target's process badge |
 | `data[1]` | The first address of the range, page-aligned |
 | `data[2]` | The range's length in bytes, a nonzero multiple of the page size |
+| `data[3]` | Optional: a NUMA node `n` as `n + 1`, whose resident pages the reply's `data[10]` counts; 0 or absent for none. procmgr passes it on unchanged |
 | caps | none; procmgr deletes any cap the message carried |
 
 A debugger or a test that must know where a process's pages are asks here how a range of them lies
@@ -1845,15 +1846,17 @@ which of its pages went cold, which it withheld from every debugger.
 
 Replies `SUCCESS` with memmgr's reply words unchanged: `data[0]` the address memmgr stopped at, the
 range's end when the whole range is counted, else the address the caller asks again from, with the
-rest of the range; and `data[1]` to `data[9]` the pages from the range's start to there in each
-state, as memmgr's § Label 39 lists them (`memmgr_labels::RESIDENCY_*`). Each request's part is
-counted at one instant; a range counted over several requests is not counted at one instant.
-Refusals, in order: `UNAUTHORIZED` without the authority; `INVALID_BADGE` when no live process
-carries the badge; `NOT_ATTACHABLE` for a process that declared itself undebuggable; then memmgr's:
-`INVALID_ARGUMENT` for an address or a length off a page, a zero length, or a range past the address
-space; and `OUT_OF_MEMORY` when the call to memmgr failed. svctest's `memmgr_swap_raw` phase counts
-the pages of its fixture's main region on disk this way, and checks the refusals without the
-authority and for an exited process.
+rest of the range; `data[1]` to `data[9]` the pages from the range's start to there in each state,
+as memmgr's § Label 39 lists them (`memmgr_labels::RESIDENCY_*`); and `data[10]` the resident ones
+on the node `data[3]` names. The node word reads no more than the rest: the same debug authority,
+and the frames of the target's own resident pages. Each request's part is counted at one instant; a
+range counted over several requests is not counted at one instant. Refusals, in order:
+`UNAUTHORIZED` without the authority; `INVALID_BADGE` when no live process carries the badge;
+`NOT_ATTACHABLE` for a process that declared itself undebuggable; then memmgr's: `INVALID_ARGUMENT`
+for an address or a length off a page, a zero length, a range past the address space, or a node at
+or past the kernel's node count; and `OUT_OF_MEMORY` when the call to memmgr failed. svctest's
+`memmgr_swap_raw` phase counts the pages of its fixture's main region on disk this way, and checks
+the refusals without the authority and for an exited process.
 
 ### Snapshot object layout
 
@@ -2004,3 +2007,4 @@ beside its pages and regions
 [Restart Protocol](../../svcmgr/docs/restart-protocol.md),
 [`.svc` Service Definitions](../../svcmgr/docs/service-definitions.md),
 [Synthetic Root and Namespace Composition](../../vfsd/docs/namespace-composition.md)
+

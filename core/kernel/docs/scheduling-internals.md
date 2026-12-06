@@ -515,9 +515,9 @@ and its kept-page sort and release, the windows of a death-observer chain's rele
 space's frame release and of an Mmio object's mapping withdrawal, the windows of an exiting
 thread's death posts, the windows between a registry walk's batches (`thread_registry::for_each`)
 and between a multi-waiter drain's batches (`ipc::drain_in_batches`), the windows between the
-batches of a `SYS_MEMORY_ZERO` or a `SYS_MEMORY_WRITE` (`store_pages`), the windows between the
-batches of retype's free clear (`FreedClear` in `cap/retype.rs`), and the windows between the
-derivation-lock holds of
+batches of a `SYS_MEMORY_ZERO`, a `SYS_MEMORY_WRITE` or a `SYS_MEMORY_COPY` (`store_stop`), the
+windows between the batches of retype's free clear (`FreedClear` in `cap/retype.rs`), and the
+windows between the derivation-lock holds of
 revocation, deletion, the range splits, a move, and the teardown drain
 (`interrupt_window` in `cap/object.rs`, through
 `DerivationLock::write_unlock_between_batches` for the last) — runs
@@ -535,7 +535,12 @@ lock kind, a debug build halts, and the idle exemption asserts the zero
 slice it rests on. Their order, outermost first: `DERIVATION_LOCK` → the
 `MemoryObject` write lock(s) of a split or merge (two in pointer order) → the
 SEED `MemoryObject` read lock taken by a retype allocation or free → that
-object's retype-allocator lock. The `CSpace` spinlock is taken after the
+object's retype-allocator lock. A `SYS_MEMORY_COPY` batch holds the read locks of its source's
+and its destination's `MemoryObject` together, taken in the same pointer order as a merge's two
+write locks, and one lock when both are the same object; a reader waits only for a writer that
+holds the lock, never for one that waits, so the pair could close a cycle only with a merge that
+holds the lower object's write lock and waits for the higher one's, which the order rules out.
+The `CSpace` spinlock is taken after the
 object locks by the split and merge paths and inside the derivation lock by
 every tree edit that frees or inserts a slot. The pool locks are innermost:
 the wrapper pool locks inside the `CSpace` spinlock for leaf growth, inside

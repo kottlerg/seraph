@@ -380,6 +380,15 @@ impl FramePins
         }
         Ok(pins)
     }
+
+    /// The direct-map address of the span's first frame, and the span's
+    /// bytes.
+    fn span(&self) -> (*mut u8, usize)
+    {
+        let virt = crate::mm::paging::phys_to_virt(self.phys);
+        // The span is a batch of a direct-map store, at most a few pages.
+        (virt as *mut u8, self.end.wrapping_sub(self.phys) as usize)
+    }
 }
 
 #[cfg(not(test))]
@@ -1397,7 +1406,7 @@ pub fn sys_memory_merge(_tf: &mut TrapFrame) -> Result<u64, SyscallError>
     Err(SyscallError::NotSupported)
 }
 
-// ── SYS_MEMORY_ZERO and SYS_MEMORY_WRITE ─────────────────────────────────────
+// ── SYS_MEMORY_ZERO, SYS_MEMORY_WRITE and SYS_MEMORY_COPY ────────────────────
 
 /// Pages one batch of a direct-map store (`SYS_MEMORY_ZERO`,
 /// `SYS_MEMORY_WRITE`) covers: the kernel's clear batch
@@ -1551,6 +1560,55 @@ fn store_run<E>(
     }
 }
 
+/// The physical span `[start, end)` of pages
+/// `[offset_pages, offset_pages + page_count)` of a region at `base`, or
+/// `None` when a bound overflows.
+fn phys_span(base: u64, offset_pages: usize, page_count: usize) -> Option<(u64, u64)>
+{
+    let page = crate::mm::PAGE_SIZE as u64;
+    let start = base.checked_add((offset_pages as u64).checked_mul(page)?)?;
+    let end = start.checked_add((page_count as u64).checked_mul(page)?)?;
+    Some((start, end))
+}
+
+/// The check `SYS_MEMORY_COPY` makes of its two whole ranges, given as
+/// physical spans, before its first batch: `InvalidAddress` when the source
+/// does not lie wholly below `ram_top`, the top of RAM, since the direct map
+/// the copy reads through does not reach a frame above it (a read-only Memory
+/// capability over firmware memory can lie there); then `InvalidArgument`
+/// when the two spans share a frame, so that each destination page receives
+/// its source page as it stood before the call wrote any.
+///
+/// # Errors
+/// As above.
+fn copy_spans_check(src: (u64, u64), dst: (u64, u64), ram_top: u64) -> Result<(), SyscallError>
+{
+    if src.1 > ram_top
+    {
+        return Err(SyscallError::InvalidAddress);
+    }
+    if src.0 < dst.1 && dst.0 < src.1
+    {
+        return Err(SyscallError::InvalidArgument);
+    }
+    Ok(())
+}
+
+/// The two objects of a `SYS_MEMORY_COPY` batch, each with its address, in
+/// the order their read locks are taken: ascending address, the order
+/// `sys_memory_merge` takes its two write locks
+/// (core/kernel/docs/scheduling-internals.md § Lock Hierarchy), and the one
+/// object alone when both are the same, whose lock is taken once.
+fn read_lock_order<T>(a: (usize, T), b: (usize, T)) -> (T, Option<T>)
+{
+    match a.0.cmp(&b.0)
+    {
+        core::cmp::Ordering::Equal => (a.1, None),
+        core::cmp::Ordering::Less => (a.1, Some(b.1)),
+        core::cmp::Ordering::Greater => (b.1, Some(a.1)),
+    }
+}
+
 /// The body `SYS_MEMORY_ZERO` and `SYS_MEMORY_WRITE` share: resolve
 /// `memory_idx` with Map and Write, check that pages
 /// `[offset_pages, offset_pages + page_count)` lie inside the region's
@@ -1581,38 +1639,133 @@ fn store_pages<E: From<SyscallError>>(
     mut store: impl FnMut(usize, *mut u8, usize) -> Result<(), BatchFailure<E>>,
 ) -> Result<u64, E>
 {
-    use crate::cap::object::MemoryObject;
     use crate::cap::slot::MemRights;
-    use crate::mm::PAGE_SIZE;
-    use crate::syscall::current_tcb;
 
     if page_count == 0
     {
         return Err(SyscallError::InvalidArgument.into());
     }
+    let caller_cspace = caller_cspace()?;
 
+    // A store is what a writable mapping and stores through it could do: Map
+    // and Write, as SYS_MEM_MAP asks of a writable mapping.
+    // SAFETY: caller_cspace is the caller's CSpace, validated; syscall
+    // context with no lock held.
+    let target = unsafe {
+        resolve_pages(
+            caller_cspace,
+            memory_idx,
+            MemRights::MAP | MemRights::WRITE,
+            offset_pages,
+            page_count,
+        )
+    }?;
+
+    let batch = |done: usize, pages: usize| {
+        // `done` plus `offset_pages` passed the checks above, so the sum
+        // does not saturate.
+        let first = offset_pages.saturating_add(done);
+        // SAFETY: caller_cspace is the caller's CSpace, validated above;
+        // target.get() is the object target.pin pins; no lock is held.
+        unsafe {
+            store_batch(
+                caller_cspace,
+                memory_idx,
+                &target.pin,
+                target.get(),
+                first,
+                pages,
+                |dst, len| store(done, dst, len),
+            )
+        }
+    };
+    let stored = store_run(page_count, batch, store_stop)?;
+    Ok(stored as u64)
+}
+
+/// The caller's `CSpace`, non-null.
+///
+/// # Errors
+/// `InvalidCapability` when the current thread or its `CSpace` is unset.
+#[cfg(not(test))]
+fn caller_cspace() -> Result<*mut crate::cap::cspace::CSpace, SyscallError>
+{
     // SAFETY: current_tcb() returns current thread; interrupt context ensures it is set.
-    let tcb = unsafe { current_tcb() };
+    let tcb = unsafe { crate::syscall::current_tcb() };
     if tcb.is_null()
     {
-        return Err(SyscallError::InvalidCapability.into());
+        return Err(SyscallError::InvalidCapability);
     }
     // SAFETY: tcb validated non-null; cspace set at thread creation.
     let caller_cspace = unsafe { (*tcb).cspace };
     if caller_cspace.is_null()
     {
-        return Err(SyscallError::InvalidCapability.into());
+        return Err(SyscallError::InvalidCapability);
     }
+    Ok(caller_cspace)
+}
 
-    // A store is what a writable mapping and stores through it could do: Map
-    // and Write, as SYS_MEM_MAP asks of a writable mapping.
-    // SAFETY: caller_cspace validated; lookup_cap checks tag and rights.
-    let memory_slot =
-        unsafe { super::lookup_cap(caller_cspace, memory_idx, MemRights::MAP | MemRights::WRITE) }?;
-    let memory_obj_nn = memory_slot.object.ok_or(SyscallError::InvalidCapability)?;
-    // SAFETY: tag confirmed Memory; `memory_slot` pins the object for the
-    // whole call.
-    let memory_ref = unsafe { &*(memory_obj_nn.as_ptr().cast::<MemoryObject>()) };
+/// A Memory capability that a direct-map call resolved once for its whole
+/// range ([`resolve_pages`]), pinned for the call. It drops with no lock
+/// held, as its pin does.
+#[cfg(not(test))]
+struct PinnedMemory
+{
+    /// The handle the call names the capability by.
+    handle: u64,
+    /// The handle's pin, which keeps the object alive until the call ends.
+    pin: super::PinnedCap,
+    /// The Memory object `pin` names.
+    memory: core::ptr::NonNull<crate::cap::object::MemoryObject>,
+}
+
+#[cfg(not(test))]
+impl PinnedMemory
+{
+    /// The pinned Memory object.
+    fn get(&self) -> &crate::cap::object::MemoryObject
+    {
+        // SAFETY: `memory` is the object `pin` names, whose tag the lookup
+        // confirmed Memory (resolve_pages), and `pin` keeps it live while
+        // `self` is.
+        unsafe { self.memory.as_ref() }
+    }
+}
+
+/// Resolve `handle` in `cspace` to a Memory capability holding `rights`, and
+/// check, under the object's read lock, that pages
+/// `[offset_pages, offset_pages + page_count)` lie inside the region's
+/// current size: a direct-map call's check of its whole range, so a request
+/// past the region's end stores nothing.
+///
+/// # Errors
+/// `InvalidCapability`, `InsufficientRights` (the cap lacks `rights`), and
+/// `InvalidArgument` (the range overflows or lies past the region's end).
+///
+/// # Safety
+/// `cspace` is the caller's `CSpace`, non-null. Syscall context with no lock
+/// held.
+#[cfg(not(test))]
+unsafe fn resolve_pages(
+    cspace: *mut crate::cap::cspace::CSpace,
+    handle: u64,
+    rights: crate::cap::slot::MemRights,
+    offset_pages: usize,
+    page_count: usize,
+) -> Result<PinnedMemory, SyscallError>
+{
+    use crate::mm::PAGE_SIZE;
+
+    // SAFETY: cspace is the caller's CSpace (contract); lookup_cap checks tag
+    // and rights.
+    let pin = unsafe { super::lookup_cap(cspace, handle, rights) }?;
+    let object = pin.object.ok_or(SyscallError::InvalidCapability)?;
+    let target = PinnedMemory {
+        handle,
+        pin,
+        memory: object.cast(),
+    };
+    let memory = target.get();
 
     // The whole range lies inside the cap's current size.
     let byte_offset = offset_pages
@@ -1625,63 +1778,50 @@ fn store_pages<E: From<SyscallError>>(
         .checked_add(byte_len)
         .ok_or(SyscallError::InvalidArgument)?;
     {
-        let _size_guard = crate::cap::object::MemoryReadGuard::acquire(memory_ref);
-        if byte_end > memory_ref.size
+        let _size_guard = crate::cap::object::MemoryReadGuard::acquire(memory);
+        if byte_end > memory.size
         {
-            return Err(SyscallError::InvalidArgument.into());
+            return Err(SyscallError::InvalidArgument);
         }
     }
+    Ok(target)
+}
 
-    let batch = |done: usize, pages: usize| {
-        // `done` plus `offset_pages` passed the checks above, so the sum
-        // does not saturate.
-        let first = offset_pages.saturating_add(done);
-        // SAFETY: caller_cspace is the caller's CSpace, validated above;
-        // memory_ref is the object memory_slot pins; no lock is held.
-        unsafe {
-            store_batch(
-                caller_cspace,
-                memory_idx,
-                &memory_slot,
-                memory_ref,
-                first,
-                pages,
-                |dst, len| store(done, dst, len),
-            )
-        }
-    };
-    let stop = || {
-        crate::cap::object::interrupt_window();
-        // SAFETY: syscall context, on a CPU whose per-CPU pointer is
-        // installed; preemption is enabled again, but a syscall is not
-        // preempted, so the word read is this CPU's.
-        let pending = unsafe { crate::percpu::return_work_pending() };
-        let end = store_stops(
-            pending,
-            || {
-                // SAFETY: as for the word; the window has closed, so
-                // interrupts are masked, as `PerCpuScheduler::outranked`
-                // and `PerCpuScheduler::owes_displacement` read them.
-                let sched = unsafe { crate::percpu::current_scheduler() };
-                // A displacement request ends the call as a preemption
-                // does.
-                sched.outranked() || sched.owes_displacement()
-            },
-            || {
-                // SAFETY: syscall context on this CPU, between batches, with
-                // no lock held.
-                unsafe { crate::sched::current_leaves_cpu() }
-            },
-        );
-        if end == StoreEnd::Leave
-        {
-            // SAFETY: as for the word; interrupts are masked.
-            unsafe { crate::percpu::post_return_work(crate::percpu::return_work::STOPPED) };
-        }
-        end != StoreEnd::Continue
-    };
-    let stored = store_run(page_count, batch, stop)?;
-    Ok(stored as u64)
+/// What a direct-map call does between two batches: open an interrupt window
+/// (`cap::object::interrupt_window`), then say whether the call returns now
+/// ([`store_stops`]), posting `STOPPED` first when its caller is marked to
+/// leave its CPU ([`StoreEnd::Leave`]).
+#[cfg(not(test))]
+fn store_stop() -> bool
+{
+    crate::cap::object::interrupt_window();
+    // SAFETY: syscall context, on a CPU whose per-CPU pointer is
+    // installed; preemption is enabled again, but a syscall is not
+    // preempted, so the word read is this CPU's.
+    let pending = unsafe { crate::percpu::return_work_pending() };
+    let end = store_stops(
+        pending,
+        || {
+            // SAFETY: as for the word; the window has closed, so
+            // interrupts are masked, as `PerCpuScheduler::outranked`
+            // and `PerCpuScheduler::owes_displacement` read them.
+            let sched = unsafe { crate::percpu::current_scheduler() };
+            // A displacement request ends the call as a preemption
+            // does.
+            sched.outranked() || sched.owes_displacement()
+        },
+        || {
+            // SAFETY: syscall context on this CPU, between batches, with
+            // no lock held.
+            unsafe { crate::sched::current_leaves_cpu() }
+        },
+    );
+    if end == StoreEnd::Leave
+    {
+        // SAFETY: as for the word; interrupts are masked.
+        unsafe { crate::percpu::post_return_work(crate::percpu::return_work::STOPPED) };
+    }
+    end != StoreEnd::Continue
 }
 
 /// `SYS_MEMORY_ZERO` (79): zero pages of a Memory cap through the kernel's
@@ -1924,7 +2064,6 @@ unsafe fn store_batch<E: From<SyscallError>>(
 ) -> Result<(), BatchFailure<E>>
 {
     use crate::cap::slot::MemRights;
-    use crate::mm::PAGE_SIZE;
 
     // The handle's second pin, declared before the read guard so that it
     // drops after it: a pin's release runs with no lock held
@@ -1934,6 +2073,53 @@ unsafe fn store_batch<E: From<SyscallError>>(
     // concurrent `sys_memory_split` would otherwise shrink `memory.size` under
     // them.
     let _frame_guard = crate::cap::object::MemoryReadGuard::acquire(memory);
+    let pins = pin_span(memory, first, pages)?;
+
+    // Revocation/store boundary, as `sys_mem_map`'s: either this lookup sees
+    // a revoke's cleared slot and the batch stores nothing, or the revoke's
+    // issuer, reading the mapping count after it cleared the slot, sees the
+    // pins and waits for them to drop, after the stores.
+    // SAFETY: cspace is the caller's CSpace (contract); lookup_cap checks tag
+    // and rights.
+    still_held = unsafe { super::lookup_cap(cspace, handle, MemRights::MAP | MemRights::WRITE) }?;
+    if still_held.object != held.object
+    {
+        return Err(SyscallError::InvalidCapability.into());
+    }
+
+    // The pinned span lies inside the Memory object's region, which the
+    // kernel direct map covers, at or above the page-rounded retype cursor:
+    // the span `store`'s contract gives it.
+    let (virt, len) = pins.span();
+    let stored = store(virt, len);
+
+    drop(pins);
+    stored
+}
+
+/// Pin the frames of pages `[first, first + pages)` of `memory`, one batch
+/// of a direct-map call, under `sys_mem_map`'s protocol for its range: bound
+/// the batch by the current size, pin its frames in the frame map, and check
+/// that it lies at or above the page-rounded retype cursor
+/// (core/kernel/docs/memory-internals.md § Frame Map Table). Returns the pins,
+/// whose span is the batch's frames, the offset and the length clamped to
+/// the object as data.
+///
+/// The caller holds `memory`'s read lock until it is done with the span, so
+/// that no split shrinks the region under the check.
+///
+/// # Errors
+/// `InvalidArgument` (the batch lies past the current size, or below the
+/// retype cursor), `OutOfMemory` (a frame's count is saturated); nothing
+/// stays pinned then.
+#[cfg(not(test))]
+fn pin_span(
+    memory: &crate::cap::object::MemoryObject,
+    first: usize,
+    pages: usize,
+) -> Result<FramePins, SyscallError>
+{
+    use crate::mm::PAGE_SIZE;
 
     let byte_offset = first
         .checked_mul(PAGE_SIZE)
@@ -1947,10 +2133,10 @@ unsafe fn store_batch<E: From<SyscallError>>(
     // A split since the call's own check may have shrunk the region.
     if byte_end > memory.size
     {
-        return Err(SyscallError::InvalidArgument.into());
+        return Err(SyscallError::InvalidArgument);
     }
     // The physical span of the batch, the offset and the length clamped as
-    // data (`nospec::mask_span_u64`), so the pins and the stores of a path
+    // data (`nospec::mask_span_u64`), so the pins and the accesses of a path
     // past a mispredicted bound cover no frame outside the object.
     let (span_offset, span_len) =
         crate::arch::nospec::mask_span_u64(byte_offset, byte_len, memory.size);
@@ -1965,7 +2151,7 @@ unsafe fn store_batch<E: From<SyscallError>>(
     // Retype/store boundary, as `sys_mem_map`'s retype/map boundary: with the
     // frames pinned before the cursor is read, either this batch sees a
     // concurrent retype's cursor or the retype sees the pins, so no object is
-    // carved under the stores.
+    // carved under the batch's accesses.
     let pins = FramePins::pin(phys_base, phys_end)?;
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     let retyped_end = crate::cap::retype::current_bump(memory)
@@ -1973,29 +2159,176 @@ unsafe fn store_batch<E: From<SyscallError>>(
         .saturating_mul(PAGE_SIZE as u64);
     if byte_offset < retyped_end
     {
-        return Err(SyscallError::InvalidArgument.into());
+        return Err(SyscallError::InvalidArgument);
     }
 
-    // Revocation/store boundary, as `sys_mem_map`'s: either this lookup sees
-    // a revoke's cleared slot and the batch stores nothing, or the revoke's
-    // issuer, reading the mapping count after it cleared the slot, sees the
-    // pins and waits for them to drop, after the stores.
+    Ok(pins)
+}
+
+/// `SYS_MEMORY_COPY` (84): copy pages of one Memory cap into pages of
+/// another through the kernel's direct map.
+///
+/// Arguments, return, and errors: `core/kernel/docs/syscalls.md`
+/// § `SYS_MEMORY_COPY` (84). The source is resolved with Map, the
+/// destination with Map and Write, each whole range checked inside its
+/// region's current size ([`resolve_pages`]), the source below the top of
+/// RAM and the two spans disjoint ([`copy_spans_check`]), all before the
+/// first batch; the batches ([`copy_batch`]) and the early return are
+/// [`store_run`]'s and [`store_stop`]'s, as for `SYS_MEMORY_ZERO` and
+/// `SYS_MEMORY_WRITE`.
+#[cfg(not(test))]
+pub fn sys_memory_copy(tf: UserFrame) -> Result<u64, SyscallError>
+{
+    use crate::cap::slot::MemRights;
+
+    let dst_idx = tf.arg(0);
+    let dst_offset = tf.arg(1) as usize;
+    let page_count = tf.arg(2) as usize;
+    let src_idx = tf.arg(3);
+    let src_offset = tf.arg(4) as usize;
+    if page_count == 0
+    {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let caller_cspace = caller_cspace()?;
+
+    // A read of the source is what a read-only mapping could read: Map, as
+    // SYS_MEM_MAP asks of one.
+    // SAFETY: caller_cspace is the caller's CSpace, validated; syscall
+    // context with no lock held.
+    let src = unsafe {
+        resolve_pages(
+            caller_cspace,
+            src_idx,
+            MemRights::MAP,
+            src_offset,
+            page_count,
+        )
+    }?;
+    // SAFETY: as for the source.
+    let dst = unsafe {
+        resolve_pages(
+            caller_cspace,
+            dst_idx,
+            MemRights::MAP | MemRights::WRITE,
+            dst_offset,
+            page_count,
+        )
+    }?;
+    // A region's base never changes, and each range lies inside its region
+    // (resolve_pages), so neither span overflows.
+    let src_span =
+        phys_span(src.get().base, src_offset, page_count).ok_or(SyscallError::InvalidArgument)?;
+    let dst_span =
+        phys_span(dst.get().base, dst_offset, page_count).ok_or(SyscallError::InvalidArgument)?;
+    copy_spans_check(src_span, dst_span, crate::mm::init::ram_top())?;
+
+    let batch = |done: usize, pages: usize| {
+        // `done` plus either offset passed the checks above, so the sums do
+        // not saturate.
+        // SAFETY: caller_cspace is the caller's CSpace; src and dst were
+        // resolved in it, the source checked below the top of RAM and the
+        // spans disjoint; no lock is held.
+        unsafe {
+            copy_batch(
+                caller_cspace,
+                &dst,
+                dst_offset.saturating_add(done),
+                &src,
+                src_offset.saturating_add(done),
+                pages,
+            )
+        }
+        .map_err(BatchFailure::<SyscallError>::from)
+    };
+    let copied = store_run(page_count, batch, store_stop)?;
+    Ok(copied as u64)
+}
+
+/// Copy `pages` pages of `src` from page `src_first` to `dst` from page
+/// `dst_first`, one batch of `SYS_MEMORY_COPY`: under both objects' read
+/// locks, taken in [`read_lock_order`], check and pin each span as a store
+/// batch checks its one ([`pin_span`]), the source's first, resolve each
+/// handle again to the object its pin names, with the rights the call needs,
+/// and only then copy. The batch copies all its pages or none.
+///
+/// # Errors
+/// From the checks, with nothing copied: `InvalidArgument` (a span lies past
+/// its object's current size, or below its retype cursor),
+/// `InvalidCapability` or `InsufficientRights` (a handle no longer names its
+/// object with Map, and Write for the destination), `OutOfMemory` (a
+/// frame's count is saturated).
+///
+/// # Safety
+/// `cspace` is the caller's `CSpace`, non-null; `src` and `dst` were
+/// resolved in it ([`resolve_pages`]), and [`copy_spans_check`] passed for
+/// their whole ranges, which hold these pages. Syscall context with no lock
+/// held.
+#[cfg(not(test))]
+unsafe fn copy_batch(
+    cspace: *mut crate::cap::cspace::CSpace,
+    dst: &PinnedMemory,
+    dst_first: usize,
+    src: &PinnedMemory,
+    src_first: usize,
+    pages: usize,
+) -> Result<(), SyscallError>
+{
+    use crate::cap::object::MemoryReadGuard;
+    use crate::cap::slot::MemRights;
+
+    // The handles' second pins, declared before the read guards so that they
+    // drop after them: a pin's release runs with no lock held
+    // (`cap::object::release_ref`'s contract).
+    let src_still_held;
+    let dst_still_held;
+    // Both objects read-locked across the checks and the copy: a concurrent
+    // `sys_memory_split` would otherwise shrink either size under them.
+    let (first, second) = read_lock_order(
+        (src.memory.as_ptr().addr(), src.get()),
+        (dst.memory.as_ptr().addr(), dst.get()),
+    );
+    let _first_guard = MemoryReadGuard::acquire(first);
+    let _second_guard = second.map(MemoryReadGuard::acquire);
+
+    // Retype boundary, for each object as for a store batch's (pin_span).
+    let src_pins = pin_span(src.get(), src_first, pages)?;
+    let dst_pins = pin_span(dst.get(), dst_first, pages)?;
+
+    // Revocation boundary, for each handle as for a store batch's
+    // (store_batch): either the lookup sees a revoke's cleared slot and the
+    // batch copies nothing, or the revoke's issuer sees the pins and waits
+    // for them to drop, after the copy.
     // SAFETY: cspace is the caller's CSpace (contract); lookup_cap checks tag
     // and rights.
-    still_held = unsafe { super::lookup_cap(cspace, handle, MemRights::MAP | MemRights::WRITE) }?;
-    if still_held.object != held.object
+    src_still_held = unsafe { super::lookup_cap(cspace, src.handle, MemRights::MAP) }?;
+    // SAFETY: as for the source.
+    dst_still_held =
+        unsafe { super::lookup_cap(cspace, dst.handle, MemRights::MAP | MemRights::WRITE) }?;
+    if src_still_held.object != src.pin.object || dst_still_held.object != dst.pin.object
     {
-        return Err(SyscallError::InvalidCapability.into());
+        return Err(SyscallError::InvalidCapability);
     }
 
-    // [phys_base, phys_end) lies inside the Memory object's region, which the
-    // kernel direct map covers, at or above the page-rounded retype cursor
-    // with its frames pinned: the span `store`'s contract gives it.
-    let virt = crate::mm::paging::phys_to_virt(phys_base);
-    let stored = store(virt as *mut u8, span_len as usize);
+    let (from, src_len) = src_pins.span();
+    let (to, dst_len) = dst_pins.span();
+    // SAFETY: each span lies inside its Memory object's region, at or above
+    // its page-rounded retype cursor, its frames pinned, under its read lock
+    // (pin_span): it holds no kernel object and none can be carved in it
+    // until the pins drop, so the kernel holds no reference into it. The
+    // source lies below the top of RAM (copy_spans_check), which the direct
+    // map covers but for the kernel stack guard pages: a Thread slab's lies
+    // below its cursor while the thread lives, and the others are never
+    // handed out (memory-internals.md § Kernel Stack Guards). The
+    // destination is writable RAM, as a store batch's span is. The two spans
+    // share no frame (copy_spans_check); `ptr::copy` would admit one
+    // regardless. User code may access either span through a mapping
+    // meanwhile, as through any mapping of them.
+    unsafe { core::ptr::copy(from.cast_const(), to, src_len.min(dst_len)) };
 
-    drop(pins);
-    stored
+    drop(dst_pins);
+    drop(src_pins);
+    Ok(())
 }
 
 // Test stub.
@@ -2012,15 +2345,23 @@ pub fn sys_memory_write(_tf: &mut TrapFrame) -> Result<u64, SyscallError>
     Err(SyscallError::NotSupported)
 }
 
+// Test stub.
+#[cfg(test)]
+pub fn sys_memory_copy(_tf: &mut TrapFrame) -> Result<u64, SyscallError>
+{
+    Err(SyscallError::NotSupported)
+}
+
 #[cfg(test)]
 mod tests
 {
     use super::{
-        BatchFailure, STORE_BATCH_PAGES, STORE_STOP_WORK, StoreEnd, requested_rights, store_run,
-        store_stops,
+        BatchFailure, STORE_BATCH_PAGES, STORE_STOP_WORK, StoreEnd, copy_spans_check, phys_span,
+        read_lock_order, requested_rights, store_run, store_stops,
     };
     use crate::cap::slot::{MemRights, Rights};
     use crate::percpu::return_work;
+    use syscall::SyscallError;
 
     #[test]
     fn requested_rights_are_the_write_and_execute_of_prot_bits_alone()
@@ -2251,5 +2592,80 @@ mod tests
             store_stops(return_work::PREEMPT, || true, || false),
             StoreEnd::Return
         );
+    }
+
+    /// A range's physical span is its region's base plus its offset, as long
+    /// as its pages; a bound that overflows gives none, never a wrapped span.
+    #[test]
+    fn a_physical_span_is_exact_and_refuses_overflow()
+    {
+        let p = crate::mm::PAGE_SIZE as u64;
+        assert_eq!(
+            phys_span(0x8000_0000, 0, 1),
+            Some((0x8000_0000, 0x8000_0000 + p))
+        );
+        assert_eq!(
+            phys_span(0x1000, 3, 2),
+            Some((0x1000 + 3 * p, 0x1000 + 5 * p))
+        );
+        assert_eq!(phys_span(u64::MAX - p + 1, 0, 1), None);
+        assert_eq!(phys_span(0, usize::MAX, 1), None);
+        assert_eq!(phys_span(0, 0, usize::MAX), None);
+    }
+
+    // The defects caught: a source above the top of RAM read through a
+    // direct map that does not reach it (a kernel fault); and overlapping
+    // ranges, whose result the call does not define.
+    #[test]
+    fn a_copy_refuses_a_source_past_ram_and_spans_sharing_a_frame()
+    {
+        let p = crate::mm::PAGE_SIZE as u64;
+        let top = 0x1000_0000;
+        // The source may end at the top of RAM, not past it, wherever the
+        // destination lies; that check comes first.
+        assert_eq!(copy_spans_check((top - p, top), (0, p), top), Ok(()));
+        assert_eq!(
+            copy_spans_check((top, top + p), (0, p), top),
+            Err(SyscallError::InvalidAddress)
+        );
+        assert_eq!(
+            copy_spans_check((top - p, top + p), (top - p, top), top),
+            Err(SyscallError::InvalidAddress)
+        );
+        // Spans that touch share no frame; any shared frame refuses.
+        assert_eq!(copy_spans_check((0, p), (p, 2 * p), top), Ok(()));
+        assert_eq!(copy_spans_check((p, 2 * p), (0, p), top), Ok(()));
+        for (src, dst) in [
+            ((0, p), (0, p)),
+            ((0, 2 * p), (p, 3 * p)),
+            ((p, 3 * p), (0, 2 * p)),
+            ((0, 4 * p), (p, 2 * p)),
+            ((p, 2 * p), (0, 4 * p)),
+        ]
+        {
+            assert_eq!(
+                copy_spans_check(src, dst, top),
+                Err(SyscallError::InvalidArgument),
+                "src {src:?} dst {dst:?}"
+            );
+        }
+    }
+
+    // The defects caught: two read locks taken in descending address order,
+    // which deadlocks against a merge holding the lower object's write lock
+    // and waiting for the higher one's; and one object's read lock taken
+    // twice, past the one reader a CPU holds.
+    #[test]
+    fn a_copy_takes_the_lower_lock_first_and_one_objects_lock_once()
+    {
+        assert_eq!(
+            read_lock_order((0x100, 'a'), (0x200, 'b')),
+            ('a', Some('b'))
+        );
+        assert_eq!(
+            read_lock_order((0x200, 'a'), (0x100, 'b')),
+            ('b', Some('a'))
+        );
+        assert_eq!(read_lock_order((0x100, 'a'), (0x100, 'b')), ('a', None));
     }
 }

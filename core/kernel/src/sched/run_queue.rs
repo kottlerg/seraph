@@ -2446,8 +2446,8 @@ impl PerCpuScheduler
     /// read it under this CPU's `lock` to post the preemption the link owes,
     /// a remote one exact up to the dispatch the wake IPI covers (`link`).
     /// The other caller is this CPU with interrupts masked and no lock, at a
-    /// return to user mode or between two batches of a `SYS_MEMORY_ZERO` or a
-    /// `SYS_MEMORY_WRITE` (`syscall::mem::store_pages`): a link it
+    /// return to user mode or between two batches of a `SYS_MEMORY_ZERO`, a
+    /// `SYS_MEMORY_WRITE` or a `SYS_MEMORY_COPY` (`syscall::mem::store_pages`): a link it
     /// made itself precedes the read in program order, and a link another CPU
     /// makes is followed by the wake IPI, whose own return to user mode, or
     /// the store's test after the next batch, reads again, or, when it cleared

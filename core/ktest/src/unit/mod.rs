@@ -26,6 +26,7 @@ pub mod init_layout;
 pub mod ipc;
 pub mod klog;
 pub mod locked_windows;
+pub mod memory_copy;
 pub mod memory_write;
 pub mod memory_zero;
 pub mod mm;
@@ -566,6 +567,36 @@ pub fn run_all(ctx: &TestContext)
     run_test!(
         "memory_write::refuses_a_device_source",
         memory_write::refuses_a_device_source(ctx)
+    );
+
+    // ── Kernel copy between Memory caps' pages (SYS_MEMORY_COPY) ─────────────
+    run_test!(
+        "memory_copy::copies_the_range_and_nothing_else",
+        memory_copy::copies_the_range_and_nothing_else(ctx)
+    );
+    run_test!(
+        "memory_copy::refuses_without_the_rights_each_side_needs",
+        memory_copy::refuses_without_the_rights_each_side_needs(ctx)
+    );
+    run_test!(
+        "memory_copy::refuses_a_malformed_range",
+        memory_copy::refuses_a_malformed_range(ctx)
+    );
+    run_test!(
+        "memory_copy::refuses_below_either_retype_cursor",
+        memory_copy::refuses_below_either_retype_cursor(ctx)
+    );
+    run_test!(
+        "memory_copy::a_freed_retype_reads_as_a_mapping_does",
+        memory_copy::a_freed_retype_reads_as_a_mapping_does(ctx)
+    );
+    run_test!(
+        "memory_copy::refuses_a_deleted_handle",
+        memory_copy::refuses_a_deleted_handle(ctx)
+    );
+    run_test!(
+        "memory_copy::one_object_copies_disjoint_ranges_and_refuses_overlap",
+        memory_copy::one_object_copies_disjoint_ranges_and_refuses_overlap(ctx)
     );
 
     // ── Notification syscalls ───────────────────────────────────────────────────────

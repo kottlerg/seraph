@@ -326,9 +326,10 @@ unsafe fn write_u64_at(phys: u64, offset: u64, value: u64)
 }
 
 /// Pages the kernel zeroes between two interrupt windows: [`FreedClear`]'s
-/// batch, and that of `SYS_MEMORY_ZERO` and `SYS_MEMORY_WRITE`
-/// (`syscall::mem::STORE_BATCH_PAGES`). 16 pages, about a microsecond of
-/// stores on x86-64 under KVM, so a clear or a store of any size masks interrupts no longer than a 16-page one does.
+/// batch, and that of `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` and
+/// `SYS_MEMORY_COPY` (`syscall::mem::STORE_BATCH_PAGES`). 16 pages, about a
+/// microsecond of stores on x86-64 under KVM, so a clear or a store of any
+/// size masks interrupts no longer than a 16-page one does.
 pub(crate) const CLEAR_BATCH_PAGES: usize = 16;
 
 /// [`CLEAR_BATCH_PAGES`] in bytes.

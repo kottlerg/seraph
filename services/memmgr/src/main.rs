@@ -3587,9 +3587,9 @@ fn handle_mark_no_lend(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer,
 /// nonzero, and an optional fourth word naming a NUMA node `n` as `n + 1`, or
 /// none as 0. The walk visits at most [`free_pool::RESIDENCY_VISITS`] regions
 /// and chunks with an entry, and for a node reads the node of at most
-/// [`free_pool::RESIDENCY_NODE_READS`] resident frames from the kernel, none
-/// on a machine of one node, whose node holds every resident page; the
-/// reply's word 0 is where it stopped, the range's end when it is all done,
+/// [`free_pool::RESIDENCY_NODE_READS`] resident frames from the kernel, on a
+/// machine of one node too, where a frame outside every range the firmware
+/// gives a node is on none; the reply's word 0 is where it stopped, the range's end when it is all done,
 /// from which the sender asks again, and its later words the pages from `va`
 /// to there in each state and, for a node, the resident ones on it
 /// (`services/memmgr/docs/ipc-interface.md` § Label 39: `QUERY_RESIDENCY`).
@@ -3616,17 +3616,6 @@ fn handle_query_residency(l: &MemLedger, req: &IpcMessage, answer: &mut Answer, 
     let (count, stop) = match node.checked_sub(1)
     {
         None => l.residency(rec, va, end, None),
-        Some(_) if nodes == 1 =>
-        {
-            let (count, stop) = l.residency(rec, va, end, None);
-            (
-                free_pool::Residency {
-                    on_node: count.resident,
-                    ..count
-                },
-                stop,
-            )
-        }
         Some(node) =>
         {
             let mut on_node =

@@ -2091,8 +2091,9 @@ the chunks that have an entry, counting the pages between them by arithmetic, an
 no longer than a `MAKE_RESIDENT` that finds nothing to restore. A request that names a node also
 reads, with one `cap_info` call each (`CAP_INFO_MEMORY_NODE`), the node of each frame of the
 resident chunks it counts, at most `RESIDENCY_NODE_READS` (64) frames, and stops before the chunk
-whose frames would pass that bound; so its hold is that walk and at most 64 such kernel calls. On a
-machine of one node it reads none: every resident page is on node 0. A range past these bounds is
+whose frames would pass that bound; so its hold is that walk and at most 64 such kernel calls. It
+reads them on a machine of one node too, where a frame outside every range the firmware gives a node
+is on none. A range past these bounds is
 counted over several requests, each from where the one before stopped: the parts are disjoint, so no
 page is counted twice, but a range counted over several requests is not counted at one instant, and
 a chunk can change state between two of them. A process with no delegated address space is counted

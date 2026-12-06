@@ -1102,7 +1102,7 @@ production value is raised.
 | `ChildStack` | `core/ktest/src/main.rs` | 16 KiB, less the 16 B guard-unmap flag at its top | test fixture | 32 KiB of BSS per static: the stack and its `STACK_GUARD_PAGES` guard, whose frames stay allocated once `top` unmaps them | correct as is | None |
 | `IPC_BUF`, `IpcPage` | `core/ktest/src/main.rs` | one page | ABI width | 4 KiB each | correct as is | None |
 | `MAX_STRESS_THREADS` | `core/ktest/src/stress/mod.rs` | 64 | ABI width (one notification bit per worker) | 2 MiB BSS (64 `ChildStack`s with their guards) | correct as is | None |
-| `POOL_SIZE` (frame pool) | `core/ktest/src/frame_pool.rs` | 64 | ABI width (`u64` availability bitmap) | 256 B plus 64 pages | correct as is | Pin `POOL_SIZE <= 64` with a const assert |
+| `POOL_SIZE` (frame pool) | `core/ktest/src/frame_pool.rs` | 64 | ABI width (`u64` availability bitmap) | 256 B plus 64 pages, and the fewer than 16 pages above them that the pool's 64 KiB alignment leaves unused | correct as is | Pin `POOL_SIZE <= 64` with a const assert |
 | `UNSCALED_CPUS`, `scaled_polls` | `core/ktest/src/main.rs` | 16, `u32` saturating | test fixture | none | correct as is | None |
 | `BUF_BYTES`, `MAX_READS` (kernel log drain) | `core/ktest/src/klog.rs` | 4 KiB buffer, 64 reads a drain | test fixture (a drain ends while the kernel keeps appending) | 4 KiB BSS | correct as is | None |
 | `REPORT_SLICES`, `REPORT_SLICE_MS` | `core/ktest/src/tally.rs` | 1000 x 5 ms | test fixture | none | correct as is | None |

@@ -876,7 +876,23 @@ fn node_order(cpu: u64) -> NodeOrder
     {
         return NodeOrder::ONE_NODE;
     }
-    let home = syscall::cpu_node(cpu).unwrap_or(0);
+    order_from(syscall::cpu_node(cpu).unwrap_or(0), count)
+}
+
+/// The order [`node_order`] gives a receive thread of node class `home`, for
+/// a demand fault's selection that its home node cannot back
+/// (`free_pool::FreePool::select_near`): rebuilt from the kernel's distances
+/// rather than kept, so memmgr holds no table of orders by node, at the cost
+/// of one distance read for each other node on that path alone.
+fn home_order(home: u16) -> NodeOrder
+{
+    order_from(u64::from(home), NODES.load(Ordering::Relaxed))
+}
+
+/// The order from node `home` of a machine of `count` nodes, by the
+/// kernel's distances (`SystemInfoType::NodeDistance`).
+fn order_from(home: u64, count: u64) -> NodeOrder
+{
     NodeOrder::by_distance(
         u32::try_from(home).unwrap_or(u32::MAX),
         u32::try_from(count).unwrap_or(u32::MAX),
@@ -913,8 +929,9 @@ fn select(l: &mut MemLedger, want: u32, fit: Fit) -> Result<Grant, u64>
     select_at(l, want, fit, None)
 }
 
-/// [`select`] for a demand fault's run, from node class `home` first, the
-/// receiving thread's own (`free_pool::FreePool::select_near`), when given.
+/// [`select`] for a demand fault's run, in the node order from class `home`,
+/// the receiving thread's own (`free_pool::FreePool::select_near`), when
+/// given.
 fn select_at(l: &mut MemLedger, want: u32, fit: Fit, home: Option<u16>) -> Result<Grant, u64>
 {
     select_pooled(l, want, fit, home).or_else(|code| {
@@ -936,13 +953,15 @@ fn select_at(l: &mut MemLedger, want: u32, fit: Fit, home: Option<u16>) -> Resul
     })
 }
 
-/// One selection from the free pool as it stands, from node class `home`
-/// first when given.
+/// One selection from the free pool as it stands, in the node order from
+/// node class `home` when given ([`home_order`]).
 fn select_pooled(l: &mut MemLedger, want: u32, fit: Fit, home: Option<u16>) -> Result<Grant, u64>
 {
     match home
     {
-        Some(home) => l.pool.select_near(&mut l.arena, want, fit, home, split),
+        Some(home) => l
+            .pool
+            .select_near(&mut l.arena, want, fit, (home, home_order), split),
         None => l.pool.select(&mut l.arena, want, fit, split),
     }
     .map_err(|e| match e
@@ -4669,9 +4688,9 @@ struct FaultTarget
     /// a whole chunk comes from first ([`select_fault_pages`]); [`NODE_NULL`]
     /// for none.
     cache: NodeIdx,
-    /// The node class of the thread that receives the fault, from which a
-    /// run its cache cannot give comes first (`free_pool::NodeOrder::home`,
-    /// [`select_at`]); `None` for a node-blind selection, or none.
+    /// The node class of the thread that receives the fault, in whose node
+    /// order a run its cache cannot give is taken (`free_pool::NodeOrder::home`,
+    /// [`home_order`], [`select_at`]); `None` for a node-blind selection.
     home: Option<u16>,
     /// The chunks of the fault's window past the faulting page's
     /// ([`window_target`]), which [`back_fault_span`] backs beside it.

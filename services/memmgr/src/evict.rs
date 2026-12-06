@@ -1185,9 +1185,9 @@ pub(crate) struct ChunkAt<'a>
     pub(crate) region: &'a DemandRegion,
     pub(crate) page_base: u64,
     pub(crate) aspace: u64,
-    /// For a fault, the node class of the thread that receives it, from which
-    /// a restore's runs come first (`free_pool::NodeOrder::home`); `None`
-    /// for a node-blind selection.
+    /// For a fault, the node class of the thread that receives it, in whose
+    /// node order a restore's runs are taken (`free_pool::NodeOrder::home`,
+    /// `crate::home_order`); `None` for a node-blind selection.
     pub(crate) home: Option<u16>,
 }
 
@@ -1637,7 +1637,7 @@ fn reclaim(
 
 /// Select runs covering exactly the pages the mask `backed` names of the chunk
 /// at `chunk_base`, span by span, none over an unbacked page, into `runs`, each
-/// with its address, from node class `home` first when given. Returns their
+/// with its address, in the node order from class `home` when given. Returns their
 /// count.
 ///
 /// # Errors

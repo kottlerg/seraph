@@ -77,8 +77,8 @@ pub use ledger::{
 };
 pub use object_va::ObjectVa;
 pub use pool::{
-    CACHE_CHUNKS_MAX, CACHE_POOL_SHARE, Fit, FreePool, Grant, GrantEntry, MAX_GRANT_RUNS, Refill,
-    RefillRuns, SelectError, cache_bound,
+    CACHE_CHUNKS_MAX, CACHE_POOL_SHARE, CacheFill, Fit, FreePool, Grant, GrantEntry,
+    MAX_GRANT_RUNS, Refill, RefillRuns, SelectError, cache_bound,
 };
 pub use pressure::{
     PRESSURE_BAND_DIVISOR, PRESSURE_LOW_DIVISOR, PRESSURE_SLICE, PassStep, PressureBits,

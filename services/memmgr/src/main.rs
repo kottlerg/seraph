@@ -20,7 +20,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use free_pool::{
-    ArenaLayout, Attachment, CHUNK_BYTES, ChargeError, ChunkState, Commit, CommitNeed,
+    ArenaLayout, Attachment, CHUNK_BYTES, CacheFill, ChargeError, ChunkState, Commit, CommitNeed,
     DEMAND_CHUNK_PAGES, DeferredRun, DemandRegion, Evict, Fit, FrameDesc, FreeRun, GRANT_RUN_SLOTS,
     Grant, HANDLE_SLOTS, Ledger, MAX_GRANT_RUNS, NO_MAX, NO_REGION_ID, NODE_NULL, Node, NodeError,
     NodeHandle, NodeIdx, NodeSpec, PRESSURE_SLICE, PROCESS_SLOTS, PT_DONATION_PAGES, PressureBits,
@@ -4402,7 +4402,7 @@ fn tail_due(l: &MemLedger, answer: &Answer) -> bool
         || l.pressure_due()
         || l.retire_due()
         || evict::jobs_done()
-        || refill_due(l, answer.cache).is_some()
+        || refill_due(l, answer.cache, CacheFill::Mark).is_some()
         || answer.slots.len() < SLOT_CACHE_MARK
 }
 
@@ -8313,9 +8313,9 @@ fn add_cache() -> NodeIdx
     l.pool.add_cache(&mut l.arena).unwrap_or(NODE_NULL)
 }
 
-/// Refill this thread's cache of free demand-chunk runs when it holds half
-/// its bound or fewer (`free_pool::cache_bound`) and the pool is at NORMAL
-/// (services/memmgr/docs/memory-pool.md § Per-CPU caches): the reply goes
+/// Refill this thread's cache of free demand-chunk runs when a refill is due
+/// at `fill` ([`refill_due`]) (services/memmgr/docs/memory-pool.md § Per-CPU
+/// caches): the reply goes
 /// first, alone ([`Answer::flush`]), and the level is read again past it;
 /// under G one run of the cache's room,
 /// of no more pages than leave the level NORMAL (`MemLedger::normal_room`),
@@ -8324,10 +8324,10 @@ fn add_cache() -> NodeIdx
 /// for its splits into chunk runs; under G again they are filed on the
 /// cache, and what a drain since, a refused split or a full arena leaves
 /// goes back to the pool.
-fn refill_cache(held: &mut Held, answer: &mut Answer)
+fn refill_cache(held: &mut Held, answer: &mut Answer, fill: CacheFill)
 {
     let cache = answer.cache;
-    let Some(bound) = refill_due(held, cache)
+    let Some(bound) = refill_due(held, cache, fill)
     else
     {
         return;
@@ -8342,7 +8342,9 @@ fn refill_cache(held: &mut Held, answer: &mut Answer)
     }
     let l: &mut MemLedger = held;
     let room = l.normal_room(pool_total_pages());
-    let Some(refill) = l.pool.begin_refill(&mut l.arena, cache, bound, room, split)
+    let Some(refill) = l
+        .pool
+        .begin_refill(&mut l.arena, cache, bound, fill, room, split)
     else
     {
         return;
@@ -8359,30 +8361,32 @@ fn refill_cache(held: &mut Held, answer: &mut Answer)
 
 /// The bound of the cache of free demand-chunk runs `cache`
 /// (`free_pool::cache_bound`) when a refill of it is due
-/// ([`refill_cache`]): it holds half its bound or fewer and the pool is at
-/// NORMAL. Read under either hold of G, since only its own thread takes from
-/// or refills the cache.
-fn refill_due(l: &MemLedger, cache: NodeIdx) -> Option<u32>
+/// ([`refill_cache`]): it holds `fill`'s mark or fewer (`CacheFill::mark`),
+/// fewer than half its bound on the fault path and fewer than its bound on a
+/// request turn, and the pool is at NORMAL. Read under either hold of G,
+/// since only its own thread takes from or refills the cache.
+fn refill_due(l: &MemLedger, cache: NodeIdx, fill: CacheFill) -> Option<u32>
 {
     if cache == NODE_NULL || current_pressure() != PressureLevel::Normal
     {
         return None;
     }
     let bound = free_pool::cache_bound(pool_total_pages(), RECEIVE_THREADS.load(Ordering::Relaxed));
-    (bound != 0 && l.pool.cache_len(&l.arena, cache) <= bound / 2).then_some(bound)
+    (bound != 0 && l.pool.cache_len(&l.arena, cache) <= fill.mark(bound)).then_some(bound)
 }
 
 /// Refill this thread's cache of free arena slots when it holds fewer than
-/// [`SLOT_CACHE_MARK`] (services/memmgr/docs/memory-pool.md § Metadata
-/// Arena): the cache takes free slots outside the arena's reserve
+/// `fill`'s slots (`CacheFill::slots`), [`SLOT_CACHE_MARK`] on the fault path
+/// and [`SLOT_CACHE_SLOTS`] on a request turn
+/// (services/memmgr/docs/memory-pool.md § Metadata Arena): the cache takes free slots outside the arena's reserve
 /// (`free_pool::Arena::fill_cache`). At NORMAL, when too few are free, the
 /// arena grows first ([`ensure_slots`]), after the reply goes alone
 /// ([`Answer::flush`]); at any other level the cache takes only the slots
 /// already free, so the pages a growth takes stay with the pool.
-fn refill_slots(held: &mut Held, answer: &mut Answer)
+fn refill_slots(held: &mut Held, answer: &mut Answer, fill: CacheFill)
 {
     let have = answer.slots.len();
-    if have >= SLOT_CACHE_MARK
+    if have >= fill.slots()
     {
         return;
     }
@@ -8586,9 +8590,22 @@ fn exclusive_turn(
     }
     signal_pressure(&mut held, answer);
     // After the pressure step, which drains the caches when the level
-    // left NORMAL, so a refill starts only at NORMAL.
-    refill_cache(&mut held, answer);
-    refill_slots(&mut held, answer);
+    // left NORMAL, so a refill starts only at NORMAL. A turn that handled a
+    // request other than a fault holds G exclusively for it anyway and fills
+    // both caches; a fault's turn, and one that received nothing, whose
+    // timing a wait's end sets, refills only a cache below its mark, so faults
+    // drawn from full caches take half a run cache's bound before one refills
+    // (services/memmgr/docs/memory-pool.md § Per-CPU caches).
+    let fill = if matches!(turn, Turn::Request(req) if req.label != syscall_abi::FAULT_LABEL)
+    {
+        CacheFill::Full
+    }
+    else
+    {
+        CacheFill::Mark
+    };
+    refill_cache(&mut held, answer, fill);
+    refill_slots(&mut held, answer, fill);
     held
 }
 

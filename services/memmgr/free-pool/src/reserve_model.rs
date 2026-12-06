@@ -12,6 +12,9 @@
 //! [`crate::FreePool::reserve_listed`]), and a depth-first search runs every
 //! interleaving of their steps and of the sections of an exclusive holder,
 //! which runs only while no fault is in its admission, as the lock makes it.
+//! A fault backs a window of one chunk or more, each chunk admitted in turn
+//! under the same hold, a refusal ending the window with the chunks before it
+//! charged.
 //! It checks that no reservation raises a subtree past its max, nor takes the
 //! selectable pages below the floor, beyond where the last exclusive section
 //! left them; that whenever no fault is in its admission, every count equals
@@ -52,9 +55,11 @@ enum Fault
     Taken,
     /// The cached pages refused; about to lower the own count.
     Unown,
-    /// Admitted: its pages are charged and off the cache.
+    /// Admitted: the pages of every chunk of its window are charged and off
+    /// the cache.
     Charged,
-    /// Refused, every count as it was.
+    /// Refused at a chunk: the chunks before it are charged, every count of
+    /// the refused one as it was.
     Refused,
     /// Its charge was released by an exclusive section.
     Released,
@@ -63,11 +68,12 @@ enum Fault
 impl Fault
 {
     /// Whether the fault is in its admission, between its first step and its
-    /// outcome: one about to raise its record's node has changed nothing yet,
-    /// so it stands for a fault whose shared hold is still to be taken.
-    fn in_flight(self) -> bool
+    /// outcome, `admitted` chunks of its window charged: one about to raise
+    /// its record's node for its first chunk has changed nothing yet, so it
+    /// stands for a fault whose shared hold is still to be taken.
+    fn in_flight(self, admitted: usize) -> bool
     {
-        !matches!(self, Self::Raise(0)) && !self.ended()
+        !(self.ended() || self == Self::Raise(0) && admitted == 0)
     }
 
     /// Whether the fault has its outcome.
@@ -104,14 +110,19 @@ enum Variant
     SkipRollback,
     /// The cached pages read, checked against the room, then lowered.
     CheckThenTake,
+    /// A refusal of a later chunk of a window that declines the whole
+    /// fault, the chunks before it left charged but not counted as backed.
+    DropPrefix,
 }
 
 /// What the model starts from.
 struct Model
 {
     variant: Variant,
-    /// The pages each fault charges.
+    /// The pages each chunk of a fault's window charges.
     faults: Vec<u64>,
+    /// The chunks of each fault's window.
+    chunks: Vec<usize>,
     max: [u64; NODES],
     /// The subtree counts and the own count the faults find, charged before.
     base: [u64; NODES],
@@ -131,8 +142,9 @@ struct State
     own: u64,
     pooled: u64,
     listed: u64,
-    /// Each fault's place, and the word it read for a defect's later step.
-    faults: Vec<(Fault, u64)>,
+    /// Each fault's place, the word it read for a defect's later step, and
+    /// the chunks of its window charged.
+    faults: Vec<(Fault, u64, usize)>,
     /// The exclusive sections not yet run.
     sections: usize,
     /// The subtrees and the selectable pages the last exclusive section left,
@@ -166,7 +178,7 @@ impl Model
             own: self.base_own,
             pooled: self.pooled,
             listed: self.listed,
-            faults: vec![(Fault::Raise(0), 0); self.faults.len()],
+            faults: vec![(Fault::Raise(0), 0, 0); self.faults.len()],
             sections: 0,
             epoch: (self.base, self.pooled + self.listed),
         }
@@ -190,7 +202,7 @@ impl Model
         let mut next: Vec<State> = (0..s.faults.len())
             .filter_map(|i| self.step_fault(s, i))
             .collect();
-        if s.sections < self.sections.len() && s.faults.iter().all(|f| !f.0.in_flight())
+        if s.sections < self.sections.len() && s.faults.iter().all(|f| !f.0.in_flight(f.2))
         {
             next.push(self.step_section(s));
         }
@@ -201,7 +213,7 @@ impl Model
     {
         let mut n = s.clone();
         let pages = self.faults[i];
-        let (place, read) = n.faults[i];
+        let (place, read, admitted) = n.faults[i];
         let fits = |subtree: u64, max: u64| max == NO_MAX || subtree + pages <= max;
         let refused_at = |node: usize| {
             if node == 0
@@ -295,8 +307,32 @@ impl Model
             }
             Fault::Charged | Fault::Refused | Fault::Released => return None,
         };
-        n.faults[i] = (place, read);
+        let (place, admitted) = self.window_step(i, place, admitted);
+        n.faults[i] = (place, read, admitted);
         Some(n)
+    }
+
+    /// Fault `i`'s place and charged chunks once a step took it to `place`
+    /// with `admitted` chunks charged before: a chunk charged, the window's
+    /// next one is admitted under the same hold, or the fault ends; a refusal
+    /// of a later chunk leaves the chunks before it charged.
+    fn window_step(&self, i: usize, place: Fault, admitted: usize) -> (Fault, usize)
+    {
+        match place
+        {
+            Fault::Charged if admitted + 1 < self.chunks[i] => (Fault::Raise(0), admitted + 1),
+            Fault::Charged => (Fault::Charged, admitted + 1),
+            Fault::Refused if self.variant == Variant::DropPrefix => (Fault::Refused, 0),
+            Fault::Raise(_)
+            | Fault::Add(_)
+            | Fault::Lower(_)
+            | Fault::Own
+            | Fault::Take
+            | Fault::Taken
+            | Fault::Unown
+            | Fault::Refused
+            | Fault::Released => (place, admitted),
+        }
     }
 
     fn step_section(&self, s: &State) -> State
@@ -307,9 +343,12 @@ impl Model
             Section::LowerMax(k) => n.max[k] = n.subtree[k].saturating_sub(1),
             Section::Release =>
             {
-                if let Some(i) = n.faults.iter().position(|f| f.0 == Fault::Charged)
+                if let Some(i) = n
+                    .faults
+                    .iter()
+                    .position(|f| matches!(f.0, Fault::Charged | Fault::Refused) && f.2 > 0)
                 {
-                    let pages = self.faults[i];
+                    let pages = self.faults[i] * n.faults[i].2 as u64;
                     for subtree in &mut n.subtree
                     {
                         *subtree -= pages;
@@ -348,7 +387,7 @@ impl Model
         {
             return Some(Outcome::UnderFloor);
         }
-        if s.faults.iter().any(|f| f.0.in_flight())
+        if s.faults.iter().any(|f| f.0.in_flight(f.2))
         {
             return None;
         }
@@ -356,8 +395,8 @@ impl Model
             .faults
             .iter()
             .zip(&self.faults)
-            .filter(|(f, _)| f.0 == Fault::Charged)
-            .map(|(_, &pages)| pages)
+            .filter(|(f, _)| f.0 != Fault::Released)
+            .map(|(f, &pages)| pages * f.2 as u64)
             .sum();
         let total = self.pooled + self.listed;
         let consistent = (0..NODES).all(|k| s.subtree[k] == self.base[k] + charged)
@@ -400,6 +439,7 @@ fn contended(variant: Variant) -> Model
     Model {
         variant,
         faults: vec![2, 2, 1],
+        chunks: vec![1; 3],
         max: [4, 5, NO_MAX],
         base: [0, 1, 3],
         base_own: 0,
@@ -480,4 +520,32 @@ fn a_check_then_take_of_the_cached_pages_is_caught()
         ..contended(Variant::CheckThenTake)
     };
     assert_eq!(m.explore(), Outcome::UnderFloor);
+}
+
+// Windows of two and three chunks, each chunk admitted in turn under one
+// hold, beside the exclusive sections: a later chunk refused at the parent's
+// max or at the room on the caches ends its window with the chunks before it
+// charged, and every bound and account holds.
+#[test]
+fn windows_admitted_chunk_by_chunk_keep_every_max_the_floor_and_the_accounts()
+{
+    let m = Model {
+        faults: vec![1, 1],
+        chunks: vec![2, 3],
+        ..contended(Variant::Cas)
+    };
+    assert_eq!(m.explore(), Outcome::Sound);
+}
+
+// Defect caught: a window whose later chunk is refused declines the whole
+// fault, so the chunks before it stay charged with no backing to count them.
+#[test]
+fn a_window_that_drops_its_charged_chunks_on_a_later_refusal_is_caught()
+{
+    let m = Model {
+        faults: vec![1, 1],
+        chunks: vec![2, 3],
+        ..contended(Variant::DropPrefix)
+    };
+    assert_eq!(m.explore(), Outcome::Inconsistent);
 }

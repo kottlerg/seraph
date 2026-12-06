@@ -223,12 +223,13 @@ cleared the same way when memmgr takes it.
 When the kernel refuses the zero, memmgr keeps the run: a grant's record and charge are undone, it
 goes back to the pool whole and the request fails with `QUOTA`, and a demand fault's run goes back
 to the pool and the fault is declined with code 9 ([`ipc-interface.md`](ipc-interface.md) §
-Kernel-origin fault message).
+Kernel-origin fault message). A further chunk of a fault's window whose zero is refused only ends
+the window before it ([Demand faults](#demand-faults)).
 
 The clearing costs one `SYS_MEMORY_ZERO` call per run, the kernel's stores over its pages in its
-16-page batches. The ubench suite's `ubench.fault_fill` lines report the cycles of a 16-page demand
-fault and of a grant-and-map of the same size, the measure of a change to that work
-([services/ubench/README.md](../../ubench/README.md#benchmarks) § Benchmarks).
+16-page batches. The ubench suite's `ubench.fault_fill` lines report the cycles of a demand fault
+of 1, 16 and `WINDOW_MAX` (32) pages and of a 16-page grant-and-map, the measure of a change to
+that work ([services/ubench/README.md](../../ubench/README.md#benchmarks) § Benchmarks).
 
 **Written content.** A run memmgr writes whole before it hands it out needs no clear. memmgr maps
 no frame to write it: the kernel writes such a run, and the pages of a Memory capability a request
@@ -376,13 +377,31 @@ without taking a node.
 ## Demand faults
 
 A demand-paged region is backed in chunks of `DEMAND_CHUNK_PAGES` (16) pages, aligned to the
-region's base and clamped to its end. On a fault in a region, memmgr backs the part of the
-faulting page's chunk that no earlier run backs: the largest span of the chunk that holds the
-faulting page and no page of a run memmgr mapped before, which it reads from the chunk's entry in
-the region's chunk table ([Chunk table](#chunk-table)). On a pool with a free run that covers the
-span, that is the whole chunk on its first fault, backed by one run.
+region's base and clamped to its end. On a fault in a region, memmgr backs a window of pages around
+the faulting page, which it chooses from the region's access pattern (`free_pool::window`): the
+backed masks of the chunks around the page in the region's chunk table ([Chunk table](#chunk-table))
+and the region's isolation score, a count kept in its node.
 
-The span is a fault-around preference, and the process's budget node bounds it. memmgr first admits
+- **A stream.** A fault beside a backed page continues a sequential stream. Its window runs from
+  the page away from the backed one, ascending or descending, for as many pages as the backed run
+  beside it holds, between one chunk and `WINDOW_MAX` (32) pages, ending on a chunk boundary and
+  never short of the faulting chunk's end. The score becomes 0. So a stream backs 16, 16, then 32
+  pages a fault, and a page with backed pages on both sides backs itself alone.
+- **An isolated fault.** A fault with no backed neighbour backs the faulting chunk's hole, as a
+  fixed chunk window does, and adds one to the score, until `SPARSE_SCORE` (8) such faults have
+  come in a row. From then on the region is sparse, and an isolated fault backs its page alone,
+  until a fault beside a backed page shows a stream again.
+
+Within the faulting chunk the window holds the faulting page and no page of a run memmgr mapped
+before: the largest span of the chunk that holds the faulting page and no backed page, cut to the
+window. Past that chunk it covers only whole chunks that hold no data, its further chunks, and stops
+before the first that does. The masks show where every stream stands, so memmgr records no stream,
+and any number of interleaved streams in one region is recognised. On a pool with a free run that
+covers the faulting chunk's part, that part is backed by one run; each further chunk is backed by
+a run of its own.
+
+The span, the window's part in the faulting chunk, is a fault-around preference, and the process's
+budget node bounds it. memmgr first admits
 as much of the span as the node takes ([Distribution policy](#distribution-policy)): the span,
 clamped to what the max of the node and of every ancestor leaves, and to the free pages outside
 `promised` ([Commit](#commit)) above, for a node outside the system reserve, the growth floor (the
@@ -440,6 +459,40 @@ path's; the record and region the shared section found go with it ([Concurrency]
 A committed region's fault stays exclusive: its draw takes from `promised` and the free pages
 together and can evict. A zero or a map that fails takes G exclusively, funds the map and maps again
 as above, or takes the run back and serves the fault again under that hold.
+
+The admission, the clamps and the fallbacks above are the faulting chunk's. A further chunk is a
+prefetch, taken in the same section as the faulting chunk's run, nearest first, only while the
+pressure level is `NORMAL` ([Memory pressure](#memory-pressure)) and only when the faulting
+chunk's run covers the window's part in that chunk whole. Each is admitted whole or not at all, with
+no clamp, recheck, limit event or eviction: in an uncommitted region by the max and the growth floor
+as a shared fault's admission reads them, in a committed one by the draw's room above its floor. Its
+run is the faulting thread's cache's first or one free run of exactly its pages; it is recorded,
+charged and pinned as the faulting chunk's is. The first further chunk that is not unbacked and
+empty, not admitted, or not covered by such a run ends the window, the chunks before it taken. With
+G released every run of the window is zeroed before the first map, and the runs are then mapped in
+order, the faulting chunk's first. In the next section the runs mapped whole are kept and every
+other is taken back, so a zero or a map that fails past the faulting chunk only shortens the window.
+The common fault's shared hold serves a window in the same way: the window must cover the faulting
+chunk whole, and each further chunk is recorded as a common fault of its own would be, from the
+thread's cache, its admission refused ending the window. The thread's run cache must hold a run for
+every chunk of the window, and its slot cache every node the chunks' paths lack, each counted once,
+or the fault goes to an exclusive hold with nothing changed, so a window is never cut short for want
+of a cache. An isolated fault in a sparse region backs
+less than its chunk, so it takes the exclusive hold. Every chunk of a window is recorded in one
+section, at most `WINDOW_MAX` / `DEMAND_CHUNK_PAGES` (2) chunks, which bounds the section as one
+`FILL_REGION` stretch of `FILL_CHUNKS` chunks bounds its own.
+
+A window spares the per-fault part of a fault's cost, never the per-chunk part. The per-fault part
+is the fault's delivery to memmgr, memmgr's turn and the resume, which a window pays once. The
+per-chunk part stays because the chunk is the record unit, so each chunk of a window is a run of its
+own with its own Memory cap: each takes one zero and one map, two kernel calls that each pin and
+check that cap, besides the zeroing of its pages and its record. Only a run that backs more than
+one chunk would spare those calls. memmgr's bookkeeping does not add a walk of the chunk table per
+chunk. The window's read of the masks walks the table to the directory above the faulting chunk,
+and once more for each directory its reads cross. The records write from what that read found, and
+walk only to make the path of a chunk whose directory the table lacks. In the next section the
+unpins walk to those directories again, since a node read under one hold of G is not kept past
+its release.
 
 ---
 
@@ -580,18 +633,26 @@ carved from its own pool:
   arena before the address space does.
 - A free list threads the unused slots. Allocation pops the head; free pushes
   it back.
-- Each receive thread holds a cache of at most `SLOT_CACHE_SLOTS` (8) free slots outside the
+- Each receive thread holds a cache of at most `SLOT_CACHE_SLOTS` (12) free slots outside the
   reserve (`free_pool::SlotCache`), from which its demand faults take the slots of a run's record
   first, the run's frame descriptor and the missing nodes of its chunk's path ([Demand
   faults](#demand-faults)), and the free list after. A fault served under a shared hold of G takes
   the path's nodes from the cache alone, its frame descriptor being the run's own slot on the
-  thread's run cache, and goes to an exclusive hold when the cache holds too few. The cache is an
+  thread's run cache, and goes to an exclusive hold when the cache holds too few for its whole
+  window. The cache is an
   array of slot indices in the thread's own state, so a draw from it finds its slot with no read or
   write of any other. A cached slot is off the free list and counts as allocated. In its turn's tail
-  ([Receive loop](#receive-loop)), a thread whose cache holds fewer than `SLOT_CACHE_MARK` (4) slots
+  ([Receive loop](#receive-loop)), a thread whose cache holds fewer than `SLOT_CACHE_MARK` (6) slots
   refills it from the free list: at `NORMAL` the arena grows first when too few slots are free, and
   at any other level the cache takes only the slots already free, so the pages a growth takes stay
-  with the pool. No cache is drained; together they hold at most 8 slots per receive thread.
+  with the pool. The mark is the most a stream's window takes from the cache, `WINDOW_MAX` /
+  `DEMAND_CHUNK_PAGES` + `SLOT_CACHE_LEVELS` (2 + 4): a leaf for each chunk of the window, and,
+  past a boundary of the chunk table, a directory for each level up to the boundary's, the chunk
+  before sharing every node above. A window spans at most `DIR_FANOUT` chunks, so it crosses one
+  boundary at most, and up to the fourth level in a region of up to `DIR_FANOUT`^5 chunks (486
+  MiB); in a larger region one window in each `DIR_FANOUT`^5 chunks of a stream needs more and
+  takes the exclusive hold. The bound is twice the mark, so a refill serves several faults. No
+  cache is drained; together they hold at most 12 slots per receive thread.
 - The last `ARENA_RETURN_RESERVE` (1) free slot is held back from every
   allocation except a last-resort return of a run to the pool (above), so
   every other allocation sees the arena as full while that slot is still free,
@@ -740,7 +801,8 @@ and the pages of the frame records. The counters lie in a slot of their own
 (`free_pool::BudgetCells`, `Node::Cells`) beside the node's, whose max, flags and links stay plain,
 and are reached in place as atomics, never by a copy of the whole slot. The second is slots no other
 thread reaches meanwhile: those of the holder's own slot cache and run cache, and the region node,
-chunk table and run lists of the process whose stripe it holds. Every other write goes through
+chunk table and run lists of the process whose stripe it holds, the region's isolation score
+(§ Demand faults) included. Every other write goes through
 `&mut`, so the compiler rejects it from a shared holder, and the slot writes go through one unsafe
 entry (`free_pool::Arena::owned`) whose contract names those slots. A shared fault's admission is
 all or nothing: its charge raises each node of the chain by a compare-and-swap that checks the
@@ -769,14 +831,14 @@ word, written with release and read with acquire ordering, hands each slot betwe
 the receive threads.
 
 A fault holds G for its bookkeeping alone (§ Demand faults): the admission, the selection of its
-run, from the faulting thread's cache for a whole chunk (§ Per-CPU caches), and the run's record,
-in slots from the faulting thread's slot cache first (§ Metadata Arena), and charge in one section,
-and the record's completion or undo in the next. The common demand fault holds G shared for both
-(§ Demand faults), so the faults of different processes record their runs at once; any other takes
-G exclusively. Each thread draws from and refills only its own slot cache, which no other thread
-reaches. The run's zeroing or copy
-and its map into the client, the kernel calls that are most of a fault's cost, run with G released,
-under the faulting process's stripe alone, the chunk pinned against eviction. `MAKE_PRIVATE` and
+window's runs, from the faulting thread's cache for a whole chunk (§ Per-CPU caches), and the runs'
+records, in slots from the faulting thread's slot cache first (§ Metadata Arena), and charge in one
+section, and the records' completion or undo in the next. The common demand fault holds G shared for
+both (§ Demand faults), so the faults of different processes record their runs at once; any other
+takes G exclusively. Each thread draws from and refills only its own slot cache, which no other
+thread reaches. The run's zeroing or copy and its map into the client, the kernel calls that are
+most of a fault's cost, run with G released, under the faulting process's stripe alone, the chunk
+pinned against eviction. `MAKE_PRIVATE` and
 `FILL_REGION` write and map their runs under G. A restore of an evicted chunk, for a fault, a
 `MAKE_RESIDENT` or a `SWAP_RESTORE`, holds G likewise (§ Eviction, States): for its admission,
 whose direct reclaim runs in the same section, the selection of its runs and their record on the

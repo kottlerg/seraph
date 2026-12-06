@@ -9,7 +9,9 @@
 //!
 //! Each process is `program-modes faultstorm`
 //! (services/fixtures/program-modes/README.md § faultstorm), pinned to its own
-//! CPU and driven over its stdin and stdout. None of them can time the window:
+//! CPU and driven over its stdin and stdout, its chunks in the `paired`
+//! layout, so each of its stores is one fault backing its chunk alone
+//! (services/memmgr/docs/memory-pool.md § Demand faults). None of them can time the window:
 //! the faults of all of them make it. ubench's own thread, pinned to
 //! [`BENCH_CPU`], times it instead, as `pipeline`'s observer does: per window
 //! it reads its counter, starts every process, waits for each one's word that
@@ -446,6 +448,7 @@ impl Storm
                     &CHUNKS.to_string(),
                     "1",
                     "touch",
+                    "paired",
                 ])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())

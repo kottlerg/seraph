@@ -80,20 +80,19 @@ Each free run (a Memory cap, its page count, and its physical base) is a node
 in the metadata arena (below), in two AA trees (balanced binary search trees)
 at once, both threaded through the runs' own nodes. One is the address tree,
 ordered by physical base: the left child in the run's node, the right child in
-its slot's link. The others are the size trees, one for each node class (below),
-each ordered by page count, then by slot: both children in the run's node, in
-the two words the address tree leaves. Each node's level in each tree takes six
-bits of the page-count word,
-above a page count below 2^52: a node of level L roots at least 2^L - 1 nodes,
-and the arena holds fewer than 2^58 slots, so no level passes 58. Each tree is
-at most 2 log2(P + 1) deep for P pooled runs, so one descent of the address
-tree finds a run's physical neighbours (see [Coalescing](#coalescing)), and one
-descent of a size tree finds a run of its class by its size, however many runs
-share a size. The run count is therefore bounded by RAM, not by a constant: no run is
-turned away for want of a slot, short of the arena being unable to grow with
-its reserve spent. The pool keeps running totals of its free pages and runs;
-its free pages count the runs the receive threads' caches hold, which are in
-no tree ([Per-CPU caches](#per-cpu-caches)).
+its slot's link. The other is its node class's size tree (below), ordered by
+page count, then by slot: both children in the run's node, in the two words the
+address tree leaves. Each node's level in each tree takes six bits of the
+page-count word, above a page count below 2^52: a node of level L roots at least
+2^L - 1 nodes, and the arena holds fewer than 2^58 slots, so no level passes 58.
+Each tree is at most 2 log2(P + 1) deep for P pooled runs, so one descent of the
+address tree finds a run's physical neighbours (see [Coalescing](#coalescing)),
+and one descent of a size tree finds a run of its class by its size, however
+many runs share a size. The run count is therefore bounded by RAM, not by a
+constant: no run is turned away for want of a slot, short of the arena being
+unable to grow with its reserve spent. The pool keeps running totals of its free
+pages and runs; its free pages count the runs the receive threads' caches hold,
+which are in no tree ([Per-CPU caches](#per-cpu-caches)).
 
 **Node classes.** Every pooled run has a node class, kept in the low bits of its
 physical base, which a page-aligned base leaves free: the NUMA node the kernel
@@ -111,7 +110,9 @@ the one size tree, as on a machine without classes. Each class has a size tree
 of its own, so one descent finds a class's best fit or its largest run, the
 search a refill makes ([Per-CPU caches](#per-cpu-caches)); the address tree
 holds every class's runs, and a run merges only with a neighbour of its own
-class ([Coalescing](#coalescing)).
+class ([Coalescing](#coalescing)). The pool holds a size-tree root for each
+value of the class bits, 512 of 8 B (4 KiB), so a run's class indexes the roots
+with no bounds check; the roots past the none class's stay empty.
 
 Selection descends the size trees, never walks the pool, and takes no account of
 nodes: it finds the run one size tree of every run, ordered by page count alone,
@@ -138,14 +139,14 @@ remainder, whose place in the address tree does not change (free runs are
 disjoint, so its base moves only within its gap) and whose place in its size
 tree does not change either while the run below it there is still smaller,
 which one more descent reads; a remainder smaller than that run is taken out of
-its size tree and linked again. Returning a run
-descends the address tree once to its physical neighbours and merges it with
-each adjacent one the kernel accepts ([Coalescing](#coalescing)); a run that
-merges with neither is linked into the address tree as a leaf, the descent's
-path rebalanced, and linked into its class's size tree the same way; a run that
-merges keeps its place in its size tree while the run above it there is still larger,
-as a split's remainder keeps it while the run below it is still smaller. A
-descent keeps its path in a stack array of `PATH_MAX` (128) nodes, more than the
+its size tree and linked again. Returning a run descends the address tree once
+to its physical neighbours and merges it with each adjacent one the kernel
+accepts ([Coalescing](#coalescing)); a run that merges with neither is linked
+into the address tree as a leaf, the descent's path rebalanced, and linked into
+its class's size tree the same way; a run that merges keeps its place in its
+size tree while the run above it there is still larger, as a split's remainder
+keeps it while the run below it is still smaller. A descent
+keeps its path in a stack array of `PATH_MAX` (128) nodes, more than the
 height of a tree of every slot an address space holds. A reclaimed frame's
 descriptor node is rewritten into the run's node in place, and freed when the
 run merges, so reclamation never allocates and cannot fail. A returned run that

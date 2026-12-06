@@ -462,6 +462,8 @@ pub fn run_all(ctx: &crate::TestContext, iters: u32)
     tlb::bench_tlb_shootdown(ctx, &mut h);
     tlb::bench_tlb_shootdown_concurrent(ctx, &mut h);
     tlb::bench_tlb_reach(ctx, &mut h);
+    tlb::bench_tlb_reach_leaf(ctx, &mut h);
+    tlb::bench_large_leaf_promote(ctx, &mut h);
     counter::bench_empty_window(ctx, &mut h);
 
     if syscall::thread_set_affinity(ctx.thread_cap, AFFINITY_ANY).is_err()

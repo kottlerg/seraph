@@ -336,6 +336,10 @@ pub struct AddressSpace
 }
 ```
 
+Its wrapper object, `AddressSpaceObject`, holds the page pool the tables come from and the head
+of the demotion stack (`demote_head_phys`), the leaf tables that large leaves replaced, which
+changes only under `pt_lock` (§ Large Leaves).
+
 The terminal-end observer state (the `death_observers` chain of observer nodes,
 `ended`, `end_reason`) changes and is read only under `death_lock`: the bind
 (`sys_aspace_bind_notification`) pushes a node, drawn from the observing queue's pool, under it, and
@@ -420,9 +424,10 @@ and which no other leaf use claims: bits 52 (Write) and 53 (Execute) on x86-64
 (`PTE_GRANT_WRITE`, `PTE_GRANT_EXECUTE`). The other software bit the paging code uses,
 `POOLED_TABLE` (bit 9 on x86-64, bit 8 on RISC-V), is set only in table entries (§ Page Table
 Node Ownership); on RISC-V, where it shares bit 8 with the grant, every reader of it tells a table
-entry from a leaf first. User leaves are 4 KiB pages only; a RISC-V NAPOT run
-promotes only members whose bits outside the PPN and the A and D bits (`MEMBER_OWN`), the grant
-included, are identical, and a demotion copies them, so the grant survives both.
+entry from a leaf first. A user leaf is a 4 KiB page, or a large leaf that stands for 512 of them
+(§ Large Leaves). A RISC-V NAPOT run promotes only members whose bits outside the PPN and the A and
+D bits (`MEMBER_OWN`), the grant included, are identical, a large leaf only leaves that agree in
+the same way (`LEAF_OWN`), and a demotion copies them, so the grant survives both.
 
 ---
 
@@ -433,7 +438,9 @@ Every leaf the kernel builds carries the accessed bit (A): `PageTableEntry::new_
 (`new_shadow_stack_page`), and on RISC-V `new_page` sets the dirty bit (D) too on a writable leaf.
 A leaf the kernel installs, or rewrites for a map or a permission change, therefore reads accessed
 until `SYS_ASPACE_HARVEST` clears A, the only path that clears it on a user leaf. A NAPOT promotion
-or demotion keeps each slot's A and D (§ NAPOT Contiguity (RISC-V)).
+or demotion keeps each slot's A and D (§ NAPOT Contiguity (RISC-V)), and a large leaf takes the A
+and D of the leaves it replaces and gives its own to the leaves a demotion writes (§ Large
+Leaves).
 
 **Harvest.** `sys_aspace_harvest` runs in three steps:
 
@@ -461,6 +468,15 @@ Each update of a leaf's A or D bit is an atomic read-modify-write of the leaf wo
 because the other writers of those bits do not take `pt_lock`: the hardware page walker, and on
 RISC-V the fault path below. A range is at most `MAX_HARVEST_PAGES` (4096) pages, which bounds the
 bitmap on the kernel stack (512 bytes) and each hold of the lock.
+
+**Large leaves.** A large leaf holds one A bit for its 512 pages, so a harvest reports every page
+of the window in its range when the leaf's A is set. Without a flag the clear changes the leaf's A
+in place, only when the range covers the window whole and the read reported every page of it, as
+for a NAPOT group. With `HARVEST_SPLIT` the clear demotes instead each large leaf whose A is set
+and of which the read reported a page (§ Large Leaves): the reported pages' A is cleared and the
+others keep the leaf's, and the call ends with one invalidation of the space on every CPU that
+runs it, so the next harvest reads each page's own bit. The split runs in the clear step, after
+the copy-out, so a call that faults on the bitmap changes nothing.
 
 **No flush.** Clearing A needs no TLB invalidation. A CPU that caches the translation keeps using
 it, and the next harvest reports the page only if a page walk has set A again. A cached NAPOT entry
@@ -592,6 +608,97 @@ on every alias of a NAPOT member (`napot_set_bits`, § Accessed Bits). The frame
 member as one leaf of its own frame, so promotion and demotion change no count, and a teardown
 releases each member's frame (§ Frame Map Table).
 
+
+### Large Leaves
+
+A 2 MiB window of a user address space, the span of one leaf table, becomes one large leaf (a
+2 MiB page on x86-64, a megapage on RISC-V) when its 512 leaves are one translation, so the
+hardware caches one TLB entry for it. The large leaf stands for the 512 leaves: every syscall
+still works page by page, and the kernel makes the window 512 leaves again before any change
+that would make its pages differ. The API keeps 4 KiB granularity, and no capability names a
+large page.
+
+**Eligibility** (`large_leaf_of`, one pure function per architecture, host-tested). Every entry
+of the window is a present user leaf. The frames are contiguous from a 2 MiB-aligned frame. The
+entries agree in every bit outside the frame and the A and D bits (`LEAF_OWN`), the leaf grant
+included (§ Leaf Grant); on RISC-V a NAPOT member counts as the leaf it stands for. The memory
+type is write-back (on x86-64 PWT, PCD and the 4 KiB PAT bit clear, on RISC-V a PBMT of 0), which
+keeps the rules for mixing page sizes over other memory types (MTRRs, PMAs) out of the question.
+On x86-64 the window is not executable (NX set), so no instruction-fetch translation ever
+changes size, the case the iTLB multihit erratum (CVE-2018-12207) makes a machine check. The
+x86-64 baseline ([docs/platform-requirements.md](../../../docs/platform-requirements.md))
+excludes AMD family 10h, whose erratum 383 makes a mix of 2 MiB and 4 KiB translations of one
+range unsafe, so no exclusion is kept per model. The leaf table came from the space's pool
+(`POOLED_TABLE` on its parent entry, § Page Table Node Ownership), so init's kernel-direct
+tables never promote.
+
+**Trigger.** `SYS_MEM_MAP` runs `AddressSpace::promote_windows` over its range once it has mapped
+every page, when the call's VA and frame are congruent modulo 2 MiB: a call's pages share one
+offset, so one compare spares every other call the walk. `SYS_MEM_PROTECT` runs it after its last
+page, over the windows of the pages whose protect found the window possibly one translation: a 4 KiB
+leaf whose frame is congruent with its VA modulo 2 MiB, in a pooled leaf table whose first and last
+entries are present, which the protect's own walk reads. A window filled across calls promotes when
+the call that completes it runs. For each window the check descends to the leaf table and reads its
+first and last entries before the rest, since a window filled in ascending or descending order
+completes at one of them: a window not yet filled costs a descent and at most two entry reads, and a
+full one that is not one translation is read up to its first entry that differs.
+
+**Promotion** (`promote_user_window`, `finish_user_promotion`) runs under `pt_lock` with
+preemption disabled, for at most `PROMOTE_BATCH` (16) windows per hold:
+
+1. One aligned 64-bit store replaces each table pointer with its large leaf. Every page maps the
+   same frame with the same rights before and after it, so no entry is ever non-present, and the
+   lock-free spurious-fault walk sees either shape.
+2. One invalidation of the space on every CPU that runs it, paging-structure caches included,
+   for the whole batch (`AddressSpace::invalidate_everywhere`: the `tlb_gen` bump, a local full
+   flush where the space is active, and the full-flush shootdown, as `unmap_region_pooled` does).
+   The flush must drop every cached path to the old table before step 4 reuses its first word, and
+   every 4 KiB entry of the window, which would otherwise keep serving its page and hide the large
+   leaf. A ranged invalidation of the window is 512 pages, past `RANGE_FLUSH_CEILING_PAGES` (32),
+   above which the ranged shootdown is a full flush already, so the full flush is the cheapest
+   invalidation that suffices on either architecture. On x86-64 an `invlpg` of one address of the
+   window would drop the paging-structure-cache entries, which `invlpg` drops whatever their
+   address, but only that page's 4 KiB TLB entry: the other 511 would stay until evicted. On RISC-V
+   an `sfence.vma` naming an address need not drop the non-leaf entries cached on its path
+   (`VA_INVAL_DROPS_TABLE_CACHES` is false), so a hart could still walk the old table through a
+   cached pointer to it after step 4; only an `sfence.vma` with no address drops those.
+3. The A and D bits any CPU set in the old table before the invalidation are ORed into the large
+   leaf, D only into a writable one. A lock-free walker runs with interrupts disabled (the x86-64
+   spurious-fault check, the RISC-V Svade path), so it acknowledges the shootdown only after its
+   walk, and no CPU reads the old table once the shootdown returns.
+4. The old table goes onto the space's demotion stack (`AddressSpaceObject::push_demotion_table`),
+   linked through its first word as the pool's free list is, and stays debited from the pool.
+
+`pt_lock` is held from the store to the push, so no demotion pops a table while a CPU may still
+walk it.
+
+**Demotion** (`demote_large_leaf`, under `pt_lock`) pops a frame off the demotion stack, writes
+the 512 leaves the large leaf stands for (on RISC-V as the 32 NAPOT groups the map path would
+install), and, after a release fence, swaps the table pointer in by one atomic exchange; the A and
+D the hardware set on the large leaf before the exchange then go to every new leaf. The stack holds
+one frame for each large leaf of the space, so a demotion never fails for want of a frame; with
+none it falls back to the pool, which debug builds assert against. It needs no flush: a cached
+2 MiB entry translates every page as the new leaves do, and the change that follows invalidates
+its own page, which drops any cached entry covering it (`invlpg` of an address inside a 2 MiB
+page, `sfence.vma` of an address inside a megapage). A window is demoted first by a partial
+unmap (`unmap_span`, `unmap_user_page`, a withdrawal through `unmap_region_if_phys`), a protect
+that changes its rights (a protect to the rights the leaf holds leaves it whole and sets its A,
+as the rewrite of a 4 KiB leaf would), a map over one of
+its pages (the pooled walk), and a split harvest (§ Accessed Bits). A protect or a map that leaves
+the window one translation again promotes it again.
+
+**Unmap and accounting.** An unmap that covers a window whole clears the large leaf, passes its
+512 frames to the frame-map release in VA order, and frees the leaf's stack frame to the pool, the
+leaf table a 4 KiB unmap of the window would have emptied and freed. Promotion and demotion change
+no frame-map count and no pool debit; an unmap or a teardown of a large leaf lowers 512 counts
+(§ Frame Map Table), and the stack's frames go back with the pool's donations when the space is
+destroyed (§ Page Table Node Ownership).
+
+**Readers.** `translate_user_page` (`SYS_ASPACE_QUERY`) adds the page's offset in the window to
+the leaf's frame. The teardown walk (`for_each_user_leaf`) and the page-run scan
+(`SYS_THREAD_LIST_PAGES`) report each of the 512 pages. The x86-64 spurious-fault check reads
+the large leaf as the page's leaf, and on RISC-V the Svade path sets a missing A or D on a
+megapage with one compare-and-swap, as on a 4 KiB leaf.
 
 ### Context Switch TLB Handling
 
@@ -1047,6 +1154,10 @@ needed. Their source depends on the mapping path:
   fail rather than publish one without), so `SYS_MEM_MAP` and `SYS_MMIO_MAP`
   always take the pooled path, and refuse with `OutOfMemory` should that
   invariant ever break (`AddressSpaceObject::require_create_donation`).
+
+A leaf table that a promotion replaces stays the space's: it waits, still debited, on the space's
+demotion stack until a demotion takes it back or an unmap of the whole window frees it to the pool
+(§ Large Leaves).
 
 No per-node tracking structure exists. On address-space destruction the kernel
 does not walk the tables: the wrapper returns every donation wholesale to its

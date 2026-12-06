@@ -557,6 +557,16 @@ pub fn thread_mem_write_check(
 /// `pt_lock`, as `syscall::MAX_HARVEST_PAGES` does for a harvest.
 pub const PAGE_SCAN_BUDGET: usize = 4096;
 
+/// Bytes of one large-leaf window: the 512 pages one leaf table maps, which
+/// one 2 MiB leaf maps after a promotion
+/// (core/kernel/docs/memory-internals.md § Large Leaves).
+pub const LARGE_WINDOW_BYTES: u64 = 0x20_0000;
+
+/// Most windows one `pt_lock` hold of [`AddressSpace::promote_windows`]
+/// examines: it bounds the time the hold keeps other writers of the space
+/// waiting, and the replaced tables one invalidation covers.
+const PROMOTE_BATCH: usize = 16;
+
 /// The `PAGE_RUN_*` protection `SYS_THREAD_LIST_PAGES` reports for a page
 /// whose user leaf grants `leaf` and names the frame at `phys`: the leaf's
 /// read, write and execute rights, and `PAGE_RUN_NO_COPY` when the
@@ -1395,11 +1405,16 @@ impl AddressSpace
     /// is [`unmap_region_pooled`](Self::unmap_region_pooled). Invalidates TLB
     /// entries on all CPUs where this address space is active.
     ///
+    /// A page of a large leaf is unmapped as a 4 KiB leaf: the large leaf is
+    /// demoted first, from `aso`'s demotion stack, so the unmap does not
+    /// allocate (core/kernel/docs/memory-internals.md § Large Leaves).
+    ///
     /// # Safety
-    /// `virt` must be in the user half. Caller must not access `virt` after
-    /// this call; the TLB entry is invalidated.
+    /// `virt` must be in the user half, and `aso` must wrap *this*
+    /// `AddressSpace`. Caller must not access `virt` after this call; the TLB
+    /// entry is invalidated.
     #[cfg(not(test))]
-    pub unsafe fn unmap_page(&self, virt: u64)
+    pub unsafe fn unmap_page(&self, virt: u64, aso: &crate::cap::object::AddressSpaceObject)
     {
         use crate::arch::current::paging::{flush_page, translate_user_page, unmap_user_page};
 
@@ -1410,8 +1425,9 @@ impl AddressSpace
         // contract); pt_lock is held, so this is the leaf the unmap clears.
         let prior = unsafe { translate_user_page(self.root_virt, virt) }.map(|(p, _)| p);
         // Remove the mapping via arch-specific page table walk.
-        // SAFETY: root_virt is valid; virt is in user range (caller's contract).
-        unsafe { unmap_user_page(self.root_virt, virt) };
+        // SAFETY: root_virt is valid; virt is in user range and aso wraps this
+        // AS (caller's contract); pt_lock is held.
+        unsafe { unmap_user_page(self.root_virt, virt, aso) };
 
         // Local TLB invalidation for the unmapped page, under pt_lock. The
         // current CPU does not IPI itself.
@@ -1455,13 +1471,15 @@ impl AddressSpace
     ///
     /// # Safety
     /// The span `[virt_base, virt_base + page_count * PAGE_SIZE)` must lie in
-    /// the user half and `virt_base` must be page-aligned.
+    /// the user half and `virt_base` must be page-aligned; `aso` must wrap
+    /// *this* `AddressSpace`.
     #[cfg(not(test))]
     pub unsafe fn unmap_region_if_phys(
         &self,
         virt_base: u64,
         page_count: usize,
         phys_base: u64,
+        aso: &crate::cap::object::AddressSpaceObject,
     ) -> usize
     {
         use crate::arch::current::paging::{translate_user_page, unmap_user_page};
@@ -1494,8 +1512,8 @@ impl AddressSpace
             if mapped.is_some_and(|(p, _)| p == phys)
             {
                 // SAFETY: as for the translation above, under the same
-                // pt_lock hold.
-                unsafe { unmap_user_page(self.root_virt, virt) };
+                // pt_lock hold; aso wraps this AS (caller's contract).
+                unsafe { unmap_user_page(self.root_virt, virt, aso) };
                 // At most page_count, so the count never saturates.
                 unmapped = unmapped.saturating_add(1);
                 self.batch_cleared_frame(&mut batch, phys, virt_base, page_count);
@@ -1827,16 +1845,25 @@ impl AddressSpace
     /// CPU where this address space is active, while a widen skips the remote
     /// shootdown (`core/kernel/docs/memory-internals.md` § SMP TLB Shootdown).
     ///
+    /// A page of a large leaf whose rights `flags` leaves as they are changes
+    /// nothing; any other protect of one demotes the large leaf first, from
+    /// `aso`'s demotion stack (core/kernel/docs/memory-internals.md § Large
+    /// Leaves). `Ok(true)` when the page's 2 MiB window may now be one
+    /// translation and is worth [`promote_windows`](Self::promote_windows),
+    /// `Ok(false)` when the protect's walk rules that out.
+    ///
     /// # Safety
-    /// `virt` must be in the user half. It need not be mapped: a concurrent
-    /// unmap can remove the page at any time, and the mapping is checked
-    /// under `pt_lock` as described above.
+    /// `virt` must be in the user half, and `aso` must wrap *this*
+    /// `AddressSpace`. `virt` need not be mapped: a concurrent unmap can
+    /// remove the page at any time, and the mapping is checked under
+    /// `pt_lock` as described above.
     #[cfg(not(test))]
     pub unsafe fn protect_page(
         &self,
         virt: u64,
         flags: crate::mm::paging::PageFlags,
-    ) -> Result<(), crate::mm::paging::PagingError>
+        aso: &crate::cap::object::AddressSpaceObject,
+    ) -> Result<bool, crate::mm::paging::PagingError>
     {
         use crate::arch::current::paging::{flush_page, protect_user_page};
 
@@ -1844,17 +1871,19 @@ impl AddressSpace
         self.pt_lock();
 
         // Change protection bits via arch-specific page table walk.
-        // SAFETY: root_virt is valid; virt is in user range (caller's contract).
-        let outcome = match unsafe { protect_user_page(self.root_virt, virt, flags) }
-        {
-            Ok(outcome) => outcome,
-            Err(e) =>
+        // SAFETY: root_virt is valid; virt is in user range and aso wraps this
+        // AS (caller's contract); pt_lock is held.
+        let (outcome, may_promote) =
+            match unsafe { protect_user_page(self.root_virt, virt, flags, aso) }
             {
-                self.pt_unlock();
-                crate::percpu::preempt_enable();
-                return Err(e);
-            }
-        };
+                Ok(protected) => protected,
+                Err(e) =>
+                {
+                    self.pt_unlock();
+                    crate::percpu::preempt_enable();
+                    return Err(e);
+                }
+            };
 
         // Local TLB invalidation for the protected page, under pt_lock. The
         // current CPU does not IPI itself.
@@ -1877,7 +1906,7 @@ impl AddressSpace
         }
         crate::percpu::preempt_enable();
 
-        Ok(())
+        Ok(may_promote)
     }
 
     /// Set bit `i % 8` of `bitmap[i / 8]` for each mapped page `i` of
@@ -1921,27 +1950,161 @@ impl AddressSpace
     /// `[virt_base, virt_base + page_count * PAGE_SIZE)` that `bitmap` reports
     /// (as [`read_accessed`](Self::read_accessed) wrote it) and that is still
     /// mapped, under `pt_lock`. A page that gained the bit after the read is
-    /// not reported, so it keeps the bit for the next harvest. Flushes no TLB.
+    /// not reported, so it keeps the bit for the next harvest. A large leaf's
+    /// bit is cleared only when the range covers its whole window and `bitmap`
+    /// reports every page of it; with `split`, the address space's object, a
+    /// large leaf with the bit set and a reported page in the range is demoted
+    /// instead, and its reported pages are cleared as 4 KiB leaves
+    /// (core/kernel/docs/memory-internals.md § Large Leaves). Flushes no TLB,
+    /// except that a call that demoted a large leaf ends with one invalidation
+    /// of the space on every CPU that runs it, so that the next harvest reads
+    /// each page's own bit.
     ///
     /// # Safety
-    /// As [`read_accessed`](Self::read_accessed).
+    /// As [`read_accessed`](Self::read_accessed); `split`, when given, wraps
+    /// *this* `AddressSpace`.
     #[cfg(not(test))]
-    pub unsafe fn clear_accessed(&self, virt_base: u64, page_count: usize, bitmap: &[u8])
+    pub unsafe fn clear_accessed(
+        &self,
+        virt_base: u64,
+        page_count: usize,
+        bitmap: &[u8],
+        split: Option<&crate::cap::object::AddressSpaceObject>,
+    )
     {
         use crate::arch::current::paging::clear_user_accessed;
 
         crate::percpu::preempt_disable();
         self.pt_lock();
         // SAFETY: as for read_accessed (caller's contract).
-        unsafe {
-            clear_user_accessed(self.root_virt, virt_base, page_count, &|va| {
-                harvest_bit(virt_base, va)
-                    .and_then(|(index, bit)| Some(bitmap.get(index)? & bit != 0))
-                    .unwrap_or(false)
-            });
-        }
+        let demoted = unsafe {
+            clear_user_accessed(
+                self.root_virt,
+                virt_base,
+                page_count,
+                &|va| {
+                    harvest_bit(virt_base, va)
+                        .and_then(|(index, bit)| Some(bitmap.get(index)? & bit != 0))
+                        .unwrap_or(false)
+                },
+                split,
+            )
+        };
         self.pt_unlock();
+        if demoted
+        {
+            self.invalidate_everywhere();
+        }
         crate::percpu::preempt_enable();
+    }
+
+    /// Make each 2 MiB window of this address space that meets `[lo, hi)` one
+    /// large leaf when its 512 pages are one translation of write-back user
+    /// memory (and, on x86-64, never executable) and its leaf table came from
+    /// `aso`'s pool; returns the number of windows promoted. Run by
+    /// `SYS_MEM_MAP` over the range it mapped, and by `SYS_MEM_PROTECT` over
+    /// the windows its pages left possibly one translation
+    /// ([`protect_page`](Self::protect_page);
+    /// core/kernel/docs/memory-internals.md § Large Leaves).
+    ///
+    /// Each `pt_lock` hold examines at most [`PROMOTE_BATCH`] windows and
+    /// ends, when it promoted any, with one invalidation of the space on every
+    /// CPU that runs it, paging-structure caches included, before the
+    /// replaced tables' A and D are folded into their large leaves and the
+    /// tables go onto `aso`'s demotion stack. A window not yet filled costs a
+    /// descent and at most two entry reads.
+    ///
+    /// # Safety
+    /// `[lo, hi)` must lie in the user half, and `aso` must wrap *this*
+    /// `AddressSpace`. The caller holds no `pt_lock`.
+    #[cfg(not(test))]
+    pub unsafe fn promote_windows(
+        &self,
+        lo: u64,
+        hi: u64,
+        aso: &crate::cap::object::AddressSpaceObject,
+    ) -> usize
+    {
+        use crate::arch::current::paging::{finish_user_promotion, promote_user_window};
+
+        let mut window = lo & !(LARGE_WINDOW_BYTES - 1);
+        let mut promoted = 0usize;
+        while window < hi
+        {
+            let mut replaced = [(0u64, 0u64); PROMOTE_BATCH];
+            let mut count = 0usize;
+            crate::percpu::preempt_disable();
+            self.pt_lock();
+            for slot in &mut replaced
+            {
+                if window >= hi
+                {
+                    break;
+                }
+                // SAFETY: root_virt is valid, pt_lock is held with preemption
+                // disabled, and the window is 2 MiB-aligned in the user half
+                // (hi lies there).
+                if let Some(table) = unsafe { promote_user_window(self.root_virt, window) }
+                {
+                    *slot = (window, table);
+                    // At most PROMOTE_BATCH.
+                    count = count.saturating_add(1);
+                }
+                // hi lies in the user half, so the next window does not wrap.
+                window = window.wrapping_add(LARGE_WINDOW_BYTES);
+            }
+            if count != 0
+            {
+                // Before any fold or push: no CPU may still walk a replaced
+                // table (core/kernel/docs/memory-internals.md § Large Leaves).
+                self.invalidate_everywhere();
+                for &(promoted_window, table) in replaced.iter().filter(|&&(_, table)| table != 0)
+                {
+                    // SAFETY: the same pt_lock hold, after the invalidation;
+                    // table is what promote_user_window returned for the
+                    // window, and aso wraps this AS (caller's contract).
+                    unsafe { finish_user_promotion(self.root_virt, promoted_window, table, aso) };
+                }
+            }
+            self.pt_unlock();
+            crate::percpu::preempt_enable();
+            // Bounded by the windows of the user half.
+            promoted = promoted.saturating_add(count);
+        }
+        promoted
+    }
+
+    /// Invalidate every translation of this address space on every CPU that
+    /// runs it, paging-structure caches included: a full flush here when the
+    /// space is active on this CPU, and the full-flush shootdown elsewhere,
+    /// after the `tlb_gen` bump of the Dekker exclusion, as in
+    /// [`unmap_region_pooled`](Self::unmap_region_pooled)
+    /// (core/kernel/docs/memory-internals.md § SMP TLB Shootdown).
+    ///
+    /// Must run with preemption disabled.
+    #[cfg(not(test))]
+    fn invalidate_everywhere(&self)
+    {
+        use crate::arch::current::paging::flush_tlb_all;
+
+        if crate::mm::tag_allocator::tagging_enabled()
+        {
+            self.tlb_gen.fetch_add(1, Ordering::Release);
+            core::sync::atomic::fence(Ordering::SeqCst);
+        }
+        let current = crate::arch::current::cpu::current_cpu() as usize;
+        if self.active_cpus.test_cpu(current, Ordering::Acquire)
+        {
+            // SAFETY: ring 0 / S-mode; a full flush clears every translation
+            // and the paging-structure caches.
+            unsafe { flush_tlb_all() };
+        }
+        let remote = MaskSource::Mask(&self.active_cpus, Ordering::Acquire);
+        // SAFETY: root_phys is a valid root; the shootdown leaves current out
+        // of remote and returns at once when nothing else is active;
+        // preemption is disabled (contract). The full-flush sentinel ignores
+        // the tag, correct cross-AS.
+        unsafe { crate::mm::tlb_shootdown::shootdown(self.root_phys, &remote, u64::MAX, 0) };
     }
 
     /// Add the mapped user pages of `[start, hi)` to `runs` in VA order, each

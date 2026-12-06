@@ -171,7 +171,9 @@ pub unsafe fn map_user_page(
 ) -> Result<MapOutcome, ()>;
 
 /// As `map_user_page`, but draws intermediate page-table frames from the
-/// address-space object's own pool rather than the kernel page-table pool.
+/// address-space object's own pool rather than the kernel page-table pool. A
+/// map over a page of a large leaf demotes the large leaf first
+/// (memory-internals.md § Large Leaves).
 pub unsafe fn map_user_page_pooled(
     root_virt: u64,
     virt: u64,
@@ -203,22 +205,52 @@ pub unsafe fn map_user_group_pooled(
 /// Change permissions on an existing user mapping without changing the frame,
 /// the mapping's memory type, or its grant; `PagingError::NotGranted`, with
 /// the leaf unchanged, when `flags` asks for write or execute the grant lacks.
+/// A protect of a page of a large leaf to the rights it holds sets the leaf's
+/// A and keeps it whole; any other demotes it first, from `aso`'s demotion
+/// stack (memory-internals.md § Large Leaves). The `bool` beside the outcome
+/// is `true` only for a 4 KiB leaf of a pooled leaf table whose first and last
+/// entries are present and whose frame is congruent with `virt` modulo 2 MiB,
+/// the windows `SYS_MEM_PROTECT` then checks for promotion; `false` for a page
+/// of a large leaf.
 pub unsafe fn protect_user_page(
     root_virt: u64,
     virt: u64,
     flags: PageFlags,
-) -> Result<MapOutcome, PagingError>;
+    aso: &AddressSpaceObject,
+) -> Result<(MapOutcome, bool), PagingError>;
 
-/// Remove the user mapping for `virt` and invalidate the local-CPU TLB entry
-/// for it (`flush_page`); the caller performs any remote shootdown.
-pub unsafe fn unmap_user_page(root_virt: u64, virt: u64);
+/// Remove the user mapping for `virt`, demoting a large leaf that maps it
+/// first, and invalidate the local-CPU TLB entry for it (`flush_page`); the
+/// caller performs any remote shootdown.
+pub unsafe fn unmap_user_page(root_virt: u64, virt: u64, aso: &AddressSpaceObject);
 
-/// Clear every 4 KiB leaf in `[virt_base, virt_base + page_count * 4 KiB)` and
+/// Make the 2 MiB window at `window` one large leaf when its 512 leaves are
+/// one translation and its leaf table came from the space's pool, returning
+/// the replaced table's frame; `None`, changing nothing, otherwise. One store
+/// replaces the table pointer, so every page stays mapped. The caller holds
+/// `pt_lock` with preemption disabled, then invalidates the space on every
+/// CPU that runs it and calls `finish_user_promotion` under the same hold
+/// (memory-internals.md § Large Leaves).
+pub unsafe fn promote_user_window(root_virt: u64, window: u64) -> Option<u64>;
+
+/// Close a promotion after that invalidation: fold the A and D the processor
+/// set in the replaced table into the large leaf, and push the table onto
+/// `aso`'s demotion stack.
+pub unsafe fn finish_user_promotion(
+    root_virt: u64,
+    window: u64,
+    old_table: u64,
+    aso: &AddressSpaceObject,
+);
+
+/// Clear every leaf in `[virt_base, virt_base + page_count * 4 KiB)` and
 /// free each intermediate table the span leaves empty back to `aso`'s pool —
 /// only a table whose parent entry carries the pooled-table bit the pooled map
 /// path set when it installed the table (core/kernel/docs/memory-internals.md
 /// § Page Table Node Ownership). Returns the number of tables freed, and passes
-/// the frame of each present leaf it clears to `on_leaf`, in VA order.
+/// the frame of each present leaf it clears to `on_leaf`, in VA order. A large
+/// leaf the span covers whole passes its 512 frames and frees its
+/// demotion-stack frame to the pool; one the span cuts is demoted first.
 /// The caller holds the address space's `pt_lock` and performs the shootdown.
 pub unsafe fn unmap_user_region_pooled(
     root_virt: u64,
@@ -229,7 +261,8 @@ pub unsafe fn unmap_user_region_pooled(
 ) -> usize;
 
 /// Pass the frame of every present 4 KiB leaf in the user half of the page
-/// table rooted at `root_virt` to `on_leaf`, changing nothing, and run
+/// table rooted at `root_virt`, and each of the 512 frames of a large leaf, to
+/// `on_leaf`, changing nothing, and run
 /// `on_table` before each table's entries are read, the root's included;
 /// drives the frame-map release of an address space's teardown, which opens
 /// an interrupt window in `on_table`
@@ -244,8 +277,9 @@ pub unsafe fn for_each_user_leaf(
 /// page_count * 4 KiB)` whose accessed bit is set to `on_accessed`, in VA
 /// order, changing nothing; the read half of `SYS_ASPACE_HARVEST`
 /// (core/kernel/docs/memory-internals.md § Accessed Bits). On RISC-V a NAPOT
-/// member reads accessed when any member of its group has A set. The caller
-/// holds the address space's `pt_lock`.
+/// member reads accessed when any member of its group has A set, and on both
+/// each page of a large leaf when the large leaf has A set. The caller holds
+/// the address space's `pt_lock`.
 pub unsafe fn read_user_accessed(
     root_virt: u64,
     virt_base: u64,
@@ -256,21 +290,27 @@ pub unsafe fn read_user_accessed(
 /// Clear the accessed bit of each present 4 KiB leaf in the span whose VA
 /// `reported` names, with an atomic update of the leaf word, and flush no TLB
 /// entry. RISC-V clears a NAPOT member in place, without demoting its group.
-/// The caller holds `pt_lock`.
+/// A large leaf is cleared only when the span covers its window and
+/// `reported` names every page of it; with `split`, one with A set and a
+/// reported page is demoted instead and its reported pages cleared, and the
+/// function returns `true`, so the caller invalidates the space on every CPU
+/// that runs it. The caller holds `pt_lock`.
 pub unsafe fn clear_user_accessed(
     root_virt: u64,
     virt_base: u64,
     page_count: usize,
     reported: &impl Fn(u64) -> bool,
-);
+    split: Option<&AddressSpaceObject>,
+) -> bool;
 
 /// Pass each present 4 KiB user leaf of `[start, hi)` (on RISC-V, each Svnapot
-/// group member as its own page) to `on_leaf` in VA order, as its VA, its
-/// frame and its raw bits, examining at most `budget` table entries at any
-/// level, and stop at the first leaf `on_leaf` does not take. Returns the
-/// first VA not finished: that leaf's, the start of the span of the entry the
-/// budget stopped before, or `hi`. Large leaves are passed over, as the
-/// user mapping path never installs one. Drives `SYS_THREAD_LIST_PAGES`
+/// group member, and each page of a large leaf, as its own page) to `on_leaf`
+/// in VA order, as its VA, its frame and its raw bits, examining at most
+/// `budget` table entries at any level, each page of a large leaf counting as
+/// one entry, as the 4 KiB leaf it stands for would, and stop at the first
+/// leaf `on_leaf` does not take. Returns the first VA not finished: that
+/// leaf's, the start of the span of the entry the budget stopped before (the
+/// page, for a page of a large leaf), or `hi`. Drives `SYS_THREAD_LIST_PAGES`
 /// (`AddressSpace::list_pages`). The caller holds the address space's
 /// `pt_lock`.
 pub unsafe fn scan_user_leaves(
@@ -282,10 +322,12 @@ pub unsafe fn scan_user_leaves(
 ) -> u64;
 
 /// Walk the user tables and return `(phys, flags_word)` mapped at `virt`, or
-/// None if unmapped. Only 4 KiB leaves translate: both architectures return
-/// None at a large leaf above the last level rather than read its frame as a
-/// table. RISC-V decodes Svnapot 64 KiB group members internally, so `phys` is
-/// always the exact per-page frame; the raw flags word may carry the N bit.
+/// None if unmapped. A page of a user large leaf translates to its frame in the
+/// window, with the bits of the 4 KiB leaf the large leaf stands for; both
+/// architectures return None at any other leaf above the last level rather than
+/// read its frame as a table. RISC-V decodes Svnapot 64 KiB group members
+/// internally, so `phys` is always the exact per-page frame; the raw flags word
+/// may carry the N bit.
 pub unsafe fn translate_user_page(root_virt: u64, virt: u64) -> Option<(u64, u64)>;
 
 /// Invalidate the local-CPU TLB entry for a single virtual address
@@ -1542,3 +1584,5 @@ equally clearly.
 [Syscall Interface Specification](syscalls.md),
 [Device Management](../../../docs/device-management.md),
 [Platform Requirements](../../../docs/platform-requirements.md)
+
+

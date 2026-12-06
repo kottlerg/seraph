@@ -1632,9 +1632,10 @@ file, of a file past the bound and of a zero length.
 | caps | none; procmgr deletes any cap the message carried |
 
 A text write of `SYS_THREAD_WRITE_MEM` fails with `InvalidState` on a read-only page whose frame
-another leaf maps too ([docs/fault-handling.md](../../../docs/fault-handling.md) § Debugging), as
-every page of a memory-object attachment that still maps its object's frame does: memmgr keeps its
-own view of every object frame, so a process cannot patch text others map
+another leaf maps too or carries the shared-text mark
+([docs/fault-handling.md](../../../docs/fault-handling.md) § Debugging), as every page of an
+executable memory-object attachment that still maps its object's frame does: memmgr maps those
+frames with the mark, so a process cannot patch text others map
 ([services/memmgr/docs/memory-pool.md](../../memmgr/docs/memory-pool.md#memory-objects) § Memory
 objects). A debugger that gets that failure asks for the page's range here and writes again: procmgr
 finds the target under the table lock and, after it, sends memmgr its `MAKE_PRIVATE` with the

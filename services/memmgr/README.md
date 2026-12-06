@@ -111,8 +111,9 @@ Allocation Contract").
 - **Memory objects** — seal a process's grants into an immutable memory object, and attach
   it, or the zero object, as a region of any process holding its handle, shared read-only or
   private, a write then copying the page, executable for an object, each attacher charged for what
-  it maps; keep a read-only view of every object's frames, so no text write patches a frame others
-  map, and give a debugged process's pages copies of their own on procmgr's `MAKE_PRIVATE` (see
+  it maps; map an object's pages into an executable attachment with the kernel's shared-text mark,
+  so no text write patches a frame others map, and give a debugged process's pages copies of their
+  own on procmgr's `MAKE_PRIVATE` (see
   [`docs/memory-pool.md`](docs/memory-pool.md#memory-objects) § Memory objects and
   [`docs/ipc-interface.md`](docs/ipc-interface.md) § Labels 27 to 29 and § Label 30).
 - **Coalescing** — fold adjacent free pages back into larger contiguous

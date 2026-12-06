@@ -14,12 +14,12 @@
 //! and a `memory-object-text` child attaches the object the same way and calls
 //! it, so the child's leaf is the only leaf of a process that maps the object's
 //! frame. A breakpoint written over the function through the kernel's text
-//! route is refused `InvalidState` all the same, since memmgr's own view maps
-//! the frame too; after `MAKE_PRIVATE` of the page the write is made, and the
-//! child reads the breakpoint back. A second child, attached after it, and
-//! svctest, attached again, still call the object's function, and the patched
-//! child dies of the breakpoint. Last svctest detaches and releases the
-//! object.
+//! route is refused `InvalidState` all the same, since memmgr mapped the frame
+//! with the kernel's shared-text mark; after `MAKE_PRIVATE` of the page the
+//! write is made, and the child reads the breakpoint back. A second child,
+//! attached after it, and svctest, attached again, still call the object's
+//! function, and the patched child dies of the breakpoint. Last svctest
+//! detaches and releases the object.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::seraph::process::{ChildExt, CommandExt};

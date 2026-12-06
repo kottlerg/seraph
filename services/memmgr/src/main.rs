@@ -150,7 +150,8 @@ const POOL_FRAME_RIGHTS: u64 = syscall::RIGHTS_MEM_WRITE
 
 /// `va` stamped on a frame descriptor memmgr did **not** map itself
 /// (`REQUEST_MEMORY_CAPS` grants, client page-table donations and bootstrap
-/// arenas), which sits on the process record's frame list. A demand-fault run
+/// arenas), which sits on the process record's frame list and which a grant
+/// sealed into a memory object keeps. A demand-fault run
 /// carries its mapped page base instead, which places it in its chunk of the
 /// region's chunk table ([`free_pool::Ledger::back_chunk`]).
 const FRAME_VA_UNMAPPED: u64 = u64::MAX;
@@ -178,9 +179,6 @@ const FRAME_VA_UNMAPPED: u64 = u64::MAX;
 //   process index       [PROCESS_INDEX_VA, PROCESS_INDEX_END)  bucket heads
 //   grant index         [GRANT_INDEX_VA, GRANT_INDEX_END)  bucket heads
 //   metadata arena      [drawn base, META_ARENA_LOW_END)    arena pages, then
-//   object zone         [OBJECT_ZONE_VA, OBJECT_ZONE_END)   memmgr's own view
-//                                                            of each memory
-//                                                            object's frames
 //   arena high zone     [META_ARENA_HIGH_BASE, ...)          above the shared
 //                                                            layout ceiling
 //
@@ -292,21 +290,9 @@ const META_ARENA_BASE_DEFAULT: u64 = GRANT_INDEX_END;
 /// sizes only the ASLR window, not the arena.
 const META_ARENA_SLOTS_LOG2: u32 = 21;
 
-/// Exclusive end of the arena's low zone: the object zone's base.
-const META_ARENA_LOW_END: u64 = OBJECT_ZONE_VA;
-
-/// Base of the object zone (64 GiB), where memmgr maps its own read-only view
-/// of every memory object's frames, one span per object, from the seal until
-/// the object retires (services/memmgr/docs/memory-pool.md § Memory objects,
-/// Own view). Its spans are handed out and taken back by the ledger
-/// (`free_pool::Ledger::take_object_va`). Below the shared layout ceiling,
-/// so it exists under every paging mode, Sv39 included; deterministic, since
-/// nothing but memmgr can read memmgr's address space.
-const OBJECT_ZONE_VA: u64 = OBJECT_ZONE_END - (1 << 36);
-
-/// Exclusive end of the object zone: the lowest bootstrap window
+/// Exclusive end of the arena's low zone: the lowest bootstrap window
 /// `process-layout` draws in memmgr's address space.
-const OBJECT_ZONE_END: u64 = process_layout::MAIN_TLS_WINDOW.base;
+const META_ARENA_LOW_END: u64 = process_layout::MAIN_TLS_WINDOW.base;
 
 /// Base of the arena's high zone: the shared layout ceiling, above which
 /// memmgr's address space holds no `process-layout` surface (memmgr is
@@ -330,9 +316,7 @@ const _: () = {
     assert!(PROCESS_INDEX_END <= GRANT_INDEX_VA);
     assert!(GRANT_INDEX_END <= META_ARENA_BASE_DEFAULT);
     assert!(META_ARENA_BASE_DEFAULT + (1 << (META_ARENA_SLOTS_LOG2 + 12)) < META_ARENA_LOW_END);
-    assert!(META_ARENA_LOW_END <= OBJECT_ZONE_VA);
-    assert!(OBJECT_ZONE_VA.is_multiple_of(PAGE_SIZE) && OBJECT_ZONE_VA < OBJECT_ZONE_END);
-    assert!(OBJECT_ZONE_END <= META_ARENA_HIGH_BASE);
+    assert!(META_ARENA_LOW_END <= META_ARENA_HIGH_BASE);
 };
 
 /// Arena slot storage: the arena's mapped pages at the boot's [`ArenaLayout`].
@@ -1439,8 +1423,8 @@ fn zero_run(cap: u64, pages: u64) -> Result<(), i64>
 {
     // SAFETY: `cap` names a run taken from the free pool, whose frames
     // memmgr maps nowhere in its own address space: no pooled run is an arena
-    // page, an object frame of the own view, or mapped at a window, which every
-    // use leaves unmapped. The zero changes no memory memmgr reads.
+    // page or mapped at a window, which every use leaves unmapped. The zero
+    // changes no memory memmgr reads.
     unsafe { syscall::memory_zero_all(cap, 0, pages) }
 }
 
@@ -1449,8 +1433,8 @@ fn zero_run(cap: u64, pages: u64) -> Result<(), i64>
 /// space: memmgr maps no frame to write it (services/memmgr/docs/memory-pool.md
 /// § Frame contents). `src` is page-aligned and whole pages long, as the call
 /// reads, else `InvalidArgument` with nothing written. Each source memmgr
-/// writes from is its own mapped memory (the object view, a chunk buffer, the
-/// disk tier's buffer, a slot's output), so the call refuses a source only
+/// writes from is its own mapped memory (a chunk buffer, the disk tier's
+/// buffer, a slot's output), so the call refuses a source only
 /// on a defect of memmgr's, which the caller's failure path answers.
 ///
 /// # Safety
@@ -3494,10 +3478,11 @@ const MAKE_PRIVATE_VISITS: u32 = 1024;
 /// to patch it (services/memmgr/docs/ipc-interface.md § Label 30): the copy a
 /// write fault in a private attachment makes ([`make_page_private`]), mapped
 /// with the region's protection. A text write of `SYS_THREAD_WRITE_MEM` to an
-/// object page is refused while the page maps the object's frame, which
-/// memmgr's own view maps too (services/memmgr/docs/memory-pool.md § Memory
-/// objects, Make private); the copy is the process's alone, so the write then
-/// patches it alone. procmgr alone sends it, for a holder of its debug
+/// object page is refused while the page maps the object's frame, which an
+/// executable attachment maps with the kernel's shared-text mark
+/// ([`map_origin`]; services/memmgr/docs/memory-pool.md § Memory objects,
+/// Make private); the copy is the process's alone, so the write then patches
+/// it alone. procmgr alone sends it, for a holder of its debug
 /// authority. Words are `[badge, va, len]`, the process named by its memmgr
 /// badge. Regions that are no attachment, and pages with a copy already, are
 /// passed over. The walk stops after [`MAKE_PRIVATE_PAGES`] copies or
@@ -5837,14 +5822,19 @@ fn origin_job(
         (frame.cap_slot, off.saturating_sub(before), va, pages, pages)
     };
     // Only an object attachment is executable: `ATTACH_OBJECT` refuses an
-    // executable zero-object one, whose frame no view of memmgr's maps.
+    // executable zero-object one. The executable map marks the object's
+    // frames as shared text (`MAP_SHARED_TEXT`), so no text write patches a
+    // frame that other processes map, or may map later ([`map_origin`]).
     let (rights, prot) = if region.prot & MAP_EXECUTABLE == 0
     {
         (syscall::RIGHTS_MEM_MAP, MAP_READ)
     }
     else
     {
-        (syscall::RIGHTS_MEM_MAP_RX, MAP_READ | MAP_EXECUTABLE)
+        (
+            syscall::RIGHTS_MEM_MAP_RX,
+            MAP_READ | MAP_EXECUTABLE | syscall::MAP_SHARED_TEXT,
+        )
     };
     let job = MapJob {
         cap,
@@ -5867,10 +5857,13 @@ fn origin_job(
 /// origin carries the write right, and `SYS_MEM_PROTECT` cannot make a page
 /// other processes map writable. An executable attachment's leaf carries the
 /// execute right, which lets a text write of `SYS_THREAD_WRITE_MEM` patch a
-/// read-only page whose frame no other leaf maps; memmgr's own view of every
-/// object frame is that other leaf, so the write is refused
-/// (services/memmgr/docs/memory-pool.md § Memory objects, Own view). The
-/// kernel keeps the mapping after the cap goes. Returns the end of the pages
+/// read-only page whose frame no other leaf maps, so its map passes
+/// `MAP_SHARED_TEXT`: the kernel marks the frame as shared text and refuses
+/// the write to it until the frame's last mapping goes, however few
+/// processes map it (services/memmgr/docs/memory-pool.md § Memory objects,
+/// Faults). A leaf of a non-executable attachment carries neither right, so
+/// the kernel refuses the write to it as it is. The kernel keeps the mapping
+/// after the cap goes. Returns the end of the pages
 /// it mapped.
 ///
 /// # Errors
@@ -6652,11 +6645,11 @@ fn admit_attach(l: &mut MemLedger, rec: NodeIdx, len: u64, share: Share)
 /// cap to it, a mapping or a retype; one that does not refuses the seal whole,
 /// since a process that can still write a frame could change an object others
 /// map. A phys-class caller is refused: a device it programmed may write the
-/// frames. Once the grants pass, memmgr maps its own read-only view of their
-/// frames in a span of its object zone ([`map_object_view`]), which it keeps
-/// until the object retires ([`retire_step`]). A reply that does not reach
-/// the caller undoes the seal (`free_pool::Ledger::unseal_object`), so a
-/// caller whose call was interrupted repeats it.
+/// frames. The seal maps nothing: memmgr reads an object's pages through its
+/// caps on the frames (services/memmgr/docs/memory-pool.md § Memory objects,
+/// Copies). A reply that does not reach the caller undoes the seal
+/// (`free_pool::Ledger::unseal_object`), so a caller whose call was
+/// interrupted repeats it.
 fn handle_seal_object(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer, service_ep: u64)
 {
     if req.badge & PHYS_CLASS_BADGE_BIT != 0
@@ -6701,27 +6694,10 @@ fn handle_seal_object(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer, 
         answer.set_status(memmgr_errors::QUOTA);
         return;
     };
-    // The grants are distinct and each names a frame of `rec` (checked
-    // above), so their pages are the object's.
-    let pages = ids
-        .iter()
-        .filter_map(|&id| l.granted_frame(rec, id))
-        .fold(0u64, |n, (_, f)| n.saturating_add(u64::from(f.page_count)));
-    let Some(own_va) = l.take_object_va(pages)
-    else
-    {
-        answer.set_status(memmgr_errors::QUOTA);
-        return;
-    };
-    if map_object_view(l, rec, ids, own_va, pages).is_err()
-    {
-        answer.set_status(memmgr_errors::OUT_OF_MEMORY_BEST_EFFORT);
-        return;
-    }
     ensure_index(l);
     let sealed = if ensure_slots(l, HANDLE_SLOTS)
     {
-        l.seal_object(rec, ids, key, own_va)
+        l.seal_object(rec, ids, key)
     }
     else
     {
@@ -6732,7 +6708,6 @@ fn handle_seal_object(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer, 
         Ok(obj) => obj,
         Err(e) =>
         {
-            drop_object_view(l, own_va, pages);
             // `rec` came from `find` above, so `NoRecord` cannot arise.
             let label = match e
             {
@@ -6746,7 +6721,7 @@ fn handle_seal_object(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer, 
     let Ok(cap) = syscall::cap_derive_badge(service_ep, syscall::RIGHTS_EP_SEND_GRANT, key)
     else
     {
-        unseal(l, rec, obj);
+        let _ = l.unseal_object(rec, obj);
         answer.set_status(memmgr_errors::QUOTA);
         return;
     };
@@ -6759,89 +6734,8 @@ fn handle_seal_object(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer, 
     answer.set_undoable(reply, Undo::Seal { cap, rec, obj });
 }
 
-/// Map memmgr's own read-only view of the frames of the grants `ids` of
-/// `rec`, in their order, from `own_va`, the span of `pages` pages of the
-/// object zone the seal took for them (services/memmgr/docs/memory-pool.md
-/// § Memory objects, Own view). On failure the part mapped is unmapped and
-/// the whole span given back ([`drop_object_view`]).
-///
-/// Nothing reads the view: every copy of an object page is the kernel's, from
-/// memmgr's cap on the frame (`SYS_MEMORY_COPY`). It stays mapped as the
-/// second leaf of every object frame, which keeps the text write of
-/// `SYS_THREAD_WRITE_MEM` from patching an object frame one process maps
-/// ([`map_origin`]), and goes only when the kernel refuses that write to an
-/// object frame by a mark of its own.
-///
-/// # Errors
-/// The error of the map that failed.
-fn map_object_view(
-    l: &mut MemLedger,
-    rec: NodeIdx,
-    ids: &[u64],
-    own_va: u64,
-    pages: u64,
-) -> Result<(), i64>
-{
-    let mut at = own_va;
-    for &id in ids
-    {
-        let Some((_, f)) = l.granted_frame(rec, id)
-        else
-        {
-            continue;
-        };
-        let frame_pages = u64::from(f.page_count);
-        // SAFETY: `[at, at + frame_pages)` lies in the span of the object zone the
-        // seal took for these frames (the zone map above), which nothing maps
-        // yet, so the map changes nothing memmgr runs on.
-        if let Err(e) = unsafe { map_self_with(l, f.cap_slot, at, 0, frame_pages, MAP_READ) }
-        {
-            // The whole span: the grants before this one are mapped (a failed
-            // map leaves none of its own pages mapped), and the unmap passes
-            // over the pages no map reached.
-            drop_object_view(l, own_va, pages);
-            return Err(e);
-        }
-        at = at.saturating_add(frame_pages.saturating_mul(PAGE_SIZE));
-    }
-    Ok(())
-}
-
-/// Unmap memmgr's own view of an object's frames, `pages` pages of the
-/// object zone from `own_va`, and give the span back to the zone
-/// (`free_pool::Ledger::give_object_va`). Whether the unmap held: a span
-/// it failed to unmap may still map the frames, so it stays out of the zone,
-/// and the frames fail the quiescence check ([`quiescent`]) wherever they
-/// go, which keeps them from the pool.
-fn drop_object_view(l: &mut MemLedger, own_va: u64, pages: u64) -> bool
-{
-    // SAFETY: the span is an object's span of the object zone (the zone map
-    // above), which holds only memmgr's view of its frames; memmgr runs on
-    // nothing there, and reads it only to copy a page in a turn the object
-    // stays through.
-    if unsafe { syscall::mem_unmap(self_aspace(), own_va, pages) }.is_err()
-    {
-        return false;
-    }
-    let _ = l.give_object_va(own_va, pages);
-    true
-}
-
-/// Undo the seal of `obj` by its sealer `rec`, whose reply did not reach it:
-/// unmap memmgr's own view of the frames ([`drop_object_view`]), then give
-/// the sealer its grants back (`free_pool::Ledger::unseal_object`).
-fn unseal(l: &mut MemLedger, rec: NodeIdx, obj: NodeIdx)
-{
-    let (own_va, pages) = (l.object_va(obj), l.object_pages(obj));
-    let _ = drop_object_view(l, own_va, pages);
-    let _ = l.unseal_object(rec, obj, FRAME_VA_UNMAPPED);
-}
-
-/// Retire whole each memory object nothing names any more
-/// (`free_pool::Ledger::take_retiring`): unmap memmgr's own view of its
-/// frames and give its span back ([`drop_object_view`]), so no mapping of
-/// memmgr's keeps a frame from the quiescence check, then send each frame to
-/// the pool, or the deferred list ([`quiescent`];
+/// Retire whole each memory object nothing names any more: send each of its
+/// frames to the pool, or the deferred list ([`quiescent`];
 /// `free_pool::Ledger::retire_drained`). An object holds at most
 /// `SEAL_OBJECT_MAX_GRANTS` runs, and a turn queues one at most: a request
 /// drops the last name of one object at most, and a teardown's batch ends at
@@ -6852,11 +6746,6 @@ fn unseal(l: &mut MemLedger, rec: NodeIdx, obj: NodeIdx)
 /// object's last name finds its frames still charged.
 fn retire_objects(l: &mut MemLedger)
 {
-    while let Some((obj, own_va, pages)) = l.take_retiring()
-    {
-        let _ = drop_object_view(l, own_va, pages);
-        l.drain_object(obj);
-    }
     let _ = l.retire_drained(OBJECT_WHOLE, run_windows, quiescent);
 }
 
@@ -6864,8 +6753,8 @@ fn retire_objects(l: &mut MemLedger)
 /// object the request queued retires whole, before the reply
 /// ([`retire_objects`]); one place retires every object, so no path that
 /// drops an object's last name (`OBJECT_RELEASE`, a sealer's death, the last
-/// attachment's unregistering or its process's death) leaves the view
-/// behind. Then, after the reply, one batch of at most [`TEARDOWN_STEPS`]
+/// attachment's unregistering or its process's death) leaves its frames
+/// charged. Then, after the reply, one batch of at most [`TEARDOWN_STEPS`]
 /// holders of node handle states dropped with holders are each sent their
 /// donation-end Notification and their link freed
 /// (`free_pool::Ledger::retire_released`); what is left waits for the next
@@ -6893,8 +6782,8 @@ fn retire_step(held: &mut Held, answer: &mut Answer)
 /// attachment is writable and executable both (W^X, as `REGISTER_REGION`),
 /// and a zero-object one is never executable: an executable leaf's grant lets
 /// a text write of `SYS_THREAD_WRITE_MEM` patch a frame no other leaf maps,
-/// and only an object's frames carry memmgr's own view as that other leaf
-/// ([`map_origin`]). A reply that does not reach the caller
+/// and only an object's frames are mapped with the kernel's shared-text mark,
+/// which refuses that write ([`map_origin`]). A reply that does not reach the caller
 /// detaches the region again, so a caller whose call was interrupted repeats
 /// it.
 fn handle_attach_object(
@@ -7248,7 +7137,7 @@ impl Undo
             Self::Seal { cap, rec, obj } =>
             {
                 delete_cap(cap);
-                unseal(l, rec, obj);
+                let _ = l.unseal_object(rec, obj);
             }
         }
     }
@@ -8063,13 +7952,6 @@ fn main(startup: &StartupInfo, sched_control: u64) -> !
         syscall::thread_exit();
     }
     ingest_in_use(l, &boot);
-    // The object zone's one free span, once the arena holds the slot it takes.
-    // Without it every seal is refused `QUOTA`, as with no span left.
-    let _ = ensure_slots(l, 1)
-        && l.give_object_va(
-            OBJECT_ZONE_VA,
-            OBJECT_ZONE_END.saturating_sub(OBJECT_ZONE_VA) / PAGE_SIZE,
-        );
 
     // The compression worker, at the fair class's top under memmgr's own
     // `SchedControl` cap. Without it memmgr evicts nothing and serves as

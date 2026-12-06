@@ -2823,8 +2823,9 @@ lock, walks the page table from `start` toward the top of the user half in ascen
 and builds the runs in the CPU's syscall scratch buffer (`syscall::scratch`): a present 4 KiB user
 leaf (on riscv64, each page of a NAPOT group; each page of a large leaf) that follows the open run's
 last page with its protection extends that run, and any other opens one. The walk examines at most
-`PAGE_SCAN_BUDGET` (4096) page-table entries, at any level, a call
-([docs/limits.md](../../../docs/limits.md)), so the lock is held for a bounded time, and it stops
+`PAGE_SCAN_BUDGET` (4096) page-table entries, at any level, a call, each page of a large leaf
+counting as one, as the 4 KiB leaf it stands for would ([docs/limits.md](../../../docs/limits.md)),
+so the lock is held for a bounded time, and it stops
 early when a page needs a run past `max_runs`. The kernel then copies the runs to `runs_ptr`, and
 only after that copy writes the resume address. The resume address is the page the call stopped
 at, the start of the table span the budget stopped before, or the top of the user half once the

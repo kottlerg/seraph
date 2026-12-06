@@ -2235,12 +2235,13 @@ unsafe fn walk_leaf_tables(
 /// its raw bits, examining at most `budget` table entries at any level.
 /// `on_leaf` returns whether it took the leaf, and the scan stops at the first
 /// it does not take. A page of a user megapage is passed as the 4 KiB leaf it
-/// stands for ([`large_leaf_member`]); the megapage counts as one entry. A
-/// NAPOT member reports its own page's frame ([`leaf_phys`]).
+/// stands for ([`large_leaf_member`]) and counts as one entry, as that leaf
+/// would. A NAPOT member reports its own page's frame ([`leaf_phys`]).
 ///
 /// Returns the first VA the scan did not finish: the VA of the leaf `on_leaf`
 /// did not take, the start of the span of the entry the budget stopped
-/// before, or `hi` once the whole span is scanned.
+/// before (the page, for a page of a megapage), or `hi` once the whole span
+/// is scanned.
 ///
 /// # Safety
 /// `root_virt` must be the direct-map VA of a valid 4 KiB user root frame, the
@@ -2308,6 +2309,14 @@ impl<F: FnMut(u64, u64, u64) -> bool, V: Fn(u64) -> u64> LeafScan<'_, F, V>
             {
                 for page in (va..end).step_by(4096)
                 {
+                    // Each page costs one entry, as the 4 KiB leaf it stands
+                    // for would, so the budget bounds the pages passed.
+                    let Some(left) = self.budget.checked_sub(1)
+                    else
+                    {
+                        return Some(page);
+                    };
+                    self.budget = left;
                     let member = large_leaf_member(e.0, page);
                     if !(self.on_leaf)(page, PageTableEntry(member).phys_addr(), member)
                     {
@@ -3849,6 +3858,29 @@ mod tests
                 assert_eq!(stop, s.leaves[refused].0, "{mode:?} {refused}");
                 let (rest, _) = s.scan(stop, usize::MAX, None);
                 assert_eq!(rest, s.leaves[refused..], "{mode:?} {refused}");
+            }
+        }
+    }
+
+    // The defect caught: a large leaf whose pages are not each charged to the
+    // budget, so that one entry of it passes 512 pages and the scan holds
+    // pt_lock past the budget's bound; and a scan stopped inside the window
+    // that does not name the first page it did not pass.
+    #[test]
+    fn each_page_of_a_large_leaf_costs_one_budget_entry()
+    {
+        for mode in ALL_MODES
+        {
+            let s = space(mode);
+            let window = s.base + (1 << 21);
+            // leaves[4] is the large leaf's first page, after pt_a's four.
+            assert_eq!(s.leaves[4].0, window, "{mode:?}");
+            for pages in [1usize, 2, 17, 511]
+            {
+                // One entry at each level from the root to the large leaf's.
+                let (got, stop) = s.scan(window, s.top + pages, None);
+                assert_eq!(got, s.leaves[4..4 + pages], "{mode:?} {pages}");
+                assert_eq!(stop, window + ((pages as u64) << 12), "{mode:?} {pages}");
             }
         }
     }

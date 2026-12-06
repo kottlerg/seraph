@@ -1115,6 +1115,38 @@ impl FreePool
         Ok(grant)
     }
 
+    /// [`FreePool::select`] for a demand fault's run, from the receiving
+    /// thread's own NUMA node first: on a pool of more than one node, the
+    /// smallest run of class `home` covering `want` (one descent of its size
+    /// tree), split to size, as one entry; with none there, or on a pool of
+    /// one node, as `select` (services/memmgr/docs/memory-pool.md § Per-CPU
+    /// caches).
+    ///
+    /// # Errors
+    /// As [`FreePool::select`].
+    pub fn select_near<S: SlotStore>(
+        &mut self,
+        arena: &mut Arena<S>,
+        want: u32,
+        fit: Fit,
+        home: u16,
+        mut split: impl FnMut(u64, u64) -> Option<u64>,
+    ) -> Result<Grant, SelectError>
+    {
+        if self.place.is_some()
+            && let Some(c) = self.covering_in(arena, home, u64::from(want))
+            && let Some((cap, phys)) = self.take_exactly(arena, c, want, &mut split)
+        {
+            let mut grant = Grant {
+                entries: [(0, 0, 0); MAX_GRANT_RUNS],
+                count: 1,
+            };
+            grant.entries[0] = (cap, want, phys);
+            return Ok(grant);
+        }
+        self.select(arena, want, fit, split)
+    }
+
     /// The [`Fit::UpTo`] fallback once no run could be split to the request:
     /// the largest run whole, as `grant`'s one entry. `covering` is the run
     /// that covers the request, if any; when there is one, its split failed,
@@ -1419,6 +1451,70 @@ mod tests
         assert!(pool.take_exactly(&mut a, c, 4, no_split).is_none());
         assert!(pool.take_exactly(&mut a, c, 2, |_, _| None).is_none());
         assert_eq!(pool.free_pages(), 3);
+    }
+
+    /// Two nodes: caps below 10 on node 0, the rest on node 1.
+    fn two_nodes(cap: u64) -> u16
+    {
+        u16::from(cap >= 10)
+    }
+
+    #[test]
+    fn a_near_selection_takes_its_homes_run_over_a_better_fit_elsewhere()
+    {
+        let mut a = arena();
+        let mut pool = FreePool::new(refuse);
+        pool.place_by(two_nodes);
+        pool.push(&mut a, run(1, 8, 0x10000)).unwrap();
+        pool.push(&mut a, run(11, 4, 0x80000)).unwrap();
+        let grant = pool
+            .select_near(&mut a, 4, Fit::Contiguous, 0, |_, _| Some(99))
+            .unwrap();
+        assert_eq!((grant.count, grant.entries[0]), (1, (1, 4, 0x10000)));
+        // From node 1, its own run, which is also the best fit.
+        let grant = pool
+            .select_near(&mut a, 4, Fit::Contiguous, 1, no_split)
+            .unwrap();
+        assert_eq!(grant.entries[0], (11, 4, 0x80000));
+    }
+
+    #[test]
+    fn a_near_selection_with_no_covering_run_at_home_is_the_node_blind_one()
+    {
+        let mut a = arena();
+        let mut pool = FreePool::new(refuse);
+        pool.place_by(two_nodes);
+        pool.push(&mut a, run(1, 2, 0x10000)).unwrap();
+        pool.push(&mut a, run(11, 8, 0x80000)).unwrap();
+        pool.push(&mut a, run(12, 4, 0xC0000)).unwrap();
+        let grant = pool
+            .select_near(&mut a, 4, Fit::Contiguous, 0, no_split)
+            .unwrap();
+        assert_eq!(grant.entries[0], (12, 4, 0xC0000));
+        // No run covers 16 pages: Fit::UpTo takes the largest whole, as
+        // `select` does.
+        let grant = pool
+            .select_near(&mut a, 16, Fit::UpTo, 0, no_split)
+            .unwrap();
+        assert_eq!(grant.entries[0], (11, 8, 0x80000));
+        assert_eq!(
+            pool.select_near(&mut a, 16, Fit::Contiguous, 0, no_split)
+                .map(|g| g.count),
+            Err(SelectError::Contiguous)
+        );
+    }
+
+    #[test]
+    fn a_near_selection_on_one_node_is_the_node_blind_selection()
+    {
+        let mut a = arena();
+        let mut pool = FreePool::new(refuse);
+        pool.push(&mut a, run(1, 8, 0x10000)).unwrap();
+        pool.push(&mut a, run(2, 4, 0x80000)).unwrap();
+        let grant = pool
+            .select_near(&mut a, 4, Fit::Contiguous, 1, no_split)
+            .unwrap();
+        assert_eq!(grant.entries[0], (2, 4, 0x80000));
     }
 
     #[test]

@@ -44,8 +44,8 @@ use crate::chunk_space::{ChunkSpace, Window};
 use crate::{
     Answer, ChunkBuf, FaultDecline, FaultTarget, Held, MapJob, MemLedger, Placed, RestoreClock,
     current_pressure, ensure_slots, insert_run, map_client_chunk, map_self, pool_total_pages,
-    quiescent, recheck_deferred, release_unmapped_chunk, return_taken, select, self_aspace,
-    write_pages,
+    quiescent, recheck_deferred, release_unmapped_chunk, return_taken, select, select_at,
+    self_aspace, write_pages,
 };
 
 /// Job slots of the compression worker: evictions in flight at once.
@@ -799,6 +799,7 @@ fn remap_target(l: &MemLedger, at: &ChunkAt<'_>, held: u64) -> FaultTarget
         committed: l.is_committed(at.reg).then_some(at.reg),
         charged: true,
         cache: NODE_NULL,
+        home: None,
         further: crate::Further::NONE,
     }
 }
@@ -958,6 +959,7 @@ fn begin(l: &mut MemLedger, v: &Victim, slot: usize, idle: u8, need: Need) -> Op
         region: &region,
         page_base: v.page_base,
         aspace,
+        home: None,
     };
     let target = remap_target(l, &at, 0);
     let lend = (need == Need::Draw).then(pool_total_pages);
@@ -1052,6 +1054,7 @@ fn cancel(l: &mut MemLedger, job: &Job)
         region: &region,
         page_base: job.page_base,
         aspace,
+        home: None,
     };
     let target = remap_target(l, &at, 0);
     if map_runs(l, &target, runs.get(..n).unwrap_or(&[])).is_ok()
@@ -1182,6 +1185,10 @@ pub(crate) struct ChunkAt<'a>
     pub(crate) region: &'a DemandRegion,
     pub(crate) page_base: u64,
     pub(crate) aspace: u64,
+    /// For a fault, the node class of the thread that receives it, from which
+    /// a restore's runs come first (`free_pool::NodeOrder::home`); `None`
+    /// for a node-blind selection.
+    pub(crate) home: Option<u16>,
 }
 
 /// Make the chunk `at` names resident, for a fault on it or a make-resident
@@ -1406,7 +1413,7 @@ fn begin_restore(l: &mut MemLedger, at: &ChunkAt<'_>) -> Result<Begun, (FaultDec
     let entry = l.chunk_at(at.reg, at.page_base);
     let (chunk_base, _) = chunk_for(at.region, at.page_base);
     let mut runs = [FrameDesc::default(); CHUNK_RUNS];
-    let n = select_restore_runs(l, backed, chunk_base, &mut runs)?;
+    let n = select_restore_runs(l, backed, chunk_base, at.home, &mut runs)?;
     // The runs' descriptors on the chunk's entry.
     if !ensure_slots(l, u64::try_from(n).unwrap_or(u64::MAX))
     {
@@ -1630,7 +1637,8 @@ fn reclaim(
 
 /// Select runs covering exactly the pages the mask `backed` names of the chunk
 /// at `chunk_base`, span by span, none over an unbacked page, into `runs`, each
-/// with its address. Returns their count.
+/// with its address, from node class `home` first when given. Returns their
+/// count.
 ///
 /// # Errors
 /// [`FaultDecline::NoFreePage`] when the pool runs out; every run taken goes
@@ -1639,6 +1647,7 @@ fn select_restore_runs(
     l: &mut MemLedger,
     backed: u16,
     chunk_base: u64,
+    home: Option<u16>,
     runs: &mut [FrameDesc; CHUNK_RUNS],
 ) -> Result<usize, (FaultDecline, u64)>
 {
@@ -1659,7 +1668,7 @@ fn select_restore_runs(
         }
         while page < end
         {
-            let grant = select(l, end.saturating_sub(page), Fit::UpTo);
+            let grant = select_at(l, end.saturating_sub(page), Fit::UpTo, home);
             let (Ok(grant), Some(slot)) = (grant, runs.get_mut(n))
             else
             {

@@ -906,16 +906,24 @@ fn merge(parent: u64, tail: u64) -> bool
 /// into the pool, when they hold a run, and selects once more
 /// (services/memmgr/docs/memory-pool.md § Per-CPU caches), then rechecks the
 /// deferred runs, unless this section of G already has, and, when one moved
-/// to the pool, selects once more (§ Reclamation).
+/// to the pool, selects once more (§ Reclamation); a demand fault's draw
+/// comes through [`select_at`], which this calls.
 fn select(l: &mut MemLedger, want: u32, fit: Fit) -> Result<Grant, u64>
 {
-    select_pooled(l, want, fit).or_else(|code| {
+    select_at(l, want, fit, None)
+}
+
+/// [`select`] for a demand fault's run, from node class `home` first, the
+/// receiving thread's own (`free_pool::FreePool::select_near`), when given.
+fn select_at(l: &mut MemLedger, want: u32, fit: Fit, home: Option<u16>) -> Result<Grant, u64>
+{
+    select_pooled(l, want, fit, home).or_else(|code| {
         // The receive threads' caches hold free runs the selection cannot
         // reach: drain them into the pool first (§ Per-CPU caches).
         if l.pool.listed_pages() > 0
         {
             l.pool.drain_caches(&mut l.arena);
-            if let Ok(grant) = select_pooled(l, want, fit)
+            if let Ok(grant) = select_pooled(l, want, fit, home)
             {
                 return Ok(grant);
             }
@@ -924,20 +932,24 @@ fn select(l: &mut MemLedger, want: u32, fit: Fit) -> Result<Grant, u64>
         {
             return Err(code);
         }
-        select_pooled(l, want, fit)
+        select_pooled(l, want, fit, home)
     })
 }
 
-/// One selection from the free pool as it stands.
-fn select_pooled(l: &mut MemLedger, want: u32, fit: Fit) -> Result<Grant, u64>
+/// One selection from the free pool as it stands, from node class `home`
+/// first when given.
+fn select_pooled(l: &mut MemLedger, want: u32, fit: Fit, home: Option<u16>) -> Result<Grant, u64>
 {
-    l.pool
-        .select(&mut l.arena, want, fit, split)
-        .map_err(|e| match e
-        {
-            SelectError::Contiguous => memmgr_errors::OUT_OF_MEMORY_CONTIGUOUS,
-            SelectError::BestEffort => memmgr_errors::OUT_OF_MEMORY_BEST_EFFORT,
-        })
+    match home
+    {
+        Some(home) => l.pool.select_near(&mut l.arena, want, fit, home, split),
+        None => l.pool.select(&mut l.arena, want, fit, split),
+    }
+    .map_err(|e| match e
+    {
+        SelectError::Contiguous => memmgr_errors::OUT_OF_MEMORY_CONTIGUOUS,
+        SelectError::BestEffort => memmgr_errors::OUT_OF_MEMORY_BEST_EFFORT,
+    })
 }
 
 /// Admit a charge of `pages` to the budget node of `rec`, beside `pending`
@@ -3358,6 +3370,7 @@ fn make_resident_for_read(
         region,
         page_base: chunk_base,
         aspace,
+        home: None,
     };
     evict::make_resident(held, &at, answer.space(), &mut RestoreClock::start()).is_ok()
 }
@@ -3765,6 +3778,7 @@ fn make_page_private(
         committed: Some(reg),
         charged: false,
         cache: NODE_NULL,
+        home: None,
         further: Further::NONE,
     };
     let Ok(frame) = private_copy_locked(l, &target, region, att)
@@ -4057,8 +4071,8 @@ fn select_fault_pages(
         grant.entries[0] = (run.cap_slot, DEMAND_CHUNK_PAGES, run.phys_base);
         return Ok(grant);
     }
-    select(l, pages, Fit::Contiguous)
-        .or_else(|_| select(l, pages, Fit::UpTo))
+    select_at(l, pages, Fit::Contiguous, target.home)
+        .or_else(|_| select_at(l, pages, Fit::UpTo, target.home))
         .map_err(|_| FaultDecline::NoFreePage)
 }
 
@@ -4173,6 +4187,7 @@ fn handle_fault(held: &mut Held, req: &IpcMessage, answer: &mut Answer)
             region: &region,
             page_base,
             aspace: aspace_cap,
+            home: Some(answer.order.home()),
         };
         let mut clock = RestoreClock::start();
         let made = evict::make_resident(held, &at, answer.space(), &mut clock);
@@ -4207,6 +4222,7 @@ fn handle_fault(held: &mut Held, req: &IpcMessage, answer: &mut Answer)
         }
     };
     target.cache = answer.cache;
+    target.home = Some(answer.order.home());
     if held.attachment(reg).is_none()
         && let Some(pages) = window_target(held, reg, &region, &mut target)
     {
@@ -4501,6 +4517,7 @@ fn place_unplaced(
         committed: None,
         charged: true,
         cache: answer.cache,
+        home: None,
         further: Further::NONE,
     };
     let all = window_jobs(frames, run.prot);
@@ -4576,6 +4593,7 @@ fn fault_target(
         committed,
         charged: false,
         cache: NODE_NULL,
+        home: None,
         further: Further::NONE,
     };
     // The span lies in the chunk, so its page count is at most
@@ -4651,6 +4669,10 @@ struct FaultTarget
     /// a whole chunk comes from first ([`select_fault_pages`]); [`NODE_NULL`]
     /// for none.
     cache: NodeIdx,
+    /// The node class of the thread that receives the fault, from which a
+    /// run its cache cannot give comes first (`free_pool::NodeOrder::home`,
+    /// [`select_at`]); `None` for a node-blind selection, or none.
+    home: Option<u16>,
     /// The chunks of the fault's window past the faulting page's
     /// ([`window_target`]), which [`back_fault_span`] backs beside it.
     further: Further,
@@ -4983,7 +5005,7 @@ fn take_window_chunk(
     }
     else
     {
-        let grant = select(l, pages, Fit::Contiguous).ok()?;
+        let grant = select_at(l, pages, Fit::Contiguous, target.home).ok()?;
         let (cap_slot, count, phys_base) = grant.entries[0];
         let run = FreeRun {
             cap_slot,

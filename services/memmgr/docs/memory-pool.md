@@ -1014,10 +1014,15 @@ without one, and its faults take every run from the pool.
   one Svnapot group
   ([core/kernel/docs/memory-internals.md](../../../core/kernel/docs/memory-internals.md) § NAPOT
   Contiguity (RISC-V)). A chunk backed from the pool, when the cache is empty, takes its run as
-  `REQUIRE_CONTIGUOUS` selects it, with no alignment preference and with no account of nodes, so the
-  pool path keeps to the node-blind best fit. What a refused split leaves whole goes back to the
-  pool, and so does every run of a refill a drain overtook or that no arena slot took, each merging
-  with its neighbours as it joins. The splits' slots are part of the `CSpace` mark (§ CSpace
+  `REQUIRE_CONTIGUOUS` selects it, with no alignment preference, from the receiving thread's own
+  node first: on a pool of more than one node, the best fit among that node's runs, one descent of
+  its size tree (`free_pool::FreePool::select_near`, the class `NodeOrder::home` names), and with
+  none there the node-blind best fit; on one node the selection is the node-blind one alone. Every
+  pool selection a demand fault makes for its process's pages takes this path: the faulting chunk's
+  span and each further chunk of its window, a write fault's private copy of an attachment page, and
+  the runs of a fault's restore of a compressed chunk. What a refused split leaves whole goes back
+  to the pool, and so does every run of a refill a drain overtook or that no arena slot took, each
+  merging with its neighbours as it joins. The splits' slots are part of the `CSpace` mark (§ CSpace
   headroom).
 - **Drain.** When the level leaves `NORMAL` (§ Memory pressure), and before any selection from the
   pool fails (§ Reclamation), every cache is returned to the pool, each run merging with its
@@ -1025,15 +1030,17 @@ without one, and its faults take every run from the pool.
   because a cache holds it, and none is admitted against the run of a refill in flight (Free,
   above).
 
-A fault is backed from the cache of the thread that receives it, which is its CPU's thread only when
-the kernel hands it there: the fault message carries no CPU, and the kernel gives a call to the
-receiver its own CPU holds when that CPU queues no other thread, else to the longest-waiting queued
-receiver or one another CPU holds
+A fault is backed from the cache, or the node, of the thread that receives it. The fault message
+carries no CPU; the kernel gives a call to the receiver its own CPU holds when that CPU queues no
+other thread, else to the longest-waiting queued receiver, else to one another CPU holds, those of
+the caller's NUMA node first
 ([core/kernel/docs/ipc-internals.md](../../../core/kernel/docs/ipc-internals.md) § Wait Queues). So
-the node-local refill makes a fault's frame local to the faulting CPU's node when its CPU's thread
-receives the fault, and its cache was not empty: a fault another CPU's thread receives, while
-memmgr's own thread is queued on the faulting CPU, is backed from that thread's node, and a fault on
-an empty cache from the node-blind pool path. This is a limit of this design.
+a fault's frame is local to the faulting CPU's node whenever a receive thread of that node takes it:
+its own CPU's, or, while that one is busy, another thread parked on the node. A fault taken by a
+queued receive thread (one whose CPU's table had no slot left for memmgr's endpoint), or that finds
+no thread parked on its node, every one of them busy, goes to a thread of any node, and is backed
+from that thread's node. This is a limit of this design, which
+puts no CPU in the fault message.
 
 Each thread pops from and refills only its own cache; any thread drains them all. Every step is
 made under an exclusive hold of G but a refill's split, which runs with G released on a run no other

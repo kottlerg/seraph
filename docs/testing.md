@@ -777,8 +777,12 @@ region's instructions only for a window on one CPU that does not idle and that n
 other thread enters.
 
 Icount counts instructions, not time: a change that costs cycles without instructions (a cache miss,
-a TLB flush, a contended line) does not move them. Time is measured in host mode, on the reference
-host: the release build's bench-only ktest image and its ubench boot, each booted under KVM at 4
+a TLB flush, a contended line) does not move them. A demand fault's time also follows the frames it
+draws: its zero costs two to four times the cycles on frames the cache no longer holds as on frames
+memmgr has just freed, so ubench's fault rows each start from a stated frame state
+([ubench § Benchmarks](../services/ubench/README.md#benchmarks)). Time is measured in host mode,
+on the reference host: the release build's bench-only ktest image and its ubench boot, each booted
+under KVM at 4
 CPUs with `--timing` under the exclusive grant (`cargo xtask run --arch x86_64 --cpus 4 --runs 5
 --timing --save-logs <dir>/ktest`, the ubench boot with `--display framebuffer` and `--save-logs
 <dir>/ubench`, since both name their logs by architecture, CPU count and run), and `cargo xtask

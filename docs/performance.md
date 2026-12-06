@@ -65,6 +65,7 @@ counter reads' own cost, which the suite's `empty_window` row measures
 | `ubench.ipc_rt words=k` | `ktest.ipc_round_trip words=k` + what the userspace call path ([shared/ipc](../shared/ipc/README.md)) adds over ktest's syscall stubs |
 | `ubench.fault_scaling threads=k` | `threads=1` + what k concurrent faulters cost each other in memmgr and the kernel |
 | `ubench.cow_fault threads=k` | `threads=1` + what k concurrent copy-on-write breaks cost each other in memmgr and the kernel |
+| `ubench.cap_lookup threads=k slots=s` | 16 × `cap_info_lookup` + what k threads resolving handles in one `CSpace` at once cost each other in the kernel; at `slots=shared`, the slot's and the object's cache lines too |
 | `ubench.pipeline work=w` | 64 items' transfer through the pipe's ring and its doorbells, and `w` iterations of work per item on each side; throughput is `window_ops=` over the sample |
 | `ktest.tlb_reach pages=N` | 256 dependent loads; under host mode the growth over `pages=16` is the translations the TLBs no longer hold |
 | `ubench.tlb_reach mib=M` | 4096 dependent loads in a demand region, in the same order and at the same in-page offsets at either `mib=`, each alone in its pair of cache lines |

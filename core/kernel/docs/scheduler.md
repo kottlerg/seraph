@@ -1578,7 +1578,7 @@ CPU's `schedule()` re-selects it, as it would have run on had it not blocked, an
 displacement would name is the caller itself. A decision that the boot transient or a
 preemption-disabled window declines keeps the request and posts `PREEMPT` again. A direct-map store
 ends its call between batches for a request as it does for an outranking thread
-(`syscall::mem::store_pages`).
+(`syscall::mem::store_stop`).
 
 **Latency bound.** A cross-CPU wake of an RT thread onto a CPU whose running thread it outranks
 runs within the waker's release of the thread's `sched_lock` and of the target's run-queue lock,

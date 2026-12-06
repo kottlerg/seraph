@@ -123,24 +123,50 @@ pub struct VfsdCaps
 // log_ep and procmgr_ep arrive via `ProcessInfo`/`StartupInfo`, not through
 // this protocol.
 
+/// Pull vfsd's bootstrap caps and boot device record from init. Every failure
+/// is logged at error before `None` is returned, so the caller ends the process
+/// through `ipc::setup_failure::exit` with nothing more to log.
 fn bootstrap_caps(info: &std::os::seraph::StartupInfo, ipc_buf: *mut u64) -> Option<VfsdCaps>
 {
     if info.creator_endpoint == 0
     {
+        std::os::seraph::log!(error: "no creator endpoint");
         return None;
     }
     // SAFETY: ipc_buf is the registered IPC buffer page.
-    let round1 = unsafe { ipc::bootstrap::request_round(info.creator_endpoint, ipc_buf) }.ok()?;
+    let round1 = unsafe { ipc::bootstrap::request_round(info.creator_endpoint, ipc_buf) }
+        .inspect_err(|e| std::os::seraph::log!(error: "bootstrap round refused, label={e:#x}"))
+        .ok()?;
     if round1.cap_count < 2 || round1.done
     {
+        std::os::seraph::log!(
+            error: "bootstrap round 1 malformed, caps={} done={}",
+            round1.cap_count,
+            round1.done
+        );
         return None;
     }
-    let boot_device =
-        ipc::vfsd_bootstrap::BootDevice::from_words(round1.data.get(..round1.data_words)?)?;
+    let Some(boot_device) = round1
+        .data
+        .get(..round1.data_words)
+        .and_then(ipc::vfsd_bootstrap::BootDevice::from_words)
+    else
+    {
+        std::os::seraph::log!(error: "boot device record malformed");
+        return None;
+    };
     // SAFETY: ipc_buf is the registered IPC buffer page.
-    let round2 = unsafe { ipc::bootstrap::request_round(info.creator_endpoint, ipc_buf) }.ok()?;
+    let round2 = unsafe { ipc::bootstrap::request_round(info.creator_endpoint, ipc_buf) }
+        .inspect_err(|e| std::os::seraph::log!(error: "bootstrap round refused, label={e:#x}"))
+        .ok()?;
     if round2.cap_count < 1 || !round2.done || round2.data_words < 1 || round2.data[0] == 0
     {
+        std::os::seraph::log!(
+            error: "fatfs module round malformed, caps={} done={} words={}",
+            round2.cap_count,
+            round2.done,
+            round2.data_words
+        );
         return None;
     }
 
@@ -312,10 +338,11 @@ fn main() -> !
         )
     };
 
+    // `bootstrap_caps` has logged why it failed.
     let Some(mut caps) = bootstrap_caps(info, ipc_buf)
     else
     {
-        syscall::thread_exit();
+        ipc::setup_failure::exit();
     };
 
     std::os::seraph::log!("starting");
@@ -324,7 +351,7 @@ fn main() -> !
     if caps.service_ep == 0 || caps.block_class == 0
     {
         std::os::seraph::log!(error: "missing required endpoints");
-        idle_loop();
+        ipc::setup_failure::exit();
     }
 
     // Spawn the worker pool before any MOUNT can arrive.
@@ -332,7 +359,7 @@ fn main() -> !
     else
     {
         std::os::seraph::log!(emergency: "FATAL: worker pool setup failed");
-        idle_loop();
+        ipc::setup_failure::exit();
     };
     caps.bootstrap_ep = pool.bootstrap_ep();
 
@@ -342,7 +369,7 @@ fn main() -> !
     else
     {
         std::os::seraph::log!(emergency: "FATAL: block class watch setup failed");
-        idle_loop();
+        ipc::setup_failure::exit();
     };
 
     // Allocate a single scratch page for GPT block reads. vfsd reuses it
@@ -355,7 +382,7 @@ fn main() -> !
     else
     {
         std::os::seraph::log!(emergency: "FATAL: GPT scratch allocation failed");
-        idle_loop();
+        ipc::setup_failure::exit();
     };
 
     // Hold every block device devmgr serves and parse each one's GPT: the
@@ -366,7 +393,7 @@ fn main() -> !
     if disks.is_empty()
     {
         std::os::seraph::log!(error: "no block device available");
-        idle_loop();
+        ipc::setup_failure::exit();
     }
     // The boot disk is fixed from the disks held now: the root and `/esp`
     // resolve on it alone, and every other role on it unless the storage
@@ -385,7 +412,7 @@ fn main() -> !
     else
     {
         std::os::seraph::log!(emergency: "FATAL: namespace endpoint creation failed");
-        idle_loop();
+        ipc::setup_failure::exit();
     };
 
     // Vfsd-internal system-root cap. Used for vfsd's own walks (e.g.
@@ -401,7 +428,7 @@ fn main() -> !
     else
     {
         std::os::seraph::log!(emergency: "FATAL: internal system-root cap derive failed");
-        idle_loop();
+        ipc::setup_failure::exit();
     };
 
     let boot_module_cap = caps.fatfs_module_cap;
@@ -429,7 +456,7 @@ fn main() -> !
         .is_err()
     {
         std::os::seraph::log!(emergency: "FATAL: namespace thread spawn failed");
-        idle_loop();
+        ipc::setup_failure::exit();
     }
 
     // Self-mount the root filesystem (and the ESP) before any service
@@ -453,7 +480,7 @@ fn main() -> !
             .is_err()
         {
             std::os::seraph::log!(emergency: "FATAL: service helper thread spawn failed");
-            idle_loop();
+            ipc::setup_failure::exit();
         }
     }
 
@@ -2680,14 +2707,6 @@ fn walk_root_mount_path(root_mount_cap: u64, path: &[u8], ipc_buf: *mut u64) -> 
     else
     {
         None
-    }
-}
-
-fn idle_loop() -> !
-{
-    loop
-    {
-        let _ = syscall::thread_yield();
     }
 }
 

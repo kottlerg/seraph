@@ -288,9 +288,12 @@ fn bootstrap_round1(
 ) -> Option<()>
 {
     // SAFETY: `ipc_buf` is the caller-supplied kernel-registered per-thread IPC buffer page.
-    let round1 = unsafe { ipc::bootstrap::request_round(creator, ipc_buf) }.ok()?;
+    let round1 = unsafe { ipc::bootstrap::request_round(creator, ipc_buf) }
+        .inspect_err(|e| std::os::seraph::log!(error: "bootstrap round refused, label={e:#x}"))
+        .ok()?;
     if round1.cap_count < 1
     {
+        std::os::seraph::log!(error: "no registry endpoint delivered");
         return None;
     }
     caps.registry_ep = round1.caps[0];
@@ -532,7 +535,9 @@ fn bootstrap_rounds(
     loop
     {
         // SAFETY: `ipc_buf` is the caller-supplied kernel-registered per-thread IPC buffer page.
-        let round = unsafe { ipc::bootstrap::request_round(creator, ipc_buf) }.ok()?;
+        let round = unsafe { ipc::bootstrap::request_round(creator, ipc_buf) }
+            .inspect_err(|e| std::os::seraph::log!(error: "bootstrap round refused, label={e:#x}"))
+            .ok()?;
         let round_kind = round.data[0];
         match round_kind
         {
@@ -574,6 +579,7 @@ fn bootstrap_rounds(
                 //           stores it.
                 if round.cap_count < 1 || round.caps[0] == 0
                 {
+                    std::os::seraph::log!(error: "no svcmgr publish capability delivered");
                     return None;
                 }
                 caps.svcmgr_publish_cap = round.caps[0];
@@ -593,6 +599,10 @@ fn bootstrap_rounds(
 }
 
 /// Pull devmgr's initial cap set from init via multi-round bootstrap.
+///
+/// Every failure is logged at error before `None` is returned, so the caller
+/// ends the process through `ipc::setup_failure::exit` with nothing more to
+/// log.
 pub fn bootstrap_caps(info: &StartupInfo, ipc_buf: *mut u64) -> Option<DevmgrCaps>
 {
     let mut caps = DevmgrCaps::new(info);
@@ -600,13 +610,20 @@ pub fn bootstrap_caps(info: &StartupInfo, ipc_buf: *mut u64) -> Option<DevmgrCap
     let creator = info.creator_endpoint;
     if creator == 0
     {
+        std::os::seraph::log!(error: "no creator endpoint");
         return None;
     }
 
     bootstrap_round1(creator, ipc_buf, &mut caps, &mut firmware)?;
     bootstrap_rounds(creator, ipc_buf, &mut caps, &mut firmware)?;
 
-    caps.self_bootstrap_ep = std::os::seraph::create_endpoint()?;
+    let Some(bootstrap_ep) = std::os::seraph::create_endpoint()
+    else
+    {
+        std::os::seraph::log!(error: "bootstrap endpoint not created");
+        return None;
+    };
+    caps.self_bootstrap_ep = bootstrap_ep;
 
     caps.firmware = std::sync::Arc::new(firmware);
 

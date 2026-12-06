@@ -61,7 +61,8 @@ pub unsafe fn map(
 /// ([`map`] with [`DEVICE_READS_WRITES`]), as a driver maps its rings and
 /// fixed buffers at setup, and return their device address. A device cannot
 /// be driven without them, so when the mapping fails, `on_failure` is called
-/// with the error (to log it) and the calling thread exits.
+/// with the error (to log it) and the driver's process ends with
+/// `ipc::setup_failure::EXIT_SETUP_FAILED` ([`ipc::setup_failure::exit`]).
 ///
 /// # Safety
 /// `ipc_buf` must point to the calling thread's registered IPC buffer page.
@@ -79,7 +80,7 @@ pub unsafe fn map_or_exit(
         Err(e) =>
         {
             on_failure(e);
-            syscall::thread_exit();
+            ipc::setup_failure::exit();
         }
     }
 }

@@ -253,10 +253,11 @@ reclaimed for a new one, but a number in active use is never reassigned.
                                  81  SYS_PMU_CONFIGURE
                                  82  SYS_PMU_BIND
                                  83  SYS_MEMORY_WRITE
+                                 84  SYS_MEMORY_COPY
 ```
 
-**Implementation status.** Every number 0–83 has a handler; every number at or past
-`SYSCALL_NR_BOUND` (84) returns `UnknownSyscall`.
+**Implementation status.** Every number 0–84 has a handler; every number at or past
+`SYSCALL_NR_BOUND` (85) returns `UnknownSyscall`.
 
 ### Dispatch
 
@@ -2023,6 +2024,77 @@ destination frame, or of the first source page's frame, is saturated).
 
 ---
 
+### `SYS_MEMORY_COPY` (84)
+
+Copy pages of one Memory capability into pages of another through the kernel's direct map, with
+no mapping of either. A pager fills the frames it hands out from frames it holds this way (a
+copy-on-write page's old contents, a private copy of a shared object's page) with no window of
+its own address space to map them at and unmap them from.
+
+**Arguments:**
+
+| # | Name | Description |
+|---|---|---|
+| 0 | `dst_cap` | Memory capability (Map and Write rights), the destination |
+| 1 | `dst_offset` | First destination page, in pages from the start of its region |
+| 2 | `page_count` | Pages to copy; nonzero |
+| 3 | `src_cap` | Memory capability (Map right), the source |
+| 4 | `src_offset` | First source page, in pages from the start of its region |
+
+**Return:** `rax`/`a0`: the pages copied, from the first of each range on, on success;
+`SyscallError` on failure. Destination page `dst_offset + i` receives source page
+`src_offset + i` as that page stands when its batch copies it. The count is `page_count`, or
+fewer when the call stopped early (below). A short count `n` leaves the first `n` destination
+pages written and every other page as it was. It is part of every caller's contract, not an
+error: the caller calls again with both offsets advanced by the count for the rest, and a caller
+that ignores it leaves pages uncopied. `shared/syscall`'s `memory_copy_all` makes those calls.
+
+**Capability requirements:** `dst_cap` (Map and Write), as for § `SYS_MEMORY_ZERO`: the call
+stores what a writable mapping could. `src_cap` (Map): the call reads what a read-only mapping
+could, as § `SYS_MEM_MAP` asks of one.
+
+Each range is checked whole before the first batch: it lies inside its region's current size,
+the source's checked first, and a range that overflows or passes its region's end copies
+nothing. The source range must also lie wholly below the top of RAM, which the direct map the
+call reads through covers; a Memory capability over firmware memory, such as the ACPI RSDP page,
+can lie above it, and a source there copies nothing. The two ranges must share no frame, whether
+the capabilities name one object or two; two ranges of one object that do not overlap are a
+valid copy, and the object's lock is then taken once. The pages are then copied in batches of 16
+exactly as § `SYS_MEMORY_ZERO` zeroes its range, with no lock and no pin held from one batch to
+the next and the same early return between two batches, read only there, so a call stops early
+only after a whole batch. Each batch takes both Memory objects' read locks, the lower object
+address first ([scheduling-internals.md](scheduling-internals.md) § Lock Hierarchy), and under
+them checks each range under `SYS_MEM_MAP`'s protocol for its range, the source's first: inside
+the current size, frames pinned in the frame map, at or above the page-rounded retype cursor, and
+the handle resolved again, with the rights above, after the pins
+([memory-internals.md](memory-internals.md) § Frame Map Table). Only then does it copy, all of
+its pages or none.
+
+A source page therefore reads exactly what a read-only mapping of `src_cap` would show at that
+instant, less the pages at or above the top of RAM: no page holding a live kernel object, and no
+page after the handle's revoke or the region's split. Pages freed by a retype read as a mapping
+shows them, zeroed apart from the retype allocator's free-list words, which are region offsets
+and page counts ([cross-boundary-disclosure.md](cross-boundary-disclosure.md) § Kernel state in
+donated memory). The pins count in each frame's mapping count, so a server that revokes either
+capability and then waits for its `CAP_INFO_MEMORY_MAPPINGS` to fall
+([docs/capability-model.md § Memory](../../../docs/capability-model.md#memory)) sees them until
+the batch's copy ends.
+
+The call has no source fault: every source frame is RAM inside a Memory object, so it is not
+restartable. It issues no instruction-fetch synchronisation, as § `SYS_MEMORY_ZERO` issues none
+([memory-internals.md](memory-internals.md) § Instruction-Fetch Synchronisation).
+
+**Errors:** returned only when no page was copied. `InvalidArgument` (`page_count` zero, checked
+first; either range overflows or lies past its region's end; the two ranges share a frame; or
+the first batch lies below either retype cursor), `InvalidAddress` (the source range is not
+wholly below the top of RAM), `InvalidCapability` (either handle, also one deleted or revoked
+before the first batch), `InsufficientRights` (`src_cap` lacks Map, or `dst_cap` lacks Map or
+Write), `OutOfMemory` (the mapping count of a frame of either range is saturated). A batch after
+the first that fails its checks ends the call with the count so far, and the next call, from
+there, returns the error.
+
+---
+
 ### `SYS_MMIO_MERGE` (70)
 
 Merge two MMIO region capabilities over adjacent ranges into one capability over the joined
@@ -2238,11 +2310,11 @@ retype free-clear, or derivation-lock window between batches, `interrupt_window`
 completes at the first tick with preemption enabled after the section, or at the target's next
 return to user mode when a thread queued on its CPU outranks it. Callers that need a bounded stop
 latency MUST budget a slice for each slice expiry the target can spend in such a section. A target
-inside `SYS_MEMORY_ZERO` or `SYS_MEMORY_WRITE` is the exception among the batched calls: the call
-reads the stop at its next batch, ends with the count so far, and its return deschedules the target,
-so the stop completes within one batch of the call (§ `SYS_MEMORY_ZERO` (79)). A stop that lands in
-the call's last batch finds no next batch: the call returns its whole count, and the stop completes
-at the target's first tick after the return.
+inside `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` or `SYS_MEMORY_COPY` is the exception among the
+batched calls: the call reads the stop at its next batch, ends with the count so far, and its
+return deschedules the target, so the stop completes within one batch of the call
+(§ `SYS_MEMORY_ZERO` (79)). A stop that lands in the call's last batch finds no next batch: the
+call returns its whole count, and the stop completes at the target's first tick after the return.
 
 **Capability requirement:** `thread_cap` must have Control rights.
 
@@ -4553,10 +4625,11 @@ intact (see [capability-internals.md](capability-internals.md) § Safe Delegatio
   Long-running operations (revocation traversal, SMP TLB shootdown waits) proceed in
   bounded batches or in preempt-disabled, interrupt-enabled windows, and re-check
   state between batches (see [scheduling-internals.md](scheduling-internals.md)
-  § Lock Hierarchy). `SYS_MEMORY_ZERO` and `SYS_MEMORY_WRITE`, whose length the caller chooses,
-  also return between two of their batches when a thread may outrank the caller or a displacement
-  names it (a home pass, a pull that keeps a pass, or a tick that finds a tail thread due), with the
-  pages stored so far (§ `SYS_MEMORY_ZERO`, § `SYS_MEMORY_WRITE`).
+  § Lock Hierarchy). `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` and `SYS_MEMORY_COPY`, whose length the
+  caller chooses, also return between two of their batches when a thread may outrank the caller or
+  a displacement names it (a home pass, a pull that keeps a pass, or a tick that finds a tail
+  thread due), with the pages stored so far (§ `SYS_MEMORY_ZERO`, § `SYS_MEMORY_WRITE`,
+  § `SYS_MEMORY_COPY`).
 
 - **Blocking syscalls are interruptible.** Any syscall that can block (`SYS_IPC_CALL`,
   `SYS_IPC_RECV`, `SYS_IPC_REPLY_RECV`, `SYS_NOTIFICATION_WAIT`, `SYS_EVENT_RECV`,

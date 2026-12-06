@@ -8,10 +8,12 @@
 //! maps itself, and how the fault path's cost grows when several CPUs fault at
 //! once (services/ubench/README.md § Benchmarks).
 //!
-//! A chunk is `DEMAND_CHUNK_PAGES` (16) pages, the run memmgr backs on a
-//! demand fault when a free run covers it
-//! (services/memmgr/docs/memory-pool.md § Demand faults). A sample is the
-//! first store into one chunk.
+//! A chunk is `DEMAND_CHUNK_PAGES` (16) pages, the unit memmgr's chunk table
+//! and its grants count in. A demand fault backs the window its region's
+//! access pattern gives (services/memmgr/docs/memory-pool.md § Demand faults):
+//! the fault path's rows each store in a pattern whose every timed store is one
+//! fault of one window size ([`Pattern`]), so a sample is one fault backing
+//! that many pages. A grant row's sample is the grant of one chunk.
 
 use std::os::seraph::{
     register_demand_paged, reserve_pages, startup_info, unregister_demand_paged,
@@ -49,6 +51,145 @@ const CHUNKS_LEN: usize = 64;
 /// The variant of every line of this module after its own parameter.
 const PAGES: (&str, Value<'static>) = ("pages", Value::Num(CHUNK_PAGES));
 
+/// The isolated faults on a region before memmgr turns it sparse and backs
+/// each such fault's page alone: memmgr's `SPARSE_SCORE`.
+const SPARSE_SCORE: u64 = 8;
+
+/// The untimed stores of every [`Pattern`]: [`SPARSE_SCORE`], the most any
+/// pattern needs. The rows of the fault path read the counter at one site, so
+/// an equal warm-up each lets `cargo xtask path-account` divide the site's
+/// windows among them (xtask/README.md § `cargo xtask path-account`).
+const FAULT_WARMUP: u64 = SPARSE_SCORE;
+
+/// The largest window memmgr backs on one fault, in pages: its `WINDOW_MAX`.
+const WINDOW_PAGES: u64 = 32;
+
+/// The access pattern of a `path=fault` row, and of `fault_scaling`: untimed
+/// stores that bring the region to the state the row measures, then
+/// [`CHUNKS`] timed stores, each one fault backing [`Pattern::pages`] pages.
+#[derive(Clone, Copy)]
+enum Pattern
+{
+    /// `pages=1`: a store into page 7 of every other chunk, none beside a
+    /// backed page; the first [`SPARSE_SCORE`] turn the region sparse, so
+    /// each fault after them backs its page alone.
+    Sparse,
+    /// `pages=16`: a store into the first page of chunks in pairs, a chunk
+    /// left out after each pair. The first of a pair has no backed
+    /// neighbour and the second the 16 pages of the first below it, so each
+    /// backs its chunk, and the region never turns sparse.
+    Chunk,
+    /// `pages=` [`WINDOW_PAGES`]: a sequential stream, a store into the
+    /// first page past what the stores before backed; the first ramp the
+    /// window up (16, 16, 32, ... pages), and each after them backs
+    /// [`WINDOW_PAGES`], [`FAULT_WARMUP`] covering the ramp.
+    Stream,
+}
+
+impl Pattern
+{
+    /// The rows of the fault path, in their order.
+    const ALL: [Self; 3] = [Self::Sparse, Self::Chunk, Self::Stream];
+
+    /// The pages each timed store's fault backs.
+    const fn pages(self) -> u64
+    {
+        match self
+        {
+            Self::Sparse => 1,
+            Self::Chunk => CHUNK_PAGES,
+            Self::Stream => WINDOW_PAGES,
+        }
+    }
+
+    /// The untimed stores before the timed ones.
+    const fn warmup(self) -> u64
+    {
+        match self
+        {
+            Self::Sparse | Self::Chunk | Self::Stream => FAULT_WARMUP,
+        }
+    }
+
+    /// The stores the pattern makes, warm-up included.
+    const fn stores(self) -> u64
+    {
+        self.warmup().saturating_add(CHUNKS)
+    }
+
+    /// The page of the region the store `store`, counted from the first
+    /// warm-up store, writes.
+    const fn page(self, store: u64) -> u64
+    {
+        match self
+        {
+            Self::Sparse => store.saturating_mul(2 * CHUNK_PAGES).saturating_add(7),
+            Self::Chunk => (store / 2)
+                .saturating_mul(3)
+                .saturating_add(store % 2)
+                .saturating_mul(CHUNK_PAGES),
+            // Each store's window is the backed run below it, from page 0,
+            // between one chunk and `WINDOW_PAGES`, to a chunk boundary: the
+            // ramp backs 16, 16, 32, ... pages, up to `WINDOW_PAGES`.
+            Self::Stream =>
+            {
+                let mut page: u64 = 0;
+                let mut done: u64 = 0;
+                while done < store
+                {
+                    page = page.saturating_add(stream_window(page));
+                    done = done.saturating_add(1);
+                }
+                page
+            }
+        }
+    }
+
+    /// The pages of the pattern's region: through the chunk of the last
+    /// store's window.
+    const fn region_pages(self) -> u64
+    {
+        self.page(self.stores().saturating_sub(1))
+            .saturating_add(self.pages())
+            .next_multiple_of(CHUNK_PAGES)
+    }
+
+    /// The address of the page the store `store` writes, in a region
+    /// starting at `base`.
+    const fn va(self, base: u64, store: u64) -> u64
+    {
+        base.wrapping_add(self.page(store).wrapping_mul(PAGE_SIZE))
+    }
+}
+
+/// The window of a stream's fault at page `page` past the run it backed
+/// from page 0 ([`Pattern::Stream`]): that run's length, between one chunk
+/// and [`WINDOW_PAGES`], to a chunk boundary.
+const fn stream_window(page: u64) -> u64
+{
+    let run = if page < WINDOW_PAGES
+    {
+        page
+    }
+    else
+    {
+        WINDOW_PAGES
+    };
+    let whole = run.saturating_sub(run % CHUNK_PAGES);
+    if whole < CHUNK_PAGES
+    {
+        CHUNK_PAGES
+    }
+    else
+    {
+        whole
+    }
+}
+
+// The stream row's warm-up covers its ramp ([`Pattern::Stream`]): its first
+// timed store backs `WINDOW_PAGES`.
+const _: () = assert!(stream_window(Pattern::Stream.page(FAULT_WARMUP)) == WINDOW_PAGES);
+
 /// The address of chunk `chunk` of a region or reservation starting at
 /// `base`. The region spans [`TOTAL_CHUNKS`] chunks and `chunk` is below that,
 /// so the address lies inside it and the arithmetic does not wrap.
@@ -72,7 +213,10 @@ const REMOTE_WAKES: &str = "remote_wakes";
 /// and, at more than one CPU, the window row `path=grant affinity=any`.
 pub fn fill(counters: &Counters, cpus: u32) -> Outcome
 {
-    fill_by_fault(counters, cpus)?;
+    for pattern in Pattern::ALL
+    {
+        fill_by_fault(counters, cpus, pattern)?;
+    }
     fill_by_grant(counters, cpus)?;
     if cpus < 2
     {
@@ -85,35 +229,39 @@ pub fn fill(counters: &Counters, cpus: u32) -> Outcome
     fill_by_grant_unpinned(counters, cpus)
 }
 
-/// The fault path: the first store into each chunk of a fresh demand region.
+/// The fault path: the stores of `pattern` into a fresh demand region.
 ///
 /// Its line carries two extras memmgr's backing of a fault is judged by:
 /// `faults=`, the timed stores memmgr backed pages for, and `backed_pages=`,
 /// the pages it backed for them, both read from the caller's own charge
 /// (`QUERY_MEMORY_USAGE`) before and after each store, outside the timed
-/// window. A store whose page an earlier fault already backed adds to neither.
-fn fill_by_fault(counters: &Counters, cpus: u32) -> Outcome
+/// window. A store whose page an earlier fault already backed adds to neither,
+/// so `faults=` at [`CHUNKS`] and `backed_pages=` at that many times the
+/// row's `pages=` confirm each sample was one fault of that window.
+fn fill_by_fault(counters: &Counters, cpus: u32, pattern: Pattern) -> Outcome
 {
-    let region = register_demand_paged(TOTAL_CHUNKS * CHUNK_PAGES)
-        .map_err(|e| format!("path=fault: register the demand region: {e}"))?;
+    let pages = pattern.pages();
+    prime(pattern.region_pages()).map_err(|e| format!("path=fault pages={pages}: {e}"))?;
+    let region = register_demand_paged(pattern.region_pages())
+        .map_err(|e| format!("path=fault pages={pages}: register the demand region: {e}"))?;
     let base = region.va_start();
     let mut samples = Vec::with_capacity(CHUNKS_LEN);
     let mut faults = 0u64;
     let mut backed_pages = 0u64;
     let mut charged = charged_pages();
     let idle = IdleSpan::open();
-    for chunk in 0..TOTAL_CHUNKS
+    for store in 0..pattern.stores()
     {
-        let va = chunk_va(base, chunk);
+        let va = pattern.va(base, store);
         let start = counters.read();
-        // SAFETY: `va` starts a chunk of a read-write demand region this
+        // SAFETY: `va` starts a page of a read-write demand region this
         // process registered, which holds no Rust object; the store's fault
         // is backed by the pager.
         unsafe { core::ptr::write_volatile(va as *mut u64, 1) };
         let cycles = counters.read().since(&start).cycles;
         let before = charged;
         charged = charged_pages();
-        if chunk >= WARMUP_CHUNKS
+        if store >= pattern.warmup()
         {
             samples.push(cycles);
             if let (Ok(before), Ok(after)) = (&before, &charged)
@@ -128,17 +276,43 @@ fn fill_by_fault(counters: &Counters, cpus: u32) -> Outcome
     // SAFETY: no reference into the region outlives the stores above, and the
     // IPC buffer lies outside it.
     let released = unsafe { unregister_demand_paged(region) }
-        .map_err(|e| format!("path=fault: unregister the demand region: {e}"));
-    charged.map_err(|e| format!("path=fault: {e}"))?;
+        .map_err(|e| format!("path=fault pages={pages}: unregister the demand region: {e}"));
+    charged.map_err(|e| format!("path=fault pages={pages}: {e}"))?;
     report(
         "fault_fill",
-        &[("path", Value::Word("fault")), PAGES],
+        &[("path", Value::Word("fault")), ("pages", Value::Num(pages))],
         cpus,
         &mut samples,
         &[("faults", faults), ("backed_pages", backed_pages)],
         idle_halts,
     )?;
     released
+}
+
+/// Bring the free pool to the frame state every fault row starts from, the
+/// same whatever the rows before it backed: back `pages` pages of a fresh
+/// demand region, a store into each, and release them, outside any timed
+/// window. A row that then draws at most `pages` pages draws frames memmgr
+/// has just freed, whose lines its zero finds in the cache; a row drawing past
+/// them zeroes frames the cache no longer holds, at two to four times the
+/// cycles (ubench's README, § Fault rows).
+fn prime(pages: u64) -> Outcome
+{
+    let region =
+        register_demand_paged(pages).map_err(|e| format!("prime {pages} pages: register: {e}"))?;
+    let base = region.va_start();
+    for page in 0..pages
+    {
+        let va = base.wrapping_add(page.wrapping_mul(PAGE_SIZE));
+        // SAFETY: `va` starts a page of a read-write demand region this
+        // process registered, which holds no Rust object; the store's fault
+        // is backed by the pager.
+        unsafe { core::ptr::write_volatile(va as *mut u64, 1) };
+    }
+    // SAFETY: no reference into the region outlives the stores above, and the
+    // IPC buffer lies outside it.
+    unsafe { unregister_demand_paged(region) }
+        .map_err(|e| format!("prime {pages} pages: unregister: {e}"))
 }
 
 /// The pages charged to this process's budget node (`QUERY_MEMORY_USAGE`
@@ -359,7 +533,8 @@ fn request_contiguous(memmgr_ep: u64, pages: u64) -> Option<u64>
 
 /// `fault_scaling`: for each thread count k of [`SCALING_THREADS`] that the
 /// system has CPUs for, k threads, thread i pinned to CPU i with its own
-/// counters and its own demand region, fault their chunks at once. The line
+/// counters and its own demand region, fault their chunks at once, each in
+/// the `pages=16` row's pattern ([`Pattern::Chunk`]). The line
 /// of k holds every thread's timed samples, and as `idle_halts=` the halts of
 /// every thread's CPU over that thread's measured loop, summed. A count above
 /// the CPUs online logs a SKIP line.
@@ -375,6 +550,8 @@ pub fn scaling(cpus: u32) -> Outcome
             );
             continue;
         }
+        prime(u64::from(threads).saturating_mul(Pattern::Chunk.region_pages()))
+            .map_err(|e| format!("threads={threads}: {e}"))?;
         let (mut samples, idle_halts) = run_workers(threads, "ubench-fault", fault_worker)
             .map_err(|e| format!("threads={threads}: {e}"))?;
         report(
@@ -405,7 +582,7 @@ fn fault_worker(cpu: u32, gate: &Gate) -> Result<(Vec<u64>, Option<u64>), String
         {
             return Err(format!("CPU {cpu} is not online ({online} CPUs)"));
         }
-        register_demand_paged(TOTAL_CHUNKS * CHUNK_PAGES)
+        register_demand_paged(Pattern::Chunk.region_pages())
             .map_err(|e| format!("CPU {cpu}: register the demand region: {e}"))
     });
     let counters = Counters::open();
@@ -421,16 +598,16 @@ fn fault_worker(cpu: u32, gate: &Gate) -> Result<(Vec<u64>, Option<u64>), String
     let base = region.va_start();
     let mut samples = Vec::with_capacity(CHUNKS_LEN);
     let idle = IdleSpan::open();
-    for chunk in 0..TOTAL_CHUNKS
+    for store in 0..Pattern::Chunk.stores()
     {
-        let va = chunk_va(base, chunk);
+        let va = Pattern::Chunk.va(base, store);
         let start = counters.read();
         // SAFETY: `va` starts a chunk of a read-write demand region this
         // thread registered, which holds no Rust object; the store's fault is
         // backed by the pager.
         unsafe { core::ptr::write_volatile(va as *mut u64, 1) };
         let cycles = counters.read().since(&start).cycles;
-        if chunk >= WARMUP_CHUNKS
+        if store >= Pattern::Chunk.warmup()
         {
             samples.push(cycles);
         }

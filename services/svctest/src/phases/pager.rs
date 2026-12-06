@@ -55,6 +55,15 @@
 //! allocator places on the same VA. memmgr accepts that registration only if
 //! the teardown removed the first one.
 //!
+//! Four phases after it, the **demand window** phases, show memmgr's window
+//! follows the access pattern (services/memmgr/docs/memory-pool.md § Demand
+//! faults), the child counting the faults memmgr serves from its own charge:
+//! a stretch stored into in ascending, then in descending, order takes no
+//! more faults than a flat chunk window and backs less than a window past it;
+//! scattered stores back at most their pages and the chunks of the isolated
+//! faults before the region turns sparse; and four threads filling one
+//! region's quarters together take no more faults than a flat chunk window.
+//!
 //! An eighth phase, **fragmented**, leaves the pool free pages in runs of one
 //! page fewer than a demand chunk and no run of a chunk's size, and touches a
 //! demand region: memmgr must back each fault from a smaller run.
@@ -125,6 +134,22 @@ pub fn phases() -> &'static [Phase]
         Phase {
             name: "demand_paging_teardown",
             run: demand_paging_teardown_phase,
+        },
+        Phase {
+            name: "demand_window_ascending",
+            run: demand_window_ascending_phase,
+        },
+        Phase {
+            name: "demand_window_descending",
+            run: demand_window_descending_phase,
+        },
+        Phase {
+            name: "demand_window_sparse",
+            run: demand_window_sparse_phase,
+        },
+        Phase {
+            name: "demand_window_streams",
+            run: demand_window_streams_phase,
         },
         Phase {
             name: "demand_fault_fragmented",
@@ -349,6 +374,75 @@ fn demand_paging_teardown_phase(_: &Caps)
     // The frames memmgr reclaimed at the teardown went back to its pool; the
     // identity must hold.
     assert_ram_identity();
+}
+
+/// Spawn `program-modes demandpaged` with the arguments `args`, one of its
+/// window modes, and require a clean exit, then the RAM identity
+/// (services/fixtures/program-modes/README.md#demandpaged). `what` says what
+/// a failing exit breaks.
+fn demand_window_mode(args: &[&str], what: &str)
+{
+    use std::process::Command;
+
+    let mode = args.join(" ");
+    let mut child = Command::new(super::PROGRAM_MODES_PATH)
+        .arg("demandpaged")
+        .args(args)
+        .spawn()
+        .unwrap_or_else(|e| panic!("spawn program-modes demandpaged {mode} failed: {e:?}"));
+    let status = child
+        .wait()
+        .unwrap_or_else(|e| panic!("demandpaged {mode} wait failed: {e:?}"));
+    std::os::seraph::log!("demandpaged {mode} exited: {status}");
+    assert!(status.success(), "{what}: {status}");
+    assert_ram_identity();
+}
+
+/// A stretch of a region stored into page by page in ascending order takes
+/// no more faults than a flat chunk window would, and backs less than a
+/// window past it (services/memmgr/docs/memory-pool.md § Demand faults). Exit
+/// `5` is a fault count over the bound, `6` too many pages backed.
+fn demand_window_ascending_phase(_: &Caps)
+{
+    demand_window_mode(
+        &["seqfill", "up"],
+        "an ascending fill must fault no more than a flat chunk window and back less than a \
+         window past its stretch",
+    );
+}
+
+/// [`demand_window_ascending_phase`] in descending order, from the region's
+/// last page.
+fn demand_window_descending_phase(_: &Caps)
+{
+    demand_window_mode(
+        &["seqfill", "down"],
+        "a descending fill must fault no more than a flat chunk window and back less than a \
+         window past its stretch",
+    );
+}
+
+/// Scattered stores, none beside a backed page, back at most their own pages
+/// and the chunks of the isolated faults before the region turns sparse. Exit
+/// `5` is more pages backed.
+fn demand_window_sparse_phase(_: &Caps)
+{
+    demand_window_mode(
+        &["sparse"],
+        "scattered stores must back at most their pages and the chunks before the region turns \
+         sparse",
+    );
+}
+
+/// Four threads filling one region's quarters together, page by page, take
+/// no more faults than a flat chunk window would. Exit `5` is a fault count
+/// over the bound.
+fn demand_window_streams_phase(_: &Caps)
+{
+    demand_window_mode(
+        &["streams"],
+        "four streams filling one region must fault no more than a flat chunk window",
+    );
 }
 
 #[expect(
@@ -637,8 +731,10 @@ fn check_cached(cpus: u32) -> u64
     status.cached
 }
 
-/// Pages memmgr backs per demand fault when a free run covers them
-/// (`DEMAND_CHUNK_PAGES`, services/memmgr/free-pool/src/lib.rs).
+/// Pages of one demand chunk, the unit of a region's chunk table
+/// (`DEMAND_CHUNK_PAGES`, services/memmgr/free-pool/src/lib.rs); a demand
+/// fault backs the window its region's access pattern gives
+/// (services/memmgr/docs/memory-pool.md § Demand faults).
 const DEMAND_CHUNK_PAGES: u64 = 16;
 
 /// Chunks of the region [`demand_paging_sparse_region_phase`] registers: 2^14
@@ -657,8 +753,9 @@ const SPARSE_TOUCHES: u64 = 64;
 /// another position in its stretch and page in its chunk, and to the last
 /// page of the region, so the chunks' paths through the table differ at
 /// every level. Each write must read back after all of them, and a page next
-/// to a written one, which the same fault backed, must read zero. A declined
-/// fault would kill svctest.
+/// to a written one in its chunk, backed by the same fault or, once the
+/// region is sparse, by the read's own, must read zero. A declined fault
+/// would kill svctest.
 fn demand_paging_sparse_region_phase(_: &Caps)
 {
     let page = syscall_abi::PAGE_SIZE;
@@ -705,7 +802,7 @@ fn demand_paging_sparse_region_phase(_: &Caps)
             wrong = wrong.saturating_add(1);
         }
         // The page before the region's last one, and the page after each
-        // other word's, lie in the chunk the write backed.
+        // other word's, lie in the chunk of the word's page.
         let next = if i == SPARSE_TOUCHES
         {
             va.saturating_sub(page)

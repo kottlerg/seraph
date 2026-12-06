@@ -124,7 +124,7 @@ impl DriverWatch
     /// wait set from the start. Returns `None`, logging why, when an object
     /// cannot be created or the job notification cannot join the wait set;
     /// the notification is then deleted, and a death set already created is
-    /// not, since `DeathSet` has no teardown and devmgr halts on `None`.
+    /// not, since `DeathSet` has no teardown and devmgr exits on `None`.
     pub fn new(drivers: usize) -> Option<Self>
     {
         let wanted = drivers.saturating_mul(OBSERVERS_PER_DRIVER as usize);

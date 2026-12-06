@@ -1776,10 +1776,7 @@ fn main() -> !
     if caps.service_ep == 0
     {
         std::os::seraph::log!(error: "no service endpoint delivered");
-        loop
-        {
-            let _ = syscall::thread_yield();
-        }
+        ipc::setup_failure::exit();
     }
 
     let sweep_set = start_sweeper(caps.service_ep);

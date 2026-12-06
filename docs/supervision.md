@@ -13,6 +13,7 @@ This document is authoritative for:
   it.
 - The late-launch rule: which services init launches and which svcmgr launches.
 - The core set, the services that never restart, and system death.
+- What a service or driver does when its setup fails, and what follows.
 - The restart shapes, and which service uses which.
 - The authority a supervisor holds to restart what it supervises.
 
@@ -216,6 +217,47 @@ takes over, and a test boot fails at that line, which the `FATAL:` marker of the
 pattern matches, rather than at its deadline. init reads only the child whose request it waits for:
 a core death outside that wait, memmgr's or procmgr's after its own rounds, is not seen, and init's
 next call that reaches the dead service waits for good (#1185), so the boot hangs with no line.
+
+---
+
+## Setup Failure
+
+A service or driver whose setup fails (a capability it needs not delivered, an object it needs not
+created) logs the reason and ends its whole process with the voluntary exit code
+`EXIT_SETUP_FAILED` (`0x0F11`) through `ipc::setup_failure::exit`, which is `SYS_ASPACE_EXIT` from
+whichever thread fails. The line comes first, at the level [logd IPC interface §
+Levels](../services/logd/docs/ipc-interface.md#levels) gives a fatal line, since the exit cannot
+log. A setup failure never waits for a change: nothing repairs it, and a thread that waits by
+yielding in a loop above the default level holds its CPU from every lower level ([Scheduler §
+Scheduling Classes](../core/kernel/docs/scheduler.md#scheduling-classes)), so on a one-CPU machine
+nothing below it runs again, logd included. A process that ends is one its supervisor can act on,
+and its end releases its endpoints' last Receive right, so a call to it fails `NoReceiver` instead
+of waiting unreceived (§ Core Set and System Death). The code is voluntary, so no supervisor
+restarts the process for it, and a restart would meet the same failure: svcmgr restarts no
+voluntary exit ([Restart Protocol § Decision
+tree](../services/svcmgr/docs/restart-protocol.md#decision-tree)), and devmgr restarts no driver
+that exited ([devmgr § Driver Restart](../services/devmgr/docs/responsibilities.md#driver-restart)).
+
+What follows the exit depends on who observes the process:
+
+- **A driver** (virtio-blk, virtio-rng or virtio-input given no service endpoint): devmgr takes the
+  death from its death queues, withdraws the device and leaves it without a driver, logged, as it
+  does any driver that dies before its batch settles, and does not restart it.
+- **devmgr**: every setup failure of devmgr comes before its registry serves, so before the
+  handover, and no supervisor reads it. A failure before its bootstrap rounds end is a death init
+  sees, which init logs as `FATAL: devmgr died in bootstrap, exit reason 0xf11` before its logged
+  halt (§ Core Set and System Death). After its rounds, init reads devmgr no more; vfsd's first call
+  to devmgr fails, vfsd ends by its own setup failure, and init's `GET_SYSTEM_ROOT_CAP` to vfsd
+  fails, which init logs as `FATAL: GET_SYSTEM_ROOT_CAP from vfsd failed` before the same halt.
+  After the handover devmgr runs no setup path: its death then, of any cause, is svcmgr's to route,
+  and devmgr's recipe (`restart = never`, `critical = yes`) makes it system death through the
+  graceful shutdown, whatever its exit code.
+- **vfsd**: every setup failure of vfsd comes before it serves init, so before the handover. init's
+  `GET_SYSTEM_ROOT_CAP` fails `NoReceiver`, and init logs the FATAL line above and halts.
+- **init** has no supervisor. Its own setup failure in the Handover stage, svcmgr's bootstrap
+  endpoint not created or svcmgr's create failed, is the logged halt of § Core Set and System
+  Death: init logs the reason at the emergency level and its main thread exits, while init-logd
+  keeps writing the serial console. An address-space exit would end nothing more.
 
 ---
 

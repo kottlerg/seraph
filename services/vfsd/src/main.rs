@@ -324,7 +324,7 @@ fn main() -> !
     if caps.service_ep == 0 || caps.block_class == 0
     {
         std::os::seraph::log!(error: "missing required endpoints");
-        idle_loop();
+        ipc::setup_failure::exit();
     }
 
     // Spawn the worker pool before any MOUNT can arrive.
@@ -332,7 +332,7 @@ fn main() -> !
     else
     {
         std::os::seraph::log!(emergency: "FATAL: worker pool setup failed");
-        idle_loop();
+        ipc::setup_failure::exit();
     };
     caps.bootstrap_ep = pool.bootstrap_ep();
 
@@ -342,7 +342,7 @@ fn main() -> !
     else
     {
         std::os::seraph::log!(emergency: "FATAL: block class watch setup failed");
-        idle_loop();
+        ipc::setup_failure::exit();
     };
 
     // Allocate a single scratch page for GPT block reads. vfsd reuses it
@@ -355,7 +355,7 @@ fn main() -> !
     else
     {
         std::os::seraph::log!(emergency: "FATAL: GPT scratch allocation failed");
-        idle_loop();
+        ipc::setup_failure::exit();
     };
 
     // Hold every block device devmgr serves and parse each one's GPT: the
@@ -366,7 +366,7 @@ fn main() -> !
     if disks.is_empty()
     {
         std::os::seraph::log!(error: "no block device available");
-        idle_loop();
+        ipc::setup_failure::exit();
     }
     // The boot disk is fixed from the disks held now: the root and `/esp`
     // resolve on it alone, and every other role on it unless the storage
@@ -385,7 +385,7 @@ fn main() -> !
     else
     {
         std::os::seraph::log!(emergency: "FATAL: namespace endpoint creation failed");
-        idle_loop();
+        ipc::setup_failure::exit();
     };
 
     // Vfsd-internal system-root cap. Used for vfsd's own walks (e.g.
@@ -401,7 +401,7 @@ fn main() -> !
     else
     {
         std::os::seraph::log!(emergency: "FATAL: internal system-root cap derive failed");
-        idle_loop();
+        ipc::setup_failure::exit();
     };
 
     let boot_module_cap = caps.fatfs_module_cap;
@@ -429,7 +429,7 @@ fn main() -> !
         .is_err()
     {
         std::os::seraph::log!(emergency: "FATAL: namespace thread spawn failed");
-        idle_loop();
+        ipc::setup_failure::exit();
     }
 
     // Self-mount the root filesystem (and the ESP) before any service
@@ -453,7 +453,7 @@ fn main() -> !
             .is_err()
         {
             std::os::seraph::log!(emergency: "FATAL: service helper thread spawn failed");
-            idle_loop();
+            ipc::setup_failure::exit();
         }
     }
 
@@ -2680,14 +2680,6 @@ fn walk_root_mount_path(root_mount_cap: u64, path: &[u8], ipc_buf: *mut u64) -> 
     else
     {
         None
-    }
-}
-
-fn idle_loop() -> !
-{
-    loop
-    {
-        let _ = syscall::thread_yield();
     }
 }
 

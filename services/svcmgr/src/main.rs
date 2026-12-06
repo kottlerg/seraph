@@ -1219,6 +1219,13 @@ fn retry_launches(state: &mut SvcmgrState, ctx: &restart::RestartCtx)
         &mut state.registry,
         now,
     );
+    // A first launch given up, or landed with its recipe, may leave the PMU
+    // source held for none; while the serial clients wait, their recipes are
+    // not yet in the table, and the reconciliation's end makes the check.
+    if state.deferred.is_none()
+    {
+        restart::delete_unheld_pmu_source(ctx, &state.table);
+    }
     let held = state.shutdown_held && state.deferred.is_none() && !state.table.actuator_waits();
     if held
     {
@@ -1311,7 +1318,8 @@ fn sink_open_member(deaths: &death_set::DeathSet) -> u64
 /// (`svcmgr_defs::serial_clients::SinkOpenWait::poll`), `signalled` being
 /// whether the log sink's Notification carried a signal; `None` when no
 /// serial client waits. A log sink is present while an entry whose recipe sets
-/// `log_sink` is active or its restart waits for memory
+/// `log_sink` is active or its restart waits for memory, or while the first
+/// launch of a recipe that sets it waits, to be retried or held
 /// (`svcmgr_defs::serial_clients::log_sink_present`).
 #[expect(
     clippy::fn_params_excessive_bools,
@@ -1320,8 +1328,15 @@ fn sink_open_member(deaths: &death_set::DeathSet) -> u64
 fn poll_serial_clients(state: &SvcmgrState, signalled: bool) -> Option<Step>
 {
     let deferred = state.deferred.as_ref()?;
-    let sink_present =
-        state
+    // A first launch that waits has a reserved slot with no recipe, so the
+    // scan of the entries does not find it.
+    let launch_present = svcmgr_defs::serial_clients::log_sink_present(
+        false,
+        false,
+        state.table.launch_waits(|def| def.log_sink),
+    );
+    let sink_present = launch_present
+        || state
             .table
             .services
             .iter()
@@ -1331,6 +1346,7 @@ fn poll_serial_clients(state: &SvcmgrState, signalled: bool) -> Option<Step>
                     && svcmgr_defs::serial_clients::log_sink_present(
                         svc.active,
                         svc.memory_wait.is_some(),
+                        false,
                     )
             });
     Some(deferred.wait.poll(signalled, sink_present, now_ns()))
@@ -1378,7 +1394,7 @@ fn finish_reconciliation(
     reconciled: definitions::reconcile::Reconciled,
 )
 {
-    restart::delete_unheld_pmu_source(ctx, &state.table.recipes);
+    restart::delete_unheld_pmu_source(ctx, &state.table);
     crate::log!(
         "monitoring {} service(s) after reconciliation",
         state.table.services.len()
@@ -1500,7 +1516,7 @@ fn dispatch_ipc(
                 Err(exit_reason) =>
                 {
                     // No recipe was read: the PMU source is held for none.
-                    restart::delete_unheld_pmu_source(ctx, &state.table.recipes);
+                    restart::delete_unheld_pmu_source(ctx, &state.table);
                     route_namespace_server_death(state, ctx, exit_reason);
                     return;
                 }

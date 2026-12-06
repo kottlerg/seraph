@@ -417,6 +417,13 @@ shutdown actuator's first launch waits, to be retried or held, a graceful shutdo
 waits, as a shutdown is held while the serial clients wait
 ([service-definitions.md § Serial clients](service-definitions.md#serial-clients)).
 
+**A waiting first launch keeps what it launches with.** Its slot holds no recipe until it lands, so
+svcmgr reads the first launches that wait, to be retried or held, beside the recipes: while the log
+sink's waits, the serial clients' wait counts a log sink that will run
+([service-definitions.md § Serial clients](service-definitions.md#serial-clients)), and while that
+of a recipe that sets `pmu_authority` waits, svcmgr keeps the `PmuControl` source
+([service-definitions.md § `pmu_authority`](service-definitions.md#pmu_authority)).
+
 **A restart** refused so, the death decided by step 1, waits in the launch retry
 (`ServiceEntry::launch_retry`, the death's exit reason kept): `handle_death` returns
 `WaitingForFile`, on which the caller does nothing more, `critical = yes` or not, and the service

@@ -149,6 +149,14 @@ impl ServiceTable
             .filter_map(|l| l.retry.as_ref().map(|r| &r.retry))
     }
 
+    /// Whether the first launch of a recipe for which `key` holds waits, to be
+    /// retried or held: its slot has no recipe meanwhile, so a scan of
+    /// [`ServiceTable::recipes`] does not find it.
+    pub fn launch_waits(&self, key: impl Fn(&Definition) -> bool) -> bool
+    {
+        self.launches.iter().any(|l| key(&l.def))
+    }
+
     /// Whether the recognised shutdown actuator's first launch waits, to be
     /// retried or held.
     pub fn actuator_waits(&self) -> bool

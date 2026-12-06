@@ -25,6 +25,7 @@ use crate::definitions::launch::{
     LaunchKind, assemble_boot_caps, delete_caps, mint_logd_boot_caps, resolve_seeds,
     serve_boot_slots,
 };
+use crate::definitions::reconcile::ServiceTable;
 use crate::definitions::{build_blob, cwd_rights};
 use crate::service::{POLICY_ALWAYS, POLICY_ON_FAILURE, RestartRecipe, RestartRetry, ServiceEntry};
 use ipc::bootstrap::{RoundEnd, ServeFailure};
@@ -175,12 +176,14 @@ pub(crate) fn mint_pmu_authority(ctx: &RestartCtx) -> u64
 }
 
 /// Delete the `PmuControl` source once the recipes are read, when no
-/// recipe svcmgr keeps sets `pmu_authority`: no launch can then ask for a
-/// copy, and svcmgr holds no authority it does not hand on. A later
+/// recipe svcmgr keeps sets `pmu_authority` and no first launch of one waits,
+/// to be retried or held (`ServiceTable::launch_waits`): no launch can then
+/// ask for a copy, and svcmgr holds no authority it does not hand on. A later
 /// [`mint_pmu_authority`] finds it absent.
-pub(crate) fn delete_unheld_pmu_source(ctx: &RestartCtx, recipes: &[Option<RestartRecipe>])
+pub(crate) fn delete_unheld_pmu_source(ctx: &RestartCtx, table: &ServiceTable)
 {
-    if recipes.iter().flatten().any(|r| r.pmu_authority)
+    if table.recipes.iter().flatten().any(|r| r.pmu_authority)
+        || table.launch_waits(|def| def.pmu_authority)
     {
         return;
     }

@@ -531,8 +531,10 @@ order (`svcmgr_defs::keep_one_pmu_holder`) and clears it on every later one, whi
 without the capability and logs (`second pmu_authority ignored: <name>`).
 
 Once it has read the recipes at the handover, whatever the scan's outcome, svcmgr deletes the
-source when no recipe it keeps sets the key, and logs `PmuControl source deleted` at debug: a
-system that measures nothing keeps no counter authority past the scan. The default image sets the
+source when no recipe it keeps sets the key and no first launch of one waits, to be retried or
+held, and logs `PmuControl source deleted` at debug: a system that measures nothing keeps no
+counter authority past the scan. A first launch that waits keeps the source until it lands or is
+given up, and svcmgr checks again after each retry of the first launches. The default image sets the
 key on no recipe, so it holds none; svctest's recipe sets it, for its `pmu_authority` phase.
 
 `pmu_authority = yes` alongside `log_sink = yes` is a parser error, as for `debug_authority`. The
@@ -800,7 +802,7 @@ clients launch:
 | Exit | Line | Level |
 |---|---|---|
 | the log sink signals | `serial clients released: log sink open` | info |
-| no log-sink instance runs: no recipe sets `log_sink`, its launch failed, or it is marked down | `serial clients released: no log sink runs` | info |
+| no log-sink instance runs or waits to launch: no recipe sets `log_sink`, its launch failed or was given up, or it is marked down | `serial clients released: no log sink runs` | info |
 | `SINK_OPEN_BOUND_MS` (8000 ms) passes with no signal | `serial clients released: no log sink open signal in 8000 ms` | warn |
 
 The bound is derived from the log sink's handover bounds

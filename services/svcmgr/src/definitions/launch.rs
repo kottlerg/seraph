@@ -23,6 +23,8 @@ use svcmgr_defs::sink_watch::{Killed, Kind, SinkStart};
 
 use super::{Definition, NamespaceShape, ProvidedName, build_blob, cwd_rights};
 use crate::registry_lookup_derived;
+use svcmgr_defs::memory_wait::CreateFailure;
+
 use crate::restart::{
     CreatedProcess, RestartCtx, StartupBlobs, bind_instance_observers, caps_death,
     create_label_bits, destroy_partial_child, kill_hung_round, mint_core_death_recv,
@@ -457,12 +459,14 @@ fn assemble_provided_boot_caps(
 
 /// Spawn a service from its parsed `.svc` definition.
 ///
-/// Returns `Some(Launched)` on success, with the child running and
+/// Returns `Ok(Launched)` on success, with the child running and
 /// its bootstrap rounds delivered, or with the child dead during them
 /// ([`Launched::died`]): the rounds not served are released, the provided
 /// names are published as for a child that took them, since the endpoint
-/// outlives the instance, and the caller routes the death. Returns `None` if
-/// any step fails;
+/// outlives the instance, and the caller routes the death. Returns the
+/// failure if any step fails, the create's own
+/// ([`walk_and_create_from_file`]: [`CreateFailure::NotRead`] when the binary
+/// was not read) or [`CreateFailure::Other`] for a step after it;
 /// in that case the child has been destroyed and any resolved seed caps
 /// and its node handle have been released; a create whose reply caps never reach svcmgr (see
 /// [`walk_and_create_from_file`]) leaves no child, since procmgr destroys
@@ -491,7 +495,7 @@ pub fn launch(
     registry: &mut registry::Registry,
     bind_target: DeathTag,
     role: Role,
-) -> Option<Launched>
+) -> Result<Launched, CreateFailure>
 {
     let (argv_blob, argv_count) = build_blob(&def.argv);
     let (env_blob, env_count) = build_blob(&def.env);
@@ -526,7 +530,7 @@ pub fn launch(
         // handle, which memmgr now refuses, is released here.
         delete_caps(&[created.node_handle]);
     }
-    launched
+    launched.ok_or(CreateFailure::Other)
 }
 
 /// The steps of [`launch`] after the create: namespace, death observers,

@@ -291,6 +291,7 @@ pub fn logd_reserve_phase(caps: &Caps)
         let cause = match waited.first_failure
         {
             CreateFailure::OutOfMemory => "procmgr refused it for want of memory",
+            CreateFailure::NotRead => "logd's binary was not read",
             CreateFailure::Other => "it failed other than for want of memory",
         };
         panic!(

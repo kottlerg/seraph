@@ -592,17 +592,18 @@ during the wait, and its line, written while no logd receives, is dropped, while
 `CRITICAL` can restart logd before the stop. So before the order check the phase fails naming the
 wait when the new instance holds svcmgr's
 `restart of logd waited <n> timed retries, first_failure=<failure>` line stamped after the kill: it
-reports the failure the line names, `out-of-memory` for procmgr's refusal for want of memory and
-`other` for any other, and, when no stop line follows that line, the stop as served during the wait
-or before logd's death reached svcmgr. The kill comes first in the window because logd's death
-reaches svcmgr only once crashd, which every svctest set but `crash-endpoint` stages, has reported
-the fault, and the restart has to come before oomd's stop, its grace after the level reads
-`CRITICAL`. Nothing orders the two: crashd's report is bounded at 2 s (`FAULT_BOUND`), oomd's test
-grace is 2 s, and a death that reaches svcmgr after the stop leaves the stop line to the faulted
-instance, whose history the next one does not hold. The phase then fails naming that order, since
-the new instance holds no stop line after the kill. crashd logs nothing after it declines logd's
-fault until procmgr has torn the old instance down, so a block it reports after logd's, that of the
-worker fault check 3 makes among them, reaches the new instance whole.
+reports the failure the line names, `out-of-memory` for procmgr's refusal for want of memory,
+`not-read` for a create whose binary was not read, and `other` for any other, and, when no stop
+line follows that line, the stop as served during the wait or before logd's death reached svcmgr.
+The kill comes first in the window because logd's death reaches svcmgr only once crashd, which every
+svctest set but `crash-endpoint` stages, has reported the fault, and the restart has to come before
+oomd's stop, its grace after the level reads `CRITICAL`. Nothing orders the two: crashd's report is
+bounded at 2 s (`FAULT_BOUND`), oomd's test grace is 2 s, and a death that reaches svcmgr after the
+stop leaves the stop line to the faulted instance, whose history the next one does not hold. The
+phase then fails naming that order, since the new instance holds no stop line after the kill. crashd
+logs nothing after it declines logd's fault until procmgr has torn the old instance down, so a block
+it reports after logd's, that of the worker fault check 3 makes among them, reaches the new instance
+whole.
 
 In the same window the `logd_reserve` phase makes three more checks (`critical_creates.rs`), the
 second and third skipped, each logging the skip line, when the staged set does not declare their

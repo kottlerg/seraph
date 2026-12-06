@@ -1520,7 +1520,8 @@ that took a second or more with the cause it found, and checks the used ring onc
 request is in flight, so a completion whose interrupt never arrives is found
 ([services/drivers/virtio/blk/README.md](../services/drivers/virtio/blk/README.md) § Slow requests
 names the lines). `cargo xtask test blk-stall [--arch]` (both arches) boots the default boot set
-once and types a read of a file no boot reads at the shell in each of two rounds:
+once and, in each of two rounds, types at the shell the name of a program every image holds and no
+boot runs, so procmgr's reads of its binary reach the disk:
 
 1. Limit the boot disk to one byte a second (QMP `block_set_io_throttle`), a device that completes
    late: the driver logs `request in flight: `. Lifting the limit restarts the read, and the
@@ -1531,6 +1532,30 @@ once and types a read of a file no boot reads at the shell in each of two rounds
 
 A `request lost` line, QEMU's exit, or a missing line within its bound fails the case. See
 [xtask/README.md § The `blk-stall` case](../xtask/README.md#the-blk-stall-case) for the command.
+
+### Launch stall (`launch-stall` case)
+
+svcmgr makes again, within a bound, a launch whose create failed because the service's binary was
+not read, a restart included, and charges the retries to no restart budget
+([services/svcmgr/docs/restart-protocol.md](../services/svcmgr/docs/restart-protocol.md) § Launch
+retry). `cargo xtask test launch-stall [--arch]` (both arches) stages the GDB stub service naming
+`entropyd`, boots the default boot set once, and in that boot:
+
+1. Limits the boot disk to one byte a second (QMP `block_set_io_throttle`) and types at the shell
+   the name of a program no boot runs (`fb-charset`): the virtio-blk driver logs
+   `request in flight: `, and fatfs, which answers on one dispatch thread, holds every later request
+   of the root filesystem behind the read.
+2. Kills `entropyd` through the stub: the walk to the binary of its restart ends at vfsd's bound on
+   a call that falls through to the root filesystem, and svcmgr logs
+   `entropyd: binary not read, retry=`.
+3. Lifts the limit: svcmgr's retry restarts `entropyd` (`service restarted: entropyd`), and the
+   shell shows its prompt again.
+
+svcmgr's `binary not read after` line, a `request lost` line, QEMU's exit, or a missing line within
+its bound fails the case. The stub's recipe is removed and the images repacked in the layout they
+had, whatever the outcome. See
+[xtask/README.md § The `launch-stall` case](../xtask/README.md#the-launch-stall-case) for the
+command.
 
 ### PCI Express hotplug (`hotplug` case)
 
@@ -1705,8 +1730,8 @@ order ([xtask/README.md § Cells](../xtask/README.md#cells)): the `terminal` cas
 boots, the `rollback` case's three boots, the `enrolment` case's six boots, the `secureboot` case's
 four boots, the `wedge` case's boots (two on x86_64, four on riscv64), on x86_64 the `vmgenid`
 case's save/restore boot pair, the `storage-roles` case's five boots, the `blk-stall` case's boot,
-and the `shutdown` case's boots, nine on x86_64 (the reboot, the power button and the seven core
-deaths) and eight on riscv64.
+the `launch-stall` case's boot, and the `shutdown` case's boots, nine on x86_64 (the reboot, the
+power button and the seven core deaths) and eight on riscv64.
 The `ktest` cell's cases are the `kaslr` case's three boots and the `pstore` case's three; the
 `svctest` cell has none. The terminal and wedge boots have *no* shutdown-invoking harness: the
 `terminal` and `wedge` cases compute the verdict host-side and kill QEMU themselves. The reboot
@@ -1794,7 +1819,7 @@ registry runs it on (its `md-test-cells` rule).
 | Cell | Tier | Architectures | Launch | Cases | Covers |
 |---|---|---|---|---|---|
 | `svctest` | Canonical | x86_64, riscv64; debug, release | the main set with the test devices (`--test-devices`); svctest staged with its fixtures (`crasher`, `crasher-worker`, `crasher-boot`, `crasher-once`, `memhog`, `reserve-creator`, `stopsrc`), crashd's test recipe, oomd's test recipe and logdisk's test recipe; in release, QEMU std VGA with no window (`--display framebuffer`), failing on `framebuffer case skipped` | none | the services harness: the main set's drivers and the test devices, in release the framebuffer driver and the framebuffer cases of svctest's drivers and `logd_sinks` phases (Framebuffer cell below), in debug the boot with no display, DMA confinement and MSI delivery, the filesystem, the restart, out-of-memory, and stop-source paths its fixtures drive, the crash reports of its boot ([Crash reports](#crash-reports)), and the console's whole lines ([Console whole lines](#console-whole-lines)) |
-| `usertest` | Canonical | x86_64, riscv64; debug, release | the main set; usertest staged; vfsd at debug (`mkdisk --log-levels`) | `terminal`, `pstore-logd`, `signing`, `dma-confinement`, `rollback`, `enrolment`, `secureboot`, `wedge`, `vmgenid` (x86_64), `storage-roles`, `blk-stall`, `shutdown` | the programs surface, a boot with no crash report ([Crash reports](#crash-reports)), the delivery of log levels ([Log levels](#log-levels-usertest-cell)), and what each case covers (Gating) |
+| `usertest` | Canonical | x86_64, riscv64; debug, release | the main set; usertest staged; vfsd at debug (`mkdisk --log-levels`) | `terminal`, `pstore-logd`, `signing`, `dma-confinement`, `rollback`, `enrolment`, `secureboot`, `wedge`, `vmgenid` (x86_64), `storage-roles`, `blk-stall`, `launch-stall`, `shutdown` | the programs surface, a boot with no crash report ([Crash reports](#crash-reports)), the delivery of log levels ([Log levels](#log-levels-usertest-cell)), and what each case covers (Gating) |
 | `ktest` | Canonical | x86_64, riscv64; debug, release | the composed ktest bundle with the `mapredo` knob; on riscv64 debug with `--idle-wait on`, and on x86_64 debug a second boot, of a focused ktest with `--idle-wait on` | `kaslr`, `pstore` | the kernel tests, the bootloader's redo of steps 6 and 7 ([Steps 6 and 7 redo](#steps-6-and-7-redo-ktest-cell)), KASLR, the persistent-store region across a warm reset ([Persistent store](#persistent-store-pstore-case)), and the monitored idle wait ([Idle wait](#idle-wait-ktest-cell)) |
 | `bench` | Canonical | x86_64, riscv64; release | the bench-only ktest bundle, then the init image with ubench staged and a framebuffer, each under icount (`--icount`), at 1 CPU (three runs) and 4 CPUs (one) | none | each kernel and userspace benchmark's instruction count against its baseline ([Benchmarks](#benchmarks-bench-cell)), and ktest's Tier I counts, exact at 1 CPU ([core/ktest/README.md § Tier I](../core/ktest/README.md#tier-i--archrun_icount)) |
 | boundary | Local and release host runs | x86_64, riscv64; debug, and release at release runs | the ktest bundle at 16 and at 128 CPUs | none | the CPU-count surface (Boundary surface below) |

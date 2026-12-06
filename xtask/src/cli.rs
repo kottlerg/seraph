@@ -1493,6 +1493,9 @@ value_enum! {
         /// The virtio-blk driver logs a request that stays in flight, and finds
         /// a completion whose interrupt never arrives.
         BlkStall,
+        /// svcmgr retries a restart whose binary was not read while the root
+        /// filesystem stalls, and the restart completes once it ends.
+        LaunchStall,
         /// The kernel's CET supervisor shadow stacks, under KVM (`x86_64`
         /// only).
         Cet,

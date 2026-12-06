@@ -531,8 +531,10 @@ order (`svcmgr_defs::keep_one_pmu_holder`) and clears it on every later one, whi
 without the capability and logs (`second pmu_authority ignored: <name>`).
 
 Once it has read the recipes at the handover, whatever the scan's outcome, svcmgr deletes the
-source when no recipe it keeps sets the key, and logs `PmuControl source deleted` at debug: a
-system that measures nothing keeps no counter authority past the scan. The default image sets the
+source when no recipe it keeps sets the key and no first launch of one waits, to be retried or
+held, and logs `PmuControl source deleted` at debug: a system that measures nothing keeps no
+counter authority past the scan. A first launch that waits keeps the source until it lands or is
+given up, and svcmgr checks again after each retry of the first launches. The default image sets the
 key on no recipe, so it holds none; svctest's recipe sets it, for its `pmu_authority` phase.
 
 `pmu_authority = yes` alongside `log_sink = yes` is a parser error, as for `debug_authority`. The
@@ -713,7 +715,7 @@ At `HANDOVER_COMPLETE` svcmgr reads the recipes of `/config/svcmgr/services/`, p
 | Definition | Pending registration | Outcome |
 |---|---|---|
 | present | present | **bind only** — bind both death observers through the endowed thread cap and observer cap (devmgr and vfsd; memmgr's and procmgr's are bound at svcmgr's start on the core-death queue, [Supervision § Observing the Core Set](../../../docs/supervision.md#observing-the-core-set)); record the recipe's fixed fields on a `ServiceEntry` and its argv/env/cwd/seed, log-sink, debug-authority, stop-authority, entropy-authority, PMU-authority, `oom_stop`, `reserve` and `private_image` flags, `stop_source` class, and scheduling fields in the parallel `RestartRecipe` table for restart use. |
-| present | absent | **launching** — svcmgr launches the service via [`definitions::launch`](../src/definitions/launch.rs): walk `binary`, `CREATE_FROM_FILE` with argv/env, the scheduling fields and the create flags `reserve`, `oom_stop`, `stop_source` and `private_image` ask for (`CREATE_RESERVE`, `CREATE_NODE_HANDLE`, `CREATE_CONTAIN`, `CREATE_PRIVATE_IMAGE`), `CONFIGURE_NAMESPACE` with the namespace+cwd, bind both death observers (whatever the `restart` policy, so they are in place before the thread runs; a bind that fails destroys the child and the launch fails), `START_PROCESS`, serve the seed bootstrap rounds, and record a `ServiceEntry`. |
+| present | absent | **launching** — svcmgr launches the service via [`definitions::launch`](../src/definitions/launch.rs): walk `binary`, `CREATE_FROM_FILE` with argv/env, the scheduling fields and the create flags `reserve`, `oom_stop`, `stop_source` and `private_image` ask for (`CREATE_RESERVE`, `CREATE_NODE_HANDLE`, `CREATE_CONTAIN`, `CREATE_PRIVATE_IMAGE`), `CONFIGURE_NAMESPACE` with the namespace+cwd, bind both death observers (whatever the `restart` policy, so they are in place before the thread runs; a bind that fails destroys the child and the launch fails), `START_PROCESS`, serve the seed bootstrap rounds, and record a `ServiceEntry`. A create that failed because the binary was not read is made again within a bound ([Restart Protocol § Launch retry](restart-protocol.md#launch-retry)). |
 | absent | present | **warn** — `registered without definition: <name>`, and svcmgr does not bind it. svcmgr has no recipe; an endowed name without a matching `.svc` is a configuration error. |
 
 svcmgr reads the directory's signed `index` file through procmgr's `READ_VERIFIED` in the
@@ -745,6 +747,11 @@ The order promises only which launch is attempted first, within the one pass:
 
 - A provider launches whether or not the launch of a provider it seeds from succeeded; the seed
   of a provider whose launch failed is unresolved at its launch, as any unresolved seed is.
+- A launch whose create failed because the binary was not read is made again within a bound, and
+  each launch a seed of which names a name it provides is held, logged, until it has launched or
+  its retries are given up ([Restart Protocol § Launch
+  retry](restart-protocol.md#launch-retry)); a provider earlier in the order holds a later one,
+  never the reverse.
 - A **bind only** service, which init already launched, is not launched again, so its place in
   the order does nothing.
 - A restarted service's seeds are resolved again at its restart, from what the registry then
@@ -795,7 +802,7 @@ clients launch:
 | Exit | Line | Level |
 |---|---|---|
 | the log sink signals | `serial clients released: log sink open` | info |
-| no log-sink instance runs: no recipe sets `log_sink`, its launch failed, or it is marked down | `serial clients released: no log sink runs` | info |
+| no log-sink instance runs or waits to launch: no recipe sets `log_sink`, its launch failed or was given up, or it is marked down | `serial clients released: no log sink runs` | info |
 | `SINK_OPEN_BOUND_MS` (8000 ms) passes with no signal | `serial clients released: no log sink open signal in 8000 ms` | warn |
 
 The bound is derived from the log sink's handover bounds

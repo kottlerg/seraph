@@ -4394,8 +4394,20 @@ pub fn query_residency(
     }
 }
 
+/// The pause between two `PROCESS_DIED` calls of one teardown while memmgr
+/// replies `TEARDOWN_WAIT`: a grant of the dead process is being zeroed, which
+/// takes memmgr at most about a second (`GRANT_REPLY_PAGES`,
+/// services/memmgr/docs/ipc-interface.md § Label 1), so the teardown asks
+/// again at most about a thousand times, each a short hold of memmgr's ledger
+/// lock, rather than holding it in a loop of back-to-back calls.
+const TEARDOWN_WAIT_PAUSE_MS: u64 = 1;
+
 /// Notify memmgr that a process died. Memmgr returns every memory cap attributed
-/// to the process badge to the free pool. Idempotent on memmgr's side.
+/// to the process badge to the free pool, one bounded batch per call, so the
+/// call is repeated at once while memmgr replies `TEARDOWN_MORE`, and after a
+/// pause of `TEARDOWN_WAIT_PAUSE_MS` while it replies `TEARDOWN_WAIT`; once it
+/// replies the end, the memory is back (services/memmgr/docs/ipc-interface.md
+/// § Label 4). An interrupted call is made again. Idempotent on memmgr's side.
 fn notify_memmgr_died(memmgr_ep: u64, memmgr_badge: u64, ipc_buf: *mut u64)
 {
     if memmgr_ep == 0 || memmgr_badge == 0
@@ -4405,8 +4417,27 @@ fn notify_memmgr_died(memmgr_ep: u64, memmgr_badge: u64, ipc_buf: *mut u64)
     let msg = IpcMessage::builder(memmgr_labels::PROCESS_DIED)
         .word(0, memmgr_badge)
         .build();
-    // SAFETY: ipc_buf is the registered IPC buffer page.
-    let _ = unsafe { ipc::ipc_call(memmgr_ep, &msg, ipc_buf) };
+    // Each call tears down one bounded batch; memmgr says when more is left.
+    loop
+    {
+        // SAFETY: ipc_buf is the registered IPC buffer page.
+        match unsafe { ipc::ipc_call(memmgr_ep, &msg, ipc_buf) }
+        {
+            Ok(reply)
+                if reply.label == memmgr_errors::SUCCESS
+                    && reply.word(0) == memmgr_labels::TEARDOWN_MORE =>
+            {}
+            Ok(reply)
+                if reply.label == memmgr_errors::SUCCESS
+                    && reply.word(0) == memmgr_labels::TEARDOWN_WAIT =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(TEARDOWN_WAIT_PAUSE_MS));
+            }
+            Err(e) if e == SyscallError::Interrupted as i64 =>
+            {}
+            Ok(_) | Err(_) => return,
+        }
+    }
 }
 
 /// Shared cleanup for both the explicit-IPC reap path ([`destroy_process`])

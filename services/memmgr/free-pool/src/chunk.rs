@@ -1031,6 +1031,8 @@ fn child<S: SlotStore>(arena: &Arena<S>, dir: NodeIdx, pos: usize) -> NodeIdx
         | Node::Cache(_)
         | Node::Grant(_)
         | Node::Cells(_)
+        | Node::Badge(_)
+        | Node::Owned(_)
         | Node::Holder(_) => NODE_NULL,
     }
 }
@@ -1093,6 +1095,8 @@ pub fn entry<S: SlotStore>(arena: &Arena<S>, root: NodeIdx, height: u32, index: 
             | Node::Reclaim(_)
             | Node::Cache(_)
             | Node::Grant(_)
+            | Node::Badge(_)
+            | Node::Owned(_)
             | Node::Cells(_)
             | Node::Holder(_),
         )
@@ -1256,6 +1260,8 @@ pub fn release<S: SlotStore>(
             | Node::ZeroFrame(_)
             | Node::Reclaim(_)
             | Node::Cache(_)
+            | Node::Badge(_)
+            | Node::Owned(_)
             | Node::Grant(_)
             | Node::Cells(_)
             | Node::Holder(_) =>
@@ -1568,13 +1574,213 @@ pub fn truncate<S: SlotStore>(
     }
     // Every chunk left has an index below `keep`, so only child 0 of a root
     // above the new height holds any.
+    lower(arena, root, height, table_height(keep));
+}
+
+/// Lower the table at `root` from `height` to `new_height` directory levels
+/// by making the root's child 0 the root, for a table whose every node lies
+/// below the capacity of `new_height`, so a root above it holds only child 0.
+fn lower<S: SlotStore>(arena: &mut Arena<S>, root: &mut NodeIdx, height: u32, new_height: u32)
+{
     let mut level = height;
-    while level > table_height(keep) && *root != NODE_NULL
+    while level > new_height && *root != NODE_NULL
     {
         let below = child(arena, *root, 0);
         arena.free(*root);
         *root = below;
         level = level.saturating_sub(1);
+    }
+}
+
+/// Cut leaves off the top of the table at `root` of `height` directory
+/// levels, the highest first and none below the chunk `keep`: hand the entry
+/// of each to `retire` as [`release`] does and free its slot and each
+/// directory node the cut leaves with no child, setting `root` to
+/// [`NODE_NULL`] when the table empties, until `retire` returns `false`,
+/// after the leaf it was handed, or no leaf at or past `keep` is left. Then
+/// lower the table to [`table_height`] of `top` or `keep`, whichever is
+/// greater, as [`truncate`] does, `top` being the chunk past the highest
+/// leaf left (0 for none), and return `top`: the region the table maps may
+/// end there. Each leaf is found by one descent from the root through the
+/// highest child present, so a cut of `n` leaves reads O(`n` x `height` x
+/// [`DIR_FANOUT`]) slots, whatever the chunks the table spans. A directory
+/// node with no child, which a refused insert can leave, counts as the top of
+/// the chunks below it until the cut reaches and frees it. Needs no slot, so
+/// it cannot fail.
+pub fn cut<S: SlotStore>(
+    arena: &mut Arena<S>,
+    root: &mut NodeIdx,
+    height: u32,
+    keep: u64,
+    mut retire: impl FnMut(&mut Arena<S>, ChunkEntry) -> bool,
+) -> u64
+{
+    while let Some(top) = highest(arena, *root, height)
+    {
+        if top.index < keep
+        {
+            break;
+        }
+        // A leaf's entry goes to `retire`; an empty directory node has none.
+        // A node of another kind is no table node (no table links to one):
+        // it is unlinked and left alone, as [`release`] leaves it.
+        let go_on = match arena.get(top.node).node
+        {
+            Node::Chunk(entry) if top.level == 0 =>
+            {
+                let go_on = retire(arena, entry);
+                arena.free(top.node);
+                go_on
+            }
+            Node::ChunkDir(_) =>
+            {
+                arena.free(top.node);
+                true
+            }
+            Node::Free
+            | Node::Run(_)
+            | Node::Pooled(_)
+            | Node::Deferred(_)
+            | Node::Budget(_)
+            | Node::Region(_)
+            | Node::Frame(_)
+            | Node::Process(_)
+            | Node::Chunk(_)
+            | Node::Caps(_)
+            | Node::Commit(_)
+            | Node::Handle(_)
+            | Node::Limit(_)
+            | Node::Disk(_)
+            | Node::Object(_)
+            | Node::ZeroFrame(_)
+            | Node::Reclaim(_)
+            | Node::Cache(_)
+            | Node::Badge(_)
+            | Node::Owned(_)
+            | Node::Grant(_)
+            | Node::Cells(_)
+            | Node::Holder(_) => true,
+        };
+        // Unlink the node cut, then free the directory nodes it emptied, from
+        // the deepest up: a node that keeps a child keeps every node above it.
+        let mut depth = top.depth;
+        loop
+        {
+            let Some(&(dir, pos)) = depth.checked_sub(1).and_then(|d| top.path.get(d))
+            else
+            {
+                *root = NODE_NULL;
+                break;
+            };
+            set_child(arena, dir, pos, NODE_NULL);
+            if dir_children(arena, dir).iter().any(|&c| c != NODE_NULL)
+            {
+                break;
+            }
+            arena.free(dir);
+            depth = depth.saturating_sub(1);
+        }
+        if !go_on
+        {
+            break;
+        }
+    }
+    let top = highest(arena, *root, height).map_or(0, |t| t.end);
+    lower(arena, root, height, table_height(top.max(keep)));
+    top
+}
+
+/// The highest node of a table found by [`highest`]: a leaf, or a directory
+/// node with no child.
+struct Top
+{
+    /// The node's slot.
+    node: NodeIdx,
+    /// Its level above the leaves: 0 for a leaf.
+    level: u32,
+    /// The first chunk below it.
+    index: u64,
+    /// The chunk past the last below it.
+    end: u64,
+    /// The directory nodes on the path to it, from the root down, with the
+    /// child each leads through, the first `depth` of them set.
+    path: [(NodeIdx, usize); MAX_HEIGHT as usize],
+    depth: usize,
+}
+
+/// The highest node of the table at `root` of `height` directory levels
+/// that has no child: its highest leaf, or a directory node a refused insert
+/// left with no child above it; `None` for an empty table. One descent
+/// through the highest child present at each level.
+fn highest<S: SlotStore>(arena: &Arena<S>, root: NodeIdx, height: u32) -> Option<Top>
+{
+    if root == NODE_NULL
+    {
+        return None;
+    }
+    let mut top = Top {
+        node: root,
+        level: height,
+        index: 0,
+        end: 0,
+        path: [(NODE_NULL, 0usize); MAX_HEIGHT as usize],
+        depth: 0,
+    };
+    while top.level > 0
+    {
+        let children = dir_children(arena, top.node);
+        let Some(pos) = (0..DIR_FANOUT)
+            .rev()
+            .find(|&p| children.get(p).is_some_and(|&c| c != NODE_NULL))
+        else
+        {
+            break;
+        };
+        let span = RADIX.saturating_pow(top.level.saturating_sub(1));
+        top.index = top
+            .index
+            .saturating_add(span.saturating_mul(u64::try_from(pos).unwrap_or(0)));
+        if let Some(slot) = top.path.get_mut(top.depth)
+        {
+            *slot = (top.node, pos);
+            top.depth = top.depth.saturating_add(1);
+        }
+        top.node = children.get(pos).copied().unwrap_or(NODE_NULL);
+        top.level = top.level.saturating_sub(1);
+    }
+    top.end = top.index.saturating_add(RADIX.saturating_pow(top.level));
+    Some(top)
+}
+
+/// The children of the directory node `dir`; none for another node.
+fn dir_children<S: SlotStore>(arena: &Arena<S>, dir: NodeIdx) -> [NodeIdx; DIR_FANOUT]
+{
+    match arena.get(dir).node
+    {
+        Node::ChunkDir(children) => children,
+        Node::Free
+        | Node::Run(_)
+        | Node::Pooled(_)
+        | Node::Deferred(_)
+        | Node::Budget(_)
+        | Node::Region(_)
+        | Node::Frame(_)
+        | Node::Process(_)
+        | Node::Chunk(_)
+        | Node::Caps(_)
+        | Node::Commit(_)
+        | Node::Handle(_)
+        | Node::Limit(_)
+        | Node::Disk(_)
+        | Node::Object(_)
+        | Node::ZeroFrame(_)
+        | Node::Reclaim(_)
+        | Node::Cache(_)
+        | Node::Badge(_)
+        | Node::Owned(_)
+        | Node::Grant(_)
+        | Node::Cells(_)
+        | Node::Holder(_) => [NODE_NULL; DIR_FANOUT],
     }
 }
 
@@ -2152,6 +2358,137 @@ mod tests
                 assert_eq!(root, NODE_NULL, "keep {keep}");
             }
         }
+    }
+
+    /// A xorshift step: the next of a seeded sequence, for the model tests.
+    fn xorshift(x: &mut u64) -> u64
+    {
+        *x ^= *x << 13;
+        *x ^= *x >> 7;
+        *x ^= *x << 17;
+        *x
+    }
+
+    #[test]
+    fn cut_takes_the_highest_leaves_first_within_its_budget_and_lowers_the_table()
+    {
+        use std::collections::BTreeSet;
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        for round in 0..400
+        {
+            let chunks = 1 + xorshift(&mut seed) % 1300;
+            let mut model: BTreeSet<u64> = BTreeSet::new();
+            let leaves = xorshift(&mut seed) % 40;
+            for _ in 0..leaves
+            {
+                model.insert(xorshift(&mut seed) % chunks);
+            }
+            let backed: Vec<u64> = model.iter().copied().collect();
+            let keep = if round % 3 == 0
+            {
+                0
+            }
+            else
+            {
+                xorshift(&mut seed) % (chunks + 1)
+            };
+            let mut a = arena();
+            let free = a.free_count();
+            let mut root = table_with(&mut a, chunks, &backed);
+            let mut height = table_height(chunks);
+            loop
+            {
+                let budget = 1 + xorshift(&mut seed) % 5;
+                let mut cut_now = Vec::new();
+                let top = cut(&mut a, &mut root, height, keep, |a, e| {
+                    take_runs(a, e, |a, idx, f| {
+                        cut_now.push(f.cap_slot);
+                        a.free(idx);
+                    });
+                    u64::try_from(cut_now.len()).unwrap() < budget
+                });
+                // The highest leaves at or past `keep`, highest first, as
+                // many as the budget takes.
+                let expect: Vec<u64> = model
+                    .iter()
+                    .rev()
+                    .copied()
+                    .filter(|&i| i >= keep)
+                    .take(usize::try_from(budget).unwrap())
+                    .collect();
+                assert_eq!(cut_now, expect, "round {round}");
+                for i in &expect
+                {
+                    model.remove(i);
+                }
+                assert_eq!(top, model.last().map_or(0, |&i| i + 1), "round {round}");
+                // The table is that of a region of `top` or `keep` chunks
+                // holding the leaves left, entry for entry and slot for slot.
+                // A cut lowers a table, never raises it.
+                let span = top.max(keep).min(chunks);
+                height = table_height(span);
+                let kept: Vec<u64> = model.iter().copied().collect();
+                for i in 0..span
+                {
+                    assert_eq!(
+                        entry(&a, root, height, i).runs() != NODE_NULL,
+                        model.contains(&i),
+                        "round {round}: chunk {i}"
+                    );
+                }
+                assert_eq!(
+                    free - a.free_count(),
+                    slots_of(span, &kept),
+                    "round {round}"
+                );
+                if !model.iter().any(|&i| i >= keep)
+                {
+                    break;
+                }
+            }
+            if model.is_empty()
+            {
+                assert_eq!(root, NODE_NULL, "round {round}");
+            }
+        }
+        // A one-chunk table's root is its leaf.
+        let mut a = arena();
+        let free = a.free_count();
+        let mut root = table_with(&mut a, 1, &[0]);
+        assert_eq!(
+            cut(&mut a, &mut root, 0, 0, |a, e| {
+                take_runs(a, e, |a, idx, _| a.free(idx));
+                true
+            }),
+            0
+        );
+        assert_eq!(root, NODE_NULL);
+        assert_eq!(a.free_count(), free);
+    }
+
+    #[test]
+    fn cut_frees_a_directory_node_left_with_no_child()
+    {
+        // A directory node a refused insert left empty, above every leaf:
+        // the cut counts it as the top of its chunks and frees it on its way.
+        let mut a = arena();
+        let free = a.free_count();
+        let height = table_height(200);
+        let mut root = table_with(&mut a, 200, &[3]);
+        let empty = a
+            .alloc(Node::ChunkDir([NODE_NULL; DIR_FANOUT]), NODE_NULL)
+            .unwrap();
+        set_child(&mut a, root, 5, empty);
+        let mut seen = 0;
+        let top = cut(&mut a, &mut root, height, 0, |a, e| {
+            take_runs(a, e, |a, idx, _| a.free(idx));
+            seen += 1;
+            false
+        });
+        // The empty node went first; the leaf was the one entry retired.
+        assert_eq!((seen, top), (1, 0));
+        assert_eq!(root, NODE_NULL);
+        assert_eq!(a.free_count(), free);
     }
 
     #[test]

@@ -21,13 +21,14 @@
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use free_pool::{
     ArenaLayout, Attachment, CHUNK_BYTES, ChargeError, Commit, CommitNeed, DEMAND_CHUNK_PAGES,
-    DeferredRun, DemandRegion, Evict, Fit, FrameDesc, FreeRun, GRANT_RUN_SLOTS, Grant, Ledger,
-    MAX_GRANT_RUNS, NO_MAX, NO_REGION_ID, NODE_NULL, Node, NodeError, NodeHandle, NodeIdx,
-    NodeSpec, PROCESS_SLOTS, PT_DONATION_PAGES, PressureBits, PressureLevel, PressureState,
-    RecheckBudget, RegionError, ResidentPath, ResizeError, SLOT_CACHE_SLOTS, SUB_NODE_SLOTS,
-    SealError, SelectError, Share, SlotCache, SlotStore, WordStore, ZERO_FRAME_SPAN, arena::Slot,
-    chunk::table_height, chunk_count, chunk_for, commit::grow_need, commit::regrow_need,
-    fault_window, leaf_windows, pending_from, region_grants, reserve_pages,
+    DeferredRun, DemandRegion, Evict, Fit, FrameDesc, FreeRun, GRANT_RUN_SLOTS, Grant,
+    HANDLE_SLOTS, Ledger, MAX_GRANT_RUNS, NO_MAX, NO_REGION_ID, NODE_NULL, Node, NodeError,
+    NodeHandle, NodeIdx, NodeSpec, PRESSURE_SLICE, PROCESS_SLOTS, PT_DONATION_PAGES, PressureBits,
+    PressureLevel, PressureState, RecheckBudget, RegionError, ResidentPath, ResizeError,
+    SLOT_CACHE_SLOTS, SUB_NODE_SLOTS, SealError, SelectError, Share, SlotCache, SlotStore,
+    Teardown, TeardownBudget, WordStore, ZERO_FRAME_SPAN, arena::Slot, chunk::table_height,
+    chunk_count, chunk_for, commit::grow_need, commit::regrow_need, fault_window, leaf_windows,
+    pending_from, region_grants, region_slots, reserve_pages,
 };
 
 use free_pool::lock::{
@@ -218,6 +219,11 @@ const THREAD_ZONE_END: u64 = THREAD_ZONE_VA + THREAD_SLOTS * THREAD_SLOT_PAGES *
 /// Slots of the receive-thread zone: one for every CPU the kernel can bring
 /// up.
 const THREAD_SLOTS: u64 = boot_protocol::MAX_CPUS as u64;
+
+// Each memmgr thread, the main one and one receive thread for each other CPU,
+// zeroes one grant at a time, so a record's count of grants being zeroed
+// never reaches its bound ([`zero_grant`]).
+const _: () = assert!(THREAD_SLOTS <= free_pool::arena::RegionIds::ZEROING_MAX);
 
 /// Pages of a receive thread's chunk buffer: a chunk, the most pages a
 /// restore or a capture's chunk decodes, and one batch of `SYS_MEMORY_WRITE`
@@ -466,8 +472,9 @@ static LEDGER: SpinRwLock<MemLedger> = SpinRwLock::new(Ledger::new(
 /// The per-process stripe locks: a request takes the stripe of the process it
 /// acts for before G and keeps it until its reply is settled
 /// ([`Answer::settle`]), so no request acting for that process runs between
-/// the reply's effect and its undo (services/memmgr/docs/memory-pool.md
-/// § Concurrency).
+/// the reply's effect and its undo; a grant drops it for its zero, before it
+/// has any effect, and takes it again after ([`release_turn_for`])
+/// (services/memmgr/docs/memory-pool.md § Concurrency).
 static STRIPES: Stripes = Stripes::new();
 
 /// The kinds of hold of G that [`HOLDS`], and for the first
@@ -979,6 +986,48 @@ fn admit_commit(l: &mut MemLedger, rec: NodeIdx, need: CommitNeed) -> Result<(),
     r
 }
 
+/// Admit a region of `len` bytes, committed as `commit`, for `rec`
+/// (`free_pool::Ledger::admit_region`): the metadata pages its slots add to
+/// the budget node ([`region_meta`]), and a committed one's commitment as
+/// [`admit_commit`] admits it. A refusal rechecks the deferred runs once, as
+/// [`admit`] does.
+fn admit_region(
+    l: &mut MemLedger,
+    rec: NodeIdx,
+    len: u64,
+    commit: Commit,
+) -> Result<(), ChargeError>
+{
+    let reserve = l.growth_floor(pool_total_pages());
+    let r = l.admit_region(rec, len, commit, reserve).or_else(|e| {
+        if recheck_deferred(l) == 0
+        {
+            return Err(e);
+        }
+        l.admit_region(rec, len, commit, reserve)
+    });
+    let refused = match (r, commit)
+    {
+        (Ok(()), _) => 0,
+        (Err(_), Commit::Committed) => grow_need(0, len)
+            .charged()
+            .saturating_add(region_meta(l, rec, commit)),
+        (Err(_), Commit::Uncommitted) => region_meta(l, rec, commit),
+    };
+    note_admission(l, rec, refused);
+    r
+}
+
+/// The metadata pages the slots of a region, committed as `commit`, add to
+/// the budget node of `rec` (`free_pool::budget::meta_cost` of
+/// `free_pool::region_slots`); 0 for no record.
+fn region_meta(l: &MemLedger, rec: NodeIdx, commit: Commit) -> u64
+{
+    l.record(rec).map_or(0, |r| {
+        free_pool::budget::meta_cost(&l.arena, r.budget, region_slots(commit))
+    })
+}
+
 /// The most pages, up to `want`, that may be charged to the budget node of
 /// `rec` (`free_pool::budget::admissible`): `want` clamped to the headroom
 /// under the node's and its ancestors' max and, for a node outside the
@@ -1054,6 +1103,47 @@ const DEFERRED_RECHECK_BATCH: u64 = 64;
 /// them is still read whole, so a run larger than the budget is checked when
 /// it reaches the head. A tuning value that bounds no capacity.
 const DEFERRED_RECHECK_WINDOWS: u64 = 256;
+
+/// Steps of one batch of a teardown: a `PROCESS_DIED` call's
+/// ([`handle_process_died`]), or a turn's retire step's ([`retire_step`]).
+/// A step drops a handle state, a registration or a region of a dead process,
+/// with a few cap reads; takes a frame of it back, with one quiescence check
+/// and one pool insert; cuts one chunk of its region, with one of each per
+/// run, at most `DEMAND_CHUNK_PAGES`; or sends one holder its donation-end
+/// Notification. With [`TEARDOWN_WINDOWS`] it bounds a batch's hold of G
+/// whatever the process held (docs/limits.md § memmgr). A step that
+/// queues a memory object for retirement ends the batch, and the turn's
+/// retire step retires that one object whole ([`OBJECT_WHOLE`]). A tuning value that bounds no capacity:
+/// each batch takes from the head of its lists, and the next goes on there.
+const TEARDOWN_STEPS: u64 = 64;
+
+/// Mapping-count windows the quiescence checks of one batch of a teardown
+/// may spend ([`TEARDOWN_STEPS`]); the step that spends the last of them is
+/// still made whole, as a recheck's ([`DEFERRED_RECHECK_WINDOWS`]). A tuning
+/// value that bounds no capacity.
+const TEARDOWN_WINDOWS: u64 = 256;
+
+/// The budget of one batch of a teardown.
+const TEARDOWN_BATCH: TeardownBudget = TeardownBudget {
+    steps: TEARDOWN_STEPS,
+    cost: TEARDOWN_WINDOWS,
+};
+
+/// The budget of the retirement of the memory objects a turn queued
+/// ([`retire_step`]): whole, since a turn queues one object at most, and an
+/// object holds at most `SEAL_OBJECT_MAX_GRANTS` runs.
+const OBJECT_WHOLE: TeardownBudget = TeardownBudget {
+    steps: u64::MAX,
+    cost: u64::MAX,
+};
+
+/// The mapping-count windows a quiescence check of `run` reads
+/// ([`unmapped`]): the cost unit of a recheck's and a teardown's budget.
+fn run_windows(run: &FreeRun) -> u64
+{
+    run.page_count
+        .div_ceil(syscall::CAP_INFO_MEMORY_MAPPINGS_MAX_PAGES)
+}
 
 /// Whether no process but memmgr can still reach the frame `run` names
 /// through a capability, a kernel object, or a user mapping
@@ -1138,14 +1228,7 @@ fn recheck_deferred(l: &mut MemLedger) -> u64
         runs: DEFERRED_RECHECK_BATCH,
         cost: DEFERRED_RECHECK_WINDOWS,
     };
-    l.recheck_deferred(
-        budget,
-        |run| {
-            run.page_count
-                .div_ceil(syscall::CAP_INFO_MEMORY_MAPPINGS_MAX_PAGES)
-        },
-        quiescent,
-    )
+    l.recheck_deferred(budget, run_windows, quiescent)
 }
 
 /// Free arena slots held back from every allocation but the last-resort
@@ -1868,8 +1951,75 @@ fn grant_rights(badge: u64) -> u64
     }
 }
 
-/// Roll back a grant: return its first `entries` runs to the pool and delete
-/// the inner derivations already minted.
+/// The most pages one `REQUEST_MEMORY_CAPS` reply grants, 2^18 (1 GiB)
+/// (services/memmgr/docs/ipc-interface.md § Label 1): a best-effort request
+/// for more gets a partial grant of this many, which the caller completes with
+/// more requests, and a contiguous one fails. It bounds a grant's zero, which
+/// runs with neither G nor a stripe held, so no other memmgr thread waits on
+/// it (a teardown of its requester waits in procmgr, [`handle_process_died`]),
+/// but counts toward the zeroing thread's run limit ([`RUN_LIMIT_TICKS`]): about a
+/// second at the 1 GiB/s of a slow memory system, five times under the limit
+/// (docs/limits.md § memmgr).
+const GRANT_REPLY_PAGES: u32 = 1 << 18;
+
+/// Run `f` with neither G nor the turn's stripe held, then take the stripe of
+/// `key` and G again, in that order (services/memmgr/docs/memory-pool.md
+/// § Concurrency), for a stretch whose length a caller's request sets, which
+/// no other thread then waits on: a grant's zero ([`zero_grant`]). The stripe
+/// taken is released once the reply is settled, as the turn's first would
+/// have been.
+fn release_turn_for<R>(held: &mut Held, answer: &mut Answer, key: u64, f: impl FnOnce() -> R) -> R
+{
+    release_for(held, || {
+        drop(answer.stripe.take());
+        let r = f();
+        answer.stripe = Some(STRIPES.lock(key));
+        r
+    })
+}
+
+/// Zero every run of `grant` before it leaves memmgr
+/// (services/memmgr/docs/memory-pool.md § Frame contents), with no lock held
+/// ([`release_turn_for`], taking the stripe of `key` again after), its pages
+/// charged to the budget node `node` while the zero runs, so no other
+/// admission takes the room the grant was admitted to, and the grant counted on
+/// the requester's record `rec`, so the record outlives the zero whatever
+/// teardown runs meanwhile ([`free_pool::Ledger::charge_in_flight`]). The runs
+/// are on no frame list and in no pool meanwhile, and memmgr's caps are the
+/// only ones to them, so no other request, nor the requester's death, reaches
+/// them. Returns whether every run is zero; the charge and the count are
+/// released either way, under G, and the caller records the runs or returns
+/// them to the pool before it releases G. `false`, with nothing zeroed, when
+/// the record cannot count one more grant, which the thread count rules out
+/// ([`THREAD_SLOTS`]).
+fn zero_grant(
+    held: &mut Held,
+    answer: &mut Answer,
+    key: u64,
+    rec: NodeIdx,
+    node: NodeIdx,
+    grant: &Grant,
+) -> bool
+{
+    let entries = grant.entries();
+    let pages = entries
+        .iter()
+        .fold(0u64, |sum, &(_, p, _)| sum.saturating_add(u64::from(p)));
+    if !held.charge_in_flight(rec, node, pages)
+    {
+        return false;
+    }
+    let zeroed = release_turn_for(held, answer, key, || {
+        entries
+            .iter()
+            .all(|&(outer, p, _)| zero_run(outer, u64::from(p)).is_ok())
+    });
+    held.uncharge_in_flight(rec, node, pages);
+    zeroed
+}
+
+/// Roll back a grant: return its runs to the pool and delete the inner
+/// derivations already minted, `inner`.
 fn rollback_grant(l: &mut MemLedger, grant: &Grant, inner: &[u64])
 {
     // The copies go first: a run joins the pool merging with its neighbours,
@@ -1983,8 +2133,15 @@ fn request_target(
 /// its own budget node, or with `REQUEST_CHARGE_NODE` to the node of the node
 /// handle in `caps[0]` (services/memmgr/docs/ipc-interface.md § Label 1). A
 /// cap in `caps[0]` is deleted on every path.
+///
+/// The grant's runs are selected and charged under G, zeroed with neither G
+/// nor the caller's stripe held, on no record meanwhile ([`zero_grant`]), and
+/// recorded on the caller's record, with the caller's copies derived, once G
+/// and the stripe are taken again (services/memmgr/docs/memory-pool.md
+/// § Concurrency, A grant's zero). A reply grants at most
+/// [`GRANT_REPLY_PAGES`].
 fn handle_request_memory_caps(
-    l: &mut MemLedger,
+    held: &mut Held,
     req: &IpcMessage,
     caps: &[u64],
     answer: &mut Answer,
@@ -1997,6 +2154,7 @@ fn handle_request_memory_caps(
     // takes more requests.
     let want_pages = (arg & 0xFFFF_FFFF) as u32;
     let flags = (arg >> 32) as u32;
+    let l: &mut MemLedger = held;
     // The charge node's handle is read and deleted first, so no path keeps it.
     let charge_badge = caps.first().and_then(|&cap| cap_badge(service_ep, cap));
 
@@ -2006,6 +2164,15 @@ fn handle_request_memory_caps(
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
         return;
     }
+    // One reply grants at most [`GRANT_REPLY_PAGES`]: a best-effort request
+    // over it gets a partial grant, which the caller completes; a contiguous
+    // one cannot be split, and fails.
+    if flags & memmgr_labels::REQUIRE_CONTIGUOUS != 0 && want_pages > GRANT_REPLY_PAGES
+    {
+        answer.set_status(memmgr_errors::OUT_OF_MEMORY_CONTIGUOUS);
+        return;
+    }
+    let want_pages = want_pages.min(GRANT_REPLY_PAGES);
 
     let Some((rec, charge)) = request_target(l, req.badge, flags, charge_badge)
     else
@@ -2044,19 +2211,68 @@ fn handle_request_memory_caps(
         }
     };
 
-    // Zero every run before it leaves memmgr (services/memmgr/docs/
-    // memory-pool.md § Frame contents). A run that cannot be cleared stays
-    // with memmgr: the grant goes back whole, before anything is accounted.
-    for &(outer, pages, _) in grant.entries()
+    // The grant is zeroed before anything records it, charged meanwhile to the
+    // node it was admitted to. The caller's stripe is its own (the label names
+    // no child, `stripe_key`).
+    let node = if charge == NODE_NULL
     {
-        if zero_run(outer, u64::from(pages)).is_err()
-        {
-            rollback_grant(l, &grant, &[]);
-            answer.set_status(memmgr_errors::QUOTA);
-            return;
-        }
+        l.record(rec).map(|r| r.budget)
+    }
+    else
+    {
+        Some(charge)
+    };
+    let Some(node) = node
+    else
+    {
+        rollback_grant(l, &grant, &[]);
+        answer.set_status(memmgr_errors::INVALID_ARGUMENT);
+        return;
+    };
+    if !zero_grant(held, answer, req.badge, rec, node, &grant)
+    {
+        // A run that cannot be cleared stays with memmgr: the grant goes back
+        // to the pool whole, and every hand-out zeroes what it takes.
+        rollback_grant(held, &grant, &[]);
+        answer.set_status(memmgr_errors::QUOTA);
+        return;
+    }
+    let l: &mut MemLedger = held;
+    // The caller, or the node handle it charges, may have gone while the zero
+    // ran, and other requests may have taken the slots ensured above: the runs
+    // then go back to the pool, zero.
+    let Some((rec, charge)) =
+        request_target(l, req.badge, flags, charge_badge).filter(|&(_, c)| c == charge)
+    else
+    {
+        rollback_grant(l, &grant, &[]);
+        answer.set_status(memmgr_errors::INVALID_ARGUMENT);
+        return;
+    };
+    if !ensure_slots(l, GRANT_RUN_SLOTS.saturating_add(link))
+    {
+        rollback_grant(l, &grant, &[]);
+        answer.set_status(memmgr_errors::QUOTA);
+        return;
     }
 
+    record_grant(l, req, rec, charge, grant, answer);
+}
+
+/// Record the zeroed `grant` on the caller's record `rec`, charged to
+/// `charge` ([`NODE_NULL`] for the record's own node), each run under a
+/// fresh region id, derive the caller's copies, and set the reply with its
+/// undo ([`handle_request_memory_caps`]). On any failure the whole grant
+/// goes back to the pool.
+fn record_grant(
+    l: &mut MemLedger,
+    req: &IpcMessage,
+    rec: NodeIdx,
+    charge: NodeIdx,
+    grant: Grant,
+    answer: &mut Answer,
+)
+{
     // Account each peeled outer to the caller's record under a fresh region
     // id, then derive the inner copy that ships in the reply. On any failure,
     // roll the entire grant back to the pool.
@@ -2257,13 +2473,14 @@ fn handle_register_process(
     };
 
     // The record, its caps, its budget node, the node's reclaim state and
-    // counters and, with `REGISTER_NODE_HANDLE`, the node's handle state are
-    // arena nodes and
+    // counters and, with `REGISTER_NODE_HANDLE`, the node's handle state and
+    // its owned link are arena nodes and
     // the index grows with them, so the table refuses for want of room only
     // when the arena cannot grow: system RAM is exhausted.
     let want_handle = flags & memmgr_labels::REGISTER_NODE_HANDLE != 0;
     ensure_index(l);
-    if !ensure_slots(l, PROCESS_SLOTS.saturating_add(u64::from(want_handle)))
+    let handle_slots = if want_handle { HANDLE_SLOTS } else { 0 };
+    if !ensure_slots(l, PROCESS_SLOTS.saturating_add(handle_slots))
     {
         answer.set_status(memmgr_errors::TOO_MANY_PROCESSES);
         return;
@@ -2306,7 +2523,7 @@ fn reply_registration(
         syscall::cap_derive_badge(service_ep, syscall::RIGHTS_EP_SEND_GRANT, new_badge)
     else
     {
-        let _ = l.remove_process(new_badge, quiescent, delete_cap);
+        drop_new_record(l, new_badge);
         answer.set_status(memmgr_errors::TOO_MANY_PROCESSES);
         return;
     };
@@ -2317,7 +2534,7 @@ fn reply_registration(
         else
         {
             let _ = syscall::cap_delete(send_cap);
-            let _ = l.remove_process(new_badge, quiescent, delete_cap);
+            drop_new_record(l, new_badge);
             answer.set_status(memmgr_errors::TOO_MANY_PROCESSES);
             return;
         };
@@ -2351,11 +2568,25 @@ fn reply_registration(
 }
 
 /// Delete one cap memmgr holds, ignoring a stale handle: the release callback
-/// of [`free_pool::Ledger::remove_process`], which hands it each limit
-/// Notification of the handle states it drops.
+/// of [`free_pool::Ledger::teardown`], which hands it each limit and
+/// donation-end Notification of the handle states and registrations it drops.
 fn delete_cap(cap: u64)
 {
     let _ = syscall::cap_delete(cap);
+}
+
+/// Remove the record of `badge`, just made, whose registration failed: its
+/// teardown ([`free_pool::Ledger::teardown`]), whole, which is one batch, since
+/// a record whose badge procmgr never received holds nothing but, at most,
+/// its own node's handle state, which has no holder.
+fn drop_new_record(l: &mut MemLedger, badge: u64)
+{
+    if let Some(rec) = l.find(badge)
+    {
+        let _ = l.begin_teardown(rec);
+    }
+    while l.teardown(badge, TEARDOWN_BATCH, run_windows, quiescent, delete_cap) == Teardown::More
+    {}
 }
 
 /// Give the budget node of the record `rec` handle state and derive a node
@@ -2389,50 +2620,74 @@ fn handle_process_died(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer,
     // mappings are gone. An object another process still references, a
     // capability to the frame another process holds, or a mapping another
     // address space holds, outlives the child: `quiescent` checks each
-    // frame, and `remove_process` pools the frames it accepts and parks the
-    // rest on the deferred list (services/memmgr/docs/memory-pool.md
+    // frame, and the teardown pools the frames it accepts and parks the rest
+    // on the deferred list (services/memmgr/docs/memory-pool.md
     // § Reclamation). Each descriptor slot becomes the run's slot, so neither
     // move can fail. Reachability-only for the identity: these pages were
     // already counted in pool_total at acquisition. No unmap is performed.
     //
-    // memmgr's delegated address-space cap is NOT deleted here. It is a
+    // The first call begins the teardown: the record turns dying, found by
+    // no lookup but the teardown's, so a late request naming the badge finds
+    // no record, as once the record is gone. Each call then runs one batch
+    // (`TEARDOWN_BATCH`) and replies `TEARDOWN_MORE` while the record is
+    // left with more to take, and `TEARDOWN_WAIT` while it is left holding
+    // nothing but grants whose zero runs (`zero_grant`), each of which
+    // returns its runs to the pool when it ends, finding its requester dying;
+    // procmgr calls again until the record is gone (services/memmgr/docs/
+    // ipc-interface.md § Label 4), so the reply that ends it means every
+    // page of the process is back.
+    //
+    // memmgr's delegated address-space cap is NOT deleted. It is a
     // `cap_derive` child of the child's AddressSpace cap (procmgr's
     // `DELEGATE_ASPACE` derivation), so procmgr's `cap_revoke` of that
     // AddressSpace during child teardown — which runs before this
     // `PROCESS_DIED` — has already revoked memmgr's copy and freed its CSpace
     // slot. The record's `aspace_cap` is by then a stale slot index that
     // memmgr's allocator may have reused for an unrelated cap (e.g. a pool-run
-    // tail); deleting it would free that cap and corrupt the free pool.
+    // tail); deleting it would free that cap and corrupt the free pool. The
+    // teardown's start clears it, so nothing reads it after.
     //
     // The pressure Notification cap, by contrast, is memmgr's own derivation
     // that no teardown revokes, and it keeps the Notification alive: it is
-    // deleted before the reclaim, so the frame the Notification was retyped
-    // from passes the quiescence check instead of waiting on the deferred
-    // list. Its handle carries the slot's generation, so a cap the client
-    // revoked meanwhile is refused rather than freeing a reused slot. The
-    // limit Notification of each node handle state the process owns goes the
-    // same way: `remove_process` drops those states, and hands `delete_cap`
-    // each limit cap, before it reclaims a frame.
+    // deleted at the start, before any frame is taken back, so the frame the
+    // Notification was retyped from passes the quiescence check instead of
+    // waiting on the deferred list. Its handle carries the slot's generation,
+    // so a cap the client revoked meanwhile is refused rather than freeing a
+    // reused slot. The limit Notification of each node handle state the
+    // process owns goes the same way: the teardown drops those states, and
+    // hands `delete_cap` each limit cap, before it takes a frame back.
     //
     // Each process holding grants charged to a node whose handle state the
-    // dead process owns is signalled on its donation-end registration before
-    // the states go: their charge stays on the nodes until each holder
-    // releases its grants.
+    // dead process owns is sent its donation-end Notification by the retire
+    // step that frees the state's holder links ([`retire_step`]): their
+    // charge stays on the nodes until each holder releases its grants.
     if let Some(rec) = l.find(dead_badge)
     {
-        l.for_each_owned_donation_end(rec, |cap, bits| {
-            let _ = syscall::notification_send(cap, bits);
-        });
-        let pressure = l.take_pressure(rec);
+        let pressure = l.begin_teardown(rec);
         if pressure != 0
         {
             let _ = syscall::cap_delete(pressure);
         }
     }
     recheck_deferred(l);
-    let _ = l.remove_process(dead_badge, quiescent, delete_cap);
-    // Idempotent: missing badge is not an error.
-    answer.set_status(memmgr_errors::SUCCESS);
+    // Idempotent: a badge that names no record, live or dying, is done.
+    let left = match l.teardown(
+        dead_badge,
+        TEARDOWN_BATCH,
+        run_windows,
+        quiescent,
+        delete_cap,
+    )
+    {
+        Teardown::More => memmgr_labels::TEARDOWN_MORE,
+        Teardown::Zeroing => memmgr_labels::TEARDOWN_WAIT,
+        Teardown::Gone => 0,
+    };
+    answer.set(
+        IpcMessage::builder(memmgr_errors::SUCCESS)
+            .word(0, left)
+            .build(),
+    );
 }
 
 /// Procmgr-only: take permanent ownership of the Memory caps in `caps` (every
@@ -2565,7 +2820,8 @@ fn pool_run_of(slot: u64) -> Option<FreeRun>
 /// outside `promised`, the part of `promised` the evicted chunks of
 /// committed regions hold, the used slots of memmgr's own `CSpace`, a
 /// count, which a cap memmgr kept by mistake raises for good, memmgr's
-/// metadata pages and the pages the frame records hold, and whether a
+/// metadata pages and the pages the frame records and the grants being
+/// zeroed hold, and whether a
 /// committed draw found too few free pages since the draw room last opened,
 /// so memmgr evicts for frames until it opens, then the receive threads'
 /// cached pages, the lock and restore counts, and the swapped pages of the
@@ -2675,8 +2931,9 @@ fn shared_holds(kind: usize) -> (u64, u64, u64)
 /// Reply with the caller's own budget usage, in pages: `data[0]` the pages
 /// charged to its node, `data[1]` the node's max (`u64::MAX` for none),
 /// `data[2]` the pages charged to the node and every node below it, and
-/// `data[3]` and `data[4]` the pages of `data[0]` resident and swapped: a
-/// process's record and its budget node are one to one, so the record's
+/// `data[3]` and `data[4]` the pages of `data[0]` resident and swapped, and
+/// `data[5]` those charged for metadata (`free_pool::budget::meta_pages`):
+/// a process's record and its budget node are one to one, so the record's
 /// swapped pages are the node's own
 /// (services/memmgr/docs/ipc-interface.md § Label 10). Attributed by
 /// `req.badge`; an unknown badge is `INVALID_ARGUMENT`. Read-only.
@@ -2692,12 +2949,14 @@ fn handle_query_memory_usage(l: &mut MemLedger, req: &IpcMessage, answer: &mut A
     };
     let swapped = l.swapped_of(rec);
     let counts = l.arena.counts(node.cells);
+    let meta = free_pool::budget::meta_pages(counts.meta);
     let reply = IpcMessage::builder(memmgr_errors::SUCCESS)
         .word(0, counts.own)
         .word(1, node.max)
         .word(2, counts.subtree)
-        .word(3, counts.own.saturating_sub(swapped))
+        .word(3, counts.own.saturating_sub(swapped).saturating_sub(meta))
         .word(4, swapped)
+        .word(5, meta)
         .build();
     answer.set(reply);
 }
@@ -2707,9 +2966,11 @@ fn handle_query_memory_usage(l: &mut MemLedger, req: &IpcMessage, answer: &mut A
 /// Attributed by `req.badge` (the caller's per-process badge). The region is
 /// validated (page alignment, nonzero length, W^X, known prot and flag bits)
 /// and stored against the caller's record; no mapping is installed here —
-/// backing happens lazily in [`handle_fault`]. A region registered with
-/// `REGION_COMMIT` is admitted and charged whole first ([`admit_commit`];
-/// services/memmgr/docs/memory-pool.md § Commit), and a reply that does not
+/// backing happens lazily in [`handle_fault`]. Its slots are charged to the
+/// caller's budget node as metadata, and a region registered with
+/// `REGION_COMMIT` is charged whole too, both admitted first
+/// ([`admit_region`]; services/memmgr/docs/memory-pool.md § Distribution
+/// policy, § Commit), and a reply that does not
 /// reach the caller unregisters it again, as a grant whose reply fails is
 /// rolled back, so a caller whose call was interrupted repeats it.
 fn handle_register_region(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer)
@@ -2747,8 +3008,7 @@ fn handle_register_region(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answ
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
         return;
     };
-    if commit == Commit::Committed
-        && let Err(e) = admit_commit(l, rec, grow_need(0, len))
+    if let Err(e) = admit_region(l, rec, len, commit)
     {
         answer.set_status(commit_refusal(e));
         return;
@@ -2819,7 +3079,7 @@ fn handle_register_region(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answ
     }
 }
 
-/// The reply code of a refused commitment: `LIMIT` at a max, else
+/// The reply code of a refused region or commitment: `LIMIT` at a max, else
 /// `OUT_OF_MEMORY_BEST_EFFORT`, the RAM outside `promised` and the growth
 /// floor being short.
 const fn commit_refusal(e: ChargeError) -> u64
@@ -2834,10 +3094,15 @@ const fn commit_refusal(e: ChargeError) -> u64
 /// The committed region of the record `rec` based at `va_base`: its slot, its
 /// length and the largest length it has had. An attachment is none: its pages
 /// are its object's, so it is never resized
-/// (services/memmgr/docs/memory-pool.md § Memory objects).
+/// (services/memmgr/docs/memory-pool.md § Memory objects); nor is a region an
+/// `UNREGISTER_REGION` has begun to cut ([`handle_unregister_region`]).
 fn committed_region(l: &MemLedger, rec: NodeIdx, va_base: u64) -> Option<(NodeIdx, u64, u64)>
 {
     l.region_based(rec, va_base).and_then(|(reg, node)| {
+        if node.unregistering()
+        {
+            return None;
+        }
         l.commitment(reg)
             .filter(|c| c.source.is_none())
             .map(|c| (reg, node.region().len, c.high_len))
@@ -2927,15 +3192,17 @@ fn handle_extend_region(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer
     }
 }
 
-/// Lower the top of a committed region of the calling process to `new_len`
-/// (`data[1]`), a nonzero multiple of the demand chunk
-/// (services/memmgr/docs/ipc-interface.md § Label 13): unmap the pages past
-/// it from the client address space, then cut the chunks past it from the
-/// region's chunk table, taking each run back, pooled or deferred, and
-/// releasing the commitment of the pages cut; their page tables and the
-/// region's page-table reservation stay (`free_pool::Ledger::shrink_region`).
-/// A repeat finds the region at the new
-/// length and succeeds, so an interrupted call is safe to repeat.
+/// Lower the top of a committed region of the calling process toward
+/// `new_len` (`data[1]`), a nonzero multiple of the demand chunk, by at most
+/// `free_pool::REGION_SPAN_BYTES` (services/memmgr/docs/ipc-interface.md
+/// § Label 13): unmap the pages past the step's top from the client address
+/// space, then cut the chunks past it from the region's chunk table, taking
+/// each run back, pooled or deferred, and releasing the commitment of the
+/// pages cut; their page tables and the region's page-table reservation stay
+/// (`free_pool::Ledger::shrink_region`). Replies the length now in `data[0]`;
+/// the caller sends the same call again until it is `new_len`. A repeat finds
+/// the region at the new length and succeeds, so an interrupted call is safe
+/// to repeat.
 fn handle_shrink_region(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer)
 {
     let va_base = req.word(0);
@@ -2953,39 +3220,48 @@ fn handle_shrink_region(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
         return;
     }
-    if new_len < len
+    let top = free_pool::span_top(len, new_len);
+    if top < len
     {
         let aspace_cap = l.aspace_cap(rec);
         // Clear the cut pages' PTEs before their runs can reach another
-        // owner, as [`handle_unregister_region`] does for a whole region, but
-        // keep the page tables: the region's page-table reservation covers
-        // each table its maps create once (`free_pool::PT_DONATION_PAGES`).
+        // owner, as [`handle_unregister_region`] does, but keep the page
+        // tables: the region's page-table reservation covers each table its
+        // maps create once (`free_pool::PT_DONATION_PAGES`).
         // SAFETY: `aspace_cap` is a client address space procmgr delegated
         // (`DELEGATE_ASPACE`), never memmgr's own, so the unmap changes nothing
         // memmgr runs on.
         let _ = unsafe {
             syscall::mem_unmap(
                 aspace_cap,
-                va_base.saturating_add(new_len),
-                len.saturating_sub(new_len) / PAGE_SIZE,
+                va_base.saturating_add(top),
+                len.saturating_sub(top) / PAGE_SIZE,
             )
         };
         recheck_deferred(l);
-        // The region is committed and the length a smaller chunk multiple, so
-        // the cut cannot be refused.
-        let _ = l.shrink_region(rec, reg, new_len, quiescent);
+        // The region is committed and the step's top a smaller chunk
+        // multiple, so the cut cannot be refused.
+        let _ = l.shrink_region(rec, reg, top, quiescent);
     }
-    answer.set_status(memmgr_errors::SUCCESS);
+    answer.set(
+        IpcMessage::builder(memmgr_errors::SUCCESS)
+            .word(0, top)
+            .build(),
+    );
 }
 
 /// Discard the pages `[va, va + len)` (`data[0]`, `data[1]`) of a demand
-/// region of the calling process (services/memmgr/docs/ipc-interface.md
-/// § Label 20): unmap them from the client address space, keeping their page
-/// tables, then clear their chunks from the region's chunk table, taking each
-/// run back, pooled or deferred; a committed region keeps its commitment and
-/// promises the pages again (`free_pool::Ledger::discard_range`). The next
-/// fault on a page of them backs it with a zeroed run. A repeat finds nothing
-/// to take and succeeds, so an interrupted call is safe to repeat.
+/// region of the calling process, at most `free_pool::REGION_SPAN_BYTES` of
+/// them from `va` a call (services/memmgr/docs/ipc-interface.md § Label 20):
+/// check the whole range, then unmap the call's pages from the client address
+/// space, keeping their page tables, and clear their chunks from the region's
+/// chunk table, taking each run back, pooled or deferred; a committed region
+/// keeps its commitment and promises the pages again
+/// (`free_pool::Ledger::discard_range`). The next fault on a page of them
+/// backs it with a zeroed run. Replies the address past the pages discarded
+/// in `data[0]`; the caller sends the rest of the range from there until it
+/// is `va + len`. A repeat finds nothing to take and succeeds, so an
+/// interrupted call is safe to repeat.
 fn handle_discard_range(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer)
 {
     let va = req.word(0);
@@ -3000,6 +3276,10 @@ fn handle_discard_range(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer
         return;
     };
     let aspace_cap = l.aspace_cap(rec);
+    // The call's part of the range starts on a chunk of the region, as the
+    // range does, and is a chunk multiple or the whole range, so it passes the
+    // check the range passed.
+    let step = len.min(free_pool::REGION_SPAN_BYTES);
     // Clear the pages' PTEs before their runs can reach another owner, as
     // [`handle_shrink_region`] does, keeping the page tables: a refault maps
     // into them again, and a committed region's reservation covers each table
@@ -3008,11 +3288,15 @@ fn handle_discard_range(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer
     // SAFETY: `aspace_cap` is a client address space procmgr delegated
     // (`DELEGATE_ASPACE`), never memmgr's own, so the unmap changes nothing
     // memmgr runs on.
-    let _ = unsafe { syscall::mem_unmap(aspace_cap, va, len / PAGE_SIZE) };
+    let _ = unsafe { syscall::mem_unmap(aspace_cap, va, step / PAGE_SIZE) };
     recheck_deferred(l);
     // The range was checked above, so the discard cannot be refused.
-    let _ = l.discard_range(rec, va, len, quiescent);
-    answer.set_status(memmgr_errors::SUCCESS);
+    let _ = l.discard_range(rec, va, step, quiescent);
+    answer.set(
+        IpcMessage::builder(memmgr_errors::SUCCESS)
+            .word(0, va.saturating_add(step))
+            .build(),
+    );
 }
 
 /// Chunks one `MAKE_RESIDENT` request makes resident at most, an
@@ -3446,47 +3730,67 @@ fn make_page_private(
 }
 
 /// Unregister a demand-paged region for the calling process, reclaiming every
-/// frame memmgr mapped inside it.
+/// frame memmgr mapped inside it, at most `free_pool::REGION_SPAN_BYTES` of it
+/// from its top a call (services/memmgr/docs/ipc-interface.md § Label 9).
 ///
 /// Attributed by `req.badge`; words are `[va_base, len_bytes]`. The range must
-/// match a previously [`handle_register_region`]'d region exactly. memmgr
-/// unmaps the region span from the child `AddressSpace`, returns each run on
-/// the region's chunk table to the pool (or to the deferred list when it is
-/// not quiescent), and frees the table and the region. The reverse of
-/// registration plus
-/// the frames [`handle_fault`] mapped. Reply: [`memmgr_errors::SUCCESS`], or
-/// `INVALID_ARGUMENT` (unknown badge or no exact-match region).
+/// match a previously [`handle_register_region`]'d region exactly, or be the
+/// range an earlier call of the same unregistration named, which marked the
+/// region and cut its top (`free_pool::Ledger::region_to_unregister`). memmgr
+/// unmaps the call's span from the child `AddressSpace`, returns each run on
+/// the span's chunks to the pool (or to the deferred list when it is not
+/// quiescent) and cuts them from the region's chunk table; the call that cuts
+/// the last of it frees the table and the region
+/// (`free_pool::Ledger::cut_region`). The reverse of registration plus the
+/// frames [`handle_fault`] mapped. Reply: [`memmgr_errors::SUCCESS`] with the
+/// region's length left in `data[0]`, 0 once it is freed, the caller sending
+/// the same call again until then; or `INVALID_ARGUMENT` (unknown badge or no
+/// region the range names).
 fn handle_unregister_region(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer)
 {
     let va_base = req.word(0);
     let len = req.word(1);
 
-    let Some(rec) = l.find(req.badge)
+    let Some((rec, (reg, have))) = l
+        .find(req.badge)
+        .and_then(|rec| l.region_to_unregister(rec, va_base, len).map(|r| (rec, r)))
     else
     {
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
         return;
     };
-    let Some(reg) = l.region_exact(rec, va_base, len)
-    else
+    let left = free_pool::span_top(have, 0);
+    if left > 0
     {
-        answer.set_status(memmgr_errors::INVALID_ARGUMENT);
-        return;
-    };
+        l.mark_unregistering(reg);
+    }
     let aspace_cap = l.aspace_cap(rec);
-    // Tear down the whole region span in the child AS in one call: clear every
-    // leaf PTE and reclaim the now-empty intermediate page tables to the child's
-    // PT growth pool (one coarse shootdown, plus the span invalidations of the
-    // kernel's frame-map release batch). Done before re-pooling the backing
-    // frames so no frame is re-handed to a future fault before its PTE clears.
+    // Tear down the span from the region's top down to `left` in the child AS
+    // in one call: clear its leaf PTEs and reclaim the page tables it leaves
+    // empty to the child's PT growth pool, a table the span shares with the
+    // pages below once a later call clears the last of them. Done before
+    // re-pooling the backing frames so no frame is re-handed to a future
+    // fault before its PTE clears.
     // SAFETY: `aspace_cap` is a client address space procmgr delegated
     // (`DELEGATE_ASPACE`), never memmgr's own, so the unmap changes nothing
     // memmgr runs on.
-    let _ = unsafe { syscall::mem_unmap_reclaim(aspace_cap, va_base, len / PAGE_SIZE) };
+    let _ = unsafe {
+        syscall::mem_unmap_reclaim(
+            aspace_cap,
+            va_base.saturating_add(left),
+            have.saturating_sub(left) / PAGE_SIZE,
+        )
+    };
     recheck_deferred(l);
-    // Free the region and its chunk table, taking back each run on it.
-    let _ = l.remove_region(rec, reg, quiescent);
-    answer.set_status(memmgr_errors::SUCCESS);
+    // Cut the span's chunks, taking back each run on them, and free the
+    // region with the last. `left` is 0 or a chunk multiple below the length,
+    // so the cut cannot be refused.
+    let _ = l.cut_region(rec, reg, left, quiescent);
+    answer.set(
+        IpcMessage::builder(memmgr_errors::SUCCESS)
+            .word(0, left)
+            .build(),
+    );
 }
 
 /// Procmgr-only: store a demand-paged child's delegated `AddressSpace` cap so
@@ -4062,8 +4366,8 @@ fn record_shared(l: &MemLedger, req: &IpcMessage, answer: &mut Answer) -> Option
 /// Whether the tail of a turn whose fault was served with G held shared has
 /// work to do, read under that hold, each step's condition as the step reads
 /// it ([`exclusive_turn`]): the pressure state changed, or stands off
-/// NORMAL, or the draw room is open with a short draw latched
-/// ([`signal_pressure`]); an object retires ([`retire_objects`]); an
+/// NORMAL, or the draw room is open with a short draw latched, or a pressure
+/// pass runs ([`signal_pressure`]); the retire step has work ([`retire_step`]); an
 /// eviction job is done (`evict::turn`, whose clock runs only off NORMAL); the
 /// thread's run cache is due a refill ([`refill_due`]); or its slot cache
 /// holds fewer than [`SLOT_CACHE_MARK`] ([`refill_slots`]). Every word read
@@ -4077,7 +4381,8 @@ fn tail_due(l: &MemLedger, answer: &Answer) -> bool
     now != last
         || now.level != PressureLevel::Normal
         || (now.draw_open && l.draw_short())
-        || l.retiring_object().is_some()
+        || l.pressure_due()
+        || l.retire_due()
         || evict::jobs_done()
         || refill_due(l, answer.cache).is_some()
         || answer.slots.len() < SLOT_CACHE_MARK
@@ -5448,22 +5753,24 @@ fn draw_room_pages(l: &MemLedger) -> u64
 /// Recompute the pressure level from the free pages outside `promised`, and
 /// the draw room, after a receive thread's turn
 /// ([`free_pool::Ledger::pressure_state`]), and, when the level changed or
-/// the draw room opened ([`PressureState::signal`]), send every registrant the
-/// bits it registered for what happened, its level bits for the change and
-/// its draw-room bits for the opening ([`PressureBits::for_signal`])
+/// the draw room opened ([`PressureState::signal`]), start the pass that
+/// sends every registrant the bits it registered for what happened, its level
+/// bits for the change and its draw-room bits for the opening
+/// ([`PressureBits::for_signal`]); then run one slice of that pass, at most
+/// [`PRESSURE_SLICE`] records, so a turn's hold of G stays bounded whatever
+/// the number of processes ([`free_pool::Ledger::pressure_step`])
 /// (services/memmgr/docs/memory-pool.md § Memory pressure). A Notification
 /// send never blocks, so no client can hold memmgr here; a send that fails (a
-/// cap the client revoked) is dropped. The walk visits every record, which
-/// costs a turn only on such a change.
+/// cap the client revoked) is dropped.
 fn signal_pressure(held: &mut Held, answer: &mut Answer)
 {
     let mut last = last_pressure_state();
     let mut now = held.pressure_state(last, pool_total_pages());
-    if last.signal(now).any()
+    if last.signal(now).any() || held.pressure_due()
     {
-        // A broadcast is due: the reply goes first, and everything is read
-        // again past the undo its failure ran and what other receive threads
-        // recorded while the flush released G.
+        // A slice of the pass is due: the reply goes first, and everything is
+        // read again past the undo its failure ran and what other receive
+        // threads recorded while the flush released G.
         answer.flush(held);
         last = last_pressure_state();
         now = held.pressure_state(last, pool_total_pages());
@@ -5483,12 +5790,8 @@ fn signal_pressure(held: &mut Held, answer: &mut Answer)
     DRAW_OPEN.store(now.draw_open, Ordering::Relaxed);
     // Without a change of level this stores the level already stored.
     PRESSURE.store(pressure_wire(now.level), Ordering::Relaxed);
-    let signal = last.signal(now);
-    if !signal.any()
-    {
-        return;
-    }
-    l.for_each_pressure(signal, |cap, bits| {
+    l.note_pressure(last.signal(now));
+    let _ = l.pressure_step(PRESSURE_SLICE, |cap, bits| {
         let _ = syscall::notification_send(cap, bits);
     });
 }
@@ -5611,8 +5914,9 @@ fn handle_node_set_reclaim(l: &mut MemLedger, req: &IpcMessage, answer: &mut Ans
 }
 
 /// `NODE_CREATE` on a node handle and `CREATE_SUB_NODE` on a process badge:
-/// make a sub-node, with the max `data[0]` clamped to the parent chain's
-/// headroom, under the handle's node or the caller's own, in the system
+/// make a sub-node, its slots charged to its parent as metadata, with the max
+/// `data[0]` clamped to the parent chain's headroom, under the handle's node
+/// or the caller's own, in the system
 /// reserve when `data[1]` sets `SUB_NODE_RESERVE` (a reserve parent and a
 /// finite max required; any other flag bit refused), and reply its max
 /// and a handle to it (services/memmgr/docs/ipc-interface.md § Label 15,
@@ -5651,6 +5955,20 @@ fn handle_create_sub_node(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answ
         answer.set_status(memmgr_errors::QUOTA);
         return;
     };
+    // The sub-node's slots are charged to the parent as metadata
+    // (`free_pool::budget::charge_sub_node`), admitted here: `LIMIT` at a
+    // max of its chain, `QUOTA` when the free pages are short.
+    let meta = free_pool::budget::meta_cost(&l.arena, parent, SUB_NODE_SLOTS);
+    if meta > 0
+        && let Err(e) = admit_node(l, parent, meta)
+    {
+        answer.set_status(match e
+        {
+            ChargeError::Limit => memmgr_errors::LIMIT,
+            ChargeError::Reserve => memmgr_errors::QUOTA,
+        });
+        return;
+    }
     ensure_index(l);
     if !ensure_slots(l, SUB_NODE_SLOTS)
     {
@@ -5707,8 +6025,8 @@ fn handle_create_sub_node(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answ
 }
 
 /// `NODE_QUERY_USAGE`: reply the own pages, max and subtree pages of the
-/// handle's node, its floor and weight, and its subtree's evictable resident
-/// pages (services/memmgr/docs/ipc-interface.md § Label 16).
+/// handle's node, its floor and weight, its subtree's evictable resident
+/// pages, and the pages of its own charged for metadata (services/memmgr/docs/ipc-interface.md § Label 16).
 fn handle_node_query_usage(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer)
 {
     let found = charge_handle_of(l, req.badge).and_then(|(_, s)| {
@@ -5731,6 +6049,7 @@ fn handle_node_query_usage(l: &mut MemLedger, req: &IpcMessage, answer: &mut Ans
         .word(3, floor)
         .word(4, u64::from(weight))
         .word(5, resident)
+        .word(6, free_pool::budget::meta_pages(counts.meta))
         .build();
     answer.set(reply);
 }
@@ -5835,10 +6154,9 @@ fn handle_node_release(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer)
         return;
     }
     // A grant charged to the node keeps its charge there until its holder
-    // releases it; each holder is told the state ended.
-    l.for_each_donation_end(h, |cap, bits| {
-        let _ = syscall::notification_send(cap, bits);
-    });
+    // releases it; each holder is told the state ended by the retire step,
+    // which takes the state's holders a bounded batch at a time
+    // ([`retire_step`]).
     if let Some(cap) = l.drop_handle(h).filter(|&cap| cap != 0)
     {
         let _ = syscall::cap_delete(cap);
@@ -5944,8 +6262,9 @@ pub(crate) fn is_notify_cap(cap: u64) -> bool
 /// Admit an attachment of `len` bytes, shared or private (`share`), by
 /// `rec` (`free_pool::Ledger::admit_attach`): a private one as a committed
 /// region of its length ([`admit_commit`]), a shared one its charge against
-/// the max and only its page-table reservation against the free pages outside
-/// `promised`. A refusal rechecks the deferred runs once, as [`admit`] does.
+/// the max and only its page-table reservation and the metadata pages its
+/// slots add against the free pages outside `promised`. A refusal rechecks
+/// the deferred runs once, as [`admit`] does.
 fn admit_attach(l: &mut MemLedger, rec: NodeIdx, len: u64, share: Share)
 -> Result<(), ChargeError>
 {
@@ -5963,7 +6282,9 @@ fn admit_attach(l: &mut MemLedger, rec: NodeIdx, len: u64, share: Share)
     }
     else
     {
-        grow_need(0, len).charged()
+        grow_need(0, len)
+            .charged()
+            .saturating_add(region_meta(l, rec, Commit::Committed))
     };
     note_admission(l, rec, refused);
     r
@@ -5978,7 +6299,7 @@ fn admit_attach(l: &mut MemLedger, rec: NodeIdx, len: u64, share: Share)
 /// map. A phys-class caller is refused: a device it programmed may write the
 /// frames. Once the grants pass, memmgr maps its own read-only view of their
 /// frames in a span of its object zone ([`map_object_view`]), which it keeps
-/// until the object retires ([`retire_objects`]). A reply that does not reach
+/// until the object retires ([`retire_step`]). A reply that does not reach
 /// the caller undoes the seal (`free_pool::Ledger::unseal_object`), so a
 /// caller whose call was interrupted repeats it.
 fn handle_seal_object(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer, service_ep: u64)
@@ -6043,7 +6364,7 @@ fn handle_seal_object(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer, 
         return;
     }
     ensure_index(l);
-    let sealed = if ensure_slots(l, 1)
+    let sealed = if ensure_slots(l, HANDLE_SLOTS)
     {
         l.seal_object(rec, ids, key, own_va)
     }
@@ -6154,29 +6475,51 @@ fn unseal(l: &mut MemLedger, rec: NodeIdx, obj: NodeIdx)
     let _ = l.unseal_object(rec, obj, FRAME_VA_UNMAPPED);
 }
 
-/// Retire every memory object nothing names any more, once per turn after
-/// the request's handler (`free_pool::Ledger::retiring_object`): unmap
-/// memmgr's own view of its frames and give its span back
-/// ([`drop_object_view`]), so no mapping of memmgr's keeps a frame from the
-/// quiescence check, then pool each frame or defer it ([`quiescent`];
-/// `free_pool::Ledger::retire_object`). One place retires every object, so
-/// no path that drops an object's last name (`OBJECT_RELEASE`, a sealer's
-/// death, the last attachment's unregistering or its process's death) leaves
-/// the view behind, and an object's frames stay until the turn that dropped
-/// it ends.
-fn retire_objects(held: &mut Held, answer: &mut Answer)
+/// Retire whole each memory object nothing names any more
+/// (`free_pool::Ledger::take_retiring`): unmap memmgr's own view of its
+/// frames and give its span back ([`drop_object_view`]), so no mapping of
+/// memmgr's keeps a frame from the quiescence check, then send each frame to
+/// the pool, or the deferred list ([`quiescent`];
+/// `free_pool::Ledger::retire_drained`). An object holds at most
+/// `SEAL_OBJECT_MAX_GRANTS` runs, and a turn queues one at most: a request
+/// drops the last name of one object at most, and a teardown's batch ends at
+/// the step that queues one (`free_pool::Ledger::teardown`). Run with G held
+/// from the request's handling on, before the reply is sent, and again right
+/// after the undo of a reply that was not delivered, at whichever step sent
+/// it ([`Answer::settle`]), so no request after the one that dropped an
+/// object's last name finds its frames still charged.
+fn retire_objects(l: &mut MemLedger)
 {
-    if held.retiring_object().is_none()
+    while let Some((obj, own_va, pages)) = l.take_retiring()
+    {
+        let _ = drop_object_view(l, own_va, pages);
+        l.drain_object(obj);
+    }
+    let _ = l.retire_drained(OBJECT_WHOLE, run_windows, quiescent);
+}
+
+/// The retire step of a turn's tail, after the request's handler. The memory
+/// object the request queued retires whole, before the reply
+/// ([`retire_objects`]); one place retires every object, so no path that
+/// drops an object's last name (`OBJECT_RELEASE`, a sealer's death, the last
+/// attachment's unregistering or its process's death) leaves the view
+/// behind. Then, after the reply, one batch of at most [`TEARDOWN_STEPS`]
+/// holders of node handle states dropped with holders are each sent their
+/// donation-end Notification and their link freed
+/// (`free_pool::Ledger::retire_released`); what is left waits for the next
+/// turn, and the receive of the thread that left it is bounded ([`serve`]),
+/// so it goes on with no request arriving.
+fn retire_step(held: &mut Held, answer: &mut Answer)
+{
+    retire_objects(held);
+    if !held.retire_due()
     {
         return;
     }
     answer.flush(held);
-    let l: &mut MemLedger = held;
-    while let Some((obj, own_va, pages)) = l.retiring_object()
-    {
-        let _ = drop_object_view(l, own_va, pages);
-        let _ = l.retire_object(obj, quiescent);
-    }
+    let _ = held.retire_released(TEARDOWN_STEPS, |cap, bits| {
+        let _ = syscall::notification_send(cap, bits);
+    });
 }
 
 /// `ATTACH_OBJECT`: attach pages of the memory object the handle in `caps`
@@ -6509,7 +6852,7 @@ impl Undo
                 {
                     delete_cap(cap);
                 }
-                let _ = l.remove_process(badge, quiescent, delete_cap);
+                drop_new_record(l, badge);
             }
             Self::Region { rec, reg, zero } =>
             {
@@ -6780,15 +7123,17 @@ impl Answer
         got
     }
 
-    /// After a send: run the undo of a reply that was not delivered, and drop
-    /// it otherwise, and delete the cap the reply named; then release the
-    /// request's stripe.
+    /// After a send: run the undo of a reply that was not delivered, and
+    /// retire whole any memory object it queued ([`retire_objects`]), whichever
+    /// step of the tail sent the reply; drop the undo otherwise; delete the
+    /// cap the reply named; then release the request's stripe.
     fn settle(&mut self, l: &mut MemLedger)
     {
         if let Some(undo) = self.undo.take()
             && self.reply.undelivered()
         {
             undo.run(l);
+            retire_objects(l);
         }
         if let Some(cap) = self.named.take()
         {
@@ -7380,6 +7725,11 @@ fn main(startup: &StartupInfo, sched_control: u64) -> !
     {
         syscall::thread_exit();
     };
+    // From here every stretch of the main thread between two blocking
+    // syscalls is bounded ([`RUN_LIMIT_TICKS`]); the ingest above is not, and
+    // runs before. A refused limit leaves the thread serving without one,
+    // which only an invalid cap of memmgr's own makes.
+    let _ = set_run_limit(startup.self_thread, sched_control);
     serve(evict::RECLAIM_WAIT_MS, reader_slot(0), ipc_buf, space, boot)
 }
 
@@ -7425,8 +7775,9 @@ fn start_receive_threads(l: &mut MemLedger, self_cspace: u64, sched: u64)
 /// buffer page, and a run mapped as its chunk buffer, with its chunk window's
 /// page tables made ([`map_chunk_space`]).
 /// The runs leave the pool for good and stay in `pool_total` as memmgr's
-/// metadata. The thread has no fault handler: its fault, like any
-/// exit of a receive thread, ends memmgr. `false` when it cannot start.
+/// metadata. The thread runs under [`RUN_LIMIT_TICKS`] from its start, and
+/// has no fault handler: its fault, its run limit's included, like any exit
+/// of a receive thread, ends memmgr. `false` when it cannot start.
 fn start_receive_thread(
     l: &mut MemLedger,
     self_cspace: u64,
@@ -7505,7 +7856,26 @@ fn start_receive_thread(
     let configured = unsafe {
         syscall::thread_configure(thread, receive_entry as *const () as u64, top, ipc_page)
     };
-    configured.is_ok() && syscall::thread_start(thread).is_ok()
+    configured.is_ok() && set_run_limit(thread, sched) && syscall::thread_start(thread).is_ok()
+}
+
+/// The timer ticks a memmgr thread may run between two syscalls that reset
+/// its count, every syscall that can block and `SYS_THREAD_YIELD`, before the
+/// kernel faults it (core/kernel/docs/scheduler.md § Run Limit): 5000 ticks of
+/// 1 ms, 5 s. memmgr binds no handler for the fault, so the thread ends, and
+/// its end is memmgr's death, which powers the system off
+/// (docs/supervision.md § Core Set and System Death): a thread that loops
+/// without end, or spins on a lock no one will release, ends the system
+/// instead of hanging every process that faults. A thread spinning on G or a
+/// stripe counts its spin, so a hold of either must end well within the limit
+/// (services/memmgr/docs/memory-pool.md § Concurrency, Run limit).
+pub(crate) const RUN_LIMIT_TICKS: u32 = 5000;
+
+/// Put `thread` under [`RUN_LIMIT_TICKS`], with memmgr's `SchedControl` cap
+/// `sched`. `false` when the kernel refuses the caps.
+pub(crate) fn set_run_limit(thread: u64, sched: u64) -> bool
+{
+    syscall::thread_set_run_limit(thread, sched, RUN_LIMIT_TICKS).is_ok()
 }
 
 /// Map CPU `cpu`'s chunk buffer, in its slot of the receive-thread zone
@@ -7691,7 +8061,10 @@ extern "C" fn receive_entry(ipc_page: u64) -> !
 /// eviction runs, a receive waits `reclaim_wait_ms` milliseconds at most, so
 /// completions drain and the clock runs with no message arriving: the main
 /// thread's (`evict::RECLAIM_WAIT_MS`); every other thread's is `0` and its
-/// receive waits without bound.
+/// receive waits without bound. A thread whose turn left the retire step
+/// work ([`retire_step`]) or a pressure pass running ([`signal_pressure`])
+/// waits `evict::RECLAIM_WAIT_MS` at most, whichever it is, so retirement
+/// and the pass go on with no message arriving.
 fn serve(
     reclaim_wait_ms: u64,
     slot: usize,
@@ -7741,9 +8114,19 @@ fn serve(
                 Some(exclusive_turn(shared, turn, &mut answer, boot))
             }
         };
-        // The clock's state is read under an exclusive hold alone; a turn
-        // that took none ran at NORMAL, where the clock stops.
-        let wait = if evict::in_flight() || (held.is_some() && evict::clocking())
+        // The clock's state, the retire step's and the pressure pass's are
+        // read under an exclusive hold alone; a turn that took none ran at
+        // NORMAL, where the clock stops, and found no retire work and no
+        // pressure pass in its tail check. The thread whose turn left retire
+        // work or a pressure pass running bounds its own receive, whichever it
+        // is, so the work goes on with no message arriving.
+        let wait = if held
+            .as_ref()
+            .is_some_and(|held| held.retire_due() || held.pressure_due())
+        {
+            evict::RECLAIM_WAIT_MS
+        }
+        else if evict::in_flight() || (held.is_some() && evict::clocking())
         {
             reclaim_wait_ms
         }
@@ -7789,7 +8172,8 @@ enum Turn<'a>
 /// is one, dispatched, unless that section served it, or the end of a fault
 /// it recorded but did not place ([`place_unplaced`]); then the tail, whose
 /// steps each read their own condition again. An unreceived turn's tail
-/// skips the eviction step: it is the pressure step and the refills alone,
+/// skips the retire and eviction steps: it is the pressure step and the
+/// refills alone,
 /// with the headroom top-up before the retry (`Answer::next_request`).
 /// Returns the hold, for the receive.
 fn exclusive_turn(
@@ -7812,10 +8196,10 @@ fn exclusive_turn(
                 place_unplaced(&mut held, req, answer, run, failure);
             }
         }
-        retire_objects(&mut held, answer);
     }
     if !matches!(turn, Turn::Unreceived)
     {
+        retire_step(&mut held, answer);
         evict::turn(&mut held, answer);
     }
     signal_pressure(&mut held, answer);

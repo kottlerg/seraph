@@ -191,6 +191,12 @@ fn bump(count: &AtomicU64, by: u64)
 }
 
 /// A FIFO spin lock with no data of its own.
+///
+/// `repr(C)` with `next` first, so `next` lies at the lock's own address:
+/// the `shutdown` case's `memmgr-deadlock` cause draws a ticket no taker
+/// holds by adding one to it from the host, through QEMU's gdbstub, at the
+/// address of memmgr's ledger lock (`xtask/src/commands/test/shutdown/core_death.rs`).
+#[repr(C)]
 pub struct TicketLock
 {
     /// The ticket the next taker draws.
@@ -323,6 +329,10 @@ impl Default for ReaderSlot
 /// ([`Self::install_readers`]), so every exclusive taker served after reads
 /// them; until then no shared take is made and the lock takes exclusive
 /// holds alone.
+///
+/// `repr(C)` with the exclusive side's [`TicketLock`] first, so its ticket
+/// dispenser lies at the lock's own address (as [`TicketLock`] says).
+#[repr(C)]
 pub struct SpinRwLock<T>
 {
     writer: TicketLock,
@@ -703,6 +713,12 @@ impl Default for Stripes
 
 const _: () = assert!(STRIPES.is_power_of_two() && STRIPES > 1 && STRIPES < (1 << 32));
 
+// The ticket dispenser of a [`SpinRwLock`]'s exclusive side lies at the
+// lock's own address, which the host's deadlock cause writes ([`TicketLock`]).
+const _: () = assert!(core::mem::offset_of!(TicketLock, next) == 0);
+const _: () = assert!(core::mem::offset_of!(SpinRwLock<u64>, writer) == 0);
+const _: () = assert!(core::mem::size_of::<AtomicU32>() == 4);
+
 /// The shift that leaves a mixed key's top bits, the stripe's index.
 const STRIPE_SHIFT: u32 = u64::BITS - STRIPES.trailing_zeros();
 
@@ -917,6 +933,7 @@ mod tests
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use std::thread;
+    use std::time::{Duration, Instant};
 
     use super::*;
 
@@ -1210,6 +1227,123 @@ mod tests
         assert!(s.try_lock(other).is_some());
         drop(held);
         assert!(s.try_lock(7).is_some());
+    }
+
+    // Defect caught: a grant's zero that holds the requester's stripe or G, so
+    // every other request of the requester, its faults and its death queue
+    // behind a zero the requester sized and spin toward their run limits; or a
+    // grant recorded before its zero ends, which those requests could then
+    // reach. The model follows `handle_request_memory_caps`
+    // (services/memmgr/docs/memory-pool.md § Concurrency, A grant's zero):
+    // select and charge under the stripe and G, zero with neither held, then
+    // take the stripe and G again and record the grant only if the requester
+    // still lives, else return its runs.
+    #[test]
+    fn a_grants_zero_holds_no_lock_its_requesters_others_wait_on()
+    {
+        const PROCMGR: u64 = 7;
+        const REQUESTER: u64 = 42;
+        /// The requests that act for the requester during its grant's zero:
+        /// two of its own and procmgr's `PROCESS_DIED` for it.
+        const OTHERS: u32 = 3;
+        /// The requester's grant and record on the ledger.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct GrantState
+        {
+            charged: bool,
+            recorded: bool,
+            alive: bool,
+        }
+        let ledger = Arc::new(SpinRwLock::new(GrantState {
+            charged: false,
+            recorded: false,
+            alive: true,
+        }));
+        let stripes = Arc::new(Stripes::new());
+        let zeroing = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicU32::new(0));
+
+        let request = {
+            let (ledger, stripes, zeroing, done) = (
+                Arc::clone(&ledger),
+                Arc::clone(&stripes),
+                Arc::clone(&zeroing),
+                Arc::clone(&done),
+            );
+            thread::spawn(move || {
+                let key = acted_for(REQUESTER, PROCMGR, None);
+                let mut stripe = Some(stripes.lock(key));
+                let mut g = ledger.write();
+                g.charged = true;
+                let during = g.unlocked(|| {
+                    drop(stripe.take());
+                    zeroing.store(true, Ordering::SeqCst);
+                    // The zero: it ends once every other request has run, or
+                    // at a deadline that only a zero they wait on reaches.
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while done.load(Ordering::SeqCst) < OTHERS && Instant::now() < deadline
+                    {
+                        thread::yield_now();
+                    }
+                    let during = done.load(Ordering::SeqCst);
+                    stripe = Some(stripes.lock(key));
+                    during
+                });
+                g.charged = false;
+                // The requester died meanwhile: the runs go back to the pool.
+                g.recorded = g.alive;
+                (during, *g)
+            })
+        };
+        while !zeroing.load(Ordering::SeqCst)
+        {
+            spin_loop();
+        }
+        let others: Vec<_> = (0..OTHERS)
+            .map(|i| {
+                let (ledger, stripes, done) =
+                    (Arc::clone(&ledger), Arc::clone(&stripes), Arc::clone(&done));
+                thread::spawn(move || {
+                    // The last is procmgr's `PROCESS_DIED`, which names the
+                    // requester; the others are the requester's own.
+                    let death = i == OTHERS - 1;
+                    let key = if death
+                    {
+                        acted_for(PROCMGR, PROCMGR, Some(REQUESTER))
+                    }
+                    else
+                    {
+                        acted_for(REQUESTER, PROCMGR, None)
+                    };
+                    let _stripe = stripes.lock(key);
+                    let mut g = ledger.write();
+                    let seen = *g;
+                    if death
+                    {
+                        g.alive = false;
+                    }
+                    done.fetch_add(1, Ordering::SeqCst);
+                    seen
+                })
+            })
+            .collect();
+        let (during, last) = request.join().unwrap();
+        for h in others
+        {
+            // Each ran during the zero and saw the grant charged, on no record,
+            // before or after the death.
+            let seen = h.join().unwrap();
+            assert_eq!((seen.charged, seen.recorded), (true, false));
+        }
+        assert_eq!(during, OTHERS);
+        assert_eq!(
+            last,
+            GrantState {
+                charged: false,
+                recorded: false,
+                alive: false
+            }
+        );
     }
 
     #[test]

@@ -969,8 +969,9 @@ pub unsafe fn mem_unmap(aspace_cap: u64, virt: u64, page_count: u64) -> Result<(
 /// invalidation each time the cleared frames overflow the kernel's frame-map
 /// release batch.
 ///
-/// Intended for region teardown (memmgr `UNREGISTER_REGION`): pass the whole
-/// region span in one call so a wholly-covered intermediate table is reclaimed.
+/// Intended for region teardown (memmgr `UNREGISTER_REGION`): a table the
+/// span covers only in part is reclaimed by the call that clears its last
+/// entry, so a region unmapped in spans gives back every table it emptied.
 ///
 /// # Safety
 /// The contract of [`mem_unmap`].

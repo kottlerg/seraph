@@ -16,6 +16,10 @@
 //! what was written; and a shrink returns the frames it cuts
 //! ([`committed_region_window`]). On an uncommitted region a discard
 //! uncharges its pages and their refault reads zero ([`uncommitted_region`]).
+//! On regions larger than the span memmgr takes a call, a discard, a shrink
+//! and an unregistration each finish over several calls, and the region an
+//! unregistration has begun to take refuses a resize and a discard
+//! ([`spanned_regions`]).
 //!
 //! It then runs two children of `/tests/svctest`: a `discard-hog`
 //! ([`discard_hog_main`]), which shows that a later touch of a discarded
@@ -36,8 +40,8 @@ use crate::bootstrap::Caps;
 use crate::phases::heap_commit::{
     CHUNK_PAGES, HOG_BALLAST_BYTES, HOG_BALLAST_FAILED, HOG_MARGIN_PAGES, HOG_MAX_ROUNDS,
     HOG_NOT_COMMITTED, HOG_PAST_FRAMES, HOG_STATUS_FAILED, POOL_POLLS, POOL_WINDOWS,
-    children_reclaimed, commit_to_margin, expect_region_reply, memmgr_label, own_usage,
-    pool_totals, touch_committed, windows_settle,
+    children_reclaimed, commit_to_margin, expect_region_reply, memmgr_label, memmgr_reply,
+    own_usage, pool_totals, region_call, touch_committed, windows_settle,
 };
 use crate::runner::Phase;
 
@@ -119,6 +123,7 @@ fn discard_range_phase(caps: &Caps)
          frames to the pool in any of {POOL_WINDOWS} windows"
     );
     uncommitted_region();
+    spanned_regions();
     windows_settle("the discard children", |children| {
         run_child(
             DISCARD_HOG_ROLE,
@@ -387,6 +392,137 @@ fn uncommitted_region()
         .expect("unregistering the uncommitted region failed");
 }
 
+/// Pages of each region [`spanned_regions`] registers: 132 chunks, over twice
+/// the span memmgr takes in one `DISCARD_RANGE`, `SHRINK_REGION` or
+/// `UNREGISTER_REGION` call.
+const SPANNED_PAGES: u64 = 132 * CHUNK_PAGES;
+
+/// One call of `label` with `[va, len]`: assert that memmgr replies success
+/// with part left, `data[0]` strictly between `low` and `high`, and return
+/// that word.
+fn partial_call(label: u64, va: u64, len: u64, (low, high): (u64, u64), what: &str) -> u64
+{
+    let msg = IpcMessage::builder(label).word(0, va).word(1, len).build();
+    let reply = memmgr_reply(&msg, what);
+    assert_eq!(
+        reply.label,
+        memmgr_errors::SUCCESS,
+        "{what}: memmgr replied {:#x}",
+        reply.label
+    );
+    let reached = reply.word(0);
+    assert!(
+        reached > low && reached < high,
+        "{what}: one call of a region of {SPANNED_PAGES} pages reached {reached:#x}, not part of \
+         the way from {high:#x} to {low:#x}"
+    );
+    reached
+}
+
+/// Committed regions of [`SPANNED_PAGES`] touched pages, over twice the span
+/// memmgr takes in one call: a `DISCARD_RANGE` of the whole of one, a
+/// `SHRINK_REGION` of it to one chunk and an `UNREGISTER_REGION` of the other
+/// each take part of the region a call and finish over the calls after it; the
+/// discarded pages read zero; the region an `UNREGISTER_REGION` has begun to
+/// take refuses a resize and a discard; and svctest's charge returns to its
+/// level once both are unregistered (services/memmgr/docs/ipc-interface.md
+/// § Label 9, § Label 13 and § Label 20).
+fn spanned_regions()
+{
+    use memmgr_labels::{DISCARD_RANGE, EXTEND_REGION, SHRINK_REGION, UNREGISTER_REGION};
+
+    let own = own_usage();
+    let success = memmgr_errors::SUCCESS;
+    let len = bytes(SPANNED_PAGES);
+    let range = register_committed(SPANNED_PAGES);
+    let base = range.va_start();
+    write_markers(base, SPANNED_PAGES);
+    let at = partial_call(
+        DISCARD_RANGE,
+        base,
+        len,
+        (base, base.saturating_add(len)),
+        "DISCARD_RANGE of a large region",
+    );
+    expect_region_reply(
+        DISCARD_RANGE,
+        at,
+        base.saturating_add(len).saturating_sub(at),
+        success,
+        "DISCARD_RANGE of the rest of a large region",
+    );
+    check_pages(
+        base,
+        SPANNED_PAGES,
+        0..SPANNED_PAGES,
+        "after the discard of a large region",
+    );
+    partial_call(
+        SHRINK_REGION,
+        base,
+        CHUNK_LEN,
+        (CHUNK_LEN, len),
+        "SHRINK_REGION of a large region",
+    );
+    expect_region_reply(
+        SHRINK_REGION,
+        base,
+        CHUNK_LEN,
+        success,
+        "SHRINK_REGION of a large region to one chunk",
+    );
+    unregister_committed(range, CHUNK_PAGES);
+
+    let range = register_committed(SPANNED_PAGES);
+    let base = range.va_start();
+    write_markers(base, SPANNED_PAGES);
+    partial_call(
+        UNREGISTER_REGION,
+        base,
+        len,
+        (0, len),
+        "UNREGISTER_REGION of a large region",
+    );
+    let invalid = memmgr_errors::INVALID_ARGUMENT;
+    for (label, at_len, what) in [
+        (
+            EXTEND_REGION,
+            len,
+            "EXTEND_REGION of a region being unregistered",
+        ),
+        (
+            SHRINK_REGION,
+            CHUNK_LEN,
+            "SHRINK_REGION of a region being unregistered",
+        ),
+        (
+            DISCARD_RANGE,
+            CHUNK_LEN,
+            "DISCARD_RANGE of a region being unregistered",
+        ),
+    ]
+    {
+        expect_region_reply(label, base, at_len, invalid, what);
+    }
+    assert_eq!(
+        region_call(
+            UNREGISTER_REGION,
+            base,
+            len,
+            "UNREGISTER_REGION of the rest"
+        ),
+        success,
+        "UNREGISTER_REGION of the rest of a large region"
+    );
+    unreserve_pages(range);
+    assert_eq!(
+        own_usage(),
+        own,
+        "svctest's charge did not return to its level once its large committed regions were \
+         unregistered"
+    );
+}
+
 /// Run `/tests/svctest <role>` (`what`, for the messages) to its exit and
 /// check it exited 0; `codes` reads its other exit codes.
 fn run_child(role: &str, what: &str, codes: &str)
@@ -458,11 +594,12 @@ fn discard_hog_main() -> !
     let mut rounds = HOG_MAX_ROUNDS;
     let _ = commit_to_margin(&mut held, &mut rounds);
     touch_committed(&mut held);
-    let discard = IpcMessage::builder(memmgr_labels::DISCARD_RANGE)
-        .word(0, base)
-        .word(1, bytes(pages))
-        .build();
-    if memmgr_label(&discard, "DISCARD_RANGE") != memmgr_errors::SUCCESS
+    if region_call(
+        memmgr_labels::DISCARD_RANGE,
+        base,
+        bytes(pages),
+        "DISCARD_RANGE",
+    ) != memmgr_errors::SUCCESS
     {
         exit(HOG_DISCARD_FAILED);
     }

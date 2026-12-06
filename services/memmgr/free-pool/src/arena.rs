@@ -99,18 +99,24 @@ pub struct ProcessRecord
     /// The region id the record's next grant takes, a per-process sequence
     /// from 1, so an id names one grant of this process for the record's
     /// life and reveals nothing the process does not already know; and the
-    /// record's no-lend mark ([`RegionIds`]).
+    /// record's no-lend and dying marks ([`RegionIds`]).
     pub region_ids: RegionIds,
     /// The [`BudgetNode`] every frame of the process is charged to, which
     /// counts the record as one of its references.
     pub budget: NodeIdx,
 }
 
-/// A record's region-id sequence and its no-lend mark, in one word so the
-/// record stays within the slot size: the low 63 bits hold the id the
-/// record's next grant takes, and the top bit the mark, set when the process
-/// declared itself undebuggable, after which no eviction lends a chunk of it
-/// ([`crate::Ledger::mark_no_lend`]).
+/// A record's region-id sequence, its count of grants being zeroed, its
+/// no-lend mark and its dying mark, in one word so the record stays within
+/// the slot size: the low 48 bits hold the id the record's next grant takes;
+/// bits 48 to 61 the count of its grants whose runs are out of the pool and on
+/// no frame list while their zero runs ([`crate::Ledger::charge_in_flight`]),
+/// which keeps the record through its teardown until each has ended
+/// ([`crate::Ledger::teardown`]); bit 63 the no-lend mark, set when the
+/// process declared itself undebuggable, after which no eviction lends a
+/// chunk of it ([`crate::Ledger::mark_no_lend`]); and bit 62 the dying mark,
+/// set when its teardown begins, after which no lookup but the teardown's
+/// finds the record ([`crate::Ledger::begin_teardown`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RegionIds(u64);
 
@@ -119,28 +125,80 @@ impl RegionIds
     /// The no-lend mark's bit.
     const NO_LEND: u64 = 1 << 63;
 
-    /// A new record's: its first grant takes id 1, and it is not marked.
+    /// The dying mark's bit.
+    const DYING: u64 = 1 << 62;
+
+    /// The lowest bit of the count of grants being zeroed.
+    const ZEROING_SHIFT: u32 = 48;
+
+    /// The bits of the sequence.
+    const SEQUENCE: u64 = (1 << Self::ZEROING_SHIFT) - 1;
+
+    /// The most grants of one record whose zero runs at once: the count's 14
+    /// bits, below the dying mark.
+    pub const ZEROING_MAX: u64 = (Self::DYING >> Self::ZEROING_SHIFT) - 1;
+
+    /// A new record's: its first grant takes id 1, no grant of it is being
+    /// zeroed, and it is not marked.
     pub const FIRST: Self = Self(1);
 
     /// A spent sequence, not marked: its next grant is refused.
-    pub const SPENT: Self = Self(Self::NO_LEND - 1);
+    pub const SPENT: Self = Self(Self::SEQUENCE);
 
     /// The id the record's next grant takes.
     #[must_use]
     pub const fn next(self) -> u64
     {
-        self.0 & !Self::NO_LEND
+        self.0 & Self::SEQUENCE
     }
 
-    /// The sequence past one grant, its mark kept; `None` when it is spent,
-    /// the next id reaching the mark's bit.
+    /// The sequence past one grant, its count and marks kept; `None` when it
+    /// is spent, the next id leaving the sequence's bits.
     #[must_use]
     pub const fn advanced(self) -> Option<Self>
     {
         match self.next().checked_add(1)
         {
-            Some(id) if id < Self::NO_LEND => Some(Self((self.0 & Self::NO_LEND) | id)),
+            Some(id) if id <= Self::SEQUENCE => Some(Self((self.0 & !Self::SEQUENCE) | id)),
             _ => None,
+        }
+    }
+
+    /// How many grants of the record are being zeroed.
+    #[must_use]
+    pub const fn zeroing(self) -> u64
+    {
+        (self.0 >> Self::ZEROING_SHIFT) & Self::ZEROING_MAX
+    }
+
+    /// The same, with one more grant being zeroed; `None` at
+    /// [`Self::ZEROING_MAX`].
+    #[must_use]
+    pub const fn zero_begun(self) -> Option<Self>
+    {
+        if self.zeroing() < Self::ZEROING_MAX
+        {
+            // Below `ZEROING_MAX`, the count's increment stays in its bits.
+            Some(Self(self.0.wrapping_add(1 << Self::ZEROING_SHIFT)))
+        }
+        else
+        {
+            None
+        }
+    }
+
+    /// The same, with one grant fewer being zeroed; unchanged with none.
+    #[must_use]
+    pub const fn zero_ended(self) -> Self
+    {
+        if self.zeroing() > 0
+        {
+            // Above zero, the count's decrement stays in its bits.
+            Self(self.0.wrapping_sub(1 << Self::ZEROING_SHIFT))
+        }
+        else
+        {
+            self
         }
     }
 
@@ -157,6 +215,20 @@ impl RegionIds
     {
         Self(self.0 | Self::NO_LEND)
     }
+
+    /// Whether the record's teardown has begun.
+    #[must_use]
+    pub const fn dying(self) -> bool
+    {
+        self.0 & Self::DYING != 0
+    }
+
+    /// The same sequence, marked dying.
+    #[must_use]
+    pub const fn doomed(self) -> Self
+    {
+        Self(self.0 | Self::DYING)
+    }
 }
 
 /// The caps memmgr holds for one process, in a slot of their own beside its
@@ -172,17 +244,19 @@ pub struct ProcessCaps
     /// The bits a change of pressure level, and an opening of the draw room,
     /// send on [`ProcessCaps::pressure`].
     pub pressure_bits: PressureBits,
-    /// The first handle-state slot the process owns, a [`Node::Handle`] or a
-    /// [`Node::Object`], chained through [`NodeHandle::owned_next`] and
-    /// [`MemObject::owned_next`]; [`NODE_NULL`] for none. Each goes with the
-    /// record ([`crate::Ledger::remove_process`]).
+    /// The first [`Node::Owned`] link of the list of the handle states the
+    /// process owns, each naming a [`Node::Handle`] or a [`Node::Object`],
+    /// linked both ways ([`OwnedLink`]); [`NODE_NULL`] for none. Each goes
+    /// with the record ([`crate::Ledger::teardown`]).
     pub handles: NodeIdx,
     /// The first [`Node::Limit`] slot of the limit registrations the process
     /// made, and of its donation-end registration (a [`LimitReg`] on no
-    /// handle state: [`crate::Ledger::set_donation_end`]), chained through
-    /// [`LimitReg::by_next`]; [`NODE_NULL`] for none.
+    /// handle state: [`crate::Ledger::set_donation_end`]), which is the
+    /// list's head when the process has one, chained through
+    /// [`LimitReg::by_next`] and [`LimitReg::by_prev`]; [`NODE_NULL`] for
+    /// none.
     /// Each registration goes with the record
-    /// ([`crate::Ledger::remove_process`]).
+    /// ([`crate::Ledger::teardown`]).
     pub limits: NodeIdx,
     /// Pages of the process's evicted demand chunks (compressed, writing or
     /// on disk), which its budget node stays charged for
@@ -202,7 +276,9 @@ pub struct NodeHandle
     /// The badge every handle to the node carries, the key the index finds
     /// the state by.
     pub key: u64,
-    /// The [`BudgetNode`] slot the handles name.
+    /// The [`BudgetNode`] slot the handles name; [`NODE_NULL`] once the
+    /// state is dropped and waits for its holders' donation-end sends
+    /// ([`crate::Ledger::drop_handle`]).
     pub node: NodeIdx,
     /// The badge of the process whose record owns the state: the process of
     /// the node itself, or for a sub-node the owner of the node it was made
@@ -211,26 +287,217 @@ pub struct NodeHandle
     /// The [`Node::Limit`] slot of the limit-event registration, or
     /// [`NODE_NULL`] for none.
     pub limit: NodeIdx,
-    /// The next handle slot of the owner's list ([`ProcessCaps::handles`]).
-    pub owned_next: NodeIdx,
-    /// The first [`Node::Holder`] slot of the processes holding grants
-    /// charged to the node, chained through the slots' `next` links;
-    /// [`NODE_NULL`] for none. The links go with the state
-    /// ([`crate::Ledger::drop_handle`]).
+    /// While the state stands, its [`Node::Owned`] link on the owner's list
+    /// ([`ProcessCaps::handles`]); once it is dropped with holders, the next
+    /// dropped state waiting for its holders' sends
+    /// ([`crate::Ledger::retire_released`]).
+    pub owned: NodeIdx,
+    /// The root [`Node::Holder`] slot of the tree of the processes holding
+    /// grants charged to the node, by badge ([`HolderLink`]); [`NODE_NULL`]
+    /// for none. The links go with the state, each once its holder is sent
+    /// its donation-end Notification ([`crate::Ledger::retire_released`]).
     pub holders: NodeIdx,
 }
 
+/// One node handle state or memory object on its owner's list of handle
+/// states ([`ProcessCaps::handles`]): a slot of its own, made with the state
+/// and freed when the state leaves the list, naming the state and the link
+/// before it, the link after it being the slot's `next` link, so a state
+/// leaves the list without a walk of it ([`NodeHandle::owned`],
+/// [`MemObject::owned`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnedLink
+{
+    /// The [`Node::Handle`] or [`Node::Object`] slot the link names.
+    pub state: NodeIdx,
+    /// The link before this one, [`NODE_NULL`] at the head of the list.
+    pub prev: NodeIdx,
+}
+
 /// One process holding grants charged to a node through its handle state
-/// ([`crate::Ledger::push_grant`]): a slot of its own on the state's
-/// [`NodeHandle::holders`] list, made with the process's first such grant and
-/// freed with its last, or with the state.
+/// ([`crate::Ledger::push_grant`]): a slot of its own, a node of the state's
+/// holder tree ([`NodeHandle::holders`]), an AA tree keyed by the holder's
+/// badge ([`crate::aa`]) whose left child and level are here and whose right
+/// child is the slot's `next` link, so a grant and a release find their
+/// holder's link in O(log h) of the state's h holders. Made with the
+/// process's first such grant and freed with its last, or after the state is
+/// dropped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HolderLink
 {
-    /// The memmgr badge of the holding process.
+    /// The memmgr badge of the holding process, the tree's key.
     pub badge: u64,
     /// The frames charged to the node the process holds.
     pub frames: u64,
+    /// The left child, [`NODE_NULL`] for none.
+    left: NodeIdx,
+    /// The node's level in the tree.
+    level: u64,
+}
+
+impl HolderLink
+{
+    /// A link for the process `badge` holding `frames` frames, in no tree
+    /// yet.
+    #[must_use]
+    pub const fn new(badge: u64, frames: u64) -> Self
+    {
+        Self {
+            badge,
+            frames,
+            left: NODE_NULL,
+            level: 0,
+        }
+    }
+
+    /// The same link, in the same place in its tree, holding `frames`.
+    #[must_use]
+    pub const fn with_frames(self, frames: u64) -> Self
+    {
+        Self { frames, ..self }
+    }
+}
+
+impl AaNode for HolderLink
+{
+    fn of(node: &Node) -> Option<Self>
+    {
+        if let Node::Holder(h) = node
+        {
+            Some(*h)
+        }
+        else
+        {
+            None
+        }
+    }
+
+    fn into_node(self) -> Node
+    {
+        Node::Holder(self)
+    }
+
+    fn key(&self) -> u64
+    {
+        self.badge
+    }
+
+    fn level(&self) -> u64
+    {
+        self.level
+    }
+
+    fn set_level(&mut self, level: u64)
+    {
+        self.level = level;
+    }
+
+    fn children(&self, next: NodeIdx) -> (NodeIdx, NodeIdx)
+    {
+        (self.left, next)
+    }
+
+    fn set_children(&mut self, left: NodeIdx, right: NodeIdx, _next: NodeIdx) -> NodeIdx
+    {
+        self.left = left;
+        right
+    }
+}
+
+/// One process's node of the record tree, the ledger's index of its records
+/// in badge order (`services/memmgr/docs/memory-pool.md` § Per-Process
+/// Tracking): a slot of its own, made with the record and freed when its
+/// teardown begins, holding the record's badge, the record's slot, and its left child and level
+/// in the tree ([`crate::aa`]), its right child being the slot's `next` link.
+/// The clock and the pressure pass walk the tree from a badge, so a record
+/// that goes between two of their steps leaves no cursor dangling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BadgeLink
+{
+    /// The badge of the process, the tree's key.
+    badge: u64,
+    /// The [`Node::Process`] slot of its record.
+    record: NodeIdx,
+    /// The left child, [`NODE_NULL`] for none.
+    left: NodeIdx,
+    /// The node's level in the tree.
+    level: u64,
+}
+
+impl BadgeLink
+{
+    /// A link to the record in slot `record` of the process `badge`, in no
+    /// tree yet.
+    #[must_use]
+    pub const fn new(badge: u64, record: NodeIdx) -> Self
+    {
+        Self {
+            badge,
+            record,
+            left: NODE_NULL,
+            level: 0,
+        }
+    }
+
+    /// The badge of the process.
+    #[must_use]
+    pub const fn badge(&self) -> u64
+    {
+        self.badge
+    }
+
+    /// The slot of the process's record.
+    #[must_use]
+    pub const fn record(&self) -> NodeIdx
+    {
+        self.record
+    }
+}
+
+impl AaNode for BadgeLink
+{
+    fn of(node: &Node) -> Option<Self>
+    {
+        if let Node::Badge(b) = node
+        {
+            Some(*b)
+        }
+        else
+        {
+            None
+        }
+    }
+
+    fn into_node(self) -> Node
+    {
+        Node::Badge(self)
+    }
+
+    fn key(&self) -> u64
+    {
+        self.badge
+    }
+
+    fn level(&self) -> u64
+    {
+        self.level
+    }
+
+    fn set_level(&mut self, level: u64)
+    {
+        self.level = level;
+    }
+
+    fn children(&self, next: NodeIdx) -> (NodeIdx, NodeIdx)
+    {
+        (self.left, next)
+    }
+
+    fn set_children(&mut self, left: NodeIdx, right: NodeIdx, _next: NodeIdx) -> NodeIdx
+    {
+        self.left = left;
+        right
+    }
 }
 
 /// One grant of a process, filed in the grant index by its owner's badge and
@@ -260,8 +527,9 @@ pub struct GrantLink
 
 /// A limit-event registration on one handle state: the Notification and bits
 /// a limit event is sent with, and the process that made it, with which it
-/// goes. A slot of its own, named by [`NodeHandle::limit`] and chained on its
-/// registrant's [`ProcessCaps::limits`] list.
+/// goes. A slot of its own, named by [`NodeHandle::limit`] and chained both
+/// ways on its registrant's [`ProcessCaps::limits`] list, so it is unlinked
+/// without a walk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LimitReg
 {
@@ -277,6 +545,9 @@ pub struct LimitReg
     pub by: NodeIdx,
     /// The next registration of the same process ([`ProcessCaps::limits`]).
     pub by_next: NodeIdx,
+    /// The registration before this one on the same process's list,
+    /// [`NODE_NULL`] at its head.
+    pub by_prev: NodeIdx,
 }
 
 /// A run taken back from a process, or donated, and parked on the
@@ -322,16 +593,24 @@ const REGION_PROT_MASK: u64 = 0xFFFF_FFFF;
 /// The bit of a region node's attribute word set for [`Evict::Never`].
 const REGION_NO_EVICT: u64 = 1 << 32;
 
+/// The bit of a region node's attribute word set once an `UNREGISTER_REGION`
+/// call has cut its top and left the rest for the calls after it
+/// ([`RegionNode::unregistering`]).
+const REGION_UNREGISTERING: u64 = 1 << 33;
+
 /// The bit of a region node's attribute word at which its level in the region
 /// tree starts: a level is at most 65, for the at most `2^64` nodes a tree can
 /// hold, which the 8 bits above fit.
 const REGION_LEVEL_SHIFT: u32 = 56;
 
-// Every protection bit a region takes, and the eviction bit, lie below the
-// level.
+// Every protection bit a region takes, the eviction bit and the unregistering
+// bit lie below the level, each apart from the others.
 const _: () = assert!(
     (MAP_READ | MAP_WRITABLE | MAP_EXECUTABLE) & !REGION_PROT_MASK == 0
+        && REGION_NO_EVICT & REGION_PROT_MASK == 0
+        && REGION_UNREGISTERING & (REGION_PROT_MASK | REGION_NO_EVICT) == 0
         && REGION_NO_EVICT < 1 << REGION_LEVEL_SHIFT
+        && REGION_UNREGISTERING < 1 << REGION_LEVEL_SHIFT
 );
 
 impl RegionNode
@@ -377,6 +656,23 @@ impl RegionNode
     pub const fn set_len(&mut self, len: u64)
     {
         self.len = len;
+    }
+
+    /// Whether an `UNREGISTER_REGION` call has cut the region's top and left
+    /// the rest for the calls after it: the region then takes only those calls
+    /// and faults, and no resize or discard
+    /// (services/memmgr/docs/ipc-interface.md § Label 9).
+    #[must_use]
+    pub const fn unregistering(&self) -> bool
+    {
+        self.attrs & REGION_UNREGISTERING != 0
+    }
+
+    /// Mark the region as one an `UNREGISTER_REGION` call has begun to cut
+    /// ([`Self::unregistering`]).
+    pub const fn mark_unregistering(&mut self)
+    {
+        self.attrs |= REGION_UNREGISTERING;
     }
 
     /// Set the region, before the node is in a tree.
@@ -529,8 +825,8 @@ pub enum Share
 /// owner's list of handle states ([`ProcessCaps::handles`]). Its frames stay
 /// charged to the budget node they were charged to when sealed. It lives
 /// while it is live or attached; once it is neither it waits, chained through
-/// `owned_next`, for memmgr to unmap its own view of the frames, and then
-/// its frames retire.
+/// `owned`, for memmgr to unmap its own view of the frames, and then its
+/// frames retire.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemObject
 {
@@ -539,9 +835,10 @@ pub struct MemObject
     /// The badge of the process that sealed it, whose record owns its handle
     /// state.
     pub owner: u64,
-    /// The next handle-state slot of the owner's list while it is live; once
-    /// nothing names it, the next object waiting to retire.
-    pub owned_next: NodeIdx,
+    /// While it is live, its [`Node::Owned`] link on the owner's list
+    /// ([`ProcessCaps::handles`]); once nothing names it, the next object
+    /// waiting to retire.
+    pub owned: NodeIdx,
     /// The first [`Node::Frame`] slot of its frames, chained through the
     /// slot `next` link in object page order. Each frame's `va` is where
     /// memmgr maps its own read-only view of it, from the seal until the
@@ -580,7 +877,9 @@ const _: () = assert!(size_of::<ZeroFrame>() <= size_of::<ProcessRecord>());
 const _: () = assert!(size_of::<Reclaim>() <= size_of::<ProcessRecord>());
 const _: () = assert!(size_of::<FrameDesc>() <= size_of::<ProcessRecord>());
 const _: () = assert!(size_of::<HolderLink>() <= size_of::<ProcessRecord>());
+const _: () = assert!(size_of::<OwnedLink>() <= size_of::<ProcessRecord>());
 const _: () = assert!(size_of::<GrantLink>() <= size_of::<ProcessRecord>());
+const _: () = assert!(size_of::<BadgeLink>() <= size_of::<ProcessRecord>());
 const _: () = assert!(size_of::<PooledRun>() <= size_of::<ProcessRecord>());
 const _: () = assert!(size_of::<CacheNode>() <= size_of::<ProcessRecord>());
 const _: () = assert!(size_of::<BudgetCells>() <= size_of::<ProcessRecord>());
@@ -691,12 +990,17 @@ pub enum Node
     /// The reclaim state of the budget node whose slot names this slot.
     Reclaim(Reclaim),
     /// A process holding grants charged to the node of the handle state
-    /// whose holder list this slot is on.
+    /// whose holder tree this slot is a node of.
     Holder(HolderLink),
     /// The link of one grant in the grant index.
     Grant(GrantLink),
     /// A receive thread's cache of free demand-chunk runs.
     Cache(CacheNode),
+    /// A process's node of the record tree.
+    Badge(BadgeLink),
+    /// A node handle state's or memory object's link on its owner's list of
+    /// handle states.
+    Owned(OwnedLink),
     /// The counters of the budget node whose [`BudgetNode::cells`] names this
     /// slot, reached as atomics ([`Arena::count`]).
     Cells(BudgetCells) = CELLS_TAG,
@@ -1185,6 +1489,7 @@ impl<S: SlotStore> Arena<S>
             subtree: self.count(idx, Count::Subtree),
             resident: self.count(idx, Count::Resident),
             resident_committed: self.count(idx, Count::ResidentCommitted),
+            meta: self.count(idx, Count::Meta),
         }
     }
 
@@ -1422,13 +1727,15 @@ impl ArenaLayout
 pub(crate) mod test_store
 {
     use core::cell::UnsafeCell;
+    use core::sync::atomic::{AtomicU64, Ordering};
 
     use super::{NodeIdx, Slot, SlotStore, VACANT};
 
     /// Slots in cells, so [`SlotStore::slot_ptr`] may hand out a pointer
-    /// that is written through.
+    /// that is written through, and the count of slots read whole
+    /// ([`SlotStore::read`]), which the tests that bound a walk read.
     #[derive(Default)]
-    pub struct VecStore(pub Vec<UnsafeCell<Slot>>);
+    pub struct VecStore(pub Vec<UnsafeCell<Slot>>, pub AtomicU64);
 
     impl VecStore
     {
@@ -1460,6 +1767,7 @@ pub(crate) mod test_store
     {
         unsafe fn read(&self, idx: NodeIdx) -> Slot
         {
+            self.1.fetch_add(1, Ordering::Relaxed);
             // SAFETY: the arena writes a slot whole only through `&mut self`,
             // and its counters only as atomics, which a read does not race.
             unsafe { *self.0[usize::try_from(idx).unwrap()].get() }
@@ -1687,6 +1995,7 @@ mod tests
             subtree: 2,
             resident: 3,
             resident_committed: 4,
+            meta: 5,
         };
         let c = arena.alloc(Node::Cells(cells), NODE_NULL).unwrap();
         // Each counter reads where the slot written whole put it.

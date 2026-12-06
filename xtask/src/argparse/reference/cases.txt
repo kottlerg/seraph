@@ -3343,12 +3343,12 @@ error: the argument '--mem <MEM>' cannot be used multiple times
 ["test","shutdown","--cause"]
 InvalidValue
 error: a value is required for '--cause <CAUSE>' but none was supplied
-  [possible values: reboot, power-button, memmgr, procmgr, procmgr-reaper, svcmgr, devmgr, vfsd, logd]
+  [possible values: reboot, power-button, memmgr, memmgr-loop, memmgr-deadlock, procmgr, procmgr-reaper, svcmgr, devmgr, vfsd, logd]
 
 ["test","shutdown","--cause","7"]
 InvalidValue
 error: invalid value '7' for '--cause <CAUSE>'
-  [possible values: reboot, power-button, memmgr, procmgr, procmgr-reaper, svcmgr, devmgr, vfsd, logd]
+  [possible values: reboot, power-button, memmgr, memmgr-loop, memmgr-deadlock, procmgr, procmgr-reaper, svcmgr, devmgr, vfsd, logd]
 
 ["test","shutdown","--cause","-1"]
 UnknownArgument
@@ -3360,17 +3360,17 @@ ok test case=["shutdown"] cause=["reboot"]
 ["test","shutdown","--cause",""]
 InvalidValue
 error: a value is required for '--cause <CAUSE>' but none was supplied
-  [possible values: reboot, power-button, memmgr, procmgr, procmgr-reaper, svcmgr, devmgr, vfsd, logd]
+  [possible values: reboot, power-button, memmgr, memmgr-loop, memmgr-deadlock, procmgr, procmgr-reaper, svcmgr, devmgr, vfsd, logd]
 
 ["test","shutdown","--cause","--"]
 InvalidValue
 error: a value is required for '--cause <CAUSE>' but none was supplied
-  [possible values: reboot, power-button, memmgr, procmgr, procmgr-reaper, svcmgr, devmgr, vfsd, logd]
+  [possible values: reboot, power-button, memmgr, memmgr-loop, memmgr-deadlock, procmgr, procmgr-reaper, svcmgr, devmgr, vfsd, logd]
 
 ["test","shutdown","--cause=--"]
 InvalidValue
 error: invalid value '--' for '--cause <CAUSE>'
-  [possible values: reboot, power-button, memmgr, procmgr, procmgr-reaper, svcmgr, devmgr, vfsd, logd]
+  [possible values: reboot, power-button, memmgr, memmgr-loop, memmgr-deadlock, procmgr, procmgr-reaper, svcmgr, devmgr, vfsd, logd]
 
 ["test","shutdown","--cause","--x"]
 UnknownArgument
@@ -3379,7 +3379,7 @@ error: unexpected argument '--x' found
 ["test","shutdown","--cause=--x"]
 InvalidValue
 error: invalid value '--x' for '--cause <CAUSE>'
-  [possible values: reboot, power-button, memmgr, procmgr, procmgr-reaper, svcmgr, devmgr, vfsd, logd]
+  [possible values: reboot, power-button, memmgr, memmgr-loop, memmgr-deadlock, procmgr, procmgr-reaper, svcmgr, devmgr, vfsd, logd]
 
 ["test","shutdown","--cause","procmgr-reaper"]
 ok test case=["shutdown"] cause=["procmgr-reaper"]
@@ -3387,7 +3387,7 @@ ok test case=["shutdown"] cause=["procmgr-reaper"]
 ["test","shutdown","--cause","7","--cause","7"]
 InvalidValue
 error: invalid value '7' for '--cause <CAUSE>'
-  [possible values: reboot, power-button, memmgr, procmgr, procmgr-reaper, svcmgr, devmgr, vfsd, logd]
+  [possible values: reboot, power-button, memmgr, memmgr-loop, memmgr-deadlock, procmgr, procmgr-reaper, svcmgr, devmgr, vfsd, logd]
 
 ["test","shutdown","--cause","reboot","--cause","reboot"]
 ok test case=["shutdown"] cause=["reboot","reboot"]
@@ -3401,7 +3401,7 @@ ok test case=["shutdown"] cause=["vfsd","power-button"]
 ["test","shutdown","--cause","vfsd,bogus"]
 InvalidValue
 error: invalid value 'bogus' for '--cause <CAUSE>'
-  [possible values: reboot, power-button, memmgr, procmgr, procmgr-reaper, svcmgr, devmgr, vfsd, logd]
+  [possible values: reboot, power-button, memmgr, memmgr-loop, memmgr-deadlock, procmgr, procmgr-reaper, svcmgr, devmgr, vfsd, logd]
 
 ["test","debug-port","--port"]
 InvalidValue

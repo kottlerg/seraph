@@ -239,6 +239,8 @@ fn cache_of<S: SlotStore>(arena: &Arena<S>, idx: NodeIdx) -> Option<CacheNode>
         | Node::Reclaim(_)
         | Node::Grant(_)
         | Node::Cells(_)
+        | Node::Badge(_)
+        | Node::Owned(_)
         | Node::Holder(_) => None,
     }
 }
@@ -272,6 +274,8 @@ fn run_of<S: SlotStore>(arena: &Arena<S>, idx: NodeIdx) -> Option<FreeRun>
         | Node::Reclaim(_)
         | Node::Cache(_)
         | Node::Grant(_)
+        | Node::Badge(_)
+        | Node::Owned(_)
         | Node::Cells(_)
         | Node::Holder(_) => None,
     }

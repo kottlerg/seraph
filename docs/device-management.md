@@ -337,16 +337,35 @@ IOMMU adds is its translation of the device's accesses. The bound is 10%: with t
 the lowest p50 of fsbench's 4 KiB and 64 KiB frame-path writes (`fsbench.write`, the rows whose
 samples hold block transfers;
 [services/fixtures/fsbench/README.md](../services/fixtures/fsbench/README.md#method) § Method)
-is within 10% of the same under `--iommu absent`, on both architectures, measured as
-[testing.md](testing.md#benchmarks-bench-cell) § Benchmarks describes. The largest difference
-measured is 2.2%, so the bound holds five times that, and every difference measured lies within
-the measurement's own run-to-run spread. The bound has three limits:
+is at most 10% above the same under `--iommu absent`, on both architectures, measured as
+[testing.md](testing.md#benchmarks-bench-cell) § Benchmarks describes. The bound is one-sided: it
+limits what confinement adds, and an attached set that reads lower breaks nothing. The last
+measurement, at one head, ran two sets of 5 boots per mode, the attached set first. Each cell gives
+the lowest p50 and, in brackets, the range of the five runs' p50s, in cycles (instructions under
+icount):
+
+| Mode | Size | Attached | Absent | Difference |
+|---|---|---|---|---|
+| icount, x86_64, 1 CPU | 4 KiB | 45880 (45880-54102) | 45765 (45765-50557) | +0.25% |
+| icount, x86_64, 1 CPU | 64 KiB | 785193 (785193-956229) | 757507 (757507-797145) | +3.7% |
+| icount, riscv64, 1 CPU | 4 KiB | 55432 (55432-56025) | 55431 (55431-69619) | +0.00% |
+| icount, riscv64, 1 CPU | 64 KiB | 953083 (953083-1105759) | 938320 (938320-973889) | +1.6% |
+| host, x86_64, 4 CPUs | 4 KiB | 201814 (201814-231973) | 207772 (207772-253685) | -2.9% |
+| host, x86_64, 4 CPUs | 64 KiB | 3168934 (3168934-3761611) | 3611624 (3611624-4121397) | -12.3% |
+
+Under icount, which shows the direction of the cost, every difference is an addition of at most
+3.7%. In host mode the attached set reads lower at both sizes. At 4 KiB the two ranges overlap. At
+64 KiB they overlap only between 3611624 and 3761611, so the spread does not account for the whole
+difference. The sets ran in one order, so an effect of that order is not excluded. The bound holds
+in both modes, and has three limits:
 
 - The IOMMU measured is QEMU's software model (`intel-iommu`, `riscv-iommu-pci`), which
   translates on the host. The bound says nothing of a hardware IOMMU: the cost of a hardware
   IOTLB's misses per transfer is not measured.
-- Each write's sample is dominated by the wait for the device's completion, which the host's
-  storage sets, so the comparison resolves the IOMMU's cost only to within that wait's spread.
+- Each write's sample holds the wait for the device's completion, which under QEMU is its
+  emulation of the request and a copy into the host's page cache, with no flush of the host's disk
+  ([xtask/README.md](../xtask/README.md#attached-devices) § Attached devices), so the comparison
+  resolves the IOMMU's cost only to within that wait's spread.
 - Nothing re-checks the bound. The `bench` cell gates no window that waits on a device, and host
   mode gates nothing, so a change that put devmgr or IOMMU work back on the transfer path shows
   only in review, against the rule above that a transfer makes no call to devmgr, or in a new

@@ -759,9 +759,20 @@ impl Drop for Window
         let memmgr = std::os::seraph::startup_info().memmgr_endpoint;
         // The detach is not bounded by the dump's deadline: a range left
         // attached would hold the object, and crashd's budget, for good.
-        // SAFETY: ipc_buf is the registered IPC buffer page.
-        let detached = unsafe { ipc::ipc_call(memmgr, &msg, self.ipc_buf) }
-            .is_ok_and(|r| r.label == memmgr_errors::SUCCESS);
+        // memmgr detaches at most a bounded span a call and replies the
+        // length left, so the call is made again until that is 0
+        // (services/memmgr/docs/ipc-interface.md § Label 9).
+        let detached = loop
+        {
+            // SAFETY: ipc_buf is the registered IPC buffer page.
+            match unsafe { ipc::ipc_call(memmgr, &msg, self.ipc_buf) }
+            {
+                Ok(r) if r.label == memmgr_errors::SUCCESS && r.word(0) != 0 =>
+                {}
+                Ok(r) => break r.label == memmgr_errors::SUCCESS,
+                Err(_) => break false,
+            }
+        };
         // A range memmgr did not detach stays reserved, so no later
         // reservation lands on an attached page.
         if detached

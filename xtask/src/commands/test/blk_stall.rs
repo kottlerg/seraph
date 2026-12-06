@@ -8,14 +8,19 @@
 //! (services/drivers/virtio/blk/README.md § Slow requests). Boots the default
 //! boot set headless, with a QMP socket, QEMU's gdbstub on a unix socket and
 //! QEMU's stdin on the guest UART, waits for the terminal's READY marker and
-//! the shell's prompt, then runs two rounds in the one boot, each typing a
-//! command that reads a file no boot reads, so the read reaches the disk:
+//! the shell's prompt, then runs two rounds in the one boot, each typing the
+//! name of a program no boot runs, so procmgr's reads of its binary reach the
+//! disk: a binary spans many pages, so whichever page of it an earlier read
+//! cached beside another file, the rest are read from the disk. A small file
+//! may share its page with a file read before it, and its read then reaches
+//! no disk at all.
 //!
 //! 1. **Device round**: a device that completes late. QMP
-//!    `block_set_io_throttle` limits the boot disk to one byte a second, so the
-//!    read stalls in QEMU. The driver must log the request as in flight
-//!    ([`IN_FLIGHT`]); once the host lifts the limit, it must log the request as
-//!    slow, with cause `device` and a time of at least [`STALLED_MS`].
+//!    `block_set_io_throttle` limits the boot disk to one byte a second, so a
+//!    read of the binary stalls in QEMU. The driver must log the request as in
+//!    flight ([`IN_FLIGHT`]); once the host lifts the limit, it must log the
+//!    request as slow, with cause `device` and a time of at least
+//!    [`STALLED_MS`].
 //! 2. **Interrupt round**: an interrupt that does not arrive. The host masks
 //!    vector 0 of the disk's MSI-X table through the gdbstub, so QEMU holds the
 //!    completion's message pending, and the driver must find the completed
@@ -72,15 +77,15 @@ const STALL_BPS: u64 = 1;
 /// The throttle's rate that lifts the limit.
 const NO_LIMIT: u64 = 0;
 
-/// The command of the device round: reads a file no boot reads, an init
-/// bundle's list, which the host composes the bundle from and no service of
-/// the guest opens, so the read reaches the disk. Every image holds both
-/// architectures' lists.
-const DEVICE_COMMAND: &str = "cat /config/bundle/init.x86_64.list";
+/// The command of the device round: runs `/programs/fb-charset`, a program
+/// of every image that no boot runs, so procmgr's reads of its binary reach
+/// the disk.
+const DEVICE_COMMAND: &str = "fb-charset";
 
-/// The command of the interrupt round: another file of that directory, whose
-/// data the device round did not read, so the read reaches the disk again.
-const INTERRUPT_COMMAND: &str = "cat /config/bundle/init.riscv64.list";
+/// The command of the interrupt round: runs `/programs/hello`, another
+/// program of every image that no boot runs, none of whose binary the device
+/// round read.
+const INTERRUPT_COMMAND: &str = "hello";
 
 /// The driver's line for a request still in flight 5 s after its submission.
 /// Kept in sync with `services/drivers/virtio/blk` (`STALLED_REQUEST`).

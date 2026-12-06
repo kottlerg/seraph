@@ -1691,13 +1691,13 @@ Check that the virtio-blk driver reports a request that stays in flight and find
 interrupt never arrives, on either arch. Boots the default boot set once, headless, with the QMP
 socket, QEMU's gdbstub on a unix socket and QEMU's stdin on the guest UART, with the images as the
 last pack left them, and waits up to five minutes for the terminal's `terminal: READY for
-injection` line and the shell's `$ ` prompt. Two rounds follow in the one boot; each types a
-command at the shell that reads a file no boot reads, an init bundle's list
-(`/config/bundle/init.x86_64.list`, then `/config/bundle/init.riscv64.list`, which every image
-holds and only the host reads), so the read reaches the disk:
+injection` line and the shell's `$ ` prompt. Two rounds follow in the one boot; each types at the
+shell the name of a program every image holds and no boot runs (`fb-charset`, then `hello`), so
+procmgr's reads of its binary reach the disk: a binary spans many pages, and a small file could
+share its one page with a file read before it, so that its read reached no disk:
 
 1. a device that completes late: QMP `block_set_io_throttle` limits the boot disk (`hd0`) to one
-   byte a second, so the read stalls in QEMU. The driver must log `request in flight: ` within a
+   byte a second, so a read of the binary stalls in QEMU. The driver must log `request in flight: ` within a
    minute. The host then lifts the limit, which restarts the held read, and the driver must log
    `slow request: ` with `cause=device` and `time=` of at least 5000 within 30 seconds, and the
    shell must show its prompt again;

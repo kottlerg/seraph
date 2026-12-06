@@ -222,36 +222,47 @@ next call that reaches the dead service waits for good (#1185), so the boot hang
 
 ## Setup Failure
 
-A service or driver whose setup fails (a capability it needs not delivered, an object it needs not
-created) logs the reason and ends its whole process with the voluntary exit code
-`EXIT_SETUP_FAILED` (`0x0F11`) through `ipc::setup_failure::exit`, which is `SYS_ASPACE_EXIT` from
-whichever thread fails. The line comes first, at the level [logd IPC interface §
+A setup failure (a capability a process needs not delivered, an object it needs not created) never
+waits for a change: nothing repairs it, and a thread that waits by yielding in a loop above the
+default level holds its CPU from every lower level ([Scheduler § Scheduling
+Classes](../core/kernel/docs/scheduler.md#scheduling-classes)), so on a one-CPU machine nothing
+below it runs again, logd included. devmgr, vfsd, virtio-blk, virtio-rng and virtio-input, and a
+VirtIO driver whose ring or buffer cannot be mapped for its device
+(`virtio_core::dma::map_or_exit`), log the reason and end the whole process with the voluntary
+exit code `EXIT_SETUP_FAILED` (`0x0F11`) through `ipc::setup_failure::exit`, which is
+`SYS_ASPACE_EXIT` from whichever thread fails, so a thread already started ends with the rest. The
+line comes first, at the level [logd IPC interface §
 Levels](../services/logd/docs/ipc-interface.md#levels) gives a fatal line, since the exit cannot
-log. A setup failure never waits for a change: nothing repairs it, and a thread that waits by
-yielding in a loop above the default level holds its CPU from every lower level ([Scheduler §
-Scheduling Classes](../core/kernel/docs/scheduler.md#scheduling-classes)), so on a one-CPU machine
-nothing below it runs again, logd included. A process that ends is one its supervisor can act on,
-and its end releases its endpoints' last Receive right, so a call to it fails `NoReceiver` instead
-of waiting unreceived (§ Core Set and System Death). The code is voluntary, so no supervisor
-restarts the process for it, and a restart would meet the same failure: svcmgr restarts no
-voluntary exit ([Restart Protocol § Decision
-tree](../services/svcmgr/docs/restart-protocol.md#decision-tree)), and devmgr restarts no driver
-that exited ([devmgr § Driver Restart](../services/devmgr/docs/responsibilities.md#driver-restart)).
+log. A process that ends is one its supervisor can act on, and its end releases its
+endpoints' last Receive right, so a call to it fails `NoReceiver` instead of waiting unreceived
+(§ Core Set and System Death). init's own setup failures end in its logged halt, and svcmgr's by a
+fault (a privileged halt instruction from user mode, `halt_loop` in
+`services/svcmgr/src/main.rs`).
 
-What follows the exit depends on who observes the process:
+The code is voluntary, so a supervisor restarts the process for it only where its policy restarts
+a clean exit: devmgr restarts no driver that exited ([devmgr § Driver
+Restart](../services/devmgr/docs/responsibilities.md#driver-restart)), and svcmgr restarts no
+voluntary exit of a `restart = never` or `restart = on_failure` service, but restarts a
+`restart = always` one, into the same failure, until its restart budget is spent, and then routes
+it as a permanent death ([Restart Protocol § Decision
+tree](../services/svcmgr/docs/restart-protocol.md#decision-tree)). What follows the exit depends on
+who observes the process:
 
-- **A driver** (virtio-blk, virtio-rng or virtio-input given no service endpoint): devmgr takes the
-  death from its death queues, withdraws the device and leaves it without a driver, logged, as it
-  does any driver that dies before its batch settles, and does not restart it.
+- **A driver**: devmgr takes the death from its death queues, withdraws the device and leaves it
+  without a driver, logged, as it does any driver that dies before its batch settles, and does not
+  restart it.
 - **devmgr**: every setup failure of devmgr comes before its registry serves, so before the
   handover, and no supervisor reads it. A failure before its bootstrap rounds end is a death init
   sees, which init logs as `FATAL: devmgr died in bootstrap, exit reason 0xf11` before its logged
-  halt (§ Core Set and System Death). After its rounds, init reads devmgr no more; vfsd's first call
-  to devmgr fails, vfsd ends by its own setup failure, and init's `GET_SYSTEM_ROOT_CAP` to vfsd
-  fails, which init logs as `FATAL: GET_SYSTEM_ROOT_CAP from vfsd failed` before the same halt.
-  After the handover devmgr runs no setup path: its death then, of any cause, is svcmgr's to route,
-  and devmgr's recipe (`restart = never`, `critical = yes`) makes it system death through the
-  graceful shutdown, whatever its exit code.
+  halt (§ Core Set and System Death). After its rounds, init reads devmgr no more, and the first
+  call that reaches devmgr's registry is init's own request of the block class for vfsd, before
+  vfsd starts: it fails, init logs `vfsd: devmgr refused the block class SEND` and destroys vfsd
+  unstarted, and its `GET_SYSTEM_ROOT_CAP` to vfsd then fails, which init logs as
+  `FATAL: GET_SYSTEM_ROOT_CAP from vfsd failed` before the same halt
+  ([init Bootstrap Stages](../services/init/docs/bootstrap.md)). After the handover devmgr runs no
+  setup path: its death then, of any cause, is svcmgr's to route, and devmgr's recipe
+  (`restart = never`, `critical = yes`) makes it system death through the graceful shutdown,
+  whatever its exit code.
 - **vfsd**: every setup failure of vfsd comes before it serves init, so before the handover. init's
   `GET_SYSTEM_ROOT_CAP` fails `NoReceiver`, and init logs the FATAL line above and halts.
 - **init** has no supervisor. Its own setup failure in the Handover stage, svcmgr's bootstrap

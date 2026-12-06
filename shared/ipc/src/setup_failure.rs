@@ -23,7 +23,10 @@ pub const EXIT_SETUP_FAILED: u32 = 0x0F11;
 /// the whole process from whichever thread calls it, so the death observers
 /// of its supervisor see the end and procmgr reaps it; a thread exit would
 /// leave a process alive whose other threads still run. The code is
-/// voluntary, so no supervisor restarts the process for it.
+/// voluntary, so a supervisor restarts the process only where its policy
+/// restarts a clean exit: devmgr never does, and svcmgr does for a
+/// `restart = always` service alone, which then meets the same failure
+/// until its restart budget is spent.
 pub fn exit() -> !
 {
     syscall::process_exit(EXIT_SETUP_FAILED)

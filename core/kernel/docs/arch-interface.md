@@ -207,13 +207,17 @@ pub unsafe fn map_user_group_pooled(
 /// the leaf unchanged, when `flags` asks for write or execute the grant lacks.
 /// A protect of a page of a large leaf to the rights it holds sets the leaf's
 /// A and keeps it whole; any other demotes it first, from `aso`'s demotion
-/// stack (memory-internals.md § Large Leaves).
+/// stack (memory-internals.md § Large Leaves). The `bool` beside the outcome
+/// is `true` only for a 4 KiB leaf of a pooled leaf table whose first and last
+/// entries are present and whose frame is congruent with `virt` modulo 2 MiB,
+/// the windows `SYS_MEM_PROTECT` then checks for promotion; `false` for a page
+/// of a large leaf.
 pub unsafe fn protect_user_page(
     root_virt: u64,
     virt: u64,
     flags: PageFlags,
     aso: &AddressSpaceObject,
-) -> Result<MapOutcome, PagingError>;
+) -> Result<(MapOutcome, bool), PagingError>;
 
 /// Remove the user mapping for `virt`, demoting a large leaf that maps it
 /// first, and invalidate the local-CPU TLB entry for it (`flush_page`); the
@@ -302,10 +306,11 @@ pub unsafe fn clear_user_accessed(
 /// Pass each present 4 KiB user leaf of `[start, hi)` (on RISC-V, each Svnapot
 /// group member, and each page of a large leaf, as its own page) to `on_leaf`
 /// in VA order, as its VA, its frame and its raw bits, examining at most
-/// `budget` table entries at any level, and stop at the first leaf `on_leaf`
-/// does not take. Returns the
-/// first VA not finished: that leaf's, the start of the span of the entry the
-/// budget stopped before, or `hi`. Drives `SYS_THREAD_LIST_PAGES`
+/// `budget` table entries at any level, each page of a large leaf counting as
+/// one entry, as the 4 KiB leaf it stands for would, and stop at the first
+/// leaf `on_leaf` does not take. Returns the first VA not finished: that
+/// leaf's, the start of the span of the entry the budget stopped before (the
+/// page, for a page of a large leaf), or `hi`. Drives `SYS_THREAD_LIST_PAGES`
 /// (`AddressSpace::list_pages`). The caller holds the address space's
 /// `pt_lock`.
 pub unsafe fn scan_user_leaves(

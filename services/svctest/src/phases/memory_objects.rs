@@ -129,12 +129,7 @@ const RELEASE_TIMEOUT: Duration = Duration::from_secs(60);
 /// mode of both architectures.
 const LEAF_TABLE_PAGES: u32 = 512;
 /// Pages of the object [`large_object`] seals, one grant of 64 leaf tables
-/// (128 MiB). memmgr's own view of it needs a page table for each, more than
-/// the `PT_FUND_ROUNDS` top-ups of one map (16 pages at most) and what
-/// memmgr's page-table pool holds this early in the run fund together, so
-/// memmgr maps the view only because that bound holds per leaf-table window
-/// of the map, not per map (services/memmgr/docs/memory-pool.md § Metadata
-/// Arena).
+/// (128 MiB).
 const LARGE_PAGES: u32 = 64 * LEAF_TABLE_PAGES;
 
 /// The last `u64` word of a page.
@@ -1078,13 +1073,10 @@ fn request_large(pages: u32) -> (u64, u64)
 }
 
 /// Seal one contiguous grant of [`LARGE_PAGES`], marked with the pattern,
-/// into an object: memmgr takes a span of its object zone 64 leaf tables long
-/// for its own view of the grant, most of them new this early in the run,
-/// and maps the view one leaf-table window at a time, funding each window's
-/// page tables. Every page
-/// of the object then reads back through `OBJECT_READ`, which the kernel
-/// copies from the object's frames ([`read_back`]), and once the object is released its frames
-/// leave svctest's charge.
+/// into an object, which memmgr maps nowhere. Every page of the object then
+/// reads back through `OBJECT_READ`, which the kernel copies from the
+/// object's frames ([`read_back`]), and once the object is released its
+/// frames leave svctest's charge.
 fn large_object()
 {
     let pages = u64::from(LARGE_PAGES);

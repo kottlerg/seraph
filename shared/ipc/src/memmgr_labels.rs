@@ -708,11 +708,9 @@ pub const SWAP_WANTED_WORDS: u64 = 8;
 /// `INVALID_ARGUMENT` (unknown badge, a count out of range, an id that names
 /// no grant of the caller or is named twice, a grant charged to a node
 /// handle's node, or a grant still held, mapped or retyped);
-/// `UNAUTHORIZED` (a phys-class caller); `QUOTA` (memmgr's metadata or
-/// `CSpace` is full, or its object zone holds no span of the object's pages);
-/// or `OUT_OF_MEMORY_BEST_EFFORT` (memmgr could not map its own read-only
-/// view of the frames, which every sealed object keeps). A reply that does
-/// not reach the caller undoes the seal.
+/// `UNAUTHORIZED` (a phys-class caller); or `QUOTA` (memmgr's metadata or
+/// `CSpace` is full). The seal maps nothing. A reply that does not reach the
+/// caller undoes the seal.
 /// Specified in `services/memmgr/docs/ipc-interface.md` § Label 27:
 /// `SEAL_OBJECT`.
 pub const SEAL_OBJECT: u64 = 27;

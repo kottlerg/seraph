@@ -74,7 +74,6 @@ use crate::commit::{self, CommitNeed};
 use crate::deferred::{DeferredList, RecheckBudget};
 use crate::disk::SwapSlots;
 use crate::index::{ProcessIndex, WordStore, grant_key};
-use crate::object_va::ObjectVa;
 use crate::pool::{FreePool, MAX_GRANT_RUNS};
 use crate::short_draw::{ShortDraw, Weighed};
 use crate::window::{self, FaultSpan, WindowRuns};
@@ -610,16 +609,9 @@ pub struct Ledger<S, W>
     /// keeps for its life: its page tables, its `CSpace` growth and its
     /// eviction worker ([`Self::add_own_pages`]).
     own_pages: u64,
-    /// The free spans of the zone memmgr maps its own read-only view of each
-    /// memory object's frames in ([`MemObject::runs`]).
-    object_va: ObjectVa,
-    /// The first memory object that nothing names any more and whose frames
-    /// wait for memmgr to unmap its own view of them, the others chained
-    /// through [`MemObject::owned`] ([`Self::retiring_object`]).
-    retiring: NodeIdx,
-    /// The first memory object off that list whose view memmgr has unmapped
-    /// and whose frames wait to go to the pool, the others chained the same
-    /// way ([`Self::retire_drained`]).
+    /// The first memory object that nothing names any more, whose frames wait
+    /// to go to the pool, the others chained through [`MemObject::owned`]
+    /// ([`Self::retire_drained`]).
     draining: NodeIdx,
     /// The first node handle state dropped with processes in its holder
     /// tree, whose links wait for their donation-end sends, the others
@@ -678,8 +670,6 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             zero_frames: NODE_NULL,
             zero_frame_count: 0,
             own_pages: 0,
-            object_va: ObjectVa::new(),
-            retiring: NODE_NULL,
             draining: NODE_NULL,
             released: NODE_NULL,
             records: NODE_NULL,
@@ -1937,12 +1927,12 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     }
 
     /// Whether the retire step has work: a memory object to retire
-    /// ([`Self::retiring_object`], [`Self::retire_drained`]) or a dropped
-    /// node handle state's holders ([`Self::retire_released`]).
+    /// ([`Self::retire_drained`]) or a dropped node handle state's holders
+    /// ([`Self::retire_released`]).
     #[must_use]
     pub fn retire_due(&self) -> bool
     {
-        self.retiring != NODE_NULL || self.draining != NODE_NULL || self.released != NODE_NULL
+        self.draining != NODE_NULL || self.released != NODE_NULL
     }
 
     /// Link the handle state `state`, a node handle state or a memory object,
@@ -2400,10 +2390,10 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// One batch of the teardown of the dying record keyed by `badge`
     /// ([`Self::begin_teardown`]): at most `budget.steps` steps, none begun
     /// once the quiescence checks have spent `budget.cost`, each check
-    /// costing `cost` of its run. The batch ends at a step after which a
-    /// memory object waits to retire ([`Self::retiring_object`]), so a batch
-    /// begun with none waiting queues one object at most, which the caller
-    /// retires whole before the next batch. Each step takes the head of a
+    /// costing `cost` of its run. The batch ends at the step that queues a
+    /// memory object to retire ([`Self::retire_drained`]), so a batch queues
+    /// one object at most, which the caller retires whole before the next
+    /// batch. Each step takes the head of a
     /// list, or the lowest-based region of its region tree, so the record
     /// needs no cursor, in this order: a handle state it owns
     /// ([`Self::drop_first_owned`]); a registration it made
@@ -2441,6 +2431,9 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             quiescent(run)
         };
         let mut steps = budget.steps;
+        // The head of the list of objects to retire: a step that queues one
+        // puts it there.
+        let waiting = self.draining;
         while steps > 0 && left.get() > 0
         {
             let (Some(r), Some(caps)) = (self.record(rec), self.caps(rec))
@@ -2480,7 +2473,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
                 budget::unref(&mut self.arena, r.budget);
                 return Teardown::Gone;
             }
-            if self.retiring != NODE_NULL
+            if self.draining != waiting
             {
                 break;
             }
@@ -2908,10 +2901,9 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// [`Self::unseal_object`] clears the marks, so an undone seal takes no
     /// slot. That
     /// no process can still write a frame (the
-    /// caller's quiescence check) is the caller's to establish first, and so
-    /// is memmgr's own read-only mapping of the frames, in object page order,
-    /// from `own_va`, a span of [`Self::take_object_va`]: each frame's `va`
-    /// becomes the address of its first page there ([`MemObject::runs`]).
+    /// caller's quiescence check) is the caller's to establish first. Each
+    /// frame keeps the `va` its grant carries, the caller-owned-mapping
+    /// marker: memmgr maps no object frame itself ([`MemObject::runs`]).
     ///
     /// # Errors
     /// [`SealError::NoRecord`]; [`SealError::Grants`] for no id, an id that
@@ -2926,7 +2918,6 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         rec: NodeIdx,
         region_ids: &[u64],
         key: u64,
-        own_va: u64,
     ) -> Result<NodeIdx, SealError>
     {
         let r = self.record(rec).ok_or(SealError::NoRecord)?;
@@ -2976,16 +2967,6 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             self.arena.free(obj);
             return Err(SealError::NoSlot);
         };
-        // Each frame's address in memmgr's own view, in the order of the ids.
-        let mut va = own_va;
-        for &id in region_ids
-        {
-            if let Some((idx, f)) = self.granted_frame(rec, id)
-            {
-                self.arena.set_node(idx, Node::Frame(FrameDesc { va, ..f }));
-                va = va.saturating_add(u64::from(f.page_count).saturating_mul(PAGE_SIZE));
-            }
-        }
         // The last id's frame first, each put at the head, so the list runs in
         // the order of the ids. Each link is marked as its frame leaves the
         // list, so a later detach, which re-points only the head's unsealed
@@ -3019,14 +3000,12 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// Undo the seal of the memory object `obj`, which no region attaches,
     /// whose reply did not reach its sealer `rec`: its frames go back onto
     /// the record's frame list under the region ids they had, still charged,
-    /// each with `va` the caller-owned-mapping marker a grant carries, and
-    /// their grant links lose the sealed mark, so the
-    /// sealer holds its grants as before the seal and a repeat of the call
-    /// finds them; no slot is taken. memmgr unmaps its own view of them first, and gives its span
-    /// back to the object zone ([`Self::give_object_va`]) once that unmap
-    /// holds. Returns `false`, changing nothing, when `obj` holds no live object of
-    /// `rec` or one a region attaches.
-    pub fn unseal_object(&mut self, rec: NodeIdx, obj: NodeIdx, va: u64) -> bool
+    /// each with the `va` it kept from its grant, and their grant links lose
+    /// the sealed mark, so the sealer holds its grants as before the seal and
+    /// a repeat of the call finds them; no slot is taken. Returns `false`,
+    /// changing nothing, when `obj` holds no live object of `rec` or one a
+    /// region attaches.
+    pub fn unseal_object(&mut self, rec: NodeIdx, obj: NodeIdx) -> bool
     {
         let Some(o) = self.object(obj).filter(|o| o.live && o.attached == 0)
         else
@@ -3054,7 +3033,6 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
                 self.arena
                     .set_node(link, Node::Grant(GrantLink { sealed: false, ..g }));
             }
-            self.arena.set_node(cur, Node::Frame(FrameDesc { va, ..f }));
             self.arena.set_next(cur, r.frame_head);
             r.frame_head = cur;
             cur = next;
@@ -3145,7 +3123,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// Drop the handle state of the live memory object `obj`: unindex it, so
     /// every handle carrying its key is refused from then on, and unlink it
     /// from its owner's list. An object no region attaches retires
-    /// ([`Ledger::retiring_object`]); an attached one retires when its last
+    /// ([`Ledger::retire_drained`]); an attached one retires when its last
     /// attachment goes. Returns `false`, changing nothing, when `obj` holds no
     /// live object.
     pub fn release_object(&mut self, obj: NodeIdx) -> bool
@@ -3185,60 +3163,18 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         }
     }
 
-    /// Put the memory object `obj`, which nothing names any more, on the list
-    /// of objects to retire, chained through its `owned`, which names no link
-    /// on its owner's list any more.
+    /// Put the memory object `obj`, which nothing names any more, first on
+    /// the list of objects to retire, chained through its `owned`, which
+    /// names no link on its owner's list any more ([`Self::retire_drained`]).
     fn queue_retire(&mut self, obj: NodeIdx)
     {
-        let next = self.retiring;
-        self.set_object(obj, |o| o.owned = next);
-        self.retiring = obj;
-    }
-
-    /// The first memory object nothing names any more, with the span of
-    /// memmgr's own view of its frames, `(slot, own_va, pages)`: memmgr
-    /// takes it off the list ([`Self::take_retiring`]), unmaps that span from
-    /// its address space, so no mapping of its own keeps a frame from the
-    /// quiescence check, gives the span back ([`Self::give_object_va`]), and
-    /// puts the object on the list whose frames go to the pool
-    /// ([`Self::drain_object`]). `None` when no object waits.
-    #[must_use]
-    pub fn retiring_object(&self) -> Option<(NodeIdx, u64, u64)>
-    {
-        self.object(self.retiring)?;
-        Some((
-            self.retiring,
-            self.object_va(self.retiring),
-            self.object_pages(self.retiring),
-        ))
-    }
-
-    /// Take the first memory object nothing names any more off the list of
-    /// those to retire, with the span of its view ([`Self::retiring_object`]).
-    /// memmgr unmaps that span, then hands the object to
-    /// [`Self::drain_object`].
-    pub fn take_retiring(&mut self) -> Option<(NodeIdx, u64, u64)>
-    {
-        let first = self.retiring_object()?;
-        self.retiring = self.object(first.0).map_or(NODE_NULL, |o| o.owned);
-        Some(first)
-    }
-
-    /// Put the memory object `obj`, taken off the list of those to retire
-    /// ([`Self::take_retiring`]) and its view unmapped, on the list whose
-    /// frames go to the pool ([`Self::retire_drained`]).
-    pub fn drain_object(&mut self, obj: NodeIdx)
-    {
         let next = self.draining;
-        if self.object(obj).is_some()
-        {
-            self.set_object(obj, |o| o.owned = next);
-            self.draining = obj;
-        }
+        self.set_object(obj, |o| o.owned = next);
+        self.draining = obj;
     }
 
-    /// Retire the frames of the memory objects whose view memmgr has unmapped
-    /// ([`Self::drain_object`]), at most `budget.steps` steps, none begun
+    /// Retire the frames of the memory objects nothing names any more
+    /// ([`Self::queue_retire`]), at most `budget.steps` steps, none begun
     /// once the quiescence checks have spent `budget.cost`, each check costing
     /// `cost` of its run. A step takes the first frame of the first object:
     /// the frame moves to the free pool, its charge on the object's budget
@@ -3296,45 +3232,6 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             );
         }
         taken
-    }
-
-    /// The first address of memmgr's own view of the frames of the memory
-    /// object `obj` ([`MemObject::runs`]); 0 for a slot that holds none.
-    #[must_use]
-    pub fn object_va(&self, obj: NodeIdx) -> u64
-    {
-        let mut first = None;
-        self.for_each_object_frame(obj, |_, f| {
-            first = first.or(Some(f.va));
-        });
-        first.unwrap_or(0)
-    }
-
-    /// Add the span of `pages` pages at `va` to the free spans of memmgr's
-    /// object zone, where it maps its own read-only view of each object's
-    /// frames ([`MemObject::runs`]): the zone itself when memmgr starts, and
-    /// an object's span once memmgr has unmapped it, when the object retires,
-    /// its seal is undone, or the seal is refused. `false` when
-    /// the arena has no slot for it at all, which loses the span to the zone
-    /// ([`ObjectVa::give`]).
-    pub fn give_object_va(&mut self, va: u64, pages: u64) -> bool
-    {
-        self.object_va.give(&mut self.arena, va, pages)
-    }
-
-    /// Take a span of `pages` pages of memmgr's object zone for an object
-    /// about to be sealed, its first address; `None` when no free span holds
-    /// it ([`ObjectVa::take`]).
-    pub fn take_object_va(&mut self, pages: u64) -> Option<u64>
-    {
-        self.object_va.take(&mut self.arena, pages)
-    }
-
-    /// Pages of memmgr's object zone no object holds.
-    #[must_use]
-    pub fn object_va_free(&self) -> u64
-    {
-        self.object_va.free_pages()
     }
 
     /// Whether region `len` bytes long attaching shared or private
@@ -8031,7 +7928,6 @@ mod tests
         }
         // SAFETY: the test word store grows on write.
         unsafe { l.index.add_page(&mut l.arena) };
-        assert!(l.give_object_va(OWN_VA, 4096));
         let rec = l.insert_process(1, NodeSpec::TOP).unwrap();
         let mut ids = Vec::new();
         for i in 0..n
@@ -8051,7 +7947,7 @@ mod tests
         assert!(l.release_frame_by_region(rec, ids[0], |_| false));
         let release = reads(&l) - before;
         let before = reads(&l);
-        l.seal_object(rec, &[ids[1]], 77, OWN_VA).unwrap();
+        l.seal_object(rec, &[ids[1]], 77).unwrap();
         (release, reads(&l) - before)
     }
 
@@ -8085,8 +7981,8 @@ mod tests
         }
     }
 
-    /// A memory object of the grant model: its slot, its grants' ids and
-    /// pages, and its span of the object zone.
+    /// A memory object of the grant model: its slot, and its grants' ids and
+    /// pages.
     struct ModelObject
     {
         obj: NodeIdx,
@@ -8176,16 +8072,13 @@ mod tests
                 {
                     let n = self.procs[p].grants.len().min(3);
                     let grants: Vec<(u64, u64)> = self.procs[p].grants.drain(..n).collect();
-                    let span: u64 = grants.iter().map(|g| g.1).sum();
-                    let va = l.take_object_va(span).unwrap();
                     self.next_key += 1;
                     let ids: Vec<u64> = grants.iter().map(|g| g.0).collect();
-                    let obj = l.seal_object(rec, &ids, self.next_key, va).unwrap();
+                    let obj = l.seal_object(rec, &ids, self.next_key).unwrap();
                     if rng.below(2) == 0
                     {
                         // The reply was not delivered.
-                        assert!(l.unseal_object(rec, obj, UNMAPPED));
-                        assert!(l.give_object_va(va, span));
+                        assert!(l.unseal_object(rec, obj));
                         self.procs[p].grants.extend(grants);
                     }
                     else
@@ -8322,7 +8215,7 @@ mod tests
         for seed in 1..=8u64
         {
             let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-            let mut l = object_ledger(4000);
+            let mut l = roomy_ledger(4000);
             for _ in 0..8
             {
                 // SAFETY: VecStore grows on write.
@@ -8510,7 +8403,7 @@ mod tests
     fn teardown_world(seed: u64) -> TeardownWorld
     {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-        let mut l = object_ledger(40_000);
+        let mut l = roomy_ledger(40_000);
         for _ in 0..96
         {
             // SAFETY: VecStore grows on write.
@@ -8787,6 +8680,7 @@ mod tests
                     },
                 };
                 let before = teardown_work(&w.l, VICTIM);
+                let waiting = w.l.waiting_objects().len();
                 let (mut spent, mut late) = (0, 0);
                 let released = &mut w.released;
                 let out = w.l.teardown(
@@ -8806,13 +8700,11 @@ mod tests
                 let done = before - teardown_work(&w.l, VICTIM);
                 assert!(done >= 1 && done <= budget.steps, "{done} of {budget:?}");
                 // A batch ends at the step that queues an object, and the
-                // turn's retire step retires that one whole.
-                let queued = w.l.take_retiring();
-                if let Some((obj, va, pages)) = queued
+                // turn's retire step retires the objects waiting whole.
+                let queued = w.l.waiting_objects().len() - waiting;
+                assert!(queued <= 1, "a batch queued {queued} objects");
+                if queued == 1
                 {
-                    assert_eq!(w.l.retiring_object(), None, "a batch queued two objects");
-                    assert!(w.l.give_object_va(va, pages));
-                    w.l.drain_object(obj);
                     let _ =
                         w.l.retire_drained(TeardownBudget::UNBOUNDED, |_| 0, model_quiescent);
                 }
@@ -8902,11 +8794,6 @@ mod tests
             }
             2 =>
             {
-                if let Some((obj, va, pages)) = w.l.take_retiring()
-                {
-                    assert!(w.l.give_object_va(va, pages));
-                    w.l.drain_object(obj);
-                }
                 let budget = TeardownBudget {
                     steps: 1 + rng.below(3),
                     cost: u64::MAX,
@@ -15519,7 +15406,7 @@ mod tests
                         .push_grant(rec, id, 1, id * PAGE_SIZE, UNMAPPED, NODE_NULL)
                         .unwrap();
                     id += 1;
-                    l.seal_object(rec, &[g], key, 0x10_0000).unwrap()
+                    l.seal_object(rec, &[g], key).unwrap()
                 }
                 else
                 {
@@ -15832,7 +15719,7 @@ mod tests
             .push_grant(rec, 2, 1, 0x2000, UNMAPPED, NODE_NULL)
             .unwrap();
         assert_eq!(
-            l.seal_object(rec, &[plain, charged], KEY_B, 0x10_0000),
+            l.seal_object(rec, &[plain, charged], KEY_B),
             Err(SealError::Grants)
         );
         assert!(l.granted_frame(rec, charged).is_some());
@@ -16598,51 +16485,41 @@ mod tests
         }
     }
 
-    /// The first address of the object zone the object tests give the ledger.
-    const OWN_VA: u64 = 0x11_0000_0000;
-
-    /// A roomy ledger whose object zone holds 4096 pages from [`OWN_VA`].
-    fn object_ledger(pages: u64) -> Ledger<VecStore, VecWords>
+    impl<S: SlotStore, W: WordStore> Ledger<S, W>
     {
-        let mut l = roomy_ledger(pages);
-        assert!(l.give_object_va(OWN_VA, 4096));
-        l
+        /// The memory objects waiting to retire, the next to retire first
+        /// ([`Ledger::retire_drained`]).
+        fn waiting_objects(&self) -> Vec<NodeIdx>
+        {
+            let mut objs = Vec::new();
+            let mut cur = self.draining;
+            while let Some(o) = self.object(cur)
+            {
+                objs.push(cur);
+                cur = o.owned;
+            }
+            objs
+        }
     }
 
-    /// Seal the grants `ids` of `rec` under key 77 as memmgr does: a span of
-    /// the object zone for its own view first, given back when the seal is
-    /// refused.
+    /// Seal the grants `ids` of `rec` under key 77.
     fn seal(
         l: &mut Ledger<VecStore, VecWords>,
         rec: NodeIdx,
         ids: &[u64],
     ) -> Result<NodeIdx, SealError>
     {
-        let pages: u64 = ids
-            .iter()
-            .filter_map(|&id| l.granted_frame(rec, id))
-            .map(|(_, f)| u64::from(f.page_count))
-            .sum();
-        let va = l.take_object_va(pages.max(1)).unwrap();
-        l.seal_object(rec, ids, 77, va).inspect_err(|_| {
-            assert!(l.give_object_va(va, pages.max(1)));
-        })
+        l.seal_object(rec, ids, 77)
     }
 
-    /// Retire every object waiting to, as memmgr's turn does once it has
-    /// unmapped its own view of each; returns how many retired.
+    /// Retire every object waiting to, as memmgr's retire step does; returns
+    /// how many retired.
     fn retire_waiting(
         l: &mut Ledger<VecStore, VecWords>,
         mut quiescent: impl FnMut(&FreeRun) -> bool,
     ) -> usize
     {
-        let mut n = 0;
-        while let Some((obj, va, pages)) = l.take_retiring()
-        {
-            assert!(l.give_object_va(va, pages));
-            l.drain_object(obj);
-            n += 1;
-        }
+        let n = l.waiting_objects().len();
         let _ = l.retire_drained(TeardownBudget::UNBOUNDED, |_| 0, &mut quiescent);
         assert!(!l.retire_due());
         n
@@ -16671,12 +16548,13 @@ mod tests
 
     // The defect caught: a seal that loses the order of the grants, leaves a
     // sealed frame on the sealer's frame list (where a release or a teardown
-    // would pool it under the object), drops its charge, or changes anything
-    // when it refuses.
+    // would pool it under the object), drops its charge, records an address
+    // of its own in a frame's descriptor, or changes anything when it
+    // refuses.
     #[test]
     fn a_seal_takes_the_named_grants_in_order_and_keeps_their_charge()
     {
-        let mut l = object_ledger(1000);
+        let mut l = roomy_ledger(1000);
         let (rec, ids) = granted(&mut l, 1, 3, 2);
         let charged = usage(&l, rec);
         let before = l.arena.free_count();
@@ -16689,19 +16567,10 @@ mod tests
         let obj = seal(&mut l, rec, &[ids[2], ids[0]]).unwrap();
         assert_eq!(l.find_object(77), Some(obj));
         assert_eq!(l.object_pages(obj), 4);
-        // Each frame's va is its first page's address in memmgr's own view.
-        assert_eq!(
-            l.object_frame(obj, 1),
-            Some((
-                FrameDesc {
-                    va: OWN_VA,
-                    ..first
-                },
-                1
-            ))
-        );
-        assert_eq!(l.object_frame(obj, 3).unwrap().0.va, OWN_VA + 2 * PAGE_SIZE);
-        assert_eq!(l.object_va(obj), OWN_VA);
+        // Each frame keeps its grant's descriptor, `va` the caller-owned-mapping
+        // marker: the seal maps nothing and records no address of its own.
+        assert_eq!(l.object_frame(obj, 1), Some((first, 1)));
+        assert_eq!(l.object_frame(obj, 3).unwrap().0.va, UNMAPPED);
         assert_eq!(l.object_frame(obj, 4), None);
         // The sealed grants left the frame list; the third stays there.
         assert!(l.granted_frame(rec, ids[0]).is_none() && l.granted_frame(rec, ids[2]).is_none());
@@ -16718,7 +16587,7 @@ mod tests
     #[test]
     fn only_the_sealers_account_marks_a_live_object_and_the_mark_stays()
     {
-        let mut l = object_ledger(1000);
+        let mut l = roomy_ledger(1000);
         let (sealer, ids) = granted(&mut l, 1, 3, 2);
         let other = l.insert_process(2, NodeSpec::TOP).unwrap();
         let obj = seal(&mut l, sealer, &ids[..2]).unwrap();
@@ -16739,9 +16608,7 @@ mod tests
         assert!(l.object(obj).unwrap().checkpoint);
         assert!(l.remove_region(other, reg, pool_all).is_some());
         // A released object takes no mark.
-        let fresh = l
-            .seal_object(sealer, &ids[2..], 78, OWN_VA + 8 * PAGE_SIZE)
-            .unwrap();
+        let fresh = l.seal_object(sealer, &ids[2..], 78).unwrap();
         assert!(l.release_object(fresh));
         assert!(!l.mark_checkpoint(fresh, 1));
     }
@@ -16751,15 +16618,15 @@ mod tests
     #[test]
     fn an_unsealed_object_gives_the_sealer_its_grants_back()
     {
-        let mut l = object_ledger(1000);
+        let mut l = roomy_ledger(1000);
         let (rec, ids) = granted(&mut l, 1, 2, 2);
         let other = l.insert_process(2, NodeSpec::TOP).unwrap();
         let charged = usage(&l, rec);
         let free = l.arena.free_count();
         let obj = seal(&mut l, rec, &ids).unwrap();
-        assert!(!l.unseal_object(other, obj, UNMAPPED));
-        assert!(l.unseal_object(rec, obj, UNMAPPED));
-        assert!(!l.unseal_object(rec, obj, UNMAPPED));
+        assert!(!l.unseal_object(other, obj));
+        assert!(l.unseal_object(rec, obj));
+        assert!(!l.unseal_object(rec, obj));
         assert_eq!(l.find_object(77), None);
         assert_eq!(l.arena.free_count(), free);
         assert_eq!(usage(&l, rec), charged);
@@ -16777,7 +16644,7 @@ mod tests
     #[test]
     fn an_object_retires_its_frames_once_released_and_no_longer_attached()
     {
-        let mut l = object_ledger(1000);
+        let mut l = roomy_ledger(1000);
         let (sealer, ids) = granted(&mut l, 1, 2, 4);
         let obj = seal(&mut l, sealer, &ids).unwrap();
         let other = l.insert_process(2, NodeSpec::TOP).unwrap();
@@ -16792,6 +16659,7 @@ mod tests
         assert!(l.release_object(obj));
         assert!(!l.release_object(obj));
         assert_eq!(l.find_object(77), None);
+        assert_eq!(l.waiting_objects(), Vec::new());
         assert_eq!(l.pool.free_pages(), free);
         assert_eq!(usage(&l, sealer).0, 8);
         assert_eq!(
@@ -16802,51 +16670,45 @@ mod tests
             ),
             Err(RegionError::NoObject)
         );
-        let zone = l.object_va_free();
         l.remove_region(other, reg, pool_all).unwrap();
-        // The object waits for memmgr to unmap its own view of the frames,
-        // which keeps them out of the pool until then.
-        assert_eq!(l.retiring_object(), Some((obj, OWN_VA, 8)));
+        // The last detach queues the object; its frames stay charged and out
+        // of the pool until the retire step.
+        assert_eq!(l.waiting_objects(), vec![obj]);
         assert_eq!(l.pool.free_pages(), free);
         assert_eq!(usage(&l, sealer).0, 8);
         assert_eq!(retire_waiting(&mut l, pool_all), 1);
         assert_eq!(l.pool.free_pages(), free + 8);
-        assert_eq!(l.object_va_free(), zone + 8);
         assert_eq!(usage(&l, sealer), (0, 0));
         assert_eq!(usage(&l, other), (0, 0));
         assert_eq!(l.object(obj), None);
     }
 
-    // The defect caught: an object released with no attachment, or whose
-    // last attachment goes, that pools its frames while memmgr still maps
-    // its own view of them, or that is never offered for retiring, or whose
-    // retire leaves its slot or its span of the object zone behind.
+    // The defect caught: an object released with no attachment that pools
+    // its frames before the retire step, or that is never offered for
+    // retiring, or whose retire leaves its slot or links behind; or a refused
+    // seal that queues anything.
     #[test]
-    fn an_unnamed_object_waits_for_its_own_view_to_go_before_it_retires()
+    fn an_unnamed_object_waits_for_the_retire_step()
     {
-        let mut l = object_ledger(1000);
+        let mut l = roomy_ledger(1000);
         let (sealer, ids) = granted(&mut l, 1, 2, 2);
-        let zone = l.object_va_free();
         assert_eq!(
             seal(&mut l, sealer, &[ids[0], ids[0]]),
             Err(SealError::Grants)
         );
-        assert_eq!(l.object_va_free(), zone);
+        assert!(!l.retire_due());
         let a = seal(&mut l, sealer, &ids[..1]).unwrap();
-        assert_eq!(l.object_va(a), OWN_VA);
-        assert_eq!(l.object_va_free(), zone - 2);
-        assert_eq!(l.retiring_object(), None);
+        assert_eq!(l.waiting_objects(), Vec::new());
         let free = l.pool.free_pages();
         let slots = l.arena.free_count();
         assert!(l.release_object(a));
-        assert_eq!(l.retiring_object(), Some((a, OWN_VA, 2)));
+        assert_eq!(l.waiting_objects(), vec![a]);
         assert_eq!(l.pool.free_pages(), free);
         assert_eq!(usage(&l, sealer).0, 4);
         assert_eq!(retire_waiting(&mut l, pool_all), 1);
-        assert_eq!(l.retiring_object(), None);
+        assert_eq!(l.waiting_objects(), Vec::new());
         assert_eq!(l.object(a), None);
         assert_eq!(l.pool.free_pages(), free + 2);
-        assert_eq!(l.object_va_free(), zone);
         // The object's slot, its owned link and its grant's sealed link are
         // free.
         assert_eq!(l.arena.free_count(), slots + 3);
@@ -16854,28 +16716,31 @@ mod tests
     }
 
     // The defect caught: objects waiting together that lose one another, or
-    // a retire out of turn that frees an object still mapped by memmgr.
+    // a retire that spends its steps on another object than the first
+    // waiting, so a bounded retire leaves an object half retired out of turn.
     #[test]
     fn objects_waiting_to_retire_go_one_by_one_in_turn()
     {
-        let mut l = object_ledger(1000);
+        let mut l = roomy_ledger(1000);
         let (sealer, ids) = granted(&mut l, 1, 3, 1);
         let objs: Vec<NodeIdx> = ids
             .iter()
-            .map(|&id| {
-                let va = l.take_object_va(1).unwrap();
-                l.seal_object(sealer, &[id], 77 + id, va).unwrap()
-            })
+            .map(|&id| l.seal_object(sealer, &[id], 77 + id).unwrap())
             .collect();
         let free = l.pool.free_pages();
         l.remove_process(1, pool_all, |_| {}).unwrap();
-        let first = l.retiring_object().unwrap().0;
-        assert!(objs.contains(&first));
-        // Taken off the list, the first leaves the others waiting.
-        let (_, va, pages) = l.take_retiring().unwrap();
-        assert_ne!(l.retiring_object().map(|o| o.0), Some(first));
-        assert!(l.give_object_va(va, pages));
-        l.drain_object(first);
+        let waiting = l.waiting_objects();
+        assert_eq!(waiting.len(), 3);
+        assert!(objs.iter().all(|o| waiting.contains(o)));
+        // Two steps retire the first object's one frame and then the object.
+        let budget = TeardownBudget {
+            steps: 2,
+            cost: u64::MAX,
+        };
+        assert_eq!(l.retire_drained(budget, |_| 0, pool_all), 2);
+        assert_eq!(l.object(waiting[0]), None);
+        assert_eq!(l.waiting_objects(), waiting[1..]);
+        assert_eq!(l.pool.free_pages(), free + 1);
         assert_eq!(retire_waiting(&mut l, pool_all), 2);
         assert!(objs.iter().all(|&o| l.object(o).is_none()));
         assert_eq!(l.pool.free_pages(), free + 3);
@@ -16905,7 +16770,7 @@ mod tests
         let faulter = (2..64)
             .find(|&k| Stripes::of(k) != Stripes::of(sealer))
             .unwrap();
-        let mut l = object_ledger(1000);
+        let mut l = roomy_ledger(1000);
         let (rec, ids) = granted(&mut l, sealer, 1, 4);
         let obj = seal(&mut l, rec, &ids).unwrap();
         let other = l.insert_process(faulter, NodeSpec::TOP).unwrap();
@@ -17001,7 +16866,7 @@ mod tests
     #[test]
     fn a_copy_in_a_shared_attachment_is_promised_first_and_released_exactly()
     {
-        let mut l = object_ledger(1000);
+        let mut l = roomy_ledger(1000);
         let (sealer, ids) = granted(&mut l, 1, 1, 4);
         let obj = seal(&mut l, sealer, &ids).unwrap();
         let rec = l.insert_process(2, NodeSpec::TOP).unwrap();
@@ -17056,7 +16921,7 @@ mod tests
     #[test]
     fn a_sealers_death_drops_its_objects_whose_frames_wait_for_the_last_attachment()
     {
-        let mut l = object_ledger(1000);
+        let mut l = roomy_ledger(1000);
         let (sealer, ids) = granted(&mut l, 1, 1, 4);
         let obj = seal(&mut l, sealer, &ids).unwrap();
         let node = l.record(sealer).unwrap().budget;
@@ -17089,7 +16954,7 @@ mod tests
     #[test]
     fn an_attachment_is_charged_its_length_and_only_a_private_one_promises_its_pages()
     {
-        let mut l = object_ledger(1000);
+        let mut l = roomy_ledger(1000);
         let (sealer, ids) = granted(&mut l, 1, 1, 16);
         let obj = seal(&mut l, sealer, &ids).unwrap();
         let rec = l.insert_process(2, NodeSpec::TOP).unwrap();
@@ -17143,7 +17008,7 @@ mod tests
     #[test]
     fn a_private_attachment_needs_the_max_and_the_promise_and_a_shared_one_the_max()
     {
-        let mut l = object_ledger(1000);
+        let mut l = roomy_ledger(1000);
         let rec = l.insert_process(1, spec_max(600)).unwrap();
         let big = 2000 * PAGE_SIZE;
         assert_eq!(
@@ -17186,7 +17051,7 @@ mod tests
     fn span_world(seed: u64) -> SpanWorld
     {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-        let mut l = object_ledger(40_000);
+        let mut l = roomy_ledger(40_000);
         for _ in 0..96
         {
             // SAFETY: VecStore grows on write.
@@ -17448,7 +17313,7 @@ mod tests
     #[test]
     fn an_attachment_is_never_evicted_resized_or_discarded()
     {
-        let mut l = object_ledger(1000);
+        let mut l = roomy_ledger(1000);
         let rec = l.insert_process(1, NodeSpec::TOP).unwrap();
         let zero = new_zero_frame(&mut l);
         let reg = l
@@ -17479,7 +17344,7 @@ mod tests
     #[test]
     fn an_attachment_lies_inside_a_live_object()
     {
-        let mut l = object_ledger(1000);
+        let mut l = roomy_ledger(1000);
         let (rec, ids) = granted(&mut l, 1, 1, 4);
         let obj = seal(&mut l, rec, &ids).unwrap();
         let zero = new_zero_frame(&mut l);
@@ -17510,9 +17375,9 @@ mod tests
         .unwrap();
     }
 
-    // The defect caught: a bound that lets an object frame's leaves, with
-    // memmgr's own view and a receive thread's pin on every CPU, or a zero
-    // frame's, reach the kernel's per-frame count ceiling, 2^31 - 1
+    // The defect caught: a bound that lets an object frame's leaves, with a
+    // receive thread's pin on every CPU, or a zero frame's, reach the
+    // kernel's per-frame count ceiling, 2^31 - 1
     // (core/kernel/docs/memory-internals.md § Frame Map Table), so that one
     // attacher could make another's read fail. The pins are bounded by
     // `boot_protocol::MAX_CPUS` (8192), which this crate does not depend on.
@@ -17520,8 +17385,8 @@ mod tests
     fn the_bounds_keep_a_frame_below_the_kernel_ceiling()
     {
         const {
-            // An object frame: its attachments, the own view, the pins.
-            assert!(OBJECT_MAX_ATTACHMENTS + 1 + 8192 < (1 << 31) - 1);
+            // An object frame: its attachments and the pins.
+            assert!(OBJECT_MAX_ATTACHMENTS + 8192 < (1 << 31) - 1);
             // A zero frame: its span's pages and the pins.
             assert!(ZERO_FRAME_SPAN + 8192 < (1 << 31) - 1);
         }
@@ -17535,7 +17400,7 @@ mod tests
     #[test]
     fn no_attachment_maps_a_frame_past_the_bound()
     {
-        let mut l = object_ledger(1000);
+        let mut l = roomy_ledger(1000);
         let (rec, ids) = granted(&mut l, 1, 1, 4);
         let obj = seal(&mut l, rec, &ids).unwrap();
         l.set_object(obj, |o| o.attached = OBJECT_MAX_ATTACHMENTS - 1);
@@ -17618,7 +17483,7 @@ mod tests
     #[test]
     fn only_an_unused_zero_frame_is_removed()
     {
-        let mut l = object_ledger(1000);
+        let mut l = roomy_ledger(1000);
         let rec = l.insert_process(1, NodeSpec::TOP).unwrap();
         let oldest = new_zero_frame(&mut l);
         let middle = new_zero_frame(&mut l);

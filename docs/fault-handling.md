@@ -866,7 +866,8 @@ itself (§ Label 20: `ATTACH_PROCESS` there). The pieces are:
   process's text is otherwise an attachment of its binary's image object, which the binary's other
   instances share ([services/procmgr/README.md](../services/procmgr/README.md#image-sharing)
   § Image Sharing). A page of a memory-object attachment that maps its object's frame is refused,
-  since memmgr's own view maps every object frame, and one the process has not touched is not
+  since memmgr maps an executable attachment's object frames with the shared-text mark and any
+  other attachment's through a Map-only capability, and one the process has not touched is not
   present and refused with `InvalidAddress`; the debugger asks procmgr's `MAKE_PRIVATE` to give
   the page a copy of its own first, which maps it, and the write then patches the process alone
   ([services/memmgr/docs/memory-pool.md](../services/memmgr/docs/memory-pool.md#memory-objects)

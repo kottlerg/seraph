@@ -24,7 +24,8 @@ mod io;
 use ipc::serve::{Reply, next_request};
 use ipc::{IpcMessage, blk_labels, devmgr_labels, memmgr_errors, memmgr_labels};
 use std::os::seraph::{StartupInfo, reserve_pages, startup_info};
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use syscall_abi::PAGE_SIZE;
 use virtio_blk::{
     Caller, Geometry, Grants, IoOutcome, Placement, Post, Region, RegionAccess, RegionId,
@@ -606,6 +607,9 @@ pub struct BlkRuntime<'a>
     /// delivery it acknowledged and each interrupt its timed ISR read finds
     /// ([`start_isr_thread`]); the request path waits on it.
     pub completion: u64,
+    /// When the interrupt-service thread last signalled `completion`, which
+    /// it records before each signal; a slow request's line reads it.
+    pub relays: Arc<io::Relays>,
     /// Un-badged `SEND_GRANT` cap on this driver's service endpoint;
     /// kept so `handle_register_partition` can `cap_derive_badge` per-
     /// partition badged caps from it. The kernel rejects re-badging
@@ -639,12 +643,14 @@ pub struct BlkRuntime<'a>
 /// [`virtio_core::isr::serve_interrupts`] over `irq_notification`, the
 /// notification bound to the device's `interrupt`: it acknowledges every
 /// delivery of a wired line at once, a request in flight or not, and signals
-/// `completion` for the request path. Returns whether the thread started.
+/// `completion` for the request path, recording each signal's time in
+/// `relays` first. Returns whether the thread started.
 fn start_isr_thread(
     transport: PciTransport,
     interrupt: DeviceInterrupt,
     irq_notification: u64,
     completion: u64,
+    relays: Arc<io::Relays>,
 ) -> bool
 {
     std::thread::Builder::new()
@@ -654,6 +660,7 @@ fn start_isr_thread(
                 interrupt,
                 irq_notification,
                 || {
+                    relays.stamp();
                     let _ = syscall::notification_send(completion, 1);
                 },
                 isr_first_delivery,
@@ -784,6 +791,21 @@ struct Transfer
     sector: u64,
     block_count: u64,
     badge: u64,
+}
+
+/// Log `transfer` while it is still in flight `so_far` after its submission,
+/// once it has been for [`virtio_blk::STALLED_REQUEST`] (README § Slow
+/// requests).
+fn log_in_flight(transfer: &Transfer, so_far: Duration)
+{
+    std::os::seraph::log!(
+        warn: "request in flight: {} blocks={} sector={} badge={:#x} time={} ms",
+        transfer.dir.name(),
+        transfer.block_count,
+        transfer.sector,
+        transfer.badge,
+        so_far.as_millis()
+    );
 }
 
 /// Log `transfer` when its `timing` reached [`virtio_blk::SLOW_REQUEST`]
@@ -1355,16 +1377,21 @@ fn region_transfer(
         badge: msg.badge,
     };
     let submitted = Instant::now();
+    let mut device = io::Device {
+        vq: &mut *rt.vq,
+        transport: rt.transport,
+        queue_notify_off: rt.queue_notify_off,
+        completion: rt.completion,
+        relays: &rt.relays,
+    };
     let (outcome, waits) = io::submit_and_wait(
         rt.layout,
         dir,
         sector,
         data_addr,
         data_len,
-        rt.vq,
-        rt.transport,
-        rt.queue_notify_off,
-        rt.completion,
+        &mut device,
+        |so_far| log_in_flight(&transfer, so_far),
     );
     let ended = Instant::now();
     if outcome == IoOutcome::Lost
@@ -1625,10 +1652,15 @@ fn sweep(set: u64, sweep_ep: u64)
 /// Bind the device's `interrupt` to a new notification and start the
 /// interrupt-service thread over it, with a copy of the register window at
 /// `window_va` laid out as `layout` says; returns the completion notification
-/// the thread signals. Exits on any failure, since the driver cannot wait for
-/// its device without it.
-fn start_interrupts(interrupt: DeviceInterrupt, window_va: u64, layout: &RegisterLayout) -> u64
+/// the thread signals and the record of its signals. Exits on any failure,
+/// since the driver cannot wait for its device without it.
+fn start_interrupts(
+    interrupt: DeviceInterrupt,
+    window_va: u64,
+    layout: &RegisterLayout,
+) -> (u64, Arc<io::Relays>)
 {
+    let relays = Arc::new(io::Relays::new());
     let irq_notification = create_notification("IRQ notification");
     let completion = create_notification("completion notification");
     if let Err(e) = syscall::irq_register(interrupt.cap(), irq_notification, interrupt.mode())
@@ -1645,6 +1677,7 @@ fn start_interrupts(interrupt: DeviceInterrupt, window_va: u64, layout: &Registe
         interrupt,
         irq_notification,
         completion,
+        Arc::clone(&relays),
     )
     {
         std::os::seraph::log!(error: "interrupt-service thread not started");
@@ -1657,7 +1690,7 @@ fn start_interrupts(interrupt: DeviceInterrupt, window_va: u64, layout: &Registe
     {
         let _ = syscall::irq_ack(cap);
     }
-    completion
+    (completion, relays)
 }
 
 /// Create a notification object; exits, logging `what`, when it cannot be
@@ -1770,7 +1803,7 @@ fn main() -> !
         .set_status(STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK);
 
     // Set up interrupt-driven completion.
-    let completion = start_interrupts(interrupt, window_va, &layout);
+    let (completion, relays) = start_interrupts(interrupt, window_va, &layout);
 
     // Set up I/O buffer (driver-owned page hosting request header at offset
     // 0 and status byte at offset 1024). Data segments live in the regions
@@ -1792,6 +1825,7 @@ fn main() -> !
         transport: &transport,
         queue_notify_off,
         completion,
+        relays,
         service_ep: caps.service_ep,
         dma_ep: caps.dma_ep,
         grants: Grants::new(),

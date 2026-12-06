@@ -920,6 +920,7 @@ options it takes:
 | `secureboot` | x86_64 (4), riscv64 (4) | init | usertest | none |
 | `hotplug` | x86_64 (4), riscv64 (3) | init | host run | none |
 | `storage-roles` | x86_64 (4), riscv64 (4) | init | usertest | none |
+| `blk-stall` | x86_64 (1), riscv64 (1) | init | usertest | none |
 
 Before a case runs, `test` checks that the case runs on the architecture, that the sysroot was built
 for it, and that the recorded harness is the case's bundle (`ktest` for `kaslr`, `pstore` and `cet`,
@@ -1683,6 +1684,45 @@ cargo xtask test storage-roles [--arch x86_64|riscv64] [--cpus N] [--mem MIB]
 
 See [docs/testing.md](../docs/testing.md#storage-roles-storage-roles-case) § Storage roles for what
 each boot covers.
+
+#### The `blk-stall` case
+
+Check that the virtio-blk driver reports a request that stays in flight and finds a completion whose
+interrupt never arrives, on either arch. Boots the default boot set once, headless, with the QMP
+socket, QEMU's gdbstub on a unix socket and QEMU's stdin on the guest UART, with the images as the
+last pack left them, and waits up to five minutes for the terminal's `terminal: READY for
+injection` line and the shell's `$ ` prompt. Two rounds follow in the one boot; each types at the
+shell the name of a program every image holds and no boot runs (`fb-charset`, then `hello`), so
+procmgr's reads of its binary reach the disk: a binary spans many pages, and a small file could
+share its one page with a file read before it, so that its read reached no disk:
+
+1. a device that completes late: QMP `block_set_io_throttle` limits the boot disk (`hd0`) to one
+   byte a second, so a read of the binary stalls in QEMU. The driver must log `request in flight: `
+   within a minute. The host then lifts the limit, which restarts the held read, and the driver
+   must log `slow request: ` with `cause=device` and `time=` of at least 5000 within 30 seconds,
+   and the shell must show its prompt again;
+2. an interrupt that does not arrive: the host reads the virtio-blk function's BAR 1 address from
+   QMP `query-pci` (QEMU's modern virtio-pci puts the MSI-X table at its start, one 16-byte entry
+   per vector, and the driver uses vector 0), and sets the mask bit of vector 0 through the
+   gdbstub (physical memory mode, a write to the entry's Vector Control word), so QEMU holds the
+   completion's message pending. The driver must find the completed request by its check of the
+   used ring and log `slow request: ` with `cause=interrupt` within a minute. The host then
+   clears the mask bit, QEMU delivers the held message, and the shell must show its prompt again
+   within 30 seconds.
+
+A `request lost` line of the driver, QEMU's exit, or a missing line within its bound fails the
+case, and the failure names what was awaited and its bound. The case needs the single-disk layout
+(`cargo xtask mkdisk --arch A`): it refuses images in the split-data layout before it boots, and
+fails when `query-pci` shows more than one virtio-blk function. It kills QEMU whatever the outcome.
+It requires a populated sysroot:
+
+```sh
+cargo xtask build [--arch x86_64|riscv64]
+cargo xtask test blk-stall [--arch x86_64|riscv64] [--cpus N] [--mem MIB]
+```
+
+See [docs/testing.md](../docs/testing.md#block-stall-blk-stall-case) § Block stall for what each
+round covers.
 
 ---
 

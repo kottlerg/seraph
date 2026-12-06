@@ -83,8 +83,9 @@ procmgr/
   are fresh pages memmgr allocates to the child, filled by copying the file's
   bytes in, so no other process maps those frames; a debugger's text write
   (`SYS_THREAD_WRITE_MEM` with `THREAD_MEM_TEXT`) patches such a page, while
-  the kernel refuses it on a frame mapped more than once, as a shared page's
-  is, until `MAKE_PRIVATE` gives the child a copy of its own. Each page a
+  the kernel refuses it on a frame mapped more than once or marked as shared
+  text, as a shared page's is, until `MAKE_PRIVATE` gives the child a copy of
+  its own. Each page a
   child loads private is
   mapped through a copy of its cap derived to the segment's protection
   (`derive_memory_for_prot`): text through Map and Execute, writable data

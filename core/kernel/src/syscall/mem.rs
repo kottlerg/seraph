@@ -1080,7 +1080,7 @@ pub fn sys_memory_split(tf: UserFrame) -> Result<u64, SyscallError>
     let parent_deriv_parent = unsafe {
         (*caller_cspace)
             .slot(memory_idx)
-            .and_then(|s| s.deriv_parent)
+            .and_then(|s| s.deriv_parent.get())
     };
     if let Some(grandparent) = parent_deriv_parent
     {
@@ -1320,7 +1320,7 @@ pub fn sys_memory_merge(tf: UserFrame) -> Result<u64, SyscallError>
     };
     let parent_dp = match parent_deriv
     {
-        Ok(s) => s.deriv_parent,
+        Ok(s) => s.deriv_parent.get(),
         Err(e) =>
         {
             release_locks();
@@ -1329,7 +1329,7 @@ pub fn sys_memory_merge(tf: UserFrame) -> Result<u64, SyscallError>
     };
     let tail_dp = match tail_deriv
     {
-        Ok(s) => s.deriv_parent,
+        Ok(s) => s.deriv_parent.get(),
         Err(e) =>
         {
             release_locks();

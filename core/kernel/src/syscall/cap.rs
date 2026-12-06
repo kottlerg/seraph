@@ -96,9 +96,9 @@ pub(super) unsafe fn revalidate_src_under_lock(
     // SAFETY: caller contract.
     let slot = unsafe { (*cspace).slot(syscall::cap_handle_index(handle)) }
         .ok_or(SyscallError::InvalidCapability)?;
-    if slot.tag == crate::cap::slot::CapTag::Null
+    if slot.tag() == crate::cap::slot::CapTag::Null
         || slot.generation() != syscall::cap_handle_gen(handle)
-        || slot.object != Some(object)
+        || slot.object() != Some(object)
     {
         return Err(SyscallError::InvalidCapability);
     }
@@ -1130,8 +1130,9 @@ pub fn sys_cap_create_thread(tf: UserFrame) -> Result<u64, SyscallError>
     // SAFETY: caller_cspace validated non-null above.
     let as_slot = unsafe { super::lookup_cap(caller_cspace, as_idx, AsRights::MAP) }?;
     // The pinned object pointer: what the TCB binds below and what the
-    // post-registration revalidation compares against (`as_slot` is a
-    // snapshot taken under the CSpace lock; the slot itself may change).
+    // post-registration revalidation compares against (`as_slot` is the
+    // snapshot `lookup_cap` read in the slot's read section, or under the
+    // CSpace lock on its fallback; the slot itself may change).
     let as_object = as_slot.object;
     let as_ptr = {
         use crate::cap::object::AddressSpaceObject;
@@ -1741,8 +1742,9 @@ pub fn sys_cap_copy(tf: UserFrame) -> Result<u64, SyscallError>
     // the source's revoke reach for good. Every occupied→free transition
     // holds the lock, so neither can interleave once the source
     // revalidates. dest_slot_idx == 0 allocates a free slot; otherwise the
-    // cap is placed at the caller-chosen index. The badge write and the
-    // handle read share the insert's critical section.
+    // cap is placed at the caller-chosen index. The insert writes the badge
+    // with the rest of the slot, and the handle read shares its critical
+    // section.
     crate::cap::DERIVATION_LOCK.write_lock();
     // SAFETY: caller_cspace validated non-null above; DERIVATION_LOCK held.
     if let Err(e) = unsafe { revalidate_src_under_lock(caller_cspace, src_handle, src_object) }
@@ -1762,12 +1764,12 @@ pub fn sys_cap_copy(tf: UserFrame) -> Result<u64, SyscallError>
         reason = "every access is to the destination CSpace, whose held lock serialises its slots"
     )]
     // SAFETY: dest_cs_ptr is live (as above), and its held lock serialises
-    // the insert, the badge write, and the handle read.
+    // the insert and the handle read.
     let insert_res = unsafe {
         let r: Result<u32, crate::cap::cspace::CapError> = if dest_slot_idx == 0
         {
             (*dest_cs_ptr)
-                .insert_cap(src_tag, effective_rights, new_object)
+                .insert_cap(src_tag, effective_rights, src_badge, new_object)
                 .map(core::num::NonZeroU32::get)
         }
         else
@@ -1775,15 +1777,15 @@ pub fn sys_cap_copy(tf: UserFrame) -> Result<u64, SyscallError>
             // insert_cap_at returns () on success; the destination index is the
             // caller-supplied (non-zero) dest_slot_idx.
             (*dest_cs_ptr)
-                .insert_cap_at(dest_slot_idx, src_tag, effective_rights, new_object)
+                .insert_cap_at(
+                    dest_slot_idx,
+                    src_tag,
+                    effective_rights,
+                    src_badge,
+                    new_object,
+                )
                 .map(|()| dest_slot_idx)
         };
-        if let Ok(idx) = r
-            && src_badge != 0
-            && let Some(new_slot) = (*dest_cs_ptr).slot_mut(idx)
-        {
-            new_slot.badge = src_badge;
-        }
         // The index is non-zero: auto-allocation returns a non-zero slot and
         // the explicit path used a non-zero dest_slot_idx.
         r.and_then(|idx| {
@@ -1894,8 +1896,8 @@ pub fn sys_cap_derive(tf: UserFrame) -> Result<u64, SyscallError>
     // out by a sibling, and a move carries whatever derivation position it
     // finds — the cap would leave the source's revoke reach for good. Every
     // occupied→free transition holds the lock, so neither can interleave
-    // once the source revalidates. The badge write and the handle read share
-    // the insert's critical section.
+    // once the source revalidates. The insert writes the badge with the rest
+    // of the slot, and the handle read shares its critical section.
     crate::cap::DERIVATION_LOCK.write_lock();
     // SAFETY: caller_cspace validated non-null above; DERIVATION_LOCK held.
     if let Err(e) = unsafe { revalidate_src_under_lock(caller_cspace, src_handle, src_object) }
@@ -1915,15 +1917,9 @@ pub fn sys_cap_derive(tf: UserFrame) -> Result<u64, SyscallError>
         reason = "every access is to the caller's CSpace, whose held lock serialises its slots"
     )]
     // SAFETY: caller_cspace is live (as above), and its held lock serialises
-    // the insert, the badge write, and the handle read.
+    // the insert and the handle read.
     let insert_res = unsafe {
-        let r = (*caller_cspace).insert_cap(src_tag, effective_rights, new_object);
-        if let Ok(idx) = r
-            && src_badge != 0
-            && let Some(new_slot) = (*caller_cspace).slot_mut(idx.get())
-        {
-            new_slot.badge = src_badge;
-        }
+        let r = (*caller_cspace).insert_cap(src_tag, effective_rights, src_badge, new_object);
         r.map(|idx| (idx, (*caller_cspace).cap_handle(idx)))
     };
     // SAFETY: caller_cspace is live (as above).
@@ -2042,8 +2038,8 @@ pub fn sys_cap_derive_badge(tf: UserFrame) -> Result<u64, SyscallError>
     // out by a sibling, and a move carries whatever derivation position it
     // finds — the cap would leave the source's revoke reach for good. Every
     // occupied→free transition holds the lock, so neither can interleave
-    // once the source revalidates. The badge write and the handle read share
-    // the insert's critical section.
+    // once the source revalidates. The insert writes the badge with the rest
+    // of the slot, and the handle read shares its critical section.
     crate::cap::DERIVATION_LOCK.write_lock();
     // SAFETY: caller_cspace validated non-null above; DERIVATION_LOCK held.
     if let Err(e) = unsafe { revalidate_src_under_lock(caller_cspace, src_handle, src_object) }
@@ -2063,14 +2059,9 @@ pub fn sys_cap_derive_badge(tf: UserFrame) -> Result<u64, SyscallError>
         reason = "every access is to the caller's CSpace, whose held lock serialises its slots"
     )]
     // SAFETY: caller_cspace is live (as above), and its held lock serialises
-    // the insert, the badge write, and the handle read.
+    // the insert and the handle read.
     let insert_res = unsafe {
-        let r = (*caller_cspace).insert_cap(src_tag, effective_rights, new_object);
-        if let Ok(idx) = r
-            && let Some(new_slot) = (*caller_cspace).slot_mut(idx.get())
-        {
-            new_slot.badge = badge_value;
-        }
+        let r = (*caller_cspace).insert_cap(src_tag, effective_rights, badge_value, new_object);
         r.map(|idx| (idx, (*caller_cspace).cap_handle(idx)))
     };
     // SAFETY: caller_cspace is live (as above).
@@ -2169,7 +2160,7 @@ unsafe fn resolve_delete_target(
     // SAFETY: caller contract.
     match unsafe { (*caller_cspace).slot(slot_idx) }
     {
-        Some(slot) if slot.tag != crate::cap::slot::CapTag::Null =>
+        Some(slot) if slot.tag() != crate::cap::slot::CapTag::Null =>
         {
             // Reject a stale handle to a recycled slot (#349). Must not fall to
             // the idempotent Null arm below — that would silently succeed
@@ -2192,7 +2183,7 @@ unsafe fn resolve_delete_target(
                 );
             }
             if let Some(expected) = expected
-                && slot.object != Some(expected)
+                && slot.object() != Some(expected)
             {
                 return Err(Ok(0));
             }
@@ -2204,12 +2195,12 @@ unsafe fn resolve_delete_target(
             {
                 return Err(Err(SyscallError::InvalidState));
             }
-            let Some(obj) = slot.object
+            let Some(obj) = slot.object()
             else
             {
                 return Err(Err(SyscallError::InvalidCapability));
             };
-            Ok((obj, slot.deriv_parent))
+            Ok((obj, slot.deriv_parent.get()))
         }
         // Slot was Null on entry, or was cleared by a concurrent
         // revoke_subtree_batch / delete before we acquired the lock. Idempotent.
@@ -2453,7 +2444,7 @@ pub fn sys_cap_revoke(tf: UserFrame) -> Result<u64, SyscallError>
             // handle's generation no longer matches).
             let cs = unsafe { &*caller_cspace };
             cs.slot(slot_idx).is_some_and(|slot| {
-                slot.tag != crate::cap::slot::CapTag::Null
+                slot.tag() != crate::cap::slot::CapTag::Null
                     && slot.generation() == syscall::cap_handle_gen(slot_handle)
             })
         };
@@ -2479,8 +2470,8 @@ pub fn sys_cap_revoke(tf: UserFrame) -> Result<u64, SyscallError>
             // DERIVATION_LOCK.
             let already = unsafe {
                 (*caller_cspace)
-                    .slot_mut(slot_idx)
-                    .is_none_or(|slot| slot.pinned())
+                    .slot(slot_idx)
+                    .is_none_or(crate::cap::slot::CapabilitySlot::pinned)
             };
             if already
             {
@@ -2571,7 +2562,7 @@ const MAX_REVOKE_BATCHES: u32 = 1 << 20;
 unsafe fn pin_slot(cspace: *mut crate::cap::cspace::CSpace, slot_idx: u32)
 {
     // SAFETY: caller contract.
-    if let Some(slot) = unsafe { (*cspace).slot_mut(slot_idx) }
+    if let Some(slot) = unsafe { (*cspace).slot(slot_idx) }
     {
         slot.pin();
     }
@@ -2586,7 +2577,7 @@ unsafe fn pin_slot(cspace: *mut crate::cap::cspace::CSpace, slot_idx: u32)
 unsafe fn unpin_slot(cspace: *mut crate::cap::cspace::CSpace, slot_idx: u32)
 {
     // SAFETY: caller contract.
-    if let Some(slot) = unsafe { (*cspace).slot_mut(slot_idx) }
+    if let Some(slot) = unsafe { (*cspace).slot(slot_idx) }
     {
         slot.unpin();
     }
@@ -2695,7 +2686,7 @@ pub fn sys_cap_move(tf: UserFrame) -> Result<u64, SyscallError>
         // SAFETY: caller_cspace validated non-null above.
         let cs = unsafe { &*caller_cspace };
         let slot = cs.slot(src_idx).ok_or(SyscallError::InvalidCapability)?;
-        if slot.tag == crate::cap::slot::CapTag::Null
+        if slot.tag() == crate::cap::slot::CapTag::Null
             || slot.generation() != syscall::cap_handle_gen(src_handle)
         {
             return Err(SyscallError::InvalidCapability);
@@ -3193,7 +3184,9 @@ pub fn sys_cap_info(tf: UserFrame) -> Result<u64, SyscallError>
             // SAFETY: caller_cspace is live (as above), and its held lock
             // serialises the slot read.
             let held = unsafe { (*caller_cspace).slot(index) }.is_some_and(|s| {
-                s.tag != CapTag::Null && s.generation() == generation && s.object == Some(header)
+                s.tag() != CapTag::Null
+                    && s.generation() == generation
+                    && s.object() == Some(header)
             });
             let count = held.then(|| {
                 // SAFETY: `header` is the object the pin holds live.

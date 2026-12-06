@@ -21,7 +21,7 @@
 use core::num::NonZeroU32;
 
 use super::cspace::{CSpace, L2_SIZE};
-use super::derivation::{link_child, resolve_slot_mut, truncate_dead_link, unlink_node};
+use super::derivation::{link_child, resolve_slot, truncate_dead_link, unlink_node};
 use super::slot::{CSpaceId, SlotId};
 
 /// Maximum drain steps per `DERIVATION_LOCK` hold while draining a dying
@@ -224,11 +224,11 @@ unsafe fn examine(dying: Dying, st: &mut DrainState)
     let in_forest = index.is_some_and(|i| {
         // SAFETY: DERIVATION_LOCK held (caller contract). A Null slot does not
         // resolve (the occupancy gate) and has no derivation links.
-        unsafe { resolve_slot_mut(dying.slot(i)) }.is_some_and(|s| {
-            s.deriv_parent.is_some()
-                || s.deriv_first_child.is_some()
-                || s.deriv_prev_sibling.is_some()
-                || s.deriv_next_sibling.is_some()
+        unsafe { resolve_slot(dying.slot(i)) }.is_some_and(|s| {
+            s.deriv_parent.get().is_some()
+                || s.deriv_first_child.get().is_some()
+                || s.deriv_prev_sibling.get().is_some()
+                || s.deriv_next_sibling.get().is_some()
         })
     });
     if in_forest
@@ -262,7 +262,7 @@ unsafe fn step(
     let x = dying.slot(x_index);
     // SAFETY: DERIVATION_LOCK held (caller contract).
     let Some((parent, head)) =
-        (unsafe { resolve_slot_mut(x) }).map(|s| (s.deriv_parent, s.deriv_first_child))
+        (unsafe { resolve_slot(x) }).map(|s| (s.deriv_parent.get(), s.deriv_first_child.get()))
     else
     {
         // A foreign revoke freed `x` between holds; the scan examines its
@@ -273,7 +273,7 @@ unsafe fn step(
     if let Some(p) = parent
         && dying.holds(p)
         // SAFETY: DERIVATION_LOCK held (caller contract).
-        && let Some(p_head) = unsafe { resolve_slot_mut(p) }.map(|s| s.deriv_first_child)
+        && let Some(p_head) = unsafe { resolve_slot(p) }.map(|s| s.deriv_first_child.get())
     {
         if p_head.is_none()
         {
@@ -325,7 +325,7 @@ unsafe fn step(
         return None;
     };
     // SAFETY: DERIVATION_LOCK held (caller contract).
-    let Some(grandchild) = (unsafe { resolve_slot_mut(h) }).map(|s| s.deriv_first_child)
+    let Some(grandchild) = (unsafe { resolve_slot(h) }).map(|s| s.deriv_first_child.get())
     else
     {
         // SAFETY: DERIVATION_LOCK held (caller contract).
@@ -355,7 +355,7 @@ unsafe fn step(
         return Some(x_index);
     };
     // SAFETY: DERIVATION_LOCK held (caller contract).
-    if unsafe { resolve_slot_mut(g) }.is_none()
+    if unsafe { resolve_slot(g) }.is_none()
     {
         // SAFETY: DERIVATION_LOCK held (caller contract); h resolves.
         unsafe { truncate_dead_link(h, g, "teardown drain") };
@@ -393,7 +393,7 @@ unsafe fn pop_head(owner: SlotId, head: SlotId) -> bool
     // SAFETY: DERIVATION_LOCK held (caller contract).
     unsafe { unlink_node(head) };
     // SAFETY: DERIVATION_LOCK held (caller contract).
-    let still_head = (unsafe { resolve_slot_mut(owner) }).and_then(|s| s.deriv_first_child);
+    let still_head = (unsafe { resolve_slot(owner) }).and_then(|s| s.deriv_first_child.get());
     if still_head == Some(head)
     {
         // SAFETY: DERIVATION_LOCK held (caller contract).
@@ -477,12 +477,12 @@ mod tests
     {
         DERIVATION_LOCK.write_lock();
         // SAFETY: DERIVATION_LOCK held.
-        let l = unsafe { resolve_slot_mut(id) }.map(|s| {
+        let l = unsafe { resolve_slot(id) }.map(|s| {
             (
-                s.deriv_parent,
-                s.deriv_first_child,
-                s.deriv_prev_sibling,
-                s.deriv_next_sibling,
+                s.deriv_parent.get(),
+                s.deriv_first_child.get(),
+                s.deriv_prev_sibling.get(),
+                s.deriv_next_sibling.get(),
             )
         });
         DERIVATION_LOCK.write_unlock();

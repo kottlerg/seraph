@@ -541,7 +541,11 @@ holds the lock, never for one that waits, so the pair could close a cycle only w
 holds the lower object's write lock and waits for the higher one's, which the order rules out.
 The `CSpace` spinlock is taken after the
 object locks by the split and merge paths and inside the derivation lock by
-every tree edit that frees or inserts a slot. The pool locks are innermost:
+every tree edit that frees or inserts a slot. A slot's read section
+([capability-internals.md § Lockless Lookup](capability-internals.md#lockless-lookup)) is
+innermost of all: a lookup enters it with interrupts masked, takes nothing inside it and leaves
+after a bounded few operations, and a free waits on it under the `CSpace` spinlock. The pool locks
+are innermost among the locks:
 the wrapper pool locks inside the `CSpace` spinlock for leaf growth, inside
 `pt_lock` for pooled page-table frames, alone on the augment path, inside
 `DERIVATION_LOCK` and a split's `MemoryObject` write lock, or alone, for a

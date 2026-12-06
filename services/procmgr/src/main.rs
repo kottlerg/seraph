@@ -3012,9 +3012,11 @@ struct CreateRequest<'a>
 /// destroys the child (docs/checkpoint-restore.md § Restore creation).
 ///
 /// # Errors
-/// `LIMIT` when memmgr refuses the registration with `LIMIT` (the
-/// creator's node is `memmgr_labels::MAX_NODE_DEPTH` deep), `OUT_OF_MEMORY`
-/// when memmgr does not register the child otherwise; the argv/env
+/// `LIMIT` when memmgr refuses the registration with `LIMIT` (the node the
+/// child's node would go under, the creator's or the one a
+/// `CREATE_CHARGE_NODE` handle names, is `memmgr_labels::MAX_NODE_DEPTH`
+/// deep), `OUT_OF_MEMORY` when memmgr does not register the child
+/// otherwise; the argv/env
 /// copy's code ([`process::ArgvEnvCopyError::code`]); the read's code;
 /// `SIGNATURE_REFUSED` when the object does not verify; the load's code;
 /// for a restore, the checkpoint's codes (`INVALID_ARGUMENT` for a handle
@@ -3040,8 +3042,10 @@ fn create_child(
     let mms = process::MemmgrSendGuard::new(registration, ctx.memmgr_ep, ipc_buf);
     if mms.cap() == 0
     {
-        // `LIMIT` when the creator's node is as deep as a budget chain goes
-        // (`memmgr_labels::MAX_NODE_DEPTH`); out of memory otherwise.
+        // `LIMIT` when the node the child's node would go under, the
+        // creator's or a `CREATE_CHARGE_NODE` handle's, is as deep as a
+        // budget chain goes (`memmgr_labels::MAX_NODE_DEPTH`); out of memory
+        // otherwise.
         return Err(process_table::memmgr_refusal(registration.refusal));
     }
 

@@ -13,8 +13,8 @@
 //!   parked-receiver slots: a call from a CPU that queues no thread but its
 //!   idle thread claims the receiver its own slot holds for this endpoint
 //!   without the lock, and any other call takes the longest-waiting queued
-//!   receiver, else one in any CPU's slot (core/kernel/docs/ipc-internals.md
-//!   § Wait Queues).
+//!   receiver, else one in any CPU's slot, those of the caller's NUMA node
+//!   first (core/kernel/docs/ipc-internals.md § Wait Queues).
 //!
 //! ## Protocol
 //! The call, receive, and reply paths (`endpoint_call`, `endpoint_recv`,
@@ -59,9 +59,9 @@ use crate::sched::thread::{IpcThreadState, ThreadControlBlock, ThreadState};
 /// parked-receiver slot is removed by a claim of the slot. Callers are bound
 /// in arrival order; a call takes the receiver in its own CPU's slot when
 /// [`endpoint_call`]'s local claim finds one, and otherwise the longest-waiting
-/// queued receiver, else one in any CPU's slot. `lock` serialises every
-/// non-atomic field that changes after construction (the bare-field exception
-/// of docs/coding-standards.md § Concurrency).
+/// queued receiver, else one in any CPU's slot, its NUMA node's first. `lock`
+/// serialises every non-atomic field that changes after construction (the
+/// bare-field exception of docs/coding-standards.md § Concurrency).
 ///
 /// The state follows the 24-byte `EndpointObject` wrapper in the endpoint's
 /// retype slot, and the endpoint's slot hints follow the state ([`hints`],
@@ -541,7 +541,8 @@ unsafe fn pin_claimed(server: *mut ThreadControlBlock)
 /// A call from a CPU that queues no thread but its idle thread first claims
 /// the receiver its parked-receiver table holds for the endpoint, without the
 /// endpoint's lock. Any other call takes the lock, then the longest-waiting
-/// queued receiver, else a receiver published in any CPU's slot; with none,
+/// queued receiver, else a receiver published in any CPU's slot, its own NUMA
+/// node's CPUs first ([`claim_slot_receiver`]); with none,
 /// it queues as a sender, publishes `send_nonempty`, and scans the slots
 /// again, the rendezvous of core/kernel/docs/ipc-internals.md § Wait Queues.
 ///
@@ -621,17 +622,15 @@ pub unsafe fn endpoint_call(
         return CallRendezvous::NoReceiver;
     }
     // Is a server waiting? The longest-waiting queued receiver, else one
-    // published in any CPU's slot (core/kernel/docs/ipc-internals.md § Wait
-    // Queues).
+    // published in any CPU's slot, this CPU's node's first
+    // (core/kernel/docs/ipc-internals.md § Wait Queues).
     // SAFETY: ep.lock is held.
     let mut server = unsafe { ep.recv.pop() };
     if server.is_null()
     {
-        // SAFETY: ep.lock is held, and hints are the endpoint's.
-        server = unsafe {
-            ep.recv
-                .claim_parked(hints, boot_cpu_count(), recv_parked_of)
-        };
+        // SAFETY: ep.lock is held, with interrupts off, and hints are the
+        // endpoint's.
+        server = unsafe { claim_slot_receiver(&ep.recv, hints) };
     }
     else
     {
@@ -667,11 +666,9 @@ pub unsafe fn endpoint_call(
         // this store is in its slot now.
         // SAFETY: ep.lock held.
         unsafe { ep.refresh_send_ready() };
-        // SAFETY: ep.lock is held, and hints are the endpoint's.
-        server = unsafe {
-            ep.recv
-                .claim_parked(hints, boot_cpu_count(), recv_parked_of)
-        };
+        // SAFETY: ep.lock is held, with interrupts off, and hints are the
+        // endpoint's.
+        server = unsafe { claim_slot_receiver(&ep.recv, hints) };
         if !server.is_null()
         {
             // SAFETY: ep.lock held; caller was pushed above.
@@ -1454,6 +1451,58 @@ fn recv_parked_of(cpu: usize) -> &'static super::recv_park::RecvParkTable
     // SAFETY: the scans pass a CPU below the boot CPU count, whose per-CPU
     // data the slab holds from boot.
     unsafe { crate::percpu::recv_parked_of(cpu) }
+}
+
+/// Claim a receiver of `recv` published in a CPU's slot (`hints`, its
+/// endpoint's slot hints) for a call: on a machine of more than one NUMA node
+/// the calling CPU's node's CPUs first ([`claim_slot_receiver_near`]), so a
+/// call is served on its own node when a receiver is parked there; on one
+/// node the scan is [`RecvQueue::claim_parked`]'s, in index order, the node
+/// count's test its one added step.
+///
+/// # Safety
+/// The endpoint's lock is held, with interrupts off, so the CPU stays this
+/// one; `hints` are its slot hints.
+#[cfg(not(test))]
+#[inline]
+unsafe fn claim_slot_receiver(
+    recv: &RecvQueue,
+    hints: &[core::sync::atomic::AtomicU8],
+) -> *mut ThreadControlBlock
+{
+    if crate::numa::node_count() > 1
+    {
+        // SAFETY: as this function's contract.
+        return unsafe { claim_slot_receiver_near(recv, hints) };
+    }
+    // SAFETY: as this function's contract.
+    unsafe { recv.claim_parked(hints, boot_cpu_count(), recv_parked_of) }
+}
+
+/// [`claim_slot_receiver`] on a machine of more than one NUMA node: the
+/// calling CPU's node's CPUs first ([`RecvQueue::claim_parked_near`]), or,
+/// for a CPU with no node, index order. Out of line, so the one-node call
+/// path keeps its code.
+///
+/// # Safety
+/// As [`claim_slot_receiver`].
+#[cfg(not(test))]
+#[inline(never)]
+unsafe fn claim_slot_receiver_near(
+    recv: &RecvQueue,
+    hints: &[core::sync::atomic::AtomicU8],
+) -> *mut ThreadControlBlock
+{
+    let cpus = boot_cpu_count();
+    if let Some(near) = crate::numa::cpu_node(crate::arch::current::cpu::current_cpu() as usize)
+    {
+        // SAFETY: as this function's contract.
+        return unsafe {
+            recv.claim_parked_near(hints, cpus, recv_parked_of, near, crate::numa::cpu_node)
+        };
+    }
+    // SAFETY: as this function's contract.
+    unsafe { recv.claim_parked(hints, cpus, recv_parked_of) }
 }
 
 /// Receive on `ep` as `server` without parking (`SYS_IPC_RECV` try-once).

@@ -876,7 +876,23 @@ fn node_order(cpu: u64) -> NodeOrder
     {
         return NodeOrder::ONE_NODE;
     }
-    let home = syscall::cpu_node(cpu).unwrap_or(0);
+    order_from(syscall::cpu_node(cpu).unwrap_or(0), count)
+}
+
+/// The order [`node_order`] gives a receive thread of node class `home`, for
+/// a demand fault's selection that its home node cannot back
+/// (`free_pool::FreePool::select_near`): rebuilt from the kernel's distances
+/// rather than kept, so memmgr holds no table of orders by node, at the cost
+/// of one distance read for each other node on that path alone.
+fn home_order(home: u16) -> NodeOrder
+{
+    order_from(u64::from(home), NODES.load(Ordering::Relaxed))
+}
+
+/// The order from node `home` of a machine of `count` nodes, by the
+/// kernel's distances (`SystemInfoType::NodeDistance`).
+fn order_from(home: u64, count: u64) -> NodeOrder
+{
     NodeOrder::by_distance(
         u32::try_from(home).unwrap_or(u32::MAX),
         u32::try_from(count).unwrap_or(u32::MAX),
@@ -900,22 +916,61 @@ fn merge(parent: u64, tail: u64) -> bool
 }
 
 /// Select runs for `want` pages (see `FreePool::select`), mapping a failure to
-/// its `memmgr_errors` code. Every pool draw comes through here (a grant, a
-/// demand fault, and memmgr's own arena, index, page-table and `CSpace`
-/// growth), so a failed selection first drains the receive threads' caches
-/// into the pool, when they hold a run, and selects once more
-/// (services/memmgr/docs/memory-pool.md § Per-CPU caches), then rechecks the
-/// deferred runs, unless this section of G already has, and, when one moved
-/// to the pool, selects once more (§ Reclamation).
+/// its `memmgr_errors` code. Every pool draw comes through here or, for a
+/// demand fault on a machine of more than one node, through [`select_at`],
+/// and both through [`select_with`], so a failed selection first drains the
+/// receive threads' caches into the pool, when they hold a run, and selects
+/// once more (services/memmgr/docs/memory-pool.md § Per-CPU caches), then
+/// rechecks the deferred runs, unless this section of G already has, and, when
+/// one moved to the pool, selects once more (§ Reclamation).
 fn select(l: &mut MemLedger, want: u32, fit: Fit) -> Result<Grant, u64>
 {
-    select_pooled(l, want, fit).or_else(|code| {
+    select_with(l, |l| select_pooled(l, want, fit))
+}
+
+/// [`select`] for a demand fault's run, in the node order from class `home`,
+/// the receiving thread's own (`free_pool::FreePool::select_near`), then
+/// node-blind, when given on a machine of more than one node; otherwise
+/// [`select`] itself, so a one-node machine's fault path adds only the node
+/// count's test.
+#[inline]
+fn select_at(l: &mut MemLedger, want: u32, fit: Fit, home: Option<u16>) -> Result<Grant, u64>
+{
+    if NODES.load(Ordering::Relaxed) > 1
+        && let Some(home) = home
+    {
+        return select_near_at(l, want, fit, home);
+    }
+    select(l, want, fit)
+}
+
+/// [`select_at`]'s selection in the node order from class `home`. Out of
+/// line, so the one-node fault path keeps [`select`]'s code.
+#[inline(never)]
+fn select_near_at(l: &mut MemLedger, want: u32, fit: Fit, home: u16) -> Result<Grant, u64>
+{
+    select_with(l, |l| {
+        l.pool
+            .select_near(&mut l.arena, want, (home, home_order), split)
+            .map_or_else(|| select_pooled(l, want, fit), Ok)
+    })
+}
+
+/// The selection `pick` on the free pool as it stands, retried as [`select`]
+/// describes when it fails.
+#[inline]
+fn select_with(
+    l: &mut MemLedger,
+    mut pick: impl FnMut(&mut MemLedger) -> Result<Grant, u64>,
+) -> Result<Grant, u64>
+{
+    pick(l).or_else(|code| {
         // The receive threads' caches hold free runs the selection cannot
         // reach: drain them into the pool first (§ Per-CPU caches).
         if l.pool.listed_pages() > 0
         {
             l.pool.drain_caches(&mut l.arena);
-            if let Ok(grant) = select_pooled(l, want, fit)
+            if let Ok(grant) = pick(l)
             {
                 return Ok(grant);
             }
@@ -924,7 +979,7 @@ fn select(l: &mut MemLedger, want: u32, fit: Fit) -> Result<Grant, u64>
         {
             return Err(code);
         }
-        select_pooled(l, want, fit)
+        pick(l)
     })
 }
 
@@ -933,11 +988,17 @@ fn select_pooled(l: &mut MemLedger, want: u32, fit: Fit) -> Result<Grant, u64>
 {
     l.pool
         .select(&mut l.arena, want, fit, split)
-        .map_err(|e| match e
-        {
-            SelectError::Contiguous => memmgr_errors::OUT_OF_MEMORY_CONTIGUOUS,
-            SelectError::BestEffort => memmgr_errors::OUT_OF_MEMORY_BEST_EFFORT,
-        })
+        .map_err(select_error)
+}
+
+/// The `memmgr_errors` code of a failed selection.
+fn select_error(e: SelectError) -> u64
+{
+    match e
+    {
+        SelectError::Contiguous => memmgr_errors::OUT_OF_MEMORY_CONTIGUOUS,
+        SelectError::BestEffort => memmgr_errors::OUT_OF_MEMORY_BEST_EFFORT,
+    }
 }
 
 /// Admit a charge of `pages` to the budget node of `rec`, beside `pending`
@@ -3358,6 +3419,7 @@ fn make_resident_for_read(
         region,
         page_base: chunk_base,
         aspace,
+        home: None,
     };
     evict::make_resident(held, &at, answer.space(), &mut RestoreClock::start()).is_ok()
 }
@@ -3765,6 +3827,7 @@ fn make_page_private(
         committed: Some(reg),
         charged: false,
         cache: NODE_NULL,
+        home: None,
         further: Further::NONE,
     };
     let Ok(frame) = private_copy_locked(l, &target, region, att)
@@ -4057,8 +4120,25 @@ fn select_fault_pages(
         grant.entries[0] = (run.cap_slot, DEMAND_CHUNK_PAGES, run.phys_base);
         return Ok(grant);
     }
+    if NODES.load(Ordering::Relaxed) > 1
+        && let Some(home) = target.home
+    {
+        return select_fault_pages_near(l, pages, home);
+    }
     select(l, pages, Fit::Contiguous)
         .or_else(|_| select(l, pages, Fit::UpTo))
+        .map_err(|_| FaultDecline::NoFreePage)
+}
+
+/// [`select_fault_pages`]'s pool selection on a machine of more than one
+/// node, in the node order from class `home` ([`select_near_at`]). Out of
+/// line, so the one-node fault path keeps its code.
+#[inline(never)]
+fn select_fault_pages_near(l: &mut MemLedger, pages: u32, home: u16)
+-> Result<Grant, FaultDecline>
+{
+    select_near_at(l, pages, Fit::Contiguous, home)
+        .or_else(|_| select_near_at(l, pages, Fit::UpTo, home))
         .map_err(|_| FaultDecline::NoFreePage)
 }
 
@@ -4173,6 +4253,7 @@ fn handle_fault(held: &mut Held, req: &IpcMessage, answer: &mut Answer)
             region: &region,
             page_base,
             aspace: aspace_cap,
+            home: Some(answer.order.home()),
         };
         let mut clock = RestoreClock::start();
         let made = evict::make_resident(held, &at, answer.space(), &mut clock);
@@ -4207,6 +4288,7 @@ fn handle_fault(held: &mut Held, req: &IpcMessage, answer: &mut Answer)
         }
     };
     target.cache = answer.cache;
+    target.home = Some(answer.order.home());
     if held.attachment(reg).is_none()
         && let Some(pages) = window_target(held, reg, &region, &mut target)
     {
@@ -4501,6 +4583,7 @@ fn place_unplaced(
         committed: None,
         charged: true,
         cache: answer.cache,
+        home: None,
         further: Further::NONE,
     };
     let all = window_jobs(frames, run.prot);
@@ -4576,6 +4659,7 @@ fn fault_target(
         committed,
         charged: false,
         cache: NODE_NULL,
+        home: None,
         further: Further::NONE,
     };
     // The span lies in the chunk, so its page count is at most
@@ -4651,6 +4735,10 @@ struct FaultTarget
     /// a whole chunk comes from first ([`select_fault_pages`]); [`NODE_NULL`]
     /// for none.
     cache: NodeIdx,
+    /// The node class of the thread that receives the fault, in whose node
+    /// order a run its cache cannot give is taken (`free_pool::NodeOrder::home`,
+    /// [`home_order`], [`select_at`]); `None` for a node-blind selection.
+    home: Option<u16>,
     /// The chunks of the fault's window past the faulting page's
     /// ([`window_target`]), which [`back_fault_span`] backs beside it.
     further: Further,
@@ -4983,7 +5071,7 @@ fn take_window_chunk(
     }
     else
     {
-        let grant = select(l, pages, Fit::Contiguous).ok()?;
+        let grant = select_at(l, pages, Fit::Contiguous, target.home).ok()?;
         let (cap_slot, count, phys_base) = grant.entries[0];
         let run = FreeRun {
             cap_slot,

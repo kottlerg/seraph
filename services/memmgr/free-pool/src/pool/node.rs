@@ -113,6 +113,13 @@ impl NodeOrder
         order
     }
 
+    /// The first class of the order: the thread's own CPU's node's.
+    #[must_use]
+    pub fn home(&self) -> u16
+    {
+        self.nodes.first().map_or(NODE_NONE, |&n| u16::from(n))
+    }
+
     /// The classes in order: the nodes, nearest first, then [`NODE_NONE`].
     pub fn classes(&self) -> impl Iterator<Item = u16> + '_
     {

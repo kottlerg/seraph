@@ -1052,8 +1052,12 @@ to make it again. So the upcall stays pending until the thread is started.
 `upcall_may_cancel` admits the park it commits: an upcall pending, no mask set, no fault or upcall
 delivery in progress, and a park that is not a call's. The thread stays `Running`. Every caller's
 rollback treats the refusal as a stop's: it unregisters the waiter and stamps the episode
-`INTERRUPTED`, and the thread's `schedule()` is a requeue. The syscall then returns
-`Interrupted`. A call's park commits, and the upcall waits for the call's return.
+`INTERRUPTED`, and the thread's `schedule()` is a requeue. The syscall then returns `Interrupted`. A
+call's park commits, and the upcall waits for the call's return. So does a receive's park whose slot
+record a claimant won before the refusal (core/kernel/docs/ipc-internals.md § Wait Queues, Commit
+after publish): the claimant may not have deposited yet, so the receiver commits again with
+`commit_blocked_claimed`, which skips the upcall test, the claimant's wake ends the park, and the
+upcall waits for the receive's return.
 
 **Observation.** `SYS_CAP_INFO`'s `CAP_INFO_THREAD_UPCALL` reads `upcall_pending`,
 `upcall_masked`, and whether the thread is `Blocked` in a call's park, in one hold of its
@@ -1067,14 +1071,17 @@ all-stop that counts it stopped at once is sound.
    target's `sched_lock`, so they are ordered one way or the other.
    - The commit first: the cancel's later snapshot finds the target `Blocked`, unless a waker moved
      it first, in which case it returns from its syscall and takes the upcall there.
-   - The write first: the commit sees the pending upcall and refuses the park.
+   - The write first: the commit sees the pending upcall and refuses the park, unless a claimant
+     already owns a receive's park, whose wake then ends it.
 
    Either way a park the predicate admits ends with an `Interrupted` return or a genuine wake, and
    the thread reaches its syscall delivery point. A park the predicate refuses ends at its own
    return, the call's or the delivery's, which is a delivery point too.
 2. **One predicate.** The cancel's snapshot and the park commit decide by `upcall_may_cancel` on the
    park's state under the same lock, so a park the commit lets through with an upcall pending is one
-   the cancel leaves as well, and one cancel pass is the whole post (step 2).
+   the cancel leaves as well, and one cancel pass is the whole post (step 2). The one park committed
+   past the predicate, a receive's that a claimant won first, already has its wake owed: a cancel
+   that reaches it loses the episode to that claimant.
 3. **A call is atomic with respect to upcalls.** Neither of a call's parks is refused or cancelled
    for an upcall, so an upcall never separates a call from its reply: the reply reaches the caller,
    and the upcall is delivered after it. The thread runs no user instruction between the post and

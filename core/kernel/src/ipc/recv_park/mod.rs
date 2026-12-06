@@ -208,6 +208,14 @@ impl RecvParkSlot
         }
     }
 
+    /// The count of the record in transit the slot holds, taken or not, read
+    /// `SeqCst`, or `None` when it holds none in transit.
+    fn transit(&self) -> Option<u64>
+    {
+        let stamp = self.stamp.load(SeqCst);
+        (stamp & PARK_TRANSIT != 0).then_some(stamp & !PARK_FLAGS)
+    }
+
     /// Claim the live record `stamp`: empty the slot if it still holds that
     /// record. The winner owns the receiver's park episode; a loser changes
     /// nothing.
@@ -310,12 +318,6 @@ impl ParkRecord
     fn is_live(&self) -> bool
     {
         live(self.stamp)
-    }
-
-    /// Whether the read found a record in transit, taken or not.
-    fn in_transit(&self) -> bool
-    {
-        self.stamp & PARK_TRANSIT != 0
     }
 
     /// Whether the read found a record in transit that no lock holder took.
@@ -812,21 +814,23 @@ impl RecvQueue
         true
     }
 
-    /// Wait until no slot of the first `cpus` CPUs' tables holds a record in
-    /// transit for this queue: each such transit's owner is moving a receiver
-    /// here and reaches the endpoint until its publish ends the transit. Run
-    /// by the drain once it holds no lock, so the endpoint's dealloc frees
-    /// nothing an evicting CPU still reaches. Each wait is one evicting CPU's
-    /// section with interrupts off, a wait for this endpoint's lock and a
-    /// link.
+    /// Wait until the slot each of the first `cpus` CPUs' hints names for
+    /// this queue no longer holds the record in transit it held at the first
+    /// read: such a transit's owner may be moving a receiver here, and reaches
+    /// the endpoint until its publish ends the transit. Run by the drain once
+    /// it holds no lock, so the endpoint's dealloc frees nothing an evicting
+    /// CPU still reaches. The wait reads the stamp alone, whose `SeqCst`
+    /// publish orders the owner's last access before the free; a transit of
+    /// another queue's record is waited out too, since the queue word, which
+    /// carries no such ordering, may already be the publish's. Each wait is one
+    /// evicting CPU's section with interrupts off, a wait for an endpoint's
+    /// lock and a link.
     pub fn wait_transits<'t>(
-        &self,
         hints: &[AtomicU8],
         cpus: usize,
         table_of: impl Fn(usize) -> &'t RecvParkTable,
     )
     {
-        let queue = core::ptr::from_ref(self);
         for cpu in 0..cpus
         {
             let Some(index) = hint_of(hints, cpu)
@@ -835,12 +839,12 @@ impl RecvQueue
                 break;
             };
             let slot = table_of(cpu).slot(index);
-            while {
-                let rec = slot.scan();
-                rec.in_transit() && rec.names(queue)
-            }
+            if let Some(count) = slot.transit()
             {
-                core::hint::spin_loop();
+                while slot.transit() == Some(count)
+                {
+                    core::hint::spin_loop();
+                }
             }
         }
     }
@@ -948,7 +952,7 @@ mod proofs
         let receiver = core::ptr::without_provenance_mut(128);
         slot.publish(queue, receiver, stamp);
         let rec = slot.read();
-        assert!(rec.is_live() && !rec.in_transit() && !rec.pinning());
+        assert!(rec.is_live() && rec.stamp & PARK_TRANSIT == 0 && !rec.pinning());
         assert_eq!(
             (rec.stamp, rec.queue, rec.receiver),
             (stamp, queue, receiver)
@@ -1397,7 +1401,7 @@ mod tests
         f.park(0, 1, 1);
         while f.claim(0).is_some()
         {}
-        f.queues[0].wait_transits(&f.hints[0], 2, |c| f.table(c));
+        RecvQueue::wait_transits(&f.hints[0], 2, |c| f.table(c));
         assert!(!f.has_parked(0));
     }
 }

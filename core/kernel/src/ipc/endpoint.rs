@@ -1005,7 +1005,9 @@ pub enum RecvMiss
 /// on the receive queue, and [`RecvMiss::ParkRefused`] if none was and the
 /// park was refused, in which case the server is withdrawn and, on a stop-won
 /// or upcall refusal that won its withdrawal, its park is stamped INTERRUPTED;
-/// a refusal that lost the withdrawal leaves the claimant's deposit standing.
+/// a refusal that lost the withdrawal leaves the claimant's deposit standing,
+/// and one for an upcall commits the park again for the claimant's wake
+/// ([`RecvMiss::NoSender`]).
 /// Returns [`RecvMiss::NoReceiver`], without parking, when no capability with
 /// the Receive right on the endpoint is left.
 ///
@@ -1173,9 +1175,12 @@ pub unsafe fn endpoint_recv(
 /// The server's record is claimable from its publish, by a call on another
 /// CPU or a drain, before its park commits: such a claim deposits and wakes,
 /// the wake coalesces, and the commit refuses (`ParkCommit::RefusedWake`), so
-/// the resume reads the deposit. A timed receive's deadline is stored before
-/// the publish, so a claim clears it and the sleep-list add after the commit
-/// refuses.
+/// the resume reads the deposit. A commit refused for a stop or an upcall
+/// withdraws the record; when a claimant won it first, the server commits
+/// again with the upcall ignored ([`crate::sched::commit_blocked_claimed`]),
+/// so that it resumes only at the claimant's wake, after the deposit. A timed
+/// receive's deadline is stored before the publish, so a claim clears it and
+/// the sleep-list add after the commit refuses.
 ///
 /// # Safety
 /// `ep` is a live endpoint's state pointer with provenance over its retype
@@ -1262,7 +1267,7 @@ unsafe fn park_in_slot(
     }
     // Refused. A won withdrawal makes the refusal the episode's owner: a
     // stop-won or upcall refusal stamps INTERRUPTED; a coalesced-wake refusal
-    // leaves the deposit standing. A lost one leaves the claimant's deposit.
+    // leaves the deposit standing.
     if table.withdraw(index, stamp)
     {
         // SAFETY: server is the running thread; both fields are atomics.
@@ -1277,13 +1282,81 @@ unsafe fn park_in_slot(
                 );
             }
         }
+        return Some(RecvMiss::ParkRefused);
+    }
+    // A lost withdrawal: a claimant owns the episode. A coalesced-wake refusal
+    // follows its deposit; a stop or an upcall refusal may come before it, so
+    // the server parks for the claimant's wake.
+    // SAFETY: as for the commit above; ep is live (contract).
+    Some(unsafe { settle_lost_withdrawal(ep, server, committed) })
+}
+
+/// The end of a [`park_in_slot`] whose commit was refused (`committed`) and
+/// whose withdrawal lost: a claimant owns `server`'s episode and resumes it
+/// with its wake, after its deposit. A refusal for a stop or an upcall came
+/// before that wake, so the server commits again with the upcall ignored and,
+/// once committed, waits for the wake. A stop that won leaves the server to
+/// its `schedule()`'s drain, which waits out the claimant's pin: the claimant
+/// set it under the endpoint's lock in the hold that won the record, so one
+/// pass through that lock orders the pin before the drain reads it. A claim
+/// that took no lock is a local call's, which runs on this CPU and so
+/// finished before the server resumed.
+///
+/// # Safety
+/// `ep` is live, kept so by the caller's reference; `server` is the running
+/// thread; interrupts are off and no lock is held.
+#[cfg(not(test))]
+unsafe fn settle_lost_withdrawal(
+    ep: *mut EndpointState,
+    server: *mut ThreadControlBlock,
+    committed: crate::sched::ParkCommit,
+) -> RecvMiss
+{
+    use crate::sched::ParkCommit;
+
+    let committed = if committed == ParkCommit::RefusedStop
+    {
+        // SAFETY: server is the current CPU's running thread (contract).
+        unsafe {
+            crate::sched::commit_blocked_claimed(
+                server,
+                IpcThreadState::BlockedOnRecv,
+                ep.cast::<u8>(),
+            )
+        }
     }
     else
     {
-        // SAFETY: server is the running thread; context_saved is an atomic.
-        unsafe { (*server).context_saved.store(1, Relaxed) };
+        committed
+    };
+    if committed == ParkCommit::Committed
+    {
+        // The claim cleared any deadline, so no sleep-list add is owed.
+        return RecvMiss::NoSender;
     }
-    Some(RecvMiss::ParkRefused)
+    if committed == ParkCommit::RefusedStop
+    {
+        #[expect(
+            clippy::multiple_unsafe_ops_per_block,
+            reason = "one pass through the live endpoint's lock: its lock and its unlock"
+        )]
+        // SAFETY: ep is live (contract); lock_raw is paired at once, and this
+        // CPU holds no lock.
+        unsafe {
+            let saved = (*ep).lock.lock_raw();
+            (*ep).lock.unlock_raw(saved);
+        }
+    }
+    // The server's context is its own again, and the resume reads the
+    // claimant's deposit.
+    // SAFETY: server is the running thread (contract); context_saved is an
+    // atomic.
+    unsafe {
+        (*server)
+            .context_saved
+            .store(1, core::sync::atomic::Ordering::Relaxed);
+    }
+    RecvMiss::ParkRefused
 }
 
 /// Undo what [`park_in_slot`] set before its publish, once the server won its
@@ -1691,6 +1764,6 @@ pub unsafe fn release_waiters(ep: *mut EndpointState)
     unsafe { super::drain_in_batches(lock, &mut saved, has_waiter, release_next) };
     // SAFETY: `saved` is the flags of the drain's last hold of this lock.
     unsafe { lock.unlock_raw(saved) };
-    // SAFETY: ep is live (contract); no lock is held.
-    unsafe { &(*ep).recv }.wait_transits(hints, boot_cpu_count(), recv_parked_of);
+    // No lock is held.
+    RecvQueue::wait_transits(hints, boot_cpu_count(), recv_parked_of);
 }

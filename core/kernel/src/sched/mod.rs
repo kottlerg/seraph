@@ -5567,7 +5567,8 @@ pub enum ParkCommit
     RefusedWake,
     /// A concurrent stop/exit already moved the thread off `Running`/`Ready`,
     /// or an upcall is pending that may end the park
-    /// (`syscall::thread::upcall_may_cancel`: never a call's); the park is
+    /// (`syscall::thread::upcall_may_cancel`: never a call's, and never through
+    /// [`commit_blocked_claimed`]); the park is
     /// refused and the caller's rollback owns the episode (no waker ever saw
     /// the registration), stamping it interrupted as for a stop, so the
     /// syscall returns `Interrupted` and the upcall is delivered at its return.
@@ -5618,6 +5619,54 @@ pub unsafe fn commit_blocked_under_local_lock(
     blocked_on: *mut u8,
 ) -> ParkCommit
 {
+    // SAFETY: the caller's contract.
+    unsafe { commit_blocked(tcb, ipc, blocked_on, UpcallTest::Refuses) }
+}
+
+/// [`commit_blocked_under_local_lock`] for a park whose episode a claimant
+/// already owns, so that only the claimant's wake may end it: no pending upcall
+/// refuses the commit, which then returns [`ParkCommit::RefusedStop`] only for
+/// a stop or an exit that won. The upcall is delivered at the syscall's return,
+/// as for a call's park. Used by a receiver whose lock-free park lost its
+/// record to a claimant (`ipc::endpoint`'s `park_in_slot`).
+///
+/// # Safety
+/// `tcb` must point to the current CPU's running thread.
+#[cfg(not(test))]
+pub unsafe fn commit_blocked_claimed(
+    tcb: *mut ThreadControlBlock,
+    ipc: thread::IpcThreadState,
+    blocked_on: *mut u8,
+) -> ParkCommit
+{
+    // SAFETY: the caller's contract.
+    unsafe { commit_blocked(tcb, ipc, blocked_on, UpcallTest::Ignored) }
+}
+
+/// Whether a pending upcall refuses a park's commit.
+#[cfg(not(test))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UpcallTest
+{
+    /// It refuses the park `syscall::thread::upcall_may_cancel` admits.
+    Refuses,
+    /// It refuses none: a claimant already owns the park's episode.
+    Ignored,
+}
+
+/// The commit of [`commit_blocked_under_local_lock`], refusing for a pending
+/// upcall only under [`UpcallTest::Refuses`].
+///
+/// # Safety
+/// `tcb` must point to the current CPU's running thread.
+#[cfg(not(test))]
+unsafe fn commit_blocked(
+    tcb: *mut ThreadControlBlock,
+    ipc: thread::IpcThreadState,
+    blocked_on: *mut u8,
+    upcall: UpcallTest,
+) -> ParkCommit
+{
     // SAFETY: tcb points to the running thread (caller contract), a valid TCB.
     let tcb_lock = unsafe { &(*tcb).sched_lock };
     // SAFETY: `sched_lock` is the authoritative serializer for the Scheduling
@@ -5645,7 +5694,8 @@ pub unsafe fn commit_blocked_under_local_lock(
                     (*tcb).wake_pending = false;
                     ParkCommit::RefusedWake
                 }
-                else if crate::syscall::thread::upcall_may_cancel(tcb, ipc)
+                else if upcall == UpcallTest::Refuses
+                    && crate::syscall::thread::upcall_may_cancel(tcb, ipc)
                 {
                     // A posted upcall interrupts the block before it begins,
                     // as its cancel would interrupt it after (the post wrote

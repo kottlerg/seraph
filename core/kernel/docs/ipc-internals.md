@@ -144,14 +144,17 @@ compare-and-swap (a claim that empties the slot first leaves it an empty slot), 
 endpoint's lock, links the receiver at the tail of that queue unless a holder of the lock took the
 record, marks a record it linked taken, releases the lock, and publishes its own receiver into the
 slot, which ends the transit. A holder of the evicted endpoint's lock that meets an untaken transit
-(a call's scan, a removal, the drain) takes it by a compare-and-swap to the taken state and owns
-the episode; no holder of an endpoint lock waits on a transit. The one wait on a transit is the
-drain's, after its last release of the endpoint's lock (`RecvQueue::wait_transits`): an evicting
-CPU reaches the endpoint until its publish, so the drain waits for that before the endpoint's
-dealloc frees it. The wait is bounded: the transit runs with interrupts masked, so it is never
-preempted, and it takes one lock, the evicted endpoint's ticket lock, holding no other, so it waits
-at most for the hold sections of the other CPUs queued before it (at most the boot's CPU count less
-one), none of which waits on a transit.
+(a call's scan, a removal, the drain) takes it by a compare-and-swap to the taken state and owns the
+episode; no holder of an endpoint lock waits on a transit. The one wait on a transit is the drain's,
+after its last release of the endpoint's lock (`RecvQueue::wait_transits`): an evicting CPU reaches
+the endpoint until its publish, so the drain waits for that before the endpoint's dealloc frees it.
+It decides on the stamp alone: it waits while the slot each CPU's hint names holds the transit it
+first read there, whatever queue that transit names, since the publish's `SeqCst` stamp store orders
+the evicting CPU's release of the lock before the free, and the queue word, which the publish writes
+before the stamp, orders nothing. The wait is bounded: the transit runs with interrupts masked, so
+it is never preempted, and it takes one lock, the evicted endpoint's ticket lock, holding no other,
+so it waits at most for the hold sections of the other CPUs queued before it (at most the boot's CPU
+count less one), none of which waits on a transit.
 
 **Ordering.** A receiver's lock-free park and a call that finds no receiver meet as two stores and
 two loads: the receiver publishes its stamp, then loads `send_nonempty` and the endpoint's
@@ -170,13 +173,19 @@ no claimed receiver is linked to a queue, that a removal that loses to a local c
 after the pin, that no step touches a freed endpoint, and that no path waits on a transit holding
 a lock; each weakened variant of the protocol breaks one of these.
 
-**Commit after publish.** A receiver publishes before its park commits, so a call can claim it,
-copy its message and wake it first; the wake coalesces, and the commit refuses with `RefusedWake`,
-which the receive reads as its delivery. On a refused commit the receiver withdraws its record and
-owns the refusal (a stop or an upcall stamps INTERRUPTED); when the withdrawal loses, a claimant
-owns the episode and the receiver stamps nothing, as a call's rollback leaves a won binding alone
-(`rollback_uncommitted_call`). A timed receive stores its deadline before the publish and joins the
-sleep list after its commit; the add refuses when a claim has cleared the deadline.
+**Commit after publish.** A receiver publishes before its park commits, so a call can claim it, copy
+its message and wake it first; the wake coalesces, and the commit refuses with `RefusedWake`, which
+the receive reads as its delivery. On a commit refused for a stop or an upcall the receiver
+withdraws its record and owns the refusal, stamping INTERRUPTED. When the withdrawal loses, a
+claimant owns the episode and may not have deposited yet, so the receiver stamps nothing, as a
+call's rollback leaves a won binding alone (`rollback_uncommitted_call`), and resumes only at the
+claimant's wake: it commits again with the upcall ignored (`commit_blocked_claimed`), as a call's
+park commits, and the upcall is delivered at the receive's return. A stop that wins that commit too
+leaves the receiver to its `schedule()`'s drain, which waits out the claimant's pin; a locked
+claimant sets the pin in the hold of the endpoint's lock that won the record, so the receiver passes
+through that lock first, and the one claim that takes no lock is a local call's, which finished on
+the receiver's CPU before it resumed. A timed receive stores its deadline before the publish and
+joins the sleep list after its commit; the add refuses when a claim has cleared the deadline.
 
 **Slot hints.** An endpoint keeps, for each CPU of the boot, two bits naming the slot that CPU's
 table last took for its receive queue: CPU `c`'s are bits `2 * (c % 4)` and up of byte `c / 4` of
@@ -214,8 +223,8 @@ the count zero finds every earlier waiter. A later release, or the dealloc, find
 yet released, if any, and drains them alongside it: no waiter joins once the count is zero (a
 receiver that publishes after the drain's scan loads the count after its publish and withdraws), so
 every release returns with both queues and the tables empty of the endpoint's receivers. Once it
-holds no lock, the drain waits out every transit of a receiver to the endpoint (above), so the
-endpoint's dealloc frees nothing an evicting CPU still reaches.
+holds no lock, the drain waits out every transit in the slots the endpoint's hints name (above), so
+the endpoint's dealloc frees nothing an evicting CPU still reaches.
 
 ### Call Path (Sender)
 

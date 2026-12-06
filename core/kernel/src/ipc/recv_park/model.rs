@@ -74,6 +74,9 @@ struct Protocol
     /// remover waits out the pin; when false the claim empties the slot at
     /// once and pins after.
     pin_wait: bool,
+    /// A receiver whose park commit refuses and whose withdrawal loses blocks
+    /// until its claimant's wake; when false it resumes at once.
+    block_lost: bool,
 }
 
 impl Protocol
@@ -89,6 +92,7 @@ impl Protocol
         mark_linked: true,
         drain_waits_transits: true,
         pin_wait: true,
+        block_lost: true,
     };
 }
 
@@ -210,6 +214,13 @@ struct Thread
     /// Whether its claimant pinned it (its `wake_in_flight`), which a
     /// remover that lost the claim relies on.
     pinned: bool,
+    /// Whether an upcall is pending for it, so its park's commit refuses.
+    upcall: bool,
+    /// The agent that claimed its current episode.
+    claimer: Option<usize>,
+    /// Whether that claimant has delivered: it reached its end, after its
+    /// deposit and its wake.
+    delivered: bool,
 }
 
 /// What an agent does.
@@ -316,6 +327,16 @@ enum Pc
     },
     PSlowLock,
     PSlow,
+    /// A refused commit's withdrawal of the record.
+    PRefused
+    {
+        idx: usize,
+        stamp: u64,
+    },
+    /// Blocked until its claimant's wake.
+    PBlocked,
+    /// Its syscall's resume, which reads the delivery.
+    PResume,
     // The local call.
     LClaim
     {
@@ -390,10 +411,13 @@ enum Pc
     {
         k: usize,
     },
+    /// The wait on CPU `k`'s hinted slot, with the count of the transit it
+    /// first read there.
     DWSlot
     {
         k: usize,
         idx: usize,
+        count: Option<u64>,
     },
     DFree,
     // Every role.
@@ -451,6 +475,9 @@ impl State
                     loc: Loc::Running,
                     last: None,
                     pinned: false,
+                    upcall: false,
+                    claimer: None,
+                    delivered: false,
                 })
                 .collect(),
             agents: agents
@@ -466,6 +493,13 @@ impl State
             cpu_owner: [None; CPUS],
             bad: None,
         }
+    }
+
+    /// Give thread `t` a pending upcall, which refuses its park's commit.
+    fn upcall(mut self, t: usize) -> Self
+    {
+        self.threads[t].upcall = true;
+        self
     }
 
     /// Record thread `t` as parked in slot `idx` of `cpu` before any agent
@@ -633,7 +667,7 @@ impl State
 
     /// Claim thread `t`'s episode for a claimant on `ep`, which pins it in
     /// the same step when it holds the endpoint's lock.
-    fn claim_thread(&mut self, t: usize, ep: usize, how: Claim)
+    fn claim_thread(&mut self, a: usize, t: usize, ep: usize, how: Claim)
     {
         let th = self.threads[t];
         if th.loc == Loc::Claimed
@@ -647,6 +681,7 @@ impl State
         }
         self.threads[t].loc = Loc::Claimed;
         self.threads[t].pinned = how == Claim::Locked;
+        self.threads[t].claimer = Some(a);
     }
 
     /// The claim of slot `idx` of `cpu`, read as `rec` (its words `queue`
@@ -698,7 +733,7 @@ impl State
             });
             match held
             {
-                Some(t) => self.claim_thread(t, ep, how),
+                Some(t) => self.claim_thread(a, t, ep, how),
                 None => self.fail("a claim of a slot no parked thread holds"),
             }
         }
@@ -784,6 +819,8 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
             ns.threads[t].loc = Loc::Running;
             ns.threads[t].last = None;
             ns.threads[t].pinned = false;
+            ns.threads[t].claimer = None;
+            ns.threads[t].delivered = false;
             if ns.load_receivers(a, ep) == 0
             {
                 Pc::Done
@@ -916,11 +953,15 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
                 Pc::PReadRecv { idx, stamp }
             }
         }
-        (Role::Park { ep, .. }, Pc::PReadRecv { idx, stamp }) =>
+        (Role::Park { t, ep }, Pc::PReadRecv { idx, stamp }) =>
         {
             if ns.load_receivers(a, ep) == 0
             {
                 Pc::PReclaim { stamp, idx }
+            }
+            else if ns.threads[t].upcall
+            {
+                Pc::PRefused { idx, stamp }
             }
             else
             {
@@ -936,10 +977,50 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
                 ns.threads[t].loc = Loc::Running;
                 Pc::PSlowLock
             }
+            else if ns.threads[t].upcall
+            {
+                Pc::PRefused { idx, stamp }
+            }
             else
             {
                 Pc::Done
             }
+        }
+        // The commit refused for a pending upcall: the receiver withdraws its
+        // record. A won withdrawal ends the receive; a lost one leaves the
+        // episode its claimant's, whose wake the receiver waits for.
+        (Role::Park { t, .. }, Pc::PRefused { idx, stamp }) =>
+        {
+            ns.drain_buffer(a);
+            if ns.slots[cpu][idx].real(|sw| sw.claim(stamp))
+            {
+                ns.threads[t].loc = Loc::Running;
+                Pc::Done
+            }
+            else if p.block_lost
+            {
+                Pc::PBlocked
+            }
+            else
+            {
+                Pc::PResume
+            }
+        }
+        (Role::Park { t, .. }, Pc::PBlocked) =>
+        {
+            if !ns.threads[t].delivered
+            {
+                return None;
+            }
+            Pc::PResume
+        }
+        (Role::Park { t, .. }, Pc::PResume) =>
+        {
+            if !ns.threads[t].delivered
+            {
+                ns.fail("a receiver resumed before its claimant delivered");
+            }
+            Pc::Done
         }
         (Role::Park { ep, .. }, Pc::PSlowLock) =>
         {
@@ -1056,7 +1137,7 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
                 else
                 {
                     let t = ns.eps[ep].fifo.remove(0);
-                    ns.claim_thread(t, ep, Claim::Locked);
+                    ns.claim_thread(a, t, ep, Claim::Locked);
                     Pc::Unlock { ep }
                 }
             }
@@ -1159,6 +1240,9 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
             | Pc::PReclaim { .. }
             | Pc::PSlowLock
             | Pc::PSlow
+            | Pc::PRefused { .. }
+            | Pc::PBlocked
+            | Pc::PResume
             | Pc::LClaim { .. }
             | Pc::LPin { .. }
             | Pc::LEndPin { .. }
@@ -1198,7 +1282,7 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
             if th.loc == Loc::Fifo
             {
                 ns.eps[ep].fifo.retain(|&x| x != t);
-                ns.claim_thread(t, ep, Claim::Remover);
+                ns.claim_thread(a, t, ep, Claim::Remover);
                 Pc::Unlock { ep }
             }
             else
@@ -1298,7 +1382,7 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
         {
             for t in core::mem::take(&mut ns.eps[ep].fifo)
             {
-                ns.claim_thread(t, ep, Claim::Locked);
+                ns.claim_thread(a, t, ep, Claim::Locked);
             }
             Pc::DUnlock
         }
@@ -1356,21 +1440,23 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
                 Pc::DWSlot {
                     k,
                     idx: ns.load_hint(a, ep, k),
+                    count: None,
                 }
             }
         }
-        (Role::Drain { ep, .. }, Pc::DWSlot { k, idx }) =>
+        (Role::Drain { .. }, Pc::DWSlot { k, idx, count }) =>
         {
             if ns.holds_lock(a)
             {
                 ns.fail("a wait on a transit with an endpoint lock held");
             }
-            let (queue, _, rec) = ns.load_slot(a, k, idx).record();
-            if usize::from(queue) == ep + 1 && rec.in_transit()
+            let now = ns.load_slot(a, k, idx).real(RecvParkSlot::transit);
+            match count
             {
-                return None;
+                None if now.is_some() => Pc::DWSlot { k, idx, count: now },
+                Some(_) if now == count => return None,
+                None | Some(_) => Pc::DWHint { k: k + 1 },
             }
-            Pc::DWHint { k: k + 1 }
         }
         (Role::Drain { ep, dealloc }, Pc::DFree) =>
         {
@@ -1390,6 +1476,17 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
     };
     ns.agents[a].pc = next;
     if next == Pc::Done
+    {
+        for th in &mut ns.threads
+        {
+            if th.claimer == Some(a)
+            {
+                th.delivered = true;
+            }
+        }
+    }
+    // A blocked receiver gives its CPU up, as its schedule() does.
+    if (next == Pc::Done || next == Pc::PBlocked)
         && let Some(c) = ag.cpu
     {
         ns.cpu_owner[c] = None;
@@ -1428,6 +1525,7 @@ fn final_check(s: &State) -> Option<&'static str>
                 | Pc::DLock
                 | Pc::PSlowLock
                 | Pc::PEvictLock { .. }
+                | Pc::PBlocked
         )
     })
     {
@@ -1624,6 +1722,20 @@ fn rendezvous() -> State
             (Role::Slow { ep: E0 }, C1, Start::Now),
         ],
     )
+}
+
+/// 6b: a park whose commit an upcall refuses, against `other` on E0 from
+/// CPU 1.
+fn refused_park_against(other: Role) -> State
+{
+    State::new(
+        &[(0, E0)],
+        &[
+            (Role::Park { t: 0, ep: E0 }, C0, Start::Now),
+            (other, C1, Start::Now),
+        ],
+    )
+    .upcall(0)
 }
 
 /// 6: a drain against a late publish.
@@ -1982,4 +2094,33 @@ fn a_busy_endpoint_keeps_its_slot()
     let s = step(Protocol::KERNEL, &s, 0).unwrap();
     let s = step(Protocol::KERNEL, &s, 0).unwrap();
     assert_eq!(s.agents[0].pc, Pc::PPublish { idx: 1 });
+}
+
+#[test]
+fn a_refused_park_whose_withdrawal_loses_waits_for_the_delivery()
+{
+    holds(
+        Protocol::KERNEL,
+        refused_park_against(Role::Slow { ep: E0 }),
+    );
+    holds(
+        Protocol::KERNEL,
+        refused_park_against(Role::Drain {
+            ep: E0,
+            dealloc: Free::Keep,
+        }),
+    );
+}
+
+#[test]
+fn a_refused_park_that_resumes_on_a_lost_withdrawal_reads_no_delivery()
+{
+    breaks(
+        Protocol {
+            block_lost: false,
+            ..Protocol::KERNEL
+        },
+        refused_park_against(Role::Slow { ep: E0 }),
+        "a receiver resumed before its claimant delivered",
+    );
 }

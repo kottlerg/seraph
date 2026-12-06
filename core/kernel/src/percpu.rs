@@ -337,7 +337,7 @@ pub mod return_work
 ///
 /// After init each field is written only by the owning CPU, so no locks are
 /// required, except the atomics whose own documentation names other writers
-/// (`return_work`, and the receiver words of `recv_parked`). The struct is
+/// (`return_work`, and the stamp words of `recv_parked`). The struct is
 /// `#[repr(C)]` to guarantee the byte layout expected by GS-relative
 /// assembly.
 #[repr(C)]

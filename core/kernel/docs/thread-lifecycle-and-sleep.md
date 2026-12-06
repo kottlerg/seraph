@@ -449,7 +449,8 @@ stated explicitly.
     link a node.
 14. Wake-in-flight gate (#160): spin, preempt-disabled with interrupts
     enabled, until tcb.wake_in_flight == 0 — a waker that claimed tcb (under a
-    source lock, or the timer at its pop) set it before its enqueue_and_wake,
+    source lock, a call's local claim of a receiver in its CPU's slot under no
+    lock, or the timer at its pop) set it before its enqueue_and_wake,
     which, on the Exited tcb, clears it after releasing tcb's sched_lock, as
     its last touch of the TCB. Then swap tcb.fault_redirect to null and release
     the endpoint it held, if any, as step 13 releases a binding's: a
@@ -630,7 +631,7 @@ the handler is the "server" — so every actor below applies to fault delivery a
 only by `ipc_state` at the wake site. The following actors can mutate this slot from different lock
 domains:
 
-1. 1. **Caller in `endpoint_call`** — sets the claimed server's `reply_tcb = caller` in
+1. **Caller in `endpoint_call`** — sets the claimed server's `reply_tcb = caller` in
    `bind_server` by a Release `store` into an empty slot, under `ep.lock` when the call dequeued the
    server or claimed its parked-receiver slot record under that lock, and under no lock on the local
    claim of a receiver parked in the call's own CPU's slot: the claim, not a lock, makes the server

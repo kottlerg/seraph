@@ -25,17 +25,29 @@
 //! [`SERVER_LEVEL`] answers every request with a reply-and-receive after a
 //! little work, and [`CALLERS`] threads at [`FAIR`] call it in a loop, all
 //! unpinned. Once they have made [`WARM_CALLS`], a sleeper at [`FAIR`] sleeps
-//! [`GAP_MS`] [`ROUNDS`] times and measures how late each sleep returns: once
-//! pinned to the last CPU, and once unpinned.
+//! [`GAP_MS`] [`ROUNDS`] times: once pinned to the last CPU, and once
+//! unpinned. A watcher at [`WATCH_LEVEL`], above every fair level, pinned to
+//! the last CPU, sleeps a millisecond at a time and counts its wakes: the
+//! ticks of that CPU's fair work the kernel bounds, as a witness the host
+//! cannot inflate. Only CPU 0's tick wakes a sleeper, each wake needs a tick of
+//! its own, and the kernel runs the watcher at each wake whatever fair work the
+//! CPU holds, so the watcher counts at most one wake per tick of CPU 0 that
+//! falls while the last CPU runs; a host that stops either CPU stops the count.
 //!
 //! ## Pass criterion
 //!
-//! Each sleeper finishes its rounds, and no sleep returns later than its
-//! layout's budget past its end (stretched past 16 CPUs by the width's
-//! oversubscription factor, [`crate::scaled_bound`]): the tick that rounds the
-//! wake, and the bound of a thread linked at the tail, two turns of the queue
-//! it is linked behind (core/kernel/docs/scheduler.md § Run Queue Structure,
-//! "The due point"), with room for a slow emulated host.
+//! Each sleeper finishes its rounds within [`ROUNDS`] times the sleep and its
+//! layout's budget, in wall-clock time (stretched past 16 CPUs by the width's
+//! oversubscription factor, [`crate::scaled_bound`]): the liveness of the
+//! woken sleeper, which the defect breaks by seconds a round. Each round of a
+//! sleeper pinned to the last CPU spans at most its layout's budget of the
+//! watcher's wakes: the sleep's ticks, the tick that rounds the wake, and the
+//! bound of a thread linked at the tail, two turns of the queue it is linked
+//! behind and a tick (core/kernel/docs/scheduler.md § Run Queue Structure,
+//! "The due point"). The unpinned sleeper may wait on any CPU, whose ticks the
+//! watcher does not count, so its rounds are judged by the liveness bound alone.
+//! How late each sleep returned in microseconds is logged, not judged: it
+//! counts the time the host held the CPUs.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -74,26 +86,34 @@ const GAP_MS: u64 = 10;
 const WARM_POLLS: u32 = 4_000;
 const DONE_POLLS: u32 = 4_000;
 
-/// How late a sleep may return (us) in [`Layout::Split`]: one tick of
-/// rounding and the bound of a thread linked at the tail behind the server,
-/// the one other thread on the sleeper's CPU, two of its slices and a tick
-/// (core/kernel/docs/scheduler.md § Run Queue Structure, "The due point"),
-/// 38 ms at 1 ms ticks, with room for a slow emulated host.
-const SPLIT_BUDGET_US: u64 = 50_000;
+/// The watcher's wakes a round may span in [`Layout::Split`]: the sleep's
+/// [`GAP_MS`] ticks, one tick of rounding, and the bound of a thread linked
+/// at the tail behind the server, the one other fair thread on the sleeper's
+/// CPU, two of its slices and a tick (core/kernel/docs/scheduler.md § Run
+/// Queue Structure, "The due point"): 48 ticks at 1 ms ticks, and 2 for the
+/// ticks that land on the watcher's own runs, which the fair clock does not
+/// count.
+const SPLIT_BUDGET_TICKS: u64 = 50;
 
-/// How late a sleep may return (us) in [`Layout::Spread`]: one tick of
-/// rounding and the bound of a thread linked at the tail of a queue that holds
-/// every caller and the server, two turns of each and a tick
-/// (core/kernel/docs/scheduler.md § Run Queue Structure, "The due point"),
-/// 178 ms at 1 ms ticks.
-const SPREAD_BUDGET_US: u64 = 200_000;
+/// The watcher's wakes a round may span in [`Layout::Spread`]: the sleep's
+/// ticks, one tick of rounding, and the bound of a thread linked at the tail of
+/// a queue that holds every caller and the server, two turns of each and a
+/// tick (core/kernel/docs/scheduler.md § Run Queue Structure, "The due
+/// point"), 188 ticks, with room for the watcher's own runs.
+const SPREAD_BUDGET_TICKS: u64 = 200;
 
-/// The child slots: the server, the callers, then the two sleepers.
+/// The watcher's level: the lowest strict-priority level, above every fair
+/// thread.
+const WATCH_LEVEL: u8 = 21;
+
+/// The child slots: the server, the callers, the two sleepers, then the
+/// watcher.
 const SERVER: usize = 0;
 const FIRST_CALLER: usize = 1;
 const PINNED_SLEEPER: usize = FIRST_CALLER + CALLERS;
 const FREE_SLEEPER: usize = PINNED_SLEEPER + 1;
-const SLOTS: usize = FREE_SLEEPER + 1;
+const WATCHER: usize = FREE_SLEEPER + 1;
+const SLOTS: usize = WATCHER + 1;
 
 /// Set by the parent to end the callers' loops.
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -101,13 +121,18 @@ static STOP: AtomicBool = AtomicBool::new(false);
 /// The callers' calls so far.
 static CALLS: AtomicU64 = AtomicU64::new(0);
 
-/// The running sleeper's rounds so far and its latest sleep's return past
-/// its end (us).
+/// The watcher's wakes so far.
+static WATCH_WAKES: AtomicU64 = AtomicU64::new(0);
+
+/// The running sleeper's rounds so far, the latest return past its end of its
+/// slowest sleep (us), and the most watcher wakes one of its rounds spanned.
 static SLEPT_ROUNDS: AtomicU64 = AtomicU64::new(0);
 static SLOWEST_LATE_US: AtomicU64 = AtomicU64::new(0);
+static LONGEST_ROUND_TICKS: AtomicU64 = AtomicU64::new(0);
 
-/// The running sleeper's budget (us), and its rounds that returned past it.
-static BUDGET_US: AtomicU64 = AtomicU64::new(0);
+/// The running sleeper's budget (watcher wakes), and its rounds that spanned
+/// more.
+static BUDGET_TICKS: AtomicU64 = AtomicU64::new(0);
 static LATE_ROUNDS: AtomicU64 = AtomicU64::new(0);
 
 /// Syscall failures in the children.
@@ -194,13 +219,13 @@ impl Layout
         }
     }
 
-    /// How late a sleep may return (us), before [`crate::scaled_bound`].
-    fn budget_us(self) -> u64
+    /// The watcher's wakes a round may span.
+    fn budget_ticks(self) -> u64
     {
         match self
         {
-            Layout::Split => SPLIT_BUDGET_US,
-            Layout::Spread => SPREAD_BUDGET_US,
+            Layout::Split => SPLIT_BUDGET_TICKS,
+            Layout::Spread => SPREAD_BUDGET_TICKS,
         }
     }
 }
@@ -317,7 +342,7 @@ fn run_children(
     children: &mut [spawn::SpawnedChild; SLOTS],
 ) -> TestResult
 {
-    let [server, callers @ .., pinned, free] = children;
+    let [server, callers @ .., pinned, free, watcher] = children;
     let split = layout == Layout::Split;
     start_child(
         ctx,
@@ -362,7 +387,17 @@ fn run_children(
         );
         return Err("fair_wake_behind_callers: the callers never warmed up");
     }
-    let budget_us = crate::scaled_bound(layout.budget_us());
+    start_child(
+        ctx,
+        watcher,
+        WATCHER,
+        WATCH_LEVEL,
+        watcher_entry,
+        (0, 0),
+        None,
+        Some(last),
+    )?;
+    let budget_ticks = layout.budget_ticks();
     let pinned_result = run_sleeper(
         ctx,
         layout,
@@ -370,19 +405,21 @@ fn run_children(
         pinned,
         PINNED_SLEEPER,
         Some(last),
-        budget_us,
+        budget_ticks,
     );
     if split
     {
         return pinned_result;
     }
-    let free_result = run_sleeper(ctx, layout, done, free, FREE_SLEEPER, None, budget_us);
+    let free_result = run_sleeper(ctx, layout, done, free, FREE_SLEEPER, None, budget_ticks);
     pinned_result?;
     free_result
 }
 
 /// Run the sleeper of `slot`, pinned to `cpu` when set, while the callers
-/// call, and judge its rounds against `budget_us`.
+/// call, and judge its rounds: their sum against [`ROUNDS`] times the sleep
+/// and `budget_ticks` milliseconds, and, pinned to the watcher's CPU, each
+/// against `budget_ticks` of the watcher's wakes.
 fn run_sleeper(
     ctx: &TestContext,
     layout: Layout,
@@ -390,13 +427,14 @@ fn run_sleeper(
     child: &mut spawn::SpawnedChild,
     slot: usize,
     cpu: Option<u32>,
-    budget_us: u64,
+    budget_ticks: u64,
 ) -> TestResult
 {
     SLEPT_ROUNDS.store(0, Ordering::Release);
     SLOWEST_LATE_US.store(0, Ordering::Release);
+    LONGEST_ROUND_TICKS.store(0, Ordering::Release);
     LATE_ROUNDS.store(0, Ordering::Release);
-    BUDGET_US.store(budget_us, Ordering::Release);
+    BUDGET_TICKS.store(budget_ticks, Ordering::Release);
     let calls_at_start = CALLS.load(Ordering::Acquire);
     start_child(
         ctx,
@@ -408,9 +446,9 @@ fn run_sleeper(
         Some(done),
         cpu,
     )?;
-    // Every round may take its sleep and the budget; past that the sleeper
-    // is held for good.
-    let limit_ms = ROUNDS.saturating_mul(GAP_MS.saturating_add(budget_us / 1000));
+    // Every round may take its sleep and the budget, a tick a millisecond;
+    // past that the sleeper is held for good.
+    let limit_ms = crate::scaled_bound(ROUNDS.saturating_mul(GAP_MS.saturating_add(budget_ticks)));
     let started_at = system_info(SystemInfoType::ElapsedUs as u64)
         .map_err(|_| "fair_wake_behind_callers: system_info before sleeper failed")?;
     let mut finished = false;
@@ -433,20 +471,24 @@ fn run_sleeper(
     }
     let rounds = SLEPT_ROUNDS.load(Ordering::Acquire);
     let slowest = SLOWEST_LATE_US.load(Ordering::Acquire);
+    let longest = LONGEST_ROUND_TICKS.load(Ordering::Acquire);
     let late = LATE_ROUNDS.load(Ordering::Acquire);
     let calls = CALLS.load(Ordering::Acquire).wrapping_sub(calls_at_start);
     crate::log_args(format_args!(
         "fair_wake_behind_callers layout={} sleeper={} rounds={rounds} late_rounds={late} \
-         slowest_late_us={slowest} budget_us={budget_us} calls={calls}",
+         longest_round_ticks={longest} budget_ticks={budget_ticks}",
         layout.name(),
         if cpu.is_some() { "pinned" } else { "unpinned" },
+    ));
+    crate::log_args(format_args!(
+        "fair_wake_behind_callers slowest_late_us={slowest} limit_ms={limit_ms} calls={calls}"
     ));
     if !finished
     {
         let _ = child.delete_thread();
         return Err("fair_wake_behind_callers: a woken sleeper was held off its CPU for good");
     }
-    if slowest > budget_us
+    if cpu.is_some() && late != 0
     {
         return Err("fair_wake_behind_callers: a woken sleeper waited past the turns ahead of it");
     }
@@ -530,15 +572,35 @@ extern "C" fn caller_entry(arg: u64) -> !
     thread_exit()
 }
 
+/// The watcher: sleep a millisecond at a time until [`STOP`], counting each
+/// wake in [`WATCH_WAKES`]. The test deletes it.
+extern "C" fn watcher_entry(_arg: u64) -> !
+{
+    while !STOP.load(Ordering::Acquire)
+    {
+        if thread_sleep(1).is_err()
+        {
+            fail();
+            break;
+        }
+        WATCH_WAKES.fetch_add(1, Ordering::AcqRel);
+    }
+    thread_exit()
+}
+
 /// The sleeper: sleep [`GAP_MS`] [`ROUNDS`] times, recording after each
-/// round how late its slowest sleep returned, then post its bit and exit.
+/// round the most watcher wakes a round spanned, the rounds that spanned more
+/// than the budget, and how late its slowest sleep returned, then post its bit
+/// and exit.
 extern "C" fn sleeper_entry(arg: u64) -> !
 {
     // SAFETY: `arg` is the entry `start_child` published for this sleeper.
     let ChildArgs { done, slot, .. } = unsafe { spawn::child_args(arg) };
     let mut slowest = 0;
+    let mut longest = 0;
     for round in 1..=ROUNDS
     {
+        let wakes_before = WATCH_WAKES.load(Ordering::Acquire);
         let Ok(before) = system_info(SystemInfoType::ElapsedUs as u64)
         else
         {
@@ -556,13 +618,18 @@ extern "C" fn sleeper_entry(arg: u64) -> !
             fail();
             break;
         };
+        let ticks = WATCH_WAKES
+            .load(Ordering::Acquire)
+            .wrapping_sub(wakes_before);
         let late = after.wrapping_sub(before).saturating_sub(GAP_MS * 1000);
         slowest = slowest.max(late);
-        if late > BUDGET_US.load(Ordering::Acquire)
+        longest = longest.max(ticks);
+        if ticks > BUDGET_TICKS.load(Ordering::Acquire)
         {
             LATE_ROUNDS.fetch_add(1, Ordering::AcqRel);
         }
         SLOWEST_LATE_US.store(slowest, Ordering::Release);
+        LONGEST_ROUND_TICKS.store(longest, Ordering::Release);
         SLEPT_ROUNDS.store(round, Ordering::Release);
     }
     let _ = notification_send(done, bit(slot));

@@ -874,9 +874,11 @@ pub struct ThreadControlBlock
     /// the caller has no hard affinity and is not in a fault delivery
     /// (core/kernel/docs/scheduling-internals.md § Wake Protocol Invariants,
     /// "Target CPU selection"). Written only by the thread itself, `Relaxed`,
-    /// before its receive can link it on a receive queue, and read `Relaxed`
-    /// without a lock by the wake of a call that dequeued it from that queue
-    /// under `ep.lock`, which orders the write before the read. Advisory: a
+    /// before its receive can link it on a receive queue or publish it in its
+    /// CPU's parked-receiver slot, and read `Relaxed` without a lock by the
+    /// wake of a call that claimed it, which orders the write before the read:
+    /// a dequeue under `ep.lock`, or a claim of its slot record, whose `AcqRel`
+    /// compare-and-swap reads the record's `SeqCst` publish. Advisory: a
     /// thread that answers such a call with a plain `SYS_IPC_REPLY` after
     /// all wakes that caller as a `SYS_IPC_REPLY_RECV` that runs on does
     /// (`WakeHint::WakerRuns`): an RT caller it outranks is placed off this

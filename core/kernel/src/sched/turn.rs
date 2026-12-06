@@ -271,9 +271,12 @@ pub unsafe fn lend_turn_out(caller: *mut ThreadControlBlock)
 /// mark from the server's word ([`drop_spent`]).
 ///
 /// # Safety
-/// Both are valid TCBs and `caller` is pinned; the binding endpoint's lock is
-/// held with interrupts masked, so this CPU's tick does not charge `server`
-/// before the bind commits or is undone.
+/// Both are valid TCBs and `caller` is pinned. `server` is the running
+/// thread, or a receiver the bind claimed: a receive-queue dequeue, or a claim
+/// of its parked-receiver slot record, with or without the endpoint's lock.
+/// The bind's claim, not a lock, makes the pair the bind's alone, so no
+/// endpoint lock is needed. Interrupts are masked, so this CPU's tick does not charge
+/// `server` before the bind commits or is undone.
 pub unsafe fn take_turn(
     server: *mut ThreadControlBlock,
     caller: *mut ThreadControlBlock,
@@ -309,8 +312,9 @@ pub unsafe fn take_turn(
 /// server's word ([`drop_spent`]). Returns what `take_turn` returns.
 ///
 /// # Safety
-/// As for both: `caller` is the running thread, with interrupts masked;
-/// `server` is claimed by the bind.
+/// As for both: `caller` is the running thread, pinned, with interrupts
+/// masked; `server` is a receiver the bind claimed, with or without the
+/// endpoint's lock.
 pub unsafe fn lend_and_take_turn(
     server: *mut ThreadControlBlock,
     caller: *mut ThreadControlBlock,

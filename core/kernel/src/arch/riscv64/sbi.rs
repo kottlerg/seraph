@@ -28,6 +28,17 @@ pub struct SbiRet
 /// - `a0`–`a2`: SBI arguments
 ///
 /// Returns the SBI return value pair (error in a0, value in a1).
+///
+/// The call orders the caller's memory accesses for the compiler only. The
+/// caller provides the rest of what its call needs:
+/// - A call that signals another hart (an IPI) orders nothing for that hart.
+///   A caller that needs the target to see its earlier stores fences them
+///   first, as `interrupts::sbi_send_ipi_to` does.
+/// - A caller that passes an address ensures it is in the form the function
+///   takes (a physical address, or the virtual address the code it is handed
+///   to reads). It also ensures that the memory stays live for every use the
+///   firmware, or that code, makes of it, and that no live reference exists
+///   to memory the firmware writes.
 #[cfg(not(test))]
 pub fn sbi_call(extension: u64, function: u64, a0: u64, a1: u64, a2: u64) -> SbiRet
 {
@@ -43,8 +54,9 @@ pub fn sbi_call(extension: u64, function: u64, a0: u64, a1: u64, a2: u64) -> Sbi
     // argument), and a remote fence or IPI acts for other harts on state
     // they read. Without `nomem` the compiler keeps each of the caller's
     // memory accesses on its side of the call, whatever the extension and
-    // function, so the call is sound for every caller without an argument
-    // of its own.
+    // function. That is compiler ordering only: what else a call needs to be
+    // sound depends on its arguments, and the caller provides it, as this
+    // function's documentation states.
     unsafe {
         core::arch::asm!(
             "ecall",

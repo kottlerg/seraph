@@ -20,20 +20,21 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use free_pool::{
-    ArenaLayout, Attachment, CHUNK_BYTES, ChargeError, Commit, CommitNeed, DEMAND_CHUNK_PAGES,
-    DeferredRun, DemandRegion, Evict, Fit, FrameDesc, FreeRun, GRANT_RUN_SLOTS, Grant,
-    HANDLE_SLOTS, Ledger, MAX_GRANT_RUNS, NO_MAX, NO_REGION_ID, NODE_NULL, Node, NodeError,
+    ArenaLayout, Attachment, CHUNK_BYTES, ChargeError, ChunkState, Commit, CommitNeed,
+    DEMAND_CHUNK_PAGES, DeferredRun, DemandRegion, Evict, Fit, FrameDesc, FreeRun, GRANT_RUN_SLOTS,
+    Grant, HANDLE_SLOTS, Ledger, MAX_GRANT_RUNS, NO_MAX, NO_REGION_ID, NODE_NULL, Node, NodeError,
     NodeHandle, NodeIdx, NodeSpec, PRESSURE_SLICE, PROCESS_SLOTS, PT_DONATION_PAGES, PressureBits,
     PressureLevel, PressureState, RecheckBudget, RegionError, ResidentPath, ResizeError,
-    SLOT_CACHE_SLOTS, SUB_NODE_SLOTS, SealError, SelectError, Share, SlotCache, SlotStore,
-    Teardown, TeardownBudget, WordStore, ZERO_FRAME_SPAN, arena::Slot, chunk::table_height,
-    chunk_count, chunk_for, commit::grow_need, commit::regrow_need, fault_window, leaf_windows,
-    pending_from, region_grants, region_slots, reserve_pages,
+    SLOT_CACHE_MARK, SLOT_CACHE_SLOTS, SUB_NODE_SLOTS, SealError, SelectError, Share, SlotCache,
+    SlotStore, Teardown, TeardownBudget, WordStore, ZERO_FRAME_SPAN, arena::Slot,
+    chunk::table_height, chunk_count, chunk_for, commit::grow_need, commit::regrow_need,
+    fault_window, leaf_windows, pending_from, region_grants, region_slots, reserve_pages,
 };
 
 use free_pool::lock::{
     HoldTimes, Once, ReaderSlot, SpinReadGuard, SpinRwLock, SpinWriteGuard, StripeGuard, Stripes,
 };
+use free_pool::window::{WINDOW_CHUNKS, WindowRuns};
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels};
 use process_abi::{PROCESS_ABI_VERSION, ProcessInfo, StartupInfo, process_info_ref};
 use syscall_abi::{
@@ -1240,14 +1241,6 @@ fn recheck_deferred(l: &mut MemLedger) -> u64
 /// take freed), so one slot covers it. Every other allocation sees the arena
 /// as full before the reserve and grows it.
 const ARENA_RETURN_RESERVE: u64 = 1;
-
-/// The slots a receive thread's cache of free arena slots holds at least
-/// after its turn's tail ([`refill_slots`]), half its bound
-/// (`free_pool::SLOT_CACHE_SLOTS`): a fault takes at most the run's
-/// descriptor and one node per level of its chunk's path, so the cache
-/// records most faults whole, and one refill in two faults or more keeps it
-/// filled.
-const SLOT_CACHE_MARK: u64 = SLOT_CACHE_SLOTS / 2;
 
 /// Return `run` to the pool through the arena's reserve: the last resort
 /// once growth is ruled out. When even the reserve is spent, the run stays
@@ -3713,6 +3706,7 @@ fn make_page_private(
         committed: Some(reg),
         charged: false,
         cache: NODE_NULL,
+        further: Further::NONE,
     };
     let Ok(frame) = private_copy_locked(l, &target, region, att)
     else
@@ -4019,11 +4013,14 @@ fn select_fault_pages(
 /// (`services/memmgr/docs/ipc-interface.md` § Badge Discipline). Words are
 /// `[kind, faulting_va, access, ip]` (same document, § Kernel-origin fault
 /// message (`FAULT_LABEL`)). On a VM fault whose address lies in a registered
-/// region of a process with a delegated address space, memmgr backs the part
-/// of the [`chunk_for`] chunk containing the faulting page that no earlier run
-/// backs, with one contiguous Memory cap of up to `DEMAND_CHUNK_PAGES` pages,
-/// zeroed ([`zero_run`]), and replies [`syscall_abi::FAULT_REPLY_RESUME`]; a
-/// fault on a page an earlier run backed is resumed without backing. When no
+/// region of a process with a delegated address space, memmgr backs the
+/// fault's window ([`window_target`]): the part of the [`chunk_for`] chunk
+/// containing the faulting page that no earlier run backs and the window
+/// keeps, with one contiguous Memory cap of up to `DEMAND_CHUNK_PAGES` pages,
+/// and each whole further chunk of a stream's window with a cap of its own
+/// ([`take_further`]), each zeroed ([`zero_run`]), and replies
+/// [`syscall_abi::FAULT_REPLY_RESUME`]; a fault on a page an earlier run
+/// backed is resumed without backing. When no
 /// free run covers that part, the largest free run backs the pages around the
 /// faulting one ([`fault_window`]), and the process's budget node bounds the
 /// span backed ([`select_fault_run`], [`back_fault_span`], which holds G for
@@ -4032,9 +4029,9 @@ fn select_fault_pages(
 /// want of memory only when the process may take not even the faulting page,
 /// or, when the map needs page-table funding, not the faulting page and the
 /// least donation beside it
-/// (services/memmgr/docs/memory-pool.md § Demand faults). Backing a chunk
-/// rather than a single page bounds cap-slot consumption (one cap per chunk on
-/// an unfragmented pool). The page tables the map needs come from the client
+/// (services/memmgr/docs/memory-pool.md § Demand faults). Backing whole
+/// chunks bounds cap-slot consumption (one cap per chunk of a stream on an
+/// unfragmented pool); a sparse region's isolated faults take one per page. The page tables the map needs come from the client
 /// address space's own pool; when that pool is exhausted, memmgr funds it and
 /// maps again ([`map_client_chunk`]), so a region's fault does not depend on
 /// the client having funded the pool in advance. Every other VM case —
@@ -4136,7 +4133,7 @@ fn handle_fault(held: &mut Held, req: &IpcMessage, answer: &mut Answer)
     // span around the faulting page (services/memmgr/docs/memory-pool.md
     // § Demand faults).
     let found = fault_target(l, rec, reg, &region, page_base, aspace_cap, &answer.slots);
-    let (mut target, span_pages) = match found
+    let (mut target, mut span_pages) = match found
     {
         Ok(Some(found)) => found,
         Ok(None) =>
@@ -4151,6 +4148,11 @@ fn handle_fault(held: &mut Held, req: &IpcMessage, answer: &mut Answer)
         }
     };
     target.cache = answer.cache;
+    if held.attachment(reg).is_none()
+        && let Some(pages) = window_target(held, reg, &region, &mut target)
+    {
+        span_pages = pages;
+    }
     let slots = &mut answer.slots;
     match serve_span(held, &target, &region, reg, req.word(2), span_pages, slots)
     {
@@ -4223,14 +4225,17 @@ enum SharedFault
     {
         tail: bool
     },
-    /// The run is recorded on its chunk, charged and pinned, but its zero
-    /// ([`Placing::Prepare`]) or its map ([`Placing::Map`]) failed with G
+    /// The window's runs ([`Answer::runs`]) are recorded on their chunks,
+    /// charged and pinned,
+    /// but a zero ([`Placing::Prepare`]), which maps nothing, or a map
+    /// ([`Placing::Map`], indexed across the runs' maps) failed with G
     /// released; the turn ends the fault under an exclusive hold
     /// ([`place_unplaced`]).
     Unplaced(SharedRun, Placing<i64>),
 }
 
-/// The run a demand fault recorded with G held shared ([`record_shared`]).
+/// The fault whose window's runs [`record_shared`] recorded with G held
+/// shared, the runs themselves in [`Answer::runs`].
 #[derive(Clone, Copy)]
 struct SharedRun
 {
@@ -4238,8 +4243,6 @@ struct SharedRun
     rec: NodeIdx,
     /// The region's slot.
     reg: NodeIdx,
-    /// The run, which backs its chunk whole.
-    frame: FrameDesc,
     /// The process's delegated address space.
     aspace_cap: u64,
     /// The region's protection.
@@ -4249,13 +4252,15 @@ struct SharedRun
 /// Serve the demand fault `req` with G held shared, marking reader slot
 /// `slot` (services/memmgr/docs/memory-pool.md § Demand faults,
 /// § Concurrency): at NORMAL, a VM fault carrying no cap, on an unbacked
-/// chunk of an uncommitted region, backed whole by a run of this thread's
-/// cache, takes no exclusive hold of G. Under a shared hold the run is
-/// recorded on its chunk, charged and pinned ([`record_shared`]); with no
-/// hold it is zeroed ([`zero_run`]) and mapped; under a shared hold again
-/// its chunk is unpinned and the turn's tail read for work
-/// ([`tail_due`]). The faulting process's stripe is held throughout. A fault
-/// it does not serve goes to an exclusive hold with nothing changed, so
+/// chunk of an uncommitted region that its window covers whole, backed by a
+/// run of this thread's cache, takes no exclusive hold of G, nor do the
+/// further chunks of its window that the cache serves. Under a shared hold
+/// the runs are recorded on their chunks, charged and pinned
+/// ([`record_shared`]); with no hold each is zeroed ([`zero_run`]), and then
+/// each mapped; under a shared hold again their chunks are unpinned and the
+/// turn's tail read for work ([`tail_due`]). The faulting process's stripe
+/// is held throughout. A fault it does not serve goes to an exclusive hold
+/// with nothing changed, so
 /// every decline, clamp and fault-around is [`handle_fault`]'s. It takes no
 /// slot of memmgr's `CSpace`: its run's cap was made by the refill that
 /// filled the cache, under an exclusive hold, and its zero and map derive
@@ -4279,13 +4284,17 @@ fn shared_fault(req: &IpcMessage, answer: &mut Answer, slot: usize) -> SharedFau
         return SharedFault::Escalate;
     };
     drop(held);
-    let (frame, job) = (run.frame, MapJob::of(&run.frame, 0, run.prot));
-    // Write the run before the process can read it (services/memmgr/docs/
-    // memory-pool.md § Frame contents).
-    let placed = zero_run(frame.cap_slot, u64::from(frame.page_count))
+    let frames = answer.runs.frames();
+    let jobs = window_jobs(frames, run.prot);
+    // Write the runs before the process can read them (services/memmgr/docs/
+    // memory-pool.md § Frame contents), each before the first map, so a zero
+    // that fails leaves nothing mapped.
+    let placed = frames
+        .iter()
+        .try_for_each(|frame| zero_run(frame.cap_slot, u64::from(frame.page_count)))
         .map_err(Placing::Prepare)
         .and_then(|()| {
-            run_map_jobs(run.aspace_cap, core::slice::from_ref(&job), 0)
+            run_map_jobs(run.aspace_cap, jobs.get(..frames.len()).unwrap_or(&[]), 0)
                 .map_err(|(index, e)| Placing::Map(index, e))
         });
     if let Err(failure) = placed
@@ -4295,7 +4304,7 @@ fn shared_fault(req: &IpcMessage, answer: &mut Answer, slot: usize) -> SharedFau
     let held = read_ledger(slot, HoldKind::FaultEnd);
     // SAFETY: as in record_shared: this thread holds G shared and the
     // faulting process's stripe.
-    unsafe { held.unpin_shared(run.rec, run.reg, frame.va) };
+    unsafe { held.unpin_shared_runs(run.rec, run.reg, &answer.runs) };
     answer.set_status(syscall_abi::FAULT_REPLY_RESUME);
     let tail = tail_due(&held, answer);
     drop(held);
@@ -4307,9 +4316,11 @@ fn shared_fault(req: &IpcMessage, answer: &mut Answer, slot: usize) -> SharedFau
 }
 
 /// Section A of a fault served with G held shared ([`shared_fault`]): find
-/// the faulting process and region, and record the run on the faulting page's
-/// chunk ([`free_pool::Ledger::fault_shared`]), with the admission
-/// `admissible` reads, the growth floor its reserve; then send the limit event
+/// the faulting process and region, and record the runs of the fault's window
+/// on their chunks ([`free_pool::Ledger::fault_shared_window`]) and in
+/// [`Answer::runs`], with the
+/// admission `admissible` reads, the growth floor its reserve, the window's
+/// further chunks only at NORMAL ([`last_pressure_state`]); then send the limit event
 /// of each node of the process's chain at its max, as a section's end does
 /// ([`signal_limits`]). `None` when the fault is not one a shared hold
 /// serves, or the admission refused it; nothing changed then.
@@ -4337,14 +4348,17 @@ fn record_shared(l: &MemLedger, req: &IpcMessage, answer: &mut Answer) -> Option
     // process the fault's badge names (`stripe_key`), which its turn took
     // before G; `answer.cache` and `answer.slots` are this thread's caches,
     // which no other thread reaches.
-    let frame = unsafe {
-        l.fault_shared(
+    unsafe {
+        l.fault_shared_window(
             rec,
             reg,
             va & !(PAGE_SIZE - 1),
             answer.cache,
             &mut answer.slots,
             reserve,
+            last_pressure_state(),
+            pool_total_pages(),
+            &mut answer.runs,
         )
     }
     .ok()?;
@@ -4357,7 +4371,6 @@ fn record_shared(l: &MemLedger, req: &IpcMessage, answer: &mut Answer) -> Option
     Some(SharedRun {
         rec,
         reg,
-        frame,
         aspace_cap,
         prot: region.prot,
     })
@@ -4388,13 +4401,15 @@ fn tail_due(l: &MemLedger, answer: &Answer) -> bool
         || answer.slots.len() < SLOT_CACHE_MARK
 }
 
-/// End, under an exclusive hold of G, the fault `req` whose run `run`
-/// [`shared_fault`] recorded but did not place, for `failure`. A map that
-/// failed is funded and made again as [`back_fault_span`]'s is
-/// ([`fund_and_place`]), and the chunk is unpinned. A zero that failed, or a
-/// map that funding cannot make, takes the run back ([`undo_fault_run`]),
-/// and the fault is served again as any is ([`handle_fault`]), which declines
-/// it or backs it with a smaller run.
+/// End, under an exclusive hold of G, the fault `req` whose window's runs
+/// The window of the fault `run`, its runs in [`Answer::runs`], which
+/// [`shared_fault`] recorded but did not place, for `failure`. A map
+/// that failed is funded and made again as [`back_fault_span`]'s is
+/// ([`fund_and_place`]). The runs mapped whole, the faulting chunk's first,
+/// are kept and the rest taken back ([`settle_window`]). When not even the
+/// faulting chunk's run is mapped (a zero failed, or funding cannot make its
+/// map), every run is taken back, and the fault is served again as any is
+/// ([`handle_fault`]), which declines it or backs it with a smaller run.
 fn place_unplaced(
     held: &mut Held,
     req: &IpcMessage,
@@ -4404,7 +4419,14 @@ fn place_unplaced(
 )
 {
     held.set_kind(HoldKind::FaultTake);
-    let frame = run.frame;
+    let runs = answer.runs;
+    let frames = runs.frames();
+    let Some(&frame) = frames.first()
+    else
+    {
+        handle_fault(held, req, answer);
+        return;
+    };
     let end = frame
         .va
         .saturating_add(u64::from(frame.page_count).saturating_mul(PAGE_SIZE));
@@ -4420,24 +4442,26 @@ fn place_unplaced(
         committed: None,
         charged: true,
         cache: answer.cache,
+        further: Further::NONE,
     };
-    let job = MapJob::of(&frame, 0, run.prot);
-    let placed = match failure
+    let all = window_jobs(frames, run.prot);
+    let jobs = all.get(..frames.len()).unwrap_or(&[]);
+    let mapped = match failure
     {
-        Placing::Map(from, e) =>
+        Placing::Map(from, e) => match fund_and_place(held, &target, jobs, 0, from, e)
         {
-            fund_and_place(held, &target, core::slice::from_ref(&job), 0, from, e)
-        }
-        Placing::Prepare(e) => Err(MapRefusal::Map(e)),
+            Ok(()) => frames.len(),
+            Err((index, _)) => job_of(jobs, index),
+        },
+        Placing::Prepare(_) => 0,
     };
-    if placed.is_ok()
+    settle_window(held, &target, run.reg, frames, mapped);
+    if mapped > 0
     {
-        held.unpin_chunk(run.rec, run.reg, frame.va);
         held.set_kind(HoldKind::FaultEnd);
         answer.set_status(syscall_abi::FAULT_REPLY_RESUME);
         return;
     }
-    undo_fault_run(held, &target, run.reg, frame);
     handle_fault(held, req, answer);
 }
 
@@ -4493,6 +4517,7 @@ fn fault_target(
         committed,
         charged: false,
         cache: NODE_NULL,
+        further: Further::NONE,
     };
     // The span lies in the chunk, so its page count is at most
     // `DEMAND_CHUNK_PAGES`, and at least 1, the page.
@@ -4567,20 +4592,103 @@ struct FaultTarget
     /// a whole chunk comes from first ([`select_fault_pages`]); [`NODE_NULL`]
     /// for none.
     cache: NodeIdx,
+    /// The chunks of the fault's window past the faulting page's
+    /// ([`window_target`]), which [`back_fault_span`] backs beside it.
+    further: Further,
+}
+
+/// The chunks past the faulting one that a demand fault's window backs, by
+/// base, nearest first ([`free_pool::window::FaultSpan::further`]).
+#[derive(Clone, Copy)]
+struct Further
+{
+    bases: [u64; WINDOW_CHUNKS],
+    count: usize,
+}
+
+impl Further
+{
+    /// No further chunk: the fault backs its own chunk's span alone.
+    const NONE: Self = Self {
+        bases: [0; WINDOW_CHUNKS],
+        count: 0,
+    };
+
+    /// Add the chunk at `base`; nothing once the window holds
+    /// [`WINDOW_CHUNKS`] chunks.
+    fn push(&mut self, base: u64)
+    {
+        if let Some(at) = self.bases.get_mut(self.count)
+        {
+            *at = base;
+            self.count = self.count.saturating_add(1);
+        }
+    }
+
+    /// The chunks' bases, nearest first.
+    fn bases(&self) -> &[u64]
+    {
+        self.bases.get(..self.count).unwrap_or(&[])
+    }
+}
+
+/// Fit `target`, a fault in the region `reg` (`region`) that no attachment
+/// maps, to the fault's window ([`free_pool::Ledger::demand_window`];
+/// services/memmgr/docs/memory-pool.md § Demand faults): narrow its span to
+/// the window's part in the faulting page's chunk, name the window's further
+/// chunks, and write the region's isolation score the window leaves. Returns
+/// the span's pages; `None`, the target as it was, when the page is backed,
+/// or when its part in the chunk would not lie in the span, which the window's
+/// contract excludes.
+fn window_target(
+    l: &mut MemLedger,
+    reg: NodeIdx,
+    region: &DemandRegion,
+    target: &mut FaultTarget,
+) -> Option<u32>
+{
+    let window = l.demand_window(reg, target.page_base)?;
+    l.set_fault_score(reg, window.score);
+    let page = target.page_base.saturating_sub(region.va_base) / PAGE_SIZE;
+    let va = |p: u64| region.va_base.saturating_add(p.saturating_mul(PAGE_SIZE));
+    let (first, end) = window.in_chunk(page);
+    let span = (va(first), va(end));
+    // The window holds no backed page and the faulting one, so its part in
+    // the chunk lies in the span the chunk's entry gave; one that did not
+    // would leave the span as it was.
+    if span.0 < target.span.0
+        || span.1 > target.span.1
+        || target.page_base < span.0
+        || target.page_base >= span.1
+    {
+        return None;
+    }
+    target.span = span;
+    for index in window.further(page)
+    {
+        target
+            .further
+            .push(va(index.saturating_mul(u64::from(DEMAND_CHUNK_PAGES))));
+    }
+    // The part lies in the chunk, so it fits a `u32`.
+    u32::try_from(end.saturating_sub(first)).ok()
 }
 
 /// Back the span of `target` in the region `reg` with one run of at most
 /// `span_pages` pages around the faulting page, written by `fill` and mapped
-/// into the process, with G held only for the bookkeeping
-/// (services/memmgr/docs/memory-pool.md § Demand faults): under G the run is
-/// selected, as much of the span as the budget admits
+/// into the process, and each of its window's further chunks that a run is
+/// taken for ([`take_further`]) with a zeroed run of its own, with G held only
+/// for the bookkeeping (services/memmgr/docs/memory-pool.md § Demand faults):
+/// under G the run is selected, as much of the span as the budget admits
 /// ([`select_fault_run`]), and recorded on its chunk, charged and pinned
-/// ([`take_fault_run`]); with G released it is written and mapped, `unmap`
-/// first unmapping what the process maps where the run goes
-/// ([`place_released`]); under G again, in the turn's tail section, its chunk
-/// is unpinned, or a run that was not mapped is taken back
-/// ([`undo_fault_run`]). When the map needs page-table funding the budget or
-/// the reserve refuses beside a run of more than one page, a run smaller by
+/// ([`take_fault_run`]), as is each further chunk's; with G released each is
+/// written, `unmap` first unmapping what the process maps where the
+/// faulting chunk's run goes, and then mapped; under G again, in the turn's
+/// tail section, the chunks of the runs mapped are unpinned, and a run that
+/// was not mapped is taken back ([`settle_window`]). A further chunk whose
+/// zero or map fails ends the window there. When the map needs page-table
+/// funding the budget or the reserve refuses beside a run of more than one
+/// page, a run smaller by
 /// the least donation backs the fault instead, so the fault is declined only
 /// when not even the faulting page and the least donation fit. The faulting
 /// process's stripe is held throughout, so no request acting for it runs
@@ -4599,57 +4707,70 @@ fn back_fault_span(
 ) -> Result<(), (FaultDecline, u64)>
 {
     let mut cap = span_pages;
+    let mut further = target.further;
     loop
     {
         let frame = take_fault_run(held, target, reg, cap, slots)?;
-        // The run is recorded and charged: the map's funding admits no
-        // pending pages beside it, and holds no slot for its record.
+        let runs = take_further(held, target, reg, frame, further, slots);
+        // A retry backs less than its span, and takes no further chunk.
+        further = Further::NONE;
+        // The runs are recorded and charged: the maps' funding admits no
+        // pending pages beside them, and holds no slot for their records.
         let placed = FaultTarget {
             held: 0,
             charged: true,
+            further: Further::NONE,
             ..*target
         };
-        let (aspace_cap, cap_slot, pages) = (
-            target.aspace_cap,
-            frame.cap_slot,
-            u64::from(frame.page_count),
-        );
+        let aspace_cap = target.aspace_cap;
         let before = unmap.take();
-        let job = MapJob::of(&frame, 0, target.prot);
-        let placing = place_released(held, &placed, &job, 0, move || {
-            // Write the run before the process can read it (services/memmgr/
-            // docs/memory-pool.md § Frame contents).
-            match fill
+        let all = window_jobs(runs.frames(), target.prot);
+        // The closure reads the runs and their maps where they lie.
+        let (runs_at, all_at) = (&runs, &all);
+        let placing = release_for(held, move || {
+            if let Err(e) = fill_run(fill, &frame, before, aspace_cap)
             {
-                Fill::Zero => zero_run(cap_slot, pages)?,
-                // SAFETY: `cap_slot` is a run just taken from the free pool or
-                // a cache, which memmgr maps nowhere in its own address space,
-                // so the write changes no memory memmgr reads. `src` is a page
-                // of memmgr's own view of an object frame the attachment holds
-                // ([`copy_object_page`]), which the kernel reads, mapped until
-                // the object retires, which no attached object does while the
-                // faulting process's stripe is held.
-                Fill::Copy(src) => unsafe { syscall::memory_write_all(cap_slot, 0, 1, src) }?,
+                return (0, Err(Placing::Prepare(e)));
             }
-            if let Some((va, n)) = before
-            {
-                // The unmap invalidates each leaf on every CPU before it
-                // returns, so no thread of the process reads the old page
-                // through a stale entry where the run is then mapped writable.
-                // SAFETY: `aspace_cap` is a client address space procmgr
-                // delegated (`DELEGATE_ASPACE`), never memmgr's own, so the
-                // unmap changes nothing memmgr runs on.
-                unsafe { syscall::mem_unmap(aspace_cap, va, n) }?;
-            }
-            Ok(())
+            // A further chunk's run whose zero fails ends the window there,
+            // its run and those after it mapped nowhere.
+            let zeroed = runs_at
+                .frames()
+                .iter()
+                .skip(1)
+                .take_while(|f| zero_run(f.cap_slot, u64::from(f.page_count)).is_ok())
+                .count()
+                .saturating_add(1);
+            let jobs = all_at.get(..zeroed).unwrap_or(&[]);
+            let mapped = run_map_jobs(aspace_cap, jobs, 0);
+            (zeroed, mapped.map_err(|(index, e)| Placing::Map(index, e)))
         });
-        let Err(refusal) = placing
-        else
+        let (zeroed, placing) = placing;
+        let jobs = all.get(..zeroed).unwrap_or(&[]);
+        let mapped = match placing
         {
-            held.unpin_chunk(target.rec, reg, frame.va);
-            return Ok(());
+            Ok(()) => Ok(zeroed),
+            Err(Placing::Prepare(e)) => Err(MapRefusal::Map(e)),
+            Err(Placing::Map(from, e)) => match fund_and_place(held, &placed, jobs, 0, from, e)
+            {
+                Ok(()) => Ok(zeroed),
+                Err((index, refusal)) => match job_of(jobs, index)
+                {
+                    0 => Err(refusal),
+                    whole => Ok(whole),
+                },
+            },
         };
-        undo_fault_run(held, target, reg, frame);
+        let refusal = match mapped
+        {
+            Ok(whole) =>
+            {
+                settle_window(held, target, reg, runs.frames(), whole);
+                return Ok(());
+            }
+            Err(refusal) => refusal,
+        };
+        settle_window(held, target, reg, runs.frames(), 0);
         match refusal
         {
             MapRefusal::Limit | MapRefusal::Reserve(_) if frame.page_count > 1 =>
@@ -4664,6 +4785,235 @@ fn back_fault_span(
             {
                 return Err((FaultDecline::MapFailed, e.unsigned_abs()));
             }
+        }
+    }
+}
+
+/// Write the fault's run `frame` before the process can read it
+/// (services/memmgr/docs/memory-pool.md § Frame contents), as `fill` says,
+/// then unmap `before`, the pages the process maps where the run goes, from
+/// its address space `aspace_cap`. Runs with G released.
+fn fill_run(
+    fill: Fill,
+    frame: &FrameDesc,
+    before: Option<(u64, u64)>,
+    aspace_cap: u64,
+) -> Result<(), i64>
+{
+    let (cap_slot, pages) = (frame.cap_slot, u64::from(frame.page_count));
+    match fill
+    {
+        Fill::Zero => zero_run(cap_slot, pages)?,
+        // SAFETY: `cap_slot` is a run just taken from the free pool or a
+        // cache, which memmgr maps nowhere in its own address space, so the
+        // write changes no memory memmgr reads. `src` is a page of memmgr's
+        // own view of an object frame the attachment holds
+        // ([`copy_object_page`]), which the kernel reads, mapped until the
+        // object retires, which no attached object does while the faulting
+        // process's stripe is held.
+        Fill::Copy(src) => unsafe { syscall::memory_write_all(cap_slot, 0, 1, src) }?,
+    }
+    if let Some((va, n)) = before
+    {
+        // The unmap invalidates each leaf on every CPU before it returns, so
+        // no thread of the process reads the old page through a stale entry
+        // where the run is then mapped writable.
+        // SAFETY: `aspace_cap` is a client address space procmgr delegated
+        // (`DELEGATE_ASPACE`), never memmgr's own, so the unmap changes
+        // nothing memmgr runs on.
+        unsafe { syscall::mem_unmap(aspace_cap, va, n) }?;
+    }
+    Ok(())
+}
+
+/// The runs of the window of `target`, a fault in the region `reg`: the
+/// faulting chunk's `frame`, then a run for each of the chunks of `further`
+/// ([`take_window_chunk`]), nearest first, up to the first not taken. A
+/// further chunk is a prefetch, taken only while the pressure level is
+/// NORMAL ([`free_pool::Ledger::window_extends`]) and when `frame` backs the
+/// whole span of `target` (services/memmgr/docs/memory-pool.md § Demand
+/// faults).
+fn take_further(
+    l: &mut MemLedger,
+    target: &FaultTarget,
+    reg: NodeIdx,
+    frame: FrameDesc,
+    further: Further,
+    slots: &mut SlotCache,
+) -> WindowRuns
+{
+    let mut runs = WindowRuns::one(frame);
+    let end = frame
+        .va
+        .saturating_add(u64::from(frame.page_count).saturating_mul(PAGE_SIZE));
+    if further.bases().is_empty()
+        || (frame.va, end) != target.span
+        || !l.window_extends(last_pressure_state(), pool_total_pages())
+    {
+        return runs;
+    }
+    for &base in further.bases()
+    {
+        if runs.is_full()
+        {
+            break;
+        }
+        let Some(frame) = take_window_chunk(l, target, reg, base, slots)
+        else
+        {
+            break;
+        };
+        runs.push(frame);
+    }
+    runs
+}
+
+/// A run recorded on the chunk at `base` of the region `reg`, a further chunk
+/// of the window of `target`, charged and pinned
+/// ([`free_pool::Ledger::back_chunk_pinned`]); `None`, nothing changed, when
+/// the chunk is not unbacked with no backed page, or its charge is not
+/// admitted whole without a recheck, a limit event or an eviction (a committed
+/// region's draw room above its floor, [`evict::draw_floor`]; else
+/// [`free_pool::Ledger::admissible`]), or no run of the faulting thread's
+/// cache or one contiguous free run covers it, or its record's slots cannot
+/// be secured.
+fn take_window_chunk(
+    l: &mut MemLedger,
+    target: &FaultTarget,
+    reg: NodeIdx,
+    base: u64,
+    slots: &mut SlotCache,
+) -> Option<FrameDesc>
+{
+    let region = l.region(reg)?;
+    let (chunk_base, pages) = chunk_for(&region, base);
+    let entry = l.chunk_at(reg, base);
+    if chunk_base != base
+        || entry.state() != ChunkState::Unbacked
+        || entry.backed() != 0
+        || entry.pinned()
+    {
+        return None;
+    }
+    let want = u64::from(pages);
+    let admitted = if target.committed.is_some()
+    {
+        let floor = evict::draw_floor(l, target.rec);
+        l.draw_room(floor) >= want
+    }
+    else
+    {
+        let reserve = l.growth_floor(pool_total_pages());
+        l.admissible(target.rec, want, reserve) == Ok(want)
+    };
+    if !admitted
+    {
+        return None;
+    }
+    let cached = if pages == DEMAND_CHUNK_PAGES
+    {
+        l.pool.cache_pop(&mut l.arena, target.cache)
+    }
+    else
+    {
+        None
+    };
+    let run = if let Some(run) = cached
+    {
+        run
+    }
+    else
+    {
+        let grant = select(l, pages, Fit::Contiguous).ok()?;
+        let (cap_slot, count, phys_base) = grant.entries[0];
+        let run = FreeRun {
+            cap_slot,
+            page_count: u64::from(count),
+            phys_base,
+        };
+        if count != pages
+        {
+            insert_run(l, run);
+            return None;
+        }
+        run
+    };
+    let frame = FrameDesc {
+        cap_slot: run.cap_slot,
+        page_count: pages,
+        phys_base: run.phys_base,
+        va: base,
+        region_id: NO_REGION_ID,
+        charge: NODE_NULL,
+    };
+    let need = l.back_slots_beyond(reg, base, slots);
+    if !ensure_committed_slots(l, need, target.committed)
+        || l.back_chunk_pinned(target.rec, reg, frame, slots).is_err()
+    {
+        insert_run(l, run);
+        return None;
+    }
+    Some(frame)
+}
+
+/// The map of each of the window's runs `frames` with the protection `prot`,
+/// in the order of the runs; the array's entries past them map nothing.
+fn window_jobs(frames: &[FrameDesc], prot: u64) -> [MapJob; WINDOW_CHUNKS]
+{
+    let none = MapJob {
+        cap: 0,
+        va: 0,
+        offset: 0,
+        pages: 0,
+        step: 0,
+        prot,
+    };
+    let mut jobs = [none; WINDOW_CHUNKS];
+    for (job, frame) in jobs.iter_mut().zip(frames)
+    {
+        *job = MapJob::of(frame, 0, prot);
+    }
+    jobs
+}
+
+/// The index in `jobs` of the job that holds the map of index `index`
+/// counted across them ([`run_map_jobs`]): the jobs before it are mapped
+/// whole when that map fails.
+fn job_of(jobs: &[MapJob], index: usize) -> usize
+{
+    let mut base: usize = 0;
+    for (i, job) in jobs.iter().enumerate()
+    {
+        base = base.saturating_add(map_count(job));
+        if index < base
+        {
+            return i;
+        }
+    }
+    jobs.len().saturating_sub(1)
+}
+
+/// End the runs `frames` of the window of `target` in the region `reg` under
+/// G, the faulting chunk's first: the chunks of the first `mapped`, each
+/// mapped whole, are unpinned, and each run after them is taken back
+/// ([`undo_fault_run`]).
+fn settle_window(
+    held: &mut Held,
+    target: &FaultTarget,
+    reg: NodeIdx,
+    frames: &[FrameDesc],
+    mapped: usize,
+)
+{
+    for (i, &frame) in frames.iter().enumerate()
+    {
+        if i < mapped
+        {
+            held.unpin_chunk(target.rec, reg, frame.va);
+        }
+        else
+        {
+            undo_fault_run(held, target, reg, frame);
         }
     }
 }
@@ -5188,10 +5538,8 @@ pub(crate) fn place_jobs_released<E>(
     {
         Ok(()) => Ok(()),
         Err(Placing::Prepare(e)) => Err(Placed::Prepare(e)),
-        Err(Placing::Map(index, e)) =>
-        {
-            fund_and_place(held, target, jobs, pending, index, e).map_err(Placed::Map)
-        }
+        Err(Placing::Map(index, e)) => fund_and_place(held, target, jobs, pending, index, e)
+            .map_err(|(_, refusal)| Placed::Map(refusal)),
     }
 }
 
@@ -5202,7 +5550,8 @@ pub(crate) fn place_jobs_released<E>(
 /// the map that failed. G is held on return.
 ///
 /// # Errors
-/// As [`map_client_chunk`]'s.
+/// The index across `jobs` of the map that failed last, the maps before it
+/// made, and the refusal, as [`map_client_chunk`]'s.
 fn fund_and_place(
     held: &mut Held,
     target: &FaultTarget,
@@ -5210,13 +5559,13 @@ fn fund_and_place(
     pending: u64,
     mut from: usize,
     mut e: i64,
-) -> Result<(), MapRefusal>
+) -> Result<(), (usize, MapRefusal)>
 {
     let aspace_cap = target.aspace_cap;
     let mut rounds = 0u32;
     loop
     {
-        fund_or_refuse(held, target, pending, e, rounds)?;
+        fund_or_refuse(held, target, pending, e, rounds).map_err(|refusal| (from, refusal))?;
         rounds = rounds.saturating_add(1);
         let Err((index, failed)) = release_for(held, || run_map_jobs(aspace_cap, jobs, from))
         else
@@ -6927,6 +7276,11 @@ struct Answer
     /// and handed to its exclusive hold ([`record_shared`], [`fault_region`]),
     /// cleared at each turn's start.
     found: Option<(NodeIdx, NodeIdx)>,
+    /// The runs of the window the turn's fault recorded with G held shared
+    /// ([`record_shared`]), which [`shared_fault`] places, or an exclusive
+    /// hold settles when it could not ([`place_unplaced`]); kept here so the
+    /// window is written once and not copied.
+    runs: WindowRuns,
     /// memmgr's used `CSpace` slots when the last receive returned, on a
     /// one-CPU system ([`sole_receiver_cspace_used`]).
     #[cfg(debug_assertions)]
@@ -6956,6 +7310,7 @@ impl Answer
             cache: NODE_NULL,
             slots: SlotCache::EMPTY,
             found: None,
+            runs: WindowRuns::EMPTY,
             #[cfg(debug_assertions)]
             used_at_receive: None,
         }

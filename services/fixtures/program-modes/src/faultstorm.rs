@@ -6,11 +6,15 @@
 //! `faultstorm`: demand faults on fresh chunks of a region of this process's
 //! own, taken by one or more threads at once in rounds its spawner starts.
 //!
-//! Argv: `faultstorm <cpu> <chunks> <threads> <touch|verify>`. The main thread
-//! pins itself to CPU `<cpu>`, and helper thread t to CPU `(<cpu> + t)` modulo
-//! the CPUs online; each thread owns `<chunks>` chunks of the process's region,
-//! a chunk being `DEMAND_CHUNK_PAGES` (16) pages, the run memmgr backs on one
-//! fault. The spawner drives it over stdin and stdout one byte at a time
+//! Argv: `faultstorm <cpu> <chunks> <threads> <touch|verify> [packed|paired]`.
+//! The main thread pins itself to CPU `<cpu>`, and helper thread t to CPU
+//! `(<cpu> + t)` modulo the CPUs online; each thread owns `<chunks>` chunks of
+//! the process's region, a chunk being `DEMAND_CHUNK_PAGES` (16) pages. In
+//! the `packed` layout, the default, a thread's chunks are consecutive, so
+//! memmgr's window grows along them and one fault backs several; in the
+//! `paired` layout they come in pairs with a chunk left out after each pair,
+//! so each store is one fault backing its chunk alone
+//! (services/memmgr/docs/memory-pool.md § Demand faults). The spawner drives it over stdin and stdout one byte at a time
 //! (services/fixtures/program-modes/README.md § faultstorm): `g` faults every
 //! thread's chunks and answers `d`; `t` does the same and answers `d` with
 //! the round's start and end on the kernel's elapsed clock; `n` replaces the
@@ -68,6 +72,19 @@ enum Check
     Verify,
 }
 
+/// Where a thread's chunks lie in its slice of the region.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Layout
+{
+    /// Consecutive: chunk i is the slice's chunk i.
+    Packed,
+    /// In pairs, a chunk left out after each: chunk i is the slice's chunk
+    /// `3 * (i / 2) + i % 2`. The first of a pair has no backed neighbour,
+    /// and the second only the first's 16 pages below it, so memmgr backs
+    /// each chunk alone on its own fault, and the region never turns sparse.
+    Paired,
+}
+
 /// The arguments after the mode name.
 #[derive(Clone, Copy)]
 struct Args
@@ -76,6 +93,30 @@ struct Args
     chunks: u64,
     threads: u32,
     check: Check,
+    layout: Layout,
+}
+
+impl Args
+{
+    /// The chunks of one thread's slice of the region.
+    fn slice_chunks(self) -> u64
+    {
+        match self.layout
+        {
+            Layout::Packed => self.chunks,
+            Layout::Paired => self.chunks.div_ceil(2).saturating_mul(3),
+        }
+    }
+
+    /// The slice's chunk that holds the thread's chunk `chunk`.
+    fn slice_chunk(self, chunk: u64) -> u64
+    {
+        match self.layout
+        {
+            Layout::Packed => chunk,
+            Layout::Paired => (chunk / 2).saturating_mul(3).saturating_add(chunk % 2),
+        }
+    }
 }
 
 /// What the threads share: the region's base for the round, the barriers that
@@ -127,11 +168,18 @@ fn parse() -> Option<Args>
         "verify" => Check::Verify,
         _ => return None,
     };
+    let layout = match args.next().as_deref()
+    {
+        None | Some("packed") => Layout::Packed,
+        Some("paired") => Layout::Paired,
+        Some(_) => return None,
+    };
     Some(Args {
         cpu,
         chunks,
         threads,
         check,
+        layout,
     })
 }
 
@@ -168,7 +216,7 @@ fn run(args: Args) -> Result<(), u8>
             .map_err(|_| EXIT_SPAWN)?;
     }
     let pages = args
-        .chunks
+        .slice_chunks()
         .checked_mul(u64::from(args.threads))
         .and_then(|c| c.checked_mul(CHUNK_PAGES))
         .ok_or(EXIT_ARGS)?;
@@ -275,8 +323,8 @@ fn pin(cpu: u32) -> Result<(), u8>
 fn page_va(args: Args, base: u64, thread: u32, chunk: u64, page: u64) -> u64
 {
     let index = u64::from(thread)
-        .wrapping_mul(args.chunks)
-        .wrapping_add(chunk);
+        .wrapping_mul(args.slice_chunks())
+        .wrapping_add(args.slice_chunk(chunk));
     base.wrapping_add(index.wrapping_mul(CHUNK_BYTES))
         .wrapping_add(page.wrapping_mul(PAGE_SIZE))
 }

@@ -563,14 +563,6 @@ unsafe fn pin_claimed(server: *mut ThreadControlBlock)
 /// provenance covers the slot hints after the state ([`hints`]). `caller`
 /// must be valid and the running thread, its message staged in its `ipc_msg`. Call with no scheduler lock and no
 /// `ep.lock` held.
-// too_many_lines: the local claim, then one rendezvous under one ep.lock hold,
-// whose arms (bind a waiting server, or park on the send queue) each commit
-// the caller's park before the lock is released; the TCB accesses take one
-// unsafe operation per block (docs/coding-standards.md § Unsafe Code).
-#[expect(
-    clippy::too_many_lines,
-    reason = "one rendezvous whose arms commit the caller's park under one ep.lock hold"
-)]
 #[cfg(not(test))]
 pub unsafe fn endpoint_call(
     ep: *mut EndpointState,
@@ -595,8 +587,8 @@ pub unsafe fn endpoint_call(
         // SAFETY: interrupts are off.
         && let Some(table) = unsafe { local_receiver_table() }
     {
-        // SAFETY: a claimed receiver is a valid TCB whose park this claim won.
-        let server = table.take_local(&raw const ep.recv, hints, |s| unsafe { pin_claimed(s) });
+        // SAFETY: table is this CPU's, and interrupts are off.
+        let server = unsafe { table.take_local(&raw const ep.recv, hints) };
         if !server.is_null()
         {
             // SAFETY: caller is the running thread, interrupts are off, and
@@ -1190,11 +1182,6 @@ pub unsafe fn endpoint_recv(
 /// slot, kept live by the caller's reference; `hints` are its slot hints;
 /// `server` is the running thread; interrupts are off.
 #[cfg(not(test))]
-#[inline(always)]
-#[expect(
-    clippy::inline_always,
-    reason = "inlined into endpoint_recv, the one caller, on the receive round trip"
-)]
 unsafe fn park_in_slot(
     ep: *mut EndpointState,
     hints: &[core::sync::atomic::AtomicU8],
@@ -1355,9 +1342,11 @@ unsafe fn link_evicted(
         unsafe { (*ep).send.is_empty() },
         "link_evicted: a caller is queued beside a parked receiver"
     );
+    // SAFETY: ep is live and its lock held.
+    let recv = unsafe { &mut (*ep).recv };
     // SAFETY: this CPU put the record in transit, and holds the endpoint's
     // lock.
-    let _ = unsafe { (*ep).recv.link_evicted(table, index, stamp, evicted) };
+    let _ = unsafe { recv.link_evicted(table, index, stamp, evicted) };
     // SAFETY: paired with lock_raw above.
     unsafe { lock.unlock_raw(saved) };
 }

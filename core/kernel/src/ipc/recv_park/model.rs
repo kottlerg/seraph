@@ -1564,17 +1564,46 @@ enum Reuse
     NewThread,
 }
 
-/// 4: the owner's local claim against a remover.
-fn local_against_remover() -> State
+/// 4: the owner's local claim against a remover from `cpu`: another CPU,
+/// or the claimant's own, whose interrupts-off section the remover cannot
+/// enter.
+fn local_against_remover_on(cpu: Option<usize>) -> State
 {
     State::new(
         &[(0, E0)],
         &[
             (Role::Park { t: 0, ep: E0 }, C0, Start::Now),
             (Role::Local { ep: E0 }, C0, Start::After(0)),
-            (Role::Remove { t: 0 }, C1, Start::Parked(0)),
+            (Role::Remove { t: 0 }, cpu, Start::Parked(0)),
         ],
     )
+}
+
+fn local_against_remover() -> State
+{
+    local_against_remover_on(C1)
+}
+
+/// Whether some interleaving from `start` reaches a state `at` holds of.
+fn reaches(p: Protocol, start: State, at: impl Fn(&State) -> bool) -> bool
+{
+    let mut seen: std::collections::HashSet<State> = std::collections::HashSet::new();
+    let mut stack = vec![start];
+    while let Some(s) = stack.pop()
+    {
+        if at(&s)
+        {
+            return true;
+        }
+        for n in successors(p, &s)
+        {
+            if seen.insert(n.clone())
+            {
+                stack.push(n);
+            }
+        }
+    }
+    false
 }
 
 /// 5: the store-buffer rendezvous: a receiver's publish against a slow
@@ -1703,7 +1732,42 @@ fn a_claim_of_the_receiver_word_takes_a_receiver_of_another_endpoint()
 #[test]
 fn a_local_claim_and_a_remover_claim_one_episode_once()
 {
-    holds(Protocol::KERNEL, local_against_remover());
+    holds(Protocol::KERNEL, local_against_remover_on(C1));
+    holds(Protocol::KERNEL, local_against_remover_on(C0));
+}
+
+#[test]
+fn a_remover_meets_a_local_claim_at_each_point_only_from_another_cpu()
+{
+    // The remover (agent 2) at its check under the endpoint's lock while the
+    // claimant (agent 1) stands before its compare-and-swap, between it and
+    // the pin, or between the pin and the slot's emptying.
+    let at = |pc: fn(Pc) -> bool| {
+        move |s: &State| {
+            s.agents[2].pc == Pc::VCheck && s.eps[E0].lock == Some(2) && pc(s.agents[1].pc)
+        }
+    };
+    let points: [fn(Pc) -> bool; 3] = [
+        |pc| matches!(pc, Pc::LClaim { .. }),
+        |pc| matches!(pc, Pc::LPin { .. }),
+        |pc| matches!(pc, Pc::LEndPin { .. }),
+    ];
+    for point in points
+    {
+        assert!(reaches(
+            Protocol::KERNEL,
+            local_against_remover_on(C1),
+            at(point)
+        ));
+    }
+    for point in &points[1..]
+    {
+        assert!(!reaches(
+            Protocol::KERNEL,
+            local_against_remover_on(C0),
+            at(*point)
+        ));
+    }
 }
 
 #[test]

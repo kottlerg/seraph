@@ -93,7 +93,7 @@ pub const fn recv_park_hint_bytes(cpu_count: usize) -> usize
 fn hint_of(hints: &[AtomicU8], cpu: usize) -> Option<usize>
 {
     let byte = hints.get(cpu / 4)?.load(SeqCst);
-    Some(usize::from((byte >> ((cpu & 3) * 2)) & 3))
+    Some(usize::from((byte >> (cpu & 3).wrapping_mul(2)) & 3))
 }
 
 /// The `cpu_end` of a table not yet bound to its CPU, zero so that an
@@ -500,7 +500,7 @@ impl RecvParkTable
             && hint_of(hints, cpu) != Some(index)
             && let Some(byte) = hints.get(cpu / 4)
         {
-            let shift = (cpu & 3) * 2;
+            let shift = (cpu & 3).wrapping_mul(2);
             #[expect(clippy::cast_possible_truncation, reason = "a slot index is below 4")]
             let bits = (index as u8) << shift;
             // SeqCst: a rendezvous access (the module's § Ordering). The
@@ -528,19 +528,30 @@ impl RecvParkTable
     }
 
     /// Claim the receiver this CPU's slot for `queue` holds, found through
-    /// `hints`, without the endpoint's lock; null when the slot holds none or
-    /// another claimant won it. `pin` runs on the claimed receiver before the
-    /// slot empties: it sets the receiver's `wake_in_flight`, which a removal
-    /// under the lock then waits to see ([`RecvQueue::remove`]).
+    /// `hints`, without the endpoint's lock, and pin it for its wake; null
+    /// when the slot holds none or another claimant won it.
     ///
-    /// The caller is this table's CPU, with interrupts off.
-    pub fn take_local(
+    /// Between the claim and the slot's emptying the record is pinning
+    /// ([`PARK_PINNING`]), and a removal under the endpoint's lock spins on it
+    /// ([`RecvQueue::remove`]). That window is three accesses and no call: the
+    /// claim's compare-and-swap, the store of the receiver's `wake_in_flight`,
+    /// which the removal's caller then waits on, and the store that empties
+    /// the slot. It takes no lock, and it runs with interrupts masked, which a
+    /// debug build checks, so the spin is bounded by those two stores.
+    ///
+    /// # Safety
+    /// The caller is this table's CPU, with interrupts masked.
+    pub unsafe fn take_local(
         &self,
         queue: *const RecvQueue,
         hints: &[AtomicU8],
-        pin: impl FnOnce(*mut ThreadControlBlock),
     ) -> *mut ThreadControlBlock
     {
+        #[cfg(not(test))]
+        debug_assert!(
+            !crate::arch::current::cpu::interrupts_enabled(),
+            "RecvParkTable::take_local: the pinning window runs with interrupts masked"
+        );
         let Some(index) = self.hinted(hints)
         else
         {
@@ -552,7 +563,10 @@ impl RecvParkTable
         {
             return core::ptr::null_mut();
         }
-        pin(rec.receiver);
+        // SAFETY: the claim won the receiver's episode; a published receiver
+        // is a live TCB, whose dealloc first removes it under the endpoint's
+        // lock and so waits out this pinning record.
+        unsafe { (*rec.receiver).wake_in_flight.store(1, Release) };
         slot.end_pin(rec.stamp);
         rec.receiver
     }
@@ -1073,9 +1087,14 @@ mod tests
         fn local(&self, q: usize, cpu: usize) -> Option<usize>
         {
             let queue = core::ptr::from_ref(&self.queues[q]);
-            let mut pinned = core::ptr::null_mut();
-            let got = self.tables[cpu].take_local(queue, &self.hints[q], |r| pinned = r);
-            assert_eq!(got, pinned);
+            // SAFETY: the test's thread stands for the table's CPU.
+            let got = unsafe { self.tables[cpu].take_local(queue, &self.hints[q]) };
+            if !got.is_null()
+            {
+                // SAFETY: got is a fixture TCB.
+                let pin = unsafe { &(*got).wake_in_flight };
+                assert_eq!(pin.load(core::sync::atomic::Ordering::Relaxed), 1);
+            }
             self.index_of(got)
         }
 

@@ -19,9 +19,10 @@
 //! (`virtio_core::dma`), never a physical one. The driver's own page never
 //! holds bulk data.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use virtio_blk::{IoOutcome, WaitTrace};
+use virtio_blk::{COMPLETION_CHECK, IoOutcome, RELAY_GRACE_MS, STALLED_REQUEST, WaitTrace};
 use virtio_core::pci::PciTransport;
 use virtio_core::virtqueue::SplitVirtqueue;
 
@@ -181,9 +182,62 @@ impl IoLayout
 /// on.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(50);
 
+/// When the interrupt-service thread last relayed an interrupt to the request
+/// path: the thread stamps it before it signals the completion notification,
+/// and the request path reads it at each check of the used ring, so a slow
+/// request's line says when its interrupt reached the driver
+/// ([`WaitTrace::relay_at`]).
+pub struct Relays
+{
+    /// The time the stamps count from.
+    epoch: Instant,
+    /// Microseconds from `epoch` to the last relay, plus one; 0 before any.
+    last_us: AtomicU64,
+}
+
+impl Relays
+{
+    pub fn new() -> Self
+    {
+        Self {
+            epoch: Instant::now(),
+            last_us: AtomicU64::new(0),
+        }
+    }
+
+    /// Record a relay now. The store is ordered before the signal that
+    /// follows it, so the request path's read after the wake sees it.
+    pub fn stamp(&self)
+    {
+        let us = u64::try_from(self.epoch.elapsed().as_micros()).unwrap_or(u64::MAX);
+        self.last_us.store(us.saturating_add(1), Ordering::Release);
+    }
+
+    /// The last relay's time from `since`, when it came at or after `since`.
+    pub fn since(&self, since: Instant) -> Option<Duration>
+    {
+        let stamp = self.last_us.load(Ordering::Acquire).checked_sub(1)?;
+        self.epoch
+            .checked_add(Duration::from_micros(stamp))?
+            .checked_duration_since(since)
+    }
+}
+
+/// The device's handles a request needs: the virtqueue, the transport and
+/// its doorbell, the completion notification the interrupt-service thread
+/// signals, and the record of its relays.
+pub struct Device<'a>
+{
+    pub vq: &'a mut SplitVirtqueue,
+    pub transport: &'a PciTransport,
+    pub queue_notify_off: u16,
+    pub completion: u64,
+    pub relays: &'a Relays,
+}
+
 /// Submit a read or write request and wait for its completion via the
 /// completion notification, returning how the request ended and the trace of
-/// its completion waits.
+/// its completion waits and used-ring checks.
 ///
 /// [`IoOutcome::Completed`] carries the status byte of the completion of the
 /// submitted chain. [`IoOutcome::NotQueued`] means the chain never reached
@@ -198,31 +252,25 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(50);
 /// for `count` consecutive logical blocks starting at `VirtIO` sector
 /// `sector`; the device transfers the entire run in one descriptor chain.
 ///
-/// Polls the used ring, then waits on `completion` for what is left of
-/// [`REQUEST_TIMEOUT`] ([`virtio_blk::completion_wait_ms`]) until the
-/// interrupt-service thread signals an interrupt (it has already read the
-/// ISR and acknowledged a wired line's delivery), and polls again. The
-/// notification keeps a signal sent before the wait, so a completion that
-/// lands between the poll and the wait ends the wait at once. Each wait's
-/// result goes into the returned [`WaitTrace`], which names what ended the
-/// last one.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "layout + direction + sector + data_addr + data_len + three hardware handles \
-              (virtqueue, transport, completion notification) is the minimal set this path needs; \
-              bundling for the lint would obscure the per-call inputs (direction, sector, \
-              data_addr, data_len) that vary per request"
-)]
+/// Polls the used ring, then waits on the completion notification for at
+/// most [`COMPLETION_CHECK`] of what is left of [`REQUEST_TIMEOUT`]
+/// ([`virtio_blk::completion_wait_ms`]), until the interrupt-service thread
+/// signals an interrupt (it has already read the ISR and acknowledged a wired
+/// line's delivery) or the wait ends, and polls again. The notification keeps
+/// a signal sent before the wait, so a completion that lands between the poll
+/// and the wait ends the wait at once. Each poll and each wait's result go
+/// into the returned [`WaitTrace`]. A completion a poll finds after a wait
+/// no interrupt ended is given [`RELAY_GRACE_MS`] for its interrupt before
+/// the trace is returned. Once the request has been in flight for
+/// [`STALLED_REQUEST`], `stalled` is called once with the time so far.
 pub fn submit_and_wait(
     layout: &IoLayout,
     dir: IoDirection,
     sector: u64,
     data_addr: u64,
     data_len: u32,
-    vq: &mut SplitVirtqueue,
-    transport: &PciTransport,
-    queue_notify_off: u16,
-    completion: u64,
+    device: &mut Device<'_>,
+    mut stalled: impl FnMut(Duration),
 ) -> (IoOutcome, WaitTrace)
 {
     let mut trace = WaitTrace::default();
@@ -233,7 +281,7 @@ pub fn submit_and_wait(
         IoDirection::Read => layout.read_chain(data_addr, data_len),
         IoDirection::Write => layout.write_chain(data_addr, data_len),
     };
-    let Some(head) = vq.add_chain(&chain)
+    let Some(head) = device.vq.add_chain(&chain)
     else
     {
         return (IoOutcome::NotQueued, trace);
@@ -248,16 +296,32 @@ pub fn submit_and_wait(
     // `add_chain`; this SeqCst fence pairs writes to DMA memory with the
     // subsequent MMIO write.
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-    transport.notify(0, queue_notify_off);
+    device.transport.notify(0, device.queue_notify_off);
 
     let start = Instant::now();
+    let mut reported = false;
     loop
     {
-        if let Some(outcome) = completed(vq, head, layout)
+        let at = start.elapsed();
+        if let Some(outcome) = completed(device.vq, head, layout)
         {
+            trace.found(at, device.relays.since(start));
+            if matches!(outcome, IoOutcome::Completed { .. }) && trace.awaits_relay()
+            {
+                // The wait's own result does not matter: a relay in it is read
+                // from the record, and none leaves the completion unsignalled.
+                let _ = syscall::notification_wait_timeout(device.completion, RELAY_GRACE_MS);
+                trace.late_relay(device.relays.since(start));
+            }
             return (outcome, trace);
         }
-        let Some(wait_ms) = virtio_blk::completion_wait_ms(REQUEST_TIMEOUT, start.elapsed())
+        trace.empty(at);
+        if !reported && at >= STALLED_REQUEST
+        {
+            reported = true;
+            stalled(at);
+        }
+        let Some(wait_ms) = virtio_blk::completion_wait_ms(REQUEST_TIMEOUT, COMPLETION_CHECK, at)
         else
         {
             // No completion within the bound: the request may still be in
@@ -267,7 +331,10 @@ pub fn submit_and_wait(
         // Ok(0) is a timeout, after which the next poll and the bound decide;
         // Err means the cap path failed, and polling until the bound is all
         // that is left. Either way the trace records it.
-        trace.record(syscall::notification_wait_timeout(completion, wait_ms));
+        trace.record(syscall::notification_wait_timeout(
+            device.completion,
+            wait_ms,
+        ));
     }
 }
 

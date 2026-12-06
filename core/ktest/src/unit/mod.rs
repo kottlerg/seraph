@@ -1165,6 +1165,14 @@ pub fn run_all(ctx: &TestContext)
         sysinfo::idle_halts_mark_per_thread_and_cpu(ctx)
     );
     run_test!(
+        "sysinfo::fair_ticks_count_a_spin",
+        sysinfo::fair_ticks_count_a_spin(ctx)
+    );
+    run_test!(
+        "sysinfo::fair_ticks_mark_per_thread_and_cpu",
+        sysinfo::fair_ticks_mark_per_thread_and_cpu(ctx)
+    );
+    run_test!(
         "sysinfo::sched_stages_words",
         sysinfo::sched_stages_words(ctx)
     );

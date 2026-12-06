@@ -35,9 +35,11 @@
 //! parks: once the worker has cleared its affinity, the harness, at an RT
 //! level above the worker's, spins on P without a syscall that blocks, so the
 //! worker stands queued there until an idle CPU's pull takes it
-//! (core/kernel/docs/scheduler.md § Load Balancing), and it parks on that
-//! CPU. The wake then finds that CPU, its preferred one, idle, and keeps it
-//! there with no wake move.
+//! (core/kernel/docs/scheduler.md § Load Balancing). The worker records the
+//! CPU it then sees itself run on, and parks. The wake usually finds that CPU,
+//! its preferred one, idle, and keeps it there with no wake move, but a second
+//! pull may take the worker elsewhere, back to P included, before it parks or
+//! after the wake and before that CPU runs it.
 //!
 //! ## Pass criterion
 //!
@@ -54,8 +56,9 @@
 //! [`ROUNDS`] rounds are moved off P by their wake (a round whose send beat
 //! the park takes the bits without a wake, and stays on P); without the rule
 //! every wake links the worker on its preferred CPU, with no wake move. The
-//! pulled round wakes off P with its pull count grown, and is judged by the
-//! same rule.
+//! pulled round is judged by the CPU the worker saw itself pulled to, not the
+//! one it woke on, which a second pull can change: that CPU is off P, the pull
+//! count grown, and the move judged by the same rule.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -88,10 +91,12 @@ const PARK_POLLS: u32 = 2_000;
 const REPORT_POLLS: u32 = 2_000;
 
 /// Wall-time budget (µs) the harness holds P in [`PULLED_ROUND`] for an idle
-/// CPU to pull the queued worker: the idle pull's one-tick confirmation and its
-/// try-lock retries, a few ms, with room for a slow emulated host. Applied
-/// through [`crate::scaled_bound`].
-const PULL_BUDGET_US: u64 = 50_000;
+/// CPU to pull the queued worker: a guard against a pull that never comes,
+/// not a bound the round judges. The idle pull's one-tick confirmation and its
+/// try-lock retries take a few ms; a host that stops the idle CPUs' vCPUs for
+/// the rest of a second stops their pulls too. Applied through
+/// [`crate::scaled_bound`].
+const PULL_BUDGET_US: u64 = 1_000_000;
 
 /// The round the worker is about to park for (1-based; 0 before the first).
 static PARKING: AtomicU32 = AtomicU32::new(0);
@@ -105,6 +110,10 @@ static AWAITING_PULL: AtomicU32 = AtomicU32::new(0);
 static WOKE_ON: [AtomicU32; RECORDED] = [const { AtomicU32::new(u32::MAX) }; RECORDED];
 static MOVES: [AtomicU32; RECORDED] = [const { AtomicU32::new(0) }; RECORDED];
 static PULLS: [AtomicU32; RECORDED] = [const { AtomicU32::new(0) }; RECORDED];
+
+/// The CPU the worker saw itself run on in [`PULLED_ROUND`] once it left
+/// its wait for a pull ([`await_pull`]), before it parked.
+static PULLED_TO: AtomicU32 = AtomicU32::new(u32::MAX);
 
 /// Syscall failures in the worker.
 static WORKER_ERRORS: AtomicU32 = AtomicU32::new(0);
@@ -210,6 +219,7 @@ fn rounds(
 {
     PARKING.store(0, Ordering::Release);
     AWAITING_PULL.store(0, Ordering::Release);
+    PULLED_TO.store(u32::MAX, Ordering::Release);
     WORKER_ERRORS.store(0, Ordering::Release);
     for woke_on in &WOKE_ON
     {
@@ -355,8 +365,10 @@ fn left_by(moves: u32, pulls: u32) -> Option<Left>
 }
 
 /// Fail a round that woke off `home` by neither a wake move nor a pull, a
-/// [`PULLED_ROUND`] that no pull took off `home`, or a run of [`ROUNDS`]
-/// rounds of which fewer than half their wake moved off `home`.
+/// [`PULLED_ROUND`] that no pull took off `home` before its park (judged by
+/// the CPU the worker saw itself pulled to, [`PULLED_TO`], since a later pull
+/// may move it back before it runs again), or a run of [`ROUNDS`] rounds of
+/// which fewer than half their wake moved off `home`.
 fn check(home: u32) -> TestResult
 {
     let mut placed = 0u32;
@@ -367,15 +379,26 @@ fn check(home: u32) -> TestResult
         let cpu = woke_on.load(Ordering::Acquire);
         let moves = moves.load(Ordering::Acquire);
         let pulls = pulls.load(Ordering::Acquire);
-        if round == PULLED_ROUND && (cpu == home || pulls == 0)
+        // The pulled round left home before its park, for the CPU the worker
+        // saw itself run on; where it woke is logged, not judged.
+        let cpu = if round == PULLED_ROUND
         {
+            let pulled_to = PULLED_TO.load(Ordering::Acquire);
             crate::log_args(format_args!(
-                "async_wake_placement pull round woke unpulled cpu={cpu} wake_moves={moves} pulls={pulls}"
+                "async_wake_placement pull round pulled_to={pulled_to} woke_on={cpu} wake_moves={moves} pulls={pulls}"
             ));
-            return Err(
-                "async_wake_placement: no pull took the worker off its CPU before its park",
-            );
+            if pulled_to == home || pulls == 0
+            {
+                return Err(
+                    "async_wake_placement: no pull took the worker off its CPU before its park",
+                );
+            }
+            pulled_to
         }
+        else
+        {
+            cpu
+        };
         if cpu == home
         {
             continue;
@@ -492,7 +515,8 @@ extern "C" fn worker_entry(arg: u64) -> !
 
 /// Publish that this thread, its affinity cleared, waits in `round` for a
 /// pull, and run until a CPU other than `home` runs it, or for the pull
-/// budget, past which it parks where it is and [`check`] fails the round.
+/// budget, past which it parks where it is and [`check`] fails the round;
+/// record in [`PULLED_TO`] the CPU it last saw itself run on.
 fn await_pull(round: u32, home: u32)
 {
     AWAITING_PULL.store(round, Ordering::Release);
@@ -502,11 +526,14 @@ fn await_pull(round: u32, home: u32)
     {
         return;
     };
-    while current_cpu() == home
+    let mut cpu = current_cpu();
+    while cpu == home
     {
         if elapsed_us().is_none_or(|now| now.wrapping_sub(start) > budget_us)
         {
-            return;
+            break;
         }
+        cpu = current_cpu();
     }
+    PULLED_TO.store(cpu, Ordering::Release);
 }

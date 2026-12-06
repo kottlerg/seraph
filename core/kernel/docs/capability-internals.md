@@ -1779,7 +1779,6 @@ Path, and
 [Syscall Interface Specification](syscalls.md),
 [core/ktest/README.md](../../ktest/README.md),
 [Capability Model](../../../docs/capability-model.md),
-[Coding Standards](../../../docs/coding-standards.md),
 [Fault Handling](../../../docs/fault-handling.md), [IPC Design](../../../docs/ipc-design.md),
 [Process Lifecycle](../../../docs/process-lifecycle.md),
 [init Bootstrap Stages](../../../services/init/docs/bootstrap.md)

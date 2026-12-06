@@ -2339,8 +2339,10 @@ fn query_widths(ep: u64, units: usize) -> Vec<u8>
 /// returns, which [`IommuClient::serve_restarted`] reads for a death that
 /// came before the instance served. A post with tag 0, which no death post
 /// carries (the correlator is a nonzero device badge), or the deletion of
-/// the queue, only ends the thread. The queue and the flag, or `None` when
-/// the queue or the thread cannot be created.
+/// the queue, only ends the thread. An interrupted wait is waited again; any
+/// other failure of the wait, which a queue devmgr created and holds whole
+/// cannot return, ends the thread, logged. The queue and the flag, or `None`
+/// when the queue or the thread cannot be created.
 fn watch_instance(client: &Arc<IommuClient>, ep: u64) -> Option<(u64, Arc<AtomicBool>)>
 {
     // Two death posts and the ending post; one node per observer.
@@ -2369,9 +2371,20 @@ fn watch_instance(client: &Arc<IommuClient>, ep: u64) -> Option<(u64, Arc<Atomic
                     }
                     Ok(_) => return,
                     Err(e) if e == SyscallError::InvalidCapability as i64 => return,
-                    Err(_) =>
+                    // A stop of this thread, an upcall pending at the park,
+                    // or the queue's destruction under the wait. Each is
+                    // consumed by the return that reports it: a stopped
+                    // thread returns only once started again, an upcall
+                    // refused the park is delivered at this return and is
+                    // no longer pending, and a destroyed queue fails the
+                    // next wait `InvalidCapability`. So the retry parks
+                    // unless a new event came, and the loop cannot spin.
+                    Err(e) if e == SyscallError::Interrupted as i64 =>
+                    {}
+                    Err(e) =>
                     {
-                        let _ = syscall::thread_yield();
+                        std::os::seraph::log!(error: "iommu-watch: death wait failed, err={e}");
+                        return;
                     }
                 }
             }

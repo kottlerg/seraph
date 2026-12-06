@@ -105,6 +105,7 @@ services/svctest/
         ├── pipestress.rs      # The `pipestress` fixture: spawn-drain loop, slot-growth bound,
         │                      #   doorbell trial, in a `pipestress-spawner` child
         ├── exit_code.rs       # Child exit-code propagation to `ExitStatus`
+        ├── setup_failure.rs   # A spawned thread's setup-failure exit ends the process
         ├── fixtures.rs        # The staged fixture set: the image checked against the record;
         │                      #   the skip line of a phase whose fixture is not declared
         ├── random.rs          # `SYS_GETRANDOM`, hash seeding, ASLR layout divergence
@@ -757,6 +758,7 @@ unmatched token falls through to the normal run.
 | `exit-code-thread`          | `exit_code`    | `exit_code_thread` (exit off main)          |
 | `exit-code-thread-race`     | `exit_code`    | `exit_code_thread_race` (main exits after)  |
 | `recv-wedge-thread`         | `recv_guard`   | `recv_wedge_thread` (wedge off main)        |
+| `setup-failure-thread`      | `setup_failure` | `setup_failure` (setup exit off main)     |
 | `no-receiver-child`         | `no_receiver`  | `call_no_receiver` (killed, call queued)    |
 | `random-diverge-child`      | `random`       | `random` (per-process hash seed)            |
 | `aslr-layout-diverge-child` | `random`       | `aslr-layout` (per-process layout tuple)    |

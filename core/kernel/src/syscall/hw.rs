@@ -1223,14 +1223,14 @@ unsafe fn commit_mmio_merge(
     {
         return fail(SyscallError::InvalidCapability);
     };
-    let parent = lower_slot.deriv_parent;
-    if parent != upper_slot.deriv_parent
+    let parent = lower_slot.deriv_parent.get();
+    if parent != upper_slot.deriv_parent.get()
     {
         return fail(SyscallError::InvalidArgument);
     }
     // A derivation child would have to move under the joined cap or the
     // parent: refused, so the merge stays one bounded edit of the tree.
-    if lower_slot.deriv_first_child.is_some() || upper_slot.deriv_first_child.is_some()
+    if lower_slot.deriv_first_child.get().is_some() || upper_slot.deriv_first_child.get().is_some()
     {
         return fail(SyscallError::InvalidState);
     }

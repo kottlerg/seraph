@@ -219,8 +219,9 @@ devmgr's responsibilities are:
   table operations and never across IPC: a mapping is pending in the table
   while its IOMMU call is in flight, so a withdrawal meanwhile neither races
   its commit nor deletes the cap the call carries. A device that cannot be given a DMA
-  capability is not spawned; devmgr halts when it cannot start the DMA endpoint,
-  since no DMA-capable driver could set its device up.
+  capability is not spawned; devmgr exits, logged, when it cannot start the DMA endpoint,
+  since no DMA-capable driver could set its device up
+  ([Supervision § Setup Failure](../../../docs/supervision.md#setup-failure)).
 
   devmgr serves a driver's endpoint only once the driver has set its device
   up. It spawns its drivers in three production settle batches: the IOMMU
@@ -734,8 +735,9 @@ devmgr's own `AddressSpace` cap, which procmgr installs, carries no `RIGHTS_AS_R
 mints every child's address space without it, a phys-class child's included
 ([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) § Label 1:
 `CREATE_PROCESS`). devmgr reads that cap's rights at startup, before its bootstrap rounds, and
-halts, logged, when the right is present or the rights cannot be read: it is the phys-class child
-every boot creates, so a mint that kept the right fails the boot instead of passing unseen.
+exits, logged ([Supervision § Setup Failure](../../../docs/supervision.md#setup-failure)), when
+the right is present or the rights cannot be read: it is the phys-class child every boot creates,
+so a mint that kept the right fails the boot instead of passing unseen.
 
 IOMMU register regions are not pre-minted as distinct capabilities.
 `devmgr` discovers VT-d units from the DMAR, carves an `Mmio` cap for each

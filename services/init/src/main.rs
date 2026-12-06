@@ -1301,15 +1301,6 @@ fn run(info_ptr: u64) -> !
     );
 }
 
-/// Idle loop fallback when Phase 3 cannot proceed.
-pub(crate) fn idle_loop() -> !
-{
-    loop
-    {
-        let _ = syscall::thread_yield();
-    }
-}
-
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> !
 {

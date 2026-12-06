@@ -427,7 +427,10 @@ init reads only the child whose request it waits for: memmgr's or procmgr's deat
 rounds is not seen, and init's next call that reaches the dead service waits for good.
 A round that fails with the child alive keeps its own handling: memmgr's or procmgr's is FATAL,
 devmgr's or vfsd's ends that service's rounds, and svcmgr is endowed without its substrate round,
-and svcmgr's ends the endowment as [Handover](#handover) describes.
+and svcmgr's ends the endowment as [Handover](#handover) describes. init's own setup failure in
+the Handover stage, svcmgr's bootstrap endpoint not created or svcmgr's create failed, is the same
+logged halt: init logs the reason at the emergency level and its main thread exits ([Supervision §
+Setup Failure](../../../docs/supervision.md#setup-failure)).
 
 ---
 

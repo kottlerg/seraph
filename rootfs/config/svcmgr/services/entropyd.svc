@@ -19,7 +19,11 @@
 #
 # `restart = on_failure`, `critical = no`: without entropyd the pool runs
 # on the kernel's own sources, as it does on a machine with no hardware RNG.
+#
+# `argv = entropyd` gives the process its name in procmgr's list, by which a
+# debugger finds it (the GDB stub service, `cargo xtask run --debug-target`).
 binary            = /services/entropyd
+argv              = entropyd
 restart           = on_failure
 critical          = no
 namespace         = none

@@ -921,6 +921,7 @@ options it takes:
 | `hotplug` | x86_64 (4), riscv64 (3) | init | host run | none |
 | `storage-roles` | x86_64 (4), riscv64 (4) | init | usertest | none |
 | `blk-stall` | x86_64 (1), riscv64 (1) | init | usertest | none |
+| `launch-stall` | x86_64 (1), riscv64 (1) | init | usertest | none |
 
 Before a case runs, `test` checks that the case runs on the architecture, that the sysroot was built
 for it, and that the recorded harness is the case's bundle (`ktest` for `kaslr`, `pstore` and `cet`,
@@ -1723,6 +1724,40 @@ cargo xtask test blk-stall [--arch x86_64|riscv64] [--cpus N] [--mem MIB]
 
 See [docs/testing.md](../docs/testing.md#block-stall-blk-stall-case) § Block stall for what each
 round covers.
+
+#### The `launch-stall` case
+
+Check that svcmgr retries a restart whose binary was not read while the root filesystem stalls, and
+that the restart completes once the stall ends, on either arch. Stages the GDB stub service naming
+`entropyd`, as `run --debug-target` stages it, and boots the default boot set once, headless, with
+the QMP socket, the debug port and QEMU's stdin on the guest UART. Once the stub's
+`[gdbstub] attached to entropyd` line comes, the host connects over the debug port and detaches,
+releasing `entropyd`, then waits up to five minutes for the terminal's `terminal: READY for
+injection` line, svcmgr's reconciliation line and the shell's `$ ` prompt. Then, in the one boot:
+
+1. QMP `block_set_io_throttle` limits the boot disk (`hd0`) to one byte a second, and the shell runs
+   `fb-charset`, a program every image holds and no boot runs, so procmgr's read of its binary
+   stalls in QEMU. The virtio-blk driver must log `request in flight: ` within a minute;
+2. the host holds `entropyd` again through the stub and moves its main thread to program counter 0,
+   as the `shutdown` case's core-death boots do. svcmgr must log
+   `entropyd: binary not read, retry=` within 40 seconds, while the walk to the binary waits behind
+   the held read until vfsd's bound on it ends. The host then lifts the limit, whatever the outcome;
+3. svcmgr must log `service restarted: entropyd` within a minute, and the shell must show its prompt
+   again within 30 seconds.
+
+A `binary not read after` line of svcmgr (a launch given up), a `request lost` line of the driver,
+QEMU's exit, or a missing line within its bound fails the case, and the failure names what was
+awaited and its bound. The case needs the single-disk layout (`cargo xtask mkdisk --arch A`) and
+refuses images in the split-data layout before it boots. It kills QEMU whatever the outcome, removes
+the stub's recipe and repacks the images in the layout they had. It requires a populated sysroot:
+
+```sh
+cargo xtask build [--arch x86_64|riscv64]
+cargo xtask test launch-stall [--arch x86_64|riscv64] [--cpus N] [--mem MIB]
+```
+
+See [docs/testing.md](../docs/testing.md#launch-stall-launch-stall-case) § Launch stall for what
+each step covers.
 
 ---
 

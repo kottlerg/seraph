@@ -258,8 +258,9 @@ pub(crate) unsafe fn claim_waiter(tcb: *mut ThreadControlBlock, value: u64)
 ///
 /// # Safety
 /// `tcb` is a valid TCB whose park episode the caller has just claimed (by a
-/// removal from a source queue under the source lock, or by a claim of the
-/// server's `reply_tcb`), and has not yet woken; no sleep-list lock is held.
+/// removal from a source queue under the source lock, by a claim of a parked
+/// receiver's slot record, or by a claim of the server's `reply_tcb`), and
+/// has not yet woken; no sleep-list lock is held.
 #[cfg(not(test))]
 pub(crate) unsafe fn cancel_timed_entry(tcb: *mut ThreadControlBlock)
 {

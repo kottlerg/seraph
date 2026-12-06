@@ -177,7 +177,8 @@ operation per expired entry, not a scan of every entry.
    clears both together), so the wakers skip the remove for an untimed wait.
    The endpoint and wait-set parks follow the same rule through `ipc::cancel_timed_entry`, called
    by every claim of such a park right after the claim and before its wake: `waitset_notify` and
-   `waitset_add` (through `claim_waiter`), `endpoint_call`'s dequeue of a receiver, a receive's
+   `waitset_add` (through `claim_waiter`), `endpoint_call`'s claim of a receiver (a dequeue, or a
+   claim of its parked-receiver slot's record, with or without the lock), a receive's
    reply rebind refused for a stopped or dying caller, the release of a displaced or unreplied
    caller, `endpoint_reply`'s `reply_tcb` claim, `rollback_uncommitted_call`, the endpoint
    dealloc drains, the thread dealloc's detach of a bound caller, and every arm of `cancel_park`.
@@ -197,7 +198,10 @@ operation per expired entry, not a scan of every entry.
    deadline before it publishes `reply_tcb` (the Release carries it to every claimant, which clears
    it with its claim) and calls `sleep_list_add` after the commit, still under the endpoint lock;
    a claim that landed in between cleared the deadline, the add refuses (`Cancelled`, invariant 3),
-   and the claim owns the episode.
+   and the claim owns the episode. `endpoint_recv`'s park in its CPU's parked-receiver table holds
+   no source lock either and arms the same way: it stores the deadline before it publishes its
+   record, whose claim clears it, and calls `sleep_list_add` after the commit
+   ([ipc-internals.md](ipc-internals.md) § Wait Queues).
 
 9. **A source or TCB outlives every batch that popped it.** The timer's arms use the pop-time
    source and TCB pointers, which hold no reference. A batch advances `TIMER_DISPATCH_SEQ` to odd

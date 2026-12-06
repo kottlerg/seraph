@@ -40,8 +40,8 @@ pub struct EndpointState
     receivers: AtomicU32,
 
     /// Threads waiting to receive (servers blocked in SYS_IPC_RECV): a
-    /// WaitQueue in arrival order whose parks are recorded in the parking
-    /// CPU's parked-receiver table (§ Wait Queues).
+    /// WaitQueue in arrival order, beside the receivers published in the
+    /// CPUs' parked-receiver tables (§ Wait Queues).
     recv: RecvQueue,
 
     /// Wait-set back-pointer (null if not in any wait set) and this
@@ -86,61 +86,115 @@ endpoint's receivers (below).
   pointer-sized. Each queued TCB's `ipc_wait_queue` tag names the
   queue, so push, pop, removal of any waiter, and the membership test are O(1) and touch only the
   TCBs they link or unlink.
-- An endpoint's `recv` queue is a `RecvQueue` (`ipc/recv_park.rs`): a `WaitQueue` whose every park
-  is recorded in the parking CPU's parked-receiver table, `PerCpuData::recv_parked`.
+- An endpoint's `recv` queue is a `RecvQueue` (`ipc/recv_park/mod.rs`): a `WaitQueue` of the
+  receivers parked under the endpoint's lock, beside the receivers published without it in the
+  CPUs' parked-receiver tables, `PerCpuData::recv_parked`.
 
-**Receiver order.** Callers on an endpoint's send queue are bound in arrival order. A call takes
-the receiver most recently parked on the endpoint from the caller's CPU when that CPU queues no
-thread but its idle thread and its table records one, and otherwise the longest-waiting receiver.
-The occupancy condition is the one under which the synchronous wake rule runs an RT receiver on the
-caller's CPU, a fair one being passed there whatever the CPU queues (scheduling-internals.md
+**Receiver order.** Callers on an endpoint's send queue are bound in arrival order. A call from a
+CPU that queues no thread but its idle thread first claims the receiver its own CPU's table holds
+for the endpoint, without the endpoint's lock. Any other call, and one that finds no such receiver,
+takes the lock, then the longest-waiting queued receiver, else a receiver published in a CPU's
+table, scanning the CPUs in index order. A CPU's table holds at most one receiver of an endpoint,
+the first to park on it from that CPU; a later receiver of the endpoint parking from the same CPU
+joins the queue. The occupancy condition is the one under which the synchronous wake rule runs an
+RT receiver on the caller's CPU, a fair one being passed there whatever the CPU queues
+(scheduling-internals.md
 [§ Target CPU selection](scheduling-internals.md#target-cpu-selection-select_target_cpu)), so a
-receiver parked on the caller's CPU, or one hard-pinned there, is woken there with no wake IPI; a
-call from a CPU with other work queued keeps the arrival order. A fault delivery takes its handler
-through the same call path, and a receive binds callers in arrival order.
+receiver parked on the caller's CPU, or one hard-pinned there, is woken there with no wake IPI. A
+fault delivery takes its handler through the same call path, and a receive binds callers in arrival
+order. Receivers are not served in a fixed order among themselves: a receiver in a table can wait
+while queued receivers serve, which delays no caller, since a call finds a receiver whenever one is
+parked.
 
-**Parked-receiver table.** Each CPU's table holds `RECV_PARK_SLOTS` (4) slots, each a receive
-queue's address (compared, never dereferenced), the receiver last parked on it from this CPU, and
-the stamp of that park. A receiver's park (§ Receive Path, step 5a) records it in the slot naming
-the queue when one does, so the latest park on a CPU wins and an earlier receiver stays queued
-unrecorded; else in a slot holding no receiver; else in the slot recorded longest ago, whose
-receiver stays queued unrecorded. The TCB keeps the address of its slot's receiver word in
-`recv_park_slot`. Every removal from a receive queue (a call's take, a refused park's unlink, the
-`release_waiters` drain, a stop, an upcall or a timed receive's expiry through `cancel_park`, and
-the Thread dealloc unlink) clears that word by a compare-and-swap from the removed TCB to null,
-which leaves alone a slot a later park has since taken. `RecvQueue` is the only way to the inner
-queue, so no removal skips the clear, and a slot's receiver, read under the endpoint's lock, is a
-thread still parked on that queue.
+**Parked-receiver table.** Each CPU's table holds `RECV_PARK_SLOTS` (4) slots of three atomic words:
+a receive queue's address, the receiver, and the record's stamp, a count of the CPU's parks whose
+top three bits mark the record's state. A receive that finds no caller queued and the endpoint still
+receivable parks in its CPU's table, with interrupts masked and no lock held (§ Receive Path, step
+3), in the slot its hint names when that slot names its queue and is empty; else on the queue, under
+the lock, when that slot holds a record (another receiver of the endpoint from this CPU); else in an
+empty slot; else in the slot recorded longest ago, whose receiver it first evicts to that receiver's
+endpoint's queue. It writes the queue and receiver words, then publishes the stamp. The TCB keeps
+its slot's address in `recv_park_slot`, which a push onto the queue clears.
+
+A record is claimed by a compare-and-swap of its stamp: by the call that takes the receiver, by
+the receiver's own withdrawal, or under the endpoint's lock by the `release_waiters` drain and by a
+removal (a stop, an upcall or a timed receive's expiry through `cancel_park`, and the Thread dealloc
+unlink), all through `RecvQueue`. The winner owns the receiver's park episode. A reader acts on the
+words it read only through a claim of the stamp it read, which fails once the slot holds another
+record, so a slot reused for another endpoint, or a receiver that parked again or whose TCB was
+freed and reused, is never claimed for the record read. A record is in one of four states:
+
+- **live**: a count alone, claimable by any of the above, which empties the slot;
+- **pinning** (`PARK_PINNING`): a call on the owning CPU won it without the lock and is pinning the
+  receiver for its wake;
+- **in transit** (`PARK_TRANSIT`): the owning CPU is moving the receiver to its endpoint's queue;
+- **taken** (`PARK_TRANSIT | PARK_TAKEN`): a transit whose receiver the endpoint's side owns: a
+  holder of the endpoint's lock took it, or the owning CPU linked it to the queue.
+
+**The local claim.** A call claims the receiver in its own CPU's slot by a compare-and-swap of the
+live stamp to the pinning one, stores the receiver's `wake_in_flight`, and empties the slot with a
+Release store (`RecvParkTable::take_local`): three accesses and no call between them, with
+interrupts masked, which a debug build checks, and no lock held. A removal holding the endpoint's
+lock and the receiver's `sched_lock` that meets the pinning record spins until the slot empties,
+then loses the claim and sees the pin, on which the dealloc's gate then waits. That spin is the one
+wait under an endpoint lock the tables add, and it lasts at most the claimant's two stores.
+
+**Eviction.** The owning CPU, with interrupts masked, puts the oldest record in transit by a
+compare-and-swap (a claim that empties the slot first leaves it an empty slot), takes the evicted
+endpoint's lock, links the receiver at the tail of that queue unless a holder of the lock took the
+record, marks a record it linked taken, releases the lock, and publishes its own receiver into the
+slot, which ends the transit. A holder of the evicted endpoint's lock that meets an untaken transit
+(a call's scan, a removal, the drain) takes it by a compare-and-swap to the taken state and owns
+the episode; no holder of an endpoint lock waits on a transit. The one wait on a transit is the
+drain's, after its last release of the endpoint's lock (`RecvQueue::wait_transits`): an evicting
+CPU reaches the endpoint until its publish, so the drain waits for that before the endpoint's
+dealloc frees it. The wait is bounded: the transit runs with interrupts masked, so it is never
+preempted, and it takes one lock, the evicted endpoint's ticket lock, holding no other, so it waits
+at most for the hold sections of the other CPUs queued before it (at most the boot's CPU count less
+one), none of which waits on a transit.
+
+**Ordering.** A receiver's lock-free park and a call that finds no receiver meet as two stores and
+two loads: the receiver publishes its stamp, then loads `send_nonempty` and the endpoint's
+`receivers`; the caller links itself on the send queue, stores `send_nonempty`, then scans the
+tables again. These accesses, the stores of the slot hints and the drain's decrement of
+`receivers` are `SeqCst`, so the single total order of `SeqCst` operations puts one side's load
+after the other side's store: the receiver sees the queued caller and withdraws its record to take
+the locked path, or the caller's scan claims the receiver and unlinks itself. A receiver whose
+withdrawal loses has been claimed. The drain meets a late publish the same way: it decrements
+`receivers` before it scans, and the receiver loads the count after its publish and withdraws. The
+model in `ipc/recv_park/model.rs` runs every interleaving of a park, an eviction, a local and a
+locked call, a removal, and the drain and dealloc over the slots' real claim words, under x86-64's
+store buffering, and checks that each episode is claimed once and only for its endpoint, that no
+queued caller and parked receiver are left apart and no waiter is left on a drained endpoint, that
+no claimed receiver is linked to a queue, that a removal that loses to a local claim returns only
+after the pin, that no step touches a freed endpoint, and that no path waits on a transit holding
+a lock; each weakened variant of the protocol breaks one of these.
+
+**Commit after publish.** A receiver publishes before its park commits, so a call can claim it,
+copy its message and wake it first; the wake coalesces, and the commit refuses with `RefusedWake`,
+which the receive reads as its delivery. On a refused commit the receiver withdraws its record and
+owns the refusal (a stop or an upcall stamps INTERRUPTED); when the withdrawal loses, a claimant
+owns the episode and the receiver stamps nothing, as a call's rollback leaves a won binding alone
+(`rollback_uncommitted_call`). A timed receive stores its deadline before the publish and joins the
+sleep list after its commit; the add refuses when a claim has cleared the deadline.
 
 **Slot hints.** An endpoint keeps, for each CPU of the boot, two bits naming the slot that CPU's
 table last took for its receive queue: CPU `c`'s are bits `2 * (c % 4)` and up of byte `c / 4` of
 the hints that follow the endpoint's state in its retype slot (§ Object Structure), sized from the
-boot's CPU count (docs/coding-standards.md § CPU-Count Width). Each table learns its byte and shift
-once, at its CPU's per-CPU init (`RecvParkTable::bind`). A park that finds no slot naming its queue
-writes the hint of the slot it takes, so the slot of that CPU's table that names the queue and holds
-a receiver is always the one the hint names. A lookup, or a park's search, loads the CPU's two bits
-and the queue word of the slot they name, and takes that slot only when the word names the queue: a
-hint whose slot was given to another endpoint since fails the check, as a table with no slot for the
-queue does, and a slot naming the queue that the hint does not name (one left by an endpoint freed
-at the same address) holds no receiver. A zero hint is a slot index like any other, so a new
-endpoint needs no state for none. A table not yet bound, the all-zero value the per-CPU slab holds
-before its init, finds no slot and writes no hint. The search loads one receiver word and reads no
-TCB, and every CPU takes the same path, so it costs the same whichever slot holds the endpoint and
-whatever the CPU's index. That slot follows the order of the CPU's earlier parks on other endpoints,
-which the machine's timing decides, so a search whose cost followed it would make one call cost more
-or fewer instructions from one boot to the next; the cost follows only whether the CPU's table holds
-the endpoint. A table with no record for the endpoint, full or not, leaves the call to the
-longest-waiting receiver: no call is refused for want of a slot.
-
-The table has no lock of its own. Its words are atomics accessed `Relaxed`, but for the owning CPU's
-plain (non-atomic) read of a queue word in `RecvParkTable::names`, sound only because no other CPU
-reads or writes a queue word; a cross-CPU access of one needs it back on an atomic load. An
-endpoint's slot hints are plain bytes, read and written only under its lock. A CPU records and looks
-up in its own table only, under the lock of the endpoint it parks on or calls, with interrupts off;
-a remover on any CPU clears a slot only under the lock of the endpoint it removes the receiver from,
-and only from that receiver to null. An access that decides an outcome therefore holds the lock of
-the endpoint the slot names, which orders it (scheduling-internals.md [§ Atomic Ordering
-Invariants](scheduling-internals.md#atomic-ordering-invariants)).
+boot's CPU count (docs/coding-standards.md § CPU-Count Width). Each table learns its CPU once, at
+the CPU's per-CPU init (`RecvParkTable::bind`). A park points its CPU's hint at the slot it
+publishes into, before the publish, when the hint names another, so a CPU's slot that holds a
+record for the queue is always the one its hint names. The hints are atomic bytes; a CPU writes
+only its own two bits, by a `SeqCst` read-modify-write. A slot naming the queue that the hint does
+not name (one left by an endpoint freed at the same address) holds no record for it, and a hint
+whose slot holds another endpoint's record fails the queue-word check. A zero hint is a slot index
+like any other, so a new endpoint needs no state for none. A table not yet bound, the all-zero
+value the per-CPU slab holds before its init, takes no park and finds no record. The local claim
+loads one hint and one slot, whatever the CPU's index and whichever slot holds the endpoint, so its
+cost follows only whether the CPU's table holds a receiver of the endpoint. The locked path's scan
+loads one hint and one slot per CPU of the boot, and runs only when no receiver is queued. A table
+with no record for the endpoint leaves the call to the queue and the other CPUs' tables: no call is
+refused for want of a slot.
 
 **Release when no receiver is left.** `release_if_unreceivable` runs where a slot's reference is
 released after the slot was uncounted: `sys_cap_delete`, a revoke's `dealloc_revoked`
@@ -148,14 +202,18 @@ released after the slot was uncounted: `sys_cap_delete`, a revoke's `dealloc_rev
 (`cap/object.rs`). When the endpoint's `receivers` is zero it runs `release_waiters`, which
 releases the waiters of both queues, `DRAIN_BATCH_WAITERS` (16) per hold of `ep.lock`
 (`ipc::drain_in_batches`), with an interrupt window between batches; a waiter not yet released
-stays queued and unclaimed across the gap. For each it dequeues a queued caller or parked receiver,
+stays queued and unclaimed across the gap. For each it dequeues a queued caller, or claims a
+parked receiver (a queued one, else one published in a CPU's table, live or in an untaken transit),
 stamps it `PARK_DISPOSITION_NO_RECEIVER` (a queued fault delivery `FAULT_OUTCOME_NO_RECEIVER`),
 removes a timed park's sleep-list entry, sets `wake_in_flight`, wakes it with
 `enqueue_and_wake`, and republishes `send_nonempty`. The Endpoint's dealloc runs the same drain. A
 call or receive that reads zero under `ep.lock` queues nothing, so the release whose decrement made
 the count zero finds every earlier waiter. A later release, or the dealloc, finds the waiters not
-yet released, if any, and drains them alongside it: no waiter joins once the count is zero, so every
-release returns with both queues empty.
+yet released, if any, and drains them alongside it: no waiter joins once the count is zero (a
+receiver that publishes after the drain's scan loads the count after its publish and withdraws), so
+every release returns with both queues and the tables empty of the endpoint's receivers. Once it
+holds no lock, the drain waits out every transit of a receiver to the endpoint (above), so the
+endpoint's dealloc frees nothing an evicting CPU still reaches.
 
 ### Call Path (Sender)
 
@@ -169,16 +227,20 @@ release returns with both queues empty.
    (above), and the cap handles; pre-validate the cap slots, open the park
    episode (open_call_episode);
    a non-zero timeout_ms (arg 2's high half) gives the call's deadline
-3. Acquire endpoint lock; if receivers == 0, release it and return NoReceiver
-   (endpoint_call returns CallRendezvous::NoReceiver before touching the caller or
-   either queue)
-4. if the recv queue is non-empty:
+3. With interrupts masked and no lock held, when receivers != 0 and this CPU
+   queues no thread but its idle thread: claim the receiver this CPU's
+   parked-receiver table holds for the endpoint (the local claim, which pins
+   it: § Wait Queues); on a win, recv_tcb is that receiver, and the call
+   continues at b with no endpoint lock, skipping d
+   Otherwise acquire endpoint lock; if receivers == 0, release it and return
+   NoReceiver (endpoint_call returns CallRendezvous::NoReceiver before
+   touching the caller or either queue)
+4. if a receiver is queued or published in a table:
    // Fast path: receiver is already waiting
-   a. recv_tcb = the receiver the caller's CPU's parked-receiver table
-      records for this endpoint when that CPU queues no thread but its idle
-      thread, else the head of the recv queue (dequeued, its slot cleared:
-      § Wait Queues); the dequeue claims its receive, so a timed receive's
-      sleep-list entry is removed (cancel_timed_entry)
+   a. recv_tcb = the head of the recv queue (dequeued), else the receiver of
+      the first CPU's table that holds one for the endpoint (claimed, live or
+      in an untaken transit: § Wait Queues); the claim owns its receive, so a
+      timed receive's sleep-list entry is removed (cancel_timed_entry)
    b. Pin current_tcb for its eventual reply wake (wake_in_flight = 1),
       store a timed call's sleep_deadline, publish the caller binding (the
       server's reply capability): recv_tcb.reply_tcb = current_tcb (Release
@@ -220,7 +282,10 @@ release returns with both queues empty.
    // Slow path, all under the endpoint lock until step e
    a. Leave the message staged in current_tcb.ipc_msg, which the endpoint
       lock owns from the append, for the receive that binds the caller
-   b. Append current_tcb to the endpoint's send queue (send_nonempty = 1)
+   b. Append current_tcb to the endpoint's send queue (send_nonempty = 1,
+      SeqCst), then scan the tables again: a receiver published meanwhile is
+      claimed, current_tcb is unlinked from the send queue, and the call
+      continues at 4b (§ Wait Queues, Ordering)
    c. commit_blocked_under_local_lock(current_tcb, BlockedOnSend, ep);
       on a refusal, unlink current_tcb from the send queue and stamp the
       call stopped (INTERRUPTED, or REDELIVER for a fault delivery); on a
@@ -276,8 +341,21 @@ no syscall on either side. Nothing is allocated on the path.
    cancelled (INTERRUPTED, or KILL for a fault-blocked caller) and
    enqueue_and_wake it. The binding published below therefore never
    overwrites another.
-3. Acquire endpoint lock; if receivers == 0, release it and return NoReceiver
-   (RecvMiss::NoReceiver), leaving any earlier binding in place
+3. When receivers != 0 and send_nonempty is 0, park in this CPU's
+   parked-receiver table, with interrupts masked and no lock held (§ Wait
+   Queues): choose a slot (a choice of the queue continues below), evict
+   its record if it holds another endpoint's, store context_saved = 0 and a
+   timed receive's sleep_deadline, publish the record, then load
+   send_nonempty and receivers (SeqCst); if a caller is queued or no
+   receiver is left and the withdrawal of the record wins, continue below.
+   Otherwise commit_blocked_under_local_lock(current_tcb, BlockedOnRecv,
+   ep): on a commit, a bounded receive's sleep_list_add, and
+   RecvMiss::NoSender; on a refusal, the withdrawal (a won one stamps
+   INTERRUPTED for a RefusedStop; a lost one leaves the claimant's
+   deposit), and RecvMiss::ParkRefused; then step 5d
+   Otherwise acquire endpoint lock; if receivers == 0, release it and
+   return NoReceiver (RecvMiss::NoReceiver), leaving any earlier binding
+   in place
 4. if the send queue is non-empty (bind_next_sender):
    // Fast path: a sender is waiting
    a. sender_tcb = head of the send queue (dequeued); copy its staged
@@ -309,10 +387,9 @@ no syscall on either side. Nothing is allocated on the path.
 
 5. else (no sender yet):
    // Slow path, all under the endpoint lock until step c
-   a. Append current_tcb to the endpoint's recv queue and record the park in
-      this CPU's parked-receiver table (§ Wait Queues)
+   a. Append current_tcb to the endpoint's recv queue
    b. commit_blocked_under_local_lock(current_tcb, BlockedOnRecv, ep); on a
-      refusal, unlink current_tcb from the recv queue (clearing its slot), and stamp INTERRUPTED
+      refusal, unlink current_tcb from the recv queue, and stamp INTERRUPTED
       if the refusal was a stop or a pending upcall (RefusedStop); on a
       commit of a bounded receive, arm its sleep-list entry (arm_timed_park).
       endpoint_recv reports a commit as RecvMiss::NoSender and a refusal as
@@ -1073,8 +1150,10 @@ lock and acquires `ws.lock`) and deadlocking (rule 2 of
 [scheduling-internals.md § Lock Hierarchy](scheduling-internals.md#lock-hierarchy)).
 Because the read is lockless, each source's readiness signal is an atomic that
 they read with `Acquire`. `EventQueueState::count` and
-`EndpointState::send_nonempty` MUST be mutated with `Release` under the source lock,
-and the `Acquire` load pairs with those stores. Without that pairing, a weak-memory
+`EndpointState::send_nonempty` MUST be mutated with `Release` or stronger under the
+source lock (`send_nonempty` with `SeqCst`, one of the accesses of the lock-free
+receive park's rendezvous, § Wait Queues), and the `Acquire` load pairs with those
+stores. Without that pairing, a weak-memory
 target (riscv64) can observe a stale not-ready and strand a queued sender or event
 that no ring entry names (lost wakeup). `NotificationState::bits` is the
 exception. `notification_send` sets it with a lock-free `Relaxed` `fetch_or` that
@@ -1236,9 +1315,13 @@ authoritative for all cross-cutting concurrency rules touched by IPC.
 The capability-revocation deferred-cleanup pattern remains specified in
 [capability-internals.md](capability-internals.md).
 
-The per-CPU parked-receiver table (§ Wait Queues) adds no lock: its slots are atomics, read by
-the owning CPU plainly in their queue words alone, and the receive queue's slot hints plain bytes,
-all accessed under the endpoint lock that already serialises the receive queue.
+The per-CPU parked-receiver tables (§ Wait Queues) add no lock: their slots and the endpoints'
+slot hints are atomics, claimed by compare-and-swap. They add two waits, each bounded and on a path
+that holds no lock the waited-for CPU needs: a removal's spin, under the endpoint lock and the
+receiver's `sched_lock`, on a local claim's pinning record, which lasts two stores with interrupts
+masked; and the drain's wait, holding no lock, for an evicting CPU's transit, which lasts at most
+one acquisition of the evicted endpoint's ticket lock and the hold sections queued before it
+(scheduling-internals.md § Lock Hierarchy).
 
 ### Cross-CPU Wakeup
 

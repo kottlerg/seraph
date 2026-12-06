@@ -1409,11 +1409,13 @@ unsafe fn cancel_park(tcb: *mut crate::sched::thread::ThreadControlBlock, mode: 
                 // SAFETY: `held` holds ep.lock on the live endpoint the binding
                 // names, which serialises its recv queue.
                 let recv = unsafe { &mut (*ep).recv };
-                // Claim = the recv-queue unlink under ep.lock (endpoint_call
-                // dequeues receivers under the same lock, so winning it makes
-                // this the episode's sole depositor). A lost unlink means a
-                // caller already deposited into ipc_msg, whose delivery stands
-                // and the resume publishes (fail-open), or the endpoint's
+                // Claim = the receive's removal under ep.lock: the recv-queue
+                // unlink, or the claim of its parked-receiver slot's record,
+                // which every claimant of the receive (a call, with or without
+                // the lock) also makes, so winning it makes this the episode's
+                // sole depositor. A lost claim means a caller already claimed
+                // the receive, whose delivery stands and the resume publishes
+                // (fail-open), or the endpoint's
                 // dealloc drain or a concurrent cancel already claimed the
                 // park, or the thread's own dealloc_object(Thread) unlinked
                 // it as it dies.

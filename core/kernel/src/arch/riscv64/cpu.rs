@@ -998,17 +998,6 @@ pub fn debug_assert_kernel_entry_flags()
     );
 }
 
-/// Whether this hart takes supervisor interrupts now (`sstatus.SIE`), for the
-/// debug-build checks of a section that must run with them masked.
-#[cfg(not(test))]
-#[inline]
-pub fn interrupts_enabled() -> bool
-{
-    /// `sstatus.SIE`, bit 1.
-    const SSTATUS_SIE: u64 = 1 << 1;
-    read_sstatus() & SSTATUS_SIE != 0
-}
-
 // ── Interrupt control ─────────────────────────────────────────────────────────
 
 /// Disable supervisor-mode interrupts via sstatus.SIE.

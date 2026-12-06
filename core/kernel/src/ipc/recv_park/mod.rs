@@ -549,7 +549,7 @@ impl RecvParkTable
     {
         #[cfg(not(test))]
         debug_assert!(
-            !crate::arch::current::cpu::interrupts_enabled(),
+            !crate::arch::current::interrupts::are_enabled(),
             "RecvParkTable::take_local: the pinning window runs with interrupts masked"
         );
         let Some(index) = self.hinted(hints)

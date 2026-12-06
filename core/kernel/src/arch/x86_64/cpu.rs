@@ -1236,17 +1236,6 @@ pub fn debug_assert_kernel_entry_flags()
     );
 }
 
-/// Whether this CPU takes maskable interrupts now (RFLAGS.IF), for the
-/// debug-build checks of a section that must run with them masked.
-#[cfg(not(test))]
-#[inline]
-pub fn interrupts_enabled() -> bool
-{
-    /// RFLAGS.IF, bit 9.
-    const RFLAGS_IF: u64 = 1 << 9;
-    read_rflags() & RFLAGS_IF != 0
-}
-
 // ── Interrupts (hardware state) ───────────────────────────────────────────────
 
 /// Disable hardware interrupts.

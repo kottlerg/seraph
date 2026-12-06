@@ -100,6 +100,24 @@ pub const DEMAND_CHUNK_PAGES: u32 = 16;
 /// Bytes of one demand chunk.
 pub const CHUNK_BYTES: u64 = DEMAND_CHUNK_PAGES as u64 * PAGE_SIZE;
 
+/// Pages of one superpage window: the 2 MiB span, aligned in its virtual
+/// address, that the kernel maps with one large leaf once every page of it
+/// is mapped from one physically contiguous run at an address congruent with
+/// it (core/kernel/docs/memory-internals.md). The window's chunks are
+/// reserved from one such run on its first fault
+/// (services/memmgr/docs/memory-pool.md § Superpage windows).
+pub const SUPERPAGE_PAGES: u32 = 512;
+
+/// Chunks of one superpage window.
+pub const SUPERPAGE_CHUNKS: u32 = SUPERPAGE_PAGES / DEMAND_CHUNK_PAGES;
+
+/// Bytes of one superpage window.
+pub const SUPERPAGE_BYTES: u64 = SUPERPAGE_PAGES as u64 * PAGE_SIZE;
+
+// Hard size budget: a window record's mask holds one bit per chunk of a
+// superpage window.
+const _: () = assert!(SUPERPAGE_CHUNKS <= u32::BITS);
+
 /// Chunks one `UNREGISTER_REGION`, `SHRINK_REGION` or `DISCARD_RANGE` call
 /// unmaps and cuts at most (services/memmgr/docs/ipc-interface.md § Labels 9,
 /// 13 and 20): one unmap of at most `REGION_SPAN_CHUNKS` x

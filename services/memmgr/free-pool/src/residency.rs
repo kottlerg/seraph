@@ -103,7 +103,7 @@ impl Residency
         let held = u64::from((u32::from(entry.backed()) & window).count_ones());
         let count = match entry.state()
         {
-            ChunkState::Unbacked => &mut self.unbacked,
+            ChunkState::Unbacked | ChunkState::Reserved => &mut self.unbacked,
             ChunkState::Resident | ChunkState::Restoring => &mut self.resident,
             ChunkState::Evicting => &mut self.evicting,
             ChunkState::Raw => &mut self.raw,

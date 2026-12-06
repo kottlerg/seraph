@@ -248,8 +248,13 @@ fn fill_region(l: &mut MemLedger, req: &IpcMessage, handle: Option<u64>) -> Resu
     {
         match path(l, f)
         {
+            // A reserved chunk's run goes back to the pool before the fill
+            // backs the chunk (services/memmgr/docs/memory-pool.md
+            // § Superpage windows).
             FillPath::Back =>
-            {}
+            {
+                l.release_reserved_chunk(f.reg, f.chunk.va);
+            }
             FillPath::Skip => continue,
             // Resident when checked, the chunk was evicted by this request's
             // own draws for room: a failure part way, as a draw the pool

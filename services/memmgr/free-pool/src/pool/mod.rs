@@ -35,6 +35,7 @@ use crate::arena::{Arena, NODE_NULL, Node, NodeIdx, SlotStore};
 
 mod cache;
 mod node;
+mod reserve;
 
 pub use cache::{CACHE_CHUNKS_MAX, CACHE_POOL_SHARE, CacheFill, Refill, RefillRuns, cache_bound};
 pub use node::{MAX_NODES, NODE_NONE, NodeOrder, node_class};
@@ -348,6 +349,15 @@ pub struct FreePool
     /// Drains so far ([`FreePool::drain_caches`]): a refill that began
     /// before the last drain files no run on a cache.
     drains: u64,
+    /// Pages of the runs reserved for the chunks of superpage windows
+    /// ([`FreePool::reserved_pages`]).
+    reserved: AtomicU64,
+    /// The first window record ([`Node::Reserve`]), the oldest, chained
+    /// through the records' slot links; [`NODE_NULL`] while no chunk is
+    /// reserved.
+    windows: NodeIdx,
+    /// The last window record, the newest; [`NODE_NULL`] with `windows`.
+    windows_tail: NodeIdx,
     /// The kernel's `CAP_INFO_MEMORY_NODE` of a run's cap, as its class
     /// ([`node_class`]): read once for each run that joins the pool on a
     /// machine of more than one node ([`FreePool::place_by`]). `None` on one
@@ -388,7 +398,8 @@ pub(crate) fn pooled_of<S: SlotStore>(arena: &Arena<S>, idx: NodeIdx) -> Option<
         | Node::Cells(_)
         | Node::Badge(_)
         | Node::Owned(_)
-        | Node::Holder(_) => None,
+        | Node::Holder(_)
+        | Node::Reserve(_) => None,
     }
 }
 
@@ -441,6 +452,9 @@ impl FreePool
             cached: AtomicU64::new(0),
             listed: AtomicU64::new(0),
             drains: 0,
+            reserved: AtomicU64::new(0),
+            windows: NODE_NULL,
+            windows_tail: NODE_NULL,
             place: None,
             top_class: 0,
         }
@@ -456,7 +470,8 @@ impl FreePool
     }
 
     /// Pages in free runs: owned by memmgr and lent to no process, on the
-    /// pool's lists or cached ([`FreePool::cached_pages`]). Falls on
+    /// pool's lists, cached ([`FreePool::cached_pages`]) or reserved for a
+    /// superpage window's chunk ([`FreePool::reserved_pages`]). Falls on
     /// allocation, rises on reclamation; the observable `QUERY_POOL_STATUS`
     /// reports as `free`.
     #[must_use]
@@ -465,6 +480,7 @@ impl FreePool
         self.free_pages
             .load(Ordering::Relaxed)
             .saturating_add(self.cached.load(Ordering::Relaxed))
+            .saturating_add(self.reserved.load(Ordering::Relaxed))
     }
 
     /// Pages of the runs on the pool's lists, which a selection takes from:
@@ -476,16 +492,17 @@ impl FreePool
     }
 
     /// Pages a selection reaches: the runs on the pool's lists, and those on
-    /// a cache, which a failed selection drains into the pool first. The run
-    /// of a refill in flight ([`FreePool::begin_refill`]) is not among
-    /// them, so every admission and draw reads these rather than the free
-    /// pages.
+    /// a cache or reserved for a superpage window's chunk, which a failed
+    /// selection drains or releases into the pool first. The run of a refill
+    /// in flight ([`FreePool::begin_refill`]) is not among them, so every
+    /// admission and draw reads these rather than the free pages.
     #[must_use]
     pub fn selectable_pages(&self) -> u64
     {
         self.free_pages
             .load(Ordering::Relaxed)
             .saturating_add(self.listed.load(Ordering::Relaxed))
+            .saturating_add(self.reserved.load(Ordering::Relaxed))
     }
 
     /// Runs on the list.

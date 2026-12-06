@@ -800,6 +800,7 @@ fn remap_target(l: &MemLedger, at: &ChunkAt<'_>, held: u64) -> FaultTarget
         charged: true,
         cache: NODE_NULL,
         further: crate::Further::NONE,
+        superpage: None,
     }
 }
 
@@ -1227,6 +1228,7 @@ pub(crate) fn make_resident(
         // restoring one is another thread's, which the caller's stripe
         // excludes.
         ChunkState::Unbacked
+        | ChunkState::Reserved
         | ChunkState::Resident
         | ChunkState::OnDisk
         | ChunkState::Lost

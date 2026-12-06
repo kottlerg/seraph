@@ -69,6 +69,16 @@ pub enum ChunkState
 {
     /// No page of the chunk holds data, and nothing backs it.
     Unbacked,
+    /// No page of the chunk holds data, and a free run of exactly the chunk's
+    /// pages, congruent with the chunk's address modulo
+    /// [`crate::SUPERPAGE_PAGES`] pages, waits on the entry for the chunk's
+    /// first fault: an earlier fault in the chunk's superpage window took one
+    /// aligned run for the whole window and reserved its chunks
+    /// (`services/memmgr/docs/memory-pool.md` § Superpage windows). The run is
+    /// free: mapped nowhere, charged to no budget node, and counted in the
+    /// pool's free pages, and any path but the chunk's fault gives it back to
+    /// the pool before it acts on the chunk.
+    Reserved,
     /// The runs on the entry's run list back the pages the backed mask names,
     /// mapped in the process.
     Resident,
@@ -236,6 +246,7 @@ impl ChunkEntry
             | ChunkState::Restoring => self.link,
             ChunkState::Writing if self.raw => self.link,
             ChunkState::Unbacked
+            | ChunkState::Reserved
             | ChunkState::Writing
             | ChunkState::Compressed
             | ChunkState::OnDisk
@@ -251,6 +262,7 @@ impl ChunkEntry
         {
             ChunkState::Evicting => Some(self.job),
             ChunkState::Unbacked
+            | ChunkState::Reserved
             | ChunkState::Resident
             | ChunkState::Compressed
             | ChunkState::Raw
@@ -274,6 +286,7 @@ impl ChunkEntry
             ChunkState::Writing if !self.raw => Some(self.link),
             ChunkState::Restoring if self.disk == NODE_NULL => Some(self.source),
             ChunkState::Unbacked
+            | ChunkState::Reserved
             | ChunkState::Resident
             | ChunkState::Evicting
             | ChunkState::Raw
@@ -294,6 +307,7 @@ impl ChunkEntry
             ChunkState::Writing | ChunkState::OnDisk => Some(self.disk),
             ChunkState::Restoring if self.disk != NODE_NULL => Some(self.disk),
             ChunkState::Unbacked
+            | ChunkState::Reserved
             | ChunkState::Resident
             | ChunkState::Evicting
             | ChunkState::Compressed
@@ -313,6 +327,7 @@ impl ChunkEntry
             ChunkState::Writing | ChunkState::OnDisk if self.raw => Some(self.tag),
             ChunkState::Restoring if self.raw && self.disk != NODE_NULL => Some(self.tag),
             ChunkState::Unbacked
+            | ChunkState::Reserved
             | ChunkState::Resident
             | ChunkState::Evicting
             | ChunkState::Compressed
@@ -321,6 +336,22 @@ impl ChunkEntry
             | ChunkState::OnDisk
             | ChunkState::Lost
             | ChunkState::Restoring => None,
+        }
+    }
+
+    /// The slot of the free run reserved for the chunk and the slot of its
+    /// window's reservation record, while it is reserved
+    /// ([`ChunkState::Reserved`]).
+    #[must_use]
+    pub const fn reserved(&self) -> Option<(NodeIdx, NodeIdx)>
+    {
+        if matches!(self.state, ChunkState::Reserved)
+        {
+            Some((self.link, self.source))
+        }
+        else
+        {
+            None
         }
     }
 
@@ -340,6 +371,7 @@ impl ChunkEntry
             | ChunkState::OnDisk
             | ChunkState::Lost => true,
             ChunkState::Unbacked
+            | ChunkState::Reserved
             | ChunkState::Resident
             | ChunkState::Evicting
             | ChunkState::Restoring => false,
@@ -414,7 +446,8 @@ impl ChunkEntry
         {
             ChunkState::Unbacked | ChunkState::Resident =>
             {}
-            ChunkState::Evicting
+            ChunkState::Reserved
+            | ChunkState::Evicting
             | ChunkState::Compressed
             | ChunkState::Raw
             | ChunkState::Writing
@@ -436,6 +469,52 @@ impl ChunkEntry
         })
     }
 
+    /// Reserve the unbacked chunk for its superpage window
+    /// ([`ChunkState::Reserved`]): `run` is the slot of a free run of
+    /// exactly the chunk's pages, and `window` the slot of the window's
+    /// reservation record.
+    ///
+    /// # Errors
+    /// [`ChunkError::State`] for a chunk that is not unbacked.
+    pub fn reserve(self, run: NodeIdx, window: NodeIdx) -> Result<Self, ChunkError>
+    {
+        if self.state != ChunkState::Unbacked
+        {
+            return Err(ChunkError::State);
+        }
+        Ok(Self {
+            state: ChunkState::Reserved,
+            link: run,
+            source: window,
+            ..Self::UNBACKED
+        })
+    }
+
+    /// The reserved chunk's run backs its `pages` pages, the chunk's page
+    /// count: the chunk is resident with every page in its mask and the run's
+    /// slot the head of its run list, which the caller rewrites into the
+    /// run's frame record, and the access that faulted resets its age.
+    ///
+    /// # Errors
+    /// [`ChunkError::State`] for a chunk that is not reserved, and
+    /// [`ChunkError::Window`] when `pages` is 0 or more than the chunk
+    /// holds.
+    pub fn take_reserved(self, pages: u32) -> Result<Self, ChunkError>
+    {
+        if self.state != ChunkState::Reserved
+        {
+            return Err(ChunkError::State);
+        }
+        let backed = Self::window(0, pages).ok_or(ChunkError::Window)?;
+        Ok(Self {
+            backed,
+            state: ChunkState::Resident,
+            age: 0,
+            source: NODE_NULL,
+            ..self
+        })
+    }
+
     /// The reverse of [`Self::back`] for the run at the head of the run list
     /// that backs the `pages` pages from page `first`, `next` being the run
     /// after it: those pages leave the mask, and the chunk, unpinned, keeps
@@ -453,6 +532,7 @@ impl ChunkEntry
             ChunkState::Resident =>
             {}
             ChunkState::Unbacked
+            | ChunkState::Reserved
             | ChunkState::Evicting
             | ChunkState::Compressed
             | ChunkState::Raw
@@ -498,6 +578,7 @@ impl ChunkEntry
                 ..self
             }),
             ChunkState::Unbacked
+            | ChunkState::Reserved
             | ChunkState::Evicting
             | ChunkState::Compressed
             | ChunkState::Raw
@@ -520,6 +601,7 @@ impl ChunkEntry
         {
             ChunkState::Evicting => Ok(Self { lent: true, ..self }),
             ChunkState::Unbacked
+            | ChunkState::Reserved
             | ChunkState::Resident
             | ChunkState::Compressed
             | ChunkState::Raw
@@ -559,6 +641,7 @@ impl ChunkEntry
                 ..self
             }),
             ChunkState::Unbacked
+            | ChunkState::Reserved
             | ChunkState::Resident
             | ChunkState::Compressed
             | ChunkState::Raw
@@ -586,6 +669,7 @@ impl ChunkEntry
                 ..self
             }),
             ChunkState::Unbacked
+            | ChunkState::Reserved
             | ChunkState::Resident
             | ChunkState::Compressed
             | ChunkState::Raw
@@ -612,6 +696,7 @@ impl ChunkEntry
                 ..self
             }),
             ChunkState::Unbacked
+            | ChunkState::Reserved
             | ChunkState::Resident
             | ChunkState::Compressed
             | ChunkState::Raw
@@ -645,6 +730,7 @@ impl ChunkEntry
                 ..self
             }),
             ChunkState::Unbacked
+            | ChunkState::Reserved
             | ChunkState::Resident
             | ChunkState::Evicting
             | ChunkState::Compressed
@@ -689,6 +775,7 @@ impl ChunkEntry
                 ..self
             }),
             ChunkState::Unbacked
+            | ChunkState::Reserved
             | ChunkState::Resident
             | ChunkState::Evicting
             | ChunkState::Compressed
@@ -720,6 +807,7 @@ impl ChunkEntry
                 ..self
             }),
             ChunkState::Unbacked
+            | ChunkState::Reserved
             | ChunkState::Resident
             | ChunkState::Evicting
             | ChunkState::Compressed
@@ -755,6 +843,7 @@ impl ChunkEntry
                 ..self
             }),
             ChunkState::Unbacked
+            | ChunkState::Reserved
             | ChunkState::Resident
             | ChunkState::Evicting
             | ChunkState::Compressed
@@ -806,6 +895,7 @@ impl ChunkEntry
                 ..self
             }),
             ChunkState::Unbacked
+            | ChunkState::Reserved
             | ChunkState::Resident
             | ChunkState::Evicting
             | ChunkState::Compressed
@@ -839,6 +929,7 @@ impl ChunkEntry
                 ..self
             }),
             ChunkState::Unbacked
+            | ChunkState::Reserved
             | ChunkState::Resident
             | ChunkState::Evicting
             | ChunkState::Compressed
@@ -868,6 +959,7 @@ impl ChunkEntry
                 ..self
             }),
             ChunkState::Unbacked
+            | ChunkState::Reserved
             | ChunkState::Resident
             | ChunkState::Evicting
             | ChunkState::Compressed
@@ -921,6 +1013,7 @@ impl ChunkEntry
                 Self { age, ..self }
             }
             ChunkState::Unbacked
+            | ChunkState::Reserved
             | ChunkState::Evicting
             | ChunkState::Compressed
             | ChunkState::Raw
@@ -1033,7 +1126,8 @@ fn child<S: SlotStore>(arena: &Arena<S>, dir: NodeIdx, pos: usize) -> NodeIdx
         | Node::Cells(_)
         | Node::Badge(_)
         | Node::Owned(_)
-        | Node::Holder(_) => NODE_NULL,
+        | Node::Holder(_)
+        | Node::Reserve(_) => NODE_NULL,
     }
 }
 
@@ -1098,7 +1192,8 @@ pub fn entry<S: SlotStore>(arena: &Arena<S>, root: NodeIdx, height: u32, index: 
             | Node::Badge(_)
             | Node::Owned(_)
             | Node::Cells(_)
-            | Node::Holder(_),
+            | Node::Holder(_)
+            | Node::Reserve(_),
         )
         | None => ChunkEntry::UNBACKED,
     }
@@ -1577,7 +1672,8 @@ pub fn release<S: SlotStore>(
             | Node::Owned(_)
             | Node::Grant(_)
             | Node::Cells(_)
-            | Node::Holder(_) =>
+            | Node::Holder(_)
+            | Node::Reserve(_) =>
             {
                 continue;
             }
@@ -1972,7 +2068,8 @@ pub fn cut<S: SlotStore>(
             | Node::Owned(_)
             | Node::Grant(_)
             | Node::Cells(_)
-            | Node::Holder(_) => true,
+            | Node::Holder(_)
+            | Node::Reserve(_) => true,
         };
         // Unlink the node cut, then free the directory nodes it emptied, from
         // the deepest up: a node that keeps a child keeps every node above it.
@@ -2093,7 +2190,8 @@ fn dir_children<S: SlotStore>(arena: &Arena<S>, dir: NodeIdx) -> [NodeIdx; DIR_F
         | Node::Owned(_)
         | Node::Grant(_)
         | Node::Cells(_)
-        | Node::Holder(_) => [NODE_NULL; DIR_FANOUT],
+        | Node::Holder(_)
+        | Node::Reserve(_) => [NODE_NULL; DIR_FANOUT],
     }
 }
 

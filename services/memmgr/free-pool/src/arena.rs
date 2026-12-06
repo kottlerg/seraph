@@ -934,6 +934,28 @@ pub struct CacheNode
     pub count: u32,
 }
 
+/// A superpage window whose chunks a fault reserved from one aligned run
+/// (`services/memmgr/docs/memory-pool.md` § Superpage windows): its region,
+/// its first chunk, and how many of its chunks are still reserved
+/// ([`crate::chunk::ChunkState::Reserved`]), each of whose entries names
+/// this slot. The records are chained through their own slots' `next` links
+/// from the free pool ([`crate::FreePool`]), `prev` linking back, so the
+/// take or the release of a window's last reserved chunk unlinks its record in
+/// one step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReserveNode
+{
+    /// The region slot of the window.
+    pub reg: NodeIdx,
+    /// The index in its region of the window's first chunk.
+    pub first: u64,
+    /// The window's chunks still reserved, at least 1 while the record is on
+    /// the chain.
+    pub reserved: u32,
+    /// The record before this one on the chain; [`NODE_NULL`] for the first.
+    pub prev: NodeIdx,
+}
+
 /// Where a write stands ([`DiskNode`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiskState
@@ -1031,6 +1053,8 @@ pub enum Node
     Grant(GrantLink),
     /// A receive thread's cache of free demand-chunk runs.
     Cache(CacheNode),
+    /// A superpage window whose chunks are reserved.
+    Reserve(ReserveNode),
     /// A process's node of the record tree.
     Badge(BadgeLink),
     /// A node handle state's or memory object's link on its owner's list of

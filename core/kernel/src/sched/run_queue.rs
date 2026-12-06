@@ -2365,7 +2365,7 @@ impl PerCpuScheduler
     /// fair recorded level that is not stale: the test a long store's batches
     /// make beside [`outranked`](Self::outranked), so the store ends its call
     /// for the displacement as it does for a preemption
-    /// (`syscall::mem::store_pages`). Called by this CPU with interrupts
+    /// (`syscall::mem::store_stop`). Called by this CPU with interrupts
     /// masked.
     pub fn owes_displacement(&self) -> bool
     {
@@ -2447,7 +2447,8 @@ impl PerCpuScheduler
     /// a remote one exact up to the dispatch the wake IPI covers (`link`).
     /// The other caller is this CPU with interrupts masked and no lock, at a
     /// return to user mode or between two batches of a `SYS_MEMORY_ZERO`, a
-    /// `SYS_MEMORY_WRITE` or a `SYS_MEMORY_COPY` (`syscall::mem::store_pages`): a link it
+    /// `SYS_MEMORY_WRITE` or a `SYS_MEMORY_COPY` (`syscall::mem::store_stop`):
+    /// a link it
     /// made itself precedes the read in program order, and a link another CPU
     /// makes is followed by the wake IPI, whose own return to user mode, or
     /// the store's test after the next batch, reads again, or, when it cleared

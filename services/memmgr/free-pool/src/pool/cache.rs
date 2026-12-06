@@ -9,7 +9,7 @@
 //! Each receive thread, one per CPU, has a cache node ([`Node::Cache`]) on
 //! the free pool's chain of them. Its runs are [`Node::Run`] slots of exactly
 //! [`DEMAND_CHUNK_PAGES`] pages, in ascending physical order, in neither the
-//! pool's address tree nor its size tree, so a demand fault that backs a
+//! pool's address tree nor a size tree, so a demand fault that backs a
 //! whole chunk takes the cache's first run without a selection or a split. A cached run is free: it is
 //! owned, mapped nowhere and charged to no budget node, and
 //! [`FreePool::free_pages`] counts it, from the refill that takes it off the
@@ -569,15 +569,16 @@ impl FreePool
     /// thread's ([`NodeOrder`]): its own node's first, halved down to one
     /// chunk there before any other class is tried, then each other class
     /// that holds a run of a chunk or more, nearest first, a class with none
-    /// passed over by one descent of the size tree. So a refill takes at most
+    /// passed over by one descent of its size tree. So a refill takes at most
     /// one descent for each class and the halving search of one, whatever the
-    /// node count, and on one node exactly the halving search. A run that covers the chunks from its first
-    /// [`CHUNK_BYTES`]-aligned physical address is preferred when `room`
-    /// holds the head below that address too: the refill then also takes the
-    /// head, which [`Refill::split`] gives back, so the chunk runs it caches
-    /// are aligned. Until [`FreePool::end_refill`] the run counts in the free
-    /// pages but not in the selectable ones ([`FreePool::selectable_pages`]),
-    /// since no selection reaches it. `None`, changing nothing, when the
+    /// node count, and on one node exactly the halving search. A run that
+    /// covers the chunks from its first [`CHUNK_BYTES`]-aligned physical
+    /// address is preferred when `room` holds the head below that address
+    /// too: the refill then also takes the head, which [`Refill::split`] gives
+    /// back, so the chunk runs it caches are aligned. Until
+    /// [`FreePool::end_refill`] the run counts in the free pages but not in the
+    /// selectable ones ([`FreePool::selectable_pages`]), since no selection
+    /// reaches it. `None`, changing nothing, when the
     /// cache needs no refill, `cache` holds no cache, `room` is under one
     /// chunk, or no class has a run for one chunk.
     #[expect(
@@ -614,10 +615,10 @@ impl FreePool
         }
         for (i, class) in order.classes().enumerate()
         {
-            // A class above every filed one holds no run. On a pool of more
+            // A class with an empty size tree holds no run. On a pool of more
             // than one node, and past the first class on any, a class with no
             // run of a chunk is passed over by one descent.
-            if class > self.top_class
+            if self.sizes_of(class) == NODE_NULL
                 || ((i > 0 || self.place.is_some())
                     && self
                         .largest_in(arena, class)

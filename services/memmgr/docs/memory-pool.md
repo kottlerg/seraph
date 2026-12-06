@@ -80,19 +80,20 @@ Each free run (a Memory cap, its page count, and its physical base) is a node
 in the metadata arena (below), in two AA trees (balanced binary search trees)
 at once, both threaded through the runs' own nodes. One is the address tree,
 ordered by physical base: the left child in the run's node, the right child in
-its slot's link. The other is the size tree, ordered by node class, then by
-page count, then by slot: both children in the run's node, in the two words the
-address tree leaves. Each node's level in each tree takes six bits of the page-count word,
+its slot's link. The others are the size trees, one for each node class (below),
+each ordered by page count, then by slot: both children in the run's node, in
+the two words the address tree leaves. Each node's level in each tree takes six
+bits of the page-count word,
 above a page count below 2^52: a node of level L roots at least 2^L - 1 nodes,
 and the arena holds fewer than 2^58 slots, so no level passes 58. Each tree is
 at most 2 log2(P + 1) deep for P pooled runs, so one descent of the address
 tree finds a run's physical neighbours (see [Coalescing](#coalescing)), and one
-descent of the size tree finds a run by its size, however many runs share a
-size. The run count is therefore bounded by RAM, not by a constant: no run is
+descent of a size tree finds a run of its class by its size, however many runs
+share a size. The run count is therefore bounded by RAM, not by a constant: no run is
 turned away for want of a slot, short of the arena being unable to grow with
 its reserve spent. The pool keeps running totals of its free pages and runs;
 its free pages count the runs the receive threads' caches hold, which are in
-neither tree ([Per-CPU caches](#per-cpu-caches)).
+no tree ([Per-CPU caches](#per-cpu-caches)).
 
 **Node classes.** Every pooled run has a node class, kept in the low bits of its
 physical base, which a page-aligned base leaves free: the NUMA node the kernel
@@ -105,16 +106,18 @@ memmgr reads a run's node once, with one `cap_info` call, as the run joins the
 pool; a split's remainder and a merged run keep their node's class, since they
 hold the memory of the run they came from, so a piece of a none-class run
 stays in that class until it is taken and returned. On a machine of one node
-memmgr reads no node and every run is of class 0, so the size tree is ordered
-as by page count alone. The runs of one class are contiguous in the size tree,
-so one descent finds a class's best fit or its largest run, the search a refill
-makes ([Per-CPU caches](#per-cpu-caches)), and a run merges only with a
-neighbour of its own class ([Coalescing](#coalescing)).
+memmgr reads no node and every run is of class 0, so class 0's size tree is
+the one size tree, as on a machine without classes. Each class has a size tree
+of its own, so one descent finds a class's best fit or its largest run, the
+search a refill makes ([Per-CPU caches](#per-cpu-caches)); the address tree
+holds every class's runs, and a run merges only with a neighbour of its own
+class ([Coalescing](#coalescing)).
 
-Selection descends the size tree, never walks the pool, and takes no account of
+Selection descends the size trees, never walks the pool, and takes no account of
 nodes: it finds the run one size tree of every run, ordered by page count alone,
-would give, with one descent for each class that holds a run, up to the highest
-class filed, and one on a machine of one node:
+would give, with one descent of class 0's tree on a machine of one node, and on
+a machine of more one descent of each node class's tree up to the highest node
+class filed and of the none class's, at most `MAX_NODES` and one:
 
 - **Best fit.** A run covering at least `N` pages serves a
   `REQUIRE_CONTIGUOUS` request and the single-run case of best-effort
@@ -126,20 +129,21 @@ class filed, and one on a machine of one node:
 - **Largest run.** Best-effort allocation falls back to repeatedly taking the
   largest run when no single run is large enough, and a demand fault to
   taking it once, whole (see [Demand faults](#demand-faults)): the largest of
-  each class's last node in the size tree, which is the tree's last node on a
-  machine of one node.
+  the last nodes of the classes' size trees, class 0's on a machine of one
+  node.
 
-Taking a whole run frees its node, removed from each tree in one descent;
-splitting one keeps the node for the remainder, whose place in the address tree
-does not change (free runs are disjoint, so its base moves only within its gap)
-and whose place in the size tree does not change either while the run below it
-there is still smaller, which one more descent reads; a remainder smaller than
-that run is taken out of the size tree and linked again. Returning a run
+Taking a whole run frees its node, removed from the address tree and its
+class's size tree in one descent each; splitting one keeps the node for the
+remainder, whose place in the address tree does not change (free runs are
+disjoint, so its base moves only within its gap) and whose place in its size
+tree does not change either while the run below it there is still smaller,
+which one more descent reads; a remainder smaller than that run is taken out of
+its size tree and linked again. Returning a run
 descends the address tree once to its physical neighbours and merges it with
 each adjacent one the kernel accepts ([Coalescing](#coalescing)); a run that
 merges with neither is linked into the address tree as a leaf, the descent's
-path rebalanced, and linked into the size tree the same way; a run that merges
-keeps its place in the size tree while the run above it there is still larger,
+path rebalanced, and linked into its class's size tree the same way; a run that
+merges keeps its place in its size tree while the run above it there is still larger,
 as a split's remainder keeps it while the run below it is still smaller. A
 descent keeps its path in a stack array of `PATH_MAX` (128) nodes, more than the
 height of a tree of every slot an address space holds. A reclaimed frame's
@@ -995,10 +999,10 @@ without one, and its faults take every run from the pool.
   every other node by its distance from that one (`NodeDistance`, the firmware's SLIT), the lower
   index first among equals, then the none class. The room is halved down to one chunk in the
   thread's own node before any other is tried; each other class is tried in order only when its
-  largest run holds a chunk, which one descent of the size tree reads, and then searched the same
-  way. So a refill makes at most one descent of the size tree for each class and the halving search
+  largest run holds a chunk, which one descent of its size tree reads, and then searched the same
+  way. So a refill makes at most one descent of a size tree for each class and the halving search
   of one, and makes no kernel call to choose a node; on a machine of one node it is the halving
-  search alone, as before node classes. The run is at most what leaves the level at `NORMAL`
+  search alone. The run is at most what leaves the level at `NORMAL`
   (`free_pool::normal_room`): of the free pages outside `promised`, the low threshold or one page
   above the growth floor, whichever is more, stays selectable, so a refill takes no page a committed
   region is promised and none of the growth floor. A run that covers the chunks from its first 64

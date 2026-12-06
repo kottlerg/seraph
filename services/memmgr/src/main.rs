@@ -3589,10 +3589,11 @@ fn handle_mark_no_lend(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer,
 /// and chunks with an entry, and for a node reads the node of at most
 /// [`free_pool::RESIDENCY_NODE_READS`] resident frames from the kernel, on a
 /// machine of one node too, where a frame outside every range the firmware
-/// gives a node is on none; the reply's word 0 is where it stopped, the range's end when it is all done,
-/// from which the sender asks again, and its later words the pages from `va`
-/// to there in each state and, for a node, the resident ones on it
-/// (`services/memmgr/docs/ipc-interface.md` § Label 39: `QUERY_RESIDENCY`).
+/// gives a node is on none; the reply's word 0 is where it stopped, the
+/// range's end when it is all done, from which the sender asks again, and its
+/// later words the pages from `va` to there in each state and, for a node,
+/// the resident ones on it (`services/memmgr/docs/ipc-interface.md` § Label
+/// 39: `QUERY_RESIDENCY`).
 fn handle_query_residency(l: &MemLedger, req: &IpcMessage, answer: &mut Answer, procmgr_badge: u64)
 {
     if req.badge != procmgr_badge

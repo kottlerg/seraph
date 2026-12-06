@@ -9,8 +9,8 @@
 //!
 //! Every pooled run belongs to one class: the node the kernel places its
 //! memory on (`CAP_INFO_MEMORY_NODE`), or [`NODE_NONE`] for a region no one
-//! node holds. The size tree orders runs by class first, so a search within
-//! one node is one descent. A receive thread refills its cache from the
+//! node holds. Each class has a size tree of its own, so a search within one
+//! node is one descent. A receive thread refills its cache from the
 //! classes in the order of its [`NodeOrder`]: its own CPU's node, then the
 //! others by their distance from it, then [`NODE_NONE`].
 

@@ -187,7 +187,8 @@ call site; there is no allocation that cannot fail
 
 ## Frame Map Table (`mm/frame_map.rs`)
 
-The frame map table holds one 32-bit count per 4 KiB frame of RAM. Its invariant is:
+The frame map table holds one 32-bit word per 4 KiB frame of RAM: the frame's count in bits 0 to
+30, and its shared-text mark in bit 31 (Shared-text mark below). The count's invariant is:
 
 > **A frame's count is at least the number of user leaf PTEs, in every address space, that name
 > it or that some CPU may still use from its TLB; a count of zero means no CPU can reach the frame
@@ -255,7 +256,8 @@ at most 512 pages of the region; a larger region is read window by window.
 
 **Text-write check.** `SYS_THREAD_WRITE_MEM` with `THREAD_MEM_TEXT` writes a page the thread's
 leaf makes read-only only when the leaf's grant holds Write or Execute (§ Leaf Grant) and its
-frame's count is exactly 1, read under the target space's `pt_lock` with the leaf present
+frame's count is exactly 1 with no shared-text mark, both read in one load of the frame's word
+under the target space's `pt_lock` with the leaf present
 (`mm::address_space::thread_mem_write_check`). By the invariant,
 a count of 1 means no other user leaf names the frame when the count is read. The count can exceed
 the leaves (a `SYS_MEM_MAP` pin, or a removal whose lowering waits for its invalidation), so such a
@@ -265,17 +267,42 @@ space's `SYS_MEM_MAP`, so a mapping of the frame that another space makes while 
 observe the written bytes, as it would had it been made just after the write. An untracked frame
 counts zero and is refused.
 
+**Shared-text mark.** `SYS_MEM_MAP` with `MAP_SHARED_TEXT` marks every frame of its range, so a
+frame whose only mapping is a shared image page still refuses a text write: the text-write check
+refuses a marked frame whatever its count. The call marks the frames once every check has passed,
+while its pins hold their counts and before it installs any leaf, so a call a check refuses marks
+nothing; one that runs out of memory partway leaves the mark on each frame of its range that a
+mapping still holds when its pins go.
+The mark lives in the word beside the count, and three steps change the word, each one
+compare-and-swap (`mm::frame_map`): a raise adds one to the count and keeps the mark, and is
+refused at the count's ceiling; a mark sets the bit only on a nonzero count; a lowering takes one
+from the count and keeps the mark, except the lowering that takes the count to zero, which clears
+the whole word. A mark therefore stands on no frame without a count, and once set it lasts until
+the frame's count falls to zero, whatever mappings were made in between, with or without the flag:
+a frame mapped both ways stays marked while any of its mappings lives. A racing flagged map and
+last unmap of one frame order their two steps on the word: the unmap's lowering either finds the
+map's pin and keeps the mark, or clears the word before the pin, which the mark then follows. A
+frame's next life, after its count reaches zero and a retype or another map takes it, starts
+unmarked. The text-write check holds the target's `pt_lock` with the target's leaf present, so
+the count it loads includes that leaf. When the leaf came from a flagged map, the mark was set
+before the leaf was written and cannot be cleared while the leaf counts. A removal lowers the count
+only after its invalidation (Remove above), so no stale TLB entry outlives the mark. The steps'
+outcomes on every word are proved by the bounded proofs of `mm::frame_map`, and every order of
+the steps of two maps and an unmap by a host test there.
+
 **Storage.** The table is two-level: a chunk table with one pointer per GiB below the top of DRAM,
 allocated from the buddy, each pointer naming a 1 MiB buddy block of 262144 counters. Phase 4 sizes
 the chunk table from the DRAM span and allocates a chunk for every GiB a DRAM-typed memory-map entry
 touches, before the Phase-7 drain, so the table costs 8 B per GiB of span plus 1 MiB per GiB that
 holds RAM (0.1%; 1 MiB on a 512 MiB guest), with no ceiling of its own. A frame in a GiB with no
 chunk, device memory or a hole between RAM ranges, is untracked: its count never moves and reads as
-zero. A count saturated at `u32::MAX` refuses a further map with `OutOfMemory`.
+zero. A count saturated at 2^31 - 1, its field's ceiling, refuses a further map with
+`OutOfMemory`.
 
 **Cost.** Each user leaf install and each removal performs one `SeqCst` read-modify-write on its
 frame's count; `SYS_MEM_MAP` adds a pin and an unpin per page (two more), and a map or unmap of a
 single page adds one page-table translation under `pt_lock` to learn the replaced or removed frame.
+`MAP_SHARED_TEXT` adds one more read-modify-write per page, its mark.
 A retype that advances the bump cursor reads one count per page it covers.
 
 ---
@@ -384,8 +411,8 @@ it, the most the leaf may ever allow (`mm::paging::LeafGrant`). Its invariant is
   its grant holds Write or Execute: the capability that mapped it let its holder change or run
   what the page holds. A page mapped through a Map-only capability, such as a firmware table
   (ACPI, the RSDP, the DTB) or a page lent read-only, refuses the write with `InsufficientRights`
-  (`mm::address_space::thread_mem_write_check`; the frame-count part of the check is § Frame Map
-  Table's Text-write check).
+  (`mm::address_space::thread_mem_write_check`; the frame's part of the check, its count and its
+  shared-text mark, is § Frame Map Table's Text-write check).
 
 **Storage.** The grant takes two software bits of the leaf, which the hardware ignores in a leaf
 and which no other leaf use claims: bits 52 (Write) and 53 (Execute) on x86-64

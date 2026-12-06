@@ -145,7 +145,7 @@ services/svctest/
         │                      #   refusals; all-RAM-accounted identity
         ├── numa_refill.rs     # memmgr backs a demand fault from the faulting CPU's NUMA node: a
         │                      #   child touches a region on the first CPU of each node, and
-        │                      #   `QUERY_RESIDENCY` counts at least 7/8 of its pages on that node;
+        │                      #   `QUERY_RESIDENCY` counts every one of its pages on that node;
         │                      #   a node word past the node count refused; skipped on one node
         ├── heap_commit.rs     # Committed heap growth: max refusal as an allocation error, a grant
         │                      #   past the promised bound, no fault declined, committed region

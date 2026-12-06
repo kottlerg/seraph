@@ -2453,9 +2453,10 @@ surfaces above): in the commands below, 4kn is the first `run --runs` boot, seco
 shared-line the third (and on riscv64 the fourth), and oversize-block the last, each after the
 `mkdisk` before it; a PR that owes some of the cells runs those boots, and the release host runs run
 every boot of the list. The riscv64 two-node boot also carries svctest's `memmgr_numa_refill`
-phase, which skips on one node and requires most of a demand region faulted on each node's CPU to
-be backed from that node, by memmgr's node-local chunk-cache refill
-([memory-pool.md](../services/memmgr/docs/memory-pool.md#per-cpu-caches) § Per-CPU caches), so
+phase, which skips on one node and requires every page of a demand region faulted on each node's
+CPU to be backed from that node, by memmgr's node-local chunk-cache refill and its node-ordered pool
+selection ([memory-pool.md](../services/memmgr/docs/memory-pool.md#per-cpu-caches) § Per-CPU
+caches), so
 that phase is gated by the release host runs and by the PRs that owe the shared-line cell, not by
 every PR that changes memmgr.
 

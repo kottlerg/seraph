@@ -1322,19 +1322,19 @@ pub struct PerCpuScheduler
 
     /// The thread the last dispatch on this CPU took from the fair queue's
     /// tail, or null: written under `lock` by every
-    /// [`dequeue_highest`](Self::dequeue_highest), null when it took no
-    /// thread from there, and cleared
+    /// [`dequeue_highest`](Self::dequeue_highest), null when it took no thread
+    /// from there, and cleared
     /// ([`record_direct_pass`](Self::record_direct_pass)) where `schedule()`
     /// switches to a passed thread without a dequeue, and where
-    /// [`set_current_level`](Self::set_current_level) records a level above
-    /// the one recorded (the dispatch flip's or a re-record's read of a raised
+    /// [`set_current_level`](Self::set_current_level) records a level above the
+    /// one recorded (the dispatch flip's or a re-record's read of a raised
     /// priority), so it names `current` exactly when the dispatch that made
-    /// `current` took it from the tail and no higher level has been recorded
-    /// for it since: it then runs a turn of its own that its slice bounds at
-    /// the quantum the threads behind it counted. Read under `lock` by the
-    /// tick and a hand-back. Every access is this CPU's, with interrupts
-    /// masked, so the clear outside `lock` meets no other access. Never
-    /// dereferenced: it is compared with a thread.
+    /// `current` took it from the tail and no record since has put its level
+    /// above the level recorded before it: it then runs a turn of its own that
+    /// its slice bounds at the quantum the threads behind it counted. Read
+    /// under `lock` by the tick and a hand-back. Every access is this CPU's,
+    /// with interrupts masked, so the clear outside `lock` meets no other
+    /// access. Never dereferenced: it is compared with a thread.
     tail_pick: AtomicPtr<ThreadControlBlock>,
 }
 
@@ -1516,14 +1516,14 @@ impl PerCpuScheduler
         self.current_level.store(level, Ordering::Relaxed);
     }
 
-    /// The fair clock's part of a timer tick on this CPU, under `lock`:
-    /// advance the clock when `current` runs at a fair level, and report
-    /// whether `current` is to be displaced for a due tail thread. It is,
-    /// unless it was taken from the tail and runs a turn of its own, which its
-    /// slice bounds at the quantum it was counted at (`tail_pick`, which a
-    /// raise of its level since the dispatch clears): a thread passed ahead of
-    /// the tail, and one on a caller's turn, which the slice does not bound,
-    /// are displaced into the front segment, keeping their turns
+    /// The fair clock's part of a timer tick on this CPU, under `lock`: advance
+    /// the clock when `current` runs at a fair level, and report whether
+    /// `current` is to be displaced for a due tail thread. It is, unless it was
+    /// taken from the tail and runs a turn of its own, which its slice bounds
+    /// at the quantum it was counted at (`tail_pick`, which a record of a level
+    /// above the one recorded before clears): a thread passed ahead of the
+    /// tail, and one on a caller's turn, which the slice does not bound, are
+    /// displaced into the front segment, keeping their turns
     /// (core/kernel/docs/scheduler.md § Timer-Driven Preemption).
     ///
     /// # Safety

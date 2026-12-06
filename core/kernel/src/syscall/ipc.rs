@@ -1171,8 +1171,10 @@ unsafe fn receive_on(
     of: ReceiveOf,
 ) -> Result<Received, SyscallError>
 {
-    // Before the receive's link: a call that dequeues tcb from the recv queue
-    // does so under ep.lock, which the link's release orders after this store.
+    // Before the receive's park: a claimant of a park in a slot finds tcb
+    // through the slot record, whose SeqCst publish orders this store before
+    // the claim; one of a queued park dequeues tcb under ep.lock, whose release
+    // after the link does.
     // SAFETY: tcb is the running thread (the caller's contract), and the mark
     // is an atomic.
     unsafe {

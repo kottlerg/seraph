@@ -225,7 +225,10 @@ pub fn sys_cap_create_endpoint(tf: UserFrame) -> Result<u64, SyscallError>
     // before the endpoint's first park.
     // SAFETY: the hints lie inside the just-allocated region (entry.raw_bytes
     // is `retype_bytes`), which nothing else references yet.
-    unsafe { crate::ipc::endpoint::hints(ep_state_ptr) }.fill(0);
+    for hint in unsafe { crate::ipc::endpoint::hints(ep_state_ptr) }
+    {
+        hint.store(0, core::sync::atomic::Ordering::Relaxed);
+    }
     // SAFETY: ep_obj_ptr points into the just-allocated region, at its start,
     // aligned as for the write above.
     unsafe {

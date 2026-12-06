@@ -337,7 +337,7 @@ pub mod return_work
 ///
 /// After init each field is written only by the owning CPU, so no locks are
 /// required, except the atomics whose own documentation names other writers
-/// (`return_work`, and the receiver words of `recv_parked`). The struct is
+/// (`return_work`, and the stamp words of `recv_parked`). The struct is
 /// `#[repr(C)]` to guarantee the byte layout expected by GS-relative
 /// assembly.
 #[repr(C)]
@@ -434,13 +434,12 @@ pub struct PerCpuData
     /// run the checks, so a bit set after the clear stays for the next return.
     pub return_work: AtomicU32,
     _pad2: u32,
-    /// This CPU's parked-receiver table: for a few endpoints, the receiver
-    /// that last parked on the endpoint's receive queue from this CPU and is
-    /// still parked, which a call from this CPU prefers
-    /// (core/kernel/docs/ipc-internals.md § Wait Queues). Recorded and looked
-    /// up only by this CPU ([`this_cpu_recv_parked`]); a receiver's removal
-    /// from its queue, on any CPU, clears its slot by an atomic
-    /// compare-and-swap, under that endpoint's lock.
+    /// This CPU's parked-receiver table: for a few endpoints, a receiver
+    /// parked on the endpoint from this CPU, published without the endpoint's
+    /// lock, which a call from this CPU claims first
+    /// (core/kernel/docs/ipc-internals.md § Wait Queues). Published into only
+    /// by this CPU ([`this_cpu_recv_parked`]); any CPU claims a record by a
+    /// compare-and-swap of its slot's stamp ([`recv_parked_of`]).
     pub recv_parked: crate::ipc::recv_park::RecvParkTable,
     /// This CPU's performance counters and the counter-read grant in effect
     /// on it (`perfmon`). Read and written only by this CPU, with interrupts
@@ -940,6 +939,21 @@ pub unsafe fn this_cpu_recv_parked() -> &'static crate::ipc::recv_park::RecvPark
     unsafe { &(*this).recv_parked }
 }
 
+/// CPU `cpu`'s parked-receiver table ([`PerCpuData::recv_parked`]), for a
+/// scan of its slots by another CPU, which only claims records there.
+///
+/// # Safety
+/// `cpu < CPU_COUNT` and [`init_storage`] has run.
+#[cfg(not(test))]
+pub unsafe fn recv_parked_of(cpu: usize) -> &'static crate::ipc::recv_park::RecvParkTable
+{
+    let entry = per_cpu_ptr(cpu);
+    // SAFETY: cpu < CPU_COUNT and the slab is allocated (contract); an entry
+    // of the slab, live for the kernel's lifetime, whose table is reached
+    // through shared references only.
+    unsafe { &(*entry).recv_parked }
+}
+
 /// Returns `true` if preemption is disabled on the current CPU.
 #[cfg(not(test))]
 #[inline]
@@ -1051,6 +1065,6 @@ mod tests
             PERCPU_PREEMPT_COUNT_OFFSET
         );
         assert_eq!(offset_of!(PerCpuData, fpu_owner), PERCPU_FPU_OWNER_OFFSET);
-        assert_eq!(core::mem::size_of::<PerCpuData>(), 288);
+        assert_eq!(core::mem::size_of::<PerCpuData>(), 280);
     }
 }

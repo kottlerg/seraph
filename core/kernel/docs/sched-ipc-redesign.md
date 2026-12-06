@@ -165,10 +165,13 @@ which the `enqueue_and_wake` gate and its callers preserve:
    (`ParkCommit::RefusedStop`; a `RefusedStop` for a pending upcall the thread does not mask leaves
    it `Running`, and requeues it); either way it resumes at the line after `schedule()` and reads
    its park disposition. The variant decides that disposition: a `RefusedStop` rollback owns the
-   episode (no waker saw the registration) and stamps it `INTERRUPTED`, so the restarted thread
-   reports the cancellation; a `RefusedWake` rollback leaves the coalesced deposit for the resume to
-   deliver. `endpoint_call` stamps the episode cancelled on either refusal (a coalesced wake there
-   is a stray that cancels the call), and `sys_thread_sleep`, which registers on no source, returns
+   episode when no waker saw the registration (the source lock held from publish to rollback) or,
+   for a receive's slot record published without a lock, once its withdrawal of the record wins,
+   and stamps it `INTERRUPTED`, so the restarted thread reports the cancellation; a lost
+   withdrawal leaves the episode with the claimant, which deposits, and nothing is stamped. A
+   `RefusedWake` rollback leaves the coalesced deposit for the resume to deliver. `endpoint_call`
+   stamps the episode cancelled on either refusal (a coalesced wake there is a stray that cancels
+   the call), and `sys_thread_sleep`, which registers on no source, returns
    at once on `RefusedWake` (the zero-length sleep is done) and deschedules in place before
    returning `Interrupted` on `RefusedStop`.
 3. A `RefusedWake` rollback MUST NOT clobber the deposited field (it may clear

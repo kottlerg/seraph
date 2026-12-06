@@ -128,7 +128,7 @@ core/kernel/
 │   │   ├── event_queue.rs      # Event queue: ring buffer
 │   │   ├── fault.rs            # Fault redirection to a thread's fault handler
 │   │   ├── message.rs          # IPC message type: label, data words, cap slots
-│   │   ├── recv_park.rs        # Endpoint receive queue, per-CPU parked-receiver table
+│   │   ├── recv_park/          # Endpoint receive queue, per-CPU parked-receiver table, its model
 │   │   ├── upcall.rs           # Asynchronous upcalls: post, mask, delivery points
 │   │   └── wait_set.rs         # Wait set: multi-source aggregation
 │   ├── klog/                   # Kernel log
@@ -245,9 +245,9 @@ IPC kernel objects: endpoints for synchronous call/reply, notifications for coal
 notification, event queues for ordered async notification, and wait sets for
 multiplexed waiting. Notifications, event queues, wait sets and an endpoint's callers queue their
 blocked waiters through `ipc::WaitQueue` in `mod.rs`, which also holds the shared waiter claims and
-timed-park arming. An endpoint's receivers queue through `RecvQueue` in `recv_park.rs`, a
-`WaitQueue` whose parks are recorded in the parking CPU's parked-receiver table, through which a
-call prefers a receiver parked on its CPU.
+timed-park arming. An endpoint's receivers queue through `RecvQueue` in `recv_park/`, a
+`WaitQueue` beside the receivers published without the endpoint's lock in the CPUs'
+parked-receiver tables, from which a call on the receiver's CPU claims it without the lock.
 See [`docs/ipc-internals.md`](docs/ipc-internals.md).
 
 ### `klog/`

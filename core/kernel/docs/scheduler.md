@@ -209,8 +209,9 @@ pub struct PerCpuScheduler
 
     /// The thread the last dispatch took from the fair queue's tail, or null: written
     /// by every dispatch under `lock`, and cleared where a thread becomes `current` with
-    /// no dequeue, so it names `current` exactly when `current` was taken from the tail
-    /// and runs a turn of its own.
+    /// no dequeue and where a level above the recorded one is recorded, so it names
+    /// `current` exactly when `current` was taken from the tail, runs a turn of its own,
+    /// and no record since its dispatch has put its level above the level recorded before.
     tail_pick: AtomicPtr<ThreadControlBlock>,
 }
 
@@ -263,8 +264,10 @@ other without end: a server whose callers call it in a loop is passed again at e
 callers at each call, so the segment can refill before it empties. A thread linked at the tail is
 therefore given a due point, after which the segment no longer goes ahead of it. Each CPU counts a
 fair clock (`fair_clock`): the ticks of its timer that found a fair thread other than its idle
-thread running there (`PerCpuScheduler::fair_tick`). A thread linked at the tail of the fair queue
-(a slice expiry, a yield, a wake that is no pass, a move from another level or another CPU) is due
+thread running there (`PerCpuScheduler::fair_tick`), whose ticks between two of its own calls a
+thread reads for its CPU with `SYS_SYSTEM_INFO(FairTicks)` ([syscalls.md](syscalls.md)). A thread
+linked at the tail of the fair queue (a slice expiry, a yield, a wake that is no pass, a move from
+another level or another CPU) is due
 once the clock has passed its link by one turn of the queue as it stood then: the quanta of every
 thread queued there (`queued_quanta`, each counted at its level's quantum) and that of the fair
 thread running there, when that is another thread, at the level the CPU records for it
@@ -281,9 +284,11 @@ While a thread at the tail is due:
   segment;
 - each tick displaces the running fair thread into the segment, keeping its turn and the rest of its
   slice (§ Timer-Driven Preemption), unless a dispatch took it from the tail and it runs a turn of
-  its own (`tail_pick`), which its slice bounds; a thread passed ahead of the tail, and one
-  running on a caller's turn (`turn::holds_callers_turn`), which no slice of its own bounds, are
-  displaced.
+  its own (`tail_pick`), which its slice bounds at the level the threads behind it counted; a
+  thread passed ahead of the tail, one running on a caller's turn (`turn::holds_callers_turn`),
+  which no slice of its own bounds, and a tail pick whose level a dispatch flip or a re-record
+  recorded above the level recorded before it (`set_current_level`), whose slice can now outrun
+  its count, are displaced.
 
 Due points do not rise along the tail: a thread linked behind another is due first when the queue
 held less at its link, as when it emptied between the two links. The tail is due when the least due
@@ -1425,10 +1430,11 @@ decided at the interrupt's return to user mode, as at every other (§ Wake Preem
 the CPU's fair clock (`PerCpuScheduler::fair_tick`, under the CPU's run-queue lock). When a thread
 at the tail of the fair queue is then due (§ Run Queue Structure, "The due point") and the slice has
 not expired, the tick asks to displace the running thread (`request_displacement`), as a home pass
-does, unless a dispatch took that thread from the tail and it runs a turn of its own rather than a
-caller's: the decision at the interrupt's return to user mode links it at the end of the front
-segment, keeping its turn and the rest of its slice, and the due thread runs. An expired slice
-requeues the thread at the tail at this tick anyway.
+does, unless a dispatch took that thread from the tail, it runs a turn of its own rather than a
+caller's, and no record since that dispatch has put its level above the level recorded before it:
+the decision at the interrupt's return to user mode links it at the end of the front segment,
+keeping its turn and the rest of its slice, and the due thread runs. An expired slice requeues the
+thread at the tail at this tick anyway.
 
 **A thread marked to leave.** A tick whose slice accounting asks for no reschedule still
 deschedules the running thread when it is to leave its CPU: it is `Stopped` or `Exited`

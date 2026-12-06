@@ -800,8 +800,9 @@ itself (§ Label 20: `ATTACH_PROCESS` there). The pieces are:
     conditional branch's taken or not-taken target, or a jump's target;
   - it saves the two bytes there and plants the 2-byte `c.ebreak` with `SYS_THREAD_WRITE_MEM` and
     `THREAD_MEM_TEXT`, so the write takes the kernel's text route described under Text writes
-    below: the frame written through the kernel's own mapping, a frame mapped more than once
-    refused, and instruction fetch synchronised on every hart before the call returns;
+    below: the frame written through the kernel's own mapping, a frame mapped more than once or
+    marked as shared text refused, and instruction fetch synchronised on every hart before the call
+    returns;
   - it resumes the thread, which runs the one instruction and traps at the `c.ebreak`, delivered as
     `FAULT_EXC_BREAKPOINT` at the successor's address (RISC-V reports the `ebreak` itself, so no
     pointer moves back); it writes the two bytes back before the next step or resume.
@@ -857,7 +858,10 @@ itself (§ Label 20: `ATTACH_PROCESS` there). The pieces are:
   write with `InsufficientRights` when the page was mapped through a capability carrying neither
   Write nor Execute (firmware tables, a page lent read-only, a loaded process's read-only data),
   and with `InvalidState` when the page's frame is mapped more than once, since the frame would
-  then be text or data of another mapping, possibly another process's. A process created with a
+  then be text or data of another mapping, possibly another process's, or carries the shared-text
+  mark of a mapper that maps it for any process that asks
+  ([core/kernel/docs/syscalls.md](../core/kernel/docs/syscalls.md#sys_mem_map-16) § `SYS_MEM_MAP`
+  (16)). A process created with a
   private image, or pinned, has image frames of its own, so its text takes it; a demand-paged
   process's text is otherwise an attachment of its binary's image object, which the binary's other
   instances share ([services/procmgr/README.md](../services/procmgr/README.md#image-sharing)

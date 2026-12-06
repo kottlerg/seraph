@@ -874,9 +874,11 @@ pub struct ThreadControlBlock
     /// the caller has no hard affinity and is not in a fault delivery
     /// (core/kernel/docs/scheduling-internals.md § Wake Protocol Invariants,
     /// "Target CPU selection"). Written only by the thread itself, `Relaxed`,
-    /// before its receive can link it on a receive queue, and read `Relaxed`
-    /// without a lock by the wake of a call that dequeued it from that queue
-    /// under `ep.lock`, which orders the write before the read. Advisory: a
+    /// before its receive can link it on a receive queue or publish it in its
+    /// CPU's parked-receiver slot, and read `Relaxed` without a lock by the
+    /// wake of a call that claimed it, which orders the write before the read:
+    /// a dequeue under `ep.lock`, or a claim of its slot record, whose `AcqRel`
+    /// compare-and-swap reads the record's `SeqCst` publish. Advisory: a
     /// thread that answers such a call with a plain `SYS_IPC_REPLY` after
     /// all wakes that caller as a `SYS_IPC_REPLY_RECV` that runs on does
     /// (`WakeHint::WakerRuns`): an RT caller it outranks is placed off this
@@ -1059,15 +1061,17 @@ pub struct ThreadControlBlock
     /// membership of its own queue without walking it.
     pub ipc_wait_queue: core::sync::atomic::AtomicPtr<crate::ipc::WaitQueue>,
 
-    /// The receiver word of the parked-receiver table slot that recorded this
-    /// thread's park on an endpoint's receive queue
-    /// ([`RecvQueue`](crate::ipc::recv_park::RecvQueue)), or null off one. Set
-    /// by that park and cleared by the removal from the queue, both under the
-    /// lock of the endpoint whose receive queue links the TCB (the bare-field
-    /// exception of docs/coding-standards.md § Concurrency). A later park on
-    /// the same CPU can take the slot over, and the removal's clear of it then
-    /// does nothing.
-    pub recv_park_slot: *const core::sync::atomic::AtomicPtr<ThreadControlBlock>,
+    /// The parked-receiver slot this thread's last receive published it in
+    /// ([`RecvParkTable`](crate::ipc::recv_park::RecvParkTable)), or null when
+    /// that receive joined, or an eviction moved it to, the endpoint's receive
+    /// queue. Written by the thread itself before its publish, and by the
+    /// eviction and the queue's push under the lock of the endpoint it is
+    /// parked on; read by a removal holding that lock and the thread's
+    /// `sched_lock` (the bare-field exception of docs/coding-standards.md
+    /// § Concurrency). The slot's stamp word, not this field, decides a
+    /// removal: a slot a claim has emptied, or that holds a later record, no
+    /// longer names this thread.
+    pub recv_park_slot: *const crate::ipc::recv_park::RecvParkSlot,
 
     // === Fault-handler binding ===
     /// Bound fault-handler endpoint object per fault class (`null` = none).

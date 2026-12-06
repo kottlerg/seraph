@@ -561,7 +561,9 @@ unsafe fn transfer_caps_between_threads(
 ///
 /// Runs in the caller's context: the caller's `CSpace` is live (it is the
 /// running thread) and `server_tcb` is pinned by the `wake_in_flight` claim
-/// `endpoint_call` set under `ep.lock` (not yet enqueued, so it cannot run).
+/// `endpoint_call` set with its claim, under `ep.lock` or, on the local claim
+/// of a receiver parked in this CPU's slot, under no lock (not yet enqueued, so
+/// it cannot run).
 /// Doing the move here keeps the server's resumed `sys_ipc_recv` off the
 /// hazardous path of re-deriving the caller from `reply_tcb`, which a concurrent
 /// `cancel_ipc_block` / `dealloc_object(Thread)` can clear to null or free. The
@@ -1171,8 +1173,10 @@ unsafe fn receive_on(
     of: ReceiveOf,
 ) -> Result<Received, SyscallError>
 {
-    // Before the receive's link: a call that dequeues tcb from the recv queue
-    // does so under ep.lock, which the link's release orders after this store.
+    // Before the receive's park: a claimant of a park in a slot finds tcb
+    // through the slot record, whose SeqCst publish orders this store before
+    // the claim; one of a queued park dequeues tcb under ep.lock, whose release
+    // after the link does.
     // SAFETY: tcb is the running thread (the caller's contract), and the mark
     // is an atomic.
     unsafe {

@@ -128,6 +128,37 @@ fn split_shared_piece(ctx: &TestContext, case: &'static str) -> Result<u64, &'st
     syscall::memory_split(ctx.memory_base, keep).map_err(|_| case)
 }
 
+/// ktest's frame pool is one run of contiguous frames from a 64 KiB-aligned
+/// physical address (`frame_pool::POOL_ALIGN`), so pool frame `i` is page
+/// `i % 16` of its 64 KiB window in every boot, and the benchmarks that map
+/// pool frames take the same riscv64 map, protect and harvest paths in every
+/// environment.
+pub fn frame_pool_placement(_ctx: &TestContext) -> TestResult
+{
+    let case = "frame_pool_placement: pool frames are not one aligned run";
+    let first = crate::frame_pool::frame(0).ok_or("frame_pool_placement: the pool is empty")?;
+    let base = cap_info(first, CAP_INFO_MEMORY_PHYS_BASE).map_err(|_| case)?;
+    if base & (crate::frame_pool::POOL_ALIGN - 1) != 0
+    {
+        return Err(case);
+    }
+    let mut frames = 0usize;
+    while let Some(cap) = crate::frame_pool::frame(frames)
+    {
+        let expected = (frames as u64).wrapping_mul(PAGE_SIZE).wrapping_add(base);
+        if cap_info(cap, CAP_INFO_MEMORY_PHYS_BASE) != Ok(expected)
+        {
+            return Err(case);
+        }
+        frames = frames.saturating_add(1);
+    }
+    if frames != crate::frame_pool::POOL_SIZE
+    {
+        return Err("frame_pool_placement: the pool is not full");
+    }
+    Ok(())
+}
+
 /// The size of the Memory object `cap` names, or 0 when the query fails.
 fn memory_size(cap: u64) -> u64
 {
@@ -743,6 +774,60 @@ pub fn mem_map_wx_prot_err(ctx: &TestContext) -> TestResult
     }
     // FrameGuard drop returns the cap to pool (no unmap needed since map failed).
     drop(memory_cap);
+    Ok(())
+}
+
+// ── SYS_MEM_MAP and SYS_MEM_PROTECT (bits outside the prot word) ───────────────
+
+/// A prot word with a bit its call does not take is refused with
+/// `InvalidArgument`, so no restriction a caller asks for is dropped silently:
+/// `mem_map` with a bit outside the permission bits and `MAP_SHARED_TEXT`,
+/// which maps nothing, and `mem_protect` with `MAP_SHARED_TEXT`, which marks
+/// nothing.
+pub fn mem_prot_unknown_bit_err(ctx: &TestContext) -> TestResult
+{
+    const VA: u64 = 0x1_4400_0000;
+    let invalid = Err(syscall_abi::SyscallError::InvalidArgument as i64);
+    let mut memory_cap = crate::frame_pool::FrameGuard::new(ctx.aspace_cap)
+        .ok_or("mem_prot_unknown_bit_err: frame pool exhausted")?;
+
+    // SAFETY: `VA` is a scratch VA (crate docs § Scratch VAs), so the span holds
+    // no Rust object or IPC page of ktest; a refused call maps nothing.
+    let unknown = unsafe {
+        mem_map(
+            memory_cap.cap(),
+            ctx.aspace_cap,
+            VA,
+            0,
+            1,
+            MAP_WRITABLE | (1 << 9),
+        )
+    };
+    if unknown != invalid
+    {
+        return Err("mem_prot_unknown_bit_err: mem_map took a prot bit it does not know");
+    }
+    if aspace_query(ctx.aspace_cap, VA).is_ok()
+    {
+        return Err("mem_prot_unknown_bit_err: a refused mem_map mapped the page");
+    }
+
+    // SAFETY: as above; the guard's drop unmaps the page.
+    unsafe { memory_cap.map(VA) }.map_err(|_| "mem_prot_unknown_bit_err: mem_map failed")?;
+    // SAFETY: as above.
+    let shared = unsafe {
+        syscall::mem_protect(
+            memory_cap.cap(),
+            ctx.aspace_cap,
+            VA,
+            1,
+            MAP_READ | syscall::MAP_SHARED_TEXT,
+        )
+    };
+    if shared != invalid
+    {
+        return Err("mem_prot_unknown_bit_err: mem_protect took MAP_SHARED_TEXT");
+    }
     Ok(())
 }
 

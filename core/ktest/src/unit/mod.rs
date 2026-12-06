@@ -423,6 +423,7 @@ pub fn run_all(ctx: &TestContext)
         "mm::memory_split_after_cspace_teardown",
         mm::memory_split_after_cspace_teardown(ctx)
     );
+    run_test!("mm::frame_pool_placement", mm::frame_pool_placement(ctx));
     run_test!("mm::mem_map_unmap", mm::mem_map_unmap(ctx));
     run_test!("mm::mem_protect", mm::mem_protect(ctx));
     run_test!(
@@ -470,6 +471,10 @@ pub fn run_all(ctx: &TestContext)
     );
     run_test!("mm::mem_protect_wx_err", mm::mem_protect_wx_err(ctx));
     run_test!("mm::mem_map_wx_prot_err", mm::mem_map_wx_prot_err(ctx));
+    run_test!(
+        "mm::mem_prot_unknown_bit_err",
+        mm::mem_prot_unknown_bit_err(ctx)
+    );
     run_test!(
         "mm::memory_split_at_end_err",
         mm::memory_split_at_end_err(ctx)

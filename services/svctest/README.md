@@ -27,7 +27,7 @@ missing fails, naming the flag.
 ```
 services/svctest/
 ├── Cargo.toml
-├── fair-judge/                # `svctest-fair-judge` crate: the fair_load phase's median
+├── fair-judge/                # `svctest-fair-judge` crate: the fair_load phase's per-call
 │                              #   judgement under a load, host stalls left out; host-tested
 ├── fixtures/                  # `svctest-fixtures` crate: the fixtures, the named sets
 │                              #   `mkdisk --svctest` stages, and the SVCTEST_FIXTURES record
@@ -239,8 +239,11 @@ services/svctest/
         │                      #   quiet one), two pinned beside the probe as the witness
         │                      #   that tells a kernel miss from a host stall (at most 3
         │                      #   stalls, left out); seven logd callers, logged; and both,
-        │                      #   with logd's median call judged (within 10 times the quiet
-        │                      #   one, at least 2 ms) over at least 10 calls, the slow ones a
+        │                      #   with every logd call judged against the per-call bound of
+        │                      #   § Service Call Latency for the layout (395 ms) over at
+        │                      #   least 10 calls, the load run again (5 runs at most) while
+        │                      #   host stalls leave fewer over less than 2 s outside them,
+        │                      #   the median logged, the slow ones a
         │                      #   host stall overlapped left out, which an RT watcher pinned
         │                      #   beside the probe sees (a hold of its CPU, or of CPU 0,
         │                      #   whose tick ends every sleep)

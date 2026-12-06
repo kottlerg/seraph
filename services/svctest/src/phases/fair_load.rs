@@ -18,19 +18,21 @@
 //! kernel does not bound: nine calls in ten within [`TIMED_BOUND`], every one
 //! within [`SLOWEST_BOUND`], and their median within [`MEDIAN_FACTOR`] times
 //! the quiet median; each run logs the median, p90, p99 and slowest call. It
-//! judges timed's calls under the CPU-bound load by those margins, and logd's
-//! under the mixed load by their median alone, within [`MEDIAN_FACTOR`] times
-//! the quiet median and never under [`TIMED_BOUND`], taken over at least
-//! [`MIN_MEDIAN_CALLS`] calls outside host stalls. Seven callers in a loop
-//! give logd a backlog that the bound allows for (the queued requests' work,
-//! and a slice of logd), several milliseconds for some calls on both
-//! architectures and as much under the flood, which runs no spinner. The
-//! median still tells the kernel delaying the reply on the probe's CPU, which
-//! two spinner slices make about 20 ms at nearly every call, from that
-//! backlog. Both request paths block only in IPC, the precondition of the
-//! bound. logd's calls under the CPU-bound load, every call under the flood,
-//! and the tail of logd's calls under the mixed load are logged and not
-//! judged.
+//! judges timed's calls under the CPU-bound load by those margins, and every
+//! one of logd's calls under the mixed load outside host stalls against
+//! [`LOGD_CALL_BOUND`], taken over at least [`MIN_JUDGED_CALLS`] calls: the
+//! bound the same section gives a call to a service with a backlog, derived
+//! from this layout's threads and levels. Seven callers in a loop give logd a
+//! backlog, and the bound allows for it: logd runs on for at most a turn of
+//! each other caller and a slice of its own, and the passes on logd's CPU and
+//! the probe's give way to the turns of the threads at those CPUs' tails that
+//! fall due meanwhile (the bound's D term), the spinners pinned beside the
+//! probe among them, at most one turn of each. The section does not say how
+//! often D meets a call, so it bounds each call and not their median: the
+//! median and p90 of logd's calls under the mixed load are logged, not
+//! judged. Both request paths block only in IPC, the precondition of the
+//! bound. logd's calls under the CPU-bound load and every call under the
+//! flood are logged and not judged.
 //!
 //! The spinners pinned beside the probe are the witness that tells a call the
 //! kernel delayed from one the host delayed. They count their progress in
@@ -53,15 +55,19 @@
 //! host holding the probe's CPU or CPU 0. Either hold delays the probe's
 //! calls: CPU 0's tick also ends the probe's own sleeps between calls, and
 //! logd and its callers may run on CPU 0. A logd call past [`TIMED_BOUND`]
-//! that such a stall overlaps is left out of the median, whether or not the
-//! kernel delayed it too; one no stall overlaps stays. With fewer than
-//! [`MIN_MEDIAN_CALLS`] calls left, the phase fails without a median, as host
-//! stalls when the stalls left the probe less than one round to run or its
-//! calls over the time outside the stalls come at a rate that gives that many
-//! over its whole window, and as the kernel running the probe too little
-//! otherwise (`svctest_fair_judge`).
+//! that such a stall overlaps is left out of the judged calls, whether or not
+//! the kernel delayed it too; one no stall overlaps stays. With fewer than
+//! [`MIN_JUDGED_CALLS`] calls left, the phase runs the mixed load again and
+//! judges the calls of every run together, until that many are left or the
+//! probe has had [`JUDGE_RAN_FOR`] outside the stalls over the runs; a
+//! shortfall past that is the kernel running the probe too little and fails
+//! the phase (`svctest_fair_judge`). The floor is a liveness check of the
+//! probe, which a host stall does not fail: a stall takes calls out of the
+//! count, and the next run makes them up.
 //!
-//! A shortfall the host stalls caused fails the boot as well, though the
+//! At most [`MIXED_RUNS`] runs are made, which bounds the boot's length. A
+//! host that stalls the probe through all of them, so that they leave it less
+//! than [`JUDGE_RAN_FOR`] to run, fails the phase as host stalls, though the
 //! phase does not control the host: the phase then judged nothing, and a pass
 //! would let the host's scheduling alone pass it. The watcher's attribution
 //! also rests on the kernel waking an RT sleeper on time, so a kernel that
@@ -78,7 +84,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use ipc::IpcMessage;
 use ipc::stream_labels::{LEVEL_INFO, STREAM_BYTES, WINDOW_FULL, level_bits};
-use svctest_fair_judge::{MedianRules, MedianVerdict, Shortfall, Span, quantile};
+use svctest_fair_judge::{CallRules, CallVerdict, Run, Shortfall, Span, quantile};
 
 use crate::bootstrap::Caps;
 use crate::runner::Phase;
@@ -146,11 +152,65 @@ const SLOWEST_BOUND: Duration = Duration::from_millis(5);
 /// multiple of the quiet median.
 const MEDIAN_FACTOR: u32 = 10;
 
-/// The calls outside host stalls a median under a load is taken over at
-/// least: the median of ten is past its bound only when five calls are. The
-/// probe makes about thirty logd calls under the mixed load on a riscv64 debug
-/// boot at 4 CPUs under TCG.
-const MIN_MEDIAN_CALLS: usize = 10;
+/// The calls outside host stalls the judgement of logd's calls under the
+/// mixed load is taken over at least, so that a probe the kernel ran too
+/// little fails rather than pass on a few calls. The probe makes about thirty
+/// logd calls under the mixed load on a riscv64 debug boot at 4 CPUs under
+/// TCG.
+const MIN_JUDGED_CALLS: usize = 10;
+
+/// The time outside host stalls, summed over the runs of the mixed load, in
+/// which the probe is to make [`MIN_JUDGED_CALLS`] logd calls: most of one
+/// probe window (`LOAD_FOR` less `SETTLE` and `MARGIN`, 2.4 s), in which
+/// the probe makes about thirty on a riscv64 debug boot at 4 CPUs under TCG.
+/// Fewer calls over this much are the kernel's shortfall; fewer over less
+/// are the host's, which another run makes up.
+const JUDGE_RAN_FOR: Duration = Duration::from_secs(2);
+
+/// The runs of the mixed load the phase makes at most to leave
+/// [`MIN_JUDGED_CALLS`] logd calls outside host stalls: about 3.3 s each, so
+/// a host that stalls the probe for more than three quarters of every run
+/// still ends the phase within 17 s.
+const MIXED_RUNS: usize = 5;
+
+/// The slice of the default fair level, the spinners' and the callers', in
+/// milliseconds: one tick a level at 1 ms ticks
+/// (core/kernel/docs/scheduler.md § Time Slice Policy).
+const FAIR_SLICE_MS: u64 = 10;
+
+/// The slice of logd's level, 18 in `shared/ipc`'s `sched_policy`, in
+/// milliseconds.
+const LOGD_SLICE_MS: u64 = 18;
+
+/// logd's run-on past the probe's request (core/kernel/docs/scheduler.md
+/// § Service Call Latency): each tick of it is charged to the turn of a
+/// caller logd serves or to logd's own slice, so it is at most a turn of each
+/// of the [`LOAD_THREADS`] callers and a slice of logd.
+const RUN_ON_MS: u64 = LOAD_THREADS * FAIR_SLICE_MS + LOGD_SLICE_MS;
+
+/// The bound's D term: the turns of the threads at the tail of logd's CPU,
+/// and of the probe's when logd runs elsewhere, that fall due while the call
+/// waits, at most one turn of each thread queued there. Every load thread is
+/// counted, the [`LOAD_THREADS`] spinners and the [`LOAD_THREADS`] callers,
+/// so the term holds wherever the kernel places them.
+const DUE_TURNS_MS: u64 = 2 * LOAD_THREADS * FAIR_SLICE_MS;
+
+/// The front segment of the probe's CPU ahead of the reply when logd runs
+/// on another CPU (§ Service Call Latency, "A caller pinned off the server's
+/// CPU"): the threads passed there before the probe, each for at most the
+/// rest of its turn, at most the callers and logd.
+const FRONT_MS: u64 = RUN_ON_MS;
+
+/// The bound on every logd call under the mixed load outside host stalls:
+/// the run-on, the due turns and the front segment ([`RUN_ON_MS`],
+/// [`DUE_TURNS_MS`], [`FRONT_MS`], 316 ms), and a quarter more for the
+/// terms the bound adds that this layout does not count in turns: the work of
+/// the queued requests, under a millisecond, the switches, the RT work on the
+/// two CPUs (the stall watcher's wakes), and host preemptions shorter than
+/// [`STALL_GAP`], which the stall watcher does not see.
+const LOGD_CALL_BOUND: Duration = Duration::from_millis(
+    (RUN_ON_MS + DUE_TURNS_MS + FRONT_MS) + (RUN_ON_MS + DUE_TURNS_MS + FRONT_MS) / 4,
+);
 
 /// The stall watcher's level: the lowest strict-priority level, above every
 /// fair thread, and the top of svctest's band (svctest.svc's `sched_max`).
@@ -253,14 +313,33 @@ fn fair_load_phase(_: &Caps)
     });
     reap_load(child, &FLOOD);
     report(FLOOD.role, &flooded);
-    let mixed = spin_load(MIXED_CALLERS.role, probe_cpu, cpus, Some(&MIXED_CALLERS));
-    report(MIXED_CALLERS.role, &mixed.probe);
-    judge_median(
-        "logd",
-        MIXED_CALLERS.role,
-        &mixed,
-        quantile(&quiet.logd, 50),
-    );
+    let mut mixed = Vec::with_capacity(MIXED_RUNS);
+    let verdict = loop
+    {
+        let run = spin_load(MIXED_CALLERS.role, probe_cpu, cpus, Some(&MIXED_CALLERS));
+        report(MIXED_CALLERS.role, &run.probe);
+        mixed.push(run);
+        let verdict = judge_runs(&mixed);
+        match verdict
+        {
+            CallVerdict::TooFew {
+                judged,
+                ran,
+                cause: Shortfall::HostStalls,
+                ..
+            } if mixed.len() < MIXED_RUNS =>
+            {
+                std::os::seraph::log!(
+                    "fair_load: {}: host stalls left judged={judged} logd calls over ran={} us, \
+                     running the load again",
+                    MIXED_CALLERS.role,
+                    ran.as_micros()
+                );
+            }
+            CallVerdict::Judged { .. } | CallVerdict::TooFew { .. } => break verdict,
+        }
+    };
+    judge_calls("logd", MIXED_CALLERS.role, &mixed, verdict);
 }
 
 /// Start a child of svctest that runs `load`.
@@ -512,48 +591,83 @@ fn judge(probe: &Probe, rate: &Rate, quiet_median: Duration)
     );
 }
 
-/// Fail the phase unless the median of the calls to `service` in `run` under
-/// the load `what`, those past [`TIMED_BOUND`] that a host stall overlaps
-/// left out, is taken over at least [`MIN_MEDIAN_CALLS`] calls and is at most
-/// [`MEDIAN_FACTOR`] times `quiet_median`, or [`TIMED_BOUND`] when that is
-/// more. A shortfall of calls fails it whatever its cause, host stalls
-/// included (the module documentation says why).
-fn judge_median(service: &str, what: &str, run: &SpinRun, quiet_median: Duration)
+/// The judgement of the logd calls of the mixed load's `runs` together
+/// against [`LOGD_CALL_BOUND`], those past [`TIMED_BOUND`] that a host stall
+/// of their run overlaps left out.
+fn judge_runs(runs: &[SpinRun]) -> CallVerdict
 {
-    let bound = quiet_median.saturating_mul(MEDIAN_FACTOR).max(TIMED_BOUND);
-    let rules = MedianRules {
-        bound,
-        min_calls: MIN_MEDIAN_CALLS,
+    let rules = CallRules {
+        bound: LOGD_CALL_BOUND,
+        min_calls: MIN_JUDGED_CALLS,
         slow: TIMED_BOUND,
-        round: GAP.saturating_mul(2),
+        ran_for: JUDGE_RAN_FOR,
     };
-    match svctest_fair_judge::judge_median(&run.logd, &run.stalls, run.window, &rules)
+    let runs: Vec<Run<'_>> = runs
+        .iter()
+        .map(|run| Run {
+            calls: &run.logd,
+            stalls: &run.stalls,
+            window: run.window,
+        })
+        .collect();
+    svctest_fair_judge::judge_calls(&runs, &rules)
+}
+
+/// Fail the phase unless `verdict`, the judgement of the calls to `service`
+/// under the load `what` over `runs`, found every judged call at most
+/// [`LOGD_CALL_BOUND`], over at least [`MIN_JUDGED_CALLS`] calls. A shortfall of calls
+/// fails it whatever its cause, once the runs are spent for one the host
+/// stalls caused (the module documentation says why).
+fn judge_calls(service: &str, what: &str, runs: &[SpinRun], verdict: CallVerdict)
+{
+    let window = runs
+        .iter()
+        .map(|run| run.window.took)
+        .fold(Duration::ZERO, Duration::saturating_add);
+    let made = runs.len();
+    match verdict
     {
-        MedianVerdict::Judged { median, within, .. } => assert!(
-            within,
-            "fair_load: the median {service} call under {what} took {} us, past {} us",
-            median.as_micros(),
-            bound.as_micros()
-        ),
-        MedianVerdict::TooFew {
+        CallVerdict::Judged {
+            slowest,
             judged,
+            within,
+        } =>
+        {
+            std::os::seraph::log!(
+                "fair_load: {what}: {service} judged={judged} runs={made} slowest={} us \
+                 bound={} us",
+                slowest.as_micros(),
+                LOGD_CALL_BOUND.as_micros()
+            );
+            assert!(
+                within,
+                "fair_load: a {service} call under {what} took {} us, past {} us",
+                slowest.as_micros(),
+                LOGD_CALL_BOUND.as_micros()
+            );
+        }
+        CallVerdict::TooFew {
+            judged,
+            ran,
             stalled,
             cause: Shortfall::HostStalls,
         } => panic!(
-            "fair_load: too few {service} calls under {what} outside host stalls, \
-             judged={judged} min={MIN_MEDIAN_CALLS} stalled={} us window={} us",
+            "fair_load: too few {service} calls under {what} outside host stalls over {made} \
+             runs, judged={judged} min={MIN_JUDGED_CALLS} ran={} us stalled={} us window={} us",
+            ran.as_micros(),
             stalled.as_micros(),
-            run.window.took.as_micros()
+            window.as_micros()
         ),
-        MedianVerdict::TooFew {
+        CallVerdict::TooFew {
             judged,
-            stalled,
+            ran,
             cause: Shortfall::Kernel,
+            ..
         } => panic!(
-            "fair_load: too few {service} calls under {what} for a median, judged={judged} \
-             min={MIN_MEDIAN_CALLS} ran={} us window={} us",
-            run.window.took.saturating_sub(stalled).as_micros(),
-            run.window.took.as_micros()
+            "fair_load: too few {service} calls under {what} to judge over {made} runs, \
+             judged={judged} min={MIN_JUDGED_CALLS} ran={} us window={} us",
+            ran.as_micros(),
+            window.as_micros()
         ),
     }
 }

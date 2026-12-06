@@ -1,6 +1,6 @@
 # bench baseline, written by `cargo xtask bench-baseline`
 # Format: xtask/README.md (`cargo xtask bench-check`).
-size=4096 path=frame cpus=1 unit=cycles p50=55433
-size=4096 path=frame cpus=4 unit=cycles p50=98533
-size=65536 path=frame cpus=1 unit=cycles p50=1063633
-size=65536 path=frame cpus=4 unit=cycles p50=1210120
+size=4096 path=frame cpus=1 unit=cycles p50=56665
+size=4096 path=frame cpus=4 unit=cycles p50=63750
+size=65536 path=frame cpus=1 unit=cycles p50=989948
+size=65536 path=frame cpus=4 unit=cycles p50=1041019

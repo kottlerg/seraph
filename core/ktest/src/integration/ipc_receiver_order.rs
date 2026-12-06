@@ -39,10 +39,12 @@
 //!      park from CPU 2) and U3 (no record, the queue head).
 //!   3. **`fifo_fallback`** — receivers on CPUs 1 and 2 park in that order.
 //!      Four calls from CPU 2 reach CPU 2's receiver; one from CPU 0, with no
-//!      record and an empty queue, reaches the other in CPU 1's slot (on the
-//!      node of CPU 0 when the boot has two). A call
-//!      from CPU 2 then holds CPU 2's receiver, and a second call from CPU 2,
-//!      whose record went with the held receiver, reaches CPU 1's.
+//!      record and an empty queue, reaches the other in CPU 1's slot: CPU 1 is
+//!      first in index order, and a two-node boot (`--numa-nodes 2`) puts it
+//!      on CPU 0's node or CPU 0 on a node that holds neither CPU 1 nor CPU 2
+//!      (the layouts under `near_node` below). A call from CPU 2 then holds
+//!      CPU 2's receiver, and a second call from CPU 2, whose record went with
+//!      the held receiver, reaches CPU 1's.
 //!   4. **`full_table`** — a receiver on CPU 1 and one on CPU 3 park on one
 //!      endpoint, then four receivers on CPU 3 park on four other endpoints,
 //!      which evicts the CPU 3 record of the first endpoint to its queue. A
@@ -55,10 +57,13 @@
 //!      reach it.
 //!   6. **`near_node`** — a receiver on CPU 0 and one on CPU 3, which serves
 //!      one call, park in that order. A call from CPU 2 reaches CPU 3's when
-//!      CPU 3 alone of the two shares CPU 2's NUMA node (the two-node layout,
-//!      CPUs 0 and 1 on one node and 2 and 3 on the other), though CPU 0's
-//!      comes first in index order, and the next call CPU 0's, once CPU 3's
-//!      has left; on one node both calls reach CPU 0's, first in index order.
+//!      CPU 3 alone of the two shares CPU 2's NUMA node, though CPU 0's comes
+//!      first in index order, and the next call CPU 0's, once CPU 3's has
+//!      left; on any other layout, one node included, both calls reach CPU
+//!      0's, first in index order (`near_first`). A two-node boot
+//!      (`--numa-nodes 2`) pairs CPUs 0 and 1 and CPUs 2 and 3 on x86_64; on
+//!      riscv64 the boot hart is CPU 0, so the node of the boot hart, which
+//!      changes from boot to boot, decides which CPUs share a node.
 //!
 //! ## Pass criterion
 //!

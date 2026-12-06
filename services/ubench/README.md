@@ -42,9 +42,9 @@ services/ubench/
 ├── README.md
 └── src/
     ├── main.rs            # Seeds, the pin, the benchmark sequence, the marker, power-off
-    ├── harness.rs         # The pin, the CPU count, the counter calibration, the result and
-    │                      #   SKIP lines, the start of a thread count's workers, the
-    │                      #   process's memory charge
+    ├── harness.rs         # The pin, the settle, the CPU count, the counter calibration, the
+    │                      #   result and SKIP lines, the start of a thread count's workers,
+    │                      #   the process's memory charge
     ├── ipc_rt.rs          # ipc_rt: call and reply with a server thread on the same CPU
     ├── fault.rs           # fault_fill and fault_scaling: demand faults and grants
     ├── cow_fault.rs       # cow_fault: copy-on-write breaks of a memory object's pages
@@ -67,7 +67,7 @@ read from [shared/bench](../../shared/bench/README.md)'s `Counters`, `rdtsc` on 
 `csrr cycle` on riscv64. riscv64 keeps no two harts' `cycle` counters in step, so every thread
 that measures is pinned to one CPU before it opens its counters: ubench's own thread to CPU 0,
 and each `fault_scaling`, `cow_fault` and `cap_lookup` worker to its own. Each benchmark runs
-untimed warm-up iterations before its timed ones.
+untimed warm-up iterations before its timed ones, on a settled CPU (§ Settled CPU).
 
 | Benchmark | Variant | One sample | Timed samples |
 |---|---|---|---|
@@ -230,6 +230,32 @@ backed logs a SKIP line naming the level, and a case whose resident or swapped p
 at `NORMAL`; a smaller one may log the SKIP line, after which the bench cell fails on the
 baselines no run measured. It runs last, so that its region's release falls in no other
 benchmark's windows.
+
+### Settled CPU
+
+Before each measured loop, its warm-up included, ubench settles the measuring thread's CPU
+(`harness::settle`): it sleeps 1 ms at a time until a sleep in which the CPU halted, which the CPU
+does only once no thread waits to run there. After 100 sleeps none of which saw a halt, the
+benchmark fails with that reason rather than measure. A worker of `fault_scaling`, `cow_fault` and
+`cap_lookup` settles its own CPU as the last step of its set-up, before it arrives at the gate, so
+the workers still start together; `pipeline` and `fault_rate` settle CPU 0 before their
+calibration, and `fault_fill path=grant affinity=any` before its warm-up grants. The sleeps fall
+before the idle-halt span opens, so a line's `idle_halts=` counts none of them.
+
+Every row is therefore measured with no other thread waiting on the measuring CPU as its loop opens.
+Without the settle, a thread an earlier step woke can still wait there: after a result line, logd's
+sink writer, which writes the line after the log call has returned ([logd](../logd/README.md)
+§ Role). While it waits, each direct switch of an IPC call or reply, which tests the run queue
+before it passes the CPU to the woken thread ([core/kernel/docs/scheduling-internals.md § Wake
+Protocol Invariants](../../core/kernel/docs/scheduling-internals.md#wake-protocol-invariants)),
+costs more, about 37 instructions per `ipc_rt` round trip on x86_64 under icount, until a timer
+tick lets the waiting thread run, at a point that follows the tick's phase, which is at host time
+([docs/testing.md § Benchmarks](../../docs/testing.md#benchmarks-bench-cell)). A one-CPU `ipc_rt`
+line then took one of two values from boot to boot, whichever held for most of its loop.
+
+The rows therefore do not show what a thread waiting on the CPU adds to a direct switch. No row of
+ubench or of ktest's Tier 3 ([core/ktest/README.md](../../core/ktest/README.md)) measures a direct
+switch with another thread waiting, so no gated row measures that cost.
 
 ---
 

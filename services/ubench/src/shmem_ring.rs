@@ -21,7 +21,7 @@
 use bench::{Counters, Value};
 use shmem::{SpscHeader, SpscReader, SpscWriter};
 
-use crate::harness::{IdleSpan, Outcome, report};
+use crate::harness::{IdleSpan, Outcome, report, settle};
 
 /// The ring's data capacity: the stdio pipe's (`RING_CAPACITY` in
 /// `runtime/ruststd/src/sys/pipe/seraph.rs`).
@@ -117,6 +117,7 @@ pub fn run(counters: &Counters, cpus: u32) -> Outcome
             return Err(format!("bytes={bytes} exceeds the buffers"));
         };
         samples.clear();
+        settle()?;
         let idle = IdleSpan::open();
         for i in 0..WARMUP + ITERS
         {

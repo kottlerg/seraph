@@ -4,13 +4,15 @@
 // services/ubench/src/harness.rs
 
 //! What every ubench benchmark shares: the pinning of a measuring thread, the
-//! span of its CPU's idle-halt count over a measured loop, the result line it
-//! logs, and the SKIP line of a case it cannot run.
+//! settling of its CPU before a measured loop, the span of the CPU's idle-halt
+//! count over the loop, the result line it logs, and the SKIP line of a case it
+//! cannot run.
 //!
 //! A benchmark returns `Err` with a reason when it fails; `main` logs that
 //! reason as the benchmark's FAIL line (services/ubench/README.md § Output).
 
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::Duration;
 
 use bench::{Counters, CycleRate, IDLE_HALTS, Report, Unit, Value};
 use syscall_abi::SystemInfoType;
@@ -30,6 +32,14 @@ pub const LOG_LINE_BYTES: usize = 256;
 /// A benchmark's outcome: `Ok` once it logged its result lines and the SKIP
 /// lines of the cases it could not run, `Err` with the reason it failed.
 pub type Outcome = Result<(), String>;
+
+/// The most sleeps [`settle`] takes before it reports the CPU busy: 100 ms
+/// of sleeps, against the less than 0.1 ms in which logd's sink writer writes a
+/// result line under icount.
+const SETTLE_SLEEPS: u32 = 100;
+
+/// One sleep of [`settle`].
+const SETTLE_SLEEP: Duration = Duration::from_millis(1);
 
 /// The microseconds over which [`calibrate`] measures the counter's rate.
 const CALIBRATION_MICROS: u64 = 2000;
@@ -77,6 +87,41 @@ pub fn pin_to(cpu: u32) -> Result<(), String>
     syscall::thread_set_affinity(thread, cpu)
         .map_err(|e| format!("pin to CPU {cpu}: error {e}"))?;
     syscall::thread_yield().map_err(|e| format!("yield after the pin to CPU {cpu}: error {e}"))
+}
+
+/// Settle the calling thread's CPU before a measured loop: sleep
+/// [`SETTLE_SLEEP`] at a time until a sleep in which the CPU halted, which it
+/// does only once no thread waits to run there. Every thread an earlier step
+/// woke, such as logd's sink writer after the previous result line, has then
+/// run until it blocked.
+///
+/// A thread left waiting in the CPU's run queue as the loop opens makes every
+/// direct switch of the loop's IPC test the queue, at a cost of its own, until
+/// a timer tick lets that thread run, at a point that follows the tick's phase
+/// (services/ubench/README.md § Settled CPU). The caller is pinned to the CPU,
+/// and makes no idle-halt call between this and its span's open.
+///
+/// # Errors
+/// A failed idle-halt read, or [`SETTLE_SLEEPS`] sleeps none of which saw the
+/// CPU halt: the loop would open with a thread waiting, so it does not run.
+pub fn settle() -> Outcome
+{
+    for _ in 0..SETTLE_SLEEPS
+    {
+        // The mark: its value holds the halts before this sleep.
+        let _ = syscall::idle_halts();
+        std::thread::sleep(SETTLE_SLEEP);
+        let halts =
+            syscall::idle_halts().map_err(|e| format!("settle: idle-halt read: error {e}"))?;
+        if halts > 0
+        {
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "settle: the CPU did not halt in {SETTLE_SLEEPS} sleeps of {} ms",
+        SETTLE_SLEEP.as_millis()
+    ))
 }
 
 /// CPUs the system runs (`SystemInfoType::CpuCount`).

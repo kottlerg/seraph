@@ -17,7 +17,7 @@
 use bench::{Counters, Value};
 use ipc::{IpcMessage, fb_errors, fb_labels};
 
-use crate::harness::{IdleSpan, Outcome, report, skip};
+use crate::harness::{IdleSpan, Outcome, report, settle, skip};
 
 /// The most payload bytes one `FB_WRITE_BYTES` call carries (label bits
 /// 16 to 31).
@@ -83,6 +83,7 @@ pub fn run(fb_class: u64, counters: &Counters, cpus: u32) -> Outcome
             write(driver.cap, text_all, ipc_buf).map_err(|e| format!("bytes={bytes}: {e}"))?;
         }
         samples.clear();
+        settle()?;
         let idle = IdleSpan::open();
         for i in 0..WARMUP + ITERS
         {

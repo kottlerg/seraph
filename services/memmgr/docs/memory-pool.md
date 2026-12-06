@@ -690,7 +690,7 @@ most `PT_FUND_ROUNDS` (4) times. A window needs at most one new page table for e
 the root, four under 5-level paging and Sv57, and a donation adds at least one, so a map of any
 length, the own view of a grant that spans many leaf tables among them, maps while the pool can
 spare its page tables. The bound stays for the map a donation does not cure: the kernel also
-refuses a map with `OutOfMemory` for a frame already named by `u32::MAX` mappings, and without a
+refuses a map with `OutOfMemory` for a frame already named by 2^31 - 1 mappings, and without a
 bound memmgr would turn its free pool into page tables no map uses. The window that fails ends its
 map, which then unmaps every page it mapped, so a failed map costs at most four donations and
 leaves none of its span mapped. Like arena pages, donated frames leave the free pool for good and
@@ -1922,17 +1922,17 @@ so no thread of the process reads the origin through a stale entry at a page tha
 writable. A write to a shared attachment, and a fetch from one that is not executable, is declined
 as its protection refuses it ([ipc-interface.md](ipc-interface.md) § Kernel-origin fault message).
 
-**Mapping bound.** The kernel counts the leaves that map each frame in a `u32` and refuses a map
-that would take the count past it (core/kernel/docs/memory-internals.md §
+**Mapping bound.** The kernel counts the leaves that map each frame up to 2^31 - 1 and refuses a
+map that would take the count past it (core/kernel/docs/memory-internals.md §
 [Frame Map Table](../../../core/kernel/docs/memory-internals.md#frame-map-table-mmframe_maprs)),
 so a frame many address spaces map must stay under that count, or one attacher could make
 another's read fail. Each attachment maps a page of its origin at most once. An object takes at
-most `OBJECT_MAX_ATTACHMENTS` (2^31) attachments at once, and memmgr maps an object frame itself
-once, in its own view (Own view), so an object frame carries at most 2^31 + 1 leaves, and besides
+most `OBJECT_MAX_ATTACHMENTS` (2^30) attachments at once, and memmgr maps an object frame itself
+once, in its own view (Own view), so an object frame carries at most 2^30 + 1 leaves, and besides
 them one pin for each receive thread whose kernel copy reads the frame at once ([Frame
 contents](#frame-contents)), at most `MAX_CPUS`. Each
 zero-object attachment maps one zero
-frame, which backs at most `ZERO_FRAME_SPAN` (2^31) pages of the attachments it is chosen for:
+frame, which backs at most `ZERO_FRAME_SPAN` (2^30) pages of the attachments it is chosen for:
 memmgr chooses the fullest whose span still takes the attachment's pages, and takes a new one only
 when none does; a detach gives its pages back to the span. An attachment past either bound, an
 object attached `OBJECT_MAX_ATTACHMENTS` times or a zero-object attachment longer than

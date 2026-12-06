@@ -17234,6 +17234,23 @@ mod tests
         .unwrap();
     }
 
+    // The defect caught: a bound that lets an object frame's leaves, with
+    // memmgr's own view and a receive thread's pin on every CPU, or a zero
+    // frame's, reach the kernel's per-frame count ceiling, 2^31 - 1
+    // (core/kernel/docs/memory-internals.md § Frame Map Table), so that one
+    // attacher could make another's read fail. The pins are bounded by
+    // `boot_protocol::MAX_CPUS` (8192), which this crate does not depend on.
+    #[test]
+    fn the_bounds_keep_a_frame_below_the_kernel_ceiling()
+    {
+        const {
+            // An object frame: its attachments, the own view, the pins.
+            assert!(OBJECT_MAX_ATTACHMENTS + 1 + 8192 < (1 << 31) - 1);
+            // A zero frame: its span's pages and the pins.
+            assert!(ZERO_FRAME_SPAN + 8192 < (1 << 31) - 1);
+        }
+    }
+
     // The defect caught: an attachment admitted past the bound memmgr keeps
     // a frame's mappings under, the kernel's per-frame count, which would
     // let one attacher make another's read of the same frame fail; a zero

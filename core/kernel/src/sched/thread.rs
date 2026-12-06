@@ -877,8 +877,8 @@ pub struct ThreadControlBlock
     /// before its receive can link it on a receive queue or publish it in its
     /// CPU's parked-receiver slot, and read `Relaxed` without a lock by the
     /// wake of a call that claimed it, which orders the write before the read:
-    /// a dequeue under `ep.lock`, or a claim of its slot record, whose AcqRel
-    /// compare-and-swap reads the record's SeqCst publish. Advisory: a
+    /// a dequeue under `ep.lock`, or a claim of its slot record, whose `AcqRel`
+    /// compare-and-swap reads the record's `SeqCst` publish. Advisory: a
     /// thread that answers such a call with a plain `SYS_IPC_REPLY` after
     /// all wakes that caller as a `SYS_IPC_REPLY_RECV` that runs on does
     /// (`WakeHint::WakerRuns`): an RT caller it outranks is placed off this

@@ -1208,9 +1208,11 @@ impl MmioObject
             let aspace_ptr = unsafe { (*aso.as_ptr()).address_space };
             // SAFETY: the record's reference keeps the address space live.
             let aspace = unsafe { &*aspace_ptr };
+            // SAFETY: the record's reference keeps the address space object live.
+            let aso_ref = unsafe { aso.as_ref() };
             // SAFETY: the span is the user range SYS_MMIO_MAP validated when it
-            // mapped it.
-            unsafe { aspace.unmap_region_if_phys(va, pages, self.base) };
+            // mapped it; aso_ref wraps aspace.
+            unsafe { aspace.unmap_region_if_phys(va, pages, self.base, aso_ref) };
             // SAFETY: the record held this reference; no lock is held and the
             // CPU is stable (contract).
             unsafe { release_ref(aso.cast::<KernelObjectHeader>()) };
@@ -2147,6 +2149,15 @@ pub struct AddressSpaceObject
     /// Intermediate page-table pages donated to this AS, and the record of
     /// every donation; `dealloc` reclaims the donations wholesale.
     pub pt_pool: PagePool,
+    /// Head of this space's demotion stack, by physical address; `0` when
+    /// empty. The stack holds one page-table frame for each 2 MiB window the
+    /// space maps with a large leaf: the leaf table that window's promotion
+    /// replaced, kept so that a demotion never allocates. Each frame's first
+    /// 8 bytes link the next. The frames stay debited from the growth budget
+    /// and lie in this space's pool donations, which `dealloc` reclaims
+    /// wholesale. Read and written only under the address space's `pt_lock`
+    /// (core/kernel/docs/memory-internals.md § Large Leaves).
+    pub demote_head_phys: AtomicU64,
     /// Intrusive link for the stack that holds this object once its last
     /// reference is gone: a dealloc cascade's ([`CascadeStack`], which keeps an
     /// address space's link here rather than in its count, so that the count
@@ -2441,6 +2452,37 @@ impl AddressSpaceObject
         // SAFETY: the page is now owned by the caller, no aliases.
         unsafe { core::ptr::write_bytes(virt as *mut u8, 0, crate::mm::PAGE_SIZE) };
         Some(phys)
+    }
+
+    /// Push `phys`, the leaf table a promotion replaced, onto the demotion
+    /// stack ([`demote_head_phys`](Self::demote_head_phys)). The frame stays
+    /// debited from the growth budget.
+    ///
+    /// # Safety
+    /// The caller holds the address space's `pt_lock`; `phys` came from
+    /// [`alloc_pt_page`](Self::alloc_pt_page) on this AS, and no entry names
+    /// it and no CPU can still walk it.
+    #[cfg(not(test))]
+    pub unsafe fn push_demotion_table(&self, phys: u64)
+    {
+        // SAFETY: pt_lock serialises the stack (caller's contract); the
+        // frame is this space's and unaliased.
+        unsafe { pool_push(&self.demote_head_phys, phys) };
+    }
+
+    /// Pop a frame off the demotion stack, or `None` when it is empty. The
+    /// frame keeps its debit: a demotion builds its leaf table in it, and a
+    /// large leaf's unmap frees it with [`free_pt_page`](Self::free_pt_page).
+    ///
+    /// # Safety
+    /// The caller holds the address space's `pt_lock`.
+    #[cfg(not(test))]
+    pub unsafe fn pop_demotion_table(&self) -> Option<u64>
+    {
+        // SAFETY: pt_lock serialises the stack (caller's contract), and every
+        // frame on it was pushed by push_demotion_table.
+        let phys = unsafe { pool_pop(&self.demote_head_phys) };
+        (phys != 0).then_some(phys)
     }
 
     /// Return a previously-allocated PT page to the pool.

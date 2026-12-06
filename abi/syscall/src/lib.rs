@@ -2202,6 +2202,12 @@ pub const EXT_REGS_RISCV64_V0_OFFSET: usize = 304;
 /// (`docs/limits.md`).
 pub const MAX_HARVEST_PAGES: u64 = 4096;
 
+/// `SYS_ASPACE_HARVEST` flag: split each large leaf the call clears whose
+/// accessed bit is set, so that the next call reads the accessed bit of each
+/// of its pages, not the one bit the whole 2 MiB window shares. Every other
+/// flag bit is reserved and refused with `InvalidArgument`.
+pub const HARVEST_SPLIT: u64 = 1 << 0;
+
 // ── System info ───────────────────────────────────────────────────────────────
 
 /// Pack a dotted `X.Y.Z` version string into the [`KERNEL_VERSION`] layout.

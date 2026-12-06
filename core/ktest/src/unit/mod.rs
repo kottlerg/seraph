@@ -25,6 +25,7 @@ pub mod hw;
 pub mod init_layout;
 pub mod ipc;
 pub mod klog;
+pub mod large_leaf;
 pub mod locked_windows;
 pub mod memory_copy;
 pub mod memory_write;
@@ -508,6 +509,30 @@ pub fn run_all(ctx: &TestContext)
     run_test!(
         "mm::napot_group_teardown_releases_frames",
         mm::napot_group_teardown_releases_frames(ctx)
+    );
+    run_test!(
+        "large_leaf::one_map_and_32_chunk_maps_promote",
+        large_leaf::one_map_and_32_chunk_maps_promote(ctx)
+    );
+    run_test!(
+        "large_leaf::a_window_not_one_translation_stays_4k",
+        large_leaf::a_window_not_one_translation_stays_4k(ctx)
+    );
+    run_test!(
+        "large_leaf::unmap_protect_and_remap_demote",
+        large_leaf::unmap_protect_and_remap_demote(ctx)
+    );
+    run_test!(
+        "large_leaf::harvest_with_and_without_split",
+        large_leaf::harvest_with_and_without_split(ctx)
+    );
+    run_test!(
+        "large_leaf::teardown_releases_frames",
+        large_leaf::teardown_releases_frames(ctx)
+    );
+    run_test!(
+        "large_leaf::cross_cpu_access_during_promotion",
+        large_leaf::cross_cpu_access_during_promotion(ctx)
     );
 
     // ── Kernel zero of a Memory cap's pages (SYS_MEMORY_ZERO) ─────────────────

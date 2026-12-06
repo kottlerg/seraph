@@ -3,10 +3,12 @@
 
 // core/ktest/src/bench/tlb.rs
 
-//! TLB benchmarks: the shootdown latency and the reach.
+//! TLB benchmarks: the shootdown latency, the reach, and the cost of a
+//! large leaf's promotion.
 //!
-//! `tlb_reach` (below) times loads over a growing number of pages, on the
-//! harness thread alone. The shootdown benchmarks pre-spawn one worker thread per available CPU (besides ktest's
+//! `tlb_reach` and `tlb_reach_leaf` (below) time loads over a growing number
+//! of pages, on the harness thread alone; `large_leaf_promote` times the map
+//! that completes a 2 MiB window with the pinned spinners below running. The shootdown benchmarks pre-spawn one worker thread per available CPU (besides ktest's
 //! own CPU 0), each pinned to a distinct CPU and running in ktest's
 //! address space — so the aspace is `current` on every CPU during
 //! the measure loop. The benchmark loop then `mem_map`s + `mem_unmap`s
@@ -42,11 +44,11 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use syscall::{
     cap_create_notification, cap_delete, notification_send, system_info, thread_exit, thread_yield,
 };
-use syscall_abi::{PAGE_SIZE, SystemInfoType};
+use syscall_abi::{CAP_INFO_MEMORY_PHYS_BASE, CAP_INFO_MEMORY_SIZE, PAGE_SIZE, SystemInfoType};
 
 use ::bench::{Counters, Value};
 
-use super::{Harness, MAX_SAMPLES};
+use super::{Harness, MAX_SAMPLES, Measured};
 use crate::{ChildStack, spawn};
 
 /// Ceiling on the worker count. CPU 0 is ktest's own; pin children to
@@ -107,10 +109,164 @@ extern "C" fn shootdown_spinner_entry(arg: u64) -> !
     thread_exit()
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "setup + measure loop + cooperative teardown form one sequence"
-)]
+/// The pinned spinners of a TLB benchmark: one worker on each CPU but
+/// ktest's CPU 0, up to [`MAX_PINNED`], each yielding in ktest's address
+/// space, so the space is `current` on every CPU and each shootdown of it
+/// reaches them all. One `Spinners` lives at a time: they share
+/// `SHOOTDOWN_STACKS`.
+struct Spinners
+{
+    workers: [spawn::SpawnedChild; MAX_PINNED],
+    spawned: usize,
+    ready: u64,
+    done: u64,
+}
+
+impl Spinners
+{
+    /// Spawn and start the spinners, and wait, bounded, for each to report
+    /// ready; `None` when a notification cannot be created. A worker that
+    /// fails to spawn ends the spawning, so fewer may run
+    /// ([`Spinners::spawned`]).
+    fn start(ctx: &crate::TestContext) -> Option<Self>
+    {
+        let cpus = system_info(SystemInfoType::CpuCount as u64).unwrap_or(1);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "usize is 64 bits on every ktest target (x86_64, riscv64), so the u64 CPU count \
+                      converts losslessly; the result is then capped at MAX_PINNED"
+        )]
+        let pin_count = (cpus.saturating_sub(1) as usize).min(MAX_PINNED);
+
+        // Reset the cross-bench flag so a re-run sees the worker shutdown
+        // contract from a clean state.
+        EXIT_REQUESTED.store(false, Ordering::Release);
+
+        let Ok(ready) = cap_create_notification(ctx.memory_base)
+        else
+        {
+            return None;
+        };
+        let Ok(done) = cap_create_notification(ctx.memory_base)
+        else
+        {
+            cap_delete(ready).ok();
+            return None;
+        };
+
+        let mut workers = [const { spawn::SpawnedChild::EMPTY }; MAX_PINNED];
+        let mut spawned: usize = 0;
+
+        // Spawn one pinned spinner per non-ktest CPU.
+        for i in 0..pin_count
+        {
+            let Ok(mut child) = spawn::new_child(ctx)
+            else
+            {
+                break;
+            };
+            let Ok(child_ready) =
+                syscall::cap_copy(ready, child.cs, syscall_abi::RIGHTS_NTF_NOTIFY)
+            else
+            {
+                child.delete_thread().ok();
+                child.delete_cspace().ok();
+                break;
+            };
+            let Ok(child_done) = syscall::cap_copy(done, child.cs, syscall_abi::RIGHTS_NTF_NOTIFY)
+            else
+            {
+                child.delete_thread().ok();
+                child.delete_cspace().ok();
+                break;
+            };
+            // Bench tier runs sequentially, and one Spinners at a time holds
+            // SHOOTDOWN_STACKS.
+            // SAFETY: `SHOOTDOWN_STACKS` is a static array of stacks, reached only through `addr_of!`.
+            let Ok(stack_top) =
+                (unsafe { ChildStack::top_at(core::ptr::addr_of!(SHOOTDOWN_STACKS), i) })
+            else
+            {
+                child.delete_thread().ok();
+                child.delete_cspace().ok();
+                break;
+            };
+            // i runs 0..pin_count ≤ MAX_PINNED ≤ 7; fits in u32.
+            let Some(cpu) = i.checked_add(1).and_then(|c| u32::try_from(c).ok())
+            else
+            {
+                child.delete_thread().ok();
+                child.delete_cspace().ok();
+                break;
+            };
+            // SAFETY: worker `i` has not been started yet; each is started once.
+            let arg = unsafe {
+                SPINNER_ARGS.publish(
+                    i,
+                    SpinnerArgs {
+                        ready: child_ready,
+                        done: child_done,
+                        bit_index: i,
+                    },
+                )
+            };
+            // SAFETY: the stack is `SHOOTDOWN_STACKS[i]`, this test's own `ChildStack`,
+            // on which no other live thread runs (`ChildStack`'s rule).
+            if unsafe {
+                spawn::configure_and_start_pinned(
+                    &child,
+                    shootdown_spinner_entry,
+                    stack_top,
+                    arg,
+                    cpu,
+                )
+            }
+            .is_err()
+            {
+                child.delete_thread().ok();
+                child.delete_cspace().ok();
+                break;
+            }
+            let Some(slot) = workers.get_mut(i)
+            else
+            {
+                child.delete_thread().ok();
+                child.delete_cspace().ok();
+                break;
+            };
+            *slot = child;
+            spawned = spawned.saturating_add(1);
+        }
+
+        // Wait for every spawned child's unique ready-bit (saturate then drop
+        // the loop). Identical bits from N workers would coalesce into one
+        // wakeup (docs/ipc-design.md § Notifications), so each worker sends `1 << i`.
+        let _ = await_worker_bits(ready, spawned, "bench  tlb: a worker never reported ready");
+
+        Some(Spinners {
+            workers,
+            spawned,
+            ready,
+            done,
+        })
+    }
+
+    /// The spinners that started.
+    fn spawned(&self) -> usize
+    {
+        self.spawned
+    }
+
+    /// Ask the spinners to leave their loop, wait, bounded, for each to
+    /// report done, and delete them ([`teardown`]); returns how many ran.
+    fn stop(mut self) -> usize
+    {
+        EXIT_REQUESTED.store(true, Ordering::Release);
+        let _ = teardown(&mut self.workers, self.spawned, self.ready, self.done);
+        self.spawned
+    }
+}
+
 pub(super) fn bench_tlb_shootdown(ctx: &crate::TestContext, h: &mut Harness)
 {
     const BENCH_VA: u64 = 0x1_6200_0000;
@@ -120,118 +276,16 @@ pub(super) fn bench_tlb_shootdown(ctx: &crate::TestContext, h: &mut Harness)
     // like the bench never ran. The result line follows the teardown.
     crate::log("bench tlb_shootdown_unmap start");
 
-    let cpus = system_info(SystemInfoType::CpuCount as u64).unwrap_or(1);
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "usize is 64 bits on every ktest target (x86_64, riscv64), so the u64 CPU count \
-                  converts losslessly; the result is then capped at MAX_PINNED"
-    )]
-    let pin_count = (cpus.saturating_sub(1) as usize).min(MAX_PINNED);
-
-    // Reset the cross-bench flag so a re-run sees the worker shutdown
-    // contract from a clean state.
-    EXIT_REQUESTED.store(false, Ordering::Release);
-
-    let Ok(ready) = cap_create_notification(ctx.memory_base)
+    let Some(spinners) = Spinners::start(ctx)
     else
     {
         return h.skip("tlb_shootdown_unmap", "cap_create_notification failed");
     };
-    let Ok(done) = cap_create_notification(ctx.memory_base)
-    else
-    {
-        cap_delete(ready).ok();
-        return h.skip("tlb_shootdown_unmap", "cap_create_notification failed");
-    };
-
-    let mut workers = [const { spawn::SpawnedChild::EMPTY }; MAX_PINNED];
-    let mut spawned: usize = 0;
-
-    // Spawn one pinned spinner per non-ktest CPU.
-    for i in 0..pin_count
-    {
-        let Ok(mut child) = spawn::new_child(ctx)
-        else
-        {
-            break;
-        };
-        let Ok(child_ready) = syscall::cap_copy(ready, child.cs, syscall_abi::RIGHTS_NTF_NOTIFY)
-        else
-        {
-            child.delete_thread().ok();
-            child.delete_cspace().ok();
-            break;
-        };
-        let Ok(child_done) = syscall::cap_copy(done, child.cs, syscall_abi::RIGHTS_NTF_NOTIFY)
-        else
-        {
-            child.delete_thread().ok();
-            child.delete_cspace().ok();
-            break;
-        };
-        // Bench tier runs sequentially; this is the only use of
-        // SHOOTDOWN_STACKS[i].
-        // SAFETY: `SHOOTDOWN_STACKS` is a static array of stacks, reached only through `addr_of!`.
-        let Ok(stack_top) =
-            (unsafe { ChildStack::top_at(core::ptr::addr_of!(SHOOTDOWN_STACKS), i) })
-        else
-        {
-            child.delete_thread().ok();
-            child.delete_cspace().ok();
-            break;
-        };
-        // i runs 0..pin_count ≤ MAX_PINNED ≤ 7; fits in u32.
-        let Some(cpu) = i.checked_add(1).and_then(|c| u32::try_from(c).ok())
-        else
-        {
-            child.delete_thread().ok();
-            child.delete_cspace().ok();
-            break;
-        };
-        // SAFETY: worker `i` has not been started yet; each is started once.
-        let arg = unsafe {
-            SPINNER_ARGS.publish(
-                i,
-                SpinnerArgs {
-                    ready: child_ready,
-                    done: child_done,
-                    bit_index: i,
-                },
-            )
-        };
-        // SAFETY: the stack is `SHOOTDOWN_STACKS[i]`, this test's own `ChildStack`,
-        // on which no other live thread runs (`ChildStack`'s rule).
-        if unsafe {
-            spawn::configure_and_start_pinned(&child, shootdown_spinner_entry, stack_top, arg, cpu)
-        }
-        .is_err()
-        {
-            child.delete_thread().ok();
-            child.delete_cspace().ok();
-            break;
-        }
-        let Some(slot) = workers.get_mut(i)
-        else
-        {
-            child.delete_thread().ok();
-            child.delete_cspace().ok();
-            break;
-        };
-        *slot = child;
-        spawned = spawned.saturating_add(1);
-    }
-
-    // Wait for every spawned child's unique ready-bit (saturate then drop
-    // the loop). Identical bits from N workers would coalesce into one
-    // wakeup (docs/ipc-design.md § Notifications), so each worker sends `1 << i`.
-    let _ = await_worker_bits(ready, spawned, "bench  tlb: a worker never reported ready");
 
     let Some(memory_cap) = crate::frame_pool::alloc()
     else
     {
-        // Cooperative teardown even on the early-return path.
-        EXIT_REQUESTED.store(true, Ordering::Release);
-        let _ = teardown(&mut workers, spawned, ready, done);
+        spinners.stop();
         return h.skip("tlb_shootdown_unmap", "worker setup failed");
     };
 
@@ -282,11 +336,7 @@ pub(super) fn bench_tlb_shootdown(ctx: &crate::TestContext, h: &mut Harness)
         unsafe { crate::frame_pool::free(memory_cap) };
     }
 
-    // Cooperative teardown: flip the flag, wait for every worker's
-    // done bit (bounded), then cap_delete (each Thread is about to exit, or
-    // missed the wait; either may still be running).
-    EXIT_REQUESTED.store(true, Ordering::Release);
-    let _ = teardown(&mut workers, spawned, ready, done);
+    let spawned = spinners.stop();
 
     h.report(
         "tlb_shootdown_unmap",
@@ -820,7 +870,13 @@ pub(super) fn bench_tlb_reach(ctx: &crate::TestContext, h: &mut Harness)
             h.skip(REACH_NAME, format_args!("pages={pages}: {e}"));
             break;
         }
-        reach_case(h, pages);
+        let summary = reach_case::<REACH_VA>(h, pages);
+        h.report(
+            REACH_NAME,
+            &[("pages", Value::Num(pages))],
+            summary,
+            &[("accesses", REACH_ACCESSES)],
+        );
     }
     // SAFETY: the range is the scratch pages this benchmark mapped, which hold
     // no Rust object.
@@ -850,7 +906,7 @@ fn map_reach_pages(
 {
     while *mapped < pages
     {
-        let page = reach_page(*mapped);
+        let page = reach_page::<REACH_VA>(*mapped);
         // SAFETY: the page is a scratch VA (crate docs § Scratch VAs), so it
         // holds no Rust object or IPC page of ktest.
         unsafe { syscall::mem_map(frame, ctx.aspace_cap, page, 0, 1, syscall::MAP_WRITABLE) }
@@ -866,35 +922,37 @@ fn map_reach_pages(
     Ok(())
 }
 
-/// The address of `tlb_reach` page `i`; `i` is below the largest case, so the
-/// sum stays in the low scratch band.
-fn reach_page(i: u64) -> u64
+/// The address of page `i` of a reach mapping from `BASE`
+/// ([`REACH_VA`] or [`LEAF_REACH_VA`] and its alias); `i` is below the
+/// largest case, so the sum stays in the low scratch band.
+fn reach_page<const BASE: u64>(i: u64) -> u64
 {
-    i.wrapping_mul(PAGE_SIZE).wrapping_add(REACH_VA)
+    i.wrapping_mul(PAGE_SIZE).wrapping_add(BASE)
 }
 
-/// One `tlb_reach` load: the word at the start of page `index`, offset by
-/// the previous load's word, kept in the page.
+/// One reach load: the word at the start of page `index` from `BASE`,
+/// offset by the previous load's word, kept in the page.
 #[inline]
-fn reach_load(index: u64, previous: u64) -> u64
+fn reach_load<const BASE: u64>(index: u64, previous: u64) -> u64
 {
-    let address = reach_page(index).wrapping_add(previous & REACH_OFFSET_MASK);
-    // SAFETY: the address is a word-aligned offset inside a `tlb_reach` page
-    // below the case's count, which [`map_reach_pages`] mapped readable at a
-    // scratch VA, where no Rust object lives.
+    let address = reach_page::<BASE>(index).wrapping_add(previous & REACH_OFFSET_MASK);
+    // SAFETY: the address is a word-aligned offset inside a reach page below
+    // the case's count, which the benchmark mapped readable at a scratch VA,
+    // where no Rust object lives.
     unsafe { (address as *const u64).read_volatile() }
 }
 
-/// Case `pages=pages` of `tlb_reach`, over pages already mapped: one untimed
-/// pass over every page, then [`Harness::iters`] timed samples.
-fn reach_case(h: &mut Harness, pages: u64)
+/// Case `pages=pages` of a reach benchmark over the pages from `BASE`,
+/// already mapped: one untimed pass over every page, then
+/// [`Harness::iters`] timed samples, whose summary it returns.
+fn reach_case<const BASE: u64>(h: &mut Harness, pages: u64) -> Measured
 {
     let mask = pages.wrapping_sub(1);
     let mut index: u64 = 0;
     let mut word: u64 = 0;
     for _ in 0..pages
     {
-        word = reach_load(index, word);
+        word = reach_load::<BASE>(index, word);
         index = index.wrapping_add(REACH_STRIDE) & mask;
     }
     let iters = h.iters();
@@ -904,16 +962,289 @@ fn reach_case(h: &mut Harness, pages: u64)
         let t0 = counters.read();
         for _ in 0..REACH_ACCESSES
         {
-            word = reach_load(index, word);
+            word = reach_load::<BASE>(index, word);
             index = index.wrapping_add(REACH_STRIDE) & mask;
         }
         samples.record(counters.read().since(&t0).cycles);
     }
+    samples.summary()
+}
+
+// ── Large leaves ──────────────────────────────────────────────────────────────
+
+/// Pages of a 2 MiB window, the span of one large leaf
+/// (core/kernel/docs/memory-internals.md § Large Leaves).
+const WINDOW_PAGES: u64 = 512;
+
+/// Bytes of a 2 MiB window.
+const WINDOW_BYTES: u64 = WINDOW_PAGES * PAGE_SIZE;
+
+/// A run of frames from a 2 MiB-aligned physical address, split off the top
+/// of `memory_base` and merged back by [`AlignedRun::release`].
+struct AlignedRun
+{
+    cap: u64,
+}
+
+impl AlignedRun
+{
+    /// Split off a run of at least `bytes`, with whatever lies above it;
+    /// `None` when `memory_base` cannot give one.
+    fn split(ctx: &crate::TestContext, bytes: u64) -> Option<Self>
+    {
+        let base = syscall::cap_info(ctx.memory_base, CAP_INFO_MEMORY_PHYS_BASE).ok()?;
+        let size = syscall::cap_info(ctx.memory_base, CAP_INFO_MEMORY_SIZE).ok()?;
+        let phys = base.checked_add(size)?.checked_sub(bytes)? & !(WINDOW_BYTES - 1);
+        let keep = phys.checked_sub(base).filter(|&keep| keep > 0)?;
+        let cap = syscall::memory_split(ctx.memory_base, keep).ok()?;
+        Some(AlignedRun { cap })
+    }
+
+    /// Map run pages `first..first + count` writable at the `count` pages
+    /// from `at` in ktest's address space.
+    ///
+    /// # Safety
+    /// The pages from `at` are scratch VAs (crate docs § Scratch VAs).
+    unsafe fn map(&self, ctx: &crate::TestContext, at: u64, first: u64, count: u64) -> bool
+    {
+        // SAFETY: the caller's contract.
+        unsafe {
+            syscall::mem_map(
+                self.cap,
+                ctx.aspace_cap,
+                at,
+                first,
+                count,
+                syscall::MAP_WRITABLE,
+            )
+        }
+        .is_ok()
+    }
+
+    /// Merge the run back into `memory_base`, once no page maps it.
+    fn release(self, ctx: &crate::TestContext)
+    {
+        if syscall::memory_merge(ctx.memory_base, self.cap).is_err()
+        {
+            crate::log("bench  tlb: a run did not merge back into memory_base");
+        }
+    }
+}
+
+/// Whether the window at `va`, every page of it mapped and read accessed (as
+/// a page `SYS_MEM_MAP` installs is), is one large leaf. A harvest that does
+/// not cover a large leaf's window reads its one accessed bit for every page
+/// in the range and leaves it set, so two harvests of the window's first half
+/// both read the whole half; over 4 KiB leaves, or riscv64 64 KiB groups, the
+/// first clears what it reads and the second reads none
+/// (core/kernel/docs/syscalls.md § `SYS_ASPACE_HARVEST`).
+fn reads_large(ctx: &crate::TestContext, va: u64) -> bool
+{
+    let half = WINDOW_PAGES / 2;
+    let mut bitmap = [0u8; 32];
+    let first = syscall::aspace_harvest(ctx.aspace_cap, va, half, &mut bitmap);
+    let second = syscall::aspace_harvest(ctx.aspace_cap, va, half, &mut bitmap);
+    first == Ok(half) && second == Ok(half)
+}
+
+/// Scratch VA (crate docs § Scratch VAs) of `large_leaf_promote`'s window,
+/// 2 MiB aligned.
+const PROMOTE_VA: u64 = 0x1_A200_0000;
+
+/// Pages of the map `large_leaf_promote` times: the window's last 64 KiB.
+const PROMOTE_CHUNK: u64 = 16;
+
+/// The name of [`bench_large_leaf_promote`]'s lines.
+const PROMOTE_NAME: &str = "large_leaf_promote";
+
+/// Benchmark `large_leaf_promote`: one `SYS_MEM_MAP` of the last
+/// [`PROMOTE_CHUNK`] pages of a 2 MiB-aligned window whose other pages map a
+/// 2 MiB-aligned run in order, at the same offsets, with the spinners pinned
+/// on every other CPU, so a promotion's invalidation reaches each of them.
+/// Variant `promote=yes` maps the rest of the window, so the call promotes
+/// it; `promote=no` leaves the window's first page unmapped, so the call's
+/// check stops at it. The difference is one promotion: the window's check,
+/// the store, the invalidation on every CPU and the fold. An untimed unmap of
+/// the chunk follows each sample, which demotes the leaf under `yes`. Extras
+/// `workers` (the spinners that ran) and `promoted`, 1 when an untimed
+/// completion before the loop made the window one large leaf
+/// ([`reads_large`]).
+pub(super) fn bench_large_leaf_promote(ctx: &crate::TestContext, h: &mut Harness)
+{
+    let Some(run) = AlignedRun::split(ctx, WINDOW_BYTES)
+    else
+    {
+        return h.skip(PROMOTE_NAME, "memory_split failed");
+    };
+    let Some(spinners) = Spinners::start(ctx)
+    else
+    {
+        run.release(ctx);
+        return h.skip(PROMOTE_NAME, "cap_create_notification failed");
+    };
+    let workers = spinners.spawned() as u64;
+    for case in PROMOTE_FIRST
+    {
+        promote_case(ctx, h, &run, case, workers);
+    }
+    spinners.stop();
+    run.release(ctx);
+}
+
+/// The first page of [`PROMOTE_VA`]'s window that [`bench_large_leaf_promote`]'s
+/// `promote=yes` case maps, the window's first, and its `promote=no` case,
+/// the one after it: the timed map completes the window only from the first.
+const PROMOTE_FIRST: [(&str, u64); 2] = [("yes", 0), ("no", 1)];
+
+/// The first page of [`bench_large_leaf_promote`]'s timed chunk.
+const PROMOTE_TAIL: u64 = WINDOW_PAGES - PROMOTE_CHUNK;
+
+/// Case `promote=promote` of [`bench_large_leaf_promote`] on `run`, whose
+/// untimed map covers the window's pages from `first` up to the chunk; it
+/// leaves no page of the window mapped.
+fn promote_case(
+    ctx: &crate::TestContext,
+    h: &mut Harness,
+    run: &AlignedRun,
+    (promote, first): (&str, u64),
+    workers: u64,
+)
+{
+    let variant = [("promote", Value::Word(promote))];
+    let tail = PROMOTE_TAIL;
+    let chunk_va = tail.wrapping_mul(PAGE_SIZE).wrapping_add(PROMOTE_VA);
+    let first_va = first.wrapping_mul(PAGE_SIZE).wrapping_add(PROMOTE_VA);
+    // SAFETY: the window is a scratch VA (crate docs § Scratch VAs).
+    let mut ready = unsafe { run.map(ctx, first_va, first, tail.wrapping_sub(first)) };
+    // SAFETY: as above.
+    let promoted = ready
+        && unsafe { run.map(ctx, chunk_va, tail, PROMOTE_CHUNK) }
+        && reads_large(ctx, PROMOTE_VA);
+    // SAFETY: as above; the chunk holds no Rust object.
+    ready = ready && unsafe { syscall::mem_unmap(ctx.aspace_cap, chunk_va, PROMOTE_CHUNK) }.is_ok();
+    let iters = if ready { h.iters() } else { 0 };
+    let (mut samples, counters) = h.recorder();
+    for _ in 0..iters
+    {
+        let t0 = counters.read();
+        // SAFETY: as above.
+        let mapped = unsafe { run.map(ctx, chunk_va, tail, PROMOTE_CHUNK) };
+        let t1 = counters.read();
+        if !mapped
+        {
+            break;
+        }
+        samples.record(t1.since(&t0).cycles);
+        // SAFETY: as above.
+        if unsafe { syscall::mem_unmap(ctx.aspace_cap, chunk_va, PROMOTE_CHUNK) }.is_err()
+        {
+            break;
+        }
+    }
     let summary = samples.summary();
+    // SAFETY: as above; no page of the window holds a Rust object.
+    if unsafe { syscall::mem_unmap_reclaim(ctx.aspace_cap, PROMOTE_VA, WINDOW_PAGES) }.is_err()
+    {
+        crate::log("bench  tlb: large_leaf_promote's window did not unmap");
+    }
     h.report(
-        REACH_NAME,
-        &[("pages", Value::Num(pages))],
+        PROMOTE_NAME,
+        &variant,
         summary,
-        &[("accesses", REACH_ACCESSES)],
+        &[("workers", workers), ("promoted", u64::from(promoted))],
     );
+}
+
+/// Scratch VA (crate docs § Scratch VAs) of `tlb_reach_leaf`'s `leaf=2m`
+/// mapping, 2 MiB aligned; its pages run up from it, 16 MiB.
+const LEAF_REACH_VA: u64 = 0x1_B000_0000;
+
+/// Scratch VA of `tlb_reach_leaf`'s `leaf=4k` mapping, 2 MiB aligned, as
+/// many pages from it; it maps the run from its second frame, so no window of
+/// it is one large leaf nor one riscv64 64 KiB group, and it uses as many leaf
+/// tables as the `leaf=2m` mapping does before its promotions.
+const LEAF_REACH_ALIAS_VA: u64 = 0x1_B200_0000;
+
+/// The `pages=` cases of `tlb_reach_leaf`, as [`REACH_PAGES`]'s largest.
+const LEAF_REACH_PAGES: [u64; 2] = [1024, 4096];
+
+/// Pages of each `tlb_reach_leaf` mapping, its largest case; the run holds
+/// one frame more, for the `leaf=4k` mapping's shift.
+const LEAF_REACH_RUN_PAGES: u64 = 4096;
+
+/// The name of [`bench_tlb_reach_leaf`]'s lines.
+const LEAF_REACH_NAME: &str = "tlb_reach_leaf";
+
+/// Benchmark `tlb_reach_leaf`: [`bench_tlb_reach`]'s loads over a
+/// 2 MiB-aligned run's frames mapped in order at a 2 MiB-aligned VA, so each
+/// load reads its own frame, variant `leaf=`: `2m`, the run's first
+/// [`LEAF_REACH_RUN_PAGES`] frames, where each 2 MiB window is one large
+/// leaf, and `4k`, as many frames from its second, one page off the 2 MiB
+/// congruence, where every page is a 4 KiB leaf. The two read frames of the
+/// same run at the same offsets in the same order: what differs is the
+/// translations' size. Extra `windows`: the windows of the mapping that read
+/// as one large leaf ([`reads_large`]).
+pub(super) fn bench_tlb_reach_leaf(ctx: &crate::TestContext, h: &mut Harness)
+{
+    let Some(run) = AlignedRun::split(ctx, (LEAF_REACH_RUN_PAGES + 1) * PAGE_SIZE)
+    else
+    {
+        return h.skip(LEAF_REACH_NAME, "memory_split failed");
+    };
+    leaf_reach_case::<LEAF_REACH_VA>(ctx, h, &run, ("2m", 0));
+    leaf_reach_case::<LEAF_REACH_ALIAS_VA>(ctx, h, &run, ("4k", 1));
+    run.release(ctx);
+}
+
+/// Case `leaf=leaf` of [`bench_tlb_reach_leaf`]: map `run`'s frames from
+/// `first` at the pages from `BASE`, count its large windows, zero the first
+/// word of each page, run each `pages=` case, and unmap it.
+fn leaf_reach_case<const BASE: u64>(
+    ctx: &crate::TestContext,
+    h: &mut Harness,
+    run: &AlignedRun,
+    (leaf, first): (&str, u64),
+)
+{
+    // SAFETY: the pages from BASE are scratch VAs (crate docs § Scratch VAs).
+    let mapped = unsafe { run.map(ctx, BASE, first, LEAF_REACH_RUN_PAGES) };
+    if mapped
+    {
+        leaf_reach_measure::<BASE>(ctx, h, leaf);
+    }
+    // SAFETY: the range is the scratch pages this case mapped, which hold no
+    // Rust object.
+    if unsafe { syscall::mem_unmap_reclaim(ctx.aspace_cap, BASE, LEAF_REACH_RUN_PAGES) }.is_err()
+    {
+        crate::log("bench  tlb: tlb_reach_leaf's mapping did not unmap");
+    }
+    if !mapped
+    {
+        h.skip(LEAF_REACH_NAME, format_args!("leaf={leaf}: mem_map failed"));
+    }
+}
+
+/// The measured part of case `leaf=leaf` of [`bench_tlb_reach_leaf`], over
+/// the pages mapped from `BASE`.
+fn leaf_reach_measure<const BASE: u64>(ctx: &crate::TestContext, h: &mut Harness, leaf: &str)
+{
+    let windows = (0..LEAF_REACH_RUN_PAGES / WINDOW_PAGES)
+        .filter(|&w| reads_large(ctx, w.wrapping_mul(WINDOW_BYTES).wrapping_add(BASE)))
+        .count() as u64;
+    for i in 0..LEAF_REACH_RUN_PAGES
+    {
+        // SAFETY: the page was just mapped writable at a scratch VA, where no
+        // Rust object lives.
+        unsafe { (reach_page::<BASE>(i) as *mut u64).write_volatile(0) };
+    }
+    for pages in LEAF_REACH_PAGES
+    {
+        let summary = reach_case::<BASE>(h, pages);
+        h.report(
+            LEAF_REACH_NAME,
+            &[("leaf", Value::Word(leaf)), ("pages", Value::Num(pages))],
+            summary,
+            &[("accesses", REACH_ACCESSES), ("windows", windows)],
+        );
+    }
 }

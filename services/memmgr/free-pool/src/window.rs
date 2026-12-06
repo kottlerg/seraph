@@ -98,8 +98,10 @@ impl FaultSpan
     /// a region whose first page is page `base` of the address space (its VA
     /// over the page size): its pages outside the run of
     /// [`SUPERPAGE_PAGES`] pages, aligned in the address space, that holds
-    /// `page` are dropped. The faulting page's chunk lies whole in that run,
-    /// so [`Self::in_chunk`] is unchanged, and only further chunks go.
+    /// `page` are dropped. The caller cuts only the span of a region whose
+    /// chunks tile its windows ([`crate::chunks_tile_windows`]), so the
+    /// faulting page's chunk lies whole in that run, [`Self::in_chunk`] is
+    /// unchanged, and only further chunks go.
     #[must_use]
     pub fn within_superpage(self, page: u64, base: u64) -> Self
     {

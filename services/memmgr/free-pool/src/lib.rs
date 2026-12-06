@@ -235,6 +235,18 @@ pub const fn chunk_index(region: &DemandRegion, page_base: u64) -> u64
     page_base.saturating_sub(region.va_base) / CHUNK_BYTES
 }
 
+/// Whether the chunks of `region` tile its superpage windows: its base lies on
+/// a chunk boundary, so each [`SUPERPAGE_BYTES`]-aligned window in it starts a
+/// chunk and holds [`SUPERPAGE_CHUNKS`] whole chunks of its own. Only such a
+/// region's windows are reserved, cut a fault's span, or count as filled
+/// (`services/memmgr/docs/memory-pool.md` § Superpage windows); a region at
+/// any other page-aligned base has chunks that straddle its windows.
+#[must_use]
+pub const fn chunks_tile_windows(region: &DemandRegion) -> bool
+{
+    region.va_base.is_multiple_of(CHUNK_BYTES)
+}
+
 /// The contiguous chunk of `region` that backs a fault at `page_base`: the
 /// `DEMAND_CHUNK_PAGES`-aligned window within the region containing the page,
 /// clamped to the region end (the last chunk may be shorter). Chunks are

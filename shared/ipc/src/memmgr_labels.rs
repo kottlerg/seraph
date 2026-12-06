@@ -321,8 +321,8 @@ pub const DONATE_MEMORY_CAPS: u64 = 5;
 ///   reserved for the chunks of superpage windows, which every selection
 ///   that comes up short releases first.
 /// * `data[52]`, `data[53]` — the superpage windows memmgr has reserved,
-///   and those of them backed whole from their aligned run, every reserved
-///   chunk taken by its own fault. Counts that only move up.
+///   and the windows a fault ended on found backed whole from one aligned
+///   run, every chunk mapped. Counts that only move up.
 ///
 /// The pages in no account are `data[2]` less `data[3]`, `data[4]`,
 /// `data[9]`, `data[20]` and `data[21]`. memmgr keeps each page it owns

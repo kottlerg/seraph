@@ -5306,7 +5306,10 @@ fn job_of(jobs: &[MapJob], index: usize) -> usize
 /// End the runs `frames` of the window of `target` in the region `reg` under
 /// G, the faulting chunk's first: the chunks of the first `mapped`, each
 /// mapped whole, are unpinned, and each run after them is taken back
-/// ([`undo_fault_run`]).
+/// ([`undo_fault_run`]). Then the superpage window of each mapped whole
+/// chunk whose frames lie at an offset from its addresses that is a multiple
+/// of [`SUPERPAGE_BYTES`], as a reserved run's do, counts as filled when
+/// the chunks complete it ([`free_pool::Ledger::note_window_filled`]).
 fn settle_window(
     held: &mut Held,
     target: &FaultTarget,
@@ -5324,6 +5327,25 @@ fn settle_window(
         else
         {
             undo_fault_run(held, target, reg, frame);
+        }
+    }
+    if target.superpage.is_none()
+    {
+        return;
+    }
+    let mut checked = None;
+    for frame in frames.iter().take(mapped)
+    {
+        let win = frame.va & !(SUPERPAGE_BYTES - 1);
+        if frame.page_count == DEMAND_CHUNK_PAGES
+            && frame
+                .phys_base
+                .wrapping_sub(frame.va)
+                .is_multiple_of(SUPERPAGE_BYTES)
+            && checked != Some(win)
+        {
+            checked = Some(win);
+            held.note_window_filled(reg, frame.va);
         }
     }
 }

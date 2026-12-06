@@ -1070,7 +1070,11 @@ superpage window makes that the rule for a window a process fills while memory i
 
 **Reservation.** A fault on a whole chunk of an uncommitted region with no attachment, at `NORMAL`,
 whose window (`SUPERPAGE_BYTES`, 2 MiB, at a multiple of it) lies whole in the region with no chunk
-of it backed or holding any entry, opens the window (`reserve_superpage`). memmgr takes one free run
+of it backed or holding any entry, opens the window (`reserve_superpage`). The region's base lies on
+a chunk boundary (`chunks_tile_windows`), so each of its windows is 32 whole chunks of its own: std
+places every demand region so, and a region `REGISTER_REGION` registers at another page-aligned base
+has chunks that straddle its windows, so no window of it opens, cuts a fault's span or is
+re-promoted. memmgr takes one free run
 off the pool that holds a 2 MiB-aligned stretch of 512 pages, from the classes of the faulting
 thread's node order as a refill does ([Per-CPU caches](#per-cpu-caches)): in each class, the run the
 pool's search finds for 512 pages when it holds an aligned stretch, else the one it finds for 1023
@@ -1094,8 +1098,11 @@ in the pool's free pages (`QUERY_POOL_STATUS` `data[3]`) and, as `data[51]`, in 
 and reachable by every selection, since a selection that comes up short releases reservations before
 it fails (below). The admissions and the pressure level read it as free, as they read a cached run,
 so a reservation moves no identity of [`ipc-interface.md`](ipc-interface.md) § Label 6. `data[52]`
-counts the windows reserved and `data[53]` those filled whole from their run, every reserved chunk
-taken by its own fault and none released.
+counts the windows reserved, and `data[53]` the windows found filled: as a fault on a window's
+chunk ends, its chunks unpinned, the window counts when every chunk of it is resident with every
+page backed by frames of one aligned run and no chunk of it is pinned by a fault still writing or
+mapping its run (`Ledger::note_window_filled`). Only the last fault to end on a window finds it so,
+and a chunk whose run went back to the pool before it was mapped leaves it unfilled.
 
 **Release.** Every path but the chunk's own fault on the whole chunk gives a reserved run back to
 the pool before it acts on the chunk, filed as any freed run is, with no fresh slot: a partial

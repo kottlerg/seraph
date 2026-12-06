@@ -680,7 +680,7 @@ universal — returns aggregate counts only, no caps and no state change.
 | data[50] | `shared_spins` — the spin iterations those takes made until the exclusive hold ended, a count that only moves up, wrapping |
 | data[51] | `reserved_bytes` — subset of `data[3]` in the runs reserved for the chunks of superpage windows: free runs of exactly `DEMAND_CHUNK_PAGES` pages, each congruent with its chunk modulo 2 MiB, owned, mapped nowhere and charged to no node; released to the free runs below `PRESSURE_NORMAL` and before a selection fails ([`memory-pool.md`](memory-pool.md#superpage-windows) § Superpage windows) |
 | data[52] | `windows_reserved` — the superpage windows memmgr has reserved, a count that only moves up, wrapping |
-| data[53] | `windows_filled` — the windows of `data[52]` whose every reserved chunk was taken by its own fault, none released, so the window was backed whole from its aligned run; a count that only moves up, wrapping |
+| data[53] | `windows_filled` — the superpage windows a fault ended on found backed whole from one aligned run, every chunk resident and none pinned by a fault still mapping it ([memory-pool.md](memory-pool.md) § Superpage windows); a count that only moves up, wrapping |
 
 The all-RAM-accounted identity is `data[0] == data[1] + data[2]`: every page
 is either fixed kernel reserve or in memmgr's pool. `pool_total` counts owned

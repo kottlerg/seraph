@@ -360,7 +360,8 @@ pub struct FreePool
     windows_tail: NodeIdx,
     /// The windows reserved so far ([`FreePool::window_counts`]).
     windows_opened: u64,
-    /// The windows reserved so far that were filled whole from their run.
+    /// The windows faults found backed whole from one aligned run
+    /// ([`crate::Ledger::note_window_filled`]).
     windows_filled: u64,
     /// The kernel's `CAP_INFO_MEMORY_NODE` of a run's cap, as its class
     /// ([`node_class`]): read once for each run that joins the pool on a

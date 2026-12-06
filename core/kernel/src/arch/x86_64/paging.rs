@@ -1757,24 +1757,25 @@ pub unsafe fn read_user_accessed(
             root_virt,
             virt_base,
             page_count,
-            &mut |slot, level, lo, hi| {
-                if !slot.is_present() || leaf_word(slot).load(Ordering::Relaxed) & ACCESSED == 0
-                {
-                    return false;
-                }
-                if level == 0
-                {
-                    on_accessed(lo);
-                }
-                else
-                {
-                    for va in (lo..hi).step_by(PAGE_SIZE)
+            on_accessed,
+            &mut (
+                |on_accessed: &mut _, slot, va| {
+                    if slot.is_present() && leaf_word(slot).load(Ordering::Relaxed) & ACCESSED != 0
                     {
                         on_accessed(va);
                     }
-                }
-                false
-            },
+                },
+                |on_accessed: &mut _, slot, lo, hi| {
+                    if leaf_word(slot).load(Ordering::Relaxed) & ACCESSED != 0
+                    {
+                        for va in (lo..hi).step_by(PAGE_SIZE)
+                        {
+                            on_accessed(va);
+                        }
+                    }
+                    false
+                },
+            ),
         );
     }
 }
@@ -1814,54 +1815,54 @@ pub unsafe fn clear_user_accessed(
     use crate::mm::PAGE_SIZE;
 
     let mut demoted = false;
-    let mut on_slot = |slot: &mut PageTableEntry, level: usize, lo: u64, hi: u64| {
-        if !slot.is_present()
-        {
-            return false;
-        }
-        if level == 0
-        {
-            if reported(lo)
+    let mut visit = (
+        |(): &mut (), slot: &mut PageTableEntry, va: u64| {
+            if slot.is_present() && reported(va)
             {
                 leaf_word(slot).fetch_and(!ACCESSED, Ordering::Relaxed);
             }
-            return false;
-        }
-        let warm = leaf_word(slot).load(Ordering::Relaxed) & ACCESSED != 0;
-        if let Some(aso) = split
-            && warm
-            && (lo..hi).step_by(PAGE_SIZE).any(reported)
-        {
-            // SAFETY: pt_lock is held and aso wraps this table
-            // (caller's contract); the slot holds a user large leaf.
-            let split = unsafe { demote_large_leaf(slot, aso) }.is_some();
-            demoted |= split;
-            return split;
-        }
-        let whole = lo & (LARGE_LEAF_BYTES - 1) == 0 && hi.wrapping_sub(lo) == LARGE_LEAF_BYTES;
-        if whole && (lo..hi).step_by(PAGE_SIZE).all(reported)
-        {
-            leaf_word(slot).fetch_and(!ACCESSED, Ordering::Relaxed);
-        }
-        false
-    };
+        },
+        |(): &mut (), slot: &mut PageTableEntry, lo: u64, hi: u64| {
+            let warm = leaf_word(slot).load(Ordering::Relaxed) & ACCESSED != 0;
+            if let Some(aso) = split
+                && warm
+                && (lo..hi).step_by(PAGE_SIZE).any(reported)
+            {
+                // SAFETY: pt_lock is held and aso wraps this table (caller's
+                // contract); the slot holds a user large leaf.
+                let split = unsafe { demote_large_leaf(slot, aso) }.is_some();
+                demoted |= split;
+                return split;
+            }
+            let whole = lo & (LARGE_LEAF_BYTES - 1) == 0 && hi.wrapping_sub(lo) == LARGE_LEAF_BYTES;
+            if whole && (lo..hi).step_by(PAGE_SIZE).all(reported)
+            {
+                leaf_word(slot).fetch_and(!ACCESSED, Ordering::Relaxed);
+            }
+            false
+        },
+    );
     // SAFETY: as for read_user_accessed (caller's contract).
-    unsafe { for_each_leaf_slot(root_virt, virt_base, page_count, &mut on_slot) };
+    unsafe { for_each_leaf_slot(root_virt, virt_base, page_count, &mut (), &mut visit) };
     demoted
 }
 
 /// Pass the slot of each leaf of `[virt_base, virt_base + page_count * 4 KiB)`
-/// that a present table holds to `on_slot`, in VA order, as
+/// that a present table holds to `visit`, with `state`, in VA order, as
 /// [`walk_leaf_slots`] does.
 ///
 /// # Safety
 /// As [`read_user_accessed`].
 #[cfg(not(test))]
-unsafe fn for_each_leaf_slot(
+unsafe fn for_each_leaf_slot<S>(
     root_virt: u64,
     virt_base: u64,
     page_count: usize,
-    on_slot: &mut impl FnMut(&mut PageTableEntry, usize, u64, u64) -> bool,
+    state: &mut S,
+    visit: &mut (
+        impl FnMut(&mut S, &mut PageTableEntry, u64),
+        impl FnMut(&mut S, &mut PageTableEntry, u64, u64) -> bool,
+    ),
 )
 {
     use crate::mm::PAGE_SIZE;
@@ -1871,27 +1872,35 @@ unsafe fn for_each_leaf_slot(
     // SAFETY: root_virt is the direct-map VA of a valid root (caller's contract).
     let root = unsafe { table_at(root_virt) };
     // SAFETY: root is a live table at the root level; pt_lock is held.
-    unsafe { walk_leaf_slots(root, root_level(), virt_base, virt_end, on_slot) };
+    unsafe {
+        walk_leaf_slots(root, root_level(), virt_base, virt_end, state, visit);
+    }
 }
 
 /// Pass the slot of each leaf of `[lo, hi)` under `table` (a table at
-/// `level`) that a present table holds to `on_slot`, with its level and the
-/// part of the span it maps: `(slot, 0, va, va + 4 KiB)` for each page slot of
-/// a leaf table, present or not, and `(slot, 1, lo, hi)` for a 2 MiB user leaf
-/// mapping `[lo, hi)` of the span. When `on_slot` returns `true` for a large
-/// leaf, it has demoted it, and the walk goes on through the new leaf table.
+/// `level`) that a present table holds to `visit`, with `state`, the value its
+/// two visitors share: each page slot of a leaf table, present or not, with its
+/// VA, to `visit.0`, and each 2 MiB user leaf, with the part `[lo, hi)` of the
+/// span it maps, to `visit.1`. When `visit.1` returns `true`, it has demoted
+/// the large leaf, and the walk goes on through the new leaf table. The page
+/// visitor is a closure of its own, as on a walk with no large leaves, so that
+/// the per-page step, the one a harvest repeats, carries no large-leaf case.
 /// Bounded recursion: `level <= 4`.
 ///
 /// # Safety
 /// `table` must be a live table at `level` whose reachable child frames are
 /// live; the caller must hold the address space's `pt_lock`.
 #[cfg(not(test))]
-unsafe fn walk_leaf_slots(
+unsafe fn walk_leaf_slots<S>(
     table: &mut [PageTableEntry; 512],
     level: usize,
     lo: u64,
     hi: u64,
-    on_slot: &mut impl FnMut(&mut PageTableEntry, usize, u64, u64) -> bool,
+    state: &mut S,
+    visit: &mut (
+        impl FnMut(&mut S, &mut PageTableEntry, u64),
+        impl FnMut(&mut S, &mut PageTableEntry, u64, u64) -> bool,
+    ),
 )
 {
     use crate::mm::PAGE_SIZE;
@@ -1904,7 +1913,7 @@ unsafe fn walk_leaf_slots(
         {
             if let Some(slot) = entry_mut(table, 0, va)
             {
-                on_slot(slot, 0, va, va.wrapping_add(PAGE_SIZE as u64));
+                (visit.0)(state, slot, va);
             }
         }
         return;
@@ -1914,19 +1923,26 @@ unsafe fn walk_leaf_slots(
     while va < hi
     {
         let entry_end = hi.min(next_level_boundary(level, va));
-        if level == 1
-            && let Some(slot) = entry_mut(table, level, va)
-            && is_user_large_leaf(*slot)
+        if let Some(mut e) = entry(table, level, va)
         {
-            let _ = on_slot(slot, level, va, entry_end);
-        }
-        if let Some(e) = entry(table, level, va)
-            && names_table(e, level)
-        {
-            // SAFETY: a present non-leaf entry points at a live child table.
-            let child = unsafe { table_at(phys_to_virt(e.phys_addr())) };
-            // SAFETY: child is a live table at child_level (this call's contract).
-            unsafe { walk_leaf_slots(child, child_level, va, entry_end, on_slot) };
+            if level == 1
+                && is_user_large_leaf(e)
+                && let Some(slot) = entry_mut(table, level, va)
+                && (visit.1)(state, slot, va, entry_end)
+            {
+                // Demoted: the entry now names the large leaf's new leaf table.
+                e = *slot;
+            }
+            if names_table(e, level)
+            {
+                // SAFETY: a present non-leaf entry points at a live child table.
+                let child = unsafe { table_at(phys_to_virt(e.phys_addr())) };
+                // SAFETY: child is a live table at child_level (this call's
+                // contract).
+                unsafe {
+                    walk_leaf_slots(child, child_level, va, entry_end, state, visit);
+                }
+            }
         }
         va = entry_end;
     }

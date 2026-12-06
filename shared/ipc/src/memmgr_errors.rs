@@ -52,7 +52,9 @@ pub const LABEL_VERSION_MISMATCH: u64 = 7;
 /// the RAM may exist, and that node's budget refuses it. `ATTACH_OBJECT`
 /// also returns it for an attachment past the bound memmgr keeps its
 /// mappings under (an object attached as often as memmgr lets one be, or a
-/// zero-object region longer than one zero frame backs).
+/// zero-object region longer than one zero frame backs). `NODE_CREATE`,
+/// `CREATE_SUB_NODE` and `REGISTER_PROCESS` also return it for a new node
+/// under a node already `memmgr_labels::MAX_NODE_DEPTH` deep.
 pub const LIMIT: u64 = 8;
 /// `SWAP_TAKE`: memmgr's walk found no evicted chunk to take within its bound;
 /// a later call goes on from where it stopped.

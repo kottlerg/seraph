@@ -164,7 +164,7 @@ holds a handle to it.
 | 12 | `INSUFFICIENT_RIGHTS` | The module cap lacks the map right, or a rights derivation failed during segment load |
 | 14 | `ARGV_ENV_STILL_MAPPED` | A copy window of the argv and env would not unmap; the caller withholds its argv/env run (**argv and env** below) |
 | 18 | `SIGNATURE_REFUSED` | The object does not verify under the name, in a role of the creator's signature policy, for this architecture (§ Image Verification) |
-| 21 | `LIMIT` | The max of the child's budget node or of an ancestor refused a charge procmgr made on the child's account (`memmgr_errors::LIMIT`): a kernel-object slab, a page, the argv and env copy, the copy of the object or a shared attachment, against the node's `CREATE_MEMORY_MAX`, the node a `CREATE_CHARGE_NODE` handle names, or the creator's own node (**Memory max and reserve**, § Label 1); the child is not created and its pages are returned |
+| 21 | `LIMIT` | The max of the child's budget node or of an ancestor refused a charge procmgr made on the child's account (`memmgr_errors::LIMIT`): a kernel-object slab, a page, the argv and env copy, the copy of the object or a shared attachment, against the node's `CREATE_MEMORY_MAX`, the node a `CREATE_CHARGE_NODE` handle names, or the creator's own node (**Memory max and reserve**, § Label 1); or the child's node would go under a node already `memmgr_labels::MAX_NODE_DEPTH` deep (memmgr's `REGISTER_PROCESS` refused with `LIMIT`); the child is not created and its pages are returned |
 | 23 | `NOT_RESTORABLE` | With `CREATE_RESTORE`: the object carries no checkpoint mark, or is not a complete checkpoint of the verified body (**Restore** below) |
 
 **argv and env.** The label's bit 29 (`CREATE_ARGV_ENV`, in the window shared with
@@ -340,7 +340,11 @@ left, and the reply's data[0] carries the max the node took. Without the flag, o
 data[0] is `u64::MAX`. A max too small for the pages procmgr allocates on the child's account fails
 the create with `LIMIT` (21), as does a max of the node's ancestors (the creator's node, or the node
 a `CREATE_CHARGE_NODE` handle names), so a creator tells its own bound from the system's shortage,
-which replies `OUT_OF_MEMORY`. Once the child runs, a grant past
+which replies `OUT_OF_MEMORY`. The child's node goes under that node, so a budget chain, and with it
+a chain of creators, is at most `memmgr_labels::MAX_NODE_DEPTH` (256) nodes deep: a create whose
+node would go under a node that deep fails with `LIMIT` too
+([services/memmgr/docs/memory-pool.md](../../memmgr/docs/memory-pool.md#distribution-policy)
+§ Distribution policy). Once the child runs, a grant past
 the max fails with `memmgr_errors::LIMIT`, and a demand fault past it is declined with code 10,
 which the kernel forwards to the faulting thread's exception handler
 ([services/memmgr/docs/ipc-interface.md](../../memmgr/docs/ipc-interface.md)

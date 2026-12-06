@@ -138,7 +138,8 @@ services/svctest/
         ├── node_handle.rs     # memmgr node handles: class refusals, sub-node clamp, a max set
         │                      #   while the child runs, LIMIT, limit event, lowering reclaims
         │                      #   nothing, released and dead handles refused; two children
-        │                      #   charged to one sub-node share its budget
+        │                      #   charged to one sub-node share its budget; a sub-node chain
+        │                      #   refused with LIMIT at MAX_NODE_DEPTH, freed by one release
         ├── node_reclaim.rs    # memmgr floors and weights: two sub-nodes of differing weight under
         │                      #   a held `LOW` level, the heavier keeps more resident; weight
         │                      #   refusals; all-RAM-accounted identity

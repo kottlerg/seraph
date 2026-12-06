@@ -924,8 +924,12 @@ grant's zero, which no other memmgr thread waits on, about a second at `GRANT_RE
 a batch, a span or an index: a run joins the pool's ordered index in O(log P), merged with its
 neighbours there; a teardown runs in batches of `TEARDOWN_STEPS`, and a region's unmap and cut in
 spans of `REGION_SPAN_CHUNKS`; a grant is found by its region id through the grant index; a size
-class's walk and a record's lists are bounded or indexed; a seal maps nothing, and an object's
-retire unmaps nothing ([Memory objects](#memory-objects)).
+class's walk and a record's lists are bounded or indexed; a walk of a budget chain (a charge, its
+admission and a fault's reservation, a resident count, a reclaim rate or floor, a limit event, the
+free of a chain) visits at most `MAX_NODE_DEPTH` (256) nodes (§ Distribution policy), reading at
+most 8 slots a node, so an eviction slice's 512 rate walks read at most about 655 000 slots, about
+7 ms at an assumed 10 ns a slot; a seal maps nothing, and an object's retire unmaps nothing
+([Memory objects](#memory-objects)).
 
 ---
 
@@ -1452,21 +1456,26 @@ userspace RAM, is the distributor. The kernel accounts; memmgr decides which cha
 
 **Budget nodes.** memmgr charges every page it lends to a process to a budget node, a memmgr object
 separate from the process record. A node has a parent link, an optional max in pages, and a charge
-counter for its subtree: the pages charged to the node and to every node below it. A process record
-points at a node; nothing assumes one node per process. The charge covers each grant, demand-fault
-run of an uncommitted region and page-table donation memmgr accounts to the process ([Per-Process
-Tracking](#per-process-tracking)), each committed region's pages and what is left of its page-table
-reservation, charged whole when the region is committed whether or not its pages hold frames
-([Commit](#commit)), and each such run on the deferred list until it rejoins the free pool
+counter for its subtree: the pages charged to the node and to every node below it. A chain from a
+node to the top holds at most `MAX_NODE_DEPTH` (256) nodes, a top-level node being 1 deep: memmgr
+refuses a sub-node (`NODE_CREATE`, `CREATE_SUB_NODE`) or a process's node (`REGISTER_PROCESS`) under
+a node that deep with `LIMIT`, so every walk of a chain is bounded (§ Concurrency, Run limit).
+procmgr registers each child under its creator's node (Create-time ceiling, below), so the bound
+holds a spawn chain as well as nested sub-nodes; the deepest chain the default image makes, a
+program a session's shell starts with its file-session and read-session sub-nodes, is about 7. A
+process record points at a node; nothing assumes one node per process. The charge covers each grant,
+demand-fault run of an uncommitted region and page-table donation memmgr accounts to the process
+([Per-Process Tracking](#per-process-tracking)), each committed region's pages and what is left of
+its page-table reservation, charged whole when the region is committed whether or not its pages hold
+frames ([Commit](#commit)), and each such run on the deferred list until it rejoins the free pool
 ([Reclamation](#reclamation)), and the metadata charge of the arena slots the node's regions and
 sub-nodes keep ([Metadata Arena](#metadata-arena)). What memmgr draws from the pool for its own
 metadata (arena and index pages, its page tables and its `CSpace` growth) is charged to no node as
-pages. A node outlives its
-process while a node below it is alive, a run charged to it is on the deferred list, a grant another
-process holds is charged to it (Node handles, below), or a memory object's frames are charged to it
-([Memory objects](#memory-objects)), and its charge stays in its
-parent's subtree meanwhile, so a process cannot hand its frames to another
-process, die, and free its subtree's budget while the frames stay held.
+pages. A node outlives its process while a node below it is alive, a run charged to it is on the
+deferred list, a grant another process holds is charged to it (Node handles, below), or a memory
+object's frames are charged to it ([Memory objects](#memory-objects)), and its charge stays in its
+parent's subtree meanwhile, so a process cannot hand its frames to another process, die, and free
+its subtree's budget while the frames stay held.
 
 **Charging.** A charge is checked against the max of the node and of every ancestor. A request that
 would take a subtree over its max fails with `LIMIT`, distinct from the out-of-memory codes of

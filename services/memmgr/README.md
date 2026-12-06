@@ -99,9 +99,9 @@ Allocation Contract").
   §"Reclamation".
 - **Budget accounting** — charge every page lent to a process to its budget
   node, refuse a charge over the max of the node or an ancestor with `LIMIT`
-  (a demand fault with decline code 10), and keep the system reserve for the
-  core (see [`docs/memory-pool.md`](docs/memory-pool.md) § Distribution
-  policy).
+  (a demand fault with decline code 10), refuse a new node under a chain already
+  `MAX_NODE_DEPTH` deep with `LIMIT`, and keep the system reserve for the core (see
+  [`docs/memory-pool.md`](docs/memory-pool.md) § Distribution policy).
 - **Disk tier** — serve the swap service's swap labels on the swap authority alone: hand it
   compressed chunks, and chunks whose stream gains nothing as their pages, sealed under a per-boot
   key that never leaves memmgr, redirect a fault on a chunk on disk to it, and restore the chunk

@@ -415,6 +415,9 @@ charged to one sub-node share its budget. memmgr reads the handle's key with
 call, so the cap, not a key a caller names, is the authority. memmgr clamps a
 max to what the parent and every ancestor have left, so a node never asks
 for more than its chain can grant, and replies with the max the node took.
+A parent already `MAX_NODE_DEPTH` (256) nodes deep takes no node below it
+([`memory-pool.md`](memory-pool.md#distribution-policy) § Distribution
+policy): memmgr refuses the registration with `LIMIT`.
 Without `REGISTER_MAX` the node has no max, and only its ancestors and the
 system reserve limit it. memmgr refuses a reserve node under a parent outside
 the reserve; whether a creator may ask for a reserve child, and what max it
@@ -465,6 +468,7 @@ to record alongside the cap and forward in the eventual `PROCESS_DIED`.
 | 5 | `UNAUTHORIZED` | Caller is not procmgr |
 | 6 | `TOO_MANY_PROCESSES` | The tracking table could not take a new entry (its record node, its budget node or, with `REGISTER_NODE_HANDLE`, its handle state could not be allocated: system RAM exhausted), the badge or key draw failed, or a reply cap could not be derived |
 | 7 | `LABEL_VERSION_MISMATCH` | `data[0]` is not memmgr's `MEMMGR_LABELS_VERSION` |
+| 8 | `LIMIT` | The parent node is already `MAX_NODE_DEPTH` deep |
 
 ### Label 4: `PROCESS_DIED`
 
@@ -1128,7 +1132,7 @@ state, so no unnamed sub-node is left behind.
 | 3 | `QUOTA` | The node, its handle state or its index entry could not be allocated (system RAM exhausted), the charge of the sub-node's slots would leave fewer free pages than the growth floor, the key draw failed, or the handle could not be derived |
 | 4 | `INVALID_ARGUMENT` | The handle's key names no handle state, or its owner holds no record; `data[1]` sets a bit other than `SUB_NODE_RESERVE`; or it sets `SUB_NODE_RESERVE` with `max_pages` `u64::MAX` or under a node outside the reserve |
 | 5 | `UNAUTHORIZED` | The badge is not a node handle, or is a charge-only one |
-| 8 | `LIMIT` | The charge of the sub-node's slots would take the subtree of the handle's node, or of an ancestor, over its max |
+| 8 | `LIMIT` | The charge of the sub-node's slots would take the subtree of the handle's node, or of an ancestor, over its max; or the handle's node is already `MAX_NODE_DEPTH` (256) deep ([memory-pool.md](memory-pool.md#distribution-policy) § Distribution policy) |
 
 ### Label 16: `NODE_QUERY_USAGE`
 

@@ -481,8 +481,10 @@ pub fn read_module(
 /// ([`process_table::fs_reads::fs_refusal`]); `IO_ERROR` when the session or
 /// the open fails otherwise, a read fails, is unanswered, or returns no bytes, ends before
 /// `len` bytes, or names a range past the page it lends; [`ImageBuffer`]'s
-/// code when the buffer cannot be had, and `OUT_OF_MEMORY` when memmgr
-/// cannot make the session's node.
+/// code when the buffer cannot be had; and, when memmgr does not make the
+/// session's node, `LIMIT` for its `LIMIT` (a max, or the account's node
+/// already `memmgr_labels::MAX_NODE_DEPTH` deep) and `OUT_OF_MEMORY` for
+/// any other refusal.
 pub fn read_file(
     self_aspace: u64,
     node_cap: u64,

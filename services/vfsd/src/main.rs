@@ -123,24 +123,50 @@ pub struct VfsdCaps
 // log_ep and procmgr_ep arrive via `ProcessInfo`/`StartupInfo`, not through
 // this protocol.
 
+/// Pull vfsd's bootstrap caps and boot device record from init. Every failure
+/// is logged at error before `None` is returned, so the caller ends the process
+/// through `ipc::setup_failure::exit` with nothing more to log.
 fn bootstrap_caps(info: &std::os::seraph::StartupInfo, ipc_buf: *mut u64) -> Option<VfsdCaps>
 {
     if info.creator_endpoint == 0
     {
+        std::os::seraph::log!(error: "no creator endpoint");
         return None;
     }
     // SAFETY: ipc_buf is the registered IPC buffer page.
-    let round1 = unsafe { ipc::bootstrap::request_round(info.creator_endpoint, ipc_buf) }.ok()?;
+    let round1 = unsafe { ipc::bootstrap::request_round(info.creator_endpoint, ipc_buf) }
+        .inspect_err(|e| std::os::seraph::log!(error: "bootstrap round refused, label={e:#x}"))
+        .ok()?;
     if round1.cap_count < 2 || round1.done
     {
+        std::os::seraph::log!(
+            error: "bootstrap round 1 malformed, caps={} done={}",
+            round1.cap_count,
+            round1.done
+        );
         return None;
     }
-    let boot_device =
-        ipc::vfsd_bootstrap::BootDevice::from_words(round1.data.get(..round1.data_words)?)?;
+    let Some(boot_device) = round1
+        .data
+        .get(..round1.data_words)
+        .and_then(ipc::vfsd_bootstrap::BootDevice::from_words)
+    else
+    {
+        std::os::seraph::log!(error: "boot device record malformed");
+        return None;
+    };
     // SAFETY: ipc_buf is the registered IPC buffer page.
-    let round2 = unsafe { ipc::bootstrap::request_round(info.creator_endpoint, ipc_buf) }.ok()?;
+    let round2 = unsafe { ipc::bootstrap::request_round(info.creator_endpoint, ipc_buf) }
+        .inspect_err(|e| std::os::seraph::log!(error: "bootstrap round refused, label={e:#x}"))
+        .ok()?;
     if round2.cap_count < 1 || !round2.done || round2.data_words < 1 || round2.data[0] == 0
     {
+        std::os::seraph::log!(
+            error: "fatfs module round malformed, caps={} done={} words={}",
+            round2.cap_count,
+            round2.done,
+            round2.data_words
+        );
         return None;
     }
 
@@ -312,10 +338,11 @@ fn main() -> !
         )
     };
 
+    // `bootstrap_caps` has logged why it failed.
     let Some(mut caps) = bootstrap_caps(info, ipc_buf)
     else
     {
-        syscall::thread_exit();
+        ipc::setup_failure::exit();
     };
 
     std::os::seraph::log!("starting");

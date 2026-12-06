@@ -85,10 +85,11 @@ fn main() -> !
     declare_no_core(info.procmgr_endpoint, ipc_buf);
     refuse_translatable_aspace(info.self_aspace);
 
+    // `bootstrap_caps` has logged why it failed.
     let Some(mut caps) = caps::bootstrap_caps(info, ipc_buf)
     else
     {
-        syscall::thread_exit();
+        ipc::setup_failure::exit();
     };
 
     std::os::seraph::log!(

@@ -122,10 +122,21 @@ and the counters change only under the CSpace spinlock, while the derivation lin
 slots changes only under the global derivation write lock (which reaches any registered CSpace's
 slots via registry lookup without taking its spinlock — see Derivation Tree below). Paths crossing
 the families hold the derivation lock outermost, then the spinlock. Every field of the `CSpace`
-and of a slot is an atomic (the lock's own state aside), written and read Relaxed where a lock
-orders it, so the `CSpace` and its slots are shared only through shared references and every
-method takes `&self`: a lockless reader and a lock holder never hold a `&` and a `&mut` to the
-same memory at once.
+and of a slot is an atomic (the lock's own state aside), so the `CSpace` and its slots are shared
+only through shared references and every method takes `&self`: a lockless reader and a lock holder
+never hold a `&` and a `&mut` to the same memory at once, and no field is a bare one that a lock
+owns. What serialises each:
+
+| Field | Serialised by |
+|---|---|
+| `direct`, `indirect`, `double`, `triple` and the directory pages' entries | the spinlock for their one write each (Release); read lock-free with Acquire |
+| `next_leaf`, `allocated_slots`, `free_head`, `free_tail`, `free_count` | the spinlock (Relaxed loads and stores, under it) |
+| `pool_exhaustions` | none: a Relaxed diagnostic counter |
+| `kobj` | written once after construction, before the `CSpace` is shared |
+| `draining` | the derivation write lock ([§ Teardown Drain](#teardown-drain)) |
+| a slot's header word | its fill and free under the spinlock, the in-flight pin under the derivation write lock, and the lookups' read sections ([§ Lockless Lookup](#lockless-lookup)) |
+| a slot's badge and object | the spinlock: written only by a fill or a free |
+| a slot's derivation links | the derivation write lock on an occupied slot, the spinlock on a `Null` one (the free list) |
 
 A syscall that uses the object a handle names resolves the handle through `syscall::pin_slot` (or
 `lookup_cap`, its single-type form): it reads the slot's tag, generation, rights, badge, and object
@@ -1848,7 +1859,6 @@ Path, and
 [Syscall Interface Specification](syscalls.md),
 [core/ktest/README.md](../../ktest/README.md),
 [Capability Model](../../../docs/capability-model.md),
-[Coding Standards](../../../docs/coding-standards.md),
 [Fault Handling](../../../docs/fault-handling.md), [IPC Design](../../../docs/ipc-design.md),
 [Process Lifecycle](../../../docs/process-lifecycle.md),
 [init Bootstrap Stages](../../../services/init/docs/bootstrap.md)

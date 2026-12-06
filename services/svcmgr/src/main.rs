@@ -63,6 +63,7 @@ use std::os::seraph::{StartupInfo, startup_info};
 use svcmgr_defs::DeathTag;
 use svcmgr_defs::drivers_dir;
 use svcmgr_defs::held_lines::{Hangs, KillOf, Line, SinkHeld};
+use svcmgr_defs::launch_retry;
 use svcmgr_defs::memory_wait::{MemoryWaits, Timer, Waiters, Wake};
 use svcmgr_defs::serial_clients::{Release, SINK_OPEN_BOUND_MS, Step, shorter_timeout};
 use svcmgr_defs::sink_watch::{
@@ -759,7 +760,9 @@ pub struct SvcmgrState
     pub deferred: Option<definitions::reconcile::Deferred>,
     /// A graceful shutdown [`initiate_graceful_shutdown`] held until the
     /// serial clients have launched, since no shutdown actuator was recorded
-    /// while they waited (`svcmgr_defs::serial_clients::shutdown_waits_for_release`).
+    /// while they waited (`svcmgr_defs::serial_clients::shutdown_waits_for_release`),
+    /// or until the shutdown actuator's first launch no longer waits to be
+    /// retried or held (`svcmgr_defs::launch_retry`).
     pub shutdown_held: bool,
 }
 
@@ -1093,7 +1096,7 @@ fn kill_hung_sink(state: &mut SvcmgrState, ctx: &restart::RestartCtx, kill: Kill
 }
 
 /// The main loop's wait timeout in milliseconds (0: none), the shortest of
-/// its three timers; `None` when one of them was due and has been handled, so
+/// its four timers; `None` when one of them was due and has been handled, so
 /// the loop goes round again before it waits.
 ///
 /// - The retry timer of the restarts that wait for memory
@@ -1101,6 +1104,9 @@ fn kill_hung_sink(state: &mut SvcmgrState, ctx: &restart::RestartCtx, kill: Kill
 ///   no stream of requests holds a timed retry off, and with no restart
 ///   waiting, or no level read and the log sink's not among them, it is off,
 ///   so svcmgr makes no idle wake-up.
+/// - The launch retries (`svcmgr_defs::launch_retry::poll`): each keeps the
+///   time it falls due at across every wake, so no stream of requests holds
+///   one off, and with none waiting it is off.
 /// - The serial clients' wait for the log sink's signal: its bound and an
 ///   absent log sink are read before every wait, the signal on its badge, or
 ///   the console writers' bit svcmgr cleared before a log-sink start.
@@ -1122,6 +1128,16 @@ fn wait_timeout(state: &mut SvcmgrState, ctx: &restart::RestartCtx) -> Option<u6
         Timer::Due =>
         {
             retry_memory_waits(state, ctx, Wake::Timer);
+            return None;
+        }
+    };
+    let launch_ms = match launch_retry::poll(launch_retries(state), now_ns())
+    {
+        Timer::Off => 0,
+        Timer::Wait { ms } => ms,
+        Timer::Due =>
+        {
+            retry_launches(state, ctx);
             return None;
         }
     };
@@ -1151,9 +1167,67 @@ fn wait_timeout(state: &mut SvcmgrState, ctx: &restart::RestartCtx) -> Option<u6
         }
     };
     Some(shorter_timeout(
-        shorter_timeout(memory_ms, sink_open_ms),
+        shorter_timeout(shorter_timeout(memory_ms, launch_ms), sink_open_ms),
         watch_ms,
     ))
+}
+
+/// The retries every launch that waits in the launch retry waits for
+/// (`svcmgr_defs::launch_retry`): the restarts' and the first launches'.
+fn launch_retries(state: &SvcmgrState) -> impl Iterator<Item = &launch_retry::LaunchRetry>
+{
+    state
+        .table
+        .services
+        .iter()
+        .filter_map(|svc| svc.launch_retry.as_ref().map(|r| &r.retry))
+        .chain(state.table.launch_retries())
+}
+
+/// Make every launch retry due now (`svcmgr_defs::launch_retry`): the
+/// restarts' (`restart::retry_launch`), then the first launches', and the
+/// launches held behind them that it releases
+/// (`definitions::reconcile::retry_launches`), routing each outcome as a
+/// death's: an unrecoverable one starts the graceful shutdown once every retry
+/// is made, as does a shutdown held while the shutdown actuator's first launch
+/// waited, once it no longer waits.
+fn retry_launches(state: &mut SvcmgrState, ctx: &restart::RestartCtx)
+{
+    let now = now_ns();
+    let mut unrecoverable = false;
+    for idx in 0..state.table.services.len()
+    {
+        let SvcmgrState {
+            table, registry, ..
+        } = state;
+        let (Some(entry), Ok(slot)) = (table.services.get_mut(idx), u32::try_from(idx))
+        else
+        {
+            continue;
+        };
+        let recipe = table.recipes.get(idx).and_then(Option::as_ref);
+        if restart::retry_launch(entry, ctx, slot, recipe, registry, now)
+            == Some(restart::DeathOutcome::Unrecoverable)
+        {
+            unrecoverable = true;
+        }
+    }
+    let reconciled = definitions::reconcile::retry_launches(
+        &mut state.pending,
+        &mut state.table,
+        ctx,
+        &mut state.registry,
+        now,
+    );
+    let held = state.shutdown_held && state.deferred.is_none() && !state.table.actuator_waits();
+    if held
+    {
+        state.shutdown_held = false;
+    }
+    if unrecoverable || held || reconciled == definitions::reconcile::Reconciled::Unrecoverable
+    {
+        initiate_graceful_shutdown(state, ctx);
+    }
 }
 
 /// Which services wait for memory to restart: none, some, or the log sink
@@ -1282,7 +1356,7 @@ fn release_serial_clients(state: &mut SvcmgrState, ctx: &restart::RestartCtx, re
         ),
     }
     let reconciled = definitions::reconcile::launch_deferred(
-        &deferred,
+        deferred,
         &mut state.pending,
         &mut state.table,
         ctx,
@@ -1854,7 +1928,10 @@ pub(crate) fn substrate_alive(state: &SvcmgrState) -> bool
 ///
 /// While serial clients wait to launch and no actuator is recorded, the
 /// actuator may be one of them: the shutdown is held, logged, and started once
-/// they have launched ([`finish_reconciliation`]).
+/// they have launched ([`finish_reconciliation`]). While the actuator's first
+/// launch waits to be retried, or is held behind a launch that does
+/// (`svcmgr_defs::launch_retry`), the shutdown is held, logged, and started
+/// once it no longer waits ([`retry_launches`]).
 fn initiate_graceful_shutdown(state: &mut SvcmgrState, ctx: &restart::RestartCtx)
 {
     if svcmgr_defs::serial_clients::shutdown_waits_for_release(
@@ -1865,6 +1942,15 @@ fn initiate_graceful_shutdown(state: &mut SvcmgrState, ctx: &restart::RestartCtx
         if !state.shutdown_held
         {
             crate::log!("graceful shutdown held until the serial clients launch");
+        }
+        state.shutdown_held = true;
+        return;
+    }
+    if state.table.shutdown_actuator.is_none() && state.table.actuator_waits()
+    {
+        if !state.shutdown_held
+        {
+            crate::log!("graceful shutdown held until the shutdown actuator launches");
         }
         state.shutdown_held = true;
         return;

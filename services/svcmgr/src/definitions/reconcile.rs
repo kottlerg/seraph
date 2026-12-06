@@ -22,7 +22,11 @@
 //!    service (it binds death-notification before `START_PROCESS`, whatever
 //!    the `restart` policy), then persist a `ServiceEntry`. A service that
 //!    died during its bootstrap rounds has its death routed at once, by its restart policy
-//!    (`restart::handle_death`), before the next recipe is launched.
+//!    (`restart::handle_death`), before the next recipe is launched. A
+//!    launch whose create fails because the binary was not read waits to be
+//!    retried, its slot reserved, and each recipe a seed of which names a
+//!    name it provides is held behind it ([`retry_launches`],
+//!    `svcmgr_defs::launch_retry`).
 //! 3. **Registered without definition** — log a hard error and refuse
 //!    to bind. svcmgr cannot restart what it has no recipe for; this
 //!    is a configuration error.
@@ -38,12 +42,14 @@
 use super::parse::parse;
 use super::{Definition, NamespaceShape, RestartPolicy, SERVICES_DIR, launch, shutdown_actuator};
 use svcmgr_defs::DeathTag;
+use svcmgr_defs::launch_retry::{LAUNCH_RETRY_LIMIT, LaunchRetry, first_released, held_by};
+use svcmgr_defs::memory_wait::CreateFailure;
 use svcmgr_defs::serial_clients::SinkOpenWait;
 use svcmgr_endowment::SubstrateObserver;
 
 use crate::config::IndexedDir;
 use crate::endowed_servers;
-use crate::restart::{DeathOutcome, RestartCtx, bind_fault_observer, handle_death};
+use crate::restart::{DeathOutcome, RestartCtx, bind_fault_observer, handle_death, not_read_retry};
 use crate::service::{
     POLICY_ALWAYS, POLICY_NEVER, POLICY_ON_FAILURE, RestartRecipe, ServiceEntry, try_string,
 };
@@ -104,12 +110,20 @@ pub struct ShutdownActuator
 ///
 /// A slot is never reused, so its index names one service in every death
 /// post for svcmgr's lifetime ([`DeathTag`]); a launch that fails leaves its
-/// reserved slot inactive. Both vectors grow on the heap with no fixed count.
+/// reserved slot inactive, and a launch that waits to be retried keeps its
+/// slot reserved and inactive meanwhile. Both vectors grow on the heap with no
+/// fixed count.
 pub struct ServiceTable
 {
     pub services: Vec<ServiceEntry>,
-    /// `None` for a slot with no recipe (a reserved slot whose launch failed).
+    /// `None` for a slot with no recipe (a reserved slot whose launch failed
+    /// or waits to be retried).
     pub recipes: Vec<Option<RestartRecipe>>,
+    /// The first launches that wait, in launch order: to be retried, their
+    /// create having failed because the binary was not read, or held behind
+    /// such a launch (`svcmgr_defs::launch_retry`). Grows on the heap with no
+    /// fixed count; one entry per recipe at most.
+    launches: Vec<PendingLaunch>,
     /// `None` when no recipe declares one, or the declaring service's
     /// supervised entry did not land; graceful shutdown is then impossible.
     pub shutdown_actuator: Option<ShutdownActuator>,
@@ -122,8 +136,44 @@ impl ServiceTable
         Self {
             services: Vec::new(),
             recipes: Vec::new(),
+            launches: Vec::new(),
             shutdown_actuator: None,
         }
+    }
+
+    /// The retries the first launches that wait to be retried wait for.
+    pub fn launch_retries(&self) -> impl Iterator<Item = &LaunchRetry>
+    {
+        self.launches
+            .iter()
+            .filter_map(|l| l.retry.as_ref().map(|r| &r.retry))
+    }
+
+    /// Whether the recognised shutdown actuator's first launch waits, to be
+    /// retried or held.
+    pub fn actuator_waits(&self) -> bool
+    {
+        self.launches
+            .iter()
+            .any(|l| l.role == launch::Role::ShutdownActuator)
+    }
+
+    /// Add `launch` after the launches that wait. When the heap cannot grow
+    /// the list the launch is given up, logged, its slot, when it reserved
+    /// one, left inactive.
+    fn hold(&mut self, launch: PendingLaunch)
+    {
+        if self.launches.try_reserve(1).is_err()
+        {
+            crate::log!(
+                warn: "no memory to hold the launch of {}",
+                launch.def.name
+            );
+            crate::log!(error: "launch failed: {}", launch.def.name);
+            return;
+        }
+        // Within the slot reserved above, so the push cannot grow.
+        self.launches.push(launch);
     }
 
     /// Reserve the next slot, inactive, and return its index and the death
@@ -148,6 +198,29 @@ impl ServiceTable
         *self.recipes.get_mut(idx)? = Some(recipe);
         Some(())
     }
+}
+
+/// A first launch that waits: its create failed because the service's binary
+/// was not read and it waits to be retried, or a seed of it names a name such
+/// a launch before it provides and it is held behind that launch
+/// (`svcmgr_defs::launch_retry`).
+pub struct PendingLaunch
+{
+    def: Definition,
+    role: launch::Role,
+    /// The retry it waits for and the slot its first attempt reserved;
+    /// `None` for a held launch, which has reserved none.
+    retry: Option<FirstRetry>,
+}
+
+/// The retry a first launch waits for, and the slot and death tag its first
+/// attempt reserved, which every retry launches into.
+#[derive(Clone, Copy)]
+struct FirstRetry
+{
+    idx: usize,
+    tag: DeathTag,
+    retry: LaunchRetry,
 }
 
 /// How a reconciliation left the system: whether the death of a service that
@@ -314,8 +387,10 @@ pub fn reconcile_and_launch(
     // One actuator, the first declaration in launch order; any later one is
     // a configuration error, launched as an ordinary service.
     let actuator = shutdown_actuator(&defs);
+    let clients_deferred = deferred_from < defs.len();
+    // The recipes launched now leave `defs`, which keeps the serial clients.
     let reconciled = launch_defs(
-        defs.get(..deferred_from).unwrap_or_default(),
+        defs.drain(..deferred_from),
         actuator,
         pending,
         table,
@@ -326,26 +401,24 @@ pub fn reconcile_and_launch(
     // when that recipe launches, so the orphans are reported once every
     // recipe has launched: here when none is deferred, otherwise at the end
     // of `launch_deferred`.
-    if deferred_from >= defs.len()
+    if !clients_deferred
     {
         report_orphans(pending);
     }
-    let deferred = (deferred_from < defs.len()).then(|| Deferred {
+    let deferred = clients_deferred.then(|| Deferred {
         defs,
-        from: deferred_from,
-        actuator,
+        actuator: actuator.and_then(|a| a.checked_sub(deferred_from)),
         wait: SinkOpenWait::new(crate::now_ns()),
     });
     Ok((reconciled, deferred))
 }
 
 /// The serial clients a reconciliation leaves to launch once the log sink has
-/// opened its console writers (`svcmgr_defs::serial_clients`): the parsed
-/// recipes in launch order, those from `from` on not yet launched.
+/// opened its console writers (`svcmgr_defs::serial_clients`): their parsed
+/// recipes, in launch order.
 pub struct Deferred
 {
     defs: Vec<Definition>,
-    from: usize,
     /// The index in `defs` of the recognised shutdown actuator.
     actuator: Option<usize>,
     /// svcmgr's wait for the log sink's signal, which its main loop polls.
@@ -357,7 +430,7 @@ pub struct Deferred
 /// them ([`launch_defs`]), then report the pending registrations no recipe
 /// consumed ([`report_orphans`]), every recipe having launched.
 pub fn launch_deferred(
-    deferred: &Deferred,
+    deferred: Deferred,
     pending: &mut [PendingRegistration],
     table: &mut ServiceTable,
     ctx: &RestartCtx,
@@ -365,8 +438,8 @@ pub fn launch_deferred(
 ) -> Reconciled
 {
     let reconciled = launch_defs(
-        deferred.defs.get(deferred.from..).unwrap_or_default(),
-        deferred.actuator.and_then(|a| a.checked_sub(deferred.from)),
+        deferred.defs.into_iter(),
+        deferred.actuator,
         pending,
         table,
         ctx,
@@ -376,13 +449,18 @@ pub fn launch_deferred(
     reconciled
 }
 
-/// Route each of `defs`, in order, to the bind-only or launch path
-/// ([`handle_definition`]), `actuator` being the index among them of the
+/// Route each of `defs`, in launch order, to the bind-only or launch path
+/// ([`start_definition`]), `actuator` being the index among them of the
 /// recognised shutdown actuator, which is recorded once its entry lands; a
-/// later declaration of one is logged and ignored. Reports whether a death
-/// routed meanwhile was unrecoverable.
+/// later declaration of one is logged and ignored. A definition svcmgr
+/// launches, not a bind-only one, a seed of which names a name provided by a
+/// launch of [`ServiceTable::launches`], one that waits to be retried or is
+/// held itself, is held behind it
+/// (`svcmgr_defs::launch_retry::held_by`) and launched once no launch before
+/// it holds it ([`release_held`]). Reports whether a death routed meanwhile
+/// was unrecoverable.
 fn launch_defs(
-    defs: &[Definition],
+    defs: impl Iterator<Item = Definition>,
     actuator: Option<usize>,
     pending: &mut [PendingRegistration],
     table: &mut ServiceTable,
@@ -391,7 +469,7 @@ fn launch_defs(
 ) -> Reconciled
 {
     let mut reconciled = Reconciled::Running;
-    for (i, def) in defs.iter().enumerate()
+    for (i, def) in defs.enumerate()
     {
         let role = if Some(i) == actuator
         {
@@ -401,24 +479,131 @@ fn launch_defs(
         {
             launch::Role::Ordinary
         };
-        let slot = handle_definition(def, role, pending, table, ctx, registry, &mut reconciled);
-        if let Some(provided) = &def.shutdown_actuator
+        if role == launch::Role::Ordinary && def.shutdown_actuator.is_some()
         {
-            if Some(i) == actuator
-            {
-                record_shutdown_actuator(table, &def.name, provided.badge, slot);
-            }
-            else
-            {
-                crate::log!(
-                    warn: "second shutdown_actuator ignored: {}",
-                    def.name
-                );
-            }
+            crate::log!(
+                warn: "second shutdown_actuator ignored: {}",
+                def.name
+            );
+        }
+        // A bind-only entry launches nothing, so no provider holds it.
+        let bind_only = pending.iter().any(|p| !p.consumed && p.matches(&def.name));
+        let holder = if bind_only
+        {
+            None
+        }
+        else
+        {
+            table
+                .launches
+                .iter()
+                .find(|l| held_by(&def, [&l.def]).is_some())
+        };
+        if let Some(holder) = holder
+        {
+            crate::log!("{}: launch held, provider={}", def.name, holder.def.name);
+            table.hold(PendingLaunch {
+                def,
+                role,
+                retry: None,
+            });
+            continue;
+        }
+        if let Some(waits) =
+            start_definition(def, role, pending, table, ctx, registry, &mut reconciled)
+        {
+            table.hold(waits);
         }
     }
 
     reconciled
+}
+
+/// Make again every first launch of [`ServiceTable::launches`] whose retry is
+/// due at `now_ns` ([`attempt_launch`]), into the slot its first attempt
+/// reserved, then launch each held launch that no launch before it holds any
+/// longer ([`release_held`]). A launch whose binary is again not read waits
+/// in its place for its next retry. Reports whether a death routed meanwhile
+/// was unrecoverable.
+pub fn retry_launches(
+    pending: &mut [PendingRegistration],
+    table: &mut ServiceTable,
+    ctx: &RestartCtx,
+    registry: &mut registry::Registry,
+    now_ns: u64,
+) -> Reconciled
+{
+    let mut reconciled = Reconciled::Running;
+    let mut i = 0;
+    while let Some(launch) = table.launches.get(i)
+    {
+        let Some(FirstRetry { idx, tag, retry }) = launch.retry.filter(|r| r.retry.due(now_ns))
+        else
+        {
+            i = i.saturating_add(1);
+            continue;
+        };
+        let launch = table.launches.remove(i);
+        crate::log!(
+            debug: "{}: launch retried, retry={} limit={LAUNCH_RETRY_LIMIT}",
+            launch.def.name,
+            retry.retry()
+        );
+        let at = Attempt {
+            idx,
+            tag,
+            made: retry.retry(),
+        };
+        if let Some(waits) = attempt_launch(
+            launch.def,
+            launch.role,
+            at,
+            table,
+            ctx,
+            registry,
+            &mut reconciled,
+        )
+        {
+            // In the room the removal left, so the insert cannot grow.
+            table.launches.insert(i, waits);
+            i = i.saturating_add(1);
+        }
+    }
+    release_held(pending, table, ctx, registry, &mut reconciled);
+    reconciled
+}
+
+/// Launch, in launch order, each held launch of [`ServiceTable::launches`]
+/// that no launch before it holds any longer
+/// (`svcmgr_defs::launch_retry::first_released`): the provider it was held
+/// behind launched, or that provider's retries were given up and its seed
+/// from it is unresolved, as any seed of a provider whose launch failed is.
+/// A released launch whose binary is not read waits in its place.
+fn release_held(
+    pending: &mut [PendingRegistration],
+    table: &mut ServiceTable,
+    ctx: &RestartCtx,
+    registry: &mut registry::Registry,
+    reconciled: &mut Reconciled,
+)
+{
+    while let Some(j) = first_released(&table.launches, |l| &l.def, |l| l.retry.is_none())
+    {
+        let launch = table.launches.remove(j);
+        if let Some(waits) = start_definition(
+            launch.def,
+            launch.role,
+            pending,
+            table,
+            ctx,
+            registry,
+            reconciled,
+        )
+        {
+            // In the room the removal left, so the insert cannot grow.
+            table.launches.insert(j, waits);
+        }
+    }
 }
 
 /// Read and parse the recipe file of each of `entries`, `.svc` file names
@@ -508,31 +693,22 @@ fn record_shutdown_actuator(
     }
 }
 
-/// Route one parsed `Definition` to the bind-only or launch path. Returns
-/// the service-table slot of the entry it recorded, or `None` for one that
-/// did not land. `role` marks the
+/// Route one parsed `Definition` to the bind-only or launch path, and record
+/// the shutdown actuator once its entry lands (`role`). `role` marks the
 /// recognised shutdown actuator: a supervised launch of it, and each restart,
 /// is created pinned and carries the receive-only derivation of the
-/// core-death queue (`launch::launch`).
-///
-/// A supervised service that died during its bootstrap rounds
-/// (`launch::Launched::died`) is recorded as launched, then its death is
-/// routed as any death is, by its restart policy, budget and `critical` flag
-/// ([`handle_death`]); an unrecoverable outcome is set in `reconciled`.
-/// Routed here, not left to the death queues, so a log sink that died is
-/// restarted before svcmgr's next lines and a restart's instance runs before
-/// the services launched after it. The death posts of the dead instance carry
-/// an instance already routed, and are dropped. A service that died so is
-/// logged at once ([`log_boot_death`]).
-fn handle_definition(
-    def: &Definition,
+/// core-death queue (`launch::launch`). Returns the launch, to wait in
+/// [`ServiceTable::launches`] for its retry, when its create failed because
+/// its binary was not read ([`attempt_launch`]); `None` otherwise.
+fn start_definition(
+    def: Definition,
     role: launch::Role,
     pending: &mut [PendingRegistration],
     table: &mut ServiceTable,
     ctx: &RestartCtx,
     registry: &mut registry::Registry,
     reconciled: &mut Reconciled,
-) -> Option<usize>
+) -> Option<PendingLaunch>
 {
     // Match against pending registrations parked from init's
     // handover endowment.
@@ -546,7 +722,9 @@ fn handle_definition(
         // its address space is observed through. Bind happens after the fact
         // (the thread has been running since its bootstrap spawn);
         // `bind_only` states why a death in that window is still delivered.
-        return bind_only(def, slot, table, ctx);
+        let idx = bind_only(&def, slot, table, ctx);
+        record_actuator(&def, role, table, idx);
+        return None;
     }
 
     // Not registered by init → svcmgr launches it.
@@ -561,7 +739,8 @@ fn handle_definition(
     // On launch failure the slot is "burned" (stays at default,
     // active=false); dispatch_deaths' `!active` guard skips it. Slots are
     // never reused, so a burned slot costs one heap entry; healthy boots
-    // never burn.
+    // never burn. A launch that waits to be retried keeps its slot reserved,
+    // inactive, until it lands or fails.
     //
     // The correlator is deliberately the service-table index and the
     // instance (`DeathTag`), not a randomized value (#249): it is opaque to
@@ -576,25 +755,81 @@ fn handle_definition(
             warn: "no memory for {}'s service-table slot",
             def.name
         );
+        record_actuator(&def, role, table, None);
         return None;
     };
+    let at = Attempt { idx, tag, made: 0 };
+    attempt_launch(def, role, at, table, ctx, registry, reconciled)
+}
 
+/// Which attempt of a first launch [`attempt_launch`] makes: the slot
+/// `idx` reserved for it and the death tag `tag` of its first instance,
+/// and `made`, 0 for the launch itself and `n` for its retry `n`.
+#[derive(Clone, Copy)]
+struct Attempt
+{
+    idx: usize,
+    tag: DeathTag,
+    made: u32,
+}
+
+/// Make attempt `at` of the launch of `def` into its reserved slot, and
+/// record the shutdown actuator once its entry lands (`role`). Returns the
+/// launch, to wait in [`ServiceTable::launches`] for its next retry, when its
+/// create failed because its binary was not read and its retries are not
+/// given up (`svcmgr_defs::launch_retry`); `None` otherwise: the service
+/// launched, or its launch failed, logged, its slot left inactive.
+///
+/// A supervised service that died during its bootstrap rounds
+/// (`launch::Launched::died`) is recorded as launched, then its death is
+/// routed as any death is, by its restart policy, budget and `critical` flag
+/// ([`handle_death`]); an unrecoverable outcome is set in `reconciled`.
+/// Routed here, not left to the death queues, so a log sink that died is
+/// restarted before svcmgr's next lines and a restart's instance runs before
+/// the services launched after it. The death posts of the dead instance carry
+/// an instance already routed, and are dropped. A service that died so is
+/// logged at once ([`log_boot_death`]).
+fn attempt_launch(
+    def: Definition,
+    role: launch::Role,
+    at: Attempt,
+    table: &mut ServiceTable,
+    ctx: &RestartCtx,
+    registry: &mut registry::Registry,
+    reconciled: &mut Reconciled,
+) -> Option<PendingLaunch>
+{
+    let Attempt { idx, tag, made } = at;
     // Build the entry before launching, so a heap that cannot hold its name
     // and paths launches nothing rather than an instance svcmgr could not
     // supervise.
-    let (Some(mut entry), Some(mut recipe)) = (build_entry(def), recipe_from(def))
+    let (Some(mut entry), Some(mut recipe)) = (build_entry(&def), recipe_from(&def))
     else
     {
         crate::log!(warn: "no memory for {}'s entry", def.name);
+        record_actuator(&def, role, table, None);
         return None;
     };
     recipe.shutdown_actuator = role == launch::Role::ShutdownActuator;
 
-    let Some(launched) = launch::launch(def, ctx, registry, tag, role)
-    else
+    let launched = match launch::launch(&def, ctx, registry, tag, role)
     {
-        crate::log!(error: "launch failed: {}", def.name);
-        return None;
+        Ok(launched) => launched,
+        Err(failure) =>
+        {
+            if failure == CreateFailure::NotRead
+                && let Some(retry) = not_read_retry(&def.name, made)
+            {
+                return Some(PendingLaunch {
+                    def,
+                    role,
+                    retry: Some(FirstRetry { idx, tag, retry }),
+                });
+            }
+            crate::log!(error: "launch failed: {}", def.name);
+            record_actuator(&def, role, table, None);
+            return None;
+        }
     };
 
     entry.thread_cap = launched.thread_cap;
@@ -602,11 +837,15 @@ fn handle_definition(
     entry.provided_endpoint = launched.provided_endpoint;
     entry.node_handle = launched.node_handle;
     entry.launched = true;
-    table.install(idx, entry, recipe)?;
+    if table.install(idx, entry, recipe).is_none()
+    {
+        record_actuator(&def, role, table, None);
+        return None;
+    }
     if let Some(exit_reason) = launched.died
         && let Some(entry) = table.services.get_mut(idx)
     {
-        log_boot_death(def, exit_reason);
+        log_boot_death(&def, exit_reason);
         let recipe = table.recipes.get(idx).and_then(Option::as_ref);
         let outcome = match launched.not_destroyed
         {
@@ -618,7 +857,25 @@ fn handle_definition(
             *reconciled = Reconciled::Unrecoverable;
         }
     }
-    Some(idx)
+    record_actuator(&def, role, table, Some(idx));
+    None
+}
+
+/// Record `def` as the shutdown actuator when `role` marks it, `slot` being
+/// the slot of the entry its bind or launch recorded, `None` when none landed
+/// ([`record_shutdown_actuator`]).
+fn record_actuator(
+    def: &Definition,
+    role: launch::Role,
+    table: &mut ServiceTable,
+    slot: Option<usize>,
+)
+{
+    if role == launch::Role::ShutdownActuator
+        && let Some(provided) = &def.shutdown_actuator
+    {
+        record_shutdown_actuator(table, &def.name, provided.badge, slot);
+    }
 }
 
 /// Log the death of a service launched from `def` before its bootstrap

@@ -35,6 +35,7 @@ pub mod death_tag;
 pub mod drivers_dir;
 pub mod emergency;
 pub mod held_lines;
+pub mod launch_retry;
 pub mod memory_wait;
 pub mod parse;
 pub mod serial_clients;

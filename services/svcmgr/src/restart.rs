@@ -26,13 +26,14 @@ use crate::definitions::launch::{
     serve_boot_slots,
 };
 use crate::definitions::{build_blob, cwd_rights};
-use crate::service::{POLICY_ALWAYS, POLICY_ON_FAILURE, RestartRecipe, ServiceEntry};
+use crate::service::{POLICY_ALWAYS, POLICY_ON_FAILURE, RestartRecipe, RestartRetry, ServiceEntry};
 use ipc::bootstrap::{RoundEnd, ServeFailure};
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
 use std::os::seraph::process::ArgvEnvCap;
 use svcmgr_defs::DeathTag;
 use svcmgr_defs::boot_round::{HungInBootstrap, round_deadline_ns};
 use svcmgr_defs::held_lines::{Down, Hangs, HeldLines, KillOf, Line, Service, SinkHeld};
+use svcmgr_defs::launch_retry::{LAUNCH_RETRY_LIMIT, LaunchRetry};
 use svcmgr_defs::memory_wait::{CreateFailure, MemoryWait, MemoryWaits, Refused, Retry, WaitPath};
 use svcmgr_defs::sink_watch::{
     Destroy, Hang, HungLine, InitLogd, KillLines, Killed, Kind, SINK_DESTROY_BOUND_MS, SinkStart,
@@ -59,6 +60,11 @@ pub enum DeathOutcome
     /// instance, and waits in the memory wait (`svcmgr_defs::memory_wait`),
     /// which [`retry_memory_wait`] retries.
     WaitingForMemory,
+    /// procmgr's create of the restart failed because the service's binary
+    /// was not read ([`CreateFailure::NotRead`]): the service is inactive,
+    /// holds no instance, and waits in the launch retry
+    /// (`svcmgr_defs::launch_retry`), which [`retry_launch`] retries.
+    WaitingForFile,
 }
 
 /// Result of a successful `CREATE_FROM_FILE` reply, shared by the
@@ -232,14 +238,14 @@ fn create_msg(
     Some(procmgr_labels::with_create_name(builder, label, path.as_bytes())?.build())
 }
 /// Walk svcmgr's root for `path`, then call procmgr `CREATE_FROM_FILE`.
-/// Returns the freshly created (suspended) process, or `None` (each arm
-/// logged) when the argv/env cap cannot be built
-/// (`std::os::seraph::process::ArgvEnvCap`: blobs past the argv/env region,
-/// which the `.svc` parser already refuses, or a run memmgr will not fund),
-/// the bootstrap-badge mint fails, svcmgr has no root cap, the walk fails,
-/// or the create call fails in transport, in procmgr, or with a reply short
-/// of its two caps. Every `None` arm releases the file and badged-creator caps it
-/// still holds, and the short-reply arm destroys the child procmgr created.
+/// Returns the freshly created (suspended) process, or the failure (each arm
+/// logged; [`CreateFailure::NotRead`] when the binary was not read) when the
+/// argv/env cap cannot be built (`std::os::seraph::process::ArgvEnvCap`:
+/// blobs past the argv/env region, which the `.svc` parser already refuses,
+/// or a run memmgr will not fund), the bootstrap-badge mint fails, svcmgr has
+/// no root cap, the walk fails, or the create call fails in transport, in
+/// procmgr, or with a reply short of its two caps. Every failed arm releases
+/// the file and badged-creator caps it still holds, and the short-reply arm destroys the child procmgr created.
 /// An error reply carries no handle to destroy and needs none: when procmgr
 /// created the child but the reply's cap transfer into svcmgr's `CSpace`
 /// failed, svcmgr receives `IPC_REPLY_TRANSFER_FAILED` with zero caps, and
@@ -271,25 +277,24 @@ pub fn walk_and_create_from_file(
     procmgr_ep: u64,
     bootstrap_ep: u64,
     ipc_buf: *mut u64,
-) -> Option<CreatedProcess>
+) -> Result<CreatedProcess, CreateFailure>
 {
-    match create_from_file(path, blobs, label_bits, procmgr_ep, bootstrap_ep, ipc_buf)
-    {
-        Ok(created) => Some(created),
-        Err(failure) =>
-        {
+    create_from_file(path, blobs, label_bits, procmgr_ep, bootstrap_ep, ipc_buf).inspect_err(
+        |&failure| {
             if failure == CreateFailure::OutOfMemory
             {
                 crate::log!(warn: "create: {path:?} refused for want of memory");
             }
-            None
-        }
-    }
+        },
+    )
 }
 
 /// [`walk_and_create_from_file`], telling a create procmgr refused with
-/// `OUT_OF_MEMORY` ([`CreateFailure::OutOfMemory`]) from every other failure,
-/// which the restart path decides on (`svcmgr_defs::memory_wait`).
+/// `OUT_OF_MEMORY` ([`CreateFailure::OutOfMemory`]), and one whose binary was
+/// not read ([`CreateFailure::NotRead`]: the walk answered an I/O error or
+/// did not answer in time, or procmgr replied `IO_ERROR`), from every other
+/// failure, which the restart path decides on (`svcmgr_defs::memory_wait`,
+/// `svcmgr_defs::launch_retry`).
 fn create_from_file(
     path: &str,
     blobs: StartupBlobs<'_>,
@@ -334,7 +339,7 @@ fn create_from_file(
         {
             crate::log!(warn: "create: NS_LOOKUP {path:?} failed: {e}");
             let _ = syscall::cap_delete(badged_creator);
-            return Err(CreateFailure::Other);
+            return Err(walk_failure(e.kind()));
         }
     };
 
@@ -416,10 +421,32 @@ fn create_from_file(
     })
 }
 
+/// The failure of a create whose walk to its binary failed with `kind`:
+/// [`CreateFailure::NotRead`] for an I/O error, the kind the walk answers for
+/// `NsError::IoError` (vfsd's bound on a call that falls through to the root
+/// filesystem among it) and for an error label it does not know, and for a
+/// call not answered in time; [`CreateFailure::Other`] for every other kind
+/// (a name not found, a permission denied, a server gone).
+fn walk_failure(kind: std::io::ErrorKind) -> CreateFailure
+{
+    if matches!(
+        kind,
+        std::io::ErrorKind::Other | std::io::ErrorKind::TimedOut
+    )
+    {
+        CreateFailure::NotRead
+    }
+    else
+    {
+        CreateFailure::Other
+    }
+}
+
 /// The failure a `CREATE_FROM_FILE` error reply labelled `label` is, the
-/// label logged unless it is `OUT_OF_MEMORY`. A refusal for want of memory
-/// is logged by the caller, once per create it decides and not on each timed
-/// retry of a memory wait, which at `CRITICAL` the retry limit does not
+/// label logged unless it is `OUT_OF_MEMORY`: [`CreateFailure::NotRead`]
+/// for `IO_ERROR`, procmgr's failed read of the file. A refusal for want of
+/// memory is logged by the caller, once per create it decides and not on each
+/// timed retry of a memory wait, which at `CRITICAL` the retry limit does not
 /// bound.
 fn create_refusal(label: u64) -> CreateFailure
 {
@@ -430,7 +457,14 @@ fn create_refusal(label: u64) -> CreateFailure
     else
     {
         crate::log!(warn: "create: CREATE_FROM_FILE returned {:#x}", label);
-        CreateFailure::Other
+        if label == procmgr_errors::IO_ERROR
+        {
+            CreateFailure::NotRead
+        }
+        else
+        {
+            CreateFailure::Other
+        }
     }
 }
 
@@ -721,9 +755,11 @@ impl RestartCtx
 ///
 /// A create procmgr refuses for want of memory moves the restart into the
 /// memory wait (`svcmgr_defs::memory_wait`), which [`retry_memory_wait`]
-/// retries, unless the service may not wait; every other failure ends the
-/// service down. The log sink's restart enters the wait on any failure of its
-/// create. `waited` is the log sink's wait when a retry of it made an instance
+/// retries, unless the service may not wait; a create that failed because
+/// the binary was not read moves it into the launch retry
+/// (`svcmgr_defs::launch_retry`), which [`retry_launch`] retries, unless it is
+/// the log sink's; every other failure ends the service down. The log sink's
+/// restart enters the wait on any failure of its create. `waited` is the log sink's wait when a retry of it made an instance
 /// that died during its bootstrap ([`retry_memory_wait`]): its death's held
 /// lines then name the death the wait restarted, count the instances that
 /// died since, and report the wait, and a further wait carries its count of
@@ -740,6 +776,9 @@ impl RestartCtx
 ///   recover. Caller must initiate the graceful-shutdown path (the
 ///   shutdown request through the shutdown actuator's declared name).
 /// * `WaitingForMemory` — the restart waits for memory, the service down
+///   meanwhile; the caller does nothing more.
+/// * `WaitingForFile` — the restart waits to make its create again, its
+///   binary not read (`svcmgr_defs::launch_retry`), the service down
 ///   meanwhile; the caller does nothing more.
 pub fn handle_death(
     svc: &mut ServiceEntry,
@@ -824,6 +863,10 @@ pub fn handle_death(
         if let Respawn::Failed(failure) = respawn
         {
             svc.active = false;
+            if failure == CreateFailure::NotRead && lines == DeathLines::Written
+            {
+                return restart_not_read(svc, ctx, registry, 0, exit_reason, held);
+            }
             let Some(mut wait) =
                 refused_create(ctx, Refused::Decided { exit_reason }, failure, recipe)
             else
@@ -994,6 +1037,153 @@ pub fn retry_memory_wait(
             Some(handle_death(
                 svc, reason, ctx, tag, recipe, registry, waited,
             ))
+        }
+    }
+}
+
+/// The retry that follows attempt `made` (0 for the launch or restart
+/// itself) of the create of `service`, refused because its binary was not
+/// read (`svcmgr_defs::launch_retry`), logged; `None`, logged, once the
+/// retries are given up. Shared by the first launch and the restart.
+pub(crate) fn not_read_retry(service: &str, made: u32) -> Option<LaunchRetry>
+{
+    let Some(retry) = LaunchRetry::after(made, crate::now_ns())
+    else
+    {
+        crate::log!(
+            warn: "{service}: binary not read after {LAUNCH_RETRY_LIMIT} retries"
+        );
+        return None;
+    };
+    crate::log!(
+        warn: "{service}: binary not read, retry={} limit={LAUNCH_RETRY_LIMIT} delay={} ms",
+        retry.retry(),
+        retry.delay_ms()
+    );
+    Some(retry)
+}
+
+/// The outcome of the restart of `svc` whose attempt `made` (0 for the
+/// restart itself) procmgr's create refused because the binary was not read,
+/// the death it restarts having exit reason `exit_reason`: the launch retry
+/// (`svcmgr_defs::launch_retry`), which [`retry_launch`] makes when it is
+/// due, or, once its retries are given up, the service permanently down, its
+/// lines `held`. Not for the log sink, whose restart waits on any failure in
+/// its memory wait.
+fn restart_not_read(
+    svc: &mut ServiceEntry,
+    ctx: &RestartCtx,
+    registry: &mut registry::Registry,
+    made: u32,
+    exit_reason: u64,
+    held: HeldLines,
+) -> DeathOutcome
+{
+    svc.active = false;
+    if let Some(retry) = not_read_retry(svc.name_str(), made)
+    {
+        svc.launch_retry = Some(RestartRetry { retry, exit_reason });
+        return DeathOutcome::WaitingForFile;
+    }
+    permanent_death_outcome(svc, ctx, registry, DeathLines::Written, held, Down::GivenUp)
+}
+
+/// Make the restart of `svc`, in table slot `slot`, that waits in the launch
+/// retry ([`ServiceEntry::launch_retry`]) when its retry is due at `now_ns`:
+/// make its create again, charging the budget nothing, since the death it
+/// restarts was charged when the restart was decided. A new instance that runs
+/// ends the retry; one that dies during its bootstrap is a new death, decided
+/// by [`handle_death`] and charged. A create whose binary was again not read
+/// waits for the next retry, and leaves the service permanently down once the
+/// retries are given up; one refused for want of memory enters the memory
+/// wait as a decided restart's refusal does; any other failure leaves the
+/// service permanently down. `None` when the service waits for no retry, or
+/// its retry is not due.
+pub fn retry_launch(
+    svc: &mut ServiceEntry,
+    ctx: &RestartCtx,
+    slot: u32,
+    recipe: Option<&RestartRecipe>,
+    registry: &mut registry::Registry,
+    now_ns: u64,
+) -> Option<DeathOutcome>
+{
+    let RestartRetry { retry, exit_reason } = svc.launch_retry.take_if(|r| r.retry.due(now_ns))?;
+    crate::log!(
+        debug: "{}: launch retried, retry={} limit={LAUNCH_RETRY_LIMIT}",
+        svc.name_str(),
+        retry.retry()
+    );
+    let held = HeldLines {
+        hangs: ctx.sink_hang.get(),
+        routed_reason: exit_reason,
+        bootstrap_deaths: 0,
+        last_reason: exit_reason,
+        waited: None,
+    };
+    match restart_process(svc, ctx, slot, recipe, registry)
+    {
+        Respawn::NotDestroyed(down) => Some(end_down(
+            svc,
+            ctx,
+            registry,
+            DeathLines::Written,
+            held,
+            down,
+        )),
+        Respawn::Failed(CreateFailure::NotRead) => Some(restart_not_read(
+            svc,
+            ctx,
+            registry,
+            retry.retry(),
+            exit_reason,
+            held,
+        )),
+        Respawn::Failed(failure) =>
+        {
+            if let Some(wait) =
+                refused_create(ctx, Refused::Decided { exit_reason }, failure, recipe)
+            {
+                svc.memory_wait = Some(wait);
+                crate::log!(
+                    warn: "restart of {} waits for memory",
+                    svc.name_str()
+                );
+                return Some(DeathOutcome::WaitingForMemory);
+            }
+            if failure == CreateFailure::OutOfMemory
+            {
+                crate::log!(
+                    warn: "restart of {} refused for want of memory",
+                    svc.name_str()
+                );
+            }
+            Some(permanent_death_outcome(
+                svc,
+                ctx,
+                registry,
+                DeathLines::Written,
+                held,
+                Down::GivenUp,
+            ))
+        }
+        Respawn::Started =>
+        {
+            svc.active = true;
+            svc.restart_count = svc.restart_count.saturating_add(1);
+            crate::log!(notice: "service restarted: {}", svc.name_str());
+            Some(DeathOutcome::Restarted)
+        }
+        Respawn::DiedInBootstrap(reason) =>
+        {
+            svc.active = true;
+            svc.restart_count = svc.restart_count.saturating_add(1);
+            crate::log!(warn: "{} died in bootstrap", svc.name_str());
+            let tag = DeathTag {
+                slot,
+                instance: svc.instance,
+            };
+            Some(handle_death(svc, reason, ctx, tag, recipe, registry, None))
         }
     }
 }

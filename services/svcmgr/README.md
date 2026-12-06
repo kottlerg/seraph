@@ -91,8 +91,10 @@ svcmgr/
 │                                  # (`stop::stop_refusal`), the order
 │                                  # of the SET_DRIVERS_DIR step and its
 │                                  # liveness reads (`drivers_dir::run`),
-│                                  # and the serial clients' deferral and
-│                                  # wait (`serial_clients`)
+│                                  # the serial clients' deferral and
+│                                  # wait (`serial_clients`), and the
+│                                  # launch retry's bound, delays and hold
+│                                  # (`launch_retry`)
 ├── endowment/                     # `svcmgr-endowment`, its own component
 │                                  # shared with init: host-tested codec of
 │                                  # init's handover endowment (see
@@ -103,8 +105,8 @@ svcmgr/
     │                              # STOP_CANDIDATE / LIST_CANDIDATES /
     │                              # LIST_STOP_SOURCES
     ├── restart-protocol.md        # Death detection, restart sequencing,
-    │                              # shared spawn primitives, criticality
-    │                              # semantics
+    │                              # launch retry, shared spawn primitives,
+    │                              # criticality semantics
     └── service-definitions.md     # `.svc` recipe authoritative spec
 ```
 
@@ -154,7 +156,10 @@ svcmgr/
   of a child that dies before its request instead of waiting on it; only
   restart resolves the namespace through `apply_namespace_policy`
   ([docs/restart-protocol.md](docs/restart-protocol.md) § Shared spawn
-  primitives, § Death detection).
+  primitives, § Death detection). A launch or restart whose create failed
+  because the binary was not read is made again within a bound, its
+  consumers held meanwhile ([docs/restart-protocol.md](docs/restart-protocol.md)
+  § Launch retry).
 - **Health monitoring** — bind two death observers per supervised
   service to svcmgr's death queues, one on the main thread and one on the
   address space (posted by the first terminal end of any thread), both

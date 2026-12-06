@@ -253,10 +253,12 @@ reaches.
    touching the caller or either queue)
 4. if a receiver is queued or published in a table:
    // Fast path: receiver is already waiting
-   a. recv_tcb = the head of the recv queue (dequeued), else the receiver of
-      the first CPU's table that holds one for the endpoint (claimed, live or
-      in an untaken transit: § Wait Queues); the claim owns its receive, so a
-      timed receive's sleep-list entry is removed (cancel_timed_entry)
+   a. recv_tcb = the head of the recv queue (dequeued), else a receiver
+      published for the endpoint in a CPU's table, the CPUs scanned in index
+      order, those of the caller's NUMA node first on a machine of more than
+      one node (claim_slot_receiver; claimed, live or in an untaken transit:
+      § Wait Queues); the claim owns its receive, so a timed receive's
+      sleep-list entry is removed (cancel_timed_entry)
    b. Pin current_tcb for its eventual reply wake (wake_in_flight = 1),
       store a timed call's sleep_deadline, publish the caller binding (the
       server's reply capability): recv_tcb.reply_tcb = current_tcb (Release

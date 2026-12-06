@@ -234,13 +234,16 @@ benchmark's windows.
 ### Settled CPU
 
 Before each measured loop, its warm-up included, ubench settles the measuring thread's CPU
-(`harness::settle`): it sleeps 1 ms at a time until a sleep in which the CPU halted, which the CPU
-does only once no thread waits to run there. After 100 sleeps none of which saw a halt, the
-benchmark fails with that reason rather than measure. A worker of `fault_scaling`, `cow_fault` and
-`cap_lookup` settles its own CPU as the last step of its set-up, before it arrives at the gate, so
-the workers still start together; `pipeline` and `fault_rate` settle CPU 0 before their
-calibration, and `fault_fill path=grant affinity=any` before its warm-up grants. The sleeps fall
-before the idle-halt span opens, so a line's `idle_halts=` counts none of them.
+(`harness::settle`, through [shared/bench § Settling](../../shared/bench/README.md#settling)): it
+sleeps 1 ms at a time until a sleep in which the CPU halted, which the CPU does only once no thread
+waits to run there. After 100 sleeps none of which saw a halt, the benchmark fails with that reason
+rather than measure. A worker of `fault_scaling`, `cow_fault` and `cap_lookup` settles its own CPU
+as the last step of its set-up, before it arrives at the gate, so the workers still start together;
+`pipeline` and `fault_rate` settle CPU 0 before their calibration, and `fault_fill path=grant
+affinity=any` before its warm-up grants. The sleeps fall before the idle-halt span opens, so a
+line's `idle_halts=` counts none of them. fsbench, which the `fsbench` benchmark spawns, settles
+CPU 0 the same way before each of its timed loops
+([fsbench § Method](../fixtures/fsbench/README.md#method)).
 
 Every row is therefore measured with no other thread waiting on the measuring CPU as its loop opens.
 Without the settle, a thread an earlier step woke can still wait there: after a result line, logd's

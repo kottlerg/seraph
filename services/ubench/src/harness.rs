@@ -33,14 +33,6 @@ pub const LOG_LINE_BYTES: usize = 256;
 /// lines of the cases it could not run, `Err` with the reason it failed.
 pub type Outcome = Result<(), String>;
 
-/// The most sleeps [`settle`] takes before it reports the CPU busy: 100 ms
-/// of sleeps, against the less than 0.1 ms in which logd's sink writer writes a
-/// result line under icount.
-const SETTLE_SLEEPS: u32 = 100;
-
-/// One sleep of [`settle`].
-const SETTLE_SLEEP: Duration = Duration::from_millis(1);
-
 /// The microseconds over which [`calibrate`] measures the counter's rate.
 const CALIBRATION_MICROS: u64 = 2000;
 
@@ -89,11 +81,11 @@ pub fn pin_to(cpu: u32) -> Result<(), String>
     syscall::thread_yield().map_err(|e| format!("yield after the pin to CPU {cpu}: error {e}"))
 }
 
-/// Settle the calling thread's CPU before a measured loop: sleep
-/// [`SETTLE_SLEEP`] at a time until a sleep in which the CPU halted, which it
-/// does only once no thread waits to run there. Every thread an earlier step
-/// woke, such as logd's sink writer after the previous result line, has then
-/// run until it blocked.
+/// Settle the calling thread's CPU before a measured loop (`bench::settle`):
+/// sleep until a sleep in which the CPU halted, which it does only once no
+/// thread waits to run there. Every thread an earlier step woke, such as
+/// logd's sink writer after the previous result line, has then run until it
+/// blocked.
 ///
 /// A thread left waiting in the CPU's run queue as the loop opens makes every
 /// direct switch of the loop's IPC test the queue, at a cost of its own, until
@@ -102,26 +94,15 @@ pub fn pin_to(cpu: u32) -> Result<(), String>
 /// and makes no idle-halt call between this and its span's open.
 ///
 /// # Errors
-/// A failed idle-halt read, or [`SETTLE_SLEEPS`] sleeps none of which saw the
-/// CPU halt: the loop would open with a thread waiting, so it does not run.
+/// A failed idle-halt read, or `bench::SETTLE_SLEEPS` sleeps none of which
+/// saw the CPU halt: the loop would open with a thread waiting, so it does
+/// not run.
 pub fn settle() -> Outcome
 {
-    for _ in 0..SETTLE_SLEEPS
-    {
-        // The mark: its value holds the halts before this sleep.
-        let _ = syscall::idle_halts();
-        std::thread::sleep(SETTLE_SLEEP);
-        let halts =
-            syscall::idle_halts().map_err(|e| format!("settle: idle-halt read: error {e}"))?;
-        if halts > 0
-        {
-            return Ok(());
-        }
-    }
-    Err(format!(
-        "settle: the CPU did not halt in {SETTLE_SLEEPS} sleeps of {} ms",
-        SETTLE_SLEEP.as_millis()
-    ))
+    bench::settle(syscall::idle_halts, || {
+        std::thread::sleep(Duration::from_millis(bench::SETTLE_SLEEP_MS));
+    })
+    .map_err(|e| format!("settle: {e}"))
 }
 
 /// CPUs the system runs (`SystemInfoType::CpuCount`).

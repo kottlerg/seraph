@@ -653,16 +653,16 @@ left the system's state, such as the order of a page cache's slots. The timer ti
 the end of each earlier idle, which is at host time, so the ticks a long window takes, and any
 switch they cause, can differ from run to run. A thread an earlier step woke that still waits in the
 CPU's run queue as a window opens is one such switch: until a tick lets it run, each direct switch
-of an IPC call or reply tests the queue at a cost of its own, so ubench opens each measured loop on
-a settled CPU ([services/ubench/README.md § Settled CPU](../services/ubench/README.md#settled-cpu)).
-At more than one CPU the vCPUs share the clock, so a window also counts the other vCPUs'
-instructions. While every vCPU idles, the guest's clock follows the host's time up to its next timer
-deadline (QEMU's `sleep=on`), so a device completion ends the idle as it would on hardware, and a
-window that idles counts host time. It boots each three times at one CPU and once at four, the
-ubench boots with a framebuffer (`--display framebuffer`) and their logs saved in `ubench/` beside
-the ktest boots', and one `cargo xtask bench-check --mode icount` over both sets compares each
-measurement's lowest p50 over the runs that reported its suite with its baseline under
-`xtask/baselines/bench/icount/` ([xtask/README.md § `cargo xtask
+of an IPC call or reply tests the queue at a cost of its own, so ubench and fsbench open each
+measured loop on a settled CPU ([services/ubench/README.md § Settled
+CPU](../services/ubench/README.md#settled-cpu)). At more than one CPU the vCPUs share the clock, so
+a window also counts the other vCPUs' instructions. While every vCPU idles, the guest's clock
+follows the host's time up to its next timer deadline (QEMU's `sleep=on`), so a device completion
+ends the idle as it would on hardware, and a window that idles counts host time. It boots each three
+times at one CPU and once at four, the ubench boots with a framebuffer (`--display framebuffer`) and
+their logs saved in `ubench/` beside the ktest boots', and one `cargo xtask bench-check --mode
+icount` over both sets compares each measurement's lowest p50 over the runs that reported its suite
+with its baseline under `xtask/baselines/bench/icount/` ([xtask/README.md § `cargo xtask
 bench-check`](../xtask/README.md#cargo-xtask-bench-check)).
 
 The one-CPU counts gate: a count further from its baseline than the larger of 1% of it and 8

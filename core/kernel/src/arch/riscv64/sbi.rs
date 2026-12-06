@@ -33,17 +33,18 @@ pub fn sbi_call(extension: u64, function: u64, a0: u64, a1: u64, a2: u64) -> Sbi
 {
     let error: i64;
     let value: u64;
-    // SAFETY: ecall is always available in RISC-V supervisor mode. The SBI
-    // firmware handles unknown extensions gracefully (returns SBI_ERR_NOT_SUPPORTED).
-    // `nomem` is intentionally absent: this is a generic dispatcher that
-    // accepts any extension/function. Several SBI extensions inspect or
-    // write caller-pointed memory (RFENCE hart-mask pointer, HSM opaque
-    // arg, Debug Console Buffer write, …). Claiming `nomem` would license
-    // LLVM to reorder memory ops across the call and silently break any
-    // such caller. Today's callers (`cpu::verify_baseline`'s HSM and RFENCE
-    // probes, `cpu::sync_instruction_fetch`'s `remote_fence_i`, and
-    // `sbi_forward` behind `sys_sbi_call`) pass scalar arguments only, but
-    // the primitive must stay honest.
+    // SAFETY: ecall is always available in RISC-V supervisor mode, and the
+    // firmware returns SBI_ERR_NOT_SUPPORTED for an extension or function it
+    // does not implement. `nomem` is absent because an SBI call may read or
+    // write memory the kernel wrote: an argument can be an address the
+    // firmware reads or writes (a Debug Console buffer, an SSE attribute
+    // buffer, a PMU snapshot area), or one it hands to code that reads it
+    // later (an HSM-started hart's opaque argument, an SSE event's entry
+    // argument), and a remote fence or IPI acts for other harts on state
+    // they read. Without `nomem` the compiler keeps each of the caller's
+    // memory accesses on its side of the call, whatever the extension and
+    // function, so the call is sound for every caller without an argument
+    // of its own.
     unsafe {
         core::arch::asm!(
             "ecall",

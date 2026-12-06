@@ -19,7 +19,9 @@
 //!
 //! A refill runs in three steps, so its splits run with G released:
 //! [`FreePool::begin_refill`] takes one run of up to the cache's room, and
-//! of no more pages than the caller's room, off the pool, counted as cached;
+//! of no more pages than the caller's room, off the pool, from the thread's
+//! own NUMA node first and else the nearest that has one ([`NodeOrder`]),
+//! counted as cached;
 //! [`Refill::split`] splits it into chunk runs, with G released;
 //! [`FreePool::end_refill`] files them on the cache, unless a drain ran since
 //! the refill began, and gives back to the pool what it cannot file. While it
@@ -29,7 +31,7 @@
 
 use core::sync::atomic::Ordering;
 
-use super::FreePool;
+use super::{FreePool, NodeOrder};
 use crate::arena::{
     Arena, CacheNode, NODE_NULL, Node, NodeIdx, OwnedSlots, SLOT_CACHE_MARK, SLOT_CACHE_SLOTS,
     SlotStore,
@@ -563,7 +565,13 @@ impl FreePool
     /// of the cache's room in chunks, at most `room` pages, off the pool,
     /// halving it while no run covers it, down to one chunk, split off its
     /// covering run by `split` (the kernel's `memory_split`), and count it
-    /// as cached. A run that covers the chunks from its first
+    /// as cached. The run comes from the classes in `order`, the receive
+    /// thread's ([`NodeOrder`]): its own node's first, halved down to one
+    /// chunk there before any other class is tried, then each other class
+    /// that holds a run of a chunk or more, nearest first, a class with none
+    /// passed over by one descent of the size tree. So a refill takes at most
+    /// one descent for each class and the halving search of one, whatever the
+    /// node count, and on one node exactly the halving search. A run that covers the chunks from its first
     /// [`CHUNK_BYTES`]-aligned physical address is preferred when `room`
     /// holds the head below that address too: the refill then also takes the
     /// head, which [`Refill::split`] gives back, so the chunk runs it caches
@@ -571,7 +579,12 @@ impl FreePool
     /// pages but not in the selectable ones ([`FreePool::selectable_pages`]),
     /// since no selection reaches it. `None`, changing nothing, when the
     /// cache needs no refill, `cache` holds no cache, `room` is under one
-    /// chunk, or the pool has no run for one chunk.
+    /// chunk, or no class has a run for one chunk.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the refill's inputs are independent: the cache, its bound and mark, the room, \
+                  the thread's node order and the kernel's split"
+    )]
     pub fn begin_refill<S: SlotStore>(
         &mut self,
         arena: &mut Arena<S>,
@@ -579,6 +592,7 @@ impl FreePool
         bound: u32,
         fill: CacheFill,
         room: u64,
+        order: &NodeOrder,
         mut split: impl FnMut(u64, u64) -> Option<u64>,
     ) -> Option<Refill>
     {
@@ -593,43 +607,63 @@ impl FreePool
         }
         // At most `bound`, so the lesser fits a `u32`.
         let fits = u32::try_from(room / CHUNK).unwrap_or(u32::MAX);
-        let mut chunks = bound.saturating_sub(c.count).min(fits);
-        if chunks == 0
+        let room_chunks = bound.saturating_sub(c.count).min(fits);
+        if room_chunks == 0
         {
             return None;
         }
-        loop
+        for (i, class) in order.classes().enumerate()
         {
-            let want = chunks.saturating_mul(DEMAND_CHUNK_PAGES);
-            if let Some((run, head)) = self.take_for_refill(arena, want, room, &mut split)
+            // A class above every filed one holds no run. On a pool of more
+            // than one node, and past the first class on any, a class with no
+            // run of a chunk is passed over by one descent.
+            if class > self.top_class
+                || ((i > 0 || self.place.is_some())
+                    && self
+                        .largest_in(arena, class)
+                        .and_then(|idx| super::pooled_of(arena, idx))
+                        .is_none_or(|p| p.run().page_count < CHUNK))
             {
-                *self.cached.get_mut() = self
-                    .cached
-                    .load(Ordering::Relaxed)
-                    .saturating_add(run.page_count);
-                return Some(Refill {
-                    run,
-                    head,
-                    drains: self.drains,
-                });
+                continue;
             }
-            if chunks <= 1
+            let mut chunks = room_chunks;
+            loop
             {
-                return None;
+                let want = chunks.saturating_mul(DEMAND_CHUNK_PAGES);
+                if let Some((run, head)) =
+                    self.take_for_refill(arena, class, want, room, &mut split)
+                {
+                    *self.cached.get_mut() = self
+                        .cached
+                        .load(Ordering::Relaxed)
+                        .saturating_add(run.page_count);
+                    return Some(Refill {
+                        run,
+                        head,
+                        drains: self.drains,
+                    });
+                }
+                if chunks <= 1
+                {
+                    break;
+                }
+                chunks /= 2;
             }
-            chunks /= 2;
         }
+        None
     }
 
-    /// Take `want` pages for a refill off the pool, with the head below their
-    /// first [`CHUNK_BYTES`]-aligned physical address when a run covers both
-    /// and the two fit `room`: the run [`FreePool::covering`] finds for `want`
-    /// when it does, else the one it finds for `want + CHUNK - 1` pages, which
-    /// always covers both; else `want` pages from the first. Returns the run
-    /// and its head's pages.
+    /// Take `want` pages of class `class` for a refill off the pool, with the
+    /// head below their first [`CHUNK_BYTES`]-aligned physical address when a
+    /// run covers both and the two fit `room`: the run
+    /// [`FreePool::covering_in`] finds in the class for `want` when it does,
+    /// else the one it finds for `want + CHUNK - 1` pages, which always covers
+    /// both; else `want` pages from the first. Returns the run and its head's
+    /// pages.
     fn take_for_refill<S: SlotStore>(
         &mut self,
         arena: &mut Arena<S>,
+        class: u16,
         want: u32,
         room: u64,
         split: &mut impl FnMut(u64, u64) -> Option<u64>,
@@ -642,10 +676,10 @@ impl FreePool
             let pages = want_pages.saturating_add(head);
             (run.page_count >= pages && pages <= room).then_some((idx, head))
         };
-        let first = self.covering(arena, want_pages)?;
+        let first = self.covering_in(arena, class, want_pages)?;
         let (idx, head) = aligned_in(first)
             .or_else(|| {
-                let wider = self.covering(arena, want_pages.saturating_add(CHUNK - 1))?;
+                let wider = self.covering_in(arena, class, want_pages.saturating_add(CHUNK - 1))?;
                 aligned_in(wider)
             })
             .unwrap_or((first, 0));
@@ -860,6 +894,7 @@ mod tests
                 8,
                 CacheFill::Mark,
                 u64::MAX,
+                &NodeOrder::ONE_NODE,
                 splitter(&mut caps),
             )
             .unwrap();
@@ -881,8 +916,16 @@ mod tests
         assert_eq!((first.cap_slot, first.phys_base), (1, 0));
         // Above half the bound: no refill.
         assert!(
-            pool.begin_refill(&mut a, cache, 8, CacheFill::Mark, u64::MAX, no_split)
-                .is_none()
+            pool.begin_refill(
+                &mut a,
+                cache,
+                8,
+                CacheFill::Mark,
+                u64::MAX,
+                &NodeOrder::ONE_NODE,
+                no_split
+            )
+            .is_none()
         );
     }
 
@@ -924,6 +967,7 @@ mod tests
                 8,
                 CacheFill::Full,
                 u64::MAX,
+                &NodeOrder::ONE_NODE,
                 splitter(&mut caps),
             )
             .unwrap();
@@ -935,8 +979,16 @@ mod tests
             pool.cache_pop(&mut a, cache).unwrap();
         }
         assert!(
-            pool.begin_refill(&mut a, cache, 8, CacheFill::Mark, u64::MAX, no_split)
-                .is_none()
+            pool.begin_refill(
+                &mut a,
+                cache,
+                8,
+                CacheFill::Mark,
+                u64::MAX,
+                &NodeOrder::ONE_NODE,
+                no_split
+            )
+            .is_none()
         );
         pool.cache_pop(&mut a, cache).unwrap();
         // One more draw puts the cache below half: the fault path refills it.
@@ -947,6 +999,7 @@ mod tests
                 8,
                 CacheFill::Mark,
                 u64::MAX,
+                &NodeOrder::ONE_NODE,
                 splitter(&mut caps),
             )
             .unwrap();
@@ -966,8 +1019,16 @@ mod tests
                 .unwrap();
         }
         assert!(
-            pool.begin_refill(&mut a, cache, 8, CacheFill::Mark, u64::MAX, no_split)
-                .is_none()
+            pool.begin_refill(
+                &mut a,
+                cache,
+                8,
+                CacheFill::Mark,
+                u64::MAX,
+                &NodeOrder::ONE_NODE,
+                no_split
+            )
+            .is_none()
         );
         let mut caps = 10;
         let refill = pool
@@ -977,6 +1038,7 @@ mod tests
                 8,
                 CacheFill::Full,
                 u64::MAX,
+                &NodeOrder::ONE_NODE,
                 splitter(&mut caps),
             )
             .unwrap();
@@ -985,8 +1047,16 @@ mod tests
         pool.end_refill(&mut a, cache, 8, &mut runs);
         assert_eq!(pool.cache_len(&a, cache), 8);
         assert!(
-            pool.begin_refill(&mut a, cache, 8, CacheFill::Full, u64::MAX, no_split)
-                .is_none()
+            pool.begin_refill(
+                &mut a,
+                cache,
+                8,
+                CacheFill::Full,
+                u64::MAX,
+                &NodeOrder::ONE_NODE,
+                no_split
+            )
+            .is_none()
         );
     }
 
@@ -1019,6 +1089,7 @@ mod tests
                 8,
                 CacheFill::Mark,
                 u64::MAX,
+                &NodeOrder::ONE_NODE,
                 splitter(&mut caps),
             )
             .unwrap();
@@ -1054,6 +1125,7 @@ mod tests
                 8,
                 CacheFill::Mark,
                 u64::MAX,
+                &NodeOrder::ONE_NODE,
                 splitter(&mut caps),
             )
             .unwrap();
@@ -1079,6 +1151,7 @@ mod tests
                 8,
                 CacheFill::Mark,
                 2 * CHUNK + 12,
+                &NodeOrder::ONE_NODE,
                 splitter(&mut caps),
             )
             .unwrap();
@@ -1098,7 +1171,15 @@ mod tests
         let cache = pool.add_cache(&mut a).unwrap();
         pool.push(&mut a, run(1, 4 * CHUNK + 13, 0x3000)).unwrap();
         let refill = pool
-            .begin_refill(&mut a, cache, 4, CacheFill::Mark, u64::MAX, no_split)
+            .begin_refill(
+                &mut a,
+                cache,
+                4,
+                CacheFill::Mark,
+                u64::MAX,
+                &NodeOrder::ONE_NODE,
+                no_split,
+            )
             .unwrap();
         let mut runs = refill.split(|_, _| None);
         assert_eq!(runs.pages(), 4 * CHUNK + 13);
@@ -1119,8 +1200,16 @@ mod tests
         let cache = pool.add_cache(&mut a).unwrap();
         pool.push(&mut a, run(1, 100 * CHUNK, 0)).unwrap();
         assert!(
-            pool.begin_refill(&mut a, cache, 8, CacheFill::Mark, CHUNK - 1, no_split)
-                .is_none()
+            pool.begin_refill(
+                &mut a,
+                cache,
+                8,
+                CacheFill::Mark,
+                CHUNK - 1,
+                &NodeOrder::ONE_NODE,
+                no_split
+            )
+            .is_none()
         );
         let mut caps = 10;
         let refill = pool
@@ -1130,6 +1219,7 @@ mod tests
                 8,
                 CacheFill::Mark,
                 3 * CHUNK + 5,
+                &NodeOrder::ONE_NODE,
                 splitter(&mut caps),
             )
             .unwrap();
@@ -1158,6 +1248,7 @@ mod tests
                 8,
                 CacheFill::Mark,
                 u64::MAX,
+                &NodeOrder::ONE_NODE,
                 splitter(&mut caps),
             )
             .unwrap();
@@ -1170,12 +1261,123 @@ mod tests
         let none = empty.add_cache(&mut a).unwrap();
         assert!(
             empty
-                .begin_refill(&mut a, none, 8, CacheFill::Mark, u64::MAX, no_split)
+                .begin_refill(
+                    &mut a,
+                    none,
+                    8,
+                    CacheFill::Mark,
+                    u64::MAX,
+                    &NodeOrder::ONE_NODE,
+                    no_split
+                )
                 .is_none()
         );
         assert!(
-            pool.begin_refill(&mut a, cache, 0, CacheFill::Mark, u64::MAX, no_split)
-                .is_none()
+            pool.begin_refill(
+                &mut a,
+                cache,
+                0,
+                CacheFill::Mark,
+                u64::MAX,
+                &NodeOrder::ONE_NODE,
+                no_split
+            )
+            .is_none()
+        );
+    }
+
+    /// The node class of a test run of cap `cap`: its hundreds.
+    fn hundreds(cap: u64) -> u16
+    {
+        crate::pool::node_class(cap / 100)
+    }
+
+    // Defect caught: a refill that takes another node's run while its own
+    // node holds one of a chunk, that falls back to a node other than the
+    // nearest that holds a chunk, that halves its room down in a node holding
+    // only runs below a chunk, or that reaches the none class before a node.
+    #[test]
+    fn a_refill_takes_its_own_node_first_then_the_nearest_with_a_chunk()
+    {
+        let mut a = arena();
+        let mut pool = FreePool::new(merge_all);
+        pool.place_by(hundreds);
+        let cache = pool.add_cache(&mut a).unwrap();
+        pool.push(&mut a, run(1, 100 * CHUNK, 0)).unwrap();
+        pool.push(&mut a, run(101, 2 * CHUNK, 0x1000_0000)).unwrap();
+        pool.push(&mut a, run(201, CHUNK - 1, 0x2000_0000)).unwrap();
+        pool.push(&mut a, run(90_001, 100 * CHUNK, 0x3000_0000))
+            .unwrap();
+        // From node 1, node 2 is the nearest, then node 0.
+        let order = NodeOrder::by_distance(1, 3, |_, to| if to == 2 { 15 } else { 30 });
+        let mut caps = 10;
+        let refill_from = |pool: &mut FreePool, a: &mut Arena<VecStore>, caps: &mut u64| {
+            let refill = pool
+                .begin_refill(
+                    a,
+                    cache,
+                    8,
+                    CacheFill::Mark,
+                    u64::MAX,
+                    &order,
+                    splitter(caps),
+                )
+                .unwrap();
+            let taken = refill.run();
+            let mut runs = refill.split(splitter(caps));
+            pool.end_refill(a, cache, 8, &mut runs);
+            assert_eq!(runs.pop(), None);
+            (taken.phys_base, taken.page_count)
+        };
+        // Node 1's two chunks, the room halved down to them.
+        assert_eq!(
+            refill_from(&mut pool, &mut a, &mut caps),
+            (0x1000_0000, 2 * CHUNK)
+        );
+        // Node 1 is empty and node 2 holds no chunk: node 0, at the full room.
+        assert_eq!(refill_from(&mut pool, &mut a, &mut caps), (0, 6 * CHUNK));
+        assert_eq!(pool.cache_len(&a, cache), 8);
+        let left = |class| {
+            pool.largest_in(&a, class)
+                .and_then(|c| crate::pool::pooled_of(&a, c))
+                .map(|p| p.run())
+        };
+        assert_eq!(left(2), Some(run(201, CHUNK - 1, 0x2000_0000)));
+        assert_eq!(
+            left(crate::NODE_NONE).map(|r| r.page_count),
+            Some(100 * CHUNK)
+        );
+        assert_eq!(left(0).map(|r| r.page_count), Some(94 * CHUNK));
+    }
+
+    // Defect caught: a refill that ends at the last node with no chunk while
+    // a region no one node holds has one, or that reads a node's runs on a
+    // pool that files them under one class.
+    #[test]
+    fn a_refill_falls_back_to_the_none_class_last()
+    {
+        let mut a = arena();
+        let mut pool = FreePool::new(merge_all);
+        pool.place_by(hundreds);
+        let cache = pool.add_cache(&mut a).unwrap();
+        pool.push(&mut a, run(1, CHUNK - 1, 0)).unwrap();
+        pool.push(&mut a, run(90_001, 3 * CHUNK, 0x3000_0000))
+            .unwrap();
+        let mut caps = 10;
+        let refill = pool
+            .begin_refill(
+                &mut a,
+                cache,
+                8,
+                CacheFill::Mark,
+                u64::MAX,
+                &NodeOrder::ONE_NODE,
+                splitter(&mut caps),
+            )
+            .unwrap();
+        assert_eq!(
+            (refill.run().phys_base, refill.run().page_count),
+            (0x3000_0000, 2 * CHUNK)
         );
     }
 
@@ -1187,7 +1389,15 @@ mod tests
         let cache = pool.add_cache(&mut a).unwrap();
         pool.push(&mut a, run(1, 4 * CHUNK, 0)).unwrap();
         let refill = pool
-            .begin_refill(&mut a, cache, 4, CacheFill::Mark, u64::MAX, no_split)
+            .begin_refill(
+                &mut a,
+                cache,
+                4,
+                CacheFill::Mark,
+                u64::MAX,
+                &NodeOrder::ONE_NODE,
+                no_split,
+            )
             .unwrap();
         let mut splits = 0;
         let mut runs = refill.split(|_, _| {
@@ -1225,6 +1435,7 @@ mod tests
                 4,
                 CacheFill::Mark,
                 u64::MAX,
+                &NodeOrder::ONE_NODE,
                 splitter(&mut caps),
             )
             .unwrap();

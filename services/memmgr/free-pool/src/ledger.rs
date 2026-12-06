@@ -9302,6 +9302,7 @@ mod tests
                 32,
                 crate::pool::CacheFill::Mark,
                 room,
+                &crate::NodeOrder::ONE_NODE,
                 &mut split,
             )
             .unwrap();
@@ -10491,6 +10492,7 @@ mod tests
                                     BOUND,
                                     crate::pool::CacheFill::Mark,
                                     room,
+                                    &crate::NodeOrder::ONE_NODE,
                                     split,
                                 )
                             };
@@ -10740,6 +10742,7 @@ mod tests
                                     BOUND,
                                     crate::pool::CacheFill::Mark,
                                     room,
+                                    &crate::NodeOrder::ONE_NODE,
                                     split,
                                 )
                                 {

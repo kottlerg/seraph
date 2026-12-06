@@ -23,10 +23,10 @@ use free_pool::{
     ArenaLayout, Attachment, CHUNK_BYTES, CacheFill, ChargeError, ChunkState, Commit, CommitNeed,
     DEMAND_CHUNK_PAGES, DeferredRun, DemandRegion, Evict, Fit, FrameDesc, FreeRun, GRANT_RUN_SLOTS,
     Grant, HANDLE_SLOTS, Ledger, MAX_GRANT_RUNS, NO_MAX, NO_REGION_ID, NODE_NULL, Node, NodeError,
-    NodeHandle, NodeIdx, NodeSpec, PRESSURE_SLICE, PROCESS_SLOTS, PT_DONATION_PAGES, PressureBits,
-    PressureLevel, PressureState, RecheckBudget, RegionError, ResidentPath, ResizeError,
-    SLOT_CACHE_MARK, SLOT_CACHE_SLOTS, SUB_NODE_SLOTS, SealError, SelectError, Share, SlotCache,
-    SlotStore, Teardown, TeardownBudget, WordStore, ZERO_FRAME_SPAN, arena::Slot,
+    NodeHandle, NodeIdx, NodeOrder, NodeSpec, PRESSURE_SLICE, PROCESS_SLOTS, PT_DONATION_PAGES,
+    PressureBits, PressureLevel, PressureState, RecheckBudget, RegionError, ResidentPath,
+    ResizeError, SLOT_CACHE_MARK, SLOT_CACHE_SLOTS, SUB_NODE_SLOTS, SealError, SelectError, Share,
+    SlotCache, SlotStore, Teardown, TeardownBudget, WordStore, ZERO_FRAME_SPAN, arena::Slot,
     chunk::table_height, chunk_count, chunk_for, commit::grow_need, commit::regrow_need,
     fault_window, leaf_windows, pending_from, region_grants, region_slots, reserve_pages,
 };
@@ -850,9 +850,52 @@ fn ledger_init(self_aspace_cap: u64)
         merge,
     );
     l.arena.set_reserve(ARENA_RETURN_RESERVE);
+    // On a machine of more than one NUMA node each run that joins the pool is
+    // filed under its node, read once from the kernel; on one, no run's node
+    // is read (services/memmgr/docs/memory-pool.md § Free-Pool Data
+    // Structure).
+    if syscall::node_count().unwrap_or(1) > 1
+    {
+        l.pool.place_by(node_of);
+    }
 }
 
 // ── Pool primitives ──────────────────────────────────────────────────────────
+
+/// The node class of the run of Memory cap `cap` (`free_pool::node_class`):
+/// the node the kernel places its region on (`CAP_INFO_MEMORY_NODE`), or the
+/// none class for a region no one node holds or a cap the kernel refuses to
+/// read.
+fn node_of(cap: u64) -> u16
+{
+    free_pool::node_class(
+        syscall::cap_info(cap, syscall_abi::CAP_INFO_MEMORY_NODE)
+            .unwrap_or(syscall_abi::MEMORY_NODE_NONE),
+    )
+}
+
+/// The order in which the receive thread of CPU `cpu` takes the nodes' free
+/// runs for its cache (`free_pool::NodeOrder`): its CPU's node, then the
+/// others by their distance from it. Read from the kernel once, when the
+/// thread starts to serve; on a machine of one node, or a kernel that answers
+/// no topology, node 0 alone.
+fn node_order(cpu: u64) -> NodeOrder
+{
+    let count = syscall::node_count().unwrap_or(1);
+    if count <= 1
+    {
+        return NodeOrder::ONE_NODE;
+    }
+    let home = syscall::cpu_node(cpu).unwrap_or(0);
+    NodeOrder::by_distance(
+        u32::try_from(home).unwrap_or(u32::MAX),
+        u32::try_from(count).unwrap_or(u32::MAX),
+        |from, to| {
+            syscall::node_distance(u64::from(from), u64::from(to))
+                .map_or(u32::MAX, |d| u32::try_from(d).unwrap_or(u32::MAX))
+        },
+    )
+}
 
 /// The kernel's `memory_split` as the pool's injected split.
 fn split(cap: u64, offset: u64) -> Option<u64>
@@ -7282,6 +7325,9 @@ struct Answer
     /// This thread's cache of free demand-chunk runs (`free_pool::FreePool`),
     /// [`NODE_NULL`] while it has none.
     cache: NodeIdx,
+    /// The order of the nodes from which this thread's cache is refilled, its
+    /// CPU's first ([`node_order`]).
+    order: NodeOrder,
     /// This thread's cache of free arena slots, from which its demand faults
     /// record their runs first ([`refill_slots`]).
     slots: SlotCache,
@@ -7321,6 +7367,7 @@ impl Answer
             ipc_buf,
             space,
             cache: NODE_NULL,
+            order: NodeOrder::ONE_NODE,
             slots: SlotCache::EMPTY,
             found: None,
             runs: WindowRuns::EMPTY,
@@ -8098,7 +8145,7 @@ fn main(startup: &StartupInfo, sched_control: u64) -> !
     // runs before. A refused limit leaves the thread serving without one,
     // which only an invalid cap of memmgr's own makes.
     let _ = set_run_limit(startup.self_thread, sched_control);
-    serve(evict::RECLAIM_WAIT_MS, reader_slot(0), ipc_buf, space, boot)
+    serve(evict::RECLAIM_WAIT_MS, 0, ipc_buf, space, boot)
 }
 
 /// The bootstrap init handed memmgr, which every receive thread reads: set by
@@ -8328,9 +8375,9 @@ fn refill_cache(held: &mut Held, answer: &mut Answer, fill: CacheFill)
     }
     let l: &mut MemLedger = held;
     let room = l.normal_room(pool_total_pages());
-    let Some(refill) = l
-        .pool
-        .begin_refill(&mut l.arena, cache, bound, fill, room, split)
+    let Some(refill) =
+        l.pool
+            .begin_refill(&mut l.arena, cache, bound, fill, room, &answer.order, split)
     else
     {
         return;
@@ -8419,16 +8466,17 @@ extern "C" fn receive_entry(ipc_page: u64) -> !
     // it started the thread (`map_chunk_space`); only this thread reaches
     // either.
     let space = unsafe { ChunkSpace::new(chunk_buf as *mut ChunkBuf, chunk_space::window_va(cpu)) };
-    serve(0, reader_slot(cpu), ipc_page as *mut u64, space, boot)
+    serve(0, cpu, ipc_page as *mut u64, space, boot)
 }
 
-/// A receive thread's loop (services/memmgr/docs/memory-pool.md
-/// § Receive loop): a turn runs from one receive's return to the next
+/// The receive loop of CPU `cpu`'s thread (services/memmgr/docs/memory-pool.md
+/// § Receive loop), whose cache refills from its CPU's node first
+/// ([`node_order`]): a turn runs from one receive's return to the next
 /// receive, its request's handling, if any, under its stripe and G, then the
 /// tail under G, whose steps each send the reply first, alone, when they have
 /// work to do; a reply still set rides the next receive. A demand fault is
-/// served with G held shared first ([`shared_fault`]), marking reader slot
-/// `slot`; when that serves it and its tail has no work to do, the turn
+/// served with G held shared first ([`shared_fault`]), marking the CPU's
+/// reader slot ([`reader_slot`]); when that serves it and its tail has no work to do, the turn
 /// takes no exclusive hold. The first turn has no receive before it. While
 /// eviction runs, a receive waits `reclaim_wait_ms` milliseconds at most, so
 /// completions drain and the clock runs with no message arriving: the main
@@ -8439,7 +8487,7 @@ extern "C" fn receive_entry(ipc_page: u64) -> !
 /// and the pass go on with no message arriving.
 fn serve(
     reclaim_wait_ms: u64,
-    slot: usize,
+    cpu: u64,
     ipc_buf: *mut u64,
     space: ChunkSpace,
     boot: &'static InitBootstrap,
@@ -8453,6 +8501,8 @@ fn serve(
     // answer stays on this thread, the only one that sends through it.
     let mut answer = unsafe { Answer::new(boot.service_ep, ipc_buf, space) };
     answer.cache = add_cache();
+    answer.order = node_order(cpu);
+    let slot = reader_slot(cpu);
     // The request buffer every receive reads into, valid while `has_req`.
     let mut req = IpcMessage::new(0);
     let mut has_req = false;

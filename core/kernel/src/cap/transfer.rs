@@ -23,7 +23,7 @@ use syscall::SyscallError;
 
 use super::cspace::CSpace;
 use super::derivation::{
-    MAX_REPARENT_EDITS, link_child, reparent_children, resolve_slot_mut, unlink_node,
+    MAX_REPARENT_EDITS, link_child, reparent_children, resolve_slot, unlink_node,
 };
 use super::object::KernelObjectHeader;
 use super::slot::{CapTag, SlotId};
@@ -149,7 +149,7 @@ pub unsafe fn check_transfer_ref_limits(cs: &CSpace, handles: &[u64]) -> Result<
     {
         let at_limit = cs
             .slot(syscall::cap_handle_index(handle))
-            .and_then(|slot| slot.object)
+            .and_then(super::slot::CapabilitySlot::object)
             // SAFETY: caller contract: an occupied slot's object is live
             // while the CSpace lock is held.
             .is_some_and(|o| unsafe { o.as_ref() }.at_ref_limit());
@@ -221,7 +221,7 @@ unsafe fn stage_move(
         // SAFETY: caller contract.
         let cs = unsafe { &*src_cspace };
         let slot = cs.slot(src_idx).ok_or(SyscallError::InvalidCapability)?;
-        if slot.tag == CapTag::Null || slot.generation() != syscall::cap_handle_gen(src_handle)
+        if slot.tag() == CapTag::Null || slot.generation() != syscall::cap_handle_gen(src_handle)
         {
             return Err(SyscallError::InvalidCapability);
         }
@@ -232,12 +232,13 @@ unsafe fn stage_move(
         {
             return Err(SyscallError::InvalidState);
         }
+        let word = slot.word();
         (
-            slot.tag,
-            slot.rights,
-            slot.object.ok_or(SyscallError::InvalidCapability)?,
-            slot.badge,
-            slot.generation(),
+            word.tag(),
+            word.rights(),
+            slot.object().ok_or(SyscallError::InvalidCapability)?,
+            slot.badge(),
+            word.generation(),
         )
     };
 
@@ -266,17 +267,18 @@ unsafe fn stage_move(
         Placement::Any =>
         {
             // SAFETY: caller contract; the destination lock is held.
-            unsafe { (*dst_cspace).insert_cap(tag, rights, object) }
+            unsafe { (*dst_cspace).insert_cap(tag, rights, badge, object) }
         }
         Placement::IpcTransfer =>
         {
             // SAFETY: caller contract; the destination lock is held.
-            unsafe { (*dst_cspace).insert_cap_transfer(tag, rights, object) }
+            unsafe { (*dst_cspace).insert_cap_transfer(tag, rights, badge, object) }
         }
         Placement::At(idx) =>
         {
             // SAFETY: caller contract; the destination lock is held.
-            unsafe { (*dst_cspace).insert_cap_at(idx.get(), tag, rights, object) }.map(|()| idx)
+            unsafe { (*dst_cspace).insert_cap_at(idx.get(), tag, rights, badge, object) }
+                .map(|()| idx)
         }
     };
     let dst_idx_nz = match inserted
@@ -293,10 +295,9 @@ unsafe fn stage_move(
 
     // SAFETY: caller contract; the destination lock is held.
     let (dst_gen, handle) = unsafe {
-        let cs = &mut *dst_cspace;
-        if let Some(slot) = cs.slot_mut(dst_idx_nz.get())
+        let cs = &*dst_cspace;
+        if let Some(slot) = cs.slot(dst_idx_nz.get())
         {
-            slot.badge = badge;
             slot.pin();
         }
         (
@@ -307,7 +308,7 @@ unsafe fn stage_move(
     };
     // SAFETY: caller contract; the source lock is held.
     unsafe {
-        if let Some(slot) = (*src_cspace).slot_mut(src_idx)
+        if let Some(slot) = (*src_cspace).slot(src_idx)
         {
             slot.pin();
         }
@@ -541,39 +542,43 @@ unsafe fn move_cap_step(mv: &CapMove, src_lock: SourceLock) -> MoveStep
 unsafe fn take_source_position(mv: &CapMove)
 {
     // SAFETY: caller contract; short-lived borrows, one slot at a time.
-    let (parent, prev, next) = match unsafe { resolve_slot_mut(mv.src) }
+    let (parent, prev, next) = match unsafe { resolve_slot(mv.src) }
     {
-        Some(s) => (s.deriv_parent, s.deriv_prev_sibling, s.deriv_next_sibling),
+        Some(s) => (
+            s.deriv_parent.get(),
+            s.deriv_prev_sibling.get(),
+            s.deriv_next_sibling.get(),
+        ),
         None => (None, None, None),
     };
     // SAFETY: as above.
-    if let Some(d) = unsafe { resolve_slot_mut(mv.dst) }
+    if let Some(d) = unsafe { resolve_slot(mv.dst) }
     {
-        d.deriv_parent = parent;
-        d.deriv_prev_sibling = prev;
-        d.deriv_next_sibling = next;
+        d.deriv_parent.set(parent);
+        d.deriv_prev_sibling.set(prev);
+        d.deriv_next_sibling.set(next);
         d.unpin();
     }
     if let Some(p) = parent
         // SAFETY: as above.
-        && let Some(ps) = unsafe { resolve_slot_mut(p) }
-        && ps.deriv_first_child == Some(mv.src)
+        && let Some(ps) = unsafe { resolve_slot(p) }
+        && ps.deriv_first_child.get() == Some(mv.src)
     {
-        ps.deriv_first_child = Some(mv.dst);
+        ps.deriv_first_child.set(Some(mv.dst));
     }
     if let Some(p) = prev
         // SAFETY: as above.
-        && let Some(ps) = unsafe { resolve_slot_mut(p) }
-        && ps.deriv_next_sibling == Some(mv.src)
+        && let Some(ps) = unsafe { resolve_slot(p) }
+        && ps.deriv_next_sibling.get() == Some(mv.src)
     {
-        ps.deriv_next_sibling = Some(mv.dst);
+        ps.deriv_next_sibling.set(Some(mv.dst));
     }
     if let Some(n) = next
         // SAFETY: as above.
-        && let Some(ns) = unsafe { resolve_slot_mut(n) }
-        && ns.deriv_prev_sibling == Some(mv.src)
+        && let Some(ns) = unsafe { resolve_slot(n) }
+        && ns.deriv_prev_sibling.get() == Some(mv.src)
     {
-        ns.deriv_prev_sibling = Some(mv.dst);
+        ns.deriv_prev_sibling.set(Some(mv.dst));
     }
 }
 
@@ -641,8 +646,8 @@ unsafe fn live(id: SlotId, generation: u32, object: NonNull<KernelObjectHeader>)
         return false;
     }
     // SAFETY: caller contract.
-    unsafe { resolve_slot_mut(id) }.is_some_and(|s| {
-        s.tag != CapTag::Null && s.generation() == generation && s.object == Some(object)
+    unsafe { resolve_slot(id) }.is_some_and(|s| {
+        s.tag() != CapTag::Null && s.generation() == generation && s.object() == Some(object)
     })
 }
 
@@ -654,7 +659,7 @@ unsafe fn live(id: SlotId, generation: u32, object: NonNull<KernelObjectHeader>)
 unsafe fn unpin(id: SlotId)
 {
     // SAFETY: caller contract.
-    if let Some(s) = unsafe { resolve_slot_mut(id) }
+    if let Some(s) = unsafe { resolve_slot(id) }
     {
         s.unpin();
     }
@@ -704,7 +709,12 @@ mod tests
         let sib = occupy(cs, id);
         let kids = occupy_many(cs, id, kids);
         // SAFETY: single-threaded test ownership of the leaked CSpace.
-        unsafe { (*cs).slot_mut(src.index.get()).expect("src slot").object = Some(obj) };
+        unsafe {
+            (*cs)
+                .slot(src.index.get())
+                .expect("src slot")
+                .set_object(obj);
+        };
         // SAFETY: single-threaded test ownership of the leaked CSpace.
         let src_handle = unsafe { (*cs).cap_handle(src.index) };
         DERIVATION_LOCK.write_lock();
@@ -740,13 +750,13 @@ mod tests
     {
         DERIVATION_LOCK.write_lock();
         // SAFETY: DERIVATION_LOCK held.
-        let s = unsafe { resolve_slot_mut(id) }.map(|s| Snap {
-            parent: s.deriv_parent,
-            first_child: s.deriv_first_child,
-            prev: s.deriv_prev_sibling,
-            next: s.deriv_next_sibling,
+        let s = unsafe { resolve_slot(id) }.map(|s| Snap {
+            parent: s.deriv_parent.get(),
+            first_child: s.deriv_first_child.get(),
+            prev: s.deriv_prev_sibling.get(),
+            next: s.deriv_next_sibling.get(),
             pinned: s.pinned(),
-            object: s.object,
+            object: s.object(),
         });
         DERIVATION_LOCK.write_unlock();
         s
@@ -949,7 +959,7 @@ mod tests
 
         DERIVATION_LOCK.write_lock();
         // SAFETY: DERIVATION_LOCK held; src live.
-        unsafe { resolve_slot_mut(src) }.expect("src").pin();
+        unsafe { resolve_slot(src) }.expect("src").pin();
         DERIVATION_LOCK.write_unlock();
         assert!(matches!(
             begin(a, handle, b, Placement::Any),
@@ -978,7 +988,11 @@ mod tests
         // SAFETY: DERIVATION_LOCK held; all slots live.
         unsafe { unlink_node(src) };
         // SAFETY: single-threaded test ownership of the leaked CSpace; all slots live.
-        let obj = unsafe { (*cs).slot(src.index.get()).and_then(|s| s.object) };
+        let obj = unsafe {
+            (*cs)
+                .slot(src.index.get())
+                .and_then(crate::cap::slot::CapabilitySlot::object)
+        };
         // SAFETY: single-threaded test ownership of the leaked CSpace; all slots live.
         unsafe { (*cs).free_slot(src.index.get()) };
         let obj = obj.expect("object");
@@ -1182,7 +1196,11 @@ mod tests
         let root = occupy(r, ID_R);
         let src = occupy(a, ID_A);
         // SAFETY: single-threaded test ownership of the leaked CSpace.
-        unsafe { (*a).slot_mut(src.index.get()).expect("src slot").object = Some(obj) };
+        unsafe {
+            (*a).slot(src.index.get())
+                .expect("src slot")
+                .set_object(obj);
+        };
         // SAFETY: single-threaded test ownership of the leaked CSpace.
         let handle = unsafe { (*a).cap_handle(src.index) };
         let kids = occupy_many(r, ID_R, MAX_REPARENT_EDITS + 9);
@@ -1308,7 +1326,10 @@ mod tests
         unsafe { release_moved_object(release.expect("source reference")) };
         let dst = dst_of(ID_B, handle);
         // SAFETY: single-threaded test ownership of the leaked CSpace.
-        let held = unsafe { (*b).slot(dst.index.get()).and_then(|s| s.object) };
+        let held = unsafe {
+            (*b).slot(dst.index.get())
+                .and_then(crate::cap::slot::CapabilitySlot::object)
+        };
         assert_eq!(held, Some(obj));
         crate::cap::unregister_cspace(ID_A);
         crate::cap::unregister_cspace(ID_B);

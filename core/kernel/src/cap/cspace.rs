@@ -16,7 +16,7 @@
 //! ## Free list
 //!
 //! Freed slots sit on an intrusive doubly-linked free list encoded in the
-//! slots themselves (core/kernel/src/cap/slot.rs, `CapabilitySlot::set_next_free`);
+//! slots themselves (core/kernel/src/cap/slot.rs, `CapabilitySlot::free`);
 //! see core/kernel/docs/capability-internals.md § Free Slot Tracking.
 //!
 //! ## IPC receive reserve
@@ -48,7 +48,7 @@ extern crate alloc;
 use alloc::boxed::Box;
 use core::num::{NonZeroU32, NonZeroUsize};
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
 use super::object::{CSpaceKernelObject, KernelObjectHeader};
 use super::slot::{CSpaceId, CapTag, CapabilitySlot, Rights};
@@ -233,18 +233,27 @@ const _: () = assert!(MAX_LEAVES <= GEOMETRY_LEAVES && MAX_LEAVES > TRIPLE_BASE)
 // ── Sentinel pages ────────────────────────────────────────────────────────────
 
 /// The leaf every unallocated leaf pointer names: all slots `Null`, never
-/// written. It holds no interior mutability, so it is placed in read-only
-/// data and a stray write through it faults.
+/// written. A `CSpacePage` holds atomics, which would place it in writable
+/// data, so the sentinel is a plain zero byte array of its size and
+/// alignment, which holds no interior mutability: it is placed in read-only
+/// data and a stray write through it faults. Only [`sentinel_leaf`] views it
+/// as a `CSpacePage`, and nothing reads a slot through that pointer outside a
+/// mispredicted path: [`CSpace::slot`] refuses it after the loads.
 ///
 /// With it, a leaf pointer the lookup path loads is never null, so the path
 /// carries no null test whose misprediction could dereference a null leaf;
 /// the masked fallback of [`CSpace::leaf_ptr`] resolves here too
 /// (core/kernel/docs/capability-internals.md § Speculative-Execution
 /// Hardening).
-// SAFETY: all-zero bytes are a valid `CSpacePage` (every slot `Null`, with
-// `None` object and derivation links), the state a freshly zeroed pool page
-// has.
-static SENTINEL_LEAF: CSpacePage = unsafe { core::mem::MaybeUninit::zeroed().assume_init() };
+static SENTINEL_LEAF: SentinelLeaf = SentinelLeaf([0; core::mem::size_of::<CSpacePage>()]);
+
+/// The bytes of [`SENTINEL_LEAF`]: all zero, the state of a freshly zeroed
+/// pool page, which is every slot `Null` with no object and no links.
+#[repr(C, align(8))]
+struct SentinelLeaf([u8; core::mem::size_of::<CSpacePage>()]);
+
+// The sentinel's alignment serves every `CSpacePage` field.
+const _: () = assert!(core::mem::align_of::<CSpacePage>() <= core::mem::align_of::<SentinelLeaf>());
 
 /// The level-1 directory every unallocated level-1 pointer names: each entry
 /// names [`SENTINEL_LEAF`]. Never written; its entries are atomics only
@@ -266,11 +275,11 @@ static SENTINEL_DIR3: DirLevel3 = DirPage {
 };
 
 /// [`SENTINEL_LEAF`] as the pointer type a leaf entry holds. Nothing writes
-/// through it: [`CSpace::slot_mut`] refuses it, and a grow publishes a fresh
+/// through it: [`CSpace::slot`] refuses it, and a grow publishes a fresh
 /// page in its place.
 const fn sentinel_leaf() -> *mut CSpacePage
 {
-    (&raw const SENTINEL_LEAF).cast_mut()
+    (&raw const SENTINEL_LEAF).cast::<CSpacePage>().cast_mut()
 }
 
 /// [`SENTINEL_DIR`] as the pointer type a level-1 entry holds. Its entries
@@ -426,19 +435,20 @@ const DEEP_REGIONS: [(usize, usize, u32); 3] = [
 /// are stable for the lifetime of the capability they hold.
 ///
 /// To add a capability: call [`insert_cap`][CSpace::insert_cap].
-/// To look up a slot: call [`slot`][CSpace::slot] or [`slot_mut`][CSpace::slot_mut].
+/// To look up a slot: call [`slot`][CSpace::slot].
 ///
 /// ## Concurrency and memory ordering
 ///
 /// State is split between the `CSpace` spinlock and `DERIVATION_LOCK`;
 /// directory and leaf pointers are write-once and Release-published by
-/// [`grow`][Self::grow], so [`slot`][Self::slot] serves lock-free readers
-/// (the transfer pre-validation and the capability-tree syscalls' unlocked
-/// pre-checks, which dereference no object). A syscall that uses the object
-/// a handle names reads the slot under this `CSpace`'s lock instead, and pins
-/// the object there (`syscall::pin_slot`). The full
-/// contract is in core/kernel/docs/capability-internals.md § Storage: Hybrid
-/// Radix Directory.
+/// [`grow`][Self::grow], so [`slot`][Self::slot] serves lock-free readers.
+/// Every field is an atomic or the lock, and every method takes `&self`: no
+/// `&mut CSpace` exists while the `CSpace` is shared. A syscall that uses the
+/// object a handle names enters the slot's read section and pins the object
+/// there, without this lock, falling back to the lock when the slot is
+/// closing or busy (`syscall::pin_checked`). The full contract is in
+/// core/kernel/docs/capability-internals.md § Storage: Hybrid Radix Directory
+/// and § Lockless Lookup.
 pub struct CSpace
 {
     id: CSpaceId,
@@ -462,30 +472,28 @@ pub struct CSpace
     /// Grow cursor: leaves `0..next_leaf` are allocated (contiguously);
     /// `next_leaf` is the next leaf `grow` will materialise. A `u32` holds it:
     /// a compile-time assert bounds `MAX_LEAVES` by `u32::MAX`.
-    next_leaf: u32,
+    next_leaf: AtomicU32,
     /// Total usable slots allocated across all pages (excludes slot 0).
-    allocated_slots: usize,
+    allocated_slots: AtomicUsize,
     /// Slot-page pool exhaustions seen by `grow`, for the throttled
     /// diagnostic (logged at powers of two). A wrapping diagnostic counter;
     /// it bounds no capacity.
-    pool_exhaustions: u32,
-    /// Head of the intrusive free list; None if no free slots.
+    pool_exhaustions: AtomicU32,
+    /// Head of the intrusive free list; 0 if no free slots.
     ///
-    /// Slot 0 is permanently null and never placed on the free list, so the
-    /// head index is always non-zero when present — encoded in the type.
-    free_head: Option<NonZeroU32>,
-    /// Tail of the intrusive free list; None if no free slots. `grow`
+    /// Slot 0 is permanently null and never placed on the free list, so a
+    /// present head index is non-zero and 0 is free to mean none.
+    free_head: AtomicU32,
+    /// Tail of the intrusive free list; 0 if no free slots. `grow`
     /// appends a new leaf's slots here, so the slots a general allocation
     /// leaves free for the IPC receive reserve are handed out before the new
     /// leaf's and allocation order stays ascending across a grow.
-    free_tail: Option<NonZeroU32>,
+    free_tail: AtomicU32,
     /// Number of slots currently on the free list (for O(1) `pre_allocate`).
-    free_count: usize,
-    /// Protects concurrent access to all `CSpace` state: the grow cursor, the
-    /// counters, and the free list above are bare fields owned by this lock,
-    /// under the exception of docs/coding-standards.md § Concurrency
-    /// (core/kernel/docs/capability-internals.md § Storage: Hybrid Radix
-    /// Directory records it).
+    free_count: AtomicUsize,
+    /// Serialises every writer of `CSpace` state: the grow cursor, the
+    /// counters, and the free list above are written only under it, Relaxed,
+    /// the lock ordering them; the slot fills and frees are made under it.
     pub(crate) lock: crate::sync::Spinlock,
     /// Pool source for new slot and directory pages (pop from
     /// `CSpaceKernelObject::alloc_slot_page`); null only in the host-test
@@ -500,18 +508,10 @@ pub struct CSpace
     /// § Teardown Drain).
     draining: AtomicBool,
     /// Host-test stand-in for a finite slot-page pool: the heap pages the
-    /// test stub may still allocate, or `None` for unbounded.
+    /// test stub may still allocate, `usize::MAX` for unbounded.
     #[cfg(test)]
-    test_page_budget: Option<usize>,
+    test_page_budget: AtomicUsize,
 }
-
-// SAFETY: page pointers are write-once, Release-published after full
-// initialisation, and never freed while the CSpace is live; all other state
-// is mutated only under `self.lock` (or single-threaded refcount-0
-// teardown). Lock-free readers use Acquire loads.
-unsafe impl Send for CSpace {}
-// SAFETY: see Send impl above.
-unsafe impl Sync for CSpace {}
 
 impl CSpace
 {
@@ -570,17 +570,17 @@ impl CSpace
             fill_sentinel(&raw mut (*dst).indirect, sentinel_dir());
             fill_sentinel(&raw mut (*dst).double, sentinel_dir2());
             fill_sentinel(&raw mut (*dst).triple, sentinel_dir3());
-            (&raw mut (*dst).next_leaf).write(0);
-            (&raw mut (*dst).allocated_slots).write(0);
-            (&raw mut (*dst).pool_exhaustions).write(0);
-            (&raw mut (*dst).free_head).write(None);
-            (&raw mut (*dst).free_tail).write(None);
-            (&raw mut (*dst).free_count).write(0);
+            (&raw mut (*dst).next_leaf).write(AtomicU32::new(0));
+            (&raw mut (*dst).allocated_slots).write(AtomicUsize::new(0));
+            (&raw mut (*dst).pool_exhaustions).write(AtomicU32::new(0));
+            (&raw mut (*dst).free_head).write(AtomicU32::new(0));
+            (&raw mut (*dst).free_tail).write(AtomicU32::new(0));
+            (&raw mut (*dst).free_count).write(AtomicUsize::new(0));
             (&raw mut (*dst).lock).write(crate::sync::Spinlock::new());
             (&raw mut (*dst).kobj).write(AtomicPtr::new(core::ptr::null_mut()));
             (&raw mut (*dst).draining).write(AtomicBool::new(false));
             #[cfg(test)]
-            (&raw mut (*dst).test_page_budget).write(None);
+            (&raw mut (*dst).test_page_budget).write(AtomicUsize::new(usize::MAX));
         }
     }
 
@@ -623,9 +623,68 @@ impl CSpace
     /// Bound the host-test stub's heap pages to `pages`, standing in for a
     /// finite slot-page pool.
     #[cfg(test)]
-    pub(crate) fn set_test_page_budget(&mut self, pages: usize)
+    pub(crate) fn set_test_page_budget(&self, pages: usize)
     {
-        self.test_page_budget = Some(pages);
+        self.test_page_budget.store(pages, Ordering::Relaxed);
+    }
+
+    // ── The lock-owned state ──────────────────────────────────────────────────
+    //
+    // The grow cursor, the slot counts and the free list are written only
+    // under `self.lock` (or in the teardown's exclusive phase). They are
+    // atomics, read and written Relaxed, the lock ordering them, so that every
+    // method takes `&self`: a lockless lookup holds `&CSpace` while a lock
+    // holder writes them, and no `&mut CSpace` exists while the `CSpace` is
+    // shared.
+
+    /// The grow cursor: leaves `0..next_leaf()` are allocated.
+    fn next_leaf(&self) -> usize
+    {
+        self.next_leaf.load(Ordering::Relaxed) as usize
+    }
+
+    /// The free list's head.
+    fn free_head(&self) -> Option<NonZeroU32>
+    {
+        NonZeroU32::new(self.free_head.load(Ordering::Relaxed))
+    }
+
+    /// The free list's tail.
+    fn free_tail(&self) -> Option<NonZeroU32>
+    {
+        NonZeroU32::new(self.free_tail.load(Ordering::Relaxed))
+    }
+
+    fn set_free_head(&self, head: Option<NonZeroU32>)
+    {
+        self.free_head
+            .store(head.map_or(0, NonZeroU32::get), Ordering::Relaxed);
+    }
+
+    fn set_free_tail(&self, tail: Option<NonZeroU32>)
+    {
+        self.free_tail
+            .store(tail.map_or(0, NonZeroU32::get), Ordering::Relaxed);
+    }
+
+    /// The slots on the free list.
+    fn free_count(&self) -> usize
+    {
+        self.free_count.load(Ordering::Relaxed)
+    }
+
+    /// Add `delta` slots to the free count (`grow`, `free_slot`); the count
+    /// stays at most the allocated slots, so it does not wrap.
+    fn add_free(&self, delta: usize)
+    {
+        self.free_count.fetch_add(delta, Ordering::Relaxed);
+    }
+
+    /// Take one slot off the free count (a pop, a placement); the slot was
+    /// counted free, so the count does not wrap.
+    fn take_free(&self)
+    {
+        self.free_count.fetch_sub(1, Ordering::Relaxed);
     }
 
     /// Return this `CSpace`'s unique identifier.
@@ -663,7 +722,7 @@ impl CSpace
     /// populate it.
     ///
     /// The returned index is always non-zero (slot 0 is reserved).
-    pub fn allocate_slot(&mut self) -> Result<NonZeroU32, CapError>
+    pub fn allocate_slot(&self) -> Result<NonZeroU32, CapError>
     {
         self.pre_allocate(IPC_RECV_RESERVE + 1)?;
         self.pop_free_slot()
@@ -674,48 +733,41 @@ impl CSpace
     ///
     /// Errors as [`Self::allocate_slot`], reached only once every free slot,
     /// the reserve included, is taken and the `CSpace` cannot grow.
-    pub fn allocate_transfer_slot(&mut self) -> Result<NonZeroU32, CapError>
+    pub fn allocate_transfer_slot(&self) -> Result<NonZeroU32, CapError>
     {
         self.pre_allocate(1)?;
         self.pop_free_slot()
     }
 
     /// Pop the free list's head. The caller has made the list non-empty.
-    fn pop_free_slot(&mut self) -> Result<NonZeroU32, CapError>
+    fn pop_free_slot(&self) -> Result<NonZeroU32, CapError>
     {
-        let idx = self.free_head.ok_or(CapError::OutOfSlots)?;
+        let idx = self.free_head().ok_or(CapError::OutOfSlots)?;
+        let slot = self.slot(idx.get()).ok_or(CapError::InvalidIndex)?;
+        // The free-time guard prevents an occupied slot from ever entering
+        // the list; this catches any other corruption source before we hand
+        // the slot out, so `allocate_slot` never returns an occupied slot.
+        debug_assert!(
+            slot.is_on_free_list(),
+            "allocate_slot popped a slot not on the free list"
+        );
+        let next = slot.next_free();
 
-        // Read next_free through a shared borrow, then drop it before the
-        // mutable borrow so the borrow checker is satisfied.
-        let next = {
-            let slot = self.slot(idx.get()).ok_or(CapError::InvalidIndex)?;
-            // The free-time guard prevents an occupied slot from ever entering
-            // the list; this catches any other corruption source before we hand
-            // the slot out, so `allocate_slot` never returns an occupied slot.
-            debug_assert!(
-                slot.is_on_free_list(),
-                "allocate_slot popped a slot not on the free list"
-            );
-            slot.next_free()
-        };
-
-        self.free_head = next;
+        self.set_free_head(next);
         if next.is_none()
         {
-            self.free_tail = None;
+            self.set_free_tail(None);
         }
         if let Some(new_head) = next
-            && let Some(head_slot) = self.slot_mut(new_head.get())
+            && let Some(head_slot) = self.slot(new_head.get())
         {
             head_slot.set_prev_free_link(None);
         }
         // Clear the slot (removes free-list encoding) but keep the per-slot
         // generation that `free_slot` left, so the minted cap handle's
         // generation matches the slot the recipient will resolve (#349).
-        let slot = self.slot_mut(idx.get()).ok_or(CapError::InvalidIndex)?;
         slot.clear_keep_generation();
-        // The popped slot was counted free, so the count does not saturate.
-        self.free_count = self.free_count.saturating_sub(1);
+        self.take_free();
         Ok(idx)
     }
 
@@ -726,7 +778,7 @@ impl CSpace
     /// from the wrapper's pool; the host-test stub allocates from the heap.
     /// `T` must be a page-sized-or-smaller type whose all-zeros bit pattern
     /// is a valid value (both `CSpacePage` and every `DirPage` are).
-    fn alloc_zeroed_page<T>(&mut self) -> Result<NonNull<T>, CapError>
+    fn alloc_zeroed_page<T>(&self) -> Result<NonNull<T>, CapError>
     {
         const {
             assert!(
@@ -751,14 +803,16 @@ impl CSpace
                 // pool-starved CSpace reaches this under the derivation
                 // lock, and a console write per attempt must not serialise
                 // behind it.
-                self.pool_exhaustions = self.pool_exhaustions.wrapping_add(1);
-                let occurrence = self.pool_exhaustions;
+                let occurrence = self
+                    .pool_exhaustions
+                    .fetch_add(1, Ordering::Relaxed)
+                    .wrapping_add(1);
                 if occurrence.is_power_of_two()
                 {
                     crate::kprintln!(
                         warn: "cspace: slot-page pool exhausted, id={} allocated={} occurrence={}",
                         self.id,
-                        self.allocated_slots,
+                        self.allocated_slots(),
                         occurrence
                     );
                 }
@@ -773,13 +827,15 @@ impl CSpace
         {
             if kobj_ptr.is_null()
             {
-                if let Some(left) = self.test_page_budget.as_mut()
+                // `usize::MAX` is the unbounded default.
+                let left = self.test_page_budget.load(Ordering::Relaxed);
+                if left == 0
                 {
-                    if *left == 0
-                    {
-                        return Err(CapError::PoolExhausted);
-                    }
-                    *left -= 1;
+                    return Err(CapError::PoolExhausted);
+                }
+                if left != usize::MAX
+                {
+                    self.test_page_budget.store(left - 1, Ordering::Relaxed);
                 }
                 // Test stub: no retype machinery, allocate via the host
                 // heap.
@@ -796,7 +852,7 @@ impl CSpace
 
     /// Allocate a directory page whose every entry names `child` (the empty
     /// state; no entry is ever null), not yet published.
-    fn new_dir<T>(&mut self, child: *mut T) -> Result<*mut DirPage<T>, CapError>
+    fn new_dir<T>(&self, child: *mut T) -> Result<*mut DirPage<T>, CapError>
     {
         let dir: NonNull<DirPage<T>> = self.alloc_zeroed_page()?;
         // SAFETY: dir points at an exclusively-owned page not yet published
@@ -816,7 +872,7 @@ impl CSpace
     /// reduces each below its region's root entries), is
     /// [`CapError::InvalidIndex`].
     fn root_dir<T>(
-        &mut self,
+        &self,
         root: fn(&Self) -> &[AtomicPtr<DirPage<T>>],
         i: usize,
         sentinel: *mut DirPage<T>,
@@ -849,7 +905,7 @@ impl CSpace
     /// `parent` is a live, published directory page of this `CSpace` (never a
     /// sentinel), and the caller holds this `CSpace`'s lock.
     unsafe fn child_dir<T>(
-        &mut self,
+        &self,
         parent: *mut DirPage<DirPage<T>>,
         i: usize,
         sentinel: *mut DirPage<T>,
@@ -876,7 +932,7 @@ impl CSpace
     /// level first. A page materialised here stays published if a lower one,
     /// or the leaf, then fails to allocate: already paid for, it serves the
     /// next grow.
-    fn ensure_leaf_dir(&mut self, leaf: usize) -> Result<*mut DirLeaves, CapError>
+    fn ensure_leaf_dir(&self, leaf: usize) -> Result<*mut DirLeaves, CapError>
     {
         const F2: usize = DIR_FANOUT * DIR_FANOUT;
         const F3: usize = F2 * DIR_FANOUT;
@@ -988,9 +1044,9 @@ impl CSpace
     /// publishes it, and advances the cursor; slot 0 in the first leaf is
     /// skipped. Failure behaviour follows core/kernel/docs/capability-internals.md
     /// § Storage: Hybrid Radix Directory.
-    fn grow(&mut self) -> Result<(), CapError>
+    fn grow(&self) -> Result<(), CapError>
     {
-        let leaf_idx = self.next_leaf as usize;
+        let leaf_idx = self.next_leaf();
         if leaf_idx >= MAX_LEAVES
         {
             return Err(CapError::OutOfSlots);
@@ -1007,10 +1063,11 @@ impl CSpace
             Some(self.ensure_leaf_dir(leaf_idx)?)
         };
 
-        let mut page_nn: NonNull<CSpacePage> = self.alloc_zeroed_page()?;
+        let page_nn: NonNull<CSpacePage> = self.alloc_zeroed_page()?;
         // SAFETY: page_nn points at an exclusively-owned, zeroed CSpacePage
-        // not yet published to any reader.
-        let page = unsafe { page_nn.as_mut() };
+        // not yet published to any reader; an all-zeros slot is a valid
+        // Null slot of generation 0.
+        let page = unsafe { page_nn.as_ref() };
 
         // Thread the leaf's slots onto the free list BEFORE publication so
         // the Release store below orders the initialised slot bytes ahead
@@ -1025,16 +1082,11 @@ impl CSpace
         // inserts gets consecutive indices, as `InitInfo`'s contiguous
         // Memory-cap ranges require). The predecessor links make
         // `remove_from_free_list` O(1).
-        let old_tail = self.free_tail;
+        let old_tail = self.free_tail();
         let mut prev = old_tail;
         let mut first: Option<NonZeroU32> = None;
         let mut new_free = 0usize;
-        let mut slots = page
-            .slots
-            .iter_mut()
-            .zip(base..)
-            .skip(start_slot)
-            .peekable();
+        let mut slots = page.slots.iter().zip(base..).skip(start_slot).peekable();
         while let Some((slot, index)) = slots.next()
         {
             // `index >= 1`: `start_slot` skips slot 0 of the first leaf. A
@@ -1049,26 +1101,24 @@ impl CSpace
             let next = slots
                 .peek()
                 .and_then(|&(_, next)| NonZeroU32::new(next as u32));
-            slot.set_next_free(next);
-            slot.set_prev_free_link(prev);
+            slot.set_free(next, prev);
             prev = Some(idx);
             first.get_or_insert(idx);
             new_free = new_free.saturating_add(1);
         }
         match old_tail
         {
-            // The old tail lives in an already-published page, reached via
-            // slot_mut.
+            // The old tail lives in an already-published page.
             Some(tail) =>
             {
-                if let Some(tail_slot) = self.slot_mut(tail.get())
+                if let Some(tail_slot) = self.slot(tail.get())
                 {
                     tail_slot.set_next_free_link(first);
                 }
             }
-            None => self.free_head = first,
+            None => self.set_free_head(first),
         }
-        self.free_tail = prev;
+        self.set_free_tail(prev);
 
         // Publish. The entry exists: a leaf with no level-1 page is below
         // `INDIRECT_BASE`, the direct region's length, and a leaf's entry in
@@ -1093,9 +1143,9 @@ impl CSpace
 
         // The cursor stays at most `MAX_LEAVES`, which fits a u32, and the
         // slot counts at most `MAX_SLOTS_STRUCTURAL`: none saturates.
-        self.next_leaf = self.next_leaf.saturating_add(1);
-        self.allocated_slots = self.allocated_slots.saturating_add(new_free);
-        self.free_count = self.free_count.saturating_add(new_free);
+        self.next_leaf.fetch_add(1, Ordering::Relaxed);
+        self.allocated_slots.fetch_add(new_free, Ordering::Relaxed);
+        self.add_free(new_free);
         Ok(())
     }
 
@@ -1188,29 +1238,11 @@ impl CSpace
         }
         // SAFETY: page is a live leaf (not the sentinel, checked above); leaf
         // pages are never freed or moved while the CSpace is live;
-        // CapabilitySlot is repr(C) and the page bytes belong to this CSpace.
-        // Content races are defended by tag/generation checks at every
-        // resolution site.
+        // CapabilitySlot is repr(C), of atomic fields only, and the page bytes
+        // belong to this CSpace. A slot is shared only through `&`, so every
+        // write to it is one of its atomic accessors.
         let page = unsafe { &*page };
         page.slots.get(idx % L2_SIZE)
-    }
-
-    /// Mutable variant of [`slot`][Self::slot]. Never returns a slot of the
-    /// sentinel leaf.
-    pub fn slot_mut(&mut self, index: u32) -> Option<&mut CapabilitySlot>
-    {
-        let idx = index as usize;
-        let page = self.leaf_ptr(idx / L2_SIZE);
-        if page == sentinel_leaf()
-        {
-            return None;
-        }
-        // SAFETY: same as `slot`; `&mut self` comes from the holder of
-        // whichever lock domain guards the fields being written (see the
-        // struct's concurrency contract). The sentinel, which is shared and
-        // read-only, is refused above.
-        let page = unsafe { &mut *page };
-        page.slots.get_mut(idx % L2_SIZE)
     }
 
     /// Number of allocated leaf pages; leaves `0..leaf_count()` are exactly
@@ -1220,7 +1252,7 @@ impl CSpace
     /// `dealloc_object(CSpaceObj)` to bound its walk of the dying `CSpace`.
     pub(crate) fn leaf_count(&self) -> usize
     {
-        self.next_leaf as usize
+        self.next_leaf()
     }
 
     /// Pool pages a grow to cover `index`'s leaf would consume: the
@@ -1237,7 +1269,7 @@ impl CSpace
     pub(crate) fn pages_to_cover(&self, index: u32) -> u64
     {
         let target_leaf = index as usize / L2_SIZE;
-        let next = self.next_leaf as usize;
+        let next = self.next_leaf();
         if target_leaf < next || target_leaf >= MAX_LEAVES
         {
             return 0;
@@ -1281,11 +1313,11 @@ impl CSpace
     /// An `index` beyond the structural ceiling is clamped to the last leaf: the
     /// caller never passes one (`pages_to_cover` reports zero pages for it, and
     /// `insert_cap_at` rejects it), so the clamp only keeps this function total.
-    pub(crate) fn grow_toward(&mut self, index: u32, max_leaves: usize) -> Result<bool, CapError>
+    pub(crate) fn grow_toward(&self, index: u32, max_leaves: usize) -> Result<bool, CapError>
     {
         let target_leaf = (index as usize / L2_SIZE).min(MAX_LEAVES - 1);
         let mut grown = 0usize;
-        while (self.next_leaf as usize) <= target_leaf
+        while self.next_leaf() <= target_leaf
         {
             if grown >= max_leaves
             {
@@ -1298,28 +1330,34 @@ impl CSpace
         Ok(true)
     }
 
-    /// Return a slot to the free list and clear its contents.
+    /// Return a slot to the free list and clear its contents, at the next
+    /// generation.
+    ///
+    /// Closes the slot to lockless lookups and waits until those inside it
+    /// have left before it writes the slot ([`CapabilitySlot::free`]): at
+    /// most one read section of each, a bounded wait under this `CSpace`'s
+    /// lock (core/kernel/docs/capability-internals.md § Lockless Lookup).
     ///
     /// Silently ignores an out-of-range, unmapped, or zero index.
     ///
     /// Callers freeing an occupied slot MUST hold `DERIVATION_LOCK` around
     /// the free (in addition to this `CSpace`'s spinlock): the derivation
-    /// code's occupancy gate (`resolve_slot_mut`) relies on
+    /// code's occupancy gate (`resolve_slot`) relies on
     /// occupied-to-free transitions being excluded while it holds that
     /// lock.
     ///
     /// Rejects a double-free of any slot (head, interior, or tail) via
     /// [`CapabilitySlot::is_on_free_list`]; see
     /// core/kernel/docs/capability-internals.md § Free Slot Tracking.
-    pub fn free_slot(&mut self, index: u32)
+    pub fn free_slot(&self, index: u32)
     {
         let Some(nz_index) = NonZeroU32::new(index)
         else
         {
             return;
         };
-        let old_head = self.free_head;
-        let Some(slot) = self.slot_mut(index)
+        let old_head = self.free_head();
+        let Some(slot) = self.slot(index)
         else
         {
             return;
@@ -1330,47 +1368,47 @@ impl CSpace
             crate::kprintln!(warn: "cspace: slot freed twice, index={}", index);
             return;
         }
-        if slot.tag != CapTag::Null
-            && let Some(object) = slot.object
+        let word = slot.word();
+        if word.tag() != CapTag::Null
+            && let Some(object) = slot.object()
         {
             // SAFETY: an occupied slot holds a reference on its object, so the
             // object it names is live, of the type its tag names, and its fill
             // counted it.
-            unsafe { super::object::note_slot_released(slot.tag, slot.rights, object) };
+            unsafe { super::object::note_slot_released(word.tag(), word.rights(), object) };
         }
-        // Bump the per-slot generation before returning the slot to the free
-        // list (the legitimate-free path only — the double-free guard above
-        // returns without bumping). Every outstanding handle to the prior
-        // occupant now carries a stale generation and fails lookup_cap (#349).
-        slot.bump_generation();
-        slot.set_next_free(old_head);
-        self.free_head = Some(nz_index);
+        // The free bumps the per-slot generation (the legitimate-free path
+        // only — the double-free guard above returns without bumping). Every
+        // outstanding handle to the prior occupant now carries a stale
+        // generation and fails lookup_cap (#349).
+        slot.free(old_head);
+        self.set_free_head(Some(nz_index));
         if old_head.is_none()
         {
-            self.free_tail = Some(nz_index);
+            self.set_free_tail(Some(nz_index));
         }
         if let Some(old_head_idx) = old_head
-            && let Some(old_head_slot) = self.slot_mut(old_head_idx.get())
+            && let Some(old_head_slot) = self.slot(old_head_idx.get())
         {
             old_head_slot.set_prev_free_link(Some(nz_index));
         }
-        // At most the allocated slots: does not saturate.
-        self.free_count = self.free_count.saturating_add(1);
+        self.add_free(1);
     }
 
-    /// Allocate a slot, populate it with the given capability, and return the
-    /// slot index.
+    /// Allocate a slot, populate it with the given capability and badge (0
+    /// for none), and return the slot index.
     ///
     /// The returned index is always non-zero (inherited from `allocate_slot`).
     pub fn insert_cap(
-        &mut self,
+        &self,
         tag: CapTag,
         rights: Rights,
+        badge: u64,
         object: NonNull<KernelObjectHeader>,
     ) -> Result<NonZeroU32, CapError>
     {
         let index = self.allocate_slot()?;
-        self.fill_slot(index, tag, rights, object)?;
+        self.fill_slot(index, tag, rights, badge, object)?;
         Ok(index)
     }
 
@@ -1378,14 +1416,15 @@ impl CSpace
     /// slot comes from [`allocate_transfer_slot`](Self::allocate_transfer_slot),
     /// so the IPC receive reserve is available to it.
     pub fn insert_cap_transfer(
-        &mut self,
+        &self,
         tag: CapTag,
         rights: Rights,
+        badge: u64,
         object: NonNull<KernelObjectHeader>,
     ) -> Result<NonZeroU32, CapError>
     {
         let index = self.allocate_transfer_slot()?;
-        self.fill_slot(index, tag, rights, object)?;
+        self.fill_slot(index, tag, rights, badge, object)?;
         Ok(index)
     }
 
@@ -1393,25 +1432,22 @@ impl CSpace
     /// counting it on the object's slot counts
     /// ([`note_slot_filled`](super::object::note_slot_filled)).
     ///
-    /// `object` is the live object the caller hands the slot's reference to,
-    /// as for every insert.
+    /// The badge is written with the rest of the slot, before the header word
+    /// that publishes the capability to lockless lookups
+    /// ([`CapabilitySlot::fill`]): a slot's badge never changes while it is
+    /// occupied. `object` is the live object the caller hands the slot's
+    /// reference to, as for every insert.
     fn fill_slot(
-        &mut self,
+        &self,
         index: NonZeroU32,
         tag: CapTag,
         rights: Rights,
+        badge: u64,
         object: NonNull<KernelObjectHeader>,
     ) -> Result<(), CapError>
     {
-        let slot = self.slot_mut(index.get()).ok_or(CapError::InvalidIndex)?;
-        slot.tag = tag;
-        slot.rights = rights;
-        slot.badge = 0;
-        slot.object = Some(object);
-        slot.deriv_parent = None;
-        slot.deriv_first_child = None;
-        slot.deriv_next_sibling = None;
-        slot.deriv_prev_sibling = None;
+        let slot = self.slot(index.get()).ok_or(CapError::InvalidIndex)?;
+        slot.fill(tag, rights, badge, object);
         // SAFETY: the inserting caller hands this slot a reference on the live
         // object, of the type `tag` names.
         unsafe { super::object::note_slot_filled(tag, rights, object) };
@@ -1437,10 +1473,10 @@ impl CSpace
     ///
     /// Convenience over [`insert_cap`](Self::insert_cap) +
     /// [`cap_handle`](Self::cap_handle) for the common mint path: the
-    /// generation read happens under the same `&mut self` the caller already
-    /// holds the `CSpace` lock for, so no separate locked read is needed.
+    /// generation read happens under the `CSpace` lock the caller already
+    /// holds for the insert, so no separate locked read is needed.
     pub fn insert_cap_handle(
-        &mut self,
+        &self,
         tag: CapTag,
         rights: Rights,
         object: NonNull<KernelObjectHeader>,
@@ -1451,18 +1487,18 @@ impl CSpace
     }
 
     /// [`insert_cap`](Self::insert_cap) returning the slot index and the
-    /// handle minted under the same `&mut self`: for callers that link the
+    /// handle minted under the same `CSpace` lock hold: for callers that link the
     /// new slot (they need the index) and return the handle to userspace,
     /// which must be read before the `CSpace` lock is released — a later
     /// read could carry the generation of a sibling's refill of the slot.
     pub fn insert_cap_slot_and_handle(
-        &mut self,
+        &self,
         tag: CapTag,
         rights: Rights,
         object: NonNull<KernelObjectHeader>,
     ) -> Result<(NonZeroU32, u64), CapError>
     {
-        let index = self.insert_cap(tag, rights, object)?;
+        let index = self.insert_cap(tag, rights, 0, object)?;
         Ok((index, self.cap_handle(index)))
     }
 
@@ -1471,19 +1507,19 @@ impl CSpace
     /// rights. Use for static mints; dynamic restamp paths (copy/move/derive)
     /// keep the untyped API.
     pub fn insert_cap_typed<K: super::slot::CapKind>(
-        &mut self,
+        &self,
         rights: super::slot::TypedRights<K>,
         object: NonNull<KernelObjectHeader>,
     ) -> Result<NonZeroU32, CapError>
     {
-        self.insert_cap(K::TAG, rights.erase(), object)
+        self.insert_cap(K::TAG, rights.erase(), 0, object)
     }
 
     /// [`insert_cap_handle`](Self::insert_cap_handle) with the tag derived
     /// from the typed rights argument; see
     /// [`insert_cap_typed`](Self::insert_cap_typed).
     pub fn insert_cap_handle_typed<K: super::slot::CapKind>(
-        &mut self,
+        &self,
         rights: super::slot::TypedRights<K>,
         object: NonNull<KernelObjectHeader>,
     ) -> Result<u64, CapError>
@@ -1495,9 +1531,9 @@ impl CSpace
     /// further grow. The IPC paths call it before a transfer, whose inserts
     /// may take the [`IPC_RECV_RESERVE`]; the general allocation path calls
     /// it with the reserve added.
-    pub fn pre_allocate(&mut self, min_free: usize) -> Result<(), CapError>
+    pub fn pre_allocate(&self, min_free: usize) -> Result<(), CapError>
     {
-        while self.free_count < min_free
+        while self.free_count() < min_free
         {
             self.grow()?;
         }
@@ -1511,7 +1547,7 @@ impl CSpace
     /// O(1) through the predecessor link (see
     /// core/kernel/docs/capability-internals.md § Free Slot Tracking). Called by
     /// `insert_cap_at` explicit placement under the `CSpace` spinlock.
-    pub fn remove_from_free_list(&mut self, target: u32) -> bool
+    pub fn remove_from_free_list(&self, target: u32) -> bool
     {
         let Some(target_nz) = NonZeroU32::new(target)
         else
@@ -1525,36 +1561,35 @@ impl CSpace
         };
         debug_assert_eq!(
             prev.is_none(),
-            self.free_head == Some(target_nz),
+            self.free_head() == Some(target_nz),
             "free-list head/prev disagreement"
         );
         match prev
         {
-            None => self.free_head = next,
+            None => self.set_free_head(next),
             Some(p) =>
             {
-                if let Some(prev_slot) = self.slot_mut(p.get())
+                if let Some(prev_slot) = self.slot(p.get())
                 {
                     prev_slot.set_next_free_link(next);
                 }
             }
         }
         if let Some(n) = next
-            && let Some(next_slot) = self.slot_mut(n.get())
+            && let Some(next_slot) = self.slot(n.get())
         {
             next_slot.set_prev_free_link(prev);
         }
         if next.is_none()
         {
-            self.free_tail = prev;
+            self.set_free_tail(prev);
         }
-        // The slot was counted free: does not saturate.
-        self.free_count = self.free_count.saturating_sub(1);
+        self.take_free();
         // Drop the free-list marker so the unlinked slot is canonical
         // off-list (same state as an `allocate_slot` pop). Keep the
         // generation so a cap later placed here via insert_cap_at carries
         // the recycled slot's generation (#349).
-        if let Some(slot) = self.slot_mut(target)
+        if let Some(slot) = self.slot(target)
         {
             slot.clear_keep_generation();
         }
@@ -1576,10 +1611,11 @@ impl CSpace
     /// - [`CapError::OutOfSlots`] — the directory is structurally full with
     ///   no more than the reserve free.
     pub fn insert_cap_at(
-        &mut self,
+        &self,
         index: u32,
         tag: CapTag,
         rights: Rights,
+        badge: u64,
         object: core::ptr::NonNull<KernelObjectHeader>,
     ) -> Result<(), CapError>
     {
@@ -1607,7 +1643,7 @@ impl CSpace
         // for them (`sys_cap_copy` and `sys_cap_move`, the only syscall
         // callers; the host tests drive this loop directly).
         let leaf_idx = index as usize / L2_SIZE;
-        while (self.next_leaf as usize) <= leaf_idx
+        while self.next_leaf() <= leaf_idx
         {
             self.grow()?;
         }
@@ -1629,7 +1665,7 @@ impl CSpace
         self.remove_from_free_list(index);
 
         let index = NonZeroU32::new(index).ok_or(CapError::InvalidIndex)?;
-        self.fill_slot(index, tag, rights, object)
+        self.fill_slot(index, tag, rights, badge, object)
     }
 
     /// Count the number of non-null (occupied) slots.
@@ -1638,7 +1674,7 @@ impl CSpace
     pub fn populated_count(&self) -> usize
     {
         // Every free slot is an allocated one.
-        self.allocated_slots.saturating_sub(self.free_count)
+        self.allocated_slots().saturating_sub(self.free_count())
     }
 
     /// Total usable slots allocated across all pages (excludes slot 0).
@@ -1648,7 +1684,7 @@ impl CSpace
     /// remaining growth-budget pages would add.
     pub fn allocated_slots(&self) -> usize
     {
-        self.allocated_slots
+        self.allocated_slots.load(Ordering::Relaxed)
     }
 
     /// Call `f` with each non-null slot's tag, rights, and kernel object
@@ -1671,7 +1707,7 @@ impl CSpace
         L: FnMut(),
         F: FnMut(CapTag, Rights, NonNull<KernelObjectHeader>),
     {
-        for leaf_idx in 0..self.next_leaf as usize
+        for leaf_idx in 0..self.next_leaf()
         {
             leaf();
             let page = self.leaf_ptr(leaf_idx);
@@ -1683,10 +1719,11 @@ impl CSpace
                 let start = usize::from(leaf_idx == 0);
                 for slot in page.slots.iter().skip(start)
                 {
-                    if slot.tag != CapTag::Null
-                        && let Some(obj) = slot.object
+                    let word = slot.word();
+                    if word.tag() != CapTag::Null
+                        && let Some(obj) = slot.object()
                     {
-                        f(slot.tag, slot.rights, obj);
+                        f(word.tag(), word.rights(), obj);
                     }
                 }
             }
@@ -1845,13 +1882,13 @@ mod tests
     {
         let cs = CSpace::new(0);
         assert_eq!(cs.populated_count(), 0);
-        assert_eq!(cs.allocated_slots, 0);
+        assert_eq!(cs.allocated_slots(), 0);
     }
 
     #[test]
     fn slot_zero_is_null()
     {
-        let mut cs = CSpace::new(0);
+        let cs = CSpace::new(0);
         // Force page 0 to be allocated by requesting slot 1.
         let _idx = cs.allocate_slot().unwrap();
         // Slot 0 must exist and be null.
@@ -1862,23 +1899,23 @@ mod tests
     #[test]
     fn allocate_and_lookup_round_trip()
     {
-        let mut cs = CSpace::new(0);
+        let cs = CSpace::new(0);
         let obj = dummy_object();
         let idx = cs
             .insert_cap_typed(MemRights::MAP | MemRights::WRITE, obj)
             .unwrap();
         let slot = cs.slot(idx.get()).unwrap();
-        assert_eq!(slot.tag, CapTag::Memory);
-        assert!(slot.rights.contains(MemRights::MAP.erase()));
-        assert!(slot.rights.contains(MemRights::WRITE.erase()));
-        assert_eq!(slot.object, Some(obj));
+        assert_eq!(slot.tag(), CapTag::Memory);
+        assert!(slot.rights().contains(MemRights::MAP.erase()));
+        assert!(slot.rights().contains(MemRights::WRITE.erase()));
+        assert_eq!(slot.object(), Some(obj));
     }
 
     #[test]
     fn growth_across_l2_boundary()
     {
         // Allocate L2_SIZE - 1 slots (page 0 has 55 usable slots after skipping 0).
-        let mut cs = CSpace::new(0);
+        let cs = CSpace::new(0);
         let mut indices = Vec::new();
         for _ in 0..(L2_SIZE - 1)
         {
@@ -1896,7 +1933,7 @@ mod tests
     #[test]
     fn free_and_reallocate()
     {
-        let mut cs = CSpace::new(0);
+        let cs = CSpace::new(0);
         let idx1 = cs.allocate_slot().unwrap();
         cs.free_slot(idx1.get());
         // After freeing, the next allocate should return the same index.
@@ -1911,7 +1948,7 @@ mod tests
         // fails grow with PoolExhausted, not the structural OutOfSlots.
         // The test-mode grow path returns before dereferencing the kobj
         // pointer, so a dangling marker stands in for a real wrapper.
-        let mut cs = CSpace::new(0);
+        let cs = CSpace::new(0);
         cs.set_kobj(NonNull::dangling().as_ptr());
         let err = cs.allocate_slot().unwrap_err();
         assert_eq!(err, CapError::PoolExhausted);
@@ -1920,14 +1957,14 @@ mod tests
     #[test]
     fn write_execute_cap_allowed()
     {
-        let mut cs = CSpace::new(0);
+        let cs = CSpace::new(0);
         let obj = dummy_object();
         let slot = cs
             .insert_cap_typed(MemRights::WRITE | MemRights::EXECUTE, obj)
             .expect("WRITE|EXECUTE cap should be allowed at cap level");
         let s = cs.slot(slot.get()).unwrap();
         assert!(
-            s.rights
+            s.rights()
                 .contains((MemRights::WRITE | MemRights::EXECUTE).erase())
         );
     }
@@ -1935,15 +1972,15 @@ mod tests
     #[test]
     fn pre_allocate_succeeds()
     {
-        let mut cs = CSpace::new(0);
+        let cs = CSpace::new(0);
         cs.pre_allocate(10).unwrap();
-        assert!(cs.free_count >= 10);
+        assert!(cs.free_count() >= 10);
     }
 
     #[test]
     fn populated_count_tracks_inserts()
     {
-        let mut cs = CSpace::new(0);
+        let cs = CSpace::new(0);
         assert_eq!(cs.populated_count(), 0);
         let obj = dummy_object();
         cs.insert_cap_typed(MemRights::MAP, obj).unwrap();
@@ -1955,7 +1992,7 @@ mod tests
     {
         // Allocate 3 slots; free the first; verify next alloc reuses it rather
         // than consuming a brand-new slot beyond the current high-water mark.
-        let mut cs = CSpace::new(0);
+        let cs = CSpace::new(0);
         let s1 = cs.allocate_slot().unwrap();
         let s2 = cs.allocate_slot().unwrap();
         let s3 = cs.allocate_slot().unwrap();
@@ -1980,7 +2017,7 @@ mod tests
     fn populated_count_accurate_after_repeated_inserts()
     {
         // populated_count must increment by exactly 1 for each successful insert.
-        let mut cs = CSpace::new(0);
+        let cs = CSpace::new(0);
         let obj = dummy_object();
 
         for expected in 1..=5usize
@@ -1999,15 +2036,15 @@ mod tests
     {
         // Placing a cap at index 200 (page 3) on a fresh CSpace must grow
         // every intermediate page and land the cap at exactly that slot.
-        let mut cs = CSpace::new(0);
+        let cs = CSpace::new(0);
         let obj = dummy_object();
-        cs.insert_cap_at(200, CapTag::Memory, MemRights::MAP.erase(), obj)
+        cs.insert_cap_at(200, CapTag::Memory, MemRights::MAP.erase(), 0, obj)
             .expect("insert_cap_at(200) on a fresh CSpace failed");
         let slot = cs.slot(200).expect("slot 200 unmapped after insert");
-        assert_eq!(slot.tag, CapTag::Memory);
-        assert_eq!(slot.object, Some(obj));
+        assert_eq!(slot.tag(), CapTag::Memory);
+        assert_eq!(slot.object(), Some(obj));
         // Pages 0..=3 allocated: 55 + 3 * 56 usable slots.
-        assert_eq!(cs.allocated_slots, (L2_SIZE - 1) + 3 * L2_SIZE);
+        assert_eq!(cs.allocated_slots(), (L2_SIZE - 1) + 3 * L2_SIZE);
         assert_eq!(cs.populated_count(), 1);
     }
 
@@ -2027,18 +2064,18 @@ mod tests
                     .load(Ordering::Relaxed)
             }
         };
-        let mut cs = CSpace::new(0);
+        let cs = CSpace::new(0);
         let obj = dummy_object();
         let a = cs
-            .insert_cap(CapTag::Memory, MemRights::MAP.erase(), obj)
+            .insert_cap(CapTag::Memory, MemRights::MAP.erase(), 0, obj)
             .unwrap();
-        cs.insert_cap_at(9, CapTag::Memory, MemRights::MAP.erase(), obj)
+        cs.insert_cap_at(9, CapTag::Memory, MemRights::MAP.erase(), 0, obj)
             .unwrap();
         let c = cs
-            .insert_cap_transfer(CapTag::Memory, MemRights::MAP.erase(), obj)
+            .insert_cap_transfer(CapTag::Memory, MemRights::MAP.erase(), 0, obj)
             .unwrap();
         assert!(
-            cs.insert_cap_at(9, CapTag::Memory, MemRights::MAP.erase(), obj)
+            cs.insert_cap_at(9, CapTag::Memory, MemRights::MAP.erase(), 0, obj)
                 .is_err()
         );
         assert_eq!(count(obj), 3);
@@ -2073,12 +2110,14 @@ mod tests
         let recv = EpRights::RECEIVE.erase();
         let send = EpRights::SEND.erase();
         let all = send | recv | EpRights::GRANT.erase();
-        let mut cs = CSpace::new(0);
-        let a = cs.insert_cap(CapTag::Endpoint, all, obj).unwrap();
-        cs.insert_cap_at(9, CapTag::Endpoint, recv, obj).unwrap();
-        let c = cs.insert_cap_transfer(CapTag::Endpoint, recv, obj).unwrap();
-        let s = cs.insert_cap(CapTag::Endpoint, send, obj).unwrap();
-        assert!(cs.insert_cap_at(9, CapTag::Endpoint, recv, obj).is_err());
+        let cs = CSpace::new(0);
+        let a = cs.insert_cap(CapTag::Endpoint, all, 0, obj).unwrap();
+        cs.insert_cap_at(9, CapTag::Endpoint, recv, 0, obj).unwrap();
+        let c = cs
+            .insert_cap_transfer(CapTag::Endpoint, recv, 0, obj)
+            .unwrap();
+        let s = cs.insert_cap(CapTag::Endpoint, send, 0, obj).unwrap();
+        assert!(cs.insert_cap_at(9, CapTag::Endpoint, recv, 0, obj).is_err());
         assert_eq!(count(), 3, "the Send-only slot is not counted");
         // SAFETY: the state is leaked, so live for the test.
         assert!(unsafe { (*state).has_receiver() });
@@ -2101,11 +2140,11 @@ mod tests
         // A dying CSpace's release uncounts each slot from the tag and rights
         // this walk passes, so they must be the slot's own.
         use crate::cap::slot::EpRights;
-        let mut cs = CSpace::new(0);
+        let cs = CSpace::new(0);
         let obj = dummy_object();
-        cs.insert_cap(CapTag::Memory, MemRights::MAP.erase(), obj)
+        cs.insert_cap(CapTag::Memory, MemRights::MAP.erase(), 0, obj)
             .unwrap();
-        cs.insert_cap_at(7, CapTag::Endpoint, EpRights::SEND.erase(), obj)
+        cs.insert_cap_at(7, CapTag::Endpoint, EpRights::SEND.erase(), 0, obj)
             .unwrap();
         let mut seen = Vec::new();
         cs.for_each_object(|tag, rights, o| {
@@ -2128,14 +2167,14 @@ mod tests
     fn for_each_object_by_leaf_runs_the_hook_before_each_leaf()
     {
         use core::cell::Cell;
-        let mut cs = CSpace::new(0);
+        let cs = CSpace::new(0);
         let obj = dummy_object();
         let per_leaf = L2_SIZE as u32;
         // One cap in each of the first three leaves, the third grown by the
         // explicit placement.
         for index in [1, per_leaf + 1, 2 * per_leaf + 1]
         {
-            cs.insert_cap_at(index, CapTag::Memory, MemRights::MAP.erase(), obj)
+            cs.insert_cap_at(index, CapTag::Memory, MemRights::MAP.erase(), 0, obj)
                 .unwrap();
         }
         let leaves = Cell::new(0usize);
@@ -2144,7 +2183,7 @@ mod tests
             || leaves.set(leaves.get() + 1),
             |_, _, _| seen_in_leaf.push(leaves.get()),
         );
-        assert_eq!(leaves.get(), cs.next_leaf as usize);
+        assert_eq!(leaves.get(), cs.next_leaf());
         // Each cap is passed after its own leaf's hook and before the next's.
         assert_eq!(seen_in_leaf, [1, 2, 3]);
     }
@@ -2152,33 +2191,34 @@ mod tests
     #[test]
     fn insert_cap_at_rejects_out_of_range_indices()
     {
-        let mut cs = CSpace::new(0);
+        let cs = CSpace::new(0);
         let obj = dummy_object();
         let err = cs
             .insert_cap_at(
                 MAX_SLOTS_STRUCTURAL as u32,
                 CapTag::Memory,
                 MemRights::MAP.erase(),
+                0,
                 obj,
             )
             .unwrap_err();
         assert_eq!(err, CapError::InvalidIndex);
         let err = cs
-            .insert_cap_at(0, CapTag::Memory, MemRights::MAP.erase(), obj)
+            .insert_cap_at(0, CapTag::Memory, MemRights::MAP.erase(), 0, obj)
             .unwrap_err();
         assert_eq!(err, CapError::InvalidIndex);
-        assert_eq!(cs.allocated_slots, 0, "rejected inserts must not grow");
+        assert_eq!(cs.allocated_slots(), 0, "rejected inserts must not grow");
     }
 
     #[test]
     fn insert_cap_at_rejects_occupied_slot()
     {
-        let mut cs = CSpace::new(0);
+        let cs = CSpace::new(0);
         let obj = dummy_object();
-        cs.insert_cap_at(5, CapTag::Memory, MemRights::MAP.erase(), obj)
+        cs.insert_cap_at(5, CapTag::Memory, MemRights::MAP.erase(), 0, obj)
             .expect("first insert at slot 5 failed");
         let err = cs
-            .insert_cap_at(5, CapTag::Memory, MemRights::MAP.erase(), obj)
+            .insert_cap_at(5, CapTag::Memory, MemRights::MAP.erase(), 0, obj)
             .unwrap_err();
         assert_eq!(err, CapError::InvalidIndex, "occupied slot must reject");
         assert_eq!(cs.populated_count(), 1, "the live cap must be untouched");
@@ -2191,8 +2231,8 @@ mod tests
         // force the grow cursor to the ceiling instead — with an empty free
         // list, the next allocation's grow must fail with the structural
         // OutOfSlots, not PoolExhausted.
-        let mut cs = CSpace::new(0);
-        cs.next_leaf = MAX_LEAVES as u32;
+        let cs = CSpace::new(0);
+        cs.next_leaf.store(MAX_LEAVES as u32, Ordering::Relaxed);
         let err = cs.allocate_slot().unwrap_err();
         assert_eq!(err, CapError::OutOfSlots);
     }
@@ -2204,7 +2244,7 @@ mod tests
         // slot 0), then verify the next allocation materialises the first
         // indirect leaf — directory page included — and that slots on both
         // sides of the boundary round-trip.
-        let mut cs = CSpace::new(0);
+        let cs = CSpace::new(0);
         let direct_slots = L1_DIRECT * L2_SIZE - 1;
         let mut last_direct = 0u32;
         for i in 0..direct_slots
@@ -2220,7 +2260,7 @@ mod tests
             (last_direct as usize) < L1_DIRECT * L2_SIZE,
             "direct region overflowed early"
         );
-        assert_eq!(cs.next_leaf as usize, L1_DIRECT);
+        assert_eq!(cs.next_leaf(), L1_DIRECT);
 
         // Crossing allocation: leaf 128, the first indirect leaf.
         let obj = dummy_object();
@@ -2232,26 +2272,26 @@ mod tests
             "expected an index in the indirect region"
         );
         let slot = cs.slot(idx.get()).expect("indirect slot unmapped");
-        assert_eq!(slot.tag, CapTag::Memory);
-        assert_eq!(slot.object, Some(obj));
+        assert_eq!(slot.tag(), CapTag::Memory);
+        assert_eq!(slot.object(), Some(obj));
 
         // A direct-region slot still resolves after the boundary crossing.
         assert!(cs.slot(1).is_some(), "direct-region slot lost");
 
         // Deep explicit placement drives the cursor further into the
         // indirect region through the same contiguous-grow path.
-        cs.insert_cap_at(8000, CapTag::Memory, MemRights::MAP.erase(), obj)
+        cs.insert_cap_at(8000, CapTag::Memory, MemRights::MAP.erase(), 0, obj)
             .expect("insert_cap_at(8000) failed");
         let deep = cs.slot(8000).expect("slot 8000 unmapped");
-        assert_eq!(deep.object, Some(obj));
-        assert_eq!(cs.next_leaf as usize, 8000 / L2_SIZE + 1);
+        assert_eq!(deep.object(), Some(obj));
+        assert_eq!(cs.next_leaf(), 8000 / L2_SIZE + 1);
         assert_eq!(cs.populated_count(), direct_slots + 2);
     }
 
     #[test]
     fn pages_to_cover_counts_leaves_and_dir_pages()
     {
-        let mut cs = CSpace::new(0);
+        let cs = CSpace::new(0);
         // Fresh CSpace, direct-region target: leaves only.
         assert_eq!(cs.pages_to_cover(0), 1, "slot 0 needs leaf 0");
         assert_eq!(cs.pages_to_cover((L2_SIZE - 1) as u32), 1);
@@ -2272,6 +2312,7 @@ mod tests
             (L1_DIRECT * L2_SIZE) as u32,
             CapTag::Memory,
             MemRights::MAP.erase(),
+            0,
             dummy_object(),
         )
         .expect("indirect placement failed");
@@ -2285,7 +2326,7 @@ mod tests
     #[test]
     fn grow_toward_batches_and_completes()
     {
-        let mut cs = CSpace::new(0);
+        let cs = CSpace::new(0);
         // Target leaf 9 with a 4-leaf batch: two partial calls, then done.
         let target = (9 * L2_SIZE) as u32;
         assert!(!cs.grow_toward(target, 4).unwrap());
@@ -2302,11 +2343,11 @@ mod tests
     #[test]
     fn remove_from_free_list_all_positions()
     {
-        let mut cs = CSpace::new(0);
+        let cs = CSpace::new(0);
         // Materialise the first page; free list = slots 1..=55 in order.
         cs.allocate_slot().unwrap();
         cs.free_slot(1);
-        let initial_free = cs.free_count;
+        let initial_free = cs.free_count();
 
         // Not on the list: slot 0 (permanently null, never linked) and an
         // out-of-range index.
@@ -2315,7 +2356,7 @@ mod tests
 
         // Head removal (slot 1 was pushed last, so it is the head).
         assert!(cs.remove_from_free_list(1));
-        assert_ne!(cs.free_head, NonZeroU32::new(1));
+        assert_ne!(cs.free_head(), NonZeroU32::new(1));
 
         // Interior removal.
         assert!(cs.remove_from_free_list(30));
@@ -2323,13 +2364,13 @@ mod tests
         assert!(cs.remove_from_free_list(55));
         // Double removal: no longer on the list.
         assert!(!cs.remove_from_free_list(30));
-        assert_eq!(cs.free_count, initial_free - 3);
+        assert_eq!(cs.free_count(), initial_free - 3);
 
         // Drain exactly the remaining free entries; every pop must be
         // unique and none may be a removed index — proving the doubly-
         // linked splices left a consistent list.
         let mut seen = Vec::new();
-        for _ in 0..cs.free_count
+        for _ in 0..cs.free_count()
         {
             let idx = cs
                 .allocate_transfer_slot()
@@ -2341,13 +2382,13 @@ mod tests
             );
             seen.push(idx);
         }
-        assert!(cs.free_head.is_none());
+        assert!(cs.free_head().is_none());
     }
 
     #[test]
     fn double_free_non_head_does_not_corrupt_freelist()
     {
-        let mut cs = CSpace::new(0);
+        let cs = CSpace::new(0);
         let a = cs.allocate_slot().unwrap();
         let b = cs.allocate_slot().unwrap();
         let c = cs.allocate_slot().unwrap();
@@ -2356,14 +2397,15 @@ mod tests
         cs.free_slot(c.get());
         cs.free_slot(b.get());
         cs.free_slot(a.get());
-        assert_eq!(cs.free_head, Some(a), "a should be the free-list head");
+        assert_eq!(cs.free_head(), Some(a), "a should be the free-list head");
 
-        let free_before = cs.free_count;
+        let free_before = cs.free_count();
         // Double-free a NON-head slot (b; the head is a). The old head-only
         // guard missed this and spliced b in a second time, cycling the list.
         cs.free_slot(b.get());
         assert_eq!(
-            cs.free_count, free_before,
+            cs.free_count(),
+            free_before,
             "non-head double-free must be rejected, not re-pushed"
         );
 
@@ -2384,7 +2426,7 @@ mod tests
             seen.push(idx);
         }
         assert!(
-            cs.free_head.is_none(),
+            cs.free_head().is_none(),
             "free list must be empty after draining free_count entries"
         );
     }
@@ -2392,15 +2434,15 @@ mod tests
     /// A one-leaf `CSpace` whose pool is spent: `L2_SIZE - 1` usable slots.
     fn one_leaf_cspace() -> CSpace
     {
-        let mut cs = CSpace::new(0);
-        cs.test_page_budget = Some(1);
+        let cs = CSpace::new(0);
+        cs.set_test_page_budget(1);
         cs
     }
 
     #[test]
     fn general_allocations_stop_at_the_ipc_reserve()
     {
-        let mut cs = one_leaf_cspace();
+        let cs = one_leaf_cspace();
         let general = L2_SIZE - 1 - IPC_RECV_RESERVE;
         for i in 0..general
         {
@@ -2408,13 +2450,13 @@ mod tests
                 .unwrap_or_else(|e| panic!("general allocation {i} failed: {e:?}"));
         }
         assert_eq!(cs.allocate_slot(), Err(CapError::PoolExhausted));
-        assert_eq!(cs.free_count, IPC_RECV_RESERVE);
+        assert_eq!(cs.free_count(), IPC_RECV_RESERVE);
     }
 
     #[test]
     fn transfer_allocations_take_the_reserve_then_fail()
     {
-        let mut cs = one_leaf_cspace();
+        let cs = one_leaf_cspace();
         while cs.allocate_slot().is_ok()
         {}
         // A receive's pre-allocation is met without growth.
@@ -2431,7 +2473,7 @@ mod tests
     #[test]
     fn freeing_a_slot_reopens_general_allocation()
     {
-        let mut cs = one_leaf_cspace();
+        let cs = one_leaf_cspace();
         let mut last = None;
         while let Ok(idx) = cs.allocate_slot()
         {
@@ -2445,7 +2487,7 @@ mod tests
     #[test]
     fn explicit_placement_respects_the_ipc_reserve()
     {
-        let mut cs = one_leaf_cspace();
+        let cs = one_leaf_cspace();
         let obj = dummy_object();
         while cs.allocate_slot().is_ok()
         {}
@@ -2455,26 +2497,26 @@ mod tests
             .find(|&i| cs.slot(i).is_some_and(CapabilitySlot::is_on_free_list))
             .expect("a reserved slot is free");
         assert_eq!(
-            cs.insert_cap_at(target, CapTag::Memory, MemRights::MAP.erase(), obj),
+            cs.insert_cap_at(target, CapTag::Memory, MemRights::MAP.erase(), 0, obj),
             Err(CapError::PoolExhausted)
         );
-        assert_eq!(cs.free_count, IPC_RECV_RESERVE);
+        assert_eq!(cs.free_count(), IPC_RECV_RESERVE);
     }
 
     #[test]
     fn transfer_insert_fills_a_reserved_slot()
     {
-        let mut cs = one_leaf_cspace();
+        let cs = one_leaf_cspace();
         let obj = dummy_object();
         while cs.allocate_slot().is_ok()
         {}
         let idx = cs
-            .insert_cap_transfer(CapTag::Memory, MemRights::MAP.erase(), obj)
+            .insert_cap_transfer(CapTag::Memory, MemRights::MAP.erase(), 0, obj)
             .expect("transfer insert into the reserve");
         let slot = cs.slot(idx.get()).unwrap();
-        assert_eq!(slot.tag, CapTag::Memory);
-        assert_eq!(slot.object, Some(obj));
-        assert_eq!(cs.free_count, IPC_RECV_RESERVE - 1);
+        assert_eq!(slot.tag(), CapTag::Memory);
+        assert_eq!(slot.object(), Some(obj));
+        assert_eq!(cs.free_count(), IPC_RECV_RESERVE - 1);
     }
 
     #[test]
@@ -2483,7 +2525,7 @@ mod tests
         // The reserve makes `allocate_slot` grow while slots are still free;
         // those slots must still be handed out before the new leaf's, so a
         // run of inserts gets consecutive indices across the leaf boundary.
-        let mut cs = CSpace::new(0);
+        let cs = CSpace::new(0);
         let mut last = cs.allocate_slot().unwrap().get();
         for _ in 0..3 * L2_SIZE
         {
@@ -2499,21 +2541,21 @@ mod tests
         // After the free list's tail is unlinked by an explicit placement, the
         // next grow must append behind the new tail, or the leaf's slots are
         // lost to the list.
-        let mut cs = CSpace::new(0);
+        let cs = CSpace::new(0);
         cs.allocate_slot().unwrap();
-        let tail = cs.free_tail.expect("a non-empty list has a tail");
+        let tail = cs.free_tail().expect("a non-empty list has a tail");
         assert!(cs.remove_from_free_list(tail.get()));
-        let free_before = cs.free_count;
+        let free_before = cs.free_count();
         cs.grow().unwrap();
-        assert_eq!(cs.free_count, free_before + L2_SIZE);
+        assert_eq!(cs.free_count(), free_before + L2_SIZE);
         let mut drained = 0;
-        while cs.free_count > 0
+        while cs.free_count() > 0
         {
             cs.allocate_transfer_slot().unwrap();
             drained += 1;
         }
         assert_eq!(drained, free_before + L2_SIZE);
-        assert!(cs.free_head.is_none() && cs.free_tail.is_none());
+        assert!(cs.free_head().is_none() && cs.free_tail().is_none());
     }
 
     /// Every byte of the sentinel leaf is zero (every slot `Null`) and every
@@ -2555,7 +2597,7 @@ mod tests
     #[test]
     fn unallocated_and_out_of_range_indices_resolve_nothing()
     {
-        let mut cs = CSpace::new(0);
+        let cs = CSpace::new(0);
         let probes = [
             0u32,
             1,
@@ -2569,7 +2611,7 @@ mod tests
         {
             assert!(cs.slot(i).is_none(), "fresh CSpace resolved index {i}");
             assert!(
-                cs.slot_mut(i).is_none(),
+                cs.slot(i).is_none(),
                 "fresh CSpace resolved index {i} mutably"
             );
         }
@@ -2579,7 +2621,7 @@ mod tests
         {
             assert!(cs.slot(i).is_none(), "one-leaf CSpace resolved index {i}");
             assert!(
-                cs.slot_mut(i).is_none(),
+                cs.slot(i).is_none(),
                 "one-leaf CSpace resolved index {i} mutably"
             );
         }
@@ -2591,12 +2633,12 @@ mod tests
     {
         // Grow one leaf into the indirect region: its directory page is live,
         // and every other entry of that directory names the sentinel leaf.
-        let mut cs = CSpace::new(0);
+        let cs = CSpace::new(0);
         assert_eq!(
             cs.grow_toward((L1_DIRECT * L2_SIZE) as u32, MAX_LEAVES),
             Ok(true)
         );
-        assert_eq!(cs.next_leaf as usize, L1_DIRECT + 1);
+        assert_eq!(cs.next_leaf(), L1_DIRECT + 1);
         let first_indirect = (L1_DIRECT * L2_SIZE) as u32;
         assert!(cs.slot(first_indirect).is_some());
         let next_leaf = ((L1_DIRECT + 1) * L2_SIZE) as u32;
@@ -2606,7 +2648,7 @@ mod tests
         {
             assert!(cs.slot(i).is_none(), "unallocated index {i} resolved");
             assert!(
-                cs.slot_mut(i).is_none(),
+                cs.slot(i).is_none(),
                 "unallocated index {i} resolved mutably"
             );
         }
@@ -2618,7 +2660,7 @@ mod tests
     #[test]
     fn leaf_ptr_falls_back_to_the_sentinel()
     {
-        let mut cs = CSpace::new(0);
+        let cs = CSpace::new(0);
         cs.allocate_slot().unwrap();
         assert_ne!(cs.leaf_ptr(0), sentinel_leaf());
         for leaf in [
@@ -2644,13 +2686,13 @@ mod tests
     /// host stub's page budget, and the `pages_to_cover` taken before it.
     fn measured_cover(from: usize, index: u32) -> (u64, u64)
     {
-        let mut cs = CSpace::new(0);
-        cs.next_leaf = from as u32;
+        let cs = CSpace::new(0);
+        cs.next_leaf.store(from as u32, Ordering::Relaxed);
         let budget = 1 << 20;
         cs.set_test_page_budget(budget);
         let predicted = cs.pages_to_cover(index);
         assert_eq!(cs.grow_toward(index, usize::MAX), Ok(true));
-        let left = cs.test_page_budget.unwrap();
+        let left = cs.test_page_budget.load(Ordering::Relaxed);
         (predicted, (budget - left) as u64)
     }
 
@@ -2691,12 +2733,16 @@ mod tests
         let obj = dummy_object();
         for base in [DOUBLE_BASE, TRIPLE_BASE, MAX_LEAVES - 1]
         {
-            let mut cs = CSpace::new(0);
-            cs.next_leaf = base as u32;
+            let cs = CSpace::new(0);
+            cs.next_leaf.store(base as u32, Ordering::Relaxed);
             let index = (base * L2_SIZE + 5) as u32;
-            cs.insert_cap_at(index, CapTag::Memory, MemRights::MAP.erase(), obj)
+            cs.insert_cap_at(index, CapTag::Memory, MemRights::MAP.erase(), 0, obj)
                 .unwrap_or_else(|e| panic!("placement at leaf {base} failed: {e:?}"));
-            assert_eq!(cs.slot(index).and_then(|s| s.object), Some(obj));
+            assert_eq!(
+                cs.slot(index)
+                    .and_then(crate::cap::slot::CapabilitySlot::object),
+                Some(obj)
+            );
             assert!(
                 cs.slot(index - 6).is_none(),
                 "the leaf below {base} resolved"
@@ -2714,17 +2760,18 @@ mod tests
     fn the_ceiling_is_the_last_whole_leaf_of_the_index_field()
     {
         let obj = dummy_object();
-        let mut cs = CSpace::new(0);
-        cs.next_leaf = (MAX_LEAVES - 1) as u32;
+        let cs = CSpace::new(0);
+        cs.next_leaf
+            .store((MAX_LEAVES - 1) as u32, Ordering::Relaxed);
         let last = (MAX_SLOTS_STRUCTURAL - 1) as u32;
         assert_eq!(
-            cs.insert_cap_at(last, CapTag::Memory, MemRights::MAP.erase(), obj),
+            cs.insert_cap_at(last, CapTag::Memory, MemRights::MAP.erase(), 0, obj),
             Ok(())
         );
         for past in [MAX_SLOTS_STRUCTURAL as u32, u32::MAX]
         {
             assert_eq!(
-                cs.insert_cap_at(past, CapTag::Memory, MemRights::MAP.erase(), obj),
+                cs.insert_cap_at(past, CapTag::Memory, MemRights::MAP.erase(), 0, obj),
                 Err(CapError::InvalidIndex)
             );
             assert!(
@@ -2745,8 +2792,8 @@ mod tests
         // A grow at the double region's first leaf that runs out after the
         // level-2 page leaves it published: the next cover counts only the
         // level-1 page and the leaf.
-        let mut cs = CSpace::new(0);
-        cs.next_leaf = DOUBLE_BASE as u32;
+        let cs = CSpace::new(0);
+        cs.next_leaf.store(DOUBLE_BASE as u32, Ordering::Relaxed);
         let index = (DOUBLE_BASE * L2_SIZE) as u32;
         assert_eq!(cs.pages_to_cover(index), 3);
         cs.set_test_page_budget(1);
@@ -2762,7 +2809,10 @@ mod tests
         let budget = 1 << 20;
         cs.set_test_page_budget(budget);
         assert_eq!(cs.grow_toward(far, usize::MAX), Ok(true));
-        assert_eq!(predicted, (budget - cs.test_page_budget.unwrap()) as u64);
+        assert_eq!(
+            predicted,
+            (budget - cs.test_page_budget.load(Ordering::Relaxed)) as u64
+        );
     }
 
     #[test]
@@ -2771,8 +2821,8 @@ mod tests
         // At the first triple-region leaf a grow buys three directory pages
         // and the leaf. With only the three, the leaf fails; the pages stay
         // published, so one more page completes the grow.
-        let mut cs = CSpace::new(0);
-        cs.next_leaf = TRIPLE_BASE as u32;
+        let cs = CSpace::new(0);
+        cs.next_leaf.store(TRIPLE_BASE as u32, Ordering::Relaxed);
         let index = (TRIPLE_BASE * L2_SIZE) as u32;
         assert_eq!(cs.pages_to_cover(index), 4);
         cs.set_test_page_budget(3);

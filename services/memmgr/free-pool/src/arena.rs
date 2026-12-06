@@ -806,8 +806,8 @@ pub struct Commitment
 
 /// The zero-object attachment pages one zero frame backs at most. Each page
 /// maps its zero frame at most once, so the kernel's per-frame mapping count,
-/// which saturates at 2^31 - 1 and refuses the map there, stays below half of
-/// its ceiling, and no process can make another's read of the zero object
+/// which saturates at 2^31 - 1 and refuses the map there, stays about half
+/// that ceiling at most, and no process can make another's read of the zero object
 /// fail. A larger zero region is attached in several attachments.
 pub const ZERO_FRAME_SPAN: u64 = 1 << 30;
 

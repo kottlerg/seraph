@@ -1771,7 +1771,7 @@ registry runs it on (its `md-test-cells` rule).
 | boundary | Local and release host runs | x86_64, riscv64; debug, and release at release runs | the ktest bundle at 16 and at 128 CPUs | none | the CPU-count surface (Boundary surface below) |
 | memory | Local and release host runs | x86_64 or riscv64; debug | the current sysroot at 4 CPUs and 1024 MiB | none | the memory surface (Memory surface below) |
 | large-memory | Release host runs | x86_64, riscv64; debug | svctest staged as the canonical svctest cell stages it, at 4 CPUs and 8192 MiB | none | svctest's phases past the RAM sizes at which a RAM-proportional cost overtakes a fixed margin, and RAM-sized byte counts past 2^32 (Large-memory cell below) |
-| one-cpu | Release host runs | x86_64, riscv64; debug | svctest staged as the canonical svctest cell stages it, with the test devices, then usertest staged as Gating stages it, each at 1 CPU (`--cpus 1`) | none | a wait that ends only while another CPU runs the threads below its level (One-CPU cell below) |
+| one-cpu | Release host runs | x86_64, riscv64; debug | svctest staged as the canonical svctest cell stages it, with the test devices, then usertest staged as Gating stages it, each at 1 CPU (`--cpus 1`) | none | a wait of a thread at an RT level that ends only while another CPU runs the threads below its level (One-CPU cell below) |
 | 4kn | Local and release host runs | x86_64, riscv64; debug | svctest from a 4Kn disk (`mkdisk --block-size 4096`) | none | 4096-byte logical blocks (Disk variations below) |
 | second-disk | Local and release host runs | x86_64, riscv64; debug | svctest with `/data` and swap on a second disk (`mkdisk --split-data`, `--second-disk`) | none | the data and swap partitions on their own disk, named by the storage statement |
 | shared-line | Local and release host runs | x86_64, riscv64; debug | as second-disk, both disks on one `INTx` line (`--second-disk-shared-line`), requiring virtio-blk's first wired delivery; on riscv64 a second boot at two NUMA nodes (`--cpus 4 --numa-nodes 2 --mem 1024`) | none | two virtio-blk devices served on one interrupt line, and its delivery; on riscv64 a wired line of an APLIC domain past the first (Disk variations below) |
@@ -2583,9 +2583,9 @@ cargo xtask run --arch <arch> --cpus 4 --mem 8192 --runs 1 --timeout 11340 \
 **One-CPU cell.** One svctest boot and one usertest boot, on each architecture, at one CPU (`--cpus
 1`) on a debug-profile sysroot: svctest staged as the canonical svctest cell stages it, with the
 test devices and its crash reports read (`--crash-reports reports`), and usertest staged as Gating
-stages it; the release host runs boot each once, and no pull request owes it. The scheduler runs the
-highest ready level on each CPU, so a thread that waits by yielding, never blocking, keeps its CPU
-from every thread below its level ([Scheduler § Scheduling
+stages it; the release host runs boot each once, and no pull request owes it. The RT class runs by
+strict priority, so a thread at an RT level (21 to 30) that waits by yielding, never blocking, keeps
+its CPU from every level below its own, the whole fair class included ([Scheduler § Scheduling
 Classes](../core/kernel/docs/scheduler.md#scheduling-classes)); at more than one CPU another CPU
 runs those threads and the wait ends, so only a boot at one CPU finds such a wait. No changed line
 identifies one, so no surface could owe the cell to a pull request without a judgement call; the

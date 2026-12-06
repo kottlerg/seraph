@@ -33,7 +33,7 @@ use core::sync::atomic::Ordering;
 
 use super::{FreePool, NodeOrder, pooled_of};
 use crate::arena::{Arena, NODE_NULL, Node, NodeIdx, ReserveNode, SlotStore};
-use crate::{FreeRun, PAGE_SIZE, SUPERPAGE_BYTES, SUPERPAGE_PAGES};
+use crate::{FreeRun, PAGE_SIZE, SUPERPAGE_BYTES, SUPERPAGE_CHUNKS, SUPERPAGE_PAGES};
 
 /// The pages of one superpage run.
 const SUPERPAGE: u64 = SUPERPAGE_PAGES as u64;
@@ -180,6 +180,7 @@ impl FreePool
             reg,
             first,
             reserved: 0,
+            whole: false,
             prev: self.windows_tail,
         };
         let w = arena.alloc(Node::Reserve(window), NODE_NULL)?;
@@ -233,7 +234,7 @@ impl FreePool
             return None;
         };
         arena.free(run);
-        self.drop_reserved(arena, w, taken.page_count);
+        self.drop_reserved(arena, w, taken.page_count, Leave::Take);
         Some(taken)
     }
 
@@ -250,21 +251,57 @@ impl FreePool
         {
             return;
         };
-        self.drop_reserved(arena, w, released.page_count);
+        self.drop_reserved(arena, w, released.page_count, Leave::Release);
         self.push_node(arena, run);
     }
 
+    /// Note that the window whose record is `w` holds the `reserved`
+    /// chunks its reservation reserved, at least one: it counts as opened,
+    /// and as whole when they are every chunk of it but the faulting one
+    /// ([`FreePool::window_counts`]).
+    pub fn seal_window<S: SlotStore>(&mut self, arena: &mut Arena<S>, w: NodeIdx, reserved: u32)
+    {
+        if let Some(mut window) = window_of(arena, w)
+        {
+            window.whole = reserved == SUPERPAGE_CHUNKS.saturating_sub(1);
+            arena.set_node(w, Node::Reserve(window));
+            self.windows_opened = self.windows_opened.wrapping_add(1);
+        }
+    }
+
+    /// The superpage windows reserved so far, and those of them whose every
+    /// chunk was taken by its own fault, none released, so the window was
+    /// backed whole from its aligned run: counts that only move up, wrapping.
+    #[must_use]
+    pub const fn window_counts(&self) -> (u64, u64)
+    {
+        (self.windows_opened, self.windows_filled)
+    }
+
     /// Lower the reserved pages by `pages` and the reserved chunks of the
-    /// window whose record is `w` by one, closing it at none.
-    fn drop_reserved<S: SlotStore>(&mut self, arena: &mut Arena<S>, w: NodeIdx, pages: u64)
+    /// window whose record is `w` by one, a take by the chunk's fault or a
+    /// release as `how` says, closing the record at none: a window whole
+    /// until its last take counts as filled.
+    fn drop_reserved<S: SlotStore>(
+        &mut self,
+        arena: &mut Arena<S>,
+        w: NodeIdx,
+        pages: u64,
+        how: Leave,
+    )
     {
         *self.reserved.get_mut() = self.reserved_pages().saturating_sub(pages);
         if let Some(mut window) = window_of(arena, w)
         {
             window.reserved = window.reserved.saturating_sub(1);
+            window.whole &= how == Leave::Take;
             arena.set_node(w, Node::Reserve(window));
             if window.reserved == 0
             {
+                if window.whole
+                {
+                    self.windows_filled = self.windows_filled.wrapping_add(1);
+                }
                 self.close_window(arena, w);
             }
         }
@@ -308,6 +345,16 @@ impl FreePool
     {
         window_of(arena, self.windows).map(|window| (self.windows, window))
     }
+}
+
+/// How a reserved chunk's run leaves its reservation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Leave
+{
+    /// The chunk's fault takes it for the chunk.
+    Take,
+    /// It goes back to the pool.
+    Release,
 }
 
 #[cfg(test)]

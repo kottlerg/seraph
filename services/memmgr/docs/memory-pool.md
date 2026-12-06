@@ -443,8 +443,10 @@ faulting page. It is declined with code 10 only when the max admits not even the
 when the map needs page-table funding, not the faulting page and the least donation beside it, and
 with code 9 when the growth floor refuses that donation. A longer run whose funding is refused is
 shortened first ([Client page-table funding](#client-page-table-funding)). It then takes a run
-covering the admitted pages: for a whole chunk, the first run of the faulting thread's cache
-([Per-CPU caches](#per-cpu-caches)); else one from the pool, as a `REQUIRE_CONTIGUOUS` request would
+covering the admitted pages: for a whole chunk, the run reserved for it, or the faulting chunk's
+run of the superpage window its fault opens ([Superpage windows](#superpage-windows)), else the
+first run of the faulting thread's cache ([Per-CPU caches](#per-cpu-caches)); else one from the
+pool, as a `REQUIRE_CONTIGUOUS` request would
 select it, with the caches drained and the deferred list rechecked before it fails (see
 [Reclamation](#reclamation)). When no free run covers them, it takes the largest free run whole,
 which needs no split, and maps it over the part of the span around the faulting page: from the
@@ -1040,6 +1042,80 @@ made under an exclusive hold of G but a refill's split, which runs with G releas
 thread reaches, and a shared fault's pop, made under a shared hold, which takes its run's pages out
 of the selectable pages by one compare-and-swap that checks the growth floor
 ([Concurrency](#concurrency)); no refill, drain or selection runs while a shared hold stands.
+
+---
+
+## Superpage windows
+
+The kernel maps a 2 MiB-aligned window of a user address space as one large leaf when its 512 pages
+are one translation: their frames contiguous from a 2 MiB-aligned frame, and their rights and memory
+type alike ([core/kernel/docs/memory-internals.md](../../../core/kernel/docs/memory-internals.md) §
+Large Leaves). memmgr backs a demand region's chunks each from a run of its own, so a window is one
+translation only when its 32 chunks' runs happen to lie in order on one aligned stretch of RAM. A
+superpage window makes that the rule for a window a process fills while memory is plentiful.
+
+**Reservation.** A fault on a whole chunk of an uncommitted region with no attachment, at `NORMAL`,
+whose window (`SUPERPAGE_BYTES`, 2 MiB, at a multiple of it) lies whole in the region with no chunk
+of it backed or holding any entry, opens the window (`reserve_superpage`). memmgr takes one free run
+off the pool that holds a 2 MiB-aligned stretch of 512 pages, from the classes of the faulting
+thread's node order as a refill does ([Per-CPU caches](#per-cpu-caches)): in each class, the run the
+pool's search finds for 512 pages when it holds an aligned stretch, else the one it finds for 1023
+pages, which holds one wherever it starts, at most two descents a class
+(`FreePool::take_superpage`); the pages before the stretch and after it stay in the pool. It splits
+the stretch into 32 chunk runs, each congruent with its chunk, backs the faulting chunk with its
+own, and reserves every other chunk on its run (`Ledger::reserve_window`): the chunk's entry becomes
+`Reserved`, naming an arena slot that holds the run, and a window record (`Node::Reserve`) counts
+the window's chunks still reserved. Each later fault on a reserved chunk takes the chunk's run off
+its entry and backs the chunk with it through the same record path as a run popped from a cache
+(`Ledger::take_reserved_chunk`), so a window its process fills whole at `NORMAL` ends on one aligned
+run, and the map of its last chunk makes it one large leaf. The window opens under the fault's
+exclusive hold of G: the shared path declines a fault that would open one, or that lands on a
+reserved chunk, with nothing changed ([Concurrency](#concurrency)). Its 31 splits and its records
+are made once, for its chunks' faults; when the pool holds no aligned stretch, the arena cannot hold
+the records, or a split is refused, the fault is backed as any other and the window stays as it was.
+A fault on part of a reserved chunk releases the chunk's run first and is backed as any other.
+
+**Accounting.** A reserved run is free: mapped nowhere, charged to no budget node, its pages counted
+in the pool's free pages (`QUERY_POOL_STATUS` `data[3]`) and, as `data[51]`, in its reserved pages,
+and reachable by every selection, since a selection that comes up short releases reservations before
+it fails (below). The admissions and the pressure level read it as free, as they read a cached run,
+so a reservation moves no identity of [`ipc-interface.md`](ipc-interface.md) § Label 6. `data[52]`
+counts the windows reserved and `data[53]` those filled whole from their run, every reserved chunk
+taken by its own fault and none released.
+
+**Release.** Every path but the chunk's own fault on the whole chunk gives a reserved run back to
+the pool before it acts on the chunk, filed as any freed run is, with no fresh slot: a partial
+fault, `FILL_REGION`, a discard, a shrink, `UNREGISTER_REGION` and the process's teardown
+(`Ledger::release_reserved_chunk`, or the retirement of the chunk's entry). A selection that comes
+up short releases the reservations of `RELEASE_WINDOWS` (8) windows, the oldest first, and selects
+again, until it is met or no chunk is reserved (`Ledger::select_releasing`), before it drains the
+caches and rechecks the deferred runs ([Reclamation](#reclamation)), so no reservation fails an
+allocation, a refill or an admission the pool could meet with it released. The window records are
+chained oldest first, so a release reaches the window whose reservations stood longest, the one its
+process touches least.
+
+**Pressure.** Below `NORMAL` memmgr opens no window and completes none: a fault on a reserved chunk
+releases its run and is backed as any other, so no window is made one large leaf while memory is
+short, and each receive thread's turn releases the reservations of `RELEASE_WINDOWS` windows, the
+oldest first, until none is left ([Memory pressure](#memory-pressure)). The clock's harvests pass
+`HARVEST_SPLIT` ([Eviction](#eviction)): a large leaf whose accessed bit is set becomes 512 leaves,
+its reported pages' bits cleared, so the next sweep reads each page's own bit, and the cold chunks
+of a window one of whose pages stays hot age and are evicted as any other's. Without the split, the
+one accessed bit of a large leaf would keep every chunk of its window warm.
+
+**Re-promotion.** A window the clock split stays 512 leaves until memmgr protects it again. Once no
+slice of the clock has run for `REPROMOTE_HOLD_US` (1 s), the level at `NORMAL` throughout, a pass
+walks every process's regions in record order, a slice of `REPROMOTE_SLICE_STEPS` steps per turn at
+most every `SWEEP_INTERVAL_US` (`evict::repromote`), and finds each window whose 32 chunks are
+resident with every page backed, by runs whose frames lie at one offset from their addresses that is
+a multiple of 2 MiB (`Ledger::promotable_windows`). It protects each, `REPROMOTE_SLICE_WINDOWS` (4)
+a slice at most, under G, to its region's protection with `SYS_MEM_PROTECT`, which leaves every
+page's rights as they are and makes the window one large leaf again; a window that is one already
+stays one, its accessed bit set. memmgr maps every page of a demand region with the region's
+protection, the restore of an evicted chunk included, so the protect changes no page's rights. A
+chunk evicted and restored meanwhile lies on a run of its own, so its window is not found. A slice
+of the clock starts the pass again from the first record. The pass runs in the turns of requests and
+faults, so a memmgr that receives none re-promotes nothing until it does.
 
 ---
 
@@ -2173,7 +2249,8 @@ records when a whole sweep has built up, spending it, and otherwise passes each 
 its accessed bits left for its next sweep. A node at its floor or below is never swept, and when the
 previous pass found no such chunk every other node is: a pass that only ages the chunks of a fresh
 spell of pressure notes their nodes, so the next pass is weighted as well. For each
-span of up to 256 chunks it reads and clears the accessed bits with one `SYS_ASPACE_HARVEST`, and
+span of up to 256 chunks it reads and clears the accessed bits with one `SYS_ASPACE_HARVEST`, which
+splits each large leaf it finds accessed ([Superpage windows](#superpage-windows), Pressure), and
 ages each resident chunk of the span with its two-bit age ([Chunk table](#chunk-table)): a chunk
 with no accessed page in two sweeps is cold, and the slice posts one job for each cold chunk above
 the floors of its node's chain ([Distribution policy](#distribution-policy), Floors and weights)

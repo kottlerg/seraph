@@ -360,6 +360,23 @@ impl ClockHand
     };
 }
 
+/// A superpage window [`Ledger::promotable_windows`] found: what the
+/// same-rights protect that makes it one large leaf again names.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Promotable
+{
+    /// The delegated address-space cap of the window's process.
+    pub aspace: u64,
+    /// The window's address, a multiple of [`SUPERPAGE_BYTES`].
+    pub va: u64,
+    /// The protection of the window's region, which memmgr maps every page
+    /// of the region with.
+    pub prot: u64,
+    /// The cap of a run backing the window, which mapped its pages with
+    /// `prot` and so authorises it.
+    pub cap: u64,
+}
+
 /// What a slice of the clock records of the chunks it sweeps
 /// ([`Ledger::sweep_finding`]).
 pub struct Finds<R, T>
@@ -4625,6 +4642,10 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         {
             self.pool.close_window(&mut self.arena, w);
         }
+        else
+        {
+            self.pool.seal_window(&mut self.arena, w, reserved);
+        }
         reserved
     }
 
@@ -4739,6 +4760,113 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             }
         }
         before.saturating_sub(self.pool.reserved_pages())
+    }
+
+    /// The cap of a run backing the superpage window at `win` of region
+    /// `reg` when the window is one translation but for the size of its
+    /// leaves: every chunk of it resident with every page backed, by runs
+    /// whose frames lie at one offset from their addresses, a multiple of
+    /// [`SUPERPAGE_BYTES`], so its frames are contiguous from an aligned one
+    /// and a same-rights protect of it makes it one large leaf
+    /// (`services/memmgr/docs/memory-pool.md` § Superpage windows,
+    /// Re-promotion). `None` otherwise. Reads each chunk's entry and runs.
+    #[must_use]
+    pub fn window_promotable(&self, reg: NodeIdx, win: u64) -> Option<u64>
+    {
+        let mut offset = None;
+        let mut cap = 0;
+        for i in 0..u64::from(SUPERPAGE_CHUNKS)
+        {
+            let entry = self.chunk_at(reg, win.saturating_add(i.saturating_mul(CHUNK_BYTES)));
+            if entry.state() != ChunkState::Resident || entry.backed() != u16::MAX
+            {
+                return None;
+            }
+            let mut same = true;
+            self.for_each_run(entry, |run| {
+                let at = run.phys_base.wrapping_sub(run.va);
+                same &= *offset.get_or_insert(at) == at;
+                cap = run.cap_slot;
+            });
+            if !same
+            {
+                return None;
+            }
+        }
+        offset
+            .filter(|at| at.is_multiple_of(SUPERPAGE_BYTES))
+            .map(|_| cap)
+    }
+
+    /// Find, from `hand`, the superpage windows a same-rights protect makes
+    /// one large leaf ([`Ledger::window_promotable`]): windows whole in a
+    /// region of a process that has an address-space cap, from the window of
+    /// each region's next chunk with an entry. Writes them to `out`, up to
+    /// its length, in record order and address order, taking a step for each
+    /// region and each window looked at, `budget` steps at most, and leaves
+    /// `hand` past the last window looked at. Returns the windows written
+    /// and whether the pass is done: past the last record, the hand goes back
+    /// to the start.
+    pub fn promotable_windows(
+        &self,
+        hand: &mut ClockHand,
+        budget: u64,
+        out: &mut [Promotable],
+    ) -> (usize, bool)
+    {
+        let Some(mut rec) = self.resume(hand)
+        else
+        {
+            *hand = ClockHand::START;
+            return (0, true);
+        };
+        let (mut found, mut left) = (0, budget);
+        while left > 0 && found < out.len()
+        {
+            left = left.saturating_sub(1);
+            let aspace = self.aspace_cap(rec);
+            let next = (aspace != 0)
+                .then(|| self.region_from(rec, hand.va))
+                .flatten();
+            let Some((reg, node)) = next
+            else
+            {
+                hand.va = 0;
+                if let Some(after) = self.record_after(rec)
+                {
+                    rec = after;
+                    continue;
+                }
+                *hand = ClockHand::START;
+                return (found, true);
+            };
+            let region = node.region();
+            let end = region.va_base.saturating_add(region.len);
+            let Some(base) = self.next_chunk_with_entry(reg, hand.va.max(region.va_base))
+            else
+            {
+                hand.va = end;
+                continue;
+            };
+            let win = base & !(SUPERPAGE_BYTES - 1);
+            let win_end = win.saturating_add(SUPERPAGE_BYTES);
+            if win >= region.va_base
+                && win_end <= end
+                && let Some(cap) = self.window_promotable(reg, win)
+                && let Some(slot) = out.get_mut(found)
+            {
+                *slot = Promotable {
+                    aspace,
+                    va: win,
+                    prot: region.prot,
+                    cap,
+                };
+                found = found.saturating_add(1);
+            }
+            hand.va = win_end.min(end);
+        }
+        hand.badge = self.record(rec).map(|r| r.badge);
+        (found, false)
     }
 
     /// Select runs for `want` pages as [`FreePool::select`] does, `split`
@@ -9378,6 +9506,44 @@ mod tests
     }
 
     #[test]
+    fn a_window_counts_as_filled_only_when_its_fault_takes_every_reserved_chunk()
+    {
+        let (mut l, _, reg) = window_ledger();
+        let mut runs = window_runs(0);
+        l.reserve_window(reg, SP_BASE, &mut runs, 0);
+        assert_eq!(l.pool.window_counts(), (1, 0));
+        for i in 1..u64::from(SUPERPAGE_CHUNKS)
+        {
+            assert!(l.take_reserved_chunk(reg, SP_BASE + i * CHUNK).is_some());
+        }
+        assert_eq!(l.pool.window_counts(), (1, 1));
+        assert!(l.pool.oldest_window(&l.arena).is_none());
+
+        // A release on the way leaves the window opened, never filled.
+        let (mut l, _, reg) = window_ledger();
+        let mut runs = window_runs(0);
+        l.reserve_window(reg, SP_BASE, &mut runs, 0);
+        assert!(l.release_reserved_chunk(reg, SP_BASE + 2 * CHUNK));
+        for i in 1..u64::from(SUPERPAGE_CHUNKS)
+        {
+            l.take_reserved_chunk(reg, SP_BASE + i * CHUNK);
+        }
+        assert_eq!(l.pool.window_counts(), (1, 0));
+
+        // A window that skipped a chunk with an entry is not whole.
+        let (mut l, rec, reg) = window_ledger();
+        l.back_chunk(rec, reg, frame(1, 1, 0x1_0000, SP_BASE + 7 * CHUNK))
+            .unwrap();
+        let mut runs = window_runs(0);
+        l.reserve_window(reg, SP_BASE, &mut runs, 0);
+        for i in 1..u64::from(SUPERPAGE_CHUNKS)
+        {
+            l.take_reserved_chunk(reg, SP_BASE + i * CHUNK);
+        }
+        assert_eq!(l.pool.window_counts(), (1, 0));
+    }
+
+    #[test]
     fn a_window_skips_a_chunk_with_an_entry_and_stops_where_the_arena_runs_out()
     {
         let (mut l, rec, reg) = window_ledger();
@@ -9462,6 +9628,132 @@ mod tests
                 .err(),
             Some(SelectError::Contiguous)
         );
+    }
+
+    /// Back every chunk of the window at `SP_BASE` with its own run, chunk
+    /// `i`'s frames at `phys + i * CHUNK`.
+    fn back_window(l: &mut Ledger<VecStore, VecWords>, rec: NodeIdx, reg: NodeIdx, phys: u64)
+    {
+        for i in 0..u64::from(SUPERPAGE_CHUNKS)
+        {
+            l.back_chunk(
+                rec,
+                reg,
+                frame(200 + i, 16, phys + i * CHUNK, SP_BASE + i * CHUNK),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_window_is_promotable_only_whole_resident_and_on_one_aligned_offset()
+    {
+        let (mut l, rec, reg) = window_ledger();
+        back_window(&mut l, rec, reg, SP_PHYS);
+        assert_eq!(l.window_promotable(reg, SP_BASE), Some(231));
+
+        // Frames at an offset from their addresses that is not a multiple of
+        // a superpage are contiguous but not aligned.
+        let (mut l, rec, reg) = window_ledger();
+        back_window(&mut l, rec, reg, SP_PHYS + CHUNK);
+        assert_eq!(l.window_promotable(reg, SP_BASE), None);
+
+        // A chunk on frames out of line with the rest.
+        let (mut l, rec, reg) = window_ledger();
+        for i in 0..u64::from(SUPERPAGE_CHUNKS)
+        {
+            let phys = if i == 9
+            {
+                0x9000_0000
+            }
+            else
+            {
+                SP_PHYS + i * CHUNK
+            };
+            l.back_chunk(rec, reg, frame(200 + i, 16, phys, SP_BASE + i * CHUNK))
+                .unwrap();
+        }
+        assert_eq!(l.window_promotable(reg, SP_BASE), None);
+
+        // A chunk with a page unbacked, and a chunk with no entry.
+        let (mut l, rec, reg) = window_ledger();
+        for i in 0..u64::from(SUPERPAGE_CHUNKS)
+        {
+            let pages = if i == 4 { 15 } else { 16 };
+            l.back_chunk(
+                rec,
+                reg,
+                frame(200 + i, pages, SP_PHYS + i * CHUNK, SP_BASE + i * CHUNK),
+            )
+            .unwrap();
+        }
+        assert_eq!(l.window_promotable(reg, SP_BASE), None);
+        let (mut l, rec, reg) = window_ledger();
+        for i in 1..u64::from(SUPERPAGE_CHUNKS)
+        {
+            l.back_chunk(
+                rec,
+                reg,
+                frame(200 + i, 16, SP_PHYS + i * CHUNK, SP_BASE + i * CHUNK),
+            )
+            .unwrap();
+        }
+        assert_eq!(l.window_promotable(reg, SP_BASE), None);
+
+        // A reserved chunk is not resident.
+        let (mut l, rec, reg) = window_ledger();
+        let mut runs = window_runs(0);
+        l.reserve_window(reg, SP_BASE, &mut runs, 0);
+        l.back_chunk(rec, reg, frame(200, 16, SP_PHYS, SP_BASE))
+            .unwrap();
+        assert_eq!(l.window_promotable(reg, SP_BASE), None);
+    }
+
+    #[test]
+    fn the_promotion_pass_finds_each_promotable_window_once_and_ends()
+    {
+        let (mut l, rec, reg) = window_ledger();
+        back_window(&mut l, rec, reg, SP_PHYS);
+        // The chunk below the window has an entry; its window is not whole
+        // in the region.
+        l.back_chunk(rec, reg, frame(1, 16, 0x1_0000, SP_BASE - CHUNK))
+            .unwrap();
+        let mut out = [Promotable::default(); 4];
+        let mut hand = ClockHand::START;
+
+        // No address-space cap: nothing to protect through.
+        assert_eq!(l.promotable_windows(&mut hand, 100, &mut out), (0, true));
+        assert_eq!(hand, ClockHand::START);
+
+        l.set_aspace_cap(rec, 7);
+        assert_eq!(l.promotable_windows(&mut hand, 100, &mut out), (1, true));
+        assert_eq!(
+            out[0],
+            Promotable {
+                aspace: 7,
+                va: SP_BASE,
+                prot: 0,
+                cap: 231,
+            }
+        );
+        assert_eq!(hand, ClockHand::START);
+
+        // A slice of one step looks at one window or region at a time, and
+        // the pass finds the window once.
+        let mut found = 0;
+        let mut steps = 0;
+        loop
+        {
+            let (n, done) = l.promotable_windows(&mut hand, 1, &mut out);
+            found += n;
+            steps += 1;
+            if done
+            {
+                break;
+            }
+            assert!(steps < 20, "the pass did not end");
+        }
+        assert_eq!(found, 1);
     }
 
     /// The pages charged to the record's node and its evictable resident

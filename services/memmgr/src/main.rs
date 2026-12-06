@@ -892,7 +892,8 @@ fn node_order(cpu: u64) -> NodeOrder
 /// releases to the pool before it selects again ([`select`]): a batch
 /// bounds the work of one release at this many windows' chunk lookups,
 /// [`SUPERPAGE_CHUNKS`] each, while a short draw of a chunk needs one
-/// window's release at most.
+/// window's release at most. A turn's tail below NORMAL releases as many
+/// ([`signal_pressure`]).
 const RELEASE_WINDOWS: u32 = 8;
 
 /// The kernel's `memory_split` as the pool's injected split.
@@ -2954,6 +2955,9 @@ fn handle_query_pool_status(l: &mut MemLedger, answer: &mut Answer, boot: &InitB
         shared_end.2,
         shared_waits.0,
         shared_waits.1,
+        l.pool.reserved_pages().saturating_mul(PAGE_SIZE),
+        l.pool.window_counts().0,
+        l.pool.window_counts().1,
     ];
     let reply = IpcMessage::builder(memmgr_errors::SUCCESS)
         .words(0, &words)
@@ -6357,16 +6361,16 @@ fn signal_pressure(held: &mut Held, answer: &mut Answer)
     let l: &mut MemLedger = held;
     // Below NORMAL the cached runs go back to the pool, where every
     // selection reaches them (§ Per-CPU caches), and so do the runs reserved
-    // for superpage windows' chunks (§ Superpage windows), every one: they
-    // count in the free pages the level reads, so they are fewer than the
-    // pages that keep the level NORMAL.
+    // for superpage windows' chunks (§ Superpage windows), [`RELEASE_WINDOWS`]
+    // windows a turn, the oldest first, so a turn's hold stays bounded; a
+    // selection that comes up short releases more itself.
     if now.level != PressureLevel::Normal && l.pool.listed_pages() > 0
     {
         l.pool.drain_caches(&mut l.arena);
     }
     if now.level != PressureLevel::Normal && l.pool.reserved_pages() > 0
     {
-        l.release_windows(u32::MAX);
+        l.release_windows(RELEASE_WINDOWS);
     }
     if now.draw_open
     {

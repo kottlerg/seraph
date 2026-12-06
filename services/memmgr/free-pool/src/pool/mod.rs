@@ -358,6 +358,10 @@ pub struct FreePool
     windows: NodeIdx,
     /// The last window record, the newest; [`NODE_NULL`] with `windows`.
     windows_tail: NodeIdx,
+    /// The windows reserved so far ([`FreePool::window_counts`]).
+    windows_opened: u64,
+    /// The windows reserved so far that were filled whole from their run.
+    windows_filled: u64,
     /// The kernel's `CAP_INFO_MEMORY_NODE` of a run's cap, as its class
     /// ([`node_class`]): read once for each run that joins the pool on a
     /// machine of more than one node ([`FreePool::place_by`]). `None` on one
@@ -455,6 +459,8 @@ impl FreePool
             reserved: AtomicU64::new(0),
             windows: NODE_NULL,
             windows_tail: NODE_NULL,
+            windows_opened: 0,
+            windows_filled: 0,
             place: None,
             top_class: 0,
         }

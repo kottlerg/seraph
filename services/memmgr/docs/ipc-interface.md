@@ -678,6 +678,9 @@ universal — returns aggregate counts only, no caps and no state change.
 | data[48] | `fault_end_shared_timed_ticks` — the ticks those timed holds lasted, as `data[33]` |
 | data[49] | `shared_contended` — the shared takes of the ledger lock that found an exclusive take served or holding it, a count that only moves up, wrapping |
 | data[50] | `shared_spins` — the spin iterations those takes made until the exclusive hold ended, a count that only moves up, wrapping |
+| data[51] | `reserved_bytes` — subset of `data[3]` in the runs reserved for the chunks of superpage windows: free runs of exactly `DEMAND_CHUNK_PAGES` pages, each congruent with its chunk modulo 2 MiB, owned, mapped nowhere and charged to no node; released to the free runs below `PRESSURE_NORMAL` and before a selection fails ([`memory-pool.md`](memory-pool.md#superpage-windows) § Superpage windows) |
+| data[52] | `windows_reserved` — the superpage windows memmgr has reserved, a count that only moves up, wrapping |
+| data[53] | `windows_filled` — the windows of `data[52]` whose every reserved chunk was taken by its own fault, none released, so the window was backed whole from its aligned run; a count that only moves up, wrapping |
 
 The all-RAM-accounted identity is `data[0] == data[1] + data[2]`: every page
 is either fixed kernel reserve or in memmgr's pool. `pool_total` counts owned
@@ -740,15 +743,16 @@ loses none; a reader that finds
 them above an earlier read once eviction has settled (`data[9]` and `data[10]`
 zero) has found pages memmgr lost. Each of the five accounts is kept as a
 running sum, so the reply costs no walk.
-`cached_bytes` (`data[23]`) is part of `data[3]`, so no identity above moves
-when a free run enters or leaves a cache. `data[24]` to `data[29]`, and
+`cached_bytes` (`data[23]`) and `reserved_bytes` (`data[51]`) are part of
+`data[3]`, so no identity above moves when a free run enters or leaves a
+cache or a reservation. `data[24]` to `data[29]`, and
 `data[31]` to `data[50]`, measure memmgr's locks: a reader takes two
 replies around a workload and reads the differences, the lock waits against
 the faults served, and the restores' hold and the holds of each kind against
 the time elapsed. memmgr times a sample of the holds, not each, so that the
 timing costs the holds a sixteenth of what timing every one would; the
 sample's mean hold stands for the kind's.
-`data[3]` to `data[50]` are appended after the identity terms;
+`data[3]` to `data[53]` are appended after the identity terms;
 readers needing only the identity may ignore them.
 
 ### Label 7: `REGISTER_REGION`

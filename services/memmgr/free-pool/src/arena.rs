@@ -952,6 +952,10 @@ pub struct ReserveNode
     /// The window's chunks still reserved, at least 1 while the record is on
     /// the chain.
     pub reserved: u32,
+    /// Whether every chunk of the window but the faulting one was reserved
+    /// and none of them released so far, so the take of the last completes
+    /// the window on its aligned run ([`crate::FreePool::window_counts`]).
+    pub whole: bool,
     /// The record before this one on the chain; [`NODE_NULL`] for the first.
     pub prev: NodeIdx,
 }

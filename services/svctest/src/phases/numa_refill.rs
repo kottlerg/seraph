@@ -16,14 +16,15 @@
 //! The phase asks procmgr's `QUERY_RESIDENCY`, over the debug authority, for
 //! each region with the CPU's node as the node word, and requires every page
 //! resident and at least seven in eight of them on frames that node holds.
-//! The kernel gives a fault to a parked memmgr receive thread of the faulting
+//! Seven in eight is a margin, not a bound the design derives: it fails a
+//! head that loses node-local backing. The kernel gives a fault to a parked memmgr receive thread of the faulting
 //! CPU's node first, and that thread backs it in its node order, but a call
 //! takes a queued receive thread (one whose CPU's parked-receiver table had no
 //! slot left for memmgr's endpoint) before any parked one, and a node whose
 //! threads are all busy has none parked: such a fault goes to a thread of any
 //! node and is backed in that thread's order, a known limit (memmgr's
-//! `docs/memory-pool.md` § Per-CPU caches), so the phase does not require
-//! every page. A node word past the node count is refused `INVALID_ARGUMENT`.
+//! `docs/memory-pool.md` § Per-CPU caches), so no share of the pages is
+//! guaranteed. A node word past the node count is refused `INVALID_ARGUMENT`.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::seraph::register_demand_paged;

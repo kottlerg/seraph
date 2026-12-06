@@ -1386,8 +1386,8 @@ bsp_tss_ptr}`,
 `platform::{console_mmio, uart_base_for_boot_info, collect_mmio_direct_map_regions,
 MMIO_DIRECT_MAP_REGIONS}`,
 `fpu::{switch_out_save, switch_in_restore, report_save_area, init_save_area}`, `idt::load`, and
-`ap_trampoline::{setup_trampoline, start_ap}` (the `gdt` items are stubs on RISC-V); the rest
-of those modules is arch-private:
+`ap_trampoline::{setup_trampoline, start_ap, firmware_start_status}` (the `gdt` items are stubs on
+RISC-V); the rest of those modules is arch-private:
 
 ```rust
 /// Make the TSS run a thread's IOPB (x86-64): `Some` copies its parts unless this
@@ -1473,6 +1473,11 @@ pub unsafe fn ap_trampoline::start_ap(
     entry_fn: u64,
     stack_top: u64,
 ) -> bool;
+/// The firmware's state of an AP the boot CPU started, for the report of one
+/// that did not come online: RISC-V `Some(Ok(status))` with the SBI HSM status
+/// `hart_get_status` returns, or `Some(Err(error))` with its SBI error; x86-64
+/// `None`, where nothing records a start.
+pub fn ap_trampoline::firmware_start_status(hw_id: u32) -> Option<Result<u64, i64>>;
 ```
 
 ---

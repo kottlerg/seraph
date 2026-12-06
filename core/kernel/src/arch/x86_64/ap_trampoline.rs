@@ -633,6 +633,15 @@ pub unsafe fn start_ap(
     true
 }
 
+/// The firmware's state of an AP the boot CPU started, for its report of an AP
+/// that did not come online: always `None` on x86-64, where nothing records a
+/// start (SIPI delivery is unacknowledged), so the report names the AP's last
+/// bring-up step alone. The riscv64 counterpart reads the SBI HSM status.
+pub fn firmware_start_status(_apic_id: u32) -> Option<Result<u64, i64>>
+{
+    None
+}
+
 /// No-op test stub.
 #[cfg(test)]
 pub unsafe fn start_ap(

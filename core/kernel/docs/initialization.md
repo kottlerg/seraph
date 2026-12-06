@@ -829,8 +829,17 @@ loads CR3 with a 32-bit move. The trampoline also sets `CR4.LA57` with paging of
 runs 5-level paging, so every AP walks the kernel root at the BSP's depth.
 A started CPU that does not announce itself within `AP_ONLINE_BUDGET_US` (10 s) halts the
 boot with "FATAL: smp: a listed CPU did not come online", after a line naming the CPU's
-index and hardware id; on x86-64 that wait is the only signal, since SIPI delivery is
-unacknowledged and `start_ap` cannot report a delivery failure. An AP that provides fewer
+index and hardware id, the last bring-up step the AP recorded (`step=`), and on riscv64 the
+firmware's state of the hart; on x86-64 that wait is the only signal, since SIPI delivery is
+unacknowledged and `start_ap` cannot report a delivery failure. The AP records each step it
+reaches in `kernel_entry_ap` in one word (`ap_step`), which the boot CPU clears before each
+start, since APs start one at a time: `not-entered` (it never reached `kernel_entry_ap`: it is in
+the firmware or the trampoline), `entered`, `per-cpu` (its per-CPU state installed),
+`trap-vector`, `interrupt-controller`, `timer`, and `announce` (about to print its online
+line). Each record is one relaxed store that nothing waits on. On riscv64 the line also carries
+`hart_status=`, the SBI HSM status `hart_get_status` returns for the hart (`0x0` started, `0x2`
+start pending: the firmware never handed the hart to S-mode), or `hart_status_err=` with the SBI
+error (`ap_trampoline::firmware_start_status`). An AP that provides fewer
 hardware TLB tags than the BSP configured halts itself with
 "AP provides fewer hardware TLB tags than the BSP configured" before announcing itself, so
 the BSP's wait then expires the same way. An x86-64 AP that lacks the CET shadow stacks the

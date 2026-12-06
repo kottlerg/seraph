@@ -10575,6 +10575,7 @@ mod tests
     )]
     fn shared_faults_beside_exclusive_sections_keep_every_bound_and_account()
     {
+        use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
         use std::sync::Barrier;
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -10678,16 +10679,24 @@ mod tests
                         // max is set, the pool is far above the floor, and no
                         // exclusive section runs before the checker's, so a
                         // fault the shared path declines is a defect.
-                        let first = {
+                        // A panic here is caught until both barriers are
+                        // passed, so it fails the test rather than leave the
+                        // other threads waiting.
+                        let first = catch_unwind(AssertUnwindSafe(|| {
                             let l = g.read(t);
                             // SAFETY: the thread holds G shared and acts for
                             // its own process alone, as its stripe makes it;
                             // `cache` and `slots` are its own.
                             unsafe { l.fault_shared(rec, reg, base, cache, &mut slots, FLOOR) }
-                        };
-                        let mut first = Some(first.unwrap());
+                        }));
                         faulted.wait();
                         checked.wait();
+                        let first = match first
+                        {
+                            Ok(got) => got.unwrap(),
+                            Err(panic) => resume_unwind(panic),
+                        };
+                        let mut first = Some(first);
                         for i in 0..FAULTS
                         {
                             let va = base + i * CHUNK;
@@ -10790,7 +10799,8 @@ mod tests
                     }
                 };
                 faulted.wait();
-                {
+                // Caught until the faulting threads are let go, as theirs are.
+                let first = catch_unwind(AssertUnwindSafe(|| {
                     // Every first fault is recorded and its run not yet
                     // mapped: each thread's chunk is charged and pinned, and
                     // the other run of its cache is still there to drain.
@@ -10801,8 +10811,12 @@ mod tests
                             && l.chunk_at(reg, base).pinned()
                     }));
                     assert_eq!(pass(&mut l, true), THREADS * (CACHED - 1) * PAGES);
-                }
+                }));
                 checked.wait();
+                if let Err(panic) = first
+                {
+                    resume_unwind(panic);
+                }
                 // Whatever the schedule, at least one more section, which the
                 // faulting threads' sections may run before or between.
                 loop
@@ -10816,11 +10830,21 @@ mod tests
                     std::thread::yield_now();
                 }
             });
-            for t in faulting
-            {
-                t.join().unwrap();
-            }
+            // Every thread is joined before the checker is stopped, so a
+            // faulting thread's panic fails the test rather than leave the
+            // checker running.
+            let joined: Vec<_> = faulting
+                .into_iter()
+                .map(std::thread::ScopedJoinHandle::join)
+                .collect();
             done.store(true, Ordering::Relaxed);
+            for j in joined
+            {
+                if let Err(panic) = j
+                {
+                    resume_unwind(panic);
+                }
+            }
         });
         let l = g.write();
         audit(&l);

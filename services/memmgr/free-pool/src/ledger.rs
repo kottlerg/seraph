@@ -9296,7 +9296,14 @@ mod tests
         };
         let refill = l
             .pool
-            .begin_refill(&mut l.arena, cache, 32, room, &mut split)
+            .begin_refill(
+                &mut l.arena,
+                cache,
+                32,
+                crate::pool::CacheFill::Mark,
+                room,
+                &mut split,
+            )
             .unwrap();
         let taken = refill.run().page_count;
         assert!(taken <= room);
@@ -10478,7 +10485,14 @@ mod tests
                                 }
                                 l.arena.fill_cache(&mut slots);
                                 let room = l.normal_room(total);
-                                l.pool.begin_refill(&mut l.arena, cache, BOUND, room, split)
+                                l.pool.begin_refill(
+                                    &mut l.arena,
+                                    cache,
+                                    BOUND,
+                                    crate::pool::CacheFill::Mark,
+                                    room,
+                                    split,
+                                )
                             };
                             let Some(refill) = refill
                             else
@@ -10720,8 +10734,14 @@ mod tests
                                 let l = &mut *l;
                                 l.arena.fill_cache(&mut slots);
                                 let room = l.normal_room(total);
-                                if let Some(refill) =
-                                    l.pool.begin_refill(&mut l.arena, cache, BOUND, room, split)
+                                if let Some(refill) = l.pool.begin_refill(
+                                    &mut l.arena,
+                                    cache,
+                                    BOUND,
+                                    crate::pool::CacheFill::Mark,
+                                    room,
+                                    split,
+                                )
                                 {
                                     let mut runs = refill.split(split);
                                     l.pool.end_refill(&mut l.arena, cache, BOUND, &mut runs);

@@ -3012,7 +3012,9 @@ struct CreateRequest<'a>
 /// destroys the child (docs/checkpoint-restore.md § Restore creation).
 ///
 /// # Errors
-/// `OUT_OF_MEMORY` when memmgr does not register the child; the argv/env
+/// `LIMIT` when memmgr refuses the registration with `LIMIT` (the
+/// creator's node is `memmgr_labels::MAX_NODE_DEPTH` deep), `OUT_OF_MEMORY`
+/// when memmgr does not register the child otherwise; the argv/env
 /// copy's code ([`process::ArgvEnvCopyError::code`]); the read's code;
 /// `SIGNATURE_REFUSED` when the object does not verify; the load's code;
 /// for a restore, the checkpoint's codes (`INVALID_ARGUMENT` for a handle

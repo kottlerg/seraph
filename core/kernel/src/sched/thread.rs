@@ -1497,8 +1497,9 @@ pub struct ThreadControlBlock
     /// Exit reason recorded by the kernel at the moment this thread became
     /// `Exited`, in the same hold as that commit (`exit_current`, under the
     /// thread's `sched_lock` and its CPU's scheduler lock, or
-    /// `commit_cancelling_park` for object teardown, under the `sched_lock` and
-    /// its resident CPU's lock): by `sys_exit` (`SYS_THREAD_EXIT`, clean exit,
+    /// `commit_cancelling_park` or its single pass
+    /// `commit_cancelling_park_once` for object teardown, under the
+    /// `sched_lock` and its resident CPU's lock): by `sys_exit` (`SYS_THREAD_EXIT`, clean exit,
     /// value `0`),
     /// by `sys_aspace_exit` (`encode_exit_code(arg0)`, a voluntary code in
     /// `[0, EXIT_FAULT_BASE)`), by the architecture fault handlers (value

@@ -2526,7 +2526,7 @@ fn populate_cspace(
         });
         let slot = insert_or_fatal(
             cspace,
-            SbiRights::RESET | SbiRights::CPPC | SbiRights::BASE,
+            SbiRights::RESET | SbiRights::BASE,
             ptr,
             "cannot allocate SbiControl capability",
         );

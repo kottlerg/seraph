@@ -60,23 +60,28 @@ pub const fn commit_lock(state: ThreadState, resident_cpu: u32) -> CommitLock
     }
 }
 
-/// What the drain of a `Stopped` or `Exited` commit found.
+/// What a search of the resident CPU's run queue for the thread's link found:
+/// the drain of a `Stopped` or `Exited` commit or of an address-space hold's
+/// stop, which removes the link, or a priority relocation, which moves it to
+/// another level of the same queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unlink
 {
     /// The thread is linked on no run queue.
     NotLinked,
-    /// The thread was linked on the resident CPU's queue, and is removed.
+    /// The thread was linked on the resident CPU's queue, and is removed (or,
+    /// by a relocation, moved).
     Removed,
     /// The thread is linked, but not on the resident CPU's queue: R1 is
-    /// broken. Debug builds panic; release builds commit under every CPU's
-    /// lock instead, whose drain finds the link wherever it is.
+    /// broken. Debug builds panic; release builds redo the operation under
+    /// every CPU's lock instead, which finds the link wherever it is.
     OffResident,
 }
 
-/// The [`Unlink`] of a commit that read `linked` (`queued_on >= 0`) under
-/// the thread's `sched_lock`, and, when linked, `removed`, the result of
-/// the removal from the resident CPU's queue under that CPU's lock.
+/// The [`Unlink`] of a search that read `linked` (`queued_on >= 0`) under
+/// the thread's `sched_lock` and the resident CPU's lock, and, when linked,
+/// `removed`, the result of the removal (or the relocation's move) from the
+/// resident CPU's queue under that CPU's lock.
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "`linked` and `removed` are data: the link read and the removal's result"

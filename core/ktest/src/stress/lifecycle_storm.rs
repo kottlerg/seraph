@@ -19,7 +19,11 @@
 //! The purpose is the scaling of the cell's wall time with the CPU count: a
 //! lifecycle path that takes every CPU's scheduler lock serialises the CPUs,
 //! so the time the controllers need grows with the CPU count, and the
-//! ktest-timing report measures that growth. The cell logs its wall time.
+//! ktest-timing report measures that growth. The cell logs the time of its
+//! setup (the guard unmaps and the spawn of every thread), the wall time of
+//! the storm, from the release to the last controller's report, and the time
+//! the controllers spent in each step of the storm, summed, so a growth of the
+//! cell's time can be placed in its setup, its storm, or one step.
 //! The kernel design it exercises is core/kernel/docs/scheduling-internals.md
 //! § Lock Hierarchy and § `ThreadState` Transitions.
 //!
@@ -69,8 +73,11 @@ const PRIORITY_HIGH: u8 = 11;
 /// A worker's creation priority.
 const WORKER_PRIORITY: u8 = PRIORITY_LOW;
 
-/// A controller's priority, above both worker levels, so a raised worker
-/// never starves the controller pinned to its CPU.
+/// A controller's priority. It and both worker levels are fair-class levels,
+/// where a level is a weight, the thread's slice in ticks, and grants no
+/// precedence (core/kernel/docs/scheduler.md § Scheduling Classes): what
+/// bounds a controller's wait for the CPU it shares with a worker is the fair
+/// queue's round-robin, one turn of that queue, not its level.
 const CONTROLLER_PRIORITY: u8 = 12;
 
 /// Bound, in 1 ms polls, on the wait for every controller to report done;
@@ -109,6 +116,9 @@ static ERRORS: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
 /// Each controller's first failing step (0 for none) and its error code.
 static FIRST_STEP: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
 static FIRST_CODE: [AtomicI64; MAX_CPUS] = [const { AtomicI64::new(0) }; MAX_CPUS];
+/// The microseconds every controller spent in each step during the storm,
+/// summed, indexed by step; the recreate counts under [`STEP_CREATE`].
+static STEP_US: [AtomicU64; STEP_COUNT] = [const { AtomicU64::new(0) }; STEP_COUNT];
 
 const STEP_CREATE: u32 = 1;
 const STEP_CONFIGURE: u32 = 2;
@@ -117,6 +127,18 @@ const STEP_READ_REGS: u32 = 4;
 const STEP_SET_PRIORITY: u32 = 5;
 const STEP_START: u32 = 6;
 const STEP_DELETE: u32 = 7;
+/// One more than the highest step.
+const STEP_COUNT: usize = 8;
+
+/// The storm's steps whose time the cell logs, with each one's log suffix.
+const TIMED_STEPS: [(u32, &str); 6] = [
+    (STEP_STOP, " stop us="),
+    (STEP_READ_REGS, " read_regs us="),
+    (STEP_SET_PRIORITY, " set_priority us="),
+    (STEP_START, " start us="),
+    (STEP_DELETE, " delete us="),
+    (STEP_CREATE, " recreate us="),
+];
 
 /// A failing step and its error code (0 where the helper reports none).
 type Failure = (u32, i64);
@@ -174,14 +196,28 @@ pub fn run(ctx: &TestContext) -> TestResult
     {
         slot.store(0, Ordering::Release);
     }
+    for slot in &STEP_US
+    {
+        slot.store(0, Ordering::Release);
+    }
 
     let mut controllers = [0u64; MAX_CPUS];
     let mut created = 0usize;
+    let setup_begun = crate::elapsed_us();
     let mut result = spawn_all(n, &mut controllers, &mut created).and_then(|()| {
         let begun = crate::elapsed_us();
         START.store(true, Ordering::Release);
         await_done(n)?;
-        crate::tally::log_cell_u64(CELL, " wall us=", crate::elapsed_us().saturating_sub(begun));
+        let ended = crate::elapsed_us();
+        crate::tally::log_cell_u64(CELL, " setup us=", begun.saturating_sub(setup_begun));
+        crate::tally::log_cell_u64(CELL, " wall us=", ended.saturating_sub(begun));
+        for (step, suffix) in TIMED_STEPS
+        {
+            if let Some(total) = STEP_US.get(step as usize)
+            {
+                crate::tally::log_cell_u64(CELL, suffix, total.load(Ordering::Acquire));
+            }
+        }
         Ok(())
     });
 
@@ -347,8 +383,28 @@ fn record(c: usize, (step, code): Failure)
     }
 }
 
+/// Run `call`, one call of `step`, adding the microseconds it took to the
+/// step's total in [`STEP_US`]; its error becomes the step's failure.
+fn timed<T>(step: u32, call: impl FnOnce() -> Result<T, i64>) -> Result<T, Failure>
+{
+    let begun = crate::elapsed_us();
+    let result = call().map_err(|code| (step, code));
+    add_step_us(step, begun);
+    result
+}
+
+/// Add the microseconds since `begun` to `step`'s total in [`STEP_US`].
+fn add_step_us(step: u32, begun: u64)
+{
+    if let Some(total) = STEP_US.get(step as usize)
+    {
+        total.fetch_add(crate::elapsed_us().saturating_sub(begun), Ordering::AcqRel);
+    }
+}
+
 /// Controller `c`'s rounds on its worker, then the stop and delete that end
-/// them. Stops at the first failing step.
+/// them, each step's time added to [`STEP_US`]. Stops at the first failing
+/// step.
 fn drive(c: usize) -> Result<(), Failure>
 {
     let cpu = u32::try_from(c).map_err(|_| (STEP_CREATE, 0))?;
@@ -360,8 +416,8 @@ fn drive(c: usize) -> Result<(), Failure>
     let mut regs = [0u8; REGS_BUF];
     for round in 0..ROUNDS
     {
-        thread_stop(th).map_err(|code| (STEP_STOP, code))?;
-        thread_read_regs(th, &mut regs).map_err(|code| (STEP_READ_REGS, code))?;
+        timed(STEP_STOP, || thread_stop(th))?;
+        timed(STEP_READ_REGS, || thread_read_regs(th, &mut regs))?;
         let priority = if round & 1 == 0
         {
             PRIORITY_LOW
@@ -370,21 +426,26 @@ fn drive(c: usize) -> Result<(), Failure>
         {
             PRIORITY_HIGH
         };
-        thread_set_priority(th, priority, sched).map_err(|code| (STEP_SET_PRIORITY, code))?;
-        thread_start(th).map_err(|code| (STEP_START, code))?;
+        timed(STEP_SET_PRIORITY, || {
+            thread_set_priority(th, priority, sched)
+        })?;
+        timed(STEP_START, || thread_start(th))?;
         if round.saturating_add(1).checked_rem(RECREATE_PERIOD) == Some(0)
         {
             // The last Thread capability, deleted while the worker runs.
-            cap_delete(th).map_err(|code| (STEP_DELETE, code))?;
+            timed(STEP_DELETE, || cap_delete(th))?;
             WORKER_TH
                 .get(c)
                 .ok_or((STEP_CREATE, 0))?
                 .store(0, Ordering::Release);
-            th = create_worker(c, cpu)?;
+            let begun = crate::elapsed_us();
+            let created = create_worker(c, cpu);
+            add_step_us(STEP_CREATE, begun);
+            th = created?;
         }
     }
-    thread_stop(th).map_err(|code| (STEP_STOP, code))?;
-    cap_delete(th).map_err(|code| (STEP_DELETE, code))?;
+    timed(STEP_STOP, || thread_stop(th))?;
+    timed(STEP_DELETE, || cap_delete(th))?;
     WORKER_TH
         .get(c)
         .ok_or((STEP_CREATE, 0))?

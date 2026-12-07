@@ -95,9 +95,9 @@ pub use syscall_abi::{
     RIGHTS_EQ_RECV, RIGHTS_IOPORT_USE, RIGHTS_IRQ_MINT, RIGHTS_IRQ_NOTIFY, RIGHTS_KLOG_READ,
     RIGHTS_MEM_EXECUTE, RIGHTS_MEM_MAP, RIGHTS_MEM_MAP_RW, RIGHTS_MEM_MAP_RX, RIGHTS_MEM_PHYS,
     RIGHTS_MEM_RETYPE, RIGHTS_MEM_WRITE, RIGHTS_MMIO_MAP, RIGHTS_MMIO_WRITE, RIGHTS_NTF_NOTIFY,
-    RIGHTS_NTF_WAIT, RIGHTS_PMU_CONFIGURE, RIGHTS_SBI_BASE, RIGHTS_SBI_CPPC, RIGHTS_SBI_RESET,
-    RIGHTS_THREAD, RIGHTS_THREAD_CONTROL, RIGHTS_THREAD_OBSERVE, RIGHTS_THREAD_UPCALL,
-    RIGHTS_WS_MODIFY, RIGHTS_WS_WAIT, WAIT_TRY_ONCE,
+    RIGHTS_NTF_WAIT, RIGHTS_PMU_CONFIGURE, RIGHTS_SBI_BASE, RIGHTS_SBI_RESET, RIGHTS_THREAD,
+    RIGHTS_THREAD_CONTROL, RIGHTS_THREAD_OBSERVE, RIGHTS_THREAD_UPCALL, RIGHTS_WS_MODIFY,
+    RIGHTS_WS_WAIT, WAIT_TRY_ONCE,
 };
 pub use syscall_abi::{
     EXT_REGS_RISCV64_F0_OFFSET, EXT_REGS_RISCV64_FCSR_OFFSET, EXT_REGS_RISCV64_V0_OFFSET,
@@ -4303,8 +4303,9 @@ fn pmu_bind_raw(pmu_cap: u64, thread_cap: u64, on: u64) -> Result<(), i64>
 ///
 /// # Errors
 /// Returns a negative `i64` error code if the kernel rejects the call:
-/// `InvalidArgument` if `extension` is not a sanctioned extension,
-/// `InsufficientRights` if `sbi_cap` lacks that extension's right (e.g.
+/// `InvalidArgument` if the kernel floor does not admit the extension, function
+/// and argument values, `InsufficientRights` if `sbi_cap` lacks the right of
+/// the call's extension (e.g.
 /// `RIGHTS_SBI_RESET` for SRST), `InvalidCapability` for a bad handle, or
 /// `NotSupported` on x86-64 or if SBI firmware itself returns an error.
 #[inline]

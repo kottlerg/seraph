@@ -17,7 +17,7 @@
 //! second entry when it sleeps again, which a `dealloc_object(Thread)`
 //! removing one entry would leave behind for a freed TCB. The fix makes
 //! `sleep_list_remove` clear the deadline with the entry under
-//! `SLEEP_LIST_LOCK` and the add refuse a cleared deadline
+//! its sleep list's lock and the add refuse a cleared deadline
 //! (core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List Invariants).
 //!
 //! ## How this exercises it

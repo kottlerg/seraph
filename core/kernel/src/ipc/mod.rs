@@ -259,8 +259,8 @@ pub(crate) unsafe fn cancel_timed_entry(tcb: *mut ThreadControlBlock)
     };
     if deadline != 0
     {
-        // SAFETY: tcb is live, kept so by the caller's claim; SLEEP_LIST_LOCK
-        // is a leaf and not held (contract).
+        // SAFETY: tcb is live, kept so by the caller's claim; a sleep-list
+        // lock is a leaf and not held (contract).
         unsafe { crate::sched::sleep_list_remove(tcb) };
     }
 }
@@ -278,12 +278,9 @@ pub(crate) unsafe fn cancel_timed_entry(tcb: *mut ThreadControlBlock)
 #[cfg(not(test))]
 pub(crate) unsafe fn arm_timed_park(tcb: *mut ThreadControlBlock, deadline: u64, wait: &str)
 {
-    // SAFETY: tcb is the running caller per the contract.
-    unsafe {
-        (*tcb)
-            .sleep_deadline
-            .store(deadline, core::sync::atomic::Ordering::Relaxed);
-    }
+    // SAFETY: tcb is the running caller per the contract, not yet claimable
+    // (its source's lock is held).
+    unsafe { crate::sched::arm_sleep_deadline(tcb, deadline) };
     // SAFETY: tcb is the running parker's own live TCB; no sleep-list lock is
     // held (contract).
     let added = unsafe { crate::sched::sleep_list_add(tcb) };
@@ -497,7 +494,7 @@ impl BoundSource
 ///
 /// # Safety
 /// `tcb` must be a valid TCB. The caller must hold no IPC source lock, no
-/// `sched_lock`, no per-CPU scheduler lock, and not `SLEEP_LIST_LOCK`; it MAY
+/// `sched_lock`, no per-CPU scheduler lock, and no sleep-list lock; it MAY
 /// hold `THREAD_REGISTRY_LOCK`, which orders before all of them.
 #[cfg(not(test))]
 pub(crate) unsafe fn lock_bound_source(

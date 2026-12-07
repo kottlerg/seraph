@@ -42,6 +42,7 @@ mod reply_caller_delete;
 mod reply_pair_delete;
 mod retype_concurrent;
 mod sleep_list_wide;
+mod sleep_shootdown;
 mod split_delete_race;
 mod stack_depth;
 mod stop_claimed_delete;
@@ -69,7 +70,8 @@ use crate::{ChildStack, TestContext, TestResult, run_integration_test};
 /// runs on [`STRESS_STACKS`] stacks at once.
 /// `sleep_list_wide` carries its own 256 × 4 KiB child stacks, each above its
 /// 16 KiB guard (256 × 20 KiB = 5 MiB more BSS), so it runs 256 concurrent
-/// children, past this cap.
+/// children, past this cap; `lifecycle_storm` and `sleep_shootdown` carry their own
+/// guarded stacks for up to 128 CPUs.
 ///
 /// 64 matches the width of the `u64` notification bitmask used by tests that
 /// allocate one bit per worker (`concurrent_notification`, `retype_concurrent`,
@@ -236,6 +238,7 @@ pub fn run_all(ctx: &TestContext)
         thread_cap_delete_under_use::run(ctx)
     );
     run_integration_test!("stress::lifecycle_storm", lifecycle_storm::run(ctx));
+    run_integration_test!("stress::sleep_shootdown", sleep_shootdown::run(ctx));
     run_integration_test!(
         "stress::timed_wait_source_delete",
         timed_wait_source_delete::run(ctx)

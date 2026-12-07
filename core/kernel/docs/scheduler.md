@@ -1391,8 +1391,9 @@ the configured periodic interval on each CPU. The tick handler, `timer_tick`, ru
 timer_tick():
     if sole_reference::work_pending():        // the table has work, left on any CPU
         post_return_work(SOLE_REF)            // this CPU's next return makes a pass
+    sleep_check_wakeups(cpu)                  // this CPU's own sleep list
     if cpu == 0:                              // BSP only
-        sleep_check_wakeups(); watchdog_tick_and_check()
+        watchdog_tick_and_check()
     run_limit::tick(current)                  // count toward the run limit (§ Run Limit)
     match tick_outcome(current.slice_remaining):   // PerCpuScheduler::tick_outcome
         Idle:                                 // zero slice: the idle thread
@@ -1413,9 +1414,10 @@ timer_tick():
                         : Requeue::Preempted) // keep its turn and slice where it is linked
 ```
 
-Only CPU 0's tick services the sleep list (`sleep_check_wakeups`) and runs the softlockup
-watchdog (`watchdog_tick_and_check`), so no other CPU's tick wakes a timed-out sleeper (see
+Each CPU's tick services its own sleep list (`sleep_check_wakeups`), waking the timed-out
+sleepers that parked on that CPU (see
 [thread-lifecycle-and-sleep.md § Sleep List Invariants](thread-lifecycle-and-sleep.md#sleep-list-invariants)).
+Only CPU 0's tick runs the softlockup watchdog (`watchdog_tick_and_check`).
 
 On slice expiry the current thread goes back to the tail of its run queue (its RT level's, or
 the fair queue), and `dequeue_highest` picks the next thread. If no other thread is queued in
@@ -1613,11 +1615,11 @@ of the thread it waits behind adds one. A thread waits for the higher one to blo
 only while no CPU it may run on runs and queues only lower levels: when every such CPU runs or
 queues its level or above, or when hard affinity pins it.
 
-**Timed wakes** stay on CPU 0's tick (§ Timer-Driven Preemption): every ABI timeout is in
-milliseconds and the tick is 1 ms, so a one-shot timer buys no resolution the ABI can ask for, and
-one sleep list serviced by one CPU keeps its single-batch timer invariant
-([thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md#sleep-list-invariants) § Sleep List
-Invariants). The wake that CPU 0's tick makes preempts wherever it is placed, as any other wake.
+**Timed wakes** stay on the periodic tick (§ Timer-Driven Preemption): every ABI timeout is in
+milliseconds and the tick is 1 ms, so a one-shot timer buys no resolution the ABI can ask for. Each
+CPU's tick expires the sleepers that parked on that CPU, from its own sleep list, in a bounded
+batch ([thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md#sleep-list-invariants) § Sleep
+List Invariants). The wake a tick makes preempts wherever it is placed, as any other wake.
 
 ### Service Call Latency
 

@@ -5610,7 +5610,7 @@ unsafe fn dealloc_thread(
 
         // Drop any sleep-list entry before the IPC unlink, so a timer pop
         // that wins the race still sees the full binding. Outside the
-        // commit's lock hold (no sched.lock → SLEEP_LIST_LOCK edge). See
+        // commit's lock hold (no sched.lock → sleep-list lock edge). See
         // core/kernel/docs/thread-lifecycle-and-sleep.md
         // § `dealloc_object(Thread)` Drain Protocol, step 11.
         // SAFETY: tcb is valid (not yet freed).
@@ -5661,7 +5661,7 @@ unsafe fn dealloc_thread(
                     | IpcThreadState::BlockedOnWaitSet =>
                     {
                         // SAFETY: tcb is a valid TCB; no IPC source lock, sched_lock,
-                        // per-CPU scheduler lock, or SLEEP_LIST_LOCK is held here;
+                        // per-CPU scheduler lock, or sleep-list lock is held here;
                         // bound_state is a source-blocking state.
                         let bound_source = unsafe {
                             crate::ipc::lock_bound_source(tcb, bound_state, blocked_obj, None)

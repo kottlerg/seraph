@@ -28,10 +28,10 @@
 //! [`ROUNDS`] times: once pinned to [`SLEEPER_CPU`], CPU 0, and once
 //! unpinned. The pinned sleeper reads `system_info(FairTicks)` after each
 //! round: the ticks of its CPU that found a fair thread running there since
-//! its previous read, the fair clock in which the kernel bounds its wait. Only
-//! CPU 0's tick wakes a sleeper, so on CPU 0 the wake and the count are of one
-//! CPU: a host that stops CPU 0 stops both, and no other CPU's stall enters the
-//! count.
+//! its previous read, the fair clock in which the kernel bounds its wait. A
+//! sleeper is woken by the tick of the CPU it slept on, so on CPU 0 the wake and
+//! the count are of one CPU: a host that stops CPU 0 stops both, and no other
+//! CPU's stall enters the count.
 //!
 //! ## Pass criterion
 //!
@@ -87,7 +87,7 @@ const WARM_POLLS: u32 = 4_000;
 const DONE_POLLS: u32 = 4_000;
 
 /// The CPU of the pinned sleeper, and in [`Layout::Split`] of the server:
-/// CPU 0, whose tick wakes every sleeper.
+/// CPU 0, whose tick wakes a sleeper that slept there.
 const SLEEPER_CPU: u32 = 0;
 
 /// The ticks of the sleep and the sleeper's own runs in a round, which every

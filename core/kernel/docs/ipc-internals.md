@@ -595,7 +595,7 @@ same `(*tcb).sched_lock`, which carries it to the refusing parker (see
 | `dealloc_object(Thread)` dying-client detach arms | `reply_tcb` CAS | **no stamp** — the claimed thread is the one being freed; it never resumes |
 | `cancel_ipc_block` BlockedOnRecv arm | recv-queue unlink of the snapshotted park (`park_seq` equal to the cancel's snapshot) under `ep.lock` (a lost unlink means one of: a caller already deposited into `ipc_msg` (its delivery stands); the endpoint's drain stamped the park `NO_RECEIVER`; a concurrent cancel already claimed it; or the thread's own `dealloc_object(Thread)` unlinked it, unstamped, as it dies) | INTERRUPTED |
 | `cancel_ipc_block` BlockedOnNotification / EventQueue / WaitSet arms | removal of the snapshotted park (`park_seq` equal to the cancel's snapshot) from the source's waiter queue under the source lock (every genuine waker claims under the same lock) | INTERRUPTED |
-| `cancel_ipc_block` plain-sleep cleanup | `sleep_list_remove` returning `true` under the target's `sched_lock` (the deadline was still pending; the timer pop clears it under the same `SLEEP_LIST_LOCK`, and a commit→add window cancel makes the later add refuse) | INTERRUPTED |
+| `cancel_ipc_block` plain-sleep cleanup | `sleep_list_remove` returning `true` under the target's `sched_lock` (the deadline was still pending; the timer pop clears it under the same sleep-list lock, its `sleep_cpu`'s, and a commit→add window cancel makes the later add refuse) | INTERRUPTED |
 | `cancel_for_upcall` (a posted upcall, `ipc::upcall::post`): the `cancel_ipc_block` arms but BlockedOnFault, BlockedOnSend and BlockedOnReply (a fault sender's or a call's park), which its snapshot refuses, as does a masked or delivering thread | the claim of the same arm; the BlockedOnReply arm also refuses an upcall's claim in its own hold | episode + INTERRUPTED, with `wake_in_flight = 1` set in the claim's hold for the poster's own `enqueue_and_wake`; the woken syscall returns `Interrupted` ([thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md) § Upcall Cancel-and-Wake Protocol) |
 | `dealloc_object(Notification)` wake of every waiter (`interrupt_all_waiters`) | removal from the waiter queue under `sig.lock` | INTERRUPTED |
 | `event_queue_drop` (`dealloc_object(EventQueue)`) wake of every waiter | removal from the waiter queue under `eq.lock` | INTERRUPTED |
@@ -638,7 +638,7 @@ concurrent `endpoint_call` must still publish the already-deposited message —
 its caller is parked `BlockedOnReply` on it and would otherwise be stranded.
 A fail-closed consume here would turn every unstamped genuine wake into a
 lost wakeup. The cancellation claims are exclusive against all genuine wakers
-(same source lock / `SLEEP_LIST_LOCK`), so INTERRUPTED-stamped episodes are
+(same source lock / sleep-list lock), so INTERRUPTED-stamped episodes are
 exactly the cancelled ones, and TIMED_OUT-stamped ones exactly the expired
 ones. The pre-#363 trap-frame `Interrupted` pokes are gone: every resume
 rewrites the return registers, so a poke never survived — the disposition is
@@ -972,10 +972,10 @@ because event-queue entry words may be any `u64` (including 0), so an in-band se
 `event_queue_post`, and the resuming syscall consumes it with `consume_park_cancel` (protocol per
 [thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md#sleep-list-invariants)).
 
-Lock order: `eq.lock → SLEEP_LIST_LOCK` (the post, the timed-recv arm, and the cancel and destroy
+Lock order: `eq.lock → sleep-list lock` (the post, the timed-recv arm, and the cancel and destroy
 claims), per
 [scheduling-internals.md § Lock Hierarchy](scheduling-internals.md#lock-hierarchy) rule 3.
-`SLEEP_LIST_LOCK` is released before `eq.lock` is taken on the timer
+A sleep-list lock is released before `eq.lock` is taken on the timer
 path — sequential, not nested, so no cycle.
 
 ---

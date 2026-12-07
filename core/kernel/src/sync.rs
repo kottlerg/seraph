@@ -10,8 +10,9 @@
 //! lock is held.
 //!
 //! # Interface
-//! Acquire with `lock_raw` (or `try_lock_raw` to take a lock out of order) and
-//! release with `unlock_raw` (or `release_lock_only` then `restore_interrupts_from`
+//! Acquire with `lock_raw` (or `try_lock_raw` to take a lock out of order without
+//! waiting, or `take_ticket` then `wait_ticket` to queue for it out of order and wait
+//! once the out-of-order hold is released) and release with `unlock_raw` (or `release_lock_only` then `restore_interrupts_from`
 //! where interrupts must stay disabled past the release). RAII guard support is
 //! intentionally omitted so that the borrow of the containing struct ends before
 //! other fields are mutated inside the critical section.
@@ -68,13 +69,96 @@ impl Spinlock
     /// release the lock will deadlock the CPU.
     pub unsafe fn lock_raw(&self) -> u64
     {
+        // SAFETY: the ticket is waited for at once, below.
+        let ticket = unsafe { self.take_ticket() };
+        // SAFETY: the ticket came from take_ticket on this lock, with
+        // interrupts disabled since; the flags go to the caller, whose
+        // contract is unlock_raw's.
+        unsafe { self.wait_ticket(ticket) }
+    }
+
+    /// Take the next ticket for the lock without waiting for it, disabling
+    /// interrupts and saving their state in the ticket: the first half of
+    /// [`lock_raw`][Self::lock_raw]. The holders ahead of the ticket are those
+    /// that held or queued for the lock when it was taken, at most one per
+    /// other CPU, and the lock is the ticket's once they have released it, in
+    /// that order.
+    ///
+    /// Lets a caller that holds a lock ordered after this one queue for this
+    /// one without waiting under it: it takes the ticket, releases the other
+    /// lock, and only then waits ([`wait_ticket`][Self::wait_ticket]), so no
+    /// holder ahead of it waits on the lock it held. A ticket found served at
+    /// once ([`ticket_served`][Self::ticket_served]) holds the lock already,
+    /// as a [`try_lock_raw`][Self::try_lock_raw] success does.
+    ///
+    /// # Safety
+    /// The ticket MUST be passed to `wait_ticket` and the lock then released:
+    /// every holder behind it waits for that release. Interrupts stay disabled
+    /// from here to that release.
+    pub unsafe fn take_ticket(&self) -> Ticket
+    {
         let saved = save_and_disable_interrupts();
-        let ticket = self.next_ticket.fetch_add(1, Ordering::Relaxed);
-        while self.now_serving.load(Ordering::Acquire) != ticket
+        Ticket {
+            number: self.next_ticket.fetch_add(1, Ordering::Relaxed),
+            saved,
+        }
+    }
+
+    /// Whether no ticket on this lock is outstanding: every ticket issued has
+    /// been served and released, so the lock is free and nothing is queued on
+    /// it. A snapshot; never waits.
+    pub fn no_ticket_outstanding(&self) -> bool
+    {
+        self.next_ticket.load(Ordering::Acquire) == self.now_serving.load(Ordering::Acquire)
+    }
+
+    /// Whether `ticket`, taken on this lock, is served: its holder holds the
+    /// lock. Never waits.
+    pub fn ticket_served(&self, ticket: &Ticket) -> bool
+    {
+        self.now_serving.load(Ordering::Acquire) == ticket.number
+    }
+
+    /// Wait until `ticket`, taken on this lock by
+    /// [`take_ticket`][Self::take_ticket], is served, and return the interrupt
+    /// state it saved: the lock is then held, as [`lock_raw`][Self::lock_raw]
+    /// returns it.
+    ///
+    /// # Safety
+    /// `ticket` came from `take_ticket` on this lock, on this CPU, with
+    /// interrupts disabled since. The returned `u64` must be passed verbatim
+    /// to `unlock_raw` (or `restore_interrupts_from` after
+    /// `release_lock_only`), as `lock_raw`'s is.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "Ticket is neither Copy nor Clone, so taking it by value spends it: a ticket \
+                  is waited for once"
+    )]
+    pub unsafe fn wait_ticket(&self, ticket: Ticket) -> u64
+    {
+        let Ticket { number, saved } = ticket;
+        while self.now_serving.load(Ordering::Acquire) != number
         {
             core::hint::spin_loop();
         }
         saved
+    }
+
+    /// Wait until every ticket taken on the lock before this call has been
+    /// served and its holder has released the lock: take the lock and release
+    /// it. The free of a structure that holds this lock calls it once no new
+    /// ticket can be taken on it, so that no holder still queued is left
+    /// spinning on freed memory.
+    ///
+    /// # Safety
+    /// No lock ordered after this one is held, as for `lock_raw`.
+    pub unsafe fn wait_out(&self)
+    {
+        // SAFETY: the flags lock_raw returns are passed to the unlock_raw
+        // below; the caller holds no lock ordered after this one (contract).
+        let saved = unsafe { self.lock_raw() };
+        // SAFETY: paired with the lock_raw above.
+        unsafe { self.unlock_raw(saved) };
     }
 
     /// Release a lock acquired with [`lock_raw`][Self::lock_raw].
@@ -144,6 +228,16 @@ impl Spinlock
             None
         }
     }
+}
+
+/// A ticket taken on a [`Spinlock`] by [`Spinlock::take_ticket`], with the
+/// interrupt state saved when it was taken; passed to
+/// [`Spinlock::wait_ticket`], which hands that state back with the lock.
+#[must_use = "a ticket taken is waited for and its lock released: every holder behind it waits"]
+pub struct Ticket
+{
+    number: u32,
+    saved: u64,
 }
 
 /// Restore interrupt state saved by `lock_raw`.
@@ -260,5 +354,88 @@ mod tests
         let s3 = unsafe { sl.lock_raw() };
         // SAFETY: s3 is the value the matching lock_raw returned.
         unsafe { sl.unlock_raw(s3) };
+    }
+
+    #[test]
+    fn ticket_on_a_free_lock_is_served_at_once()
+    {
+        let sl = Spinlock::new();
+        // SAFETY: the ticket is waited for below and the lock released.
+        let t = unsafe { sl.take_ticket() };
+        assert!(sl.ticket_served(&t), "a ticket on a free lock holds it");
+        // SAFETY: the lock is held by the ticket, as try_lock_raw on a free
+        // lock would hold it.
+        let contended = unsafe { sl.try_lock_raw() };
+        assert!(contended.is_none(), "a served ticket holds the lock");
+        // SAFETY: t came from take_ticket on sl; the flags go to unlock_raw.
+        let s = unsafe { sl.wait_ticket(t) };
+        // SAFETY: s is the value wait_ticket returned.
+        unsafe { sl.unlock_raw(s) };
+        // SAFETY: on Some, the flags go to unlock_raw below.
+        let again = unsafe { sl.try_lock_raw() };
+        assert!(again.is_some(), "the released lock is free");
+        if let Some(s) = again
+        {
+            // SAFETY: s is the value try_lock_raw returned.
+            unsafe { sl.unlock_raw(s) };
+        }
+    }
+
+    #[test]
+    fn tickets_are_served_in_the_order_they_were_taken()
+    {
+        let sl = Spinlock::new();
+        // SAFETY: the holder's flags go to the unlock_raw below.
+        let holder = unsafe { sl.lock_raw() };
+        // SAFETY: each ticket is waited for and its lock released below.
+        let first = unsafe { sl.take_ticket() };
+        // SAFETY: as above.
+        let second = unsafe { sl.take_ticket() };
+        assert!(!sl.ticket_served(&first), "a ticket behind a holder waits");
+        assert!(
+            !sl.ticket_served(&second),
+            "a ticket behind a queued one waits"
+        );
+        // SAFETY: a lock with tickets queued refuses a try-lock, which owes no
+        // unlock on None.
+        let refused = unsafe { sl.try_lock_raw() }.is_none();
+        assert!(refused, "a queued lock is not free");
+        // SAFETY: holder is the value lock_raw returned.
+        unsafe { sl.unlock_raw(holder) };
+        assert!(
+            sl.ticket_served(&first),
+            "the first ticket is served at the release"
+        );
+        assert!(!sl.ticket_served(&second), "the second waits for the first");
+        // SAFETY: first came from take_ticket on sl and is served.
+        let s1 = unsafe { sl.wait_ticket(first) };
+        // SAFETY: s1 is the value wait_ticket returned.
+        unsafe { sl.unlock_raw(s1) };
+        assert!(
+            sl.ticket_served(&second),
+            "the second ticket is served next"
+        );
+        // SAFETY: second came from take_ticket on sl and is served.
+        let s2 = unsafe { sl.wait_ticket(second) };
+        // SAFETY: s2 is the value wait_ticket returned.
+        unsafe { sl.unlock_raw(s2) };
+    }
+
+    #[test]
+    fn wait_out_leaves_the_lock_free_with_no_ticket_outstanding()
+    {
+        let sl = Spinlock::new();
+        // SAFETY: no other lock is held.
+        unsafe { sl.wait_out() };
+        // SAFETY: the ticket is waited for below and the lock released.
+        let t = unsafe { sl.take_ticket() };
+        assert!(
+            sl.ticket_served(&t),
+            "wait_out leaves no ticket outstanding"
+        );
+        // SAFETY: t came from take_ticket on sl.
+        let s = unsafe { sl.wait_ticket(t) };
+        // SAFETY: s is the value wait_ticket returned.
+        unsafe { sl.unlock_raw(s) };
     }
 }

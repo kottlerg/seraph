@@ -5044,6 +5044,20 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
             // that may require it.
             if !state.is_null()
             {
+                // A canceller that took its turn on this source's lock while a
+                // thread's binding named it waits for that turn with no lock
+                // held; the drain above nulled every such binding, so this
+                // acquisition queues behind each such turn and returns once
+                // all are released (ipc::lock_bound_source).
+                // SAFETY: state is live until its drop below.
+                let lock = unsafe { &(*state).lock };
+                // SAFETY: the state is drained, so no binding names it;
+                // dealloc_object holds no lock.
+                unsafe { crate::ipc::wait_out_bound_tickets(lock) };
+                debug_assert!(
+                    lock.no_ticket_outstanding(),
+                    "dealloc: a ticket on a freed IPC source's lock is outstanding"
+                );
                 // SAFETY: state points into the ancestor Memory cap region;
                 // refcount reached 0 so we are the unique accessor.
                 unsafe { core::ptr::drop_in_place(state) };
@@ -5160,6 +5174,20 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
 
             if !state.is_null()
             {
+                // A canceller that took its turn on this source's lock while a
+                // thread's binding named it waits for that turn with no lock
+                // held; the drain above nulled every such binding, so this
+                // acquisition queues behind each such turn and returns once
+                // all are released (ipc::lock_bound_source).
+                // SAFETY: state is live until its drop below.
+                let lock = unsafe { &(*state).lock };
+                // SAFETY: the state is drained, so no binding names it;
+                // dealloc_object holds no lock.
+                unsafe { crate::ipc::wait_out_bound_tickets(lock) };
+                debug_assert!(
+                    lock.no_ticket_outstanding(),
+                    "dealloc: a ticket on a freed IPC source's lock is outstanding"
+                );
                 // SAFETY: state lives in-place inside the ancestor Memory
                 // cap; refcount reached 0 — unique accessor.
                 unsafe { core::ptr::drop_in_place(state) };
@@ -5247,6 +5275,20 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
 
             if !state.is_null()
             {
+                // A canceller that took its turn on this source's lock while a
+                // thread's binding named it waits for that turn with no lock
+                // held; the drain above nulled every such binding, so this
+                // acquisition queues behind each such turn and returns once
+                // all are released (ipc::lock_bound_source).
+                // SAFETY: state is live until its drop below.
+                let lock = unsafe { &(*state).lock };
+                // SAFETY: the state is drained, so no binding names it;
+                // dealloc_object holds no lock.
+                unsafe { crate::ipc::wait_out_bound_tickets(lock) };
+                debug_assert!(
+                    lock.no_ticket_outstanding(),
+                    "dealloc: a ticket on a freed IPC source's lock is outstanding"
+                );
                 // SAFETY: state lives in-place; refcount reached 0.
                 unsafe { core::ptr::drop_in_place(state) };
             }
@@ -5319,6 +5361,20 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
 
             if !state.is_null()
             {
+                // A canceller that took its turn on this source's lock while a
+                // thread's binding named it waits for that turn with no lock
+                // held; the drain above nulled every such binding, so this
+                // acquisition queues behind each such turn and returns once
+                // all are released (ipc::lock_bound_source).
+                // SAFETY: state is live until its drop below.
+                let lock = unsafe { &(*state).lock };
+                // SAFETY: the state is drained, so no binding names it;
+                // dealloc_object holds no lock.
+                unsafe { crate::ipc::wait_out_bound_tickets(lock) };
+                debug_assert!(
+                    lock.no_ticket_outstanding(),
+                    "dealloc: a ticket on a freed IPC source's lock is outstanding"
+                );
                 // SAFETY: state lives in-place.
                 unsafe { core::ptr::drop_in_place(state) };
             }
@@ -5440,8 +5496,10 @@ unsafe fn dealloc_thread(
         // and posts the stopped check. A refusal means the thread is already Exited (its
         // own exit, a kill, or the self arm's mark), and that commit did the
         // same.
-        // SAFETY: tcb validated non-null and live; this dealloc holds no
-        // sched_lock, scheduler lock or IPC source lock.
+        // SAFETY: tcb validated non-null and live, owned by this dealloc;
+        // dealloc_object holds no lock and runs where an interrupt window may
+        // open (its preconditions), as the commit's windows between passes
+        // need.
         let _ = unsafe {
             crate::sched::commit_cancelling_park(
                 tcb,
@@ -5655,10 +5713,12 @@ unsafe fn dealloc_thread(
         // core/kernel/docs/scheduling-internals.md § Cross-CPU TCB
         // Ownership). A source is reached only through
         // `ipc::lock_bound_source`, which re-reads the binding under
-        // tcb's sched_lock and try-locks the source under it: a
-        // binding still observed there names a source not yet freed,
-        // so a concurrent last-capability delete of the source cannot
-        // free it under this unlink.
+        // tcb's sched_lock and takes its turn on the source lock from
+        // there: a binding still observed there names a source not yet
+        // freed, and the source's free waits out the turn, so a
+        // concurrent last-capability delete of the source cannot free it
+        // under this unlink. The wait is the source lock's ticket queue,
+        // in one pass.
         // tcb is valid (not yet freed); blocked_on_object and ipc_state
         // are always valid on an initialized TCB.
         {

@@ -396,8 +396,9 @@ unsafe fn commit_suspended_start(
 /// `Exited` target is terminal and refused with `InvalidState`.
 ///
 /// # Safety
-/// `tcb` must be a valid TCB pointer; the caller holds no scheduler or IPC
-/// source lock.
+/// `tcb` must be a valid TCB pointer the caller pins; the caller holds no
+/// lock, in syscall context, where the commit's interrupt windows between
+/// passes may open.
 #[cfg(not(test))]
 unsafe fn commit_stopped(
     tcb: *mut crate::sched::thread::ThreadControlBlock,
@@ -921,8 +922,11 @@ unsafe fn clear_park_binding(tcb: *mut crate::sched::thread::ThreadControlBlock)
 ///
 /// A source waiter's source is reached only through `ipc::lock_bound_source`,
 /// which proves the source live by the binding it re-reads under the thread's
-/// `sched_lock` and try-locks the source under it, so a concurrent
-/// last-capability delete of the source cannot free it under the cancel.
+/// `sched_lock` and takes its turn on the source lock from there (a ticket
+/// taken under the `sched_lock` and waited for after its release), so a
+/// concurrent last-capability delete of the source cannot free it under the
+/// cancel. The cancel makes one pass, whose wait for the source lock is that
+/// lock's ticket queue: at most one hold of it per other CPU.
 ///
 /// A plain sleep is cancelled through `sleep_list_remove`, and a timed IPC
 /// wait's sleep-list entry is removed with its queue entry under the source
@@ -932,8 +936,9 @@ unsafe fn clear_park_binding(tcb: *mut crate::sched::thread::ThreadControlBlock)
 /// `tcb` must be a valid TCB. The caller MUST NOT hold the target's `sched_lock`
 /// or any per-CPU scheduler lock: this function acquires `tcb.sched_lock` itself
 /// for the binding read-and-clear, and a source's IPC lock under it for the
-/// unlink (a try-lock, the inverse of the canonical source IPC → `sched_lock`
-/// order; a sleep-list lock nests inside either as a leaf), so it MUST NOT
+/// unlink (a ticket taken under the `sched_lock` and waited for only once it
+/// is released, since the source IPC lock orders before the `sched_lock`; a
+/// sleep-list lock nests inside either as a leaf), so it MUST NOT
 /// hold any IPC source lock or sleep-list lock either. The caller MAY hold
 /// `THREAD_REGISTRY_LOCK` (ordered before every lock taken here; the
 /// object-teardown walk does), which keeps `tcb` from being freed meanwhile.
@@ -1333,12 +1338,14 @@ unsafe fn cancel_park(
     // Each source branch locks the source the snapshotted binding names
     // through `ipc::lock_bound_source`: it re-reads the binding under this
     // thread's sched_lock and, while it still names the snapshotted park,
-    // try-locks the source with the sched_lock held. A binding observed under
-    // sched_lock names a source that is not yet freed (that function's
-    // rustdoc gives the argument), which a plain lock taken after the
-    // snapshot's release could not assume: the source's last-capability
-    // delete could claim the waiter, or find it already claimed, and free the
-    // source in between. Under both locks the branch unlinks this thread from
+    // takes a ticket on the source lock with the sched_lock held, waits for
+    // it with the sched_lock released, and reads the binding again under both.
+    // A binding observed under sched_lock names a source that is not yet freed
+    // (that function's rustdoc gives the argument), and the source's free waits
+    // out the ticket, which a plain lock taken after the snapshot's release
+    // could not assume: the source's last-capability delete could claim the
+    // waiter, or find it already claimed, and free the source in between.
+    // Under both locks the branch unlinks this thread from
     // the source's waiter queue, racing any concurrent waker for the park
     // under that same source lock (core/kernel/docs/scheduling-internals.md
     // § Lock Hierarchy, rule 7).

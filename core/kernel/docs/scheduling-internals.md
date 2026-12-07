@@ -717,27 +717,31 @@ group holds that per-TCB lock.
 **Own exit.** A thread's own exit (`sys_exit`, `sys_aspace_exit`, a terminal fault, the run-limit
 end) commits `Exited` through `exit_current`, under its `sched_lock` and the scheduler lock of the
 CPU where it is `current`, not every CPU's: a hold of every CPU's lock would stop every scheduler
-for an O(CPUs) sweep per exit, and concurrent exits would queue on CPU 0's lock. The narrower
-hold rests on one invariant: **a thread running outside `schedule()` on the CPU where it is
-`current` is linked on no run queue.** A dispatch unlinks the thread before it runs, and from then
-until its own `schedule()` its state is `Running`, or `Stopped` or `Exited` by a commit of
-another CPU. Every linker refuses those states or runs inside that CPU's `schedule()`: a wake links
-only `Blocked` or `Created`, and coalesces on `Running` (`wake_pending`); a start links only a
-thread it committed `Ready` once `start_ready_to_link` found it current nowhere; a relocation moves
-only a linked, `Ready`, switched-out thread; the requeues and hand-backs of `schedule()` link the
-outgoing or claimed thread of the CPU that runs them. Every linker but that CPU's `schedule()`
-holds the thread's `sched_lock`, so a `queued_on` read of `-1` under it stays `-1` for the hold
-(the `queued_on` row of § Atomic Ordering Invariants, the argument the park commit's assertion
-relies on). For such a thread the all-locks commit's drain removes nothing, its `current` scan names
-this CPU, and its `STOPPED` post goes to this CPU, so the narrow hold does all it does.
-`exit_current` reads `queued_on` under the `sched_lock`: a link there breaks the invariant, which
-debug builds report by a panic and release builds survive by taking the all-locks commit, whose
-drain unlinks the thread before any teardown frees it. Once `Exited`, the thread is never linked
-again: every linker refuses `Exited`. A reader of `state` or `exit_reason` that holds no
-`sched_lock` holds the lock of the CPU where the thread is `current` (`schedule()`'s
+for an O(CPUs) sweep per exit, and concurrent exits would queue on CPU 0's lock. The narrower hold
+rests on one invariant: **a thread running on the CPU where it is `current`, outside `schedule()`
+and outside its voluntary-block window, is linked on no run queue.** A dispatch unlinks the thread
+before it runs, and from then until its own park commit or `schedule()` its state is `Running`, or
+`Stopped` or `Exited` by a commit of another CPU. Inside the window, from its park commit to the
+`schedule()` that ends it, the thread is `Blocked` and a wake may link it (the *Voluntary-block
+window* paragraph above); no own-exit path runs there, since each runs in its own syscall before any
+park, at a syscall's return, or in a trap taken in user mode. Every linker refuses the states
+outside the window or runs inside that CPU's `schedule()`: a wake links only `Blocked` or `Created`,
+and coalesces on `Running` (`wake_pending`); a start links only a thread it committed `Ready` once
+`start_ready_to_link` found it current nowhere; a relocation moves only a linked, `Ready`,
+switched-out thread; the requeues and hand-backs of `schedule()` link the outgoing or claimed thread
+of the CPU that runs them. Every linker but that CPU's `schedule()` holds the thread's `sched_lock`,
+so a `queued_on` read of `-1` under it stays `-1` for the hold (the `queued_on` row of § Atomic
+Ordering Invariants, the argument the park commit's assertion relies on). For such a thread the
+all-locks commit's drain removes nothing, its `current` scan names this CPU, and its `STOPPED` post
+goes to this CPU, so the narrow hold does all it does. `exit_current` reads `queued_on` under the
+`sched_lock`: a link there breaks the invariant, which debug builds report by a panic and release
+builds survive by taking the all-locks commit, whose drain unlinks the thread before any teardown
+frees it. Once `Exited`, the thread is never linked again: every linker refuses `Exited`. A reader
+of `state` or `exit_reason` takes the thread's `sched_lock` (`CAP_INFO_THREAD_STATE`, the
+`sys_thread_stop` drain), or holds the lock of the CPU where the thread is `current` (`schedule()`'s
 `running_thread_stopped`, `scan_bound_current`), or reads a thread a run queue links, which no
-exiting thread is (the dispatch-side skip loop); every other reader takes the thread's
-`sched_lock` (`CAP_INFO_THREAD_STATE`, the `sys_thread_stop` drain).
+exiting thread is (the dispatch-side skip loop), or is one of the lock-free reads, sound because
+`Exited` is monotone, that § Cross-CPU TCB Ownership lists.
 
 **Priority change of a Ready TCB (issue #122).** `sys_thread_set_priority`
 acquires `(*tcb).sched_lock` (outer) and holds it across the `state` read and the
@@ -961,8 +965,10 @@ The TCB is owned in pieces. Different field groups have different lock disciplin
 to any field MUST hold the lock specified for that field's group. Documented exceptions — the reads
 of `state` that hold no `sched_lock`: `running_thread_stopped` (`core/kernel/src/sched/mod.rs`)
 probes the running thread's own `state` with a volatile read that decides only whether to confirm —
-a positive probe is confirmed under this CPU's `scheduler.lock`, which every `state` writer on the
-lifecycle path holds through `set_state_under_all_locks` (see § Atomic Ordering Invariants); and the
+a positive probe is confirmed under this CPU's `scheduler.lock`, which every `Exited` writer of
+the running thread holds: `exit_current` holds the lock of the CPU where the thread is `current`,
+this one, and the all-locks commit behind `set_state_under_all_locks` every CPU's (see § Atomic
+Ordering Invariants); and the
 object-teardown walk (`mark_bound_threads` under `THREAD_REGISTRY_LOCK`, `scan_bound_current` under
 the remote CPU's `scheduler.lock`) reads `state` to skip threads already `Exited` and to decide
 whether a bound thread still needs marking. Those reads are sound only because `Exited` is monotone

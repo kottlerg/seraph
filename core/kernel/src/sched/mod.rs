@@ -4347,8 +4347,9 @@ const fn own_exit(state: ThreadState, queued_on: i16) -> OwnExit
 ///
 /// The commit holds the thread's `sched_lock`, which every other writer of
 /// its `state` holds, and this CPU's scheduler lock, the lock of the one CPU
-/// where it is `current`; not every CPU's lock. A thread running outside
-/// [`schedule`] on its own CPU is linked on no run queue, and no CPU links it
+/// where it is `current`; not every CPU's lock. A thread running on its own
+/// CPU outside [`schedule`] and its voluntary-block window is linked on no
+/// run queue, and no CPU links it
 /// while its `sched_lock` is held (core/kernel/docs/scheduling-internals.md
 /// § `ThreadState` Transitions, "Own exit"), so the every-CPU drain of
 /// [`commit_state_under_all_locks`] would remove nothing, its `current` scan
@@ -4359,8 +4360,11 @@ const fn own_exit(state: ThreadState, queued_on: i16) -> OwnExit
 ///
 /// # Safety
 /// `tcb` must be the valid TCB of the thread running this call, on this CPU,
-/// outside [`schedule`], and the caller must hold no `sched_lock` and no
-/// scheduler lock.
+/// outside [`schedule`] and outside its voluntary-block window (a park commit
+/// to the `schedule` that ends it, where a wake may link it): in its own
+/// syscall before any park, at a syscall's return, or in a trap taken in
+/// user mode. The caller must hold no
+/// `sched_lock` and no scheduler lock.
 #[cfg(not(test))]
 pub unsafe fn exit_current(tcb: *mut ThreadControlBlock, exit_reason: u64) -> StateCommit
 {
@@ -5381,8 +5385,9 @@ impl SpinWarnOnce
 /// concurrent teardown (or by its own handler, on the self-teardown path).
 ///
 /// `current` is written only by this CPU at dispatch, so the running thread
-/// reads it without a lock. `state` is committed by the writer under every
-/// scheduler lock; it is probed without the lock first and confirmed under
+/// reads it without a lock. Every `Exited` commit of the running thread
+/// holds this CPU's scheduler lock (`exit_current` this CPU's alone, the
+/// all-locks commit every CPU's); `state` is probed without the lock first and confirmed under
 /// this CPU's lock only when the probe reads `Exited`, so the fast path —
 /// every syscall epilogue's work path and every teardown spin iteration — takes no lock.
 /// A probe that lags the store delays detection by one spin iteration, or

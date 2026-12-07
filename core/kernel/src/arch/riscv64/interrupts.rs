@@ -797,7 +797,8 @@ unsafe fn terminate_faulted_thread(
 
     if !tcb.is_null()
     {
-        // Commit Exited under all-CPU scheduler.locks. See
+        // Commit Exited under the thread's sched_lock and this CPU's
+        // scheduler.lock (exit_current). See
         // core/kernel/docs/thread-lifecycle-and-sleep.md § Lifecycle State Machine.
         // The reason (`EXIT_FAULT_BASE + cause_code`) is written in the
         // same hold. A refusal means the thread is already `Exited` (an

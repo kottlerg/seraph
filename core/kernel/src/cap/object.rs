@@ -5402,8 +5402,7 @@ unsafe fn dealloc_thread(
             // schedule()s away; drain_deferred_reclaim completes the
             // free off-CPU, where the existing gate passes immediately.
             // SAFETY: tcb valid; marks Exited + drains every run queue
-            // under the all-CPU-locks discipline (mirrors `sys_exit`,
-            // `SYS_THREAD_EXIT`).
+            // under the all-CPU-locks discipline.
             unsafe {
                 // Committing Exited: a refusal means a teardown
                 // already did.

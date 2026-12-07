@@ -101,7 +101,7 @@
 //! routing lock, by [`register`]'s and [`unregister`]'s callers.
 //!
 //! # Thread safety
-//! A delivery takes no lock and holds no reference: it reads a slot's entry, a
+//! A delivery takes no routing lock and holds no reference: it reads a slot's entry, a
 //! line's masks and bindings, and a binding's notification through atomics.
 //! Every binding change ([`register`], [`unregister`]), every acknowledgement
 //! ([`ack`], `SYS_IRQ_ACK`) and every mint and free ([`alloc_message`],
@@ -137,7 +137,7 @@
 //! mask it; the wait lands that mask before the receiver's first
 //! acknowledgement can unmask the line.
 //!
-//! A delivery takes no lock, so its mask can meet an acknowledgement's or an
+//! A delivery takes no routing lock, so its mask can meet an acknowledgement's or an
 //! unbind's unmask. It marks its bindings owing before it masks the line, and
 //! an unmask reads the owing mask again once the controller holds the unmask,
 //! masking the line again when a bit is set ([`LineMasks::deliver`],
@@ -158,8 +158,14 @@
 //! write between the two would be lost or would restore the Remote IRR the EOI
 //! cleared.
 //!
-//! Delivery itself (`notification_send`, `sched::enqueue_and_wake`) takes the
-//! notification's and the scheduler's spinlocks with interrupts disabled.
+//! Delivery itself (`notification_send`, `sched::enqueue_and_wake`) takes, with
+//! interrupts disabled, the notification's lock, under it, as the send needs
+//! them, a wait set's lock (`wait_set::waitset_notify`, for a notification that
+//! is a wait set's member) and a timed waiter's sleep-list lock
+//! (`ipc::claim_waiter`), and the scheduler's spinlocks. Those,
+//! and on x86-64 `IOAPIC_LOCK` at the mask and the EOI, are every lock a
+//! delivery takes inside its gate, which bounds a change's wait for it
+//! (`Hardware::wait_out`).
 
 use core::ptr::{NonNull, null_mut};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
@@ -1005,11 +1011,18 @@ impl Controls for Hardware
     /// `irq:route-drain` (`sched::SPIN_SITE_IRQ_ROUTE_DRAIN`), which the
     /// softlockup watchdog names if the wait wedges. It is bounded: the wait
     /// ends at that one delivery's exit, and a delivery runs with interrupts
-    /// disabled from its entry to its exit, takes only the notifications' and
-    /// the scheduler's spinlocks, and waits for nothing the caller holds. An
-    /// x86-64 stuck-entry check in the gate is bounded the same way: it takes
-    /// only `IOAPIC_LOCK`, which the caller does not hold while it waits, and
-    /// logs a recovery only after the gate's exit.
+    /// disabled from its entry to its exit, waits for nothing the caller holds,
+    /// and takes only the locks of a notification send (the notification's, a
+    /// wait set's, a timed waiter's sleep-list lock), the scheduler's spinlocks
+    /// and, on x86-64, `IOAPIC_LOCK`, once at a line's mask and once at its EOI
+    /// (`interrupts::mask`, `interrupts::acknowledge`), each released before
+    /// the next lock is taken. `IOAPIC_LOCK` is a leaf ticket lock, which every
+    /// holder takes with interrupts disabled and holds across a fixed run of
+    /// register accesses (`arch::x86_64::ioapic` module doc § Locking), and the
+    /// caller does not hold it while it waits, so each take of it waits for at
+    /// most one such run on each other CPU. An x86-64 stuck-entry check in the
+    /// gate is bounded the same way: it takes only `IOAPIC_LOCK`, and logs a
+    /// recovery only after the gate's exit.
     fn wait_out(&self, cpu: u32)
     {
         let Some(gate) = gate(cpu as usize)

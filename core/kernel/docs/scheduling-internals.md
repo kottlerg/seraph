@@ -460,9 +460,15 @@ skipping levels, risks deadlock.
     riscv64 APLIC accesses take none) may be taken, never the reverse. A binding change spins under
     it, interrupts disabled, until the device-IRQ delivery running on the CPU that delivers the
     source it changed finishes (`irq:route-drain`, the wait on that CPU's `irq::DeliveryGate`), and
-    those deliveries take a notification's source lock and the scheduler locks (the x86-64
-    stuck-entry check in the gate takes `IOAPIC_LOCK` alone); holding any of them
-    while taking the routing lock would deadlock against that wait.
+    those deliveries take a notification's source lock, under it, as the send needs them, a wait
+    set's lock (`waitset_notify`) and a timed waiter's sleep-list lock (`claim_waiter`), and the
+    scheduler locks, and on x86-64 `IOAPIC_LOCK`, once at the line's mask and once at its EOI
+    (`interrupts::mask`, `interrupts::acknowledge`), each released before the next lock is taken
+    (the x86-64 stuck-entry check in the gate takes `IOAPIC_LOCK` alone); holding any of them while
+    taking the routing lock would deadlock against that wait. The wait stays bounded with
+    `IOAPIC_LOCK` among them: it is a leaf ticket lock that every holder takes with interrupts
+    disabled across a fixed run of register accesses, and no waiter holds it while it waits
+    (`irq.rs`, `Hardware::wait_out`).
 
 12. **The parked-receiver tables add two waits, and no lock.** A removal of a parked receiver
     (`RecvQueue::remove`: a stop, an upcall or a timed receive's expiry through `cancel_park`, and

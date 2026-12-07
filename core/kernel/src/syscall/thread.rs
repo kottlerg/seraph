@@ -273,9 +273,9 @@ pub fn sys_thread_start(tf: UserFrame) -> Result<u64, SyscallError>
 
     // A thread stopped while Running may still be `current` on a remote
     // CPU, or owed a wake by a waker that claimed its park before the stop;
-    // start_under_all_locks waits for both to settle and commits `Ready`
-    // under the all-CPU locks only if the target is still `Created` or
-    // `Stopped`, off every CPU, and owed no wake (see
+    // commit_start waits for both to settle and commits `Ready`
+    // under its `sched_lock` and its resident CPU's lock only if the target is
+    // still `Created` or `Stopped`, off every CPU, and owed no wake (see
     // core/kernel/docs/thread-lifecycle-and-sleep.md § Lifecycle State
     // Machine and § `sys_thread_stop` Cross-CPU Stop Protocol). The state
     // read above ran without a lock: a concurrent start may have resumed
@@ -289,7 +289,7 @@ pub fn sys_thread_start(tf: UserFrame) -> Result<u64, SyscallError>
     }
     // SAFETY: target_tcb is a valid TCB other than the calling thread's
     // (checked above), and the caller holds no lock.
-    let start_seq = match unsafe { crate::sched::start_under_all_locks(target_tcb, caller_tcb) }
+    let start_seq = match unsafe { crate::sched::commit_start(target_tcb, caller_tcb) }
     {
         crate::sched::StartCommit::Committed(seq) => seq,
         crate::sched::StartCommit::Refused => return Err(SyscallError::InvalidArgument),
@@ -500,7 +500,7 @@ pub fn sys_thread_stop(tf: UserFrame) -> Result<u64, SyscallError>
 
     // Cancel any park (the stopped thread's blocked syscall returns
     // Interrupted on restart) and commit Stopped over it; a Ready target
-    // is unlinked by the all-locks write, and a remote Running target by
+    // is unlinked by the commit's write, and a remote Running target by
     // the drain below (its CPU's next timer_tick reschedule). See
     // core/kernel/docs/thread-lifecycle-and-sleep.md § `sys_thread_stop`
     // Cross-CPU Stop Protocol; an `Exited` target is refused (terminal).

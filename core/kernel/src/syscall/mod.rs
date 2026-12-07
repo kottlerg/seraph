@@ -1170,8 +1170,8 @@ fn sys_thread_bind_notification(tf: UserFrame) -> Result<u64, SyscallError>
     let node = unsafe { crate::ipc::event_queue::event_queue_take_observer(eq_state) };
 
     // Serialise on the target thread's `sched_lock` against the death
-    // transition (`exit_current` and the all-locks commits) and the post-death observer
-    // walk (`post_death_notification`):
+    // transition (`exit_current` and the `commit_resident` commits) and the post-death
+    // observer walk (`post_death_notification`):
     //
     //   * Already `Exited`: the death walk ran without this observer. The
     //     thread's `exit_reason` was written in the same hold as the

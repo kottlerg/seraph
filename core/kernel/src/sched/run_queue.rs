@@ -1273,8 +1273,8 @@ pub struct PerCpuScheduler
 
     /// Interrupt-flag word saved by [`lock_saving_flags`](Self::lock_saving_flags)
     /// while this CPU's lock is held as part of an all-CPU-locks operation
-    /// (`commit_state_under_all_locks`, `relocate_ready_priority`'s walk
-    /// fallback, `dealloc_object(Thread)`); read back by
+    /// (`commit_all_locks`, `relocate_ready_priority`'s walk
+    /// fallback, the address-space hold and release walks); read back by
     /// [`unlock_saved_flags`](Self::unlock_saved_flags). Written and read only
     /// by the holder of this scheduler's lock, so Relaxed suffices; atomic only
     /// so a shared reference can reach it. Off-stack per the per-CPU-field idiom
@@ -2610,7 +2610,7 @@ impl PerCpuScheduler
 
     /// Remove `tcb` from the run queue of level `priority`. No-op if not found.
     ///
-    /// Used by `dealloc_object(Thread)`, `commit_state_under_all_locks`, and
+    /// Used by `commit_resident` (and its fallback `commit_all_locks`), and
     /// `relocate_ready_thread` (for `migrate_ready_thread` and
     /// `pull_unpinned_ready`) to move a queued thread to another CPU or destroy
     /// it; a move between this CPU's own queues is [`relink`](Self::relink)'s,

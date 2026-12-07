@@ -702,7 +702,7 @@ pub(crate) struct CpuDiag
     /// route drain (`irq::register`, `irq::unregister`, `irq::free_message`),
     /// the
     /// `sys_thread_start` settle loop
-    /// (`start_under_all_locks`), the register-access wait
+    /// (`commit_start`), the register-access wait
     /// (`with_held_frame`), the `sys_thread_stop` save wait
     /// (`await_stopped_save`), and the `schedule()` context-saved dispatch
     /// barrier: the protocol spins that can wedge a CPU silently (the
@@ -811,7 +811,7 @@ pub const SPIN_SITE_DEALLOC_AS_ACTIVE: u32 = 5;
 /// batch that may have snapshotted the dying source or TCB finishes
 /// dispatching ([`sleep_wakeups_quiesce`]).
 pub const SPIN_SITE_DEALLOC_TIMER_DISPATCH: u32 = 6;
-/// `sys_thread_start` settle loop ([`start_under_all_locks`]): spinning until
+/// `sys_thread_start` settle loop ([`commit_start`]): spinning until
 /// the target is off every CPU, its save published, and no wake is owed.
 pub const SPIN_SITE_START_SETTLE: u32 = 7;
 /// Register-access wait ([`with_held_frame`]): spinning until a fault-blocked
@@ -4093,45 +4093,44 @@ pub unsafe fn scheduler_for(id: usize) -> &'static PerCpuScheduler
     unsafe { &*sched_ptr }
 }
 
-/// Write `tcb.state = new_state` under every CPU's scheduler.lock.
+/// Commit `tcb.state = new_state` under `tcb`'s `sched_lock` and the
+/// scheduler lock of the CPU it resides on ([`commit_resident`]).
 ///
-/// Returns [`StateCommit::Committed`] with the CPU whose `current == tcb`
-/// (if any), so a caller can prod that CPU. The one production caller is the
+/// Returns [`StateCommit::Committed`] with that CPU when the thread is
+/// `current` there, so a caller can prod it. The one production caller is the
 /// self net of the `dealloc_object(Thread)` arm, which marks the dying running
 /// thread `Exited`; the lifecycle syscalls commit through
 /// [`commit_cancelling_park`] (`sys_thread_stop` and object teardown),
-/// [`start_under_all_locks`] (`sys_thread_start`), and
-/// [`exit_current`] (the exits). Cost: up to `MAX_CPUS` spinlock
-/// acquires; not a hot path. See core/kernel/docs/scheduling-internals.md
-/// § Cross-CPU TCB Ownership.
+/// [`commit_start`] (`sys_thread_start`), and [`exit_current`] (the
+/// exits). See core/kernel/docs/scheduling-internals.md § Cross-CPU TCB
+/// Ownership.
 ///
-/// `Exited` is terminal: if `tcb` is already `Exited` when the locks are
-/// held, nothing is written and [`StateCommit::RefusedExited`] is returned
-/// (the rationale is on [`commit_state_under_all_locks`]).
+/// `Exited` is terminal: if `tcb` is already `Exited` under its
+/// `sched_lock`, nothing is written and [`StateCommit::RefusedExited`] is
+/// returned (the rationale is on [`commit_resident`]).
 ///
-/// When `new_state` is `Stopped` or `Exited`, also removes any run-queue entry
-/// at `tcb.priority` on every CPU (core/kernel/docs/scheduling-internals.md
-/// § `ThreadState` Transitions, "Stopped/Exited drain").
+/// When `new_state` is `Stopped` or `Exited`, also removes the thread's
+/// run-queue entry, which only the resident CPU's queue can hold
+/// (core/kernel/docs/scheduling-internals.md § `ThreadState` Transitions,
+/// "Stopped/Exited drain").
 ///
 /// # Safety
-/// `tcb` must be a valid TCB pointer.
+/// `tcb` must be a valid TCB pointer, and the caller must hold no scheduler
+/// lock and not `tcb`'s `sched_lock`.
 #[cfg(not(test))]
-pub unsafe fn set_state_under_all_locks(
+pub unsafe fn commit_state(
     tcb: *mut ThreadControlBlock,
     new_state: thread::ThreadState,
 ) -> StateCommit
 {
     // SAFETY: caller contract.
-    let commit = unsafe { commit_state_under_all_locks(tcb, new_state, None, None, None) };
+    let commit = unsafe { commit_resident(tcb, new_state, None, None, None) };
     // Without an expected park generation the commit always resolves.
-    debug_assert!(
-        commit.is_some(),
-        "set_state_under_all_locks: unresolved commit"
-    );
+    debug_assert!(commit.is_some(), "commit_state: unresolved commit");
     commit.unwrap_or(StateCommit::RefusedExited)
 }
 
-/// Outcome of [`start_under_all_locks`].
+/// Outcome of [`commit_start`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum StartCommit
 {
@@ -4153,21 +4152,26 @@ pub enum StartCommit
 /// returning the start generation the commit advanced (`start_seq`) for
 /// [`enqueue_ready_thread`].
 ///
-/// A thread stopped while running may still be `current` on a remote CPU, or
-/// still owed a wake by a waker that claimed its park before the stop; linking
-/// it then would dispatch it on a second CPU (#314/#293), or let the late wake
-/// link a later park. Each pass of the settle loop therefore reads the
-/// target's state, its owed-wake pin (`wake_in_flight`) and its save flag
-/// (`context_saved`) under its `sched_lock`, scans every CPU's `current`, and
-/// commits only when all four are settled; the commit re-checks them under
-/// the all-CPU locks ([`start_ready_to_link`]), since a concurrent start and
-/// stop can cycle the thread through a run, a park and a claim between a pass
-/// and the commit. A CPU still running the target is prodded
+/// A thread stopped while running may still be `current` on its resident
+/// CPU, or still owed a wake by a waker that claimed its park before the
+/// stop; linking it then would dispatch it on a second CPU (#314/#293), or
+/// let the late wake link a later park. Each pass of the settle loop
+/// therefore reads, under the target's `sched_lock`, its state, its
+/// owed-wake pin (`wake_in_flight`), its save flag (`context_saved`), and,
+/// under the lock of the CPU it resides on, whether it is `current` there,
+/// and commits only when all four are settled ([`residence::start_settle`]):
+/// a thread not `current` on its resident CPU with its save published is
+/// `current` on no CPU (core/kernel/docs/scheduling-internals.md
+/// § `ThreadState` Transitions, "Residence"). The commit re-checks them under
+/// its own locks ([`start_ready_to_link`]), since a concurrent start and stop
+/// can cycle the thread through a run, a park and a claim between a pass and
+/// the commit. A resident CPU still running the target is prodded
 /// ([`prod_remote_cpu`]); it drops the `Stopped` target at its next
 /// reschedule (its next timer tick with preemption enabled, a slice expiry, or
 /// the target's preemption by an outranking thread at a return to user mode) or
 /// the target's own park or yield, where
-/// the requeue denylist leaves it unlinked.
+/// the requeue denylist leaves it unlinked. A `Created` target is read under
+/// its `sched_lock` alone: it has never run, so no CPU runs it.
 ///
 /// The loop ends without writing when the target is no longer `Created` or
 /// `Stopped` ([`StartCommit::Refused`]: a concurrent start resumed it, or it
@@ -4182,14 +4186,13 @@ pub enum StartCommit
 /// `tcb` must be a valid TCB other than the calling thread's, and the caller
 /// (`caller`, the running thread) must hold no lock.
 #[cfg(not(test))]
-pub unsafe fn start_under_all_locks(
+pub unsafe fn commit_start(
     tcb: *mut ThreadControlBlock,
     caller: *mut ThreadControlBlock,
 ) -> StartCommit
 {
     use core::sync::atomic::Ordering;
 
-    let cpu_count = CPU_COUNT.load(Ordering::Relaxed) as usize;
     crate::percpu::preempt_disable();
     // SAFETY: ring 0; restored below.
     let saved_int = unsafe { crate::arch::current::cpu::save_and_disable_interrupts() };
@@ -4222,68 +4225,70 @@ pub unsafe fn start_under_all_locks(
         let f = unsafe { tcb_lock.lock_raw() };
         #[expect(
             clippy::multiple_unsafe_ops_per_block,
-            reason = "three reads of one valid TCB under its held sched_lock"
+            reason = "four reads of one valid TCB under its held sched_lock"
         )]
-        // SAFETY: tcb valid per contract; state is written under sched_lock,
-        // and the pin and save flag are atomics.
-        let (state, owed, saved) = unsafe {
+        // SAFETY: tcb valid per contract; state and resident_cpu are written
+        // under sched_lock, and the pin and save flag are atomics.
+        let (state, resident_cpu, owed, saved) = unsafe {
             (
                 (*tcb).state,
+                (*tcb).resident_cpu,
                 (*tcb).wake_in_flight.load(Ordering::Relaxed) != 0,
                 (*tcb).context_saved.load(Ordering::Acquire) != 0,
             )
         };
+        let running_on = match residence::commit_lock(state, resident_cpu)
+        {
+            residence::CommitLock::Resident(cpu) =>
+            {
+                // SAFETY: resident_cpu names a started CPU; scheduler slab
+                // initialised by init().
+                let sched = unsafe { scheduler_for(cpu) };
+                // SAFETY: taken under the held sched_lock, the canonical
+                // order; paired with the unlock_raw below.
+                let g = unsafe { sched.lock.lock_raw() };
+                let is_current = sched.current() == tcb;
+                // SAFETY: paired with the lock_raw above.
+                unsafe { sched.lock.unlock_raw(g) };
+                is_current.then_some(cpu)
+            }
+            residence::CommitLock::Refused | residence::CommitLock::SchedLockOnly => None,
+        };
         // SAFETY: paired with the lock_raw above.
         unsafe { tcb_lock.unlock_raw(f) };
-        if !matches!(
-            state,
-            thread::ThreadState::Created | thread::ThreadState::Stopped
-        )
+        match residence::start_settle(state, owed, saved, running_on.is_some())
         {
-            break StartCommit::Refused;
-        }
-        let running_on = (0..cpu_count).find(|&cpu| {
-            // SAFETY: cpu < cpu_count; scheduler slab initialised by init().
-            let sched = unsafe { scheduler_for(cpu) };
-            // SAFETY: each CPU lock is taken alone; paired with the unlock_raw
-            // below.
-            let f = unsafe { sched.lock.lock_raw() };
-            let is_current = sched.current() == tcb;
-            // SAFETY: paired with the lock_raw above.
-            unsafe { sched.lock.unlock_raw(f) };
-            is_current
-        });
-        if let Some(cpu) = running_on
-            && prodded != Some(cpu)
-        {
-            // SAFETY: cpu < cpu_count; the caller is running here, so a
-            // `Stopped` target current elsewhere is on a remote CPU.
-            unsafe { prod_remote_cpu(cpu) };
-            prodded = Some(cpu);
-        }
-        // Only a pass that must wait checks the caller: a target that is
-        // already settled is committed even if a stop of the caller is in
-        // flight, as any syscall completes before its thread deschedules.
-        if running_on.is_some() || owed || !saved
-        {
-            if caller_stopped()
+            residence::Settle::Refused => break StartCommit::Refused,
+            residence::Settle::Wait { prod } =>
             {
-                break StartCommit::CallerStopped;
+                if prod
+                    && let Some(cpu) = running_on
+                    && prodded != Some(cpu)
+                {
+                    // SAFETY: cpu is a started CPU; the caller is running
+                    // here, so a `Stopped` target current there is on a
+                    // remote CPU.
+                    unsafe { prod_remote_cpu(cpu) };
+                    prodded = Some(cpu);
+                }
+                // Only a pass that must wait checks the caller: a target that
+                // is already settled is committed even if a stop of the
+                // caller is in flight, as any syscall completes before its
+                // thread deschedules.
+                if caller_stopped()
+                {
+                    break StartCommit::CallerStopped;
+                }
+                core::hint::spin_loop();
+                continue;
             }
-            core::hint::spin_loop();
-            continue;
+            residence::Settle::Commit =>
+            {}
         }
         let mut seq = 0;
         // SAFETY: tcb valid; no lock held.
-        let commit = unsafe {
-            commit_state_under_all_locks(
-                tcb,
-                thread::ThreadState::Ready,
-                None,
-                None,
-                Some(&mut seq),
-            )
-        };
+        let commit =
+            unsafe { commit_resident(tcb, thread::ThreadState::Ready, None, None, Some(&mut seq)) };
         match commit
         {
             Some(StateCommit::Committed(_)) => break StartCommit::Committed(seq),
@@ -4302,40 +4307,6 @@ pub unsafe fn start_under_all_locks(
     outcome
 }
 
-/// How a thread's own exit commits ([`exit_current`]), decided under its
-/// `sched_lock` from its `state` and its run-queue tag `queued_on`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum OwnExit
-{
-    /// The thread is `Exited` already, which is terminal: nothing is written.
-    Refused,
-    /// The thread is linked on no run queue: commit under its `sched_lock`
-    /// and its own CPU's scheduler lock.
-    Local,
-    /// The thread is linked on a run queue, which no running thread is
-    /// (core/kernel/docs/scheduling-internals.md § `ThreadState` Transitions,
-    /// "Own exit"): commit under every CPU's lock, whose drain unlinks it.
-    AllLocks,
-}
-
-/// The [`OwnExit`] of a thread whose `state` and `queued_on` were read
-/// under its held `sched_lock`.
-const fn own_exit(state: ThreadState, queued_on: i16) -> OwnExit
-{
-    if matches!(state, ThreadState::Exited)
-    {
-        OwnExit::Refused
-    }
-    else if queued_on >= 0
-    {
-        OwnExit::AllLocks
-    }
-    else
-    {
-        OwnExit::Local
-    }
-}
-
 /// Mark the running thread `tcb` `Exited` with `exit_reason`, both written
 /// in one hold — the commit of the thread's own exit and fault paths (the
 /// object-teardown walk records `EXIT_KILLED` through
@@ -4346,18 +4317,12 @@ const fn own_exit(state: ThreadState, queued_on: i16) -> OwnExit
 /// delivers it), so a thread killed mid-exit carries `EXIT_KILLED` only as
 /// its retained reason.
 ///
-/// The commit holds the thread's `sched_lock`, which every other writer of
-/// its `state` holds, and this CPU's scheduler lock, the lock of the one CPU
-/// where it is `current`; not every CPU's lock. A thread running on its own
-/// CPU outside [`schedule`] and its voluntary-block window is linked on no
-/// run queue, and no CPU links it
-/// while its `sched_lock` is held (core/kernel/docs/scheduling-internals.md
-/// § `ThreadState` Transitions, "Own exit"), so the every-CPU drain of
-/// [`commit_state_under_all_locks`] would remove nothing, its `current` scan
-/// would name this CPU, and its `STOPPED` post would go to this CPU. A link
-/// found under the `sched_lock` breaks that invariant: debug builds panic,
-/// and release builds commit under every CPU's lock instead, whose drain
-/// unlinks it.
+/// The commit is [`commit_resident`]'s: the thread's `sched_lock`, which
+/// every other writer of its `state` holds, and the scheduler lock of the CPU
+/// it resides on, which for a thread running on its own CPU outside
+/// [`schedule`] and its voluntary-block window is this CPU, where it is
+/// `current` (core/kernel/docs/scheduling-internals.md § `ThreadState`
+/// Transitions, "Residence"). The `STOPPED` post goes to this CPU.
 ///
 /// # Safety
 /// `tcb` must be the valid TCB of the thread running this call, on this CPU,
@@ -4369,96 +4334,27 @@ const fn own_exit(state: ThreadState, queued_on: i16) -> OwnExit
 #[cfg(not(test))]
 pub unsafe fn exit_current(tcb: *mut ThreadControlBlock, exit_reason: u64) -> StateCommit
 {
-    // The thread stays on this CPU from here to the commit: no schedule() can
-    // move it between the CPU read and the lock of that CPU.
+    // The thread stays on this CPU from here to the commit, so the debug check
+    // below names the CPU the commit locked.
     crate::percpu::preempt_disable();
-    let cpu = crate::arch::current::cpu::current_cpu() as usize;
-    // SAFETY: kernel context on a CPU whose per-CPU pointer is installed; its
-    // scheduler is initialised by init().
-    let sched = unsafe { crate::percpu::current_scheduler() };
-    // SAFETY: tcb is valid (contract).
-    let tcb_lock = unsafe { &(*tcb).sched_lock };
-    // SAFETY: the caller holds no sched_lock and no scheduler lock; paired
-    // with an unlock_raw on every arm below.
-    let tcb_saved = unsafe { tcb_lock.lock_raw() };
-    #[expect(
-        clippy::multiple_unsafe_ops_per_block,
-        reason = "two reads of one valid TCB under its held sched_lock"
-    )]
-    // SAFETY: tcb valid; state is written under its sched_lock, held here, and
-    // queued_on is atomic, its -1 -> >=0 writers excluded while it is held
-    // (core/kernel/docs/scheduling-internals.md § Atomic Ordering Invariants).
-    let path = unsafe {
-        own_exit(
-            (*tcb).state,
-            (*tcb).queued_on.load(core::sync::atomic::Ordering::Relaxed),
+    // SAFETY: tcb is valid and the caller holds no sched_lock and no scheduler
+    // lock (contract).
+    let commit = unsafe {
+        commit_resident(
+            tcb,
+            thread::ThreadState::Exited,
+            Some(exit_reason),
+            None,
+            None,
         )
-    };
+    }
+    // Without an expected park generation the commit always resolves.
+    .unwrap_or(StateCommit::RefusedExited);
+    let cpu = crate::arch::current::cpu::current_cpu() as usize;
     debug_assert!(
-        path != OwnExit::AllLocks,
-        "exit_current: a running thread linked on a run queue"
+        !matches!(commit, StateCommit::Committed(on) if on != Some(cpu)),
+        "exit_current: the thread is not current on its resident CPU"
     );
-    let commit = match path
-    {
-        OwnExit::Refused =>
-        {
-            // SAFETY: paired with the lock_raw above.
-            unsafe { tcb_lock.unlock_raw(tcb_saved) };
-            StateCommit::RefusedExited
-        }
-        OwnExit::AllLocks =>
-        {
-            // SAFETY: paired with the lock_raw above.
-            unsafe { tcb_lock.unlock_raw(tcb_saved) };
-            // SAFETY: tcb valid; no sched_lock or scheduler lock is held.
-            let commit = unsafe {
-                commit_state_under_all_locks(
-                    tcb,
-                    thread::ThreadState::Exited,
-                    Some(exit_reason),
-                    None,
-                    None,
-                )
-            };
-            // Without an expected park generation the commit always resolves.
-            commit.unwrap_or(StateCommit::RefusedExited)
-        }
-        OwnExit::Local =>
-        {
-            // SAFETY: taken under the held sched_lock, the canonical order;
-            // paired with the unlock_raw below.
-            let saved = unsafe { sched.lock.lock_raw() };
-            debug_assert!(
-                sched.current() == tcb,
-                "exit_current: the thread is not current on its CPU"
-            );
-            #[expect(
-                clippy::multiple_unsafe_ops_per_block,
-                reason = "fields of one valid TCB under its held sched_lock and its CPU's lock"
-            )]
-            // SAFETY: tcb valid; exit_reason, state and hold are written
-            // under its sched_lock, held, and the readers that hold no
-            // sched_lock read them under this CPU's lock, held.
-            unsafe {
-                (*tcb).exit_reason = exit_reason;
-                (*tcb).state = thread::ThreadState::Exited;
-                (*tcb).hold = hold::HoldMark::None;
-            }
-            // The post of commit_state_under_all_locks, to the one CPU where
-            // the thread is current. Release, after the Exited store.
-            // SAFETY: cpu is this CPU; per-CPU storage is initialised before
-            // any thread runs.
-            unsafe { crate::percpu::return_work_of(cpu) }.fetch_or(
-                crate::percpu::return_work::STOPPED,
-                core::sync::atomic::Ordering::Release,
-            );
-            // SAFETY: paired with the lock_raw above.
-            unsafe { sched.lock.unlock_raw(saved) };
-            // SAFETY: paired with the lock_raw above.
-            unsafe { tcb_lock.unlock_raw(tcb_saved) };
-            StateCommit::Committed(Some(cpu))
-        }
-    };
     crate::percpu::preempt_enable();
     commit
 }
@@ -4469,7 +4365,8 @@ pub unsafe fn exit_current(tcb: *mut ThreadControlBlock, exit_reason: u64) -> St
 ///
 /// Each pass snapshots `(state, park_seq)` under the TCB's `sched_lock`,
 /// runs `cancel_ipc_block` if the snapshot is `Blocked`, then commits under
-/// the all-locks discipline only if `park_seq` is unchanged. A thread that
+/// its `sched_lock` and its resident CPU's lock ([`commit_resident`]) only
+/// if `park_seq` is unchanged. A thread that
 /// parked (or was rebound) after the snapshot advanced `park_seq`, so the
 /// pass is retried and that park is cancelled too: the commit never writes
 /// over a live park (one it did not cancel was already claimed by a waker,
@@ -4478,8 +4375,10 @@ pub unsafe fn exit_current(tcb: *mut ThreadControlBlock, exit_reason: u64) -> St
 /// core/kernel/docs/thread-lifecycle-and-sleep.md
 /// § `sys_thread_stop` Cross-CPU Stop Protocol.
 ///
-/// Returns [`StateCommit::Committed`] with the CPU whose `current` is the
-/// thread (`None` when it runs nowhere), or [`StateCommit::RefusedExited`]
+/// Returns [`StateCommit::Committed`] with the resident CPU when its
+/// `current` is the thread (`None` otherwise: a CPU in the thread's
+/// switch-out window never returns it to user mode), or
+/// [`StateCommit::RefusedExited`]
 /// when the thread is already `Exited` (nothing written; `exit_reason` too is
 /// left as the winning commit recorded it).
 ///
@@ -4514,8 +4413,7 @@ pub unsafe fn commit_cancelling_park(
             unsafe { crate::syscall::thread::cancel_ipc_block(tcb) };
         }
         // SAFETY: caller contract.
-        let commit =
-            unsafe { commit_state_under_all_locks(tcb, new_state, exit_reason, Some(seq), None) };
+        let commit = unsafe { commit_resident(tcb, new_state, exit_reason, Some(seq), None) };
         if let Some(commit) = commit
         {
             return commit;
@@ -4526,24 +4424,29 @@ pub unsafe fn commit_cancelling_park(
 /// Whether a `Stopped` or `Created` `tcb` may be committed `Ready` and linked
 /// by a start: it is `current` on no CPU, its last register save has
 /// published (`context_saved`), and no waker owes it a wake
-/// (`wake_in_flight`). The settle loop of [`start_under_all_locks`] waits
-/// for these, but a concurrent start and stop can cycle the thread through a
-/// run, a park and a claim between a pass and the commit, so the commit
-/// re-reads them here.
+/// (`wake_in_flight`) ([`residence::ready_to_link`]). The settle loop of
+/// [`commit_start`] waits for these, but a concurrent start and stop can
+/// cycle the thread through a run, a park and a claim between a pass and the
+/// commit, so the commit re-reads them here. `current` is whether the thread
+/// is `current` on its resident CPU, read under that CPU's lock (false for a
+/// `Created` thread, which no CPU runs), or on any CPU, read under every
+/// CPU's lock.
 ///
 /// # Safety
-/// `tcb` must be valid, and the caller must hold `tcb`'s `sched_lock` and
-/// every CPU's scheduler lock (`current` is written under its CPU's lock).
+/// `tcb` must be valid, and the caller must hold `tcb`'s `sched_lock`.
 #[cfg(not(test))]
-unsafe fn start_ready_to_link(tcb: *mut ThreadControlBlock, cpu_count: usize) -> bool
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "`current` is data: the `current` read of the commit's CPU locks"
+)]
+unsafe fn start_ready_to_link(tcb: *mut ThreadControlBlock, current: bool) -> bool
 {
     use core::sync::atomic::Ordering;
     // SAFETY: tcb valid; the pin is an atomic.
-    let settled = unsafe { (*tcb).wake_in_flight.load(Ordering::Relaxed) } == 0
-        // SAFETY: tcb valid; the save flag is an atomic.
-        && unsafe { (*tcb).context_saved.load(Ordering::Acquire) } != 0;
-    // SAFETY: every CPU lock is held per contract; cpu < cpu_count.
-    settled && (0..cpu_count).all(|cpu| unsafe { scheduler_for(cpu).current() } != tcb)
+    let owed = unsafe { (*tcb).wake_in_flight.load(Ordering::Relaxed) } != 0;
+    // SAFETY: tcb valid; the save flag is an atomic.
+    let saved = unsafe { (*tcb).context_saved.load(Ordering::Acquire) } != 0;
+    residence::ready_to_link(owed, saved, current)
 }
 
 /// What a register syscall does with a held thread's frame, which decides the
@@ -4695,7 +4598,6 @@ pub unsafe fn with_held_frame<R>(
         Refused,
     }
 
-    let cpu_count = CPU_COUNT.load(Ordering::Relaxed) as usize;
     let mut waiting: Option<u64> = None;
     let mut access = Some(access);
     // SAFETY: tcb valid per contract.
@@ -4715,24 +4617,26 @@ pub unsafe fn with_held_frame<R>(
         let look = if admitted
         {
             // No admitted state can become `current` while this sched_lock
-            // is held (dispatch takes it), so one pass over the CPUs, each read
-            // under that CPU's lock, sees every CPU it can still be on.
-            let off_cpu = (0..cpu_count).all(|cpu| {
-                // SAFETY: cpu < cpu_count; scheduler slab initialised by
-                // init().
-                let s = unsafe { scheduler_for(cpu) };
-                // SAFETY: only the sched_lock is held, which orders before
-                // every CPU lock; paired with the unlock_raw below.
-                let f = unsafe { s.lock.lock_raw() };
-                let on = s.current() == tcb;
-                // SAFETY: paired with the lock_raw above.
-                unsafe { s.lock.unlock_raw(f) };
-                !on
-            });
+            // is held (dispatch takes it). The thread is `current` on no CPU
+            // when it is not `current` on the CPU it resides on and its save
+            // has published (core/kernel/docs/scheduling-internals.md
+            // § `ThreadState` Transitions, "Residence", R3).
+            // SAFETY: tcb valid; resident_cpu is written under the held
+            // sched_lock.
+            let cpu = unsafe { (*tcb).resident_cpu } as usize;
+            // SAFETY: resident_cpu names a started CPU; scheduler slab
+            // initialised by init().
+            let s = unsafe { scheduler_for(cpu) };
+            // SAFETY: only the sched_lock is held, which orders before every
+            // CPU lock; paired with the unlock_raw below.
+            let f = unsafe { s.lock.lock_raw() };
+            let on = s.current() == tcb;
+            // SAFETY: paired with the lock_raw above.
+            unsafe { s.lock.unlock_raw(f) };
             // SAFETY: context_saved is an atomic; Acquire pairs with the
             // Release that publishes the switch-out save.
             let saved_regs = unsafe { (*tcb).context_saved.load(Ordering::Acquire) } != 0;
-            if off_cpu && saved_regs
+            if residence::off_cpu(on, saved_regs)
             {
                 // The thread stored its syscall number before the save the
                 // Acquire above observed.
@@ -5002,16 +4906,30 @@ fn post_stopped_to(
     }
 }
 
-/// Shared body of [`set_state_under_all_locks`], [`exit_current`] (a linked thread),
-/// [`commit_cancelling_park`], and [`start_under_all_locks`].
+/// Shared body of every lifecycle commit: [`commit_state`], [`exit_current`],
+/// [`commit_cancelling_park`], and [`commit_start`].
 ///
-/// `Exited` is terminal: a TCB already `Exited` under the locks is refused
-/// ([`StateCommit::RefusedExited`]) and nothing is written. A lifecycle
-/// syscall reads the target's state without a lock before it commits, so an
-/// object teardown or an exit on another CPU can mark the thread `Exited` in
-/// between; a commit that overwrote that mark would revive the thread as
-/// `Ready`, pass the teardown's `current`-only scan, and later run it against
-/// reclaimed storage.
+/// Takes `tcb`'s `sched_lock`, then the scheduler lock of the CPU it resides
+/// on (`resident_cpu`, [`residence::commit_lock`]), and no CPU lock for a
+/// `Created` thread, which no queue links and no CPU runs
+/// (core/kernel/docs/scheduling-internals.md § `ThreadState` Transitions,
+/// "Residence"). A queue that links the thread is the resident CPU's (R1), so
+/// a `Stopped` or `Exited` commit removes the link there; a link that queue
+/// does not hold breaks R1, which debug builds panic on and release builds
+/// answer by committing under every CPU's lock instead
+/// ([`commit_all_locks`]), whose drain finds the link wherever it is. A CPU
+/// other than the resident one whose `current` is the thread is in its
+/// switch-out window (R2), which never returns it to user mode, so it needs
+/// neither the `STOPPED` post, sent to the resident CPU alone
+/// ([`residence::posts_stopped`]), nor a prod.
+///
+/// `Exited` is terminal: a TCB already `Exited` under its `sched_lock` is
+/// refused ([`StateCommit::RefusedExited`]) and nothing is written. A
+/// lifecycle syscall reads the target's state without a lock before it
+/// commits, so an object teardown or an exit on another CPU can mark the
+/// thread `Exited` in between; a commit that overwrote that mark would revive
+/// the thread as `Ready`, pass the teardown's off-CPU wait, and later run it
+/// against reclaimed storage.
 ///
 /// With `expected_park_seq`, returns `None` without writing when the TCB's
 /// `park_seq` differs under the locks (a park committed after the caller's
@@ -5026,9 +4944,150 @@ fn post_stopped_to(
 /// `Exited` commit clears the hold mark.
 ///
 /// # Safety
-/// As for [`set_state_under_all_locks`].
+/// `tcb` must be a valid TCB pointer, and the caller must hold no scheduler
+/// lock and not `tcb`'s `sched_lock`.
 #[cfg(not(test))]
-unsafe fn commit_state_under_all_locks(
+unsafe fn commit_resident(
+    tcb: *mut ThreadControlBlock,
+    new_state: thread::ThreadState,
+    exit_reason: Option<u64>,
+    expected_park_seq: Option<u32>,
+    start: Option<&mut u32>,
+) -> Option<StateCommit>
+{
+    use core::sync::atomic::Ordering;
+
+    // SAFETY: tcb validated by caller.
+    let tcb_lock = unsafe { &(*tcb).sched_lock };
+    // SAFETY: the caller holds no scheduler lock and not this sched_lock;
+    // lock_raw paired with the unlock_raw below.
+    let tcb_saved = unsafe { tcb_lock.lock_raw() };
+    #[expect(
+        clippy::multiple_unsafe_ops_per_block,
+        reason = "two fields of one valid TCB under its held sched_lock"
+    )]
+    // SAFETY: tcb validated by caller; state and resident_cpu are written
+    // under its sched_lock, held.
+    let lock = unsafe { residence::commit_lock((*tcb).state, (*tcb).resident_cpu) };
+    let resident = match lock
+    {
+        residence::CommitLock::Refused =>
+        {
+            // `Exited` is terminal, and every writer of it holds this
+            // sched_lock: the commit would write nothing.
+            // SAFETY: paired with the lock_raw above.
+            unsafe { tcb_lock.unlock_raw(tcb_saved) };
+            return Some(StateCommit::RefusedExited);
+        }
+        residence::CommitLock::SchedLockOnly => None,
+        // SAFETY: resident_cpu names a started CPU (every writer stores the
+        // CPU that links, runs, or reserved the thread); scheduler slab
+        // initialised by init().
+        residence::CommitLock::Resident(cpu) => Some((cpu, unsafe { scheduler_for(cpu) })),
+    };
+    // Under the held sched_lock, the canonical order (lock hierarchy rule 4);
+    // one CPU lock, so no ascending order applies. Paired with the unlock_raw
+    // below.
+    // SAFETY: the caller holds no scheduler lock.
+    let cpu_saved = resident.map(|(_, sched)| unsafe { sched.lock.lock_raw() });
+    // `current` is written under its CPU's lock, held.
+    let current_on_resident = resident.is_some_and(|(_, sched)| sched.current() == tcb);
+    // SAFETY: tcb is valid and not `Exited`; its sched_lock and its resident
+    // CPU's lock (none for a `Created` thread, R0) are held.
+    let plan = unsafe {
+        plan_commit(
+            tcb,
+            new_state,
+            expected_park_seq,
+            start.as_deref(),
+            current_on_resident,
+        )
+    };
+    // The drain, before any write, so a link off the resident CPU leaves the
+    // TCB as it found it for the fallback. See
+    // core/kernel/docs/scheduling-internals.md § `ThreadState` Transitions,
+    // "Stopped/Exited drain".
+    if plan.ends()
+    {
+        // `sys_thread_set_priority` writes `priority` under the held
+        // sched_lock.
+        // SAFETY: tcb validated by caller.
+        let priority = unsafe { (*tcb).priority };
+        // SAFETY: tcb validated by caller; queued_on is atomic, and no path
+        // links the thread while its sched_lock is held.
+        let linked = unsafe { (*tcb).queued_on.load(Ordering::Relaxed) } >= 0;
+        let removed = linked
+            && resident.is_some_and(|(_, sched)| {
+                // SAFETY: this CPU's lock is held (above); tcb valid.
+                unsafe { sched.remove_from_queue(tcb, priority) }
+            });
+        let unlinked = residence::unlink(linked, removed);
+        debug_assert!(
+            unlinked != residence::Unlink::OffResident,
+            "commit_resident: a thread linked off its resident CPU"
+        );
+        if unlinked == residence::Unlink::OffResident
+        {
+            if let (Some((_, sched)), Some(f)) = (resident, cpu_saved)
+            {
+                // SAFETY: paired with the lock_raw above.
+                unsafe { sched.lock.unlock_raw(f) };
+            }
+            // SAFETY: paired with the lock_raw above.
+            unsafe { tcb_lock.unlock_raw(tcb_saved) };
+            // SAFETY: caller contract; no lock is held again.
+            return unsafe {
+                commit_all_locks(tcb, new_state, exit_reason, expected_park_seq, start)
+            };
+        }
+    }
+    let mut running_on: Option<usize> = None;
+    if let CommitPlan::Write {
+        state,
+        mark,
+        deferred,
+    } = plan
+    {
+        // SAFETY: tcb validated by caller; its sched_lock and its resident
+        // CPU's lock are held.
+        unsafe { write_commit(tcb, state, mark, exit_reason, start.filter(|_| !deferred)) };
+        if let Some((cpu, _)) = resident
+            && current_on_resident
+        {
+            running_on = Some(cpu);
+            if residence::posts_stopped(state, true)
+            {
+                // Release, after the Exited store.
+                // SAFETY: cpu is a started CPU, whose per-CPU storage is
+                // initialised before any thread runs.
+                unsafe { crate::percpu::return_work_of(cpu) }
+                    .fetch_or(crate::percpu::return_work::STOPPED, Ordering::Release);
+            }
+        }
+    }
+    if let (Some((_, sched)), Some(f)) = (resident, cpu_saved)
+    {
+        // SAFETY: paired with the lock_raw above; interrupts stay disabled
+        // until the sched_lock's release.
+        unsafe { sched.lock.unlock_raw(f) };
+    }
+    // SAFETY: paired with the lock_raw above; restores the caller's interrupt
+    // state.
+    unsafe { tcb_lock.unlock_raw(tcb_saved) };
+    plan.outcome(running_on)
+}
+
+/// The fallback of [`commit_resident`] for a thread found linked on a queue
+/// other than its resident CPU's, a broken invariant that release builds
+/// survive: the same commit under `tcb`'s `sched_lock` and every CPU's lock,
+/// taken in ascending order, whose drain removes the link from whichever
+/// queue holds it, whose `current` scan names a CPU running the thread, and
+/// whose `STOPPED` post reaches every such CPU.
+///
+/// # Safety
+/// As for [`commit_resident`].
+#[cfg(not(test))]
+unsafe fn commit_all_locks(
     tcb: *mut ThreadControlBlock,
     new_state: thread::ThreadState,
     exit_reason: Option<u64>,
@@ -5075,95 +5134,39 @@ unsafe fn commit_state_under_all_locks(
         unsafe { sched.lock_saving_flags() };
     }
 
-    // `Exited` is terminal (see the function doc): read under the same locks
-    // every writer of `state` on this path holds. `park_seq` is written only
-    // under the held sched_lock.
-    // SAFETY: tcb validated by caller; state is read under the held locks.
-    let exited = unsafe { (*tcb).state } == thread::ThreadState::Exited;
-    let park_changed = expected_park_seq.is_some_and(|seq| {
-        // SAFETY: tcb validated by caller; park_seq is atomic.
-        seq != unsafe { (*tcb).park_seq.load(core::sync::atomic::Ordering::Relaxed) }
-    });
-    // SAFETY: tcb is valid and its sched_lock is held; a thread not `Exited`
-    // keeps its space live.
-    let decision = start
-        .as_ref()
-        .filter(|_| !exited)
-        .map(|_| unsafe { start_decision_of(tcb) });
-    let wrong_state = decision == Some(hold::StartDecision::Refuse);
-    let deferred = decision == Some(hold::StartDecision::Defer);
-    // A deferred start, too, waits for the thread to settle: the release then
-    // finds every thread it starts off-CPU, its save published.
-    let start_unsettled = start.is_some()
-        && !wrong_state
-        // SAFETY: tcb is valid, and its sched_lock and every CPU's scheduler
-        // lock are held.
-        && !unsafe { start_ready_to_link(tcb, cpu_count) };
-    // A deferred start commits Stopped, marked for the release to start; a stop
-    // or an exit ends whatever a hold did to the thread, so the release leaves
-    // it as this commit leaves it.
-    let (state_out, mark_out) = if deferred
-    {
-        (thread::ThreadState::Stopped, Some(hold::HoldMark::Stopped))
-    }
-    else
-    {
-        let ends = matches!(
-            new_state,
-            thread::ThreadState::Stopped | thread::ThreadState::Exited
-        );
-        (new_state, ends.then_some(hold::HoldMark::None))
-    };
+    // SAFETY: every CPU's scheduler lock is held, under which `current` is
+    // written.
+    let running = unsafe { cpu_running(tcb, cpu_count) }.is_some();
+    // SAFETY: tcb is valid and not `Exited` (refused above, under the
+    // sched_lock held since); its sched_lock and every CPU's lock are held.
+    let plan = unsafe { plan_commit(tcb, new_state, expected_park_seq, start.as_deref(), running) };
     let mut running_on: Option<usize> = None;
-    if !exited && !park_changed && !wrong_state && !start_unsettled
+    if let CommitPlan::Write {
+        state,
+        mark,
+        deferred,
+    } = plan
     {
-        // Write the state and snapshot priority under all locks so the queue
-        // drain below sees a value coherent with the state we just published.
-        // `sys_thread_set_priority` writes `priority` under the per-TCB
-        // `sched_lock` (`core/kernel/src/syscall/thread.rs`), which this path
-        // also holds (outer), so the priority read here is serialised against
-        // that writer.
-        #[expect(
-            clippy::multiple_unsafe_ops_per_block,
-            reason = "fields of one valid TCB under its held sched_lock and every CPU lock"
-        )]
-        // SAFETY: tcb validated by caller; state/priority/exit_reason fields
-        // always valid.
-        let priority = unsafe {
-            if let Some(reason) = exit_reason
-            {
-                (*tcb).exit_reason = reason;
-            }
-            if let Some(seq) = start.filter(|_| !deferred)
-            {
-                (*tcb).start_seq = (*tcb).start_seq.wrapping_add(1);
-                *seq = (*tcb).start_seq;
-            }
-            (*tcb).state = state_out;
-            if let Some(mark) = mark_out
-            {
-                (*tcb).hold = mark;
-            }
-            (*tcb).priority
-        };
-
+        // SAFETY: tcb validated by caller; its sched_lock and every CPU's
+        // lock are held.
+        unsafe { write_commit(tcb, state, mark, exit_reason, start.filter(|_| !deferred)) };
         // Drain stale run-queue entries on Stopped/Exited transitions. The
         // remove is best-effort: if the TCB isn't linked, it's a no-op. See
         // core/kernel/docs/scheduling-internals.md § `ThreadState` Transitions,
         // "Stopped/Exited drain".
-        if matches!(
-            state_out,
-            thread::ThreadState::Stopped | thread::ThreadState::Exited
-        )
+        if plan.ends()
         {
+            // `sys_thread_set_priority` writes `priority` under the held
+            // sched_lock.
+            // SAFETY: tcb validated by caller.
+            let priority = unsafe { (*tcb).priority };
             // SAFETY: every CPU's lock is held; tcb valid.
             unsafe { drain_from_every_queue(tcb, priority, cpu_count) };
         }
-
         // SAFETY: every CPU lock is held (above).
         running_on = unsafe { cpu_running(tcb, cpu_count) };
         // SAFETY: every CPU lock is held (above); tcb valid.
-        unsafe { post_stopped(tcb, state_out, cpu_count) };
+        unsafe { post_stopped(tcb, state, cpu_count) };
     }
 
     // Release all CPU locks in descending order, then (*tcb).sched_lock last.
@@ -5179,30 +5182,175 @@ unsafe fn commit_state_under_all_locks(
     unsafe {
         tcb_lock.unlock_raw(tcb_sched_saved);
     }
+    plan.outcome(running_on)
+}
 
-    if exited
+/// What a lifecycle commit does, decided under its locks before it writes
+/// anything ([`plan_commit`]).
+#[cfg(not(test))]
+#[derive(Clone, Copy)]
+enum CommitPlan
+{
+    /// Write nothing, and return `None`: a park was committed after the
+    /// caller's snapshot, or a start target is not yet safe to link.
+    Retry,
+    /// Write nothing: a start target is neither `Created` nor `Stopped`, or
+    /// an address-space hold stopped it ([`StateCommit::RefusedState`]).
+    RefusedState,
+    /// Write `state`, and the hold `mark` when it is `Some`. `deferred`
+    /// marks the start of a thread whose space is held, which commits
+    /// `Stopped` marked for the release to start ([`StateCommit::Deferred`]).
+    Write
     {
-        Some(StateCommit::RefusedExited)
+        state: thread::ThreadState,
+        mark: Option<hold::HoldMark>,
+        deferred: bool,
+    },
+}
+
+#[cfg(not(test))]
+impl CommitPlan
+{
+    /// Whether the plan writes `Stopped` or `Exited`, which owes the drain
+    /// of the thread's run-queue link.
+    fn ends(self) -> bool
+    {
+        matches!(
+            self,
+            Self::Write {
+                state: thread::ThreadState::Stopped | thread::ThreadState::Exited,
+                ..
+            }
+        )
     }
-    else if park_changed || start_unsettled
+
+    /// The commit's result once it carried the plan out, `running_on` being
+    /// the CPU it found running the thread.
+    fn outcome(self, running_on: Option<usize>) -> Option<StateCommit>
     {
-        None
-    }
-    else if wrong_state
-    {
-        Some(StateCommit::RefusedState)
-    }
-    else if deferred
-    {
-        Some(StateCommit::Deferred)
-    }
-    else
-    {
-        Some(StateCommit::Committed(running_on))
+        match self
+        {
+            Self::Retry => None,
+            Self::RefusedState => Some(StateCommit::RefusedState),
+            Self::Write { deferred: true, .. } => Some(StateCommit::Deferred),
+            Self::Write { .. } => Some(StateCommit::Committed(running_on)),
+        }
     }
 }
 
-/// Outcome of [`set_state_under_all_locks`]. A caller committing `Exited`
+/// Decide the commit of `tcb` to `new_state` under the commit's locks:
+/// [`CommitPlan::Retry`] when its `park_seq` differs from
+/// `expected_park_seq`; with `start` (a `SYS_THREAD_START` commit), the
+/// refusal of a thread neither `Created` nor `Stopped` or stopped by a
+/// hold, a retry while it is not yet safe to link
+/// ([`start_ready_to_link`], given `current`, whether a CPU whose lock the
+/// commit holds has it `current`), and the deferred `Stopped` commit of a
+/// thread whose space is held ([`hold::start_decision`]). A `Stopped` or
+/// `Exited` commit clears the hold mark.
+///
+/// # Safety
+/// `tcb` must be a valid TCB that is not `Exited`, with its `sched_lock`
+/// held and the CPU lock or locks of its commit.
+#[cfg(not(test))]
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "`current` is data: whether a CPU whose lock the commit holds runs the thread"
+)]
+unsafe fn plan_commit(
+    tcb: *mut ThreadControlBlock,
+    new_state: thread::ThreadState,
+    expected_park_seq: Option<u32>,
+    start: Option<&u32>,
+    current: bool,
+) -> CommitPlan
+{
+    let park_changed = expected_park_seq.is_some_and(|seq| {
+        // SAFETY: tcb validated by caller; park_seq is atomic, written under
+        // the held sched_lock.
+        seq != unsafe { (*tcb).park_seq.load(core::sync::atomic::Ordering::Relaxed) }
+    });
+    if park_changed
+    {
+        return CommitPlan::Retry;
+    }
+    // SAFETY: tcb is valid and its sched_lock is held; a thread not `Exited`
+    // keeps its space live.
+    let decision = start.map(|_| unsafe { start_decision_of(tcb) });
+    if decision == Some(hold::StartDecision::Refuse)
+    {
+        return CommitPlan::RefusedState;
+    }
+    // A deferred start, too, waits for the thread to settle: the release then
+    // finds every thread it starts off-CPU, its save published.
+    // SAFETY: tcb is valid; its sched_lock and its commit's CPU locks are held.
+    if start.is_some() && !unsafe { start_ready_to_link(tcb, current) }
+    {
+        return CommitPlan::Retry;
+    }
+    // A deferred start commits Stopped, marked for the release to start; a stop
+    // or an exit ends whatever a hold did to the thread, so the release leaves
+    // it as this commit leaves it.
+    if decision == Some(hold::StartDecision::Defer)
+    {
+        return CommitPlan::Write {
+            state: thread::ThreadState::Stopped,
+            mark: Some(hold::HoldMark::Stopped),
+            deferred: true,
+        };
+    }
+    let ends = matches!(
+        new_state,
+        thread::ThreadState::Stopped | thread::ThreadState::Exited
+    );
+    CommitPlan::Write {
+        state: new_state,
+        mark: ends.then_some(hold::HoldMark::None),
+        deferred: false,
+    }
+}
+
+/// Write what a [`CommitPlan::Write`] plans: `exit_reason` when given, the
+/// advanced start generation, stored through `start` as well, for a start
+/// that is not deferred, `state`, and the hold `mark` when given.
+///
+/// # Safety
+/// `tcb` must be a valid TCB with its `sched_lock` held and the CPU lock
+/// or locks of its commit, under which the readers that hold no
+/// `sched_lock` read these fields.
+#[cfg(not(test))]
+unsafe fn write_commit(
+    tcb: *mut ThreadControlBlock,
+    state: thread::ThreadState,
+    mark: Option<hold::HoldMark>,
+    exit_reason: Option<u64>,
+    start: Option<&mut u32>,
+)
+{
+    #[expect(
+        clippy::multiple_unsafe_ops_per_block,
+        reason = "fields of one valid TCB under its held sched_lock and its commit's CPU locks"
+    )]
+    // SAFETY: tcb valid per contract; exit_reason, start_seq, state and hold
+    // are written under its sched_lock, held, with the commit's CPU locks.
+    unsafe {
+        if let Some(reason) = exit_reason
+        {
+            (*tcb).exit_reason = reason;
+        }
+        if let Some(seq) = start
+        {
+            (*tcb).start_seq = (*tcb).start_seq.wrapping_add(1);
+            *seq = (*tcb).start_seq;
+        }
+        (*tcb).state = state;
+        if let Some(mark) = mark
+        {
+            (*tcb).hold = mark;
+        }
+    }
+}
+
+/// Outcome of [`commit_state`]. A caller committing `Exited`
 /// may discard it (a refusal means the thread already exited); every other
 /// caller must act on a refusal.
 #[must_use]
@@ -5214,11 +5362,11 @@ pub enum StateCommit
     Committed(Option<usize>),
     /// Nothing was written: the thread is `Exited`, which is terminal.
     RefusedExited,
-    /// Nothing was written: a [`start_under_all_locks`] commit found the
+    /// Nothing was written: a [`commit_start`] commit found the
     /// thread neither `Created` nor `Stopped`, or stopped by an address-space
     /// hold.
     RefusedState,
-    /// A [`start_under_all_locks`] commit found the thread's address space
+    /// A [`commit_start`] commit found the thread's address space
     /// held: the thread is committed `Stopped` and marked for the release to
     /// start (core/kernel/docs/thread-lifecycle-and-sleep.md § Address-Space
     /// Hold), linked nowhere.
@@ -5232,31 +5380,29 @@ pub enum StateCommit
 /// object is later freed.)
 ///
 /// # Safety
-/// `tcb` must be a valid TCB already marked `Stopped` or `Exited` and
-/// unlinked from every run queue under the all-locks discipline (so no CPU
-/// can re-install it), and must not be the running thread on this CPU. No
-/// scheduler lock may be held.
+/// `tcb` must be a valid TCB already committed `Exited`, which unlinked it
+/// from every run queue, and must not be the running thread on this CPU. No
+/// scheduler lock and no `sched_lock` may be held.
 #[cfg(not(test))]
 pub unsafe fn wait_until_off_cpu(tcb: *mut ThreadControlBlock)
 {
-    let cpu_count = CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed) as usize;
-    // By the caller contract, the spins only read scheduler state under each
-    // CPU's lock and the TCB's atomic save flag.
-    //
     // UAF gate: a TCB that is `current` on any CPU MUST NOT be
     // reclaimed until every CPU has switched away from it AND
     // the in-flight register save has published. Two steps:
     //
-    //   1. Spin until `tcb` is not `current` on ANY CPU —
-    //      unconditional, across every CPU. A single-CPU wait
-    //      keyed on one all-locks snapshot would be insufficient:
-    //      such a snapshot names at most one CPU and can be stale
-    //      the instant the locks drop (a CPU mid-`schedule()` may
-    //      install or retain `tcb` as `current` after it was
-    //      taken). #207.
-    //   2. Spin until `context_saved == 1`, covering the window
-    //      where a CPU set `current = next` and dropped its lock
-    //      but `switch()` has not yet saved `tcb`'s registers.
+    //   1. Spin until `tcb` is not `current` on its resident CPU.
+    //      An `Exited` thread is linked nowhere and refused by every
+    //      dispatch flip, so no CPU makes it `current` again to run
+    //      it (#207), and no writer of `resident_cpu` runs for it, so
+    //      the CPU read once below stays its resident CPU.
+    //   2. Spin until `context_saved == 1`. A CPU other than the
+    //      resident one whose `current` is the thread is in its
+    //      switch-out window, with `context_saved` 0 until that CPU's
+    //      `switch()` publishes the save after it stopped naming the
+    //      thread `current`; so is the resident CPU, from the clear
+    //      of its own switch away. Together the two steps see the
+    //      thread off every CPU (core/kernel/docs/scheduling-internals.md
+    //      § `ThreadState` Transitions, "Residence", R3).
     //
     // The spins run with interrupts ENABLED and preemption
     // DISABLED, mirroring `mm::tlb_shootdown::shootdown`. We
@@ -5265,57 +5411,48 @@ pub unsafe fn wait_until_off_cpu(tcb: *mut ThreadControlBlock)
     // shootdown) targeted at this CPU and deadlocks them.
     // Enabling IF lets us service those, while `preempt_disable`
     // keeps the scheduler from migrating us mid-dealloc.
+    // SAFETY: tcb is valid (contract).
+    let tcb_lock = unsafe { &(*tcb).sched_lock };
+    // SAFETY: no lock is held (contract); paired with the unlock_raw below.
+    let f = unsafe { tcb_lock.lock_raw() };
+    // SAFETY: tcb valid; resident_cpu is written under the held sched_lock.
+    let cpu = unsafe { (*tcb).resident_cpu } as usize;
+    debug_assert!(
+        // SAFETY: tcb valid; state is written under the held sched_lock.
+        unsafe { (*tcb).state } == thread::ThreadState::Exited,
+        "wait_until_off_cpu: the thread is not Exited"
+    );
+    // SAFETY: paired with the lock_raw above.
+    unsafe { tcb_lock.unlock_raw(f) };
+    // SAFETY: resident_cpu names a started CPU; scheduler slab initialised by
+    // init().
+    let sched = unsafe { scheduler_for(cpu) };
     crate::percpu::preempt_disable();
     // SAFETY: ring 0; saved in matching restore below.
     let saved_int = unsafe { crate::arch::current::cpu::save_and_disable_interrupts() };
     // SAFETY: ring 0; IDT loaded; preempt disabled.
     unsafe { crate::arch::current::interrupts::enable() };
 
-    // Step 1: not `current` on any CPU. Find the (at most one)
-    // CPU still running `tcb`, spin on just that CPU's lock
-    // until it switches away, then re-scan; once a full scan is
-    // clean, no CPU can re-install `tcb` (it is `Exited` and
-    // unlinked from every run queue under the all-locks region).
+    // Step 1: not `current` on the resident CPU. The spin reads `current`
+    // without the lock and confirms a clear read under it, which orders it
+    // after that CPU's switch away.
     crate::sched::spin_site_enter(crate::sched::SPIN_SITE_DEALLOC_NOT_CURRENT);
     loop
     {
-        let run_cpu = 'scan: {
-            for cpu in 0..cpu_count
-            {
-                // SAFETY: cpu < cpu_count; scheduler slab initialised by init().
-                let s = unsafe { crate::sched::scheduler_for(cpu) };
-                // SAFETY: no scheduler lock is held (contract); paired with
-                // the unlock_raw below.
-                let f = unsafe { s.lock.lock_raw() };
-                let is_cur = s.current() == tcb;
-                // SAFETY: paired with the lock_raw above.
-                unsafe { s.lock.unlock_raw(f) };
-                if is_cur
-                {
-                    break 'scan Some(cpu);
-                }
-            }
-            None
-        };
-        let Some(run_cpu) = run_cpu
-        else
+        if sched.current() != tcb
         {
-            break;
-        };
-        // SAFETY: run_cpu < cpu_count, found by the scan.
-        let sched = unsafe { crate::sched::scheduler_for(run_cpu) };
-        while {
             // SAFETY: no scheduler lock is held; paired with the unlock_raw
             // below.
-            let s = unsafe { sched.lock.lock_raw() };
+            let g = unsafe { sched.lock.lock_raw() };
             let still_current = sched.current() == tcb;
             // SAFETY: paired with the lock_raw above.
-            unsafe { sched.lock.unlock_raw(s) };
-            still_current
+            unsafe { sched.lock.unlock_raw(g) };
+            if !still_current
+            {
+                break;
+            }
         }
-        {
-            core::hint::spin_loop();
-        }
+        core::hint::spin_loop();
     }
 
     // Step 2: register save published.
@@ -5386,10 +5523,9 @@ impl SpinWarnOnce
 /// concurrent teardown (or by its own handler, on the self-teardown path).
 ///
 /// `current` is written only by this CPU at dispatch, so the running thread
-/// reads it without a lock. Every `Exited` commit of the running thread
-/// holds this CPU's scheduler lock (`exit_current` this CPU's alone, the
-/// all-locks commit every CPU's); `state` is probed without the lock first and confirmed under
-/// this CPU's lock only when the probe reads `Exited`, so the fast path —
+/// reads it without a lock. Every `Exited` commit holds the thread's
+/// `sched_lock`; `state` is probed without the lock first and confirmed under
+/// that `sched_lock` only when the probe reads `Exited`, so the fast path —
 /// every syscall epilogue's work path and every teardown spin iteration — takes no lock.
 /// A probe that lags the store delays detection by one spin iteration, or
 /// in the epilogue until the thread next enters the kernel, exactly as for
@@ -5399,7 +5535,7 @@ impl SpinWarnOnce
 /// # Safety
 /// The caller must be the thread running on this CPU, with interrupts or
 /// preemption disabled so it cannot migrate, and must hold no scheduler
-/// lock.
+/// lock and no `sched_lock`.
 #[cfg(not(test))]
 pub(crate) unsafe fn running_thread_stopped() -> bool
 {
@@ -5422,16 +5558,15 @@ pub(crate) unsafe fn running_thread_stopped() -> bool
     {
         return false;
     }
-    // SAFETY: as for the current_thread read; percpu::init_storage named this
-    // CPU's scheduler.
-    let sched = unsafe { crate::percpu::current_scheduler() };
-    // SAFETY: the caller holds no scheduler lock; paired with the unlock_raw
-    // below.
-    let saved = unsafe { sched.lock.lock_raw() };
-    // SAFETY: as for the probe; state is read under this CPU's lock.
+    // SAFETY: cur is a valid TCB, as above.
+    let lock = unsafe { &(*cur).sched_lock };
+    // SAFETY: the caller holds no scheduler lock and no sched_lock; paired
+    // with the unlock_raw below.
+    let saved = unsafe { lock.lock_raw() };
+    // SAFETY: as for the probe; state is read under its writers' sched_lock.
     let stopped = unsafe { (*cur).state } == thread::ThreadState::Exited;
     // SAFETY: paired with the lock_raw above.
-    unsafe { sched.lock.unlock_raw(saved) };
+    unsafe { lock.unlock_raw(saved) };
     stopped
 }
 
@@ -5457,7 +5592,7 @@ unsafe fn mark_bound_threads(
     let mark = |tcb: *mut ThreadControlBlock| {
         // `state` is read without `sched_lock` here and below: `Exited`
         // is terminal, so a positive read is final, and a negative read
-        // is re-decided under the full lock set by
+        // is re-decided under the commit's locks by
         // `commit_cancelling_park`, which refuses an exited thread
         // (core/kernel/docs/scheduling-internals.md § Cross-CPU TCB Ownership).
         // SAFETY: tcb is registered for the call, so a valid TCB.
@@ -5548,15 +5683,34 @@ unsafe fn scan_bound_current(
         // unlock_raw below.
         let f = unsafe { s.lock.lock_raw() };
         let cur = s.current();
-        // `state` is read under the run-queue lock, not `sched_lock`:
-        // sound only because `Exited` is terminal (a positive read is
-        // final; a negative one sends the caller back to phase 1, which
-        // re-decides under the full lock set).
+        // `state` is read under the thread's `sched_lock`, which every
+        // writer of it holds; this CPU's lock is not one of them when this
+        // CPU runs the thread in its switch-out window. That lock orders
+        // before this CPU's, so it is only tried: a holder in flight makes
+        // the pass report the thread as waited for, and the next pass reads
+        // it again. `Exited` is terminal, so a positive read is final; a
+        // negative one sends the caller back to phase 1, which re-decides
+        // under the commit's locks.
         let (is_bound, unmarked) = if !cur.is_null() && bound(cur)
         {
             // SAFETY: `current` is stable under its CPU's lock, held here,
             // and cannot be freed while it is current.
-            (true, unsafe { (*cur).state } != thread::ThreadState::Exited)
+            let lock = unsafe { &(*cur).sched_lock };
+            // SAFETY: a try-lock out of the canonical order cannot deadlock;
+            // on Some, paired with the unlock_raw below.
+            match unsafe { lock.try_lock_raw() }
+            {
+                Some(g) =>
+                {
+                    // SAFETY: cur is valid, as above; state is read under
+                    // its held sched_lock.
+                    let exited = unsafe { (*cur).state } == thread::ThreadState::Exited;
+                    // SAFETY: paired with the try_lock_raw above.
+                    unsafe { lock.unlock_raw(g) };
+                    (true, !exited)
+                }
+                None => (true, false),
+            }
         }
         else
         {
@@ -5585,10 +5739,10 @@ unsafe fn scan_bound_current(
 ///
 /// Phase 1 ([`mark_bound_threads`]) walks the thread registry, under its
 /// lock a batch at a time: each bound thread not already `Exited` has any park cancelled and
-/// is marked `Exited` under the all-locks discipline with `EXIT_KILLED`
-/// recorded as its retained exit reason in the same hold, the commit retried
-/// until no park was committed since the cancel ([`commit_cancelling_park`],
-/// draining every run queue), and the CPU found running one is prodded at
+/// is marked `Exited` under its `sched_lock` and its resident CPU's lock with
+/// `EXIT_KILLED` recorded as its retained exit reason in the same hold, the
+/// commit retried until no park was committed since the cancel
+/// ([`commit_cancelling_park`], which unlinks it), and the CPU found running one is prodded at
 /// once, inside the walk (the prod waits on no CPU). Phase 2, with the
 /// registry released — a CPU spinning on the registry lock inside `register`
 /// cannot deschedule, so it must not be waited for while the lock is held —
@@ -5612,7 +5766,8 @@ unsafe fn scan_bound_current(
 ///
 /// Phase 1 holds the registry lock, with interrupts disabled on this CPU, for
 /// one batch at a time ([`thread_registry::REGISTRY_BATCH_COST`]: 64 threads
-/// passed, or 8 stopped, each stop an all-locks transition, `O(CPUs)`), and
+/// passed, or 8 stopped, each stop a park's cancel and a commit under the
+/// stopped thread's resident CPU's lock), and
 /// opens an interrupt window between batches, so its stretches with
 /// interrupts masked do not grow with the number of live threads. The phase-2
 /// spin has no bound; it warns once after 100 ms.
@@ -5735,7 +5890,7 @@ pub unsafe fn wait_until_aspace_inactive(
 
 /// Test stub.
 #[cfg(test)]
-pub unsafe fn start_under_all_locks(
+pub unsafe fn commit_start(
     _tcb: *mut ThreadControlBlock,
     _caller: *mut ThreadControlBlock,
 ) -> StartCommit
@@ -5745,7 +5900,7 @@ pub unsafe fn start_under_all_locks(
 
 /// Test stub.
 #[cfg(test)]
-pub unsafe fn set_state_under_all_locks(
+pub unsafe fn commit_state(
     _tcb: *mut ThreadControlBlock,
     _new_state: thread::ThreadState,
 ) -> StateCommit
@@ -8592,12 +8747,12 @@ pub unsafe fn placement_view(tcb: *mut ThreadControlBlock, view: u64) -> Option<
 /// `enqueue_and_wake` would be wrong: the thread is already `Ready`, which
 /// the gate coalesces — dropping it from every run queue.
 ///
-/// `start_seq` is the generation the caller's [`start_under_all_locks`]
+/// `start_seq` is the generation the caller's [`commit_start`]
 /// commit returned. The link is made only if, under `sched_lock`, the thread
 /// is still `Ready` at that generation; otherwise the commit was superseded
 /// between commit and link and nothing is written or linked:
 /// [`ReadyLink::Exited`] if an object teardown or an exit on another CPU
-/// marked it `Exited` (terminal; see [`set_state_under_all_locks`]), else
+/// marked it `Exited` (terminal; see [`commit_state`]), else
 /// [`ReadyLink::Superseded`] (a stop, and possibly a restart that owns its own
 /// link, came between).
 ///
@@ -9762,6 +9917,14 @@ unsafe fn flip_passed(
             "schedule deferred pass: enqueue skipped for an unlinked thread under its held \
              sched_lock"
         );
+        if linked
+        {
+            // Every link names its queue's CPU (the residence invariant); the
+            // reservation already named this one.
+            // SAFETY: passed valid; resident_cpu is written under its
+            // sched_lock, held here.
+            unsafe { (*passed).resident_cpu = cpu as u32 };
+        }
         // SAFETY: `sched` is this CPU's scheduler; interrupts are disabled.
         unsafe { set_running(sched, sched.idle()) };
         // SAFETY: paired with the lock_raw above; interrupts stay disabled.
@@ -10192,6 +10355,14 @@ unsafe fn mark_dispatched(
     // SAFETY: tcb is a valid TCB; its scheduling fields are written under its
     // sched_lock, held (contract), and thread_id is immutable.
     let marked = unsafe {
+        // The thread was dequeued here (a queue links a thread only on its
+        // resident CPU), reserved by a pass from here, or is this CPU's
+        // running `current` (core/kernel/docs/scheduling-internals.md
+        // § `ThreadState` Transitions, "Residence").
+        debug_assert!(
+            (*tcb).resident_cpu as usize == cpu,
+            "mark_dispatched: the thread does not reside on the dispatching CPU"
+        );
         (*tcb).state = ThreadState::Running;
         (*tcb).resident_cpu = cpu as u32;
         // The level its slice is measured by (`timer_tick` may not read
@@ -10389,7 +10560,7 @@ unsafe fn schedule_dispatch<const PASS: bool>(
     //
     // Four guards keep this sound:
     //   * Never requeue a thread a concurrent path has committed to `Exited`
-    //     (dealloc) or `Stopped` under all-CPU locks — re-marking it `Ready` and
+    //     (dealloc) or `Stopped` under its resident CPU's lock — re-marking it `Ready` and
     //     linking it would leave a dangling run-queue entry over a TCB that
     //     `retype_free` may reclaim (use-after-free). This stays a denylist; a
     //     `== Running` allowlist perturbs this hot path's instruction timing
@@ -10788,8 +10959,8 @@ unsafe fn schedule_dispatch<const PASS: bool>(
     // its `sched_lock` so a concurrent enqueue_and_wake(next) serialises here and
     // coalesces (it cannot link a thread the dispatcher is committing to run). If
     // `next` was set_state'd Stopped/Exited between dequeue and here (reachable:
-    // dealloc marks Exited under all-CPU locks before its not-current spin
-    // blocks), it is now off-queue and drained — fall back to idle this cycle
+    // dealloc marks Exited under its resident CPU's lock before its not-current
+    // spin blocks), it is now off-queue and drained — fall back to idle this cycle
     // (the next tick re-schedules).
     //
     // A dispatched `next`'s IOPB is loaded into this CPU's TSS inside the same
@@ -11371,7 +11542,7 @@ pub struct AspaceEndPost
 ///
 /// The terminal-fault path and `SYS_ASPACE_EXIT` call this BEFORE they
 /// commit the thread's `Exited` state: the `death_lock` release here
-/// precedes the all-locks commit, so a reader that sees the thread `Exited`
+/// precedes the `Exited` commit, so a reader that sees the thread `Exited`
 /// under a scheduler lock and then takes `death_lock` reads the record
 /// (core/kernel/docs/syscalls.md § `SYS_CAP_INFO`). The posts follow the
 /// commit ([`post_aspace_death_notification`]).
@@ -15666,57 +15837,6 @@ mod slab_tests
                     .sized_at(cpus),
                 "TLB_PENDING_CPUS at {cpus} CPUs"
             );
-        }
-    }
-}
-
-#[cfg(test)]
-mod own_exit_tests
-{
-    use super::{OwnExit, ThreadState, own_exit};
-
-    /// Every state a thread can hold when it reaches its own exit commit.
-    const LIVE: [ThreadState; 5] = [
-        ThreadState::Created,
-        ThreadState::Ready,
-        ThreadState::Running,
-        ThreadState::Blocked,
-        ThreadState::Stopped,
-    ];
-
-    // An `Exited` thread is refused whether or not a queue links it:
-    // `Exited` is terminal and the commit writes nothing.
-    #[test]
-    fn an_exited_thread_is_refused_linked_or_not()
-    {
-        for queued_on in [-1, 0, 20, i16::MAX]
-        {
-            assert_eq!(own_exit(ThreadState::Exited, queued_on), OwnExit::Refused);
-        }
-    }
-
-    // An unlinked live thread, the case of every running thread, commits
-    // under its own CPU's lock alone.
-    #[test]
-    fn an_unlinked_live_thread_commits_locally()
-    {
-        for state in LIVE
-        {
-            assert_eq!(own_exit(state, -1), OwnExit::Local, "{state:?}");
-        }
-    }
-
-    // A live thread that a run queue links, which no running thread is,
-    // commits under every CPU's lock, whose drain unlinks it.
-    #[test]
-    fn a_linked_live_thread_takes_every_cpu_lock()
-    {
-        for state in LIVE
-        {
-            for queued_on in [0, 1, 20, i16::MAX]
-            {
-                assert_eq!(own_exit(state, queued_on), OwnExit::AllLocks, "{state:?}");
-            }
         }
     }
 }

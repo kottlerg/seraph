@@ -968,7 +968,7 @@ pub struct ThreadControlBlock
     pub park_seq: core::sync::atomic::AtomicU32,
 
     /// Start generation: advanced under [`sched_lock`](Self::sched_lock) by
-    /// each `SYS_THREAD_START` `Ready` commit (`start_under_all_locks`). The
+    /// each `SYS_THREAD_START` `Ready` commit (`commit_start`). The
     /// start then links the thread only if the generation is unchanged and the
     /// thread still `Ready`, so a stop (and any restart) landing between its
     /// commit and its link supersedes it instead of being overwritten by a
@@ -1442,9 +1442,9 @@ pub struct ThreadControlBlock
     /// Acquire loads after its wait-object unlink and before `retype_free`, so
     /// a thread claimed for wake is not freed under the in-flight wake (the
     /// wake-side analogue of `context_saved`); and the settle loop of
-    /// `SYS_THREAD_START` (`sched::start_under_all_locks`), whose Relaxed
+    /// `SYS_THREAD_START` (`sched::commit_start`), whose Relaxed
     /// loads hold the target's `sched_lock` (and, for the commit's re-check,
-    /// every CPU lock), so a restart does not race a late wake. See
+    /// its resident CPU's lock), so a restart does not race a late wake. See
     /// core/kernel/docs/scheduling-internals.md § Cross-CPU TCB Ownership.
     pub wake_in_flight: core::sync::atomic::AtomicU32,
 
@@ -1471,7 +1471,9 @@ pub struct ThreadControlBlock
     /// Exit reason recorded by the kernel at the moment this thread became
     /// `Exited`, in the same hold as that commit (`exit_current`, under the
     /// thread's `sched_lock` and its CPU's scheduler lock, or
-    /// `commit_cancelling_park` for object teardown, under every CPU's lock): by `sys_exit` (`SYS_THREAD_EXIT`, clean exit, value `0`),
+    /// `commit_cancelling_park` for object teardown, under the `sched_lock` and
+    /// its resident CPU's lock): by `sys_exit` (`SYS_THREAD_EXIT`, clean exit,
+    /// value `0`),
     /// by `sys_aspace_exit` (`encode_exit_code(arg0)`, a voluntary code in
     /// `[0, EXIT_FAULT_BASE)`), by the architecture fault handlers (value
     /// `EXIT_FAULT_BASE + vector`) and the run-limit end (`EXIT_RUN_LIMIT`)
@@ -1485,11 +1487,11 @@ pub struct ThreadControlBlock
     /// userspace process managers can answer "did this thread die, and with
     /// what reason?" without racing the userspace death-event drain.
     ///
-    /// Owned by the all-locks hold of the `Exited` commit: every write holds
-    /// [`sched_lock`](Self::sched_lock) and every CPU's `scheduler.lock`, so a
-    /// reader holds either one of them (`CAP_INFO_THREAD_STATE` the local
-    /// CPU's `scheduler.lock`, `sys_thread_bind_notification` `sched_lock`; the
-    /// Death observers row).
+    /// Owned by the hold of the `Exited` commit: every write holds
+    /// [`sched_lock`](Self::sched_lock) (and the resident CPU's
+    /// `scheduler.lock`, for a thread with a residence), so a reader holds
+    /// `sched_lock` (`CAP_INFO_THREAD_STATE`, `sys_thread_bind_notification`;
+    /// the Death observers row).
     pub exit_reason: u64,
 
     // === Sleep ===

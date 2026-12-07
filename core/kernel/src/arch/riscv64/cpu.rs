@@ -217,12 +217,17 @@ pub unsafe fn verify_baseline()
     /// HSM (Hart State Management) extension ID — ASCII "HSM".
     const SBI_EXT_HSM: u64 = 0x0048_534D;
 
-    let probe = super::sbi::sbi_call(SBI_EXT_BASE, SBI_PROBE_EXTENSION, SBI_EXT_HSM, 0, 0);
+    // SAFETY: Base sbi_probe_extension takes an extension ID, names no address,
+    // and reads the firmware's state only.
+    let probe =
+        unsafe { super::sbi::sbi_call(SBI_EXT_BASE, SBI_PROBE_EXTENSION, SBI_EXT_HSM, 0, 0) };
     if probe.error != 0 || probe.value == 0
     {
         crate::fatal("SBI HSM extension not present");
     }
-    let probe = super::sbi::sbi_call(SBI_EXT_BASE, SBI_PROBE_EXTENSION, SBI_EXT_RFENCE, 0, 0);
+    // SAFETY: as for the HSM probe above.
+    let probe =
+        unsafe { super::sbi::sbi_call(SBI_EXT_BASE, SBI_PROBE_EXTENSION, SBI_EXT_RFENCE, 0, 0) };
     if probe.error != 0 || probe.value == 0
     {
         crate::fatal("SBI RFENCE extension not present");
@@ -242,10 +247,13 @@ pub unsafe fn establish_memory_types(_cpu: u32) {}
 const SBI_EXT_RFENCE: u64 = 0x5246_4E43;
 
 /// Make instruction fetch on every hart see the stores made before the call
-/// (`mm::icache::sync_user_code`): a local `fence.i`, then SBI RFENCE
-/// `remote_fence_i` on every hart (`hart_mask_base` = -1), which returns once
-/// each has run one. RISC-V instruction fetch is not coherent with stores
-/// (the Zifencei rule), and `fence.i` orders only the hart that runs it.
+/// (`mm::icache::sync_user_code`): a local `fence.i`, a data fence that orders
+/// those stores before the request (`sbi::fence_stores_before_signal`), then
+/// SBI RFENCE `remote_fence_i` on every hart (`hart_mask_base` = -1), which
+/// returns once each has run one. RISC-V instruction fetch is not coherent with
+/// stores (the Zifencei rule), and `fence.i` orders only the hart that runs it;
+/// Zifencei asks for the data fence before a remote `fence.i` request, and the
+/// SBI specification gives the request no memory ordering.
 /// Halts on an SBI error: the call takes no argument a caller supplies, so an
 /// error is the firmware's, and code that might run stale must not.
 #[cfg(not(test))]
@@ -255,7 +263,12 @@ pub fn sync_instruction_fetch()
     const SBI_RFENCE_REMOTE_FENCE_I: u64 = 0;
 
     fence_i();
-    let ret = super::sbi::sbi_call(SBI_EXT_RFENCE, SBI_RFENCE_REMOTE_FENCE_I, 0, u64::MAX, 0);
+    super::sbi::fence_stores_before_signal();
+    // SAFETY: RFENCE remote_fence_i takes a hart mask and its base, names no
+    // address, and makes each hart run fence.i, which changes no state the
+    // kernel manages.
+    let ret =
+        unsafe { super::sbi::sbi_call(SBI_EXT_RFENCE, SBI_RFENCE_REMOTE_FENCE_I, 0, u64::MAX, 0) };
     if ret.error != 0
     {
         crate::fatal("sync_instruction_fetch: SBI remote_fence_i returned an error");

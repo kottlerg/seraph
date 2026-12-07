@@ -74,12 +74,23 @@ const SBI_EXT_HSM: u64 = 0x0048_534D;
 /// SBI HSM `hart_start` function ID (FID 0).
 const SBI_FID_HART_START: u64 = 0;
 
+/// SBI HSM `hart_get_status` function ID (FID 2).
+const SBI_FID_HART_GET_STATUS: u64 = 2;
+
 /// Start a secondary hart via SBI HSM `hart_start`.
 ///
 /// The AP will start at `start_pa` (physical address, paging off) in S-mode
 /// with a0 = `hart_id` and a1 = `opaque`.
 ///
 /// Returns `true` if SBI accepted the request (error code == `SBI_SUCCESS` = 0).
+///
+/// The started hart loads the parameter block and fetches the trampoline, both
+/// stored by this hart, and the SBI specification gives `hart_start` no memory
+/// ordering, so a data fence orders those stores before the request
+/// (`sbi::fence_stores_before_signal`). A hart in the STOPPED state can run no
+/// `fence.i` before its first fetch, so that fetch of the trampoline rests on
+/// the firmware's HSM start path starting the hart at `start_pa` with its
+/// fetch seeing memory there.
 ///
 /// # Safety
 /// - `start_pa` must be the physical address of a valid, executable trampoline
@@ -90,6 +101,7 @@ const SBI_FID_HART_START: u64 = 0;
 pub unsafe fn sbi_hart_start(hart_id: u64, start_pa: u64, opaque: u64) -> bool
 {
     let error_code: i64;
+    super::sbi::fence_stores_before_signal();
     // SAFETY: SBI ecall in S-mode; all arguments are caller-validated.
     unsafe {
         core::arch::asm!(
@@ -207,6 +219,50 @@ pub unsafe fn start_ap(
 
     // SAFETY: trampoline_pa is identity-mapped RWX; params_pa is in the same page.
     unsafe { sbi_hart_start(u64::from(hart_id), trampoline_pa, params_pa) }
+}
+
+/// The firmware's state of a hart the boot CPU started, for its report of an
+/// AP that did not come online: `Some(Ok(status))` with the SBI HSM status
+/// `hart_get_status` returns (the SBI specification numbers them: 0 started,
+/// 1 stopped, 2 start pending, ...), or `Some(Err(error))` with the SBI error
+/// it returns instead. A hart still start pending is one the firmware has not
+/// handed to S-mode; a started one entered the trampoline.
+#[cfg(not(test))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the Option is the cross-arch contract: x86-64's `firmware_start_status` returns None \
+              (nothing records a SIPI's delivery)"
+)]
+pub fn firmware_start_status(hart_id: u32) -> Option<Result<u64, i64>>
+{
+    // SAFETY: HSM hart_get_status takes a hart ID, names no address, and reads
+    // the firmware's state of the hart only.
+    let ret = unsafe {
+        super::sbi::sbi_call(
+            SBI_EXT_HSM,
+            SBI_FID_HART_GET_STATUS,
+            u64::from(hart_id),
+            0,
+            0,
+        )
+    };
+    Some(
+        if ret.error == 0
+        {
+            Ok(ret.value)
+        }
+        else
+        {
+            Err(ret.error)
+        },
+    )
+}
+
+/// Test stub: host tests have no SBI.
+#[cfg(test)]
+pub fn firmware_start_status(_hart_id: u32) -> Option<Result<u64, i64>>
+{
+    None
 }
 
 /// No-op test stub.

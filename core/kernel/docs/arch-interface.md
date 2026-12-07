@@ -949,7 +949,8 @@ pub unsafe fn verify_baseline();
 
 /// Make instruction fetch on every CPU see the stores made before the call
 /// (`mm::icache::sync_user_code`, the placements of docs/memory-model.md
-/// § Instruction-Fetch Coherence). RISC-V runs a local `fence.i`, then SBI
+/// § Instruction-Fetch Coherence). RISC-V runs a local `fence.i`, a data
+/// fence (`fence w, ow`) that orders those stores before the request, then SBI
 /// RFENCE `remote_fence_i` on every hart, which returns once each has run one,
 /// and halts on a firmware error; x86-64 does nothing, since its instruction
 /// fetch is coherent with stores.
@@ -1408,8 +1409,10 @@ pub const IOPB_PARTS: usize;
 
 /// Forward a sanctioned SBI call to firmware, mapping SBI errors to `Err(())`
 /// (and always `Err(())` on x86-64, which has no SBI).
-/// Called only by the neutral `syscall::sbi` handler.
-pub fn sbi_forward(extension: u64, function: u64, a0: u64, a1: u64, a2: u64) -> Result<u64, ()>;
+/// Called only by the neutral `syscall::sbi` handler. Safety: `extension` is
+/// one `syscall::sbi::sbi_required_right` sanctions.
+pub unsafe fn sbi_forward(extension: u64, function: u64, a0: u64, a1: u64, a2: u64)
+    -> Result<u64, ()>;
 
 /// Allocate architecture-specific per-CPU tables during SMP bring-up: x86-64
 /// per-AP GDT/TSS, AP IST stacks, and NMI-backtrace storage; RISC-V each CPU's
@@ -1428,8 +1431,8 @@ bsp_tss_ptr}`,
 `platform::{console_mmio, uart_base_for_boot_info, collect_mmio_direct_map_regions,
 MMIO_DIRECT_MAP_REGIONS}`,
 `fpu::{switch_out_save, switch_in_restore, report_save_area, init_save_area}`, `idt::load`, and
-`ap_trampoline::{setup_trampoline, start_ap}` (the `gdt` items are stubs on RISC-V); the rest
-of those modules is arch-private:
+`ap_trampoline::{setup_trampoline, start_ap, firmware_start_status}` (the `gdt` items are stubs on
+RISC-V); the rest of those modules is arch-private:
 
 ```rust
 /// Make the TSS run a thread's IOPB (x86-64): `Some` copies its parts unless this
@@ -1507,7 +1510,9 @@ pub unsafe fn ap_trampoline::setup_trampoline(trampoline_pa: u64);
 /// sequentially: the previous AP must be online (`APS_READY` observed) first.
 /// x86-64 returns `true` whenever it returns (SIPI delivery is unacknowledged)
 /// and halts through `fatal` when the kernel root page table lies above 4 GiB;
-/// RISC-V returns `false` when SBI rejects the request.
+/// RISC-V orders its stores of the trampoline and the parameters before the
+/// request with a data fence (`fence w, ow`), since SBI gives `hart_start` no
+/// memory ordering, and returns `false` when SBI rejects the request.
 pub unsafe fn ap_trampoline::start_ap(
     trampoline_pa: u64,
     cpu_idx: u32,
@@ -1515,6 +1520,11 @@ pub unsafe fn ap_trampoline::start_ap(
     entry_fn: u64,
     stack_top: u64,
 ) -> bool;
+/// The firmware's state of an AP the boot CPU started, for the report of one
+/// that did not come online: RISC-V `Some(Ok(status))` with the SBI HSM status
+/// `hart_get_status` returns, or `Some(Err(error))` with its SBI error; x86-64
+/// `None`, where nothing records a start.
+pub fn ap_trampoline::firmware_start_status(hw_id: u32) -> Option<Result<u64, i64>>;
 ```
 
 ---

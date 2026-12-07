@@ -2333,7 +2333,7 @@ pub enum SystemInfoType
     /// each `SYS_MEM_PROTECT` to executable (counted once the call reaches
     /// the synchronisation, before it maps or protects, so a call that then
     /// fails is counted too), and one for each `SYS_THREAD_WRITE_MEM` that
-    /// writes. On RISC-V each is a local `fence.i` and then SBI
+    /// writes. On RISC-V each is a local `fence.i`, a data fence and then SBI
     /// `remote_fence_i` on every hart; on x86-64, whose instruction fetch is
     /// coherent with stores, each is counted and does nothing. A diagnostic
     /// count, readable by any process with no capability; ktest reads it to

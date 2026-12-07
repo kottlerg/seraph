@@ -12,8 +12,8 @@
 //! [`SlotEntry`]. For a wired line this module marks every binding on the line as
 //! owing an acknowledgement, masks the line at its controller (the controller
 //! forwards no further interrupt of the line until every receiver has
-//! acknowledged), ORs notification bit 0 into each bound notification, and wakes
-//! its waiter. An interrupt the controller forwarded before the mask took effect
+//! acknowledged), acknowledges the delivery at the controller (the x86-64 EOI),
+//! ORs notification bit 0 into each bound notification, and wakes its waiter. An interrupt the controller forwarded before the mask took effect
 //! is delivered too, after this one, so a receiver can be signalled again before
 //! it acknowledges. For a message-signaled target it signals the target's one
 //! binding.
@@ -146,7 +146,13 @@
 //! A delivery's mask reaches the controller before its signals can be seen, so
 //! a receiver's acknowledgement cannot unmask the line ahead of it: on riscv64
 //! `aia::mask` orders the APLIC write before the hart's later memory writes,
-//! and on x86-64 the mask and the unmask both take `IOAPIC_LOCK`.
+//! and on x86-64 the mask and the unmask both take `IOAPIC_LOCK`. The
+//! delivery's acknowledgement at the controller completes before its signals
+//! too, so the unmask its receivers' acknowledgements make cannot meet that
+//! acknowledgement in flight: QEMU's I/O
+//! APIC applies a level-triggered EOI under a split irqchip as a read and a
+//! write of the whole entry, outside the lock its register writes take, and
+//! would write the masked entry back over such an unmask ([`dispatch`]).
 //!
 //! Delivery itself (`notification_send`, `sched::enqueue_and_wake`) takes the
 //! notification's and the scheduler's spinlocks with interrupts disabled.
@@ -934,6 +940,11 @@ trait Controls
     /// that delivery may hold (module doc § Thread safety,
     /// [`DeliveryGate::wait_out`]).
     fn wait_out(&self, cpu: u32);
+
+    /// Acknowledge a delivery of source `irq` at the interrupt controller (the
+    /// x86-64 local APIC's EOI; nothing on RISC-V), once per delivery
+    /// ([`dispatch`]).
+    fn acknowledge(&self, irq: u32);
 }
 
 /// The kernel's [`Controls`]: the discovered controllers and the CPUs' gates.
@@ -946,6 +957,11 @@ impl Controls for Hardware
     fn mask(&self, irq: u32)
     {
         crate::arch::current::interrupts::mask(irq);
+    }
+
+    fn acknowledge(&self, irq: u32)
+    {
+        crate::arch::current::interrupts::acknowledge(irq);
     }
 
     fn unmask(&self, irq: u32)
@@ -1812,19 +1828,7 @@ pub fn next_target_cpu(eligible: impl Fn(usize) -> bool) -> Option<usize>
 /// with the entry of the vector in this CPU's row; RISC-V: the supervisor
 /// external interrupt handler, with the entry of the identity its IMSIC claim
 /// names) with interrupts disabled. The delivery runs under this CPU's gate
-/// ([`deliver`]):
-/// 1. A wired line ([`deliver_line`]): mark every bound binding as owing an
-///    acknowledgement, mask the line at the controller (no further interrupt of
-///    the line is forwarded until every receiver has acknowledged; one
-///    forwarded before the mask took effect is delivered after this one), and
-///    OR notification bit 0 into each binding's notification and enqueue the
-///    waiter it woke. A line with no binding linked is masked.
-/// 2. A bound message target: signal its binding's notification the same way.
-/// 3. A free slot, or an unbound target: nothing (an interrupt latched before
-///    its source released the slot).
-///
-/// Then acknowledge at the controller (the x86-64 EOI; nothing on RISC-V, whose
-/// IMSIC claim cleared the identity).
+/// ([`dispatch`]).
 ///
 /// # Safety
 /// Must only be called from interrupt context with interrupts disabled, with an
@@ -1848,41 +1852,87 @@ pub unsafe fn dispatch_device_irq(entry: &SlotEntry)
     // which every call is made.
     let signal_one = |notification| unsafe { signal(notification) };
 
-    // Every slot is routed or minted after `init_table` published the gates, so
-    // an entry that names a source always finds one.
-    let mut line = 0;
-    if let Some(gate) = gate(cpu)
+    // SAFETY: interrupt context with interrupts disabled (contract); this is
+    // the executing CPU's gate and `entry` a slot of its row, and `route_of`
+    // returns the line's entry of the routing table, which lives for the
+    // kernel's lifetime. Every slot is routed or minted after `init_table`
+    // published the gates, so an entry that names a source always finds one.
+    unsafe { dispatch(&Hardware, gate(cpu), entry, route_of, &signal_one) };
+}
+
+/// One delivery through `entry` under `gate` ([`deliver`]), acknowledged at the
+/// controller through `controls`:
+/// 1. A wired line, whose entry `route_of` returns ([`deliver_line`]): mark
+///    every bound binding as owing an acknowledgement, mask the line at the
+///    controller (no further interrupt of the line is forwarded until every
+///    receiver has acknowledged; one forwarded before the mask took effect is
+///    delivered after this one), acknowledge the delivery at the controller,
+///    and then pass each binding's notification to `signal`. A line with no
+///    binding linked, or none in the table, is masked and acknowledged.
+/// 2. A bound message target: pass its binding's notification to `signal`,
+///    then acknowledge.
+/// 3. A free slot, or an unbound target: acknowledge only (an interrupt latched
+///    before its source released the slot).
+///
+/// An interrupt with no binding to signal is still acknowledged: without the
+/// EOI, the x86-64 local APIC keeps its vector in service, blocking every
+/// interrupt of its priority class and below. A line's acknowledgement
+/// completes before its first receiver is signalled, so an unmask that a
+/// receiver's acknowledgement of this delivery makes ([`ack`]) follows it, and
+/// an unmask that raced the delivery's marking is followed by the settle's own
+/// mask ([`LineMasks::unmask_settled`]), which leaves the line masked as it
+/// should be. An acknowledgement that the controller applies as a read and a
+/// write of the line's whole entry, as QEMU's I/O APIC applies the EOI
+/// broadcast of a level-triggered vector under a split irqchip, outside the
+/// lock its register writes take, therefore cannot write back the masked entry
+/// over the unmask that ends the delivery and leave the line masked with no
+/// binding owing. With `gate` `None` (a CPU past
+/// the boot CPUs) nothing is delivered, and the interrupt is acknowledged.
+///
+/// # Safety
+/// `gate` is the executing CPU's and `entry` a slot of its row, as
+/// [`deliver`] requires; `route_of` returns an entry that outlives the call;
+/// `signal` may be called with any notification a binding reached under the
+/// gate names.
+unsafe fn dispatch<'r>(
+    controls: &impl Controls,
+    gate: Option<&DeliveryGate>,
+    entry: &SlotEntry,
+    route_of: impl FnOnce(u32) -> Option<&'r IrqRoute>,
+    signal: &impl Fn(*mut NotificationState),
+)
+{
+    let mut acknowledged = false;
+    if let Some(gate) = gate
     {
         let on_line = |irq| {
-            line = irq;
+            let mut mask_and_acknowledge = || {
+                controls.mask(irq);
+                controls.acknowledge(irq);
+                acknowledged = true;
+            };
             match route_of(irq)
             {
                 Some(route) =>
                 {
-                    // SAFETY: called inside this CPU's gate, the gate of the
-                    // CPU the line is routed to, since it arrived through its
-                    // slot.
-                    unsafe {
-                        deliver_line(
-                            route,
-                            || crate::arch::current::interrupts::mask(irq),
-                            signal_one,
-                        );
-                    }
+                    // SAFETY: called inside the executing CPU's gate, the gate
+                    // of the CPU the line is routed to, since it arrived
+                    // through its slot.
+                    unsafe { deliver_line(route, mask_and_acknowledge, signal) };
                 }
-                None => crate::arch::current::interrupts::mask(irq),
+                None => mask_and_acknowledge(),
             }
         };
-        // SAFETY: interrupt context with interrupts disabled (contract); this
-        // is the executing CPU's gate and `entry` a slot of its row.
-        unsafe { deliver(gate, entry, on_line, signal_one) };
+        // SAFETY: `gate` is the executing CPU's and `entry` a slot of its row
+        // (contract).
+        unsafe { deliver(gate, entry, on_line, signal) };
     }
-
-    // Acknowledge at the interrupt controller (the x86-64 EOI). An interrupt
-    // with no binding to signal must still be acknowledged: without the EOI,
-    // the x86-64 local APIC keeps its vector in service, blocking every
-    // interrupt of its priority class and below.
-    crate::arch::current::interrupts::acknowledge(line);
+    if !acknowledged
+    {
+        // A message target or a free slot names no line; the controllers'
+        // acknowledgement ignores the id.
+        controls.acknowledge(0);
+    }
 }
 
 /// One delivery through `entry` under `gate`: enter the gate, then deliver
@@ -1928,7 +1978,9 @@ unsafe fn deliver(
 
 /// The line part of a delivery: mark every bound binding of `route` owing,
 /// mask the line through `mask`, and pass each binding's notification to
-/// `signal`; with no binding linked, mask the line.
+/// `signal`; with no binding linked, mask the line. In a delivery `mask` also
+/// acknowledges it at the controller ([`dispatch`]), so that acknowledgement
+/// too precedes every signal.
 ///
 /// # Safety
 /// Inside the gate of the CPU the line is routed to, which keeps every binding
@@ -1949,7 +2001,7 @@ unsafe fn deliver_line(
     // marked owing before the mask, so an unmask that races it sees the debt
     // (module doc § Thread safety), and the mask is ordered before the signals
     // below, so a receiver's acknowledgement does not unmask the line ahead of
-    // it.
+    // it, nor ahead of the controller's acknowledgement `mask` makes.
     if cur.is_null()
     {
         mask();
@@ -2531,6 +2583,11 @@ mod tests
             self.masked.store(true, Ordering::SeqCst);
         }
 
+        fn acknowledge(&self, _irq: u32)
+        {
+            unreachable!("the tests on a stand deliver without a dispatch");
+        }
+
         fn unmask(&self, irq: u32)
         {
             assert_eq!(irq, LINE);
@@ -2559,6 +2616,179 @@ mod tests
                 core::hint::spin_loop();
             });
         }
+    }
+
+    /// A controller call or a signal a dispatch made, in the order it made them.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Step
+    {
+        Mask,
+        Acknowledge,
+        /// The signal of [`note`]`(n)`.
+        Signal(usize),
+    }
+
+    /// Controllers that record the calls a dispatch makes, and its signals.
+    struct Recorder
+    {
+        steps: std::sync::Mutex<Vec<Step>>,
+    }
+
+    impl Recorder
+    {
+        fn new() -> Self
+        {
+            Self {
+                steps: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn push(&self, step: Step)
+        {
+            self.steps.lock().unwrap().push(step);
+        }
+
+        fn signal(&self, notification: *mut NotificationState)
+        {
+            self.push(Step::Signal(notification.addr() / 64));
+        }
+
+        fn steps(&self) -> Vec<Step>
+        {
+            self.steps.lock().unwrap().clone()
+        }
+    }
+
+    impl Controls for Recorder
+    {
+        fn mask(&self, irq: u32)
+        {
+            assert_eq!(irq, LINE);
+            self.push(Step::Mask);
+        }
+
+        fn unmask(&self, _irq: u32)
+        {
+            unreachable!("a dispatch never unmasks");
+        }
+
+        unsafe fn unroute(&self, _irq: u32, _target: Target)
+        {
+            unreachable!("a dispatch never unroutes");
+        }
+
+        fn wait_out(&self, _cpu: u32)
+        {
+            unreachable!("a dispatch never waits out a delivery");
+        }
+
+        fn acknowledge(&self, _irq: u32)
+        {
+            self.push(Step::Acknowledge);
+        }
+    }
+
+    /// Dispatch one interrupt through a slot holding `slot` under `gate` (`None`:
+    /// a CPU with no gate), with `recorder` as the controllers and `route` as
+    /// the line's table entry; return the steps it made.
+    fn dispatch_through(
+        recorder: &Recorder,
+        slot: Slot,
+        route: Option<&IrqRoute>,
+        gate: Option<&DeliveryGate>,
+    ) -> Vec<Step>
+    {
+        let entry = SlotEntry::free();
+        entry.store(slot);
+        let route_of = |irq| {
+            assert_eq!(irq, LINE);
+            route
+        };
+        // SAFETY: the gate, the entry and the route outlive the call, and the
+        // recorder's signal dereferences no notification.
+        unsafe {
+            dispatch(recorder, gate, &entry, route_of, &|notification| {
+                recorder.signal(notification);
+            });
+        };
+        recorder.steps()
+    }
+
+    // Defect caught: a linedelivery that signals its receivers before the
+    // controller's acknowledgement (the x86-64 EOI), so the last receiver's
+    // unmask can land while the acknowledgement is in flight; QEMU's I/O APIC
+    // applies a level-triggered EOI as a read and a write of the whole entry,
+    // outside the lock its register writes take, and writes the masked entry
+    // back over that unmask, leaving the line masked with no binding owing.
+    // Also: a line acknowledged twice, or not at all.
+    #[test]
+    fn a_line_is_masked_and_acknowledged_before_any_receiver_is_signalled()
+    {
+        let recorder = Recorder::new();
+        let route = routed_line();
+        let (a, b) = (IrqBinding::unbound(), IrqBinding::unbound());
+        link_line(&recorder, &route, &b, 0, note(1), None);
+        link_line(&recorder, &route, &a, 1, note(2), None);
+        route.masks.ack(0);
+        route.masks.ack(1);
+
+        let steps = dispatch_through(
+            &recorder,
+            Slot::Line(LINE),
+            Some(&route),
+            Some(&DeliveryGate::new()),
+        );
+        assert_eq!(
+            steps,
+            [
+                Step::Mask,
+                Step::Acknowledge,
+                Step::Signal(2),
+                Step::Signal(1)
+            ]
+        );
+        assert_eq!(route.masks.owing.load(Ordering::SeqCst), 0b11);
+
+        // With no binding linked, and with no table entry, the line is masked
+        // and acknowledged once.
+        let empty = routed_line();
+        let steps = dispatch_through(
+            &Recorder::new(),
+            Slot::Line(LINE),
+            Some(&empty),
+            Some(&DeliveryGate::new()),
+        );
+        assert_eq!(steps, [Step::Mask, Step::Acknowledge]);
+        let steps = dispatch_through(
+            &Recorder::new(),
+            Slot::Line(LINE),
+            None,
+            Some(&DeliveryGate::new()),
+        );
+        assert_eq!(steps, [Step::Mask, Step::Acknowledge]);
+    }
+
+    // Defect caught: a delivery that names no line (a bound message target, a
+    // free or unbound slot, or a CPU with no gate) left unacknowledged, which
+    // keeps the x86-64 local APIC's vector in service, or acknowledged twice;
+    // or a message target acknowledged before its signal.
+    #[test]
+    fn a_delivery_with_no_line_is_acknowledged_once_after_its_signal()
+    {
+        let binding = IrqBinding::unbound();
+        let entry = SlotEntry::free();
+        bind_message(&entry, &binding, note(3));
+        let bound = entry.load();
+        let steps = dispatch_through(&Recorder::new(), bound, None, Some(&DeliveryGate::new()));
+        assert_eq!(steps, [Step::Signal(3), Step::Acknowledge]);
+
+        for slot in [Slot::Free, Slot::Unbound]
+        {
+            let steps = dispatch_through(&Recorder::new(), slot, None, Some(&DeliveryGate::new()));
+            assert_eq!(steps, [Step::Acknowledge]);
+        }
+        let steps = dispatch_through(&Recorder::new(), Slot::Line(LINE), None, None);
+        assert_eq!(steps, [Step::Acknowledge]);
     }
 
     // Defect caught: an unbind returning while a delivery on the line's CPU

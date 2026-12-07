@@ -93,7 +93,9 @@
 //! level-triggered entry's Remote IRR, set at delivery, is cleared by the local APIC's EOI,
 //! which the local APIC broadcasts to the I/O APICs (the kernel clears the SVR's EOI-broadcast
 //! suppression bit on every CPU, `interrupts::init` and `init_ap`). A device IRQ masks its entry
-//! before that EOI (`irq::dispatch_device_irq`). A masked entry ignores its line, a level
+//! before that EOI, and sends the EOI before it signals the line's receivers
+//! (`irq::dispatch_device_irq`), so the unmask its receivers' acknowledgements make
+//! cannot meet that EOI in flight. A masked entry ignores its line, a level
 //! entry's asserts and negates and an edge entry's edges alike, holding none pending (82093AA
 //! § 3.2.4), so an assertion still held at the unmask is delivered then, and an edge that
 //! arrived while the entry was masked is lost. A delivery a CPU accepted while its line was being released leaves Remote

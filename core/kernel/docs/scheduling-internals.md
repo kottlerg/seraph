@@ -789,6 +789,15 @@ checks R0 to R3, that an `Exited` thread runs on no CPU its `STOPPED` post misse
 thread is `current`, linked and reserved nowhere, after every step of a three-CPU model of the
 protocol.
 
+**Sweeps kept.** Two paths still read every CPU, one lock at a time, and neither holds two CPU
+locks. `scan_bound_current`, phase 2 of `stop_threads_bound_to` (§ Thread Registry), must find a
+bound thread `current` on any CPU that phase 1 did not commit (one that exited on its own, or was
+bound after the walk): a question about every CPU or every thread. A registry walk would cost O(live
+threads) per pass and hold the registry lock, which serialises thread creation system-wide; the
+sweep holds each CPU lock for one pointer compare and a try-locked `state` read, stops no scheduler,
+and runs once per address-space or `CSpace` teardown, not per thread. `watchdog_dump` (§ Softlockup
+Watchdog) try-locks each CPU for a diagnostic snapshot, which no userspace call drives.
+
 **Priority change of a Ready TCB (issue #122).** `sys_thread_set_priority`
 acquires `(*tcb).sched_lock` (outer) and holds it across the `state` read and the
 `(*tcb).priority` write — that lock is what makes those race-free against

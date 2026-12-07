@@ -307,7 +307,8 @@ holds `sched_lock` outer and reads `resident_cpu` under it, so no retarget can m
 the read and the acquisition of that CPU's scheduler.lock. The run-queue link of a thread is on
 `resident_cpu`'s queue only, and the one CPU that can return it to user mode is `resident_cpu` or a
 CPU in its switch-out window, which `context_saved` covers ("Residence" in
-[scheduling-internals.md § ThreadState Transitions](scheduling-internals.md#threadstate-transitions)). The commit therefore locks that one scheduler.lock, writes `Exited`, and removes the
+[scheduling-internals.md § ThreadState Transitions](scheduling-internals.md#threadstate-transitions)).
+The commit therefore locks that one scheduler.lock, writes `Exited`, and removes the
 link from that CPU's queue; the `Exited` state under the lock prevents a re-enqueue, and the removal
 clears the prior link. A `Created` thread has no residence and takes no CPU lock. A link found off
 `resident_cpu`'s queue breaks the invariant: debug builds panic, and release builds fall back to
@@ -846,7 +847,8 @@ Episodes.
 `sys_thread_stop` MUST commit the target's `Stopped` state under the target's `sched_lock` and its
 resident CPU's scheduler.lock so a concurrent `schedule()` on the remote CPU cannot read
 `state != Stopped` and re-enqueue the target: no other CPU's queue can link it ("Residence" in
-[scheduling-internals.md § ThreadState Transitions](scheduling-internals.md#threadstate-transitions)). The handler then drains the target.
+[scheduling-internals.md § ThreadState Transitions](scheduling-internals.md#threadstate-transitions)).
+The handler then drains the target.
 
 **Protocol (`core/kernel/src/syscall/thread.rs::sys_thread_stop`):**
 

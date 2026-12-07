@@ -106,7 +106,7 @@ pub fn sys_mem_map(tf: UserFrame) -> Result<u64, SyscallError>
     // `memory.size` by a concurrent `sys_memory_split` would otherwise race
     // with the bound check below or the mapping loop. RAII guard releases on
     // every return path.
-    let _frame_guard = crate::cap::object::MemoryReadGuard::acquire(memory_ref);
+    let frame_guard = crate::cap::object::MemoryReadGuard::acquire(memory_ref);
 
     let memory_phys = memory_ref.base;
     let memory_size = memory_ref.size;
@@ -224,6 +224,11 @@ pub fn sys_mem_map(tf: UserFrame) -> Result<u64, SyscallError>
     unsafe { map_range(as_ptr, aso_raw, virts, frames, page_flags, grant) }?;
 
     drop(pins);
+    // After the pins and the read lock, which it needs neither of, so that the
+    // interrupt windows between its batches open with no lock held.
+    drop(frame_guard);
+    // SAFETY: as for map_range; no lock is held.
+    unsafe { promote_range(as_ptr, aso_raw, virt_base..virt_end, phys_base) };
     Ok(0)
 }
 
@@ -235,9 +240,8 @@ pub fn sys_mem_map(tf: UserFrame) -> Result<u64, SyscallError>
 /// declines, page by page (core/kernel/docs/memory-internals.md § NAPOT
 /// Contiguity (RISC-V)). Either way a call leaves what mapping page by page
 /// leaves: the pages before the first that fails stay mapped, and that one
-/// fails with `OutOfMemory`. Once every page is mapped, each 2 MiB window the
-/// range meets that is now one translation becomes one large leaf
-/// (core/kernel/docs/memory-internals.md § Large Leaves).
+/// fails with `OutOfMemory`. The caller promotes the windows the range
+/// completed (core/kernel/docs/memory-internals.md § Large Leaves).
 ///
 /// # Safety
 /// `aso` is a live `AddressSpaceObject` and `aspace` its `AddressSpace`, both
@@ -291,15 +295,38 @@ unsafe fn map_range(
         virt = virt.wrapping_add(step);
         frame = frame.wrapping_add(step);
     }
-    // A call's pages and frames share one offset, so a window it completed
-    // can be one translation only when that offset is a multiple of 2 MiB:
-    // one compare spares every other map the walk.
-    if (virts.start ^ phys.start) & (crate::mm::address_space::LARGE_WINDOW_BYTES - 1) == 0
-    {
-        // SAFETY: the caller's contract; no pt_lock is held.
-        unsafe { aspace.promote_windows(virts.start, virt, aso) };
-    }
     Ok(())
+}
+
+/// Make each 2 MiB window that the `SYS_MEM_MAP` range `virts`, mapped from
+/// the frames at `phys_start`, completed one large leaf when it is one
+/// translation (core/kernel/docs/memory-internals.md § Large Leaves). A
+/// call's pages and frames share one offset, so a window it completed can be
+/// one translation only when that offset is a multiple of 2 MiB: one compare
+/// spares every other map the walk.
+///
+/// # Safety
+/// `aso` is a live `AddressSpaceObject` and `aspace` its `AddressSpace`, both
+/// pinned for the call; `virts` lies in the user half; the caller holds no
+/// lock.
+#[cfg(not(test))]
+unsafe fn promote_range(
+    aspace: *const crate::mm::address_space::AddressSpace,
+    aso: *const crate::cap::object::AddressSpaceObject,
+    virts: core::ops::Range<u64>,
+    phys_start: u64,
+)
+{
+    if (virts.start ^ phys_start) & (crate::mm::address_space::LARGE_WINDOW_BYTES - 1) == 0
+    {
+        // SAFETY: the caller's contract.
+        let aspace = unsafe { &*aspace };
+        // SAFETY: the caller's contract.
+        let aso = unsafe { &*aso };
+        // SAFETY: the caller's contract: the range is in the user half, aso
+        // wraps aspace, and no lock is held.
+        unsafe { aspace.promote_windows(virts.start, virts.end, aso) };
+    }
 }
 
 /// The `(writable, executable)` permissions of a `SYS_MEM_MAP` leaf, per

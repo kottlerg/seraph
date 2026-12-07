@@ -1636,8 +1636,9 @@ impl BatchWindows
 /// two teardowns ([`dealloc_object`]), and the teardown walks whose length
 /// an owner chose: a dying `CSpace`'s release pass and the sort, leases and
 /// release of its kept arena pages, a death-observer chain's release, an
-/// address space's frame release and an Mmio object's mapping withdrawal, so
-/// that a syscall
+/// address space's frame release and an Mmio object's mapping withdrawal, and
+/// the batches of a large-leaf promotion (`AddressSpace::promote_windows`),
+/// so that a syscall
 /// running one masks interrupts for one batch at a time: shootdown and wakeup
 /// IPIs are acknowledged, and the timer and the heartbeat tick, meanwhile
 /// (core/kernel/docs/capability-internals.md § Storage: Hybrid Radix

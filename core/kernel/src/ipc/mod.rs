@@ -468,7 +468,8 @@ impl BoundSource
 /// the notifying source's lock that the wait set's teardown must take, and a
 /// canceller or a drain through the `sched_lock` it holds across its claim
 /// and its binding clear (the sleep timer's expiry of a timed IPC park is such
-/// a canceller, `syscall::thread::cancel_for_timeout`), and a receive's
+/// a canceller, `syscall::thread::cancel_for_timeout`, which comes here for
+/// the expiry each tick's retry round waits for), and a receive's
 /// refused reply rebind (`endpoint::bind_next_sender`) through
 /// the same hold (`sched::commit_reply_rebind_under_local_lock`), device IRQ
 /// delivery through the reference its binding holds on the Notification, which
@@ -667,9 +668,11 @@ pub(crate) enum BoundLock
 
 /// [`lock_bound_source`] with at most `tries` try-locks of the source in
 /// place of its ticket, for a caller that must not queue behind the source's
-/// holders at all: the sleep-list timer's expiry
+/// holders: the sleep-list timer's expiry
 /// (`syscall::thread::cancel_for_timeout`), which runs in interrupt context
 /// on every CPU's tick and carries a contended expiry to a later tick. Each
+/// tick queues behind one source's holders at most once, for the expiry it
+/// has carried longest, through [`lock_bound_source`]. Each
 /// try re-reads the binding under `tcb`'s `sched_lock` and try-locks the
 /// source under it; a try-lock succeeds only while no ticket on the source is
 /// outstanding, so on contention both locks are dropped and the next try

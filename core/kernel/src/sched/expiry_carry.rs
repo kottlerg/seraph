@@ -8,12 +8,18 @@
 //! A timed IPC park whose source lock stays busy for the timer's bounded
 //! tries (`crate::sched::TIMER_SOURCE_TRIES`) is not resolved in its tick: it
 //! stays popped and pinned, and joins the carry queue of the CPU that popped
-//! it. Each later tick retries at
-//! most a fixed number of carried expiries, oldest first, and puts the ones
-//! still contended back at the tail. The queue is intrusive (each element
-//! holds its own link), so it has no capacity to fill: however many parks
-//! stay contended, they cost the tick only that fixed number of retries, and
-//! never take the place of a newly due entry.
+//! it, or, when another CPU's queue already holds the thread, is merged into
+//! that queue's entry (`crate::sched::sleep_home`'s carry word). Each later tick runs one retry round ([`CarryQueue::retry_round`]):
+//! it retries at most a fixed number of carried expiries, oldest first. The
+//! first retry of a round waits for its expiry to resolve (the kernel's waits
+//! its turn on the source lock), so the head leaves the queue every round;
+//! the others keep the bounded tries and put the ones still contended back at
+//! the tail. An element is therefore resolved within `k + 1` rounds of joining
+//! the queue, `k` being the elements ahead of it then, since nothing joins
+//! ahead of it. The queue is intrusive (each element holds its own link), so
+//! it has no capacity to fill: however many parks stay contended, they cost
+//! the tick only that fixed number of retries, one of them waited, and never
+//! take the place of a newly due entry.
 //!
 //! Generic over the link so that the queue discipline is host-tested; the
 //! kernel's element is the thread's TCB (`ThreadControlBlock::expiry_carry`),
@@ -43,12 +49,29 @@ pub trait CarryLink: Copy + PartialEq
     unsafe fn set_next(self, next: Self);
 }
 
-/// A FIFO of elements linked through their own [`CarryLink`].
+/// How a retry round asks for one carried element to be retried.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Retry
+{
+    /// The round's first retry, of the head: it waits until the element
+    /// resolves, and so puts nothing back.
+    Waited,
+    /// Every later retry of the round: bounded, and it may put the element,
+    /// still contended, back.
+    Tried,
+}
+
+/// A FIFO of elements linked through their own [`CarryLink`], in the order
+/// they joined, with the place where the next round's tried retries begin.
 pub struct CarryQueue<E: CarryLink>
 {
     head: E,
     tail: E,
     len: usize,
+    /// The element the last round's tried retries stopped after, so the next
+    /// round's begin at the one after it; [`CarryLink::NULL`] to begin at the
+    /// head.
+    resume: E,
 }
 
 impl<E: CarryLink> CarryQueue<E>
@@ -60,10 +83,12 @@ impl<E: CarryLink> CarryQueue<E>
             head: E::NULL,
             tail: E::NULL,
             len: 0,
+            resume: E::NULL,
         }
     }
 
     /// The number of queued elements.
+    #[cfg(test)]
     pub const fn len(&self) -> usize
     {
         self.len
@@ -103,24 +128,164 @@ impl<E: CarryLink> CarryQueue<E>
         {
             return None;
         }
+        // SAFETY: every queued element is live (contract).
+        unsafe { self.unlink_after(E::NULL, e) };
+        Some(e)
+    }
+
+    /// One tick's retry round, of at most `max` elements.
+    ///
+    /// The head, the element queued longest, is handed to `retry` as
+    /// [`Retry::Waited`]. Then at most `max - 1` of the others, as many as
+    /// were queued when the round began, are handed to it as [`Retry::Tried`],
+    /// in queue order from where the last round's tried retries stopped,
+    /// going on from the head past the tail. Each element is unlinked before
+    /// `retry` sees it, with an empty queue to put it back into, and what
+    /// `retry` puts back takes the element's place, so the queue stays in the
+    /// order its elements joined and a round retries no element twice.
+    ///
+    /// An element is therefore the head, and waited, within `k + 1` rounds
+    /// of joining, `k` being the elements ahead of it then, and tried within
+    /// `ceil(n / (max - 1))` rounds of its last try, `n` being the queue's
+    /// length.
+    ///
+    /// # Safety
+    /// Every queued element is live, and `retry` puts back only the element
+    /// it was handed, under [`Self::push_back`]'s contract.
+    pub unsafe fn retry_round(&mut self, max: usize, mut retry: impl FnMut(&mut Self, E, Retry))
+    {
+        let queued = self.len;
+        if max == 0
+        {
+            return;
+        }
+        // SAFETY: every queued element is live (contract).
+        let Some(head) = (unsafe { self.pop_front() })
+        else
+        {
+            return;
+        };
+        let mut back = Self::new();
+        retry(&mut back, head, Retry::Waited);
+        // A waited retry puts nothing back; an element it did put back stays
+        // the oldest, and is not tried in this round.
+        // SAFETY: the queue's elements and the one put back are live.
+        let last = unsafe { self.splice_after(E::NULL, &back) };
+        if last != E::NULL && self.resume == E::NULL
+        {
+            self.resume = last;
+        }
+        let tries = queued.saturating_sub(1).min(max.saturating_sub(1));
+        for _ in 0..tries
+        {
+            let mut prev = self.resume;
+            let mut e = if prev == E::NULL
+            {
+                self.head
+            }
+            else
+            {
+                // SAFETY: resume names a queued element, so live (contract).
+                unsafe { prev.next() }
+            };
+            if e == E::NULL
+            {
+                // Past the tail: go on from the head.
+                prev = E::NULL;
+                e = self.head;
+            }
+            if e == E::NULL
+            {
+                break;
+            }
+            // SAFETY: e is the element after prev (the head after NULL), and
+            // every queued element is live (contract).
+            unsafe { self.unlink_after(prev, e) };
+            let mut back = Self::new();
+            retry(&mut back, e, Retry::Tried);
+            // SAFETY: prev is queued or NULL, and the elements put back are
+            // live and in no other queue (contract).
+            self.resume = unsafe { self.splice_after(prev, &back) };
+        }
+    }
+
+    /// Unlink `e`, the element after `prev` (the head when `prev` is
+    /// [`CarryLink::NULL`]). The queue no longer writes `e`'s link.
+    ///
+    /// # Safety
+    /// `e` is the element after `prev`, and every queued element is live.
+    unsafe fn unlink_after(&mut self, prev: E, e: E)
+    {
         // SAFETY: e is queued, so live (contract).
         let next = unsafe { e.next() };
-        self.head = next;
-        if next == E::NULL
+        if prev == E::NULL
         {
-            self.tail = E::NULL;
+            self.head = next;
+        }
+        else
+        {
+            // SAFETY: prev is queued, so live (contract).
+            unsafe { prev.set_next(next) };
+        }
+        if self.tail == e
+        {
+            self.tail = prev;
+        }
+        if self.resume == e
+        {
+            self.resume = prev;
         }
         // SAFETY: as above.
         unsafe { e.set_next(E::NULL) };
         self.len = self.len.saturating_sub(1);
-        Some(e)
+    }
+
+    /// Link every element of `other`, in its order, after `prev` (at the
+    /// head when `prev` is [`CarryLink::NULL`]). Returns the last element
+    /// linked, or `prev` when `other` is empty.
+    ///
+    /// # Safety
+    /// `prev` is queued or [`CarryLink::NULL`], and every element of both
+    /// queues is live, in no third queue.
+    unsafe fn splice_after(&mut self, prev: E, other: &Self) -> E
+    {
+        if other.head == E::NULL
+        {
+            return prev;
+        }
+        let next = if prev == E::NULL
+        {
+            self.head
+        }
+        else
+        {
+            // SAFETY: prev is queued, so live (contract).
+            unsafe { prev.next() }
+        };
+        if prev == E::NULL
+        {
+            self.head = other.head;
+        }
+        else
+        {
+            // SAFETY: as above.
+            unsafe { prev.set_next(other.head) };
+        }
+        // SAFETY: other's tail is live (contract).
+        unsafe { other.tail.set_next(next) };
+        if next == E::NULL
+        {
+            self.tail = other.tail;
+        }
+        self.len = self.len.saturating_add(other.len);
+        other.tail
     }
 }
 
 #[cfg(test)]
 mod tests
 {
-    use super::{CarryLink, CarryQueue};
+    use super::{CarryLink, CarryQueue, Retry};
     use std::cell::Cell;
 
     struct Node
@@ -248,10 +413,11 @@ mod tests
         assert_eq!(second_order, [zed, ex]);
     }
 
-    // The tick's discipline: retry at most `per_tick` carried elements,
-    // requeueing the ones still contended at the tail. Every element is
-    // retried within ceil(len / per_tick) ticks of its last retry, and an
-    // element that stops being contended leaves at its next retry.
+    // The tick's discipline: a round retries at most `per_tick` carried
+    // elements, the head waited (it always resolves), the rest tried (put
+    // back in place while contended). Every element is retried within
+    // ceil(len / (per_tick - 1)) ticks of its last retry, and an element that
+    // stops being contended leaves at its next retry.
     #[test]
     fn a_bounded_retry_per_tick_reaches_every_carried_element()
     {
@@ -268,30 +434,161 @@ mod tests
         let mut left = [false; 10];
         for tick in 1..=40usize
         {
-            let n = q.len().min(per_tick);
-            for _ in 0..n
-            {
-                // SAFETY: as above.
-                let p = unsafe { q.pop_front() }.expect("len counted it");
+            let retry = |q: &mut CarryQueue<P>, p: P, kind: Retry| {
                 let i = idx(&nodes, p);
                 assert!(
-                    tick - last_retry[i] <= 10usize.div_ceil(per_tick),
+                    tick - last_retry[i] <= 10usize.div_ceil(per_tick - 1),
                     "element {i} waited too long"
                 );
                 last_retry[i] = tick;
-                // Element i stays contended until tick 2 * i.
-                if tick < 2 * i
+                // Element i stays contended for its tries until tick 2 * i.
+                if kind == Retry::Tried && tick < 2 * i
                 {
-                    // SAFETY: as above; p was popped.
+                    // SAFETY: as above; the round popped p.
                     unsafe { q.push_back(p) };
                 }
                 else
                 {
                     left[i] = true;
                 }
-            }
+            };
+            // SAFETY: as above, and `retry` pushes only what the round popped.
+            unsafe { q.retry_round(per_tick, retry) };
         }
         assert!(left.iter().all(|&l| l));
         assert_eq!(q.len(), 0);
+    }
+
+    // Exactly the first retry of a non-empty round is waited, and it is the
+    // head; a round retries each element once, however many it puts back.
+    #[test]
+    fn a_round_waits_once_for_its_head_and_retries_each_element_once()
+    {
+        let nodes = arena(8);
+        for (len, per_tick) in [(0, 4), (1, 4), (3, 4), (4, 4), (8, 4), (8, 64)]
+        {
+            let mut q: CarryQueue<P> = CarryQueue::new();
+            for n in nodes.iter().take(len)
+            {
+                // SAFETY: every node of the arena is live for the test, and
+                // in no queue.
+                unsafe { q.push_back(P(core::ptr::from_ref(n))) };
+            }
+            let mut seen = Vec::new();
+            let retry = |q: &mut CarryQueue<P>, p: P, kind: Retry| {
+                seen.push((idx(&nodes, p), kind));
+                // SAFETY: as above; the round popped p.
+                unsafe { q.push_back(p) };
+            };
+            // SAFETY: as above, and `retry` pushes only what the round popped.
+            unsafe { q.retry_round(per_tick, retry) };
+            let expect: Vec<(usize, Retry)> = (0..len.min(per_tick))
+                .map(|i| (i, if i == 0 { Retry::Waited } else { Retry::Tried }))
+                .collect();
+            assert_eq!(seen, expect, "len {len}, per_tick {per_tick}");
+            // SAFETY: as above.
+            let order: Vec<usize> = core::iter::from_fn(|| unsafe { q.pop_front() })
+                .map(|p| idx(&nodes, p))
+                .collect();
+            assert_eq!(order, (0..len).collect::<Vec<_>>(), "put back in place");
+        }
+    }
+
+    // Each round's tried retries go on after the last round's, past the tail
+    // to the head, while the head of each round is the one waited.
+    #[test]
+    fn the_tried_retries_go_on_where_the_last_round_stopped()
+    {
+        let nodes = arena(10);
+        let mut q: CarryQueue<P> = CarryQueue::new();
+        for n in &nodes
+        {
+            // SAFETY: every node of the arena is live for the test, and in
+            // no queue.
+            unsafe { q.push_back(P(core::ptr::from_ref(n))) };
+        }
+        let mut rounds = Vec::new();
+        for _ in 0..4
+        {
+            let mut seen = Vec::new();
+            let retry = |q: &mut CarryQueue<P>, p: P, kind: Retry| {
+                seen.push(idx(&nodes, p));
+                if kind == Retry::Tried
+                {
+                    // SAFETY: as above; the round popped p.
+                    unsafe { q.push_back(p) };
+                }
+            };
+            // SAFETY: as above, and `retry` pushes only what the round popped.
+            unsafe { q.retry_round(4, retry) };
+            rounds.push(seen);
+        }
+        assert_eq!(
+            rounds,
+            [
+                vec![0, 1, 2, 3],
+                vec![1, 4, 5, 6],
+                vec![2, 7, 8, 9],
+                vec![3, 4, 5, 6],
+            ]
+        );
+        assert_eq!(q.len(), 6);
+    }
+
+    // The bound: with every tried retry contended, and new elements joining
+    // at the tail after each round (the tick's own carries), an element that
+    // joins after round r with k elements ahead of it is waited, and
+    // resolved, by round r + k + 1.
+    #[test]
+    fn a_carried_element_resolves_within_its_position_plus_one_rounds()
+    {
+        let nodes = arena(40);
+        let mut q: CarryQueue<P> = CarryQueue::new();
+        // Per element: the round it must resolve by, and the round it did.
+        let mut due = [usize::MAX; 40];
+        let mut resolved = [0usize; 40];
+        let mut next = 0usize;
+        let mut join =
+            |q: &mut CarryQueue<P>, due: &mut [usize; 40], round: usize, count: usize| {
+                for _ in 0..count
+                {
+                    let Some(node) = nodes.get(next)
+                    else
+                    {
+                        return;
+                    };
+                    due[next] = round + q.len() + 1;
+                    // SAFETY: every node of the arena is live for the test, and
+                    // node `next` was never queued.
+                    unsafe { q.push_back(P(core::ptr::from_ref(node))) };
+                    next += 1;
+                }
+            };
+        join(&mut q, &mut due, 0, 12);
+        for round in 1..=200usize
+        {
+            let retry = |q: &mut CarryQueue<P>, p: P, kind: Retry| match kind
+            {
+                Retry::Waited => resolved[idx(&nodes, p)] = round,
+                Retry::Tried =>
+                {
+                    // SAFETY: as above; the round popped p.
+                    unsafe { q.push_back(p) };
+                }
+            };
+            // SAFETY: as above, and `retry` pushes only what the round popped.
+            unsafe { q.retry_round(5, retry) };
+            join(&mut q, &mut due, round, if round % 3 == 0 { 2 } else { 1 });
+        }
+        assert_eq!(q.len(), 0);
+        for i in 0..nodes.len()
+        {
+            assert!(
+                resolved[i] != 0 && resolved[i] <= due[i],
+                "element {i} resolved at round {} past its bound {}",
+                resolved[i],
+                due[i]
+            );
+        }
     }
 }

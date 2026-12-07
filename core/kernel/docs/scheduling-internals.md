@@ -528,7 +528,9 @@ the explicit-placement pre-grow's windows between its `CSpace`-lock holds, the d
 windows between two teardowns, a dying `CSpace`'s windows in its release pass, its arena-page pass
 and its kept-page sort and release, the windows of a death-observer chain's release, of an address
 space's frame release and of an Mmio object's mapping withdrawal, the windows of an exiting
-thread's death posts, the windows between a registry walk's batches (`thread_registry::for_each`)
+thread's death posts, the windows between the page batches of `SYS_MEM_MAP`, `SYS_MEM_UNMAP`,
+`SYS_MEM_PROTECT` and `SYS_MMIO_MAP` and between the 2 MiB pieces of a region unmap, the
+windows between a registry walk's batches (`thread_registry::for_each`)
 and between a multi-waiter drain's batches (`ipc::drain_in_batches`), the windows between the
 batches of a `SYS_MEMORY_ZERO`, a `SYS_MEMORY_WRITE` or a `SYS_MEMORY_COPY` (`store_stop`), the
 windows between the batches of retype's free clear (`FreedClear` in `cap/retype.rs`), and the

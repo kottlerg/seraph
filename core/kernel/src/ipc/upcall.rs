@@ -136,8 +136,11 @@ pub unsafe fn post(
     // Cancel the target's block, in one pass. A lost claim leaves nothing to
     // repeat: a waker or a concurrent cancel owns the episode, or the thread
     // left the snapshotted park, and any park it commits while the upcall is
-    // pending is refused but a call's, which the upcall waits out. A source
-    // lock's contention is retried inside the cancel (ipc::lock_bound_source).
+    // pending is refused but a call's, which the upcall waits out. The post
+    // runs in syscall context with no lock held; the cancel's one wait, for
+    // the park's source lock, is that lock's ticket queue, at most one hold
+    // per other CPU (ipc::lock_bound_source), so it masks interrupts for no
+    // longer than any acquisition of the source lock and needs no window.
     // SAFETY: target valid and pinned; no lock held. A won cancel owes the
     // wake, which wake_in_flight (set inside the claim) keeps for this call.
     if unsafe { crate::syscall::thread::cancel_for_upcall(target) }

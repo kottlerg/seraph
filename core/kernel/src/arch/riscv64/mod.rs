@@ -76,32 +76,23 @@ const _: () = assert!(
 /// port-binding table).
 pub use gdt::{IOPB_PART_BYTES, IOPB_PARTS, ThreadIopb};
 
-/// Forward a sanctioned SBI call to M-mode firmware, mapping any SBI error to a
-/// generic failure. Cap-rights enforcement happens in the neutral
-/// `syscall::sbi` handler before this is reached.
-///
-/// # Safety
-/// `extension` is one `syscall::sbi::sbi_required_right` sanctions
-/// (docs/capability-model.md § `SbiControl` (RISC-V only), Kernel floor).
+/// Forward a call the `SYS_SBI_CALL` kernel floor admits to M-mode firmware,
+/// mapping any SBI error to a generic failure. Cap-rights enforcement happens in
+/// the neutral `syscall::sbi` handler before this is reached.
 #[cfg(not(test))]
-pub unsafe fn sbi_forward(
-    extension: u64,
-    function: u64,
-    a0: u64,
-    a1: u64,
-    a2: u64,
-) -> Result<u64, ()>
+pub fn sbi_forward(call: crate::syscall::sbi::SanctionedSbiCall) -> Result<u64, ()>
 {
-    // SAFETY: the extension is a sanctioned one (contract): System Reset,
-    // CPPC or Base. The SBI specification gives each only functions whose
-    // arguments name no address and that change no state the kernel manages:
-    // a system reset or shutdown, a read or write of a processor performance
-    // register, a read of the firmware's version and extensions. A function ID
-    // the firmware does not implement returns SBI_ERR_NOT_SUPPORTED. The
-    // caller's function and arguments therefore meet sbi_call's contract. The
-    // floor admits every function of a sanctioned extension, so this rests on
-    // the specification defining none that takes an address.
-    let ret = unsafe { sbi::sbi_call(extension, function, a0, a1, a2) };
+    let [a0, a1, a2] = call.args();
+    // SAFETY: `call` comes from `syscall::sbi::sbi_floor`, its only
+    // constructor, so it is one of the floor's rows: a System Reset of a type
+    // and reason the SBI specification defines, a Base probe of an extension
+    // ID, or a Base read of the firmware's version or IDs, with 0 in every
+    // register the function does not take. No row's argument names an
+    // address, and none changes state the kernel manages: a reset ends the
+    // system and the Base functions only read. A function or value a later
+    // specification or firmware adds is not a row. The call therefore meets
+    // sbi_call's contract.
+    let ret = unsafe { sbi::sbi_call(call.extension(), call.function(), a0, a1, a2) };
     if ret.error != 0
     {
         return Err(());

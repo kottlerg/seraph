@@ -466,40 +466,60 @@ itself is preserved (see [Revocation](#revocation)), so bindings made through it
 
 ### SbiControl (RISC-V only)
 
-A capability authorising the holder to forward a *sanctioned* Supervisor Binary
-Interface (SBI) extension to M-mode firmware via `SYS_SBI_CALL`. RISC-V only; it
-does not exist on x86-64 (no SBI concept).
+A capability authorising the holder to forward a Supervisor Binary Interface (SBI) call that the
+kernel floor (below) admits to M-mode firmware via `SYS_SBI_CALL`. RISC-V only; it does not exist
+on x86-64 (no SBI concept).
 
 Authority is **per extension**, expressed as rights rather than a numeric range —
 SBI extension IDs are sparse and non-numeric, so the cap does not join the
-range-authority family and has no split/merge. Each sanctioned extension has its
+range-authority family and has no split/merge. Each extension the floor admits has its
 own right:
 - **Reset** — forward System Reset (SRST).
-- **Cppc** — forward processor performance control (CPPC).
 - **Base** — forward the read-only Base extension (version / extension probe).
 
 `SYS_SBI_CALL` maps the requested extension ID to the right it requires and
 rejects the call with `InsufficientRights` unless the cap carries that right.
 
-**Kernel floor.** The kernel forwards only the three sanctioned extensions above and
-rejects every other extension ID regardless of cap (`InvalidArgument`). The rejected
-set includes the extensions it manages internally — TIME (scheduler timer), IPI (TLB
-shootdown / wakeups), RFENCE (remote fences), HSM (hart lifecycle) — whose forwarding
-would break a kernel invariant, and PMU (the Performance Monitoring Unit): a counter counts
-everything that runs on its hart, so programming one is an authority over every process there,
-not a firmware call an `SbiControl` right carries; the counters are reached through a
-`PmuControl` capability instead (§ `PmuControl`). It also includes System Suspend (SUSP) and the
-Debug Console (DBCN), since the kernel forwards the caller's arguments as they are and theirs name
-physical addresses: a System Suspend names the address at which the hart resumes in S-mode with
-translation off, so its caller would choose the code the kernel's privilege runs, and the Debug
-Console's buffer functions name the address the firmware reads or writes with S-mode access, so its
-caller would read or write any memory the kernel can. A sanctioned extension's arguments name no
-address. No path suspends the system today; one would be a sleep entry the kernel owns, which saves
-its own state and resumes at its own address. Bits 1, 4 and 5 of the `SbiControl` rights space are
-reserved, and no right takes them. Sanctioning a further extension adds one entry to the kernel's
-extension-to-right map and one `SbiControl` right.
+**Kernel floor.** The kernel forwards only the calls in the table below: each row is an SBI function
+and the argument values the SBI specification defines for it. Every other extension, function and
+argument value is rejected regardless of cap (`InvalidArgument`), before the kernel inspects the cap
+and before the firmware sees the call. The kernel forwards 0 in every register a function does not
+take.
 
-**Distribution is policy, not kernel enforcement.** Each sanctioned extension has a
+| Extension | Function | Arguments admitted | Right |
+|---|---|---|---|
+| SRST (`0x53525354`) | 0, `sbi_system_reset` | `reset_type` 0 (shutdown), 1 (cold reboot) or 2 (warm reboot); `reset_reason` 0 (none) or 1 (system failure) | Reset |
+| Base (`0x10`) | 3, `sbi_probe_extension` | any extension ID | Base |
+| Base | 0 to 2 and 4 to 6: the specification version, the implementation ID and version, `mvendorid`, `marchid` and `mimpid` | none | Base |
+
+No admitted argument names an address, and no admitted call changes state the kernel manages: a
+reset ends the system, and the Base functions only read. The table, not the SBI specification, fixes
+what userspace reaches in the firmware. A function or value range that a later specification or a
+firmware adds to an admitted extension is refused until a kernel change admits it, and so are SRST's
+reserved and vendor-specific reset types and reasons, whose behaviour the firmware defines and the
+kernel cannot review.
+
+The rejected extensions include the ones the kernel manages internally — TIME (scheduler timer), IPI
+(TLB shootdown / wakeups), RFENCE (remote fences), HSM (hart lifecycle) — whose forwarding would
+break a kernel invariant, and PMU (the Performance Monitoring Unit): a counter counts everything
+that runs on its hart, so programming one is an authority over every process there, not a firmware
+call an `SbiControl` right carries; the counters are reached through a `PmuControl` capability
+instead (§ `PmuControl`). They include CPPC (Collaborative Processor Performance Control) for the
+same reason: a CPPC write sets the performance state of the hart, which governs every thread the
+hart runs, and the caller cannot name the hart its call reaches; frequency control, if one is
+wanted, is a design of its own, not a forwarded call. They also include System Suspend (SUSP) and
+the Debug Console (DBCN), since their arguments name physical addresses: a System Suspend names the
+address at which the hart resumes in S-mode with translation off, so its caller would choose the
+code the kernel's privilege runs, and the Debug Console's buffer functions name the address the
+firmware reads or writes with S-mode access, so its caller would read or write any memory the kernel
+can. No path suspends the system today; one would be a sleep entry the kernel owns, which saves its
+own state and resumes at its own address. Bits 1, 2, 4 and 5 of the `SbiControl` rights space are
+reserved, and no right takes them. Admitting a further function adds one row to the kernel's floor
+(`sbi_floor` in [core/kernel/src/syscall/sbi.rs](../core/kernel/src/syscall/sbi.rs)), reviewed
+against the contract of the kernel's firmware-call wrapper, with its host test and its row in the
+table above; a function of a further extension also adds one `SbiControl` right.
+
+**Distribution is policy, not kernel enforcement.** Each admitted extension has a
 right, but a holder can only forward an extension whose
 right its cap actually carries — so what userspace may do is set by which caps
 are handed out, by ordinary minimum-privilege distribution (`cap_derive`, which
@@ -511,20 +531,20 @@ reap is unforwardable until the next boot: the cap stays in init's CSpace and is
 reap frees that CSpace (see [process-lifecycle.md § Init reap](process-lifecycle.md#init-reap)).
 This, not a kernel wall, is what bounds the live extension set.** init transfers a cap narrowed to
 **Reset** to devmgr, the steady-state holder of platform firmware authority (it sits alongside the
-ACPI / MMIO / IRQ resources devmgr already brokers). The remaining sanctioned rights, **Cppc** and
-**Base**, are needed by no current service, are carried into no surviving cap, and are unreachable
-after init's reap. devmgr serves pwrmgr a **Reset** derivation of its cap (system reset / reboot),
-gated on the `SHUTDOWN_DEVICE_AUTHORITY` badge bit that only pwrmgr's seed-only `devmgr.shutdown`
-cap carries. See
-[services/devmgr/docs/responsibilities.md](../services/devmgr/docs/responsibilities.md).
+ACPI / MMIO / IRQ resources devmgr already brokers). The remaining right, **Base**, is needed by no
+current service, is carried into no surviving cap, and is unreachable after init's reap. devmgr
+serves pwrmgr a **Reset** derivation of its cap (system reset / reboot), gated on the
+`SHUTDOWN_DEVICE_AUTHORITY` badge bit that only pwrmgr's seed-only `devmgr.shutdown` cap carries.
+See [services/devmgr/docs/responsibilities.md](../services/devmgr/docs/responsibilities.md).
 
 **Gating-granularity decision.** Per-cap authority is encoded as rights bits, not
 an EID set carried by `SbiControlObject`, because the extension set is small and
 non-numeric and only one actuating consumer exists (pwrmgr, SRST-only).
 `SbiControlObject` carries no fields, and its init descriptor has `aux0 = aux1 = 0`.
-Rights are scoped
+The floor, not the rights, is per function: a right forwards only the calls of its extension that
+the floor's table names. Rights are scoped
 per capability type, so `SbiControl` draws on its own full 16-bit space —
-sanctioning further extensions does not compete with any other type's rights.
+admitting further extensions does not compete with any other type's rights.
 
 ### SchedControl
 

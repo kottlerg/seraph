@@ -7,10 +7,10 @@
 //!
 //! Provides a thin wrapper around the `ecall` instruction that forwards
 //! arbitrary SBI calls from S-mode to M-mode firmware. The wrapper itself is
-//! unrestricted; which extensions the userspace-reachable `SYS_SBI_CALL` path
-//! forwards, and under which `SbiControl` right, is defined in
-//! docs/capability-model.md § `SbiControl` (RISC-V only) and enforced by
-//! `syscall::sbi::sbi_required_right`.
+//! unrestricted; which functions and argument values the userspace-reachable
+//! `SYS_SBI_CALL` path forwards, and under which `SbiControl` right, is defined
+//! in docs/capability-model.md § `SbiControl` (RISC-V only) and enforced by
+//! `syscall::sbi::sbi_floor`.
 
 /// SBI return value: error code and value.
 pub struct SbiRet

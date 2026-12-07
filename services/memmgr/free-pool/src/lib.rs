@@ -51,7 +51,7 @@ pub mod window;
 pub use arena::{
     Arena, ArenaLayout, Attachment, BadgeLink, Commitment, DeferredRun, DiskNode, DiskState,
     FrameDesc, GrantLink, HolderLink, MemObject, NO_REGION_ID, NODE_NULL, Node, NodeHandle,
-    NodeIdx, OBJECT_MAX_ATTACHMENTS, ProcessCaps, ProcessRecord, RegionIds, RegionNode,
+    NodeIdx, OBJECT_MAX_ATTACHMENTS, OWN_CAP, ProcessCaps, ProcessRecord, RegionIds, RegionNode,
     SLOT_CACHE_LEVELS, SLOT_CACHE_MARK, SLOT_CACHE_SLOTS, SLOTS_PER_PAGE, Share, SlotCache,
     SlotStore, ZERO_FRAME_SPAN, ZeroFrame,
 };
@@ -71,7 +71,7 @@ pub use index::{BUCKETS_PER_PAGE, ProcessIndex, WordStore, grant_key, key_of};
 pub use ledger::{
     BackError, ClockHand, Commit, Escalate, Finds, GRANT_RUN_SLOTS, HANDLE_SLOTS, Ledger,
     Membership, NO_LEND_VISITS, NoLendStep, PROCESS_SLOTS, Promotable, RegionError, ResizeError,
-    SUB_NODE_SLOTS, SWEEP_SPAN_CHUNKS, SealError, SectionState, SwapError, Teardown,
+    SUB_NODE_SLOTS, SWEEP_SPAN_CHUNKS, SealError, SectionState, Superpages, SwapError, Teardown,
     TeardownBudget, Victim, region_slots,
 };
 pub use pool::{
@@ -110,6 +110,11 @@ pub const SUPERPAGE_PAGES: u32 = 512;
 
 /// Chunks of one superpage window.
 pub const SUPERPAGE_CHUNKS: u32 = SUPERPAGE_PAGES / DEMAND_CHUNK_PAGES;
+
+/// [`SUPERPAGE_CHUNKS`] as the byte a window's record keeps the chunks its
+/// run covers in ([`arena::ReserveNode::span`]).
+pub const SUPERPAGE_SPAN: u8 = 32;
+const _: () = assert!(SUPERPAGE_SPAN as u32 == SUPERPAGE_CHUNKS);
 
 /// Bytes of one superpage window.
 pub const SUPERPAGE_BYTES: u64 = SUPERPAGE_PAGES as u64 * PAGE_SIZE;

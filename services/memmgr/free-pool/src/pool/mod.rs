@@ -352,7 +352,7 @@ pub struct FreePool
     /// Drains so far ([`FreePool::drain_caches`]): a refill that began
     /// before the last drain files no run on a cache.
     drains: u64,
-    /// Pages of the runs reserved for the chunks of superpage windows
+    /// Pages of the reserved chunks of superpage windows, parts of their runs
     /// ([`FreePool::reserved_pages`]).
     reserved: AtomicU64,
     /// The first window record ([`Node::Reserve`]), the oldest, chained
@@ -363,9 +363,12 @@ pub struct FreePool
     windows_tail: NodeIdx,
     /// The windows reserved so far ([`FreePool::window_counts`]).
     windows_opened: u64,
-    /// The windows faults found backed whole from one aligned run
-    /// ([`crate::Ledger::note_window_filled`]).
-    windows_filled: u64,
+    /// The windows whose last reserved chunk a fault took, each then backed
+    /// whole from its one aligned run ([`FreePool::count_window_filled`]).
+    windows_filled: AtomicU64,
+    /// Windows a fault filled whose records are still on the chain
+    /// ([`FreePool::prune_filled`]).
+    filled_pending: AtomicU64,
     /// The kernel's `CAP_INFO_MEMORY_NODE` of a run's cap, as its class
     /// ([`node_class`]): read once for each run that joins the pool on a
     /// machine of more than one node ([`FreePool::place_by`]). `None` on one
@@ -464,7 +467,8 @@ impl FreePool
             windows: NODE_NULL,
             windows_tail: NODE_NULL,
             windows_opened: 0,
-            windows_filled: 0,
+            windows_filled: AtomicU64::new(0),
+            filled_pending: AtomicU64::new(0),
             place: None,
             top_class: 0,
         }

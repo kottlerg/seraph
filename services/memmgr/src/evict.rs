@@ -35,8 +35,8 @@ use free_pool::short_draw::{Selection, Take, Weighed, take, warm_budget};
 use free_pool::store::{Decoder, PageReader, encode_chunk, store_pages};
 use free_pool::{
     CHUNK_BYTES, COLD_SWEEPS, ClockHand, DEMAND_CHUNK_PAGES, DemandRegion, Finds, Fit, FrameDesc,
-    FreeRun, NO_REGION_ID, NODE_NULL, NodeIdx, PressureLevel, Promotable, RECLAIM_IDLE_SWEEPS,
-    SUPERPAGE_PAGES, Victim, band, chunk_for, reserve_pages,
+    FreeRun, NO_REGION_ID, NODE_NULL, NodeIdx, OWN_CAP, PressureLevel, Promotable,
+    RECLAIM_IDLE_SWEEPS, SUPERPAGE_PAGES, Victim, band, chunk_for, reserve_pages,
 };
 use syscall_abi::PAGE_SIZE;
 
@@ -45,7 +45,7 @@ use crate::{
     Answer, ChunkBuf, FaultDecline, FaultTarget, Held, MapJob, MemLedger, Placed, RestoreClock,
     current_pressure, ensure_slots, insert_run, map_client_chunk, map_self, pool_total_pages,
     quiescent, recheck_deferred, release_unmapped_chunk, return_taken, select, select_at,
-    self_aspace, write_pages,
+    self_aspace, split, write_pages,
 };
 
 /// Job slots of the compression worker: evictions in flight at once.
@@ -907,7 +907,6 @@ fn remap_target(l: &MemLedger, at: &ChunkAt<'_>, held: u64) -> FaultTarget
         home: None,
         further: crate::Further::NONE,
         superpage: None,
-        reserved: false,
     }
 }
 
@@ -1064,6 +1063,11 @@ fn begin(l: &mut MemLedger, v: &Victim, slot: usize, idle: u8, need: Need) -> Op
     {
         return None;
     }
+    // A chunk on its superpage window's run leaves the window first, so each
+    // of its runs is on a cap of its own wherever the eviction takes it
+    // (services/memmgr/docs/memory-pool.md § Superpage windows). A window
+    // that refuses the demotion keeps the chunk resident.
+    l.demote_chunk(reg, v.page_base, split)?;
     let (chunk_base, _) = chunk_for(&region, v.page_base);
     let (runs, n) = chunk_runs(l, reg, v.page_base);
     let runs = runs.get(..n).unwrap_or(&[]);
@@ -1798,6 +1802,7 @@ fn select_restore_runs(
                 va: chunk_base.saturating_add(u64::from(page).saturating_mul(PAGE_SIZE)),
                 region_id: NO_REGION_ID,
                 charge: NODE_NULL,
+                window: OWN_CAP,
             };
             n = n.saturating_add(1);
             page = page.saturating_add(got);
@@ -1877,7 +1882,12 @@ pub(crate) fn read_raw(
     {
         let first = run.va.saturating_sub(chunk_base) / PAGE_SIZE;
         if window
-            .map(run.cap_slot, first, u64::from(run.page_count))
+            .map(
+                run.cap_slot,
+                run.cap_offset(),
+                first,
+                u64::from(run.page_count),
+            )
             .is_err()
         {
             mapped = false;

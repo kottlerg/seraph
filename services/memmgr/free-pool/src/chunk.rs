@@ -341,15 +341,14 @@ impl ChunkEntry
         }
     }
 
-    /// The slot of the free run held for the span of reserved chunks the
-    /// chunk starts ([`NODE_NULL`] for a chunk inside a span) and the slot of
-    /// its window's record, while it is reserved ([`ChunkState::Reserved`]).
+    /// The slot of its window's record, while the chunk is reserved
+    /// ([`ChunkState::Reserved`]).
     #[must_use]
-    pub const fn reserved(&self) -> Option<(NodeIdx, NodeIdx)>
+    pub const fn reserved(&self) -> Option<NodeIdx>
     {
         if matches!(self.state, ChunkState::Reserved)
         {
-            Some((self.link, self.source))
+            Some(self.source)
         }
         else
         {
@@ -472,19 +471,35 @@ impl ChunkEntry
     }
 
     /// The entry of a chunk reserved for its superpage window
-    /// ([`ChunkState::Reserved`]): `run` is the slot of the free run held
-    /// for the span of the window's reserved chunks the chunk starts, or
-    /// [`NODE_NULL`] for a chunk inside a span, and `window` the slot of the
-    /// window's record. Only a chunk with no entry, or an unbacked one with no
-    /// run, is reserved.
+    /// ([`ChunkState::Reserved`]), `window` being the slot of the window's
+    /// record, whose run holds the chunk's pages, and `chunk` the chunk's
+    /// index in the window ([`Self::window_chunk`]). Only a chunk with no
+    /// entry, or an unbacked one with no run, is reserved.
     #[must_use]
-    pub const fn reserving(run: NodeIdx, window: NodeIdx) -> Self
+    pub const fn reserving(window: NodeIdx, chunk: u8) -> Self
     {
         Self {
             state: ChunkState::Reserved,
-            link: run,
             source: window,
+            job: chunk,
             ..Self::UNBACKED
+        }
+    }
+
+    /// The chunk's index in its superpage window while it is reserved
+    /// ([`Self::reserving`]), 0 in any other state. A reserved chunk has no
+    /// eviction in flight, so the index is kept where an evicting chunk's
+    /// job slot is ([`Self::job`]).
+    #[must_use]
+    pub const fn window_chunk(&self) -> u8
+    {
+        if matches!(self.state, ChunkState::Reserved)
+        {
+            self.job
+        }
+        else
+        {
+            0
         }
     }
 
@@ -1996,7 +2011,9 @@ pub fn truncate<S: SlotStore>(
         {
             pos.saturating_add(1)
         };
-        for p in first_dropped..DIR_FANOUT
+        // From the highest child down, so the walk hands chunks in
+        // descending order, as [`release`] and [`cut`] do.
+        for p in (first_dropped..DIR_FANOUT).rev()
         {
             let c = child(arena, cur, p);
             if c != NODE_NULL
@@ -2252,8 +2269,8 @@ fn dir_children<S: SlotStore>(arena: &Arena<S>, dir: NodeIdx) -> [NodeIdx; DIR_F
 mod tests
 {
     use super::*;
-    use crate::arena::NO_REGION_ID;
     use crate::arena::test_store::VecStore;
+    use crate::arena::{NO_REGION_ID, OWN_CAP};
 
     fn arena() -> Arena<VecStore>
     {
@@ -2879,6 +2896,7 @@ mod tests
                     va,
                     region_id: NO_REGION_ID,
                     charge: NODE_NULL,
+                    window: OWN_CAP,
                 })
             };
             let r0 = a.alloc(frame(i * 2), NODE_NULL).unwrap();
@@ -2920,6 +2938,7 @@ mod tests
                         va: 0,
                         region_id: NO_REGION_ID,
                         charge: NODE_NULL,
+                        window: OWN_CAP,
                     }),
                     NODE_NULL,
                 )
@@ -3242,6 +3261,7 @@ mod tests
                         va: 0,
                         region_id: NO_REGION_ID,
                         charge: NODE_NULL,
+                        window: OWN_CAP,
                     }),
                     NODE_NULL,
                 )
@@ -3559,6 +3579,7 @@ mod tests
                 va: 0,
                 region_id: NO_REGION_ID,
                 charge: NODE_NULL,
+                window: OWN_CAP,
             })
         };
         let second = a.alloc(frame(2), NODE_NULL).unwrap();

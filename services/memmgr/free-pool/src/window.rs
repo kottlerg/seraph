@@ -17,8 +17,8 @@
 //! masks show where every stream stands, so no stream is recorded and any
 //! number of interleaved streams is recognised.
 
+use crate::DEMAND_CHUNK_PAGES;
 use crate::arena::FrameDesc;
-use crate::{DEMAND_CHUNK_PAGES, SUPERPAGE_PAGES};
 
 /// Pages of one chunk, as a page index.
 const CHUNK: u64 = DEMAND_CHUNK_PAGES as u64;
@@ -92,31 +92,6 @@ impl FaultSpan
             .saturating_add(u64::from(self.pages))
             .div_ceil(CHUNK);
         (chunk.saturating_add(1)..end).chain((first..chunk).rev())
-    }
-
-    /// The span cut to the superpage window of the faulting page `page`, in
-    /// a region whose first page is page `base` of the address space (its VA
-    /// over the page size): its pages outside the run of
-    /// [`SUPERPAGE_PAGES`] pages, aligned in the address space, that holds
-    /// `page` are dropped. The caller cuts only the span of a region whose
-    /// chunks tile its windows ([`crate::chunks_tile_windows`]), so the
-    /// faulting page's chunk lies whole in that run, [`Self::in_chunk`] is
-    /// unchanged, and only further chunks go.
-    #[must_use]
-    pub fn within_superpage(self, page: u64, base: u64) -> Self
-    {
-        const SUPERPAGE: u64 = SUPERPAGE_PAGES as u64;
-        let at = base.saturating_add(page);
-        let start = at.saturating_sub(at % SUPERPAGE);
-        let low = start.saturating_sub(base);
-        let high = start.saturating_add(SUPERPAGE).saturating_sub(base);
-        let first = self.first.max(low);
-        let end = self.first.saturating_add(u64::from(self.pages)).min(high);
-        Self {
-            first,
-            pages: u32::try_from(end.saturating_sub(first)).unwrap_or(0),
-            score: self.score,
-        }
     }
 }
 
@@ -783,40 +758,6 @@ mod tests
             sim.touch(p);
         });
         assert_eq!(sim.pages_of_windows(), [16, 16, 24]);
-    }
-
-    #[test]
-    fn a_span_cut_to_its_superpage_window_keeps_the_faulting_chunk_and_drops_the_rest()
-    {
-        let sp = u64::from(SUPERPAGE_PAGES);
-        // The region's chunk 0 is the last chunk of a superpage window.
-        let base = 3 * sp - CHUNK;
-        let up = FaultSpan {
-            first: 0,
-            pages: 32,
-            score: 0,
-        };
-        let cut = up.within_superpage(0, base);
-        assert_eq!((cut.first, cut.pages), (0, 16));
-        assert_eq!(cut.in_chunk(0), up.in_chunk(0));
-        assert_eq!(cut.further(0).count(), 0);
-        // Descending from chunk 1, the first chunk of the next window.
-        let down = FaultSpan {
-            first: 0,
-            pages: 32,
-            score: 0,
-        };
-        let cut = down.within_superpage(CHUNK + 15, base);
-        assert_eq!((cut.first, cut.pages), (CHUNK, 16));
-        assert_eq!(cut.further(CHUNK + 15).count(), 0);
-        // A span inside one window, or of a region on a window's edge, stays.
-        let inside = FaultSpan {
-            first: CHUNK,
-            pages: 32,
-            score: 3,
-        };
-        assert_eq!(inside.within_superpage(CHUNK, base), inside);
-        assert_eq!(up.within_superpage(0, 2 * sp), up);
     }
 
     #[test]

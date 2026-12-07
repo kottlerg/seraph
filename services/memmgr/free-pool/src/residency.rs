@@ -272,7 +272,7 @@ mod tests
 {
     use super::*;
     use crate::arena::test_store::VecStore;
-    use crate::arena::{FrameDesc, NO_REGION_ID, NODE_NULL};
+    use crate::arena::{FrameDesc, NO_REGION_ID, NODE_NULL, OWN_CAP};
     use crate::budget::NodeSpec;
     use crate::disk::TAG_BYTES;
     use crate::ledger::Commit;
@@ -350,6 +350,7 @@ mod tests
             va,
             region_id: NO_REGION_ID,
             charge: NODE_NULL,
+            window: OWN_CAP,
         };
         l.back_chunk(rec, reg, frame).unwrap();
     }

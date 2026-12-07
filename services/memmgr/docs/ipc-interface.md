@@ -678,9 +678,9 @@ universal — returns aggregate counts only, no caps and no state change.
 | data[48] | `fault_end_shared_timed_ticks` — the ticks those timed holds lasted, as `data[33]` |
 | data[49] | `shared_contended` — the shared takes of the ledger lock that found an exclusive take served or holding it, a count that only moves up, wrapping |
 | data[50] | `shared_spins` — the spin iterations those takes made until the exclusive hold ended, a count that only moves up, wrapping |
-| data[51] | `reserved_bytes` — subset of `data[3]` in the runs held for the reserved chunks of superpage windows: free runs, each held for a span of a window's reserved chunks and congruent with it modulo 2 MiB, owned, mapped nowhere and charged to no node; released to the free runs below `PRESSURE_NORMAL` and before a selection fails ([`memory-pool.md`](memory-pool.md#superpage-windows) § Superpage windows) |
+| data[51] | `reserved_bytes` — subset of `data[3]` in the parts of superpage windows' runs that back their reserved chunks: free pages of runs each kept whole for its window, owned, mapped nowhere and charged to no node; released to the free runs below `PRESSURE_NORMAL` and before a selection fails ([`memory-pool.md`](memory-pool.md#superpage-windows) § Superpage windows) |
 | data[52] | `windows_reserved` — the superpage windows memmgr has reserved, a count that only moves up, wrapping |
-| data[53] | `windows_filled` — the superpage windows the fault that took their last reserved chunk found backed whole from one aligned run as it ended, every chunk resident and none pinned by a fault still mapping it ([memory-pool.md](memory-pool.md) § Superpage windows); a count that only moves up, wrapping |
+| data[53] | `windows_filled` — the superpage windows a fault took the last reserved chunk of, each then backed whole from its one aligned run ([memory-pool.md](memory-pool.md) § Superpage windows); a count that only moves up, wrapping |
 
 The all-RAM-accounted identity is `data[0] == data[1] + data[2]`: every page
 is either fixed kernel reserve or in memmgr's pool. `pool_total` counts owned

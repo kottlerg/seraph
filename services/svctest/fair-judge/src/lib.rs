@@ -18,8 +18,10 @@
 //! whose server or its callers run there. A call slower than the rules' `slow`
 //! that a stall of any CPU overlaps is left out of the judgement, a call the
 //! kernel delayed as well when a stall overlaps it; one that no stall overlaps
-//! stays, however slow. Only the probe CPU's stalls count out of the time the
-//! probe ran, since a hold of another CPU does not stop it.
+//! stays, however slow. The probe CPU's stalls count out of the time the probe
+//! ran, and so do the parts of another CPU's stalls inside the probe's calls,
+//! over which it waited on a server or caller held there; a hold of another
+//! CPU between its calls does not stop it.
 //!
 //! The calls left out are bounded, so that stalls cannot leave the judgement
 //! to the few calls they spared: at most one in the rules' `left_out_share` of
@@ -102,8 +104,10 @@ pub struct Run<'a>
     /// slow call they overlap and count out of the time the probe ran.
     pub stalls: &'a [Span],
     /// The stalls of every other CPU, which hold a server or its callers
-    /// there: they leave out a slow call they overlap, and the probe runs on
-    /// through them.
+    /// there: they leave out a slow call they overlap, and their parts inside
+    /// the probe's calls, over which it waited on what they held, count out of
+    /// the time the probe ran. Between its calls the probe runs on through
+    /// them.
     pub other_stalls: &'a [Span],
     pub window: Span,
 }
@@ -172,13 +176,38 @@ pub fn stalled_within(stalls: &[Span], window: Span) -> Duration
     covered
 }
 
+/// The time the stalls held the probe inside `run`'s window: its own CPU's
+/// stalls, and the parts of the other CPUs' stalls inside its calls, over
+/// which it waited on a server or caller held there, overlaps counted once.
+fn probe_held(run: &Run<'_>) -> Duration
+{
+    let mut held: Vec<Span> = run.stalls.to_vec();
+    for call in run.calls
+    {
+        for stall in run.other_stalls
+        {
+            let at = stall.at.max(call.at);
+            let end = stall.end().min(call.end());
+            if end > at
+            {
+                held.push(Span {
+                    at,
+                    took: end.saturating_sub(at),
+                });
+            }
+        }
+    }
+    held.sort_unstable_by_key(|span| span.at);
+    stalled_within(&held, run.window)
+}
+
 /// Judge every call of `runs` against `rules.bound`, the calls slower than
 /// `rules.slow` that a stall of their run, of any CPU, overlaps left out.
 ///
 /// With fewer than `rules.min_calls` left, the shortfall is the kernel's when
 /// the runs made fewer than that many calls, judged or left out, and their
-/// windows, less the probe CPU's stalls in them, add up to `rules.ran_for` or
-/// more; it is the host's otherwise. With enough left but more than one in
+/// windows, less the time the stalls held the probe in them (`probe_held`),
+/// add up to `rules.ran_for` or more; it is the host's otherwise. With enough left but more than one in
 /// `rules.left_out_share` of the calls made left out, the judgement is
 /// [`CallVerdict::TooManyLeftOut`].
 #[must_use]
@@ -209,7 +238,7 @@ pub fn judge_calls(runs: &[Run<'_>], rules: &CallRules) -> CallVerdict
         let (ran, stalled) =
             runs.iter()
                 .fold((Duration::ZERO, Duration::ZERO), |(ran, stalled), run| {
-                    let held = stalled_within(run.stalls, run.window);
+                    let held = probe_held(run);
                     (
                         ran.saturating_add(run.window.took.saturating_sub(held)),
                         stalled.saturating_add(held),

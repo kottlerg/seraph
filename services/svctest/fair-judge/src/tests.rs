@@ -383,8 +383,9 @@ fn a_late_call_no_stall_of_any_cpu_overlaps_fails()
 fn another_cpus_stalls_do_not_count_out_of_the_time_the_probe_ran()
 {
     // Five calls over a window another CPU's stall covered almost wholly:
-    // the probe ran on through it, so the shortfall is the kernel's. The same
-    // stall on the probe's CPU makes it the host's.
+    // the probe ran on through it between its calls, and only the stall's
+    // parts inside the five calls held it, so the shortfall is the kernel's.
+    // The same stall on the probe's CPU makes it the host's.
     let window = span(ms(0), ms(2400));
     let made = calls(5, ms(300), ms(400), us(500));
     let held = [span(ms(100), ms(2200))];
@@ -392,8 +393,8 @@ fn another_cpus_stalls_do_not_count_out_of_the_time_the_probe_ran()
         judge_cpus(&made, &[], &held, window),
         CallVerdict::TooFew {
             judged: 5,
-            ran: ms(2400),
-            stalled: Duration::ZERO,
+            ran: ms(2400).saturating_sub(us(2500)),
+            stalled: us(2500),
             cause: Shortfall::Kernel,
         }
     );
@@ -403,6 +404,27 @@ fn another_cpus_stalls_do_not_count_out_of_the_time_the_probe_ran()
             judged: 5,
             ran: ms(200),
             stalled: ms(2200),
+            cause: Shortfall::HostStalls,
+        }
+    );
+}
+
+#[test]
+fn a_hold_of_another_cpu_inside_a_call_counts_out_of_the_time_the_probe_ran()
+{
+    // Four quick calls, then one a hold of logd's CPU kept waiting for 2 s:
+    // the probe waited on it through the hold, so the time left it to run is
+    // under `ran_for` and the shortfall is the host's, not the kernel's.
+    let window = span(ms(0), ms(2400));
+    let mut made = calls(4, ms(50), ms(50), us(500));
+    made.push(span(ms(300), ms(2050)));
+    let held = [span(ms(320), ms(2000))];
+    assert_eq!(
+        judge_cpus(&made, &[], &held, window),
+        CallVerdict::TooFew {
+            judged: 4,
+            ran: ms(400),
+            stalled: ms(2000),
             cause: Shortfall::HostStalls,
         }
     );

@@ -71,12 +71,13 @@
 //! no stall overlaps stays. With fewer than [`MIN_JUDGED_CALLS`] calls left,
 //! the phase runs the mixed load again and judges the calls of every run
 //! together, until that many are left or the probe has had [`JUDGE_RAN_FOR`]
-//! outside the probe CPU's stalls over the runs and made fewer than that many
+//! outside the stalls that held it over the runs and made fewer than that many
 //! calls, judged or left out: that shortfall is the kernel running the probe
 //! too little and fails the phase (`svctest_fair_judge`). A hold of another
-//! CPU does not stop the probe, so it does not count out of that time. The
-//! floor is a liveness check of the probe, which a host stall does not fail: a
-//! stall takes calls out of the count, and the next run makes them up.
+//! CPU stops the probe only while one of its calls waits on what the hold
+//! keeps, so only its part inside the probe's calls counts out of that time.
+//! The floor is a liveness check of the probe, which a host stall does not
+//! fail: a stall takes calls out of the count, and the next run makes them up.
 //!
 //! With a watcher on every CPU the stalls could leave the judgement to the few
 //! calls they spared, so the calls left out are bounded: at most one in

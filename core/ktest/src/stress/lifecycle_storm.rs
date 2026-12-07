@@ -396,8 +396,9 @@ fn drive(c: usize) -> Result<(), Failure>
 ///
 /// The wait yields rather than sleeps: a sleep from every CPU at once queues
 /// on the sleep list's one lock (#2211), which the cell does not measure.
-/// The controller outranks the worker pinned to its CPU, so the yield returns
-/// to it at once and the worker waits for the release with it.
+/// The controller and the worker pinned to its CPU are both fair-class, so
+/// they take turns on that CPU's fair queue until the release, and the
+/// controller sees it within one turn of the worker's short spin.
 extern "C" fn controller_entry(arg: u64) -> !
 {
     while !START.load(Ordering::Acquire)

@@ -120,10 +120,11 @@ boot can never print the full run's pass marker; a failing one ends `[ktest] SOM
 `cargo xtask run --runs`, which every CI boot uses, passes a run on the pass marker of the harness
 the image boots, with that harness's name, never on the bare substring `ALL TESTS PASSED`, so a
 line of another process holding it is not a pass. A harness launched as a service that dies before
-its marker, as a fault in its own process does, fails the run: svcmgr logs
-`service died: <harness>`, and `run` reads that line, before the harness's pass marker, as a
-failure within its fail grace window. ktest has no supervisor to log its death: a fault of its own
-thread logs no marker, and its boot stays a HANG at its budget
+its marker, as a fault in its own process does, or whose launch svcmgr gives up, fails the run:
+svcmgr logs `service died: <harness>` or `launch failed: <harness>`, and `run` reads either
+line, before the harness's pass marker, as a failure within its fail grace window. ktest has no
+supervisor to log its death: a fault of its own thread logs no marker, and its boot stays a HANG
+at its budget
 ([xtask/README.md](../xtask/README.md#cargo-xtask-run) gives the verdicts). Per-tier
 breakdown and counter lines (`PASS <name>`, `passed=`, `failed=`) are
 harness-specific and MUST NOT include the bracketed summary substring.

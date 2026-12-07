@@ -401,8 +401,9 @@ whose bundle every pack composes, `init` or `ktest`, is recorded in
 `cargo xtask mkdisk --harness` the harness it is given. Every pack records the test harnesses the
 image it packed boots in `sysroot/.image-harness` (`ktest` for the ktest bundle, otherwise each of
 `svctest`, `usertest` and `ubench` whose recipe it staged on a layer the image holds), which
-`cargo xtask run --runs` binds its default pass marker and its reading of a harness's death to
-([xtask/README.md § `cargo xtask run`](../xtask/README.md#cargo-xtask-run)). A focused ktest build
+`cargo xtask run --runs` binds its default pass marker and its reading of a harness's death or
+failed launch to ([xtask/README.md § `cargo xtask run`](../xtask/README.md#cargo-xtask-run)). A
+focused ktest build
 (`cargo xtask build --ktest-only`) records its test-name prefixes in `sysroot/.ktest-selection`,
 which a build of the full ktest removes; a pack of the ktest bundle copies them onto the `ktest`
 line of `sysroot/.image-harness`, and `run --runs` refuses the image of a focused ktest, as that

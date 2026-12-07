@@ -555,10 +555,12 @@ earlier one left under `target/xtask/run/`, so the preserved files are its own.
 **Outcome precedence**:
 1. `--fail` regex matches → `FAIL` (a live match also triggers early abort
    after `--fail-grace-secs`, bounded by `--timeout`; the verdict is unchanged)
-2. svcmgr's `[svcmgr] service died: <harness>` line for a recorded harness that svcmgr launches
-   (`svctest`, `usertest`, `ubench`), before the first `--pass` match → `FAIL`, its reason
-   naming the line. A fault in the harness's own process logs no marker and leaves the system
-   idle; a live match arms the `--fail-grace-secs` kill as rule 1's does. A death line after the
+2. svcmgr's `[svcmgr] launch failed: <harness>` or `[svcmgr] service died: <harness>` line for a
+   recorded harness that svcmgr launches (`svctest`, `usertest`, `ubench`), before the first
+   `--pass` match → `FAIL`, its reason naming the line. svcmgr logs the first when it gives up the
+   harness's launch, its retries spent, so the harness never runs; a fault in the harness's own
+   process logs no marker. Either leaves the system idle; a live match arms the
+   `--fail-grace-secs` kill as rule 1's does. A death line after the
    pass marker, the harness's own exit after a `SHUTDOWN` that pwrmgr answered, changes nothing,
    and a marker a restarted instance logs after the death does not make the run a `PASS`. ktest
    has no supervisor to log its death: a fault of its own thread stays a `HANG`

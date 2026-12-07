@@ -19,11 +19,11 @@
 //! image is the harnesses its last pack recorded
 //! ([`crate::sysroot::recorded_image_harnesses`]): the default `--pass` is the
 //! terminal marker of the one harness the image boots, and svcmgr's line for
-//! the death of a harness it launches, before the run's pass marker, fails
-//! the run ([`harness_death`]). Of svcmgr it knows the directories it reads
-//! its configuration from: svcmgr's report of a file there it did not apply
-//! fails the run, wherever it falls ([`config_refusal`]). An image
-//! whose ktest a focused build made, as
+//! a harness it launches whose launch it gave up, or that died, before the
+//! run's pass marker, fails the run ([`harness_loss`]). Of svcmgr it knows
+//! the directories it reads its configuration from: svcmgr's report of a
+//! file there it did not apply fails the run, wherever it falls
+//! ([`config_refusal`]). An image whose ktest a focused build made, as
 //! its pack recorded it (`crate::sysroot::recorded_image_ktest_selection`),
 //! runs only with `--ktest-only-ok`, and then passes on the focused run's
 //! marker ([`check_focus`]).
@@ -601,8 +601,8 @@ fn fail_regex(fail: &str, fail_also: Option<&str>) -> Result<Regex>
 }
 
 /// What a run's log is judged by: the `--pass` and `--fail` patterns, and
-/// the harnesses of the image that svcmgr launches, whose death before the
-/// pass marker fails the run ([`harness_death`]).
+/// the harnesses of the image that svcmgr launches, whose failed launch or
+/// death before the pass marker fails the run ([`harness_loss`]).
 #[derive(Clone)]
 struct Markers
 {
@@ -728,12 +728,57 @@ fn default_pass(harnesses: &[ImageHarness], focus: KtestFocus) -> Result<String>
 /// (`services/svcmgr/src/restart.rs` `log_death`), after its log name.
 const DEATH_LINE: &str = "service died: ";
 
-/// The line of `log` on which svcmgr reports the death of one of
-/// `markers.supervised` before any match of `markers.pass`, if there is one:
-/// a harness that dies before its pass marker failed, whatever follows, even
-/// a pass marker of an instance a restart started. A death after the pass
-/// marker is the harness's own exit once it has passed, and fails nothing.
-fn harness_death(log: &str, markers: &Markers) -> Option<String>
+/// The text before the service name of svcmgr's line for a launch it gave up,
+/// `[<seconds>] ERROR  [svcmgr] launch failed: <name>`
+/// (`services/svcmgr/src/definitions/reconcile.rs`), after its log name:
+/// logged once the launch's retries, if any, are spent, so the service never
+/// runs. A test checks every such log call of svcmgr against it.
+const LAUNCH_FAILED_LINE: &str = "launch failed: ";
+
+/// How svcmgr reports that a harness it launches ended before its pass
+/// marker: its launch given up, or its death.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HarnessLoss
+{
+    LaunchFailed,
+    Died,
+}
+
+impl HarnessLoss
+{
+    const ALL: [Self; 2] = [Self::LaunchFailed, Self::Died];
+
+    /// The text of svcmgr's line before the harness's name.
+    fn line_text(self) -> &'static str
+    {
+        match self
+        {
+            Self::LaunchFailed => LAUNCH_FAILED_LINE,
+            Self::Died => DEATH_LINE,
+        }
+    }
+
+    /// The reason a run that [`classify`] fails on the line gives, before
+    /// the line.
+    fn reason(self) -> &'static str
+    {
+        match self
+        {
+            Self::LaunchFailed => "svcmgr gave up the harness's launch",
+            Self::Died => "the harness died before its pass marker",
+        }
+    }
+}
+
+/// The line of `log` on which svcmgr reports, before any match of
+/// `markers.pass`, that one of `markers.supervised` ended
+/// ([`HarnessLoss`]), if there is one, with what it reports. A harness
+/// whose launch svcmgr gave up never runs, and the system idles on with no
+/// marker. A harness that dies before its pass marker failed, whatever
+/// follows, even a pass marker of an instance a restart started. A death
+/// after the pass marker is the harness's own exit once it has passed, and
+/// fails nothing.
+fn harness_loss(log: &str, markers: &Markers) -> Option<(HarnessLoss, String)>
 {
     if markers.supervised.is_empty()
     {
@@ -747,29 +792,31 @@ fn harness_death(log: &str, markers: &Markers) -> Option<String>
         {
             return None;
         }
-        if names_death(line, &markers.supervised)
+        if let Some(loss) = HarnessLoss::ALL
+            .into_iter()
+            .find(|loss| names_harness(line, loss.line_text(), &markers.supervised))
         {
-            return Some(line.trim_end_matches(['\r', '\n']).to_string());
+            return Some((loss, line.trim_end_matches(['\r', '\n']).to_string()));
         }
         at = at.saturating_add(line.len());
     }
     None
 }
 
-/// Whether `line` is svcmgr's line for the death of a service named in
-/// `names`: svcmgr's log name, then [`DEATH_LINE`] and the name, ended by
-/// the line's end or a character no service name holds.
-fn names_death(line: &str, names: &[&str]) -> bool
+/// Whether `line` is svcmgr's line `text` for a service named in `names`:
+/// svcmgr's log name, then `text` and the name, ended by the line's end or a
+/// character no service name holds.
+fn names_harness(line: &str, text: &str, names: &[&str]) -> bool
 {
-    let Some(died) = line
-        .split_once("[svcmgr] ")
-        .and_then(|(_, rest)| rest.strip_prefix(DEATH_LINE))
+    let Some(after_text) = line
+        .split_once(SVCMGR_SENDER)
+        .and_then(|(_, rest)| rest.strip_prefix(text))
     else
     {
         return false;
     };
     names.iter().any(|name| {
-        died.strip_prefix(name).is_some_and(|after| {
+        after_text.strip_prefix(name).is_some_and(|after| {
             !after.starts_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
         })
     })
@@ -1164,21 +1211,22 @@ enum OnHang
 /// Two deadlines apply, whichever comes first:
 /// - the hard `timeout` (a run still alive here is classified `HANG`);
 /// - a `fail_grace` window armed on the first `--fail` match in the live
-///   log, on svcmgr's line for a harness's death before its pass marker
-///   ([`harness_death`]), or on its report of a configuration file it did
-///   not apply ([`config_refusal`]). A crashed guest halts without shutting
-///   QEMU down, and a system whose harness died idles, so without this either
-///   would idle to `timeout`; the grace window bounds that idle while still
-///   letting the multi-line fault dump finish landing in the log before the
-///   kill. A boot that refused a configuration file has failed already, so
-///   the window spares it the rest of its run.
+///   log, on svcmgr's line for a harness's failed launch or death before its
+///   pass marker ([`harness_loss`]), or on its report of a configuration
+///   file it did not apply ([`config_refusal`]). A crashed guest halts
+///   without shutting QEMU down, and a system whose harness never launched
+///   or died idles, so without this either would idle to `timeout`; the
+///   grace window bounds that idle while still letting the multi-line fault
+///   dump finish landing in the log before the kill. A boot that refused a
+///   configuration file has failed already, so the window spares it the rest
+///   of its run.
 ///
 /// Returns `(exit_code, was_hung)`: `exit_code` is the process's reported
 /// status (or 137 on a watchdog kill, matching SIGKILL semantics);
 /// `was_hung` marks any watchdog kill (hard timeout or grace). `classify`
-/// disambiguates — a grace kill carries the `--fail` marker, the death
-/// line or the refusal line in the final log read, so it resolves to
-/// `FAIL`, not `HANG`.
+/// disambiguates — a grace kill carries the `--fail` marker, the launch
+/// or death line or the refusal line in the final log read, so it resolves
+/// to `FAIL`, not `HANG`.
 ///
 /// With [`OnHang::Hold`], a hard-timeout expiry (no `--fail` marker seen)
 /// does not kill the instance: the attach instructions are printed and the
@@ -1207,8 +1255,8 @@ fn wait_with_timeout(
         {
             return Ok((exit_status_rc(status), false));
         }
-        // Arm the grace window on the first --fail match, or a harness's
-        // death, in the live log.
+        // Arm the grace window on the first --fail match, a harness's failed
+        // launch or death, or a configuration refusal, in the live log.
         if grace_deadline.is_none() && failure_present(log_path, &mut last_log_len, markers)
         {
             grace_deadline = Some(
@@ -1243,8 +1291,9 @@ fn wait_with_timeout(
 }
 
 /// Best-effort live scan of the per-run log for the `--fail` marker, a
-/// harness's death before its pass marker ([`harness_death`]), or svcmgr's
-/// report of a configuration file it did not apply ([`config_refusal`]).
+/// harness's failed launch or death before its pass marker
+/// ([`harness_loss`]), or svcmgr's report of a configuration file it did
+/// not apply ([`config_refusal`]).
 ///
 /// Reuses the whole-file `read_log` (the verdict authority in `classify`)
 /// rather than incremental tailing: the scan runs only until the first
@@ -1268,7 +1317,7 @@ fn failure_present(log_path: &Path, last_len: &mut u64, markers: &Markers) -> bo
         Ok(text) =>
         {
             markers.fail.is_match(&text)
-                || harness_death(&text, markers).is_some()
+                || harness_loss(&text, markers).is_some()
                 || config_refusal(&text).is_some()
         }
         Err(_) => false,
@@ -1332,14 +1381,12 @@ fn classify(exit_rc: i32, hung: bool, log: &str, markers: &Markers) -> (Status, 
     {
         return (Status::Fail, Some(line_containing(log, m.start())));
     }
-    // A harness svcmgr launches that died before its pass marker failed: the
-    // system idles on with no marker, which would otherwise read as a HANG.
-    if let Some(line) = harness_death(log, markers)
+    // A harness svcmgr launches whose launch it gave up, or that died before
+    // its pass marker, failed: the system idles on with no marker, which
+    // would otherwise read as a HANG.
+    if let Some((loss, line)) = harness_loss(log, markers)
     {
-        return (
-            Status::Fail,
-            Some(format!("the harness died before its pass marker: {line}")),
-        );
+        return (Status::Fail, Some(format!("{}: {line}", loss.reason())));
     }
     // svcmgr did not apply a file of its configuration: the boot ran without
     // what the file configures, whatever marker it reached.
@@ -2178,6 +2225,137 @@ mod tests
             classify(0, true, passed, &markers).0,
             Status::Pass
         ));
+    }
+
+    // svcmgr's lines of the boot of #1614: an x86_64 svctest image whose
+    // `/data` sat on a disk the driver refused, so svcmgr gave up the
+    // launches of crasher-boot and svctest.
+    const LAUNCH_GIVEN_UP: &str = "[    0.856547] ERROR  [svcmgr] launch failed: crasher-boot\n\
+        [    1.120473] INFO   [svcmgr] launching svctest\n\
+        [    1.144279] INFO   [procmgr] spawn image bias=0x308fd49000 (svctest)\n\
+        [    1.144879] WARN   [svcmgr] ns policy: cwd walk \"/data\" failed: seraph fs: \
+        NS_LOOKUP failed at component \"data\"\n\
+        [    1.145054] ERROR  [svcmgr] launch failed: svctest\n\
+        [    3.865242] WARN   [svcmgr] restart budget spent: crasher\n\
+        [    3.865313] CRIT   [svcmgr] service down: crasher\n";
+
+    // Defect caught: a boot whose harness svcmgr never launched idling to its
+    // timeout and reported as a HANG, with nothing naming the launch (#1614);
+    // the given-up launch of another service, or of a harness the image does
+    // not boot, failing the run.
+    #[test]
+    fn a_harness_launch_svcmgr_gave_up_fails_the_run_naming_it()
+    {
+        for hung in [false, true]
+        {
+            let (status, reason) =
+                classify(0, hung, LAUNCH_GIVEN_UP, &markers(&[ImageHarness::Svctest]));
+            assert!(matches!(status, Status::Fail), "hung={hung}: {status:?}");
+            assert_eq!(
+                reason.unwrap(),
+                "svcmgr gave up the harness's launch: [    1.145054] ERROR  [svcmgr] launch \
+                 failed: svctest"
+            );
+        }
+        // The first boot of the same image: the same line, other stamps.
+        let first = "[    1.454671] INFO   [svcmgr] launching svctest\n\
+                     [    1.489732] ERROR  [svcmgr] launch failed: svctest\n";
+        assert!(matches!(
+            classify(0, true, first, &markers(&[ImageHarness::Svctest])).0,
+            Status::Fail
+        ));
+        for harnesses in [
+            &[ImageHarness::Usertest][..],
+            &[ImageHarness::Ktest][..],
+            &[][..],
+        ]
+        {
+            assert!(
+                matches!(
+                    classify(0, true, LAUNCH_GIVEN_UP, &markers(harnesses)).0,
+                    Status::Hang
+                ),
+                "{harnesses:?}"
+            );
+        }
+        let markers = markers(&[ImageHarness::Svctest]);
+        for log in [
+            "[    0.856547] ERROR  [svcmgr] launch failed: crasher-boot\n",
+            "[    0.856547] ERROR  [svcmgr] launch failed: svctest-fixture\n",
+            "[    0.856547] ERROR  [crasher] launch failed: svctest\n",
+        ]
+        {
+            assert!(
+                matches!(classify(0, true, log, &markers).0, Status::Hang),
+                "{log}"
+            );
+        }
+        let passed = "[9.0] INFO   [svctest] ALL TESTS PASSED\n\
+                      [9.1] ERROR  [svcmgr] launch failed: svctest\n";
+        assert!(matches!(
+            classify(0, true, passed, &markers).0,
+            Status::Pass
+        ));
+    }
+
+    // Defect caught: a given-up launch of the harness that does not arm the
+    // grace window, so the idle system runs on to the cell's budget.
+    #[test]
+    fn a_harness_launch_svcmgr_gave_up_arms_the_grace_window()
+    {
+        let path =
+            std::env::temp_dir().join(format!("seraph-harness-launch-{}.log", std::process::id()));
+        let markers = markers(&[ImageHarness::Svctest]);
+        let mut last_len = 0u64;
+        std::fs::write(
+            &path,
+            "[    0.856547] ERROR  [svcmgr] launch failed: crasher-boot\n",
+        )
+        .unwrap();
+        assert!(!failure_present(&path, &mut last_len, &markers));
+        std::fs::write(&path, LAUNCH_GIVEN_UP).unwrap();
+        assert!(failure_present(&path, &mut last_len, &markers));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // Defect caught: svcmgr's line for a launch it gave up changing its words
+    // while the classifier's copy keeps the old ones, so a harness whose
+    // launch failed reads as a HANG again.
+    #[test]
+    fn every_given_up_launch_svcmgr_logs_is_the_line_the_classifier_reads()
+    {
+        fn sources(dir: &Path, out: &mut Vec<PathBuf>)
+        {
+            for entry in std::fs::read_dir(dir).unwrap()
+            {
+                let path = entry.unwrap().path();
+                if path.is_dir()
+                {
+                    sources(&path, out);
+                }
+                else if path.extension().is_some_and(|ext| ext == "rs")
+                {
+                    out.push(path);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        sources(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../services/svcmgr/src"),
+            &mut files,
+        );
+        let expected = format!("log!(error: \"{LAUNCH_FAILED_LINE}{{}}\", ");
+        let mut calls = 0;
+        for path in files
+        {
+            let text = std::fs::read_to_string(&path).unwrap();
+            for line in text.lines().filter(|line| line.contains("\"launch failed"))
+            {
+                assert!(line.contains(&expected), "{}: {line}", path.display());
+                calls += 1;
+            }
+        }
+        assert!(calls > 0, "svcmgr logs no given-up launch");
     }
 
     // Defect caught: the classifier's copy of svcmgr's configuration

@@ -400,7 +400,10 @@ svcmgr's endpoint holds a retry off; with none waiting the timer is off.
 
 **A first launch** keeps the service-table slot and death tag its first attempt reserved, inactive,
 and every retry launches into them. A first launch given up is logged `launch failed: <name>` at
-error, as any failed launch, its slot left inactive. Retries run from the main loop, after the
+error, as any failed launch, its slot left inactive. `cargo xtask run` reads that line for a test
+harness the image boots as a failed boot
+([xtask/README.md § `cargo xtask run`](../../../xtask/README.md#cargo-xtask-run)), so its words
+change only with that check. Retries run from the main loop, after the
 reconciliation, which launches every other recipe meanwhile.
 
 **A consumer of a waiting provider is held.** A provider whose first launch waits to be retried has

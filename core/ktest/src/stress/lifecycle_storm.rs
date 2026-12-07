@@ -11,7 +11,10 @@
 //! start; every [`RECREATE_PERIOD`]th round it also deletes the worker's last
 //! Thread capability while the worker runs, then creates, pins and starts a
 //! fresh worker. All controllers start from one release flag, so every CPU
-//! issues lifecycle calls at once.
+//! issues lifecycle calls at once. Every stack guard is unmapped before the
+//! first thread starts, and the controllers wait for the flag by yielding, so
+//! neither a TLB shootdown nor the sleep list's lock enters the measured
+//! storm.
 //!
 //! The purpose is the scaling of the cell's wall time with the CPU count: a
 //! lifecycle path that takes every CPU's scheduler lock serialises the CPUs,
@@ -390,11 +393,16 @@ fn drive(c: usize) -> Result<(), Failure>
 }
 
 /// Controller: wait for the release flag, run [`drive`], report done.
+///
+/// The wait yields rather than sleeps: a sleep from every CPU at once queues
+/// on the sleep list's one lock (#2211), which the cell does not measure.
+/// The controller outranks the worker pinned to its CPU, so the yield returns
+/// to it at once and the worker waits for the release with it.
 extern "C" fn controller_entry(arg: u64) -> !
 {
     while !START.load(Ordering::Acquire)
     {
-        let _ = thread_sleep(1);
+        let _ = thread_yield();
     }
     let c = usize::try_from(arg).unwrap_or(0);
     if let Err(failure) = drive(c)

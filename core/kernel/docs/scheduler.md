@@ -434,7 +434,9 @@ pub struct ThreadControlBlock
     /// Which CPU this thread is assigned to (or AFFINITY_ANY).
     cpu_affinity: u32,
 
-    /// Soft affinity: preferred CPU (hint only; overridden by load balancing).
+    /// Residence: the CPU whose queue links the thread or where it runs, the one
+    /// CPU a lifecycle commit locks (scheduling-internals.md § ThreadState
+    /// Transitions, "Residence").
     resident_cpu: u32,
 
     /// How wakes and the load balancer placed this thread (§ Placement Counters).

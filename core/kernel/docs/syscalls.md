@@ -2292,10 +2292,10 @@ start, as above; one the endpoint's teardown claimed takes the unhandled outcome
 restartable syscall's copy fault fails that syscall with `InvalidAddress`, and a queued upcall
 delivery has its upcall dropped and resumes
 ([docs/fault-handling.md](../../../docs/fault-handling.md#asynchronous-upcalls) § Asynchronous
-Upcalls). A thread running on
-another CPU is marked `Stopped` under every CPU's scheduler lock, and the call returns once that
-CPU has descheduled it and published its register save, at its next timer tick, at its
-preemption by an outranking thread at a return to user mode
+Upcalls). A thread running on another CPU is marked `Stopped` under its `sched_lock` and its
+resident CPU's scheduler lock, and the call returns once that CPU has descheduled it and published
+its register save, at its next timer tick, at its preemption by an outranking thread at a return
+to user mode
 ([scheduler.md § Wake Preemption](scheduler.md#wake-preemption)), or at the thread's own
 park or yield, or once an object teardown has committed `Exited` over it; the
 inter-processor interrupt sent to that CPU only forces a trap. A thread left `current` on a CPU that

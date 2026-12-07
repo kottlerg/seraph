@@ -849,11 +849,16 @@ pub struct ThreadControlBlock
     /// choice; it bounds no capacity.
     pub cpu_affinity: u32,
 
-    /// Soft affinity: the CPU this thread was last linked or dispatched on (hint
-    /// for `select_target_cpu` and the load balancer). Written by `schedule()` at
-    /// dispatch and requeue, and retargeted by every call that creates a run-queue
-    /// link (`enqueue_and_wake`, `enqueue_ready_thread`, `relocate_ready_thread`)
-    /// so it names the surviving link's CPU (#359). While the thread is `Running`
+    /// Residence: the CPU whose run queue links this thread, or where it is
+    /// `current` outside a switch-out window, and otherwise the CPU it was last
+    /// linked or dispatched on, which also seeds `select_target_cpu` and the load
+    /// balancer. The lifecycle commits lock this CPU's scheduler alone, so a link
+    /// made on another CPU's queue without writing it would escape them (R1 in
+    /// core/kernel/docs/scheduling-internals.md § `ThreadState` Transitions,
+    /// "Residence"). Written by `schedule()` at dispatch and requeue, and
+    /// retargeted by every call that creates a run-queue link (`enqueue_and_wake`,
+    /// `enqueue_ready_thread`, `relocate_ready_thread`) in the same `sched_lock`
+    /// hold, so it names the surviving link's CPU (#359). While the thread is `Running`
     /// it names the CPU whose dispatch marked it so, which `schedule()`'s
     /// outgoing-requeue guard reads to leave a `current` another CPU claimed.
     /// Owned by [`sched_lock`](Self::sched_lock), which each of those writers

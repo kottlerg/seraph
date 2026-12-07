@@ -17,7 +17,7 @@
 )]
 
 pub mod deadline_heap;
-pub mod expiry_buffer;
+pub mod expiry_carry;
 pub mod fpu_switch;
 pub(crate) mod hardlockup;
 pub mod hold;
@@ -2718,13 +2718,13 @@ unsafe fn tcb_of_sleep_node(node: *mut deadline_heap::DeadlineNode) -> *mut Thre
 }
 
 /// Most sleep-list entries one BSP tick pops ([`sleep_check_wakeups`]). The
-/// tick masks interrupts for at most `2 * SLEEP_WAKE_BATCH` expiries, the
-/// expiry buffer's capacity, carried from earlier ticks and newly popped
-/// together (each a cancel, with at most [`TIMER_SOURCE_TRIES`] tries of a
-/// source lock, and a wake), whatever the number of timed parks its callers
-/// set to expire by that tick.
-/// Entries past the batch stay listed, due, and leave at the next ticks, so a
-/// due wake waits one tick per batch ahead of it in deadline order.
+/// tick masks interrupts for at most this many new expiries and
+/// [`CARRY_RETRIES_PER_TICK`] carried ones (each a cancel, with at most
+/// [`TIMER_SOURCE_TRIES`] tries of a source lock, and a wake), whatever the
+/// number of timed parks its callers set to expire by that tick and however
+/// many are carried. Entries past the batch stay listed, due, and leave at the
+/// next ticks, so a due wake waits one tick per batch ahead of it in deadline
+/// order; carried expiries take no part of the batch.
 #[cfg(not(test))]
 const SLEEP_WAKE_BATCH: usize = 64;
 
@@ -2738,11 +2738,12 @@ const SLEEP_WAKE_BATCH: usize = 64;
 #[cfg(not(test))]
 static SLEEP_POP_HORIZON: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// Most try-locks of a timed park's source the timer's expiry makes per tick
-/// (`ipc::lock_bound_source_bounded`). The tick holds interrupts disabled, so
-/// a source that userspace keeps busy must not hold it: an expiry whose tries
-/// all meet a busy source stays in the expiry buffer and retries at the next
-/// tick (core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List
+/// Most try-locks of a timed park's source the timer's expiry of that park
+/// makes per tick (`ipc::lock_bound_source_bounded`, through
+/// `syscall::thread::cancel_for_timeout`). The tick holds interrupts disabled,
+/// so a source that userspace keeps busy must not hold it: an expiry whose
+/// tries all meet a busy source is carried ([`EXPIRY_CARRY`]) and retried at a
+/// later tick (core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List
 /// Invariants).
 #[cfg(not(test))]
 pub(crate) const TIMER_SOURCE_TRIES: u32 = 8;
@@ -2765,22 +2766,76 @@ struct SleepExpiry
     park_seq: u32,
 }
 
-/// Slots of the BSP timer's expiry buffer: one batch of carried expiries and
-/// one of new pops.
 #[cfg(not(test))]
-const SLEEP_EXPIRY_SLOTS: usize = 2 * SLEEP_WAKE_BATCH;
-
-/// The BSP timer's popped, unresolved expiries ([`expiry_buffer`]). Between
-/// ticks it holds only the timed IPC parks whose source stayed busy for
-/// [`TIMER_SOURCE_TRIES`]. Reached only by [`sleep_check_wakeups`], on the
-/// BSP's non-reentrant timer path, so it has one user at a time.
-#[cfg(not(test))]
-static mut SLEEP_EXPIRIES: expiry_buffer::ExpiryBuffer<SleepExpiry, SLEEP_EXPIRY_SLOTS> =
-    expiry_buffer::ExpiryBuffer::new(SleepExpiry {
+impl SleepExpiry
+{
+    /// No expiry; fills the unused slots of [`SLEEP_BATCH`].
+    const EMPTY: Self = Self {
         tcb: core::ptr::null_mut(),
         ipc_state: thread::IpcThreadState::None,
         park_seq: 0,
-    });
+    };
+}
+
+/// The entries the current BSP tick popped, in deadline order
+/// ([`sleep_check_wakeups`]). Reached only by that function, on the BSP's
+/// non-reentrant timer path, so it has one user at a time.
+#[cfg(not(test))]
+static mut SLEEP_BATCH: [SleepExpiry; SLEEP_WAKE_BATCH] = [SleepExpiry::EMPTY; SLEEP_WAKE_BATCH];
+
+/// Most carried expiries one BSP tick retries ([`EXPIRY_CARRY`]).
+#[cfg(not(test))]
+const CARRY_RETRIES_PER_TICK: usize = SLEEP_WAKE_BATCH;
+
+/// A thread in the timer's carry queue, linked through its
+/// `ThreadControlBlock::expiry_carry`.
+#[cfg(not(test))]
+#[derive(Clone, Copy, PartialEq)]
+struct CarriedTcb(*mut ThreadControlBlock);
+
+#[cfg(not(test))]
+impl expiry_carry::CarryLink for CarriedTcb
+{
+    const NULL: Self = Self(core::ptr::null_mut());
+
+    unsafe fn next(self) -> Self
+    {
+        // SAFETY: self names a live TCB (contract); expiry_carry is the BSP
+        // timer path's, which is the only caller.
+        Self(unsafe { (*self.0).expiry_carry.next })
+    }
+
+    unsafe fn set_next(self, next: Self)
+    {
+        // SAFETY: as for next.
+        unsafe { (*self.0).expiry_carry.next = next.0 };
+    }
+
+    unsafe fn queued(self) -> bool
+    {
+        // SAFETY: as for next.
+        unsafe { (*self.0).expiry_carry.queued }
+    }
+
+    unsafe fn mark_queued(self)
+    {
+        // SAFETY: as for next.
+        unsafe { (*self.0).expiry_carry.queued = true };
+    }
+
+    unsafe fn mark_unqueued(self)
+    {
+        // SAFETY: as for next.
+        unsafe { (*self.0).expiry_carry.queued = false };
+    }
+}
+
+/// The BSP timer's carried expiries ([`expiry_carry`]): the timed IPC parks
+/// whose source stayed busy for [`TIMER_SOURCE_TRIES`], each still popped and
+/// holding one expiry pin on its TCB. Reached only by [`sleep_check_wakeups`],
+/// on the BSP's non-reentrant timer path, so it has one user at a time.
+#[cfg(not(test))]
+static mut EXPIRY_CARRY: expiry_carry::CarryQueue<CarriedTcb> = expiry_carry::CarryQueue::new();
 
 /// Why [`sleep_list_add`] did not list the thread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2946,11 +3001,11 @@ pub unsafe fn expiry_pins_wait(tcb: *mut ThreadControlBlock)
 /// Check sleeping threads and wake any whose deadline has passed.
 ///
 /// Called from `timer_tick()` on the BSP. Pops the expired minimum entries
-/// into the expiry buffer ([`SLEEP_EXPIRIES`]) under the sleep list lock,
-/// at most [`SLEEP_WAKE_BATCH`] of them and never more than its free slots,
-/// clearing each `sleep_deadline` there; then, after releasing the lock,
-/// resolves every buffered expiry in order, those carried from earlier ticks
-/// first. Entries the pop left stay listed for the next tick, and the pop
+/// into [`SLEEP_BATCH`] under the sleep list lock, at most
+/// [`SLEEP_WAKE_BATCH`] of them, clearing each `sleep_deadline` there; then,
+/// after releasing the lock, retries at most [`CARRY_RETRIES_PER_TICK`]
+/// carried expiries ([`EXPIRY_CARRY`]), oldest first, and resolves this
+/// pop's. Entries the pop left stay listed for the next tick, and the pop
 /// records how far it reached in [`SLEEP_POP_HORIZON`].
 ///
 /// A popped entry is a plain sleeper (`ipc_state == None`), claimed at the
@@ -2960,20 +3015,22 @@ pub unsafe fn expiry_pins_wait(tcb: *mut ThreadControlBlock)
 /// cancel reaches the source only through the binding it re-reads under the
 /// thread's `sched_lock`, so no snapshot holds a source pointer; the pop pins
 /// the thread's TCB until the expiry resolves. A cancel whose source stayed
-/// busy for [`TIMER_SOURCE_TRIES`] stays buffered, pinned, and is retried at
-/// the next tick, so one tick's work is bounded whatever userspace does to a
-/// source. Every other claimer of a listed park removes its entry, so no other
-/// binding can be popped (core/kernel/docs/thread-lifecycle-and-sleep.md
-/// § Sleep List Invariants).
+/// busy for [`TIMER_SOURCE_TRIES`] is carried, popped and pinned, to a later
+/// tick. The carry queue has no capacity to fill and a tick retries a fixed
+/// number of its entries, so one tick's work is bounded whatever userspace
+/// does to a source, and the pop takes its full batch whatever is carried.
+/// Every other claimer of a listed park removes its entry, so no other binding
+/// can be popped (core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List
+/// Invariants).
 #[cfg(not(test))]
 pub fn sleep_check_wakeups()
 {
     let now = crate::arch::current::timer::current_tick();
 
-    // SAFETY: SLEEP_EXPIRIES is reached only here, on the BSP's non-reentrant
+    // SAFETY: SLEEP_BATCH is reached only here, on the BSP's non-reentrant
     // timer path, so this is its only reference.
-    let expiries = unsafe { &mut *core::ptr::addr_of_mut!(SLEEP_EXPIRIES) };
-    let budget = expiries.pop_budget(SLEEP_WAKE_BATCH);
+    let batch = unsafe { &mut *core::ptr::addr_of_mut!(SLEEP_BATCH) };
+    let mut popped = 0usize;
 
     // SAFETY: lock serialises all sleep list access.
     let saved = unsafe { SLEEP_LIST_LOCK.lock_raw() };
@@ -3067,32 +3124,104 @@ pub fn sleep_check_wakeups()
                 park_seq,
             }
         };
-        let pushed = expiries.push(expiry);
-        debug_assert!(
-            pushed,
-            "sleep_check_wakeups: a pop past the buffer's free slots"
-        );
+        // The pop takes at most SLEEP_WAKE_BATCH entries, one per slot.
+        if let Some(slot) = batch.get_mut(popped)
+        {
+            *slot = expiry;
+            popped = popped.saturating_add(1);
+        }
     };
-    // At most `budget` entries leave the list per tick, so this hold and the
-    // expiries below are bounded whatever the number of sleepers due; the
-    // rest stay listed, due, for the next tick.
+    // At most SLEEP_WAKE_BATCH entries leave the list per tick, so this hold
+    // and the expiries below are bounded whatever the number of sleepers due;
+    // the rest stay listed, due, for the next tick.
     // SAFETY: SLEEP_LIST_LOCK is held, and `take` changes no heap link.
-    let horizon = unsafe { heap.pop_expired(now, budget, take) };
+    let horizon = unsafe { heap.pop_expired(now, SLEEP_WAKE_BATCH, take) };
     SLEEP_POP_HORIZON.store(horizon, core::sync::atomic::Ordering::Relaxed);
 
     // SAFETY: paired with lock_raw above.
     unsafe { SLEEP_LIST_LOCK.unlock_raw(saved) };
 
-    // Resolve every buffered expiry: the carried ones first, then this pop's.
-    // A kept one stays popped and pinned for the next tick.
-    expiries.resolve(resolve_expiry);
+    // SAFETY: EXPIRY_CARRY is reached only here, on the BSP's non-reentrant
+    // timer path, so this is its only reference.
+    let carry = unsafe { &mut *core::ptr::addr_of_mut!(EXPIRY_CARRY) };
+    retry_carried(carry);
+    for &expiry in batch.iter().take(popped)
+    {
+        if resolve_expiry(expiry)
+        {
+            carry_expiry(carry, expiry);
+        }
+    }
 }
 
-/// Resolve one buffered expiry of [`sleep_check_wakeups`]: claim and wake a
-/// plain sleeper, or expire a timed IPC park as a cancel and wake it on a win,
-/// then drop the expiry's pin. Returns true, keeping the expiry and its pin
-/// for the next tick, when the park's source stayed busy for
-/// [`TIMER_SOURCE_TRIES`].
+/// Retry the oldest carried expiries of [`sleep_check_wakeups`], at most
+/// [`CARRY_RETRIES_PER_TICK`] of them. One still contended goes back to the
+/// queue's tail, so every carried expiry is retried within
+/// `ceil(len / CARRY_RETRIES_PER_TICK)` ticks of its last try.
+#[cfg(not(test))]
+fn retry_carried(carry: &mut expiry_carry::CarryQueue<CarriedTcb>)
+{
+    let retries = carry.len().min(CARRY_RETRIES_PER_TICK);
+    for _ in 0..retries
+    {
+        // SAFETY: every queued TCB holds an expiry pin, so it is live.
+        let Some(carried) = (unsafe { carry.pop_front() })
+        else
+        {
+            break;
+        };
+        // SAFETY: carried.0 is pinned (above); its expiry_carry is this
+        // path's.
+        let snapshot = unsafe { (*carried.0).expiry_carry };
+        let expiry = SleepExpiry {
+            tcb: carried.0,
+            ipc_state: snapshot.ipc_state,
+            park_seq: snapshot.park_seq,
+        };
+        if resolve_expiry(expiry)
+        {
+            // SAFETY: still pinned (resolve_expiry kept its pin), and not
+            // queued (popped above).
+            let requeued = unsafe { carry.push_back(carried) };
+            debug_assert!(requeued, "retry_carried: a popped carry still queued");
+        }
+    }
+}
+
+/// Carry `expiry`, a park this tick popped whose source stayed busy, to a
+/// later tick: record its snapshot in its TCB and queue the TCB, which keeps
+/// the pin the pop took. A TCB already queued carries an earlier park, which
+/// is no longer the thread's (a thread is in one park at a time, and this pop
+/// is of a park listed after that one's pop), so that park's retry could only
+/// lose: its snapshot is replaced, and the pin it held is dropped, the TCB
+/// staying pinned by this expiry's.
+#[cfg(not(test))]
+fn carry_expiry(carry: &mut expiry_carry::CarryQueue<CarriedTcb>, expiry: SleepExpiry)
+{
+    let tcb = expiry.tcb;
+    // SAFETY: tcb is kept allocated by this expiry's pin; its expiry_carry is
+    // the BSP timer path's, which is this caller.
+    let slot = unsafe { &mut (*tcb).expiry_carry };
+    slot.ipc_state = expiry.ipc_state;
+    slot.park_seq = expiry.park_seq;
+    // SAFETY: tcb is pinned (above), and every queued TCB holds a pin.
+    if !unsafe { carry.push_back(CarriedTcb(tcb)) }
+    {
+        // SAFETY: tcb stays pinned by this expiry's pin after this drop of
+        // the earlier one's. Release, as every pin drop.
+        unsafe {
+            (*tcb)
+                .expiry_pins
+                .fetch_sub(1, core::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+/// Resolve one expiry of [`sleep_check_wakeups`], carried or newly popped:
+/// claim and wake a plain sleeper, or expire a timed IPC park as a cancel and
+/// wake it on a win, then drop the expiry's pin. Returns true, keeping the pin,
+/// when the park's source stayed busy for [`TIMER_SOURCE_TRIES`]; the caller
+/// then carries the expiry ([`EXPIRY_CARRY`]).
 #[cfg(not(test))]
 fn resolve_expiry(
     SleepExpiry {
@@ -3427,6 +3556,7 @@ fn idle_tcb(cpu: usize, stack_top: u64) -> ThreadControlBlock
         sleep_deadline: core::sync::atomic::AtomicU64::new(0),
         sleep_node: crate::sched::deadline_heap::DeadlineNode::new(),
         expiry_pins: core::sync::atomic::AtomicU32::new(0),
+        expiry_carry: crate::sched::thread::ExpiryCarry::EMPTY,
         extended: thread::ExtendedState::empty(),
         // Idle TCBs stay off the registry: they bind no CSpace
         // or address space (null above), so the object-teardown

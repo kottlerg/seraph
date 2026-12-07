@@ -1387,6 +1387,7 @@ pub fn sys_cap_create_thread(tf: UserFrame) -> Result<u64, SyscallError>
                 sleep_deadline: core::sync::atomic::AtomicU64::new(0),
                 sleep_node: crate::sched::deadline_heap::DeadlineNode::new(),
                 expiry_pins: core::sync::atomic::AtomicU32::new(0),
+                expiry_carry: crate::sched::thread::ExpiryCarry::EMPTY,
                 extended: crate::sched::thread::ExtendedState::from_raw(extended_area),
                 registry: crate::sched::registry_list::RegistryLinks::new(),
                 idle_halts_mark_cpu: core::sync::atomic::AtomicU32::new(

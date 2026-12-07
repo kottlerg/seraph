@@ -410,7 +410,7 @@ These race fixes are independent of the lock and landed in the same migration
   plain sleeper left a dangling pointer the next timer tick dereferenced), placed
   OUTSIDE the commit's lock hold (no `sched.lock`→`SLEEP_LIST_LOCK` order edge). And
   `sleep_check_wakeups` SNAPSHOTS `(ipc_state, park_seq)` under
-  `SLEEP_LIST_LOCK` at pop (into the BSP's expiry buffer), claiming a plain sleeper
+  `SLEEP_LIST_LOCK` at pop (into the BSP tick's batch), claiming a plain sleeper
   with `wake_in_flight = 1` there so dealloc's existing gate covers an
   already-popped timer wake; the IPC arms claim through the park cancel
   (`cancel_for_timeout`) at the win, and the per-entry claim never dereferences a

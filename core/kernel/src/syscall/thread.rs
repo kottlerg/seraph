@@ -1005,13 +1005,23 @@ pub(crate) unsafe fn cancel_for_timeout(
     // A call's send park can turn into its reply park between the first hold
     // and the source lock (a receive rebinds it under ep.lock), which loses
     // the send arm's unlink while the episode goes on; the second pass claims
-    // the reply park. A call rebinds once, so two passes suffice; any other
-    // loss means another claimant ended the episode, and the second pass
-    // loses too.
-    for _ in 0..2
+    // the reply park. A call rebinds once, so two passes suffice. The second
+    // pass claims only a reply park, which takes no source lock, so the
+    // expiry tries a source at most TIMER_SOURCE_TRIES times; any other loss
+    // means another claimant owns the episode.
+    for reply_only in [false, true]
     {
         // SAFETY: this fn's contract is cancel_park's.
-        match unsafe { cancel_park(tcb, CancelMode::Timeout { popped, park_seq }) }
+        match unsafe {
+            cancel_park(
+                tcb,
+                CancelMode::Timeout {
+                    popped,
+                    park_seq,
+                    reply_only,
+                },
+            )
+        }
         {
             CancelOutcome::Lost =>
             {}
@@ -1094,6 +1104,9 @@ enum CancelMode
     {
         popped: crate::sched::thread::IpcThreadState,
         park_seq: u32,
+        /// Claim only a call's reply park, which takes no source lock: the
+        /// second pass of [`cancel_for_timeout`].
+        reply_only: bool,
     },
 }
 
@@ -1274,10 +1287,15 @@ unsafe fn cancel_park(
             // SAFETY: tcb is valid and its sched_lock is held.
             !unsafe { upcall_may_cancel(tcb, snap.0) }
         }
-        CancelMode::Timeout { popped, park_seq } =>
+        CancelMode::Timeout {
+            popped,
+            park_seq,
+            reply_only,
+        } =>
         {
-            // SAFETY: tcb is valid and its sched_lock is held.
-            !unsafe { timeout_may_cancel(tcb, (snap.0, snap.2), popped, park_seq) }
+            (reply_only && snap.0 != crate::sched::thread::IpcThreadState::BlockedOnReply)
+                // SAFETY: tcb is valid and its sched_lock is held.
+                || !unsafe { timeout_may_cancel(tcb, (snap.0, snap.2), popped, park_seq) }
         }
     };
     if blocked && !refused && snap.0 == IpcThreadState::None

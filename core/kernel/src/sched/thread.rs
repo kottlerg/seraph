@@ -756,6 +756,35 @@ pub unsafe fn consume_park_cancel(tcb: *mut ThreadControlBlock) -> ParkCancel
     }
 }
 
+// ── Carried timer expiry ──────────────────────────────────────────────────────
+
+/// A thread's carried sleep-timer expiry (`ThreadControlBlock::expiry_carry`):
+/// the popped park's snapshot, which the timer's retry claims against, and
+/// the thread's link in the timer's carry queue (`sched::expiry_carry`).
+#[derive(Clone, Copy)]
+pub struct ExpiryCarry
+{
+    /// Next thread of the carry queue, or null at its tail.
+    pub next: *mut ThreadControlBlock,
+    /// Whether the thread is in the carry queue.
+    pub queued: bool,
+    /// The carried park's IPC state, as the pop snapshotted it.
+    pub ipc_state: IpcThreadState,
+    /// The carried park's `park_seq`, as the pop snapshotted it.
+    pub park_seq: u32,
+}
+
+impl ExpiryCarry
+{
+    /// Not carried.
+    pub const EMPTY: Self = Self {
+        next: core::ptr::null_mut(),
+        queued: false,
+        ipc_state: IpcThreadState::None,
+        park_seq: 0,
+    };
+}
+
 // ── ThreadControlBlock ────────────────────────────────────────────────────────
 
 /// Per-thread kernel state.
@@ -1479,6 +1508,17 @@ pub struct ThreadControlBlock
     /// hold one. See core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List
     /// Invariants.
     pub expiry_pins: core::sync::atomic::AtomicU32,
+    /// The sleep-list timer's carried expiry of this thread: the snapshot of
+    /// a popped timed IPC park whose source stayed busy for the timer's
+    /// bounded tries, and the thread's link in the timer's carry queue
+    /// (`sched::expiry_carry`). Written and read only by the BSP's timer path
+    /// (`sched::sleep_check_wakeups`), which is non-reentrant, so it is a
+    /// bare field (the single-owner exception of docs/coding-standards.md
+    /// § Concurrency). While queued it holds one of [`Self::expiry_pins`],
+    /// which keeps this TCB allocated, and the pin's Release drop follows the
+    /// timer's last write here. See core/kernel/docs/thread-lifecycle-and-sleep.md
+    /// § Sleep List Invariants.
+    pub expiry_carry: ExpiryCarry,
 
     // === FPU / SIMD / Vector extended state ===
     /// Per-thread extended-state save area and the CPU that last loaded it

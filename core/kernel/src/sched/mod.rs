@@ -1745,9 +1745,9 @@ fn ap_silence_check(cpu_count: usize)
 
 /// AP side of the heartbeat cross-check, called from `timer_tick` on every
 /// non-BSP CPU: if the BSP's heartbeat is silent past the grace window, dump
-/// from here. A wedged BSP kills every BSP-hosted detector, and the expiry of
-/// its own CPU's sleepers, at once — total silence — so this is the only
-/// detector that can name that state (#375). As in `ap_silence_check`, the
+/// from here. A wedged BSP stops every BSP-hosted detector, and the expiry of
+/// its own CPU's sleepers, at once, so this is the only detector that can
+/// name that state (#375). As in `ap_silence_check`, the
 /// silent CPU prints its own frame first where the architecture can.
 #[cfg(not(test))]
 fn bsp_stall_check(own_heartbeat: u64)

@@ -1059,6 +1059,8 @@ through its drain until a teardown commits `Exited` over it (see
 [thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md#dealloc_objectthread-drain-protocol)
 § `dealloc_object(Thread)` Drain Protocol, invariant 3, and
 [§ `sys_thread_stop` Cross-CPU Stop Protocol](thread-lifecycle-and-sleep.md#sys_thread_stop-cross-cpu-stop-protocol)).
+The expiry of the halted CPU's own sleep list ends with it, so no timeout of a thread that slept on
+that CPU wakes, as for the BSP above.
 
 ---
 

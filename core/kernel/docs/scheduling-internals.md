@@ -17,7 +17,7 @@ concurrency claims any of them makes:
 |---|---|
 | [scheduler.md](scheduler.md) | Scheduling algorithm: priority levels, the strict-priority (RT) and fair classes, FIFO-within-run-queue, time-slice policy, SMT topology preference, hard/soft affinity, idle-thread role, preemption decisions. |
 | [ipc-internals.md](ipc-internals.md) | IPC primitive object layouts, syscall paths (call/reply/recv/send/wait/post), message copy mechanism, recipient wake via `enqueue_and_wake` and the direct switch to a passed thread. |
-| [thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md) | Sleep-list storage and BSP-servicing model, the bounded expiry of a timed park and its TCB pin, lifecycle-syscall state-machine table, `dealloc_object(Thread)` cross-CPU drain protocol, the `BlockedOnReply` reply-slot claim protocol (every publisher and claimant of `reply_tcb`). |
+| [thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md) | Per-CPU sleep-list storage and servicing model, the bounded expiry of a timed park and its TCB pin, lifecycle-syscall state-machine table, `dealloc_object(Thread)` cross-CPU drain protocol, the `BlockedOnReply` reply-slot claim protocol (every publisher and claimant of `reply_tcb`). |
 | **This document** | Lock hierarchy, cross-CPU TCB ownership, wake protocol invariants, BSP boot transient, IPI taxonomy, atomic ordering invariants, ThreadState transition table, process-death and parked-thread protocol. |
 
 Where a sibling doc currently states a cross-cutting concurrency rule, this document is
@@ -2616,14 +2616,14 @@ convert to a tick (`timer::tick_at`), so a park pays no division.
 the per-CPU `CPU_DIAG` slab) with `timer::current_tick()` on each `timer_tick` entry (`current_tick`
 derives from a globally consistent counter on both arches — TSC / `time` CSR — so cross-CPU age
 comparison is sound). Each AP compares the BSP's stamp against its own (`bsp_stall_check`): a BSP
-wedged interrupts-off kills the sleep-list waker and every BSP-hosted detector at once — total
-silence — so the AP-side check is the only detector that can name that state (#375). Symmetrically
-the BSP scans AP stamps (`ap_silence_check`) and fires on an AP silent past the grace window. Each
-of its scans, one per `DETECTOR_SCAN_INTERVAL_MS`, reads one window of a sweep of the APs
-(`sweep_window`, at most 128 APs), so in a boot of n CPUs a silent AP is named at most
-ceil((n - 1) / 128) scans, ceil((n - 1) / 128) * 0.5 s, after its grace runs out: one scan up to 129
-CPUs, as a scan of every AP would, and 32 s at the 8192-CPU ceiling, where the grace is 512 s. Both
-checks defer to an in-flight TLB shootdown, as below.
+wedged interrupts-off stops every BSP-hosted detector and the expiry of its own sleep list at once,
+while the other CPUs keep expiring theirs, so the AP-side check is the only detector that can name
+that state (#375). Symmetrically the BSP scans AP stamps (`ap_silence_check`) and fires on an AP
+silent past the grace window. Each of its scans, one per `DETECTOR_SCAN_INTERVAL_MS`, reads one
+window of a sweep of the APs (`sweep_window`, at most 128 APs), so in a boot of n CPUs a silent AP
+is named at most ceil((n - 1) / 128) scans, ceil((n - 1) / 128) * 0.5 s, after its grace runs out:
+one scan up to 129 CPUs, as a scan of every AP would, and 32 s at the 8192-CPU ceiling, where the
+grace is 512 s. Both checks defer to an in-flight TLB shootdown, as below.
 
 The observer's report would show only its own state, so before it prints, once it holds the latch,
 it has the silent CPU print its own frame (`arch::current::interrupts::dump_remote_frame`). On

@@ -340,10 +340,10 @@ pub struct EnqueueBreadcrumb
     pub cpu: u32,
     /// `ipc_state` observed at the prior enqueue.
     pub ipc_state: IpcThreadState,
-    /// `preferred_cpu` observed at the prior enqueue, captured before that
+    /// `resident_cpu` observed at the prior enqueue, captured before that
     /// link's post-link retarget — i.e. the thread's home as of the link
     /// *before* the prior one, pinning where a double-linked TCB came from.
-    pub preferred_cpu: u32,
+    pub resident_cpu: u32,
 }
 
 // ── Placement counters ────────────────────────────────────────────────────────
@@ -365,7 +365,7 @@ pub struct PlacementCounts
     pub remote_wakes: core::sync::atomic::AtomicU32,
     /// Remote wakes that found their CPU running its idle thread.
     pub idle_wakes: core::sync::atomic::AtomicU32,
-    /// Wakes that linked the thread on a CPU other than its `preferred_cpu`.
+    /// Wakes that linked the thread on a CPU other than its `resident_cpu`.
     pub wake_moves: core::sync::atomic::AtomicU32,
     /// Load-balancer pulls and RT pushes that moved the thread to another CPU.
     pub pulls: core::sync::atomic::AtomicU32,
@@ -849,16 +849,21 @@ pub struct ThreadControlBlock
     /// choice; it bounds no capacity.
     pub cpu_affinity: u32,
 
-    /// Soft affinity: the CPU this thread was last linked or dispatched on (hint
-    /// for `select_target_cpu` and the load balancer). Written by `schedule()` at
-    /// dispatch and requeue, and retargeted by every call that creates a run-queue
-    /// link (`enqueue_and_wake`, `enqueue_ready_thread`, `relocate_ready_thread`)
-    /// so it names the surviving link's CPU (#359). While the thread is `Running`
+    /// Residence: the CPU whose run queue links this thread, or where it is
+    /// `current` outside a switch-out window, and otherwise the CPU it was last
+    /// linked or dispatched on, which also seeds `select_target_cpu` and the load
+    /// balancer. The lifecycle commits lock this CPU's scheduler alone, so a link
+    /// made on another CPU's queue without writing it would escape them (R1 in
+    /// core/kernel/docs/scheduling-internals.md § `ThreadState` Transitions,
+    /// "Residence"). Written by `schedule()` at dispatch and requeue, and
+    /// retargeted by every call that creates a run-queue link (`enqueue_and_wake`,
+    /// `enqueue_ready_thread`, `relocate_ready_thread`) in the same `sched_lock`
+    /// hold, so it names the surviving link's CPU (#359). While the thread is `Running`
     /// it names the CPU whose dispatch marked it so, which `schedule()`'s
     /// outgoing-requeue guard reads to leave a `current` another CPU claimed.
     /// Owned by [`sched_lock`](Self::sched_lock), which each of those writers
     /// holds.
-    pub preferred_cpu: u32,
+    pub resident_cpu: u32,
 
     /// How wakes and the load balancer placed this thread
     /// ([`PlacementCounts`]). Each counter of a link is written under
@@ -921,7 +926,7 @@ pub struct ThreadControlBlock
     pub last_enqueue: Option<EnqueueBreadcrumb>,
 
     /// Authoritative serializer for this TCB's Scheduling field group (`state`,
-    /// `ipc_state`, `preferred_cpu`, `blocked_on_object`, `wake_pending`,
+    /// `ipc_state`, `resident_cpu`, `blocked_on_object`, `wake_pending`,
     /// `park_seq`, `start_seq`), keyed on the TCB itself rather than on
     /// whichever run queue links it. The group's run-queue list structure
     /// (`queued_on`, `run_queue_next`) is serialised by the linking CPU's
@@ -968,7 +973,7 @@ pub struct ThreadControlBlock
     pub park_seq: core::sync::atomic::AtomicU32,
 
     /// Start generation: advanced under [`sched_lock`](Self::sched_lock) by
-    /// each `SYS_THREAD_START` `Ready` commit (`start_under_all_locks`). The
+    /// each `SYS_THREAD_START` `Ready` commit (`commit_start`). The
     /// start then links the thread only if the generation is unchanged and the
     /// thread still `Ready`, so a stop (and any restart) landing between its
     /// commit and its link supersedes it instead of being overwritten by a
@@ -1442,9 +1447,9 @@ pub struct ThreadControlBlock
     /// Acquire loads after its wait-object unlink and before `retype_free`, so
     /// a thread claimed for wake is not freed under the in-flight wake (the
     /// wake-side analogue of `context_saved`); and the settle loop of
-    /// `SYS_THREAD_START` (`sched::start_under_all_locks`), whose Relaxed
+    /// `SYS_THREAD_START` (`sched::commit_start`), whose Relaxed
     /// loads hold the target's `sched_lock` (and, for the commit's re-check,
-    /// every CPU lock), so a restart does not race a late wake. See
+    /// its resident CPU's lock), so a restart does not race a late wake. See
     /// core/kernel/docs/scheduling-internals.md § Cross-CPU TCB Ownership.
     pub wake_in_flight: core::sync::atomic::AtomicU32,
 
@@ -1471,7 +1476,9 @@ pub struct ThreadControlBlock
     /// Exit reason recorded by the kernel at the moment this thread became
     /// `Exited`, in the same hold as that commit (`exit_current`, under the
     /// thread's `sched_lock` and its CPU's scheduler lock, or
-    /// `commit_cancelling_park` for object teardown, under every CPU's lock): by `sys_exit` (`SYS_THREAD_EXIT`, clean exit, value `0`),
+    /// `commit_cancelling_park` for object teardown, under the `sched_lock` and
+    /// its resident CPU's lock): by `sys_exit` (`SYS_THREAD_EXIT`, clean exit,
+    /// value `0`),
     /// by `sys_aspace_exit` (`encode_exit_code(arg0)`, a voluntary code in
     /// `[0, EXIT_FAULT_BASE)`), by the architecture fault handlers (value
     /// `EXIT_FAULT_BASE + vector`) and the run-limit end (`EXIT_RUN_LIMIT`)
@@ -1485,11 +1492,11 @@ pub struct ThreadControlBlock
     /// userspace process managers can answer "did this thread die, and with
     /// what reason?" without racing the userspace death-event drain.
     ///
-    /// Owned by the all-locks hold of the `Exited` commit: every write holds
-    /// [`sched_lock`](Self::sched_lock) and every CPU's `scheduler.lock`, so a
-    /// reader holds either one of them (`CAP_INFO_THREAD_STATE` the local
-    /// CPU's `scheduler.lock`, `sys_thread_bind_notification` `sched_lock`; the
-    /// Death observers row).
+    /// Owned by the hold of the `Exited` commit: every write holds
+    /// [`sched_lock`](Self::sched_lock) (and the resident CPU's
+    /// `scheduler.lock`, for a thread with a residence), so a reader holds
+    /// `sched_lock` (`CAP_INFO_THREAD_STATE`, `sys_thread_bind_notification`;
+    /// the Death observers row).
     pub exit_reason: u64,
 
     // === Sleep ===

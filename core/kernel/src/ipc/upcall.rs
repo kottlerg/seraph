@@ -92,12 +92,12 @@ pub unsafe fn post(
             (*target).upcall_pending.store(true, Ordering::Release);
             None
         };
-        // A `Running` thread is `current` on the CPU `preferred_cpu` names,
+        // A `Running` thread is `current` on the CPU `resident_cpu` names,
         // which the dispatch wrote under this lock; any other thread is
         // `current` nowhere, and its dispatch, under this lock, reads the
         // pending upcall and posts it (`sched::schedule`).
         let running_on =
-            ((*target).state == ThreadState::Running).then(|| (*target).preferred_cpu as usize);
+            ((*target).state == ThreadState::Running).then(|| (*target).resident_cpu as usize);
         (
             refusal,
             (*target).upcall_masked.load(Ordering::Relaxed),
@@ -119,7 +119,7 @@ pub unsafe fn post(
         {
             crate::percpu::return_work::UPCALL_SYSCALL
         };
-        // SAFETY: preferred_cpu of a Running thread names an online CPU.
+        // SAFETY: resident_cpu of a Running thread names an online CPU.
         unsafe { crate::percpu::post_return_work_to(cpu, bit) };
     }
     // SAFETY: paired with the lock_raw above.
@@ -164,7 +164,7 @@ pub unsafe fn post(
         if let Some(cpu) = running_on
             && cpu != crate::arch::current::cpu::current_cpu() as usize
         {
-            // SAFETY: preferred_cpu of a Running thread names an online CPU.
+            // SAFETY: resident_cpu of a Running thread names an online CPU.
             unsafe { crate::sched::prod_remote_cpu(cpu) };
         }
     }

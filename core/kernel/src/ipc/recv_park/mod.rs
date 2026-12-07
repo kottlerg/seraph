@@ -838,6 +838,14 @@ impl RecvQueue
     /// holder takes its receiver from the slot as well; the record stays in
     /// transit until the CPU's publish.
     ///
+    /// `send` is the endpoint's send queue, which is empty when an untaken
+    /// transit is linked, as a debug build checks: a call that queued after
+    /// the receiver's publish took the record in its scan, and one queued
+    /// before it made the receiver withdraw its record
+    /// (core/kernel/docs/ipc-internals.md § Wait Queues). A record a lock
+    /// holder took is not linked, and calls that found no receiver since that
+    /// take may be queued.
+    ///
     /// # Safety
     /// The caller is `table`'s CPU, with interrupts off, and holds the lock of
     /// this queue's endpoint; the record names this queue.
@@ -847,6 +855,7 @@ impl RecvQueue
         index: usize,
         stamp: u64,
         receiver: *mut ThreadControlBlock,
+        send: &WaitQueue,
     ) -> bool
     {
         let held = table.slot(index).stamp.load(Acquire);
@@ -858,6 +867,10 @@ impl RecvQueue
             );
             return false;
         }
+        debug_assert!(
+            send.is_empty(),
+            "RecvQueue::link_evicted: an untaken transit is linked beside a queued caller"
+        );
         // SAFETY: the untaken transit keeps receiver parked and unclaimed, on
         // no queue; the lock is held (contract).
         unsafe { self.push(receiver) };
@@ -1020,7 +1033,7 @@ mod tests
 {
     use core::sync::atomic::AtomicU8;
 
-    use super::{ParkChoice, RecvParkTable, RecvQueue, recv_park_hint_bytes};
+    use super::{ParkChoice, RecvParkTable, RecvQueue, WaitQueue, recv_park_hint_bytes};
     use crate::sched::MAX_CPUS;
     use crate::sched::thread::ThreadControlBlock;
 
@@ -1044,6 +1057,8 @@ mod tests
     {
         tcbs: Vec<*mut ThreadControlBlock>,
         queues: Vec<RecvQueue>,
+        /// The send queue of each receive queue's endpoint.
+        sends: Vec<WaitQueue>,
         hints: Vec<Vec<AtomicU8>>,
         tables: Vec<RecvParkTable>,
         base: usize,
@@ -1065,6 +1080,7 @@ mod tests
                     })
                     .collect(),
                 queues: (0..queues).map(|_| RecvQueue::new()).collect(),
+                sends: (0..queues).map(|_| WaitQueue::new()).collect(),
                 hints: (0..queues)
                     .map(|_| {
                         (0..recv_park_hint_bytes(cpu_count))
@@ -1124,7 +1140,13 @@ mod tests
                             .expect("an evicted record names a fixture queue");
                         // SAFETY: the record is this table's transit, naming q2.
                         let linked = unsafe {
-                            self.queues[q2].link_evicted(&self.tables[cpu], index, stamp, evicted)
+                            self.queues[q2].link_evicted(
+                                &self.tables[cpu],
+                                index,
+                                stamp,
+                                evicted,
+                                &self.sends[q2],
+                            )
                         };
                         assert!(linked);
                     }
@@ -1222,6 +1244,28 @@ mod tests
         {
             super::hint_of(&self.hints[q], self.base + cpu)
         }
+
+        /// Queue TCB `t` as a caller on the send queue of `q`'s endpoint, as
+        /// a call that finds no receiver does.
+        fn queue_caller(&mut self, q: usize, t: usize)
+        {
+            let tcb = self.tcbs[t];
+            // SAFETY: tcb is a live fixture TCB on no queue.
+            unsafe { self.sends[q].push(tcb) };
+        }
+
+        /// The eviction's link of TCB `t`, the receiver of the record
+        /// `stamp` that table `cpu` put in transit in slot `index`, to `q`.
+        fn link_evicted(&mut self, q: usize, cpu: usize, index: usize, stamp: u64, t: usize)
+        -> bool
+        {
+            let tcb = self.tcbs[t];
+            // SAFETY: the test's thread stands for the table's CPU, holding
+            // the lock of q's endpoint; the record names q.
+            unsafe {
+                self.queues[q].link_evicted(&self.tables[cpu], index, stamp, tcb, &self.sends[q])
+            }
+        }
     }
 
     impl Drop for Fixture
@@ -1231,6 +1275,9 @@ mod tests
             for q in 0..self.queues.len()
             {
                 while self.pop(q).is_some()
+                {}
+                // SAFETY: the test's thread stands for the lock holder.
+                while !unsafe { self.sends[q].pop() }.is_null()
                 {}
             }
             for &tcb in &self.tcbs
@@ -1443,8 +1490,8 @@ mod tests
         assert!(f.remove(0, 0));
         assert!(!f.has_parked(0));
         assert_eq!(f.claim(0), None);
-        // SAFETY: the record is table 0's transit, naming queue 0.
-        assert!(!unsafe { f.queues[0].link_evicted(&f.tables[0], index, 1, evicted) });
+        assert_eq!(evicted, f.tcbs[0]);
+        assert!(!f.link_evicted(0, 0, index, 1, 0));
         assert!(f.queues[0].is_empty());
         // The parker's publish ends the transit.
         let key1 = f.key(1);
@@ -1462,8 +1509,37 @@ mod tests
         let index = f.hint(0, 0).unwrap();
         assert!(f.tables[0].evict(index, 1).is_some());
         assert_eq!(f.claim(0), Some(0));
-        // SAFETY: as in the test above.
-        assert!(!unsafe { f.queues[0].link_evicted(&f.tables[0], index, 1, f.tcbs[0]) });
+        assert!(!f.link_evicted(0, 0, index, 1, 0));
+    }
+
+    #[test]
+    fn an_eviction_links_nothing_beside_a_caller_queued_after_a_lock_holder_took_its_record()
+    {
+        let mut f = Fixture::new(2, 1, 1, 0);
+        f.park(0, 0, 0);
+        let index = f.hint(0, 0).unwrap();
+        assert!(f.tables[0].evict(index, 1).is_some());
+        // Before the evicting CPU takes the endpoint's lock, one call under it
+        // takes the receiver in transit, and the next finds no receiver and
+        // queues as a sender.
+        assert_eq!(f.claim(0), Some(0));
+        assert_eq!(f.claim(0), None);
+        f.queue_caller(0, 1);
+        assert!(!f.link_evicted(0, 0, index, 1, 0));
+        assert!(f.queues[0].is_empty());
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "an untaken transit is linked beside a queued caller")]
+    fn a_debug_build_refuses_an_untaken_transit_linked_beside_a_queued_caller()
+    {
+        let mut f = Fixture::new(2, 1, 1, 0);
+        f.park(0, 0, 0);
+        let index = f.hint(0, 0).unwrap();
+        assert!(f.tables[0].evict(index, 1).is_some());
+        f.queue_caller(0, 1);
+        let _ = f.link_evicted(0, 0, index, 1, 0);
     }
 
     #[test]
@@ -1473,8 +1549,7 @@ mod tests
         f.park(0, 0, 0);
         let index = f.hint(0, 0).unwrap();
         assert!(f.tables[0].evict(index, 1).is_some());
-        // SAFETY: as in the tests above.
-        assert!(unsafe { f.queues[0].link_evicted(&f.tables[0], index, 1, f.tcbs[0]) });
+        assert!(f.link_evicted(0, 0, index, 1, 0));
         assert!(f.remove(0, 0));
         assert!(f.queues[0].is_empty());
     }

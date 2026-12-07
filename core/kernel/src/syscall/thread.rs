@@ -273,9 +273,9 @@ pub fn sys_thread_start(tf: UserFrame) -> Result<u64, SyscallError>
 
     // A thread stopped while Running may still be `current` on a remote
     // CPU, or owed a wake by a waker that claimed its park before the stop;
-    // start_under_all_locks waits for both to settle and commits `Ready`
-    // under the all-CPU locks only if the target is still `Created` or
-    // `Stopped`, off every CPU, and owed no wake (see
+    // commit_start waits for both to settle and commits `Ready`
+    // under its `sched_lock` and its resident CPU's lock only if the target is
+    // still `Created` or `Stopped`, off every CPU, and owed no wake (see
     // core/kernel/docs/thread-lifecycle-and-sleep.md § Lifecycle State
     // Machine and § `sys_thread_stop` Cross-CPU Stop Protocol). The state
     // read above ran without a lock: a concurrent start may have resumed
@@ -289,7 +289,7 @@ pub fn sys_thread_start(tf: UserFrame) -> Result<u64, SyscallError>
     }
     // SAFETY: target_tcb is a valid TCB other than the calling thread's
     // (checked above), and the caller holds no lock.
-    let start_seq = match unsafe { crate::sched::start_under_all_locks(target_tcb, caller_tcb) }
+    let start_seq = match unsafe { crate::sched::commit_start(target_tcb, caller_tcb) }
     {
         crate::sched::StartCommit::Committed(seq) => seq,
         crate::sched::StartCommit::Refused => return Err(SyscallError::InvalidArgument),
@@ -500,7 +500,7 @@ pub fn sys_thread_stop(tf: UserFrame) -> Result<u64, SyscallError>
 
     // Cancel any park (the stopped thread's blocked syscall returns
     // Interrupted on restart) and commit Stopped over it; a Ready target
-    // is unlinked by the all-locks write, and a remote Running target by
+    // is unlinked by the commit's write, and a remote Running target by
     // the drain below (its CPU's next timer_tick reschedule). See
     // core/kernel/docs/thread-lifecycle-and-sleep.md § `sys_thread_stop`
     // Cross-CPU Stop Protocol; an `Exited` target is refused (terminal).
@@ -2344,7 +2344,7 @@ pub fn sys_thread_set_priority(tf: UserFrame) -> Result<u64, SyscallError>
     // same fields under the same lock. `sched_lock` — not the run-queue locks —
     // is the serializer for the scalar fields; the run-queue lock is needed only
     // to relink the queue entry, which `relocate_ready_priority` acquires (one
-    // CPU on a `preferred_cpu` hint hit, the ascending all-CPU walk on a miss).
+    // CPU on a `resident_cpu` hint hit, the ascending all-CPU walk on a miss).
     let cpu_count = crate::sched::CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed) as usize;
 
     // SAFETY: target_tcb validated non-null.
@@ -2373,7 +2373,7 @@ pub fn sys_thread_set_priority(tf: UserFrame) -> Result<u64, SyscallError>
     if state == ThreadState::Ready && old_prio != priority
     {
         // A Ready TCB is normally linked on exactly one CPU's run queue, the
-        // one named by `preferred_cpu` (#359). Clamp the hint — a corrupt
+        // one named by `resident_cpu` (#359). Clamp the hint — a corrupt
         // value is treated as cpu 0 and corrected by the walk fallback — and
         // relocate the queue entry to the new priority. `relocate_ready_priority`
         // returns `None` when the TCB is found on no queue: the transient
@@ -2383,8 +2383,8 @@ pub fn sys_thread_set_priority(tf: UserFrame) -> Result<u64, SyscallError>
         // destination run-queue lock, so the link lands at the new priority.
         let hint = {
             // SAFETY: target_tcb validated non-null; `sched_lock` (held)
-            // serializes preferred_cpu.
-            let p = unsafe { (*target_tcb).preferred_cpu } as usize;
+            // serializes resident_cpu.
+            let p = unsafe { (*target_tcb).resident_cpu } as usize;
             if p < cpu_count { p } else { 0 }
         };
         // SAFETY: target_tcb is valid and its sched_lock is held; no run-queue
@@ -2395,15 +2395,15 @@ pub fn sys_thread_set_priority(tf: UserFrame) -> Result<u64, SyscallError>
     }
     else if state == ThreadState::Running && old_prio != priority
     {
-        // A Running thread's preferred_cpu names the CPU running it, written
+        // A Running thread's resident_cpu names the CPU running it, written
         // with the state flip under the held sched_lock. That CPU recorded the
         // thread's level from `priority` under this same lock, at the dispatch
         // flip or the same-thread re-mark, so the record predates the write
         // above; mark it stale, still under the lock, so a re-record cannot
         // fall between the write and the mark.
         // SAFETY: target_tcb validated non-null; `sched_lock` (held)
-        // serializes preferred_cpu.
-        let cpu = unsafe { (*target_tcb).preferred_cpu } as usize;
+        // serializes resident_cpu.
+        let cpu = unsafe { (*target_tcb).resident_cpu } as usize;
         if cpu < cpu_count
         {
             // SAFETY: cpu < CPU_COUNT, and the schedulers are initialised.
@@ -2619,7 +2619,7 @@ pub fn sys_thread_set_run_limit(tf: UserFrame) -> Result<u64, SyscallError>
 ///   start or resume), each of which re-reads the affinity under the
 ///   thread's `sched_lock` at its link.
 ///
-/// The affinity write, the `preferred_cpu` / `state` reads, and the action run
+/// The affinity write, the `resident_cpu` / `state` reads, and the action run
 /// under the target's `sched_lock`, and the IPI is sent after it is released.
 /// `lookup_cap` pins the target for the call, so a concurrent delete of its
 /// last capability frees the TCB only after the call
@@ -2680,7 +2680,7 @@ pub fn sys_thread_set_affinity(tf: UserFrame) -> Result<u64, SyscallError>
         }
     }
 
-    // `cpu_affinity`, `preferred_cpu`, and `state` are in the Scheduling field
+    // `cpu_affinity`, `resident_cpu`, and `state` are in the Scheduling field
     // group, whose serializer is the target's `sched_lock`
     // (core/kernel/docs/scheduling-internals.md § Cross-CPU TCB Ownership). Hold
     // it across the affinity write, the reads, and the migration, so the load
@@ -2734,7 +2734,7 @@ unsafe fn set_affinity_locked(
     // SAFETY: tcb valid and its sched_lock held (caller contract).
     let (old_cpu, state) = unsafe {
         (*tcb).cpu_affinity = cpu_id;
-        ((*tcb).preferred_cpu as usize, (*tcb).state)
+        ((*tcb).resident_cpu as usize, (*tcb).state)
     };
 
     // No active migration when affinity is cleared (any-CPU): the load
@@ -2756,7 +2756,7 @@ unsafe fn set_affinity_locked(
         return None;
     }
 
-    // preferred_cpu is only ever written with an in-range CPU index (by
+    // resident_cpu is only ever written with an in-range CPU index (by
     // enqueue_and_wake, enqueue_ready_thread, schedule(), and the relocate /
     // migrate paths). A value >= CPU_COUNT indicates a corrupted TCB, which we
     // ignore here.

@@ -5438,20 +5438,17 @@ unsafe fn dealloc_thread(
             // thread: a self-targeting cap_revoke, and the deferred
             // reclaim of a Thread object whose last reference a pin or
             // a batched move dropped (`release_ref`) when the
-            // draining thread is that thread. Mark Exited + drain run
-            // queues (no free), queue the object for off-CPU reclaim,
+            // draining thread is that thread. Mark Exited + unlink from its
+            // run queue (no free), queue the object for off-CPU reclaim,
             // and return. The syscall epilogue observes Exited and
             // schedule()s away; drain_deferred_reclaim completes the
             // free off-CPU, where the existing gate passes immediately.
-            // SAFETY: tcb valid; marks Exited + drains every run queue
-            // under the all-CPU-locks discipline.
+            // SAFETY: tcb valid; marks Exited + removes its run-queue link
+            // under its sched_lock and its resident CPU's lock.
             unsafe {
                 // Committing Exited: a refusal means a teardown
                 // already did.
-                let _ = crate::sched::set_state_under_all_locks(
-                    tcb,
-                    crate::sched::thread::ThreadState::Exited,
-                );
+                let _ = crate::sched::commit_state(tcb, crate::sched::thread::ThreadState::Exited);
             }
             // SAFETY: object exclusively owned (refcount 0), now Exited
             // and drained; queue it for off-CPU reclaim on this CPU.
@@ -5468,9 +5465,9 @@ unsafe fn dealloc_thread(
         // kill do. It takes the thread off the wait queue of any park first,
         // under that source's lock, and commits only if no park was made since,
         // so the Exited thread is on no wait queue and no waker can dequeue it
-        // after the mark. Under the thread's sched_lock and every CPU lock the
-        // commit also drains every run queue, clears the hold mark and posts
-        // the stopped check. A refusal means the thread is already Exited (its
+        // after the mark. Under the thread's sched_lock and its resident CPU's
+        // lock the commit also removes its run-queue link, clears the hold mark
+        // and posts the stopped check. A refusal means the thread is already Exited (its
         // own exit, a kill, or the self arm's mark), and that commit did the
         // same.
         // SAFETY: tcb validated non-null and live; this dealloc holds no
@@ -5643,7 +5640,7 @@ unsafe fn dealloc_thread(
             // § `dealloc_object(Thread)` Drain Protocol). A peer
             // dispatches it safely via the schedule()
             // publication-barrier spin. Recomputing at wake time (rather
-            // than snapshotting under the all-CPU locks above) also
+            // than snapshotting under the commit's locks above) also
             // closes the double-enqueue straddle: the target reflects
             // the state at link time, not two unbounded spins earlier
             // (#289).
@@ -5669,7 +5666,7 @@ unsafe fn dealloc_thread(
 
         // Drop any sleep-list entry before the IPC unlink, so a timer pop
         // that wins the race still sees the full binding. Outside the
-        // all-locks region (no sched.lock → SLEEP_LIST_LOCK edge). See
+        // commit's lock hold (no sched.lock → SLEEP_LIST_LOCK edge). See
         // core/kernel/docs/thread-lifecycle-and-sleep.md
         // § `dealloc_object(Thread)` Drain Protocol, step 11.
         // SAFETY: tcb is valid (not yet freed).

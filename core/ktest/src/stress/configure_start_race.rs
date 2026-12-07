@@ -12,8 +12,8 @@
 //! `SYS_THREAD_CONFIGURE` requires a `Created` target and rebuilds its
 //! initial user frame on its kernel stack, its `trap_frame` and its
 //! `saved_state`. `SYS_THREAD_START` of a configured `Created` thread commits
-//! `Ready` under the all-CPU locks and links it, and its CPU may dispatch it
-//! at once, reading that frame. Configure used to check `Created` without a
+//! `Ready` under its `sched_lock` and its resident CPU's lock and links it, and its CPU may
+//! dispatch it at once, reading that frame. Configure used to check `Created` without a
 //! lock, so a start committing between the check and the writes let the
 //! thread run while the frame was being zeroed and rewritten under it: a
 //! torn entry, stack or argument, or a configure that returned `Ok` for a

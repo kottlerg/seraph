@@ -13,8 +13,8 @@
 //! on the object the slot named for the rest of its body. `SYS_THREAD_STOP`
 //! drains a remote target until its CPU has descheduled it and published its
 //! register save (`drain_remote_stopped`, `await_stopped_save`), locking the
-//! target's `sched_lock` on every pass; `SYS_THREAD_START` commits under the
-//! all-CPU locks after a settle loop over the target's state;
+//! target's `sched_lock` on every pass; `SYS_THREAD_START` commits under its
+//! `sched_lock` and its resident CPU's lock after a settle loop over the target's state;
 //! `SYS_THREAD_READ_REGS` and `SYS_THREAD_WRITE_REGS` copy the target's frame
 //! while holding it still (`sched::with_held_frame`); `SYS_THREAD_SET_AFFINITY`
 //! writes the target's affinity and may migrate it; and

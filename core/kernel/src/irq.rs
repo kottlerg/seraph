@@ -112,7 +112,10 @@
 //!
 //! Every delivery runs under its CPU's [`DeliveryGate`], entered before its first
 //! read of the slot's entry and exited after its last access to a binding, a
-//! notification and a woken waiter. A source is delivered only through its slot,
+//! notification and a woken waiter. The x86-64 stuck-entry check holds its CPU's gate
+//! the same way while it reads the CPU's slots and the entries of the lines they name
+//! (`within_own_gate`; `arch::x86_64::ioapic` module doc § Stuck entries), so every
+//! wait below waits it out as it waits out a delivery. A source is delivered only through its slot,
 //! on the slot's CPU: a line through the slot its route took (`IrqRoute::target`),
 //! kept from its route to its release, and a message target through the
 //! slot its id names. A change that removes a binding from a slot or a line, or a
@@ -514,8 +517,8 @@ impl SlotEntry
 /// delivery runs on the CPU, even between two.
 ///
 /// Only its own CPU changes the count, with interrupts disabled from
-/// [`DeliveryGate::enter`] to [`DeliveryGate::exit`], so the CPU's deliveries
-/// never overlap. A change that removed state a delivery reads after its entry
+/// [`DeliveryGate::enter`] to [`DeliveryGate::exit`], so the CPU's deliveries, and
+/// its x86-64 stuck-entry checks (`within_own_gate`), never overlap. A change that removed state a delivery reads after its entry
 /// (a slot's entry, a binding from a line, a binding's notification) with a
 /// `SeqCst` store, and is about to free what it removed, calls
 /// [`DeliveryGate::wait_out`] on the CPU that delivers it: in the single total
@@ -870,6 +873,27 @@ fn gate(cpu: usize) -> Option<&'static DeliveryGate>
     Some(unsafe { &*slot })
 }
 
+/// Run `f` inside the executing CPU's delivery gate, as a delivery runs, so a change
+/// that clears a slot of the CPU's row waits it out ([`DeliveryGate::wait_out`]), and
+/// return what it returns; before [`init_table`], when no slot holds a source, `f` does
+/// not run, and the result is `None`. The x86-64 stuck-entry check reads each slot of
+/// its CPU's vector row and judges the line it names inside it
+/// (`arch::x86_64::ioapic::check_stuck_entries`), and logs a recovery after it.
+///
+/// Called with interrupts disabled, from the timer interrupt, which no delivery of the
+/// CPU is running under: a delivery keeps interrupts disabled from its gate's entry to
+/// its exit.
+#[cfg(all(not(test), target_arch = "x86_64"))]
+pub fn within_own_gate<R>(f: impl FnOnce() -> R) -> Option<R>
+{
+    let cpu = crate::arch::current::cpu::current_cpu() as usize;
+    let gate = gate(cpu)?;
+    gate.enter();
+    let result = f();
+    gate.exit();
+    Some(result)
+}
+
 // ── Initialisation ───────────────────────────────────────────────────────────
 
 /// Allocate the routing table for `line_count` lines and one delivery gate per
@@ -965,7 +989,10 @@ impl Controls for Hardware
     /// softlockup watchdog names if the wait wedges. It is bounded: the wait
     /// ends at that one delivery's exit, and a delivery runs with interrupts
     /// disabled from its entry to its exit, takes only the notifications' and
-    /// the scheduler's spinlocks, and waits for nothing the caller holds.
+    /// the scheduler's spinlocks, and waits for nothing the caller holds. An
+    /// x86-64 stuck-entry check in the gate is bounded the same way: it takes
+    /// only `IOAPIC_LOCK`, which the caller does not hold while it waits, and
+    /// logs a recovery only after the gate's exit.
     fn wait_out(&self, cpu: u32)
     {
         let Some(gate) = gate(cpu as usize)

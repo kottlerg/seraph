@@ -1802,10 +1802,11 @@ unsafe fn kernel_entry_post_rebase(
                         wake_in_flight: core::sync::atomic::AtomicU32::new(0),
                         death_observers: sched::thread::DeathObserverChain::new(),
                         exit_reason: 0,
+                        sleep_cpu: core::sync::atomic::AtomicU32::new(0),
                         sleep_deadline: core::sync::atomic::AtomicU64::new(0),
                         sleep_node: crate::sched::deadline_heap::DeadlineNode::new(),
                         expiry_pins: core::sync::atomic::AtomicU32::new(0),
-                        expiry_carry: crate::sched::thread::ExpiryCarry::EMPTY,
+                        expiry_carry: crate::sched::thread::ExpiryCarry::new(),
                         extended: sched::thread::ExtendedState::from_raw(init_extended_area),
                         registry: crate::sched::registry_list::RegistryLinks::new(),
                         idle_halts_mark_cpu: core::sync::atomic::AtomicU32::new(

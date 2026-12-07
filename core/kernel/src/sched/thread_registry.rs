@@ -18,7 +18,7 @@
 //! (`cap::ioport_bindings`). The address-space hold and release walk it
 //! ([`for_each`]) to find every thread of the held space.
 //!
-//! [`THREAD_REGISTRY_LOCK`] sits above every IPC-source, `SLEEP_LIST_LOCK`,
+//! [`THREAD_REGISTRY_LOCK`] sits above every IPC-source, sleep-list,
 //! `sched_lock`, and run-queue lock; its ordering and the rule that it is never
 //! held while waiting on another CPU's progress are specified in
 //! core/kernel/docs/scheduling-internals.md § Lock Hierarchy, rule 3.
@@ -347,7 +347,7 @@ pub unsafe fn try_walk_batch(
 /// No lock is held, and the caller may take interrupts (an
 /// `interrupt_window` opens between batches). `f` must not register or
 /// unregister any thread, nor keep a TCB pointer past its return; it returns
-/// what its visit cost. It may take IPC-source, `SLEEP_LIST_LOCK`,
+/// what its visit cost. It may take IPC-source, sleep-list,
 /// `sched_lock`, and run-queue locks (all ordered after this lock) but must
 /// not block or spin on another CPU's progress.
 pub unsafe fn for_each(f: impl FnMut(*mut ThreadControlBlock) -> Visit)

@@ -73,13 +73,14 @@ halted CPU and no death event is posted for it; a teardown of it does not comple
 invariant 3), a stop of it does not return through its drain until a teardown commits `Exited`
 over it (see
 [§ `sys_thread_stop` Cross-CPU Stop Protocol](../core/kernel/docs/thread-lifecycle-and-sleep.md#sys_thread_stop-cross-cpu-stop-protocol),
-invariant 3), and the other CPUs run on until one needs the halted CPU. A halt of the boot CPU
-also ends sleep-list servicing and the BSP-hosted watchdog detectors, which run only there (see
+invariant 3), and the other CPUs run on until one needs the halted CPU. A halt also ends the
+expiry of the halted CPU's own sleep list, so no timeout of a thread that slept on that CPU wakes,
+while every other CPU's timeouts still do (see
 [§ Sleep List Invariants](../core/kernel/docs/thread-lifecycle-and-sleep.md#sleep-list-invariants),
-invariant 5), so no timeout wakes on any CPU; on a multi-CPU system an AP's BSP-heartbeat check
-then reports the halted boot CPU once its grace window elapses, unless a TLB shootdown is
-pending, which the check defers to (a shootdown naming the halted boot CPU ends in the IPI
-watchdog's `fatal` instead; see
+invariant 5). A halt of the boot CPU also ends the BSP-hosted watchdog detectors, which run only
+there; on a multi-CPU system an AP's BSP-heartbeat check then reports the halted boot CPU once its
+grace window elapses, unless a TLB shootdown is pending, which the check defers to (a shootdown
+naming the halted boot CPU ends in the IPI watchdog's `fatal` instead; see
 [§ Softlockup Watchdog](../core/kernel/docs/scheduling-internals.md#softlockup-watchdog)).
 
 The demand-paging consumer is implemented: memmgr acts as the pager, procmgr binds it for

@@ -26,6 +26,7 @@ pub mod registry_list;
 pub mod residence;
 pub mod run_limit;
 pub mod run_queue;
+pub mod sleep_home;
 pub mod stages;
 pub mod thread;
 #[cfg(not(test))]
@@ -643,8 +644,8 @@ struct OwedWakeRead
 
 /// The owed-wake rule a `Blocked` thread meets, if any
 /// (core/kernel/docs/scheduling-internals.md § Softlockup Watchdog). The
-/// expired-deadline rule measures the deadline against the sleep list's pop
-/// `horizon` ([`SLEEP_POP_HORIZON`]), not the current tick: a deadline more
+/// expired-deadline rule measures the deadline against the pop `horizon` of
+/// the sleep list it is on (`SleepList::pop_horizon`), not the current tick: a deadline more
 /// than `grace` ticks below it was passed by the pop, yet the thread still
 /// holds it, while a due entry that full batches have not reached yet is
 /// still listed and owed nothing. The wake-in-flight and wake-pending rules
@@ -685,8 +686,8 @@ pub(crate) struct CpuDiag
 {
     /// `timer::current_tick()` stamp of this CPU's most recent `timer_tick`
     /// entry (one Relaxed store per tick), read by the cross-CPU heartbeat
-    /// detectors. CPU 0 (the BSP) hosts the sleep-list waker and every
-    /// watchdog scan, so each AP cross-checks it in `bsp_stall_check`; the BSP
+    /// detectors. CPU 0 (the BSP) hosts every watchdog scan, so each AP
+    /// cross-checks it in `bsp_stall_check`; the BSP
     /// symmetrically scans the APs in `ap_silence_check`. `current_tick()`
     /// derives from a globally consistent counter on both arches (TSC /
     /// `time` CSR), so cross-CPU age comparisons are sound.
@@ -1340,8 +1341,8 @@ impl AllIdleSweep
 /// An idle system waits for a deadline, a device interrupt or a message, and is
 /// not a stall however long it waits. The sample is recorded before the
 /// decision, so the stall clock restarts at the last idle sweep: work that
-/// becomes ready after a long idle span (a sleeper the same BSP tick woke,
-/// before this check) is a stall only once it has waited `threshold`
+/// becomes ready after a long idle span (a sleeper a CPU's tick woke at this
+/// tick, before this check) is a stall only once it has waited `threshold`
 /// undispatched. With up to [`CPU_SCAN_WINDOW`] CPUs every tick is a whole
 /// sweep. The remaining windows, and the latency a sweep of several ticks
 /// adds, are stated in core/kernel/docs/scheduling-internals.md § Softlockup
@@ -1526,7 +1527,7 @@ fn owed_wake_scan()
         return;
     }
     let grace = WEDGE_GRACE_SECONDS.saturating_mul(tps);
-    let horizon = SLEEP_POP_HORIZON.load(Ordering::Relaxed);
+    let cpu_count = CPU_COUNT.load(Ordering::Relaxed) as usize;
 
     // The pass's suspects so far, `OWED_WAKE_PASS_COUNT <= OWED_WAKE_MAX`.
     // SAFETY: CPU0-static idiom as above; a copy, written back below.
@@ -1548,32 +1549,34 @@ fn owed_wake_scan()
         // and 3 tolerates the skip).
         // SAFETY: the registry lock orders before every `sched_lock`;
         // try_lock_raw pairs with the unlock_raw in the closure.
-        let Some((state, tid, read, started)) = unsafe { t_lock.try_lock_raw() }.map(|saved| {
-            #[expect(
-                clippy::multiple_unsafe_ops_per_block,
-                reason = "fields of one allocated TCB, read under its held sched_lock"
-            )]
-            // SAFETY: t is allocated, as above. `thread_id` is immutable;
-            // the deadline and the wake flag are atomic; the rest are read
-            // under the held sched_lock.
-            let fields = unsafe {
-                (
-                    (*t).state,
-                    (*t).thread_id,
-                    OwedWakeRead {
-                        ipc: (*t).ipc_state,
-                        deadline: (*t).sleep_deadline.load(Ordering::Relaxed),
-                        wake_in_flight: (*t).wake_in_flight.load(Ordering::Relaxed),
-                        wake_pending: (*t).wake_pending,
-                        aged: false,
-                    },
-                    (*t).park_started_clock,
-                )
-            };
-            // SAFETY: paired with the try_lock_raw above.
-            unsafe { t_lock.unlock_raw(saved) };
-            fields
-        })
+        let Some((state, tid, read, started, sleep_cpu)) =
+            unsafe { t_lock.try_lock_raw() }.map(|saved| {
+                #[expect(
+                    clippy::multiple_unsafe_ops_per_block,
+                    reason = "fields of one allocated TCB, read under its held sched_lock"
+                )]
+                // SAFETY: t is allocated, as above. `thread_id` is immutable;
+                // the deadline and the wake flag are atomic; the rest are read
+                // under the held sched_lock.
+                let fields = unsafe {
+                    (
+                        (*t).state,
+                        (*t).thread_id,
+                        OwedWakeRead {
+                            ipc: (*t).ipc_state,
+                            deadline: (*t).sleep_deadline.load(Ordering::Relaxed),
+                            wake_in_flight: (*t).wake_in_flight.load(Ordering::Relaxed),
+                            wake_pending: (*t).wake_pending,
+                            aged: false,
+                        },
+                        (*t).park_started_clock,
+                        (*t).sleep_cpu.load(Ordering::Relaxed),
+                    )
+                };
+                // SAFETY: paired with the try_lock_raw above.
+                unsafe { t_lock.unlock_raw(saved) };
+                fields
+            })
         else
         {
             return thread_registry::Visit::Passed;
@@ -1583,6 +1586,21 @@ fn owed_wake_scan()
             return thread_registry::Visit::Passed;
         }
         let aged = now_tick > crate::arch::current::timer::tick_at(started).saturating_add(grace);
+        // The deadline's list: the one its sleep_cpu names, read with it
+        // under the sched_lock (a stale pair only skips or delays a suspect,
+        // which the two-pass persistence tolerates).
+        let horizon = if (sleep_cpu as usize) < cpu_count
+        {
+            // SAFETY: sleep_cpu < CPU_COUNT, checked; the pass runs after
+            // init_per_cpu_storage.
+            unsafe { sleep_list_for(sleep_cpu as usize) }
+                .pop_horizon
+                .load(Ordering::Relaxed)
+        }
+        else
+        {
+            0
+        };
         if let Some(rule) = owed_wake_rule(OwedWakeRead { aged, ..read }, horizon, grace)
         {
             *slot = (t, tid, rule);
@@ -1727,9 +1745,9 @@ fn ap_silence_check(cpu_count: usize)
 
 /// AP side of the heartbeat cross-check, called from `timer_tick` on every
 /// non-BSP CPU: if the BSP's heartbeat is silent past the grace window, dump
-/// from here. A wedged BSP kills both the sleep-list waker and every
-/// BSP-hosted detector at once — total silence — so this is the only
-/// detector that can name that state (#375). As in `ap_silence_check`, the
+/// from here. A wedged BSP stops every BSP-hosted detector, and the expiry of
+/// its own CPU's sleepers, at once, so this is the only detector that can
+/// name that state (#375). As in `ap_silence_check`, the
 /// silent CPU prints its own frame first where the architecture can.
 #[cfg(not(test))]
 fn bsp_stall_check(own_heartbeat: u64)
@@ -1793,8 +1811,8 @@ fn bsp_stall_check(own_heartbeat: u64)
 /// cannot deadlock it (its output still takes the console lock, outside NMI
 /// context): a CPU's
 /// scheduler lock and its `current`'s `sched_lock` for the per-CPU snapshot,
-/// `SLEEP_LIST_LOCK` (a leaf; nothing is taken under it) for the sleep
-/// list, and the registry lock, each walked thread's `sched_lock` and its
+/// each CPU's sleep-list lock (a leaf; nothing is taken under it) for the
+/// sleep lists, and the registry lock, each walked thread's `sched_lock` and its
 /// blocking source's lock for the registry walk. A contended lock prints as
 /// held and its fields are skipped. Kernel addresses go through
 /// `kprintln_serial!` only; the mirrored lines name threads by id
@@ -2059,10 +2077,10 @@ fn watchdog_dump_cpu(cpu: usize, now: u64)
 #[cfg(not(test))]
 const WATCHDOG_SLEEP_ENTRIES: usize = 8;
 
-/// One sleep-list entry, copied under `SLEEP_LIST_LOCK`: the thread's id and
+/// One sleep-list entry, copied under its list's lock: the thread's id and
 /// deadline. Its state is printed by the registry walk, which reads it under
-/// the thread's `sched_lock`; `SLEEP_LIST_LOCK` is a leaf, so no `sched_lock`
-/// is taken under it.
+/// the thread's `sched_lock`; a list lock is a leaf, so no `sched_lock` is
+/// taken under it.
 #[cfg(not(test))]
 #[derive(Clone, Copy)]
 struct SleepEntrySnapshot
@@ -2071,67 +2089,78 @@ struct SleepEntrySnapshot
     deadline: u64,
 }
 
-/// Print the sleep list's count and [`WATCHDOG_SLEEP_ENTRIES`] of its entries,
-/// the earliest deadline first, copied while `SLEEP_LIST_LOCK` is held
-/// (try-locked) and printed after it is released.
+/// Print each CPU's sleep list that is not empty: its count, and, while the
+/// dump has printed fewer than [`WATCHDOG_SLEEP_ENTRIES`] entries in all, its
+/// entries, the earliest deadline first, copied while the list's lock is held
+/// (try-locked) and printed after it is released. A list whose lock is held
+/// prints as contended.
 #[cfg(not(test))]
 fn watchdog_dump_sleep_list()
 {
-    let mut entries = [SleepEntrySnapshot {
-        tid: 0,
-        deadline: 0,
-    }; WATCHDOG_SLEEP_ENTRIES];
-    // Every node the heap walk reaches belongs to a listed TCB, and a listed
-    // TCB stays allocated while the lock is held: its teardown removes it from
-    // the list under this lock before the free
-    // (core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List
-    // Invariants). Only `thread_id` (immutable) and the node's key are read,
-    // so no other lock is taken under this leaf lock.
-    // SAFETY: try_lock_raw pairs with the unlock_raw inside the closure.
-    let count = unsafe { SLEEP_LIST_LOCK.try_lock_raw() }.map(|saved| {
-        // SAFETY: SLEEP_LIST is reached only under SLEEP_LIST_LOCK, held here;
-        // the walk only reads it.
-        let list = unsafe { &*core::ptr::addr_of!(SLEEP_LIST) };
-        let mut slots = entries.iter_mut();
-        let record = |node: *mut deadline_heap::DeadlineNode| {
-            if let Some(slot) = slots.next()
-            {
-                // SAFETY: node is the sleep_node of a listed TCB, allocated
-                // while the lock is held.
-                let tcb = unsafe { tcb_of_sleep_node(node) };
-                // SAFETY: as for tcb; `thread_id` is immutable.
-                let tid = unsafe { (*tcb).thread_id };
-                // SAFETY: as for tcb.
-                let deadline = unsafe { (*node).key() };
-                *slot = SleepEntrySnapshot { tid, deadline };
-            }
+    let cpu_count = CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed) as usize;
+    let mut printed = 0usize;
+    for cpu in 0..cpu_count
+    {
+        // SAFETY: cpu < CPU_COUNT; the dump runs after init_per_cpu_storage.
+        let list = unsafe { sleep_list_for(cpu) };
+        let mut entries = [SleepEntrySnapshot {
+            tid: 0,
+            deadline: 0,
+        }; WATCHDOG_SLEEP_ENTRIES];
+        let want = WATCHDOG_SLEEP_ENTRIES.saturating_sub(printed);
+        // Every node the heap walk reaches belongs to a listed TCB, and a
+        // listed TCB stays allocated while the lock is held: its teardown
+        // removes it from the list under this lock before the free
+        // (core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List
+        // Invariants). Only `thread_id` (immutable) and the node's key are
+        // read, so no other lock is taken under this leaf lock.
+        // SAFETY: try_lock_raw pairs with the unlock_raw inside the closure.
+        let count = unsafe { list.lock.try_lock_raw() }.map(|saved| {
+            // SAFETY: the list's lock is held; the walk only reads the heap.
+            let heap = unsafe { &*list.heap.get() };
+            let mut slots = entries.iter_mut();
+            let record = |node: *mut deadline_heap::DeadlineNode| {
+                if let Some(slot) = slots.next()
+                {
+                    // SAFETY: node is the sleep_node of a listed TCB,
+                    // allocated while the lock is held.
+                    let tcb = unsafe { tcb_of_sleep_node(node) };
+                    // SAFETY: as for tcb; `thread_id` is immutable.
+                    let tid = unsafe { (*tcb).thread_id };
+                    // SAFETY: as for tcb.
+                    let deadline = unsafe { (*node).key() };
+                    *slot = SleepEntrySnapshot { tid, deadline };
+                }
+            };
+            // SAFETY: the heap's lock is held, and `record` does not change
+            // the heap.
+            unsafe { heap.visit(want, record) };
+            let count = heap.len();
+            // SAFETY: paired with the try_lock_raw above.
+            unsafe { list.lock.unlock_raw(saved) };
+            count
+        });
+        let Some(count) = count
+        else
+        {
+            dump_println!("  sleep_list cpu={} contended", cpu);
+            continue;
         };
-        // SAFETY: the heap's lock is held, and `record` does not change the
-        // heap.
-        unsafe { list.visit(WATCHDOG_SLEEP_ENTRIES, record) };
-        let count = list.len();
-        // SAFETY: paired with the try_lock_raw above.
-        unsafe { SLEEP_LIST_LOCK.unlock_raw(saved) };
-        count
-    });
-    let Some(count) = count
-    else
-    {
-        dump_println!("  sleep_list=contended");
-        return;
-    };
-    dump_println!("  sleep_list_count={}", count);
-    for (i, entry) in entries
-        .iter()
-        .enumerate()
-        .take(count.min(WATCHDOG_SLEEP_ENTRIES))
-    {
-        dump_println!(
-            "    sleep_index={} tid={} dl={}",
-            i,
-            entry.tid,
-            entry.deadline
-        );
+        if count == 0
+        {
+            continue;
+        }
+        dump_println!("  sleep_list cpu={} count={}", cpu, count);
+        for (i, entry) in entries.iter().enumerate().take(count.min(want))
+        {
+            dump_println!(
+                "    sleep_index={} tid={} dl={}",
+                i,
+                entry.tid,
+                entry.deadline
+            );
+        }
+        printed = printed.saturating_add(count.min(want));
     }
 }
 
@@ -2689,18 +2718,156 @@ pub static BOOT_TRANSIENT_ACTIVE: core::sync::atomic::AtomicBool =
 
 // ── Sleep list ───────────────────────────────────────────────────────────────
 
-/// Serialises the sleep list ([`SLEEP_LIST`]) and every TCB's `sleep_node`
-/// and the clears of `sleep_deadline` (core/kernel/docs/thread-lifecycle-and-sleep.md
-/// § Sleep List Invariants). A leaf lock.
-static SLEEP_LIST_LOCK: crate::sync::Spinlock = crate::sync::Spinlock::new();
-
-/// The sleep list: every pending sleep or timed IPC wait, as a min-heap of
-/// tick deadlines threaded through the waiting TCBs' `sleep_node`s. It holds
-/// one entry per thread and preallocates nothing, so no number of sleepers
-/// fills it. Protected by `SLEEP_LIST_LOCK`; the BSP's timer tick pops at
-/// most [`SLEEP_WAKE_BATCH`] of its expired entries.
+/// One CPU's sleep list: every pending sleep or timed IPC wait whose parker
+/// ran on this CPU (its TCB's `sleep_cpu`), as a min-heap of tick deadlines
+/// threaded through the waiting TCBs' `sleep_node`s, and the state of this
+/// CPU's timer expiry of them. A list holds one entry per thread and
+/// preallocates nothing, so no number of sleepers fills it. This CPU's timer
+/// tick pops at most [`SLEEP_WAKE_BATCH`] of its expired entries
+/// ([`sleep_check_wakeups`]); a claimer on any CPU removes an entry under
+/// this list's lock (core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep
+/// List Invariants). One cache-line-aligned element of the [`SLEEP_LISTS_SLAB`]
+/// per CPU.
 #[cfg(not(test))]
-static mut SLEEP_LIST: deadline_heap::DeadlineHeap = deadline_heap::DeadlineHeap::new();
+#[repr(align(64))]
+pub(crate) struct SleepList
+{
+    /// Serialises `heap`, the `sleep_node` of every TCB listed here, and the
+    /// clears of a listed or about-to-be-listed `sleep_deadline` of a TCB
+    /// whose `sleep_cpu` names this CPU. A leaf lock: at most one CPU's list
+    /// lock is held, and nothing is taken under it.
+    lock: crate::sync::Spinlock,
+    /// The entries. Reached only under `lock`.
+    heap: core::cell::UnsafeCell<deadline_heap::DeadlineHeap>,
+    /// The earliest listed deadline, `u64::MAX` when the list is empty;
+    /// written under `lock` after every change to `heap`. This CPU's tick
+    /// reads it without the lock and skips the pop while it is ahead of the
+    /// current tick: an add is made only by a parker on this CPU, with
+    /// interrupts off, so the tick never reads a value older than the last
+    /// add, and a removal only raises it.
+    earliest: core::sync::atomic::AtomicU64,
+    /// The pop horizon: after this CPU's tick's pop, every entry listed here
+    /// keyed below it has been popped (`DeadlineHeap::pop_expired`). It is the
+    /// tick when the pop took every due entry, else the smallest key the
+    /// batch left. The owed-wake detector measures a deadline listed here
+    /// against it, not against the current tick, so a due entry still listed
+    /// behind full batches is not taken for a lost wake. Written by this CPU's
+    /// tick; read Relaxed by the detector.
+    pop_horizon: core::sync::atomic::AtomicU64,
+    /// The entries this CPU's current tick popped, in deadline order. Reached
+    /// only by [`sleep_check_wakeups`] on this CPU's timer path, which is
+    /// non-reentrant, so it has one user at a time.
+    batch: core::cell::UnsafeCell<[SleepExpiry; SLEEP_WAKE_BATCH]>,
+    /// This CPU's carried expiries ([`expiry_carry`]): the timed IPC parks
+    /// this CPU popped whose source stayed busy for [`TIMER_SOURCE_TRIES`],
+    /// each still popped and holding one expiry pin on its TCB. Reached only
+    /// by [`sleep_check_wakeups`] on this CPU's timer path, as `batch`.
+    carry: core::cell::UnsafeCell<expiry_carry::CarryQueue<CarriedTcb>>,
+}
+
+// SAFETY: `heap` is reached only under `lock`; `batch` and `carry` only by
+// the owning CPU's non-reentrant timer path; the other fields are atomic.
+#[cfg(not(test))]
+unsafe impl Sync for SleepList {}
+
+#[cfg(not(test))]
+impl SleepList
+{
+    /// An empty list.
+    const fn new() -> Self
+    {
+        Self {
+            lock: crate::sync::Spinlock::new(),
+            heap: core::cell::UnsafeCell::new(deadline_heap::DeadlineHeap::new()),
+            earliest: core::sync::atomic::AtomicU64::new(u64::MAX),
+            pop_horizon: core::sync::atomic::AtomicU64::new(0),
+            batch: core::cell::UnsafeCell::new([SleepExpiry::EMPTY; SLEEP_WAKE_BATCH]),
+            carry: core::cell::UnsafeCell::new(expiry_carry::CarryQueue::new()),
+        }
+    }
+
+    /// Record the heap's earliest key in `earliest`.
+    ///
+    /// # Safety
+    /// `lock` is held.
+    unsafe fn note_earliest(&self)
+    {
+        // SAFETY: lock is held (contract), so this is the heap's only
+        // reference; the read changes nothing.
+        let heap = unsafe { &*self.heap.get() };
+        let min = heap.min();
+        let earliest = if min.is_null()
+        {
+            u64::MAX
+        }
+        else
+        {
+            // SAFETY: min is linked in this heap, whose lock is held.
+            unsafe { (*min).key() }
+        };
+        self.earliest
+            .store(earliest, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The sleep-list slab: one [`SleepList`] per CPU.
+#[cfg(not(test))]
+const SLEEP_LISTS_SLAB: PerCpuSlab = PerCpuSlab::of::<SleepList>("SLEEP_LISTS");
+#[cfg(not(test))]
+const _: () = assert!(
+    SLEEP_LISTS_SLAB.sized_at_every_width(),
+    "SLEEP_LISTS slab overflows"
+);
+
+/// Base pointer for the `[SleepList; cpu_count]` array allocated in
+/// [`init_per_cpu_storage`].
+#[cfg(not(test))]
+static SLEEP_LISTS_PTR: core::sync::atomic::AtomicPtr<SleepList> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// CPU `cpu`'s sleep list.
+///
+/// # Safety
+/// As [`scheduler_ptr`]: `cpu < CPU_COUNT`, and [`init_per_cpu_storage`] has
+/// run.
+#[cfg(not(test))]
+#[inline]
+unsafe fn sleep_list_for(cpu: usize) -> &'static SleepList
+{
+    let base = SLEEP_LISTS_PTR.load(core::sync::atomic::Ordering::Acquire);
+    debug_assert!(
+        !base.is_null(),
+        "sleep_list_for: SLEEP_LISTS_PTR not initialised"
+    );
+    debug_assert!(
+        cpu < CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed) as usize,
+        "sleep_list_for: cpu {cpu} out of range"
+    );
+    // SAFETY: cpu < cpu_count (contract); the slab covers cpu_count lists.
+    let slot = unsafe { base.add(cpu) };
+    // SAFETY: init_per_cpu_storage initialised every list before publishing
+    // the slab, which is never freed.
+    unsafe { &*slot }
+}
+
+/// The sleep list a TCB's entry is on, or will be put on: the one its
+/// `sleep_cpu` names (core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep
+/// List Invariants, invariant 1). Every operation on the entry locks this
+/// list.
+///
+/// # Safety
+/// `tcb` is live, and its current park's `sleep_cpu` store is visible to the
+/// caller (the parker itself, or a caller ordered after the park's commit or
+/// publish, as every claimer of the park is).
+#[cfg(not(test))]
+unsafe fn home_list(tcb: *mut ThreadControlBlock) -> &'static SleepList
+{
+    // SAFETY: tcb is live (contract); sleep_cpu is atomic.
+    let cpu = unsafe { (*tcb).sleep_cpu.load(core::sync::atomic::Ordering::Relaxed) };
+    // SAFETY: sleep_cpu is a CPU of this boot: the parker stored its own
+    // current_cpu, and a new TCB's 0 is the BSP.
+    unsafe { sleep_list_for(cpu as usize) }
+}
 
 /// The TCB whose `sleep_node` is `node`.
 ///
@@ -2717,8 +2884,8 @@ unsafe fn tcb_of_sleep_node(node: *mut deadline_heap::DeadlineNode) -> *mut Thre
     }
 }
 
-/// Most sleep-list entries one BSP tick pops ([`sleep_check_wakeups`]). The
-/// tick masks interrupts for at most this many new expiries and
+/// Most sleep-list entries one CPU's tick pops from its own list
+/// ([`sleep_check_wakeups`]). The tick masks interrupts for at most this many new expiries and
 /// [`CARRY_RETRIES_PER_TICK`] carried ones (each a cancel, with at most
 /// [`TIMER_SOURCE_TRIES`] tries of a source lock, and a wake), whatever the
 /// number of timed parks its callers set to expire by that tick and however
@@ -2728,28 +2895,18 @@ unsafe fn tcb_of_sleep_node(node: *mut deadline_heap::DeadlineNode) -> *mut Thre
 #[cfg(not(test))]
 const SLEEP_WAKE_BATCH: usize = 64;
 
-/// The sleep list's pop horizon: after a BSP tick's pop, every listed entry
-/// keyed below it has been popped (`DeadlineHeap::pop_expired`). It is the
-/// tick when the pop took every due entry, else the smallest key the batch
-/// left. The owed-wake detector's expired-deadline rule measures a deadline
-/// against it, not against the current tick, so a due entry still listed
-/// behind full batches is not taken for a lost wake. Written and read only on
-/// the BSP's timer path: Relaxed.
-#[cfg(not(test))]
-static SLEEP_POP_HORIZON: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
 /// Most try-locks of a timed park's source the timer's expiry of that park
 /// makes per tick (`ipc::lock_bound_source_bounded`, through
 /// `syscall::thread::cancel_for_timeout`). The tick holds interrupts disabled,
 /// so a source that userspace keeps busy must not hold it: an expiry whose
-/// tries all meet a busy source is carried ([`EXPIRY_CARRY`]) and retried at a
-/// later tick (core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List
+/// tries all meet a busy source is carried (`SleepList::carry`) and retried at
+/// a later tick (core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List
 /// Invariants).
 #[cfg(not(test))]
 pub(crate) const TIMER_SOURCE_TRIES: u32 = 8;
 
-/// One popped sleep-list entry, as the timer pop snapshotted it under
-/// `SLEEP_LIST_LOCK`. The expiry dispatches off this snapshot, never the
+/// One popped sleep-list entry, as the timer pop snapshotted it under its
+/// list's lock. The expiry dispatches off this snapshot, never the
 /// thread's live binding, which may have changed since the pop.
 #[cfg(not(test))]
 #[derive(Clone, Copy)]
@@ -2769,7 +2926,7 @@ struct SleepExpiry
 #[cfg(not(test))]
 impl SleepExpiry
 {
-    /// No expiry; fills the unused slots of [`SLEEP_BATCH`].
+    /// No expiry; fills the unused slots of `SleepList::batch`.
     const EMPTY: Self = Self {
         tcb: core::ptr::null_mut(),
         ipc_state: thread::IpcThreadState::None,
@@ -2777,18 +2934,15 @@ impl SleepExpiry
     };
 }
 
-/// The entries the current BSP tick popped, in deadline order
-/// ([`sleep_check_wakeups`]). Reached only by that function, on the BSP's
-/// non-reentrant timer path, so it has one user at a time.
-#[cfg(not(test))]
-static mut SLEEP_BATCH: [SleepExpiry; SLEEP_WAKE_BATCH] = [SleepExpiry::EMPTY; SLEEP_WAKE_BATCH];
-
-/// Most carried expiries one BSP tick retries ([`EXPIRY_CARRY`]).
+/// Most carried expiries one CPU's tick retries (`SleepList::carry`).
 #[cfg(not(test))]
 const CARRY_RETRIES_PER_TICK: usize = SLEEP_WAKE_BATCH;
 
-/// A thread in the timer's carry queue, linked through its
-/// `ThreadControlBlock::expiry_carry`.
+/// A thread in a CPU's carry queue, linked through its
+/// `ThreadControlBlock::expiry_carry`. The link is the queue's that holds the
+/// thread: a CPU links the thread only after it has claimed the link
+/// ([`sleep_home::CarryJoin::Link`]), and unlinks it before it releases the
+/// claim ([`retry_carried`]).
 #[cfg(not(test))]
 #[derive(Clone, Copy, PartialEq)]
 struct CarriedTcb(*mut ThreadControlBlock);
@@ -2800,8 +2954,8 @@ impl expiry_carry::CarryLink for CarriedTcb
 
     unsafe fn next(self) -> Self
     {
-        // SAFETY: self names a live TCB (contract); expiry_carry is the BSP
-        // timer path's, which is the only caller.
+        // SAFETY: self names a live TCB (contract) whose link the calling
+        // CPU's queue holds (CarriedTcb), so no other CPU writes it.
         Self(unsafe { (*self.0).expiry_carry.next })
     }
 
@@ -2810,38 +2964,13 @@ impl expiry_carry::CarryLink for CarriedTcb
         // SAFETY: as for next.
         unsafe { (*self.0).expiry_carry.next = next.0 };
     }
-
-    unsafe fn queued(self) -> bool
-    {
-        // SAFETY: as for next.
-        unsafe { (*self.0).expiry_carry.queued }
-    }
-
-    unsafe fn mark_queued(self)
-    {
-        // SAFETY: as for next.
-        unsafe { (*self.0).expiry_carry.queued = true };
-    }
-
-    unsafe fn mark_unqueued(self)
-    {
-        // SAFETY: as for next.
-        unsafe { (*self.0).expiry_carry.queued = false };
-    }
 }
-
-/// The BSP timer's carried expiries ([`expiry_carry`]): the timed IPC parks
-/// whose source stayed busy for [`TIMER_SOURCE_TRIES`], each still popped and
-/// holding one expiry pin on its TCB. Reached only by [`sleep_check_wakeups`],
-/// on the BSP's non-reentrant timer path, so it has one user at a time.
-#[cfg(not(test))]
-static mut EXPIRY_CARRY: expiry_carry::CarryQueue<CarriedTcb> = expiry_carry::CarryQueue::new();
 
 /// Why [`sleep_list_add`] did not list the thread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SleepAddError
 {
-    /// `sleep_deadline` was already 0 under `SLEEP_LIST_LOCK`: a cancellation
+    /// `sleep_deadline` was already 0 under its sleep list's lock: a cancellation
     /// (`sleep_list_remove`) landed between the park commit and the add. The
     /// caller must not arm the timeout; the cancellation owns the episode.
     Cancelled,
@@ -2857,11 +2986,41 @@ pub fn sleep_deadline_after_ms(ms: u64) -> u64
     now.saturating_add(ms.saturating_mul(tps) / 1000).max(1)
 }
 
-/// Add a thread to the sleep list. The TCB must already have
-/// `sleep_deadline` set and state = Blocked.
+/// Record `deadline` as the running parker `tcb`'s sleep deadline, and this
+/// CPU as its `sleep_cpu`, the CPU whose sleep list the entry goes on. The CPU
+/// is stored first, so every edge that carries the deadline to a claimer (the
+/// source lock, the park commit's `sched_lock`, the publish of `reply_tcb` or
+/// of a slot-parked receiver) carries the CPU with it
+/// (core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List Invariants,
+/// invariant 1). A `deadline` of 0 is an untimed park's: it lists nothing.
+///
+/// # Safety
+/// `tcb` is this CPU's running thread, with no sleep-list entry, before its
+/// park can be claimed.
+#[cfg(not(test))]
+pub unsafe fn arm_sleep_deadline(tcb: *mut ThreadControlBlock, deadline: u64)
+{
+    let cpu = crate::arch::current::cpu::current_cpu();
+    // SAFETY: tcb is the running caller (contract); both fields are atomic.
+    unsafe {
+        (*tcb)
+            .sleep_cpu
+            .store(cpu, core::sync::atomic::Ordering::Relaxed);
+    }
+    // SAFETY: as above.
+    unsafe {
+        (*tcb)
+            .sleep_deadline
+            .store(deadline, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Add a thread to its CPU's sleep list (the list its `sleep_cpu` names). The
+/// TCB must already have `sleep_deadline` set by [`arm_sleep_deadline`] and
+/// state = Blocked.
 ///
 /// Refuses with [`SleepAddError::Cancelled`] when `sleep_deadline` reads 0
-/// under the lock: the caller MUST NOT arm or withdraw, and proceeds to
+/// under the list's lock: the caller MUST NOT arm or withdraw, and proceeds to
 /// `schedule()`, where the cancellation's stamp decides the resume. The list
 /// has no capacity to exhaust. A TCB already listed keeps its single entry,
 /// re-keyed to the deadline the caller just wrote.
@@ -2872,14 +3031,15 @@ pub fn sleep_deadline_after_ms(ms: u64) -> u64
 #[cfg(not(test))]
 pub unsafe fn sleep_list_add(tcb: *mut ThreadControlBlock) -> Result<(), SleepAddError>
 {
-    // SAFETY: lock serialises all sleep list access.
-    let saved = unsafe { SLEEP_LIST_LOCK.lock_raw() };
-    // SAFETY: SLEEP_LIST is reached only under SLEEP_LIST_LOCK, held here, so
-    // this is its only reference.
-    let list = unsafe { &mut *core::ptr::addr_of_mut!(SLEEP_LIST) };
+    // SAFETY: tcb is the running parker (contract), which stored its
+    // sleep_cpu itself.
+    let home = unsafe { home_list(tcb) };
+    // SAFETY: the list lock is a leaf; paired with the unlock_raw below.
+    let saved = unsafe { home.lock.lock_raw() };
     // SAFETY: tcb valid per caller contract.
     let node = unsafe { core::ptr::addr_of_mut!((*tcb).sleep_node) };
-    // SAFETY: node is the sleep_node of a live TCB, owned by this lock, held.
+    // SAFETY: node is the sleep_node of a live TCB, unlinked or linked in
+    // this list (its sleep_cpu's), whose lock is held.
     let listed = unsafe { (*node).is_linked() };
     debug_assert!(
         !listed,
@@ -2899,24 +3059,30 @@ pub unsafe fn sleep_list_add(tcb: *mut ThreadControlBlock) -> Result<(), SleepAd
     }
     else
     {
+        // SAFETY: the list's lock is held, so this is its heap's only
+        // reference.
+        let heap = unsafe { &mut *home.heap.get() };
         if listed
         {
-            // SAFETY: node is linked in SLEEP_LIST, whose lock is held.
-            unsafe { list.remove(node) };
+            // SAFETY: node is linked in this list, whose lock is held.
+            unsafe { heap.remove(node) };
         }
         // SAFETY: node is the unlinked sleep_node of a live TCB, which stays
         // valid until removed (its dealloc removes it under this lock); the
         // lock is held.
-        unsafe { list.insert(node, deadline) };
+        unsafe { heap.insert(node, deadline) };
+        // SAFETY: the lock is held.
+        unsafe { home.note_earliest() };
         Ok(())
     };
     // SAFETY: paired with lock_raw above.
-    unsafe { SLEEP_LIST_LOCK.unlock_raw(saved) };
+    unsafe { home.lock.unlock_raw(saved) };
     result
 }
 
-/// Cancel `tcb`'s pending sleep: under `SLEEP_LIST_LOCK`, remove its entry, if
-/// listed, and clear its `sleep_deadline`.
+/// Cancel `tcb`'s pending sleep: under the lock of its CPU's sleep list (the
+/// one its `sleep_cpu` names), remove its entry, if listed, and clear its
+/// `sleep_deadline`.
 ///
 /// Returns `true` if `sleep_deadline` was non-zero, i.e. this call cancelled
 /// a pending sleep — listed, or committed but not yet added (a later
@@ -2926,22 +3092,29 @@ pub unsafe fn sleep_list_add(tcb: *mut ThreadControlBlock) -> Result<(), SleepAd
 /// See core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List Invariants.
 ///
 /// # Safety
-/// `tcb` must point to a live TCB (kept alive by the caller's lock or claim).
+/// `tcb` must point to a live TCB (kept alive by the caller's lock or claim),
+/// and the caller is ordered after its current park's commit or publish.
 #[cfg(not(test))]
 pub unsafe fn sleep_list_remove(tcb: *mut ThreadControlBlock) -> bool
 {
-    // SAFETY: lock serialises all sleep list access.
-    let saved = unsafe { SLEEP_LIST_LOCK.lock_raw() };
+    // SAFETY: tcb is live, and the caller is ordered after its park's
+    // sleep_cpu store (contract).
+    let home = unsafe { home_list(tcb) };
+    // SAFETY: the list lock is a leaf; paired with the unlock_raw below.
+    let saved = unsafe { home.lock.lock_raw() };
     // SAFETY: tcb valid per caller contract.
     let node = unsafe { core::ptr::addr_of_mut!((*tcb).sleep_node) };
-    // SAFETY: node is the sleep_node of a live TCB, owned by this lock, held.
+    // SAFETY: node is the sleep_node of a live TCB, unlinked or linked in
+    // this list, whose lock is held.
     if unsafe { (*node).is_linked() }
     {
-        // SAFETY: SLEEP_LIST is reached only under SLEEP_LIST_LOCK, held here,
-        // so this is its only reference.
-        let list = unsafe { &mut *core::ptr::addr_of_mut!(SLEEP_LIST) };
-        // SAFETY: node is linked in SLEEP_LIST, whose lock is held.
-        unsafe { list.remove(node) };
+        // SAFETY: the list's lock is held, so this is its heap's only
+        // reference.
+        let heap = unsafe { &mut *home.heap.get() };
+        // SAFETY: node is linked in this list, whose lock is held.
+        unsafe { heap.remove(node) };
+        // SAFETY: the lock is held.
+        unsafe { home.note_earliest() };
     }
     // SAFETY: tcb valid per caller contract; sleep_deadline is atomic.
     let pending = unsafe {
@@ -2950,7 +3123,7 @@ pub unsafe fn sleep_list_remove(tcb: *mut ThreadControlBlock) -> bool
             .swap(0, core::sync::atomic::Ordering::Relaxed)
     } != 0;
     // SAFETY: paired with lock_raw above.
-    unsafe { SLEEP_LIST_LOCK.unlock_raw(saved) };
+    unsafe { home.lock.unlock_raw(saved) };
     pending
 }
 
@@ -2975,9 +3148,10 @@ pub unsafe fn expiry_pins_wait(tcb: *mut ThreadControlBlock)
     let pins = unsafe { &(*tcb).expiry_pins };
     // Acquire: a 0 orders every expiry's last access to tcb (its Release
     // decrement) before the caller's free. A pin the pop took before the
-    // caller's entry removal is visible here: the pop took it under
-    // SLEEP_LIST_LOCK, ahead of its Release clear of the deadline, and the
-    // removal reads the deadline or takes that lock after it.
+    // caller's entry removal is visible here: the pop took it under its
+    // list's lock, ahead of its Release clear of the deadline, and the
+    // removal reads the deadline or takes that lock (the list its sleep_cpu
+    // names, the pop's) after it.
     if pins.load(core::sync::atomic::Ordering::Acquire) == 0
     {
         return;
@@ -2998,15 +3172,17 @@ pub unsafe fn expiry_pins_wait(tcb: *mut ThreadControlBlock)
     crate::percpu::preempt_enable();
 }
 
-/// Check sleeping threads and wake any whose deadline has passed.
+/// Check this CPU's sleepers and wake any whose deadline has passed.
 ///
-/// Called from `timer_tick()` on the BSP. Pops the expired minimum entries
-/// into [`SLEEP_BATCH`] under the sleep list lock, at most
-/// [`SLEEP_WAKE_BATCH`] of them, clearing each `sleep_deadline` there; then,
-/// after releasing the lock, retries at most [`CARRY_RETRIES_PER_TICK`]
-/// carried expiries ([`EXPIRY_CARRY`]), oldest first, and resolves this
-/// pop's. Entries the pop left stay listed for the next tick, and the pop
-/// records how far it reached in [`SLEEP_POP_HORIZON`].
+/// Called from every CPU's `timer_tick()`, with `cpu` the calling CPU, before
+/// the tick takes its scheduler lock. While the list's earliest deadline is
+/// ahead of the current tick, it only retries carried expiries. Otherwise it
+/// pops the expired minimum entries of this CPU's list into its batch under
+/// the list's lock, at most [`SLEEP_WAKE_BATCH`] of them, clearing each
+/// `sleep_deadline` there; then, after releasing the lock, retries at most
+/// [`CARRY_RETRIES_PER_TICK`] of this CPU's carried expiries, oldest first,
+/// and resolves this pop's. Entries the pop left stay listed for the next
+/// tick, and the pop records how far it reached in the list's pop horizon.
 ///
 /// A popped entry is a plain sleeper (`ipc_state == None`), claimed at the
 /// pop, or a timed IPC park (an endpoint call or receive, a wait-set wait, a
@@ -3016,49 +3192,53 @@ pub unsafe fn expiry_pins_wait(tcb: *mut ThreadControlBlock)
 /// thread's `sched_lock`, so no snapshot holds a source pointer; the pop pins
 /// the thread's TCB until the expiry resolves. A cancel whose source stayed
 /// busy for [`TIMER_SOURCE_TRIES`] is carried, popped and pinned, to a later
-/// tick. The carry queue has no capacity to fill and a tick retries a fixed
-/// number of its entries, so one tick's work is bounded whatever userspace
-/// does to a source, and the pop takes its full batch whatever is carried.
-/// Every other claimer of a listed park removes its entry, so no other binding
-/// can be popped (core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List
-/// Invariants).
+/// tick of this CPU ([`carry_expiry`]). The carry queue has no capacity to
+/// fill and a tick retries a fixed number of its entries, so one tick's work
+/// is bounded whatever userspace does to a source, and the pop takes its full
+/// batch whatever is carried. Every other claimer of a listed park removes its
+/// entry under this list's lock, so no other binding can be popped
+/// (core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List Invariants).
 #[cfg(not(test))]
-pub fn sleep_check_wakeups()
+pub fn sleep_check_wakeups(cpu: usize)
 {
+    // SAFETY: cpu is the calling CPU, so < CPU_COUNT, and a timer tick runs
+    // only after init_per_cpu_storage.
+    let list = unsafe { sleep_list_for(cpu) };
+    // SAFETY: the carry queue is reached only here, on this CPU's
+    // non-reentrant timer path, so this is its only reference.
+    let carry = unsafe { &mut *list.carry.get() };
     let now = crate::arch::current::timer::current_tick();
+    if now < list.earliest.load(core::sync::atomic::Ordering::Relaxed)
+    {
+        // Nothing listed is due: every entry is keyed at or past `earliest`.
+        list.pop_horizon
+            .store(now, core::sync::atomic::Ordering::Relaxed);
+        retry_carried(carry);
+        return;
+    }
 
-    // SAFETY: SLEEP_BATCH is reached only here, on the BSP's non-reentrant
-    // timer path, so this is its only reference.
-    let batch = unsafe { &mut *core::ptr::addr_of_mut!(SLEEP_BATCH) };
+    // SAFETY: the batch is reached only here, as the carry queue.
+    let batch = unsafe { &mut *list.batch.get() };
     let mut popped = 0usize;
 
-    // SAFETY: lock serialises all sleep list access.
-    let saved = unsafe { SLEEP_LIST_LOCK.lock_raw() };
+    // SAFETY: the list lock is a leaf; paired with the unlock_raw below.
+    let saved = unsafe { list.lock.lock_raw() };
 
-    // SAFETY: SLEEP_LIST is reached only under SLEEP_LIST_LOCK, held here, so
-    // this is its only reference.
-    let heap = unsafe { &mut *core::ptr::addr_of_mut!(SLEEP_LIST) };
+    // SAFETY: the list's lock is held, so this is its heap's only reference.
+    let heap = unsafe { &mut *list.heap.get() };
     let take = |node: *mut deadline_heap::DeadlineNode| {
         // SAFETY: node is the sleep_node field of a TCB alive under the lock,
         // which the pop below holds while it calls this.
         let tcb = unsafe { tcb_of_sleep_node(node) };
         #[expect(
             clippy::multiple_unsafe_ops_per_block,
-            reason = "fields of this pop's TCB, alive under the held SLEEP_LIST_LOCK"
+            reason = "fields of this pop's TCB, alive under the held list lock"
         )]
         // SAFETY: each listed TCB is alive under the lock:
-        // dealloc_object(Thread) removes its entry under the same lock before
-        // it frees it.
+        // dealloc_object(Thread) removes its entry under the same lock (its
+        // sleep_cpu's list) before it frees it.
         let expiry = unsafe {
-            debug_assert!(
-                (*tcb)
-                    .sleep_deadline
-                    .load(core::sync::atomic::Ordering::Relaxed)
-                    == (*node).key(),
-                "sleep_check_wakeups: tid={} listed under a stale deadline",
-                (*tcb).thread_id
-            );
-            // Snapshot the binding under SLEEP_LIST_LOCK. The expiry below
+            // Snapshot the binding under the list's lock. The expiry below
             // dispatches off this snapshot and never re-reads the live
             // binding to choose its arm.
             let ipc_state = (*tcb).ipc_state;
@@ -3113,11 +3293,22 @@ pub fn sleep_check_wakeups()
             // The pop consumes the deadline with the entry, so a
             // sleep_list_remove racing this claim sees 0 and leaves the
             // episode to the timer. Release: a reply rebind that reads this 0
-            // writes the binding pair without SLEEP_LIST_LOCK, after the
-            // snapshot above.
-            (*tcb)
+            // writes the binding pair without the list's lock, after the
+            // snapshot above. Every clear of a listed deadline is made under
+            // this list's lock (each remover locks the list its sleep_cpu
+            // names, this one), so a linked node holds its deadline:
+            // core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List
+            // Invariants, invariant 3, which sleep_home's model checks.
+            let cleared = (*tcb)
                 .sleep_deadline
-                .store(0, core::sync::atomic::Ordering::Release);
+                .swap(0, core::sync::atomic::Ordering::Release);
+            debug_assert!(
+                cleared != 0 && cleared == (*node).key(),
+                "sleep_check_wakeups: tid={} listed under deadline {} keyed {}",
+                (*tcb).thread_id,
+                cleared,
+                (*node).key()
+            );
             SleepExpiry {
                 tcb,
                 ipc_state,
@@ -3134,16 +3325,16 @@ pub fn sleep_check_wakeups()
     // At most SLEEP_WAKE_BATCH entries leave the list per tick, so this hold
     // and the expiries below are bounded whatever the number of sleepers due;
     // the rest stay listed, due, for the next tick.
-    // SAFETY: SLEEP_LIST_LOCK is held, and `take` changes no heap link.
+    // SAFETY: the list's lock is held, and `take` changes no heap link.
     let horizon = unsafe { heap.pop_expired(now, SLEEP_WAKE_BATCH, take) };
-    SLEEP_POP_HORIZON.store(horizon, core::sync::atomic::Ordering::Relaxed);
+    list.pop_horizon
+        .store(horizon, core::sync::atomic::Ordering::Relaxed);
+    // SAFETY: the list's lock is held.
+    unsafe { list.note_earliest() };
 
     // SAFETY: paired with lock_raw above.
-    unsafe { SLEEP_LIST_LOCK.unlock_raw(saved) };
+    unsafe { list.lock.unlock_raw(saved) };
 
-    // SAFETY: EXPIRY_CARRY is reached only here, on the BSP's non-reentrant
-    // timer path, so this is its only reference.
-    let carry = unsafe { &mut *core::ptr::addr_of_mut!(EXPIRY_CARRY) };
     retry_carried(carry);
     for &expiry in batch.iter().take(popped)
     {
@@ -3154,10 +3345,10 @@ pub fn sleep_check_wakeups()
     }
 }
 
-/// Retry the oldest carried expiries of [`sleep_check_wakeups`], at most
-/// [`CARRY_RETRIES_PER_TICK`] of them. One still contended goes back to the
-/// queue's tail, so every carried expiry is retried within
-/// `ceil(len / CARRY_RETRIES_PER_TICK)` ticks of its last try.
+/// Retry the oldest carried expiries of this CPU's [`sleep_check_wakeups`],
+/// at most [`CARRY_RETRIES_PER_TICK`] of them. One still contended is carried
+/// again ([`carry_expiry`]), to the queue's tail, so every carried expiry is
+/// retried within `ceil(len / CARRY_RETRIES_PER_TICK)` ticks of its last try.
 #[cfg(not(test))]
 fn retry_carried(carry: &mut expiry_carry::CarryQueue<CarriedTcb>)
 {
@@ -3170,49 +3361,104 @@ fn retry_carried(carry: &mut expiry_carry::CarryQueue<CarriedTcb>)
         {
             break;
         };
-        // SAFETY: carried.0 is pinned (above); its expiry_carry is this
-        // path's.
-        let snapshot = unsafe { (*carried.0).expiry_carry };
+        // Release the link and take the carried snapshot in one swap: a later
+        // park another CPU merged in since this queue linked the thread is in
+        // it, and a carry after the swap claims the link anew. AcqRel: the
+        // Release orders this queue's last write of the link (pop_front's)
+        // before a later claimer's, and the Acquire orders a merger's
+        // snapshot before this retry.
+        // SAFETY: carried.0 is kept allocated by the queue entry's pin, which
+        // this retry now holds; the word is atomic.
+        let word = sleep_home::CarryWord(unsafe {
+            (*carried.0).expiry_carry.word.swap(
+                sleep_home::CarryWord::IDLE.0,
+                core::sync::atomic::Ordering::AcqRel,
+            )
+        });
+        debug_assert!(
+            word.is_queued(),
+            "retry_carried: a queued thread's carry word is idle"
+        );
+        let snap = word.snap();
+        let ipc_state = thread::IpcThreadState::from_carry_code(snap.state);
+        debug_assert!(
+            ipc_state.is_some(),
+            "retry_carried: carry code {} names no IPC state",
+            snap.state
+        );
+        // A fault park is never listed, so never carried: resolve_expiry
+        // claims nothing for it and drops the pin.
         let expiry = SleepExpiry {
             tcb: carried.0,
-            ipc_state: snapshot.ipc_state,
-            park_seq: snapshot.park_seq,
+            ipc_state: ipc_state.unwrap_or(thread::IpcThreadState::BlockedOnFault),
+            park_seq: snap.park_seq,
         };
         if resolve_expiry(expiry)
         {
-            // SAFETY: still pinned (resolve_expiry kept its pin), and not
-            // queued (popped above).
-            let requeued = unsafe { carry.push_back(carried) };
-            debug_assert!(requeued, "retry_carried: a popped carry still queued");
+            carry_expiry(carry, expiry);
         }
     }
 }
 
-/// Carry `expiry`, a park this tick popped whose source stayed busy, to a
-/// later tick: record its snapshot in its TCB and queue the TCB, which keeps
-/// the pin the pop took. A TCB already queued carries an earlier park, which
-/// is no longer the thread's (a thread is in one park at a time, and this pop
-/// is of a park listed after that one's pop), so that park's retry could only
-/// lose: its snapshot is replaced, and the pin it held is dropped, the TCB
-/// staying pinned by this expiry's.
+/// Carry `expiry`, a park this CPU's tick popped or retried whose source
+/// stayed busy, to a later tick, keeping the pin the pop took.
+///
+/// The thread's carry word decides where ([`sleep_home::carry_join`]): a
+/// thread in no carry queue is claimed and linked at the tail of this CPU's,
+/// which then holds the pin. A thread already queued, on this CPU or another,
+/// holds the snapshot of another park; the two are merged into its word, the
+/// later park kept, and this expiry's pin is dropped, the TCB staying pinned
+/// by the queued one's. The earlier park is no longer the thread's (a thread
+/// is in one park at a time), so its retry could only lose, and the queue
+/// that holds the thread retries the later one
+/// (core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List Invariants).
 #[cfg(not(test))]
 fn carry_expiry(carry: &mut expiry_carry::CarryQueue<CarriedTcb>, expiry: SleepExpiry)
 {
     let tcb = expiry.tcb;
-    // SAFETY: tcb is kept allocated by this expiry's pin; its expiry_carry is
-    // the BSP timer path's, which is this caller.
-    let slot = unsafe { &mut (*tcb).expiry_carry };
-    slot.ipc_state = expiry.ipc_state;
-    slot.park_seq = expiry.park_seq;
-    // SAFETY: tcb is pinned (above), and every queued TCB holds a pin.
-    if !unsafe { carry.push_back(CarriedTcb(tcb)) }
+    let snap = sleep_home::CarrySnap {
+        state: expiry.ipc_state.carry_code(),
+        park_seq: expiry.park_seq,
+    };
+    // SAFETY: tcb is kept allocated by this expiry's pin; the word is atomic.
+    let word = unsafe { &(*tcb).expiry_carry.word };
+    // A failed exchange follows another CPU's merge into the word or its
+    // retry's take of it, each made at most once a tick per carried park.
+    let mut seen = sleep_home::CarryWord(word.load(core::sync::atomic::Ordering::Acquire));
+    let join = loop
     {
-        // SAFETY: tcb stays pinned by this expiry's pin after this drop of
-        // the earlier one's. Release, as every pin drop.
-        unsafe {
-            (*tcb)
-                .expiry_pins
-                .fetch_sub(1, core::sync::atomic::Ordering::Release);
+        let (next, join) = sleep_home::carry_join(seen, snap);
+        // AcqRel: a link claim orders the previous queue's release of the
+        // link before this queue's writes of it; a merge publishes its
+        // snapshot to the retry's Acquire swap.
+        match word.compare_exchange_weak(
+            seen.0,
+            next.0,
+            core::sync::atomic::Ordering::AcqRel,
+            core::sync::atomic::Ordering::Acquire,
+        )
+        {
+            Ok(_) => break join,
+            Err(current) => seen = sleep_home::CarryWord(current),
+        }
+    };
+    match join
+    {
+        sleep_home::CarryJoin::Link =>
+        {
+            // SAFETY: tcb is pinned, and this CPU claimed its link, so no
+            // queue holds it; every queued TCB holds a pin.
+            unsafe { carry.push_back(CarriedTcb(tcb)) };
+        }
+        sleep_home::CarryJoin::Merged =>
+        {
+            // SAFETY: tcb stays pinned by the queued expiry's pin after this
+            // drop of this one's. Release, as every pin drop.
+            unsafe {
+                (*tcb)
+                    .expiry_pins
+                    .fetch_sub(1, core::sync::atomic::Ordering::Release);
+            }
         }
     }
 }
@@ -3221,7 +3467,7 @@ fn carry_expiry(carry: &mut expiry_carry::CarryQueue<CarriedTcb>, expiry: SleepE
 /// claim and wake a plain sleeper, or expire a timed IPC park as a cancel and
 /// wake it on a win, then drop the expiry's pin. Returns true, keeping the pin,
 /// when the park's source stayed busy for [`TIMER_SOURCE_TRIES`]; the caller
-/// then carries the expiry ([`EXPIRY_CARRY`]).
+/// then carries the expiry ([`carry_expiry`]).
 #[cfg(not(test))]
 fn resolve_expiry(
     SleepExpiry {
@@ -3233,8 +3479,8 @@ fn resolve_expiry(
 {
     let claimed = match ipc_state
     {
-        // Plain sleep: the timer is the only waker, claimed under
-        // SLEEP_LIST_LOCK at the pop (wake_in_flight = 1), so a concurrent
+        // Plain sleep: the timer is the only waker, claimed under its
+        // list's lock at the pop (wake_in_flight = 1), so a concurrent
         // dealloc(tcb) is gated and tcb stays valid until enqueue_and_wake.
         thread::IpcThreadState::None => true,
 
@@ -3553,10 +3799,11 @@ fn idle_tcb(cpu: usize, stack_top: u64) -> ThreadControlBlock
         wake_in_flight: core::sync::atomic::AtomicU32::new(0),
         death_observers: thread::DeathObserverChain::new(),
         exit_reason: 0,
+        sleep_cpu: core::sync::atomic::AtomicU32::new(0),
         sleep_deadline: core::sync::atomic::AtomicU64::new(0),
         sleep_node: crate::sched::deadline_heap::DeadlineNode::new(),
         expiry_pins: core::sync::atomic::AtomicU32::new(0),
-        expiry_carry: crate::sched::thread::ExpiryCarry::EMPTY,
+        expiry_carry: crate::sched::thread::ExpiryCarry::new(),
         extended: thread::ExtendedState::empty(),
         // Idle TCBs stay off the registry: they bind no CSpace
         // or address space (null above), so the object-teardown
@@ -3887,6 +4134,20 @@ fn init_per_cpu_storage(cpu_count: u32, allocator: &mut BuddyAllocator)
             .store(u64::MAX, core::sync::atomic::Ordering::Relaxed);
     }
     CPU_DIAG_PTR.store(diag_ptr, core::sync::atomic::Ordering::Release);
+
+    // SLEEP_LISTS slab: one empty sleep list per CPU, initialised in place
+    // (SleepList::new() is const, so the writes are straight stores).
+    let lists_ptr = alloc_per_cpu_slab::<SleepList>(SLEEP_LISTS_SLAB, n, allocator);
+    for cpu in 0..n
+    {
+        // SAFETY: the slab covers n lists; cpu < n.
+        let slot = unsafe { lists_ptr.add(cpu) };
+        // SAFETY: slot is an aligned slot of the fresh slab (page-aligned,
+        // and SleepList's size is a multiple of its alignment), which
+        // nothing else reaches before SLEEP_LISTS_PTR is published below.
+        unsafe { core::ptr::write(slot, SleepList::new()) };
+    }
+    SLEEP_LISTS_PTR.store(lists_ptr, core::sync::atomic::Ordering::Release);
 
     // Per-CPU arch data (PerCpuData) and APIC-ID slabs.
     crate::percpu::init_storage(n, sched_ptr, diag_ptr, allocator);
@@ -6242,8 +6503,8 @@ pub unsafe fn commit_blocked_under_local_lock(
 /// The rebind sets `park_seq`'s low bit rather than starting a new even value,
 /// so the reply park stays in the send park's call episode
 /// (`thread::call_episode`), which a timed call's expiry claims. A timed
-/// caller stays on the sleep list across the rebind, so its binding pair is
-/// written under `SLEEP_LIST_LOCK`, which the timer pop snapshots it under
+/// caller stays on its sleep list across the rebind, so its binding pair is
+/// written under that list's lock, which the timer pop snapshots it under
 /// (core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List Invariants,
 /// invariant 6).
 ///
@@ -6288,13 +6549,15 @@ pub unsafe fn commit_reply_rebind_under_local_lock(
                     .swap(tcb, core::sync::atomic::Ordering::AcqRel)
             };
             // A timed call stays listed across the rebind, and the timer
-            // pop reads this pair under SLEEP_LIST_LOCK alone, so a listed
+            // pop reads this pair under the list's lock alone, so a listed
             // caller's pair is written under it too (a leaf under
-            // sched_lock). The deadline is stable here but for the pop's
-            // clear: the caller was armed under ep.lock, which the dequeue
-            // holds. A zero read is an untimed call or one the pop already
-            // consumed; the Acquire pairs with the pop's Release clear,
-            // ordering its snapshot before these writes.
+            // sched_lock): the lock of the list the caller's sleep_cpu names,
+            // which the arm under ep.lock ordered before this dequeue. The
+            // deadline is stable here but for the pop's clear: the caller was
+            // armed under ep.lock, which the dequeue holds. A zero read is an
+            // untimed call or one the pop already consumed; the Acquire pairs
+            // with the pop's Release clear, ordering its snapshot before these
+            // writes.
             // SAFETY: tcb is a valid TCB; sleep_deadline is atomic.
             let listed = unsafe {
                 (*tcb)
@@ -6303,23 +6566,26 @@ pub unsafe fn commit_reply_rebind_under_local_lock(
             } != 0;
             let sleep_saved = if listed
             {
-                // SAFETY: SLEEP_LIST_LOCK nests under the held sched_lock as a
+                // SAFETY: tcb is live, and its arm's sleep_cpu store is
+                // ordered before this dequeue (ep.lock).
+                let home = unsafe { home_list(tcb) };
+                // SAFETY: a list lock nests under the held sched_lock as a
                 // leaf; paired with the unlock_raw below.
-                Some(unsafe { SLEEP_LIST_LOCK.lock_raw() })
+                Some((home, unsafe { home.lock.lock_raw() }))
             }
             else
             {
                 None
             };
             // SAFETY: tcb is a valid TCB; the binding pair is written under its
-            // held sched_lock, and under SLEEP_LIST_LOCK while listed.
+            // held sched_lock, and under its list's lock while listed.
             unsafe { (*tcb).ipc_state = ipc };
             // SAFETY: as for ipc_state.
             unsafe { (*tcb).blocked_on_object = server.cast::<u8>() };
-            if let Some(s) = sleep_saved
+            if let Some((home, s)) = sleep_saved
             {
                 // SAFETY: paired with the lock_raw above.
-                unsafe { SLEEP_LIST_LOCK.unlock_raw(s) };
+                unsafe { home.lock.unlock_raw(s) };
             }
             // SAFETY: tcb is a valid TCB; park_seq is atomic.
             unsafe {
@@ -6343,7 +6609,7 @@ pub unsafe fn commit_reply_rebind_under_local_lock(
             // finds the retired binding and takes it for a plain sleep.
             // SAFETY: tcb is a valid TCB whose episode the caller's send-queue
             // dequeue claimed, not yet woken; no sleep-list lock is held
-            // (SLEEP_LIST_LOCK nests under the held sched_lock as a leaf).
+            // (a list lock nests under the held sched_lock as a leaf).
             unsafe { crate::ipc::cancel_timed_entry(tcb) };
             // SAFETY: tcb is a valid TCB; the binding pair is written under its
             // held sched_lock, the pair's serializer.
@@ -11805,8 +12071,8 @@ unsafe fn current_marked_to_leave(
 /// uncharged does not hold it there. A thread queued
 /// here that outranks the running one is not the tick's to decide: the
 /// interrupt's return to user mode does ([`preempt_if_outranked`]).
-/// Also runs the BSP sleep-list and watchdog checks and the per-CPU load
-/// balancer, and posts this CPU's `SOLE_REF` return-work bit while the
+/// Also expires this CPU's sleep list, runs the BSP's watchdog checks and the
+/// per-CPU load balancer, and posts this CPU's `SOLE_REF` return-work bit while the
 /// sole-reference table has work, whichever CPU left it, so the next return to
 /// user mode of any CPU a tick reaches makes a pass
 /// (core/kernel/docs/capability-internals.md § Sole-Reference Observers). This
@@ -11878,6 +12144,11 @@ pub unsafe fn timer_tick()
     // SAFETY: interrupt context, interrupts disabled, no lock held.
     unsafe { crate::klog::tick(cpu) };
 
+    // This CPU's sleepers: every CPU expires the entries of its own sleep
+    // list, with no lock held (the pop takes the list's lock, and the
+    // expiries scheduler and source locks).
+    sleep_check_wakeups(cpu);
+
     // SAFETY: an interrupt on a CPU whose per-CPU pointer is installed;
     // percpu::init_storage named its scheduler, initialised by init().
     let sched = unsafe { crate::percpu::current_scheduler() };
@@ -11905,13 +12176,12 @@ pub unsafe fn timer_tick()
             "timer_tick: current TCB magic corrupt on cpu {cpu}"
         );
     }
-    // Check sleeping threads on BSP before any early returns.
+    // The BSP runs the watchdogs.
     if cpu == 0
     {
-        // Release scheduler lock first — sleep_check_wakeups acquires its own lock.
+        // Release scheduler lock first — the watchdog takes scheduler locks.
         // SAFETY: Paired with lock_raw above.
         unsafe { sched.lock.unlock_raw(saved) };
-        sleep_check_wakeups();
         watchdog_tick_and_check();
         // Re-acquire for the timeslice logic below.
         // SAFETY: lock was released above; re-acquiring for timeslice checks.

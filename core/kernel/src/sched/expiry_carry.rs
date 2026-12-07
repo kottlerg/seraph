@@ -3,11 +3,12 @@
 
 // core/kernel/src/sched/expiry_carry.rs
 
-//! The sleep-list timer's queue of carried expiries.
+//! A CPU's queue of carried sleep-timer expiries.
 //!
 //! A timed IPC park whose source lock stays busy for the timer's bounded
 //! tries (`crate::sched::TIMER_SOURCE_TRIES`) is not resolved in its tick: it
-//! stays popped and pinned, and joins this queue. Each later tick retries at
+//! stays popped and pinned, and joins the carry queue of the CPU that popped
+//! it. Each later tick retries at
 //! most a fixed number of carried expiries, oldest first, and puts the ones
 //! still contended back at the tail. The queue is intrusive (each element
 //! holds its own link), so it has no capacity to fill: however many parks
@@ -18,6 +19,9 @@
 //! kernel's element is the thread's TCB (`ThreadControlBlock::expiry_carry`),
 //! and how an expiry resolves is the timer's (`crate::sched::sleep_check_wakeups`,
 //! core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List Invariants).
+//! An element has one link, so it is in at most one queue: the caller claims
+//! the link before [`CarryQueue::push_back`] and releases it after
+//! [`CarryQueue::pop_front`] (`crate::sched::sleep_home`'s carry word).
 
 /// An element of a [`CarryQueue`], reached through a copyable handle (a
 /// pointer) that holds its intrusive link.
@@ -37,24 +41,6 @@ pub trait CarryLink: Copy + PartialEq
     /// # Safety
     /// `self` names a live element.
     unsafe fn set_next(self, next: Self);
-
-    /// Whether this element is in a queue.
-    ///
-    /// # Safety
-    /// `self` names a live element.
-    unsafe fn queued(self) -> bool;
-
-    /// Mark this element as in a queue.
-    ///
-    /// # Safety
-    /// `self` names a live element.
-    unsafe fn mark_queued(self);
-
-    /// Mark this element as in no queue.
-    ///
-    /// # Safety
-    /// `self` names a live element.
-    unsafe fn mark_unqueued(self);
 }
 
 /// A FIFO of elements linked through their own [`CarryLink`].
@@ -83,22 +69,15 @@ impl<E: CarryLink> CarryQueue<E>
         self.len
     }
 
-    /// Append `e` at the tail. Returns false, changing nothing, when `e` is
-    /// already queued.
+    /// Append `e` at the tail.
     ///
     /// # Safety
-    /// `e` names a live element, and every queued element is live.
-    pub unsafe fn push_back(&mut self, e: E) -> bool
+    /// `e` names a live element in no queue, whose link the caller has
+    /// claimed, and every queued element is live.
+    pub unsafe fn push_back(&mut self, e: E)
     {
-        // SAFETY: e is live (contract).
-        if unsafe { e.queued() }
-        {
-            return false;
-        }
-        // SAFETY: e is live (contract).
+        // SAFETY: e is live, and its link is the caller's (contract).
         unsafe { e.set_next(E::NULL) };
-        // SAFETY: as above.
-        unsafe { e.mark_queued() };
         if self.tail == E::NULL
         {
             self.head = e;
@@ -110,10 +89,10 @@ impl<E: CarryLink> CarryQueue<E>
         }
         self.tail = e;
         self.len = self.len.saturating_add(1);
-        true
     }
 
-    /// Remove and return the head, or `None` when the queue is empty.
+    /// Remove and return the head, or `None` when the queue is empty. The
+    /// queue no longer writes the head's link; the caller releases it.
     ///
     /// # Safety
     /// Every queued element is live.
@@ -133,8 +112,6 @@ impl<E: CarryLink> CarryQueue<E>
         }
         // SAFETY: as above.
         unsafe { e.set_next(E::NULL) };
-        // SAFETY: as above.
-        unsafe { e.mark_unqueued() };
         self.len = self.len.saturating_sub(1);
         Some(e)
     }
@@ -149,7 +126,6 @@ mod tests
     struct Node
     {
         next: Cell<*const Node>,
-        queued: Cell<bool>,
     }
 
     #[derive(Clone, Copy, PartialEq, Debug)]
@@ -170,24 +146,6 @@ mod tests
             // SAFETY: as above.
             unsafe { (*self.0).next.set(next.0) };
         }
-
-        unsafe fn queued(self) -> bool
-        {
-            // SAFETY: as above.
-            unsafe { (*self.0).queued.get() }
-        }
-
-        unsafe fn mark_queued(self)
-        {
-            // SAFETY: as above.
-            unsafe { (*self.0).queued.set(true) };
-        }
-
-        unsafe fn mark_unqueued(self)
-        {
-            // SAFETY: as above.
-            unsafe { (*self.0).queued.set(false) };
-        }
     }
 
     fn arena(n: usize) -> Vec<Node>
@@ -195,7 +153,6 @@ mod tests
         (0..n)
             .map(|_| Node {
                 next: Cell::new(core::ptr::null()),
-                queued: Cell::new(false),
             })
             .collect()
     }
@@ -215,8 +172,9 @@ mod tests
         let mut q: CarryQueue<P> = CarryQueue::new();
         for n in &nodes
         {
-            // SAFETY: every node of the arena is live for the test.
-            assert!(unsafe { q.push_back(P(core::ptr::from_ref(n))) });
+            // SAFETY: every node of the arena is live for the test, and in
+            // no queue.
+            unsafe { q.push_back(P(core::ptr::from_ref(n))) };
         }
         assert_eq!(q.len(), 3);
         for i in 0..3
@@ -224,7 +182,7 @@ mod tests
             // SAFETY: as above.
             let p = unsafe { q.pop_front() }.expect("queued");
             assert_eq!(idx(&nodes, p), i);
-            assert!(!nodes[i].queued.get());
+            assert!(nodes[i].next.get().is_null());
         }
         // SAFETY: as above.
         assert!(unsafe { q.pop_front() }.is_none());
@@ -232,7 +190,7 @@ mod tests
     }
 
     #[test]
-    fn a_queued_element_is_not_queued_twice()
+    fn a_popped_element_goes_back_behind_the_others()
     {
         let nodes = arena(2);
         let mut q: CarryQueue<P> = CarryQueue::new();
@@ -240,24 +198,54 @@ mod tests
             P(core::ptr::from_ref(&nodes[0])),
             P(core::ptr::from_ref(&nodes[1])),
         );
-        // SAFETY: every node of the arena is live for the test.
-        assert!(unsafe { q.push_back(a) });
+        // SAFETY: every node of the arena is live for the test, and in no
+        // queue.
+        unsafe { q.push_back(a) };
         // SAFETY: as above.
-        assert!(unsafe { q.push_back(b) });
-        // SAFETY: as above.
-        assert!(!unsafe { q.push_back(a) });
+        unsafe { q.push_back(b) };
         assert_eq!(q.len(), 2);
         // SAFETY: as above.
         let p = unsafe { q.pop_front() }.expect("queued");
         assert_eq!(idx(&nodes, p), 0);
-        // Popped, it may be queued again, behind the other.
+        // Popped, it is in no queue, and may be queued again, behind the
+        // other.
         // SAFETY: as above.
-        assert!(unsafe { q.push_back(p) });
+        unsafe { q.push_back(p) };
         // SAFETY: as above.
         let order: Vec<usize> = core::iter::from_fn(|| unsafe { q.pop_front() })
             .map(|p| idx(&nodes, p))
             .collect();
         assert_eq!(order, [1, 0]);
+    }
+
+    // Two queues, one element at a time in either: the element moves between
+    // them through its one link, which each queue writes only while it holds
+    // the element.
+    #[test]
+    fn an_element_moves_between_two_queues()
+    {
+        let nodes = arena(3);
+        let mut first: CarryQueue<P> = CarryQueue::new();
+        let mut second: CarryQueue<P> = CarryQueue::new();
+        let [ex, wy, zed] = [0, 1, 2].map(|i| P(core::ptr::from_ref(&nodes[i])));
+        // SAFETY: every node of the arena is live for the test; each push is
+        // of a node in no queue.
+        unsafe { first.push_back(ex) };
+        // SAFETY: as above.
+        unsafe { first.push_back(wy) };
+        // SAFETY: as above.
+        unsafe { second.push_back(zed) };
+        // SAFETY: as above.
+        let p = unsafe { first.pop_front() }.expect("queued");
+        assert_eq!(p, ex);
+        // SAFETY: as above; ex left the first queue.
+        unsafe { second.push_back(p) };
+        // SAFETY: as above.
+        let first_order: Vec<P> = core::iter::from_fn(|| unsafe { first.pop_front() }).collect();
+        // SAFETY: as above.
+        let second_order: Vec<P> = core::iter::from_fn(|| unsafe { second.pop_front() }).collect();
+        assert_eq!(first_order, [wy]);
+        assert_eq!(second_order, [zed, ex]);
     }
 
     // The tick's discipline: retry at most `per_tick` carried elements,
@@ -271,8 +259,9 @@ mod tests
         let mut q: CarryQueue<P> = CarryQueue::new();
         for n in &nodes
         {
-            // SAFETY: every node of the arena is live for the test.
-            assert!(unsafe { q.push_back(P(core::ptr::from_ref(n))) });
+            // SAFETY: every node of the arena is live for the test, and in
+            // no queue.
+            unsafe { q.push_back(P(core::ptr::from_ref(n))) };
         }
         let per_tick = 3;
         let mut last_retry = [0usize; 10];
@@ -293,8 +282,8 @@ mod tests
                 // Element i stays contended until tick 2 * i.
                 if tick < 2 * i
                 {
-                    // SAFETY: as above.
-                    assert!(unsafe { q.push_back(p) });
+                    // SAFETY: as above; p was popped.
+                    unsafe { q.push_back(p) };
                 }
                 else
                 {

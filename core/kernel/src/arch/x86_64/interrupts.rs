@@ -926,17 +926,41 @@ pub fn are_enabled() -> bool
     rflags & (1 << 9) != 0
 }
 
-/// Send the end-of-interrupt notification to the local APIC.
+/// Send the end-of-interrupt notification to the local APIC, for a vector no I/O
+/// APIC entry names (the timer and the IPIs); a device interrupt is acknowledged
+/// through [`acknowledge`].
+///
+/// Must be called from within an interrupt handler before returning.
+#[cfg(not(test))]
+pub fn eoi()
+{
+    // SAFETY: direct map is active; APIC EOI write is always safe.
+    unsafe {
+        apic_write(APIC_EOI, 0);
+    }
+}
+
+/// No-op test stub.
+#[cfg(test)]
+pub fn eoi() {}
+
+/// Acknowledge a device interrupt at the controller after its dispatch: the local
+/// APIC's EOI ([`eoi`]), sent under the I/O APIC's register lock
+/// ([`super::ioapic::serialized`]). The EOI of a level-triggered vector is
+/// broadcast to the I/O APICs, which clear the Remote IRR of each entry naming the
+/// vector. QEMU's I/O APIC, under a split irqchip, applies that broadcast as a read
+/// and a write of the whole entry, outside the lock its register writes take, so an
+/// entry write landing between the two is lost or restores the Remote IRR the
+/// broadcast cleared. The EOI is a trapping write, done when the broadcast is, and
+/// every entry write ([`super::ioapic::route`], [`mask`], [`unmask`], the
+/// stuck-entry check's pin EOI) holds the same lock, so none overlaps it.
 ///
 /// Must be called from within an interrupt handler before returning.
 /// `_irq` is ignored (the local-APIC EOI register is level-independent).
 #[cfg(not(test))]
 pub fn acknowledge(_irq: u32)
 {
-    // SAFETY: direct map is active; APIC EOI write is always safe.
-    unsafe {
-        apic_write(APIC_EOI, 0);
-    }
+    super::ioapic::serialized(eoi);
 }
 
 /// No-op test stub.

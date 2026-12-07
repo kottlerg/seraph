@@ -1892,7 +1892,7 @@ extern "C" fn ipi_tlb_shootdown_handler()
 
     // Send EOI to local APIC.
     // Vector 250 is the TLB shootdown vector.
-    super::interrupts::acknowledge(u32::from(super::interrupts::IPI_VECTOR_TLB_SHOOTDOWN));
+    super::interrupts::eoi();
 }
 
 /// Wakeup IPI handler (vector 251).
@@ -1913,7 +1913,7 @@ extern "C" fn ipi_wakeup_handler()
     // SAFETY: interrupt context on a CPU whose per-CPU pointer is installed.
     unsafe { crate::percpu::post_return_work(crate::percpu::return_work::PREEMPT) };
     // Send EOI to local APIC. Vector 251 is the wakeup IPI vector.
-    super::interrupts::acknowledge(u32::from(super::interrupts::IPI_VECTOR_WAKEUP));
+    super::interrupts::eoi();
 }
 
 // ── IDT population ────────────────────────────────────────────────────────────

@@ -3328,8 +3328,8 @@ through their own capability.
   acknowledgement and leaving the line's mask as it is. The binding's reference moves to the new
   notification's object and the replaced notification's is given up, once no delivery can still
   hold it: the call returns once the delivery running on the line's CPU, if any, has finished.
-- **Deliver.** Each interrupt masks the line, marks every binding on it as owing an
-  acknowledgement, ORs bit 0 into each bound notification, and completes at the controller. An
+- **Deliver.** Each interrupt marks every binding on it as owing an acknowledgement, masks the
+  line, completes at the controller, and then ORs bit 0 into each bound notification. An
   interrupt the controller forwarded before the mask took effect is delivered too, so a receiver
   can be signalled again before it acknowledges. A receiver whose device did not raise the
   interrupt finds nothing in its device's status and acknowledges. The driver MUST call

@@ -586,8 +586,9 @@ pub(super) unsafe extern "C" fn common_exception_handler(
 
         if !tcb.is_null()
         {
-            // Commit Exited under all-CPU scheduler.locks so a concurrent
-            // dealloc observes a coherent state. See
+            // Commit Exited under the thread's sched_lock and this CPU's
+            // scheduler lock, so a concurrent dealloc observes a coherent
+            // state. See
             // core/kernel/docs/thread-lifecycle-and-sleep.md § Lifecycle State Machine.
             // The reason (`EXIT_FAULT_BASE + vector`) is written in the same
             // hold. A refusal means the thread is already `Exited` (an
@@ -612,7 +613,7 @@ pub(super) unsafe extern "C" fn common_exception_handler(
             let aspace_post = unsafe { crate::sched::record_aspace_end(aspace, reason) };
 
             // SAFETY: tcb validated non-null.
-            let _ = unsafe { crate::sched::exit_under_all_locks(tcb, reason) };
+            let _ = unsafe { crate::sched::exit_current(tcb, reason) };
 
             // Post death notification if bound (exit_reason = EXIT_FAULT_BASE + vector).
             // SAFETY: tcb is valid; post_death_notification handles null check.

@@ -363,18 +363,18 @@ pub unsafe fn bind(target: *mut ThreadControlBlock, on: bool)
     let saved = unsafe { sched_lock.lock_raw() };
     #[expect(
         clippy::multiple_unsafe_ops_per_block,
-        reason = "every access is to the flag, the state or preferred_cpu of target, under its \
+        reason = "every access is to the flag, the state or resident_cpu of target, under its \
                   held sched_lock"
     )]
-    // SAFETY: target valid (contract); state and preferred_cpu are read under
+    // SAFETY: target valid (contract); state and resident_cpu are read under
     // its sched_lock, held here, and the flag is an atomic.
     let running_on = unsafe {
         (*target).pmu_reader.store(on, Ordering::Relaxed);
-        ((*target).state == ThreadState::Running).then(|| (*target).preferred_cpu as usize)
+        ((*target).state == ThreadState::Running).then(|| (*target).resident_cpu as usize)
     };
     if let Some(cpu) = running_on
     {
-        // SAFETY: preferred_cpu of a Running thread names an online CPU; the
+        // SAFETY: resident_cpu of a Running thread names an online CPU; the
         // post's Release follows the store above.
         unsafe {
             crate::percpu::post_return_work_to(cpu, crate::percpu::return_work::PMU_GRANT);
@@ -385,7 +385,7 @@ pub unsafe fn bind(target: *mut ThreadControlBlock, on: bool)
     if let Some(cpu) = running_on
         && cpu != crate::arch::current::cpu::current_cpu() as usize
     {
-        // SAFETY: preferred_cpu of a Running thread names an online CPU.
+        // SAFETY: resident_cpu of a Running thread names an online CPU.
         unsafe { crate::sched::prod_remote_cpu(cpu) };
     }
 }

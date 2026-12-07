@@ -3161,8 +3161,8 @@ unsafe fn deferred_link(ptr: NonNull<KernelObjectHeader>) -> *mut *mut KernelObj
 /// `DERIVATION_LOCK` and the frame allocator and, for a Notification, an
 /// `EventQueue`, or an Endpoint, wakes the waiters it drains (the running
 /// thread among them, when it is parked on the object it released), for a
-/// Notification or `EventQueue` waits for the timer's in-flight wakeup batch
-/// (`sched::sleep_wakeups_quiesce`), and for an Mmio or `IoPort` object waits
+/// Thread waits for the timer's expiries that pin it
+/// (`sched::expiry_pins_wait`), and for an Mmio or `IoPort` object waits
 /// for the TLB shootdown or takes the thread registry lock its withdrawal needs
 /// — bounded waits that complete only when no IPC, scheduler, or sleep-list
 /// lock is held; hence the lock preconditions below.
@@ -4149,10 +4149,10 @@ pub unsafe fn object_for_new_slot(
 ///   takes that (non-recursive) lock for its batched derivation drain, and
 ///   the Memory arm takes the frame-allocator lock.
 /// - Must NOT be called with any IPC source, per-TCB `sched_lock`, per-CPU
-///   scheduler, or sleep-list lock held: the Thread, Notification,
-///   `EventQueue`, and Interrupt arms spin until work on other CPUs that takes
-///   those locks finishes (with interrupts enabled: the Thread drain gates and
-///   `sched::sleep_wakeups_quiesce`; with interrupts disabled under the IRQ
+///   scheduler, or sleep-list lock held: the Thread and Interrupt arms spin
+///   until work on other CPUs that takes those locks finishes (with
+///   interrupts enabled: the Thread drain gates and
+///   `sched::expiry_pins_wait`; with interrupts disabled under the IRQ
 ///   routing lock: the Interrupt arm's wait for in-flight device-IRQ
 ///   deliveries, `irq::unregister`).
 ///
@@ -5109,13 +5109,6 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
                     // this lock.
                     unsafe { lock.unlock_raw(saved) };
                 }
-
-                // A timer batch that popped a timed waiter of this notification
-                // before the claim above may still hold `state` from its pop
-                // snapshot (no reference); wait it out before the free.
-                // core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List
-                // Invariants.
-                crate::sched::sleep_wakeups_quiesce();
             }
 
             debug_assert!(
@@ -5210,13 +5203,6 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
                 // below alongside the wrapper + state via `retype_free`.
                 // SAFETY: state non-null and live.
                 unsafe { crate::ipc::event_queue::event_queue_drop(state) };
-
-                // A timer batch that popped a timed waiter of this queue
-                // before the claim above may still hold `state` from its pop
-                // snapshot (no reference); wait it out before the free.
-                // core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List
-                // Invariants.
-                crate::sched::sleep_wakeups_quiesce();
             }
 
             debug_assert!(
@@ -5396,21 +5382,17 @@ unsafe fn dealloc_thread(
             // thread: a self-targeting cap_revoke, and the deferred
             // reclaim of a Thread object whose last reference a pin or
             // a batched move dropped (`release_ref`) when the
-            // draining thread is that thread. Mark Exited + drain run
-            // queues (no free), queue the object for off-CPU reclaim,
+            // draining thread is that thread. Mark Exited + unlink from its
+            // run queue (no free), queue the object for off-CPU reclaim,
             // and return. The syscall epilogue observes Exited and
             // schedule()s away; drain_deferred_reclaim completes the
             // free off-CPU, where the existing gate passes immediately.
-            // SAFETY: tcb valid; marks Exited + drains every run queue
-            // under the all-CPU-locks discipline (mirrors `sys_exit`,
-            // `SYS_THREAD_EXIT`).
+            // SAFETY: tcb valid; marks Exited + removes its run-queue link
+            // under its sched_lock and its resident CPU's lock.
             unsafe {
                 // Committing Exited: a refusal means a teardown
                 // already did.
-                let _ = crate::sched::set_state_under_all_locks(
-                    tcb,
-                    crate::sched::thread::ThreadState::Exited,
-                );
+                let _ = crate::sched::commit_state(tcb, crate::sched::thread::ThreadState::Exited);
             }
             // SAFETY: object exclusively owned (refcount 0), now Exited
             // and drained; queue it for off-CPU reclaim on this CPU.
@@ -5427,9 +5409,9 @@ unsafe fn dealloc_thread(
         // kill do. It takes the thread off the wait queue of any park first,
         // under that source's lock, and commits only if no park was made since,
         // so the Exited thread is on no wait queue and no waker can dequeue it
-        // after the mark. Under the thread's sched_lock and every CPU lock the
-        // commit also drains every run queue, clears the hold mark and posts
-        // the stopped check. A refusal means the thread is already Exited (its
+        // after the mark. Under the thread's sched_lock and its resident CPU's
+        // lock the commit also removes its run-queue link, clears the hold mark
+        // and posts the stopped check. A refusal means the thread is already Exited (its
         // own exit, a kill, or the self arm's mark), and that commit did the
         // same.
         // SAFETY: tcb validated non-null and live; this dealloc holds no
@@ -5602,7 +5584,7 @@ unsafe fn dealloc_thread(
             // § `dealloc_object(Thread)` Drain Protocol). A peer
             // dispatches it safely via the schedule()
             // publication-barrier spin. Recomputing at wake time (rather
-            // than snapshotting under the all-CPU locks above) also
+            // than snapshotting under the commit's locks above) also
             // closes the double-enqueue straddle: the target reflects
             // the state at link time, not two unbounded spins earlier
             // (#289).
@@ -5628,7 +5610,7 @@ unsafe fn dealloc_thread(
 
         // Drop any sleep-list entry before the IPC unlink, so a timer pop
         // that wins the race still sees the full binding. Outside the
-        // all-locks region (no sched.lock → SLEEP_LIST_LOCK edge). See
+        // commit's lock hold (no sched.lock → SLEEP_LIST_LOCK edge). See
         // core/kernel/docs/thread-lifecycle-and-sleep.md
         // § `dealloc_object(Thread)` Drain Protocol, step 11.
         // SAFETY: tcb is valid (not yet freed).
@@ -5927,12 +5909,15 @@ unsafe fn dealloc_thread(
             unsafe { stack.push(ep_header) };
         }
 
-        // A timer batch that popped this thread keeps its pointer, with no
-        // reference, until it finishes: wait it out before the free (its
-        // claim finds the waiter by address). See
-        // core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List
-        // Invariants, invariant 9.
-        crate::sched::sleep_wakeups_quiesce();
+        // A timer expiry that popped one of this thread's timed parks keeps
+        // its pointer, pinned but with no reference, until it resolves, which
+        // may be ticks later: wait for the pins before the free (its cancel
+        // reaches the thread by address). The entry was removed above, so no
+        // pop pins it again. See core/kernel/docs/thread-lifecycle-and-sleep.md
+        // § Sleep List Invariants, invariant 9.
+        // SAFETY: tcb is valid (not yet freed), its sleep-list entry is
+        // removed, and the dying thread never parks again; no lock is held.
+        unsafe { crate::sched::expiry_pins_wait(tcb) };
 
         // Release the per-thread port-binding table to its thread's
         // CSpace's pool if one was

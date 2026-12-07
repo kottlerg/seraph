@@ -785,7 +785,7 @@ Blocked receivers queue in arrival order; each post wakes the longest-waiting on
 
 `WouldBlock` covers both the try-once-empty case and the timer-fired case;
 the caller already knows which mode it asked for. The kernel uses an
-out-of-band marker (`tcb.timed_out`) rather than an in-band
+out-of-band marker (the park disposition `PARK_DISPOSITION_TIMED_OUT`) rather than an in-band
 `wakeup_value` sentinel because event-queue payloads may be any `u64`
 (0 included; see [ipc-internals.md](ipc-internals.md) § Event Queue, Recv Path)
 — contrast `SYS_NOTIFICATION_WAIT`, where a notification wake never carries
@@ -2292,10 +2292,10 @@ start, as above; one the endpoint's teardown claimed takes the unhandled outcome
 restartable syscall's copy fault fails that syscall with `InvalidAddress`, and a queued upcall
 delivery has its upcall dropped and resumes
 ([docs/fault-handling.md](../../../docs/fault-handling.md#asynchronous-upcalls) § Asynchronous
-Upcalls). A thread running on
-another CPU is marked `Stopped` under every CPU's scheduler lock, and the call returns once that
-CPU has descheduled it and published its register save, at its next timer tick, at its
-preemption by an outranking thread at a return to user mode
+Upcalls). A thread running on another CPU is marked `Stopped` under its `sched_lock` and its
+resident CPU's scheduler lock, and the call returns once that CPU has descheduled it and published
+its register save, at its next timer tick, at its preemption by an outranking thread at a return
+to user mode
 ([scheduler.md § Wake Preemption](scheduler.md#wake-preemption)), or at the thread's own
 park or yield, or once an object teardown has committed `Exited` over it; the
 inter-processor interrupt sent to that CPU only forces a trap. A thread left `current` on a CPU that
@@ -2546,7 +2546,7 @@ takes effect immediately:
 
 If `cpu_id` names an offline CPU, the call fails with `InvalidArgument`.
 
-The call writes `cpu_affinity`, reads the target's `preferred_cpu` and `state`, and performs the
+The call writes `cpu_affinity`, reads the target's `resident_cpu` and `state`, and performs the
 migration under the target's `sched_lock`, so the decision cannot race another CPU's scheduler
 path. The target Thread is pinned for the call
 ([capability-internals.md](capability-internals.md#storage-hybrid-radix-directory) § Storage:
@@ -3994,9 +3994,10 @@ space stays held until a holder of a Control capability to it releases it.
 
 **Cost.** The walk holds the thread registry's lock, with interrupts disabled on the calling CPU,
 for one batch of threads at a time (`REGISTRY_BATCH_COST`, 64: a thread passed costs 1, one acted
-on 8) and opens an interrupt window between batches. It takes every CPU's scheduler lock once for
-each `Ready` thread of the space, as the teardown walk does: O(threads + Ready threads of the space
-× CPUs) in total.
+on 8) and opens an interrupt window between batches. For each `Ready` thread of the space it takes
+the scheduler lock of the one CPU the thread resides on, as `SYS_THREAD_STOP` does, and each pass of
+the wait is one more walk, which takes that lock for each thread of the space: O(threads) per walk,
+whatever the CPU count.
 
 **Capability requirement:** `aspace_cap` must have Control rights.
 
@@ -4028,7 +4029,8 @@ usual.
 A thread to start that is still switching out of a CPU, or whose waker has not finished its wake,
 is started once it has; the call waits for it, spinning with interrupts enabled. That wait is the
 tail of a switch or a wake already under way, which no other thread's progress gates. The walk
-costs what the hold's does, with every CPU's scheduler lock taken once for each thread started.
+costs what the hold's does, with the scheduler lock of the CPU a thread resides on taken once for
+each thread started.
 
 **Capability requirement:** `aspace_cap` must have Control rights.
 
@@ -4300,8 +4302,8 @@ pub enum SystemInfoType
 
 ### `SYS_SBI_CALL` (44)
 
-Forward a sanctioned SBI firmware call to M-mode on RISC-V, gated by a per-extension
-`SbiControl` capability right.
+Forward an SBI firmware call that the kernel floor admits to M-mode on RISC-V, gated by a
+per-extension `SbiControl` capability right.
 
 **RISC-V only.** On x86-64 this syscall returns `NotSupported`.
 
@@ -4314,21 +4316,25 @@ Forward a sanctioned SBI firmware call to M-mode on RISC-V, gated by a per-exten
 | 2 | `function` | SBI function ID |
 | 3 | `arg_a0` | SBI call argument `a0` |
 | 4 | `arg_a1` | SBI call argument `a1` |
-| 5 | `arg_a2` | SBI call argument `a2` |
+| 5 | `arg_a2` | SBI call argument `a2` (no admitted function takes it; the kernel forwards 0) |
 
 **Return:** `rax`/`a0`: the SBI call's return value on success; `SyscallError` on
 failure. A nonzero SBI firmware error collapses to `NotSupported`.
 
-Only a fixed set of three extensions is forwardable (SRST, CPPC, BASE); each maps to a
-distinct `SbiControl` right. Extensions outside that set are rejected, System Suspend (SUSP) and
-the Debug Console (DBCN) among them, since their arguments name physical addresses (see
-[capability-model.md](../../../docs/capability-model.md) § SbiControl (RISC-V only)).
+The kernel floor forwards only System Reset (SRST) function 0 with a reset type and reason the SBI
+specification defines, under the Reset right, and Base functions 0 to 6, under the Base right; the
+table of admitted calls is in [capability-model.md](../../../docs/capability-model.md) § SbiControl
+(RISC-V only). The kernel forwards 0 in every register a function does not take. Every other
+extension, function and argument value is rejected before the cap is inspected: System Suspend
+(SUSP) and the Debug Console (DBCN), whose arguments name physical addresses, CPPC, and any function
+or value a later specification or firmware adds.
 
-**Capability requirement:** `sbi_cap` must be an `SbiControl` cap holding the right that
-`extension` maps to.
+**Capability requirement:** `sbi_cap` must be an `SbiControl` cap holding the right of the
+call's extension.
 
 **Errors:** `NotSupported` (x86-64, or firmware returned an error), `InvalidArgument`
-(extension not in the sanctioned set), `InvalidCapability`, `InsufficientRights`
+(extension, function or argument value outside the kernel floor), `InvalidCapability`,
+`InsufficientRights`
 (`SbiControl` cap lacks the extension's required right).
 
 ---

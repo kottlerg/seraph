@@ -151,40 +151,6 @@ pub unsafe fn for_each_observer(first: *mut DeathObserver, mut f: impl FnMut(*mu
     }
 }
 
-// ── Sleep-list expiry snapshot ────────────────────────────────────────────────
-
-/// One expired sleeper, snapshotted under `SLEEP_LIST_LOCK` at the timer pop
-/// and linked into that pop's batch (`ThreadControlBlock::sleep_expiry`). The
-/// claim loop dispatches off this snapshot rather than the TCB's live binding,
-/// which may have changed since the pop. The timed IPC arms read the TCB's
-/// wait-queue tag and `park_seq` under the snapshotted source's lock; the TCB
-/// stays allocated because `dealloc_object(Thread)` waits in
-/// `sched::sleep_wakeups_quiesce` for the batch to end before the free.
-#[derive(Clone, Copy)]
-pub struct SleepExpiry
-{
-    /// Next TCB of the batch, or null at its end.
-    pub next: *mut ThreadControlBlock,
-    /// The popped park's binding: its IPC state.
-    pub ipc_state: IpcThreadState,
-    /// The popped park's binding: the source it is parked on, or null.
-    pub blocked_on: *mut u8,
-    /// `park_seq` of the popped park: a timed-wait claim requires it unchanged,
-    /// or, for a timed call, in the same [`call_episode`].
-    pub park_seq: u32,
-}
-
-impl SleepExpiry
-{
-    /// No snapshot.
-    pub const EMPTY: Self = Self {
-        next: core::ptr::null_mut(),
-        ipc_state: IpcThreadState::None,
-        blocked_on: core::ptr::null_mut(),
-        park_seq: 0,
-    };
-}
-
 // ── ExtendedState ─────────────────────────────────────────────────────────────
 
 /// Per-thread extended-state (FPU, SIMD, vector) save area and the record of
@@ -340,10 +306,10 @@ pub struct EnqueueBreadcrumb
     pub cpu: u32,
     /// `ipc_state` observed at the prior enqueue.
     pub ipc_state: IpcThreadState,
-    /// `preferred_cpu` observed at the prior enqueue, captured before that
+    /// `resident_cpu` observed at the prior enqueue, captured before that
     /// link's post-link retarget — i.e. the thread's home as of the link
     /// *before* the prior one, pinning where a double-linked TCB came from.
-    pub preferred_cpu: u32,
+    pub resident_cpu: u32,
 }
 
 // ── Placement counters ────────────────────────────────────────────────────────
@@ -365,7 +331,7 @@ pub struct PlacementCounts
     pub remote_wakes: core::sync::atomic::AtomicU32,
     /// Remote wakes that found their CPU running its idle thread.
     pub idle_wakes: core::sync::atomic::AtomicU32,
-    /// Wakes that linked the thread on a CPU other than its `preferred_cpu`.
+    /// Wakes that linked the thread on a CPU other than its `resident_cpu`.
     pub wake_moves: core::sync::atomic::AtomicU32,
     /// Load-balancer pulls and RT pushes that moved the thread to another CPU.
     pub pulls: core::sync::atomic::AtomicU32,
@@ -426,14 +392,14 @@ pub const PARK_DISPOSITION_REPLY: u8 = 1;
 /// The park was cancelled (thread stop, the dealloc of its notification,
 /// event queue, wait set, or server thread, or a stop that won against the
 /// park commit); the resume returns `Interrupted` and must not read the wake
-/// deposit (`ipc_msg`/`wakeup_value`/`timed_out`).
+/// deposit (`ipc_msg`/`wakeup_value`/`wakeup_tag`).
 pub const PARK_DISPOSITION_INTERRUPTED: u8 = 2;
 
 /// The park's timeout expired: the sleep-list timer claimed it through
-/// `syscall::thread::cancel_for_timeout`. Stamped only for the endpoint and
-/// wait-set parks (`SYS_IPC_CALL`, `SYS_IPC_RECV`, `SYS_IPC_REPLY_RECV`,
-/// `SYS_WAIT_SET_WAIT`); the resume returns `WouldBlock` and must not read the
-/// wake deposit.
+/// `syscall::thread::cancel_for_timeout`. Stamped on every timed IPC park
+/// (`SYS_IPC_CALL`, `SYS_IPC_RECV`, `SYS_IPC_REPLY_RECV`, `SYS_WAIT_SET_WAIT`,
+/// `SYS_NOTIFICATION_WAIT`, `SYS_EVENT_RECV`); the resume returns what its
+/// timeout returns and must not read the wake deposit.
 pub const PARK_DISPOSITION_TIMED_OUT: u8 = 3;
 
 /// The park's endpoint has no receiver left: the last capability with the
@@ -760,7 +726,8 @@ pub enum ParkCancel
 
 /// [`consume_park_interrupted`] for the non-call parks whose timeout the
 /// timer claims as a cancel (`SYS_IPC_RECV`, `SYS_IPC_REPLY_RECV`,
-/// `SYS_WAIT_SET_WAIT`): it also reports a [`PARK_DISPOSITION_TIMED_OUT`]
+/// `SYS_WAIT_SET_WAIT`, `SYS_NOTIFICATION_WAIT`, `SYS_EVENT_RECV`): it also
+/// reports a [`PARK_DISPOSITION_TIMED_OUT`]
 /// stamp, and, for a receive, a [`PARK_DISPOSITION_NO_RECEIVER`] one. The
 /// Acquire pairs with the stamp's Release.
 ///
@@ -787,6 +754,35 @@ pub unsafe fn consume_park_cancel(tcb: *mut ThreadControlBlock) -> ParkCancel
         PARK_DISPOSITION_NO_RECEIVER => ParkCancel::NoReceiver,
         _ => ParkCancel::None,
     }
+}
+
+// ── Carried timer expiry ──────────────────────────────────────────────────────
+
+/// A thread's carried sleep-timer expiry (`ThreadControlBlock::expiry_carry`):
+/// the popped park's snapshot, which the timer's retry claims against, and
+/// the thread's link in the timer's carry queue (`sched::expiry_carry`).
+#[derive(Clone, Copy)]
+pub struct ExpiryCarry
+{
+    /// Next thread of the carry queue, or null at its tail.
+    pub next: *mut ThreadControlBlock,
+    /// Whether the thread is in the carry queue.
+    pub queued: bool,
+    /// The carried park's IPC state, as the pop snapshotted it.
+    pub ipc_state: IpcThreadState,
+    /// The carried park's `park_seq`, as the pop snapshotted it.
+    pub park_seq: u32,
+}
+
+impl ExpiryCarry
+{
+    /// Not carried.
+    pub const EMPTY: Self = Self {
+        next: core::ptr::null_mut(),
+        queued: false,
+        ipc_state: IpcThreadState::None,
+        park_seq: 0,
+    };
 }
 
 // ── ThreadControlBlock ────────────────────────────────────────────────────────
@@ -849,16 +845,21 @@ pub struct ThreadControlBlock
     /// choice; it bounds no capacity.
     pub cpu_affinity: u32,
 
-    /// Soft affinity: the CPU this thread was last linked or dispatched on (hint
-    /// for `select_target_cpu` and the load balancer). Written by `schedule()` at
-    /// dispatch and requeue, and retargeted by every call that creates a run-queue
-    /// link (`enqueue_and_wake`, `enqueue_ready_thread`, `relocate_ready_thread`)
-    /// so it names the surviving link's CPU (#359). While the thread is `Running`
+    /// Residence: the CPU whose run queue links this thread, or where it is
+    /// `current` outside a switch-out window, and otherwise the CPU it was last
+    /// linked or dispatched on, which also seeds `select_target_cpu` and the load
+    /// balancer. The lifecycle commits lock this CPU's scheduler alone, so a link
+    /// made on another CPU's queue without writing it would escape them (R1 in
+    /// core/kernel/docs/scheduling-internals.md § `ThreadState` Transitions,
+    /// "Residence"). Written by `schedule()` at dispatch and requeue, and
+    /// retargeted by every call that creates a run-queue link (`enqueue_and_wake`,
+    /// `enqueue_ready_thread`, `relocate_ready_thread`) in the same `sched_lock`
+    /// hold, so it names the surviving link's CPU (#359). While the thread is `Running`
     /// it names the CPU whose dispatch marked it so, which `schedule()`'s
     /// outgoing-requeue guard reads to leave a `current` another CPU claimed.
     /// Owned by [`sched_lock`](Self::sched_lock), which each of those writers
     /// holds.
-    pub preferred_cpu: u32,
+    pub resident_cpu: u32,
 
     /// How wakes and the load balancer placed this thread
     /// ([`PlacementCounts`]). Each counter of a link is written under
@@ -921,7 +922,7 @@ pub struct ThreadControlBlock
     pub last_enqueue: Option<EnqueueBreadcrumb>,
 
     /// Authoritative serializer for this TCB's Scheduling field group (`state`,
-    /// `ipc_state`, `preferred_cpu`, `blocked_on_object`, `wake_pending`,
+    /// `ipc_state`, `resident_cpu`, `blocked_on_object`, `wake_pending`,
     /// `park_seq`, `start_seq`), keyed on the TCB itself rather than on
     /// whichever run queue links it. The group's run-queue list structure
     /// (`queued_on`, `run_queue_next`) is serialised by the linking CPU's
@@ -968,7 +969,7 @@ pub struct ThreadControlBlock
     pub park_seq: core::sync::atomic::AtomicU32,
 
     /// Start generation: advanced under [`sched_lock`](Self::sched_lock) by
-    /// each `SYS_THREAD_START` `Ready` commit (`start_under_all_locks`). The
+    /// each `SYS_THREAD_START` `Ready` commit (`commit_start`). The
     /// start then links the thread only if the generation is unchanged and the
     /// thread still `Ready`, so a stop (and any restart) landing between its
     /// commit and its link supersedes it instead of being overwritten by a
@@ -1351,19 +1352,6 @@ pub struct ThreadControlBlock
     /// docs/coding-standards.md § Concurrency).
     pub wakeup_tag: u64,
 
-    /// Out-of-band timeout marker. True iff the most recent wake came from
-    /// the sleep-list timer arm in `sleep_check_wakeups`. Owned by the source
-    /// lock: the timer claim sets it under `eq.lock`; the resuming syscall
-    /// reads and clears it with no lock, before the thread can park again
-    /// (the bare-field exception of docs/coding-standards.md § Concurrency).
-    ///
-    /// Required by `sys_event_recv` because event-queue payloads may be any
-    /// `u64` (including 0), so `wakeup_value` cannot itself encode the
-    /// distinction between "data delivered" and "timer fired" — contrast
-    /// `sys_notification_wait`, which uses `wakeup_value == 0` because
-    /// `notification_send` rejects zero-bit sends.
-    pub timed_out: bool,
-
     // === I/O port permissions (x86_64 only) ===
     /// Per-thread I/O Permission Bitmap: the page-sized parts at the head of
     /// this thread's port-binding table (`cap::ioport_bindings::IoPortBindings`,
@@ -1442,9 +1430,9 @@ pub struct ThreadControlBlock
     /// Acquire loads after its wait-object unlink and before `retype_free`, so
     /// a thread claimed for wake is not freed under the in-flight wake (the
     /// wake-side analogue of `context_saved`); and the settle loop of
-    /// `SYS_THREAD_START` (`sched::start_under_all_locks`), whose Relaxed
+    /// `SYS_THREAD_START` (`sched::commit_start`), whose Relaxed
     /// loads hold the target's `sched_lock` (and, for the commit's re-check,
-    /// every CPU lock), so a restart does not race a late wake. See
+    /// its resident CPU's lock), so a restart does not race a late wake. See
     /// core/kernel/docs/scheduling-internals.md § Cross-CPU TCB Ownership.
     pub wake_in_flight: core::sync::atomic::AtomicU32,
 
@@ -1469,9 +1457,11 @@ pub struct ThreadControlBlock
     pub death_observers: DeathObserverChain,
 
     /// Exit reason recorded by the kernel at the moment this thread became
-    /// `Exited`, under the same all-locks hold as that commit
-    /// (`exit_under_all_locks`, or `commit_cancelling_park` for object
-    /// teardown): by `sys_exit` (`SYS_THREAD_EXIT`, clean exit, value `0`),
+    /// `Exited`, in the same hold as that commit (`exit_current`, under the
+    /// thread's `sched_lock` and its CPU's scheduler lock, or
+    /// `commit_cancelling_park` for object teardown, under the `sched_lock` and
+    /// its resident CPU's lock): by `sys_exit` (`SYS_THREAD_EXIT`, clean exit,
+    /// value `0`),
     /// by `sys_aspace_exit` (`encode_exit_code(arg0)`, a voluntary code in
     /// `[0, EXIT_FAULT_BASE)`), by the architecture fault handlers (value
     /// `EXIT_FAULT_BASE + vector`) and the run-limit end (`EXIT_RUN_LIMIT`)
@@ -1485,11 +1475,11 @@ pub struct ThreadControlBlock
     /// userspace process managers can answer "did this thread die, and with
     /// what reason?" without racing the userspace death-event drain.
     ///
-    /// Owned by the all-locks hold of the `Exited` commit: every write holds
-    /// [`sched_lock`](Self::sched_lock) and every CPU's `scheduler.lock`, so a
-    /// reader holds either one of them (`CAP_INFO_THREAD_STATE` the local
-    /// CPU's `scheduler.lock`, `sys_thread_bind_notification` `sched_lock`; the
-    /// Death observers row).
+    /// Owned by the hold of the `Exited` commit: every write holds
+    /// [`sched_lock`](Self::sched_lock) (and the resident CPU's
+    /// `scheduler.lock`, for a thread with a residence), so a reader holds
+    /// `sched_lock` (`CAP_INFO_THREAD_STATE`, `sys_thread_bind_notification`;
+    /// the Death observers row).
     pub exit_reason: u64,
 
     // === Sleep ===
@@ -1507,12 +1497,28 @@ pub struct ThreadControlBlock
     /// `sleep_list_add`, unlinked by the timer pop or `sleep_list_remove`,
     /// together with the deadline's clear.
     pub sleep_node: crate::sched::deadline_heap::DeadlineNode,
-    /// The timer pop's snapshot of this thread's popped entry, and its link in
-    /// the pop's expired batch. Written by the pop under `SLEEP_LIST_LOCK` and
-    /// read by the same batch after it releases the lock, both on CPU0's
-    /// non-reentrant timer path; batches run one at a time, and a thread is
-    /// in at most one, so nothing else reads or writes it.
-    pub sleep_expiry: SleepExpiry,
+    /// Expiry pins: the number of sleep-timer expiries that popped one of this
+    /// thread's timed IPC parks and have not resolved it. Incremented by the
+    /// pop under `SLEEP_LIST_LOCK`, before its Release clear of
+    /// `sleep_deadline`; decremented (Release) by the expiry after its last
+    /// access to this TCB, which may be ticks later when the park's source
+    /// stays busy. `dealloc_object(Thread)` waits for it to read 0
+    /// (`sched::expiry_pins_wait`, Acquire) before the free. A count, not a
+    /// flag: the expiry of a carried park and that of a later park can both
+    /// hold one. See core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List
+    /// Invariants.
+    pub expiry_pins: core::sync::atomic::AtomicU32,
+    /// The sleep-list timer's carried expiry of this thread: the snapshot of
+    /// a popped timed IPC park whose source stayed busy for the timer's
+    /// bounded tries, and the thread's link in the timer's carry queue
+    /// (`sched::expiry_carry`). Written and read only by the BSP's timer path
+    /// (`sched::sleep_check_wakeups`), which is non-reentrant, so it is a
+    /// bare field (the single-owner exception of docs/coding-standards.md
+    /// § Concurrency). While queued it holds one of [`Self::expiry_pins`],
+    /// which keeps this TCB allocated, and the pin's Release drop follows the
+    /// timer's last write here. See core/kernel/docs/thread-lifecycle-and-sleep.md
+    /// § Sleep List Invariants.
+    pub expiry_carry: ExpiryCarry,
 
     // === FPU / SIMD / Vector extended state ===
     /// Per-thread extended-state save area and the CPU that last loaded it

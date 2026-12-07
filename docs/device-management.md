@@ -697,8 +697,11 @@ line programmed edge-triggered and shared, an assertion while the line is masked
 holds it high raises no new edge, and the device stays asserted until its interrupt status is read,
 so no later assertion on the line raises one either. The VirtIO interrupt-service thread's timed
 read (`ISR_POLL_MS`) clears that assertion and signals the waiting path, so the loss is latency, not
-a hang. A device whose driver asks for message-signaled vectors gets them in place of its wired line
-(below); a vector is its device's alone, so none of this applies to it.
+a hang. The same read keeps a driver working on a line that delivers nothing at all, so the loop
+reports a run of `UNDELIVERED_WARN` interrupts it found with no delivery between them through its
+driver, which logs it at WARN (services/drivers/virtio/core/README.md). A device whose driver asks
+for message-signaled vectors gets them in place of its wired line (below); a vector is its device's
+alone, so none of this applies to it.
 The kernel delivers each routed line to one CPU, chosen when the line is routed by taking the
 CPUs in turn, so the interrupts of several devices spread over the CPUs. On x86-64 with interrupt
 remapping off only CPUs whose APIC id an I/O APIC can name (below `0xFF`, the broadcast id) take

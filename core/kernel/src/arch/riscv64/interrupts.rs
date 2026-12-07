@@ -797,7 +797,8 @@ unsafe fn terminate_faulted_thread(
 
     if !tcb.is_null()
     {
-        // Commit Exited under all-CPU scheduler.locks. See
+        // Commit Exited under the thread's sched_lock and this CPU's
+        // scheduler.lock (exit_current). See
         // core/kernel/docs/thread-lifecycle-and-sleep.md § Lifecycle State Machine.
         // The reason (`EXIT_FAULT_BASE + cause_code`) is written in the
         // same hold. A refusal means the thread is already `Exited` (an
@@ -822,10 +823,10 @@ unsafe fn terminate_faulted_thread(
         let aspace_post = unsafe { crate::sched::record_aspace_end(aspace, reason) };
 
         // SAFETY: tcb validated non-null.
-        let _ = unsafe { crate::sched::exit_under_all_locks(tcb, reason) };
+        let _ = unsafe { crate::sched::exit_current(tcb, reason) };
 
         // Post death notification if bound (exit_reason = EXIT_FAULT_BASE + cause_code).
-        // SAFETY: tcb validated non-null; exit_under_all_locks has marked it Exited and no
+        // SAFETY: tcb validated non-null; exit_current has marked it Exited and no
         // lock is held. The trap came from U-mode, so the walk may take interrupts
         // between batches of observers, with preemption disabled: the thread stays on
         // this hart until the schedule below.
@@ -1740,9 +1741,10 @@ pub struct IpiWaitCtx<'a>
     pub resend: &'a dyn Fn(),
 }
 
-/// Wall-clock-bounded synchronous-IPI ack wait (`timer::elapsed_us`), escalating through
-/// the four phases of core/kernel/docs/scheduling-internals.md § IPI Watchdog Ladder.
-/// RISC-V has no S-mode NMI surface, so Phase C is a single logged warning.
+/// Synchronous-IPI ack wait, bounded in the time it spends listening
+/// (`bounded_wait::PassClock` over `timer::elapsed_us`), escalating through the four phases
+/// of core/kernel/docs/scheduling-internals.md § IPI Watchdog Ladder. RISC-V has no S-mode
+/// NMI surface, so Phase C is a single logged warning.
 ///
 /// # Safety
 /// The calling envelope of core/kernel/docs/scheduling-internals.md § IPI Watchdog
@@ -1750,11 +1752,12 @@ pub struct IpiWaitCtx<'a>
 #[cfg(not(test))]
 pub unsafe fn wait_for_ack(mut cond: impl FnMut() -> bool, ctx: &IpiWaitCtx<'_>)
 {
-    // A clock-less wait (`elapsed_us` not yet calibrated) falls back to the spin-count
-    // estimate (`bounded_wait::WaitTimer`), so it is bounded too.
-    let mut timer = crate::bounded_wait::WaitTimer::start(super::timer::elapsed_us());
-    let mut resent = false;
-    let mut warned = false;
+    use crate::bounded_wait::{ACK_PASS_BOUND_US, AckLadder, AckStep, PassClock};
+
+    // A clock-less wait (`elapsed_us` not yet calibrated) runs on the spin-count estimate,
+    // so it is bounded too.
+    let mut clock = PassClock::start(super::timer::elapsed_us(), ACK_PASS_BOUND_US);
+    let mut ladder = AckLadder::new();
     loop
     {
         if cond()
@@ -1762,31 +1765,45 @@ pub unsafe fn wait_for_ack(mut cond: impl FnMut() -> bool, ctx: &IpiWaitCtx<'_>)
             return;
         }
         core::hint::spin_loop();
-        let elapsed_ms = timer.elapsed(super::timer::elapsed_us()) / 1_000;
-        if elapsed_ms >= 5_000
+        let time = clock.pass(super::timer::elapsed_us());
+        let step = ladder.step(&time);
+        // A pass that nested a long handler may have missed an ack that landed meanwhile:
+        // look again before acting.
+        if step == AckStep::Wait || cond()
         {
-            crate::kprintln_direct!(
-                emergency: "ipi: never acked, target_cpu={} op={} waited={} ms",
-                ctx.target_cpu,
-                ctx.op_name,
-                elapsed_ms
-            );
-            crate::fatal("ipi: target CPU never acked");
+            continue;
         }
-        if !warned && elapsed_ms >= 750
+        match step
         {
-            crate::kprintln!(
+            AckStep::Wait =>
+            {}
+            AckStep::Resend => (ctx.resend)(),
+            AckStep::Backtrace => crate::kprintln!(
                 warn: "ipi: not acked yet, target_cpu={} op={} waited={} ms",
                 ctx.target_cpu,
                 ctx.op_name,
-                elapsed_ms
-            );
-            warned = true;
-        }
-        if !resent && elapsed_ms >= 250
-        {
-            (ctx.resend)();
-            resent = true;
+                time.listened / 1_000
+            ),
+            AckStep::ReportStall => crate::kprintln!(
+                warn: "ipi: ack wait stalled, target_cpu={} op={} waited={} ms wall={} ms \
+                       longest_pass={} ms",
+                ctx.target_cpu,
+                ctx.op_name,
+                time.listened / 1_000,
+                time.wall / 1_000,
+                time.longest_pass / 1_000
+            ),
+            AckStep::Fatal =>
+            {
+                crate::kprintln_direct!(
+                    emergency: "ipi: never acked, target_cpu={} op={} waited={} ms wall={} ms",
+                    ctx.target_cpu,
+                    ctx.op_name,
+                    time.listened / 1_000,
+                    time.wall / 1_000
+                );
+                crate::fatal("ipi: target CPU never acked");
+            }
         }
     }
 }

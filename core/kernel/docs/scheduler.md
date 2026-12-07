@@ -434,8 +434,10 @@ pub struct ThreadControlBlock
     /// Which CPU this thread is assigned to (or AFFINITY_ANY).
     cpu_affinity: u32,
 
-    /// Soft affinity: preferred CPU (hint only; overridden by load balancing).
-    preferred_cpu: u32,
+    /// Residence: the CPU whose queue links the thread or where it runs, the one
+    /// CPU a lifecycle commit locks (scheduling-internals.md § ThreadState
+    /// Transitions, "Residence").
+    resident_cpu: u32,
 
     /// How wakes and the load balancer placed this thread (§ Placement Counters).
     placement: PlacementCounts,
@@ -698,19 +700,19 @@ cache-friendly — a thread's TCB is typically hot in CPU N's caches.
 ### Thread Assignment
 
 `SYS_CAP_CREATE_THREAD` takes no affinity argument: every thread is created with
-`cpu_affinity = AFFINITY_ANY` and `preferred_cpu = 0`. `SYS_THREAD_START` places it via
+`cpu_affinity = AFFINITY_ANY` and `resident_cpu = 0`. `SYS_THREAD_START` places it via
 `select_target_cpu`. A hard affinity set by `SYS_THREAD_SET_AFFINITY` before the start wins
 unconditionally. Otherwise a fair thread is placed where it runs at once when a CPU of its window
-idles, and by load when none does: it stays on `preferred_cpu` when that CPU idles (its load,
+idles, and by load when none does: it stays on `resident_cpu` when that CPU idles (its load,
 `current_load()`, is 0: it runs its idle thread and links no thread), and goes to the least-loaded
 CPU, an idle one, when another CPU of the window idles; when none idles, it stays on
-`preferred_cpu` if that CPU's load is within `LOAD_BALANCE_IMBALANCE_THRESHOLD` of the
+`resident_cpu` if that CPU's load is within `LOAD_BALANCE_IMBALANCE_THRESHOLD` of the
 least-loaded CPU's, and goes to the least-loaded CPU if not. A tie goes to the CPU with the fewest
 busy SMT siblings (§ SMT Awareness), then to the first read; an RT thread is placed by level first
 (below). The least-loaded CPU is that of the window the waker CPU's placement scan reads: every
 CPU in a boot of up to `CPU_SCAN_WINDOW` (128) CPUs, in index order, so a tie goes to the lowest
 index there, and 128 of them in a larger boot (§ Load Balancing, "Scan windows"). The placement is
-recorded in `tcb.preferred_cpu` and used for subsequent wakeups, which place the thread by the
+recorded in `tcb.resident_cpu` and used for subsequent wakeups, which place the thread by the
 same rule when they do not pass it (below).
 
 The fair rule is work-conserving, as the RT rule below is: a fair thread whose wake does not pass (a
@@ -745,7 +747,7 @@ not measured here.
 An RT thread is placed where it runs at once. A CPU's rank is the higher of its running thread's
 level and its highest queued thread's, as run queues order them: the idle level lowest, every fair
 level alike above it, the RT levels above those in level order (`run_queue::CpuRanks`). An RT
-thread stays on `preferred_cpu` when its level ranks above that CPU's, so that it preempts or
+thread stays on `resident_cpu` when its level ranks above that CPU's, so that it preempts or
 runs ahead of everything there (§ Wake Preemption), and otherwise goes to the CPU of the lowest
 rank in the placement scan's window, a tie going to the lower load, then to the fewest busy SMT
 siblings, then to the first read. So an RT wake waits behind a thread of its own level or above
@@ -1204,7 +1206,7 @@ pull_unpinned_ready(src, dst, rule):
        && (tcb.cpu_affinity == AFFINITY_ANY || tcb.cpu_affinity == dst):
         src.remove_from_queue(tcb, prio)       // decrements src's load counter
         dst.enqueue_woken(tcb, prio, link)     // increments dst's load counter
-        tcb.preferred_cpu = dst
+        tcb.resident_cpu = dst
         if link == Home: dst.request_displacement()
         moved = true
     unlock tcb.sched_lock; unlock both
@@ -1282,7 +1284,7 @@ a producer and a consumer thread, neither pinned
 |---|---|
 | `remote_wakes` | Wakes (`enqueue_and_wake`) that linked the thread on a CPU other than the waker's, each of which cleared that CPU's idle wake flag or sent it a wake IPI ([scheduling-internals.md](scheduling-internals.md#wake-protocol-invariants) § Wake Protocol Invariants) |
 | `idle_wakes` | Of those, the wakes whose CPU ran its idle thread at the link, which halts or waits while it has no work, so that the thread waited for the CPU to leave its halt or wait |
-| `wake_moves` | Wakes that linked the thread on a CPU other than its `preferred_cpu` |
+| `wake_moves` | Wakes that linked the thread on a CPU other than its `resident_cpu` |
 | `pulls` | Load-balancer pulls and RT pushes that moved the thread (`pull_unpinned_ready`, § Load Balancing) |
 | `sync_wakes` | Synchronous-hint wakes that reached the synchronous wake rule (§ Thread Assignment) |
 | `sync_local` | Of those, the wakes the rule placed on the waker's CPU |
@@ -1296,7 +1298,7 @@ a store make the increment. The synchronous wake rule's two count its decisions 
 (`place_wake`), from its own result, before the link and without the thread's lock, so each
 increment is a `Relaxed` atomic add. A reader takes no lock and reads each counter `Relaxed`, a
 snapshot. Each counter is a free-running 32-bit count that wraps, so a reader takes the wrapping
-difference of two reads. The CPU the selector reports is `preferred_cpu`, read under the thread's
+difference of two reads. The CPU the selector reports is `resident_cpu`, read under the thread's
 `sched_lock`: the CPU the thread was last linked on or dispatched on.
 
 ---
@@ -1499,7 +1501,7 @@ of the dispatch ends in the flip or the same-thread re-mark, which record the le
 `priority` under the thread's lock, or in the idle level, and a change made after the first record's
 level was read finds the thread still `Ready` and is read by the flip. So a flip, re-mark or
 re-record after the change reads the new priority, and a change after one finds the thread
-`Running`. The change then marks the level of the CPU its `preferred_cpu` names (the CPU running it,
+`Running`. The change then marks the level of the CPU its `resident_cpu` names (the CPU running it,
 written with the flip under the same lock) stale before it releases the lock:
 `PerCpuScheduler::mark_level_stale` stores every bit in `outranking`, which no level's mask has. It
 then prods the CPU, a no-op for the caller's own. The next return to user mode there with any thread
@@ -1613,7 +1615,7 @@ queues its level or above, or when hard affinity pins it.
 
 **Timed wakes** stay on CPU 0's tick (§ Timer-Driven Preemption): every ABI timeout is in
 milliseconds and the tick is 1 ms, so a one-shot timer buys no resolution the ABI can ask for, and
-one sleep list serviced by one CPU keeps its batch and quiesce invariants
+one sleep list serviced by one CPU keeps its single-batch timer invariant
 ([thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md#sleep-list-invariants) § Sleep List
 Invariants). The wake that CPU 0's tick makes preempts wherever it is placed, as any other wake.
 
@@ -1872,7 +1874,7 @@ Hard affinity is intended for:
 
 `SYS_THREAD_SET_AFFINITY` starts the migration during the call rather than leaving it to the
 next enqueue ([syscalls.md](syscalls.md) § `SYS_THREAD_SET_AFFINITY`). Clearing to
-`AFFINITY_ANY`, or naming the CPU in the thread's `preferred_cpu`, does no migration work.
+`AFFINITY_ANY`, or naming the CPU in the thread's `resident_cpu`, does no migration work.
 Otherwise, by target state:
 
 - **Ready** thread queued on the old CPU: the syscall, holding the target's `sched_lock`,
@@ -1901,7 +1903,7 @@ Otherwise, by target state:
   next enqueue (a wake, or `SYS_THREAD_START` on start or resume), whose link
   re-reads it under the thread's `sched_lock`; no migration work is needed.
 
-The syscall writes `cpu_affinity`, reads `preferred_cpu` and `state`, and performs the
+The syscall writes `cpu_affinity`, reads `resident_cpu` and `state`, and performs the
 migration under the target's `sched_lock`, and prods the acting CPU after releasing it.
 `lookup_cap` pins the target Thread for the call (see
 [capability-internals.md](capability-internals.md) § Storage: Hybrid Radix Directory), so a
@@ -1909,13 +1911,13 @@ concurrent delete of its last capability frees it only after the call returns.
 
 ### Soft Affinity
 
-`tcb.preferred_cpu` records the CPU the thread was last assigned to. The wake-side placement
+`tcb.resident_cpu` records the CPU the thread was last assigned to. The wake-side placement
 (`select_target_cpu`) honours it as a sticky cache-warmth hint where the thread runs there at once,
 and, while no CPU it could run on idles, where it waits within the threshold. An RT thread keeps it
 where it runs there at once (§ Thread Assignment). For a fair thread the placement scans the CPUs
 of its window for `min_load` (all CPUs in a boot of up to 128; § Load Balancing, "Scan windows").
 The thread is re-placed on its preferred CPU when that CPU idles (its load is 0), and when no CPU of
-the window idles (`min_load` is not 0) and `preferred_cpu`'s load is within
+the window idles (`min_load` is not 0) and `resident_cpu`'s load is within
 `LOAD_BALANCE_IMBALANCE_THRESHOLD` of `min_load`. Otherwise it is migrated to the least-loaded CPU
 of the window, an idle one when its preferred CPU runs another thread while a CPU idles: the
 warmth of a busy CPU's caches does not outweigh a CPU on which the thread runs at once. The

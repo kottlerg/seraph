@@ -23,8 +23,9 @@
 //!   units on is the thread's illegal-instruction fault, not the first-use trap
 //!
 //! Tier 2 scenarios:
-//! - `sbi_gating.rs` — `SYS_SBI_CALL` refuses kernel-reserved extensions and
-//!   sanctioned ones the cap lacks the right for
+//! - `sbi_gating.rs` — `SYS_SBI_CALL` refuses the extensions, functions and
+//!   reset types outside the kernel floor, and admitted calls the cap lacks
+//!   the right for
 //! - `single_step.rs` — a debugger steps a thread by planting `c.ebreak` at
 //!   each successor (RISC-V has no user-mode single-step without a debug
 //!   trigger, which the kernel does not program; docs/fault-handling.md

@@ -654,11 +654,36 @@ impl Console
 
 // ── Interrupt service ───────────────────────────────────────────────────────
 
-/// First-delivery hook of the interrupt-service loop: one line at its wired
-/// line's first delivery.
-fn isr_first_delivery()
+/// Line-report hook of the interrupt-service loop: one line at its wired
+/// line's first delivery, at a run of interrupts the line did not deliver, and
+/// at the line's next delivery after such a run.
+fn isr_line_report(report: virtio_core::isr::LineReport)
 {
-    std::os::seraph::log!("interrupt: first delivery on the wired line");
+    match report
+    {
+        virtio_core::isr::LineReport::FirstDelivery { ended_run } =>
+        {
+            std::os::seraph::log!("interrupt: first delivery on the wired line");
+            if let Some(interrupts) = ended_run
+            {
+                std::os::seraph::log!(
+                    "interrupt: delivery resumed on the wired line after {interrupts} interrupts"
+                );
+            }
+        }
+        virtio_core::isr::LineReport::Undelivered { interrupts } =>
+        {
+            std::os::seraph::log!(
+                warn: "interrupt: no delivery on the wired line for {interrupts} interrupts"
+            );
+        }
+        virtio_core::isr::LineReport::Resumed { interrupts } =>
+        {
+            std::os::seraph::log!(
+                "interrupt: delivery resumed on the wired line after {interrupts} interrupts"
+            );
+        }
+    }
 }
 
 /// Diagnostic hook of the interrupt-service loop's `RecvGuard`.
@@ -727,7 +752,7 @@ fn start_interrupts(
                 interrupt,
                 irq_notification,
                 signal,
-                isr_first_delivery,
+                isr_line_report,
                 isr_diag,
             )
         })

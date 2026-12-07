@@ -538,13 +538,19 @@ cargo xtask run --arch x86_64 --parallel 4 --runs 100 \
 non-passing runs are preserved under `target/xtask/run/` as
 `OK-<run>.log`, `RESET-<run>.log`, `FAIL-<run>.log`, `HANG-<run>.log`, `ERR-<run>.log`, or
 `QEMU-CRASH-<run>.log`. PASS logs are discarded there (`--save-logs` keeps a copy of every log
-elsewhere). Beside each log it
-keeps, in either place, whose log holds a crash-report block, a run writes the block's symbolized
-report, `cargo xtask symbolize --log`'s output against the current sysroot and symbols store, as
-`<name>.crash.txt` for `<name>.log`, and removes a stale `<name>.crash.txt` of a log without one; it
-symbolizes only for a run that keeps its log, and a failure writing the report is a warning that
-changes no outcome. Each invocation first removes the run logs and crash reports
-an earlier one left under `target/xtask/run/`, so the preserved files are its own.
+elsewhere). A run that did not pass prints a `note:` line for each line of its log that reports a
+VirtIO driver's wired line delivering nothing (`interrupt: no delivery on the wired line`) or
+delivering again (`interrupt: delivery resumed on the wired line`), in log order and at most 8 with
+a count of the rest: on such a line the driver's timed ISR read completes every request up to
+`ISR_POLL_MS` late, so the run fails on a phase's time or the boot's timeout with no line of its
+own naming the cause
+([services/drivers/virtio/core/README.md](../services/drivers/virtio/core/README.md)). Beside each
+log it keeps, in either place, whose log holds a crash-report block, a run writes the block's
+symbolized report, `cargo xtask symbolize --log`'s output against the current sysroot and symbols
+store, as `<name>.crash.txt` for `<name>.log`, and removes a stale `<name>.crash.txt` of a log
+without one; it symbolizes only for a run that keeps its log, and a failure writing the report is a
+warning that changes no outcome. Each invocation first removes the run logs and crash reports an
+earlier one left under `target/xtask/run/`, so the preserved files are its own.
 
 **Outcome precedence**:
 1. `--fail` regex matches → `FAIL` (a live match also triggers early abort

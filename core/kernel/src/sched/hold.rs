@@ -23,7 +23,7 @@
 //! the CPU locks are [`hold_space`] and [`release_space`] below; the
 //! diverts and the start commit that apply them to one thread are in
 //! `sched/mod.rs` (`enqueue_and_wake`, `schedule()`'s requeue,
-//! `commit_state_under_all_locks`).
+//! `commit_resident`).
 
 use super::thread::ThreadState;
 
@@ -92,8 +92,8 @@ pub enum HoldMark
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HoldVisit
 {
-    /// `Ready`: commit `Stopped` under every CPU lock, draining its run-queue
-    /// link, and mark it [`HoldMark::Stopped`].
+    /// `Ready`: commit `Stopped` under the lock of the CPU it resides on,
+    /// removing its run-queue link, and mark it [`HoldMark::Stopped`].
     Stop,
     /// `Running` or `Blocked`: mark it [`HoldMark::Pending`]. A running
     /// thread is diverted when it next leaves its CPU runnable (its slice
@@ -236,11 +236,12 @@ pub enum HoldOutcome
 ///
 /// The hold moves the space `Free` to `Holding`, then walks the thread
 /// registry under its lock and, under each thread's `sched_lock`, applies
-/// [`hold_visit`]: a `Ready` thread is committed `Stopped` under every CPU
-/// lock, its run-queue link drained, and a `Running` or `Blocked` one is
-/// marked [`HoldMark::Pending`]. It then waits, preempt-disabled with
-/// interrupts enabled, until no CPU runs a thread of the space and each one's
-/// register save has published (spin site `hold:settle`), and stores `Held`.
+/// [`hold_visit`]: a `Ready` thread is committed `Stopped` under the lock
+/// of the CPU it resides on, its run-queue link removed, and a `Running` or
+/// `Blocked` one is marked [`HoldMark::Pending`]. It then waits,
+/// preempt-disabled with interrupts enabled, until no thread of the space is
+/// `current` on any CPU and each one's register save has published (spin site
+/// `hold:settle`), and stores `Held`.
 /// A marked running thread leaves its CPU at its next reschedule (its next
 /// timer tick, within one quantum, or its own park or yield), which diverts it.
 ///
@@ -250,9 +251,11 @@ pub enum HoldOutcome
 /// [`HoldOutcome::Cancelled`] returned; two threads holding each other's
 /// space would otherwise wait for each other forever.
 ///
-/// The walk takes every CPU lock once per `Ready` thread of the space, as the
-/// object-teardown walk does, and like it holds the registry lock, with
-/// interrupts disabled on this CPU, for one batch at a time
+/// The walk takes one CPU lock per `Ready` thread of the space, that of the
+/// CPU the thread resides on, as a `SYS_THREAD_STOP` commit does
+/// (core/kernel/docs/scheduling-internals.md § `ThreadState` Transitions,
+/// "Residence"), and like the object-teardown walk holds the registry lock,
+/// with interrupts disabled on this CPU, for one batch at a time
 /// ([`super::thread_registry::for_each`]), opening an interrupt window between
 /// batches. A thread created into the space after the walk began, which the
 /// walk may miss, has its start deferred, since the space is `Holding` first.
@@ -279,7 +282,8 @@ pub unsafe fn hold_space(
         unsafe { hold_visit_thread(tcb, aspace) }
     };
     // SAFETY: no lock is held (contract); the visit registers no thread, takes
-    // only a sched_lock and the run-queue locks, and waits on no CPU.
+    // only a sched_lock and, under it, the resident CPU's scheduler lock (every
+    // CPU's in the R1 fallback), and waits on no CPU.
     unsafe { super::thread_registry::for_each(visit) };
     // SAFETY: aspace is valid (contract), and settle_spin calls this with no
     // lock held.
@@ -287,8 +291,9 @@ pub unsafe fn hold_space(
     // SAFETY: caller is the running thread (contract), and settle_spin calls
     // this with no lock held.
     let abandon = || unsafe { caller_must_leave(caller) };
-    // SAFETY: no lock is held; the closures take only a sched_lock, a CPU lock
-    // or the registry lock, one at a time, and wait on nothing.
+    // SAFETY: no lock is held; `done` takes the registry lock, then a
+    // sched_lock, then one CPU's scheduler lock, in hierarchy order, and
+    // `abandon` the caller's sched_lock alone; neither waits on anything.
     let settled = unsafe { settle_spin(super::SPIN_SITE_HOLD_SETTLE, "hold_space", done, abandon) };
     if settled
     {
@@ -311,9 +316,10 @@ pub unsafe fn hold_space(
 ///
 /// The release moves the space `Held` to `Releasing`, walks the thread
 /// registry applying [`release_visit`] under each thread's `sched_lock`,
-/// and stores `Free`. A thread to start is committed `Ready` under every
-/// CPU lock, with its start generation advanced, only once it is settled
-/// (`start_ready_to_link`), then linked as a `SYS_THREAD_START` links it.
+/// and stores `Free`. A thread to start is committed `Ready` under the lock
+/// of the CPU it resides on, with its start generation advanced, only once it
+/// is settled (`start_ready_to_link`), then linked as a `SYS_THREAD_START`
+/// links it.
 /// One that is not yet (a thread diverted by a wake while still switching
 /// out, or a waker still releasing its pin) is left for another pass, made
 /// with interrupts enabled after a spin (spin site `release:settle`); each
@@ -414,7 +420,7 @@ unsafe fn hold_visit_thread(
         {
             // SAFETY: tcb valid and `Ready` under its held sched_lock; no CPU
             // lock is held.
-            unsafe { stop_ready_under_cpu_locks(tcb) };
+            unsafe { stop_ready_resident(tcb) };
         }
         HoldVisit::Mark =>
         {
@@ -430,16 +436,78 @@ unsafe fn hold_visit_thread(
 }
 
 /// Commit the `Ready` thread `tcb` `Stopped` and marked
-/// [`HoldMark::Stopped`] under every CPU lock, draining its run-queue link,
-/// as a `SYS_THREAD_STOP` commit does. A CPU whose dispatch has already
-/// dequeued it finds it `Stopped` at its dispatch flip and runs its idle
-/// thread instead.
+/// [`HoldMark::Stopped`] under the scheduler lock of the CPU it resides on,
+/// removing its run-queue link from that CPU's queue, the only one that can
+/// link it (core/kernel/docs/scheduling-internals.md § `ThreadState`
+/// Transitions, "Residence", R1), as a `SYS_THREAD_STOP` commit does. A CPU
+/// whose dispatch has already dequeued it finds it `Stopped` at its dispatch
+/// flip and runs its idle thread instead.
+///
+/// A link that queue does not hold breaks R1: debug builds panic, and release
+/// builds commit under every CPU's lock instead ([`stop_ready_all_locks`]),
+/// whose drain finds the link wherever it is.
 ///
 /// # Safety
-/// `tcb` must be valid, and the caller must hold its `sched_lock` and no
-/// CPU lock.
+/// `tcb` must be valid and `Ready`, and the caller must hold its
+/// `sched_lock` and no CPU lock.
 #[cfg(not(test))]
-unsafe fn stop_ready_under_cpu_locks(tcb: *mut ThreadControlBlock)
+unsafe fn stop_ready_resident(tcb: *mut ThreadControlBlock)
+{
+    use core::sync::atomic::Ordering;
+
+    // SAFETY: tcb valid; resident_cpu is written under its sched_lock, held.
+    let cpu = unsafe { (*tcb).resident_cpu } as usize;
+    // SAFETY: resident_cpu names a started CPU (every writer stores the CPU
+    // that links, runs, or reserved the thread); the scheduler slab is
+    // initialised.
+    let sched = unsafe { super::scheduler_for(cpu) };
+    // SAFETY: only the sched_lock is held, which orders before every CPU lock;
+    // paired with the unlock_raw below.
+    let f = unsafe { sched.lock.lock_raw() };
+    // SAFETY: tcb valid; priority is written under its sched_lock, held.
+    let priority = unsafe { (*tcb).priority };
+    // SAFETY: tcb valid; queued_on is atomic, and no path links the thread
+    // while its sched_lock is held.
+    let linked = unsafe { (*tcb).queued_on.load(Ordering::Relaxed) } >= 0;
+    // SAFETY: this CPU's lock is held (above); tcb valid.
+    let removed = linked && unsafe { sched.remove_from_queue(tcb, priority) };
+    let unlinked = super::residence::unlink(linked, removed);
+    debug_assert!(
+        unlinked != super::residence::Unlink::OffResident,
+        "stop_ready_resident: a thread linked off its resident CPU"
+    );
+    if unlinked == super::residence::Unlink::OffResident
+    {
+        // SAFETY: paired with the lock_raw above.
+        unsafe { sched.lock.unlock_raw(f) };
+        // SAFETY: tcb valid and `Ready` (nothing was written), its sched_lock
+        // held and no CPU lock.
+        unsafe { stop_ready_all_locks(tcb) };
+        return;
+    }
+    #[expect(
+        clippy::multiple_unsafe_ops_per_block,
+        reason = "fields of one valid TCB under its held sched_lock and resident CPU lock"
+    )]
+    // SAFETY: tcb valid; state and hold are written under its sched_lock,
+    // held.
+    unsafe {
+        (*tcb).state = ThreadState::Stopped;
+        (*tcb).hold = HoldMark::Stopped;
+    }
+    // SAFETY: paired with the lock_raw above.
+    unsafe { sched.lock.unlock_raw(f) };
+}
+
+/// The fallback of [`stop_ready_resident`] for a thread found linked on a
+/// queue other than its resident CPU's, a broken invariant that release
+/// builds survive: the same commit under every CPU lock, taken in ascending
+/// order, whose drain removes the link from whichever queue holds it.
+///
+/// # Safety
+/// As for [`stop_ready_resident`].
+#[cfg(not(test))]
+unsafe fn stop_ready_all_locks(tcb: *mut ThreadControlBlock)
 {
     let cpu_count = super::CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed) as usize;
     for cpu in 0..cpu_count
@@ -503,8 +571,9 @@ unsafe fn release_visit_thread(tcb: *mut ThreadControlBlock, aspace: *const Addr
     {
         ReleaseVisit::Start =>
         {
-            // SAFETY: tcb valid; its sched_lock is held and no CPU lock.
-            started = unsafe { start_under_cpu_locks(tcb) };
+            // SAFETY: tcb valid and `Stopped`; its sched_lock is held and no
+            // CPU lock.
+            started = unsafe { start_resident(tcb) };
             unsettled = started.is_none();
         }
         ReleaseVisit::Clear =>
@@ -531,31 +600,39 @@ unsafe fn release_visit_thread(tcb: *mut ThreadControlBlock, aspace: *const Addr
     unsettled
 }
 
-/// Commit the hold-stopped `tcb` `Ready` under every CPU lock when it is
-/// settled (`start_ready_to_link`), advancing its start generation and
-/// clearing its mark; the new generation, or `None`, writing nothing, when it
-/// is not yet settled.
+/// Commit the hold-stopped `tcb` `Ready` under the scheduler lock of the CPU
+/// it resides on when it is settled (`start_ready_to_link`), advancing its
+/// start generation and clearing its mark; the new generation, or `None`,
+/// writing nothing, when it is not yet settled.
+///
+/// A `Stopped` thread is linked on no queue, and it is `current` on no CPU
+/// when that CPU's `current` does not name it and its `context_saved` reads
+/// 1 (core/kernel/docs/scheduling-internals.md § `ThreadState` Transitions,
+/// "Residence", R3), so the one lock is all the commit needs, as for a
+/// `SYS_THREAD_START` commit.
 ///
 /// # Safety
-/// `tcb` must be valid, and the caller must hold its `sched_lock` and no
-/// CPU lock.
+/// `tcb` must be valid and `Stopped`, and the caller must hold its
+/// `sched_lock` and no CPU lock.
 #[cfg(not(test))]
-unsafe fn start_under_cpu_locks(tcb: *mut ThreadControlBlock) -> Option<u32>
+unsafe fn start_resident(tcb: *mut ThreadControlBlock) -> Option<u32>
 {
-    let cpu_count = super::CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed) as usize;
-    for cpu in 0..cpu_count
-    {
-        // SAFETY: cpu < cpu_count; the scheduler slab is initialised.
-        let sched = unsafe { super::scheduler_for(cpu) };
-        // SAFETY: taken in ascending order after the sched_lock; paired with
-        // unlock_saved_flags below.
-        unsafe { sched.lock_saving_flags() };
-    }
-    // SAFETY: tcb valid; its sched_lock and every CPU lock are held.
-    let seq = unsafe { super::start_ready_to_link(tcb, cpu_count) }.then(|| {
+    // SAFETY: tcb valid; resident_cpu is written under its sched_lock, held.
+    let cpu = unsafe { (*tcb).resident_cpu } as usize;
+    // SAFETY: resident_cpu names a started CPU; the scheduler slab is
+    // initialised.
+    let sched = unsafe { super::scheduler_for(cpu) };
+    // SAFETY: only the sched_lock is held, which orders before every CPU lock;
+    // paired with the unlock_raw below.
+    let f = unsafe { sched.lock.lock_raw() };
+    // `current` is written under its CPU's lock, held.
+    let current = sched.current() == tcb;
+    // SAFETY: tcb valid; its sched_lock is held, and the resident CPU's lock,
+    // under which `current` was read.
+    let seq = unsafe { super::start_ready_to_link(tcb, current) }.then(|| {
         #[expect(
             clippy::multiple_unsafe_ops_per_block,
-            reason = "fields of one valid TCB under its held sched_lock and every CPU lock"
+            reason = "fields of one valid TCB under its held sched_lock and resident CPU lock"
         )]
         // SAFETY: tcb valid; start_seq, state and hold are written under its
         // sched_lock, held.
@@ -566,62 +643,83 @@ unsafe fn start_under_cpu_locks(tcb: *mut ThreadControlBlock) -> Option<u32>
             (*tcb).start_seq
         }
     });
-    for cpu in (0..cpu_count).rev()
-    {
-        // SAFETY: cpu < cpu_count; the scheduler slab is initialised.
-        let sched = unsafe { super::scheduler_for(cpu) };
-        // SAFETY: paired with lock_saving_flags above.
-        unsafe { sched.unlock_saved_flags() };
-    }
+    // SAFETY: paired with the lock_raw above.
+    unsafe { sched.lock.unlock_raw(f) };
     seq
 }
 
-/// Whether the hold of `aspace` may return: no CPU's `current` executes in
-/// it, and every thread of it has published its register save.
+/// Whether the hold of `aspace` may return: no thread of it is `current` on
+/// any CPU, and every thread of it has published its register save.
+///
+/// One registry walk answers both. Under each thread's `sched_lock`, the
+/// thread is `current` on no CPU with its save published when the CPU it
+/// resides on does not name it `current`, read under that CPU's lock, and its
+/// `context_saved` reads 1 (core/kernel/docs/scheduling-internals.md
+/// § `ThreadState` Transitions, "Residence", R3). Every thread a CPU runs is
+/// registered: a thread is registered before it can start and unregistered
+/// only after its free has waited for it to leave every CPU.
 ///
 /// No thread of a space being held becomes `current` once the hold's walk
 /// has passed: it found none `Ready` that it did not stop, the starts it
-/// missed are deferred, and the diverts link none. So a check that finds both
-/// stays true until the release.
+/// missed are deferred, and the diverts link none. So a check that finds a
+/// thread settled stays true of it until the release.
 ///
 /// # Safety
 /// `aspace` must be valid; no lock may be held.
 #[cfg(not(test))]
 unsafe fn held_settled(aspace: *const AddressSpace) -> bool
 {
-    let cpu_count = super::CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed) as usize;
-    for cpu in 0..cpu_count
-    {
-        // SAFETY: cpu < cpu_count; the scheduler slab is initialised.
-        let sched = unsafe { super::scheduler_for(cpu) };
-        // SAFETY: no lock is held; paired with the unlock_raw below.
-        let f = unsafe { sched.lock.lock_raw() };
-        let cur = sched.current();
-        let bound = !cur.is_null()
-            // SAFETY: `current` is stable under its CPU's lock, held here, and
-            // a current thread is valid; address_space is read-only.
-            && core::ptr::eq(unsafe { (*cur).address_space }, aspace);
-        // SAFETY: paired with the lock_raw above.
-        unsafe { sched.lock.unlock_raw(f) };
-        if bound
-        {
-            return false;
-        }
-    }
-    let mut saved = true;
+    let mut settled = true;
     let check = |tcb: *mut ThreadControlBlock| {
         // SAFETY: tcb is registered for the call, so valid; address_space is
         // read-only after creation.
-        let bound = core::ptr::eq(unsafe { (*tcb).address_space }, aspace);
-        // SAFETY: as above; context_saved is atomic.
-        let flag = unsafe { &(*tcb).context_saved };
-        saved &= !bound || flag.load(core::sync::atomic::Ordering::Acquire) != 0;
+        if settled && core::ptr::eq(unsafe { (*tcb).address_space }, aspace)
+        {
+            // SAFETY: tcb valid, as above; the walk holds only the registry
+            // lock.
+            settled = unsafe { off_cpu(tcb) };
+        }
         super::thread_registry::Visit::Passed
     };
-    // SAFETY: no lock is held; the closure only reads two fields of each
-    // registered TCB.
+    // SAFETY: no lock is held; the closure takes a sched_lock and then one CPU
+    // lock, both ordered after the registry lock, and waits on nothing.
     unsafe { super::thread_registry::for_each(check) };
-    saved
+    settled
+}
+
+/// Whether `tcb` is `current` on no CPU with its last register save
+/// published ([`super::residence::off_cpu`]), read under its `sched_lock`
+/// and the lock of the CPU it resides on.
+///
+/// # Safety
+/// `tcb` must be valid; the caller may hold the registry lock and no other.
+#[cfg(not(test))]
+unsafe fn off_cpu(tcb: *mut ThreadControlBlock) -> bool
+{
+    use core::sync::atomic::Ordering;
+
+    // SAFETY: tcb valid (contract).
+    let lock = unsafe { &(*tcb).sched_lock };
+    // SAFETY: at most the registry lock is held, which orders before
+    // sched_lock; paired with the unlock_raw below.
+    let f = unsafe { lock.lock_raw() };
+    // SAFETY: tcb valid; resident_cpu is written under its sched_lock, held.
+    let cpu = unsafe { (*tcb).resident_cpu } as usize;
+    // SAFETY: resident_cpu names a started CPU; the scheduler slab is
+    // initialised.
+    let sched = unsafe { super::scheduler_for(cpu) };
+    // SAFETY: the sched_lock orders before every CPU lock; paired with the
+    // unlock_raw below.
+    let g = unsafe { sched.lock.lock_raw() };
+    let on = sched.current() == tcb;
+    // SAFETY: paired with the lock_raw above.
+    unsafe { sched.lock.unlock_raw(g) };
+    // SAFETY: tcb valid; context_saved is atomic. Acquire pairs with the
+    // Release that publishes the switch-out save.
+    let saved = unsafe { (*tcb).context_saved.load(Ordering::Acquire) } != 0;
+    // SAFETY: paired with the lock_raw above.
+    unsafe { lock.unlock_raw(f) };
+    super::residence::off_cpu(on, saved)
 }
 
 /// Whether the holding thread `caller` must leave its CPU instead of

@@ -863,17 +863,17 @@ fn sys_exit(_tf: UserFrame) -> Result<u64, SyscallError>
     let tcb = unsafe { current_tcb() };
     if !tcb.is_null()
     {
-        // Commit Exited under all-CPU scheduler.locks so a concurrent
-        // dealloc on another CPU observes a coherent state and the local
-        // schedule() below sees the Exited skip-bit. The reason (0 = clean
-        // exit) is written in the same hold. A refusal means the thread was
+        // Commit Exited under the thread's sched_lock and this CPU's
+        // scheduler lock, so a concurrent dealloc on another CPU observes a
+        // coherent state and the local schedule() below sees the Exited
+        // skip-bit. The reason (0 = clean exit) is written in the same hold. A refusal means the thread was
         // already torn down: an object-teardown stop recorded `EXIT_KILLED`,
         // or a `dealloc_object(Thread)` committed `Exited`. This path still
         // posts its own reason below (no death walk posts `EXIT_KILLED`; see
         // the ABI constant), so after a teardown stop only the retained value
         // says killed.
         // SAFETY: tcb validated non-null.
-        let _ = unsafe { crate::sched::exit_under_all_locks(tcb, 0) };
+        let _ = unsafe { crate::sched::exit_current(tcb, 0) };
 
         // Post death notification if bound (exit_reason 0 = clean exit).
         // SAFETY: tcb is valid; post_death_notification handles null eq check.
@@ -940,14 +940,14 @@ fn sys_aspace_exit(tf: UserFrame) -> Result<u64, SyscallError>
         // handles; no death_lock is held.
         let aspace_post = unsafe { crate::sched::record_aspace_end(aspace, reason) };
 
-        // Commit Exited under all-CPU scheduler.locks (see sys_exit); the
-        // reason is written in the same hold. A refusal means the thread was
+        // Commit Exited (see sys_exit); the reason is written in the same
+        // hold. A refusal means the thread was
         // already torn down: an object-teardown stop recorded `EXIT_KILLED`,
         // or a `dealloc_object(Thread)` committed `Exited`. The posts below
         // still carry this path's own reason (no death walk posts
         // `EXIT_KILLED`).
         // SAFETY: tcb validated non-null.
-        let _ = unsafe { crate::sched::exit_under_all_locks(tcb, reason) };
+        let _ = unsafe { crate::sched::exit_current(tcb, reason) };
 
         // Notify the calling thread's observers (a supervisor that bound the
         // thread; procmgr's per-thread observer of a main thread).
@@ -1170,13 +1170,13 @@ fn sys_thread_bind_notification(tf: UserFrame) -> Result<u64, SyscallError>
     let node = unsafe { crate::ipc::event_queue::event_queue_take_observer(eq_state) };
 
     // Serialise on the target thread's `sched_lock` against the death
-    // transition (`set_state_under_all_locks`) and the post-death observer
-    // walk (`post_death_notification`):
+    // transition (`exit_current` and the `commit_resident` commits) and the post-death
+    // observer walk (`post_death_notification`):
     //
     //   * Already `Exited`: the death walk ran without this observer. The
-    //     thread's `exit_reason` was written in the same all-locks hold as
-    //     the `Exited` commit (`exit_under_all_locks`), which includes this
-    //     lock, so it is visible here; re-deliver it to the newly
+    //     thread's `exit_reason` was written in the same hold as the
+    //     `Exited` commit (`exit_current`, `commit_cancelling_park`), which
+    //     includes this lock, so it is visible here; re-deliver it to the newly
     //     bound queue and link nothing (the thread cannot die again). Closes
     //     the bind-after-death window for services bound after start (#106).
     //   * Not yet `Exited`: link the node; the eventual death walk posts

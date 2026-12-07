@@ -923,7 +923,7 @@ unsafe fn bind_next_sender(
         }
         // Commit the rebind under the caller's scheduler lock so the
         // (ipc_state, blocked_on_object) publication is serialised with
-        // dealloc_object(Thread)'s all-CPU-locks Exited mark and SYS_THREAD_STOP.
+        // dealloc_object(Thread)'s Exited mark and SYS_THREAD_STOP.
         // A timed call keeps its sleep-list entry: the timeout bounds the
         // reply park too.
         // The receive serves this call on the caller's turn, taken before the
@@ -1386,9 +1386,10 @@ unsafe fn undo_slot_park(server: *mut ThreadControlBlock)
 ///
 /// The endpoint stays live until that publish: its dealloc runs
 /// [`release_waiters`], which takes the record in transit under the lock and
-/// then waits, holding no lock, for the transit to end. A queued caller
-/// cannot meet the moved receiver: a call scans the slots and takes a record
-/// in transit before it queues, under the same lock.
+/// then waits, holding no lock, for the transit to end. The send queue is
+/// empty when the receiver is linked, which [`RecvQueue::link_evicted`]
+/// checks; a caller may be queued when a holder of the lock took the record,
+/// since a call that came after that take found no receiver.
 ///
 /// # Safety
 /// `queue` is the queue word of a record of `table` this CPU put in transit;
@@ -1407,16 +1408,13 @@ unsafe fn link_evicted(
     let lock = unsafe { &(*ep).lock };
     // SAFETY: paired with unlock_raw below; no other lock is held.
     let saved = unsafe { lock.lock_raw() };
-    debug_assert!(
-        // SAFETY: ep is live and its lock held.
-        unsafe { (*ep).send.is_empty() },
-        "link_evicted: a caller is queued beside a parked receiver"
-    );
     // SAFETY: ep is live and its lock held.
     let recv = unsafe { &mut (*ep).recv };
+    // SAFETY: as above; the field is disjoint from recv.
+    let send = unsafe { &(*ep).send };
     // SAFETY: this CPU put the record in transit, and holds the endpoint's
     // lock.
-    let _ = unsafe { recv.link_evicted(table, index, stamp, evicted) };
+    let _ = unsafe { recv.link_evicted(table, index, stamp, evicted, send) };
     // SAFETY: paired with lock_raw above.
     unsafe { lock.unlock_raw(saved) };
 }

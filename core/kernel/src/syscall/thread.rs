@@ -273,9 +273,9 @@ pub fn sys_thread_start(tf: UserFrame) -> Result<u64, SyscallError>
 
     // A thread stopped while Running may still be `current` on a remote
     // CPU, or owed a wake by a waker that claimed its park before the stop;
-    // start_under_all_locks waits for both to settle and commits `Ready`
-    // under the all-CPU locks only if the target is still `Created` or
-    // `Stopped`, off every CPU, and owed no wake (see
+    // commit_start waits for both to settle and commits `Ready`
+    // under its `sched_lock` and its resident CPU's lock only if the target is
+    // still `Created` or `Stopped`, off every CPU, and owed no wake (see
     // core/kernel/docs/thread-lifecycle-and-sleep.md § Lifecycle State
     // Machine and § `sys_thread_stop` Cross-CPU Stop Protocol). The state
     // read above ran without a lock: a concurrent start may have resumed
@@ -289,7 +289,7 @@ pub fn sys_thread_start(tf: UserFrame) -> Result<u64, SyscallError>
     }
     // SAFETY: target_tcb is a valid TCB other than the calling thread's
     // (checked above), and the caller holds no lock.
-    let start_seq = match unsafe { crate::sched::start_under_all_locks(target_tcb, caller_tcb) }
+    let start_seq = match unsafe { crate::sched::commit_start(target_tcb, caller_tcb) }
     {
         crate::sched::StartCommit::Committed(seq) => seq,
         crate::sched::StartCommit::Refused => return Err(SyscallError::InvalidArgument),
@@ -500,7 +500,7 @@ pub fn sys_thread_stop(tf: UserFrame) -> Result<u64, SyscallError>
 
     // Cancel any park (the stopped thread's blocked syscall returns
     // Interrupted on restart) and commit Stopped over it; a Ready target
-    // is unlinked by the all-locks write, and a remote Running target by
+    // is unlinked by the commit's write, and a remote Running target by
     // the drain below (its CPU's next timer_tick reschedule). See
     // core/kernel/docs/thread-lifecycle-and-sleep.md § `sys_thread_stop`
     // Cross-CPU Stop Protocol; an `Exited` target is refused (terminal).
@@ -651,18 +651,26 @@ unsafe fn drain_remote_stopped(
     loop
     {
         // A start cannot commit while the target is current here, but an
-        // object teardown can commit Exited over it; the state is read under
-        // the lock every all-locks commit holds, and the drain ends once the
-        // target is no longer Stopped so a teardown that then reaps it is not
-        // waited on.
-        // SAFETY: lock_raw paired with the unlock_raw below.
+        // object teardown, or the target's own exit, can commit Exited over
+        // it; the state is read under the target's sched_lock, which every
+        // writer of it holds, and the drain ends once the target is no longer
+        // Stopped so a teardown that then reaps it is not waited on.
+        // SAFETY: target_tcb valid per contract.
+        let target_lock = unsafe { &(*target_tcb).sched_lock };
+        // SAFETY: no lock is held here; lock_raw paired with the unlock_raw
+        // below.
+        let t = unsafe { target_lock.lock_raw() };
+        // SAFETY: taken under the target's sched_lock, the canonical order;
+        // paired with the unlock_raw below.
         let s = unsafe { sched_remote.lock.lock_raw() };
         let still_current = sched_remote.current() == target_tcb;
-        // SAFETY: target_tcb valid per contract; state is read under the
-        // remote scheduler lock, which every all-locks commit holds.
+        // SAFETY: target_tcb valid per contract; state is read under its held
+        // sched_lock.
         let still_stopped = unsafe { (*target_tcb).state } == ThreadState::Stopped;
         // SAFETY: paired with the lock_raw above.
         unsafe { sched_remote.lock.unlock_raw(s) };
+        // SAFETY: paired with the lock_raw above.
+        unsafe { target_lock.unlock_raw(t) };
         // The drain also outlasts the switch-out's save: `current` moves
         // off the target before `switch()` publishes `context_saved`.
         // SAFETY: target_tcb valid per contract; context_saved is atomic.
@@ -956,20 +964,24 @@ pub(crate) unsafe fn cancel_ipc_block(tcb: *mut crate::sched::thread::ThreadCont
 pub(crate) unsafe fn cancel_for_upcall(tcb: *mut crate::sched::thread::ThreadControlBlock) -> bool
 {
     // SAFETY: this fn's contract is cancel_park's.
-    unsafe { cancel_park(tcb, CancelMode::Upcall) }
+    let outcome = unsafe { cancel_park(tcb, CancelMode::Upcall) };
+    outcome == CancelOutcome::Won
 }
 
 /// Expire the timed park the sleep-list timer popped, as [`cancel_for_upcall`]
 /// cancels a park for an upcall: the park is claimed and stamped
 /// [`PARK_DISPOSITION_TIMED_OUT`], its binding cleared, and `wake_in_flight`
-/// set inside the claim's hold; returns true on a win, and the caller (the
+/// set inside the claim's hold. On [`CancelOutcome::Won`] the caller (the
 /// timer) MUST then wake the thread (`enqueue_and_wake`), whose syscall
-/// returns `WouldBlock`.
+/// returns what its timeout returns. On [`CancelOutcome::Contended`] the
+/// source lock stayed busy for [`TIMER_SOURCE_TRIES`] tries and nothing was
+/// claimed: the park may still be the popped one, and the caller carries the
+/// expiry to a later tick (`sched::sleep_check_wakeups`).
 ///
 /// `popped` and `park_seq` are the pop's snapshot of the park. Only that park
-/// is claimed: for a `SYS_IPC_RECV`, `SYS_IPC_REPLY_RECV` or
-/// `SYS_WAIT_SET_WAIT` park, while `ipc_state` and `park_seq` still equal the
-/// snapshot; for a `SYS_IPC_CALL`, while the thread is still in the call's send
+/// is claimed: for a `SYS_IPC_RECV`, `SYS_IPC_REPLY_RECV`,
+/// `SYS_WAIT_SET_WAIT`, `SYS_NOTIFICATION_WAIT` or `SYS_EVENT_RECV` park,
+/// while `ipc_state` and `park_seq` still equal the snapshot; for a `SYS_IPC_CALL`, while the thread is still in the call's send
 /// or reply park of the same [`call_episode`], since the timeout bounds both.
 /// Nothing is claimed for a thread no longer `Blocked` in that park, or in a
 /// fault delivery (no fault park is timed). A lost claim leaves the episode to
@@ -978,32 +990,45 @@ pub(crate) unsafe fn cancel_for_upcall(tcb: *mut crate::sched::thread::ThreadCon
 ///
 /// [`PARK_DISPOSITION_TIMED_OUT`]: crate::sched::thread::PARK_DISPOSITION_TIMED_OUT
 /// [`call_episode`]: crate::sched::thread::call_episode
+/// [`TIMER_SOURCE_TRIES`]: crate::sched::TIMER_SOURCE_TRIES
 ///
 /// # Safety
-/// As for [`cancel_ipc_block`]; `tcb` is kept allocated by the timer batch
-/// that popped it (`sched::sleep_wakeups_quiesce`).
+/// As for [`cancel_ipc_block`]; `tcb` is kept allocated by the expiry pin
+/// the timer's pop took on it (`ThreadControlBlock::expiry_pins`).
 #[cfg(not(test))]
 pub(crate) unsafe fn cancel_for_timeout(
     tcb: *mut crate::sched::thread::ThreadControlBlock,
     popped: crate::sched::thread::IpcThreadState,
     park_seq: u32,
-) -> bool
+) -> CancelOutcome
 {
     // A call's send park can turn into its reply park between the first hold
     // and the source lock (a receive rebinds it under ep.lock), which loses
     // the send arm's unlink while the episode goes on; the second pass claims
-    // the reply park. A call rebinds once, so two passes suffice; any other
-    // loss means another claimant ended the episode, and the second pass
-    // loses too.
-    for _ in 0..2
+    // the reply park. A call rebinds once, so two passes suffice. The second
+    // pass claims only a reply park, which takes no source lock, so the
+    // expiry tries a source at most TIMER_SOURCE_TRIES times; any other loss
+    // means another claimant owns the episode.
+    for reply_only in [false, true]
     {
         // SAFETY: this fn's contract is cancel_park's.
-        if unsafe { cancel_park(tcb, CancelMode::Timeout { popped, park_seq }) }
+        match unsafe {
+            cancel_park(
+                tcb,
+                CancelMode::Timeout {
+                    popped,
+                    park_seq,
+                    reply_only,
+                },
+            )
+        }
         {
-            return true;
+            CancelOutcome::Lost =>
+            {}
+            outcome @ (CancelOutcome::Won | CancelOutcome::Contended) => return outcome,
         }
     }
-    false
+    CancelOutcome::Lost
 }
 
 /// Whether the timer's expiry of the popped park (`popped`, `popped_seq`) may
@@ -1036,15 +1061,29 @@ unsafe fn timeout_may_cancel(
                 IpcThreadState::BlockedOnSend | IpcThreadState::BlockedOnReply
             ) && call_episode(live_seq) == call_episode(popped_seq)
         }
-        IpcThreadState::BlockedOnRecv | IpcThreadState::BlockedOnWaitSet =>
-        {
-            live == popped && live_seq == popped_seq
-        }
-        IpcThreadState::None
-        | IpcThreadState::BlockedOnFault
+        IpcThreadState::BlockedOnRecv
+        | IpcThreadState::BlockedOnWaitSet
         | IpcThreadState::BlockedOnNotification
-        | IpcThreadState::BlockedOnEventQueue => false,
+        | IpcThreadState::BlockedOnEventQueue => live == popped && live_seq == popped_seq,
+        IpcThreadState::None | IpcThreadState::BlockedOnFault => false,
     }
+}
+
+/// How a cancel through [`cancel_park`] ended.
+#[cfg(not(test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CancelOutcome
+{
+    /// An upcall's or the timer's cancel won the park's claim and owes the
+    /// thread its wake.
+    Won,
+    /// Nothing was claimed for a wake: the park was claimed or ended by
+    /// another, refused, or cancelled by a stop (which keeps no wake).
+    Lost,
+    /// The timer's cancel found the park's source lock busy on every one of
+    /// its bounded tries and claimed nothing; the park may still be the
+    /// popped one.
+    Contended,
 }
 
 /// Who cancels a park through [`cancel_park`].
@@ -1065,6 +1104,9 @@ enum CancelMode
     {
         popped: crate::sched::thread::IpcThreadState,
         park_seq: u32,
+        /// Claim only a call's reply park, which takes no source lock: the
+        /// second pass of [`cancel_for_timeout`].
+        reply_only: bool,
     },
 }
 
@@ -1164,7 +1206,9 @@ unsafe fn keep_wake(tcb: *mut crate::sched::thread::ThreadControlBlock, mode: Ca
 
 /// The cancel of [`cancel_ipc_block`], [`cancel_for_upcall`], and
 /// [`cancel_for_timeout`]; returns whether an upcall's or the timer's cancel
-/// won the park's claim (always false for a stop's).
+/// won the park's claim (never [`CancelOutcome::Won`] for a stop's), and
+/// [`CancelOutcome::Contended`] when the timer's bounded source lock gave up
+/// ([`lock_park_source`]).
 ///
 /// # Safety
 /// As for [`cancel_ipc_block`].
@@ -1174,8 +1218,10 @@ unsafe fn keep_wake(tcb: *mut crate::sched::thread::ThreadControlBlock, mode: Ca
               arm is independent and short)"
 )]
 #[cfg(not(test))]
-unsafe fn cancel_park(tcb: *mut crate::sched::thread::ThreadControlBlock, mode: CancelMode)
--> bool
+unsafe fn cancel_park(
+    tcb: *mut crate::sched::thread::ThreadControlBlock,
+    mode: CancelMode,
+) -> CancelOutcome
 {
     use crate::ipc::endpoint::EndpointState;
     use crate::ipc::event_queue::EventQueueState;
@@ -1211,6 +1257,7 @@ unsafe fn cancel_park(tcb: *mut crate::sched::thread::ThreadControlBlock, mode: 
     // the call episode it popped) and no fault delivery; it never targets a
     // plain sleeper, which the timer claims at its pop.
     let mut claimed = false;
+    let mut contended = false;
     // SAFETY: tcb is a valid TCB (contract).
     let lock = unsafe { &(*tcb).sched_lock };
     // SAFETY: lock_raw paired with the unlock_raw below; the caller holds no
@@ -1240,10 +1287,15 @@ unsafe fn cancel_park(tcb: *mut crate::sched::thread::ThreadControlBlock, mode: 
             // SAFETY: tcb is valid and its sched_lock is held.
             !unsafe { upcall_may_cancel(tcb, snap.0) }
         }
-        CancelMode::Timeout { popped, park_seq } =>
+        CancelMode::Timeout {
+            popped,
+            park_seq,
+            reply_only,
+        } =>
         {
-            // SAFETY: tcb is valid and its sched_lock is held.
-            !unsafe { timeout_may_cancel(tcb, (snap.0, snap.2), popped, park_seq) }
+            (reply_only && snap.0 != crate::sched::thread::IpcThreadState::BlockedOnReply)
+                // SAFETY: tcb is valid and its sched_lock is held.
+                || !unsafe { timeout_may_cancel(tcb, (snap.0, snap.2), popped, park_seq) }
         }
     };
     if blocked && !refused && snap.0 == IpcThreadState::None
@@ -1274,7 +1326,7 @@ unsafe fn cancel_park(tcb: *mut crate::sched::thread::ThreadControlBlock, mode: 
     unsafe { lock.unlock_raw(saved) };
     if !blocked || refused
     {
-        return false;
+        return CancelOutcome::Lost;
     }
     let (ipc_state, blocked_on, park_seq) = snap;
 
@@ -1304,7 +1356,7 @@ unsafe fn cancel_park(tcb: *mut crate::sched::thread::ThreadControlBlock, mode: 
         {
             // SAFETY: tcb is valid and no lock is held (contract).
             let held = unsafe {
-                crate::ipc::lock_bound_source(tcb, ipc_state, blocked_on, Some(park_seq))
+                lock_park_source(tcb, (ipc_state, blocked_on, park_seq), mode, &mut contended)
             };
             if let Some(held) = held
             {
@@ -1396,7 +1448,7 @@ unsafe fn cancel_park(tcb: *mut crate::sched::thread::ThreadControlBlock, mode: 
         {
             // SAFETY: tcb is valid and no lock is held (contract).
             let held = unsafe {
-                crate::ipc::lock_bound_source(tcb, ipc_state, blocked_on, Some(park_seq))
+                lock_park_source(tcb, (ipc_state, blocked_on, park_seq), mode, &mut contended)
             };
             if let Some(held) = held
             {
@@ -1647,7 +1699,7 @@ unsafe fn cancel_park(tcb: *mut crate::sched::thread::ThreadControlBlock, mode: 
         {
             // SAFETY: tcb is valid and no lock is held (contract).
             let held = unsafe {
-                crate::ipc::lock_bound_source(tcb, ipc_state, blocked_on, Some(park_seq))
+                lock_park_source(tcb, (ipc_state, blocked_on, park_seq), mode, &mut contended)
             };
             if let Some(held) = held
             {
@@ -1685,12 +1737,7 @@ unsafe fn cancel_park(tcb: *mut crate::sched::thread::ThreadControlBlock, mode: 
                     unsafe { crate::ipc::cancel_timed_entry(tcb) };
                     // SAFETY: tcb is valid, and the won removal under
                     // sig.lock is this cancel's exclusive claim.
-                    unsafe {
-                        crate::sched::thread::stamp_park_deposit(
-                            tcb,
-                            crate::sched::thread::PARK_DISPOSITION_INTERRUPTED,
-                        );
-                    }
+                    unsafe { crate::sched::thread::stamp_park_deposit(tcb, mode.disposition()) };
                     // SAFETY: tcb is valid and `held` holds its sched_lock.
                     unsafe { clear_park_binding(tcb) };
                     // SAFETY: tcb is valid and `held` holds its sched_lock,
@@ -1707,7 +1754,7 @@ unsafe fn cancel_park(tcb: *mut crate::sched::thread::ThreadControlBlock, mode: 
         {
             // SAFETY: tcb is valid and no lock is held (contract).
             let held = unsafe {
-                crate::ipc::lock_bound_source(tcb, ipc_state, blocked_on, Some(park_seq))
+                lock_park_source(tcb, (ipc_state, blocked_on, park_seq), mode, &mut contended)
             };
             if let Some(held) = held
             {
@@ -1739,12 +1786,7 @@ unsafe fn cancel_park(tcb: *mut crate::sched::thread::ThreadControlBlock, mode: 
                     unsafe { crate::ipc::cancel_timed_entry(tcb) };
                     // SAFETY: tcb is valid, and the won removal under eq.lock
                     // is this cancel's exclusive claim.
-                    unsafe {
-                        crate::sched::thread::stamp_park_deposit(
-                            tcb,
-                            crate::sched::thread::PARK_DISPOSITION_INTERRUPTED,
-                        );
-                    }
+                    unsafe { crate::sched::thread::stamp_park_deposit(tcb, mode.disposition()) };
                     // SAFETY: tcb is valid and `held` holds its sched_lock.
                     unsafe { clear_park_binding(tcb) };
                     // SAFETY: tcb is valid and `held` holds its sched_lock,
@@ -1761,7 +1803,7 @@ unsafe fn cancel_park(tcb: *mut crate::sched::thread::ThreadControlBlock, mode: 
         {
             // SAFETY: tcb is valid and no lock is held (contract).
             let held = unsafe {
-                crate::ipc::lock_bound_source(tcb, ipc_state, blocked_on, Some(park_seq))
+                lock_park_source(tcb, (ipc_state, blocked_on, park_seq), mode, &mut contended)
             };
             if let Some(held) = held
             {
@@ -1809,7 +1851,64 @@ unsafe fn cancel_park(tcb: *mut crate::sched::thread::ThreadControlBlock, mode: 
         IpcThreadState::None =>
         {}
     }
-    claimed
+    if claimed
+    {
+        CancelOutcome::Won
+    }
+    else if contended
+    {
+        CancelOutcome::Contended
+    }
+    else
+    {
+        CancelOutcome::Lost
+    }
+}
+
+/// Lock the source a cancel's snapshotted park `(ipc_state, blocked_on,
+/// park_seq)` names, through `ipc::lock_bound_source`, or, for the timer's
+/// expiry, through `ipc::lock_bound_source_bounded` with at most
+/// [`TIMER_SOURCE_TRIES`] tries, setting `contended` when the tries ran out.
+/// `None` holds no lock.
+///
+/// [`TIMER_SOURCE_TRIES`]: crate::sched::TIMER_SOURCE_TRIES
+///
+/// # Safety
+/// As for `ipc::lock_bound_source`.
+#[cfg(not(test))]
+unsafe fn lock_park_source(
+    tcb: *mut crate::sched::thread::ThreadControlBlock,
+    (ipc_state, blocked_on, park_seq): (crate::sched::thread::IpcThreadState, *mut u8, u32),
+    mode: CancelMode,
+    contended: &mut bool,
+) -> Option<crate::ipc::BoundSource>
+{
+    if !matches!(mode, CancelMode::Timeout { .. })
+    {
+        // SAFETY: this fn's contract is lock_bound_source's.
+        return unsafe {
+            crate::ipc::lock_bound_source(tcb, ipc_state, blocked_on, Some(park_seq))
+        };
+    }
+    // SAFETY: this fn's contract is lock_bound_source_bounded's.
+    match unsafe {
+        crate::ipc::lock_bound_source_bounded(
+            tcb,
+            ipc_state,
+            blocked_on,
+            Some(park_seq),
+            crate::sched::TIMER_SOURCE_TRIES,
+        )
+    }
+    {
+        crate::ipc::BoundLock::Held(held) => Some(held),
+        crate::ipc::BoundLock::Unbound => None,
+        crate::ipc::BoundLock::Contended =>
+        {
+            *contended = true;
+            None
+        }
+    }
 }
 
 /// `SYS_THREAD_SET_FAULT_HANDLER` (32): bind or clear a thread's fault-handler
@@ -2335,8 +2434,8 @@ pub fn sys_thread_set_priority(tf: UserFrame) -> Result<u64, SyscallError>
     // race `enqueue_and_wake` / `commit_blocked` / `schedule`, which write the
     // same fields under the same lock. `sched_lock` — not the run-queue locks —
     // is the serializer for the scalar fields; the run-queue lock is needed only
-    // to relink the queue entry, which `relocate_ready_priority` acquires (one
-    // CPU on a `preferred_cpu` hint hit, the ascending all-CPU walk on a miss).
+    // to relink the queue entry, which `relocate_ready_priority` acquires (the
+    // lock of the CPU the thread resides on).
     let cpu_count = crate::sched::CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed) as usize;
 
     // SAFETY: target_tcb validated non-null.
@@ -2364,38 +2463,31 @@ pub fn sys_thread_set_priority(tf: UserFrame) -> Result<u64, SyscallError>
     let mut relinked_on = None;
     if state == ThreadState::Ready && old_prio != priority
     {
-        // A Ready TCB is normally linked on exactly one CPU's run queue, the
-        // one named by `preferred_cpu` (#359). Clamp the hint — a corrupt
-        // value is treated as cpu 0 and corrected by the walk fallback — and
-        // relocate the queue entry to the new priority. `relocate_ready_priority`
-        // returns `None` when the TCB is found on no queue: the transient
-        // Ready-but-unlinked window of `schedule()`'s cross-CPU outgoing
-        // branch / `sys_thread_start`. The new priority is already committed
+        // A linked Ready TCB is linked on the run queue of the CPU its
+        // `resident_cpu` names (core/kernel/docs/scheduling-internals.md
+        // § `ThreadState` Transitions, "Residence", R1), which
+        // `relocate_ready_priority` locks to move the queue entry to the new
+        // priority. It returns `None` when the TCB is linked nowhere: a
+        // dispatch dequeued it, or a start or a release committed it `Ready`
+        // and has not yet linked it. The new priority is already committed
         // above, and the pending link re-reads `(*tcb).priority` under the
         // destination run-queue lock, so the link lands at the new priority.
-        let hint = {
-            // SAFETY: target_tcb validated non-null; `sched_lock` (held)
-            // serializes preferred_cpu.
-            let p = unsafe { (*target_tcb).preferred_cpu } as usize;
-            if p < cpu_count { p } else { 0 }
-        };
         // SAFETY: target_tcb is valid and its sched_lock is held; no run-queue
-        // lock is held; hint < cpu_count, which CPU_COUNT supplied.
-        relinked_on = unsafe {
-            crate::sched::relocate_ready_priority(target_tcb, old_prio, priority, hint, cpu_count)
-        };
+        // lock is held.
+        relinked_on =
+            unsafe { crate::sched::relocate_ready_priority(target_tcb, old_prio, priority) };
     }
     else if state == ThreadState::Running && old_prio != priority
     {
-        // A Running thread's preferred_cpu names the CPU running it, written
+        // A Running thread's resident_cpu names the CPU running it, written
         // with the state flip under the held sched_lock. That CPU recorded the
         // thread's level from `priority` under this same lock, at the dispatch
         // flip or the same-thread re-mark, so the record predates the write
         // above; mark it stale, still under the lock, so a re-record cannot
         // fall between the write and the mark.
         // SAFETY: target_tcb validated non-null; `sched_lock` (held)
-        // serializes preferred_cpu.
-        let cpu = unsafe { (*target_tcb).preferred_cpu } as usize;
+        // serializes resident_cpu.
+        let cpu = unsafe { (*target_tcb).resident_cpu } as usize;
         if cpu < cpu_count
         {
             // SAFETY: cpu < CPU_COUNT, and the schedulers are initialised.
@@ -2419,7 +2511,8 @@ pub fn sys_thread_set_priority(tf: UserFrame) -> Result<u64, SyscallError>
     // no-op and this syscall's return decides.
     if let Some(cpu) = relinked_on
     {
-        // SAFETY: relocate_ready_priority returns only a CPU below cpu_count.
+        // SAFETY: relocate_ready_priority returns a CPU that links the thread,
+        // and the Running arm a resident_cpu below cpu_count: a started CPU.
         unsafe { crate::sched::prod_remote_cpu(cpu) };
     }
 
@@ -2611,7 +2704,7 @@ pub fn sys_thread_set_run_limit(tf: UserFrame) -> Result<u64, SyscallError>
 ///   start or resume), each of which re-reads the affinity under the
 ///   thread's `sched_lock` at its link.
 ///
-/// The affinity write, the `preferred_cpu` / `state` reads, and the action run
+/// The affinity write, the `resident_cpu` / `state` reads, and the action run
 /// under the target's `sched_lock`, and the IPI is sent after it is released.
 /// `lookup_cap` pins the target for the call, so a concurrent delete of its
 /// last capability frees the TCB only after the call
@@ -2672,7 +2765,7 @@ pub fn sys_thread_set_affinity(tf: UserFrame) -> Result<u64, SyscallError>
         }
     }
 
-    // `cpu_affinity`, `preferred_cpu`, and `state` are in the Scheduling field
+    // `cpu_affinity`, `resident_cpu`, and `state` are in the Scheduling field
     // group, whose serializer is the target's `sched_lock`
     // (core/kernel/docs/scheduling-internals.md § Cross-CPU TCB Ownership). Hold
     // it across the affinity write, the reads, and the migration, so the load
@@ -2726,7 +2819,7 @@ unsafe fn set_affinity_locked(
     // SAFETY: tcb valid and its sched_lock held (caller contract).
     let (old_cpu, state) = unsafe {
         (*tcb).cpu_affinity = cpu_id;
-        ((*tcb).preferred_cpu as usize, (*tcb).state)
+        ((*tcb).resident_cpu as usize, (*tcb).state)
     };
 
     // No active migration when affinity is cleared (any-CPU): the load
@@ -2748,7 +2841,7 @@ unsafe fn set_affinity_locked(
         return None;
     }
 
-    // preferred_cpu is only ever written with an in-range CPU index (by
+    // resident_cpu is only ever written with an in-range CPU index (by
     // enqueue_and_wake, enqueue_ready_thread, schedule(), and the relocate /
     // migrate paths). A value >= CPU_COUNT indicates a corrupted TCB, which we
     // ignore here.

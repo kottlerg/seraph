@@ -2027,60 +2027,87 @@ impl AddressSpace
         aso: &crate::cap::object::AddressSpaceObject,
     ) -> usize
     {
-        use crate::arch::current::paging::{finish_user_promotion, promote_user_window};
-
         let mut window = lo & !(LARGE_WINDOW_BYTES - 1);
         let mut promoted = 0usize;
         while window < hi
         {
-            let mut replaced = [(0u64, 0u64); PROMOTE_BATCH];
-            let mut count = 0usize;
-            crate::percpu::preempt_disable();
-            self.pt_lock();
-            for slot in &mut replaced
-            {
-                if window >= hi
-                {
-                    break;
-                }
-                // SAFETY: root_virt is valid, pt_lock is held with preemption
-                // disabled, and the window is 2 MiB-aligned in the user half
-                // (hi lies there).
-                if let Some(table) = unsafe { promote_user_window(self.root_virt, window) }
-                {
-                    *slot = (window, table);
-                    // At most PROMOTE_BATCH.
-                    count = count.saturating_add(1);
-                }
-                // hi lies in the user half, so the next window does not wrap.
-                window = window.wrapping_add(LARGE_WINDOW_BYTES);
-            }
-            if count != 0
-            {
-                // Before any fold or push: no CPU may still walk a replaced
-                // table (core/kernel/docs/memory-internals.md § Large Leaves).
-                self.invalidate_everywhere();
-                for &(promoted_window, table) in replaced.iter().filter(|&&(_, table)| table != 0)
-                {
-                    // SAFETY: the same pt_lock hold, after the invalidation;
-                    // table is what promote_user_window returned for the
-                    // window, and aso wraps this AS (caller's contract).
-                    unsafe { finish_user_promotion(self.root_virt, promoted_window, table, aso) };
-                }
-            }
-            self.pt_unlock();
-            crate::percpu::preempt_enable();
+            // SAFETY: the caller's contract; window is 2 MiB-aligned and
+            // below hi.
+            let (next, count) = unsafe { self.promote_batch(window, hi, aso) };
+            window = next;
             // Bounded by the windows of the user half.
             promoted = promoted.saturating_add(count);
             // The caller chose the range, so this CPU takes its pending
             // interrupts between two holds; no lock is held here (the
-            // caller holds no pt_lock, contract).
+            // caller holds none, contract).
             if window < hi
             {
                 crate::cap::object::interrupt_window();
             }
         }
         promoted
+    }
+
+    /// One `pt_lock` hold of [`promote_windows`](Self::promote_windows): try
+    /// at most [`PROMOTE_BATCH`] windows from `window` up to `hi`, then
+    /// invalidate and finish those it promoted. Returns the first window not
+    /// examined and the number promoted. Out of line, so that the interrupt
+    /// window between two holds leaves the register allocation of the scan of
+    /// a window's 512 leaves, inlined here, as it is without one.
+    ///
+    /// # Safety
+    /// `window` is 2 MiB-aligned and below `hi`, and `[window, hi)` lies in
+    /// the user half; `aso` wraps *this* `AddressSpace`. The caller holds no
+    /// `pt_lock`.
+    #[cfg(not(test))]
+    #[inline(never)]
+    unsafe fn promote_batch(
+        &self,
+        mut window: u64,
+        hi: u64,
+        aso: &crate::cap::object::AddressSpaceObject,
+    ) -> (u64, usize)
+    {
+        use crate::arch::current::paging::{finish_user_promotion, promote_user_window};
+
+        let mut replaced = [(0u64, 0u64); PROMOTE_BATCH];
+        let mut count = 0usize;
+        crate::percpu::preempt_disable();
+        self.pt_lock();
+        for slot in &mut replaced
+        {
+            if window >= hi
+            {
+                break;
+            }
+            // SAFETY: root_virt is valid, pt_lock is held with preemption
+            // disabled, and the window is 2 MiB-aligned in the user half
+            // (hi lies there).
+            if let Some(table) = unsafe { promote_user_window(self.root_virt, window) }
+            {
+                *slot = (window, table);
+                // At most PROMOTE_BATCH.
+                count = count.saturating_add(1);
+            }
+            // hi lies in the user half, so the next window does not wrap.
+            window = window.wrapping_add(LARGE_WINDOW_BYTES);
+        }
+        if count != 0
+        {
+            // Before any fold or push: no CPU may still walk a replaced
+            // table (core/kernel/docs/memory-internals.md § Large Leaves).
+            self.invalidate_everywhere();
+            for &(promoted_window, table) in replaced.iter().filter(|&&(_, table)| table != 0)
+            {
+                // SAFETY: the same pt_lock hold, after the invalidation;
+                // table is what promote_user_window returned for the
+                // window, and aso wraps this AS (caller's contract).
+                unsafe { finish_user_promotion(self.root_virt, promoted_window, table, aso) };
+            }
+        }
+        self.pt_unlock();
+        crate::percpu::preempt_enable();
+        (window, count)
     }
 
     /// Invalidate every translation of this address space on every CPU that

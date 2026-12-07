@@ -2343,8 +2343,8 @@ pub fn sys_thread_set_priority(tf: UserFrame) -> Result<u64, SyscallError>
     // race `enqueue_and_wake` / `commit_blocked` / `schedule`, which write the
     // same fields under the same lock. `sched_lock` — not the run-queue locks —
     // is the serializer for the scalar fields; the run-queue lock is needed only
-    // to relink the queue entry, which `relocate_ready_priority` acquires (one
-    // CPU on a `resident_cpu` hint hit, the ascending all-CPU walk on a miss).
+    // to relink the queue entry, which `relocate_ready_priority` acquires (the
+    // lock of the CPU the thread resides on).
     let cpu_count = crate::sched::CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed) as usize;
 
     // SAFETY: target_tcb validated non-null.
@@ -2372,26 +2372,19 @@ pub fn sys_thread_set_priority(tf: UserFrame) -> Result<u64, SyscallError>
     let mut relinked_on = None;
     if state == ThreadState::Ready && old_prio != priority
     {
-        // A Ready TCB is normally linked on exactly one CPU's run queue, the
-        // one named by `resident_cpu` (#359). Clamp the hint — a corrupt
-        // value is treated as cpu 0 and corrected by the walk fallback — and
-        // relocate the queue entry to the new priority. `relocate_ready_priority`
-        // returns `None` when the TCB is found on no queue: the transient
-        // Ready-but-unlinked window of `schedule()`'s cross-CPU outgoing
-        // branch / `sys_thread_start`. The new priority is already committed
+        // A linked Ready TCB is linked on the run queue of the CPU its
+        // `resident_cpu` names (core/kernel/docs/scheduling-internals.md
+        // § `ThreadState` Transitions, "Residence", R1), which
+        // `relocate_ready_priority` locks to move the queue entry to the new
+        // priority. It returns `None` when the TCB is linked nowhere: a
+        // dispatch dequeued it, or a start or a release committed it `Ready`
+        // and has not yet linked it. The new priority is already committed
         // above, and the pending link re-reads `(*tcb).priority` under the
         // destination run-queue lock, so the link lands at the new priority.
-        let hint = {
-            // SAFETY: target_tcb validated non-null; `sched_lock` (held)
-            // serializes resident_cpu.
-            let p = unsafe { (*target_tcb).resident_cpu } as usize;
-            if p < cpu_count { p } else { 0 }
-        };
         // SAFETY: target_tcb is valid and its sched_lock is held; no run-queue
-        // lock is held; hint < cpu_count, which CPU_COUNT supplied.
-        relinked_on = unsafe {
-            crate::sched::relocate_ready_priority(target_tcb, old_prio, priority, hint, cpu_count)
-        };
+        // lock is held.
+        relinked_on =
+            unsafe { crate::sched::relocate_ready_priority(target_tcb, old_prio, priority) };
     }
     else if state == ThreadState::Running && old_prio != priority
     {
@@ -2427,7 +2420,8 @@ pub fn sys_thread_set_priority(tf: UserFrame) -> Result<u64, SyscallError>
     // no-op and this syscall's return decides.
     if let Some(cpu) = relinked_on
     {
-        // SAFETY: relocate_ready_priority returns only a CPU below cpu_count.
+        // SAFETY: relocate_ready_priority returns a CPU that links the thread,
+        // and the Running arm a resident_cpu below cpu_count: a started CPU.
         unsafe { crate::sched::prod_remote_cpu(cpu) };
     }
 

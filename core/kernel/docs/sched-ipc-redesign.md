@@ -381,9 +381,8 @@ each change; the binding statement of the resulting invariants is
   rule 7 lists (closing the stale-binding race).
   `sys_thread_set_priority` — missed by the first lifecycle pass — was likewise
   wrapped `sched_lock`-first (it reads `state` and writes `priority` under `sched_lock`,
-  then relinks the queue entry via `relocate_ready_priority`, which locks the
-  `resident_cpu`-hinted CPU's run queue and falls back to the ascending all-CPU walk on a
-  miss; an unserialized Scheduling-group writer otherwise).
+  then relinks the queue entry via `relocate_ready_priority`, which locks the run queue of the
+  thread's `resident_cpu`; an unserialized Scheduling-group writer otherwise).
 
 - **Scaffolding retained, not removed.** `queued_on` (#244), `wake_in_flight`
   (#160), `reply_tcb` (#289), and `context_saved` (#117/#207/#144) are all kept —

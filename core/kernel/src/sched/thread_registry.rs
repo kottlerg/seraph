@@ -67,11 +67,12 @@ impl RegistryNode for ThreadControlBlock
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Visit
 {
-    /// The visit read the thread, at most under its `sched_lock`, and acted
-    /// on nothing: one unit.
+    /// The visit read the thread, at most under its `sched_lock` and the lock
+    /// of the CPU it resides on, and acted on nothing: one unit.
     Passed,
-    /// The visit acted on the thread: a park's cancel and a commit under every
-    /// CPU's lock, a hold's stop or start, or the rebuild or free of its
+    /// The visit acted on the thread: a park's cancel and a commit under its
+    /// `sched_lock` and the lock of the CPU it resides on, a hold's stop or
+    /// start under the same two locks, or the rebuild or free of its
     /// port-binding table; [`VISIT_ACTED_COST`] units.
     Acted,
 }
@@ -79,9 +80,9 @@ pub enum Visit
 /// Cost units one registry walk spends per hold of [`THREAD_REGISTRY_LOCK`]
 /// before it releases the lock (and, in a syscall, opens an
 /// `interrupt_window`): 64 threads passed, or 8 acted on. The live threads
-/// are as many as their creators made, and a visit costs at most an
-/// all-CPU-locks transition or a port-binding bitmap's rebuild, so each hold,
-/// and each stretch with interrupts masked, is one such batch.
+/// are as many as their creators made, and a visit costs at most a park's
+/// cancel and a commit under two locks or a port-binding bitmap's rebuild, so
+/// each hold, and each stretch with interrupts masked, is one such batch.
 pub const REGISTRY_BATCH_COST: u32 = 64;
 
 /// The units of a [`Visit::Acted`].

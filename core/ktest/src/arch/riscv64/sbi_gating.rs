@@ -3,15 +3,17 @@
 
 // core/ktest/src/arch/riscv64/sbi_gating.rs
 
-//! Tier 2 (RISC-V): `SYS_SBI_CALL` extension gating.
+//! Tier 2 (RISC-V): `SYS_SBI_CALL` extension and function gating.
 //!
 //! Verifies the two layers of the `SbiControl` gate defined in
 //! [capability-model.md](../../../../../docs/capability-model.md) § `SbiControl`
 //! (RISC-V only), without triggering an actual firmware action (SRST would
 //! reset the machine):
 //!
-//! 1. **Kernel floor** — TIME, HSM, PMU, SUSP and DBCN are rejected even when
-//!    the cap holds every sanctioned right.
+//! 1. **Kernel floor** — TIME, HSM, PMU, SUSP, DBCN and CPPC are rejected, and
+//!    so are a function and a reset type of an admitted extension outside the
+//!    floor (SRST function 1, SRST reset type 3, Base function 7), even when the
+//!    cap holds every right.
 //! 2. **Per-extension rights** — SRST through a cap derived without `SBI_RESET`
 //!    is rejected, so no reset occurs.
 //!
@@ -41,8 +43,15 @@ const SBI_EXT_SUSP: u64 = 0x5355_5350;
 /// physical address the firmware reads or writes).
 const SBI_EXT_DBCN: u64 = 0x4442_434E;
 
-/// SBI System Reset extension ID (sanctioned, requires `SBI_RESET`).
+/// SBI CPPC extension ID (never forwarded: its writes set the performance state
+/// of the hart for every thread it runs).
+const SBI_EXT_CPPC: u64 = 0x4350_5043;
+
+/// SBI System Reset extension ID (admitted, requires `SBI_RESET`).
 const SBI_EXT_SRST: u64 = 0x5352_5354;
+
+/// SBI Base extension ID (admitted, requires `SBI_BASE`).
+const SBI_EXT_BASE: u64 = 0x10;
 
 pub fn run(ctx: &TestContext) -> TestResult
 {
@@ -93,6 +102,41 @@ pub fn run(ctx: &TestContext) -> TestResult
         != Err(SyscallError::InvalidArgument as i64)
     {
         return Err("sbi_gating: DBCN should be rejected with InvalidArgument");
+    }
+
+    // ── Kernel floor: CPPC, whose writes set the hart's performance state ─────
+    // Function 0 is `sbi_cppc_probe`, which reads only, if the floor lets it
+    // through.
+    if sbi_call(ctx.sbi_control_cap, SBI_EXT_CPPC, 0, 0, 0, 0)
+        != Err(SyscallError::InvalidArgument as i64)
+    {
+        return Err("sbi_gating: CPPC should be rejected with InvalidArgument");
+    }
+
+    // ── Kernel floor: a function of an admitted extension outside the floor ───
+    // SRST defines only function 0, so firmware refuses function 1
+    // (`SBI_ERR_NOT_SUPPORTED`) if the floor lets it through.
+    if sbi_call(ctx.sbi_control_cap, SBI_EXT_SRST, 1, 0, 0, 0)
+        != Err(SyscallError::InvalidArgument as i64)
+    {
+        return Err("sbi_gating: SRST function 1 should be rejected with InvalidArgument");
+    }
+
+    // Base defines functions 0 to 6, so firmware refuses function 7 if the
+    // floor lets it through.
+    if sbi_call(ctx.sbi_control_cap, SBI_EXT_BASE, 7, 0, 0, 0)
+        != Err(SyscallError::InvalidArgument as i64)
+    {
+        return Err("sbi_gating: Base function 7 should be rejected with InvalidArgument");
+    }
+
+    // ── Kernel floor: a reset type outside the floor ─────────────────────────
+    // Reset type 3 is reserved, so firmware refuses it (`SBI_ERR_INVALID_PARAM`)
+    // if the floor lets it through, and the machine does not reset.
+    if sbi_call(ctx.sbi_control_cap, SBI_EXT_SRST, 0, 3, 0, 0)
+        != Err(SyscallError::InvalidArgument as i64)
+    {
+        return Err("sbi_gating: SRST reset type 3 should be rejected with InvalidArgument");
     }
 
     // ── Per-extension rights: SRST without SBI_RESET is denied, no reset ──────

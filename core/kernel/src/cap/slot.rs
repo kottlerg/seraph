@@ -548,20 +548,19 @@ define_typed_rights! {
 define_typed_rights! {
     /// Rights-space marker for `SbiControl` capabilities.
     ///
-    /// One right per sanctioned SBI extension (RISC-V only). `sys_sbi_call`
-    /// maps an extension ID to the right it requires. Every extension without a
-    /// right here, including the ones the kernel manages internally, can never
-    /// be forwarded. The kernel floor and the distribution policy are defined in
+    /// One right per SBI extension the kernel floor admits (RISC-V only).
+    /// `sys_sbi_call` requires the right of the extension of each call
+    /// `syscall::sbi::sbi_floor` admits; a call outside the floor, including
+    /// every call of an extension without a right here, is never forwarded. The
+    /// kernel floor and the distribution policy are defined in
     /// docs/capability-model.md § `SbiControl` (RISC-V only).
     SbiControlCap, SbiRights, SbiControl
     {
-        /// May forward the SBI System Reset (SRST) extension to firmware.
-        RESET = syscall::RIGHTS_SBI_RESET;
-        /// May forward the SBI CPPC (processor performance control) extension
+        /// May forward the SBI System Reset (SRST) calls the kernel floor admits
         /// to firmware.
-        CPPC = syscall::RIGHTS_SBI_CPPC;
-        /// May forward the read-only SBI Base extension (version / extension
-        /// probe).
+        RESET = syscall::RIGHTS_SBI_RESET;
+        /// May forward the read-only SBI Base calls the kernel floor admits
+        /// (version, IDs, extension probe).
         BASE = syscall::RIGHTS_SBI_BASE;
     }
 }

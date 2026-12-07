@@ -1695,17 +1695,16 @@ pub const RIGHTS_IOPORT_USE: u64 = 1 << 0;
 // SbiControl (SchedControl carries no rights bits: presence + band is the
 // authority) ──
 
-/// `SbiControl`: may forward the SBI System Reset (SRST) extension (RISC-V only).
+/// `SbiControl`: may forward the SBI System Reset (SRST) calls the kernel floor
+/// admits (RISC-V only).
 pub const RIGHTS_SBI_RESET: u64 = 1 << 0;
 
-// Bit 1 is reserved: `SYS_SBI_CALL` never forwards the SBI System Suspend (SUSP)
-// extension, and no other extension's right takes the bit
+// Bits 1 and 2 are reserved: `SYS_SBI_CALL` never forwards the SBI System Suspend
+// (SUSP) or CPPC extension, and no other extension's right takes either bit
 // (docs/capability-model.md § `SbiControl`).
 
-/// `SbiControl`: may forward the SBI CPPC perf-control extension (RISC-V only).
-pub const RIGHTS_SBI_CPPC: u64 = 1 << 2;
-
-/// `SbiControl`: may forward the read-only SBI Base extension (RISC-V only).
+/// `SbiControl`: may forward the read-only SBI Base calls the kernel floor admits
+/// (RISC-V only).
 pub const RIGHTS_SBI_BASE: u64 = 1 << 3;
 
 // Bits 4 and 5 are reserved: `SYS_SBI_CALL` never forwards the SBI Debug Console
@@ -2838,7 +2837,7 @@ mod tests
             // IoPort
             &[RIGHTS_IOPORT_USE],
             // SbiControl
-            &[RIGHTS_SBI_RESET, RIGHTS_SBI_CPPC, RIGHTS_SBI_BASE],
+            &[RIGHTS_SBI_RESET, RIGHTS_SBI_BASE],
             // EntropyControl
             &[RIGHTS_ENTROPY_CONTRIBUTE],
             // KernelLog

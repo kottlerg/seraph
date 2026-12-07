@@ -69,22 +69,13 @@ pub const ROOT_IRQ_COUNT: u32 = boot_protocol::MAX_IOAPICS as u32 * ioapic::IOAP
 /// port-binding table).
 pub use gdt::{IOPB_PART_BYTES, IOPB_PARTS, ThreadIopb};
 
-/// Forward a sanctioned SBI call — unsupported on x86-64.
+/// Forward a call the `SYS_SBI_CALL` kernel floor admits — unsupported on
+/// x86-64.
 ///
 /// x86-64 has no SBI firmware interface, so this always fails. Unreachable in
 /// practice: `syscall::sbi::sys_sbi_call` gates on [`HAS_SBI`] before calling.
-///
-/// # Safety
-/// The RISC-V item's contract (a sanctioned extension); this item relies on
-/// none, and is `unsafe` for the cross-arch signature.
 #[cfg(not(test))]
-pub unsafe fn sbi_forward(
-    _extension: u64,
-    _function: u64,
-    _a0: u64,
-    _a1: u64,
-    _a2: u64,
-) -> Result<u64, ()>
+pub fn sbi_forward(_call: crate::syscall::sbi::SanctionedSbiCall) -> Result<u64, ()>
 {
     Err(())
 }

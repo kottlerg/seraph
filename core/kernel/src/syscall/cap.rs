@@ -3341,26 +3341,25 @@ pub fn sys_cap_info(tf: UserFrame) -> Result<u64, SyscallError>
             {
                 return Err(SyscallError::InvalidCapability);
             }
-            // Acquire the local CPU's scheduler lock to synchronise with the
-            // matching `set_state_under_all_locks(Exited)` on whichever CPU
-            // ran the dying thread. That writer held every CPU's scheduler
-            // lock; releasing this CPU's lock provides Release ordering, and
-            // our acquire here provides the matching Acquire — so the
-            // (`exit_reason`, `state`) pair written before the all-CPU
-            // release is visible coherently.
-            // SAFETY: syscall context on a CPU whose per-CPU pointer is
-            // installed; its scheduler is initialised.
-            let sched = unsafe { crate::percpu::current_scheduler() };
-            // SAFETY: lock_raw / unlock_raw paired below.
-            let saved = unsafe { sched.lock.lock_raw() };
+            // Read under the target's `sched_lock`, which every writer of
+            // `state` and `exit_reason` holds (the thread's own exit commit,
+            // `exit_current`, holds it and only its own CPU's scheduler
+            // lock), so the (`exit_reason`, `state`) pair written in one
+            // `Exited` commit is read coherently.
             // SAFETY: target_tcb is the TCB of the Thread object `slot` pins
             // for the call, so a sibling's concurrent delete of the last Thread
-            // cap cannot free it before this read.
+            // cap cannot free it before these reads.
+            let tcb_lock = unsafe { &(*target_tcb).sched_lock };
+            // SAFETY: no lock is held; lock_raw / unlock_raw paired below.
+            let saved = unsafe { tcb_lock.lock_raw() };
+            // SAFETY: target_tcb is live (as above); state is read under its
+            // held sched_lock.
             let state = unsafe { (*target_tcb).state };
-            // SAFETY: target_tcb is live (as above).
+            // SAFETY: target_tcb is live (as above); exit_reason is read under
+            // its held sched_lock.
             let exit_reason = unsafe { (*target_tcb).exit_reason };
             // SAFETY: paired with lock_raw above.
-            unsafe { sched.lock.unlock_raw(saved) };
+            unsafe { tcb_lock.unlock_raw(saved) };
             let state_code = match state
             {
                 ThreadState::Created => THREAD_STATE_CREATED,

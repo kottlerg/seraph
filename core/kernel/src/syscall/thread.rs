@@ -651,18 +651,26 @@ unsafe fn drain_remote_stopped(
     loop
     {
         // A start cannot commit while the target is current here, but an
-        // object teardown can commit Exited over it; the state is read under
-        // the lock every all-locks commit holds, and the drain ends once the
-        // target is no longer Stopped so a teardown that then reaps it is not
-        // waited on.
-        // SAFETY: lock_raw paired with the unlock_raw below.
+        // object teardown, or the target's own exit, can commit Exited over
+        // it; the state is read under the target's sched_lock, which every
+        // writer of it holds, and the drain ends once the target is no longer
+        // Stopped so a teardown that then reaps it is not waited on.
+        // SAFETY: target_tcb valid per contract.
+        let target_lock = unsafe { &(*target_tcb).sched_lock };
+        // SAFETY: no lock is held here; lock_raw paired with the unlock_raw
+        // below.
+        let t = unsafe { target_lock.lock_raw() };
+        // SAFETY: taken under the target's sched_lock, the canonical order;
+        // paired with the unlock_raw below.
         let s = unsafe { sched_remote.lock.lock_raw() };
         let still_current = sched_remote.current() == target_tcb;
-        // SAFETY: target_tcb valid per contract; state is read under the
-        // remote scheduler lock, which every all-locks commit holds.
+        // SAFETY: target_tcb valid per contract; state is read under its held
+        // sched_lock.
         let still_stopped = unsafe { (*target_tcb).state } == ThreadState::Stopped;
         // SAFETY: paired with the lock_raw above.
         unsafe { sched_remote.lock.unlock_raw(s) };
+        // SAFETY: paired with the lock_raw above.
+        unsafe { target_lock.unlock_raw(t) };
         // The drain also outlasts the switch-out's save: `current` moves
         // off the target before `switch()` publishes `context_saved`.
         // SAFETY: target_tcb valid per contract; context_saved is atomic.

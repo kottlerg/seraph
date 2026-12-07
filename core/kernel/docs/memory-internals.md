@@ -745,6 +745,8 @@ kernel image addresses.
 states the rule; this section records where the kernel applies it and why there.
 `mm::icache::sync_user_code` counts the call and runs the arch hook
 `sync_instruction_fetch` ([arch-interface.md](arch-interface.md)): on RISC-V a local `fence.i`,
+a data fence (`fence w, ow`) that orders the stores before the request, as Zifencei asks of a hart
+that requests a remote `fence.i` (the SBI specification gives the request no memory ordering),
 then SBI RFENCE `remote_fence_i` with `hart_mask_base` = -1 (every hart), which returns once each
 hart has run one; on x86-64 nothing. The call sites are:
 

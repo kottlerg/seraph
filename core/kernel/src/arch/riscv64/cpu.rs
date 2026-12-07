@@ -247,10 +247,13 @@ pub unsafe fn establish_memory_types(_cpu: u32) {}
 const SBI_EXT_RFENCE: u64 = 0x5246_4E43;
 
 /// Make instruction fetch on every hart see the stores made before the call
-/// (`mm::icache::sync_user_code`): a local `fence.i`, then SBI RFENCE
-/// `remote_fence_i` on every hart (`hart_mask_base` = -1), which returns once
-/// each has run one. RISC-V instruction fetch is not coherent with stores
-/// (the Zifencei rule), and `fence.i` orders only the hart that runs it.
+/// (`mm::icache::sync_user_code`): a local `fence.i`, a data fence that orders
+/// those stores before the request (`sbi::fence_stores_before_signal`), then
+/// SBI RFENCE `remote_fence_i` on every hart (`hart_mask_base` = -1), which
+/// returns once each has run one. RISC-V instruction fetch is not coherent with
+/// stores (the Zifencei rule), and `fence.i` orders only the hart that runs it;
+/// Zifencei asks for the data fence before a remote `fence.i` request, and the
+/// SBI specification gives the request no memory ordering.
 /// Halts on an SBI error: the call takes no argument a caller supplies, so an
 /// error is the firmware's, and code that might run stale must not.
 #[cfg(not(test))]
@@ -260,6 +263,7 @@ pub fn sync_instruction_fetch()
     const SBI_RFENCE_REMOTE_FENCE_I: u64 = 0;
 
     fence_i();
+    super::sbi::fence_stores_before_signal();
     // SAFETY: RFENCE remote_fence_i takes a hart mask and its base, names no
     // address, and makes each hart run fence.i, which changes no state the
     // kernel manages.

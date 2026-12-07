@@ -907,7 +907,8 @@ pub unsafe fn verify_baseline();
 
 /// Make instruction fetch on every CPU see the stores made before the call
 /// (`mm::icache::sync_user_code`, the placements of docs/memory-model.md
-/// § Instruction-Fetch Coherence). RISC-V runs a local `fence.i`, then SBI
+/// § Instruction-Fetch Coherence). RISC-V runs a local `fence.i`, a data
+/// fence (`fence w, ow`) that orders those stores before the request, then SBI
 /// RFENCE `remote_fence_i` on every hart, which returns once each has run one,
 /// and halts on a firmware error; x86-64 does nothing, since its instruction
 /// fetch is coherent with stores.
@@ -1467,7 +1468,9 @@ pub unsafe fn ap_trampoline::setup_trampoline(trampoline_pa: u64);
 /// sequentially: the previous AP must be online (`APS_READY` observed) first.
 /// x86-64 returns `true` whenever it returns (SIPI delivery is unacknowledged)
 /// and halts through `fatal` when the kernel root page table lies above 4 GiB;
-/// RISC-V returns `false` when SBI rejects the request.
+/// RISC-V orders its stores of the trampoline and the parameters before the
+/// request with a data fence (`fence w, ow`), since SBI gives `hart_start` no
+/// memory ordering, and returns `false` when SBI rejects the request.
 pub unsafe fn ap_trampoline::start_ap(
     trampoline_pa: u64,
     cpu_idx: u32,

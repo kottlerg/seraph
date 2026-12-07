@@ -243,8 +243,11 @@ services/svctest/
         │                      #   RTC driver's create refused under memory pressure, retried
         ├── fair_load.rs       # timed and logd calls with no load, then under seven CPU-bound
         │                      #   fair threads of svctest (nine timed calls in ten within
-        │                      #   2 ms, each within 5 ms, the median within 10 times the
-        │                      #   quiet one), two pinned beside the probe as the witness
+        │                      #   2 ms, each the kernel delayed holding at most a turn and
+        │                      #   a quarter of each spinner beside the probe in spinner
+        │                      #   time, 25 ms at 2 CPUs or more, the median within 10
+        │                      #   times the quiet one), two pinned beside the probe (all
+        │                      #   seven on one CPU) as the witness
         │                      #   that tells a kernel miss from a host stall (at most 3
         │                      #   stalls, left out); seven logd callers, logged; and both,
         │                      #   with every logd call judged against the per-call bound of

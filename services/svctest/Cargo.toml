@@ -61,8 +61,11 @@ svcmgr-defs = { path = "../svcmgr/svc-defs" }
 oomd-policy = { path = "../oomd/policy" }
 process-abi = { workspace = true }
 process-layout = { path = "../../shared/process-layout" }
-# `judge_calls` and `quantile`: the fair_load phase's judgement of each call
-# against a bound, the slow calls a host stall overlapped left out.
+# `judge_calls`, `judge_timed` and `quantile`: the fair_load phase's judgement
+# of each call against a bound, the slow calls a host stall overlapped left
+# out, and of the timed calls under its witness; `spinner_cpu`,
+# `spinners_beside` and `held_bound`: where its spinners are pinned, and the
+# spinner time a kernel miss holds at most with those beside the probe.
 svctest-fair-judge = { path = "fair-judge" }
 # `FIRST_POOL_OBSERVERS`: the death_queue_growth phase sizes its children
 # from procmgr's first death-queue pool.

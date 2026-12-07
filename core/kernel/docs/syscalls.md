@@ -3994,9 +3994,10 @@ space stays held until a holder of a Control capability to it releases it.
 
 **Cost.** The walk holds the thread registry's lock, with interrupts disabled on the calling CPU,
 for one batch of threads at a time (`REGISTRY_BATCH_COST`, 64: a thread passed costs 1, one acted
-on 8) and opens an interrupt window between batches. It takes every CPU's scheduler lock once for
-each `Ready` thread of the space, as the teardown walk does: O(threads + Ready threads of the space
-× CPUs) in total.
+on 8) and opens an interrupt window between batches. For each `Ready` thread of the space it takes
+the scheduler lock of the one CPU the thread resides on, as `SYS_THREAD_STOP` does, and each pass of
+the wait is one more walk, which takes that lock for each thread of the space: O(threads) per walk,
+whatever the CPU count.
 
 **Capability requirement:** `aspace_cap` must have Control rights.
 
@@ -4028,7 +4029,8 @@ usual.
 A thread to start that is still switching out of a CPU, or whose waker has not finished its wake,
 is started once it has; the call waits for it, spinning with interrupts enabled. That wait is the
 tail of a switch or a wake already under way, which no other thread's progress gates. The walk
-costs what the hold's does, with every CPU's scheduler lock taken once for each thread started.
+costs what the hold's does, with the scheduler lock of the CPU a thread resides on taken once for
+each thread started.
 
 **Capability requirement:** `aspace_cap` must have Control rights.
 

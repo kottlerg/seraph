@@ -14,10 +14,10 @@
 //! global sleep-list lock of Issue #2211 did this until, at 128 CPUs, the IPI
 //! watchdog fired. The IPI ladder measures each pass of its wait, so such a
 //! convoy now shows here as time rather than as a failure: the longest sleep
-//! and the slowest unmap the cell logs, which the ktest-timing report of the
-//! boundary runs carries. The cell fails when a sleep or a mapping change
-//! fails, when a thread does not finish within its bound, or when the kernel
-//! stops.
+//! and the slowest unmap the cell logs, which the boot logs the boundary runs
+//! save carry, and its wall time, which the ktest-timing report carries. The
+//! cell fails when a sleep or a mapping change fails, when a thread does not
+//! finish within its bound, or when the kernel stops.
 //!
 //! ## How this exercises it
 //!
@@ -36,10 +36,10 @@
 //! mean enters the measured run. The harness runs at `INIT_PRIORITY`, above
 //! the threads' fair level, so a yield would not cede its CPU to the sleeper
 //! pinned there: it waits for the threads in 1 ms sleeps, one more sleeper
-//! beside them. The cell asserts no timing (a sleep ends at
-//! the first tick at or after its deadline, so it may return before 1 ms has
-//! passed); it logs the sleepers, its wall time, the longest sleep, the
-//! slowest unmap and the unmaps made, for the ktest-timing report.
+//! beside them. The cell asserts no timing (a sleep ends at the first tick at
+//! or after its deadline, so it may return before 1 ms has passed); it logs
+//! the sleepers, its wall time, the longest sleep, the slowest unmap and the
+//! unmaps made.
 //!
 //! Runs at any CPU count. Each CPU runs a sleeper and the driver shares one,
 //! so a boot of [`MAX_CPUS`] CPUs runs more threads than the shared

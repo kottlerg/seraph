@@ -8,8 +8,8 @@
 //! Every node lives inside the structure it orders (a TCB's `sleep_node`), so
 //! the heap holds as many entries as there are threads and allocates nothing.
 //! Insertion is O(1); removing the minimum, or any node, costs amortised
-//! O(log n). The heap is not synchronised: its owner (the sleep list, under
-//! `SLEEP_LIST_LOCK`) serialises every operation and every read of a node's
+//! O(log n). The heap is not synchronised: its owner (a CPU's sleep list, under
+//! its lock) serialises every operation and every read of a node's
 //! fields (core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List
 //! Invariants).
 //!
@@ -85,7 +85,6 @@ impl DeadlineHeap
     }
 
     /// The node with the smallest key, or null when empty.
-    #[cfg(test)]
     pub fn min(&self) -> *mut DeadlineNode
     {
         self.root

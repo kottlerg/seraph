@@ -448,9 +448,7 @@ unsafe fn bind_server(
         // the Release carries it to every claimant, which clears it with
         // its claim, and the sleep-list add after the commit below then
         // refuses rather than list a claimed park.
-        (*caller)
-            .sleep_deadline
-            .store(deadline, core::sync::atomic::Ordering::Relaxed);
+        crate::sched::arm_sleep_deadline(caller, deadline);
     }
     // The receiver serves this call on the caller's turn, taken before the
     // binding publishes, so a claimant that wins the binding finds it.
@@ -500,7 +498,7 @@ unsafe fn bind_server(
         // replied, or a stop cancelled the reply park, since the commit);
         // the add then refuses, and the claim owns the episode.
         // SAFETY: caller is the running thread, committed Blocked;
-        // SLEEP_LIST_LOCK is a leaf.
+        // a sleep-list lock is a leaf.
         let _ = unsafe { crate::sched::sleep_list_add(caller) };
     }
     crate::sched::WakeHint::Sync
@@ -1215,16 +1213,18 @@ unsafe fn park_in_slot(
     };
     #[expect(
         clippy::multiple_unsafe_ops_per_block,
-        reason = "both accesses are to atomic fields of server, the running thread's valid TCB"
+        reason = "a store to an atomic field of server, the running thread's valid TCB, and the \
+                  arm of its deadline"
     )]
-    // SAFETY: server is the running thread (contract); both fields are atomics.
+    // SAFETY: server is the running thread (contract), not yet claimable;
+    // context_saved is atomic.
     unsafe {
         // Clear context_saved before the server becomes claimable.
         // See notification.rs notification_wait for the full rationale.
         (*server).context_saved.store(0, Relaxed);
         // A timed receive's deadline, before the publish carries it to every
         // claimant, which clears it with its claim.
-        (*server).sleep_deadline.store(deadline, Relaxed);
+        crate::sched::arm_sleep_deadline(server, deadline);
     }
     let key = park_key(ep);
     // SAFETY: interrupts are off and server is this CPU's running thread; the
@@ -1257,7 +1257,7 @@ unsafe fn park_in_slot(
             // A claimant may already have cleared the deadline; the add then
             // refuses, and the claim owns the episode.
             // SAFETY: server is the running thread, committed Blocked;
-            // SLEEP_LIST_LOCK is a leaf.
+            // a sleep-list lock is a leaf.
             let _ = unsafe { crate::sched::sleep_list_add(server) };
         }
         return Some(RecvMiss::NoSender);

@@ -11,10 +11,10 @@
 //!
 //! The stalls are the spans over which a sleeping thread that outranks every
 //! fair thread on the probe's CPU did not run: the kernel runs such a thread at
-//! its wake whatever fair work the CPU holds, and CPU 0's tick makes every
-//! timed wake, so a wake that came late is the host holding the probe's CPU or
-//! CPU 0, not the kernel running something else there. Either hold delays the
-//! probe's calls. A call slower than the rules' `slow` that overlaps a stall is
+//! its wake whatever fair work the CPU holds, and the tick of the CPU a thread
+//! slept on makes its timed wake, so a wake that came late is the host holding
+//! the probe's CPU, not the kernel running something else there. That hold
+//! delays the probe's calls. A call slower than the rules' `slow` that overlaps a stall is
 //! left out of the judgement, a call the kernel delayed as well when a stall
 //! overlaps it; one that no stall overlaps stays, however slow.
 //!

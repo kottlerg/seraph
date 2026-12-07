@@ -102,6 +102,7 @@
 use std::os::seraph::thread::BuilderExt;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use ipc::IpcMessage;
@@ -413,19 +414,7 @@ fn spin_load(what: &str, probe_cpu: u32, callers: Option<&Load>) -> SpinRun
     let witness = AtomicU64::new(0);
     let child = callers.map(spawn_load);
     let started = Instant::now();
-    // One watcher a CPU, the probe's last, so that a hold of whichever CPU
-    // logd or a caller runs on is seen.
-    let watchers: Vec<_> = callers.map_or_else(Vec::new, |_| {
-        (0..=probe_cpu)
-            .map(|cpu| {
-                std::thread::Builder::new()
-                    .spawn_at_priority(STALL_WATCH_LEVEL, move || watch_stalls(cpu, started))
-                    .unwrap_or_else(|e| {
-                        panic!("fair_load: spawning the stall watcher of CPU {cpu} failed: {e}")
-                    })
-            })
-            .collect()
-    });
+    let watchers = callers.map_or_else(Vec::new, |_| start_watchers(probe_cpu, started));
     let ((calls, rate, from), blocks) = std::thread::scope(|scope| {
         let spinners: Vec<_> = (0..LOAD_THREADS)
             .map(|n| {
@@ -458,16 +447,7 @@ fn spin_load(what: &str, probe_cpu: u32, callers: Option<&Load>) -> SpinRun
             .fold(0u64, u64::saturating_add);
         (probed, blocks)
     });
-    let mut watched: Vec<Vec<Span>> = watchers
-        .into_iter()
-        .map(|h| {
-            h.join()
-                .unwrap_or_else(|_| panic!("fair_load: a stall watcher under {what} panicked"))
-        })
-        .collect();
-    let stalls = watched.pop().unwrap_or_default();
-    let mut other_stalls: Vec<Span> = watched.into_iter().flatten().collect();
-    other_stalls.sort_unstable_by_key(|stall| stall.at);
+    let (stalls, other_stalls) = join_watchers(watchers, what);
     if let (Some(child), Some(load)) = (child, callers)
     {
         reap_load(child, load);
@@ -520,6 +500,40 @@ fn spin_load(what: &str, probe_cpu: u32, callers: Option<&Load>) -> SpinRun
         stalls,
         other_stalls,
     }
+}
+
+/// Start a stall watcher on each CPU up to `probe_cpu`, the last, so that a
+/// hold of whichever CPU logd or a caller runs on is seen; each watches from
+/// `started`.
+fn start_watchers(probe_cpu: u32, started: Instant) -> Vec<JoinHandle<Vec<Span>>>
+{
+    (0..=probe_cpu)
+        .map(|cpu| {
+            std::thread::Builder::new()
+                .spawn_at_priority(STALL_WATCH_LEVEL, move || watch_stalls(cpu, started))
+                .unwrap_or_else(|e| {
+                    panic!("fair_load: spawning the stall watcher of CPU {cpu} failed: {e}")
+                })
+        })
+        .collect()
+}
+
+/// Wait for the stall watchers [`start_watchers`] started under `what`, and
+/// return the stalls of the probe's CPU, the last watcher's, and those of the
+/// other CPUs in order of their starts.
+fn join_watchers(watchers: Vec<JoinHandle<Vec<Span>>>, what: &str) -> (Vec<Span>, Vec<Span>)
+{
+    let mut watched: Vec<Vec<Span>> = watchers
+        .into_iter()
+        .map(|h| {
+            h.join()
+                .unwrap_or_else(|_| panic!("fair_load: a stall watcher under {what} panicked"))
+        })
+        .collect();
+    let stalls = watched.pop().unwrap_or_default();
+    let mut other_stalls: Vec<Span> = watched.into_iter().flatten().collect();
+    other_stalls.sort_unstable_by_key(|stall| stall.at);
+    (stalls, other_stalls)
 }
 
 /// The stall watcher: pinned to `cpu`, sleep [`STALL_WATCH_SLEEP`] at a

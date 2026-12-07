@@ -223,10 +223,33 @@ pub fn run(ctx: &TestContext) -> TestResult
     Ok(())
 }
 
+/// Unmap the guard page of every stack the cell's threads use, before the
+/// first of them starts. A stack's first [`GuardedStack::top`] unmaps its guard,
+/// a TLB shootdown to every CPU of the harness's address space; made while
+/// earlier workers spin, it would wait on each busy CPU's acknowledgement,
+/// which an oversubscribed VM delays for seconds.
+fn unmap_guards(n: usize) -> TestResult
+{
+    for c in 0..n
+    {
+        // SAFETY: `WORKER_STACKS` is a static array of stacks, reached only through
+        // `addr_of!`.
+        unsafe { WorkerStack::top_at(core::ptr::addr_of!(WORKER_STACKS), c) }
+            .map_err(|_| "stress::lifecycle_storm: worker stack index out of range")?;
+        // SAFETY: `CONTROLLER_STACKS` is a static array of stacks, reached only
+        // through `addr_of!`.
+        unsafe { ControllerStack::top_at(core::ptr::addr_of!(CONTROLLER_STACKS), c) }
+            .map_err(|_| "stress::lifecycle_storm: controller stack index out of range")?;
+    }
+    Ok(())
+}
+
 /// Create and start every CPU's worker, then every controller, recording each
-/// controller handle as it exists.
+/// controller handle as it exists. Every guard is unmapped first
+/// ([`unmap_guards`]).
 fn spawn_all(n: usize, controllers: &mut [u64; MAX_CPUS], created: &mut usize) -> TestResult
 {
+    unmap_guards(n)?;
     for c in 0..n
     {
         let cpu = u32::try_from(c).map_err(|_| "stress::lifecycle_storm: cpu index overflow")?;

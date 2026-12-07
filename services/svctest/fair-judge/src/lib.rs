@@ -205,6 +205,283 @@ pub fn judge_calls(runs: &[Run<'_>], rules: &CallRules) -> CallVerdict
     }
 }
 
+/// The witness's rate over a probe's window: the steps the spinners pinned
+/// beside the probe took over the window, and the window's length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rate
+{
+    pub steps: u64,
+    pub over: Duration,
+}
+
+impl Rate
+{
+    /// The steps the witness takes at this rate over `took`.
+    #[must_use]
+    pub fn steps_over(self, took: Duration) -> u64
+    {
+        let scaled = u128::from(self.steps).saturating_mul(took.as_micros());
+        let steps = scaled.checked_div(self.over.as_micros()).unwrap_or(scaled);
+        u64::try_from(steps).unwrap_or(u64::MAX)
+    }
+
+    /// The time the witness takes `steps` in at this rate: the spinner time
+    /// a call held over which the witness advanced that many. Saturates at
+    /// [`Duration::MAX`], which a rate of no step gives any step.
+    #[must_use]
+    pub fn time_of(self, steps: u64) -> Duration
+    {
+        let scaled = u128::from(steps).saturating_mul(self.over.as_nanos());
+        scaled
+            .checked_div(u128::from(self.steps))
+            .map_or(Duration::MAX, |nanos| {
+                u64::try_from(nanos).map_or(Duration::MAX, Duration::from_nanos)
+            })
+    }
+}
+
+/// A timed call made under a witness: its length, and the witness's steps
+/// over it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WitnessedCall
+{
+    pub took: Duration,
+    pub advanced: u64,
+}
+
+/// What delayed a call past the rules' `slow`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlowCause
+{
+    /// The witness advanced over the call: the kernel ran a spinner while the
+    /// call waited.
+    KernelMiss,
+    /// The witness advanced too little: the host stopped the probe's CPU.
+    HostStall,
+}
+
+/// A call past the rules' `slow` and what the witness says of it: the steps
+/// its length gives at the window's rate, the spinner time its steps give,
+/// and its cause.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlowCall
+{
+    pub took: Duration,
+    pub advanced: u64,
+    pub expected: u64,
+    pub held: Duration,
+    pub cause: SlowCause,
+}
+
+/// The rules of a judgement of timed calls under a witness.
+#[derive(Clone, Copy, Debug)]
+pub struct TimedRules
+{
+    /// The bound nine calls in ten are within; a call past it is classed by
+    /// the witness.
+    pub slow: Duration,
+    /// The share, as a divisor, of a slow call's expected steps at or above
+    /// which the call is a kernel miss.
+    pub miss_share: u64,
+    /// The spinner time a kernel miss holds at most: the turns of the
+    /// spinners beside the probe that may fall due while a call waits.
+    pub held: Duration,
+    /// The bound on the median call.
+    pub median: Duration,
+    /// The host stalls the judgement tolerates.
+    pub stalls_max: usize,
+}
+
+/// A judgement's outcome, its checks made in the order of the failures below.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimedVerdict
+{
+    /// Every check held over the `judged` calls.
+    Within
+    {
+        judged: usize,
+        p90: Duration,
+        median: Duration,
+    },
+    /// The witness took no step over the window, so it classes no call.
+    WitnessStill,
+    /// More slow calls than the rules' `stalls_max` were host stalls.
+    TooManyStalls
+    {
+        stalls: usize
+    },
+    /// Every call was a host stall, or none was made.
+    NoneJudged,
+    /// The p90 of the judged calls is past the rules' `slow`.
+    P90Past
+    {
+        p90: Duration
+    },
+    /// The kernel miss that held the most spinner time held more than the
+    /// rules' `held`.
+    HeldPast
+    {
+        took: Duration, held: Duration
+    },
+    /// The median of the judged calls is past the rules' `median`.
+    MedianPast
+    {
+        median: Duration
+    },
+}
+
+/// The CPU spinner `n` of a load is pinned to, with `beside` of them pinned
+/// beside the probe on `probe_cpu`, the last CPU: the first `beside` to
+/// `probe_cpu`, and the rest in turn to the CPUs below it, or to `probe_cpu`
+/// too on a machine of one CPU.
+#[must_use]
+pub fn spinner_cpu(n: u64, beside: u64, probe_cpu: u32) -> u32
+{
+    if n < beside || probe_cpu == 0
+    {
+        return probe_cpu;
+    }
+    let below = n
+        .saturating_sub(beside)
+        .checked_rem(u64::from(probe_cpu))
+        .unwrap_or(0);
+    u32::try_from(below).unwrap_or(probe_cpu)
+}
+
+/// The spinners of a load of `threads` that [`spinner_cpu`] pins to
+/// `probe_cpu`, with `beside` of them pinned beside the probe: the spinners
+/// at the probe CPU's tail, which are the witness.
+#[must_use]
+pub fn spinners_beside(threads: u64, beside: u64, probe_cpu: u32) -> u64
+{
+    (0..threads)
+        .filter(|&n| spinner_cpu(n, beside, probe_cpu) == probe_cpu)
+        .fold(0, |count, _| count.saturating_add(1))
+}
+
+/// The spinner time a call the kernel delayed holds at most with `spinners`
+/// at the probe CPU's tail, each of a turn of `slice`: the D term of
+/// core/kernel/docs/scheduler.md § Service Call Latency, one turn of each
+/// thread queued at the tail when the call's pass was made, and a quarter more
+/// for the rate a call's steps are read at, the window's average, which host
+/// stalls in the window lower, so that a step reads as more time than a
+/// spinner took for it.
+#[must_use]
+pub fn held_bound(spinners: u64, slice: Duration) -> Duration
+{
+    let turns = slice.saturating_mul(u32::try_from(spinners).unwrap_or(u32::MAX));
+    turns.saturating_add(turns.checked_div(4).unwrap_or_default())
+}
+
+/// Class `call`, past the rules' `slow`, by the witness's steps over it
+/// against the steps `rate` gives its length.
+#[must_use]
+pub fn classify(call: WitnessedCall, rate: Rate, miss_share: u64) -> SlowCall
+{
+    let expected = rate.steps_over(call.took);
+    let cause = if call.advanced.saturating_mul(miss_share) >= expected
+    {
+        SlowCause::KernelMiss
+    }
+    else
+    {
+        SlowCause::HostStall
+    };
+    SlowCall {
+        took: call.took,
+        advanced: call.advanced,
+        expected,
+        held: rate.time_of(call.advanced),
+        cause,
+    }
+}
+
+/// The calls of `calls` past the rules' `slow`, each classed.
+pub fn slow_calls<'a>(
+    calls: &'a [WitnessedCall],
+    rate: Rate,
+    rules: &TimedRules,
+) -> impl Iterator<Item = SlowCall> + 'a
+{
+    let (slow, miss_share) = (rules.slow, rules.miss_share);
+    calls
+        .iter()
+        .filter(move |call| call.took > slow)
+        .map(move |&call| classify(call, rate, miss_share))
+}
+
+/// Judge timed calls under a witness of `rate`: the host stalls left out,
+/// the rest are judged, nine in ten within the rules' `slow`, each kernel
+/// miss holding at most the rules' `held` of spinner time, and their median
+/// within the rules' `median`.
+///
+/// A kernel miss is judged by the spinner time it held, not by its length:
+/// the kernel's share of a call's wait is the spinners' turns it ran ahead of
+/// the call, and a host stall that lengthens the same call adds no step.
+#[must_use]
+pub fn judge_timed(calls: &[WitnessedCall], rate: Rate, rules: &TimedRules) -> TimedVerdict
+{
+    if rate.steps == 0
+    {
+        return TimedVerdict::WitnessStill;
+    }
+    let mut stalls = 0usize;
+    let mut most_held: Option<SlowCall> = None;
+    for call in slow_calls(calls, rate, rules)
+    {
+        match call.cause
+        {
+            SlowCause::HostStall => stalls = stalls.saturating_add(1),
+            SlowCause::KernelMiss =>
+            {
+                if most_held.is_none_or(|most| call.held > most.held)
+                {
+                    most_held = Some(call);
+                }
+            }
+        }
+    }
+    if stalls > rules.stalls_max
+    {
+        return TimedVerdict::TooManyStalls { stalls };
+    }
+    let judged: Vec<Duration> = calls
+        .iter()
+        .filter(|call| {
+            call.took <= rules.slow
+                || classify(**call, rate, rules.miss_share).cause == SlowCause::KernelMiss
+        })
+        .map(|call| call.took)
+        .collect();
+    if judged.is_empty()
+    {
+        return TimedVerdict::NoneJudged;
+    }
+    let p90 = quantile(&judged, 90);
+    if p90 > rules.slow
+    {
+        return TimedVerdict::P90Past { p90 };
+    }
+    if let Some(most) = most_held
+        && most.held > rules.held
+    {
+        return TimedVerdict::HeldPast {
+            took: most.took,
+            held: most.held,
+        };
+    }
+    let median = quantile(&judged, 50);
+    if median > rules.median
+    {
+        return TimedVerdict::MedianPast { median };
+    }
+    TimedVerdict::Within {
+        judged: judged.len(),
+        p90,
+        median,
+    }
+}
+
 /// The `percent` quantile of `took`, by the nearest rank; zero when empty.
 #[must_use]
 pub fn quantile(took: &[Duration], percent: usize) -> Duration

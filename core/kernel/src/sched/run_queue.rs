@@ -846,7 +846,7 @@ impl RunQueue
             let tid = (*tcb).thread_id;
             let prior = (*tcb).last_enqueue;
             let cur_ipc = (*tcb).ipc_state;
-            let cur_pref = (*tcb).preferred_cpu;
+            let cur_pref = (*tcb).resident_cpu;
             assert!(
                 (*tcb).run_queue_next.is_none(),
                 "run_queue::enqueue: tcb {tcb:p} tid={tid} already linked \
@@ -1273,8 +1273,8 @@ pub struct PerCpuScheduler
 
     /// Interrupt-flag word saved by [`lock_saving_flags`](Self::lock_saving_flags)
     /// while this CPU's lock is held as part of an all-CPU-locks operation
-    /// (`commit_state_under_all_locks`, `relocate_ready_priority`'s walk
-    /// fallback, `dealloc_object(Thread)`); read back by
+    /// (`commit_all_locks`, `relocate_ready_priority`'s walk
+    /// fallback, the address-space hold and release walks); read back by
     /// [`unlock_saved_flags`](Self::unlock_saved_flags). Written and read only
     /// by the holder of this scheduler's lock, so Relaxed suffices; atomic only
     /// so a shared reference can reach it. Off-stack per the per-CPU-field idiom
@@ -1602,7 +1602,7 @@ impl PerCpuScheduler
     ///
     /// Returns `true` iff this call created the link. A `false` return is the
     /// release-mode skip: `tcb` survives linked wherever its prior enqueue
-    /// placed it. Callers that retarget `preferred_cpu` for this link MUST
+    /// placed it. Callers that retarget `resident_cpu` for this link MUST
     /// gate that write on a `true` return so the field keeps naming the
     /// surviving link's CPU (#359); callers for which a skip is structurally
     /// impossible (link preceded by a successful `remove_from_queue`, or the
@@ -1903,7 +1903,7 @@ impl PerCpuScheduler
         // panic, and the lossless release skip are specified in
         // core/kernel/docs/scheduling-internals.md § ThreadState Transitions
         // (Enqueue-chokepoint enforcement). The `false` return keeps the caller
-        // from retargeting `preferred_cpu` away from the surviving link (#359).
+        // from retargeting `resident_cpu` away from the surviving link (#359).
         // SAFETY: tcb is valid (caller contract). `queued_on` is atomic, so this
         // Relaxed read is well-defined even when `tcb` is linked on another CPU
         // whose lock this caller does not hold; see
@@ -1994,7 +1994,7 @@ impl PerCpuScheduler
                 site: core::panic::Location::caller(),
                 cpu: crate::arch::current::cpu::current_cpu(),
                 ipc_state: (*tcb).ipc_state,
-                preferred_cpu: (*tcb).preferred_cpu,
+                resident_cpu: (*tcb).resident_cpu,
             });
         }
         // A link that makes the queues hold a thread other than the idle thread
@@ -2610,7 +2610,7 @@ impl PerCpuScheduler
 
     /// Remove `tcb` from the run queue of level `priority`. No-op if not found.
     ///
-    /// Used by `dealloc_object(Thread)`, `commit_state_under_all_locks`, and
+    /// Used by `commit_resident` (and its fallback `commit_all_locks`), and
     /// `relocate_ready_thread` (for `migrate_ready_thread` and
     /// `pull_unpinned_ready`) to move a queued thread to another CPU or destroy
     /// it; a move between this CPU's own queues is [`relink`](Self::relink)'s,
@@ -3088,7 +3088,7 @@ mod tests
     fn make_tcb() -> Box<ThreadControlBlock>
     {
         // SAFETY: only `run_queue_next`, `queued_on`, `last_enqueue`, `ipc_state`,
-        // `preferred_cpu`, `thread_id`, and `magic` are accessed by
+        // `resident_cpu`, `thread_id`, and `magic` are accessed by
         // RunQueue/PerCpuScheduler; all other TCB fields remain zero/null. The
         // debug-only `last_enqueue: Option<EnqueueBreadcrumb>` field zeroes to `None`
         // via the null-pointer niche of its `&'static Location`, so the tripwire
@@ -4216,7 +4216,7 @@ mod tests
     // These exercise the hint-first / ascending-walk-fallback locate logic that
     // `crate::sched::relocate_ready_priority` orchestrates for
     // `sys_thread_set_priority`. The production function layers the per-CPU
-    // run-queue locking (one lock on a `preferred_cpu` hint hit; all locks
+    // run-queue locking (one lock on a `resident_cpu` hint hit; all locks
     // ascending on a miss) on top of this same `relink` call. That locking is host-untestable (the syscall is
     // `#[cfg(not(test))]` and `scheduler_for` reads global per-CPU state) and is
     // covered by the two-arch ktest stress suite (`double_enqueue_storm`,
@@ -4227,7 +4227,7 @@ mod tests
     /// Mirror of `relocate_ready_priority`'s locate logic over a scheduler slice,
     /// minus the run-queue locking: try `hint` first, else walk ascending; on the
     /// located CPU re-link at `new` and (when located off the hint) refresh
-    /// `preferred_cpu`. Returns the CPU it relocated on, or `None` if unlinked.
+    /// `resident_cpu`. Returns the CPU it relocated on, or `None` if unlinked.
     fn locate_relocate(
         scheds: &[PerCpuScheduler],
         tcb: *mut ThreadControlBlock,
@@ -4245,7 +4245,7 @@ mod tests
             if mv(sched, tcb, old, new)
             {
                 // SAFETY: tcb valid for the test's lifetime.
-                unsafe { (*tcb).preferred_cpu = cpu as u32 };
+                unsafe { (*tcb).resident_cpu = cpu as u32 };
                 return Some(cpu);
             }
         }
@@ -4290,7 +4290,7 @@ mod tests
         assert_eq!(scheds[2].non_empty.load(Ordering::Relaxed), bit(3));
         // Stale hint self-healed to the located CPU.
         // SAFETY: pt valid.
-        assert_eq!(unsafe { (*pt).preferred_cpu }, 2);
+        assert_eq!(unsafe { (*pt).resident_cpu }, 2);
     }
 
     #[test]

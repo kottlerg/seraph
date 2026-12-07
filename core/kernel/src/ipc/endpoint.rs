@@ -923,7 +923,7 @@ unsafe fn bind_next_sender(
         }
         // Commit the rebind under the caller's scheduler lock so the
         // (ipc_state, blocked_on_object) publication is serialised with
-        // dealloc_object(Thread)'s all-CPU-locks Exited mark and SYS_THREAD_STOP.
+        // dealloc_object(Thread)'s Exited mark and SYS_THREAD_STOP.
         // A timed call keeps its sleep-list entry: the timeout bounds the
         // reply park too.
         // The receive serves this call on the caller's turn, taken before the

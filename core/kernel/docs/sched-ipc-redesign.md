@@ -28,7 +28,7 @@ Root cause of the failure: **owner-route links a thread while it is still
 `current`/live on the target CPU**, which races `schedule()`'s own
 requeue-from-state path and the cross-CPU `queued_on` Relaxed read → double-link.
 `running_on` was a *third* positional signal layered onto machinery that already
-routes by `preferred_cpu`/`queued_on`/`sched.current`; under load they disagree
+routes by `resident_cpu`/`queued_on`/`sched.current`; under load they disagree
 and the disagreements race. (Note: the audit's *actual* `running_on` design,
 `running_on`+defer, used **defer-and-replay**, not owner-route — it never links a live
 thread. The deviation was the defect, not `running_on` itself.)
@@ -62,7 +62,7 @@ Why `running_on`-with-defer (B) loses on the merits, not just the score:
    does NOT make the class impossible by construction.
 2. **It adds to the multi-signal web instead of collapsing it.** Scheduling state
    would span SIX sync fields (`running_on`, `wake_pending`, `context_saved`,
-   `queued_on`, `wake_in_flight`, `preferred_cpu`) and THREE hand-off protocols,
+   `queued_on`, `wake_in_flight`, `resident_cpu`) and THREE hand-off protocols,
    plus a hand-tuned cs-before-`running_on` Release law and an RVWMO fence in the
    hottest path. That is the *opposite* of the mandate (one authority).
 
@@ -93,7 +93,7 @@ Ownership made the owning lock of a TCB's Scheduling field group "the `scheduler
 CPU's run queue currently links the TCB" — a lock **selected by reading the very
 fields it guards**. Two CPUs could therefore pick two different locks for one TCB
 at the same instant. No single lock serialized `{state, ipc_state, queued_on,
-run_queue_next, preferred_cpu, blocked_on_object}` across CPUs. Every prior fix
+run_queue_next, resident_cpu, blocked_on_object}` across CPUs. Every prior fix
 patched one interleaving of this.
 
 Three structural roots (CI-proven for #284):
@@ -271,7 +271,7 @@ each change; the binding statement of the resulting invariants is
   - `Blocked|Created` → link: acquire the target run-queue lock (`sched_lock`
     outer → CPU lock inner), set `Ready`/`ipc_state = None`/`blocked_on_object = null`,
     clear `wake_pending` (defensive), `sched.enqueue` (the `queued_on` guard intact), set
-    `preferred_cpu` only when the enqueue created the link (#359),
+    `resident_cpu` only when the enqueue created the link (#359),
     clear `wake_in_flight`, release the CPU lock, release
     `sched_lock`, then `wake_idle_cpu` (never IPI under `sched_lock`).
 
@@ -330,11 +330,11 @@ each change; the binding statement of the resulting invariants is
     capture `current_state`/`save_flag`; release the CPU lock, release
     `current.sched_lock`.
   - **Incoming flip:** if `next != idle`, acquire `next.sched_lock`; if
-    `state == Ready` → flip Running + set `preferred_cpu` + load its IOPB (its
+    `state == Ready` → flip Running + set `resident_cpu` + load its IOPB (its
     own, or the out-of-limit offset when it has none); else idle-fallback —
     `next` was `set_state`'d Stopped/Exited in the dequeue→flip window (reachable:
-    `dealloc_object(Thread)` marks Exited under all-CPU locks BEFORE its
-    not-current spin blocks). `next` is now off-queue and drained, so re-claim
+    `dealloc_object(Thread)` marks Exited under its `sched_lock` and its resident CPU's lock BEFORE
+    its not-current spin blocks). `next` is now off-queue and drained, so re-claim
     `idle` (`set_current(idle)` under a re-taken CPU lock) and dispatch idle this
     cycle; the next tick re-schedules. A `Ready` `next` whose `context_saved` is
     still `0` while `current` is not idle is deferred instead: re-linked `Ready`
@@ -349,17 +349,17 @@ each change; the binding statement of the resulting invariants is
     AS-switch/FPU is AFTER the flip/idle-fallback — never load a Stopped/Exited
     `next`'s (being-torn-down) address space.
 
-  **`preferred_cpu` must stay authoritative on the two same-CPU `current` arms.**
+  **`resident_cpu` must stay authoritative on the two same-CPU `current` arms.**
   The local-requeue else-arm and the `next == current` re-mark both set
-  `(*current).preferred_cpu = cpu`. Leaving it stale lets a `preferred_cpu`-keyed
+  `(*current).resident_cpu = cpu`. Leaving it stale lets a `resident_cpu`-keyed
   path (wake routing via `select_target_cpu`, or `migrate_ready_thread`) target a
   CPU other than the one `current` is actually linked on / running on, which is
   the residual cross-CPU double-dispatch the burn-in chased: a second waker links
-  the thread on the stale-`preferred_cpu` CPU while it is already linked here.
+  the thread on the stale-`resident_cpu` CPU while it is already linked here.
 
-- **`set_state_under_all_locks` and the `dealloc_object(Thread)` arm (through
-  `commit_cancelling_park`)** acquire `(*tcb).sched_lock` first (outermost), then all CPU locks
-  ascending. Lifecycle
+- **`commit_state` and the `dealloc_object(Thread)` arm (through
+  `commit_cancelling_park`)** acquire `(*tcb).sched_lock` first (outermost), then the scheduler lock
+  of the thread's `resident_cpu` alone. Lifecycle
   Stopped/Exited now serializes with wake/commit/dispatch on the same per-TCB
   lock — the other half of the `schedule()` data-race fix. dealloc's lifetime
   gates (the not-current scan, the `context_saved` spin, the `wake_in_flight`
@@ -370,7 +370,7 @@ each change; the binding statement of the resulting invariants is
   now commits via `commit_blocked_under_local_lock`; `migrate_ready_thread` and
   `pull_unpinned_ready` acquire `sched_lock` (the migrate as the outer lock; the
   pull via `try_lock_raw` after the run-queue locks) and read `state == Ready`
-  authoritatively, dropping the old `preferred_cpu == src` heuristic
+  authoritatively, dropping the old `resident_cpu == src` heuristic
   (`remove_from_queue(src)` is the sole on-src arbiter); `cancel_ipc_block`
   snapshots `(state, ipc_state, blocked_on_object, park_seq)` under `sched_lock`
   and clears the binding only after winning the park's claim, re-verifying
@@ -382,7 +382,7 @@ each change; the binding statement of the resulting invariants is
   `sys_thread_set_priority` — missed by the first lifecycle pass — was likewise
   wrapped `sched_lock`-first (it reads `state` and writes `priority` under `sched_lock`,
   then relinks the queue entry via `relocate_ready_priority`, which locks the
-  `preferred_cpu`-hinted CPU's run queue and falls back to the ascending all-CPU walk on a
+  `resident_cpu`-hinted CPU's run queue and falls back to the ascending all-CPU walk on a
   miss; an unserialized Scheduling-group writer otherwise).
 
 - **Scaffolding retained, not removed.** `queued_on` (#244), `wake_in_flight`
@@ -409,7 +409,7 @@ These race fixes are independent of the lock and landed in the same migration
 - **Sleep-list UAF/lost-wake:** `dealloc_object(Thread)` calls
   `sleep_list_remove(tcb)` before free (no such call existed before — a killed
   plain sleeper left a dangling pointer the next timer tick dereferenced), placed
-  OUTSIDE the all-locks region (no `sched.lock`→`SLEEP_LIST_LOCK` order edge). And
+  OUTSIDE the commit's lock hold (no `sched.lock`→`SLEEP_LIST_LOCK` order edge). And
   `sleep_check_wakeups` SNAPSHOTS `(ipc_state, blocked_on)` under
   `SLEEP_LIST_LOCK` at pop (each popped TCB's `sleep_expiry`), claiming a plain sleeper
   with `wake_in_flight = 1` there so dealloc's existing gate covers an

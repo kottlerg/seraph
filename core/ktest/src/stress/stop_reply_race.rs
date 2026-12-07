@@ -17,8 +17,8 @@
 //!     dereferences the *server* TCB and `compare_exchange`s `server.reply_tcb`
 //!     from the client to null.
 //!   * `cap_delete(server)` → `dealloc_object(Thread)` claims the server,
-//!     CASes `reply_tcb`, defers the bound client's wake past the all-locks
-//!     window, then `retype_free`s the server TCB.
+//!     CASes `reply_tcb`, defers the bound client's wake past the `Exited`
+//!     commit, then `retype_free`s the server TCB.
 //!
 //! The stop-path `reply_tcb` CAS dereferences the server TCB that a concurrent
 //! `cap_delete(server)` frees; the guard that keeps that CAS on live memory

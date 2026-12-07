@@ -32,6 +32,7 @@ mod fault_bind_race;
 mod fpu_migration_churn;
 mod idle_wake_race;
 mod irq_route_delete_race;
+mod lifecycle_storm;
 mod load_balance_handoff_steal;
 mod msg_inject_delete_race;
 mod mutual_stop;
@@ -234,6 +235,7 @@ pub fn run_all(ctx: &TestContext)
         "stress::thread_cap_delete_under_use",
         thread_cap_delete_under_use::run(ctx)
     );
+    run_integration_test!("stress::lifecycle_storm", lifecycle_storm::run(ctx));
     run_integration_test!(
         "stress::timed_wait_source_delete",
         timed_wait_source_delete::run(ctx)

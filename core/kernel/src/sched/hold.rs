@@ -23,7 +23,7 @@
 //! the CPU locks are [`hold_space`] and [`release_space`] below; the
 //! diverts and the start commit that apply them to one thread are in
 //! `sched/mod.rs` (`enqueue_and_wake`, `schedule()`'s requeue,
-//! `commit_state_under_all_locks`).
+//! `commit_resident`).
 
 use super::thread::ThreadState;
 
@@ -551,8 +551,10 @@ unsafe fn start_under_cpu_locks(tcb: *mut ThreadControlBlock) -> Option<u32>
         // unlock_saved_flags below.
         unsafe { sched.lock_saving_flags() };
     }
+    // SAFETY: every CPU lock is held, under which `current` is written.
+    let running = unsafe { super::cpu_running(tcb, cpu_count) }.is_some();
     // SAFETY: tcb valid; its sched_lock and every CPU lock are held.
-    let seq = unsafe { super::start_ready_to_link(tcb, cpu_count) }.then(|| {
+    let seq = unsafe { super::start_ready_to_link(tcb, running) }.then(|| {
         #[expect(
             clippy::multiple_unsafe_ops_per_block,
             reason = "fields of one valid TCB under its held sched_lock and every CPU lock"

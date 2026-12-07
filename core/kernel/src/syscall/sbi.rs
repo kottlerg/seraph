@@ -87,9 +87,15 @@ impl SanctionedSbiCall
     }
 }
 
-// The registers a call forwards are read only by the RISC-V `sbi_forward` and
-// the host tests: the x86-64 stub forwards nothing.
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg_attr(
+    all(not(test), target_arch = "x86_64"),
+    expect(
+        dead_code,
+        reason = "the registers a call forwards are read by the RISC-V `sbi_forward` and the \
+                  host tests; the x86-64 kernel build has no SBI, and its `sbi_forward` stub \
+                  forwards nothing"
+    )
+)]
 impl SanctionedSbiCall
 {
     /// The SBI extension ID (a7).

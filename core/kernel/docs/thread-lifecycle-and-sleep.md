@@ -185,8 +185,9 @@ every entry.
    A carried park is not listed again: a popped park stays unlisted until it is resolved, so the
    claimers' lock-free read of a 0 deadline and the reply rebind's rule above still hold. A retry
    that finds the binding moved loses, and the park's claimant owns the episode. One tick's work is
-   so bounded whatever userspace does to a source, and a busy source delays only the expiry of the
-   parks bound to it.
+   so bounded whatever userspace does to a source. The queue is one FIFO for every source, so a
+   source that userspace keeps busy, through the parks it carries, delays the retry of other
+   sources' carried parks, by at most `ceil(n / 64)` ticks each; it never delays a new pop.
 
 7. **Every waiter claim removes the entry under the source lock.** A notification or event queue
    keeps its blocked threads in a FIFO (`WaitQueue`, as a wait set does), and a waiter is

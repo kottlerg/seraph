@@ -3256,8 +3256,8 @@ fn resolve_expiry(
             {
                 crate::syscall::thread::CancelOutcome::Won => true,
                 crate::syscall::thread::CancelOutcome::Lost => false,
-                // The source stayed busy: keep the expiry, and its pin,
-                // for the next tick.
+                // The source stayed busy: keep the pin, for the caller to
+                // carry the expiry to a later tick.
                 crate::syscall::thread::CancelOutcome::Contended => return true,
             }
         }

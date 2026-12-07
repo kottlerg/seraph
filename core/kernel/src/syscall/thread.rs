@@ -975,8 +975,8 @@ pub(crate) unsafe fn cancel_for_upcall(tcb: *mut crate::sched::thread::ThreadCon
 /// timer) MUST then wake the thread (`enqueue_and_wake`), whose syscall
 /// returns what its timeout returns. On [`CancelOutcome::Contended`] the
 /// source lock stayed busy for [`TIMER_SOURCE_TRIES`] tries and nothing was
-/// claimed: the park may still be the popped one, and the caller retries the
-/// expiry at its next tick.
+/// claimed: the park may still be the popped one, and the caller carries the
+/// expiry to a later tick (`sched::sleep_check_wakeups`).
 ///
 /// `popped` and `park_seq` are the pop's snapshot of the park. Only that park
 /// is claimed: for a `SYS_IPC_RECV`, `SYS_IPC_REPLY_RECV`,

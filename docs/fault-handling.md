@@ -76,7 +76,7 @@ over it (see
 invariant 3), and the other CPUs run on until one needs the halted CPU. A halt also ends the
 expiry of the halted CPU's own sleep list and carry queue, so no park still listed there or held in
 that queue times out, the queue holding parks other CPUs popped too, while every other timeout still
-does (see
+does unless its expiry needs a lock the halted CPU held (see
 [§ Sleep List Invariants](../core/kernel/docs/thread-lifecycle-and-sleep.md#sleep-list-invariants),
 invariants 5 and 6). A halt of the boot CPU also ends the BSP-hosted watchdog detectors, which run
 only there; on a multi-CPU system an AP's BSP-heartbeat check then reports the halted boot CPU once

@@ -907,6 +907,7 @@ fn remap_target(l: &MemLedger, at: &ChunkAt<'_>, held: u64) -> FaultTarget
         home: None,
         further: crate::Further::NONE,
         superpage: None,
+        chunk: None,
     }
 }
 

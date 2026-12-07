@@ -499,7 +499,10 @@ fn check_latencies(cpus: u64) -> TestResult
         crate::log("rt_wake_preempt: no wake in phase, latency not judged");
         return Ok(());
     }
-    crate::log_u64("rt_wake_preempt: in-phase wake-to-run min_us=", in_phase_min);
+    crate::log_u64(
+        "rt_wake_preempt: in-phase wake-to-run min_us=",
+        in_phase_min,
+    );
     if in_phase_min > LATENCY_BOUND_US
     {
         return Err("rt_wake_preempt: the in-phase minimum wake-to-run latency exceeds its bound");

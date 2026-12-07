@@ -9,7 +9,8 @@
 //! threads of svctest itself, then, in a child of svctest, as many threads
 //! that call logd in a loop, and both. The probe runs pinned to the last CPU,
 //! [`SPINNERS_ON_PROBE_CPU`] of the CPU-bound threads pinned beside it and
-//! the rest spread over the other CPUs.
+//! the rest spread over the other CPUs, or every one beside it on a machine of
+//! one CPU (`svctest_fair_judge::spinner_cpu`).
 //!
 //! The bound a timed call under the CPU-bound load meets is the one
 //! core/kernel/docs/scheduler.md § Service Call Latency derives: timed's
@@ -116,8 +117,9 @@ pub fn phases() -> &'static [Phase]
 /// twice over.
 const LOAD_THREADS: u64 = 7;
 
-/// The CPU-bound threads pinned to the probe's CPU, so that a fair thread is
-/// always queued there and the witness is always running there between calls.
+/// The CPU-bound threads pinned to the probe's CPU at two CPUs or more, so
+/// that a fair thread is always queued there and the witness is always running
+/// there between calls. On a machine of one CPU every one is pinned there.
 const SPINNERS_ON_PROBE_CPU: u64 = 2;
 
 /// A spinner's work between two increments of its progress count.
@@ -372,8 +374,9 @@ fn reap_load(mut child: std::process::Child, load: &Load)
 }
 
 /// Run the CPU-bound load in svctest's own threads for [`LOAD_FOR`], with
-/// [`SPINNERS_ON_PROBE_CPU`] spinners pinned to `probe_cpu` as the witness
-/// and the rest spread over the other CPUs, beside the child running
+/// the spinners `svctest_fair_judge::spinner_cpu` pins to `probe_cpu` as the
+/// witness ([`SPINNERS_ON_PROBE_CPU`] of them, or every one on a machine of
+/// one CPU) and the rest spread over the other CPUs, beside the child running
 /// `callers` when given, with the stall watcher, and the probe pinned to
 /// `probe_cpu`; log what the spinners and the watcher did under `what`, and
 /// return the run.
@@ -427,9 +430,11 @@ fn spin_load(what: &str, probe_cpu: u32, callers: Option<&Load>) -> SpinRun
     {
         reap_load(child, load);
     }
+    let beside =
+        svctest_fair_judge::spinners_beside(LOAD_THREADS, SPINNERS_ON_PROBE_CPU, probe_cpu);
     std::os::seraph::log!(
         "fair_load: {what}: spin load, spinners={LOAD_THREADS} blocks={blocks} \
-         probe_cpu={probe_cpu} probe_cpu_spinners={SPINNERS_ON_PROBE_CPU} witness_steps={} \
+         probe_cpu={probe_cpu} probe_cpu_spinners={beside} witness_steps={} \
          took={} us",
         rate.steps,
         rate.over.as_micros()

@@ -105,6 +105,7 @@ compile_error!("the kernel must be built soft-float: its target enables SSE or A
 ))]
 compile_error!("the kernel must be built soft-float: its target enables F, D or V");
 
+mod ap_step;
 mod arch;
 mod bounded_wait;
 mod cap;
@@ -977,6 +978,10 @@ unsafe fn kernel_entry_post_rebase(
                 // cpu_idx < boot_cpu_count by the loop bound.
                 let stack_top = unsafe { sched::idle_stack_top_for(cpu_idx) };
 
+                // The previous AP's records precede its APS_READY increment,
+                // which the wait below observed (ap_step module doc).
+                ap_step::clear();
+
                 // Arch-specific: write params + send SIPI / SBI hart_start.
                 // SAFETY: trampoline setup complete above; all boot phases
                 // (2-8) initialized; AP will use shared kernel state.
@@ -1009,12 +1014,7 @@ unsafe fn kernel_entry_post_rebase(
                 );
                 if !online
                 {
-                    kprintln!(
-                        emergency: "smp: CPU did not come online, cpu={} hardware_id={:#x} waited={} ms",
-                        cpu_idx,
-                        hw_id,
-                        AP_ONLINE_BUDGET_US / 1_000
-                    );
+                    report_ap_not_online(cpu_idx, hw_id);
                     fatal("smp: a listed CPU did not come online");
                 }
             }
@@ -2041,6 +2041,10 @@ unsafe fn kernel_entry_post_rebase(
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_entry_ap(cpu_id: u32, ist1_top: u64, ist2_top: u64) -> !
 {
+    // Each step reached is recorded for the boot CPU's report should this AP
+    // not come online (`ap_step`); a record is one relaxed store.
+    ap_step::record(ap_step::Step::Entered);
+
     // 1. Load per-CPU GDT + TSS with the idle thread's kernel stack as RSP0.
     //    Must come before percpu::init_ap because lgdt reloads all segment
     //    registers (including GS ← null selector), which resets the GS
@@ -2073,6 +2077,7 @@ pub extern "C" fn kernel_entry_ap(cpu_id: u32, ist1_top: u64, ist2_top: u64) -> 
     unsafe {
         percpu::set_kernel_stack_floor(idle_stack_top.wrapping_sub(KERNEL_STACK_BYTES));
     }
+    ap_step::record(ap_step::Step::PerCpu);
 
     // 3. Load the BSP's shared IDT on this AP.
     // SAFETY: IDT initialized and populated in Phase 5 (BSP); all interrupt
@@ -2080,6 +2085,7 @@ pub extern "C" fn kernel_entry_ap(cpu_id: u32, ist1_top: u64, ist2_top: u64) -> 
     unsafe {
         arch::current::idt::load();
     }
+    ap_step::record(ap_step::Step::TrapVector);
 
     // Hold this AP to the memory types the paging encoders select, as the
     // BSP did in Phase 1 (x86-64: IA32_PAT; riscv64: no-op). A CPU whose
@@ -2098,6 +2104,7 @@ pub extern "C" fn kernel_entry_ap(cpu_id: u32, ist1_top: u64, ist2_top: u64) -> 
     unsafe {
         arch::current::interrupts::init_ap();
     }
+    ap_step::record(ap_step::Step::InterruptController);
 
     // Disable, for user mode, the state the kernel does not switch on this
     // CPU (riscv64: its `sstateen0` and `senvcfg`; x86-64: no-op), as the BSP
@@ -2163,6 +2170,7 @@ pub extern "C" fn kernel_entry_ap(cpu_id: u32, ist1_top: u64, ist2_top: u64) -> 
     unsafe {
         arch::current::timer::init_ap(1_000);
     }
+    ap_step::record(ap_step::Step::Timer);
 
     // Arm this AP's hardlockup detector now that its timer runs, as the BSP
     // did after its own.
@@ -2190,6 +2198,7 @@ pub extern "C" fn kernel_entry_ap(cpu_id: u32, ist1_top: u64, ist2_top: u64) -> 
     // SAFETY: cpu_id is this AP's logical index, below CPU_COUNT; the APIC id
     // slab was filled in Phase 4 and is read-only after it.
     let hw_id = unsafe { percpu::apic_id_for(cpu_id as usize) };
+    ap_step::record(ap_step::Step::Announce);
     kprintln!("smp: AP {} (hardware id {:#x}) online", cpu_id, hw_id);
 
     // Capture this AP's entropy self-test sample. The AP's generator seeds
@@ -2213,6 +2222,43 @@ pub extern "C" fn kernel_entry_ap(cpu_id: u32, ist1_top: u64, ist2_top: u64) -> 
     // with its logical index cpu_id, after steps 1-6 set up its GDT/TSS, IDT,
     // interrupt controller, and syscall entry.
     unsafe { sched::ap_enter(cpu_id) }
+}
+
+/// Report an AP that did not come online within `AP_ONLINE_BUDGET_US`: its
+/// index and hardware id, the last bring-up step it recorded (`ap_step`), and,
+/// where the firmware records a start (riscv64 SBI HSM), its state of the
+/// hart (core/kernel/docs/initialization.md § Phase 8).
+#[cfg(not(test))]
+fn report_ap_not_online(cpu_idx: usize, hw_id: u32)
+{
+    let step = ap_step::last().map_or("unknown", ap_step::Step::name);
+    let waited_ms = AP_ONLINE_BUDGET_US / 1_000;
+    match arch::current::ap_trampoline::firmware_start_status(hw_id)
+    {
+        Some(Ok(status)) => kprintln!(
+            emergency: "smp: CPU did not come online, cpu={} hardware_id={:#x} waited={} ms step={} hart_status={:#x}",
+            cpu_idx,
+            hw_id,
+            waited_ms,
+            step,
+            status
+        ),
+        Some(Err(error)) => kprintln!(
+            emergency: "smp: CPU did not come online, cpu={} hardware_id={:#x} waited={} ms step={} hart_status_err={}",
+            cpu_idx,
+            hw_id,
+            waited_ms,
+            step,
+            error
+        ),
+        None => kprintln!(
+            emergency: "smp: CPU did not come online, cpu={} hardware_id={:#x} waited={} ms step={}",
+            cpu_idx,
+            hw_id,
+            waited_ms,
+            step
+        ),
+    }
 }
 
 /// Emit a fatal error message and halt.

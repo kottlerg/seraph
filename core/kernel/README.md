@@ -21,6 +21,7 @@ core/kernel/
 │   └── riscv64.ld              # Linker script for RISC-V
 ├── src/
 │   ├── main.rs                 # kernel_entry() — arch-neutral init sequence
+│   ├── ap_step.rs              # The bring-up step the AP being started last reached
 │   ├── bounded_wait.rs         # Clock-bounded busy waits with a spin-count fallback
 │   ├── console.rs              # Early console: serial and framebuffer output
 │   ├── cpu_mask.rs             # Sets of logical CPU indices, as wide as the boot's CPU count

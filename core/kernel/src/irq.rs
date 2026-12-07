@@ -874,24 +874,24 @@ fn gate(cpu: usize) -> Option<&'static DeliveryGate>
 }
 
 /// Run `f` inside the executing CPU's delivery gate, as a delivery runs, so a change
-/// that clears a slot of the CPU's row waits it out ([`DeliveryGate::wait_out`]); before
-/// [`init_table`], when no slot holds a source, `f` does not run. The x86-64
-/// stuck-entry check walks its CPU's vector row inside it
-/// (`arch::x86_64::ioapic::check_stuck_entries`).
+/// that clears a slot of the CPU's row waits it out ([`DeliveryGate::wait_out`]), and
+/// return what it returns; before [`init_table`], when no slot holds a source, `f` does
+/// not run, and the result is `None`. The x86-64 stuck-entry check reads each slot of
+/// its CPU's vector row and judges the line it names inside it
+/// (`arch::x86_64::ioapic::check_stuck_entries`), and logs a recovery after it.
 ///
 /// Called with interrupts disabled, from the timer interrupt, which no delivery of the
 /// CPU is running under: a delivery keeps interrupts disabled from its gate's entry to
 /// its exit.
 #[cfg(all(not(test), target_arch = "x86_64"))]
-pub fn within_own_gate(f: impl FnOnce())
+pub fn within_own_gate<R>(f: impl FnOnce() -> R) -> Option<R>
 {
     let cpu = crate::arch::current::cpu::current_cpu() as usize;
-    if let Some(gate) = gate(cpu)
-    {
-        gate.enter();
-        f();
-        gate.exit();
-    }
+    let gate = gate(cpu)?;
+    gate.enter();
+    let result = f();
+    gate.exit();
+    Some(result)
 }
 
 // ── Initialisation ───────────────────────────────────────────────────────────
@@ -991,7 +991,8 @@ impl Controls for Hardware
     /// disabled from its entry to its exit, takes only the notifications' and
     /// the scheduler's spinlocks, and waits for nothing the caller holds. An
     /// x86-64 stuck-entry check in the gate is bounded the same way: it takes
-    /// only `IOAPIC_LOCK`, which the caller does not hold while it waits.
+    /// only `IOAPIC_LOCK`, which the caller does not hold while it waits, and
+    /// logs a recovery only after the gate's exit.
     fn wait_out(&self, cpu: u32)
     {
         let Some(gate) = gate(cpu as usize)

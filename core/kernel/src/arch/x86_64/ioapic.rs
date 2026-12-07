@@ -156,7 +156,9 @@
 //! other entry of a gate is `irq::deliver`, in a device interrupt's handler, which runs
 //! with interrupts disabled from the gate's entry to its exit; the timer interrupt lands
 //! inside neither. The check takes the gate, then `IOAPIC_LOCK`, as a delivery does
-//! (its mask in `irq::deliver_line`). A route change takes `irq`'s routing lock, then
+//! (its mask in `irq::deliver_line`), and nothing else inside the gate: it enters the
+//! gate once per slot, and logs a recovery's WARN after the gate's exit, so a route
+//! change waiting out the gate never waits behind the log or the console. A route change takes `irq`'s routing lock, then
 //! `IOAPIC_LOCK` (`route`, `mask`, `unmask`), releases it, and only then waits out a
 //! gate (`irq::DeliveryGate::wait_out`): no path holds `IOAPIC_LOCK` while it waits for
 //! a gate, and neither a delivery nor the check takes the routing lock, so the orders
@@ -1177,28 +1179,37 @@ pub fn check_stuck_entries()
     {
         return;
     }
-    crate::irq::within_own_gate(|| {
-        for (index, slot) in row.slots.iter().enumerate()
+    for (index, slot) in row.slots.iter().enumerate()
+    {
+        // One slot per gate entry, so the WARN below runs outside the gate (module doc
+        // § Stuck entries).
+        let recovered = crate::irq::within_own_gate(|| match (slot.load(), vector_at(index))
         {
-            if let (Slot::Line(gsi), Some(vector)) = (slot.load(), vector_at(index))
-            {
-                check_line(gsi, vector, cpu);
-            }
+            (Slot::Line(gsi), Some(vector)) => check_line(gsi, vector).map(|n| (gsi, vector, n)),
+            _ => None,
+        });
+        if let Some(Some((gsi, vector, recoveries))) = recovered
+        {
+            crate::kprintln!(
+                warn: "ioapic: stuck entry recovered, gsi={} vector={} cpu={} recoveries={}",
+                gsi,
+                vector,
+                cpu,
+                recoveries
+            );
         }
-    });
+    }
 }
 
-/// Judge line `gsi`, routed to the executing CPU `cpu` on `vector`, and EOI its pin
-/// when it reads stuck at two checks in a row (module doc § Stuck entries). Called inside
-/// the CPU's delivery gate, with interrupts disabled.
+/// Judge line `gsi`, routed to the executing CPU on `vector`, and EOI its pin when it
+/// reads stuck at two checks in a row (module doc § Stuck entries). Returns the line's
+/// recovery count when this recovery is one to log at WARN ([`warns_at`]), which the
+/// caller logs after the gate's exit. Called inside the CPU's delivery gate, with
+/// interrupts disabled.
 #[cfg(not(test))]
-fn check_line(gsi: u32, vector: u8, cpu: usize)
+fn check_line(gsi: u32, vector: u8) -> Option<u32>
 {
-    let Some(entry) = entry_of(gsi)
-    else
-    {
-        return;
-    };
+    let entry = entry_of(gsi)?;
     let (low_reg, _) = redirection_regs(entry.pin);
     // SAFETY: the flags go to the unlock_raw below.
     let saved = unsafe { IOAPIC_LOCK.lock_raw() };
@@ -1229,16 +1240,7 @@ fn check_line(gsi: u32, vector: u8, cpu: usize)
     // SAFETY: paired with the lock_raw above.
     unsafe { IOAPIC_LOCK.unlock_raw(saved) };
     let recoveries = marks & !MARK_SUSPECT;
-    if verdict == Some(Verdict::Recover) && warns_at(recoveries)
-    {
-        crate::kprintln!(
-            warn: "ioapic: stuck entry recovered, gsi={} vector={} cpu={} recoveries={}",
-            gsi,
-            vector,
-            cpu,
-            recoveries
-        );
-    }
+    (verdict == Some(Verdict::Recover) && warns_at(recoveries)).then_some(recoveries)
 }
 
 /// Write `gsi`'s redirection entry from its kept low dword, masked or unmasked

@@ -421,7 +421,8 @@ skipping levels, risks deadlock.
     riscv64 APLIC accesses take none) may be taken, never the reverse. A binding change spins under
     it, interrupts disabled, until the device-IRQ delivery running on the CPU that delivers the
     source it changed finishes (`irq:route-drain`, the wait on that CPU's `irq::DeliveryGate`), and
-    those deliveries take a notification's source lock and the scheduler locks; holding any of them
+    those deliveries take a notification's source lock and the scheduler locks (the x86-64
+    stuck-entry check in the gate takes `IOAPIC_LOCK` alone); holding any of them
     while taking the routing lock would deadlock against that wait.
 
 12. **The parked-receiver tables add two waits, and no lock.** A removal of a parked receiver

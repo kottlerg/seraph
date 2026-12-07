@@ -301,38 +301,45 @@ skipping levels, risks deadlock.
    Notification, EventQueue, WaitSet, and Thread arms) follow the same source-lock rule. The timer's
    expiry of a timed IPC park (`cancel_for_timeout`) runs this arm code under the same locks, gated
    on the popped park's `park_seq`, with the source lock tried at most `TIMER_SOURCE_TRIES` times
-   per tick (`ipc::lock_bound_source_bounded`); a park whose source stays busy is carried and
-   retried at a later tick. **What bounds the masked time, per caller.** Every caller runs the arm
-   with interrupts masked, and its one wait is for the source lock. A syscall-context or
-   dealloc-context caller (`sys_thread_stop`'s commit, the object-teardown stop, the
-   `dealloc_object(Thread)` commit and its step-11 unlink, the upcall post's single cancel, a
-   fault-handler binder's queued-arm claim) waits in the source lock's ticket queue: at most one
-   hold ahead of it per other CPU. The park-cancelling commit around the arm
-   (`sched::commit_cancelling_park`) masks interrupts for one pass, and a pass the thread's new park
-   refused is made again only after an interrupt window, in which the thread may park, run, exit
-   or be stopped by another, so the next pass reads everything again under the thread's
-   `sched_lock` and the commit's locks. The object-teardown walk holds `THREAD_REGISTRY_LOCK`,
-   under which no window opens, so it makes one pass per thread and a new walk, after the lock's
-   release and a window, for a thread a refused pass left (§ Thread Registry). The upcall post
-   makes one pass and repeats none. The sleep-list timer runs in interrupt context on every CPU
-   each tick, where it does not wait behind a drain's batch: its bound is the try count above and
-   the carry. **Locks held at the ticket wait.** `sys_thread_stop`'s commit, the
-   `dealloc_object(Thread)` commit and step-11 unlink (`dealloc_object` is never called with a lock
-   held), the upcall post (`SYS_THREAD_POST_UPCALL`), and a fault-handler binder's
-   `ipc::fault::redeliver_in_flight` hold no lock while they wait for their ticket; the
-   object-teardown walk holds `THREAD_REGISTRY_LOCK` alone (rule 3). No path waits for
-   `THREAD_REGISTRY_LOCK` while it holds a source lock: the lock is taken by thread creation
-   (`sys_cap_create_thread`'s registration and its rollback) and its free
-   (`dealloc_object(Thread)`'s unregistration), and by the registry walks of the object teardown,
-   the address-space hold (`sched::hold`), and the `IoPort` withdrawal and table release
+   (`ipc::lock_bound_source_bounded`); a park whose source stays busy is carried and retried at a
+   later tick, and each tick's first retry of its carried parks, of the one carried longest, waits
+   in the source lock's ticket queue (`ipc::lock_bound_source`), as a stop does. **What bounds the
+   masked time, per caller.** Every caller runs the arm with interrupts masked, and its one wait is
+   for the source lock. A syscall-context or dealloc-context caller (`sys_thread_stop`'s commit, the
+   object-teardown stop, the `dealloc_object(Thread)` commit and its step-11 unlink, the upcall
+   post's single cancel, a fault-handler binder's queued-arm claim) waits in the source lock's
+   ticket queue: at most one hold ahead of it per other CPU. The park-cancelling commit around the
+   arm (`sched::commit_cancelling_park`) masks interrupts for one pass, and a pass the thread's new
+   park refused is made again only after an interrupt window, in which the thread may park, run,
+   exit or be stopped by another, so the next pass reads everything again under the thread's
+   `sched_lock` and the commit's locks. The object-teardown walk holds `THREAD_REGISTRY_LOCK`, under
+   which no window opens, so it makes one pass per thread and a new walk, after the lock's release
+   and a window, for a thread a refused pass left (§ Thread Registry). The upcall post makes one
+   pass and repeats none. The sleep-list timer runs in interrupt context on every CPU each tick: its
+   tries wait behind no holder, and its one ticket wait a tick, made before its pop with no lock and
+   no claim held, adds at most one hold of that source lock per other CPU, each as long as the
+   longest hold of that source kind (a notification send, an event-queue post, an endpoint call's or
+   receive's bind, a wait-set notify, each with its wake, or one batch of a drain, rule 9), and the
+   two `sched_lock` holds. No holder of a source lock waits, while it holds it, for another CPU's
+   progress beyond a lock ordered after the source (the thread's `sched_lock`, a run-queue lock, a
+   sleep-list lock, a wait set's lock), a receive record's pinning claim, which its CPU makes with
+   interrupts masked and ends without a source lock, or its own local APIC's dispatch of a wakeup
+   IPI; so a holder ahead of the timer's ticket needs nothing the masked tick holds. **Locks held at
+   the ticket wait.** `sys_thread_stop`'s commit, the `dealloc_object(Thread)` commit and step-11
+   unlink (`dealloc_object` is never called with a lock held), the upcall post
+   (`SYS_THREAD_POST_UPCALL`), and a fault-handler binder's `ipc::fault::redeliver_in_flight` hold
+   no lock while they wait for their ticket; the object-teardown walk holds `THREAD_REGISTRY_LOCK`
+   alone (rule 3). No path waits for `THREAD_REGISTRY_LOCK` while it holds a source lock: the lock
+   is taken by thread creation (`sys_cap_create_thread`'s registration and its rollback) and its
+   free (`dealloc_object(Thread)`'s unregistration), and by the registry walks of the object
+   teardown, the address-space hold (`sched::hold`), and the `IoPort` withdrawal and table release
    (`cap::ioport_bindings`), each of which runs with no lock held; the watchdog's walks only
    try-lock it. So the ticket wait adds no edge to a cycle: every holder ahead of the ticket runs to
    its release without needing a lock the waiter holds. **The `BlockedOnReply`/`BlockedOnFault`
-   reply
-   binding takes no source lock: its `server.reply_tcb` CAS dereferences the *server* TCB, which a
-   concurrent `dealloc_object(Thread)` on the server could free (#317).** That CAS is instead
-   performed under the *client's* `(*tcb).sched_lock`, gated by a `(*tcb).blocked_on_object ==
-   server` re-read — by `cancel_ipc_block`, by `ipc::fault::claim_fault_park` (a fault-handler
+   reply binding takes no source lock: its `server.reply_tcb` CAS dereferences the *server* TCB,
+   which a concurrent `dealloc_object(Thread)` on the server could free (#317).** That CAS is
+   instead performed under the *client's* `(*tcb).sched_lock`, gated by a `(*tcb).blocked_on_object
+   == server` re-read — by `cancel_ipc_block`, by `ipc::fault::claim_fault_park` (a fault-handler
    binding change, actor 9), and by the two `dealloc_object(Thread)` client-side reply/fault arms
    alike (actors 4–5 of
    [thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md#blockedonreply-edge--symmetry-rules)).
@@ -652,7 +659,7 @@ write, and the canonical helper / locks held. Deviations from this table are bug
 | `Blocked` | `Ready` | IPC wake (`notification_send`, `event_queue_post`, `endpoint_reply`, `endpoint_call` server-wake, `waitset_notify`, and the release of an unreplied or displaced caller, `release_unreplied_caller` / `release_displaced_caller`, per [ipc-design.md](../../../docs/ipc-design.md) § The Call/Reply Model) | wake-issuing CPU | source IPC lock to snapshot wakeup payload, *released*, then `enqueue_and_wake(target_cpu)`; `endpoint_reply` takes no source lock: the `reply_tcb` CAS is the claim, then stamp and `enqueue_and_wake(target_cpu)`; `release_unreplied_caller` takes none either: the `reply_tcb` `swap(null)` is the claim (the try-once receive's rebind `swap` claims a displaced caller), then the INTERRUPTED stamp and `enqueue_and_wake(target_cpu)` |
 | `Blocked` | `Ready` | fault-handler binding change of the in-flight delivery's class while that delivery is in flight (`sys_thread_set_fault_handler` or `sys_thread_inherit_fault_handler` → `apply_bindings` → `ipc::fault::redeliver_in_flight`, per [fault-handling.md](../../../docs/fault-handling.md) § Delivery, Resume, and Kill) | calling CPU | `(*tcb).sched_lock` to read the delivery of that class (`delivery_in_flight`) and the park binding; then the claim `cancel_ipc_block` takes for the park: for a queued delivery the send-queue unlink under the endpoint's lock, taken in its ticket queue with `sched_lock` then under it (`ipc::lock_bound_source` gated on `park_seq`, Lock Hierarchy rule 7), for a received one the handler's `reply_tcb` CAS under `sched_lock` behind a `blocked_on_object` re-read; a won claim stamps `FAULT_OUTCOME_REDELIVER` and clears the binding inside the hold, then `enqueue_and_wake(target_cpu)` through the `wake_in_flight` pin (the reply binding's, or one the send-queue claim sets) |
 | `Blocked` | `Ready` | a posted upcall (`ipc::upcall::post`, per [fault-handling.md](../../../docs/fault-handling.md) § Asynchronous Upcalls) on a thread that masks no upcall, is in no fault or upcall delivery, and is blocked in no call | posting CPU | `cancel_for_upcall`: the claim `cancel_ipc_block` takes for the park, under the same locks, with `wake_in_flight = 1` set inside the claim's `sched_lock` hold; then `enqueue_and_wake(select_target_cpu(tcb))`, once ([thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md) § Upcall Cancel-and-Wake Protocol) |
-| `Blocked` | `Ready` | timeout from sleep list | the CPU whose list holds the entry (its `sleep_cpu`), at its tick | that list's lock to pop expired entries (released first; a plain sleeper is claimed at the pop); every timed IPC park (`SYS_IPC_CALL`, `SYS_IPC_RECV`, `SYS_IPC_REPLY_RECV`, `SYS_WAIT_SET_WAIT`, `SYS_NOTIFICATION_WAIT`, `SYS_EVENT_RECV`) then expires through `cancel_for_timeout` (the claim `cancel_ipc_block` takes, gated on the popped park, stamping TIMED_OUT, `wake_in_flight = 1` set inside the claim's hold); then `enqueue_and_wake(target_cpu)` |
+| `Blocked` | `Ready` | timeout from sleep list | the CPU whose list holds the entry (its `sleep_cpu`), at its tick, or, for a park carried there, the CPU whose carry queue holds the thread, at its tick ([thread-lifecycle-and-sleep.md § Sleep List Invariants](thread-lifecycle-and-sleep.md#sleep-list-invariants), invariant 6) | that list's lock to pop expired entries (released first; a plain sleeper is claimed at the pop); every timed IPC park (`SYS_IPC_CALL`, `SYS_IPC_RECV`, `SYS_IPC_REPLY_RECV`, `SYS_WAIT_SET_WAIT`, `SYS_NOTIFICATION_WAIT`, `SYS_EVENT_RECV`) then expires through `cancel_for_timeout` (the claim `cancel_ipc_block` takes, gated on the popped park, stamping TIMED_OUT, `wake_in_flight = 1` set inside the claim's hold); then `enqueue_and_wake(target_cpu)` |
 | `Blocked` | `Blocked` (binding cleared) | `cancel_ipc_block` (called from `sys_thread_stop`, the object-teardown stop, or `dealloc_object(Thread)` on a blocked target) | calling CPU | `(*tcb).sched_lock` to snapshot `(state, ipc_state, blocked_on_object, park_seq)` and re-verify `Blocked` (cancelling a plain sleep through `sleep_list_remove` under it; released first), then, for a source park, `sched_lock` again and, once the binding still matches the snapshot, the source IPC lock matching `tcb.ipc_state`, its ticket taken under `sched_lock` and waited for with `sched_lock` released, then `sched_lock` under it and the binding read again (`ipc::lock_bound_source`, Lock Hierarchy rule 7) to unlink the waiter and, if this cancel claimed the park, clear the binding inside the same hold (the reply and fault arms clear it inside the `sched_lock` hold of their `reply_tcb` CAS win; a lost claim's winner owns the episode and retires the binding, as Lock Hierarchy rule 7 lists; it may already have let the thread park again, on the same source or another of the same kind, and the caller's commit is refused on the changed `park_seq`, its next pass cancelling the new park); the caller's commit then writes `Stopped` or `Exited` |
 | `Running` | `Blocked` (`BlockedOnFault`) | fault redirection — `ipc::fault::fault_dispatch`, or `ipc::fault::copy_fault_dispatch` for a restartable syscall's user-copy fault, delivering a kernel-unresolvable fault to the thread's bound handler endpoint | running CPU (arch fault handler, or the syscall dispatcher's `syscall::deliver_copy_fault` for a user-copy fault) | `endpoint_call(ep, tcb, BlockedOnFault)`, the fault message built in `tcb`'s `ipc_msg`: with a handler waiting it commits `commit_blocked_under_local_lock(tcb, BlockedOnFault, handler)`; otherwise it commits `BlockedOnSend` (`in_fault_delivery` set), and a later receive rebinds it to `BlockedOnFault` via `commit_reply_rebind_under_local_lock`; kernel-synthesized, the faulter takes the caller role in the endpoint call/reply machinery (see [fault-handling.md](../../../docs/fault-handling.md#mechanism-overview)) |
 | `Blocked` (`BlockedOnFault`) | `Ready` | fault reply (`sys_ipc_reply`), cancellation (handler-thread destruction in `dealloc_object(Thread)`, via `server_reply_wake`; the endpoint's drain (`release_waiters`) when no Receive-right capability is left, which records `NoReceiver`; the handler's next `SYS_IPC_RECV`, via `release_unreplied_caller`; each records `Kill`), or a fault-handler binding change (`ipc::fault::claim_fault_park`, which records `Redeliver`; the binding-change `Blocked` → `Ready` row above gives its locks) | wake-issuing CPU | the wake-claim winner records `fault_outcome` (`Resume`, `Declined` for a `FAULT_REPLY_KILL` reply, `Forwarded` for a `FAULT_REPLY_FORWARD` reply to a virtual-memory delivery, `Redirected` or `RedirectRefused` for a `FAULT_REPLY_REDIRECT` reply, `Kill`, `Redeliver`, or `NoReceiver` (`FAULT_OUTCOME_NO_RECEIVER` = 8, a handler endpoint with no Receive-right capability left)) then `enqueue_and_wake(target_cpu)` (`cancel_ipc_block` records `Redeliver` without a wake — the stop or teardown commit that follows leaves the faulter `Stopped` or `Exited` — and the `dealloc_object(Thread)` unlink of a dying faulter records nothing); the faulter resumes inside `fault_dispatch` or `copy_fault_dispatch` (re-executing its faulting instruction or syscall, delivering the fault again under the binding current then on `Redeliver`, delivering it to the endpoint `fault_redirect` holds on `Redirected`, delivering it through the exception class on `Forwarded` (`copy_fault_dispatch` takes `Forwarded` as a decline), or taking the unhandled outcome: the kill path, or a copy fault's `InvalidAddress`; `NoReceiver` is also the unhandled outcome, and `deliver_once` returns it at once, without parking, for a delivery to an endpoint with none left, or `Redeliver` when a binding change cancelled that delivery first (`fault_rebound`)) rather than returning a syscall value (see [fault-handling.md](../../../docs/fault-handling.md#delivery-resume-and-kill)) |
@@ -3072,3 +3079,4 @@ adds one lock acquire at thread create/destroy and a walk per `CSpace` or
 [Thread Lifecycle and Sleep List Invariants](thread-lifecycle-and-sleep.md),
 [Coding Standards](../../../docs/coding-standards.md),
 [Fault Handling](../../../docs/fault-handling.md)
+

@@ -1043,7 +1043,8 @@ pub(crate) fn fatal(msg: &str) -> !
 A `fatal()` on the BSP after Phase 9 also ends the BSP-hosted watchdog detectors (all-idle
 softlockup, owed-wake, AP silence), which run only on the BSP, and the expiry of the BSP's own sleep
 list and carry queue, so no park still listed there or held in that queue times out, the queue
-holding parks other CPUs popped too. On a multi-CPU system an AP's BSP-heartbeat check
+holding parks other CPUs popped too; another CPU whose tick takes a lock the BSP held stops its own
+expiries and retries with it. On a multi-CPU system an AP's BSP-heartbeat check
 (`bsp_stall_check`) then reports the halted BSP as a stalled heartbeat once its grace window
 elapses, unless a TLB shootdown is pending: the check defers to one, and a shootdown naming the
 halted BSP ends in the IPI watchdog's `fatal` instead (described below) (see

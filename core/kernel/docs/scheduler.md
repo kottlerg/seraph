@@ -1592,7 +1592,7 @@ length of the syscall the target is in), and `schedule()` with its switch; there
 self-wake runs at the waker's syscall or interrupt exit. A timed wake adds the delay from its
 deadline to the timer's wake, which [thread-lifecycle-and-sleep.md § Timed-Wake
 Delay](thread-lifecycle-and-sleep.md#timed-wake-delay) states term by term, among them a carried
-park's retries, with no tick bound while its source's users keep the source busy. The bound holds
+park's retries, bounded by the parks carried ahead of it on its CPU. The bound holds
 for the CPU the wake's placement chose, which for an RT thread is one it outranks whenever an
 eligible CPU of the placement's window runs and queues only lower levels (§ Thread Assignment), the
 window holding every CPU in a boot of up to 128 CPUs (§ Load Balancing, "Scan windows"). An RT wake

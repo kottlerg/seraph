@@ -877,25 +877,23 @@ call, so a call's hold of memmgr's ledger lock is bounded whatever the region's 
 span's leaf PTEs and returns the intermediate page tables it leaves empty to that address space's
 PT growth budget (observable via `CAP_INFO_ASPACE_PT_BUDGET`; see
 [docs/capability-model.md](../../../docs/capability-model.md)
-§"Address-space and CSpace growth budgets") under a single coarse TLB shootdown (plus one span
-invalidation each time the cleared frames overflow the kernel's frame-map release batch); a table
-the span shares with the pages below it is returned by the call that clears the last of them.
-memmgr then cuts the span's chunks from the region's chunk table, returning each run on them to
-the free pool (see [`memory-pool.md`](memory-pool.md) §"Reclamation"), and lowers the region's
-length to the span's base; the call that cuts the last span removes the region and frees its
-table. A call that leaves part of the region marks it: the marked region takes no
-`EXTEND_REGION`, `SHRINK_REGION` or `DISCARD_RANGE` (each refuses it as no region), and the
-next call names the same `[va_base, len)`, which matches the marked region based at `va_base`
-whatever length it has been cut to. The caller sends the same request again until the reply's
-`data[0]` is 0; a repeat after an interrupted call that memmgr carried out goes on from where it
-stopped, or, once the region is gone, is refused with `INVALID_ARGUMENT`. The region
-occupies its own VA surface, so the span unmap touches only frames memmgr
-backed on fault; frames the caller mapped itself (e.g. `REQUEST_MEMORY_CAPS`
-grants) live on a disjoint surface and are untouched. The frames return to the
-pool as on `PROCESS_DIED`, so the all-RAM-accounted identity is unaffected.
-Unregistering an attachment (§ Label 28) detaches it: its own copies of pages
-return to the pool, its object's frames stay with the object, and its
-commitment is released.
+§"Address-space and CSpace growth budgets"), in 2 MiB pieces each closed by its own TLB shootdown
+(plus one invalidation each time the cleared frames overflow the kernel's frame-map release batch);
+a table the span shares with the pages below it is returned by the call that clears the last of
+them. memmgr then cuts the span's chunks from the region's chunk table, returning each run on them
+to the free pool (see [`memory-pool.md`](memory-pool.md) §"Reclamation"), and lowers the region's
+length to the span's base; the call that cuts the last span removes the region and frees its table.
+A call that leaves part of the region marks it: the marked region takes no `EXTEND_REGION`,
+`SHRINK_REGION` or `DISCARD_RANGE` (each refuses it as no region), and the next call names the same
+`[va_base, len)`, which matches the marked region based at `va_base` whatever length it has been cut
+to. The caller sends the same request again until the reply's `data[0]` is 0; a repeat after an
+interrupted call that memmgr carried out goes on from where it stopped, or, once the region is gone,
+is refused with `INVALID_ARGUMENT`. The region occupies its own VA surface, so the span unmap
+touches only frames memmgr backed on fault; frames the caller mapped itself (e.g.
+`REQUEST_MEMORY_CAPS` grants) live on a disjoint surface and are untouched. The frames return to the
+pool as on `PROCESS_DIED`, so the all-RAM-accounted identity is unaffected. Unregistering an
+attachment (§ Label 28) detaches it: its own copies of pages return to the pool, its object's frames
+stay with the object, and its commitment is released.
 
 **Reply (success):** `label` 0, `data[0]` the region's length left: 0 once the region is
 removed, otherwise the length the region keeps, the top of the span the next call takes.

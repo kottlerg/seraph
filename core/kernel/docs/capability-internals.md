@@ -519,12 +519,12 @@ owner sizes take them between batches: a dying `CSpace`'s release pass after eve
 leases and the release of its holds on them ([§ Body Arena](#body-arena)), an owner's death-observer
 chain after every `OBSERVER_BATCH_NODES` (64) nodes, an address space's frame release after every
 page table ([memory-internals.md](memory-internals.md) § Frame Map Table), and an Mmio object's
-mapping withdrawal after every mapping and every `SPILL_BATCH_CHUNKS` (64) spill chunks ([§ Mmio
-Mappings](#mmio-mappings)). A registry walk (`thread_registry::for_each`) and an IPC source's
-release of its waiters (`ipc::drain_in_batches`) take them between their batches, each batch one
-hold of its lock. Every context that calls `dealloc_object` allows a window, holding no lock and
-running where an interrupt may be taken with preemption disabled: a syscall and its epilogue, fault
-delivery between its park commit and its `schedule()`
+mapping withdrawal after every mapping, every 2 MiB piece of one, and every `SPILL_BATCH_CHUNKS`
+(64) spill chunks ([§ Mmio Mappings](#mmio-mappings)). A registry walk (`thread_registry::for_each`)
+and an IPC source's release of its waiters (`ipc::drain_in_batches`) take them between their
+batches, each batch one hold of its lock. Every context that calls `dealloc_object` allows a window,
+holding no lock and running where an interrupt may be taken with preemption disabled: a syscall and
+its epilogue, fault delivery between its park commit and its `schedule()`
 ([scheduling-internals.md](scheduling-internals.md) § `ThreadState` Transitions, "Voluntary-block
 window"), the end of an interrupt taken from user mode (§ Return Work there), and the idle thread's
 drain. A window between two teardowns exposes no partial state: the popped object is torn down whole
@@ -1119,17 +1119,18 @@ finding every record taken may each push a chunk, which costs a record or a chun
 harmless. `sys_mmio_map` records the mapping before it maps a page, and holds its pin on the object
 across both, so the teardown finds every page a call maps, a partial map included, and never sees a
 claimed record unfilled. The object's dealloc arm runs `withdraw_mappings`: for each record, inline
-and spilled, `AddressSpace::unmap_region_if_phys` clears, under `pt_lock`, each leaf that still maps
-the matching device page (a page the user has since remapped to other memory is left alone), then
-issues one TLB invalidation for the span on every CPU that runs the space, after the lock is
-released (plus one under the lock each time the span's cleared frames overflow the frame-map release
-batch; see [memory-internals.md § Frame Map Table](memory-internals.md#frame-map-table)); the device
-frames are never reallocated, so no frame reuse waits on the shootdown. The record's address-space
-reference is then released through `release_ref`, so an address space it was the last reference to
-goes to this CPU's deferred reclaim, as for a syscall pin: an Mmio object can be freed in place
-inside IPC delivery, where an address-space teardown must not run. Each spill chunk then returns to
-the arena that funded it. The records and chunks are as many as the owners' mappings, so the
-withdrawal takes the interrupts pending on its CPU between two records and after every
+and spilled, `AddressSpace::unmap_region_if_phys` walks the span in 2 MiB pieces, and for each
+clears, under `pt_lock`, each leaf that still maps the matching device page (a page the user has
+since remapped to other memory is left alone), then issues one TLB invalidation for the piece on
+every CPU that runs the space, after the lock is released (plus one under the lock each time the
+piece's cleared frames overflow the frame-map release batch; see [memory-internals.md § Frame Map
+Table](memory-internals.md#frame-map-table)); the device frames are never reallocated, so no frame
+reuse waits on the shootdown. The record's address-space reference is then released through
+`release_ref`, so an address space it was the last reference to goes to this CPU's deferred reclaim,
+as for a syscall pin: an Mmio object can be freed in place inside IPC delivery, where an
+address-space teardown must not run. Each spill chunk then returns to the arena that funded it. The
+records and chunks are as many as the owners' mappings, so the withdrawal takes the interrupts
+pending on its CPU between two records, between two pieces of one, and after every
 `SPILL_BATCH_CHUNKS` (64) chunks it returns (`interrupt_window`, with no lock held; [§
 Teardown](#teardown)).
 
@@ -1630,10 +1631,9 @@ slot's reference was the last one to a `Thread`, `CSpace`, or
 `AddressSpace`, the object goes to the CPU's deferred reclaim rather than
 being torn down in place — a teardown stops bound threads and waits on
 other CPUs' scheduling, which must not happen inside IPC delivery. Other
-types are freed in place; a Notification or `EventQueue` may first wait for
-the timer's in-flight wakeup batch (`sched::sleep_wakeups_quiesce`), a
-bounded wait that needs only that no IPC, scheduler, or sleep-list lock is
-held, as at every move's release. A capability whose
+types are freed in place; a Thread first waits for its timed park's expiry pin
+(`sched::expiry_pins_wait`), a bounded wait that needs only that no IPC,
+scheduler, or sleep-list lock is held, as at every move's release. A capability whose
 source and destination an ancestor's revoke both freed mid-transfer, or
 whose destination went with the receiver's `CSpace` (the sender then keeps
 it), is delivered as handle 0 (the permanently null slot); one that trips

@@ -27,6 +27,7 @@ pub mod ipc;
 pub mod klog;
 pub mod large_leaf;
 pub mod locked_windows;
+pub mod mapping_windows;
 pub mod memory_copy;
 pub mod memory_write;
 pub mod memory_zero;
@@ -559,6 +560,22 @@ pub fn run_all(ctx: &TestContext)
     run_test!(
         "memory_zero::zero_takes_interrupts",
         memory_zero::zero_takes_interrupts(ctx)
+    );
+    run_test!(
+        "mapping_windows::unmap_takes_interrupts",
+        mapping_windows::unmap_takes_interrupts(ctx)
+    );
+    run_test!(
+        "mapping_windows::map_takes_interrupts",
+        mapping_windows::map_takes_interrupts(ctx)
+    );
+    run_test!(
+        "mapping_windows::unmap_reclaim_takes_interrupts",
+        mapping_windows::unmap_reclaim_takes_interrupts(ctx)
+    );
+    run_test!(
+        "mapping_windows::protect_takes_interrupts",
+        mapping_windows::protect_takes_interrupts(ctx)
     );
 
     // ── Kernel write of a Memory cap's pages (SYS_MEMORY_WRITE) ───────────────

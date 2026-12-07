@@ -1071,7 +1071,7 @@ pub fn sys_cap_create_cspace(tf: UserFrame) -> Result<u64, SyscallError>
 )]
 #[expect(
     clippy::large_stack_frames,
-    reason = "the `ThreadControlBlock` value (1128 B, a 576 B `Message` in it) written into the \
+    reason = "the `ThreadControlBlock` value (over 1 KiB, a 576 B `Message` in it) written into the \
               new thread's slot, with its `Message::default()`; on the 16 KiB kernel stack of \
               the calling thread"
 )]
@@ -1378,7 +1378,6 @@ pub fn sys_cap_create_thread(tf: UserFrame) -> Result<u64, SyscallError>
                 ipc_buffer: 0,
                 wakeup_value: 0,
                 wakeup_tag: 0,
-                timed_out: false,
                 iopb: core::ptr::null_mut(),
                 blocked_on_object: core::ptr::null_mut(),
                 thread_id: alloc_thread_id(),
@@ -1388,7 +1387,8 @@ pub fn sys_cap_create_thread(tf: UserFrame) -> Result<u64, SyscallError>
                 exit_reason: 0,
                 sleep_deadline: core::sync::atomic::AtomicU64::new(0),
                 sleep_node: crate::sched::deadline_heap::DeadlineNode::new(),
-                sleep_expiry: crate::sched::thread::SleepExpiry::EMPTY,
+                expiry_pins: core::sync::atomic::AtomicU32::new(0),
+                expiry_carry: crate::sched::thread::ExpiryCarry::EMPTY,
                 extended: crate::sched::thread::ExtendedState::from_raw(extended_area),
                 registry: crate::sched::registry_list::RegistryLinks::new(),
                 idle_halts_mark_cpu: core::sync::atomic::AtomicU32::new(

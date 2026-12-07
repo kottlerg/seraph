@@ -23,7 +23,7 @@ invariants.
 | Doc | Owns |
 |---|---|
 | [scheduling-internals.md](scheduling-internals.md) | Lock hierarchy, cross-CPU TCB ownership table, wake protocol, BSP boot transient, IPI taxonomy, atomic ordering pairings. |
-| **This document** | Sleep-list invariants, storage, and BSP-servicing model (including the timed-source quiesce); `timed_out` cross-CPU protocol; `sys_thread_start` / `sys_thread_stop` / `sys_exit` / `sys_aspace_exit` state-machine table and the stop protocol (`commit_cancelling_park`); the upcall cancel-and-wake protocol (`cancel_for_upcall`); the address-space hold and release protocol (`hold_space`, `release_space`); `dealloc_object(Thread)` cross-CPU drain protocol; the `BlockedOnReply` reply-slot claim protocol (every publisher and claimant of `reply_tcb`). |
+| **This document** | Sleep-list invariants, storage, and BSP-servicing model (including the bounded expiry of a timed park and its TCB pin); `sys_thread_start` / `sys_thread_stop` / `sys_exit` / `sys_aspace_exit` state-machine table and the stop protocol (`commit_cancelling_park`); the upcall cancel-and-wake protocol (`cancel_for_upcall`); the address-space hold and release protocol (`hold_space`, `release_space`); `dealloc_object(Thread)` cross-CPU drain protocol; the `BlockedOnReply` reply-slot claim protocol (every publisher and claimant of `reply_tcb`). |
 | [scheduler.md](scheduler.md) | Scheduling algorithm (priority, FIFO, slice, affinity, idle role). |
 | [ipc-internals.md](ipc-internals.md) | IPC primitive object layouts and syscall paths. |
 
@@ -35,12 +35,14 @@ In scope (this document is the authoritative reference consulted before any chan
 touches these):
 
 - `core/kernel/src/sched/mod.rs` — `sleep_list_add`, `sleep_list_remove`, `sleep_check_wakeups`,
-  `sleep_wakeups_quiesce`, `sleep_deadline_after_ms`, `commit_cancelling_park`,
+  `expiry_pins_wait`, `EXPIRY_CARRY`, `sleep_deadline_after_ms`, `commit_cancelling_park`,
   `commit_start`, `with_held_frame`, `post_death_notification`, `commit_state`, `commit_resident`,
   `exit_current`, `wait_until_off_cpu` (drain steps 8-9),
   `stop_threads_bound_to`, `select_target_cpu_excluding`, `prod_remote_cpu`, `pin_thread_aspace`.
 - `core/kernel/src/sched/deadline_heap.rs` — `DeadlineHeap`, `DeadlineNode`, the sleep list's
   storage.
+- `core/kernel/src/sched/expiry_carry.rs` — `CarryQueue`, `CarryLink`, the timer's queue of
+  carried expiries (Sleep List Invariant 6).
 - `core/kernel/src/sched/hold.rs` — `HoldState`, `HoldMark`, the hold decisions, `hold_space`,
   `release_space` (§ Address-Space Hold), and the hold diverts they drive in `enqueue_and_wake` and
   `schedule()`'s requeue (`core/kernel/src/sched/mod.rs`).
@@ -69,10 +71,8 @@ touches these):
   `endpoint_reply` (`reply_tcb` publish and claim).
 - `core/kernel/src/cap/object.rs` — `dealloc_thread` (the `ObjectType::Thread` arm of
   `dealloc_object_one`), `push_deferred_reclaim`, `drain_deferred_reclaim` (§ Self-teardown), the
-  sleep-list removal and timer quiesce in the Notification and EventQueue arms of
-  `dealloc_object_one`, and the sleep-list removal in its
-  Endpoint arm's queue drains (no quiesce: the timer's endpoint and wait-set arms hold no pop-time
-  source pointer, invariant 6).
+  sleep-list removal in the Notification, EventQueue and Endpoint arms' queue drains of
+  `dealloc_object_one` (no timer wait: no expiry snapshot holds a source pointer, invariant 9).
 - The fault handlers in `core/kernel/src/arch/{x86_64/idt.rs,riscv64/interrupts.rs}` that drive
   thread-fault exits (fault → `Exited` transition).
 
@@ -83,19 +83,22 @@ touches these):
 The sleep list is a single global min-heap of tick deadlines (`sched::deadline_heap`), threaded
 through the waiting TCBs' `sleep_node` fields, so it holds one entry per thread and preallocates
 nothing. A TCB is on the list after `sleep_list_add` linked its node with a non-zero
-`sleep_deadline`. The BSP timer tick pops the expired minimum entries under `SLEEP_LIST_LOCK`,
-at most `SLEEP_WAKE_BATCH` (64) of them, releases the lock, and arbitrates wake claims against
-concurrent IPC sources: via the relevant source IPC lock for a Notification or EventQueue wait,
-through the park cancel (`cancel_for_timeout`) for a timed endpoint call or receive or wait-set
-wait, and at the pop for a plain sleep (`sys_thread_sleep`, which has no source). Entries past the
-batch stay listed, expired, and the next ticks pop them, earliest first, so the tick masks
-interrupts for one batch of pops and claims whatever the number of deadlines callers set to expire
-together, and a due wake waits one tick for each full batch ahead of it in deadline order.
+`sleep_deadline`. The BSP timer tick pops the expired minimum entries under `SLEEP_LIST_LOCK`, at
+most `SLEEP_WAKE_BATCH` (64) of them, releases the lock, and resolves each popped entry: at the pop
+for a plain sleep (`sys_thread_sleep`, which has no source), and through the park cancel
+(`cancel_for_timeout`) for every timed IPC park (an endpoint call or receive, a wait-set wait, a
+notification wait, an event-queue receive). Entries past the batch stay listed, expired, and the
+next ticks pop them, earliest first. A timed IPC park whose source stays busy is carried to a later
+tick (invariant 6), and each tick retries at most `CARRY_RETRIES_PER_TICK` (64) carried expiries
+besides its pop. So the tick masks interrupts for at most `2 * SLEEP_WAKE_BATCH` expiries, whatever
+the number of deadlines callers set to expire together and however many expiries are carried, and a
+due wake waits one tick for each full batch ahead of it in deadline order; carried expiries take no
+part of the batch.
 
 The list is one global heap rather than one per CPU. A per-CPU structure would add no capacity, the
-heap already has none to exhaust, and would split the dispatch sequence of invariant 9 and the
-single-batch timer of invariant 5 across CPUs. One heap keeps both, and the pop costs one heap
-operation per expired entry, not a scan of every entry.
+heap already has none to exhaust, and would split the single-batch timer of invariant 5 across
+CPUs. One heap keeps it, and the pop costs one heap operation per expired entry, not a scan of
+every entry.
 
 **Invariants the sleep list MUST hold:**
 
@@ -132,26 +135,22 @@ operation per expired entry, not a scan of every entry.
    simplification, not an oversight.
 
 6. **Snapshot-then-claim arbitration.** The timer pops the entries whose deadline has passed, up to
-   its batch, under `SLEEP_LIST_LOCK`, snapshotting each entry's
-   `(ipc_state, blocked_on_object, park_seq)` into its TCB's `sleep_expiry`, linking it into the
-   batch through that field, and clearing its `sleep_deadline`; it releases the lock, then
-   dispatches on the snapshots. A TCB is in at most one batch, and batches run one at a time on
-   CPU0, so nothing else writes a `sleep_expiry`:
+   its batch, under `SLEEP_LIST_LOCK`, appending each entry's snapshot `(tcb, ipc_state, park_seq)`
+   to the tick's batch (`SLEEP_BATCH`) and clearing its `sleep_deadline`; it releases the lock,
+   retries carried expiries (below), then resolves the batch in order. The batch and the carry
+   queue are reached only by the BSP's non-reentrant timer path. A snapshot holds no source
+   pointer, so a thread's carried park and a later popped one never touch each other:
    - `None` (plain sleep): claimed at the pop — `wake_in_flight = 1` under `SLEEP_LIST_LOCK` — since
-     no other waker competes.
-   - `BlockedOnNotification` / `BlockedOnEventQueue`: take the source lock; claim iff the TCB is
-     still in the source's waiter queue and its `park_seq` still equals the snapshot. The generation
-     check rejects a later wait of the same thread on the same source (a sender claimed the popped
-     park and the thread queued again before the timer took the lock): the TCB is queued again, but
-     `park_seq` advanced at that park's commit, which runs under the same source lock. Membership
-     is the TCB's `ipc_wait_queue` tag (the TCB outlives the batch, invariant 9); the TCB is written
-     only once the claim is won.
-   - `BlockedOnSend` / `BlockedOnRecv` / `BlockedOnReply` / `BlockedOnWaitSet`: expire the park
-     through `syscall::thread::cancel_for_timeout`, the park cancel a stop or an upcall makes, with
-     the snapshot as its gate. It never uses the pop-time `blocked_on_object`: it re-reads the
-     binding under the TCB's `sched_lock` and reaches the source (the endpoint's or wait set's
-     lock, or the server's `reply_tcb`) through that re-read, as a stop does. A receive or
-     wait-set park is claimed only while `ipc_state` and `park_seq` equal the snapshot; a call is
+     no other waker competes, and woken in the same tick.
+   - `BlockedOnNotification` / `BlockedOnEventQueue` / `BlockedOnSend` / `BlockedOnRecv` /
+     `BlockedOnReply` / `BlockedOnWaitSet`: expire the park through
+     `syscall::thread::cancel_for_timeout`, the park cancel a stop or an upcall makes, with the
+     snapshot as its gate. It never uses the pop-time `blocked_on_object`: it re-reads the binding
+     under the TCB's `sched_lock` and reaches the source (the notification's, event queue's,
+     endpoint's or wait set's lock, or the server's `reply_tcb`) through that re-read, as a stop
+     does. A notification, event-queue, receive or wait-set park is claimed only while
+     `ipc_state` and `park_seq` equal the snapshot (the generation check rejects a later wait of
+     the same thread on the same source, whose commit advanced `park_seq`); a call is
      claimed while it is in the send or reply park of the snapshot's call episode
      (`thread::call_episode`: a park commit advances `park_seq` to the next even value, the reply
      rebind sets its low bit), since its one entry bounds both parks. That rebind is the one write
@@ -163,8 +162,32 @@ operation per expired entry, not a scan of every entry.
      receive rebinds to its reply park between the cancel's first hold and its source lock loses
      the send arm and is claimed by a second pass on the reply arm. A won claim stamps the park
      `PARK_DISPOSITION_TIMED_OUT` and sets `wake_in_flight` in the claim's hold; the timer then
-     wakes the thread, whose syscall returns `WouldBlock`.
+     wakes the thread, whose syscall consumes the stamp (`consume_park_cancel`, or the call's own
+     disposition read) and returns what its timeout returns: `WouldBlock`, or for
+     `SYS_NOTIFICATION_WAIT` success with no bits.
    - any other binding: never claimed and never dereferenced (invariant 2 makes it unreachable).
+
+   The tick holds interrupts disabled, and the cancel's source lock is taken under the TCB's
+   `sched_lock`, against the lock order, so it is only try-locked (`ipc::lock_bound_source`), and a
+   try-lock fails whenever any ticket on the source is outstanding. The timer's cancel therefore
+   tries at most `TIMER_SOURCE_TRIES` (8) times (`ipc::lock_bound_source_bounded`). The cancel's
+   second pass, after a send park's rebind to its reply park, claims only a reply park, which takes
+   no source lock, so one expiry makes at most those tries per tick. When every try meets a busy
+   source it claims nothing (`CancelOutcome::Contended`), and the expiry is carried, still popped
+   and pinned (invariant 9): its snapshot goes into the TCB's `expiry_carry`, and the TCB joins the
+   timer's carry queue (`sched::expiry_carry`, the static `EXPIRY_CARRY`), a FIFO linked through
+   that field, so it has no capacity to fill. Each tick, after its pop and before resolving the
+   batch, retries at most `CARRY_RETRIES_PER_TICK` (64) carried expiries from the queue's head and
+   puts one still contended back at its tail, so a carried expiry is retried within `ceil(n / 64)`
+   ticks of its last try, `n` being the queue's length, and carried expiries never displace new
+   pops. A thread already queued when a later park of it is carried holds an earlier park that is no
+   longer the thread's, whose retry could only lose: its snapshot is replaced, and its pin dropped.
+   A carried park is not listed again: a popped park stays unlisted until it is resolved, so the
+   claimers' lock-free read of a 0 deadline and the reply rebind's rule above still hold. A retry
+   that finds the binding moved loses, and the park's claimant owns the episode. One tick's work is
+   so bounded whatever userspace does to a source. The queue is one FIFO for every source, so a
+   source that userspace keeps busy, through the parks it carries, delays the retry of other
+   sources' carried parks, by at most `ceil(n / 64)` ticks each; it never delays a new pop.
 
 7. **Every waiter claim removes the entry under the source lock.** A notification or event queue
    keeps its blocked threads in a FIFO (`WaitQueue`, as a wait set does), and a waiter is
@@ -191,10 +214,10 @@ operation per expired entry, not a scan of every entry.
    park, before releasing the source lock, so no waker can claim the TCB before its entry exists,
    and the syscall never locks the source again once the caller is claimable (the syscall drops its
    capability pin before it parks, so a later lock could reach a source freed by a concurrent
-   last-cap delete). An entry armed after a claim would outlive the wait it timed and hijack the
-   TCB's next unrelated `notification_wait` / `event_recv`, delivering `wakeup_value = 0` instead
-   of real bits or payload. `endpoint_call`'s rendezvous path parks the caller on the server's
-   `reply_tcb`, which a stop of the caller can claim without the endpoint lock, so it stores the
+   last-cap delete). An entry armed after a claim would outlive the wait it timed, against
+   invariant 3, and stay listed into the TCB's next unrelated wait. `endpoint_call`'s rendezvous
+   path parks the caller on the server's `reply_tcb`, which a stop of the caller can claim without
+   the endpoint lock, so it stores the
    deadline before it publishes `reply_tcb` (the Release carries it to every claimant, which clears
    it with its claim) and calls `sleep_list_add` after the commit, in the bind: still under the
    endpoint lock when the call took the server under it, and under no lock on the local claim of a
@@ -205,60 +228,24 @@ operation per expired entry, not a scan of every entry.
    record, whose claim clears it, and calls `sleep_list_add` after the commit
    ([ipc-internals.md](ipc-internals.md) § Wait Queues).
 
-9. **A source or TCB outlives every batch that popped it.** The timer's arms use the pop-time
-   source and TCB pointers, which hold no reference. A batch advances `TIMER_DISPATCH_SEQ` to odd
-   under `SLEEP_LIST_LOCK` when its pop takes an entry, and back to even (Release) after its last
-   claim. The Notification and EventQueue dealloc arms, after claiming every queued waiter
-   (invariant 7), and the Thread arm, after its entry removal and IPC unlink (drain step 11), call
-   `sleep_wakeups_quiesce` before the free: it takes and releases `SLEEP_LIST_LOCK`, which orders
-   it after every pop that could have taken the object, reads the sequence with Acquire (so an even
-   value orders the last batch's accesses before the free), and if it is odd spins (interrupts
-   enabled, preemption disabled; spin site `dealloc:timer-dispatch`) until it changes. No later
-   batch can snapshot the object, since no entry naming it remains.
-
----
-
-## `timed_out` Cross-CPU Protocol
-
-`tcb.timed_out: bool` is a single-cell out-of-band marker that distinguishes "data-delivered wake"
-from "timeout wake" for IPC primitives whose payload may itself be zero (notably `sys_event_recv`,
-contrast `sys_notification_wait` whose `wakeup_value == 0` is unambiguous because
-`notification_send` rejects zero-bit sends).
-
-**Invariants:**
-
-1. **`timed_out` is in the IPC blocking field group** per
-   [scheduling-internals.md § Cross-CPU TCB Ownership](scheduling-internals.md#cross-cpu-tcb-ownership).
-   Cross-CPU writers MUST hold the matching source IPC lock at the moment of write. Today the only
-   writer is `sleep_check_wakeups`'s `BlockedOnEventQueue` arm under `eq.lock`; this is correct.
-
-2. **Reader is the resuming syscall.** After `schedule()` returns, the resuming syscall (currently
-   `sys_event_recv` only) reads-and-clears `timed_out` and `wakeup_value` as a pair. The reader is
-   single-CPU (the resuming CPU is `current_tcb`'s CPU); no lock required. Both fields MUST be
-   cleared by the reader before the syscall returns, so a subsequent `sys_event_recv` on the same
-   TCB starts from a clean slate.
-
-3. **Mutual exclusion of payload paths.** Of the wakes that deposit a result, exactly one occurs
-   after a timed wait blocks (a cancellation, invariant 4, deposits none):
-   - `event_queue_post` claims the waiter under `eq.lock` (removing its sleep-list entry), writes
-     `wakeup_value = payload`, releases `eq.lock`, and then calls `enqueue_and_wake`, which writes
-     the state. `timed_out` remains `false`.
-   - `sleep_check_wakeups` BlockedOnEventQueue arm claims the waiter under `eq.lock`, writes
-     `wakeup_value = 0` and `timed_out = true`, releases `eq.lock`, and then calls
-     `enqueue_and_wake`.
-
-   The removal of the TCB from `eq`'s waiter queue under `eq.lock` (with the timer's `park_seq`
-   check, Sleep List Invariant 6) ensures exactly one of these paths fires per park. The reader can
-   then trust that `timed_out == true` ⇔ "no payload" and `timed_out == false` ⇔ "wakeup_value is
-   the payload" (which may legitimately be zero).
-
-4. **No third writer.** The cancellers — `cancel_ipc_block` and the queue's destruction
-   (`event_queue_drop`) — MUST NOT touch `timed_out`. A cancelled wait returns `Interrupted`, not
-   "timed out": the canceller stamps the park episode `INTERRUPTED` at its waiter claim, and the
-   resuming syscall consumes that disposition *before* the `timed_out`/`wakeup_value` read (clearing
-   both in the interrupted branch — see
-   [ipc-internals.md § Park Dispositions and Episodes](ipc-internals.md#park-dispositions-and-episodes)).
-   Additional writers would race the reader and break the mutual-exclusion invariant.
+9. **A TCB outlives every expiry that popped it; a source needs no such wait.** A snapshot holds the
+   TCB's pointer, with no reference, possibly across ticks (invariant 6). The pop of a timed IPC
+   park increments the TCB's `expiry_pins` under `SLEEP_LIST_LOCK`, before its Release clear of the
+   deadline, and the expiry decrements it (Release) after its last access to the TCB, whichever tick
+   resolves it, or, for a carried expiry that a later carried park of the same thread replaces, at
+   the replacement (invariant 6). The pin also keeps allocated the TCB's `expiry_carry`, which holds
+   a carried expiry's snapshot and queue link. A plain sleeper takes no pin: its `wake_in_flight`
+   claim at the pop holds the dealloc at its wake-in-flight gate until the same tick's wake. The
+   Thread dealloc arm, after its entry removal and IPC unlink (drain step 11), calls
+   `expiry_pins_wait` before the free: it reads the count with Acquire (a pin the pop took before
+   the removal is visible, the removal having read the deadline or taken the lock after it, and a 0
+   orders the last expiry's accesses before the free), and while it is non-zero spins (interrupts
+   enabled, preemption disabled; spin site `dealloc:expiry-pins`). No later pop can pin the thread,
+   since its entry is gone and it never parks again. A source needs no wait: the expiry reaches it
+   only through the binding, re-read under the TCB's `sched_lock`, which names a source not yet
+   freed (the source's teardown wakes each queued waiter, clearing its binding, before the free;
+   `ipc::lock_bound_source`), so the Notification and EventQueue deallocs free once their drain is
+   done.
 
 ---
 
@@ -290,7 +277,7 @@ the handler uses for the target's `state` write.
 | `sys_aspace_exit` (self) | `*` | `Exited` | running CPU = current CPU | `record_aspace_end` (the address space's terminal end, first end wins, under its `death_lock`, which also snapshots its observers when this end is the space's first), `exit_current(self, encode_exit_code(code))`, `post_death_notification`, `post_aspace_death_notification` to the snapshotted observers, then `schedule(Requeue::IfRunnable)`. A refusal means the thread was already torn down: an object-teardown stop recorded `EXIT_KILLED`, or a `dealloc_object(Thread)` committed `Exited`; the post still carries this path's own reason. |
 | arch fault handler (page fault, GP fault, etc.) | `*` | `Exited` | trapping CPU = current CPU | As for `sys_exit`, with reason `EXIT_FAULT_BASE + vector` (x86-64) or `EXIT_FAULT_BASE + cause` (riscv64), plus the address space's end record (`record_aspace_end`, which also snapshots its observers when the fault is the space's first end, so a later end posts none) before `exit_current`, so a reader that sees the thread `Exited` reads the space's end too, and a `post_aspace_death_notification` to the snapshotted observers after `post_death_notification`, before `schedule(Requeue::IfRunnable)`. Not on x86-64 `#DF`, `#MC`, or a hardware NMI that finds no watchdog backtrace request pending: those halt the trapping CPU whatever ring they interrupt and commit no transition. |
 | `sched::run_limit::terminate` (unhandled run-limit fault) | `*` | `Exited` | trapping CPU = current CPU | As for the arch fault handler row, with reason `EXIT_RUN_LIMIT` (`EXIT_FAULT_BASE + 0x100`), which names no vector or cause. |
-| `dealloc_object(Thread)` (caller ≠ tcb) | `*` | `Exited` | calling CPU (refcount → 0) | `commit_cancelling_park(tcb, Exited, None)`: cancels any park under its source's lock first, so the thread leaves every wait queue before the mark, then under `(*tcb).sched_lock` (outer) and its `resident_cpu`'s scheduler.lock writes `state = Exited` unless a park was made since (then it cancels that one too), removes the run-queue link from that CPU's queue, releases both. After release: unconditionally spins until `resident_cpu`'s `sched.current` is not `tcb`, then unconditionally on `tcb.context_saved == 1`, then the server-side reply claim and the reply-bound client wake, sleep-list removal, source-IPC unlink, fault-handler release, wake-in-flight gate and timer quiesce, registry unlink, and free. See Drain Protocol below. |
+| `dealloc_object(Thread)` (caller ≠ tcb) | `*` | `Exited` | calling CPU (refcount → 0) | `commit_cancelling_park(tcb, Exited, None)`: cancels any park under its source's lock first, so the thread leaves every wait queue before the mark, then under `(*tcb).sched_lock` (outer) and its `resident_cpu`'s scheduler.lock writes `state = Exited` unless a park was made since (then it cancels that one too), removes the run-queue link from that CPU's queue, releases both. After release: unconditionally spins until `resident_cpu`'s `sched.current` is not `tcb`, then unconditionally on `tcb.context_saved == 1`, then the server-side reply claim and the reply-bound client wake, sleep-list removal, source-IPC unlink, fault-handler release, wake-in-flight gate and expiry-pin wait, registry unlink, and free. See Drain Protocol below. |
 | `dealloc_object(Thread)` (caller == tcb, self-teardown) | `Running` | `Exited` | calling CPU = running CPU | A thread deleting the last capability to its own `Thread` object cannot run the post-release scan (its CPU's `current == tcb` never clears from within the spin). Marks Exited + drains run queues only, queues the object on this CPU's deferred-reclaim stack, and returns; the syscall epilogue reschedules and the free completes off-CPU. See [Self-teardown](#self-teardown-the-caller-is-the-freed-thread) below. |
 | `dealloc_object(CSpaceObj)` / `dealloc_object(AddressSpace)` — bound-thread stop (`stop_threads_bound_to`) | `*` | `Exited` | calling CPU (object refcount → 0) | For every registered thread bound to the dying object: `commit_cancelling_park(tcb, Exited, Some(EXIT_KILLED))` — `cancel_ipc_block` if `Blocked`, then the `Exited` commit with `EXIT_KILLED` recorded in the same hold, retried while `park_seq` changed (a commit refused because the thread exited on its own meanwhile writes neither, and that thread still posts its own reason — no death walk posts `EXIT_KILLED`; an observer bound after the stop receives it through the bind); each running CPU is prodded inside the registry walk, under the registry lock, and the caller spins until no other CPU has a bound thread as `current` (and, for an `AddressSpace`, until `active_cpus` is empty). The thread is stopped, not freed: its object waits for its own last cap. If the caller's own thread is stopped — bound here, or by a concurrent teardown — nothing is freed: the object goes onto this CPU's deferred-reclaim stack (as in the self-teardown row) and the epilogue schedules the thread away. See [scheduling-internals.md § Thread Registry](scheduling-internals.md#thread-registry). |
 | `sys_aspace_hold` | `Ready` | `Stopped` (marked `Stopped`) | calling CPU | `hold_space`'s registry walk: under the thread's `sched_lock`, then its resident CPU's scheduler lock, the `Stopped` commit with the run-queue drain (`stop_ready_resident`). A `Running` or `Blocked` thread is only marked `Pending` under its `sched_lock`; its state is not written. See § Address-Space Hold. |
@@ -460,8 +447,9 @@ stated explicitly.
     the endpoint it held, if any, as step 13 releases a binding's: a
     FAULT_REPLY_REDIRECT reply stores it before the wake that clears
     wake_in_flight, so only after the gate is it final. Then
-    sleep_wakeups_quiesce(): a timer batch that popped tcb keeps its pointer
-    until the batch ends (Sleep List Invariant 9).
+    expiry_pins_wait(tcb): a timer expiry that popped one of tcb's timed
+    parks keeps its pointer, pinned, until it resolves, possibly ticks later
+    (Sleep List Invariant 9).
 15. (x86_64 only) Release IOPB if bound.
 16. Unregister tcb from the live-thread registry.
 17. Poison: tcb.magic = 0; tcb.priority = 0xFF.
@@ -786,10 +774,10 @@ invariants common with the global wake protocol (`non_empty`, `context_saved`,
 
 | Atomic / field | Set ordering | Read ordering | Pairing rationale |
 |---|---|---|---|
-| `tcb.timed_out` (bool, plain field) | non-atomic store under `eq.lock` (timer `BlockedOnEventQueue` arm); cleared by the resuming syscall | non-atomic load by resuming syscall on the same CPU | Single-writer per park (eq.lock excludes any concurrent payload-delivery write); reader is local CPU after `schedule()` returns. No atomic required because the source IPC lock provides mutual exclusion at the write side and the `Blocked → Ready` commit, which `enqueue_and_wake` makes under the waiter's `sched_lock` and the run-queue lock after `eq.lock` is released, provides the happens-before edge to the reader through the run-queue Release / dispatch Acquire pairing. |
 | `tcb.sleep_deadline` (`AtomicU64`) | Relaxed store of the deadline by the parker before `sleep_list_add` (plain sleep: before the park commit; timed IPC wait: under the source lock; a receive parked in its CPU's parked-receiver slot: under no lock, before it publishes the record, whose claim clears it; a rendezvous `SYS_IPC_CALL`: in its bind, under ep.lock or, on the local claim of a slot-parked receiver, no lock, before its Release publish of the server's `reply_tcb`, which carries it to every claimant of that binding, Sleep List Invariant 8); store or `swap` of 0 only under `SLEEP_LIST_LOCK` (the timer pop's Release store, `sleep_list_remove`'s Relaxed `swap`), except a parker's own rollback of a deadline it never listed | Relaxed loads under `SLEEP_LIST_LOCK` (pop, add, remove — the load-bearing observations); Acquire loads under the source lock or the caller's `sched_lock` (`ipc::cancel_timed_entry` and the reply rebind's check, Sleep List Invariants 6 and 7), so a 0 the pop stored orders the pop's binding snapshot before the reader's writes to the binding; Relaxed loads by the softlockup watchdog (diagnostic) under `SLEEP_LIST_LOCK` (sleep-list dump) or the thread's try-locked `sched_lock` (owed-wake scan, registry dump) | The locks order every load-bearing access; the atomic type makes the prechecks, which race the pop's clear, well defined, and the pop's Release clear pairs with their Acquire. A precheck that reads a stale non-zero value calls a `sleep_list_remove` that finds nothing. |
-| `tcb.park_seq` (`AtomicU32`) | Relaxed write under `(*tcb).sched_lock` by every commit that publishes a `Blocked` binding: `commit_blocked_under_local_lock` advances it to the next even value, `commit_reply_rebind_under_local_lock` sets its low bit, so the send and reply parks of one call share a `call_episode` (Sleep List Invariant 6); the IPC parks commit under their source lock too | Relaxed loads: under `(*tcb).sched_lock` (`commit_cancelling_park`'s snapshot, the commit's re-read inside its lock hold, and `cancel_ipc_block`'s source-arm claim gate in all five source arms, `ipc::lock_bound_source`, Lock Hierarchy rule 7 of scheduling-internals.md, and a fault-handler binder's snapshot and queued-arm claim gate, `ipc::fault::redeliver_in_flight`); under `SLEEP_LIST_LOCK` (the timer pop's snapshot, while the popped park is still committed); under the source lock (the timer's notification and event-queue claim, Sleep List Invariant 6) | Each reader holds a lock that orders it against the writes it compares: `sched_lock` for the stop protocol (`commit_cancelling_park`, and `cancel_ipc_block`'s entry snapshot and its source-arm gate, which re-reads the binding under `sched_lock` before it try-locks the source), and for the timer claim the source lock under which the waiter-queue entry and the park commit of the same park (or its `commit_reply_rebind_under_local_lock` rebind) are published. |
-| `TIMER_DISPATCH_SEQ` (`AtomicU64`) | Relaxed `fetch_add` to odd under `SLEEP_LIST_LOCK` by a pop that took an entry; Release `fetch_add` to even after that batch's last claim | Acquire load under `SLEEP_LIST_LOCK`, then Acquire loads in the spin, by `sleep_wakeups_quiesce` | The lock orders the quiescer after the pops it must wait for; the Release/Acquire pair orders the batch's last access to the popped source or TCB before the quiescer's free, whether the quiescer returns at once or after the spin (Sleep List Invariant 9). |
+| `tcb.park_seq` (`AtomicU32`) | Relaxed write under `(*tcb).sched_lock` by every commit that publishes a `Blocked` binding: `commit_blocked_under_local_lock` advances it to the next even value, `commit_reply_rebind_under_local_lock` sets its low bit, so the send and reply parks of one call share a `call_episode` (Sleep List Invariant 6); the IPC parks commit under their source lock too | Relaxed loads: under `(*tcb).sched_lock` (`commit_cancelling_park`'s snapshot, the commit's re-read inside its lock hold, and `cancel_ipc_block`'s source-arm claim gate in all five source arms, `ipc::lock_bound_source`, Lock Hierarchy rule 7 of scheduling-internals.md, and a fault-handler binder's snapshot and queued-arm claim gate, `ipc::fault::redeliver_in_flight`); under `SLEEP_LIST_LOCK` (the timer pop's snapshot, while the popped park is still committed) | Each reader holds a lock that orders it against the writes it compares: `sched_lock` for the stop protocol (`commit_cancelling_park`, and `cancel_ipc_block`'s entry snapshot and its source-arm gate, which re-reads the binding under `sched_lock` before it try-locks the source), and for the timer's expiry, whose `cancel_for_timeout` re-reads it under `sched_lock` the same way before it compares it with the pop's snapshot (Sleep List Invariant 6). |
+| `tcb.expiry_pins` (`AtomicU32`) | Relaxed `fetch_add` under `SLEEP_LIST_LOCK` by the pop of a timed IPC park, before its Release clear of `sleep_deadline`; Release `fetch_sub` by the expiry after its last access to the TCB, in whichever tick resolves it, or by the carry that replaces a queued thread's earlier snapshot | Acquire loads by `expiry_pins_wait` (the Thread dealloc, after its entry removal) | The pop's increment precedes its Release clear of the deadline under the lock, and the dealloc's removal reads that deadline or takes that lock after the pop, so the dealloc sees every pin taken before the removal; the Release/Acquire pair orders the expiry's last access to the TCB before the free (Sleep List Invariant 9). |
+| `tcb.expiry_carry` (plain fields) | The BSP timer path alone (`sleep_check_wakeups`: the carry of a contended expiry, the carry queue's push and pop) | The same path | No other path reaches it, and that path is non-reentrant on one CPU, so it needs no atomic; a queued TCB holds an expiry pin, whose Release drop follows the path's last access, so the TCB is not freed under it (Sleep List Invariant 9). |
 | `tcb.state` (enum, plain field) | non-atomic store under the TCB's own `(*tcb).sched_lock`, except `sched::enter`'s boot dispatch of init, which holds no lock (no other thread exists yet, and the idle APs reach CPU 0's scheduler only through the load balancer, which never touches init's `state`): alone in `commit_blocked_under_local_lock`, `commit_suspended_start`, `enqueue_and_wake`, `enqueue_ready_thread`, and `schedule()`'s requeue and dispatch flips; held outer of one CPU's scheduler.lock in `commit_resident` (behind `commit_state`, `commit_start`, `commit_cancelling_park`, the commit `dealloc_object(Thread)` runs, and `exit_current`), and of every CPU's in its fallback `commit_all_locks` | under `(*tcb).sched_lock` (dispatch flip, commits, wakes); `schedule()`'s dequeue skip-loop confirms `Stopped`/`Exited` under a CPU's run-queue lock, and `sys_thread_stop`'s drain spin under the target's `sched_lock`; unlocked non-atomic loads that race the stores: the lifecycle syscalls' prechecks (`sys_thread_start`, `sys_thread_stop`), each re-decided under the commit; the other unlocked reads are the exceptions [scheduling-internals.md § Cross-CPU TCB Ownership](scheduling-internals.md#cross-cpu-tcb-ownership) lists | The state field is in the Scheduling field group per [scheduling-internals.md § Cross-CPU TCB Ownership](scheduling-internals.md#cross-cpu-tcb-ownership). `(*tcb).sched_lock` serializes every store after boot. The additional hold of the resident CPU's scheduler lock on the `Stopped`/`Exited` writes of a thread a run queue may link (every one but `commit_suspended_start`'s, whose `Created` target no queue links and which takes no CPU lock) is what makes those states visible to that CPU's run-queue-locked skip check. |
 | `tcb.priority` (u8, plain field) | non-atomic store by `sys_thread_set_priority` under `(*tcb).sched_lock` | non-atomic loads, each under the TCB's own `(*tcb).sched_lock`: `commit_state` (sched_lock held outer of its resident-CPU hold) and the `commit_resident` body behind it, which `commit_cancelling_park` runs for `dealloc_object(Thread)`, `migrate_ready_thread`, `enqueue_and_wake`, `enqueue_ready_thread`, `schedule()`'s requeue arm, `schedule()`'s deferred-dispatch re-link and dispatch flip (under `next.sched_lock`), its same-thread re-mark (under `current.sched_lock`), and the wake preemption's re-record of a stale level (`sched::preempt_outranked`, under the running thread's), the last three recording the running level in `PerCpuScheduler::current_level`, and `sched::wake_passing`'s reservation of a passed thread, whose read the direct switch to it records as the dispatch's first level (`PerCpuScheduler::record_direct_pass`, under the CPU's run-queue lock), which the dispatch flip replaces; `sched::enter`'s boot dispatch of init reads it holding no lock (no other thread exists yet); `select_target_cpu`'s synchronous and RT rules read it without the lock as placement hints ([scheduling-internals.md § Cross-CPU TCB Ownership](scheduling-internals.md#cross-cpu-tcb-ownership)), and so do the turn's moves (`turn::lend_turn_out`, `turn::lend_and_take_turn`, `turn::take_turn`) and the reply wake's rank tests (`wake_replied`, `reply_to_fault`), the running thread's own level and a pinned caller's, which a level changed meanwhile only makes stale until the tick cuts the turn to it (`turn::cut_to_level`) | `(*tcb).sched_lock` is the serializer: every writer and every functional reader of this field after boot holds it, save the placement and turn hints, which `enqueue_and_wake` re-reads under it for the link; the softlockup watchdog's dump reads it under that lock too, try-locked. `timer_tick` and the wake preemption's `PerCpuScheduler::outranked` do not read it: they take the running thread's level from `PerCpuScheduler::current_level` and its `outranking` mask. A priority change of a `Running` thread marks the level its CPU recorded stale under this lock, and that CPU re-records it from this field, under this lock, at its first return to user mode with a thread queued (`sched::preempt_outranked`), or at the thread's next dispatch; its class, its rank and, from the first tick after, its slice follow that record ([scheduler.md](scheduler.md#wake-preemption) § Wake Preemption). `schedule()`'s dequeue and validation of `next`, before it takes `next.sched_lock`, deliberately does NOT read `(*next).priority` (it would race the store); it dispatches by run-queue index, which `dequeue_highest` already validated. After the store, `sys_thread_set_priority` relocates the Ready TCB's queue entry to the new priority (`relocate_ready_priority`, under the run-queue lock); the brief link-at-old / `priority`-new window inside the `sched_lock` region is benign because consumers dispatch by queue index, not by this field. |
 | `tcb.reply_tcb` (`AtomicPtr<TCB>`) | Release on the `endpoint_call` publish store (`bind_server`), under ep.lock or, on the local claim of a slot-parked receiver, no lock (into an empty slot: `release_unreplied_caller` cleared it at receive entry); AcqRel on the receive's rebind `swap(caller)` under ep.lock and the caller's `sched_lock`; AcqRel on `compare_exchange` from `endpoint_call`'s commit-failure rollback (under ep.lock, or no lock on the local claim) and from `endpoint_reply`, cancel, the timer's expiry (`cancel_for_timeout`), the fault-handler binder's claim (`claim_fault_park`), client-dealloc, and server-dealloc paths (no ep.lock); AcqRel on the `swap(null)` of `release_unreplied_caller` (no lock) | Acquire on `endpoint_reply`'s pre-CAS load (no lock), which `sys_ipc_reply` runs before it reads the caller; Acquire on the server-dealloc load after its off-CPU gates, under no lock (Drain Protocol step 10); Relaxed on the softlockup watchdog's diagnostic load (`watchdog_read_blocked_on`) | Every claim is an atomic read-modify-write that observes the bound client. The `compare_exchange` clears the slot only when it still references the claimant's expected TCB, so two concurrent claimants cannot clear a third unrelated client's binding; the `swap` is safe because only the slot-owning server performs it, while no publisher can install a different caller at its `SYS_IPC_RECV` entry (per the Symmetry rule). `endpoint_call`'s publish is a plain store, not a claim, into a slot actor 8 emptied at receive entry, so it never overwrites a binding (debug-asserted); the rebind's swap claims the binding it displaces. The Release publish pairs with each claimant's Acquire. |

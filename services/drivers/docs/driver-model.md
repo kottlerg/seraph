@@ -44,8 +44,9 @@ when it exits on its own.
    the line's notification, which reads the device's interrupt status and acknowledges every
    delivery, and reads the status on a bounded timeout too, so an interrupt whose edge was lost on
    an x86-64 line programmed edge-triggered is still seen (`virtio_core::isr::serve_interrupts`,
-   at most `ISR_POLL_MS` late). Every driver on a line passes `SYS_IRQ_REGISTER` the line's mode
-   devmgr delivers with the IRQ (docs/device-management.md § Interrupt Delivery). A
+   at most `ISR_POLL_MS` late), and reports at WARN a run of interrupts the line did not deliver.
+   Every driver on a line passes `SYS_IRQ_REGISTER` the line's mode devmgr delivers with the IRQ
+   (docs/device-management.md § Interrupt Delivery). A
    driver that does not acknowledge promptly needs its line kept exclusive; devmgr keeps the line
    of every record but a PCI function's exclusive (docs/driver-binding.md § Declaration Bounds),
    the UART's among them, whose serial driver acknowledges after each pass over the UART

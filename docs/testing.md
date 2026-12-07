@@ -2046,9 +2046,10 @@ or body):
   x2APIC primitives and the mode they set (`apic_send_icr`, `wait_icr_idle`,
   `enable_x2apic_this_cpu`, `X2APIC_ENABLED`, `x2apic_supported`, `x2apic_enabled`,
   and `x2apic_wrmsr_fence`), `ICR_IDLE_BUDGET_US`, the bounded-wait helpers the ack and ICR
-  waits run on (`WaitTimer`, `spin_until`, and `MAX_SPINS_PER_UNIT`), the riscv64
-  `handle_software_interrupt`, and `sync_instruction_fetch`, which on riscv64 asks every hart for a
-  `fence.i` through SBI RFENCE;
+  waits run on (`WaitTimer`, `PassClock`, `AckLadder`, `spin_until`, and `MAX_SPINS_PER_UNIT`),
+  the ack ladder's steps (the `ACK_*_US` constants), the riscv64 `handle_software_interrupt`,
+  and `sync_instruction_fetch`, which on riscv64 asks every hart for a `fence.i` through SBI
+  RFENCE;
 - the TLB-shootdown broadcast: `shootdown`, `shootdown_range`, `service_shootdowns`,
   `shootdown_remote`, and `needs_remote_shootdown`.
 
@@ -2114,7 +2115,8 @@ S="$S|nmi_backtrace_request|request_nmi_backtrace|dump_remote_frame|NMI_BACKTRAC
 S="$S|REMOTE_FRAME_BUDGET_US|nmi_stub|nmi_handler|nmi_sources|nmi_plan"
 S="$S|IPI_VECTOR_[A-Z_]+|ipi_[a-z_]+_(stub|handler)|apic_send_icr|wait_icr_idle"
 S="$S|enable_x2apic_this_cpu|X2APIC_ENABLED|x2apic_supported|x2apic_enabled"
-S="$S|x2apic_wrmsr_fence|ICR_IDLE_BUDGET_US|WaitTimer|spin_until|MAX_SPINS_PER_UNIT"
+S="$S|x2apic_wrmsr_fence|ICR_IDLE_BUDGET_US|WaitTimer|PassClock|AckLadder|spin_until"
+S="$S|MAX_SPINS_PER_UNIT|ACK_[A-Z_]+_US"
 S="$S|handle_software_interrupt|sync_instruction_fetch"
 S="$S|shootdown(_range|_remote)?|service_shootdowns|needs_remote_shootdown"
 git diff -W "$B" <head> -- . ':(exclude)*.md' | grep -E "^\+\+\+ |\b($S)\b"
@@ -2442,7 +2444,9 @@ read `/data` pass only when devmgr serves both virtio-blk devices on one line (a
 costs a disk request up to its interrupt-service thread's timed read, `ISR_POLL_MS`, not the boot,
 so the boot's time, not its outcome, shows whether both drivers acknowledge every delivery, and the
 boot requires virtio-blk's `interrupt: first delivery on the wired line`, without which the timed
-read alone would complete every request; on riscv64 the shared-line boot runs a second time at two
+read alone would complete every request, and a line that stops delivering later in the boot is
+logged by virtio-blk's `interrupt: no delivery on the wired line` at WARN, which `run` names in a
+failed run's notes; on riscv64 the shared-line boot runs a second time at two
 NUMA nodes, where QEMU's `virt` wires the PCI `INTx` lines to the second socket's APLIC domain); and
 a second disk at 8192-byte blocks (`--second-disk-block-size 8192`), above virtio-blk's
 `MAX_BLOCK_SIZE` (4096), which the boot goes on without. The storage and device documents own what

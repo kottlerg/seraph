@@ -474,7 +474,7 @@ pub unsafe fn shootdown_range(
     // Initial IPI volley, to the target set just published.
     send_ipis(&req.pending_cpus);
 
-    // TSC-bounded ack wait with re-send + NMI-backtrace escalation. See
+    // Ack wait bounded in listened time, with re-send + NMI-backtrace escalation. See
     // arch::current::interrupts::wait_for_ack and the IPI Watchdog Ladder
     // section in core/kernel/docs/scheduling-internals.md. The resend closure re-fires
     // only to CPUs whose bit is still set in our slot, so a dropped IPI recovers

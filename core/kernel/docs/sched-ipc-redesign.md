@@ -224,10 +224,10 @@ each change; the binding statement of the resulting invariants is
   non-blocking callers: the pull's own run-queue locks, `THREAD_REGISTRY_LOCK`, the
   entropy `POOL_LOCK`, the watchdog's `SLEEP_LIST_LOCK` read, and the source lock the sleep-list
   timer's expiry takes under a parked thread's `sched_lock` (`ipc::lock_bound_source_bounded`,
-  the second inverse-order site, where a syscall-context canceller instead takes a ticket,
-  `Spinlock::take_ticket`, and waits for it with the `sched_lock` released,
-  `ipc::lock_bound_source`; [scheduling-internals.md](scheduling-internals.md) § Lock Hierarchy,
-  rule 7).
+  the second inverse-order site, where a syscall-context canceller, and each tick's first retry of
+  its carried parks, instead take a ticket, `Spinlock::take_ticket`, and wait for it with the
+  `sched_lock` released, `ipc::lock_bound_source`;
+  [scheduling-internals.md](scheduling-internals.md) § Lock Hierarchy, rule 7).
 
 - **`sched_lock: Spinlock` and `wake_pending: bool`** are TCB fields in the
   `=== Scheduling state ===` group (followed by the diagnostic `park_started_clock` and the

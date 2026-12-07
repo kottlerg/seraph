@@ -17,7 +17,8 @@
 //! Invariants).
 //!
 //! A timed IPC park whose source stays busy is carried by the CPU that popped
-//! it (`crate::sched::expiry_carry`). A thread has one carry link, in its TCB,
+//! it, or merged into the queue of another CPU that already holds the thread
+//! (`crate::sched::expiry_carry`). A thread has one carry link, in its TCB,
 //! yet two CPUs can carry it at once: CPU c carries a park, a waker claims
 //! that park, the thread parks again on CPU d, and d pops and carries the new
 //! park before c retries the old one. The link's [`CarryWord`] arbitrates: a

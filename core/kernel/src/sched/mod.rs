@@ -2759,9 +2759,11 @@ pub(crate) struct SleepList
     /// non-reentrant, so it has one user at a time.
     batch: core::cell::UnsafeCell<[SleepExpiry; SLEEP_WAKE_BATCH]>,
     /// This CPU's carried expiries ([`expiry_carry`]): the timed IPC parks
-    /// this CPU popped whose source stayed busy for [`TIMER_SOURCE_TRIES`],
-    /// each still popped and holding one expiry pin on its TCB. Reached only
-    /// by [`sleep_check_wakeups`] on this CPU's timer path, as `batch`.
+    /// whose source stayed busy for [`TIMER_SOURCE_TRIES`] and that this CPU
+    /// popped, or that another CPU popped and merged into a thread this queue
+    /// already held ([`carry_expiry`]); each queued thread is still popped and
+    /// holds one expiry pin on its TCB. Reached only by [`sleep_check_wakeups`] on this CPU's timer path,
+    /// as `batch`.
     carry: core::cell::UnsafeCell<expiry_carry::CarryQueue<CarriedTcb>>,
 }
 
@@ -2887,7 +2889,8 @@ unsafe fn tcb_of_sleep_node(node: *mut deadline_heap::DeadlineNode) -> *mut Thre
 /// Most sleep-list entries one CPU's tick pops from its own list
 /// ([`sleep_check_wakeups`]). The tick masks interrupts for at most this many new expiries and
 /// [`CARRY_RETRIES_PER_TICK`] carried ones (each a cancel, with at most
-/// [`TIMER_SOURCE_TRIES`] tries of a source lock, and a wake), whatever the
+/// [`TIMER_SOURCE_TRIES`] tries of a source lock, or, for the one carried
+/// longest, one wait in that lock's ticket queue, and a wake), whatever the
 /// number of timed parks its callers set to expire by that tick and however
 /// many are carried. Entries past the batch stay listed, due, and leave at the
 /// next ticks, so a due wake waits one tick per batch ahead of it in deadline
@@ -2898,10 +2901,11 @@ const SLEEP_WAKE_BATCH: usize = 64;
 /// Most try-locks of a timed park's source the timer's expiry of that park
 /// makes per tick (`ipc::lock_bound_source_bounded`, through
 /// `syscall::thread::cancel_for_timeout`). The tick holds interrupts disabled,
-/// so a source that userspace keeps busy must not hold it: an expiry whose
-/// tries all meet a busy source is carried (`SleepList::carry`) and retried at
-/// a later tick (core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List
-/// Invariants).
+/// so a source that userspace keeps busy must not hold it for every expiry:
+/// an expiry whose tries all meet a busy source is carried (`SleepList::carry`)
+/// and retried at a later tick, and each tick waits in the ticket queue for
+/// one carried expiry only, the one carried longest ([`retry_carried`];
+/// core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List Invariants).
 #[cfg(not(test))]
 pub(crate) const TIMER_SOURCE_TRIES: u32 = 8;
 
@@ -3175,14 +3179,14 @@ pub unsafe fn expiry_pins_wait(tcb: *mut ThreadControlBlock)
 /// Check this CPU's sleepers and wake any whose deadline has passed.
 ///
 /// Called from every CPU's `timer_tick()`, with `cpu` the calling CPU, before
-/// the tick takes its scheduler lock. While the list's earliest deadline is
-/// ahead of the current tick, it only retries carried expiries. Otherwise it
-/// pops the expired minimum entries of this CPU's list into its batch under
-/// the list's lock, at most [`SLEEP_WAKE_BATCH`] of them, clearing each
-/// `sleep_deadline` there; then, after releasing the lock, retries at most
-/// [`CARRY_RETRIES_PER_TICK`] of this CPU's carried expiries, oldest first,
-/// and resolves this pop's. Entries the pop left stay listed for the next
-/// tick, and the pop records how far it reached in the list's pop horizon.
+/// the tick takes its scheduler lock. It first runs the retry round over this
+/// CPU's carried expiries ([`retry_carried`]), holding no lock. Then, while
+/// the list's earliest deadline is ahead of the current tick, it is done.
+/// Otherwise it pops the expired minimum entries of this CPU's list into its
+/// batch under the list's lock, at most [`SLEEP_WAKE_BATCH`] of them, clearing
+/// each `sleep_deadline` there, and resolves them after releasing the lock.
+/// Entries the pop left stay listed for the next tick, and the pop records how
+/// far it reached in the list's pop horizon.
 ///
 /// A popped entry is a plain sleeper (`ipc_state == None`), claimed at the
 /// pop, or a timed IPC park (an endpoint call or receive, a wait-set wait, a
@@ -3192,12 +3196,15 @@ pub unsafe fn expiry_pins_wait(tcb: *mut ThreadControlBlock)
 /// thread's `sched_lock`, so no snapshot holds a source pointer; the pop pins
 /// the thread's TCB until the expiry resolves. A cancel whose source stayed
 /// busy for [`TIMER_SOURCE_TRIES`] is carried, popped and pinned, to a later
-/// tick of this CPU ([`carry_expiry`]). The carry queue has no capacity to
-/// fill and a tick retries a fixed number of its entries, so one tick's work
-/// is bounded whatever userspace does to a source, and the pop takes its full
-/// batch whatever is carried. Every other claimer of a listed park removes its
-/// entry under this list's lock, so no other binding can be popped
-/// (core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List Invariants).
+/// tick of the CPU whose carry queue holds the thread: this one's, or, when
+/// another CPU's queue already holds it, that one's ([`carry_expiry`]). The
+/// carry queue has no capacity to fill and a tick retries a fixed number of
+/// its entries, one of them through the source lock's ticket queue, so one
+/// tick's work is bounded whatever userspace does to a source, and the pop
+/// takes its full batch whatever is carried. Every other claimer of a listed
+/// park removes its entry under this list's lock, so no other binding can be
+/// popped (core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List
+/// Invariants).
 #[cfg(not(test))]
 pub fn sleep_check_wakeups(cpu: usize)
 {
@@ -3207,13 +3214,15 @@ pub fn sleep_check_wakeups(cpu: usize)
     // SAFETY: the carry queue is reached only here, on this CPU's
     // non-reentrant timer path, so this is its only reference.
     let carry = unsafe { &mut *list.carry.get() };
+    // Before the pop, while this tick holds no lock and no claim: the round's
+    // waited retry queues behind a source lock's holders.
+    retry_carried(carry);
     let now = crate::arch::current::timer::current_tick();
     if now < list.earliest.load(core::sync::atomic::Ordering::Relaxed)
     {
         // Nothing listed is due: every entry is keyed at or past `earliest`.
         list.pop_horizon
             .store(now, core::sync::atomic::Ordering::Relaxed);
-        retry_carried(carry);
         return;
     }
 
@@ -3335,37 +3344,42 @@ pub fn sleep_check_wakeups(cpu: usize)
     // SAFETY: paired with lock_raw above.
     unsafe { list.lock.unlock_raw(saved) };
 
-    retry_carried(carry);
     for &expiry in batch.iter().take(popped)
     {
-        if resolve_expiry(expiry)
+        if resolve_expiry(expiry, crate::syscall::thread::ExpiryLock::Tries)
         {
             carry_expiry(carry, expiry);
         }
     }
 }
 
-/// Retry the oldest carried expiries of this CPU's [`sleep_check_wakeups`],
-/// at most [`CARRY_RETRIES_PER_TICK`] of them. One still contended is carried
-/// again ([`carry_expiry`]), to the queue's tail, so every carried expiry is
-/// retried within `ceil(len / CARRY_RETRIES_PER_TICK)` ticks of its last try.
+/// Run this CPU's retry round over its carried expiries
+/// ([`expiry_carry::CarryQueue::retry_round`]), at most
+/// [`CARRY_RETRIES_PER_TICK`] of them. The head, the expiry carried longest,
+/// is resolved through its source lock's ticket queue, waiting behind that
+/// lock's holders, so it never stays contended and leaves the queue in this
+/// tick. The others are retried with [`TIMER_SOURCE_TRIES`] tries each, going
+/// on where the last round's stopped; one still contended is carried again
+/// ([`carry_expiry`]) in its place. So a carried expiry is resolved within
+/// `k + 1` ticks of its carry, `k` being the expiries carried ahead of it on
+/// this CPU, and tried within `ceil(n / (CARRY_RETRIES_PER_TICK - 1))` ticks of
+/// its last try, `n` being the queue's length
+/// (core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List Invariants).
+///
+/// Runs before the tick's pop, while the tick holds no lock and no claim of a
+/// plain sleeper (`wake_in_flight`), so the waited retry holds nothing another
+/// CPU's holder of that source lock can wait for.
 #[cfg(not(test))]
 fn retry_carried(carry: &mut expiry_carry::CarryQueue<CarriedTcb>)
 {
-    let retries = carry.len().min(CARRY_RETRIES_PER_TICK);
-    for _ in 0..retries
-    {
-        // SAFETY: every queued TCB holds an expiry pin, so it is live.
-        let Some(carried) = (unsafe { carry.pop_front() })
-        else
-        {
-            break;
-        };
+    let retry = |back: &mut expiry_carry::CarryQueue<CarriedTcb>,
+                 carried: CarriedTcb,
+                 kind: expiry_carry::Retry| {
         // Release the link and take the carried snapshot in one swap: a later
         // park another CPU merged in since this queue linked the thread is in
         // it, and a carry after the swap claims the link anew. AcqRel: the
-        // Release orders this queue's last write of the link (pop_front's)
-        // before a later claimer's, and the Acquire orders a merger's
+        // Release orders this queue's last write of the link (the round's
+        // unlink) before a later claimer's, and the Acquire orders a merger's
         // snapshot before this retry.
         // SAFETY: carried.0 is kept allocated by the queue entry's pin, which
         // this retry now holds; the word is atomic.
@@ -3393,19 +3407,34 @@ fn retry_carried(carry: &mut expiry_carry::CarryQueue<CarriedTcb>)
             ipc_state: ipc_state.unwrap_or(thread::IpcThreadState::BlockedOnFault),
             park_seq: snap.park_seq,
         };
-        if resolve_expiry(expiry)
+        let lock = match kind
         {
-            carry_expiry(carry, expiry);
+            expiry_carry::Retry::Waited => crate::syscall::thread::ExpiryLock::Ticket,
+            expiry_carry::Retry::Tried => crate::syscall::thread::ExpiryLock::Tries,
+        };
+        if resolve_expiry(expiry, lock)
+        {
+            debug_assert!(
+                kind == expiry_carry::Retry::Tried,
+                "retry_carried: a waited retry stayed contended"
+            );
+            carry_expiry(back, expiry);
         }
-    }
+    };
+    // SAFETY: every queued TCB holds an expiry pin, so it is live, and
+    // `retry` puts back only the TCB it was handed, through carry_expiry,
+    // which links it only once it has claimed its link.
+    unsafe { carry.retry_round(CARRY_RETRIES_PER_TICK, retry) };
 }
 
 /// Carry `expiry`, a park this CPU's tick popped or retried whose source
 /// stayed busy, to a later tick, keeping the pin the pop took.
 ///
 /// The thread's carry word decides where ([`sleep_home::carry_join`]): a
-/// thread in no carry queue is claimed and linked at the tail of this CPU's,
-/// which then holds the pin. A thread already queued, on this CPU or another,
+/// thread in no carry queue is claimed and linked into `carry`, which then
+/// holds the pin: this CPU's queue, at its tail, for a newly popped expiry, or
+/// the retry round's put-back queue, which takes the retried thread's place in
+/// this CPU's queue. A thread already queued, on this CPU or another,
 /// holds the snapshot of another park; the two are merged into its word, the
 /// later park kept, and this expiry's pin is dropped, the TCB staying pinned
 /// by the queued one's. The earlier park is no longer the thread's (a thread
@@ -3465,9 +3494,12 @@ fn carry_expiry(carry: &mut expiry_carry::CarryQueue<CarriedTcb>, expiry: SleepE
 
 /// Resolve one expiry of [`sleep_check_wakeups`], carried or newly popped:
 /// claim and wake a plain sleeper, or expire a timed IPC park as a cancel and
-/// wake it on a win, then drop the expiry's pin. Returns true, keeping the pin,
-/// when the park's source stayed busy for [`TIMER_SOURCE_TRIES`]; the caller
-/// then carries the expiry ([`carry_expiry`]).
+/// wake it on a win, then drop the expiry's pin. `lock` says how the park's
+/// source lock is reached (`syscall::thread::cancel_for_timeout`): with
+/// `ExpiryLock::Ticket` it is waited for, and this returns false; with
+/// `ExpiryLock::Tries` this returns true, keeping the pin, when it stayed busy for
+/// [`TIMER_SOURCE_TRIES`]; the caller then carries the expiry
+/// ([`carry_expiry`]).
 #[cfg(not(test))]
 fn resolve_expiry(
     SleepExpiry {
@@ -3475,6 +3507,7 @@ fn resolve_expiry(
         ipc_state,
         park_seq,
     }: SleepExpiry,
+    lock: crate::syscall::thread::ExpiryLock,
 ) -> bool
 {
     let claimed = match ipc_state
@@ -3498,7 +3531,9 @@ fn resolve_expiry(
         {
             // SAFETY: tcb is kept allocated by the pin the pop took; no
             // lock is held.
-            match unsafe { crate::syscall::thread::cancel_for_timeout(tcb, ipc_state, park_seq) }
+            match unsafe {
+                crate::syscall::thread::cancel_for_timeout(tcb, ipc_state, park_seq, lock)
+            }
             {
                 crate::syscall::thread::CancelOutcome::Won => true,
                 crate::syscall::thread::CancelOutcome::Lost => false,

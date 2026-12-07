@@ -158,8 +158,11 @@
 //! write between the two would be lost or would restore the Remote IRR the EOI
 //! cleared.
 //!
-//! Delivery itself (`notification_send`, `sched::enqueue_and_wake`) takes the
-//! notification's and the scheduler's spinlocks with interrupts disabled. Those,
+//! Delivery itself (`notification_send`, `sched::enqueue_and_wake`) takes, with
+//! interrupts disabled, the notification's lock, under it, as the send needs
+//! them, a wait set's lock (`wait_set::waitset_notify`, for a notification that
+//! is a wait set's member) and a timed waiter's sleep-list lock
+//! (`ipc::claim_waiter`), and the scheduler's spinlocks. Those,
 //! and on x86-64 `IOAPIC_LOCK` at the mask and the EOI, are every lock a
 //! delivery takes inside its gate, which bounds a change's wait for it
 //! (`Hardware::wait_out`).
@@ -1009,8 +1012,9 @@ impl Controls for Hardware
     /// softlockup watchdog names if the wait wedges. It is bounded: the wait
     /// ends at that one delivery's exit, and a delivery runs with interrupts
     /// disabled from its entry to its exit, waits for nothing the caller holds,
-    /// and takes only the notifications' and the scheduler's spinlocks and, on
-    /// x86-64, `IOAPIC_LOCK`, once at a line's mask and once at its EOI
+    /// and takes only the locks of a notification send (the notification's, a
+    /// wait set's, a timed waiter's sleep-list lock), the scheduler's spinlocks
+    /// and, on x86-64, `IOAPIC_LOCK`, once at a line's mask and once at its EOI
     /// (`interrupts::mask`, `interrupts::acknowledge`), each released before
     /// the next lock is taken. `IOAPIC_LOCK` is a leaf ticket lock, which every
     /// holder takes with interrupts disabled and holds across a fixed run of

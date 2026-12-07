@@ -1621,7 +1621,7 @@ Remove a mapping from an address space.
 | 0 | `aspace_cap` | Address space capability (Map rights) |
 | 1 | `virt` | Virtual address to unmap (page-aligned, user range) |
 | 2 | `page_count` | Number of pages to unmap (nonzero) |
-| 3 | `flags` | Bit `MEM_UNMAP_RECLAIM_PTS`: tear down the whole span and reclaim now-empty intermediate page tables with a single coarse shootdown, plus one span invalidation each time the cleared frames overflow the frame-map release batch |
+| 3 | `flags` | Bit `MEM_UNMAP_RECLAIM_PTS`: tear down the span in 2 MiB pieces and reclaim now-empty intermediate page tables, with one invalidation per piece that changed a translation, plus one more each time the piece's cleared frames overflow the frame-map release batch |
 
 **Return:** `rax`/`a0`: 0 on success; `SyscallError` on failure.
 
@@ -4646,7 +4646,11 @@ intact (see [capability-internals.md](capability-internals.md) § Safe Delegatio
   Long-running operations (revocation traversal, SMP TLB shootdown waits) proceed in
   bounded batches or in preempt-disabled, interrupt-enabled windows, and re-check
   state between batches (see [scheduling-internals.md](scheduling-internals.md)
-  § Lock Hierarchy). `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` and `SYS_MEMORY_COPY`, whose length the
+  § Lock Hierarchy). `SYS_MEM_MAP`, `SYS_MEM_UNMAP`, `SYS_MEM_PROTECT` and `SYS_MMIO_MAP`, whose
+  pages the caller names, take the interrupts pending on their CPU between batches of 512 pages, and
+  a `MEM_UNMAP_RECLAIM_PTS` unmap between 2 MiB pieces, without returning early
+  ([memory-internals.md](memory-internals.md) § Interrupt Windows of the Mapping Syscalls).
+  `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` and `SYS_MEMORY_COPY`, whose length the
   caller chooses, also return between two of their batches when a thread may outrank the caller or
   a displacement names it (a home pass, a pull that keeps a pass, or a tick that finds a tail
   thread due), with the pages stored so far (§ `SYS_MEMORY_ZERO`, § `SYS_MEMORY_WRITE`,

@@ -536,50 +536,45 @@ the explicit-placement pre-grow's windows between its `CSpace`-lock holds, the d
 windows between two teardowns, a dying `CSpace`'s windows in its release pass, its arena-page pass
 and its kept-page sort and release, the windows of a death-observer chain's release, of an address
 space's frame release and of an Mmio object's mapping withdrawal, the windows of an exiting
-thread's death posts, the windows between a registry walk's batches (`thread_registry::for_each`)
-and between a multi-waiter drain's batches (`ipc::drain_in_batches`), the windows between the
-batches of a `SYS_MEMORY_ZERO`, a `SYS_MEMORY_WRITE` or a `SYS_MEMORY_COPY` (`store_stop`), the
-windows between the batches of retype's free clear (`FreedClear` in `cap/retype.rs`), and the
-windows between the derivation-lock holds of
-revocation, deletion, the range splits, a move, and the teardown drain
-(`interrupt_window` in `cap/object.rs`, through
-`DerivationLock::write_unlock_between_batches` for the last) — runs
-preempt-disabled and returns to the saved interrupt state through
-`restore_interrupts`, which writes that state whatever the current one; the
-contract is stated in [arch-interface.md](arch-interface.md). A window that
-left interrupts enabled behind it would make the rest of the syscall
-preemptible, and a lock taken there could be descheduled mid-hold. A holder
-MUST NOT park,
-and MUST NOT wait for another CPU to reach the scheduler while holding one
-of them. `check_lock_hold_preemptible` enforces the rule at every
-acquisition of these locks: an acquisition with interrupts and preemption
-both enabled by any thread other than the idle thread is reported once per
-lock kind, a debug build halts, and the idle exemption asserts the zero
-slice it rests on. Their order, outermost first: `DERIVATION_LOCK` → the
-`MemoryObject` write lock(s) of a split or merge (two in pointer order) → the
-SEED `MemoryObject` read lock taken by a retype allocation or free → that
-object's retype-allocator lock. A `SYS_MEMORY_COPY` batch holds the read locks of its source's
-and its destination's `MemoryObject` together, taken in the same pointer order as a merge's two
-write locks, and one lock when both are the same object; a reader waits only for a writer that
+thread's death posts, the windows between the page batches of `SYS_MEM_MAP`, `SYS_MEM_UNMAP`,
+`SYS_MEM_PROTECT` and `SYS_MMIO_MAP` and between the 2 MiB pieces of a region unmap, the windows
+between a registry walk's batches (`thread_registry::for_each`) and between a multi-waiter drain's
+batches (`ipc::drain_in_batches`), the windows between the batches of a `SYS_MEMORY_ZERO`, a
+`SYS_MEMORY_WRITE` or a `SYS_MEMORY_COPY` (`store_stop`), the windows between the batches of
+retype's free clear (`FreedClear` in `cap/retype.rs`), and the windows between the derivation-lock
+holds of revocation, deletion, the range splits, a move, and the teardown drain (`interrupt_window`
+in `cap/object.rs`, through `DerivationLock::write_unlock_between_batches` for the last) — runs
+preempt-disabled and returns to the saved interrupt state through `restore_interrupts`, which writes
+that state whatever the current one; the contract is stated in
+[arch-interface.md](arch-interface.md). A window holds no lock, with one exception: `SYS_MEM_MAP`
+holds a `MemoryObject` read lock across the windows of its frame pins, which no handler of an
+interrupt taken in kernel mode takes ([memory-internals.md](memory-internals.md) § Interrupt Windows
+of the Mapping Syscalls). A window that left interrupts enabled behind it would make the rest of the
+syscall preemptible, and a lock taken there could be descheduled mid-hold. A holder MUST NOT park,
+and MUST NOT wait for another CPU to reach the scheduler while holding one of them.
+`check_lock_hold_preemptible` enforces the rule at every acquisition of these locks: an acquisition
+with interrupts and preemption both enabled by any thread other than the idle thread is reported
+once per lock kind, a debug build halts, and the idle exemption asserts the zero slice it rests on.
+Their order, outermost first: `DERIVATION_LOCK` → the `MemoryObject` write lock(s) of a split or
+merge (two in pointer order) → the SEED `MemoryObject` read lock taken by a retype allocation or
+free → that object's retype-allocator lock. A `SYS_MEMORY_COPY` batch holds the read locks of its
+source's and its destination's `MemoryObject` together, taken in the same pointer order as a merge's
+two write locks, and one lock when both are the same object; a reader waits only for a writer that
 holds the lock, never for one that waits, so the pair could close a cycle only with a merge that
-holds the lower object's write lock and waits for the higher one's, which the order rules out.
-The `CSpace` spinlock is taken after the
-object locks by the split and merge paths and inside the derivation lock by
-every tree edit that frees or inserts a slot. A slot's read section
-([capability-internals.md § Lockless Lookup](capability-internals.md#lockless-lookup)) is
-innermost of all: a lookup enters it with interrupts masked, takes nothing inside it and leaves
-after a bounded few operations, and a free waits on it under the `CSpace` spinlock. The pool locks
-are innermost among the locks:
-the wrapper pool locks inside the `CSpace` spinlock for leaf growth, inside
-`pt_lock` for pooled page-table frames, alone on the augment path, inside
-`DERIVATION_LOCK` and a split's `MemoryObject` write lock, or alone, for a
-`CSpace` body arena's chunks, inside an arena page's lock (itself a pool-kind lock, taken
-alone) when a chunk free pushes to the owner's list, and inside a thread's `sched_lock` for its
-port-binding table's pages; the
-kernel page-table pool lock inside `pt_lock` on the kernel-direct page-table
-path. A CPU wedged on one of these locks shows no heartbeat and no protocol
-spin site; the softlockup watchdog's lock-wait breadcrumb names the lock
-(§ Softlockup Watchdog).
+holds the lower object's write lock and waits for the higher one's, which the order rules out. The
+`CSpace` spinlock is taken after the object locks by the split and merge paths and inside the
+derivation lock by every tree edit that frees or inserts a slot. A slot's read section
+([capability-internals.md § Lockless Lookup](capability-internals.md#lockless-lookup)) is innermost
+of all: a lookup enters it with interrupts masked, takes nothing inside it and leaves after a
+bounded few operations, and a free waits on it under the `CSpace` spinlock. The pool locks are
+innermost among the locks: the wrapper pool locks inside the `CSpace` spinlock for leaf growth,
+inside `pt_lock` for pooled page-table frames, alone on the augment path, inside `DERIVATION_LOCK`
+and a split's `MemoryObject` write lock, or alone, for a `CSpace` body arena's chunks, inside an
+arena page's lock (itself a pool-kind lock, taken alone) when a chunk free pushes to the owner's
+list, and inside a thread's `sched_lock` for its port-binding table's pages; the kernel page-table
+pool lock inside `pt_lock` on the kernel-direct page-table path. A CPU wedged on one of these locks
+shows no heartbeat and no protocol spin site; the softlockup watchdog's lock-wait breadcrumb names
+the lock (§ Softlockup Watchdog).
 
 ---
 

@@ -34,6 +34,7 @@ const RULES: CallRules = CallRules {
     min_calls: 10,
     slow: Duration::from_millis(2),
     ran_for: Duration::from_millis(2000),
+    left_out_share: 2,
 };
 
 /// `n` calls of `took` each, one every `every` from `from`.
@@ -51,6 +52,22 @@ fn judge_one(calls: &[Span], stalls: &[Span], window: Span) -> CallVerdict
         &[Run {
             calls,
             stalls,
+            other_stalls: &[],
+            window,
+        }],
+        &RULES,
+    )
+}
+
+/// Judge the calls of one run with the stalls of the probe's CPU and of the
+/// other CPUs.
+fn judge_cpus(calls: &[Span], stalls: &[Span], other_stalls: &[Span], window: Span) -> CallVerdict
+{
+    judge_calls(
+        &[Run {
+            calls,
+            stalls,
+            other_stalls,
             window,
         }],
         &RULES,
@@ -212,11 +229,13 @@ fn a_second_run_makes_up_the_calls_a_stalled_run_lost()
                 Run {
                     calls: &first,
                     stalls: &stalls,
+                    other_stalls: &[],
                     window,
                 },
                 Run {
                     calls: &second,
                     stalls: &[],
+                    other_stalls: &[],
                     window,
                 },
             ],
@@ -242,11 +261,13 @@ fn runs_short_over_enough_time_outside_stalls_are_the_kernels()
         Run {
             calls: &three,
             stalls: &stalls,
+            other_stalls: &[],
             window,
         },
         Run {
             calls: &three,
             stalls: &stalls,
+            other_stalls: &[],
             window,
         },
     ];
@@ -299,11 +320,13 @@ fn a_stall_leaves_out_calls_of_its_own_run_only()
                 Run {
                     calls: &first,
                     stalls: &stalls,
+                    other_stalls: &[],
                     window,
                 },
                 Run {
                     calls: &slow,
                     stalls: &[],
+                    other_stalls: &[],
                     window,
                 },
             ],
@@ -313,6 +336,111 @@ fn a_stall_leaves_out_calls_of_its_own_run_only()
             slowest: ms(500),
             judged: 11,
             within: false,
+        }
+    );
+}
+
+#[test]
+fn a_stall_of_another_cpu_leaves_out_the_slow_call_it_overlaps()
+{
+    // logd's CPU, not the probe's, was held over the slow call: the call is
+    // left out, as one a stall of the probe's CPU overlaps is.
+    let window = span(ms(0), ms(2400));
+    let mut made = calls(12, ms(1000), ms(100), us(500));
+    made.push(span(ms(300), ms(500)));
+    let held = [span(ms(400), ms(200))];
+    assert_eq!(
+        judge_cpus(&made, &[], &held, window),
+        CallVerdict::Judged {
+            slowest: us(500),
+            judged: 12,
+            within: true,
+        }
+    );
+}
+
+#[test]
+fn a_late_call_no_stall_of_any_cpu_overlaps_fails()
+{
+    // Stalls of the probe's CPU and of another CPU, neither over the slow
+    // call: it stays and fails the bound.
+    let window = span(ms(0), ms(2400));
+    let mut made = calls(12, ms(1000), ms(100), us(500));
+    made.push(span(ms(300), ms(500)));
+    let probe_held = [span(ms(100), ms(150))];
+    let other_held = [span(ms(850), ms(100))];
+    assert_eq!(
+        judge_cpus(&made, &probe_held, &other_held, window),
+        CallVerdict::Judged {
+            slowest: ms(500),
+            judged: 13,
+            within: false,
+        }
+    );
+}
+
+#[test]
+fn another_cpus_stalls_do_not_count_out_of_the_time_the_probe_ran()
+{
+    // Five calls over a window another CPU's stall covered almost wholly:
+    // the probe ran on through it, so the shortfall is the kernel's. The same
+    // stall on the probe's CPU makes it the host's.
+    let window = span(ms(0), ms(2400));
+    let made = calls(5, ms(300), ms(400), us(500));
+    let held = [span(ms(100), ms(2200))];
+    assert_eq!(
+        judge_cpus(&made, &[], &held, window),
+        CallVerdict::TooFew {
+            judged: 5,
+            ran: ms(2400),
+            stalled: Duration::ZERO,
+            cause: Shortfall::Kernel,
+        }
+    );
+    assert_eq!(
+        judge_cpus(&made, &held, &[], window),
+        CallVerdict::TooFew {
+            judged: 5,
+            ran: ms(200),
+            stalled: ms(2200),
+            cause: Shortfall::HostStalls,
+        }
+    );
+}
+
+#[test]
+fn more_than_one_in_the_share_left_out_is_too_many()
+{
+    // Ten calls judged, eleven slow ones left out of twenty-one made: past
+    // one in two.
+    let window = span(ms(0), ms(2400));
+    let mut made = calls(10, ms(1000), ms(100), us(500));
+    made.extend(calls(11, ms(100), ms(10), ms(5)));
+    let held = [span(ms(90), ms(200))];
+    assert_eq!(
+        judge_cpus(&made, &[], &held, window),
+        CallVerdict::TooManyLeftOut {
+            judged: 10,
+            left_out: 11,
+            made: 21,
+        }
+    );
+}
+
+#[test]
+fn one_in_the_share_left_out_is_judged()
+{
+    // Ten judged and ten left out of twenty: one in two, at the bound.
+    let window = span(ms(0), ms(2400));
+    let mut made = calls(10, ms(1000), ms(100), us(500));
+    made.extend(calls(10, ms(100), ms(10), ms(5)));
+    let held = [span(ms(90), ms(200))];
+    assert_eq!(
+        judge_cpus(&made, &held, &[], window),
+        CallVerdict::Judged {
+            slowest: us(500),
+            judged: 10,
+            within: true,
         }
     );
 }

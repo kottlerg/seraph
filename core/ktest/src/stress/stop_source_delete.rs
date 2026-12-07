@@ -22,10 +22,11 @@
 //! the waiter and free the source in between, so the stop or the drain locked
 //! and edited freed memory (#501). Both now reach the source through
 //! `ipc::lock_bound_source`, which re-reads the binding under the waiter's
-//! `sched_lock` and try-locks the source while it still holds that lock: a
-//! binding still observed there names a source whose teardown has not yet
-//! claimed the waiter, so it is not yet freed
-//! (core/kernel/docs/scheduling-internals.md § Lock Hierarchy, rule 7).
+//! `sched_lock` and takes a ticket on the source's lock while it still holds
+//! that lock: a binding still observed there names a source whose teardown has
+//! not yet claimed the waiter, so it is not yet freed, and the source's free
+//! waits out that ticket (core/kernel/docs/scheduling-internals.md § Lock
+//! Hierarchy, rule 7).
 //!
 //! That argument needs every claimant that takes a waiter off its source to
 //! retire the binding before the source can go. One claimant once did not: a

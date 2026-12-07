@@ -46,6 +46,7 @@ mod sleep_shootdown;
 mod split_delete_race;
 mod stack_depth;
 mod stop_claimed_delete;
+mod stop_contended_source;
 mod stop_fault_sender;
 mod stop_owed_wake;
 mod stop_park_race;
@@ -227,6 +228,10 @@ pub fn run_all(ctx: &TestContext)
         stop_target_vanishes::run(ctx)
     );
     run_integration_test!("stress::stop_source_delete", stop_source_delete::run(ctx));
+    run_integration_test!(
+        "stress::stop_contended_source",
+        stop_contended_source::run(ctx)
+    );
     run_integration_test!("stress::reply_caller_delete", reply_caller_delete::run(ctx));
     run_integration_test!("stress::reply_pair_delete", reply_pair_delete::run(ctx));
     run_integration_test!(

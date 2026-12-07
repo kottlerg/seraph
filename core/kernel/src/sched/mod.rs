@@ -6552,11 +6552,12 @@ pub unsafe fn commit_reply_rebind_under_local_lock(
             // pop reads this pair under the list's lock alone, so a listed
             // caller's pair is written under it too (a leaf under
             // sched_lock): the lock of the list the caller's sleep_cpu names,
-            // which the arm under ep.lock ordered before this dequeue. The deadline is stable here but for the pop's
-            // clear: the caller was armed under ep.lock, which the dequeue
-            // holds. A zero read is an untimed call or one the pop already
-            // consumed; the Acquire pairs with the pop's Release clear,
-            // ordering its snapshot before these writes.
+            // which the arm under ep.lock ordered before this dequeue. The
+            // deadline is stable here but for the pop's clear: the caller was
+            // armed under ep.lock, which the dequeue holds. A zero read is an
+            // untimed call or one the pop already consumed; the Acquire pairs
+            // with the pop's Release clear, ordering its snapshot before these
+            // writes.
             // SAFETY: tcb is a valid TCB; sleep_deadline is atomic.
             let listed = unsafe {
                 (*tcb)

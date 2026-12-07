@@ -8,20 +8,27 @@
 //!
 //! ## The hazard
 //!
-//! Before the per-CPU sleep lists, every sleeper took one global sleep-list
-//! lock with interrupts off. With a sleeper on each CPU the sleepers convoyed
-//! on that lock, a TLB shootdown waited for the acknowledgement of each CPU
-//! stuck in the convoy, and at 128 CPUs the IPI watchdog fired. A kernel
-//! whose sleep path still holds a CPU's interrupts off for long enough to
-//! delay a shootdown's acknowledgement brings that back.
+//! A sleep path that takes one lock every CPU's sleeps share, with
+//! interrupts off, makes the sleepers convoy on it, and a TLB shootdown then
+//! waits for the acknowledgement of each CPU stuck in the convoy. The one
+//! global sleep-list lock of Issue #2211 did this until, at 128 CPUs, the IPI
+//! watchdog fired. The IPI ladder measures each pass of its wait, so such a
+//! convoy now shows here as time rather than as a failure: the longest sleep
+//! and the slowest unmap the cell logs, which the ktest-timing report of the
+//! boundary runs carries. The cell fails when a sleep or a mapping change
+//! fails, when a thread does not finish within its bound, or when the kernel
+//! stops.
 //!
 //! ## How this exercises it
 //!
 //! One sleeper per booted CPU, at most [`MAX_CPUS`], is pinned to its CPU and
-//! runs [`ROUNDS`] sleeps of 1 ms, each of which must return `Ok`. One unpinned driver thread, at the sleepers' priority, maps
-//! one page at a fixed free address of the harness's own address space,
-//! writes a word to it and unmaps it, over and over until every sleeper is
-//! done; each unmap shoots down the CPUs running the address space.
+//! runs [`ROUNDS`] sleeps of 1 ms, each of which must return `Ok`. One
+//! unpinned driver thread, at the sleepers' priority, maps one page at a
+//! fixed free address of the harness's own address space, writes a word to it
+//! and unmaps it, over and over until every sleeper is done; each unmap shoots
+//! down the CPUs running the address space. The cell's last unmap reclaims
+//! the page's tables, so it leaves the address space's page-table budget as
+//! it found it.
 //!
 //! Every stack and its guard is set up, and the page the driver maps is
 //! mapped and unmapped once, before the first thread starts, and the threads
@@ -44,8 +51,8 @@ use core::mem::ManuallyDrop;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use syscall::{
-    cap_create_thread, cap_delete, mem_map, mem_unmap, system_info, thread_exit, thread_sleep,
-    thread_yield,
+    cap_create_thread, cap_delete, mem_map, mem_unmap, mem_unmap_reclaim, system_info, thread_exit,
+    thread_sleep, thread_yield,
 };
 use syscall_abi::{MAP_WRITABLE, SystemInfoType};
 
@@ -166,11 +173,13 @@ pub fn run(ctx: &TestContext) -> TestResult
             result = Err("stress::sleep_shootdown: delete thread failed");
         }
     }
-    // A driver deleted mid-map leaves its page mapped; the unmap is refused
-    // when it is not.
+    // A driver deleted mid-map leaves its page mapped. The reclaiming unmap
+    // clears the page if it is, and in either case returns the tables the
+    // page needed to the address space's page-table budget, which later
+    // cells' large mappings (`bench::tlb`'s `tlb_reach`) draw on.
     // SAFETY: `DRIVER_VA` is this cell's own page; no thread of the cell
     // runs, the threads being deleted above.
-    let _ = unsafe { mem_unmap(ctx.aspace_cap, DRIVER_VA, 1) };
+    let _ = unsafe { mem_unmap_reclaim(ctx.aspace_cap, DRIVER_VA, 1) };
     // SAFETY: `frame` came from `frame_pool::alloc` and is unmapped above.
     unsafe { crate::frame_pool::free(frame) };
     result

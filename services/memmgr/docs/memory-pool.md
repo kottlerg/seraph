@@ -1110,9 +1110,11 @@ next window, when that window would open, sends the fault to an exclusive hold, 
 window from that chunk ([Demand faults](#demand-faults)), so a stream opens each window it crosses.
 Three faults on a window take the exclusive hold: the one that opens it, one whose stream reaches
 into it while it would open, and one on part of a reserved chunk or below `NORMAL`, which releases
-it (below). A region is marked when its first window opens (`RegionNode::windowed`), and the mark
-stays for the region's life, so an exclusive fault reads its chunk's entry to learn whether the
-chunk is reserved only in a region that has opened a window (`Ledger::reserved_at`). When the pool
+it (below). An exclusive fault learns whether its chunk is reserved from the chunk's entry it read
+for its span in the same hold (`Ledger::reserved_as_read`). A retry after an undo, which released
+G in between, reads the entry again, and only in a region that has opened a window: a region is
+marked when its first window opens (`RegionNode::windowed`), and the mark stays for the region's
+life (`Ledger::reserved_at`). When the pool
 holds no aligned stretch, or the arena cannot hold the window's records or holds its record in a
 slot past the 32 bits a frame record names it in, the fault is backed as any other and the window
 stays as it was.

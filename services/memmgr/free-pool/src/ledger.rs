@@ -4581,6 +4581,21 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             && self.chunk_at(reg, page_base).state() == ChunkState::Reserved
     }
 
+    /// Whether the chunk of region `reg` holding `page_base` is reserved
+    /// for its superpage window, as [`Ledger::reserved_at`] says: from
+    /// `read`, the chunk's entry as the caller read it ([`Ledger::chunk_at`])
+    /// in the hold it asks in, with no further read of the table, else read
+    /// from the table, as for a caller that has released the hold since and
+    /// whose chunk may have changed in between.
+    #[must_use]
+    pub fn reserved_as_read(&self, reg: NodeIdx, page_base: u64, read: Option<ChunkEntry>) -> bool
+    {
+        read.map_or_else(
+            || self.reserved_at(reg, page_base),
+            |entry| entry.state() == ChunkState::Reserved,
+        )
+    }
+
     /// Whether the superpage window at `win`, a [`SUPERPAGE_BYTES`]-aligned
     /// address, lies whole in region `reg`, whose chunks tile its windows
     /// ([`chunks_tile_windows`]), and no chunk of it has an entry: a window a
@@ -10734,6 +10749,55 @@ mod tests
         assert!(windowed(&l));
         assert!((0..u64::from(SUPERPAGE_CHUNKS)).all(|k| !l.reserved_at(reg, SP_BASE + k * CHUNK)));
         check_window(&l, reg);
+    }
+
+    // The defect caught: a fault in a region a window has opened in that
+    // walks the region's chunk table again to learn whether its chunk is
+    // reserved, though it read the chunk's entry in the same hold, so every
+    // exclusive fault there paid a second descent of the table.
+    #[test]
+    fn a_chunk_entry_read_in_the_hold_says_whether_it_is_reserved_with_no_walk()
+    {
+        let mut l = Ledger::new(
+            CountingStore::default(),
+            VecWords::default(),
+            VecWords::default(),
+            VecWords::default(),
+            refuse_merge,
+        );
+        for _ in 0..2
+        {
+            // SAFETY: the counting store's vector grows on write.
+            unsafe { l.arena.add_page() };
+        }
+        // SAFETY: the test word store grows on write.
+        unsafe { l.index.add_page(&mut l.arena) };
+        // SAFETY: as for the process index.
+        unsafe { l.grants.add_page(&mut l.arena) };
+        let rec = l.insert_process(1, NodeSpec::TOP).unwrap();
+        let len = (u64::from(SUPERPAGE_CHUNKS) + 2) * CHUNK;
+        l.add_region(rec, region(SP_BASE - CHUNK, len), Commit::Uncommitted)
+            .unwrap();
+        let reg = l.region_exact(rec, SP_BASE - CHUNK, len).unwrap();
+        let f = l.reserve_window(reg, SP_BASE, superpage_run()).unwrap();
+        l.back_chunk(rec, reg, f).unwrap();
+        let reads = |l: &Ledger<CountingStore, VecWords>| l.arena.store().reads.get();
+        let last = SP_BASE + (u64::from(SUPERPAGE_CHUNKS) - 1) * CHUNK + PAGE_SIZE;
+        for (va, reserved) in [
+            (SP_BASE - CHUNK, false),
+            (SP_BASE, false),
+            (SP_BASE + CHUNK, true),
+            (last, true),
+        ]
+        {
+            let read = l.chunk_at(reg, va);
+            let before = reads(&l);
+            assert_eq!(l.reserved_as_read(reg, va, Some(read)), reserved, "{va:#x}");
+            assert_eq!(reads(&l), before, "{va:#x}");
+            // Read from the table, the answer is the same, at a walk's reads.
+            assert_eq!(l.reserved_as_read(reg, va, None), reserved, "{va:#x}");
+            assert!(reads(&l) > before, "{va:#x}");
+        }
     }
 
     // Open: the window's run W is kept whole under its one cap, every chunk

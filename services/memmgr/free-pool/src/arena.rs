@@ -750,8 +750,8 @@ impl RegionNode
 
     /// Whether a superpage window has opened in the region at any time
     /// (`services/memmgr/docs/memory-pool.md` § Superpage windows): a region
-    /// where none has holds no reserved chunk, so a fault there reads no
-    /// chunk entry to learn whether its chunk is reserved. The bit is never
+    /// where none has holds no reserved chunk, so a fault's retry there reads
+    /// no chunk entry again to learn whether its chunk is reserved. The bit is never
     /// cleared, and every writer of the node writes it whole from a copy read
     /// in the same hold of the ledger lock ([`Self::fault_score`]), so it
     /// holds for as long as the node does.

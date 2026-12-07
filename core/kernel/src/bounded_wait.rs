@@ -31,8 +31,8 @@ pub const MAX_SPINS_PER_UNIT: u64 = 10_000;
 
 /// Time, in microseconds, a kernel spin on a lock or a cross-CPU condition that
 /// another CPU releases within microseconds may last before the waiter declares a
-/// deadlock and halts. The never-acked step of the IPI ack ladder
-/// ([`ACK_NEVER_ACKED_US`]) is this budget: a healthy holder, even one whose host core
+/// deadlock and halts. It equals the never-acked step of the IPI ack ladder
+/// ([`ACK_NEVER_ACKED_US`], asserted at build time): a healthy holder, even one whose host core
 /// the hypervisor deschedules, releases far sooner, so reaching the budget means the
 /// holder will never release. It bounds no capacity.
 pub const DEADLOCK_BUDGET_US: u64 = 5_000_000;
@@ -178,7 +178,11 @@ pub const ACK_BACKTRACE_US: u64 = 750_000;
 
 /// Listened time, in microseconds, at which the ack wait declares the target never acked
 /// and halts (Phase D).
-pub const ACK_NEVER_ACKED_US: u64 = DEADLOCK_BUDGET_US;
+pub const ACK_NEVER_ACKED_US: u64 = 5_000_000;
+
+// The never-acked step and the deadlock budget name one bound: a change to either alone
+// fails the build.
+const _: () = assert!(ACK_NEVER_ACKED_US == DEADLOCK_BUDGET_US);
 
 /// Time, in microseconds, the ack wait may spend outside its own passes (wall time less
 /// listened time) before it reports the stall once. It is the resend step: time away from

@@ -984,7 +984,7 @@ fn sys_aspace_exit(tf: UserFrame) -> Result<u64, SyscallError>
 
 /// `SYS_THREAD_SLEEP` (46): sleep the calling thread for `arg0` milliseconds.
 ///
-/// The thread is added to a global sleep list and removed from the run queue.
+/// The thread is added to its CPU's sleep list and removed from the run queue.
 /// The timer tick handler wakes it when `current_tick() >= deadline`.
 #[cfg(not(test))]
 fn sys_thread_sleep(tf: UserFrame) -> Result<u64, SyscallError>
@@ -1011,12 +1011,9 @@ fn sys_thread_sleep(tf: UserFrame) -> Result<u64, SyscallError>
     // Set before the park commit: from the commit on, a cancellation
     // (`cancel_ipc_block` under sched_lock) can clear it, and the add below
     // then refuses.
-    // SAFETY: tcb validated non-null.
-    unsafe {
-        (*tcb)
-            .sleep_deadline
-            .store(deadline, core::sync::atomic::Ordering::Relaxed);
-    }
+    // SAFETY: tcb validated non-null; it is this CPU's running thread, not
+    // yet claimable.
+    unsafe { crate::sched::arm_sleep_deadline(tcb, deadline) };
 
     // Commit Running→Blocked under the per-TCB sched_lock (the authoritative
     // serializer for the Scheduling field group). A sleep has no IPC source, so

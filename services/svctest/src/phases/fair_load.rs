@@ -57,25 +57,24 @@
 //! [`TIMED_BOUND`] is logged with the witness's figures and its cause
 //! (`svctest_fair_judge`).
 //!
-//! Under the mixed load the spinners are no such witness: logd and its
-//! callers are not pinned, so the kernel may run them on the probe's CPU while
-//! the spinners wait. A watcher at [`STALL_WATCH_LEVEL`], above every fair
-//! level, pinned to the probe's CPU, sleeps a millisecond at a time instead.
-//! The kernel runs it at each wake whatever fair work the CPU holds, and only
-//! CPU 0's tick wakes a sleeper, so a sleep that took past [`STALL_GAP`] is the
-//! host holding the probe's CPU or CPU 0. Either hold delays the probe's
-//! calls: CPU 0's tick also ends the probe's own sleeps between calls, and
-//! logd and its callers may run on CPU 0. A logd call past [`TIMED_BOUND`]
-//! that such a stall overlaps is left out of the judged calls, whether or not
-//! the kernel delayed it too; one no stall overlaps stays. With fewer than
-//! [`MIN_JUDGED_CALLS`] calls left, the phase runs the mixed load again and
-//! judges the calls of every run together, until that many are left or the
-//! probe has had [`JUDGE_RAN_FOR`] outside the stalls over the runs and made
-//! fewer than that many calls, judged or left out: that shortfall is the
+//! Under the mixed load the spinners are no such witness: logd and its callers
+//! are not pinned, so the kernel may run them on the probe's CPU while the
+//! spinners wait. A watcher at [`STALL_WATCH_LEVEL`], above every fair level,
+//! pinned to the probe's CPU, sleeps a millisecond at a time instead. The
+//! kernel runs it at each wake whatever fair work the CPU holds, and a sleeper
+//! is woken by the tick of the CPU it slept on, so a sleep that took past
+//! [`STALL_GAP`] is the host holding the probe's CPU. That hold delays the
+//! probe's calls and the ends of its own sleeps between them. A logd call past
+//! [`TIMED_BOUND`] that such a stall overlaps is left out of the judged calls,
+//! whether or not the kernel delayed it too; one no stall overlaps stays. With
+//! fewer than [`MIN_JUDGED_CALLS`] calls left, the phase runs the mixed load
+//! again and judges the calls of every run together, until that many are left
+//! or the probe has had [`JUDGE_RAN_FOR`] outside the stalls over the runs and
+//! made fewer than that many calls, judged or left out: that shortfall is the
 //! kernel running the probe too little and fails the phase
-//! (`svctest_fair_judge`). The floor is a liveness check of the
-//! probe, which a host stall does not fail: a stall takes calls out of the
-//! count, and the next run makes them up.
+//! (`svctest_fair_judge`). The floor is a liveness check of the probe, which a
+//! host stall does not fail: a stall takes calls out of the count, and the next
+//! run makes them up.
 //!
 //! At most [`MIXED_RUNS`] runs are made, which bounds the boot's length. A
 //! host that stalls the probe through all of them, so that they leave it less
@@ -233,7 +232,7 @@ const STALL_WATCH_LEVEL: u8 = 21;
 const STALL_WATCH_SLEEP: Duration = Duration::from_millis(1);
 
 /// The length past which one of the stall watcher's sleeps is a host stall
-/// of its CPU or of CPU 0, whose tick wakes it: half the default level's
+/// of its CPU, whose tick wakes it: half the default level's
 /// slice, well past a 1 ms sleep's wake at the next tick and the RT work above
 /// the watcher's level.
 const STALL_GAP: Duration = Duration::from_millis(5);

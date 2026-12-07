@@ -9,7 +9,7 @@
 //!
 //! ## The hazard
 //!
-//! The timer pops an expired timed waiter under `SLEEP_LIST_LOCK`, drops the
+//! The timer pops an expired timed waiter under its sleep list's lock, drops the
 //! lock, then expires the park as a cancel, which reaches the waiter's source
 //! only through the binding it re-reads under the waiter's `sched_lock`
 //! (`ipc::lock_bound_source`). A source whose last capability is deleted in

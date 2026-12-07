@@ -399,8 +399,8 @@ Architecture-specific hardware initialization; x86-64 and RISC-V diverge here.
    where CPUID reports RDTSCP or RDPID, CPUID faulting off where the CPU has it, and
    IA32_U_CET = 0 where it has CET (each AP repeats this in interrupts::init_ap)
 5. Switch to x2APIC mode where CPUID advertises it, software-enable the BSP local APIC
-   with every LVT masked, and mask every I/O APIC entry; then allocate the kept low dword
-   of each discovered GSI's entry (`ioapic::init_entry_storage`, 4 B per GSI, one
+   with every LVT masked, and mask every I/O APIC entry; then allocate the kept entry
+   of each discovered GSI (`ioapic::init_entry_storage`, 8 B per GSI, one
    zero-filled run of pages through `sched::alloc_zeroed_slab`; its failure is fatal),
    which `ioapic::route` keeps and `ioapic::mask` and `ioapic::unmask` write
 6. When Phase 4 decided the kernel runs on shadow stacks, give the handoff stack a shadow
@@ -1040,15 +1040,15 @@ pub(crate) fn fatal(msg: &str) -> !
 `halt_loop` disables interrupts and halts the calling CPU permanently (`hlt` on x86-64,
 `wfi` on RISC-V).
 
-A `fatal()` on the BSP after Phase 9 also ends sleep-list servicing and the BSP-hosted
-watchdog detectors (all-idle softlockup, owed-wake, AP silence), which run only on the BSP,
-so no timeout wakes on any CPU. On a multi-CPU system an AP's BSP-heartbeat check
+A `fatal()` on the BSP after Phase 9 also ends the expiry of the BSP's own sleep list, so no timeout
+of a thread that slept on the BSP wakes, and the BSP-hosted watchdog detectors (all-idle softlockup,
+owed-wake, AP silence), which run only on the BSP. On a multi-CPU system an AP's BSP-heartbeat check
 (`bsp_stall_check`) then reports the halted BSP as a stalled heartbeat once its grace window
 elapses, unless a TLB shootdown is pending: the check defers to one, and a shootdown naming the
-halted BSP ends in the IPI watchdog's `fatal` instead (described below)
-(see [thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md#sleep-list-invariants)
-§ Sleep List Invariants and [scheduling-internals.md](scheduling-internals.md#softlockup-watchdog)
-§ Softlockup Watchdog).
+halted BSP ends in the IPI watchdog's `fatal` instead (described below) (see
+[thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md#sleep-list-invariants) § Sleep List
+Invariants and [scheduling-internals.md](scheduling-internals.md#softlockup-watchdog) § Softlockup
+Watchdog).
 
 Secondary CPU failures after Phase 9 (user-mode entry) are handled by `fatal()` on
 that CPU only; the BSP and other CPUs continue until one needs the halted CPU: it acks no
@@ -1059,6 +1059,8 @@ through its drain until a teardown commits `Exited` over it (see
 [thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md#dealloc_objectthread-drain-protocol)
 § `dealloc_object(Thread)` Drain Protocol, invariant 3, and
 [§ `sys_thread_stop` Cross-CPU Stop Protocol](thread-lifecycle-and-sleep.md#sys_thread_stop-cross-cpu-stop-protocol)).
+The expiry of the halted CPU's own sleep list ends with it, so no timeout of a thread that slept on
+that CPU wakes, as for the BSP above.
 
 ---
 

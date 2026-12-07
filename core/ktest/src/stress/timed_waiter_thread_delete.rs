@@ -9,7 +9,7 @@
 //!
 //! ## The hazard
 //!
-//! The timer pops an expired entry under `SLEEP_LIST_LOCK` and claims the TCB
+//! The timer pops an expired entry under its sleep list's lock and claims the TCB
 //! after dropping the lock; `dealloc_object(Thread)` removes the TCB's entry
 //! under the same lock before it frees the TCB. If the dealloc cleared the
 //! TCB's binding before that removal, a pop in between would snapshot a

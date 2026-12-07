@@ -11,11 +11,13 @@
 //! VAs from its frames' physical addresses, and names the case it measures
 //! in its variant `va=` where it measures both: `congruent`, each page
 //! mapped at the VA whose bits 15:12 equal its frame's, and `offset`, each
-//! page one page above that VA, so that no page is. No page is congruent
-//! with its frame modulo 2 MiB ([`window_va`]): a map or a protect at such a
-//! VA runs the large-leaf promotion check past its first compare, so its cost
-//! would follow where the build's layout places the frame, one frame in 32;
-//! `large_leaf_promote` measures that check.
+//! page one page above that VA, so that no page is. No page that the map and
+//! protect benchmarks time is congruent with its frame modulo 2 MiB
+//! ([`window_va`]): a map or a protect at such a VA runs the large-leaf
+//! promotion check past its first compare, so its cost would follow where the
+//! build's layout places the frame, one frame in 32; `large_leaf_promote`
+//! measures that check. The harvest benchmarks time no map or protect, so
+//! their pages need no such move.
 
 use ::bench::Value;
 

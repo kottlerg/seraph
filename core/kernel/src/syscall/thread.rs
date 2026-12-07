@@ -933,8 +933,8 @@ unsafe fn clear_park_binding(tcb: *mut crate::sched::thread::ThreadControlBlock)
 /// or any per-CPU scheduler lock: this function acquires `tcb.sched_lock` itself
 /// for the binding read-and-clear, and a source's IPC lock under it for the
 /// unlink (a try-lock, the inverse of the canonical source IPC → `sched_lock`
-/// order; `SLEEP_LIST_LOCK` nests inside either as a leaf), so it MUST NOT
-/// hold any IPC source lock or `SLEEP_LIST_LOCK` either. The caller MAY hold
+/// order; a sleep-list lock nests inside either as a leaf), so it MUST NOT
+/// hold any IPC source lock or sleep-list lock either. The caller MAY hold
 /// `THREAD_REGISTRY_LOCK` (ordered before every lock taken here; the
 /// object-teardown walk does), which keeps `tcb` from being freed meanwhile.
 #[cfg(not(test))]
@@ -1301,7 +1301,7 @@ unsafe fn cancel_park(
     if blocked && !refused && snap.0 == IpcThreadState::None
     {
         // SAFETY: tcb is live, kept so by the caller (contract);
-        // SLEEP_LIST_LOCK is a leaf, nested under the held sched_lock.
+        // a sleep-list lock is a leaf, nested under the held sched_lock.
         let removed = unsafe { crate::sched::sleep_list_remove(tcb) };
         if removed
         {
@@ -1732,7 +1732,7 @@ unsafe fn cancel_park(
                     // sig.lock, as at every waiter claim.
                     // SAFETY: tcb is valid, its park was just claimed by the
                     // removal under sig.lock and not yet woken;
-                    // SLEEP_LIST_LOCK is a leaf under both held locks and is
+                    // a sleep-list lock is a leaf under both held locks and is
                     // not held.
                     unsafe { crate::ipc::cancel_timed_entry(tcb) };
                     // SAFETY: tcb is valid, and the won removal under
@@ -1781,7 +1781,7 @@ unsafe fn cancel_park(
                     // eq.lock, as at every waiter claim.
                     // SAFETY: tcb is valid, its park was just claimed by the
                     // removal under eq.lock and not yet woken;
-                    // SLEEP_LIST_LOCK is a leaf under both held locks and is
+                    // a sleep-list lock is a leaf under both held locks and is
                     // not held.
                     unsafe { crate::ipc::cancel_timed_entry(tcb) };
                     // SAFETY: tcb is valid, and the won removal under eq.lock

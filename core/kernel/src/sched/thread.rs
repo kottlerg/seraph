@@ -257,6 +257,42 @@ pub enum IpcThreadState
     BlockedOnWaitSet,
 }
 
+impl IpcThreadState
+{
+    /// This state's code in a carry word (`sched::sleep_home::CarrySnap`).
+    pub const fn carry_code(self) -> u8
+    {
+        match self
+        {
+            Self::None => 0,
+            Self::BlockedOnSend => 1,
+            Self::BlockedOnRecv => 2,
+            Self::BlockedOnReply => 3,
+            Self::BlockedOnFault => 4,
+            Self::BlockedOnNotification => 5,
+            Self::BlockedOnEventQueue => 6,
+            Self::BlockedOnWaitSet => 7,
+        }
+    }
+
+    /// The state whose [`carry_code`](Self::carry_code) is `code`, if any.
+    pub const fn from_carry_code(code: u8) -> Option<Self>
+    {
+        match code
+        {
+            0 => Some(Self::None),
+            1 => Some(Self::BlockedOnSend),
+            2 => Some(Self::BlockedOnRecv),
+            3 => Some(Self::BlockedOnReply),
+            4 => Some(Self::BlockedOnFault),
+            5 => Some(Self::BlockedOnNotification),
+            6 => Some(Self::BlockedOnEventQueue),
+            7 => Some(Self::BlockedOnWaitSet),
+            _ => None,
+        }
+    }
+}
+
 // ── ThreadState ───────────────────────────────────────────────────────────────
 
 /// Lifecycle state of a thread.
@@ -759,30 +795,32 @@ pub unsafe fn consume_park_cancel(tcb: *mut ThreadControlBlock) -> ParkCancel
 // ── Carried timer expiry ──────────────────────────────────────────────────────
 
 /// A thread's carried sleep-timer expiry (`ThreadControlBlock::expiry_carry`):
-/// the popped park's snapshot, which the timer's retry claims against, and
-/// the thread's link in the timer's carry queue (`sched::expiry_carry`).
-#[derive(Clone, Copy)]
+/// its carry word, which says whether a CPU's carry queue holds the thread and
+/// holds the carried park's snapshot, and the thread's link in that queue
+/// (`sched::expiry_carry`, `sched::sleep_home`).
 pub struct ExpiryCarry
 {
-    /// Next thread of the carry queue, or null at its tail.
+    /// Next thread of the carry queue that holds this one, or null at its
+    /// tail. Written only by the CPU whose queue holds the thread, between
+    /// its claim of the link and its release of it, both through `word`.
     pub next: *mut ThreadControlBlock,
-    /// Whether the thread is in the carry queue.
-    pub queued: bool,
-    /// The carried park's IPC state, as the pop snapshotted it.
-    pub ipc_state: IpcThreadState,
-    /// The carried park's `park_seq`, as the pop snapshotted it.
-    pub park_seq: u32,
+    /// The carry word (`sched::sleep_home::CarryWord`): the queued bit and
+    /// the carried park's IPC state code and `park_seq`. Changed only by a
+    /// compare-exchange of a carrying CPU or the swap of the CPU retrying the
+    /// thread.
+    pub word: core::sync::atomic::AtomicU64,
 }
 
 impl ExpiryCarry
 {
     /// Not carried.
-    pub const EMPTY: Self = Self {
-        next: core::ptr::null_mut(),
-        queued: false,
-        ipc_state: IpcThreadState::None,
-        park_seq: 0,
-    };
+    pub const fn new() -> Self
+    {
+        Self {
+            next: core::ptr::null_mut(),
+            word: core::sync::atomic::AtomicU64::new(0),
+        }
+    }
 }
 
 // ── ThreadControlBlock ────────────────────────────────────────────────────────
@@ -963,7 +1001,7 @@ pub struct ThreadControlBlock
     /// § `sys_thread_stop` Cross-CPU Stop Protocol). The timer snapshots it at a
     /// sleep-list pop and claims only the park it popped (§ Sleep List
     /// Invariants). Atomic (Relaxed) because the timer reads it under
-    /// `SLEEP_LIST_LOCK` or the source lock rather than `sched_lock`; every
+    /// its sleep list's lock or the source lock rather than `sched_lock`; every
     /// write holds `sched_lock`. A wrapping `u32` suffices: a snapshot is compared
     /// within one lock-bracketed window, far shorter than 2^32 parks.
     pub park_seq: core::sync::atomic::AtomicU32,
@@ -1412,7 +1450,7 @@ pub struct ThreadControlBlock
     ///
     /// Set by a waker that claims the thread from a wait object (notification,
     /// endpoint, event queue, or wait set) under that object's lock; by the
-    /// sleep timer when it pops a plain sleeper, under `SLEEP_LIST_LOCK`; by
+    /// sleep timer when it pops a plain sleeper, under its sleep list's lock; by
     /// `endpoint_call` / `endpoint_recv` before they publish a reply binding
     /// to it; by a server's `dealloc_object(Thread)` when it claims a
     /// reply-bound or fault-bound client; and by an upcall's cancel
@@ -1483,41 +1521,51 @@ pub struct ThreadControlBlock
     pub exit_reason: u64,
 
     // === Sleep ===
+    /// The CPU whose sleep list holds, or will hold, this thread's pending
+    /// sleep-list entry: the CPU the parker ran on when it set its deadline
+    /// (`sched::arm_sleep_deadline`), stored before `sleep_deadline`, so every
+    /// edge that carries the deadline to a claimer carries it too. Every
+    /// operation on the entry (the add, a removal, a reply rebind, the pop)
+    /// locks that CPU's list. Meaningful only while `sleep_deadline` is
+    /// non-zero or the entry is linked. See
+    /// core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List Invariants.
+    pub sleep_cpu: core::sync::atomic::AtomicU32,
     /// Tick deadline of this thread's pending sleep-list entry (a plain
     /// `SYS_THREAD_SLEEP` or a timed IPC wait); 0 = none. Set by the parker
-    /// before its `sleep_list_add`; cleared under `SLEEP_LIST_LOCK`, by the
-    /// timer pop or `sleep_list_remove`, together with the entry, or by the
-    /// parker's own rollback of a deadline it never listed. Atomic because
-    /// waker prechecks read it under a source lock, not that lock.
+    /// before its `sleep_list_add`; cleared under the lock of the sleep list
+    /// `sleep_cpu` names, by that CPU's timer pop or by `sleep_list_remove`,
+    /// together with the entry, or by the parker's own rollback of a deadline
+    /// it never listed. Atomic because waker prechecks read it under a source
+    /// lock, not that lock.
     /// See core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List Invariants.
     pub sleep_deadline: core::sync::atomic::AtomicU64,
-    /// This thread's node in the sleep list, the global deadline heap
+    /// This thread's node in its CPU's sleep list, a deadline heap
     /// (`sched::deadline_heap`); linked exactly while the thread has a
-    /// sleep-list entry. Owned by `SLEEP_LIST_LOCK`: linked by
-    /// `sleep_list_add`, unlinked by the timer pop or `sleep_list_remove`,
-    /// together with the deadline's clear.
+    /// sleep-list entry. Owned by the lock of the list `sleep_cpu` names:
+    /// linked by `sleep_list_add`, unlinked by that CPU's timer pop or
+    /// `sleep_list_remove`, together with the deadline's clear.
     pub sleep_node: crate::sched::deadline_heap::DeadlineNode,
     /// Expiry pins: the number of sleep-timer expiries that popped one of this
     /// thread's timed IPC parks and have not resolved it. Incremented by the
-    /// pop under `SLEEP_LIST_LOCK`, before its Release clear of
+    /// pop under its list's lock, before its Release clear of
     /// `sleep_deadline`; decremented (Release) by the expiry after its last
     /// access to this TCB, which may be ticks later when the park's source
-    /// stays busy. `dealloc_object(Thread)` waits for it to read 0
-    /// (`sched::expiry_pins_wait`, Acquire) before the free. A count, not a
-    /// flag: the expiry of a carried park and that of a later park can both
-    /// hold one. See core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List
-    /// Invariants.
+    /// stays busy, or by a carry merged into a queued one. `dealloc_object(Thread)`
+    /// waits for it to read 0 (`sched::expiry_pins_wait`, Acquire) before the
+    /// free. A count, not a flag: the expiry of a carried park and that of a
+    /// later park, on the same CPU or two, can both hold one. See
+    /// core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List Invariants.
     pub expiry_pins: core::sync::atomic::AtomicU32,
-    /// The sleep-list timer's carried expiry of this thread: the snapshot of
-    /// a popped timed IPC park whose source stayed busy for the timer's
-    /// bounded tries, and the thread's link in the timer's carry queue
-    /// (`sched::expiry_carry`). Written and read only by the BSP's timer path
-    /// (`sched::sleep_check_wakeups`), which is non-reentrant, so it is a
-    /// bare field (the single-owner exception of docs/coding-standards.md
-    /// § Concurrency). While queued it holds one of [`Self::expiry_pins`],
-    /// which keeps this TCB allocated, and the pin's Release drop follows the
-    /// timer's last write here. See core/kernel/docs/thread-lifecycle-and-sleep.md
-    /// § Sleep List Invariants.
+    /// The sleep-list timer's carried expiry of this thread: the carry word
+    /// (the snapshot of a popped timed IPC park whose source stayed busy for
+    /// the timer's bounded tries, and whether a CPU's carry queue holds the
+    /// thread) and the thread's link in that queue (`sched::expiry_carry`).
+    /// Two CPUs can carry the thread at once, one an earlier park and one a
+    /// later; the word arbitrates (`sched::sleep_home`). While queued the
+    /// thread holds one of [`Self::expiry_pins`], which keeps this TCB
+    /// allocated, and the pin's Release drop follows the timer's last write
+    /// here. See core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List
+    /// Invariants.
     pub expiry_carry: ExpiryCarry,
 
     // === FPU / SIMD / Vector extended state ===

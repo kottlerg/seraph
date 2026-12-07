@@ -1040,9 +1040,10 @@ pub(crate) fn fatal(msg: &str) -> !
 `halt_loop` disables interrupts and halts the calling CPU permanently (`hlt` on x86-64,
 `wfi` on RISC-V).
 
-A `fatal()` on the BSP after Phase 9 also ends the expiry of the BSP's own sleep list, so no timeout
-of a thread that slept on the BSP wakes, and the BSP-hosted watchdog detectors (all-idle softlockup,
-owed-wake, AP silence), which run only on the BSP. On a multi-CPU system an AP's BSP-heartbeat check
+A `fatal()` on the BSP after Phase 9 also ends the BSP-hosted watchdog detectors (all-idle
+softlockup, owed-wake, AP silence), which run only on the BSP, and the expiry of the BSP's own sleep
+list and carry queue, so no park still listed there or held in that queue times out, the queue
+holding parks other CPUs popped too. On a multi-CPU system an AP's BSP-heartbeat check
 (`bsp_stall_check`) then reports the halted BSP as a stalled heartbeat once its grace window
 elapses, unless a TLB shootdown is pending: the check defers to one, and a shootdown naming the
 halted BSP ends in the IPI watchdog's `fatal` instead (described below) (see
@@ -1059,8 +1060,7 @@ through its drain until a teardown commits `Exited` over it (see
 [thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md#dealloc_objectthread-drain-protocol)
 § `dealloc_object(Thread)` Drain Protocol, invariant 3, and
 [§ `sys_thread_stop` Cross-CPU Stop Protocol](thread-lifecycle-and-sleep.md#sys_thread_stop-cross-cpu-stop-protocol)).
-The expiry of the halted CPU's own sleep list ends with it, so no timeout of a thread that slept on
-that CPU wakes, as for the BSP above.
+The expiry of the halted CPU's own sleep list and carry queue ends with it, as for the BSP above.
 
 ---
 

@@ -690,8 +690,9 @@ pub struct IpiWaitCtx<'a>
     pub resend: &'a dyn Fn(),
 }
 
-/// TSC-bounded synchronous-IPI ack wait with re-send and NMI-backtrace escalation. The phase
-/// ladder (A-D) is specified in core/kernel/docs/scheduling-internals.md § IPI Watchdog Ladder.
+/// Synchronous-IPI ack wait with re-send and NMI-backtrace escalation, bounded in the time it
+/// spends listening (`bounded_wait::PassClock`). The phase ladder (A-D) and its stall report
+/// are specified in core/kernel/docs/scheduling-internals.md § IPI Watchdog Ladder.
 ///
 /// # Safety
 /// Ring 0, inside the call envelope (preemption disabled, `IF=1`, side-effect-free `cond`) that
@@ -700,11 +701,12 @@ pub struct IpiWaitCtx<'a>
 #[cfg(not(test))]
 pub unsafe fn wait_for_ack(mut cond: impl FnMut() -> bool, ctx: &IpiWaitCtx<'_>)
 {
-    // A clock-less wait (`elapsed_us` not yet calibrated) falls back to the spin-count
-    // estimate (`bounded_wait::WaitTimer`), so it is bounded too.
-    let mut timer = crate::bounded_wait::WaitTimer::start(super::timer::elapsed_us());
-    let mut resent = false;
-    let mut nmi_sent = false;
+    use crate::bounded_wait::{ACK_PASS_BOUND_US, AckLadder, AckStep, PassClock};
+
+    // A clock-less wait (`elapsed_us` not yet calibrated) runs on the spin-count estimate,
+    // so it is bounded too.
+    let mut clock = PassClock::start(super::timer::elapsed_us(), ACK_PASS_BOUND_US);
+    let mut ladder = AckLadder::new();
     loop
     {
         if cond()
@@ -712,26 +714,43 @@ pub unsafe fn wait_for_ack(mut cond: impl FnMut() -> bool, ctx: &IpiWaitCtx<'_>)
             return;
         }
         core::hint::spin_loop();
-        let elapsed_ms = timer.elapsed(super::timer::elapsed_us()) / 1_000;
-        if elapsed_ms >= 5_000
+        let time = clock.pass(super::timer::elapsed_us());
+        let step = ladder.step(&time);
+        // A pass that nested a long handler may have missed an ack that landed meanwhile:
+        // look again before acting.
+        if step == AckStep::Wait || cond()
         {
-            crate::kprintln_direct!(
-                emergency: "ipi: never acked, target_cpu={} op={} waited={} ms",
+            continue;
+        }
+        match step
+        {
+            AckStep::Wait =>
+            {}
+            AckStep::Resend => (ctx.resend)(),
+            AckStep::Backtrace =>
+            {
+                request_nmi_backtrace(ctx.target_cpu);
+            }
+            AckStep::ReportStall => crate::kprintln!(
+                warn: "ipi: ack wait stalled, target_cpu={} op={} waited={} ms wall={} ms \
+                       longest_pass={} ms",
                 ctx.target_cpu,
                 ctx.op_name,
-                elapsed_ms
-            );
-            crate::fatal("ipi: target CPU never acked");
-        }
-        if !nmi_sent && elapsed_ms >= 750
-        {
-            request_nmi_backtrace(ctx.target_cpu);
-            nmi_sent = true;
-        }
-        if !resent && elapsed_ms >= 250
-        {
-            (ctx.resend)();
-            resent = true;
+                time.listened / 1_000,
+                time.wall / 1_000,
+                time.longest_pass / 1_000
+            ),
+            AckStep::Fatal =>
+            {
+                crate::kprintln_direct!(
+                    emergency: "ipi: never acked, target_cpu={} op={} waited={} ms wall={} ms",
+                    ctx.target_cpu,
+                    ctx.op_name,
+                    time.listened / 1_000,
+                    time.wall / 1_000
+                );
+                crate::fatal("ipi: target CPU never acked");
+            }
         }
     }
 }

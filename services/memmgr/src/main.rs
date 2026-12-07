@@ -189,7 +189,7 @@ const FRAME_VA_UNMAPPED: u64 = u64::MAX;
 
 /// Base of the receive-thread zone: one slot of [`THREAD_SLOT_PAGES`] for
 /// each CPU, slot `c` for the receive thread hard-affine to CPU `c`
-/// ([`start_receive_thread`]). A slot holds, from its base, an unmapped guard
+/// ([`make_receive_thread`]). A slot holds, from its base, an unmapped guard
 /// page, the thread's stack, a guard page, its IPC buffer page, a guard page,
 /// and the thread's chunk buffer ([`ChunkBuf`]), the next slot's leading
 /// guard page after it. Slot 0 holds only the chunk buffer: CPU 0's receive
@@ -8456,7 +8456,7 @@ fn refill_slots(held: &mut Held, answer: &mut Answer, fill: CacheFill)
 extern "C" fn receive_entry(ipc_page: u64) -> !
 {
     // SAFETY: `ipc_page` is this thread's IPC buffer page, mapped in its slot
-    // of the receive-thread zone for it alone (`start_receive_thread`).
+    // of the receive-thread zone for it alone (`make_receive_thread`).
     if unsafe { syscall::ipc_buffer_set(ipc_page) }.is_err()
     {
         syscall::thread_exit();
@@ -8473,9 +8473,9 @@ extern "C" fn receive_entry(ipc_page: u64) -> !
         .saturating_sub(THREAD_ZONE_VA + IPC_PAGE_OFFSET * PAGE_SIZE)
         .checked_div(THREAD_SLOT_PAGES * PAGE_SIZE)
         .unwrap_or(0);
-    // SAFETY: `start_receive_thread` mapped the buffer read-write in this
+    // SAFETY: `make_receive_thread` mapped the buffer read-write in this
     // thread's slot and made the page tables of its CPU's chunk window before
-    // it started the thread (`map_chunk_space`); only this thread reaches
+    // the thread was started (`map_chunk_space`); only this thread reaches
     // either.
     let space = unsafe { ChunkSpace::new(chunk_buf as *mut ChunkBuf, chunk_space::window_va(cpu)) };
     serve(0, cpu, ipc_page as *mut u64, space, boot)

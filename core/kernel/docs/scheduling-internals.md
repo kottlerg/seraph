@@ -2099,21 +2099,41 @@ target PCID/ASID — see [memory-internals.md](memory-internals.md).)
 
 Every synchronous-IPI ack wait MUST route through `arch::current::interrupts::wait_for_ack` (file:
 `core/kernel/src/arch/x86_64/interrupts.rs`, mirrored in
-`core/kernel/src/arch/riscv64/interrupts.rs`). The helper bounds the wait against wall-clock time
-via `timer::elapsed_us` (the TSC on x86-64, the `time` CSR on riscv64) and escalates through four
-phases keyed off the elapsed-microseconds delta from the start of the wait:
+`core/kernel/src/arch/riscv64/interrupts.rs`). The helper bounds the time the wait spends
+listening for the acks, read through `timer::elapsed_us` (the TSC on x86-64, the `time` CSR on
+riscv64), and escalates through four phases keyed off that listened time:
 
 | Phase | Window | Action |
 |---|---|---|
 | A | 0 – 250 ms | Spin with `core::hint::spin_loop()` while `cond()` reports unacked. |
 | B | 250 – 750 ms | Call `ctx.resend()` once at the boundary, then continue spinning. Recovers from a dropped IPI under emulators with non-deterministic LAPIC delivery. |
 | C | 750 ms – 5 s | x86-64: request a backtrace from that CPU (`request_nmi_backtrace(target_cpu)`: increment the per-CPU request count returned by `nmi_backtrace_request(target_cpu)` and send a vector-2 NMI to that CPU); the target's dedicated NMI handler dumps its `TrapFrame` to serial so the eventual Phase-D panic is diagnosable. RISC-V: emit a single logged warning (no S-mode NMI surface; Phase C degrades to a warn). |
-| D | > 5 s | Print `target_cpu`, `op_name`, `elapsed_ms` to serial, then `crate::fatal`. |
+| D | > 5 s | Print `target_cpu`, `op_name`, the listened time (`waited=`) and the wall time since the start of the wait (`wall=`) to serial, then `crate::fatal`. |
 
-Before the timer is calibrated `elapsed_us` gives no reading, and the ladder runs on an elapsed
-time estimated from the spin count (`bounded_wait::WaitTimer`, at most `MAX_SPINS_PER_UNIT`
-spins per microsecond), which never overstates the true time, so a clock-less wait is bounded
-and never escalates early. A wait that started without a reading stays on the estimate.
+The listened time is a `bounded_wait::PassClock`'s: each pass of the wait's loop adds its own
+duration, capped at `ACK_PASS_BOUND_US` (1 ms). The wait runs with interrupts enabled, so a
+handler nested in a pass, or a host's deschedule of the waiter's vCPU, lengthens that pass by
+time in which the waiter did not look at its acks; the cap counts at most 1 ms of it, while a
+pass of the loop itself, a nested timer tick included, takes microseconds and counts whole. With
+no pass over the cap the listened time is the wall time. The phases are the pure decision
+`bounded_wait::AckLadder`, which takes at most one action per pass, in phase order, so Phases B
+and C have acted before Phase D. A pass whose clock reading makes an action due checks `cond()`
+again before acting, so an ack that landed during a long pass ends the wait instead.
+
+Time the wait spends outside its passes (wall time less listened time) is reported once per wait,
+when it reaches `ACK_STALL_REPORT_US` (250 ms, the Phase-B step), by a warning that carries the
+listened time, the wall time and the longest pass. A wait whose every pass is held off past the
+cap reaches Phase D only after `ACK_NEVER_ACKED_US` / `ACK_PASS_BOUND_US` (5000) passes, so the
+ladder bounds no wall time: a wait that lasts longer than `ACK_NEVER_ACKED_US` plus
+`ACK_STALL_REPORT_US` (5.25 s) of wall time has either reached Phase D or reported its stall.
+What lengthens the passes lies outside the ladder, which names it by the stall report and the
+wall time of its Phase-D line.
+
+Before the timer is calibrated `elapsed_us` gives no reading, and the ladder runs on a time
+estimated from the spin count (at most `MAX_SPINS_PER_UNIT` spins per microsecond, as
+`bounded_wait::WaitTimer` estimates), which never overstates the true time and advances only by
+the wait's own spins, so a clock-less wait is bounded and never escalates early. A wait that
+started without a reading stays on the estimate.
 
 `wait_for_ack` MUST be called with preemption disabled and `IF=1` / `sstatus.SIE=1` — the same
 envelope `mm::tlb_shootdown::shootdown` establishes. The `cond` closure MUST be side-effect-free
@@ -2829,8 +2849,8 @@ progress, so the all-idle detector, both heartbeat cross-checks and the hardlock
 firing
 while `tlb_shootdown::any_pending()` reports any per-CPU request slot with
 CPUs still to ack. The shootdown's own escalation ladder (§ IPI Watchdog
-Ladder: at 0.75 s an NMI backtrace on x86-64 or a single logged warning on
-RISC-V, `crate::fatal` at 5 s in arch `wait_for_ack`) is the authoritative detector
+Ladder: at 0.75 s of listened time an NMI backtrace on x86-64 or a single logged
+warning on RISC-V, `crate::fatal` at 5 s in arch `wait_for_ack`) is the authoritative detector
 for a genuinely stuck IPI. A non-shootdown stall is decided again once the
 pending slots drain: by the all-idle detector at the end of its next sweep (the
 next tick up to 128 CPUs), and by the AP-silence check when its sweep next reads

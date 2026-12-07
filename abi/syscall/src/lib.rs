@@ -1466,10 +1466,11 @@ pub const MAP_SHARED_TEXT: u64 = 1 << 8;
 /// After clearing the leaf PTEs across the requested span, reclaim each
 /// intermediate page table that the cleared span leaves empty back to the
 /// address space's page-table growth pool, crediting `pt_growth_budget_bytes`
-/// (observable via `cap_info(CAP_INFO_ASPACE_PT_BUDGET)`). A single coarse
-/// TLB and paging-structure-cache shootdown closes the teardown, plus one span
-/// invalidation each time the cleared frames overflow the kernel's frame-map
-/// release batch. A table the span covers only in part is reclaimed once it
+/// (observable via `cap_info(CAP_INFO_ASPACE_PT_BUDGET)`). The kernel tears
+/// the span down in 2 MiB pieces, each closed by a TLB and
+/// paging-structure-cache shootdown, plus one invalidation each time the
+/// cleared frames overflow the kernel's frame-map release batch, and takes
+/// its CPU's pending interrupts between pieces. A table the span covers only in part is reclaimed once it
 /// is left empty, so spans that together clear it reclaim it. memmgr sets this
 /// at `UNREGISTER_REGION` to release a demand region's page tables mid-life
 /// rather than holding them until address-space death.

@@ -1151,8 +1151,9 @@ fn table_is_empty(table: &[PageTableEntry; 512]) -> bool
 /// user mapping path; they are skipped (never descended, never freed), so a
 /// table holding one is never seen as empty. The root frame is never freed.
 ///
-/// Issues no TLB flush: the caller (`AddressSpace::unmap_region_pooled`)
-/// invalidates the span's TLB and paging-structure-cache entries on every CPU
+/// Issues no TLB flush: the caller (`AddressSpace::unmap_region_pooled`, once
+/// for each 2 MiB piece of its span) invalidates the span's TLB and
+/// paging-structure-cache entries on every CPU
 /// running the space while holding `pt_lock`, so a freed frame cannot be popped
 /// and reused before every CPU is coherent (see
 /// [memory-internals.md](../../../docs/memory-internals.md) § TLB Management).

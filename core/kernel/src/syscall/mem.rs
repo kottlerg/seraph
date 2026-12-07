@@ -27,6 +27,17 @@ use super::UserFrame;
 use crate::arch::current::trap_frame::TrapFrame;
 use syscall::SyscallError;
 
+/// Pages a mapping syscall's page loop passes per stretch with interrupts
+/// masked: `SYS_MEM_MAP`'s frame pins and mapping loop, and the page loops of
+/// `SYS_MEM_UNMAP`, `SYS_MEM_PROTECT` and `SYS_MMIO_MAP` (`syscall::hw`). A
+/// page costs a page-table walk, a leaf write and a local invalidation, or a
+/// pin's one frame-map count, and the pages are as many as the caller names,
+/// so each loop takes this CPU's pending interrupts
+/// (`cap::object::interrupt_window`) between batches of this many pages:
+/// one leaf table's worth (core/kernel/docs/memory-internals.md § Interrupt
+/// Windows of the Mapping Syscalls).
+pub(crate) const MAPPING_BATCH_PAGES: u64 = 512;
+
 /// `SYS_MEM_MAP` (16): map a Memory cap's pages into a user address space.
 ///
 /// Arguments, return, and errors: `core/kernel/docs/syscalls.md` § `SYS_MEM_MAP` (16).
@@ -96,17 +107,18 @@ pub fn sys_mem_map(tf: UserFrame) -> Result<u64, SyscallError>
         crate::mm::icache::sync_user_code();
     }
 
-    // The pins the call takes under the read lock below, declared before its
-    // guard so that every return path drops them after it: a pin's release
-    // runs with no lock held, since a last reference frees its object there
-    // (`cap::object::release_ref`'s contract).
+    // The capability pins the call takes below, declared before the read
+    // lock's guards so that every return path drops them after those: a
+    // pin's release runs with no lock held, since a last reference frees its
+    // object there (`cap::object::release_ref`'s contract).
     let still_held;
     let aspace_slot;
-    // Read-lock the cap across the validate-and-commit sequence: shrinks of
-    // `memory.size` by a concurrent `sys_memory_split` would otherwise race
-    // with the bound check below or the mapping loop. RAII guard releases on
-    // every return path.
-    let _frame_guard = crate::cap::object::MemoryReadGuard::acquire(memory_ref);
+    // Read-lock the cap for the bound check: a concurrent `sys_memory_split`
+    // shrinks `memory.size` under the write lock. `pin_map_span` (below)
+    // releases the lock: after the pins of a span of one batch, or before
+    // those of a longer one, whose loop the caller sizes, checking the bound
+    // again under a second hold.
+    let frame_guard = crate::cap::object::MemoryReadGuard::acquire(memory_ref);
 
     let memory_phys = memory_ref.base;
     let memory_size = memory_ref.size;
@@ -136,25 +148,25 @@ pub fn sys_mem_map(tf: UserFrame) -> Result<u64, SyscallError>
     let phys_end = phys_base
         .checked_add(span_len)
         .ok_or(SyscallError::InvalidArgument)?;
-
-    // Retype/map boundary (docs/capability-model.md § Typed Memory). Pin the
-    // range's frames in the frame map first, then read the bump cursor: a
-    // retype publishes its cursor before it reads the frame map, so with the
-    // fences on both sides either this map sees the retype's cursor or the
-    // retype sees the pin (core/kernel/docs/memory-internals.md § Frame Map
-    // Table). Every live retype lies below the cursor, so a range at or above
-    // the page-rounded cursor holds none, and none can be carved under the
-    // pinned frames while this call maps them. The pins drop when the call
-    // returns; each installed leaf holds its own count.
-    let pins = FramePins::pin(phys_base, phys_end)?;
-    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-    let retyped_end = crate::cap::retype::current_bump(memory_ref)
-        .div_ceil(PAGE_SIZE as u64)
-        .saturating_mul(PAGE_SIZE as u64);
-    if byte_offset < retyped_end
-    {
-        return Err(SyscallError::InvalidArgument);
-    }
+    // Pin the span's frames and confirm, with them counted, that the span is
+    // the object's and at or above its retype cursor (`pin_map_span`). From
+    // there the pins, held to the call's return, stand in for the read lock,
+    // which `pin_map_span` has released, and the mapping loop holds no lock
+    // and takes this CPU's interrupts between its batches (`map_range`). The
+    // pins drop when the call returns, on every exit, the mapping loop's
+    // failure included (the guard's `Drop`), with no lock held; each
+    // installed leaf holds its own count.
+    let pins = pin_map_span(
+        memory_ref,
+        frame_guard,
+        MapSpan {
+            memory_phys,
+            byte_offset,
+            byte_end,
+            phys_base,
+            phys_end,
+        },
+    )?;
 
     // Revocation/map boundary (core/kernel/docs/memory-internals.md § Frame
     // Map Table). Resolve the handle again now that the frames are pinned: a
@@ -220,11 +232,117 @@ pub fn sys_mem_map(tf: UserFrame) -> Result<u64, SyscallError>
 
     let (virts, frames) = (virt_base..virt_end, phys_base..phys_end);
     // SAFETY: `aspace_slot` pins as_ptr and aso_raw for the call; the range
-    // is user, its frames those of the Memory cap checked above, pinned.
+    // is user, its frames those of the Memory cap checked above, pinned; no
+    // lock is held.
     unsafe { map_range(as_ptr, aso_raw, virts, frames, page_flags, grant) }?;
 
     drop(pins);
     Ok(0)
+}
+
+/// The span a `SYS_MEM_MAP` maps: its bytes `[byte_offset, byte_end)` of
+/// the Memory object whose base was `memory_phys` at the bound check, and
+/// their frames `[phys_base, phys_end)`, clamped as data.
+#[cfg(not(test))]
+#[derive(Clone, Copy)]
+struct MapSpan
+{
+    memory_phys: u64,
+    byte_offset: u64,
+    byte_end: u64,
+    phys_base: u64,
+    phys_end: u64,
+}
+
+/// Pin the frames of `span` (`FramePins`) and confirm, with them counted,
+/// that the span lies at or above `memory`'s page-rounded retype cursor and
+/// is still the object's, releasing `guard`, `memory`'s read lock, which
+/// the caller took for its bound check. On every return the lock is released
+/// before the pins drop, but one: a failed pin of a span of one batch at most
+/// lowers the counts it raised inside `FramePins::pin`, under the lock and
+/// within that batch, so it opens no window.
+///
+/// Retype/map boundary (docs/capability-model.md § Typed Memory): the frames
+/// are pinned and fenced before the cursor is read. A retype publishes its
+/// cursor before it reads the frame map, so with the fences on both sides
+/// either this call sees the retype's cursor or the retype sees the pins
+/// (core/kernel/docs/memory-internals.md § Frame Map Table). Every live
+/// retype lies below the cursor, so a span at or above the page-rounded
+/// cursor holds none, and none can be carved under the pinned frames while
+/// the caller maps them.
+///
+/// A span of at most [`MAPPING_BATCH_PAGES`] pages is pinned and checked
+/// under `guard`: its pin loop opens no window, so the hold masks a waiting
+/// writer for one batch at most. A longer span is pinned with no lock held,
+/// the pin loop taking this CPU's interrupts between its batches, since a
+/// split or a merge waits on the write lock with interrupts masked, holding
+/// the derivation lock, and a hold across the loop would mask that CPU, and
+/// every CPU waiting on the derivation lock, for the whole loop. Its checks
+/// then run under a second hold. A split between the two holds may have
+/// shrunk the object below the span, whose frames a retype of the tail may
+/// then carve. A split keeps the object's base, and a merge keeps the
+/// surviving object's and consumes the other only when one slot names it,
+/// which the caller's re-lookup then finds freed; so an object whose base and
+/// size still cover the span holds every pinned frame, and from the second
+/// hold a retype that carves one sees the pins counted on it.
+///
+/// Once the pins stand, each party the lock ordered against the caller is
+/// ordered by them instead:
+/// - a retype (`cap::retype::retype_allocate`) publishes its cursor and then
+///   refuses an advance over any frame `frame_map::any_mapped` finds
+///   counted, which covers the pins, whether it carves this object or a tail
+///   a later split took from it;
+/// - a revocation clears the slot before its issuer reads the mapping count,
+///   which covers the pins, and the caller's re-lookup runs after them (the
+///   revocation/map boundary);
+/// - a split (`sys_memory_split`) reads no mapping and no pin: one that lands
+///   while the caller maps leaves what the same split after the call leaves,
+///   the leaves on the frames it moves to the tail included, so the call is
+///   ordered before it.
+///
+/// # Errors
+/// `InvalidArgument` when the span lies below the cursor or left the object;
+/// `FramePins::pin`'s errors.
+#[cfg(not(test))]
+fn pin_map_span(
+    memory: &crate::cap::object::MemoryObject,
+    guard: crate::cap::object::MemoryReadGuard<'_>,
+    span: MapSpan,
+) -> Result<FramePins, SyscallError>
+{
+    let below_cursor = |memory: &crate::cap::object::MemoryObject| {
+        let retyped_end = crate::cap::retype::current_bump(memory)
+            .div_ceil(crate::mm::PAGE_SIZE as u64)
+            .saturating_mul(crate::mm::PAGE_SIZE as u64);
+        span.byte_offset < retyped_end
+    };
+    if span.phys_end.saturating_sub(span.phys_base)
+        <= MAPPING_BATCH_PAGES.saturating_mul(crate::mm::PAGE_SIZE as u64)
+    {
+        // One batch: no window opens under `guard` (above), and a partial
+        // pin's unpins run under it, within the same batch.
+        let pins = FramePins::pin(span.phys_base, span.phys_end)?;
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        let refused = below_cursor(memory);
+        drop(guard);
+        if refused
+        {
+            return Err(SyscallError::InvalidArgument);
+        }
+        return Ok(pins);
+    }
+    drop(guard);
+    let pins = FramePins::pin(span.phys_base, span.phys_end)?;
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    let refused = {
+        let _second = crate::cap::object::MemoryReadGuard::acquire(memory);
+        memory.base != span.memory_phys || span.byte_end > memory.size || below_cursor(memory)
+    };
+    if refused
+    {
+        return Err(SyscallError::InvalidArgument);
+    }
+    Ok(pins)
 }
 
 /// Map the pages of `virts` to the frames of `phys`, in order, for
@@ -237,10 +355,15 @@ pub fn sys_mem_map(tf: UserFrame) -> Result<u64, SyscallError>
 /// leaves: the pages before the first that fails stay mapped, and that one
 /// fails with `OutOfMemory`.
 ///
+/// The loop takes this CPU's pending interrupts
+/// (`cap::object::interrupt_window`) between batches of
+/// [`MAPPING_BATCH_PAGES`] pages, a group counting as its pages.
+///
 /// # Safety
 /// `aso` is a live `AddressSpaceObject` and `aspace` its `AddressSpace`, both
 /// pinned for the call; `virts` lies in the user range, and `phys` is a
 /// range of 4 KiB-aligned frames of a Memory cap the caller pins for the call.
+/// The caller holds no lock.
 #[cfg(not(test))]
 // Inlined into SYS_MEM_MAP, its one caller: out of line, every map, a one-page
 // map included, pays a call, a frame and the callee-saved spills of the loop.
@@ -262,16 +385,34 @@ unsafe fn map_range(
     // SAFETY: the caller's contract.
     let aso = unsafe { &*aso };
     let group_bytes = (USER_MAP_GROUP_PAGES as u64).wrapping_mul(PAGE_SIZE as u64);
+    let mut windows = crate::cap::object::BatchWindows::new(MAPPING_BATCH_PAGES);
     let mut virt = virts.start;
     let mut frame = phys.start;
     while virt < virts.end && frame < phys.end
     {
         // Each lies below its range's end, so neither difference wraps.
-        let step = if group_bytes > PAGE_SIZE as u64
+        let group_flags = (group_bytes > PAGE_SIZE as u64
             && virts.end.wrapping_sub(virt) >= group_bytes
             && phys.end.wrapping_sub(frame) >= group_bytes
-            && (virt | frame).is_multiple_of(group_bytes)
-            && let Some(group_flags) = flags.for_frames(frame, group_bytes)
+            && (virt | frame).is_multiple_of(group_bytes))
+        .then(|| flags.for_frames(frame, group_bytes))
+        .flatten();
+        // A group the step may map counts as its pages, so a batch that a
+        // declined group shortens only takes its window sooner.
+        let weight = if group_flags.is_some()
+        {
+            USER_MAP_GROUP_PAGES as u64
+        }
+        else
+        {
+            1
+        };
+        if windows.step_weighted(weight)
+        {
+            // No lock is held (the caller's contract).
+            crate::cap::object::interrupt_window();
+        }
+        let step = if let Some(group_flags) = group_flags
             // SAFETY: the caller's contract, for each page of the group, which
             // lies in both ranges.
             && unsafe { aspace.map_group_pooled(virt, frame, group_flags, grant, aso) }
@@ -402,7 +543,13 @@ struct FramePins
 #[cfg(not(test))]
 impl FramePins
 {
-    /// Raise the count of each frame in `[phys, end)`.
+    /// Raise the count of each frame in `[phys, end)`, taking this CPU's
+    /// pending interrupts (`cap::object::interrupt_window`) between batches
+    /// of [`MAPPING_BATCH_PAGES`] frames. `sys_mem_map` pins a span of more
+    /// than one batch with no lock held, and one of one batch at most under
+    /// its Memory object's read lock (`pin_map_span`); a direct-map store batch
+    /// pins under its Memory objects' read locks, and pins fewer frames than a
+    /// batch. Pins of one batch at most open no window.
     ///
     /// # Errors
     /// `OutOfMemory` when a frame's count is saturated; nothing stays pinned.
@@ -419,8 +566,15 @@ impl FramePins
             end,
             pages: 0,
         };
+        let mut windows = crate::cap::object::BatchWindows::new(MAPPING_BATCH_PAGES);
         for frame in (phys..end).step_by(crate::mm::PAGE_SIZE)
         {
+            if windows.step()
+            {
+                // No lock is held: only `sys_mem_map`'s pins reach a window
+                // (above).
+                crate::cap::object::interrupt_window();
+            }
             crate::mm::frame_map::raise(frame).map_err(|()| SyscallError::OutOfMemory)?;
             // Bounded by the span's frame count, a `usize`: cannot saturate.
             pins.pages = pins.pages.saturating_add(1);
@@ -430,13 +584,21 @@ impl FramePins
 
     /// Mark each pinned frame as shared text (`SYS_MEM_MAP` with
     /// `MAP_SHARED_TEXT`). Each holds this guard's count, so each mark
-    /// stands until the frame's last count is lowered.
+    /// stands until the frame's last count is lowered. Runs with no lock
+    /// held, and takes this CPU's pending interrupts between batches of
+    /// [`MAPPING_BATCH_PAGES`] frames.
     fn mark_shared_text(&self)
     {
+        let mut windows = crate::cap::object::BatchWindows::new(MAPPING_BATCH_PAGES);
         for frame in (self.phys..self.end)
             .step_by(crate::mm::PAGE_SIZE)
             .take(self.pages)
         {
+            if windows.step()
+            {
+                // No lock is held (above).
+                crate::cap::object::interrupt_window();
+            }
             crate::mm::frame_map::mark_shared_text(frame);
         }
     }
@@ -454,12 +616,25 @@ impl FramePins
 #[cfg(not(test))]
 impl Drop for FramePins
 {
+    /// Lower each count the guard raised, taking this CPU's pending
+    /// interrupts between batches of [`MAPPING_BATCH_PAGES`] frames. Only a
+    /// guard of more than one batch reaches a window, and only
+    /// `sys_mem_map`'s are that long; they drop with no lock held. A guard of
+    /// one batch at most may drop under a Memory object's read lock: a store
+    /// batch's, and a partial pin of a `sys_mem_map` span of one batch
+    /// (`pin_map_span`); it opens no window ([`FramePins::pin`]).
     fn drop(&mut self)
     {
+        let mut windows = crate::cap::object::BatchWindows::new(MAPPING_BATCH_PAGES);
         for frame in (self.phys..self.end)
             .step_by(crate::mm::PAGE_SIZE)
             .take(self.pages)
         {
+            if windows.step()
+            {
+                // No lock is held (above).
+                crate::cap::object::interrupt_window();
+            }
             crate::mm::frame_map::lower(frame);
         }
     }
@@ -535,9 +710,10 @@ pub fn sys_mem_unmap(tf: UserFrame) -> Result<u64, SyscallError>
 
     if flags & MEM_UNMAP_RECLAIM_PTS != 0
     {
-        // Region teardown: clear the whole span and reclaim each now-empty
-        // intermediate page table to the AS's pool, with one coarse shootdown
-        // (plus the span invalidations of the frame-map release batch).
+        // Region teardown: clear the span and reclaim each now-empty
+        // intermediate page table to the AS's pool, in 2 MiB pieces, each
+        // closed by its own invalidation (plus those of the frame-map release
+        // batch), with an interrupt window between pieces.
         // SAFETY: as_ptr is the AddressSpace of the AddressSpaceObject
         // `aspace_slot` pins for the call.
         let aspace = unsafe { &*as_ptr };
@@ -551,8 +727,16 @@ pub fn sys_mem_unmap(tf: UserFrame) -> Result<u64, SyscallError>
     }
     else
     {
+        // The pages are as many as the caller names, mapped or not, so the
+        // loop takes this CPU's interrupts between batches; no lock is held
+        // between two pages.
+        let mut windows = crate::cap::object::BatchWindows::new(MAPPING_BATCH_PAGES);
         for virt in (virt_base..virt_end).step_by(PAGE_SIZE)
         {
+            if windows.step()
+            {
+                crate::cap::object::interrupt_window();
+            }
             // SAFETY: as_ptr is the AddressSpace of the AddressSpaceObject
             // `aspace_slot` pins for the call.
             let aspace = unsafe { &*as_ptr };
@@ -685,9 +869,15 @@ pub fn sys_mem_protect(tf: UserFrame) -> Result<u64, SyscallError>
     // Each page is also bounded by its own leaf's grant, the Write and Execute
     // of the capability that mapped it: the Memory cap named here authorises
     // the call, not the frames under the range. A page that refuses stops the
-    // loop with the pages before it already changed.
+    // loop with the pages before it already changed. The loop takes this
+    // CPU's interrupts between batches; no lock is held between two pages.
+    let mut windows = crate::cap::object::BatchWindows::new(MAPPING_BATCH_PAGES);
     for virt in (virt_base..virt_end).step_by(PAGE_SIZE)
     {
+        if windows.step()
+        {
+            crate::cap::object::interrupt_window();
+        }
         // SAFETY: as_ptr is the AddressSpace of the AddressSpaceObject
         // `aspace_slot` pins for the call.
         let aspace = unsafe { &*as_ptr };
@@ -1477,6 +1667,10 @@ pub fn sys_memory_merge(_tf: &mut TrapFrame) -> Result<u64, SyscallError>
 /// (`cap::retype::CLEAR_BATCH_PAGES`), so a call masks interrupts for one
 /// batch's stores at a time, a zero no longer than a free's clear does.
 const STORE_BATCH_PAGES: usize = crate::cap::retype::CLEAR_BATCH_PAGES;
+
+// A store batch's frame pins (`FramePins`) stay within one mapping batch, so
+// they open no interrupt window under the locks the batch holds.
+const _: () = assert!(STORE_BATCH_PAGES as u64 <= MAPPING_BATCH_PAGES);
 
 /// The return-work bits on which a direct-map store stops between two
 /// batches whatever else holds, and returns the pages stored so far: the

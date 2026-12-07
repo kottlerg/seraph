@@ -29,7 +29,8 @@
 //! and [`route`] keeps the low dword it programs, which [`mask`] and [`unmask`]
 //! write (§ Kept entries). [`route`], [`mask`] and [`unmask`] run on any CPU (`SYS_IRQ_REGISTER`, `SYS_IRQ_ACK`, the
 //! device-IRQ dispatch in interrupt context, and the Interrupt dealloc path, which
-//! masks a line), so each holds `IOAPIC_LOCK`, a
+//! masks a line), and the stuck-entry check on each CPU's timer interrupt (§ Stuck
+//! entries), so each holds `IOAPIC_LOCK`, a
 //! leaf lock taken with interrupts disabled, across its whole access sequence;
 //! otherwise another CPU's select could land between a select and its window
 //! access and redirect the value to another entry, and so that the entry and its kept
@@ -42,10 +43,12 @@
 //! single-threaded before any IRQ is routed and takes no lock.
 //!
 //! # Kept entries
-//! [`route`] keeps the low dword it programs for each GSI, masked ([`ENTRY_LOWS`],
-//! one word per GSI below [`gsi_limit`], allocated at Phase 5 by
-//! [`init_entry_storage`]), and [`mask`] and [`unmask`] write that word with the
-//! mask bit set or clear: one select and one write each, with no read of the entry.
+//! [`route`] keeps the low dword it programs for each GSI, masked (the `low` word of
+//! the GSI's [`KeptEntry`] in [`KEPT_ENTRIES`], one per GSI below [`gsi_limit`],
+//! allocated at Phase 5 by [`init_entry_storage`]), and [`mask`] and [`unmask`] write
+//! that word with the mask bit set or clear: one select and one write each, with no read
+//! of the entry. The entry's other word, `marks`, is the stuck-entry check's (§ Stuck
+//! entries).
 //! An entry's registers are written whole, 32 bits at a time, so a change to one
 //! field writes every other field of its dword too (82093AA datasheet § 3.0), which
 //! the kept word supplies; only the kernel writes them. The I/O APIC updates two
@@ -105,8 +108,70 @@
 //! arrived while the entry was masked is lost. A delivery a CPU accepted while its line was being released leaves Remote
 //! IRR set until its EOI. The release's mask clears the bit where the I/O APIC lists it
 //! read/write (§ Kept entries); where it is read-only, the bit stays set when the line is
-//! routed again, on another vector, before that delivery's EOI, and [`route`] clears it
-//! before it programs the entry again ([`remote_irr_clear`]).
+//! routed again, on another vector, before that delivery's EOI, and [`route`] EOIs the
+//! pin before it programs the entry again ([`pin_eoi`]).
+//!
+//! A pin is EOI'd by its I/O APIC's version, as Linux's `__eoi_ioapic_pin` does. Version
+//! 0x20 and later (Intel ICH5 onward and the PCH, AMD's FCH at 0x21, QEMU's userspace
+//! I/O APIC) have an EOI register at offset 0x40: a write of a vector clears Remote IRR in
+//! every level-triggered entry with that vector, as a local APIC's EOI broadcast does.
+//! An earlier one (the 82093AA; KVM's and Xen's emulated I/O APICs, at 0x11) has none,
+//! and writing the entry masked and edge-triggered clears the bit ([`remote_irr_clear`]);
+//! the entry is then written as it is to stay. An EOI of a vector two lines on different
+//! CPUs share clears both lines' bits, as a broadcast does: a masked entry loses nothing,
+//! and an unmasked one whose line still asserts is delivered once more.
+//!
+//! # Stuck entries
+//! A level-triggered entry whose Remote IRR stays set with no delivery left to EOI it
+//! forwards nothing more: an EOI broadcast or a delivery the platform lost, a vector
+//! accepted with its TMR bit clear (no broadcast follows), or a message an interrupt
+//! remapping fault dropped. Each CPU with level lines routed to it checks them from its
+//! timer interrupt about every [`CHECK_PERIOD_MS`] ms ([`check_stuck_entries`], from
+//! `timer::timer_isr`). A count of the CPU's level lines in its [`VectorRow`], kept by
+//! [`route`] and [`unroute`] under `irq`'s routing lock, skips the check on a CPU with
+//! none, and a countdown in the same row spaces the checks ([`countdown_step`]). The
+//! check enters the CPU's delivery gate (`irq::within_own_gate`), so a route release
+//! waits it out as it does a delivery, and within the gate a slot naming a line means
+//! the line's entry is this CPU's route of it, or masked. For each slot naming a line
+//! whose kept low dword is level-triggered, under `IOAPIC_LOCK`, it reads the entry,
+//! then, only for an entry that reads stuck, the vector's bits in this CPU's local APIC
+//! IRR and ISR (`interrupts::vector_held`), and judges the line ([`judge`]):
+//!
+//! - masked, edge-triggered, Remote IRR clear, or another vector than the slot's: clear.
+//!   A masked entry with Remote IRR set is mid-cycle: its delivery masked it before the
+//!   EOI, or its drivers still owe an acknowledgement.
+//! - the vector in this CPU's IRR or ISR: clear; the delivery is accepted and not yet
+//!   EOI'd.
+//! - otherwise suspect; and suspect at the next check too: the pin is EOI'd
+//!   ([`pin_eoi`]) and the recovery counted in the GSI's `marks` word, and logged at
+//!   WARN at the GSI's 1st, 2nd, 4th, 8th and later power-of-two recoveries
+//!   ([`warns_at`]).
+//!
+//! The entry is read before the local APIC, so that an entry read stuck means a lost
+//! delivery: Remote IRR read set belongs to a delivery the I/O APIC sent before the
+//! entry's read, and the line's only destination is this CPU, which runs the check with
+//! interrupts disabled, so a delivery it accepted by the local APIC's read is in its IRR
+//! (not yet taken) or ISR (not yet EOI'd). Read the other way round, a delivery sent
+//! between the two reads would read stuck. A message still in transit at one check has
+//! landed by the next, hence the second observation. A wrong recovery clears Remote IRR
+//! early, which costs at most one spurious delivery on a level line, never a lost one.
+//!
+//! Neither `IOAPIC_LOCK` nor the gate can be held on the check's own CPU when the check
+//! runs. Every holder of `IOAPIC_LOCK` takes it through `sync::Spinlock::lock_raw`, which
+//! disables interrupts first and keeps them disabled until `unlock_raw`, and the only
+//! other entry of a gate is `irq::deliver`, in a device interrupt's handler, which runs
+//! with interrupts disabled from the gate's entry to its exit; the timer interrupt lands
+//! inside neither. The check takes the gate, then `IOAPIC_LOCK`, as a delivery does
+//! (its mask in `irq::deliver_line`), and nothing else inside the gate: it enters the
+//! gate once per slot, and logs a recovery's WARN after the gate's exit, so a route
+//! change waiting out the gate never waits behind the log or the console. A route change takes `irq`'s routing lock, then
+//! `IOAPIC_LOCK` (`route`, `mask`, `unmask`), releases it, and only then waits out a
+//! gate (`irq::DeliveryGate::wait_out`): no path holds `IOAPIC_LOCK` while it waits for
+//! a gate, and neither a delivery nor the check takes the routing lock, so the orders
+//! form no cycle.
+//!
+//! The check depends on a periodic tick on every CPU that owns a level line (`timer`
+//! module doc § Timer ISR): a CPU whose tick stopped would leave its lines unchecked.
 //!
 //! # Modification notes
 //! - Every GSI is routed by `interrupts::route_device_irq` (from `SYS_IRQ_ROUTE`, through
@@ -114,15 +179,17 @@
 //!   holder nor a binding remains, and unmasked by `interrupts::unmask` (from
 //!   `SYS_IRQ_ACK`).
 //! - After [`init`], an entry's low dword is written only by [`route`], which keeps
-//!   it, and by [`mask`] and [`unmask`], which write the kept word: a new writer of
-//!   the low dword keeps the word in step under `IOAPIC_LOCK` (§ Kept entries).
+//!   it, by [`mask`] and [`unmask`], which write the kept word, and by a pin EOI on an
+//!   I/O APIC with no EOI register, which writes the entry masked and edge-triggered and
+//!   then the kept word ([`pin_eoi`]): a new writer of the low dword keeps the word in
+//!   step under `IOAPIC_LOCK` (§ Kept entries).
 
 #![expect(
     clippy::cast_possible_truncation,
     reason = "u64→usize APIC MMIO address arithmetic; bounded by APIC layout"
 )]
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 
 use crate::irq::{Slot, SlotEntry};
 
@@ -137,8 +204,17 @@ const IOWIN: usize = 0x10;
 
 /// I/O APIC identification register.
 const IOAPICID: u32 = 0x00;
-/// I/O APIC version register (bits [23:16] = max redirection entry index).
+/// I/O APIC version register (bits [23:16] = max redirection entry index, bits [7:0] = the
+/// version).
 const IOAPICVER: u32 = 0x01;
+
+/// EOI register offset, on an I/O APIC of version [`EOI_REGISTER_VERSION`] or later: a
+/// write of a vector clears Remote IRR in every level-triggered entry with that vector
+/// (module doc § Trigger and polarity).
+const IOAPIC_EOI: usize = 0x40;
+
+/// The first I/O APIC version with an EOI register ([`IOAPIC_EOI`]).
+const EOI_REGISTER_VERSION: u8 = 0x20;
 
 /// First IDT vector assigned to device IRQs, the one after the timer vector.
 pub const DEVICE_VECTOR_BASE: u8 = 33;
@@ -165,17 +241,28 @@ pub const BROADCAST_APIC_ID: u32 = 0xFF;
 /// vector the search would otherwise reach before any other free one
 /// ([`release_vector_in`]). The search moves through the vectors in turn, so a released
 /// vector is taken again only once the search comes round to it, not by the next route
-/// while other vectors are free (`interrupts::unroute_device_irq`). The zeroed row is all
-/// free, its search starting at the first vector.
+/// while other vectors are free (`interrupts::unroute_device_irq`). The row also holds the
+/// stuck-entry check's state (module doc § Stuck entries): the count of level-triggered
+/// lines routed to the CPU, and the ticks left until the CPU's next check. The zeroed row
+/// is all free, its search starting at the first vector, with no level line.
 #[repr(C)]
 struct VectorRow
 {
     slots: [SlotEntry; DEVICE_VECTOR_COUNT],
+    /// Written and read only under `irq`'s routing lock, `Relaxed`.
     cursor: AtomicU32,
+    /// Level-triggered lines routed to the CPU: written by [`route`] and [`unroute`] under
+    /// `irq`'s routing lock, read by the CPU's own check, `Relaxed`. At most
+    /// [`DEVICE_VECTOR_COUNT`].
+    level_lines: AtomicU16,
+    /// Timer ticks until the CPU's next check; read and written only by the CPU's own
+    /// timer interrupt, `Relaxed`.
+    check_countdown: AtomicU16,
 }
 
 // docs/limits.md states the slab's per-CPU cost from this size: 217 slot entries of
-// 8 bytes, and the 4-byte cursor padded to the entries' 8-byte alignment.
+// 8 bytes, the 4-byte cursor, and the two 2-byte check words, which fill the cursor's
+// padding to the entries' 8-byte alignment.
 const _: () = assert!(core::mem::size_of::<VectorRow>() == 1744);
 
 /// The device-vector slab: one [`VectorRow`] per CPU.
@@ -384,28 +471,170 @@ const REDIR_ACTIVE_LOW: u32 = 1 << 13;
 /// [`mask`] and [`unmask`] write it (module doc § Kept entries).
 const REDIR_REMOTE_IRR: u32 = 1 << 14;
 
-/// The low dword [`route`] writes first, before the entry it programs, when the
-/// entry it replaces is `current`: when `current`'s Remote IRR is set, the same
-/// entry masked and edge-triggered, which clears Remote IRR, and `None`
-/// otherwise.
-///
-/// A level delivery a CPU accepted while the line was being released leaves
-/// Remote IRR set. When the line is routed again, on another vector, before
-/// that delivery's EOI, the EOI of the old vector matches the entry no more,
-/// and a level entry whose Remote IRR stays set delivers nothing more. Writing
-/// the trigger mode edge clears Remote IRR (the 82093AA, QEMU's and KVM's I/O
-/// APICs alike); only the mask and trigger bits change, as Linux's
-/// `__eoi_ioapic_pin` does.
-const fn remote_irr_clear(current: u32) -> Option<u32>
+/// Vector field of the low dword of a redirection entry (bits 7:0), in either format.
+const REDIR_VECTOR: u32 = 0xFF;
+
+/// The low dword that clears the Remote IRR of an entry whose low dword is `current`
+/// on an I/O APIC with no EOI register: the same entry masked and edge-triggered.
+/// Writing the trigger mode edge clears Remote IRR (the 82093AA, QEMU's and KVM's I/O
+/// APICs alike); only the mask and trigger bits change, as Linux's `__eoi_ioapic_pin`
+/// does.
+const fn remote_irr_clear(current: u32) -> u32
 {
-    if current & REDIR_REMOTE_IRR == 0
+    (current | REDIR_MASK) & !REDIR_LEVEL & !REDIR_REMOTE_IRR
+}
+
+/// How a pin is EOI'd ([`pin_eoi`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PinEoi
+{
+    /// Write this vector to the I/O APIC's EOI register ([`IOAPIC_EOI`]).
+    Register(u32),
+    /// Write this low dword to the entry ([`remote_irr_clear`]); the caller then writes
+    /// the entry as it is to stay.
+    Toggle(u32),
+}
+
+/// How to EOI the pin whose entry's low dword reads `current`, on an I/O APIC of
+/// version `version` (module doc § Trigger and polarity): its vector to the EOI register
+/// from [`EOI_REGISTER_VERSION`], the entry masked and edge-triggered below it.
+const fn pin_eoi(version: u8, current: u32) -> PinEoi
+{
+    if version >= EOI_REGISTER_VERSION
     {
-        None
+        PinEoi::Register(current & REDIR_VECTOR)
     }
     else
     {
-        Some((current | REDIR_MASK) & !REDIR_LEVEL & !REDIR_REMOTE_IRR)
+        PinEoi::Toggle(remote_irr_clear(current))
     }
+}
+
+// ── Stuck-entry check ─────────────────────────────────────────────────────────
+
+/// About how often each CPU with level lines checks them (module doc § Stuck entries).
+const CHECK_PERIOD_MS: u64 = 100;
+
+/// The timer ticks between two checks at `ticks_per_second` timer interrupts a second:
+/// [`CHECK_PERIOD_MS`] of them, at least one, and at most what the row's countdown
+/// holds.
+fn check_period_ticks(ticks_per_second: u64) -> u16
+{
+    let ticks = ticks_per_second.saturating_mul(CHECK_PERIOD_MS) / 1000;
+    u16::try_from(ticks.max(1)).unwrap_or(u16::MAX)
+}
+
+/// One timer tick of a CPU's countdown `left`: whether the check is due, and the
+/// countdown after the tick, which a due check re-arms to `period` ticks.
+const fn countdown_step(left: u16, period: u16) -> (bool, u16)
+{
+    match left.checked_sub(1)
+    {
+        Some(left) => (false, left),
+        None => (true, period.saturating_sub(1)),
+    }
+}
+
+/// A route change that moves a CPU's level-line count ([`level_lines_after`]).
+#[derive(Clone, Copy)]
+enum RouteChange
+{
+    /// A line is routed to the CPU ([`route`]).
+    Routed,
+    /// A line is released from it ([`unroute`]).
+    Released,
+}
+
+/// A CPU's level-line count `count` after `change` of a line whose kept low dword is
+/// `low`: one more or one fewer for a level-triggered line, unchanged for an
+/// edge-triggered one.
+const fn level_lines_after(count: u16, low: u32, change: RouteChange) -> u16
+{
+    if low & REDIR_LEVEL == 0
+    {
+        return count;
+    }
+    match change
+    {
+        RouteChange::Routed => count.saturating_add(1),
+        RouteChange::Released => count.saturating_sub(1),
+    }
+}
+
+/// Whether an entry whose low dword reads `low` is stuck on `vector` unless a delivery
+/// of it is held: unmasked, level-triggered, Remote IRR set, and delivering `vector`.
+const fn reads_stuck(low: u32, vector: u8) -> bool
+{
+    low & (REDIR_MASK | REDIR_LEVEL | REDIR_REMOTE_IRR) == (REDIR_LEVEL | REDIR_REMOTE_IRR)
+        && low & REDIR_VECTOR == vector as u32
+}
+
+/// The stuck-entry check's judgement of one line ([`judge`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Verdict
+{
+    /// The entry is live, or mid-cycle: forget any suspicion.
+    Clear,
+    /// Stuck at this check, not at the one before.
+    Suspect,
+    /// Stuck at this check and the one before: EOI the pin.
+    Recover,
+}
+
+/// Judge a line whose entry's low dword reads `low`, routed to this CPU on `vector`,
+/// with the marks word `marks` (suspect when it read stuck at the check before), and
+/// `held` reading whether this CPU's local APIC holds `vector` in its IRR or ISR, called
+/// only for an entry that reads stuck, after the entry's read (module doc § Stuck
+/// entries).
+fn judge(low: u32, vector: u8, marks: u32, held: impl FnOnce() -> bool) -> Verdict
+{
+    if !reads_stuck(low, vector) || held()
+    {
+        Verdict::Clear
+    }
+    else if marks & MARK_SUSPECT != 0
+    {
+        Verdict::Recover
+    }
+    else
+    {
+        Verdict::Suspect
+    }
+}
+
+/// [`KeptEntry::marks`] bit: the line read stuck at its CPU's last check. The bits
+/// below it count the line's recoveries.
+const MARK_SUSPECT: u32 = 1 << 31;
+
+/// A line's `marks` word after a check judged it `verdict`: the suspect bit set for
+/// [`Verdict::Suspect`], and clear otherwise, with one more recovery counted for
+/// [`Verdict::Recover`] (the count stops at its largest value).
+const fn marks_after(marks: u32, verdict: Verdict) -> u32
+{
+    let recoveries = marks & !MARK_SUSPECT;
+    match verdict
+    {
+        Verdict::Clear => recoveries,
+        Verdict::Suspect => recoveries | MARK_SUSPECT,
+        Verdict::Recover =>
+        {
+            if recoveries < !MARK_SUSPECT
+            {
+                recoveries.wrapping_add(1)
+            }
+            else
+            {
+                recoveries
+            }
+        }
+    }
+}
+
+/// Whether a line's `recoveries`th recovery is logged: the 1st, 2nd, 4th, 8th and every
+/// later power of two, so a line that loses its EOIs often logs a line per doubling.
+const fn warns_at(recoveries: u32) -> bool
+{
+    recoveries.is_power_of_two()
 }
 
 /// The low dword of a masked redirection entry delivering `vector` in fixed mode
@@ -434,12 +663,16 @@ struct IoApicState
     phys_base: u64,
     gsi_base: u32,
     pin_count: u32,
+    /// The version register's version field, which says how a pin is EOI'd
+    /// ([`pin_eoi`]).
+    version: u8,
 }
 
 const EMPTY_STATE: IoApicState = IoApicState {
     phys_base: 0,
     gsi_base: 0,
     pin_count: 0,
+    version: 0,
 };
 
 /// Discovered I/O APICs, populated once by [`init`] from
@@ -452,28 +685,53 @@ const EMPTY_STATE: IoApicState = IoApicState {
 static mut IOAPICS: [IoApicState; MAX_IOAPICS] = [EMPTY_STATE; MAX_IOAPICS];
 static mut IOAPIC_COUNT: usize = 0;
 
-/// Serialises the `IOREGSEL`/`IOWIN` access sequences of [`route`], [`mask`]
-/// and [`unmask`] across CPUs, their accesses to the kept low dwords, and the
-/// device-interrupt EOI against them ([`serialized`]; module doc § Locking). A
-/// leaf lock: nothing is acquired while it is held.
+/// Serialises the `IOREGSEL`/`IOWIN` access sequences and the EOI-register writes of
+/// [`route`], [`mask`], [`unmask`] and the stuck-entry check across CPUs, their
+/// accesses to the kept entries, and the device-interrupt EOI against them
+/// ([`serialized`]; module doc § Locking). A leaf lock: nothing is acquired while it is
+/// held.
 static IOAPIC_LOCK: crate::sync::Spinlock = crate::sync::Spinlock::new();
 
 // ── Kept entries ──────────────────────────────────────────────────────────────
 
-/// Base of the kept low dwords (module doc § Kept entries), one `AtomicU32` per
-/// GSI below [`ENTRY_LOW_COUNT`]; null before [`init_entry_storage`]. A word is
-/// written by [`route`] and read by [`mask`] and [`unmask`], each under
-/// `IOAPIC_LOCK`, which orders them; zero (the allocation's fill) is the word of a
-/// GSI never routed.
+/// One GSI's kept state: the low dword [`route`] programmed (module doc § Kept entries)
+/// and the stuck-entry check's marks (§ Stuck entries). Zero, the allocation's fill, is
+/// the state of a GSI never routed.
+struct KeptEntry
+{
+    /// The low dword [`route`] programmed, masked: written by [`route`], read by
+    /// [`mask`], [`unmask`] and the check, under `IOAPIC_LOCK`.
+    low: AtomicU32,
+    /// [`MARK_SUSPECT`] and the line's recovery count: read and written by the check,
+    /// and its suspect bit cleared by [`route`], under `IOAPIC_LOCK`.
+    marks: AtomicU32,
+}
+
+impl KeptEntry
+{
+    /// The state of a GSI never routed.
+    #[cfg(test)]
+    const fn zeroed() -> Self
+    {
+        Self {
+            low: AtomicU32::new(0),
+            marks: AtomicU32::new(0),
+        }
+    }
+}
+
+/// Base of the kept entries (module doc § Kept entries), one [`KeptEntry`] per GSI below
+/// [`KEPT_ENTRY_COUNT`]; null before [`init_entry_storage`]. Every access to an entry's
+/// words holds `IOAPIC_LOCK`, which orders them.
 #[cfg(not(test))]
-static ENTRY_LOWS: core::sync::atomic::AtomicPtr<AtomicU32> =
+static KEPT_ENTRIES: core::sync::atomic::AtomicPtr<KeptEntry> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 
-/// Number of words at [`ENTRY_LOWS`], stored before its base is published.
+/// Number of entries at [`KEPT_ENTRIES`], stored before its base is published.
 #[cfg(not(test))]
-static ENTRY_LOW_COUNT: AtomicU32 = AtomicU32::new(0);
+static KEPT_ENTRY_COUNT: AtomicU32 = AtomicU32::new(0);
 
-/// Allocate the kept low dwords for the GSIs the discovered I/O APICs cover
+/// Allocate the kept entries for the GSIs the discovered I/O APICs cover
 /// ([`gsi_limit`]), zero-filled, from the boot allocator: a table sized by the
 /// discovered hardware, so no ceiling is paid for in BSS. Halts the boot when no
 /// run of pages is long enough (`sched::alloc_zeroed_slab`). Called once on the BSP
@@ -483,34 +741,36 @@ static ENTRY_LOW_COUNT: AtomicU32 = AtomicU32::new(0);
 pub fn init_entry_storage(allocator: &mut crate::mm::BuddyAllocator)
 {
     let count = gsi_limit();
-    // At most ROOT_IRQ_COUNT (32768) words, so the byte count does not saturate; a
-    // table of no GSIs still takes one word, which no GSI reaches.
+    // At most ROOT_IRQ_COUNT (32768) entries, so the byte count does not saturate; a
+    // table of no GSIs still takes one entry, which no GSI reaches.
     let bytes = (count as usize)
         .max(1)
-        .saturating_mul(core::mem::size_of::<AtomicU32>());
-    let base = crate::sched::alloc_zeroed_slab::<AtomicU32>(bytes, allocator, "IOAPIC_ENTRY_LOWS");
-    ENTRY_LOW_COUNT.store(count, Ordering::Relaxed);
-    ENTRY_LOWS.store(base, Ordering::Release);
+        .saturating_mul(core::mem::size_of::<KeptEntry>());
+    let base =
+        crate::sched::alloc_zeroed_slab::<KeptEntry>(bytes, allocator, "IOAPIC_KEPT_ENTRIES");
+    KEPT_ENTRY_COUNT.store(count, Ordering::Relaxed);
+    KEPT_ENTRIES.store(base, Ordering::Release);
 }
 
-/// The kept low dwords, empty before [`init_entry_storage`].
+/// The kept entries, empty before [`init_entry_storage`].
 #[cfg(not(test))]
-fn entry_lows() -> &'static [AtomicU32]
+fn kept_entries() -> &'static [KeptEntry]
 {
-    let base = ENTRY_LOWS.load(Ordering::Acquire);
+    let base = KEPT_ENTRIES.load(Ordering::Acquire);
     if base.is_null()
     {
         return &[];
     }
-    let count = ENTRY_LOW_COUNT.load(Ordering::Relaxed) as usize;
-    // SAFETY: init_entry_storage allocated at least `count` zero-filled words at
+    let count = KEPT_ENTRY_COUNT.load(Ordering::Relaxed) as usize;
+    // SAFETY: init_entry_storage allocated at least `count` zero-filled entries at
     // `base` and stored `count` before publishing `base` (Release, paired with the
-    // Acquire above); zero is a valid AtomicU32, and the table is never freed.
+    // Acquire above); a zeroed KeptEntry is two zero AtomicU32s, valid values, and the
+    // table is never freed.
     unsafe { core::slice::from_raw_parts(base, count) }
 }
 
-/// GSI `gsi`'s kept low dword in `table`, or `None` for a GSI past it.
-fn kept_low(table: &[AtomicU32], gsi: u32) -> Option<&AtomicU32>
+/// GSI `gsi`'s kept entry in `table`, or `None` for a GSI past it.
+fn kept_entry(table: &[KeptEntry], gsi: u32) -> Option<&KeptEntry>
 {
     table.get(usize::try_from(gsi).ok()?)
 }
@@ -535,14 +795,31 @@ const fn kept_write(kept: u32, masking: Masking) -> u32
     }
 }
 
-/// The I/O APIC base, the pin and the kept low dword of `gsi`, or `None` for a GSI
-/// no discovered I/O APIC owns or one past the kept table (above the Interrupt id
-/// space, which no route reaches).
+/// Where a GSI's redirection entry is, and its kept state ([`entry_of`]).
 #[cfg(not(test))]
-fn entry_of(gsi: u32) -> Option<(u64, u32, &'static AtomicU32)>
+struct Entry
 {
-    let (base, pin) = lookup_ioapic_for_gsi(gsi)?;
-    Some((base, pin, kept_low(entry_lows(), gsi)?))
+    /// The I/O APIC's physical base.
+    base: u64,
+    /// The I/O APIC's version ([`pin_eoi`]).
+    version: u8,
+    /// The intra-I/O APIC pin.
+    pin: u32,
+    kept: &'static KeptEntry,
+}
+
+/// The entry of `gsi`, or `None` for a GSI no discovered I/O APIC owns or one past
+/// the kept table (above the Interrupt id space, which no route reaches).
+#[cfg(not(test))]
+fn entry_of(gsi: u32) -> Option<Entry>
+{
+    let (state, pin) = lookup_ioapic_for_gsi(gsi)?;
+    Some(Entry {
+        base: state.phys_base,
+        version: state.version,
+        pin,
+        kept: kept_entry(kept_entries(), gsi)?,
+    })
 }
 
 /// One past the highest GSI the I/O APICs in `states` cover, capped at `ceiling`: the
@@ -582,8 +859,8 @@ pub fn owns(gsi: u32) -> bool
     lookup_ioapic_for_gsi(gsi).is_some()
 }
 
-/// Locate the IOAPIC owning `gsi`. Returns `(phys_base, intra_ioapic_pin)`.
-fn lookup_ioapic_for_gsi(gsi: u32) -> Option<(u64, u32)>
+/// Locate the IOAPIC owning `gsi`. Returns its state and the intra-I/O APIC pin.
+fn lookup_ioapic_for_gsi(gsi: u32) -> Option<(IoApicState, u32)>
 {
     // SAFETY: IOAPIC_COUNT and IOAPICS are written exactly once during init,
     // before any IRQ delivery; reads observe the fully-written value.
@@ -598,7 +875,7 @@ fn lookup_ioapic_for_gsi(gsi: u32) -> Option<(u64, u32)>
         if let Some(pin) = gsi.checked_sub(s.gsi_base)
             && pin < s.pin_count
         {
-            return Some((s.phys_base, pin));
+            return Some((s, pin));
         }
     }
     None
@@ -657,7 +934,7 @@ unsafe fn ioapic_read(phys_base: u64, reg: u32) -> u32
 // ── Public interface ──────────────────────────────────────────────────────────
 
 /// Initialise every I/O APIC reported by the bootloader: read its pin count
-/// from the version register, mask all entries.
+/// and version from the version register, mask all entries.
 ///
 /// # Safety
 /// Must be called from a single-threaded context after Phase 3 completes and
@@ -682,6 +959,7 @@ pub unsafe fn init()
         // SAFETY: single-threaded init phase after Phase 3; direct map active.
         let ver = unsafe { ioapic_read(entry.phys_base, IOAPICVER) };
         let max_entry = (ver >> 16) & 0xFF;
+        let version = (ver & 0xFF) as u8;
         // At most 256: the field is eight bits wide.
         let pin_count = max_entry.saturating_add(1);
 
@@ -692,15 +970,17 @@ pub unsafe fn init()
             phys_base: entry.phys_base,
             gsi_base: entry.gsi_base,
             pin_count,
+            version,
         };
 
         crate::kprintln_serial!(
-            "ioapic: found, index={} base={:#x} id={:#x} gsi_base={} pins={}",
+            "ioapic: found, index={} base={:#x} id={:#x} gsi_base={} pins={} version={:#x}",
             i,
             entry.phys_base,
             ioapic_id,
             entry.gsi_base,
-            pin_count
+            pin_count,
+            version
         );
         if entry.gsi_base.saturating_add(pin_count) > super::ROOT_IRQ_COUNT
         {
@@ -761,78 +1041,241 @@ const fn redirection_entry(vector: u8, mode: u32, destination: Destination) -> (
     }
 }
 
-/// Program a redirection entry for `gsi` to deliver `vector` to `destination`.
+/// Program a redirection entry for `gsi` to deliver `vector` to `destination`, a
+/// device vector of CPU `cpu`.
 ///
 /// The entry is programmed masked, and its low dword kept for [`mask`] and
 /// [`unmask`] (module doc § Kept entries); call [`unmask`] when ready to receive.
 /// Uses fixed delivery, with the trigger mode and polarity `mode` names
 /// ([`redirection_entry`]). An entry whose Remote IRR a stale level delivery
-/// left set is first rewritten masked and edge-triggered, which clears it
-/// ([`remote_irr_clear`]). A GSI no discovered I/O APIC owns, or one past the kept
-/// table, is left alone (`interrupts::route_device_irq` checks [`owns`] first).
+/// left set has its pin EOI'd first ([`pin_eoi`]). A level-triggered line counts
+/// among `cpu`'s level lines until [`unroute`], and starts unsuspected by the
+/// stuck-entry check (module doc § Stuck entries). A GSI no discovered I/O APIC owns,
+/// or one past the kept table, is left alone (`interrupts::route_device_irq` checks
+/// [`owns`] first).
 ///
 /// # Safety
-/// Must only be called after [`init`].
+/// Must only be called after [`init`], under `irq`'s routing lock.
 #[cfg(not(test))]
-pub unsafe fn route(gsi: u32, vector: u8, destination: Destination, mode: u32)
+pub unsafe fn route(gsi: u32, cpu: usize, vector: u8, destination: Destination, mode: u32)
 {
-    let Some((base, pin, kept)) = entry_of(gsi)
+    let Some(entry) = entry_of(gsi)
     else
     {
         return;
     };
     let (low, high) = redirection_entry(vector, mode, destination);
-    let (low_reg, high_reg) = redirection_regs(pin);
+    let (low_reg, high_reg) = redirection_regs(entry.pin);
 
     // SAFETY: the flags go to the unlock_raw below.
     let saved = unsafe { IOAPIC_LOCK.lock_raw() };
+    // SAFETY: caller ensures init() has completed; IOAPIC_LOCK, held, covers the
+    // select/window pair.
+    let current = unsafe { ioapic_read(entry.base, low_reg) };
+    if current & REDIR_REMOTE_IRR != 0
+    {
+        // SAFETY: init() has completed; IOAPIC_LOCK is held; the entry is
+        // programmed whole below.
+        unsafe { eoi_pin(&entry, low_reg, current) };
+    }
     #[expect(
         clippy::multiple_unsafe_ops_per_block,
-        reason = "every access is to pin `pin`'s redirection entry of the I/O APIC at `base`, \
+        reason = "both accesses are to pin `pin`'s redirection entry of the I/O APIC at `base`, \
                   under the IOAPIC_LOCK held here"
     )]
     // SAFETY: caller ensures init() has completed; entry remains masked
     // until unmask(). IOAPIC_LOCK, held, covers every select/window pair.
     unsafe {
-        if let Some(clear) = remote_irr_clear(ioapic_read(base, low_reg))
-        {
-            ioapic_write(base, low_reg, clear);
-        }
-        ioapic_write(base, low_reg, low);
-        ioapic_write(base, high_reg, high);
+        ioapic_write(entry.base, low_reg, low);
+        ioapic_write(entry.base, high_reg, high);
     }
-    kept.store(low, Ordering::Relaxed);
+    entry.kept.low.store(low, Ordering::Relaxed);
+    let marks = entry.kept.marks.load(Ordering::Relaxed);
+    entry
+        .kept
+        .marks
+        .store(marks_after(marks, Verdict::Clear), Ordering::Relaxed);
     // SAFETY: paired with the lock_raw above.
     unsafe { IOAPIC_LOCK.unlock_raw(saved) };
+    if let Some(row) = vector_row(cpu)
+    {
+        let count = row.level_lines.load(Ordering::Relaxed);
+        row.level_lines.store(
+            level_lines_after(count, low, RouteChange::Routed),
+            Ordering::Relaxed,
+        );
+    }
 }
 
-/// Write `gsi`'s redirection entry from its kept low dword, masked or unmasked
-/// ([`kept_write`]); a GSI with no kept word ([`entry_of`]) is left alone.
+/// Release `gsi`'s route to CPU `cpu`: mask its entry ([`mask`]), and take a
+/// level-triggered line off `cpu`'s level lines. Called by
+/// `interrupts::unroute_device_irq` for a line [`route`] programmed, before the line's
+/// vector is released.
 ///
 /// # Safety
-/// Must only be called after [`init`].
+/// Must only be called after [`init`], under `irq`'s routing lock.
 #[cfg(not(test))]
-unsafe fn write_kept(gsi: u32, masking: Masking)
+pub unsafe fn unroute(gsi: u32, cpu: usize)
 {
-    let Some((base, pin, kept)) = entry_of(gsi)
+    // SAFETY: the caller's contract covers write_kept's.
+    let Some(low) = (unsafe { write_kept(gsi, Masking::Masked) })
     else
     {
         return;
     };
-    let (reg, _) = redirection_regs(pin);
+    if let Some(row) = vector_row(cpu)
+    {
+        let count = row.level_lines.load(Ordering::Relaxed);
+        row.level_lines.store(
+            level_lines_after(count, low, RouteChange::Released),
+            Ordering::Relaxed,
+        );
+    }
+}
+
+/// EOI `entry`'s pin, whose low dword reads `current`, at register `low_reg`, the way
+/// its I/O APIC's version allows ([`pin_eoi`]): its vector to the EOI register, or the
+/// entry written masked and edge-triggered, after which the caller writes the entry as
+/// it is to stay. Returns which of the two it did.
+///
+/// # Safety
+/// After [`init`], with `IOAPIC_LOCK` held.
+#[cfg(not(test))]
+unsafe fn eoi_pin(entry: &Entry, low_reg: u32, current: u32) -> PinEoi
+{
+    let eoi = pin_eoi(entry.version, current);
+    match eoi
+    {
+        PinEoi::Register(vector) =>
+        {
+            let base = super::paging::direct_map_base().wrapping_add(entry.base) as usize;
+            // SAFETY: `entry.base` is a discovered I/O APIC's MMIO base, mapped through the
+            // direct map, and its version has the EOI register at IOAPIC_EOI.
+            unsafe { core::ptr::write_volatile(base.wrapping_add(IOAPIC_EOI) as *mut u32, vector) };
+        }
+        PinEoi::Toggle(clear) =>
+        {
+            // SAFETY: the caller holds IOAPIC_LOCK after init().
+            unsafe { ioapic_write(entry.base, low_reg, clear) };
+        }
+    }
+    eoi
+}
+
+/// Check the level-triggered lines routed to the executing CPU for a stuck entry, when
+/// its countdown has run out (module doc § Stuck entries). Called from
+/// `timer::timer_isr` on every tick, with interrupts disabled; a CPU with no level line
+/// pays one load.
+#[cfg(not(test))]
+pub fn check_stuck_entries()
+{
+    let cpu = super::cpu::current_cpu() as usize;
+    let Some(row) = vector_row(cpu)
+    else
+    {
+        return;
+    };
+    if row.level_lines.load(Ordering::Relaxed) == 0
+    {
+        return;
+    }
+    let period = check_period_ticks(super::timer::ticks_per_second());
+    let (due, left) = countdown_step(row.check_countdown.load(Ordering::Relaxed), period);
+    row.check_countdown.store(left, Ordering::Relaxed);
+    if !due
+    {
+        return;
+    }
+    for (index, slot) in row.slots.iter().enumerate()
+    {
+        // One slot per gate entry, so the WARN below runs outside the gate (module doc
+        // § Stuck entries).
+        let recovered = crate::irq::within_own_gate(|| match (slot.load(), vector_at(index))
+        {
+            (Slot::Line(gsi), Some(vector)) => check_line(gsi, vector).map(|n| (gsi, vector, n)),
+            _ => None,
+        });
+        if let Some(Some((gsi, vector, recoveries))) = recovered
+        {
+            crate::kprintln!(
+                warn: "ioapic: stuck entry recovered, gsi={} vector={} cpu={} recoveries={}",
+                gsi,
+                vector,
+                cpu,
+                recoveries
+            );
+        }
+    }
+}
+
+/// Judge line `gsi`, routed to the executing CPU on `vector`, and EOI its pin when it
+/// reads stuck at two checks in a row (module doc § Stuck entries). Returns the line's
+/// recovery count when this recovery is one to log at WARN ([`warns_at`]), which the
+/// caller logs after the gate's exit. Called inside the CPU's delivery gate, with
+/// interrupts disabled.
+#[cfg(not(test))]
+fn check_line(gsi: u32, vector: u8) -> Option<u32>
+{
+    let entry = entry_of(gsi)?;
+    let (low_reg, _) = redirection_regs(entry.pin);
     // SAFETY: the flags go to the unlock_raw below.
     let saved = unsafe { IOAPIC_LOCK.lock_raw() };
-    let low = kept_write(kept.load(Ordering::Relaxed), masking);
-    // SAFETY: caller ensures init() has completed; IOAPIC_LOCK, held, covers the
-    // select/window pair and keeps `low` the word route last kept.
-    unsafe { ioapic_write(base, reg, low) };
+    let kept = entry.kept.low.load(Ordering::Relaxed);
+    let marks = entry.kept.marks.load(Ordering::Relaxed);
+    // An edge-triggered line has no Remote IRR to stick.
+    let verdict = (kept & REDIR_LEVEL != 0).then(|| {
+        // SAFETY: init() has completed (a line is routed); IOAPIC_LOCK, held, covers
+        // the select/window pair.
+        let current = unsafe { ioapic_read(entry.base, low_reg) };
+        let verdict = judge(current, vector, marks, || {
+            super::interrupts::vector_held(vector)
+        });
+        if verdict == Verdict::Recover
+        {
+            // SAFETY: IOAPIC_LOCK is held after init().
+            if let PinEoi::Toggle(_) = unsafe { eoi_pin(&entry, low_reg, current) }
+            {
+                // The entry read unmasked: write it back unmasked, from its kept word.
+                // SAFETY: IOAPIC_LOCK is held after init().
+                unsafe { ioapic_write(entry.base, low_reg, kept_write(kept, Masking::Unmasked)) };
+            }
+        }
+        verdict
+    });
+    let marks = marks_after(marks, verdict.unwrap_or(Verdict::Clear));
+    entry.kept.marks.store(marks, Ordering::Relaxed);
     // SAFETY: paired with the lock_raw above.
     unsafe { IOAPIC_LOCK.unlock_raw(saved) };
+    let recoveries = marks & !MARK_SUSPECT;
+    (verdict == Some(Verdict::Recover) && warns_at(recoveries)).then_some(recoveries)
+}
+
+/// Write `gsi`'s redirection entry from its kept low dword, masked or unmasked
+/// ([`kept_write`]), and return the kept low dword; a GSI with no kept word
+/// ([`entry_of`]) is left alone, and gives `None`.
+///
+/// # Safety
+/// Must only be called after [`init`].
+#[cfg(not(test))]
+unsafe fn write_kept(gsi: u32, masking: Masking) -> Option<u32>
+{
+    let entry = entry_of(gsi)?;
+    let (reg, _) = redirection_regs(entry.pin);
+    // SAFETY: the flags go to the unlock_raw below.
+    let saved = unsafe { IOAPIC_LOCK.lock_raw() };
+    let kept = entry.kept.low.load(Ordering::Relaxed);
+    // SAFETY: caller ensures init() has completed; IOAPIC_LOCK, held, covers the
+    // select/window pair and keeps `kept` the word route last kept.
+    unsafe { ioapic_write(entry.base, reg, kept_write(kept, masking)) };
+    // SAFETY: paired with the lock_raw above.
+    unsafe { IOAPIC_LOCK.unlock_raw(saved) };
+    Some(kept)
 }
 
 /// Run `f`, an EOI of a device interrupt (`interrupts::acknowledge`), under
 /// `IOAPIC_LOCK`, so the EOI's broadcast to the I/O APICs overlaps no entry write of
-/// [`route`], [`mask`] or [`unmask`] (module doc § Locking). `f` takes no lock.
+/// [`route`], [`mask`], [`unmask`] or the stuck-entry check's pin EOI
+/// ([`check_stuck_entries`]; module doc § Locking). `f` takes no lock.
 #[cfg(not(test))]
 pub fn serialized(f: impl FnOnce())
 {
@@ -1028,23 +1471,155 @@ mod tests
     }
 
     #[test]
-    fn an_entry_with_remote_irr_set_is_first_rewritten_masked_and_edge()
+    fn a_pin_without_an_eoi_register_is_eoid_by_a_masked_edge_write()
     {
-        let stale = REDIR_LEVEL | REDIR_REMOTE_IRR | 0x45;
-        assert_eq!(remote_irr_clear(stale), Some(REDIR_MASK | 0x45));
-        // The polarity bit is kept.
-        let stale = REDIR_LEVEL | REDIR_ACTIVE_LOW | REDIR_REMOTE_IRR | 0x45;
+        // Defect caught: a toggle that drops the polarity or the remappable-format bit,
+        // or leaves the entry level-triggered or unmasked, which would not clear Remote
+        // IRR or would deliver between the two writes.
+        let stuck = REDIR_LEVEL | REDIR_REMOTE_IRR | 0x45;
+        assert_eq!(pin_eoi(0x11, stuck), PinEoi::Toggle(REDIR_MASK | 0x45));
+        let stuck = REDIR_LEVEL | REDIR_ACTIVE_LOW | REDIR_REMOTE_IRR | (1 << 11) | 0x45;
         assert_eq!(
-            remote_irr_clear(stale),
-            Some(REDIR_MASK | REDIR_ACTIVE_LOW | 0x45)
+            pin_eoi(0x11, stuck),
+            PinEoi::Toggle(REDIR_MASK | REDIR_ACTIVE_LOW | (1 << 11) | 0x45)
         );
     }
 
     #[test]
-    fn an_entry_with_remote_irr_clear_is_programmed_directly()
+    fn a_pin_from_version_0x20_is_eoid_through_the_eoi_register_with_its_vector()
     {
-        assert_eq!(remote_irr_clear(REDIR_LEVEL | REDIR_MASK | 0x45), None);
-        assert_eq!(remote_irr_clear(REDIR_MASK), None);
+        // Defect caught: a version boundary off by one, or the register written with a
+        // field other than the entry's vector, which would clear another line's bit.
+        let stuck = REDIR_LEVEL | REDIR_ACTIVE_LOW | REDIR_REMOTE_IRR | (1 << 11) | 0x45;
+        assert_eq!(pin_eoi(0x20, stuck), PinEoi::Register(0x45));
+        assert_eq!(pin_eoi(0x21, stuck), PinEoi::Register(0x45));
+        assert!(matches!(pin_eoi(0x1F, stuck), PinEoi::Toggle(_)));
+    }
+
+    /// The low dword of an unmasked level entry on `vector` whose Remote IRR is set.
+    const fn stuck(vector: u8) -> u32
+    {
+        REDIR_LEVEL | REDIR_REMOTE_IRR | vector as u32
+    }
+
+    #[test]
+    fn an_entry_not_stuck_is_cleared_without_reading_the_local_apic()
+    {
+        // Defect caught: recovering a masked entry mid-cycle (its delivery's EOI or its
+        // drivers' acks still to come), an edge entry, or another line's vector.
+        let unread = || -> bool { panic!("the local APIC read for an entry not stuck") };
+        for low in [
+            stuck(0x30) | REDIR_MASK,
+            stuck(0x30) & !REDIR_LEVEL,
+            stuck(0x30) & !REDIR_REMOTE_IRR,
+            stuck(0x31),
+        ]
+        {
+            assert_eq!(
+                judge(low, 0x30, MARK_SUSPECT, unread),
+                Verdict::Clear,
+                "{low:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stuck_reading_whose_vector_the_cpu_holds_is_cleared()
+    {
+        // Defect caught: recovering a delivery accepted and not yet EOI'd, which
+        // clears Remote IRR under a handler still to mask the line.
+        assert_eq!(
+            judge(stuck(0x30), 0x30, MARK_SUSPECT, || true),
+            Verdict::Clear
+        );
+        assert_eq!(judge(stuck(0x30), 0x30, 0, || true), Verdict::Clear);
+    }
+
+    #[test]
+    fn a_line_is_recovered_only_at_its_second_stuck_check_in_a_row()
+    {
+        // Defect caught: a recovery at the first stuck reading, which a message still
+        // in transit to the local APIC makes, or a suspicion that survives a clear
+        // reading between two stuck ones.
+        let check = |marks: u32, low: u32| {
+            let verdict = judge(low, 0x30, marks, || false);
+            (verdict, marks_after(marks, verdict))
+        };
+        let (verdict, marks) = check(0, stuck(0x30));
+        assert_eq!(verdict, Verdict::Suspect);
+        let (verdict, marks) = check(marks, stuck(0x30) | REDIR_MASK);
+        assert_eq!(verdict, Verdict::Clear);
+        let (verdict, marks) = check(marks, stuck(0x30));
+        assert_eq!(verdict, Verdict::Suspect);
+        let (verdict, marks) = check(marks, stuck(0x30));
+        assert_eq!(verdict, Verdict::Recover);
+        assert_eq!(marks, 1);
+        let (verdict, marks) = check(marks, stuck(0x30));
+        assert_eq!((verdict, marks), (Verdict::Suspect, 1 | MARK_SUSPECT));
+    }
+
+    #[test]
+    fn the_recovery_count_stops_at_its_largest_value()
+    {
+        // Defect caught: a count that wraps into the suspect bit.
+        let most = !MARK_SUSPECT;
+        assert_eq!(marks_after(most | MARK_SUSPECT, Verdict::Recover), most);
+    }
+
+    #[test]
+    fn recoveries_warn_at_each_power_of_two()
+    {
+        // Defect caught: a line that loses its EOIs often logging every recovery, or
+        // its first recovery going unlogged.
+        let warned: Vec<u32> = (0..=16).filter(|&n| warns_at(n)).collect();
+        assert_eq!(warned, [1, 2, 4, 8, 16]);
+    }
+
+    #[test]
+    fn a_cpu_checks_once_a_period_starting_at_its_first_tick()
+    {
+        // Defect caught: a countdown that never re-arms (a check on every tick) or
+        // never runs out (no check at all).
+        let mut left = 0;
+        let mut due_at = Vec::new();
+        for tick in 0..250
+        {
+            let (due, next) = countdown_step(left, 100);
+            left = next;
+            if due
+            {
+                due_at.push(tick);
+            }
+        }
+        assert_eq!(due_at, [0, 100, 200]);
+    }
+
+    #[test]
+    fn the_check_period_is_a_tenth_of_a_second_of_ticks_within_the_countdown()
+    {
+        // Defect caught: a zero period (a check on every tick through a countdown
+        // that wraps) or one that truncates past the countdown's width.
+        assert_eq!(check_period_ticks(1000), 100);
+        assert_eq!(check_period_ticks(0), 1);
+        assert_eq!(check_period_ticks(u64::MAX), u16::MAX);
+    }
+
+    #[test]
+    fn only_a_level_line_counts_among_a_cpus_level_lines()
+    {
+        // Defect caught: an edge line counted, so a CPU with none pays the check, or a
+        // release that wraps a count of zero.
+        let level = routed_low(
+            0x30,
+            syscall::IRQ_MODE_LEVEL as u32,
+            Destination::Physical(1),
+        );
+        let edge = routed_low(0x31, 0, Destination::Physical(1));
+        assert_eq!(level_lines_after(0, level, RouteChange::Routed), 1);
+        assert_eq!(level_lines_after(1, edge, RouteChange::Routed), 1);
+        assert_eq!(level_lines_after(1, level, RouteChange::Released), 0);
+        assert_eq!(level_lines_after(1, edge, RouteChange::Released), 1);
+        assert_eq!(level_lines_after(0, level, RouteChange::Released), 0);
     }
 
     /// The kept low dword `route` keeps for an entry delivering `vector` in `mode`
@@ -1091,9 +1666,10 @@ mod tests
     #[test]
     fn a_gsi_never_routed_is_masked_as_init_left_it()
     {
-        let table = [const { AtomicU32::new(0) }; 4];
-        let kept = kept_low(&table, 3)
-            .expect("kept word")
+        let table = [const { KeptEntry::zeroed() }; 4];
+        let kept = kept_entry(&table, 3)
+            .expect("kept entry")
+            .low
             .load(Ordering::Relaxed);
         assert_eq!(kept_write(kept, Masking::Masked), REDIR_MASK);
     }
@@ -1103,10 +1679,10 @@ mod tests
     {
         // Defect caught: a GSI past the table indexing out of bounds, which halts
         // the kernel, instead of leaving the entry alone.
-        let table = [const { AtomicU32::new(0) }; 24];
-        assert!(kept_low(&table, 23).is_some());
-        assert!(kept_low(&table, 24).is_none());
-        assert!(kept_low(&[], 0).is_none());
+        let table = [const { KeptEntry::zeroed() }; 24];
+        assert!(kept_entry(&table, 23).is_some());
+        assert!(kept_entry(&table, 24).is_none());
+        assert!(kept_entry(&[], 0).is_none());
     }
 
     #[test]
@@ -1194,11 +1770,13 @@ mod tests
                 phys_base: 0xFEC0_0000,
                 gsi_base: 0,
                 pin_count: 24,
+                version: 0x20,
             },
             IoApicState {
                 phys_base: 0xFEC0_1000,
                 gsi_base: 24,
                 pin_count: 32,
+                version: 0x20,
             },
         ];
         assert_eq!(gsi_limit_of(&states, 2048), 56);

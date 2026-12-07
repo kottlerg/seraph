@@ -82,6 +82,12 @@ const APIC_SVR: usize = 0xF0;
 const SVR_SUPPRESS_EOI_BROADCAST: u32 = 1 << 12;
 /// End-of-Interrupt register offset (write 0 to acknowledge).
 const APIC_EOI: usize = 0xB0;
+/// In-Service Register offset: eight 32-bit banks, 0x10 apart, bit `v % 32` of bank
+/// `v / 32` set while vector `v` is in service.
+const APIC_ISR: usize = 0x100;
+/// Interrupt Request Register offset: banked as [`APIC_ISR`], bit set while vector `v`
+/// is accepted and not yet taken.
+const APIC_IRR: usize = 0x200;
 /// LVT Timer register offset.
 const APIC_LVT_TIMER: usize = 0x320;
 /// LVT LINT0 register offset.
@@ -352,7 +358,7 @@ pub unsafe fn init(allocator: &mut crate::mm::BuddyAllocator)
     }
 
     // 7. Initialise the I/O APIC: discover entry count and mask all entries, then
-    //    allocate the kept low dword of each discovered GSI's entry.
+    //    allocate the kept entry of each discovered GSI.
     // SAFETY: direct map is active; per-IOAPIC MMIO bases are mapped via the
     // arch platform layer's contribution to Phase 3 direct-map regions.
     unsafe {
@@ -690,8 +696,9 @@ pub struct IpiWaitCtx<'a>
     pub resend: &'a dyn Fn(),
 }
 
-/// TSC-bounded synchronous-IPI ack wait with re-send and NMI-backtrace escalation. The phase
-/// ladder (A-D) is specified in core/kernel/docs/scheduling-internals.md § IPI Watchdog Ladder.
+/// Synchronous-IPI ack wait with re-send and NMI-backtrace escalation, bounded in the time it
+/// spends listening (`bounded_wait::PassClock`). The phase ladder (A-D) and its stall report
+/// are specified in core/kernel/docs/scheduling-internals.md § IPI Watchdog Ladder.
 ///
 /// # Safety
 /// Ring 0, inside the call envelope (preemption disabled, `IF=1`, side-effect-free `cond`) that
@@ -700,11 +707,12 @@ pub struct IpiWaitCtx<'a>
 #[cfg(not(test))]
 pub unsafe fn wait_for_ack(mut cond: impl FnMut() -> bool, ctx: &IpiWaitCtx<'_>)
 {
-    // A clock-less wait (`elapsed_us` not yet calibrated) falls back to the spin-count
-    // estimate (`bounded_wait::WaitTimer`), so it is bounded too.
-    let mut timer = crate::bounded_wait::WaitTimer::start(super::timer::elapsed_us());
-    let mut resent = false;
-    let mut nmi_sent = false;
+    use crate::bounded_wait::{ACK_PASS_BOUND_US, AckLadder, AckStep, PassClock};
+
+    // A clock-less wait (`elapsed_us` not yet calibrated) runs on the spin-count estimate,
+    // so it is bounded too.
+    let mut clock = PassClock::start(super::timer::elapsed_us(), ACK_PASS_BOUND_US);
+    let mut ladder = AckLadder::new();
     loop
     {
         if cond()
@@ -712,26 +720,43 @@ pub unsafe fn wait_for_ack(mut cond: impl FnMut() -> bool, ctx: &IpiWaitCtx<'_>)
             return;
         }
         core::hint::spin_loop();
-        let elapsed_ms = timer.elapsed(super::timer::elapsed_us()) / 1_000;
-        if elapsed_ms >= 5_000
+        let time = clock.pass(super::timer::elapsed_us());
+        let step = ladder.step(&time);
+        // A pass that nested a long handler may have missed an ack that landed meanwhile:
+        // look again before acting.
+        if step == AckStep::Wait || cond()
         {
-            crate::kprintln_direct!(
-                emergency: "ipi: never acked, target_cpu={} op={} waited={} ms",
+            continue;
+        }
+        match step
+        {
+            AckStep::Wait =>
+            {}
+            AckStep::Resend => (ctx.resend)(),
+            AckStep::Backtrace =>
+            {
+                request_nmi_backtrace(ctx.target_cpu);
+            }
+            AckStep::ReportStall => crate::kprintln!(
+                warn: "ipi: ack wait stalled, target_cpu={} op={} waited={} ms wall={} ms \
+                       longest_pass={} ms",
                 ctx.target_cpu,
                 ctx.op_name,
-                elapsed_ms
-            );
-            crate::fatal("ipi: target CPU never acked");
-        }
-        if !nmi_sent && elapsed_ms >= 750
-        {
-            request_nmi_backtrace(ctx.target_cpu);
-            nmi_sent = true;
-        }
-        if !resent && elapsed_ms >= 250
-        {
-            (ctx.resend)();
-            resent = true;
+                time.listened / 1_000,
+                time.wall / 1_000,
+                time.longest_pass / 1_000
+            ),
+            AckStep::Fatal =>
+            {
+                crate::kprintln_direct!(
+                    emergency: "ipi: never acked, target_cpu={} op={} waited={} ms wall={} ms",
+                    ctx.target_cpu,
+                    ctx.op_name,
+                    time.listened / 1_000,
+                    time.wall / 1_000
+                );
+                crate::fatal("ipi: target CPU never acked");
+            }
         }
     }
 }
@@ -927,8 +952,8 @@ pub fn eoi() {}
 /// and a write of the whole entry, outside the lock its register writes take, so an
 /// entry write landing between the two is lost or restores the Remote IRR the
 /// broadcast cleared. The EOI is a trapping write, done when the broadcast is, and
-/// every entry write ([`super::ioapic::route`], [`mask`], [`unmask`]) holds the
-/// same lock, so none overlaps it.
+/// every entry write ([`super::ioapic::route`], [`mask`], [`unmask`], the
+/// stuck-entry check's pin EOI) holds the same lock, so none overlaps it.
 ///
 /// Must be called from within an interrupt handler before returning.
 /// `_irq` is ignored (the local-APIC EOI register is level-independent).
@@ -941,6 +966,25 @@ pub fn acknowledge(_irq: u32)
 /// No-op test stub.
 #[cfg(test)]
 pub fn acknowledge(_irq: u32) {}
+
+/// The offset from the ISR or IRR base of the bank holding `vector`'s bit, and the bit
+/// within that bank.
+const fn vector_bank(vector: u8) -> (usize, u32)
+{
+    (((vector >> 5) as usize) << 4, (vector & 0x1F) as u32)
+}
+
+/// Whether the executing CPU's local APIC holds `vector` in its IRR (accepted, not yet
+/// taken) or ISR (taken, not yet EOI'd). Read by the I/O APIC's stuck-entry check, with
+/// interrupts disabled, so neither bit moves between the two reads (`ioapic` module doc
+/// § Stuck entries).
+#[cfg(not(test))]
+pub fn vector_held(vector: u8) -> bool
+{
+    let (bank, bit) = vector_bank(vector);
+    let held = apic_read(APIC_ISR.wrapping_add(bank)) | apic_read(APIC_IRR.wrapping_add(bank));
+    held & (1u32 << bit) != 0
+}
 
 /// Mask (disable delivery of) GSI `irq` at the I/O APIC; a no-op for a GSI no
 /// discovered I/O APIC owns, including every GSI before Phase 5 init.
@@ -1162,7 +1206,7 @@ pub unsafe fn route_device_irq(
     // SAFETY: post-Phase-5 IOAPIC; route() installs the redirection entry masked, after
     // the vector assignment is published, and the driver unmasks via SYS_IRQ_ACK.
     unsafe {
-        super::ioapic::route(irq, vector, entry_destination, mode);
+        super::ioapic::route(irq, destination, vector, entry_destination, mode);
     }
     Ok(target)
 }
@@ -1194,19 +1238,20 @@ pub unsafe fn route_device_irq(
 /// did not raise. A CPU's vectors are assigned in turn and the cursor
 /// moves past a released one (`ioapic::assign_vector`), so the next route to that CPU does
 /// not take it while other vectors are free. On a level-triggered line such a latched
-/// delivery also leaves the entry's Remote IRR set until its EOI. The mask here writes the
+/// delivery also leaves the entry's Remote IRR set until its EOI. The mask here
+/// (`ioapic::unroute`, which also takes a level line off the CPU's level lines) writes the
 /// entry from its kept low dword, whose Remote IRR bit is zero, which clears the bit on an
 /// I/O APIC that lists it read/write (the ICH9); on one that makes it read-only (the
 /// 82093AA) it stays set when the line is routed again before that delivery's EOI, and
-/// `ioapic::route` clears it before the line is programmed again.
+/// `ioapic::route` EOIs the pin before the line is programmed again.
 ///
 /// # Safety
 /// Must be called after Phase 5 init, under `irq`'s routing lock.
 #[cfg(not(test))]
 pub unsafe fn unroute_device_irq(irq: u32, target: crate::irq::Target)
 {
-    // SAFETY: post-Phase-5 IOAPIC.
-    unsafe { super::ioapic::mask(irq) };
+    // SAFETY: post-Phase-5 IOAPIC, under the routing lock (contract).
+    unsafe { super::ioapic::unroute(irq, target.cpu as usize) };
     release_slot(target);
 }
 
@@ -1333,8 +1378,19 @@ pub fn irq_line_count() -> u32
 #[cfg(test)]
 mod tests
 {
-    use super::{LVT_MASK, LVT_PERF_NMI, nameable};
+    use super::{LVT_MASK, LVT_PERF_NMI, nameable, vector_bank};
     use crate::irq::Remap;
+
+    // Defect caught: a vector's IRR or ISR bit read from the wrong bank or bit, so the
+    // stuck-entry check misses a held delivery and recovers it.
+    #[test]
+    fn a_vector_names_its_bank_and_bit_of_the_isr_and_irr()
+    {
+        assert_eq!(vector_bank(31), (0x00, 31));
+        assert_eq!(vector_bank(33), (0x10, 1));
+        assert_eq!(vector_bank(249), (0x70, 25));
+        assert_eq!(vector_bank(255), (0x70, 31));
+    }
 
     // Defect caught: the overflow interrupt delivered as a fixed vector, which
     // a CPU with interrupts masked never takes, or left masked.

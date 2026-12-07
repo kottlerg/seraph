@@ -969,10 +969,10 @@ pub unsafe fn mem_unmap(aspace_cap: u64, virt: u64, page_count: u64) -> Result<(
 
 /// Like [`mem_unmap`], but additionally reclaims every intermediate page table
 /// the cleared span leaves empty back to `aspace_cap`'s page-table growth pool
-/// (crediting `pt_growth_budget_bytes`), with a single coarse TLB and
-/// paging-structure-cache shootdown closing the teardown, plus one span
-/// invalidation each time the cleared frames overflow the kernel's frame-map
-/// release batch.
+/// (crediting `pt_growth_budget_bytes`). The kernel tears the span down in
+/// 2 MiB pieces, each closed by a TLB and paging-structure-cache shootdown,
+/// plus one invalidation each time the cleared frames overflow the kernel's
+/// frame-map release batch.
 ///
 /// Intended for region teardown (memmgr `UNREGISTER_REGION`): a table the
 /// span covers only in part is reclaimed by the call that clears its last

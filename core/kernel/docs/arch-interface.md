@@ -628,8 +628,8 @@ pub fn are_enabled() -> bool;
 
 /// Initialise interrupt-controller hardware and register exception handlers
 /// (IDT on x86-64; `stvec` on RISC-V). `init_ap` does the per-AP equivalent.
-/// `allocator` is the boot allocator: x86-64 allocates from it the kept low dword
-/// of each discovered GSI's I/O APIC redirection entry, which its `mask` and
+/// `allocator` is the boot allocator: x86-64 allocates from it the kept entry
+/// of each discovered GSI's I/O APIC redirection entry, whose low dword its `mask` and
 /// `unmask` write; RISC-V allocates from it the route words, one per interrupt id
 /// below `irq_line_count` (`aia::id_count`, one past the highest id an admitted
 /// APLIC domain implements), indexed by id (`aia::init_route_storage`).
@@ -789,7 +789,8 @@ Phase 5's interrupt initialisation.
 
 Periodic preemption timer: each timer interrupt runs `sched::timer_tick`, which decrements the
 running thread's `slice_remaining` to enforce time slices; the tick counter below timestamps
-sleep and IPC deadlines.
+sleep and IPC deadlines. On x86-64 the interrupt first runs the I/O APIC's stuck-entry check of
+the CPU's level-triggered lines (`ioapic::check_stuck_entries`), which depends on that tick.
 
 The tick mechanism is arch-internal: x86-64 uses TSC-deadline mode where CPUID advertises
 it and falls back to the periodic local-APIC timer; riscv64 arms the Sstc `stimecmp` CSR

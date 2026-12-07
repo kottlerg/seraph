@@ -603,47 +603,59 @@ const RELEASED_BY_SIGNAL: &str = "log sink open";
 /// log sink runs nor that the bound passed, and follows init-logd's last line,
 /// [`INIT_LOGD_LAST`], so a log sink had taken the console over
 /// (`docs/console-model.md` § Ownership across the boot lifecycle, item 4).
+///
+/// It checks their order, not that the console's lines are whole, so it reads
+/// each console line wherever it starts on a log line ([`console_lines`]):
+/// logd writes svcmgr's line behind the senders, and the terminal, launched
+/// on the release, writes the serial driver beside it, so the shell's first
+/// prompt, which ends no line, can stand before it.
 pub(crate) fn check_serial_clients_release(log: &str) -> Result<()>
 {
     let mut handed_over = false;
     for (number, line) in (1usize..).zip(log.lines().map(|l| l.trim_end_matches('\r')))
     {
-        let Some((name, text)) = console_line(line)
-        else
+        for (name, text) in console_lines(line)
         {
-            continue;
-        };
-        if name == INIT_LOGD && text == INIT_LOGD_LAST
-        {
-            handed_over = true;
-            continue;
+            if name == INIT_LOGD && text == INIT_LOGD_LAST
+            {
+                handed_over = true;
+                continue;
+            }
+            let Some(reason) = text.strip_prefix(SERIAL_CLIENTS_RELEASED)
+            else
+            {
+                continue;
+            };
+            if name != "svcmgr"
+            {
+                continue;
+            }
+            if reason != RELEASED_BY_SIGNAL
+            {
+                bail!(
+                    "log line {number}: svcmgr launched the serial clients without the log sink's signal: {:?}",
+                    excerpt(line)
+                );
+            }
+            if !handed_over
+            {
+                bail!(
+                    "log line {number}: svcmgr launched the serial clients before {INIT_LOGD}'s last line: {:?}",
+                    excerpt(line)
+                );
+            }
+            return Ok(());
         }
-        let Some(reason) = text.strip_prefix(SERIAL_CLIENTS_RELEASED)
-        else
-        {
-            continue;
-        };
-        if name != "svcmgr"
-        {
-            continue;
-        }
-        if reason != RELEASED_BY_SIGNAL
-        {
-            bail!(
-                "log line {number}: svcmgr launched the serial clients without the log sink's signal: {:?}",
-                excerpt(line)
-            );
-        }
-        if !handed_over
-        {
-            bail!(
-                "log line {number}: svcmgr launched the serial clients before {INIT_LOGD}'s last line: {:?}",
-                excerpt(line)
-            );
-        }
-        return Ok(());
     }
     bail!("no line of svcmgr's reads {SERIAL_CLIENTS_RELEASED:?}");
+}
+
+/// The sender's name and the text of each console line that starts on
+/// `line`, at a stamp at its start or after other bytes, in order.
+fn console_lines(line: &str) -> impl Iterator<Item = (&str, &str)>
+{
+    line.match_indices('[')
+        .filter_map(move |(at, _)| line.get(at..).and_then(console_line))
 }
 
 /// `line` after a leading `[<digits>.<6 digits>] ` stamp, its seconds
@@ -1232,6 +1244,38 @@ mod tests
         assert!(format!("{err}").contains("no line of svcmgr's"), "{err}");
         let early = "[1.000000] INFO   [svcmgr] serial clients released: log sink open\n\
                      [2.000000] INFO   [init-logd] handover complete; init-logd thread exiting\n";
+        let err = check_serial_clients_release(early).unwrap_err();
+        assert!(
+            format!("{err}").contains("before init-logd's last line"),
+            "{err}"
+        );
+    }
+
+    // The saved failure (PR #2217 at ac05e1f4e, x86_64 debug usertest cell,
+    // `terminal` case), log line 288: svcmgr's release line, whole, after the
+    // shell's first prompt on the same console line. Defect caught: the check
+    // reading a console line only at a log line's start, so a boot whose
+    // prompt reached the wire before logd wrote svcmgr's line fails as if
+    // svcmgr had written none.
+    #[test]
+    fn the_release_line_is_read_after_another_writers_bytes()
+    {
+        let saved = "$ [    1.207378] INFO   [svcmgr] serial clients released: log sink open";
+        // `init_logd_window` ends on the terminal's `ESC [ 0 m` and its prompt,
+        // with no line end after them.
+        let log = init_logd_window(&[]) + &saved[2..] + "\r\n";
+        check_serial_clients_release(&log).unwrap();
+        let log = format!("{}\r\n{saved}\r\n", init_logd_window(&[]));
+        check_serial_clients_release(&log).unwrap();
+        let bound = init_logd_window(&[])
+            + "[2.100000] INFO   [svcmgr] serial clients released: no log sink runs\r\n";
+        let err = check_serial_clients_release(&bound).unwrap_err();
+        assert!(
+            format!("{err}").contains("without the log sink's signal"),
+            "{err}"
+        );
+        let early = "$ [1.000000] INFO   [svcmgr] serial clients released: log sink open\n\
+                     \u{1b}[0m[2.000000] INFO   [init-logd] handover complete; init-logd thread exiting\n";
         let err = check_serial_clients_release(early).unwrap_err();
         assert!(
             format!("{err}").contains("before init-logd's last line"),

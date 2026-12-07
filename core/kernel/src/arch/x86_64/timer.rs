@@ -40,8 +40,16 @@
 //!
 //! # Timer ISR
 //! The ISR re-arms the deadline (TSC-deadline mode only; periodic mode
-//! reloads in hardware), sends EOI, and invokes the scheduler tick for
-//! preemption. The monotonic tick counter is derived from the TSC (see
+//! reloads in hardware), sends EOI, runs the I/O APIC's stuck-entry check
+//! (`ioapic::check_stuck_entries`), and invokes the scheduler tick for
+//! preemption.
+//!
+//! Every CPU takes the tick at the period [`init`] sets, idle or not, for as
+//! long as it runs. The stuck-entry check depends on that: it is the only
+//! recovery of a level-triggered line whose Remote IRR stays set, and it runs
+//! only from this ISR, on the CPU the line is routed to (`ioapic` module doc
+//! § Stuck entries). A change that stops a CPU's tick, such as a tickless
+//! idle, keeps the check running on every CPU that owns a level line. The monotonic tick counter is derived from the TSC (see
 //! [`current_tick`]) so that sleep deadlines stay phase-locked with
 //! userspace `Instant::now()` across host preemption windows.
 //!
@@ -679,8 +687,8 @@ pub fn delay_us(_us: u64) {}
 /// `common_irq_trampoline` invokes for the timer vector.
 ///
 /// In TSC-deadline mode, re-arms the (one-shot) deadline first; periodic
-/// mode reloads in hardware. Then sends EOI and calls the scheduler tick,
-/// which may preempt the current thread. Both the re-arm and the EOI must
+/// mode reloads in hardware. Then sends EOI, runs the I/O APIC's stuck-entry
+/// check, and calls the scheduler tick, which may preempt the current thread. Both the re-arm and the EOI must
 /// precede `timer_tick()` because it may context-switch away and not
 /// return promptly. Must not allocate or block.
 #[cfg(not(test))]
@@ -702,6 +710,8 @@ pub extern "C" fn timer_isr()
     // EOI must be sent before `crate::sched::timer_tick()` (which may switch
     // away) to avoid masking the APIC.
     interrupts::eoi();
+    // Before the scheduler tick, which may switch away.
+    super::ioapic::check_stuck_entries();
     // SAFETY: called from interrupt handler on a valid kernel stack.
     unsafe {
         crate::sched::timer_tick();

@@ -17,6 +17,7 @@
 )]
 
 pub mod deadline_heap;
+pub mod expiry_carry;
 pub mod fpu_switch;
 pub(crate) mod hardlockup;
 pub mod hold;
@@ -697,12 +698,10 @@ pub(crate) struct CpuDiag
     /// named site (#351). The reporting sites are the three
     /// `dealloc_object(Thread)` gates (the first of which
     /// `stop_threads_bound_to`'s phase-2 spin shares), the
-    /// `dealloc_object(AddressSpace)` root-free gate, the timer-dispatch gate
-    /// the Notification, `EventQueue`, and Thread dealloc arms share, the IRQ
-    /// route drain (`irq::register`, `irq::unregister`, `irq::free_message`),
-    /// the
-    /// `sys_thread_start` settle loop
-    /// (`commit_start`), the register-access wait
+    /// `dealloc_object(AddressSpace)` root-free gate, the Thread dealloc's
+    /// expiry-pin wait ([`expiry_pins_wait`]), the IRQ route drain
+    /// (`irq::register`, `irq::unregister`, `irq::free_message`), the
+    /// `sys_thread_start` settle loop (`commit_start`), the register-access wait
     /// (`with_held_frame`), the `sys_thread_stop` save wait
     /// (`await_stopped_save`), and the `schedule()` context-saved dispatch
     /// barrier: the protocol spins that can wedge a CPU silently (the
@@ -807,10 +806,9 @@ pub const SPIN_SITE_SCHED_CONTEXT_SAVED: u32 = 4;
 /// `dealloc_object(AddressSpace)` root-free gate: spinning until no CPU has
 /// the dying address space loaded (`active_cpus` empty).
 pub const SPIN_SITE_DEALLOC_AS_ACTIVE: u32 = 5;
-/// Notification / `EventQueue` / Thread dealloc gate: spinning until the timer
-/// batch that may have snapshotted the dying source or TCB finishes
-/// dispatching ([`sleep_wakeups_quiesce`]).
-pub const SPIN_SITE_DEALLOC_TIMER_DISPATCH: u32 = 6;
+/// Thread dealloc gate: spinning until no timer expiry that popped the dying
+/// thread still pins its TCB ([`expiry_pins_wait`]).
+pub const SPIN_SITE_DEALLOC_EXPIRY_PINS: u32 = 6;
 /// `sys_thread_start` settle loop ([`commit_start`]): spinning until
 /// the target is off every CPU, its save published, and no wake is owed.
 pub const SPIN_SITE_START_SETTLE: u32 = 7;
@@ -868,7 +866,7 @@ fn spin_site_name(site: u32) -> &'static str
         SPIN_SITE_DEALLOC_WAKE_IN_FLIGHT => "dealloc:wake-in-flight",
         SPIN_SITE_SCHED_CONTEXT_SAVED => "schedule:context-saved",
         SPIN_SITE_DEALLOC_AS_ACTIVE => "dealloc:as-active",
-        SPIN_SITE_DEALLOC_TIMER_DISPATCH => "dealloc:timer-dispatch",
+        SPIN_SITE_DEALLOC_EXPIRY_PINS => "dealloc:expiry-pins",
         SPIN_SITE_START_SETTLE => "start:settle",
         SPIN_SITE_REGS_SETTLE => "regs:settle",
         SPIN_SITE_STOP_SAVE => "stop:save",
@@ -2719,12 +2717,14 @@ unsafe fn tcb_of_sleep_node(node: *mut deadline_heap::DeadlineNode) -> *mut Thre
     }
 }
 
-/// Most sleep-list entries one BSP tick pops and claims
-/// ([`sleep_check_wakeups`]): the tick masks interrupts for one such batch of
-/// pops and claims (each a source lock or a cancel, and a wake), whatever the
-/// number of timed parks its callers set to expire by that tick. Entries past
-/// the batch stay listed, due, and leave at the next ticks, so a due wake waits
-/// one tick per batch ahead of it in deadline order.
+/// Most sleep-list entries one BSP tick pops ([`sleep_check_wakeups`]). The
+/// tick masks interrupts for at most this many new expiries and
+/// [`CARRY_RETRIES_PER_TICK`] carried ones (each a cancel, with at most
+/// [`TIMER_SOURCE_TRIES`] tries of a source lock, and a wake), whatever the
+/// number of timed parks its callers set to expire by that tick and however
+/// many are carried. Entries past the batch stay listed, due, and leave at the
+/// next ticks, so a due wake waits one tick per batch ahead of it in deadline
+/// order; carried expiries take no part of the batch.
 #[cfg(not(test))]
 const SLEEP_WAKE_BATCH: usize = 64;
 
@@ -2738,13 +2738,104 @@ const SLEEP_WAKE_BATCH: usize = 64;
 #[cfg(not(test))]
 static SLEEP_POP_HORIZON: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// Timer-dispatch sequence: odd while [`sleep_check_wakeups`] dispatches a
-/// popped batch, even otherwise. Advanced to odd under `SLEEP_LIST_LOCK` by a
-/// pop that took at least one entry, and back to even (Release) after that
-/// batch's last claim. [`sleep_wakeups_quiesce`] reads it to wait out a batch
-/// that may hold a raw pointer to a source object being freed.
+/// Most try-locks of a timed park's source the timer's expiry of that park
+/// makes per tick (`ipc::lock_bound_source_bounded`, through
+/// `syscall::thread::cancel_for_timeout`). The tick holds interrupts disabled,
+/// so a source that userspace keeps busy must not hold it: an expiry whose
+/// tries all meet a busy source is carried ([`EXPIRY_CARRY`]) and retried at a
+/// later tick (core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List
+/// Invariants).
 #[cfg(not(test))]
-static TIMER_DISPATCH_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub(crate) const TIMER_SOURCE_TRIES: u32 = 8;
+
+/// One popped sleep-list entry, as the timer pop snapshotted it under
+/// `SLEEP_LIST_LOCK`. The expiry dispatches off this snapshot, never the
+/// thread's live binding, which may have changed since the pop.
+#[cfg(not(test))]
+#[derive(Clone, Copy)]
+struct SleepExpiry
+{
+    /// The popped thread. A timed IPC park's is kept allocated by the expiry
+    /// pin the pop took (`ThreadControlBlock::expiry_pins`), a plain
+    /// sleeper's by the `wake_in_flight` claim the pop made.
+    tcb: *mut ThreadControlBlock,
+    /// The popped park's IPC state.
+    ipc_state: thread::IpcThreadState,
+    /// `park_seq` of the popped park: a timed-wait claim requires it
+    /// unchanged, or, for a timed call, in the same `call_episode`.
+    park_seq: u32,
+}
+
+#[cfg(not(test))]
+impl SleepExpiry
+{
+    /// No expiry; fills the unused slots of [`SLEEP_BATCH`].
+    const EMPTY: Self = Self {
+        tcb: core::ptr::null_mut(),
+        ipc_state: thread::IpcThreadState::None,
+        park_seq: 0,
+    };
+}
+
+/// The entries the current BSP tick popped, in deadline order
+/// ([`sleep_check_wakeups`]). Reached only by that function, on the BSP's
+/// non-reentrant timer path, so it has one user at a time.
+#[cfg(not(test))]
+static mut SLEEP_BATCH: [SleepExpiry; SLEEP_WAKE_BATCH] = [SleepExpiry::EMPTY; SLEEP_WAKE_BATCH];
+
+/// Most carried expiries one BSP tick retries ([`EXPIRY_CARRY`]).
+#[cfg(not(test))]
+const CARRY_RETRIES_PER_TICK: usize = SLEEP_WAKE_BATCH;
+
+/// A thread in the timer's carry queue, linked through its
+/// `ThreadControlBlock::expiry_carry`.
+#[cfg(not(test))]
+#[derive(Clone, Copy, PartialEq)]
+struct CarriedTcb(*mut ThreadControlBlock);
+
+#[cfg(not(test))]
+impl expiry_carry::CarryLink for CarriedTcb
+{
+    const NULL: Self = Self(core::ptr::null_mut());
+
+    unsafe fn next(self) -> Self
+    {
+        // SAFETY: self names a live TCB (contract); expiry_carry is the BSP
+        // timer path's, which is the only caller.
+        Self(unsafe { (*self.0).expiry_carry.next })
+    }
+
+    unsafe fn set_next(self, next: Self)
+    {
+        // SAFETY: as for next.
+        unsafe { (*self.0).expiry_carry.next = next.0 };
+    }
+
+    unsafe fn queued(self) -> bool
+    {
+        // SAFETY: as for next.
+        unsafe { (*self.0).expiry_carry.queued }
+    }
+
+    unsafe fn mark_queued(self)
+    {
+        // SAFETY: as for next.
+        unsafe { (*self.0).expiry_carry.queued = true };
+    }
+
+    unsafe fn mark_unqueued(self)
+    {
+        // SAFETY: as for next.
+        unsafe { (*self.0).expiry_carry.queued = false };
+    }
+}
+
+/// The BSP timer's carried expiries ([`expiry_carry`]): the timed IPC parks
+/// whose source stayed busy for [`TIMER_SOURCE_TRIES`], each still popped and
+/// holding one expiry pin on its TCB. Reached only by [`sleep_check_wakeups`],
+/// on the BSP's non-reentrant timer path, so it has one user at a time.
+#[cfg(not(test))]
+static mut EXPIRY_CARRY: expiry_carry::CarryQueue<CarriedTcb> = expiry_carry::CarryQueue::new();
 
 /// Why [`sleep_list_add`] did not list the thread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2863,25 +2954,31 @@ pub unsafe fn sleep_list_remove(tcb: *mut ThreadControlBlock) -> bool
     pending
 }
 
-/// Wait until every timer batch whose pop preceded this call has finished
-/// dispatching — the gate the Notification, `EventQueue`, and Thread dealloc
-/// arms pass before freeing an object a batch may still hold from its pop
-/// (core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List Invariants, invariant 9).
+/// Wait until no timer expiry holds a pin on `tcb` (its `expiry_pins` reads
+/// 0): the gate `dealloc_object(Thread)` passes, after it has removed `tcb`'s
+/// sleep-list entry, before it frees a TCB that an expiry popped and may
+/// still hold (core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List
+/// Invariants, invariant 9). With the entry removed and the thread torn down,
+/// no pop pins it again, so the count only falls.
 ///
 /// Spins with interrupts enabled and preemption disabled. The caller MUST
-/// NOT hold any IPC source, scheduler, or sleep-list lock (the batch takes
+/// NOT hold any IPC source, scheduler, or sleep-list lock (the expiry takes
 /// source and scheduler locks).
+///
+/// # Safety
+/// `tcb` must be a valid TCB whose sleep-list entry the caller has removed
+/// (or that has none), and that no path can park again.
 #[cfg(not(test))]
-pub fn sleep_wakeups_quiesce()
+pub unsafe fn expiry_pins_wait(tcb: *mut ThreadControlBlock)
 {
-    // SAFETY: lock serialises all sleep list access; paired below.
-    let saved = unsafe { SLEEP_LIST_LOCK.lock_raw() };
-    // Acquire: an even value returns at once, so it must order the batch's
-    // last access (its Release increment) before the caller's free.
-    let seq = TIMER_DISPATCH_SEQ.load(core::sync::atomic::Ordering::Acquire);
-    // SAFETY: paired with lock_raw above.
-    unsafe { SLEEP_LIST_LOCK.unlock_raw(saved) };
-    if seq & 1 == 0
+    // SAFETY: tcb is valid (contract); expiry_pins is atomic.
+    let pins = unsafe { &(*tcb).expiry_pins };
+    // Acquire: a 0 orders every expiry's last access to tcb (its Release
+    // decrement) before the caller's free. A pin the pop took before the
+    // caller's entry removal is visible here: the pop took it under
+    // SLEEP_LIST_LOCK, ahead of its Release clear of the deadline, and the
+    // removal reads the deadline or takes that lock after it.
+    if pins.load(core::sync::atomic::Ordering::Acquire) == 0
     {
         return;
     }
@@ -2890,8 +2987,8 @@ pub fn sleep_wakeups_quiesce()
     let saved_int = unsafe { crate::arch::current::cpu::save_and_disable_interrupts() };
     // SAFETY: ring 0; IDT loaded; preempt disabled.
     unsafe { crate::arch::current::interrupts::enable() };
-    spin_site_enter(SPIN_SITE_DEALLOC_TIMER_DISPATCH);
-    while TIMER_DISPATCH_SEQ.load(core::sync::atomic::Ordering::Acquire) == seq
+    spin_site_enter(SPIN_SITE_DEALLOC_EXPIRY_PINS);
+    while pins.load(core::sync::atomic::Ordering::Acquire) != 0
     {
         core::hint::spin_loop();
     }
@@ -2903,38 +3000,37 @@ pub fn sleep_wakeups_quiesce()
 
 /// Check sleeping threads and wake any whose deadline has passed.
 ///
-/// Called from `timer_tick()` on the BSP. Pops the expired minimum entries,
-/// at most [`SLEEP_WAKE_BATCH`] of them, under the sleep list lock (clearing
-/// each `sleep_deadline` there), then claims them after releasing it; the
-/// rest stay listed for the next tick, and the pop records how far it reached
-/// in [`SLEEP_POP_HORIZON`].
+/// Called from `timer_tick()` on the BSP. Pops the expired minimum entries
+/// into [`SLEEP_BATCH`] under the sleep list lock, at most
+/// [`SLEEP_WAKE_BATCH`] of them, clearing each `sleep_deadline` there; then,
+/// after releasing the lock, retries at most [`CARRY_RETRIES_PER_TICK`]
+/// carried expiries ([`EXPIRY_CARRY`]), oldest first, and resolves this
+/// pop's. Entries the pop left stay listed for the next tick, and the pop
+/// records how far it reached in [`SLEEP_POP_HORIZON`].
 ///
 /// A popped entry is a plain sleeper (`ipc_state == None`), claimed at the
-/// pop; a timed notification / event-queue waiter, which the timer
-/// arbitrates against the source's other wakers under the source lock: it
-/// claims only while the thread is still queued there in the popped park; or
-/// a timed endpoint call or receive or wait-set wait, which it expires as a
-/// cancel of the popped park (`syscall::thread::cancel_for_timeout`).
-/// Every other claimer of a listed park removes its entry, so no other
-/// binding can be popped (core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep
-/// List Invariants).
-#[expect(
-    clippy::too_many_lines,
-    reason = "flat dispatch over every claimable `IpcThreadState` (notification, event queue, \
-              the timed-cancel parks, plain sleep); each arm is independent and short, and \
-              splitting would require duplicating the batch snapshot plumbing"
-)]
+/// pop, or a timed IPC park (an endpoint call or receive, a wait-set wait, a
+/// notification wait, an event-queue receive), which the expiry ends as a
+/// cancel of the popped park (`syscall::thread::cancel_for_timeout`). That
+/// cancel reaches the source only through the binding it re-reads under the
+/// thread's `sched_lock`, so no snapshot holds a source pointer; the pop pins
+/// the thread's TCB until the expiry resolves. A cancel whose source stayed
+/// busy for [`TIMER_SOURCE_TRIES`] is carried, popped and pinned, to a later
+/// tick. The carry queue has no capacity to fill and a tick retries a fixed
+/// number of its entries, so one tick's work is bounded whatever userspace
+/// does to a source, and the pop takes its full batch whatever is carried.
+/// Every other claimer of a listed park removes its entry, so no other binding
+/// can be popped (core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List
+/// Invariants).
 #[cfg(not(test))]
 pub fn sleep_check_wakeups()
 {
     let now = crate::arch::current::timer::current_tick();
 
-    // Collect expired threads under the lock into a batch linked through
-    // their `sleep_expiry`, in deadline order. Do not touch state yet — for
-    // notification-wait-timeout entries we need to take the notification's
-    // lock first.
-    let mut first: *mut ThreadControlBlock = core::ptr::null_mut();
-    let mut last: *mut ThreadControlBlock = core::ptr::null_mut();
+    // SAFETY: SLEEP_BATCH is reached only here, on the BSP's non-reentrant
+    // timer path, so this is its only reference.
+    let batch = unsafe { &mut *core::ptr::addr_of_mut!(SLEEP_BATCH) };
+    let mut popped = 0usize;
 
     // SAFETY: lock serialises all sleep list access.
     let saved = unsafe { SLEEP_LIST_LOCK.lock_raw() };
@@ -2948,13 +3044,12 @@ pub fn sleep_check_wakeups()
         let tcb = unsafe { tcb_of_sleep_node(node) };
         #[expect(
             clippy::multiple_unsafe_ops_per_block,
-            reason = "fields of this batch's popped TCBs, alive under the held SLEEP_LIST_LOCK"
+            reason = "fields of this pop's TCB, alive under the held SLEEP_LIST_LOCK"
         )]
-        // SAFETY: single-writer access under lock; each listed TCB is alive
-        // under the lock. `sleep_expiry` is written only here, on CPU0's
-        // non-reentrant timer path, and read by this call's own claim loop
-        // below.
-        unsafe {
+        // SAFETY: each listed TCB is alive under the lock:
+        // dealloc_object(Thread) removes its entry under the same lock before
+        // it frees it.
+        let expiry = unsafe {
             debug_assert!(
                 (*tcb)
                     .sleep_deadline
@@ -2963,10 +3058,8 @@ pub fn sleep_check_wakeups()
                 "sleep_check_wakeups: tid={} listed under a stale deadline",
                 (*tcb).thread_id
             );
-            // Snapshot the binding under SLEEP_LIST_LOCK, where the TCB is
-            // provably alive: dealloc_object(Thread) removes its entry from
-            // this list under the same lock before freeing. The claim loop
-            // below dispatches off this snapshot and never re-reads the live
+            // Snapshot the binding under SLEEP_LIST_LOCK. The expiry below
+            // dispatches off this snapshot and never re-reads the live
             // binding to choose its arm.
             let ipc_state = (*tcb).ipc_state;
             let blocked_on = (*tcb).blocked_on_object;
@@ -2994,18 +3087,28 @@ pub fn sleep_check_wakeups()
                     blocked_on
                 );
             }
-            // A plain sleeper (no IPC source object) has no competing waker,
-            // so claim it here: set wake_in_flight = 1 under the lock so a
-            // concurrent dealloc_object(Thread) that lost the list race waits
-            // at its wake-in-flight gate for our enqueue_and_wake instead of
-            // freeing this TCB after the pop. (Cleared by enqueue_and_wake.)
-            // The timed IPC arms instead claim under their own source lock at
-            // the win below.
             if matches!(ipc_state, thread::IpcThreadState::None)
             {
+                // A plain sleeper (no IPC source object) has no competing
+                // waker, so claim it here: set wake_in_flight = 1 under the
+                // lock so a concurrent dealloc_object(Thread) that lost the
+                // list race waits at its wake-in-flight gate for the
+                // enqueue_and_wake below instead of freeing this TCB after the
+                // pop. (Cleared by enqueue_and_wake.)
                 (*tcb)
                     .wake_in_flight
                     .store(1, core::sync::atomic::Ordering::Release);
+            }
+            else
+            {
+                // A timed IPC park is claimed by its cancel after the lock is
+                // released, possibly ticks later: pin the TCB until the
+                // expiry resolves, so its dealloc waits (expiry_pins_wait).
+                // Taken before the deadline's Release clear below, which a
+                // later remover's Acquire read or lock orders after it.
+                (*tcb)
+                    .expiry_pins
+                    .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             }
             // The pop consumes the deadline with the entry, so a
             // sleep_list_remove racing this claim sees 0 and leaves the
@@ -3015,229 +3118,188 @@ pub fn sleep_check_wakeups()
             (*tcb)
                 .sleep_deadline
                 .store(0, core::sync::atomic::Ordering::Release);
-            (*tcb).sleep_expiry = thread::SleepExpiry {
-                next: core::ptr::null_mut(),
+            SleepExpiry {
+                tcb,
                 ipc_state,
-                blocked_on,
                 park_seq,
-            };
-            if last.is_null()
-            {
-                first = tcb;
             }
-            else
-            {
-                (*last).sleep_expiry.next = tcb;
-            }
+        };
+        // The pop takes at most SLEEP_WAKE_BATCH entries, one per slot.
+        if let Some(slot) = batch.get_mut(popped)
+        {
+            *slot = expiry;
+            popped = popped.saturating_add(1);
         }
-        last = tcb;
     };
     // At most SLEEP_WAKE_BATCH entries leave the list per tick, so this hold
-    // and the claims below are bounded whatever the number of sleepers due;
+    // and the expiries below are bounded whatever the number of sleepers due;
     // the rest stay listed, due, for the next tick.
     // SAFETY: SLEEP_LIST_LOCK is held, and `take` changes no heap link.
     let horizon = unsafe { heap.pop_expired(now, SLEEP_WAKE_BATCH, take) };
     SLEEP_POP_HORIZON.store(horizon, core::sync::atomic::Ordering::Relaxed);
 
-    // A batch is in flight: the claims below lock sources through pop-time
-    // pointers that hold no reference (see sleep_wakeups_quiesce).
-    if !first.is_null()
-    {
-        TIMER_DISPATCH_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    }
-
     // SAFETY: paired with lock_raw above.
     unsafe { SLEEP_LIST_LOCK.unlock_raw(saved) };
 
-    // For each expired tcb, try to claim the wake. Timed-wait IPC entries
-    // arbitrate via the IPC object's lock against a concurrent sender.
-    let mut cursor = first;
-    while !cursor.is_null()
+    // SAFETY: EXPIRY_CARRY is reached only here, on the BSP's non-reentrant
+    // timer path, so this is its only reference.
+    let carry = unsafe { &mut *core::ptr::addr_of_mut!(EXPIRY_CARRY) };
+    retry_carried(carry);
+    for &expiry in batch.iter().take(popped)
     {
-        let tcb = cursor;
-        // SAFETY: tcb is in this batch, so it stays allocated until the batch
-        // ends (dealloc_object(Thread) quiesces it). Only CPU0's pop writes
-        // `sleep_expiry`, and the next pop runs after this batch ends, so the
-        // snapshot is this pop's even if the thread has since been woken and
-        // re-parked (which links its `sleep_node`, not this field).
-        let thread::SleepExpiry {
-            next,
-            ipc_state,
-            blocked_on,
-            park_seq,
-        } = unsafe { (*tcb).sleep_expiry };
-        cursor = next;
-        // ipc_state/blocked_on are the pop-time snapshot (taken under
-        // SLEEP_LIST_LOCK), not a fresh (*tcb) read: the live binding may have
-        // changed since, and each arm's claim decides against the snapshot.
-        // The TCB and the source object (blocked_on) are both held alive by the
-        // dispatch sequence: their deallocs wait in sleep_wakeups_quiesce until
-        // this batch ends.
-
-        let claimed = match ipc_state
+        if resolve_expiry(expiry)
         {
-            crate::sched::thread::IpcThreadState::BlockedOnNotification
-                if !blocked_on.is_null() =>
-            {
-                // BlockedOnNotification implies blocked_on_object is a
-                // *mut NotificationState (see `ipc::notification::notification_wait`).
-                #[expect(
-                    clippy::cast_ptr_alignment,
-                    reason = "the kernel allocator guarantees NotificationState alignment; the \
-                              pointer is type-erased as *mut u8 in the TCB to break a circular \
-                              module import"
-                )]
-                let sig_state = blocked_on.cast::<crate::ipc::notification::NotificationState>();
-                // SAFETY: sig_state is kept alive by the dispatch sequence (its
-                // dealloc quiesces this batch).
-                let sig_lock = unsafe { &(*sig_state).lock };
-                // SAFETY: the lock serialises against notification_send;
-                // SLEEP_LIST_LOCK was released above, so it is taken alone.
-                let saved_sig = unsafe { sig_lock.lock_raw() };
-                // Claim only the park that was popped: the queue may hold the
-                // same TCB again in a later wait (claimed by a sender and
-                // re-parked since the pop), whose park_seq differs. The queue
-                // tag and park_seq are both written under sig.lock, so the
-                // reads are stable here.
-                let keep_claim = |t: *mut ThreadControlBlock| {
-                    // SAFETY: t is tcb, which is kept alive by the dispatch
-                    // sequence (its Thread dealloc quiesces this batch).
-                    let seq = unsafe { (*t).park_seq.load(core::sync::atomic::Ordering::Relaxed) };
-                    seq == park_seq
-                };
-                // SAFETY: sig_state is kept alive, as above; its queue is
-                // reached only under sig.lock, held here.
-                let waiters = unsafe { &mut (*sig_state).waiters };
-                // SAFETY: tcb is kept alive by the dispatch sequence; sig.lock,
-                // the source lock, is held.
-                let we_win = unsafe { waiters.remove_if(tcb, keep_claim) };
-                if we_win
-                {
-                    // Claim it for wake under sig.lock: removing it from the
-                    // queue is the claim, and wake_in_flight = 1 makes a
-                    // concurrent dealloc(tcb) (whose unlink needs sig.lock) wait
-                    // at its gate (#160); cleared by enqueue_and_wake.
-                    // wakeup_value = 0 is the timeout marker (notification_send
-                    // rejects 0-bit sends). State/ipc_state/blocked_on are
-                    // committed by enqueue_and_wake under sched.lock.
-                    // SAFETY: tcb was just removed from sig_state's queue;
-                    // sig.lock held.
-                    unsafe { crate::ipc::claim_waiter(tcb, 0) };
-                    // SAFETY: sig_state is kept alive, as above; sig.lock held.
-                    unsafe { (*sig_state).refresh_observer() };
-                }
-                // SAFETY: paired with lock_raw above.
-                unsafe { sig_lock.unlock_raw(saved_sig) };
-                we_win
-            }
-
-            crate::sched::thread::IpcThreadState::BlockedOnEventQueue if !blocked_on.is_null() =>
-            {
-                // BlockedOnEventQueue implies blocked_on_object is
-                // a *mut EventQueueState (see
-                // `ipc::event_queue::event_queue_recv`).
-                #[expect(
-                    clippy::cast_ptr_alignment,
-                    reason = "same reason as the notification arm above"
-                )]
-                let eq_state = blocked_on.cast::<crate::ipc::event_queue::EventQueueState>();
-                // SAFETY: eq_state is kept alive by the dispatch sequence (its
-                // dealloc quiesces this batch).
-                let eq_lock = unsafe { &(*eq_state).lock };
-                // SAFETY: the lock serialises against event_queue_post. Lock
-                // order: SLEEP_LIST_LOCK was already released above; we now
-                // take eq.lock alone — no cycle (post path is eq.lock →
-                // SLEEP_LIST_LOCK).
-                let saved_eq = unsafe { eq_lock.lock_raw() };
-                // Claim only the park that was popped (see the notification
-                // arm); the queue tag and park_seq are written under eq.lock.
-                let keep_claim = |t: *mut ThreadControlBlock| {
-                    // SAFETY: t is tcb, which is kept alive by the dispatch
-                    // sequence.
-                    let seq = unsafe { (*t).park_seq.load(core::sync::atomic::Ordering::Relaxed) };
-                    seq == park_seq
-                };
-                // SAFETY: eq_state is kept alive, as above; its queue is
-                // reached only under eq.lock, held here.
-                let waiters = unsafe { &mut (*eq_state).waiters };
-                // SAFETY: tcb is kept alive by the dispatch sequence; eq.lock,
-                // the source lock, is held.
-                let we_win = unsafe { waiters.remove_if(tcb, keep_claim) };
-                if we_win
-                {
-                    // Claim it for wake under eq.lock, as in the notification
-                    // arm. Event payloads can be any u64 (including 0);
-                    // `timed_out` is the out-of-band timeout marker,
-                    // read-and-cleared by sys_event_recv on resume.
-                    // SAFETY: tcb was just removed from eq_state's queue;
-                    // eq.lock held.
-                    unsafe { crate::ipc::claim_waiter(tcb, 0) };
-                    // SAFETY: tcb is valid and claimed (wake_in_flight set);
-                    // timed_out is written by the claimer before the wake.
-                    unsafe { (*tcb).timed_out = true };
-                }
-                // SAFETY: paired with lock_raw above.
-                unsafe { eq_lock.unlock_raw(saved_eq) };
-                we_win
-            }
-
-            // Plain sleep — the timer is the only waker. Claimed under
-            // SLEEP_LIST_LOCK at pop (wake_in_flight = 1), so a concurrent
-            // dealloc(tcb) is gated and tcb stays valid until enqueue_and_wake.
-            crate::sched::thread::IpcThreadState::None => true,
-
-            // A timed endpoint call or receive, or a timed wait-set wait:
-            // expired as a cancel of the popped park (or, for a call, of its
-            // episode), which reaches the source or the server only through
-            // the binding it re-reads under tcb's sched_lock, so it holds no
-            // pop-time source pointer; on a win it sets wake_in_flight inside
-            // the claim, for the wake below.
-            crate::sched::thread::IpcThreadState::BlockedOnSend
-            | crate::sched::thread::IpcThreadState::BlockedOnRecv
-            | crate::sched::thread::IpcThreadState::BlockedOnReply
-            | crate::sched::thread::IpcThreadState::BlockedOnWaitSet =>
-            {
-                // SAFETY: tcb is kept alive by the dispatch sequence; no lock
-                // held.
-                unsafe { crate::syscall::thread::cancel_for_timeout(tcb, ipc_state, park_seq) }
-            }
-
-            // No other binding is ever listed (asserted at pop): every claimer
-            // of a listed park removes its entry. Never claim here: no
-            // wake_in_flight pin and no source lock arbitrates such a
-            // binding, so a claim could race its real waker.
-            crate::sched::thread::IpcThreadState::BlockedOnNotification
-            | crate::sched::thread::IpcThreadState::BlockedOnEventQueue
-            | crate::sched::thread::IpcThreadState::BlockedOnFault => false,
-        };
-
-        if claimed
-        {
-            // SAFETY: tcb is kept valid by wake_in_flight = 1 (set at the claim
-            // above — at pop for plain sleep, under the source lock for the IPC
-            // arms), so a concurrent dealloc(tcb) waits at its gate rather than
-            // freeing it. enqueue_and_wake reads state under sched_lock and either
-            // links a still-Blocked thread or, if a stop or dealloc already moved
-            // it off Blocked, aborts the link — both clear wake_in_flight,
-            // releasing that gate.
-            //
-            // select_target_cpu, like every other wake path: it honours a hard
-            // affinity changed mid-sleep (raw resident_cpu would not) and
-            // applies the save-window pin for a cs == 0 waker race.
-            // SAFETY: tcb valid (wake-in-flight gated).
-            let cpu = unsafe { select_target_cpu(tcb) };
-            // SAFETY: tcb valid (wake-in-flight gated); enqueue_and_wake commits
-            // the transition by state.
-            unsafe { enqueue_and_wake(tcb, cpu) };
+            carry_expiry(carry, expiry);
         }
     }
+}
 
-    if !first.is_null()
+/// Retry the oldest carried expiries of [`sleep_check_wakeups`], at most
+/// [`CARRY_RETRIES_PER_TICK`] of them. One still contended goes back to the
+/// queue's tail, so every carried expiry is retried within
+/// `ceil(len / CARRY_RETRIES_PER_TICK)` ticks of its last try.
+#[cfg(not(test))]
+fn retry_carried(carry: &mut expiry_carry::CarryQueue<CarriedTcb>)
+{
+    let retries = carry.len().min(CARRY_RETRIES_PER_TICK);
+    for _ in 0..retries
     {
-        // Release: orders this batch's last source access before a
-        // sleep_wakeups_quiesce caller's Acquire observes the even value.
-        TIMER_DISPATCH_SEQ.fetch_add(1, core::sync::atomic::Ordering::Release);
+        // SAFETY: every queued TCB holds an expiry pin, so it is live.
+        let Some(carried) = (unsafe { carry.pop_front() })
+        else
+        {
+            break;
+        };
+        // SAFETY: carried.0 is pinned (above); its expiry_carry is this
+        // path's.
+        let snapshot = unsafe { (*carried.0).expiry_carry };
+        let expiry = SleepExpiry {
+            tcb: carried.0,
+            ipc_state: snapshot.ipc_state,
+            park_seq: snapshot.park_seq,
+        };
+        if resolve_expiry(expiry)
+        {
+            // SAFETY: still pinned (resolve_expiry kept its pin), and not
+            // queued (popped above).
+            let requeued = unsafe { carry.push_back(carried) };
+            debug_assert!(requeued, "retry_carried: a popped carry still queued");
+        }
     }
+}
+
+/// Carry `expiry`, a park this tick popped whose source stayed busy, to a
+/// later tick: record its snapshot in its TCB and queue the TCB, which keeps
+/// the pin the pop took. A TCB already queued carries an earlier park, which
+/// is no longer the thread's (a thread is in one park at a time, and this pop
+/// is of a park listed after that one's pop), so that park's retry could only
+/// lose: its snapshot is replaced, and the pin it held is dropped, the TCB
+/// staying pinned by this expiry's.
+#[cfg(not(test))]
+fn carry_expiry(carry: &mut expiry_carry::CarryQueue<CarriedTcb>, expiry: SleepExpiry)
+{
+    let tcb = expiry.tcb;
+    // SAFETY: tcb is kept allocated by this expiry's pin; its expiry_carry is
+    // the BSP timer path's, which is this caller.
+    let slot = unsafe { &mut (*tcb).expiry_carry };
+    slot.ipc_state = expiry.ipc_state;
+    slot.park_seq = expiry.park_seq;
+    // SAFETY: tcb is pinned (above), and every queued TCB holds a pin.
+    if !unsafe { carry.push_back(CarriedTcb(tcb)) }
+    {
+        // SAFETY: tcb stays pinned by this expiry's pin after this drop of
+        // the earlier one's. Release, as every pin drop.
+        unsafe {
+            (*tcb)
+                .expiry_pins
+                .fetch_sub(1, core::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+/// Resolve one expiry of [`sleep_check_wakeups`], carried or newly popped:
+/// claim and wake a plain sleeper, or expire a timed IPC park as a cancel and
+/// wake it on a win, then drop the expiry's pin. Returns true, keeping the pin,
+/// when the park's source stayed busy for [`TIMER_SOURCE_TRIES`]; the caller
+/// then carries the expiry ([`EXPIRY_CARRY`]).
+#[cfg(not(test))]
+fn resolve_expiry(
+    SleepExpiry {
+        tcb,
+        ipc_state,
+        park_seq,
+    }: SleepExpiry,
+) -> bool
+{
+    let claimed = match ipc_state
+    {
+        // Plain sleep: the timer is the only waker, claimed under
+        // SLEEP_LIST_LOCK at the pop (wake_in_flight = 1), so a concurrent
+        // dealloc(tcb) is gated and tcb stays valid until enqueue_and_wake.
+        thread::IpcThreadState::None => true,
+
+        // A timed IPC park: expired as a cancel of the popped park (or,
+        // for a call, of its episode), which reaches the source or the
+        // server only through the binding it re-reads under tcb's
+        // sched_lock; on a win it sets wake_in_flight inside the claim,
+        // for the wake below.
+        thread::IpcThreadState::BlockedOnSend
+        | thread::IpcThreadState::BlockedOnRecv
+        | thread::IpcThreadState::BlockedOnReply
+        | thread::IpcThreadState::BlockedOnWaitSet
+        | thread::IpcThreadState::BlockedOnNotification
+        | thread::IpcThreadState::BlockedOnEventQueue =>
+        {
+            // SAFETY: tcb is kept allocated by the pin the pop took; no
+            // lock is held.
+            match unsafe { crate::syscall::thread::cancel_for_timeout(tcb, ipc_state, park_seq) }
+            {
+                crate::syscall::thread::CancelOutcome::Won => true,
+                crate::syscall::thread::CancelOutcome::Lost => false,
+                // The source stayed busy: keep the pin, for the caller to
+                // carry the expiry to a later tick.
+                crate::syscall::thread::CancelOutcome::Contended => return true,
+            }
+        }
+
+        // No fault park is ever listed (asserted at pop). Never claim
+        // here: no wake_in_flight pin and no source lock arbitrates such
+        // a binding, so a claim could race its real waker.
+        thread::IpcThreadState::BlockedOnFault => false,
+    };
+
+    if claimed
+    {
+        // SAFETY: tcb is kept valid by wake_in_flight = 1 (set at the
+        // claim: at the pop for plain sleep, inside the cancel's claim for
+        // the IPC arms), so a concurrent dealloc(tcb) waits at its gate
+        // rather than freeing it. enqueue_and_wake reads state under
+        // sched_lock and either links a still-Blocked thread or, if a stop
+        // or dealloc already moved it off Blocked, aborts the link; both
+        // clear wake_in_flight, releasing that gate.
+        //
+        // select_target_cpu, like every other wake path: it honours a
+        // hard affinity changed mid-sleep (raw resident_cpu would not) and
+        // applies the save-window pin for a cs == 0 waker race.
+        // SAFETY: tcb valid (wake-in-flight gated).
+        let cpu = unsafe { select_target_cpu(tcb) };
+        // SAFETY: tcb valid (wake-in-flight gated); enqueue_and_wake
+        // commits the transition by state.
+        unsafe { enqueue_and_wake(tcb, cpu) };
+    }
+    if !matches!(ipc_state, thread::IpcThreadState::None)
+    {
+        // Release: orders this expiry's last access to tcb before an
+        // expiry_pins_wait caller's Acquire reads the count it leaves.
+        // SAFETY: tcb is kept allocated by this pin until this decrement,
+        // its last access.
+        unsafe {
+            (*tcb)
+                .expiry_pins
+                .fetch_sub(1, core::sync::atomic::Ordering::Release);
+        }
+    }
+    false
 }
 
 /// Allocate a thread ID.
@@ -3484,7 +3546,6 @@ fn idle_tcb(cpu: usize, stack_top: u64) -> ThreadControlBlock
         ipc_buffer: 0,
         wakeup_value: 0,
         wakeup_tag: 0,
-        timed_out: false,
         iopb: core::ptr::null_mut(),
         blocked_on_object: core::ptr::null_mut(),
         thread_id: alloc_thread_id(),
@@ -3494,7 +3555,8 @@ fn idle_tcb(cpu: usize, stack_top: u64) -> ThreadControlBlock
         exit_reason: 0,
         sleep_deadline: core::sync::atomic::AtomicU64::new(0),
         sleep_node: crate::sched::deadline_heap::DeadlineNode::new(),
-        sleep_expiry: crate::sched::thread::SleepExpiry::EMPTY,
+        expiry_pins: core::sync::atomic::AtomicU32::new(0),
+        expiry_carry: crate::sched::thread::ExpiryCarry::EMPTY,
         extended: thread::ExtendedState::empty(),
         // Idle TCBs stay off the registry: they bind no CSpace
         // or address space (null above), so the object-teardown

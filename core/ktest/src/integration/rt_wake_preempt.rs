@@ -475,7 +475,7 @@ fn check_latencies(cpus: u64) -> TestResult
         *out = sample.load(Ordering::Relaxed);
         if gap.load(Ordering::Relaxed) <= IN_PHASE_GAP_US
         {
-            in_phase += 1;
+            in_phase = in_phase.saturating_add(1);
             in_phase_min = in_phase_min.min(*out);
         }
     }

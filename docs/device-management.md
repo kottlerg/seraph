@@ -684,7 +684,10 @@ mode is programmed with the mode's trigger and polarity, and the unmask of a lev
 source pends it again while it is asserted, so an assertion still held at the unmask is delivered
 (core/kernel/src/arch/riscv64/aia.rs). On x86-64 the line's I/O APIC entry is programmed with the
 mode's trigger and polarity (core/kernel/src/arch/x86_64/ioapic.rs), and a level-triggered entry
-likewise delivers at the unmask an assertion still held. devmgr gives each PCI driver the mode of
+likewise delivers at the unmask an assertion still held. A level-triggered entry left with its
+Remote IRR set and no EOI to come, which would forward nothing more, is found by a check each CPU
+runs on its own lines about every 100 ms and has its pin EOI'd, with a WARN line
+(core/kernel/src/arch/x86_64/ioapic.rs § Stuck entries). devmgr gives each PCI driver the mode of
 its `INTx` line, which every driver on the line then passes: on x86-64 the trigger and polarity
 of the MADT Interrupt Source Override that names the line's GSI, field by field, with the PCI
 default (level-triggered, active-low) for a field the override leaves conforming to its bus and

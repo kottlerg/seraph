@@ -22,6 +22,7 @@ pub(crate) mod hardlockup;
 pub mod hold;
 pub mod idle_wake;
 pub mod registry_list;
+pub mod residence;
 pub mod run_limit;
 pub mod run_queue;
 pub mod stages;

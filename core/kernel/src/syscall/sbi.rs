@@ -85,7 +85,13 @@ impl SanctionedSbiCall
     {
         self.right
     }
+}
 
+// The registers a call forwards are read only by the RISC-V `sbi_forward` and
+// the host tests: the x86-64 stub forwards nothing.
+#[cfg(any(test, target_arch = "riscv64"))]
+impl SanctionedSbiCall
+{
     /// The SBI extension ID (a7).
     pub fn extension(&self) -> u64
     {

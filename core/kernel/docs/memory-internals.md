@@ -404,20 +404,23 @@ interrupts and returns to the loop: the call is not preempted, and keeps running
   full batch. `SYS_MEM_MAP`'s mapping loop (`syscall::mem::map_range`) counts a 16-page group as
   its pages (§ NAPOT Contiguity (RISC-V)), so a batch never holds more than 512 pages.
 - **`SYS_MEM_MAP`'s Memory read lock.** The Memory object's read lock orders the call against a
-  split (`SYS_MEMORY_SPLIT` shrinks the object under the write lock) from the bound check through
-  the frame pins and the retype-cursor check (§ Frame Map Table, Retype check), and is dropped
-  before the mapping loop, which holds no lock. From there the pins, held to the call's return,
-  order the call against each party the lock ordered it against: a retype's `any_mapped` check sees
-  them, on this object or on a tail split off it later; a revocation is ordered by the second handle
-  lookup, made after them (Revoke check); and a split reads neither mappings nor pins, so a split
-  that lands while the loop runs leaves what the same split after the call leaves. The pins drop on
-  every exit, a failed mapping loop's included, and the pages it mapped before the failure stay
+  split (`SYS_MEMORY_SPLIT` shrinks the object under the write lock) for the bound check, and
+  again, after the frames are pinned, for the bound, base and retype-cursor checks the pins make
+  final (§ Frame Map Table, Retype check). It is not held across the pin loop, whose length the
+  caller chooses: a split or a merge waits on the write lock with interrupts masked, holding the
+  derivation lock, so a hold across the loop would mask that CPU, and every CPU waiting on the
+  derivation lock, for the whole loop. A split between the two holds that shrank the object below
+  the span fails the second check, and the pins drop. The lock is dropped again before the mapping
+  loop, which holds no lock. From there the pins, held to the call's return, order the call against
+  each party the lock ordered it against: a retype's `any_mapped` check sees them, on this object
+  or on a tail split off it later; a revocation is ordered by the second handle lookup, made after
+  them (Revoke check); and a split reads neither mappings nor pins, so a split that lands while the
+  loop runs leaves what the same split after the call leaves. The pins drop on every exit, with no
+  lock held, a failed mapping loop's included, and the pages it mapped before the failure stay
   mapped, as `SYS_MEM_MAP` documents.
-- **The frame pins.** The pin loop, one frame-map read-modify-write per frame, runs under the read
-  lock and takes its windows there: a Memory object's read lock is the one lock
-  `interrupt_window` admits across a window, since no handler of an interrupt taken in kernel mode
-  takes a Memory object's lock (its contract lists them). A split or a merge spinning on the write
-  lock meanwhile waits at most the handlers' time longer. The unpins run with no lock held.
+- **The frame pins.** The pin loop, the shared-text marks of `MAP_SHARED_TEXT` and the unpins, one
+  frame-map read-modify-write per frame each, run with no lock held and take their windows like
+  the page loops.
 - **Region walks.** `SYS_MEM_UNMAP` with `MEM_UNMAP_RECLAIM_PTS` (`unmap_region_pooled`) and the
   withdrawal of a freed Mmio object's mappings (`unmap_region_if_phys`) walk their span in
   2 MiB-aligned pieces (`mm::address_space::region_pieces`): each piece covers at most one leaf

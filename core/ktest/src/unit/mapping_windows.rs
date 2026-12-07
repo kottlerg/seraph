@@ -104,37 +104,40 @@ struct Fixture<'a>
 
 impl<'a> Fixture<'a>
 {
-    /// Split the piece and create the space, and map the piece writable at
-    /// [`MAP_VA`] when `premap` is set.
-    fn new(ctx: &'a TestContext, pages: u64, premap: bool) -> Result<Self, &'static str>
+    /// Split the piece and create the space, the piece mapped nowhere.
+    fn new(ctx: &'a TestContext, pages: u64) -> Result<Self, &'static str>
     {
         let piece = Piece::split(ctx, pages)?;
-        let pool = (pages / 512 + 16).max(32);
+        // One leaf table per 512 pages, and room for the upper tables.
+        let pool = (pages / 512).saturating_add(16).max(32);
         let space = Space(
             cap_create_aspace(ctx.memory_base, 0, pool)
                 .map_err(|_| "mapping_windows: create the address space failed")?,
         );
-        let fixture = Self {
+        Ok(Self {
             pages,
             space,
             piece,
-        };
-        if premap
-        {
-            // SAFETY: the span is in the fixture's own address space, which
-            // no thread runs in, so no mapping of ktest's own changes.
-            unsafe {
-                mem_map(
-                    fixture.piece.cap,
-                    fixture.space.0,
-                    MAP_VA,
-                    0,
-                    pages,
-                    MAP_WRITABLE,
-                )
-            }
-            .map_err(|_| "mapping_windows: map the piece failed")?;
+        })
+    }
+
+    /// [`Fixture::new`], with the piece mapped writable at [`MAP_VA`].
+    fn mapped(ctx: &'a TestContext, pages: u64) -> Result<Self, &'static str>
+    {
+        let fixture = Self::new(ctx, pages)?;
+        // SAFETY: the span is in the fixture's own address space, which no
+        // thread runs in, so no mapping of ktest's own changes.
+        unsafe {
+            mem_map(
+                fixture.piece.cap,
+                fixture.space.0,
+                MAP_VA,
+                0,
+                pages,
+                MAP_WRITABLE,
+            )
         }
+        .map_err(|_| "mapping_windows: map the piece failed")?;
         Ok(fixture)
     }
 }
@@ -210,7 +213,7 @@ pub fn map_takes_interrupts(ctx: &TestContext) -> TestResult
         return Ok(());
     }
     let m = latency::attempt_growing(LATENCY_PIECE_PAGES, MOST_LATENCY_PIECE_PAGES, |pages| {
-        let fixture = Fixture::new(ctx, pages, false)?;
+        let fixture = Fixture::new(ctx, pages)?;
         let m = latency::measure_call(
             ctx,
             Call::MapPages {
@@ -239,7 +242,7 @@ pub fn unmap_reclaim_takes_interrupts(ctx: &TestContext) -> TestResult
         return Ok(());
     }
     let m = latency::attempt_growing(LATENCY_PIECE_PAGES, MOST_LATENCY_PIECE_PAGES, |pages| {
-        let fixture = Fixture::new(ctx, pages, true)?;
+        let fixture = Fixture::mapped(ctx, pages)?;
         let m = latency::measure_call(
             ctx,
             Call::UnmapReclaim {
@@ -267,7 +270,7 @@ pub fn protect_takes_interrupts(ctx: &TestContext) -> TestResult
         return Ok(());
     }
     let m = latency::attempt_growing(LATENCY_PIECE_PAGES, MOST_LATENCY_PIECE_PAGES, |pages| {
-        let fixture = Fixture::new(ctx, pages, true)?;
+        let fixture = Fixture::mapped(ctx, pages)?;
         let m = latency::measure_call(
             ctx,
             Call::ProtectPages {

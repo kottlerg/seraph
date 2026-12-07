@@ -1655,7 +1655,8 @@ impl BatchWindows
 /// address space's frame release and an Mmio object's mapping withdrawal
 /// (between mappings, and between the 2 MiB pieces of one), and the
 /// mapping syscalls' walks whose length the caller chooses: the page loops
-/// of `SYS_MEM_MAP` (its frame pins and its mapping loop), `SYS_MEM_UNMAP`,
+/// of `SYS_MEM_MAP` (its frame pins, shared-text marks and mapping loop),
+/// `SYS_MEM_UNMAP`,
 /// `SYS_MEM_PROTECT` and `SYS_MMIO_MAP` between batches of
 /// `syscall::mem::MAPPING_BATCH_PAGES` pages, and `SYS_MEM_UNMAP`'s
 /// page-table reclaim between its 2 MiB pieces
@@ -1667,19 +1668,7 @@ impl BatchWindows
 /// Derivation Lock; core/kernel/docs/memory-internals.md § Interrupt Windows
 /// of the Mapping Syscalls).
 ///
-/// No lock may be held across it, with one named exception: a
-/// `MemoryObject`'s read lock, under which `SYS_MEM_MAP` raises and lowers
-/// its frame pins (`syscall::mem::FramePins`). No handler of an interrupt
-/// taken in kernel mode takes a Memory object's lock, read or write: the
-/// timer tick and the sleep expiry it runs, the TLB-shootdown and wakeup
-/// IPIs, and device dispatch signal, wake and flush only, and the one route
-/// from an interrupt to a reference release that can free an object (and
-/// reach that lock through `cap::retype::retype_free`) is the return work
-/// of an interrupt taken from user mode ([`release_ref`]'s contract), never
-/// of one that interrupted the kernel. Preemption stays disabled, so the
-/// holder is not switched out, and a writer spinning on another CPU
-/// (`SYS_MEMORY_SPLIT`, `SYS_MEMORY_MERGE`) waits at most the handlers'
-/// time longer. Every pool is created, every retyped
+/// No lock may be held across it. Every pool is created, every retyped
 /// object freed, and every explicit placement pre-grown, after the timer is
 /// initialised, which enables interrupts with the trap vector in place, so
 /// every caller runs where interrupts may be taken; the idle drain, which

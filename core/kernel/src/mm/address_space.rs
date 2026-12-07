@@ -393,6 +393,19 @@ fn span_pages(base: u64, page_count: usize) -> Option<core::iter::StepBy<core::o
     Some((base..end).step_by(PAGE_SIZE))
 }
 
+/// Whether a cleared span also freed page tables, which its invalidation
+/// must then drop from the paging-structure caches
+/// (`AddressSpace::invalidate_unmapped_span`).
+#[cfg(not(test))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpanTables
+{
+    /// No table was freed: the leaf translations alone go.
+    Kept,
+    /// Tables were freed under the span.
+    Freed,
+}
+
 /// Bytes of the pieces a region walk cuts its span into
 /// ([`region_pieces`]): one leaf table's span, 512 pages, and one large leaf.
 const REGION_PIECE_BYTES: u64 = 2 * 1024 * 1024;
@@ -422,7 +435,10 @@ fn region_pieces(base: u64, page_count: usize) -> impl Iterator<Item = (u64, usi
         let next = (cursor | (REGION_PIECE_BYTES - 1))
             .checked_add(1)
             .map_or(end, |boundary| boundary.min(end));
-        let pages = usize::try_from(next.wrapping_sub(cursor) / PAGE_SIZE as u64).ok()?;
+        let pages = next
+            .wrapping_sub(cursor)
+            .checked_div(PAGE_SIZE as u64)
+            .and_then(|pages| usize::try_from(pages).ok())?;
         let piece = (cursor, pages);
         cursor = next;
         Some(piece)
@@ -1576,7 +1592,7 @@ impl AddressSpace
         self.pt_unlock();
         if unmapped != 0
         {
-            self.invalidate_unmapped_span(virt_base, page_count, false);
+            self.invalidate_unmapped_span(virt_base, page_count, SpanTables::Kept);
         }
         crate::percpu::preempt_enable();
         batch.release_into(&crate::mm::frame_map::FRAME_MAP);
@@ -1603,7 +1619,9 @@ impl AddressSpace
     {
         if !batch.push(phys)
         {
-            self.invalidate_unmapped_span(virt_base, page_count);
+            // The drain covers the leaves cleared so far; a table the walk
+            // freed waits under pt_lock for the piece's closing invalidation.
+            self.invalidate_unmapped_span(virt_base, page_count, SpanTables::Kept);
             batch.release_into(&crate::mm::frame_map::FRAME_MAP);
             let _ = batch.push(phys);
         }
@@ -1654,7 +1672,8 @@ impl AddressSpace
 
     /// Invalidate the TLB entries of `[virt_base, + page_count pages)` on this
     /// CPU, if it runs this address space, and on every other CPU that does,
-    /// after leaf entries in the span were cleared, and, when `tables_freed`,
+    /// after leaf entries in the span were cleared, and, when `tables` is
+    /// [`SpanTables::Freed`],
     /// the paging-structure-cache entries of the page tables the clear freed
     /// under it. Per page up to `RANGE_FLUSH_CEILING_PAGES`, a full flush
     /// above. A span that freed a table takes the per-page form only where a
@@ -1664,7 +1683,7 @@ impl AddressSpace
     ///
     /// Must run with preemption disabled.
     #[cfg(not(test))]
-    fn invalidate_unmapped_span(&self, virt_base: u64, page_count: usize, tables_freed: bool)
+    fn invalidate_unmapped_span(&self, virt_base: u64, page_count: usize, tables: SpanTables)
     {
         use crate::arch::current::paging::{
             flush_tlb_all, inval_batch_begin, inval_batch_end, inval_page,
@@ -1683,7 +1702,8 @@ impl AddressSpace
         // flush.
         let ranged = span_pages(virt_base, page_count).filter(|_| {
             page_count <= crate::mm::tlb_shootdown::RANGE_FLUSH_CEILING_PAGES
-                && (!tables_freed || crate::arch::current::paging::VA_INVAL_DROPS_TABLE_CACHES)
+                && (tables == SpanTables::Kept
+                    || crate::arch::current::paging::VA_INVAL_DROPS_TABLE_CACHES)
         });
         let current = crate::arch::current::cpu::current_cpu() as usize;
         if self.active_cpus.test_cpu(current, Ordering::Acquire)
@@ -1837,7 +1857,15 @@ impl AddressSpace
         };
         if cleared || freed != 0
         {
-            self.invalidate_unmapped_span(virt_base, page_count, freed != 0);
+            let tables = if freed == 0
+            {
+                SpanTables::Kept
+            }
+            else
+            {
+                SpanTables::Freed
+            };
+            self.invalidate_unmapped_span(virt_base, page_count, tables);
         }
 
         self.pt_unlock();

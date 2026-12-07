@@ -5526,4 +5526,330 @@ mod tests
         // SAFETY: single-threaded test; passed is a live boxed TCB, still linked.
         assert!(!unsafe { sched.takes_from_skipped_front(passed, fair, front) });
     }
+
+    /// The threads of svctest's `fair_load` layout on the probe's CPU, by their
+    /// index in [`Layout`]: the two spinners pinned beside the probe, the
+    /// probe, the two services it calls, an extra fair thread, and the idle
+    /// thread.
+    const SPINNERS: [usize; 2] = [0, 1];
+    const PROBE: usize = 2;
+    const TIMED: usize = 3;
+    const LOGD: usize = 4;
+    const EXTRA: usize = 5;
+    const IDLE: usize = 6;
+
+    /// The levels of those threads: the spinners and the probe at svctest's
+    /// default fair level, timed and logd at their services' levels, the extra
+    /// at logd's, and the idle thread's TCB.
+    const LAYOUT_LEVELS: [u8; 7] = [10, 10, 10, 16, 18, 18, 1];
+
+    /// The probe's sleep after each call, in ticks.
+    const PROBE_GAP: u64 = 10;
+
+    /// How the extra fair thread reaches the probe's CPU, if at all.
+    #[derive(Clone, Copy, Debug)]
+    enum Extra
+    {
+        None,
+        /// Linked at the tail, as a notification's or a timer's wake links it,
+        /// every `every` ticks, to run `work` ticks and block.
+        Tail
+        {
+            every: u64,
+            work: u32,
+        },
+        /// Passed into the front segment, as a reply passes a caller onto its
+        /// server's CPU, every `every` ticks, to run `work` ticks on its own
+        /// slice and block.
+        Passed
+        {
+            every: u64,
+            work: u32,
+        },
+    }
+
+    /// Where the probe is in its loop of calls.
+    #[derive(Clone, Copy, Debug)]
+    enum ProbeAt
+    {
+        /// Asleep until the tick named.
+        Asleep(u64),
+        /// Linked or running, to call the service named when it runs.
+        Calls(usize),
+        /// Its call, made at the tick named, waits for the service.
+        Waiting(u64, usize),
+        /// Its call, made at the tick named, was answered; it returns when it
+        /// runs.
+        Replied(u64),
+    }
+
+    /// One CPU running the `fair_load` layout tick by tick through the run
+    /// queue's own links, dispatches, passes and tick decisions. A call and
+    /// its reply take no time: the call waits only for what the queue runs
+    /// ahead of the service and of the probe's return.
+    struct Layout
+    {
+        sched: PerCpuScheduler,
+        tcbs: Vec<*mut ThreadControlBlock>,
+        slice: Vec<u32>,
+        now: u64,
+        probe: ProbeAt,
+        next_service: usize,
+        extra: Extra,
+        extra_work: u32,
+        /// The ticks each spinner has run since the probe's call in flight began.
+        call_ran: [u64; 2],
+        /// The calls answered, those that waited, the longest wait, and the
+        /// most ticks one spinner ran during one call.
+        calls: u64,
+        waited: u64,
+        longest: u64,
+        spinner_most: u64,
+    }
+
+    impl Layout
+    {
+        fn new(extra: Extra) -> Self
+        {
+            let sched = PerCpuScheduler::new();
+            let tcbs: Vec<_> = LAYOUT_LEVELS.iter().map(|&l| fair_tcb(l)).collect();
+            let idle = tcbs[IDLE];
+            sched.set_idle(idle);
+            sched.set_current(idle);
+            sched.set_current_level(syscall::PRIORITY_MIN);
+            let mut layout = Self {
+                sched,
+                slice: LAYOUT_LEVELS.iter().map(|&l| u32::from(l)).collect(),
+                tcbs,
+                now: 0,
+                probe: ProbeAt::Calls(TIMED),
+                next_service: LOGD,
+                extra,
+                extra_work: 0,
+                call_ran: [0; 2],
+                calls: 0,
+                waited: 0,
+                longest: 0,
+                spinner_most: 0,
+            };
+            for i in [SPINNERS[0], SPINNERS[1], PROBE]
+            {
+                assert!(tail(&layout.sched, layout.tcbs[i]));
+            }
+            layout.dispatch();
+            layout
+        }
+
+        fn index(&self, tcb: *mut ThreadControlBlock) -> usize
+        {
+            self.tcbs
+                .iter()
+                .position(|&t| core::ptr::eq(t, tcb))
+                .expect("a thread of the layout")
+        }
+
+        /// The dispatch of `schedule()` after the running thread blocked,
+        /// expired or was displaced.
+        fn dispatch(&mut self)
+        {
+            let tcb = deq(&self.sched);
+            let i = self.index(tcb);
+            assert_ne!(i, IDLE, "the layout's CPU always holds a spinner");
+            self.sched.set_current(tcb);
+            self.sched.set_current_level(LAYOUT_LEVELS[i]);
+            self.runs(i);
+        }
+
+        /// A pass whose waker blocks in the same syscall: the direct switch
+        /// when the passed thread would run next, else a link into the front
+        /// segment and a dispatch.
+        fn pass(&mut self, i: usize)
+        {
+            if pass_runs_next(&self.sched)
+            {
+                self.sched.record_direct_pass(LAYOUT_LEVELS[i]);
+                self.sched.set_current(self.tcbs[i]);
+                self.sched.set_current_level(LAYOUT_LEVELS[i]);
+                self.runs(i);
+            }
+            else
+            {
+                assert!(front(&self.sched, self.tcbs[i]));
+                self.dispatch();
+            }
+        }
+
+        /// What thread `i` does the moment it runs: the probe calls or
+        /// returns from its call, a service answers with a receive that parks.
+        fn runs(&mut self, i: usize)
+        {
+            match (i, self.probe)
+            {
+                (PROBE, ProbeAt::Calls(service)) =>
+                {
+                    self.probe = ProbeAt::Waiting(self.now, service);
+                    self.call_ran = [0; 2];
+                    self.pass(service);
+                }
+                (PROBE, ProbeAt::Replied(since)) =>
+                {
+                    let wait = self.now - since;
+                    self.calls += 1;
+                    self.waited += u64::from(wait > 0);
+                    self.longest = self.longest.max(wait);
+                    self.spinner_most = self
+                        .spinner_most
+                        .max(self.call_ran[0])
+                        .max(self.call_ran[1]);
+                    self.probe = ProbeAt::Asleep(self.now + PROBE_GAP);
+                    self.dispatch();
+                }
+                (TIMED | LOGD, ProbeAt::Waiting(since, service)) if service == i =>
+                {
+                    self.probe = ProbeAt::Replied(since);
+                    self.pass(PROBE);
+                }
+                (PROBE | TIMED | LOGD, at) => panic!("thread {i} ran with the probe {at:?}"),
+                _ => (),
+            }
+        }
+
+        /// One tick of the CPU's timer, then the wakes that fall due at it.
+        fn tick(&mut self)
+        {
+            self.now += 1;
+            let current = self.sched.current();
+            let i = self.index(current);
+            if let Some(ran) = self.call_ran.get_mut(i)
+            {
+                *ran += 1;
+            }
+            let (left, expired) = self
+                .sched
+                .tick_outcome(self.slice[i])
+                .slice_and_reschedule()
+                .expect("a fair thread's slice is never zero");
+            self.slice[i] = left;
+            // SAFETY: single-threaded test; current is the running thread.
+            let displaced = unsafe { self.sched.fair_tick(current) } && !expired;
+            if i == EXTRA
+            {
+                self.extra_work -= 1;
+            }
+            if i == EXTRA && self.extra_work == 0
+            {
+                self.dispatch();
+            }
+            else if expired
+            {
+                assert!(tail(&self.sched, current));
+                self.dispatch();
+            }
+            else if displaced
+            {
+                assert!(enq_displaced(&self.sched, current, LAYOUT_LEVELS[i]));
+                self.dispatch();
+            }
+            self.wakes();
+        }
+
+        fn wakes(&mut self)
+        {
+            if let ProbeAt::Asleep(until) = self.probe
+                && until <= self.now
+            {
+                self.probe = ProbeAt::Calls(self.next_service);
+                self.next_service = if self.next_service == LOGD
+                {
+                    TIMED
+                }
+                else
+                {
+                    LOGD
+                };
+                assert!(tail(&self.sched, self.tcbs[PROBE]));
+            }
+            if self.extra_work > 0
+            {
+                return;
+            }
+            match self.extra
+            {
+                Extra::Tail { every, work } if self.now.is_multiple_of(every) =>
+                {
+                    self.extra_work = work;
+                    assert!(tail(&self.sched, self.tcbs[EXTRA]));
+                }
+                Extra::Passed { every, work } if self.now.is_multiple_of(every) =>
+                {
+                    self.extra_work = work;
+                    assert!(front(&self.sched, self.tcbs[EXTRA]));
+                }
+                Extra::None | Extra::Tail { .. } | Extra::Passed { .. } => (),
+            }
+        }
+
+        fn run(extra: Extra, ticks: u64) -> Self
+        {
+            let mut layout = Self::new(extra);
+            for _ in 0..ticks
+            {
+                layout.tick();
+            }
+            layout
+        }
+    }
+
+    /// The arrivals of the extra thread the layout is run with: every few
+    /// ticks to once in a run, each for a tick to more than a slice of its
+    /// own.
+    const EXTRA_ARRIVALS: [(u64, u32); 6] =
+        [(7, 3), (7, 18), (37, 3), (37, 18), (499, 18), (499, 40)];
+
+    // The D term of core/kernel/docs/scheduler.md § Service Call Latency for
+    // svctest's `fair_load` layout (#1480): no turn. The probe sleeps between
+    // its calls, so the due points count its turn beside the spinners' and no
+    // spinner falls due while a call waits, with or without a thread that wakes
+    // at the tail beside them. A due point that undercounts the queued quanta
+    // makes a call wait a spinner's turn here.
+    #[test]
+    fn the_fair_load_layout_makes_every_call_of_its_probe_with_no_due_turn()
+    {
+        let mut runs = vec![Layout::run(Extra::None, 20_000)];
+        runs.extend(
+            EXTRA_ARRIVALS
+                .iter()
+                .map(|&(every, work)| Layout::run(Extra::Tail { every, work }, 20_000)),
+        );
+        for run in runs
+        {
+            assert!(run.calls > 400, "{:?}: {} calls", run.extra, run.calls);
+            assert_eq!(run.waited, 0, "{:?}: a call waited", run.extra);
+        }
+    }
+
+    // The D term with a thread passed onto the probe's CPU that runs on there
+    // on a slice of its own, the one arrival that makes this layout's tail fall
+    // due during a call (#1480): at most one turn of each thread queued at the
+    // tail when the call's pass was made, so no spinner runs more than its turn
+    // during one call. A due point that undercounts the queued quanta lets one
+    // run two.
+    #[test]
+    fn a_run_on_beside_the_fair_load_layout_holds_a_call_to_one_turn_of_each_spinner()
+    {
+        let mut due_turns = 0;
+        for &(every, work) in &EXTRA_ARRIVALS
+        {
+            let run = Layout::run(Extra::Passed { every, work }, 20_000);
+            assert!(
+                run.spinner_most <= u64::from(LAYOUT_LEVELS[SPINNERS[0]]),
+                "{:?}: a spinner ran {} ticks during one call",
+                run.extra,
+                run.spinner_most
+            );
+            due_turns += u32::from(run.spinner_most > 0);
+        }
+        // The run-ons of a slice or more made a spinner due during a call.
+        assert!(due_turns > 0);
+    }
 }

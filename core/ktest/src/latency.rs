@@ -44,17 +44,18 @@
 //! The cases are `unit::retype`'s page-pool and placement cases,
 //! `unit::cap_batches`'s derivation-lock cases, `unit::teardown_windows`'s
 //! teardown cases and `unit::locked_windows`'s cases of the registry walks and
-//! wake-all drains that hold a lock for one batch at a time, and `unit::memory_zero`'s zero of a
-//! large piece. They run one at a time: the rig's words and the worker's
+//! wake-all drains that hold a lock for one batch at a time, `unit::memory_zero`'s zero of a
+//! large piece, and `unit::mapping_windows`'s map, unmap, reclaiming unmap and reprotect of a
+//! large span. They run one at a time: the rig's words and the worker's
 //! stack are this module's own.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use syscall::{
     aspace_hold, cap_create_aspace, cap_create_cspace, cap_create_thread, cap_delete, cap_insert,
-    cap_move, cap_revoke, event_queue_create_observed, event_recv_entry, mem_map, mem_unmap,
-    sched_split, system_info, thread_bind_notification, thread_configure, thread_set_affinity,
-    thread_start, thread_yield,
+    cap_move, cap_revoke, event_queue_create_observed, event_recv_entry, mem_map, mem_protect,
+    mem_unmap, mem_unmap_reclaim, sched_split, system_info, thread_bind_notification,
+    thread_configure, thread_set_affinity, thread_start, thread_yield,
 };
 use syscall_abi::{MAP_WRITABLE, SystemInfoType};
 
@@ -189,6 +190,36 @@ pub enum Call
         offset: u64,
         pages: u64,
     },
+    /// `SYS_MEM_MAP` of `pages` pages of `memory` into `aspace` at `va`,
+    /// writable, an address space ktest never runs in.
+    MapPages
+    {
+        memory: u64,
+        aspace: u64,
+        va: u64,
+        pages: u64,
+    },
+    /// `SYS_MEM_UNMAP` with flags 0 of `pages` pages of `aspace` from `va`, an
+    /// address space ktest never runs in.
+    UnmapPages
+    {
+        aspace: u64, va: u64, pages: u64
+    },
+    /// `SYS_MEM_UNMAP` with `MEM_UNMAP_RECLAIM_PTS` of `pages` pages of
+    /// `aspace` from `va`, an address space ktest never runs in.
+    UnmapReclaim
+    {
+        aspace: u64, va: u64, pages: u64
+    },
+    /// `SYS_MEM_PROTECT` to read-only of `pages` pages of `memory` mapped in
+    /// `aspace` at `va`, an address space ktest never runs in.
+    ProtectPages
+    {
+        memory: u64,
+        aspace: u64,
+        va: u64,
+        pages: u64,
+    },
     /// `SYS_THREAD_EXIT` of the worker itself, which never returns: made by
     /// [`measure_exit`] alone, whose [`Witness`] takes the time of the exit's
     /// last death post for the call's end.
@@ -197,15 +228,15 @@ pub enum Call
 
 impl Call
 {
-    /// The worker's words for the call: an op number and three arguments.
-    fn encode(self) -> (u64, [u64; 3])
+    /// The worker's words for the call: an op number and four arguments.
+    fn encode(self) -> (u64, [u64; 4])
     {
         match self
         {
-            Call::Delete(cap) => (1, [cap, 0, 0]),
-            Call::Revoke(cap) => (2, [cap, 0, 0]),
-            Call::CreateCSpace { memory, pages } => (3, [memory, pages, 0]),
-            Call::CreateAspace { memory, pages } => (4, [memory, pages, 0]),
+            Call::Delete(cap) => (1, [cap, 0, 0, 0]),
+            Call::Revoke(cap) => (2, [cap, 0, 0, 0]),
+            Call::CreateCSpace { memory, pages } => (3, [memory, pages, 0, 0]),
+            Call::CreateAspace { memory, pages } => (4, [memory, pages, 0, 0]),
             Call::CopyAt {
                 cap,
                 cspace,
@@ -217,26 +248,41 @@ impl Call
                     cap,
                     cspace,
                     (u64::from(slot) << 32) | (rights & 0xFFFF_FFFF),
+                    0,
                 ],
             ),
-            Call::Move { cap, cspace } => (6, [cap, cspace, 0]),
-            Call::SchedSplit { cap, at } => (7, [cap, u64::from(at), 0]),
-            Call::Exit => (8, [0; 3]),
-            Call::Hold(cap) => (9, [cap, 0, 0]),
+            Call::Move { cap, cspace } => (6, [cap, cspace, 0, 0]),
+            Call::SchedSplit { cap, at } => (7, [cap, u64::from(at), 0, 0]),
+            Call::Exit => (8, [0; 4]),
+            Call::Hold(cap) => (9, [cap, 0, 0, 0]),
             Call::Zero {
                 memory,
                 offset,
                 pages,
-            } => (10, [memory, offset, pages]),
+            } => (10, [memory, offset, pages, 0]),
+            Call::MapPages {
+                memory,
+                aspace,
+                va,
+                pages,
+            } => (11, [memory, aspace, va, pages]),
+            Call::UnmapPages { aspace, va, pages } => (12, [aspace, va, pages, 0]),
+            Call::UnmapReclaim { aspace, va, pages } => (13, [aspace, va, pages, 0]),
+            Call::ProtectPages {
+                memory,
+                aspace,
+                va,
+                pages,
+            } => (14, [memory, aspace, va, pages]),
         }
     }
 }
 
 /// Make the call the worker's words name; `Err` on its error, or on an
 /// unknown op.
-fn make_call(op: u64, args: [u64; 3]) -> Result<(u64, u64), i64>
+fn make_call(op: u64, args: [u64; 4]) -> Result<(u64, u64), i64>
 {
-    let [a0, a1, a2] = args;
+    let [a0, a1, a2, a3] = args;
     match op
     {
         1 => cap_delete(a0).map(|()| (0, 0)),
@@ -254,12 +300,21 @@ fn make_call(op: u64, args: [u64; 3]) -> Result<(u64, u64), i64>
         // SAFETY: a `Call::Zero` names a piece mapped nowhere in ktest, so the
         // zero changes no memory ktest's program uses.
         10 => unsafe { syscall::memory_zero(a0, a1, a2) }.map(|pages| (pages, 0)),
+        // SAFETY: a `Call::MapPages` names an address space ktest never runs
+        // in, so the map changes no mapping of ktest's own.
+        11 => unsafe { mem_map(a0, a1, a2, 0, a3, MAP_WRITABLE) }.map(|()| (0, 0)),
+        // SAFETY: as for op 11, the span is in another address space.
+        12 => unsafe { mem_unmap(a0, a1, a2) }.map(|()| (0, 0)),
+        // SAFETY: as for op 11, the span is in another address space.
+        13 => unsafe { mem_unmap_reclaim(a0, a1, a2) }.map(|()| (0, 0)),
+        // SAFETY: as for op 11, the span is in another address space.
+        14 => unsafe { mem_protect(a0, a1, a2, a3, 0) }.map(|()| (0, 0)),
         _ => Err(0),
     }
 }
 
 static OP: AtomicU64 = AtomicU64::new(0);
-static ARGS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static ARGS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// The worker's shortest syscall round trip, in microseconds: how long its
 /// CPU runs with interrupts enabled between two syscalls.
 static GAP_US: AtomicU64 = AtomicU64::new(0);

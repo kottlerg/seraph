@@ -1,6 +1,6 @@
 # bench baseline, written by `cargo xtask bench-baseline`
 # Format: xtask/README.md (`cargo xtask bench-check`).
-threads=1 cpus=1 unit=cycles p50=14524
-threads=1 cpus=4 unit=cycles p50=14681
-threads=2 cpus=4 unit=cycles p50=29617
-threads=4 cpus=4 unit=cycles p50=59938
+threads=1 cpus=1 unit=cycles p50=14744
+threads=1 cpus=4 unit=cycles p50=14898
+threads=2 cpus=4 unit=cycles p50=30072
+threads=4 cpus=4 unit=cycles p50=60940

@@ -1031,7 +1031,8 @@ removed and the disk images repacked in the layout they had afterwards. Once the
 case checks the boot's serial log: init-logd's window, from its first line to
 `handover complete; init-logd thread exiting`, holds whole console lines only, and svcmgr's
 `serial clients released: log sink open` line follows that last line, so the terminal was
-launched on logd's signal and not on the bound
+launched on logd's signal and not on the bound; that line is read wherever it starts on a console
+line, since the shell's first prompt, which ends no line, can stand before it
 ([svcmgr service definitions](../services/svcmgr/docs/service-definitions.md#serial-clients)
 § Serial clients). The case fails on an injection or stub error, a failed log check, or the
 300 s timeout. This

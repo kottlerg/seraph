@@ -1617,6 +1617,24 @@ impl BatchWindows
         self.in_batch = self.in_batch.saturating_add(1);
         due
     }
+
+    /// Count one step of `weight` units, as a mapping loop counts a step
+    /// that maps a group of pages as its pages; `true` when a window opens
+    /// before it: when the units since the last window, with this step's,
+    /// would pass `size`. A batch so holds at most `size` units, or one
+    /// step heavier than `size` alone, and no window opens before the first
+    /// step.
+    pub(crate) fn step_weighted(&mut self, weight: u64) -> bool
+    {
+        let due = self.in_batch != 0 && self.in_batch.saturating_add(weight) > self.size;
+        if due
+        {
+            self.in_batch = 0;
+        }
+        // At most `size` plus one step's units, so it never saturates.
+        self.in_batch = self.in_batch.saturating_add(weight);
+        due
+    }
 }
 
 /// Let this CPU take the interrupts pending on it, then return to the
@@ -1634,13 +1652,21 @@ impl BatchWindows
 /// two teardowns ([`dealloc_object`]), and the teardown walks whose length
 /// an owner chose: a dying `CSpace`'s release pass and the sort, leases and
 /// release of its kept arena pages, a death-observer chain's release, an
-/// address space's frame release and an Mmio object's mapping withdrawal, so
-/// that a syscall
+/// address space's frame release and an Mmio object's mapping withdrawal
+/// (between mappings, and between the 2 MiB pieces of one), and the
+/// mapping syscalls' walks whose length the caller chooses: the page loops
+/// of `SYS_MEM_MAP` (its frame pins, shared-text marks and mapping loop),
+/// `SYS_MEM_UNMAP`,
+/// `SYS_MEM_PROTECT` and `SYS_MMIO_MAP` between batches of
+/// `syscall::mem::MAPPING_BATCH_PAGES` pages, and `SYS_MEM_UNMAP`'s
+/// page-table reclaim between its 2 MiB pieces
+/// (`AddressSpace::unmap_region_pooled`), so that a syscall
 /// running one masks interrupts for one batch at a time: shootdown and wakeup
 /// IPIs are acknowledged, and the timer and the heartbeat tick, meanwhile
 /// (core/kernel/docs/capability-internals.md § Storage: Hybrid Radix
 /// Directory, § Donation Records, § Teardown, § Body Arena and § Global
-/// Derivation Lock).
+/// Derivation Lock; core/kernel/docs/memory-internals.md § Interrupt Windows
+/// of the Mapping Syscalls).
 ///
 /// No lock may be held across it. Every pool is created, every retyped
 /// object freed, and every explicit placement pre-grown, after the timer is
@@ -6118,6 +6144,58 @@ mod tests
                     "{steps} steps: a batch of {longest} over {size}"
                 );
             }
+        }
+    }
+
+    // The mapping syscalls' loops count a step that maps a 16-page group as
+    // its pages (`BatchWindows::step_weighted`). The defect caught: a batch
+    // that passes its size, a window before the first step or after the last,
+    // or a window where the next step still fits.
+    #[test]
+    fn weighted_steps_keep_each_batch_within_its_size()
+    {
+        let size = crate::syscall::mem::MAPPING_BATCH_PAGES;
+        for pattern in [
+            &[1u64][..],
+            &[16],
+            &[1, 16],
+            &[16, 1, 1, 1],
+            &[size],
+            &[size + 1, 1],
+        ]
+        {
+            for steps in [0usize, 1, 2, 31, 32, 33, 100, 1000]
+            {
+                let mut windows = super::BatchWindows::new(size);
+                let (mut run, mut total, mut opened) = (0u64, 0u64, 0u64);
+                for step in 0..steps
+                {
+                    let weight = pattern[step % pattern.len()];
+                    if windows.step_weighted(weight)
+                    {
+                        assert!(run > 0, "a window before the first step");
+                        assert!(run + weight > size, "a window where {weight} more fit");
+                        opened += 1;
+                        run = 0;
+                    }
+                    run += weight;
+                    total += weight;
+                    assert!(
+                        run <= size || run == weight,
+                        "{pattern:?}: a batch of {run} over {size}"
+                    );
+                }
+                if pattern == [1]
+                {
+                    assert_eq!(opened, total.saturating_sub(1) / size, "{steps} unit steps");
+                }
+            }
+        }
+        // Unit weights open the windows `step` opens.
+        let (mut unit, mut plain) = (super::BatchWindows::new(4), super::BatchWindows::new(4));
+        for _ in 0..20
+        {
+            assert_eq!(unit.step_weighted(1), plain.step());
         }
     }
 

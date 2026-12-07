@@ -699,11 +699,18 @@ pub fn sys_mmio_map(tf: UserFrame) -> Result<u64, SyscallError>
     // from the caller's arena.
     unsafe { mmio.record_mapping(aso_raw, virt_base, new_spill) }?;
 
-    // Map each page.
+    // Map each page. The pages are as many as the region holds, so the loop
+    // takes this CPU's interrupts between batches
+    // (`syscall::mem::MAPPING_BATCH_PAGES`); no lock is held between two pages.
     let virts = (virt_base..virt_end).step_by(PAGE_SIZE);
     let frames = (mmio_phys..mmio_end).step_by(PAGE_SIZE);
+    let mut windows = crate::cap::object::BatchWindows::new(super::mem::MAPPING_BATCH_PAGES);
     for (virt, phys) in virts.zip(frames)
     {
+        if windows.step()
+        {
+            crate::cap::object::interrupt_window();
+        }
         // SAFETY: as_ptr is the AddressSpace of the AddressSpaceObject
         // `as_slot` pins for the call.
         let aspace = unsafe { &*as_ptr };

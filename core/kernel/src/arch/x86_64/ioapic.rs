@@ -162,8 +162,8 @@
 //! other entry of a gate is `irq::deliver`, in a device interrupt's handler, which runs
 //! with interrupts disabled from the gate's entry to its exit; the timer interrupt lands
 //! inside neither. The check takes the gate, then `IOAPIC_LOCK`, as a delivery does
-//! (its mask in `irq::deliver_line`), and nothing else inside the gate: it enters the
-//! gate once per slot, and logs a recovery's WARN after the gate's exit, so a route
+//! (its mask in `irq::deliver_line`, and its EOI), and nothing else inside the gate: it
+//! enters the gate once per slot, and logs a recovery's WARN after the gate's exit, so a route
 //! change waiting out the gate never waits behind the log or the console. A route change takes `irq`'s routing lock, then
 //! `IOAPIC_LOCK` (`route`, `mask`, `unmask`), releases it, and only then waits out a
 //! gate (`irq::DeliveryGate::wait_out`): no path holds `IOAPIC_LOCK` while it waits for

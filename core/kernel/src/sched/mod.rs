@@ -4423,8 +4423,9 @@ pub unsafe fn scheduler_for(id: usize) -> &'static PerCpuScheduler
 /// `current` there, so a caller can prod it. The one production caller is the
 /// self net of the `dealloc_object(Thread)` arm, which marks the dying running
 /// thread `Exited`; the lifecycle syscalls commit through
-/// [`commit_cancelling_park`] (`sys_thread_stop` and object teardown),
-/// [`commit_start`] (`sys_thread_start`), and [`exit_current`] (the
+/// [`commit_cancelling_park`] (`sys_thread_stop` and a Thread's teardown)
+/// or its single pass [`commit_cancelling_park_once`] (the object-teardown
+/// kill walk), [`commit_start`] (`sys_thread_start`), and [`exit_current`] (the
 /// exits). See core/kernel/docs/scheduling-internals.md § Cross-CPU TCB
 /// Ownership.
 ///

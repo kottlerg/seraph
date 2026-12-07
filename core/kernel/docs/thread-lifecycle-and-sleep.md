@@ -195,18 +195,20 @@ not a scan of every entry.
    - any other binding: never claimed and never dereferenced (invariant 2 makes it unreachable).
 
    The tick holds interrupts disabled, and the cancel's source lock is taken under the TCB's
-   `sched_lock`, against the lock order, so it is only try-locked (`ipc::lock_bound_source`), and a
-   try-lock fails whenever any ticket on the source is outstanding. The timer's cancel therefore
-   tries at most `TIMER_SOURCE_TRIES` (8) times (`ipc::lock_bound_source_bounded`). The cancel's
-   second pass, after a send park's rebind to its reply park, claims only a reply park, which takes
-   no source lock, so one expiry makes at most those tries per tick. When every try meets a busy
-   source it claims nothing (`CancelOutcome::Contended`), and the expiry is carried, still popped
-   and pinned (invariant 9), in the carry queue of the CPU that popped it (`SleepList::carry`,
-   `sched::expiry_carry`), a FIFO linked through the TCB's `expiry_carry`, so it has no capacity
-   to fill. Each tick, after its pop and before resolving the batch, retries at most
-   `CARRY_RETRIES_PER_TICK` (64) carried expiries from its queue's head and puts one still contended
-   back at its tail, so a carried expiry is retried within `ceil(n / 64)` ticks of its last try, `n`
-   being the queue's length, and carried expiries never displace new pops.
+   `sched_lock`, against the lock order. A syscall-context cancel takes a ticket on it and waits for
+   its turn with the `sched_lock` released (`ipc::lock_bound_source`); the tick must not queue
+   behind the source's holders, so the timer's cancel only try-locks it
+   (`ipc::lock_bound_source_bounded`), and a try-lock fails whenever any ticket on the source is
+   outstanding. The timer's cancel therefore tries at most `TIMER_SOURCE_TRIES` (8) times. The
+   cancel's second pass, after a send park's rebind to its reply park, claims only a reply park,
+   which takes no source lock, so one expiry makes at most those tries per tick. When every try
+   meets a busy source it claims nothing (`CancelOutcome::Contended`), and the expiry is carried,
+   still popped and pinned (invariant 9), in the carry queue of the CPU that popped it
+   (`SleepList::carry`, `sched::expiry_carry`), a FIFO linked through the TCB's `expiry_carry`, so
+   it has no capacity to fill. Each tick, after its pop and before resolving the batch, retries at
+   most `CARRY_RETRIES_PER_TICK` (64) carried expiries from its queue's head and puts one still
+   contended back at its tail, so a carried expiry is retried within `ceil(n / 64)` ticks of its
+   last try, `n` being the queue's length, and carried expiries never displace new pops.
 
    The TCB has one carry link, and two CPUs can carry one thread (each popped one of its parks), so
    its carry word (`expiry_carry.word`, `sleep_home::CarryWord`) arbitrates the link: a queued bit,
@@ -366,13 +368,16 @@ stated explicitly.
    a plain sleep, remove its sleep-list entry; a park a waker claimed first
    is left to that waker, whose wake aborts on Exited.
    Steps 1-7 are commit_cancelling_park(tcb, Exited, None), the commit a stop
-   and the object-teardown kill make.
+   makes too. The object-teardown kill makes one pass of them per registry
+   walk (commit_cancelling_park_once, under THREAD_REGISTRY_LOCK) and leaves a
+   thread whose pass step 3 refuses to its next walk.
 2. Acquire (*tcb).sched_lock (outermost), then read tcb.resident_cpu under it and acquire
    that CPU's scheduler.lock (a Created tcb has no residence and takes no CPU lock).
 3. If tcb is already Exited (its own exit, a kill, or the self arm's mark),
    write nothing: that commit did steps 3-5. If park_seq differs from the
-   snapshot, tcb parked again after it: release every lock and go back to
-   step 1, which cancels that park too. Otherwise write tcb.state = Exited and
+   snapshot, tcb parked again after it: release every lock, open an interrupt
+   window (cap::object::interrupt_window), and go back to step 1, which
+   cancels that park too. Otherwise write tcb.state = Exited and
    clear its hold mark. The Exited tcb is on no wait queue, so no waker can
    dequeue it after this write, and a park commit refuses it.
 4. Read tcb.priority INSIDE the hold (serialised against

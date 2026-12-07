@@ -885,7 +885,9 @@ args! {
         pub hold_on_hang: bool,
 
         /// Grace window of `--runs`, in seconds, after the first `--fail`
-        /// match before the run is `SIGKILLed`. A kernel fault dump is
+        /// match, svcmgr's line for the harness's failed launch or death, or
+        /// svcmgr's refusal of a configuration file (xtask/README.md, rules 1
+        /// to 3 of the outcome precedence) before the run is `SIGKILLed`. A kernel fault dump is
         /// multi-line and may be followed by secondary-CPU faults; killing on
         /// the first matching byte truncates the diagnostics. The run is killed
         /// at whichever is first: this window, or the `--timeout` deadline. 0

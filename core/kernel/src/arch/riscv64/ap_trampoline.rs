@@ -84,6 +84,14 @@ const SBI_FID_HART_GET_STATUS: u64 = 2;
 ///
 /// Returns `true` if SBI accepted the request (error code == `SBI_SUCCESS` = 0).
 ///
+/// The started hart loads the parameter block and fetches the trampoline, both
+/// stored by this hart, and the SBI specification gives `hart_start` no memory
+/// ordering, so a data fence orders those stores before the request
+/// (`sbi::fence_stores_before_signal`). A hart in the STOPPED state can run no
+/// `fence.i` before its first fetch, so that fetch of the trampoline rests on
+/// the firmware's HSM start path starting the hart at `start_pa` with its
+/// fetch seeing memory there.
+///
 /// # Safety
 /// - `start_pa` must be the physical address of a valid, executable trampoline
 ///   that has been set up by [`setup_trampoline`].
@@ -93,6 +101,7 @@ const SBI_FID_HART_GET_STATUS: u64 = 2;
 pub unsafe fn sbi_hart_start(hart_id: u64, start_pa: u64, opaque: u64) -> bool
 {
     let error_code: i64;
+    super::sbi::fence_stores_before_signal();
     // SAFETY: SBI ecall in S-mode; all arguments are caller-validated.
     unsafe {
         core::arch::asm!(

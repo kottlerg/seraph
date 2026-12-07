@@ -222,8 +222,9 @@ runs it, which every return to user mode through `iretq` and every context switc
 RISC-V it is not: a hart may fetch stale instructions until it runs `fence.i`, which orders that
 hart alone.
 
-So the kernel synchronises instruction fetch on every CPU (on RISC-V a local `fence.i`, then SBI
-RFENCE `remote_fence_i` on every hart) before code written through a data path can run:
+So the kernel synchronises instruction fetch on every CPU (on RISC-V a local `fence.i`, a data
+fence ordering the stores before the request, then SBI RFENCE `remote_fence_i` on every hart)
+before code written through a data path can run:
 
 - when `SYS_MEM_MAP` or `SYS_MEM_PROTECT` makes a mapping executable, before the first executable
   leaf is installed, and on every `SYS_MEM_PROTECT` to executable, even of pages executable

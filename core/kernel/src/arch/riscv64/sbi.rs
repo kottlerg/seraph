@@ -21,6 +21,25 @@ pub struct SbiRet
     pub value: u64,
 }
 
+/// Order this hart's earlier stores before the stores and device output by
+/// which a following SBI call signals another hart (`fence w, ow`).
+///
+/// The SBI specification gives a call that signals another hart (an IPI, an
+/// RFENCE request, an HSM start) no memory ordering. The firmware signals the
+/// target with its own stores and device output (a software-interrupt or IMSIC
+/// write), made after the `ecall` in this hart's program order, so a fence
+/// ordering this hart's stores before both, issued before the call, is the one
+/// Zifencei prescribes before a hart asks the others to run `fence.i`. Loads
+/// need no ordering: the target reads what this hart stored.
+#[cfg(not(test))]
+pub fn fence_stores_before_signal()
+{
+    // SAFETY: `fence w, ow` orders memory and device accesses only; it reads
+    // and writes no memory and clobbers no register or flag. `nomem` is absent
+    // so that the compiler keeps the caller's earlier stores ahead of it.
+    unsafe { core::arch::asm!("fence w, ow", options(nostack, preserves_flags)) };
+}
+
 /// Issue a generic SBI ecall.
 ///
 /// - `extension`: SBI extension ID (a7)
@@ -30,9 +49,11 @@ pub struct SbiRet
 /// Returns the SBI return value pair (error in a0, value in a1).
 ///
 /// The call orders the caller's memory accesses for the compiler only. A call
-/// that signals another hart (an IPI) orders nothing for that hart under the
-/// SBI specification: a caller that needs the target to see its earlier stores
-/// fences them first, as `interrupts::sbi_send_ipi_to` does.
+/// that signals another hart (an IPI, an RFENCE request, an HSM start) orders
+/// nothing for that hart under the SBI specification: a caller that needs the
+/// target to see its earlier stores fences them first, with
+/// [`fence_stores_before_signal`], or as `interrupts::sbi_send_ipi_to` does
+/// with its own fence.
 ///
 /// # Safety
 /// - Each address an argument names, of data or of code, is in the form the

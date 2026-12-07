@@ -4194,8 +4194,8 @@ pub enum SystemInfoType
     /// synchronisation, before it maps or protects, so a call that then fails
     /// is counted too), and one for each `SYS_THREAD_WRITE_MEM` that writes
     /// ([docs/memory-model.md](../../../docs/memory-model.md) § Instruction-Fetch
-    /// Coherence). Each is a local `fence.i` and then an SBI `remote_fence_i`
-    /// on every hart on RISC-V, and is counted and does nothing on x86-64. A
+    /// Coherence). Each is a local `fence.i`, a data fence and then an SBI
+    /// `remote_fence_i` on every hart on RISC-V, and is counted and does nothing on x86-64. A
     /// diagnostic count, read by ktest to check that each such path
     /// synchronises, since emulation does not fail when one does not.
     InstructionCacheSyncs = 12,

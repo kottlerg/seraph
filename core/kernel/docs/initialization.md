@@ -761,7 +761,7 @@ The scratch pages and bundle layout are described in
 3a. Record the boot CPU's core key (`topology::record_this_cpu(0)`) before starting the APs
 4. For each AP listed in BootInfo.cpu_ids[1..cpu_count]:
    a. Patch per-AP startup parameters into the trampoline page
-   b. Send SIPI (x86-64) / SBI HSM hart_start (RISC-V)
+   b. Send SIPI (x86-64) / SBI HSM hart_start after a data fence (RISC-V)
    c. Spin on an Acquire load of APS_READY until it reaches this AP's index (the AP
       increments it with a Release fetch_add once online) before launching the next AP
       (the Acquire load doubles as the barrier guaranteeing the AP has
@@ -911,8 +911,8 @@ calls `sched::enter()`.
       - Apply permissions from segment.flags (Read → RO, ReadWrite → RW,
         ReadExecute → RX); W^X is enforced (ReadWrite cannot also be executable)
       - Once every segment is mapped, synchronise instruction fetch on every CPU
-        (`mm::icache::sync_user_code`; on RISC-V a local `fence.i` and SBI RFENCE
-        `remote_fence_i`): the bootloader loaded the segments and step 1 relocated
+        (`mm::icache::sync_user_code`; on RISC-V a local `fence.i`, a data fence and
+        SBI RFENCE `remote_fence_i`): the bootloader loaded the segments and step 1 relocated
         them through data stores ([memory-internals.md](memory-internals.md)
         § Instruction-Fetch Synchronisation)
    b. Mint the AddressSpace cap (MAP | READ) for init's address space into

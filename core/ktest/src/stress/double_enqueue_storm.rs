@@ -28,7 +28,7 @@
 //!   * **Phase 2 — wake racing dealloc.** For each worker the controller
 //!     issues a wake and *immediately* `cap_delete(Thread)` with no intervening
 //!     yield, so the notification's `enqueue_and_wake` races the dealloc
-//!     all-CPU-locks walk, its `Stopped|Exited` wake-abort, and the
+//!     `Exited` commit, its `Stopped|Exited` wake-abort, and the
 //!     `BlockedOnNotification` waiter-unlink + wake-in-flight gate.
 //!
 //! Pass criterion is structural: the harness boots clean to
@@ -224,7 +224,7 @@ fn wake_racing_dealloc(
     //
     // Wake the worker and immediately delete it with no intervening yield, so
     // the notification's enqueue_and_wake races dealloc_object(Thread): its
-    // all-CPU-locks Exited commit, the Stopped|Exited wake-abort in
+    // Exited commit, the Stopped|Exited wake-abort in
     // enqueue_and_wake, and the BlockedOnNotification waiter-unlink + the
     // wake-in-flight gate. An affinity flip first spreads the target CPU.
     for (i, (child, &cap)) in children.iter_mut().zip(p2c.iter()).enumerate()

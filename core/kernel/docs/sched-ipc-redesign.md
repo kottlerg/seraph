@@ -333,8 +333,8 @@ each change; the binding statement of the resulting invariants is
     `state == Ready` → flip Running + set `resident_cpu` + load its IOPB (its
     own, or the out-of-limit offset when it has none); else idle-fallback —
     `next` was `set_state`'d Stopped/Exited in the dequeue→flip window (reachable:
-    `dealloc_object(Thread)` marks Exited under all-CPU locks BEFORE its
-    not-current spin blocks). `next` is now off-queue and drained, so re-claim
+    `dealloc_object(Thread)` marks Exited under its `sched_lock` and its resident CPU's lock BEFORE
+    its not-current spin blocks). `next` is now off-queue and drained, so re-claim
     `idle` (`set_current(idle)` under a re-taken CPU lock) and dispatch idle this
     cycle; the next tick re-schedules. A `Ready` `next` whose `context_saved` is
     still `0` while `current` is not idle is deferred instead: re-linked `Ready`
@@ -357,9 +357,9 @@ each change; the binding statement of the resulting invariants is
   the residual cross-CPU double-dispatch the burn-in chased: a second waker links
   the thread on the stale-`resident_cpu` CPU while it is already linked here.
 
-- **`set_state_under_all_locks` and the `dealloc_object(Thread)` arm (through
-  `commit_cancelling_park`)** acquire `(*tcb).sched_lock` first (outermost), then all CPU locks
-  ascending. Lifecycle
+- **`commit_state` and the `dealloc_object(Thread)` arm (through
+  `commit_cancelling_park`)** acquire `(*tcb).sched_lock` first (outermost), then the scheduler lock
+  of the thread's `resident_cpu` alone. Lifecycle
   Stopped/Exited now serializes with wake/commit/dispatch on the same per-TCB
   lock — the other half of the `schedule()` data-race fix. dealloc's lifetime
   gates (the not-current scan, the `context_saved` spin, the `wake_in_flight`
@@ -409,7 +409,7 @@ These race fixes are independent of the lock and landed in the same migration
 - **Sleep-list UAF/lost-wake:** `dealloc_object(Thread)` calls
   `sleep_list_remove(tcb)` before free (no such call existed before — a killed
   plain sleeper left a dangling pointer the next timer tick dereferenced), placed
-  OUTSIDE the all-locks region (no `sched.lock`→`SLEEP_LIST_LOCK` order edge). And
+  OUTSIDE the commit's lock hold (no `sched.lock`→`SLEEP_LIST_LOCK` order edge). And
   `sleep_check_wakeups` SNAPSHOTS `(ipc_state, blocked_on)` under
   `SLEEP_LIST_LOCK` at pop (each popped TCB's `sleep_expiry`), claiming a plain sleeper
   with `wake_in_flight = 1` there so dealloc's existing gate covers an

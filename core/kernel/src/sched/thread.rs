@@ -340,10 +340,10 @@ pub struct EnqueueBreadcrumb
     pub cpu: u32,
     /// `ipc_state` observed at the prior enqueue.
     pub ipc_state: IpcThreadState,
-    /// `preferred_cpu` observed at the prior enqueue, captured before that
+    /// `resident_cpu` observed at the prior enqueue, captured before that
     /// link's post-link retarget — i.e. the thread's home as of the link
     /// *before* the prior one, pinning where a double-linked TCB came from.
-    pub preferred_cpu: u32,
+    pub resident_cpu: u32,
 }
 
 // ── Placement counters ────────────────────────────────────────────────────────
@@ -365,7 +365,7 @@ pub struct PlacementCounts
     pub remote_wakes: core::sync::atomic::AtomicU32,
     /// Remote wakes that found their CPU running its idle thread.
     pub idle_wakes: core::sync::atomic::AtomicU32,
-    /// Wakes that linked the thread on a CPU other than its `preferred_cpu`.
+    /// Wakes that linked the thread on a CPU other than its `resident_cpu`.
     pub wake_moves: core::sync::atomic::AtomicU32,
     /// Load-balancer pulls and RT pushes that moved the thread to another CPU.
     pub pulls: core::sync::atomic::AtomicU32,
@@ -858,7 +858,7 @@ pub struct ThreadControlBlock
     /// outgoing-requeue guard reads to leave a `current` another CPU claimed.
     /// Owned by [`sched_lock`](Self::sched_lock), which each of those writers
     /// holds.
-    pub preferred_cpu: u32,
+    pub resident_cpu: u32,
 
     /// How wakes and the load balancer placed this thread
     /// ([`PlacementCounts`]). Each counter of a link is written under
@@ -921,7 +921,7 @@ pub struct ThreadControlBlock
     pub last_enqueue: Option<EnqueueBreadcrumb>,
 
     /// Authoritative serializer for this TCB's Scheduling field group (`state`,
-    /// `ipc_state`, `preferred_cpu`, `blocked_on_object`, `wake_pending`,
+    /// `ipc_state`, `resident_cpu`, `blocked_on_object`, `wake_pending`,
     /// `park_seq`, `start_seq`), keyed on the TCB itself rather than on
     /// whichever run queue links it. The group's run-queue list structure
     /// (`queued_on`, `run_queue_next`) is serialised by the linking CPU's

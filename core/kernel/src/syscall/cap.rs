@@ -1319,7 +1319,7 @@ pub fn sys_cap_create_thread(tf: UserFrame) -> Result<u64, SyscallError>
                 slice_remaining: quantum_ticks(creation_priority),
                 lent_turn: core::sync::atomic::AtomicU64::new(0),
                 cpu_affinity: AFFINITY_ANY,
-                preferred_cpu: 0,
+                resident_cpu: 0,
                 placement: crate::sched::thread::PlacementCounts::new(),
                 serves_reply_recv: core::sync::atomic::AtomicBool::new(false),
                 run_queue_next: None,

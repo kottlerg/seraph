@@ -1920,7 +1920,7 @@ unsafe fn watchdog_snapshot_cpu(cpu: usize) -> CpuSnapshot
                         ipc: (*cur).ipc_state,
                         bound: !(*cur).blocked_on_object.is_null(),
                         prio: (*cur).priority,
-                        pref: (*cur).preferred_cpu,
+                        pref: (*cur).resident_cpu,
                     }
                 };
                 // SAFETY: paired with the try_lock_raw above.
@@ -2336,7 +2336,7 @@ unsafe fn watchdog_dump_thread(t: *mut ThreadControlBlock) -> thread_registry::V
                 ipc: (*t).ipc_state,
                 bound: !(*t).blocked_on_object.is_null(),
                 prio: (*t).priority,
-                pref: (*t).preferred_cpu,
+                pref: (*t).resident_cpu,
                 aff: (*t).cpu_affinity,
                 wake_pending: (*t).wake_pending,
                 started: crate::arch::current::timer::tick_at((*t).park_started_clock),
@@ -3221,7 +3221,7 @@ pub fn sleep_check_wakeups()
             // releasing that gate.
             //
             // select_target_cpu, like every other wake path: it honours a hard
-            // affinity changed mid-sleep (raw preferred_cpu would not) and
+            // affinity changed mid-sleep (raw resident_cpu would not) and
             // applies the save-window pin for a cs == 0 waker race.
             // SAFETY: tcb valid (wake-in-flight gated).
             let cpu = unsafe { select_target_cpu(tcb) };
@@ -3426,7 +3426,7 @@ fn idle_tcb(cpu: usize, stack_top: u64) -> ThreadControlBlock
         slice_remaining: 0,
         lent_turn: core::sync::atomic::AtomicU64::new(0),
         cpu_affinity: cpu as u32,
-        preferred_cpu: cpu as u32,
+        resident_cpu: cpu as u32,
         placement: crate::sched::thread::PlacementCounts::new(),
         serves_reply_recv: core::sync::atomic::AtomicBool::new(false),
         run_queue_next: None,
@@ -6271,7 +6271,7 @@ pub unsafe fn migrate_ready_thread(
     // in ascending-CPU order (inner). sched_lock is the authoritative serializer
     // for the Scheduling field group, so reading `state` under it is race-free
     // even though `tcb` may currently be Running on a third CPU (its dispatch
-    // flip holds the same lock), and writing `preferred_cpu` under it keeps that
+    // flip holds the same lock), and writing `resident_cpu` under it keeps that
     // field consistent with every other writer. Lock order: source IPC →
     // sched_lock → per-CPU run-queue (core/kernel/docs/sched-ipc-redesign.md § 2).
     // SAFETY: lock_raw/unlock_raw paired below.
@@ -6391,7 +6391,7 @@ unsafe fn relocate_ready_thread(
         return false;
     }
     // Skip is impossible: remove_from_queue just cleared queued_on under both
-    // held run-queue locks. Assert it; retarget preferred_cpu only on the
+    // held run-queue locks. Assert it; retarget resident_cpu only on the
     // created link (#359).
     // SAFETY: dst_cpu is a valid CPU index (caller contract); scheduler slab
     // initialised by init().
@@ -6405,7 +6405,7 @@ unsafe fn relocate_ready_thread(
     if linked
     {
         // SAFETY: tcb valid; sched_lock + both run-queue locks held.
-        unsafe { (*tcb).preferred_cpu = dst_cpu as u32 };
+        unsafe { (*tcb).resident_cpu = dst_cpu as u32 };
         if link == WakeLink::Home && is_fair_level(priority)
         {
             // SAFETY: dst's run-queue lock is held.
@@ -6438,11 +6438,11 @@ pub unsafe fn migrate_ready_thread(
 /// the priority change [`crate::syscall::sys_thread_set_priority`] has already
 /// committed to `(*tcb).priority` under the caller-held `sched_lock`.
 ///
-/// Tries `hint_cpu`'s run queue first. `preferred_cpu` names the CPU whose run
+/// Tries `hint_cpu`'s run queue first. `resident_cpu` names the CPU whose run
 /// queue links a stable `Ready` thread — every link-creating path retargets it on
 /// the created link (#359) — so this single run-queue-lock attempt hits in the
 /// common case: O(1) lock acquisitions instead of the all-CPU walk. On a miss
-/// (the thread migrated between the caller's `preferred_cpu` read and this lock,
+/// (the thread migrated between the caller's `resident_cpu` read and this lock,
 /// or is in the transient `Ready`-but-unlinked publication window) it falls back
 /// to the ascending all-CPU-locks walk — the #122 correctness path — taking every
 /// run-queue lock in ascending-CPU order and trying [`PerCpuScheduler::relink`]
@@ -6453,7 +6453,7 @@ pub unsafe fn migrate_ready_thread(
 /// hit moves the entry between that CPU's run queues as one step to the
 /// lock-free readers of its queues. A thread linked
 /// nowhere is left for its pending link to place at the already-committed
-/// priority (returns `None`). On a walk hit the thread's `preferred_cpu` is
+/// priority (returns `None`). On a walk hit the thread's `resident_cpu` is
 /// refreshed to the located CPU so a stale hint self-heals.
 ///
 /// Returns the CPU the thread was relocated on, or `None` if unlinked anywhere.
@@ -6484,7 +6484,7 @@ pub unsafe fn relocate_ready_priority(
     // `relink` is the authoritative located-on-hint check at `old_prio`, and
     // on a hit moves the entry to `new_prio` on the same CPU without the
     // queues reading empty to a lock-free reader; the held hint run-queue lock
-    // pins the list. `preferred_cpu` already names `hint_cpu`, so no retarget
+    // pins the list. `resident_cpu` already names `hint_cpu`, so no retarget
     // is needed.
     // SAFETY: the hint CPU's lock is held; tcb valid per contract.
     let hit = unsafe { hint_sched.relink(tcb, old_prio, new_prio) };
@@ -6522,7 +6522,7 @@ pub unsafe fn relocate_ready_priority(
             // raced the read). Refresh it so the next priority/affinity
             // change hits; the link it names is the one just moved (#359).
             // SAFETY: tcb valid; all run-queue locks + sched_lock held.
-            unsafe { (*tcb).preferred_cpu = cpu as u32 };
+            unsafe { (*tcb).resident_cpu = cpu as u32 };
             located = Some(cpu);
             break;
         }
@@ -7662,7 +7662,7 @@ unsafe fn pull_under_cpu_locks(src_cpu: usize, dst_cpu: usize, rule: PullRule) -
     };
 
     // Acquire the candidate's sched_lock so the Scheduling-field write below
-    // (preferred_cpu) serialises with every other writer (dispatch flip,
+    // (resident_cpu) serialises with every other writer (dispatch flip,
     // enqueue_and_wake, migrate). It is taken AFTER the run-queue locks — the
     // reverse of the canonical sched_lock→run-queue order — so use try_lock to
     // stay deadlock-free: a canonical holder (sched_lock then src's run-queue
@@ -8077,7 +8077,7 @@ pub unsafe fn wake_passing(tcb: *mut ThreadControlBlock, target: WakeTarget)
         (*tcb).ipc_state = thread::IpcThreadState::None;
         (*tcb).blocked_on_object = core::ptr::null_mut();
         (*tcb).wake_pending = false;
-        (*tcb).preferred_cpu = cpu as u32;
+        (*tcb).resident_cpu = cpu as u32;
     }
     // The pin stays: the thread is on no queue and current nowhere until the
     // waker settles it (schedule_passing or link_passed_now), and the pin is what
@@ -8457,12 +8457,12 @@ unsafe fn link_woken_at<const LINK: u8, const FAIR_TAIL: bool>(
                 unsafe { sched.request_displacement() };
             }
         }
-        // Retarget preferred_cpu only when this call created the link, so the
+        // Retarget resident_cpu only when this call created the link, so the
         // field always names the surviving link's CPU (#359). Its consumers —
         // select_target_cpu's save-window pinning and sticky routing, the load
         // balancer — route wakes and migrations by it.
         // SAFETY: both locks held; tcb valid.
-        unsafe { (*tcb).preferred_cpu = target_cpu as u32 };
+        unsafe { (*tcb).resident_cpu = target_cpu as u32 };
     }
 
     // Wake committed: Ready and enqueued. Clear the wake-in-flight gate so a
@@ -8520,7 +8520,7 @@ unsafe fn count_remote_wake(tcb: *mut ThreadControlBlock, target: &PerCpuSchedul
 /// wake places it on is not the one it was last on: all a wake that keeps its
 /// thread on this CPU counts, which reads no scheduler; a link on another CPU
 /// counts [`count_remote_wake`] too. Called before the wake's retarget of
-/// `preferred_cpu`, which it reads.
+/// `resident_cpu`, which it reads.
 ///
 /// # Safety
 /// `tcb` is a valid TCB whose `sched_lock` the caller holds.
@@ -8528,8 +8528,8 @@ unsafe fn count_remote_wake(tcb: *mut ThreadControlBlock, target: &PerCpuSchedul
 #[inline]
 unsafe fn count_wake_move(tcb: *mut ThreadControlBlock, target_cpu: usize)
 {
-    // SAFETY: preferred_cpu is owned by the sched_lock the caller holds.
-    if unsafe { (*tcb).preferred_cpu } as usize != target_cpu
+    // SAFETY: resident_cpu is owned by the sched_lock the caller holds.
+    if unsafe { (*tcb).resident_cpu } as usize != target_cpu
     {
         // SAFETY: tcb is valid (the caller's contract); the counters are atomics.
         thread::PlacementCounts::count(unsafe { &(*tcb).placement.wake_moves });
@@ -8539,7 +8539,7 @@ unsafe fn count_wake_move(tcb: *mut ThreadControlBlock, target_cpu: usize)
 /// The `CAP_INFO_THREAD_PLACEMENT` answer for `tcb` and `view`, one of the
 /// `syscall::THREAD_PLACEMENT_*` views, or `None` for an unknown view
 /// (core/kernel/docs/scheduler.md § Placement Counters). The CPU is read under
-/// the thread's `sched_lock`, which owns `preferred_cpu`; a count is a
+/// the thread's `sched_lock`, which owns `resident_cpu`; a count is a
 /// `Relaxed` snapshot, read without it.
 ///
 /// # Safety
@@ -8559,8 +8559,8 @@ pub unsafe fn placement_view(tcb: *mut ThreadControlBlock, view: u64) -> Option<
             // SAFETY: the caller holds no lock, so sched_lock is the outermost;
             // paired with the unlock_raw below.
             let saved = unsafe { lock.lock_raw() };
-            // SAFETY: preferred_cpu is owned by the sched_lock held here.
-            let cpu = unsafe { (*tcb).preferred_cpu };
+            // SAFETY: resident_cpu is owned by the sched_lock held here.
+            let cpu = unsafe { (*tcb).resident_cpu };
             // SAFETY: saved is the word the lock_raw above returned.
             unsafe { lock.unlock_raw(saved) };
             return Some(u64::from(cpu));
@@ -8678,12 +8678,12 @@ pub unsafe fn enqueue_ready_thread(
     let linked = unsafe { sched.enqueue(tcb, priority) };
     if linked
     {
-        // Retarget preferred_cpu only on a created link (#359): on a release
+        // Retarget resident_cpu only on a created link (#359): on a release
         // skip the field keeps naming the surviving link's CPU. The caller's
         // not-linked precondition makes a skip a contract violation, caught by
         // the debug panic arm in enqueue.
         // SAFETY: both locks held; tcb valid.
-        unsafe { (*tcb).preferred_cpu = target_cpu as u32 };
+        unsafe { (*tcb).resident_cpu = target_cpu as u32 };
     }
 
     // The commit found no wake owed under its locks, and a thread still Ready
@@ -9195,10 +9195,10 @@ fn place_unpinned(view: &impl WakeView, exclude: Option<usize>, hint: WakeHint) 
     }
 
     // Save-window pinning: while `context_saved == 0` the source CPU is
-    // mid-switch into `tcb.saved_state`. Pinning to `preferred_cpu` (the saving
+    // mid-switch into `tcb.saved_state`. Pinning to `resident_cpu` (the saving
     // CPU) lets that CPU's own `schedule()` complete the save before re-running
     // the thread, avoiding a cross-CPU publication-barrier spin. Honoured only
-    // when `preferred_cpu` is eligible; otherwise fall through so a `cs == 0`
+    // when `resident_cpu` is eligible; otherwise fall through so a `cs == 0`
     // client is never pinned to the excluded (wedged) CPU.
     if view.saving()
     {
@@ -9433,9 +9433,9 @@ impl WakeView for KernelWake
 
     fn preferred(&self) -> usize
     {
-        // SAFETY: tcb is valid; preferred_cpu is set by every prior
+        // SAFETY: tcb is valid; resident_cpu is set by every prior
         // enqueue_and_wake.
-        unsafe { (*self.tcb).preferred_cpu as usize }
+        unsafe { (*self.tcb).resident_cpu as usize }
     }
 
     fn level(&self) -> u8
@@ -9863,9 +9863,9 @@ unsafe fn link_passed_held(passed: *mut ThreadControlBlock, cpu: usize) -> After
                     // link made.
                     unsafe { turn::start_turn(passed, priority) };
                 }
-                // SAFETY: passed valid; preferred_cpu is written under its
+                // SAFETY: passed valid; resident_cpu is written under its
                 // sched_lock, held here.
-                unsafe { (*passed).preferred_cpu = link_cpu as u32 };
+                unsafe { (*passed).resident_cpu = link_cpu as u32 };
             }
             // SAFETY: passed is linked, which holds dealloc off it now.
             unsafe { release_wake_pin(passed) };
@@ -10077,7 +10077,7 @@ struct Outgoing
     idle: bool,
     /// `current` is linked on a run queue (`queued_on >= 0`).
     linked: bool,
-    /// `current.preferred_cpu`: while `current` is `Running`, the CPU whose
+    /// `current.resident_cpu`: while `current` is `Running`, the CPU whose
     /// dispatch marked it so.
     dispatched_on: usize,
 }
@@ -10092,7 +10092,7 @@ impl Outgoing
     /// `dequeue_highest`, its dispatch flip pending, unless it is this CPU's
     /// idle thread: the idle thread runs `Ready` (the idle-runs-`Ready`
     /// invariant at [`schedule`]'s dispatch flip) and no other CPU dispatches
-    /// it. A `Running` `current` belongs to the CPU its `preferred_cpu`
+    /// it. A `Running` `current` belongs to the CPU its `resident_cpu`
     /// names: each dispatch flip and re-mark writes it with the dispatching CPU
     /// under the thread's `sched_lock`, init's first dispatch on CPU 0 finds it
     /// 0, and nothing else writes it while the thread is `Running`.
@@ -10151,7 +10151,7 @@ unsafe fn set_running(sched: &PerCpuScheduler, tcb: *mut ThreadControlBlock)
     unsafe { crate::percpu::set_current_thread(tcb) };
 }
 
-/// Mark `tcb` dispatched on `cpu`: `Running`, its `preferred_cpu` naming
+/// Mark `tcb` dispatched on `cpu`: `Running`, its `resident_cpu` naming
 /// `cpu`, this CPU's slice level its priority, no outstanding park-wake, and
 /// its pending upcall posted to this CPU's return work.
 ///
@@ -10160,7 +10160,7 @@ unsafe fn set_running(sched: &PerCpuScheduler, tcb: *mut ThreadControlBlock)
 /// thread not `Running` posted no CPU, and one that found it `Running` posted
 /// the CPU it ran on before, so every dispatch reads the pending upcall here,
 /// under the `sched_lock` the post writes under: the post either sees
-/// `Running` and this CPU in `preferred_cpu`, or is seen here
+/// `Running` and this CPU in `resident_cpu`, or is seen here
 /// (core/kernel/docs/scheduling-internals.md § Return Work). A user thread's
 /// counter-read grant is applied here for the same reason
 /// (`perfmon::switch_in`).
@@ -10192,7 +10192,7 @@ unsafe fn mark_dispatched(
     // sched_lock, held (contract), and thread_id is immutable.
     let marked = unsafe {
         (*tcb).state = ThreadState::Running;
-        (*tcb).preferred_cpu = cpu as u32;
+        (*tcb).resident_cpu = cpu as u32;
         // The level its slice is measured by (`timer_tick` may not read
         // `priority` without this sched_lock).
         sched.set_current_level((*tcb).priority);
@@ -10405,7 +10405,7 @@ unsafe fn schedule_dispatch<const PASS: bool>(
     //     `dequeue_highest` unlinked (`Ready`, `queued_on == -1`, and not this
     //     CPU's idle thread, which runs `Ready`: the idle-runs-`Ready` invariant
     //     at the dispatch flip below) or its dispatch flip marked `Running`
-    //     (`preferred_cpu` names that CPU). A wake routed by hard affinity links
+    //     (`resident_cpu` names that CPU). A wake routed by hard affinity links
     //     a thread parking here on the CPU its affinity names while it is still
     //     `current` here, and that CPU dispatches it once this CPU's `switch()`
     //     publishes it; a requeue would link it there a second time, to run while
@@ -10429,9 +10429,9 @@ unsafe fn schedule_dispatch<const PASS: bool>(
                 .queued_on
                 .load(core::sync::atomic::Ordering::Relaxed)
         } >= 0;
-        // SAFETY: current is a valid TCB; preferred_cpu is written under its
+        // SAFETY: current is a valid TCB; resident_cpu is written under its
         // sched_lock, held here.
-        let dispatched_on = unsafe { (*current).preferred_cpu } as usize;
+        let dispatched_on = unsafe { (*current).resident_cpu } as usize;
         let outgoing = Outgoing {
             state: cur_state,
             idle: core::ptr::eq(current, sched.idle()),
@@ -10536,7 +10536,7 @@ unsafe fn schedule_dispatch<const PASS: bool>(
                 let aff_saved = unsafe { aff_sched.lock.lock_raw() };
                 // Skip is unreachable here: `!already_queued` was read under
                 // current.sched_lock, held continuously since, and every
-                // linker takes that lock. Assert it; retarget preferred_cpu
+                // linker takes that lock. Assert it; retarget resident_cpu
                 // only on the created link (#359).
                 // SAFETY: aff's run-queue lock is held; current is a valid TCB.
                 let linked = unsafe { aff_sched.enqueue(current, prio) };
@@ -10547,9 +10547,9 @@ unsafe fn schedule_dispatch<const PASS: bool>(
                 );
                 if linked
                 {
-                    // SAFETY: current is a valid TCB; preferred_cpu is written
+                    // SAFETY: current is a valid TCB; resident_cpu is written
                     // under its sched_lock, held here.
-                    unsafe { (*current).preferred_cpu = aff };
+                    unsafe { (*current).resident_cpu = aff };
                 }
                 // SAFETY: paired with the lock_raw of aff's lock above.
                 unsafe { aff_sched.lock.unlock_raw(aff_saved) };
@@ -10565,8 +10565,8 @@ unsafe fn schedule_dispatch<const PASS: bool>(
                 // SAFETY: current is a valid TCB; its state is written under
                 // its sched_lock, held here.
                 unsafe { (*current).state = ThreadState::Ready };
-                // Requeued on THIS CPU: keep preferred_cpu authoritative.
-                // Leaving it stale lets a preferred_cpu-keyed path (wake
+                // Requeued on THIS CPU: keep resident_cpu authoritative.
+                // Leaving it stale lets a resident_cpu-keyed path (wake
                 // routing, migrate) dispatch this thread on another CPU while
                 // it is still linked here — the residual cross-CPU
                 // double-dispatch (core/kernel/docs/sched-ipc-redesign.md § 3). Written
@@ -10582,9 +10582,9 @@ unsafe fn schedule_dispatch<const PASS: bool>(
                 );
                 if linked
                 {
-                    // SAFETY: current is a valid TCB; preferred_cpu is written
+                    // SAFETY: current is a valid TCB; resident_cpu is written
                     // under its sched_lock, held here.
-                    unsafe { (*current).preferred_cpu = cpu as u32 };
+                    unsafe { (*current).resident_cpu = cpu as u32 };
                 }
             }
         }
@@ -10654,7 +10654,7 @@ unsafe fn schedule_dispatch<const PASS: bool>(
         // register save happens.
         if !current.is_null()
         {
-            // Still running on THIS CPU: keep preferred_cpu authoritative
+            // Still running on THIS CPU: keep resident_cpu authoritative
             // (the re-mark, like the local requeue above, must not leave it
             // stale — core/kernel/docs/sched-ipc-redesign.md § 3), and read
             // the level its next slice is measured by under its held
@@ -10874,9 +10874,9 @@ unsafe fn schedule_dispatch<const PASS: bool>(
             );
             if linked
             {
-                // SAFETY: next valid; preferred_cpu is written under its
+                // SAFETY: next valid; resident_cpu is written under its
                 // sched_lock, held here.
-                unsafe { (*next).preferred_cpu = cpu as u32 };
+                unsafe { (*next).resident_cpu = cpu as u32 };
             }
             // SAFETY: `sched` is this CPU's scheduler; interrupts are disabled.
             unsafe { set_running(sched, sched.idle()) };
@@ -11130,8 +11130,8 @@ unsafe fn schedule_dispatch<const PASS: bool>(
                     // SAFETY: next is a valid TCB; thread_id is immutable.
                     let tid = unsafe { (*next).thread_id };
                     // SAFETY: next is a valid TCB; the diagnostic read of
-                    // preferred_cpu is always valid.
-                    let pref = unsafe { (*next).preferred_cpu };
+                    // resident_cpu is always valid.
+                    let pref = unsafe { (*next).resident_cpu };
                     crate::kprintln!(
                         warn: "sched: spin over 100 ms, site=context_saved cpu={} next_tid={} \
                                pref={}",
@@ -13568,7 +13568,7 @@ mod idle_pull_tests
         fn tcb() -> Box<ThreadControlBlock>
         {
             // SAFETY: the run queue reads only `run_queue_next`, `queued_on`,
-            // `last_enqueue`, `ipc_state`, `preferred_cpu`, `thread_id` and
+            // `last_enqueue`, `ipc_state`, `resident_cpu`, `thread_id` and
             // `magic`; every other field stays zero/null, and the debug-only
             // `last_enqueue` zeroes to `None` through its niche.
             let mut tcb: ThreadControlBlock = unsafe { core::mem::zeroed() };
@@ -15070,7 +15070,7 @@ mod outgoing_requeue_tests
     const CPU: usize = 1;
     const OTHER_CPU: usize = 2;
 
-    /// An unlinked thread other than the idle thread, its `preferred_cpu`
+    /// An unlinked thread other than the idle thread, its `resident_cpu`
     /// `dispatched_on`.
     fn thread(state: ThreadState, dispatched_on: usize) -> Outgoing
     {
@@ -15091,17 +15091,17 @@ mod outgoing_requeue_tests
         }
     }
 
-    /// A zeroed TCB in `state`, unlinked, its `preferred_cpu` `cpu`.
+    /// A zeroed TCB in `state`, unlinked, its `resident_cpu` `cpu`.
     fn make_tcb(state: ThreadState, cpu: usize) -> Box<ThreadControlBlock>
     {
         // SAFETY: the run queue reads only `run_queue_next`, `queued_on`,
-        // `last_enqueue`, `preferred_cpu`, `thread_id` and `magic`, and these
+        // `last_enqueue`, `resident_cpu`, `thread_id` and `magic`, and these
         // tests read `state` besides; every other field stays zero/null, and
         // the debug-only `last_enqueue` zeroes to `None` through its niche.
         let mut tcb: ThreadControlBlock = unsafe { core::mem::zeroed() };
         tcb.magic = TCB_MAGIC;
         tcb.state = state;
-        tcb.preferred_cpu = u32::try_from(cpu).unwrap();
+        tcb.resident_cpu = u32::try_from(cpu).unwrap();
         tcb.queued_on = core::sync::atomic::AtomicI16::new(-1);
         Box::new(tcb)
     }
@@ -15115,7 +15115,7 @@ mod outgoing_requeue_tests
             state: tcb.state,
             idle: core::ptr::eq(current, sched.idle()),
             linked: tcb.queued_on.load(core::sync::atomic::Ordering::Relaxed) >= 0,
-            dispatched_on: tcb.preferred_cpu as usize,
+            dispatched_on: tcb.resident_cpu as usize,
         }
     }
 

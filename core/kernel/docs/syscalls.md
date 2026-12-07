@@ -2546,7 +2546,7 @@ takes effect immediately:
 
 If `cpu_id` names an offline CPU, the call fails with `InvalidArgument`.
 
-The call writes `cpu_affinity`, reads the target's `preferred_cpu` and `state`, and performs the
+The call writes `cpu_affinity`, reads the target's `resident_cpu` and `state`, and performs the
 migration under the target's `sched_lock`, so the decision cannot race another CPU's scheduler
 path. The target Thread is pinned for the call
 ([capability-internals.md](capability-internals.md#storage-hybrid-radix-directory) § Storage:

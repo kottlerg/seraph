@@ -330,6 +330,49 @@ pub enum TimedVerdict
     },
 }
 
+/// The CPU spinner `n` of a load is pinned to, with `beside` of them pinned
+/// beside the probe on `probe_cpu`, the last CPU: the first `beside` to
+/// `probe_cpu`, and the rest in turn to the CPUs below it, or to `probe_cpu`
+/// too on a machine of one CPU.
+#[must_use]
+pub fn spinner_cpu(n: u64, beside: u64, probe_cpu: u32) -> u32
+{
+    if n < beside || probe_cpu == 0
+    {
+        return probe_cpu;
+    }
+    let below = n
+        .saturating_sub(beside)
+        .checked_rem(u64::from(probe_cpu))
+        .unwrap_or(0);
+    u32::try_from(below).unwrap_or(probe_cpu)
+}
+
+/// The spinners of a load of `threads` that [`spinner_cpu`] pins to
+/// `probe_cpu`, with `beside` of them pinned beside the probe: the spinners
+/// at the probe CPU's tail, which are the witness.
+#[must_use]
+pub fn spinners_beside(threads: u64, beside: u64, probe_cpu: u32) -> u64
+{
+    (0..threads)
+        .filter(|&n| spinner_cpu(n, beside, probe_cpu) == probe_cpu)
+        .fold(0, |count, _| count.saturating_add(1))
+}
+
+/// The spinner time a call the kernel delayed holds at most with `spinners`
+/// at the probe CPU's tail, each of a turn of `slice`: the D term of
+/// core/kernel/docs/scheduler.md § Service Call Latency, one turn of each
+/// thread queued at the tail when the call's pass was made, and a quarter more
+/// for the rate a call's steps are read at, the window's average, which host
+/// stalls in the window lower, so that a step reads as more time than a
+/// spinner took for it.
+#[must_use]
+pub fn held_bound(spinners: u64, slice: Duration) -> Duration
+{
+    let turns = slice.saturating_mul(u32::try_from(spinners).unwrap_or(u32::MAX));
+    turns.saturating_add(turns.checked_div(4).unwrap_or_default())
+}
+
 /// Class `call`, past the rules' `slow`, by the witness's steps over it
 /// against the steps `rate` gives its length.
 #[must_use]

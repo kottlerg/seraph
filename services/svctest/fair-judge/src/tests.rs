@@ -10,7 +10,8 @@ use std::time::Duration;
 
 use super::{
     CallRules, CallVerdict, Rate, Run, Shortfall, SlowCause, Span, TimedRules, TimedVerdict,
-    WitnessedCall, classify, judge_calls, judge_timed, quantile, slow_calls, stalled_within,
+    WitnessedCall, classify, held_bound, judge_calls, judge_timed, quantile, slow_calls,
+    spinner_cpu, spinners_beside, stalled_within,
 };
 
 fn ms(n: u64) -> Duration
@@ -632,4 +633,28 @@ fn a_witness_that_took_no_step_judges_nothing()
         judge_timed(&quick(20, us(150)), still, &TIMED_RULES),
         TimedVerdict::WitnessStill
     );
+}
+
+#[test]
+fn spinners_past_those_beside_the_probe_go_in_turn_to_the_cpus_below_it()
+{
+    let cpus: Vec<u32> = (0..7).map(|n| spinner_cpu(n, 2, 3)).collect();
+    assert_eq!(cpus, [3, 3, 0, 1, 2, 0, 1]);
+    let two: Vec<u32> = (0..7).map(|n| spinner_cpu(n, 2, 1)).collect();
+    assert_eq!(two, [1, 1, 0, 0, 0, 0, 0]);
+}
+
+// Review of PR #2200 at 4a2a33ead: a held bound of two spinner turns, the
+// spinners pinned beside the probe at 2 CPUs or more, fails a kernel within
+// its bound on the one-CPU cell, where every spinner is at the probe CPU's
+// tail and D allows a turn of each.
+#[test]
+fn every_spinner_is_beside_the_probe_on_one_cpu_and_the_held_bound_counts_each()
+{
+    assert_eq!(spinners_beside(7, 2, 3), 2);
+    assert_eq!(spinners_beside(7, 2, 1), 2);
+    assert_eq!(spinners_beside(7, 2, 0), 7);
+    assert_eq!(held_bound(2, ms(10)), ms(25));
+    assert_eq!(held_bound(7, ms(10)), us(87_500));
+    assert_eq!(held_bound(0, ms(10)), Duration::ZERO);
 }

@@ -9,7 +9,8 @@ publish.workspace = true
 
 # Pure logic: the fair_load phase's judgement of each call under a load against
 # a bound, with the slow calls a host stall overlapped left out, and of the
-# timed calls under its witness. Built against std, as svctest is.
+# timed calls under its witness, and the placement of its spinners. Built
+# against std, as svctest is.
 # Host-tested.
 
 [lints]

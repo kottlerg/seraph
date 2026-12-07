@@ -3,11 +3,16 @@
 
 // services/svctest/fair-judge/src/tests.rs
 
-//! Host tests of the judgement of calls, the stall cover, and the quantile.
+//! Host tests of the judgement of calls, the stall cover, the judgement of
+//! timed calls under a witness, and the quantile.
 
 use std::time::Duration;
 
-use super::{CallRules, CallVerdict, Run, Shortfall, Span, judge_calls, quantile, stalled_within};
+use super::{
+    CallRules, CallVerdict, Rate, Run, Shortfall, SlowCause, Span, TimedRules, TimedVerdict,
+    WitnessedCall, classify, held_bound, judge_calls, judge_timed, quantile, slow_calls,
+    spinner_cpu, spinners_beside, stalled_within,
+};
 
 fn ms(n: u64) -> Duration
 {
@@ -388,4 +393,268 @@ fn quantile_takes_the_nearest_rank()
     assert_eq!(quantile(&took, 100), us(5));
     assert_eq!(quantile(&took, 90), us(5));
     assert_eq!(quantile(&[], 50), Duration::ZERO);
+}
+
+/// The witness's rate over the probe's window of the riscv64 release boot
+/// that failed `fair_load` at master 7550829b5 (CI run 47725169239).
+const CI_RATE: Rate = Rate {
+    steps: 402_520,
+    over: Duration::from_micros(2_350_302),
+};
+
+const TIMED_RULES: TimedRules = TimedRules {
+    slow: Duration::from_millis(2),
+    miss_share: 4,
+    held: Duration::from_millis(25),
+    median: Duration::from_millis(1),
+    stalls_max: 3,
+};
+
+fn call(took: Duration, advanced: u64) -> WitnessedCall
+{
+    WitnessedCall { took, advanced }
+}
+
+/// A call the kernel delayed by running a spinner for `held` of it.
+fn miss(took: Duration, held: Duration) -> WitnessedCall
+{
+    call(took, CI_RATE.steps_over(held))
+}
+
+/// `n` calls of `took` each over which the witness advanced at its rate.
+fn quick(n: usize, took: Duration) -> Vec<WitnessedCall>
+{
+    vec![miss(took, took); n]
+}
+
+#[test]
+fn the_rate_converts_a_length_to_steps_and_steps_back_to_a_length()
+{
+    assert_eq!(CI_RATE.steps_over(us(11_104)), 1901);
+    assert_eq!(CI_RATE.steps_over(us(2026)), 346);
+    assert_eq!(CI_RATE.steps_over(Duration::ZERO), 0);
+    let held = CI_RATE.time_of(CI_RATE.steps_over(ms(10)));
+    assert!(
+        held <= ms(10) && held > ms(10).saturating_sub(us(10)),
+        "{held:?}"
+    );
+    assert_eq!(CI_RATE.time_of(0), Duration::ZERO);
+    assert_eq!(CI_RATE.time_of(CI_RATE.steps), CI_RATE.over);
+}
+
+#[test]
+fn a_rate_of_no_step_gives_any_step_the_longest_time()
+{
+    let still = Rate {
+        steps: 0,
+        over: ms(2000),
+    };
+    assert_eq!(still.steps_over(ms(10)), 0);
+    assert_eq!(still.time_of(1), Duration::MAX);
+    assert_eq!(still.time_of(0), Duration::MAX);
+}
+
+// Defect caught (#1480, master 7550829b5, riscv64 release svctest): a call
+// the kernel delayed by one turn of a spinner, the D term of
+// core/kernel/docs/scheduler.md § Service Call Latency, took 11104 us and
+// failed a 5 ms bound the design does not give. It holds about 10.6 ms of
+// spinner time, inside the 25 ms of the two spinners' turns.
+#[test]
+fn the_ci_kernel_miss_holds_one_spinner_turn_and_is_within_the_rules()
+{
+    let slow = classify(call(us(11_104), 1812), CI_RATE, TIMED_RULES.miss_share);
+    assert_eq!(slow.cause, SlowCause::KernelMiss);
+    assert_eq!(slow.expected, 1901);
+    assert!(
+        slow.held > us(10_500) && slow.held < us(10_700),
+        "{:?}",
+        slow.held
+    );
+    let stall = classify(call(us(2026), 0), CI_RATE, TIMED_RULES.miss_share);
+    assert_eq!(stall.cause, SlowCause::HostStall);
+    assert_eq!(stall.expected, 346);
+    let mut calls = quick(98, us(150));
+    calls.push(call(us(11_104), 1812));
+    calls.push(call(us(2026), 0));
+    assert!(matches!(
+        judge_timed(&calls, CI_RATE, &TIMED_RULES),
+        TimedVerdict::Within { judged: 99, .. }
+    ));
+}
+
+#[test]
+fn a_slow_call_is_a_kernel_miss_from_a_quarter_of_its_expected_steps()
+{
+    let took = ms(4);
+    let expected = CI_RATE.steps_over(took);
+    let at = expected.div_ceil(4);
+    assert_eq!(
+        classify(call(took, at), CI_RATE, 4).cause,
+        SlowCause::KernelMiss
+    );
+    assert_eq!(
+        classify(call(took, at - 1), CI_RATE, 4).cause,
+        SlowCause::HostStall
+    );
+}
+
+#[test]
+fn only_calls_past_slow_are_classed()
+{
+    let calls = [call(ms(2), 0), call(us(2001), 0), call(ms(3), 1000)];
+    let classed: Vec<_> = slow_calls(&calls, CI_RATE, &TIMED_RULES)
+        .map(|c| c.took)
+        .collect();
+    assert_eq!(classed, [us(2001), ms(3)]);
+}
+
+#[test]
+fn a_kernel_miss_the_host_also_lengthened_is_judged_by_the_time_it_held()
+{
+    let mut calls = quick(98, us(150));
+    calls.push(miss(ms(80), ms(22)));
+    assert!(matches!(
+        judge_timed(&calls, CI_RATE, &TIMED_RULES),
+        TimedVerdict::Within { judged: 99, .. }
+    ));
+}
+
+#[test]
+fn a_kernel_miss_that_held_more_than_the_spinners_turns_fails()
+{
+    let mut calls = quick(98, us(150));
+    calls.push(miss(ms(12), ms(10)));
+    calls.push(miss(ms(30), ms(28)));
+    let TimedVerdict::HeldPast { took, held } = judge_timed(&calls, CI_RATE, &TIMED_RULES)
+    else
+    {
+        panic!("a miss that held 28 ms passed");
+    };
+    assert_eq!(took, ms(30));
+    assert!(held > ms(27) && held <= ms(28), "{held:?}");
+}
+
+#[test]
+fn a_kernel_miss_at_the_held_bound_is_within_it()
+{
+    let rate = Rate {
+        steps: 1000,
+        over: ms(1000),
+    };
+    let mut calls = vec![call(us(150), 0); 98];
+    calls.push(call(ms(25), 25));
+    assert!(matches!(
+        judge_timed(&calls, rate, &TIMED_RULES),
+        TimedVerdict::Within { .. }
+    ));
+    calls.push(call(ms(26), 26));
+    assert_eq!(
+        judge_timed(&calls, rate, &TIMED_RULES),
+        TimedVerdict::HeldPast {
+            took: ms(26),
+            held: ms(26)
+        }
+    );
+}
+
+#[test]
+fn more_host_stalls_than_the_rules_tolerate_fail()
+{
+    let mut calls = quick(90, us(150));
+    calls.extend([call(ms(3), 0); 3]);
+    assert!(matches!(
+        judge_timed(&calls, CI_RATE, &TIMED_RULES),
+        TimedVerdict::Within { judged: 90, .. }
+    ));
+    calls.push(call(ms(3), 0));
+    assert_eq!(
+        judge_timed(&calls, CI_RATE, &TIMED_RULES),
+        TimedVerdict::TooManyStalls { stalls: 4 }
+    );
+}
+
+#[test]
+fn host_stalls_are_left_out_of_the_quantiles()
+{
+    let mut calls = quick(10, us(150));
+    calls.extend([call(ms(50), 0); 3]);
+    assert_eq!(
+        judge_timed(&calls, CI_RATE, &TIMED_RULES),
+        TimedVerdict::Within {
+            judged: 10,
+            p90: us(150),
+            median: us(150)
+        }
+    );
+}
+
+#[test]
+fn a_p90_past_slow_fails_though_each_miss_held_little()
+{
+    let mut calls = quick(17, us(150));
+    calls.extend(quick(3, ms(3)));
+    assert_eq!(
+        judge_timed(&calls, CI_RATE, &TIMED_RULES),
+        TimedVerdict::P90Past { p90: ms(3) }
+    );
+}
+
+#[test]
+fn a_median_past_its_bound_fails()
+{
+    let calls = quick(20, us(1500));
+    assert_eq!(
+        judge_timed(&calls, CI_RATE, &TIMED_RULES),
+        TimedVerdict::MedianPast { median: us(1500) }
+    );
+}
+
+#[test]
+fn no_call_left_to_judge_fails()
+{
+    assert_eq!(
+        judge_timed(&[], CI_RATE, &TIMED_RULES),
+        TimedVerdict::NoneJudged
+    );
+    assert_eq!(
+        judge_timed(&[call(ms(3), 0), call(ms(4), 0)], CI_RATE, &TIMED_RULES),
+        TimedVerdict::NoneJudged
+    );
+}
+
+#[test]
+fn a_witness_that_took_no_step_judges_nothing()
+{
+    let still = Rate {
+        steps: 0,
+        over: ms(2000),
+    };
+    assert_eq!(
+        judge_timed(&quick(20, us(150)), still, &TIMED_RULES),
+        TimedVerdict::WitnessStill
+    );
+}
+
+#[test]
+fn spinners_past_those_beside_the_probe_go_in_turn_to_the_cpus_below_it()
+{
+    let cpus: Vec<u32> = (0..7).map(|n| spinner_cpu(n, 2, 3)).collect();
+    assert_eq!(cpus, [3, 3, 0, 1, 2, 0, 1]);
+    let two: Vec<u32> = (0..7).map(|n| spinner_cpu(n, 2, 1)).collect();
+    assert_eq!(two, [1, 1, 0, 0, 0, 0, 0]);
+}
+
+// Review of PR #2200 at 4a2a33ead: a held bound of two spinner turns, the
+// spinners pinned beside the probe at 2 CPUs or more, fails a kernel within
+// its bound on the one-CPU cell, where every spinner is at the probe CPU's
+// tail and D allows a turn of each.
+#[test]
+fn every_spinner_is_beside_the_probe_on_one_cpu_and_the_held_bound_counts_each()
+{
+    assert_eq!(spinners_beside(7, 2, 3), 2);
+    assert_eq!(spinners_beside(7, 2, 1), 2);
+    assert_eq!(spinners_beside(7, 2, 0), 7);
+    assert_eq!(held_bound(2, ms(10)), ms(25));
+    assert_eq!(held_bound(7, ms(10)), us(87_500));
+    assert_eq!(held_bound(0, ms(10)), Duration::ZERO);
 }

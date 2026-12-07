@@ -323,7 +323,7 @@ unsafe fn terminate(tcb: *mut ThreadControlBlock, ip: u64) -> !
     // A refusal means the thread is already `Exited` (an object-teardown stop
     // recorded `EXIT_KILLED`); the posts below still carry this reason.
     // SAFETY: tcb valid; no lock is held.
-    let _ = unsafe { crate::sched::exit_under_all_locks(tcb, reason) };
+    let _ = unsafe { crate::sched::exit_current(tcb, reason) };
     // SAFETY: tcb is the running thread, now `Exited`; no lock is held. The
     // walks take interrupts between batches with preemption disabled, so the
     // thread stays on this CPU until the schedule below.

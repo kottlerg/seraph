@@ -1469,9 +1469,9 @@ pub struct ThreadControlBlock
     pub death_observers: DeathObserverChain,
 
     /// Exit reason recorded by the kernel at the moment this thread became
-    /// `Exited`, under the same all-locks hold as that commit
-    /// (`exit_under_all_locks`, or `commit_cancelling_park` for object
-    /// teardown): by `sys_exit` (`SYS_THREAD_EXIT`, clean exit, value `0`),
+    /// `Exited`, in the same hold as that commit (`exit_current`, under the
+    /// thread's `sched_lock` and its CPU's scheduler lock, or
+    /// `commit_cancelling_park` for object teardown, under every CPU's lock): by `sys_exit` (`SYS_THREAD_EXIT`, clean exit, value `0`),
     /// by `sys_aspace_exit` (`encode_exit_code(arg0)`, a voluntary code in
     /// `[0, EXIT_FAULT_BASE)`), by the architecture fault handlers (value
     /// `EXIT_FAULT_BASE + vector`) and the run-limit end (`EXIT_RUN_LIMIT`)

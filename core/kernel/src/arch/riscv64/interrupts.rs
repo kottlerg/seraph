@@ -797,7 +797,8 @@ unsafe fn terminate_faulted_thread(
 
     if !tcb.is_null()
     {
-        // Commit Exited under all-CPU scheduler.locks. See
+        // Commit Exited under the thread's sched_lock and this CPU's
+        // scheduler.lock (exit_current). See
         // core/kernel/docs/thread-lifecycle-and-sleep.md § Lifecycle State Machine.
         // The reason (`EXIT_FAULT_BASE + cause_code`) is written in the
         // same hold. A refusal means the thread is already `Exited` (an
@@ -822,10 +823,10 @@ unsafe fn terminate_faulted_thread(
         let aspace_post = unsafe { crate::sched::record_aspace_end(aspace, reason) };
 
         // SAFETY: tcb validated non-null.
-        let _ = unsafe { crate::sched::exit_under_all_locks(tcb, reason) };
+        let _ = unsafe { crate::sched::exit_current(tcb, reason) };
 
         // Post death notification if bound (exit_reason = EXIT_FAULT_BASE + cause_code).
-        // SAFETY: tcb validated non-null; exit_under_all_locks has marked it Exited and no
+        // SAFETY: tcb validated non-null; exit_current has marked it Exited and no
         // lock is held. The trap came from U-mode, so the walk may take interrupts
         // between batches of observers, with preemption disabled: the thread stays on
         // this hart until the schedule below.

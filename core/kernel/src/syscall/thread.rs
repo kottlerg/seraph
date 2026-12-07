@@ -964,20 +964,24 @@ pub(crate) unsafe fn cancel_ipc_block(tcb: *mut crate::sched::thread::ThreadCont
 pub(crate) unsafe fn cancel_for_upcall(tcb: *mut crate::sched::thread::ThreadControlBlock) -> bool
 {
     // SAFETY: this fn's contract is cancel_park's.
-    unsafe { cancel_park(tcb, CancelMode::Upcall) }
+    let outcome = unsafe { cancel_park(tcb, CancelMode::Upcall) };
+    outcome == CancelOutcome::Won
 }
 
 /// Expire the timed park the sleep-list timer popped, as [`cancel_for_upcall`]
 /// cancels a park for an upcall: the park is claimed and stamped
 /// [`PARK_DISPOSITION_TIMED_OUT`], its binding cleared, and `wake_in_flight`
-/// set inside the claim's hold; returns true on a win, and the caller (the
+/// set inside the claim's hold. On [`CancelOutcome::Won`] the caller (the
 /// timer) MUST then wake the thread (`enqueue_and_wake`), whose syscall
-/// returns `WouldBlock`.
+/// returns what its timeout returns. On [`CancelOutcome::Contended`] the
+/// source lock stayed busy for [`TIMER_SOURCE_TRIES`] tries and nothing was
+/// claimed: the park may still be the popped one, and the caller retries the
+/// expiry at its next tick.
 ///
 /// `popped` and `park_seq` are the pop's snapshot of the park. Only that park
-/// is claimed: for a `SYS_IPC_RECV`, `SYS_IPC_REPLY_RECV` or
-/// `SYS_WAIT_SET_WAIT` park, while `ipc_state` and `park_seq` still equal the
-/// snapshot; for a `SYS_IPC_CALL`, while the thread is still in the call's send
+/// is claimed: for a `SYS_IPC_RECV`, `SYS_IPC_REPLY_RECV`,
+/// `SYS_WAIT_SET_WAIT`, `SYS_NOTIFICATION_WAIT` or `SYS_EVENT_RECV` park,
+/// while `ipc_state` and `park_seq` still equal the snapshot; for a `SYS_IPC_CALL`, while the thread is still in the call's send
 /// or reply park of the same [`call_episode`], since the timeout bounds both.
 /// Nothing is claimed for a thread no longer `Blocked` in that park, or in a
 /// fault delivery (no fault park is timed). A lost claim leaves the episode to
@@ -986,16 +990,17 @@ pub(crate) unsafe fn cancel_for_upcall(tcb: *mut crate::sched::thread::ThreadCon
 ///
 /// [`PARK_DISPOSITION_TIMED_OUT`]: crate::sched::thread::PARK_DISPOSITION_TIMED_OUT
 /// [`call_episode`]: crate::sched::thread::call_episode
+/// [`TIMER_SOURCE_TRIES`]: crate::sched::TIMER_SOURCE_TRIES
 ///
 /// # Safety
-/// As for [`cancel_ipc_block`]; `tcb` is kept allocated by the timer batch
-/// that popped it (`sched::sleep_wakeups_quiesce`).
+/// As for [`cancel_ipc_block`]; `tcb` is kept allocated by the expiry pin
+/// the timer's pop took on it (`ThreadControlBlock::expiry_pins`).
 #[cfg(not(test))]
 pub(crate) unsafe fn cancel_for_timeout(
     tcb: *mut crate::sched::thread::ThreadControlBlock,
     popped: crate::sched::thread::IpcThreadState,
     park_seq: u32,
-) -> bool
+) -> CancelOutcome
 {
     // A call's send park can turn into its reply park between the first hold
     // and the source lock (a receive rebinds it under ep.lock), which loses
@@ -1006,12 +1011,14 @@ pub(crate) unsafe fn cancel_for_timeout(
     for _ in 0..2
     {
         // SAFETY: this fn's contract is cancel_park's.
-        if unsafe { cancel_park(tcb, CancelMode::Timeout { popped, park_seq }) }
+        match unsafe { cancel_park(tcb, CancelMode::Timeout { popped, park_seq }) }
         {
-            return true;
+            CancelOutcome::Lost =>
+            {}
+            outcome @ (CancelOutcome::Won | CancelOutcome::Contended) => return outcome,
         }
     }
-    false
+    CancelOutcome::Lost
 }
 
 /// Whether the timer's expiry of the popped park (`popped`, `popped_seq`) may
@@ -1044,15 +1051,29 @@ unsafe fn timeout_may_cancel(
                 IpcThreadState::BlockedOnSend | IpcThreadState::BlockedOnReply
             ) && call_episode(live_seq) == call_episode(popped_seq)
         }
-        IpcThreadState::BlockedOnRecv | IpcThreadState::BlockedOnWaitSet =>
-        {
-            live == popped && live_seq == popped_seq
-        }
-        IpcThreadState::None
-        | IpcThreadState::BlockedOnFault
+        IpcThreadState::BlockedOnRecv
+        | IpcThreadState::BlockedOnWaitSet
         | IpcThreadState::BlockedOnNotification
-        | IpcThreadState::BlockedOnEventQueue => false,
+        | IpcThreadState::BlockedOnEventQueue => live == popped && live_seq == popped_seq,
+        IpcThreadState::None | IpcThreadState::BlockedOnFault => false,
     }
+}
+
+/// How a cancel through [`cancel_park`] ended.
+#[cfg(not(test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CancelOutcome
+{
+    /// An upcall's or the timer's cancel won the park's claim and owes the
+    /// thread its wake.
+    Won,
+    /// Nothing was claimed for a wake: the park was claimed or ended by
+    /// another, refused, or cancelled by a stop (which keeps no wake).
+    Lost,
+    /// The timer's cancel found the park's source lock busy on every one of
+    /// its bounded tries and claimed nothing; the park may still be the
+    /// popped one.
+    Contended,
 }
 
 /// Who cancels a park through [`cancel_park`].
@@ -1172,7 +1193,9 @@ unsafe fn keep_wake(tcb: *mut crate::sched::thread::ThreadControlBlock, mode: Ca
 
 /// The cancel of [`cancel_ipc_block`], [`cancel_for_upcall`], and
 /// [`cancel_for_timeout`]; returns whether an upcall's or the timer's cancel
-/// won the park's claim (always false for a stop's).
+/// won the park's claim (never [`CancelOutcome::Won`] for a stop's), and
+/// [`CancelOutcome::Contended`] when the timer's bounded source lock gave up
+/// ([`lock_park_source`]).
 ///
 /// # Safety
 /// As for [`cancel_ipc_block`].
@@ -1182,8 +1205,10 @@ unsafe fn keep_wake(tcb: *mut crate::sched::thread::ThreadControlBlock, mode: Ca
               arm is independent and short)"
 )]
 #[cfg(not(test))]
-unsafe fn cancel_park(tcb: *mut crate::sched::thread::ThreadControlBlock, mode: CancelMode)
--> bool
+unsafe fn cancel_park(
+    tcb: *mut crate::sched::thread::ThreadControlBlock,
+    mode: CancelMode,
+) -> CancelOutcome
 {
     use crate::ipc::endpoint::EndpointState;
     use crate::ipc::event_queue::EventQueueState;
@@ -1219,6 +1244,7 @@ unsafe fn cancel_park(tcb: *mut crate::sched::thread::ThreadControlBlock, mode: 
     // the call episode it popped) and no fault delivery; it never targets a
     // plain sleeper, which the timer claims at its pop.
     let mut claimed = false;
+    let mut contended = false;
     // SAFETY: tcb is a valid TCB (contract).
     let lock = unsafe { &(*tcb).sched_lock };
     // SAFETY: lock_raw paired with the unlock_raw below; the caller holds no
@@ -1282,7 +1308,7 @@ unsafe fn cancel_park(tcb: *mut crate::sched::thread::ThreadControlBlock, mode: 
     unsafe { lock.unlock_raw(saved) };
     if !blocked || refused
     {
-        return false;
+        return CancelOutcome::Lost;
     }
     let (ipc_state, blocked_on, park_seq) = snap;
 
@@ -1312,7 +1338,7 @@ unsafe fn cancel_park(tcb: *mut crate::sched::thread::ThreadControlBlock, mode: 
         {
             // SAFETY: tcb is valid and no lock is held (contract).
             let held = unsafe {
-                crate::ipc::lock_bound_source(tcb, ipc_state, blocked_on, Some(park_seq))
+                lock_park_source(tcb, (ipc_state, blocked_on, park_seq), mode, &mut contended)
             };
             if let Some(held) = held
             {
@@ -1404,7 +1430,7 @@ unsafe fn cancel_park(tcb: *mut crate::sched::thread::ThreadControlBlock, mode: 
         {
             // SAFETY: tcb is valid and no lock is held (contract).
             let held = unsafe {
-                crate::ipc::lock_bound_source(tcb, ipc_state, blocked_on, Some(park_seq))
+                lock_park_source(tcb, (ipc_state, blocked_on, park_seq), mode, &mut contended)
             };
             if let Some(held) = held
             {
@@ -1655,7 +1681,7 @@ unsafe fn cancel_park(tcb: *mut crate::sched::thread::ThreadControlBlock, mode: 
         {
             // SAFETY: tcb is valid and no lock is held (contract).
             let held = unsafe {
-                crate::ipc::lock_bound_source(tcb, ipc_state, blocked_on, Some(park_seq))
+                lock_park_source(tcb, (ipc_state, blocked_on, park_seq), mode, &mut contended)
             };
             if let Some(held) = held
             {
@@ -1693,12 +1719,7 @@ unsafe fn cancel_park(tcb: *mut crate::sched::thread::ThreadControlBlock, mode: 
                     unsafe { crate::ipc::cancel_timed_entry(tcb) };
                     // SAFETY: tcb is valid, and the won removal under
                     // sig.lock is this cancel's exclusive claim.
-                    unsafe {
-                        crate::sched::thread::stamp_park_deposit(
-                            tcb,
-                            crate::sched::thread::PARK_DISPOSITION_INTERRUPTED,
-                        );
-                    }
+                    unsafe { crate::sched::thread::stamp_park_deposit(tcb, mode.disposition()) };
                     // SAFETY: tcb is valid and `held` holds its sched_lock.
                     unsafe { clear_park_binding(tcb) };
                     // SAFETY: tcb is valid and `held` holds its sched_lock,
@@ -1715,7 +1736,7 @@ unsafe fn cancel_park(tcb: *mut crate::sched::thread::ThreadControlBlock, mode: 
         {
             // SAFETY: tcb is valid and no lock is held (contract).
             let held = unsafe {
-                crate::ipc::lock_bound_source(tcb, ipc_state, blocked_on, Some(park_seq))
+                lock_park_source(tcb, (ipc_state, blocked_on, park_seq), mode, &mut contended)
             };
             if let Some(held) = held
             {
@@ -1747,12 +1768,7 @@ unsafe fn cancel_park(tcb: *mut crate::sched::thread::ThreadControlBlock, mode: 
                     unsafe { crate::ipc::cancel_timed_entry(tcb) };
                     // SAFETY: tcb is valid, and the won removal under eq.lock
                     // is this cancel's exclusive claim.
-                    unsafe {
-                        crate::sched::thread::stamp_park_deposit(
-                            tcb,
-                            crate::sched::thread::PARK_DISPOSITION_INTERRUPTED,
-                        );
-                    }
+                    unsafe { crate::sched::thread::stamp_park_deposit(tcb, mode.disposition()) };
                     // SAFETY: tcb is valid and `held` holds its sched_lock.
                     unsafe { clear_park_binding(tcb) };
                     // SAFETY: tcb is valid and `held` holds its sched_lock,
@@ -1769,7 +1785,7 @@ unsafe fn cancel_park(tcb: *mut crate::sched::thread::ThreadControlBlock, mode: 
         {
             // SAFETY: tcb is valid and no lock is held (contract).
             let held = unsafe {
-                crate::ipc::lock_bound_source(tcb, ipc_state, blocked_on, Some(park_seq))
+                lock_park_source(tcb, (ipc_state, blocked_on, park_seq), mode, &mut contended)
             };
             if let Some(held) = held
             {
@@ -1817,7 +1833,64 @@ unsafe fn cancel_park(tcb: *mut crate::sched::thread::ThreadControlBlock, mode: 
         IpcThreadState::None =>
         {}
     }
-    claimed
+    if claimed
+    {
+        CancelOutcome::Won
+    }
+    else if contended
+    {
+        CancelOutcome::Contended
+    }
+    else
+    {
+        CancelOutcome::Lost
+    }
+}
+
+/// Lock the source a cancel's snapshotted park `(ipc_state, blocked_on,
+/// park_seq)` names, through `ipc::lock_bound_source`, or, for the timer's
+/// expiry, through `ipc::lock_bound_source_bounded` with at most
+/// [`TIMER_SOURCE_TRIES`] tries, setting `contended` when the tries ran out.
+/// `None` holds no lock.
+///
+/// [`TIMER_SOURCE_TRIES`]: crate::sched::TIMER_SOURCE_TRIES
+///
+/// # Safety
+/// As for `ipc::lock_bound_source`.
+#[cfg(not(test))]
+unsafe fn lock_park_source(
+    tcb: *mut crate::sched::thread::ThreadControlBlock,
+    (ipc_state, blocked_on, park_seq): (crate::sched::thread::IpcThreadState, *mut u8, u32),
+    mode: CancelMode,
+    contended: &mut bool,
+) -> Option<crate::ipc::BoundSource>
+{
+    if !matches!(mode, CancelMode::Timeout { .. })
+    {
+        // SAFETY: this fn's contract is lock_bound_source's.
+        return unsafe {
+            crate::ipc::lock_bound_source(tcb, ipc_state, blocked_on, Some(park_seq))
+        };
+    }
+    // SAFETY: this fn's contract is lock_bound_source_bounded's.
+    match unsafe {
+        crate::ipc::lock_bound_source_bounded(
+            tcb,
+            ipc_state,
+            blocked_on,
+            Some(park_seq),
+            crate::sched::TIMER_SOURCE_TRIES,
+        )
+    }
+    {
+        crate::ipc::BoundLock::Held(held) => Some(held),
+        crate::ipc::BoundLock::Unbound => None,
+        crate::ipc::BoundLock::Contended =>
+        {
+            *contended = true;
+            None
+        }
+    }
 }
 
 /// `SYS_THREAD_SET_FAULT_HANDLER` (32): bind or clear a thread's fault-handler

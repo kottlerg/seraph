@@ -628,7 +628,7 @@ consumes the disposition before reading its wake deposit, via
 expires as a cancel (`sys_ipc_recv`, `sys_wait_set_wait`): INTERRUPTED returns
 `Interrupted`, TIMED_OUT `WouldBlock`, and, for `sys_ipc_recv`, NO_RECEIVER `NoReceiver`,
 without reading
-`wakeup_value`/`timed_out`/`ipc_msg` (it clears the per-surface leftovers instead);
+`wakeup_value`/`ipc_msg` (it clears the per-surface leftovers instead);
 NONE proceeds on the normal deposit-read path. Fail-open is required, not a
 convenience: genuine wakers for these surfaces do not stamp, because a
 coalesced wake-before-park deposit (`ParkCommit::RefusedWake`) has no
@@ -956,7 +956,7 @@ level-readiness witness.
 5. schedule(); on resume:
    if the park is INTERRUPTED -> return Interrupted (a stop, an upcall, or
                                  the queue destroyed under the waiter),
-   else if tcb.timed_out      -> return WouldBlock,
+   else if the park is TIMED_OUT -> return WouldBlock,
    else                       -> return the entry from wakeup_value and
                                  wakeup_tag
 ```
@@ -964,13 +964,11 @@ level-readiness witness.
 The try-once mode never takes the park path, per
 [scheduling-internals.md § Lock Hierarchy](scheduling-internals.md#lock-hierarchy) rule 8.
 
-The `tcb.timed_out` flag is the out-of-band timeout marker — required
-because event-queue entry words may be any `u64` (including 0), so an
-in-band sentinel on `wakeup_value` is unavailable. The flag is set by
-the `BlockedOnEventQueue` arm of `sleep_check_wakeups` when the timer
-arbitrates against `event_queue_post` and wins; cleared by the resuming
-syscall (protocol per
-[thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md#timed_out-cross-cpu-protocol)).
+The park disposition `PARK_DISPOSITION_TIMED_OUT` is the out-of-band timeout marker — required
+because event-queue entry words may be any `u64` (including 0), so an in-band sentinel on
+`wakeup_value` is unavailable. The timer's `cancel_for_timeout` stamps it when it wins against
+`event_queue_post`, and the resuming syscall consumes it with `consume_park_cancel` (protocol per
+[thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md#sleep-list-invariants)).
 
 Lock order: `eq.lock → SLEEP_LIST_LOCK` (the post, the timed-recv arm, and the cancel and destroy
 claims), per

@@ -298,8 +298,8 @@ pub fn recv_timeout_fires_on_empty_queue(ctx: &TestContext) -> TestResult
 }
 
 /// Critical disambiguation test: a legitimate-zero payload must NOT be
-/// confused with the timer-fired outcome. Without `tcb.timed_out`, this
-/// regresses to `WouldBlock` even though a real post arrived.
+/// confused with the timer-fired outcome. Without the park's `TIMED_OUT`
+/// disposition, this regresses to `WouldBlock` even though a real post arrived.
 pub fn recv_timeout_payload_zero_wins(ctx: &TestContext) -> TestResult
 {
     let eq = event_queue_create(ctx.memory_base, 4)

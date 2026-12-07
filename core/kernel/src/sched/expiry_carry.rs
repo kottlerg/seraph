@@ -9,17 +9,19 @@
 //! tries (`crate::sched::TIMER_SOURCE_TRIES`) is not resolved in its tick: it
 //! stays popped and pinned, and joins the carry queue of the CPU that popped
 //! it, or, when another CPU's queue already holds the thread, is merged into
-//! that queue's entry (`crate::sched::sleep_home`'s carry word). Each later tick runs one retry round ([`CarryQueue::retry_round`]):
-//! it retries at most a fixed number of carried expiries, oldest first. The
-//! first retry of a round waits for its expiry to resolve (the kernel's waits
-//! its turn on the source lock), so the head leaves the queue every round;
-//! the others keep the bounded tries and put the ones still contended back at
-//! the tail. An element is therefore resolved within `k + 1` rounds of joining
-//! the queue, `k` being the elements ahead of it then, since nothing joins
-//! ahead of it. The queue is intrusive (each element holds its own link), so
-//! it has no capacity to fill: however many parks stay contended, they cost
-//! the tick only that fixed number of retries, one of them waited, and never
-//! take the place of a newly due entry.
+//! that queue's entry (`crate::sched::sleep_home`'s carry word). Each later
+//! tick runs one retry round ([`CarryQueue::retry_round`]): it retries at
+//! most a fixed number of carried expiries. The round's first retry, of the
+//! head, waits for its expiry to resolve (the kernel's waits its turn on the
+//! source lock), so the head leaves the queue every round; the others keep
+//! the bounded tries, going on from where the last round's tries stopped, and
+//! each one still contended goes back in its place, so the queue keeps the
+//! order its elements joined. An element is therefore resolved within `k + 1`
+//! rounds of joining the queue, `k` being the elements ahead of it then,
+//! since nothing joins ahead of it. The queue is intrusive (each element
+//! holds its own link), so it has no capacity to fill: however many parks
+//! stay contended, they cost the tick only that fixed number of retries, one
+//! of them waited, and never take the place of a newly due entry.
 //!
 //! Generic over the link so that the queue discipline is host-tested; the
 //! kernel's element is the thread's TCB (`ThreadControlBlock::expiry_carry`),
@@ -27,7 +29,8 @@
 //! core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List Invariants).
 //! An element has one link, so it is in at most one queue: the caller claims
 //! the link before [`CarryQueue::push_back`] and releases it after
-//! [`CarryQueue::pop_front`] (`crate::sched::sleep_home`'s carry word).
+//! [`CarryQueue::retry_round`] unlinks the element
+//! (`crate::sched::sleep_home`'s carry word).
 
 /// An element of a [`CarryQueue`], reached through a copyable handle (a
 /// pointer) that holds its intrusive link.

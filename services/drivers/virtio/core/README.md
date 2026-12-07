@@ -29,7 +29,8 @@ that never delivers: the line's first delivery once, at info
 (`interrupt: no delivery on the wired line for <n> interrupts`, which `cargo xtask run` names in
 a failed run's notes, [xtask/README.md](../../../../xtask/README.md#classified-boots---runs)
 § Classified boots); and the line's next delivery after such a run, at info
-(`interrupt: delivery resumed on the wired line after <n> interrupts`). On an MSI-X vector,
+(`interrupt: delivery resumed on the wired line after <n> interrupts`), after the first-delivery
+line when that delivery is the line's first. On an MSI-X vector,
 which owes no acknowledgement, it relays each delivery. The design is
 specified in
 [docs/virtio-architecture.md](../../docs/virtio-architecture.md).

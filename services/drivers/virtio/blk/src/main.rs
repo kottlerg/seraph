@@ -677,9 +677,15 @@ fn isr_line_report(report: virtio_core::isr::LineReport)
 {
     match report
     {
-        virtio_core::isr::LineReport::FirstDelivery =>
+        virtio_core::isr::LineReport::FirstDelivery { ended_run } =>
         {
             std::os::seraph::log!("interrupt: first delivery on the wired line");
+            if let Some(interrupts) = ended_run
+            {
+                std::os::seraph::log!(
+                    "interrupt: delivery resumed on the wired line after {interrupts} interrupts"
+                );
+            }
         }
         virtio_core::isr::LineReport::Undelivered { interrupts } =>
         {

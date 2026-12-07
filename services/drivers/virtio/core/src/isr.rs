@@ -24,7 +24,8 @@
 //! The loop reports through the driver's hook what the line's deliveries
 //! show ([`LineReport`]): the first delivery of a wired line, once; a run of
 //! [`UNDELIVERED_WARN`] interrupts the timed read found with no delivery
-//! between them; and the line's next delivery after such a run. The timed
+//! between them; and the line's next delivery after such a run, which may be
+//! its first as well. The timed
 //! ISR read keeps the driver working on a line that delivers nothing, each
 //! interrupt up to [`ISR_POLL_MS`] late, so these reports are what shows
 //! whether the line's interrupts reach the driver.
@@ -48,6 +49,11 @@ use crate::pci::PciTransport;
 /// ISR read per period while the device is idle.
 pub const ISR_POLL_MS: u64 = 50;
 
+/// The bits of the ISR a device sets (`VirtIO` 1.2 § 4.1.4.5): bit 0, a
+/// queue interrupt, and bit 1, a device configuration interrupt. The rest are
+/// reserved and read zero.
+pub const ISR_DEFINED: u8 = 0b11;
+
 /// How many interrupts in a row the timed ISR read of [`serve_interrupts`]
 /// finds, with no delivery of the wired line between them, before the loop
 /// reports the line as delivering nothing ([`LineReport::Undelivered`]).
@@ -65,7 +71,13 @@ pub const UNDELIVERED_WARN: u32 = 16;
 pub enum LineReport
 {
     /// The line's first delivery.
-    FirstDelivery,
+    FirstDelivery
+    {
+        /// The length of the run the delivery ended, when one was reported
+        /// [`Undelivered`](LineReport::Undelivered) before it: the line
+        /// delivers for the first time and resumes in one.
+        ended_run: Option<u32>,
+    },
     /// The timed read found `interrupts` interrupts in a row, with no
     /// delivery between them: reported once per run, when it reaches
     /// [`UNDELIVERED_WARN`].
@@ -75,7 +87,8 @@ pub enum LineReport
         interrupts: u32,
     },
     /// The line delivered again after a run that was reported
-    /// [`Undelivered`](LineReport::Undelivered), `interrupts` long.
+    /// [`Undelivered`](LineReport::Undelivered), `interrupts` long, having
+    /// delivered before the run.
     Resumed
     {
         /// Interrupts the timed read found in the run the delivery ended.
@@ -123,17 +136,23 @@ impl LineWatch
     /// A delivery is acknowledged and signalled whatever the ISR holds, since
     /// it may be another device's on the line and the binding owes either
     /// way. It ends the run of interrupts the timed read found, and is
-    /// reported as the line's first, or as its return after a run that was
-    /// reported.
+    /// reported as the line's first, as its return after a run that was
+    /// reported, or as both.
     pub const fn delivered(&mut self) -> IsrStep
     {
-        let report = match (self.reported, self.undelivered >= UNDELIVERED_WARN)
+        let ended_run = if self.undelivered >= UNDELIVERED_WARN
         {
-            (false, _) => Some(LineReport::FirstDelivery),
-            (true, true) => Some(LineReport::Resumed {
-                interrupts: self.undelivered,
-            }),
-            (true, false) => None,
+            Some(self.undelivered)
+        }
+        else
+        {
+            None
+        };
+        let report = match (self.reported, ended_run)
+        {
+            (false, _) => Some(LineReport::FirstDelivery { ended_run }),
+            (true, Some(interrupts)) => Some(LineReport::Resumed { interrupts }),
+            (true, None) => None,
         };
         self.reported = true;
         self.undelivered = 0;
@@ -150,10 +169,14 @@ impl LineWatch
     /// A timeout owes no acknowledgement. It signals only when the ISR was
     /// set, which is an interrupt no delivery reported (a lost edge on a line
     /// programmed edge-triggered, a lost wake on a level-triggered one, or a
-    /// line that delivers nothing), and counts it.
+    /// line that delivers nothing), and counts it. A value with a bit set
+    /// outside [`ISR_DEFINED`] is no device's status but a read of a device
+    /// that left the bus, which reads all-ones until devmgr withdraws its
+    /// driver: it is neither signalled nor counted, so a pulled card is not
+    /// reported as a line that delivers nothing.
     pub const fn timed_out(&mut self, isr: u8) -> IsrStep
     {
-        if isr == 0
+        if isr == 0 || isr & !ISR_DEFINED != 0
         {
             return IsrStep {
                 ack: false,
@@ -302,7 +325,10 @@ mod tests
         let mut watch = LineWatch::new();
         // A timeout is no delivery, whatever the ISR holds.
         assert_eq!(watch.timed_out(1).report, None);
-        assert_eq!(watch.delivered().report, Some(LineReport::FirstDelivery));
+        assert_eq!(
+            watch.delivered().report,
+            Some(LineReport::FirstDelivery { ended_run: None })
+        );
         assert_eq!(watch.delivered().report, None);
     }
 
@@ -393,14 +419,53 @@ mod tests
         }
     }
 
+    // Defect caught: a surprise-removed device's ISR reads all-ones until
+    // devmgr withdraws its driver, which counted as a run of undelivered
+    // interrupts and logged a false WARN for the line.
     #[test]
-    fn a_first_delivery_after_a_run_is_reported_as_the_first()
+    fn a_gone_device_reads_as_no_interrupt()
+    {
+        let mut watch = delivered_once();
+        let before = watch;
+        for _ in 0..2 * UNDELIVERED_WARN
+        {
+            assert_eq!(
+                watch.timed_out(0xFF),
+                IsrStep {
+                    ack: false,
+                    signal: false,
+                    report: None
+                }
+            );
+        }
+        assert_eq!(watch, before);
+        assert_eq!(watch.timed_out(0b100).report, None);
+        assert!(watch.timed_out(0b10).signal);
+    }
+
+    #[test]
+    fn a_first_delivery_after_a_reported_run_reports_both()
     {
         let mut watch = LineWatch::new();
         for _ in 0..UNDELIVERED_WARN
         {
             watch.timed_out(1);
         }
-        assert_eq!(watch.delivered().report, Some(LineReport::FirstDelivery));
+        assert_eq!(
+            watch.delivered().report,
+            Some(LineReport::FirstDelivery {
+                ended_run: Some(UNDELIVERED_WARN)
+            })
+        );
+        // A first delivery after a run too short to report ends it unreported.
+        let mut watch = LineWatch::new();
+        for _ in 1..UNDELIVERED_WARN
+        {
+            watch.timed_out(1);
+        }
+        assert_eq!(
+            watch.delivered().report,
+            Some(LineReport::FirstDelivery { ended_run: None })
+        );
     }
 }

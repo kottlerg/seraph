@@ -148,11 +148,12 @@
 //! `aia::mask` orders the APLIC write before the hart's later memory writes,
 //! and on x86-64 the mask and the unmask both take `IOAPIC_LOCK`. The
 //! delivery's acknowledgement at the controller completes before its signals
-//! too, so the unmask its receivers' acknowledgements make cannot meet that
-//! acknowledgement in flight: QEMU's I/O
-//! APIC applies a level-triggered EOI under a split irqchip as a read and a
-//! write of the whole entry, outside the lock its register writes take, and
-//! would write the masked entry back over such an unmask ([`dispatch`]).
+//! too ([`dispatch`]). On x86-64 that acknowledgement, the EOI, holds
+//! `IOAPIC_LOCK` as well, so no write of the entry overlaps it: QEMU's I/O APIC
+//! applies a level-triggered EOI under a split irqchip as a read and a write of
+//! the whole entry, outside the lock its register writes take, and an entry
+//! write between the two would be lost or would restore the Remote IRR the EOI
+//! cleared.
 //!
 //! Delivery itself (`notification_send`, `sched::enqueue_and_wake`) takes the
 //! notification's and the scheduler's spinlocks with interrupts disabled.
@@ -1877,16 +1878,14 @@ pub unsafe fn dispatch_device_irq(entry: &SlotEntry)
 /// An interrupt with no binding to signal is still acknowledged: without the
 /// EOI, the x86-64 local APIC keeps its vector in service, blocking every
 /// interrupt of its priority class and below. A line's acknowledgement
-/// completes before its first receiver is signalled, so an unmask that a
-/// receiver's acknowledgement of this delivery makes ([`ack`]) follows it, and
-/// an unmask that raced the delivery's marking is followed by the settle's own
-/// mask ([`LineMasks::unmask_settled`]), which leaves the line masked as it
-/// should be. An acknowledgement that the controller applies as a read and a
-/// write of the line's whole entry, as QEMU's I/O APIC applies the EOI
-/// broadcast of a level-triggered vector under a split irqchip, outside the
-/// lock its register writes take, therefore cannot write back the masked entry
-/// over the unmask that ends the delivery and leave the line masked with no
-/// binding owing. With `gate` `None` (a CPU past
+/// completes before its first receiver is signalled, so the line's Remote IRR
+/// is clear before any receiver runs, and the unmask that a receiver's
+/// acknowledgement of this delivery makes ([`ack`]) follows the EOI. On x86-64
+/// the EOI also holds the I/O APIC's register lock, which every write of an
+/// entry holds (`interrupts::acknowledge`): QEMU's I/O APIC applies a
+/// level-triggered EOI under a split irqchip as a read and a write of the whole
+/// entry, outside the lock its register writes take, so no other entry write,
+/// a settle's re-mask or a new binding's mask, can land between the two. With `gate` `None` (a CPU past
 /// the boot CPUs) nothing is delivered, and the interrupt is acknowledged.
 ///
 /// # Safety

@@ -33,8 +33,13 @@
 //! leaf lock taken with interrupts disabled, across its whole access sequence;
 //! otherwise another CPU's select could land between a select and its window
 //! access and redirect the value to another entry, and so that the entry and its kept
-//! low dword change together. [`init`] runs single-threaded before any IRQ is routed
-//! and takes no lock.
+//! low dword change together. The EOI of a device interrupt (`interrupts::acknowledge`)
+//! holds it too ([`serialized`]): the EOI of a level-triggered vector, broadcast to
+//! the I/O APICs, clears the Remote IRR of each entry naming the vector, and QEMU's
+//! I/O APIC applies that broadcast under a split irqchip as a read and a write of the
+//! whole entry outside the lock its own register writes take, so an entry write that
+//! overlapped it would be lost or would restore the cleared bit. [`init`] runs
+//! single-threaded before any IRQ is routed and takes no lock.
 //!
 //! # Kept entries
 //! [`route`] keeps the low dword it programs for each GSI, masked ([`ENTRY_LOWS`],
@@ -94,8 +99,7 @@
 //! which the local APIC broadcasts to the I/O APICs (the kernel clears the SVR's EOI-broadcast
 //! suppression bit on every CPU, `interrupts::init` and `init_ap`). A device IRQ masks its entry
 //! before that EOI, and sends the EOI before it signals the line's receivers
-//! (`irq::dispatch_device_irq`), so the unmask its receivers' acknowledgements make
-//! cannot meet that EOI in flight. A masked entry ignores its line, a level
+//! (`irq::dispatch_device_irq`), under `IOAPIC_LOCK` (§ Locking). A masked entry ignores its line, a level
 //! entry's asserts and negates and an edge entry's edges alike, holding none pending (82093AA
 //! § 3.2.4), so an assertion still held at the unmask is delivered then, and an edge that
 //! arrived while the entry was masked is lost. A delivery a CPU accepted while its line was being released leaves Remote
@@ -449,8 +453,9 @@ static mut IOAPICS: [IoApicState; MAX_IOAPICS] = [EMPTY_STATE; MAX_IOAPICS];
 static mut IOAPIC_COUNT: usize = 0;
 
 /// Serialises the `IOREGSEL`/`IOWIN` access sequences of [`route`], [`mask`]
-/// and [`unmask`] across CPUs, and their accesses to the kept low dwords
-/// (module doc § Locking). A leaf lock: nothing is acquired while it is held.
+/// and [`unmask`] across CPUs, their accesses to the kept low dwords, and the
+/// device-interrupt EOI against them ([`serialized`]; module doc § Locking). A
+/// leaf lock: nothing is acquired while it is held.
 static IOAPIC_LOCK: crate::sync::Spinlock = crate::sync::Spinlock::new();
 
 // ── Kept entries ──────────────────────────────────────────────────────────────
@@ -821,6 +826,19 @@ unsafe fn write_kept(gsi: u32, masking: Masking)
     // SAFETY: caller ensures init() has completed; IOAPIC_LOCK, held, covers the
     // select/window pair and keeps `low` the word route last kept.
     unsafe { ioapic_write(base, reg, low) };
+    // SAFETY: paired with the lock_raw above.
+    unsafe { IOAPIC_LOCK.unlock_raw(saved) };
+}
+
+/// Run `f`, an EOI of a device interrupt (`interrupts::acknowledge`), under
+/// `IOAPIC_LOCK`, so the EOI's broadcast to the I/O APICs overlaps no entry write of
+/// [`route`], [`mask`] or [`unmask`] (module doc § Locking). `f` takes no lock.
+#[cfg(not(test))]
+pub fn serialized(f: impl FnOnce())
+{
+    // SAFETY: the flags go to the unlock_raw below.
+    let saved = unsafe { IOAPIC_LOCK.lock_raw() };
+    f();
     // SAFETY: paired with the lock_raw above.
     unsafe { IOAPIC_LOCK.unlock_raw(saved) };
 }

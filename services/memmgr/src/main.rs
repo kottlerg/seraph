@@ -4162,7 +4162,7 @@ fn select_fault_pages(
 {
     if let Some(reg) = target.superpage
     {
-        let reserved = l.chunk_at(reg, target.page_base).state() == ChunkState::Reserved;
+        let reserved = l.reserved_at(reg, target.page_base);
         // Off NORMAL a reserved window goes back to the pool rather than
         // be completed into one the kernel would promote.
         if pages != DEMAND_CHUNK_PAGES || current_pressure() != PressureLevel::Normal

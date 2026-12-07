@@ -626,7 +626,8 @@ pub struct RegionNode
     va_base: u64,
     len: u64,
     /// The region's `prot` in the bits of [`REGION_PROT_MASK`],
-    /// [`REGION_NO_EVICT`] for [`Evict::Never`], the region's isolation score
+    /// [`REGION_NO_EVICT`] for [`Evict::Never`], [`REGION_UNREGISTERING`] and
+    /// [`REGION_WINDOWED`] as their methods say, the region's isolation score
     /// in the bits of [`REGION_SCORE_MASK`], and the node's level in the region
     /// tree from [`REGION_LEVEL_SHIFT`].
     attrs: u64,
@@ -649,6 +650,10 @@ const REGION_NO_EVICT: u64 = 1 << 32;
 /// ([`RegionNode::unregistering`]).
 const REGION_UNREGISTERING: u64 = 1 << 33;
 
+/// The bit of a region node's attribute word set once a superpage window has
+/// opened in the region ([`RegionNode::windowed`]).
+const REGION_WINDOWED: u64 = 1 << 34;
+
 /// The bits of a region node's attribute word that hold the region's isolation
 /// score ([`RegionNode::fault_score`]), at most [`SPARSE_SCORE`].
 const REGION_SCORE_MASK: u64 = 0xF << REGION_SCORE_SHIFT;
@@ -663,15 +668,19 @@ const REGION_SCORE_SHIFT: u32 = 40;
 const REGION_LEVEL_SHIFT: u32 = 56;
 
 // Every protection bit a region takes, the eviction bit, the unregistering
-// bit and the score's bits lie below the level, each apart from the others,
-// and the score's bits hold every score.
+// bit, the windowed bit and the score's bits lie below the level, each apart
+// from the others, and the score's bits hold every score.
 const _: () = assert!(
     (MAP_READ | MAP_WRITABLE | MAP_EXECUTABLE) & !REGION_PROT_MASK == 0
         && REGION_NO_EVICT & REGION_PROT_MASK == 0
         && REGION_UNREGISTERING & (REGION_PROT_MASK | REGION_NO_EVICT) == 0
-        && REGION_SCORE_MASK & (REGION_PROT_MASK | REGION_NO_EVICT | REGION_UNREGISTERING) == 0
+        && REGION_WINDOWED & (REGION_PROT_MASK | REGION_NO_EVICT | REGION_UNREGISTERING) == 0
+        && REGION_SCORE_MASK
+            & (REGION_PROT_MASK | REGION_NO_EVICT | REGION_UNREGISTERING | REGION_WINDOWED)
+            == 0
         && REGION_NO_EVICT < 1 << REGION_LEVEL_SHIFT
         && REGION_UNREGISTERING < 1 << REGION_LEVEL_SHIFT
+        && REGION_WINDOWED < 1 << REGION_LEVEL_SHIFT
         && REGION_SCORE_MASK < 1 << REGION_LEVEL_SHIFT
         && REGION_SCORE_MASK >> REGION_SCORE_SHIFT == 0xF
         && SPARSE_SCORE <= 0xF
@@ -737,6 +746,26 @@ impl RegionNode
     pub const fn mark_unregistering(&mut self)
     {
         self.attrs |= REGION_UNREGISTERING;
+    }
+
+    /// Whether a superpage window has opened in the region at any time
+    /// (`services/memmgr/docs/memory-pool.md` § Superpage windows): a region
+    /// where none has holds no reserved chunk, so a fault there reads no
+    /// chunk entry to learn whether its chunk is reserved. The bit is never
+    /// cleared, and every writer of the node writes it whole from a copy read
+    /// in the same hold of the ledger lock ([`Self::fault_score`]), so it
+    /// holds for as long as the node does.
+    #[must_use]
+    pub const fn windowed(&self) -> bool
+    {
+        self.attrs & REGION_WINDOWED != 0
+    }
+
+    /// Mark the region as one a superpage window has opened in
+    /// ([`Self::windowed`]).
+    pub const fn mark_windowed(&mut self)
+    {
+        self.attrs |= REGION_WINDOWED;
     }
 
     /// The region's isolation score: the demand faults with no backed

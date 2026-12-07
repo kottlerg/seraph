@@ -4569,6 +4569,18 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         })
     }
 
+    /// Whether the chunk of region `reg` holding `page_base`, which lies in
+    /// the region, is reserved for its superpage window
+    /// ([`ChunkState::Reserved`]): read from the chunk's entry
+    /// ([`Ledger::chunk_at`]) only in a region a window has opened in
+    /// ([`RegionNode::windowed`]), since no other holds a reserved chunk.
+    #[must_use]
+    pub fn reserved_at(&self, reg: NodeIdx, page_base: u64) -> bool
+    {
+        self.region_node(reg).is_some_and(|node| node.windowed())
+            && self.chunk_at(reg, page_base).state() == ChunkState::Reserved
+    }
+
     /// Whether the superpage window at `win`, a [`SUPERPAGE_BYTES`]-aligned
     /// address, lies whole in region `reg`, whose chunks tile its windows
     /// ([`chunks_tile_windows`]), and no chunk of it has an entry: a window a
@@ -4681,6 +4693,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
                 ChunkEntry::reserving(w, u8::try_from(index.saturating_sub(first)).unwrap_or(0))
             },
         );
+        node.mark_windowed();
         self.arena.set_node(reg, Node::Region(node));
         let record = crate::pool::window_record(&self.arena, w)?;
         if !written
@@ -10596,6 +10609,11 @@ mod tests
         for i in 0..u64::from(SUPERPAGE_CHUNKS)
         {
             let entry = l.chunk_at(reg, SP_BASE + i * CHUNK);
+            assert_eq!(
+                l.reserved_at(reg, SP_BASE + i * CHUNK),
+                entry.reserved().is_some(),
+                "chunk {i}"
+            );
             if let Some(w) = entry.reserved()
             {
                 assert_eq!(found.map(|(at, _)| at), Some(w), "chunk {i}");
@@ -10687,6 +10705,35 @@ mod tests
         unsafe {
             l.fault_shared_probed(rec, reg, va, NODE_NULL, slots, 0, None, Superpages::Served)
         }
+    }
+
+    // A region no window has opened in holds no reserved chunk, so its faults
+    // read no chunk entry to learn whether theirs is; the region is marked
+    // when its first window opens and stays marked through the node's writes
+    // and once the window is filled.
+    #[test]
+    fn a_region_is_marked_windowed_when_its_first_window_opens()
+    {
+        let (mut l, rec, reg) = window_ledger();
+        let windowed = |l: &Ledger<VecStore, VecWords>| l.region_node(reg).unwrap().windowed();
+        assert!(!windowed(&l));
+        assert!(!l.reserved_at(reg, SP_BASE + CHUNK));
+        open_window(&mut l, rec, reg, 0);
+        assert!(windowed(&l));
+        assert!(!l.reserved_at(reg, SP_BASE));
+        assert!(l.reserved_at(reg, SP_BASE + CHUNK + 3 * PAGE_SIZE));
+        assert!(!l.reserved_at(reg, SP_BASE - CHUNK));
+        let mut node = l.region_node(reg).unwrap();
+        node.set_fault_score(3);
+        l.arena.set_node(reg, Node::Region(node));
+        assert!(windowed(&l));
+        for k in 1..u64::from(SUPERPAGE_CHUNKS)
+        {
+            take_chunk(&mut l, rec, reg, k);
+        }
+        assert!(windowed(&l));
+        assert!((0..u64::from(SUPERPAGE_CHUNKS)).all(|k| !l.reserved_at(reg, SP_BASE + k * CHUNK)));
+        check_window(&l, reg);
     }
 
     // Open: the window's run W is kept whole under its one cap, every chunk

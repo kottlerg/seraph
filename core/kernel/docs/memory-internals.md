@@ -422,7 +422,9 @@ interrupts and returns to the loop: the call is not preempted, and keeps running
   mapped, as `SYS_MEM_MAP` documents.
 - **The frame pins.** The pin loop, the shared-text marks of `MAP_SHARED_TEXT` and the unpins, one
   frame-map read-modify-write per frame each, take their windows like the page loops, with no lock
-  held; a pin loop of one batch at most, the one that runs under the read lock, reaches no window.
+  held. Two run under the read lock, and each covers one batch at most, so neither reaches a window:
+  the pin loop of a span of one batch at most, and the unpins of that loop when a frame's count is
+  saturated and the pin fails.
 - **Region walks.** `SYS_MEM_UNMAP` with `MEM_UNMAP_RECLAIM_PTS` (`unmap_region_pooled`) and the
   withdrawal of a freed Mmio object's mappings (`unmap_region_if_phys`) walk their span in
   2 MiB-aligned pieces (`mm::address_space::region_pieces`): each piece covers at most one leaf

@@ -258,7 +258,9 @@ struct MapSpan
 /// that the span lies at or above `memory`'s page-rounded retype cursor and
 /// is still the object's, releasing `guard`, `memory`'s read lock, which
 /// the caller took for its bound check. On every return the lock is released
-/// before the pins drop.
+/// before the pins drop, but one: a failed pin of a span of one batch at most
+/// lowers the counts it raised inside `FramePins::pin`, under the lock and
+/// within that batch, so it opens no window.
 ///
 /// Retype/map boundary (docs/capability-model.md § Typed Memory): the frames
 /// are pinned and fenced before the cursor is read. A retype publishes its
@@ -615,10 +617,12 @@ impl FramePins
 impl Drop for FramePins
 {
     /// Lower each count the guard raised, taking this CPU's pending
-    /// interrupts between batches of [`MAPPING_BATCH_PAGES`] frames: only
-    /// `sys_mem_map`'s guard reaches a window, and it drops with no lock
-    /// held; a store batch's drops under its read locks before a window is
-    /// due ([`FramePins::pin`]).
+    /// interrupts between batches of [`MAPPING_BATCH_PAGES`] frames. Only a
+    /// guard of more than one batch reaches a window, and only
+    /// `sys_mem_map`'s are that long; they drop with no lock held. A guard of
+    /// one batch at most may drop under a Memory object's read lock: a store
+    /// batch's, and a partial pin of a `sys_mem_map` span of one batch
+    /// (`pin_map_span`); it opens no window ([`FramePins::pin`]).
     fn drop(&mut self)
     {
         let mut windows = crate::cap::object::BatchWindows::new(MAPPING_BATCH_PAGES);

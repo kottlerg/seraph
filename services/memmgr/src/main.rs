@@ -20,15 +20,15 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use free_pool::{
-    ArenaLayout, Attachment, CHUNK_BYTES, CacheFill, ChargeError, ChunkEntry, ChunkState, Commit,
-    CommitNeed, DEMAND_CHUNK_PAGES, DeferredRun, DemandRegion, Evict, Fit, FrameDesc, FreeRun,
-    GRANT_RUN_SLOTS, Grant, HANDLE_SLOTS, Ledger, MAX_GRANT_RUNS, NO_MAX, NO_REGION_ID, NODE_NULL,
-    Node, NodeError, NodeHandle, NodeIdx, NodeOrder, NodeSpec, OWN_CAP, PRESSURE_SLICE,
-    PROCESS_SLOTS, PT_DONATION_PAGES, PressureBits, PressureLevel, PressureState, RecheckBudget,
-    RegionError, ResidentPath, ResizeError, SLOT_CACHE_MARK, SLOT_CACHE_SLOTS, SUB_NODE_SLOTS,
-    SUPERPAGE_BYTES, SealError, SelectError, Share, SlotCache, SlotStore, Superpages, Teardown,
-    TeardownBudget, WordStore, ZERO_FRAME_SPAN, arena::Slot, chunk::table_height, chunk_count,
-    chunk_for, commit::grow_need, commit::regrow_need, fault_window, leaf_windows, pending_from,
+    ArenaLayout, Attachment, CHUNK_BYTES, CacheFill, ChargeError, ChunkState, Commit, CommitNeed,
+    DEMAND_CHUNK_PAGES, DeferredRun, DemandRegion, Evict, Fit, FrameDesc, FreeRun, GRANT_RUN_SLOTS,
+    Grant, HANDLE_SLOTS, Ledger, MAX_GRANT_RUNS, NO_MAX, NO_REGION_ID, NODE_NULL, Node, NodeError,
+    NodeHandle, NodeIdx, NodeOrder, NodeSpec, OWN_CAP, PRESSURE_SLICE, PROCESS_SLOTS,
+    PT_DONATION_PAGES, PressureBits, PressureLevel, PressureState, RecheckBudget, RegionError,
+    ResidentPath, ResizeError, SLOT_CACHE_MARK, SLOT_CACHE_SLOTS, SUB_NODE_SLOTS, SUPERPAGE_BYTES,
+    SealError, SelectError, Share, SlotCache, SlotStore, Superpages, Teardown, TeardownBudget,
+    WordStore, ZERO_FRAME_SPAN, arena::Slot, chunk::table_height, chunk_count, chunk_for,
+    commit::grow_need, commit::regrow_need, fault_window, leaf_windows, pending_from,
     region_grants, region_slots, reserve_pages,
 };
 
@@ -3871,7 +3871,7 @@ fn make_page_private(
         home: None,
         further: Further::NONE,
         superpage: None,
-        chunk: None,
+        reserved: None,
     };
     let Ok(frame) = private_copy_locked(l, &target, region, att)
     else
@@ -4104,10 +4104,13 @@ pub(crate) fn decline_fault(answer: &mut Answer, reason: FaultDecline, detail: u
 /// [`FaultDecline::NoFreePage`] at the growth floor or when the selection
 /// fails (a split, after a draw found a page), and
 /// [`FaultDecline::CommitOverrun`] for a committed draw that finds no frame.
+/// `reserved` is whether the faulting chunk is reserved, when the caller
+/// read it in this hold ([`select_fault_pages`]).
 fn select_fault_run(
     l: &mut MemLedger,
     target: &FaultTarget,
     span_pages: u32,
+    reserved: Option<bool>,
 ) -> Result<FrameDesc, FaultDecline>
 {
     if let Some(reg) = target.committed
@@ -4127,7 +4130,7 @@ fn select_fault_run(
         // The draw found a free page a selection reaches (a refill in flight
         // holds none of its room), so a selection can fail only to split a
         // run, as an uncommitted fault's can.
-        return select_fault_pages(l, target, pages);
+        return select_fault_pages(l, target, pages, reserved);
     }
     let admitted = admissible(l, target.rec, u64::from(span_pages));
     match admitted
@@ -4136,7 +4139,7 @@ fn select_fault_run(
         {
             // At most `span_pages`, so it fits a `u32`.
             let pages = u32::try_from(pages).unwrap_or(span_pages);
-            select_fault_pages(l, target, pages)
+            select_fault_pages(l, target, pages, reserved)
         }
         Err(ChargeError::Limit) => Err(FaultDecline::BudgetLimit),
         Err(ChargeError::Reserve) => Err(FaultDecline::NoFreePage),
@@ -4152,19 +4155,20 @@ fn select_fault_run(
 /// faulting thread's cache when it holds one (§ Per-CPU caches), else one
 /// covering run of the pool's, else the largest. A part of a reserved chunk
 /// releases its window first ([`free_pool::Ledger::release_reserved_chunk`]).
-/// Whether the chunk is reserved is read from the entry the target carries,
-/// read in this hold, else from the table as it stands, so a retry after an
-/// undo that gave the chunk back to its window finds it reserved.
-/// [`FaultDecline::NoFreePage`] when the selection fails.
+/// Whether the chunk is reserved is `reserved`, read in this hold from the
+/// chunk's entry ([`FaultTarget::reserved`]), else read from the table as it
+/// stands, so a retry after an undo that gave the chunk back to its window
+/// finds it reserved. [`FaultDecline::NoFreePage`] when the selection fails.
 fn select_fault_pages(
     l: &mut MemLedger,
     target: &FaultTarget,
     pages: u32,
+    reserved: Option<bool>,
 ) -> Result<FrameDesc, FaultDecline>
 {
     if let Some(reg) = target.superpage
     {
-        let reserved = l.reserved_as_read(reg, target.page_base, target.chunk);
+        let reserved = l.reserved_as_read(reg, target.page_base, reserved);
         // Off NORMAL a reserved window goes back to the pool rather than
         // be completed into one the kernel would promote.
         if pages != DEMAND_CHUNK_PAGES || current_pressure() != PressureLevel::Normal
@@ -4754,7 +4758,7 @@ fn place_unplaced(
         home: None,
         further: Further::NONE,
         superpage: None,
-        chunk: None,
+        reserved: None,
     };
     let all = window_jobs(frames, run.prot);
     let jobs = all.get(..frames.len()).unwrap_or(&[]);
@@ -4832,7 +4836,7 @@ fn fault_target(
         home: None,
         further: Further::NONE,
         superpage: None,
-        chunk: Some(entry),
+        reserved: Some(entry.reserved().is_some()),
     };
     // The span lies in the chunk, so its page count is at most
     // `DEMAND_CHUNK_PAGES`, and at least 1, the page.
@@ -4921,15 +4925,14 @@ struct FaultTarget
     /// window first ([`select_fault_pages`]). `None` for every other run a
     /// fault target backs.
     superpage: Option<NodeIdx>,
-    /// The faulting chunk's entry as [`fault_target`] read it, in the hold
-    /// of G the target's first run is selected in, from which
-    /// [`select_fault_pages`] learns whether the chunk is reserved with no
-    /// second walk of the region's chunk table
-    /// ([`free_pool::Ledger::reserved_as_read`]). `None` when the hold has
-    /// been released since, as for a retry after an undo that may have given
-    /// the chunk back to its window ([`back_fault_span`]), or when no entry
-    /// was read.
-    chunk: Option<ChunkEntry>,
+    /// Whether the faulting chunk is reserved, as its entry said when
+    /// [`fault_target`] read it, in the hold of G the target's first run is
+    /// selected in: [`back_fault_span`] passes it to that selection only
+    /// ([`select_fault_pages`]), which so walks the region's chunk table no
+    /// second time ([`free_pool::Ledger::reserved_as_read`]), and a retry
+    /// after an undo, which released G and may have given the chunk back to
+    /// its window, reads the table. `None` when no entry was read.
+    reserved: Option<bool>,
 }
 
 /// The chunks past the faulting one that a demand fault's window backs, by
@@ -5043,16 +5046,16 @@ fn back_fault_span(
 {
     let mut cap = span_pages;
     let mut further = target.further;
-    let mut selecting = *target;
+    let mut reserved = target.reserved;
     loop
     {
-        let frame = take_fault_run(held, &selecting, reg, cap, slots)?;
+        let frame = take_fault_run(held, target, reg, cap, reserved, slots)?;
         let runs = take_further(held, target, reg, frame, further, slots);
         // A retry backs less than its span, and takes no further chunk. It
         // reads its chunk's entry again: G is released before it, and the
         // undo may have given the chunk back to its window.
         further = Further::NONE;
-        selecting.chunk = None;
+        reserved = None;
         // The runs are recorded and charged: the maps' funding admits no
         // pending pages beside them, and holds no slot for their records.
         let placed = FaultTarget {
@@ -5381,7 +5384,8 @@ enum Fill
 }
 
 /// Section A of a fault that backs a run ([`back_fault_span`]), under G:
-/// select the run of at most `cap` pages ([`select_fault_run`]), place it in
+/// select the run of at most `cap` pages ([`select_fault_run`], `reserved`
+/// as [`FaultTarget::reserved`] says, or `None` for a retry), place it in
 /// its chunk ([`fault_window`]), and record it on the chunk of the region
 /// `reg`, charged and pinned ([`free_pool::Ledger::back_chunk_pinned`]), so
 /// every page of it is in an account while G is released and no eviction
@@ -5396,10 +5400,11 @@ fn take_fault_run(
     target: &FaultTarget,
     reg: NodeIdx,
     cap: u32,
+    reserved: Option<bool>,
     slots: &mut SlotCache,
 ) -> Result<FrameDesc, (FaultDecline, u64)>
 {
-    let picked = select_fault_run(l, target, cap).map_err(|reason| (reason, 0))?;
+    let picked = select_fault_run(l, target, cap, reserved).map_err(|reason| (reason, 0))?;
     // The run's mapped VA, which places it in its chunk.
     let frame = FrameDesc {
         va: fault_window(
@@ -5498,7 +5503,9 @@ fn back_span_with(
     let mut cap = span_pages;
     loop
     {
-        let picked = select_fault_run(l, target, cap).map_err(|reason| (reason, 0))?;
+        // An attachment's fill serves no superpage window, so the selection
+        // learns nothing of its chunk's reservation.
+        let picked = select_fault_run(l, target, cap, None).map_err(|reason| (reason, 0))?;
         let pages = picked.page_count;
         // The run's mapped VA, which places it in its chunk. A run of a
         // superpage window is a whole chunk's, which an attachment's fault,

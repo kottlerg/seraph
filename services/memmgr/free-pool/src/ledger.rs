@@ -4582,18 +4582,15 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     }
 
     /// Whether the chunk of region `reg` holding `page_base` is reserved
-    /// for its superpage window, as [`Ledger::reserved_at`] says: from
-    /// `read`, the chunk's entry as the caller read it ([`Ledger::chunk_at`])
-    /// in the hold it asks in, with no further read of the table, else read
-    /// from the table, as for a caller that has released the hold since and
-    /// whose chunk may have changed in between.
+    /// for its superpage window, as [`Ledger::reserved_at`] says: `read`,
+    /// what the chunk's entry said ([`ChunkEntry::reserved`]) when the caller
+    /// read it ([`Ledger::chunk_at`]) in the hold it asks in, with no further
+    /// read of the table, else read from the table, as for a caller that has
+    /// released the hold since and whose chunk may have changed in between.
     #[must_use]
-    pub fn reserved_as_read(&self, reg: NodeIdx, page_base: u64, read: Option<ChunkEntry>) -> bool
+    pub fn reserved_as_read(&self, reg: NodeIdx, page_base: u64, read: Option<bool>) -> bool
     {
-        read.map_or_else(
-            || self.reserved_at(reg, page_base),
-            |entry| entry.state() == ChunkState::Reserved,
-        )
+        read.unwrap_or_else(|| self.reserved_at(reg, page_base))
     }
 
     /// Whether the superpage window at `win`, a [`SUPERPAGE_BYTES`]-aligned
@@ -10790,7 +10787,7 @@ mod tests
             (last, true),
         ]
         {
-            let read = l.chunk_at(reg, va);
+            let read = l.chunk_at(reg, va).reserved().is_some();
             let before = reads(&l);
             assert_eq!(l.reserved_as_read(reg, va, Some(read)), reserved, "{va:#x}");
             assert_eq!(reads(&l), before, "{va:#x}");

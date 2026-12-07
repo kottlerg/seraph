@@ -8111,8 +8111,9 @@ fn main(startup: &StartupInfo, sched_control: u64) -> !
     // The disk tier's per-boot key, drawn before any request can use it.
     disk::init();
 
-    // The main thread holds G through the rest of startup; the other receive
-    // threads, started last, wait for it.
+    // The main thread holds G through the rest of startup, whose length the
+    // pool's size sets and no run limit bounds: no other receive thread runs
+    // until it ends, at the start of the first ([`start_receive_threads`]).
     let mut held = lock_ledger();
     let l: &mut MemLedger = &mut held;
     ingest_pool(l, &boot);
@@ -8143,7 +8144,7 @@ fn main(startup: &StartupInfo, sched_control: u64) -> !
         syscall::thread_exit();
     };
     let _ = BOOT.set(boot);
-    start_receive_threads(l, startup.self_cspace, sched_control);
+    start_receive_threads(&mut held, startup.self_cspace, sched_control);
     drop(held);
     let Some(boot) = BOOT.get()
     else
@@ -8162,14 +8163,24 @@ fn main(startup: &StartupInfo, sched_control: u64) -> !
 /// the main thread once, before the other receive threads start.
 static BOOT: Once<InitBootstrap> = Once::new();
 
-/// Receive threads serving memmgr's endpoint, the main thread included; read
-/// for the `CSpace` mark ([`cspace_low_water`]).
+/// Receive threads serving memmgr's endpoint, the main thread included: each
+/// thread to start counted before the first starts, less each that fails to
+/// ([`start_receive_threads`]), so every turn reads the final count; read for
+/// the `CSpace` mark ([`cspace_low_water`]) and the cache bound
+/// ([`refill_due`]).
 static RECEIVE_THREADS: AtomicU64 = AtomicU64::new(1);
 
-/// Start a receive thread for each CPU but CPU 0, whose is the main thread
-/// ([`start_receive_thread`]). A CPU whose thread cannot be started is
-/// served by the others: every thread receives on the one endpoint.
-fn start_receive_threads(l: &mut MemLedger, self_cspace: u64, sched: u64)
+/// Start a receive thread for each CPU but CPU 0, whose is the main thread,
+/// each made under `held`, in a section of its own
+/// ([`make_receive_thread`]), and started with G released
+/// ([`release_for`]) (services/memmgr/docs/memory-pool.md § Receive
+/// threads). The first release ends the main thread's startup hold, so no
+/// thread under the run limit waits on that hold, which the limit does not
+/// bound; a started thread waits on G only for sections a turn's bounds
+/// hold, another thread's turn or the making of one thread. A CPU whose
+/// thread cannot be started is served by the others: every thread receives
+/// on the one endpoint.
+fn start_receive_threads(held: &mut Held, self_cspace: u64, sched: u64)
 {
     let cpus = syscall::system_info(syscall_abi::SystemInfoType::CpuCount as u64).unwrap_or(1);
     let Ok(thread_bytes) =
@@ -8183,16 +8194,20 @@ fn start_receive_threads(l: &mut MemLedger, self_cspace: u64, sched: u64)
     {
         return;
     };
-    for cpu in 1..cpus.min(THREAD_SLOTS)
+    let threads = cpus.min(THREAD_SLOTS);
+    RECEIVE_THREADS.store(threads.max(1), Ordering::Relaxed);
+    for cpu in 1..threads
     {
-        if start_receive_thread(l, self_cspace, sched, cpu, thread_pages)
+        let started = make_receive_thread(held, self_cspace, sched, cpu, thread_pages)
+            .is_some_and(|thread| release_for(held, || syscall::thread_start(thread).is_ok()));
+        if !started
         {
-            RECEIVE_THREADS.fetch_add(1, Ordering::Relaxed);
+            RECEIVE_THREADS.fetch_sub(1, Ordering::Relaxed);
         }
     }
 }
 
-/// Start the receive thread of CPU `cpu`, below the zone's slot count, in
+/// Make the receive thread of CPU `cpu`, below the zone's slot count, in
 /// its slot of the receive-thread zone ([`THREAD_ZONE_VA`]): a run of
 /// `thread_pages` pages from the pool retyped into the thread, at
 /// `ipc::sched_policy::MEMMGR_PRIORITY` under memmgr's `SchedControl` cap
@@ -8202,31 +8217,25 @@ fn start_receive_threads(l: &mut MemLedger, self_cspace: u64, sched: u64)
 /// The runs leave the pool for good and stay in `pool_total` as memmgr's
 /// metadata. The thread runs under [`RUN_LIMIT_TICKS`] from its start, and
 /// has no fault handler: its fault, its run limit's included, like any exit
-/// of a receive thread, ends memmgr. `false` when it cannot start.
-fn start_receive_thread(
+/// of a receive thread, ends memmgr. Returns the thread, configured and not
+/// started; `None` when it cannot be made.
+fn make_receive_thread(
     l: &mut MemLedger,
     self_cspace: u64,
     sched: u64,
     cpu: u64,
     thread_pages: u32,
-) -> bool
+) -> Option<u64>
 {
-    let Ok(cpu_id) = u32::try_from(cpu)
-    else
-    {
-        return false;
-    };
+    let cpu_id = u32::try_from(cpu).ok()?;
     let slot = THREAD_ZONE_VA.saturating_add(cpu.saturating_mul(THREAD_SLOT_PAGES * PAGE_SIZE));
     let stack = slot.saturating_add(PAGE_SIZE);
     let top = stack.saturating_add(RECEIVE_STACK_PAGES * PAGE_SIZE);
     let ipc_page = slot.saturating_add(IPC_PAGE_OFFSET * PAGE_SIZE);
-    let Ok(grant) = u32::try_from(RECEIVE_RUN_PAGES)
+    let grant = u32::try_from(RECEIVE_RUN_PAGES)
         .map_err(|_| memmgr_errors::QUOTA)
         .and_then(|pages| select(l, pages, Fit::Contiguous))
-    else
-    {
-        return false;
-    };
+        .ok()?;
     let (run, run_pages, phys) = grant.entries[0];
     // SAFETY: the stack and the IPC page lie in CPU `cpu`'s slot of the
     // receive-thread zone, which nothing maps before this thread's start.
@@ -8237,22 +8246,15 @@ fn start_receive_thread(
         // SAFETY: as above; the slot holds nothing memmgr runs on yet.
         let _ = unsafe { syscall::mem_unmap(self_aspace(), stack, RECEIVE_STACK_PAGES) };
         return_taken(l, run, run_pages, phys);
-        return false;
+        return None;
     }
     l.add_own_pages(u64::from(run_pages));
-    if map_chunk_space(l, cpu).is_none()
-    {
-        return false;
-    }
+    map_chunk_space(l, cpu)?;
     if cspace_short(self_cspace)
     {
         top_up_cspace(l, self_cspace);
     }
-    let Ok(grant) = select(l, thread_pages, Fit::Contiguous)
-    else
-    {
-        return false;
-    };
+    let grant = select(l, thread_pages, Fit::Contiguous).ok()?;
     let (outer, taken, phys) = grant.entries[0];
     let Ok(thread) = syscall::cap_create_thread(
         outer,
@@ -8264,7 +8266,7 @@ fn start_receive_thread(
     else
     {
         return_taken(l, outer, taken, phys);
-        return false;
+        return None;
     };
     // The thread holds its own reference on the run, which leaves the pool.
     l.add_own_pages(u64::from(taken));
@@ -8273,7 +8275,7 @@ fn start_receive_thread(
     if syscall::thread_set_affinity(thread, cpu_id).is_err()
     {
         let _ = syscall::cap_delete(thread);
-        return false;
+        return None;
     }
     // SAFETY: `receive_entry` is an `extern "C" fn(u64) -> !` that never
     // returns; `top` tops the stack mapped above, which nothing else uses; no
@@ -8281,7 +8283,7 @@ fn start_receive_thread(
     let configured = unsafe {
         syscall::thread_configure(thread, receive_entry as *const () as u64, top, ipc_page)
     };
-    configured.is_ok() && set_run_limit(thread, sched) && syscall::thread_start(thread).is_ok()
+    (configured.is_ok() && set_run_limit(thread, sched)).then_some(thread)
 }
 
 /// The timer ticks a memmgr thread may run between two syscalls that reset

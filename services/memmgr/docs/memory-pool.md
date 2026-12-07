@@ -945,18 +945,22 @@ handler resolves, and its end is memmgr's death and system death
 ([docs/supervision.md § Core Set and System
 Death](../../../docs/supervision.md#core-set-and-system-death)). Every turn ends in a receive, which
 resets the count, and the worker's wait resets it too; a spin on G or on a stripe counts, so a
-deadlock faults every spinner. A hold of G for a turn's bookkeeping lasts a few milliseconds, and a
-grant's zero, which no other memmgr thread waits on, about a second at `GRANT_REPLY_PAGES`
-([docs/limits.md](../../../docs/limits.md#memmgr) § memmgr). Every other stretch under G is held to
-a batch, a span or an index: a run joins the pool's ordered index in O(log P), merged with its
-neighbours there; a teardown runs in batches of `TEARDOWN_STEPS`, and a region's unmap and cut in
-spans of `REGION_SPAN_CHUNKS`; a grant is found by its region id through the grant index; a size
-class's walk and a record's lists are bounded or indexed; a walk of a budget chain (a charge, its
-admission and a fault's reservation, a resident count, a reclaim rate or floor, a limit event, the
-free of a chain) visits at most `MAX_NODE_DEPTH` (256) nodes (§ Distribution policy), reading at
-most 8 slots a node, so an eviction slice's 512 rate walks read at most about 655 000 slots, about
-7 ms at an assumed 10 ns a slot; a seal maps nothing, and an object's retire unmaps nothing
-([Memory objects](#memory-objects)).
+deadlock faults every spinner. The main thread's startup hold, the ingest and the boot records, is
+the one hold of G no bound below covers, since the pool's size sets its length, and no thread under
+the limit waits on it: the compression worker takes no G, and the other receive threads start only
+once it has ended, each made in a section of its own, its runs' selection and maps and its creation
+([Receive threads](#receive-threads)). A hold of G for a turn's bookkeeping lasts a few
+milliseconds, and a grant's zero, which no other memmgr thread waits on, about a second at
+`GRANT_REPLY_PAGES` ([docs/limits.md](../../../docs/limits.md#memmgr) § memmgr). Every other stretch
+under G is held to a batch, a span or an index: a run joins the pool's ordered index in O(log P),
+merged with its neighbours there; a teardown runs in batches of `TEARDOWN_STEPS`, and a region's
+unmap and cut in spans of `REGION_SPAN_CHUNKS`; a grant is found by its region id through the grant
+index; a size class's walk and a record's lists are bounded or indexed; a walk of a budget chain (a
+charge, its admission and a fault's reservation, a resident count, a reclaim rate or floor, a limit
+event, the free of a chain) visits at most `MAX_NODE_DEPTH` (256) nodes (§ Distribution policy),
+reading at most 8 slots a node, so an eviction slice's 512 rate walks read at most about 655 000
+slots, about 7 ms at an assumed 10 ns a slot; a seal maps nothing, and an object's retire unmaps
+nothing ([Memory objects](#memory-objects)).
 
 ---
 
@@ -1063,7 +1067,11 @@ of [IPC Design](../../../docs/ipc-design.md) § Multi-threaded servers in its ow
 thread, which init creates, is CPU 0's receive thread, hard-affine to CPU 0
 (`SYS_THREAD_SET_AFFINITY`). Once its startup is done, it starts one more for each other CPU the
 kernel reports (`SystemInfoType::CpuCount`), each in that CPU's slot of the receive-thread zone
-(`THREAD_ZONE_VA`, a 128 KiB slot per CPU up to `MAX_CPUS`):
+(`THREAD_ZONE_VA`, a 128 KiB slot per CPU up to `MAX_CPUS`). It makes each thread under G, in a
+section of its own, and starts it with G released, so the hold of its startup, the ingest and the
+boot records, ends before any other receive thread runs, and a started thread finds G held by the
+main thread only for the making of one more ([Concurrency](#concurrency), Run limit). Each thread
+has:
 
 - a thread retyped from a pool run at `MEMMGR_PRIORITY` under memmgr's `SchedControl` cap, and
   hard-affine to its CPU;

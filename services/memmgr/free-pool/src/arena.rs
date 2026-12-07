@@ -59,9 +59,10 @@ pub struct FrameDesc
     /// region's record or of its memory object.
     pub charge: NodeIdx,
     /// [`OWN_CAP`] for a frame whose cap covers its pages alone; else the
-    /// offset in pages of its first page in the run of its superpage window,
-    /// whose cap `cap_slot` is (`services/memmgr/docs/memory-pool.md` §
-    /// Superpage windows).
+    /// slot of the record of its superpage window ([`Node::Reserve`]), whose
+    /// run `W` the cap `cap_slot` is, the frame being one whole chunk of the
+    /// window at its offset in `W` ([`FrameDesc::cap_offset`];
+    /// `services/memmgr/docs/memory-pool.md` § Superpage windows).
     pub window: u32,
 }
 
@@ -89,18 +90,30 @@ impl FrameDesc
     }
 
     /// The offset in pages of the frame's first page in its cap: `0` for a
-    /// frame on a cap of its own.
+    /// frame on a cap of its own. A frame on its window's run `W` backs one
+    /// whole chunk of a window at a [`crate::SUPERPAGE_BYTES`]-aligned
+    /// address, and `W` lies at an aligned physical address, so its offset
+    /// in `W` is its address's in the window.
     #[must_use]
     pub fn cap_offset(&self) -> u64
     {
         if self.in_window()
         {
-            u64::from(self.window)
+            (self.va % crate::SUPERPAGE_BYTES) / crate::PAGE_SIZE
         }
         else
         {
             0
         }
+    }
+
+    /// The slot of the record of the superpage window whose run the frame
+    /// lies on ([`FrameDesc::window`]); `None` for a frame on a cap of its
+    /// own.
+    #[must_use]
+    pub fn window_record(&self) -> Option<NodeIdx>
+    {
+        self.in_window().then_some(NodeIdx::from(self.window))
     }
 }
 
@@ -949,6 +962,7 @@ const _: () = assert!(size_of::<BadgeLink>() <= size_of::<ProcessRecord>());
 const _: () = assert!(size_of::<PooledRun>() <= size_of::<ProcessRecord>());
 const _: () = assert!(size_of::<CacheNode>() <= size_of::<ProcessRecord>());
 const _: () = assert!(size_of::<BudgetCells>() <= size_of::<ProcessRecord>());
+const _: () = assert!(size_of::<ReserveNode>() <= size_of::<ProcessRecord>());
 
 /// A receive thread's cache of free demand-chunk runs
 /// (`services/memmgr/docs/memory-pool.md` § Per-CPU caches): its runs, each
@@ -970,10 +984,11 @@ pub struct CacheNode
 /// its first chunk, `W`'s cap and physical base, and which of its chunks no
 /// frame record holds on `W`. The record lives exactly as long as `W` is
 /// memmgr's: from the fault that opens the window until `W` goes back to the
-/// pool whole or is split ([`crate::Ledger::release_window`]). A reserved
-/// chunk's entry ([`crate::chunk::ChunkState::Reserved`]) names this slot; a
-/// chunk held on `W` names `W` through its frame record
-/// ([`FrameDesc::window`]). A record with a chunk free in `W` is chained
+/// pool whole or a demotion splits every chunk off it
+/// ([`crate::Ledger::demote_window`]). A reserved chunk's entry
+/// ([`crate::chunk::ChunkState::Reserved`]) names this slot, and so does
+/// the frame record of a chunk held on `W` ([`FrameDesc::window`]). A
+/// record with a chunk reserved in `W` is chained
 /// through its own slot's `next` link from the free pool
 /// ([`crate::FreePool`]), oldest first, `prev` linking back, so a release
 /// reaches it and unlinks it in one step.
@@ -992,12 +1007,18 @@ pub struct ReserveNode
     /// bit `i` for its chunk `i`, whose parts of `W` no frame record holds:
     /// their pages are the window's in the pool's reserved pages.
     pub free: u32,
+    /// The number of chunks whose parts of `W` a frame record holds
+    /// ([`FrameDesc::window`]). A chunk of the window that `W` covers,
+    /// neither reserved nor held, is a part no owner holds, which goes back
+    /// to the pool with `W` or at its window's demotion.
+    pub held: u8,
     /// The chunks of the window, from its first, that `W` still covers:
-    /// [`crate::SUPERPAGE_CHUNKS`] until a release splits the chunks above
-    /// off one by one ([`crate::Ledger::release_window`]).
+    /// [`crate::SUPERPAGE_CHUNKS`] until a demotion splits the chunks above
+    /// off ([`crate::Ledger::demote_window`]).
     pub span: u8,
-    /// The record is on the pool's chain. A record whose last free chunk a
-    /// shared fault took stays on it until an exclusive hold prunes it
+    /// The record is on the pool's chain, which holds the records of windows
+    /// with a reserved chunk. A record whose last reserved chunk a shared
+    /// fault took stays on it until an exclusive hold prunes it
     /// ([`crate::FreePool::prune_filled`]).
     pub chained: bool,
     /// The record before this one on the chain; [`NODE_NULL`] for the first

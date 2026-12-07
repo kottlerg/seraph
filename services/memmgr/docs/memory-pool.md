@@ -1088,11 +1088,14 @@ stretch is the window's run `W`, kept whole under its one cap (`Ledger::reserve_
 faulting chunk is backed by its part of `W`, a frame record on `W`'s cap at the chunk's offset in it
 (`FrameDesc::window`), which memmgr zeroes, fills and maps by that offset; every other chunk of the
 window becomes `Reserved` on the window's record (`Node::Reserve`), in one walk of the chunk table,
-and the record's mask holds the window's chunks still reserved. A later fault on a reserved chunk
-takes the chunk's part of `W` (`Ledger::take_reserved_chunk`): the chunk leaves the mask and is
-backed with its part through the same record path as a run popped from a cache. Neither the open nor
-a take splits `W`, so a window its process fills whole at `NORMAL` is backed by one aligned run
-under one cap, and the map of its last chunk makes it one large leaf.
+and the record's mask holds the window's chunks still reserved. The record lives as long as `W`: it
+names `W`'s cap, base and span, the chunks reserved, and the count of chunks a frame record holds on
+`W`, each such frame record naming the record (`FrameDesc::window`), and it is on the pool's chain
+of windows while a chunk is reserved. A later fault on a reserved chunk takes the chunk's part of
+`W` (`Ledger::take_reserved_chunk`): the chunk leaves the mask and is backed with its part through
+the same record path as a run popped from a cache. Neither the open nor a take splits `W`, so a
+window its process fills whole at `NORMAL` is backed by one aligned run under one cap, and the map
+of its last chunk makes it one large leaf.
 
 The window opens under the fault's exclusive hold of G: the shared path sends a fault that would
 open one to an exclusive hold, read first from the chunks its fault window read, so a fault in a
@@ -1100,15 +1103,16 @@ window its process has begun to fill walks no table for it (`Ledger::window_open
 reserved chunk takes its part under the shared hold, at `NORMAL`, its admission the cached run's and
 its frame record from the thread's slot cache (`Ledger::take_reserved_shared`;
 [Concurrency](#concurrency)), the take of the window's last reserved chunk included: that take
-leaves the record, which then holds nothing, chained for the next exclusive holder to unchain and
-free (`FreePool::prune_filled`), since only an exclusive holder walks or writes the pool's chain of
-windows. A stream's further chunk that is reserved is taken so too, and one in the next window,
-when that window would open, sends the fault to an exclusive hold, which opens the window from that
-chunk ([Demand faults](#demand-faults)), so a stream opens each window it crosses. Three faults on a
-window take the exclusive hold: the one that opens it, one whose stream reaches into it while it
-would open, and one on part of a reserved chunk or below `NORMAL`, which releases it (below). When
-the pool holds no aligned stretch, or the arena cannot hold the window's records, the fault is
-backed as any other and the window stays as it was.
+leaves the record, which then reserves no chunk, chained for the next exclusive holder to unchain at
+the end of its turn (`FreePool::prune_filled`), since only an exclusive holder walks or writes the
+pool's chain of windows. A stream's further chunk that is reserved is taken so too, and one in the
+next window, when that window would open, sends the fault to an exclusive hold, which opens the
+window from that chunk ([Demand faults](#demand-faults)), so a stream opens each window it crosses.
+Three faults on a window take the exclusive hold: the one that opens it, one whose stream reaches
+into it while it would open, and one on part of a reserved chunk or below `NORMAL`, which releases
+it (below). When the pool holds no aligned stretch, or the arena cannot hold the window's records or
+holds its record in a slot past the 32 bits a frame record names it in, the fault is backed as any
+other and the window stays as it was.
 
 **Accounting.** A reserved chunk's part of `W` is free: mapped nowhere, charged to no budget node,
 its pages counted in the pool's free pages (`QUERY_POOL_STATUS` `data[3]`) and, as `data[51]`, in
@@ -1116,8 +1120,9 @@ its reserved pages, and reachable by every selection, since a selection that com
 reservations before it fails (below). The admissions and the pressure level read it as free, as they
 read a cached run, so a reservation moves no identity of [`ipc-interface.md`](ipc-interface.md) §
 Label 6. `data[52]` counts the windows reserved, and `data[53]` the windows filled: the take of a
-window's last reserved chunk counts it, with one atomic add under either hold
-(`FreePool::count_window_filled`), and every chunk of such a window was backed from its one run.
+window's last reserved chunk counts it when every chunk of the window is held on `W`, with one
+atomic add under either hold (`FreePool::count_window_filled`), so every chunk of such a window was
+backed from its one run.
 
 **Demotion.** A chunk's part leaves `W` only through its window's demotion
 (`Ledger::demote_window`), which a path makes before a chunk's run goes anywhere but back to the
@@ -1125,17 +1130,19 @@ window: an eviction (`evict::begin`), a fault's undo whose unmap failed, and eve
 window (below). It cuts `W` from the top with `SYS_MEMORY_SPLIT` at the edges of each chunk a frame
 record holds on it: each such chunk's record moves to the cap of its own part, at offset 0, and each
 run of reserved chunks between them goes to the pool as one free run, their entries unbacked; once
-no chunk below is held, what is left of `W` goes back whole, with no split, and the record is
-closed. A window with no chunk held goes back whole, with no split. The kernel counts a Memory
-object's mappings per frame ([core/kernel/docs/syscalls.md](../../../core/kernel/docs/syscalls.md) §
-`SYS_CAP_INFO`, `CAP_INFO_MEMORY_MAPPINGS`), so a part split off a mapped `W` keeps the mappings of
-its frames, and a live window demotes. A demotion is refused, changing nothing, while a chunk held
-on `W` other than the departing one is pinned, a fault's fill or map of it in flight on `W`'s cap:
-an eviction then passes over the chunk, which stays resident. A split the kernel refuses stops the
-demotion there: the chunks below it stay on `W`, which the record keeps (`ReserveNode::span`), or,
-with none of them reserved, the frame records of the chunks held on it. A fault that backed a chunk
-from its window and mapped nothing gives the chunk back to its window, reserved again, its record
-made afresh when the take closed it (`Ledger::return_window_chunk`), so the chunk's part never
+no chunk below is held, what is left of `W` goes back whole, with no split, the parts of chunks no
+owner holds with it, and the record is closed. A window with no chunk held goes back whole, with no
+split. The kernel counts a Memory object's mappings per frame
+([core/kernel/docs/syscalls.md](../../../core/kernel/docs/syscalls.md) § `SYS_CAP_INFO`,
+`CAP_INFO_MEMORY_MAPPINGS`), so a part split off a mapped `W` keeps the mappings of its frames, and
+a live window demotes. A demotion is refused, changing nothing, while a chunk held on `W` other than
+the departing one is pinned, a fault's fill or map of it in flight on `W`'s cap: an eviction then
+passes over the chunk, which stays resident. A split the kernel refuses stops the demotion there:
+the chunks below it stay on `W`, which the record keeps (`ReserveNode::span`), off the chain while
+none of them is reserved. A fault that backed a chunk from its window and mapped nothing gives the
+chunk back to its window, reserved again on its record (`Ledger::return_window_chunk`); a chunk
+whose entry no longer allows that, a page of it backed meanwhile, leaves its part on `W` to no
+owner, and `W` goes back whole once nothing else holds a part of it. So the chunk's part never
 leaves `W`.
 
 **Release.** Every path but the chunk's own fault on the whole chunk releases a window before it
@@ -1146,20 +1153,22 @@ reserved (`Ledger::select_releasing`), after it drains the caches and before it 
 deferred runs ([Reclamation](#reclamation)), so no reservation fails an allocation, a refill or an
 admission the pool could meet with it released. The window records are chained oldest first, so a
 release reaches the window whose reservations stood longest, the one its process touches least. A
-window whose demotion stops, a chunk on its run pinned or a split refused, ends the pass.
+window whose release stops with a chunk still reserved, a chunk on its run pinned or a split
+refused, moves to the end of the chain and the pass goes on, each window on the chain looked at once
+at most, so one such window never keeps the others' reservations.
 
 **Retirement.** A discard, and a cut of `UNREGISTER_REGION` or of the process's teardown, first
 demote each window that straddles an end of its range (`Ledger::release_window_across`), so the walk
 of the chunk table that follows retires whole windows alone. The walk hands each chunk of a window
 it reaches, held on `W` or reserved, to the window's retirement (`WindowRetire`), the held chunks'
-charge released as any retired run's is, and once every chunk on `W` is handed, `W` goes back to the
-pool whole, with no split, in the slot of the window's record or of a held chunk's frame record:
-deferred, charged to no node, while a page of it is still mapped, as any retired run is. A
-teardown's cut stops at the bottom of a window, never inside one. No fault of the process runs
-beside its discard, cut or teardown, which hold its stripe, so the demotion at an end is refused
-only by a split the kernel refuses; the walk then hands part of a window, the parts of the chunks
-handed stay on `W`, out of circulation and counted in `pool_total`, until the window's next demotion
-gives them to the pool, and the record keeps the chunks still reserved alone, closed when none is.
+charge released as any retired run's is, and once nothing holds a part of `W`, it goes back to the
+pool whole, with no split, in the slot of the window's record: deferred, charged to no node, while a
+page of it is still mapped, as any retired run is. A teardown's cut stops at the bottom of a window,
+never inside one. No fault of the process runs beside its discard, cut or teardown, which hold its
+stripe, so the demotion at an end is refused only by a split the kernel refuses; the walk then hands
+part of a window, the parts of the chunks handed stay on `W`, out of circulation and counted in
+`pool_total`, the record naming the chunks still held or reserved, until `W` goes back with its last
+holder, at the window's retirement or its next demotion.
 
 **Pressure.** Below `NORMAL` memmgr opens no window and completes none: a fault on a reserved chunk
 releases its window and is backed as any other, so no window is made one large leaf while memory is

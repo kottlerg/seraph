@@ -10,26 +10,27 @@
 //! A fault that opens a window takes one free run `W` of [`SUPERPAGE_PAGES`]
 //! pages starting at a [`SUPERPAGE_BYTES`]-aligned physical address
 //! ([`FreePool::take_superpage`]) and keeps it whole, under one cap, for the
-//! life of the window: the window's record ([`Node::Reserve`]) holds `W`
-//! and the mask of its chunks no frame record holds on it. A fault on a
-//! chunk of the window backs the chunk with its part of `W`, named by `W`'s
-//! cap and the part's offset ([`crate::arena::FrameDesc::window`]), and
-//! clears the chunk's bit, with no split; a chunk that leaves sets it again.
-//! So a window its process fills whole is one aligned run, which the kernel
-//! maps with one large leaf. `W` goes back to the pool whole once every chunk
-//! is free in it, and is split only by the release of a window some of whose
-//! chunks are still held ([`crate::Ledger::release_window`]).
+//! life of the window: the window's record ([`Node::Reserve`]) holds `W`,
+//! the mask of its reserved chunks and the count of the chunks a frame record
+//! holds on it. A fault on a reserved chunk backs the chunk with its part of
+//! `W`, on `W`'s cap at the part's offset, its frame record naming the
+//! window's ([`crate::arena::FrameDesc::window`]), and clears the chunk's
+//! bit, with no split; a chunk given back to its window sets it again. So a
+//! window its process fills whole is one aligned run, which the kernel maps
+//! with one large leaf. `W` goes back to the pool whole once nothing holds a
+//! part of it, and is split only by a demotion, before a chunk's run leaves
+//! the window alone ([`crate::Ledger::demote_window`]).
 //!
 //! The pages of a window's free chunks are free: mapped nowhere, charged to
 //! no budget node, and counted in the free and the selectable pages, as a
 //! cached run is ([`FreePool::reserved_pages`]). Every selection that comes
 //! up short releases windows to the pool, the oldest first
 //! ([`FreePool::oldest_window`]), before it reports short, so a window never
-//! fails a request the pool could meet. The records of windows with a free
-//! chunk are chained from the pool in the order they were opened, each
-//! linking back through [`ReserveNode::prev`], so a release unlinks one in
-//! one step; a shared fault that takes a window's last free chunk leaves its
-//! record on the chain for an exclusive hold to prune
+//! fails a request the pool could meet. The records of windows with a
+//! reserved chunk are chained from the pool in the order they were opened,
+//! each linking back through [`ReserveNode::prev`], so a release unlinks one
+//! in one step; a shared fault that takes a window's last reserved chunk
+//! leaves its record on the chain for the next exclusive turn to prune
 //! ([`FreePool::prune_filled`]).
 
 use core::sync::atomic::Ordering;
@@ -177,8 +178,9 @@ impl FreePool
 
     /// Open the record of a superpage window of the region whose slot is
     /// `reg` on the run `window` ([`FreePool::take_superpage`]), `first`
-    /// being the index in the region of its first chunk and `free` its chunks
-    /// no frame holds ([`ReserveNode::free`]), at the end of the chain, and
+    /// being the index in the region of its first chunk and `free` its
+    /// reserved chunks ([`ReserveNode::free`]), every other chunk held by the
+    /// faulting one's frame record, at the end of the chain, and
     /// count it opened ([`FreePool::window_counts`]) and its free chunks'
     /// pages reserved ([`FreePool::add_reserved`]). `None`, changing nothing,
     /// when the arena has no free slot.
@@ -196,6 +198,8 @@ impl FreePool
             cap_slot: window.cap_slot,
             phys_base: window.phys_base,
             free,
+            // The faulting chunk is the one chunk not reserved.
+            held: 1,
             span: crate::SUPERPAGE_SPAN,
             chained: false,
             prev: NODE_NULL,
@@ -232,6 +236,14 @@ impl FreePool
             arena.set_next(self.windows_tail, w);
         }
         self.windows_tail = w;
+        self.windows_chained = self.windows_chained.saturating_add(1);
+    }
+
+    /// The window records on the chain ([`FreePool::chain`]).
+    #[must_use]
+    pub const fn chained_windows(&self) -> u64
+    {
+        self.windows_chained
     }
 
     /// Unlink the record `w` from the chain when it is on it; the record
@@ -265,6 +277,7 @@ impl FreePool
         record.chained = false;
         arena.set_node(w, Node::Reserve(record));
         arena.set_next(w, NODE_NULL);
+        self.windows_chained = self.windows_chained.saturating_sub(1);
     }
 
     /// Count `pages`, of chunks free in their windows' runs, in the reserved
@@ -339,8 +352,8 @@ impl FreePool
         pages
     }
 
-    /// Close the record `w` of a window none of whose chunks is reserved any
-    /// more: off the chain, its slot freed. It holds no page then.
+    /// Close the record `w` of a window none of whose run is left: off the
+    /// chain, its slot freed.
     pub fn close_window<S: SlotStore>(&mut self, arena: &mut Arena<S>, w: NodeIdx)
     {
         if window_record(arena, w).is_some()
@@ -351,21 +364,19 @@ impl FreePool
     }
 
     /// Count a superpage window filled: a fault took its last reserved chunk,
-    /// so every chunk of it is backed by its one aligned run. A fault with
-    /// the ledger lock held shared counts it too, so the count is atomic
-    /// ([`FreePool::count_window_filled_shared`]).
+    /// and every chunk of it is backed by its one aligned run. A fault with
+    /// the ledger lock held shared counts it too, so the count is atomic.
     pub fn count_window_filled(&self)
     {
         self.windows_filled.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// [`FreePool::count_window_filled`] for a fault with the ledger lock held
-    /// shared, which leaves the window's record, holding no page now, on the
-    /// chain for the next exclusive holder to close
+    /// Note that a fault with the ledger lock held shared took a window's
+    /// last reserved chunk: the window's record stays on the chain, which
+    /// only an exclusive holder writes, for the next to unlink
     /// ([`FreePool::prune_filled`]).
-    pub fn count_window_filled_shared(&self)
+    pub fn note_shared_last_take(&self)
     {
-        self.count_window_filled();
         self.filled_pending.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -380,9 +391,11 @@ impl FreePool
         )
     }
 
-    /// Close each record on the chain a fault with the ledger lock held shared
-    /// left with no reserved chunk ([`FreePool::count_window_filled`]): a walk
-    /// of the chain, only when such a fault came since the last prune.
+    /// Unlink from the chain each record a fault with the ledger lock held
+    /// shared left with no reserved chunk ([`FreePool::note_shared_last_take`]):
+    /// a walk of the chain, only when such a fault came since the last prune.
+    /// Each exclusive turn calls it, so the chain holds the records of windows
+    /// with a reserved chunk and those of the windows filled since.
     pub fn prune_filled<S: SlotStore>(&mut self, arena: &mut Arena<S>)
     {
         if *self.filled_pending.get_mut() == 0
@@ -396,7 +409,7 @@ impl FreePool
             let next = arena.get(at).next;
             if record.free == 0
             {
-                self.close_window(arena, at);
+                self.unchain(arena, at);
             }
             at = next;
         }
@@ -621,11 +634,11 @@ mod tests
     }
 
     // A fault with the ledger lock held shared that takes a window's last
-    // reserved chunk counts the window filled at once and leaves its record,
-    // which holds no page, on the chain; the next exclusive holder's prune
-    // closes it, and the oldest window skips it meanwhile.
+    // reserved chunk leaves its record, which reserves no chunk, on the chain;
+    // the next exclusive holder's prune unlinks it, the record staying for
+    // its window's run, and the oldest window skips it meanwhile.
     #[test]
-    fn a_shared_fill_counts_once_and_leaves_its_record_to_the_prune()
+    fn a_shared_fill_leaves_its_record_to_the_prune_which_unlinks_it()
     {
         let mut a = arena();
         let mut pool = FreePool::new(merge_none);
@@ -637,18 +650,18 @@ mod tests
             .unwrap();
         let record = window_record(&a, filled).unwrap();
         a.set_node(filled, Node::Reserve(ReserveNode { free: 0, ..record }));
-        pool.count_window_filled_shared();
-        assert_eq!(pool.window_counts(), (2, 1));
+        pool.note_shared_last_take();
+        assert_eq!(pool.chained_windows(), 2);
         assert_eq!(pool.oldest_window(&a).map(|(w, _)| w), Some(open));
-        assert!(window_record(&a, filled).is_some());
         let slots = a.free_count();
         pool.prune_filled(&mut a);
-        assert!(window_record(&a, filled).is_none());
-        assert_eq!(a.free_count(), slots + 1);
+        assert!(!window_record(&a, filled).unwrap().chained);
+        assert_eq!(a.free_count(), slots);
+        assert_eq!(pool.chained_windows(), 1);
         assert_eq!(pool.oldest_window(&a).map(|(w, _)| w), Some(open));
-        // A prune with no shared fill since walks nothing and closes nothing.
+        // A prune with no shared fill since walks nothing.
         pool.prune_filled(&mut a);
-        assert!(window_record(&a, open).is_some());
-        assert_eq!(pool.window_counts(), (2, 1));
+        assert!(window_record(&a, open).unwrap().chained);
+        assert_eq!(pool.chained_windows(), 1);
     }
 }

@@ -361,6 +361,8 @@ pub struct FreePool
     windows: NodeIdx,
     /// The last window record, the newest; [`NODE_NULL`] with `windows`.
     windows_tail: NodeIdx,
+    /// The records on the chain from `windows` ([`FreePool::chained_windows`]).
+    windows_chained: u64,
     /// The windows reserved so far ([`FreePool::window_counts`]).
     windows_opened: u64,
     /// The windows whose last reserved chunk a fault took, each then backed
@@ -466,6 +468,7 @@ impl FreePool
             reserved: AtomicU64::new(0),
             windows: NODE_NULL,
             windows_tail: NODE_NULL,
+            windows_chained: 0,
             windows_opened: 0,
             windows_filled: AtomicU64::new(0),
             filled_pending: AtomicU64::new(0),

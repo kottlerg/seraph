@@ -4226,18 +4226,12 @@ fn run_frame(run: FreeRun, pages: u32) -> FrameDesc
 /// its superpage window's run `W` to its window, the chunk reserved again
 /// ([`free_pool::Ledger::return_window_chunk`];
 /// services/memmgr/docs/memory-pool.md § Superpage windows), any other run
-/// to the pool. A window whose record the take closed needs a slot to
-/// record it again; with none to be had the chunk's part of `W` stays owned
-/// and counted in `pool_total` but out of circulation, until the window's
-/// other chunks retire.
+/// to the pool.
 fn give_back_run(l: &mut MemLedger, reg: NodeIdx, frame: &FrameDesc)
 {
     if frame.in_window()
     {
-        if ensure_slots(l, 1)
-        {
-            let _ = l.return_window_chunk(reg, frame);
-        }
+        let _ = l.return_window_chunk(reg, frame);
         return;
     }
     insert_run(
@@ -6473,6 +6467,10 @@ fn signal_pressure(held: &mut Held, answer: &mut Answer)
         now = held.pressure_state(last, pool_total_pages());
     }
     let l: &mut MemLedger = held;
+    // The records of windows a shared fault filled leave the chain of
+    // windows with a reserved chunk, which only an exclusive holder writes
+    // (services/memmgr/docs/memory-pool.md § Superpage windows).
+    l.pool.prune_filled(&mut l.arena);
     // Below NORMAL the cached runs go back to the pool, where every
     // selection reaches them (§ Per-CPU caches), and so do the runs reserved
     // for superpage windows' chunks (§ Superpage windows), [`RELEASE_WINDOWS`]

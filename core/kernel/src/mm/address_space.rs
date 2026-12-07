@@ -2012,11 +2012,13 @@ impl AddressSpace
     /// CPU that runs it, paging-structure caches included, before the
     /// replaced tables' A and D are folded into their large leaves and the
     /// tables go onto `aso`'s demotion stack. A window not yet filled costs a
-    /// descent and at most two entry reads.
+    /// descent and at most two entry reads. The caller chooses the range, so
+    /// this CPU takes its pending interrupts between two holds
+    /// (`cap::object::interrupt_window`).
     ///
     /// # Safety
     /// `[lo, hi)` must lie in the user half, and `aso` must wrap *this*
-    /// `AddressSpace`. The caller holds no `pt_lock`.
+    /// `AddressSpace`. The caller holds no lock.
     #[cfg(not(test))]
     pub unsafe fn promote_windows(
         &self,
@@ -2070,6 +2072,13 @@ impl AddressSpace
             crate::percpu::preempt_enable();
             // Bounded by the windows of the user half.
             promoted = promoted.saturating_add(count);
+            // The caller chose the range, so this CPU takes its pending
+            // interrupts between two holds; no lock is held here (the
+            // caller holds no pt_lock, contract).
+            if window < hi
+            {
+                crate::cap::object::interrupt_window();
+            }
         }
         promoted
     }

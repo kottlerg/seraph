@@ -633,18 +633,21 @@ range unsafe, so no exclusion is kept per model. The leaf table came from the sp
 tables never promote.
 
 **Trigger.** `SYS_MEM_MAP` runs `AddressSpace::promote_windows` over its range once it has mapped
-every page, when the call's VA and frame are congruent modulo 2 MiB: a call's pages share one
-offset, so one compare spares every other call the walk. `SYS_MEM_PROTECT` runs it after its last
-page, over the windows of the pages whose protect found the window possibly one translation: a 4 KiB
-leaf whose frame is congruent with its VA modulo 2 MiB, in a pooled leaf table whose first and last
-entries are present, which the protect's own walk reads. A window filled across calls promotes when
-the call that completes it runs. For each window the check descends to the leaf table and reads its
-first and last entries before the rest, since a window filled in ascending or descending order
-completes at one of them: a window not yet filled costs a descent and at most two entry reads, and a
-full one that is not one translation is read up to its first entry that differs.
+every page and released the Memory object's read lock and the frame pins, when the call's VA and
+frame are congruent modulo 2 MiB: a call's pages share one offset, so one compare spares every other
+call the walk. `SYS_MEM_PROTECT` runs it after its last page, over the windows of the pages whose
+protect found the window possibly one translation: a 4 KiB leaf whose frame is congruent with its VA
+modulo 2 MiB, in a pooled leaf table whose first and last entries are present, which the protect's
+own walk reads. A window filled across calls promotes when the call that completes it runs. For each
+window the check descends to the leaf table and reads its first and last entries before the rest,
+since a window filled in ascending or descending order completes at one of them: a window not yet
+filled costs a descent and at most two entry reads, and a full one that is not one translation is
+read up to its first entry that differs.
 
 **Promotion** (`promote_user_window`, `finish_user_promotion`) runs under `pt_lock` with
-preemption disabled, for at most `PROMOTE_BATCH` (16) windows per hold:
+preemption disabled, for at most `PROMOTE_BATCH` (16) windows per hold. The caller chooses the
+range, so the CPU takes its pending interrupts between two holds (`cap::object::interrupt_window`).
+Each hold runs:
 
 1. One aligned 64-bit store replaces each table pointer with its large leaf. Every page maps the
    same frame with the same rights before and after it, so no entry is ever non-present, and the

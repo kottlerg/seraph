@@ -4423,8 +4423,9 @@ pub unsafe fn scheduler_for(id: usize) -> &'static PerCpuScheduler
 /// `current` there, so a caller can prod it. The one production caller is the
 /// self net of the `dealloc_object(Thread)` arm, which marks the dying running
 /// thread `Exited`; the lifecycle syscalls commit through
-/// [`commit_cancelling_park`] (`sys_thread_stop` and object teardown),
-/// [`commit_start`] (`sys_thread_start`), and [`exit_current`] (the
+/// [`commit_cancelling_park`] (`sys_thread_stop` and a Thread's teardown)
+/// or its single pass [`commit_cancelling_park_once`] (the object-teardown
+/// kill walk), [`commit_start`] (`sys_thread_start`), and [`exit_current`] (the
 /// exits). See core/kernel/docs/scheduling-internals.md § Cross-CPU TCB
 /// Ownership.
 ///
@@ -4684,19 +4685,31 @@ pub unsafe fn exit_current(tcb: *mut ThreadControlBlock, exit_reason: u64) -> St
 
 /// Commit `Stopped` (or `Exited` with `exit_reason`) over whatever park the
 /// thread holds, cancelling that park first — the commit `SYS_THREAD_STOP`
-/// and the object-teardown stop use.
+/// and `dealloc_object(Thread)` use; the object-teardown walk, which holds
+/// `THREAD_REGISTRY_LOCK`, makes single passes ([`commit_cancelling_park_once`]).
 ///
 /// Each pass snapshots `(state, park_seq)` under the TCB's `sched_lock`,
 /// runs `cancel_ipc_block` if the snapshot is `Blocked`, then commits under
 /// its `sched_lock` and its resident CPU's lock ([`commit_resident`]) only
 /// if `park_seq` is unchanged. A thread that
 /// parked (or was rebound) after the snapshot advanced `park_seq`, so the
-/// pass is retried and that park is cancelled too: the commit never writes
-/// over a live park (one it did not cancel was already claimed by a waker,
-/// whose late wake aborts on the committed state, or by a concurrent
+/// pass is refused and the next pass cancels that park too: the commit never
+/// writes over a live park (one it did not cancel was already claimed by a
+/// waker, whose late wake aborts on the committed state, or by a concurrent
 /// cancel). See
 /// core/kernel/docs/thread-lifecycle-and-sleep.md
 /// § `sys_thread_stop` Cross-CPU Stop Protocol.
+///
+/// A pass masks interrupts for its cancel, whose one wait is the park's
+/// source lock in that lock's ticket queue (`ipc::lock_bound_source`), and
+/// for its commit. A pass is refused only when the thread was woken, ran and
+/// parked again inside it, which userspace can arrange as often as it likes,
+/// so an interrupt window ([`crate::cap::object::interrupt_window`]) opens
+/// between passes. In it this CPU takes its interrupts, and the thread may
+/// run, park, be woken, exit, or be stopped by another; the next pass reads
+/// it again under its `sched_lock` (the snapshot) and the commit's locks
+/// (`Exited` refuses), so nothing read before the window is used after it,
+/// and the caller's pin on the thread keeps its TCB allocated across it.
 ///
 /// Returns [`StateCommit::Committed`] with the resident CPU when its
 /// `current` is the thread (`None` otherwise: a CPU in the thread's
@@ -4706,9 +4719,9 @@ pub unsafe fn exit_current(tcb: *mut ThreadControlBlock, exit_reason: u64) -> St
 /// left as the winning commit recorded it).
 ///
 /// # Safety
-/// `tcb` must be a valid TCB pointer. The caller MUST NOT hold the target's
-/// `sched_lock`, any per-CPU scheduler lock, or any IPC source lock
-/// (`cancel_ipc_block`'s contract); it MAY hold `THREAD_REGISTRY_LOCK`.
+/// `tcb` must be a valid TCB pointer the caller keeps allocated. The caller
+/// holds no lock (`cancel_ipc_block`'s contract, and none across the
+/// window), in syscall or dealloc context, where an interrupt window may open.
 #[cfg(not(test))]
 pub unsafe fn commit_cancelling_park(
     tcb: *mut ThreadControlBlock,
@@ -4718,30 +4731,55 @@ pub unsafe fn commit_cancelling_park(
 {
     loop
     {
-        // SAFETY: tcb valid per caller contract.
-        let tcb_lock = unsafe { &(*tcb).sched_lock };
-        // SAFETY: the caller does not hold this sched_lock or any scheduler
-        // lock; paired with the unlock_raw below.
-        let saved = unsafe { tcb_lock.lock_raw() };
-        // State and park_seq are read under sched_lock, their writers' lock.
-        // SAFETY: tcb valid per caller contract.
-        let state = unsafe { (*tcb).state };
-        // SAFETY: tcb valid per caller contract; park_seq is atomic.
-        let seq = unsafe { (*tcb).park_seq.load(core::sync::atomic::Ordering::Relaxed) };
-        // SAFETY: paired with the lock_raw above.
-        unsafe { tcb_lock.unlock_raw(saved) };
-        if state == thread::ThreadState::Blocked
-        {
-            // SAFETY: caller contract matches cancel_ipc_block's.
-            unsafe { crate::syscall::thread::cancel_ipc_block(tcb) };
-        }
-        // SAFETY: caller contract.
-        let commit = unsafe { commit_resident(tcb, new_state, exit_reason, Some(seq), None) };
-        if let Some(commit) = commit
+        // SAFETY: caller contract, which is the single pass's.
+        if let Some(commit) = unsafe { commit_cancelling_park_once(tcb, new_state, exit_reason) }
         {
             return commit;
         }
+        // The thread parked again inside the pass. No lock is held (caller
+        // contract), so this CPU takes its interrupts before the next pass
+        // reads the thread again.
+        crate::cap::object::interrupt_window();
     }
+}
+
+/// One pass of [`commit_cancelling_park`]: `None` when its commit was
+/// refused because the thread parked again after the pass's snapshot, which
+/// leaves that park for another pass. The object-teardown walk
+/// ([`mark_bound_threads`]) makes its passes this way, under
+/// `THREAD_REGISTRY_LOCK`, where no interrupt window may open, and passes a
+/// thread so refused again on a later walk, once the lock is released.
+///
+/// # Safety
+/// `tcb` must be a valid TCB pointer. The caller MUST NOT hold the target's
+/// `sched_lock`, any per-CPU scheduler lock, or any IPC source lock
+/// (`cancel_ipc_block`'s contract); it MAY hold `THREAD_REGISTRY_LOCK`.
+#[cfg(not(test))]
+pub unsafe fn commit_cancelling_park_once(
+    tcb: *mut ThreadControlBlock,
+    new_state: thread::ThreadState,
+    exit_reason: Option<u64>,
+) -> Option<StateCommit>
+{
+    // SAFETY: tcb valid per caller contract.
+    let tcb_lock = unsafe { &(*tcb).sched_lock };
+    // SAFETY: the caller does not hold this sched_lock or any scheduler
+    // lock; paired with the unlock_raw below.
+    let saved = unsafe { tcb_lock.lock_raw() };
+    // State and park_seq are read under sched_lock, their writers' lock.
+    // SAFETY: tcb valid per caller contract.
+    let state = unsafe { (*tcb).state };
+    // SAFETY: tcb valid per caller contract; park_seq is atomic.
+    let seq = unsafe { (*tcb).park_seq.load(core::sync::atomic::Ordering::Relaxed) };
+    // SAFETY: paired with the lock_raw above.
+    unsafe { tcb_lock.unlock_raw(saved) };
+    if state == thread::ThreadState::Blocked
+    {
+        // SAFETY: caller contract matches cancel_ipc_block's.
+        unsafe { crate::syscall::thread::cancel_ipc_block(tcb) };
+    }
+    // SAFETY: caller contract.
+    unsafe { commit_resident(tcb, new_state, exit_reason, Some(seq), None) }
 }
 
 /// Whether a `Stopped` or `Created` `tcb` may be committed `Ready` and linked
@@ -5893,11 +5931,23 @@ pub(crate) unsafe fn running_thread_stopped() -> bool
     stopped
 }
 
+/// What one phase-1 walk of [`stop_threads_bound_to`] found.
+#[cfg(not(test))]
+#[derive(Clone, Copy, Default)]
+struct BoundMark
+{
+    /// The running thread on this CPU was among the bound threads.
+    self_bound: bool,
+    /// A bound thread's commit was refused: it parked again inside the walk's
+    /// pass on it, and is still to be stopped.
+    refused: bool,
+}
+
 /// Phase 1 of [`stop_threads_bound_to`]: walk the registry
 /// ([`thread_registry::for_each`], under its lock a batch at a time), stop
-/// every bound thread not already `Exited`, and prod each CPU found running
-/// one as the walk finds it.
-/// Returns whether the running thread on `this_cpu` was among them.
+/// every bound thread not already `Exited` with one pass of the park-cancelling
+/// commit each ([`commit_cancelling_park_once`]), and prod each CPU found
+/// running one as the walk finds it.
 ///
 /// # Safety
 /// As for [`stop_threads_bound_to`].
@@ -5905,10 +5955,10 @@ pub(crate) unsafe fn running_thread_stopped() -> bool
 unsafe fn mark_bound_threads(
     bound: &impl Fn(*mut ThreadControlBlock) -> bool,
     this_cpu: usize,
-) -> bool
+) -> BoundMark
 {
     let cpu_count = CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed) as usize;
-    let mut self_bound = false;
+    let mut found = BoundMark::default();
     // The walk body takes only locks ordered after the registry lock and
     // never waits on another CPU. Each `tcb` it is given stays registered,
     // and so valid, while it runs.
@@ -5916,7 +5966,7 @@ unsafe fn mark_bound_threads(
         // `state` is read without `sched_lock` here and below: `Exited`
         // is terminal, so a positive read is final, and a negative read
         // is re-decided under the commit's locks by
-        // `commit_cancelling_park`, which refuses an exited thread
+        // `commit_cancelling_park_once`, which refuses an exited thread
         // (core/kernel/docs/scheduling-internals.md § Cross-CPU TCB Ownership).
         // SAFETY: tcb is registered for the call, so a valid TCB.
         if !bound(tcb) || unsafe { (*tcb).state } == thread::ThreadState::Exited
@@ -5928,21 +5978,36 @@ unsafe fn mark_bound_threads(
         // SAFETY: the running thread on this CPU, which cannot migrate
         // (caller contract), whose per-CPU pointer is installed.
         let is_self = core::ptr::eq(tcb, unsafe { crate::percpu::current_thread() });
-        // Cancel any park and commit Exited over it. The retained reason
+        // Cancel any park and commit Exited over it, in one pass: the
+        // registry lock is held, so no interrupt window may open between
+        // passes. The retained reason
         // for `CAP_INFO_THREAD_STATE` and late-bound observers is written
         // under the same hold as the Exited commit, so a thread that
         // exited on its own meanwhile (commit refused) keeps its own
         // reason. Not posted: kernel-initiated teardown is silent, as for
-        // a thread reaped through its own capability.
+        // a thread reaped through its own capability. A pass refused
+        // because the thread parked again inside it is left for the next
+        // walk, which stop_threads_bound_to makes once this one has released
+        // the lock; the thread is not `Exited`, so that walk passes it again.
         // SAFETY: tcb is a valid registered TCB; only THREAD_REGISTRY_LOCK
         // is held (the caller holds no scheduler, IPC-source or sched_lock),
-        // which commit_cancelling_park allows.
+        // which commit_cancelling_park_once allows.
         let committed = unsafe {
-            commit_cancelling_park(tcb, thread::ThreadState::Exited, Some(syscall::EXIT_KILLED))
+            commit_cancelling_park_once(
+                tcb,
+                thread::ThreadState::Exited,
+                Some(syscall::EXIT_KILLED),
+            )
+        };
+        let Some(committed) = committed
+        else
+        {
+            found.refused = true;
+            return thread_registry::Visit::Acted;
         };
         if is_self
         {
-            self_bound = true;
+            found.self_bound = true;
         }
         else if let StateCommit::Committed(Some(cpu)) = committed
             && cpu != this_cpu
@@ -5965,7 +6030,41 @@ unsafe fn mark_bound_threads(
     // and unregisters no thread, takes only locks ordered after the registry
     // lock, and never waits on another CPU.
     unsafe { thread_registry::for_each(mark) };
-    self_bound
+    found
+}
+
+/// Phase 1 of [`stop_threads_bound_to`], repeated while a walk left a bound
+/// thread whose commit a new park refused, with an interrupt window between
+/// walks. Each walk finds the threads again through the registry, so none is
+/// held across the release of its lock: a thread a later walk reaches is
+/// registered, and so valid, for its visit, and one freed meanwhile was
+/// unregistered first, after its own `dealloc_object(Thread)` committed it
+/// `Exited`. Returns whether the running thread on `this_cpu` was among the
+/// bound threads. A walk that finds it among them ends the phase at once,
+/// with no window, a refused thread left or not: the caller then defers the
+/// object's free ([`crate::cap::object`]'s deferred reclaim), which runs the
+/// whole teardown again, this phase included, where no thread it stops is
+/// running it.
+///
+/// # Safety
+/// As for [`stop_threads_bound_to`].
+#[cfg(not(test))]
+unsafe fn mark_all_bound_threads(
+    bound: &impl Fn(*mut ThreadControlBlock) -> bool,
+    this_cpu: usize,
+) -> bool
+{
+    loop
+    {
+        // SAFETY: caller contract.
+        let found = unsafe { mark_bound_threads(bound, this_cpu) };
+        if found.self_bound || !found.refused
+        {
+            return found.self_bound;
+        }
+        // No lock is held between walks (caller contract).
+        crate::cap::object::interrupt_window();
+    }
 }
 
 /// Result of one phase-2 pass of [`stop_threads_bound_to`] over every other
@@ -6063,10 +6162,13 @@ unsafe fn scan_bound_current(
 /// Phase 1 ([`mark_bound_threads`]) walks the thread registry, under its
 /// lock a batch at a time: each bound thread not already `Exited` has any park cancelled and
 /// is marked `Exited` under its `sched_lock` and its resident CPU's lock with
-/// `EXIT_KILLED` recorded as its retained exit reason in the same hold, the
-/// commit retried until no park was committed since the cancel
-/// ([`commit_cancelling_park`], which unlinks it), and the CPU found running one is prodded at
-/// once, inside the walk (the prod waits on no CPU). Phase 2, with the
+/// `EXIT_KILLED` recorded as its retained exit reason in the same hold, in one
+/// pass of the park-cancelling commit ([`commit_cancelling_park_once`], which
+/// unlinks it), and the CPU found running one is prodded at
+/// once, inside the walk (the prod waits on no CPU). A thread that parked
+/// again inside its pass is refused the commit and left for another walk,
+/// made after this one has released the registry lock, with an interrupt
+/// window between the two ([`mark_all_bound_threads`]). Phase 2, with the
 /// registry released — a CPU spinning on the registry lock inside `register`
 /// cannot deschedule, so it must not be waited for while the lock is held —
 /// spins until no CPU other than this one has a bound thread as `current`.
@@ -6089,8 +6191,10 @@ unsafe fn scan_bound_current(
 ///
 /// Phase 1 holds the registry lock, with interrupts disabled on this CPU, for
 /// one batch at a time ([`thread_registry::REGISTRY_BATCH_COST`]: 64 threads
-/// passed, or 8 stopped, each stop a park's cancel and a commit under the
-/// stopped thread's resident CPU's lock), and
+/// passed, or 8 stopped, each stop one pass: a park's cancel, whose wait for
+/// the park's source lock is that lock's ticket queue
+/// (`ipc::lock_bound_source`), and a commit under the stopped thread's
+/// resident CPU's lock), and
 /// opens an interrupt window between batches, so its stretches with
 /// interrupts masked do not grow with the number of live threads. The phase-2
 /// spin has no bound; it warns once after 100 ms.
@@ -6104,7 +6208,7 @@ pub unsafe fn stop_threads_bound_to(bound: impl Fn(*mut ThreadControlBlock) -> b
     let this_cpu = crate::arch::current::cpu::current_cpu() as usize;
 
     // SAFETY: caller contract.
-    if unsafe { mark_bound_threads(&bound, this_cpu) }
+    if unsafe { mark_all_bound_threads(&bound, this_cpu) }
     {
         return true;
     }
@@ -6141,7 +6245,7 @@ pub unsafe fn stop_threads_bound_to(bound: impl Fn(*mut ThreadControlBlock) -> b
             BoundScan::Unmarked =>
             {
                 // SAFETY: caller contract.
-                if unsafe { mark_bound_threads(&bound, this_cpu) }
+                if unsafe { mark_all_bound_threads(&bound, this_cpu) }
                 {
                     stopped = true;
                     break;

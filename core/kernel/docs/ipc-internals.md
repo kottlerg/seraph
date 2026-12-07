@@ -756,7 +756,10 @@ leaves its bindings in place until their Interrupt objects rebind or are freed.
 
 Every delivery runs under its CPU's delivery gate (`irq::DeliveryGate`, one per CPU): a count the
 delivery raises to odd before its first read of the slot's entry and drops to even after its last
-access to a binding, a state, and the waiter it woke (step f above). A source is delivered only
+access to a binding, a state, and the waiter it woke (step f above). On x86-64 the CPU's
+stuck-entry check of its level-triggered lines enters the gate too
+([`core/kernel/src/arch/x86_64/ioapic.rs`](../src/arch/x86_64/ioapic.rs) module doc § Stuck
+entries), and a change waits it out as it does a delivery. A source is delivered only
 through its slot, on the slot's CPU. Every binding change runs under the routing lock, and a change
 that removes a binding from a slot or a line, or a notification from a binding, makes the removal
 with a `SeqCst` store and then waits out that CPU's gate before it releases the lock (spin site

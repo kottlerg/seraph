@@ -148,18 +148,23 @@ wait under an endpoint lock the tables add, and it lasts at most the claimant's 
 compare-and-swap (a claim that empties the slot first leaves it an empty slot), takes the evicted
 endpoint's lock, links the receiver at the tail of that queue unless a holder of the lock took the
 record, marks a record it linked taken, releases the lock, and publishes its own receiver into the
-slot, which ends the transit. A holder of the evicted endpoint's lock that meets an untaken transit
-(a call's scan, a removal, the drain) takes it by a compare-and-swap to the taken state and owns the
-episode; no holder of an endpoint lock waits on a transit. The one wait on a transit is the drain's,
-after its last release of the endpoint's lock (`RecvQueue::wait_transits`): an evicting CPU reaches
-the endpoint until its publish, so the drain waits for that before the endpoint's dealloc frees it.
-It decides on the stamp alone: it waits while the slot each CPU's hint names holds the transit it
-first read there, whatever queue that transit names, since the publish's `SeqCst` stamp store orders
-the evicting CPU's release of the lock before the free, and the queue word, which the publish writes
-before the stamp, orders nothing. The wait is bounded: the transit runs with interrupts masked, so
-it is never preempted, and it takes one lock, the evicted endpoint's ticket lock, holding no other,
-so it waits at most for the hold sections of the other CPUs queued before it (at most the boot's CPU
-count less one), none of which waits on a transit.
+slot, which ends the transit. The endpoint's send queue is empty when the eviction links the
+receiver, which a debug build checks (`RecvQueue::link_evicted`): a call that queued after the
+receiver's publish took the record in its scan, and one queued before it made the receiver withdraw
+(Ordering below). A record a holder of the lock took is not linked, and the calls that found no
+receiver after that take may be queued when the evicting CPU takes the lock. A holder of the evicted
+endpoint's lock that meets an untaken transit (a call's scan, a removal, the drain) takes it by a
+compare-and-swap to the taken state and owns the episode; no holder of an endpoint lock waits on a
+transit. The one wait on a transit is the drain's, after its last release of the endpoint's lock
+(`RecvQueue::wait_transits`): an evicting CPU reaches the endpoint until its publish, so the drain
+waits for that before the endpoint's dealloc frees it. It decides on the stamp alone: it waits while
+the slot each CPU's hint names holds the transit it first read there, whatever queue that transit
+names, since the publish's `SeqCst` stamp store orders the evicting CPU's release of the lock before
+the free, and the queue word, which the publish writes before the stamp, orders nothing. The wait is
+bounded: the transit runs with interrupts masked, so it is never preempted, and it takes one lock,
+the evicted endpoint's ticket lock, holding no other, so it waits at most for the hold sections of
+the other CPUs queued before it (at most the boot's CPU count less one), none of which waits on a
+transit.
 
 **Ordering.** A receiver's lock-free park and a call that finds no receiver meet as two stores and
 two loads: the receiver publishes its stamp, then loads `send_nonempty` and the endpoint's
@@ -1402,3 +1407,4 @@ the "Lock primitive" and "Bare spin locks" paragraphs of
 [Syscall Interface Specification](syscalls.md),
 [Thread Lifecycle and Sleep List Invariants](thread-lifecycle-and-sleep.md),
 [Coding Standards](../../../docs/coding-standards.md), [IPC Design](../../../docs/ipc-design.md)
+

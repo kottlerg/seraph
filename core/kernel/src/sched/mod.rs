@@ -2717,11 +2717,12 @@ unsafe fn tcb_of_sleep_node(node: *mut deadline_heap::DeadlineNode) -> *mut Thre
     }
 }
 
-/// Most sleep-list entries one BSP tick pops ([`sleep_check_wakeups`]): the
-/// tick masks interrupts for one such batch of pops and their expiries (each a
-/// cancel, with at most [`TIMER_SOURCE_TRIES`] tries of a source lock, and a
-/// wake), and for at most one batch of expiries carried from earlier ticks,
-/// whatever the number of timed parks its callers set to expire by that tick.
+/// Most sleep-list entries one BSP tick pops ([`sleep_check_wakeups`]). The
+/// tick masks interrupts for at most `2 * SLEEP_WAKE_BATCH` expiries, the
+/// expiry buffer's capacity, carried from earlier ticks and newly popped
+/// together (each a cancel, with at most [`TIMER_SOURCE_TRIES`] tries of a
+/// source lock, and a wake), whatever the number of timed parks its callers
+/// set to expire by that tick.
 /// Entries past the batch stay listed, due, and leave at the next ticks, so a
 /// due wake waits one tick per batch ahead of it in deadline order.
 #[cfg(not(test))]

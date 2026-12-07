@@ -490,9 +490,10 @@ impl BoundSource
 ///
 /// The retry is not bounded: a try-lock succeeds only while no ticket on the
 /// source is outstanding, so a source kept busy defers it for as long as it
-/// stays busy. Each pass restores the interrupt state between attempts, so a
-/// caller in syscall context stalls no CPU; the sleep-list timer, which runs
-/// with interrupts disabled, uses [`lock_bound_source_bounded`] instead.
+/// stays busy. No pass opens an interrupt window, and a caller in syscall
+/// context runs with interrupts masked (syscall entry masks them), so such a
+/// caller spins masked for that long. The sleep-list timer, which must not
+/// wait on userspace at all, uses [`lock_bound_source_bounded`] instead.
 ///
 /// # Safety
 /// `tcb` must be a valid TCB. The caller must hold no IPC source lock, no

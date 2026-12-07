@@ -1615,7 +1615,7 @@ queues its level or above, or when hard affinity pins it.
 
 **Timed wakes** stay on CPU 0's tick (§ Timer-Driven Preemption): every ABI timeout is in
 milliseconds and the tick is 1 ms, so a one-shot timer buys no resolution the ABI can ask for, and
-one sleep list serviced by one CPU keeps its batch and quiesce invariants
+one sleep list serviced by one CPU keeps its single-batch timer invariant
 ([thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md#sleep-list-invariants) § Sleep List
 Invariants). The wake that CPU 0's tick makes preempts wherever it is placed, as any other wake.
 

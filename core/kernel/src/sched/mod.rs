@@ -6594,67 +6594,94 @@ pub unsafe fn migrate_ready_thread(
 /// the priority change [`crate::syscall::sys_thread_set_priority`] has already
 /// committed to `(*tcb).priority` under the caller-held `sched_lock`.
 ///
-/// Tries `hint_cpu`'s run queue first. `resident_cpu` names the CPU whose run
-/// queue links a stable `Ready` thread — every link-creating path retargets it on
-/// the created link (#359) — so this single run-queue-lock attempt hits in the
-/// common case: O(1) lock acquisitions instead of the all-CPU walk. On a miss
-/// (the thread migrated between the caller's `resident_cpu` read and this lock,
-/// or is in the transient `Ready`-but-unlinked publication window) it falls back
-/// to the ascending all-CPU-locks walk — the #122 correctness path — taking every
-/// run-queue lock in ascending-CPU order and trying [`PerCpuScheduler::relink`]
-/// on each.
+/// Takes the scheduler lock of the CPU the thread resides on, `resident_cpu`
+/// read under the held `sched_lock`, and no other: a linked thread is linked
+/// on that CPU's queue (core/kernel/docs/scheduling-internals.md
+/// § `ThreadState` Transitions, "Residence", R1), and under the held
+/// `sched_lock` nothing links it or moves it to another CPU. A thread linked
+/// nowhere (`queued_on == -1` under that lock: a dispatch unlinked it, or a
+/// start or a release has committed it `Ready` and not yet linked it) is
+/// left for its pending link, which reads the already-committed priority, and
+/// `None` is returned. A linked one is moved with [`PerCpuScheduler::relink`],
+/// as one step to the lock-free readers of that CPU's queues.
 ///
-/// `relink`'s boolean is the authoritative "located here at `old_prio`" check on
-/// both paths, as `remove_from_queue`'s is for [`relocate_ready_thread`], and a
-/// hit moves the entry between that CPU's run queues as one step to the
-/// lock-free readers of its queues. A thread linked
-/// nowhere is left for its pending link to place at the already-committed
-/// priority (returns `None`). On a walk hit the thread's `resident_cpu` is
-/// refreshed to the located CPU so a stale hint self-heals.
+/// A link that queue does not hold breaks R1 ([`residence::unlink`]): debug
+/// builds panic, and release builds take every CPU's lock in ascending order
+/// instead ([`relocate_all_locks`]), which moves the entry wherever it is and
+/// repairs `resident_cpu` to that CPU.
 ///
-/// Returns the CPU the thread was relocated on, or `None` if unlinked anywhere.
+/// Returns the CPU the thread was relocated on, or `None` if it is linked
+/// nowhere.
 ///
 /// # Safety
 /// Caller MUST hold `(*tcb).sched_lock` (outer) and MUST NOT hold any per-CPU
 /// run-queue lock. `tcb` must be a valid [`ThreadControlBlock`] pointer.
-/// `hint_cpu < cpu_count` and `cpu_count <= CPU_COUNT` must hold.
 #[cfg(not(test))]
 pub unsafe fn relocate_ready_priority(
     tcb: *mut thread::ThreadControlBlock,
     old_prio: u8,
     new_prio: u8,
-    hint_cpu: usize,
-    cpu_count: usize,
 ) -> Option<usize>
 {
-    // Fast path: lock only the hint CPU's run queue and verify membership. The
-    // ascending-CPU order rule (Lock Hierarchy rule 4) governs only
-    // simultaneously held run-queue locks; one inner lock under the held
-    // `sched_lock` is ordered trivially. The saved flag word lives on the stack
-    // (single lock), unlike the all-locks walk below, which parks it in each
-    // scheduler (`lock_saving_flags`).
-    // SAFETY: hint_cpu < cpu_count; scheduler slab initialised by init().
-    let hint_sched = unsafe { scheduler_for(hint_cpu) };
-    // SAFETY: lock_raw paired with the unlock_raw below.
-    let saved = unsafe { hint_sched.lock.lock_raw() };
-    // `relink` is the authoritative located-on-hint check at `old_prio`, and
-    // on a hit moves the entry to `new_prio` on the same CPU without the
-    // queues reading empty to a lock-free reader; the held hint run-queue lock
-    // pins the list. `resident_cpu` already names `hint_cpu`, so no retarget
-    // is needed.
-    // SAFETY: the hint CPU's lock is held; tcb valid per contract.
-    let hit = unsafe { hint_sched.relink(tcb, old_prio, new_prio) };
-    // SAFETY: paired with the lock_raw above.
-    unsafe { hint_sched.lock.unlock_raw(saved) };
-    if hit
-    {
-        return Some(hint_cpu);
-    }
+    use core::sync::atomic::Ordering;
 
-    // Miss: the thread is not on `hint_cpu`. Fall back to the ascending
-    // all-CPU-locks walk (#122). The hint lock was released above, so every lock
-    // below is acquired fresh in ascending-CPU order — no double-acquire, and no
-    // ABBA against another walker (all share the held per-TCB `sched_lock`).
+    // SAFETY: tcb valid per contract; resident_cpu is written under the held
+    // sched_lock.
+    let cpu = unsafe { (*tcb).resident_cpu } as usize;
+    // SAFETY: resident_cpu names a started CPU (every writer stores the CPU
+    // that links, runs, or reserved the thread); scheduler slab initialised
+    // by init().
+    let sched = unsafe { scheduler_for(cpu) };
+    // One CPU lock under the held sched_lock (Lock Hierarchy rule 4), so no
+    // ascending order applies.
+    // SAFETY: the caller holds no run-queue lock; paired with the unlock_raw
+    // below.
+    let saved = unsafe { sched.lock.lock_raw() };
+    // SAFETY: tcb valid; queued_on is atomic. Under the held sched_lock it can
+    // change only by a dispatch of this CPU, whose lock is held.
+    let linked = unsafe { (*tcb).queued_on.load(Ordering::Relaxed) } >= 0;
+    // `relink` is the authoritative located-here check at `old_prio`, and on
+    // a hit moves the entry to `new_prio` without the queues reading empty to
+    // a lock-free reader.
+    // SAFETY: this CPU's lock is held; tcb valid per contract.
+    let moved = linked && unsafe { sched.relink(tcb, old_prio, new_prio) };
+    // SAFETY: paired with the lock_raw above.
+    unsafe { sched.lock.unlock_raw(saved) };
+    let found = residence::unlink(linked, moved);
+    debug_assert!(
+        found != residence::Unlink::OffResident,
+        "relocate_ready_priority: a thread linked off its resident CPU"
+    );
+    match found
+    {
+        residence::Unlink::NotLinked => None,
+        residence::Unlink::Removed => Some(cpu),
+        residence::Unlink::OffResident =>
+        {
+            // SAFETY: caller contract; no run-queue lock is held again.
+            unsafe { relocate_all_locks(tcb, old_prio, new_prio) }
+        }
+    }
+}
+
+/// The fallback of [`relocate_ready_priority`] for a thread found linked on a
+/// queue other than its resident CPU's, a broken invariant that release
+/// builds survive: every CPU's lock taken in ascending order, [`relink`]
+/// tried on each, and `resident_cpu` set to the CPU that holds the link, so
+/// later commits and relocations of the thread find it there.
+///
+/// [`relink`]: PerCpuScheduler::relink
+///
+/// # Safety
+/// As for [`relocate_ready_priority`].
+#[cfg(not(test))]
+unsafe fn relocate_all_locks(
+    tcb: *mut thread::ThreadControlBlock,
+    old_prio: u8,
+    new_prio: u8,
+) -> Option<usize>
+{
+    let cpu_count = CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed) as usize;
     for cpu in 0..cpu_count
     {
         // SAFETY: cpu < cpu_count; scheduler slab initialised by init().
@@ -6669,14 +6696,9 @@ pub unsafe fn relocate_ready_priority(
     {
         // SAFETY: cpu < cpu_count; scheduler slab initialised by init().
         let sched = unsafe { scheduler_for(cpu) };
-        // All run-queue locks held; `relink` is the authoritative
-        // located-on-cpu check at `old_prio`, and moves the entry on a hit.
         // SAFETY: every CPU's lock is held; tcb valid per contract.
         if unsafe { sched.relink(tcb, old_prio, new_prio) }
         {
-            // Found on `cpu`, not `hint_cpu`: the hint was stale (a migration
-            // raced the read). Refresh it so the next priority/affinity
-            // change hits; the link it names is the one just moved (#359).
             // SAFETY: tcb valid; all run-queue locks + sched_lock held.
             unsafe { (*tcb).resident_cpu = cpu as u32 };
             located = Some(cpu);
@@ -6701,8 +6723,6 @@ pub unsafe fn relocate_ready_priority(
     _tcb: *mut thread::ThreadControlBlock,
     _old_prio: u8,
     _new_prio: u8,
-    _hint_cpu: usize,
-    _cpu_count: usize,
 ) -> Option<usize>
 {
     None

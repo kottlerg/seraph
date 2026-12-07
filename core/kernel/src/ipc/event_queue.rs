@@ -540,8 +540,7 @@ pub unsafe fn event_queue_recv(
 /// Called from `dealloc_object` when the `EventQueue` cap's ref count
 /// hits zero. The ring buffer lives inline in the surrounding retype
 /// slot and is reclaimed by the caller via `retype_free`; there is
-/// nothing for this function to deallocate. The caller then runs
-/// `sleep_wakeups_quiesce` before the free.
+/// nothing for this function to deallocate.
 ///
 /// [`PARK_DISPOSITION_INTERRUPTED`]: crate::sched::thread::PARK_DISPOSITION_INTERRUPTED
 ///

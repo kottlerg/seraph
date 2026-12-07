@@ -147,7 +147,7 @@ schedule()-timing-dependent. No wake is lost. The binding rules are
 The blocking-syscall resume model is uniformly **DEPOSIT, not re-check**: every
 blocking syscall (`sys_notification_wait`/`sys_event_recv`/`sys_wait_set_wait`/
 `sys_ipc_call`/`sys_ipc_recv`), on resume after `schedule()`, reads a TCB field
-the waker wrote (`wakeup_value`/`timed_out`/`ipc_msg`) and returns it WITHOUT
+the waker wrote (`wakeup_value`/`ipc_msg`, or the park disposition) and returns it WITHOUT
 re-reading the source object (traced: e.g. `sys_notification_wait` reads
 `(*tcb).wakeup_value`; `sys_ipc_call` reads `(*tcb).ipc_msg`). There is NO
 re-check loop anywhere.
@@ -409,16 +409,16 @@ These race fixes are independent of the lock and landed in the same migration
   `sleep_list_remove(tcb)` before free (no such call existed before — a killed
   plain sleeper left a dangling pointer the next timer tick dereferenced), placed
   OUTSIDE the commit's lock hold (no `sched.lock`→`SLEEP_LIST_LOCK` order edge). And
-  `sleep_check_wakeups` SNAPSHOTS `(ipc_state, blocked_on)` under
-  `SLEEP_LIST_LOCK` at pop (each popped TCB's `sleep_expiry`), claiming a plain sleeper
+  `sleep_check_wakeups` SNAPSHOTS `(ipc_state, park_seq)` under
+  `SLEEP_LIST_LOCK` at pop (into the BSP tick's batch), claiming a plain sleeper
   with `wake_in_flight = 1` there so dealloc's existing gate covers an
-  already-popped timer wake; the IPC arms claim under their own source lock at the
-  win, and the per-entry claim never dereferences a possibly-freed TCB to choose
-  its arm (correct by construction, not by timing;
+  already-popped timer wake; the IPC arms claim through the park cancel
+  (`cancel_for_timeout`) at the win, and the per-entry claim never dereferences a
+  possibly-freed TCB to choose its arm (correct by construction, not by timing;
   [thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md) § Sleep List Invariants).
-  The IPC arms' pop-time source and TCB pointers also need a lifetime gate:
-  the timer-batch quiesce (`sleep_wakeups_quiesce`), which the Notification,
-  EventQueue and Thread dealloc arms pass before freeing (Sleep List Invariant 9).
+  The IPC arms' pop-time TCB pointer also needs a lifetime gate: the TCB's expiry
+  pin (`expiry_pins_wait`), which the Thread dealloc arm waits out before freeing
+  (Sleep List Invariant 9).
 - **Stop vs shootdown:** `sys_thread_stop`'s cross-CPU drain spin
   (`core/kernel/src/syscall/thread.rs`) ran at IF=0 and could deadlock against an in-flight TLB
   shootdown; it now runs under `preempt_disable` + IF-enabled (the #207 pattern

@@ -2490,10 +2490,16 @@ pub fn sys_notification_wait(tf: UserFrame) -> Result<u64, SyscallError>
     }
 
     // A cancellation claim (stop while parked, or a stop that won against the
-    // park commit) stamped the episode INTERRUPTED; consume it before reading
-    // the deposit — the resume otherwise surfaces a stale 0-bits success.
+    // park commit) stamped the episode INTERRUPTED, and the timer's expiry
+    // stamped it TIMED_OUT; consume the stamp before reading the deposit —
+    // the resume otherwise surfaces a stale 0-bits success.
     // SAFETY: tcb still valid after resume.
-    if unsafe { crate::sched::thread::consume_park_interrupted(tcb) }
+    let cancel = unsafe { crate::sched::thread::consume_park_cancel(tcb) };
+    debug_assert!(
+        cancel != crate::sched::thread::ParkCancel::NoReceiver,
+        "sys_notification_wait: NO_RECEIVER stamped on a notification park"
+    );
+    if cancel == crate::sched::thread::ParkCancel::Interrupted
     {
         // SAFETY: tcb validated above.
         unsafe {
@@ -2502,12 +2508,21 @@ pub fn sys_notification_wait(tf: UserFrame) -> Result<u64, SyscallError>
         return Err(SyscallError::Interrupted);
     }
 
-    // On resume, either `notification_send` stored delivered bits in wakeup_value,
-    // or the timer path cleared wakeup_value to 0 (timeout). Both paths
-    // remove any sleep-list entry (and its deadline) as part of claiming the
-    // wake.
-    // SAFETY: tcb still valid after resume; wakeup_value set by the waker.
-    let bits = unsafe { (*tcb).wakeup_value };
+    // On resume, either `notification_send` stored delivered bits in
+    // wakeup_value, or the timer's expiry claimed the park and stamped it
+    // TIMED_OUT, depositing nothing: a timeout returns success with no bits
+    // (`notification_send` rejects zero-bit sends, so 0 bits is never a
+    // delivery). Both paths remove any sleep-list entry (and its deadline) as
+    // part of claiming the wake.
+    let bits = if cancel == crate::sched::thread::ParkCancel::TimedOut
+    {
+        0
+    }
+    else
+    {
+        // SAFETY: tcb still valid after resume; wakeup_value set by the waker.
+        unsafe { (*tcb).wakeup_value }
+    };
     // SAFETY: tcb validated above.
     unsafe {
         (*tcb).wakeup_value = 0;
@@ -2593,11 +2608,10 @@ pub fn sys_event_post(tf: UserFrame) -> Result<u64, SyscallError>
 ///
 /// On success returns `0` in rax/a0, the entry's payload word in the secondary
 /// return register (rdx/a1), and its tag word in the tertiary one (rsi/a2).
-/// The disambiguation between "data wake" and "timer wake" uses
-/// `tcb.timed_out` rather than an in-band sentinel on
-/// `wakeup_value`, because event payloads may be any `u64` including 0
-/// (contrast `sys_notification_wait`, where `wakeup_value == 0` works because
-/// `notification_send` rejects zero-bit sends). A stop of the caller, or the
+/// The disambiguation between "data wake" and "timer wake" uses the park's
+/// disposition (`PARK_DISPOSITION_TIMED_OUT`, stamped by the timer's expiry)
+/// rather than an in-band sentinel on `wakeup_value`, because event payloads
+/// may be any `u64` including 0. A stop of the caller, or the
 /// destruction of the event queue while the caller is parked, returns
 /// `Interrupted`. Blocked receivers queue in arrival order and each post wakes
 /// the longest-waiting one (the try-once form never waits).
@@ -2682,50 +2696,43 @@ pub fn sys_event_recv(tf: UserFrame) -> Result<u64, SyscallError>
         crate::sched::schedule(crate::sched::Requeue::IfRunnable);
     }
 
-    // A cancellation claim stamped the episode INTERRUPTED; consume it before
-    // the deposit read so a cancelled timed wait returns Interrupted, never a
-    // stale payload or a fabricated WouldBlock.
+    // A cancellation claim stamped the episode INTERRUPTED, and the timer's
+    // expiry stamped it TIMED_OUT; consume the stamp before the deposit read
+    // so a cancelled or expired timed wait never returns a stale payload.
     // SAFETY: tcb still valid after resume.
-    if unsafe { crate::sched::thread::consume_park_interrupted(tcb) }
-    {
-        // SAFETY: tcb validated above; the resuming syscall clears its wake
-        // fields with no lock, before the thread can park again (the fields'
-        // ownership rule).
-        unsafe { (*tcb).wakeup_value = 0 };
-        // SAFETY: as for wakeup_value above.
-        unsafe { (*tcb).wakeup_tag = 0 };
-        // SAFETY: as for wakeup_value above.
-        unsafe { (*tcb).timed_out = false };
-        return Err(SyscallError::Interrupted);
-    }
+    let cancel = unsafe { crate::sched::thread::consume_park_cancel(tcb) };
+    debug_assert!(
+        cancel != crate::sched::thread::ParkCancel::NoReceiver,
+        "sys_event_recv: NO_RECEIVER stamped on an event-queue park"
+    );
 
-    // On resume, exactly one of two outcomes: `event_queue_post` stored an
-    // entry in `wakeup_value` and `wakeup_tag`, or the sleep-list timer arm set
-    // `timed_out = true`. Both paths remove any sleep-list entry (and its
-    // deadline) as part of claiming the wake.
+    // On resume, exactly one of three outcomes: `event_queue_post` stored an
+    // entry in `wakeup_value` and `wakeup_tag`, a cancellation stamped
+    // INTERRUPTED, or the timer's expiry stamped TIMED_OUT. The claim of each
+    // removes any sleep-list entry (and its deadline).
     // SAFETY: tcb still valid after resume; the waker's writes precede the
     // wake.
     let payload = unsafe { (*tcb).wakeup_value };
     // SAFETY: as for wakeup_value above.
     let tag = unsafe { (*tcb).wakeup_tag };
     let entry = crate::ipc::event_queue::EventEntry { payload, tag };
-    // SAFETY: as for wakeup_value above.
-    let timed_out = unsafe { (*tcb).timed_out };
     // SAFETY: tcb still valid after resume; the resuming syscall clears its
     // wake fields with no lock, before the thread can park again (the fields'
     // ownership rule).
     unsafe { (*tcb).wakeup_value = 0 };
     // SAFETY: as for wakeup_value above.
     unsafe { (*tcb).wakeup_tag = 0 };
-    // SAFETY: as for wakeup_value above.
-    unsafe { (*tcb).timed_out = false };
 
-    if timed_out
+    match cancel
     {
-        return Err(SyscallError::WouldBlock);
+        crate::sched::thread::ParkCancel::Interrupted => Err(SyscallError::Interrupted),
+        crate::sched::thread::ParkCancel::TimedOut => Err(SyscallError::WouldBlock),
+        crate::sched::thread::ParkCancel::None | crate::sched::thread::ParkCancel::NoReceiver =>
+        {
+            set_event_return(tf, entry);
+            Ok(0)
+        }
     }
-    set_event_return(tf, entry);
-    Ok(0)
 }
 
 /// Write a received event entry into `SYS_EVENT_RECV`'s return registers:

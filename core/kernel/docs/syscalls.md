@@ -785,7 +785,7 @@ Blocked receivers queue in arrival order; each post wakes the longest-waiting on
 
 `WouldBlock` covers both the try-once-empty case and the timer-fired case;
 the caller already knows which mode it asked for. The kernel uses an
-out-of-band marker (`tcb.timed_out`) rather than an in-band
+out-of-band marker (the park disposition `PARK_DISPOSITION_TIMED_OUT`) rather than an in-band
 `wakeup_value` sentinel because event-queue payloads may be any `u64`
 (0 included; see [ipc-internals.md](ipc-internals.md) § Event Queue, Recv Path)
 — contrast `SYS_NOTIFICATION_WAIT`, where a notification wake never carries

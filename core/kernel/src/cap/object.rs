@@ -3161,8 +3161,8 @@ unsafe fn deferred_link(ptr: NonNull<KernelObjectHeader>) -> *mut *mut KernelObj
 /// `DERIVATION_LOCK` and the frame allocator and, for a Notification, an
 /// `EventQueue`, or an Endpoint, wakes the waiters it drains (the running
 /// thread among them, when it is parked on the object it released), for a
-/// Notification or `EventQueue` waits for the timer's in-flight wakeup batch
-/// (`sched::sleep_wakeups_quiesce`), and for an Mmio or `IoPort` object waits
+/// Thread waits for the timer's expiries that pin it
+/// (`sched::expiry_pins_wait`), and for an Mmio or `IoPort` object waits
 /// for the TLB shootdown or takes the thread registry lock its withdrawal needs
 /// — bounded waits that complete only when no IPC, scheduler, or sleep-list
 /// lock is held; hence the lock preconditions below.
@@ -4149,10 +4149,10 @@ pub unsafe fn object_for_new_slot(
 ///   takes that (non-recursive) lock for its batched derivation drain, and
 ///   the Memory arm takes the frame-allocator lock.
 /// - Must NOT be called with any IPC source, per-TCB `sched_lock`, per-CPU
-///   scheduler, or sleep-list lock held: the Thread, Notification,
-///   `EventQueue`, and Interrupt arms spin until work on other CPUs that takes
-///   those locks finishes (with interrupts enabled: the Thread drain gates and
-///   `sched::sleep_wakeups_quiesce`; with interrupts disabled under the IRQ
+///   scheduler, or sleep-list lock held: the Thread and Interrupt arms spin
+///   until work on other CPUs that takes those locks finishes (with
+///   interrupts enabled: the Thread drain gates and
+///   `sched::expiry_pins_wait`; with interrupts disabled under the IRQ
 ///   routing lock: the Interrupt arm's wait for in-flight device-IRQ
 ///   deliveries, `irq::unregister`).
 ///
@@ -5109,13 +5109,6 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
                     // this lock.
                     unsafe { lock.unlock_raw(saved) };
                 }
-
-                // A timer batch that popped a timed waiter of this notification
-                // before the claim above may still hold `state` from its pop
-                // snapshot (no reference); wait it out before the free.
-                // core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List
-                // Invariants.
-                crate::sched::sleep_wakeups_quiesce();
             }
 
             debug_assert!(
@@ -5210,13 +5203,6 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
                 // below alongside the wrapper + state via `retype_free`.
                 // SAFETY: state non-null and live.
                 unsafe { crate::ipc::event_queue::event_queue_drop(state) };
-
-                // A timer batch that popped a timed waiter of this queue
-                // before the claim above may still hold `state` from its pop
-                // snapshot (no reference); wait it out before the free.
-                // core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List
-                // Invariants.
-                crate::sched::sleep_wakeups_quiesce();
             }
 
             debug_assert!(
@@ -5923,12 +5909,15 @@ unsafe fn dealloc_thread(
             unsafe { stack.push(ep_header) };
         }
 
-        // A timer batch that popped this thread keeps its pointer, with no
-        // reference, until it finishes: wait it out before the free (its
-        // claim finds the waiter by address). See
-        // core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List
-        // Invariants, invariant 9.
-        crate::sched::sleep_wakeups_quiesce();
+        // A timer expiry that popped one of this thread's timed parks keeps
+        // its pointer, pinned but with no reference, until it resolves, which
+        // may be ticks later: wait for the pins before the free (its cancel
+        // reaches the thread by address). The entry was removed above, so no
+        // pop pins it again. See core/kernel/docs/thread-lifecycle-and-sleep.md
+        // § Sleep List Invariants, invariant 9.
+        // SAFETY: tcb is valid (not yet freed), its sleep-list entry is
+        // removed, and the dying thread never parks again; no lock is held.
+        unsafe { crate::sched::expiry_pins_wait(tcb) };
 
         // Release the per-thread port-binding table to its thread's
         // CSpace's pool if one was

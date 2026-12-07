@@ -544,7 +544,7 @@ lock and `sched_lock` holds cannot deadlock against it, and no canceller can cla
 
 Every park is an **episode**. The TCB carries `park_disposition`
 (`NONE`/`REPLY`/`INTERRUPTED`/`TIMED_OUT`/`NO_RECEIVER`, `TIMED_OUT` stamped only by the
-sleep-list timer's expiry of a timed endpoint or wait-set park, `NO_RECEIVER` (= 4) only by the
+sleep-list timer's expiry of a timed IPC park, `NO_RECEIVER` (= 4) only by the
 endpoint's drain); debug builds add
 `park_episode`/`deposit_episode` counters for the call/fault protocol's
 tripwire. A `sys_ipc_call` episode has exactly one deposit (fail-closed,
@@ -583,7 +583,7 @@ same `(*tcb).sched_lock`, which carries it to the refusing parker (see
 | `deposit_reply` fault arm (`reply_to_fault`) | same CAS | episode only (`fault_outcome` carries RESUME, DECLINED, FORWARDED, REDIRECTED, or REDIRECT_REFUSED; a DECLINED, FORWARDED, or REDIRECTED reply's label and word go to `ipc_msg`) |
 | `release_unreplied_caller` (`SYS_IPC_RECV` entry, a caller bound by an earlier unreplied receive) | `reply_tcb.swap(null)` non-null | episode + INTERRUPTED (faulter: episode + KILL) |
 | `release_displaced_caller` after a try-once receive's rebind (`endpoint_try_recv`, a caller bound by an earlier unreplied receive) | the rebind's `reply_tcb.swap(sender)` returning non-null | episode + INTERRUPTED (faulter: episode + KILL) |
-| `cancel_for_timeout` (the sleep-list timer's expiry of a timed `SYS_IPC_CALL`, `SYS_IPC_RECV`, `SYS_IPC_REPLY_RECV`, or `SYS_WAIT_SET_WAIT` park): the `cancel_ipc_block` BlockedOnSend, BlockedOnReply, BlockedOnRecv, and WaitSet arms, never a fault park | the claim of the same arm, gated on the popped park (`ipc_state` and `park_seq` unchanged; for a call, the same `call_episode` in its send or reply park) | episode + TIMED_OUT, with `wake_in_flight = 1` set in the claim's hold (kept, on the BlockedOnReply arm) for the timer's own `enqueue_and_wake`; the woken syscall returns `WouldBlock` ([thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md) § Sleep List Invariants, invariant 6) |
+| `cancel_for_timeout` (the sleep-list timer's expiry of a timed `SYS_IPC_CALL`, `SYS_IPC_RECV`, `SYS_IPC_REPLY_RECV`, `SYS_WAIT_SET_WAIT`, `SYS_NOTIFICATION_WAIT`, or `SYS_EVENT_RECV` park): the `cancel_ipc_block` BlockedOnSend, BlockedOnReply, BlockedOnRecv, WaitSet, Notification, and EventQueue arms, never a fault park; the source lock is tried at most `TIMER_SOURCE_TRIES` times per tick, and a park whose source stays busy is carried and retried at a later tick | the claim of the same arm, gated on the popped park (`ipc_state` and `park_seq` unchanged; for a call, the same `call_episode` in its send or reply park) | episode + TIMED_OUT, with `wake_in_flight = 1` set in the claim's hold (kept, on the BlockedOnReply arm) for the timer's own `enqueue_and_wake`; the woken syscall returns `WouldBlock`, or for `SYS_NOTIFICATION_WAIT` success with no bits ([thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md) § Sleep List Invariants, invariant 6) |
 | `cancel_ipc_block` BlockedOnReply / BlockedOnFault arms | `reply_tcb` CAS | episode + INTERRUPTED / episode + REDELIVER |
 | `ipc::fault::claim_fault_park` (a fault-handler binding change, `redeliver_in_flight`), received arm | `reply_tcb` CAS under the faulter's `sched_lock` behind a `blocked_on_object` re-read | episode only (`fault_outcome` carries REDELIVER) |
 | `ipc::fault::claim_fault_park`, queued arm | send-queue unlink of the snapshotted park (`park_seq` equal to the binder's snapshot) under `ep.lock` | episode only (`fault_outcome` carries REDELIVER) |
@@ -625,10 +625,11 @@ delivery, drops the upcall and resumes the thread (the `fault_outcome` row of
 **Resume (non-call parks — fail-open).** Each non-call parking syscall
 consumes the disposition before reading its wake deposit, via
 `consume_park_interrupted`, or `consume_park_cancel` for the parks the timer
-expires as a cancel (`sys_ipc_recv`, `sys_wait_set_wait`): INTERRUPTED returns
-`Interrupted`, TIMED_OUT `WouldBlock`, and, for `sys_ipc_recv`, NO_RECEIVER `NoReceiver`,
+expires as a cancel (`sys_ipc_recv`, `sys_wait_set_wait`, `sys_notification_wait`,
+`sys_event_recv`): INTERRUPTED returns `Interrupted`, TIMED_OUT `WouldBlock` (for
+`sys_notification_wait`, success with no bits), and, for `sys_ipc_recv`, NO_RECEIVER `NoReceiver`,
 without reading
-`wakeup_value`/`timed_out`/`ipc_msg` (it clears the per-surface leftovers instead);
+`wakeup_value`/`ipc_msg` (it clears the per-surface leftovers instead);
 NONE proceeds on the normal deposit-read path. Fail-open is required, not a
 convenience: genuine wakers for these surfaces do not stamp, because a
 coalesced wake-before-park deposit (`ParkCommit::RefusedWake`) has no
@@ -800,10 +801,11 @@ interrupts disabled, so it is in no delivery itself, and a delivery takes no rou
    Invariants, invariant 4)
 7. Release sig.lock
 8. Block current thread; return when woken
-9. On wakeup: if the park is INTERRUPTED (a stop, an upcall, or the
-   notification destroyed under the waiter), return Interrupted. Otherwise the
-   sender has already performed bits.swap(0) and stored the result in
-   current_tcb.wakeup_value (0 for a timer wake);
+9. On wakeup (consume_park_cancel): if the park is INTERRUPTED (a stop, an
+   upcall, or the notification destroyed under the waiter), return
+   Interrupted; if it is TIMED_OUT (the timer's cancel_for_timeout), return
+   Ok with no bits. Otherwise the sender has already performed bits.swap(0)
+   and stored the result in current_tcb.wakeup_value;
    tf.set_ipc_return(primary = 0, secondary = wakeup_value); return Ok(0)
 ```
 
@@ -956,7 +958,7 @@ level-readiness witness.
 5. schedule(); on resume:
    if the park is INTERRUPTED -> return Interrupted (a stop, an upcall, or
                                  the queue destroyed under the waiter),
-   else if tcb.timed_out      -> return WouldBlock,
+   else if the park is TIMED_OUT -> return WouldBlock,
    else                       -> return the entry from wakeup_value and
                                  wakeup_tag
 ```
@@ -964,13 +966,11 @@ level-readiness witness.
 The try-once mode never takes the park path, per
 [scheduling-internals.md § Lock Hierarchy](scheduling-internals.md#lock-hierarchy) rule 8.
 
-The `tcb.timed_out` flag is the out-of-band timeout marker — required
-because event-queue entry words may be any `u64` (including 0), so an
-in-band sentinel on `wakeup_value` is unavailable. The flag is set by
-the `BlockedOnEventQueue` arm of `sleep_check_wakeups` when the timer
-arbitrates against `event_queue_post` and wins; cleared by the resuming
-syscall (protocol per
-[thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md#timed_out-cross-cpu-protocol)).
+The park disposition `PARK_DISPOSITION_TIMED_OUT` is the out-of-band timeout marker — required
+because event-queue entry words may be any `u64` (including 0), so an in-band sentinel on
+`wakeup_value` is unavailable. The timer's `cancel_for_timeout` stamps it when it wins against
+`event_queue_post`, and the resuming syscall consumes it with `consume_park_cancel` (protocol per
+[thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md#sleep-list-invariants)).
 
 Lock order: `eq.lock → SLEEP_LIST_LOCK` (the post, the timed-recv arm, and the cancel and destroy
 claims), per
@@ -1379,11 +1379,11 @@ The IPC paths interact with the scheduler through its park and wake primitives:
 already parked sender to its reply, `select_target_cpu` and `enqueue_and_wake` to wake, `schedule`
 to switch away, and `sleep_list_add` and `sleep_list_remove` for timed waits (see § Waking the
 Recipient). The IPC paths also use the `sched::thread` park-episode helpers `open_park_episode`,
-`stamp_park_deposit`, `stamp_cancelled_deposit` and `consume_park_interrupted` (see § Park
-Dispositions and Episodes). The dependency is not one-way: the scheduler's timer path
-`sleep_check_wakeups` dispatches on `IpcThreadState` and claims timed notification and event-queue
-waiters under the source lock, and `post_one_death_event` posts death payloads through
-`event_queue_post`.
+`stamp_park_deposit`, `stamp_cancelled_deposit`, `consume_park_interrupted` and
+`consume_park_cancel` (see § Park Dispositions and Episodes). The dependency is not one-way: the
+scheduler's timer path `sleep_check_wakeups` expires every timed IPC park through
+`syscall::thread::cancel_for_timeout`, which locks the source the park is bound to, and
+`post_one_death_event` posts death payloads through `event_queue_post`.
 
 The scheduler's preemption timer does not interrupt the IPC fast path. Syscall entry
 masks interrupts, and every IPC object lock is an IRQ-disabling

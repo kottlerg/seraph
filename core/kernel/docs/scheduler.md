@@ -1591,12 +1591,14 @@ disabled (bounded by
 [scheduling-internals.md § Lock Hierarchy](scheduling-internals.md#lock-hierarchy) and by the
 length of the syscall the target is in), and `schedule()` with its switch; there is no tick term.
 A self-wake runs at the waker's syscall or interrupt exit. A timed wake adds the rounding of its
-deadline to CPU 0's next tick (at most one tick), CPU 0's own interval with interrupts masked,
-and the sleep batch's claims ahead of it
-([thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md#sleep-list-invariants) § Sleep List
-Invariants, invariant 6). The bound holds for the CPU the wake's placement chose, which for an RT
-thread is one it outranks whenever an eligible CPU of the placement's window runs and queues only
-lower levels (§ Thread Assignment), the window holding every CPU in a boot of up to 128 CPUs
+deadline to the next tick of the CPU whose sleep list holds the sleeper, the CPU it parked on
+(its `sleep_cpu`; at most one tick), that CPU's own interval with interrupts masked, and the
+sleep batch's claims ahead of it on that list
+([thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md#sleep-list-invariants)
+§ Sleep List Invariants, invariants 5 and 6). The bound holds for the CPU the wake's placement
+chose, which for an RT thread is one it outranks whenever an eligible CPU of the placement's
+window runs and queues only lower levels (§ Thread Assignment), the window holding every CPU in
+a boot of up to 128 CPUs
 (§ Load Balancing, "Scan windows"). An RT wake is placed behind a running thread of its own or a
 higher level when every eligible CPU of that window runs or queues such a thread, when hard
 affinity, the save-window pin or a synchronous wake's guard places it, and when the levels its

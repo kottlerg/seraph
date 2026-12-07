@@ -494,7 +494,7 @@ unsafe fn boot_numa(boot_info_phys: u64) -> boot_protocol::NumaInfo
 #[expect(
     clippy::large_stack_frames,
     reason = "the lint's estimate sums every local of the inlined phases, init's \
-              `ThreadControlBlock` value (1128 B) and `init_image` (304 B) among them, with no \
+              `ThreadControlBlock` value (over 1 KiB) and `init_image` (304 B) among them, with no \
               overlap; the compiled frame is far smaller, and on riscv64 `cargo xtask build` \
               checks it against the kernel frame bound (docs/coding-standards.md § Kernel Stack \
               Frames); it runs on the 64 KiB boot handoff stack, whose measured boot peak is \
@@ -1788,7 +1788,6 @@ unsafe fn kernel_entry_post_rebase(
                         ipc_buffer: 0,
                         wakeup_value: 0,
                         wakeup_tag: 0,
-                        timed_out: false,
                         iopb: core::ptr::null_mut(),
                         blocked_on_object: core::ptr::null_mut(),
                         cspace: core::ptr::null_mut(),
@@ -1805,7 +1804,8 @@ unsafe fn kernel_entry_post_rebase(
                         exit_reason: 0,
                         sleep_deadline: core::sync::atomic::AtomicU64::new(0),
                         sleep_node: crate::sched::deadline_heap::DeadlineNode::new(),
-                        sleep_expiry: crate::sched::thread::SleepExpiry::EMPTY,
+                        expiry_pins: core::sync::atomic::AtomicU32::new(0),
+                        expiry_carry: crate::sched::thread::ExpiryCarry::EMPTY,
                         extended: sched::thread::ExtendedState::from_raw(init_extended_area),
                         registry: crate::sched::registry_list::RegistryLinks::new(),
                         idle_halts_mark_cpu: core::sync::atomic::AtomicU32::new(

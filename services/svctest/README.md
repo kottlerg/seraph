@@ -257,8 +257,10 @@ services/svctest/
         │                      #   made fewer calls over 2 s outside the stalls),
         │                      #   the median logged, the slow ones a
         │                      #   host stall overlapped left out, which an RT watcher pinned
-        │                      #   beside the probe sees (a hold of its CPU, or of CPU 0,
-        │                      #   whose tick ends every sleep)
+        │                      #   beside the probe sees (a hold of its CPU, whose tick ends
+        │                      #   its sleeps; not a hold of another CPU, and higher RT work
+        │                      #   or kernel time there reads as one), at most one call in 2
+        │                      #   left out (more runs the load again)
         ├── unmount.rs         # vfsd `UNMOUNT`: refusals, busy then forced, stale handles,
         │                      #   fall-through, remount, a mapped page across the unmount,
         │                      #   a killed fs driver, its death's reason from a worker's exit

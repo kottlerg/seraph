@@ -9,14 +9,24 @@
 //! to judge, with the cause of the shortfall. The phase
 //! (`services/svctest/src/phases/fair_load.rs`) measures; this crate decides.
 //!
-//! The stalls are the spans over which a sleeping thread that outranks every
-//! fair thread on the probe's CPU did not run: the kernel runs such a thread at
-//! its wake whatever fair work the CPU holds, and the tick of the CPU a thread
-//! slept on makes its timed wake, so a wake that came late is the host holding
-//! the probe's CPU, not the kernel running something else there. That hold
-//! delays the probe's calls. A call slower than the rules' `slow` that overlaps a stall is
-//! left out of the judgement, a call the kernel delayed as well when a stall
-//! overlaps it; one that no stall overlaps stays, however slow.
+//! The stalls are the spans over which a sleeping thread at the lowest
+//! strict-priority level, pinned to the probe's CPU, did not run past its
+//! wake. The kernel runs it at its wake whatever fair work the CPU holds, and
+//! the tick of the CPU it slept on makes its timed wake, so a host hold of the
+//! probe's CPU makes a stall. Guest work it does not outrank makes one too: a
+//! ready thread at a higher strict-priority level on that CPU, or kernel time
+//! there, since the kernel preempts for a wake only at the CPU's next return
+//! to user mode. A stall is therefore no proof of a host hold. A hold of
+//! another CPU makes none. A call slower than the rules' `slow` that overlaps
+//! a stall is left out of the judgement, a call the kernel delayed as well
+//! when a stall overlaps it; one that no stall overlaps stays, however slow.
+//!
+//! The calls left out are bounded, so that stalls, of the host or of guest
+//! work the watcher cannot tell from them, cannot leave the judgement to the
+//! few calls they spared: at most one in the rules' `left_out_share` of the
+//! calls made is left out, and past that the judgement is
+//! [`CallVerdict::TooManyLeftOut`], which another run of the load can make up
+//! as it makes up a shortfall the host stalls caused.
 //!
 //! The calls of several runs of one load are judged together, so that a phase
 //! whose run the host stalls can run the load again and judge the calls of
@@ -78,6 +88,10 @@ pub struct CallRules
     /// or enough made of which the stalls left out too many, are the host's,
     /// which another run of the load can make up.
     pub ran_for: Duration,
+    /// The share, as a divisor, of the calls made that the stalls may leave
+    /// out: more than one in this many left out is
+    /// [`CallVerdict::TooManyLeftOut`].
+    pub left_out_share: usize,
 }
 
 /// One run of a load: the probe's calls, the host stalls the watcher saw,
@@ -124,6 +138,14 @@ pub enum CallVerdict
         stalled: Duration,
         cause: Shortfall,
     },
+    /// Enough calls are left outside host stalls, but the stalls left out
+    /// more than one in the rules' `left_out_share` of the `made` calls.
+    TooManyLeftOut
+    {
+        judged: usize,
+        left_out: usize,
+        made: usize,
+    },
 }
 
 /// The time the stalls cover inside `window`, overlaps between stalls counted
@@ -152,7 +174,9 @@ pub fn stalled_within(stalls: &[Span], window: Span) -> Duration
 /// With fewer than `rules.min_calls` left, the shortfall is the kernel's when
 /// the runs made fewer than that many calls, judged or left out, and their
 /// windows, less the stalls in them, add up to `rules.ran_for` or more; it is
-/// the host's otherwise.
+/// the host's otherwise. With enough left but more than one in
+/// `rules.left_out_share` of the calls made left out, the judgement is
+/// [`CallVerdict::TooManyLeftOut`].
 #[must_use]
 pub fn judge_calls(runs: &[Run<'_>], rules: &CallRules) -> CallVerdict
 {
@@ -167,6 +191,10 @@ pub fn judge_calls(runs: &[Run<'_>], rules: &CallRules) -> CallVerdict
                 .map(|call| call.took)
         })
         .collect();
+    let made = runs
+        .iter()
+        .map(|run| run.calls.len())
+        .fold(0, usize::saturating_add);
     if judged.len() < rules.min_calls
     {
         let (ran, stalled) =
@@ -178,10 +206,6 @@ pub fn judge_calls(runs: &[Run<'_>], rules: &CallRules) -> CallVerdict
                         stalled.saturating_add(held),
                     )
                 });
-        let made = runs
-            .iter()
-            .map(|run| run.calls.len())
-            .fold(0, usize::saturating_add);
         let cause = if made < rules.min_calls && ran >= rules.ran_for
         {
             Shortfall::Kernel
@@ -195,6 +219,15 @@ pub fn judge_calls(runs: &[Run<'_>], rules: &CallRules) -> CallVerdict
             ran,
             stalled,
             cause,
+        };
+    }
+    let left_out = made.saturating_sub(judged.len());
+    if left_out.saturating_mul(rules.left_out_share) > made
+    {
+        return CallVerdict::TooManyLeftOut {
+            judged: judged.len(),
+            left_out,
+            made,
         };
     }
     let slowest = quantile(&judged, 100);

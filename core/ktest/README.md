@@ -313,9 +313,10 @@ selected are the ones [core/kernel/docs/transient-execution.md §
 Controls](../kernel/docs/transient-execution.md#controls) states for the inputs it reports, and that
 on every CPU, the case pinned there in turn, the controls in effect equal the selection; it logs the
 inputs, the selection, and the controls in effect on every CPU (or on the first that differs). On
-RISC-V, `src/arch/riscv64/sbi_gating.rs` checks that `SYS_SBI_CALL` refuses the SBI extensions of
-the kernel floor (TIME, HSM, PMU, SUSP and DBCN) through a cap holding every sanctioned right, and
-sanctioned ones the cap lacks the right for, and
+RISC-V, `src/arch/riscv64/sbi_gating.rs` checks that `SYS_SBI_CALL` refuses, through a cap holding
+every right, the SBI extensions outside the kernel floor (TIME, HSM, PMU, SUSP, DBCN and CPPC), a
+function of an admitted extension outside it (SRST function 1, Base function 7) and a reserved reset
+type, and refuses an admitted call the cap lacks the right for, and
 `src/arch/riscv64/single_step.rs` checks that a handler steps a thread of a fresh address space
 through a stub written there, one
 instruction at a time, by planting `c.ebreak` at the successor `riscv_step` computes (with

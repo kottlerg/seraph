@@ -39,6 +39,7 @@ mod reserve;
 
 pub use cache::{CACHE_CHUNKS_MAX, CACHE_POOL_SHARE, CacheFill, Refill, RefillRuns, cache_bound};
 pub use node::{MAX_NODES, NODE_NONE, NodeOrder, node_class};
+pub use reserve::window_record;
 
 /// Runs one grant reply can carry: the IPC reply-side cap-slot capacity.
 pub const MAX_GRANT_RUNS: usize = MSG_CAP_SLOTS_MAX;
@@ -320,9 +321,10 @@ impl AaNode for BySize
 /// kernel's merge, the running totals, and the receive threads' caches of
 /// free demand-chunk runs (`cache`). The totals are atomics, so a holder of
 /// the ledger lock shared reads them; each is written through `&mut self`,
-/// but for the pages of the cached runs, which a shared demand fault's take
-/// of a cached run lowers through `&self` by a compare-and-swap that checks
-/// the room ([`FreePool::reserve_listed`]).
+/// but for the pages of the cached runs and the reserved ones, which a shared
+/// demand fault's take of a cached or a reserved run lowers through `&self`
+/// by a compare-and-swap of the listed pages that checks the room
+/// ([`FreePool::reserve_listed`], [`FreePool::reserve_reserved`]).
 pub struct FreePool
 {
     /// The root of the address tree, [`NODE_NULL`] for an empty pool.
@@ -344,7 +346,8 @@ pub struct FreePool
     caches: NodeIdx,
     /// Pages of the cached runs, on a cache or in a refill in flight.
     cached: AtomicU64,
-    /// Pages of the runs on a cache.
+    /// Pages of the runs off the pool's lists that a selection reaches: those
+    /// on a cache, and those reserved for superpage windows' chunks.
     listed: AtomicU64,
     /// Drains so far ([`FreePool::drain_caches`]): a refill that began
     /// before the last drain files no run on a cache.
@@ -509,7 +512,6 @@ impl FreePool
         self.free_pages
             .load(Ordering::Relaxed)
             .saturating_add(self.listed.load(Ordering::Relaxed))
-            .saturating_add(self.reserved.load(Ordering::Relaxed))
     }
 
     /// Runs on the list.

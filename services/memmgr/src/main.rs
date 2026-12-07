@@ -25,11 +25,11 @@ use free_pool::{
     Grant, HANDLE_SLOTS, Ledger, MAX_GRANT_RUNS, NO_MAX, NO_REGION_ID, NODE_NULL, Node, NodeError,
     NodeHandle, NodeIdx, NodeOrder, NodeSpec, PRESSURE_SLICE, PROCESS_SLOTS, PT_DONATION_PAGES,
     PressureBits, PressureLevel, PressureState, RecheckBudget, RegionError, ResidentPath,
-    ResizeError, SLOT_CACHE_MARK, SLOT_CACHE_SLOTS, SUB_NODE_SLOTS, SUPERPAGE_BYTES,
-    SUPERPAGE_CHUNKS, SealError, SelectError, Share, SlotCache, SlotStore, Teardown,
-    TeardownBudget, WordStore, ZERO_FRAME_SPAN, arena::Slot, chunk::table_height, chunk_count,
-    chunk_for, commit::grow_need, commit::regrow_need, fault_window, leaf_windows, pending_from,
-    region_grants, region_slots, reserve_pages,
+    ResizeError, SLOT_CACHE_MARK, SLOT_CACHE_SLOTS, SUB_NODE_SLOTS, SUPERPAGE_BYTES, SealError,
+    SelectError, Share, SlotCache, SlotStore, Teardown, TeardownBudget, WordStore, ZERO_FRAME_SPAN,
+    arena::Slot, chunk::table_height, chunk_count, chunk_for, commit::grow_need,
+    commit::regrow_need, fault_window, leaf_windows, pending_from, region_grants, region_slots,
+    reserve_pages,
 };
 
 use free_pool::lock::{
@@ -3853,6 +3853,7 @@ fn make_page_private(
         home: None,
         further: Further::NONE,
         superpage: None,
+        reserved: false,
     };
     let Ok(frame) = private_copy_locked(l, &target, region, att)
     else
@@ -4124,12 +4125,13 @@ fn select_fault_run(
     }
 }
 
-/// The run of `pages` admitted pages a fault backs: a whole chunk's
-/// reserved run, or the run of a superpage window its fault opens
+/// The run of `pages` admitted pages a fault backs: a whole reserved
+/// chunk's, carved from its window's ([`free_pool::Ledger::take_reserved_chunk`]),
+/// or the faulting chunk's of a superpage window its fault opens
 /// ([`reserve_superpage`]) (services/memmgr/docs/memory-pool.md § Superpage
 /// windows), else one from the faulting thread's cache when it holds one
 /// (§ Per-CPU caches), else one covering run of the pool's, else the largest.
-/// A part of a reserved chunk releases the chunk's run to the pool first.
+/// A part of a reserved chunk releases its window to the pool first.
 /// [`FaultDecline::NoFreePage`] when the selection fails.
 fn select_fault_pages(
     l: &mut MemLedger,
@@ -4145,17 +4147,22 @@ fn select_fault_pages(
         grant.entries[0] = (run.cap_slot, DEMAND_CHUNK_PAGES, run.phys_base);
         grant
     };
-    if let Some((reg, order)) = target.superpage
+    if let Some(reg) = target.superpage
     {
-        // Off NORMAL a reserved run goes back to the pool rather than
-        // complete a window the kernel would promote.
+        // Off NORMAL a reserved window goes back to the pool rather than
+        // be completed into one the kernel would promote.
         if pages != DEMAND_CHUNK_PAGES || current_pressure() != PressureLevel::Normal
         {
-            l.release_reserved_chunk(reg, target.page_base);
+            if target.reserved
+            {
+                l.release_reserved_chunk(reg, target.page_base);
+            }
         }
-        else if let Some(run) = l
-            .take_reserved_chunk(reg, target.page_base)
-            .or_else(|| reserve_superpage(l, target, reg, &order))
+        else if let Some(run) = target
+            .reserved
+            .then(|| l.take_reserved_chunk(reg, target.page_base, split))
+            .flatten()
+            .or_else(|| reserve_superpage(l, target, reg))
         {
             return Ok(one(run));
         }
@@ -4193,21 +4200,15 @@ fn select_fault_pages_near(l: &mut MemLedger, pages: u32, home: u16)
 /// an uncommitted region with no attachment, whose window lies whole in it
 /// with no chunk entry ([`free_pool::Ledger::window_clear`]), one run of a
 /// superpage starting at an aligned physical address is taken off the pool
-/// from the classes of `order` ([`free_pool::FreePool::take_superpage`]),
-/// split into chunk runs, each congruent with its chunk, and every chunk of
-/// the window but the faulting one is reserved on its run
-/// ([`free_pool::Ledger::reserve_window`]); a run no chunk took goes back to
-/// the pool. The splits run under the exclusive hold of the fault, a window's
-/// [`SUPERPAGE_CHUNKS`] - 1 of them once for its chunks' faults. `None`,
-/// the pool unchanged, when the window is not one to open, the arena cannot
-/// hold its records, no class holds an aligned superpage, or a split is
-/// refused.
-fn reserve_superpage(
-    l: &mut MemLedger,
-    target: &FaultTarget,
-    reg: NodeIdx,
-    order: &NodeOrder,
-) -> Option<FreeRun>
+/// from the classes of the node order of the fault's home
+/// ([`free_pool::FreePool::take_superpage`]), the faulting chunk's run is
+/// carved out of it, and every other chunk of the window is reserved on the
+/// rest ([`free_pool::Ledger::reserve_window`]), at most two splits; each
+/// later fault of the window carves its own chunk's run from what is left.
+/// `None`, the pool unchanged, when the window is not one to open, the arena
+/// cannot hold its records, no class holds an aligned superpage, or a split
+/// is refused.
+fn reserve_superpage(l: &mut MemLedger, target: &FaultTarget, reg: NodeIdx) -> Option<FreeRun>
 {
     let win = target.page_base & !(SUPERPAGE_BYTES - 1);
     if target.committed.is_some()
@@ -4223,65 +4224,13 @@ fn reserve_superpage(
     {
         return None;
     }
-    let run = l.pool.take_superpage(&mut l.arena, order, split)?;
-    let mut runs = [FreeRun {
-        cap_slot: 0,
-        page_count: 0,
-        phys_base: 0,
-    }; SUPERPAGE_CHUNKS as usize];
-    let chunk = u64::from(DEMAND_CHUNK_PAGES);
-    let mut left = run;
-    for piece in &mut runs
+    let order = match target.home
     {
-        if left.page_count <= chunk
-        {
-            *piece = left;
-            left.page_count = 0;
-            break;
-        }
-        let Some(tail) = split(left.cap_slot, CHUNK_BYTES)
-        else
-        {
-            break;
-        };
-        *piece = FreeRun {
-            page_count: chunk,
-            ..left
-        };
-        left = FreeRun {
-            cap_slot: tail,
-            page_count: left.page_count.saturating_sub(chunk),
-            phys_base: left.phys_base.saturating_add(CHUNK_BYTES),
-        };
-    }
-    // The window's chunk the fault is on; it lies in the window.
-    let skip = usize::try_from(target.page_base.saturating_sub(win) / CHUNK_BYTES).unwrap_or(0);
-    let mine = runs
-        .get(skip)
-        .copied()
-        .filter(|run| run.page_count == chunk);
-    if left.page_count > 0 || mine.is_none()
-    {
-        // A split was refused: every run goes back to the pool.
-        for run in runs.iter().chain(core::iter::once(&left))
-        {
-            if run.page_count > 0
-            {
-                insert_run(l, *run);
-            }
-        }
-        return None;
-    }
-    if let Some(piece) = runs.get_mut(skip)
-    {
-        piece.page_count = 0;
-    }
-    l.reserve_window(reg, win, &mut runs, skip);
-    for run in runs.iter().filter(|run| run.page_count > 0)
-    {
-        insert_run(l, *run);
-    }
-    mine
+        Some(home) if NODES.load(Ordering::Relaxed) > 1 => home_order(home),
+        _ => NodeOrder::ONE_NODE,
+    };
+    let run = l.pool.take_superpage(&mut l.arena, &order, split)?;
+    l.reserve_window(reg, target.page_base, run, split)
 }
 
 /// Service a kernel-synthesized page fault for a demand-paged process.
@@ -4431,7 +4380,7 @@ fn handle_fault(held: &mut Held, req: &IpcMessage, answer: &mut Answer)
     };
     target.cache = answer.cache;
     target.home = Some(answer.order.home());
-    target.superpage = Some((reg, answer.order));
+    target.superpage = Some(reg);
     if held.attachment(reg).is_none()
         && let Some(pages) = window_target(held, reg, &region, &mut target)
     {
@@ -4622,20 +4571,17 @@ fn record_shared(l: &MemLedger, req: &IpcMessage, answer: &mut Answer) -> Option
     {
         return None;
     }
-    // A fault that opens a superpage window takes its splits and its
-    // reservations under an exclusive hold ([`reserve_superpage`]), as does
-    // one on a reserved chunk, which [`free_pool::Ledger::fault_shared_window`]
-    // declines.
-    if l.attachment(reg).is_none() && l.window_clear(reg, va & !(SUPERPAGE_BYTES - 1))
-    {
-        return None;
-    }
     let aspace_cap = l.aspace_cap(rec);
     if !region_grants(&region, req.word(2)) || aspace_cap == 0
     {
         return None;
     }
     let reserve = l.growth_floor(pool_total_pages());
+    // A fault that opens a superpage window, or takes the last reserved
+    // chunk of one, goes to an exclusive hold ([`reserve_superpage`]); a
+    // fault on another reserved chunk carves its run here
+    // ([`free_pool::Ledger::fault_shared_window`]).
+    let mut split_shared = split;
     // SAFETY: this thread holds G shared and the stripe of `rec`, the
     // process the fault's badge names (`stripe_key`), which its turn took
     // before G; `answer.cache` and `answer.slots` are this thread's caches,
@@ -4651,6 +4597,7 @@ fn record_shared(l: &MemLedger, req: &IpcMessage, answer: &mut Answer) -> Option
             last_pressure_state(),
             pool_total_pages(),
             &mut answer.runs,
+            Some(&mut split_shared),
         )
     }
     .ok()?;
@@ -4737,6 +4684,7 @@ fn place_unplaced(
         home: None,
         further: Further::NONE,
         superpage: None,
+        reserved: false,
     };
     let all = window_jobs(frames, run.prot);
     let jobs = all.get(..frames.len()).unwrap_or(&[]);
@@ -4814,6 +4762,7 @@ fn fault_target(
         home: None,
         further: Further::NONE,
         superpage: None,
+        reserved: entry.state() == ChunkState::Reserved,
     };
     // The span lies in the chunk, so its page count is at most
     // `DEMAND_CHUNK_PAGES`, and at least 1, the page.
@@ -4895,13 +4844,16 @@ struct FaultTarget
     /// The chunks of the fault's window past the faulting page's
     /// ([`window_target`]), which [`back_fault_span`] backs beside it.
     further: Further,
-    /// The region and the faulting thread's node order of a demand fault the
-    /// superpage windows serve (services/memmgr/docs/memory-pool.md
-    /// § Superpage windows): a whole chunk's run is its reserved one, or
-    /// opens its window ([`reserve_superpage`]), and a part of a reserved
-    /// chunk releases its run first ([`select_fault_pages`]). `None` for
-    /// every other run a fault target backs.
-    superpage: Option<(NodeIdx, NodeOrder)>,
+    /// The region of a demand fault the superpage windows serve
+    /// (services/memmgr/docs/memory-pool.md § Superpage windows): a whole
+    /// chunk's run is carved for it from its window's, or opens its window
+    /// ([`reserve_superpage`]), and a part of a reserved chunk releases its
+    /// window first ([`select_fault_pages`]). `None` for every other run a
+    /// fault target backs.
+    superpage: Option<NodeIdx>,
+    /// The faulting chunk was reserved for its superpage window when the
+    /// fault read its entry ([`fault_target`]).
+    reserved: bool,
 }
 
 /// The chunks past the faulting one that a demand fault's window backs, by
@@ -5217,11 +5169,13 @@ fn take_window_chunk(
     {
         return None;
     }
-    // A reserved chunk is backed by its own run
+    // A reserved chunk is backed by the run carved for it from its window's
     // (services/memmgr/docs/memory-pool.md § Superpage windows).
     let cached = if pages == DEMAND_CHUNK_PAGES
     {
-        l.take_reserved_chunk(reg, base)
+        (entry.state() == ChunkState::Reserved)
+            .then(|| l.take_reserved_chunk(reg, base, split))
+            .flatten()
             .or_else(|| l.pool.cache_pop(&mut l.arena, target.cache))
     }
     else
@@ -5306,10 +5260,12 @@ fn job_of(jobs: &[MapJob], index: usize) -> usize
 /// End the runs `frames` of the window of `target` in the region `reg` under
 /// G, the faulting chunk's first: the chunks of the first `mapped`, each
 /// mapped whole, are unpinned, and each run after them is taken back
-/// ([`undo_fault_run`]). Then the superpage window of each mapped whole
+/// ([`undo_fault_run`]). Then the superpage window of a mapped whole
 /// chunk whose frames lie at an offset from its addresses that is a multiple
 /// of [`SUPERPAGE_BYTES`], as a reserved run's do, counts as filled when
-/// the chunks complete it ([`free_pool::Ledger::note_window_filled`]).
+/// the fault took its last reserved chunk
+/// ([`free_pool::Ledger::take_window_closed`]) and the chunks complete it
+/// ([`free_pool::Ledger::note_window_filled`]).
 fn settle_window(
     held: &mut Held,
     target: &FaultTarget,
@@ -5329,24 +5285,21 @@ fn settle_window(
             undo_fault_run(held, target, reg, frame);
         }
     }
-    if target.superpage.is_none()
+    // A fault's window lies in one superpage window, so the fault closed at
+    // most one.
+    if target.superpage.is_none() || !held.take_window_closed(reg)
     {
         return;
     }
-    let mut checked = None;
-    for frame in frames.iter().take(mapped)
-    {
-        let win = frame.va & !(SUPERPAGE_BYTES - 1);
-        if frame.page_count == DEMAND_CHUNK_PAGES
+    if let Some(frame) = frames.iter().take(mapped).find(|frame| {
+        frame.page_count == DEMAND_CHUNK_PAGES
             && frame
                 .phys_base
                 .wrapping_sub(frame.va)
                 .is_multiple_of(SUPERPAGE_BYTES)
-            && checked != Some(win)
-        {
-            checked = Some(win);
-            held.note_window_filled(reg, frame.va);
-        }
+    })
+    {
+        held.note_window_filled(reg, frame.va);
     }
 }
 

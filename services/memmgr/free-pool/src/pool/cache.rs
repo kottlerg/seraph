@@ -347,11 +347,15 @@ impl FreePool
         self.cached.load(Ordering::Relaxed)
     }
 
-    /// Pages of the runs on a cache, which a drain returns to the pool.
+    /// Pages of the runs on a cache, which a drain returns to the pool: the
+    /// listed pages less the reserved ones, exact under an exclusive hold of
+    /// the ledger lock.
     #[must_use]
     pub fn listed_pages(&self) -> u64
     {
-        self.listed.load(Ordering::Relaxed)
+        self.listed
+            .load(Ordering::Relaxed)
+            .saturating_sub(self.reserved.load(Ordering::Relaxed))
     }
 
     /// Give a receive thread a cache: a new, empty cache node on the pool's
@@ -430,17 +434,29 @@ impl FreePool
     /// did not.
     pub fn reserve_listed(&self, pages: u64, room: impl Fn(u64) -> u64) -> bool
     {
-        let pooled = self.free_pages.load(Ordering::Relaxed);
-        let taken = crate::cas_update(&self.listed, |listed| {
-            let left = listed.checked_sub(pages)?;
-            (room(pooled.saturating_add(listed)) >= pages).then_some(left)
-        })
-        .is_ok();
+        let taken = self.take_listed(pages, room);
         if taken
         {
             self.cached.fetch_sub(pages, Ordering::Relaxed);
         }
         taken
+    }
+
+    /// Take `pages` out of the listed pages, those off the pool's lists that
+    /// a selection reaches, when `room` of the selectable pages is at least
+    /// `pages`: one compare-and-swap of the listed pages, which every take
+    /// under a shared hold makes, a cached run's
+    /// ([`FreePool::reserve_listed`]) or a reserved one's
+    /// ([`FreePool::reserve_reserved`]), so takes made at once never pass the
+    /// room together.
+    pub(super) fn take_listed(&self, pages: u64, room: impl Fn(u64) -> u64) -> bool
+    {
+        let pooled = self.free_pages.load(Ordering::Relaxed);
+        crate::cas_update(&self.listed, |listed| {
+            let left = listed.checked_sub(pages)?;
+            (room(pooled.saturating_add(listed)) >= pages).then_some(left)
+        })
+        .is_ok()
     }
 
     /// Give back `pages` a [`FreePool::reserve_listed`] took, whose run

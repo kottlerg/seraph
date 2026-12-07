@@ -318,11 +318,12 @@ pub const DONATE_MEMORY_CAPS: u64 = 5;
 ///   takes that found an exclusive take served or holding the lock, and their
 ///   spin iterations. Counts that only move up.
 /// * `data[51]` — `reserved_bytes`: the part of `data[3]` in the runs
-///   reserved for the chunks of superpage windows, which every selection
-///   that comes up short releases first.
+///   held for the reserved chunks of superpage windows, which every
+///   selection that comes up short releases first.
 /// * `data[52]`, `data[53]` — the superpage windows memmgr has reserved,
-///   and the windows a fault ended on found backed whole from one aligned
-///   run, every chunk mapped. Counts that only move up.
+///   and the windows the fault that took their last reserved chunk found
+///   backed whole from one aligned run, every chunk mapped. Counts that only
+///   move up.
 ///
 /// The pages in no account are `data[2]` less `data[3]`, `data[4]`,
 /// `data[9]`, `data[20]` and `data[21]`. memmgr keeps each page it owns

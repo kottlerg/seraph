@@ -248,8 +248,8 @@ fn fill_region(l: &mut MemLedger, req: &IpcMessage, handle: Option<u64>) -> Resu
     {
         match path(l, f)
         {
-            // A reserved chunk's run goes back to the pool before the fill
-            // backs the chunk (services/memmgr/docs/memory-pool.md
+            // A reserved chunk's window goes back to the pool before the
+            // fill backs the chunk (services/memmgr/docs/memory-pool.md
             // § Superpage windows).
             FillPath::Back =>
             {

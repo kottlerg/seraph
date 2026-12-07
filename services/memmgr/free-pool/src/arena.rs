@@ -605,6 +605,11 @@ const REGION_NO_EVICT: u64 = 1 << 32;
 /// ([`RegionNode::unregistering`]).
 const REGION_UNREGISTERING: u64 = 1 << 33;
 
+/// The bit of a region node's attribute word set from a fault's take of the
+/// last reserved chunk of a superpage window of the region to that fault's
+/// check of the window ([`RegionNode::window_closed`]).
+const REGION_WINDOW_CLOSED: u64 = 1 << 34;
+
 /// The bits of a region node's attribute word that hold the region's isolation
 /// score ([`RegionNode::fault_score`]), at most [`SPARSE_SCORE`].
 const REGION_SCORE_MASK: u64 = 0xF << REGION_SCORE_SHIFT;
@@ -619,15 +624,19 @@ const REGION_SCORE_SHIFT: u32 = 40;
 const REGION_LEVEL_SHIFT: u32 = 56;
 
 // Every protection bit a region takes, the eviction bit, the unregistering
-// bit and the score's bits lie below the level, each apart from the others,
-// and the score's bits hold every score.
+// bit, the window bit and the score's bits lie below the level, each apart
+// from the others, and the score's bits hold every score.
 const _: () = assert!(
     (MAP_READ | MAP_WRITABLE | MAP_EXECUTABLE) & !REGION_PROT_MASK == 0
         && REGION_NO_EVICT & REGION_PROT_MASK == 0
         && REGION_UNREGISTERING & (REGION_PROT_MASK | REGION_NO_EVICT) == 0
-        && REGION_SCORE_MASK & (REGION_PROT_MASK | REGION_NO_EVICT | REGION_UNREGISTERING) == 0
+        && REGION_WINDOW_CLOSED & (REGION_PROT_MASK | REGION_NO_EVICT | REGION_UNREGISTERING) == 0
+        && REGION_SCORE_MASK
+            & (REGION_PROT_MASK | REGION_NO_EVICT | REGION_UNREGISTERING | REGION_WINDOW_CLOSED)
+            == 0
         && REGION_NO_EVICT < 1 << REGION_LEVEL_SHIFT
         && REGION_UNREGISTERING < 1 << REGION_LEVEL_SHIFT
+        && REGION_WINDOW_CLOSED < 1 << REGION_LEVEL_SHIFT
         && REGION_SCORE_MASK < 1 << REGION_LEVEL_SHIFT
         && REGION_SCORE_MASK >> REGION_SCORE_SHIFT == 0xF
         && SPARSE_SCORE <= 0xF
@@ -693,6 +702,29 @@ impl RegionNode
     pub const fn mark_unregistering(&mut self)
     {
         self.attrs |= REGION_UNREGISTERING;
+    }
+
+    /// Whether a fault took the last reserved chunk of a superpage window of
+    /// the region and has not yet checked the window filled
+    /// (`crate::Ledger::take_window_closed`). The faulting process's stripe,
+    /// held from the take to the check, keeps every other fault of the region
+    /// out between them.
+    #[must_use]
+    pub const fn window_closed(&self) -> bool
+    {
+        self.attrs & REGION_WINDOW_CLOSED != 0
+    }
+
+    /// Mark the region's superpage window closed ([`Self::window_closed`]).
+    pub const fn mark_window_closed(&mut self)
+    {
+        self.attrs |= REGION_WINDOW_CLOSED;
+    }
+
+    /// Clear [`Self::window_closed`].
+    pub const fn clear_window_closed(&mut self)
+    {
+        self.attrs &= !REGION_WINDOW_CLOSED;
     }
 
     /// The region's isolation score: the demand faults with no backed
@@ -934,9 +966,9 @@ pub struct CacheNode
     pub count: u32,
 }
 
-/// A superpage window whose chunks a fault reserved from one aligned run
+/// A superpage window opened on one aligned run
 /// (`services/memmgr/docs/memory-pool.md` § Superpage windows): its region,
-/// its first chunk, and how many of its chunks are still reserved
+/// its first chunk, and which of its chunks are still reserved
 /// ([`crate::chunk::ChunkState::Reserved`]), each of whose entries names
 /// this slot. The records are chained through their own slots' `next` links
 /// from the free pool ([`crate::FreePool`]), `prev` linking back, so the
@@ -949,9 +981,15 @@ pub struct ReserveNode
     pub reg: NodeIdx,
     /// The index in its region of the window's first chunk.
     pub first: u64,
-    /// The window's chunks still reserved, at least 1 while the record is on
-    /// the chain.
-    pub reserved: u32,
+    /// The window's chunks still reserved, bit `i` for its chunk `i`: not
+    /// 0 while the record is on the chain. Once `cut` is set it counts them
+    /// alone, by its set bits.
+    pub untaken: u32,
+    /// The retirement of a chunk's entry, by a cut, a discard or the
+    /// release of the region's table, met a reserved chunk of the window
+    /// ([`crate::FreePool::retire_reserved`]): no chunk of it is taken from
+    /// then on, only released.
+    pub cut: bool,
     /// The record before this one on the chain; [`NODE_NULL`] for the first.
     pub prev: NodeIdx,
 }
@@ -1232,6 +1270,13 @@ impl SlotCache
             *cell = idx;
             self.len = self.len.saturating_add(1);
         }
+    }
+
+    /// Hold again `idx`, the slot [`SlotWrite::take`] last took from it and
+    /// whose node the caller has not written since.
+    pub(crate) fn give_back(&mut self, idx: NodeIdx)
+    {
+        self.push(idx);
     }
 
     /// The last slot it holds, given up.

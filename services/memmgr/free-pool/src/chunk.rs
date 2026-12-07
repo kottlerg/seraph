@@ -69,15 +69,17 @@ pub enum ChunkState
 {
     /// No page of the chunk holds data, and nothing backs it.
     Unbacked,
-    /// No page of the chunk holds data, and a free run of exactly the chunk's
-    /// pages, congruent with the chunk's address modulo
-    /// [`crate::SUPERPAGE_PAGES`] pages, waits on the entry for the chunk's
-    /// first fault: an earlier fault in the chunk's superpage window took one
-    /// aligned run for the whole window and reserved its chunks
+    /// No page of the chunk holds data, and the chunk's pages, congruent with
+    /// its address modulo [`crate::SUPERPAGE_PAGES`] pages, wait for its first
+    /// fault on a free run held for the span of the window's reserved chunks
+    /// it lies in, which the entry of the span's first chunk names: an earlier
+    /// fault in the chunk's superpage window took one aligned run for the
+    /// whole window and reserved its other chunks on it
     /// (`services/memmgr/docs/memory-pool.md` § Superpage windows). The run is
     /// free: mapped nowhere, charged to no budget node, and counted in the
-    /// pool's free pages, and any path but the chunk's fault gives it back to
-    /// the pool before it acts on the chunk.
+    /// pool's free pages, and any path but a fault on a whole chunk of the
+    /// window gives the window's runs back to the pool before it acts on the
+    /// chunk.
     Reserved,
     /// The runs on the entry's run list back the pages the backed mask names,
     /// mapped in the process.
@@ -339,9 +341,9 @@ impl ChunkEntry
         }
     }
 
-    /// The slot of the free run reserved for the chunk and the slot of its
-    /// window's reservation record, while it is reserved
-    /// ([`ChunkState::Reserved`]).
+    /// The slot of the free run held for the span of reserved chunks the
+    /// chunk starts ([`NODE_NULL`] for a chunk inside a span) and the slot of
+    /// its window's record, while it is reserved ([`ChunkState::Reserved`]).
     #[must_use]
     pub const fn reserved(&self) -> Option<(NodeIdx, NodeIdx)>
     {
@@ -469,50 +471,21 @@ impl ChunkEntry
         })
     }
 
-    /// Reserve the unbacked chunk for its superpage window
-    /// ([`ChunkState::Reserved`]): `run` is the slot of a free run of
-    /// exactly the chunk's pages, and `window` the slot of the window's
-    /// reservation record.
-    ///
-    /// # Errors
-    /// [`ChunkError::State`] for a chunk that is not unbacked.
-    pub fn reserve(self, run: NodeIdx, window: NodeIdx) -> Result<Self, ChunkError>
+    /// The entry of a chunk reserved for its superpage window
+    /// ([`ChunkState::Reserved`]): `run` is the slot of the free run held
+    /// for the span of the window's reserved chunks the chunk starts, or
+    /// [`NODE_NULL`] for a chunk inside a span, and `window` the slot of the
+    /// window's record. Only a chunk with no entry, or an unbacked one with no
+    /// run, is reserved.
+    #[must_use]
+    pub const fn reserving(run: NodeIdx, window: NodeIdx) -> Self
     {
-        if self.state != ChunkState::Unbacked
-        {
-            return Err(ChunkError::State);
-        }
-        Ok(Self {
+        Self {
             state: ChunkState::Reserved,
             link: run,
             source: window,
             ..Self::UNBACKED
-        })
-    }
-
-    /// The reserved chunk's run backs its `pages` pages, the chunk's page
-    /// count: the chunk is resident with every page in its mask and the run's
-    /// slot the head of its run list, which the caller rewrites into the
-    /// run's frame record, and the access that faulted resets its age.
-    ///
-    /// # Errors
-    /// [`ChunkError::State`] for a chunk that is not reserved, and
-    /// [`ChunkError::Window`] when `pages` is 0 or more than the chunk
-    /// holds.
-    pub fn take_reserved(self, pages: u32) -> Result<Self, ChunkError>
-    {
-        if self.state != ChunkState::Reserved
-        {
-            return Err(ChunkError::State);
         }
-        let backed = Self::window(0, pages).ok_or(ChunkError::Window)?;
-        Ok(Self {
-            backed,
-            state: ChunkState::Resident,
-            age: 0,
-            source: NODE_NULL,
-            ..self
-        })
     }
 
     /// The reverse of [`Self::back`] for the run at the head of the run list
@@ -1420,7 +1393,7 @@ pub fn probe<S: SlotStore>(arena: &Arena<S>, root: NodeIdx, height: u32, index: 
 
 /// The entry the chunk leaf `leaf` holds: [`ChunkEntry::UNBACKED`] for a
 /// slot that holds no chunk entry.
-fn leaf_entry<S: SlotStore>(arena: &Arena<S>, leaf: NodeIdx) -> ChunkEntry
+pub(crate) fn leaf_entry<S: SlotStore>(arena: &Arena<S>, leaf: NodeIdx) -> ChunkEntry
 {
     if let Node::Chunk(entry) = arena.get(leaf).node
     {
@@ -1518,6 +1491,86 @@ pub fn missing_slots_span<S: SlotStore>(
         prev = index;
     }
     total
+}
+
+/// Write `entry_of(index)` as the entry of each chunk `index` from `first`
+/// to `last`, both included, but `skip`, in the table at `root` of `height`
+/// directory levels, as [`set_entry_from`] writes each, its nodes from
+/// `cache` first: a chunk under the directory above the leaf of the chunk
+/// written before it takes that directory's child for its leaf, with no walk
+/// ([`set_probed`]), so the span costs a walk for each directory above its
+/// leaves rather than one for each chunk. Returns `false` at the first chunk
+/// it cannot write, those before it written, when `arena` may draw fewer
+/// slots than [`missing_slots_span`] counts; a caller that checks that first
+/// writes the span whole.
+pub fn set_span<W: SlotWrite>(
+    arena: &mut W,
+    cache: &mut SlotCache,
+    root: &mut NodeIdx,
+    height: u32,
+    (first, last): (u64, u64),
+    skip: u64,
+    mut entry_of: impl FnMut(u64) -> ChunkEntry,
+) -> bool
+{
+    // The index divided by `RADIX` of the leaves under the directory kept,
+    // and that directory.
+    let mut kept: Option<(u64, NodeIdx)> = None;
+    for index in first..=last
+    {
+        if index == skip
+        {
+            continue;
+        }
+        let entry = entry_of(index);
+        let group = index / RADIX;
+        if let Some((at, dir)) = kept
+            && at == group
+        {
+            let leaf = child(arena.reader(), dir, digit(index, 1));
+            let found = if leaf == NODE_NULL
+            {
+                Probe::Absent(dir)
+            }
+            else
+            {
+                Probe::Leaf(leaf, leaf_entry(arena.reader(), leaf))
+            };
+            if !set_probed(arena, cache, root, height, index, entry, found)
+            {
+                return false;
+            }
+            continue;
+        }
+        if !set_entry_from(arena, cache, root, height, index, entry)
+        {
+            return false;
+        }
+        kept = (height > 0 && index < capacity(height))
+            .then(|| (group, directory_above(arena.reader(), *root, height, index)))
+            .filter(|&(_, dir)| dir != NODE_NULL);
+    }
+    true
+}
+
+/// The directory node directly above the leaf of the chunk `index` in the
+/// table at `root` of `height` directory levels, at least one, or
+/// [`NODE_NULL`] when the table lacks it.
+fn directory_above<S: SlotStore>(
+    arena: &Arena<S>,
+    root: NodeIdx,
+    height: u32,
+    index: u64,
+) -> NodeIdx
+{
+    let mut cur = root;
+    let mut level = height;
+    while level > 1 && cur != NODE_NULL
+    {
+        cur = child(arena, cur, digit(index, level));
+        level = level.saturating_sub(1);
+    }
+    cur
 }
 
 /// Write `entry` as the entry of the chunk `index` in the table at `root` of

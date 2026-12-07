@@ -34,10 +34,16 @@
 //! [`LATENCY_BOUND_US`]. Past them the boot oversubscribes its host's cores,
 //! and a host that holds CPU 1's or CPU 0's host thread off delays every wake
 //! it overlaps, whatever the kernel does, so a stalled boot moves the median
-//! past the bound. There the minimum must stay within it: the bound is still
-//! below the slice wait, which no sample of a kernel that leaves the wake to
-//! the slice expiry escapes, and one wake the host did not delay shows the
-//! IPI preempting in time.
+//! past the bound. A hold of CPU 0 before a wake also moves the wake later in
+//! the spinner's slice, which CPU 1 keeps counting, so even a kernel that
+//! leaves the wake to the slice expiry can take a short sample there. Past
+//! [`crate::UNSCALED_CPUS`] the case therefore judges only the rounds in
+//! phase, whose wake came within [`IN_PHASE_GAP_US`] of the waiter's run in
+//! the round before: the minimum latency among them must stay within the
+//! bound. One in-phase wake the host did not delay shows the IPI preempting in
+//! time, and a kernel that leaves an in-phase wake to the slice expiry waits
+//! well past the bound. A boot with no round in phase logs it and is not
+//! judged: the host held CPU 0 off at every round.
 //!
 //! Needs 2 CPUs and the `SchedControl` cap (skips otherwise).
 
@@ -69,7 +75,8 @@ const WAKER_CPU: u32 = 0;
 const SAMPLES: usize = 200;
 
 /// Bound on the judged wake-to-run latency (µs), the median up to
-/// [`crate::UNSCALED_CPUS`] CPUs and the minimum past them: two 1 ms ticks,
+/// [`crate::UNSCALED_CPUS`] CPUs and the in-phase minimum past them
+/// ([`IN_PHASE_GAP_US`]): two 1 ms ticks,
 /// well below the wait for the spinner's 10 ms slice, with room for an
 /// emulated CPU's IPI delivery. A kernel that leaves the wake to the slice
 /// expiry read a minimum of 6.7 ms and a median of 9.0 ms at 4 CPUs under KVM.
@@ -77,6 +84,15 @@ const SAMPLES: usize = 200;
 /// wake apart from does not grow with the width, so a bound stretched by
 /// [`crate::scaled_bound`] would pass that wait at 128 CPUs.
 const LATENCY_BOUND_US: u64 = 2_000;
+
+/// Longest gap (µs) from the waiter's run in the round before to a wake for
+/// which the round is in phase: the waker's one-tick sleep, rounded to CPU 0's
+/// next tick, is at most 2 ms, and 1 ms more is room for the acknowledgement's
+/// delivery. A kernel that leaves the wake to the slice expiry refills the
+/// spinner's slice at the expiry that lets the waiter run, so it leaves an
+/// in-phase wake waiting at least the slice less this gap and a tick of
+/// rounding, 6 ms.
+const IN_PHASE_GAP_US: u64 = 3_000;
 
 /// Wait for one acknowledgement in the cross-CPU case (ms), applied through
 /// [`crate::scaled_bound`]: past a whole slice, so only a lost wake reaches it.
@@ -104,6 +120,10 @@ static WOKE_AT_US: AtomicU64 = AtomicU64::new(0);
 
 /// The cross-CPU latencies (µs), one per round.
 static LATENCY_US: [AtomicU64; SAMPLES] = [const { AtomicU64::new(0) }; SAMPLES];
+
+/// Each cross-CPU round's gap (µs) from the waiter's run in the round before
+/// to the round's wake, `u64::MAX` for the first round.
+static GAP_US: [AtomicU64; SAMPLES] = [const { AtomicU64::new(0) }; SAMPLES];
 
 /// The caps a child holds, in its own `CSpace`; a zero slot is unused.
 #[derive(Clone, Copy)]
@@ -201,13 +221,16 @@ extern "C" fn cross_cpu_waiter(arg: u64) -> !
 }
 
 /// Cross-CPU waker: take [`SAMPLES`] wake-to-run latencies into
-/// [`LATENCY_US`], then report [`MEASURED`] or [`MEASURE_FAILED`].
+/// [`LATENCY_US`], and each round's gap from the waiter's previous run to its
+/// wake into [`GAP_US`], then report [`MEASURED`] or [`MEASURE_FAILED`].
 extern "C" fn cross_cpu_waker(arg: u64) -> !
 {
     // SAFETY: arg is this child's ARGS entry, published before its start.
     let a: Args = unsafe { spawn::child_args(arg) };
     let mut outcome = MEASURED;
-    for slot in &LATENCY_US
+    // The first round follows no run of the waiter: its gap is unknown.
+    let mut woke_before = None;
+    for (slot, gap) in LATENCY_US.iter().zip(&GAP_US)
     {
         // A tick's sleep: the waiter has blocked again and the spinner runs.
         let sent_at = thread_sleep(1)
@@ -222,10 +245,13 @@ extern "C" fn cross_cpu_waker(arg: u64) -> !
             outcome = MEASURE_FAILED;
             break;
         };
-        slot.store(
-            WOKE_AT_US.load(Ordering::Acquire).saturating_sub(sent_at),
+        let woke_at = WOKE_AT_US.load(Ordering::Acquire);
+        slot.store(woke_at.saturating_sub(sent_at), Ordering::Relaxed);
+        gap.store(
+            woke_before.map_or(u64::MAX, |before| sent_at.saturating_sub(before)),
             Ordering::Relaxed,
         );
+        woke_before = Some(woke_at);
     }
     notification_send(a.done, outcome).ok();
     thread_exit();
@@ -436,19 +462,28 @@ fn cross_cpu(ctx: &TestContext, cpus: u64) -> TestResult
 }
 
 /// Log the minimum, median, 99th percentile and worst of [`LATENCY_US`],
-/// and hold the median to [`LATENCY_BOUND_US`] on a boot of
-/// [`crate::UNSCALED_CPUS`] CPUs or fewer, the minimum on a wider one.
+/// the count of rounds in phase and their minimum, and hold the median to
+/// [`LATENCY_BOUND_US`] on a boot of [`crate::UNSCALED_CPUS`] CPUs or fewer,
+/// the in-phase minimum on a wider one.
 fn check_latencies(cpus: u64) -> TestResult
 {
     let mut sorted = [0u64; SAMPLES];
-    for (out, sample) in sorted.iter_mut().zip(&LATENCY_US)
+    let mut in_phase = 0u64;
+    let mut in_phase_min = u64::MAX;
+    for ((out, sample), gap) in sorted.iter_mut().zip(&LATENCY_US).zip(&GAP_US)
     {
         *out = sample.load(Ordering::Relaxed);
+        if gap.load(Ordering::Relaxed) <= IN_PHASE_GAP_US
+        {
+            in_phase += 1;
+            in_phase_min = in_phase_min.min(*out);
+        }
     }
     let summary = bench::summarize(&mut sorted)
         .ok_or("rt_wake_preempt: no wake-to-run sample to summarize")?;
     crate::log_args(format_args!(
-        "rt_wake_preempt: wake-to-run min_us={} median_us={} p99_us={} worst_us={}",
+        "rt_wake_preempt: wake-to-run min_us={} median_us={} p99_us={} worst_us={} \
+         in_phase={in_phase}",
         summary.min, summary.p50, summary.p99, summary.max
     ));
     if cpus <= crate::UNSCALED_CPUS
@@ -457,10 +492,17 @@ fn check_latencies(cpus: u64) -> TestResult
         {
             return Err("rt_wake_preempt: the median wake-to-run latency exceeds its bound");
         }
+        return Ok(());
     }
-    else if summary.min > LATENCY_BOUND_US
+    if in_phase == 0
     {
-        return Err("rt_wake_preempt: the minimum wake-to-run latency exceeds its bound");
+        crate::log("rt_wake_preempt: no wake in phase, latency not judged");
+        return Ok(());
+    }
+    crate::log_u64("rt_wake_preempt: in-phase wake-to-run min_us=", in_phase_min);
+    if in_phase_min > LATENCY_BOUND_US
+    {
+        return Err("rt_wake_preempt: the in-phase minimum wake-to-run latency exceeds its bound");
     }
     Ok(())
 }

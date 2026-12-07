@@ -105,7 +105,9 @@ pub fn sys_sbi_call(tf: UserFrame) -> Result<u64, SyscallError>
     let _slot = unsafe { super::lookup_cap(cspace, sbi_cap_idx, required) }?;
 
     // Forward the SBI call to firmware; SBI errors map to NotSupported.
-    crate::arch::current::sbi_forward(extension, function, a0, a1, a2)
+    // SAFETY: sbi_required_right returned a right for `extension` above, so it
+    // is a sanctioned extension, sbi_forward's contract.
+    unsafe { crate::arch::current::sbi_forward(extension, function, a0, a1, a2) }
         .map_err(|()| SyscallError::NotSupported)
 }
 

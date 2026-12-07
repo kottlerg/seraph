@@ -1366,8 +1366,10 @@ pub const IOPB_PARTS: usize;
 
 /// Forward a sanctioned SBI call to firmware, mapping SBI errors to `Err(())`
 /// (and always `Err(())` on x86-64, which has no SBI).
-/// Called only by the neutral `syscall::sbi` handler.
-pub fn sbi_forward(extension: u64, function: u64, a0: u64, a1: u64, a2: u64) -> Result<u64, ()>;
+/// Called only by the neutral `syscall::sbi` handler. Safety: `extension` is
+/// one `syscall::sbi::sbi_required_right` sanctions.
+pub unsafe fn sbi_forward(extension: u64, function: u64, a0: u64, a1: u64, a2: u64)
+    -> Result<u64, ()>;
 
 /// Allocate architecture-specific per-CPU tables during SMP bring-up: x86-64
 /// per-AP GDT/TSS, AP IST stacks, and NMI-backtrace storage; RISC-V each CPU's

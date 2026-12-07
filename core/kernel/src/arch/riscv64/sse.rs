@@ -262,13 +262,23 @@ pub unsafe fn arm(index: u8, offset: u16, width: u8, period: u64) -> Result<(), 
         release_event();
         Err(NotArmed { reason, error })
     };
-    let ret = sbi_call(
-        EXT_SSE,
-        FID_REGISTER,
-        EVENT_LOCAL_PMU_OVERFLOW,
-        entry,
-        hart as u64,
-    );
+    // SAFETY: SSE register names two addresses, both in the form the event's
+    // delivery uses, S-mode virtual addresses under the kernel's translation:
+    // the entry, `sse_entry`, in kernel text, and its argument, this hart's
+    // record in the slab `init_storage` allocated in Phase 4, which is never
+    // freed. Both stay valid for the kernel's lifetime. The record is written
+    // above and the `record` borrow has ended, so no live reference aliases
+    // it; the firmware writes neither, and the entry reads the record only
+    // once the event is enabled below. This module manages the event.
+    let ret = unsafe {
+        sbi_call(
+            EXT_SSE,
+            FID_REGISTER,
+            EVENT_LOCAL_PMU_OVERFLOW,
+            entry,
+            hart as u64,
+        )
+    };
     if ret.error != 0
     {
         return Err(NotArmed {
@@ -276,21 +286,31 @@ pub unsafe fn arm(index: u8, offset: u16, width: u8, period: u64) -> Result<(), 
             error: ret.error,
         });
     }
-    let ret = sbi_call(EXT_SSE, FID_ENABLE, EVENT_LOCAL_PMU_OVERFLOW, 0, 0);
+    // SAFETY: SSE enable takes an event ID and names no address; the event it
+    // lets the firmware deliver was registered above, with its entry and
+    // record complete and live for the kernel's lifetime.
+    let ret = unsafe { sbi_call(EXT_SSE, FID_ENABLE, EVENT_LOCAL_PMU_OVERFLOW, 0, 0) };
     if ret.error != 0
     {
         return refused("sse-enable", ret.error);
     }
-    let ret = sbi_call(EXT_SSE, FID_HART_UNMASK, 0, 0, 0);
+    // SAFETY: SSE hart_unmask takes no argument and names no address; it lets
+    // this hart take the event registered and enabled above.
+    let ret = unsafe { sbi_call(EXT_SSE, FID_HART_UNMASK, 0, 0, 0) };
     if ret.error != 0
     {
         return refused("sse-unmask", ret.error);
     }
-    let ret = sbi_call5(
-        EXT_PMU,
-        FID_COUNTER_START,
-        [u64::from(index), 1, START_SET_INIT_VALUE, initial, 0],
-    );
+    // SAFETY: PMU counter_start takes a counter index, a mask, flags and an
+    // initial value; without the snapshot flag it names no address. The
+    // counter is the one the caller claimed for the detector.
+    let ret = unsafe {
+        sbi_call5(
+            EXT_PMU,
+            FID_COUNTER_START,
+            [u64::from(index), 1, START_SET_INIT_VALUE, initial, 0],
+        )
+    };
     if ret.error != 0
     {
         return refused("counter-start", ret.error);
@@ -312,12 +332,18 @@ fn rearm(hart: &SseHart)
 {
     use super::sbi::{sbi_call, sbi_call5};
     use pmu::riscv::{EXT_PMU, FID_COUNTER_START, FID_COUNTER_STOP, START_SET_INIT_VALUE};
-    let _ = sbi_call(EXT_PMU, FID_COUNTER_STOP, hart.index, 1, 0);
-    let _ = sbi_call5(
-        EXT_PMU,
-        FID_COUNTER_START,
-        [hart.index, 1, START_SET_INIT_VALUE, hart.initial, 0],
-    );
+    // SAFETY: PMU counter_stop takes a counter index, a mask and flags, names
+    // no address, and stops the detector's own counter.
+    let _ = unsafe { sbi_call(EXT_PMU, FID_COUNTER_STOP, hart.index, 1, 0) };
+    // SAFETY: as for the counter start in `arm`: scalar arguments, no
+    // snapshot flag, and the detector's own counter.
+    let _ = unsafe {
+        sbi_call5(
+            EXT_PMU,
+            FID_COUNTER_START,
+            [hart.index, 1, START_SET_INIT_VALUE, hart.initial, 0],
+        )
+    };
 }
 
 /// `scountovf`: the overflow bit of each counter, by CSR offset.
@@ -378,11 +404,15 @@ pub fn restart() -> bool
     {
         return false;
     };
-    let ret = sbi_call5(
-        EXT_PMU,
-        FID_COUNTER_START,
-        [hart.index, 1, START_SET_INIT_VALUE, hart.initial, 0],
-    );
+    // SAFETY: as for the counter start in `arm`: scalar arguments, no
+    // snapshot flag, and the detector's own counter.
+    let ret = unsafe {
+        sbi_call5(
+            EXT_PMU,
+            FID_COUNTER_START,
+            [hart.index, 1, START_SET_INIT_VALUE, hart.initial, 0],
+        )
+    };
     ret.error == 0 || ret.error == ALREADY_STARTED
 }
 
@@ -393,8 +423,12 @@ pub fn restart() -> bool
 fn release_event()
 {
     use super::sbi::sbi_call;
-    let _ = sbi_call(EXT_SSE, FID_DISABLE, EVENT_LOCAL_PMU_OVERFLOW, 0, 0);
-    let _ = sbi_call(EXT_SSE, FID_UNREGISTER, EVENT_LOCAL_PMU_OVERFLOW, 0, 0);
+    // SAFETY: SSE disable takes an event ID, names no address, and stops the
+    // delivery of the event this module registered.
+    let _ = unsafe { sbi_call(EXT_SSE, FID_DISABLE, EVENT_LOCAL_PMU_OVERFLOW, 0, 0) };
+    // SAFETY: SSE unregister takes an event ID and names no address; after it
+    // the firmware holds neither the entry nor the record.
+    let _ = unsafe { sbi_call(EXT_SSE, FID_UNREGISTER, EVENT_LOCAL_PMU_OVERFLOW, 0, 0) };
 }
 
 /// Stop the detector on this hart after its counter was lost: release the

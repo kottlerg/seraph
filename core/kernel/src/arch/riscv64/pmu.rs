@@ -82,7 +82,9 @@ impl ArchPmu
 #[cfg(not(test))]
 fn counter_info(index: u64) -> Option<CounterInfo>
 {
-    let ret = sbi_call(EXT_PMU, FID_COUNTER_GET_INFO, index, 0, 0);
+    // SAFETY: PMU counter_get_info takes a counter index, names no address,
+    // and returns the description in a register.
+    let ret = unsafe { sbi_call(EXT_PMU, FID_COUNTER_GET_INFO, index, 0, 0) };
     (ret.error == 0).then(|| CounterInfo::decode(ret.value))
 }
 
@@ -95,11 +97,16 @@ fn counter_info(index: u64) -> Option<CounterInfo>
 #[cfg(not(test))]
 fn config_matching(mask: u64, flags: u64, event: PmuEvent) -> Option<u64>
 {
-    let ret = sbi_call5(
-        EXT_PMU,
-        FID_COUNTER_CONFIG_MATCHING,
-        [0, mask, flags, event_index(event), 0],
-    );
+    // SAFETY: PMU counter_config_matching takes a counter mask, flags, an
+    // event index and event data 0, and names no address; the claim it makes
+    // is this module's, which manages the counters.
+    let ret = unsafe {
+        sbi_call5(
+            EXT_PMU,
+            FID_COUNTER_CONFIG_MATCHING,
+            [0, mask, flags, event_index(event), 0],
+        )
+    };
     if ret.error != 0
     {
         return None;
@@ -123,11 +130,15 @@ fn reset_fixed(event: PmuEvent)
 {
     if let Some(index) = fixed_counter(event)
     {
-        let _ = sbi_call5(
-            EXT_PMU,
-            FID_COUNTER_CONFIG_MATCHING,
-            [0, 1 << index, 0, event_index(event), 0],
-        );
+        // SAFETY: as in config_matching: scalar arguments, no address, and the
+        // fixed counter's filter is this module's to write.
+        let _ = unsafe {
+            sbi_call5(
+                EXT_PMU,
+                FID_COUNTER_CONFIG_MATCHING,
+                [0, 1 << index, 0, event_index(event), 0],
+            )
+        };
     }
 }
 
@@ -162,11 +173,16 @@ unsafe fn probe_sscofpmf() -> bool
 #[cfg(not(test))]
 fn start(index: u64) -> bool
 {
-    let ret = sbi_call5(
-        EXT_PMU,
-        FID_COUNTER_START,
-        [index, 1, START_SET_INIT_VALUE, 0, 0],
-    );
+    // SAFETY: PMU counter_start takes a counter index, a mask, flags and an
+    // initial value; without the snapshot flag it names no address. The
+    // counter is one this module claimed.
+    let ret = unsafe {
+        sbi_call5(
+            EXT_PMU,
+            FID_COUNTER_START,
+            [index, 1, START_SET_INIT_VALUE, 0, 0],
+        )
+    };
     ret.error == 0
 }
 
@@ -181,7 +197,9 @@ fn release(mask: u64)
         rest &= rest.wrapping_sub(1);
         // A counter the firmware already released answers an error, which
         // leaves nothing to undo.
-        let _ = sbi_call(EXT_PMU, FID_COUNTER_STOP, index, 1, STOP_RESET);
+        // SAFETY: PMU counter_stop takes a counter index, a mask and flags,
+        // names no address, and releases a counter this module claimed.
+        let _ = unsafe { sbi_call(EXT_PMU, FID_COUNTER_STOP, index, 1, STOP_RESET) };
     }
 }
 
@@ -205,7 +223,8 @@ unsafe fn describe() -> Result<Layout, &'static str>
     {
         return Err("no-sbi-pmu");
     }
-    let num = sbi_call(EXT_PMU, FID_NUM_COUNTERS, 0, 0, 0);
+    // SAFETY: PMU num_counters takes no argument and names no address.
+    let num = unsafe { sbi_call(EXT_PMU, FID_NUM_COUNTERS, 0, 0, 0) };
     if num.error != 0
     {
         return Err("no-sbi-pmu");
@@ -272,7 +291,9 @@ pub unsafe fn init(state: &mut ArchPmu) -> Info
 #[cfg(not(test))]
 pub(super) fn probe(ext: u64) -> bool
 {
-    let ret = sbi_call(SBI_EXT_BASE, SBI_PROBE_EXTENSION, ext, 0, 0);
+    // SAFETY: Base sbi_probe_extension takes an extension ID, names no
+    // address, and reads the firmware's state only.
+    let ret = unsafe { sbi_call(SBI_EXT_BASE, SBI_PROBE_EXTENSION, ext, 0, 0) };
     ret.error == 0 && ret.value != 0
 }
 

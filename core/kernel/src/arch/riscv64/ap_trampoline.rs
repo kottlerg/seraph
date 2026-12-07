@@ -226,13 +226,17 @@ pub unsafe fn start_ap(
 )]
 pub fn firmware_start_status(hart_id: u32) -> Option<Result<u64, i64>>
 {
-    let ret = super::sbi::sbi_call(
-        SBI_EXT_HSM,
-        SBI_FID_HART_GET_STATUS,
-        u64::from(hart_id),
-        0,
-        0,
-    );
+    // SAFETY: HSM hart_get_status takes a hart ID, names no address, and reads
+    // the firmware's state of the hart only.
+    let ret = unsafe {
+        super::sbi::sbi_call(
+            SBI_EXT_HSM,
+            SBI_FID_HART_GET_STATUS,
+            u64::from(hart_id),
+            0,
+            0,
+        )
+    };
     Some(
         if ret.error == 0
         {

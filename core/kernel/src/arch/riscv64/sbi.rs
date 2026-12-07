@@ -29,34 +29,33 @@ pub struct SbiRet
 ///
 /// Returns the SBI return value pair (error in a0, value in a1).
 ///
-/// The call orders the caller's memory accesses for the compiler only. The
-/// caller provides the rest of what its call needs:
-/// - A call that signals another hart (an IPI) orders nothing for that hart.
-///   A caller that needs the target to see its earlier stores fences them
-///   first, as `interrupts::sbi_send_ipi_to` does.
-/// - A caller that passes an address ensures it is in the form the function
-///   takes (a physical address, or the virtual address the code it is handed
-///   to reads). It also ensures that the memory stays live for every use the
-///   firmware, or that code, makes of it, and that no live reference exists
-///   to memory the firmware writes.
+/// The call orders the caller's memory accesses for the compiler only. A call
+/// that signals another hart (an IPI) orders nothing for that hart under the
+/// SBI specification: a caller that needs the target to see its earlier stores
+/// fences them first, as `interrupts::sbi_send_ipi_to` does.
+///
+/// # Safety
+/// - Each address an argument names, of data or of code, is in the form the
+///   function takes (a physical address, or the virtual address the code it is
+///   handed to reads or runs at), and the memory there stays valid for every
+///   use the firmware, or the code it starts or enters with it, makes of it.
+/// - No live reference exists to memory the firmware or that code writes.
+/// - The call breaks no invariant the kernel relies on: a call that changes
+///   state the kernel manages (a hart's lifecycle, its timer, the delivery of
+///   an interrupt or an event, a counter the kernel holds) is made by the code
+///   that manages it.
 #[cfg(not(test))]
-pub fn sbi_call(extension: u64, function: u64, a0: u64, a1: u64, a2: u64) -> SbiRet
+pub unsafe fn sbi_call(extension: u64, function: u64, a0: u64, a1: u64, a2: u64) -> SbiRet
 {
     let error: i64;
     let value: u64;
     // SAFETY: ecall is always available in RISC-V supervisor mode, and the
     // firmware returns SBI_ERR_NOT_SUPPORTED for an extension or function it
-    // does not implement. `nomem` is absent because an SBI call may read or
-    // write memory the kernel wrote: an argument can be an address the
-    // firmware reads or writes (a Debug Console buffer, an SSE attribute
-    // buffer, a PMU snapshot area), or one it hands to code that reads it
-    // later (an HSM-started hart's opaque argument, an SSE event's entry
-    // argument), and a remote fence or IPI acts for other harts on state
-    // they read. Without `nomem` the compiler keeps each of the caller's
-    // memory accesses on its side of the call, whatever the extension and
-    // function. That is compiler ordering only: what else a call needs to be
-    // sound depends on its arguments, and the caller provides it, as this
-    // function's documentation states.
+    // does not implement. The SBI calling convention preserves every register
+    // but a0 and a1, the block's outputs; a6 and a7 are declared clobbered.
+    // `nomem` is absent because the call may read or write memory the caller
+    // names (this function's contract): without it the compiler keeps each of
+    // the caller's memory accesses on its side of the call.
     unsafe {
         core::arch::asm!(
             "ecall",
@@ -73,14 +72,18 @@ pub fn sbi_call(extension: u64, function: u64, a0: u64, a1: u64, a2: u64) -> Sbi
 
 /// Issue an SBI ecall of five arguments, `a0`–`a4` (`sbi_pmu_counter_config_matching`
 /// takes five); otherwise as [`sbi_call`].
+///
+/// # Safety
+/// As for [`sbi_call`], for each of the five arguments.
 #[cfg(not(test))]
-pub fn sbi_call5(extension: u64, function: u64, args: [u64; 5]) -> SbiRet
+pub unsafe fn sbi_call5(extension: u64, function: u64, args: [u64; 5]) -> SbiRet
 {
     let error: i64;
     let value: u64;
     // SAFETY: as for sbi_call: ecall is available in supervisor mode, an
-    // unknown extension or function returns SBI_ERR_NOT_SUPPORTED, and
-    // `nomem` stays absent for the same reason.
+    // unknown extension or function returns SBI_ERR_NOT_SUPPORTED, the
+    // convention preserves every register but the outputs and the declared
+    // clobbers, and `nomem` stays absent for the same reason.
     unsafe {
         core::arch::asm!(
             "ecall",
@@ -97,8 +100,12 @@ pub fn sbi_call5(extension: u64, function: u64, args: [u64; 5]) -> SbiRet
     SbiRet { error, value }
 }
 
+/// Test stub: host tests have no SBI.
+///
+/// # Safety
+/// None; `unsafe` for signature parity with the non-test item.
 #[cfg(test)]
-pub fn sbi_call(_extension: u64, _function: u64, _a0: u64, _a1: u64, _a2: u64) -> SbiRet
+pub unsafe fn sbi_call(_extension: u64, _function: u64, _a0: u64, _a1: u64, _a2: u64) -> SbiRet
 {
     SbiRet {
         error: -2,

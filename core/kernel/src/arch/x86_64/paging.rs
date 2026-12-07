@@ -1450,8 +1450,9 @@ fn table_is_empty(table: &[PageTableEntry; 512]) -> bool
 /// would be. One the span cuts is demoted first ([`demote_large_leaf`]). The
 /// root frame is never freed.
 ///
-/// Issues no TLB flush: the caller (`AddressSpace::unmap_region_pooled`)
-/// invalidates the span's TLB and paging-structure-cache entries on every CPU
+/// Issues no TLB flush: the caller (`AddressSpace::unmap_region_pooled`, once
+/// for each 2 MiB piece of its span) invalidates the span's TLB and
+/// paging-structure-cache entries on every CPU
 /// running the space while holding `pt_lock`, so a freed frame cannot be popped
 /// and reused before every CPU is coherent (see
 /// [memory-internals.md](../../../docs/memory-internals.md) § TLB Management).

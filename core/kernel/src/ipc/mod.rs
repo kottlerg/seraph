@@ -153,27 +153,6 @@ impl WaitQueue
         core::ptr::eq(tag, self)
     }
 
-    /// Remove `tcb` if it is on this queue and `keep_claim(tcb)` holds;
-    /// returns whether it was removed.
-    ///
-    /// # Safety
-    /// `tcb` is a valid TCB; the source lock is held.
-    pub unsafe fn remove_if(
-        &mut self,
-        tcb: *mut ThreadControlBlock,
-        keep_claim: impl FnOnce(*mut ThreadControlBlock) -> bool,
-    ) -> bool
-    {
-        // SAFETY: caller contract.
-        if !unsafe { self.contains(tcb) } || !keep_claim(tcb)
-        {
-            return false;
-        }
-        // SAFETY: tcb is on this queue, under the held lock.
-        unsafe { self.unlink(tcb) };
-        true
-    }
-
     /// Remove `tcb` if it is on this queue; returns whether it was.
     ///
     /// # Safety
@@ -181,7 +160,13 @@ impl WaitQueue
     pub unsafe fn remove(&mut self, tcb: *mut ThreadControlBlock) -> bool
     {
         // SAFETY: caller contract.
-        unsafe { self.remove_if(tcb, |_| true) }
+        if !unsafe { self.contains(tcb) }
+        {
+            return false;
+        }
+        // SAFETY: tcb is on this queue, under the held lock.
+        unsafe { self.unlink(tcb) };
+        true
     }
 
     /// Unlink `tcb` and clear its links and tag.
@@ -480,12 +465,12 @@ impl BoundSource
 /// under the waiter's `sched_lock` before the source is freed; and a waker
 /// that claimed the thread and released the source lock before its
 /// `enqueue_and_wake` keeps the source alive until that wake nulls the
-/// binding — a syscall through its pin ([`crate::syscall::PinnedCap`]), the
-/// sleep timer through `sched::sleep_wakeups_quiesce`, `waitset_notify` through
+/// binding — a syscall through its pin ([`crate::syscall::PinnedCap`]),
+/// `waitset_notify` through
 /// the notifying source's lock that the wait set's teardown must take, and a
 /// canceller or a drain through the `sched_lock` it holds across its claim
-/// and its binding clear (the sleep timer's expiry of an endpoint or wait-set park
-/// is such a canceller, `syscall::thread::cancel_for_timeout`), and a receive's
+/// and its binding clear (the sleep timer's expiry of a timed IPC park is such
+/// a canceller, `syscall::thread::cancel_for_timeout`), and a receive's
 /// refused reply rebind (`endpoint::bind_next_sender`) through
 /// the same hold (`sched::commit_reply_rebind_under_local_lock`), device IRQ
 /// delivery through the reference its binding holds on the Notification, which
@@ -503,6 +488,13 @@ impl BoundSource
 /// `BlockedOnRecv` (an `EndpointState`), `BlockedOnNotification`,
 /// `BlockedOnEventQueue`, or `BlockedOnWaitSet`; any other returns `None`.
 ///
+/// The retry is not bounded: a try-lock succeeds only while no ticket on the
+/// source is outstanding, so a source kept busy defers it for as long as it
+/// stays busy. No pass opens an interrupt window, and a caller in syscall
+/// context runs with interrupts masked (syscall entry masks them), so such a
+/// caller spins masked for that long. The sleep-list timer, which must not
+/// wait on userspace at all, uses [`lock_bound_source_bounded`] instead.
+///
 /// # Safety
 /// `tcb` must be a valid TCB. The caller must hold no IPC source lock, no
 /// `sched_lock`, no per-CPU scheduler lock, and not `SLEEP_LIST_LOCK`; it MAY
@@ -515,10 +507,71 @@ pub(crate) unsafe fn lock_bound_source(
     park_seq: Option<u32>,
 ) -> Option<BoundSource>
 {
+    // SAFETY: this fn's contract is lock_bound_tries's.
+    match unsafe { lock_bound_tries(tcb, ipc_state, blocked_on, park_seq, None) }
+    {
+        BoundLock::Held(held) => Some(held),
+        // An unbounded retry ends only when it holds the source or the binding
+        // has moved.
+        BoundLock::Unbound | BoundLock::Contended => None,
+    }
+}
+
+/// What [`lock_bound_source_bounded`] found.
+#[cfg(not(test))]
+pub(crate) enum BoundLock
+{
+    /// The binding still names the park, and both locks are held.
+    Held(BoundSource),
+    /// The binding no longer names the park; no lock is held. The park was
+    /// claimed or ended, and its claimant owns the binding's retirement.
+    Unbound,
+    /// The source lock was contended on every try; no lock is held, and the
+    /// binding named the park at the last try.
+    Contended,
+}
+
+/// [`lock_bound_source`] with at most `tries` try-locks of the source,
+/// for a caller that holds interrupts disabled across the call and must not
+/// wait for a source that userspace keeps busy: the sleep-list timer's
+/// expiry (`syscall::thread::cancel_for_timeout`). `tries` is at least 1.
+///
+/// # Safety
+/// As for [`lock_bound_source`].
+#[cfg(not(test))]
+pub(crate) unsafe fn lock_bound_source_bounded(
+    tcb: *mut ThreadControlBlock,
+    ipc_state: crate::sched::thread::IpcThreadState,
+    blocked_on: *mut u8,
+    park_seq: Option<u32>,
+    tries: u32,
+) -> BoundLock
+{
+    debug_assert!(tries >= 1, "lock_bound_source_bounded: no try");
+    // SAFETY: this fn's contract is lock_bound_tries's.
+    unsafe { lock_bound_tries(tcb, ipc_state, blocked_on, park_seq, Some(tries)) }
+}
+
+/// The re-read and try-lock loop of [`lock_bound_source`] and
+/// [`lock_bound_source_bounded`]: at most `tries` passes when `Some`,
+/// else until it holds the source or the binding has moved.
+///
+/// # Safety
+/// As for [`lock_bound_source`].
+#[cfg(not(test))]
+unsafe fn lock_bound_tries(
+    tcb: *mut ThreadControlBlock,
+    ipc_state: crate::sched::thread::IpcThreadState,
+    blocked_on: *mut u8,
+    park_seq: Option<u32>,
+    tries: Option<u32>,
+) -> BoundLock
+{
     if blocked_on.is_null()
     {
-        return None;
+        return BoundLock::Unbound;
     }
+    let mut left = tries;
     loop
     {
         // SAFETY: tcb is valid (contract).
@@ -555,7 +608,7 @@ pub(crate) unsafe fn lock_bound_source(
         {
             // SAFETY: paired with the lock_raw above.
             unsafe { sched_lock.unlock_raw(sched_saved) };
-            return None;
+            return BoundLock::Unbound;
         };
         // SAFETY: source_lock is the live source's lock (bound, above).
         let source_lock_ref = unsafe { &*source_lock };
@@ -563,7 +616,7 @@ pub(crate) unsafe fn lock_bound_source(
         // whose unlock passes them to unlock_raw.
         if let Some(source_saved) = unsafe { source_lock_ref.try_lock_raw() }
         {
-            return Some(BoundSource {
+            return BoundLock::Held(BoundSource {
                 source_lock,
                 source_saved,
                 tcb,
@@ -574,7 +627,15 @@ pub(crate) unsafe fn lock_bound_source(
         // source lock that needs this thread's sched_lock can finish.
         // SAFETY: paired with the lock_raw above.
         unsafe { sched_lock.unlock_raw(sched_saved) };
-        // A backoff, not a bound: the enclosing loop retries until it locks.
+        if let Some(n) = left
+        {
+            if n <= 1
+            {
+                return BoundLock::Contended;
+            }
+            left = Some(n.saturating_sub(1));
+        }
+        // A backoff between tries; only a bounded caller stops retrying.
         for _ in 0..64
         {
             core::hint::spin_loop();
@@ -721,18 +782,6 @@ mod tests
             unsafe { self.queues[q].remove(tcb) }
         }
 
-        fn remove_if(
-            &mut self,
-            q: usize,
-            t: usize,
-            keep_claim: impl FnOnce(*mut ThreadControlBlock) -> bool,
-        ) -> bool
-        {
-            let tcb = self.tcb(t);
-            // SAFETY: tcb is a live TCB of the fixture.
-            unsafe { self.queues[q].remove_if(tcb, keep_claim) }
-        }
-
         fn is_empty(&self, q: usize) -> bool
         {
             self.queues[q].is_empty()
@@ -852,20 +901,6 @@ mod tests
         assert_eq!(f.pop(1), Some(1));
         assert!(!f.contains(1, 1));
         assert_eq!(f.pop(0), Some(0));
-    }
-
-    #[test]
-    fn remove_if_keeps_a_rejected_claim()
-    {
-        let mut f = Fixture::new(2, 1);
-        let b = f.tcb(1);
-        f.push(0, 0);
-        f.push(0, 1);
-        assert!(!f.remove_if(0, 1, |_| false));
-        assert!(f.contains(0, 1));
-        assert!(f.remove_if(0, 1, |t| core::ptr::eq(t, b)));
-        assert_eq!(f.pop(0), Some(0));
-        assert!(f.is_empty(0));
     }
 
     #[test]

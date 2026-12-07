@@ -33,10 +33,10 @@
 //! shootdown ([`shootdown_remote`]); the shootdown is skipped for Fresh and Widen
 //! rewrites ([`MapOutcome`](crate::mm::paging::MapOutcome)). Region teardown
 //! ([`unmap_region_pooled`](AddressSpace::unmap_region_pooled)) is the exception:
-//! it holds `pt_lock` across its one coarse shootdown, plus one span
-//! invalidation under `pt_lock` each time the cleared frames overflow the
-//! frame-map release batch, so that no CPU can reuse a just-freed page-table
-//! frame before every TLB and paging-structure cache is clean. The protocol and
+//! it walks its span in 2 MiB pieces, and holds `pt_lock` across each piece's
+//! invalidation, plus one more under `pt_lock` each time the cleared frames
+//! overflow the frame-map release batch, so that no CPU can reuse a just-freed
+//! page-table frame before every TLB and paging-structure cache is clean. The protocol and
 //! the classification are defined in `core/kernel/docs/memory-internals.md`
 //! § SMP TLB Shootdown. The only lock that nests under `pt_lock` is the
 //! PT-frame source: the wrapper's pool lock on the pooled path, the kernel
@@ -391,6 +391,58 @@ fn span_pages(base: u64, page_count: usize) -> Option<core::iter::StepBy<core::o
         .checked_mul(PAGE_SIZE as u64)
         .and_then(|bytes| base.checked_add(bytes))?;
     Some((base..end).step_by(PAGE_SIZE))
+}
+
+/// Whether a cleared span also freed page tables, which its invalidation
+/// must then drop from the paging-structure caches
+/// (`AddressSpace::invalidate_unmapped_span`).
+#[cfg(not(test))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpanTables
+{
+    /// No table was freed: the leaf translations alone go.
+    Kept,
+    /// Tables were freed under the span.
+    Freed,
+}
+
+/// Bytes of the pieces a region walk cuts its span into
+/// ([`region_pieces`]): one leaf table's span, 512 pages, and one large leaf.
+const REGION_PIECE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// The pieces `[base, + page_count pages)` is walked in by
+/// `AddressSpace::unmap_region_pooled` and `AddressSpace::unmap_region_if_phys`:
+/// each piece's first page and page count, in order, every boundary between
+/// two on a [`REGION_PIECE_BYTES`] boundary, so that a piece covers at most
+/// one leaf table's leaves, and a large leaf lies in one piece unless an end
+/// of the span cuts it. None for an empty span, or one that passes the end of
+/// the address space. `base` is page-aligned.
+fn region_pieces(base: u64, page_count: usize) -> impl Iterator<Item = (u64, usize)>
+{
+    let end = u64::try_from(page_count)
+        .ok()
+        .and_then(|pages| pages.checked_mul(PAGE_SIZE as u64))
+        .and_then(|bytes| base.checked_add(bytes))
+        .unwrap_or(base);
+    let mut cursor = base;
+    core::iter::from_fn(move || {
+        if cursor >= end
+        {
+            return None;
+        }
+        // The next piece boundary above the cursor, or the span's end; the
+        // end does not wrap, so the boundary below it does not either.
+        let next = (cursor | (REGION_PIECE_BYTES - 1))
+            .checked_add(1)
+            .map_or(end, |boundary| boundary.min(end));
+        let pages = next
+            .wrapping_sub(cursor)
+            .checked_div(PAGE_SIZE as u64)
+            .and_then(|pages| usize::try_from(pages).ok())?;
+        let piece = (cursor, pages);
+        cursor = next;
+        Some(piece)
+    })
 }
 
 /// The byte of a `SYS_ASPACE_HARVEST` bitmap, and the bit in it, that report
@@ -1461,9 +1513,14 @@ impl AddressSpace
     ///
     /// Withdraws a `SYS_MMIO_MAP` mapping when its `Mmio` object is freed
     /// (`MmioObject::withdraw_mappings`). Intermediate page tables stay, as with
-    /// [`unmap_page`](Self::unmap_page). The span takes one invalidation, per
-    /// page up to `RANGE_FLUSH_CEILING_PAGES` and a full flush above, issued
-    /// after `pt_lock` is released, and one more under `pt_lock` each time the
+    /// [`unmap_page`](Self::unmap_page). The span is withdrawn in the 2 MiB
+    /// pieces of [`region_pieces`], each under one `pt_lock` hold, and its
+    /// pages are as many as the device region holds, so the walk takes this
+    /// CPU's pending interrupts between two pieces
+    /// (`cap::object::interrupt_window`), with no lock held. A piece that
+    /// unmapped a page takes one invalidation, per page up to
+    /// `RANGE_FLUSH_CEILING_PAGES` and a full flush above, issued after
+    /// `pt_lock` is released, and one more under `pt_lock` each time the
     /// cleared frames overflow the frame-map release batch
     /// ([`batch_cleared_frame`](Self::batch_cleared_frame)); the unmapped frames
     /// are device memory the kernel never reallocates, so no reuse waits on the
@@ -1472,7 +1529,8 @@ impl AddressSpace
     /// # Safety
     /// The span `[virt_base, virt_base + page_count * PAGE_SIZE)` must lie in
     /// the user half and `virt_base` must be page-aligned; `aso` must wrap
-    /// *this* `AddressSpace`.
+    /// *this* `AddressSpace`. No lock is held, and the caller runs where an
+    /// interrupt window may open.
     #[cfg(not(test))]
     pub unsafe fn unmap_region_if_phys(
         &self,
@@ -1482,10 +1540,49 @@ impl AddressSpace
         aso: &crate::cap::object::AddressSpaceObject,
     ) -> usize
     {
-        use crate::arch::current::paging::{translate_user_page, unmap_user_page};
-
         // A physical span past the end of the address space maps nowhere; the
         // virtual one is in the user half (contract).
+        if span_pages(phys_base, page_count).is_none()
+        {
+            return 0;
+        }
+        let mut unmapped = 0usize;
+        let mut windows = crate::cap::object::BatchWindows::new(1);
+        for (base, pages) in region_pieces(virt_base, page_count)
+        {
+            if windows.step()
+            {
+                // No lock is held between two pieces (above).
+                crate::cap::object::interrupt_window();
+            }
+            // The piece's frames start as far into the physical span as the
+            // piece into the virtual one, inside the span checked above.
+            let phys = phys_base.wrapping_add(base.wrapping_sub(virt_base));
+            // SAFETY: the piece lies in the caller's span (contract).
+            let piece = unsafe { self.unmap_piece_if_phys(base, pages, phys, aso) };
+            // At most page_count, so the count never saturates.
+            unmapped = unmapped.saturating_add(piece);
+        }
+        unmapped
+    }
+
+    /// One piece of [`unmap_region_if_phys`](Self::unmap_region_if_phys), under
+    /// one `pt_lock` hold: `[virt_base, + page_count pages)` against the frames
+    /// from `phys_base`. Returns the number of pages unmapped.
+    ///
+    /// # Safety
+    /// As [`unmap_region_if_phys`](Self::unmap_region_if_phys), for the piece.
+    #[cfg(not(test))]
+    unsafe fn unmap_piece_if_phys(
+        &self,
+        virt_base: u64,
+        page_count: usize,
+        phys_base: u64,
+        aso: &crate::cap::object::AddressSpaceObject,
+    ) -> usize
+    {
+        use crate::arch::current::paging::{translate_user_page, unmap_user_page};
+
         let (Some(virts), Some(physes)) = (
             span_pages(virt_base, page_count),
             span_pages(phys_base, page_count),
@@ -1494,10 +1591,6 @@ impl AddressSpace
         {
             return 0;
         };
-        if page_count == 0
-        {
-            return 0;
-        }
 
         crate::percpu::preempt_disable();
         self.pt_lock();
@@ -1522,7 +1615,7 @@ impl AddressSpace
         self.pt_unlock();
         if unmapped != 0
         {
-            self.invalidate_unmapped_span(virt_base, page_count);
+            self.invalidate_unmapped_span(virt_base, page_count, SpanTables::Kept);
         }
         crate::percpu::preempt_enable();
         batch.release_into(&crate::mm::frame_map::FRAME_MAP);
@@ -1533,8 +1626,9 @@ impl AddressSpace
     /// page_count pages)` to `batch`, whose counts are lowered once the
     /// clearing walk's TLB invalidation completes
     /// (core/kernel/docs/memory-internals.md § Frame Map Table). A full batch is
-    /// first drained behind an invalidation of the whole span on every CPU that
-    /// runs this address space, which covers every leaf cleared so far.
+    /// first drained behind an invalidation of that span (a region walk's
+    /// piece) on every CPU that runs this address space, which covers every
+    /// leaf cleared so far.
     ///
     /// Must run with preemption disabled.
     #[cfg(not(test))]
@@ -1548,7 +1642,9 @@ impl AddressSpace
     {
         if !batch.push(phys)
         {
-            self.invalidate_unmapped_span(virt_base, page_count);
+            // The drain covers the leaves cleared so far; a table the walk
+            // freed waits under pt_lock for the piece's closing invalidation.
+            self.invalidate_unmapped_span(virt_base, page_count, SpanTables::Kept);
             batch.release_into(&crate::mm::frame_map::FRAME_MAP);
             let _ = batch.push(phys);
         }
@@ -1599,15 +1695,18 @@ impl AddressSpace
 
     /// Invalidate the TLB entries of `[virt_base, + page_count pages)` on this
     /// CPU, if it runs this address space, and on every other CPU that does,
-    /// after leaf entries in the span were cleared. It covers the cleared
-    /// leaves' translations only: a caller that freed page tables owns the
-    /// paging-structure-cache flush (`unmap_region_pooled`'s closing coarse
-    /// shootdown). Per page up to `RANGE_FLUSH_CEILING_PAGES`, a full flush
-    /// above.
+    /// after leaf entries in the span were cleared, and, when `tables` is
+    /// [`SpanTables::Freed`],
+    /// the paging-structure-cache entries of the page tables the clear freed
+    /// under it. Per page up to `RANGE_FLUSH_CEILING_PAGES`, a full flush
+    /// above. A span that freed a table takes the per-page form only where a
+    /// per-VA invalidation also drops the table caches
+    /// (`VA_INVAL_DROPS_TABLE_CACHES`, x86-64 `invlpg`): a RISC-V VA-form
+    /// fence need only drop leaf entries, so there it takes the full flush.
     ///
     /// Must run with preemption disabled.
     #[cfg(not(test))]
-    fn invalidate_unmapped_span(&self, virt_base: u64, page_count: usize)
+    fn invalidate_unmapped_span(&self, virt_base: u64, page_count: usize, tables: SpanTables)
     {
         use crate::arch::current::paging::{
             flush_tlb_all, inval_batch_begin, inval_batch_end, inval_page,
@@ -1624,8 +1723,11 @@ impl AddressSpace
         // The span's pages when it is flushed page by page; a span that passes
         // the end of the address space, which no caller passes, takes the full
         // flush.
-        let ranged = span_pages(virt_base, page_count)
-            .filter(|_| page_count <= crate::mm::tlb_shootdown::RANGE_FLUSH_CEILING_PAGES);
+        let ranged = span_pages(virt_base, page_count).filter(|_| {
+            page_count <= crate::mm::tlb_shootdown::RANGE_FLUSH_CEILING_PAGES
+                && (tables == SpanTables::Kept
+                    || crate::arch::current::paging::VA_INVAL_DROPS_TABLE_CACHES)
+        });
         let current = crate::arch::current::cpu::current_cpu() as usize;
         if self.active_cpus.test_cpu(current, Ordering::Acquire)
         {
@@ -1684,11 +1786,17 @@ impl AddressSpace
     /// page-table frames reclaimed.
     ///
     /// Drives `SYS_MEM_UNMAP` with `MEM_UNMAP_RECLAIM_PTS` (memmgr region
-    /// teardown). Unlike the per-page [`unmap_page`](Self::unmap_page), it tears
-    /// the whole span down under a single `pt_lock` hold and a single coarse
-    /// TLB and paging-structure-cache shootdown, plus one span invalidation
-    /// under `pt_lock` each time the cleared frames overflow the frame-map
-    /// release batch (core/kernel/docs/memory-internals.md § Frame Map Table).
+    /// teardown). Unlike the per-page [`unmap_page`](Self::unmap_page), it
+    /// tears the span down in 2 MiB-aligned pieces ([`region_pieces`]), each
+    /// under one `pt_lock` hold that ends with the piece's TLB and
+    /// paging-structure-cache invalidation, so that no CPU reuses a page-table
+    /// frame the piece freed before every CPU has dropped it
+    /// ([`unmap_piece_pooled`](Self::unmap_piece_pooled)). A piece clears at
+    /// most one leaf table's 512 leaves, and the span's pieces are as many as
+    /// the caller names, so the walk takes this CPU's pending interrupts
+    /// between two pieces (`cap::object::interrupt_window`), with no lock
+    /// held (core/kernel/docs/memory-internals.md § Interrupt Windows of the
+    /// Mapping Syscalls).
     ///
     /// `aso` MUST wrap *this* `AddressSpace`; `sys_mem_unmap` enforces this by
     /// resolving both from the same capability.
@@ -1696,6 +1804,7 @@ impl AddressSpace
     /// # Safety
     /// `virt_base` must be page-aligned and the span `[virt_base, virt_base +
     /// page_count * PAGE_SIZE)` must lie in the user half (caller validates).
+    /// No lock is held, and the caller runs where an interrupt window may open.
     #[cfg(not(test))]
     pub unsafe fn unmap_region_pooled(
         &self,
@@ -1704,131 +1813,87 @@ impl AddressSpace
         aso: &crate::cap::object::AddressSpaceObject,
     ) -> usize
     {
-        use crate::arch::current::paging::{flush_tlb_all, unmap_user_region_pooled};
-
-        if page_count == 0
+        let mut freed = 0usize;
+        let mut windows = crate::cap::object::BatchWindows::new(1);
+        for (base, pages) in region_pieces(virt_base, page_count)
         {
-            return 0;
+            if windows.step()
+            {
+                // No lock is held between two pieces (above).
+                crate::cap::object::interrupt_window();
+            }
+            // SAFETY: the piece lies in the caller's span (contract); aso
+            // wraps this AS.
+            let piece_freed = unsafe { self.unmap_piece_pooled(base, pages, aso) };
+            // Bounded by the table frames of the address space.
+            freed = freed.saturating_add(piece_freed);
         }
+        freed
+    }
+
+    /// One piece of [`unmap_region_pooled`](Self::unmap_region_pooled): clear
+    /// every leaf of `[virt_base, + page_count pages)`, free each intermediate
+    /// table the clear left empty to `aso`'s pool, and, when it cleared a
+    /// leaf or freed a table, invalidate the piece on every CPU that runs this
+    /// space, all under one `pt_lock` hold; then lower the cleared frames'
+    /// counts. Returns the number of page-table frames freed.
+    ///
+    /// The invalidation stays under `pt_lock` (the per-VA `unmap_page` drops
+    /// the lock first for throughput): a freed table frame is poppable only
+    /// through `alloc_pt_page`, which runs under this `pt_lock`, so no CPU
+    /// reuses it before every TLB and paging-structure cache is clean. The
+    /// contended `pt_lock` path enables interrupts while it spins, so a CPU
+    /// waiting on this lock still acknowledges the shootdown: no deadlock. A
+    /// piece that cleared nothing and freed nothing changed no translation, so
+    /// it invalidates nothing. Each time the cleared frames overflow the
+    /// frame-map release batch, one more invalidation of the piece, also under
+    /// `pt_lock`, drains it ([`batch_cleared_frame`](Self::batch_cleared_frame)).
+    ///
+    /// # Safety
+    /// As [`unmap_region_pooled`](Self::unmap_region_pooled), for the piece;
+    /// `aso` wraps this AS.
+    #[cfg(not(test))]
+    unsafe fn unmap_piece_pooled(
+        &self,
+        virt_base: u64,
+        page_count: usize,
+        aso: &crate::cap::object::AddressSpaceObject,
+    ) -> usize
+    {
+        use crate::arch::current::paging::unmap_user_region_pooled;
 
         crate::percpu::preempt_disable();
         self.pt_lock();
 
-        // Clear every leaf in the span and free each now-empty intermediate
+        // Clear every leaf in the piece and free each now-empty intermediate
         // table whose parent entry carries the pooled-table bit back to the
         // pool, batching each cleared frame for its frame-map release.
         let mut batch = crate::mm::frame_map::ReleaseBatch::new();
-        // SAFETY: root_virt is valid; aso wraps this AS; the span is user-range
-        // (caller's contract); pt_lock is held.
+        let mut cleared = false;
+        // SAFETY: root_virt is valid; aso wraps this AS; the piece is
+        // user-range (caller's contract); pt_lock is held.
         let freed = unsafe {
             unmap_user_region_pooled(self.root_virt, virt_base, page_count, aso, &mut |phys| {
+                cleared = true;
                 self.batch_cleared_frame(&mut batch, phys, virt_base, page_count);
             })
         };
-
-        // ONE coarse shootdown closes the teardown (the batch drains add span
-        // invalidations, also under pt_lock), performed UNDER pt_lock
-        // (the per-VA `unmap_page` drops the lock first for throughput; here it
-        // must stay held). A freed PT frame is poppable only via `alloc_pt_page`,
-        // which runs under THIS `pt_lock`, so no other CPU reuses a just-freed
-        // frame until we release — by then every CPU's TLB + paging-structure
-        // cache is clean. The contended `pt_lock` path enables interrupts while
-        // spinning, so a remote CPU waiting on this lock still services and acks
-        // our IPI: no deadlock.
-        // Initiator side of the tlb_gen / active_cpus Dekker exclusion (see
-        // core/kernel/docs/memory-internals.md § SMP TLB Shootdown): bump tlb_gen
-        // and fence BEFORE snapshotting active_cpus (the same order as
-        // `shootdown_remote`). This guarantees that for any CPU caching this
-        // space, either it is in the snapshot below (gets the IPI) or it observes
-        // the bumped tlb_gen on its next reactivation (flushes the tag then).
-        // Snapshotting first would leave a CPU that activates concurrently in
-        // neither cover. The same argument covers both invalidation shapes below:
-        // spans at or under `RANGE_FLUSH_CEILING_PAGES` issue an untagged
-        // per-page range flush (batched: riscv64 Svinval bracket), larger spans a
-        // full flush. The range form is used only when it also clears the
-        // paging-structure caches for any table frame the teardown freed: always
-        // where a per-VA invalidation drops them (`VA_INVAL_DROPS_TABLE_CACHES`,
-        // x86-64 `invlpg`), otherwise only when no table was freed. A RISC-V
-        // VA-form fence need only drop leaf entries, so a freed table frame there
-        // takes the full flush.
-        if crate::mm::tag_allocator::tagging_enabled()
+        if cleared || freed != 0
         {
-            self.tlb_gen.fetch_add(1, Ordering::Release);
-            core::sync::atomic::fence(Ordering::SeqCst);
-        }
-        let current = crate::arch::current::cpu::current_cpu() as usize;
-        // The span's pages when it is flushed page by page; a span that passes
-        // the end of the address space, outside the contract, takes the full
-        // flush.
-        let ranged = span_pages(virt_base, page_count).filter(|_| {
-            page_count <= crate::mm::tlb_shootdown::RANGE_FLUSH_CEILING_PAGES
-                && (freed == 0 || crate::arch::current::paging::VA_INVAL_DROPS_TABLE_CACHES)
-        });
-        // Only CPUs that run this AS cache its translations — the kernel edits
-        // these page tables through the direct map, never by loading this root.
-        // The caller is normally memmgr, which does not run the target AS, so
-        // the local flush is usually skipped.
-        if self.active_cpus.test_cpu(current, Ordering::Acquire)
-        {
-            if let Some(pages) = ranged.clone()
+            let tables = if freed == 0
             {
-                use crate::arch::current::paging::{
-                    inval_batch_begin, inval_batch_end, inval_page,
-                };
-                // SAFETY: ring 0 / S-mode; opens the batch window the per-VA
-                // invalidations below are bracketed by.
-                unsafe { inval_batch_begin() };
-                for virt in pages
-                {
-                    // SAFETY: ring 0 / S-mode, inside the batch window; clears
-                    // the TLB entries for virt, and the paging-structure-cache
-                    // entries too where `VA_INVAL_DROPS_TABLE_CACHES`;
-                    // elsewhere `ranged` implies no table was freed.
-                    unsafe { inval_page(virt) };
-                }
-                // SAFETY: ring 0 / S-mode; closes the batch window opened
-                // above.
-                unsafe { inval_batch_end() };
+                SpanTables::Kept
             }
             else
             {
-                // SAFETY: ring 0 / S-mode; full flush clears TLB + PS-caches.
-                unsafe { flush_tlb_all() };
-            }
-        }
-        let remote = MaskSource::Mask(&self.active_cpus, Ordering::Acquire);
-        if ranged.is_some()
-        {
-            // SAFETY: root_phys is a valid root; the shootdown leaves
-            // current out of remote and returns at once when nothing else
-            // is active;
-            // preempt is held and pt_lock no-pop invariant holds; tag 0 is
-            // the untagged path (see the Dekker exclusion comment above for
-            // why that is sufficient here).
-            unsafe {
-                crate::mm::tlb_shootdown::shootdown_range(
-                    self.root_phys,
-                    &remote,
-                    virt_base,
-                    page_count as u64,
-                    0,
-                );
-            }
-        }
-        else
-        {
-            // virt = u64::MAX routes the remote handler to flush_tlb_all()
-            // (ignores tag) — correct even cross-AS where this AS's tag is
-            // not stable on the current CPU.
-            // SAFETY: as the range branch; tag unused on this path.
-            unsafe {
-                crate::mm::tlb_shootdown::shootdown(self.root_phys, &remote, u64::MAX, 0);
-            }
+                SpanTables::Freed
+            };
+            self.invalidate_unmapped_span(virt_base, page_count, tables);
         }
 
         self.pt_unlock();
         crate::percpu::preempt_enable();
-        // The shootdown above covers every leaf the walk cleared.
+        // The invalidation above covers every leaf the walk cleared.
         batch.release_into(&crate::mm::frame_map::FRAME_MAP);
         freed
     }
@@ -2029,21 +2094,22 @@ impl AddressSpace
     {
         let mut window = lo & !(LARGE_WINDOW_BYTES - 1);
         let mut promoted = 0usize;
+        let mut windows = crate::cap::object::BatchWindows::new(1);
         while window < hi
         {
+            if windows.step()
+            {
+                // The caller chose the range, so this CPU takes its pending
+                // interrupts between two holds; no lock is held here (the
+                // caller holds none, contract).
+                crate::cap::object::interrupt_window();
+            }
             // SAFETY: the caller's contract; window is 2 MiB-aligned and
             // below hi.
             let (next, count) = unsafe { self.promote_batch(window, hi, aso) };
             window = next;
             // Bounded by the windows of the user half.
             promoted = promoted.saturating_add(count);
-            // The caller chose the range, so this CPU takes its pending
-            // interrupts between two holds; no lock is held here (the
-            // caller holds none, contract).
-            if window < hi
-            {
-                crate::cap::object::interrupt_window();
-            }
         }
         promoted
     }
@@ -2925,6 +2991,54 @@ mod thread_mem_tests
                 len: 1
             }]
         );
+    }
+
+    // The defects caught: a piece that crosses a 2 MiB boundary (one hold
+    // over two leaf tables, a large leaf cut between two pieces), a page
+    // walked twice or skipped, or a wrapping span walked at all.
+    #[test]
+    fn region_pieces_cover_the_span_once_on_2_mib_boundaries()
+    {
+        let page = PAGE_SIZE as u64;
+        let piece = REGION_PIECE_BYTES;
+        for (base, pages) in [
+            (0x4000_0000u64, 0usize),
+            (0x4000_0000, 1),
+            (0x4000_0000, 512),
+            (0x4000_0000, 513),
+            (0x4000_0000 - page, 2),
+            (0x4000_0000 + 3 * page, 3 * 512 + 7),
+            (0x4000_0000 + piece - page, 1),
+            (0x7F_FFE0_0000, 1024),
+        ]
+        {
+            let pieces: Vec<(u64, usize)> = region_pieces(base, pages).collect();
+            let mut next = base;
+            for &(at, count) in &pieces
+            {
+                assert_eq!(
+                    at, next,
+                    "{base:#x}+{pages}: a gap or an overlap at {at:#x}"
+                );
+                assert!(count > 0, "{base:#x}+{pages}: an empty piece");
+                let end = at + count as u64 * page;
+                assert_eq!(
+                    at / piece,
+                    (end - 1) / piece,
+                    "{base:#x}+{pages}: the piece at {at:#x} crosses a 2 MiB boundary"
+                );
+                next = end;
+            }
+            assert_eq!(
+                next,
+                base + pages as u64 * page,
+                "{base:#x}+{pages}: not covered"
+            );
+            // Only the first and last pieces fall short of a whole 2 MiB.
+            let whole = pieces.iter().filter(|&&(_, count)| count == 512).count();
+            assert!(pieces.len() <= whole + 2, "{base:#x}+{pages}: {pieces:?}");
+        }
+        assert_eq!(region_pieces(!(page - 1), 2).count(), 0);
     }
 
     // Defect caught: a page list that misses or repeats a page, or one that

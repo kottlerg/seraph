@@ -20,11 +20,18 @@ Authorisation), routes a driver's queues to its interrupt (`PciTransport::route_
 vector 0 under MSI-X, and configuration changes to `NO_VECTOR`, `PciTransport::route_config`), and
 provides the interrupt-service loop (`isr::serve_interrupts`) each VirtIO driver runs on a thread of
 its own: on a wired line it acknowledges every delivery, a request in flight or not
-([driver-model.md](../../docs/driver-model.md) rule 5) and has its driver log the line's first
-delivery once, at info (`interrupt: first delivery on the wired line`), which the shared-line
-storage cell requires ([docs/testing.md](../../../../docs/testing.md) § Coverage tiers, Disk
-variations), since the loop's timed ISR read completes requests on a line that never delivers;
-on an MSI-X vector, which owes no acknowledgement, it relays each delivery. The design is
+([driver-model.md](../../docs/driver-model.md) rule 5) and has its driver log what the line's
+deliveries show (`isr::LineReport`), since the loop's timed ISR read completes requests on a line
+that never delivers: the line's first delivery once, at info
+(`interrupt: first delivery on the wired line`, which the shared-line storage cell requires,
+[docs/testing.md](../../../../docs/testing.md) § Coverage tiers, Disk variations); a run of
+`isr::UNDELIVERED_WARN` interrupts the timed read found with no delivery between them, at warn
+(`interrupt: no delivery on the wired line for <n> interrupts`, which `cargo xtask run` names in
+a failed run's notes, [xtask/README.md](../../../../xtask/README.md#classified-boots---runs)
+§ Classified boots); and the line's next delivery after such a run, at info
+(`interrupt: delivery resumed on the wired line after <n> interrupts`), after the first-delivery
+line when that delivery is the line's first. On an MSI-X vector,
+which owes no acknowledgement, it relays each delivery. The design is
 specified in
 [docs/virtio-architecture.md](../../docs/virtio-architecture.md).
 

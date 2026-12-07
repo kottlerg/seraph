@@ -10,12 +10,13 @@
 //! ## The hazard
 //!
 //! The timer pops an expired timed waiter under `SLEEP_LIST_LOCK`, drops the
-//! lock, then locks the waiter's source through the pointer it snapshotted
-//! at the pop, which holds no reference. A source whose last capability is
-//! deleted in between would be freed under the timer. The source's dealloc
-//! therefore waits out any timer batch that popped one of its waiters
-//! (`sleep_wakeups_quiesce`; core/kernel/docs/thread-lifecycle-and-sleep.md
-//! § Sleep List Invariants, invariant 9).
+//! lock, then expires the park as a cancel, which reaches the waiter's source
+//! only through the binding it re-reads under the waiter's `sched_lock`
+//! (`ipc::lock_bound_source`). A source whose last capability is deleted in
+//! between drains its waiters, clearing each binding, before it is freed, so
+//! the expiry finds the binding gone and never touches the freed source
+//! (core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List Invariants,
+//! invariant 9).
 //!
 //! ## How this exercises it
 //!

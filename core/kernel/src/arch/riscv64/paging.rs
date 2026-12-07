@@ -1675,8 +1675,9 @@ fn table_is_empty(table: &[PageTableEntry; 512]) -> bool
 /// span cuts is demoted first ([`demote_large_leaf`]). The root frame is
 /// never freed.
 ///
-/// Issues no TLB flush: the caller (`AddressSpace::unmap_region_pooled`)
-/// performs one invalidation for the whole span, plus one span invalidation
+/// Issues no TLB flush: the caller (`AddressSpace::unmap_region_pooled`, once
+/// for each 2 MiB piece of its span) performs one invalidation for the span
+/// it passes, plus one span invalidation
 /// each time the cleared frames overflow the frame-map release batch (its
 /// leaf callback's drain), and holds `pt_lock` across them, so a freed frame
 /// cannot be popped and reused before the closing invalidation completes.

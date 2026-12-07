@@ -445,12 +445,17 @@ fn run_waves(
                 let (status, matched) = classify(exit_rc, hung, &log_text, &markers);
                 let status = shutdown_status(status, reason.as_deref());
                 let (status, matched) = checks.judge(status, matched, &log_text);
-                if matches!(status, Status::Pass)
+                let notes = if matches!(status, Status::Pass)
                 {
-                    for note in checks.notes(&log_text)
-                    {
-                        eprintln!("run={run_id}: note: {note}");
-                    }
+                    checks.notes(&log_text)
+                }
+                else
+                {
+                    wired_line_notes(&log_text)
+                };
+                for note in notes
+                {
+                    eprintln!("run={run_id}: note: {note}");
                 }
 
                 let outcome = RunOutcome {
@@ -920,6 +925,48 @@ impl PassChecks
             })
             .collect()
     }
+}
+
+/// The words of the line a `VirtIO` driver logs at WARN when the timed ISR read
+/// of its wired line found a run of interrupts with no delivery between them
+/// (services/drivers/virtio/core/src/isr.rs, `LineReport::Undelivered`).
+const UNDELIVERED_MARKER: &str = "interrupt: no delivery on the wired line";
+
+/// The words of the line a `VirtIO` driver logs when its wired line delivers
+/// again after such a run (`LineReport::Resumed`).
+const RESUMED_MARKER: &str = "interrupt: delivery resumed on the wired line";
+
+/// Most notes [`wired_line_notes`] gives one run, the last of them counting
+/// the lines past it, so a line that stops and resumes many times does not
+/// bury the run's report.
+const WIRED_LINE_NOTES_MAX: usize = 8;
+
+/// The notes a run that did not pass carries for its wired lines: one for
+/// each line of its log that reports a wired line delivering nothing
+/// ([`UNDELIVERED_MARKER`]) or delivering again ([`RESUMED_MARKER`]), in
+/// log order, naming the line. A driver whose line delivers nothing completes
+/// its requests only by its timed ISR read, each up to `ISR_POLL_MS` late, so
+/// such a run fails on a phase's time or the boot's timeout with no line of
+/// its own naming the line.
+fn wired_line_notes(log: &str) -> Vec<String>
+{
+    let lines: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains(UNDELIVERED_MARKER) || line.contains(RESUMED_MARKER))
+        .collect();
+    let mut notes: Vec<String> = lines
+        .iter()
+        .take(WIRED_LINE_NOTES_MAX)
+        .map(|line| format!("wired line: {}", line.trim()))
+        .collect();
+    if lines.len() > WIRED_LINE_NOTES_MAX
+    {
+        notes.push(format!(
+            "wired line: {} more such lines",
+            lines.len().saturating_sub(WIRED_LINE_NOTES_MAX)
+        ));
+    }
+    notes
 }
 
 /// Prefix of a run's in-flight log, which `finalize_log` renames to the
@@ -1788,6 +1835,42 @@ mod tests
             .status()
             .unwrap();
         assert!(!alive.success(), "pid {pid} still exists");
+    }
+
+    // Defect caught: a boot whose wired line stopped delivering failing on a
+    // phase's time with nothing in the run's report naming the line (Issue
+    // #1480's shared-line boots).
+    #[test]
+    fn a_failed_run_names_each_wired_line_report_in_log_order()
+    {
+        let log = "[   12.0] INFO   [svctest] phase=timed starting\n\
+                   [   13.2] WARN   [virtio-blk] interrupt: no delivery on the wired line for 16 \
+                   interrupts\n\
+                   [   40.1] INFO   [virtio-blk] interrupt: delivery resumed on the wired line \
+                   after 530 interrupts\n";
+        assert_eq!(
+            wired_line_notes(log),
+            [
+                "wired line: [   13.2] WARN   [virtio-blk] interrupt: no delivery on the wired \
+                 line for 16 interrupts",
+                "wired line: [   40.1] INFO   [virtio-blk] interrupt: delivery resumed on the \
+                 wired line after 530 interrupts",
+            ]
+        );
+        assert_eq!(
+            wired_line_notes("[    1.0] INFO   [svctest] ALL TESTS PASSED\n"),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn wired_line_notes_stop_at_their_cap_and_count_the_rest()
+    {
+        let line = "[    1.0] WARN   [virtio-blk] interrupt: no delivery on the wired line for 16 \
+                    interrupts\n";
+        let notes = wired_line_notes(&line.repeat(WIRED_LINE_NOTES_MAX + 3));
+        assert_eq!(notes.len(), WIRED_LINE_NOTES_MAX + 1);
+        assert_eq!(notes[WIRED_LINE_NOTES_MAX], "wired line: 3 more such lines");
     }
 
     #[test]

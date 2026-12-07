@@ -1136,8 +1136,10 @@ split. The kernel counts a Memory object's mappings per frame
 ([core/kernel/docs/syscalls.md](../../../core/kernel/docs/syscalls.md) § `SYS_CAP_INFO`,
 `CAP_INFO_MEMORY_MAPPINGS`), so a part split off a mapped `W` keeps the mappings of its frames, and
 a live window demotes. A demotion is refused, changing nothing, while a chunk held on `W` other than
-the departing one is pinned, a fault's fill or map of it in flight on `W`'s cap: an eviction then
-passes over the chunk, which stays resident. A split the kernel refuses stops the demotion there:
+the departing one is pinned, a fault's fill or map of it in flight on `W`'s cap, or while a fault
+holds the part of `W` of a chunk it has taken and not yet recorded on the chunk, which the record
+counts held and the chunk table does not show: an eviction then passes over the chunk, which stays
+resident, and a release passes over the window. A split the kernel refuses stops the demotion there:
 the chunks below it stay on `W`, which the record keeps (`ReserveNode::span`), off the chain while
 none of them is reserved. A fault that backed a chunk from its window and mapped nothing gives the
 chunk back to its window, reserved again on its record (`Ledger::return_window_chunk`); a chunk

@@ -4839,13 +4839,15 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// record moving to the cap of its own part, and each run of its reserved
     /// chunks between them going to the pool, their entries unbacked; once
     /// nothing is held on what is left of `W`, it goes back whole, with no
-    /// split, any part no owner holds with it, and the record is closed. `departing`, when given, is a chunk of the
-    /// window whose record leaves next, which may be pinned: a split is
-    /// refused while any other chunk held on `W` is pinned, a fill or a map
-    /// of it in flight on `W`'s cap, and then nothing changes. A refused
-    /// split stops the demotion there: the chunks below it stay on `W`, the
-    /// record keeping them ([`ReserveNode::span`]). Returns whether the
-    /// window is demoted whole, `true` too for a chunk in no window.
+    /// split, any part no owner holds with it, and the record is closed.
+    /// `departing`, when given, is a chunk of the window whose record leaves
+    /// next, which may be pinned: a split is refused while any other chunk
+    /// held on `W` is pinned, a fill or a map of it in flight on `W`'s cap,
+    /// or while a fault holds a chunk's part of `W` it has taken and not yet
+    /// recorded, and then nothing changes. A refused split stops the demotion
+    /// there: the chunks below it stay on `W`, the record keeping them
+    /// ([`ReserveNode::span`]). Returns whether the window is demoted whole,
+    /// `true` too for a chunk in no window.
     pub fn demote_window(
         &mut self,
         reg: NodeIdx,
@@ -4866,6 +4868,16 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
                 && departing != Some(at.first.saturating_add(i))
         });
         if pinned
+        {
+            return false;
+        }
+        // A fault holds the part of `W` of a chunk it has taken and not yet
+        // recorded on the chunk ([`Ledger::take_reserved_chunk`],
+        // [`Ledger::reserve_window`]): the record counts it held, the table
+        // does not show it, so no cut may give it away.
+        let recorded = at.held.iter().filter(|&&h| h != NODE_NULL).count();
+        if crate::pool::window_record(&self.arena, at.record)
+            .is_some_and(|r| usize::from(r.held) > recorded)
         {
             return false;
         }
@@ -5097,15 +5109,6 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// window of `reg`, or a chunk reserved already.
     pub fn return_window_chunk(&mut self, reg: NodeIdx, frame: &FrameDesc) -> bool
     {
-        let Some((w, mut record)) = frame.window_record().and_then(|w| {
-            crate::pool::window_record(&self.arena, w)
-                .filter(|r| r.reg == reg)
-                .map(|r| (w, r))
-        })
-        else
-        {
-            return false;
-        };
         let Some(node) = self.region_node(reg)
         else
         {
@@ -5114,6 +5117,15 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         let region = node.region();
         let index = chunk_index(&region, frame.va);
         let k = window_chunk_of(frame);
+        let Some((w, mut record)) = frame.window_record().and_then(|w| {
+            crate::pool::window_record(&self.arena, w)
+                .filter(|r| r.reg == reg && index.checked_sub(k) == Some(r.first))
+                .map(|r| (w, r))
+        })
+        else
+        {
+            return false;
+        };
         let height = chunk::table_height(chunk_count(&region));
         let leaf = match chunk::probe(&self.arena, node.table, height, index)
         {
@@ -5123,7 +5135,6 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
                 if entry.state() == ChunkState::Unbacked
                     && entry.backed() == 0
                     && entry.runs() == NODE_NULL
-                    && index.checked_sub(k) == Some(record.first)
                     && k < u64::from(record.span) =>
             {
                 Some(leaf)
@@ -11268,6 +11279,30 @@ mod tests
             l.pool.oldest_window(&l.arena).map(|(w, _)| w),
             window_of(&l, reg).map(|(w, _)| w)
         );
+    }
+
+    // A release passes over a window while a fault holds the part of W of a
+    // chunk it has taken and not yet recorded, which the table does not show:
+    // the record counts it held.
+    #[test]
+    fn a_release_passes_over_a_window_with_a_take_in_flight()
+    {
+        let (mut l, rec, reg) = window_ledger();
+        let pooled = l.pool.pooled_pages();
+        let cuts = Cell::new(0);
+        let f = l.reserve_window(reg, SP_BASE, superpage_run()).unwrap();
+        assert_eq!(l.release_windows(1, counting_split(&cuts)), 0);
+        assert_eq!(l.pool.pooled_pages(), pooled);
+        l.back_chunk(rec, reg, f).unwrap();
+        let g = l.take_reserved_chunk(reg, SP_BASE + 5 * CHUNK).unwrap();
+        assert_eq!(l.release_windows(1, counting_split(&cuts)), 0);
+        assert_eq!((cuts.get(), l.pool.pooled_pages()), (0, pooled));
+        l.back_chunk(rec, reg, g).unwrap();
+        check_window(&l, reg);
+        // Recorded, the window releases.
+        assert_eq!(l.release_windows(1, counting_split(&cuts)), 30 * CP);
+        assert_eq!(l.pool.pooled_pages(), pooled + 30 * CP);
+        check_window(&l, reg);
     }
 
     // A teardown's cut in steps stops only between windows, so it retires a

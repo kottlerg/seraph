@@ -2444,7 +2444,9 @@ read `/data` pass only when devmgr serves both virtio-blk devices on one line (a
 costs a disk request up to its interrupt-service thread's timed read, `ISR_POLL_MS`, not the boot,
 so the boot's time, not its outcome, shows whether both drivers acknowledge every delivery, and the
 boot requires virtio-blk's `interrupt: first delivery on the wired line`, without which the timed
-read alone would complete every request; on riscv64 the shared-line boot runs a second time at two
+read alone would complete every request, and a line that stops delivering later in the boot is
+logged by virtio-blk's `interrupt: no delivery on the wired line` at WARN, which `run` names in a
+failed run's notes; on riscv64 the shared-line boot runs a second time at two
 NUMA nodes, where QEMU's `virt` wires the PCI `INTx` lines to the second socket's APLIC domain); and
 a second disk at 8192-byte blocks (`--second-disk-block-size 8192`), above virtio-blk's
 `MAX_BLOCK_SIZE` (4096), which the boot goes on without. The storage and device documents own what

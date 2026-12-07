@@ -1273,8 +1273,9 @@ pub struct PerCpuScheduler
 
     /// Interrupt-flag word saved by [`lock_saving_flags`](Self::lock_saving_flags)
     /// while this CPU's lock is held as part of an all-CPU-locks operation
-    /// (`commit_all_locks`, `relocate_ready_priority`'s walk
-    /// fallback, the address-space hold and release walks); read back by
+    /// (the fallbacks `commit_all_locks`, `relocate_all_locks` and the
+    /// address-space hold's `stop_ready_all_locks`, each for a thread linked
+    /// off its resident CPU); read back by
     /// [`unlock_saved_flags`](Self::unlock_saved_flags). Written and read only
     /// by the holder of this scheduler's lock, so Relaxed suffices; atomic only
     /// so a shared reference can reach it. Off-stack per the per-CPU-field idiom
@@ -4213,55 +4214,70 @@ mod tests
 
     // ── Locate-and-relocate (relocate_ready_priority) ────────────────────────
     //
-    // These exercise the hint-first / ascending-walk-fallback locate logic that
-    // `crate::sched::relocate_ready_priority` orchestrates for
-    // `sys_thread_set_priority`. The production function layers the per-CPU
-    // run-queue locking (one lock on a `resident_cpu` hint hit; all locks
-    // ascending on a miss) on top of this same `relink` call. That locking is host-untestable (the syscall is
+    // These exercise the locate logic that `crate::sched::relocate_ready_priority`
+    // applies for `sys_thread_set_priority`: the link read and the `relink` on
+    // the resident CPU, decided by `residence::unlink`, and the ascending walk
+    // that release builds take for a thread linked off its resident CPU. The
+    // production function layers the per-CPU run-queue locking (the resident
+    // CPU's lock; every lock ascending in the fallback) on top of the same
+    // calls. That locking is host-untestable (the syscall is
     // `#[cfg(not(test))]` and `scheduler_for` reads global per-CPU state) and is
     // covered by the two-arch ktest stress suite (`double_enqueue_storm`,
-    // `priority_dealloc_race`). Here we validate that `relink`'s
-    // boolean drives the move to the correct scheduler at the new priority on
-    // both the hit and miss paths.
+    // `priority_dealloc_race`, `lifecycle_storm`).
 
     /// Mirror of `relocate_ready_priority`'s locate logic over a scheduler slice,
-    /// minus the run-queue locking: try `hint` first, else walk ascending; on the
-    /// located CPU re-link at `new` and (when located off the hint) refresh
-    /// `resident_cpu`. Returns the CPU it relocated on, or `None` if unlinked.
+    /// minus the run-queue locking: on the resident CPU, read the link and move
+    /// it to `new`; for a link off that CPU, walk ascending and set
+    /// `resident_cpu` to the CPU that holds it. Returns the CPU it relocated
+    /// on, or `None` if unlinked.
     fn locate_relocate(
         scheds: &[PerCpuScheduler],
         tcb: *mut ThreadControlBlock,
         old: u8,
         new: u8,
-        hint: usize,
     ) -> Option<usize>
     {
-        if mv(&scheds[hint], tcb, old, new)
+        use crate::sched::residence::{Unlink, unlink};
+
+        // SAFETY: tcb valid for the test's lifetime.
+        let resident = unsafe { (*tcb).resident_cpu } as usize;
+        // SAFETY: as above.
+        let linked = unsafe { (*tcb).queued_on.load(Ordering::Relaxed) } >= 0;
+        let moved = linked && mv(&scheds[resident], tcb, old, new);
+        match unlink(linked, moved)
         {
-            return Some(hint);
-        }
-        for (cpu, sched) in scheds.iter().enumerate()
-        {
-            if mv(sched, tcb, old, new)
+            Unlink::NotLinked => None,
+            Unlink::Removed => Some(resident),
+            Unlink::OffResident =>
             {
-                // SAFETY: tcb valid for the test's lifetime.
-                unsafe { (*tcb).resident_cpu = cpu as u32 };
-                return Some(cpu);
+                for (cpu, sched) in scheds.iter().enumerate()
+                {
+                    if mv(sched, tcb, old, new)
+                    {
+                        // SAFETY: tcb valid for the test's lifetime.
+                        unsafe { (*tcb).resident_cpu = cpu as u32 };
+                        return Some(cpu);
+                    }
+                }
+                None
             }
         }
-        None
     }
 
+    // Defect caught: a relocation that misses the link on the CPU the thread
+    // resides on, leaving it queued at its old priority.
     #[test]
-    fn relocate_hint_hit_relinks_at_new_priority()
+    fn relocate_on_the_resident_cpu_relinks_at_new_priority()
     {
         let scheds = [PerCpuScheduler::new(), PerCpuScheduler::new()];
         let mut t = make_tcb();
         let pt = &raw mut *t;
 
-        // Linked on cpu 1 at prio 4; the hint names cpu 1 (the common case).
+        // Linked on cpu 1 at prio 4, where it resides (R1).
         assert!(enq(&scheds[1], pt, 4));
-        assert_eq!(locate_relocate(&scheds, pt, 4, 9, 1), Some(1));
+        // SAFETY: pt valid.
+        unsafe { (*pt).resident_cpu = 1 };
+        assert_eq!(locate_relocate(&scheds, pt, 4, 9), Some(1));
         // Re-linked at the new priority on the same scheduler; cpu 0 untouched.
         assert_eq!(scheds[0].non_empty.load(Ordering::Relaxed), 0);
         assert_eq!(scheds[1].non_empty.load(Ordering::Relaxed), bit(9));
@@ -4269,8 +4285,11 @@ mod tests
         assert_eq!(unsafe { (*pt).queued_on.load(Ordering::Relaxed) }, 9);
     }
 
+    // Defect caught: a release build that leaves a link off the resident CPU at
+    // its old priority, or leaves `resident_cpu` naming a CPU that does not
+    // link the thread.
     #[test]
-    fn relocate_hint_miss_walk_locates_home_and_refreshes_hint()
+    fn relocate_of_a_link_off_the_resident_cpu_walks_and_repairs_residence()
     {
         let scheds = [
             PerCpuScheduler::new(),
@@ -4280,29 +4299,35 @@ mod tests
         let mut t = make_tcb();
         let pt = &raw mut *t;
 
-        // Linked on cpu 2, but the (stale) hint names cpu 0: the hint remove
-        // misses and the ascending walk must locate it on cpu 2.
+        // Linked on cpu 2, but resident_cpu names cpu 0, a broken R1: the move
+        // on the resident CPU misses and the release fallback's ascending walk
+        // must locate it on cpu 2.
         assert!(enq(&scheds[2], pt, 6));
-        assert_eq!(locate_relocate(&scheds, pt, 6, 3, 0), Some(2));
+        // SAFETY: pt valid.
+        unsafe { (*pt).resident_cpu = 0 };
+        assert_eq!(locate_relocate(&scheds, pt, 6, 3), Some(2));
         // Relinked at new prio on cpu 2; cpus 0 and 1 untouched.
         assert_eq!(scheds[0].non_empty.load(Ordering::Relaxed), 0);
         assert_eq!(scheds[1].non_empty.load(Ordering::Relaxed), 0);
         assert_eq!(scheds[2].non_empty.load(Ordering::Relaxed), bit(3));
-        // Stale hint self-healed to the located CPU.
+        // resident_cpu repaired to the located CPU.
         // SAFETY: pt valid.
         assert_eq!(unsafe { (*pt).resident_cpu }, 2);
     }
 
+    // Defect caught: a relocation of an unlinked thread that links it, or
+    // takes the fallback walk for it.
     #[test]
     fn relocate_unlinked_is_noop()
     {
-        // The transient Ready-but-unlinked window: the thread is on no queue, so
-        // both the hint and the walk miss and the relocate is a no-op.
+        // The transient Ready-but-unlinked window: the thread is on no queue
+        // (`queued_on == -1`), so the relocate is a no-op that leaves the
+        // priority to the pending link.
         let scheds = [PerCpuScheduler::new(), PerCpuScheduler::new()];
         let mut t = make_tcb();
         let pt = &raw mut *t;
 
-        assert_eq!(locate_relocate(&scheds, pt, 6, 3, 0), None);
+        assert_eq!(locate_relocate(&scheds, pt, 6, 3), None);
         assert_eq!(scheds[0].non_empty.load(Ordering::Relaxed), 0);
         assert_eq!(scheds[1].non_empty.load(Ordering::Relaxed), 0);
     }

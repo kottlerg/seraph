@@ -444,8 +444,8 @@ fn drive(c: usize) -> Result<(), Failure>
             th = created?;
         }
     }
-    thread_stop(th).map_err(|code| (STEP_STOP, code))?;
-    cap_delete(th).map_err(|code| (STEP_DELETE, code))?;
+    timed(STEP_STOP, || thread_stop(th))?;
+    timed(STEP_DELETE, || cap_delete(th))?;
     WORKER_TH
         .get(c)
         .ok_or((STEP_CREATE, 0))?

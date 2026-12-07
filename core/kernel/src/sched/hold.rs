@@ -282,7 +282,8 @@ pub unsafe fn hold_space(
         unsafe { hold_visit_thread(tcb, aspace) }
     };
     // SAFETY: no lock is held (contract); the visit registers no thread, takes
-    // only a sched_lock and the run-queue locks, and waits on no CPU.
+    // only a sched_lock and, under it, the resident CPU's scheduler lock (every
+    // CPU's in the R1 fallback), and waits on no CPU.
     unsafe { super::thread_registry::for_each(visit) };
     // SAFETY: aspace is valid (contract), and settle_spin calls this with no
     // lock held.
@@ -290,8 +291,9 @@ pub unsafe fn hold_space(
     // SAFETY: caller is the running thread (contract), and settle_spin calls
     // this with no lock held.
     let abandon = || unsafe { caller_must_leave(caller) };
-    // SAFETY: no lock is held; the closures take only a sched_lock, a CPU lock
-    // or the registry lock, one at a time, and wait on nothing.
+    // SAFETY: no lock is held; `done` takes the registry lock, then a
+    // sched_lock, then one CPU's scheduler lock, in hierarchy order, and
+    // `abandon` the caller's sched_lock alone; neither waits on anything.
     let settled = unsafe { settle_spin(super::SPIN_SITE_HOLD_SETTLE, "hold_space", done, abandon) };
     if settled
     {

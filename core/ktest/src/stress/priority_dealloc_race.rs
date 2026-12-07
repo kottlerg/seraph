@@ -19,7 +19,7 @@
 //!   * **Phase 2** raises each worker to the cell's top level, pins it to a
 //!     remote CPU and waits until the worker reports running there, then
 //!     does two rapid priority writes followed by
-//!     `cap_delete(Thread)` — the dealloc all-locks walk + drain protocol
+//!     `cap_delete(Thread)` — the dealloc commit + drain protocol
 //!     race the priority-change in flight *and* a target that is `current`
 //!     on another CPU (the #207 free-vs-`current`-read window).
 //!
@@ -193,8 +193,8 @@ fn churn_and_delete(
 
     // ── Phase 2: dealloc racing a remote-running, priority-churned target. ─
     //
-    // Stale-link surface: dealloc reads priority under all-CPU locks and
-    // calls remove_from_queue per CPU; a concurrent set_priority that
+    // Stale-link surface: dealloc reads priority under the thread's sched_lock and
+    // calls remove_from_queue on its resident CPU; a concurrent set_priority that
     // changes the priority field without relocating the queue entry would
     // leave a stale link the dealloc misses.
     //

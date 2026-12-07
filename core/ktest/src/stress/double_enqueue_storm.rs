@@ -20,7 +20,7 @@
 //!     notification; the controller storms `notification_send` (the wake that
 //!     drives `enqueue_and_wake` while the hosting CPU is in the idle path)
 //!     interleaved with `thread_set_priority` (the #122 remove-and-re-enqueue
-//!     of the Ready TCB's queue entry: a `preferred_cpu`-hinted single
+//!     of the Ready TCB's queue entry: a `resident_cpu`-hinted single
 //!     run-queue lock, or the all-CPU walk on a hint miss — #380) and periodic
 //!     `thread_set_affinity` flips (the
 //!     `migrate_ready_thread` / cross-CPU `schedule()` outgoing-branch
@@ -28,7 +28,7 @@
 //!   * **Phase 2 — wake racing dealloc.** For each worker the controller
 //!     issues a wake and *immediately* `cap_delete(Thread)` with no intervening
 //!     yield, so the notification's `enqueue_and_wake` races the dealloc
-//!     all-CPU-locks walk, its `Stopped|Exited` wake-abort, and the
+//!     `Exited` commit, its `Stopped|Exited` wake-abort, and the
 //!     `BlockedOnNotification` waiter-unlink + wake-in-flight gate.
 //!
 //! Pass criterion is structural: the harness boots clean to
@@ -165,7 +165,7 @@ pub fn run(ctx: &TestContext) -> TestResult
     // ── Phase 1: wake + priority churn ± affinity flips. ─────────────────────
     //
     // Each cycle wakes every worker (enqueue_and_wake) and rewrites its
-    // priority (remove-and-re-enqueue of the queue entry: a preferred_cpu-hinted
+    // priority (remove-and-re-enqueue of the queue entry: a resident_cpu-hinted
     // single run-queue lock, or the all-CPU walk on a hint miss — #380).
     // Affinity flips every 4 cycles relocate the queue entry across CPUs via
     // migrate_ready_thread / the cross-CPU outgoing branch — so a wake can land
@@ -224,7 +224,7 @@ fn wake_racing_dealloc(
     //
     // Wake the worker and immediately delete it with no intervening yield, so
     // the notification's enqueue_and_wake races dealloc_object(Thread): its
-    // all-CPU-locks Exited commit, the Stopped|Exited wake-abort in
+    // Exited commit, the Stopped|Exited wake-abort in
     // enqueue_and_wake, and the BlockedOnNotification waiter-unlink + the
     // wake-in-flight gate. An affinity flip first spreads the target CPU.
     for (i, (child, &cap)) in children.iter_mut().zip(p2c.iter()).enumerate()

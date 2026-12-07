@@ -1731,7 +1731,7 @@ unsafe fn kernel_entry_post_rebase(
                         slice_remaining: sched::quantum_ticks(sched::INIT_PRIORITY),
                         lent_turn: core::sync::atomic::AtomicU64::new(0),
                         cpu_affinity: sched::AFFINITY_ANY,
-                        preferred_cpu: 0,
+                        resident_cpu: 0,
                         placement: crate::sched::thread::PlacementCounts::new(),
                         serves_reply_recv: core::sync::atomic::AtomicBool::new(false),
                         run_queue_next: None,

@@ -11,7 +11,11 @@
 //! VAs from its frames' physical addresses, and names the case it measures
 //! in its variant `va=` where it measures both: `congruent`, each page
 //! mapped at the VA whose bits 15:12 equal its frame's, and `offset`, each
-//! page one page above that VA, so that no page is.
+//! page one page above that VA, so that no page is. No page is congruent
+//! with its frame modulo 2 MiB ([`window_va`]): a map or a protect at such a
+//! VA runs the large-leaf promotion check past its first compare, so its cost
+//! would follow where the build's layout places the frame, one frame in 32;
+//! `large_leaf_promote` measures that check.
 
 use ::bench::Value;
 
@@ -20,15 +24,28 @@ use super::Harness;
 /// Bits of an address below its 64 KiB window.
 const WINDOW_MASK: u64 = crate::frame_pool::POOL_ALIGN - 1;
 
+/// Bits of an address below its 2 MiB large-leaf window.
+const LARGE_WINDOW_MASK: u64 = (1 << 21) - 1;
+
 /// The VA in the 64 KiB window at `window` (64 KiB-aligned) at which the frame
 /// of `memory_cap` maps congruent, its bits 15:12 equal to the frame's, moved
 /// up by `offset_pages` pages within the window; `None` when the frame's
-/// physical address cannot be read.
+/// physical address cannot be read. A VA congruent with the frame modulo
+/// 2 MiB moves to the neighbouring 64 KiB window (module docs), which keeps
+/// bits 15:12.
 fn window_va(window: u64, memory_cap: u64, offset_pages: u64) -> Option<u64>
 {
     let phys = syscall::cap_info(memory_cap, syscall_abi::CAP_INFO_MEMORY_PHYS_BASE).ok()?;
     let page = phys.wrapping_add(offset_pages.wrapping_mul(syscall_abi::PAGE_SIZE)) & WINDOW_MASK;
-    Some(window | page)
+    let va = window | page;
+    if (va ^ phys) & LARGE_WINDOW_MASK == 0
+    {
+        Some(va ^ crate::frame_pool::POOL_ALIGN)
+    }
+    else
+    {
+        Some(va)
+    }
 }
 
 /// Benchmark: `mem_map` of one page followed by its `mem_unmap`, timed

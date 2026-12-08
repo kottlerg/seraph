@@ -12,7 +12,7 @@ use std::time::Duration;
 use super::{
     CallRules, CallVerdict, LateTick, Rate, Run, Shortfall, SlowCause, Span, TimedRules,
     TimedVerdict, WitnessedCall, classify, excused, held_bound, host_within, judge_calls,
-    judge_timed, longest_host_within, quantile, slow_calls, spinner_cpu, spinners_beside,
+    judge_timed, path_held, quantile, slow_calls, spinner_cpu, spinners_beside,
 };
 
 fn ms(n: u64) -> Duration
@@ -52,24 +52,41 @@ fn calls(n: u32, from: Duration, every: Duration, took: Duration) -> Vec<Span>
         .collect()
 }
 
-/// Judge the calls of one run whose host holds are all one CPU's.
+/// Judge the calls of one run whose path is one CPU, held over `holds`.
 fn judge_one(calls: &[Span], holds: &[Span], window: Span) -> CallVerdict
 {
-    judge_cpus(calls, &[holds.to_vec()], window)
+    judge_path(calls, &[holds], window)
 }
 
-/// Judge the calls of one run with the host holds of each CPU in `holds`.
-fn judge_cpus(calls: &[Span], holds: &[Vec<Span>], window: Span) -> CallVerdict
+/// Judge the calls of one run whose path is the CPUs of `path`, each held
+/// over its holds.
+fn judge_path(calls: &[Span], path: &[&[Span]], window: Span) -> CallVerdict
 {
     judge_calls(
         &[Run {
             calls,
-            holds,
+            path,
             window,
         }],
         &RULES,
     )
 }
+
+/// Twenty calls of 400 us and one of 500 ms at 1 s, over a 2.4 s window: the
+/// slow call is 200 ms past [`RULES`]' bound.
+fn one_slow_call() -> (Vec<Span>, Span)
+{
+    let mut all = calls(20, ms(0), ms(50), us(400));
+    all.push(span(ms(1000), ms(500)));
+    (all, span(ms(0), ms(2400)))
+}
+
+/// The verdict on [`one_slow_call`] judged with the slow call in.
+const SLOW_CALL_FAILS: CallVerdict = CallVerdict::Judged {
+    slowest: Duration::from_millis(500),
+    judged: 21,
+    within: false,
+};
 
 #[test]
 fn spans_overlap_when_they_share_a_moment()
@@ -156,19 +173,43 @@ fn a_call_is_excused_only_when_the_host_time_inside_it_brings_it_within_the_boun
 }
 
 #[test]
-fn the_longest_host_time_is_one_cpus_never_a_sum_of_cpus()
+fn the_path_held_time_of_one_cpu_is_its_holds_inside_the_call_counted_once()
 {
     let call = span(ms(1000), ms(500));
-    // One CPU held twice inside the call, the holds overlapping by 40 ms; a
-    // second CPU held for 150 ms; a hold before the call.
-    let cpus = [
-        vec![span(ms(1000), ms(120)), span(ms(1080), ms(120))],
-        vec![span(ms(1200), ms(150))],
-        vec![span(ms(0), ms(999))],
+    // Two holds overlapping by 40 ms, given out of order, and holds that start
+    // before the call and end after it.
+    let cpu = [
+        span(ms(1080), ms(120)),
+        span(ms(1000), ms(120)),
+        span(ms(900), ms(150)),
+        span(ms(1450), ms(900)),
     ];
-    assert_eq!(longest_host_within(&cpus, call), ms(200));
-    assert_eq!(longest_host_within(&cpus[1..], call), ms(150));
-    assert_eq!(longest_host_within(&[], call), Duration::ZERO);
+    assert_eq!(path_held(&[&cpu], call), ms(200).saturating_add(ms(50)));
+    assert_eq!(path_held(&[&cpu], call), host_within(&cpu, call));
+}
+
+#[test]
+fn the_path_held_time_is_the_time_every_cpu_of_the_path_was_held()
+{
+    let call = span(ms(1000), ms(500));
+    let a = [span(ms(1000), ms(300))];
+    let b = [span(ms(1150), ms(300))];
+    let c = [span(ms(1100), ms(100)), span(ms(1250), ms(100))];
+    // a and b hold [1150, 1300) together; c adds [1150, 1200) and [1250, 1300).
+    assert_eq!(path_held(&[&a, &b], call), ms(150));
+    assert_eq!(path_held(&[&b, &a], call), ms(150));
+    assert_eq!(path_held(&[&a, &b, &c], call), ms(100));
+}
+
+#[test]
+fn a_path_with_a_cpu_the_host_did_not_hold_or_no_cpu_excuses_nothing()
+{
+    let call = span(ms(1000), ms(500));
+    let held = [span(ms(1000), ms(500))];
+    assert_eq!(path_held(&[&held, &[]], call), Duration::ZERO);
+    assert_eq!(path_held(&[], call), Duration::ZERO);
+    // A hold that ends where the call starts is outside it.
+    assert_eq!(path_held(&[&[span(ms(0), ms(1000))]], call), Duration::ZERO);
 }
 
 #[test]
@@ -297,12 +338,12 @@ fn a_second_run_makes_up_the_calls_a_held_run_lost()
             &[
                 Run {
                     calls: &first,
-                    holds: &[holds.to_vec()],
+                    path: &[&holds],
                     window,
                 },
                 Run {
                     calls: &second,
-                    holds: &[],
+                    path: &[],
                     window,
                 },
             ],
@@ -327,12 +368,12 @@ fn runs_short_over_enough_time_outside_holds_are_the_kernels()
     let runs = [
         Run {
             calls: &three,
-            holds: &[holds.to_vec()],
+            path: &[&holds],
             window,
         },
         Run {
             calls: &three,
-            holds: &[holds.to_vec()],
+            path: &[&holds],
             window,
         },
     ];
@@ -384,12 +425,12 @@ fn a_hold_excuses_calls_of_its_own_run_only()
             &[
                 Run {
                     calls: &first,
-                    holds: &[holds.to_vec()],
+                    path: &[&holds],
                     window,
                 },
                 Run {
                     calls: &slow,
-                    holds: &[],
+                    path: &[],
                     window,
                 },
             ],
@@ -496,15 +537,16 @@ fn a_call_past_the_bound_by_more_than_the_host_time_inside_it_stays_and_fails()
 }
 
 #[test]
-fn one_cpus_host_time_inside_a_call_excuses_it()
+fn a_call_the_host_held_on_every_cpu_of_its_path_is_excused()
 {
-    let window = span(ms(0), ms(2400));
-    let mut all = calls(20, ms(0), ms(50), us(400));
-    all.push(span(ms(1000), ms(500)));
-    // One CPU held 200 ms inside the call: it is excused.
-    let one = [vec![span(ms(1000), ms(120)), span(ms(1080), ms(120))]];
+    let (all, window) = one_slow_call();
+    // The host held both CPUs of the path together for 200 ms inside the call:
+    // no CPU could run it, so that time is the host's, and the call is within
+    // the bound without it.
+    let a = [span(ms(1000), ms(250))];
+    let b = [span(ms(1050), ms(250))];
     assert!(matches!(
-        judge_cpus(&all, &one, window),
+        judge_path(&all, &[&a, &b], window),
         CallVerdict::Judged {
             judged: 20,
             within: true,
@@ -514,16 +556,14 @@ fn one_cpus_host_time_inside_a_call_excuses_it()
 }
 
 // Review of PR #2253 at 30a3796c1: the holds of every CPU merged into one
-// cover most of a window at 16 or 128 CPUs, where idle CPUs keep ticking, so
-// they excused a call that guest work delayed. Sixty-four CPUs each held 10 ms
-// at a different moment inside a 500 ms call cover over 600 ms together,
-// and excuse nothing.
+// cover most of a window at 16 or 128 CPUs, where idle CPUs' halts are held,
+// so a call that guest work delayed was excused. Sixty-four CPUs each held
+// 10 ms at a different moment inside a 500 ms call cover over 600 ms
+// together, and excuse nothing.
 #[test]
-fn holds_of_many_cpus_inside_a_call_do_not_add_up_to_an_excuse()
+fn holds_of_many_cpus_at_different_moments_inside_a_call_excuse_nothing()
 {
-    let window = span(ms(0), ms(2400));
-    let mut all = calls(20, ms(0), ms(50), us(400));
-    all.push(span(ms(1000), ms(500)));
+    let (all, window) = one_slow_call();
     let many: Vec<Vec<Span>> = (0..64)
         .map(|k| {
             vec![span(
@@ -532,14 +572,84 @@ fn holds_of_many_cpus_inside_a_call_do_not_add_up_to_an_excuse()
             )]
         })
         .collect();
+    let path: Vec<&[Span]> = many.iter().map(Vec::as_slice).collect();
+    assert_eq!(judge_path(&all, &path, window), SLOW_CALL_FAILS);
+}
+
+// Review of PR #2253 at 24d91410c, the mirror of the one above: the call's
+// excuse was the host time of the one CPU that held the most. A 250 ms hold
+// of one CPU of the path, while another CPU of it ran guest work that delayed
+// the call, excused that guest work. It excuses nothing.
+#[test]
+fn one_cpus_long_hold_while_another_cpu_of_the_path_ran_excuses_nothing()
+{
+    let (all, window) = one_slow_call();
+    let idle = [span(ms(1100), ms(250))];
+    let running: [Span; 0] = [];
     assert_eq!(
-        judge_cpus(&all, &many, window),
-        CallVerdict::Judged {
-            slowest: ms(500),
-            judged: 21,
-            within: false,
-        }
+        judge_path(&all, &[&running, &idle], window),
+        SLOW_CALL_FAILS
     );
+}
+
+// Review of PR #2253 at 24d91410c: the probe's CPU held 120 ms and logd's
+// 120 ms inside a call, at different moments, may have delayed it by 240 ms,
+// past its 200 ms excess, and the call stays judged and fails. That is the
+// rule's safe side: the two CPUs' holds at different moments are as well the
+// holds of a call that guest work on the other CPU delayed meanwhile, which
+// the next test shows.
+#[test]
+fn holds_of_two_cpus_of_the_path_at_different_moments_leave_the_call_judged()
+{
+    let (all, window) = one_slow_call();
+    let probe = [span(ms(1000), ms(120))];
+    let logd = [span(ms(1300), ms(120))];
+    assert_eq!(path_held(&[&probe, &logd], all[20]), Duration::ZERO);
+    assert_eq!(judge_path(&all, &[&probe, &logd], window), SLOW_CALL_FAILS);
+}
+
+// The mirror of the review's proposed fix at 24d91410c, the probe CPU's holds
+// with those of the one other CPU that adds the most: a call that guest work
+// delayed on logd's CPU by 200 ms while the probe's CPU was held for 120 ms
+// and an idle CPU for 120 ms after it would be excused. It stays judged.
+#[test]
+fn the_probe_cpus_hold_and_another_cpus_at_different_moments_excuse_no_guest_delay()
+{
+    let (all, window) = one_slow_call();
+    let probe = [span(ms(1000), ms(120))];
+    let logd: [Span; 0] = [];
+    let idle = [span(ms(1130), ms(120))];
+    assert_eq!(
+        judge_path(&all, &[&probe, &logd, &idle], window),
+        SLOW_CALL_FAILS
+    );
+}
+
+// A shortfall under holds of only some CPUs of the path counts their time as
+// time the probe ran: the rule's safe side puts it down to the kernel.
+#[test]
+fn a_shortfall_under_holds_of_some_cpus_of_the_path_is_the_kernels()
+{
+    let window = span(ms(0), ms(2400));
+    let few = calls(5, ms(0), ms(100), us(400));
+    let held = [span(ms(0), ms(2400))];
+    let running: [Span; 0] = [];
+    assert!(matches!(
+        judge_path(&few, &[&held, &running], window),
+        CallVerdict::TooFew {
+            judged: 5,
+            cause: Shortfall::Kernel,
+            ..
+        }
+    ));
+    assert!(matches!(
+        judge_path(&few, &[&held, &held], window),
+        CallVerdict::TooFew {
+            judged: 5,
+            cause: Shortfall::HostHolds,
+            ..
+        }
+    ));
 }
 
 #[test]

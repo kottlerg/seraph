@@ -260,16 +260,17 @@ services/svctest/
         │                      #   over at least 10 calls, the load run again (5 runs at most)
         │                      #   while host holds leave fewer (a kernel shortfall only when
         │                      #   it made fewer calls over 2 s outside the holds), the median
-        │                      #   logged, a call past the bound left out only when the host
-        │                      #   time of one CPU inside it brings it within the bound,
-        │                      #   at most one call in 2 left out (more runs the load again);
+        │                      #   logged, a call past the bound left out only when the time
+        │                      #   inside it at which the host held every CPU (its path, as
+        │                      #   logd is not pinned) brings it within the bound, which can
+        │                      #   leave a call the host delayed judged but never excuses guest
+        │                      #   work, at most one call in 2 left out (more runs the load again);
         │                      #   the host holds are each CPU's late-tick record, read by an
         │                      #   RT reader pinned there: the host part of each tick a period
         │                      #   or more late, which holds no time the guest ran with
         │                      #   interrupts masked but an NMI or SSE handler in the idle
         │                      #   halt; a hold that ends in the kernel reads as the guest's,
-        │                      #   and a call that guest work delayed stays judged unless one
-        │                      #   CPU's holds inside it cover its excess
+        │                      #   and a call that guest work delayed stays judged
         ├── unmount.rs         # vfsd `UNMOUNT`: refusals, busy then forced, stale handles,
         │                      #   fall-through, remount, a mapped page across the unmount,
         │                      #   a killed fs driver, its death's reason from a worker's exit

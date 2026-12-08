@@ -76,8 +76,8 @@
 //!
 //! That part is a host hold of the CPU. What the readers see follows from it:
 //!
-//! - A hold of any CPU, whatever runs there. A hold of logd's CPU, or a
-//!   caller's, is seen as a hold of the probe's is.
+//! - A hold of any CPU, whatever runs there: the probe's, logd's or a
+//!   caller's.
 //! - Not a hold too short to make a tick a period late, nor the part of a hold
 //!   before the deadline of the tick it delayed, at most a period per hold.
 //!   The margins of the bounds cover those.
@@ -87,9 +87,9 @@
 //!   A boot that ran beside another QEMU and fails this way is run again once
 //!   with `--alone` (docs/testing.md § Coverage tiers, When the runs are owed).
 //!
-//! Guest work makes no host hold, so a call that guest work delays stays in the
-//! judgement, unless one CPU's host holds inside it are as long as its excess.
-//! A ready thread at a higher strict-priority level, such as a driver at
+//! Guest work makes no host hold, and a call is excused only by time at which
+//! the host held every CPU of its path (below), so a call that guest work
+//! delays stays in the judgement. A ready thread at a higher strict-priority level, such as a driver at
 //! `AUX_DRIVER_PRIORITY` writing logd's output, delays no tick, and neither
 //! does kernel time with interrupts on. A tick the kernel delayed with
 //! interrupts masked is the guest's. This bounds the interrupts-off case: the
@@ -103,16 +103,28 @@
 //! run. A record the ring overwrote before its reader reached it is logged, and
 //! excuses nothing.
 //!
-//! A logd call under the mixed load past [`LOGD_CALL_BOUND`] is excused, and
-//! left out of the judged calls, when the host time of one CPU inside it brings
-//! it within the bound. Every other call stays, however much a hold overlaps
-//! it. logd and its callers are not pinned, so the kernel may run them on any
-//! CPU, and the phase cannot see which CPUs a call waited on: the CPU that held
-//! the most host time inside the call excuses it. The host time of different
-//! CPUs is never added, since at 16 or 128 CPUs the holds of the idle CPUs
-//! together cover most of a call while no one of them covers much of it. A
-//! hold of a CPU the call did not wait on can still excuse time the host did
-//! not cost the call.
+//! A call is excused only by host time that certainly delayed it
+//! (`svctest_fair_judge::path_held`): the time inside it at which the host
+//! held every CPU of its path, the CPUs it may run on from its start to its
+//! completion. At such an instant no CPU that could advance the call ran guest
+//! code; at any other instant one may have, and the instant may be guest
+//! delay. A timed call runs pinned to the probe's CPU, its whole path. A logd
+//! call's path is every CPU: the probe is pinned, but logd is not, and the
+//! kernel may serve the call on any CPU (core/kernel/docs/scheduler.md
+//! § Service Call Latency). A logd call under the mixed load past
+//! [`LOGD_CALL_BOUND`] is therefore excused, and left out of the judged calls,
+//! only when the time inside it at which the host held every CPU brings it
+//! within the bound. Every other call stays, however much a hold overlaps it.
+//!
+//! The rule under-excuses, which is its safe side: a pass never rests on time
+//! the guest took. A hold of the probe's CPU, or of logd's, while another CPU
+//! ran the call or guest work ahead of it, excuses nothing, though it may have
+//! delayed the call; the phase cannot tell that hold from one beside a call
+//! that guest work delayed. A logd call that the host alone delayed past its
+//! bound stays judged and fails the phase. The bound is 395 ms against calls
+//! of a few milliseconds to about 20 ms on the reference host, so only a hold
+//! of a CPU for most of that bound does so, and that failure is a timing
+//! failure as below.
 //!
 //! The calls the holds excuse are therefore bounded: at most one in
 //! [`LEFT_OUT_SHARE`] of the calls that the runs judged together made. Past
@@ -123,8 +135,11 @@
 //! holds over the runs and made fewer than that many calls, judged or left out.
 //! That shortfall is the kernel running the probe too little, and it fails the
 //! phase (`svctest_fair_judge`). The floor is a liveness check of the probe,
-//! which a host hold does not fail: a hold takes calls out of the count, and
-//! the next run makes them up.
+//! which a hold of every CPU does not fail: such a hold takes calls out of the
+//! count, and the next run makes them up. A hold of only some CPUs counts as
+//! time the probe ran, by the same safe side, so a host that held some CPUs
+//! long enough to cut the probe's calls below the floor fails the phase as the
+//! kernel's shortfall, a timing failure as below.
 //!
 //! At most [`MIXED_RUNS`] runs are made, which bounds the boot's length. The
 //! phase does not control the host, but a host that holds the CPUs through all
@@ -222,8 +237,8 @@ const MEDIAN_FACTOR: u32 = 10;
 /// TCG.
 const MIN_JUDGED_CALLS: usize = 10;
 
-/// The time outside host holds (each run's window less the host time of the
-/// CPU that held the most of it), summed over the runs of the mixed load, in
+/// The time outside host holds (each run's window less the time in it at
+/// which the host held every CPU), summed over the runs of the mixed load, in
 /// which the probe is to make [`MIN_JUDGED_CALLS`] logd calls: most of one
 /// probe window (`LOAD_FOR` less `SETTLE` and `MARGIN`, 2.4 s), in which
 /// the probe makes about thirty on a riscv64 debug boot at 4 CPUs under TCG.
@@ -235,8 +250,8 @@ const JUDGE_RAN_FOR: Duration = Duration::from_secs(2);
 /// The share, as a divisor, of the logd calls the mixed load's runs made
 /// that the host holds may excuse: one in two. More excused runs the load
 /// again, and fails the phase as host holds once [`MIXED_RUNS`] are made, so
-/// that holds of CPUs the calls did not wait on cannot leave the bound to
-/// judge only the calls they spared.
+/// that a host that held every CPU through most of the calls cannot leave the
+/// bound to judge only the calls it spared.
 const LEFT_OUT_SHARE: usize = 2;
 
 /// The runs of the mixed load the phase makes at most to leave
@@ -356,6 +371,12 @@ impl SpinRun
     fn probe_holds(&self) -> &[Span]
     {
         self.holds.last().map_or(&[], Vec::as_slice)
+    }
+
+    /// The host holds of every CPU, the path of a logd call.
+    fn every_cpu(&self) -> Vec<&[Span]>
+    {
+        self.holds.iter().map(Vec::as_slice).collect()
     }
 }
 
@@ -631,13 +652,14 @@ fn join_readers(
     let sum = |of: fn(&Record) -> u64| records.iter().map(of).fold(0u64, u64::saturating_add);
     let ticks: usize = records.iter().map(|r| r.ticks.len()).sum();
     std::os::seraph::log!(
-        "fair_load: {what}: late ticks, cpus={} records={} holds={} host_one_cpu={} us \
+        "fair_load: {what}: late ticks, cpus={} records={} holds={} host_every_cpu={} us \
          host_any_cpu={} us probe_cpu_host={} us guest_late={} us lost={} window={} us \
          late={} us",
         records.len(),
         ticks,
         every.len(),
-        svctest_fair_judge::longest_host_within(&holds, window).as_micros(),
+        svctest_fair_judge::path_held(&holds.iter().map(Vec::as_slice).collect::<Vec<_>>(), window)
+            .as_micros(),
         svctest_fair_judge::host_within(&every, window).as_micros(),
         svctest_fair_judge::host_within(holds.last().map_or(&[][..], Vec::as_slice), window)
             .as_micros(),
@@ -800,8 +822,9 @@ fn judge(run: &SpinRun, quiet_median: Duration, held: Duration)
 }
 
 /// The judgement of the logd calls of the mixed load's `runs` together
-/// against [`LOGD_CALL_BOUND`], those past it that the host holds of every
-/// CPU over their run excuse left out, at most one in [`LEFT_OUT_SHARE`].
+/// against [`LOGD_CALL_BOUND`], those past it that the time their run's host
+/// held every CPU excuses left out, at most one in [`LEFT_OUT_SHARE`]. A logd
+/// call's path is every CPU, since logd is not pinned.
 fn judge_runs(runs: &[SpinRun]) -> CallVerdict
 {
     let rules = CallRules {
@@ -810,11 +833,13 @@ fn judge_runs(runs: &[SpinRun]) -> CallVerdict
         ran_for: JUDGE_RAN_FOR,
         left_out_share: LEFT_OUT_SHARE,
     };
+    let paths: Vec<Vec<&[Span]>> = runs.iter().map(SpinRun::every_cpu).collect();
     let runs: Vec<Run<'_>> = runs
         .iter()
-        .map(|run| Run {
+        .zip(&paths)
+        .map(|(run, path)| Run {
             calls: &run.logd,
-            holds: &run.holds,
+            path,
             window: run.window,
         })
         .collect();

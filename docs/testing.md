@@ -2241,27 +2241,30 @@ debug-profile sysroot at riscv64 16 harts, x86_64 16 vCPUs, and x86_64 128 vCPUs
 the canonical svctest cell stages it, with the test devices and its crash reports read, for the
 services, drivers, and runtimes its boot starts and for svctest itself; usertest, staged as Gating
 stages it, for a program only usertest runs (under `programs/`); and, for code neither boot starts,
-the launch of the cell that runs it with `--cpus` at each count: ubench staged as the `bench` cell
-stages it, or the launch of the device cell of a driver the svctest boot does not start (the
-framebuffer, TPM, and virtio-console drivers and the GDB stub; Device surfaces above). Such a launch
-keeps its cell's own bounds, or its cell's budget for a `run` boot, and a run that outlives one at
-these counts is a HANG to be examined. Userspace reads the CPU count from `SYS_SYSTEM_INFO` and
-holds no CPU set of its own, so its per-CPU work does not depend on the architecture: the 128-vCPU
-boot, under KVM, runs it at the widest count the boundary set boots, and the 16-hart boot runs it
-past the canonical 4 CPUs on riscv64. No boot runs svctest or usertest at 128 harts on riscv64:
-svctest's timed checks are not stretched by the oversubscription factor as ktest's are, and a
-128-hart svctest boot under TCG, at 8x oversubscription, runs for about half an hour and fails a
-check whose window the host's delays move ([#2237](https://github.com/kottlerg/seraph/issues/2237);
-Known boundaries below). Each budget is the larger of three times the measured run on the reference
-host and that run plus 100 s, rounded up to a minute, the rule the disk variations' budget follows;
-a change to these boots' times re-derives them. The measured runs, at `master` f74636161, are
-svctest's 348 s at riscv64 16 harts and 135 s at x86_64 16 vCPUs, and usertest's 20 s at riscv64 16
-harts. The x86_64 128-vCPU svctest budget is provisional, from a run of 266 s at a863af80e, since
-later `master` hangs at 64 vCPUs or more in memmgr until
-[#2234](https://github.com/kottlerg/seraph/issues/2234) is fixed; the x86_64 usertest budgets are
-provisional at the one-CPU cell's usertest budget, unmeasured. A run that outlives a provisional
-budget is a HANG to be examined, and the first measured run re-derives it. The x86_64 times were
-taken on a host keeping time on the acpi_pm clocksource.
+the launch of the cell that runs it with `--cpus` at each count, on the architectures that cell
+boots: ubench, on a debug-profile sysroot staged with `mkdisk --harness init --ubench`, booted with
+a framebuffer and without `--icount`, so under KVM on x86_64 as every other boot here; or the device
+cell of a driver the svctest boot does not start (the framebuffer, TPM, and virtio-console drivers
+and the GDB stub; Device surfaces above), so the TPM driver's at x86_64 16 and 128 vCPUs alone. The
+commands below give each launch. A device cell's launch keeps that cell's own bounds, or its budget
+for a `run` boot; the ubench boot's budget is provisional at the `bench` cell's 900 s, unmeasured;
+and a run that outlives a bound or budget at these counts is a HANG to be examined. Userspace reads
+the CPU count from `SYS_SYSTEM_INFO` and holds no CPU set of its own, so its per-CPU work does not
+depend on the architecture: the 128-vCPU boot, under KVM, runs it at the widest count the boundary
+set boots, and the 16-hart boot runs it past the canonical 4 CPUs on riscv64. No boot runs svctest
+or usertest at 128 harts on riscv64: svctest's timed checks are not stretched by the
+oversubscription factor as ktest's are, and a 128-hart svctest boot under TCG, at 8x
+oversubscription, runs for about half an hour and fails a check whose window the host's delays move
+([#2237](https://github.com/kottlerg/seraph/issues/2237); Known boundaries below). Each budget is
+the larger of three times the measured run on the reference host and that run plus 100 s, rounded up
+to a minute, the rule the disk variations' budget follows; a change to these boots' times re-derives
+them. The measured runs, at `master` f74636161, are svctest's 348 s at riscv64 16 harts and 135 s at
+x86_64 16 vCPUs, and usertest's 20 s at riscv64 16 harts. The x86_64 128-vCPU svctest budget is
+provisional, from a run of 266 s at a863af80e, since later `master` hangs at 64 vCPUs or more in
+memmgr until [#2234](https://github.com/kottlerg/seraph/issues/2234) is fixed; the x86_64 usertest
+budgets are provisional at the one-CPU cell's usertest budget, unmeasured. A run that outlives a
+provisional budget is a HANG to be examined, and the first measured run re-derives it. The x86_64
+times were taken on a host keeping time on the acpi_pm clocksource.
 
 ```sh
 # Userspace boundary boots, svctest (clean between architectures; the x86_64 128-vCPU
@@ -2282,6 +2285,23 @@ cargo xtask run --arch x86_64 --cpus 128 --runs 1 --timeout 840 --test-devices \
 # counts above, usertest staged as the One-CPU cell's commands below stage it; the x86_64
 # budgets are provisional, see above):
 cargo xtask run --arch <arch> --cpus <n> --runs 1 --timeout 120 --crash-reports none
+
+# Userspace boundary boots of code neither boot above starts (per architecture, at the
+# counts above; clean between architectures):
+# ubench (provisional budget, see above):
+cargo xtask build --arch <arch>
+cargo xtask mkdisk --arch <arch> --harness init --ubench
+cargo xtask run --arch <arch> --cpus <n> --runs 1 --timeout 900 --display framebuffer
+# the framebuffer driver: the framebuffer cell's boot (Framebuffer cell below)
+cargo xtask mkdisk --arch <arch> --harness init
+cargo xtask mkdisk --arch <arch> --repack-only --svctest ci
+cargo xtask run --arch <arch> --cpus <n> --runs 1 --timeout 960 \
+    --display framebuffer --test-devices --fail-also 'framebuffer case skipped'
+# the virtio-console driver and the GDB stub: the debug-port cell
+cargo xtask test debug-port --arch <arch> --cpus <n>
+# the TPM driver, x86_64 only: the TPM cell
+cargo xtask mkdisk --arch x86_64 --harness init
+cargo xtask test tpm --cpus <n>
 ```
 
 **Memory surface.** The memory variation below is owed when, and only when, the PR's own diff makes

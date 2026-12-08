@@ -26,6 +26,14 @@
 //!     the static holds the pattern. `SYS_MEMORY_WRITE` of one page from an
 //!     unmapped page into a pool frame: the harness backs the page with a
 //!     pattern and resumes, and the frame holds the pattern.
+//!   - **Resume past a store's first page.** `SYS_MEMORY_WRITE` of two pages
+//!     into a two-page piece from a buffer whose first page is mapped and
+//!     second is not: the entry that wrote the first page ends at the second
+//!     as a continuation, and the next entry faults there (core/kernel/docs/
+//!     syscalls.md § Continued Syscalls). The fault names the second page, and
+//!     the frame stands at the syscall instruction with the call's offset and
+//!     count advanced past the first page; the harness backs the page with a
+//!     pattern and resumes, and the piece holds both pages.
 //!   - **Decline.** `SYS_GETRANDOM` on an unmapped page, then on a read-only one
 //!     (a present page, which x86-64 reports), and `SYS_MEMORY_WRITE` from an
 //!     unmapped page: the harness declines, the call fails with
@@ -57,12 +65,14 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use ipc::IpcMessage;
 use syscall::{
     MAP_READ, cap_copy, cap_create_endpoint, cap_create_notification, cap_delete, mem_map,
-    mem_unmap, memory_zero_all, notification_send, notification_wait, notification_wait_timeout,
-    thread_exit, thread_read_regs, thread_stop, wait_set_add, wait_set_create, wait_set_wait,
+    mem_unmap, memory_merge, memory_split, memory_zero, notification_send, notification_wait,
+    notification_wait_timeout, thread_exit, thread_read_regs, thread_stop, wait_set_add,
+    wait_set_create, wait_set_wait,
 };
 use syscall_abi::{
-    FAULT_ACCESS_PRESENT, FAULT_ACCESS_READ, FAULT_ACCESS_WRITE, FAULT_KIND_VM, FAULT_LABEL,
-    FAULT_REPLY_KILL, FAULT_REPLY_RESUME, MAP_WRITABLE, PAGE_SIZE, RIGHTS_ALL, SyscallError,
+    CAP_INFO_MEMORY_SIZE, FAULT_ACCESS_PRESENT, FAULT_ACCESS_READ, FAULT_ACCESS_WRITE,
+    FAULT_KIND_VM, FAULT_LABEL, FAULT_REPLY_KILL, FAULT_REPLY_RESUME, MAP_WRITABLE, PAGE_SIZE,
+    RIGHTS_ALL, SYS_MEMORY_WRITE, SyscallError,
 };
 
 use crate::{ChildStack, TestContext, TestResult};
@@ -83,6 +93,14 @@ const MEM_LEN: usize = 128;
 
 /// The byte the harness backs a `WriteMem` buffer with.
 const MEM_PATTERN: u8 = 0xA5;
+
+/// The byte the `MemoryWriteSecond` case fills its buffer's mapped first
+/// page with.
+const FIRST_PAGE_BYTE: u8 = 0x5C;
+
+/// Where a store case's destination is mapped to read it after the call:
+/// past every case's two pages, in the high band (crate docs § Scratch VAs).
+const DEST_VA: u64 = CASE_VA_BASE + 0x100_0000;
 
 /// What the `ReadMem` case reads through the helper's thread cap (the helper
 /// runs in ktest's own address space): non-zero, so [`landed`] sees it.
@@ -140,10 +158,24 @@ enum Call
     /// `SYS_MEMORY_WRITE` of the buffer's one page into page 0 of a pool
     /// frame.
     MemoryWrite,
+    /// `SYS_MEMORY_WRITE` of the buffer's two pages, the first mapped and
+    /// filled with [`FIRST_PAGE_BYTE`], into a two-page piece.
+    MemoryWriteSecond,
 }
 
 impl Call
 {
+    /// Whether the call reaches another thread, the helper the case starts
+    /// and stops.
+    fn reaches_a_thread(self) -> bool
+    {
+        match self
+        {
+            Call::ReadRegs | Call::WriteRegs | Call::ReadMem | Call::WriteMem => true,
+            Call::Getrandom | Call::MemoryWrite | Call::MemoryWriteSecond => false,
+        }
+    }
+
     /// The syscall, for a failing case's log line.
     fn name(self) -> &'static str
     {
@@ -155,6 +187,7 @@ impl Call
             Call::ReadMem => "fault_syscall_buffer: call SYS_THREAD_READ_MEM",
             Call::WriteMem => "fault_syscall_buffer: call SYS_THREAD_WRITE_MEM",
             Call::MemoryWrite => "fault_syscall_buffer: call SYS_MEMORY_WRITE",
+            Call::MemoryWriteSecond => "fault_syscall_buffer: call SYS_MEMORY_WRITE (two pages)",
         }
     }
 }
@@ -164,8 +197,8 @@ impl Call
 enum Answer
 {
     /// Back the faulting page (for `WriteRegs`, with the helper's registers;
-    /// for `WriteMem` and `MemoryWrite`, with [`MEM_PATTERN`]) and resume: the call re-executes
-    /// and succeeds.
+    /// for `WriteMem` and the `SYS_MEMORY_WRITE` cases, with
+    /// [`MEM_PATTERN`]) and resume: the call re-executes and succeeds.
     Resume,
     /// Decline: the call fails with `InvalidAddress`.
     Decline,
@@ -194,7 +227,7 @@ struct Spec
     premap: Option<u64>,
 }
 
-const CASES: [Spec; 12] = [
+const CASES: [Spec; 13] = [
     Spec {
         name: "fault_syscall_buffer: getrandom resumed",
         call: Call::Getrandom,
@@ -250,6 +283,14 @@ const CASES: [Spec; 12] = [
         offset: 0,
         len: PAGE_BYTES,
         premap: None,
+    },
+    Spec {
+        name: "fault_syscall_buffer: memory_write faulting past its first page, resumed",
+        call: Call::MemoryWriteSecond,
+        answer: Answer::Resume,
+        offset: 0,
+        len: 2 * PAGE_BYTES,
+        premap: Some(MAP_WRITABLE),
     },
     Spec {
         name: "fault_syscall_buffer: getrandom declined",
@@ -482,8 +523,8 @@ struct CallerArgs
     len: usize,
     done: u64,
     helper: u64,
-    /// The `MemoryWrite` case's pool frame, as a handle in the child's
-    /// `CSpace`.
+    /// The destination of a `SYS_MEMORY_WRITE` case, as a handle in the
+    /// child's `CSpace`.
     memory: u64,
 }
 
@@ -550,10 +591,12 @@ fn case_page(i: usize) -> Result<u64, &'static str>
 /// The caps, children and mapped pool frames one case holds, released on
 /// drop: the children first (a caller's Thread teardown releases its fault
 /// binding's reference on the endpoint, and no thread then reaches a page),
-/// then the frames, then the caps.
+/// then the frames and the piece, then the caps.
 struct Case
 {
     aspace: u64,
+    /// `memory_base`, which the piece splits off and merges back into.
+    memory_base: u64,
     /// The handler endpoint, the child's report notification, and the wait
     /// set over both; 0 holds none.
     ep: u64,
@@ -564,6 +607,9 @@ struct Case
     frames: [Option<(u64, u64)>; 2],
     /// The `MemoryWrite` case's destination, a pool frame mapped nowhere.
     dest: Option<u64>,
+    /// The `MemoryWriteSecond` case's destination, two pages split off
+    /// `memory_base`, mapped nowhere.
+    piece: Option<u64>,
 }
 
 impl Drop for Case
@@ -588,6 +634,11 @@ impl Drop for Case
             // holding its copy is gone.
             unsafe { crate::frame_pool::free(mem) };
         }
+        if let Some(piece) = self.piece.take()
+            && memory_merge(self.memory_base, piece).is_err()
+        {
+            crate::log("fault_syscall_buffer: a piece did not merge back into memory_base");
+        }
         for cap in [self.ws, self.done, self.ep]
         {
             if cap != 0
@@ -606,6 +657,7 @@ impl Case
     {
         let mut case = Case {
             aspace: ctx.aspace_cap,
+            memory_base: ctx.memory_base,
             ep: 0,
             done: 0,
             ws: 0,
@@ -613,6 +665,7 @@ impl Case
             helper: None,
             frames: [None, None],
             dest: None,
+            piece: None,
         };
         case.ep = cap_create_endpoint(ctx.memory_base)
             .map_err(|_| "fault_syscall_buffer: cap_create_endpoint failed")?;
@@ -693,15 +746,15 @@ fn run_case(ctx: &TestContext, spec: &Spec, page: u64) -> TestResult
         None => buf,
     };
 
-    let helper = if matches!(spec.call, Call::Getrandom | Call::MemoryWrite)
-    {
-        None
-    }
-    else
+    let helper = if spec.call.reaches_a_thread()
     {
         let helper = case.helper.insert(start_helper(ctx)?);
         thread_stop(helper.th).map_err(|_| "fault_syscall_buffer: stop the helper failed")?;
         Some(helper.th)
+    }
+    else
+    {
+        None
     };
 
     let caller = case.caller.insert(
@@ -715,13 +768,11 @@ fn run_case(ctx: &TestContext, spec: &Spec, page: u64) -> TestResult
             .map_err(|_| "fault_syscall_buffer: cap_copy(helper) failed")?,
         None => 0,
     };
-    let c_memory = if spec.call == Call::MemoryWrite
+    let c_memory = match spec.call
     {
-        memory_dest(&mut case.dest, caller.cs)?
-    }
-    else
-    {
-        0
+        Call::MemoryWrite => memory_dest(&mut case.dest, caller.cs)?,
+        Call::MemoryWriteSecond => piece_dest(ctx, &mut case.piece, caller.cs, page)?,
+        Call::Getrandom | Call::ReadRegs | Call::WriteRegs | Call::ReadMem | Call::WriteMem => 0,
     };
     crate::bind_fault_handler(caller.th, ep, FAULT_BADGE)
         .map_err(|_| "fault_syscall_buffer: thread_set_fault_handler failed")?;
@@ -776,7 +827,7 @@ fn run_case(ctx: &TestContext, spec: &Spec, page: u64) -> TestResult
     match bits
     {
         0 => Err("fault_syscall_buffer: the child did not report after the reply"),
-        BIT_OK => check_dest(ctx, &case, spec, page),
+        BIT_OK => check_dest(ctx, &case, spec),
         _ => Err("fault_syscall_buffer: the child's call did not end as the reply requires"),
     }
 }
@@ -792,31 +843,72 @@ fn memory_dest(dest: &mut Option<u64>, caller_cs: u64) -> Result<u64, &'static s
     // Pool frames are reused unscrubbed; the check after the call reads the
     // frame against zeroes or the pattern.
     // SAFETY: the frame is mapped nowhere.
-    unsafe { memory_zero_all(mem, 0, 1) }
+    unsafe { memory_zero(mem, 0, 1) }
         .map_err(|_| "fault_syscall_buffer: zero the destination failed")?;
     cap_copy(mem, caller_cs, RIGHTS_ALL)
         .map_err(|_| "fault_syscall_buffer: cap_copy(destination) failed")
 }
 
-/// For a `MemoryWrite` case, check that its destination frame holds
-/// [`MEM_PATTERN`] when the call was resumed and its zeroes when declined,
-/// reading it through a mapping at the case's second page, which its call
-/// left unmapped.
-fn check_dest(ctx: &TestContext, case: &Case, spec: &Spec, page: u64) -> TestResult
+/// Set up the `MemoryWriteSecond` case: fill its buffer's first page, at
+/// `page` and mapped writable, with [`FIRST_PAGE_BYTE`], and split its
+/// destination, two pages, off the top of `memory_base`, held in `piece`
+/// for the case's drop; zero the destination and copy it into the child's
+/// `CSpace` `caller_cs`. Returns the copy's handle there.
+fn piece_dest(
+    ctx: &TestContext,
+    piece: &mut Option<u64>,
+    caller_cs: u64,
+    page: u64,
+) -> Result<u64, &'static str>
 {
-    let Some(mem) = case.dest
-    else
+    // SAFETY: the case's first page is mapped writable (its premap) and holds
+    // no Rust object; the child is not yet started.
+    unsafe { core::ptr::write_bytes(page as *mut u8, FIRST_PAGE_BYTE, PAGE_BYTES) };
+    let size = syscall::cap_info(ctx.memory_base, CAP_INFO_MEMORY_SIZE)
+        .map_err(|_| "fault_syscall_buffer: cap_info(memory_base, SIZE) failed")?;
+    let keep = size
+        .checked_sub(2 * PAGE_SIZE)
+        .ok_or("fault_syscall_buffer: memory_base is smaller than the piece")?;
+    let mem = *piece.insert(
+        memory_split(ctx.memory_base, keep)
+            .map_err(|_| "fault_syscall_buffer: split the destination failed")?,
+    );
+    // SAFETY: the piece is mapped nowhere.
+    unsafe { memory_zero(mem, 0, 2) }
+        .map_err(|_| "fault_syscall_buffer: zero the destination failed")?;
+    cap_copy(mem, caller_cs, RIGHTS_ALL)
+        .map_err(|_| "fault_syscall_buffer: cap_copy(destination) failed")
+}
+
+/// Check that the `MemoryWriteSecond` child's fault-blocked frame `regs`
+/// stands where the continuation of its call left it: the number register
+/// holds `SYS_MEMORY_WRITE`, the instruction pointer is at the syscall
+/// instruction, and the offset and the count are advanced past the first page.
+fn check_continued(regs: &[u8]) -> TestResult
+{
+    let word = |offset| crate::spawn::reg_word(regs, offset);
+    if word(crate::arch::SYSCALL_NR_OFFSET)? != SYS_MEMORY_WRITE
+        || !crate::alias_span::ip_at_syscall(regs)
     {
-        return Ok(());
-    };
-    let va = page
-        .checked_add(PAGE_SIZE)
-        .ok_or("fault_syscall_buffer: case page past the address space")?;
-    // SAFETY: `va` is the case's second scratch page (crate docs § Scratch
-    // VAs), unmapped, so the page holds no Rust object or IPC page of ktest.
-    unsafe { mem_map(mem, ctx.aspace_cap, va, 0, 1, MAP_READ) }
-        .map_err(|_| "fault_syscall_buffer: map the destination failed")?;
-    let want = if spec.answer == Answer::Resume
+        return Err("fault_syscall_buffer: the faulting entry's frame is not at its syscall");
+    }
+    if word(crate::arch::ARG1_OFFSET)? != 1 || word(crate::alias_span::ARG2_OFFSET)? != 1
+    {
+        return Err(
+            "fault_syscall_buffer: the faulting entry's arguments are not past the first page",
+        );
+    }
+    Ok(())
+}
+
+/// For a `SYS_MEMORY_WRITE` case, check that its destination holds what the
+/// reply requires, reading it through a mapping at [`DEST_VA`]: a
+/// `MemoryWrite` frame [`MEM_PATTERN`] when the call was resumed and its
+/// zeroes when declined; the `MemoryWriteSecond` piece the first source
+/// page's [`FIRST_PAGE_BYTE`] and then the pattern.
+fn check_dest(ctx: &TestContext, case: &Case, spec: &Spec) -> TestResult
+{
+    let resumed = if spec.answer == Answer::Resume
     {
         MEM_PATTERN
     }
@@ -824,16 +916,31 @@ fn check_dest(ctx: &TestContext, case: &Case, spec: &Spec, page: u64) -> TestRes
     {
         0
     };
-    let holds = (0..PAGE_BYTES).all(|i| {
-        // SAFETY: i < PAGE_BYTES, so the byte lies in the page mapped just
-        // above.
-        let byte = unsafe { (va as *const u8).add(i) };
-        // SAFETY: the byte is mapped, read volatile through a raw pointer; the
-        // child is gone.
-        unsafe { byte.read_volatile() == want }
+    let (mem, wants): (u64, &[u8]) = match (case.dest, case.piece)
+    {
+        (Some(mem), _) => (mem, &[resumed]),
+        (None, Some(piece)) => (piece, &[FIRST_PAGE_BYTE, MEM_PATTERN]),
+        (None, None) => return Ok(()),
+    };
+    let pages = wants.len() as u64;
+    // SAFETY: DEST_VA is a scratch VA (crate docs § Scratch VAs) no case
+    // maps, so the span holds no Rust object or IPC page of ktest.
+    unsafe { mem_map(mem, ctx.aspace_cap, DEST_VA, 0, pages, MAP_READ) }
+        .map_err(|_| "fault_syscall_buffer: map the destination failed")?;
+    let holds = wants.iter().enumerate().all(|(page, &want)| {
+        (0..PAGE_BYTES).all(|i| {
+            // SAFETY: page < pages and i < PAGE_BYTES, so the byte lies in the
+            // span mapped just above.
+            let byte = unsafe {
+                (DEST_VA as *const u8).add(page.wrapping_mul(PAGE_BYTES).wrapping_add(i))
+            };
+            // SAFETY: the byte is mapped, read volatile through a raw pointer;
+            // the child is gone.
+            unsafe { byte.read_volatile() == want }
+        })
     });
-    // SAFETY: the page was mapped just above and nothing references it.
-    unsafe { mem_unmap(ctx.aspace_cap, va, 1) }
+    // SAFETY: the span was mapped just above and nothing references it.
+    unsafe { mem_unmap(ctx.aspace_cap, DEST_VA, pages) }
         .map_err(|_| "fault_syscall_buffer: unmap the destination failed")?;
     if holds
     {
@@ -853,7 +960,8 @@ fn frame_ip(regs: &[u8]) -> Result<u64, &'static str>
 
 /// Check that `msg` is the kernel's fault message for the copy of `spec` at
 /// `fault_va`, raised from the instruction the fault-blocked child's frame
-/// `regs` names.
+/// `regs` names, and for `MemoryWriteSecond` that the frame is the
+/// continuation [`check_continued`] reads.
 fn check_fault(msg: &IpcMessage, spec: &Spec, fault_va: u64, regs: &[u8]) -> TestResult
 {
     if msg.label != FAULT_LABEL || msg.badge != FAULT_BADGE
@@ -869,7 +977,7 @@ fn check_fault(msg: &IpcMessage, spec: &Spec, fault_va: u64, regs: &[u8]) -> Tes
     }
     let access = if matches!(
         spec.call,
-        Call::WriteRegs | Call::WriteMem | Call::MemoryWrite
+        Call::WriteRegs | Call::WriteMem | Call::MemoryWrite | Call::MemoryWriteSecond
     )
     {
         FAULT_ACCESS_READ
@@ -892,6 +1000,10 @@ fn check_fault(msg: &IpcMessage, spec: &Spec, fault_va: u64, regs: &[u8]) -> Tes
     {
         return Err("fault_syscall_buffer: the fault's instruction pointer is not the frame's");
     }
+    if spec.call == Call::MemoryWriteSecond
+    {
+        check_continued(regs)?;
+    }
     Ok(())
 }
 
@@ -913,12 +1025,18 @@ fn answer_fault(
         Answer::Resume =>
         {
             case.map(1, fault_va & !(PAGE_SIZE - 1), MAP_WRITABLE)?;
-            if matches!(spec.call, Call::WriteMem | Call::MemoryWrite)
+            if matches!(
+                spec.call,
+                Call::WriteMem | Call::MemoryWrite | Call::MemoryWriteSecond
+            )
             {
+                // The two-page write's faulting page is its second, its last.
+                let len = spec.len.min(PAGE_BYTES);
                 // SAFETY: the page at `fault_va` is mapped writable just above
-                // and holds no Rust object; the child is fault-blocked until
-                // the reply, so nothing else reads it during the write.
-                unsafe { core::ptr::write_bytes(fault_va as *mut u8, MEM_PATTERN, spec.len) };
+                // and holds no Rust object, and `len` bytes from `fault_va`
+                // lie in it; the child is fault-blocked until the reply, so
+                // nothing else reads it during the write.
+                unsafe { core::ptr::write_bytes(fault_va as *mut u8, MEM_PATTERN, len) };
             }
             if let (Call::WriteRegs, Some(th)) = (spec.call, helper)
             {
@@ -1095,12 +1213,20 @@ extern "C" fn caller_entry(arg: u64) -> !
             let r = unsafe { syscall::memory_write(a.memory, 0, 1, a.buf) };
             if a.succeed
             {
-                r == Ok(1)
+                r == Ok(())
             }
             else
             {
                 r == Err(SyscallError::InvalidAddress as i64)
             }
+        }
+        Call::MemoryWriteSecond =>
+        {
+            // SAFETY: the destination is a piece mapped nowhere; the source
+            // is the case's two scratch pages, the first mapped, the second
+            // backed by the handler.
+            let r = unsafe { syscall::memory_write(a.memory, 0, 2, a.buf) };
+            a.succeed && r == Ok(())
         }
     };
     let ok = returned_ok && !a.redirected;

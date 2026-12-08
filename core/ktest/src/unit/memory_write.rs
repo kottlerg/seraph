@@ -7,10 +7,10 @@
 //! caller's memory into a Memory cap's pages through its direct map.
 //!
 //! Covers the copy itself (a range that crosses batch boundaries holds the
-//! source's pages and every page around it keeps its pattern), the
-//! short-count contract of one call, a source that faults part-way (the call
-//! returns the pages before the faulting one, a fault in the first page fails
-//! with `InvalidAddress`, ktest's main thread having no fault handler), the
+//! source's pages and every page around it keeps its pattern, in one call
+//! that returns once every page is written), a source that faults part-way
+//! (the call writes the pages before the faulting one and fails with
+//! `InvalidAddress`, ktest's main thread having no fault handler), the
 //! refusals of the destination (a cap without Map or without Write, a zero
 //! count, a range past the cap's end or overflowing, a range below the retype
 //! cursor, a deleted handle) and of the source (not page-aligned, below the
@@ -29,7 +29,7 @@
 use init_protocol::{CapType, InitInfo};
 use syscall::{
     cap_create_cspace, cap_delete, cap_derive, cap_info, mem_map, mem_unmap, memory_merge,
-    memory_split, memory_write, memory_write_all, mmio_map, system_info,
+    memory_split, memory_write, mmio_map, system_info,
 };
 use syscall_abi::{
     CAP_INFO_MEMORY_SIZE, MAP_WRITABLE, PAGE_SIZE, RIGHTS_MEM_MAP, RIGHTS_MEM_MAP_RW,
@@ -188,16 +188,16 @@ fn pieces(ctx: &TestContext, src_mapped: u64) -> Result<(Piece<'_>, Piece<'_>), 
 }
 
 /// A write of pages 3 to 40 of a 48-page piece from source pages 5 to 42,
-/// three batches of 16 pages and a part of one, holds the source's pages in
-/// order, and every page around it keeps its pattern; a single call returns a
-/// count of at least one page and at most the pages asked for.
+/// three batches of 16 pages and a part of one, in one call, holds the
+/// source's pages in order, and every page around it keeps its pattern; a
+/// call of the last pages writes them too.
 pub fn writes_the_range_and_nothing_else(ctx: &TestContext) -> TestResult
 {
     let (dst, src) = pieces(ctx, PIECE_PAGES)?;
     // SAFETY: the destination's only mapping in ktest is the scratch one at
     // DST_VA, which no reference covers.
-    unsafe { memory_write_all(dst.cap, 3, 37, src.page_va(5)) }
-        .map_err(|_| "memory_write: memory_write_all failed")?;
+    unsafe { memory_write(dst.cap, 3, 37, src.page_va(5)) }
+        .map_err(|_| "memory_write: memory_write failed")?;
     // Bounded: every page index here is below PIECE_PAGES, so no sum wraps.
     if !dst.pages_read(3, 40, |p| src_word(p.wrapping_add(2)))
     {
@@ -209,55 +209,36 @@ pub fn writes_the_range_and_nothing_else(ctx: &TestContext) -> TestResult
     }
 
     // SAFETY: as above.
-    let count = unsafe { memory_write(dst.cap, 40, 8, src.page_va(0)) }
-        .map_err(|_| "memory_write: memory_write failed")?;
-    if count == 0 || count > 8
+    unsafe { memory_write(dst.cap, 40, 8, src.page_va(0)) }
+        .map_err(|_| "memory_write: memory_write (last) failed")?;
+    // Bounded: the pages read lie at or past 40.
+    if !dst.pages_read(40, PIECE_PAGES, |p| src_word(p.wrapping_sub(40)))
+        || !dst.pages_read(0, 3, |_| PATTERN)
     {
-        crate::log_u64("unit::memory_write: count=", count);
-        return Err("memory_write: one call returned a count outside 1..=page_count");
-    }
-    // Bounded: count <= 8, and the pages read lie at or past 40.
-    let end = count.wrapping_add(40);
-    if !dst.pages_read(40, end, |p| src_word(p.wrapping_sub(40)))
-        || !dst.pages_read(end, PIECE_PAGES, |_| PATTERN)
-    {
-        return Err("memory_write: a call's count does not match the pages it wrote");
+        return Err("memory_write: the last pages' write did not write them alone");
     }
     Ok(())
 }
 
-/// A source whose first `mapped` pages are mapped and the rest not: calls
-/// from where each stopped return counts summing to `mapped`, the pages
-/// before the faulting one, whether the fault lands inside a batch, at a
-/// batch's start, or in the first page, and the call that starts at the
-/// faulting page fails with `InvalidAddress`. The written pages hold the
-/// source, every other page its pattern.
-pub fn a_source_fault_returns_the_pages_before_it(ctx: &TestContext) -> TestResult
+/// A source whose first `mapped` pages are mapped and the rest not: one call
+/// writes the pages before the faulting one and fails with `InvalidAddress`,
+/// whether the fault lands inside a batch, at a batch's start, or in the first
+/// page: the entry that stored pages ends at the faulting page, and the next,
+/// meeting it first, is refused. The written pages hold the source, every
+/// other page its pattern.
+pub fn a_source_fault_writes_the_pages_before_it(ctx: &TestContext) -> TestResult
 {
     for mapped in [20, 16, 1, 0]
     {
         let (dst, src) = pieces(ctx, mapped)?;
-        let mut done = 0;
-        let last = loop
-        {
-            // SAFETY: as in writes_the_range_and_nothing_else.
-            // Bounded: done stays at most 40, the guard below keeps it there.
-            match unsafe {
-                memory_write(dst.cap, done, 40u64.wrapping_sub(done), src.page_va(done))
-            }
-            {
-                Ok(count) if count > 0 && count <= 40u64.wrapping_sub(done) =>
-                {
-                    done = done.wrapping_add(count);
-                }
-                other => break other,
-            }
-        };
-        if done != mapped || last != Err(SyscallError::InvalidAddress as i64)
+        // SAFETY: as in writes_the_range_and_nothing_else.
+        let got = unsafe { memory_write(dst.cap, 0, 40, src.page_va(0)) };
+        if got != Err(SyscallError::InvalidAddress as i64)
         {
             crate::log_u64("unit::memory_write: mapped=", mapped);
-            crate::log_u64("unit::memory_write: done=", done);
-            return Err("memory_write: a faulting source did not stop the write at the fault");
+            return Err(
+                "memory_write: a faulting source did not fail the write with InvalidAddress",
+            );
         }
         if !dst.pages_read(0, mapped, src_word) || !dst.pages_read(mapped, PIECE_PAGES, |_| PATTERN)
         {
@@ -293,7 +274,7 @@ pub fn refuses_without_map_and_write(ctx: &TestContext) -> TestResult
     // SAFETY: as above.
     let got = unsafe { memory_write(derived, PIECE_PAGES - 1, 1, src.page_va(0)) };
     cap_delete(derived).map_err(|_| "memory_write: delete the Map and Write cap failed")?;
-    if got != Ok(1)
+    if got != Ok(())
     {
         return Err("memory_write: a cap with Map and Write alone was refused");
     }
@@ -399,7 +380,7 @@ pub fn refuses_below_the_retype_cursor(ctx: &TestContext) -> TestResult
     {
         return Err("memory_write: a range below the retype cursor was not refused");
     }
-    if past != Ok(1)
+    if past != Ok(())
     {
         return Err("memory_write: a page past the retype cursor was not written");
     }
@@ -436,7 +417,7 @@ pub fn a_source_overlapping_the_destination_copies_in_ascending_order(
     // SAFETY: the source is the destination's own scratch mapping at DST_VA,
     // which no reference covers; the call reads and writes it as the
     // ordering the test checks defines.
-    unsafe { memory_write_all(dst.cap, 0, 40, dst.page_va(0)) }
+    unsafe { memory_write(dst.cap, 0, 40, dst.page_va(0)) }
         .map_err(|_| "memory_write: a write of pages onto themselves failed")?;
     if !dst.pages_read(0, PIECE_PAGES, dst_word)
     {
@@ -444,7 +425,7 @@ pub fn a_source_overlapping_the_destination_copies_in_ascending_order(
     }
 
     // SAFETY: as above.
-    unsafe { memory_write_all(dst.cap, 0, 40, dst.page_va(1)) }
+    unsafe { memory_write(dst.cap, 0, 40, dst.page_va(1)) }
         .map_err(|_| "memory_write: a write from one page above failed")?;
     // Bounded: p < 40, so the sum does not wrap.
     if !dst.pages_read(0, 40, |p| dst_word(p.wrapping_add(1)))
@@ -455,7 +436,7 @@ pub fn a_source_overlapping_the_destination_copies_in_ascending_order(
 
     dst.fill(dst_word);
     // SAFETY: as above.
-    unsafe { memory_write_all(dst.cap, 1, 40, dst.page_va(0)) }
+    unsafe { memory_write(dst.cap, 1, 40, dst.page_va(0)) }
         .map_err(|_| "memory_write: a write from one page below failed")?;
     if !dst.pages_read(0, 41, |_| dst_word(0)) || !dst.pages_read(41, PIECE_PAGES, dst_word)
     {
@@ -466,8 +447,8 @@ pub fn a_source_overlapping_the_destination_copies_in_ascending_order(
 
 /// A source page of device memory (the probe device's page, mapped through
 /// its Mmio cap) is refused with `InvalidAddress` when it is the call's first
-/// page, and ends a call that wrote the normal page before it with a count of
-/// that one page; nothing else is written. The kernel reads no device memory
+/// page, and fails a call with `InvalidAddress` after it wrote the normal page
+/// before it; nothing else is written. The kernel reads no device memory
 /// for the call (core/kernel/docs/syscalls.md § `SYS_MEMORY_WRITE`).
 pub fn refuses_a_device_source(ctx: &TestContext) -> TestResult
 {
@@ -506,9 +487,9 @@ pub fn refuses_a_device_source(ctx: &TestContext) -> TestResult
     {
         return Err("memory_write: a device source page was not refused with InvalidAddress");
     }
-    if after != Ok(1)
+    if after != Err(SyscallError::InvalidAddress as i64)
     {
-        return Err("memory_write: a device page after a normal one did not end the call at it");
+        return Err("memory_write: a device page after a normal one did not fail the call at it");
     }
     if !dst.pages_read(0, 1, src_word) || !dst.pages_read(1, PIECE_PAGES, |_| PATTERN)
     {

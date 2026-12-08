@@ -4,56 +4,60 @@
 // core/ktest/src/integration/memory_zero_stop.rs
 
 //! Integration: a `SYS_THREAD_STOP` of a thread inside a long
-//! `SYS_MEMORY_ZERO` ends the call at the next batch, returning the pages
-//! zeroed so far, and the call's return deschedules the stopped thread before
-//! it runs in user mode again (core/kernel/docs/syscalls.md
-//! § `SYS_MEMORY_ZERO` (79), § `SYS_THREAD_STOP` (20)).
+//! `SYS_MEMORY_ZERO` ends the call's entry at the next batch as a
+//! continuation, and holds the stopped thread there, at the syscall
+//! instruction with the call's arguments advanced past the pages zeroed, before
+//! it runs in user mode again; a start of the thread completes the call
+//! (core/kernel/docs/syscalls.md § Continued Syscalls, § `SYS_MEMORY_ZERO`
+//! (79), § `SYS_THREAD_STOP` (20)).
 //!
 //! A zeroer pinned to [`TARGET_CPU`] runs the zeroing loop
 //! ([`crate::zero_loop`]). A stopper pinned to [`STOP_CPU`] waits for a
 //! call after the loop's first to be under way, stops the zeroer, and records
 //! the calls recorded once the stop has returned, that is once the zeroer has
-//! left its CPU. The harness then ends the loop and restarts the zeroer,
-//! which records the call it was in, if any, and exits.
+//! left its CPU. The harness then reads the stopped zeroer's registers
+//! (`SYS_THREAD_READ_REGS`) and the piece, ends the loop, and restarts the
+//! zeroer, which finishes the call it was in, if any, records it, and exits.
 //!
 //! The zeroer is inside a call almost all of the time, so the stop finds it
 //! there however long the host holds the stopper's vCPU before the stop
-//! lands. The call it was in returned to user mode only after the restart
-//! when the zeroer recorded exactly one call after the stop. An attempt is
-//! conclusive when that call returned a count short of the piece: it passes
-//! when the count is at a batch boundary, with the batches below it zeroed
-//! and the rest intact.
+//! lands. An attempt is conclusive when the registers are a continuation's
+//! ([`ZeroLoop::continued_at`]): it passes when the pages they name as done
+//! are the piece's zeroed prefix, the rest still the pattern, the zeroer
+//! recorded no call while stopped and exactly one after its restart, that call
+//! succeeded, and the whole piece then reads zero.
 //!
 //! An attempt is inconclusive, and made again, up to [`ATTEMPT_LIMIT`]
 //! attempts, when the stop marked the zeroer during its call's last batch, so
 //! the call ended whole, or found it in user mode and a tick took it off its
-//! CPU before its next call stored a batch. The first is one batch of the
-//! call's 512. The second needs the stop to land in the pattern writes, which
-//! store two words of each batch where the call stores all of its 64 KiB, and
-//! a tick to follow it there. A slower accelerator or a loaded host stretches
-//! the loop as a whole, or holds a vCPU at a point of it that its share of the
-//! loop's time chooses, so neither share depends on the cell that runs the
-//! case (TCG, KVM, and KVM on CET shadow stacks; both architectures): most
-//! attempts are conclusive, and [`ATTEMPT_LIMIT`] inconclusive attempts in a
-//! row do not happen while the kernel is right. A kernel that runs the call to
-//! its end whatever stops its caller returns the whole piece every time, and
-//! one whose return from a store that ended for the stop does not deschedule
-//! the caller lets the zeroer record that call, and run on, in user mode
-//! before the stop completes, so no attempt is conclusive and the case fails.
+//! CPU there. The first is one batch of the call's 512. The second needs the
+//! stop to land in the pattern writes, which store two words of each batch
+//! where the call stores all of its 64 KiB, and a tick to follow it there. A
+//! slower accelerator or a loaded host stretches the loop as a whole, or holds
+//! a vCPU at a point of it that its share of the loop's time chooses, so
+//! neither share depends on the cell that runs the case (TCG, KVM, and KVM on
+//! CET shadow stacks; both architectures): most attempts are conclusive, and
+//! [`ATTEMPT_LIMIT`] inconclusive attempts in a row do not happen while the
+//! kernel is right. A kernel that runs the call to its end whatever stops its
+//! caller, or whose return from an entry that ended for the stop does not
+//! deschedule the caller, holds the stopped zeroer only after the call's end,
+//! never at a continuation, so no attempt is conclusive and the case fails;
+//! one that continues the call from the wrong page leaves the zeroed prefix
+//! apart from the registers, or the piece not all zero.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use syscall::{
     cap_copy, cap_create_notification, cap_delete, cap_info, mem_map, mem_unmap_reclaim,
     memory_merge, memory_split, notification_send, notification_wait_timeout, system_info,
-    thread_exit, thread_start, thread_stop,
+    thread_exit, thread_read_regs, thread_start, thread_stop,
 };
 use syscall_abi::{
     CAP_INFO_MEMORY_SIZE, MAP_WRITABLE, PAGE_SIZE, RIGHTS_MEM_MAP_RW, RIGHTS_THREAD_CONTROL,
     SystemInfoType,
 };
 
-use crate::zero_loop::{BATCH_PAGES, PIECE_PAGES, ZeroLoop};
+use crate::zero_loop::{PIECE_PAGES, ZeroLoop};
 use crate::{ChildStack, TestContext, TestResult, spawn};
 
 /// Level of the stopper: an RT level above [`ZEROER_PRIORITY`] and below the
@@ -75,6 +79,9 @@ const ATTEMPT_LIMIT: u32 = 16;
 const UNDER_WAY_TIMEOUT_MS: u64 = 10_000;
 /// 5 s windows the harness waits, at most, for a report.
 const REPORT_WINDOWS: u32 = 12;
+/// Register-file buffer size; holds the arch `TrapFrame`.
+const BUF: usize = 512;
+const _: () = assert!(BUF as u64 >= crate::arch::TRAP_FRAME_BYTES);
 
 /// `done` bits.
 const ZEROER_DONE: u64 = 1 << 0;
@@ -90,6 +97,16 @@ const STOP_BITS: u64 = STOPPED | STOP_REFUSED | STOP_TIMED_OUT;
 static LOOP: ZeroLoop = ZeroLoop::new(PIECE_VA);
 /// The calls of [`LOOP`] recorded once the stop returned.
 static STOP_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// What the harness read of the stopped zeroer.
+#[derive(Clone, Copy)]
+struct Held
+{
+    /// The pages its registers name as done, when they are a continuation's.
+    continued_at: Option<u64>,
+    /// The piece's zeroed prefix ([`ZeroLoop::zeroed_prefix`]).
+    prefix: Result<u64, u64>,
+}
 
 /// The caps a child holds, in its own `CSpace`, and its deadline.
 #[derive(Clone, Copy)]
@@ -170,7 +187,7 @@ fn start_child(
     (cap, rights): (u64, u64),
     done: u64,
     cpu: u32,
-) -> Result<spawn::SpawnedChild, &'static str>
+) -> Result<(spawn::SpawnedChild, u64), &'static str>
 {
     let child = spawn::new_child_at(ctx, ctx.sched_control_cap, priority)
         .map_err(|_| "memory_zero_stop: spawn::new_child_at failed")?;
@@ -196,7 +213,7 @@ fn start_child(
     // live thread runs (`ChildStack`'s rule).
     unsafe { spawn::configure_and_start_pinned(&child, entry, stack, arg, cpu) }
         .map_err(|_| "memory_zero_stop: configure_and_start_pinned failed")?;
-    Ok(child)
+    Ok((child, cap))
 }
 
 /// Wait on `done` until a bit of `group` is among the bits seen, at most
@@ -217,7 +234,8 @@ fn await_group(done: u64, mut seen: u64, group: u64) -> u64
 /// What one attempt showed.
 enum Attempt
 {
-    /// The stop ended the call at a batch and the zeroer left in the call.
+    /// The stop held the zeroer at a continuation of its call at a batch,
+    /// and the restart completed the call.
     Passed,
     /// The attempt tells nothing about the kernel: try again.
     Inconclusive,
@@ -300,7 +318,7 @@ fn attempt(ctx: &TestContext, piece: u64) -> Result<Attempt, &'static str>
     let done = cap_create_notification(ctx.memory_base)
         .map_err(|_| "memory_zero_stop: cap_create_notification (done) failed")?;
     let outcome = (|| {
-        let zeroer = start_child(
+        let (zeroer, zeroer_piece) = start_child(
             ctx,
             0,
             ZEROER_PRIORITY,
@@ -309,7 +327,7 @@ fn attempt(ctx: &TestContext, piece: u64) -> Result<Attempt, &'static str>
             done,
             TARGET_CPU,
         )?;
-        let stopper = start_child(
+        let (stopper, _) = start_child(
             ctx,
             1,
             STOPPER_PRIORITY,
@@ -319,6 +337,22 @@ fn attempt(ctx: &TestContext, piece: u64) -> Result<Attempt, &'static str>
             STOP_CPU,
         )?;
         let mut bits = await_group(done, 0, STOP_BITS);
+        let held = if bits & STOPPED != 0
+        {
+            let mut regs = [0u8; BUF];
+            thread_read_regs(zeroer.th, &mut regs)
+                .map_err(|_| "memory_zero_stop: thread_read_regs (stopped zeroer) failed")?;
+            Some(Held {
+                continued_at: ZeroLoop::continued_at(zeroer_piece, &regs),
+                // SAFETY: the piece is mapped at PIECE_VA, which no reference
+                // covers, and the stop has taken the zeroer off its CPU.
+                prefix: unsafe { LOOP.zeroed_prefix() },
+            })
+        }
+        else
+        {
+            None
+        };
         // The zeroer ends its loop at its next test of it: a zeroer the stop
         // holds once restarted, one the stop missed at once.
         LOOP.quit();
@@ -328,15 +362,15 @@ fn attempt(ctx: &TestContext, piece: u64) -> Result<Attempt, &'static str>
         bits = await_group(done, bits, ZEROER_DONE);
         drop(stopper);
         drop(zeroer);
-        judge(bits)
+        judge(bits, held)
     })();
     cap_delete(done).ok();
     outcome
 }
 
-/// Judge an attempt from its children's `bits`, the calls recorded, the
-/// zeroer's last count and the piece's batches.
-fn judge(bits: u64) -> Result<Attempt, &'static str>
+/// Judge an attempt from its children's `bits`, what the harness read of
+/// the stopped zeroer (`held`), the calls recorded, and the piece.
+fn judge(bits: u64, held: Option<Held>) -> Result<Attempt, &'static str>
 {
     if bits & ZEROER_DONE == 0 || bits & STOP_BITS == 0
     {
@@ -351,20 +385,18 @@ fn judge(bits: u64) -> Result<Attempt, &'static str>
     {
         return Err("memory_zero_stop: the stop of the running zeroer was refused");
     }
-    let count = LOOP.count();
-    if count == u64::MAX || count == 0
+    let Some(held) = held
+    else
+    {
+        return Err("memory_zero_stop: the stopped zeroer was not read");
+    };
+    if LOOP.failed()
     {
         return Err("memory_zero_stop: the zeroer's call failed");
     }
     let calls = LOOP.calls();
     let stop_calls = STOP_CALLS.load(Ordering::Relaxed);
-    // The stop took the zeroer off its CPU in user mode, and once restarted
-    // it ended its loop before another call.
-    if calls == stop_calls
-    {
-        return Ok(Attempt::Inconclusive);
-    }
-    if calls != stop_calls.saturating_add(1)
+    if calls > stop_calls.saturating_add(1)
     {
         crate::log_u64(
             "memory_zero_stop: calls after the stop=",
@@ -372,24 +404,38 @@ fn judge(bits: u64) -> Result<Attempt, &'static str>
         );
         return Err("memory_zero_stop: the zeroer made calls while stopped");
     }
-    // The stop marked the zeroer during its call's last batch, which ends the
-    // call whole, or took it off its CPU in user mode between that call's
-    // return and its record.
-    if count >= PIECE_PAGES
+    // The stop held the zeroer outside a call: in user mode, or after the
+    // final return of a call whose last batch it marked.
+    let Some(done) = held.continued_at
+    else
     {
         return Ok(Attempt::Inconclusive);
-    }
-    crate::log_u64("memory_zero_stop: count=", count);
-    if !count.is_multiple_of(BATCH_PAGES)
+    };
+    crate::log_u64("memory_zero_stop: pages done at the stop=", done);
+    if calls != stop_calls.saturating_add(1)
     {
-        return Err("memory_zero_stop: the call stopped inside a batch");
+        return Err("memory_zero_stop: the restarted zeroer did not complete its call");
+    }
+    match held.prefix
+    {
+        Ok(prefix) if prefix == done =>
+        {}
+        Ok(prefix) =>
+        {
+            crate::log_u64("memory_zero_stop: zeroed prefix=", prefix);
+            return Err("memory_zero_stop: the pages zeroed are not those the registers name");
+        }
+        Err(batch) =>
+        {
+            crate::log_u64("memory_zero_stop: batch=", batch);
+            return Err("memory_zero_stop: the batches zeroed are not a prefix of the piece");
+        }
     }
     // SAFETY: the piece is mapped at PIECE_VA, which no reference covers, and
     // every child has been reaped.
-    if let Err(batch) = unsafe { LOOP.check_prefix(count) }
+    if unsafe { LOOP.zeroed_prefix() } != Ok(PIECE_PAGES)
     {
-        crate::log_u64("memory_zero_stop: batch=", batch);
-        return Err("memory_zero_stop: the batches zeroed are not the count's prefix");
+        return Err("memory_zero_stop: the continued call did not zero the rest of the piece");
     }
     Ok(Attempt::Passed)
 }

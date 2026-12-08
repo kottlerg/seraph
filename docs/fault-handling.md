@@ -465,8 +465,9 @@ restartable syscalls, `SYS_GETRANDOM`, `SYS_ENTROPY_CONTRIBUTE`, `SYS_THREAD_REA
 `SYS_THREAD_WRITE_REGS`, `SYS_THREAD_READ_MEM`, `SYS_THREAD_WRITE_MEM`, `SYS_ASPACE_HARVEST`,
 `SYS_THREAD_LIST_PAGES`, `SYS_THREAD_READ_EXT_REGS`, `SYS_KERNEL_LOG_READ`, and `SYS_MEMORY_WRITE`
 (a source page no leaf maps readable, which the kernel's walk of the caller's page tables finds
-rather than a user access taking it: a fault on its first page; a later one ends it with a short
-count) ([syscalls.md § Restartable
+rather than a user access taking it: a fault on the first page of an entry; a later one ends the
+entry as a continuation at the faulting page, which the next entry meets as its first)
+([syscalls.md § Restartable
 Syscalls](../core/kernel/docs/syscalls.md#restartable-syscalls)), take the fault path for such a
 fault:
 

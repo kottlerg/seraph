@@ -252,8 +252,8 @@ chunk first, pinned, so that its clear runs with the ledger lock released
 ([Demand faults](#demand-faults)). A restore's full write of the run, below, takes the place of that
 clear.
 
-The kernel clears the run through its direct map: memmgr calls `SYS_MEMORY_ZERO` on the run's
-capability, again from where a call stopped until every page is zero
+The kernel clears the run through its direct map: memmgr calls `SYS_MEMORY_ZERO` once on the run's
+capability, and the kernel continues the call between its batches until every page is zero
 ([core/kernel/docs/syscalls.md](../../../core/kernel/docs/syscalls.md#sys_memory_zero-79)
 § `SYS_MEMORY_ZERO` (79)). The clear maps nothing into memmgr's address space, so it takes no page
 table and unmaps nothing. A zero frame of the zero object ([Memory objects](#memory-objects)) is

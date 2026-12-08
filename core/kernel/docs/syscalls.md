@@ -168,8 +168,8 @@ On `ECALL` from U-mode:
 
 `SYS_GETRANDOM`, `SYS_ENTROPY_CONTRIBUTE`, `SYS_THREAD_READ_REGS`, `SYS_THREAD_WRITE_REGS`,
 `SYS_THREAD_READ_MEM`, `SYS_THREAD_WRITE_MEM`, `SYS_ASPACE_HARVEST`, `SYS_THREAD_LIST_PAGES`,
-`SYS_THREAD_READ_EXT_REGS`, `SYS_KERNEL_LOG_READ`, and `SYS_MEMORY_WRITE` (on its first page,
-§ `SYS_MEMORY_WRITE`) are restartable: a fault
+`SYS_THREAD_READ_EXT_REGS`, `SYS_KERNEL_LOG_READ`, and `SYS_MEMORY_WRITE` (on the first page of
+each entry, § `SYS_MEMORY_WRITE`) are restartable: a fault
 of the kernel's copy to or from the caller's buffer is handled as
 [docs/fault-handling.md § Kernel Copies](../../../docs/fault-handling.md#kernel-copies)
 specifies. With a fault handler bound to the caller, the fault is delivered as `FAULT_KIND_VM`
@@ -190,19 +190,25 @@ IPC buffer copies are not restartable: their faults fail or lose the transfer as
 
 `SYS_MEM_MAP`, `SYS_MEM_UNMAP`, `SYS_MEM_PROTECT` and `SYS_MMIO_MAP` work on the pages the
 caller names in 2 MiB pieces: each piece is at most 512 pages and ends at a 2 MiB boundary of the
-virtual address or at the span's end. Between two pieces the call takes the interrupts pending on
-its CPU, then tests the CPU's return work as `SYS_MEMORY_ZERO` does between two batches (a stop, a
-hold or an affinity move of the caller, an upcall, a run-limit fault, a thread that outranks the
-caller or that a displacement names, or a thread owed the CPU for a slice that expired during the
-call; § `SYS_MEMORY_ZERO` (79)). When the test finds work that may not wait, the call is
+virtual address or at the span's end. `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` and
+`SYS_MEMORY_COPY`, the stores, work on the pages the caller names in batches of 16 pages. Between
+two pieces or batches the call takes the interrupts pending on its CPU, then tests the CPU's return
+work (a stop, a hold or an affinity move of the caller, an upcall, a run-limit fault, a thread that
+outranks the caller or that a displacement names, or a thread owed the CPU for a slice that expired
+during the call; § `SYS_MEMORY_ZERO` (79)). When the test finds work that may not wait, the call is
 continued: `dispatch` writes no return value, rewrites the argument registers that name the span
 so that they name the pages not yet done, and leaves the frame's instruction pointer at the syscall
 instruction, as for a restarted syscall. The return work runs (it switches, stops or delivers),
 and when the thread next runs in user mode it executes the syscall instruction again, which makes
 the rest of the call as a new entry: the capabilities are resolved and the arguments checked
-again. Every entry does at least one piece, so a call always advances. To its caller a continued
-call is one call, which returns once, with the result of its last entry. An entry that fails ends
-the call with that error, the pages of the pieces before it done.
+again. Every entry does at least one piece or batch, so a call always advances. To its caller a
+continued call is one call, which returns once, with the result of its last entry. An entry that
+fails ends the call with that error, the pages of the pieces before it done. A store's entry that
+has stored pages and then meets a batch it cannot store (the batch's checks fail, or, for
+`SYS_MEMORY_WRITE`, a source page stops the walk) is continued the same way, at the first page it
+did not store, and the next entry, whose first page that is, returns the error or takes the fault:
+a store's error comes only from an entry that stored nothing, the pages before that entry's first
+page stored.
 
 | Syscall | Arguments a continuation advances by the pages done |
 |---|---|
@@ -210,9 +216,12 @@ the call with that error, the pages of the pieces before it done.
 | `SYS_MEM_UNMAP` | `virt` (1), `page_count` (2) |
 | `SYS_MEM_PROTECT` | `virt` (2), `page_count` (3) |
 | `SYS_MMIO_MAP` | `offset_pages` (4) |
+| `SYS_MEMORY_ZERO` | `offset_pages` (1), `page_count` (2) |
+| `SYS_MEMORY_WRITE` | `offset_pages` (1), `page_count` (2), `src_va` (3) |
+| `SYS_MEMORY_COPY` | `dst_offset` (1), `page_count` (2), `src_offset` (4) |
 
 Every other register keeps what the thread entered with, the syscall number's among them (`rax`
-on x86-64, `a7` on RISC-V). The argument registers of these four calls are therefore not
+on x86-64, `a7` on RISC-V). The argument registers of these seven calls are therefore not
 preserved, and a caller declares them all clobbered, as `shared/syscall`'s wrappers do. No lock and
 no pin is held from one entry to the next: another thread of the address space may map, unmap or
 protect pages of the span in between, as between two calls.
@@ -224,8 +233,9 @@ the advanced arguments, so a handler that resumes the thread resumes the call, a
 rewrites those registers changes what the call does next, as it could change any syscall the
 thread has not made yet. A thread stopped or held at a continuation shows the same state:
 `SYS_THREAD_READ_REGS` reports the syscall instruction's address as its instruction pointer, with
-the advanced arguments, and a `SYS_THREAD_WRITE_REGS` of those registers changes the rest of the
-call.
+the advanced arguments. A `SYS_THREAD_WRITE_REGS` of those registers of a thread
+`SYS_THREAD_STOP` stopped there changes the rest of the call; a held thread's registers are read,
+but a write to them is refused (§ `SYS_ASPACE_HOLD` (71)).
 
 ---
 
@@ -1966,11 +1976,9 @@ them at and unmap them from.
 | 1 | `offset_pages` | First page to zero, in pages from the start of the region |
 | 2 | `page_count` | Pages to zero; nonzero |
 
-**Return:** `rax`/`a0`: the pages zeroed, from `offset_pages` on, on success; `SyscallError`
-on failure. The count is `page_count`, or fewer when the call stopped early (below). A short
-count is part of every caller's contract, not an error: the caller calls again from
-`offset_pages` plus the count for the rest, and a caller that ignores it leaves pages unzeroed.
-`shared/syscall`'s `memory_zero_all` makes those calls.
+**Return:** `rax`/`a0`: 0 on success, every page of the range zeroed; `SyscallError` on
+failure. The call is continued between two batches (§ Continued Syscalls, below), so it returns
+once, when the whole range is zeroed or an entry fails.
 
 **Capability requirements:** `memory_cap` (Map and Write). Zeroing is what a writable mapping
 and stores through it could do, so the call asks for the rights `SYS_MEM_MAP` asks of a writable
@@ -1993,15 +2001,15 @@ the CPU that outranks the caller, with a displacement request naming the caller
 for a slice that expired during the call ([scheduler.md](scheduler.md) § Kernel-Mode Preemption
 Points), or when the caller is marked to leave the CPU (stopped by
 `SYS_THREAD_STOP`, held by `SYS_ASPACE_HOLD`, or moved by a hard-affinity change;
-[scheduling-internals.md](scheduling-internals.md) § Return Work), returns the pages zeroed so far;
-the return to user mode that follows switches, stops or delivers, and deschedules a caller marked to
-leave before it runs in user mode again.
-The return work is read only between batches, so every call zeroes at least one batch, and a caller
+[scheduling-internals.md](scheduling-internals.md) § Return Work), ends the entry as a continuation
+at the next batch (§ Continued Syscalls); the return to user mode that follows switches, stops or
+delivers, and deschedules a caller marked to leave before it runs in user mode again.
+The return work is read only between batches, so every entry zeroes at least one batch, and a caller
 that is always outranked still advances. A tick that lands in a window between batches refills an
 expired slice without rescheduling, as in every preemption-disabled window (§ `SYS_THREAD_STOP`,
 Latency contract), and when a thread other than the idle thread is queued on the CPU in the
 caller's run queue or a higher one (for a fair caller, any fair thread, whatever its level) it
-records that the caller owes the CPU, which ends the call at its next batch. The return switches to
+records that the caller owes the CPU, which ends the entry at its next batch. The return switches to
 a thread that outranks the caller; when the caller owes an expired slice, to the thread the CPU's
 dispatch takes with the caller at its queue's tail, so every thread of the caller's queue queued at
 the expiry runs before it; or, when a displacement names the
@@ -2012,18 +2020,19 @@ fair queue due, the first thread behind the segment ([scheduler.md](scheduler.md
 Structure). A thread of the caller's own queue therefore runs within the rest of the caller's slice
 and one batch, or, linked just after an expiry, within one more slice and one batch, not when the
 call returns. A
-batch after the first whose checks fail (a split shrank the region, a retype reached the range, the
-handle was revoked or deleted) also ends the call with the count so far, and the next call, starting
-at that batch, returns the error.
+batch after an entry's first whose checks fail (a split shrank the region, a retype reached the
+range, the handle was revoked or deleted) also ends the entry as a continuation at that batch, and
+the next entry, whose first batch it is, returns the error.
 
 The call issues no instruction-fetch synchronisation. A page it zeroes that a mapping shows
 executable holds code written through a writable alias, which the holder synchronises with
 `SYS_MEM_PROTECT` to executable ([memory-internals.md](memory-internals.md)
 § Instruction-Fetch Synchronisation).
 
-**Errors:** returned only when no page was zeroed. `InvalidArgument` (`page_count` zero, the
-range overflows or lies past the region's end, or its first batch lies below the retype
-cursor), `InvalidCapability` (also a handle deleted or revoked before the first batch),
+**Errors:** returned only by an entry that zeroed no page; the pages before that entry's first page
+stay zeroed. `InvalidArgument` (`page_count` zero, the range overflows or lies past the region's
+end, or the entry's first batch lies below the retype cursor), `InvalidCapability` (also a handle
+deleted or revoked before the entry's first batch),
 `InsufficientRights` (the cap lacks Map or Write), `OutOfMemory` (a frame's mapping count is
 saturated).
 
@@ -2045,12 +2054,11 @@ map them at and unmap them from.
 | 2 | `page_count` | Pages to write; nonzero |
 | 3 | `src_va` | Page-aligned start of the source in the caller's address space |
 
-**Return:** `rax`/`a0`: the pages written, from `offset_pages` on, on success; `SyscallError`
-on failure. Page `offset_pages + i` receives the page at `src_va + i * PAGE_SIZE`. The count is
-`page_count`, or fewer when the call stopped early or a source page stopped it (below). A short
-count is part of every caller's contract, not an error: the caller calls again from
-`offset_pages` and `src_va` advanced by the count for the rest, and a caller that ignores it
-leaves pages unwritten. `shared/syscall`'s `memory_write_all` makes those calls.
+**Return:** `rax`/`a0`: 0 on success, every page of the range written; `SyscallError` on
+failure. Page `offset_pages + i` receives the page at `src_va + i * PAGE_SIZE`. The call is
+continued between two batches, and at a source page that stops it after a page was written
+(§ Continued Syscalls, below), so it returns once, when the whole range is written or an entry
+fails.
 
 **Capability requirements:** `memory_cap` (Map and Write), as for § `SYS_MEMORY_ZERO`: the
 call stores what a writable mapping could. The source needs no capability: it is read as the
@@ -2061,8 +2069,8 @@ in the user range, at or above `USER_VA_FLOOR` and ending at or below the user t
 before the destination is looked up; a source that fails the check writes nothing. The
 destination range is checked whole and written in batches of 16 pages exactly as
 § `SYS_MEMORY_ZERO` checks and zeroes its range: each batch under `SYS_MEM_MAP`'s protocol for
-its range, no lock and no pin held from one batch to the next, and the same early return between two
-batches, read only there, so a call stops early only after a whole batch.
+its range, no lock and no pin held from one batch to the next, and the same continuation between two
+batches, read only there, so an entry ends early only after a whole batch.
 
 **Source pages.** Each batch, holding the destination's pins and the Memory object's read lock,
 translates its source pages in ascending order through the caller's page tables under the
@@ -2095,31 +2103,33 @@ no byte, so these are the only overlaps.
 **Source faults.** A source page that no user leaf maps, or whose leaf does not grant read, is a
 fault of the call's read of it, the kernel's walk finding it instead of a user access taking it
 ([docs/fault-handling.md § Kernel Copies](../../../docs/fault-handling.md#kernel-copies)). A
-fault after at least one page was written ends the call with the pages written before the
-faulting page; the faulting page and the pages after it are untouched, and the next call starts
-at the faulting page. A fault on the call's first page is a restartable copy's fault
-(§ Restartable Syscalls): delivered to a bound fault handler as `FAULT_KIND_VM`, a read of the
-faulting page's first byte, and on `FAULT_REPLY_RESUME` the call re-executes from its start;
-with no handler bound, or declined, the call fails with `InvalidAddress`. The call meets that
-section's rule for the path: before it reads its first page it changes nothing outside the call.
-A caller with no fault handler therefore sees a faulting source as a short count and then, on
-the call that starts at the faulting page, `InvalidAddress`. A source page of device memory or
-of a frame at or above the top of RAM is no fault: it ends the call the same way after a page was
-written, and as the first page it fails the call with `InvalidAddress`, with no fault delivered.
+fault after the entry wrote at least one page ends the entry as a continuation at the faulting
+page (§ Continued Syscalls): the faulting page and the pages after it are untouched, and the next
+entry meets the faulting page as its first. A fault on an entry's first page is a restartable
+copy's fault (§ Restartable Syscalls): delivered to a bound fault handler as `FAULT_KIND_VM`, a
+read of the faulting page's first byte, from the syscall instruction with the arguments naming the
+faulting page as the first of the rest, and on `FAULT_REPLY_RESUME` the entry re-executes from its
+start; with no handler bound, or declined, the call fails with `InvalidAddress`, the pages before
+the faulting page written. Each entry meets that section's rule for the path: before it reads its
+first page it changes nothing outside the call and has written no register. A source page of
+device memory or of a frame at or above the top of RAM is no fault: it ends the entry the same way
+after a page was written, and as an entry's first page it fails the call with `InvalidAddress`,
+with no fault delivered.
 
 The call issues no instruction-fetch synchronisation, as § `SYS_MEMORY_ZERO` issues none: a page
 it writes that a mapping shows executable holds code written through a writable alias, which the
 holder synchronises with `SYS_MEM_PROTECT` to executable
 ([memory-internals.md](memory-internals.md) § Instruction-Fetch Synchronisation).
 
-**Errors:** returned only when no page was written. `InvalidArgument` (`page_count` zero,
-checked first; the source or the destination range overflows; the destination range lies past
-the region's end; or its first batch lies below the retype cursor), `InvalidAddress` (`src_va`
-not page-aligned, the source range not wholly in the user range, the first source page faults
-with no handler to resolve it, or it is device memory or a frame at or above the top of RAM),
-`InvalidCapability` (also a handle deleted or revoked before the first batch),
-`InsufficientRights` (the cap lacks Map or Write), `OutOfMemory` (the mapping count of a
-destination frame, or of the first source page's frame, is saturated).
+**Errors:** returned only by an entry that wrote no page; the pages before that entry's first page
+stay written. `InvalidArgument` (`page_count` zero, checked first; the source or the destination
+range overflows; the destination range lies past the region's end; or the entry's first batch lies
+below the retype cursor), `InvalidAddress` (`src_va` not page-aligned, the source range not
+wholly in the user range, the entry's first source page faults with no handler to resolve it, or
+it is device memory or a frame at or above the top of RAM), `InvalidCapability` (also a handle
+deleted or revoked before the entry's first batch), `InsufficientRights` (the cap lacks Map or
+Write), `OutOfMemory` (the mapping count of a destination frame, or of the entry's first source
+page's frame, is saturated).
 
 ---
 
@@ -2140,13 +2150,10 @@ its own address space to map them at and unmap them from.
 | 3 | `src_cap` | Memory capability (Map right), the source |
 | 4 | `src_offset` | First source page, in pages from the start of its region |
 
-**Return:** `rax`/`a0`: the pages copied, from the first of each range on, on success;
-`SyscallError` on failure. Destination page `dst_offset + i` receives source page
-`src_offset + i` as that page stands when its batch copies it. The count is `page_count`, or
-fewer when the call stopped early (below). A short count `n` leaves the first `n` destination
-pages written and every other page as it was. It is part of every caller's contract, not an
-error: the caller calls again with both offsets advanced by the count for the rest, and a caller
-that ignores it leaves pages uncopied. `shared/syscall`'s `memory_copy_all` makes those calls.
+**Return:** `rax`/`a0`: 0 on success, every page of the range copied; `SyscallError` on
+failure. Destination page `dst_offset + i` receives source page `src_offset + i` as that page
+stands when its batch copies it. The call is continued between two batches (§ Continued
+Syscalls, below), so it returns once, when the whole range is copied or an entry fails.
 
 **Capability requirements:** `dst_cap` (Map and Write), as for § `SYS_MEMORY_ZERO`: the call
 stores what a writable mapping could. `src_cap` (Map): the call reads what a read-only mapping
@@ -2160,7 +2167,7 @@ can lie above it, and a source there copies nothing. The two ranges must share n
 the capabilities name one object or two; two ranges of one object that do not overlap are a
 valid copy, and the object's lock is then taken once. The pages are then copied in batches of 16
 exactly as § `SYS_MEMORY_ZERO` zeroes its range, with no lock and no pin held from one batch to
-the next and the same early return between two batches, read only there, so a call stops early
+the next and the same continuation between two batches, read only there, so an entry ends early
 only after a whole batch. Each batch takes both Memory objects' read locks, the lower object
 address first ([scheduling-internals.md](scheduling-internals.md) § Lock Hierarchy), and under
 them checks each range under `SYS_MEM_MAP`'s protocol for its range, the source's first: inside
@@ -2183,14 +2190,14 @@ The call has no source fault: every source frame is RAM inside a Memory object, 
 restartable. It issues no instruction-fetch synchronisation, as § `SYS_MEMORY_ZERO` issues none
 ([memory-internals.md](memory-internals.md) § Instruction-Fetch Synchronisation).
 
-**Errors:** returned only when no page was copied. `InvalidArgument` (`page_count` zero, checked
-first; either range overflows or lies past its region's end; the two ranges share a frame; or
-the first batch lies below either retype cursor), `InvalidAddress` (the source range is not
-wholly below the top of RAM), `InvalidCapability` (either handle, also one deleted or revoked
-before the first batch), `InsufficientRights` (`src_cap` lacks Map, or `dst_cap` lacks Map or
-Write), `OutOfMemory` (the mapping count of a frame of either range is saturated). A batch after
-the first that fails its checks ends the call with the count so far, and the next call, from
-there, returns the error.
+**Errors:** returned only by an entry that copied no page; the pages before that entry's first
+destination page stay copied. `InvalidArgument` (`page_count` zero, checked first; either range
+overflows or lies past its region's end; the two ranges share a frame; or the entry's first batch
+lies below either retype cursor), `InvalidAddress` (the source range is not wholly below the top of
+RAM), `InvalidCapability` (either handle, also one deleted or revoked before the entry's first
+batch), `InsufficientRights` (`src_cap` lacks Map, or `dst_cap` lacks Map or Write), `OutOfMemory`
+(the mapping count of a frame of either range is saturated). A batch after an entry's first that
+fails its checks ends the entry as a continuation there, and the next entry returns the error.
 
 ---
 
@@ -2411,13 +2418,12 @@ completes at the first tick with preemption enabled after the section, or at the
 return to user mode when a thread queued on its CPU outranks it. Callers that need a bounded stop
 latency MUST budget a slice for each slice expiry the target can spend in such a section. A target
 inside `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` or `SYS_MEMORY_COPY`, or inside `SYS_MEM_MAP`,
-`SYS_MEM_UNMAP`, `SYS_MEM_PROTECT` or `SYS_MMIO_MAP`, is the exception among the batched calls:
-the call reads the stop at its next batch or 2 MiB piece and ends, a store with the count so far
-(§ `SYS_MEMORY_ZERO` (79)) and a mapping call as a continuation (§ Continued Syscalls), and its
-return deschedules the target, so the stop completes within one batch or piece of the call. A
-target stopped at a continuation, started again, makes the rest of the call. A stop that lands in
-the call's last batch or piece finds no next one: the call returns, and the stop completes at the
-target's first tick after the return.
+`SYS_MEM_UNMAP`, `SYS_MEM_PROTECT` or `SYS_MMIO_MAP`, is the exception among the batched calls: the
+call reads the stop at its next batch or 2 MiB piece and ends the entry as a continuation (§
+Continued Syscalls), and its return deschedules the target, so the stop completes within one batch
+or piece of the call. A target stopped at a continuation, started again, makes the rest of the call.
+A stop that lands in the call's last batch or piece finds no next one: the call returns, and the
+stop completes at the target's first tick after the return.
 
 **Capability requirement:** `thread_cap` must have Control rights.
 
@@ -4782,16 +4788,14 @@ intact (see [capability-internals.md](capability-internals.md) § Safe Delegatio
   Long-running operations (revocation traversal, SMP TLB shootdown waits) proceed in
   bounded batches or in preempt-disabled, interrupt-enabled windows, and re-check
   state between batches (see [scheduling-internals.md](scheduling-internals.md)
-  § Lock Hierarchy). `SYS_MEM_MAP`, `SYS_MEM_UNMAP`, `SYS_MEM_PROTECT` and `SYS_MMIO_MAP`, whose
-  pages the caller names, take the interrupts pending on their CPU between their 2 MiB pieces, and
-  are continued there on the conditions that end the stores below (§ Continued Syscalls;
-  [memory-internals.md](memory-internals.md) § Interrupt Windows of the Mapping Syscalls).
-  `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` and `SYS_MEMORY_COPY`, whose length the
-  caller chooses, also return between two of their batches when a thread may outrank the caller,
-  a displacement names it (a home pass, a pull that keeps a pass, or a tick that finds a tail
-  thread due), or the caller owes the CPU for a slice that expired during the call with a thread
-  queued in its run queue or a higher one, with the pages stored so far (§ `SYS_MEMORY_ZERO`,
-  § `SYS_MEMORY_WRITE`, § `SYS_MEMORY_COPY`).
+  § Lock Hierarchy). `SYS_MEM_MAP`, `SYS_MEM_UNMAP`, `SYS_MEM_PROTECT` and `SYS_MMIO_MAP`, and
+  `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` and `SYS_MEMORY_COPY`, whose pages the caller names,
+  take the interrupts pending on their CPU between their 2 MiB pieces or 16-page batches, and are
+  continued there when a thread may outrank the caller, a displacement names it (a home pass, a
+  pull that keeps a pass, or a tick that finds a tail thread due), or the caller owes the CPU for a
+  slice that expired during the call with a thread queued in its run queue or a higher one
+  (§ Continued Syscalls, § `SYS_MEMORY_ZERO`; [memory-internals.md](memory-internals.md)
+  § Interrupt Windows of the Mapping Syscalls).
 
 - **Blocking syscalls are interruptible.** Any syscall that can block (`SYS_IPC_CALL`,
   `SYS_IPC_RECV`, `SYS_IPC_REPLY_RECV`, `SYS_NOTIFICATION_WAIT`, `SYS_EVENT_RECV`,

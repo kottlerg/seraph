@@ -847,9 +847,10 @@ and its interrupts are enabled), `hardlockup` (`perfmon::arm_this_cpu`), `tagged
 online line), and `entropy` (the online line and `entropy::init_ap`, told apart by whether the line
 printed); after `entropy` only `topology::record_this_cpu` and the `APS_READY` increment remain.
 `timer::init_ap` waits on nothing, so a hart that stopped in it was in an interrupt it took as it
-enabled interrupts, and from `timer` on a hart can stop in an interrupt taken past its last step; a
-hart the host stopped running stops at whatever step it had reached. Each record is one relaxed
-store that nothing waits on.
+enabled interrupts, or, on riscv64, halted by its `fatal` path (`timer: init_ap before BSP
+timer::init`, a timebase the boot CPU never recorded), which prints its message; and from `timer` on
+a hart can stop in an interrupt taken past its last step; a hart the host stopped running stops at
+whatever step it had reached. Each record is one relaxed store that nothing waits on.
 On riscv64 the line also carries
 `hart_status=`, the SBI HSM status `hart_get_status` returns for the hart (`0x0` started, `0x2`
 start pending: the firmware never handed the hart to S-mode), or `hart_status_err=` with the SBI

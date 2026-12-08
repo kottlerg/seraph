@@ -112,8 +112,8 @@ mod arch;
 
 use arch::current::{
     syscall_ipc_call, syscall_ipc_recv, syscall_ipc_reply, syscall_ipc_reply_recv, syscall2,
-    syscall2_ret3, syscall3, syscall4, syscall4_any, syscall4_continued, syscall5,
-    syscall5_continued, syscall5_ret2, syscall6, syscall6_continued,
+    syscall2_ret3, syscall3, syscall3_continued, syscall4, syscall4_any, syscall4_continued,
+    syscall5, syscall5_continued, syscall5_ret2, syscall6, syscall6_continued,
 };
 
 /// Issue syscall `nr` with three argument registers exactly as given, bypassing
@@ -1142,17 +1142,15 @@ pub fn memory_merge(parent_cap: u64, tail_cap: u64) -> Result<(), i64>
 }
 
 /// Zero `page_count` pages of `memory_cap` from page `offset_pages`,
-/// through the kernel's direct map, in one call: no mapping of the pages is
-/// needed. The cap needs Map and Write, and the range lies at or above the
-/// page-rounded retype cursor (`core/kernel/docs/syscalls.md`
-/// § `SYS_MEMORY_ZERO` (79)).
+/// through the kernel's direct map: no mapping of the pages is needed. The cap
+/// needs Map and Write, and the range lies at or above the page-rounded retype
+/// cursor (`core/kernel/docs/syscalls.md` § `SYS_MEMORY_ZERO` (79)).
 ///
-/// Returns the pages zeroed, from `offset_pages` on: `page_count`, or fewer
-/// when the kernel stopped between two 16-page batches so the caller could be
-/// preempted, stopped or given an upcall. A short count is part of the
-/// contract, not an error: a caller that ignores it leaves pages unzeroed and
-/// has a bug. [`memory_zero_all`] calls again until the range is zeroed and
-/// is the wrapper to use.
+/// Returns once every page is zeroed. The kernel zeroes 16-page batches and
+/// may end an entry between two of them so that the caller can be preempted,
+/// stopped or given an upcall; it then continues the call from the first page
+/// not zeroed (`core/kernel/docs/syscalls.md` § Continued Syscalls), which the
+/// caller does not see.
 ///
 /// # Safety
 /// When a page of the range is mapped in the calling program's own address
@@ -1166,78 +1164,35 @@ pub fn memory_merge(parent_cap: u64, tail_cap: u64) -> Result<(), i64>
 ///   zero.
 ///
 /// # Errors
-/// Returns a negative `i64` error code, only when no page was zeroed:
-/// `InvalidArgument` (`page_count` zero, the range past the cap's end or
-/// overflowing, or below the retype cursor), `InvalidCapability` (also the
-/// handle deleted or revoked before the first batch), `InsufficientRights`
-/// (the cap lacks Map or Write), or `OutOfMemory` (a frame's mapping count
-/// is saturated). A batch after the first that fails its checks ends the call
-/// with the count so far; the next call, from there, returns the error.
+/// Returns a negative `i64` error code: `InvalidArgument` (`page_count`
+/// zero, the range past the cap's end or overflowing, or below the retype
+/// cursor), `InvalidCapability` (also the handle deleted or revoked while the
+/// call runs), `InsufficientRights` (the cap lacks Map or Write), or
+/// `OutOfMemory` (a frame's mapping count is saturated). An error after some
+/// pages were zeroed leaves the pages before the failing batch zeroed and the
+/// rest as they were.
 #[inline]
-pub unsafe fn memory_zero(memory_cap: u64, offset_pages: u64, page_count: u64) -> Result<u64, i64>
+pub unsafe fn memory_zero(memory_cap: u64, offset_pages: u64, page_count: u64) -> Result<(), i64>
 {
-    // SAFETY: syscall3 issues the raw syscall instruction; the kernel writes
-    // only the cap's frames, which the caller's contract covers.
-    let ret = unsafe { syscall3(SYS_MEMORY_ZERO, memory_cap, offset_pages, page_count) };
-    if ret < 0
-    {
-        Err(ret)
-    }
-    else
-    {
-        Ok(ret.cast_unsigned())
-    }
-}
-
-/// Zero `page_count` pages of `memory_cap` from page `offset_pages`, calling
-/// [`memory_zero`] again from where each call stopped until every page is
-/// zeroed. A `page_count` of zero zeroes nothing and succeeds.
-///
-/// # Safety
-/// As [`memory_zero`].
-///
-/// # Errors
-/// As [`memory_zero`]. An error from a call after the first leaves the pages
-/// before the failing batch zeroed and the rest as they were.
-#[inline]
-pub unsafe fn memory_zero_all(
-    memory_cap: u64,
-    offset_pages: u64,
-    page_count: u64,
-) -> Result<(), i64>
-{
-    let mut done = 0;
-    while done < page_count
-    {
-        // SAFETY: the caller's contract, over a part of its range.
-        let zeroed = unsafe {
-            memory_zero(
-                memory_cap,
-                offset_pages.saturating_add(done),
-                page_count.saturating_sub(done),
-            )
-        }?;
-        // A call that succeeds zeroes at least one page and at most the
-        // pages asked for, so the loop advances and ends at `page_count`.
-        done = done.saturating_add(zeroed);
-    }
-    Ok(())
+    // SAFETY: syscall3_continued issues the raw syscall instruction, every
+    // argument register declared clobbered, as a continued call rewrites
+    // them; the kernel writes only the cap's frames, which the caller's
+    // contract covers.
+    let ret = unsafe { syscall3_continued(SYS_MEMORY_ZERO, memory_cap, offset_pages, page_count) };
+    if ret < 0 { Err(ret) } else { Ok(()) }
 }
 
 /// Copy `page_count` pages of the calling program's memory, from `src_va`,
 /// into `memory_cap` from page `offset_pages`, through the kernel's direct
-/// map, in one call: no mapping of the cap's pages is needed. The cap needs
-/// Map and Write, the range lies at or above the page-rounded retype cursor,
-/// and `src_va` is page-aligned (`core/kernel/docs/syscalls.md`
-/// § `SYS_MEMORY_WRITE` (83)).
+/// map: no mapping of the cap's pages is needed. The cap needs Map and Write,
+/// the range lies at or above the page-rounded retype cursor, and `src_va` is
+/// page-aligned (`core/kernel/docs/syscalls.md` § `SYS_MEMORY_WRITE` (83)).
 ///
-/// Returns the pages written, from `offset_pages` on: `page_count`, or fewer
-/// when the kernel stopped between two 16-page batches so the caller could be
-/// preempted, stopped or given an upcall, or when a source page faulted or was
-/// not normal memory after at least one page was written. A short count is part of the contract, not
-/// an error: a caller that ignores it leaves pages unwritten and has a bug.
-/// [`memory_write_all`] calls again until the range is written and is the
-/// wrapper to use.
+/// Returns once every page is written. The kernel writes 16-page batches and
+/// may end an entry between two of them, or at a source page that stops it
+/// after the entry wrote a page, and then continues the call from the first
+/// page not written (`core/kernel/docs/syscalls.md` § Continued Syscalls),
+/// which the caller does not see.
 ///
 /// Pages are copied in ascending order, each read from the source as it
 /// stands when it is read: a source page that is the destination page of the
@@ -1256,30 +1211,30 @@ pub unsafe fn memory_zero_all(
 ///   store.
 ///
 /// # Errors
-/// Returns a negative `i64` error code, only when no page was written:
-/// `InvalidArgument` (`page_count` zero, the range past the cap's end or
-/// overflowing, or below the retype cursor), `InvalidAddress` (`src_va` not
-/// page-aligned, the source range not wholly in the user range, the first
-/// source page faulted with no fault handler to resolve it, or it is device
-/// memory),
-/// `InvalidCapability` (also the handle deleted or revoked before the first
-/// batch), `InsufficientRights` (the cap lacks Map or Write), or `OutOfMemory`
-/// (a frame's mapping count is saturated). A batch after the first that fails
-/// its checks, or a source page that stops it after the first page, ends the call with the
-/// count so far; the next call, from there, returns the error.
+/// Returns a negative `i64` error code: `InvalidArgument` (`page_count`
+/// zero, the range past the cap's end or overflowing, or below the retype
+/// cursor), `InvalidAddress` (`src_va` not page-aligned, the source range not
+/// wholly in the user range, a source page that faulted with no fault handler
+/// to resolve it, or one that is device memory), `InvalidCapability` (also
+/// the handle deleted or revoked while the call runs), `InsufficientRights`
+/// (the cap lacks Map or Write), or `OutOfMemory` (a frame's mapping count is
+/// saturated). An error after some pages were written leaves the pages before
+/// the failing one written and the rest as they were.
 #[inline]
 pub unsafe fn memory_write(
     memory_cap: u64,
     offset_pages: u64,
     page_count: u64,
     src_va: u64,
-) -> Result<u64, i64>
+) -> Result<(), i64>
 {
-    // SAFETY: syscall4 issues the raw syscall instruction; the kernel writes
-    // only the cap's frames, which the caller's contract covers, and reads
-    // the source only from pages its tables map readable, as normal memory.
+    // SAFETY: syscall4_continued issues the raw syscall instruction, every
+    // argument register declared clobbered, as a continued call rewrites
+    // them; the kernel writes only the cap's frames, which the caller's
+    // contract covers, and reads the source only from pages its tables map
+    // readable, as normal memory.
     let ret = unsafe {
-        syscall4(
+        syscall4_continued(
             SYS_MEMORY_WRITE,
             memory_cap,
             offset_pages,
@@ -1287,69 +1242,22 @@ pub unsafe fn memory_write(
             src_va,
         )
     };
-    if ret < 0
-    {
-        Err(ret)
-    }
-    else
-    {
-        Ok(ret.cast_unsigned())
-    }
-}
-
-/// Copy `page_count` pages from `src_va` into `memory_cap` from page
-/// `offset_pages`, calling [`memory_write`] again from where each call stopped
-/// until every page is written. A `page_count` of zero writes nothing and
-/// succeeds.
-///
-/// # Safety
-/// As [`memory_write`].
-///
-/// # Errors
-/// As [`memory_write`]. An error from a call after the first leaves the pages
-/// before the failing one written and the rest as they were.
-#[inline]
-pub unsafe fn memory_write_all(
-    memory_cap: u64,
-    offset_pages: u64,
-    page_count: u64,
-    src_va: u64,
-) -> Result<(), i64>
-{
-    let mut done = 0;
-    while done < page_count
-    {
-        // SAFETY: the caller's contract, over a part of its range.
-        let written = unsafe {
-            memory_write(
-                memory_cap,
-                offset_pages.saturating_add(done),
-                page_count.saturating_sub(done),
-                src_va.saturating_add(done.saturating_mul(syscall_abi::PAGE_SIZE)),
-            )
-        }?;
-        // A call that succeeds writes at least one page and at most the
-        // pages asked for, so the loop advances and ends at `page_count`.
-        done = done.saturating_add(written);
-    }
-    Ok(())
+    if ret < 0 { Err(ret) } else { Ok(()) }
 }
 
 /// Copy `page_count` pages of `src_cap` from page `src_offset` into
-/// `dst_cap` from page `dst_offset`, through the kernel's direct map, in one
-/// call: no mapping of either cap's pages is needed. The source cap needs Map,
-/// the destination Map and Write; each range lies inside its cap and at or
-/// above its page-rounded retype cursor, the source below the top of RAM, and
-/// the two share no frame (`core/kernel/docs/syscalls.md`
-/// § `SYS_MEMORY_COPY` (84)).
+/// `dst_cap` from page `dst_offset`, through the kernel's direct map: no
+/// mapping of either cap's pages is needed. The source cap needs Map, the
+/// destination Map and Write; each range lies inside its cap and at or above
+/// its page-rounded retype cursor, the source below the top of RAM, and the
+/// two share no frame (`core/kernel/docs/syscalls.md` § `SYS_MEMORY_COPY`
+/// (84)).
 ///
-/// Returns the pages copied, from the first of each range: `page_count`, or
-/// fewer when the kernel stopped between two 16-page batches so the caller
-/// could be preempted, stopped or given an upcall. A short count `n` leaves
-/// the first `n` destination pages written and the rest as they were. It is
-/// part of the contract, not an error: a caller that ignores it leaves pages
-/// uncopied and has a bug. [`memory_copy_all`] calls again until the range is
-/// copied and is the wrapper to use.
+/// Returns once every page is copied. The kernel copies 16-page batches and
+/// may end an entry between two of them so that the caller can be preempted,
+/// stopped or given an upcall; it then continues the call from the first page
+/// not copied (`core/kernel/docs/syscalls.md` § Continued Syscalls), which the
+/// caller does not see.
 ///
 /// # Safety
 /// When a page of the destination range is mapped in the calling program's
@@ -1358,15 +1266,15 @@ pub unsafe fn memory_write_all(
 /// conditions hold for the destination range.
 ///
 /// # Errors
-/// Returns a negative `i64` error code, only when no page was copied:
-/// `InvalidArgument` (`page_count` zero, a range past its cap's end or
-/// overflowing, below its retype cursor, or the two ranges sharing a frame),
-/// `InvalidAddress` (the source range not wholly below the top of RAM),
-/// `InvalidCapability` (also a handle deleted or revoked before the first
-/// batch), `InsufficientRights` (the source cap lacks Map, or the destination
-/// cap Map or Write), or `OutOfMemory` (a frame's mapping count is
-/// saturated). A batch after the first that fails its checks ends the call
-/// with the count so far; the next call, from there, returns the error.
+/// Returns a negative `i64` error code: `InvalidArgument` (`page_count`
+/// zero, a range past its cap's end or overflowing, below its retype cursor,
+/// or the two ranges sharing a frame), `InvalidAddress` (the source range not
+/// wholly below the top of RAM), `InvalidCapability` (also a handle deleted
+/// or revoked while the call runs), `InsufficientRights` (the source cap lacks
+/// Map, or the destination cap Map or Write), or `OutOfMemory` (a frame's
+/// mapping count is saturated). An error after some pages were copied leaves
+/// the destination pages before the failing batch written and the rest as
+/// they were.
 #[inline]
 pub unsafe fn memory_copy(
     dst_cap: u64,
@@ -1374,13 +1282,14 @@ pub unsafe fn memory_copy(
     page_count: u64,
     src_cap: u64,
     src_offset: u64,
-) -> Result<u64, i64>
+) -> Result<(), i64>
 {
-    // SAFETY: syscall5 issues the raw syscall instruction; the kernel writes
-    // only the destination cap's frames, which the caller's contract covers,
-    // and reads no memory of the caller.
+    // SAFETY: syscall5_continued issues the raw syscall instruction, every
+    // argument register declared clobbered, as a continued call rewrites
+    // them; the kernel writes only the destination cap's frames, which the
+    // caller's contract covers, and reads no memory of the caller.
     let ret = unsafe {
-        syscall5(
+        syscall5_continued(
             SYS_MEMORY_COPY,
             dst_cap,
             dst_offset,
@@ -1389,54 +1298,7 @@ pub unsafe fn memory_copy(
             src_offset,
         )
     };
-    if ret < 0
-    {
-        Err(ret)
-    }
-    else
-    {
-        Ok(ret.cast_unsigned())
-    }
-}
-
-/// Copy `page_count` pages of `src_cap` from page `src_offset` into
-/// `dst_cap` from page `dst_offset`, calling [`memory_copy`] again from
-/// where each call stopped until every page is copied. A `page_count` of
-/// zero copies nothing and succeeds.
-///
-/// # Safety
-/// As [`memory_copy`].
-///
-/// # Errors
-/// As [`memory_copy`]. An error from a call after the first leaves the pages
-/// before the failing one copied and the rest as they were.
-#[inline]
-pub unsafe fn memory_copy_all(
-    dst_cap: u64,
-    dst_offset: u64,
-    page_count: u64,
-    src_cap: u64,
-    src_offset: u64,
-) -> Result<(), i64>
-{
-    let mut done = 0;
-    while done < page_count
-    {
-        // SAFETY: the caller's contract, over a part of its range.
-        let copied = unsafe {
-            memory_copy(
-                dst_cap,
-                dst_offset.saturating_add(done),
-                page_count.saturating_sub(done),
-                src_cap,
-                src_offset.saturating_add(done),
-            )
-        }?;
-        // A call that succeeds copies at least one page and at most the
-        // pages asked for, so the loop advances and ends at `page_count`.
-        done = done.saturating_add(copied);
-    }
-    Ok(())
+    if ret < 0 { Err(ret) } else { Ok(()) }
 }
 
 /// Split `mmio_cap` into two non-overlapping child `Mmio` caps.

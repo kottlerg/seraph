@@ -24,7 +24,9 @@
 //! Syscalls) leaves its argument registers advanced, its syscall-number
 //! register as the thread entered with it, and its instruction pointer at the
 //! syscall instruction; [`AliasSpan::is_continuation`] and [`ip_at_syscall`]
-//! read them from a `SYS_THREAD_READ_REGS` frame.
+//! read them from a `SYS_THREAD_READ_REGS` frame, as `crate::zero_loop` does
+//! for a continued `SYS_MEMORY_ZERO` with [`ip_at_syscall`] and the argument
+//! offsets here.
 
 use syscall::{
     cap_create_aspace, cap_create_cspace, cap_delete, cap_info, mem_map, mem_unmap_reclaim,
@@ -54,13 +56,13 @@ const POOL_SLACK_PAGES: u64 = 16;
 /// Byte offset of a syscall's first argument register in a
 /// `SYS_THREAD_READ_REGS` frame (`rdi`).
 #[cfg(target_arch = "x86_64")]
-const ARG0_OFFSET: usize = crate::arch::ARG1_OFFSET + 8;
+pub const ARG0_OFFSET: usize = crate::arch::ARG1_OFFSET + 8;
 /// Byte offset of a syscall's third argument register (`rdx`).
 #[cfg(target_arch = "x86_64")]
 pub const ARG2_OFFSET: usize = crate::arch::ARG1_OFFSET - 8;
 /// Byte offset of a syscall's first argument register (`a0`).
 #[cfg(target_arch = "riscv64")]
-const ARG0_OFFSET: usize = crate::arch::ARG1_OFFSET - 8;
+pub const ARG0_OFFSET: usize = crate::arch::ARG1_OFFSET - 8;
 /// Byte offset of a syscall's third argument register (`a2`).
 #[cfg(target_arch = "riscv64")]
 pub const ARG2_OFFSET: usize = crate::arch::ARG1_OFFSET + 8;

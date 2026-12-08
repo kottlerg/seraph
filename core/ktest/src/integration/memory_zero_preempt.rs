@@ -3,13 +3,13 @@
 
 // core/ktest/src/integration/memory_zero_preempt.rs
 
-//! Integration: a `SYS_MEMORY_ZERO` stops at the batch after the wake of a
-//! thread that outranks its caller, returning the pages zeroed so far, and
-//! the woken thread runs before the caller resumes; and it stops at the batch
-//! after its caller's slice expires with a thread of the caller's own run queue
-//! queued on its CPU, which then runs before the caller resumes
-//! (core/kernel/docs/syscalls.md § `SYS_MEMORY_ZERO` (79);
-//! core/kernel/docs/scheduler.md § Kernel-Mode Preemption Points).
+//! Integration: a `SYS_MEMORY_ZERO` ends its entry at the batch after the
+//! wake of a thread that outranks its caller, as a continuation, and the woken
+//! thread runs before the call goes on; and it ends its entry at the batch
+//! after its caller's slice expires with a thread of the caller's own run
+//! queue queued on its CPU, which then runs before the call goes on
+//! (core/kernel/docs/syscalls.md § Continued Syscalls, § `SYS_MEMORY_ZERO`
+//! (79); core/kernel/docs/scheduler.md § Kernel-Mode Preemption Points).
 //!
 //! The case runs twice: with the waiter at [`WAITER_PRIORITY`], above the
 //! zeroer, and with the waiter at the zeroer's own [`ZEROER_PRIORITY`]. A
@@ -18,23 +18,26 @@
 //! The zeroer runs the zeroing loop ([`crate::zero_loop`]). A signaller
 //! pinned to [`SIGNAL_CPU`] waits for a call after the loop's first to be
 //! under way and signals `wake`. The waiter records the calls recorded when
-//! it runs, ends the loop, and exits; the zeroer then records the call it was
-//! in, if any, and exits.
+//! it runs and the piece's zeroed prefix ([`ZeroLoop::zeroed_prefix`]),
+//! ends the loop, and exits; the zeroer then finishes the call it was in, if
+//! any, records it, and exits.
 //!
 //! The zeroer is inside a call almost all of the time, so the wake finds it
 //! there however long the host holds the signaller's vCPU before the wake
-//! lands. The call it was in returned to user mode only after the waiter ran
-//! when the zeroer recorded exactly one call after the waiter's record. An
-//! attempt is conclusive when that call returned a count short of the piece:
-//! it passes when the count is at a batch boundary, with the batches below it
-//! zeroed and the rest intact.
+//! lands. The waiter shares the zeroer's CPU, so it runs only while the
+//! zeroer is off it, and a zeroer inside the call is off it only at a
+//! continuation of the call. An attempt is conclusive when the waiter ran
+//! inside a call (the zeroer recorded exactly one call after the waiter's
+//! record) with part of the piece zeroed: it passes when the part is a prefix
+//! of whole batches, short of the piece, the rest still the pattern, the call
+//! succeeded, and the whole piece then reads zero.
 //!
 //! A waiter of the zeroer's own level does not run at its wake: it is linked
 //! on the zeroer's run queue while the zeroer runs, and runs when the zeroer's
 //! slice expires, at most one slice later. The tick of that expiry lands inside a call almost always,
-//! where it cannot switch, and owes the CPU to the waiter, so the call stops
-//! at its next batch and its return links the zeroer behind the waiter; its
-//! landing stands in for the wake's below.
+//! where it cannot switch, and owes the CPU to the waiter, so the call ends
+//! its entry at its next batch and the entry's return links the zeroer behind
+//! the waiter; its landing stands in for the wake's below.
 //!
 //! An attempt is inconclusive, and made again, up to [`ATTEMPT_LIMIT`]
 //! attempts, when the wake (or, at the zeroer's level, the expiry) landed
@@ -48,11 +51,11 @@
 //! CET shadow stacks; both architectures): most attempts are conclusive, and
 //! [`ATTEMPT_LIMIT`] inconclusive attempts in a row do not happen while the
 //! kernel is right. A kernel that runs the call to its end whatever outranks
-//! it, or whatever thread of its queue its expired slice leaves waiting,
-//! returns the whole piece every time, and one that lets the caller of a
-//! call that ended for the wake back into user mode before the waiter runs
-//! lets the zeroer record that call first, so no attempt is conclusive and
-//! the case fails.
+//! it, or whatever thread of its queue its expired slice leaves waiting, or
+//! that lets the caller of an entry that ended for the wake re-enter the call
+//! before the waiter runs, lets the waiter run only once the piece is all
+//! zero, so no attempt is conclusive and the case fails; one that continues
+//! the call from the wrong page leaves the piece not all zero.
 //!
 //! Needs 2 CPUs and the `SchedControl` cap (skips otherwise).
 
@@ -67,7 +70,7 @@ use syscall_abi::{
     CAP_INFO_MEMORY_SIZE, MAP_WRITABLE, PAGE_SIZE, RIGHTS_MEM_MAP_RW, SystemInfoType,
 };
 
-use crate::zero_loop::{BATCH_PAGES, PIECE_PAGES, ZeroLoop};
+use crate::zero_loop::{PIECE_PAGES, ZeroLoop};
 use crate::{ChildStack, TestContext, TestResult, spawn};
 
 /// Level of the signaller, and of the waiter of the first run: an RT level
@@ -92,7 +95,8 @@ const REPORT_WINDOWS: u32 = 12;
 
 /// `done` bits.
 const ZEROER_DONE: u64 = 1 << 0;
-/// The waiter ran, and [`WAITER_CALLS`] holds the calls recorded then.
+/// The waiter ran, and [`WAITER_CALLS`] and [`WAITER_PREFIX`] hold what it
+/// read.
 const WAITER_RAN: u64 = 1 << 1;
 /// The signaller signalled `wake`.
 const SIGNALLED: u64 = 1 << 2;
@@ -104,6 +108,12 @@ const SIGNAL_BITS: u64 = SIGNALLED | SIGNAL_TIMED_OUT;
 static LOOP: ZeroLoop = ZeroLoop::new(PIECE_VA);
 /// The calls of [`LOOP`] recorded when the waiter ran.
 static WAITER_CALLS: AtomicU64 = AtomicU64::new(0);
+/// The piece's zeroed prefix when the waiter ran, in pages, or
+/// [`NOT_A_PREFIX`] when the piece read otherwise
+/// ([`ZeroLoop::zeroed_prefix`]).
+static WAITER_PREFIX: AtomicU64 = AtomicU64::new(0);
+/// [`WAITER_PREFIX`] when the piece held no zeroed prefix.
+const NOT_A_PREFIX: u64 = u64::MAX;
 
 /// The caps a child holds, in its own `CSpace`, and its deadline.
 #[derive(Clone, Copy)]
@@ -129,15 +139,21 @@ static ARGS: spawn::ArgBlock<Args, 3> = spawn::ArgBlock::new(NO_ARGS);
 /// Stacks, indexed as [`ARGS`].
 static mut STACKS: [ChildStack; 3] = [const { ChildStack::ZERO }; 3];
 
-/// Waiter: block on `wake`, record the calls recorded, end the loop.
+/// Waiter: block on `wake`, record the calls recorded and the piece's zeroed
+/// prefix, end the loop.
 extern "C" fn waiter(arg: u64) -> !
 {
     // SAFETY: arg is this child's ARGS entry, published before its start.
     let a: Args = unsafe { spawn::child_args(arg) };
     notification_wait(a.cap).ok();
     // The zeroer shares this CPU and is outranked, or linked behind the
-    // waiter at its level, so it records nothing until the waiter has exited.
+    // waiter at its level, so it neither records nor zeroes until the waiter
+    // has exited.
     WAITER_CALLS.store(LOOP.calls(), Ordering::Relaxed);
+    // SAFETY: the piece is mapped at PIECE_VA, which no reference covers, and
+    // the zeroer is off this CPU while the waiter runs (above).
+    let prefix = unsafe { LOOP.zeroed_prefix() }.unwrap_or(NOT_A_PREFIX);
+    WAITER_PREFIX.store(prefix, Ordering::Relaxed);
     LOOP.quit();
     notification_send(a.done, WAITER_RAN).ok();
     thread_exit();
@@ -237,7 +253,8 @@ fn await_groups(done: u64, mut seen: u64, groups: &[u64]) -> u64
 /// What one attempt showed.
 enum Attempt
 {
-    /// The call stopped at a batch after the wake and the waiter ran first.
+    /// The call ended an entry at a batch after the wake, the waiter ran
+    /// before it went on, and the call then completed.
     Passed,
     /// The attempt tells nothing about the kernel: try again.
     Inconclusive,
@@ -322,6 +339,7 @@ fn attempt(ctx: &TestContext, piece: u64, waiter_priority: u8) -> Result<Attempt
 {
     LOOP.reset();
     WAITER_CALLS.store(0, Ordering::Relaxed);
+    WAITER_PREFIX.store(0, Ordering::Relaxed);
     let wake = cap_create_notification(ctx.memory_base)
         .map_err(|_| "memory_zero_preempt: cap_create_notification (wake) failed")?;
     let done = cap_create_notification(ctx.memory_base)
@@ -361,7 +379,7 @@ fn attempt(ctx: &TestContext, piece: u64, waiter_priority: u8) -> Result<Attempt
 }
 
 /// Judge an attempt from its children's `bits`, the calls recorded, the
-/// zeroer's last count and the piece's batches.
+/// piece's zeroed prefix when the waiter ran, and the piece.
 fn judge(bits: u64) -> Result<Attempt, &'static str>
 {
     if bits & ZEROER_DONE == 0 || bits & SIGNAL_BITS == 0 || bits & WAITER_RAN == 0
@@ -373,15 +391,14 @@ fn judge(bits: u64) -> Result<Attempt, &'static str>
     {
         return Err("memory_zero_preempt: no second call of the zeroer got under way");
     }
-    let count = LOOP.count();
-    if count == u64::MAX || count == 0
+    if LOOP.failed()
     {
         return Err("memory_zero_preempt: the zeroer's call failed");
     }
     let calls = LOOP.calls();
     let waiter_calls = WAITER_CALLS.load(Ordering::Relaxed);
-    // The wake found the zeroer in user mode, and the waiter ended the loop
-    // before its next call.
+    // The wake found the zeroer in user mode, in its pattern writes, and the
+    // waiter ended the loop before its next call.
     if calls == waiter_calls
     {
         return Ok(Attempt::Inconclusive);
@@ -394,24 +411,29 @@ fn judge(bits: u64) -> Result<Attempt, &'static str>
         );
         return Err("memory_zero_preempt: the zeroer made calls after the waiter ended its loop");
     }
-    // The wake landed during the call's last batch, which ends the call
-    // whole, or found the zeroer in user mode between that call's return and
-    // its record.
-    if count >= PIECE_PAGES
+    // The waiter ran between the zeroer's count of a call and the call's
+    // record: inside the call, or a few instructions outside it.
+    let prefix = WAITER_PREFIX.load(Ordering::Relaxed);
+    if prefix == NOT_A_PREFIX
+    {
+        return Err("memory_zero_preempt: the piece was not a zeroed prefix of batches");
+    }
+    // The wake found the zeroer before its call's first batch or after its
+    // last, in user mode, or landed during the last batch, which ends the
+    // call whole.
+    if prefix == 0 || prefix >= PIECE_PAGES
     {
         return Ok(Attempt::Inconclusive);
     }
-    crate::log_u64("memory_zero_preempt: count=", count);
-    if !count.is_multiple_of(BATCH_PAGES)
-    {
-        return Err("memory_zero_preempt: the call stopped inside a batch");
-    }
+    crate::log_u64(
+        "memory_zero_preempt: pages zeroed when the waiter ran=",
+        prefix,
+    );
     // SAFETY: the piece is mapped at PIECE_VA, which no reference covers, and
     // every child has been reaped.
-    if let Err(batch) = unsafe { LOOP.check_prefix(count) }
+    if unsafe { LOOP.zeroed_prefix() } != Ok(PIECE_PAGES)
     {
-        crate::log_u64("memory_zero_preempt: batch=", batch);
-        return Err("memory_zero_preempt: the batches zeroed are not the count's prefix");
+        return Err("memory_zero_preempt: the continued call did not zero the rest of the piece");
     }
     Ok(Attempt::Passed)
 }

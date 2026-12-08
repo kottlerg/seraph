@@ -119,7 +119,7 @@ impl CacheFill
 
 /// The pages from `phys_base` up to the next physical address that is a
 /// multiple of [`CHUNK_BYTES`]: `0` for an aligned base.
-const fn head_to_chunk_alignment(phys_base: u64) -> u64
+pub(super) const fn head_to_chunk_alignment(phys_base: u64) -> u64
 {
     (CHUNK_BYTES.wrapping_sub(phys_base % CHUNK_BYTES) % CHUNK_BYTES) / PAGE_SIZE
 }

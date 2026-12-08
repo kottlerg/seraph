@@ -72,7 +72,7 @@ pub use ledger::{
     BackError, ClockHand, Commit, Escalate, Finds, GRANT_RUN_SLOTS, HANDLE_SLOTS, Ledger,
     Membership, NO_LEND_VISITS, NoLendStep, PROCESS_SLOTS, Promotable, RegionError, ResizeError,
     SUB_NODE_SLOTS, SWEEP_SPAN_CHUNKS, SealError, SectionState, Superpages, SwapError, Teardown,
-    TeardownBudget, Victim, region_slots,
+    TeardownBudget, Victim, WindowCuts, region_slots,
 };
 pub use pool::{
     CACHE_CHUNKS_MAX, CACHE_POOL_SHARE, CacheFill, Fit, FreePool, Grant, GrantEntry,
@@ -122,6 +122,22 @@ pub const SUPERPAGE_BYTES: u64 = SUPERPAGE_PAGES as u64 * PAGE_SIZE;
 // Hard size budget: a window record's mask holds one bit per chunk of a
 // superpage window.
 const _: () = assert!(SUPERPAGE_CHUNKS <= u32::BITS);
+
+/// Superpage windows that hold a reserved chunk at once, at most: the length
+/// of the free pool's chain of window records
+/// (services/memmgr/docs/memory-pool.md § Superpage windows, Bound). A fault
+/// that would open one more first releases the oldest
+/// ([`Ledger::window_room`]), and opens none when no window can be released,
+/// so a short selection's pass over the chain ([`Ledger::select_releasing`]),
+/// a release's ([`Ledger::release_windows`]) and a prune's
+/// ([`FreePool::prune_filled`]) each look at this many windows at most under
+/// one hold of the ledger lock. A tuning value derived from a hold budget
+/// (docs/limits.md § memmgr): a release costs at most
+/// `SUPERPAGE_CHUNKS - 1` splits, `SUPERPAGE_CHUNKS` chunk lookups and
+/// `SUPERPAGE_CHUNKS / 2` pool inserts, so a pass that releases every window
+/// stays within about 20 ms. Past it the oldest window's reservations go back
+/// to the pool, its chunks held staying as they are.
+pub const RESERVING_WINDOWS_MAX: u64 = 256;
 
 /// Chunks one `UNREGISTER_REGION`, `SHRINK_REGION` or `DISCARD_RANGE` call
 /// unmaps and cuts at most (services/memmgr/docs/ipc-interface.md § Labels 9,

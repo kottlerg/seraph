@@ -20,6 +20,8 @@ use std::os::seraph::{
 };
 
 use bench::{Counters, Value};
+use ipc::{IpcMessage, memmgr_errors, memmgr_labels};
+use std::os::seraph::{current_ipc_buf, startup_info};
 use syscall_abi::PAGE_SIZE;
 
 use crate::harness::{IdleSpan, MemoryUsage, Outcome, memory_usage, report, settle, skip};
@@ -94,6 +96,22 @@ const SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 /// The variant extra every line carries.
 const ACCESSES_EXTRA: (&str, u64) = ("accesses", ACCESSES);
 
+/// The extra of the superpage windows memmgr reserved while the region was
+/// backed.
+const WINDOWS_RESERVED_KEY: &str = "windows_reserved";
+
+/// The extra of the windows a fault filled while the region was backed, each
+/// then backed whole from its one aligned run.
+const WINDOWS_WHOLE_KEY: &str = "windows_whole";
+
+/// The `QUERY_POOL_STATUS` data word of the superpage windows memmgr has
+/// reserved (`memmgr_labels::QUERY_POOL_STATUS`).
+const WINDOWS_RESERVED_WORD: usize = 52;
+
+/// The `QUERY_POOL_STATUS` data word of the windows a fault took the last
+/// reserved chunk of, each then backed whole.
+const WINDOWS_WHOLE_WORD: usize = 53;
+
 // The windows run whole laps of the cycle, so the chase ends where it began,
 // which the case checks.
 const _: () = assert!(((WARMUP + ITERS) * ACCESSES).is_multiple_of(SLOTS));
@@ -121,10 +139,14 @@ pub fn run(counters: &Counters, cpus: u32) -> Outcome
 
 /// Back every page of the region at `base`, then measure each case when
 /// memmgr's pressure level still reads `NORMAL`, at which it neither sweeps
-/// nor evicts (services/memmgr/docs/memory-pool.md § Eviction).
+/// nor evicts (services/memmgr/docs/memory-pool.md § Eviction). Each line
+/// carries the superpage windows memmgr reserved and filled while the region
+/// was backed ([`Windows`]), read before the first case's timed windows.
 fn measure(counters: &Counters, cpus: u32, base: u64, order: &[u32]) -> Outcome
 {
+    let before = Windows::read();
     touch_region(base);
+    let windows = before.zip(Windows::read()).map(|(b, a)| a.since(b));
     let level = memory_pressure();
     if level != Some(MemoryPressure::Normal)
     {
@@ -137,7 +159,7 @@ fn measure(counters: &Counters, cpus: u32, base: u64, order: &[u32]) -> Outcome
     for c in CASES
     {
         write_chain(base, c, order);
-        case(counters, cpus, base, c)?;
+        case(counters, cpus, base, c, windows)?;
     }
     Ok(())
 }
@@ -213,11 +235,12 @@ fn write_chain(base: u64, c: Case, order: &[u32])
 }
 
 /// One case: [`WARMUP`] untimed and [`ITERS`] timed windows of
-/// [`ACCESSES`] dependent reads each, from slot 0 round the cycle. The case
-/// fails when the chase does not end at slot 0, or when the timed loop
-/// faulted: the process's resident or swapped pages moved across it, or the
-/// pressure level no longer reads `NORMAL`.
-fn case(counters: &Counters, cpus: u32, base: u64, c: Case) -> Outcome
+/// [`ACCESSES`] dependent reads each, from slot 0 round the cycle, its line
+/// carrying `windows` as extras when there are any. The case fails when the
+/// chase does not end at slot 0, or when the timed loop faulted: the
+/// process's resident or swapped pages moved across it, or the pressure
+/// level no longer reads `NORMAL`.
+fn case(counters: &Counters, cpus: u32, base: u64, c: Case, windows: Option<Windows>) -> Outcome
 {
     let mib = c.mib;
     let first = slot_va(base, c, 0);
@@ -251,12 +274,19 @@ fn case(counters: &Counters, cpus: u32, base: u64, c: Case) -> Outcome
         ));
     }
     check_held(mib, before, after)?;
+    let mut extras = vec![ACCESSES_EXTRA];
+    extras.extend(windows.into_iter().flat_map(|w| {
+        [
+            (WINDOWS_RESERVED_KEY, w.reserved),
+            (WINDOWS_WHOLE_KEY, w.whole),
+        ]
+    }));
     report(
         NAME,
         &[("mib", Value::Num(mib))],
         cpus,
         &mut samples,
-        &[ACCESSES_EXTRA],
+        &extras,
         idle_halts,
     )
 }
@@ -280,4 +310,44 @@ fn check_held(mib: u64, before: MemoryUsage, after: MemoryUsage) -> Outcome
         ));
     }
     Ok(())
+}
+
+/// memmgr's superpage window counts (services/memmgr/docs/memory-pool.md
+/// § Superpage windows), which only move up.
+#[derive(Clone, Copy)]
+struct Windows
+{
+    /// The windows memmgr has reserved.
+    reserved: u64,
+    /// The windows a fault took the last reserved chunk of, each then backed
+    /// whole.
+    whole: u64,
+}
+
+impl Windows
+{
+    /// The counts now, from one `QUERY_POOL_STATUS`; `None` when the call
+    /// fails, memmgr refuses it, or its reply holds no such word.
+    fn read() -> Option<Self>
+    {
+        let memmgr = startup_info().memmgr_endpoint;
+        let msg = IpcMessage::new(memmgr_labels::QUERY_POOL_STATUS);
+        // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
+        let reply = unsafe { ipc::ipc_call(memmgr, &msg, current_ipc_buf()) }.ok()?;
+        (reply.label == memmgr_errors::SUCCESS && reply.word_count() > WINDOWS_WHOLE_WORD).then(
+            || Self {
+                reserved: reply.word(WINDOWS_RESERVED_WORD),
+                whole: reply.word(WINDOWS_WHOLE_WORD),
+            },
+        )
+    }
+
+    /// The counts' rise from `before` to `self`.
+    fn since(self, before: Self) -> Self
+    {
+        Self {
+            reserved: self.reserved.saturating_sub(before.reserved),
+            whole: self.whole.saturating_sub(before.whole),
+        }
+    }
 }

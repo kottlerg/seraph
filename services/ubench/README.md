@@ -231,6 +231,16 @@ at `NORMAL`; a smaller one may log the SKIP line, after which the bench cell fai
 baselines no run measured. It runs last, so that its region's release falls in no other
 benchmark's windows.
 
+Both lines carry two extras, read from memmgr's `QUERY_POOL_STATUS` before and after the stores
+that back the region, outside every timed window: `windows_reserved=`, the superpage windows
+memmgr reserved meanwhile (`data[52]`), and `windows_whole=`, the windows a fault filled
+meanwhile, each then backed whole from its one aligned run (`data[53]`) ([memmgr Memory Pool §
+Superpage windows](../memmgr/docs/memory-pool.md#superpage-windows)). They count every process's
+windows, and they tell a boot whose `mib=256` line reads the 4 KiB figure because memmgr reserved
+no window (no rise of `windows_reserved=`) from one whose windows were filled but not mapped or
+kept as large leaves (`windows_whole=` risen by the region's windows). A failed read leaves both
+out.
+
 ### Settled CPU
 
 Before each measured loop, its warm-up included, ubench settles the measuring thread's CPU

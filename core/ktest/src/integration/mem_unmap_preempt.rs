@@ -23,16 +23,19 @@
 //!    expires, at most one slice later; the expiry lands inside the call
 //!    almost always, where it cannot switch, and owes the CPU to the peer, so
 //!    the call ends as a continuation at its next piece and its return links
-//!    the unmapper behind the peer. The peer records the time it ran and
-//!    whether the call had returned by then. An attempt shows the call cut
-//!    when the peer ran before the call returned and the call ran on for more
-//!    than [`CUT_GAP_MS`] after the peer ran (one slice, through
-//!    [`crate::scaled_bound`]): it then passes when the peer ran within
-//!    [`PEER_BOUND_MS`] of the signal (four slices and a margin). An attempt
-//!    that does not show the call cut fails when the call returned more than
-//!    [`PEER_BOUND_MS`] after the signal, since the peer then waited past the
-//!    bound for the call's end, and is inconclusive otherwise: the call ended
-//!    inside the bound, so a peer that ran at its end tells nothing.
+//!    the unmapper behind the peer. The peer records the time it ran and reads
+//!    the span's state (`SYS_ASPACE_QUERY`): the call clears the span's pages
+//!    in order, and the unmapper, pinned to the peer's CPU, cannot run while
+//!    the peer reads, so the span's first and last pages place the peer's run
+//!    in the call. An attempt passes when the peer ran mid-call (the first
+//!    page cleared, the last still mapped) within [`PEER_BOUND_MS`] of the
+//!    signal (four slices and a margin, through [`crate::scaled_bound`]), and
+//!    fails when the peer ran mid-call past the bound, or after the call had
+//!    cleared the span and more than the bound after the signal, since the peer
+//!    then waited past the bound for the call's end. It is inconclusive when
+//!    the peer ran before the call cleared any page, or after the span was
+//!    clear but within the bound: the call ended inside the bound, so a peer
+//!    that ran at its end tells nothing.
 //! 2. **Stop** ([`run_stop`]). A stopper pinned to [`SIGNAL_CPU`] above the
 //!    unmapper waits for `STARTED`, calls `SYS_THREAD_STOP` on it, and records
 //!    the time the stop took. The harness reads the stopped unmapper's
@@ -42,35 +45,36 @@
 //!    within [`PEER_BOUND_MS`] of its start. The harness then starts the
 //!    unmapper again, which finishes the call and reports.
 //!
-//! An inconclusive attempt (the peer case's call ended inside the bound
-//! without showing a cut, or the stop held the unmapper outside its call, so
-//! it tells nothing about the kernel) is made again with the span doubled, from [`FIRST_SPAN_PAGES`] up to [`MOST_SPAN_PAGES`], and fails
+//! An inconclusive attempt (the peer case's peer ran before the call's work
+//! or at a call's end inside the bound, or the stop held the unmapper outside
+//! its call, so it tells nothing about the kernel) is made again with the span
+//! doubled, from [`FIRST_SPAN_PAGES`] up to [`MOST_SPAN_PAGES`], and fails
 //! for want of a conclusive attempt past that. After every attempt the span
 //! must be wholly unmapped ([`AliasSpan::all_unmapped`]): the continued call
 //! re-executed the rest of the span.
 //!
 //! Defect caught: a kernel that runs the unmap to its end with interrupts
 //! masked, or without ending the call at the owed slice or at the stop, runs
-//! the peer only at the call's end, after which the call runs on only for the
-//! peer's own run and a switch back, far less than [`CUT_GAP_MS`]; so no
-//! attempt of the peer case shows the call cut, and the case fails, at the
-//! first attempt whose call outlasts the bound or for want of a conclusive
-//! attempt, and holds a stopped unmapper only at the call's end,
-//! never at a continuation, so no attempt of the stop case is conclusive and
-//! it fails; and a continuation that does not re-execute the rest of the span
-//! leaves it mapped.
+//! the peer only at the call's end, when the span is clear; so no attempt of
+//! the peer case finds the call mid-span, and the case fails, at the first
+//! attempt whose call outlasts the bound or for want of a conclusive attempt,
+//! and holds a stopped unmapper only at the call's end, never at a
+//! continuation, so no attempt of the stop case is conclusive and it fails;
+//! and a continuation that does not re-execute the rest of the span leaves it
+//! mapped.
 //!
 //! Needs 2 CPUs and the `SchedControl` cap (skips otherwise).
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use syscall::{
-    cap_copy, cap_create_notification, cap_delete, mem_unmap, notification_send, notification_wait,
-    notification_wait_timeout, system_info, thread_exit, thread_read_regs, thread_start,
-    thread_stop,
+    aspace_query, cap_copy, cap_create_notification, cap_delete, mem_unmap, notification_send,
+    notification_wait, notification_wait_timeout, system_info, thread_exit, thread_read_regs,
+    thread_start, thread_stop,
 };
 use syscall_abi::{
-    RIGHTS_ALL, RIGHTS_NTF_NOTIFY, RIGHTS_NTF_WAIT, RIGHTS_THREAD_CONTROL, SystemInfoType,
+    PAGE_SIZE, RIGHTS_ALL, RIGHTS_NTF_NOTIFY, RIGHTS_NTF_WAIT, RIGHTS_THREAD_CONTROL,
+    SystemInfoType,
 };
 
 use crate::alias_span::{AliasSpan, FIRST_SPAN_PAGES, MOST_SPAN_PAGES, SPAN_VA};
@@ -89,12 +93,6 @@ const SIGNAL_CPU: u32 = 0;
 /// return, applied through [`crate::scaled_bound`]: four RT slices of 10 ms
 /// and a margin.
 const PEER_BOUND_MS: u64 = 60;
-/// The ms the call must run on past the peer's run for a peer attempt to show
-/// the call cut, applied through [`crate::scaled_bound`]: one RT slice. A
-/// kernel that runs the call to its end runs the peer at the call's end, so
-/// the call runs on past it only for the peer's own run and a switch back,
-/// tens of microseconds.
-const CUT_GAP_MS: u64 = 10;
 /// The signaller's and the stopper's wait for the unmapper to start (ms),
 /// applied through [`crate::scaled_bound`].
 const STARTED_TIMEOUT_MS: u64 = 10_000;
@@ -110,10 +108,17 @@ const PEER: usize = 0;
 const ACTOR: usize = 1;
 /// Entry of the unmapper.
 const UNMAPPER: usize = 2;
+/// Where the unmapper runs, in both cases.
+const UNMAPPER_AT: Placement = Placement {
+    index: UNMAPPER,
+    priority: UNMAPPER_PRIORITY,
+    entry: unmapper,
+    cpu: TARGET_CPU,
+};
 
 /// `done` bits.
 const UNMAPPER_DONE: u64 = 1 << 0;
-/// The peer ran, and [`RUN_US`] and [`BEFORE_RETURN`] are set.
+/// The peer ran, and [`RUN_US`] and [`SPAN_STATE`] are set.
 const PEER_RAN: u64 = 1 << 1;
 /// The signaller signalled `wake`.
 const SIGNALLED: u64 = 1 << 2;
@@ -145,9 +150,15 @@ static UNMAP_RESULT: AtomicU64 = AtomicU64::new(0);
 static SIGNAL_US: AtomicU64 = AtomicU64::new(0);
 /// [`crate::elapsed_us`] when the peer ran, or the stop returned.
 static RUN_US: AtomicU64 = AtomicU64::new(0);
-/// Nonzero when the unmapper's call had not returned when the peer ran, or
-/// when the stop returned.
+/// Nonzero when the unmapper's call had not returned when the stop returned.
 static BEFORE_RETURN: AtomicU64 = AtomicU64::new(0);
+/// The span's state when the peer ran: [`FIRST_MAPPED`] and [`LAST_MAPPED`].
+static SPAN_STATE: AtomicU64 = AtomicU64::new(0);
+
+/// [`SPAN_STATE`]: the span's first page was still mapped.
+const FIRST_MAPPED: u64 = 1 << 0;
+/// [`SPAN_STATE`]: the span's last page was still mapped.
+const LAST_MAPPED: u64 = 1 << 1;
 
 /// [`UNMAP_RESULT`] of a call that returned `Ok`.
 const RESULT_OK: u64 = 1;
@@ -161,6 +172,8 @@ struct Args
     /// The aspace (the unmapper), `wake` (the peer and the signaller), or the
     /// unmapper's thread (the stopper).
     cap: u64,
+    /// The aspace, with `READ`, whose span the peer reads (the peer's only).
+    query: u64,
     /// `done` (notify).
     done: u64,
     /// The unmapper's span (pages).
@@ -171,6 +184,7 @@ struct Args
 
 const NO_ARGS: Args = Args {
     cap: 0,
+    query: 0,
     done: 0,
     pages: 0,
     timeout_ms: 0,
@@ -182,17 +196,25 @@ static ARGS: spawn::ArgBlock<Args, 3> = spawn::ArgBlock::new(NO_ARGS);
 /// Stacks, indexed as [`ARGS`].
 static mut STACKS: [ChildStack; 3] = [const { ChildStack::ZERO }; 3];
 
-/// Peer: block on `wake`, record the time and whether the call had returned.
+/// Peer: block on `wake`, record the time, and whether the span's first and
+/// last pages were still mapped.
 extern "C" fn peer(arg: u64) -> !
 {
     // SAFETY: arg is this child's ARGS entry, published before its start.
     let a: Args = unsafe { spawn::child_args(arg) };
     notification_wait(a.cap).ok();
     RUN_US.store(crate::elapsed_us(), Ordering::Relaxed);
-    BEFORE_RETURN.store(
-        u64::from(RETURNED.load(Ordering::Acquire) == 0),
-        Ordering::Relaxed,
-    );
+    let last = SPAN_VA.saturating_add(a.pages.saturating_sub(1).saturating_mul(PAGE_SIZE));
+    let mut state = 0;
+    if aspace_query(a.query, SPAN_VA).is_ok()
+    {
+        state |= FIRST_MAPPED;
+    }
+    if aspace_query(a.query, last).is_ok()
+    {
+        state |= LAST_MAPPED;
+    }
+    SPAN_STATE.store(state, Ordering::Relaxed);
     notification_send(a.done, PEER_RAN).ok();
     thread_exit();
 }
@@ -283,31 +305,47 @@ extern "C" fn unmapper(arg: u64) -> !
     thread_exit();
 }
 
-/// Spawn a child at `priority` holding `cap` with `rights` and `done`,
-/// publish its arguments in entry `index`, and start it on `cpu`; the child
-/// and the slot of `cap` in its `CSpace`.
-fn start_child(
-    ctx: &TestContext,
+/// Where a child runs: its entry in [`ARGS`] and [`STACKS`], its level, its
+/// code and its CPU.
+#[derive(Clone, Copy)]
+struct Placement
+{
     index: usize,
     priority: u8,
     entry: extern "C" fn(u64) -> !,
+    cpu: u32,
+}
+
+/// Spawn a child as `at` places it, holding `cap` with `rights`, `done`,
+/// and `query`, an aspace it reads, when given; publish its arguments and
+/// start it; the child and the slot of `cap` in its `CSpace`.
+fn start_child(
+    ctx: &TestContext,
+    at: Placement,
     (cap, rights): (u64, u64),
     (done, pages): (u64, u64),
-    cpu: u32,
+    query: Option<u64>,
 ) -> Result<(spawn::SpawnedChild, u64), &'static str>
 {
-    let child = spawn::new_child_at(ctx, ctx.sched_control_cap, priority)
+    let child = spawn::new_child_at(ctx, ctx.sched_control_cap, at.priority)
         .map_err(|_| "mem_unmap_preempt: spawn::new_child_at failed")?;
     let cap = cap_copy(cap, child.cs, rights).map_err(|_| "mem_unmap_preempt: cap_copy failed")?;
     let done = cap_copy(done, child.cs, RIGHTS_NTF_NOTIFY)
         .map_err(|_| "mem_unmap_preempt: cap_copy (done) failed")?;
+    let query = match query
+    {
+        Some(aspace) => cap_copy(aspace, child.cs, RIGHTS_ALL)
+            .map_err(|_| "mem_unmap_preempt: cap_copy (query) failed")?,
+        None => 0,
+    };
     // SAFETY: index < 3, and no child reads the entry: each runs once, after
     // its publish, and is reaped before the next attempt publishes again.
     let arg = unsafe {
         ARGS.publish(
-            index,
+            at.index,
             Args {
                 cap,
+                query,
                 done,
                 pages,
                 timeout_ms: crate::scaled_bound(STARTED_TIMEOUT_MS),
@@ -316,10 +354,10 @@ fn start_child(
     };
     // SAFETY: `STACKS` is a static array of stacks, reached only through
     // `addr_of!`.
-    let stack = unsafe { ChildStack::top_at(core::ptr::addr_of!(STACKS), index) }?;
+    let stack = unsafe { ChildStack::top_at(core::ptr::addr_of!(STACKS), at.index) }?;
     // SAFETY: the stack is this child's own `ChildStack`, on which no other
     // live thread runs (`ChildStack`'s rule).
-    unsafe { spawn::configure_and_start_pinned(&child, entry, stack, arg, cpu) }
+    unsafe { spawn::configure_and_start_pinned(&child, at.entry, stack, arg, at.cpu) }
         .map_err(|_| "mem_unmap_preempt: configure_and_start_pinned failed")?;
     Ok((child, cap))
 }
@@ -350,6 +388,7 @@ fn reset()
         &SIGNAL_US,
         &RUN_US,
         &BEFORE_RETURN,
+        &SPAN_STATE,
     ]
     {
         word.store(0, Ordering::Relaxed);
@@ -462,30 +501,34 @@ fn attempt_peer(ctx: &TestContext, span: &AliasSpan<'_>) -> Result<Attempt, &'st
         // peer blocks on `wake` before the unmapper runs.
         let (peer, _) = start_child(
             ctx,
-            PEER,
-            UNMAPPER_PRIORITY,
-            peer,
+            Placement {
+                index: PEER,
+                priority: UNMAPPER_PRIORITY,
+                entry: peer,
+                cpu: TARGET_CPU,
+            },
             wait,
-            (done, 0),
-            TARGET_CPU,
+            (done, span.pages()),
+            Some(span.aspace()),
         )?;
         let (signaller, _) = start_child(
             ctx,
-            ACTOR,
-            SIGNAL_PRIORITY,
-            signaller,
+            Placement {
+                index: ACTOR,
+                priority: SIGNAL_PRIORITY,
+                entry: signaller,
+                cpu: SIGNAL_CPU,
+            },
             notify,
             (done, 0),
-            SIGNAL_CPU,
+            None,
         )?;
         let (unmapper, _) = start_child(
             ctx,
-            UNMAPPER,
-            UNMAPPER_PRIORITY,
-            unmapper,
+            UNMAPPER_AT,
             (span.aspace(), RIGHTS_ALL),
             (done, span.pages()),
-            TARGET_CPU,
+            None,
         )?;
         let mut bits = await_groups(done, 0, &[SIGNAL_BITS]);
         if bits & SIGNALLED == 0
@@ -523,35 +566,49 @@ fn judge_peer(bits: u64) -> Result<Attempt, &'static str>
         return Err("mem_unmap_preempt: the unmap failed");
     }
     let bound_us = crate::scaled_bound(PEER_BOUND_MS).saturating_mul(1000);
-    let gap_us = crate::scaled_bound(CUT_GAP_MS).saturating_mul(1000);
     let signal = SIGNAL_US.load(Ordering::Relaxed);
-    let returned = RETURNED_US.load(Ordering::Relaxed);
-    let ran = RUN_US.load(Ordering::Relaxed);
-    // The peer ran while the call still had more than a slice of work left:
-    // the call was cut at a piece, not run to its end.
-    let cut = BEFORE_RETURN.load(Ordering::Relaxed) != 0 && returned.saturating_sub(ran) > gap_us;
-    // Not cut, and the call ended inside the bound: a peer that ran at its end
-    // would have run within the bound on any kernel.
-    if !cut && returned <= signal.saturating_add(bound_us)
-    {
-        crate::log_u64(
-            "mem_unmap_preempt: us from the signal to the call's return=",
-            returned.saturating_sub(signal),
-        );
-        return Ok(Attempt::Inconclusive);
-    }
-    let waited = ran.saturating_sub(signal);
-    if !cut || waited > bound_us
-    {
+    let waited = RUN_US.load(Ordering::Relaxed).saturating_sub(signal);
+    let state = SPAN_STATE.load(Ordering::Relaxed);
+    let log_times = || {
         crate::log_u64(
             "mem_unmap_preempt: us from the signal to the peer's run=",
             waited,
         );
         crate::log_u64(
             "mem_unmap_preempt: us from the signal to the call's return=",
-            returned.saturating_sub(signal),
+            RETURNED_US.load(Ordering::Relaxed).saturating_sub(signal),
         );
-        return Err("mem_unmap_preempt: the peer did not run within the bound while the unmap ran");
+    };
+    // The peer ran before the call cleared a page: its run tells nothing
+    // about the call.
+    if state & FIRST_MAPPED != 0
+    {
+        log_times();
+        return Ok(Attempt::Inconclusive);
+    }
+    // The peer ran mid-call: the call was cut at a piece, not run to its end.
+    let mid_call = state & LAST_MAPPED != 0;
+    if waited > bound_us
+    {
+        log_times();
+        return Err(
+            if mid_call
+            {
+                "mem_unmap_preempt: the peer did not run within the bound while the unmap ran"
+            }
+            else
+            {
+                "mem_unmap_preempt: the peer waited past the bound for the unmap's end"
+            },
+        );
+    }
+    // The span was clear and the peer ran inside the bound: the call ended
+    // inside it, so a peer that ran at its end would have run within the bound
+    // on any kernel.
+    if !mid_call
+    {
+        log_times();
+        return Ok(Attempt::Inconclusive);
     }
     Ok(Attempt::Passed)
 }
@@ -566,21 +623,22 @@ fn attempt_stop(ctx: &TestContext, span: &AliasSpan<'_>) -> Result<Attempt, &'st
     let outcome = (|| {
         let (unmapper, aspace) = start_child(
             ctx,
-            UNMAPPER,
-            UNMAPPER_PRIORITY,
-            unmapper,
+            UNMAPPER_AT,
             (span.aspace(), RIGHTS_ALL),
             (done, span.pages()),
-            TARGET_CPU,
+            None,
         )?;
         let (stopper, _) = start_child(
             ctx,
-            ACTOR,
-            SIGNAL_PRIORITY,
-            stopper,
+            Placement {
+                index: ACTOR,
+                priority: SIGNAL_PRIORITY,
+                entry: stopper,
+                cpu: SIGNAL_CPU,
+            },
             (unmapper.th, RIGHTS_THREAD_CONTROL),
             (done, 0),
-            SIGNAL_CPU,
+            None,
         )?;
         let mut bits = await_groups(done, 0, &[STOP_BITS]);
         if bits & STOPPED != 0

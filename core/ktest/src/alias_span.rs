@@ -41,7 +41,7 @@ pub const SPAN_VA: u64 = 0x20_0000_0000;
 /// Pages of the first span of a case: 2^16 pages (256 MiB).
 pub const FIRST_SPAN_PAGES: u64 = 65_536;
 /// The most pages a later span of a case has: 2^23 pages (32 GiB). Under KVM
-/// the unmap of 2^21 pages ends inside the peer case's threshold and that of
+/// the unmap of 2^21 pages ends inside the peer case's bound and that of
 /// 2^22 pages only just outlasts it.
 pub const MOST_SPAN_PAGES: u64 = 8_388_608;
 /// Pages of a 2 MiB piece of a continued call.

@@ -709,12 +709,15 @@ carved from its own pool:
 - The last `ARENA_RETURN_RESERVE` (1) free slot is held back from every
   allocation except a last-resort return of a run to the pool (above), so
   every other allocation sees the arena as full while that slot is still free,
-  and the arena grows first.
+  and the arena grows first. A run such a return cannot file, the reserve spent,
+  is counted stranded (`FreePool::stranded_pages`).
 - When no slot outside the reserve is free, memmgr pulls one frame from the pool
   (contiguous, one page), maps it at the next arena page in its own address
   space, and carves it into free slots. When the pool itself is empty (the
   first ingest, before it holds anything), the run being inserted funds the
-  page (see [Free-Pool Data Structure](#free-pool-data-structure)).
+  page (see [Free-Pool Data Structure](#free-pool-data-structure)), as a
+  released superpage window's run does, with no selection
+  ([Superpage windows](#superpage-windows), Demotion).
 
 Arena pages lie in two zones of memmgr's address space. The low zone runs from
 a per-boot drawn base (ASLR) up to the lowest bootstrap window
@@ -1167,7 +1170,14 @@ record holds on it: each such chunk's record moves to the cap of its own part, a
 run of reserved chunks between them goes to the pool as one free run, their entries unbacked; once
 no chunk below is held, what is left of `W` goes back whole, with no split, the parts of chunks no
 owner holds with it, and the record is closed. A window with no chunk held goes back whole, with no
-split. The kernel counts a Memory object's mappings per frame
+split. A run of reserved chunks is filed with no selection, since a release can run inside a
+selection's pass: in a free slot, or, with none free outside the arena's reserve, in a slot of an
+arena page carved from the run's own first page, mapped once with no page-table funding
+(`WindowCuts::map_arena_page`), and when that carve fails, through the reserve
+(`Ledger::file_last`). With the reserve spent too, a run that merges with no neighbour stays owned,
+counted in the pool's total and out of circulation, and its pages are counted stranded
+(`FreePool::stranded_pages`), a count nothing outside memmgr reads yet.
+The kernel counts a Memory object's mappings per frame
 ([core/kernel/docs/syscalls.md](../../../core/kernel/docs/syscalls.md) § `SYS_CAP_INFO`,
 `CAP_INFO_MEMORY_MAPPINGS`), so a part split off a mapped `W` keeps the mappings of its frames, and
 a live window demotes. A demotion is refused, changing nothing, while a chunk held on `W` other than

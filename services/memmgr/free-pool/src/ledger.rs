@@ -250,6 +250,43 @@ pub enum BackError
     Chunk(ChunkError),
 }
 
+/// The kernel's part in releasing a superpage window
+/// ([`Ledger::demote_window`]; `services/memmgr/docs/memory-pool.md`
+/// § Superpage windows): the splits that cut its run, and the map that lets a
+/// part no arena slot can hold carve one from its own first page
+/// ([`Ledger::file_part`]). A closure `FnMut(cap, offset) -> Option<cap>`
+/// only splits, so such a part of its release goes through the arena's
+/// reserve.
+///
+/// # Safety
+/// [`WindowCuts::map_arena_page`] returns `true` only when it has mapped the
+/// one-page run `cap` writable as page [`Arena::pages`] of the arena's
+/// store, for the arena's life and for nothing else, as [`Arena::add_page`]
+/// requires.
+pub unsafe trait WindowCuts<S: SlotStore>
+{
+    /// Split the run `cap` at byte `offset` (the kernel's `memory_split`):
+    /// the cap of the part from `offset`, or `None` when refused.
+    fn split(&mut self, cap: u64, offset: u64) -> Option<u64>;
+
+    /// Map the one-page run `cap` as the arena's next page, with no
+    /// selection from the pool: a release can run inside a selection's pass,
+    /// which must not start another. `false` when it maps nothing.
+    fn map_arena_page(&mut self, _arena: &Arena<S>, _cap: u64) -> bool
+    {
+        false
+    }
+}
+
+// SAFETY: a closure maps nothing: `map_arena_page` is the default, `false`.
+unsafe impl<S: SlotStore, F: FnMut(u64, u64) -> Option<u64>> WindowCuts<S> for F
+{
+    fn split(&mut self, cap: u64, offset: u64) -> Option<u64>
+    {
+        self(cap, offset)
+    }
+}
+
 /// Whether a demand fault served with the ledger lock held shared serves
 /// superpage windows (`services/memmgr/docs/memory-pool.md` § Superpage
 /// windows; [`Ledger::fault_shared_window`]).
@@ -2623,7 +2660,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         reg: NodeIdx,
         new_len: u64,
         mut quiescent: impl FnMut(&FreeRun) -> bool,
-        split: impl FnMut(u64, u64) -> Option<u64>,
+        mut cuts: impl WindowCuts<S>,
     ) -> Result<u64, ResizeError>
     {
         let have = self.own_region(rec, reg).ok_or(ResizeError::NoRegion)?;
@@ -2632,7 +2669,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             return Err(ResizeError::Length);
         }
         let keep = new_len / crate::CHUNK_BYTES;
-        self.release_window_across(reg, keep, split);
+        self.release_window_across(reg, keep, &mut cuts);
         self.cut_top(rec, reg, keep, |_, _| new_len, &mut quiescent, || true)
             .map(|(_, len)| len)
             .ok_or(ResizeError::NoRegion)
@@ -4321,15 +4358,15 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         va: u64,
         len: u64,
         mut quiescent: impl FnMut(&FreeRun) -> bool,
-        mut split: impl FnMut(u64, u64) -> Option<u64>,
+        mut cuts: impl WindowCuts<S>,
     ) -> Result<u64, ResizeError>
     {
         let budget = self.record(rec).ok_or(ResizeError::NoRegion)?.budget;
         let (reg, region) = self.discard_region(rec, va, len)?;
         let offset = va.saturating_sub(region.va_base);
         let end = offset.saturating_add(len);
-        self.release_window_across(reg, offset / crate::CHUNK_BYTES, &mut split);
-        self.release_window_across(reg, end.div_ceil(crate::CHUNK_BYTES), &mut split);
+        self.release_window_across(reg, offset / crate::CHUNK_BYTES, &mut cuts);
+        self.release_window_across(reg, end.div_ceil(crate::CHUNK_BYTES), &mut cuts);
         let mut node = self.region_node(reg).ok_or(ResizeError::NoRegion)?;
         let committed = self.commit_at(node.commit);
         // A committed region's charge carries its pages, so its runs retire
@@ -4897,7 +4934,20 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         reg: NodeIdx,
         index: u64,
         departing: Option<u64>,
-        mut split: impl FnMut(u64, u64) -> Option<u64>,
+        mut cuts: impl WindowCuts<S>,
+    ) -> bool
+    {
+        self.demote_with(reg, index, departing, &mut cuts)
+    }
+
+    /// [`Ledger::demote_window`] with the cuts borrowed, for a caller that
+    /// demotes more than one window with them.
+    fn demote_with(
+        &mut self,
+        reg: NodeIdx,
+        index: u64,
+        departing: Option<u64>,
+        cuts: &mut impl WindowCuts<S>,
     ) -> bool
     {
         let Some(mut at) = self.window_at(reg, index)
@@ -4925,7 +4975,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         {
             return false;
         }
-        while at.span > 0 && self.cut_off_top(&mut at, &mut split)
+        while at.span > 0 && self.cut_off_top(&mut at, cuts)
         {}
         let w = at.record;
         if at.span == 0
@@ -4971,11 +5021,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// chunks down from the top to the next held one, none held. Returns
     /// whether the demotion goes on: `false` once no chunk below the top is
     /// held, or when `split` refuses the cut.
-    fn cut_off_top(
-        &mut self,
-        at: &mut WindowAt,
-        split: &mut impl FnMut(u64, u64) -> Option<u64>,
-    ) -> bool
+    fn cut_off_top(&mut self, at: &mut WindowAt, cuts: &mut impl WindowCuts<S>) -> bool
     {
         let end = u64::from(at.span);
         let top = end.saturating_sub(1);
@@ -5007,7 +5053,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         }
         else
         {
-            let Some(cap) = split(at.cap_slot, start.saturating_mul(CHUNK_BYTES))
+            let Some(cap) = cuts.split(at.cap_slot, start.saturating_mul(CHUNK_BYTES))
             else
             {
                 return false;
@@ -5023,15 +5069,21 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
                 .phys_base
                 .saturating_add(start.saturating_mul(CHUNK_BYTES)),
         };
-        self.give_part(at, (start, end), part);
+        self.give_part(at, (start, end), part, cuts);
         true
     }
 
     /// Give `part`, the chunks `[start, end)` of the window `at` cut off its
     /// run with a cap of their own, to its owner ([`Ledger::demote_window`]):
     /// a held chunk's frame record moves to it, or the reserved chunks'
-    /// entries are unbacked and it goes to the pool.
-    fn give_part(&mut self, at: &mut WindowAt, (start, end): (u64, u64), part: FreeRun)
+    /// entries are unbacked and it goes to the pool ([`Ledger::file_part`]).
+    fn give_part(
+        &mut self,
+        at: &mut WindowAt,
+        (start, end): (u64, u64),
+        part: FreeRun,
+        cuts: &mut impl WindowCuts<S>,
+    )
     {
         let held = usize::try_from(start)
             .ok()
@@ -5060,7 +5112,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
                 }
             }
             self.pool.take_reserved(chunk_pages_of(reserved));
-            let _ = self.pool.push_reserved(&mut self.arena, part);
+            self.file_part(part, cuts);
         }
         else if let Node::Frame(mut f) = self.arena.get(held).node
         {
@@ -5072,12 +5124,83 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         at.span = u8::try_from(start).unwrap_or(0);
     }
 
+    /// File `part`, a released window's run of reserved chunks
+    /// ([`Ledger::give_part`]), in the pool with no selection, since a release
+    /// can run inside a selection's pass (`services/memmgr/docs/memory-pool.md`
+    /// § Superpage windows, Demotion): merged into a neighbour, or in a free
+    /// slot outside the arena's reserve; with no such slot, the arena grows by
+    /// the part's own first page ([`WindowCuts::map_arena_page`]), which
+    /// leaves the pool as an arena page does, and the rest is filed in a slot
+    /// of it. When the head cannot be split off or mapped, the part goes
+    /// through the reserve, the rest before the head, which merges back into
+    /// it when the kernel accepts ([`Ledger::file_last`]).
+    fn file_part(&mut self, part: FreeRun, cuts: &mut impl WindowCuts<S>)
+    {
+        let Err(part) = self.pool.push(&mut self.arena, part)
+        else
+        {
+            return;
+        };
+        let rest = (part.page_count > 1)
+            .then(|| cuts.split(part.cap_slot, PAGE_SIZE))
+            .flatten()
+            .map(|cap_slot| FreeRun {
+                cap_slot,
+                page_count: part.page_count.saturating_sub(1),
+                phys_base: part.phys_base.saturating_add(PAGE_SIZE),
+            });
+        let Some(rest) = rest
+        else
+        {
+            self.file_last(part);
+            return;
+        };
+        let head = FreeRun {
+            page_count: 1,
+            ..part
+        };
+        if cuts.map_arena_page(&self.arena, head.cap_slot)
+        {
+            // SAFETY: `map_arena_page` returned `true`, so page `pages()` of
+            // the arena's store is mapped writable for the arena alone, for
+            // its life (the contract of [`WindowCuts`]).
+            unsafe { self.arena.add_page() };
+            if let Err(rest) = self.pool.push(&mut self.arena, rest)
+            {
+                self.file_last(rest);
+            }
+        }
+        else
+        {
+            self.file_last(rest);
+            self.file_last(head);
+        }
+    }
+
+    /// File `run` through the arena's reserve ([`FreePool::push_reserved`]),
+    /// the last resort once no other slot can be had. With the reserve spent
+    /// and no neighbour to merge into, the run stays owned, counted in the
+    /// pool's total and out of circulation, and is counted stranded
+    /// ([`FreePool::stranded_pages`]).
+    pub fn file_last(&mut self, run: FreeRun)
+    {
+        if let Err(run) = self.pool.push_reserved(&mut self.arena, run)
+        {
+            self.pool.strand(&run);
+        }
+    }
+
     /// Release the superpage window whose record is `w` to the pool
     /// ([`Ledger::demote_window`]): back whole when no chunk is held on its
     /// run, else cut around the chunks held. Returns the pages its reserved
     /// chunks gave the pool.
-    pub fn release_window(&mut self, w: NodeIdx, split: impl FnMut(u64, u64) -> Option<u64>)
-    -> u64
+    pub fn release_window(&mut self, w: NodeIdx, mut cuts: impl WindowCuts<S>) -> u64
+    {
+        self.release_window_with(w, &mut cuts)
+    }
+
+    /// [`Ledger::release_window`] with the cuts borrowed.
+    fn release_window_with(&mut self, w: NodeIdx, cuts: &mut impl WindowCuts<S>) -> u64
     {
         let Some(record) = crate::pool::window_record(&self.arena, w)
         else
@@ -5085,7 +5208,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             return 0;
         };
         let before = self.pool.reserved_pages();
-        self.demote_window(record.reg, record.first, None, split);
+        self.demote_with(record.reg, record.first, None, cuts);
         before.saturating_sub(self.pool.reserved_pages())
     }
 
@@ -5097,7 +5220,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         &mut self,
         reg: NodeIdx,
         va: u64,
-        split: impl FnMut(u64, u64) -> Option<u64>,
+        cuts: impl WindowCuts<S>,
     ) -> bool
     {
         let Some(w) = self.chunk_at(reg, va).reserved()
@@ -5105,7 +5228,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         {
             return false;
         };
-        self.release_window(w, split);
+        self.release_window(w, cuts);
         true
     }
 
@@ -5119,7 +5242,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         &mut self,
         reg: NodeIdx,
         va: u64,
-        split: impl FnMut(u64, u64) -> Option<u64>,
+        cuts: impl WindowCuts<S>,
     ) -> Option<FrameDesc>
     {
         let region = self.region(reg)?;
@@ -5136,7 +5259,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             return head(self);
         }
         let index = chunk_index(&region, va);
-        self.demote_window(reg, index, Some(index), split);
+        self.demote_window(reg, index, Some(index), cuts);
         head(self).filter(|frame| !frame.in_window())
     }
 
@@ -5220,12 +5343,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// holding both chunk `at - 1` and chunk `at` ([`Ledger::demote_window`]).
     /// A cut or a discard of the chunk table calls it at each end of its span
     /// first, so it retires whole windows alone ([`WindowRetire`]).
-    fn release_window_across(
-        &mut self,
-        reg: NodeIdx,
-        at: u64,
-        split: impl FnMut(u64, u64) -> Option<u64>,
-    )
+    fn release_window_across(&mut self, reg: NodeIdx, at: u64, cuts: &mut impl WindowCuts<S>)
     {
         let Some(region) = self.region(reg).filter(|_| at > 0)
         else
@@ -5240,7 +5358,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         {
             return;
         }
-        self.demote_window(reg, at, None, split);
+        self.demote_with(reg, at, None, cuts);
     }
 
     /// Release the `windows` oldest superpage windows that hold a reserved
@@ -5256,15 +5374,11 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// keeps the others' reservations. The chain holds at most
     /// [`RESERVING_WINDOWS_MAX`] windows, so a call looks at that many at
     /// most. Returns the pages released.
-    pub fn release_windows(
-        &mut self,
-        windows: u32,
-        mut split: impl FnMut(u64, u64) -> Option<u64>,
-    ) -> u64
+    pub fn release_windows(&mut self, windows: u32, mut cuts: impl WindowCuts<S>) -> u64
     {
         self.pool.prune_filled(&mut self.arena);
         let left = self.pool.chained_windows();
-        self.release_oldest(windows, left, &mut split).0
+        self.release_oldest(windows, left, &mut cuts).0
     }
 
     /// Release up to `windows` of the oldest windows on the chain, as
@@ -5275,7 +5389,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         &mut self,
         windows: u32,
         mut left: u64,
-        split: &mut impl FnMut(u64, u64) -> Option<u64>,
+        cuts: &mut impl WindowCuts<S>,
     ) -> (u64, u64)
     {
         let mut released: u64 = 0;
@@ -5290,7 +5404,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             };
             left = left.saturating_sub(1);
             looked = looked.saturating_add(1);
-            released = released.saturating_add(self.release_window(w, &mut *split));
+            released = released.saturating_add(self.release_window_with(w, cuts));
             if crate::pool::window_record(&self.arena, w).is_some_and(|r| r.free != 0)
             {
                 self.pool.unchain(&mut self.arena, w);
@@ -5312,14 +5426,14 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// Returns whether the chain has room, the window to open none when it
     /// has not: every window on it passed over, a chunk on its run pinned or
     /// a split refused.
-    pub fn window_room(&mut self, split: impl FnMut(u64, u64) -> Option<u64>) -> bool
+    pub fn window_room(&mut self, cuts: impl WindowCuts<S>) -> bool
     {
         self.pool.prune_filled(&mut self.arena);
         if self.pool.chained_windows() < RESERVING_WINDOWS_MAX
         {
             return true;
         }
-        self.release_windows(1, split);
+        self.release_windows(1, cuts);
         self.pool.chained_windows() < RESERVING_WINDOWS_MAX
     }
 
@@ -5447,14 +5561,14 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         &mut self,
         batch: u32,
         mut pick: impl FnMut(&mut Self) -> Result<T, E>,
-        mut split: impl FnMut(u64, u64) -> Option<u64>,
+        mut cuts: impl WindowCuts<S>,
     ) -> Option<T>
     {
         self.pool.prune_filled(&mut self.arena);
         let mut left = self.pool.chained_windows();
         while left > 0 && self.pool.reserved_pages() > 0
         {
-            let (released, looked) = self.release_oldest(batch.max(1), left, &mut split);
+            let (released, looked) = self.release_oldest(batch.max(1), left, &mut cuts);
             if looked == 0
             {
                 break;
@@ -11815,6 +11929,100 @@ mod tests
         );
         assert_eq!(refused, None);
         assert_eq!(tries.get(), RESERVING_WINDOWS_MAX);
+    }
+
+    /// Window cuts that split as [`counting_split`] does and whose arena map
+    /// succeeds when `map` is set, as memmgr's does while its arena zones have
+    /// room; each map tried is counted in `tried`.
+    struct CarvingCuts<'a>
+    {
+        cuts: &'a Cell<u64>,
+        tried: &'a Cell<u64>,
+        map: bool,
+    }
+
+    // SAFETY: the test slot store grows on write, so it accepts every index
+    // of a page the arena carves after a map that succeeds.
+    unsafe impl WindowCuts<VecStore> for CarvingCuts<'_>
+    {
+        fn split(&mut self, cap: u64, offset: u64) -> Option<u64>
+        {
+            counting_split(self.cuts)(cap, offset)
+        }
+
+        fn map_arena_page(&mut self, _arena: &crate::arena::Arena<VecStore>, _cap: u64) -> bool
+        {
+            self.tried.set(self.tried.get() + 1);
+            self.map
+        }
+    }
+
+    /// A ledger whose window 0 of a [`windows_ledger`] region holds its even
+    /// chunks and reserves its odd ones, the most parts a release files, and
+    /// whose arena has no free slot outside a reserve of one.
+    fn alternating_window_in_a_full_arena() -> Ledger<VecStore, VecWords>
+    {
+        let (mut l, rec, reg) = windows_ledger(1);
+        open_nth(&mut l, (rec, reg), 0, 0).unwrap();
+        for k in (2..u64::from(SUPERPAGE_CHUNKS)).step_by(2)
+        {
+            let f = l.take_reserved_chunk(reg, nth_chunk(0, k), 0).unwrap();
+            l.back_chunk(rec, reg, f).unwrap();
+        }
+        l.arena.set_reserve(1);
+        while l.arena.alloc(Node::Free, NODE_NULL).is_some()
+        {}
+        l
+    }
+
+    // Defect caught: a window's release dropped each part of its run that no
+    // slot could file, its pages leaving the pool for good. With the arena
+    // full, the first such part's own first page becomes the arena's next
+    // page, and every other page of the reserved chunks is counted free.
+    #[test]
+    fn a_release_into_a_full_arena_carves_a_page_of_its_own()
+    {
+        let mut l = alternating_window_in_a_full_arena();
+        let half = u64::from(SUPERPAGE_CHUNKS) / 2;
+        let (free, pooled, pages) = (l.pool.free_pages(), l.pool.pooled_pages(), l.arena.pages());
+        let (cuts, tried) = (Cell::new(0), Cell::new(0));
+        let carving = CarvingCuts {
+            cuts: &cuts,
+            tried: &tried,
+            map: true,
+        };
+        assert_eq!(l.release_windows(1, carving), half * CP);
+        assert_eq!(tried.get(), 1);
+        assert_eq!(l.arena.pages(), pages + 1);
+        assert_eq!(l.pool.pooled_pages(), pooled + half * CP - 1);
+        assert_eq!(l.pool.free_pages(), free - 1);
+        assert_eq!(l.pool.stranded_pages(), 0);
+    }
+
+    // A release into a full arena whose carve fails files a part through the
+    // arena's reserve, the rest before the head; with the reserve spent, a
+    // part that merges with no neighbour is counted stranded, so every page
+    // of the reserved chunks is counted free or stranded.
+    #[test]
+    fn a_failed_carve_files_through_the_reserve_and_counts_what_it_strands()
+    {
+        let mut l = alternating_window_in_a_full_arena();
+        let half = u64::from(SUPERPAGE_CHUNKS) / 2;
+        let (free, pooled) = (l.pool.free_pages(), l.pool.pooled_pages());
+        let (cuts, tried) = (Cell::new(0), Cell::new(0));
+        let refusing = CarvingCuts {
+            cuts: &cuts,
+            tried: &tried,
+            map: false,
+        };
+        assert_eq!(l.release_windows(1, refusing), half * CP);
+        assert_eq!(tried.get(), half);
+        // The first part's rest takes the reserve. Its head, which the test's
+        // merge does not fold back into the rest, and each later part are
+        // stranded.
+        assert_eq!(l.pool.pooled_pages(), pooled + CP - 1);
+        assert_eq!(l.pool.stranded_pages(), (half - 1) * CP + 1);
+        assert_eq!(free - l.pool.free_pages(), l.pool.stranded_pages());
     }
 
     // A chunk given back to a filled window off the chain while the chain is

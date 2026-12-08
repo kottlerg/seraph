@@ -72,7 +72,7 @@ pub use ledger::{
     BackError, ClockHand, Commit, Escalate, Finds, GRANT_RUN_SLOTS, HANDLE_SLOTS, Ledger,
     Membership, NO_LEND_VISITS, NoLendStep, PROCESS_SLOTS, Promotable, RegionError, ResizeError,
     SUB_NODE_SLOTS, SWEEP_SPAN_CHUNKS, SealError, SectionState, Superpages, SwapError, Teardown,
-    TeardownBudget, Victim, region_slots,
+    TeardownBudget, Victim, WindowCuts, region_slots,
 };
 pub use pool::{
     CACHE_CHUNKS_MAX, CACHE_POOL_SHARE, CacheFill, Fit, FreePool, Grant, GrantEntry,

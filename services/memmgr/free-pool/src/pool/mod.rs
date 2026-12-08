@@ -372,6 +372,10 @@ pub struct FreePool
     /// Windows a fault filled whose records are still on the chain
     /// ([`FreePool::prune_filled`]).
     filled_pending: AtomicU64,
+    /// Pages of the runs that could not be filed, the arena's reserve spent
+    /// too: owned, counted in the pool's total, on no list
+    /// ([`FreePool::stranded_pages`]).
+    stranded: u64,
     /// The kernel's `CAP_INFO_MEMORY_NODE` of a run's cap, as its class
     /// ([`node_class`]): read once for each run that joins the pool on a
     /// machine of more than one node ([`FreePool::place_by`]). `None` on one
@@ -483,6 +487,7 @@ impl FreePool
             windows_opened: 0,
             windows_filled: AtomicU64::new(0),
             filled_pending: AtomicU64::new(0),
+            stranded: 0,
             place: None,
             top_class: 0,
             filed: [0; CLASSES.div_ceil(64)],
@@ -496,6 +501,22 @@ impl FreePool
     pub const fn place_by(&mut self, place: fn(u64) -> u16)
     {
         self.place = Some(place);
+    }
+
+    /// Count `run` stranded: being filed, it merged with no neighbour while
+    /// the arena had no free slot, its reserve included, so it stays owned and
+    /// counted in the pool's total but on no list
+    /// (`services/memmgr/docs/memory-pool.md` § Superpage windows, Demotion).
+    pub const fn strand(&mut self, run: &FreeRun)
+    {
+        self.stranded = self.stranded.saturating_add(run.page_count);
+    }
+
+    /// Pages stranded so far ([`FreePool::strand`]).
+    #[must_use]
+    pub const fn stranded_pages(&self) -> u64
+    {
+        self.stranded
     }
 
     /// Pages in free runs: owned by memmgr and lent to no process, on the

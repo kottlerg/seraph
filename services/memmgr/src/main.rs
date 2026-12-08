@@ -27,8 +27,8 @@ use free_pool::{
     PT_DONATION_PAGES, PressureBits, PressureLevel, PressureState, RecheckBudget, RegionError,
     ResidentPath, ResizeError, SLOT_CACHE_MARK, SLOT_CACHE_SLOTS, SUB_NODE_SLOTS, SUPERPAGE_BYTES,
     SealError, SelectError, Share, SlotCache, SlotStore, Superpages, Teardown, TeardownBudget,
-    WordStore, ZERO_FRAME_SPAN, arena::Slot, chunk::table_height, chunk_count, chunk_for,
-    commit::grow_need, commit::regrow_need, fault_window, leaf_windows, pending_from,
+    WindowCuts, WordStore, ZERO_FRAME_SPAN, arena::Slot, chunk::table_height, chunk_count,
+    chunk_for, commit::grow_need, commit::regrow_need, fault_window, leaf_windows, pending_from,
     region_grants, region_slots, reserve_pages,
 };
 
@@ -918,6 +918,39 @@ fn split(cap: u64, offset: u64) -> Option<u64>
     syscall::memory_split(cap, offset).ok()
 }
 
+/// The kernel's part in a superpage window's release
+/// (`free_pool::WindowCuts`): the splits of its run ([`split`]), and the map
+/// of a part's head page as the arena's next page when no slot can file the
+/// part. The map is made once, with no page-table funding: the funding
+/// selects from the pool ([`fund_self_page_tables`]), and a release can run
+/// inside a selection's pass ([`select_with`]).
+struct Cuts;
+
+// SAFETY: `map_arena_page` maps `cap` at the arena layout's address of page
+// `pages()`, the next one, which nothing maps yet, and returns `true` only
+// when the map succeeded; the arena never gives a carved page back, so the
+// page holds slots for the arena's life.
+unsafe impl WindowCuts<MappedSlots> for Cuts
+{
+    fn split(&mut self, cap: u64, offset: u64) -> Option<u64>
+    {
+        split(cap, offset)
+    }
+
+    fn map_arena_page(&mut self, arena: &free_pool::Arena<MappedSlots>, cap: u64) -> bool
+    {
+        let Some(va) = arena.store().layout.page_va(arena.pages())
+        else
+        {
+            return false;
+        };
+        // SAFETY: `va` is arena page `pages()`, the next one, not yet mapped:
+        // unmapped VA of memmgr's private zones, where no image, stack, or IPC
+        // page lies, so the map changes nothing memmgr runs on.
+        unsafe { syscall::mem_map(cap, self_aspace(), va, 0, 1, MAP_READ | MAP_WRITABLE) }.is_ok()
+    }
+}
+
 /// The kernel's `memory_merge` as the pool's injected merge.
 fn merge(parent: u64, tail: u64) -> bool
 {
@@ -992,7 +1025,7 @@ fn select_with(
         // selection cannot reach: release them, a batch of windows at a time
         // in one pass over the chain of windows, until it is met (§ Superpage
         // windows).
-        if let Some(grant) = l.select_releasing(RELEASE_WINDOWS, &mut pick, split)
+        if let Some(grant) = l.select_releasing(RELEASE_WINDOWS, &mut pick, Cuts)
         {
             return Ok(grant);
         }
@@ -1359,10 +1392,11 @@ const ARENA_RETURN_RESERVE: u64 = 1;
 
 /// Return `run` to the pool through the arena's reserve: the last resort
 /// once growth is ruled out. When even the reserve is spent, the run stays
-/// owned and counted in `pool_total` but out of circulation.
+/// owned and counted in `pool_total` but out of circulation, and is counted
+/// stranded (`free_pool::Ledger::file_last`).
 fn push_last_resort(l: &mut MemLedger, run: FreeRun)
 {
-    let _ = l.pool.push_reserved(&mut l.arena, run);
+    l.file_last(run);
 }
 
 /// Hand one selected entry back to the pool without growing the arena (the
@@ -3425,7 +3459,7 @@ fn handle_discard_range(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer
     let _ = unsafe { syscall::mem_unmap(aspace_cap, va, step / PAGE_SIZE) };
     recheck_deferred(l);
     // The range was checked above, so the discard cannot be refused.
-    let _ = l.discard_range(rec, va, step, quiescent, split);
+    let _ = l.discard_range(rec, va, step, quiescent, Cuts);
     answer.set(
         IpcMessage::builder(memmgr_errors::SUCCESS)
             .word(0, va.saturating_add(step))
@@ -3945,7 +3979,7 @@ fn handle_unregister_region(l: &mut MemLedger, req: &IpcMessage, answer: &mut An
     // Cut the span's chunks, taking back each run on them, and free the
     // region with the last. `left` is 0 or a chunk multiple below the length,
     // so the cut cannot be refused.
-    let _ = l.cut_region(rec, reg, left, quiescent, split);
+    let _ = l.cut_region(rec, reg, left, quiescent, Cuts);
     answer.set(
         IpcMessage::builder(memmgr_errors::SUCCESS)
             .word(0, left)
@@ -4187,7 +4221,7 @@ fn select_fault_pages(
         {
             if reserved
             {
-                l.release_reserved_chunk(reg, target.page_base, split);
+                l.release_reserved_chunk(reg, target.page_base, Cuts);
             }
         }
         else if let Some(frame) = class
@@ -4323,7 +4357,7 @@ fn reserve_superpage(
         0
     };
     let need = l.window_slots(reg, win);
-    if !ensure_slots(l, need.saturating_add(release)) || !l.window_room(split)
+    if !ensure_slots(l, need.saturating_add(release)) || !l.window_room(Cuts)
     {
         return None;
     }
@@ -5508,7 +5542,7 @@ fn undo_fault_run(held: &mut Held, target: &FaultTarget, reg: NodeIdx, frame: Fr
     }
     else
     {
-        l.demote_chunk(reg, frame.va, split)
+        l.demote_chunk(reg, frame.va, Cuts)
     };
     let Some(frame) = own
     else
@@ -6553,7 +6587,7 @@ fn signal_pressure(held: &mut Held, answer: &mut Answer)
     }
     if now.level != PressureLevel::Normal && l.pool.reserved_pages() > 0
     {
-        l.release_windows(RELEASE_WINDOWS, split);
+        l.release_windows(RELEASE_WINDOWS, Cuts);
     }
     if now.draw_open
     {

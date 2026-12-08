@@ -11,21 +11,30 @@
 //! and touches a small warm-up region, which lets that CPU's memmgr receive
 //! thread fill its cache from the node, then registers a demand region of
 //! [`REGION_CHUNKS`] chunks and writes one byte to every page in address
-//! order, so every fault is taken on that CPU. It keeps every region alive.
+//! order, so every fault is taken on that CPU. Then it registers a region of
+//! [`WINDOW_REGION_CHUNKS`] chunks and fills it the same way, pinned to each of
+//! those CPUs in turn for [`STREAM_CHUNKS`] chunks, the span one fault of its
+//! sequential stream backs, so the faults on each superpage window of it come
+//! from the nodes in turn. It keeps every region alive.
 //!
 //! The phase asks procmgr's `QUERY_RESIDENCY`, over the debug authority, for
 //! each region with the CPU's node as the node word, and requires every page
 //! resident and at least seven in eight of them on frames that node holds.
 //! Seven in eight is a margin, not a bound the design derives: it fails a head
-//! that loses node-local backing. The kernel gives a fault to a parked memmgr
+//! that loses node-local backing, and it leaves room for two superpage windows
+//! of a region opened on the other node, each 32 chunks. The kernel gives a fault to a parked memmgr
 //! receive thread of the faulting CPU's node first, and that thread backs it in
 //! its node order, but a call takes a queued receive thread (one whose CPU's
 //! parked-receiver table had no slot left for memmgr's endpoint) before any
 //! parked one, and a node whose threads are all busy has none parked: such a
 //! fault goes to a thread of any node and is backed in that thread's order, a
 //! known limit (memmgr's `docs/memory-pool.md` § Per-CPU caches), so no share
-//! of the pages is guaranteed. A node word past the node count is refused
-//! `INVALID_ARGUMENT`.
+//! of the pages is guaranteed. For the first whole superpage window of the
+//! region filled from every node, it requires every page resident and all of
+//! them on one node's frames: a fault on a reserved chunk takes its part of its
+//! window whatever node receives it, so the window lies whole on the node it
+//! was opened from (the same section). A node word past the node count is
+//! refused `INVALID_ARGUMENT`.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::seraph::register_demand_paged;
@@ -66,8 +75,23 @@ const FIXTURE_ROLE: &str = "numa-fixture";
 
 /// Chunks of each CPU's warm-up region.
 const WARM_CHUNKS: u64 = 2;
-/// Chunks of each CPU's measured region.
-const REGION_CHUNKS: u64 = 64;
+/// Chunks of each CPU's measured region: 512 chunks, 32 MiB, so seven in
+/// eight of its pages on the CPU's node leave room for two superpage windows of
+/// it opened on the other node by faults a thread of that node received
+/// (services/memmgr/docs/memory-pool.md § Per-CPU caches).
+const REGION_CHUNKS: u64 = 512;
+/// Chunks of the region the fixture fills moving between the nodes' CPUs
+/// ([`STREAM_CHUNKS`]): 4 MiB, which holds a whole 2 MiB-aligned window wherever
+/// its chunk-aligned base lies.
+const WINDOW_REGION_CHUNKS: u64 = 64;
+/// Bytes of a superpage window.
+const WINDOW_LEN: u64 = 2 * 1024 * 1024;
+/// Chunks the fixture touches on one CPU before it moves to the next when it
+/// fills the window region: two, the 32 pages (`WINDOW_MAX`) a fault of a
+/// sequential stream backs once the stream has run two chunks, so each such
+/// fault comes from the next CPU, alternating between the nodes
+/// (services/memmgr/docs/memory-pool.md § Demand faults).
+const STREAM_CHUNKS: usize = 2;
 
 /// Exit code of the fixture: a region's registration failed.
 const FIXTURE_REGION_FAILED: i32 = 10;
@@ -210,6 +234,58 @@ fn parse_region(line: &str) -> Region
     parsed.unwrap_or_else(|| panic!("{PHASE}: unparsable region line {line:?}"))
 }
 
+/// Parse a `numa-window <base hex> <len hex>` line into the first whole
+/// superpage window of the region it names, as a [`Region`] of no CPU.
+fn parse_window(line: &str) -> Region
+{
+    let mut words = line.split_whitespace();
+    let parsed = (|| {
+        if words.next()? != "numa-window"
+        {
+            return None;
+        }
+        let base = u64::from_str_radix(words.next()?, 16).ok()?;
+        let len = u64::from_str_radix(words.next()?, 16).ok()?;
+        let window = base.checked_next_multiple_of(WINDOW_LEN)?;
+        (window.checked_add(WINDOW_LEN)? <= base.checked_add(len)?).then_some(Region {
+            cpu: u64::MAX,
+            base: window,
+            len: WINDOW_LEN,
+        })
+    })();
+    parsed.unwrap_or_else(|| panic!("{PHASE}: unparsable window line {line:?}"))
+}
+
+/// Require every page of `window`, which the fixture filled moving between
+/// the nodes' CPUs ([`STREAM_CHUNKS`]), resident and on one node's frames: a
+/// fault on a reserved chunk of a superpage window takes its part of the
+/// window whatever node receives it, so the window lies whole on the node it
+/// was opened from (services/memmgr/docs/memory-pool.md § Per-CPU caches).
+fn require_window_whole(authority: u64, process: u64, window: &Region, nodes: u64)
+{
+    let pages = window.len / PAGE_SIZE;
+    let counts: Vec<(u64, u64)> = (0..nodes)
+        .map(|node| count_region(authority, process, window, node))
+        .collect();
+    let on_nodes: Vec<u64> = counts.iter().map(|&(_, on_node)| on_node).collect();
+    std::os::seraph::log!(
+        "numa refill window={:#x} pages={pages} on_nodes={on_nodes:?}",
+        window.base
+    );
+    assert!(
+        counts.iter().all(|&(resident, _)| resident == pages),
+        "{PHASE}: the window at {:#x} filled from every node is not resident whole: {counts:?} \
+         (resident, on node) of {pages} pages",
+        window.base
+    );
+    assert!(
+        on_nodes.contains(&pages),
+        "{PHASE}: the window at {:#x} filled from every node lies on more than one node: \
+         {on_nodes:?} of {pages} pages on each node",
+        window.base
+    );
+}
+
 /// One procmgr `QUERY_RESIDENCY` over `authority` for `[va, va + len)` of
 /// `process`, with node word `node_word`.
 fn query(authority: u64, process: u64, va: u64, len: u64, node_word: u64) -> IpcMessage
@@ -293,6 +369,7 @@ fn numa_refill_phase(caps: &Caps)
         .iter()
         .map(|_| parse_region(&fixture.line("numa-region")))
         .collect();
+    let window = parse_window(&fixture.line("numa-window"));
     let ready = fixture.line("numa-ready");
     assert_eq!(
         ready.trim(),
@@ -300,6 +377,7 @@ fn numa_refill_phase(caps: &Caps)
         "{PHASE}: expected numa-ready, got {ready:?}"
     );
     let process = spawned_badge(authority, &before, PHASE);
+    require_window_whole(authority, process, &window, nodes);
 
     for ((node, &cpu), region) in (0..nodes).zip(&cpus).zip(&regions)
     {
@@ -349,6 +427,47 @@ fn numa_refill_phase(caps: &Caps)
 
 // ── The fixture child ────────────────────────────────────────────────────────
 
+/// Pin the main thread to `cpu` and yield, so it runs there from now on.
+/// Exits [`FIXTURE_PIN_FAILED`] when the pin fails.
+fn pin(cpu: u32)
+{
+    let thread = std::os::seraph::thread::current_thread_cap();
+    if syscall::thread_set_affinity(thread, cpu).is_err()
+    {
+        exit(FIXTURE_PIN_FAILED);
+    }
+    std::thread::yield_now();
+}
+
+/// Register a demand region of `chunks` chunks and write one byte to each of
+/// its pages in address order, the main thread pinned to each CPU of `cpus`
+/// in turn for [`STREAM_CHUNKS`] chunks; its base. Exits [`FIXTURE_REGION_FAILED`] when the
+/// registration fails.
+fn touch_moving(cpus: &[u32], chunks: u64) -> u64
+{
+    let pages = chunks.saturating_mul(CHUNK_PAGES);
+    let Ok(region) = register_demand_paged(pages)
+    else
+    {
+        exit(FIXTURE_REGION_FAILED);
+    };
+    let base = region.va_start();
+    let turns = cpus.iter().flat_map(|&cpu| [cpu; STREAM_CHUNKS]).cycle();
+    for (chunk, cpu) in (0..chunks).zip(turns)
+    {
+        pin(cpu);
+        for page in 0..CHUNK_PAGES
+        {
+            let at = base
+                .saturating_add(chunk.saturating_mul(CHUNK_LEN))
+                .saturating_add(page.saturating_mul(PAGE_SIZE));
+            // SAFETY: as in [`touch_region`].
+            unsafe { std::ptr::write_volatile(at as *mut u8, 1) };
+        }
+    }
+    base
+}
+
 /// Register a demand region of `chunks` chunks and write one byte to each of
 /// its pages in address order; its base. Exits [`FIXTURE_REGION_FAILED`] when
 /// the registration fails.
@@ -374,22 +493,20 @@ fn touch_region(chunks: u64) -> u64
 
 /// Child role: for each CPU of argv[2..], pin the main thread there, touch a
 /// warm-up region, touch a measured region and print its `numa-region` line;
-/// then print `numa-ready`, wait for the end of stdin, and exit 0.
+/// then fill a region moving between those CPUs ([`touch_moving`]) and print its `numa-window` line; then print
+/// `numa-ready`, wait for the end of stdin, and exit 0.
 fn fixture_main() -> !
 {
-    let thread = std::os::seraph::thread::current_thread_cap();
-    for arg in std::env::args().skip(2)
+    let cpus: Vec<u32> = std::env::args()
+        .skip(2)
+        .map(|arg| {
+            arg.parse::<u32>()
+                .unwrap_or_else(|_| exit(FIXTURE_BAD_ARGUMENT))
+        })
+        .collect();
+    for &cpu in &cpus
     {
-        let Ok(cpu) = arg.parse::<u32>()
-        else
-        {
-            exit(FIXTURE_BAD_ARGUMENT);
-        };
-        if syscall::thread_set_affinity(thread, cpu).is_err()
-        {
-            exit(FIXTURE_PIN_FAILED);
-        }
-        std::thread::yield_now();
+        pin(cpu);
         let _ = touch_region(WARM_CHUNKS);
         let base = touch_region(REGION_CHUNKS);
         println!(
@@ -398,6 +515,12 @@ fn fixture_main() -> !
         );
         let _ = std::io::stdout().flush();
     }
+    let base = touch_moving(&cpus, WINDOW_REGION_CHUNKS);
+    println!(
+        "numa-window {base:x} {:x}",
+        WINDOW_REGION_CHUNKS.saturating_mul(CHUNK_LEN)
+    );
+    let _ = std::io::stdout().flush();
     println!("numa-ready");
     let _ = std::io::stdout().flush();
     for line in std::io::stdin().lock().lines()

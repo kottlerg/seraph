@@ -1070,21 +1070,29 @@ the caller's NUMA node first
 a fault goes to a receive thread of the faulting CPU's node whenever one is parked there: its own
 CPU's, or, while that one is busy, another thread of the node. Its frame is then local when that
 node has the memory: a run of the thread's cache, which a refill fills from the node while it holds
-a chunk-sized run, or a run of the node covering the request. Otherwise the frame comes from the
-next node in the thread's order, and, when no node has a covering run, from the largest free run of
-any node. A fault taken by a queued receive thread (one whose CPU's table had no slot left for
+a chunk-sized run, or a run of the node covering the request, but for a fault on a reserved chunk of
+a superpage window, which is backed from the window's node (below). Otherwise the frame comes from
+the next node in the thread's order, and, when no node has a covering run, from the largest free run
+of any node. A fault taken by a queued receive thread (one whose CPU's table had no slot left for
 memmgr's endpoint), or that finds no thread parked on its node, every one of them busy, goes to a
-thread of any node, and is backed in that thread's order. This is a limit of this design, which
-puts no CPU in the fault message.
+thread of any node, and is backed in that thread's order. This is a limit of this design, which puts
+no CPU in the fault message.
 
 A thread's *window class* is the node class its superpage windows take their runs from
 ([Superpage windows](#superpage-windows)): its own node's class when a run of that node has entered
 the pool, else the first node class in its order that has had one, the nearest node with memory
 (`free_pool::FreePool::window_class`). The none class is never a window class: its runs are no
 node's memory, and the RAM the kernel gives memmgr lies in one node. A window is taken from the
-thread's window class alone, so a window never puts its 32 chunks on a node farther than the one a
-refill would use, and a fault takes a reserved chunk's part only of a window of its own thread's
-window class. On a machine of one node every thread's window class is class 0.
+window class of the thread that receives the fault opening it, so a window never puts its 32 chunks
+on a node farther than the one that thread's refill would use. A later fault on a reserved chunk of
+the window takes its part whatever node its receiving thread is on, so the window lies whole on the
+node it was opened from, as one large page would. The receiving thread's node stands for the
+faulting thread's only while that thread stays on one node, and the scheduler places a thread with
+no regard to its node, a reply passing it to the replier's CPU
+([core/kernel/docs/scheduling-internals.md](../../../core/kernel/docs/scheduling-internals.md)
+§ Target CPU selection): a window released on such a fault would keep its filled chunks where they
+are and lose its large leaf, for no locality the thread keeps. On a machine of one node every
+thread's window class is class 0.
 
 Each thread pops from and refills only its own cache; any thread drains them all. Every step is
 made under an exclusive hold of G but a refill's split, which runs with G released on a run no other
@@ -1111,23 +1119,22 @@ places every demand region so, and a region `REGISTER_REGION` registers at anoth
 has chunks that straddle its windows, so no window of it opens or is re-promoted. memmgr takes one
 free run off the pool that holds a 2 MiB-aligned stretch of 512 pages, from the faulting thread's
 window class alone ([Per-CPU caches](#per-cpu-caches)), so the window's 32 chunks lie on the node
-the thread's other chunks come from: the run the pool's search finds for 512 pages when it holds
-an aligned stretch, else the one it finds for 1023 pages, which holds one wherever it starts, at
-most two descents (`FreePool::take_superpage`); the pages before the stretch and after it stay in
-the pool. The
-stretch is the window's run `W`, kept whole under its one cap (`Ledger::reserve_window`): the
-faulting chunk is backed by its part of `W`, a frame record on `W`'s cap at the chunk's offset in it
-(`FrameDesc::window`), which memmgr zeroes, fills and maps by that offset; every other chunk of the
-window becomes `Reserved` on the window's record (`Node::Reserve`), in one walk of the chunk table,
-and the record's mask holds the window's chunks still reserved. The record lives as long as `W`: it
-names `W`'s cap, base, span and class (`ReserveNode::class`), the chunks reserved, and the count of
-chunks a frame record holds on `W`, each such frame record naming the record (`FrameDesc::window`),
-and it is on the pool's chain of windows while a chunk is reserved. A later fault on a reserved
-chunk by a thread of the window's class takes the chunk's part of `W`
-(`Ledger::take_reserved_chunk`): the chunk leaves the mask and is backed with its part through
-the same record path as a run popped from a cache. Neither the open nor a take splits `W`, so a
-window its process fills whole at `NORMAL` is backed by one aligned run under one cap, and the map
-of its last chunk makes it one large leaf.
+that thread's other chunks come from: the run the pool's search finds for 512 pages when it holds an
+aligned stretch, else the one it finds for 1023 pages, which holds one wherever it starts, at most
+two descents (`FreePool::take_superpage`); the pages before the stretch and after it stay in the
+pool. The stretch is the window's run `W`, kept whole under its one cap (`Ledger::reserve_window`):
+the faulting chunk is backed by its part of `W`, a frame record on `W`'s cap at the chunk's offset
+in it (`FrameDesc::window`), which memmgr zeroes, fills and maps by that offset; every other chunk
+of the window becomes `Reserved` on the window's record (`Node::Reserve`), in one walk of the chunk
+table, and the record's mask holds the window's chunks still reserved. The record lives as long as
+`W`: it names `W`'s cap, base and span, the chunks reserved, and the count of chunks a frame record
+holds on `W`, each such frame record naming the record (`FrameDesc::window`), and it is on the
+pool's chain of windows while a chunk is reserved. A later fault on a reserved chunk takes the
+chunk's part of `W`, whatever node the thread that receives it is on
+(`Ledger::take_reserved_chunk`): the chunk leaves the mask and is backed with its part through the
+same record path as a run popped from a cache. Neither the open nor a take splits `W`, so a window
+its process fills whole at `NORMAL` is backed by one aligned run under one cap, and the map of its
+last chunk makes it one large leaf.
 
 The window opens under the fault's exclusive hold of G: the shared path sends a fault that would
 open one to an exclusive hold, read first from the chunks its fault window read, so a fault in a
@@ -1138,20 +1145,18 @@ its frame record from the thread's slot cache (`Ledger::take_reserved_shared`;
 leaves the record, which then reserves no chunk, chained for the next exclusive holder to unchain at
 the end of its turn (`FreePool::prune_filled`), since only an exclusive holder walks or writes the
 pool's chain of windows. A stream's further chunk that is reserved is taken so too, under either
-hold, when its window is of the thread's window class, the stream ending at one of another class,
-and one in the next window, when that window would open, sends the fault to an exclusive hold, which
-opens the window from that chunk ([Demand faults](#demand-faults)), so a stream opens each window it
-crosses. Four faults on a window take the exclusive hold: the one that opens it, one whose stream
-reaches into it while it would open, one on part of a reserved chunk or below `NORMAL`, and one on a
-reserved chunk by a thread of another window class; the last two release it (below). An exclusive
-fault learns whether its chunk is reserved from the chunk's entry it read for its span in the same
-hold (`Ledger::reserved_as_read`). A retry after an undo, which released G in between, reads the
-entry again, and only in a region that has opened a window: a region is marked when its first window
-opens (`RegionNode::windowed`), and the mark stays for the region's life (`Ledger::reserved_at`).
-When the thread's window class holds no aligned stretch, the chain of windows is at its bound with
-none it can release (Bound, below), or the arena cannot hold the window's records or holds its
-record in a slot past the 32 bits a frame record names it in, the fault is backed as any other and
-the window stays as it was.
+hold, and one in the next window, when that window would open, sends the fault to an exclusive hold,
+which opens the window from that chunk ([Demand faults](#demand-faults)), so a stream opens each
+window it crosses. Three faults on a window take the exclusive hold: the one that opens it, one
+whose stream reaches into it while it would open, and one on part of a reserved chunk or below
+`NORMAL`, which releases it (below). An exclusive fault learns whether its chunk is reserved from
+the chunk's entry it read for its span in the same hold (`Ledger::reserved_as_read`). A retry after
+an undo, which released G in between, reads the entry again, and only in a region that has opened a
+window: a region is marked when its first window opens (`RegionNode::windowed`), and the mark stays
+for the region's life (`Ledger::reserved_at`). When the thread's window class holds no aligned
+stretch, the chain of windows is at its bound with none it can release (Bound, below), or the arena
+cannot hold the window's records or holds its record in a slot past the 32 bits a frame record names
+it in, the fault is backed as any other and the window stays as it was.
 
 **Accounting.** A reserved chunk's part of `W` is free: mapped nowhere, charged to no budget node,
 its pages counted in the pool's free pages (`QUERY_POOL_STATUS` `data[3]`) and, as `data[51]`, in
@@ -1196,19 +1201,17 @@ owner, and `W` goes back whole once nothing else holds a part of it. So the chun
 leaves `W`.
 
 **Release.** Every path but the chunk's own fault on the whole chunk releases a window before it
-acts on a reserved chunk of it: a partial fault, a fault by a thread of another window class, which
-is then backed from its own node, and `FILL_REGION` release the chunk's window
+acts on a reserved chunk of it: a partial fault and `FILL_REGION` release the chunk's window
 (`Ledger::release_reserved_chunk`), a demotion as above. A selection that comes up short makes one
-pass over the chain of windows, releasing `RELEASE_WINDOWS` (8) windows at a time, the oldest
-first, and selecting again after each batch, until it is met, no chunk is reserved, or every window
-on the chain has been looked at (`Ledger::select_releasing`), after it drains the caches and before
-it rechecks the
-deferred runs ([Reclamation](#reclamation)), so no reservation fails an allocation, a refill or an
-admission the pool could meet with it released. The window records are chained oldest first, so a
-release reaches the window whose reservations stood longest, the one its process touches least. A
-window whose release stops with a chunk still reserved, a chunk on its run pinned or a split
-refused, moves to the end of the chain and the pass goes on, each window on the chain looked at once
-at most, so one such window never keeps the others' reservations.
+pass over the chain of windows, releasing `RELEASE_WINDOWS` (8) windows at a time, the oldest first,
+and selecting again after each batch, until it is met, no chunk is reserved, or every window on the
+chain has been looked at (`Ledger::select_releasing`), after it drains the caches and before it
+rechecks the deferred runs ([Reclamation](#reclamation)), so no reservation fails an allocation, a
+refill or an admission the pool could meet with it released. The window records are chained oldest
+first, so a release reaches the window whose reservations stood longest, the one its process touches
+least. A window whose release stops with a chunk still reserved, a chunk on its run pinned or a
+split refused, moves to the end of the chain and the pass goes on, each window on the chain looked
+at once at most, so one such window never keeps the others' reservations.
 
 **Bound.** At most `RESERVING_WINDOWS_MAX` (256) windows hold a reserved chunk at once, the length
 of the chain. A fault that would open one more first releases the oldest window it can, as a

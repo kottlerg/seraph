@@ -24,11 +24,15 @@
 //!    almost always, where it cannot switch, and owes the CPU to the peer, so
 //!    the call ends as a continuation at its next piece and its return links
 //!    the unmapper behind the peer. The peer records the time it ran and
-//!    whether the call had returned by then. An attempt is conclusive when the
-//!    call returned more than [`CONCLUSIVE_MS`] after the signal (three
-//!    slices, through [`crate::scaled_bound`]): it passes when the peer ran
-//!    before the call returned, within [`PEER_BOUND_MS`] of the signal (four
-//!    slices and a margin).
+//!    whether the call had returned by then. An attempt shows the call cut
+//!    when the peer ran before the call returned and the call ran on for more
+//!    than [`CUT_GAP_MS`] after the peer ran (one slice, through
+//!    [`crate::scaled_bound`]): it then passes when the peer ran within
+//!    [`PEER_BOUND_MS`] of the signal (four slices and a margin). An attempt
+//!    that does not show the call cut fails when the call returned more than
+//!    [`PEER_BOUND_MS`] after the signal, since the peer then waited past the
+//!    bound for the call's end, and is inconclusive otherwise: the call ended
+//!    inside the bound, so a peer that ran at its end tells nothing.
 //! 2. **Stop** ([`run_stop`]). A stopper pinned to [`SIGNAL_CPU`] above the
 //!    unmapper waits for `STARTED`, calls `SYS_THREAD_STOP` on it, and records
 //!    the time the stop took. The harness reads the stopped unmapper's
@@ -38,18 +42,20 @@
 //!    within [`PEER_BOUND_MS`] of its start. The harness then starts the
 //!    unmapper again, which finishes the call and reports.
 //!
-//! An inconclusive attempt (the call ended inside the peer case's threshold,
-//! or the stop held the unmapper outside its call, so it tells nothing about
-//! the kernel) is made again with the span
-//! doubled, from [`FIRST_SPAN_PAGES`] up to [`MOST_SPAN_PAGES`], and fails
+//! An inconclusive attempt (the peer case's call ended inside the bound
+//! without showing a cut, or the stop held the unmapper outside its call, so
+//! it tells nothing about the kernel) is made again with the span doubled, from [`FIRST_SPAN_PAGES`] up to [`MOST_SPAN_PAGES`], and fails
 //! for want of a conclusive attempt past that. After every attempt the span
 //! must be wholly unmapped ([`AliasSpan::all_unmapped`]): the continued call
 //! re-executed the rest of the span.
 //!
 //! Defect caught: a kernel that runs the unmap to its end with interrupts
-//! masked, or without ending the call at the owed slice or at the stop, keeps
-//! the peer off the CPU until the call returns, so every conclusive attempt of
-//! the peer case fails, and holds a stopped unmapper only at the call's end,
+//! masked, or without ending the call at the owed slice or at the stop, runs
+//! the peer only at the call's end, after which the call runs on only for the
+//! peer's own run and a switch back, far less than [`CUT_GAP_MS`]; so no
+//! attempt of the peer case shows the call cut, and the case fails, at the
+//! first attempt whose call outlasts the bound or for want of a conclusive
+//! attempt, and holds a stopped unmapper only at the call's end,
 //! never at a continuation, so no attempt of the stop case is conclusive and
 //! it fails; and a continuation that does not re-execute the rest of the span
 //! leaves it mapped.
@@ -83,10 +89,12 @@ const SIGNAL_CPU: u32 = 0;
 /// return, applied through [`crate::scaled_bound`]: four RT slices of 10 ms
 /// and a margin.
 const PEER_BOUND_MS: u64 = 60;
-/// The ms the call must run on past the signal for a peer attempt to be
-/// conclusive, applied through [`crate::scaled_bound`]: three RT slices, past
-/// the one slice the peer waits for the unmapper's expiry.
-const CONCLUSIVE_MS: u64 = 30;
+/// The ms the call must run on past the peer's run for a peer attempt to show
+/// the call cut, applied through [`crate::scaled_bound`]: one RT slice. A
+/// kernel that runs the call to its end runs the peer at the call's end, so
+/// the call runs on past it only for the peer's own run and a switch back,
+/// tens of microseconds.
+const CUT_GAP_MS: u64 = 10;
 /// The signaller's and the stopper's wait for the unmapper to start (ms),
 /// applied through [`crate::scaled_bound`].
 const STARTED_TIMEOUT_MS: u64 = 10_000;
@@ -105,7 +113,7 @@ const UNMAPPER: usize = 2;
 
 /// `done` bits.
 const UNMAPPER_DONE: u64 = 1 << 0;
-/// The peer ran, and [`RUN_US`] and [`RAN_BEFORE_RETURN`] are set.
+/// The peer ran, and [`RUN_US`] and [`BEFORE_RETURN`] are set.
 const PEER_RAN: u64 = 1 << 1;
 /// The signaller signalled `wake`.
 const SIGNALLED: u64 = 1 << 2;
@@ -515,13 +523,16 @@ fn judge_peer(bits: u64) -> Result<Attempt, &'static str>
         return Err("mem_unmap_preempt: the unmap failed");
     }
     let bound_us = crate::scaled_bound(PEER_BOUND_MS).saturating_mul(1000);
+    let gap_us = crate::scaled_bound(CUT_GAP_MS).saturating_mul(1000);
     let signal = SIGNAL_US.load(Ordering::Relaxed);
     let returned = RETURNED_US.load(Ordering::Relaxed);
     let ran = RUN_US.load(Ordering::Relaxed);
-    // The call ended inside the threshold: a short span, or one the peer's
-    // slice-expiry wait did not outlast.
-    let threshold_us = crate::scaled_bound(CONCLUSIVE_MS).saturating_mul(1000);
-    if returned <= signal.saturating_add(threshold_us)
+    // The peer ran while the call still had more than a slice of work left:
+    // the call was cut at a piece, not run to its end.
+    let cut = BEFORE_RETURN.load(Ordering::Relaxed) != 0 && returned.saturating_sub(ran) > gap_us;
+    // Not cut, and the call ended inside the bound: a peer that ran at its end
+    // would have run within the bound on any kernel.
+    if !cut && returned <= signal.saturating_add(bound_us)
     {
         crate::log_u64(
             "mem_unmap_preempt: us from the signal to the call's return=",
@@ -530,7 +541,7 @@ fn judge_peer(bits: u64) -> Result<Attempt, &'static str>
         return Ok(Attempt::Inconclusive);
     }
     let waited = ran.saturating_sub(signal);
-    if BEFORE_RETURN.load(Ordering::Relaxed) == 0 || waited > bound_us
+    if !cut || waited > bound_us
     {
         crate::log_u64(
             "mem_unmap_preempt: us from the signal to the peer's run=",

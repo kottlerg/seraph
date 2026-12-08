@@ -2529,10 +2529,11 @@ a second disk at 8192-byte blocks (`--second-disk-block-size 8192`), above virti
 each boot exercises ([storage.md](storage.md) § GPT Role-GUID Discovery,
 [device-management.md](device-management.md) § Relationship to Other Services and § Interrupt
 Delivery), and [xtask/README.md](../xtask/README.md#cargo-xtask-run) gives the options. svctest is
-staged as the canonical cells stage it, and its pass marker passes each boot. Each budget, 900 s, is
-the larger of three times the slowest of these boots on the reference host (the riscv64 8192-byte
-boot, 296 s) and that boot plus 100 s, rounded up to a minute, the rule the boundary budgets above
-follow; a change to these boots' times re-derives it. The boots make the four storage cells (Device
+staged as the canonical cells stage it, and its pass marker passes each boot. Each budget, 1200 s,
+is the larger of three times the slowest of these boots on the reference host (the riscv64 two-node
+boot, 390 s, the slowest of ten at ff19160d7, which took 326 s to 390 s beside other boots on the
+host) and that boot plus 100 s, rounded up to a minute, the rule the boundary budgets above follow;
+a change to these boots' times re-derives it. The boots make the four storage cells (Device
 surfaces above): in the commands below, 4kn is the first `run --runs` boot, second-disk the second,
 shared-line the third (and on riscv64 the fourth), and oversize-block the last, each after the
 `mkdisk` before it; a PR that owes some of the cells runs those boots, and the release host runs run
@@ -2549,23 +2550,23 @@ every PR that changes memmgr.
 # Disk variations, per architecture (clean between architectures):
 cargo xtask build --arch <arch>
 cargo xtask mkdisk --arch <arch> --repack-only --svctest ci --block-size 4096
-cargo xtask run --arch <arch> --runs 1 --timeout 900 \
+cargo xtask run --arch <arch> --runs 1 --timeout 1200 \
     --test-devices
 cargo xtask mkdisk --arch <arch> --repack-only --split-data
-cargo xtask run --arch <arch> --runs 1 --timeout 900 \
+cargo xtask run --arch <arch> --runs 1 --timeout 1200 \
     --second-disk disk-data.img --test-devices
-cargo xtask run --arch <arch> --runs 1 --timeout 900 \
+cargo xtask run --arch <arch> --runs 1 --timeout 1200 \
     --second-disk disk-data.img --second-disk-shared-line --test-devices \
     --require '\[virtio-blk\] interrupt: first delivery on the wired line'
 # riscv64 only: the shared-line boot at two NUMA nodes, which also runs svctest's
 # memmgr_numa_refill phase
-cargo xtask run --arch riscv64 --runs 1 --timeout 900 --cpus 4 --numa-nodes 2 --mem 1024 \
+cargo xtask run --arch riscv64 --runs 1 --timeout 1200 --cpus 4 --numa-nodes 2 --mem 1024 \
     --second-disk disk-data.img --second-disk-shared-line --test-devices \
     --require '\[virtio-blk\] interrupt: first delivery on the wired line' \
     --require '\[svctest\] numa refill nodes=2 local'
 cargo xtask mkdisk --arch <arch> --repack-only
 cp disk.img target/xtask/second-disk.img
-cargo xtask run --arch <arch> --runs 1 --timeout 900 \
+cargo xtask run --arch <arch> --runs 1 --timeout 1200 \
     --second-disk target/xtask/second-disk.img --second-disk-block-size 8192 \
     --test-devices
 ```

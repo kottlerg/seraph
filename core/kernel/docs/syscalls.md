@@ -1922,24 +1922,30 @@ one batch to the next.
 
 Between two batches the call takes the interrupts pending on its CPU and then, when that CPU's
 return work holds a stop, an upcall, or a run-limit fault, or a preemption with a thread queued on
-the CPU that outranks the caller or with a displacement request naming the caller
-([scheduler.md](scheduler.md) § Wake Preemption, A displacement), or when the caller
-is marked to leave the CPU (stopped by
+the CPU that outranks the caller, with a displacement request naming the caller
+([scheduler.md](scheduler.md) § Wake Preemption, A displacement), or with the caller owing the CPU
+for a slice that expired during the call ([scheduler.md](scheduler.md) § Kernel-Mode Preemption
+Points), or when the caller is marked to leave the CPU (stopped by
 `SYS_THREAD_STOP`, held by `SYS_ASPACE_HOLD`, or moved by a hard-affinity change;
 [scheduling-internals.md](scheduling-internals.md) § Return Work), returns the pages zeroed so far;
 the return to user mode that follows switches, stops or delivers, and deschedules a caller marked to
 leave before it runs in user mode again.
 The return work is read only between batches, so every call zeroes at least one batch, and a caller
-that is always outranked still advances. A slice expiry does not end the call: a tick that lands in
-a window between batches refills the slice without rescheduling, as in every preemption-disabled
-window (§ `SYS_THREAD_STOP`, Latency contract). The return switches only to a thread that outranks
-the caller, or, when a displacement names the caller, to the thread the CPU's dispatch takes then:
-for a home pass or a pull, the head of the CPU's front segment, whose threads, the one passed home
-among them, run in the order of their links before the caller, which joins the segment's end; for
-a tick that found a thread at the tail of the fair queue due, the first thread behind the segment
-([scheduler.md](scheduler.md) § Run Queue Structure). Any other thread at the caller's own
-level runs at the caller's first slice expiry with preemption enabled after that refill, a full
-slice later at the least, not when the call returns. A
+that is always outranked still advances. A tick that lands in a window between batches refills an
+expired slice without rescheduling, as in every preemption-disabled window (§ `SYS_THREAD_STOP`,
+Latency contract), and when a thread other than the idle thread is queued on the CPU in the
+caller's run queue or a higher one (for a fair caller, any fair thread, whatever its level) it
+records that the caller owes the CPU, which ends the call at its next batch. The return switches to
+a thread that outranks the caller; when the caller owes an expired slice, to the thread the CPU's
+dispatch takes with the caller at its queue's tail, so every thread of the caller's queue queued at
+the expiry runs before it; or, when a displacement names the
+caller, to the thread the CPU's dispatch takes then: for a home pass or a pull, the head of the
+CPU's front segment, whose threads, the one passed home among them, run in the order of their links
+before the caller, which joins the segment's end; for a tick that found a thread at the tail of the
+fair queue due, the first thread behind the segment ([scheduler.md](scheduler.md) § Run Queue
+Structure). A thread of the caller's own queue therefore runs within the rest of the caller's slice
+and one batch, or, linked just after an expiry, within one more slice and one batch, not when the
+call returns. A
 batch after the first whose checks fail (a split shrank the region, a retype reached the range, the
 handle was revoked or deleted) also ends the call with the count so far, and the next call, starting
 at that batch, returns the error.
@@ -4680,10 +4686,11 @@ intact (see [capability-internals.md](capability-internals.md) § Safe Delegatio
   a `MEM_UNMAP_RECLAIM_PTS` unmap between 2 MiB pieces, without returning early
   ([memory-internals.md](memory-internals.md) § Interrupt Windows of the Mapping Syscalls).
   `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` and `SYS_MEMORY_COPY`, whose length the
-  caller chooses, also return between two of their batches when a thread may outrank the caller or
+  caller chooses, also return between two of their batches when a thread may outrank the caller,
   a displacement names it (a home pass, a pull that keeps a pass, or a tick that finds a tail
-  thread due), with the pages stored so far (§ `SYS_MEMORY_ZERO`, § `SYS_MEMORY_WRITE`,
-  § `SYS_MEMORY_COPY`).
+  thread due), or the caller owes the CPU for a slice that expired during the call with a thread
+  queued in its run queue or a higher one, with the pages stored so far (§ `SYS_MEMORY_ZERO`,
+  § `SYS_MEMORY_WRITE`, § `SYS_MEMORY_COPY`).
 
 - **Blocking syscalls are interruptible.** Any syscall that can block (`SYS_IPC_CALL`,
   `SYS_IPC_RECV`, `SYS_IPC_REPLY_RECV`, `SYS_NOTIFICATION_WAIT`, `SYS_EVENT_RECV`,

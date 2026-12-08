@@ -2505,7 +2505,13 @@ accounts the record offline:
    a chain, whatever path the reads between take (the first round trip's handler takes another):
    its lines are each leg between two consecutive reads of a round, then the total from the
    round's first read to its last, each taking the last `n` rounds' spans of its leg. Windows
-   that read as a chain and divide no way as one are divided as loops of one window each.
+   that read as a chain and divide no way as one are divided as loops of one window each. A
+   benchmark that keeps only some of its loop's windows is accounted only when its line names
+   the rule as a threshold: a threshold row
+   ([shared/bench/README.md § Threshold rows](../shared/bench/README.md#threshold-rows)), whose
+   extra `threshold=` is the value its kept windows exceed. Such a line takes a run of one site
+   alone. Its samples are the last `n` windows of the run whose sample exceeds the threshold,
+   and the run's other windows are untimed. Any other rule of keeping windows divides no way.
 3. **Checks.** Each window of a gated line (`bench-check`'s gating rows of the icount mode)
    must retire exactly its sample: its instructions, less the attempts the counter did not
    count. Its p50 must lie within the gate's band of the reference count. The account takes the

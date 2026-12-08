@@ -39,6 +39,11 @@ pub const TAG: &str = "bench";
 /// line reports a halt, or none of this extra, fails `bench-check`.
 pub const IDLE_HALTS: &str = "idle_halts";
 
+/// The extra of a threshold row (README.md § Threshold rows): its samples
+/// are the last `n` windows of its loop whose count exceeds this value, the
+/// loop's other windows untimed.
+pub const THRESHOLD_KEY: &str = "threshold";
+
 /// The keys of the fixed columns, in line order. No variant parameter or
 /// extra may take one.
 pub const RESERVED_KEYS: [&str; 9] = [

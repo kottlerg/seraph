@@ -535,11 +535,12 @@ is not a stall to the all-idle detector.
 Cycle-accurate benchmarks, read through [shared/bench](../../shared/bench/README.md)'s
 `Counters`: `rdtsc` on x86-64, `csrr cycle` on RISC-V. Each kernel surface measured has its own
 file under `bench/` (a file may hold several benchmarks), mirroring `unit/`'s one-file-per-surface
-rule (`bench/{null,ipc,notification,cap,mm,fault,thread,event,wait_set,tlb}.rs`), and the
+rule (`bench/{null,ipc,notification,cap,mm,fault,thread,event,wait_set,tlb,timer}.rs`), and the
 counter read's own cost has `bench/counter.rs`. `bench::run_all` pins the harness thread to CPU 0
 for the tier, which the TLB benchmarks' workers leave to it, and hands each benchmark the one
 sample buffer of `MAX_ITERS` (4096) samples: a benchmark runs `bench_iters` iterations, cut to
-that, and records one sample per measured operation.
+that, and records one sample per measured operation (`timer_tick`, a threshold row, one per tick it
+times).
 
 Each benchmark logs one result line, `bench ktest.<name> ...`, in the form
 [shared/bench/README.md § Result line](../../shared/bench/README.md#result-line) specifies,
@@ -574,6 +575,7 @@ benchmark's measured loop
 | `tlb_shootdown_unmap` | `mem_unmap` cost when ktest's aspace is `current` on every CPU (spinners pinned per CPU). Extra `workers`: the spinners that ran |
 | `tlb_shootdown_concurrent` | Every pinned worker is a concurrent `mem_map` + `mem_unmap` initiator, the iterations shared among them; one line per operation, variant `op=map` (a fresh map) and `op=unmap`. Extra `workers`: the initiators that ran |
 | `tlb_reach` | Load latency as the pages touched grow past what the TLBs hold, variant `pages=`: `16`, `64`, `256`, `1024` and `4096`. One pool frame is mapped at every page of the case, so every load reads one word that stays in the data cache and only the translation's cost grows with `pages=`. Each sample is 256 dependent loads, the extra `accesses`, each 509 pages on from the last modulo the count, after one untimed pass over every page: the cycles of one access are a column over `accesses`. Under icount every case counts the same instructions; the line measures the TLB in host mode |
+| `timer_tick` | One tick of the periodic timer taken from user mode: the entry, the timer interrupt's handler and the scheduler tick ([core/kernel/docs/scheduler.md § Timer-Driven Preemption](../kernel/docs/scheduler.md#timer-driven-preemption)), and the return. The harness times windows back to back, each a spin of 16 steps between two counter reads, and keeps those past a threshold of twice the shortest of 1024 calibration windows, the windows a tick fell in, until 128 ticks: a threshold row ([shared/bench/README.md § Threshold rows](../../shared/bench/README.md#threshold-rows)), whose extra `threshold` is that threshold. Each sample holds the spin and its reads too, which the shortest window, half the threshold, measures |
 | `empty_window` | Two counter reads with nothing between them: the offset every other line includes ([docs/testing.md § Benchmarks](../../docs/testing.md#benchmarks-bench-cell)) |
 
 ### Tier I — `arch::run_icount`

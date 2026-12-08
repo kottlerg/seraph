@@ -709,7 +709,7 @@ pub extern "C" fn timer_isr()
     }
     // EOI must be sent before `crate::sched::timer_tick()` (which may switch
     // away) to avoid masking the APIC.
-    interrupts::acknowledge(TIMER_VECTOR as u32);
+    interrupts::eoi();
     // Before the scheduler tick, which may switch away.
     super::ioapic::check_stuck_entries();
     // SAFETY: called from interrupt handler on a valid kernel stack.

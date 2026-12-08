@@ -685,7 +685,8 @@ pub unsafe fn init_bsp_local();
 
 /// Acknowledge / mask / unmask an external interrupt line. On x86-64, `mask` and
 /// `unmask` take a GSI at the I/O APIC, and `acknowledge` writes the local-APIC
-/// EOI and ignores `irq`. On RISC-V, `irq` is an interrupt id, the source
+/// EOI under `IOAPIC_LOCK` and ignores `irq` (the timer and the IPIs send theirs
+/// through `interrupts::eoi`, with no lock). On RISC-V, `irq` is an interrupt id, the source
 /// `irq - gsi_base` of the APLIC domain that implements it: `mask` and
 /// `unmask` clear and set its enable in that domain, `unmask` also pending
 /// again a level-sensitive source still asserted (the APLIC in MSI delivery mode

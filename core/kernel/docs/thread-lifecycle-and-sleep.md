@@ -87,19 +87,20 @@ Each CPU owns one sleep list (`SleepList`, one cache-line-aligned element per CP
 `SLEEP_LISTS` per-CPU slab): a min-heap of tick deadlines (`sched::deadline_heap`) threaded through
 the waiting TCBs' `sleep_node` fields, so it holds one entry per thread and preallocates nothing,
 with its own leaf lock. A TCB is on a list after `sleep_list_add` linked its node with a non-zero
-`sleep_deadline`, on the list of the CPU its `sleep_cpu` names (invariant 1). Each CPU's timer
-tick pops its own list's expired minimum entries under that list's lock, at most
-`SLEEP_WAKE_BATCH` (64) of them, releases the lock, and resolves each popped entry: at the pop for a
-plain sleep (`sys_thread_sleep`, which has no source), and through the park cancel
-(`cancel_for_timeout`) for every timed IPC park (an endpoint call or receive, a wait-set wait, a
-notification wait, an event-queue receive). Entries past the batch stay listed, expired, and the
-CPU's next ticks pop them, earliest first. A timed IPC park whose source stays busy is carried to a
-later tick of the CPU that popped it (invariant 6), and each tick retries at most
-`CARRY_RETRIES_PER_TICK` (64) of that CPU's carried expiries besides its pop. So a tick masks
-interrupts for at most `2 * SLEEP_WAKE_BATCH` expiries, whatever the number of deadlines callers
-set to expire together and however many expiries are carried, and a due wake waits one tick of its
-list's CPU for each full batch ahead of it on that list in deadline order; carried expiries take no
-part of the batch.
+`sleep_deadline`, on the list of the CPU its `sleep_cpu` names (invariant 1). Each CPU's timer tick
+pops its own list's expired minimum entries under that list's lock, at most `SLEEP_WAKE_BATCH` (64)
+of them, releases the lock, and resolves each popped entry: at the pop for a plain sleep
+(`sys_thread_sleep`, which has no source), and through the park cancel (`cancel_for_timeout`) for
+every timed IPC park (an endpoint call or receive, a wait-set wait, a notification wait, an
+event-queue receive). Entries past the batch stay listed, expired, and the CPU's next ticks pop
+them, earliest first. A timed IPC park whose source stays busy is carried to a later tick of the CPU
+whose carry queue holds the thread: the one that popped it, or another CPU whose queue already held
+the thread (invariant 6). Each tick, before its pop, retries at most `CARRY_RETRIES_PER_TICK` (64)
+of that CPU's carried expiries, one of them, the one carried longest, through its source lock's
+ticket queue. So a tick masks interrupts for at most `2 * SLEEP_WAKE_BATCH` expiries and one wait in
+a source lock's ticket queue, whatever the number of deadlines callers set to expire together and
+however many expiries are carried, and carried expiries take no part of the batch. What a timed wake
+waits for, from its deadline to the timer's wake, is stated once, in § Timed-Wake Delay below.
 
 The lists are per CPU so that no sleep, wake or expiry serialises every CPU on one lock: the common
 case, a thread that sleeps and expires on its own CPU, touches only that CPU's lines, and a remote
@@ -107,8 +108,8 @@ claim of a timed waiter takes the one list lock its `sleep_cpu` names, contended
 claimers of that CPU's sleepers. Each list records its earliest key (`SleepList::earliest`, written
 under its lock after every change), which its CPU's tick reads without the lock, skipping the pop
 while it is ahead of the current tick. Deadlines stay on the one global clock (`current_tick`), and
-every CPU ticks at the same rate, so a sleep ends at the first tick at or after its deadline of its
-list's CPU, at the resolution of a single list. The pop costs one heap operation per expired entry,
+every CPU ticks at the same rate, so a deadline is resolved by the ticks of its list's CPU at the
+resolution of a single list. The pop costs one heap operation per expired entry,
 not a scan of every entry.
 
 **Invariants the sleep list MUST hold:**
@@ -154,20 +155,35 @@ not a scan of every entry.
    every park it does not refuse as cancelled: a sleep never fails for room, and a timed wait never
    times out before its deadline.
 
-5. **Each CPU expires its own list.** Every CPU's `timer_tick` calls `sleep_check_wakeups` on
-   its own list, before it takes its scheduler lock. A CPU stuck in an interrupt-disabled critical
-   section delays the timeout wakes of the entries its own sleepers listed, and no other CPU's.
+5. **Each CPU expires its own list and retries its own carry queue.** Every CPU's `timer_tick`
+   calls `sleep_check_wakeups` on its own list, before it takes its scheduler lock. A CPU stuck in
+   an interrupt-disabled critical section, or halted, delays the expiry of the entries on its own
+   list and the retries of the threads in its own carry queue, which can hold a park another CPU
+   popped and merged there (invariant 6). Another CPU's tick takes some locks with a blocking
+   acquisition, and while the stuck or halted CPU holds one of them that tick spins on it, with
+   interrupts masked, and stops: every expiry, retry and wake that CPU's tick owes waits, not only
+   the one that needs the lock. Those locks are the CPU's own sleep-list lock (the pop); an expired
+   thread's `sched_lock` (the cancel's holds, and each try of `ipc::lock_bound_source_bounded`);
+   the source lock of the carried expiry the retry round waits for (`ipc::lock_bound_source`); a
+   woken thread's `sched_lock` and the run-queue lock of the CPU the wake links it on, which can be
+   any CPU (`enqueue_and_wake`); the CPU's own run-queue lock and its running thread's
+   `sched_lock` (the tick's accounting); the kernel log's binding lock, its reader's notification
+   lock and the lock of a wait set holding that notification, with the woken reader's locks above
+   (`klog::tick`), and, on the bootstrap CPU, the log's lock and the console's (its stall check);
+   and, when the tick reschedules, the run-queue locks and the tag pool's lock `schedule()` takes.
+   A source lock the stuck CPU holds otherwise fails only the tries on that source, so the parks on
+   it stay carried, the one a retry round waits for stopping its CPU's tick as above.
 
-6. **Snapshot-then-claim arbitration.** A CPU's tick pops the entries of its list whose deadline has
-   passed, up to its batch, under its list's lock, appending each entry's snapshot `(tcb,
-   ipc_state, park_seq)` to its list's batch (`SleepList::batch`) and clearing its `sleep_deadline`
-   with a `swap` (debug-asserted non-zero and equal to the node's key, invariant 3); it releases the
-   lock, retries its carried expiries (below), then resolves the batch in order. A list's batch and
-   carry queue are reached only by its own CPU's non-reentrant timer path. Two CPUs' batches can
-   hold one thread at once (a claimer takes the thread after one CPU's pop, and the thread parks
-   again and is popped on another CPU), so no batch or queue state but the carry link lives in the
-   TCB. A snapshot holds no source
-   pointer, so a thread's carried park and a later popped one never touch each other:
+6. **Snapshot-then-claim arbitration.** A CPU's tick retries its carried expiries (below), then pops
+   the entries of its list whose deadline has passed, up to its batch, under its list's lock,
+   appending each entry's snapshot `(tcb, ipc_state, park_seq)` to its list's batch
+   (`SleepList::batch`) and clearing its `sleep_deadline` with a `swap` (debug-asserted non-zero and
+   equal to the node's key, invariant 3); it releases the lock, then resolves the batch in order. A
+   list's batch and carry queue are reached only by its own CPU's non-reentrant timer path. Two
+   CPUs' batches can hold one thread at once (a claimer takes the thread after one CPU's pop, and
+   the thread parks again and is popped on another CPU), so no batch or queue state but the carry
+   link lives in the TCB. A snapshot holds no source pointer, so a thread's carried park and a later
+   popped one never touch each other:
    - `None` (plain sleep): claimed at the pop — `wake_in_flight = 1` under the list's lock — since
      no other waker competes, and woken in the same tick.
    - `BlockedOnNotification` / `BlockedOnEventQueue` / `BlockedOnSend` / `BlockedOnRecv` /
@@ -196,29 +212,41 @@ not a scan of every entry.
 
    The tick holds interrupts disabled, and the cancel's source lock is taken under the TCB's
    `sched_lock`, against the lock order. A syscall-context cancel takes a ticket on it and waits for
-   its turn with the `sched_lock` released (`ipc::lock_bound_source`); the tick must not queue
-   behind the source's holders, so the timer's cancel only try-locks it
-   (`ipc::lock_bound_source_bounded`), and a try-lock fails whenever any ticket on the source is
-   outstanding. The timer's cancel therefore tries at most `TIMER_SOURCE_TRIES` (8) times. The
-   cancel's second pass, after a send park's rebind to its reply park, claims only a reply park,
-   which takes no source lock, so one expiry makes at most those tries per tick. When every try
-   meets a busy source it claims nothing (`CancelOutcome::Contended`), and the expiry is carried,
-   still popped and pinned (invariant 9), in the carry queue of the CPU that popped it
-   (`SleepList::carry`, `sched::expiry_carry`), a FIFO linked through the TCB's `expiry_carry`, so
-   it has no capacity to fill. Each tick, after its pop and before resolving the batch, retries at
-   most `CARRY_RETRIES_PER_TICK` (64) carried expiries from its queue's head and puts one still
-   contended back at its tail, so a carried expiry is retried within `ceil(n / 64)` ticks of its
-   last try, `n` being the queue's length, and carried expiries never displace new pops.
+   its turn with the `sched_lock` released (`ipc::lock_bound_source`). The tick must not queue
+   behind a source's holders for every expiry it resolves, so the timer's cancel of a popped expiry
+   only try-locks it (`ipc::lock_bound_source_bounded`, `ExpiryLock::Tries`), and a try-lock fails
+   whenever any ticket on the source is outstanding. Such a cancel tries at most
+   `TIMER_SOURCE_TRIES` (8) times. The cancel's second pass, after a send park's rebind to its reply
+   park, claims only a reply park, which takes no source lock, so one expiry reaches a source once
+   per tick. When every try meets a busy source it claims nothing (`CancelOutcome::Contended`), and
+   the expiry is carried, still popped and pinned (invariant 9), in the carry queue of the CPU that
+   popped it (`SleepList::carry`, `sched::expiry_carry`), a FIFO linked through the TCB's
+   `expiry_carry`, so it has no capacity to fill, or merged into another CPU's queue that already
+   holds the thread (below). A queue keeps the order in which its threads were linked. Each tick,
+   before its pop, runs one retry round over at most `CARRY_RETRIES_PER_TICK` (64) of its carried
+   expiries (`CarryQueue::retry_round`). The round's first retry, of the queue's head, the thread
+   linked longest, cancels through `ipc::lock_bound_source` (`ExpiryLock::Ticket`), as a stop
+   does: it waits in the source lock's ticket queue, behind at most one hold per other CPU, and
+   never ends `Contended`, so the head leaves the queue in that tick. The round then retries at
+   most 63 others with the tries, going on from where the last round's tries stopped, and puts one
+   still contended back in its place. So a thread is resolved within `k + 1` ticks of its queue's
+   CPU after it was linked there, `k` being the threads linked ahead of it then, and tried within
+   `ceil(n / 63)` of those ticks of its last try, `n` being the queue's length; a park whose source
+   is free is resolved at its first try. The round runs before the pop, so the tick waits with no
+   lock and no plain sleeper's `wake_in_flight` claim held, and no holder of a source lock waits
+   for anything the waiting tick holds
+   ([scheduling-internals.md § Lock Hierarchy](scheduling-internals.md#lock-hierarchy), rule 7).
 
    The TCB has one carry link, and two CPUs can carry one thread (each popped one of its parks), so
    its carry word (`expiry_carry.word`, `sleep_home::CarryWord`) arbitrates the link: a queued bit,
    and the carried park's snapshot (its `ipc_state` code and `park_seq`). A carry CASes the word
    (`sleep_home::carry_join`): a word not queued is claimed with this expiry's snapshot, and the TCB
-   is linked at the tail of this CPU's queue, which then holds the pin; a queued word, on this CPU's
+   is linked into this CPU's queue, which then holds the pin: at its tail after a pop, back in its
+   place after a retry; a queued word, on this CPU's
    queue or another's, is merged, keeping the later park (`park_seq` by wrapping comparison), and
    this expiry's pin is dropped, the TCB staying pinned by the queued one. The earlier park is no
    longer the thread's (a thread is in one park at a time), so its retry could only lose. A retry
-   pops the TCB from its queue and then takes the word's snapshot and clears the word in one
+   unlinks the TCB from its queue and then takes the word's snapshot and clears the word in one
    `swap` (AcqRel), so a merge made before the swap is retried, and a carry after it claims the link
    anew; the Release of that swap orders the queue's last write of the link before the next
    claimer's. The `sleep_home` Kani model checks, on two CPUs over every interleaving of pop,
@@ -227,10 +255,11 @@ not a scan of every entry.
    A carried park is not listed again: a popped park stays unlisted until it is resolved, so the
    claimers' lock-free read of a 0 deadline and the reply rebind's rule above still hold. A retry
    that finds the binding moved loses, and the park's claimant owns the episode. One tick's work is
-   so bounded whatever userspace does to a source. The queue is one FIFO per CPU for every source,
-   so a source that userspace keeps busy, through the parks it carries, delays the retry of other
-   sources' carried parks on the same CPU, by at most `ceil(n / 64)` ticks each; it never delays a
-   new pop.
+   so bounded whatever userspace does to a source: 64 retries, one of them a ticket wait. The queue
+   is one FIFO per CPU for every source, so the bound of a carried park is linear in the parks
+   carried ahead of it on its CPU, which a holder of many threads with timed parks on sources it
+   keeps busy can raise; a park whose source is free is still resolved at its first try, within
+   `ceil(n / 63)` ticks, and carried parks take no part of the batch.
 
 7. **Every waiter claim removes the entry under the source lock.** A notification or event queue
    keeps its blocked threads in a FIFO (`WaitQueue`, as a wait set does), and a waiter is
@@ -291,6 +320,30 @@ not a scan of every entry.
    free once their drain is done and the lock is taken once more, which waits out every ticket a
    syscall-context canceller took on it while a binding still named it
    (`ipc::wait_out_bound_tickets`).
+
+### Timed-Wake Delay
+
+The delay from a timed park's deadline to the timer's wake of it is the sum of the terms below.
+`c` is the CPU whose list holds the entry (the thread's `sleep_cpu`), and `q` the CPU whose carry
+queue holds the thread once its park is carried (invariant 6). The wake then runs as any cross-CPU
+wake does, within the terms of [scheduler.md § Wake Preemption](scheduler.md#wake-preemption),
+"Latency bound". The terms are stated here only; other documents cite this subsection.
+
+| Term | CPU | Bound |
+|---|---|---|
+| The parker's own path from its deadline to its listing, when the listing comes later: a syscall takes its deadline before it reaches the source and lists the entry once it has parked (`arm_timed_park` behind its ticket on the source lock, or `sleep_list_add` in a rendezvous call's bind) | The parker's | Its path from the deadline to the add, the source lock's holders ahead of its ticket among it ([scheduling-internals.md § Lock Hierarchy](scheduling-internals.md#lock-hierarchy)); none when the entry is listed before the deadline |
+| The rounding of the later of the deadline and the listing to the CPU's next tick | `c` | One tick |
+| The CPU's interval with interrupts masked, which holds its tick off, and the tick's work before the pop (`timer_tick`: the watchdog dump's one registry batch, the kernel log reader's signal) | `c` | That interval ([scheduling-internals.md § Lock Hierarchy](scheduling-internals.md#lock-hierarchy) and the length of the syscall the CPU is in), and the fixed work of one tick |
+| The holders of the list's lock ahead of the pop: a parker's add, a claimer's or canceller's remove, a reply rebind, the watchdog's sleep-list dump | `c` | One hold per CPU waiting before it: a heap operation, a binding write, or the dump's walk of at most its limit of entries |
+| The full batches of due entries ahead: a tick pops at most `SLEEP_WAKE_BATCH` (64) entries, earliest deadline first, and leaves the rest listed | `c` | One tick for each full 64 due entries keyed at or before the deadline, bounded only by how many are due |
+| The retry round the tick runs before its pop, then the entries ahead of this one in the batch | `c` | At most `CARRY_RETRIES_PER_TICK` (64) retries, one of them a wait in its source lock's ticket queue behind at most one hold per other CPU, and 63 resolves, each the claim below and a wake |
+| The expiry's claim: a plain sleep is claimed at the pop; a timed IPC park is cancelled through the thread's `sched_lock` and at most `TIMER_SOURCE_TRIES` (8) try-locks of its source, a call's reply park through its server's `reply_tcb` with no try-lock | `c` | The `sched_lock` holds (Lock Hierarchy) and 8 try-locks; the claim of a popped park never waits on a source lock |
+| The carry, when every try met a busy source: the thread is linked at the tail of the CPU's carry queue, or, when another CPU's queue already holds it (an earlier park of the thread carried there), the park is merged into that queue, which then retries it | `c` | One compare-exchange of the carry word, repeated only after another CPU's merge or retry |
+| The retries: the queue's CPU tries the thread within `ceil(n / 63)` of its ticks of its link or its last try, `n` being the queue's length, a try being the claim above, and a try that meets a busy source on every try-lock puts the park back in its place; once the thread is the queue's head, the next round's first retry claims it through the source lock's ticket queue (`ipc::lock_bound_source`), behind at most one hold per other CPU; each tick with that CPU's masked interval, tick work and the retries ahead of the thread | `q` | Within `k + 1` ticks of `q` after the link, `k` being the threads linked ahead of it then, so linear in the parks carried ahead of it, which a holder of many timed parks on sources it keeps busy can raise; a park whose source is free resolves at its first try, within `ceil(n / 63)` ticks |
+
+A plain sleep, and a timed IPC park claimed in the tick that pops it, wait for the first seven
+terms, the first on the parker's CPU and the rest on `c`. A carried park adds the last two, on the
+CPU whose queue holds the thread: `c`, unless the carry merged the park into another CPU's queue.
 
 ---
 
@@ -830,7 +883,7 @@ invariants common with the global wake protocol (`non_empty`, `context_saved`,
 | `tcb.sleep_deadline` (`AtomicU64`) | Relaxed store of the deadline by the parker (`arm_sleep_deadline`, after its `sleep_cpu`) before `sleep_list_add` (plain sleep: before the park commit; timed IPC wait: under the source lock; a receive parked in its CPU's parked-receiver slot: under no lock, before it publishes the record, whose claim clears it; a rendezvous `SYS_IPC_CALL`: in its bind, under ep.lock or, on the local claim of a slot-parked receiver, no lock, before its Release publish of the server's `reply_tcb`, which carries it to every claimant of that binding, Sleep List Invariant 8); `swap` of 0 only under the lock of the list its `sleep_cpu` names (the timer pop's Release `swap`, `sleep_list_remove`'s Relaxed `swap`), except a parker's own rollback of a deadline it never listed | Relaxed loads under its list's lock (pop, add, remove — the load-bearing observations); Acquire loads under the source lock or the caller's `sched_lock` (`ipc::cancel_timed_entry` and the reply rebind's check, Sleep List Invariants 6 and 7), so a 0 the pop stored orders the pop's binding snapshot before the reader's writes to the binding; Relaxed loads by the softlockup watchdog (diagnostic) under a try-locked list lock (sleep-list dump) or the thread's try-locked `sched_lock` (owed-wake scan, registry dump) | The locks order every load-bearing access; the atomic type makes the prechecks, which race the pop's clear, well defined, and the pop's Release clear pairs with their Acquire. A precheck that reads a stale non-zero value calls a `sleep_list_remove` that finds nothing. |
 | `tcb.park_seq` (`AtomicU32`) | Relaxed write under `(*tcb).sched_lock` by every commit that publishes a `Blocked` binding: `commit_blocked_under_local_lock` advances it to the next even value, `commit_reply_rebind_under_local_lock` sets its low bit, so the send and reply parks of one call share a `call_episode` (Sleep List Invariant 6); the IPC parks commit under their source lock too | Relaxed loads: under `(*tcb).sched_lock` (`commit_cancelling_park`'s snapshot, the commit's re-read inside its lock hold, and `cancel_ipc_block`'s source-arm claim gate in all five source arms, `ipc::lock_bound_source`, Lock Hierarchy rule 7 of scheduling-internals.md, and a fault-handler binder's snapshot and queued-arm claim gate, `ipc::fault::redeliver_in_flight`); under its list's lock (the timer pop's snapshot, while the popped park is still committed) | Each reader holds a lock that orders it against the writes it compares: `sched_lock` for the stop protocol (`commit_cancelling_park`, and `cancel_ipc_block`'s entry snapshot and its source-arm gate, which re-reads the binding under `sched_lock` before it takes its ticket on the source lock, and again under both locks when that ticket was not served at once), and for the timer's expiry, whose `cancel_for_timeout` re-reads it under `sched_lock` the same way before it compares it with the pop's snapshot (Sleep List Invariant 6). |
 | `tcb.expiry_pins` (`AtomicU32`) | Relaxed `fetch_add` under its list's lock by the pop of a timed IPC park, before its Release clear of `sleep_deadline`; Release `fetch_sub` by the expiry after its last access to the TCB, in whichever tick resolves it, or by the carry that merges into a queued thread's carry word | Acquire loads by `expiry_pins_wait` (the Thread dealloc, after its entry removal) | The pop's increment precedes its Release clear of the deadline under the lock, and the dealloc's removal reads that deadline or takes that lock after the pop, so the dealloc sees every pin taken before the removal; the Release/Acquire pair orders the expiry's last access to the TCB before the free (Sleep List Invariant 9). |
-| `tcb.expiry_carry.word` (`AtomicU64`) | AcqRel `compare_exchange` by a CPU's carry (`carry_expiry`: a claim of the link with the snapshot, or a merge keeping the later park); AcqRel `swap` to idle by the retry that popped the TCB from its queue (`retry_carried`) | Acquire load before the carry's exchange; the retry's `swap` | A claim's Acquire orders the previous queue's last write of the link (before its retry's Release swap) before this queue's writes, so one link is written by one queue at a time; a merge's Release publishes its snapshot to the retry's Acquire swap, so a merge before the swap is the park retried (Sleep List Invariant 6). |
+| `tcb.expiry_carry.word` (`AtomicU64`) | AcqRel `compare_exchange` by a CPU's carry (`carry_expiry`: a claim of the link with the snapshot, or a merge keeping the later park); AcqRel `swap` to idle by the retry that unlinked the TCB from its queue (`retry_carried`) | Acquire load before the carry's exchange; the retry's `swap` | A claim's Acquire orders the previous queue's last write of the link (before its retry's Release swap) before this queue's writes, so one link is written by one queue at a time; a merge's Release publishes its snapshot to the retry's Acquire swap, so a merge before the swap is the park retried (Sleep List Invariant 6). |
 | `tcb.expiry_carry.next` (plain field) | The timer path of the CPU whose carry claimed the word (`CarryQueue::push_back`, `pop_front`) | The same path | Only the claimer of the word writes the link, until its retry's swap releases it; that path is non-reentrant on one CPU, and a queued TCB holds an expiry pin, whose Release drop follows the path's last access, so the TCB is not freed under it (Sleep List Invariant 9). |
 | `tcb.state` (enum, plain field) | non-atomic store under the TCB's own `(*tcb).sched_lock`, except `sched::enter`'s boot dispatch of init, which holds no lock (no other thread exists yet, and the idle APs reach CPU 0's scheduler only through the load balancer, which never touches init's `state`): alone in `commit_blocked_under_local_lock`, `commit_suspended_start`, `enqueue_and_wake`, `enqueue_ready_thread`, and `schedule()`'s requeue and dispatch flips; held outer of one CPU's scheduler.lock in `commit_resident` (behind `commit_state`, `commit_start`, `commit_cancelling_park`, the commit `dealloc_object(Thread)` runs, and `exit_current`), and of every CPU's in its fallback `commit_all_locks` | under `(*tcb).sched_lock` (dispatch flip, commits, wakes); `schedule()`'s dequeue skip-loop confirms `Stopped`/`Exited` under a CPU's run-queue lock, and `sys_thread_stop`'s drain spin under the target's `sched_lock`; unlocked non-atomic loads that race the stores: the lifecycle syscalls' prechecks (`sys_thread_start`, `sys_thread_stop`), each re-decided under the commit; the other unlocked reads are the exceptions [scheduling-internals.md § Cross-CPU TCB Ownership](scheduling-internals.md#cross-cpu-tcb-ownership) lists | The state field is in the Scheduling field group per [scheduling-internals.md § Cross-CPU TCB Ownership](scheduling-internals.md#cross-cpu-tcb-ownership). `(*tcb).sched_lock` serializes every store after boot. The additional hold of the resident CPU's scheduler lock on the `Stopped`/`Exited` writes of a thread a run queue may link (every one but `commit_suspended_start`'s, whose `Created` target no queue links and which takes no CPU lock) is what makes those states visible to that CPU's run-queue-locked skip check. |
 | `tcb.priority` (u8, plain field) | non-atomic store by `sys_thread_set_priority` under `(*tcb).sched_lock` | non-atomic loads, each under the TCB's own `(*tcb).sched_lock`: `commit_state` (sched_lock held outer of its resident-CPU hold) and the `commit_resident` body behind it, which `commit_cancelling_park` runs for `dealloc_object(Thread)`, `migrate_ready_thread`, `enqueue_and_wake`, `enqueue_ready_thread`, `schedule()`'s requeue arm, `schedule()`'s deferred-dispatch re-link and dispatch flip (under `next.sched_lock`), its same-thread re-mark (under `current.sched_lock`), and the wake preemption's re-record of a stale level (`sched::preempt_outranked`, under the running thread's), the last three recording the running level in `PerCpuScheduler::current_level`, and `sched::wake_passing`'s reservation of a passed thread, whose read the direct switch to it records as the dispatch's first level (`PerCpuScheduler::record_direct_pass`, under the CPU's run-queue lock), which the dispatch flip replaces; `sched::enter`'s boot dispatch of init reads it holding no lock (no other thread exists yet); `select_target_cpu`'s synchronous and RT rules read it without the lock as placement hints ([scheduling-internals.md § Cross-CPU TCB Ownership](scheduling-internals.md#cross-cpu-tcb-ownership)), and so do the turn's moves (`turn::lend_turn_out`, `turn::lend_and_take_turn`, `turn::take_turn`) and the reply wake's rank tests (`wake_replied`, `reply_to_fault`), the running thread's own level and a pinned caller's, which a level changed meanwhile only makes stale until the tick cuts the turn to it (`turn::cut_to_level`) | `(*tcb).sched_lock` is the serializer: every writer and every functional reader of this field after boot holds it, save the placement and turn hints, which `enqueue_and_wake` re-reads under it for the link; the softlockup watchdog's dump reads it under that lock too, try-locked. `timer_tick` and the wake preemption's `PerCpuScheduler::outranked` do not read it: they take the running thread's level from `PerCpuScheduler::current_level` and its `outranking` mask. A priority change of a `Running` thread marks the level its CPU recorded stale under this lock, and that CPU re-records it from this field, under this lock, at its first return to user mode with a thread queued (`sched::preempt_outranked`), or at the thread's next dispatch; its class, its rank and, from the first tick after, its slice follow that record ([scheduler.md](scheduler.md#wake-preemption) § Wake Preemption). `schedule()`'s dequeue and validation of `next`, before it takes `next.sched_lock`, deliberately does NOT read `(*next).priority` (it would race the store); it dispatches by run-queue index, which `dequeue_highest` already validated. After the store, `sys_thread_set_priority` relocates the Ready TCB's queue entry to the new priority (`relocate_ready_priority`, under the run-queue lock); the brief link-at-old / `priority`-new window inside the `sched_lock` region is benign because consumers dispatch by queue index, not by this field. |
@@ -1306,4 +1359,5 @@ the hold or the release holds two CPU locks otherwise, and none scans the CPUs.
 [Capability Model](../../../docs/capability-model.md),
 [Fault Handling](../../../docs/fault-handling.md),
 [Process Lifecycle](../../../docs/process-lifecycle.md)
+
 

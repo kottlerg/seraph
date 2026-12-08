@@ -1584,36 +1584,34 @@ preemption-disabled window declines keeps the request and posts `PREEMPT` again.
 ends its call between batches for a request as it does for an outranking thread
 (`syscall::mem::store_stop`).
 
-**Latency bound.** A cross-CPU wake of an RT thread onto a CPU whose running thread it outranks
-runs within the waker's release of the thread's `sched_lock` and of the target's run-queue lock,
-the wake IPI's delivery, the target's longest interval with interrupts masked or preemption
-disabled (bounded by
-[scheduling-internals.md § Lock Hierarchy](scheduling-internals.md#lock-hierarchy) and by the
-length of the syscall the target is in), and `schedule()` with its switch; there is no tick term.
-A self-wake runs at the waker's syscall or interrupt exit. A timed wake adds the rounding of its
-deadline to CPU 0's next tick (at most one tick), CPU 0's own interval with interrupts masked,
-and the sleep batch's claims ahead of it
-([thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md#sleep-list-invariants) § Sleep List
-Invariants, invariant 6). The bound holds for the CPU the wake's placement chose, which for an RT
-thread is one it outranks whenever an eligible CPU of the placement's window runs and queues only
-lower levels (§ Thread Assignment), the window holding every CPU in a boot of up to 128 CPUs
-(§ Load Balancing, "Scan windows"). An RT wake is placed behind a running thread of its own or a
-higher level when every eligible CPU of that window runs or queues such a thread, when hard
-affinity, the save-window pin or a synchronous wake's guard places it, and when the levels its
-placement sampled went stale before its link (two wakes placed on one CPU at once). An unpinned
-thread so waiting, or one left waiting when another CPU's dispatch lowers that CPU's level, is
-moved by the RT push of the CPU it waits on (§ Load Balancing, "RT push") to a CPU whose running and
-queued threads it outranks, where the pull's wake preempts as above: within one tick of the CPU it
-waits on in a boot of up to 129 CPUs, and within ceil((n - 1) / 128) such ticks in a boot of n CPUs
-above that (64 at the 8192 of `MAX_CPUS`). Each push that a contended try-lock defers, or that the
-re-check under the locks refuses (a thread linked on the target, a higher level a dispatch there
-recorded, or a level that a priority change of its running thread raised and the target recorded
-again, since the push read its ranks), adds one tick; each push that such a dispatch or record on
-the target overtakes adds that bound again, on the target; each movable waiting thread that the
-CPU's pushes take ahead of it adds one tick, since a tick pushes one thread; and a priority change
-of the thread it waits behind adds one. A thread waits for the higher one to block, yield or expire
-only while no CPU it may run on runs and queues only lower levels: when every such CPU runs or
-queues its level or above, or when hard affinity pins it.
+**Latency bound.** A cross-CPU wake of an RT thread onto a CPU whose running thread it outranks runs
+within the waker's release of the thread's `sched_lock` and of the target's run-queue lock, the wake
+IPI's delivery, the target's longest interval with interrupts masked or preemption disabled (bounded
+by [scheduling-internals.md § Lock Hierarchy](scheduling-internals.md#lock-hierarchy) and by the
+length of the syscall the target is in), and `schedule()` with its switch; there is no tick term. A
+self-wake runs at the waker's syscall or interrupt exit. A timed wake adds the delay from its
+deadline to the timer's wake, which [thread-lifecycle-and-sleep.md § Timed-Wake
+Delay](thread-lifecycle-and-sleep.md#timed-wake-delay) states term by term, among them a carried
+park's retries, bounded by the parks carried ahead of it on its CPU. The bound holds
+for the CPU the wake's placement chose, which for an RT thread is one it outranks whenever an
+eligible CPU of the placement's window runs and queues only lower levels (§ Thread Assignment), the
+window holding every CPU in a boot of up to 128 CPUs (§ Load Balancing, "Scan windows"). An RT wake
+is placed behind a running thread of its own or a higher level when every eligible CPU of that
+window runs or queues such a thread, when hard affinity, the save-window pin or a synchronous wake's
+guard places it, and when the levels its placement sampled went stale before its link (two wakes
+placed on one CPU at once). An unpinned thread so waiting, or one left waiting when another CPU's
+dispatch lowers that CPU's level, is moved by the RT push of the CPU it waits on (§ Load Balancing,
+"RT push") to a CPU whose running and queued threads it outranks, where the pull's wake preempts as
+above: within one tick of the CPU it waits on in a boot of up to 129 CPUs, and within ceil((n - 1) /
+128) such ticks in a boot of n CPUs above that (64 at the 8192 of `MAX_CPUS`). Each push that a
+contended try-lock defers, or that the re-check under the locks refuses (a thread linked on the
+target, a higher level a dispatch there recorded, or a level that a priority change of its running
+thread raised and the target recorded again, since the push read its ranks), adds one tick; each
+push that such a dispatch or record on the target overtakes adds that bound again, on the target;
+each movable waiting thread that the CPU's pushes take ahead of it adds one tick, since a tick
+pushes one thread; and a priority change of the thread it waits behind adds one. A thread waits for
+the higher one to block, yield or expire only while no CPU it may run on runs and queues only lower
+levels: when every such CPU runs or queues its level or above, or when hard affinity pins it.
 
 **Timed wakes** stay on the periodic tick (§ Timer-Driven Preemption): every ABI timeout is in
 milliseconds and the tick is 1 ms, so a one-shot timer buys no resolution the ABI can ask for. Each

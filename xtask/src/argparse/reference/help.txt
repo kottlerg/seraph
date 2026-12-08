@@ -225,7 +225,7 @@ Options:
       --hold-on-hang
           On a hard-timeout HANG of `--runs`, do not kill the QEMU instance: print the attach instructions and block until it is terminated externally, preserving the wedged guest for inspection (pair with `--debug-listen`). Requires `--parallel 1`
       --fail-grace-secs <FAIL_GRACE_SECS>
-          Grace window of `--runs`, in seconds, after the first `--fail` match before the run is `SIGKILLed`. A kernel fault dump is multi-line and may be followed by secondary-CPU faults; killing on the first matching byte truncates the diagnostics. The run is killed at whichever is first: this window, or the `--timeout` deadline. 0 kills on the next poll after the match [default: 10]
+          Grace window of `--runs`, in seconds, after the first `--fail` match, svcmgr's line for the harness's failed launch or death, or svcmgr's refusal of a configuration file (xtask/README.md, rules 1 to 3 of the outcome precedence) before the run is `SIGKILLed`. A kernel fault dump is multi-line and may be followed by secondary-CPU faults; killing on the first matching byte truncates the diagnostics. The run is killed at whichever is first: this window, or the `--timeout` deadline. 0 kills on the next poll after the match [default: 10]
       --save-logs <DIR>
           Also copy every run's log of `--runs`, whatever its outcome, to `<DIR>/<arch>-<cpus>cpu-<run>.log`, ending with a `[run]` trailer line that records the run's arch, width, accelerator, whether it counted instructions (`icount=`), outcome, and host wall time. DIR is created if absent and never purged; a file of the same name is overwritten
       --wait-host <SECS>
@@ -414,7 +414,7 @@ Options:
           On a hard-timeout HANG of `--runs`, do not kill the QEMU instance: print the attach instructions and block until it is terminated externally, preserving the wedged guest for inspection (pair with `--debug-listen`). Requires `--parallel 1`
 
       --fail-grace-secs <FAIL_GRACE_SECS>
-          Grace window of `--runs`, in seconds, after the first `--fail` match before the run is `SIGKILLed`. A kernel fault dump is multi-line and may be followed by secondary-CPU faults; killing on the first matching byte truncates the diagnostics. The run is killed at whichever is first: this window, or the `--timeout` deadline. 0 kills on the next poll after the match
+          Grace window of `--runs`, in seconds, after the first `--fail` match, svcmgr's line for the harness's failed launch or death, or svcmgr's refusal of a configuration file (xtask/README.md, rules 1 to 3 of the outcome precedence) before the run is `SIGKILLed`. A kernel fault dump is multi-line and may be followed by secondary-CPU faults; killing on the first matching byte truncates the diagnostics. The run is killed at whichever is first: this window, or the `--timeout` deadline. 0 kills on the next poll after the match
           
           [default: 10]
 

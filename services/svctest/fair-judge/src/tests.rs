@@ -34,6 +34,7 @@ const RULES: CallRules = CallRules {
     min_calls: 10,
     slow: Duration::from_millis(2),
     ran_for: Duration::from_millis(2000),
+    left_out_share: 2,
 };
 
 /// `n` calls of `took` each, one every `every` from `from`.
@@ -313,6 +314,43 @@ fn a_stall_leaves_out_calls_of_its_own_run_only()
             slowest: ms(500),
             judged: 11,
             within: false,
+        }
+    );
+}
+
+#[test]
+fn more_than_one_in_the_share_left_out_is_too_many()
+{
+    // Ten calls judged, eleven slow ones left out of twenty-one made: past
+    // one in two.
+    let window = span(ms(0), ms(2400));
+    let mut made = calls(10, ms(1000), ms(100), us(500));
+    made.extend(calls(11, ms(100), ms(10), ms(5)));
+    let held = [span(ms(90), ms(200))];
+    assert_eq!(
+        judge_one(&made, &held, window),
+        CallVerdict::TooManyLeftOut {
+            judged: 10,
+            left_out: 11,
+            made: 21,
+        }
+    );
+}
+
+#[test]
+fn one_in_the_share_left_out_is_judged()
+{
+    // Ten judged and ten left out of twenty: one in two, at the bound.
+    let window = span(ms(0), ms(2400));
+    let mut made = calls(10, ms(1000), ms(100), us(500));
+    made.extend(calls(10, ms(100), ms(10), ms(5)));
+    let held = [span(ms(90), ms(200))];
+    assert_eq!(
+        judge_one(&made, &held, window),
+        CallVerdict::Judged {
+            slowest: us(500),
+            judged: 10,
+            within: true,
         }
     );
 }

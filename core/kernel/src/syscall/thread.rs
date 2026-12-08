@@ -978,10 +978,14 @@ pub(crate) unsafe fn cancel_for_upcall(tcb: *mut crate::sched::thread::ThreadCon
 /// [`PARK_DISPOSITION_TIMED_OUT`], its binding cleared, and `wake_in_flight`
 /// set inside the claim's hold. On [`CancelOutcome::Won`] the caller (the
 /// timer) MUST then wake the thread (`enqueue_and_wake`), whose syscall
-/// returns what its timeout returns. On [`CancelOutcome::Contended`] the
-/// source lock stayed busy for [`TIMER_SOURCE_TRIES`] tries and nothing was
-/// claimed: the park may still be the popped one, and the caller carries the
-/// expiry to a later tick (`sched::sleep_check_wakeups`).
+/// returns what its timeout returns. With [`ExpiryLock::Tries`], the source lock is
+/// tried at most [`TIMER_SOURCE_TRIES`] times (`ipc::lock_bound_source_bounded`):
+/// on [`CancelOutcome::Contended`] it stayed busy and nothing was claimed, the
+/// park may still be the popped one, and the caller carries the expiry to a
+/// later tick (`sched::sleep_check_wakeups`). With [`ExpiryLock::Ticket`], the timer's retry
+/// of the expiry carried longest, the source lock is waited for in its ticket
+/// queue as a stop waits for it (`ipc::lock_bound_source`), and the outcome is
+/// never `Contended`.
 ///
 /// `popped` and `park_seq` are the pop's snapshot of the park. Only that park
 /// is claimed: for a `SYS_IPC_RECV`, `SYS_IPC_REPLY_RECV`,
@@ -1005,6 +1009,7 @@ pub(crate) unsafe fn cancel_for_timeout(
     tcb: *mut crate::sched::thread::ThreadControlBlock,
     popped: crate::sched::thread::IpcThreadState,
     park_seq: u32,
+    lock: ExpiryLock,
 ) -> CancelOutcome
 {
     // A call's send park can turn into its reply park between the first hold
@@ -1012,8 +1017,8 @@ pub(crate) unsafe fn cancel_for_timeout(
     // the send arm's unlink while the episode goes on; the second pass claims
     // the reply park. A call rebinds once, so two passes suffice. The second
     // pass claims only a reply park, which takes no source lock, so the
-    // expiry tries a source at most TIMER_SOURCE_TRIES times; any other loss
-    // means another claimant owns the episode.
+    // expiry reaches a source once, with TIMER_SOURCE_TRIES tries or one
+    // ticket wait; any other loss means another claimant owns the episode.
     for reply_only in [false, true]
     {
         // SAFETY: this fn's contract is cancel_park's.
@@ -1024,6 +1029,7 @@ pub(crate) unsafe fn cancel_for_timeout(
                     popped,
                     park_seq,
                     reply_only,
+                    lock,
                 },
             )
         }
@@ -1074,6 +1080,24 @@ unsafe fn timeout_may_cancel(
     }
 }
 
+/// How the timer's expiry of a timed park reaches the park's source lock
+/// ([`cancel_for_timeout`]).
+#[cfg(not(test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExpiryLock
+{
+    /// At most [`TIMER_SOURCE_TRIES`] try-locks
+    /// (`ipc::lock_bound_source_bounded`); the cancel may end
+    /// [`CancelOutcome::Contended`].
+    ///
+    /// [`TIMER_SOURCE_TRIES`]: crate::sched::TIMER_SOURCE_TRIES
+    Tries,
+    /// A turn in the lock's ticket queue, waited for with the thread's
+    /// `sched_lock` released, as a stop's cancel takes it
+    /// (`ipc::lock_bound_source`); the cancel never ends `Contended`.
+    Ticket,
+}
+
 /// How a cancel through [`cancel_park`] ended.
 #[cfg(not(test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1085,9 +1109,9 @@ pub(crate) enum CancelOutcome
     /// Nothing was claimed for a wake: the park was claimed or ended by
     /// another, refused, or cancelled by a stop (which keeps no wake).
     Lost,
-    /// The timer's cancel found the park's source lock busy on every one of
-    /// its bounded tries and claimed nothing; the park may still be the
-    /// popped one.
+    /// The timer's cancel, with [`ExpiryLock::Tries`], found the park's source lock
+    /// busy on every one of its bounded tries and claimed nothing; the park
+    /// may still be the popped one.
     Contended,
 }
 
@@ -1112,6 +1136,8 @@ enum CancelMode
         /// Claim only a call's reply park, which takes no source lock: the
         /// second pass of [`cancel_for_timeout`].
         reply_only: bool,
+        /// How the source lock is reached ([`lock_park_source`]).
+        lock: ExpiryLock,
     },
 }
 
@@ -1296,6 +1322,7 @@ unsafe fn cancel_park(
             popped,
             park_seq,
             reply_only,
+            ..
         } =>
         {
             (reply_only && snap.0 != crate::sched::thread::IpcThreadState::BlockedOnReply)
@@ -1874,8 +1901,9 @@ unsafe fn cancel_park(
 
 /// Lock the source a cancel's snapshotted park `(ipc_state, blocked_on,
 /// park_seq)` names, through `ipc::lock_bound_source`, or, for the timer's
-/// expiry, through `ipc::lock_bound_source_bounded` with at most
-/// [`TIMER_SOURCE_TRIES`] tries, setting `contended` when the tries ran out.
+/// expiry with [`ExpiryLock::Tries`], through `ipc::lock_bound_source_bounded` with
+/// at most [`TIMER_SOURCE_TRIES`] tries, setting `contended` when the tries
+/// ran out.
 /// `None` holds no lock.
 ///
 /// [`TIMER_SOURCE_TRIES`]: crate::sched::TIMER_SOURCE_TRIES
@@ -1890,7 +1918,13 @@ unsafe fn lock_park_source(
     contended: &mut bool,
 ) -> Option<crate::ipc::BoundSource>
 {
-    if !matches!(mode, CancelMode::Timeout { .. })
+    if !matches!(
+        mode,
+        CancelMode::Timeout {
+            lock: ExpiryLock::Tries,
+            ..
+        }
+    )
     {
         // SAFETY: this fn's contract is lock_bound_source's.
         return unsafe {

@@ -74,14 +74,16 @@ invariant 3), a stop of it does not return through its drain until a teardown co
 over it (see
 [§ `sys_thread_stop` Cross-CPU Stop Protocol](../core/kernel/docs/thread-lifecycle-and-sleep.md#sys_thread_stop-cross-cpu-stop-protocol),
 invariant 3), and the other CPUs run on until one needs the halted CPU. A halt also ends the
-expiry of the halted CPU's own sleep list, so no timeout of a thread that slept on that CPU wakes,
-while every other CPU's timeouts still do (see
+expiry of the halted CPU's own sleep list and carry queue, so no park still listed there or held in
+that queue times out, the queue holding parks other CPUs popped too. Every other CPU's timeouts
+still fire, unless that CPU's tick takes a lock the halted CPU held: its tick then spins on that
+lock, and every expiry and retry of its own list and queue stops with it (see
 [§ Sleep List Invariants](../core/kernel/docs/thread-lifecycle-and-sleep.md#sleep-list-invariants),
-invariant 5). A halt of the boot CPU also ends the BSP-hosted watchdog detectors, which run only
-there; on a multi-CPU system an AP's BSP-heartbeat check then reports the halted boot CPU once its
-grace window elapses, unless a TLB shootdown is pending, which the check defers to (a shootdown
-naming the halted boot CPU ends in the IPI watchdog's `fatal` instead; see
-[§ Softlockup Watchdog](../core/kernel/docs/scheduling-internals.md#softlockup-watchdog)).
+invariants 5 and 6). A halt of the boot CPU also ends the BSP-hosted watchdog detectors, which run
+only there; on a multi-CPU system an AP's BSP-heartbeat check then reports the halted boot CPU once
+its grace window elapses, unless a TLB shootdown is pending, which the check defers to (a shootdown
+naming the halted boot CPU ends in the IPI watchdog's `fatal` instead; see [§ Softlockup
+Watchdog](../core/kernel/docs/scheduling-internals.md#softlockup-watchdog)).
 
 The demand-paging consumer is implemented: memmgr acts as the pager, procmgr binds it for
 every ordinary process it creates (demand paging is the default; a process opts out with the

@@ -2260,10 +2260,11 @@ the larger of three times the measured run on the reference host and that run pl
 to a minute, the rule the disk variations' budget follows; a change to these boots' times re-derives
 them. The measured runs, at `master` f74636161, are svctest's 348 s at riscv64 16 harts and 135 s at
 x86_64 16 vCPUs, and usertest's 20 s at riscv64 16 harts; at `master` 595875201, svctest's slowest
-of three runs at x86_64 128 vCPUs, 209 s (the others 150 s and 153 s), and usertest's 4.5 s at
-x86_64 16 vCPUs and 6.9 s at x86_64 128 vCPUs. A run that outlives the provisional ubench budget is
-a HANG to be examined, and the first measured run re-derives it. The x86_64 times were taken on a
-host keeping time on the acpi_pm clocksource.
+of four runs at x86_64 128 vCPUs, 209 s (the others 150 s, 153 s, and 186 s, the last failing its
+crash-report check on [#2242](https://github.com/kottlerg/seraph/issues/2242) after svctest
+passed), and usertest's 4.5 s at x86_64 16 vCPUs and 6.9 s at x86_64 128 vCPUs. The first measured
+ubench run re-derives that boot's provisional budget. The x86_64 times were taken on a host keeping
+time on the acpi_pm clocksource.
 
 ```sh
 # Userspace boundary boots, svctest (clean between architectures):
@@ -2808,10 +2809,12 @@ list as the tracking Issues move):
   boots above; [#2237](https://github.com/kottlerg/seraph/issues/2237), `rtc_create_retry` at 128
   harts). The x86_64 128-vCPU userspace boundary boot runs the same userspace code at that width,
   and the boundary set boots the riscv64 kernel at 128 harts.
-- x86_64, svctest at 128 vCPUs ([#2236](https://github.com/kottlerg/seraph/issues/2236)):
-  svctest's `memmgr_swap` phase fails in about 2 of 7 boots, its SNAPSHOT replying
-  OUT_OF_MEMORY. Until #2236 is fixed, an owed x86_64 128-vCPU userspace boundary boot can fail on
-  it; riscv64 at 128 harts has its own residual, #2237, above.
+- x86_64, svctest at 128 vCPUs ([#2236](https://github.com/kottlerg/seraph/issues/2236),
+  [#2242](https://github.com/kottlerg/seraph/issues/2242)): svctest's `memmgr_swap` phase fails in
+  about 2 of 7 boots, its SNAPSHOT replying OUT_OF_MEMORY (#2236), and a crash-report block can
+  lose its `CRASH-END` line to a log drop, which fails the boot's crash-report check after svctest
+  passes (#2242, 1 of 4 boots). Until both are fixed, an owed x86_64 128-vCPU userspace boundary
+  boot can fail on them; riscv64 at 128 harts has its own residual, #2237, above.
 - Both arches, widths past 128 CPUs (residual): the boundary set stops at 128,
   so no local run exercises x2APIC destinations above APIC id 255, threshold
   effects that begin past 128 CPUs (a third CPU-set word, a bound that grows

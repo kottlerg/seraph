@@ -153,8 +153,10 @@ direct map (`AddressSpace::copy_user_bytes`), not through `__copy_user`: 5162 of
 - `ktest.timer_tick`: 615 / 619, 592 / 586 in the kernel, for one tick of the timer interrupt
   taken in the benchmark's user-mode loop and the return to it. The late-tick record's check of the
   tick (`late_tick::on_tick`; [scheduler.md](scheduler.md#late-ticks) § Late Ticks) is 12 / 10. On
-  x86_64 the account boots under TCG, whose APIC timer runs periodic, so `read_tsc` (11) reads the
-  time for the record alone; in TSC-deadline mode the re-arm shares that read.
+  x86_64 the account boots under TCG, whose APIC timer runs periodic, so the record takes its own
+  read of the time in `timer_isr`, 4 of `read_tsc`'s 11; in TSC-deadline mode the re-arm shares
+  that read. The other 7 are the tick's existing reads, by `current_tick` in `timer_tick` and
+  `sleep_check_wakeups`, and by `klog::stall_check`'s `elapsed_us`.
 
 ## Profile
 

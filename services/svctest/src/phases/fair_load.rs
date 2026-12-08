@@ -89,16 +89,14 @@
 //!
 //! Guest work makes no host hold, and a call is excused only by time at which
 //! the host held every CPU of its path (below), so a call that guest work
-//! delays stays in the judgement. A ready thread at a higher strict-priority level, such as a driver at
+//! delays stays in the judgement, but for the limit under TCG below. A ready
+//! thread at a higher strict-priority level, such as a driver at
 //! `AUX_DRIVER_PRIORITY` writing logd's output, delays no tick, and neither
 //! does kernel time with interrupts on. A tick the kernel delayed with
 //! interrupts masked is the guest's. This bounds the interrupts-off case: the
 //! host part holds no time the guest ran with interrupts masked, apart from the
 //! handler of an NMI or SSE event taken in the idle halt, which runs for
-//! microseconds. Under TCG without icount, QEMU's main-loop thread raises the
-//! timer's interrupt, and a masked span that ended inside a hold of that thread
-//! is hidden behind the hold. A call such a span delayed was delayed by the hold
-//! as well, and the hold excuses only its own length. The hardlockup detector
+//! microseconds. The hardlockup detector
 //! and the softlockup watchdog bound the masked spans themselves and fail the
 //! run. A record the ring overwrote before its reader reached it is logged, and
 //! excuses nothing.
@@ -107,8 +105,8 @@
 //! (`svctest_fair_judge::path_held`): the time inside it at which the host
 //! held every CPU of its path, the CPUs it may run on from its start to its
 //! completion. At such an instant no CPU that could advance the call ran guest
-//! code; at any other instant one may have, and the instant may be guest
-//! delay. A timed call runs pinned to the probe's CPU, its whole path. A logd
+//! code, where each record's host part is a hold of its vCPU; at any other
+//! instant one may have, and the instant may be guest delay. A timed call runs pinned to the probe's CPU, its whole path. A logd
 //! call's path is every CPU: the probe is pinned, but logd is not, and the
 //! kernel may serve the call on any CPU (core/kernel/docs/scheduler.md
 //! § Service Call Latency). A logd call under the mixed load past
@@ -116,15 +114,28 @@
 //! only when the time inside it at which the host held every CPU brings it
 //! within the bound. Every other call stays, however much a hold overlaps it.
 //!
+//! The limit is the record's (core/kernel/docs/scheduler.md § Late Ticks).
+//! Under TCG without icount, QEMU's main-loop thread raises every vCPU's timer
+//! interrupt. A hold of that thread while the vCPUs run makes every CPU's tick
+//! late at once, which each record counts as the host's, and hides a masked
+//! span that ended inside it. Such a hold reads as a hold of every CPU though
+//! the guest ran through it, so it can excuse up to its own length of guest
+//! time in a call over it, and take as much from a window in the shortfall
+//! check. The calls it so excuses count toward [`LEFT_OUT_SHARE`]. Under KVM,
+//! and under TCG with icount, each vCPU's timer is its own thread's, and the
+//! limit does not arise.
+//!
 //! The rule under-excuses, which is its safe side: a pass never rests on time
 //! the guest took. A hold of the probe's CPU, or of logd's, while another CPU
 //! ran the call or guest work ahead of it, excuses nothing, though it may have
 //! delayed the call; the phase cannot tell that hold from one beside a call
-//! that guest work delayed. A logd call that the host alone delayed past its
-//! bound stays judged and fails the phase. The bound is 395 ms against calls
-//! of a few milliseconds to about 20 ms on the reference host, so only a hold
-//! of a CPU for most of that bound does so, and that failure is a timing
-//! failure as below.
+//! that guest work delayed. A logd call fails the phase when host holds inside
+//! it that never cover every CPU at once add up to its excess over the bound:
+//! holds of the probe's CPU and of logd's at different moments, or several
+//! holds of one CPU, each short of the excess. The bound is 395 ms against
+//! calls of a few milliseconds to about 20 ms on the reference host, so such
+//! holds add up to most of the bound inside one call. That failure is a
+//! timing failure as below.
 //!
 //! The calls the holds excuse are therefore bounded: at most one in
 //! [`LEFT_OUT_SHARE`] of the calls that the runs judged together made. Past
@@ -139,7 +150,9 @@
 //! count, and the next run makes them up. A hold of only some CPUs counts as
 //! time the probe ran, by the same safe side, so a host that held some CPUs
 //! long enough to cut the probe's calls below the floor fails the phase as the
-//! kernel's shortfall, a timing failure as below.
+//! kernel's shortfall, a timing failure as below. A hold of QEMU's main loop
+//! under TCG without icount is the exception: it counts as a hold of every
+//! CPU (above).
 //!
 //! At most [`MIXED_RUNS`] runs are made, which bounds the boot's length. The
 //! phase does not control the host, but a host that holds the CPUs through all

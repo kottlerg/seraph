@@ -263,8 +263,10 @@ services/svctest/
         │                      #   logged, a call past the bound left out only when the time
         │                      #   inside it at which the host held every CPU (its path, as
         │                      #   logd is not pinned) brings it within the bound, which can
-        │                      #   leave a call the host delayed judged but never excuses guest
-        │                      #   work, at most one call in 2 left out (more runs the load again);
+        │                      #   leave a call the host delayed judged, and excuses guest work
+        │                      #   only behind a hold of QEMU's main loop under TCG without
+        │                      #   icount, at most one call in 2 left out (more runs the load
+        │                      #   again);
         │                      #   the host holds are each CPU's late-tick record, read by an
         │                      #   RT reader pinned there: the host part of each tick a period
         │                      #   or more late, which holds no time the guest ran with

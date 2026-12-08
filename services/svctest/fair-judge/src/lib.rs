@@ -21,9 +21,10 @@
 //! to its completion: the probe's CPU alone for a timed call under a witness,
 //! which runs pinned there ([`judge_timed`]), and every CPU for a logd call,
 //! since logd is not pinned and the kernel may serve the call on any CPU
-//! ([`judge_calls`]). At an instant at which the host held every CPU of the
-//! path, no CPU that could advance the call ran guest code, so the call
-//! waited on the host for that instant. At any other instant a CPU of the
+//! ([`judge_calls`]). Where each record's host part is a hold of its vCPU, at
+//! an instant at which the host held every CPU of the path no CPU that could
+//! advance the call ran guest code, so the call waited on the host for that
+//! instant. At any other instant a CPU of the
 //! path may have run the call, or guest work ahead of it, so that instant may
 //! be guest delay. The excuse is therefore the time inside the call at which
 //! every CPU of its path has a recorded hold. A record shows no more of a
@@ -31,14 +32,28 @@
 //! that delayed the call. A call past its bound is left out only when its
 //! excuse brings it within the bound ([`excused`]), so its length less the
 //! host's delay, the part the guest and the kernel took, is within the bound
-//! too: a call that guest work delayed past its bound is never excused.
+//! too: a call that guest work delayed past its bound is never excused, but
+//! for the one limit below.
+//!
+//! The limit is the record's (core/kernel/docs/scheduler.md § Late Ticks).
+//! Under TCG without icount, QEMU's main-loop thread raises every vCPU's timer
+//! interrupt, and a hold of that thread while the vCPUs run makes every CPU's
+//! tick late at once, which each record counts as the host's. Such a hold
+//! reads as a hold of every CPU though the guest ran through it, so the
+//! excuse of a call over it, and the time the shortfall check takes from a
+//! window over it, can hold guest time up to the hold's length. The calls it
+//! so excuses count toward `left_out_share`. Under KVM, and under TCG with
+//! icount, each vCPU's timer is its own thread's, and the limit does not
+//! arise.
 //!
 //! The rule under-excuses, and that is its safe side: a pass never rests on
 //! time the guest took. A hold of one CPU of a path while another CPU of it
 //! ran the call excuses nothing, though it may have delayed the call, and
-//! neither does a hold the record does not show. A call the host alone so
-//! delayed past its bound stays judged and fails, as a timing failure in the
-//! sense of docs/testing.md § Coverage tiers.
+//! neither does a hold the record does not show. A call fails when host holds
+//! inside it that never cover every CPU of its path at once add up to its
+//! excess over the bound: holds of the probe's CPU and of logd's at different
+//! moments, or several holds of one CPU, each short of the excess. That is a
+//! timing failure in the sense of docs/testing.md § Coverage tiers.
 //!
 //! The calls left out are bounded: at most one in the rules'
 //! `left_out_share` of the calls made, so a pass cannot rest on the few
@@ -55,7 +70,7 @@
 //! excused are the host's shortfall, which another run makes up. The same
 //! rule under-excuses here: a host that held only some CPUs of the path leaves
 //! its time counted as time the probe ran, so a shortfall is never put down
-//! to the host when the kernel may have caused it.
+//! to the host when the kernel may have caused it, but for the limit above.
 
 use std::time::Duration;
 
@@ -171,10 +186,13 @@ pub fn host_within(holds: &[Span], window: Span) -> Duration
 
 /// The time inside `call` at which the host held every CPU of the call's
 /// path: `path` holds the holds of each CPU the call may run on from its
-/// start to its completion, one list per CPU, in any order. That time is
-/// host time that delayed the call, and no more than the host's delay: at
-/// such an instant no CPU that could advance the call ran guest code. An
-/// empty path, or a CPU of it with no hold inside `call`, excuses nothing.
+/// start to its completion, one list per CPU, in any order. Where each hold is
+/// a hold of its vCPU, that time is host time that delayed the call, and no
+/// more than the host's delay: at such an instant no CPU that could advance
+/// the call ran guest code. Under TCG without icount a hold of QEMU's
+/// main-loop thread reads as a hold of every CPU while the guest runs (the
+/// crate's limit). An empty path, or a CPU of it with no hold inside `call`,
+/// excuses nothing.
 #[must_use]
 pub fn path_held(path: &[&[Span]], call: Span) -> Duration
 {

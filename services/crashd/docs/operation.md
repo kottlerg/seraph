@@ -413,6 +413,18 @@ deadline has passed. The log lines crashd writes about its holds ([Hold](#hold))
 deadline of the same 2 s, so a write that waits on a stuck driver does not stop crashd serving
 faults and ending holds.
 
+The lines that follow the decline are sent outside any call deadline, each a log call under the
+library's own bound, 5 s (`LOG_CALL_TIMEOUT_MS`), or 10 ms (`LOG_CALL_UNANSWERED_TIMEOUT_MS`) after
+one of crashd's log calls went unanswered ([shared/log](../../../shared/log/README.md)). A line logd
+refuses there past crashd's window is sent again after the retry hint, which logd clamps to
+`SINK_STALL_MS`, 1 s, while the call's bound has room. A sink that holds crashd stops holding it
+once its current write is older than `SINK_STALL_MS` ([logd IPC
+interface](../../logd/docs/ipc-interface.md#hold-window) § Hold window), so with logd answering a
+refused line is taken within the bound unless the sink holding crashd writes, without stalling,
+fewer than crashd's window of lines in 5 s. A line not taken within its bound, that case or a logd
+that does not answer, is dropped, counted, and crashd's next log call writes `log: <n> lines
+dropped`; the block then reads incomplete ([block-format.md](block-format.md#delivery) § Delivery).
+
 A dump runs under a call deadline of its own, 60 s (`DUMP_BOUND`), after the report's and outside
 it, and so does a live core ([Live Core](#live-core)), which delays the faults that arrive meanwhile
 by at most that bound. Its calls, the attach, the process list, the resident requests, and the

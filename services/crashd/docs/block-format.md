@@ -66,10 +66,9 @@ the others. No sink is required: a block is delivered to the sinks configured, w
 A block lacks a line, and so reads incomplete, in these cases alone: a sink dropped it, counted as
 above; logd's instance died holding it unwritten ([logd IPC
 interface](../../logd/docs/ipc-interface.md#lines-lost-by-decision) § Lines lost by decision);
-crashd died before sending it; or logd did not take a line crashd sends after the decline within a
-log call's own bound, 5 s (`LOG_CALL_TIMEOUT_MS`, [shared/log](../../../shared/log/README.md)): it
-did not answer, or it refused the line past crashd's window for that long, a drop crashd's log
-library reports as `log: <n> lines dropped`.
+crashd died before sending it; or logd did not take a line crashd sends after the decline within
+that log call's own bound ([operation.md](operation.md) § Bounds), a drop crashd's log library
+counts and reports as `log: <n> lines dropped`.
 
 ---
 

@@ -491,6 +491,8 @@ struct HoldWindow
     unwritten: u64,
     /// When the writer finishes the oldest unwritten line.
     written_at_ms: u64,
+    /// The refusals logd answered, a resend's included.
+    refusals: u32,
     console: String,
 }
 
@@ -510,6 +512,7 @@ impl HoldWindow
             per_line_ms,
             unwritten: 0,
             written_at_ms: 0,
+            refusals: 0,
             console: String::new(),
         }
     }
@@ -540,6 +543,7 @@ impl HoldWindow
                 writeln!(self.console, "NOTICE [crashd] {line}").unwrap();
                 return true;
             }
+            self.refusals += 1;
             let hint = ((self.unwritten + 1 - Self::WINDOW) * self.per_line_ms)
                 .clamp(1, Self::HINT_MAX_MS);
             let ends_ms = self.now_ms + hint;
@@ -587,8 +591,12 @@ fn a_block_line_refused_within_the_report_bound_is_sent_after_it_and_the_block_r
     assert!(!parse(&log.console)[0].is_complete());
 
     // After the decline, under no deadline, the owed lines follow in order.
+    // The window is still full, so the first of them is refused too, and the
+    // library sends it again after the hint within the call's own bound.
     log.now_ms = deadline_ms + 10;
+    let refused_before = log.refusals;
     assert!(lines.send_until_refused(|line| log.send(line, None)));
+    assert!(log.refusals > refused_before);
 
     let blocks = parse(&log.console);
     assert_eq!(blocks.len(), 1);

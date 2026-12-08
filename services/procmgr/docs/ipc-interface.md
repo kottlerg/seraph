@@ -1716,11 +1716,12 @@ The account is a cap the sender presents, and procmgr cannot tell that it names 
 on it (`REQUEST_MEMORY_CAPS`, `RELEASE_MEMORY_CAPS`, `SEAL_OBJECT`, `OBJECT_RELEASE`) waits at
 most `ACCOUNT_CALL_TIMEOUT_MS` (10 s), and a server behind it that does not answer fails the
 capture, and releases a held target, once the bound passes. The first failure of any step fails
-the capture: procmgr releases the hold and returns every grant it took to the account. Under the
-hold procmgr calls only memmgr, on its own endpoint and on the account, waits on the swap service
-for at most `CAPTURE_STALL_PAUSES` pauses in a row that restore nothing, and writes no log line,
-so a held target that serves procmgr or the swap service, logd among them, cannot stall the
-capture.
+the capture: procmgr releases the hold and returns every grant it took to the account, and then
+logs a failure it replies `OUT_OF_MEMORY` for, naming the step that failed and memmgr's refusal
+label or the call's error where there is one. Under the hold procmgr calls only memmgr, on its own
+endpoint and on the account, waits on the swap service for at most `CAPTURE_STALL_PAUSES` pauses
+in a row that restore nothing, and writes no log line, so a held target that serves procmgr or the
+swap service, logd among them, cannot stall the capture.
 
 The capture has two authorities over the target's user half. memmgr's ledger holds every page of a
 region the target registered or attached, mapped or not, so memmgr describes each such page, and
@@ -1754,8 +1755,9 @@ budget node or of an ancestor refused its frames; and `OUT_OF_MEMORY` when the a
 request otherwise, failed a call or did not answer within the bound, granted a cap whose size is
 not the pages its reply names, or the object would take more than `SEAL_OBJECT_MAX_GRANTS` (63)
 grants, or when procmgr's heap or address space refused the capture's own memory. svctest's
-`procmgr_snapshot` phase snapshots a child whose writer thread never registered, and checks the
-refusals without the authority, without an account, and for an exited child.
+`procmgr_snapshot` phase snapshots a child whose writer thread never registered, requires a
+capture whose account is a Notification to reply `OUT_OF_MEMORY` and procmgr to log its failed
+step, and checks the refusals without the authority, without an account, and for an exited child.
 
 ### Label 34: `QUIESCE`
 

@@ -63,6 +63,27 @@ fn current_hart() -> u32
 
 // ── Trap vector ───────────────────────────────────────────────────────────────
 
+/// Naked-asm fragment: store the low 32 bits of `$reg`, the user `sepc` a
+/// return to U-mode resumes at, in this hart's `PerCpuData::user_resume_pc`
+/// (`{resume_pc}(tp)`, the `resume_pc` operand being
+/// `percpu::PERCPU_USER_RESUME_PC_OFFSET`, `tp` the kernel's), for the
+/// late-tick record's test of a tick taken in U-mode (`sched::late_tick`).
+/// Every return to U-mode runs it with `SIE` clear after its last return
+/// work, so the slot always holds the low half of the `sepc` of this hart's
+/// latest return to U-mode. `trap_entry` runs it on a return to S-mode as well: a U-mode
+/// return always follows before user code runs, and stores again. The SSE
+/// completion runs it only for an event that interrupted U-mode, since it can
+/// interrupt the window between another return's store and its `sret`. A
+/// host test (`sched::late_tick`'s) counts its uses against the returns.
+#[cfg(not(test))]
+macro_rules! user_resume_store_asm {
+    ($reg:literal) => {
+        concat!("sw ", $reg, ", {resume_pc}(tp)\n")
+    };
+}
+#[cfg(not(test))]
+pub(super) use user_resume_store_asm;
+
 // A naked function takes no `#[expect]` (E0736), so the `too_many_lines` expectation
 // sits on this module, which holds `trap_entry` alone.
 #[cfg(not(test))]
@@ -264,6 +285,9 @@ mod entry
             "csrw sstatus, t0",
             "ld t0, 248(sp)",
             "csrw sepc, t0",
+            // The return pc as this hart's resume PC (`user_resume_store_asm`),
+            // tp being the kernel's on either return.
+            super::user_resume_store_asm!("t0"),
 
             // ── Restore sscratch and tp (privilege-dependent) ────────────────────────
             // Check sstatus.SPP (bit 8): 0 = return to U-mode, 1 = return to S-mode.
@@ -371,6 +395,7 @@ mod entry
             overflow_stack = sym OVERFLOW_STACK,
             overflow_bytes = const OVERFLOW_STACK_BYTES,
             overflow = sym kernel_stack_overflow,
+            resume_pc = const crate::percpu::PERCPU_USER_RESUME_PC_OFFSET,
         );
     }
 }
@@ -522,6 +547,19 @@ unsafe fn clear_sip_ssip()
     }
 }
 
+/// End the idle halt's stamp for an interrupt other than the tick that
+/// interrupted S-mode (`sstatus_at_entry`'s SPP set): its handler runs with
+/// `SIE` clear, and a tick it delays is the guest's (`sched::late_tick`).
+#[cfg(not(test))]
+#[inline]
+fn end_halt_from_s_mode(sstatus_at_entry: u64)
+{
+    if sstatus_at_entry & (1 << 8) != 0
+    {
+        crate::sched::late_tick::end_halt();
+    }
+}
+
 /// Main trap dispatch routine, called by `trap_entry` with interrupts disabled
 /// (sstatus.SIE is cleared on trap entry) for every trap but an ecall from
 /// U-mode, which `trap_entry` sends to `syscall::dispatch` itself, and whose
@@ -612,12 +650,21 @@ fn handle_trap(frame: *mut TrapFrame)
         {
             1 =>
             {
+                end_halt_from_s_mode(sstatus_at_entry);
                 // Supervisor software interrupt — TLB shootdown or wakeup IPI.
                 handle_software_interrupt();
             }
-            5 => super::timer::handle_tick(), // Supervisor timer interrupt
+            5 =>
+            {
+                // Supervisor timer interrupt, with the interrupted pc when it
+                // interrupted U-mode (SPP clear).
+                // SAFETY: a single read of the live frame (see the top).
+                let user_pc = (sstatus_at_entry & (1 << 8) == 0).then(|| unsafe { (*frame).sepc });
+                super::timer::handle_tick(user_pc);
+            }
             9 =>
             {
+                end_halt_from_s_mode(sstatus_at_entry);
                 // Supervisor external interrupt: this hart's IMSIC file has a
                 // pending identity.
                 dispatch_external();

@@ -39,6 +39,7 @@ mod mm;
 mod notification;
 mod null;
 mod thread;
+mod timer;
 mod tlb;
 mod wait_set;
 
@@ -464,6 +465,7 @@ pub fn run_all(ctx: &crate::TestContext, iters: u32)
     tlb::bench_tlb_reach(ctx, &mut h);
     tlb::bench_tlb_reach_leaf(ctx, &mut h);
     tlb::bench_large_leaf_promote(ctx, &mut h);
+    timer::bench_timer_tick(ctx, &mut h);
     counter::bench_empty_window(ctx, &mut h);
 
     if syscall::thread_set_affinity(ctx.thread_cap, AFFINITY_ANY).is_err()

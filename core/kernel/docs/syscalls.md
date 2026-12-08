@@ -385,8 +385,9 @@ pub enum SyscallError
     // -14 retired (`DmaUnsafe`, removed with `SYS_DMA_GRANT`); never reuse.
     /// The target object is not in the required state for this operation
     /// (e.g. thread not `Stopped` for `read_regs`/`write_regs`), or the
-    /// calling thread has no `IdleHalts` or `FairTicks` mark on its CPU, the
-    /// one the call queries.
+    /// calling thread has no `IdleHalts` or `FairTicks` mark, or no
+    /// `LateTicks` cursor, on its CPU, the one the call queries, or no current
+    /// `LateTicks` record for `LATE_TICKS_SPAN`.
     InvalidState = -15,
     /// A blocking operation was cancelled: the thread was stopped or
     /// interrupted by an upcall, the notification, event queue, or wait set it
@@ -4186,7 +4187,7 @@ Query a scalar system value. Returns a single `u64` in `rax`/`a0` — no buffer 
 | # | Name | Description |
 |---|---|---|
 | 0 | `info_type` | Which value to query (see `SystemInfoType` below) |
-| 1 | `class`, `view`, `cpu`, `from` or `word` | `StackHighWater`: the stack class (`STACK_CLASS_IDLE` 0, `STACK_CLASS_THREAD` 1, `STACK_CLASS_HANDOFF` 2). `SpeculationControls`: the view (`SPECULATION_VIEW_INPUTS` 0, `SPECULATION_VIEW_SELECTED` 1, `SPECULATION_VIEW_IN_EFFECT` 2). `SmtSibling`: the CPU index. `CpuNode`: the CPU index. `NodeDistance`: the node to measure from. `SchedStages`: the word (`SCHED_STAGE_LOCK` 0 to `SCHED_STAGE_SWITCH` 8, `SCHED_STAGES_SWITCHES` 9, `SCHED_STAGES_RESUMES` 10, `SCHED_STAGES_ARM` 11). Ignored by every other `info_type`, for which the `shared/syscall` wrapper passes 0 |
+| 1 | `class`, `view`, `cpu`, `from` or `word` | `StackHighWater`: the stack class (`STACK_CLASS_IDLE` 0, `STACK_CLASS_THREAD` 1, `STACK_CLASS_HANDOFF` 2). `SpeculationControls`: the view (`SPECULATION_VIEW_INPUTS` 0, `SPECULATION_VIEW_SELECTED` 1, `SPECULATION_VIEW_IN_EFFECT` 2). `SmtSibling`: the CPU index. `CpuNode`: the CPU index. `NodeDistance`: the node to measure from. `SchedStages`: the word (`SCHED_STAGE_LOCK` 0 to `SCHED_STAGE_SWITCH` 8, `SCHED_STAGES_SWITCHES` 9, `SCHED_STAGES_RESUMES` 10, `SCHED_STAGES_ARM` 11). `LateTicks`: the word (`LATE_TICKS_NEXT` 0, `LATE_TICKS_SPAN` 1, `LATE_TICKS_LOST` 2). Ignored by every other `info_type`, for which the `shared/syscall` wrapper passes 0 |
 | 2 | `to` | `NodeDistance`: the node to measure to. Ignored by every other `info_type` |
 
 **Return:** `rax`/`a0`: the queried value on success; negative `SyscallError` on failure.
@@ -4195,11 +4196,14 @@ Query a scalar system value. Returns a single `u64` in `rax`/`a0` — no buffer 
 
 **Errors:** `InvalidArgument` (unknown `info_type`, unknown `class` for `StackHighWater`,
 unknown `view` for `SpeculationControls`, a `SmtSibling` index at or past `CpuCount`, an unknown
-`word` for `SchedStages`, a `CpuNode` index at or past `CpuCount`, a `NodeDistance` node at or past
-`NodeCount`, or `SchedStages` from a kernel built without its `sched-stages` feature);
+`word` for `SchedStages` or `LateTicks`, a `CpuNode` index at or past `CpuCount`, a
+`NodeDistance` node at or past `NodeCount`, or `SchedStages` from a kernel built without its
+`sched-stages` feature);
 `NotSupported` (`StackHighWater` handoff class, when the kernel could not locate the handoff
-stack; `SpeculationControls` on riscv64); `InvalidState` (`IdleHalts` or `FairTicks`, when
-the calling thread has made no call of that query, or made its previous one on another CPU).
+stack; `SpeculationControls` on riscv64); `InvalidState` (`IdleHalts`, `FairTicks` or `LateTicks`,
+when the calling thread has made no call of that query, or made its previous one on another CPU;
+`LATE_TICKS_SPAN`, when the last `LATE_TICKS_NEXT` returned no record or the ring has overwritten
+it since).
 
 ### `SystemInfoType`
 
@@ -4391,6 +4395,31 @@ pub enum SystemInfoType
     /// fair_wake_behind_callers reads it across each round of a sleeper
     /// pinned to one CPU to judge the round's wait in the scheduler's unit.
     FairTicks           = 21,
+
+    /// One word of the late-tick record of the CPU the call runs on, the word
+    /// arg1 names, read through the calling thread's cursor on that CPU. The
+    /// record holds each tick of that CPU's timer that came a whole tick
+    /// period or more past its deadline: the deadline in microseconds on the
+    /// ElapsedUs clock, the tick's lateness in microseconds, and the part of
+    /// the lateness that was the host's (a hold of the vCPU, or firmware time
+    /// on bare metal), which includes no time the kernel ran with interrupts
+    /// masked beyond the handler of an NMI or SSE event taken in the idle halt
+    /// (scheduler.md § Late Ticks). LATE_TICKS_NEXT (0)
+    /// moves the cursor to the next record and returns its deadline, never 0,
+    /// or 0 when no record follows; records the ring overwrote before the
+    /// cursor reached them are skipped and counted. LATE_TICKS_SPAN (1)
+    /// returns the record NEXT last returned as (late_us << 32) | host_us,
+    /// each saturating at u32::MAX, host_us at most late_us; InvalidState when
+    /// NEXT returned none or the ring has overwritten it since.
+    /// LATE_TICKS_LOST (2) returns the records skipped since the cursor was
+    /// set on this CPU. A thread's first call on a CPU, whatever the word,
+    /// and a call after its cursor was set on another CPU set the cursor at
+    /// that CPU's next record and return InvalidState, so a thread reads only
+    /// the records written after its first call there, never a record since
+    /// boot. Answers for no other CPU. A diagnostic, readable by any process
+    /// with no capability, with which a test pinned to a CPU tells a host hold
+    /// of that vCPU from a delay the guest caused.
+    LateTicks           = 22,
 }
 ```
 

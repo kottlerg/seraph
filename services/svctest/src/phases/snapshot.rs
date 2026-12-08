@@ -40,9 +40,12 @@
 //!   main thread's at index 0: a whole register file whose stack pointer
 //!   lies in a page the object holds bytes of.
 //!
-//! It then requires the refusals ([`refusals`]): `UNAUTHORIZED` without the
-//! debug authority, `INVALID_ARGUMENT` without an account, and
-//! `INVALID_BADGE` for the badge of the child once it has exited.
+//! It then requires a `SNAPSHOT` of the live child whose account is a
+//! Notification to reply `OUT_OF_MEMORY` and procmgr to log the step that
+//! failed, the account's grant request, with the call's error
+//! ([`refused_account`]), and then the refusals ([`refusals`]):
+//! `UNAUTHORIZED` without the debug authority, `INVALID_ARGUMENT` without an
+//! account, and `INVALID_BADGE` for the badge of the child once it has exited.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::seraph::{current_ipc_buf, startup_info};
@@ -488,6 +491,7 @@ fn snapshot_phase(caps: &Caps)
     assert_ne!(authority, 0, "{PHASE}: no debug authority");
     let mut child = Snapped::spawn(authority);
     capture(authority, &mut child);
+    refused_account(caps.logd_query, authority, child.badge);
     let badge = child.badge;
     child.finish();
     refusals(authority, badge);
@@ -1043,6 +1047,39 @@ fn check_demand(object: &Attached, va: u64)
             bytes.map(word0)
         );
     }
+}
+
+/// The words of procmgr's line for a capture whose account's grant request
+/// failed as a call (services/procmgr/src/snapshot.rs, `Failure::log`); the
+/// error's value follows them.
+const ACCOUNT_CALL_FAILED: &[u8] = b"snapshot: capture failed, step=grant err=";
+
+/// A `SNAPSHOT` of the live child `badge` whose account is a Notification:
+/// procmgr's first call on the account, its grant request, fails, so the
+/// reply is `OUT_OF_MEMORY` with no cap, and logd's history, read through
+/// `logd_query`, holds procmgr's line naming that step, stamped after the
+/// request.
+fn refused_account(logd_query: u64, authority: u64, badge: u64)
+{
+    assert_ne!(logd_query, 0, "{PHASE}: no logd.query seed");
+    let account =
+        std::os::seraph::object_slab_retype(std::os::seraph::NOTIFICATION_RETYPE_BYTES, |slab| {
+            syscall::cap_create_notification(slab).ok()
+        })
+        .unwrap_or_else(|| panic!("{PHASE}: no Notification for the account"));
+    let sent_us = super::oom::elapsed_us();
+    let reply = snapshot(authority, badge, Some(account), PHASE);
+    assert_eq!(
+        reply.label,
+        procmgr_errors::OUT_OF_MEMORY,
+        "{PHASE}: SNAPSHOT with a Notification for its account replied {:#x}",
+        reply.label
+    );
+    assert!(
+        reply.caps().is_empty(),
+        "{PHASE}: SNAPSHOT with a Notification for its account replied caps"
+    );
+    super::logd_restart::await_line_after(logd_query, ACCOUNT_CALL_FAILED, sent_us, PHASE);
 }
 
 /// The refusals: `UNAUTHORIZED` over svctest's procmgr cap, which carries no

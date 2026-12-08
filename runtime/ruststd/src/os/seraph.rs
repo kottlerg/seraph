@@ -2320,6 +2320,27 @@ pub mod log {
         ::log::set_no_wait();
     }
 
+    /// Send `line` at `level` (an `ipc::stream_labels::LEVEL_*` code) as one
+    /// log line, as a levelled `log!` sends it, and report whether the log
+    /// took it, for a sender that owes a run of lines whole: crashd's report
+    /// blocks (`::log::emit_line`). `false` when the line's call failed, after
+    /// which logd may still hold it, so a line sent again can arrive twice, or
+    /// when logd refused it past the process's window and the wait for room
+    /// would pass the call's bound or the thread's call deadline: a line
+    /// refused so is handed back, not counted as dropped, for the caller to
+    /// send again. `true` when the call was answered, and when nothing is
+    /// owed: no log cap is installed, or the process does not log at `level`.
+    /// A line longer than one message, 512 bytes with its newline, is cut to
+    /// fit it.
+    #[stable(feature = "seraph_ext", since = "1.0.0")]
+    #[must_use]
+    pub fn emit_line(level: u64, line: &str) -> bool {
+        // SAFETY: `current_ipc_buf` is null or this thread's registered IPC
+        // buffer page (`_start` and the spawn trampoline set it after
+        // registering).
+        unsafe { ::log::emit_line(current_ipc_buf(), level, line) }
+    }
+
     /// Macro entry point of a bare `log!`: [`__emit_at`] at the info
     /// level.
     #[doc(hidden)]

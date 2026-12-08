@@ -2443,6 +2443,41 @@ pub fn fair_ticks() -> Result<u64, i64>
     system_info(syscall_abi::SystemInfoType::FairTicks as u64)
 }
 
+/// One word of the late-tick record of the CPU this call runs on
+/// (`SystemInfoType::LateTicks`), the word `word` names, through the calling
+/// thread's cursor on that CPU: `syscall_abi::LATE_TICKS_NEXT` moves to the
+/// next record and returns its deadline in microseconds on the `ElapsedUs`
+/// clock, 0 when none follows; `LATE_TICKS_SPAN` returns that record's
+/// `(late_us << 32) | host_us`; `LATE_TICKS_LOST` the records the ring
+/// overwrote before the cursor reached them. A thread's first call on a CPU
+/// sets its cursor there, so a thread pinned to one CPU reads the records
+/// written after that call; the kernel reports none from before it.
+///
+/// # Errors
+/// Returns a negative `i64` error code: `InvalidState` when the calling
+/// thread has made no call, or made its previous one on another CPU (the call
+/// sets the cursor at this CPU's next record, and the next call answers), and
+/// for `LATE_TICKS_SPAN` with no current record; `InvalidArgument` for an
+/// unknown word, and from a kernel that predates the query.
+#[expect(
+    clippy::cast_sign_loss,
+    reason = "a non-negative return is the queried value"
+)]
+#[inline]
+pub fn late_ticks(word: u64) -> Result<u64, i64>
+{
+    // SAFETY: syscall2 issues raw syscall instruction; arg0 is the LateTicks
+    // discriminant and arg1 the word, which the kernel validates.
+    let ret = unsafe {
+        syscall2(
+            SYS_SYSTEM_INFO,
+            syscall_abi::SystemInfoType::LateTicks as u64,
+            word,
+        )
+    };
+    if ret < 0 { Err(ret) } else { Ok(ret as u64) }
+}
+
 /// One word of the `schedule()` stage breakdown of a kernel built with its
 /// `sched-stages` feature (`SystemInfoType::SchedStages`): the word `word`
 /// names (`syscall_abi::SCHED_STAGE_*`, `SCHED_STAGES_*`). `SCHED_STAGES_ARM`

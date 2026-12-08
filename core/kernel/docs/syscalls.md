@@ -1580,6 +1580,13 @@ Each page takes its frame's memory type: write-through inside the persistent-sto
 (`InitInfo.pstore_memory_cap`, and any cap derived from it), write-back elsewhere, whatever cap
 maps it (see [arch-interface.md § `paging`](arch-interface.md#paging--archcurrentpaging)).
 
+Once every page is mapped, each 2 MiB window of the range whose 512 pages are now one translation
+(contiguous frames from a 2 MiB-aligned one, the same rights, grant and write-back memory type,
+and on x86-64 not executable) becomes one large leaf; the call checks only when its `virt` and
+frame are congruent modulo 2 MiB. Every later call still works on 4 KiB pages: an unmap, protect
+or remap of part of the window makes it 512 leaves again first (see
+[memory-internals.md § Large Leaves](memory-internals.md#large-leaves)).
+
 An executable mapping synchronises instruction fetch on every CPU before its first leaf is
 installed, so bytes written to its frames before the call run as written (see
 [docs/memory-model.md § Instruction-Fetch Coherence](../../../docs/memory-model.md#instruction-fetch-coherence)).
@@ -1663,7 +1670,10 @@ if that capability carried WRITE, and executable only if it carried EXECUTE, so 
 page never becomes executable, and one mapped through a Map-only cap stays read-only. Pages are
 changed in order, and a page that refuses ends the call with the pages before it already
 changed. Only the permissions change: each page keeps its memory type, so an uncacheable
-`SYS_MMIO_MAP` page stays uncacheable.
+`SYS_MMIO_MAP` page stays uncacheable. A protect that changes the rights of part of a large leaf
+makes it 512 leaves first, and once every page is changed each 2 MiB window of the range that is
+one translation again becomes one large leaf (see
+[memory-internals.md § Large Leaves](memory-internals.md#large-leaves)).
 
 A protect to executable synchronises instruction fetch on every CPU before the first leaf turns
 executable, also when the pages are executable already: a process that wrote code through a
@@ -2808,13 +2818,14 @@ A `PageRun` (`abi/syscall`, `#[repr(C)]`) is three `u64`s: `va`, the first page'
 `PAGE_RUN_NO_COPY` (bit 3) for a page `SYS_THREAD_READ_MEM` refuses (device memory, or a frame at
 or above the top of RAM), whose bytes a core writer leaves out. No physical address is reported.
 
-The kernel pins the address space as `SYS_THREAD_READ_MEM` does, then, under the space's
-page-table lock, walks the page table from `start` toward the top of the user half in ascending
-address order and builds the runs in the CPU's syscall scratch buffer (`syscall::scratch`): a
-present 4 KiB user leaf (on riscv64, each page of a NAPOT group) that follows the open run's last
-page with its protection extends that run, and any other opens one. The walk examines at most
-`PAGE_SCAN_BUDGET` (4096) page-table entries, at any level, a call
-([docs/limits.md](../../../docs/limits.md)), so the lock is held for a bounded time, and it stops
+The kernel pins the address space as `SYS_THREAD_READ_MEM` does, then, under the space's page-table
+lock, walks the page table from `start` toward the top of the user half in ascending address order
+and builds the runs in the CPU's syscall scratch buffer (`syscall::scratch`): a present 4 KiB user
+leaf (on riscv64, each page of a NAPOT group; each page of a large leaf) that follows the open run's
+last page with its protection extends that run, and any other opens one. The walk examines at most
+`PAGE_SCAN_BUDGET` (4096) page-table entries, at any level, a call, each page of a large leaf
+counting as one, as the 4 KiB leaf it stands for would ([docs/limits.md](../../../docs/limits.md)),
+so the lock is held for a bounded time, and it stops
 early when a page needs a run past `max_runs`. The kernel then copies the runs to `runs_ptr`, and
 only after that copy writes the resume address. The resume address is the page the call stopped
 at, the start of the table span the budget stopped before, or the top of the user half once the
@@ -3891,6 +3902,7 @@ accessed bits. A pager calls it to find cold pages.
 | 1 | `va` | Page-aligned first page of the range (user half, at or above `USER_VA_FLOOR`) |
 | 2 | `pages` | Page count, `1..=MAX_HARVEST_PAGES` (4096) |
 | 3 | `bitmap_ptr` | Destination of the `pages.div_ceil(8)`-byte bitmap in the caller's address space |
+| 4 | `flags` | `HARVEST_SPLIT` (bit 0), or 0; any other bit is refused |
 
 **Return:** `rax`/`a0`: the number of pages reported accessed; `SyscallError` on failure.
 
@@ -3898,7 +3910,10 @@ Under the space's page-table lock the kernel reads the accessed (A) bit of each 
 changing none. Page `i` of the range is bit `i % 8` of byte `i / 8`, set when the page's A bit is
 set. On riscv64 a page whose leaf is a member of a 64 KiB NAPOT group reads set when the A bit of
 any member of its group is set, since a hart may set A on whichever member it read: the report is
-per group there. A page with no leaf reads clear, and so do the bits of the last byte past `pages`.
+per group there. A page of a large leaf, the one translation the kernel makes of a 2 MiB window of
+512 uniform pages ([memory-internals.md § Large Leaves](memory-internals.md#large-leaves)), reads
+set when the large leaf's A bit is set: the report is per window there. A page with no leaf reads
+clear, and so do the bits of the last byte past `pages`.
 The kernel copies the bitmap to `bitmap_ptr`, then takes the lock again and clears A on each
 reported page that is still mapped. A page that gains A between the read and the clear was not
 reported and keeps the bit for the next harvest; a reported page accessed again in that window loses
@@ -3906,7 +3921,14 @@ that access. A group's members are cleared in place, without demoting the group,
 range covers the group and the read reported every page of it, since a hart may have recorded an
 access to a page outside the range, or to one not reported (a group formed between the read and the
 clear), on a member that would be cleared: the group reads set until such a harvest, an
-over-report, never an under-report. No TLB entry is flushed, so a CPU that still caches a page's
+over-report, never an under-report. A large leaf is cleared the same way, in place and only when the
+range covers its window and the read reported every page of it. With `HARVEST_SPLIT`, each large
+leaf whose A bit is set and of which a page was reported is instead made 512 leaves again, with A
+clear on its reported pages and the large leaf's A kept on the others, and the call ends with one
+invalidation of the space's translations on every CPU that runs it, so the next harvest reads the
+bit of each page; a pager passes it to learn which pages of a warm window are cold. A later
+`SYS_MEM_PROTECT` or `SYS_MEM_MAP` that leaves the window one translation makes it one large leaf
+again. No TLB entry is flushed, apart from that invalidation, so a CPU that still caches a page's
 translation completes its accesses without setting A, and the next harvest can under-report the
 page. Every leaf the kernel installs or rewrites (`SYS_MEM_MAP`, `SYS_MEM_PROTECT`) carries A, so a
 page mapped or reprotected since the previous harvest reads accessed. A set bit therefore means the
@@ -3918,8 +3940,9 @@ Bits](memory-internals.md#accessed-bits)).
 observe access to a page by unmapping it and waiting for the fault, so the call discloses nothing
 the right does not.
 
-**Errors:** `InvalidCapability`, `InsufficientRights` (cap lacks Map), `InvalidArgument` (`pages`
-0 or above `MAX_HARVEST_PAGES`, or the range's end overflows), `InvalidAddress` (`va` not
+**Errors:** `InvalidCapability`, `InsufficientRights` (cap lacks Map), `InvalidArgument` (`flags`
+sets a bit other than `HARVEST_SPLIT`, `pages` 0 or above `MAX_HARVEST_PAGES`, or the range's end
+overflows), `InvalidAddress` (`va` not
 page-aligned, the range not wholly in the user half at or above `USER_VA_FLOOR`, a null bitmap,
 the bitmap not wholly in the user half, or a fault on the bitmap that is unhandled; restartable,
 § Restartable Syscalls). A failed call clears no accessed bit.
@@ -4742,5 +4765,7 @@ source of truth.
 [memmgr Memory Pool](../../../services/memmgr/docs/memory-pool.md),
 [Restart Protocol](../../../services/svcmgr/docs/restart-protocol.md),
 [shared/syscall/README.md](../../../shared/syscall/README.md)
+
+
 
 

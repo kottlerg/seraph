@@ -2254,8 +2254,7 @@ depend on the architecture: the 128-vCPU boot, under KVM, runs it at the widest 
 set boots, and the 16-hart boot runs it past the canonical 4 CPUs on riscv64. No boot runs svctest
 or usertest at 128 harts on riscv64: svctest's timed checks are not stretched by the
 oversubscription factor as ktest's are, and a 128-hart svctest boot under TCG, at 8x
-oversubscription, runs for about half an hour and fails a check whose window the host's delays move
-([#2237](https://github.com/kottlerg/seraph/issues/2237); Known boundaries below). Each budget is
+oversubscription, runs for about half an hour (Known boundaries below). Each budget is
 the larger of three times the measured run on the reference host and that run plus 100 s, rounded up
 to a minute, the rule the disk variations' budget follows; a change to these boots' times re-derives
 them. The measured runs, at `master` f74636161, are svctest's 348 s at riscv64 16 harts and 135 s at
@@ -2806,13 +2805,11 @@ list as the tracking Issues move):
   RISC-V emulation, or real hardware.
 - riscv64, userspace past 16 harts (residual): no local run boots svctest or usertest at more than
   16 harts, since svctest's timed checks are not stretched for oversubscription (Userspace boundary
-  boots above; [#2237](https://github.com/kottlerg/seraph/issues/2237), `rtc_create_retry` at 128
-  harts). The x86_64 128-vCPU userspace boundary boot runs the same userspace code at that width,
-  and the boundary set boots the riscv64 kernel at 128 harts.
+  boots above). The x86_64 128-vCPU userspace boundary boot runs the same userspace code at that
+  width, and the boundary set boots the riscv64 kernel at 128 harts.
 - x86_64, svctest at 128 vCPUs ([#2236](https://github.com/kottlerg/seraph/issues/2236)):
   svctest's `memmgr_swap` phase fails in about 2 of 7 boots, its SNAPSHOT replying OUT_OF_MEMORY.
-  Until it is fixed, an owed x86_64 128-vCPU userspace boundary boot can fail on it; riscv64 at
-  128 harts has its own residual, #2237, above.
+  Until it is fixed, an owed x86_64 128-vCPU userspace boundary boot can fail on it.
 - Both arches, widths past 128 CPUs (residual): the boundary set stops at 128,
   so no local run exercises x2APIC destinations above APIC id 255, threshold
   effects that begin past 128 CPUs (a third CPU-set word, a bound that grows

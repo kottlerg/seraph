@@ -35,8 +35,8 @@ use free_pool::short_draw::{Selection, Take, Weighed, take, warm_budget};
 use free_pool::store::{Decoder, PageReader, encode_chunk, store_pages};
 use free_pool::{
     CHUNK_BYTES, COLD_SWEEPS, ClockHand, DEMAND_CHUNK_PAGES, DemandRegion, Finds, Fit, FrameDesc,
-    FreeRun, NO_REGION_ID, NODE_NULL, NodeIdx, PressureLevel, RECLAIM_IDLE_SWEEPS, Victim, band,
-    chunk_for, reserve_pages,
+    FreeRun, NO_REGION_ID, NODE_NULL, NodeIdx, OWN_CAP, PressureLevel, Promotable,
+    RECLAIM_IDLE_SWEEPS, SUPERPAGE_PAGES, Victim, band, chunk_for, reserve_pages,
 };
 use syscall_abi::PAGE_SIZE;
 
@@ -45,7 +45,7 @@ use crate::{
     Answer, ChunkBuf, FaultDecline, FaultTarget, Held, MapJob, MemLedger, Placed, RestoreClock,
     current_pressure, ensure_slots, insert_run, map_client_chunk, map_self, pool_total_pages,
     quiescent, recheck_deferred, release_unmapped_chunk, return_taken, select, select_at,
-    self_aspace, write_pages,
+    self_aspace, split, write_pages,
 };
 
 /// Job slots of the compression worker: evictions in flight at once.
@@ -93,6 +93,23 @@ const SWEEP_SLICE_STEPS: u64 = 512;
 /// reclaims, so a level eviction cannot bring back to `NORMAL` costs the loop
 /// a bounded share of its CPU. A tuning value that bounds no capacity.
 const SWEEP_INTERVAL_US: u64 = 10_000;
+
+/// Microseconds with no slice of the clock, the level at `NORMAL` throughout,
+/// before memmgr makes the superpage windows its slices split one large leaf
+/// again ([`repromote`]), so a level that leaves `NORMAL` again soon finds
+/// the windows' chunks still aged one by one. A tuning value that bounds no
+/// capacity.
+const REPROMOTE_HOLD_US: u64 = 1_000_000;
+
+/// Steps of one re-promotion slice ([`free_pool::Ledger::promotable_windows`]):
+/// a window or a region looked at, or a record passed. A tuning value that
+/// bounds a turn's work and no capacity: successive slices visit every window.
+const REPROMOTE_SLICE_STEPS: u64 = 256;
+
+/// Windows one re-promotion slice protects at most, each a protect of
+/// [`SUPERPAGE_PAGES`] pages under G. A tuning value that bounds a turn's
+/// work and no capacity.
+const REPROMOTE_SLICE_WINDOWS: usize = 4;
 
 /// Milliseconds the main receive thread waits for a message while memmgr
 /// reclaims or a job is in flight, and any receive thread while its own turn
@@ -171,6 +188,13 @@ struct Evictor
     hand: ClockHand,
     last_slice_us: u64,
     cache: [Option<Victim>; VICTIM_CACHE],
+    /// Whether a slice of the clock has run, and so may have split a large
+    /// leaf, since the last re-promotion pass ended.
+    repromote: bool,
+    /// Where the re-promotion pass goes on.
+    promote_hand: ClockHand,
+    /// When the last re-promotion slice ran.
+    last_promote_us: u64,
 }
 
 static EVICTOR: Claim<Evictor> = Claim::new(Evictor {
@@ -179,6 +203,9 @@ static EVICTOR: Claim<Evictor> = Claim::new(Evictor {
     hand: ClockHand::START,
     last_slice_us: 0,
     cache: [None; VICTIM_CACHE],
+    repromote: false,
+    promote_hand: ClockHand::START,
+    last_promote_us: 0,
 });
 
 /// The eviction state, claimed until the guard drops; G's holder alone calls
@@ -441,6 +468,81 @@ fn slice_due() -> Option<u64>
     (now.saturating_sub(evictor().last_slice_us) >= SWEEP_INTERVAL_US).then_some(now)
 }
 
+/// The time, in microseconds since boot, when a re-promotion slice is due
+/// this turn: a slice of the clock ran since the last pass ended, the level
+/// reads `NORMAL`, no slice has run for [`REPROMOTE_HOLD_US`], and
+/// [`SWEEP_INTERVAL_US`] has passed since the last re-promotion slice.
+/// `None` otherwise.
+fn repromote_due() -> Option<u64>
+{
+    let e = evictor();
+    if !e.repromote || current_pressure() != PressureLevel::Normal
+    {
+        return None;
+    }
+    let now = syscall::system_info(syscall_abi::SystemInfoType::ElapsedUs as u64).unwrap_or(0);
+    (now.saturating_sub(e.last_slice_us) >= REPROMOTE_HOLD_US
+        && now.saturating_sub(e.last_promote_us) >= SWEEP_INTERVAL_US)
+        .then_some(now)
+}
+
+/// One slice of the re-promotion pass, when one is due ([`repromote_due`]):
+/// find the next superpage windows whose chunks are all resident on one
+/// aligned run's frames ([`free_pool::Ledger::promotable_windows`]), and
+/// protect each to its region's rights, which every page of it holds, so the
+/// kernel makes the window one large leaf again where a split harvest of the
+/// clock made it 512 leaves (`SYS_MEM_PROTECT`; core/kernel/docs/syscalls.md).
+/// A window already one large leaf stays one, its accessed bit set. The pass
+/// ends when the hand has passed every record, and a slice of the clock starts
+/// it again. A turn with a slice sends its reply alone first
+/// ([`Answer::flush`]) and looks again once G is taken back; the protects run
+/// under G, so no window changes between its check and its protect
+/// (services/memmgr/docs/memory-pool.md § Superpage windows, Re-promotion).
+fn repromote(held: &mut Held, answer: &mut Answer)
+{
+    if repromote_due().is_none()
+    {
+        return;
+    }
+    answer.flush(held);
+    let Some(now) = repromote_due()
+    else
+    {
+        return;
+    };
+    let l: &mut MemLedger = held;
+    let mut found = [Promotable::default(); REPROMOTE_SLICE_WINDOWS];
+    let mut hand = evictor().promote_hand;
+    let (n, done) = l.promotable_windows(&mut hand, REPROMOTE_SLICE_STEPS, &mut found);
+    {
+        let mut e = evictor();
+        e.promote_hand = hand;
+        e.last_promote_us = now;
+        e.repromote = !done;
+    }
+    for w in found.get(..n).unwrap_or(&[])
+    {
+        // SAFETY: `w.aspace` is a client address space procmgr delegated
+        // (`DELEGATE_ASPACE`), never memmgr's own, so the protect changes
+        // nothing memmgr runs on. A protect that fails leaves the window as
+        // it was, its pages at the same rights.
+        let _ = unsafe {
+            syscall::mem_protect(w.cap, w.aspace, w.va, u64::from(SUPERPAGE_PAGES), w.prot)
+        };
+    }
+}
+
+/// Note a slice of the clock starting at `now`: its harvests split the large
+/// leaves they find accessed, so the re-promotion pass starts again
+/// ([`repromote`]).
+fn start_slice(now: u64)
+{
+    let mut e = evictor();
+    e.last_slice_us = now;
+    e.repromote = true;
+    e.promote_hand = ClockHand::START;
+}
+
 /// One turn's eviction work, after the turn's message, if any: drain the done
 /// jobs, then, while the clock runs and the interval since the last slice has
 /// passed, run a slice of it. A turn with either sends its reply alone first
@@ -478,9 +580,10 @@ pub(crate) fn turn(held: &mut Held, answer: &mut Answer)
     let Some(now) = slice
     else
     {
+        repromote(held, answer);
         return;
     };
-    evictor().last_slice_us = now;
+    start_slice(now);
     let background = reclaiming(l);
     let frames = background && frames_short(l);
     // While a committed draw is short, the slice finds the chunks idle for a
@@ -552,7 +655,9 @@ pub(crate) fn turn(held: &mut Held, answer: &mut Answer)
     let found = l.sweep_finding(
         &mut evictor().hand,
         SWEEP_SLICE_STEPS,
-        |aspace, va, pages, bitmap| syscall::aspace_harvest(aspace, va, pages, bitmap).is_ok(),
+        |aspace, va, pages, bitmap| {
+            syscall::aspace_harvest_flags(aspace, va, pages, bitmap, syscall::HARVEST_SPLIT).is_ok()
+        },
         &mut victims,
         finds,
     );
@@ -801,6 +906,8 @@ fn remap_target(l: &MemLedger, at: &ChunkAt<'_>, held: u64) -> FaultTarget
         cache: NODE_NULL,
         home: None,
         further: crate::Further::NONE,
+        superpage: None,
+        reserved: None,
     }
 }
 
@@ -921,7 +1028,14 @@ fn accessed_since_sweep(l: &mut MemLedger, v: &Victim) -> bool
     let (chunk_base, pages) = chunk_for(&region, v.page_base);
     let mut bitmap = [0u8; 2];
     if aspace == 0
-        || syscall::aspace_harvest(aspace, chunk_base, u64::from(pages), &mut bitmap).is_err()
+        || syscall::aspace_harvest_flags(
+            aspace,
+            chunk_base,
+            u64::from(pages),
+            &mut bitmap,
+            syscall::HARVEST_SPLIT,
+        )
+        .is_err()
     {
         return true;
     }
@@ -950,6 +1064,11 @@ fn begin(l: &mut MemLedger, v: &Victim, slot: usize, idle: u8, need: Need) -> Op
     {
         return None;
     }
+    // A chunk on its superpage window's run leaves the window first, so each
+    // of its runs is on a cap of its own wherever the eviction takes it
+    // (services/memmgr/docs/memory-pool.md § Superpage windows). A window
+    // that refuses the demotion keeps the chunk resident.
+    l.demote_chunk(reg, v.page_base, split)?;
     let (chunk_base, _) = chunk_for(&region, v.page_base);
     let (runs, n) = chunk_runs(l, reg, v.page_base);
     let runs = runs.get(..n).unwrap_or(&[]);
@@ -1234,6 +1353,7 @@ pub(crate) fn make_resident(
         // restoring one is another thread's, which the caller's stripe
         // excludes.
         ChunkState::Unbacked
+        | ChunkState::Reserved
         | ChunkState::Resident
         | ChunkState::OnDisk
         | ChunkState::Lost
@@ -1683,6 +1803,7 @@ fn select_restore_runs(
                 va: chunk_base.saturating_add(u64::from(page).saturating_mul(PAGE_SIZE)),
                 region_id: NO_REGION_ID,
                 charge: NODE_NULL,
+                window: OWN_CAP,
             };
             n = n.saturating_add(1);
             page = page.saturating_add(got);
@@ -1762,7 +1883,12 @@ pub(crate) fn read_raw(
     {
         let first = run.va.saturating_sub(chunk_base) / PAGE_SIZE;
         if window
-            .map(run.cap_slot, first, u64::from(run.page_count))
+            .map(
+                run.cap_slot,
+                run.cap_offset(),
+                first,
+                u64::from(run.page_count),
+            )
             .is_err()
         {
             mapped = false;

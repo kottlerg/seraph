@@ -808,7 +808,7 @@ fn open_slot(
     let pages = (total as u64).div_ceil(PAGE_SIZE);
     let (buf, mut window) = space.split();
     window
-        .map(cap, 0, pages)
+        .map(cap, 0, 0, pages)
         .map_err(|_| OpenFailed::Unmapped)?;
     let buf = &mut buf.0;
     if let Some(dst) = buf.get_mut(..total)

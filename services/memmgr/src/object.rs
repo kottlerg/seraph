@@ -26,7 +26,7 @@ use syscall_abi::{MSG_CAP_SLOTS_MAX, PAGE_SIZE};
 use crate::capture::Dest;
 use crate::{
     Answer, FaultDecline, MemLedger, back_span_with, cap_badge, delete_caps,
-    ensure_committed_slots, fault_target, release_unmapped_chunk,
+    ensure_committed_slots, fault_target, release_unmapped_chunk, split,
 };
 
 const _: () = assert!(FILL_CHUNKS as u64 == memmgr_labels::FILL_CHUNKS);
@@ -248,8 +248,13 @@ fn fill_region(l: &mut MemLedger, req: &IpcMessage, handle: Option<u64>) -> Resu
     {
         match path(l, f)
         {
+            // A reserved chunk's window goes back to the pool before the
+            // fill backs the chunk (services/memmgr/docs/memory-pool.md
+            // § Superpage windows).
             FillPath::Back =>
-            {}
+            {
+                l.release_reserved_chunk(f.reg, f.chunk.va, split);
+            }
             FillPath::Skip => continue,
             // Resident when checked, the chunk was evicted by this request's
             // own draws for room: a failure part way, as a draw the pool

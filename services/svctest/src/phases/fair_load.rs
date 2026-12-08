@@ -63,7 +63,8 @@
 //! The host holds come from the kernel's late-tick record
 //! (core/kernel/docs/scheduler.md § Late Ticks). Each run of a load starts a
 //! reader at [`RECORD_LEVEL`] on every CPU, pinned there, which reads its CPU's
-//! record every [`READ_EVERY`]. The record holds each tick that entered a tick
+//! record every [`READ_EVERY`], from before the load starts until the probe's
+//! last call has returned. The record holds each tick that entered a tick
 //! period or more past its deadline, and the part of that lateness the kernel
 //! can prove was the host's:
 //!
@@ -87,9 +88,10 @@
 //!   with `--alone` (docs/testing.md § Coverage tiers, When the runs are owed).
 //!
 //! Guest work makes no host hold, so a call that guest work delays stays in the
-//! judgement. A ready thread at a higher strict-priority level, such as a
-//! driver at `AUX_DRIVER_PRIORITY` writing logd's output, delays no tick, and
-//! neither does kernel time with interrupts on. A tick the kernel delayed with
+//! judgement, unless one CPU's host holds inside it are as long as its excess.
+//! A ready thread at a higher strict-priority level, such as a driver at
+//! `AUX_DRIVER_PRIORITY` writing logd's output, delays no tick, and neither
+//! does kernel time with interrupts on. A tick the kernel delayed with
 //! interrupts masked is the guest's. This bounds the interrupts-off case: the
 //! host part holds no time the guest ran with interrupts masked, apart from the
 //! handler of an NMI or SSE event taken in the idle halt, which runs for
@@ -102,11 +104,14 @@
 //! excuses nothing.
 //!
 //! A logd call under the mixed load past [`LOGD_CALL_BOUND`] is excused, and
-//! left out of the judged calls, when the host time inside it brings it within
-//! the bound, every CPU's holds counted once where they overlap. Every other
-//! call stays, however much a hold overlaps it. logd and its callers are not
-//! pinned, so the kernel may run them on any CPU, and the holds of every CPU
-//! count. A hold of a CPU the call did not wait on excuses time the host did
+//! left out of the judged calls, when the host time of one CPU inside it brings
+//! it within the bound. Every other call stays, however much a hold overlaps
+//! it. logd and its callers are not pinned, so the kernel may run them on any
+//! CPU, and the phase cannot see which CPUs a call waited on: the CPU that held
+//! the most host time inside the call excuses it. The host time of different
+//! CPUs is never added, since at 16 or 128 CPUs the holds of the idle CPUs
+//! together cover most of a call while no one of them covers much of it. A
+//! hold of a CPU the call did not wait on can still excuse time the host did
 //! not cost the call.
 //!
 //! The calls the holds excuse are therefore bounded: at most one in
@@ -136,7 +141,8 @@
 
 use std::os::seraph::thread::BuilderExt;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant, SystemTime};
 
 use ipc::IpcMessage;
@@ -216,7 +222,8 @@ const MEDIAN_FACTOR: u32 = 10;
 /// TCG.
 const MIN_JUDGED_CALLS: usize = 10;
 
-/// The time outside host holds, summed over the runs of the mixed load, in
+/// The time outside host holds (each run's window less the host time of the
+/// CPU that held the most of it), summed over the runs of the mixed load, in
 /// which the probe is to make [`MIN_JUDGED_CALLS`] logd calls: most of one
 /// probe window (`LOAD_FOR` less `SETTLE` and `MARGIN`, 2.4 s), in which
 /// the probe makes about thirty on a riscv64 debug boot at 4 CPUs under TCG.
@@ -331,8 +338,8 @@ struct Probe
 
 /// A run of the CPU-bound load: the probe's calls and the witness's rate,
 /// and the probe's window (from the end of its settle, where it was to start,
-/// to its end), its logd and timed calls, the host holds of every CPU and
-/// those of the probe's CPU, as spans from the load's start.
+/// to its end), its logd and timed calls, and the host holds of each CPU, by
+/// CPU, the probe's last, as spans from the load's start.
 struct SpinRun
 {
     probe: Probe,
@@ -340,20 +347,24 @@ struct SpinRun
     window: Span,
     logd: Vec<Span>,
     timed: Vec<Span>,
-    holds: Vec<Span>,
-    probe_holds: Vec<Span>,
+    holds: Vec<Vec<Span>>,
 }
 
-/// What a record reader read of its CPU's late-tick record: the host holds,
-/// as spans from the load's start, the records, the guest's part of their
-/// lateness, and the records the ring overwrote before the reader reached
-/// them.
+impl SpinRun
+{
+    /// The host holds of the probe's CPU, the last.
+    fn probe_holds(&self) -> &[Span]
+    {
+        self.holds.last().map_or(&[], Vec::as_slice)
+    }
+}
+
+/// What a record reader read of its CPU's late-tick record: the records,
+/// and the records the ring overwrote before the reader reached them.
 #[derive(Default)]
 struct Record
 {
-    holds: Vec<Span>,
-    records: u64,
-    guest_us: u64,
+    ticks: Vec<LateTick>,
     lost: u64,
 }
 
@@ -463,6 +474,7 @@ fn reap_load(mut child: std::process::Child, load: &Load)
 fn spin_load(what: &str, probe_cpu: u32, callers: Option<&Load>) -> SpinRun
 {
     let witness = AtomicU64::new(0);
+    let readers = start_readers(probe_cpu);
     let child = callers.map(spawn_load);
     // The record's clock is the one `Instant` reads, so a record's deadline
     // less `origin_us` is its offset from `started`, to the microseconds
@@ -470,7 +482,6 @@ fn spin_load(what: &str, probe_cpu: u32, callers: Option<&Load>) -> SpinRun
     let origin_us = syscall::system_info(syscall_abi::SystemInfoType::ElapsedUs as u64)
         .expect("fair_load: the elapsed clock");
     let started = Instant::now();
-    let readers = start_readers(probe_cpu, started, origin_us);
     let ((calls, rate, from), blocks) = std::thread::scope(|scope| {
         let spinners: Vec<_> = (0..LOAD_THREADS)
             .map(|n| {
@@ -525,8 +536,13 @@ fn spin_load(what: &str, probe_cpu: u32, callers: Option<&Load>) -> SpinRun
         at: opened,
         took: since(from).saturating_add(rate.over).saturating_sub(opened),
     };
-    let (holds, probe_holds) =
-        join_readers(what, readers, window, since(from).saturating_sub(opened));
+    let holds = join_readers(
+        what,
+        readers,
+        origin_us,
+        window,
+        since(from).saturating_sub(opened),
+    );
     let spans = |at: &[Instant], took: &[Duration]| -> Vec<Span> {
         at.iter()
             .zip(took)
@@ -545,76 +561,102 @@ fn spin_load(what: &str, probe_cpu: u32, callers: Option<&Load>) -> SpinRun
         logd,
         timed,
         holds,
-        probe_holds,
     }
 }
 
-/// Start a record reader ([`read_record`]) on every CPU up to `probe_cpu`,
-/// the last, at [`RECORD_LEVEL`], for a load that started at `started`, when
-/// the record's clock read `origin_us`.
-fn start_readers(
-    probe_cpu: u32,
-    started: Instant,
-    origin_us: u64,
-) -> Vec<std::thread::JoinHandle<Record>>
+/// The record readers of a run of a load, one per CPU, and the flag that
+/// ends their reads.
+struct Readers
 {
-    (0..=probe_cpu)
+    handles: Vec<std::thread::JoinHandle<Record>>,
+    done: Arc<AtomicBool>,
+}
+
+/// Start a record reader ([`read_record`]) on every CPU up to `probe_cpu`,
+/// the last, at [`RECORD_LEVEL`], and return once each has set its cursor on
+/// its CPU's record, so that the load, started after, runs with every CPU's
+/// record read and none of the readers' start inside its time.
+fn start_readers(probe_cpu: u32) -> Readers
+{
+    // Every reader, and this thread.
+    let ready = Arc::new(Barrier::new((0..=probe_cpu).count().saturating_add(1)));
+    let done = Arc::new(AtomicBool::new(false));
+    let handles = (0..=probe_cpu)
         .map(|cpu| {
+            let (ready, done) = (Arc::clone(&ready), Arc::clone(&done));
             std::thread::Builder::new()
-                .spawn_at_priority(RECORD_LEVEL, move || read_record(cpu, started, origin_us))
+                .spawn_at_priority(RECORD_LEVEL, move || read_record(cpu, &ready, &done))
                 .unwrap_or_else(|e| {
                     panic!("fair_load: spawning the record reader of CPU {cpu} failed: {e}")
                 })
         })
-        .collect()
+        .collect();
+    ready.wait();
+    Readers { handles, done }
 }
 
-/// Wait for the record `readers` of the load `what`, log what they read over
-/// the probe's `window`, which opened `late` before the probe's first call,
-/// and return the host holds of every CPU and those of the probe's, the last.
+/// End the reads of `readers`, those of the load `what` whose probe has made
+/// its last call, wait for them, log what they read over the probe's
+/// `window`, which opened `late` before the probe's first call, and return
+/// the host holds of each CPU, by CPU, as spans from `origin_us` on the
+/// record's clock.
 fn join_readers(
     what: &str,
-    readers: Vec<std::thread::JoinHandle<Record>>,
+    readers: Readers,
+    origin_us: u64,
     window: Span,
     late: Duration,
-) -> (Vec<Span>, Vec<Span>)
+) -> Vec<Vec<Span>>
 {
+    readers.done.store(true, Ordering::Release);
     let records: Vec<Record> = readers
+        .handles
         .into_iter()
         .map(|h| {
             h.join()
                 .unwrap_or_else(|_| panic!("fair_load: a record reader under {what} panicked"))
         })
         .collect();
-    let probe_holds = records
-        .last()
-        .map_or_else(Vec::new, |record| record.holds.clone());
-    let holds: Vec<Span> = records
+    let holds: Vec<Vec<Span>> = records
         .iter()
-        .flat_map(|record| record.holds.iter().copied())
+        .map(|record| {
+            record
+                .ticks
+                .iter()
+                .filter_map(|tick| tick.host_hold(origin_us))
+                .collect()
+        })
         .collect();
+    let every: Vec<Span> = holds.iter().flatten().copied().collect();
     let sum = |of: fn(&Record) -> u64| records.iter().map(of).fold(0u64, u64::saturating_add);
+    let ticks: usize = records.iter().map(|r| r.ticks.len()).sum();
     std::os::seraph::log!(
-        "fair_load: {what}: late ticks, cpus={} records={} holds={} host={} us \
-         probe_cpu_host={} us guest_late={} us lost={} window={} us late={} us",
+        "fair_load: {what}: late ticks, cpus={} records={} holds={} host_one_cpu={} us \
+         host_any_cpu={} us probe_cpu_host={} us guest_late={} us lost={} window={} us \
+         late={} us",
         records.len(),
-        sum(|r| r.records),
-        holds.len(),
-        svctest_fair_judge::host_within(&holds, window).as_micros(),
-        svctest_fair_judge::host_within(&probe_holds, window).as_micros(),
-        sum(|r| r.guest_us),
+        ticks,
+        every.len(),
+        svctest_fair_judge::longest_host_within(&holds, window).as_micros(),
+        svctest_fair_judge::host_within(&every, window).as_micros(),
+        svctest_fair_judge::host_within(holds.last().map_or(&[][..], Vec::as_slice), window)
+            .as_micros(),
+        sum(|r| r
+            .ticks
+            .iter()
+            .map(|t| t.guest_us())
+            .fold(0u64, u64::saturating_add)),
         sum(|r| r.lost),
         window.took.as_micros(),
         late.as_micros()
     );
-    (holds, probe_holds)
+    holds
 }
 
 /// A record reader: pinned to `cpu`, set its cursor on that CPU's late-tick
-/// record, then read the record every [`READ_EVERY`] until [`LOAD_FOR`] has
-/// passed since `started`, and once more, and return what it read, the
-/// holds as spans from `origin_us` on the record's clock.
-fn read_record(cpu: u32, started: Instant, origin_us: u64) -> Record
+/// record, meet the other readers at `ready`, then read the record every
+/// [`READ_EVERY`] until `done` is set, and once more, and return what it read.
+fn read_record(cpu: u32, ready: &Barrier, done: &AtomicBool) -> Record
 {
     pin_self(cpu);
     // A thread's first call on a CPU sets its cursor at the CPU's next
@@ -624,13 +666,14 @@ fn read_record(cpu: u32, started: Instant, origin_us: u64) -> Record
         first == Err(SyscallError::InvalidState as i64),
         "fair_load: the first read of CPU {cpu}'s late-tick record answered {first:?}"
     );
+    ready.wait();
     let mut record = Record::default();
-    while started.elapsed() < LOAD_FOR
+    while !done.load(Ordering::Acquire)
     {
         std::thread::sleep(READ_EVERY);
-        drain_record(cpu, origin_us, &mut record);
+        drain_record(cpu, &mut record);
     }
-    drain_record(cpu, origin_us, &mut record);
+    drain_record(cpu, &mut record);
     let lost = syscall::late_ticks(LATE_TICKS_LOST).unwrap_or_else(|e| {
         panic!("fair_load: reading CPU {cpu}'s lost late-tick records failed ({e})")
     });
@@ -641,7 +684,7 @@ fn read_record(cpu: u32, started: Instant, origin_us: u64) -> Record
 /// Read every record of `cpu`'s late-tick record past the calling thread's
 /// cursor into `record`. A record the ring overwrote between the reads of
 /// its deadline and its span is counted as lost.
-fn drain_record(cpu: u32, origin_us: u64, record: &mut Record)
+fn drain_record(cpu: u32, record: &mut Record)
 {
     loop
     {
@@ -656,10 +699,7 @@ fn drain_record(cpu: u32, origin_us: u64, record: &mut Record)
         {
             Ok(span) =>
             {
-                let tick = LateTick::from_words(deadline, span);
-                record.records = record.records.saturating_add(1);
-                record.guest_us = record.guest_us.saturating_add(tick.guest_us());
-                record.holds.extend(tick.host_hold(origin_us));
+                record.ticks.push(LateTick::from_words(deadline, span));
             }
             Err(e) if e == SyscallError::InvalidState as i64 =>
             {
@@ -710,7 +750,7 @@ fn judge(run: &SpinRun, quiet_median: Duration, held: Duration)
         median: quiet_median.saturating_mul(MEDIAN_FACTOR),
         stalls_max: HOST_STALLS_MAX,
     };
-    for slow in svctest_fair_judge::slow_calls(&calls, rate, &run.probe_holds, &rules)
+    for slow in svctest_fair_judge::slow_calls(&calls, rate, run.probe_holds(), &rules)
     {
         std::os::seraph::log!(
             "fair_load: timed call took {} us, advanced={} expected={} host={} us cause={}",
@@ -726,7 +766,7 @@ fn judge(run: &SpinRun, quiet_median: Duration, held: Duration)
             }
         );
     }
-    match svctest_fair_judge::judge_timed(&calls, rate, &run.probe_holds, &rules)
+    match svctest_fair_judge::judge_timed(&calls, rate, run.probe_holds(), &rules)
     {
         TimedVerdict::Within { .. } => (),
         TimedVerdict::WitnessStill => panic!(

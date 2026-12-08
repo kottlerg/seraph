@@ -12,7 +12,7 @@ use std::time::Duration;
 use super::{
     CallRules, CallVerdict, LateTick, Rate, Run, Shortfall, SlowCause, Span, TimedRules,
     TimedVerdict, WitnessedCall, classify, excused, held_bound, host_within, judge_calls,
-    judge_timed, quantile, slow_calls, spinner_cpu, spinners_beside,
+    judge_timed, longest_host_within, quantile, slow_calls, spinner_cpu, spinners_beside,
 };
 
 fn ms(n: u64) -> Duration
@@ -52,8 +52,14 @@ fn calls(n: u32, from: Duration, every: Duration, took: Duration) -> Vec<Span>
         .collect()
 }
 
-/// Judge the calls of one run.
+/// Judge the calls of one run whose host holds are all one CPU's.
 fn judge_one(calls: &[Span], holds: &[Span], window: Span) -> CallVerdict
+{
+    judge_cpus(calls, &[holds.to_vec()], window)
+}
+
+/// Judge the calls of one run with the host holds of each CPU in `holds`.
+fn judge_cpus(calls: &[Span], holds: &[Vec<Span>], window: Span) -> CallVerdict
 {
     judge_calls(
         &[Run {
@@ -143,19 +149,26 @@ fn host_time_is_clipped_to_the_window_and_counted_once_in_any_order()
 fn a_call_is_excused_only_when_the_host_time_inside_it_brings_it_within_the_bound()
 {
     let call = span(ms(1000), ms(500));
-    // 200 ms of holds inside it, from two CPUs that overlap by 40 ms.
-    let two = [span(ms(1000), ms(120)), span(ms(1080), ms(120))];
-    assert!(excused(call, &two, ms(300)));
-    // One of them leaves 380 ms.
-    assert!(!excused(call, &two[..1], ms(300)));
-    // A hold before the call, however long, excuses none of it.
-    assert!(!excused(call, &[span(ms(0), ms(999))], ms(300)));
+    assert!(excused(call, ms(200), ms(300)));
+    assert!(!excused(call, ms(199), ms(300)));
     // A call within the bound is never excused: it is judged, and passes.
-    assert!(!excused(
-        span(ms(0), ms(300)),
-        &[span(ms(0), ms(300))],
-        ms(300)
-    ));
+    assert!(!excused(span(ms(0), ms(300)), ms(300), ms(300)));
+}
+
+#[test]
+fn the_longest_host_time_is_one_cpus_never_a_sum_of_cpus()
+{
+    let call = span(ms(1000), ms(500));
+    // One CPU held twice inside the call, the holds overlapping by 40 ms; a
+    // second CPU held for 150 ms; a hold before the call.
+    let cpus = [
+        vec![span(ms(1000), ms(120)), span(ms(1080), ms(120))],
+        vec![span(ms(1200), ms(150))],
+        vec![span(ms(0), ms(999))],
+    ];
+    assert_eq!(longest_host_within(&cpus, call), ms(200));
+    assert_eq!(longest_host_within(&cpus[1..], call), ms(150));
+    assert_eq!(longest_host_within(&[], call), Duration::ZERO);
 }
 
 #[test]
@@ -284,7 +297,7 @@ fn a_second_run_makes_up_the_calls_a_held_run_lost()
             &[
                 Run {
                     calls: &first,
-                    holds: &holds,
+                    holds: &[holds.to_vec()],
                     window,
                 },
                 Run {
@@ -314,12 +327,12 @@ fn runs_short_over_enough_time_outside_holds_are_the_kernels()
     let runs = [
         Run {
             calls: &three,
-            holds: &holds,
+            holds: &[holds.to_vec()],
             window,
         },
         Run {
             calls: &three,
-            holds: &holds,
+            holds: &[holds.to_vec()],
             window,
         },
     ];
@@ -371,7 +384,7 @@ fn a_hold_excuses_calls_of_its_own_run_only()
             &[
                 Run {
                     calls: &first,
-                    holds: &holds,
+                    holds: &[holds.to_vec()],
                     window,
                 },
                 Run {
@@ -483,31 +496,50 @@ fn a_call_past_the_bound_by_more_than_the_host_time_inside_it_stays_and_fails()
 }
 
 #[test]
-fn the_holds_of_every_cpu_count_once_toward_a_calls_excuse()
+fn one_cpus_host_time_inside_a_call_excuses_it()
 {
     let window = span(ms(0), ms(2400));
     let mut all = calls(20, ms(0), ms(50), us(400));
     all.push(span(ms(1000), ms(500)));
-    // Two CPUs' holds inside the call, 200 ms together once their 40 ms of
-    // overlap is counted once: the call is excused.
-    let both = [span(ms(1000), ms(120)), span(ms(1080), ms(120))];
+    // One CPU held 200 ms inside the call: it is excused.
+    let one = [vec![span(ms(1000), ms(120)), span(ms(1080), ms(120))]];
     assert!(matches!(
-        judge_one(&all, &both, window),
+        judge_cpus(&all, &one, window),
         CallVerdict::Judged {
             judged: 20,
             within: true,
             ..
         }
     ));
-    // One CPU's alone leaves it 380 ms, past the bound.
-    assert!(matches!(
-        judge_one(&all, &both[..1], window),
+}
+
+// Review of PR #2253 at 30a3796c1: the holds of every CPU merged into one
+// cover most of a window at 16 or 128 CPUs, where idle CPUs keep ticking, so
+// they excused a call that guest work delayed. Sixty-four CPUs each held 10 ms
+// at a different moment inside a 500 ms call cover over 600 ms together,
+// and excuse nothing.
+#[test]
+fn holds_of_many_cpus_inside_a_call_do_not_add_up_to_an_excuse()
+{
+    let window = span(ms(0), ms(2400));
+    let mut all = calls(20, ms(0), ms(50), us(400));
+    all.push(span(ms(1000), ms(500)));
+    let many: Vec<Vec<Span>> = (0..64)
+        .map(|k| {
+            vec![span(
+                ms(1000).saturating_add(us(7800).saturating_mul(k)),
+                ms(10),
+            )]
+        })
+        .collect();
+    assert_eq!(
+        judge_cpus(&all, &many, window),
         CallVerdict::Judged {
+            slowest: ms(500),
             judged: 21,
             within: false,
-            ..
         }
-    ));
+    );
 }
 
 #[test]

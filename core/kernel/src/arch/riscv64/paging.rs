@@ -704,6 +704,12 @@ fn levels_above(stop: usize, top: usize) -> impl Iterator<Item = usize>
 /// `root_va` must be the VA of a valid, exclusively-owned table frame at
 /// level `top`, and `ensure` must return the VA of a valid, exclusively-owned
 /// table frame for every entry it is handed.
+#[expect(
+    clippy::inline_always,
+    reason = "each walk instance has one caller, which the per-page map and protect inline at \
+              both their callers; out of line, every map pays a call for the walk"
+)]
+#[inline(always)]
 unsafe fn descend_alloc(
     root_va: u64,
     virt: u64,
@@ -1165,6 +1171,10 @@ fn rv_walk_or_alloc(entry: &mut PageTableEntry) -> Result<u64, PagingError>
 /// held. `aso` must be the wrapper paired with the page table at
 /// `root_virt`.
 #[cfg(not(test))]
+// Inlined into both its callers, a one-page SYS_MEM_MAP's map and each page of
+// a longer one's piece: out of line, every map pays a call and its flags, grant
+// and outcome through memory.
+#[inline(always)]
 pub unsafe fn map_user_page_pooled(
     root_virt: u64,
     virt: u64,
@@ -2695,6 +2705,10 @@ pub unsafe fn flush_kernel_page(virt: u64)
 /// root frame, `aso` must wrap that page table, and the caller must hold its
 /// `pt_lock`. Caller must have validated W^X and rights before calling.
 #[cfg(not(test))]
+// Inlined into both its callers, a one-page SYS_MEM_PROTECT's protect and each
+// page of a longer one's piece: out of line, every protect pays a call and its
+// flags and outcome through memory.
+#[inline(always)]
 pub unsafe fn protect_user_page(
     root_virt: u64,
     virt: u64,

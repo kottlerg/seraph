@@ -437,6 +437,8 @@ pub fn sys_cap_create_notification(tf: UserFrame) -> Result<u64, SyscallError>
 /// - page 1 — root page table (PML4 or PML5 / RISC-V root), zeroed, kernel-half PT
 ///   entries copied from the active root.
 /// - pages `2..init_pages` — PT growth pool. Drawn on demand by
+///   [`AddressSpace::map_page_pooled`](crate::mm::address_space::AddressSpace::map_page_pooled)
+///   and
 ///   [`LeafPiece::map_page`](crate::mm::address_space::LeafPiece::map_page)
 ///   for intermediate PT levels.
 ///

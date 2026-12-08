@@ -449,6 +449,36 @@ pub(crate) fn region_pieces(base: u64, page_count: usize) -> impl Iterator<Item 
     })
 }
 
+/// Whether `[base, end)`, a non-empty page-aligned span, lies in one piece
+/// ([`region_pieces`]), which a mapping syscall then does with no piece walk.
+/// An empty span, which only a path past a mispredicted check holds, may be
+/// reported as one piece, whose walk then covers no page.
+#[expect(
+    clippy::inline_always,
+    reason = "each mapping syscall asks once; out of line, a one-page call pays a call for an \
+              exclusive-or and a compare"
+)]
+#[inline(always)]
+pub(crate) fn in_one_piece(base: u64, end: u64) -> bool
+{
+    // The span's last byte lies in base's piece exactly when the two addresses
+    // agree above the piece's bits.
+    (base ^ end.wrapping_sub(1)) < REGION_PIECE_BYTES
+}
+
+/// The page count of the first piece of `[base, + page_count pages)`
+/// ([`region_pieces`]), at most `page_count`. `base` is page-aligned.
+pub(crate) fn first_piece_pages(base: u64, page_count: usize) -> usize
+{
+    // The bytes from base to the next piece boundary: at most one piece, so
+    // the subtraction does not wrap.
+    let to_boundary = REGION_PIECE_BYTES.wrapping_sub(base & (REGION_PIECE_BYTES - 1));
+    to_boundary
+        .checked_div(PAGE_SIZE as u64)
+        .and_then(|pages| usize::try_from(pages).ok())
+        .map_or(page_count, |pages| pages.min(page_count))
+}
+
 /// The byte of a `SYS_ASPACE_HARVEST` bitmap, and the bit in it, that report
 /// the page at `va` of a range starting at page-aligned `virt_base`: page `i`
 /// is bit `i % 8` of byte `i / 8`. `None` only when the page index does not
@@ -1212,6 +1242,80 @@ impl AddressSpace
         Ok(())
     }
 
+    /// Map one page of a one-page `SYS_MEM_MAP` call: `virt` to `phys`
+    /// with `flags`, recording `grant`, the Write and Execute rights of the
+    /// capability the map syscall named, in the leaf, as [`map_page`](Self::map_page)
+    /// maps a page, with the page-table frames drawn from `aso`'s growth pool
+    /// in place of the kernel page-table pool. A replaced leaf's remote
+    /// invalidation is made here, for the one page, after `pt_lock` is
+    /// released; a call of more than one page maps through
+    /// [`LeafPiece::map_page`], which leaves it to the piece's end.
+    ///
+    /// The `aso` MUST wrap *this* `AddressSpace`. `sys_mem_map` enforces this
+    /// implicitly because it resolves both via the same capability.
+    ///
+    /// # Errors
+    /// As [`map_page`](Self::map_page)'s, with the page-table frames drawn
+    /// from `aso`'s pool.
+    ///
+    /// # Safety
+    /// Same contract as [`map_page`](Self::map_page).
+    #[cfg(not(test))]
+    pub unsafe fn map_page_pooled(
+        &self,
+        virt: u64,
+        phys: u64,
+        flags: crate::mm::paging::PageFlags,
+        grant: crate::mm::paging::LeafGrant,
+        aso: &crate::cap::object::AddressSpaceObject,
+    ) -> Result<(), ()>
+    {
+        use crate::arch::current::paging::{flush_page, map_user_page_pooled, translate_user_page};
+
+        // The user range bounds every leaf, as in `map_page`.
+        if !crate::mm::in_user_range(virt)
+        {
+            return Err(());
+        }
+        // Count the new leaf before it is installed, as `map_page` does.
+        crate::mm::frame_map::raise(phys)?;
+        crate::percpu::preempt_disable();
+        self.pt_lock();
+
+        // SAFETY: as in `map_page`.
+        let prior = unsafe { translate_user_page(self.root_virt, virt) }.map(|(p, _)| p);
+        // SAFETY: caller's contract; aso pairs with this AS.
+        let Ok(outcome) =
+            (unsafe { map_user_page_pooled(self.root_virt, virt, phys, flags, grant, aso) })
+        else
+        {
+            self.pt_unlock();
+            crate::percpu::preempt_enable();
+            crate::mm::frame_map::lower(phys);
+            return Err(());
+        };
+
+        // Local TLB invalidation under pt_lock; conditional remote shootdown
+        // after unlock (a fresh map or a widen elides it, as in `map_page`).
+        // SAFETY: virt is a valid user virtual address.
+        unsafe {
+            flush_page(virt);
+        }
+
+        self.pt_unlock();
+        if outcome.needs_remote_shootdown()
+        {
+            self.shootdown_remote(virt);
+        }
+        crate::percpu::preempt_enable();
+        if let Some(prior) = prior
+        {
+            crate::mm::frame_map::lower(prior);
+        }
+
+        Ok(())
+    }
+
     /// Map the [`USER_MAP_GROUP_PAGES`](crate::arch::current::paging::USER_MAP_GROUP_PAGES)
     /// pages from `virt` to the contiguous frames from `phys` as one
     /// contiguity group, a RISC-V Svnapot 64 KiB group
@@ -1838,6 +1942,74 @@ impl AddressSpace
         // The invalidation above covers every leaf the walk cleared.
         batch.release_into(&crate::mm::frame_map::FRAME_MAP);
         freed
+    }
+
+    /// Change the permission flags of the 4 KiB leaf at `virt`, the page of a
+    /// one-page `SYS_MEM_PROTECT` call, to `flags`, as
+    /// [`LeafPiece::protect_page`] does for a page of a longer call's piece,
+    /// but with the remote invalidation of a permission narrow made here, for
+    /// the one page, after `pt_lock` is released; a widen owes none
+    /// (`core/kernel/docs/memory-internals.md` § SMP TLB Shootdown). The
+    /// grant check, the large-leaf handling, the result and the errors are
+    /// [`LeafPiece::protect_page`]'s.
+    ///
+    /// # Errors
+    /// As [`LeafPiece::protect_page`]'s.
+    ///
+    /// # Safety
+    /// `virt` must be in the user half, and `aso` must wrap *this*
+    /// `AddressSpace`. `virt` need not be mapped: a concurrent unmap can
+    /// remove the page at any time, and the mapping is checked under
+    /// `pt_lock`.
+    #[cfg(not(test))]
+    pub unsafe fn protect_page(
+        &self,
+        virt: u64,
+        flags: crate::mm::paging::PageFlags,
+        aso: &crate::cap::object::AddressSpaceObject,
+    ) -> Result<bool, crate::mm::paging::PagingError>
+    {
+        use crate::arch::current::paging::{flush_page, protect_user_page};
+
+        crate::percpu::preempt_disable();
+        self.pt_lock();
+
+        // SAFETY: root_virt is valid; virt is in user range and aso wraps this
+        // AS (caller's contract); pt_lock is held.
+        let (outcome, may_promote) =
+            match unsafe { protect_user_page(self.root_virt, virt, flags, aso) }
+            {
+                Ok(protected) => protected,
+                Err(e) =>
+                {
+                    self.pt_unlock();
+                    crate::percpu::preempt_enable();
+                    return Err(e);
+                }
+            };
+
+        // Local TLB invalidation for the protected page, under pt_lock. The
+        // current CPU does not IPI itself.
+        // SAFETY: virt is a valid user virtual address.
+        unsafe {
+            flush_page(virt);
+        }
+
+        // Drop pt_lock before the (conditional) synchronous remote shootdown,
+        // so a concurrent map or unmap of this address space need not wait
+        // behind its IPI ack-wait. Preemption stays disabled, so any shootdown
+        // is complete before this returns. A widen strands only a re-walkable
+        // stale entry and skips the remote shootdown; a narrow leaves
+        // over-broad rights cached and stays synchronous. See
+        // `shootdown_remote` and [`MapOutcome`](crate::mm::paging::MapOutcome).
+        self.pt_unlock();
+        if outcome.needs_remote_shootdown()
+        {
+            self.shootdown_remote(virt);
+        }
+        crate::percpu::preempt_enable();
+
+        Ok(may_promote)
     }
 
     /// Set bit `i % 8` of `bitmap[i / 8]` for each mapped page `i` of
@@ -2690,8 +2862,10 @@ pub struct LeafPiece<'a>
     /// A leaf written since the last invalidation may still be cached on
     /// another CPU with the translation it replaced.
     owed: bool,
-    /// Frames of replaced leaves, lowered once the piece is invalidated.
-    replaced: crate::mm::frame_map::ReleaseBatch,
+    /// Frames of replaced leaves, lowered once the piece is invalidated;
+    /// none until a leaf is replaced, so that a piece that replaces none
+    /// never clears a batch.
+    replaced: Option<crate::mm::frame_map::ReleaseBatch>,
 }
 
 #[cfg(not(test))]
@@ -2716,7 +2890,7 @@ impl<'a> LeafPiece<'a>
             base,
             pages,
             owed: false,
-            replaced: crate::mm::frame_map::ReleaseBatch::new(),
+            replaced: None,
         }
     }
 
@@ -2837,11 +3011,18 @@ impl<'a> LeafPiece<'a>
     /// when the batch is full.
     fn release_after_invalidation(&mut self, phys: u64)
     {
-        if !self.replaced.push(phys)
+        if self
+            .replaced
+            .get_or_insert_with(crate::mm::frame_map::ReleaseBatch::new)
+            .push(phys)
         {
-            self.invalidate();
-            self.replaced.release_into(&crate::mm::frame_map::FRAME_MAP);
-            let _ = self.replaced.push(phys);
+            return;
+        }
+        self.invalidate();
+        if let Some(replaced) = &mut self.replaced
+        {
+            replaced.release_into(&crate::mm::frame_map::FRAME_MAP);
+            let _ = replaced.push(phys);
         }
     }
 
@@ -2865,7 +3046,10 @@ impl Drop for LeafPiece<'_>
     {
         self.invalidate();
         crate::percpu::preempt_enable();
-        self.replaced.release_into(&crate::mm::frame_map::FRAME_MAP);
+        if let Some(replaced) = &mut self.replaced
+        {
+            replaced.release_into(&crate::mm::frame_map::FRAME_MAP);
+        }
     }
 }
 

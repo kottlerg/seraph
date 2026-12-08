@@ -281,8 +281,14 @@ impl UserFrame
 /// What a handler that works in pieces returns: the call is done, or it
 /// stopped between two pieces with its rest in the frame
 /// ([`UserFrame::continue_call`]).
+///
+/// One word wide, so that a handler's `Result<Progress, SyscallError>` is
+/// returned in two registers, as a plain handler's `Result<u64, _>` is:
+/// as a byte-tagged enum it is returned through memory, which every mapping
+/// syscall pays.
 #[cfg(not(test))]
 #[must_use]
+#[repr(u64)]
 pub(crate) enum Progress
 {
     /// The call did all its work; it returns 0.

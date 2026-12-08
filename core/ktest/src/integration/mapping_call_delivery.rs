@@ -38,8 +38,9 @@
 //! unmapped ([`AliasSpan::all_unmapped`]), and a delivery was at a
 //! continuation, with every such delivery's instruction pointer at the syscall
 //! instruction. An attempt with no delivery at a continuation (the call ended
-//! before the first fault, or the upcall was delivered at the call's final
-//! return) tells nothing about the kernel: the case makes it again with the
+//! before the first fault, the upcall was delivered at the call's final
+//! return, or the unmapper had exited before the post) tells nothing about the
+//! kernel: the case makes it again with the
 //! span doubled, from [`FIRST_SPAN_PAGES`] up to [`MOST_SPAN_PAGES`], and
 //! fails for want of a conclusive attempt past that.
 //!
@@ -462,8 +463,21 @@ fn attempt_upcall(ctx: &TestContext, span: &AliasSpan<'_>) -> Result<Attempt, &'
     let outcome = (|| {
         let (unmapper, aspace) = start_unmapper(ctx, span, (ep, FAULT_CLASS_UPCALL), done, 0)?;
         await_started()?;
-        thread_post_upcall(unmapper.th, COOKIE, 0)
-            .map_err(|_| "mapping_call_delivery: thread_post_upcall failed")?;
+        match thread_post_upcall(unmapper.th, COOKIE, 0)
+        {
+            Ok(()) =>
+            {}
+            // The unmapper finished its call and exited before the post, as a
+            // short span lets it while the harness's CPU is held: no delivery,
+            // so the attempt is inconclusive.
+            Err(e) if e == SyscallError::InvalidState as i64 =>
+            {
+                let bits = await_done(done, 0);
+                drop(unmapper);
+                return judge(span, bits, &Tally::default());
+            }
+            Err(_) => return Err("mapping_call_delivery: thread_post_upcall failed"),
+        }
         let mut tally = Tally::default();
         // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
         let received =

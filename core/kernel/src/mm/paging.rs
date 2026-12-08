@@ -157,7 +157,7 @@ pub enum PagingError
     /// carve in stage 2 (its size is an upper bound, so this is a defect).
     OutOfFrames,
     /// The target virtual address is not mapped (returned by the protect walk,
-    /// `LeafPiece::protect_page`).
+    /// `AddressSpace::protect_page` and `LeafPiece::protect_page`).
     NotMapped,
     /// A permission change asked for write or execute that the leaf's
     /// [`LeafGrant`] lacks (returned by the protect walk).

@@ -197,10 +197,11 @@ The frame map table holds one 32-bit word per 4 KiB frame of RAM: the frame's co
 Every path that installs or removes a user leaf keeps it, on both architectures, and the paging
 code's comments refer here rather than restate it:
 
-- **Install.** `AddressSpace::map_page` and `LeafPiece::map_page` raise the new frame's count before
-  the leaf is written, so the count covers the leaf from the moment any CPU can walk it, and
-  `map_group_pooled` raises the counts of all 16 frames of a group before it writes any leaf and
-  lowers them again when it writes none (§ NAPOT Contiguity (RISC-V)). These three functions back
+- **Install.** `AddressSpace::map_page`, `map_page_pooled` and `LeafPiece::map_page` raise the
+  new frame's count before the leaf is written, so the count covers the leaf from the moment any CPU
+  can walk it, and `map_group_pooled` raises the counts of all 16 frames of a group before it writes
+  any leaf and lowers them again when it writes none (§ NAPOT Contiguity (RISC-V)). These four
+  functions back
   every user mapping: `SYS_MEM_MAP`, `SYS_MMIO_MAP`, and the Phase-9 bootstrap maps of init's
   address space. Each refuses a page outside the user range `[USER_VA_FLOOR, user_va_top)`, or a
   group with any page outside it, before a count is raised, so no path installs a leaf below the
@@ -208,7 +209,7 @@ code's comments refer here rather than restate it:
 - **Replace.** A map over a present leaf lowers the replaced frame's count after the rewrite's
   TLB invalidation (the remote shootdown when the rewrite needs one) has completed: for a
   `LeafPiece`, the piece's ranged invalidation, at its end or, when the batch of replaced frames
-  fills, before the batch is drained.
+  fills, before the batch is drained; for `map_page_pooled`, the page's own.
 - **Remove.** `unmap_page` lowers the count after its remote shootdown. The span paths
   (`unmap_piece`, and `unmap_region_if_phys` for a freed Mmio object's mappings) walk
   their span in 2 MiB pieces (§ Interrupt Windows of the Mapping Syscalls), collect each piece's
@@ -415,7 +416,12 @@ held from one piece to the next.
   that a replaced or narrowed leaf owes is made once for the piece, ranged, at its end
   (§ SMP TLB Shootdown), the replaced frames' counts lowered after it (§ Frame Map Table).
   `SYS_MEM_MAP`'s mapping loop (`syscall::mem::map_range`) maps a whole 16-page group in one step
-  where it can (§ NAPOT Contiguity (RISC-V)).
+  where it can (§ NAPOT Contiguity (RISC-V)). A call of one page has no piece to share an
+  invalidation with: `SYS_MEM_MAP` maps it with `AddressSpace::map_page_pooled`, `SYS_MEM_PROTECT`
+  protects it with `AddressSpace::protect_page`, and `SYS_MEM_UNMAP` without
+  `MEM_UNMAP_RECLAIM_PTS` clears it with `AddressSpace::unmap_page`, each with the page's own
+  invalidation. A call whose span lies in one piece (`mm::address_space::in_one_piece`) makes that
+  piece with no piece walk.
 - **`SYS_MEM_MAP`'s Memory read lock.** The Memory object's read lock orders each piece against a
   split (`SYS_MEMORY_SPLIT` shrinks the object under the write lock). Under one hold a piece's
   frames are pinned and its bound, base and retype-cursor checks made final (§ Frame Map Table,

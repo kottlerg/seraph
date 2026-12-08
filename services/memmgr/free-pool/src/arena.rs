@@ -1032,6 +1032,12 @@ pub struct ReserveNode
     pub cap_slot: u64,
     /// The physical base of `W`, a multiple of [`crate::SUPERPAGE_BYTES`].
     pub phys_base: u64,
+    /// The node class of `W` in the free pool ([`crate::node_class`]), the
+    /// window class of the thread whose fault opened the window
+    /// ([`crate::FreePool::window_class`]), a node: a fault on a reserved
+    /// chunk by a thread of another class releases the window instead of
+    /// taking its part.
+    pub class: u8,
     /// The window's reserved chunks ([`crate::chunk::ChunkState::Reserved`]),
     /// bit `i` for its chunk `i`, whose parts of `W` no frame record holds:
     /// their pages are the window's in the pool's reserved pages.

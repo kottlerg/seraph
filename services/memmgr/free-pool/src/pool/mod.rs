@@ -380,6 +380,16 @@ pub struct FreePool
     /// aside: a node-blind search looks at the size trees of the classes up to
     /// it and at [`NODE_NONE`]'s, and on one node at class 0's alone.
     top_class: u16,
+    /// The classes a run has been filed under, bit `c % 64` of word
+    /// `c / 64` for class `c`: the nodes with memory
+    /// ([`FreePool::window_class`]).
+    filed: [u64; CLASSES.div_ceil(64)],
+}
+
+/// Class `class`'s bit in its word of [`FreePool`]'s filed classes.
+fn class_bit(class: u16) -> u64
+{
+    1u64.wrapping_shl(u32::from(class % 64))
 }
 
 /// The pooled run slot `idx` holds, or `None` when it holds another node
@@ -474,6 +484,7 @@ impl FreePool
             filled_pending: AtomicU64::new(0),
             place: None,
             top_class: 0,
+            filed: [0; CLASSES.div_ceil(64)],
         }
     }
 
@@ -647,17 +658,25 @@ impl FreePool
     /// pool of one node, which reads nothing.
     fn class_of(&mut self, cap_slot: u64) -> u16
     {
-        let Some(place) = self.place
-        else
-        {
-            return 0;
-        };
-        let class = place(cap_slot);
+        let class = self.place.map_or(0, |place| place(cap_slot));
         if class < NODE_NONE
         {
             self.top_class = self.top_class.max(class);
         }
+        if let Some(word) = self.filed.get_mut(usize::from(class / 64))
+        {
+            *word |= class_bit(class);
+        }
         class
+    }
+
+    /// Whether a run has been filed under class `class`: its node has memory.
+    #[must_use]
+    pub fn class_filed(&self, class: u16) -> bool
+    {
+        self.filed
+            .get(usize::from(class / 64))
+            .is_some_and(|word| word & class_bit(class) != 0)
     }
 
     /// The root of class `class`'s size tree, [`NODE_NULL`] when it holds no

@@ -30,15 +30,20 @@
 //! sessions and opens ([`PoolError::Exhausted`]). An id therefore names at
 //! most one record over the driver's life, so a capability or a message that
 //! carries an ended record's id resolves to nothing. The index from id to
-//! record is a table of chain heads on the caller's heap, with each chain
-//! linked through the records themselves: the table doubles when the records
-//! reach twice its heads and halves when they fall below half of them, so it
-//! holds at most two 4-byte heads per live session or open, and at least
-//! [`MIN_HEADS`].
+//! record is a table of chain heads, with each chain linked through the
+//! records themselves: the table doubles when the records reach twice its
+//! heads and halves when they fall below half of them, so it holds at most two
+//! 4-byte heads per live session or open, and at least [`MIN_HEADS`]. The
+//! table lies in pages of a second source the caller gives the pool
+//! ([`crate::paged::PageSource`]), not on its heap, so the caller chooses whose
+//! memory pays for it (the fat driver's charges it beside its cache,
+//! services/fs/fat/README.md § Memory). A doubling the source refuses leaves
+//! the chains longer; only the first table must be had.
 
 use alloc::vec::Vec;
 
 use crate::ChainCursor;
+use crate::paged::{PageSource, PagedU32};
 
 /// Words of one record slot (64 bytes).
 pub const SLOT_WORDS: usize = 8;
@@ -247,8 +252,8 @@ pub enum PoolError
     /// The session or open named is not live, or the store does not hold the
     /// page named.
     Gone,
-    /// The caller's heap could not hold the index's first table.
-    Heap,
+    /// The index source refused the pages of the index's first table.
+    Index,
     /// The open already holds its most pages.
     Full,
     /// The id counter is spent: no session or open is made again.
@@ -277,11 +282,14 @@ fn bucket(id: u64, heads: usize) -> usize
 
 /// A filesystem's sessions, their opens and their held pages, in pages a
 /// [`PageStore`] maps; see the module docs.
-pub struct SessionPool<S>
+pub struct SessionPool<S, H>
 {
     store: S,
-    /// Chain heads of the id index, a power of two of them once any.
-    heads: Vec<u32>,
+    /// Chain heads of the id index, `head_count` of them, a power of two once
+    /// any, in pages of `index_source`.
+    heads: PagedU32,
+    head_count: usize,
+    index_source: H,
     /// Live sessions and opens.
     live: usize,
     /// The first session of the session list.
@@ -296,22 +304,24 @@ pub struct SessionPool<S>
     freed: Option<u32>,
 }
 
-impl<S: PageStore> SessionPool<S>
+impl<S: PageStore, H: PageSource> SessionPool<S, H>
 {
-    /// An empty pool over `store`, with an id counter of [`ID_BITS`].
-    /// Allocates nothing.
-    pub const fn new(store: S) -> Self
+    /// An empty pool over `store`, its id index in pages of `index_source`,
+    /// with an id counter of [`ID_BITS`]. Takes no page.
+    pub const fn new(store: S, index_source: H) -> Self
     {
-        Self::with_id_bits(store, ID_BITS)
+        Self::with_id_bits(store, index_source, ID_BITS)
     }
 
     /// An empty pool whose ids run from 1 below `2^bits`; lets a test spend
     /// the counter.
-    pub const fn with_id_bits(store: S, bits: u32) -> Self
+    pub const fn with_id_bits(store: S, index_source: H, bits: u32) -> Self
     {
         Self {
             store,
-            heads: Vec::new(),
+            heads: PagedU32::new(),
+            head_count: 0,
+            index_source,
             live: 0,
             sessions: None,
             freed: None,
@@ -343,11 +353,42 @@ impl<S: PageStore> SessionPool<S>
         self.live
     }
 
-    /// Chain heads the id index keeps on the caller's heap.
+    /// Chain heads the id index keeps.
     #[must_use]
-    pub fn index_heads(&self) -> usize
+    pub const fn index_heads(&self) -> usize
     {
-        self.heads.len()
+        self.head_count
+    }
+
+    /// The id index's page source.
+    pub const fn index_source(&self) -> &H
+    {
+        &self.index_source
+    }
+
+    /// Mutable access to the id index's page source.
+    pub const fn index_source_mut(&mut self) -> &mut H
+    {
+        &mut self.index_source
+    }
+
+    /// Pages the id index holds, the directory pages included.
+    #[must_use]
+    pub const fn index_pages(&self) -> usize
+    {
+        self.heads.pages_held()
+    }
+
+    /// Head `b` of the id index.
+    fn head(&self, b: usize) -> Option<u32>
+    {
+        self.heads.get(&self.index_source, b)
+    }
+
+    /// Set head `b` of the id index to `raw`.
+    fn set_head(&mut self, b: usize, raw: u32)
+    {
+        let _ = self.heads.set(&mut self.index_source, b, raw);
     }
 
     fn word(&self, link: Link, word: usize) -> u64
@@ -412,7 +453,7 @@ impl<S: PageStore> SessionPool<S>
 
     fn find(&self, id: u64) -> Option<Link>
     {
-        let head = *self.heads.get(bucket(id, self.heads.len()))?;
+        let head = self.head(bucket(id, self.head_count))?;
         let mut at = Link::from_word(u64::from(head));
         while let Some(link) = at
         {
@@ -425,55 +466,55 @@ impl<S: PageStore> SessionPool<S>
         None
     }
 
-    /// Make the index's first table. `Err` when the heap refuses it.
+    /// Make the index's first table, kept from then on. `Err` when the
+    /// index source refuses its pages.
     fn ensure_heads(&mut self) -> Result<(), PoolError>
     {
-        if self.heads.is_empty()
+        if self.head_count == 0
         {
-            self.heads
-                .try_reserve_exact(MIN_HEADS)
-                .map_err(|_| PoolError::Heap)?;
-            self.heads.resize(MIN_HEADS, Link::NONE);
+            // A new page is zero: every head `Link::NONE`.
+            if !self.heads.grow(&mut self.index_source, MIN_HEADS)
+            {
+                self.heads.shrink(&mut self.index_source, 0);
+                return Err(PoolError::Index);
+            }
+            self.head_count = MIN_HEADS;
         }
         Ok(())
     }
 
     /// Link `link`, whose record holds `id` in its first word, into the
     /// index, doubling the table first when the records reach twice its
-    /// heads; a doubling the heap refuses leaves longer chains. The table
-    /// exists ([`Self::ensure_heads`]).
+    /// heads; a doubling the index source refuses leaves longer chains. The
+    /// table exists ([`Self::ensure_heads`]).
     fn index_insert(&mut self, id: u64, link: Link)
     {
-        let len = self.heads.len();
+        let len = self.head_count;
         if self.live >= len.saturating_mul(2)
         {
             self.rehash(len.saturating_mul(2));
         }
-        let b = bucket(id, self.heads.len());
-        if let Some(head) = self.heads.get_mut(b)
+        let b = bucket(id, self.head_count);
+        if let Some(head) = self.head(b)
         {
-            let old = u64::from(*head);
-            *head = link.0;
-            self.set_word(link, O_CHAIN, old);
+            self.set_head(b, link.0);
+            self.set_word(link, O_CHAIN, u64::from(head));
             self.live = self.live.saturating_add(1);
         }
     }
 
     fn index_remove(&mut self, id: u64, link: Link)
     {
-        let b = bucket(id, self.heads.len());
+        let b = bucket(id, self.head_count);
         let next = self.word(link, O_CHAIN);
-        let Some(&head) = self.heads.get(b)
+        let Some(head) = self.head(b)
         else
         {
             return;
         };
         if head == link.0
         {
-            if let Some(h) = self.heads.get_mut(b)
-            {
-                *h = u32::try_from(next).unwrap_or(Link::NONE);
-            }
+            self.set_head(b, u32::try_from(next).unwrap_or(Link::NONE));
         }
         else
         {
@@ -490,39 +531,41 @@ impl<S: PageStore> SessionPool<S>
             }
         }
         self.live = self.live.saturating_sub(1);
-        let len = self.heads.len();
+        let len = self.head_count;
         if len > MIN_HEADS && self.live < len / 2
         {
             self.rehash(len / 2);
         }
     }
 
-    /// Move every chain onto a table of `len` heads; a table the heap
-    /// refuses leaves the index as it was.
+    /// Move every chain onto a table of `len` heads and give the old table's
+    /// pages back; a table the index source refuses leaves the index as it
+    /// was.
     fn rehash(&mut self, len: usize)
     {
-        let mut heads = Vec::new();
-        if heads.try_reserve_exact(len).is_err()
+        let mut heads = PagedU32::new();
+        if !heads.grow(&mut self.index_source, len)
         {
+            heads.shrink(&mut self.index_source, 0);
             return;
         }
-        heads.resize(len, Link::NONE);
-        let old = core::mem::take(&mut self.heads);
-        for &head in &old
+        for b in 0..self.head_count
         {
-            let mut at = Link::from_word(u64::from(head));
+            let mut at = self.head(b).and_then(|h| Link::from_word(u64::from(h)));
             while let Some(link) = at
             {
                 at = Link::from_word(self.word(link, O_CHAIN));
-                if let Some(h) = heads.get_mut(bucket(self.word(link, O_ID), len))
+                let nb = bucket(self.word(link, O_ID), len);
+                if let Some(prev) = heads.get(&self.index_source, nb)
                 {
-                    let prev = u64::from(*h);
-                    *h = link.0;
-                    self.set_word(link, O_CHAIN, prev);
+                    let _ = heads.set(&mut self.index_source, nb, link.0);
+                    self.set_word(link, O_CHAIN, u64::from(prev));
                 }
             }
         }
-        self.heads = heads;
+        let mut old = core::mem::replace(&mut self.heads, heads);
+        old.shrink(&mut self.index_source, 0);
+        self.head_count = len;
     }
 
     // ── sessions ─────────────────────────────────────────────────────────
@@ -534,7 +577,7 @@ impl<S: PageStore> SessionPool<S>
     /// # Errors
     ///
     /// [`PoolError::Exhausted`] when the id counter is spent,
-    /// [`PoolError::Heap`] when the index's first table cannot be had, and
+    /// [`PoolError::Index`] when the index's first table cannot be had, and
     /// [`PoolError::Gone`] when the store does not hold `page`; the page is
     /// then left as it was.
     pub fn new_session(
@@ -1171,6 +1214,7 @@ mod tests
     use std::collections::BTreeMap;
 
     use super::*;
+    use crate::paged::test_source::BoxSource;
 
     /// Pages by number, as a test maps them.
     #[derive(Default)]
@@ -1197,15 +1241,15 @@ mod tests
         }
     }
 
-    /// A pool over pages 0..`pages`, each mapped.
-    fn pool(pages: u32) -> SessionPool<Store>
+    /// A pool over pages 0..`pages`, each mapped, its index over boxed pages.
+    fn pool(pages: u32) -> SessionPool<Store, BoxSource>
     {
         let mut store = Store::default();
         for no in 0..pages
         {
             store.map(no);
         }
-        SessionPool::new(store)
+        SessionPool::new(store, BoxSource::new())
     }
 
     fn frame(page: u32) -> [u64; 2]
@@ -1525,12 +1569,59 @@ mod tests
     }
 
     #[test]
+    fn a_refused_index_page_lengthens_the_chains_and_loses_no_record()
+    {
+        let sessions = 64u32;
+        let mut store = Store::default();
+        for no in 0..sessions
+        {
+            store.map(no);
+        }
+        // No page for the first table: no session.
+        let mut p = SessionPool::new(store, BoxSource::with_limit(0));
+        assert_eq!(p.new_session(0, frame(0), 1, 2), Err(PoolError::Index));
+        assert_eq!(p.live(), 0);
+        // Three pages, the top, a directory and a data page: the first table,
+        // and no doubling.
+        p.index_source_mut().limit = 3;
+        let mut opens = Vec::new();
+        let all: Vec<Link> = (0..sessions)
+            .map(|no| p.new_session(no, frame(no), 1, 2).unwrap())
+            .collect();
+        for &s in &all
+        {
+            for i in 0..OPENS_PER_PAGE
+            {
+                opens.push(p.new_open(s, fields(u64::try_from(i).unwrap())).unwrap());
+            }
+        }
+        assert_eq!(p.index_heads(), MIN_HEADS);
+        assert_eq!(p.index_pages(), 3);
+        for &o in &opens
+        {
+            assert_eq!(p.open(p.id_of(o)), Some(o));
+        }
+        // With pages again the next insert doubles, and the old table's page
+        // goes back.
+        p.index_source_mut().limit = usize::MAX;
+        p.end_session(all[1], |_| (), |_| ()).unwrap();
+        let s = p.new_session(1, frame(1), 1, 2).unwrap();
+        assert!(p.index_heads() > MIN_HEADS);
+        assert_eq!(p.index_pages(), p.index_source().held());
+        for &o in opens.iter().skip(2 * OPENS_PER_PAGE)
+        {
+            assert_eq!(p.open(p.id_of(o)), Some(o));
+        }
+        assert_eq!(p.session(p.id_of(s)), Some(s));
+    }
+
+    #[test]
     fn a_spent_counter_refuses_sessions_and_opens_and_places_nothing()
     {
         let mut store = Store::default();
         store.map(0);
         store.map(1);
-        let mut p = SessionPool::with_id_bits(store, 3);
+        let mut p = SessionPool::with_id_bits(store, BoxSource::new(), 3);
         let s = p.new_session(0, frame(0), 1, 2).unwrap();
         let ids: Vec<u64> = (0..6)
             .map(|i| {

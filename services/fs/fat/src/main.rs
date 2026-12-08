@@ -84,6 +84,7 @@ mod alloc;
 mod backend;
 mod bpb;
 mod cache;
+mod charge;
 mod dir;
 mod eviction;
 mod fat;
@@ -101,6 +102,7 @@ use alloc::{FatError, allocate_cluster};
 use backend::{FatfsBackend, NodeTable};
 use bpb::{FatState, MAX_SECTOR_SIZE};
 use cache::PageCache;
+use charge::ChargedPages;
 use dir::{
     DeviceSlotState, DirEntryLocation, NewEntryKind, RemovedEntry, directory_is_empty,
     find_in_directory, free_entry_data, insert_entry, remove_entry, update_entry_metadata,
@@ -116,7 +118,7 @@ use namespace_protocol::{
     GateError, NamespaceRights, NodeId, NodeKind, OpenRef, gate, gate_open, is_open_instance,
     pack as pack_badge, pack_open, pack_session, session_id,
 };
-use session::SessionPages;
+use session::PageWindow;
 use syscall_abi::{MSG_DATA_WORDS_MAX, PAGE_SIZE, RIGHTS_MEM_MAP};
 
 // A session's ids and the badges that carry them are one width.
@@ -171,8 +173,19 @@ fn main() -> !
         syscall::thread_exit();
     };
 
+    // Every store that grows with what clients do is charged to a sub-node
+    // outside the system reserve (`charge` module docs); without it fatfs
+    // does not start.
+    let Some(charge_node) = charge::make_charge_node(info.memmgr_endpoint, ipc_buf)
+    else
+    {
+        std::os::seraph::log!(error: "the charge node was refused");
+        syscall::thread_exit();
+    };
+
     let cache = match PageCache::init(
         info.memmgr_endpoint,
+        charge_node,
         info.self_aspace,
         info.self_cspace,
         ipc_buf,
@@ -188,13 +201,17 @@ fn main() -> !
 
     std::os::seraph::log!("starting");
 
-    let mut state = FatState::new();
-    let mut nodes = NodeTable::new();
-
-    // The window session pages map into, sized to the machine's RAM.
+    // The windows the session pages and the table pages map into, each sized
+    // to the machine's RAM.
     let ram_pages = cache::query_system_ram_pages(info.memmgr_endpoint, ipc_buf).unwrap_or(0);
-    let pages = SessionPages::reserve(ram_pages, info.self_aspace);
-    let opens = Arc::new(Mutex::new(Opens::new(pages)));
+    let window = || PageWindow::reserve(ram_pages, info.self_aspace);
+
+    let mut state = FatState::new();
+    let mut nodes = NodeTable::new(ChargedPages::new(window(), charge_node));
+    let opens = Arc::new(Mutex::new(Opens::new(
+        window(),
+        ChargedPages::new(window(), charge_node),
+    )));
 
     let eviction = Arc::new(EvictionState::new());
 
@@ -2900,11 +2917,11 @@ fn create_entry_common(
         reply_err(ipc::fs_errors::INVALID_ARGUMENT, reply);
         return;
     };
-    // The node's slot is taken before the entry is written, so a full node
-    // table refuses the create with no entry made.
-    if !nodes.reserve()
+    // The node's slot is taken before the entry is written, so a node table
+    // that cannot grow refuses the create with no entry made.
+    if let Err(code) = nodes.reserve()
     {
-        reply_err(ipc::fs_errors::TOO_MANY_OPEN, reply);
+        reply_err(code, reply);
         return;
     }
     let (start_cluster, loc) = match make_entry(state, parent_cluster, name, kind, cache, ipc_buf)
@@ -3115,13 +3132,10 @@ fn prepare_create_open<'a>(
         return None;
     };
     let id = record_open(session, open, opens, cache, ipc_buf, reply)?;
-    let refused = if nodes.reserve()
+    let refused = match nodes.reserve()
     {
-        open.mint(id).ok_or(ipc::fs_errors::IO_ERROR)
-    }
-    else
-    {
-        Err(ipc::fs_errors::TOO_MANY_OPEN)
+        Ok(()) => open.mint(id).ok_or(ipc::fs_errors::IO_ERROR),
+        Err(code) => Err(code),
     };
     match refused
     {
@@ -3368,6 +3382,30 @@ fn restore_lfn_slots(
     }
 }
 
+/// The source and destination names of an `FS_RENAME` request, or `None`
+/// when the request is malformed: a length of zero, a name past the data, an
+/// invalid name, or a destination FAT cannot store. A source no long name can
+/// hold names no entry, so it is answered `NOT_FOUND` by the lookup.
+fn rename_names(msg: &IpcMessage) -> Option<(&[u8], &[u8])>
+{
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "fatfs builds only for 64-bit targets, where `usize` holds every `u64`; both \
+                  lengths are bounded below"
+    )]
+    let (src_len, dst_len) = (msg.word(0) as usize, msg.word(1) as usize);
+    // Words 0 and 1 hold the lengths (16 bytes); the names follow from word
+    // 2. Both lengths are client words: a name past the data is refused.
+    let names = msg.data_bytes().get(16..).unwrap_or_default();
+    let (src_name, dst_name) = names.split_at_checked(src_len).and_then(|(src, rest)| {
+        (src_len != 0 && dst_len != 0).then_some((src, rest.get(..dst_len)?))
+    })?;
+    let valid = namespace_protocol::validate_name(src_name).is_ok()
+        && namespace_protocol::validate_name(dst_name).is_ok()
+        && fat_parse::is_storable_name(dst_name);
+    valid.then_some((src_name, dst_name))
+}
+
 /// `FS_RENAME`: rename an entry within a single directory.
 #[expect(
     clippy::too_many_arguments,
@@ -3393,33 +3431,12 @@ fn handle_rename_node_cap(
             return;
         }
     };
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "fatfs builds only for 64-bit targets, where `usize` holds every `u64`; both \
-                  lengths are bounded below"
-    )]
-    let (src_len, dst_len) = (msg.word(0) as usize, msg.word(1) as usize);
-    // Words 0 and 1 hold the lengths (16 bytes); the names follow from word
-    // 2. Both lengths are client words: a name past the data is refused.
-    let names = msg.data_bytes().get(16..).unwrap_or_default();
-    let Some((src_name, dst_name)) = names.split_at_checked(src_len).and_then(|(src, rest)| {
-        (src_len != 0 && dst_len != 0).then_some((src, rest.get(..dst_len)?))
-    })
+    let Some((src_name, dst_name)) = rename_names(msg)
     else
     {
         reply_err_now(ipc::fs_errors::INVALID_ARGUMENT, reply, service, ipc_buf);
         return;
     };
-
-    // A source no long name can hold names no entry, so it is answered
-    // `NOT_FOUND` by the lookup below.
-    if namespace_protocol::validate_name(src_name).is_err()
-        || namespace_protocol::validate_name(dst_name).is_err()
-        || !fat_parse::is_storable_name(dst_name)
-    {
-        reply_err_now(ipc::fs_errors::INVALID_ARGUMENT, reply, service, ipc_buf);
-        return;
-    }
 
     let (entry, src_loc) =
         match dir::find_in_directory(parent_cluster, src_name, state, cache, ipc_buf)
@@ -3446,9 +3463,18 @@ fn handle_rename_node_cap(
         NewEntryKind::File
     };
 
+    // The destination's node is reserved before its entry is written, so a
+    // table that cannot grow refuses the rename with nothing changed, and the
+    // renamed path is warm (`backend::NodeTable`, Invariant).
+    if let Err(code) = nodes.reserve()
+    {
+        reply_err_now(code, reply, service, ipc_buf);
+        return;
+    }
+
     // Non-atomic: insert destination first, then unlink source.
     // Documented in services/fs/fat/docs/crash-safety.md.
-    if let Err(e) = insert_entry(
+    let dst_loc = match insert_entry(
         state,
         parent_cluster,
         dst_name,
@@ -3459,9 +3485,13 @@ fn handle_rename_node_cap(
         ipc_buf,
     )
     {
-        reply_err_now(fat_error_to_wire(e), reply, service, ipc_buf);
-        return;
-    }
+        Ok(loc) => loc,
+        Err(e) =>
+        {
+            reply_err_now(fat_error_to_wire(e), reply, service, ipc_buf);
+            return;
+        }
+    };
     if let Err(failure) = remove_entry(state, parent_cluster, src_name, cache, ipc_buf)
     {
         // Settled by where the removal left the source's 8.3 slot
@@ -3496,6 +3526,17 @@ fn handle_rename_node_cap(
     // A later FS_WRITE through a held source cap would otherwise
     // patch a `0xE5`-marked entry.
     nodes.invalidate_for_loc(src_loc);
+    // The reservation leaves room, so the destination's node is minted.
+    let _ = nodes.alloc_for_dispatch(backend::FatNode {
+        cluster: entry.cluster,
+        size: entry.size,
+        kind: match kind
+        {
+            NewEntryKind::File => NodeKind::File,
+            NewEntryKind::Dir => NodeKind::Dir,
+        },
+        loc: dst_loc,
+    });
 
     let reply_msg = IpcMessage::new(ipc::fs_errors::SUCCESS);
     reply_now(reply_msg, reply, service, ipc_buf);

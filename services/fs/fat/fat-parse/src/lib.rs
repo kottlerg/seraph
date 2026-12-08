@@ -23,7 +23,8 @@
 //! long names ([`encode_lfn`]) and packs their slots ([`pack_lfn_slot`]), picks
 //! short-name numeric tails ([`TailSet`]), and keeps the node table's
 //! recycling identifiers ([`node_slab::NodeSlab`]), the session pool
-//! ([`session_pool::SessionPool`]) with the schedule of its sweeps for
+//! ([`session_pool::SessionPool`]), both of whose tables lie in pages the
+//! caller grants ([`paged::PagedWords`]), with the schedule of its sweeps for
 //! sessions whose client is gone ([`sweep::SweepSchedule`]), and picks the
 //! page cache's eviction victim ([`lru_victim`]) and the idle pages it keeps
 //! when it gives the others back ([`keep_most_recent`]), and its index from a
@@ -46,6 +47,7 @@ pub mod dir_walk;
 pub mod file_write;
 pub mod node_slab;
 pub mod page_index;
+pub mod paged;
 #[cfg(any(test, kani, fuzzing))]
 pub mod property;
 pub mod session_pool;

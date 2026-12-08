@@ -61,8 +61,9 @@
 //! falls back to the fill of its first page alone, a run of one.
 //!
 //! The cache grows on demand: a slot takes its page from memmgr
-//! `REQUEST_MEMORY_CAPS` (`REQUIRE_CONTIGUOUS`, one IPC per slot) when a
-//! miss finds no slot that holds a page and no sector run, up to the slot
+//! `REQUEST_MEMORY_CAPS` (`REQUIRE_CONTIGUOUS`, one IPC per slot), charged
+//! to the sub-node fatfs makes outside the system reserve (`crate::charge`),
+//! when a miss finds no slot that holds a page and no sector run, up to the slot
 //! ceiling, so an idle mount pays for no page it never fills. A miss evicts
 //! the least recently used unreferenced slot only once every slot holds a
 //! page or memmgr refuses one. The cache keeps each page's region id, the
@@ -81,8 +82,8 @@
 //! recently used slot pages (`fat_parse::keep_most_recent`). The kept pages
 //! are what a miss evicts when memmgr refuses the fs a page, as it does at
 //! `Critical`, at or below its growth floor, to a grant charged to a node
-//! outside the system reserve, as the fs's grants are, so the fs keeps
-//! serving: a request holds at most two slot references at a time (a run
+//! outside the system reserve, as every cache page is (`crate::charge`), so
+//! the fs keeps serving: a request holds at most two slot references at a time (a run
 //! write over two cache pages), and four are kept. The cache is
 //! write-through, so an idle page holds nothing the device lacks and goes back
 //! without a write. A slot whose page went to a client passes the check of
@@ -331,6 +332,9 @@ pub struct PageCache
     next_seq: AtomicU64,
     /// memmgr endpoint replacement pages are requested from.
     memmgr_ep: u64,
+    /// A node handle to the node every slot and quarantine page is charged
+    /// to, outside the system reserve (`crate::charge`).
+    charge_node: u64,
     /// The fs process's own address space, which maps every slot.
     self_aspace: u64,
     quarantine: Mutex<Quarantine>,
@@ -375,6 +379,7 @@ impl PageCache
     /// needs it.
     pub fn init(
         memmgr_ep: u64,
+        charge_node: u64,
         self_aspace: u64,
         cspace: u64,
         ipc_buf: *mut u64,
@@ -438,6 +443,7 @@ impl PageCache
             sector_size: AtomicU32::new(DEFAULT_SECTOR_SIZE),
             next_seq: AtomicU64::new(1),
             memmgr_ep,
+            charge_node,
             self_aspace,
             quarantine: Mutex::new(Quarantine {
                 held: Vec::with_capacity(QUARANTINE_MAX),
@@ -639,7 +645,7 @@ impl PageCache
             .position(|s| s.region_id.load(Ordering::Acquire) == 0)
             .unwrap_or(mark);
         let slot = self.slots.get(idx)?;
-        let page = request_one_page(self.memmgr_ep, ipc_buf)?;
+        let page = request_one_page(self.charge_node, ipc_buf)?;
         // SAFETY: slot.va is a page of the slot-ceiling-page window reserved
         // at init from the per-process arena and owned by the cache, and no
         // page is mapped there: the slot never held one, or its page was
@@ -1373,7 +1379,7 @@ impl PageCache
         }
         else if quarantine.held.len().saturating_add(quarantine.spare.len()) < QUARANTINE_MAX
         {
-            let Some(page) = request_one_page(self.memmgr_ep, ipc_buf)
+            let Some(page) = request_one_page(self.charge_node, ipc_buf)
             else
             {
                 return false;
@@ -1757,11 +1763,15 @@ fn map_device_buffer(page: Page, pages: u64, self_aspace: u64) -> Result<DeviceB
     })
 }
 
-/// Acquire one single-page Memory cap from memmgr, with the region id that
-/// gives it back.
-fn request_one_page(memmgr_ep: u64, ipc_buf: *mut u64) -> Option<Page>
+/// Acquire one single-page Memory cap from memmgr, charged to the node of
+/// `charge_node`, with the region id that gives it back.
+fn request_one_page(charge_node: u64, ipc_buf: *mut u64) -> Option<Page>
 {
-    request_pages(memmgr_ep, 1, ipc_buf)
+    let grant = crate::session::request_page(charge_node, ipc_buf).ok()?;
+    Some(Page {
+        cap: grant.cap,
+        region_id: grant.region_id,
+    })
 }
 
 /// Acquire one Memory cap of `pages` physically contiguous pages from

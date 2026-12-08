@@ -880,8 +880,11 @@ carried caps:
 - With `CREATE_OPEN`, the open's refusals as `FS_OPEN` lists them (`LIMIT`,
   `OUT_OF_MEMORY`, `INVALID_ARGUMENT`, `TOO_MANY_OPEN`, `IO_ERROR`), and
   `IO_ERROR` when the driver cannot mint the open cap.
-- `TOO_MANY_OPEN`: the driver's node table is full or the heap cannot grow
-  it.
+- `TOO_MANY_OPEN`: the driver's node table is full. `OUT_OF_MEMORY`: the
+  node table needs a new page and memmgr refuses it for want of memory, as it
+  does at `CRITICAL`, since the driver charges the table to a sub-node of its
+  own outside the system reserve
+  ([storage-layout.md](../fat/docs/storage-layout.md) § Components).
 - With `CREATE_OPEN_EXISTING`, when the directory holds an entry of that
   name: `PERMISSION_DENIED` (the badge lacks `LOOKUP`), `IS_A_DIRECTORY` (the
   entry is a directory).
@@ -1003,9 +1006,12 @@ that endpoint; no driver does so yet. Tracked as
 
 `FS_RENAME` is not atomic — see
 [`services/fs/fat/docs/crash-safety.md`](../fat/docs/crash-safety.md)
-for the post-crash visible states. The driver inserts the destination
+for the post-crash visible states. Before it writes, the driver makes room
+for the destination's node in its node table; it inserts the destination
 entry, then removes the source as [`FS_REMOVE`](#label-14-fs_remove) does,
-and drops the source's node once the source is gone. An error inserting
+drops the source's node once the source is gone, and makes the
+destination's node, so a walk of the new path takes no new memory
+([storage-layout.md](../fat/docs/storage-layout.md) § Components). An error inserting
 the destination is replied as it stands. When a block access of the
 source's removal fails, the driver settles the request by where it left
 the source's 8.3 slot, as `FS_REMOVE` does:
@@ -1026,7 +1032,10 @@ destination name, or a destination no FAT long name can hold, as `FS_CREATE`
 refuses them), `NOT_FOUND` (source missing), `EXISTS` (destination
 occupied), `NO_SPACE`, `IO_ERROR` (a failed block access, or a corrupt
 directory), `PERMISSION_DENIED`, `INVALID_BADGE` (the badge is not a
-directory node). None of the `INVALID_ARGUMENT` refusals writes anything.
+directory node), `TOO_MANY_OPEN` (the node table is full) and
+`OUT_OF_MEMORY` (its new page is refused for want of memory, as `FS_CREATE`
+says). None of the `INVALID_ARGUMENT`, `TOO_MANY_OPEN` and `OUT_OF_MEMORY`
+refusals writes anything.
 
 ---
 

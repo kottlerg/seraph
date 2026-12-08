@@ -20,9 +20,10 @@
 //! `FairTicks` is read here across spins of a thread pinned to CPU 0, and
 //! for the same per-thread, per-CPU mark; `integration::fair_wake_behind_callers`
 //! reads it across each round of a pinned sleeper.
-//! `LateTicks` is read here for its words, for the same per-thread, per-CPU
-//! cursor, and across event-queue creations whose masked zeroing makes a tick
-//! late that must be counted as the guest's.
+//! `LateTicks` is read here for its words and for the same per-thread,
+//! per-CPU cursor; which share of a late tick is the guest's is checked by the
+//! kernel's `sched::late_tick` host tests, textually, not at run time
+//! (core/kernel/docs/scheduler.md § Late Ticks).
 //! `SchedStages` is read here for the answer each build of the kernel gives;
 //! `bench::thread`'s `context_switch_pair` reports its stage means. `NodeCount`,
 //! `CpuNode` and `NodeDistance` are read, with their refusals, by

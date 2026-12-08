@@ -2539,7 +2539,8 @@ shared-line the third (and on riscv64 the fourth), and oversize-block the last, 
 every boot of the list. The riscv64 two-node boot also carries svctest's `memmgr_numa_refill`
 phase, which skips on one node and requires seven in eight of the pages of a demand region faulted
 on each node's CPU to be backed from that node, by memmgr's node-local chunk-cache refill and its
-node-ordered pool selection
+node-ordered pool selection, and a superpage window faulted on the nodes' CPUs in turn to lie whole
+on one node
 ([memory-pool.md](../services/memmgr/docs/memory-pool.md#per-cpu-caches) § Per-CPU caches), so
 that phase is gated by the release host runs and by the PRs that owe the shared-line cell, not by
 every PR that changes memmgr.

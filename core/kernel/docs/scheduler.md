@@ -1518,10 +1518,11 @@ overwrites the mark with the incoming thread's level, read under that thread's l
 
 A CPU decides at every return to user mode that can follow a link with no wake IPI pending
 (`sched::preempt_if_outranked`), and when a queued thread outranks the running one it calls
-`schedule(Requeue::Preempted)`. The decision runs when the CPU's `PREEMPT` return-work bit is set,
-which a link or a priority change's move (`relink`) leaving a queued thread outranking the
-running one posts, as do the wake IPI's handler and the stale mark of a priority change, so a
-return with nothing to decide makes one test
+`schedule(Requeue::Preempted)`, or `schedule(Requeue::Always)` when the running thread owes an
+expired slice (§ Kernel-Mode Preemption Points). The decision runs when the CPU's `PREEMPT`
+return-work bit is set, which a link or a priority change's move (`relink`) leaving a queued
+thread outranking the running one posts, as do the wake IPI's handler and the stale mark of a
+priority change, so a return with nothing to decide makes one test
 ([scheduling-internals.md](scheduling-internals.md#return-work) § Return Work):
 
 - the end of every syscall (`syscall::finish_syscall`), after the syscall delivery point of
@@ -1573,7 +1574,10 @@ return to user mode finds no queued thread outranking the running one, it takes 
 recorded level is fair and not stale, calls `schedule(Requeue::Displaced)`, which links the thread
 at the end of the front segment (§ Run Queue Structure), keeping its turn and the rest of its slice.
 When a queued thread outranks the running one and the request names it, the preemption requeues it
-the same way, so the caller does not wait behind it once the RT work is done. The request is never
+the same way, so the caller does not wait behind it once the RT work is done. In both branches a
+slice the running thread owes comes first: the decision takes the debt with the request and calls
+`schedule(Requeue::Always)`, which links the thread at its queue's tail, as the expiry the tick
+deferred would have (§ Kernel-Mode Preemption Points). The request is never
 applied to an RT thread, to a thread whose level a priority change left stale, or to a thread other
 than the one it names: `schedule()` clears it under the same lock where it makes another thread
 current, so a request names the running thread or none. A thread that `schedule()` made current and

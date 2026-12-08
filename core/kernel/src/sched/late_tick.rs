@@ -779,17 +779,39 @@ mod tests
 
     /// The asm instructions of a source line's code, in order: each literal
     /// split at its `\n` and `;` separators, each trimmed, the empty ones
-    /// dropped.
+    /// dropped, and each leading label (`1:`, `name:`) split off as an
+    /// item of its own, so the walk refuses it as a label and reads the
+    /// instruction after it.
     fn instructions(line: &str) -> Vec<String>
     {
-        code(line)
+        let mut out = Vec::new();
+        let pieces = code(line)
             .split('"')
             .skip(1)
             .step_by(2)
-            .flat_map(|s| s.split("\\n").flat_map(|i| i.split(';')))
-            .map(|i| i.trim().to_owned())
-            .filter(|i| !i.is_empty())
-            .collect()
+            .flat_map(|s| s.split("\\n").flat_map(|i| i.split(';')));
+        for piece in pieces
+        {
+            let mut rest = piece.trim();
+            while let Some((label, after)) = rest.split_once(':')
+            {
+                let is_label = !label.is_empty()
+                    && label
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '$');
+                if !is_label
+                {
+                    break;
+                }
+                out.push(format!("{label}:"));
+                rest = after.trim();
+            }
+            if !rest.is_empty()
+            {
+                out.push(rest.to_owned());
+            }
+        }
+        out
     }
 
     /// The returns to user mode in `src`: asm lines that are one of
@@ -1104,6 +1126,10 @@ mod tests
             "user_resume_store_asm!(\"t0\"),\n\"ld t0, 248(sp)\",",
             "\"ld t0, 248(sp)\",\nuser_resume_store_asm!(\"t1\"),",
             "\"ld t0, 248(sp)\",\n\"ld t0, 272(sp)\",\nuser_resume_store_asm!(\"t0\"),",
+            // A clobber behind a label on its line, which a jump could reach.
+            "\"ld t0, 248(sp)\",\n\"1: li t0, 0\",\nuser_resume_store_asm!(\"t0\"),",
+            // A label alone before an unchanged load's store.
+            "\"ld t0, 248(sp)\",\n\"2: csrw sepc, t0\",\nuser_resume_store_asm!(\"t0\"),",
             "\"ld t0, 248(sp)\",\n\"call {f}\",\nuser_resume_store_asm!(\"t0\"),",
         ]
         {

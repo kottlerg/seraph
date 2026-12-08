@@ -630,7 +630,7 @@ fn the_probe_cpus_hold_and_another_cpus_at_different_moments_excuse_no_guest_del
 // reads as a hold of every CPU of the path though the guest ran through it.
 // Guest work that needs no tick and coincides with the hold is excused, at
 // most the hold's length: a call 200 ms past its bound is excused over a
-// 200 ms main-loop hold, and judged over a 199 ms one.
+// 200 ms main-loop hold, and judged over one a microsecond shorter.
 #[test]
 fn a_tcg_main_loop_hold_reads_as_every_cpus_and_excuses_at_most_its_length()
 {
@@ -649,7 +649,7 @@ fn a_tcg_main_loop_hold_reads_as_every_cpus_and_excuses_at_most_its_length()
             ..
         }
     ));
-    let shorter = held(ms(199));
+    let shorter = held(ms(200).saturating_sub(us(1)));
     assert_eq!(
         judge_path(&all, &[&shorter, &shorter, &shorter], window),
         SLOW_CALL_FAILS

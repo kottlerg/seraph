@@ -422,7 +422,7 @@ pub unsafe extern "C" fn return_to_user(tf: *const super::trap_frame::TrapFrame)
         "mov rax, [rdi + 144]", // cs
         "push rax",
         "mov rax, [rdi + 120]", // rip (user entry point)
-        super::idt::user_resume_store_asm!("rax"),
+        super::idt::user_resume_store_asm!("eax"),
         "push rax",
         // Restore GPRs from TrapFrame (rdi restored last).
         "mov rax, [rdi + 0]",
@@ -570,7 +570,7 @@ pub unsafe extern "C" fn switch_and_enter_user(
         "mov rax, [rsi + 144]",
         "push rax", // cs
         "mov rax, [rsi + 120]",
-        super::idt::user_resume_store_asm!("rax"),
+        super::idt::user_resume_store_asm!("eax"),
         "push rax", // rip (user entry point)
         // 4. Restore GPRs from TrapFrame (rsi and rdi restored last).
         "mov rax, [rsi + 0]",

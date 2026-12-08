@@ -796,13 +796,14 @@ Before `timer_tick`, the interrupt reads the clock once and hands the late-tick 
 time, the deadline it arms for the next tick, the period, and the interrupted PC when it
 interrupted user mode (`sched::late_tick::on_tick`, [scheduler.md](scheduler.md) § Late Ticks).
 The record converts its clock values with `us_at`, the conversion `elapsed_us` uses. Its test of
-a tick taken in user mode reads the PC this CPU's last return to user mode resumed at, which every
-return to user mode stores in `PerCpuData::user_resume_pc` with interrupts off, after its last
-return work: one assembly fragment per architecture, `user_resume_store_asm!` (x86-64 `idt.rs`,
-riscv64 `interrupts.rs`), used by each exit stub (x86-64 `sysretq` and every ring-3 `iretq`;
-riscv64 each `sret` to U-mode and the SSE completion). A stub that returns only to kernel mode
-runs it never. A host test in `sched::late_tick` counts the fragment's uses against the
-return instructions, so an exit added without it fails `cargo xtask test`. The idle loop stamps
+a tick taken in user mode reads the low 32 bits of the PC this CPU's last return to user mode
+resumed at, which every return to user mode stores in `PerCpuData::user_resume_pc` with
+interrupts off, after its last return work: one assembly fragment per architecture,
+`user_resume_store_asm!` (x86-64 `idt.rs`, riscv64 `interrupts.rs`), used by each exit stub
+(x86-64 `sysretq` and every ring-3 `iretq`; riscv64 each `sret` to U-mode and the SSE
+completion). A stub that returns only to kernel mode runs it never. A host test in
+`sched::late_tick` counts the fragment's uses against the return instructions, so an exit added
+without it fails `cargo xtask test`. The idle loop stamps
 the clock before it halts and clears the stamp after (`late_tick::note_halt`, `end_halt`), and
 every other interrupt taken in kernel mode clears it on entry.
 

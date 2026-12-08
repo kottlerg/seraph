@@ -13,11 +13,12 @@
 //!
 //! - **User mode**, at a PC other than the one this CPU's last return to user
 //!   mode resumed at ([`PerCpuData::user_resume_pc`](crate::percpu::PerCpuData),
-//!   which every return to user mode stores): the CPU retired a user instruction
-//!   with interrupts on after that return, and a tick pending at the return
-//!   would have been taken before it, so the tick fell due in user time and all
-//!   of its lateness is the host's. At the resume PC nothing is proved: all of
-//!   it is the guest's.
+//!   which every return to user mode stores, its low 32 bits): the CPU retired a
+//!   user instruction with interrupts on after that return, and a tick pending
+//!   at the return would have been taken before it, so the tick fell due in user
+//!   time and all of its lateness is the host's. At the resume PC nothing is
+//!   proved: all of it is the guest's, as it is at a PC that differs from the
+//!   resume PC only above the low 32 bits the slot holds ([`pc_low`]).
 //! - **The idle halt**, which the idle loop stamps with the clock right before
 //!   it halts ([`note_halt`]) and which any other interrupt ends
 //!   ([`end_halt`]): the lateness from the later of the deadline and the stamp
@@ -53,18 +54,32 @@ const _: () = assert!(
     "the ring is indexed by a mask"
 );
 
+/// The low 32 bits of a user PC: what `PerCpuData::user_resume_pc` holds of
+/// the PC a return to user mode resumes at, in the word beside `return_work`
+/// that keeps the struct's size. Two PCs that differ only above these bits
+/// compare equal, which [`classify`] counts as the guest's, so the truncation
+/// can hide a host hold and never excuses guest time.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the slot holds the low 32 bits of the PC by design (above)"
+)]
+pub const fn pc_low(pc: u64) -> u32
+{
+    pc as u32
+}
+
 /// What a tick interrupted, as [`classify`] reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Interrupted
 {
     /// User mode at `pc`; `resume` is the PC this CPU's last return to user
-    /// mode resumed at.
+    /// mode resumed at. Each is the low 32 bits of its PC ([`pc_low`]).
     User
     {
-        /// The interrupted user PC.
-        pc: u64,
-        /// The PC of this CPU's last return to user mode.
-        resume: u64,
+        /// The interrupted user PC, its low 32 bits.
+        pc: u32,
+        /// The PC of this CPU's last return to user mode, its low 32 bits.
+        resume: u32,
     },
     /// The idle halt, stamped at clock value `stamp` before it halted.
     Halt
@@ -396,7 +411,7 @@ fn record(state: &LateTicks, entry: u64, due: u64, period: u64, stamp: u64, user
             // SAFETY: the entry of the per-CPU slab, live for the boot.
             let percpu = unsafe { &*percpu };
             Interrupted::User {
-                pc,
+                pc: pc_low(pc),
                 resume: percpu.user_resume_pc.load(Relaxed),
             }
         }
@@ -458,7 +473,12 @@ pub fn end_halt()
 /// is not preemptible and runs with interrupts masked
 /// (core/kernel/docs/scheduler.md § Kernel-Mode Preemption Points), so no tick
 /// writes the ring during the read and the CPU is the one the call entered on.
+///
+/// Kept out of line: inlined through `sys_system_info` into
+/// `syscall::dispatch`, it changes that function's register allocation on
+/// the path every syscall takes, which the gated icount rows count.
 #[cfg(not(test))]
+#[inline(never)]
 pub fn query(arg: u64) -> Result<u64, syscall::SyscallError>
 {
     let word = Word::of(arg).ok_or(syscall::SyscallError::InvalidArgument)?;
@@ -524,6 +544,20 @@ mod tests
         };
         assert_eq!(classify(15_000, 10_000, PERIOD, moved), Some((5000, 5000)));
         assert_eq!(classify(15_000, 10_000, PERIOD, at_resume), Some((5000, 0)));
+    }
+
+    // Defect guarded: a tick at a PC that differs from the resume PC only above
+    // the low 32 bits the slot holds excused as the host's: the two compare
+    // equal, so the tick is the guest's.
+    #[test]
+    fn a_pc_that_differs_only_above_the_low_half_is_the_guests()
+    {
+        let aliased = Interrupted::User {
+            pc: pc_low(0x1_0000_4000),
+            resume: pc_low(0x4000),
+        };
+        assert_eq!(classify(15_000, 10_000, PERIOD, aliased), Some((5000, 0)));
+        assert_eq!(pc_low(0x7fff_1234_5678), 0x1234_5678);
     }
 
     // Defect guarded: kernel time with interrupts masked counted as the host's.

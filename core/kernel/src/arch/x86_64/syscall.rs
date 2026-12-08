@@ -228,8 +228,8 @@ unsafe extern "custom" fn syscall_entry()
         // sysretq restores the user's IF from R11.
         "cli",
         // The return RIP, in rax since the check above, as this CPU's resume
-        // PC (`idt::user_resume_store_asm`).
-        super::idt::user_resume_store_asm!("rax"),
+        // PC, its low half (`idt::user_resume_store_asm`).
+        super::idt::user_resume_store_asm!("eax"),
         // With shadow stacks on, release the thread's supervisor token, which
         // SSP names again now that every call has returned; SSP becomes 0.
         "cmp byte ptr [rip + {shadow}], 0",

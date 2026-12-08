@@ -309,13 +309,14 @@ macro_rules! tf_restore_asm {
     };
 }
 
-/// Naked-asm fragment: store `$reg`, the user RIP a return to ring 3 resumes
-/// at, in this CPU's `PerCpuData::user_resume_pc` (`gs:[{resume_pc}]`, the
-/// `resume_pc` operand being `percpu::PERCPU_USER_RESUME_PC_OFFSET`), for the
-/// late-tick record's test of a tick taken in ring 3 (`sched::late_tick`).
+/// Naked-asm fragment: store `$reg`, the 32-bit register that holds the low
+/// half of the user RIP a return to ring 3 resumes at, in this CPU's
+/// `PerCpuData::user_resume_pc` (`gs:[{resume_pc}]`, the `resume_pc` operand
+/// being `percpu::PERCPU_USER_RESUME_PC_OFFSET`), for the late-tick record's
+/// test of a tick taken in ring 3 (`sched::late_tick`).
 /// Every return to ring 3 runs it with interrupts off, on the kernel GS base,
-/// after its last return work, so the slot always holds the RIP of this CPU's
-/// latest return to ring 3; a stub that returns to ring 0 runs it never, and
+/// after its last return work, so the slot always holds the low half of the
+/// RIP of this CPU's latest return to ring 3; a stub that returns to ring 0 runs it never, and
 /// the paranoid exit only for a ring-3 frame. A host test
 /// (`sched::late_tick`'s) counts its uses against the ring-3 return
 /// instructions.
@@ -344,7 +345,7 @@ macro_rules! tf_resume_asm {
             "test byte ptr [rsp + 144], 0x3\n",
             "jz 86f\n",
             "mov rax, [rsp + 120]\n", // the frame's RIP, restored with the frame below
-            user_resume_store_asm!("rax"),
+            user_resume_store_asm!("eax"),
             super::mitigation::ibrs_exit_asm!(),
             "86:\n",
             tf_restore_asm!(),
@@ -486,7 +487,7 @@ macro_rules! paranoid_exit_asm {
             "test byte ptr [rsp + 144], 0x3\n", // saved CS RPL; 0 => ring 0
             "jz 87f\n",
             "mov rax, [rsp + 120]\n", // the frame's RIP, restored with the frame below
-            user_resume_store_asm!("rax"),
+            user_resume_store_asm!("eax"),
             "87:\n",
             super::mitigation::ibrs_paranoid_exit_asm!("144"),
             "test r12, r12\n",

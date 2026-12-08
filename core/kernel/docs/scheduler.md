@@ -1474,13 +1474,15 @@ lateness is the guest's. What the tick interrupted decides the host part
 (`sched::late_tick::classify`):
 
 - **User mode, at a PC other than the one this CPU's last return to user mode resumed at:** all
-  of it. Every return to user mode stores the PC it resumes at in the CPU's
+  of it. Every return to user mode stores the low 32 bits of the PC it resumes at in the CPU's
   `PerCpuData::user_resume_pc` (`user_resume_store_asm!` on each architecture,
   [arch-interface.md](arch-interface.md) § `timer`). Interrupts are enabled by the return itself,
   and neither `sysretq`, `iretq` nor `sret` opens an interrupt shadow, so a tick pending at the
   return is taken before the first user instruction, at the stored PC. A tick taken at another
   PC fell due after user code ran with interrupts on, and nothing in the guest kept it from being
-  taken.
+  taken. The slot is the 32-bit word beside `return_work`, so the per-CPU block keeps its size; a
+  PC that differs from the resume PC only above its low 32 bits reads as the resume PC, which
+  counts the tick as the guest's.
 - **User mode at the resume PC:** none. The tick may have fallen due while the kernel ran with
   interrupts masked before the return.
 - **The idle halt:** the time from the later of the deadline and the halt's stamp. The idle loop

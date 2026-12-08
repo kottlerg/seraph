@@ -63,14 +63,14 @@ fn current_hart() -> u32
 
 // ── Trap vector ───────────────────────────────────────────────────────────────
 
-/// Naked-asm fragment: store `$reg`, the user `sepc` a return to U-mode
-/// resumes at, in this hart's `PerCpuData::user_resume_pc`
+/// Naked-asm fragment: store the low 32 bits of `$reg`, the user `sepc` a
+/// return to U-mode resumes at, in this hart's `PerCpuData::user_resume_pc`
 /// (`{resume_pc}(tp)`, the `resume_pc` operand being
 /// `percpu::PERCPU_USER_RESUME_PC_OFFSET`, `tp` the kernel's), for the
 /// late-tick record's test of a tick taken in U-mode (`sched::late_tick`).
 /// Every return to U-mode runs it with `SIE` clear after its last return
-/// work, so the slot always holds the `sepc` of this hart's latest return to
-/// U-mode. `trap_entry` runs it on a return to S-mode as well: a U-mode
+/// work, so the slot always holds the low half of the `sepc` of this hart's
+/// latest return to U-mode. `trap_entry` runs it on a return to S-mode as well: a U-mode
 /// return always follows before user code runs, and stores again. The SSE
 /// completion runs it only for an event that interrupted U-mode, since it can
 /// interrupt the window between another return's store and its `sret`. A
@@ -78,7 +78,7 @@ fn current_hart() -> u32
 #[cfg(not(test))]
 macro_rules! user_resume_store_asm {
     ($reg:literal) => {
-        concat!("sd ", $reg, ", {resume_pc}(tp)\n")
+        concat!("sw ", $reg, ", {resume_pc}(tp)\n")
     };
 }
 #[cfg(not(test))]

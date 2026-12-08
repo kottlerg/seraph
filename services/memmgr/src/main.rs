@@ -4173,11 +4173,12 @@ fn select_fault_pages(
     if let Some(reg) = target.superpage
     {
         let reserved = l.reserved_as_read(reg, target.page_base, reserved);
+        let class = window_class(l, target.home);
         // A window of another node's class goes back to the pool too, so the
         // fault is backed from its own thread's node (§ Per-CPU caches).
         let away = reserved
             && l.reserved_class(reg, target.page_base)
-                .is_some_and(|class| class != window_class(l, target.home));
+                .is_some_and(|window| window != class);
         // Off NORMAL a reserved window goes back to the pool rather than
         // be completed into one the kernel would promote.
         if pages != DEMAND_CHUNK_PAGES || current_pressure() != PressureLevel::Normal || away
@@ -4188,7 +4189,7 @@ fn select_fault_pages(
             }
         }
         else if let Some(frame) = reserved
-            .then(|| l.take_reserved_chunk(reg, target.page_base))
+            .then(|| l.take_reserved_chunk(reg, target.page_base, class))
             .flatten()
             .or_else(|| reserve_superpage(l, target, reg, target.page_base))
         {
@@ -5261,7 +5262,8 @@ fn take_further(
 /// region's draw room above its floor, [`evict::draw_floor`]; else
 /// [`free_pool::Ledger::admissible`]), or no run of the faulting thread's
 /// cache or one contiguous free run covers it, or its record's slots cannot
-/// be secured.
+/// be secured, or it is reserved in a window of another window class than
+/// the faulting thread's ([`window_class`]).
 fn take_window_chunk(
     l: &mut MemLedger,
     target: &FaultTarget,
@@ -5305,7 +5307,10 @@ fn take_window_chunk(
     }
     else if entry.state() == ChunkState::Reserved
     {
-        Some(l.take_reserved_chunk(reg, base)?)
+        // A window of another node's class ends the stream here, as on the
+        // shared path, so no chunk is backed from that node's memory.
+        let class = window_class(l, target.home);
+        Some(l.take_reserved_chunk(reg, base, class)?)
     }
     else
     {

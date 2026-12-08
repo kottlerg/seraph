@@ -4776,8 +4776,10 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// window's last reserved chunk takes the record off the pool's chain,
     /// and counts the window filled when every chunk of it is held on `W`
     /// ([`window_fills`]). `None`, changing nothing, when the chunk is not
-    /// reserved.
-    pub fn take_reserved_chunk(&mut self, reg: NodeIdx, va: u64) -> Option<FrameDesc>
+    /// reserved, or its window's class is not `class`, the faulting thread's
+    /// window class ([`FreePool::window_class`]), so no fault takes its part of
+    /// a window on another node's memory.
+    pub fn take_reserved_chunk(&mut self, reg: NodeIdx, va: u64, class: u8) -> Option<FrameDesc>
     {
         let node = self.region_node(reg)?;
         let region = node.region();
@@ -4792,7 +4794,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         let mut record = crate::pool::window_record(&self.arena, w)?;
         let k = index.checked_sub(record.first)?;
         let bit = window_bit(k);
-        if record.free & bit == 0
+        if record.free & bit == 0 || record.class != class
         {
             return None;
         }
@@ -10769,7 +10771,7 @@ mod tests
         k: u64,
     ) -> FrameDesc
     {
-        let f = l.take_reserved_chunk(reg, SP_BASE + k * CHUNK).unwrap();
+        let f = l.take_reserved_chunk(reg, SP_BASE + k * CHUNK, 0).unwrap();
         l.back_chunk(rec, reg, f).unwrap();
         f
     }
@@ -10928,7 +10930,7 @@ mod tests
 
         // A take at any page of a reserved chunk.
         let g = l
-            .take_reserved_chunk(reg, SP_BASE + 6 * CHUNK + 3 * PAGE_SIZE)
+            .take_reserved_chunk(reg, SP_BASE + 6 * CHUNK + 3 * PAGE_SIZE, 0)
             .unwrap();
         assert_eq!(
             (g.cap_slot, g.phys_base, g.va, g.cap_offset()),
@@ -10936,8 +10938,8 @@ mod tests
         );
         l.back_chunk(rec, reg, g).unwrap();
         // A chunk not reserved, or outside the window, has no part to take.
-        assert_eq!(l.take_reserved_chunk(reg, f.va), None);
-        assert_eq!(l.take_reserved_chunk(reg, SP_BASE - CHUNK), None);
+        assert_eq!(l.take_reserved_chunk(reg, f.va, 0), None);
+        assert_eq!(l.take_reserved_chunk(reg, SP_BASE - CHUNK, 0), None);
         assert_eq!(l.pool.reserved_pages(), 30 * CP);
         assert_eq!(head_frame(&l, reg, 6).cap_slot, 100);
         check_window(&l, reg);
@@ -11503,7 +11505,7 @@ mod tests
         assert_eq!(l.release_windows(1, counting_split(&cuts)), 0);
         assert_eq!(l.pool.pooled_pages(), pooled);
         l.back_chunk(rec, reg, f).unwrap();
-        let g = l.take_reserved_chunk(reg, SP_BASE + 5 * CHUNK).unwrap();
+        let g = l.take_reserved_chunk(reg, SP_BASE + 5 * CHUNK, 0).unwrap();
         assert_eq!(l.release_windows(1, counting_split(&cuts)), 0);
         assert_eq!((cuts.get(), l.pool.pooled_pages()), (0, pooled));
         l.back_chunk(rec, reg, g).unwrap();
@@ -11761,7 +11763,7 @@ mod tests
         {
             for k in (2..u64::from(SUPERPAGE_CHUNKS)).step_by(2)
             {
-                let f = l.take_reserved_chunk(reg, nth_chunk(i, k)).unwrap();
+                let f = l.take_reserved_chunk(reg, nth_chunk(i, k), 0).unwrap();
                 l.back_chunk(rec, reg, f).unwrap();
             }
         }
@@ -11823,7 +11825,7 @@ mod tests
         open_nth(&mut l, (rec, reg), last, 0).unwrap();
         for k in 1..u64::from(SUPERPAGE_CHUNKS)
         {
-            let f = l.take_reserved_chunk(reg, nth_chunk(last, k)).unwrap();
+            let f = l.take_reserved_chunk(reg, nth_chunk(last, k), 0).unwrap();
             l.back_chunk(rec, reg, f).unwrap();
         }
         assert!(l.window_room(no_split));
@@ -11859,11 +11861,12 @@ mod tests
 
     // Defect caught: a fault on a reserved chunk took its part of a window
     // another node's thread opened, so a thread's chunks came from a remote
-    // node. The shared path takes only a window of the thread's own window
+    // node; and, under an exclusive hold, a stream's further chunk did so
+    // still. The shared path takes only a window of the thread's own window
     // class and escalates the others, whose exclusive path releases the
-    // window ([`Ledger::reserved_class`]).
+    // window ([`Ledger::reserved_class`]); an exclusive take refuses them.
     #[test]
-    fn a_shared_fault_takes_only_a_window_of_its_own_class()
+    fn a_fault_takes_only_a_window_of_its_own_class()
     {
         let (mut l, rec, reg) = windows_ledger(1);
         open_nth(&mut l, (rec, reg), 0, 1).unwrap();
@@ -11894,6 +11897,15 @@ mod tests
                 assert_eq!(l.chunk_at(reg, va).state(), ChunkState::Reserved);
             }
         }
+        // Under an exclusive hold, the faulting chunk and a stream's further
+        // chunk alike take a window's part only for its own class.
+        let further = nth_chunk(0, 6);
+        let reserved = l.pool.reserved_pages();
+        assert_eq!(l.take_reserved_chunk(reg, further, 0), None);
+        assert_eq!(l.chunk_at(reg, further).state(), ChunkState::Reserved);
+        assert_eq!(l.pool.reserved_pages(), reserved);
+        assert!(l.take_reserved_chunk(reg, further, 1).is_some());
+        assert_eq!(l.pool.reserved_pages(), reserved - CP);
     }
 
     /// Back every chunk of the window at `SP_BASE` with its own run, chunk

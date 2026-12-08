@@ -1122,11 +1122,12 @@ its frame record from the thread's slot cache (`Ledger::take_reserved_shared`;
 [Concurrency](#concurrency)), the take of the window's last reserved chunk included: that take
 leaves the record, which then reserves no chunk, chained for the next exclusive holder to unchain at
 the end of its turn (`FreePool::prune_filled`), since only an exclusive holder walks or writes the
-pool's chain of windows. A stream's further chunk that is reserved is taken so too, and one in the
-next window, when that window would open, sends the fault to an exclusive hold, which opens the
-window from that chunk ([Demand faults](#demand-faults)), so a stream opens each window it crosses.
-Four faults on a window take the exclusive hold: the one that opens it, one whose stream reaches
-into it while it would open, one on part of a reserved chunk or below `NORMAL`, and one on a
+pool's chain of windows. A stream's further chunk that is reserved is taken so too, under either
+hold, when its window is of the thread's window class, the stream ending at one of another class,
+and one in the next window, when that window would open, sends the fault to an exclusive hold, which
+opens the window from that chunk ([Demand faults](#demand-faults)), so a stream opens each window it
+crosses. Four faults on a window take the exclusive hold: the one that opens it, one whose stream
+reaches into it while it would open, one on part of a reserved chunk or below `NORMAL`, and one on a
 reserved chunk by a thread of another window class; the last two release it (below). An exclusive
 fault learns whether its chunk is reserved from the chunk's entry it read for its span in the same
 hold (`Ledger::reserved_as_read`). A retry after an undo, which released G in between, reads the

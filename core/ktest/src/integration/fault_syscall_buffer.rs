@@ -65,9 +65,9 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use ipc::IpcMessage;
 use syscall::{
     MAP_READ, cap_copy, cap_create_endpoint, cap_create_notification, cap_delete, mem_map,
-    mem_unmap, memory_merge, memory_split, memory_zero, notification_send, notification_wait,
-    notification_wait_timeout, thread_exit, thread_read_regs, thread_stop, wait_set_add,
-    wait_set_create, wait_set_wait,
+    mem_unmap, mem_unmap_reclaim, memory_merge, memory_split, memory_zero, notification_send,
+    notification_wait, notification_wait_timeout, thread_exit, thread_read_regs, thread_stop,
+    wait_set_add, wait_set_create, wait_set_wait,
 };
 use syscall_abi::{
     CAP_INFO_MEMORY_SIZE, FAULT_ACCESS_PRESENT, FAULT_ACCESS_READ, FAULT_ACCESS_WRITE,
@@ -939,8 +939,11 @@ fn check_dest(ctx: &TestContext, case: &Case, spec: &Spec) -> TestResult
             unsafe { byte.read_volatile() == want }
         })
     });
-    // SAFETY: the span was mapped just above and nothing references it.
-    unsafe { mem_unmap(ctx.aspace_cap, DEST_VA, pages) }
+    // SAFETY: the span was mapped just above and nothing references it. The
+    // unmap reclaims the table it leaves empty: DEST_VA lies in a 2 MiB span no
+    // other mapping uses, so a table left behind would spend a frame of the
+    // address space's page-table budget that later cells' mappings draw on.
+    unsafe { mem_unmap_reclaim(ctx.aspace_cap, DEST_VA, pages) }
         .map_err(|_| "fault_syscall_buffer: unmap the destination failed")?;
     if holds
     {

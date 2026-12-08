@@ -189,6 +189,7 @@ pub mod setup_failure;
 pub mod shmem;
 pub mod snapshot;
 pub mod startup;
+pub mod superpage;
 pub mod svcmgr;
 pub mod swap;
 pub mod swap_client;
@@ -329,6 +330,7 @@ fn ordered() -> Vec<Phase>
     out.extend_from_slice(pager::concurrent_faults());
     out.extend_from_slice(swap_client::phases());
     out.extend_from_slice(swap_raw::phases());
+    out.extend_from_slice(superpage::phases());
     out.extend_from_slice(swapd::phases());
     out.extend_from_slice(swap_commit::phases());
     out.extend_from_slice(crashd::oom_hold());

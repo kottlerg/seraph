@@ -199,9 +199,12 @@ optimisation that keeps 4 KiB granularity at the API (see
 [memory-internals.md](../core/kernel/docs/memory-internals.md) § NAPOT Contiguity (RISC-V)).
 memmgr backs the demand chunks of a 64 KiB-aligned region from 64 KiB-aligned runs where it can,
 which makes them eligible
-([services/memmgr/docs/memory-pool.md](../services/memmgr/docs/memory-pool.md) § Per-CPU caches).
+([services/memmgr/docs/memory-pool.md](../services/memmgr/docs/memory-pool.md) § Per-CPU caches),
+and a 2 MiB-aligned window of a region that its process fills while memory is plentiful from one
+2 MiB-aligned run, which makes the window one large leaf
+([services/memmgr/docs/memory-pool.md](../services/memmgr/docs/memory-pool.md) § Superpage windows).
 `SYS_ASPACE_HARVEST` reports accessed state per group there, and per 2 MiB window on a large
-leaf unless the caller asks it to split the leaf
+leaf unless the caller asks it to split the leaf, as memmgr's eviction clock does
 ([syscalls.md](../core/kernel/docs/syscalls.md) § `SYS_ASPACE_HARVEST`).
 
 ### W^X Enforcement

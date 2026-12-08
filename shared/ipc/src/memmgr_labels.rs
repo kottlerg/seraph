@@ -317,6 +317,12 @@ pub const DONATE_MEMORY_CAPS: u64 = 5;
 ///   map, and its shared hold after it. `data[49]`, `data[50]` — the shared
 ///   takes that found an exclusive take served or holding the lock, and their
 ///   spin iterations. Counts that only move up.
+/// * `data[51]` — `reserved_bytes`: the part of `data[3]` in the parts
+///   of superpage windows' runs that back their reserved chunks, which
+///   every selection that comes up short releases first.
+/// * `data[52]`, `data[53]` — the superpage windows memmgr has reserved,
+///   and the windows a fault took the last reserved chunk of, each then
+///   backed whole from its one aligned run. Counts that only move up.
 ///
 /// The pages in no account are `data[2]` less `data[3]`, `data[4]`,
 /// `data[9]`, `data[20]` and `data[21]`. memmgr keeps each page it owns
@@ -325,7 +331,7 @@ pub const DONATE_MEMORY_CAPS: u64 = 5;
 /// The all-RAM-accounted identity is `data[0] == data[1] + data[2]`: every
 /// page of RAM is either fixed kernel reserve or in memmgr's pool, with no
 /// invisible residue. A nonzero `data[0] - data[1] - data[2]` is leaked
-/// "dark" memory. `data[3]` to `data[50]` are appended fields — readers
+/// "dark" memory. `data[3]` to `data[53]` are appended fields — readers
 /// needing only the identity may ignore them.
 pub const QUERY_POOL_STATUS: u64 = 6;
 /// Register a demand-paged anonymous region for the calling process.

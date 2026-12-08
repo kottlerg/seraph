@@ -103,7 +103,7 @@ impl Residency
         let held = u64::from((u32::from(entry.backed()) & window).count_ones());
         let count = match entry.state()
         {
-            ChunkState::Unbacked => &mut self.unbacked,
+            ChunkState::Unbacked | ChunkState::Reserved => &mut self.unbacked,
             ChunkState::Resident | ChunkState::Restoring => &mut self.resident,
             ChunkState::Evicting => &mut self.evicting,
             ChunkState::Raw => &mut self.raw,
@@ -272,7 +272,7 @@ mod tests
 {
     use super::*;
     use crate::arena::test_store::VecStore;
-    use crate::arena::{FrameDesc, NO_REGION_ID, NODE_NULL};
+    use crate::arena::{FrameDesc, NO_REGION_ID, NODE_NULL, OWN_CAP};
     use crate::budget::NodeSpec;
     use crate::disk::TAG_BYTES;
     use crate::ledger::Commit;
@@ -350,6 +350,7 @@ mod tests
             va,
             region_id: NO_REGION_ID,
             charge: NODE_NULL,
+            window: OWN_CAP,
         };
         l.back_chunk(rec, reg, frame).unwrap();
     }

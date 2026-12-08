@@ -354,8 +354,13 @@ Memory cap) and the liveness Notification, from the driver's own memory; a
 capability slot for each further page; for each open in a session the slot
 of its release SEND, when it carried one, and for each page it holds the
 slot of the page's capability; and the index from ids to records, at most
-two 4-byte heads per live session or open. The client pays in its own
-`CSpace` for the capabilities it receives.
+two 4-byte heads per live session or open. The fat driver keeps the index,
+and the pages that grow its `CSpace` for these slots past what it funds at
+start, on a sub-node of its own outside the system reserve, and at
+`CRITICAL`, with those pages refused, serves a request while the slots one
+request takes are free and refuses it `TOO_MANY_OPEN` once they are not
+([storage-layout.md](../fat/docs/storage-layout.md) § Components). The
+client pays in its own `CSpace` for the capabilities it receives.
 
 **Liveness cap.** For each session the driver retypes one Notification
 from its own memory, so the driver funds the object, keeps a capability to

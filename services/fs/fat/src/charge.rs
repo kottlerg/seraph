@@ -4,7 +4,8 @@
 // services/fs/fat/src/charge.rs
 
 //! The node fatfs charges what its clients make it grow to, and the pages of
-//! its tables charged there (services/fs/fat/README.md § Memory).
+//! its tables charged there (services/fs/fat/docs/storage-layout.md
+//! § Components).
 //!
 //! At start fatfs makes one sub-node of its own budget node with
 //! `CREATE_SUB_NODE` and no flag, so the sub-node is outside the system
@@ -15,13 +16,22 @@
 //! ([`ChargedPages`]). memmgr admits such a grant against the sub-node alone,
 //! so at `CRITICAL` it refuses it as it refuses any node outside the reserve,
 //! and the root filesystem's driver, a reserve node, takes of the reserve only
-//! its own fixed and per-request state. A granted page is never evicted
+//! the state it holds from start and what one request needs while it runs.
+//! The capability slots its clients' sessions, opens and held pages take
+//! grow its `CSpace` past what it funds at start, so it tops the `CSpace` up
+//! with grants charged to the same sub-node ([`fund_cspace`]): at `CRITICAL`
+//! the top-up is refused, and a request is served while the slots it needs
+//! are free ([`REQUEST_SLOTS`]). A granted page is never evicted
 //! (services/memmgr/docs/memory-pool.md § Eviction, Eligible pages), so a
 //! table page fatfs holds never faults.
 
 use fat_parse::paged::{PageSource, SOURCE_WORDS};
 use fat_parse::session_pool::{Page, PageStore};
 use ipc::{IpcMessage, memmgr_labels};
+use syscall_abi::{
+    CAP_INFO_CSPACE_BUDGET, CAP_INFO_CSPACE_CAPACITY, CAP_INFO_CSPACE_USED,
+    CSPACE_IPC_RECV_RESERVE, cspace_topup_pages,
+};
 
 use crate::session::{Grant, PageWindow, release_page, request_page};
 
@@ -46,6 +56,71 @@ pub fn make_charge_node(memmgr_ep: u64, ipc_buf: *mut u64) -> Option<u64>
         return None;
     }
     reply.caps().first().copied()
+}
+
+/// General capability slots one request takes of the `CSpace` at most while
+/// it runs: the slots `FS_SESSION` keeps for a session, `FS_OPEN` for an
+/// open or `FS_READ_MEMORY` for a held page, and the transient ones its
+/// page request to memmgr takes (the handle's copy and the grant's cap).
+/// A request whose top-up memmgr refuses is served while this many are free.
+pub const REQUEST_SLOTS: u64 = 8;
+
+/// The general headroom of `cspace`: its free slots less the IPC receive
+/// reserve (`CSPACE_IPC_RECV_RESERVE`), zero when the queries fail.
+pub fn general_headroom(cspace: u64) -> u64
+{
+    let capacity = syscall::cap_info(cspace, CAP_INFO_CSPACE_CAPACITY).unwrap_or(0);
+    let used = syscall::cap_info(cspace, CAP_INFO_CSPACE_USED).unwrap_or(capacity);
+    capacity
+        .saturating_sub(used)
+        .saturating_sub(CSPACE_IPC_RECV_RESERVE)
+}
+
+/// Pages `cspace` is short of `slots` free general slots and a page of
+/// growth budget beyond them (`cspace_topup_pages`).
+fn cspace_short(cspace: u64, slots: u64) -> u64
+{
+    let budget = syscall::cap_info(cspace, CAP_INFO_CSPACE_BUDGET).unwrap_or(0);
+    cspace_topup_pages(general_headroom(cspace), budget, slots)
+}
+
+/// Top `cspace` up until `slots` general slots are free, with a page of
+/// growth budget beyond them, donating one-page grants charged to the node of
+/// `handle` with augment-mode `cap_create_cspace`. The donation is kept for
+/// the process's life, as every `CSpace` donation is. `false` when memmgr
+/// refuses a page, as it does at `CRITICAL` for a node outside the reserve,
+/// or the kernel refuses the donation (the page is then given back).
+pub fn fund_cspace(cspace: u64, slots: u64, handle: u64) -> bool
+{
+    // The kernel keeps its donation records in donated pages, so now and then
+    // a donated page seeds no slots; the short fall is read again after each
+    // page, and the pages are bounded by twice the first reading.
+    let mut left = cspace_short(cspace, slots).saturating_mul(2);
+    loop
+    {
+        if cspace_short(cspace, slots) == 0
+        {
+            return true;
+        }
+        let Some(rest) = left.checked_sub(1)
+        else
+        {
+            return false;
+        };
+        left = rest;
+        let Ok(grant) = request_page(handle, std::os::seraph::current_ipc_buf())
+        else
+        {
+            return false;
+        };
+        if syscall::cap_create_cspace(grant.cap, cspace, 1).is_err()
+        {
+            release_page(grant);
+            return false;
+        }
+        // The page is the CSpace's now; the cap that named it is not needed.
+        let _ = syscall::cap_delete(grant.cap);
+    }
 }
 
 /// Pages of a fatfs table, each a one-page grant charged to the node of

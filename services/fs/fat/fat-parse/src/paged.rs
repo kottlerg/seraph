@@ -6,11 +6,12 @@
 //! Arrays of fixed-width records kept in pages a caller grants one at a time,
 //! so a table that grows with what clients do takes no heap of its own.
 //!
-//! A [`PageSource`] hands out zeroed pages ([`crate::session_pool::Page`]) by number and takes them back;
-//! the `fatfs` service backs it with one-page memmgr grants charged to a node
-//! of its choosing (services/fs/fat/README.md § Memory), and a host test with
-//! boxed pages. The source keeps [`SOURCE_WORDS`] words at the head of each
-//! page for itself (what it needs to give the page back); the array uses the
+//! A [`PageSource`] hands out zeroed pages ([`crate::session_pool::Page`])
+//! by number and takes them back; the `fatfs` service backs it with one-page
+//! memmgr grants charged to a node of its choosing
+//! (services/fs/fat/docs/storage-layout.md § Components), and a host test
+//! with boxed pages. The source keeps [`SOURCE_WORDS`] words at the head of
+//! each page for itself (what it needs to give the page back); the array uses the
 //! rest. A [`PagedWords`] places record `i` in data page `i / per_page`, and
 //! finds that page through a directory of two levels: a top page listing
 //! directory pages, each listing [`DIR_ENTRIES`] data pages. So the array's

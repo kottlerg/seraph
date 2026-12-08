@@ -88,28 +88,33 @@ each mutation in [crash-safety.md](crash-safety.md).
   device buffers' caps the cache already holds, so the opens' caps grow it rather than starve reads.
   Each `FS_READ_MEMORY` tops it up the same way before it takes its page's ancestor and, in a
   session, its record's page: every open may hold the ceiling, so the pages outstanding across opens
-  can outnumber the slots, and the top-up keeps the funding free whatever they hold (`TOO_MANY_OPEN`
-  when memmgr cannot fund it). Write-through: the cached page is updated in place before the on-disk
-  write so any outstanding `FS_READ_MEMORY` cap aliasing the page observes new bytes immediately,
-  and every sector of the run is put back when the write fails. `reload_sector` reads one sector
-  from the device past the cache and refreshes the cached copy; a failed `FS_REMOVE` or `FS_RENAME`
-  whose 8.3 slot write failed uses it to learn whether that slot was deleted. A slot whose page went
-  to a client through `FS_READ_MEMORY` is reused only once `SYS_CAP_INFO`'s mappings count shows the
-  cache's own mapping alone. A page a client still maps is quarantined, and the slot gets a
-  replacement page. The cache takes at most 32 pages beyond its slots for replacements, past which a
-  still-mapped slot stays out of service (`src/cache.rs` module docs; [fs-driver-protocol.md § Label
-  8](../../docs/fs-driver-protocol.md#label-8-fs_release_memory)).
+  can outnumber the slots, and the top-up keeps the funding free whatever they hold. The init
+  funding is charged to the driver's own node and every top-up to its store node (below); a request
+  whose top-up memmgr refuses is served while the slots one request takes are free, and refused
+  `TOO_MANY_OPEN` once they are not. Write-through: the cached page is updated in place before the
+  on-disk write so any outstanding `FS_READ_MEMORY` cap aliasing the page observes new bytes
+  immediately, and every sector of the run is put back when the write fails. `reload_sector` reads
+  one sector from the device past the cache and refreshes the cached copy; a failed `FS_REMOVE` or
+  `FS_RENAME` whose 8.3 slot write failed uses it to learn whether that slot was deleted. A slot
+  whose page went to a client through `FS_READ_MEMORY` is reused only once `SYS_CAP_INFO`'s mappings
+  count shows the cache's own mapping alone. A page a client still maps is quarantined, and the slot
+  gets a replacement page. The cache takes at most 32 pages beyond its slots for replacements, past
+  which a still-mapped slot stays out of service (`src/cache.rs` module docs; [fs-driver-protocol.md
+  § Label 8](../../docs/fs-driver-protocol.md#label-8-fs_release_memory)).
 * **Store node** (`src/charge.rs`): at start the driver makes a sub-node of its own node, with no
   max and without `SUB_NODE_RESERVE` (`CREATE_SUB_NODE`), and takes every page of the stores that
   grow with what clients do as a one-page grant charged to it (`REQUEST_CHARGE_NODE`): the cache's
   slot and quarantine pages, the node table's and the session index's, each table's mapped into a
-  window reserved at start as the session pages' is. None of them is on the heap, and for the root
-  mount's driver, which vfsd makes a reserve node, none draws on the system reserve: at `CRITICAL`
-  memmgr refuses them, and then a miss evicts, a walk, create or rename that needs a new page of the
-  node table fails (`OutOfResources`, `OUT_OF_MEMORY`), and a refused index page lengthens the
-  index's chains. A driver refused its store node exits at start
-  ([services/memmgr/docs/memory-pool.md](../../../memmgr/docs/memory-pool.md) § Distribution
-  policy, **System reserve** and **Server-side charges**).
+  window reserved at start as the session pages' is, and the pages that top its `CSpace` up past
+  what it funds at start for the slots of sessions, opens and held pages, donated to the `CSpace`
+  (`fund_cspace`). None of them is on the heap, and for the root mount's driver, which vfsd makes a
+  reserve node, none draws on the system reserve: at `CRITICAL` memmgr refuses them, and then a miss
+  evicts, a walk, create or rename that needs a new page of the node table fails (`OutOfResources`,
+  `OUT_OF_MEMORY`), a refused index page lengthens the index's chains, and a session, an open or a
+  held page is served while the `CSpace` still has the slots one request takes (`REQUEST_SLOTS`, 8)
+  and refused `TOO_MANY_OPEN` once it has not. A driver refused its store node exits at start
+  ([services/memmgr/docs/memory-pool.md](../../../memmgr/docs/memory-pool.md) § Distribution policy,
+  **System reserve** and **Server-side charges**).
 * **NodeTable** (`src/backend.rs`): dedupes by on-disk slot
   `(sector_lba, offset_in_sector)`; two distinct on-disk entries
   always allocate distinct `NodeId`s, even when both are empty files

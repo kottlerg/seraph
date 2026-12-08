@@ -173,7 +173,10 @@ what its clients make it store on a sub-node outside the reserve
 ([memmgr Memory Pool](../services/memmgr/docs/memory-pool.md) § Distribution policy, **System
 reserve**). A restart's walk to its binary takes no new memory of that driver, since the first start
 walked the same path and the driver keeps a node while its entry exists, so a reserve service's
-restart depends on no memory outside the reserve. A first launch has no such walk behind it: while
+restart depends on no memory outside the reserve. It does depend on a few free capability slots of
+that driver, which other clients' opens can spend while memory is critical, as they can hold every
+page of its cache; a read refused so is a binary not read, which the launch retry makes again (§
+Restart Authority). A first launch has no such walk behind it: while
 memory is critical, the driver refuses the walk of a path no walk, create or rename has reached
 since the mount (`walk error=out-of-memory`), and neither the launch retry nor the memory wait takes
 a first launch so refused, so a reserve service svcmgr first launches then is given up, logged

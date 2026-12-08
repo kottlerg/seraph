@@ -21,8 +21,8 @@
 //! key and a value are kept as words ([`Record`]). The slab grows with the
 //! entries its owner's clients look up, so the owner chooses whose memory pays
 //! for it by the source it gives: the fat driver's charges its pages to a node
-//! outside the system reserve (services/fs/fat/README.md § Memory). Every
-//! growth is fallible: a page the source refuses refuses the insert that
+//! outside the system reserve (services/fs/fat/docs/storage-layout.md
+//! § Components). Every growth is fallible: a page the source refuses refuses the insert that
 //! needed it, and changes no entry. The slots and the free list never shrink;
 //! a doubling of the key index gives the old index's pages back.
 //!

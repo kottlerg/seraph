@@ -573,9 +573,14 @@ impl PageCache
     /// `FS_READ_MEMORY`, whose page holds an ancestor for as long as it is
     /// outstanding: each open holds at most the ceiling, so the pages
     /// outstanding across opens can outnumber the per-slot ancestors counted
-    /// here, and the top-up keeps the target free whatever they hold. A no-op beyond reading the
-    /// `CSpace`'s headroom while it suffices; `false` when memmgr cannot
-    /// fund it.
+    /// here, and the top-up keeps the target free whatever they hold. The
+    /// top-up's pages are charged to the store node outside the system reserve
+    /// (`crate::charge::fund_cspace`), so the root mount's driver, a reserve
+    /// node, grows no `CSpace` from the reserve for its clients. A no-op beyond
+    /// reading the `CSpace`'s headroom while it suffices. `true` when the
+    /// target is funded, or, when memmgr refuses the top-up, as it does at
+    /// `CRITICAL`, while the slots one request takes are still free
+    /// ([`crate::charge::REQUEST_SLOTS`]); `false` otherwise.
     pub fn fund_run_time_headroom(&self, cspace: u64) -> bool
     {
         let ceiling = self.slot_ceiling();
@@ -586,7 +591,9 @@ impl PageCache
         let slots = without_page
             .saturating_add(ceiling)
             .saturating_add(QUARANTINE_MAX + RUN_TIME_CSPACE_HEADROOM);
-        std::os::seraph::fund_cspace_slot_budget(cspace, u64::try_from(slots).unwrap_or(u64::MAX))
+        let slots = u64::try_from(slots).unwrap_or(u64::MAX);
+        crate::charge::fund_cspace(cspace, slots, self.charge_node)
+            || crate::charge::general_headroom(cspace) >= crate::charge::REQUEST_SLOTS
     }
 
     /// The slots that can hold a page: the provisioned prefix of `slots`.

@@ -37,8 +37,8 @@
 //! table lies in pages of a second source the caller gives the pool
 //! ([`crate::paged::PageSource`]), not on its heap, so the caller chooses whose
 //! memory pays for it (the fat driver's charges it beside its cache,
-//! services/fs/fat/README.md § Memory). A doubling the source refuses leaves
-//! the chains longer; only the first table must be had.
+//! services/fs/fat/docs/storage-layout.md § Components). A doubling the
+//! source refuses leaves the chains longer; only the first table must be had.
 
 use alloc::vec::Vec;
 

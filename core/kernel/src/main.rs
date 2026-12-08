@@ -2043,8 +2043,8 @@ unsafe fn kernel_entry_post_rebase(
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_entry_ap(cpu_id: u32, ist1_top: u64, ist2_top: u64) -> !
 {
-    // Each step reached is recorded for the boot CPU's report should this AP
-    // not come online (`ap_step`); a record is one relaxed store.
+    // A step is recorded as each call below returns, for the boot CPU's report
+    // should this AP not come online (`ap_step`); a record is one relaxed store.
     ap_step::record(ap_step::Step::Entered);
 
     // 1. Load per-CPU GDT + TSS with the idle thread's kernel stack as RSP0.
@@ -2099,6 +2099,7 @@ pub extern "C" fn kernel_entry_ap(cpu_id: u32, ist1_top: u64, ist2_top: u64) -> 
     unsafe {
         arch::current::cpu::establish_memory_types(cpu_id);
     }
+    ap_step::record(ap_step::Step::MemoryTypes);
 
     // 4. Software-enable local APIC and mask all LVT entries.
     // SAFETY: direct physical map active (Phase 3, BSP); APIC MMIO region
@@ -2119,6 +2120,7 @@ pub extern "C" fn kernel_entry_ap(cpu_id: u32, ist1_top: u64, ist2_top: u64) -> 
     unsafe {
         arch::current::cpu::disable_unswitched_user_state();
     }
+    ap_step::record(ap_step::Step::UserState);
 
     // Describe this AP's performance counters and leave its user counters
     // stopped, as the BSP did in Phase 5.
@@ -2128,6 +2130,7 @@ pub extern "C" fn kernel_entry_ap(cpu_id: u32, ist1_top: u64, ist2_top: u64) -> 
     unsafe {
         perfmon::init_this_cpu(false);
     }
+    ap_step::record(ap_step::Step::Perfmon);
 
     // Set this AP's per-CPU transient-execution controls of the selection the
     // BSP made in Phase 1 (x86-64: `IA32_SPEC_CTRL`, `EFER`,
@@ -2139,6 +2142,7 @@ pub extern "C" fn kernel_entry_ap(cpu_id: u32, ist1_top: u64, ist2_top: u64) -> 
     unsafe {
         arch::current::speculation::apply_mitigations_this_cpu();
     }
+    ap_step::record(ap_step::Step::Mitigations);
 
     // Turn shadow stacks on for this AP when the BSP did, on its idle shadow
     // stack, before the timer enables interrupts. An AP without them halts
@@ -2155,6 +2159,7 @@ pub extern "C" fn kernel_entry_ap(cpu_id: u32, ist1_top: u64, ist2_top: u64) -> 
         // which never returns.
         unsafe { arch::current::shadow_stack::enable() };
     }
+    ap_step::record(ap_step::Step::ShadowStack);
 
     // 5. Configure SYSCALL/SYSRET MSRs (IA32_EFER.SCE, STAR, LSTAR, SFMASK).
     //    MSR writes are per-CPU; each AP must execute this.
@@ -2163,6 +2168,7 @@ pub extern "C" fn kernel_entry_ap(cpu_id: u32, ist1_top: u64, ist2_top: u64) -> 
     unsafe {
         arch::current::syscall::init();
     }
+    ap_step::record(ap_step::Step::Syscall);
 
     // 6. Start the per-CPU preemption timer (1 ms, matching BSP).
     //    x86-64: programs the local APIC timer using the BSP's calibrated rate.
@@ -2181,6 +2187,7 @@ pub extern "C" fn kernel_entry_ap(cpu_id: u32, ist1_top: u64, ist2_top: u64) -> 
     unsafe {
         perfmon::arm_this_cpu(false);
     }
+    ap_step::record(ap_step::Step::Hardlockup);
 
     // Enable hardware address-space tags on this AP (x86-64 sets CR4.PCIDE;
     // RISC-V probes its ASID width). Must precede this AP's first tagged
@@ -2196,6 +2203,7 @@ pub extern "C" fn kernel_entry_ap(cpu_id: u32, ist1_top: u64, ist2_top: u64) -> 
     {
         fatal("AP provides fewer hardware TLB tags than the BSP configured");
     }
+    ap_step::record(ap_step::Step::TaggedTlb);
 
     // SAFETY: cpu_id is this AP's logical index, below CPU_COUNT; the APIC id
     // slab was filled in Phase 4 and is read-only after it.
@@ -2206,6 +2214,7 @@ pub extern "C" fn kernel_entry_ap(cpu_id: u32, ist1_top: u64, ist2_top: u64) -> 
     // Capture this AP's entropy self-test sample. The AP's generator seeds
     // lazily from the pool (already seeded in Phase 5) on this first draw.
     entropy::init_ap();
+    ap_step::record(ap_step::Step::Entropy);
 
     // Record this AP's core key for the sibling rings the BSP links once every
     // AP is online.

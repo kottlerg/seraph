@@ -8,8 +8,8 @@
 //! (core/kernel/docs/initialization.md § Phase 8).
 //!
 //! APs start one at a time, so one word holds the step of the one in flight:
-//! the boot CPU clears it before each start ([`clear`]), and the AP records each
-//! step of `kernel_entry_ap` as it reaches it ([`record`]). A record is one
+//! the boot CPU clears it before each start ([`clear`]), and the AP records a
+//! step as each call of `kernel_entry_ap` returns ([`record`]). A record is one
 //! relaxed store that nothing waits on, so it adds no ordering and no wait to
 //! the bring-up. The boot CPU reads the word ([`last`]) only once its wait
 //! for the AP has expired, seconds after the AP's last store; coherence alone
@@ -20,7 +20,10 @@
 #[cfg(not(test))]
 use core::sync::atomic::{AtomicU32, Ordering};
 
-/// A step of an AP's bring-up, in the order `kernel_entry_ap` reaches them.
+/// A step of an AP's bring-up, in the order `kernel_entry_ap` reaches them: each
+/// step after `Entered` is recorded when a call of that function has returned,
+/// so a hart that does not come online stopped in the call that follows the
+/// last step it recorded (core/kernel/docs/initialization.md § Phase 8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum Step
@@ -35,26 +38,58 @@ pub enum Step
     PerCpu = 2,
     /// Its exception vector is installed (x86-64 IDT; riscv64 `stvec`).
     TrapVector = 3,
+    /// Its memory types are those the paging encoders select (x86-64
+    /// `IA32_PAT`; riscv64 has none to set).
+    MemoryTypes = 4,
     /// Its interrupt controller is initialised (x86-64 local APIC; riscv64
     /// IMSIC file).
-    InterruptController = 4,
+    InterruptController = 5,
+    /// The state the kernel does not switch is disabled for user mode
+    /// (riscv64 `sstateen0` and `senvcfg`; x86-64 has none).
+    UserState = 6,
+    /// Its performance counters are described and its user counters stopped.
+    Perfmon = 7,
+    /// Its transient-execution controls are set (x86-64; riscv64 has none).
+    Mitigations = 8,
+    /// Its shadow stack is on, where the boot CPU turned them on (x86-64
+    /// CET); recorded on every AP once that step is passed.
+    ShadowStack = 9,
+    /// Its system-call entry is configured (x86-64 `SYSCALL` MSRs; riscv64
+    /// has none).
+    Syscall = 10,
     /// Its timer runs and its interrupts are enabled.
-    Timer = 5,
+    Timer = 11,
+    /// Its hardlockup detector is armed, or has failed to arm.
+    Hardlockup = 12,
+    /// Its hardware address-space tags are enabled.
+    TaggedTlb = 13,
     /// It is about to announce itself online.
-    Announce = 6,
+    Announce = 14,
+    /// Its entropy self-test sample is captured; its core key and the
+    /// `APS_READY` increment follow.
+    Entropy = 15,
 }
 
 impl Step
 {
     /// Every step, each at the index of its value.
-    const ALL: [Step; 7] = [
+    const ALL: [Step; 16] = [
         Step::NotEntered,
         Step::Entered,
         Step::PerCpu,
         Step::TrapVector,
+        Step::MemoryTypes,
         Step::InterruptController,
+        Step::UserState,
+        Step::Perfmon,
+        Step::Mitigations,
+        Step::ShadowStack,
+        Step::Syscall,
         Step::Timer,
+        Step::Hardlockup,
+        Step::TaggedTlb,
         Step::Announce,
+        Step::Entropy,
     ];
 
     /// The step a recorded word holds, `None` for a value no step has.
@@ -73,9 +108,18 @@ impl Step
             Step::Entered => "entered",
             Step::PerCpu => "per-cpu",
             Step::TrapVector => "trap-vector",
+            Step::MemoryTypes => "memory-types",
             Step::InterruptController => "interrupt-controller",
+            Step::UserState => "user-state",
+            Step::Perfmon => "perfmon",
+            Step::Mitigations => "mitigations",
+            Step::ShadowStack => "shadow-stack",
+            Step::Syscall => "syscall",
             Step::Timer => "timer",
+            Step::Hardlockup => "hardlockup",
+            Step::TaggedTlb => "tagged-tlb",
             Step::Announce => "announce",
+            Step::Entropy => "entropy",
         }
     }
 }
@@ -124,5 +168,38 @@ mod tests
             None
         );
         assert_eq!(Step::from_word(u32::MAX), None);
+    }
+
+    // Defect caught: a step recorded out of its place in `kernel_entry_ap`,
+    // twice, or not at all, so that the report's step no longer names the call
+    // that returned last and the hart is placed in the wrong call. The boot
+    // CPU's `clear` records `NotEntered`; the AP records every other step.
+    #[test]
+    fn kernel_entry_ap_records_each_step_once_in_order()
+    {
+        let main = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"),
+        )
+        .expect("read the kernel's main.rs");
+        let start = main.find("fn kernel_entry_ap(").expect("kernel_entry_ap");
+        let end = start
+            + main[start..]
+                .find("\n}\n")
+                .expect("the end of kernel_entry_ap");
+        let recorded: Vec<String> = main[start..end]
+            .lines()
+            .filter_map(|line| {
+                let rest = line
+                    .trim()
+                    .strip_prefix("ap_step::record(ap_step::Step::")?;
+                Some(
+                    rest.strip_suffix(");")
+                        .expect("a record of one step")
+                        .to_owned(),
+                )
+            })
+            .collect();
+        let expected: Vec<String> = Step::ALL[1..].iter().map(|s| format!("{s:?}")).collect();
+        assert_eq!(recorded, expected);
     }
 }

@@ -398,11 +398,15 @@ unsafe fn deliver(
 
 /// The syscall delivery point: deliver the pending upcalls of the calling
 /// thread at its syscall's return, the thread's published `trap_frame` holding
-/// what the syscall returns with.
+/// what the syscall returns with: its result, or, for a continued call, the
+/// syscall instruction's address and the arguments of the call's rest, so
+/// that a handler that resumes the thread resumes the call
+/// (core/kernel/docs/syscalls.md § Continued Syscalls).
 ///
 /// # Safety
 /// Syscall context on the caller's kernel stack, after the frame holds the
-/// syscall's result; no lock is held, interrupts disabled.
+/// syscall's result or a continued call's rest; no lock is held, interrupts
+/// disabled.
 #[cfg(not(test))]
 pub unsafe fn deliver_at_syscall()
 {

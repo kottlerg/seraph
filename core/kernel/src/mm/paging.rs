@@ -157,7 +157,7 @@ pub enum PagingError
     /// carve in stage 2 (its size is an upper bound, so this is a defect).
     OutOfFrames,
     /// The target virtual address is not mapped (returned by the protect walk,
-    /// `AddressSpace::protect_page`).
+    /// `AddressSpace::protect_page` and `LeafPiece::protect_page`).
     NotMapped,
     /// A permission change asked for write or execute that the leaf's
     /// [`LeafGrant`] lacks (returned by the protect walk).
@@ -290,6 +290,18 @@ impl LeafGrant
     {
         (self.writable || !flags.writable) && (self.executable || !flags.executable)
     }
+}
+
+/// What a region unmap (`unmap_user_region_pooled`) does with each page table
+/// its clear leaves empty.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmptyTables
+{
+    /// Free the table to its address space's pool when the pool funded it
+    /// (`SYS_MEM_UNMAP` with `MEM_UNMAP_RECLAIM_PTS`).
+    Reclaim,
+    /// Keep the table (`SYS_MEM_UNMAP` with flags 0).
+    Keep,
 }
 
 /// How a leaf-PTE rewrite changed an existing mapping, used to decide whether a

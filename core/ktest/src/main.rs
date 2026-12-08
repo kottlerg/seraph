@@ -61,6 +61,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use process_layout::STACK_GUARD_PAGES;
 
+mod alias_span;
 mod arch;
 mod bench;
 mod cmdline;

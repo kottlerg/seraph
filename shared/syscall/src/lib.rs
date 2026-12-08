@@ -112,7 +112,8 @@ mod arch;
 
 use arch::current::{
     syscall_ipc_call, syscall_ipc_recv, syscall_ipc_reply, syscall_ipc_reply_recv, syscall2,
-    syscall2_ret3, syscall3, syscall4, syscall4_any, syscall5, syscall5_ret2, syscall6,
+    syscall2_ret3, syscall3, syscall4, syscall4_any, syscall4_continued, syscall5,
+    syscall5_continued, syscall5_ret2, syscall6, syscall6_continued,
 };
 
 /// Issue syscall `nr` with three argument registers exactly as given, bypassing
@@ -913,12 +914,14 @@ pub unsafe fn mem_map(
     prot_bits: u64,
 ) -> Result<(), i64>
 {
-    // SAFETY: syscall6 issues the raw syscall; every argument is a scalar the
-    // kernel validates (cap indices, virtual address, page offset, count, prot
-    // bits). The caller's contract keeps the span off live Rust objects and the
-    // registered IPC page, which is the raw-wrapper contract's mapping clause.
+    // SAFETY: syscall6_continued issues the raw syscall; every argument is a
+    // scalar the kernel validates (cap indices, virtual address, page offset,
+    // count, prot bits), and every argument register is declared clobbered, as
+    // a continued call rewrites them. The caller's contract keeps the span off
+    // live Rust objects and the registered IPC page, which is the raw-wrapper
+    // contract's mapping clause.
     let ret = unsafe {
-        syscall6(
+        syscall6_continued(
             SYS_MEM_MAP,
             memory_cap,
             aspace_cap,
@@ -958,12 +961,14 @@ pub unsafe fn mem_map(
 #[inline]
 pub unsafe fn mem_unmap(aspace_cap: u64, virt: u64, page_count: u64) -> Result<(), i64>
 {
-    // SAFETY: syscall4 issues the raw syscall; every argument is a scalar the
-    // kernel validates (cap index, virtual address, page count, flags = 0;
-    // arg3 is passed explicitly so it is never an uninitialised register, as
-    // the flag path keys on it). The caller's contract keeps the span off live
-    // Rust objects and the registered IPC page, the raw-wrapper mapping clause.
-    let ret = unsafe { syscall4(SYS_MEM_UNMAP, aspace_cap, virt, page_count, 0) };
+    // SAFETY: syscall4_continued issues the raw syscall; every argument is a
+    // scalar the kernel validates (cap index, virtual address, page count,
+    // flags = 0; arg3 is passed explicitly so it is never an uninitialised
+    // register, as the flag path keys on it), and every argument register is
+    // declared clobbered, as a continued call rewrites them. The caller's
+    // contract keeps the span off live Rust objects and the registered IPC
+    // page, the raw-wrapper mapping clause.
+    let ret = unsafe { syscall4_continued(SYS_MEM_UNMAP, aspace_cap, virt, page_count, 0) };
     if ret < 0 { Err(ret) } else { Ok(()) }
 }
 
@@ -986,12 +991,14 @@ pub unsafe fn mem_unmap(aspace_cap: u64, virt: u64, page_count: u64) -> Result<(
 #[inline]
 pub unsafe fn mem_unmap_reclaim(aspace_cap: u64, virt: u64, page_count: u64) -> Result<(), i64>
 {
-    // SAFETY: syscall4 issues the raw syscall; every argument is a scalar the
-    // kernel validates (cap index, virtual address, page count, reclaim flag).
-    // The caller's contract (`mem_unmap`'s) keeps the span off live Rust
-    // objects and the registered IPC page, the raw-wrapper mapping clause.
+    // SAFETY: syscall4_continued issues the raw syscall; every argument is a
+    // scalar the kernel validates (cap index, virtual address, page count,
+    // reclaim flag), and every argument register is declared clobbered, as a
+    // continued call rewrites them. The caller's contract (`mem_unmap`'s)
+    // keeps the span off live Rust objects and the registered IPC page, the
+    // raw-wrapper mapping clause.
     let ret = unsafe {
-        syscall4(
+        syscall4_continued(
             SYS_MEM_UNMAP,
             aspace_cap,
             virt,
@@ -1039,12 +1046,14 @@ pub unsafe fn mem_protect(
     prot: u64,
 ) -> Result<(), i64>
 {
-    // SAFETY: syscall5 issues the raw syscall; every argument is a scalar the
-    // kernel validates (cap indices, virtual address, page count, protection
-    // flags). The caller's contract keeps the span off live Rust objects and the
-    // registered IPC page, the raw-wrapper mapping clause.
+    // SAFETY: syscall5_continued issues the raw syscall; every argument is a
+    // scalar the kernel validates (cap indices, virtual address, page count,
+    // protection flags), and every argument register is declared clobbered, as
+    // a continued call rewrites them. The caller's contract keeps the span off
+    // live Rust objects and the registered IPC page, the raw-wrapper mapping
+    // clause.
     let ret = unsafe {
-        syscall5(
+        syscall5_continued(
             SYS_MEM_PROTECT,
             memory_cap,
             aspace_cap,
@@ -3280,11 +3289,13 @@ pub fn irq_remap(authority: u64, setting: u64) -> Result<(), i64>
 #[inline]
 pub unsafe fn mmio_map(aspace_cap: u64, mmio_cap: u64, virt: u64, flags: u64) -> Result<(), i64>
 {
-    // SAFETY: syscall4 issues the raw syscall; every argument is a scalar the
-    // kernel validates (cap indices, virtual address, flags). The caller's
-    // contract (`mem_map`'s) keeps the span off live Rust objects and the
-    // registered IPC page, the raw-wrapper mapping clause.
-    let ret = unsafe { syscall4(SYS_MMIO_MAP, aspace_cap, mmio_cap, virt, flags) };
+    // SAFETY: syscall5_continued issues the raw syscall; every argument is a
+    // scalar the kernel validates (cap indices, virtual address, flags, and
+    // the first page, 0, so the call maps the whole region), and every
+    // argument register is declared clobbered, as a continued call rewrites
+    // them. The caller's contract (`mem_map`'s) keeps the span off live Rust
+    // objects and the registered IPC page, the raw-wrapper mapping clause.
+    let ret = unsafe { syscall5_continued(SYS_MMIO_MAP, aspace_cap, mmio_cap, virt, flags, 0) };
     if ret < 0 { Err(ret) } else { Ok(()) }
 }
 

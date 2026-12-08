@@ -1727,8 +1727,11 @@ the expiry would have run, the tick records that the running thread owes the CPU
 nothing is owed. The thread's next return to user mode takes the debt and requeues it at its queue's
 tail (`Requeue::Always`), as the tick would have, which comes before the head requeue of a
 preemption and the requeue of a displacement (`sched::preempt_if_outranked`); a
-caller-sized syscall (`SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE`, `SYS_MEMORY_COPY`) reads the debt at
-its next test between two batches and ends its call there (`syscall::long_call`). A thread of the
+caller-sized syscall reads the debt at its next test between two batches and ends its call there
+(`syscall::long_call`): `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` and `SYS_MEMORY_COPY` with the pages
+done, and `SYS_MEM_MAP`, `SYS_MEM_UNMAP`, `SYS_MEM_PROTECT` and `SYS_MMIO_MAP`, whose batches are
+2 MiB pieces, as a continuation, which the thread makes when it runs again
+([syscalls.md](syscalls.md) § Continued Syscalls). A thread of the
 running thread's queue queued at the expiry therefore runs when the running thread next returns to
 user mode, inside a caller-sized syscall at most one batch after the expiry; one linked just after
 an expiry waits for the next expiry. `set_running` clears the debt wherever the CPU makes a thread

@@ -4,19 +4,21 @@
 // core/ktest/src/unit/mapping_windows.rs
 
 //! Tier 1 tests for the interrupt windows of the mapping syscalls: the kernel
-//! takes this CPU's pending interrupts every 512 pages inside `SYS_MEM_MAP`'s
-//! mapping loop, `SYS_MEM_UNMAP`'s page loop (flags 0), `SYS_MEM_UNMAP` with
-//! `MEM_UNMAP_RECLAIM_PTS` (between 2 MiB pieces) and `SYS_MEM_PROTECT`'s page
-//! loop.
+//! takes this CPU's pending interrupts between the 2 MiB pieces of
+//! `SYS_MEM_MAP`, `SYS_MEM_UNMAP` with flags 0, `SYS_MEM_UNMAP` with
+//! `MEM_UNMAP_RECLAIM_PTS`, and `SYS_MEM_PROTECT`
+//! (core/kernel/docs/memory-internals.md § Interrupt Windows of the Mapping
+//! Syscalls).
 //!
 //! Each case makes its call on the latency rig of `crate::latency`, over a
 //! span of an address space ktest never runs in, and shows a TLB shootdown of
 //! the calling CPU issued while the call runs acknowledged before it returns,
 //! within the rig's bound; after a call inside which no probe was
 //! acknowledged, the next call's span is grown until it outlasts the probe's
-//! delay (`latency::attempt_growing`). The map, reclaiming-unmap and reprotect
-//! cases span a Memory piece split off the top of `memory_base` and merged back
-//! afterwards.
+//! delay (`latency::attempt_growing`). Every case spans a Memory piece split
+//! off the top of `memory_base` and merged back afterwards, mapped for the
+//! unmap and reprotect cases, so each piece of the call clears or rewrites
+//! leaves: an unmap passes over an absent table whole.
 
 use syscall::{
     cap_create_aspace, cap_delete, cap_info, mem_map, mem_unmap_reclaim, memory_merge, memory_split,
@@ -26,22 +28,13 @@ use syscall_abi::{CAP_INFO_MEMORY_SIZE, MAP_WRITABLE, PAGE_SIZE};
 use crate::latency::{self, Call};
 use crate::{TestContext, TestResult};
 
-/// Where the unmap case's span starts in its address space: below 2^38, the
-/// top of the Sv39 user half, with [`MOST_UNMAP_PAGES`] pages above it.
-const UNMAP_VA: u64 = 0x10_0000_0000;
-/// Where the other cases' spans start in their address spaces: 2 MiB aligned.
+/// Where the cases' spans start in their address spaces: 2 MiB aligned.
 const MAP_VA: u64 = 0x20_0000_0000;
-/// Pages the unmap case's first call spans.
-const UNMAP_PAGES: u64 = 65_536;
-/// The most pages a later unmap attempt spans (16 GiB).
-const MOST_UNMAP_PAGES: u64 = 4_194_304;
-/// Pages of the piece the other cases' first call spans: 32 MiB.
+/// Pages of the piece a case's first call spans: 32 MiB.
 const LATENCY_PIECE_PAGES: u64 = 8192;
-/// The most pages a later attempt of those cases spans, 4 times
+/// The most pages a later attempt of a case spans, 4 times
 /// [`LATENCY_PIECE_PAGES`] (128 MiB).
 const MOST_LATENCY_PIECE_PAGES: u64 = 4 * LATENCY_PIECE_PAGES;
-/// Pool pages of the address space the unmap case creates.
-const UNMAP_SPACE_PAGES: u64 = 8;
 
 /// An address space cap, deleted on drop.
 struct Space(u64);
@@ -165,32 +158,28 @@ fn call_succeeded(m: &latency::Measured) -> TestResult
     Ok(())
 }
 
-/// A `SYS_MEM_UNMAP` with flags 0 of 65,536 pages, or of more up to
-/// 4,194,304 once a call was too short for the probe's delay, of an address
-/// space nobody mapped there takes the interrupts pending on its CPU every 512
-/// pages: a TLB shootdown of the calling CPU issued while it runs is
-/// acknowledged before it returns, within the rig's bound.
+/// A `SYS_MEM_UNMAP` with flags 0 of a mapped piece of 8,192 pages, or of
+/// more up to 32,768 once a call was too short for the probe's delay, takes
+/// the interrupts pending on its CPU between 2 MiB pieces: a TLB shootdown of
+/// the calling CPU issued while it runs is acknowledged before it returns,
+/// within the rig's bound.
 ///
-/// Defect caught: the page loop of an unmap with flags 0 running with
-/// interrupts masked for its whole span. No CPU has the fresh space active,
-/// so the call's own shootdowns return at once and the span's length is the
-/// call's.
+/// Defect caught: an unmap with flags 0 running with interrupts masked for its
+/// whole span. No CPU has the fresh space active, so the call's own
+/// shootdowns return at once and the span's length is the call's.
 pub fn unmap_takes_interrupts(ctx: &TestContext) -> TestResult
 {
     if !latency::cpus_present()
     {
         return Ok(());
     }
-    let space = Space(
-        cap_create_aspace(ctx.memory_base, 0, UNMAP_SPACE_PAGES)
-            .map_err(|_| "mapping_windows: create the address space failed")?,
-    );
-    let m = latency::attempt_growing(UNMAP_PAGES, MOST_UNMAP_PAGES, |pages| {
+    let m = latency::attempt_growing(LATENCY_PIECE_PAGES, MOST_LATENCY_PIECE_PAGES, |pages| {
+        let fixture = Fixture::mapped(ctx, pages)?;
         let m = latency::measure_call(
             ctx,
             Call::UnmapPages {
-                aspace: space.0,
-                va: UNMAP_VA,
+                aspace: fixture.space.0,
+                va: MAP_VA,
                 pages,
             },
         )?;
@@ -202,9 +191,9 @@ pub fn unmap_takes_interrupts(ctx: &TestContext) -> TestResult
 
 /// A `SYS_MEM_MAP` of a piece of 8,192 pages, or of more up to 32,768 once a
 /// call was too short for the probe's delay, takes the interrupts pending on
-/// its CPU every 512 pages.
+/// its CPU between 2 MiB pieces.
 ///
-/// Defect caught: the mapping loop running with interrupts masked for the
+/// Defect caught: a map running with interrupts masked for the
 /// whole span.
 pub fn map_takes_interrupts(ctx: &TestContext) -> TestResult
 {
@@ -259,9 +248,9 @@ pub fn unmap_reclaim_takes_interrupts(ctx: &TestContext) -> TestResult
 
 /// A `SYS_MEM_PROTECT` to read-only of a mapped piece of 8,192 pages, or of
 /// more up to 32,768 once a call was too short for the probe's delay, takes
-/// the interrupts pending on its CPU every 512 pages.
+/// the interrupts pending on its CPU between 2 MiB pieces.
 ///
-/// Defect caught: the reprotect's page loop running with interrupts masked
+/// Defect caught: the reprotect running with interrupts masked
 /// for the whole span.
 pub fn protect_takes_interrupts(ctx: &TestContext) -> TestResult
 {

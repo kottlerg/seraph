@@ -583,8 +583,8 @@ the explicit-placement pre-grow's windows between its `CSpace`-lock holds, the d
 windows between two teardowns, a dying `CSpace`'s windows in its release pass, its arena-page pass
 and its kept-page sort and release, the windows of a death-observer chain's release, of an address
 space's frame release and of an Mmio object's mapping withdrawal, the windows of an exiting
-thread's death posts, the windows between the page batches of `SYS_MEM_MAP`, `SYS_MEM_UNMAP`,
-`SYS_MEM_PROTECT` and `SYS_MMIO_MAP` and between the 2 MiB pieces of a region unmap, the
+thread's death posts, the windows between the 2 MiB pieces of `SYS_MEM_MAP`, `SYS_MEM_UNMAP`,
+`SYS_MEM_PROTECT` and `SYS_MMIO_MAP`, the
 windows between a registry walk's batches (`thread_registry::for_each`)
 and between a multi-waiter drain's batches (`ipc::drain_in_batches`), the windows between the
 batches of a `SYS_MEMORY_ZERO`, a `SYS_MEMORY_WRITE` or a `SYS_MEMORY_COPY`
@@ -1417,7 +1417,7 @@ its own state as it did before the word existed. A bit says only that a check ma
 
 | Bit | Producer | CPU it posts |
 |---|---|---|
-| `STOPPED` | `commit_resident` committing `Exited` (behind `commit_state`, `commit_cancelling_park`, and `exit_current` for the thread's own exit), for a thread `current` on its resident CPU, and its fallback `commit_all_locks`, for a thread `current` on any CPU; a `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` or `SYS_MEMORY_COPY` that ends early with its caller marked to leave its CPU (`syscall::long_call::stops_after_batch`, below) | the resident CPU, found under its lock (`exit_current`: its own CPU), or for the fallback each CPU found under every CPU lock; its own |
+| `STOPPED` | `commit_resident` committing `Exited` (behind `commit_state`, `commit_cancelling_park`, and `exit_current` for the thread's own exit), for a thread `current` on its resident CPU, and its fallback `commit_all_locks`, for a thread `current` on any CPU; a `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` or `SYS_MEMORY_COPY` that ends early, or a mapping call continued, with its caller marked to leave its CPU (`syscall::long_call::stops_after_batch`, below) | the resident CPU, found under its lock (`exit_current`: its own CPU), or for the fallback each CPU found under every CPU lock; its own |
 | `RECLAIM` | `cap::object::push_deferred_reclaim` | its own |
 | `SOLE_REF` | a decrement that marks the sole-reference table or fires its observers (`KernelObjectHeader::dec_ref`), a drain pass that leaves work, and the timer tick while the table has work (`sched::timer_tick`) | its own |
 | `UPCALL_SYSCALL`, `UPCALL_ANY` | `ipc::upcall::post` for a `Running`, unmasked target; `schedule()`'s dispatch of a thread with an unmasked upcall pending; the unmask (`upcall::set_mask`) | the target's `resident_cpu`; the dispatching CPU; its own |
@@ -1433,6 +1433,9 @@ The return points and the bits they handle:
   point, and the preemption decision, which a taken `STOPPED` precedes with a reschedule of a live
   caller marked to leave its CPU (`sched::leave_if_marked`). A restarted syscall is no delivery
   point, so the run-limit and upcall bits it took are posted again for the re-execution's return.
+  A continued one is: its frame names the syscall instruction and the rest of the call
+  ([syscalls.md](syscalls.md) § Continued Syscalls), so a handler that resumes the thread resumes
+  the call.
 - The return from an interrupt taken in user mode (`sched::interrupt_return_work`): `SOLE_REF`,
   `RUN_LIMIT`, `UPCALL_ANY`, `PMU_GRANT` and `PREEMPT` (`AT_INTERRUPT`): the counter-read grant,
   the sole-reference pass, the delivery of a pending run-limit fault, the interrupt delivery point
@@ -1442,21 +1445,24 @@ The return points and the bits they handle:
   and `PREEMPT` (`AT_EXCEPTION`): the counter-read grant and the preemption decision, and the
   interrupt return's work after a reschedule.
 
-Three syscalls read the word before their return: `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` and
-`SYS_MEMORY_COPY`, whose length the caller chooses, make the one-load test between two of their
-batches, after an interrupt window, and end the call when `STOPPED`, `UPCALL_SYSCALL`, `UPCALL_ANY`
-or `RUN_LIMIT` is set, or when `PREEMPT` is set and `PerCpuScheduler::outranked`,
-`PerCpuScheduler::owes_displacement` or `PerCpuScheduler::slice_owed` holds, the tests the
-preemption decision makes (a queued thread outranks the caller, a displacement request names it, or
-it owes a slice that expired in a window; [scheduler.md](scheduler.md) § Wake Preemption,
-§ Kernel-Mode Preemption Points): a riscv64 shootdown IPI posts `PREEMPT` too, and ends no call
-(`syscall::long_call::stops_after_batch`; [syscalls.md](syscalls.md) § `SYS_MEMORY_ZERO` (79),
-§ `SYS_MEMORY_WRITE` (83), § `SYS_MEMORY_COPY` (84)). They also end it when the caller is marked to
-leave its CPU (`sched::current_leaves_cpu`, the test the tick makes: `Stopped`, held, or moved by
-its hard affinity), which posts no bit, and then post `STOPPED` themselves, whatever else ends the
-call, so the syscall's return reschedules the caller (`sched::leave_if_marked`) and the stop, hold
-or move completes there rather than at the caller's next tick. They clear nothing, so the syscall's
-return that follows takes the bits and runs their checks.
+Seven syscalls read the word before their return: `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` and
+`SYS_MEMORY_COPY`, whose length the caller chooses, and `SYS_MEM_MAP`, `SYS_MEM_UNMAP`,
+`SYS_MEM_PROTECT` and `SYS_MMIO_MAP`, whose pages it names, make the one-load test between two of
+their batches (for a mapping call, its 2 MiB pieces), after an interrupt window, and end the call, a
+store with the pages done and a mapping call as a continuation ([syscalls.md](syscalls.md) §
+Continued Syscalls), when `STOPPED`, `UPCALL_SYSCALL`, `UPCALL_ANY` or `RUN_LIMIT` is set, or when
+`PREEMPT` is set and `PerCpuScheduler::outranked`, `PerCpuScheduler::owes_displacement` or
+`PerCpuScheduler::slice_owed` holds, the tests the preemption decision makes (a queued thread
+outranks the caller, a displacement request names it, or it owes a slice that expired in a window;
+[scheduler.md](scheduler.md) § Wake Preemption, § Kernel-Mode Preemption Points): a riscv64
+shootdown IPI posts `PREEMPT` too, and ends no call (`syscall::long_call::stops_after_batch`;
+[syscalls.md](syscalls.md) § `SYS_MEMORY_ZERO` (79), § `SYS_MEMORY_WRITE` (83), § `SYS_MEMORY_COPY`
+(84), § Continued Syscalls). They also end it when the caller is marked to leave its CPU
+(`sched::current_leaves_cpu`, the test the tick makes: `Stopped`, held, or moved by its hard
+affinity), which posts no bit, and then post `STOPPED` themselves, whatever else ends the call, so
+the syscall's return reschedules the caller (`sched::leave_if_marked`) and the stop, hold or move
+completes there rather than at the caller's next tick. They clear nothing, so the syscall's return
+that follows takes the bits and runs their checks.
 
 Rules:
 

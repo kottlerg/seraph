@@ -196,6 +196,23 @@ impl UserFrame
         unsafe { (*self.0.as_ptr()).rewind_syscall() }
     }
 
+    /// End the syscall as a continuation (core/kernel/docs/syscalls.md
+    /// § Continued Syscalls): write each `(argument index, value)` pair of
+    /// `rest` to the argument registers, so that they name what the call has
+    /// left to do, and point the frame at the syscall instruction, so that the
+    /// return to user mode re-executes it. The registers `rest` does not name,
+    /// the syscall number's among them, stay as the thread entered with them.
+    pub(crate) fn continue_call(self, rest: &[(usize, u64)]) -> Continuation
+    {
+        for &(n, value) in rest
+        {
+            // SAFETY: as for `set_return`.
+            unsafe { (*self.0.as_ptr()).set_arg(n, value) };
+        }
+        self.rewind_syscall();
+        Continuation(())
+    }
+
     /// Undo [`rewind_syscall`](Self::rewind_syscall), whose result was `at`,
     /// unless the instruction pointer was rewritten since
     /// ([`TrapFrame::complete_rewound_syscall`]).
@@ -261,6 +278,53 @@ impl UserFrame
     }
 }
 
+/// What a handler that works in pieces returns: the call is done, or it
+/// stopped between two pieces with its rest in the frame
+/// ([`UserFrame::continue_call`]).
+#[cfg(not(test))]
+#[must_use]
+pub(crate) enum Progress
+{
+    /// The call did all its work; it returns 0.
+    Done,
+    /// The call stopped between two pieces and is continued.
+    Continued(Continuation),
+}
+
+/// The proof that a handler wrote its rest to the frame and pointed the frame
+/// at the syscall instruction: only [`UserFrame::continue_call`] makes one.
+#[cfg(not(test))]
+pub(crate) struct Continuation(());
+
+/// How a handler's call ends other than with a return value, as
+/// [`dispatch`] reads it.
+#[cfg(not(test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HandlerEnd
+{
+    /// The syscall fails with this error.
+    Failed(SyscallError),
+    /// A restartable handler's user copy faulted
+    /// ([`RestartableError::Faulted`]).
+    Faulted(UserCopyFault),
+    /// A handler that works in pieces stopped between two of them
+    /// ([`Progress::Continued`]).
+    Continued,
+}
+
+#[cfg(not(test))]
+impl From<RestartableError> for HandlerEnd
+{
+    fn from(e: RestartableError) -> Self
+    {
+        match e
+        {
+            RestartableError::Failed(e) => Self::Failed(e),
+            RestartableError::Faulted(fault) => Self::Faulted(fault),
+        }
+    }
+}
+
 /// How a syscall leaves its frame, which decides its return work
 /// ([`finish_syscall`]) and whether [`dispatch`] steps the frame past the
 /// syscall instruction.
@@ -278,6 +342,11 @@ enum SyscallExit
     /// return value was written (core/kernel/docs/syscalls.md § Restartable
     /// Syscalls).
     Restart,
+    /// The syscall is continued: it stopped between two pieces of its work,
+    /// the frame's argument registers name the rest and its instruction
+    /// pointer the syscall instruction, and no return value was written
+    /// (core/kernel/docs/syscalls.md § Continued Syscalls).
+    Continue,
 }
 
 /// Syscall dispatcher: called by the architecture's syscall entry stub, with no
@@ -288,7 +357,9 @@ enum SyscallExit
 /// return value (or negative error code) back into `tf`, or, when a
 /// restartable handler's user copy faulted and the thread's fault handler
 /// resumed it, leaves the frame to re-execute the syscall
-/// (`SyscallExit::Restart`). Then the syscall's exit work, all of it but
+/// (`SyscallExit::Restart`), or, when a handler that works in pieces stopped
+/// between two, leaves the frame its handler pointed at the rest of the call
+/// (`SyscallExit::Continue`). Then the syscall's exit work, all of it but
 /// the frame restore the stub makes: the return work (`finish_syscall`),
 /// and, for a syscall that completed, the step of the frame past the syscall
 /// instruction ([`TrapFrame::step_past_syscall`]; riscv64 `sepc += 4`,
@@ -328,7 +399,7 @@ pub unsafe extern "C" fn dispatch(tf: *mut TrapFrame)
 
     let ret = if nr >= SYSCALL_NR_BOUND
     {
-        Err(RestartableError::Failed(SyscallError::UnknownSyscall))
+        Err(HandlerEnd::Failed(SyscallError::UnknownSyscall))
     }
     else
     {
@@ -341,10 +412,10 @@ pub unsafe extern "C" fn dispatch(tf: *mut TrapFrame)
     let ret = match ret
     {
         Ok(v) => Ok(v),
-        Err(RestartableError::Failed(e)) => Err(e),
+        Err(HandlerEnd::Failed(e)) => Err(e),
         // SAFETY: `tf` wraps the running thread's live frame, and no lock is
         // held: every handler has returned.
-        Err(RestartableError::Faulted(fault)) => match unsafe { deliver_copy_fault(tf, fault) }
+        Err(HandlerEnd::Faulted(fault)) => match unsafe { deliver_copy_fault(tf, fault) }
         {
             SyscallExit::Restart =>
             {
@@ -353,8 +424,16 @@ pub unsafe extern "C" fn dispatch(tf: *mut TrapFrame)
                 unsafe { finish_syscall(SyscallExit::Restart) };
                 return;
             }
-            SyscallExit::Complete => Err(SyscallError::InvalidAddress),
+            SyscallExit::Complete | SyscallExit::Continue => Err(SyscallError::InvalidAddress),
         },
+        Err(HandlerEnd::Continued) =>
+        {
+            // SAFETY: syscall context on the caller's kernel stack with
+            // interrupts disabled; the handler left the frame naming the
+            // rest of the call and the syscall instruction.
+            unsafe { finish_syscall(SyscallExit::Continue) };
+            return;
+        }
     };
 
     let ret_val = match ret
@@ -505,7 +584,9 @@ unsafe fn leave_syscall()
 /// delivery point (core/kernel/docs/scheduler.md § Run Limit). A restarted
 /// syscall is not a delivery point: its frame holds its arguments for the
 /// re-execution, whose own return delivers, so the run-limit and upcall bits
-/// it took are posted again.
+/// it took are posted again. A continued syscall is one: its frame names the
+/// syscall instruction and the rest of the call, so a handler that resumes
+/// the thread resumes the call (docs/fault-handling.md § Delivery points).
 ///
 /// # Safety
 /// As for [`finish_syscall`].
@@ -560,16 +641,16 @@ unsafe fn finish_syscall_work(exit: SyscallExit)
                 // no lock held.
                 unsafe { crate::perfmon::sync_grant() };
             }
-            if exit == SyscallExit::Complete
+            if exit != SyscallExit::Restart
             {
                 // Only a pass that took RUN_LIMIT looks for a run-limit
                 // fault: every producer of a pending fault posts the bit, and
-                // a return that does not complete posts it again below.
+                // a restarted syscall's return posts it again below.
                 if work & RUN_LIMIT != 0
                 {
                     // SAFETY: syscall context on the caller's kernel stack,
-                    // the frame holding the syscall's result, no lock held
-                    // and interrupts disabled.
+                    // the frame holding the syscall's result or a continued
+                    // call's rest, no lock held and interrupts disabled.
                     unsafe { crate::sched::run_limit::deliver_at_syscall() };
                 }
                 // SAFETY: as for the delivery above.
@@ -577,8 +658,9 @@ unsafe fn finish_syscall_work(exit: SyscallExit)
             }
             // SAFETY: syscall context; the caller is the running thread.
             unsafe { leave_syscall() };
-            // A live thread with STOPPED taken: a direct-map store ended for
-            // its mark to leave the CPU, which the return makes here.
+            // A live thread with STOPPED taken: a call whose work the caller
+            // sizes (a direct-map store, or a mapping call continued) ended
+            // for its mark to leave the CPU, which the return makes here.
             // SAFETY: syscall context on the caller's kernel stack, the frame
             // holding what the thread resumes with, no lock held and
             // interrupts disabled.
@@ -590,23 +672,33 @@ unsafe fn finish_syscall_work(exit: SyscallExit)
             unsafe { crate::sched::preempt_if_outranked() }
         },
     );
-    if exit != SyscallExit::Complete && deliveries_taken != 0
+    if exit == SyscallExit::Restart && deliveries_taken != 0
     {
         // SAFETY: syscall context with interrupts disabled.
         unsafe { crate::percpu::post_return_work(deliveries_taken) };
     }
 }
 
-/// The result of one handler call in `dispatch_in_range`: a restartable
-/// handler's as it is, any other's with its error as
-/// [`RestartableError::Failed`].
+/// The result of one handler call in `dispatch_in_range`: a plain handler's
+/// error as [`HandlerEnd::Failed`], a restartable handler's as its
+/// [`RestartableError`] reads, and a continuing handler's
+/// [`Progress::Done`] as the return value 0 and [`Progress::Continued`] as
+/// [`HandlerEnd::Continued`].
 #[cfg(not(test))]
 macro_rules! handler_result {
     (restartable $call:expr) => {
-        $call
+        $call.map_err(HandlerEnd::from)
     };
     (plain $call:expr) => {
-        $call.map_err(RestartableError::Failed)
+        $call.map_err(HandlerEnd::Failed)
+    };
+    (continuing $call:expr) => {
+        match $call
+        {
+            Ok(Progress::Done) => Ok(0),
+            Ok(Progress::Continued(_)) => Err(HandlerEnd::Continued),
+            Err(e) => Err(HandlerEnd::Failed(e)),
+        }
     };
 }
 
@@ -626,14 +718,13 @@ macro_rules! syscall_handlers {
     ) => {
         /// Call the handler of `nr`, which [`dispatch`] has refused past
         /// [`SYSCALL_NR_BOUND`] and clamped as data: a hot syscall's here, any
-        /// other's in [`dispatch_cold`]. Each handler is a direct call. The
-        /// restartable handlers return their own error type; every other
-        /// handler's error is [`RestartableError::Failed`].
+        /// other's in [`dispatch_cold`]. Each handler is a direct call, its
+        /// result read by its kind ([`handler_result`]).
         ///
         /// The `match` holds the hot arms alone, so its compares and its
         /// blocks depend on the hot numbers, not on how many syscalls exist.
         #[inline(always)]
-        fn dispatch_in_range(nr: u64, tf: UserFrame) -> Result<u64, RestartableError>
+        fn dispatch_in_range(nr: u64, tf: UserFrame) -> Result<u64, HandlerEnd>
         {
             match nr
             {
@@ -655,7 +746,7 @@ macro_rules! syscall_handlers {
         /// neither the hot syscalls' compares nor their blocks' layout.
         #[cold]
         #[inline(never)]
-        fn dispatch_cold(nr: u64, tf: UserFrame) -> Result<u64, RestartableError>
+        fn dispatch_cold(nr: u64, tf: UserFrame) -> Result<u64, HandlerEnd>
         {
             match nr
             {
@@ -668,7 +759,7 @@ macro_rules! syscall_handlers {
                     }
                     handler_result!($ckind $chandler(tf))
                 },)*
-                _ => Err(RestartableError::Failed(SyscallError::UnknownSyscall)),
+                _ => Err(HandlerEnd::Failed(SyscallError::UnknownSyscall)),
             }
         }
 
@@ -702,9 +793,9 @@ syscall_handlers! {
         SYS_CAP_DELETE => plain cap::sys_cap_delete,
         SYS_CAP_REVOKE => plain cap::sys_cap_revoke,
         SYS_CAP_MOVE => plain cap::sys_cap_move,
-        SYS_MEM_MAP => plain mem::sys_mem_map,
-        SYS_MEM_UNMAP => plain mem::sys_mem_unmap,
-        SYS_MEM_PROTECT => plain mem::sys_mem_protect,
+        SYS_MEM_MAP => continuing mem::sys_mem_map,
+        SYS_MEM_UNMAP => continuing mem::sys_mem_unmap,
+        SYS_MEM_PROTECT => continuing mem::sys_mem_protect,
         SYS_MEMORY_SPLIT => plain mem::sys_memory_split,
         SYS_MEMORY_MERGE => plain mem::sys_memory_merge,
         SYS_THREAD_CONFIGURE => plain thread::sys_thread_configure,
@@ -732,7 +823,7 @@ syscall_handlers! {
         SYS_WAIT_SET_REMOVE => plain ipc::sys_wait_set_remove,
         SYS_IRQ_ACK => plain hw::sys_irq_ack,
         SYS_IRQ_REGISTER => plain hw::sys_irq_register,
-        SYS_MMIO_MAP => plain hw::sys_mmio_map,
+        SYS_MMIO_MAP => continuing hw::sys_mmio_map,
         SYS_IOPORT_BIND => plain hw::sys_ioport_bind,
         SYS_MMIO_SPLIT => plain hw::sys_mmio_split,
         SYS_IRQ_SPLIT => plain hw::sys_irq_split,

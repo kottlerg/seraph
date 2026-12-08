@@ -38,7 +38,9 @@ pub use boot_protocol::x86_paging::PagingDepth;
 use boot_protocol::x86_paging::next_level_boundary;
 use boot_protocol::x86_paging::table_index;
 
-use crate::mm::paging::{CacheMode, LeafGrant, PageFlags, PagingError, PoolState, UserAccess};
+use crate::mm::paging::{
+    CacheMode, EmptyTables, LeafGrant, PageFlags, PagingError, PoolState, UserAccess,
+};
 
 // ── PTE bit constants ─────────────────────────────────────────────────────────
 
@@ -1432,14 +1434,17 @@ fn table_is_empty(table: &[PageTableEntry; 512]) -> bool
     table.iter().all(|e| !e.is_present())
 }
 
-/// Unmap every 4 KiB leaf in `[virt_base, virt_base + page_count*4 KiB)` and
-/// reclaim each intermediate table the cleared span leaves empty back to
-/// `aso`'s page-table growth pool. Returns the number of non-root table frames
-/// freed. Passes the frame of each present leaf it clears to `on_leaf`, in VA
+/// Unmap every 4 KiB leaf in `[virt_base, virt_base + page_count*4 KiB)` and,
+/// with [`EmptyTables::Reclaim`], reclaim each intermediate table the cleared span leaves
+/// empty back to `aso`'s page-table growth pool. Returns the number of
+/// non-root table frames freed. Passes the frame of each present leaf it clears to `on_leaf`, in VA
 /// order, after the clear.
 ///
 /// Walks from the root (PML5 or PML4) to the PT over the span, clearing
-/// in-range leaf PTEs. A table is freed only when it is fully empty afterwards
+/// in-range leaf PTEs and passing over an absent table at any level whole, so
+/// an unmapped stretch costs one entry read per table it would have held.
+/// With [`EmptyTables::Keep`] (`SYS_MEM_UNMAP` with flags 0) every table stays.
+/// With `Reclaim`, a table is freed only when it is fully empty afterwards
 /// **and** its parent entry carries [`POOLED_TABLE`] (the frame came from
 /// `aso`'s pool) — emptiness, not span-containment, is the gate, so a boundary
 /// table shared with a live neighbour (or the guard-page table whose first
@@ -1450,8 +1455,8 @@ fn table_is_empty(table: &[PageTableEntry; 512]) -> bool
 /// would be. One the span cuts is demoted first ([`demote_large_leaf`]). The
 /// root frame is never freed.
 ///
-/// Issues no TLB flush: the caller (`AddressSpace::unmap_region_pooled`, once
-/// for each 2 MiB piece of its span) invalidates the span's TLB and
+/// Issues no TLB flush: the caller (`AddressSpace::unmap_piece`, for one
+/// 2 MiB piece of a `SYS_MEM_UNMAP` span) invalidates the span's TLB and
 /// paging-structure-cache entries on every CPU
 /// running the space while holding `pt_lock`, so a freed frame cannot be popped
 /// and reused before every CPU is coherent (see
@@ -1468,6 +1473,7 @@ pub unsafe fn unmap_user_region_pooled(
     virt_base: u64,
     page_count: usize,
     aso: &crate::cap::object::AddressSpaceObject,
+    tables: EmptyTables,
     on_leaf: &mut impl FnMut(u64),
 ) -> usize
 {
@@ -1486,9 +1492,9 @@ pub unsafe fn unmap_user_region_pooled(
         unmap_span(
             root,
             root_level(),
-            virt_base,
-            virt_end,
+            virt_base..virt_end,
             aso,
+            tables,
             &mut freed,
             on_leaf,
         );
@@ -1497,9 +1503,9 @@ pub unsafe fn unmap_user_region_pooled(
 }
 
 /// Clear every in-range leaf PTE of `[lo, hi)` under `table` (a table at
-/// `level`), then free each child table the clear left empty — gated on
-/// emptiness and the parent entry's [`POOLED_TABLE`] bit as documented on
-/// [`unmap_user_region_pooled`]. The frame holding `table` itself is left to
+/// `level`), then, with [`EmptyTables::Reclaim`], free each child table the clear left
+/// empty — gated on emptiness and the parent entry's [`POOLED_TABLE`] bit as
+/// documented on [`unmap_user_region_pooled`]. The frame holding `table` itself is left to
 /// the caller (the root call's frame is never freed). Bounded recursion:
 /// `level <= 4`.
 ///
@@ -1511,15 +1517,17 @@ pub unsafe fn unmap_user_region_pooled(
 unsafe fn unmap_span(
     table: &mut [PageTableEntry; 512],
     level: usize,
-    lo: u64,
-    hi: u64,
+    span: core::ops::Range<u64>,
     aso: &crate::cap::object::AddressSpaceObject,
+    tables: EmptyTables,
     freed: &mut usize,
     on_leaf: &mut impl FnMut(u64),
 )
 {
     use crate::mm::PAGE_SIZE;
     use crate::mm::paging::phys_to_virt;
+
+    let core::ops::Range { start: lo, end: hi } = span;
 
     let Some(child_level) = level.checked_sub(1)
     else
@@ -1574,8 +1582,18 @@ unsafe fn unmap_span(
             let child = unsafe { table_at(phys_to_virt(child_pa)) };
             // SAFETY: child is a live table at child_level; same aso/pt_lock
             // guarantees as this call.
-            unsafe { unmap_span(child, child_level, va, entry_end, aso, freed, on_leaf) };
-            if table_is_empty(child) && e.0 & POOLED_TABLE != 0
+            unsafe {
+                unmap_span(
+                    child,
+                    child_level,
+                    va..entry_end,
+                    aso,
+                    tables,
+                    freed,
+                    on_leaf,
+                );
+            };
+            if tables == EmptyTables::Reclaim && table_is_empty(child) && e.0 & POOLED_TABLE != 0
             {
                 *slot = PageTableEntry(0);
                 // SAFETY: child is empty and unlinked above; frame came from

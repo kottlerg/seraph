@@ -5,12 +5,16 @@
 
 //! The test a caller-sized syscall makes between two batches of its work.
 //!
-//! A syscall whose work the caller sizes (`SYS_MEMORY_ZERO`,
-//! `SYS_MEMORY_WRITE`, `SYS_MEMORY_COPY`) runs it in batches, with an
-//! interrupt window between two batches and preemption disabled throughout,
-//! so a tick that lands in a window does not switch the caller out. After
-//! each window the call reads this CPU's return work and the caller's leave
-//! mark ([`stops_after_batch`]) and ends early when the return to user mode
+//! A syscall whose work the caller sizes runs it in batches: the direct-map
+//! stores (`SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE`, `SYS_MEMORY_COPY`) in
+//! batches of a few pages, and the mapping calls (`SYS_MEM_MAP`,
+//! `SYS_MEM_UNMAP`, `SYS_MEM_PROTECT`, `SYS_MMIO_MAP`) in the 2 MiB pieces
+//! of [`in_pieces`]. An interrupt window opens between two batches, with
+//! preemption disabled throughout, so a tick that lands in a window does not
+//! switch the caller out. After each window the call reads this CPU's return
+//! work and the caller's leave mark ([`stops_after_batch`]) and ends early,
+//! a store with a short count and a mapping call as a continuation
+//! (core/kernel/docs/syscalls.md § Continued Syscalls), when the return to user mode
 //! has work that may not wait for the rest of the call: a stop, an upcall, a
 //! run-limit fault, a thread that outranks the caller or that a home pass
 //! asked this CPU to run, or a thread queued in the caller's run queue or a
@@ -129,10 +133,51 @@ pub(super) fn stops_after_batch() -> bool
     end != End::Continue
 }
 
+/// How a call that works in pieces ended ([`in_pieces`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Pieces
+{
+    /// Every piece is done.
+    Done,
+    /// The call stopped with this many pages done, before the piece that
+    /// starts at the next one; the call continues there.
+    Stopped(usize),
+}
+
+/// Do the `page_count` pages from page-aligned `base` in the 2 MiB pieces of
+/// `mm::address_space::region_pieces`, in order: `piece` is called with
+/// each piece's first page, its page count, and the pages done before it.
+/// Between two pieces `stops` (the syscall's [`stops_after_batch`]) says
+/// whether the call returns now, which ends it with [`Pieces::Stopped`] and
+/// the pages done. The first piece runs whatever `stops` would say, so
+/// every entry of a continued call makes progress. A piece's error ends the
+/// call with that error, the pieces before it done.
+pub(super) fn in_pieces<E>(
+    base: u64,
+    page_count: usize,
+    mut piece: impl FnMut(u64, usize, usize) -> Result<(), E>,
+    mut stops: impl FnMut() -> bool,
+) -> Result<Pieces, E>
+{
+    let mut done = 0usize;
+    for (first, pages) in crate::mm::address_space::region_pieces(base, page_count)
+    {
+        // Every piece holds a page, so only the first finds nothing done.
+        if done != 0 && stops()
+        {
+            return Ok(Pieces::Stopped(done));
+        }
+        piece(first, pages, done)?;
+        // At most page_count: the pieces cover the span once.
+        done = done.saturating_add(pages);
+    }
+    Ok(Pieces::Done)
+}
+
 #[cfg(test)]
 mod tests
 {
-    use super::{End, STOP_WORK, end_after_batch};
+    use super::{End, Pieces, STOP_WORK, end_after_batch, in_pieces};
     use crate::percpu::return_work;
 
     /// The scheduler's test, for a call that must not consult it.
@@ -252,6 +297,112 @@ mod tests
         assert_eq!(
             end_after_batch(return_work::PREEMPT, || true, || false),
             End::Return
+        );
+    }
+
+    const PAGE: u64 = 4096;
+    const PIECE: u64 = 2 * 1024 * 1024;
+
+    /// A piece as `in_pieces` hands it over: its first page, its page count
+    /// and the pages done before it.
+    type Piece = (u64, usize, usize);
+
+    /// The pieces a call did and what it returned, stopping before the
+    /// `stop_at`-th test (counted from 0) or never.
+    fn run(base: u64, pages: usize, stop_at: Option<usize>) -> (Vec<Piece>, Result<Pieces, ()>)
+    {
+        let mut done = Vec::new();
+        let mut tests = 0usize;
+        let end = in_pieces(
+            base,
+            pages,
+            |first, count, before| {
+                done.push((first, count, before));
+                Ok::<(), ()>(())
+            },
+            || {
+                let stop = Some(tests) == stop_at;
+                tests += 1;
+                stop
+            },
+        );
+        (done, end)
+    }
+
+    /// A call that is never stopped does every piece once, each on a 2 MiB
+    /// boundary but the span's ends, with the pages before it, and tests
+    /// between two pieces only.
+    #[test]
+    fn a_call_does_its_pieces_in_order_and_tests_only_between_them()
+    {
+        let base = PIECE - 2 * PAGE;
+        let (done, end) = run(base, 2 + 512 + 3, None);
+        assert_eq!(end, Ok(Pieces::Done));
+        assert_eq!(
+            done,
+            vec![(base, 2, 0), (PIECE, 512, 2), (2 * PIECE, 3, 514)]
+        );
+        let mut tests = 0;
+        let one = in_pieces(
+            PIECE,
+            7,
+            |_, _, _| Ok::<(), ()>(()),
+            || {
+                tests += 1;
+                true
+            },
+        );
+        assert_eq!(one, Ok(Pieces::Done));
+        assert_eq!(tests, 0, "a one-piece call makes no test");
+    }
+
+    // The defect caught: a stop must leave the pages before it done and
+    // name the first page not done, so that the continuation's rest covers
+    // the span exactly once; and the first piece must run, so that a call
+    // re-entered while its CPU still owes work makes progress.
+    #[test]
+    fn a_stop_names_the_pages_done_and_the_first_piece_always_runs()
+    {
+        let base = PIECE - 2 * PAGE;
+        let (done, end) = run(base, 2 + 512 + 3, Some(0));
+        assert_eq!(end, Ok(Pieces::Stopped(2)));
+        assert_eq!(done, vec![(base, 2, 0)]);
+        let (done, end) = run(base, 2 + 512 + 3, Some(1));
+        assert_eq!(end, Ok(Pieces::Stopped(514)));
+        assert_eq!(done.len(), 2);
+        // The rest, run as the continuation runs it, covers what is left.
+        let (rest, end) = run(base + 514 * PAGE, 3, Some(0));
+        assert_eq!(end, Ok(Pieces::Done));
+        assert_eq!(rest, vec![(2 * PIECE, 3, 0)]);
+    }
+
+    /// A piece's error ends the call with it, and no test follows.
+    #[test]
+    fn a_failed_piece_ends_the_call_with_its_error()
+    {
+        let mut calls = 0;
+        let end = in_pieces(
+            0,
+            3 * 512,
+            |_, _, before| {
+                calls += 1;
+                if before == 512 { Err(7) } else { Ok(()) }
+            },
+            || false,
+        );
+        assert_eq!(end, Err(7));
+        assert_eq!(calls, 2);
+    }
+
+    /// An empty span, or one that passes the end of the address space, has
+    /// no piece.
+    #[test]
+    fn an_empty_or_wrapping_span_does_nothing()
+    {
+        assert_eq!(run(PIECE, 0, None), (vec![], Ok(Pieces::Done)));
+        assert_eq!(
+            run(u64::MAX - PAGE + 1, 2, None),
+            (vec![], Ok(Pieces::Done))
         );
     }
 }

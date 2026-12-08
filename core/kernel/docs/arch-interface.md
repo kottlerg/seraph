@@ -243,20 +243,22 @@ pub unsafe fn finish_user_promotion(
     aso: &AddressSpaceObject,
 );
 
-/// Clear every leaf in `[virt_base, virt_base + page_count * 4 KiB)` and
-/// free each intermediate table the span leaves empty back to `aso`'s pool —
-/// only a table whose parent entry carries the pooled-table bit the pooled map
-/// path set when it installed the table (core/kernel/docs/memory-internals.md
-/// § Page Table Node Ownership). Returns the number of tables freed, and passes
-/// the frame of each present leaf it clears to `on_leaf`, in VA order. A large
-/// leaf the span covers whole passes its 512 frames and frees its
-/// demotion-stack frame to the pool; one the span cuts is demoted first.
+/// Clear every leaf in `[virt_base, virt_base + page_count * 4 KiB)` and,
+/// with `EmptyTables::Reclaim`, free each intermediate table the span leaves
+/// empty back to `aso`'s pool — only a table whose parent entry carries the
+/// pooled-table bit the pooled map path set when it installed the table
+/// (core/kernel/docs/memory-internals.md § Page Table Node Ownership); with
+/// `EmptyTables::Keep` every table stays. Returns the number of tables freed,
+/// and passes the frame of each present leaf it clears to `on_leaf`, in VA
+/// order. A large leaf the span covers whole passes its 512 frames and frees
+/// its demotion-stack frame to the pool; one the span cuts is demoted first.
 /// The caller holds the address space's `pt_lock` and performs the shootdown.
 pub unsafe fn unmap_user_region_pooled(
     root_virt: u64,
     virt_base: u64,
     page_count: usize,
     aso: &AddressSpaceObject,
+    tables: EmptyTables,
     on_leaf: &mut impl FnMut(u64),
 ) -> usize;
 

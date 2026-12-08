@@ -1912,8 +1912,8 @@ pub fn register_demand_paged(pages: u64) -> crate::io::Result<ReservedRange> {
         pal_reserve::reserve_pages_aligned(pages, process_layout::demand_region_align(pages), 0)
             .map_err(|_| crate::io::Error::other("seraph: VA reservation failed"))?;
     // Top up this address space's page-table growth budget for the region, as
-    // best effort. The pager maps frames into this AS on fault via
-    // `map_page_pooled`, which draws intermediate page tables from the AS's
+    // best effort. The pager maps frames into this AS on fault through the
+    // kernel's pooled map path, which draws intermediate page tables from the AS's
     // own retype-backed pool. The funding is not reserved for the region,
     // since any other mapping of the process may draw it first; the pager
     // funds the pool itself when a fault finds it exhausted

@@ -2991,8 +2991,10 @@ fn pool_run_of(slot: u64) -> Option<FreeRun>
 /// so memmgr evicts for frames until it opens, then the receive threads'
 /// cached pages, the lock and restore counts, and the swapped pages of the
 /// chunks lent to the committed draws, the exclusive holds of G by kind, and
-/// its shared holds by kind and the shared takes that waited, one snapshot so
-/// the pool's accounts sum (services/memmgr/docs/ipc-interface.md § Label 6).
+/// its shared holds by kind and the shared takes that waited, the pages
+/// reserved for superpage windows and the windows reserved and filled, and
+/// the pages of the runs memmgr could not file, one snapshot so the pool's
+/// accounts sum (services/memmgr/docs/ipc-interface.md § Label 6).
 /// Read-only; the caller asserts `system_ram == kernel_reserved + pool_total`.
 /// `pool_total` is the monotonic owned-RAM counter scaled to bytes; `free` is
 /// the subset currently in free runs (lent to no process), which falls on
@@ -3074,6 +3076,7 @@ fn handle_query_pool_status(l: &mut MemLedger, answer: &mut Answer, boot: &InitB
         l.pool.reserved_pages().saturating_mul(PAGE_SIZE),
         l.pool.window_counts().0,
         l.pool.window_counts().1,
+        l.pool.stranded_pages().saturating_mul(PAGE_SIZE),
     ];
     let reply = IpcMessage::builder(memmgr_errors::SUCCESS)
         .words(0, &words)

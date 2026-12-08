@@ -313,6 +313,9 @@ pub(super) struct Pool
     /// `data[23]`: the free pages memmgr's receive threads hold cached,
     /// which `free` counts.
     pub(super) cached: u64,
+    /// `data[54]`: the pages of the runs memmgr could not file, out of
+    /// circulation for good, a part of the pages in no account.
+    stranded: u64,
 }
 
 impl Pool
@@ -457,6 +460,7 @@ pub(super) fn pool() -> Pool
         metadata: reply.word(20),
         held: reply.word(21),
         cached: reply.word(23),
+        stranded: reply.word(54),
     }
 }
 
@@ -1889,8 +1893,10 @@ pub(super) fn settle_resident(authority: u64, phase: &str, baseline: Option<&Bas
 /// and, given a `baseline`, the pool's pages in no account
 /// ([`Pool::unaccounted`]) are not above the baseline's and the charge below
 /// svctest's node ([`children_charge`]) is back to it: no page the phase moved
-/// is lost, and the children it started hold none. `phase` names the phase in
-/// a panic. Returns the pages in no account then, in bytes.
+/// is lost, and the children it started hold none. Fails at once when memmgr
+/// has stranded a run ([`Pool::stranded`]), whose pages never come back.
+/// `phase` names the phase in a panic. Returns the pages in no account then,
+/// in bytes.
 pub(super) fn settle(phase: &str, baseline: Option<&Baseline>) -> u64
 {
     let start = Instant::now();
@@ -1898,6 +1904,12 @@ pub(super) fn settle(phase: &str, baseline: Option<&Baseline>) -> u64
     {
         crate::phases::memmgr::recheck_deferred();
         let status = pool();
+        assert_eq!(
+            status.stranded, 0,
+            "{phase}: memmgr stranded {} bytes, runs it could not file with its arena's reserve \
+             spent (QUERY_POOL_STATUS data[54]), out of circulation for good",
+            status.stranded
+        );
         let unaccounted = status.unaccounted();
         let children = children_charge(phase);
         if status.identity()

@@ -4173,12 +4173,15 @@ fn select_fault_pages(
     if let Some(reg) = target.superpage
     {
         let reserved = l.reserved_as_read(reg, target.page_base, reserved);
-        let class = window_class(l, target.home);
+        // The thread's window class, read only for a reserved chunk, so a
+        // fault on any other chunk pays nothing for it.
+        let class = reserved.then(|| window_class(l, target.home));
         // A window of another node's class goes back to the pool too, so the
         // fault is backed from its own thread's node (§ Per-CPU caches).
-        let away = reserved
-            && l.reserved_class(reg, target.page_base)
-                .is_some_and(|window| window != class);
+        let away = class.is_some_and(|class| {
+            l.reserved_class(reg, target.page_base)
+                .is_some_and(|window| window != class)
+        });
         // Off NORMAL a reserved window goes back to the pool rather than
         // be completed into one the kernel would promote.
         if pages != DEMAND_CHUNK_PAGES || current_pressure() != PressureLevel::Normal || away
@@ -4188,9 +4191,8 @@ fn select_fault_pages(
                 l.release_reserved_chunk(reg, target.page_base, split);
             }
         }
-        else if let Some(frame) = reserved
-            .then(|| l.take_reserved_chunk(reg, target.page_base, class))
-            .flatten()
+        else if let Some(frame) = class
+            .and_then(|class| l.take_reserved_chunk(reg, target.page_base, class))
             .or_else(|| reserve_superpage(l, target, reg, target.page_base))
         {
             return Ok(frame);

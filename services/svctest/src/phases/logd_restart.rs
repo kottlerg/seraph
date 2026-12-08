@@ -293,7 +293,7 @@ pub fn logd_reserve_phase(caps: &Caps)
                 format!("a retry restarted logd before svcmgr's stop of memhog at {stopped_us} us")
             },
         );
-        let cause = match waited.first_failure
+        let class = match waited.first_cause.failure()
         {
             CreateFailure::OutOfMemory => "procmgr refused it for want of memory",
             CreateFailure::NotRead => "logd's binary was not read",
@@ -302,8 +302,8 @@ pub fn logd_reserve_phase(caps: &Caps)
         panic!(
             "{phase}: svcmgr restarted logd through the log sink's memory wait, after {} timed \
              retries (its line stamped at {waited_us} us), entered when the create of logd's next \
-             instance failed: {cause}; {stop}",
-            waited.timed_retries
+             instance failed: {class} ({}); {stop}",
+            waited.timed_retries, waited.first_cause
         );
     }
     let restarted_us = await_line_after(caps.logd_query, SVCMGR_LINES[1], killed_us, phase);

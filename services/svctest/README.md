@@ -622,9 +622,10 @@ any other failure, moves the restart into the log sink's memory wait: svcmgr ser
 during the wait, and its line, written while no logd receives, is dropped, while a timed retry at
 `CRITICAL` can restart logd before the stop. So before the order check the phase fails naming the
 wait when the new instance holds svcmgr's
-`restart of logd waited <n> timed retries, first_failure=<failure>` line stamped after the kill: it
-reports the failure the line names, `out-of-memory` for procmgr's refusal for want of memory,
-`not-read` for a create whose binary was not read, and `other` for any other, and, when no stop
+`restart of logd waited <n> timed retries, first_failure=<failure> <cause>` line stamped after the
+kill: it reports the failure the line names, `out-of-memory` for procmgr's refusal for want of
+memory, `not-read` for a create whose binary was not read, and `other` for any other, with the
+cause the line carries (the step that failed, how, and its time), and, when no stop
 line follows that line, the stop as served during the wait or before logd's death reached svcmgr.
 The kill comes first in the window because logd's death reaches svcmgr only once crashd, which every
 svctest set but `crash-endpoint` stages, has reported the fault, and the restart has to come before

@@ -23,10 +23,10 @@ use svcmgr_defs::sink_watch::{Killed, Kind, SinkStart};
 
 use super::{Definition, NamespaceShape, ProvidedName, build_blob, cwd_rights};
 use crate::registry_lookup_derived;
-use svcmgr_defs::memory_wait::CreateFailure;
+use svcmgr_defs::memory_wait::{CreateCause, CreateFailure};
 
 use crate::restart::{
-    CreatedProcess, RestartCtx, StartupBlobs, bind_instance_observers, caps_death,
+    CreatedProcess, FailureLine, RestartCtx, StartupBlobs, bind_instance_observers, caps_death,
     create_label_bits, destroy_partial_child, kill_hung_round, mint_core_death_recv,
     mint_debug_authority, mint_entropy_authority, mint_pmu_authority, mint_stop_authority,
     start_process, walk_and_create_from_file,
@@ -464,7 +464,7 @@ fn assemble_provided_boot_caps(
 /// ([`Launched::died`]): the rounds not served are released, the provided
 /// names are published as for a child that took them, since the endpoint
 /// outlives the instance, and the caller routes the death. Returns the
-/// failure if any step fails, the create's own
+/// failure if any step fails, the class of the create's own cause
 /// ([`walk_and_create_from_file`]: [`CreateFailure::NotRead`] when the binary
 /// was not read) or [`CreateFailure::Other`] for a step after it;
 /// in that case the child has been destroyed and any resolved seed caps
@@ -521,7 +521,8 @@ pub fn launch(
         ctx.procmgr_ep,
         ctx.bootstrap_ep,
         ctx.ipc_buf,
-    )?;
+    )
+    .map_err(CreateCause::failure)?;
 
     let launched = launch_created(def, &created, ctx, registry, bind_target, role);
     if launched.is_none()
@@ -585,7 +586,7 @@ fn launch_created(
         ctx.clear_sink_open();
     }
     let created_ns = crate::now_ns();
-    if !start_process(created.process_handle, ctx.ipc_buf)
+    if !start_process(created.process_handle, ctx.ipc_buf, FailureLine::Written)
     {
         delete_caps(&boot_caps);
         if provided_endpoint != 0
@@ -812,8 +813,8 @@ fn configure_namespace(def: &Definition, created: &CreatedProcess, ctx: &Restart
         def.cwd.as_deref(),
         cwd_rights(subtree.map(|(_, rights)| rights)),
         root_cap,
-        process_handle,
-        thread_cap,
+        (process_handle, thread_cap),
         ctx,
+        FailureLine::Written,
     )
 }

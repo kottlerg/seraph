@@ -472,7 +472,7 @@ impl SinkHeld
 mod tests
 {
     use super::*;
-    use crate::memory_wait::CreateFailure;
+    use crate::memory_wait::{CreateCause, CreateStep, WalkError};
     use crate::sink_watch::Reached;
 
     const KILLED: u64 = 0x2000;
@@ -515,7 +515,10 @@ mod tests
             last_reason: FAULT,
             waited: Some(Waited {
                 timed_retries: 3,
-                first_failure: CreateFailure::OutOfMemory,
+                first_cause: CreateCause {
+                    step: CreateStep::Walk(WalkError::Io),
+                    elapsed_ms: 10_004,
+                },
             }),
             ..HELD
         };
@@ -531,7 +534,8 @@ mod tests
                 ),
                 (
                     LEVEL_WARN,
-                    "restart of logd waited 3 timed retries, first_failure=out-of-memory"
+                    "restart of logd waited 3 timed retries, first_failure=not-read \
+                     step=walk error=io elapsed_ms=10004"
                         .to_owned()
                 ),
                 (LEVEL_DEBUG, "restarting logd, attempt 4".to_owned()),
@@ -541,7 +545,10 @@ mod tests
         let held = HeldLines {
             waited: Some(Waited {
                 timed_retries: 0,
-                first_failure: CreateFailure::Other,
+                first_cause: CreateCause {
+                    step: CreateStep::Start,
+                    elapsed_ms: 0,
+                },
             }),
             ..HELD
         };
@@ -626,7 +633,10 @@ mod tests
             bootstrap_deaths: 1,
             waited: Some(Waited {
                 timed_retries: 1,
-                first_failure: CreateFailure::Other,
+                first_cause: CreateCause {
+                    step: CreateStep::Start,
+                    elapsed_ms: 0,
+                },
             }),
             ..HELD
         };

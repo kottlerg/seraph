@@ -228,9 +228,9 @@ System Death](../../../docs/supervision.md#core-set-and-system-death)).
      have `process_handle == 0`.
    * Delete the dead instance's `thread_cap` and `aspace_cap`, svcmgr's
      references to the exited thread and its address space.
-   * Spawn a fresh instance via the shared primitive
-     [`walk_and_create_from_file`](#shared-spawn-primitives) (VFS
-     path), replaying the recipe's `argv` / `env` from the stored
+   * Spawn a fresh instance via `create_from_file`, the core of the
+     shared primitive [`walk_and_create_from_file`](#shared-spawn-primitives)
+     (VFS path), replaying the recipe's `argv` / `env` from the stored
      [`RestartRecipe`](../src/service.rs).
    * Re-apply the per-service namespace policy **and `cwd`** via
      [`apply_namespace_policy`](#shared-spawn-primitives).
@@ -318,10 +318,19 @@ wait is one state machine, `svcmgr_defs::memory_wait` (host-tested over every tr
   with no end, and it goes down once they reach `LOG_SINK_RETRY_LIMIT`, about 10 s. Its wait writes
   no line while no receiver exists: once a next instance runs, svcmgr writes the death's held lines
   (§ Supervision hierarchy), then
-  `restart of logd waited <n> timed retries, first_failure=<failure>` and `service restarted`,
-  `<failure>` naming the failure of the create that entered the wait:
+  `restart of logd waited <n> timed retries, first_failure=<failure> <cause>` and
+  `service restarted`, `<failure>` naming the failure of the create that entered the wait:
   `out-of-memory` for procmgr's refusal for want of memory, `not-read` for a create whose binary
-  was not read (§ Launch retry), `other` for any other. When the wait
+  was not read (§ Launch retry), `other` for any other. `<cause>` is that create's
+  `svcmgr_defs::memory_wait::CreateCause`, `step=<step> elapsed_ms=<ms>`: `<step>` is
+  `walk error=<error>` for the walk to the binary (`<error>` `io`, `timed-out` or `failed`),
+  `create label=0x<label>` for procmgr's error label, `call error=<code>` for the create call's
+  transport error, `prepare` for a step of svcmgr's before the walk and `start` for a step after
+  the create, and `<ms>` is the time from the create's start to the failure, which tells a bound
+  that ran out (`FALLTHROUGH_TIMEOUT_MS` and procmgr's `FILE_CAP_CALL_TIMEOUT_MS`, 10 s each) from a
+  failure answered at once. The restart writes no line of a failed step, from the walk to the
+  bootstrap round, while no receiver exists (§ Supervision hierarchy), so this line is where its
+  cause is read. When the wait
   ends down, svcmgr writes them at once, with `restart of logd given up: create failed` and the
   waited line counting the last refused retry, on the serial driver itself unless svcmgr knows
   init-logd serves (§ Log sink start and emergency print). An instance a
@@ -371,7 +380,8 @@ the service's binary was not read, a first launch or a restart, within a bound o
 bound, the delays and the hold of a launch behind its provider are `svcmgr_defs::launch_retry`,
 host-tested; `restart.rs`, `definitions/reconcile.rs` and the main loop drive them.
 
-A create's binary was not read (`CreateFailure::NotRead`) when:
+A create's binary was not read (`CreateFailure::NotRead`, the class `CreateCause::failure` gives)
+when:
 
 - the walk to the binary from svcmgr's root answered an I/O error or did not answer in time
   (`std::io::ErrorKind::Other` or `TimedOut`): vfsd answers `IoError` for a lookup that falls
@@ -466,11 +476,18 @@ identical across both code paths:
   cap (`std::os::seraph::process::ArgvEnvCap`). Both paths build the
   blobs from the recipe: launch from the parsed `Definition`, restart
   from the stored [`RestartRecipe`](../src/service.rs). Before minting
-  any cap the primitive returns `None` (logged) when it cannot build
+  any cap the primitive fails (logged) when it cannot build
   that cap: blobs past the argv/env region, a backstop behind the
   parser's `TooLarge` rejection, or a run memmgr will not fund; on
-  restart that `None` fails the attempt and is routed through
-  `permanent_death_outcome`.
+  restart that failure fails the attempt and is routed through
+  `permanent_death_outcome`. The restart calls its core,
+  `create_from_file`, which writes no line of a refusal for want of
+  memory: the restart logs that itself, once per create it decides and
+  not on each timed retry of a memory wait (§ Decision tree). For the
+  log sink's restart no step writes the line of its failure, from the
+  walk to the binary to `START_PROCESS` and the bootstrap round (each
+  takes the restart's `FailureLine`); the cause rides the waited line
+  instead (§ Decision tree).
 * [`configure_namespace_caps`](../src/restart.rs) — walk the optional
   `cwd` from svcmgr's universal root, then install the namespace cap and
   the `cwd` cap on the child via `procmgr_labels::CONFIGURE_NAMESPACE`.
@@ -663,7 +680,9 @@ its name), and registers its death queue with procmgr, whose
 writes none of a logd death's lines before the respawn: with no logd
 receiving, each would wait out its bound (the first `LOG_CALL_TIMEOUT_MS`,
 the rest `LOG_CALL_UNANSWERED_TIMEOUT_MS`, per
-[shared/log](../../../shared/log/README.md)) and be dropped. It holds them
+[shared/log](../../../shared/log/README.md)) and be dropped. For the same reason the restart
+writes no line of a step that fails, from the walk to the bootstrap round; the cause of the create
+that enters the log sink's memory wait rides that wait's line (§ Decision tree). It holds them
 until a receiver takes them (`SinkHeld`), with one line counting the instances that died during
 their bootstrap before the new one and the restart's own lines last, and writes them once: when
 the new instance has been served its bootstrap round and init-logd is certain to serve the endpoint

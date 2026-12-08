@@ -448,15 +448,22 @@ gives when its device fills nothing within its wait, is asked again for up to 10
 virtio-rng driver through `caps[26]`, requires its ordinal on `caps[16]` to answer `WITHDRAWN` and
 the class's next ordinal to answer with a new instance, and requires a `READ` through that instance
 to answer with bytes. The `rtc_create_retry` phase runs just before `timed_rtc_restart`; it skips
-when the staged fixture set does not declare it, and logs the skip line ([docs/testing.md §
+when the staged fixture set does not declare memhog, or, when oomd stops memhog, does not declare
+[stopsrc](../fixtures/service-modes/README.md#stopsrc), and logs the skip line ([docs/testing.md §
 Gating](../../docs/testing.md#gating)). It stops devmgr's main thread, which runs every driver
 restart, through `caps[26]`, kills the RTC driver and waits until procmgr no longer lists it, then
 has [memhog](../fixtures/service-modes/README.md#memhog) fill the pool down to the growth floor and,
 once the level reads `CRITICAL`, starts devmgr's main thread again, so devmgr's restart of the
 driver makes its create while no page is left to a driver outside the system reserve, and procmgr
-refuses it. It requires devmgr's line for the refusal and its first retry in logd's history through
-`caps[6]`, stamped after the kill; once oomd's stop of memhog, or svctest's own through `caps[27]`
-when no oomd stops it, has ended the window, devmgr serving the retried driver at the `rtc` class's
+refuses it. Nothing bounds how long devmgr's reads before that create take, so the window lasts
+until the restart has settled: with oomd's stop mode the phase sets stopsrc's gate before the
+fill, which holds every act of oomd's off memhog, and in the window waits on `caps[19]` for the
+dead driver's ordinal to answer `WITHDRAWN` and then queries the next ordinal, which devmgr answers
+once the restart's job is done: `NO_DEVICE` when the create was refused, and a driver served there
+fails the phase. The phase then withdraws the gate, and oomd's next act stops memhog, or svctest
+stops it through `caps[27]` when no oomd stops it. It requires devmgr's line for the refusal and
+its first retry in logd's history through `caps[6]`, stamped after the kill; once the window has
+ended, devmgr serving the retried driver at the `rtc` class's
 next ordinal on `caps[19]` within 90 s, before the next phase kills it, since devmgr restarts no
 driver that dies before its batch settles and serves it, and that driver a new process; and devmgr's
 line for a retry of its create ([devmgr

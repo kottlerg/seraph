@@ -19,18 +19,27 @@
 //! `WALL_CLOCK_UNAVAILABLE` for the boot and `now()` gives `UNIX_EPOCH`.
 //!
 //! The RTC create-retry phase before it, which runs when the `memhog` fixture
-//! is staged, has devmgr's restart of the RTC driver made while memory is
-//! critical, so procmgr refuses its create, and requires devmgr to retry the
-//! create until the driver starts
+//! is staged, and `stopsrc` too when oomd stops, has devmgr's restart of the
+//! RTC driver made while memory is critical, so procmgr refuses its create,
+//! and requires devmgr to retry the create until the driver starts
 //! (services/devmgr/docs/responsibilities.md § Create retry). It attaches to
 //! devmgr and stops its main thread, which runs every restart, kills the RTC
 //! driver and waits until procmgr no longer lists it, so the driver's frames
 //! are free before the fill. Through `oom::critical_window`, the fixture then
 //! fills the pool down to the growth floor, and once the level reads
 //! `CRITICAL` the phase starts devmgr's main thread again: devmgr withdraws
-//! the dead driver, admits its restart, and makes its create while the
-//! fixture holds every page a driver outside the system reserve could take,
-//! so procmgr refuses it. The phase requires devmgr's line for the refusal
+//! the dead driver, admits its restart, reads the driver's entry, and makes
+//! its create while the fixture holds every page a driver outside the system
+//! reserve could take, so procmgr refuses it. Nothing bounds how long the
+//! reads before the create take, so the window lasts until the restart has
+//! settled (`oom::WindowEnd::Done`): the phase waits in it for the `rtc`
+//! class to answer `WITHDRAWN` at the dead driver's ordinal, the withdrawal
+//! having posted the restart, then queries the next ordinal, which waits for
+//! the restart's settle and answers `NO_DEVICE` once the create was refused
+//! and its retry queued. oomd's stop of the fixture cannot end the window
+//! first: `stopsrc`'s gate holds oomd off it until the phase withdraws the
+//! gate. A driver served at that ordinal inside the window was created while
+//! memory was critical, and fails the phase. The phase requires devmgr's line for the refusal
 //! and its first retry, stamped after the kill, then, once the fixture is
 //! stopped and the level falls, devmgr serving the retried driver at the
 //! `rtc` class's next ordinal, so the next phase's kill of it is a served
@@ -173,11 +182,6 @@ pub fn system_time_phase(_: &Caps)
 /// module.
 const DEVMGR_NAME: &[u8] = b"devmgr";
 
-/// How long the RTC create-retry phase holds memory critical when no oomd
-/// stops the `memhog` fixture, and svctest stops it: past devmgr's first two
-/// retries (1 s and 3 s after the refusal). A test wait bound.
-const RETRY_HOLD: Duration = Duration::from_secs(5);
-
 /// How long the RTC create-retry phase waits for each of devmgr's lines and
 /// for the retried driver: past devmgr's whole retry schedule (63 s,
 /// `CREATE_RETRY_LIMIT` in services/devmgr/firmware/src/restart.rs) and a
@@ -193,6 +197,10 @@ pub fn rtc_create_retry_phase(caps: &Caps)
     if !super::fixtures::staged(svctest_fixtures::Fixture::Memhog)
     {
         super::fixtures::skip(phase, svctest_fixtures::Fixture::Memhog);
+        return;
+    }
+    if !super::oom::gate_staged(phase)
+    {
         return;
     }
     let authority = caps.debug_authority;
@@ -225,13 +233,33 @@ pub fn rtc_create_retry_phase(caps: &Caps)
     super::logd_sinks::kill(authority, rtc, "RTC");
     super::logd_sinks::await_gone(authority, rtc, RTC_DRIVER_NAME, "RTC");
     let mut resumed = Ok(());
-    super::oom::critical_window(caps, phase, RETRY_HOLD, || {
+    let mut settled = Settle::TimedOut;
+    super::oom::critical_window(caps, phase, super::oom::WindowEnd::Done, || {
         // The driver's death post waits on devmgr's queue: the restart it
         // admits makes its create now, with the pool at the growth floor.
         resumed = syscall::thread_start(control);
+        if resumed.is_ok()
+        {
+            settled = await_settle(caps.rtc_class, ordinal);
+        }
     });
     resumed.unwrap_or_else(|e| panic!("{phase}: starting devmgr's main thread ({e})"));
     detach(authority, devmgr, threads, phase);
+    let next = ordinal.saturating_add(1);
+    match settled
+    {
+        Settle::NoDriver =>
+        {}
+        Settle::Served => panic!(
+            "{phase}: devmgr served the restarted RTC driver at ordinal {next} while memory was \
+             critical: procmgr refused none of its creates"
+        ),
+        Settle::Failed(e) => panic!("{phase}: querying the RTC class in the window ({e:?})"),
+        Settle::TimedOut => panic!(
+            "{phase}: devmgr did not withdraw the RTC driver at ordinal {ordinal} within \
+             {RETRY_TIMEOUT:?}"
+        ),
+    }
 
     let refused_us = await_line(
         caps.logd_query,
@@ -239,7 +267,7 @@ pub fn rtc_create_retry_phase(caps: &Caps)
         killed_us,
         phase,
     );
-    await_served(caps.rtc_class, ordinal.saturating_add(1), phase);
+    await_served(caps.rtc_class, next, phase);
     assert!(
         super::crash::badge_named(authority, RTC_DRIVER_NAME).is_some_and(|b| b != rtc),
         "{phase}: devmgr serves an RTC driver LIST_PROCESSES does not list as a new process"
@@ -254,6 +282,69 @@ pub fn rtc_create_retry_phase(caps: &Caps)
     std::os::seraph::log!(
         "rtc_create_retry: first create retry {took} ms after the refused restart"
     );
+}
+
+/// What the `rtc` class answered at the end of devmgr's restart of the RTC
+/// driver ([`await_settle`]).
+#[derive(Clone, Copy)]
+enum Settle
+{
+    /// The restart settled with no driver at the next ordinal: its create
+    /// was refused and its retry queued, or the restart failed.
+    NoDriver,
+    /// A driver is served at the next ordinal: the restart's create was made.
+    Served,
+    /// A query failed or was refused otherwise.
+    Failed(ipc::ClassCallError),
+    /// The dead driver's ordinal did not read `WITHDRAWN` within
+    /// [`RETRY_TIMEOUT`].
+    TimedOut,
+}
+
+/// Wait, through `class`, the `rtc` class's SEND, for devmgr's restart of
+/// the driver it served at `dead` to settle: until `dead` answers
+/// `WITHDRAWN`, read every [`POLL_INTERVAL`] for up to [`RETRY_TIMEOUT`],
+/// then once at the next ordinal. devmgr withdraws a dead driver and posts its
+/// restart in one hold of its registry lock, and a query at an ordinal with no
+/// driver waits while a posted job runs
+/// (services/devmgr/docs/responsibilities.md § When a driver restarts), so
+/// that query answers once the restart has settled: `NO_DEVICE` when its
+/// create was refused, the driver when it was made. Runs inside the critical
+/// window: allocates nothing and logs nothing.
+fn await_settle(class: u64, dead: u64) -> Settle
+{
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let poll_ms = u64::try_from(POLL_INTERVAL.as_millis()).unwrap_or(u64::MAX);
+    let start_at = Instant::now();
+    loop
+    {
+        // SAFETY: ipc_buf is this thread's registered IPC buffer page.
+        match unsafe { ipc::query_device(class, dead, ipc_buf) }
+        {
+            Ok(served) =>
+            {
+                let _ = syscall::cap_delete(served);
+            }
+            Err(ipc::ClassCallError::Refused(ipc::devmgr_errors::WITHDRAWN)) => break,
+            Err(e) => return Settle::Failed(e),
+        }
+        if start_at.elapsed() >= RETRY_TIMEOUT
+        {
+            return Settle::TimedOut;
+        }
+        let _ = syscall::thread_sleep(poll_ms);
+    }
+    // SAFETY: ipc_buf is this thread's registered IPC buffer page.
+    match unsafe { ipc::query_device(class, dead.saturating_add(1), ipc_buf) }
+    {
+        Ok(served) =>
+        {
+            let _ = syscall::cap_delete(served);
+            Settle::Served
+        }
+        Err(ipc::ClassCallError::Refused(ipc::devmgr_errors::NO_DEVICE)) => Settle::NoDriver,
+        Err(e) => Settle::Failed(e),
+    }
 }
 
 /// Wait until devmgr serves a driver at the `rtc` class's ordinal `next`,

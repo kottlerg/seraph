@@ -16,7 +16,7 @@
 //! that many pages. A grant row's sample is the grant of one chunk.
 
 use std::os::seraph::{
-    ReserveError, register_demand_paged, reserve_pages, startup_info, unregister_demand_paged,
+    register_demand_paged, reserve_pages, startup_info, unregister_demand_paged,
 };
 
 use bench::{Counters, HALTED, MOVED, Value, WINDOW_OPS_KEY, WindowEnd, WindowShape, WindowTally};
@@ -198,25 +198,27 @@ const fn chunk_va(base: u64, chunk: u64) -> u64
     base.wrapping_add(chunk.wrapping_mul(CHUNK_BYTES))
 }
 
-/// Reserve VA for `chunks` chunks from a [`CHUNK_BYTES`]-aligned base, which
-/// it returns: a chunk less a page more than they need, the base rounded up
-/// in it. `reserve_pages` aligns a reservation to a page alone, in an arena
-/// whose base each process draws at page granularity, while the kernel maps
-/// a chunk as one translation where the architecture has one (a riscv64
-/// Svnapot group) only when its address and its frame are both aligned
-/// (core/kernel/docs/memory-internals.md § NAPOT Contiguity (RISC-V)). A grant
-/// row then measures that one map in every boot, as a demand region's chunks
-/// are aligned (`process_layout::demand_region_align`). The reservation is
-/// never given back: ubench exits after its rows.
-fn reserve_chunks(chunks: u64) -> Result<u64, ReserveError>
+/// Reserve VA for `chunks` chunks and return its base, which `reserve_pages`
+/// places 64 KiB-aligned for a range of whole chunks: memmgr carves a
+/// whole-chunk grant at a 64 KiB-aligned frame where its pool allows
+/// (docs/userspace-memory-model.md § Page Reservations, Placement), and the
+/// kernel maps a chunk as one translation where the architecture has one (a
+/// riscv64 Svnapot group) only when its address is aligned too
+/// (core/kernel/docs/memory-internals.md § NAPOT Contiguity (RISC-V)), so a
+/// grant row measures that one map in every boot whose pool allows it. The
+/// reservation is never given back: ubench exits after its rows.
+fn reserve_chunks(chunks: u64) -> Result<u64, String>
 {
-    let pages = chunks
-        .saturating_mul(CHUNK_PAGES)
-        .saturating_add(CHUNK_PAGES.saturating_sub(1));
-    let reservation = reserve_pages(pages)?;
-    // The reservation lies below the top of the user half, so rounding its
-    // start up to a chunk stays inside it.
-    Ok(reservation.va_start().next_multiple_of(CHUNK_BYTES))
+    let reservation = reserve_pages(chunks.saturating_mul(CHUNK_PAGES))
+        .map_err(|e| format!("reserve the chunks' pages: {e:?}"))?;
+    let base = reservation.va_start();
+    if !base.is_multiple_of(CHUNK_BYTES)
+    {
+        return Err(format!(
+            "the chunks' reservation at {base:#x} is not chunk-aligned"
+        ));
+    }
+    Ok(base)
 }
 
 /// Timed grants of the `path=grant affinity=any` row, split into windows
@@ -354,8 +356,7 @@ fn charged_pages() -> Result<u64, String>
 fn fill_by_grant(counters: &Counters, cpus: u32) -> Outcome
 {
     let info = startup_info();
-    let base = reserve_chunks(TOTAL_CHUNKS)
-        .map_err(|e| format!("path=grant: reserve the chunks' pages: {e:?}"))?;
+    let base = reserve_chunks(TOTAL_CHUNKS).map_err(|e| format!("path=grant: {e}"))?;
     let mut samples = Vec::with_capacity(CHUNKS_LEN);
     settle()?;
     let idle = IdleSpan::open();
@@ -418,8 +419,7 @@ fn fill_by_grant_unpinned(counters: &Counters, cpus: u32) -> Outcome
         .saturating_mul(u64::from(shape.ops).saturating_add(1))
         .saturating_add(WARMUP_CHUNKS)
         .saturating_add(1);
-    let base = reserve_chunks(chunks)
-        .map_err(|e| format!("path=grant affinity=any: reserve the chunks' pages: {e:?}"))?;
+    let base = reserve_chunks(chunks).map_err(|e| format!("path=grant affinity=any: {e}"))?;
     let mut next = 0u64;
     let mut grant = || -> Outcome {
         let chunk = next;

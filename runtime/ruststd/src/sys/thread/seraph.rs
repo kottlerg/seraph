@@ -283,9 +283,10 @@ struct MappedGrant {
 }
 
 impl MappedGrant {
-    /// Reserve `guard_pages` plus `pages` pages in the calling process and map
-    /// the top `pages` from one contiguous memmgr grant (`memmgr_ep`). `what`
-    /// names the use in the error.
+    /// Reserve `guard_pages` plus `pages` pages in the calling process, the
+    /// `pages` above the guard placed as `reserve_pages` places a range of
+    /// their length, and map them from one contiguous memmgr grant
+    /// (`memmgr_ep`). `what` names the use in the error.
     ///
     /// # Errors
     /// Returns an error when there is no memmgr, when the reservation or the
@@ -302,14 +303,17 @@ impl MappedGrant {
         what: &str,
     ) -> io::Result<MappedGrant> {
         use crate::sys::alloc::seraph::{mem_map_funded, slab_request_pages};
-        use crate::sys::reserve::{reserve_pages, unreserve_pages};
+        use crate::sys::reserve::{reserve_guarded_pages, unreserve_pages};
 
         let fail = |step: &str| io::Error::other(format!("seraph: {what}: {step}"));
         if memmgr_ep == 0 {
             return Err(fail("no memmgr to grant its pages"));
         }
-        let total = guard_pages.checked_add(pages).ok_or_else(|| fail("invalid geometry"))?;
-        let range = reserve_pages(total).map_err(|_| fail("VA reservation failed"))?;
+        // The pages above the guard take the alignment a reservation of their
+        // length takes, so a stack of whole 64 KiB chunks, granted at a 64 KiB-aligned
+        // frame, maps each chunk as one translation where the architecture has one.
+        let range =
+            reserve_guarded_pages(guard_pages, pages).map_err(|_| fail("VA reservation failed"))?;
         let Some((cap, _, region_id)) = slab_request_pages(memmgr_ep, pages) else {
             unreserve_pages(range);
             return Err(fail("frame grant failed"));

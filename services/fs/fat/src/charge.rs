@@ -94,14 +94,12 @@ pub fn fund_cspace(cspace: u64, slots: u64, handle: u64) -> bool
 {
     // The kernel keeps its donation records in donated pages, so now and then
     // a donated page seeds no slots; the short fall is read again after each
-    // page, and the pages are bounded by twice the first reading.
-    let mut left = cspace_short(cspace, slots).saturating_mul(2);
-    loop
+    // page, and the pages are bounded by twice the first reading, which alone
+    // is read while the `CSpace` is funded.
+    let mut short = cspace_short(cspace, slots);
+    let mut left = short.saturating_mul(2);
+    while short != 0
     {
-        if cspace_short(cspace, slots) == 0
-        {
-            return true;
-        }
         let Some(rest) = left.checked_sub(1)
         else
         {
@@ -120,7 +118,9 @@ pub fn fund_cspace(cspace: u64, slots: u64, handle: u64) -> bool
         }
         // The page is the CSpace's now; the cap that named it is not needed.
         let _ = syscall::cap_delete(grant.cap);
+        short = cspace_short(cspace, slots);
     }
+    true
 }
 
 /// Pages of a fatfs table, each a one-page grant charged to the node of

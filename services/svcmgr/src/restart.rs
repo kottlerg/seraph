@@ -300,18 +300,32 @@ pub fn walk_and_create_from_file(
     })
 }
 
-/// Whether a create writes the lines of its failed steps. Every create does
-/// but the log sink's restart: while it runs no log sink receives, so a line
-/// would be dropped, after a first call that holds svcmgr's only thread for
-/// the log client's bound. Its cause rides the line svcmgr writes once a next
-/// instance runs instead (`svcmgr_defs::memory_wait::WaitedLine`).
+/// Whether a create, from the walk to its binary to the new instance's start,
+/// writes the lines of its failed steps. Every create does but the log sink's
+/// restart: while it runs no log sink receives, so a line would be dropped,
+/// after a first call that holds svcmgr's only thread for the log client's
+/// bound. Its cause rides the line svcmgr writes once a next instance runs
+/// instead (`svcmgr_defs::memory_wait::WaitedLine`).
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum FailureLine
+pub(crate) enum FailureLine
 {
     /// The create writes them.
     Written,
     /// The create writes none; the caller keeps the cause.
     Carried,
+}
+
+impl FailureLine
+{
+    /// Write the restart's line of its failed `step` for `name`, unless
+    /// [`FailureLine::Carried`].
+    fn restart_step_failed(self, name: &str, step: &str)
+    {
+        if self == FailureLine::Written
+        {
+            crate::log!(warn: "restart {name}: {step} failed");
+        }
+    }
 }
 
 /// [`walk_and_create_from_file`], returning the cause of a failure: the step
@@ -552,16 +566,20 @@ pub(crate) fn create_label_bits(
         )
 }
 
-/// Send `START_PROCESS` via the badged process handle. Shared by the
-/// restart path and the post-handover launch path.
-pub fn start_process(process_handle: u64, ipc_buf: *mut u64) -> bool
+/// Send `START_PROCESS` via the badged process handle, its failure's line
+/// written as `lines` says ([`FailureLine`]). Shared by the restart path and
+/// the post-handover launch path.
+pub(crate) fn start_process(process_handle: u64, ipc_buf: *mut u64, lines: FailureLine) -> bool
 {
     let start_msg = IpcMessage::new(procmgr_labels::START_PROCESS);
     // SAFETY: `ipc_buf` is the registered IPC buffer.
     let reply = unsafe { ipc::ipc_call(process_handle, &start_msg, ipc_buf) };
     if !matches!(reply, Ok(r) if r.label == 0)
     {
-        crate::log!(warn: "START_PROCESS failed");
+        if lines == FailureLine::Written
+        {
+            crate::log!(warn: "START_PROCESS failed");
+        }
         return false;
     }
     true
@@ -1696,6 +1714,7 @@ fn restart_process(
 
     let started_ns = crate::now_ns();
     let started = || CreateCause::since(CreateStep::Start, started_ns, crate::now_ns());
+    let lines = failure_line(recipe);
     let CreatedProcess {
         process_handle,
         thread_cap: new_thread_cap,
@@ -1711,7 +1730,7 @@ fn restart_process(
     let tag = DeathTag { slot, instance };
     if !bind_instance_observers(ctx, new_thread_cap, process_handle, tag.correlator())
     {
-        crate::log!(warn: "restart {}: death observer bind failed", svc.name_str());
+        lines.restart_step_failed(svc.name_str(), "death observer bind");
         destroy_partial_child(process_handle, new_thread_cap, ctx.ipc_buf);
         delete_caps(&[node_handle]);
         return Respawn::Failed(started());
@@ -1737,7 +1756,7 @@ fn restart_process(
         ctx.clear_sink_open();
     }
     let created_ns = crate::now_ns();
-    if !start_process(process_handle, ctx.ipc_buf)
+    if !start_process(process_handle, ctx.ipc_buf, lines)
     {
         return fail(svc);
     }
@@ -1796,7 +1815,7 @@ fn restart_process(
         }
         Err(RoundEnd::Failed(ServeFailure::Refused(_))) =>
         {
-            crate::log!(warn: "restart {}: bootstrap serve failed", svc.name_str());
+            lines.restart_step_failed(svc.name_str(), "bootstrap serve");
             // A round MOVES its caps on success; on failure they may or
             // may not have been consumed. Best-effort delete is safe
             // (delete of an already-transferred slot is a no-op). The
@@ -1925,6 +1944,20 @@ fn init_reaped(ctx: &RestartCtx) -> Option<(u64, u64)>
     Some((reply.label, reply.word(0)))
 }
 
+/// The [`FailureLine`] of a restart with `recipe`: [`FailureLine::Carried`]
+/// for the log sink's, [`FailureLine::Written`] for every other.
+fn failure_line(recipe: Option<&RestartRecipe>) -> FailureLine
+{
+    if recipe.is_some_and(|r| r.log_sink)
+    {
+        FailureLine::Carried
+    }
+    else
+    {
+        FailureLine::Written
+    }
+}
+
 /// Spawn a fresh instance of `svc` via procmgr from its recorded
 /// `vfs_path` ([`create_from_file`]), with the recipe's create
 /// flags. After create, applies the per-service namespace policy recorded at
@@ -1940,14 +1973,7 @@ fn create_process(
 ) -> Result<CreatedProcess, CreateCause>
 {
     let started_ns = crate::now_ns();
-    let lines = if recipe.is_some_and(|r| r.log_sink)
-    {
-        FailureLine::Carried
-    }
-    else
-    {
-        FailureLine::Written
-    };
+    let lines = failure_line(recipe);
     if svc.vfs_path.is_empty()
     {
         if lines == FailureLine::Written
@@ -1992,7 +2018,8 @@ fn create_process(
     )?;
 
     let cwd = recipe.and_then(|r| r.cwd.as_deref());
-    if !apply_namespace_policy(svc, cwd, created.process_handle, created.thread_cap, ctx)
+    let child = (created.process_handle, created.thread_cap);
+    if !apply_namespace_policy(svc, cwd, child, ctx, lines)
     {
         delete_caps(&[created.node_handle]);
         return Err(CreateCause::since(
@@ -2027,15 +2054,18 @@ fn create_process(
 /// `None` for `NS_POLICY_NONE` (the parser forbids `cwd` there).
 ///
 /// On any failure the partial child is destroyed and `false` is
-/// returned (caller treats handle as no longer usable).
-pub fn apply_namespace_policy(
+/// returned (caller treats handle as no longer usable); `lines` says whether
+/// the failure's line is written ([`FailureLine`]). `child` is the child's
+/// process handle and thread cap.
+pub(crate) fn apply_namespace_policy(
     svc: &ServiceEntry,
     cwd: Option<&str>,
-    process_handle: u64,
-    thread_cap: u64,
+    (process_handle, thread_cap): (u64, u64),
     ctx: &RestartCtx,
+    lines: FailureLine,
 ) -> bool
 {
+    let written = lines == FailureLine::Written;
     if svc.ns_policy_kind == ipc::svcmgr_labels::NS_POLICY_NONE
     {
         return true;
@@ -2044,14 +2074,20 @@ pub fn apply_namespace_policy(
     let root_cap = std::os::seraph::root_dir_cap();
     if root_cap == 0
     {
-        crate::log!(warn: "ns policy: no root_dir_cap for CONFIGURE_NAMESPACE");
+        if written
+        {
+            crate::log!(warn: "ns policy: no root_dir_cap for CONFIGURE_NAMESPACE");
+        }
         destroy_partial_child(process_handle, thread_cap, ctx.ipc_buf);
         return false;
     }
     let Some(info) = std::os::seraph::try_startup_info()
     else
     {
-        crate::log!(warn: "ns policy: no startup info for cap_copy");
+        if written
+        {
+            crate::log!(warn: "ns policy: no startup info for cap_copy");
+        }
         destroy_partial_child(process_handle, thread_cap, ctx.ipc_buf);
         return false;
     };
@@ -2063,7 +2099,10 @@ pub fn apply_namespace_policy(
             let Ok(c) = syscall::cap_copy(root_cap, info.self_cspace, syscall::RIGHTS_EP_SEND)
             else
             {
-                crate::log!(warn: "ns policy: cap_copy of root for child failed");
+                if written
+                {
+                    crate::log!(warn: "ns policy: cap_copy of root for child failed");
+                }
                 destroy_partial_child(process_handle, thread_cap, ctx.ipc_buf);
                 return false;
             };
@@ -2081,7 +2120,10 @@ pub fn apply_namespace_policy(
                 Ok(c) => c,
                 Err(e) =>
                 {
-                    crate::log!(warn: "ns policy: subtree walk {path_str:?} failed: {e}");
+                    if written
+                    {
+                        crate::log!(warn: "ns policy: subtree walk {path_str:?} failed: {e}");
+                    }
                     destroy_partial_child(process_handle, thread_cap, ctx.ipc_buf);
                     return false;
                 }
@@ -2089,7 +2131,10 @@ pub fn apply_namespace_policy(
         }
         _ =>
         {
-            crate::log!(warn: "ns policy: unknown ns_policy_kind {}", svc.ns_policy_kind);
+            if written
+            {
+                crate::log!(warn: "ns policy: unknown ns_policy_kind {}", svc.ns_policy_kind);
+            }
             destroy_partial_child(process_handle, thread_cap, ctx.ipc_buf);
             return false;
         }
@@ -2102,9 +2147,9 @@ pub fn apply_namespace_policy(
         cwd,
         cwd_rights(subtree_rights),
         root_cap,
-        process_handle,
-        thread_cap,
+        (process_handle, thread_cap),
         ctx,
+        lines,
     )
 }
 
@@ -2116,17 +2161,20 @@ pub fn apply_namespace_policy(
 /// ([`crate::definitions::launch`]) so both install cwd identically and
 /// own the same cleanup. `ns_cap` is consumed (deleted) here regardless
 /// of outcome — the kernel transfers it on the IPC. On any failure the
-/// partial child is destroyed and `false` is returned.
+/// partial child (`child`, its process handle and thread cap) is destroyed
+/// and `false` is returned, the failure's line written as `lines` says
+/// ([`FailureLine`]).
 pub(crate) fn configure_namespace_caps(
     ns_cap: u64,
     cwd: Option<&str>,
     cwd_rights: u32,
     root_cap: u64,
-    process_handle: u64,
-    thread_cap: u64,
+    (process_handle, thread_cap): (u64, u64),
     ctx: &RestartCtx,
+    lines: FailureLine,
 ) -> bool
 {
+    let written = lines == FailureLine::Written;
     // cwd is walked from svcmgr's universal root; the `.svc` parser keeps a
     // subtree recipe's cwd inside the subtree, and `cwd_rights` keeps the cap
     // within the subtree's rights (service-definitions.md § cwd).
@@ -2137,7 +2185,10 @@ pub(crate) fn configure_namespace_caps(
             Ok(c) => c,
             Err(e) =>
             {
-                crate::log!(warn: "ns policy: cwd walk {cwd_path:?} failed: {e}");
+                if written
+                {
+                    crate::log!(warn: "ns policy: cwd walk {cwd_path:?} failed: {e}");
+                }
                 let _ = syscall::cap_delete(ns_cap);
                 destroy_partial_child(process_handle, thread_cap, ctx.ipc_buf);
                 return false;
@@ -2169,13 +2220,19 @@ pub(crate) fn configure_namespace_caps(
         Ok(r) if r.label == 0 => true,
         Ok(r) =>
         {
-            crate::log!(warn: "ns policy: CONFIGURE_NAMESPACE returned {:#x}", r.label);
+            if written
+            {
+                crate::log!(warn: "ns policy: CONFIGURE_NAMESPACE returned {:#x}", r.label);
+            }
             destroy_partial_child(process_handle, thread_cap, ctx.ipc_buf);
             false
         }
         Err(_) =>
         {
-            crate::log!(warn: "ns policy: CONFIGURE_NAMESPACE call failed");
+            if written
+            {
+                crate::log!(warn: "ns policy: CONFIGURE_NAMESPACE call failed");
+            }
             destroy_partial_child(process_handle, thread_cap, ctx.ipc_buf);
             false
         }

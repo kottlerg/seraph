@@ -228,9 +228,9 @@ System Death](../../../docs/supervision.md#core-set-and-system-death)).
      have `process_handle == 0`.
    * Delete the dead instance's `thread_cap` and `aspace_cap`, svcmgr's
      references to the exited thread and its address space.
-   * Spawn a fresh instance via the shared primitive
-     [`walk_and_create_from_file`](#shared-spawn-primitives) (VFS
-     path), replaying the recipe's `argv` / `env` from the stored
+   * Spawn a fresh instance via `create_from_file`, the core of the
+     shared primitive [`walk_and_create_from_file`](#shared-spawn-primitives)
+     (VFS path), replaying the recipe's `argv` / `env` from the stored
      [`RestartRecipe`](../src/service.rs).
    * Re-apply the per-service namespace policy **and `cwd`** via
      [`apply_namespace_policy`](#shared-spawn-primitives).
@@ -328,8 +328,9 @@ wait is one state machine, `svcmgr_defs::memory_wait` (host-tested over every tr
   transport error, `prepare` for a step of svcmgr's before the walk and `start` for a step after
   the create, and `<ms>` is the time from the create's start to the failure, which tells a bound
   that ran out (`FALLTHROUGH_TIMEOUT_MS` and procmgr's `FILE_CAP_CALL_TIMEOUT_MS`, 10 s each) from a
-  failure answered at once. The restart's create writes no line of a failed step while no receiver
-  exists (§ Supervision hierarchy), so this line is where its cause is read. When the wait
+  failure answered at once. The restart writes no line of a failed step, from the walk to the
+  bootstrap round, while no receiver exists (§ Supervision hierarchy), so this line is where its
+  cause is read. When the wait
   ends down, svcmgr writes them at once, with `restart of logd given up: create failed` and the
   waited line counting the last refused retry, on the serial driver itself unless svcmgr knows
   init-logd serves (§ Log sink start and emergency print). An instance a
@@ -475,11 +476,18 @@ identical across both code paths:
   cap (`std::os::seraph::process::ArgvEnvCap`). Both paths build the
   blobs from the recipe: launch from the parsed `Definition`, restart
   from the stored [`RestartRecipe`](../src/service.rs). Before minting
-  any cap the primitive returns `None` (logged) when it cannot build
+  any cap the primitive fails (logged) when it cannot build
   that cap: blobs past the argv/env region, a backstop behind the
   parser's `TooLarge` rejection, or a run memmgr will not fund; on
-  restart that `None` fails the attempt and is routed through
-  `permanent_death_outcome`.
+  restart that failure fails the attempt and is routed through
+  `permanent_death_outcome`. The restart calls its core,
+  `create_from_file`, which writes no line of a refusal for want of
+  memory: the restart logs that itself, once per create it decides and
+  not on each timed retry of a memory wait (§ Decision tree). For the
+  log sink's restart no step writes the line of its failure, from the
+  walk to the binary to `START_PROCESS` and the bootstrap round (each
+  takes the restart's `FailureLine`); the cause rides the waited line
+  instead (§ Decision tree).
 * [`configure_namespace_caps`](../src/restart.rs) — walk the optional
   `cwd` from svcmgr's universal root, then install the namespace cap and
   the `cwd` cap on the child via `procmgr_labels::CONFIGURE_NAMESPACE`.
@@ -672,9 +680,9 @@ its name), and registers its death queue with procmgr, whose
 writes none of a logd death's lines before the respawn: with no logd
 receiving, each would wait out its bound (the first `LOG_CALL_TIMEOUT_MS`,
 the rest `LOG_CALL_UNANSWERED_TIMEOUT_MS`, per
-[shared/log](../../../shared/log/README.md)) and be dropped. For the same reason the restart's
-create writes no line of a step that fails; the cause of the create that enters the log sink's
-memory wait rides that wait's line (§ Decision tree). It holds them
+[shared/log](../../../shared/log/README.md)) and be dropped. For the same reason the restart
+writes no line of a step that fails, from the walk to the bootstrap round; the cause of the create
+that enters the log sink's memory wait rides that wait's line (§ Decision tree). It holds them
 until a receiver takes them (`SinkHeld`), with one line counting the instances that died during
 their bootstrap before the new one and the restart's own lines last, and writes them once: when
 the new instance has been served its bootstrap round and init-logd is certain to serve the endpoint

@@ -26,7 +26,7 @@ use crate::registry_lookup_derived;
 use svcmgr_defs::memory_wait::{CreateCause, CreateFailure};
 
 use crate::restart::{
-    CreatedProcess, RestartCtx, StartupBlobs, bind_instance_observers, caps_death,
+    CreatedProcess, FailureLine, RestartCtx, StartupBlobs, bind_instance_observers, caps_death,
     create_label_bits, destroy_partial_child, kill_hung_round, mint_core_death_recv,
     mint_debug_authority, mint_entropy_authority, mint_pmu_authority, mint_stop_authority,
     start_process, walk_and_create_from_file,
@@ -586,7 +586,7 @@ fn launch_created(
         ctx.clear_sink_open();
     }
     let created_ns = crate::now_ns();
-    if !start_process(created.process_handle, ctx.ipc_buf)
+    if !start_process(created.process_handle, ctx.ipc_buf, FailureLine::Written)
     {
         delete_caps(&boot_caps);
         if provided_endpoint != 0
@@ -813,8 +813,8 @@ fn configure_namespace(def: &Definition, created: &CreatedProcess, ctx: &Restart
         def.cwd.as_deref(),
         cwd_rights(subtree.map(|(_, rights)| rights)),
         root_cap,
-        process_handle,
-        thread_cap,
+        (process_handle, thread_cap),
         ctx,
+        FailureLine::Written,
     )
 }

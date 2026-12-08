@@ -29,14 +29,15 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use syscall_abi::{MSG_CAP_SLOTS_MAX, PAGE_SIZE};
 
-use crate::FreeRun;
 use crate::aa::{self, AaNode, Side};
 use crate::arena::{Arena, NODE_NULL, Node, NodeIdx, SlotStore};
+use crate::{DEMAND_CHUNK_PAGES, FreeRun};
 
 mod cache;
 mod node;
 mod reserve;
 
+use cache::head_to_chunk_alignment;
 pub use cache::{CACHE_CHUNKS_MAX, CACHE_POOL_SHARE, CacheFill, Refill, RefillRuns, cache_bound};
 pub use node::{MAX_NODES, NODE_NONE, NodeOrder, node_class};
 pub use reserve::window_record;
@@ -1082,10 +1083,97 @@ impl FreePool
         Some((run.cap_slot, run.phys_base))
     }
 
+    /// Take `want` pages of a contiguous selection off the pool from the
+    /// run `first` that covers them ([`FreePool::covering`] or
+    /// [`FreePool::covering_in`]), at a [`crate::CHUNK_BYTES`]-aligned
+    /// physical address when `want` is a whole number of chunks: from
+    /// `first` when it holds such a stretch, else from the run `wider`
+    /// finds for `want` and one chunk less a page, which always holds one,
+    /// at most one more descent. The kernel maps an aligned chunk as one
+    /// translation where the architecture has one (a riscv64 Svnapot group),
+    /// and every such grant then takes that one path, whatever the pool's
+    /// layout (services/memmgr/docs/memory-pool.md § Free-Pool Data Structure). The pages
+    /// below the aligned address are split off by `split` and go back to the
+    /// pool. A request of no whole number of chunks, an arena with no free
+    /// slot for those pages, or a pool where `wider` finds no run takes
+    /// `want` pages at `first`'s base, as [`FreePool::take_exactly`]
+    /// does. Returns the cap and its physical base; `None` when a split is
+    /// refused, the pool then holding the pages it held.
+    fn take_contiguous<S: SlotStore>(
+        &mut self,
+        arena: &mut Arena<S>,
+        first: NodeIdx,
+        wider: impl FnOnce(&Self, &Arena<S>, u64) -> Option<NodeIdx>,
+        want: u32,
+        split: &mut impl FnMut(u64, u64) -> Option<u64>,
+    ) -> Option<(u64, u64)>
+    {
+        let want_pages = u64::from(want);
+        let chunk = u64::from(DEMAND_CHUNK_PAGES);
+        let aligned_in = |arena: &Arena<S>, idx: NodeIdx| {
+            let run = pooled_of(arena, idx)?.run();
+            let head = head_to_chunk_alignment(run.phys_base);
+            (run.page_count >= want_pages.saturating_add(head)).then_some((idx, head))
+        };
+        let aligned = if want_pages.is_multiple_of(chunk) && arena.available() > 0
+        {
+            aligned_in(arena, first).or_else(|| {
+                let idx = wider(self, arena, want_pages.saturating_add(chunk - 1))?;
+                aligned_in(arena, idx)
+            })
+        }
+        else
+        {
+            None
+        };
+        let (idx, head) = aligned.unwrap_or((first, 0));
+        if head == 0
+        {
+            return self.take_exactly(arena, idx, want, &mut *split);
+        }
+        // `head` is below a chunk, and a run of `want` and `head` pages
+        // lies in the pool, so the sum fits a `u32` unless the run is past
+        // any request, when the plain take serves it.
+        let Ok(take) = u32::try_from(want_pages.saturating_add(head))
+        else
+        {
+            return self.take_exactly(arena, first, want, &mut *split);
+        };
+        let (cap_slot, phys_base) = self.take_exactly(arena, idx, take, &mut *split)?;
+        let head_bytes = head.saturating_mul(PAGE_SIZE);
+        let Some(tail) = split(cap_slot, head_bytes)
+        else
+        {
+            // A free slot was checked above, and `take_exactly` freed or kept
+            // the run's own, so the push finds one.
+            let _ = self.push(
+                arena,
+                FreeRun {
+                    cap_slot,
+                    page_count: u64::from(take),
+                    phys_base,
+                },
+            );
+            return None;
+        };
+        // As above, the push finds a slot.
+        let _ = self.push(
+            arena,
+            FreeRun {
+                cap_slot,
+                page_count: head,
+                phys_base,
+            },
+        );
+        Some((tail, phys_base.saturating_add(head_bytes)))
+    }
+
     /// Select runs for a request of `want` pages.
     ///
     /// - [`Fit::Contiguous`]: a covering run ([`FreePool::covering`]), split
-    ///   to size, as one entry; else [`SelectError::Contiguous`].
+    ///   to size, chunk-aligned for a whole number of chunks
+    ///   ([`FreePool::take_contiguous`]), as one entry; else
+    ///   [`SelectError::Contiguous`].
     /// - [`Fit::BestEffort`]: first a covering run as one entry. Failing
     ///   that, when the pool's free pages cover `want`, runs largest-first up
     ///   to [`MAX_GRANT_RUNS`]; the total MAY then fall short of `want` (a
@@ -1116,7 +1204,8 @@ impl FreePool
         };
         let covering = self.covering(arena, u64::from(want));
         if let Some(c) = covering
-            && let Some((cap, phys)) = self.take_exactly(arena, c, want, &mut split)
+            && let Some((cap, phys)) =
+                self.take_contiguous(arena, c, FreePool::covering, want, &mut split)
         {
             grant.entries[0] = (cap, want, phys);
             grant.count = 1;
@@ -1194,8 +1283,9 @@ impl FreePool
             .find_map(|class| self.take_covering_in(arena, class, want, &mut split))
     }
 
-    /// The smallest run of class `class` covering `want`, split to size, as
-    /// a grant's one entry; `None` when the class has none or its split was
+    /// The smallest run of class `class` covering `want`, split to size and
+    /// chunk-aligned for a whole number of chunks
+    /// ([`FreePool::take_contiguous`]), as a grant's one entry; `None` when the class has none or its split was
     /// refused.
     fn take_covering_in<S: SlotStore>(
         &mut self,
@@ -1206,7 +1296,13 @@ impl FreePool
     ) -> Option<Grant>
     {
         let c = self.covering_in(arena, class, u64::from(want))?;
-        let (cap, phys) = self.take_exactly(arena, c, want, &mut *split)?;
+        let (cap, phys) = self.take_contiguous(
+            arena,
+            c,
+            |pool, arena, pages| pool.covering_in(arena, class, pages),
+            want,
+            split,
+        )?;
         let mut grant = Grant {
             entries: [(0, 0, 0); MAX_GRANT_RUNS],
             count: 1,
@@ -1519,6 +1615,132 @@ mod tests
         assert!(pool.take_exactly(&mut a, c, 4, no_split).is_none());
         assert!(pool.take_exactly(&mut a, c, 2, |_, _| None).is_none());
         assert_eq!(pool.free_pages(), 3);
+    }
+
+    /// A split the kernel accepts, recording each `(cap, offset in pages)`
+    /// and returning caps from 100 up.
+    fn recording(calls: &mut Vec<(u64, u64)>) -> impl FnMut(u64, u64) -> Option<u64> + '_
+    {
+        move |cap, off| {
+            calls.push((cap, off / PAGE_SIZE));
+            Some(100 + calls.len() as u64)
+        }
+    }
+
+    /// The pool's runs as `(phys_base, page_count)`.
+    fn spans(pool: &FreePool, a: &Arena<VecStore>) -> Vec<(u64, u64)>
+    {
+        runs(pool, a)
+            .iter()
+            .map(|r| (r.phys_base, r.page_count))
+            .collect()
+    }
+
+    #[test]
+    fn a_whole_chunk_is_carved_at_the_best_fits_first_aligned_address()
+    {
+        let mut a = arena();
+        let mut pool = FreePool::new(refuse);
+        // 40 pages from page 1: 15 below the first 64 KiB boundary.
+        pool.push(&mut a, run(1, 40, 0x1000)).unwrap();
+        let mut calls = Vec::new();
+        let grant = pool
+            .select(&mut a, 16, Fit::Contiguous, recording(&mut calls))
+            .unwrap();
+        // The take of the head and the chunk splits off the tail, then the
+        // head is split off the chunk.
+        assert_eq!(calls, [(1, 31), (1, 15)]);
+        assert_eq!((grant.count, grant.entries[0]), (1, (102, 16, 0x1_0000)));
+        assert_eq!(spans(&pool, &a), [(0x1000, 15), (0x2_0000, 9)]);
+        assert_eq!(pool.free_pages(), 24);
+        // A best fit that starts aligned needs no head.
+        let mut calls = Vec::new();
+        pool.push(&mut a, run(3, 32, 0x10_0000)).unwrap();
+        let grant = pool
+            .select(&mut a, 16, Fit::Contiguous, recording(&mut calls))
+            .unwrap();
+        assert_eq!(calls, [(3, 16)]);
+        assert_eq!(grant.entries[0], (3, 16, 0x10_0000));
+    }
+
+    #[test]
+    fn a_best_fit_with_no_aligned_chunk_gives_way_to_a_wider_run()
+    {
+        let mut a = arena();
+        let mut pool = FreePool::new(refuse);
+        // The best fit, 20 pages from page 1, holds no aligned chunk; the
+        // run for 31 pages does.
+        pool.push(&mut a, run(1, 20, 0x1000)).unwrap();
+        pool.push(&mut a, run(2, 40, 0x10_1000)).unwrap();
+        let mut calls = Vec::new();
+        let grant = pool
+            .select(&mut a, 16, Fit::BestEffort, recording(&mut calls))
+            .unwrap();
+        assert_eq!(calls, [(2, 31), (2, 15)]);
+        assert_eq!(grant.entries[0], (102, 16, 0x11_0000));
+        assert_eq!(
+            spans(&pool, &a),
+            [(0x1000, 20), (0x10_1000, 15), (0x12_0000, 9)]
+        );
+        assert_eq!(pool.free_pages(), 44);
+    }
+
+    #[test]
+    fn with_no_aligned_chunk_in_the_pool_a_chunk_is_taken_at_the_base()
+    {
+        let mut a = arena();
+        let mut pool = FreePool::new(refuse);
+        pool.push(&mut a, run(1, 20, 0x1000)).unwrap();
+        let mut calls = Vec::new();
+        let grant = pool
+            .select(&mut a, 16, Fit::Contiguous, recording(&mut calls))
+            .unwrap();
+        assert_eq!(calls, [(1, 16)]);
+        assert_eq!(grant.entries[0], (1, 16, 0x1000));
+        assert_eq!(spans(&pool, &a), [(0x1_1000, 4)]);
+        // A request of no whole number of chunks is taken at the base too.
+        pool.push(&mut a, run(2, 40, 0x10_1000)).unwrap();
+        let grant = pool
+            .select(&mut a, 8, Fit::Contiguous, |_, _| Some(9))
+            .unwrap();
+        assert_eq!(grant.entries[0], (2, 8, 0x10_1000));
+    }
+
+    #[test]
+    fn a_refused_head_split_fails_the_chunk_and_keeps_the_pages()
+    {
+        let mut a = arena();
+        let mut pool = FreePool::new(refuse);
+        pool.push(&mut a, run(1, 40, 0x1000)).unwrap();
+        let mut n = 0;
+        let split = |_: u64, _: u64| {
+            n += 1;
+            (n == 1).then_some(7)
+        };
+        assert!(matches!(
+            pool.select(&mut a, 16, Fit::Contiguous, split),
+            Err(SelectError::Contiguous)
+        ));
+        assert_eq!(spans(&pool, &a), [(0x1000, 31), (0x2_0000, 9)]);
+        assert_eq!(pool.free_pages(), 40);
+    }
+
+    #[test]
+    fn a_near_selection_carves_a_whole_chunk_aligned_in_its_class()
+    {
+        let mut a = arena();
+        let mut pool = FreePool::new(refuse);
+        pool.place_by(two_nodes);
+        pool.push(&mut a, run(1, 20, 0x1000)).unwrap();
+        pool.push(&mut a, run(2, 40, 0x10_1000)).unwrap();
+        pool.push(&mut a, run(11, 16, 0x80_0000)).unwrap();
+        let mut calls = Vec::new();
+        let grant = pool
+            .select_near(&mut a, 16, (0, unasked), recording(&mut calls))
+            .unwrap();
+        // Node 0's wider run, not node 1's aligned exact fit.
+        assert_eq!(calls, [(2, 31), (2, 15)]);
+        assert_eq!(grant.entries[0], (102, 16, 0x11_0000));
     }
 
     /// Two nodes: caps below 10 on node 0, the rest on node 1.

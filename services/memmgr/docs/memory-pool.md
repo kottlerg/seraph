@@ -127,6 +127,17 @@ none class's, at most `MAX_NODES` and one:
   of exactly `N` pages leaves whole before any larger run is split, so a
   request takes the fewest pages past `N` the pool can give, and a request a
   run covers never fails.
+- **Chunk alignment.** A best-fit request of a whole number of chunks (`DEMAND_CHUNK_PAGES`, 16
+  pages) is carved from a 64 KiB-aligned physical address: in the best-fit run when it holds the
+  request past that address, else in the run best fit finds for the request and one chunk less a
+  page, which holds it wherever it starts, at most one more descent. The pages below that address
+  are split off and go back to the pool. Such a chunk is congruent with a 64 KiB-aligned virtual
+  address, which on RISC-V the kernel maps as one Svnapot group in one step
+  ([core/kernel/docs/memory-internals.md](../../../core/kernel/docs/memory-internals.md) § NAPOT
+  Contiguity (RISC-V)), so every such grant takes that one path whatever the pool's layout. With no
+  such run, or no free arena slot for the split-off pages, the request is carved at the best-fit
+  run's base. A refused split of the pages below the address fails the selection, the pool then
+  holding the pages it held.
 - **Largest run.** Best-effort allocation falls back to repeatedly taking the
   largest run when no single run is large enough, and a demand fault to
   taking it once, whole (see [Demand faults](#demand-faults)): the largest of
@@ -178,7 +189,8 @@ run leaves the pool. An admitted request then selects:
 1. **`REQUIRE_CONTIGUOUS` set.** Select a run that covers `want_pages`
    by best fit (§ Free-Pool Data Structure). On hit: detach
    the run, split off exactly `want_pages` via `memory_split` if the run
-   is larger than requested, return one Memory cap. On miss, or if the
+   is larger than requested, from a 64 KiB-aligned address for a whole number of chunks (§ Free-Pool
+   Data Structure, Chunk alignment), return one Memory cap. On miss, or if the
    split fails: return `OUT_OF_MEMORY_CONTIGUOUS`. memmgr does not
    migrate live pages to produce a contiguous run; coalescing is the
    only mechanism that restores contiguity.
@@ -1017,30 +1029,29 @@ without one, and its faults take every run from the pool.
   index first among equals, then the none class. The room is halved down to one chunk in the
   thread's own node before any other is tried; each other class is tried in order only when its
   largest run holds a chunk, which one descent of its size tree reads, and then searched the same
-  way. So a refill makes at most one descent of a size tree for each class and the halving search
-  of one, and makes no kernel call to choose a node; on a machine of one node it is the halving
-  search alone. The run is at most what leaves the level at `NORMAL`
-  (`free_pool::normal_room`): of the free pages outside `promised`, the low threshold or one page
-  above the growth floor, whichever is more, stays selectable, so a refill takes no page a committed
-  region is promised and none of the growth floor. A run that covers the chunks from its first 64
-  KiB-aligned physical address is preferred, when that room holds the pages below that address too:
-  the refill then takes those pages with it, splits them off first and returns them to the pool, so
-  every chunk run it caches starts at a 64 KiB-aligned address. A demand chunk of a 64 KiB-aligned
-  region backed from the cache is then congruent with its run, and on RISC-V the kernel maps it as
-  one Svnapot group
+  way. So a refill makes at most one descent of a size tree for each class and the halving search of
+  one, and makes no kernel call to choose a node; on a machine of one node it is the halving search
+  alone. The run is at most what leaves the level at `NORMAL` (`free_pool::normal_room`): of the
+  free pages outside `promised`, the low threshold or one page above the growth floor, whichever is
+  more, stays selectable, so a refill takes no page a committed region is promised and none of the
+  growth floor. A run that covers the chunks from its first 64 KiB-aligned physical address is
+  preferred, when that room holds the pages below that address too: the refill then takes those
+  pages with it, splits them off first and returns them to the pool, so every chunk run it caches
+  starts at a 64 KiB-aligned address. A demand chunk of a 64 KiB-aligned region backed from the
+  cache is then congruent with its run, and on RISC-V the kernel maps it as one Svnapot group
   ([core/kernel/docs/memory-internals.md](../../../core/kernel/docs/memory-internals.md) § NAPOT
   Contiguity (RISC-V)). A chunk backed from the pool, when the cache is empty, takes its run as
-  `REQUIRE_CONTIGUOUS` selects it, with no alignment preference, in the receiving thread's node
-  order: on a pool of more than one node, the best fit among the runs of that thread's own node (the
-  class `NodeOrder::home` names), one descent of its size tree, and with none there among those of
-  each other node in the order the thread's refill takes them, rebuilt from the kernel's distances
-  on that path alone (`free_pool::FreePool::select_near`), then the node-blind selection; on one
-  node the selection is the node-blind one alone. Every pool selection a demand fault makes for its
-  process's pages takes this path: the faulting chunk's span and each further chunk of its window, a
-  write fault's private copy of an attachment page, and the runs of a fault's restore of a
-  compressed chunk. What a refused split leaves whole goes back to the pool, and so does every run
-  of a refill a drain overtook or that no arena slot took, each merging with its neighbours as it
-  joins. The splits' slots are part of the `CSpace` mark (§ CSpace headroom).
+  `REQUIRE_CONTIGUOUS` selects it, 64 KiB-aligned as best fit carves a whole chunk, in the receiving
+  thread's node order: on a pool of more than one node, the best fit among the runs of that thread's
+  own node (the class `NodeOrder::home` names), one descent of its size tree, and with none there
+  among those of each other node in the order the thread's refill takes them, rebuilt from the
+  kernel's distances on that path alone (`free_pool::FreePool::select_near`), then the node-blind
+  selection; on one node the selection is the node-blind one alone. Every pool selection a demand
+  fault makes for its process's pages takes this path: the faulting chunk's span and each further
+  chunk of its window, a write fault's private copy of an attachment page, and the runs of a fault's
+  restore of a compressed chunk. What a refused split leaves whole goes back to the pool, and so
+  does every run of a refill a drain overtook or that no arena slot took, each merging with its
+  neighbours as it joins. The splits' slots are part of the `CSpace` mark (§ CSpace headroom).
 - **Drain.** When the level leaves `NORMAL` (§ Memory pressure), and before any selection from the
   pool fails (§ Reclamation), every cache is returned to the pool, each run merging with its
   neighbours as it joins, so a grant, a fault or memmgr's own growth never goes without a run

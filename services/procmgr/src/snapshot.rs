@@ -42,6 +42,14 @@
 //! swap service at most [`CAPTURE_STALL_PAUSES`] pauses in a row that restore
 //! nothing, and writes no log line, so a held target that serves procmgr
 //! (logd among them) or the swap service cannot stall the capture.
+//!
+//! `OUT_OF_MEMORY` is the reply of every failure that is not the target's
+//! end, a held space, a budget's max or a refused checkpoint mark: memmgr's
+//! refusal, a memmgr reply that broke the protocol, a grant count past one
+//! seal, procmgr's own heap or address space. Each such failure carries the
+//! step that failed and what memmgr or the kernel answered there
+//! ([`Failure`]), and [`capture`] logs it once the hold and every grant
+//! are released.
 
 use crate::process::CapGuard;
 use ipc::memmgr_capture::{
@@ -53,7 +61,6 @@ use ipc::procmgr_snapshot::{
 };
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors};
 use process_table::snapshot::{Described, Layout, Listing, Placed, copied_pages, layout, outside};
-use std::collections::TryReserveError;
 use std::os::seraph::{ReservedRange, reserve_pages, unreserve_pages};
 use std::time::Duration;
 use syscall_abi::{
@@ -206,7 +213,9 @@ pub struct Captured
 /// the account refused otherwise or failed a call,
 /// granted a run procmgr refuses, or the object would take more grants than
 /// one seal names, when memmgr failed a request, or when procmgr's heap or
-/// address space refused the capture's own memory.
+/// address space refused the capture's own memory. An `OUT_OF_MEMORY`
+/// failure is logged ([`Failure::log`]) after the hold and the grants are
+/// released.
 pub fn capture(
     ctx: &Context,
     target: &Target,
@@ -214,11 +223,23 @@ pub fn capture(
     consent: Option<&mut Consent<'_>>,
 ) -> Result<Captured, u64>
 {
+    take(ctx, target, account, consent).map_err(Failure::reported)
+}
+
+/// [`capture`], its failure carrying its step. Every guard it takes (the
+/// hold, the window, the grants) is dropped by the time it returns.
+fn take(
+    ctx: &Context,
+    target: &Target,
+    account: u64,
+    consent: Option<&mut Consent<'_>>,
+) -> Result<Captured, Failure>
+{
     let account = Account {
         cap: account,
         ipc_buf: ctx.ipc_buf,
     };
-    let top = syscall::user_va_top().map_err(|_| procmgr_errors::OUT_OF_MEMORY)?;
+    let top = syscall::user_va_top().map_err(|e| Failure::failed("va-top", e))?;
     // Before the hold: the chunks on disk asked for and waited on, and the
     // frames for what is mapped and what memmgr holds evicted then. Each
     // chunk is read under the hold, wherever memmgr holds it then.
@@ -238,7 +259,7 @@ pub fn capture(
     {
         Some(consent) =>
         {
-            let notify = (consent.check)()?;
+            let notify = (consent.check)().map_err(|code| Failure::code(code, "consent"))?;
             let section = read_bootstrap(target.thread.cap(), consent.section)?;
             (notify, Some(section))
         }
@@ -248,7 +269,8 @@ pub fn capture(
     let mut inside = Capture::default();
     inside.walk(ctx, target, (0, top), &mut data)?;
     inside.await_disk(ctx, target, &mut data)?;
-    let outside = outside(listing.runs(), &inside.described.regions).map_err(runs_code)?;
+    let outside = outside(listing.runs(), &inside.described.regions)
+        .map_err(|_| Failure::oom("outside-heap"))?;
     data.cover(inside.filled.saturating_add(copied_pages(&outside)))?;
     let failed = copy(
         target.thread.cap(),
@@ -272,7 +294,7 @@ pub fn capture(
     let tail_bytes = threads
         .bytes()
         .and_then(|n| n.checked_add(section_bytes))
-        .ok_or(procmgr_errors::OUT_OF_MEMORY)?;
+        .ok_or(Failure::oom("thread-bytes"))?;
     let layout = layout(
         &outside,
         inside.filled,
@@ -280,7 +302,7 @@ pub fn capture(
         &inside.described,
         tail_bytes,
     )
-    .map_err(runs_code)?;
+    .map_err(|_| Failure::oom("layout-heap"))?;
     data.keep(layout.data_pages);
     let mut head = Grants::new(&account);
     head.cover(layout.layout_pages)?;
@@ -295,10 +317,10 @@ pub fn capture(
     let mark = about.checkpoint.is_some() && layout.complete;
     write_layout(ctx.self_aspace, &head, &layout, &about)?;
     let (handle, pages) = seal(&account, head, data)?;
-    if mark && let Err(code) = mark_checkpoint(ctx, handle, account.cap)
+    if mark && let Err(failure) = mark_checkpoint(ctx, handle, account.cap)
     {
         release_object(handle, ctx.ipc_buf);
-        return Err(code);
+        return Err(failure);
     }
     Ok(Captured {
         handle,
@@ -316,7 +338,7 @@ pub fn capture(
 /// # Errors
 /// `INVALID_BADGE` when the target ended; `OUT_OF_MEMORY` when the page
 /// cannot be read otherwise.
-fn read_bootstrap(thread: u64, section: Checkpoint) -> Result<Checkpoint, u64>
+fn read_bootstrap(thread: u64, section: Checkpoint) -> Result<Checkpoint, Failure>
 {
     let mut info = core::mem::MaybeUninit::<process_abi::ProcessInfo>::zeroed();
     let len = core::mem::size_of::<process_abi::ProcessInfo>();
@@ -331,10 +353,10 @@ fn read_bootstrap(thread: u64, section: Checkpoint) -> Result<Checkpoint, u64>
             len,
         )
     }
-    .map_err(target_code)?;
+    .map_err(|e| target_failure("process-info", e))?;
     if copied != len as u64
     {
-        return Err(procmgr_errors::OUT_OF_MEMORY);
+        return Err(Failure::oom("process-info"));
     }
     // SAFETY: zeroed, then written in full, and any byte value is valid.
     let info = unsafe { info.assume_init() };
@@ -350,31 +372,118 @@ fn read_bootstrap(thread: u64, section: Checkpoint) -> Result<Checkpoint, u64>
     })
 }
 
-/// The reply code of runs procmgr's heap refused.
-fn runs_code(_: TryReserveError) -> u64
+/// Why a capture failed: the code its reply carries, the step of the
+/// capture that failed, and what memmgr or the kernel answered there.
+#[derive(Clone, Copy)]
+pub struct Failure
 {
-    procmgr_errors::OUT_OF_MEMORY
+    code: u64,
+    step: &'static str,
+    cause: Cause,
 }
 
-/// The reply code of a syscall on the target's caps that failed with `err`:
-/// a cap the kernel refuses, or a thread or space that ended, means the
-/// target ended (`INVALID_BADGE`); anything else, `OUT_OF_MEMORY`.
-fn target_code(err: i64) -> u64
+/// What memmgr or the kernel answered at the step a capture failed at.
+#[derive(Clone, Copy)]
+enum Cause
+{
+    /// Nothing: procmgr refused what it was answered, or its own heap or
+    /// address space refused.
+    None,
+    /// memmgr's refusal label.
+    Label(u64),
+    /// A syscall's error, an IPC call's included.
+    Err(i64),
+}
+
+impl Failure
+{
+    /// `code` at `step`, with nothing answered.
+    pub const fn code(code: u64, step: &'static str) -> Self
+    {
+        Self {
+            code,
+            step,
+            cause: Cause::None,
+        }
+    }
+
+    /// `OUT_OF_MEMORY` at `step`, with nothing answered.
+    pub const fn oom(step: &'static str) -> Self
+    {
+        Self::code(procmgr_errors::OUT_OF_MEMORY, step)
+    }
+
+    /// `OUT_OF_MEMORY` at `step`, memmgr having refused with `label`.
+    const fn refused(step: &'static str, label: u64) -> Self
+    {
+        Self {
+            code: procmgr_errors::OUT_OF_MEMORY,
+            step,
+            cause: Cause::Label(label),
+        }
+    }
+
+    /// `OUT_OF_MEMORY` at `step`, a syscall having failed with `err`.
+    pub const fn failed(step: &'static str, err: i64) -> Self
+    {
+        Self {
+            code: procmgr_errors::OUT_OF_MEMORY,
+            step,
+            cause: Cause::Err(err),
+        }
+    }
+
+    /// The failure's reply code, the failure logged first when the code is
+    /// `OUT_OF_MEMORY` ([`Failure::log`]). Called with no hold and no
+    /// lock taken.
+    pub fn reported(self) -> u64
+    {
+        if self.code == procmgr_errors::OUT_OF_MEMORY
+        {
+            self.log();
+        }
+        self.code
+    }
+
+    /// Log the failure: its step, and memmgr's label or the syscall's error
+    /// when there is one.
+    fn log(&self)
+    {
+        let step = self.step;
+        match self.cause
+        {
+            Cause::None => std::os::seraph::log!(warn: "snapshot: capture failed, step={step}"),
+            Cause::Label(label) =>
+            {
+                std::os::seraph::log!(warn: "snapshot: capture failed, step={step} label={label:#x}");
+            }
+            Cause::Err(err) =>
+            {
+                std::os::seraph::log!(warn: "snapshot: capture failed, step={step} err={err}");
+            }
+        }
+    }
+}
+
+/// The failure at `step` of a syscall on the target's caps that failed with
+/// `err`: a cap the kernel refuses, or a thread or space that ended, means
+/// the target ended (`INVALID_BADGE`); anything else, `OUT_OF_MEMORY`.
+fn target_failure(step: &'static str, err: i64) -> Failure
 {
     if err == SyscallError::InvalidCapability as i64 || err == SyscallError::InvalidState as i64
     {
-        procmgr_errors::INVALID_BADGE
+        Failure::code(procmgr_errors::INVALID_BADGE, step)
     }
     else
     {
-        procmgr_errors::OUT_OF_MEMORY
+        Failure::failed(step, err)
     }
 }
 
-/// Call memmgr with `msg` on procmgr's own endpoint: its reply when it
-/// succeeded; `INVALID_BADGE` when memmgr knows the target's badge no more,
-/// the target torn down; else `OUT_OF_MEMORY`.
-fn memmgr_call(ctx: &Context, msg: &IpcMessage) -> Result<IpcMessage, u64>
+/// Call memmgr with `msg` on procmgr's own endpoint, the request of step
+/// `step`: its reply when it succeeded; `INVALID_BADGE` when memmgr knows
+/// the target's badge no more, the target torn down; else `OUT_OF_MEMORY`.
+fn memmgr_call(ctx: &Context, step: &'static str, msg: &IpcMessage) -> Result<IpcMessage, Failure>
 {
     // SAFETY: `ipc_buf` is the calling worker's registered IPC buffer.
     match unsafe { ipc::ipc_call(ctx.memmgr_ep, msg, ctx.ipc_buf) }
@@ -382,9 +491,10 @@ fn memmgr_call(ctx: &Context, msg: &IpcMessage) -> Result<IpcMessage, u64>
         Ok(reply) if reply.label == memmgr_errors::SUCCESS => Ok(reply),
         Ok(reply) if reply.label == memmgr_errors::INVALID_ARGUMENT =>
         {
-            Err(procmgr_errors::INVALID_BADGE)
+            Err(Failure::code(procmgr_errors::INVALID_BADGE, step))
         }
-        _ => Err(procmgr_errors::OUT_OF_MEMORY),
+        Ok(reply) => Err(Failure::refused(step, reply.label)),
+        Err(e) => Err(Failure::failed(step, e)),
     }
 }
 
@@ -394,7 +504,7 @@ fn memmgr_call(ctx: &Context, msg: &IpcMessage) -> Result<IpcMessage, u64>
 /// [`CAPTURE_PAUSE_MS`] while chunks on disk remain, until none does or
 /// [`CAPTURE_STALL_PAUSES`] pauses in a row leave no fewer. Returns the pages
 /// memmgr counted last.
-fn survey(ctx: &Context, target: &Target, top: u64) -> Result<u64, u64>
+fn survey(ctx: &Context, target: &Target, top: u64) -> Result<u64, Failure>
 {
     let (mut fewest, mut stalled) = (u64::MAX, 0u32);
     loop
@@ -420,7 +530,7 @@ fn survey(ctx: &Context, target: &Target, top: u64) -> Result<u64, u64>
 /// One `CAPTURE_COUNT` pass over the user half up to `top`: the pages memmgr
 /// would write of the target's regions that no mapping shows, and its chunks
 /// on disk memmgr posted.
-fn count(ctx: &Context, target: &Target, top: u64) -> Result<(u64, u64), u64>
+fn count(ctx: &Context, target: &Target, top: u64) -> Result<(u64, u64), Failure>
 {
     let (mut unmapped, mut on_disk, mut at) = (0u64, 0u64, 0u64);
     while at < top
@@ -432,14 +542,14 @@ fn count(ctx: &Context, target: &Target, top: u64) -> Result<(u64, u64), u64>
             top,
             memmgr_labels::CAPTURE_COUNT | flags,
         ];
-        let reply = call_with(ctx, &words, &[], image)?;
+        let reply = call_with(ctx, "count", &words, &[], image)?;
         let (next, pages, posted) = (reply.word(0), reply.word(1), reply.word(2));
         unmapped = unmapped.saturating_add(pages);
         on_disk = on_disk.saturating_add(posted);
         // memmgr moves forward on every reply; one that did not would loop.
         if next <= at
         {
-            return Err(procmgr_errors::OUT_OF_MEMORY);
+            return Err(Failure::oom("count-progress"));
         }
         at = next;
     }
@@ -447,23 +557,25 @@ fn count(ctx: &Context, target: &Target, top: u64) -> Result<(u64, u64), u64>
 }
 
 /// Call memmgr on procmgr's own endpoint ([`memmgr_call`]) with a
-/// `CAPTURE_CHUNKS` request of the data words `words`, carrying the caps
-/// `caps`, then `image` when there is one, and return the reply. A call that fails deletes the caps: one refused before memmgr
-/// received it leaves them procmgr's, and a handle the call moved is stale,
-/// its delete failing harmlessly.
+/// `CAPTURE_CHUNKS` request of the data words `words`, the request of step
+/// `step`, carrying the caps `caps`, then `image` when there is one, and
+/// return the reply. A call that fails deletes the caps: one refused before
+/// memmgr received it leaves them procmgr's, and a handle the call moved is
+/// stale, its delete failing harmlessly.
 fn call_with(
     ctx: &Context,
+    step: &'static str,
     words: &[u64],
     caps: &[u64],
     image: Option<u64>,
-) -> Result<IpcMessage, u64>
+) -> Result<IpcMessage, Failure>
 {
     let mut msg = IpcMessage::builder(memmgr_labels::CAPTURE_CHUNKS).words(0, words);
     for &cap in caps.iter().chain(image.as_slice())
     {
         msg = msg.cap(cap);
     }
-    let reply = memmgr_call(ctx, &msg.build());
+    let reply = memmgr_call(ctx, step, &msg.build());
     if reply.is_err()
     {
         crate::release_caps(caps);
@@ -478,7 +590,7 @@ fn call_with(
 ///
 /// # Errors
 /// `OUT_OF_MEMORY` when the handle cannot be copied.
-fn image_arg(target: &Target) -> Result<(u64, Option<u64>), u64>
+fn image_arg(target: &Target) -> Result<(u64, Option<u64>), Failure>
 {
     let Some(image) = &target.image
     else
@@ -486,7 +598,7 @@ fn image_arg(target: &Target) -> Result<(u64, Option<u64>), u64>
         return Ok((0, None));
     };
     let cap = syscall::cap_derive(image.handle.cap(), syscall::RIGHTS_EP_SEND)
-        .map_err(|_| procmgr_errors::OUT_OF_MEMORY)?;
+        .map_err(|e| Failure::failed("image-cap", e))?;
     Ok((memmgr_labels::CAPTURE_IMAGE, Some(cap)))
 }
 
@@ -518,7 +630,7 @@ impl Capture
         target: &Target,
         range: (u64, u64),
         data: &mut Grants<'_>,
-    ) -> Result<(), u64>
+    ) -> Result<(), Failure>
     {
         let (mut at, end) = range;
         while at < end
@@ -528,19 +640,19 @@ impl Capture
             let count = usize::try_from(reply.word(3)).unwrap_or(usize::MAX);
             if count > DESCRIPTORS_MAX
             {
-                return Err(procmgr_errors::OUT_OF_MEMORY);
+                return Err(Failure::oom("chunks-reply"));
             }
             let (mut page, mut reached) = (self.filled, at);
             for i in 0..count
             {
                 let word = REPLY_WORDS.saturating_add(i.saturating_mul(DESCRIPTOR_WORDS));
                 let words = [0, 1, 2, 3].map(|k| reply.word(word.saturating_add(k)));
-                let d = Descriptor::decode(words).ok_or(procmgr_errors::OUT_OF_MEMORY)?;
+                let d = Descriptor::decode(words).ok_or(Failure::oom("chunks-reply"))?;
                 reached = self.add(d, reached, &mut page)?;
             }
             if page != self.filled.saturating_add(used)
             {
-                return Err(procmgr_errors::OUT_OF_MEMORY);
+                return Err(Failure::oom("chunks-written"));
             }
             self.filled = page;
             if need > 0
@@ -551,13 +663,13 @@ impl Capture
                 // the next request's caps start further on.
                 if used == 0 && data.holds(self.filled, need)
                 {
-                    return Err(procmgr_errors::OUT_OF_MEMORY);
+                    return Err(Failure::oom("chunks-progress"));
                 }
                 self.make_room(need, data)?;
             }
             else if next <= at
             {
-                return Err(procmgr_errors::OUT_OF_MEMORY);
+                return Err(Failure::oom("chunks-progress"));
             }
             at = next;
         }
@@ -572,7 +684,7 @@ impl Capture
     /// # Errors
     /// `OUT_OF_MEMORY` when `d` starts below `reached` or procmgr's heap
     /// refuses it.
-    fn add(&mut self, d: Descriptor, reached: u64, page: &mut u64) -> Result<u64, u64>
+    fn add(&mut self, d: Descriptor, reached: u64, page: &mut u64) -> Result<u64, Failure>
     {
         let list = &mut self.described;
         let reserved = match d
@@ -581,7 +693,7 @@ impl Capture
             Descriptor::Chunk(_) => list.chunks.try_reserve(1),
             Descriptor::Range { .. } => list.ranges.try_reserve(1),
         };
-        reserved.map_err(|_| procmgr_errors::OUT_OF_MEMORY)?;
+        reserved.map_err(|_| Failure::oom("descriptor-heap"))?;
         let (va, past) = match d
         {
             Descriptor::Region(r) => (r.va, r.va),
@@ -593,7 +705,7 @@ impl Capture
         };
         if va < reached
         {
-            return Err(procmgr_errors::OUT_OF_MEMORY);
+            return Err(Failure::oom("descriptor-order"));
         }
         match d
         {
@@ -619,7 +731,7 @@ impl Capture
     /// [`Grants::cover`]'s: `LIMIT` or `OUT_OF_MEMORY` when the account
     /// refuses the frames, `OUT_OF_MEMORY` when the grants would be more than
     /// one seal names.
-    fn make_room(&mut self, need: u64, data: &mut Grants<'_>) -> Result<(), u64>
+    fn make_room(&mut self, need: u64, data: &mut Grants<'_>) -> Result<(), Failure>
     {
         data.cover(self.filled.saturating_add(need))?;
         while !data.holds(self.filled, need)
@@ -640,7 +752,7 @@ impl Capture
         target: &Target,
         (at, end): (u64, u64),
         data: &Grants<'_>,
-    ) -> Result<IpcMessage, u64>
+    ) -> Result<IpcMessage, Failure>
     {
         let (grants, offset) = data.at_page(self.filled);
         let (flags, image) = image_arg(target)?;
@@ -660,12 +772,15 @@ impl Capture
             .zip(derived.iter_mut().zip(pages.iter_mut()))
             .enumerate()
         {
-            let Ok(cap) = syscall::cap_derive(grant.cap, syscall::RIGHTS_MEM_MAP_RW)
-            else
+            let cap = match syscall::cap_derive(grant.cap, syscall::RIGHTS_MEM_MAP_RW)
             {
-                crate::release_caps(&derived);
-                crate::release_caps(image.as_slice());
-                return Err(procmgr_errors::OUT_OF_MEMORY);
+                Ok(cap) => cap,
+                Err(e) =>
+                {
+                    crate::release_caps(&derived);
+                    crate::release_caps(image.as_slice());
+                    return Err(Failure::failed("chunks-cap", e));
+                }
             };
             *slot = cap;
             *count = if i == 0
@@ -680,6 +795,7 @@ impl Capture
         let n = grants.len().min(DEST_CAPS);
         call_with(
             ctx,
+            "chunks",
             words.get(..REQUEST_WORDS.saturating_add(n)).unwrap_or(&[]),
             derived.get(..n).unwrap_or(&[]),
             image,
@@ -695,7 +811,7 @@ impl Capture
         ctx: &Context,
         target: &Target,
         data: &mut Grants<'_>,
-    ) -> Result<(), u64>
+    ) -> Result<(), Failure>
     {
         let mut stalled = 0u32;
         while stalled < CAPTURE_STALL_PAUSES
@@ -759,21 +875,21 @@ impl Capture
 
 /// The mapped pages of the space `thread` executes in, below `top`, the top
 /// of the user half.
-fn list(thread: u64, top: u64) -> Result<Listing, u64>
+fn list(thread: u64, top: u64) -> Result<Listing, Failure>
 {
     let mut listing = Listing::default();
     let mut page = Vec::new();
     page.try_reserve_exact(usize::try_from(MAX_PAGE_RUNS).unwrap_or(1))
-        .map_err(|_| procmgr_errors::OUT_OF_MEMORY)?;
+        .map_err(|_| Failure::oom("listing-heap"))?;
     page.resize(page.capacity(), PageRun::default());
     let mut start = 0;
     loop
     {
-        let (n, resume) =
-            syscall::thread_list_pages(thread, start, &mut page).map_err(target_code)?;
+        let (n, resume) = syscall::thread_list_pages(thread, start, &mut page)
+            .map_err(|e| target_failure("listing", e))?;
         listing
             .push(page.get(..n).unwrap_or_default())
-            .map_err(runs_code)?;
+            .map_err(|_| Failure::oom("listing-heap"))?;
         // The listing is complete at the top of the user half; a call that
         // did not move on would loop.
         if resume >= top || resume <= start
@@ -794,7 +910,7 @@ fn copy(
     first: u64,
     data: &Grants<'_>,
     window: &mut Window,
-) -> Result<Vec<u64>, u64>
+) -> Result<Vec<u64>, Failure>
 {
     let mut failed = Vec::new();
     let mut dst = first;
@@ -816,10 +932,10 @@ fn copy(
                 {
                     failed
                         .try_reserve(1)
-                        .map_err(|_| procmgr_errors::OUT_OF_MEMORY)?;
+                        .map_err(|_| Failure::oom("copy-heap"))?;
                     failed.push(va);
                 }
-                Err(e) => return Err(target_code(e)),
+                Err(e) => return Err(target_failure("copy", e)),
             }
         }
     }
@@ -871,11 +987,11 @@ impl Threads
 ///
 /// # Errors
 /// `OUT_OF_MEMORY` when procmgr's heap refuses the states.
-fn read_threads(target: &Target) -> Result<Threads, u64>
+fn read_threads(target: &Target) -> Result<Threads, Failure>
 {
     let mut out = Vec::new();
     out.try_reserve_exact(target.registered.len().saturating_add(1))
-        .map_err(|_| procmgr_errors::OUT_OF_MEMORY)?;
+        .map_err(|_| Failure::oom("threads-heap"))?;
     let all = core::iter::once((0, target.thread.cap()))
         .chain(target.registered.iter().map(|t| (t.index, t.cap.cap())));
     for (index, cap) in all
@@ -905,7 +1021,7 @@ fn read_threads(target: &Target) -> Result<Threads, u64>
 ///
 /// # Errors
 /// `OUT_OF_MEMORY` when procmgr's heap refuses the image.
-fn read_ext(cap: u64) -> Result<Vec<u8>, u64>
+fn read_ext(cap: u64) -> Result<Vec<u8>, Failure>
 {
     let mut image = Vec::new();
     let mut chunk = [0u8; MAX_THREAD_MEM_COPY];
@@ -928,7 +1044,7 @@ fn read_ext(cap: u64) -> Result<Vec<u8>, u64>
         }
         image
             .try_reserve(part.len())
-            .map_err(|_| procmgr_errors::OUT_OF_MEMORY)?;
+            .map_err(|_| Failure::oom("threads-heap"))?;
         image.extend_from_slice(part);
         if u64::try_from(image.len()).is_ok_and(|len| len >= size)
         {
@@ -948,7 +1064,7 @@ struct Hold
 impl Hold
 {
     /// Hold the space `aspace` names.
-    fn take(aspace: u64) -> Result<Self, u64>
+    fn take(aspace: u64) -> Result<Self, Failure>
     {
         match syscall::aspace_hold(aspace)
         {
@@ -957,9 +1073,9 @@ impl Hold
                 if e == SyscallError::InvalidState as i64
                     || e == SyscallError::Interrupted as i64 =>
             {
-                Err(procmgr_errors::SPACE_HELD)
+                Err(Failure::code(procmgr_errors::SPACE_HELD, "hold"))
             }
-            Err(e) => Err(target_code(e)),
+            Err(e) => Err(target_failure("hold", e)),
         }
     }
 }
@@ -984,20 +1100,20 @@ struct Account
 impl Account
 {
     /// Call the account with `msg`, waiting at most
-    /// [`ACCOUNT_CALL_TIMEOUT_MS`].
-    fn call(&self, msg: &IpcMessage) -> Result<IpcMessage, u64>
+    /// [`ACCOUNT_CALL_TIMEOUT_MS`]; the call's error when it fails or the
+    /// bound passes.
+    fn call(&self, msg: &IpcMessage) -> Result<IpcMessage, i64>
     {
         bounded_call(self.cap, msg, self.ipc_buf)
     }
 }
 
-/// Call `cap` with `msg`, waiting at most [`ACCOUNT_CALL_TIMEOUT_MS`];
-/// `OUT_OF_MEMORY` when the call fails or the bound passes.
-fn bounded_call(cap: u64, msg: &IpcMessage, ipc_buf: *mut u64) -> Result<IpcMessage, u64>
+/// Call `cap` with `msg`, waiting at most [`ACCOUNT_CALL_TIMEOUT_MS`]; the
+/// call's error when it fails or the bound passes.
+fn bounded_call(cap: u64, msg: &IpcMessage, ipc_buf: *mut u64) -> Result<IpcMessage, i64>
 {
     // SAFETY: `ipc_buf` is the calling worker's registered IPC buffer.
     unsafe { ipc::ipc_call_timeout(cap, msg, ipc_buf, ACCOUNT_CALL_TIMEOUT_MS) }
-        .map_err(|_| procmgr_errors::OUT_OF_MEMORY)
 }
 
 /// One grant of the account: its Memory cap in procmgr's `CSpace`, 0 once
@@ -1042,7 +1158,7 @@ impl<'a> Grants<'a>
     /// `OUT_OF_MEMORY` when a call fails, memmgr refuses a request otherwise, a
     /// grant's cap does not cover the pages its reply names, or the grants would
     /// be more than one seal names.
-    fn cover(&mut self, pages: u64) -> Result<(), u64>
+    fn cover(&mut self, pages: u64) -> Result<(), Failure>
     {
         while self.pages < pages
         {
@@ -1050,25 +1166,43 @@ impl<'a> Grants<'a>
             let msg = IpcMessage::builder(memmgr_labels::REQUEST_MEMORY_CAPS)
                 .word(0, want)
                 .build();
-            let reply = self.account.call(&msg)?;
+            let reply = self
+                .account
+                .call(&msg)
+                .map_err(|e| Failure::failed("grant", e))?;
             if reply.label != memmgr_errors::SUCCESS
             {
                 crate::release_caps(reply.caps());
-                return Err(process_table::memmgr_refusal(reply.label));
+                return Err(Failure {
+                    code: process_table::memmgr_refusal(reply.label),
+                    step: "grant",
+                    cause: Cause::Label(reply.label),
+                });
             }
             let Some((counts, regions)) = ipc::memmgr_grant_layout(&reply)
             else
             {
                 crate::release_caps(reply.caps());
-                return Err(procmgr_errors::OUT_OF_MEMORY);
+                return Err(Failure::oom("grant-reply"));
             };
-            if reply.caps().len() != regions.len() || self.list.try_reserve(regions.len()).is_err()
+            let refused = if reply.caps().len() == regions.len()
+            {
+                self.list
+                    .try_reserve(regions.len())
+                    .is_err()
+                    .then_some("grant-heap")
+            }
+            else
+            {
+                Some("grant-reply")
+            };
+            if let Some(step) = refused
             {
                 // The grants of a reply that is not kept go back at once:
                 // none of them is in `list` for `Drop` to return.
                 crate::release_caps(reply.caps());
                 release_regions(self.account, regions.iter().copied());
-                return Err(procmgr_errors::OUT_OF_MEMORY);
+                return Err(Failure::oom(step));
             }
             let mut whole = true;
             for ((&cap, &count), &region) in reply.caps().iter().zip(counts).zip(regions)
@@ -1083,9 +1217,13 @@ impl<'a> Grants<'a>
                 });
                 self.pages = self.pages.saturating_add(count);
             }
-            if !whole || self.list.len() as u64 > memmgr_labels::SEAL_OBJECT_MAX_GRANTS
+            if !whole
             {
-                return Err(procmgr_errors::OUT_OF_MEMORY);
+                return Err(Failure::oom("grant-size"));
+            }
+            if self.list.len() as u64 > memmgr_labels::SEAL_OBJECT_MAX_GRANTS
+            {
+                return Err(Failure::oom("grant-count"));
             }
         }
         Ok(())
@@ -1237,9 +1375,9 @@ struct Window
 
 impl Window
 {
-    fn new(self_aspace: u64) -> Result<Self, u64>
+    fn new(self_aspace: u64) -> Result<Self, Failure>
     {
-        let range = reserve_pages(WINDOW_PAGES).map_err(|_| procmgr_errors::OUT_OF_MEMORY)?;
+        let range = reserve_pages(WINDOW_PAGES).map_err(|_| Failure::oom("window-reserve"))?;
         Ok(Self {
             range: Some(range),
             self_aspace,
@@ -1255,7 +1393,7 @@ impl Window
     /// The address in the window of data page `index` of `data`, mapping
     /// the pages of its grant from it, up to the window's size, when they are
     /// not mapped.
-    fn page(&mut self, data: &Grants<'_>, index: u64) -> Result<*mut u8, u64>
+    fn page(&mut self, data: &Grants<'_>, index: u64) -> Result<*mut u8, Failure>
     {
         if let Some((first, count)) = self.mapped
             && index >= first
@@ -1265,7 +1403,7 @@ impl Window
             return Ok(self.va().saturating_add(offset) as *mut u8);
         }
         self.unmap()?;
-        let (grant, offset) = data.locate(index).ok_or(procmgr_errors::OUT_OF_MEMORY)?;
+        let (grant, offset) = data.locate(index).ok_or(Failure::oom("window-page"))?;
         let count = grant.pages.saturating_sub(offset).min(WINDOW_PAGES);
         // Recorded before the map, which can fail with pages before the
         // failing one mapped: `unmap` then covers them, and a window that
@@ -1284,24 +1422,24 @@ impl Window
                 syscall::MAP_WRITABLE,
             )
         };
-        if map.is_err()
+        if let Err(e) = map
         {
             let _ = self.unmap();
-            return Err(procmgr_errors::OUT_OF_MEMORY);
+            return Err(Failure::failed("window-map", e));
         }
         Ok(self.va() as *mut u8)
     }
 
     /// Unmap the window's pages, so a grant mapped through it passes memmgr's
     /// quiescence check.
-    fn unmap(&mut self) -> Result<(), u64>
+    fn unmap(&mut self) -> Result<(), Failure>
     {
         if let Some((_, count)) = self.mapped
         {
             // SAFETY: the span is the window's own reservation, whose pages
             // hold no Rust object.
             unsafe { syscall::mem_unmap(self.self_aspace, self.va(), count) }
-                .map_err(|_| procmgr_errors::OUT_OF_MEMORY)?;
+                .map_err(|e| Failure::failed("window-unmap", e))?;
             self.mapped = None;
         }
         Ok(())
@@ -1340,10 +1478,10 @@ fn write_layout(
     head: &Grants<'_>,
     layout: &Layout,
     about: &About<'_>,
-) -> Result<(), u64>
+) -> Result<(), Failure>
 {
     let pages = head.pages;
-    let range = reserve_pages(pages).map_err(|_| procmgr_errors::OUT_OF_MEMORY)?;
+    let range = reserve_pages(pages).map_err(|_| Failure::oom("layout-reserve"))?;
     let va = range.va_start();
     let mut mapped = 0u64;
     let mut result = Ok(());
@@ -1362,9 +1500,9 @@ fn write_layout(
                 syscall::MAP_WRITABLE,
             )
         };
-        if map.is_err()
+        if let Err(e) = map
         {
-            result = Err(procmgr_errors::OUT_OF_MEMORY);
+            result = Err(Failure::failed("layout-map", e));
             break;
         }
         mapped = mapped.saturating_add(grant.pages);
@@ -1378,13 +1516,10 @@ fn write_layout(
         result = encode(bytes, layout, about);
     }
     // SAFETY: the span is this reservation, and the slice over it has ended.
-    if unsafe { syscall::mem_unmap(self_aspace, va, pages) }.is_ok()
+    match unsafe { syscall::mem_unmap(self_aspace, va, pages) }
     {
-        unreserve_pages(range);
-    }
-    else
-    {
-        result = Err(procmgr_errors::OUT_OF_MEMORY);
+        Ok(()) => unreserve_pages(range),
+        Err(e) => result = Err(Failure::failed("layout-unmap", e)),
     }
     result
 }
@@ -1392,7 +1527,7 @@ fn write_layout(
 /// Encode `layout`, with what `about` says, at the start of `bytes`: the
 /// header, the regions, the runs, the thread records, then a checkpoint's
 /// section.
-fn encode(bytes: &mut [u8], layout: &Layout, about: &About<'_>) -> Result<(), u64>
+fn encode(bytes: &mut [u8], layout: &Layout, about: &About<'_>) -> Result<(), Failure>
 {
     let image = about.image;
     let mut flags = if layout.complete
@@ -1424,35 +1559,35 @@ fn encode(bytes: &mut [u8], layout: &Layout, about: &About<'_>) -> Result<(), u6
         }),
         load_bias: about.load_bias,
         thread_count: about.threads.0.len() as u64,
-        thread_bytes: about.threads.bytes().ok_or(procmgr_errors::OUT_OF_MEMORY)?,
+        thread_bytes: about.threads.bytes().ok_or(Failure::oom("layout-encode"))?,
     };
-    header.encode(bytes).ok_or(procmgr_errors::OUT_OF_MEMORY)?;
+    header.encode(bytes).ok_or(Failure::oom("layout-encode"))?;
     for (i, region) in layout.regions.iter().enumerate()
     {
         region
             .encode(bytes, i)
-            .ok_or(procmgr_errors::OUT_OF_MEMORY)?;
+            .ok_or(Failure::oom("layout-encode"))?;
     }
     for (i, run) in layout.runs.iter().enumerate()
     {
         run.encode(bytes, regions, i)
-            .ok_or(procmgr_errors::OUT_OF_MEMORY)?;
+            .ok_or(Failure::oom("layout-encode"))?;
     }
     let mut at = threads_offset(regions.saturating_add(layout.runs.len() as u64))
-        .ok_or(procmgr_errors::OUT_OF_MEMORY)?;
+        .ok_or(Failure::oom("layout-encode"))?;
     for thread in &about.threads.0
     {
         at = thread
             .record()
             .encode(bytes, at)
-            .ok_or(procmgr_errors::OUT_OF_MEMORY)?;
+            .ok_or(Failure::oom("layout-encode"))?;
     }
     // The section follows the thread records (`procmgr_snapshot::checkpoint_offset`).
     if let Some(section) = about.checkpoint
     {
         section
             .encode(bytes, at)
-            .ok_or(procmgr_errors::OUT_OF_MEMORY)?;
+            .ok_or(Failure::oom("layout-encode"))?;
     }
     Ok(())
 }
@@ -1461,12 +1596,16 @@ fn encode(bytes: &mut [u8], layout: &Layout, about: &About<'_>) -> Result<(), u6
 /// account (`memmgr_labels::SEAL_OBJECT`), and return its handle and pages.
 /// procmgr's caps are deleted first, so the frames pass memmgr's quiescence
 /// check; a seal that fails returns the grants to the account.
-fn seal(account: &Account, mut head: Grants<'_>, mut data: Grants<'_>) -> Result<(u64, u64), u64>
+fn seal(
+    account: &Account,
+    mut head: Grants<'_>,
+    mut data: Grants<'_>,
+) -> Result<(u64, u64), Failure>
 {
     let count = head.list.len().saturating_add(data.list.len());
     if count as u64 > memmgr_labels::SEAL_OBJECT_MAX_GRANTS
     {
-        return Err(procmgr_errors::OUT_OF_MEMORY);
+        return Err(Failure::oom("seal-count"));
     }
     let mut msg = IpcMessage::builder(memmgr_labels::SEAL_OBJECT).word(0, count as u64);
     for (i, grant) in head.list.iter_mut().chain(&mut data.list).enumerate()
@@ -1478,11 +1617,13 @@ fn seal(account: &Account, mut head: Grants<'_>, mut data: Grants<'_>) -> Result
         // `i` is below `count`, at most `SEAL_OBJECT_MAX_GRANTS`.
         msg = msg.word(i.saturating_add(1), grant.region);
     }
-    let reply = account.call(&msg.build())?;
+    let reply = account
+        .call(&msg.build())
+        .map_err(|e| Failure::failed("seal", e))?;
     if reply.label != memmgr_errors::SUCCESS
     {
         crate::release_caps(reply.caps());
-        return Err(procmgr_errors::OUT_OF_MEMORY);
+        return Err(Failure::refused("seal", reply.label));
     }
     // The grants are the object's now, and their ids name nothing.
     head.list.clear();
@@ -1493,7 +1634,7 @@ fn seal(account: &Account, mut head: Grants<'_>, mut data: Grants<'_>) -> Result
         ref caps =>
         {
             crate::release_caps(caps);
-            Err(procmgr_errors::OUT_OF_MEMORY)
+            Err(Failure::oom("seal-reply"))
         }
     }
 }
@@ -1506,12 +1647,12 @@ fn seal(account: &Account, mut head: Grants<'_>, mut data: Grants<'_>) -> Result
 /// `NOT_RESTORABLE` when memmgr refuses the mark: the account is not a SEND
 /// on memmgr's endpoint naming the record that sealed the object;
 /// `OUT_OF_MEMORY` when a copy cannot be derived or the call fails.
-fn mark_checkpoint(ctx: &Context, handle: u64, account: u64) -> Result<(), u64>
+fn mark_checkpoint(ctx: &Context, handle: u64, account: u64) -> Result<(), Failure>
 {
     let copy = |cap| {
         syscall::cap_derive(cap, syscall::RIGHTS_EP_SEND)
             .map(CapGuard::new)
-            .map_err(|_| procmgr_errors::OUT_OF_MEMORY)
+            .map_err(|e| Failure::failed("mark-cap", e))
     };
     let (handle, account) = (copy(handle)?, copy(account)?);
     let msg = IpcMessage::builder(memmgr_labels::MARK_CHECKPOINT)
@@ -1525,16 +1666,15 @@ fn mark_checkpoint(ctx: &Context, handle: u64, account: u64) -> Result<(), u64>
     // slot holds another cap by now (docs/capability-model.md), and one a
     // failed call or a refused transfer left procmgr's is freed.
     drop((handle, account));
-    let Ok(reply) = reply
-    else
-    {
-        return Err(procmgr_errors::OUT_OF_MEMORY);
-    };
+    let reply = reply.map_err(|e| Failure::failed("mark", e))?;
     match reply.label
     {
         memmgr_errors::SUCCESS => Ok(()),
-        memmgr_errors::INVALID_ARGUMENT => Err(procmgr_errors::NOT_RESTORABLE),
-        _ => Err(procmgr_errors::OUT_OF_MEMORY),
+        memmgr_errors::INVALID_ARGUMENT =>
+        {
+            Err(Failure::code(procmgr_errors::NOT_RESTORABLE, "mark"))
+        }
+        label => Err(Failure::refused("mark", label)),
     }
 }
 

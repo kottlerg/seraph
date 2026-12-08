@@ -60,18 +60,31 @@ fn creation_once(ctx: &TestContext, entries: u64) -> Result<Measured, &'static s
         .div_ceil(PAGE_SIZE)
         .saturating_add(PIECE_MARGIN_PAGES);
     let piece = Piece::split(ctx, pages)?;
-    let m = latency::measure_call(
+    let measured = latency::measure_call(
         ctx,
         Call::CreateEventQueue {
             memory: piece.cap,
             capacity,
             observers: nodes,
         },
-    )?;
+    );
+    // The worker may have created the queue even when the measure failed:
+    // delete it whatever the outcome, so the piece merges back whole.
+    let deleted = match latency::worker_results()
+        .map(|r| r.0)
+        .filter(|&r| r != u64::MAX)
+    {
+        Some(created) =>
+        {
+            cap_delete(created).map_err(|_| "creation_windows: delete the queue failed")
+        }
+        None => Ok(()),
+    };
+    let m = measured?;
+    deleted?;
     if m.result == u64::MAX
     {
         return Err("creation_windows: the rig's creation failed");
     }
-    cap_delete(m.result).map_err(|_| "creation_windows: delete the queue failed")?;
     Ok(m)
 }

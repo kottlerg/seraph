@@ -777,6 +777,21 @@ mod tests
             .collect()
     }
 
+    /// The asm instructions of a source line's code, in order: each literal
+    /// split at its `\n` and `;` separators, each trimmed, the empty ones
+    /// dropped.
+    fn instructions(line: &str) -> Vec<String>
+    {
+        code(line)
+            .split('"')
+            .skip(1)
+            .step_by(2)
+            .flat_map(|s| s.split("\\n").flat_map(|i| i.split(';')))
+            .map(|i| i.trim().to_owned())
+            .filter(|i| !i.is_empty())
+            .collect()
+    }
+
     /// The returns to user mode in `src`: asm lines that are one of
     /// `mnemonics`, less those whose comment marks them as not a return to
     /// user mode (`late_tick:`); and the uses of the store fragment.
@@ -868,6 +883,15 @@ mod tests
     /// register, the 64-bit one and each of its parts.
     const X86_RAX: [&str; 5] = ["rax", "eax", "ax", "al", "ah"];
 
+    /// The x86-64 mnemonics the walk can read: each writes no register but
+    /// its first operand, and the first four not even that. Any other
+    /// mnemonic may write `rax` implicitly (`cpuid`, `rdmsr`, `cdqe`,
+    /// `lodsq`, `xchg`, a call, ...), so the walk counts it as a write.
+    const X86_EXPLICIT: [&str; 18] = [
+        "cmp", "test", "push", "nop", "mov", "movzx", "movsx", "lea", "add", "sub", "and", "or",
+        "xor", "pop", "shl", "shr", "inc", "dec",
+    ];
+
     /// Whether `insn` (one asm instruction, trimmed) writes `reg`, or may: a
     /// write to the register as the first operand, an instruction that writes
     /// it implicitly, a call, or anything the walk cannot read.
@@ -877,17 +901,20 @@ mod tests
         let first = operands.split(',').next().unwrap_or("").trim();
         if reg == "eax"
         {
-            let implicit = [
-                "cpuid", "rdmsr", "rdtsc", "rdtscp", "xchg", "cmpxchg", "mul", "div", "imul",
-                "idiv", "cdq", "cqo", "lodsq", "rdpid", "call", "syscall", "xgetbv", "rdpkru",
-            ];
-            if implicit.contains(&mnemonic)
+            // Control and fence instructions write no general register.
+            let control = mnemonic.starts_with('j')
+                || ["cli", "sti", "swapgs", "lfence", "mfence", "sfence", "verw"]
+                    .contains(&mnemonic);
+            if control
+            {
+                return false;
+            }
+            if !X86_EXPLICIT.contains(&mnemonic)
             {
                 return true;
             }
-            let reads_only = mnemonic == "cmp" || mnemonic == "test" || mnemonic == "push";
-            let control = mnemonic.starts_with('j') || mnemonic == "cli" || mnemonic == "sti";
-            return !reads_only && !control && X86_RAX.contains(&first);
+            let reads_only = X86_EXPLICIT[..4].contains(&mnemonic);
+            return !reads_only && X86_RAX.contains(&first);
         }
         if mnemonic == "call" || mnemonic == "jal" || mnemonic == "jalr"
         {
@@ -930,15 +957,15 @@ mod tests
                 {
                     continue;
                 }
-                let insns = literals(lines[back]);
-                if insns.is_empty()
+                let insns = instructions(lines[back]);
+                if literals(lines[back]).is_empty()
                 {
                     return Err(format!(
                         "line {}: the walk from the store met code it cannot read: {prev}",
                         back + 1
                     ));
                 }
-                if let Some(insn) = insns.iter().rev().find(|i| !i.is_empty())
+                for insn in insns.iter().rev()
                 {
                     if insn.ends_with(':')
                     {
@@ -956,6 +983,10 @@ mod tests
                             back + 1
                         ));
                     }
+                }
+                if found.is_some()
+                {
+                    break;
                 }
             }
             loads.push(found.ok_or_else(|| format!("line {}: no load before the store", at + 1))?);
@@ -991,43 +1022,52 @@ mod tests
     #[test]
     fn every_resume_pc_store_stores_the_frames_resume_pc()
     {
-        let x86 = |name: &str| {
-            kernel_sources()
-                .into_iter()
-                .find(|(p, _)| p == name)
-                .map(|(_, s)| s)
-                .expect("an x86-64 entry source")
+        // Every source under each architecture's directory is checked, and
+        // the sites checked are all the stores the count test counts, so a
+        // store added in any file is value-checked too.
+        let sites_under = |prefix: &str, is_load: &dyn Fn(&str, &str) -> bool| {
+            let mut sites = 0;
+            for (path, src) in kernel_sources()
+            {
+                if path.starts_with(prefix)
+                {
+                    let loads = resume_pc_loads(&src, |i| is_load(&path, i)).expect(&path);
+                    sites += loads.len();
+                }
+            }
+            sites
         };
-        let mut x86_sites = 0;
-        for name in [
-            "arch/x86_64/syscall.rs",
-            "arch/x86_64/idt.rs",
-            "arch/x86_64/context.rs",
-        ]
-        {
-            let loads = resume_pc_loads(&x86(name), x86_rip_load).expect(name);
-            x86_sites += loads.len();
-        }
-        assert_eq!(x86_sites, 5);
+        let (x86, _) = count_under("arch/x86_64/", &["iretq", "sysretq"]);
+        assert_eq!(sites_under("arch/x86_64/", &|_, i| x86_rip_load(i)), x86.2);
+        // The SSE completion's frame holds the interrupted `sepc` at 256.
+        let riscv_load = |path: &str, i: &str| {
+            if path == "arch/riscv64/sse.rs"
+            {
+                i == "ld t1, 256(sp)"
+            }
+            else
+            {
+                riscv_sepc_load(i)
+            }
+        };
+        let (riscv, _) = count_under("arch/riscv64/", &["sret"]);
+        assert_eq!(sites_under("arch/riscv64/", &riscv_load), riscv.2);
 
-        let src = x86("arch/riscv64/interrupts.rs");
+        let src = kernel_sources()
+            .into_iter()
+            .find(|(p, _)| p == "arch/riscv64/interrupts.rs")
+            .map(|(_, s)| s)
+            .expect("the riscv64 trap source");
         let loads = resume_pc_loads(&src, riscv_sepc_load).expect("riscv64 interrupts.rs");
         assert_eq!(loads.len(), 1);
         let dispatch = src
             .lines()
-            .position(|l| literals(l).iter().any(|i| i == "call {syscall}"))
+            .position(|l| instructions(l).iter().any(|i| i == "call {syscall}"))
             .expect("the syscall dispatch call");
         assert!(
             dispatch < loads[0],
             "the trap exit loads sepc before the syscall's step"
         );
-        let loads = resume_pc_loads(&x86("arch/riscv64/context.rs"), riscv_sepc_load)
-            .expect("riscv64 context.rs");
-        assert_eq!(loads.len(), 1);
-        // The SSE completion's frame holds the interrupted `sepc` at 256.
-        let loads = resume_pc_loads(&x86("arch/riscv64/sse.rs"), |i| i == "ld t1, 256(sp)")
-            .expect("riscv64 sse.rs");
-        assert_eq!(loads.len(), 1);
     }
 
     // Defect guarded: a value check that passes a wrong store. Each form of
@@ -1048,6 +1088,12 @@ mod tests
             "\"mov rax, [rsp + 128]\",\nuser_resume_store_asm!(\"eax\"),",
             // A label a jump could reach between.
             "\"mov rax, [rsp + 120]\",\n\"1:\",\nuser_resume_store_asm!(\"eax\"),",
+            // A clobber in an earlier literal of a line.
+            "\"mov rax, [rsp + 120]\",\n\"rdmsr\", \"lfence\",\nuser_resume_store_asm!(\"eax\"),",
+            // A clobber earlier in a literal of several instructions.
+            "\"mov rax, [rsp + 120]\",\n\"cdqe\\n nop\",\nuser_resume_store_asm!(\"eax\"),",
+            // An implicit writer the walk does not know.
+            "\"mov rax, [rsp + 120]\",\n\"lodsd\",\nuser_resume_store_asm!(\"eax\"),",
         ]
         {
             assert!(resume_pc_loads(bad, x86_rip_load).is_err(), "{bad}");

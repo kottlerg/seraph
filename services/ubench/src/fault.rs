@@ -200,11 +200,13 @@ const fn chunk_va(base: u64, chunk: u64) -> u64
 
 /// Reserve VA for `chunks` chunks and return its base, which `reserve_pages`
 /// places 64 KiB-aligned for a range of whole chunks: memmgr carves a
-/// whole-chunk grant at a 64 KiB-aligned frame, and the kernel maps a chunk as
-/// one translation where the architecture has one (a riscv64 Svnapot group)
-/// only when its address is aligned too (core/kernel/docs/memory-internals.md
-/// § NAPOT Contiguity (RISC-V)), so a grant row measures that one map in every
-/// boot. The reservation is never given back: ubench exits after its rows.
+/// whole-chunk grant at a 64 KiB-aligned frame where its pool allows
+/// (docs/userspace-memory-model.md § Page Reservations, Placement), and the
+/// kernel maps a chunk as one translation where the architecture has one (a
+/// riscv64 Svnapot group) only when its address is aligned too
+/// (core/kernel/docs/memory-internals.md § NAPOT Contiguity (RISC-V)), so a
+/// grant row measures that one map in every boot whose pool allows it. The
+/// reservation is never given back: ubench exits after its rows.
 fn reserve_chunks(chunks: u64) -> Result<u64, String>
 {
     let reservation = reserve_pages(chunks.saturating_mul(CHUNK_PAGES))

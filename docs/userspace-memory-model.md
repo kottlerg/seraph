@@ -196,12 +196,18 @@ the process via the page-reservation allocator inside `std::sys::seraph`.
   (`process_layout::reservation_align`), so each whole chunk of it
   counted from its start is an aligned window, the size of a riscv64
   Svnapot group: a Memory cap of whole chunks, which memmgr carves at a
-  64 KiB-aligned frame ([memmgr Memory Pool § Free-Pool Data
-  Structure](../services/memmgr/docs/memory-pool.md#free-pool-data-structure),
-  Chunk alignment), or a size-aligned MMIO window maps there as one
+  64 KiB-aligned frame where its pool allows, or a size-aligned MMIO window maps there as one
   Svnapot translation a chunk with no rule at the caller ([Memory
   Subsystem Internals § NAPOT Contiguity
   (RISC-V)](../core/kernel/docs/memory-internals.md#napot-contiguity-risc-v)).
+  memmgr carves a best-fit request of whole chunks at a 64 KiB-aligned
+  frame unless neither the best-fit run nor the run best fit finds for the
+  request and one chunk less a page holds the request past such a frame, or
+  its arena has no free slot for the pages split off below it; the request
+  is then carved at the best-fit run's base
+  ([memmgr Memory Pool § Free-Pool Data
+  Structure](../services/memmgr/docs/memory-pool.md#free-pool-data-structure),
+  Chunk alignment).
   The maintainer decided on this default, which applies on both
   architectures, at the cost of four bits of ASLR on each such range
   ([Growth Zones](#growth-zones)). A reservation no free run holds aligned
@@ -228,13 +234,10 @@ the process via the page-reservation allocator inside `std::sys::seraph`.
   memmgr's per-CPU cache refill prefers, among the runs its best fit
   offers, one from which its chunk runs start 64 KiB-aligned, so a chunk
   backed from a cache is often congruent but not always. A chunk backed from
-  the pool, when the cache is empty, is carved at a 64 KiB-aligned frame as
-  best fit carves every whole chunk, unless neither the best-fit run nor the
-  run best fit finds for one chunk less a page more holds an aligned
-  stretch, or memmgr's arena has no free slot for the pages below it
-  ([memmgr Memory Pool § Free-Pool Data
-  Structure](../services/memmgr/docs/memory-pool.md#free-pool-data-structure),
-  [§ Per-CPU caches](../services/memmgr/docs/memory-pool.md#per-cpu-caches)).
+  the pool, when the cache is empty, is carved as best fit carves every
+  request of whole chunks, at a 64 KiB-aligned frame but in the pool states
+  the Placement item above names
+  ([§ Per-CPU caches](../services/memmgr/docs/memory-pool.md#per-cpu-caches)).
   A 2 MiB-aligned window lying whole in a region is backed from one 2 MiB-aligned
   run when its first fault comes at `NORMAL` with no chunk of it backed, and
   the kernel maps it as one large leaf once its process has faulted every chunk

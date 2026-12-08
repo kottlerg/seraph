@@ -25,7 +25,10 @@
 //!   is the host's, the rest the guest's.
 //! - **Kernel mode** anywhere else: all of it is the guest's.
 //!
-//! So the host part never holds guest time with interrupts masked. The record is
+//! So the host part holds no guest time with interrupts masked, apart from the
+//! handler of an NMI (x86-64) or SSE event (riscv64) taken in the idle halt,
+//! which leaves the stamp in place (core/kernel/docs/scheduler.md § Late
+//! Ticks). The record is
 //! a ring of [`LATE_TICK_RING`] entries in the CPU's `CpuDiag`, written by
 //! the CPU's own tick and read by `SYS_SYSTEM_INFO(LateTicks)` on the same CPU
 //! ([`query`]), both with interrupts masked, so neither interleaves with the
@@ -301,9 +304,11 @@ pub struct LateTickSlot
 
 /// One CPU's late-tick state, a field of its `CpuDiag`: the deadline its
 /// timer is armed for, the idle halt's stamp, and the ring. Every field is
-/// written by this CPU alone with interrupts masked (its tick, its idle loop,
-/// its other interrupts' entry), and the ring is read only by a syscall on this
-/// CPU, also with interrupts masked, so Relaxed loads and stores suffice. Zero
+/// written by this CPU alone (its tick, its idle loop, its other interrupts'
+/// entry), with interrupts masked apart from the idle loop's clear of the
+/// stamp once its halt returns, which a tick can interrupt: both writers then
+/// store 0. The ring is read only by a syscall on this CPU, with interrupts
+/// masked, so Relaxed loads and stores suffice. Zero
 /// is every field's initial value: no deadline armed, no halt, no record.
 pub struct LateTicks
 {

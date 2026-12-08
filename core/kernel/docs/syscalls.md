@@ -4308,8 +4308,9 @@ pub enum SystemInfoType
     /// period or more past its deadline: the deadline in microseconds on the
     /// ElapsedUs clock, the tick's lateness in microseconds, and the part of
     /// the lateness that was the host's (a hold of the vCPU, or firmware time
-    /// on bare metal), which never includes time the kernel ran with
-    /// interrupts masked (scheduler.md § Late Ticks). LATE_TICKS_NEXT (0)
+    /// on bare metal), which includes no time the kernel ran with interrupts
+    /// masked beyond the handler of an NMI or SSE event taken in the idle halt
+    /// (scheduler.md § Late Ticks). LATE_TICKS_NEXT (0)
     /// moves the cursor to the next record and returns its deadline, never 0,
     /// or 0 when no record follows; records the ring overwrote before the
     /// cursor reached them are skipped and counted. LATE_TICKS_SPAN (1)

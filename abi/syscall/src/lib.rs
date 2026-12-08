@@ -2443,7 +2443,8 @@ pub enum SystemInfoType
     /// its deadline: the deadline in microseconds on the `ElapsedUs` clock, the
     /// tick's lateness in microseconds, and the part of the lateness that was
     /// the host's (a hold of the vCPU, or firmware time on bare metal), which
-    /// never includes time the kernel ran with interrupts masked. Which ticks
+    /// includes no time the kernel ran with interrupts masked beyond the
+    /// handler of an NMI or SSE event taken in the idle halt. Which ticks
     /// it holds and how it divides their lateness are the timer's
     /// (core/kernel/docs/scheduler.md § Late Ticks). A thread's first call on
     /// a CPU, whatever the word, and a call after its cursor was set on another

@@ -1491,8 +1491,10 @@ lateness is the guest's. What the tick interrupted decides the host part
   interrupt delays is classified as kernel mode.
 - **Kernel mode anywhere else:** none.
 
-So the host part never holds time the kernel ran with interrupts masked. An NMI (x86-64) or SSE
-event (riscv64) taken in user mode returns through a store, so a tick it delays is the guest's; a
+So the host part holds no time the kernel ran with interrupts masked, apart from the handler of an
+NMI (x86-64) or SSE event (riscv64) taken in the idle halt, which leaves the halt's stamp in
+place: microseconds, apart from a watchdog report, which fails the run in any case. An NMI or SSE
+event taken in user mode returns through a store, so a tick it delays is the guest's; a
 spurious interrupt (x86-64 vector 255) stores nothing, and a tick pending at its `iretq` is the
 host's, for the nanoseconds of that delivery. A unit test of `sched::late_tick` counts the
 returns to user mode in each architecture's entry and exit assembly against the store's uses, so
@@ -1512,7 +1514,8 @@ A thread reads its own CPU's ring through `SYS_SYSTEM_INFO(LateTicks)` and a cur
 (`LateTickCursor`), which the thread's first call on a CPU, and a call after its cursor was set
 on another CPU, set at that CPU's next record ([syscalls.md](syscalls.md) § `SYS_SYSTEM_INFO`).
 The tick is the ring's only writer and the call its only reader, both on the CPU with interrupts
-masked. The fast path, a tick on time, is one clock read shared with the timer, two loads and two
+masked. The fast path, a tick on time, is one clock read shared with the timer's re-arm (x86-64
+periodic mode, which re-arms in hardware, reads the TSC for the record alone), two loads and two
 stores; the classification and the write are out of line
 ([hot-path-account.md](hot-path-account.md)).
 

@@ -264,15 +264,17 @@ services/svctest/
         │                      #   inside it at which the host held every CPU (its path, as
         │                      #   logd is not pinned) brings it within the bound, which can
         │                      #   leave a call the host delayed judged, and excuses guest work
-        │                      #   only behind a hold of QEMU's main loop under TCG without
-        │                      #   icount, at most one call in 2 left out (more runs the load
+        │                      #   only where it needs no tick and coincides with a hold of
+        │                      #   QEMU's main loop under TCG without icount, at most the hold's
+        │                      #   length, at most one call in 2 left out (more runs the load
         │                      #   again);
         │                      #   the host holds are each CPU's late-tick record, read by an
         │                      #   RT reader pinned there: the host part of each tick a period
         │                      #   or more late, which holds no time the guest ran with
         │                      #   interrupts masked but an NMI or SSE handler in the idle
         │                      #   halt; a hold that ends in the kernel reads as the guest's,
-        │                      #   and a call that guest work delayed stays judged
+        │                      #   and a call that guest work delayed stays judged but for a
+        │                      #   hold of QEMU's main loop under TCG without icount
         ├── unmount.rs         # vfsd `UNMOUNT`: refusals, busy then forced, stale handles,
         │                      #   fall-through, remount, a mapped page across the unmount,
         │                      #   a killed fs driver, its death's reason from a worker's exit

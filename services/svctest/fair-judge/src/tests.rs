@@ -625,6 +625,37 @@ fn the_probe_cpus_hold_and_another_cpus_at_different_moments_excuse_no_guest_del
     );
 }
 
+// The rule's one limit, the late-tick record's under TCG without icount: a
+// hold of QEMU's main-loop thread delays every vCPU's tick at once, so it
+// reads as a hold of every CPU of the path though the guest ran through it.
+// Guest work that needs no tick and coincides with the hold is excused, at
+// most the hold's length: a call 200 ms past its bound is excused over a
+// 200 ms main-loop hold, and judged over a 199 ms one.
+#[test]
+fn a_tcg_main_loop_hold_reads_as_every_cpus_and_excuses_at_most_its_length()
+{
+    let (all, window) = one_slow_call();
+    let held = |took: Duration| [span(ms(1100), took)];
+    let main_loop = held(ms(200));
+    assert_eq!(
+        path_held(&[&main_loop, &main_loop, &main_loop], all[20]),
+        ms(200)
+    );
+    assert!(matches!(
+        judge_path(&all, &[&main_loop, &main_loop, &main_loop], window),
+        CallVerdict::Judged {
+            judged: 20,
+            within: true,
+            ..
+        }
+    ));
+    let shorter = held(ms(199));
+    assert_eq!(
+        judge_path(&all, &[&shorter, &shorter, &shorter], window),
+        SLOW_CALL_FAILS
+    );
+}
+
 // A shortfall under holds of only some CPUs of the path counts their time as
 // time the probe ran: the rule's safe side puts it down to the kernel.
 #[test]

@@ -16,8 +16,8 @@
 //! span in which the host held the CPU, and it holds no time the guest ran
 //! with interrupts masked.
 //!
-//! A call is excused only by host time that certainly delayed it
-//! ([`path_held`]). Its path is the set of CPUs it may run on from its start
+//! A call is excused only by host time that certainly delayed it, but for the
+//! limit below ([`path_held`]). Its path is the set of CPUs it may run on from its start
 //! to its completion: the probe's CPU alone for a timed call under a witness,
 //! which runs pinned there ([`judge_timed`]), and every CPU for a logd call,
 //! since logd is not pinned and the kernel may serve the call on any CPU
@@ -37,23 +37,27 @@
 //!
 //! The limit is the record's (core/kernel/docs/scheduler.md § Late Ticks).
 //! Under TCG without icount, QEMU's main-loop thread raises every vCPU's timer
-//! interrupt, and a hold of that thread while the vCPUs run makes every CPU's
-//! tick late at once, which each record counts as the host's. Such a hold
-//! reads as a hold of every CPU though the guest ran through it, so the
-//! excuse of a call over it, and the time the shortfall check takes from a
-//! window over it, can hold guest time up to the hold's length. The calls it
-//! so excuses count toward `left_out_share`. Under KVM, and under TCG with
-//! icount, each vCPU's timer is its own thread's, and the limit does not
-//! arise.
+//! interrupt, so a hold of that thread delays every vCPU's tick at once, and
+//! each record counts the lateness as the host's: the hold reads as a hold of
+//! every CPU. For its length no CPU can take a tick, so no tick-driven
+//! preemption happens, and the part of a call's latency inside it that waited
+//! on a tick is the host's. What the rule cannot exclude is guest work that
+//! coincides with the hold and needs no tick, such as logd serving other
+//! callers' requests ahead of the probe's: that guest time can be excused, at
+//! most the hold's length in a call, and the calls so excused count toward
+//! `left_out_share`. The shortfall check can take as much from a window.
+//! Under KVM, and under TCG with icount, each vCPU's timer is its own
+//! thread's, and the limit does not arise.
 //!
 //! The rule under-excuses, and that is its safe side: a pass never rests on
-//! time the guest took. A hold of one CPU of a path while another CPU of it
-//! ran the call excuses nothing, though it may have delayed the call, and
-//! neither does a hold the record does not show. A call fails when host holds
-//! inside it that never cover every CPU of its path at once add up to its
-//! excess over the bound: holds of the probe's CPU and of logd's at different
-//! moments, or several holds of one CPU, each short of the excess. That is a
-//! timing failure in the sense of docs/testing.md § Coverage tiers.
+//! time the guest took, but for the limit above. A hold of one CPU of a path
+//! while another CPU of it ran the call excuses nothing, however long, though
+//! it may have delayed the call, and neither does a hold the record does not
+//! show. A call fails when host holds inside it that never cover every CPU of
+//! its path at once add up to its excess over the bound: a hold of logd's CPU
+//! or of the probe's alone, however long, holds of both at different moments,
+//! or several holds of one CPU. That is a timing failure in the sense of
+//! docs/testing.md § Coverage tiers.
 //!
 //! The calls left out are bounded: at most one in the rules'
 //! `left_out_share` of the calls made, so a pass cannot rest on the few

@@ -22,6 +22,7 @@ pub mod fpu_switch;
 pub(crate) mod hardlockup;
 pub mod hold;
 pub mod idle_wake;
+pub mod late_tick;
 pub mod registry_list;
 pub mod residence;
 pub mod run_limit;
@@ -676,11 +677,12 @@ const fn owed_wake_rule(read: OwedWakeRead, horizon: u64, grace: u64) -> Option<
 }
 
 /// One CPU's diagnostic record, held in the `cpu_count`-sized `CPU_DIAG`
-/// slab: the softlockup watchdog's breadcrumbs and the CPU's idle-halt count.
-/// Each field is written by its own CPU only, which reaches its record through
-/// `PerCpuData::diag` ([`this_cpu_diag`]); the breadcrumbs are read by the
-/// watchdog on another CPU ([`cpu_diag`]), the idle-halt count by this CPU
-/// alone ([`idle_halts_since_mark`]). Diagnostic-only: no field gates the kernel's
+/// slab: the softlockup watchdog's breadcrumbs, the CPU's idle-halt count and
+/// its late-tick record. Each field is written by its own CPU only, which
+/// reaches its record through `PerCpuData::diag` ([`this_cpu_diag`]); the
+/// breadcrumbs are read by the watchdog on another CPU ([`cpu_diag`]), the
+/// idle-halt count and the late-tick record by this CPU alone
+/// ([`idle_halts_since_mark`], [`late_tick::query`]). Diagnostic-only: no field gates the kernel's
 /// control flow.
 pub(crate) struct CpuDiag
 {
@@ -738,6 +740,12 @@ pub(crate) struct CpuDiag
     /// another CPU, and never reported whole: a caller learns only its
     /// difference between two of its own calls.
     idle_halts: core::sync::atomic::AtomicU64,
+    /// This CPU's late-tick record ([`late_tick::LateTicks`]): the deadline
+    /// its timer is armed for, the idle halt's stamp, and the ring of its ticks
+    /// that came a period or more late. Written by this CPU's tick, idle loop
+    /// and interrupt entries with interrupts masked; read by a syscall on this
+    /// CPU only (`SYS_SYSTEM_INFO`'s `LateTicks`, [`late_tick::query`]).
+    late_ticks: late_tick::LateTicks,
 }
 
 /// Base of the `CPU_DIAG` slab: `CPU_COUNT` [`CpuDiag`] records, null until
@@ -3712,6 +3720,9 @@ fn idle_thread_entry(_cpu_id: u64) -> !
             // taken: the interrupt that ends it can switch straight to the
             // thread it woke, which must then read the halt in the count.
             note_idle_halt();
+            // Stamped after the count, with interrupts still masked: the
+            // halt's start for a tick it delays (late_tick module docs).
+            late_tick::note_halt();
             if monitored
             {
                 // SAFETY: interrupts are masked (step 1), the wait's
@@ -3725,6 +3736,8 @@ fn idle_thread_entry(_cpu_id: u64) -> !
             {
                 halt_until_interrupt();
             }
+            // The halt is over: from here a tick is taken in kernel mode.
+            late_tick::end_halt();
         }
 
         // Test mode: no real halt; the primitive is a host-side no-op.
@@ -3853,6 +3866,7 @@ fn idle_tcb(cpu: usize, stack_top: u64) -> ThreadControlBlock
         idle_halts_mark: core::sync::atomic::AtomicU64::new(0),
         fair_ticks_mark_cpu: core::sync::atomic::AtomicU32::new(thread::NO_FAIR_TICKS_MARK),
         fair_ticks_mark: core::sync::atomic::AtomicU64::new(0),
+        late_ticks: late_tick::LateTickCursor::new(),
         magic: thread::TCB_MAGIC,
     }
 }

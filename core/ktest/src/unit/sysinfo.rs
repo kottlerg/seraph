@@ -20,6 +20,9 @@
 //! `FairTicks` is read here across spins of a thread pinned to CPU 0, and
 //! for the same per-thread, per-CPU mark; `integration::fair_wake_behind_callers`
 //! reads it across each round of a pinned sleeper.
+//! `LateTicks` is read here for its words, for the same per-thread, per-CPU
+//! cursor, and across event-queue creations whose masked zeroing makes a tick
+//! late that must be counted as the guest's.
 //! `SchedStages` is read here for the answer each build of the kernel gives;
 //! `bench::thread`'s `context_switch_pair` reports its stage means. `NodeCount`,
 //! `CpuNode` and `NodeDistance` are read, with their refusals, by
@@ -27,16 +30,16 @@
 
 use syscall::{
     MAP_WRITABLE, cap_copy, cap_create_cspace, cap_create_endpoint, cap_create_notification,
-    cap_create_thread, cap_delete, cap_info, fair_ticks, idle_halts, mem_map, mem_unmap,
-    memory_merge, memory_split, notification_send, notification_wait, sched_stages, smt_sibling,
-    speculation_controls, system_info, thread_exit, thread_set_affinity, thread_sleep,
-    thread_yield,
+    cap_create_thread, cap_delete, cap_info, event_queue_create_observed, fair_ticks, idle_halts,
+    late_ticks, mem_map, mem_unmap, memory_merge, memory_split, notification_send,
+    notification_wait, sched_stages, smt_sibling, speculation_controls, system_info, thread_exit,
+    thread_set_affinity, thread_sleep, thread_yield,
 };
 use syscall_abi::{
-    CAP_INFO_MEMORY_AVAILABLE, CAP_INFO_MEMORY_SIZE, KERNEL_VERSION, PAGE_SIZE, RIGHTS_NTF_NOTIFY,
-    SCHED_STAGE_LOCK, SCHED_STAGES_ARM, SCHED_STAGES_RESUMES, SCHED_STAGES_SWITCHES,
-    SPECULATION_VIEW_IN_EFFECT, SPECULATION_VIEW_INPUTS, SPECULATION_VIEW_SELECTED, SyscallError,
-    SystemInfoType,
+    CAP_INFO_MEMORY_AVAILABLE, CAP_INFO_MEMORY_SIZE, KERNEL_VERSION, LATE_TICKS_LOST,
+    LATE_TICKS_NEXT, LATE_TICKS_SPAN, PAGE_SIZE, RIGHTS_NTF_NOTIFY, SCHED_STAGE_LOCK,
+    SCHED_STAGES_ARM, SCHED_STAGES_RESUMES, SCHED_STAGES_SWITCHES, SPECULATION_VIEW_IN_EFFECT,
+    SPECULATION_VIEW_INPUTS, SPECULATION_VIEW_SELECTED, SyscallError, SystemInfoType,
 };
 
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -975,6 +978,224 @@ fn fair_spins() -> Option<u64>
         }
     }
     Some(SPIN_NO_TICK)
+}
+
+/// `system_info(LateTicks)` answers only across two calls of one thread on
+/// one CPU, as `IdleHalts` does: a new thread's first call, and a call after
+/// the thread's previous call ran on another CPU, return `InvalidState` and
+/// set the thread's cursor on the CPU, and the next call there (`system_info`
+/// asks for `LATE_TICKS_NEXT`) answers.
+///
+/// Defect caught: a Thread retype that leaves a cursor naming CPU 0, as zeroed
+/// memory or a dead thread's TCB would (the new thread would read records from
+/// before it existed), or a cursor not tied to its CPU (a moved thread would
+/// read another CPU's ring at its old position).
+pub fn late_ticks_mark_per_thread_and_cpu(ctx: &TestContext) -> TestResult
+{
+    mark_per_thread_and_cpu(ctx, SystemInfoType::LateTicks)
+}
+
+/// Records `late_ticks_words` reads before it stops looking for the end:
+/// one more than the ring holds.
+const LATE_TICKS_DRAIN: u32 = 33;
+
+/// The words of `system_info(LateTicks)` on the cursor's CPU:
+/// `LATE_TICKS_NEXT` reaches 0 once the records written since the cursor was
+/// set are read, `LATE_TICKS_SPAN` after that 0 is `InvalidState`, a word
+/// past `LATE_TICKS_LOST` is `InvalidArgument`, and `LATE_TICKS_LOST`
+/// answers. Every record read on the way is a tick period (1 ms) or more late,
+/// with a host part no larger than its lateness.
+///
+/// Defect caught: a span answered for no record (a reader would take a stale
+/// slot for a late tick), a word past the last accepted, and a record the
+/// kernel wrote with a host part past its lateness or under a period late.
+pub fn late_ticks_words(ctx: &TestContext) -> TestResult
+{
+    let outcome = if run_on(ctx.thread_cap, 0)?
+    {
+        late_ticks_words_on_cpu()
+    }
+    else
+    {
+        Err("sysinfo::late_ticks: the thread never ran on CPU 0")
+    };
+    let _ = thread_set_affinity(ctx.thread_cap, AFFINITY_ANY);
+    outcome
+}
+
+/// `late_ticks_words` on the CPU the calling thread is pinned to.
+fn late_ticks_words_on_cpu() -> TestResult
+{
+    // The first call sets the cursor on this CPU, unless an earlier call of
+    // this thread here did; its value is not read.
+    let _ = late_ticks(LATE_TICKS_NEXT);
+    for _ in 0..LATE_TICKS_DRAIN
+    {
+        match late_ticks(LATE_TICKS_NEXT)
+        {
+            Ok(0) => break,
+            Ok(_) => check_late_tick_span()?,
+            Err(_) => return Err("system_info(LateTicks) NEXT failed on the cursor's CPU"),
+        }
+    }
+    if late_ticks(LATE_TICKS_SPAN) != Err(SyscallError::InvalidState as i64)
+    {
+        return Err("system_info(LateTicks) SPAN answered with no current record");
+    }
+    if late_ticks(LATE_TICKS_LOST + 1) != Err(SyscallError::InvalidArgument as i64)
+    {
+        return Err("system_info(LateTicks) accepted a word past LATE_TICKS_LOST");
+    }
+    if late_ticks(u64::MAX) != Err(SyscallError::InvalidArgument as i64)
+    {
+        return Err("system_info(LateTicks) accepted word u64::MAX");
+    }
+    if late_ticks(LATE_TICKS_LOST).is_err()
+    {
+        return Err("system_info(LateTicks) LOST failed on the cursor's CPU");
+    }
+    Ok(())
+}
+
+/// The lateness and host part of the record `LATE_TICKS_NEXT` last returned.
+fn late_tick_span() -> Result<(u64, u64), &'static str>
+{
+    let span = late_ticks(LATE_TICKS_SPAN)
+        .map_err(|_| "system_info(LateTicks) SPAN failed right after NEXT returned a record")?;
+    Ok((span >> 32, span & u64::from(u32::MAX)))
+}
+
+/// The tick period, in microseconds: the kernel's 1 ms tick.
+const TICK_PERIOD_US: u64 = 1000;
+
+/// Check the record `LATE_TICKS_NEXT` last returned: a period or more late,
+/// with a host part no larger than its lateness.
+fn check_late_tick_span() -> TestResult
+{
+    let (late, host) = late_tick_span()?;
+    if late < TICK_PERIOD_US
+    {
+        return Err("system_info(LateTicks) returned a record less than a tick period late");
+    }
+    if host > late
+    {
+        return Err("system_info(LateTicks) returned a host part larger than the lateness");
+    }
+    Ok(())
+}
+
+/// Event-queue creations `late_ticks_masked_delay_is_the_guests` makes before
+/// it fails.
+const MASKED_DELAY_TRIES: u32 = 8;
+
+/// `SYS_CAP_CREATE_EVENT_Q` at its largest capacity zeroes a 16 MiB ring, and
+/// initialises its observer pool, with interrupts masked in one syscall, so
+/// the tick due during the call is taken only once the call returns to user
+/// mode: in user mode at the PC the return resumed at, which proves no user
+/// instruction ran, or in the kernel on the way out. Either way the kernel
+/// counts none of the tick's lateness as the host's. The test, pinned to CPU
+/// 0, brackets each creation with `ElapsedUs` and reads the records written
+/// since: a record due inside a bracket with a host part of 0 passes it.
+///
+/// A record inside a bracket with a host part is not a failure: a host that
+/// held the vCPU in the bracket's user-mode instructions, before the
+/// `ecall`/`syscall`, makes one. The test fails when none of
+/// `MASKED_DELAY_TRIES` creations shows a guest record, and logs each
+/// bracket's length, so a creation fast enough to end before a tick fell due
+/// late (a period past its deadline) is told from a misclassified one. The
+/// case needs a syscall that holds interrupts masked for over a tick period,
+/// and the creation is the one the kernel has: a creation that opened an
+/// interrupt window would take the tick on time, record nothing, and fail
+/// the case until it is given another such syscall.
+///
+/// Defect caught: a kernel-mode delay counted as the host's, as a return to
+/// user mode that does not store its resume PC would make it (the tick at that
+/// PC would read as a user instruction retired after the return,
+/// core/kernel/docs/scheduler.md § Late Ticks), which would let a test excuse
+/// a delay the kernel caused.
+pub fn late_ticks_masked_delay_is_the_guests(ctx: &TestContext) -> TestResult
+{
+    let outcome = if run_on(ctx.thread_cap, 0)?
+    {
+        masked_delay_on_cpu(ctx)
+    }
+    else
+    {
+        Err("sysinfo::late_ticks: the thread never ran on CPU 0")
+    };
+    let _ = thread_set_affinity(ctx.thread_cap, AFFINITY_ANY);
+    outcome
+}
+
+/// `late_ticks_masked_delay_is_the_guests` on the CPU the calling thread is
+/// pinned to.
+fn masked_delay_on_cpu(ctx: &TestContext) -> TestResult
+{
+    let elapsed = || {
+        system_info(SystemInfoType::ElapsedUs as u64)
+            .map_err(|_| "sysinfo::late_ticks: system_info(ElapsedUs) failed")
+    };
+    // Set the cursor here, then read past every record written before.
+    let _ = late_ticks(LATE_TICKS_NEXT);
+    while late_ticks(LATE_TICKS_NEXT).is_ok_and(|due| due != 0)
+    {}
+    let mut observers = syscall_abi::EVENT_QUEUE_MAX_CAPACITY;
+    for attempt in 1..=MASKED_DELAY_TRIES
+    {
+        let before = elapsed()?;
+        let created = event_queue_create_observed(
+            ctx.memory_base,
+            syscall_abi::EVENT_QUEUE_MAX_CAPACITY,
+            observers,
+        );
+        let after = elapsed()?;
+        match created
+        {
+            Ok(queue) =>
+            {
+                cap_delete(queue)
+                    .map_err(|_| "sysinfo::late_ticks: cap_delete of the queue failed")?;
+            }
+            Err(e) if e == SyscallError::OutOfMemory as i64 && observers != 0 =>
+            {
+                observers /= 2;
+                continue;
+            }
+            Err(_) => return Err("sysinfo::late_ticks: event_queue_create_observed failed"),
+        }
+        crate::log_args(format_args!(
+            "late_ticks: masked event-queue creation lasted {} us",
+            after.saturating_sub(before)
+        ));
+        let mut guest = false;
+        for _ in 0..LATE_TICKS_DRAIN
+        {
+            let due = late_ticks(LATE_TICKS_NEXT)
+                .map_err(|_| "system_info(LateTicks) NEXT failed on the cursor's CPU")?;
+            if due == 0
+            {
+                break;
+            }
+            check_late_tick_span()?;
+            let (_, host) = late_tick_span()?;
+            if (before..=after).contains(&due) && host == 0
+            {
+                guest = true;
+            }
+        }
+        if guest
+        {
+            if attempt > 1
+            {
+                crate::log_u64(
+                    "late_ticks: guest record after creations=",
+                    u64::from(attempt),
+                );
+            }
+            return Ok(());
+        }
+    }
+    Err("system_info(LateTicks) recorded no masked event-queue creation as the guest's")
 }
 
 /// The kernel synchronised instruction fetch for ktest's own image before

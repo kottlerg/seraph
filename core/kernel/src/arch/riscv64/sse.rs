@@ -518,6 +518,16 @@ unsafe extern "C" fn sse_entry() -> !
         "csrw sepc, t0",
         "ld t0, 264(sp)",
         "csrw sstatus, t0",
+        // An event that interrupted U-mode (SPP clear) resumes it at the
+        // saved sepc: store that as this hart's resume PC
+        // (`interrupts::user_resume_store_asm`). One that interrupted S-mode
+        // stores nothing: it may have come between a return's store and its
+        // sret. t1 is restored from the frame below.
+        "andi t1, t0, {spp}",
+        "bnez t1, 1f",
+        "ld t1, 256(sp)",
+        super::interrupts::user_resume_store_asm!("t1"),
+        "1:",
         "ld x1, 8(sp)",
         "ld x3, 24(sp)",
         "ld x4, 32(sp)",
@@ -558,6 +568,8 @@ unsafe extern "C" fn sse_entry() -> !
         stack_bytes = const STACK_BYTES,
         handler = sym sse_handler,
         ext = const EXT_SSE,
+        spp = const SSTATUS_SPP,
+        resume_pc = const crate::percpu::PERCPU_USER_RESUME_PC_OFFSET,
         complete = const FID_COMPLETE,
     );
 }

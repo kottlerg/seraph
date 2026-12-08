@@ -1111,7 +1111,9 @@ pub enum SyscallError
     /// The target object is not in the required state for this operation
     /// (e.g. a running thread for `read_regs`/`write_regs`), or the calling
     /// thread has no `SystemInfoType::IdleHalts` or `SystemInfoType::FairTicks`
-    /// mark on its CPU, the one the call queries.
+    /// mark, or no `SystemInfoType::LateTicks` cursor, on its CPU, the one the
+    /// call queries, or no current `LateTicks` record for
+    /// `LATE_TICKS_SPAN`.
     InvalidState = -15,
     /// A blocking operation was cancelled: the thread was stopped or
     /// interrupted by an upcall, the notification, event queue, or wait set it
@@ -2434,7 +2436,43 @@ pub enum SystemInfoType
     /// round's wait in the scheduler's own unit
     /// (core/kernel/docs/syscalls.md § `SYS_SYSTEM_INFO`).
     FairTicks = 21,
+    /// One word of the late-tick record of the CPU the call runs on, the word
+    /// arg1 names (`LATE_TICKS_NEXT`, `LATE_TICKS_SPAN`, `LATE_TICKS_LOST`),
+    /// read through the calling thread's cursor on that CPU. The record holds
+    /// each tick of that CPU's timer that came a whole tick period or more past
+    /// its deadline: the deadline in microseconds on the `ElapsedUs` clock, the
+    /// tick's lateness in microseconds, and the part of the lateness that was
+    /// the host's (a hold of the vCPU, or firmware time on bare metal), which
+    /// never includes time the kernel ran with interrupts masked. Which ticks
+    /// it holds and how it divides their lateness are the timer's
+    /// (core/kernel/docs/scheduler.md § Late Ticks). A thread's first call on
+    /// a CPU, whatever the word, and a call after its cursor was set on another
+    /// CPU set the cursor at that CPU's next record and return `InvalidState`,
+    /// so a thread reads only the records written after its first call there,
+    /// never a record since boot. Answers for no other CPU. A diagnostic,
+    /// readable by any process with no capability, with which a test pinned
+    /// to a CPU tells a host hold of that vCPU from a delay the guest caused
+    /// (core/kernel/docs/syscalls.md § `SYS_SYSTEM_INFO`). `InvalidArgument`
+    /// for an unknown word.
+    LateTicks = 22,
 }
+
+/// `SystemInfoType::LateTicks` word: move the calling thread's cursor to the
+/// next record and return its deadline, in microseconds on the `ElapsedUs`
+/// clock, never 0; 0 when no record follows the cursor. Records the ring
+/// overwrote before the cursor reached them are skipped and counted
+/// (`LATE_TICKS_LOST`).
+pub const LATE_TICKS_NEXT: u64 = 0;
+/// `SystemInfoType::LateTicks` word: the record `LATE_TICKS_NEXT` last
+/// returned, as `(late_us << 32) | host_us`: the tick's lateness and the
+/// host's part of it, in microseconds, each saturating at `u32::MAX`, with
+/// `host_us` at most `late_us`. `InvalidState` when that call returned no
+/// record, or the ring has overwritten the record since.
+pub const LATE_TICKS_SPAN: u64 = 1;
+/// `SystemInfoType::LateTicks` word: the records the ring overwrote before
+/// the calling thread's cursor reached them, since the cursor was set on this
+/// CPU.
+pub const LATE_TICKS_LOST: u64 = 2;
 
 /// `SystemInfoType::SchedStages` word: from `schedule()`'s entry until it
 /// holds the outgoing thread's `sched_lock` and its CPU's run-queue lock.

@@ -45,6 +45,7 @@
 //! | `PERCPU_CURRENT_OFFSET` | 104 | `current` |
 //! | `PERCPU_DIAG_OFFSET` | 112 | `diag` |
 //! | `PERCPU_RETURN_WORK_OFFSET` | 120 | `return_work` |
+//! | `PERCPU_USER_RESUME_PC_OFFSET` | after `pmu`, whose size is the architecture's | `user_resume_pc` |
 //!
 //! ## This CPU's state
 //!
@@ -271,6 +272,19 @@ pub const PERCPU_DIAG_OFFSET: usize = core::mem::offset_of!(PerCpuData, diag);
     )
 )]
 pub const PERCPU_RETURN_WORK_OFFSET: usize = core::mem::offset_of!(PerCpuData, return_work);
+/// Byte offset of `PerCpuData::user_resume_pc`, GS- or `tp`-relative: every
+/// return to user mode stores the PC it resumes at there
+/// (`user_resume_store_asm!` in `arch::x86_64::idt` and
+/// `arch::riscv64::interrupts`), taking it as a `const` operand.
+#[cfg_attr(
+    test,
+    expect(
+        dead_code,
+        reason = "read only by the naked asm of the returns to user mode, which the host test build \
+                  does not compile"
+    )
+)]
+pub const PERCPU_USER_RESUME_PC_OFFSET: usize = core::mem::offset_of!(PerCpuData, user_resume_pc);
 
 /// The kinds of work a return to user mode owes, one bit each in
 /// [`PerCpuData::return_work`]. A producer sets its kind's bit in the word of
@@ -445,6 +459,13 @@ pub struct PerCpuData
     /// on it (`perfmon`). Read and written only by this CPU, with interrupts
     /// disabled; described once by `perfmon::init_this_cpu`.
     pub pmu: crate::perfmon::CpuPmu,
+    /// The user PC this CPU's latest return to user mode resumed at, stored by
+    /// every such return, in its naked asm after its last return work
+    /// (`user_resume_store_asm!`), and read by this CPU's timer tick when it
+    /// interrupted user mode late (`sched::late_tick`): a tick at another PC
+    /// fell due after user code ran. Written and read only by this CPU with
+    /// interrupts masked; never leaves the kernel.
+    pub user_resume_pc: AtomicU64,
 }
 
 impl PerCpuData
@@ -473,6 +494,7 @@ impl PerCpuData
             _pad2: 0,
             recv_parked: crate::ipc::recv_park::RecvParkTable::new(),
             pmu: crate::perfmon::CpuPmu::new(),
+            user_resume_pc: AtomicU64::new(0),
         }
     }
 }
@@ -1065,6 +1087,6 @@ mod tests
             PERCPU_PREEMPT_COUNT_OFFSET
         );
         assert_eq!(offset_of!(PerCpuData, fpu_owner), PERCPU_FPU_OWNER_OFFSET);
-        assert_eq!(core::mem::size_of::<PerCpuData>(), 280);
+        assert_eq!(core::mem::size_of::<PerCpuData>(), 288);
     }
 }

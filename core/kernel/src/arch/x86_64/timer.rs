@@ -40,7 +40,8 @@
 //!
 //! # Timer ISR
 //! The ISR re-arms the deadline (TSC-deadline mode only; periodic mode
-//! reloads in hardware), sends EOI, runs the I/O APIC's stuck-entry check
+//! reloads in hardware), records the tick if it came a period or more late
+//! (`sched::late_tick`), sends EOI, runs the I/O APIC's stuck-entry check
 //! (`ioapic::check_stuck_entries`), and invokes the scheduler tick for
 //! preemption.
 //!
@@ -167,8 +168,10 @@ static INTERRUPT_RATE: AtomicU64 = AtomicU64::new(0);
 /// same BSP-decides pattern as `interrupts::X2APIC_ENABLED`.
 static TSC_DEADLINE_MODE: AtomicBool = AtomicBool::new(false);
 
-/// Tick period in TSC ticks (TSC-deadline mode). Computed on the BSP from
-/// `TSC_PER_US` and reused on every core, relying on the invariant TSC
+/// Tick period in TSC ticks: the re-arm interval in TSC-deadline mode, and in
+/// either mode the period the late-tick record measures a tick's lateness
+/// against (`sched::late_tick`). Computed on the BSP from `TSC_PER_US` and
+/// reused on every core, relying on the invariant TSC
 /// required by
 /// [platform-requirements.md](../../../../../docs/platform-requirements.md)
 /// § x86-64 Classification.
@@ -521,13 +524,14 @@ pub unsafe fn init(period_us: u64)
         Ordering::Relaxed,
     );
 
+    let period_tsc = TSC_PER_US
+        .load(Ordering::Relaxed)
+        .saturating_mul(period_us)
+        .max(1);
+    PERIOD_TSC_TICKS.store(period_tsc, Ordering::Relaxed);
+
     if tsc_deadline_supported()
     {
-        let period_tsc = TSC_PER_US
-            .load(Ordering::Relaxed)
-            .saturating_mul(period_us)
-            .max(1);
-        PERIOD_TSC_TICKS.store(period_tsc, Ordering::Relaxed);
         TSC_DEADLINE_MODE.store(true, Ordering::Relaxed);
 
         // Configure the LVT for TSC-deadline mode, then arm the first
@@ -684,16 +688,23 @@ pub fn delay_us(us: u64)
 pub fn delay_us(_us: u64) {}
 
 /// Timer ISR body — called from `irq_dispatch` in `idt.rs`, which the naked
-/// `common_irq_trampoline` invokes for the timer vector.
+/// `common_irq_trampoline` invokes for the timer vector, with the interrupted
+/// RIP when the tick interrupted ring 3 (`user_pc`), `None` otherwise.
 ///
-/// In TSC-deadline mode, re-arms the (one-shot) deadline first; periodic
-/// mode reloads in hardware. Then sends EOI, runs the I/O APIC's stuck-entry
-/// check, and calls the scheduler tick, which may preempt the current thread. Both the re-arm and the EOI must
+/// Reads the TSC once. In TSC-deadline mode, re-arms the (one-shot) deadline
+/// first, a period from that read; periodic mode reloads in hardware, and the
+/// next tick is due a period from the read. Then records the tick's lateness
+/// against the deadline the previous tick armed (`sched::late_tick::on_tick`),
+/// sends EOI, runs the I/O APIC's stuck-entry check, and calls the scheduler
+/// tick, which may preempt the current thread. Both the re-arm and the EOI must
 /// precede `timer_tick()` because it may context-switch away and not
 /// return promptly. Must not allocate or block.
 #[cfg(not(test))]
-pub extern "C" fn timer_isr()
+pub fn timer_isr(user_pc: Option<u64>)
 {
+    let now = read_tsc();
+    let period = PERIOD_TSC_TICKS.load(Ordering::Relaxed);
+    let next = now.wrapping_add(period);
     if TSC_DEADLINE_MODE.load(Ordering::Relaxed)
     {
         // No fence needed: the LVT mode is unchanged since init; this is a
@@ -701,12 +712,10 @@ pub extern "C" fn timer_isr()
         // SAFETY: wrmsr to IA32_TSC_DEADLINE with a future TSC value; the
         // mode was established by init()/init_ap() on this core.
         unsafe {
-            cpu::write_msr(
-                IA32_TSC_DEADLINE,
-                read_tsc().wrapping_add(PERIOD_TSC_TICKS.load(Ordering::Relaxed)),
-            );
+            cpu::write_msr(IA32_TSC_DEADLINE, next);
         }
     }
+    crate::sched::late_tick::on_tick(now, next, period, user_pc);
     // EOI must be sent before `crate::sched::timer_tick()` (which may switch
     // away) to avoid masking the APIC.
     interrupts::eoi();
@@ -807,9 +816,10 @@ pub fn elapsed_us() -> Option<u64>
 }
 
 /// Microseconds from timer calibration to the TSC value `tsc`, or `None`
-/// before calibration.
+/// before calibration: [`elapsed_us`]'s conversion, which the late-tick
+/// record (`sched::late_tick`) applies to the clock values it stamps.
 #[cfg(not(test))]
-fn us_at(tsc: u64) -> Option<u64>
+pub fn us_at(tsc: u64) -> Option<u64>
 {
     let per_us = TSC_PER_US.load(Ordering::Relaxed);
     let boot = BOOT_TSC.load(Ordering::Relaxed);

@@ -630,6 +630,57 @@ pub fn aligned_fit(run_start: u64, run_end: u64, bytes: u64, align: u64, offset:
     (start.checked_add(bytes)? <= run_end).then_some(start)
 }
 
+/// Pages of the smallest reservation [`reservation_align`] aligns: one demand
+/// chunk, [`DEMAND_REGION_ALIGN`] in pages.
+pub const RESERVATION_CHUNK_PAGES: u64 = DEMAND_REGION_ALIGN / PAGE_SIZE;
+
+/// The alignment ruststd's reservation arena gives the start of a reservation
+/// whose mapped pages number `pages`: [`DEMAND_REGION_ALIGN`] from
+/// [`RESERVATION_CHUNK_PAGES`] pages, so that each whole 64 KiB chunk counted
+/// from the start is an aligned window, the unit one riscv64 Svnapot
+/// translation maps (`docs/userspace-memory-model.md` § Page Reservations); a
+/// page below that, since a range shorter than a chunk holds no such window.
+#[must_use]
+pub const fn reservation_align(pages: u64) -> u64
+{
+    if pages >= RESERVATION_CHUNK_PAGES
+    {
+        DEMAND_REGION_ALIGN
+    }
+    else
+    {
+        PAGE_SIZE
+    }
+}
+
+/// The lowest fit of `bytes` bytes in the free runs `runs`, each a
+/// `(start, end)` pair, in ascending address order, at a start whose sum with
+/// `offset` is a multiple of `align` ([`aligned_fit`]): the index of the run
+/// and the start, or `None` when no run holds an aligned fit.
+#[must_use]
+pub fn lowest_aligned_fit<I>(runs: I, bytes: u64, align: u64, offset: u64) -> Option<(usize, u64)>
+where
+    I: IntoIterator<Item = (u64, u64)>,
+{
+    runs.into_iter()
+        .enumerate()
+        .find_map(|(i, (start, end))| aligned_fit(start, end, bytes, align, offset).map(|s| (i, s)))
+}
+
+/// The placement of a reservation: [`lowest_aligned_fit`] at `align` and
+/// `offset`, or, when no run holds an aligned fit, the lowest page-aligned
+/// fit. The alignment only lets the kernel map whole chunks as one
+/// translation, so a reservation the free runs hold is never refused for want
+/// of it. `None` when no run holds `bytes` bytes.
+#[must_use]
+pub fn reservation_fit<I>(runs: I, bytes: u64, align: u64, offset: u64) -> Option<(usize, u64)>
+where
+    I: IntoIterator<Item = (u64, u64)> + Clone,
+{
+    lowest_aligned_fit(runs.clone(), bytes, align, offset)
+        .or_else(|| lowest_aligned_fit(runs, bytes, PAGE_SIZE, 0))
+}
+
 /// Pick an `ET_DYN` image load bias from [`IMAGE_WINDOW`].
 #[must_use]
 pub const fn choose_image_bias(r: u64) -> u64
@@ -992,6 +1043,60 @@ mod tests
                 DEMAND_REGION_ALIGN,
                 u64::MAX
             ),
+            None
+        );
+    }
+
+    // Defect guarded: a reservation of a whole chunk left at page alignment,
+    // whose chunks the kernel then maps page by page, or a shorter one aligned
+    // for no window, which costs its address four bits of ASLR for nothing.
+    #[test]
+    fn reservations_from_one_chunk_take_the_chunk_alignment()
+    {
+        let chunk = RESERVATION_CHUNK_PAGES;
+        assert_eq!(reservation_align(1), PAGE_SIZE);
+        assert_eq!(reservation_align(chunk - 1), PAGE_SIZE);
+        assert_eq!(reservation_align(chunk), DEMAND_REGION_ALIGN);
+        assert_eq!(reservation_align(chunk + 1), DEMAND_REGION_ALIGN);
+        assert_eq!(reservation_align(u64::MAX), DEMAND_REGION_ALIGN);
+    }
+
+    // Defect guarded: a placement that takes a lower unaligned fit over an
+    // aligned one a run holds, or that misses the aligned fit of a later run.
+    #[test]
+    fn reservation_fit_prefers_the_lowest_aligned_fit()
+    {
+        let align = DEMAND_REGION_ALIGN;
+        // The first run holds the bytes only off the alignment; the second
+        // holds them past a skipped head.
+        let runs = [(0x10_3000, 0x11_4000), (0x20_1000, 0x30_0000)];
+        assert_eq!(reservation_fit(runs, align, align, 0), Some((1, 0x21_0000)));
+        // A run holding an aligned fit past its head is taken at that fit.
+        let runs = [(0x10_3000, 0x12_0000)];
+        assert_eq!(reservation_fit(runs, align, align, 0), Some((0, 0x11_0000)));
+        // The offset aligns the pages above it, as a stack's guard leaves them.
+        let guard = 4 * PAGE_SIZE;
+        assert_eq!(
+            reservation_fit(runs, guard + align, align, guard),
+            Some((0, 0x10_C000))
+        );
+    }
+
+    // Defect guarded: a reservation the free runs hold refused because none
+    // holds it aligned, or one placed where no run holds it.
+    #[test]
+    fn reservation_fit_falls_back_to_the_lowest_page_fit()
+    {
+        let align = DEMAND_REGION_ALIGN;
+        let runs = [(0x10_3000, 0x11_2000), (0x20_1000, 0x21_0000)];
+        assert_eq!(
+            reservation_fit(runs, align - PAGE_SIZE, align, 0),
+            Some((0, 0x10_3000))
+        );
+        assert_eq!(lowest_aligned_fit(runs, align - PAGE_SIZE, align, 0), None);
+        assert_eq!(reservation_fit(runs, align, align, 0), None);
+        assert_eq!(
+            reservation_fit([] as [(u64, u64); 0], PAGE_SIZE, align, 0),
             None
         );
     }

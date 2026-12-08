@@ -6,6 +6,6 @@ path=fault pages=16 cpus=1 unit=cycles p50=38949
 path=fault pages=16 cpus=4 unit=cycles p50=38948
 path=fault pages=32 cpus=1 unit=cycles p50=71461
 path=fault pages=32 cpus=4 unit=cycles p50=72064
-path=grant pages=16 cpus=1 unit=cycles p50=47852
-path=grant pages=16 cpus=4 unit=cycles p50=47810
-path=grant pages=16 affinity=any cpus=4 unit=cycles p50=771358
+path=grant pages=16 cpus=1 unit=cycles p50=53568
+path=grant pages=16 cpus=4 unit=cycles p50=53622
+path=grant pages=16 affinity=any cpus=4 unit=cycles p50=862883

@@ -308,7 +308,8 @@ static ARENA: SpinMutex<Arena> = SpinMutex::new(Arena::new());
 /// it counted from its start is then an aligned window, which the riscv64
 /// kernel maps as one Svnapot translation when the Memory cap mapped there
 /// is 64 KiB-aligned too, as memmgr carves a contiguous grant of whole
-/// chunks. A shorter range, and a longer one no run holds aligned, is
+/// chunks where its pool allows (`docs/userspace-memory-model.md` § Page
+/// Reservations, Placement). A shorter range, and a longer one no run holds aligned, is
 /// page-aligned. An aligned start keeps four bits fewer of the arena base's
 /// ASLR draw (`process_layout::reservation_align`;
 /// `docs/userspace-memory-model.md` § Page Reservations).

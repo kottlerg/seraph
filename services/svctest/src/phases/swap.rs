@@ -49,7 +49,11 @@
 //!   eviction and restores can be too small for that, so the phase takes a room
 //!   of the region's pages and the capture's other pages before the hog, while
 //!   memmgr still serves it from its largest runs, and gives it back right
-//!   before the snapshot.
+//!   before the snapshot. procmgr has the fixture's chunks on disk restored
+//!   before it asks for the capture's frames, and while more than the reserve
+//!   is swapped each restore takes a chunk of the pages above the growth floor
+//!   (memmgr keeps its restore headroom), so the hog also gives back, then, as
+//!   many pages as those restores can take.
 //!
 //! After the hog's grants are released and the child has exited, the phase
 //! makes every process resident, and requires the store and the swapped total
@@ -390,6 +394,18 @@ impl Pool
         (self.swapped.saturating_sub(self.committed_swapped) / PAGE_SIZE).min(self.reserve_pages())
     }
 
+    /// The pages the restores of every swapped chunk of an uncommitted region
+    /// take from the pages above the growth floor: each restore takes a
+    /// chunk of free pages, and the restore headroom the floor holds
+    /// ([`Self::headroom_pages`]) falls with the swapped pages only once they
+    /// are below the reserve, so the swapped pages above the reserve come
+    /// out of the pages a grant is admitted against.
+    fn restores_above_floor(&self) -> u64
+    {
+        (self.swapped.saturating_sub(self.committed_swapped) / PAGE_SIZE)
+            .saturating_sub(self.reserve_pages())
+    }
+
     /// Whether the pages a restore is admitted against fall short of the
     /// reserve and a chunk ([`Self::restore_pages`]), so no restore of a whole
     /// chunk is admitted without direct reclaim.
@@ -595,6 +611,18 @@ impl Hog
             reply.label
         );
         self.pages = self.pages.saturating_sub(count);
+    }
+
+    /// Give grants back, the last first, until at least `pages` pages have
+    /// gone back or none is held. Returns the pages given back.
+    fn release_pages(&mut self, pages: u64) -> u64
+    {
+        let held = self.pages;
+        while held.saturating_sub(self.pages) < pages && !self.grants.is_empty()
+        {
+            self.release_one();
+        }
+        held.saturating_sub(self.pages)
     }
 
     /// Return every grant: delete the caps, then release the regions in
@@ -1354,6 +1382,13 @@ fn swap_phase(caps: &Caps)
     let evicted = next_evicted(thread, &ready, &mut from);
     let room_grants = room.grants.len();
     room.release_all();
+    // Before its grants, the capture has the fixture's chunks on disk
+    // restored, which the room does not hold: each restore takes a chunk of
+    // free pages, and while more than the reserve is swapped the growth floor
+    // keeps its restore headroom, so the grants are admitted against what the
+    // restores leave. The hog gives back as many pages as the restores can
+    // take of them.
+    let restore_room = hog.release_pages(pool().restores_above_floor());
     // The snapshot's grants take the level back toward `LOW`, so the clock
     // may evict the fixture's chunks while procmgr holds it: memmgr supplies
     // each chunk wherever it is.
@@ -1363,7 +1398,7 @@ fn swap_phase(caps: &Caps)
     hog.fill_to_low();
     std::os::seraph::log!(
         "{PHASE}: snapshot with a chunk evicted, chunk={evicted:#x} evictions_during={during} \
-         room={room_pages} pages room_grants={room_grants}"
+         room={room_pages} pages room_grants={room_grants} restore_room={restore_room} pages"
     );
 
     // The fixture reads everything while the hog holds the level.

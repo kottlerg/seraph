@@ -1713,7 +1713,12 @@ every svctest boot stages, and every svctest boot stages sessiond's test recipe 
 default one, which names the `leader` fixture (`/tests/fixtures/programs/leader`) as the session
 leader. The `reserve-creator` fixture (`reserve-creator.svc`, `reserve = yes`) is in both sets:
 svctest's `logd_reserve` phase has it make a `CREATE_FROM_FILE | CREATE_RESERVE` of
-`/tests/fixtures/programs/spawn-target` while memhog holds memory critical, which must succeed.
+`/tests/fixtures/programs/spawn-target` while memhog holds memory critical, which must succeed, and
+of a copy of it renamed into place on `/data`. The build installs 128 empty files under
+`/tests/fixtures/cold-names/` on the root volume of every image that holds the test features
+(`svctest_fixtures::COLD_NAMES`), which the same phase walks while memory is critical to show that
+the root filesystem's driver takes the pages of its node table outside the system reserve
+([services/svctest/README.md](../services/svctest/README.md)).
 
 **Test isolation.** The functional harness boots run a controlled substrate:
 they drop the autostarted `terminal` (a user-facing program, not part of the

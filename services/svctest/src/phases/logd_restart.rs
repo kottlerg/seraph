@@ -254,7 +254,7 @@ pub fn logd_reserve_phase(caps: &Caps)
         .unwrap_or_else(|| panic!("{phase}: LIST_PROCESSES lists no logd"));
     let (threads, flags) = attach(authority, killed, phase);
     require_reserve(flags, phase, "the running");
-    let mut creates = super::critical_creates::Checks::prepare(phase);
+    let mut creates = super::critical_creates::Checks::prepare(phase, authority);
     let mut killed_us = 0;
     super::oom::critical_window(
         caps,
@@ -265,6 +265,7 @@ pub fn logd_reserve_phase(caps: &Caps)
             fault_main(&threads, phase);
             creates.creates();
             creates.fault_worker();
+            creates.cold_walks();
         },
     );
     // The level has fallen, so memhog has been stopped by now.
@@ -618,7 +619,7 @@ pub(crate) fn kill(authority: u64, process: u64, what: &str)
 /// its thread caps, its main thread's first, which the caller deletes, and the
 /// reply's `ATTACH_WORD_FLAGS`. `what` names the phase and the process in a
 /// failure.
-fn attach(authority: u64, process: u64, what: &str) -> (Vec<u64>, u64)
+pub(super) fn attach(authority: u64, process: u64, what: &str) -> (Vec<u64>, u64)
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let attach = IpcMessage::builder(procmgr_labels::ATTACH_PROCESS)

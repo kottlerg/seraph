@@ -52,6 +52,48 @@ pub const CRASHD_RECIPE: &str = "crashd.svc";
 /// The path svcmgr reads crashd's staged recipe from.
 pub const CRASHD_STAGED_PATH: &str = "/config/svcmgr/services/crashd.svc";
 
+/// The directory of the cold-name files, which the build installs on the
+/// root volume of every image that holds the test features: empty files
+/// that nothing walks before the `logd_reserve` phase looks each up once
+/// while memory is critical (services/svctest/README.md § `logd_reserve`).
+pub const COLD_NAMES_DIR: &str = "tests/fixtures/cold-names";
+
+/// The number of cold-name files, more than the nodes one page of the root
+/// filesystem driver's node table holds (85: `fat_parse::paged::USE_WORDS`
+/// words of six per node), so their first walks need at least one new page
+/// of it.
+pub const COLD_NAMES: usize = 128;
+
+/// The file name of cold-name file `index`: `c` and the index in three
+/// decimal digits, a short name the FAT volume stores as it is. `index`
+/// is below [`COLD_NAMES`]; a larger one keeps its last three digits.
+#[must_use]
+pub const fn cold_name(index: usize) -> [u8; 4]
+{
+    [
+        b'c',
+        decimal_digit(index, 100),
+        decimal_digit(index, 10),
+        decimal_digit(index, 1),
+    ]
+}
+
+/// The ASCII decimal digit of `value` at `place` (1, 10, 100, ...; never
+/// zero).
+const fn decimal_digit(value: usize, place: usize) -> u8
+{
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a value modulo 10 fits a u8"
+    )]
+    let digit = match value.checked_div(place)
+    {
+        Some(quotient) => quotient.wrapping_rem(10) as u8,
+        None => 0,
+    };
+    b'0'.wrapping_add(digit)
+}
+
 /// Whether a run whose recipe carries the phase selection `phases` (the
 /// value of [`PHASES_ENV`], `None` when the recipe sets none) has crashd
 /// staged: a run of every phase does, the run of a selection does not.
@@ -387,6 +429,15 @@ impl Declared
 mod tests
 {
     use super::*;
+
+    #[test]
+    fn cold_names_are_distinct_short_names()
+    {
+        let names: std::collections::HashSet<[u8; 4]> = (0..COLD_NAMES).map(cold_name).collect();
+        assert_eq!(names.len(), COLD_NAMES);
+        assert_eq!(&cold_name(0), b"c000");
+        assert_eq!(&cold_name(COLD_NAMES - 1), b"c127");
+    }
 
     /// The record a staging of `set` writes, as xtask writes it.
     fn record(set: Set) -> String

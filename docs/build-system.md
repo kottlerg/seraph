@@ -505,7 +505,10 @@ sysroot/
   tests/fixtures/         # Test fixtures a harness recipe starts as
                           # services, sourced from services/fixtures/
                           # (the InstallDest::TestsFixtures entries in
-                          # xtask/src/commands/build.rs SPECS).
+                          # xtask/src/commands/build.rs SPECS), and
+                          # cold-names/, the empty files svctest's
+                          # logd_reserve phase walks, synthesised by
+                          # the sysroot install.
   tests/fixtures/programs/ # Test fixtures spawned as programs, sourced
                           # from services/fixtures/ (the
                           # InstallDest::TestsFixturesPrograms entries),

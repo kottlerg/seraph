@@ -1400,6 +1400,7 @@ pub fn sys_cap_create_thread(tf: UserFrame) -> Result<u64, SyscallError>
                     crate::sched::thread::NO_FAIR_TICKS_MARK,
                 ),
                 fair_ticks_mark: core::sync::atomic::AtomicU64::new(0),
+                late_ticks: crate::sched::late_tick::LateTickCursor::new(),
                 magic: crate::sched::thread::TCB_MAGIC,
             },
         );

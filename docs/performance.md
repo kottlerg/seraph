@@ -56,6 +56,7 @@ counter reads' own cost, which the suite's `empty_window` row measures
 | Switch pair | `context_switch_pair` | Two `thread_yield` calls and the two switches between them |
 | Capability lookup | `cap_info_lookup` | One syscall that resolves and pins a handle |
 | Map and unmap | `mem_map_unmap` | One `mem_map` and one `mem_unmap` |
+| Timer tick | `timer_tick` | One tick of the periodic timer taken from user mode: the entry, the interrupt's handler and the scheduler tick, and the return, beside a spin of 16 steps that half the line's `threshold=` measures |
 | Counter offset | `empty_window` | Two counter reads with nothing between them |
 
 | Composite | Model |

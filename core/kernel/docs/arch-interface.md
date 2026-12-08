@@ -834,6 +834,21 @@ running thread's `slice_remaining` to enforce time slices; the tick counter belo
 sleep and IPC deadlines. On x86-64 the interrupt first runs the I/O APIC's stuck-entry check of
 the CPU's level-triggered lines (`ioapic::check_stuck_entries`), which depends on that tick.
 
+Before `timer_tick`, the interrupt reads the clock once and hands the late-tick record its entry
+time, the deadline it arms for the next tick, the period, and the interrupted PC when it
+interrupted user mode (`sched::late_tick::on_tick`, [scheduler.md](scheduler.md) § Late Ticks).
+The record converts its clock values with `us_at`, the conversion `elapsed_us` uses. Its test of
+a tick taken in user mode reads the low 32 bits of the PC this CPU's last return to user mode
+resumed at, which every return to user mode stores in `PerCpuData::user_resume_pc` with
+interrupts off, after its last return work: one assembly fragment per architecture,
+`user_resume_store_asm!` (x86-64 `idt.rs`, riscv64 `interrupts.rs`), used by each exit stub
+(x86-64 `sysretq` and every ring-3 `iretq`; riscv64 each `sret` to U-mode and the SSE
+completion). A stub that returns only to kernel mode runs it never. A host test in
+`sched::late_tick` counts the fragment's uses against the return instructions, so an exit added
+without it fails `cargo xtask test`. The idle loop stamps
+the clock before it halts and clears the stamp after (`late_tick::note_halt`, `end_halt`), and
+every other interrupt taken in kernel mode clears it on entry.
+
 The tick mechanism is arch-internal: x86-64 uses TSC-deadline mode where CPUID advertises
 it and falls back to the periodic local-APIC timer; riscv64 arms the Sstc `stimecmp` CSR
 using the bootloader-discovered timebase (`init` refuses to boot without Sstc or a
@@ -858,6 +873,9 @@ pub fn tick_at(clock: u64) -> u64;
 
 /// Microseconds elapsed since timer init, if available; busy-wait helper.
 pub fn elapsed_us() -> Option<u64>;
+/// Microseconds from timer init to the raw clock value `clock`, or `None`
+/// before init: `elapsed_us`'s conversion, for the late-tick record.
+pub fn us_at(clock: u64) -> Option<u64>;
 pub fn delay_us(us: u64);
 ```
 

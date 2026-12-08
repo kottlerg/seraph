@@ -1218,6 +1218,15 @@ pub fn run_all(ctx: &TestContext)
         "sysinfo::fair_ticks_mark_per_thread_and_cpu",
         sysinfo::fair_ticks_mark_per_thread_and_cpu(ctx)
     );
+    run_test!("sysinfo::late_ticks_words", sysinfo::late_ticks_words(ctx));
+    run_test!(
+        "sysinfo::late_ticks_mark_per_thread_and_cpu",
+        sysinfo::late_ticks_mark_per_thread_and_cpu(ctx)
+    );
+    run_test!(
+        "sysinfo::late_ticks_masked_delay_is_the_guests",
+        sysinfo::late_ticks_masked_delay_is_the_guests(ctx)
+    );
     run_test!(
         "sysinfo::sched_stages_words",
         sysinfo::sched_stages_words(ctx)

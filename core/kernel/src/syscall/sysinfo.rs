@@ -19,7 +19,7 @@ use syscall::SyscallError;
 /// answers. A discriminant at or past it is refused before the match;
 /// `SchedStages`, below it, is answered only by a kernel built with the
 /// `sched-stages` feature.
-const SYSTEM_INFO_BOUND: u64 = syscall::SystemInfoType::FairTicks as u64 + 1;
+const SYSTEM_INFO_BOUND: u64 = syscall::SystemInfoType::LateTicks as u64 + 1;
 
 /// `SYS_SYSTEM_INFO` (43): query kernel/system information.
 ///
@@ -27,8 +27,8 @@ const SYSTEM_INFO_BOUND: u64 = syscall::SystemInfoType::FairTicks as u64 + 1;
 /// arg1 = the stack class for `StackHighWater` (`syscall::STACK_CLASS_*`), the
 /// view for `SpeculationControls` (`syscall::SPECULATION_VIEW_*`), the CPU
 /// index for `SmtSibling` and `CpuNode`, the word for `SchedStages`
-/// (`syscall::SCHED_STAGE_*`, `SCHED_STAGES_*`), or the from-node for
-/// `NodeDistance`; arg2 = the to-node for `NodeDistance`; ignored by every
+/// (`syscall::SCHED_STAGE_*`, `SCHED_STAGES_*`) and for `LateTicks`
+/// (`syscall::LATE_TICKS_*`), or the from-node for `NodeDistance`; arg2 = the to-node for `NodeDistance`; ignored by every
 /// other discriminant.
 ///
 /// Returns the queried value as a scalar `u64`. No buffer is required.
@@ -36,12 +36,13 @@ const SYSTEM_INFO_BOUND: u64 = syscall::SystemInfoType::FairTicks as u64 + 1;
 /// `StackHighWater` class, an unknown `SpeculationControls` view or an
 /// `SmtSibling` or `CpuNode` CPU index at or past the CPU count, a
 /// `NodeDistance` node at or past the node count, an unknown `SchedStages`
-/// word, `SchedStages` from a kernel built without the `sched-stages`
-/// feature, and
+/// or `LateTicks` word, `SchedStages` from a kernel built without the
+/// `sched-stages` feature, and
 /// `NotSupported` for the handoff class when the kernel could not locate the
 /// handoff stack and for `SpeculationControls` on riscv64, and `InvalidState`
-/// for `IdleHalts` and `FairTicks` when the caller has no mark of the query
-/// on its CPU.
+/// for `IdleHalts`, `FairTicks` and `LateTicks` when the caller has no mark or
+/// cursor of the query on its CPU, and for `LateTicks`' `LATE_TICKS_SPAN` with
+/// no current record.
 ///
 /// A discriminant at or past [`SYSTEM_INFO_BOUND`] is refused before the
 /// match, and the match reads it clamped as data (`nospec::mask_index_u64`),
@@ -199,6 +200,17 @@ pub fn sys_system_info(tf: UserFrame) -> Result<u64, SyscallError>
         {
             crate::sched::fair_ticks_since_mark().ok_or(SyscallError::InvalidState)
         }
+        22 =>
+        // LateTicks — the word arg1 names of the late-tick record of the CPU
+        // this syscall runs on, through the caller's cursor there
+        // (`sched::late_tick::query`); `InvalidState` on the caller's first
+        // call on this CPU, which sets the cursor at its next record. The word
+        // is matched by value, and the ring slot comes from the kernel-held
+        // cursor masked to the ring, never from the caller
+        // (core/kernel/docs/cross-boundary-disclosure.md).
+        {
+            crate::sched::late_tick::query(tf.arg(1))
+        }
         _ => Err(SyscallError::InvalidArgument),
     }
 }
@@ -323,6 +335,7 @@ mod tests
             SystemInfoType::CpuNode,
             SystemInfoType::NodeDistance,
             SystemInfoType::FairTicks,
+            SystemInfoType::LateTicks,
         ];
         if cfg!(feature = "sched-stages")
         {

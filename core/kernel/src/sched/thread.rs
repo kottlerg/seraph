@@ -1614,6 +1614,15 @@ pub struct ThreadControlBlock
     /// ([`fair_ticks_mark_cpu`](Self::fair_ticks_mark_cpu)); owned the same way.
     pub fair_ticks_mark: core::sync::atomic::AtomicU64,
 
+    // === Late-tick cursor ===
+    /// This thread's read position in the late-tick record of the CPU of its
+    /// previous `SYS_SYSTEM_INFO(LateTicks)` call, naming no CPU before its
+    /// first ([`crate::sched::late_tick::NO_CURSOR`]). A call on another CPU
+    /// resets it to that CPU's next record ([`crate::sched::late_tick::query`]).
+    /// Owned by the thread itself: read and written only by its own call, on
+    /// the CPU it runs on, Relaxed (the Late-tick cursor row).
+    pub late_ticks: crate::sched::late_tick::LateTickCursor,
+
     // === Use-after-free detection ===
     /// Magic cookie for use-after-free detection. Must be `TCB_MAGIC` when valid.
     /// Immutable from construction until the `dealloc_object(Thread)` poison

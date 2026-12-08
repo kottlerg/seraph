@@ -213,6 +213,18 @@ pub fn windows(record: &Record, in_program: impl Fn(u64) -> bool) -> Result<Vec<
     Ok(out)
 }
 
+/// One result line of a program, as [`rows`] divides the windows among
+/// them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Line
+{
+    pub key: Key,
+    pub summary: Summary,
+    /// The line's threshold (`bench::THRESHOLD_KEY`), when it keeps only the
+    /// windows of its loop whose sample exceeds it.
+    pub threshold: Option<u64>,
+}
+
 /// One result line of a program and the windows that made it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row
@@ -220,7 +232,8 @@ pub struct Row
     pub key: Key,
     pub summary: Summary,
     /// The warm-up windows before the row's samples, which the benchmark
-    /// read and did not keep.
+    /// read and did not keep; of a threshold line, the windows past its
+    /// threshold before them.
     pub warm_up: usize,
     /// The windows of its samples, in order: the program's own, or, for a
     /// leg of a chain, the span of that leg in each round.
@@ -287,11 +300,17 @@ struct Miss
 /// Windows that read as a chain and divide no way as one are divided as runs
 /// of one window each.
 ///
+/// A line with a threshold ([`Line::threshold`]) keeps only the windows of
+/// its loop that something outside the loop lengthened past the threshold (a
+/// tick of the timer): it takes a run of one site alone, and its samples are
+/// the last `n` windows of the run whose sample exceeds the threshold, the
+/// run's other windows untimed.
+///
 /// # Errors
 /// No division of the windows into the lines' samples summarizes to every
 /// line: the pairing of the reads is not the program's, or a benchmark does
 /// not keep the last `n` windows of its loop.
-pub fn rows(lines: &[(Key, Summary)], windows: &[Window]) -> Result<Vec<Row>>
+pub fn rows(lines: &[Line], windows: &[Window]) -> Result<Vec<Row>>
 {
     let groups = groups(windows);
     let runs = groups
@@ -306,7 +325,7 @@ pub fn rows(lines: &[(Key, Summary)], windows: &[Window]) -> Result<Vec<Row>>
     }
     let at = lines
         .get(miss.line)
-        .map_or_else(|| "the lines".to_owned(), |(key, _)| key.to_string());
+        .map_or_else(|| "the lines".to_owned(), |line| line.key.to_string());
     bail!(
         "{at}: no division of the program's {} windows ({} runs of one site, {} chains) among \
          its {} lines summarizes to every line: {}",
@@ -333,7 +352,7 @@ impl Miss
 /// Give the first of `groups` to the most of `lines` (the program's lines
 /// from index `first`) whose samples it holds, then the rest in turn.
 fn divide(
-    lines: &[(Key, Summary)],
+    lines: &[Line],
     first: usize,
     windows: &[Window],
     groups: &[Group],
@@ -356,14 +375,18 @@ fn divide(
         Group::Loop(run) => run,
         &Group::Chain(chain) => return divide_chain(lines, first, windows, chain, rest, out, miss),
     };
+    if let Some(threshold) = lines.first().and_then(|line| line.threshold)
+    {
+        return divide_threshold(lines, first, windows, (run, threshold), rest, out, miss);
+    }
     // The line counts whose samples fit the run with an equal warm-up each,
     // and that warm-up.
     let mut fits = Vec::new();
     let mut need = 0usize;
-    for (taken, (_, summary)) in (1usize..).zip(lines)
+    for (taken, line) in (1usize..).zip(lines.iter().take_while(|l| l.threshold.is_none()))
     {
         need = need
-            .checked_add(usize::try_from(summary.n)?)
+            .checked_add(usize::try_from(line.summary.n)?)
             .context("a sample count out of range")?;
         let Some(spare) = run.len().checked_sub(need)
         else
@@ -389,7 +412,7 @@ fn divide(
         let mark = out.len();
         let mut next = run.start;
         let mut kept = true;
-        for (line, (key, summary)) in (first..).zip(lines.iter().take(taken))
+        for (line, Line { key, summary, .. }) in (first..).zip(lines.iter().take(taken))
         {
             let start = next
                 .checked_add(warm_up)
@@ -433,6 +456,75 @@ fn divide(
         }
         out.truncate(mark);
     }
+    Ok(false)
+}
+
+/// Give the run of windows `run` to the first of `lines`, a line with the
+/// threshold `threshold`: the last `n` windows of the run whose sample
+/// exceeds the threshold, then `rest` to the lines after it.
+fn divide_threshold(
+    lines: &[Line],
+    first: usize,
+    windows: &[Window],
+    (run, threshold): (&Range<usize>, u64),
+    rest: &[Group],
+    out: &mut Vec<Row>,
+    miss: &mut Miss,
+) -> Result<bool>
+{
+    let Some((Line { key, summary, .. }, after)) = lines.split_first()
+    else
+    {
+        return Ok(false);
+    };
+    let past: Vec<Window> = windows
+        .get(run.clone())
+        .context("a run past the windows")?
+        .iter()
+        .filter(|w| w.sample > threshold)
+        .copied()
+        .collect();
+    let n = usize::try_from(summary.n)?;
+    let Some(warm_up) = past.len().checked_sub(n)
+    else
+    {
+        miss.note(first, || {
+            format!(
+                "the run of windows {}..{} holds {} windows past the line's threshold {threshold}, \
+                 fewer than its {n} samples",
+                run.start,
+                run.end,
+                past.len()
+            )
+        });
+        return Ok(false);
+    };
+    let taken = past.get(warm_up..).unwrap_or_default();
+    let mut samples: Vec<u64> = taken.iter().map(|w| w.sample).collect();
+    let got = bench::summarize(&mut samples);
+    if got.as_ref() != Some(summary)
+    {
+        miss.note(first, || {
+            format!(
+                "the last {n} windows of the run {}..{} past the threshold {threshold} summarize to \
+                 {got:?}, not to the line's {summary:?}",
+                run.start, run.end
+            )
+        });
+        return Ok(false);
+    }
+    let mark = out.len();
+    out.push(Row {
+        key: key.clone(),
+        summary: *summary,
+        warm_up,
+        windows: taken.to_vec(),
+    });
+    if divide(after, first.saturating_add(1), windows, rest, out, miss)?
+    {
+        return Ok(true);
+    }
+    out.truncate(mark);
     Ok(false)
 }
 
@@ -564,7 +656,7 @@ fn chain_legs(windows: &[Window], chain: Chain) -> Result<Option<Vec<Vec<Window>
 /// leg each, then `rest` to the lines after them; failing that, divide the
 /// chain's windows as runs of one window each.
 fn divide_chain(
-    lines: &[(Key, Summary)],
+    lines: &[Line],
     first: usize,
     windows: &[Window],
     chain: Chain,
@@ -596,7 +688,7 @@ fn divide_chain(
             )
         });
     }
-    for (line, ((key, summary), leg)) in (first..).zip(lines.iter().zip(&legs))
+    for (line, (Line { key, summary, .. }, leg)) in (first..).zip(lines.iter().zip(&legs))
     {
         if !kept
         {
@@ -788,6 +880,23 @@ R 1000 1 14
         bench::summarize(&mut samples.to_vec()).unwrap()
     }
 
+    fn line(name: &str, samples: &[u64]) -> Line
+    {
+        Line {
+            key: key(name),
+            summary: summary(samples),
+            threshold: None,
+        }
+    }
+
+    fn threshold_line(name: &str, samples: &[u64], threshold: u64) -> Line
+    {
+        Line {
+            threshold: Some(threshold),
+            ..line(name, samples)
+        }
+    }
+
     fn at(site: u64, samples: &[u64]) -> Vec<Window>
     {
         samples.iter().map(|&s| window(site, s)).collect()
@@ -797,10 +906,7 @@ R 1000 1 14
     fn rows_take_their_windows_in_turn()
     {
         let ws = [at(1, &[5, 6, 5]), at(2, &[9, 9])].concat();
-        let lines = [
-            (key("a"), summary(&[5, 6, 5])),
-            (key("b"), summary(&[9, 9])),
-        ];
+        let lines = [line("a", &[5, 6, 5]), line("b", &[9, 9])];
         let got = rows(&lines, &ws).unwrap();
         assert_eq!(got.len(), 2);
         assert_eq!(got.first().unwrap().windows, ws[0..3]);
@@ -814,9 +920,9 @@ R 1000 1 14
         // samples, then a line of its own site with none.
         let ws = [at(1, &[90, 80, 5, 6, 5, 70, 60, 7, 8]), at(2, &[9, 9])].concat();
         let lines = [
-            (key("a"), summary(&[5, 6, 5])),
-            (key("b"), summary(&[7, 8])),
-            (key("c"), summary(&[9, 9])),
+            line("a", &[5, 6, 5]),
+            line("b", &[7, 8]),
+            line("c", &[9, 9]),
         ];
         let got = rows(&lines, &ws).unwrap();
         let spans: Vec<(usize, &[Window])> = got
@@ -875,11 +981,11 @@ R 1000 1 14
         ];
         let ws = [chain(&trips), at(9, &[3, 3])].concat();
         let lines = [
-            (key("f leg=delivery"), summary(&[5, 6, 5])),
-            (key("f leg=handler"), summary(&[10, 11, 12])),
-            (key("f leg=resume"), summary(&[20, 21, 20])),
-            (key("f leg=total"), summary(&[35, 38, 37])),
-            (key("g"), summary(&[3, 3])),
+            line("f leg=delivery", &[5, 6, 5]),
+            line("f leg=handler", &[10, 11, 12]),
+            line("f leg=resume", &[20, 21, 20]),
+            line("f leg=total", &[35, 38, 37]),
+            line("g", &[3, 3]),
         ];
         let got = rows(&lines, &ws).unwrap();
         let spans: Vec<(usize, Vec<u64>)> = got
@@ -911,14 +1017,47 @@ R 1000 1 14
     {
         let ws = chain(&[[4, 1, 7, 1], [4, 1, 7, 1]]);
         let lines = [
-            (key("a"), summary(&[4])),
-            (key("b"), summary(&[7])),
-            (key("c"), summary(&[4])),
-            (key("d"), summary(&[7])),
+            line("a", &[4]),
+            line("b", &[7]),
+            line("c", &[4]),
+            line("d", &[7]),
         ];
         let got = rows(&lines, &ws).unwrap();
         assert_eq!(got.len(), 4);
         assert_eq!(got[3].windows[0].sample, 7);
+    }
+
+    // Defect caught: a benchmark that keeps only the windows a tick fell in
+    // (ktest.timer_tick) divided as a loop whose samples are its last n
+    // windows, so no division held and no row of ktest was accounted.
+    #[test]
+    fn a_threshold_line_takes_the_last_windows_of_its_run_past_the_threshold()
+    {
+        // Calibration windows (one a tick lengthened), then the measured
+        // windows, three of them past the threshold; then a loop line.
+        let ws = [
+            at(1, &[4, 90, 4, 5, 4, 80, 4, 4, 70, 5, 75]),
+            at(2, &[9, 9]),
+        ]
+        .concat();
+        let lines = [threshold_line("t", &[80, 70, 75], 32), line("g", &[9, 9])];
+        let got = rows(&lines, &ws).unwrap();
+        let spans: Vec<(usize, Vec<u64>)> = got
+            .iter()
+            .map(|r| (r.warm_up, r.windows.iter().map(|w| w.sample).collect()))
+            .collect();
+        assert_eq!(spans, [(1, vec![80, 70, 75]), (0, vec![9, 9])]);
+    }
+
+    #[test]
+    fn a_threshold_line_with_too_few_windows_past_its_threshold_is_refused()
+    {
+        // Two windows past the threshold for a line of three samples.
+        let ws = at(1, &[4, 80, 4, 4, 70, 5]);
+        rows(&[threshold_line("t", &[80, 70, 75], 32)], &ws).unwrap_err();
+        // Three past it, but not the line's samples.
+        let ws = at(1, &[4, 80, 4, 71, 70, 5]);
+        rows(&[threshold_line("t", &[80, 70, 75], 32)], &ws).unwrap_err();
     }
 
     #[test]
@@ -926,18 +1065,15 @@ R 1000 1 14
     {
         // One window short.
         let ws = [at(1, &[5, 6, 5]), at(2, &[9])].concat();
-        let lines = [
-            (key("a"), summary(&[5, 6, 5])),
-            (key("b"), summary(&[9, 9])),
-        ];
+        let lines = [line("a", &[5, 6, 5]), line("b", &[9, 9])];
         rows(&lines, &ws).unwrap_err();
         // Misaligned: the line's samples are not the run's last windows.
         let ws = at(1, &[6, 5, 9, 1]);
-        let lines = [(key("a"), summary(&[6, 5, 9]))];
+        let lines = [line("a", &[6, 5, 9])];
         rows(&lines, &ws).unwrap_err();
         // A run that no line takes.
         let ws = [at(1, &[5, 6, 5]), at(2, &[9, 9])].concat();
-        let lines = [(key("a"), summary(&[5, 6, 5]))];
+        let lines = [line("a", &[5, 6, 5])];
         rows(&lines, &ws).unwrap_err();
     }
 }

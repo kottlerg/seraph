@@ -194,21 +194,29 @@ pub unsafe fn init_ap(_period_us: u64) {}
 
 /// Handle a supervisor timer interrupt.
 ///
-/// Called from `trap_dispatch` on scause = 5 (supervisor timer interrupt).
-/// Rearms the timer, then calls the scheduler tick which may preempt the
-/// current thread. The monotonic tick counter is derived from the `time`
+/// Called from `trap_dispatch` on scause = 5 (supervisor timer interrupt),
+/// with the interrupted `sepc` when the tick interrupted U-mode (`user_pc`),
+/// `None` otherwise. Reads the `time` CSR once and rearms the timer a period
+/// from it, records the tick's lateness against the deadline the previous tick
+/// armed (`sched::late_tick::on_tick`), then calls the scheduler tick which
+/// may preempt the current thread. The monotonic tick counter is derived from the `time`
 /// CSR (see [`current_tick`]) so that sleep deadlines stay phase-locked
 /// with userspace `Instant::now()` regardless of which hart delivers the
 /// next ISR.
-pub fn handle_tick()
+pub fn handle_tick(user_pc: Option<u64>)
 {
     let period = TIMER_PERIOD_TICKS.load(Ordering::Relaxed);
     // Rearm before calling schedule() so the next tick is not missed; the
     // stimecmp write also clears the pending STIP condition.
     #[cfg(not(test))]
-    write_stimecmp(read_time().wrapping_add(period));
+    {
+        let now = read_time();
+        let next = now.wrapping_add(period);
+        write_stimecmp(next);
+        crate::sched::late_tick::on_tick(now, next, period, user_pc);
+    }
     #[cfg(test)]
-    let _ = period;
+    let _ = (period, user_pc);
     // SAFETY: called from interrupt handler on a valid kernel stack.
     #[cfg(not(test))]
     unsafe {
@@ -295,9 +303,10 @@ pub fn elapsed_us() -> Option<u64>
 }
 
 /// Microseconds from `init()` to the `time` CSR value `time`, or `None`
-/// before `init()`.
+/// before `init()`: [`elapsed_us`]'s conversion, which the late-tick record
+/// (`sched::late_tick`) applies to the clock values it stamps.
 #[cfg(not(test))]
-fn us_at(time: u64) -> Option<u64>
+pub fn us_at(time: u64) -> Option<u64>
 {
     let boot = BOOT_TIME_TICKS.load(Ordering::Relaxed);
     if boot == 0

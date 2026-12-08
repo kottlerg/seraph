@@ -45,6 +45,7 @@
 //! | `PERCPU_CURRENT_OFFSET` | 104 | `current` |
 //! | `PERCPU_DIAG_OFFSET` | 112 | `diag` |
 //! | `PERCPU_RETURN_WORK_OFFSET` | 120 | `return_work` |
+//! | `PERCPU_USER_RESUME_PC_OFFSET` | 124 | `user_resume_pc` |
 //!
 //! ## This CPU's state
 //!
@@ -271,6 +272,19 @@ pub const PERCPU_DIAG_OFFSET: usize = core::mem::offset_of!(PerCpuData, diag);
     )
 )]
 pub const PERCPU_RETURN_WORK_OFFSET: usize = core::mem::offset_of!(PerCpuData, return_work);
+/// Byte offset of `PerCpuData::user_resume_pc`, GS- or `tp`-relative: every
+/// return to user mode stores the low 32 bits of the PC it resumes at there
+/// (`user_resume_store_asm!` in `arch::x86_64::idt` and
+/// `arch::riscv64::interrupts`), taking it as a `const` operand.
+#[cfg_attr(
+    test,
+    expect(
+        dead_code,
+        reason = "read only by the naked asm of the returns to user mode, which the host test build \
+                  does not compile"
+    )
+)]
+pub const PERCPU_USER_RESUME_PC_OFFSET: usize = core::mem::offset_of!(PerCpuData, user_resume_pc);
 
 /// The kinds of work a return to user mode owes, one bit each in
 /// [`PerCpuData::return_work`]. A producer sets its kind's bit in the word of
@@ -433,7 +447,16 @@ pub struct PerCpuData
     /// by them with an Acquire `fetch_and` ([`take_return_work`]) before they
     /// run the checks, so a bit set after the clear stays for the next return.
     pub return_work: AtomicU32,
-    _pad2: u32,
+    /// The low 32 bits of the user PC this CPU's latest return to user mode
+    /// resumed at, stored by every such return, in its naked asm after its
+    /// last return work (`user_resume_store_asm!`), and read by this CPU's
+    /// timer tick when it interrupted user mode late (`sched::late_tick`): a
+    /// tick at a PC whose low 32 bits differ fell due after user code ran.
+    /// The low half fills the word beside `return_work`, so the struct keeps
+    /// its size; two PCs that differ only above it read as the same PC, which
+    /// counts a tick as the guest's, never as the host's. Written and read only
+    /// by this CPU with interrupts masked; never leaves the kernel.
+    pub user_resume_pc: AtomicU32,
     /// This CPU's parked-receiver table: for a few endpoints, a receiver
     /// parked on the endpoint from this CPU, published without the endpoint's
     /// lock, which a call from this CPU claims first
@@ -470,7 +493,7 @@ impl PerCpuData
             current: AtomicPtr::new(core::ptr::null_mut()),
             diag: core::ptr::null(),
             return_work: AtomicU32::new(0),
-            _pad2: 0,
+            user_resume_pc: AtomicU32::new(0),
             recv_parked: crate::ipc::recv_park::RecvParkTable::new(),
             pmu: crate::perfmon::CpuPmu::new(),
         }

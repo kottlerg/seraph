@@ -1466,6 +1466,64 @@ CPU made the mark or left the fired nodes
 ([capability-internals.md](capability-internals.md#sole-reference-observers) § Sole-Reference
 Observers; [scheduling-internals.md](scheduling-internals.md#return-work) § Return Work).
 
+### Late Ticks
+
+Each CPU's timer interrupt, on entry and before `timer_tick`, reads the clock once, compares it
+with the deadline the previous tick armed, and arms the next (`sched::late_tick::on_tick`: on
+x86-64 the TSC against the TSC-deadline value, or the previous entry plus a period in periodic
+mode; on riscv64 `time` against `stimecmp`). A tick that entered a whole tick period or more past
+its deadline is recorded in a ring of 32 records in the CPU's `CpuDiag`
+(`LATE_TICK_RING`): the deadline in microseconds on the `ElapsedUs` clock, the tick's lateness,
+and the host part of it, the part the kernel can prove the guest did not cause. The rest of the
+lateness is the guest's. What the tick interrupted decides the host part
+(`sched::late_tick::classify`):
+
+- **User mode, at a PC other than the one this CPU's last return to user mode resumed at:** all
+  of it. Every return to user mode stores the low 32 bits of the PC it resumes at in the CPU's
+  `PerCpuData::user_resume_pc` (`user_resume_store_asm!` on each architecture,
+  [arch-interface.md](arch-interface.md) § `timer`). Interrupts are enabled by the return itself,
+  and neither `sysretq`, `iretq` nor `sret` opens an interrupt shadow, so a tick pending at the
+  return is taken before the first user instruction, at the stored PC. A tick taken at another
+  PC fell due after user code ran with interrupts on, and nothing in the guest kept it from being
+  taken. The slot is the 32-bit word beside `return_work`, so the per-CPU block keeps its size; a
+  PC that differs from the resume PC only above its low 32 bits reads as the resume PC, which
+  counts the tick as the guest's.
+- **User mode at the resume PC:** none. The tick may have fallen due while the kernel ran with
+  interrupts masked before the return.
+- **The idle halt:** the time from the later of the deadline and the halt's stamp. The idle loop
+  stamps the clock right before it halts (`note_halt`) and clears the stamp once the halt returns
+  (`end_halt`); every other interrupt taken in kernel mode clears it on entry, so a tick such an
+  interrupt delays is classified as kernel mode.
+- **Kernel mode anywhere else:** none.
+
+So the host part holds no time the kernel ran with interrupts masked, apart from the handler of an
+NMI (x86-64) or SSE event (riscv64) taken in the idle halt, which leaves the halt's stamp in
+place: microseconds, apart from a watchdog report, which fails the run in any case. An NMI or SSE
+event taken in user mode returns through a store, so a tick it delays is the guest's; a
+spurious interrupt (x86-64 vector 255) stores nothing, and a tick pending at its `iretq` is the
+host's, for the nanoseconds of that delivery. A unit test of `sched::late_tick` counts the
+returns to user mode in each architecture's entry and exit assembly against the store's uses, so
+an exit added without the store fails `cargo xtask test`.
+
+The record attributes tick lateness; it does not detect masked spans, which the hardlockup
+detector and the softlockup watchdog do. One limit follows. Under TCG without icount, QEMU's
+main-loop thread raises the timer's interrupt: when the host holds that thread while the vCPU
+runs, the tick cannot be taken before the hold ends, whatever the guest does, and the record
+rightly counts the lateness from the deadline as the host's; a guest masked span that ended
+inside that hold is hidden behind it. Under KVM the timer is delivered on the vCPU's own thread at
+the next instruction boundary with interrupts on, and under icount the vCPU thread runs expired
+timers at their exact deadlines, so no such hold arises. A masked span that recurs shows as guest
+lateness at every instance no hold coincides with.
+
+A thread reads its own CPU's ring through `SYS_SYSTEM_INFO(LateTicks)` and a cursor in its TCB
+(`LateTickCursor`), which the thread's first call on a CPU, and a call after its cursor was set
+on another CPU, set at that CPU's next record ([syscalls.md](syscalls.md) § `SYS_SYSTEM_INFO`).
+The tick is the ring's only writer and the call its only reader, both on the CPU with interrupts
+masked. The fast path, a tick on time, is one clock read shared with the timer's re-arm (x86-64
+periodic mode, which re-arms in hardware, reads the TSC for the record alone), two loads and two
+stores; the classification and the write are out of line
+([hot-path-account.md](hot-path-account.md)).
+
 ### Wake Preemption
 
 A thread queued on a CPU outranks the CPU's running thread when the highest non-empty run queue

@@ -4192,9 +4192,9 @@ fn select_fault_run(
 /// cap at its offset ([`FrameDesc::cap_offset`]), else one from the
 /// faulting thread's cache when it holds one (§ Per-CPU caches), else one
 /// covering run of the pool's, else the largest. A part of a reserved chunk,
-/// and a reserved chunk of a window of another window class than its thread's
-/// ([`window_class`]), release its window first
-/// ([`free_pool::Ledger::release_reserved_chunk`]).
+/// and a reserved chunk off `NORMAL`, release its window first
+/// ([`free_pool::Ledger::release_reserved_chunk`]); a reserved chunk is
+/// taken from its window whatever node the receiving thread is on.
 /// Whether the chunk is reserved is `reserved`, read in this hold from the
 /// chunk's entry ([`FaultTarget::reserved`]), else read from the table as it
 /// stands, so a retry after an undo that gave the chunk back to its window
@@ -4209,26 +4209,18 @@ fn select_fault_pages(
     if let Some(reg) = target.superpage
     {
         let reserved = l.reserved_as_read(reg, target.page_base, reserved);
-        // The thread's window class, read only for a reserved chunk, so a
-        // fault on any other chunk pays nothing for it.
-        let class = reserved.then(|| window_class(l, target.home));
-        // A window of another node's class goes back to the pool too, so the
-        // fault is backed from its own thread's node (§ Per-CPU caches).
-        let away = class.is_some_and(|class| {
-            l.reserved_class(reg, target.page_base)
-                .is_some_and(|window| window != class)
-        });
         // Off NORMAL a reserved window goes back to the pool rather than
         // be completed into one the kernel would promote.
-        if pages != DEMAND_CHUNK_PAGES || current_pressure() != PressureLevel::Normal || away
+        if pages != DEMAND_CHUNK_PAGES || current_pressure() != PressureLevel::Normal
         {
             if reserved
             {
                 l.release_reserved_chunk(reg, target.page_base, Cuts);
             }
         }
-        else if let Some(frame) = class
-            .and_then(|class| l.take_reserved_chunk(reg, target.page_base, class))
+        else if let Some(frame) = reserved
+            .then(|| l.take_reserved_chunk(reg, target.page_base))
+            .flatten()
             .or_else(|| reserve_superpage(l, target, reg, target.page_base))
         {
             return Ok(frame);
@@ -4366,18 +4358,17 @@ fn reserve_superpage(
     }
     let class = window_class(l, target.home);
     let run = l.pool.take_superpage(&mut l.arena, class, split)?;
-    l.reserve_window(reg, base, (run, class))
+    l.reserve_window(reg, base, run)
 }
 
 /// The window class of the receive thread whose node class is `home`
-/// (`free_pool::FreePool::window_class`): the class its faults' superpage
-/// windows take their runs from, and the only one whose windows' reserved
-/// chunks they take (services/memmgr/docs/memory-pool.md § Superpage
-/// windows). Its order is rebuilt from the kernel's distances
+/// (`free_pool::FreePool::window_class`): the class the superpage windows
+/// its faults open take their runs from (services/memmgr/docs/memory-pool.md
+/// § Superpage windows). Its order is rebuilt from the kernel's distances
 /// ([`home_order`]) only for a node with no memory. Class 0 for a fault that
 /// names no thread's node, and on a machine of one node.
 // Out of line, so its callers' fast paths do not hoist the class lookup's
-// setup into every fault: they need it only for a reserved chunk or a window.
+// setup into every fault: they need it only for a window that opens.
 #[inline(never)]
 fn window_class(l: &MemLedger, home: Option<u16>) -> u8
 {
@@ -4729,11 +4720,9 @@ fn record_shared(l: &MemLedger, req: &IpcMessage, answer: &mut Answer) -> Option
     }
     let reserve = l.growth_floor(pool_total_pages());
     // A fault that opens a superpage window goes to an exclusive hold
-    // ([`reserve_superpage`]); a fault on a reserved chunk of a window of
-    // this thread's window class takes its part of the window's run here,
-    // with no split ([`free_pool::Ledger::fault_shared_window`]), and one of
-    // another class's goes to an exclusive hold, which releases the window
-    // ([`select_fault_pages`]).
+    // ([`reserve_superpage`]); a fault on a reserved chunk takes its part of
+    // the window's run here, with no split
+    // ([`free_pool::Ledger::fault_shared_window`]).
     // SAFETY: this thread holds G shared and the stripe of `rec`, the
     // process the fault's badge names (`stripe_key`), which its turn took
     // before G; `answer.cache` and `answer.slots` are this thread's caches,
@@ -4749,9 +4738,7 @@ fn record_shared(l: &MemLedger, req: &IpcMessage, answer: &mut Answer) -> Option
             last_pressure_state(),
             pool_total_pages(),
             &mut answer.runs,
-            Superpages::Served {
-                order: &answer.order,
-            },
+            Superpages::Served,
         )
     }
     .ok()?;
@@ -5303,8 +5290,7 @@ fn take_further(
 /// region's draw room above its floor, [`evict::draw_floor`]; else
 /// [`free_pool::Ledger::admissible`]), or no run of the faulting thread's
 /// cache or one contiguous free run covers it, or its record's slots cannot
-/// be secured, or it is reserved in a window of another window class than
-/// the faulting thread's ([`window_class`]).
+/// be secured.
 fn take_window_chunk(
     l: &mut MemLedger,
     target: &FaultTarget,
@@ -5348,10 +5334,7 @@ fn take_window_chunk(
     }
     else if entry.state() == ChunkState::Reserved
     {
-        // A window of another node's class ends the stream here, as on the
-        // shared path, so no chunk is backed from that node's memory.
-        let class = window_class(l, target.home);
-        Some(l.take_reserved_chunk(reg, base, class)?)
+        Some(l.take_reserved_chunk(reg, base)?)
     }
     else
     {

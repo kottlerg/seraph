@@ -21,15 +21,16 @@
 //! the piece's first page, so one alias left behind refuses it.
 //!
 //! A call that the kernel continues (core/kernel/docs/syscalls.md § Continued
-//! Syscalls) leaves its argument registers advanced and its instruction
-//! pointer at the syscall instruction; [`AliasSpan::is_continuation`] and
-//! [`ip_at_syscall`] read both from a `SYS_THREAD_READ_REGS` frame.
+//! Syscalls) leaves its argument registers advanced, its syscall-number
+//! register as the thread entered with it, and its instruction pointer at the
+//! syscall instruction; [`AliasSpan::is_continuation`] and [`ip_at_syscall`]
+//! read them from a `SYS_THREAD_READ_REGS` frame.
 
 use syscall::{
     cap_create_aspace, cap_create_cspace, cap_delete, cap_info, mem_map, mem_unmap_reclaim,
     memory_merge, memory_split,
 };
-use syscall_abi::{CAP_INFO_MEMORY_SIZE, MAP_WRITABLE, PAGE_SIZE, SyscallError};
+use syscall_abi::{CAP_INFO_MEMORY_SIZE, MAP_WRITABLE, PAGE_SIZE, SYS_MEM_UNMAP, SyscallError};
 
 use crate::TestContext;
 
@@ -56,13 +57,13 @@ const POOL_SLACK_PAGES: u64 = 16;
 const ARG0_OFFSET: usize = crate::arch::ARG1_OFFSET + 8;
 /// Byte offset of a syscall's third argument register (`rdx`).
 #[cfg(target_arch = "x86_64")]
-const ARG2_OFFSET: usize = crate::arch::ARG1_OFFSET - 8;
+pub const ARG2_OFFSET: usize = crate::arch::ARG1_OFFSET - 8;
 /// Byte offset of a syscall's first argument register (`a0`).
 #[cfg(target_arch = "riscv64")]
 const ARG0_OFFSET: usize = crate::arch::ARG1_OFFSET - 8;
 /// Byte offset of a syscall's third argument register (`a2`).
 #[cfg(target_arch = "riscv64")]
-const ARG2_OFFSET: usize = crate::arch::ARG1_OFFSET + 8;
+pub const ARG2_OFFSET: usize = crate::arch::ARG1_OFFSET + 8;
 
 /// A piece and an address space with the piece mapped at every 1 MiB step of
 /// the span; on drop the span is unmapped with its tables reclaimed (a span
@@ -183,13 +184,23 @@ impl<'a> AliasSpan<'a>
     /// Whether the register file `regs` (as `SYS_THREAD_READ_REGS` returns
     /// it) of a thread held at a continued `SYS_MEM_UNMAP` (flags 0) of the
     /// whole span, made with the aspace cap `arg0_expected`, is the frame of
-    /// a continuation and not of the call's final return: the cap is
-    /// unchanged, the VA is advanced to a 2 MiB boundary inside the span, and
-    /// the page count is reduced by the pages done.
+    /// a continuation and not of the call's final return: the syscall-number
+    /// register still holds `SYS_MEM_UNMAP`, the cap is unchanged, the VA is
+    /// advanced to a 2 MiB boundary inside the span, and the page count is
+    /// reduced by the pages done.
+    ///
+    /// The arguments alone do not tell the two apart on x86-64: the final
+    /// return of an entry that a continuation began writes its result to
+    /// `rax`, the number register, and leaves the argument registers as that
+    /// entry found them, and that return is a delivery point
+    /// (docs/fault-handling.md § Delivery points) with `rip` past the
+    /// `syscall` instruction. On riscv64 the result goes to `a0`, the cap's
+    /// register.
     #[must_use]
     pub fn is_continuation(&self, arg0_expected: u64, regs: &[u8]) -> bool
     {
-        let (Ok(arg0), Ok(arg1), Ok(arg2)) = (
+        let (Ok(nr), Ok(arg0), Ok(arg1), Ok(arg2)) = (
+            crate::spawn::reg_word(regs, crate::arch::SYSCALL_NR_OFFSET),
             crate::spawn::reg_word(regs, ARG0_OFFSET),
             crate::spawn::reg_word(regs, crate::arch::ARG1_OFFSET),
             crate::spawn::reg_word(regs, ARG2_OFFSET),
@@ -209,7 +220,8 @@ impl<'a> AliasSpan<'a>
         {
             return false;
         };
-        arg0 == arg0_expected
+        nr == SYS_MEM_UNMAP
+            && arg0 == arg0_expected
             && done > 0
             && done < self.span_pages
             && arg1.is_multiple_of(PIECE_PAGES * PAGE_SIZE)

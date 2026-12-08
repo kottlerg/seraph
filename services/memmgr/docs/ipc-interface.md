@@ -681,6 +681,7 @@ universal — returns aggregate counts only, no caps and no state change.
 | data[51] | `reserved_bytes` — subset of `data[3]` in the parts of superpage windows' runs that back their reserved chunks: free pages of runs each kept whole for its window, owned, mapped nowhere and charged to no node; released to the free runs below `PRESSURE_NORMAL` and before a selection fails ([`memory-pool.md`](memory-pool.md#superpage-windows) § Superpage windows) |
 | data[52] | `windows_reserved` — the superpage windows memmgr has reserved, a count that only moves up, wrapping |
 | data[53] | `windows_filled` — the superpage windows a fault took the last reserved chunk of, each then backed whole from its one aligned run ([memory-pool.md](memory-pool.md) § Superpage windows); a count that only moves up, wrapping |
+| data[54] | `stranded_bytes` — the pages of the runs memmgr could not file: a run returned to the pool through the arena's reserve, the last resort once no other slot can be had (`Ledger::file_last`), that found the reserve spent and merged with no neighbour. Any return of a run to the pool can come to it, a grant's rollback, a fault's or an eviction's give-back and a part of a released superpage window's run among them: owned, counted in `pool_total_bytes` and in no other account, and out of circulation for good ([`memory-pool.md`](memory-pool.md#metadata-arena) § Metadata Arena; [`memory-pool.md`](memory-pool.md#superpage-windows) § Superpage windows, Demotion); a part of the pages in no account (below), 0 while every run has been filed, and it only moves up |
 
 The all-RAM-accounted identity is `data[0] == data[1] + data[2]`: every page
 is either fixed kernel reserve or in memmgr's pool. `pool_total` counts owned
@@ -741,7 +742,9 @@ or a grant memmgr is zeroing, or in no account. memmgr keeps each page it owns
 in one of the five accounts, so the pages in no account do not rise while it
 loses none; a reader that finds
 them above an earlier read once eviction has settled (`data[9]` and `data[10]`
-zero) has found pages memmgr lost. Each of the five accounts is kept as a
+zero) has found pages memmgr lost. `stranded_bytes` (`data[54]`) counts those
+of the runs memmgr could not file, which it knows it lost; a rise of the pages
+in no account beyond it is a page lost unawares. Each of the five accounts is kept as a
 running sum, so the reply costs no walk.
 `cached_bytes` (`data[23]`) and `reserved_bytes` (`data[51]`) are part of
 `data[3]`, so no identity above moves when a free run enters or leaves a
@@ -752,7 +755,7 @@ the faults served, and the restores' hold and the holds of each kind against
 the time elapsed. memmgr times a sample of the holds, not each, so that the
 timing costs the holds a sixteenth of what timing every one would; the
 sample's mean hold stands for the kind's.
-`data[3]` to `data[53]` are appended after the identity terms;
+`data[3]` to `data[54]` are appended after the identity terms;
 readers needing only the identity may ignore them.
 
 ### Label 7: `REGISTER_REGION`

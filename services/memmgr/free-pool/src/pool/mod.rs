@@ -512,7 +512,8 @@ impl FreePool
         self.stranded = self.stranded.saturating_add(run.page_count);
     }
 
-    /// Pages stranded so far ([`FreePool::strand`]).
+    /// Pages stranded so far ([`FreePool::strand`]), which
+    /// `QUERY_POOL_STATUS` reports as `data[54]`.
     #[must_use]
     pub const fn stranded_pages(&self) -> u64
     {

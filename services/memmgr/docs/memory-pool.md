@@ -710,7 +710,8 @@ carved from its own pool:
   allocation except a last-resort return of a run to the pool (above), so
   every other allocation sees the arena as full while that slot is still free,
   and the arena grows first. A run such a return cannot file, the reserve spent,
-  is counted stranded (`FreePool::stranded_pages`).
+  is counted stranded (`FreePool::stranded_pages`), which `QUERY_POOL_STATUS` reports
+  ([ipc-interface.md](ipc-interface.md) § Label 6, `data[54]`).
 - When no slot outside the reserve is free, memmgr pulls one frame from the pool
   (contiguous, one page), maps it at the next arena page in its own address
   space, and carves it into free slots. When the pool itself is empty (the
@@ -1176,7 +1177,9 @@ arena page carved from the run's own first page, mapped once with no page-table 
 (`WindowCuts::map_arena_page`), and when that carve fails, through the reserve
 (`Ledger::file_last`). With the reserve spent too, a run that merges with no neighbour stays owned,
 counted in the pool's total and out of circulation, and its pages are counted stranded
-(`FreePool::stranded_pages`), a count nothing outside memmgr reads yet.
+(`FreePool::stranded_pages`), which `QUERY_POOL_STATUS` reports as `data[54]`, a part of the
+pages in no account ([ipc-interface.md](ipc-interface.md) § Label 6). It stays 0 while every run
+is filed, and svctest requires it 0 whenever a phase settles memory and at the end of its run.
 The kernel counts a Memory object's mappings per frame
 ([core/kernel/docs/syscalls.md](../../../core/kernel/docs/syscalls.md) § `SYS_CAP_INFO`,
 `CAP_INFO_MEMORY_MAPPINGS`), so a part split off a mapped `W` keeps the mappings of its frames, and

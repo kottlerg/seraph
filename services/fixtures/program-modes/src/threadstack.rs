@@ -62,17 +62,18 @@
 //!     process prints `PASS`. Exits `SUCCESS`.
 //!   * `eager-bigframe` — for a pinned run, which has no pager to register a
 //!     region with: `bigframe` with no region, a worker that parks, and then
-//!     the big-frame worker, both asking for 16 pages of stack, the second
-//!     placed directly above the parked worker's one-page IPC buffer, itself
-//!     directly above the parked worker's eager stack, and a frame of
-//!     23 pages, the eager stack, its guard, and 3 pages, whose lowest byte
-//!     lies in the parked worker's mapped eager stack. Same verdict as
-//!     `guard`; a stack with no guard below it, over mapped memory, lets the
-//!     frame return and the process print `SURVIVED (BUG)`.
+//!     the big-frame worker, both asking for 16 pages of stack, whose guard
+//!     std places `BELOW_GUARD_PAGES` above the parked worker's 64 KiB-aligned
+//!     stack top, and a frame of 35 pages, the eager stack, its guard, that
+//!     gap, and 3 pages, whose lowest byte lies in the parked worker's mapped
+//!     eager stack. Same verdict as `guard`; a stack with no guard below it,
+//!     over mapped memory, lets the frame return and the process print
+//!     `SURVIVED (BUG)`.
 //!
-//! A worker that finds its guard not directly above the region registered for
-//! it prints `layout: ` and the two addresses, and exits with code 5, which
-//! fails the phase.
+//! A worker that finds its guard not where the mode places mapped memory below
+//! it (directly above the region registered for it, or `BELOW_GUARD_PAGES`
+//! above the parked worker's stack top) prints `layout: ` and the two
+//! addresses, and exits with code 5, which fails the phase.
 //!
 //! Idiomatic `std` only — no direct Seraph cap awareness. The stack
 //! machinery lives entirely in `std::sys::thread` / `std::os::seraph`.
@@ -130,11 +131,12 @@ const EAGER_STACK_BYTES: usize = EAGER_STACK_PAGES * 4096;
 /// 41 KiB, inside the 16-page eager stack with room for the frames above.
 const EAGER_GROW_DEPTH: u64 = 10;
 
-/// `eager-bigframe` frame size: the eager stack, its guard, and 3 pages, so
-/// the frame's lowest byte lies 3 pages below the guard, past the one-page
-/// IPC buffer reserved just below it and near the top of the eager stack
-/// below that.
-const EAGER_BIG_FRAME_BYTES: usize = (EAGER_STACK_PAGES + GUARD_PAGES + 3) * 4096;
+/// `eager-bigframe` frame size: the eager stack, its guard, the
+/// `BELOW_GUARD_PAGES` between that guard and the parked worker's stack top,
+/// and 3 pages, so the frame's lowest byte lies 3 pages below the parked
+/// worker's stack top, in its mapped eager stack.
+const EAGER_BIG_FRAME_BYTES: usize =
+    (EAGER_STACK_PAGES + GUARD_PAGES + BELOW_GUARD_PAGES + 3) * 4096;
 
 /// Locals of `split_frame`: with its return-address save, a frame of 6128
 /// bytes, which riscv64 LLVM allocates as 2032 bytes and then 4096, writing
@@ -187,7 +189,7 @@ pub fn main() -> ExitCode
     }
     else if std::env::args().any(|a| a == "eager-bigframe")
     {
-        bigframe(eager_big_frame, Below::IpcBuffer)
+        bigframe(eager_big_frame, Below::ParkedStack)
     }
     else if std::env::args().any(|a| a == "eager-grow")
     {
@@ -406,9 +408,9 @@ fn big_frame() -> u8
 #[inline(never)]
 #[expect(
     clippy::large_stack_frames,
-    reason = "the frame is the fixture: `buf`, `EAGER_BIG_FRAME_BYTES` (23 pages), is larger \
-              than a pinned process's 16-page eager thread stack and its guard, so its stack \
-              probes reach the guard"
+    reason = "the frame is the fixture: `buf`, `EAGER_BIG_FRAME_BYTES` (35 pages), is larger \
+              than a pinned process's 16-page eager thread stack, its guard and the gap below \
+              that guard, so its stack probes reach the guard"
 )]
 fn eager_big_frame() -> u8
 {
@@ -430,11 +432,14 @@ enum Below
     /// registers and writes, which the worker checks with
     /// [`check_below_guard`].
     Region,
-    /// A pinned process, which has no pager: the parked worker's one-page IPC
-    /// buffer, which the arena places directly below the next eager stack's
-    /// guard, above the parked worker's eager stack. Eager stacks and IPC
-    /// buffers are placed page-granular, so nothing lies between them.
-    IpcBuffer,
+    /// A pinned process, which has no pager: the parked worker's eager stack,
+    /// mapped whole at spawn, which the worker checks with
+    /// [`check_above_parked`]. An eager stack of 16 pages has a 64 KiB-aligned
+    /// usable base and so a 64 KiB-aligned top, and std places the next one's
+    /// usable base at the next 64 KiB boundary above its guard, so the next
+    /// guard begins `BELOW_GUARD_PAGES` above that top
+    /// (docs/userspace-memory-model.md § Page Reservations).
+    ParkedStack,
 }
 
 /// Register a demand region of `BELOW_GUARD_PAGES` pages, write each of its
@@ -482,31 +487,62 @@ fn check_below_guard(below_end: u64)
     }
 }
 
+/// Check, on the worker about to overflow, that its guard begins
+/// `BELOW_GUARD_PAGES` above `parked_top`, the parked worker's stack top,
+/// where [`eager_big_frame`]'s lowest byte lands in the parked worker's
+/// mapped stack. A guard placed elsewhere leaves that byte on other memory, on
+/// which the mode could pass with the defect it guards present: print
+/// `layout: ` and both addresses, and exit with code 5.
+fn check_above_parked(parked_top: u64)
+{
+    let guard = stack_top().saturating_sub((EAGER_STACK_PAGES + GUARD_PAGES) * 4096) as u64;
+    let expected = parked_top.saturating_add((BELOW_GUARD_PAGES * 4096) as u64);
+    if guard != expected
+    {
+        println!("layout: guard at {guard:#x}, parked stack top at {parked_top:#x}");
+        let _ = std::io::stdout().flush();
+        std::process::exit(5);
+    }
+}
+
 /// Run `frame`, a frame larger than its worker's stack and guard that writes
 /// only its lowest byte, on a worker whose guard lies directly above mapped
 /// memory, which `below` names: `bigframe` with [`big_frame`],
 /// `eager-bigframe` with [`eager_big_frame`].
 fn bigframe(frame: fn() -> u8, below: Below) -> ExitCode
 {
-    // For `Below::IpcBuffer`, a parked worker: its eager stack, mapped whole at
-    // spawn, and then its IPC buffer are reserved before the big-frame
-    // worker's stack, which the arena places directly above them.
+    // For `Below::ParkedStack`, a parked worker: its eager stack, mapped whole
+    // at spawn, is reserved before the big-frame worker's stack, which the
+    // arena places above it. The worker reports its stack top before parking.
     let (release, parked) = std::sync::mpsc::channel::<()>();
-    let (parked_worker, below_end) = match below
+    let (parked_worker, below_end, parked_top) = match below
     {
-        Below::Region => (None, Some(map_below_guard())),
-        Below::IpcBuffer =>
+        Below::Region => (None, Some(map_below_guard()), None),
+        Below::ParkedStack =>
         {
+            let (top_tx, top_rx) = std::sync::mpsc::channel::<u64>();
             let parked_worker = spawn_worker(move || {
+                let _ = top_tx.send(stack_top() as u64);
                 let _ = parked.recv();
             });
-            (Some(parked_worker), None)
+            let Ok(top) = top_rx.recv()
+            else
+            {
+                println!("layout: the parked worker reported no stack top");
+                let _ = std::io::stdout().flush();
+                std::process::exit(5);
+            };
+            (Some(parked_worker), None, Some(top))
         }
     };
     let worker = spawn_worker(move || {
         if let Some(end) = below_end
         {
             check_below_guard(end);
+        }
+        if let Some(top) = parked_top
+        {
+            check_above_parked(top);
         }
         println!("about to overflow");
         let _ = std::io::stdout().flush();
@@ -554,18 +590,24 @@ fn over_the_guard(overflow: fn() -> u8) -> ExitCode
 }
 
 /// The calling thread's usable stack base: its top is the page boundary at or
-/// above this frame, and the stack is `USABLE_STACK_PAGES` pages. A top
-/// misjudged by a page or more (entry frames above this one larger than a
-/// page) puts the computed base below the real one; the dry run's descent
-/// then faults on the guard before `about to overflow` is printed, which
-/// fails the phase.
-#[inline(never)]
+/// above this frame ([`stack_top`]), and the stack is `USABLE_STACK_PAGES`
+/// pages. A top misjudged by a page or more (entry frames above this one
+/// larger than a page) puts the computed base below the real one; the dry
+/// run's descent then faults on the guard before `about to overflow` is
+/// printed, which fails the phase.
 fn usable_base() -> usize
+{
+    stack_top().saturating_sub(USABLE_STACK_PAGES * 4096)
+}
+
+/// The calling thread's stack top, taken as the page boundary at or above
+/// this frame: the thread's entry frames above it are less than a page.
+#[inline(never)]
+fn stack_top() -> usize
 {
     let here = 0u8;
     let here = std::ptr::from_ref(std::hint::black_box(&here)).addr();
-    let top = here.next_multiple_of(4096);
-    top.saturating_sub(USABLE_STACK_PAGES * 4096)
+    here.next_multiple_of(4096)
 }
 
 /// Descend the stack one written page per frame until this frame's buffer is

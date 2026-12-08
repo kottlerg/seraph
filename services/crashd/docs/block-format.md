@@ -68,8 +68,10 @@ A block lacks a line, and so reads incomplete, in these cases alone: a sink drop
 above; logd's instance died holding it unwritten ([logd IPC
 interface](../../logd/docs/ipc-interface.md#lines-lost-by-decision) § Lines lost by decision);
 crashd died before sending it; or logd did not take a line crashd sends after the decline within
-that log call's own bound ([operation.md](operation.md) § Bounds), a drop crashd's log library
-counts and reports as `log: <n> lines dropped`.
+that log call's own bound ([operation.md](operation.md) § Bounds): a line logd refused until the
+bound ended, which crashd's log library counts and reports as `log: <n> lines dropped`, or one
+whose call logd left unanswered, which the library cannot tell from a line logd took and does not
+count.
 
 ---
 

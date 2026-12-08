@@ -6,9 +6,9 @@
 //! Per-process address-space bounds: the heap and reservation arena placed in
 //! the zones sized to the user half, one allocation far past the free heap
 //! tail, freed reservation VA reused past any fixed run-table size, a
-//! main-thread TLS block wider than a page, demand regions placed at the
-//! demand alignment, spawned threads' IPC buffers in the arena, and the
-//! loader's parse of the stack note std emits.
+//! main-thread TLS block wider than a page, demand regions and reservations of
+//! a whole chunk or more placed at the demand alignment, spawned threads' IPC
+//! buffers in the arena, and the loader's parse of the stack note std emits.
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -46,6 +46,10 @@ pub fn phases() -> &'static [Phase]
         Phase {
             name: "demand_regions_aligned",
             run: demand_regions_aligned_phase,
+        },
+        Phase {
+            name: "reservations_chunk_aligned",
+            run: reservations_chunk_aligned_phase,
         },
         Phase {
             name: "wide_main_tls",
@@ -274,6 +278,190 @@ pub fn demand_regions_aligned_phase(_: &Caps)
             .expect("demand_regions_aligned: unregister");
     }
     unreserve_pages(skew);
+}
+
+/// `reserve_pages` places a reservation of a 64 KiB chunk or more at a
+/// 64 KiB-aligned start (`process_layout::reservation_align`), whatever the
+/// arena's lowest free VA, which a one-page reservation first leaves off the
+/// alignment. A contiguous grant of two whole chunks, which memmgr carves at a
+/// 64 KiB-aligned frame while its pool holds a free run of one chunk less a
+/// page past the grant (docs/userspace-memory-model.md § Page Reservations),
+/// then maps there, on riscv64 as one Svnapot group a chunk
+/// (core/kernel/docs/memory-internals.md § NAPOT Contiguity (RISC-V)): there a
+/// touch of one page reads in a harvest as a touch of its whole chunk, on
+/// x86_64 as a touch of the page alone. Every page then reads back through the
+/// mapping what was stored through it. On riscv64 the phase fails before the
+/// grant when memmgr reports no such run: the pool is then not in the state
+/// the check needs.
+pub fn reservations_chunk_aligned_phase(_: &Caps)
+{
+    let skew = reserve_pages(1).expect("reservations_chunk_aligned: reserve_pages(1)");
+    reservations_take_chunk_alignment();
+    chunk_grant_maps_as_groups();
+    unreserve_pages(skew);
+}
+
+/// Reserves ranges of one chunk or more, each checked 64 KiB-aligned, and
+/// releases them.
+fn reservations_take_chunk_alignment()
+{
+    const LENGTHS: [u64; 4] = [16, 17, 32, 33];
+    let align = process_layout::DEMAND_REGION_ALIGN;
+    let mut ranges: Vec<ReservedRange> = Vec::with_capacity(LENGTHS.len());
+    for pages in LENGTHS
+    {
+        let range = reserve_pages(pages)
+            .unwrap_or_else(|e| panic!("reservations_chunk_aligned: reserve {pages} pages: {e:?}"));
+        let base = range.va_start();
+        assert!(
+            base.is_multiple_of(align),
+            "a {pages}-page reservation at {base:#x} is not aligned to {align:#x}"
+        );
+        ranges.push(range);
+    }
+    for range in ranges
+    {
+        unreserve_pages(range);
+    }
+}
+
+/// Maps a contiguous grant of two chunks into a reservation of its length and
+/// checks that a touch of one page reads as a touch of its chunk on riscv64,
+/// then that every page reads back.
+///
+/// memmgr carves the grant at a 64 KiB-aligned frame when its pool holds a
+/// free run of the grant's pages and one chunk less a page, which holds such a
+/// stretch wherever it starts, and its arena a free slot for the pages below
+/// it, which the request ensures before it selects
+/// (services/memmgr/docs/memory-pool.md § Free-Pool Data Structure, Chunk
+/// alignment). The largest free run (`QUERY_POOL_STATUS` `data[5]`) read
+/// before the grant establishes the first, so on riscv64 a chunk that then
+/// reads per page is a failure of the mapping, not of the pool.
+fn chunk_grant_maps_as_groups()
+{
+    let page = PAGE as u64;
+    let pages = process_layout::RESERVATION_CHUNK_PAGES.saturating_mul(2);
+    let aligned_run = pages
+        .saturating_add(process_layout::RESERVATION_CHUNK_PAGES)
+        .saturating_sub(1)
+        .saturating_mul(page);
+    let largest = crate::phases::memmgr::pool_free_and_largest().1;
+    assert!(
+        !cfg!(target_arch = "riscv64") || largest >= aligned_run,
+        "reservations_chunk_aligned: the pool is not in the state the check needs: its largest \
+         free run of {largest} bytes is below the {aligned_run} bytes from which memmgr carves a \
+         {pages}-page grant at a 64 KiB-aligned frame"
+    );
+    std::os::seraph::log!("reservations_chunk_aligned: largest free run {largest} bytes");
+    let (cap, region_id) = crate::phases::memmgr::try_request_contiguous(
+        u32::try_from(pages).expect("two chunks' pages fit a u32"),
+    )
+    .unwrap_or_else(|label| panic!("reservations_chunk_aligned: grant replied {label:#x}"));
+    let range =
+        reserve_pages(pages).expect("reservations_chunk_aligned: reserve the grant's range");
+    let va = range.va_start();
+    let aspace = startup_info().self_aspace;
+    // SAFETY: `range` is a fresh reservation from the per-process arena, owned
+    // here: VA no Rust object or IPC page occupies.
+    unsafe {
+        std::os::seraph::mem_map_funded(
+            cap,
+            aspace,
+            va,
+            0,
+            pages,
+            syscall_abi::MAP_READ | syscall_abi::MAP_WRITABLE,
+        )
+    }
+    .unwrap_or_else(|e| panic!("reservations_chunk_aligned: map the grant: {e}"));
+    // A touch of one page of a chunk reads as a touch of the whole chunk where
+    // the chunk is one Svnapot group (core/kernel/docs/syscalls.md
+    // § `SYS_ASPACE_HARVEST`). The fresh leaves read accessed and the first
+    // harvest clears them; no page has been touched, so no translation of one is
+    // cached and each touch below sets an accessed bit.
+    let harvest = || {
+        let mut bitmap = [0u8; 4];
+        let count = syscall::aspace_harvest(aspace, va, pages, &mut bitmap)
+            .unwrap_or_else(|e| panic!("reservations_chunk_aligned: harvest: {e}"));
+        (count, bitmap)
+    };
+    let fresh = harvest();
+    assert_eq!(
+        fresh,
+        (pages, [0xFF; 4]),
+        "the grant's fresh pages should read accessed"
+    );
+    assert_eq!(
+        harvest(),
+        (0, [0; 4]),
+        "a second harvest should report no page"
+    );
+    let touched = [3u64, 21];
+    for p in touched
+    {
+        // SAFETY: the page lies in the grant mapped read-write above, which
+        // holds no Rust object.
+        unsafe { (va.wrapping_add(p.wrapping_mul(page)) as *mut u64).write_volatile(p) };
+    }
+    let expected = if cfg!(target_arch = "riscv64")
+    {
+        (pages, [0xFF; 4])
+    }
+    else
+    {
+        (2, [1 << 3, 0, 1 << 5, 0])
+    };
+    assert_eq!(
+        harvest(),
+        expected,
+        "a touch of one page of each chunk should read as a touch of the chunk on riscv64 and of \
+         the page alone on x86_64"
+    );
+    grant_reads_back(va, pages);
+    // SAFETY: no reference into the mapping outlives the accesses above.
+    unsafe { syscall::mem_unmap(aspace, va, pages) }
+        .expect("reservations_chunk_aligned: unmap the grant");
+    crate::phases::memmgr::release_grant(cap, region_id);
+    unreserve_pages(range);
+}
+
+/// Stores a distinct word at each end of each of `pages` pages from `va`,
+/// then reads each back. The caller has mapped the pages read-write, and no
+/// Rust object lies in them.
+fn grant_reads_back(va: u64, pages: u64)
+{
+    let page = PAGE as u64;
+    let word = |p: u64, last: bool| {
+        let at = if last { page.saturating_sub(8) } else { 0 };
+        va.wrapping_add(p.wrapping_mul(page)).wrapping_add(at)
+    };
+    let value = |p: u64, last: bool| {
+        0x5A00u64
+            .wrapping_add(p.wrapping_mul(2))
+            .wrapping_add(u64::from(last))
+    };
+    for p in 0..pages
+    {
+        for last in [false, true]
+        {
+            // SAFETY: the word lies in the pages the caller mapped read-write,
+            // which hold no Rust object.
+            unsafe { (word(p, last) as *mut u64).write_volatile(value(p, last)) };
+        }
+    }
+    for p in 0..pages
+    {
+        for last in [false, true]
+        {
+            // SAFETY: as for the stores above.
+            let read = unsafe { (word(p, last) as *const u64).read_volatile() };
+            assert_eq!(
+                read,
+                value(p, last),
+                "page {p} of a chunk-aligned grant mapping read back another value"
+            );
+        }
+    }
 }
 
 /// svctest's main TLS block is wider than a page: the loader maps all of it,

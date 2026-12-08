@@ -603,7 +603,11 @@ encoding), letting hardware cache one TLB entry for the window (`try_promote_nap
 memory type takes no part beyond agreeing, so a cacheable run coalesces as an MMIO one does. memmgr
 backs a demand chunk of a 64 KiB-aligned region from a 64 KiB-aligned run where it can
 ([services/memmgr/docs/memory-pool.md](../../../services/memmgr/docs/memory-pool.md) § Per-CPU
-caches), which is what makes demand-paged memory eligible.
+caches), which is what makes demand-paged memory eligible. ruststd places a reservation of a chunk
+or more 64 KiB-aligned, and memmgr carves a contiguous grant of whole chunks at a 64 KiB-aligned
+frame where its pool allows
+([docs/userspace-memory-model.md](../../../docs/userspace-memory-model.md) § Page Reservations,
+Placement), which makes such a grant mapped there eligible too.
 
 A `SYS_MEM_MAP` call writes a group it covers whole without that rewrite: each window of its range
 whose VA and frame are both 64 KiB-aligned and whose 16 frames take one memory type

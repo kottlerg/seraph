@@ -191,6 +191,30 @@ the process via the page-reservation allocator inside `std::sys::seraph`.
   reservations). The caller is responsible for `mem_unmap` before
   `unreserve_pages`, after a failed map too, since a map refused part-way
   can leave the pages before the failing one mapped.
+- **Placement.** A reservation is the arena's lowest fit. A reservation
+  of 16 pages or more, a 64 KiB demand chunk, starts 64 KiB-aligned
+  (`process_layout::reservation_align`), so each whole chunk of it
+  counted from its start is an aligned window, the size of a riscv64
+  Svnapot group: a Memory cap of whole chunks, which memmgr carves at a
+  64 KiB-aligned frame where its pool allows, or a size-aligned MMIO window maps there as one
+  Svnapot translation a chunk with no rule at the caller ([Memory
+  Subsystem Internals § NAPOT Contiguity
+  (RISC-V)](../core/kernel/docs/memory-internals.md#napot-contiguity-risc-v)).
+  memmgr carves a best-fit request of whole chunks at a 64 KiB-aligned
+  frame unless neither the best-fit run nor the run best fit finds for the
+  request and one chunk less a page holds the request past such a frame, or
+  its arena has no free slot for the pages split off below it; the request
+  is then carved at the best-fit run's base
+  ([memmgr Memory Pool § Free-Pool Data
+  Structure](../services/memmgr/docs/memory-pool.md#free-pool-data-structure),
+  Chunk alignment).
+  The maintainer decided on this default, which applies on both
+  architectures, at the cost of four bits of ASLR on each such range
+  ([Growth Zones](#growth-zones)). A reservation no free run holds aligned
+  takes the lowest page-aligned fit rather than fail, since the alignment
+  serves the TLB alone. A shorter reservation is page-aligned. An eager
+  thread stack, in a process with no pager, places the pages above its
+  guard as a reservation of their length is placed.
 - **Arena.** Each process carves its arena out of its own address space
   on first use, in the arena zone sized to its user half
   ([Growth Zones](#growth-zones)). The arena base is drawn per process
@@ -210,13 +234,10 @@ the process via the page-reservation allocator inside `std::sys::seraph`.
   memmgr's per-CPU cache refill prefers, among the runs its best fit
   offers, one from which its chunk runs start 64 KiB-aligned, so a chunk
   backed from a cache is often congruent but not always. A chunk backed from
-  the pool, when the cache is empty, is carved at a 64 KiB-aligned frame as
-  best fit carves every whole chunk, unless neither the best-fit run nor the
-  run best fit finds for one chunk less a page more holds an aligned
-  stretch, or memmgr's arena has no free slot for the pages below it
-  ([memmgr Memory Pool § Free-Pool Data
-  Structure](../services/memmgr/docs/memory-pool.md#free-pool-data-structure),
-  [§ Per-CPU caches](../services/memmgr/docs/memory-pool.md#per-cpu-caches)).
+  the pool, when the cache is empty, is carved as best fit carves every
+  request of whole chunks, at a 64 KiB-aligned frame but in the pool states
+  the Placement item above names
+  ([§ Per-CPU caches](../services/memmgr/docs/memory-pool.md#per-cpu-caches)).
   A 2 MiB-aligned window lying whole in a region is backed from one 2 MiB-aligned
   run when its first fault comes at `NORMAL` with no chunk of it backed, and
   the kernel maps it as one large leaf once its process has faulted every chunk
@@ -224,8 +245,8 @@ the process via the page-reservation allocator inside `std::sys::seraph`.
   windows](../services/memmgr/docs/memory-pool.md#superpage-windows)).
   A guarded stack aligns its usable base, above its guard. The arena takes
   the lowest aligned fit; the head of the run it skips stays free for a later
-  reservation, so the run table's bound holds. Foreign Memory caps keep page-granular
-  reservations. The main thread's stack growth range is not aligned: it
+  reservation, so the run table's bound holds. Other reservations take the
+  placement above. The main thread's stack growth range is not aligned: it
   ends at the stack's committed pages below the creator-placed stack top.
 - **Spawned-thread IPC buffers.** A spawned thread's IPC buffer is a
   one-page Memory grant the runtime maps in the reservation arena, never a
@@ -442,8 +463,12 @@ addresses in every mode.
 The heap's base is aligned to a demand region's 64 KiB
 ([Byte Heap](#byte-heap)), so its draw keeps four bits fewer than its
 window's slots: 15 of the Sv39 window's 19, and `log2(H) - 22` in a wider
-half. The arena's base keeps every bit; a demand region placed in it is
-64 KiB-aligned, so its own address keeps the arena's bits less four.
+half. The arena's base keeps every bit; a demand region, and a reservation
+of 16 pages or more ([Page Reservations](#page-reservations)), placed in it
+is 64 KiB-aligned, so its own address keeps the arena's bits less four: 19
+of the Sv39 window's 23, and `log2(H) - 22` in a wider half. Every range in
+the arena lies at an offset from the one base draw, so an aligned range
+takes no bit from another.
 
 Under Sv39 both zones lie below the bootstrap windows; in a wider half they
 lie above the whole fixed tier, so they grow with the address space (32 TiB

@@ -117,10 +117,12 @@ const BELOW_GUARD_BYTES: u64 = (BELOW_GUARD_PAGES * 4096) as u64;
 /// region registered below it.
 const BIG_FRAME_BYTES: usize = (USABLE_STACK_PAGES + GUARD_PAGES + 3) * 4096;
 
-/// Stack size every `guard`, `bigframe`, `eager-grow`, and `eager-bigframe` worker
-/// asks for: std's default minimum (`DEFAULT_MIN_STACK_SIZE`), 16 pages. A
-/// demand-paged process raises it to its 512-page demand stack; a process with
-/// no pager maps exactly these pages at spawn, above the same guard.
+/// Stack size the `guard`, `bigframe` and `eager-grow` workers and
+/// `eager-bigframe`'s big-frame worker ask for: std's default minimum
+/// (`DEFAULT_MIN_STACK_SIZE`), 16 pages. A demand-paged process raises it to
+/// its 512-page demand stack; a process with no pager maps exactly these pages
+/// at spawn, above the same guard. `eager-bigframe`'s parked worker asks for
+/// `PARKED_STACK_PAGES`.
 const EAGER_STACK_PAGES: usize = 16;
 
 /// `EAGER_STACK_PAGES` in bytes, the size `spawn_worker` asks for.
@@ -556,14 +558,17 @@ fn bigframe(frame: fn() -> u8, below: Below) -> ExitCode
     });
     // The probes fault on the guard and procmgr tears this process down,
     // so `join` never returns. Reaching past it means the frame skipped the
-    // guard — report it loudly.
+    // guard — report it loudly, before the parked worker wakes: past a mapped
+    // guard the probes may have overwritten its live frames, and its fault
+    // would end the process before a later report.
     let _ = worker.join();
+    println!("SURVIVED (BUG)");
+    let _ = std::io::stdout().flush();
     let _ = release.send(());
     if let Some(parked_worker) = parked_worker
     {
         let _ = parked_worker.join();
     }
-    println!("SURVIVED (BUG)");
     ExitCode::SUCCESS
 }
 

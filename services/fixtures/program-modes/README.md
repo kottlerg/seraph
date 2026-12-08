@@ -738,9 +738,10 @@ The `threadstack` phase also spawns the fixture pinned
 (`std::os::seraph::process::CommandExt::pinned`), with no pager. Each thread it spawns then gets the
 eager stack that the same section specifies: the pages the spawn asks for, mapped at spawn, above an
 unmapped guard of the same four pages, all of which `join` returns. The `guard`, `bigframe`,
-`eager-grow`, and `eager-bigframe` workers ask for 16 pages (`EAGER_STACK_PAGES`, std's default
-minimum); a demand-paged process raises that to its 512-page demand stack, and a pinned one maps
-exactly those 16 pages.
+and `eager-grow` workers and `eager-bigframe`'s big-frame worker ask for 16 pages
+(`EAGER_STACK_PAGES`, std's default minimum); a demand-paged process raises that to its 512-page
+demand stack, and a pinned one maps exactly those 16 pages. `eager-bigframe`'s parked worker asks
+for `PARKED_STACK_PAGES` (28), which the pinned run maps whole.
 
 In `grow`, `nested-grow`, `eager-grow`, and `guard`, the worker thread recurses through `recurse`,
 and each level fills and sums a 4096-byte stack buffer, so the stack grows by about one page per

@@ -172,6 +172,21 @@ const fn queues_above_rank(rank: u32) -> u32
 /// queue.
 const RT_QUEUES: u32 = queues_above(syscall::PRIORITY_MIN);
 
+/// The `non_empty` bits of the run queue of `level` and of every queue
+/// above it: those whose threads run before a thread at `level` whose slice
+/// expires, since the expiry links it at its own queue's tail
+/// (core/kernel/docs/scheduler.md § Time Slice Policy).
+const fn queues_from(level: u8) -> u32
+{
+    // A rank is a queue index, below NUM_RUN_QUEUES <= 32, so the shift amount
+    // is below 32.
+    match u32::MAX.checked_shl(level_rank(level))
+    {
+        Some(mask) => mask,
+        None => 0,
+    }
+}
+
 /// The run queues a push may take a waiting RT thread from
 /// (core/kernel/docs/scheduler.md § Load Balancing, "RT push"): those of
 /// `waiting`, the source's [`PerCpuScheduler::waiting_rt`], whose threads
@@ -1315,6 +1330,19 @@ pub struct PerCpuScheduler
     /// dereferenced: it is compared with `current`.
     displace: AtomicPtr<ThreadControlBlock>,
 
+    /// The thread whose slice expired at a tick that found preemption disabled
+    /// on this CPU while a thread was queued at its level or above, or null:
+    /// the tick could not switch it out, so it owes the CPU to the queued
+    /// threads, which a long syscall's test between two batches and the next
+    /// return to user mode read ([`owe_expired_slice`](Self::owe_expired_slice)).
+    /// Written by this CPU's tick, cleared where `schedule()` selects another
+    /// thread ([`clear_owed_slice`](Self::clear_owed_slice)), so it names the
+    /// running thread or none, and taken at a return to user mode
+    /// ([`takes_owed_slice`](Self::takes_owed_slice)); every access is this
+    /// CPU's with interrupts masked. Never dereferenced: it is compared with
+    /// `current`.
+    slice_owed: AtomicPtr<ThreadControlBlock>,
+
     /// The fair clock: the ticks of this CPU's timer that found a fair thread
     /// running here, by which the due points of its tail threads are counted
     /// (core/kernel/docs/scheduler.md § Run Queue Structure). Written by this
@@ -1383,6 +1411,7 @@ impl PerCpuScheduler
             deferred_reclaim_head: AtomicPtr::new(core::ptr::null_mut()),
             return_work: AtomicPtr::new(core::ptr::null_mut()),
             displace: AtomicPtr::new(core::ptr::null_mut()),
+            slice_owed: AtomicPtr::new(core::ptr::null_mut()),
             fair_clock: AtomicU64::new(0),
             tail_pick: AtomicPtr::new(core::ptr::null_mut()),
         }
@@ -2395,14 +2424,75 @@ impl PerCpuScheduler
     }
 
     /// Whether a displacement request stands for the thread this CPU runs, at a
-    /// fair recorded level that is not stale: the test a long store's batches
-    /// make beside [`outranked`](Self::outranked), so the store ends its call
-    /// for the displacement as it does for a preemption
-    /// (`syscall::mem::store_stop`). Called by this CPU with interrupts
-    /// masked.
+    /// fair recorded level that is not stale: the test a caller-sized
+    /// syscall's batches make beside [`outranked`](Self::outranked), so the
+    /// call ends for the displacement as it does for a preemption
+    /// (`syscall::long_call::stops_after_batch`). Called by this CPU with
+    /// interrupts masked.
     pub fn owes_displacement(&self) -> bool
     {
         self.displacement_requested() && self.runs_fair()
+    }
+
+    /// Record that the running thread owes this CPU to the threads queued at
+    /// its level or above, for a tick that expired its slice while preemption
+    /// was disabled and so could not switch it out (`sched::timer_tick`):
+    /// name it in `slice_owed` and post `percpu::return_work::PREEMPT`, so a
+    /// long syscall ends its call at its next test between two batches
+    /// (`syscall::long_call`) and the return to user mode links the thread at
+    /// its queue's tail, as the tick would have
+    /// (`sched::preempt_if_outranked`). Nothing when no thread other than the
+    /// idle thread is queued there, since the expiry would then have selected
+    /// the running thread again, or when the idle thread runs. Returns whether
+    /// it recorded the debt. Called by this CPU's tick with interrupts masked;
+    /// reads `non_empty` Relaxed, as [`outranked`](Self::outranked) does, so
+    /// a thread another CPU links after the read is found at the next expiry.
+    pub fn owe_expired_slice(&self) -> bool
+    {
+        let current = self.current();
+        if core::ptr::eq(current, self.idle())
+            || self.non_empty.load(Ordering::Relaxed)
+                & QUEUED_THREAD_MASK
+                & queues_from(self.current_level())
+                == 0
+        {
+            return false;
+        }
+        self.slice_owed.store(current, Ordering::Relaxed);
+        self.post_preempt();
+        true
+    }
+
+    /// Whether the running thread owes this CPU for an expired slice
+    /// ([`owe_expired_slice`](Self::owe_expired_slice)): the test a long
+    /// syscall's batches make beside [`outranked`](Self::outranked) and
+    /// [`owes_displacement`](Self::owes_displacement), and the return to
+    /// user mode's before it takes it. One Relaxed load, by this CPU with
+    /// interrupts masked.
+    #[inline]
+    pub fn slice_owed(&self) -> bool
+    {
+        !self.slice_owed.load(Ordering::Relaxed).is_null()
+    }
+
+    /// Take the owed slice and report whether it named `current`, the thread
+    /// this CPU runs. Called by this CPU with interrupts masked, at a return to
+    /// user mode.
+    pub fn takes_owed_slice(&self, current: *mut ThreadControlBlock) -> bool
+    {
+        let named = self
+            .slice_owed
+            .swap(core::ptr::null_mut(), Ordering::Relaxed);
+        !named.is_null() && core::ptr::eq(named, current)
+    }
+
+    /// Clear the owed slice: `current` changes, under `lock`, and the debt
+    /// named the thread it held (`sched::set_running`).
+    #[inline]
+    pub fn clear_owed_slice(&self)
+    {
+        self.slice_owed
+            .store(core::ptr::null_mut(), Ordering::Relaxed);
     }
 
     /// Whether the recorded level of the thread this CPU runs is fair and not
@@ -2480,8 +2570,8 @@ impl PerCpuScheduler
     /// a remote one exact up to the dispatch the wake IPI covers (`link`).
     /// The other caller is this CPU with interrupts masked and no lock, at a
     /// return to user mode or between two batches of a `SYS_MEMORY_ZERO`, a
-    /// `SYS_MEMORY_WRITE` or a `SYS_MEMORY_COPY` (`syscall::mem::store_stop`):
-    /// a link it
+    /// `SYS_MEMORY_WRITE` or a `SYS_MEMORY_COPY`
+    /// (`syscall::long_call::stops_after_batch`): a link it
     /// made itself precedes the read in program order, and a link another CPU
     /// makes is followed by the wake IPI, whose own return to user mode, or
     /// the store's test after the next batch, reads again, or, when it cleared
@@ -5163,6 +5253,87 @@ mod tests
         request(&sched);
         assert!(!sched.displacement_requested());
         assert_eq!(word.load(Ordering::Relaxed), 0);
+    }
+
+    // Defect caught (#2216): a slice that expires while preemption is disabled
+    // owed to no one, so a thread of the running one's level waits for the
+    // whole of a long syscall; a debt recorded with only lower threads queued,
+    // or for the idle thread, so a call ends and the return switches nothing;
+    // a debt posted without PREEMPT, so no return decides it; or a debt left
+    // standing after a switch or taken twice.
+    #[test]
+    fn an_expired_slice_is_owed_to_a_thread_queued_at_its_level_or_above()
+    {
+        let fair = syscall::PRIORITY_MIN;
+        let rt = RT_PRIORITY_MIN;
+        // (running, queued, owed)
+        for (running, queued, owed) in [
+            (rt, rt, true),
+            (rt, rt + 1, true),
+            (rt + 1, rt, false),
+            (rt, fair, false),
+            (fair, fair, true),
+            (fair, fair + 5, true),
+            (fair, rt, true),
+        ]
+        {
+            let sched = PerCpuScheduler::new();
+            let word = return_work_word(&sched);
+            let mut idle = make_tcb();
+            let mut current = make_tcb();
+            let mut waiting = make_tcb();
+            let current = &raw mut *current;
+            sched.set_idle(&raw mut *idle);
+            sched.set_current(current);
+            sched.set_current_level(running);
+            assert!(!sched.owe_expired_slice(), "running {running}, none queued");
+            assert!(enq(&sched, &raw mut *waiting, queued));
+            // A link that outranks the running thread posts PREEMPT itself.
+            word.store(0, Ordering::Relaxed);
+            assert_eq!(
+                sched.owe_expired_slice(),
+                owed,
+                "running {running}, queued {queued}"
+            );
+            assert_eq!(sched.slice_owed(), owed);
+            let posted = if owed
+            {
+                crate::percpu::return_work::PREEMPT
+            }
+            else
+            {
+                0
+            };
+            assert_eq!(word.load(Ordering::Relaxed), posted);
+            assert_eq!(sched.takes_owed_slice(current), owed);
+            assert!(!sched.slice_owed());
+            assert!(!sched.takes_owed_slice(current));
+        }
+
+        let sched = PerCpuScheduler::new();
+        let mut idle = make_tcb();
+        let mut running = make_tcb();
+        let mut other = make_tcb();
+        let mut waiting = make_tcb();
+        let (idle, running, other) = (&raw mut *idle, &raw mut *running, &raw mut *other);
+        sched.set_idle(idle);
+        sched.set_current(running);
+        sched.set_current_level(rt);
+        assert!(enq(&sched, &raw mut *waiting, rt));
+        // Taken by a thread it does not name, it is gone.
+        assert!(sched.owe_expired_slice());
+        assert!(!sched.takes_owed_slice(other));
+        assert!(!sched.slice_owed());
+        // A switch clears it.
+        assert!(sched.owe_expired_slice());
+        sched.clear_owed_slice();
+        assert!(!sched.slice_owed());
+        assert!(!sched.takes_owed_slice(running));
+        // The idle thread owes nothing.
+        sched.set_current(idle);
+        sched.set_current_level(IDLE_PRIORITY);
+        assert!(!sched.owe_expired_slice());
+        assert!(!sched.slice_owed());
     }
 
     // ── Direct switch ─────────────────────────────────────────────────────────

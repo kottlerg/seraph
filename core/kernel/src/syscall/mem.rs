@@ -1738,84 +1738,11 @@ const STORE_BATCH_PAGES: usize = crate::cap::retype::CLEAR_BATCH_PAGES;
 // they open no interrupt window under the locks the batch holds.
 const _: () = assert!(STORE_BATCH_PAGES as u64 <= MAPPING_BATCH_PAGES);
 
-/// The return-work bits on which a direct-map store stops between two
-/// batches whatever else holds, and returns the pages stored so far: the
-/// caller is exited (`STOPPED`), it has an upcall to take (`UPCALL_SYSCALL`,
-/// `UPCALL_ANY`), or a run-limit fault (`RUN_LIMIT`). The return to user mode
-/// that follows handles each. `PREEMPT` (posted by a local or a remote link,
-/// a stale level, a home pass, or the wake IPI) stops the call only when a
-/// thread queued on this CPU outranks the caller or a home pass's
-/// displacement request names it ([`store_stops`]): on riscv64 every TLB
-/// shootdown IPI posts it too, and a set bit with neither would end the call
-/// for a return that switches nothing. `RECLAIM` and `SOLE_REF` are
-/// housekeeping that the return makes whenever the call ends, and do not stop
-/// it; nor does `PMU_GRANT`, since the caller reads no counter while in the
-/// kernel and the return applies its grant before it runs in user mode again.
-/// A slice expiry posts no bit: a tick that lands in a window between
-/// batches, where preemption is disabled, refills the slice and does not
-/// reschedule (core/kernel/docs/scheduler.md § Kernel-Mode Preemption Points),
-/// so it does not end the call. A stop to `Stopped`, an address-space hold
-/// and a hard-affinity move post no bit, so the store reads the caller's mark
-/// itself ([`store_stops`], [`StoreEnd::Leave`]).
-const STORE_STOP_WORK: u32 = {
-    use crate::percpu::return_work::{RUN_LIMIT, STOPPED, UPCALL_ANY, UPCALL_SYSCALL};
-    STOPPED | UPCALL_SYSCALL | UPCALL_ANY | RUN_LIMIT
-};
-
 /// Pages the next batch of a direct-map store covers with `remaining` pages
 /// of the request left: a whole batch, or the rest when it is shorter.
 fn store_batch_pages(remaining: usize) -> usize
 {
     remaining.min(STORE_BATCH_PAGES)
-}
-
-/// What a direct-map store does after a batch ([`store_stops`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StoreEnd
-{
-    /// It stores its next batch.
-    Continue,
-    /// It returns, for return work already posted on this CPU.
-    Return,
-    /// It returns, its caller being marked to leave its CPU, which no
-    /// return-work bit records, whatever else ends it: the store posts
-    /// `STOPPED`, so that the syscall's return deschedules the caller
-    /// (`sched::leave_if_marked`).
-    Leave,
-}
-
-/// What a direct-map store does after a batch, given the return-work bits
-/// `pending` on this CPU (`percpu::return_work_pending`). It leaves when
-/// `leaving` says the caller is marked to leave its CPU
-/// (`sched::current_leaves_cpu`: stopped, held, or moved by its affinity,
-/// the test the tick makes), whatever else holds, so that every return of a
-/// marked caller deschedules it. Else it returns on a bit of
-/// [`STORE_STOP_WORK`], or on `PREEMPT` when `outranked`, consulted only
-/// then, says a thread queued on this CPU outranks the caller
-/// (`PerCpuScheduler::outranked`, the test the return's preemption decision
-/// makes first, true for any queued thread while the level is stale) or a
-/// home pass, a pull, or a tick that found a tail thread due asks this CPU
-/// to displace it (`PerCpuScheduler::owes_displacement`), and otherwise goes
-/// on.
-fn store_stops(
-    pending: u32,
-    outranked: impl FnOnce() -> bool,
-    leaving: impl FnOnce() -> bool,
-) -> StoreEnd
-{
-    if leaving()
-    {
-        StoreEnd::Leave
-    }
-    else if pending & STORE_STOP_WORK != 0
-        || (pending & crate::percpu::return_work::PREEMPT != 0 && outranked())
-    {
-        StoreEnd::Return
-    }
-    else
-    {
-        StoreEnd::Continue
-    }
 }
 
 /// A batch of a direct-map store that did not complete: the whole pages it
@@ -1941,8 +1868,8 @@ fn read_lock_order<T>(a: (usize, T), b: (usize, T)) -> (T, Option<T>)
 /// committed on its own ([`store_batch`]), with no lock and no frame pin held
 /// from one batch to the next. Between two batches the call opens an
 /// interrupt window (`cap::object::interrupt_window`) and then returns the
-/// pages stored so far when [`store_stops`] says the return work wants it;
-/// the caller calls again for the rest. The bits are read only between
+/// pages stored so far when `long_call::end_after_batch` says the return
+/// work wants it; the caller calls again for the rest. The bits are read only between
 /// batches, so every call stores at least one batch unless that batch fails,
 /// and a caller that is always outranked still advances. A later batch whose checks fail also
 /// ends the call with the count so far, and the next call, starting at that
@@ -2003,7 +1930,7 @@ fn store_pages<E: From<SyscallError>>(
             )
         }
     };
-    let stored = store_run(page_count, batch, store_stop)?;
+    let stored = store_run(page_count, batch, super::long_call::stops_after_batch)?;
     Ok(stored as u64)
 }
 
@@ -2109,43 +2036,6 @@ unsafe fn resolve_pages(
         }
     }
     Ok(target)
-}
-
-/// What a direct-map call does between two batches: open an interrupt window
-/// (`cap::object::interrupt_window`), then say whether the call returns now
-/// ([`store_stops`]), posting `STOPPED` first when its caller is marked to
-/// leave its CPU ([`StoreEnd::Leave`]).
-#[cfg(not(test))]
-fn store_stop() -> bool
-{
-    crate::cap::object::interrupt_window();
-    // SAFETY: syscall context, on a CPU whose per-CPU pointer is
-    // installed; preemption is enabled again, but a syscall is not
-    // preempted, so the word read is this CPU's.
-    let pending = unsafe { crate::percpu::return_work_pending() };
-    let end = store_stops(
-        pending,
-        || {
-            // SAFETY: as for the word; the window has closed, so
-            // interrupts are masked, as `PerCpuScheduler::outranked`
-            // and `PerCpuScheduler::owes_displacement` read them.
-            let sched = unsafe { crate::percpu::current_scheduler() };
-            // A displacement request ends the call as a preemption
-            // does.
-            sched.outranked() || sched.owes_displacement()
-        },
-        || {
-            // SAFETY: syscall context on this CPU, between batches, with
-            // no lock held.
-            unsafe { crate::sched::current_leaves_cpu() }
-        },
-    );
-    if end == StoreEnd::Leave
-    {
-        // SAFETY: as for the word; interrupts are masked.
-        unsafe { crate::percpu::post_return_work(crate::percpu::return_work::STOPPED) };
-    }
-    end != StoreEnd::Continue
 }
 
 /// `SYS_MEMORY_ZERO` (79): zero pages of a Memory cap through the kernel's
@@ -2363,8 +2253,9 @@ impl Drop for SourcePins
 /// time, as through any writable mapping of them: that is the holder's own
 /// memory, which no kernel invariant reads. `store` runs with the read lock
 /// and the pins held and interrupts masked; it MUST NOT block, and takes no
-/// lock but the caller's own `pt_lock`, inside the read lock, as `sys_mem_map`
-/// nests them.
+/// lock but the caller's own `pt_lock`, inside the read lock. No path takes a
+/// Memory object's lock while it holds a `pt_lock`, so that nesting closes no
+/// cycle.
 ///
 /// # Errors
 /// From the checks, with nothing stored: `InvalidArgument` (the batch lies
@@ -2498,7 +2389,7 @@ fn pin_span(
 /// region's current size ([`resolve_pages`]), the source below the top of
 /// RAM and the two spans disjoint ([`copy_spans_check`]), all before the
 /// first batch; the batches ([`copy_batch`]) and the early return are
-/// [`store_run`]'s and [`store_stop`]'s, as for `SYS_MEMORY_ZERO` and
+/// [`store_run`]'s and `long_call::stops_after_batch`'s, as for `SYS_MEMORY_ZERO` and
 /// `SYS_MEMORY_WRITE`.
 #[cfg(not(test))]
 pub fn sys_memory_copy(tf: UserFrame) -> Result<u64, SyscallError>
@@ -2565,7 +2456,7 @@ pub fn sys_memory_copy(tf: UserFrame) -> Result<u64, SyscallError>
         }
         .map_err(BatchFailure::<SyscallError>::from)
     };
-    let copied = store_run(page_count, batch, store_stop)?;
+    let copied = store_run(page_count, batch, super::long_call::stops_after_batch)?;
     Ok(copied as u64)
 }
 
@@ -2680,11 +2571,10 @@ pub fn sys_memory_copy(_tf: &mut TrapFrame) -> Result<u64, SyscallError>
 mod tests
 {
     use super::{
-        BatchFailure, STORE_BATCH_PAGES, STORE_STOP_WORK, StoreEnd, copy_spans_check, phys_span,
-        prot_known, read_lock_order, requested_rights, split_prot, store_run, store_stops,
+        BatchFailure, STORE_BATCH_PAGES, copy_spans_check, phys_span, prot_known, read_lock_order,
+        requested_rights, split_prot, store_run,
     };
     use crate::cap::slot::{MemRights, Rights};
-    use crate::percpu::return_work;
     use syscall::SyscallError;
 
     // Defect caught: a prot bit the kernel does not know taken silently, so a
@@ -2836,126 +2726,6 @@ mod tests
             || false,
         );
         assert_eq!(got, Ok(20));
-    }
-
-    /// The scheduler's test, for a call that must not consult it.
-    fn not_consulted() -> bool
-    {
-        panic!("the outranked test was consulted")
-    }
-
-    /// Whether a store whose caller is not marked to leave returns.
-    fn ends(pending: u32, outranked: impl FnOnce() -> bool) -> bool
-    {
-        store_stops(pending, outranked, || false) == StoreEnd::Return
-    }
-
-    /// A store stops between batches for a stop, an upcall or a run-limit
-    /// fault, alone or with others and whatever the scheduler says, and for
-    /// none of the housekeeping kinds.
-    #[test]
-    fn a_store_stops_for_a_stop_an_upcall_and_a_run_limit_alone()
-    {
-        for bit in [
-            return_work::STOPPED,
-            return_work::UPCALL_SYSCALL,
-            return_work::UPCALL_ANY,
-            return_work::RUN_LIMIT,
-        ]
-        {
-            assert!(ends(bit, not_consulted), "bit {bit:#x}");
-            assert!(
-                ends(bit | return_work::RECLAIM, not_consulted),
-                "bit {bit:#x}"
-            );
-            assert!(ends(bit | return_work::PREEMPT, || false), "bit {bit:#x}");
-        }
-        assert!(!ends(0, not_consulted));
-        assert!(!ends(return_work::RECLAIM, not_consulted));
-        assert!(!ends(return_work::SOLE_REF, not_consulted));
-        assert!(!ends(return_work::PMU_GRANT, not_consulted));
-        assert!(!ends(
-            return_work::RECLAIM | return_work::SOLE_REF | return_work::PMU_GRANT,
-            not_consulted
-        ));
-        // Every kind a syscall's return handles is a stop, the preemption
-        // the scheduler's test decides, or one of the kinds the return makes
-        // whenever the call ends.
-        assert_eq!(
-            STORE_STOP_WORK
-                | return_work::PREEMPT
-                | return_work::RECLAIM
-                | return_work::SOLE_REF
-                | return_work::PMU_GRANT,
-            return_work::AT_SYSCALL
-        );
-    }
-
-    /// `PREEMPT` stops a store only when a queued thread outranks the caller
-    /// or a displacement names it (the `outranked` test): a set bit with
-    /// neither (a shootdown IPI on riscv64, a link below the caller's level)
-    /// lets the call go on.
-    #[test]
-    fn a_store_stops_on_preempt_only_when_outranked()
-    {
-        assert!(ends(return_work::PREEMPT, || true));
-        assert!(!ends(return_work::PREEMPT, || false));
-        assert!(ends(return_work::PREEMPT | return_work::RECLAIM, || true));
-        assert!(!ends(return_work::PREEMPT | return_work::SOLE_REF, || {
-            false
-        }));
-    }
-
-    // The defect caught: a stop to `Stopped`, an address-space hold and a
-    // hard-affinity move post no bit a store ends on, and the caller runs its
-    // batches with preemption disabled between them, so the stop, hold or
-    // move waited for the whole call, up to its page count, not one batch.
-    #[test]
-    fn a_store_leaves_for_a_caller_marked_to_leave()
-    {
-        assert_eq!(store_stops(0, not_consulted, || true), StoreEnd::Leave);
-        assert_eq!(
-            store_stops(return_work::PREEMPT, || false, || true),
-            StoreEnd::Leave
-        );
-        assert_eq!(
-            store_stops(return_work::RECLAIM, not_consulted, || true),
-            StoreEnd::Leave
-        );
-        assert_eq!(
-            store_stops(return_work::RECLAIM, not_consulted, || false),
-            StoreEnd::Continue
-        );
-        // Posted work that ends the call by itself ends it as a leave when
-        // the caller is marked too, so the return deschedules the caller
-        // whatever ended the call: an upcall's return, or a preemption the
-        // return then declines, would otherwise run the marked caller on.
-        for bit in [
-            return_work::STOPPED,
-            return_work::UPCALL_SYSCALL,
-            return_work::UPCALL_ANY,
-            return_work::RUN_LIMIT,
-        ]
-        {
-            assert_eq!(
-                store_stops(bit, not_consulted, || true),
-                StoreEnd::Leave,
-                "bit {bit:#x}"
-            );
-            assert_eq!(
-                store_stops(bit, not_consulted, || false),
-                StoreEnd::Return,
-                "bit {bit:#x}"
-            );
-        }
-        assert_eq!(
-            store_stops(return_work::PREEMPT, not_consulted, || true),
-            StoreEnd::Leave
-        );
-        assert_eq!(
-            store_stops(return_work::PREEMPT, || true, || false),
-            StoreEnd::Return
-        );
     }
 
     /// A range's physical span is its region's base plus its offset, as long

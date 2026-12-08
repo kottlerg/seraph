@@ -37,7 +37,9 @@ serial sink has not written; [logd IPC interface](../../services/logd/docs/ipc-i
 § Hold window) carries a retry hint in `data[0]`: the library sleeps the hint and sends the message
 again within the call's bound, and drops it, counted, past that. A process that called
 `std::os::seraph::log::set_no_wait()` (procmgr does) drops it at once. The count is written as one
-`notice` line, `log: <n> lines dropped`, on a later log call. `emit_line`, which std exposes as
+`notice` line, `log: <n> lines dropped`, on a later log call. A message whose call fails, one the
+receiver leaves unanswered for its bound among them, is not counted: the receiver may have taken it.
+`emit_line`, which std exposes as
 `std::os::seraph::log::emit_line(level, line) -> bool`, sends one line, cut to one message, at a
 level, under the same bounds and resend as `emit`, and returns whether the line is settled: true
 when logd took it, or when nothing was to be sent (no log cap installed, or the level filtered

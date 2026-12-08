@@ -201,7 +201,8 @@ each in its format, and writes it to its output.
 - A `skip` sink holds no sender and keeps no entry: what the history evicts before it is read is
   counted as dropped.
 - A crash-report block reaches the history whole and in order, except a line crashd sends after
-  the decline that logd does not take within that call's bound, which crashd's log library counts
+  the decline that logd does not take within that call's bound: crashd's log library counts one
+  logd refused, and not one whose call logd left unanswered, which may have reached the history
   ([crashd block format](../../crashd/docs/block-format.md#delivery) § Delivery). A `hold` sink that
   shows notice writes every line of the block the history took unless it stalls, and a `skip` sink
   writes the lines the history still holds when its cursor reaches them; each counts a line it lost

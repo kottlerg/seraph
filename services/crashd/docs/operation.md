@@ -426,9 +426,11 @@ refuses there past crashd's window is sent again after the retry hint, which log
 once its current write is older than `SINK_STALL_MS` ([logd IPC
 interface](../../logd/docs/ipc-interface.md#hold-window) § Hold window), so with logd answering a
 refused line is taken within the bound unless the sink holding crashd writes, without stalling,
-fewer than crashd's window of lines in 5 s. A line not taken within its bound, that case or a logd
-that does not answer, is dropped, counted, and crashd's next log call writes `log: <n> lines
-dropped`; the block then reads incomplete ([block-format.md](block-format.md#delivery) § Delivery).
+fewer than crashd's window of lines in 5 s. In that case the line logd still refuses when its
+bound ends is dropped, counted, and crashd's next log call writes `log: <n> lines dropped`. A line
+whose call logd leaves unanswered may or may not have reached logd, and nothing counts it: the
+library cannot tell it from a line logd took. A line lost either way leaves the block reading
+incomplete ([block-format.md](block-format.md#delivery) § Delivery).
 
 A dump runs under a call deadline of its own, 60 s (`DUMP_BOUND`), after the report's and outside
 it, and so does a live core ([Live Core](#live-core)), which delays the faults that arrive meanwhile

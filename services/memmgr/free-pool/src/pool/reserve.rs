@@ -31,7 +31,15 @@
 //! each linking back through [`ReserveNode::prev`], so a release unlinks one
 //! in one step; a shared fault that takes a window's last reserved chunk
 //! leaves its record on the chain for the next exclusive turn to prune
-//! ([`FreePool::prune_filled`]).
+//! ([`FreePool::prune_filled`]). The chain holds at most
+//! [`crate::RESERVING_WINDOWS_MAX`] records ([`crate::Ledger::window_room`]),
+//! so a walk of it is bounded.
+//!
+//! A window's run comes from one node class, the faulting thread's window
+//! class ([`FreePool::window_class`]): its own node's, or, on a node with no
+//! memory, the nearest node's that has some. Its record keeps the class
+//! ([`ReserveNode::class`]), and only a thread of that window class takes a
+//! reserved chunk's part of it.
 
 use core::sync::atomic::Ordering;
 
@@ -91,103 +99,127 @@ impl FreePool
         self.reserved.load(Ordering::Relaxed)
     }
 
+    /// The window class of a receive thread whose own node's class is
+    /// `home`: the node class a superpage window its fault opens takes its
+    /// run from ([`FreePool::take_superpage`]), and the only one whose
+    /// windows' reserved chunks its faults take. It is `home` when a run has
+    /// been filed under it, the node having memory ([`FreePool::class_filed`]),
+    /// else the first node class of the thread's order, `order_of(home)`, that
+    /// has had one, the nearest node with memory, where its refill and its
+    /// selection take from too (`services/memmgr/docs/memory-pool.md` §
+    /// Per-CPU caches); `home` when none has. [`crate::NODE_NONE`] is never a window
+    /// class: its runs are no node's memory, local to no thread, and the RAM
+    /// the kernel gives lies in one node (`CAP_INFO_MEMORY_NODE`), so a
+    /// window class is a node, below [`crate::MAX_NODES`]. `order_of` is
+    /// called only when `home` has no memory. On a pool of one node it is
+    /// class 0.
+    #[must_use]
+    pub fn window_class(&self, home: u16, order_of: impl FnOnce(u16) -> NodeOrder) -> u8
+    {
+        let node = |class: u16| u8::try_from(class).ok();
+        if self.place.is_none()
+        {
+            return 0;
+        }
+        if let Some(home) = node(home).filter(|&h| self.class_filed(u16::from(h)))
+        {
+            return home;
+        }
+        order_of(home)
+            .classes()
+            .find_map(|class| node(class).filter(|_| self.class_filed(class)))
+            .or_else(|| node(home))
+            .unwrap_or(0)
+    }
+
     /// Take a run of [`SUPERPAGE_PAGES`] pages starting at a
-    /// [`SUPERPAGE_BYTES`]-aligned physical address off the pool, from the
-    /// classes in `order`, the faulting thread's ([`NodeOrder`]), its own
-    /// node's first. In each class the run [`FreePool::covering_in`] finds
-    /// for a superpage is taken when it holds an aligned one, else the run it
-    /// finds for twice that less a page, which always holds one: at most two
-    /// descents a class. The pages below the aligned address are split off by
-    /// `split` (the kernel's `memory_split`, as in
+    /// [`SUPERPAGE_BYTES`]-aligned physical address off the pool, from class
+    /// `class` alone, the faulting thread's window class
+    /// ([`FreePool::window_class`]), so a window is never taken from a node
+    /// farther than the one its thread's chunks come from: the run
+    /// [`FreePool::covering_in`] finds for a superpage when it holds an
+    /// aligned one, else the run it finds for twice that less a page, which
+    /// always holds one: at most two descents. The pages below the aligned
+    /// address are split off by `split` (the kernel's `memory_split`, as in
     /// [`FreePool::take_exactly`]) and go back to the pool. The run leaves the
-    /// free pages, as a selection's does. `None`, changing nothing, when no
-    /// class holds an aligned superpage, the arena has no free slot for the
+    /// free pages, as a selection's does. `None`, changing nothing, when the
+    /// class holds no aligned superpage, the arena has no free slot for the
     /// head, or a split is refused.
     pub fn take_superpage<S: SlotStore>(
         &mut self,
         arena: &mut Arena<S>,
-        order: &NodeOrder,
+        class: u8,
         mut split: impl FnMut(u64, u64) -> Option<u64>,
     ) -> Option<FreeRun>
     {
+        let class = u16::from(class);
         // The head goes back to the pool in a slot of its own.
         if arena.available() == 0
         {
             return None;
         }
-        for class in order.classes()
+        let (idx, head) = self
+            .covering_in(arena, class, SUPERPAGE)
+            .and_then(|idx| holds_superpage(arena, idx))
+            .or_else(|| {
+                self.covering_in(arena, class, SUPERPAGE.saturating_mul(2).saturating_sub(1))
+                    .and_then(|idx| holds_superpage(arena, idx))
+            })?;
+        let take = u32::try_from(head.saturating_add(SUPERPAGE)).ok()?;
+        let (cap_slot, phys_base) = self.take_exactly(arena, idx, take, &mut split)?;
+        if head == 0
         {
-            if self.sizes_of(class) == NODE_NULL
-            {
-                continue;
-            }
-            let Some((idx, head)) = self
-                .covering_in(arena, class, SUPERPAGE)
-                .and_then(|idx| holds_superpage(arena, idx))
-                .or_else(|| {
-                    self.covering_in(arena, class, SUPERPAGE.saturating_mul(2).saturating_sub(1))
-                        .and_then(|idx| holds_superpage(arena, idx))
-                })
-            else
-            {
-                continue;
-            };
-            let take = u32::try_from(head.saturating_add(SUPERPAGE)).ok()?;
-            let (cap_slot, phys_base) = self.take_exactly(arena, idx, take, &mut split)?;
-            if head == 0
-            {
-                return Some(FreeRun {
-                    cap_slot,
-                    page_count: SUPERPAGE,
-                    phys_base,
-                });
-            }
-            let head_bytes = head.saturating_mul(PAGE_SIZE);
-            let Some(tail) = split(cap_slot, head_bytes)
-            else
-            {
-                // A free slot was checked above, and `take_exactly` freed or
-                // kept the run's own, so the push finds one.
-                let _ = self.push(
-                    arena,
-                    FreeRun {
-                        cap_slot,
-                        page_count: u64::from(take),
-                        phys_base,
-                    },
-                );
-                return None;
-            };
-            // As above, the push finds a slot.
+            return Some(FreeRun {
+                cap_slot,
+                page_count: SUPERPAGE,
+                phys_base,
+            });
+        }
+        let head_bytes = head.saturating_mul(PAGE_SIZE);
+        let Some(tail) = split(cap_slot, head_bytes)
+        else
+        {
+            // A free slot was checked above, and `take_exactly` freed or kept
+            // the run's own, so the push finds one.
             let _ = self.push(
                 arena,
                 FreeRun {
                     cap_slot,
-                    page_count: head,
+                    page_count: u64::from(take),
                     phys_base,
                 },
             );
-            return Some(FreeRun {
-                cap_slot: tail,
-                page_count: SUPERPAGE,
-                phys_base: phys_base.saturating_add(head_bytes),
-            });
-        }
-        None
+            return None;
+        };
+        // As above, the push finds a slot.
+        let _ = self.push(
+            arena,
+            FreeRun {
+                cap_slot,
+                page_count: head,
+                phys_base,
+            },
+        );
+        Some(FreeRun {
+            cap_slot: tail,
+            page_count: SUPERPAGE,
+            phys_base: phys_base.saturating_add(head_bytes),
+        })
     }
 
     /// Open the record of a superpage window of the region whose slot is
     /// `reg` on the run `window` ([`FreePool::take_superpage`]), `first`
     /// being the index in the region of its first chunk and `free` its
     /// reserved chunks ([`ReserveNode::free`]), every other chunk held by the
-    /// faulting one's frame record, at the end of the chain, and
+    /// faulting one's frame record, and `class` the class `window` was taken
+    /// from ([`ReserveNode::class`]), at the end of the chain, and
     /// count it opened ([`FreePool::window_counts`]) and its free chunks'
     /// pages reserved ([`FreePool::add_reserved`]). `None`, changing nothing,
     /// when the arena has no free slot.
     pub fn open_window<S: SlotStore>(
         &mut self,
         arena: &mut Arena<S>,
-        (reg, first): (NodeIdx, u64),
+        (reg, first, class): (NodeIdx, u64, u8),
         window: FreeRun,
         free: u32,
     ) -> Option<NodeIdx>
@@ -197,6 +229,7 @@ impl FreePool
             first,
             cap_slot: window.cap_slot,
             phys_base: window.phys_base,
+            class,
             free,
             // The faulting chunk is the one chunk not reserved.
             held: 1,
@@ -393,9 +426,10 @@ impl FreePool
 
     /// Unlink from the chain each record a fault with the ledger lock held
     /// shared left with no reserved chunk ([`FreePool::note_shared_last_take`]):
-    /// a walk of the chain, only when such a fault came since the last prune.
-    /// Each exclusive turn calls it, so the chain holds the records of windows
-    /// with a reserved chunk and those of the windows filled since.
+    /// a walk of the chain, at most [`crate::RESERVING_WINDOWS_MAX`] records,
+    /// only when such a fault came since the last prune. Each exclusive turn
+    /// calls it, so the chain holds the records of windows with a reserved
+    /// chunk and those of the windows filled since.
     pub fn prune_filled<S: SlotStore>(&mut self, arena: &mut Arena<S>)
     {
         if *self.filled_pending.get_mut() == 0
@@ -481,9 +515,7 @@ mod tests
         // 1 MiB below the first 2 MiB boundary: a head of 256 pages.
         pool.push(&mut a, run(1, 1024, MIB)).unwrap();
         let mut next = 100;
-        let taken = pool
-            .take_superpage(&mut a, &NodeOrder::ONE_NODE, splitter(&mut next))
-            .unwrap();
+        let taken = pool.take_superpage(&mut a, 0, splitter(&mut next)).unwrap();
         assert_eq!((taken.page_count, taken.phys_base), (SUPERPAGE, 2 * MIB));
         assert_eq!(taken.phys_base % SUPERPAGE_BYTES, 0);
         assert_eq!(pool.free_pages(), 1024 - SUPERPAGE);
@@ -504,16 +536,12 @@ mod tests
         pool.push(&mut a, run(2, 900, 9 * MIB)).unwrap();
         pool.push(&mut a, run(3, 4000, 64 * MIB)).unwrap();
         let mut next = 100;
-        let taken = pool
-            .take_superpage(&mut a, &NodeOrder::ONE_NODE, splitter(&mut next))
-            .unwrap();
+        let taken = pool.take_superpage(&mut a, 0, splitter(&mut next)).unwrap();
         assert_eq!(taken.phys_base, 64 * MIB);
         assert_eq!(pool.free_pages(), 600 + 900 + 4000 - SUPERPAGE);
         // The best fit for a superpage holds one when its base is aligned.
         pool.push(&mut a, run(4, 520, 32 * MIB)).unwrap();
-        let taken = pool
-            .take_superpage(&mut a, &NodeOrder::ONE_NODE, splitter(&mut next))
-            .unwrap();
+        let taken = pool.take_superpage(&mut a, 0, splitter(&mut next)).unwrap();
         assert_eq!(taken.phys_base, 32 * MIB);
     }
 
@@ -526,7 +554,7 @@ mod tests
         pool.push(&mut a, run(2, SUPERPAGE - 1, 8 * MIB)).unwrap();
         let mut next = 100;
         assert!(
-            pool.take_superpage(&mut a, &NodeOrder::ONE_NODE, splitter(&mut next))
+            pool.take_superpage(&mut a, 0, splitter(&mut next))
                 .is_none()
         );
         assert_eq!(pool.free_pages(), 1000 + SUPERPAGE - 1);
@@ -540,7 +568,7 @@ mod tests
         let mut pool = FreePool::new(merge_none);
         pool.push(&mut a, run(1, 1024, MIB)).unwrap();
         assert!(
-            pool.take_superpage(&mut a, &NodeOrder::ONE_NODE, |_, off| {
+            pool.take_superpage(&mut a, 0, |_, off| {
                 // The run's own split past head and superpage succeeds; the
                 // head's is refused.
                 (off == (256 + SUPERPAGE) * PAGE_SIZE).then_some(7)
@@ -558,7 +586,7 @@ mod tests
         pool.push(&mut a, run(1, 4, 0)).unwrap();
         let chunk = u64::from(crate::DEMAND_CHUNK_PAGES);
         let w = pool
-            .open_window(&mut a, (7, 32), run(11, SUPERPAGE, 2 * MIB), 0b11)
+            .open_window(&mut a, (7, 32, 0), run(11, SUPERPAGE, 2 * MIB), 0b11)
             .unwrap();
         assert_eq!(pool.reserved_pages(), 2 * chunk);
         assert_eq!(pool.free_pages(), 4 + 2 * chunk);
@@ -614,7 +642,7 @@ mod tests
         let mut a = arena();
         let mut pool = FreePool::new(merge_none);
         let open = |pool: &mut FreePool, a: &mut Arena<VecStore>, first: u64| {
-            pool.open_window(a, (1, first), run(first, SUPERPAGE, first * MIB), 1)
+            pool.open_window(a, (1, first, 0), run(first, SUPERPAGE, first * MIB), 1)
                 .unwrap()
         };
         let opened: Vec<NodeIdx> = (0..3u64).map(|i| open(&mut pool, &mut a, i * 32)).collect();
@@ -643,10 +671,10 @@ mod tests
         let mut a = arena();
         let mut pool = FreePool::new(merge_none);
         let filled = pool
-            .open_window(&mut a, (1, 0), run(1, SUPERPAGE, 2 * MIB), 0b1)
+            .open_window(&mut a, (1, 0, 0), run(1, SUPERPAGE, 2 * MIB), 0b1)
             .unwrap();
         let open = pool
-            .open_window(&mut a, (1, 32), run(2, SUPERPAGE, 4 * MIB), 0b1)
+            .open_window(&mut a, (1, 32, 0), run(2, SUPERPAGE, 4 * MIB), 0b1)
             .unwrap();
         let record = window_record(&a, filled).unwrap();
         a.set_node(filled, Node::Reserve(ReserveNode { free: 0, ..record }));
@@ -663,5 +691,96 @@ mod tests
         pool.prune_filled(&mut a);
         assert!(window_record(&a, open).unwrap().chained);
         assert_eq!(pool.chained_windows(), 1);
+    }
+
+    /// Classes of the runs of the class tests: caps below 10 are node 0's,
+    /// below 20 node 1's, and the others node 2's.
+    const fn three_nodes(cap: u64) -> u16
+    {
+        if cap < 10
+        {
+            0
+        }
+        else if cap < 20
+        {
+            1
+        }
+        else
+        {
+            2
+        }
+    }
+
+    // Defect caught: a window's run taken from a farther node while the
+    // faulting thread's own node holds chunk-sized runs, which put all 32
+    // chunks of the window on a remote node.
+    #[test]
+    fn a_superpage_is_taken_from_the_given_class_alone()
+    {
+        let mut a = arena();
+        let mut pool = FreePool::new(merge_none);
+        pool.place_by(three_nodes);
+        // Node 0 holds chunk-sized runs and no aligned superpage; node 1
+        // holds one.
+        pool.push(&mut a, run(1, 600, 2 * MIB + 0x1000)).unwrap();
+        pool.push(&mut a, run(11, 4000, 64 * MIB)).unwrap();
+        let mut next = 100;
+        assert!(
+            pool.take_superpage(&mut a, 0, splitter(&mut next))
+                .is_none()
+        );
+        assert_eq!((pool.free_pages(), pool.run_count()), (4600, 2));
+        let taken = pool.take_superpage(&mut a, 1, splitter(&mut next)).unwrap();
+        assert_eq!(taken.phys_base, 64 * MIB);
+        assert!(
+            pool.take_superpage(&mut a, 2, splitter(&mut next))
+                .is_none()
+        );
+    }
+
+    // Defect caught: a thread on a node with no memory left without windows,
+    // or one whose node has memory given a window class elsewhere.
+    #[test]
+    fn the_window_class_is_the_home_node_else_the_nearest_with_memory()
+    {
+        // Node 2 is nearer to node 0 than node 1 is.
+        let order = |home: u16| {
+            NodeOrder::by_distance(u32::from(home), 3, |from, to| {
+                if from.abs_diff(to) == 2 { 15 } else { 20 }
+            })
+        };
+        let mut a = arena();
+        let mut pool = FreePool::new(merge_none);
+        pool.place_by(three_nodes);
+        pool.push(&mut a, run(11, 64, 0)).unwrap();
+        pool.push(&mut a, run(21, 64, 4 * MIB)).unwrap();
+        // Node 0 has no memory: its nearest node with memory.
+        assert_eq!(pool.window_class(0, order), 2);
+        // A node with memory is its own window class, its order not read.
+        let read = core::cell::Cell::new(false);
+        let watched = |home: u16| {
+            read.set(true);
+            order(home)
+        };
+        assert_eq!(pool.window_class(1, watched), 1);
+        assert!(!read.get());
+        // A node whose runs have all left the pool still has memory.
+        let mut next = 100;
+        let only = pool.covering_in(&a, 1, 64).unwrap();
+        assert!(
+            pool.take_exactly(&mut a, only, 64, splitter(&mut next))
+                .is_some()
+        );
+        assert_eq!(pool.window_class(1, order), 1);
+        // On a pool of one node every thread's window class is class 0.
+        let one = FreePool::new(merge_none);
+        assert_eq!(one.window_class(3, order), 0);
+        // Memory no node holds is no window class: with no node's memory
+        // filed, a thread keeps its own node's class and opens no window.
+        let mut none = FreePool::new(merge_none);
+        none.place_by(|_| crate::NODE_NONE);
+        none.push(&mut a, run(31, 64, 8 * MIB)).unwrap();
+        assert!(none.class_filed(crate::NODE_NONE));
+        assert_eq!(none.window_class(1, order), 1);
     }
 }

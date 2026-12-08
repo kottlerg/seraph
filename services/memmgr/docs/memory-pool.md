@@ -127,6 +127,17 @@ none class's, at most `MAX_NODES` and one:
   of exactly `N` pages leaves whole before any larger run is split, so a
   request takes the fewest pages past `N` the pool can give, and a request a
   run covers never fails.
+- **Chunk alignment.** A best-fit request of a whole number of chunks (`DEMAND_CHUNK_PAGES`, 16
+  pages) is carved from a 64 KiB-aligned physical address: in the best-fit run when it holds the
+  request past that address, else in the run best fit finds for the request and one chunk less a
+  page, which holds it wherever it starts, at most one more descent. The pages below that address
+  are split off and go back to the pool. Such a chunk is congruent with a 64 KiB-aligned virtual
+  address, which on RISC-V the kernel maps as one Svnapot group in one step
+  ([core/kernel/docs/memory-internals.md](../../../core/kernel/docs/memory-internals.md) § NAPOT
+  Contiguity (RISC-V)), so every such grant takes that one path whatever the pool's layout. With no
+  such run, or no free arena slot for the split-off pages, the request is carved at the best-fit
+  run's base. A refused split of the pages below the address fails the selection, the pool then
+  holding the pages it held.
 - **Largest run.** Best-effort allocation falls back to repeatedly taking the
   largest run when no single run is large enough, and a demand fault to
   taking it once, whole (see [Demand faults](#demand-faults)): the largest of
@@ -178,7 +189,8 @@ run leaves the pool. An admitted request then selects:
 1. **`REQUIRE_CONTIGUOUS` set.** Select a run that covers `want_pages`
    by best fit (§ Free-Pool Data Structure). On hit: detach
    the run, split off exactly `want_pages` via `memory_split` if the run
-   is larger than requested, return one Memory cap. On miss, or if the
+   is larger than requested, from a 64 KiB-aligned address for a whole number of chunks (§ Free-Pool
+   Data Structure, Chunk alignment), return one Memory cap. On miss, or if the
    split fails: return `OUT_OF_MEMORY_CONTIGUOUS`. memmgr does not
    migrate live pages to produce a contiguous run; coalescing is the
    only mechanism that restores contiguity.
@@ -697,12 +709,15 @@ carved from its own pool:
 - The last `ARENA_RETURN_RESERVE` (1) free slot is held back from every
   allocation except a last-resort return of a run to the pool (above), so
   every other allocation sees the arena as full while that slot is still free,
-  and the arena grows first.
+  and the arena grows first. A run such a return cannot file, the reserve spent,
+  is counted stranded (`FreePool::stranded_pages`).
 - When no slot outside the reserve is free, memmgr pulls one frame from the pool
   (contiguous, one page), maps it at the next arena page in its own address
   space, and carves it into free slots. When the pool itself is empty (the
   first ingest, before it holds anything), the run being inserted funds the
-  page (see [Free-Pool Data Structure](#free-pool-data-structure)).
+  page (see [Free-Pool Data Structure](#free-pool-data-structure)), as a
+  released superpage window's run does, with no selection
+  ([Superpage windows](#superpage-windows), Demotion).
 
 Arena pages lie in two zones of memmgr's address space. The low zone runs from
 a per-boot drawn base (ASLR) up to the lowest bootstrap window
@@ -969,7 +984,9 @@ index; a size class's walk and a record's lists are bounded or indexed; a walk o
 charge, its admission and a fault's reservation, a resident count, a reclaim rate or floor, a limit
 event, the free of a chain) visits at most `MAX_NODE_DEPTH` (256) nodes (§ Distribution policy),
 reading at most 8 slots a node, so an eviction slice's 512 rate walks read at most about 655 000
-slots, about 7 ms at an assumed 10 ns a slot; a seal maps nothing, and an object's retire unmaps
+slots, about 7 ms at an assumed 10 ns a slot; a short selection's release of superpage windows
+makes one pass over at most `RESERVING_WINDOWS_MAX` (256) windows, about 18 ms at an estimated
+2 µs a split (§ Superpage windows, Bound); a seal maps nothing, and an object's retire unmaps
 nothing ([Memory objects](#memory-objects)).
 
 ---
@@ -1015,30 +1032,29 @@ without one, and its faults take every run from the pool.
   index first among equals, then the none class. The room is halved down to one chunk in the
   thread's own node before any other is tried; each other class is tried in order only when its
   largest run holds a chunk, which one descent of its size tree reads, and then searched the same
-  way. So a refill makes at most one descent of a size tree for each class and the halving search
-  of one, and makes no kernel call to choose a node; on a machine of one node it is the halving
-  search alone. The run is at most what leaves the level at `NORMAL`
-  (`free_pool::normal_room`): of the free pages outside `promised`, the low threshold or one page
-  above the growth floor, whichever is more, stays selectable, so a refill takes no page a committed
-  region is promised and none of the growth floor. A run that covers the chunks from its first 64
-  KiB-aligned physical address is preferred, when that room holds the pages below that address too:
-  the refill then takes those pages with it, splits them off first and returns them to the pool, so
-  every chunk run it caches starts at a 64 KiB-aligned address. A demand chunk of a 64 KiB-aligned
-  region backed from the cache is then congruent with its run, and on RISC-V the kernel maps it as
-  one Svnapot group
+  way. So a refill makes at most one descent of a size tree for each class and the halving search of
+  one, and makes no kernel call to choose a node; on a machine of one node it is the halving search
+  alone. The run is at most what leaves the level at `NORMAL` (`free_pool::normal_room`): of the
+  free pages outside `promised`, the low threshold or one page above the growth floor, whichever is
+  more, stays selectable, so a refill takes no page a committed region is promised and none of the
+  growth floor. A run that covers the chunks from its first 64 KiB-aligned physical address is
+  preferred, when that room holds the pages below that address too: the refill then takes those
+  pages with it, splits them off first and returns them to the pool, so every chunk run it caches
+  starts at a 64 KiB-aligned address. A demand chunk of a 64 KiB-aligned region backed from the
+  cache is then congruent with its run, and on RISC-V the kernel maps it as one Svnapot group
   ([core/kernel/docs/memory-internals.md](../../../core/kernel/docs/memory-internals.md) § NAPOT
   Contiguity (RISC-V)). A chunk backed from the pool, when the cache is empty, takes its run as
-  `REQUIRE_CONTIGUOUS` selects it, with no alignment preference, in the receiving thread's node
-  order: on a pool of more than one node, the best fit among the runs of that thread's own node (the
-  class `NodeOrder::home` names), one descent of its size tree, and with none there among those of
-  each other node in the order the thread's refill takes them, rebuilt from the kernel's distances
-  on that path alone (`free_pool::FreePool::select_near`), then the node-blind selection; on one
-  node the selection is the node-blind one alone. Every pool selection a demand fault makes for its
-  process's pages takes this path: the faulting chunk's span and each further chunk of its window, a
-  write fault's private copy of an attachment page, and the runs of a fault's restore of a
-  compressed chunk. What a refused split leaves whole goes back to the pool, and so does every run
-  of a refill a drain overtook or that no arena slot took, each merging with its neighbours as it
-  joins. The splits' slots are part of the `CSpace` mark (§ CSpace headroom).
+  `REQUIRE_CONTIGUOUS` selects it, 64 KiB-aligned as best fit carves a whole chunk, in the receiving
+  thread's node order: on a pool of more than one node, the best fit among the runs of that thread's
+  own node (the class `NodeOrder::home` names), one descent of its size tree, and with none there
+  among those of each other node in the order the thread's refill takes them, rebuilt from the
+  kernel's distances on that path alone (`free_pool::FreePool::select_near`), then the node-blind
+  selection; on one node the selection is the node-blind one alone. Every pool selection a demand
+  fault makes for its process's pages takes this path: the faulting chunk's span and each further
+  chunk of its window, a write fault's private copy of an attachment page, and the runs of a fault's
+  restore of a compressed chunk. What a refused split leaves whole goes back to the pool, and so
+  does every run of a refill a drain overtook or that no arena slot took, each merging with its
+  neighbours as it joins. The splits' slots are part of the `CSpace` mark (§ CSpace headroom).
 - **Drain.** When the level leaves `NORMAL` (§ Memory pressure), and before any selection from the
   pool fails (§ Reclamation), every cache is returned to the pool, each run merging with its
   neighbours as it joins, so a grant, a fault or memmgr's own growth never goes without a run
@@ -1059,6 +1075,15 @@ any node. A fault taken by a queued receive thread (one whose CPU's table had no
 memmgr's endpoint), or that finds no thread parked on its node, every one of them busy, goes to a
 thread of any node, and is backed in that thread's order. This is a limit of this design, which
 puts no CPU in the fault message.
+
+A thread's *window class* is the node class its superpage windows take their runs from
+([Superpage windows](#superpage-windows)): its own node's class when a run of that node has entered
+the pool, else the first node class in its order that has had one, the nearest node with memory
+(`free_pool::FreePool::window_class`). The none class is never a window class: its runs are no
+node's memory, and the RAM the kernel gives memmgr lies in one node. A window is taken from the
+thread's window class alone, so a window never puts its 32 chunks on a node farther than the one a
+refill would use, and a fault takes a reserved chunk's part only of a window of its own thread's
+window class. On a machine of one node every thread's window class is class 0.
 
 Each thread pops from and refills only its own cache; any thread drains them all. Every step is
 made under an exclusive hold of G but a refill's split, which runs with G released on a run no other
@@ -1083,20 +1108,22 @@ of it backed or holding any entry, opens the window (`reserve_superpage`). The r
 a chunk boundary (`chunks_tile_windows`), so each of its windows is 32 whole chunks of its own: std
 places every demand region so, and a region `REGISTER_REGION` registers at another page-aligned base
 has chunks that straddle its windows, so no window of it opens or is re-promoted. memmgr takes one
-free run off the pool that holds a 2 MiB-aligned stretch of 512 pages, from the classes of the
-faulting thread's node order as a refill does ([Per-CPU caches](#per-cpu-caches)): in each class,
-the run the pool's search finds for 512 pages when it holds an aligned stretch, else the one it
-finds for 1023 pages, which holds one wherever it starts, at most two descents a class
-(`FreePool::take_superpage`); the pages before the stretch and after it stay in the pool. The
+free run off the pool that holds a 2 MiB-aligned stretch of 512 pages, from the faulting thread's
+window class alone ([Per-CPU caches](#per-cpu-caches)), so the window's 32 chunks lie on the node
+the thread's other chunks come from: the run the pool's search finds for 512 pages when it holds
+an aligned stretch, else the one it finds for 1023 pages, which holds one wherever it starts, at
+most two descents (`FreePool::take_superpage`); the pages before the stretch and after it stay in
+the pool. The
 stretch is the window's run `W`, kept whole under its one cap (`Ledger::reserve_window`): the
 faulting chunk is backed by its part of `W`, a frame record on `W`'s cap at the chunk's offset in it
 (`FrameDesc::window`), which memmgr zeroes, fills and maps by that offset; every other chunk of the
 window becomes `Reserved` on the window's record (`Node::Reserve`), in one walk of the chunk table,
 and the record's mask holds the window's chunks still reserved. The record lives as long as `W`: it
-names `W`'s cap, base and span, the chunks reserved, and the count of chunks a frame record holds on
-`W`, each such frame record naming the record (`FrameDesc::window`), and it is on the pool's chain
-of windows while a chunk is reserved. A later fault on a reserved chunk takes the chunk's part of
-`W` (`Ledger::take_reserved_chunk`): the chunk leaves the mask and is backed with its part through
+names `W`'s cap, base, span and class (`ReserveNode::class`), the chunks reserved, and the count of
+chunks a frame record holds on `W`, each such frame record naming the record (`FrameDesc::window`),
+and it is on the pool's chain of windows while a chunk is reserved. A later fault on a reserved
+chunk by a thread of the window's class takes the chunk's part of `W`
+(`Ledger::take_reserved_chunk`): the chunk leaves the mask and is backed with its part through
 the same record path as a run popped from a cache. Neither the open nor a take splits `W`, so a
 window its process fills whole at `NORMAL` is backed by one aligned run under one cap, and the map
 of its last chunk makes it one large leaf.
@@ -1109,19 +1136,21 @@ its frame record from the thread's slot cache (`Ledger::take_reserved_shared`;
 [Concurrency](#concurrency)), the take of the window's last reserved chunk included: that take
 leaves the record, which then reserves no chunk, chained for the next exclusive holder to unchain at
 the end of its turn (`FreePool::prune_filled`), since only an exclusive holder walks or writes the
-pool's chain of windows. A stream's further chunk that is reserved is taken so too, and one in the
-next window, when that window would open, sends the fault to an exclusive hold, which opens the
-window from that chunk ([Demand faults](#demand-faults)), so a stream opens each window it crosses.
-Three faults on a window take the exclusive hold: the one that opens it, one whose stream reaches
-into it while it would open, and one on part of a reserved chunk or below `NORMAL`, which releases
-it (below). An exclusive fault learns whether its chunk is reserved from the chunk's entry it read
-for its span in the same hold (`Ledger::reserved_as_read`). A retry after an undo, which released
-G in between, reads the entry again, and only in a region that has opened a window: a region is
-marked when its first window opens (`RegionNode::windowed`), and the mark stays for the region's
-life (`Ledger::reserved_at`). When the pool
-holds no aligned stretch, or the arena cannot hold the window's records or holds its record in a
-slot past the 32 bits a frame record names it in, the fault is backed as any other and the window
-stays as it was.
+pool's chain of windows. A stream's further chunk that is reserved is taken so too, under either
+hold, when its window is of the thread's window class, the stream ending at one of another class,
+and one in the next window, when that window would open, sends the fault to an exclusive hold, which
+opens the window from that chunk ([Demand faults](#demand-faults)), so a stream opens each window it
+crosses. Four faults on a window take the exclusive hold: the one that opens it, one whose stream
+reaches into it while it would open, one on part of a reserved chunk or below `NORMAL`, and one on a
+reserved chunk by a thread of another window class; the last two release it (below). An exclusive
+fault learns whether its chunk is reserved from the chunk's entry it read for its span in the same
+hold (`Ledger::reserved_as_read`). A retry after an undo, which released G in between, reads the
+entry again, and only in a region that has opened a window: a region is marked when its first window
+opens (`RegionNode::windowed`), and the mark stays for the region's life (`Ledger::reserved_at`).
+When the thread's window class holds no aligned stretch, the chain of windows is at its bound with
+none it can release (Bound, below), or the arena cannot hold the window's records or holds its
+record in a slot past the 32 bits a frame record names it in, the fault is backed as any other and
+the window stays as it was.
 
 **Accounting.** A reserved chunk's part of `W` is free: mapped nowhere, charged to no budget node,
 its pages counted in the pool's free pages (`QUERY_POOL_STATUS` `data[3]`) and, as `data[51]`, in
@@ -1141,7 +1170,14 @@ record holds on it: each such chunk's record moves to the cap of its own part, a
 run of reserved chunks between them goes to the pool as one free run, their entries unbacked; once
 no chunk below is held, what is left of `W` goes back whole, with no split, the parts of chunks no
 owner holds with it, and the record is closed. A window with no chunk held goes back whole, with no
-split. The kernel counts a Memory object's mappings per frame
+split. A run of reserved chunks is filed with no selection, since a release can run inside a
+selection's pass: in a free slot, or, with none free outside the arena's reserve, in a slot of an
+arena page carved from the run's own first page, mapped once with no page-table funding
+(`WindowCuts::map_arena_page`), and when that carve fails, through the reserve
+(`Ledger::file_last`). With the reserve spent too, a run that merges with no neighbour stays owned,
+counted in the pool's total and out of circulation, and its pages are counted stranded
+(`FreePool::stranded_pages`), a count nothing outside memmgr reads yet.
+The kernel counts a Memory object's mappings per frame
 ([core/kernel/docs/syscalls.md](../../../core/kernel/docs/syscalls.md) § `SYS_CAP_INFO`,
 `CAP_INFO_MEMORY_MAPPINGS`), so a part split off a mapped `W` keeps the mappings of its frames, and
 a live window demotes. A demotion is refused, changing nothing, while a chunk held on `W` other than
@@ -1157,16 +1193,38 @@ owner, and `W` goes back whole once nothing else holds a part of it. So the chun
 leaves `W`.
 
 **Release.** Every path but the chunk's own fault on the whole chunk releases a window before it
-acts on a reserved chunk of it: a partial fault and `FILL_REGION` release the chunk's window
-(`Ledger::release_reserved_chunk`), a demotion as above. A selection that comes up short releases
-`RELEASE_WINDOWS` (8) windows, the oldest first, and selects again, until it is met or no chunk is
-reserved (`Ledger::select_releasing`), after it drains the caches and before it rechecks the
+acts on a reserved chunk of it: a partial fault, a fault by a thread of another window class, which
+is then backed from its own node, and `FILL_REGION` release the chunk's window
+(`Ledger::release_reserved_chunk`), a demotion as above. A selection that comes up short makes one
+pass over the chain of windows, releasing `RELEASE_WINDOWS` (8) windows at a time, the oldest
+first, and selecting again after each batch, until it is met, no chunk is reserved, or every window
+on the chain has been looked at (`Ledger::select_releasing`), after it drains the caches and before
+it rechecks the
 deferred runs ([Reclamation](#reclamation)), so no reservation fails an allocation, a refill or an
 admission the pool could meet with it released. The window records are chained oldest first, so a
 release reaches the window whose reservations stood longest, the one its process touches least. A
 window whose release stops with a chunk still reserved, a chunk on its run pinned or a split
 refused, moves to the end of the chain and the pass goes on, each window on the chain looked at once
 at most, so one such window never keeps the others' reservations.
+
+**Bound.** At most `RESERVING_WINDOWS_MAX` (256) windows hold a reserved chunk at once, the length
+of the chain. A fault that would open one more first releases the oldest window it can, as a
+selection's pass does, each window on the chain looked at once at most (`Ledger::window_room`), and
+opens none when none can be released; a chunk given back to a window off the chain while the chain
+is full is not reserved again, its part going to no owner as above. The bound comes from a hold
+budget: a short selection's pass, which may release every window on the chain, runs under one
+exclusive hold of G, held to about 20 ms ([Concurrency](#concurrency), Run limit). A window's
+release costs at most 31 `SYS_MEMORY_SPLIT` calls, 32 chunk lookups and 16 pool inserts, for a
+window whose held and reserved chunks alternate, counts a host test checks. The splits' kernel calls
+dominate: at an estimated 2 µs a split, a release costs about 70 µs and a pass over 256 windows
+about 18 ms. The 2 µs is an estimate, not a measurement; measuring it takes a timed boot that
+releases windows of alternating chunks under the host's exclusive timing grant. The prune of filled
+records (`FreePool::prune_filled`) walks the same chain. The bound has a cost: while more than 256
+windows are being filled at once, each newer one that opens releases the oldest, whose held chunks
+stay but which no longer becomes one large leaf. 256 windows reserve at most 496 MiB. It also ends
+the reservations of a window its thread never touches again at `NORMAL`: such a window's reserved
+chunks stay free and selectable, and are released by a short selection, by an open with the chain
+full once it is the oldest window on it, or by the turns below `NORMAL`.
 
 **Retirement.** A discard, and a cut of `UNREGISTER_REGION` or of the process's teardown, first
 demote each window that straddles an end of its range (`Ledger::release_window_across`), so the walk

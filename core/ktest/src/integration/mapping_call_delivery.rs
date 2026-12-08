@@ -24,7 +24,8 @@
 //! is the handler. Each case counts the deliveries it saw, the ones whose
 //! register file is a continuation ([`AliasSpan::is_continuation`]), and the
 //! ones among those whose instruction pointer is not at the syscall
-//! instruction ([`ip_at_syscall`]):
+//! instruction ([`ip_at_syscall`]), the first of which it logs with its
+//! instruction pointer and arguments:
 //!
 //! 1. **Run limit** ([`run_limit`]). The unmapper has a run limit of
 //!    [`LIMIT_TICKS`] ticks and an exception handler bound before it starts;
@@ -66,7 +67,9 @@ use syscall_abi::{
     SyscallError, SystemInfoType, UPCALL_POINT_SYSCALL,
 };
 
-use crate::alias_span::{AliasSpan, FIRST_SPAN_PAGES, MOST_SPAN_PAGES, SPAN_VA, ip_at_syscall};
+use crate::alias_span::{
+    ARG2_OFFSET, AliasSpan, FIRST_SPAN_PAGES, MOST_SPAN_PAGES, SPAN_VA, ip_at_syscall,
+};
 use crate::{ChildStack, TestContext, TestResult, spawn};
 
 /// Level of the unmapper, an RT level below the harness's `INIT_PRIORITY`
@@ -173,6 +176,9 @@ struct Tally
     /// Continuations whose instruction pointer is not at the syscall
     /// instruction.
     bad_ip: u64,
+    /// The instruction pointer, VA argument and page-count argument of the
+    /// first of those.
+    first_bad: (u64, u64, u64),
 }
 
 /// What one attempt showed.
@@ -316,6 +322,15 @@ fn observe(span: &AliasSpan<'_>, th: u64, aspace: u64, tally: &mut Tally) -> Tes
         tally.continuations = tally.continuations.saturating_add(1);
         if !ip_at_syscall(&regs)
         {
+            if tally.bad_ip == 0
+            {
+                let word = |offset| crate::spawn::reg_word(&regs, offset).unwrap_or(0);
+                tally.first_bad = (
+                    word(crate::arch::IP_OFFSET),
+                    word(crate::arch::ARG1_OFFSET),
+                    word(ARG2_OFFSET),
+                );
+            }
             tally.bad_ip = tally.bad_ip.saturating_add(1);
         }
     }
@@ -365,6 +380,11 @@ fn judge(span: &AliasSpan<'_>, bits: u64, tally: &Tally) -> Result<Attempt, &'st
             "mapping_call_delivery: at the wrong instruction=",
             tally.bad_ip,
         );
+        let (ip, va, pages) = tally.first_bad;
+        crate::log_args(format_args!(
+            "mapping_call_delivery: first at the wrong instruction \
+             ip={ip:#x} va={va:#x} pages={pages}"
+        ));
         return Err(
             "mapping_call_delivery: a continuation was not held at the syscall instruction",
         );

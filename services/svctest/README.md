@@ -28,7 +28,8 @@ missing fails, naming the flag.
 services/svctest/
 ├── Cargo.toml
 ├── fair-judge/                # `svctest-fair-judge` crate: the fair_load phase's per-call
-│                              #   judgement under a load, host stalls left out; host-tested
+│                              #   judgement under a load, the calls the late-tick record's
+│                              #   host holds account for left out; host-tested
 ├── fixtures/                  # `svctest-fixtures` crate: the fixtures, the named sets
 │                              #   `mkdisk --svctest` stages, and the SVCTEST_FIXTURES record
 ├── README.md
@@ -250,20 +251,24 @@ services/svctest/
         │                      #   a quarter of each spinner beside the probe in spinner
         │                      #   time, 25 ms at 2 CPUs or more, the median within 10
         │                      #   times the quiet one), two pinned beside the probe (all
-        │                      #   seven on one CPU) as the witness
-        │                      #   that tells a kernel miss from a host stall (at most 3
-        │                      #   stalls, left out); seven logd callers, logged; and both,
-        │                      #   with every logd call judged against the per-call bound of
-        │                      #   § Service Call Latency for the layout (395 ms) over at
-        │                      #   least 10 calls, the load run again (5 runs at most) while
-        │                      #   host stalls leave fewer (a kernel shortfall only when it
-        │                      #   made fewer calls over 2 s outside the stalls),
-        │                      #   the median logged, the slow ones a
-        │                      #   host stall overlapped left out, which an RT watcher pinned
-        │                      #   beside the probe sees (a hold of its CPU, whose tick ends
-        │                      #   its sleeps; not a hold of another CPU, and higher RT work
-        │                      #   or kernel time there reads as one), at most one call in 2
-        │                      #   left out (more runs the load again)
+        │                      #   seven on one CPU) as the witness that tells a kernel miss
+        │                      #   from a stall of the probe's CPU, which is a host stall (at
+        │                      #   most 3, left out) when that CPU's host holds account for
+        │                      #   it, and judged otherwise; seven logd callers, logged; and
+        │                      #   both, with every logd call judged against the per-call
+        │                      #   bound of § Service Call Latency for the layout (395 ms)
+        │                      #   over at least 10 calls, the load run again (5 runs at most)
+        │                      #   while host holds leave fewer (a kernel shortfall only when
+        │                      #   it made fewer calls over 2 s outside the holds), the median
+        │                      #   logged, a call past the bound left out only when the host
+        │                      #   time inside it, on every CPU, brings it within the bound,
+        │                      #   at most one call in 2 left out (more runs the load again);
+        │                      #   the host holds are each CPU's late-tick record, read by an
+        │                      #   RT reader pinned there: the host part of each tick a period
+        │                      #   or more late, which holds no time the guest ran with
+        │                      #   interrupts masked but an NMI or SSE handler in the idle
+        │                      #   halt; a hold that ends in the kernel reads as the guest's,
+        │                      #   and a call that guest work delayed stays judged
         ├── unmount.rs         # vfsd `UNMOUNT`: refusals, busy then forced, stale handles,
         │                      #   fall-through, remount, a mapped page across the unmount,
         │                      #   a killed fs driver, its death's reason from a worker's exit

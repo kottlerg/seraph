@@ -3,15 +3,16 @@
 
 // services/svctest/fair-judge/src/tests.rs
 
-//! Host tests of the judgement of calls, the stall cover, the judgement of
-//! timed calls under a witness, and the quantile.
+//! Host tests of the late-tick records as host holds, the host time inside a
+//! span, the judgement of calls, the judgement of timed calls under a witness,
+//! and the quantile.
 
 use std::time::Duration;
 
 use super::{
-    CallRules, CallVerdict, Rate, Run, Shortfall, SlowCause, Span, TimedRules, TimedVerdict,
-    WitnessedCall, classify, held_bound, judge_calls, judge_timed, quantile, slow_calls,
-    spinner_cpu, spinners_beside, stalled_within,
+    CallRules, CallVerdict, LateTick, Rate, Run, Shortfall, SlowCause, Span, TimedRules,
+    TimedVerdict, WitnessedCall, classify, excused, held_bound, host_within, judge_calls,
+    judge_timed, quantile, slow_calls, spinner_cpu, spinners_beside,
 };
 
 fn ms(n: u64) -> Duration
@@ -24,6 +25,13 @@ fn us(n: u64) -> Duration
     Duration::from_micros(n)
 }
 
+/// The word `LATE_TICKS_SPAN` returns for a tick `late_us` late, `host_us`
+/// of it the host's.
+fn span_word(late_us: u64, host_us: u64) -> u64
+{
+    (late_us << 32) | host_us
+}
+
 fn span(at: Duration, took: Duration) -> Span
 {
     Span { at, took }
@@ -32,7 +40,6 @@ fn span(at: Duration, took: Duration) -> Span
 const RULES: CallRules = CallRules {
     bound: Duration::from_millis(300),
     min_calls: 10,
-    slow: Duration::from_millis(2),
     ran_for: Duration::from_millis(2000),
     left_out_share: 2,
 };
@@ -46,12 +53,12 @@ fn calls(n: u32, from: Duration, every: Duration, took: Duration) -> Vec<Span>
 }
 
 /// Judge the calls of one run.
-fn judge_one(calls: &[Span], stalls: &[Span], window: Span) -> CallVerdict
+fn judge_one(calls: &[Span], holds: &[Span], window: Span) -> CallVerdict
 {
     judge_calls(
         &[Run {
             calls,
-            stalls,
+            holds,
             window,
         }],
         &RULES,
@@ -70,26 +77,91 @@ fn spans_overlap_when_they_share_a_moment()
 }
 
 #[test]
-fn stalled_time_is_clipped_to_the_window_and_counted_once()
+fn a_record_whose_lateness_was_all_the_hosts_holds_from_its_deadline()
 {
+    // A tick in user code away from the resume PC: all of its 5 ms is the
+    // host's, held from the deadline to the tick's entry.
+    let tick = LateTick::from_words(1_000_000, span_word(5000, 5000));
+    assert_eq!(tick.guest_us(), 0);
+    assert_eq!(tick.host_hold(900_000), Some(span(ms(100), ms(5))));
+}
+
+#[test]
+fn a_record_of_the_idle_halt_holds_only_its_host_part_before_the_entry()
+{
+    // A tick in the idle halt the CPU entered 2 ms past the deadline: the
+    // last 3 ms of its 5 ms are the host's.
+    let tick = LateTick::from_words(1_000_000, span_word(5000, 3000));
+    assert_eq!(tick.guest_us(), 2000);
+    assert_eq!(tick.host_hold(900_000), Some(span(ms(102), ms(3))));
+}
+
+#[test]
+fn a_record_of_the_guests_lateness_holds_nothing()
+{
+    let tick = LateTick::from_words(1_000_000, span_word(4000, 0));
+    assert_eq!(tick.guest_us(), 4000);
+    assert_eq!(tick.host_hold(900_000), None);
+}
+
+#[test]
+fn a_hold_from_before_the_origin_starts_at_it_and_one_ended_by_it_is_none()
+{
+    let across = LateTick::from_words(899_000, span_word(3000, 3000));
+    assert_eq!(across.host_hold(900_000), Some(span(Duration::ZERO, ms(2))));
+    let before = LateTick::from_words(890_000, span_word(3000, 3000));
+    assert_eq!(before.host_hold(900_000), None);
+}
+
+#[test]
+fn a_host_part_past_the_lateness_is_cut_to_it()
+{
+    let tick = LateTick::from_words(1_000_000, span_word(1000, 5000));
+    assert_eq!(tick.host_us, 1000);
+    assert_eq!(tick.host_hold(1_000_000), Some(span(Duration::ZERO, ms(1))));
+}
+
+#[test]
+fn host_time_is_clipped_to_the_window_and_counted_once_in_any_order()
+{
+    // Holds of several CPUs, out of order, two of them overlapping.
     let window = span(ms(100), ms(1000));
-    let stalls = [
-        span(ms(50), ms(100)),
-        span(ms(500), ms(100)),
+    let holds = [
         span(ms(550), ms(100)),
         span(ms(1050), ms(200)),
+        span(ms(50), ms(100)),
+        span(ms(500), ms(100)),
     ];
     assert_eq!(
-        stalled_within(&stalls, window),
+        host_within(&holds, window),
         ms(50).saturating_add(ms(150)).saturating_add(ms(50))
     );
     assert_eq!(span(ms(1050), ms(200)).within(window), ms(50));
 }
 
 #[test]
+fn a_call_is_excused_only_when_the_host_time_inside_it_brings_it_within_the_bound()
+{
+    let call = span(ms(1000), ms(500));
+    // 200 ms of holds inside it, from two CPUs that overlap by 40 ms.
+    let two = [span(ms(1000), ms(120)), span(ms(1080), ms(120))];
+    assert!(excused(call, &two, ms(300)));
+    // One of them leaves 380 ms.
+    assert!(!excused(call, &two[..1], ms(300)));
+    // A hold before the call, however long, excuses none of it.
+    assert!(!excused(call, &[span(ms(0), ms(999))], ms(300)));
+    // A call within the bound is never excused: it is judged, and passes.
+    assert!(!excused(
+        span(ms(0), ms(300)),
+        &[span(ms(0), ms(300))],
+        ms(300)
+    ));
+}
+
+#[test]
 fn calls_are_never_judged_when_fewer_than_the_minimum()
 {
-    // One slow call in the window and nothing else, no stall seen: the
+    // One slow call in the window and nothing else, no hold seen: the
     // shortfall is the kernel's, never a judgement of the one call.
     let window = span(ms(300), ms(2400));
     let one = [span(ms(1600), us(8051))];
@@ -98,45 +170,45 @@ fn calls_are_never_judged_when_fewer_than_the_minimum()
         CallVerdict::TooFew {
             judged: 1,
             ran: ms(2400),
-            stalled: Duration::ZERO,
+            host: Duration::ZERO,
             cause: Shortfall::Kernel,
         }
     );
 }
 
 #[test]
-fn a_shortfall_over_a_stalled_cpu_is_the_hosts()
+fn a_shortfall_over_held_cpus_is_the_hosts()
 {
-    // The watcher saw stalls for all but 1050 ms of the window and the probe
-    // made one call, which a stall overlaps.
+    // The host held the CPUs for all but 1050 ms of the window and the probe
+    // made one call.
     let window = span(ms(300), ms(2400));
-    let stalls = [span(ms(310), ms(1300)), span(ms(1640), ms(50))];
+    let holds = [span(ms(310), ms(1300)), span(ms(1640), ms(50))];
     let one = [span(ms(1600), us(8051))];
     assert_eq!(
-        judge_one(&one, &stalls, window),
+        judge_one(&one, &holds, window),
         CallVerdict::TooFew {
-            judged: 0,
+            judged: 1,
             ran: ms(1050),
-            stalled: ms(1350),
-            cause: Shortfall::HostStalls,
+            host: ms(1350),
+            cause: Shortfall::HostHolds,
         }
     );
 }
 
 #[test]
-fn a_probe_a_stall_kept_out_of_all_but_microseconds_of_its_window_is_the_hosts()
+fn a_probe_a_hold_kept_out_of_all_but_microseconds_of_its_window_is_the_hosts()
 {
-    // The host held the probe's CPU from before the window opened to 12 us
-    // before its end, and the probe made no call.
+    // The host held the CPUs from before the window opened to 12 us before
+    // its end, and the probe made no call.
     let window = span(ms(300), ms(2100));
-    let stalls = [span(ms(250), ms(2150).saturating_sub(us(12)))];
+    let holds = [span(ms(250), ms(2150).saturating_sub(us(12)))];
     assert_eq!(
-        judge_one(&[], &stalls, window),
+        judge_one(&[], &holds, window),
         CallVerdict::TooFew {
             judged: 0,
             ran: us(12),
-            stalled: ms(2100).saturating_sub(us(12)),
-            cause: Shortfall::HostStalls,
+            host: ms(2100).saturating_sub(us(12)),
+            cause: Shortfall::HostHolds,
         }
     );
 }
@@ -171,13 +243,13 @@ fn a_probe_one_call_short_over_a_running_cpu_is_the_kernels()
 }
 
 #[test]
-fn a_shortfall_with_the_cpu_running_most_of_the_window_is_the_kernels()
+fn a_shortfall_with_the_cpus_running_most_of_the_window_is_the_kernels()
 {
     let window = span(ms(0), ms(2400));
-    let stalls = [span(ms(100), ms(200))];
+    let holds = [span(ms(100), ms(200))];
     let few = calls(5, ms(0), ms(400), us(500));
     assert!(matches!(
-        judge_one(&few, &stalls, window),
+        judge_one(&few, &holds, window),
         CallVerdict::TooFew {
             judged: 5,
             cause: Shortfall::Kernel,
@@ -189,21 +261,21 @@ fn a_shortfall_with_the_cpu_running_most_of_the_window_is_the_kernels()
 // Sighting (#1480, PR 2095's riscv64 4-CPU svctest boots): the host stalled
 // the probe for 0.9 s of a 2.5 s window and 8 calls were left, which failed
 // the phase though the kernel had run the probe well in the time it had. A
-// second run of the load makes up the calls the stalls took.
+// second run of the load makes up the calls the holds took.
 #[test]
-fn a_second_run_makes_up_the_calls_a_stalled_run_lost()
+fn a_second_run_makes_up_the_calls_a_held_run_lost()
 {
     let window = span(ms(300), ms(2400));
-    let stalls = [span(ms(400), ms(1500))];
+    let holds = [span(ms(400), ms(1500))];
     let first = calls(8, ms(1950), ms(90), us(500));
-    let stalled = judge_one(&first, &stalls, window);
+    let held = judge_one(&first, &holds, window);
     assert_eq!(
-        stalled,
+        held,
         CallVerdict::TooFew {
             judged: 8,
             ran: ms(900),
-            stalled: ms(1500),
-            cause: Shortfall::HostStalls,
+            host: ms(1500),
+            cause: Shortfall::HostHolds,
         }
     );
     let second = calls(25, ms(300), ms(90), us(700));
@@ -212,12 +284,12 @@ fn a_second_run_makes_up_the_calls_a_stalled_run_lost()
             &[
                 Run {
                     calls: &first,
-                    stalls: &stalls,
+                    holds: &holds,
                     window,
                 },
                 Run {
                     calls: &second,
-                    stalls: &[],
+                    holds: &[],
                     window,
                 },
             ],
@@ -232,22 +304,22 @@ fn a_second_run_makes_up_the_calls_a_stalled_run_lost()
 }
 
 #[test]
-fn runs_short_over_enough_time_outside_stalls_are_the_kernels()
+fn runs_short_over_enough_time_outside_holds_are_the_kernels()
 {
-    // Two runs each stalled for 1.4 s of 2.4 s: 2 s outside the stalls in
-    // all, over which the probe made six calls.
+    // Two runs each held for 1.4 s of 2.4 s: 2 s outside the holds in all,
+    // over which the probe made six calls.
     let window = span(ms(0), ms(2400));
-    let stalls = [span(ms(500), ms(1400))];
+    let holds = [span(ms(500), ms(1400))];
     let three = calls(3, ms(0), ms(100), us(500));
     let runs = [
         Run {
             calls: &three,
-            stalls: &stalls,
+            holds: &holds,
             window,
         },
         Run {
             calls: &three,
-            stalls: &stalls,
+            holds: &holds,
             window,
         },
     ];
@@ -256,55 +328,55 @@ fn runs_short_over_enough_time_outside_stalls_are_the_kernels()
         CallVerdict::TooFew {
             judged: 6,
             ran: ms(2000),
-            stalled: ms(2800),
+            host: ms(2800),
             cause: Shortfall::Kernel,
         }
     );
 }
 
-// Review of PR #2100 at 92f70f4db: short stalls that overlap most of the
-// slow calls leave few judged while the time outside them passes 2 s. The
-// probe made its calls, so the shortfall is the host's, and another run of
-// the load is made, not a failure put down to the kernel.
+// Review of PR #2100 at 92f70f4db: holds that excuse most of the calls leave
+// few judged while the time outside them passes 2 s. The probe made its
+// calls, so the shortfall is the host's, and another run of the load is made,
+// not a failure put down to the kernel.
 #[test]
-fn calls_made_but_left_out_by_stalls_are_the_hosts_shortfall()
+fn calls_made_but_excused_by_holds_are_the_hosts_shortfall()
 {
     let window = span(ms(0), ms(2400));
     let mut all = calls(8, ms(0), ms(10), us(500));
-    let slow = calls(22, ms(100), ms(100), ms(5));
-    let stalls: Vec<Span> = slow.iter().map(|c| span(c.at, us(15_909))).collect();
+    let slow = calls(4, ms(100), ms(400), ms(320));
+    let holds: Vec<Span> = slow.iter().map(|c| span(c.at, ms(30))).collect();
     all.extend(slow);
     assert_eq!(
-        judge_one(&all, &stalls, window),
+        judge_one(&all, &holds, window),
         CallVerdict::TooFew {
             judged: 8,
-            ran: ms(2400).saturating_sub(us(15_909).saturating_mul(22)),
-            stalled: us(15_909).saturating_mul(22),
-            cause: Shortfall::HostStalls,
+            ran: ms(2280),
+            host: ms(120),
+            cause: Shortfall::HostHolds,
         }
     );
 }
 
 #[test]
-fn a_stall_leaves_out_calls_of_its_own_run_only()
+fn a_hold_excuses_calls_of_its_own_run_only()
 {
-    // The first run's stall spans the moment of the second run's slow call,
-    // whose own run saw no stall: the call stays and fails the bound.
+    // The first run's hold spans the moment of the second run's slow call,
+    // whose own run saw no hold: the call stays and fails the bound.
     let window = span(ms(0), ms(2400));
     let first = calls(10, ms(1000), ms(100), us(500));
-    let stalls = [span(ms(100), ms(600))];
+    let holds = [span(ms(100), ms(600))];
     let slow = [span(ms(200), ms(500))];
     assert_eq!(
         judge_calls(
             &[
                 Run {
                     calls: &first,
-                    stalls: &stalls,
+                    holds: &holds,
                     window,
                 },
                 Run {
                     calls: &slow,
-                    stalls: &[],
+                    holds: &[],
                     window,
                 },
             ],
@@ -321,14 +393,14 @@ fn a_stall_leaves_out_calls_of_its_own_run_only()
 #[test]
 fn more_than_one_in_the_share_left_out_is_too_many()
 {
-    // Ten calls judged, eleven slow ones left out of twenty-one made: past
-    // one in two.
+    // Ten calls judged, eleven past the bound excused out of twenty-one made:
+    // past one in two.
     let window = span(ms(0), ms(2400));
     let mut made = calls(10, ms(1000), ms(100), us(500));
-    made.extend(calls(11, ms(100), ms(10), ms(5)));
-    let held = [span(ms(90), ms(200))];
+    made.extend(calls(11, ms(100), ms(10), ms(320)));
+    let holds = [span(ms(90), ms(500))];
     assert_eq!(
-        judge_one(&made, &held, window),
+        judge_one(&made, &holds, window),
         CallVerdict::TooManyLeftOut {
             judged: 10,
             left_out: 11,
@@ -340,13 +412,13 @@ fn more_than_one_in_the_share_left_out_is_too_many()
 #[test]
 fn one_in_the_share_left_out_is_judged()
 {
-    // Ten judged and ten left out of twenty: one in two, at the bound.
+    // Ten judged and ten excused out of twenty: one in two, at the bound.
     let window = span(ms(0), ms(2400));
     let mut made = calls(10, ms(1000), ms(100), us(500));
-    made.extend(calls(10, ms(100), ms(10), ms(5)));
-    let held = [span(ms(90), ms(200))];
+    made.extend(calls(10, ms(100), ms(10), ms(320)));
+    let holds = [span(ms(90), ms(500))];
     assert_eq!(
-        judge_one(&made, &held, window),
+        judge_one(&made, &holds, window),
         CallVerdict::Judged {
             slowest: us(500),
             judged: 10,
@@ -356,16 +428,16 @@ fn one_in_the_share_left_out_is_judged()
 }
 
 #[test]
-fn slow_calls_a_stall_overlaps_are_left_out()
+fn calls_past_the_bound_the_host_time_inside_accounts_for_are_left_out()
 {
     let window = span(ms(0), ms(2400));
-    // Twenty calls of 400 us, and two of 500 ms, each inside a stall.
+    // Twenty calls of 400 us, and two of 500 ms, each inside a hold.
     let mut all = calls(20, ms(0), ms(50), us(400));
     let slow = calls(2, ms(1100), ms(600), ms(500));
-    let stalls: Vec<Span> = slow.iter().map(|c| span(c.at, ms(510))).collect();
+    let holds: Vec<Span> = slow.iter().map(|c| span(c.at, ms(510))).collect();
     all.extend(slow);
     assert_eq!(
-        judge_one(&all, &stalls, window),
+        judge_one(&all, &holds, window),
         CallVerdict::Judged {
             slowest: us(400),
             judged: 20,
@@ -375,13 +447,13 @@ fn slow_calls_a_stall_overlaps_are_left_out()
 }
 
 #[test]
-fn fast_calls_a_stall_overlaps_stay_judged()
+fn calls_within_the_bound_stay_judged_under_any_hold()
 {
     let window = span(ms(0), ms(2400));
     let all = calls(12, ms(0), ms(50), us(400));
-    let stalls = [span(ms(0), ms(2400))];
+    let holds = [span(ms(0), ms(2400))];
     assert!(matches!(
-        judge_one(&all, &stalls, window),
+        judge_one(&all, &holds, window),
         CallVerdict::Judged {
             judged: 12,
             within: true,
@@ -390,11 +462,59 @@ fn fast_calls_a_stall_overlaps_stay_judged()
     ));
 }
 
+// #2227: the stall watcher left out every slow call a stall overlapped, so a
+// call guest work held past the bound passed when a short hold of the host
+// fell inside it. A hold now excuses only its own time.
 #[test]
-fn one_call_past_the_bound_that_no_stall_overlaps_fails()
+fn a_call_past_the_bound_by_more_than_the_host_time_inside_it_stays_and_fails()
+{
+    let window = span(ms(0), ms(2400));
+    let mut all = calls(29, ms(0), ms(70), ms(20));
+    all.push(span(ms(2050), ms(500)));
+    let holds = [span(ms(2100), ms(150))];
+    assert_eq!(
+        judge_one(&all, &holds, window),
+        CallVerdict::Judged {
+            slowest: ms(500),
+            judged: 30,
+            within: false,
+        }
+    );
+}
+
+#[test]
+fn the_holds_of_every_cpu_count_once_toward_a_calls_excuse()
+{
+    let window = span(ms(0), ms(2400));
+    let mut all = calls(20, ms(0), ms(50), us(400));
+    all.push(span(ms(1000), ms(500)));
+    // Two CPUs' holds inside the call, 200 ms together once their 40 ms of
+    // overlap is counted once: the call is excused.
+    let both = [span(ms(1000), ms(120)), span(ms(1080), ms(120))];
+    assert!(matches!(
+        judge_one(&all, &both, window),
+        CallVerdict::Judged {
+            judged: 20,
+            within: true,
+            ..
+        }
+    ));
+    // One CPU's alone leaves it 380 ms, past the bound.
+    assert!(matches!(
+        judge_one(&all, &both[..1], window),
+        CallVerdict::Judged {
+            judged: 21,
+            within: false,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn one_call_past_the_bound_that_no_hold_overlaps_fails()
 {
     // Twenty-nine calls of 20 ms, within the bound, and one the kernel held
-    // past it, with no stall seen.
+    // past it, with no hold seen.
     let window = span(ms(0), ms(2400));
     let mut all = calls(29, ms(0), ms(70), ms(20));
     all.push(span(ms(2050), ms(301)));
@@ -448,9 +568,19 @@ const TIMED_RULES: TimedRules = TimedRules {
     stalls_max: 3,
 };
 
+/// A hold of the probe's CPU over every call the tests below start at 0.
+const HELD: [Span; 1] = [Span {
+    at: Duration::ZERO,
+    took: Duration::from_secs(1),
+}];
+
 fn call(took: Duration, advanced: u64) -> WitnessedCall
 {
-    WitnessedCall { took, advanced }
+    WitnessedCall {
+        at: Duration::ZERO,
+        took,
+        advanced,
+    }
 }
 
 /// A call the kernel delayed by running a spinner for `held` of it.
@@ -500,7 +630,7 @@ fn a_rate_of_no_step_gives_any_step_the_longest_time()
 #[test]
 fn the_ci_kernel_miss_holds_one_spinner_turn_and_is_within_the_rules()
 {
-    let slow = classify(call(us(11_104), 1812), CI_RATE, TIMED_RULES.miss_share);
+    let slow = classify(call(us(11_104), 1812), CI_RATE, &HELD, &TIMED_RULES);
     assert_eq!(slow.cause, SlowCause::KernelMiss);
     assert_eq!(slow.expected, 1901);
     assert!(
@@ -508,14 +638,15 @@ fn the_ci_kernel_miss_holds_one_spinner_turn_and_is_within_the_rules()
         "{:?}",
         slow.held
     );
-    let stall = classify(call(us(2026), 0), CI_RATE, TIMED_RULES.miss_share);
+    let stall = classify(call(us(2026), 0), CI_RATE, &HELD, &TIMED_RULES);
     assert_eq!(stall.cause, SlowCause::HostStall);
     assert_eq!(stall.expected, 346);
+    assert_eq!(stall.host, us(2026));
     let mut calls = quick(98, us(150));
     calls.push(call(us(11_104), 1812));
     calls.push(call(us(2026), 0));
     assert!(matches!(
-        judge_timed(&calls, CI_RATE, &TIMED_RULES),
+        judge_timed(&calls, CI_RATE, &HELD, &TIMED_RULES),
         TimedVerdict::Within { judged: 99, .. }
     ));
 }
@@ -527,11 +658,11 @@ fn a_slow_call_is_a_kernel_miss_from_a_quarter_of_its_expected_steps()
     let expected = CI_RATE.steps_over(took);
     let at = expected.div_ceil(4);
     assert_eq!(
-        classify(call(took, at), CI_RATE, 4).cause,
+        classify(call(took, at), CI_RATE, &[], &TIMED_RULES).cause,
         SlowCause::KernelMiss
     );
     assert_eq!(
-        classify(call(took, at - 1), CI_RATE, 4).cause,
+        classify(call(took, at - 1), CI_RATE, &HELD, &TIMED_RULES).cause,
         SlowCause::HostStall
     );
 }
@@ -540,7 +671,7 @@ fn a_slow_call_is_a_kernel_miss_from_a_quarter_of_its_expected_steps()
 fn only_calls_past_slow_are_classed()
 {
     let calls = [call(ms(2), 0), call(us(2001), 0), call(ms(3), 1000)];
-    let classed: Vec<_> = slow_calls(&calls, CI_RATE, &TIMED_RULES)
+    let classed: Vec<_> = slow_calls(&calls, CI_RATE, &HELD, &TIMED_RULES)
         .map(|c| c.took)
         .collect();
     assert_eq!(classed, [us(2001), ms(3)]);
@@ -552,7 +683,7 @@ fn a_kernel_miss_the_host_also_lengthened_is_judged_by_the_time_it_held()
     let mut calls = quick(98, us(150));
     calls.push(miss(ms(80), ms(22)));
     assert!(matches!(
-        judge_timed(&calls, CI_RATE, &TIMED_RULES),
+        judge_timed(&calls, CI_RATE, &HELD, &TIMED_RULES),
         TimedVerdict::Within { judged: 99, .. }
     ));
 }
@@ -563,7 +694,7 @@ fn a_kernel_miss_that_held_more_than_the_spinners_turns_fails()
     let mut calls = quick(98, us(150));
     calls.push(miss(ms(12), ms(10)));
     calls.push(miss(ms(30), ms(28)));
-    let TimedVerdict::HeldPast { took, held } = judge_timed(&calls, CI_RATE, &TIMED_RULES)
+    let TimedVerdict::HeldPast { took, held } = judge_timed(&calls, CI_RATE, &HELD, &TIMED_RULES)
     else
     {
         panic!("a miss that held 28 ms passed");
@@ -582,12 +713,12 @@ fn a_kernel_miss_at_the_held_bound_is_within_it()
     let mut calls = vec![call(us(150), 0); 98];
     calls.push(call(ms(25), 25));
     assert!(matches!(
-        judge_timed(&calls, rate, &TIMED_RULES),
+        judge_timed(&calls, rate, &HELD, &TIMED_RULES),
         TimedVerdict::Within { .. }
     ));
     calls.push(call(ms(26), 26));
     assert_eq!(
-        judge_timed(&calls, rate, &TIMED_RULES),
+        judge_timed(&calls, rate, &HELD, &TIMED_RULES),
         TimedVerdict::HeldPast {
             took: ms(26),
             held: ms(26)
@@ -601,12 +732,12 @@ fn more_host_stalls_than_the_rules_tolerate_fail()
     let mut calls = quick(90, us(150));
     calls.extend([call(ms(3), 0); 3]);
     assert!(matches!(
-        judge_timed(&calls, CI_RATE, &TIMED_RULES),
+        judge_timed(&calls, CI_RATE, &HELD, &TIMED_RULES),
         TimedVerdict::Within { judged: 90, .. }
     ));
     calls.push(call(ms(3), 0));
     assert_eq!(
-        judge_timed(&calls, CI_RATE, &TIMED_RULES),
+        judge_timed(&calls, CI_RATE, &HELD, &TIMED_RULES),
         TimedVerdict::TooManyStalls { stalls: 4 }
     );
 }
@@ -617,7 +748,7 @@ fn host_stalls_are_left_out_of_the_quantiles()
     let mut calls = quick(10, us(150));
     calls.extend([call(ms(50), 0); 3]);
     assert_eq!(
-        judge_timed(&calls, CI_RATE, &TIMED_RULES),
+        judge_timed(&calls, CI_RATE, &HELD, &TIMED_RULES),
         TimedVerdict::Within {
             judged: 10,
             p90: us(150),
@@ -632,7 +763,7 @@ fn a_p90_past_slow_fails_though_each_miss_held_little()
     let mut calls = quick(17, us(150));
     calls.extend(quick(3, ms(3)));
     assert_eq!(
-        judge_timed(&calls, CI_RATE, &TIMED_RULES),
+        judge_timed(&calls, CI_RATE, &HELD, &TIMED_RULES),
         TimedVerdict::P90Past { p90: ms(3) }
     );
 }
@@ -642,7 +773,7 @@ fn a_median_past_its_bound_fails()
 {
     let calls = quick(20, us(1500));
     assert_eq!(
-        judge_timed(&calls, CI_RATE, &TIMED_RULES),
+        judge_timed(&calls, CI_RATE, &HELD, &TIMED_RULES),
         TimedVerdict::MedianPast { median: us(1500) }
     );
 }
@@ -651,11 +782,16 @@ fn a_median_past_its_bound_fails()
 fn no_call_left_to_judge_fails()
 {
     assert_eq!(
-        judge_timed(&[], CI_RATE, &TIMED_RULES),
+        judge_timed(&[], CI_RATE, &HELD, &TIMED_RULES),
         TimedVerdict::NoneJudged
     );
     assert_eq!(
-        judge_timed(&[call(ms(3), 0), call(ms(4), 0)], CI_RATE, &TIMED_RULES),
+        judge_timed(
+            &[call(ms(3), 0), call(ms(4), 0)],
+            CI_RATE,
+            &HELD,
+            &TIMED_RULES
+        ),
         TimedVerdict::NoneJudged
     );
 }
@@ -668,7 +804,7 @@ fn a_witness_that_took_no_step_judges_nothing()
         over: ms(2000),
     };
     assert_eq!(
-        judge_timed(&quick(20, us(150)), still, &TIMED_RULES),
+        judge_timed(&quick(20, us(150)), still, &HELD, &TIMED_RULES),
         TimedVerdict::WitnessStill
     );
 }
@@ -695,4 +831,62 @@ fn every_spinner_is_beside_the_probe_on_one_cpu_and_the_held_bound_counts_each()
     assert_eq!(held_bound(2, ms(10)), ms(25));
     assert_eq!(held_bound(7, ms(10)), us(87_500));
     assert_eq!(held_bound(0, ms(10)), Duration::ZERO);
+}
+
+/// A call of `took` from `at` over which the witness took no step.
+fn still_at(at: Duration, took: Duration) -> WitnessedCall
+{
+    WitnessedCall {
+        at,
+        took,
+        advanced: 0,
+    }
+}
+
+// #2227: the witness alone put every slow call over which it took no step
+// down to the host, so kernel time with interrupts masked on the probe's CPU,
+// which stops the witness as a host hold does, was left out as a host stall.
+#[test]
+fn a_still_witness_call_no_hold_accounts_for_is_a_guest_stall_and_judged()
+{
+    let lone = classify(still_at(ms(10), ms(3)), CI_RATE, &[], &TIMED_RULES);
+    assert_eq!(lone.cause, SlowCause::GuestStall);
+    assert_eq!(lone.host, Duration::ZERO);
+    let mut calls = quick(17, us(150));
+    calls.extend([still_at(ms(10), ms(3)); 3]);
+    assert_eq!(
+        judge_timed(&calls, CI_RATE, &[], &TIMED_RULES),
+        TimedVerdict::P90Past { p90: ms(3) }
+    );
+    assert!(matches!(
+        judge_timed(&calls, CI_RATE, &[span(ms(10), ms(3))], &TIMED_RULES),
+        TimedVerdict::Within { judged: 17, .. }
+    ));
+}
+
+#[test]
+fn a_hold_short_of_a_calls_excess_leaves_it_a_guest_stall()
+{
+    // A call of 8 ms: 3 ms of hold inside it leave 5 ms, past 2 ms; 6.5 ms
+    // leave 1.5 ms.
+    let slow = still_at(ms(10), ms(8));
+    let short = classify(slow, CI_RATE, &[span(ms(12), ms(3))], &TIMED_RULES);
+    assert_eq!(short.cause, SlowCause::GuestStall);
+    assert_eq!(short.host, ms(3));
+    let long = classify(slow, CI_RATE, &[span(ms(11), us(6500))], &TIMED_RULES);
+    assert_eq!(long.cause, SlowCause::HostStall);
+    // A hold that ended before the call excuses none of it.
+    let before = classify(slow, CI_RATE, &[span(ms(0), us(9999))], &TIMED_RULES);
+    assert_eq!(before.cause, SlowCause::GuestStall);
+}
+
+#[test]
+fn guest_stalls_count_toward_no_host_stall_limit()
+{
+    let mut calls = quick(90, us(150));
+    calls.extend([still_at(ms(10), ms(3)); 5]);
+    assert!(matches!(
+        judge_timed(&calls, CI_RATE, &[], &TIMED_RULES),
+        TimedVerdict::Within { judged: 95, .. }
+    ));
 }

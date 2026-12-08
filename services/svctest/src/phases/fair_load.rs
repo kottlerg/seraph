@@ -43,70 +43,96 @@
 //! flood are logged and not judged.
 //!
 //! The spinners pinned beside the probe are the witness that tells a call the
-//! kernel delayed from one the host delayed. They count their progress in
-//! memory the probe reads around each timed call. The call runs wholly on the
-//! probe's CPU, timed passed there and the probe passed back, so they advance
-//! over it only when the kernel ran one of them while the call waited; a host
-//! that stops the CPU stops them too. A call past [`TIMED_BOUND`] over which
-//! they advanced at least one [`MISS_SHARE`]th of the steps their rate over
-//! the probe's window gives is a kernel miss, judged by the spinner time it
-//! held, its steps at that rate: the kernel's share of its wait, which a host
-//! stall that also lengthens the call does not add to. One over which they
-//! advanced less is a host stall, left out of the judged calls, and more than
-//! [`HOST_STALLS_MAX`] of them fail the phase as host stalls. Each call past
-//! [`TIMED_BOUND`] is logged with the witness's figures and its cause
-//! (`svctest_fair_judge`).
+//! kernel delayed by running a spinner from one it did not. They count their
+//! progress in memory the probe reads around each timed call. The call runs
+//! wholly on the probe's CPU, timed passed there and the probe passed back, so
+//! they advance over it only when the kernel ran one of them while the call
+//! waited. A call past [`TIMED_BOUND`] over which they advanced at least one
+//! [`MISS_SHARE`]th of the steps their rate over the probe's window gives is a
+//! kernel miss, judged by the spinner time it held, its steps at that rate: the
+//! kernel's share of its wait, which a host hold that also lengthens the call
+//! does not add to. Over a call they advanced less over, the probe's CPU ran
+//! neither them nor the call. The host may have held it, or the kernel, or
+//! strict-priority work. Such a call is a host stall when the host holds of the
+//! probe's CPU inside it bring it within [`TIMED_BOUND`]. Host stalls are left
+//! out of the judged calls, and more than [`HOST_STALLS_MAX`] of them fail the
+//! phase. Any other such call is a guest stall, judged by its length. Each call
+//! past [`TIMED_BOUND`] is logged with the witness's figures, the host time
+//! inside it, and its cause (`svctest_fair_judge`).
 //!
-//! Under the mixed load the spinners are no such witness: logd and its callers
-//! are not pinned, so the kernel may run them on the probe's CPU while the
-//! spinners wait, or on any other. A watcher at [`STALL_WATCH_LEVEL`], above
-//! every fair level, pinned to the probe's CPU, sleeps a millisecond at a time
-//! instead. The kernel runs it at each wake whatever fair work the CPU holds,
-//! and a sleeper is woken by the tick of the CPU it slept on, so a host hold of
-//! the probe's CPU, which delays the probe's calls and the ends of its own
-//! sleeps between them, makes a sleep take past [`STALL_GAP`]: a stall. A logd
-//! call past [`TIMED_BOUND`] that a stall overlaps is left out of the judged
-//! calls, whether or not the kernel delayed it too; one no stall overlaps
-//! stays.
+//! The host holds come from the kernel's late-tick record
+//! (core/kernel/docs/scheduler.md § Late Ticks). Each run of a load starts a
+//! reader at [`RECORD_LEVEL`] on every CPU, pinned there, which reads its CPU's
+//! record every [`READ_EVERY`]. The record holds each tick that entered a tick
+//! period or more past its deadline, and the part of that lateness the kernel
+//! can prove was the host's:
 //!
-//! That is all the watcher sees, and a stall is not always a hold:
+//! - all of it when the tick interrupted user code away from the PC the CPU
+//!   last resumed user mode at;
+//! - from the later of the deadline and the halt when the tick interrupted the
+//!   idle halt;
+//! - none when the tick interrupted the kernel, or user code at that PC.
 //!
-//! - A hold of another CPU makes no stall. A logd call it delays, because
-//!   logd or a caller ran there, stays in the judgement, and past
-//!   [`LOGD_CALL_BOUND`] fails the phase; a boot that ran beside another QEMU
-//!   and fails this way is run again once with `--alone` (docs/testing.md
-//!   § Coverage tiers, When the runs are owed).
-//! - Guest work the watcher does not outrank makes a stall too: a thread
-//!   ready at a higher strict-priority level on the probe's CPU, such as a
-//!   driver at `AUX_DRIVER_PRIORITY` writing logd's output, or kernel time
-//!   there, since the kernel preempts for a wake only at the CPU's next
-//!   return to user mode. Such a stall excuses calls the kernel delayed.
+//! That part is a host hold of the CPU. What the readers see follows from it:
 //!
-//! The calls the stalls excuse are therefore bounded: at most one in
-//! [`LEFT_OUT_SHARE`] of the calls the runs judged together made. Past that,
-//! the phase runs the load again as for a shortfall the host stalls caused.
-//! With fewer than [`MIN_JUDGED_CALLS`] calls left, the phase runs the mixed
-//! load again and judges the calls of every run together, until that many are
-//! left or the probe has had [`JUDGE_RAN_FOR`] outside the stalls over the
-//! runs and made fewer than that many calls, judged or left out: that
-//! shortfall is the kernel running the probe too little and fails the phase
-//! (`svctest_fair_judge`). The floor is a liveness check of the probe, which a
-//! host stall does not fail: a stall takes calls out of the count, and the
-//! next run makes them up.
+//! - A hold of any CPU, whatever runs there. A hold of logd's CPU, or a
+//!   caller's, is seen as a hold of the probe's is.
+//! - Not a hold too short to make a tick a period late, nor the part of a hold
+//!   before the deadline of the tick it delayed, at most a period per hold.
+//!   The margins of the bounds cover those.
+//! - Not a hold that ends while the CPU runs in the kernel, or at the PC it
+//!   resumes user mode at: the record counts that lateness as the guest's. A
+//!   call such a hold delays stays judged, and past its bound fails the phase.
+//!   A boot that ran beside another QEMU and fails this way is run again once
+//!   with `--alone` (docs/testing.md § Coverage tiers, When the runs are owed).
 //!
-//! At most [`MIXED_RUNS`] runs are made, which bounds the boot's length. A
-//! host that stalls the probe through all of them, so that they leave it less
-//! than [`JUDGE_RAN_FOR`] to run, leave out of the judgement calls it made, or
-//! leave out more than one in [`LEFT_OUT_SHARE`] of them, fails the phase as
-//! host stalls, though the phase does not control the host: the phase then
-//! judged nothing, and a pass would let the host's scheduling alone pass it.
-//! The watcher's attribution also rests on the kernel waking an RT sleeper on
-//! time, so a kernel that delayed the watcher's wakes would show its delay as
-//! host stalls, and a pass on them could hide the defect the phase is there to
-//! catch. The failure is a timing failure in the sense of docs/testing.md
-//! § Coverage tiers (When the runs are owed): a boot that ran beside another
-//! QEMU and fails this way is run again once with `--alone`, and the re-run's
-//! outcome stands.
+//! Guest work makes no host hold, so a call that guest work delays stays in the
+//! judgement. A ready thread at a higher strict-priority level, such as a
+//! driver at `AUX_DRIVER_PRIORITY` writing logd's output, delays no tick, and
+//! neither does kernel time with interrupts on. A tick the kernel delayed with
+//! interrupts masked is the guest's. This bounds the interrupts-off case: the
+//! host part holds no time the guest ran with interrupts masked, apart from the
+//! handler of an NMI or SSE event taken in the idle halt, which runs for
+//! microseconds. Under TCG without icount, QEMU's main-loop thread raises the
+//! timer's interrupt, and a masked span that ended inside a hold of that thread
+//! is hidden behind the hold. A call such a span delayed was delayed by the hold
+//! as well, and the hold excuses only its own length. The hardlockup detector
+//! and the softlockup watchdog bound the masked spans themselves and fail the
+//! run. A record the ring overwrote before its reader reached it is logged, and
+//! excuses nothing.
+//!
+//! A logd call under the mixed load past [`LOGD_CALL_BOUND`] is excused, and
+//! left out of the judged calls, when the host time inside it brings it within
+//! the bound, every CPU's holds counted once where they overlap. Every other
+//! call stays, however much a hold overlaps it. logd and its callers are not
+//! pinned, so the kernel may run them on any CPU, and the holds of every CPU
+//! count. A hold of a CPU the call did not wait on excuses time the host did
+//! not cost the call.
+//!
+//! The calls the holds excuse are therefore bounded: at most one in
+//! [`LEFT_OUT_SHARE`] of the calls that the runs judged together made. Past
+//! that, the phase runs the load again, as for a shortfall the host holds
+//! caused. With fewer than [`MIN_JUDGED_CALLS`] calls left, the phase runs the
+//! mixed load again and judges the calls of every run together. It stops when
+//! that many are left, or when the probe has had [`JUDGE_RAN_FOR`] outside the
+//! holds over the runs and made fewer than that many calls, judged or left out.
+//! That shortfall is the kernel running the probe too little, and it fails the
+//! phase (`svctest_fair_judge`). The floor is a liveness check of the probe,
+//! which a host hold does not fail: a hold takes calls out of the count, and
+//! the next run makes them up.
+//!
+//! At most [`MIXED_RUNS`] runs are made, which bounds the boot's length. The
+//! phase does not control the host, but a host that holds the CPUs through all
+//! of the runs fails it, as host holds. It does so when the holds leave the
+//! probe less than [`JUDGE_RAN_FOR`] to run, excuse calls it made, or excuse
+//! more than one in [`LEFT_OUT_SHARE`] of them. The phase then judged nothing,
+//! and a pass would let the host's scheduling alone pass it. The attribution
+//! rests on the kernel's classification of each late tick, which gives the
+//! guest every tick taken in the kernel, so a kernel that delayed the calls
+//! cannot show its delay as host holds, apart from the limits above. The
+//! failure is a timing failure in the sense of docs/testing.md § Coverage tiers
+//! (When the runs are owed): a boot that ran beside another QEMU and fails this
+//! way is run again once with `--alone`, and the re-run's outcome stands.
 
 use std::os::seraph::thread::BuilderExt;
 use std::process::Command;
@@ -116,9 +142,10 @@ use std::time::{Duration, Instant, SystemTime};
 use ipc::IpcMessage;
 use ipc::stream_labels::{LEVEL_INFO, STREAM_BYTES, WINDOW_FULL, level_bits};
 use svctest_fair_judge::{
-    CallRules, CallVerdict, Rate, Run, Shortfall, SlowCause, Span, TimedRules, TimedVerdict,
-    WitnessedCall, quantile,
+    CallRules, CallVerdict, LateTick, Rate, Run, Shortfall, SlowCause, Span, TimedRules,
+    TimedVerdict, WitnessedCall, quantile,
 };
+use syscall_abi::{LATE_TICKS_LOST, LATE_TICKS_NEXT, LATE_TICKS_SPAN, SyscallError};
 
 use crate::bootstrap::Caps;
 use crate::runner::Phase;
@@ -149,7 +176,7 @@ const STEPS_PER_BLOCK: u32 = 100;
 /// The share, as a divisor, of a slow call's expected witness steps at or
 /// above which the call is a kernel miss: a quarter. A call the kernel delays
 /// by running a spinner advances the witness at nearly the full rate over the
-/// wait; one the host delays advances it by nothing over the stall.
+/// wait; one the host delays advances it by nothing over the hold.
 const MISS_SHARE: u64 = 4;
 
 /// The host stalls a run of the CPU-bound load tolerates.
@@ -182,33 +209,33 @@ const TIMED_BOUND: Duration = Duration::from_millis(2);
 /// multiple of the quiet median.
 const MEDIAN_FACTOR: u32 = 10;
 
-/// The calls outside host stalls the judgement of logd's calls under the
-/// mixed load is taken over at least, so that a probe the kernel ran too
+/// The calls the host holds do not excuse that the judgement of logd's
+/// calls under the mixed load is taken over at least, so that a probe the kernel ran too
 /// little fails rather than pass on a few calls. The probe makes about thirty
 /// logd calls under the mixed load on a riscv64 debug boot at 4 CPUs under
 /// TCG.
 const MIN_JUDGED_CALLS: usize = 10;
 
-/// The time outside host stalls, summed over the runs of the mixed load, in
+/// The time outside host holds, summed over the runs of the mixed load, in
 /// which the probe is to make [`MIN_JUDGED_CALLS`] logd calls: most of one
 /// probe window (`LOAD_FOR` less `SETTLE` and `MARGIN`, 2.4 s), in which
 /// the probe makes about thirty on a riscv64 debug boot at 4 CPUs under TCG.
 /// Fewer calls made, judged or left out, over this much are the kernel's
-/// shortfall; fewer over less, or enough made of which the stalls left out
+/// shortfall; fewer over less, or enough made of which the holds excused
 /// too many, are the host's, which another run makes up.
 const JUDGE_RAN_FOR: Duration = Duration::from_secs(2);
 
 /// The share, as a divisor, of the logd calls the mixed load's runs made
-/// that the stalls may leave out of the judgement: one in two. More left out
-/// runs the load again, and fails the phase as host stalls once
-/// [`MIXED_RUNS`] are made, so that stalls the watcher cannot tell from
-/// guest work cannot leave the bound to judge only the calls they spared.
+/// that the host holds may excuse: one in two. More excused runs the load
+/// again, and fails the phase as host holds once [`MIXED_RUNS`] are made, so
+/// that holds of CPUs the calls did not wait on cannot leave the bound to
+/// judge only the calls they spared.
 const LEFT_OUT_SHARE: usize = 2;
 
 /// The runs of the mixed load the phase makes at most to leave
-/// [`MIN_JUDGED_CALLS`] logd calls outside host stalls: about 3.3 s each, so
-/// a host that stalls the probe for more than three quarters of every run
-/// still ends the phase within 17 s.
+/// [`MIN_JUDGED_CALLS`] logd calls the host holds do not excuse: about 3.3 s
+/// each, so a host that holds the CPUs for more than three quarters of every
+/// run still ends the phase within 17 s.
 const MIXED_RUNS: usize = 5;
 
 /// The slice of the default fair level, the spinners' and the callers', in
@@ -239,33 +266,31 @@ const DUE_TURNS_MS: u64 = 2 * LOAD_THREADS * FAIR_SLICE_MS;
 /// rest of its turn, at most the callers and logd.
 const FRONT_MS: u64 = RUN_ON_MS;
 
-/// The bound on every logd call under the mixed load outside host stalls:
-/// the run-on, the due turns and the front segment ([`RUN_ON_MS`],
-/// [`DUE_TURNS_MS`], [`FRONT_MS`], 316 ms), and a quarter more for the
-/// terms the bound adds that this layout does not count in turns: the work of
-/// the queued requests, under a millisecond, the switches, the RT work on the
-/// two CPUs (the stall watcher's wakes), and host preemptions of the probe's
-/// CPU shorter than [`STALL_GAP`], which the stall watcher does not see. A
-/// host hold of logd's CPU, when logd runs on another, is seen by no watcher
-/// and counted in no term: a call it delays past the bound fails the phase as
-/// a timing failure (the module documentation).
+/// The bound on every logd call under the mixed load that the host holds do
+/// not excuse: the run-on, the due turns and the front segment
+/// ([`RUN_ON_MS`], [`DUE_TURNS_MS`], [`FRONT_MS`], 316 ms), and a quarter
+/// more for the terms the bound adds that this layout does not count in
+/// turns: the work of the queued requests, under a millisecond, the switches,
+/// the RT work on the two CPUs (the record readers' wakes), and the host
+/// time the late-tick record does not show, a period at most of each hold. A
+/// hold that ends while its CPU runs in the kernel is counted in no term: a
+/// call it delays past the bound fails the phase as a timing failure (the
+/// module documentation).
 const LOGD_CALL_BOUND: Duration = Duration::from_millis(
     (RUN_ON_MS + DUE_TURNS_MS + FRONT_MS) + (RUN_ON_MS + DUE_TURNS_MS + FRONT_MS) / 4,
 );
 
-/// The stall watcher's level: the lowest strict-priority level, above every
-/// fair thread, and the top of svctest's band (svctest.svc's `sched_max`).
-const STALL_WATCH_LEVEL: u8 = 21;
+/// The record readers' level: the lowest strict-priority level, above every
+/// fair thread, and the top of svctest's band (svctest.svc's `sched_max`), so
+/// that the load does not keep a reader from its CPU's record.
+const RECORD_LEVEL: u8 = 21;
 
-/// The stall watcher's sleep.
-const STALL_WATCH_SLEEP: Duration = Duration::from_millis(1);
-
-/// The length past which one of the stall watcher's sleeps counts as a stall
-/// of its CPU, whose tick wakes it: half the default level's slice, well past
-/// a 1 ms sleep's wake at the next tick. RT work above the watcher's level, or
-/// kernel time, that holds the CPU longer makes a stall too (the module
-/// documentation).
-const STALL_GAP: Duration = Duration::from_millis(5);
+/// A record reader's sleep between two reads of its CPU's record. A record
+/// is a tick at least a period late, and the next tick falls due a period
+/// after it enters, so a CPU writes at most one record every two periods, 10
+/// in this time against the ring's 32 (`LATE_TICK_RING`): a reader that
+/// keeps to it loses none.
+const READ_EVERY: Duration = Duration::from_millis(20);
 
 /// A load a child of svctest runs: its role, its CPU-bound threads, and its
 /// logd callers.
@@ -293,27 +318,43 @@ const MIXED_CALLERS: Load = Load {
     callers: LOAD_THREADS,
 };
 
-/// One probe's call times, when each logd call started, and for each timed
-/// call the witness's steps over it (empty with no witness).
+/// One probe's call times, when each call started, and for each timed call
+/// the witness's steps over it (empty with no witness).
 struct Probe
 {
     logd: Vec<Duration>,
     logd_at: Vec<Instant>,
     timed: Vec<Duration>,
+    timed_at: Vec<Instant>,
     witness: Vec<u64>,
 }
 
 /// A run of the CPU-bound load: the probe's calls and the witness's rate,
 /// and the probe's window (from the end of its settle, where it was to start,
-/// to its end), its logd calls and the host stalls the stall watcher saw, as
-/// spans from the load's start (no stall without the watcher).
+/// to its end), its logd and timed calls, the host holds of every CPU and
+/// those of the probe's CPU, as spans from the load's start.
 struct SpinRun
 {
     probe: Probe,
     rate: Rate,
     window: Span,
     logd: Vec<Span>,
-    stalls: Vec<Span>,
+    timed: Vec<Span>,
+    holds: Vec<Span>,
+    probe_holds: Vec<Span>,
+}
+
+/// What a record reader read of its CPU's late-tick record: the host holds,
+/// as spans from the load's start, the records, the guest's part of their
+/// lateness, and the records the ring overwrote before the reader reached
+/// them.
+#[derive(Default)]
+struct Record
+{
+    holds: Vec<Span>,
+    records: u64,
+    guest_us: u64,
+    lost: u64,
 }
 
 fn fair_load_phase(_: &Caps)
@@ -340,7 +381,7 @@ fn fair_load_phase(_: &Caps)
         svctest_fair_judge::spinners_beside(LOAD_THREADS, SPINNERS_ON_PROBE_CPU, probe_cpu),
         Duration::from_millis(FAIR_SLICE_MS),
     );
-    judge(&spun.probe, spun.rate, quantile(&quiet.timed, 50), held);
+    judge(&spun, quantile(&quiet.timed, 50), held);
     let child = spawn_load(&FLOOD);
     let started = Instant::now();
     let flooded = std::thread::scope(|scope| {
@@ -367,12 +408,12 @@ fn fair_load_phase(_: &Caps)
             CallVerdict::TooFew {
                 judged,
                 ran,
-                cause: Shortfall::HostStalls,
+                cause: Shortfall::HostHolds,
                 ..
             } if mixed.len() < MIXED_RUNS =>
             {
                 std::os::seraph::log!(
-                    "fair_load: {}: host stalls left judged={judged} logd calls over ran={} us, \
+                    "fair_load: {}: host holds left judged={judged} logd calls over ran={} us, \
                      running the load again",
                     MIXED_CALLERS.role,
                     ran.as_micros()
@@ -381,7 +422,7 @@ fn fair_load_phase(_: &Caps)
             CallVerdict::TooManyLeftOut { left_out, made, .. } if mixed.len() < MIXED_RUNS =>
             {
                 std::os::seraph::log!(
-                    "fair_load: {}: host stalls left out left_out={left_out} of made={made} logd \
+                    "fair_load: {}: host holds excused left_out={left_out} of made={made} logd \
                      calls, running the load again",
                     MIXED_CALLERS.role
                 );
@@ -416,19 +457,20 @@ fn reap_load(mut child: std::process::Child, load: &Load)
 /// the spinners `svctest_fair_judge::spinner_cpu` pins to `probe_cpu` as the
 /// witness ([`SPINNERS_ON_PROBE_CPU`] of them, or every one on a machine of
 /// one CPU) and the rest spread over the other CPUs, beside the child running
-/// `callers` when given, with the stall watcher, and the probe pinned to
-/// `probe_cpu`; log what the spinners and the watcher did under `what`, and
-/// return the run.
+/// `callers` when given, with a record reader on every CPU, and the probe
+/// pinned to `probe_cpu`, the last CPU; log what the spinners and the readers
+/// did under `what`, and return the run.
 fn spin_load(what: &str, probe_cpu: u32, callers: Option<&Load>) -> SpinRun
 {
     let witness = AtomicU64::new(0);
     let child = callers.map(spawn_load);
+    // The record's clock is the one `Instant` reads, so a record's deadline
+    // less `origin_us` is its offset from `started`, to the microseconds
+    // between the two reads.
+    let origin_us = syscall::system_info(syscall_abi::SystemInfoType::ElapsedUs as u64)
+        .expect("fair_load: the elapsed clock");
     let started = Instant::now();
-    let watcher = callers.map(|_| {
-        std::thread::Builder::new()
-            .spawn_at_priority(STALL_WATCH_LEVEL, move || watch_stalls(probe_cpu, started))
-            .unwrap_or_else(|e| panic!("fair_load: spawning the stall watcher failed: {e}"))
-    });
+    let readers = start_readers(probe_cpu, started, origin_us);
     let ((calls, rate, from), blocks) = std::thread::scope(|scope| {
         let spinners: Vec<_> = (0..LOAD_THREADS)
             .map(|n| {
@@ -461,10 +503,6 @@ fn spin_load(what: &str, probe_cpu: u32, callers: Option<&Load>) -> SpinRun
             .fold(0u64, u64::saturating_add);
         (probed, blocks)
     });
-    let stalls = watcher.map_or_else(Vec::new, |h| {
-        h.join()
-            .unwrap_or_else(|_| panic!("fair_load: the stall watcher under {what} panicked"))
-    });
     if let (Some(child), Some(load)) = (child, callers)
     {
         reap_load(child, load);
@@ -487,55 +525,152 @@ fn spin_load(what: &str, probe_cpu: u32, callers: Option<&Load>) -> SpinRun
         at: opened,
         took: since(from).saturating_add(rate.over).saturating_sub(opened),
     };
-    if callers.is_some()
-    {
-        std::os::seraph::log!(
-            "fair_load: {what}: stall watch, stalls={} stalled={} us window={} us late={} us",
-            stalls.len(),
-            svctest_fair_judge::stalled_within(&stalls, window).as_micros(),
-            window.took.as_micros(),
-            since(from).saturating_sub(opened).as_micros()
-        );
-    }
-    let logd = calls
-        .logd_at
-        .iter()
-        .zip(&calls.logd)
-        .map(|(&at, &took)| Span {
-            at: since(at),
-            took,
-        })
-        .collect();
+    let (holds, probe_holds) =
+        join_readers(what, readers, window, since(from).saturating_sub(opened));
+    let spans = |at: &[Instant], took: &[Duration]| -> Vec<Span> {
+        at.iter()
+            .zip(took)
+            .map(|(&at, &took)| Span {
+                at: since(at),
+                took,
+            })
+            .collect()
+    };
+    let logd = spans(&calls.logd_at, &calls.logd);
+    let timed = spans(&calls.timed_at, &calls.timed);
     SpinRun {
         probe: calls,
         rate,
         window,
         logd,
-        stalls,
+        timed,
+        holds,
+        probe_holds,
     }
 }
 
-/// The stall watcher: pinned to `cpu`, sleep [`STALL_WATCH_SLEEP`] at a
-/// time until [`LOAD_FOR`] has passed since `started`, and return each sleep
-/// that took past [`STALL_GAP`], as a span from `started`.
-fn watch_stalls(cpu: u32, started: Instant) -> Vec<Span>
+/// Start a record reader ([`read_record`]) on every CPU up to `probe_cpu`,
+/// the last, at [`RECORD_LEVEL`], for a load that started at `started`, when
+/// the record's clock read `origin_us`.
+fn start_readers(
+    probe_cpu: u32,
+    started: Instant,
+    origin_us: u64,
+) -> Vec<std::thread::JoinHandle<Record>>
+{
+    (0..=probe_cpu)
+        .map(|cpu| {
+            std::thread::Builder::new()
+                .spawn_at_priority(RECORD_LEVEL, move || read_record(cpu, started, origin_us))
+                .unwrap_or_else(|e| {
+                    panic!("fair_load: spawning the record reader of CPU {cpu} failed: {e}")
+                })
+        })
+        .collect()
+}
+
+/// Wait for the record `readers` of the load `what`, log what they read over
+/// the probe's `window`, which opened `late` before the probe's first call,
+/// and return the host holds of every CPU and those of the probe's, the last.
+fn join_readers(
+    what: &str,
+    readers: Vec<std::thread::JoinHandle<Record>>,
+    window: Span,
+    late: Duration,
+) -> (Vec<Span>, Vec<Span>)
+{
+    let records: Vec<Record> = readers
+        .into_iter()
+        .map(|h| {
+            h.join()
+                .unwrap_or_else(|_| panic!("fair_load: a record reader under {what} panicked"))
+        })
+        .collect();
+    let probe_holds = records
+        .last()
+        .map_or_else(Vec::new, |record| record.holds.clone());
+    let holds: Vec<Span> = records
+        .iter()
+        .flat_map(|record| record.holds.iter().copied())
+        .collect();
+    let sum = |of: fn(&Record) -> u64| records.iter().map(of).fold(0u64, u64::saturating_add);
+    std::os::seraph::log!(
+        "fair_load: {what}: late ticks, cpus={} records={} holds={} host={} us \
+         probe_cpu_host={} us guest_late={} us lost={} window={} us late={} us",
+        records.len(),
+        sum(|r| r.records),
+        holds.len(),
+        svctest_fair_judge::host_within(&holds, window).as_micros(),
+        svctest_fair_judge::host_within(&probe_holds, window).as_micros(),
+        sum(|r| r.guest_us),
+        sum(|r| r.lost),
+        window.took.as_micros(),
+        late.as_micros()
+    );
+    (holds, probe_holds)
+}
+
+/// A record reader: pinned to `cpu`, set its cursor on that CPU's late-tick
+/// record, then read the record every [`READ_EVERY`] until [`LOAD_FOR`] has
+/// passed since `started`, and once more, and return what it read, the
+/// holds as spans from `origin_us` on the record's clock.
+fn read_record(cpu: u32, started: Instant, origin_us: u64) -> Record
 {
     pin_self(cpu);
-    let mut stalls = Vec::new();
+    // A thread's first call on a CPU sets its cursor at the CPU's next
+    // record and answers `InvalidState`.
+    let first = syscall::late_ticks(LATE_TICKS_LOST);
+    assert!(
+        first == Err(SyscallError::InvalidState as i64),
+        "fair_load: the first read of CPU {cpu}'s late-tick record answered {first:?}"
+    );
+    let mut record = Record::default();
     while started.elapsed() < LOAD_FOR
     {
-        let at = Instant::now();
-        std::thread::sleep(STALL_WATCH_SLEEP);
-        let took = at.elapsed();
-        if took > STALL_GAP
+        std::thread::sleep(READ_EVERY);
+        drain_record(cpu, origin_us, &mut record);
+    }
+    drain_record(cpu, origin_us, &mut record);
+    let lost = syscall::late_ticks(LATE_TICKS_LOST).unwrap_or_else(|e| {
+        panic!("fair_load: reading CPU {cpu}'s lost late-tick records failed ({e})")
+    });
+    record.lost = record.lost.saturating_add(lost);
+    record
+}
+
+/// Read every record of `cpu`'s late-tick record past the calling thread's
+/// cursor into `record`. A record the ring overwrote between the reads of
+/// its deadline and its span is counted as lost.
+fn drain_record(cpu: u32, origin_us: u64, record: &mut Record)
+{
+    loop
+    {
+        let deadline = syscall::late_ticks(LATE_TICKS_NEXT).unwrap_or_else(|e| {
+            panic!("fair_load: reading CPU {cpu}'s late-tick record failed ({e})")
+        });
+        if deadline == 0
         {
-            stalls.push(Span {
-                at: at.saturating_duration_since(started),
-                took,
-            });
+            return;
+        }
+        match syscall::late_ticks(LATE_TICKS_SPAN)
+        {
+            Ok(span) =>
+            {
+                let tick = LateTick::from_words(deadline, span);
+                record.records = record.records.saturating_add(1);
+                record.guest_us = record.guest_us.saturating_add(tick.guest_us());
+                record.holds.extend(tick.host_hold(origin_us));
+            }
+            Err(e) if e == SyscallError::InvalidState as i64 =>
+            {
+                record.lost = record.lost.saturating_add(1);
+            }
+            Err(e) =>
+            {
+                panic!("fair_load: reading a span of CPU {cpu}'s late-tick record failed ({e})")
+            }
         }
     }
-    stalls
 }
 
 /// Pin the calling thread to `cpu` and yield, so it runs there from now on.
@@ -547,21 +682,26 @@ fn pin_self(cpu: u32)
     std::thread::yield_now();
 }
 
-/// Fail the phase unless the timed calls under the CPU-bound load meet the
-/// bound's margins, judged under the witness's `rate`
-/// (`svctest_fair_judge::judge_timed`): at most [`HOST_STALLS_MAX`] host
-/// stalls, left out; nine in ten of the rest at most [`TIMED_BOUND`]; each
-/// kernel miss holding at most `held` of spinner time; and their
-/// median at most [`MEDIAN_FACTOR`] times `quiet_median`. Each call past
-/// [`TIMED_BOUND`] is logged with the witness's steps over it and the steps
-/// the rate gives it.
-fn judge(probe: &Probe, rate: Rate, quiet_median: Duration, held: Duration)
+/// Fail the phase unless the timed calls of `run`, the CPU-bound load, meet
+/// the bound's margins, judged under the witness's rate and the host holds of
+/// the probe's CPU (`svctest_fair_judge::judge_timed`): at most
+/// [`HOST_STALLS_MAX`] host stalls, left out; nine in ten of the rest at most
+/// [`TIMED_BOUND`]; each kernel miss holding at most `held` of spinner time;
+/// and their median at most [`MEDIAN_FACTOR`] times `quiet_median`. Each call
+/// past [`TIMED_BOUND`] is logged with the witness's steps over it, the steps
+/// the rate gives it, and the host time inside it.
+fn judge(run: &SpinRun, quiet_median: Duration, held: Duration)
 {
-    let calls: Vec<WitnessedCall> = probe
+    let rate = run.rate;
+    let calls: Vec<WitnessedCall> = run
         .timed
         .iter()
-        .zip(&probe.witness)
-        .map(|(&took, &advanced)| WitnessedCall { took, advanced })
+        .zip(&run.probe.witness)
+        .map(|(&call, &advanced)| WitnessedCall {
+            at: call.at,
+            took: call.took,
+            advanced,
+        })
         .collect();
     let rules = TimedRules {
         slow: TIMED_BOUND,
@@ -570,21 +710,23 @@ fn judge(probe: &Probe, rate: Rate, quiet_median: Duration, held: Duration)
         median: quiet_median.saturating_mul(MEDIAN_FACTOR),
         stalls_max: HOST_STALLS_MAX,
     };
-    for slow in svctest_fair_judge::slow_calls(&calls, rate, &rules)
+    for slow in svctest_fair_judge::slow_calls(&calls, rate, &run.probe_holds, &rules)
     {
         std::os::seraph::log!(
-            "fair_load: timed call took {} us, advanced={} expected={} cause={}",
+            "fair_load: timed call took {} us, advanced={} expected={} host={} us cause={}",
             slow.took.as_micros(),
             slow.advanced,
             slow.expected,
+            slow.host.as_micros(),
             match slow.cause
             {
                 SlowCause::KernelMiss => "a kernel miss",
                 SlowCause::HostStall => "a host stall",
+                SlowCause::GuestStall => "a guest stall",
             }
         );
     }
-    match svctest_fair_judge::judge_timed(&calls, rate, &rules)
+    match svctest_fair_judge::judge_timed(&calls, rate, &run.probe_holds, &rules)
     {
         TimedVerdict::Within { .. } => (),
         TimedVerdict::WitnessStill => panic!(
@@ -618,14 +760,13 @@ fn judge(probe: &Probe, rate: Rate, quiet_median: Duration, held: Duration)
 }
 
 /// The judgement of the logd calls of the mixed load's `runs` together
-/// against [`LOGD_CALL_BOUND`], those past [`TIMED_BOUND`] that a host stall
-/// of their run overlaps left out, at most one in [`LEFT_OUT_SHARE`].
+/// against [`LOGD_CALL_BOUND`], those past it that the host holds of every
+/// CPU over their run excuse left out, at most one in [`LEFT_OUT_SHARE`].
 fn judge_runs(runs: &[SpinRun]) -> CallVerdict
 {
     let rules = CallRules {
         bound: LOGD_CALL_BOUND,
         min_calls: MIN_JUDGED_CALLS,
-        slow: TIMED_BOUND,
         ran_for: JUDGE_RAN_FOR,
         left_out_share: LEFT_OUT_SHARE,
     };
@@ -633,7 +774,7 @@ fn judge_runs(runs: &[SpinRun]) -> CallVerdict
         .iter()
         .map(|run| Run {
             calls: &run.logd,
-            stalls: &run.stalls,
+            holds: &run.holds,
             window: run.window,
         })
         .collect();
@@ -645,7 +786,7 @@ fn judge_runs(runs: &[SpinRun]) -> CallVerdict
 /// [`LOGD_CALL_BOUND`], over at least [`MIN_JUDGED_CALLS`] calls, with at
 /// most one in [`LEFT_OUT_SHARE`] left out. A shortfall of calls, or too many
 /// left out, fails it whatever its cause, once the runs are spent for one the
-/// host stalls caused (the module documentation says why).
+/// host holds caused (the module documentation says why).
 fn judge_calls(service: &str, what: &str, runs: &[SpinRun], verdict: CallVerdict)
 {
     let window = runs
@@ -682,13 +823,13 @@ fn judge_calls(service: &str, what: &str, runs: &[SpinRun], verdict: CallVerdict
         CallVerdict::TooFew {
             judged,
             ran,
-            stalled,
-            cause: Shortfall::HostStalls,
+            host,
+            cause: Shortfall::HostHolds,
         } => panic!(
-            "fair_load: too few {service} calls under {what} outside host stalls over {made} \
-             runs, judged={judged} min={MIN_JUDGED_CALLS} ran={} us stalled={} us window={} us",
+            "fair_load: too few {service} calls under {what} not excused by host holds over \
+             {made} runs, judged={judged} min={MIN_JUDGED_CALLS} ran={} us host={} us window={} us",
             ran.as_micros(),
-            stalled.as_micros(),
+            host.as_micros(),
             window.as_micros()
         ),
         CallVerdict::TooFew {
@@ -705,7 +846,7 @@ fn judge_calls(service: &str, what: &str, runs: &[SpinRun], verdict: CallVerdict
         CallVerdict::TooManyLeftOut {
             judged, left_out, ..
         } => panic!(
-            "fair_load: host stalls left out too many {service} calls under {what} over {made} \
+            "fair_load: host holds excused too many {service} calls under {what} over {made} \
              runs, left_out={left_out} of calls={calls}, past one in {LEFT_OUT_SHARE}, \
              judged={judged} window={} us",
             window.as_micros()
@@ -740,6 +881,7 @@ fn probe(from: Instant, window: Duration, witness: Option<&AtomicU64>) -> Probe
         logd: Vec::with_capacity(PROBE_ROUNDS),
         logd_at: Vec::with_capacity(PROBE_ROUNDS),
         timed: Vec::with_capacity(PROBE_ROUNDS),
+        timed_at: Vec::with_capacity(PROBE_ROUNDS),
         witness: Vec::with_capacity(PROBE_ROUNDS),
     };
     // The first read resolves timed's capability; every later one is one call.
@@ -768,6 +910,7 @@ fn probe(from: Instant, window: Duration, witness: Option<&AtomicU64>) -> Probe
         let at = Instant::now();
         let _ = std::hint::black_box(SystemTime::now());
         out.timed.push(at.elapsed());
+        out.timed_at.push(at);
         if witness.is_some()
         {
             out.witness.push(steps().saturating_sub(before));

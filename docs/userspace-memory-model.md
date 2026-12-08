@@ -208,11 +208,13 @@ the process via the page-reservation allocator inside `std::sys::seraph`.
   congruent run ([Memory Subsystem Internals § NAPOT Contiguity
   (RISC-V)](../core/kernel/docs/memory-internals.md#napot-contiguity-risc-v)).
   memmgr's per-CPU cache refill prefers, among the runs its best fit
-  offers, one from which its chunk runs start 64 KiB-aligned, and a chunk
-  backed from the pool, when the cache is empty, is carved at a 64 KiB-aligned
-  frame as best fit carves every whole chunk, so a chunk is congruent unless
-  no free run holds an aligned stretch or memmgr's arena has no slot for the
-  pages below it ([memmgr Memory Pool § Free-Pool Data
+  offers, one from which its chunk runs start 64 KiB-aligned, so a chunk
+  backed from a cache is often congruent but not always. A chunk backed from
+  the pool, when the cache is empty, is carved at a 64 KiB-aligned frame as
+  best fit carves every whole chunk, unless neither the best-fit run nor the
+  run best fit finds for one chunk less a page more holds an aligned
+  stretch, or memmgr's arena has no free slot for the pages below it
+  ([memmgr Memory Pool § Free-Pool Data
   Structure](../services/memmgr/docs/memory-pool.md#free-pool-data-structure),
   [§ Per-CPU caches](../services/memmgr/docs/memory-pool.md#per-cpu-caches)).
   A 2 MiB-aligned window lying whole in a region is backed from one 2 MiB-aligned

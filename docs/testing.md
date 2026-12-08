@@ -2259,16 +2259,14 @@ oversubscription, runs for about half an hour and fails a check whose window the
 the larger of three times the measured run on the reference host and that run plus 100 s, rounded up
 to a minute, the rule the disk variations' budget follows; a change to these boots' times re-derives
 them. The measured runs, at `master` f74636161, are svctest's 348 s at riscv64 16 harts and 135 s at
-x86_64 16 vCPUs, and usertest's 20 s at riscv64 16 harts. The x86_64 128-vCPU svctest budget is
-provisional, from a run of 266 s at a863af80e, since later `master` hangs at 64 vCPUs or more in
-memmgr until [#2234](https://github.com/kottlerg/seraph/issues/2234) is fixed; the x86_64 usertest
-budgets are provisional at the one-CPU cell's usertest budget, unmeasured. A run that outlives a
-provisional budget is a HANG to be examined, and the first measured run re-derives it. The x86_64
-times were taken on a host keeping time on the acpi_pm clocksource.
+x86_64 16 vCPUs, and usertest's 20 s at riscv64 16 harts; at `master` 595875201, svctest's slowest
+of three runs at x86_64 128 vCPUs, 209 s (the others 150 s and 153 s), and usertest's 4.5 s at
+x86_64 16 vCPUs and 6.9 s at x86_64 128 vCPUs. A run that outlives the provisional ubench budget is
+a HANG to be examined, and the first measured run re-derives it. The x86_64 times were taken on a
+host keeping time on the acpi_pm clocksource.
 
 ```sh
-# Userspace boundary boots, svctest (clean between architectures; the x86_64 128-vCPU
-# budget is provisional, see above):
+# Userspace boundary boots, svctest (clean between architectures):
 cargo xtask build --arch riscv64
 cargo xtask mkdisk --arch riscv64 --repack-only --svctest ci
 cargo xtask run --arch riscv64 --cpus 16 --runs 1 --timeout 1080 --test-devices \
@@ -2278,12 +2276,11 @@ cargo xtask build
 cargo xtask mkdisk --repack-only --svctest ci
 cargo xtask run --arch x86_64 --cpus 16 --runs 1 --timeout 420 --test-devices \
     --crash-reports reports
-cargo xtask run --arch x86_64 --cpus 128 --runs 1 --timeout 840 --test-devices \
+cargo xtask run --arch x86_64 --cpus 128 --runs 1 --timeout 660 --test-devices \
     --crash-reports reports
 
 # Userspace boundary boots, usertest (for a line under programs/; per architecture, at the
-# counts above, usertest staged as the One-CPU cell's commands below stage it; the x86_64
-# budgets are provisional, see above):
+# counts above, usertest staged as the One-CPU cell's commands below stage it):
 cargo xtask run --arch <arch> --cpus <n> --runs 1 --timeout 120 --crash-reports none
 
 # Userspace boundary boots of code neither boot above starts (per architecture, at the
@@ -2811,11 +2808,10 @@ list as the tracking Issues move):
   boots above; [#2237](https://github.com/kottlerg/seraph/issues/2237), `rtc_create_retry` at 128
   harts). The x86_64 128-vCPU userspace boundary boot runs the same userspace code at that width,
   and the boundary set boots the riscv64 kernel at 128 harts.
-- x86_64, svctest at 128 vCPUs ([#2234](https://github.com/kottlerg/seraph/issues/2234),
-  [#2236](https://github.com/kottlerg/seraph/issues/2236)): the boot hangs at 64 vCPUs or more,
-  every memmgr receive thread spinning on the ledger lock until its run limit, until #2234 is fixed,
-  and with that fix svctest's `memmgr_swap` phase fails in 2 of 7 boots (#2236). Until both are
-  fixed, an owed x86_64 128-vCPU userspace boundary boot can fail on them.
+- x86_64, svctest at 128 vCPUs ([#2236](https://github.com/kottlerg/seraph/issues/2236)):
+  svctest's `memmgr_swap` phase fails in about 2 of 7 boots, its SNAPSHOT replying
+  OUT_OF_MEMORY. Until #2236 is fixed, an owed x86_64 128-vCPU userspace boundary boot can fail on
+  it; riscv64 at 128 harts has its own residual, #2237, above.
 - Both arches, widths past 128 CPUs (residual): the boundary set stops at 128,
   so no local run exercises x2APIC destinations above APIC id 255, threshold
   effects that begin past 128 CPUs (a third CPU-set word, a bound that grows

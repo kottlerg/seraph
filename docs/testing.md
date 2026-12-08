@@ -2807,12 +2807,10 @@ list as the tracking Issues move):
   16 harts, since svctest's timed checks are not stretched for oversubscription (Userspace boundary
   boots above). The x86_64 128-vCPU userspace boundary boot runs the same userspace code at that
   width, and the boundary set boots the riscv64 kernel at 128 harts.
-- x86_64, svctest at 128 vCPUs ([#2236](https://github.com/kottlerg/seraph/issues/2236),
-  [#2242](https://github.com/kottlerg/seraph/issues/2242)): svctest's `memmgr_swap` phase fails in
-  about 2 of 7 boots, its SNAPSHOT replying OUT_OF_MEMORY (#2236), and a crash-report block can
-  lose its `CRASH-END` line to a log drop, which fails the boot's crash-report check after svctest
-  passes (#2242, 1 of 4 boots). Until both are fixed, an owed x86_64 128-vCPU userspace boundary
-  boot can fail on them.
+- x86_64, svctest at 128 vCPUs ([#2242](https://github.com/kottlerg/seraph/issues/2242)): a
+  crash-report block can lose its `CRASH-END` line to a log drop, which fails the boot's
+  crash-report check after svctest passes (1 of 4 boots). Until it is fixed, an owed x86_64
+  128-vCPU userspace boundary boot can fail on it.
 - Both arches, widths past 128 CPUs (residual): the boundary set stops at 128,
   so no local run exercises x2APIC destinations above APIC id 255, threshold
   effects that begin past 128 CPUs (a third CPU-set word, a bound that grows

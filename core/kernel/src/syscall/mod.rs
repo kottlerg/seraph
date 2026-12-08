@@ -28,6 +28,7 @@ pub mod entropy;
 pub mod hw;
 pub mod ipc;
 pub mod klog;
+mod long_call;
 pub mod mem;
 pub mod pmu;
 pub mod sbi;

@@ -5,11 +5,16 @@
 
 //! Integration: a `SYS_MEMORY_ZERO` stops at the batch after the wake of a
 //! thread that outranks its caller, returning the pages zeroed so far, and
-//! the woken thread runs before the caller resumes
-//! (core/kernel/docs/syscalls.md § `SYS_MEMORY_ZERO` (79)).
+//! the woken thread runs before the caller resumes; and it stops at the batch
+//! after its caller's slice expires with a thread of the caller's own run queue
+//! queued on its CPU, which then runs before the caller resumes
+//! (core/kernel/docs/syscalls.md § `SYS_MEMORY_ZERO` (79);
+//! core/kernel/docs/scheduler.md § Kernel-Mode Preemption Points).
 //!
-//! A zeroer at [`ZEROER_PRIORITY`] and a waiter at [`WAITER_PRIORITY`] are
-//! pinned to [`TARGET_CPU`]; the waiter, started first, blocks on `wake`.
+//! The case runs twice: with the waiter at [`WAITER_PRIORITY`], above the
+//! zeroer, and with the waiter at the zeroer's own [`ZEROER_PRIORITY`]. A
+//! zeroer and a waiter are pinned to [`TARGET_CPU`]; the waiter, started
+//! first, blocks on `wake`.
 //! The zeroer runs the zeroing loop ([`crate::zero_loop`]). A signaller
 //! pinned to [`SIGNAL_CPU`] waits for a call after the loop's first to be
 //! under way and signals `wake`. The waiter records the calls recorded when
@@ -24,10 +29,17 @@
 //! it passes when the count is at a batch boundary, with the batches below it
 //! zeroed and the rest intact.
 //!
+//! A waiter of the zeroer's own level does not run at its wake: it is linked
+//! on the zeroer's run queue while the zeroer runs, and runs when the zeroer's
+//! slice expires, at most one slice later. The tick of that expiry lands inside a call almost always,
+//! where it cannot switch, and owes the CPU to the waiter, so the call stops
+//! at its next batch and its return links the zeroer behind the waiter; its
+//! landing stands in for the wake's below.
+//!
 //! An attempt is inconclusive, and made again, up to [`ATTEMPT_LIMIT`]
-//! attempts, when the wake landed during the call's last batch, so the call
-//! ended whole, or found the zeroer in user mode, in its pattern writes,
-//! where the waiter runs at once. The first is one batch of the call's 512;
+//! attempts, when the wake (or, at the zeroer's level, the expiry) landed
+//! during the call's last batch, so the call ended whole, or found the zeroer
+//! in user mode, in its pattern writes, where the waiter runs at once. The first is one batch of the call's 512;
 //! the second is the pattern writes' share of the loop, which store two
 //! words of each batch where the call stores all of its 64 KiB. A slower
 //! accelerator or a loaded host stretches the loop as a whole, or holds a
@@ -36,7 +48,8 @@
 //! CET shadow stacks; both architectures): most attempts are conclusive, and
 //! [`ATTEMPT_LIMIT`] inconclusive attempts in a row do not happen while the
 //! kernel is right. A kernel that runs the call to its end whatever outranks
-//! it returns the whole piece every time, and one that lets the caller of a
+//! it, or whatever thread of its queue its expired slice leaves waiting,
+//! returns the whole piece every time, and one that lets the caller of a
 //! call that ended for the wake back into user mode before the waiter runs
 //! lets the zeroer record that call first, so no attempt is conclusive and
 //! the case fails.
@@ -57,8 +70,8 @@ use syscall_abi::{
 use crate::zero_loop::{BATCH_PAGES, PIECE_PAGES, ZeroLoop};
 use crate::{ChildStack, TestContext, TestResult, spawn};
 
-/// Level of the waiter and the signaller: an RT level above
-/// [`ZEROER_PRIORITY`] and below the harness's `INIT_PRIORITY` (30).
+/// Level of the signaller, and of the waiter of the first run: an RT level
+/// above [`ZEROER_PRIORITY`] and below the harness's `INIT_PRIORITY` (30).
 const WAITER_PRIORITY: u8 = 26;
 /// Level of the zeroer, an RT level, so only a higher RT level outranks it.
 const ZEROER_PRIORITY: u8 = 22;
@@ -122,8 +135,8 @@ extern "C" fn waiter(arg: u64) -> !
     // SAFETY: arg is this child's ARGS entry, published before its start.
     let a: Args = unsafe { spawn::child_args(arg) };
     notification_wait(a.cap).ok();
-    // The zeroer shares this CPU and is outranked, so it records nothing
-    // until the waiter has exited.
+    // The zeroer shares this CPU and is outranked, or linked behind the
+    // waiter at its level, so it records nothing until the waiter has exited.
     WAITER_CALLS.store(LOOP.calls(), Ordering::Relaxed);
     LOOP.quit();
     notification_send(a.done, WAITER_RAN).ok();
@@ -275,7 +288,8 @@ fn with_piece(ctx: &TestContext, piece: u64) -> TestResult
         )
     }
     .map_err(|_| "memory_zero_preempt: map the piece failed")?;
-    let outcome = attempts(ctx, piece);
+    let outcome =
+        attempts(ctx, piece, WAITER_PRIORITY).and_then(|()| attempts(ctx, piece, ZEROER_PRIORITY));
     // SAFETY: the span is the scratch mapping above; every child that read it
     // has been reaped.
     unsafe { mem_unmap(ctx.aspace_cap, PIECE_VA, PIECE_PAGES) }
@@ -283,12 +297,17 @@ fn with_piece(ctx: &TestContext, piece: u64) -> TestResult
     outcome
 }
 
-/// Make attempts until one is conclusive, at most [`ATTEMPT_LIMIT`].
-fn attempts(ctx: &TestContext, piece: u64) -> TestResult
+/// Make attempts with the waiter at `waiter_priority` until one is
+/// conclusive, at most [`ATTEMPT_LIMIT`].
+fn attempts(ctx: &TestContext, piece: u64, waiter_priority: u8) -> TestResult
 {
+    crate::log_u64(
+        "memory_zero_preempt: waiter priority=",
+        u64::from(waiter_priority),
+    );
     for _ in 0..ATTEMPT_LIMIT
     {
-        if let Attempt::Passed = attempt(ctx, piece)?
+        if let Attempt::Passed = attempt(ctx, piece, waiter_priority)?
         {
             return Ok(());
         }
@@ -297,8 +316,9 @@ fn attempts(ctx: &TestContext, piece: u64) -> TestResult
     Err("memory_zero_preempt: no attempt of ATTEMPT_LIMIT was conclusive")
 }
 
-/// One attempt: start the children, let the waiter end the loop, and judge.
-fn attempt(ctx: &TestContext, piece: u64) -> Result<Attempt, &'static str>
+/// One attempt with the waiter at `waiter_priority`: start the children,
+/// let the waiter end the loop, and judge.
+fn attempt(ctx: &TestContext, piece: u64, waiter_priority: u8) -> Result<Attempt, &'static str>
 {
     LOOP.reset();
     WAITER_CALLS.store(0, Ordering::Relaxed);
@@ -309,9 +329,9 @@ fn attempt(ctx: &TestContext, piece: u64) -> Result<Attempt, &'static str>
     let outcome = (|| {
         let wait = (wake, syscall_abi::RIGHTS_NTF_WAIT);
         let notify = (wake, syscall_abi::RIGHTS_NTF_NOTIFY);
-        // Started first on the zeroer's CPU and outranking it, the waiter
-        // blocks on `wake` before the zeroer runs.
-        let waiter = start_child(ctx, 0, WAITER_PRIORITY, waiter, wait, done, TARGET_CPU)?;
+        // Started first on the zeroer's CPU, at a level the zeroer does not
+        // outrank, the waiter blocks on `wake` before the zeroer runs.
+        let waiter = start_child(ctx, 0, waiter_priority, waiter, wait, done, TARGET_CPU)?;
         let signaller = start_child(ctx, 1, WAITER_PRIORITY, signaller, notify, done, SIGNAL_CPU)?;
         let zeroer = start_child(
             ctx,

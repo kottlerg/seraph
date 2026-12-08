@@ -1828,7 +1828,7 @@ registry runs it on (its `md-test-cells` rule).
 | `ktest` | Canonical | x86_64, riscv64; debug, release | the composed ktest bundle with the `mapredo` knob; on riscv64 debug with `--idle-wait on`, and on x86_64 debug a second boot, of a focused ktest with `--idle-wait on` | `kaslr`, `pstore` | the kernel tests, the bootloader's redo of steps 6 and 7 ([Steps 6 and 7 redo](#steps-6-and-7-redo-ktest-cell)), KASLR, the persistent-store region across a warm reset ([Persistent store](#persistent-store-pstore-case)), and the monitored idle wait ([Idle wait](#idle-wait-ktest-cell)) |
 | `bench` | Canonical | x86_64, riscv64; release | the bench-only ktest bundle, then the init image with ubench staged and a framebuffer, each under icount (`--icount`), at 1 CPU (three runs) and 4 CPUs (one) | none | each kernel and userspace benchmark's instruction count against its baseline ([Benchmarks](#benchmarks-bench-cell)), and ktest's Tier I counts, exact at 1 CPU ([core/ktest/README.md § Tier I](../core/ktest/README.md#tier-i--archrun_icount)) |
 | boundary | Local and release host runs | x86_64, riscv64; debug, and release at release runs | the ktest bundle at 16 and at 128 CPUs | none | the CPU-count surface in the crates the ktest bundle builds (Boundary surface below) |
-| userspace-boundary | Local and release host runs | x86_64, riscv64; debug | svctest staged as the canonical svctest cell stages it, with the test devices, and usertest staged as Gating stages it, each at riscv64 16 harts and at x86_64 16 and 128 vCPUs | none | the CPU-count surface in a service, svctest, a runtime, or a program (Userspace boundary boots below) |
+| userspace-boundary | Local and release host runs | x86_64, riscv64; debug | svctest staged as the canonical svctest cell stages it, with the test devices, usertest staged as Gating stages it, or the launch of the cell that runs the changed code, each at riscv64 16 harts and at x86_64 16 and 128 vCPUs | none | the CPU-count surface in the code the userspace images run (Userspace boundary boots below) |
 | memory | Local and release host runs | x86_64 or riscv64; debug | the current sysroot at 4 CPUs and 1024 MiB | none | the memory surface (Memory surface below) |
 | large-memory | Release host runs | x86_64, riscv64; debug | svctest staged as the canonical svctest cell stages it, at 4 CPUs and 8192 MiB | none | svctest's phases past the RAM sizes at which a RAM-proportional cost overtakes a fixed margin, and RAM-sized byte counts past 2^32 (Large-memory cell below) |
 | one-cpu | Release host runs | x86_64, riscv64; debug | svctest staged as the canonical svctest cell stages it, with the test devices, then usertest staged as Gating stages it, each at 1 CPU (`--cpus 1`) | none | a wait of a thread at an RT level that ends only while another CPU runs the threads below its level (One-CPU cell below) |
@@ -1974,18 +1974,19 @@ A PR whose changes outside Markdown are all inert owes no local host run of this
 purpose it states. The surfaces below, and Repeat count, are judged on the non-inert lines only.
 
 **Boundary surface.** The boundary boots below are owed when, and only when, the PR's own diff (see
-When the runs are owed below) makes a non-inert change to the CPU-count surface, and the image that
-holds the changed line decides which: a line in a crate the ktest bundle builds (the kernel, the
+When the runs are owed below) makes a non-inert change to the CPU-count surface, and the images that
+run the changed line decide which: a line in a crate the ktest bundle builds (the kernel, the
 bootloader, ktest, and every in-tree crate their builds reach) owes the boundary set, the ktest
-bundle's boots; a line in any other crate, which only the userspace images build, owes the userspace
-boundary boots (Userspace boundary boots below); and a diff with lines of both kinds owes both. A
-stated concurrency-fix purpose owes the whole boundary set on its own (see Repeat count below). The
-CPU-count surface is the code that fixes the CPU-count width, enumerates and brings up CPUs, sizes
-per-CPU storage, or signals across CPUs, and it is exactly what this paragraph lists. Code that only
-reads `CPU_COUNT` or a `cpu_count` argument to iterate over CPUs is not on it unless it lies in a
-whole-surface file, names a listed item, lies within one's definition, or is a test case whose
-work grows with the CPU count (below); the rules of [coding-standards.md](coding-standards.md)
-§ CPU-Count Width and the release host runs cover it. The surface is these files as a whole:
+bundle's boots; a line in a crate a userspace image builds owes the userspace boundary boots of the
+code that runs it (Userspace boundary boots below); and a line in a crate both build, such as
+`shared/ipc/`, owes both. A stated concurrency-fix purpose owes the whole boundary set on its own
+(see Repeat count below). The CPU-count surface is the code that fixes the CPU-count width,
+enumerates and brings up CPUs, sizes per-CPU storage, or signals across CPUs, and it is exactly what
+this paragraph lists. Code that only reads `CPU_COUNT` or a `cpu_count` argument to iterate over
+CPUs is not on it unless it lies in a whole-surface file, names a listed item, lies within one's
+definition, or is a test case whose work grows with the CPU count (below); the rules of
+[coding-standards.md](coding-standards.md) § CPU-Count Width and the release host runs cover it. The
+surface is these files as a whole:
 
 - `core/kernel/src/cpu_mask.rs` (the CPU mask type and its width);
 - `core/kernel/src/percpu.rs` (per-CPU data and its slabs);
@@ -2234,27 +2235,33 @@ from runs at a commit of that PR whose boot-image code (the `ktest-commit` of
 `master`, taken again when `master` changes that code before the merge.
 
 **Userspace boundary boots.** A per-CPU structure, or a test case whose work grows with the CPU
-count, in a service, in svctest, or in a runtime runs in no ktest boot, so a line of it on the
-CPU-count surface owes these boots instead of the boundary set: svctest staged as the canonical
-svctest cell stages it, with the test devices and its crash reports read, on a debug-profile
-sysroot, once each (`--runs 1`) at riscv64 16 harts, x86_64 16 vCPUs, and x86_64 128 vCPUs. A line
-in a program only usertest runs (under `programs/`) owes usertest, staged as Gating stages it, at
-the same three counts. Userspace reads the CPU count from `SYS_SYSTEM_INFO` and holds no CPU set of
-its own, so its per-CPU work does not depend on the architecture: the 128-vCPU boot, under KVM, runs
-it at the widest count the boundary set boots, and the 16-hart boot runs it past the canonical 4
-CPUs on riscv64. No boot runs svctest or usertest at 128 harts on riscv64: svctest's timed checks
-are not stretched by the oversubscription factor as ktest's are, and a 128-hart svctest boot under
-TCG, at 8x oversubscription, runs for about half an hour and fails a check whose window the host's
-delays move ([#2237](https://github.com/kottlerg/seraph/issues/2237); Known boundaries below). Each
-budget is the larger of three times the measured run on the reference host and that run plus 100 s,
-rounded up to a minute, the rule the disk variations' budget follows; a change to these boots' times
-re-derives them. The measured runs, at `master` f74636161, are svctest's 348 s at riscv64 16 harts
-and 135 s at x86_64 16 vCPUs, and usertest's 20 s at riscv64 16 harts. The x86_64 128-vCPU svctest
-budget is provisional, from a run of 266 s at a863af80e, since later `master` hangs at 64 vCPUs or
-more in memmgr until [#2234](https://github.com/kottlerg/seraph/issues/2234) is fixed; the x86_64
-usertest budgets are provisional at the one-CPU cell's usertest budget, unmeasured. A run that
-outlives a provisional budget is a HANG to be examined, and the first measured run re-derives it.
-The x86_64 times were taken on a host keeping time on the acpi_pm clocksource.
+count, in a service, in svctest, in a program, or in a runtime runs in no ktest boot, so a line of
+it on the CPU-count surface owes a boot of the code that runs it, once each (`--runs 1`) on a
+debug-profile sysroot at riscv64 16 harts, x86_64 16 vCPUs, and x86_64 128 vCPUs: svctest staged as
+the canonical svctest cell stages it, with the test devices and its crash reports read, for the
+services, drivers, and runtimes its boot starts and for svctest itself; usertest, staged as Gating
+stages it, for a program only usertest runs (under `programs/`); and, for code neither boot starts,
+the launch of the cell that runs it with `--cpus` at each count: ubench staged as the `bench` cell
+stages it, or the launch of the device cell of a driver the svctest boot does not start (the
+framebuffer, TPM, and virtio-console drivers and the GDB stub; Device surfaces above). Such a launch
+keeps its cell's own bounds, or its cell's budget for a `run` boot, and a run that outlives one at
+these counts is a HANG to be examined. Userspace reads the CPU count from `SYS_SYSTEM_INFO` and
+holds no CPU set of its own, so its per-CPU work does not depend on the architecture: the 128-vCPU
+boot, under KVM, runs it at the widest count the boundary set boots, and the 16-hart boot runs it
+past the canonical 4 CPUs on riscv64. No boot runs svctest or usertest at 128 harts on riscv64:
+svctest's timed checks are not stretched by the oversubscription factor as ktest's are, and a
+128-hart svctest boot under TCG, at 8x oversubscription, runs for about half an hour and fails a
+check whose window the host's delays move ([#2237](https://github.com/kottlerg/seraph/issues/2237);
+Known boundaries below). Each budget is the larger of three times the measured run on the reference
+host and that run plus 100 s, rounded up to a minute, the rule the disk variations' budget follows;
+a change to these boots' times re-derives them. The measured runs, at `master` f74636161, are
+svctest's 348 s at riscv64 16 harts and 135 s at x86_64 16 vCPUs, and usertest's 20 s at riscv64 16
+harts. The x86_64 128-vCPU svctest budget is provisional, from a run of 266 s at a863af80e, since
+later `master` hangs at 64 vCPUs or more in memmgr until
+[#2234](https://github.com/kottlerg/seraph/issues/2234) is fixed; the x86_64 usertest budgets are
+provisional at the one-CPU cell's usertest budget, unmeasured. A run that outlives a provisional
+budget is a HANG to be examined, and the first measured run re-derives it. The x86_64 times were
+taken on a host keeping time on the acpi_pm clocksource.
 
 ```sh
 # Userspace boundary boots, svctest (clean between architectures; the x86_64 128-vCPU

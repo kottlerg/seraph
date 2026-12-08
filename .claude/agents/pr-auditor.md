@@ -200,10 +200,11 @@ claims.
    The boundary set or the userspace boundary boots are owed only when a
    non-inert line meets the Boundary surface definition (a line that only
    uses a listed type does not, and a test case whose work grows with the
-   CPU count does), the image that holds the line deciding which as that
-   paragraph says (a line in a crate the ktest bundle builds owes the
-   boundary set, a line in any other crate the userspace boundary boots,
-   and a diff with both kinds of line owes both), the memory
+   CPU count does), the images that run the line deciding which as that
+   paragraph and Userspace boundary boots say (a line in a crate the ktest
+   bundle builds owes the boundary set, a line in a crate a userspace image
+   builds the userspace boundary boot of the code that runs it, and a line
+   in a crate both build owes both), the memory
    variation only when one meets the Memory surface definition, each
    device cell only when one lies on a device surface that section's
    table says owes that cell (a line outside the surface's files and
@@ -262,7 +263,7 @@ claims.
    CPU-count width: a non-inert line the PR's own diff adds that introduces
    a structure with one entry or one bit per CPU is on the Boundary surface
    whatever file it is in, so it owes the boundary set or the userspace
-   boundary boots, as the image that holds it decides; FAIL a "none owed"
+   boundary boots, as the images that run it decide; FAIL a "none owed"
    statement on such a PR and cite the line. Whether that structure's width
    meets `docs/coding-standards.md` § CPU-Count Width is code quality,
    which pr-reviewer step 7 gates.

@@ -90,10 +90,20 @@ const DEATH_QUEUE_CAPACITY: u32 = 1;
 /// with every cap vfsd derived or received for the spawn, and any child
 /// that already started has had its service endpoint revoked. `module_cap`
 /// stays the caller's.
+///
+/// `membership` says whether procmgr creates the driver with
+/// `CREATE_RESERVE`, a reserve node
+/// (services/vfsd/docs/namespace-composition.md): the caller asks it for the
+/// root mount, the driver every binary is read through.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is a cap or a fact of the spawn the caller holds"
+)]
 pub fn spawn_fatfs_driver(
     caps: &VfsdCaps,
     pool: &WorkerPool,
     mount_path: &[u8],
+    membership: Membership,
     partition_ep: u64,
     module_cap: u64,
     system_root_cap: u64,
@@ -132,6 +142,7 @@ pub fn spawn_fatfs_driver(
             death_queue,
             partition_ep,
             mount_path,
+            membership,
         },
         module_cap,
         system_root_cap,
@@ -167,6 +178,44 @@ struct DriverCaps<'a>
     /// The path the driver is mounted at, which names it
     /// ([`driver_argv`]).
     mount_path: &'a [u8],
+    /// Whether the driver is created with `CREATE_RESERVE`.
+    membership: Membership,
+}
+
+/// Whether procmgr creates a filesystem driver in the system reserve.
+#[derive(Clone, Copy)]
+pub enum Membership
+{
+    /// A reserve node, created with `CREATE_RESERVE`: the root mount's driver.
+    Reserve,
+    /// Outside the reserve: every other mount's driver.
+    Outside,
+}
+
+impl Membership
+{
+    /// The membership of the driver of the mount at `mount_path`.
+    pub fn of_mount(mount_path: &[u8]) -> Self
+    {
+        if crate::mount_path_is_root(mount_path)
+        {
+            Self::Reserve
+        }
+        else
+        {
+            Self::Outside
+        }
+    }
+
+    /// The create flag the membership asks procmgr for.
+    pub const fn create_flag(self) -> u64
+    {
+        match self
+        {
+            Self::Reserve => procmgr_labels::CREATE_RESERVE,
+            Self::Outside => 0,
+        }
+    }
 }
 
 /// Revoke and delete a driver's service endpoint: every cap derived from
@@ -442,6 +491,7 @@ fn spawn_via_module(
     // (`services/procmgr/docs/ipc-interface.md` § Label 1).
     let label = procmgr_labels::CREATE_PROCESS
         | argv_env_flag
+        | driver.membership.create_flag()
         | procmgr_labels::CREATE_DEATH_RELAY
         | procmgr_labels::create_sched_bits(
             ipc::sched_policy::FS_DRIVER_PRIORITY,
@@ -627,6 +677,7 @@ fn spawn_via_vfs(
         badged_creator,
         death_queue: driver.death_queue,
         argv_env: driver_argv_env(driver.mount_path),
+        membership: driver.membership,
         bootstrap,
     })?;
 

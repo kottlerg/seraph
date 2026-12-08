@@ -669,22 +669,25 @@ child's for a create), with a max of `READ_SESSION_MAX_PAGES` (one page,
 `process-table/src/fs_reads.rs`), in the system reserve (`SUB_NODE_RESERVE`) when the account's node
 is a reserve node, a child created with `CREATE_RESERVE` or a reserve sender of `READ_VERIFIED`, so
 the create of a reserve service is backed from the reserve while memory is critical, as its own
-pages are, and outside it otherwise. It sends a charge-only handle to it (`NODE_CHARGE_HANDLE`) in
-`FS_SESSION`, and opens the file with the session cap. Once the copy is done it deletes the
-session's liveness cap and then `FS_CLOSE`s the open, the session's last, so the server ends the
-session before it replies (fs-driver-protocol.md § Label 3) and the charge is back on the account
-before procmgr answers the request; it then releases the sub-node (`NODE_RELEASE`) and deletes its
-handle, which ends the session at the server's next sweep when the close did not reach it. The max
-is one page by design: the node is not procmgr's own but the creator's, charged per read, and one
-page holds the session, its one open and the one page procmgr holds, while it bounds what a server
-procmgr does not trust can charge the account for a read, and so what one read can take of the
-reserve. A max refusal of the session or the open (`fs_errors::LIMIT`) fails the create with
-`LIMIT`; a want of memory (`fs_errors::OUT_OF_MEMORY`, the server's page refused outside the reserve
-while memory is critical) fails it with `OUT_OF_MEMORY`, as a refusal of the copy's own pages would,
-so svcmgr's memory wait holds a restart it refuses
-([services/svcmgr/docs/restart-protocol.md](../../svcmgr/docs/restart-protocol.md) § Decision tree,
-**The memory wait**); a refusal of the sub-node or its handle fails it as a refusal of the copy
-does.
+pages are, and outside it otherwise. The server's side of such a read takes no memory outside the
+reserve either: the root mount's file server is a reserve node, and the walk to a binary a first
+start reached takes no new page of it
+([memory-pool.md](../../memmgr/docs/memory-pool.md) § Distribution policy, **System reserve**). It
+sends a charge-only handle to it (`NODE_CHARGE_HANDLE`) in `FS_SESSION`, and opens the file with the
+session cap. Once the copy is done it deletes the session's liveness cap and then `FS_CLOSE`s the
+open, the session's last, so the server ends the session before it replies (fs-driver-protocol.md §
+Label 3) and the charge is back on the account before procmgr answers the request; it then releases
+the sub-node (`NODE_RELEASE`) and deletes its handle, which ends the session at the server's next
+sweep when the close did not reach it. The max is one page by design: the node is not procmgr's own
+but the creator's, charged per read, and one page holds the session, its one open and the one page
+procmgr holds, while it bounds what a server procmgr does not trust can charge the account for a
+read, and so what one read can take of the reserve. A max refusal of the session or the open
+(`fs_errors::LIMIT`) fails the create with `LIMIT`; a want of memory (`fs_errors::OUT_OF_MEMORY`,
+the server's page refused outside the reserve while memory is critical) fails it with
+`OUT_OF_MEMORY`, as a refusal of the copy's own pages would, so svcmgr's memory wait holds a restart
+it refuses ([services/svcmgr/docs/restart-protocol.md](../../svcmgr/docs/restart-protocol.md) §
+Decision tree, **The memory wait**); a refusal of the sub-node or its handle fails it as a refusal
+of the copy does.
 
 The file cap's server is the caller's to choose, so procmgr bounds each call it makes on the file
 cap and on its open (`FS_SESSION`, `FS_OPEN`, `FS_READ_MEMORY`, `FS_RELEASE_MEMORY`, `FS_CLOSE`) at

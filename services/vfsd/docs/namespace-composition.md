@@ -492,7 +492,12 @@ boot module). Each create names its binary for procmgr's verification
 by its install path, `/services/fs/fatfs`, the boot module's name and the
 on-disk file's alike. Each driver's `argv[0]` is `fatfs:` and its mount path
 (`fatfs:/`, `fatfs:/data`), the name procmgr's `LIST_PROCESSES` reports
-for it. The first-mount `CREATE_PROCESS` is permanent and structural —
+for it. The root mount's driver is created with `CREATE_RESERVE`, a node
+of the system reserve, since every binary a reserve service's restart
+reads is read through it; every other mount's driver, a restarted one
+included, is created outside the reserve
+([memory-pool.md](../../memmgr/docs/memory-pool.md) § Distribution
+policy, **System reserve**). The first-mount `CREATE_PROCESS` is permanent and structural —
 `/services/fs/fatfs` is unreachable until root mounts, so moving spawn
 responsibility elsewhere is a chicken-and-egg inversion.
 

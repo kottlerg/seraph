@@ -659,8 +659,9 @@ fn decode(msg: &IpcMessage) -> (Fault, Cause)
     }
 }
 
-/// Log how the dump for the report `id` ended, after its block; a process
-/// the policy does not name gets no line.
+/// Log how the dump for the report `id` ended, after the lines of its block
+/// the log took within the report's bound and before those that follow the
+/// decline; a process the policy does not name gets no line.
 fn log_core(id: u64, outcome: &dump::Outcome)
 {
     match outcome

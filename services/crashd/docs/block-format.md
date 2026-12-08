@@ -53,9 +53,10 @@ in the order it takes them, among other senders' lines ([logd IPC
 interface](../../logd/docs/ipc-interface.md#history) § History). Within a report's bound crashd
 stops at the first line logd does not take: one logd refused past crashd's window with less of the
 bound left than the wait for room, or one whose call failed. That line and the rest follow the
-decline ([operation.md](operation.md) § Bounds). logd so takes every line of a block, in order, the
-end marker after every field line it counts; a line whose failed call had landed arrives twice and
-is read once.
+decline ([operation.md](operation.md) § Bounds), and the dump's line, when a dump runs, comes before
+them. logd so takes every line of a block, in order, the end marker after every field line it
+counts, unless it does not take one of the lines after the decline within that call's bound, the
+last case below; a line whose failed call had landed arrives twice and is read once.
 
 A sink gets of that what logd's sink contract gives it ([logd sinks](../../logd/docs/sinks.md#pace)
 § Pace). A `hold` sink that shows notice, serial by default, writes every line of the block, unless

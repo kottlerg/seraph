@@ -79,8 +79,9 @@ Authority). crashd:
 9. logs the lines of the block logd did not take in step 4, from the first on, so the block
    reaches the log whole ([block-format.md](block-format.md#delivery) § Delivery).
 
-The block and the dump's line are logged before the decline, so the kernel's diagnostic of the
-kill does not land among them on the serial console. logd answers a log call once it holds the
+The block's lines logd takes in step 4 and the dump's line are logged before the decline, so the
+kernel's diagnostic of the kill does not land among them on the serial console; the lines of step 9
+follow it. logd answers a log call once it holds the
 line and writes it later, and the lines it holds unwritten die with it; the wait of step 6 is
 what lets the block of a fault of logd's own, which the decline ends, reach the serial console.
 The decline ends only the faulting thread: after a fault of another thread of logd's, its owner
@@ -255,7 +256,8 @@ setting at startup, `core dumps off` or `core dumps for <list>`; a list holding 
 logged as a warning and writes no core. The svctest sets other than `crash-endpoint` stage a recipe
 that names `crashme` ([docs/testing.md](../../../docs/testing.md) § Crash reports).
 
-A dump follows the block when the report attached and read the process within its bound, its
+A dump follows the lines of the block logd took within the report's bound (step 4 of
+[Per Fault](#per-fault)) when the report attached and read the process within its bound, its
 `status` `complete`, and the policy is not off. Its steps, in order, each under the dump's bound
 ([Bounds](#bounds)):
 
@@ -293,8 +295,10 @@ A dump follows the block when the report attached and read the process within it
 The threads it stopped stay stopped: the decline that follows ends the process, whose teardown ends
 every thread. The core's names, budgets and contents are in [core-format.md](core-format.md).
 
-After the block, before the decline, crashd logs one line of the dump's outcome, carrying the
-block's `id`, a written core at notice and one not written as a warning:
+After the lines of the block logd took within the report's bound, and before the decline and the
+block's lines that follow it (step 9 of [Per Fault](#per-fault)), crashd logs one line of the
+dump's outcome, carrying the block's `id`, a written core at notice and one not written as a
+warning:
 
 ```
 core id=<id> written /crash/<name> size=<size>

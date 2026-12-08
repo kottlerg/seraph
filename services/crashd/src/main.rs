@@ -483,14 +483,17 @@ enum Dump
 /// ([`await_log_written`], within what is left of the report's deadline),
 /// then end the thread with the report id as the decline reason, and wait
 /// until procmgr has torn the process down ([`await_teardown`]) before
-/// logging anything more. The block and the dump's line are logged before the
-/// decline, so the kernel's serial diagnostic of the kill, which the decline triggers,
-/// does not land among them. The block's logging stops at the first line the
-/// log does not take within the deadline: its call failed, or logd refused it
-/// past crashd's window with less of the deadline left than the wait for room.
-/// That line and the ones after it follow the teardown wait, when nothing can
-/// wait on the faulting thread any more, so the block reaches the log whole. A
-/// report that passes its deadline ends there: the thread is declined at once,
+/// logging anything more. The block's lines the log takes within the deadline
+/// and the dump's line are logged before the decline, so the kernel's serial
+/// diagnostic of the kill, which the decline triggers, does not land among
+/// them. The block's logging stops at the first line the log does not take
+/// within the deadline: its call failed, or logd refused it past crashd's
+/// window with less of the deadline left than the wait for room. That line and
+/// the ones after it follow the teardown wait, when nothing can wait on the
+/// faulting thread any more, so the block reaches the log whole, short of a
+/// line the log does not take within that log call's own bound
+/// (services/crashd/docs/block-format.md § Delivery). A report that passes its
+/// deadline ends there: the thread is declined at once,
 /// with no dump. The decline goes through `slot` and is sent at once, before
 /// the teardown wait.
 fn handle_fault(

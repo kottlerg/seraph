@@ -77,7 +77,8 @@ Authority). crashd:
    before it logs anything more. procmgr unlists a process and tears its threads down under one
    hold of its process table, so once the process is unlisted none of its threads runs;
 9. logs the lines of the block logd did not take in step 4, from the first on, so the block
-   reaches the log whole ([block-format.md](block-format.md#delivery) § Delivery).
+   reaches the log whole, short of a line logd does not take within that log call's bound
+   ([block-format.md](block-format.md#delivery) § Delivery).
 
 The block's lines logd takes in step 4 and the dump's line are logged before the decline, so the
 kernel's diagnostic of the kill does not land among them on the serial console; the lines of step 9

@@ -9,7 +9,7 @@
 //!
 //! APs start one at a time, so one word holds the step of the one in flight:
 //! the boot CPU clears it before each start ([`clear`]), and the AP records a
-//! step as each call of `kernel_entry_ap` returns ([`record`]). A record is one
+//! step as each stage of `kernel_entry_ap` completes ([`record`]). A record is one
 //! relaxed store that nothing waits on, so it adds no ordering and no wait to
 //! the bring-up. The boot CPU reads the word ([`last`]) only once its wait
 //! for the AP has expired, seconds after the AP's last store; coherence alone
@@ -21,9 +21,10 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 
 /// A step of an AP's bring-up, in the order `kernel_entry_ap` reaches them: each
-/// step after `Entered` is recorded when a call of that function has returned,
-/// so a hart that does not come online stopped in the call that follows the
-/// last step it recorded (core/kernel/docs/initialization.md § Phase 8).
+/// step after `Entered` is recorded when a stage of that function, one call or
+/// the few its documentation names, has completed, so a hart that does not come
+/// online stopped in the stage that follows the last step it recorded
+/// (core/kernel/docs/initialization.md § Phase 8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum Step
@@ -33,8 +34,8 @@ pub enum Step
     NotEntered = 0,
     /// The AP entered `kernel_entry_ap`.
     Entered = 1,
-    /// Its per-CPU state is installed (x86-64 GDT and TSS, and the per-CPU
-    /// pointer).
+    /// Its per-CPU state is installed (`gdt::init_ap`: x86-64 GDT and TSS;
+    /// `percpu::init_ap`: the per-CPU pointer; and its stack floor).
     PerCpu = 2,
     /// Its exception vector is installed (x86-64 IDT; riscv64 `stvec`).
     TrapVector = 3,
@@ -52,7 +53,8 @@ pub enum Step
     /// Its transient-execution controls are set (x86-64; riscv64 has none).
     Mitigations = 8,
     /// Its shadow stack is on, where the boot CPU turned them on (x86-64
-    /// CET); recorded on every AP once that step is passed.
+    /// CET: `shadow_stack::prepare_ap` and `enable`); recorded on every AP
+    /// once that stage is passed.
     ShadowStack = 9,
     /// Its system-call entry is configured (x86-64 `SYSCALL` MSRs; riscv64
     /// has none).
@@ -61,12 +63,14 @@ pub enum Step
     Timer = 11,
     /// Its hardlockup detector is armed, or has failed to arm.
     Hardlockup = 12,
-    /// Its hardware address-space tags are enabled.
+    /// Its hardware address-space tags are enabled and their count checked
+    /// against the boot CPU's.
     TaggedTlb = 13,
     /// It is about to announce itself online.
     Announce = 14,
-    /// Its entropy self-test sample is captured; its core key and the
-    /// `APS_READY` increment follow.
+    /// Its online line is printed and its entropy self-test sample captured
+    /// (`entropy::init_ap`); its core key and the `APS_READY` increment
+    /// follow.
     Entropy = 15,
 }
 
@@ -171,8 +175,8 @@ mod tests
     }
 
     // Defect caught: a step recorded out of its place in `kernel_entry_ap`,
-    // twice, or not at all, so that the report's step no longer names the call
-    // that returned last and the hart is placed in the wrong call. The boot
+    // twice, or not at all, so that the report's step no longer names the stage
+    // that completed last and the hart is placed in the wrong stage. The boot
     // CPU's `clear` records `NotEntered`; the AP records every other step.
     #[test]
     fn kernel_entry_ap_records_each_step_once_in_order()

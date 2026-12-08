@@ -2043,7 +2043,7 @@ unsafe fn kernel_entry_post_rebase(
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_entry_ap(cpu_id: u32, ist1_top: u64, ist2_top: u64) -> !
 {
-    // A step is recorded as each call below returns, for the boot CPU's report
+    // A step is recorded as each stage below completes, for the boot CPU's report
     // should this AP not come online (`ap_step`); a record is one relaxed store.
     ap_step::record(ap_step::Step::Entered);
 

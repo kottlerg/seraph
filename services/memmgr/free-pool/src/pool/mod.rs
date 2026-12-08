@@ -948,6 +948,14 @@ impl FreePool
     /// however many runs share a size. The run is the one a size tree of every
     /// run would give. `None` when no run covers `want`.
     #[must_use]
+    // `select` calls it on every selection, a demand fault's included, and
+    // `take_contiguous` again for a whole-chunk request; inlined at both, so
+    // the second caller does not put a call on the first's path.
+    #[expect(
+        clippy::inline_always,
+        reason = "a demand fault's selection keeps the search inline though a second caller exists"
+    )]
+    #[inline(always)]
     pub fn covering<S: SlotStore>(&self, arena: &Arena<S>, want: u64) -> Option<NodeIdx>
     {
         if self.place.is_none()

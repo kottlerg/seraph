@@ -933,10 +933,9 @@ fn merge(parent: u64, tail: u64) -> bool
 /// releases the runs reserved for superpage windows' chunks in one pass over
 /// the chain of windows, [`RELEASE_WINDOWS`] windows at a time, the oldest
 /// first, with a selection after each batch (§ Superpage windows), so no
-/// reservation fails a draw the
-/// pool could meet, then rechecks the deferred runs, unless this section of G
-/// already has, and, when one moved to the pool, selects once more
-/// (§ Reclamation).
+/// reservation fails a draw the pool could meet, then rechecks the deferred
+/// runs, unless this section of G already has, and, when one moved to the
+/// pool, selects once more (§ Reclamation).
 fn select(l: &mut MemLedger, want: u32, fit: Fit) -> Result<Grant, u64>
 {
     select_with(l, |l| select_pooled(l, want, fit))
@@ -4340,6 +4339,9 @@ fn reserve_superpage(
 /// windows). Its order is rebuilt from the kernel's distances
 /// ([`home_order`]) only for a node with no memory. Class 0 for a fault that
 /// names no thread's node, and on a machine of one node.
+// Out of line, so its callers' fast paths do not hoist the class lookup's
+// setup into every fault: they need it only for a reserved chunk or a window.
+#[inline(never)]
 fn window_class(l: &MemLedger, home: Option<u16>) -> u8
 {
     l.pool.window_class(home.unwrap_or(0), home_order)
@@ -4711,7 +4713,6 @@ fn record_shared(l: &MemLedger, req: &IpcMessage, answer: &mut Answer) -> Option
             pool_total_pages(),
             &mut answer.runs,
             Superpages::Served {
-                home: answer.order.home(),
                 order: &answer.order,
             },
         )

@@ -257,16 +257,14 @@ pub enum BackError
 pub enum Superpages<'o>
 {
     /// At `NORMAL`, a reserved chunk of a window of the faulting thread's
-    /// window class ([`FreePool::window_class`] of `home` and `order`) is
+    /// window class ([`FreePool::window_class`] of its order's home) is
     /// backed with its part of its window's run; a reserved chunk of a window
     /// of another class, which the exclusive hold releases, and a fault that
     /// opens a window go to an exclusive hold. The class is read only for a
     /// reserved chunk, so a fault on any other pays nothing for it.
     Served
     {
-        /// The faulting thread's node class.
-        home: u16,
-        /// The faulting thread's node order.
+        /// The faulting thread's node order, its home first.
         order: &'o NodeOrder,
     },
     /// A reserved chunk's fault goes to an exclusive hold, and a fault is
@@ -5813,12 +5811,12 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         let entry = probe.entry();
         if chunk_pages == DEMAND_CHUNK_PAGES && entry.state() == ChunkState::Reserved
         {
-            let Superpages::Served { home, order } = windows
+            let Superpages::Served { order } = windows
             else
             {
                 return Err(Escalate::Window);
             };
-            let class = self.pool.window_class(home, |_| *order);
+            let class = self.pool.window_class(order.home(), |_| *order);
             let at = Placed {
                 rec,
                 charged,
@@ -10814,7 +10812,6 @@ mod tests
                 0,
                 None,
                 Superpages::Served {
-                    home: 0,
                     order: &NodeOrder::ONE_NODE,
                 },
             )
@@ -11882,9 +11879,8 @@ mod tests
         let mut slots = SlotCache::EMPTY;
         l.arena.fill_cache(&mut slots);
         let va = nth_chunk(0, 5);
-        // Node 1 has memory, so a thread of node 1 is of window class 1, and
-        // one of node 0, which has none, of class 0, the only node of its
-        // order.
+        // Runs are filed on node 0 and, from here, node 1, so each node is
+        // its own threads' window class.
         l.pool.place_by(|_| 1);
         l.pool
             .push(
@@ -11896,7 +11892,8 @@ mod tests
                 },
             )
             .unwrap();
-        for (home, taken) in [(0u16, false), (1, true)]
+        let node_1 = NodeOrder::by_distance(1, 2, |_, _| 20);
+        for (order, taken) in [(&NodeOrder::ONE_NODE, false), (&node_1, true)]
         {
             // SAFETY: the test ledger is not shared.
             let got = unsafe {
@@ -11908,13 +11905,10 @@ mod tests
                     &mut slots,
                     0,
                     None,
-                    Superpages::Served {
-                        home,
-                        order: &NodeOrder::ONE_NODE,
-                    },
+                    Superpages::Served { order },
                 )
             };
-            assert_eq!(got.is_ok(), taken, "home {home}");
+            assert_eq!(got.is_ok(), taken, "home {}", order.home());
             if !taken
             {
                 assert!(matches!(got, Err(Escalate::Window)));
@@ -13100,7 +13094,6 @@ mod tests
                     total,
                     &mut runs,
                     Superpages::Served {
-                        home: 0,
                         order: &NodeOrder::ONE_NODE,
                     },
                 )

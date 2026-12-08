@@ -84,21 +84,24 @@ pub const MEMORY_RETRY_LIMIT: u32 = 60;
 pub const LOG_SINK_RETRY_LIMIT: u32 = 10;
 
 /// What a restart the log sink's wait made reports of the wait: its timed
-/// retries, and the failure of the create that put the restart in it.
+/// retries, and the cause of the failed create that put the restart in it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Waited
 {
     /// The wait's timed retries.
     pub timed_retries: u32,
-    /// The failure of the create that put the restart in the wait.
-    pub first_failure: CreateFailure,
+    /// The cause of the failed create that put the restart in the wait.
+    pub first_cause: CreateCause,
 }
 
 /// svcmgr's line, among the log sink's held lines, for a restart the log
 /// sink's wait made: `restart of <service> waited <n> timed retries,
-/// first_failure=<failure>`, `<n>` the wait's timed retries and `<failure>`
-/// [`CreateFailure::word`] of the create that put the restart in the wait
-/// (`services/svcmgr/docs/restart-protocol.md` § Decision tree). svcmgr
+/// first_failure=<failure> <cause>`, `<n>` the wait's timed retries,
+/// `<failure>` [`CreateFailure::word`] and `<cause>` the [`CreateCause`] of
+/// the failed create that put the restart in the wait
+/// (`services/svcmgr/docs/restart-protocol.md` § Decision tree). The cause
+/// rides this line because svcmgr writes no line of the create's failure while
+/// no log sink receives, and this line is written once one does. svcmgr
 /// writes the line through this type and svctest's `logd_reserve` phase reads
 /// it back with [`read_waited`], so a reworded line cannot leave that phase
 /// matching nothing.
@@ -124,10 +127,11 @@ impl core::fmt::Display for WaitedLine<'_>
     {
         write!(
             f,
-            "{WAITED_START}{}{WAITED_MID}{}{WAITED_END}{}",
+            "{WAITED_START}{}{WAITED_MID}{}{WAITED_END}{} {}",
             self.service,
             self.waited.timed_retries,
-            self.waited.first_failure.word()
+            self.waited.first_cause.failure().word(),
+            self.waited.first_cause
         )
     }
 }
@@ -155,28 +159,46 @@ pub fn read_waited(text: &[u8], service: &[u8]) -> Option<Waited>
     None
 }
 
-/// The decimal count at the start of `text` and the failure after it, when
-/// [`WAITED_END`] joins them.
+/// The decimal count at the start of `text`, and the failure and its cause
+/// after it, when [`WAITED_END`] joins them and the cause is one of the
+/// failure's.
 fn count_then_end(text: &[u8]) -> Option<Waited>
 {
-    let digits = text.iter().take_while(|b| b.is_ascii_digit()).count();
-    let (count, tail) = text.split_at_checked(digits)?;
-    let first_failure = CreateFailure::read(tail.strip_prefix(WAITED_END.as_bytes())?)?;
-    if count.is_empty()
-    {
-        return None;
-    }
-    let timed_retries = count.iter().try_fold(0u32, |n, &d| {
-        n.checked_mul(10)?
-            .checked_add(u32::from(d.checked_sub(b'0')?))
-    })?;
-    Some(Waited {
+    let (timed_retries, tail) = read_decimal(text)?;
+    let timed_retries = u32::try_from(timed_retries).ok()?;
+    let (failure, tail) = CreateFailure::read(tail.strip_prefix(WAITED_END.as_bytes())?)?;
+    let (first_cause, _) = CreateCause::read(tail.strip_prefix(b" ")?)?;
+    (first_cause.failure() == failure).then_some(Waited {
         timed_retries,
-        first_failure,
+        first_cause,
     })
 }
 
-/// Why a restart's create failed.
+/// The decimal number at the start of `text`, and the text after it; `None`
+/// when `text` starts with no digit or the number overflows a `u64`.
+fn read_decimal(text: &[u8]) -> Option<(u64, &[u8])>
+{
+    let digits = text.iter().take_while(|b| b.is_ascii_digit()).count();
+    let (number, tail) = text.split_at_checked(digits)?;
+    if number.is_empty()
+    {
+        return None;
+    }
+    let value = number.iter().try_fold(0u64, |n, &d| {
+        n.checked_mul(10)?
+            .checked_add(u64::from(d.checked_sub(b'0')?))
+    })?;
+    Some((value, tail))
+}
+
+/// Whether `text` is at the end of a word: its end, a space or a line's end.
+fn word_ends(text: &[u8]) -> bool
+{
+    matches!(text.first(), None | Some(b' ' | b'\r' | b'\n'))
+}
+
+/// Why a restart's create failed: the class of a [`CreateCause`]
+/// ([`CreateCause::failure`]), on which the restart path decides.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CreateFailure
 {
@@ -184,7 +206,8 @@ pub enum CreateFailure
     OutOfMemory,
     /// The binary was not read: the walk to it answered an I/O error, which
     /// vfsd's bound on a call that falls through to the root filesystem
-    /// answers too, or procmgr replied `IO_ERROR` (`crate::launch_retry`).
+    /// answers too, or was not answered in time, or procmgr replied
+    /// `IO_ERROR` (`crate::launch_retry`).
     NotRead,
     /// Any other failure: a walk, a badge mint, a transport error, another
     /// procmgr refusal, a short reply, a step after the create.
@@ -206,15 +229,237 @@ impl CreateFailure
     }
 
     /// The failure whose [`word`](Self::word) `text` starts with, when a
-    /// space, a line's end or the text's end follows it.
-    fn read(text: &[u8]) -> Option<Self>
+    /// space, a line's end or the text's end follows it, and the text after
+    /// the word.
+    fn read(text: &[u8]) -> Option<(Self, &[u8])>
     {
         [Self::OutOfMemory, Self::NotRead, Self::Other]
             .into_iter()
-            .find(|failure| {
-                text.strip_prefix(failure.word().as_bytes())
-                    .is_some_and(|rest| matches!(rest.first(), None | Some(b' ' | b'\r' | b'\n')))
+            .find_map(|failure| {
+                let rest = text.strip_prefix(failure.word().as_bytes())?;
+                word_ends(rest).then_some((failure, rest))
             })
+    }
+}
+
+/// How a create failed: the step that failed, how it failed, and the time
+/// from the create's start to the failure. svcmgr makes one for every failed
+/// create, decides on its class ([`CreateCause::failure`]), and keeps the one
+/// that puts the log sink's restart in its wait for the line it writes once a
+/// next instance runs ([`WaitedLine`]), since a line it wrote of the failure
+/// meanwhile would reach no log sink. The time tells a bound that ran out (a
+/// walk or a procmgr call on the binary's file server, 10 s each) from a
+/// failure answered at once.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CreateCause
+{
+    /// The step that failed, and how.
+    pub step: CreateStep,
+    /// Milliseconds from the create's start to the failure, saturated.
+    pub elapsed_ms: u32,
+}
+
+/// The step of a create that failed, and how ([`CreateCause`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CreateStep
+{
+    /// A step of svcmgr's own before the walk: the argv/env cap, the
+    /// bootstrap badge's mint, svcmgr's root cap, the create's name, or the
+    /// recipe's binary path.
+    Prepare,
+    /// The walk from svcmgr's root to the binary (`NS_LOOKUP`).
+    Walk(WalkError),
+    /// The `CREATE_FROM_FILE` call failed in transport, with this syscall
+    /// error code.
+    Call(i64),
+    /// procmgr answered `CREATE_FROM_FILE` with this error label
+    /// (`ipc::procmgr_errors`).
+    Refused(u64),
+    /// A step after procmgr's create: a success reply short of its caps, the
+    /// new child's namespace, its death observers, its start, or its
+    /// bootstrap rounds.
+    Start,
+}
+
+/// How the walk to a create's binary failed, as the std runtime's
+/// `std::io::ErrorKind` reports it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WalkError
+{
+    /// A call of the walk was not answered in time (`TimedOut`).
+    TimedOut,
+    /// An I/O error (`Other`): vfsd's answer to a lookup whose fall-through
+    /// call to the root filesystem has not returned within its bound
+    /// (`FALLTHROUGH_TIMEOUT_MS`), a file server's to a read it failed, and
+    /// the std runtime's for an error label it does not know.
+    Io,
+    /// Any other error: a name not found, a permission denied, a server gone.
+    Failed,
+}
+
+impl WalkError
+{
+    /// The error a walk that failed with `kind` is.
+    #[must_use]
+    pub fn of(kind: std::io::ErrorKind) -> Self
+    {
+        // `ErrorKind` is non-exhaustive, so every other kind is compared
+        // rather than matched.
+        if kind == std::io::ErrorKind::TimedOut
+        {
+            Self::TimedOut
+        }
+        else if kind == std::io::ErrorKind::Other
+        {
+            Self::Io
+        }
+        else
+        {
+            Self::Failed
+        }
+    }
+
+    /// The error's word in a [`CreateCause`]'s text.
+    const fn word(self) -> &'static str
+    {
+        match self
+        {
+            Self::TimedOut => "timed-out",
+            Self::Io => "io",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// The text before a [`CreateCause`]'s step.
+const STEP: &str = "step=";
+/// The text before a failed walk's error.
+const WALK_ERROR: &str = "walk error=";
+/// The text before a failed call's syscall error code.
+const CALL_ERROR: &str = "call error=";
+/// The text before procmgr's error label.
+const REFUSED_LABEL: &str = "create label=0x";
+/// The step before the walk.
+const PREPARE: &str = "prepare";
+/// The step after the create.
+const START: &str = "start";
+/// The text before a [`CreateCause`]'s time.
+const ELAPSED: &str = " elapsed_ms=";
+
+impl CreateCause
+{
+    /// The cause of a create started at `started_ns` whose `step` failed at
+    /// `now_ns`, both on one monotonic clock.
+    #[must_use]
+    pub fn since(step: CreateStep, started_ns: u64, now_ns: u64) -> Self
+    {
+        let elapsed_ms = now_ns.saturating_sub(started_ns) / 1_000_000;
+        Self {
+            step,
+            elapsed_ms: u32::try_from(elapsed_ms).unwrap_or(u32::MAX),
+        }
+    }
+
+    /// The class of the failure, on which the restart path decides:
+    /// [`CreateFailure::OutOfMemory`] for procmgr's `OUT_OF_MEMORY`;
+    /// [`CreateFailure::NotRead`] for a walk that answered an I/O error or
+    /// was not answered in time, and for procmgr's `IO_ERROR`, its failed
+    /// read of the file; [`CreateFailure::Other`] for every other.
+    #[must_use]
+    pub const fn failure(self) -> CreateFailure
+    {
+        match self.step
+        {
+            CreateStep::Refused(ipc::procmgr_errors::OUT_OF_MEMORY) => CreateFailure::OutOfMemory,
+            CreateStep::Walk(WalkError::TimedOut | WalkError::Io)
+            | CreateStep::Refused(ipc::procmgr_errors::IO_ERROR) => CreateFailure::NotRead,
+            CreateStep::Prepare
+            | CreateStep::Walk(WalkError::Failed)
+            | CreateStep::Call(_)
+            | CreateStep::Refused(_)
+            | CreateStep::Start => CreateFailure::Other,
+        }
+    }
+
+    /// The cause whose text `text` starts with, and the text after it, when
+    /// a space, a line's end or the text's end follows it.
+    fn read(text: &[u8]) -> Option<(Self, &[u8])>
+    {
+        let text = text.strip_prefix(STEP.as_bytes())?;
+        let (step, rest) = if let Some(rest) = text.strip_prefix(WALK_ERROR.as_bytes())
+        {
+            let error = [WalkError::TimedOut, WalkError::Io, WalkError::Failed]
+                .into_iter()
+                .find(|error| {
+                    rest.strip_prefix(error.word().as_bytes())
+                        .is_some_and(|rest| rest.starts_with(ELAPSED.as_bytes()))
+                })?;
+            let rest = rest.get(error.word().len()..)?;
+            (CreateStep::Walk(error), rest)
+        }
+        else if let Some(rest) = text.strip_prefix(CALL_ERROR.as_bytes())
+        {
+            let (negative, rest) = match rest.strip_prefix(b"-")
+            {
+                Some(rest) => (true, rest),
+                None => (false, rest),
+            };
+            let (magnitude, rest) = read_decimal(rest)?;
+            let code = if negative
+            {
+                0i64.checked_sub_unsigned(magnitude)?
+            }
+            else
+            {
+                i64::try_from(magnitude).ok()?
+            };
+            (CreateStep::Call(code), rest)
+        }
+        else if let Some(rest) = text.strip_prefix(REFUSED_LABEL.as_bytes())
+        {
+            let digits = rest.iter().take_while(|b| b.is_ascii_hexdigit()).count();
+            let (hex, rest) = rest.split_at_checked(digits)?;
+            if hex.is_empty()
+            {
+                return None;
+            }
+            let label = hex.iter().try_fold(0u64, |n, &d| {
+                let digit = char::from(d).to_digit(16)?;
+                n.checked_mul(16)?.checked_add(u64::from(digit))
+            })?;
+            (CreateStep::Refused(label), rest)
+        }
+        else if let Some(rest) = text.strip_prefix(PREPARE.as_bytes())
+        {
+            (CreateStep::Prepare, rest)
+        }
+        else
+        {
+            (CreateStep::Start, text.strip_prefix(START.as_bytes())?)
+        };
+        let (elapsed_ms, rest) = read_decimal(rest.strip_prefix(ELAPSED.as_bytes())?)?;
+        let elapsed_ms = u32::try_from(elapsed_ms).ok()?;
+        word_ends(rest).then_some((Self { step, elapsed_ms }, rest))
+    }
+}
+
+impl core::fmt::Display for CreateCause
+{
+    /// `step=<step> elapsed_ms=<ms>`, `<step>` one of `walk error=<error>`
+    /// (`timed-out`, `io` or `failed`), `call error=<code>`,
+    /// `create label=0x<label>`, `prepare` and `start`.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+    {
+        f.write_str(STEP)?;
+        match self.step
+        {
+            CreateStep::Prepare => f.write_str(PREPARE)?,
+            CreateStep::Walk(error) => write!(f, "{WALK_ERROR}{}", error.word())?,
+            CreateStep::Call(code) => write!(f, "{CALL_ERROR}{code}")?,
+            CreateStep::Refused(label) => write!(f, "{REFUSED_LABEL}{label:x}")?,
+            CreateStep::Start => f.write_str(START)?,
+        }
+        write!(f, "{ELAPSED}{}", self.elapsed_ms)
     }
 }
 
@@ -366,8 +611,8 @@ pub struct MemoryWait
     /// The exit reason of the last of those instances, or `exit_reason` when
     /// none died.
     pub last_exit_reason: u64,
-    /// The failure of the create that put the restart in the wait.
-    pub first_failure: CreateFailure,
+    /// The cause of the failed create that put the restart in the wait.
+    pub first_cause: CreateCause,
 }
 
 impl MemoryWait
@@ -376,7 +621,7 @@ impl MemoryWait
     /// held lines report: `routed_reason` the routed death's reason,
     /// `bootstrap_deaths` the instances that died during their bootstrap since,
     /// `last_exit_reason` the last one's, and `earlier` the report of the wait
-    /// whose retry made the last of them, whose timed retries and first failure
+    /// whose retry made the last of them, whose timed retries and first cause
     /// this wait carries on.
     pub const fn carry(
         &mut self,
@@ -392,7 +637,7 @@ impl MemoryWait
         if let Some(earlier) = earlier
         {
             self.timed_retries = earlier.timed_retries;
-            self.first_failure = earlier.first_failure;
+            self.first_cause = earlier.first_cause;
         }
     }
 
@@ -416,7 +661,7 @@ impl MemoryWait
     {
         Waited {
             timed_retries: self.timed_retries,
-            first_failure: self.first_failure,
+            first_cause: self.first_cause,
         }
     }
 }
@@ -549,8 +794,8 @@ impl MemoryWaits
         }
     }
 
-    /// Where a refused create leaves the restart of a service on `path`:
-    /// `Some` the wait it is in, `None` down ([`WaitPath`]). A reserve
+    /// Where a create refused with `cause` leaves the restart of a service on
+    /// `path`: `Some` the wait it is in, `None` down ([`WaitPath`]). A reserve
     /// service never waits. Any other service waits on `OUT_OF_MEMORY` while
     /// svcmgr has the Notification, up to [`MEMORY_RETRY_LIMIT`] counted
     /// retries; the log sink waits on any failure, Notification or not, up to
@@ -559,14 +804,15 @@ impl MemoryWaits
     pub fn on_refusal(
         &self,
         refused: Refused,
-        failure: CreateFailure,
+        cause: CreateCause,
         path: WaitPath,
     ) -> Option<MemoryWait>
     {
         let (log_sink, limit) = match path
         {
             WaitPath::Reserve => return None,
-            WaitPath::Ordinary if failure != CreateFailure::OutOfMemory || !self.registered =>
+            WaitPath::Ordinary
+                if cause.failure() != CreateFailure::OutOfMemory || !self.registered =>
             {
                 return None;
             }
@@ -581,7 +827,7 @@ impl MemoryWaits
                 log_sink,
                 bootstrap_deaths: 0,
                 last_exit_reason: exit_reason,
-                first_failure: failure,
+                first_cause: cause,
             }),
             Refused::Retried { wait, retry } =>
             {
@@ -603,16 +849,26 @@ mod tests
 {
     use ipc::memmgr_labels::{PRESSURE_CRITICAL, PRESSURE_LOW, PRESSURE_NORMAL};
 
-    use super::CreateFailure::{Other, OutOfMemory};
     use super::WaitPath::{LogSink, Ordinary, Reserve};
     use super::{
-        LOG_SINK_RETRY_LIMIT, MEMORY_RETRY_LIMIT, MEMORY_RETRY_MS, MemoryWait, MemoryWaits,
-        Refused, Retry, Timer, Waited, WaitedLine, Waiters, Wake, read_waited,
+        CreateCause, CreateFailure, CreateStep, LOG_SINK_RETRY_LIMIT, MEMORY_RETRY_LIMIT,
+        MEMORY_RETRY_MS, MemoryWait, MemoryWaits, Refused, Retry, Timer, Waited, WaitedLine,
+        Waiters, Wake, WalkError, read_waited,
     };
     use crate::DeathTag;
     use crate::death_tag::routes;
 
     const KILLED: u64 = 0x2000;
+    /// A create procmgr refused for want of memory, 3 ms in.
+    const OUT_OF_MEMORY: CreateCause = CreateCause {
+        step: CreateStep::Refused(ipc::procmgr_errors::OUT_OF_MEMORY),
+        elapsed_ms: 3,
+    };
+    /// A create that failed before its walk.
+    const OTHER: CreateCause = CreateCause {
+        step: CreateStep::Prepare,
+        elapsed_ms: 0,
+    };
     const LEVELS: [Option<u64>; 4] = [
         None,
         Some(PRESSURE_CRITICAL),
@@ -655,7 +911,7 @@ mod tests
             log_sink: false,
             bootstrap_deaths: 0,
             last_exit_reason: KILLED,
-            first_failure: OutOfMemory,
+            first_cause: OUT_OF_MEMORY,
         }
     }
 
@@ -680,7 +936,7 @@ mod tests
                     Refused::Decided {
                         exit_reason: KILLED
                     },
-                    OutOfMemory,
+                    OUT_OF_MEMORY,
                     Ordinary
                 ),
                 Some(waiting())
@@ -697,8 +953,8 @@ mod tests
             let refused = Refused::Decided {
                 exit_reason: KILLED,
             };
-            assert_eq!(at(level).on_refusal(refused, OutOfMemory, Reserve), None);
-            assert_eq!(at(level).on_refusal(refused, Other, Ordinary), None);
+            assert_eq!(at(level).on_refusal(refused, OUT_OF_MEMORY, Reserve), None);
+            assert_eq!(at(level).on_refusal(refused, OTHER, Ordinary), None);
         }
     }
 
@@ -709,7 +965,7 @@ mod tests
         let refused = Refused::Decided {
             exit_reason: KILLED,
         };
-        assert_eq!(waits.on_refusal(refused, OutOfMemory, Ordinary), None);
+        assert_eq!(waits.on_refusal(refused, OUT_OF_MEMORY, Ordinary), None);
     }
 
     // Waiting: a signal retries only once the level it leaves reads below
@@ -795,7 +1051,7 @@ mod tests
                         wait,
                         retry: TIMER_AT_CRITICAL,
                     },
-                    OutOfMemory,
+                    OUT_OF_MEMORY,
                     Ordinary,
                 )
                 .expect("a retry at CRITICAL is not counted");
@@ -876,7 +1132,7 @@ mod tests
                 wait: waiting(),
                 retry: SIGNAL,
             },
-            OutOfMemory,
+            OUT_OF_MEMORY,
             Ordinary,
         );
         assert_eq!(after_signal, Some(waiting()));
@@ -885,7 +1141,7 @@ mod tests
                 wait: waiting(),
                 retry: TIMER,
             },
-            OutOfMemory,
+            OUT_OF_MEMORY,
             Ordinary,
         );
         assert_eq!(
@@ -906,7 +1162,7 @@ mod tests
             retry: TIMER,
         };
         assert_eq!(
-            at(Some(PRESSURE_LOW)).on_refusal(refused, Other, Ordinary),
+            at(Some(PRESSURE_LOW)).on_refusal(refused, OTHER, Ordinary),
             None
         );
     }
@@ -927,7 +1183,7 @@ mod tests
                         wait,
                         retry: SIGNAL,
                     },
-                    OutOfMemory,
+                    OUT_OF_MEMORY,
                     Ordinary,
                 )
                 .expect("a signal's retry is not counted");
@@ -937,7 +1193,7 @@ mod tests
             wait = waits
                 .on_refusal(
                     Refused::Retried { wait, retry: TIMER },
-                    OutOfMemory,
+                    OUT_OF_MEMORY,
                     Ordinary,
                 )
                 .expect("below the limit");
@@ -946,7 +1202,7 @@ mod tests
         assert_eq!(
             waits.on_refusal(
                 Refused::Retried { wait, retry: TIMER },
-                OutOfMemory,
+                OUT_OF_MEMORY,
                 Ordinary
             ),
             None
@@ -966,12 +1222,12 @@ mod tests
         };
         for level in LEVELS
         {
-            for failure in [OutOfMemory, Other]
+            for failure in [OUT_OF_MEMORY, OTHER]
             {
                 assert_eq!(
                     at(level).on_refusal(refused, failure, LogSink),
                     Some(MemoryWait {
-                        first_failure: failure,
+                        first_cause: failure,
                         ..log_sink_waiting()
                     })
                 );
@@ -979,9 +1235,9 @@ mod tests
         }
         let unregistered = MemoryWaits::new(false);
         assert_eq!(
-            unregistered.on_refusal(refused, Other, LogSink),
+            unregistered.on_refusal(refused, OTHER, LogSink),
             Some(MemoryWait {
-                first_failure: Other,
+                first_cause: OTHER,
                 ..log_sink_waiting()
             })
         );
@@ -1008,7 +1264,7 @@ mod tests
                         wait,
                         retry: SIGNAL,
                     },
-                    OutOfMemory,
+                    OUT_OF_MEMORY,
                     LogSink,
                 )
                 .expect("a signal's retry is not counted");
@@ -1016,12 +1272,12 @@ mod tests
             for count in 1..LOG_SINK_RETRY_LIMIT
             {
                 wait = waits
-                    .on_refusal(Refused::Retried { wait, retry: timer }, Other, LogSink)
+                    .on_refusal(Refused::Retried { wait, retry: timer }, OTHER, LogSink)
                     .expect("below the limit");
                 assert_eq!(wait.timed_retries, count);
             }
             assert_eq!(
-                waits.on_refusal(Refused::Retried { wait, retry: timer }, Other, LogSink),
+                waits.on_refusal(Refused::Retried { wait, retry: timer }, OTHER, LogSink),
                 None
             );
         }
@@ -1038,11 +1294,11 @@ mod tests
         for _ in 1..LOG_SINK_RETRY_LIMIT
         {
             wait = waits
-                .on_refusal(Refused::Retried { wait, retry: TIMER }, Other, LogSink)
+                .on_refusal(Refused::Retried { wait, retry: TIMER }, OTHER, LogSink)
                 .expect("below the limit");
         }
         assert_eq!(
-            waits.on_refusal(Refused::Retried { wait, retry: TIMER }, Other, LogSink),
+            waits.on_refusal(Refused::Retried { wait, retry: TIMER }, OTHER, LogSink),
             None
         );
         let given_up = wait.retried(TIMER).waited();
@@ -1079,16 +1335,71 @@ mod tests
             assert!(!routes(DeathTag { slot: 3, instance }, false, instance));
         }
     }
-    #[test]
-    fn a_waited_line_reads_back_its_count_and_failure()
+    const fn cause(step: CreateStep, elapsed_ms: u32) -> CreateCause
     {
-        for (first_failure, word) in [(OutOfMemory, "out-of-memory"), (Other, "other")]
+        CreateCause { step, elapsed_ms }
+    }
+
+    // Each step a create can fail at, with its text on the waited line: the
+    // line names the failure's class first, which the restart path decided
+    // on, then the step, how it failed, and when.
+    fn causes() -> [(CreateCause, &'static str); 11]
+    {
+        [
+            (
+                OUT_OF_MEMORY,
+                "out-of-memory step=create label=0x2 elapsed_ms=3",
+            ),
+            (OTHER, "other step=prepare elapsed_ms=0"),
+            (
+                cause(CreateStep::Walk(WalkError::Io), 10_004),
+                "not-read step=walk error=io elapsed_ms=10004",
+            ),
+            (
+                cause(CreateStep::Walk(WalkError::TimedOut), 7),
+                "not-read step=walk error=timed-out elapsed_ms=7",
+            ),
+            (
+                cause(CreateStep::Walk(WalkError::Failed), 1),
+                "other step=walk error=failed elapsed_ms=1",
+            ),
+            (
+                cause(CreateStep::Refused(ipc::procmgr_errors::IO_ERROR), 10_020),
+                "not-read step=create label=0xa elapsed_ms=10020",
+            ),
+            (
+                cause(CreateStep::Refused(u64::MAX), u32::MAX),
+                "other step=create label=0xffffffffffffffff elapsed_ms=4294967295",
+            ),
+            (
+                cause(CreateStep::Call(-3), 2),
+                "other step=call error=-3 elapsed_ms=2",
+            ),
+            (
+                cause(CreateStep::Call(i64::MIN), 0),
+                "other step=call error=-9223372036854775808 elapsed_ms=0",
+            ),
+            (
+                cause(CreateStep::Call(i64::MAX), 0),
+                "other step=call error=9223372036854775807 elapsed_ms=0",
+            ),
+            (
+                cause(CreateStep::Start, 40),
+                "other step=start elapsed_ms=40",
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_waited_line_reads_back_its_count_and_cause()
+    {
+        for (first_cause, text) in causes()
         {
             for timed_retries in [0, 7, LOG_SINK_RETRY_LIMIT, u32::MAX]
             {
                 let waited = Waited {
                     timed_retries,
-                    first_failure,
+                    first_cause,
                 };
                 let line = WaitedLine {
                     service: "logd",
@@ -1098,7 +1409,7 @@ mod tests
                 assert_eq!(
                     line,
                     format!(
-                        "restart of logd waited {timed_retries} timed retries, first_failure={word}"
+                        "restart of logd waited {timed_retries} timed retries, first_failure={text}"
                     )
                 );
                 assert_eq!(read_waited(line.as_bytes(), b"logd"), Some(waited));
@@ -1108,10 +1419,77 @@ mod tests
         }
     }
 
-    // The log sink's wait keeps the failure of the create that entered it,
-    // whatever its retries' failures, so its line names why it waited.
+    // A walk that answered an I/O error or was not answered in time, and
+    // procmgr's IO_ERROR, are the binary not read; procmgr's OUT_OF_MEMORY is
+    // the want of memory; every other step and error is another failure.
     #[test]
-    fn the_log_sink_wait_keeps_its_first_failure()
+    fn a_cause_is_of_the_class_the_restart_path_decides_on()
+    {
+        let classes = [
+            (OUT_OF_MEMORY, CreateFailure::OutOfMemory),
+            (OTHER, CreateFailure::Other),
+            (
+                cause(CreateStep::Walk(WalkError::Io), 0),
+                CreateFailure::NotRead,
+            ),
+            (
+                cause(CreateStep::Walk(WalkError::TimedOut), 0),
+                CreateFailure::NotRead,
+            ),
+            (
+                cause(CreateStep::Walk(WalkError::Failed), 0),
+                CreateFailure::Other,
+            ),
+            (
+                cause(CreateStep::Refused(ipc::procmgr_errors::IO_ERROR), 0),
+                CreateFailure::NotRead,
+            ),
+            (
+                cause(
+                    CreateStep::Refused(ipc::procmgr_errors::SIGNATURE_REFUSED),
+                    0,
+                ),
+                CreateFailure::Other,
+            ),
+            (cause(CreateStep::Call(-1), 0), CreateFailure::Other),
+            (cause(CreateStep::Start, 0), CreateFailure::Other),
+        ];
+        for (cause, failure) in classes
+        {
+            assert_eq!(cause.failure(), failure, "{cause}");
+        }
+        assert_eq!(WalkError::of(std::io::ErrorKind::Other), WalkError::Io);
+        assert_eq!(
+            WalkError::of(std::io::ErrorKind::TimedOut),
+            WalkError::TimedOut
+        );
+        for kind in [
+            std::io::ErrorKind::NotFound,
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::BrokenPipe,
+        ]
+        {
+            assert_eq!(WalkError::of(kind), WalkError::Failed);
+        }
+    }
+
+    // The time is whole milliseconds from the create's start, saturated at
+    // both ends: a clock read before the start gives 0, and a stall past
+    // u32::MAX ms reads as that.
+    #[test]
+    fn a_cause_times_its_failure_in_whole_milliseconds()
+    {
+        let at = |started_ns, now_ns| CreateCause::since(CreateStep::Start, started_ns, now_ns);
+        assert_eq!(at(5, 5).elapsed_ms, 0);
+        assert_eq!(at(1_000, 10_004_999_999).elapsed_ms, 10_004);
+        assert_eq!(at(10, 5).elapsed_ms, 0);
+        assert_eq!(at(0, u64::MAX).elapsed_ms, u32::MAX);
+    }
+
+    // The log sink's wait keeps the cause of the create that entered it,
+    // whatever its retries' causes, so its line names why it waited.
+    #[test]
+    fn the_log_sink_wait_keeps_its_first_cause()
     {
         let waits = at(None);
         let wait = waits
@@ -1119,15 +1497,15 @@ mod tests
                 Refused::Decided {
                     exit_reason: KILLED,
                 },
-                Other,
+                OTHER,
                 LogSink,
             )
             .expect("the log sink waits on any failure");
-        assert_eq!(wait.first_failure, Other);
+        assert_eq!(wait.first_cause, OTHER);
         let again = waits
             .on_refusal(
                 Refused::Retried { wait, retry: TIMER },
-                OutOfMemory,
+                OUT_OF_MEMORY,
                 LogSink,
             )
             .expect("one timed retry is within the limit");
@@ -1135,13 +1513,17 @@ mod tests
             again.waited(),
             Waited {
                 timed_retries: 1,
-                first_failure: Other,
+                first_cause: OTHER,
             }
         );
         // A wait entered after an instance the retry made died during its
         // bootstrap carries the earlier wait's report on.
         let mut next = waits
-            .on_refusal(Refused::Decided { exit_reason: 0x5 }, OutOfMemory, LogSink)
+            .on_refusal(
+                Refused::Decided { exit_reason: 0x5 },
+                OUT_OF_MEMORY,
+                LogSink,
+            )
             .expect("the log sink waits on any failure");
         next.carry(KILLED, 1, 0x5, Some(again.waited()));
         assert_eq!(
@@ -1150,7 +1532,7 @@ mod tests
                 timed_retries: 1,
                 bootstrap_deaths: 1,
                 last_exit_reason: 0x5,
-                first_failure: Other,
+                first_cause: OTHER,
                 ..log_sink_waiting()
             }
         );
@@ -1159,39 +1541,58 @@ mod tests
     #[test]
     fn no_other_line_reads_as_a_waited_line()
     {
-        let lines: [&[u8]; 10] = [
-            b"restart of logd given up: no memory after 10 timed retries",
-            b"restart of logd waits for memory",
-            b"restart of logdx waited 3 timed retries, first_failure=other",
-            b"restart of memhog waited 3 timed retries, first_failure=other",
-            b"restart of logd waited  timed retries, first_failure=other",
-            b"restart of logd waited 3 retries, first_failure=other",
-            b"restart of logd waited 4294967296 timed retries, first_failure=other",
-            b"restart of logd waited 3 timed retries",
-            b"restart of logd waited 3 timed retries, first_failure=",
-            b"restart of logd waited 3 timed retries, first_failure=otherwise",
+        const START: &str = "restart of logd waited 3 timed retries, first_failure=";
+        let lines = [
+            "restart of logd given up: no memory after 10 timed retries",
+            "restart of logd waits for memory",
+            "restart of logdx waited 3 timed retries, first_failure=other step=prepare elapsed_ms=0",
+            "restart of memhog waited 3 timed retries, first_failure=other step=prepare elapsed_ms=0",
+            "restart of logd waited  timed retries, first_failure=other step=prepare elapsed_ms=0",
+            "restart of logd waited 3 retries, first_failure=other step=prepare elapsed_ms=0",
+            "restart of logd waited 4294967296 timed retries, first_failure=other step=prepare elapsed_ms=0",
+            "restart of logd waited 3 timed retries",
         ];
-        for line in lines
+        // A failure word, a cause, and the two agreeing, each required.
+        let tails = [
+            "",
+            "other",
+            "other ",
+            "otherwise step=prepare elapsed_ms=0",
+            "other step=prepare",
+            "other step=prepare elapsed_ms=",
+            "other step=prepare elapsed_ms=4294967296",
+            "other step=prepare elapsed_ms=0x",
+            "other step=preparing elapsed_ms=0",
+            "other step=unknown elapsed_ms=0",
+            "other step=walk error=iox elapsed_ms=0",
+            "other step=walk error= elapsed_ms=0",
+            "other step=create label=0x elapsed_ms=0",
+            "other step=create label=0x10000000000000000 elapsed_ms=0",
+            "other step=call error=- elapsed_ms=0",
+            "other step=call error=9223372036854775808 elapsed_ms=0",
+            "other step=call error=-9223372036854775809 elapsed_ms=0",
+            "not-read step=prepare elapsed_ms=0",
+            "other step=walk error=io elapsed_ms=0",
+            "out-of-memory step=create label=0xa elapsed_ms=0",
+            "not-read step=create label=0x2 elapsed_ms=0",
+        ];
+        let tails = tails.iter().map(|tail| format!("{START}{tail}"));
+        for line in lines.iter().map(|line| (*line).to_owned()).chain(tails)
         {
-            assert_eq!(
-                read_waited(line, b"logd"),
-                None,
-                "{}",
-                String::from_utf8_lossy(line)
-            );
+            assert_eq!(read_waited(line.as_bytes(), b"logd"), None, "{line}");
         }
     }
 
     #[test]
     fn a_waited_line_after_a_near_miss_is_found()
     {
-        let text =
-            b"restart of logd waits; restart of logd waited 2 timed retries, first_failure=other";
+        let text = b"restart of logd waits; restart of logd waited 2 timed retries, \
+                     first_failure=other step=prepare elapsed_ms=0";
         assert_eq!(
             read_waited(text, b"logd"),
             Some(Waited {
                 timed_retries: 2,
-                first_failure: Other,
+                first_cause: OTHER,
             })
         );
     }

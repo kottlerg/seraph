@@ -318,10 +318,18 @@ wait is one state machine, `svcmgr_defs::memory_wait` (host-tested over every tr
   with no end, and it goes down once they reach `LOG_SINK_RETRY_LIMIT`, about 10 s. Its wait writes
   no line while no receiver exists: once a next instance runs, svcmgr writes the death's held lines
   (§ Supervision hierarchy), then
-  `restart of logd waited <n> timed retries, first_failure=<failure>` and `service restarted`,
-  `<failure>` naming the failure of the create that entered the wait:
+  `restart of logd waited <n> timed retries, first_failure=<failure> <cause>` and
+  `service restarted`, `<failure>` naming the failure of the create that entered the wait:
   `out-of-memory` for procmgr's refusal for want of memory, `not-read` for a create whose binary
-  was not read (§ Launch retry), `other` for any other. When the wait
+  was not read (§ Launch retry), `other` for any other. `<cause>` is that create's
+  `svcmgr_defs::memory_wait::CreateCause`, `step=<step> elapsed_ms=<ms>`: `<step>` is
+  `walk error=<error>` for the walk to the binary (`<error>` `io`, `timed-out` or `failed`),
+  `create label=0x<label>` for procmgr's error label, `call error=<code>` for the create call's
+  transport error, `prepare` for a step of svcmgr's before the walk and `start` for a step after
+  the create, and `<ms>` is the time from the create's start to the failure, which tells a bound
+  that ran out (`FALLTHROUGH_TIMEOUT_MS` and procmgr's `FILE_CAP_CALL_TIMEOUT_MS`, 10 s each) from a
+  failure answered at once. The restart's create writes no line of a failed step while no receiver
+  exists (§ Supervision hierarchy), so this line is where its cause is read. When the wait
   ends down, svcmgr writes them at once, with `restart of logd given up: create failed` and the
   waited line counting the last refused retry, on the serial driver itself unless svcmgr knows
   init-logd serves (§ Log sink start and emergency print). An instance a
@@ -371,7 +379,8 @@ the service's binary was not read, a first launch or a restart, within a bound o
 bound, the delays and the hold of a launch behind its provider are `svcmgr_defs::launch_retry`,
 host-tested; `restart.rs`, `definitions/reconcile.rs` and the main loop drive them.
 
-A create's binary was not read (`CreateFailure::NotRead`) when:
+A create's binary was not read (`CreateFailure::NotRead`, the class `CreateCause::failure` gives)
+when:
 
 - the walk to the binary from svcmgr's root answered an I/O error or did not answer in time
   (`std::io::ErrorKind::Other` or `TimedOut`): vfsd answers `IoError` for a lookup that falls
@@ -663,7 +672,9 @@ its name), and registers its death queue with procmgr, whose
 writes none of a logd death's lines before the respawn: with no logd
 receiving, each would wait out its bound (the first `LOG_CALL_TIMEOUT_MS`,
 the rest `LOG_CALL_UNANSWERED_TIMEOUT_MS`, per
-[shared/log](../../../shared/log/README.md)) and be dropped. It holds them
+[shared/log](../../../shared/log/README.md)) and be dropped. For the same reason the restart's
+create writes no line of a step that fails; the cause of the create that enters the log sink's
+memory wait rides that wait's line (§ Decision tree). It holds them
 until a receiver takes them (`SinkHeld`), with one line counting the instances that died during
 their bootstrap before the new one and the restart's own lines last, and writes them once: when
 the new instance has been served its bootstrap round and init-logd is certain to serve the endpoint

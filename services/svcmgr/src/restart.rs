@@ -35,7 +35,10 @@ use svcmgr_defs::DeathTag;
 use svcmgr_defs::boot_round::{HungInBootstrap, round_deadline_ns};
 use svcmgr_defs::held_lines::{Down, Hangs, HeldLines, KillOf, Line, Service, SinkHeld};
 use svcmgr_defs::launch_retry::{LAUNCH_RETRY_LIMIT, LaunchRetry};
-use svcmgr_defs::memory_wait::{CreateFailure, MemoryWait, MemoryWaits, Refused, Retry, WaitPath};
+use svcmgr_defs::memory_wait::{
+    CreateCause, CreateFailure, CreateStep, MemoryWait, MemoryWaits, Refused, Retry, WaitPath,
+    WalkError,
+};
 use svcmgr_defs::sink_watch::{
     Destroy, Hang, HungLine, InitLogd, KillLines, Killed, Kind, SINK_DESTROY_BOUND_MS, SinkStart,
     kill_lines, not_destroyed_lines,
@@ -241,11 +244,11 @@ fn create_msg(
     Some(procmgr_labels::with_create_name(builder, label, path.as_bytes())?.build())
 }
 /// Walk svcmgr's root for `path`, then call procmgr `CREATE_FROM_FILE`.
-/// Returns the freshly created (suspended) process, or the failure (each arm
-/// logged; [`CreateFailure::NotRead`] when the binary was not read) when the
-/// argv/env cap cannot be built (`std::os::seraph::process::ArgvEnvCap`:
-/// blobs past the argv/env region, which the `.svc` parser already refuses,
-/// or a run memmgr will not fund), the bootstrap-badge mint fails, svcmgr has
+/// Returns the freshly created (suspended) process, or the cause of the
+/// failure (each arm logged; its class [`CreateFailure::NotRead`] when the
+/// binary was not read) when the argv/env cap cannot be built
+/// (`std::os::seraph::process::ArgvEnvCap`: blobs past the argv/env region,
+/// which the `.svc` parser already refuses, or a run memmgr will not fund), the bootstrap-badge mint fails, svcmgr has
 /// no root cap, the walk fails, or the create call fails in transport, in
 /// procmgr, or with a reply short of its two caps. Every failed arm releases
 /// the file and badged-creator caps it still holds, and the short-reply arm destroys the child procmgr created.
@@ -280,33 +283,55 @@ pub fn walk_and_create_from_file(
     procmgr_ep: u64,
     bootstrap_ep: u64,
     ipc_buf: *mut u64,
-) -> Result<CreatedProcess, CreateFailure>
+) -> Result<CreatedProcess, CreateCause>
 {
-    create_from_file(path, blobs, label_bits, procmgr_ep, bootstrap_ep, ipc_buf).inspect_err(
-        |&failure| {
-            if failure == CreateFailure::OutOfMemory
-            {
-                crate::log!(warn: "create: {path:?} refused for want of memory");
-            }
-        },
+    create_from_file(
+        path,
+        blobs,
+        label_bits,
+        (procmgr_ep, bootstrap_ep, ipc_buf),
+        FailureLine::Written,
     )
+    .inspect_err(|cause| {
+        if cause.failure() == CreateFailure::OutOfMemory
+        {
+            crate::log!(warn: "create: {path:?} refused for want of memory");
+        }
+    })
 }
 
-/// [`walk_and_create_from_file`], telling a create procmgr refused with
-/// `OUT_OF_MEMORY` ([`CreateFailure::OutOfMemory`]), and one whose binary was
-/// not read ([`CreateFailure::NotRead`]: the walk answered an I/O error or
-/// did not answer in time, or procmgr replied `IO_ERROR`), from every other
-/// failure, which the restart path decides on (`svcmgr_defs::memory_wait`,
-/// `svcmgr_defs::launch_retry`).
+/// Whether a create writes the lines of its failed steps. Every create does
+/// but the log sink's restart: while it runs no log sink receives, so a line
+/// would be dropped, after a first call that holds svcmgr's only thread for
+/// the log client's bound. Its cause rides the line svcmgr writes once a next
+/// instance runs instead (`svcmgr_defs::memory_wait::WaitedLine`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FailureLine
+{
+    /// The create writes them.
+    Written,
+    /// The create writes none; the caller keeps the cause.
+    Carried,
+}
+
+/// [`walk_and_create_from_file`], returning the cause of a failure: the step
+/// that failed, how, and when (`svcmgr_defs::memory_wait::CreateCause`), whose
+/// class the launch and restart paths decide on (`svcmgr_defs::memory_wait`,
+/// `svcmgr_defs::launch_retry`). `lines` says whether it writes the line of a
+/// failed step ([`FailureLine`]); a refusal for want of memory it never logs,
+/// which the caller logs once per create it decides and not on each timed
+/// retry of a memory wait, which at `CRITICAL` the retry limit does not bound.
 fn create_from_file(
     path: &str,
     blobs: StartupBlobs<'_>,
     label_bits: u64,
-    procmgr_ep: u64,
-    bootstrap_ep: u64,
-    ipc_buf: *mut u64,
-) -> Result<CreatedProcess, CreateFailure>
+    (procmgr_ep, bootstrap_ep, ipc_buf): (u64, u64, *mut u64),
+    lines: FailureLine,
+) -> Result<CreatedProcess, CreateCause>
 {
+    let started_ns = crate::now_ns();
+    let failed = |step| CreateCause::since(step, started_ns, crate::now_ns());
+    let written = lines == FailureLine::Written;
     // The argv/env cap holds both blobs; `ArgvEnvCap::settle` once the
     // create call returns gives its run back to memmgr (procmgr has copied
     // the blobs by then, or refused the request), or withholds it on
@@ -316,33 +341,45 @@ fn create_from_file(
         Ok(cap) => cap,
         Err(e) =>
         {
-            crate::log!(warn: "create: {path:?} argv/env cap failed: {e}");
-            return Err(CreateFailure::Other);
+            if written
+            {
+                crate::log!(warn: "create: {path:?} argv/env cap failed: {e}");
+            }
+            return Err(failed(CreateStep::Prepare));
         }
     };
 
     let Some((child_badge, badged_creator)) = mint_child_creator(bootstrap_ep)
     else
     {
-        crate::log!(warn: "create: bootstrap badge mint failed");
-        return Err(CreateFailure::Other);
+        if written
+        {
+            crate::log!(warn: "create: bootstrap badge mint failed");
+        }
+        return Err(failed(CreateStep::Prepare));
     };
 
     let root_cap = std::os::seraph::root_dir_cap();
     if root_cap == 0
     {
-        crate::log!(warn: "create: no root_dir_cap configured");
+        if written
+        {
+            crate::log!(warn: "create: no root_dir_cap configured");
+        }
         let _ = syscall::cap_delete(badged_creator);
-        return Err(CreateFailure::Other);
+        return Err(failed(CreateStep::Prepare));
     }
     let (file_cap, file_size) = match std::os::seraph::namespace_lookup_file(root_cap, path)
     {
         Ok(p) => p,
         Err(e) =>
         {
-            crate::log!(warn: "create: NS_LOOKUP {path:?} failed: {e}");
+            if written
+            {
+                crate::log!(warn: "create: NS_LOOKUP {path:?} failed: {e}");
+            }
             let _ = syscall::cap_delete(badged_creator);
-            return Err(walk_failure(e.kind()));
+            return Err(failed(CreateStep::Walk(WalkError::of(e.kind()))));
         }
     };
 
@@ -364,9 +401,12 @@ fn create_from_file(
     )
     else
     {
-        crate::log!(warn: "create: {path:?} too long a name to verify");
+        if written
+        {
+            crate::log!(warn: "create: {path:?} too long a name to verify");
+        }
         delete_caps(&[file_cap, badged_creator]);
-        return Err(CreateFailure::Other);
+        return Err(failed(CreateStep::Prepare));
     };
 
     // A failed call may leave `file_cap` and `badged_creator` in svcmgr's
@@ -384,29 +424,64 @@ fn create_from_file(
         Ok(r) => r,
         Err(e) =>
         {
-            crate::log!(warn: "create: CREATE_FROM_FILE call failed, err={e}");
+            if written
+            {
+                crate::log!(warn: "create: CREATE_FROM_FILE call failed, err={e}");
+            }
             delete_caps(&[file_cap, badged_creator]);
-            return Err(CreateFailure::Other);
+            return Err(failed(CreateStep::Call(e)));
         }
     };
-    if reply.label == ipc::procmgr_errors::SIGNATURE_REFUSED
-    {
-        crate::log!(warn: "create: {path:?} refused: its signature did not verify");
-        delete_caps(&[file_cap, badged_creator]);
-        delete_caps(reply.caps());
-        return Err(CreateFailure::Other);
-    }
+    created_from_reply(
+        &reply,
+        (path, label_bits),
+        child_badge,
+        [file_cap, badged_creator],
+        ipc_buf,
+        lines,
+    )
+    .map_err(failed)
+}
+
+/// The process procmgr's `CREATE_FROM_FILE` reply `reply` hands over, for a
+/// create of `path` with `label_bits` ([`create_from_file`]), or the step
+/// that failed: on an error label, `held`, the file and badged-creator caps
+/// the call may have left in svcmgr's `CSpace`, and the reply's caps are
+/// deleted; on a success reply short of its two caps, the child procmgr
+/// created is destroyed. `lines` says whether the failure's line is written
+/// ([`FailureLine`]); a refusal for want of memory has none here.
+fn created_from_reply(
+    reply: &IpcMessage,
+    (path, label_bits): (&str, u64),
+    child_badge: u64,
+    held: [u64; 2],
+    ipc_buf: *mut u64,
+    lines: FailureLine,
+) -> Result<CreatedProcess, CreateStep>
+{
+    let written = lines == FailureLine::Written;
     if reply.label != 0
     {
-        delete_caps(&[file_cap, badged_creator]);
+        delete_caps(&held);
         delete_caps(reply.caps());
-        return Err(create_refusal(reply.label));
+        if written && reply.label == procmgr_errors::SIGNATURE_REFUSED
+        {
+            crate::log!(warn: "create: {path:?} refused: its signature did not verify");
+        }
+        else if written && reply.label != procmgr_errors::OUT_OF_MEMORY
+        {
+            crate::log!(warn: "create: CREATE_FROM_FILE returned {:#x}", reply.label);
+        }
+        return Err(CreateStep::Refused(reply.label));
     }
     let reply_caps = reply.caps();
     let &[process_handle, thread_cap, ..] = reply_caps
     else
     {
-        crate::log!(warn: "create: reply missing caps");
+        if written
+        {
+            crate::log!(warn: "create: reply missing caps");
+        }
         // A label-0 reply means procmgr created the child; destroy it
         // through whatever handle arrived. Slot 0 stands in for an absent
         // thread cap.
@@ -414,7 +489,7 @@ fn create_from_file(
         {
             destroy_partial_child(process_handle, 0, ipc_buf);
         }
-        return Err(CreateFailure::Other);
+        return Err(CreateStep::Start);
     };
     Ok(CreatedProcess {
         process_handle,
@@ -422,53 +497,6 @@ fn create_from_file(
         child_badge,
         node_handle: reply_node_handle(path, label_bits, reply_caps),
     })
-}
-
-/// The failure of a create whose walk to its binary failed with `kind`:
-/// [`CreateFailure::NotRead`] for an I/O error, the kind the walk answers for
-/// `NsError::IoError` (vfsd's bound on a call that falls through to the root
-/// filesystem among it) and for an error label it does not know, and for a
-/// call not answered in time; [`CreateFailure::Other`] for every other kind
-/// (a name not found, a permission denied, a server gone).
-fn walk_failure(kind: std::io::ErrorKind) -> CreateFailure
-{
-    if matches!(
-        kind,
-        std::io::ErrorKind::Other | std::io::ErrorKind::TimedOut
-    )
-    {
-        CreateFailure::NotRead
-    }
-    else
-    {
-        CreateFailure::Other
-    }
-}
-
-/// The failure a `CREATE_FROM_FILE` error reply labelled `label` is, the
-/// label logged unless it is `OUT_OF_MEMORY`: [`CreateFailure::NotRead`]
-/// for `IO_ERROR`, procmgr's failed read of the file. A refusal for want of
-/// memory is logged by the caller, once per create it decides and not on each
-/// timed retry of a memory wait, which at `CRITICAL` the retry limit does not
-/// bound.
-fn create_refusal(label: u64) -> CreateFailure
-{
-    if label == procmgr_errors::OUT_OF_MEMORY
-    {
-        CreateFailure::OutOfMemory
-    }
-    else
-    {
-        crate::log!(warn: "create: CREATE_FROM_FILE returned {:#x}", label);
-        if label == procmgr_errors::IO_ERROR
-        {
-            CreateFailure::NotRead
-        }
-        else
-        {
-            CreateFailure::Other
-        }
-    }
 }
 
 /// The node handle a create reply carries as its last cap, after the process
@@ -863,18 +891,18 @@ pub fn handle_death(
         {
             return end_down(svc, ctx, registry, lines, held, down);
         }
-        if let Respawn::Failed(failure) = respawn
+        if let Respawn::Failed(cause) = respawn
         {
             svc.active = false;
-            if failure == CreateFailure::NotRead && lines == DeathLines::Written
+            if cause.failure() == CreateFailure::NotRead && lines == DeathLines::Written
             {
                 return restart_not_read(svc, ctx, registry, 0, exit_reason, held);
             }
             let Some(mut wait) =
-                refused_create(ctx, Refused::Decided { exit_reason }, failure, recipe)
+                refused_create(ctx, Refused::Decided { exit_reason }, cause, recipe)
             else
             {
-                if failure == CreateFailure::OutOfMemory
+                if cause.failure() == CreateFailure::OutOfMemory
                 {
                     crate::log!(
                         warn: "restart of {} refused for want of memory",
@@ -984,15 +1012,15 @@ pub fn retry_memory_wait(
             let held = held(wait.waited());
             Some(end_down(svc, ctx, registry, lines, held, down))
         }
-        Respawn::Failed(failure) =>
+        Respawn::Failed(cause) =>
         {
             let refused = Refused::Retried { wait, retry };
-            if let Some(wait) = refused_create(ctx, refused, failure, recipe)
+            if let Some(wait) = refused_create(ctx, refused, cause, recipe)
             {
                 svc.memory_wait = Some(wait);
                 return Some(DeathOutcome::WaitingForMemory);
             }
-            if failure == CreateFailure::OutOfMemory && lines == DeathLines::Written
+            if cause.failure() == CreateFailure::OutOfMemory && lines == DeathLines::Written
             {
                 crate::log!(
                     warn: "restart of {} given up: no memory after {} timed retries",
@@ -1134,18 +1162,12 @@ pub fn retry_launch(
             held,
             down,
         )),
-        Respawn::Failed(CreateFailure::NotRead) => Some(restart_not_read(
-            svc,
-            ctx,
-            registry,
-            retry.retry(),
-            exit_reason,
-            held,
-        )),
-        Respawn::Failed(failure) =>
+        Respawn::Failed(cause) if cause.failure() == CreateFailure::NotRead => Some(
+            restart_not_read(svc, ctx, registry, retry.retry(), exit_reason, held),
+        ),
+        Respawn::Failed(cause) =>
         {
-            if let Some(wait) =
-                refused_create(ctx, Refused::Decided { exit_reason }, failure, recipe)
+            if let Some(wait) = refused_create(ctx, Refused::Decided { exit_reason }, cause, recipe)
             {
                 svc.memory_wait = Some(wait);
                 crate::log!(
@@ -1154,7 +1176,7 @@ pub fn retry_launch(
                 );
                 return Some(DeathOutcome::WaitingForMemory);
             }
-            if failure == CreateFailure::OutOfMemory
+            if cause.failure() == CreateFailure::OutOfMemory
             {
                 crate::log!(
                     warn: "restart of {} refused for want of memory",
@@ -1200,12 +1222,12 @@ pub fn retry_launch(
 fn refused_create(
     ctx: &RestartCtx,
     refused: Refused,
-    failure: CreateFailure,
+    cause: CreateCause,
     recipe: Option<&RestartRecipe>,
 ) -> Option<MemoryWait>
 {
     let mut waits = ctx.memory_waits.get();
-    if failure == CreateFailure::OutOfMemory
+    if cause.failure() == CreateFailure::OutOfMemory
     {
         waits.record_level(pressure_level());
         ctx.memory_waits.set(waits);
@@ -1216,7 +1238,7 @@ fn refused_create(
         Some(r) if r.reserve => WaitPath::Reserve,
         _ => WaitPath::Ordinary,
     };
-    waits.on_refusal(refused, failure, path)
+    waits.on_refusal(refused, cause, path)
 }
 
 /// memmgr's memory-pressure level (`memmgr_labels::PRESSURE_*`), or `None`
@@ -1469,11 +1491,9 @@ enum Respawn
     /// exit reason, or hung in them past their deadline (`EXIT_KILLED`). The entry names it, and the next restart releases it as it
     /// releases any dead instance.
     DiedInBootstrap(u64),
-    /// A step failed: the new child, if one was created, is destroyed, and
-    /// the entry names no instance. [`CreateFailure::OutOfMemory`] when procmgr
-    /// refused the create for want of memory, [`CreateFailure::Other`] for
-    /// every other step.
-    Failed(CreateFailure),
+    /// A step failed, for this cause: the new child, if one was created, is
+    /// destroyed, and the entry names no instance.
+    Failed(CreateCause),
     /// A log-sink instance hung before its bootstrap request and procmgr did
     /// not destroy it ([`kill_hung_sink`]): the log sink ends down with no
     /// further call to procmgr. The entry names the instance, whose process
@@ -1674,6 +1694,8 @@ fn restart_process(
 {
     release_instance(svc, ctx);
 
+    let started_ns = crate::now_ns();
+    let started = || CreateCause::since(CreateStep::Start, started_ns, crate::now_ns());
     let CreatedProcess {
         process_handle,
         thread_cap: new_thread_cap,
@@ -1682,7 +1704,7 @@ fn restart_process(
     } = match create_process(svc, recipe, ctx)
     {
         Ok(created) => created,
-        Err(failure) => return Respawn::Failed(failure),
+        Err(cause) => return Respawn::Failed(cause),
     };
 
     let instance = svc.instance.wrapping_add(1);
@@ -1692,7 +1714,7 @@ fn restart_process(
         crate::log!(warn: "restart {}: death observer bind failed", svc.name_str());
         destroy_partial_child(process_handle, new_thread_cap, ctx.ipc_buf);
         delete_caps(&[node_handle]);
-        return Respawn::Failed(CreateFailure::Other);
+        return Respawn::Failed(started());
     }
     svc.process_handle = process_handle;
     svc.thread_cap = new_thread_cap;
@@ -1706,7 +1728,7 @@ fn restart_process(
         svc.process_handle = 0;
         svc.thread_cap = 0;
         svc.node_handle = 0;
-        Respawn::Failed(CreateFailure::Other)
+        Respawn::Failed(started())
     };
 
     let log_sink = matches!(recipe, Some(r) if r.log_sink);
@@ -1907,18 +1929,36 @@ fn init_reaped(ctx: &RestartCtx) -> Option<(u64, u64)>
 /// `vfs_path` ([`create_from_file`]), with the recipe's create
 /// flags. After create, applies the per-service namespace policy recorded at
 /// registration via `CONFIGURE_NAMESPACE`; on its failure the child is
-/// destroyed and its node handle released. The error says why the create
-/// failed; every failure after it is [`CreateFailure::Other`].
+/// destroyed and its node handle released. The error is the cause of the
+/// failure ([`create_from_file`]), a failure after the create its
+/// `CreateStep::Start`. For the log sink's restart it writes no line of a
+/// failed step of its own or of the create ([`FailureLine::Carried`]).
 fn create_process(
     svc: &ServiceEntry,
     recipe: Option<&RestartRecipe>,
     ctx: &RestartCtx,
-) -> Result<CreatedProcess, CreateFailure>
+) -> Result<CreatedProcess, CreateCause>
 {
+    let started_ns = crate::now_ns();
+    let lines = if recipe.is_some_and(|r| r.log_sink)
+    {
+        FailureLine::Carried
+    }
+    else
+    {
+        FailureLine::Written
+    };
     if svc.vfs_path.is_empty()
     {
-        crate::log!(warn: "restart {}: no vfs_path", svc.name_str());
-        return Err(CreateFailure::Other);
+        if lines == FailureLine::Written
+        {
+            crate::log!(warn: "restart {}: no vfs_path", svc.name_str());
+        }
+        return Err(CreateCause::since(
+            CreateStep::Prepare,
+            started_ns,
+            crate::now_ns(),
+        ));
     }
     let path_str = svc.vfs_path.as_str();
     // Replay argv/env from the stored recipe so the respawned child gets the
@@ -1947,16 +1987,19 @@ fn create_process(
         path_str,
         blobs,
         label_bits,
-        ctx.procmgr_ep,
-        ctx.bootstrap_ep,
-        ctx.ipc_buf,
+        (ctx.procmgr_ep, ctx.bootstrap_ep, ctx.ipc_buf),
+        lines,
     )?;
 
     let cwd = recipe.and_then(|r| r.cwd.as_deref());
     if !apply_namespace_policy(svc, cwd, created.process_handle, created.thread_cap, ctx)
     {
         delete_caps(&[created.node_handle]);
-        return Err(CreateFailure::Other);
+        return Err(CreateCause::since(
+            CreateStep::Start,
+            started_ns,
+            crate::now_ns(),
+        ));
     }
 
     Ok(created)

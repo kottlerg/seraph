@@ -23,7 +23,7 @@ use svcmgr_defs::sink_watch::{Killed, Kind, SinkStart};
 
 use super::{Definition, NamespaceShape, ProvidedName, build_blob, cwd_rights};
 use crate::registry_lookup_derived;
-use svcmgr_defs::memory_wait::CreateFailure;
+use svcmgr_defs::memory_wait::{CreateCause, CreateFailure};
 
 use crate::restart::{
     CreatedProcess, RestartCtx, StartupBlobs, bind_instance_observers, caps_death,
@@ -464,7 +464,7 @@ fn assemble_provided_boot_caps(
 /// ([`Launched::died`]): the rounds not served are released, the provided
 /// names are published as for a child that took them, since the endpoint
 /// outlives the instance, and the caller routes the death. Returns the
-/// failure if any step fails, the create's own
+/// failure if any step fails, the class of the create's own cause
 /// ([`walk_and_create_from_file`]: [`CreateFailure::NotRead`] when the binary
 /// was not read) or [`CreateFailure::Other`] for a step after it;
 /// in that case the child has been destroyed and any resolved seed caps
@@ -521,7 +521,8 @@ pub fn launch(
         ctx.procmgr_ep,
         ctx.bootstrap_ep,
         ctx.ipc_buf,
-    )?;
+    )
+    .map_err(CreateCause::failure)?;
 
     let launched = launch_created(def, &created, ctx, registry, bind_target, role);
     if launched.is_none()

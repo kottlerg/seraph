@@ -84,20 +84,20 @@ pub use syscall_abi::{
     CAP_INFO_MEMORY_MAPPINGS, CAP_INFO_MEMORY_MAPPINGS_MAX_PAGES, CAP_INFO_MEMORY_NODE,
     CAP_INFO_MEMORY_PHYS_BASE, CAP_INFO_MEMORY_SIZE, CAP_INFO_SOLE_REFERENCE, CAP_INFO_TAG_RIGHTS,
     CAP_INFO_THREAD_PLACEMENT, CAP_TAG_ENDPOINT, CAP_TAG_MEMORY, CAP_TAG_NOTIFICATION,
-    EXIT_FAULT_BASE, EXIT_KILLED, EXIT_VOLUNTARY, IPC_REPLY_TRANSFER_FAILED, IRQ_MODE_ACTIVE_LOW,
-    IRQ_MODE_LEVEL, IRQ_MODE_MASK, KLOG_FLAG_TRUNCATED, KLOG_HEADER_BYTES, KLOG_LINE_MAX,
-    KLOG_READ_MAX, KLOG_RECORD_MAX, KLOG_STALL_MS, KernelLogRecord, KernelLogRecords,
-    MAP_EXECUTABLE, MAP_FROM_CAP, MAP_READ, MAP_WRITABLE, MAX_ENTROPY_CONTRIBUTE_LEN,
-    MAX_GETRANDOM_LEN, MAX_HARVEST_PAGES, MSG_REGS_DATA_MAX, RIGHTS_ALL, RIGHTS_AS_CONTROL,
-    RIGHTS_AS_MAP, RIGHTS_AS_READ, RIGHTS_CS_ALL, RIGHTS_CS_DELETE, RIGHTS_CS_DERIVE,
-    RIGHTS_CS_INSERT, RIGHTS_CS_REVOKE, RIGHTS_ENTROPY_CONTRIBUTE, RIGHTS_EP_GRANT,
-    RIGHTS_EP_IDENTIFY, RIGHTS_EP_RECEIVE, RIGHTS_EP_SEND, RIGHTS_EP_SEND_GRANT, RIGHTS_EQ_POST,
-    RIGHTS_EQ_RECV, RIGHTS_IOPORT_USE, RIGHTS_IRQ_MINT, RIGHTS_IRQ_NOTIFY, RIGHTS_KLOG_READ,
-    RIGHTS_MEM_EXECUTE, RIGHTS_MEM_MAP, RIGHTS_MEM_MAP_RW, RIGHTS_MEM_MAP_RX, RIGHTS_MEM_PHYS,
-    RIGHTS_MEM_RETYPE, RIGHTS_MEM_WRITE, RIGHTS_MMIO_MAP, RIGHTS_MMIO_WRITE, RIGHTS_NTF_NOTIFY,
-    RIGHTS_NTF_WAIT, RIGHTS_PMU_CONFIGURE, RIGHTS_SBI_BASE, RIGHTS_SBI_RESET, RIGHTS_THREAD,
-    RIGHTS_THREAD_CONTROL, RIGHTS_THREAD_OBSERVE, RIGHTS_THREAD_UPCALL, RIGHTS_WS_MODIFY,
-    RIGHTS_WS_WAIT, WAIT_TRY_ONCE,
+    EXIT_FAULT_BASE, EXIT_KILLED, EXIT_VOLUNTARY, HARVEST_SPLIT, IPC_REPLY_TRANSFER_FAILED,
+    IRQ_MODE_ACTIVE_LOW, IRQ_MODE_LEVEL, IRQ_MODE_MASK, KLOG_FLAG_TRUNCATED, KLOG_HEADER_BYTES,
+    KLOG_LINE_MAX, KLOG_READ_MAX, KLOG_RECORD_MAX, KLOG_STALL_MS, KernelLogRecord,
+    KernelLogRecords, MAP_EXECUTABLE, MAP_FROM_CAP, MAP_READ, MAP_WRITABLE,
+    MAX_ENTROPY_CONTRIBUTE_LEN, MAX_GETRANDOM_LEN, MAX_HARVEST_PAGES, MSG_REGS_DATA_MAX,
+    RIGHTS_ALL, RIGHTS_AS_CONTROL, RIGHTS_AS_MAP, RIGHTS_AS_READ, RIGHTS_CS_ALL, RIGHTS_CS_DELETE,
+    RIGHTS_CS_DERIVE, RIGHTS_CS_INSERT, RIGHTS_CS_REVOKE, RIGHTS_ENTROPY_CONTRIBUTE,
+    RIGHTS_EP_GRANT, RIGHTS_EP_IDENTIFY, RIGHTS_EP_RECEIVE, RIGHTS_EP_SEND, RIGHTS_EP_SEND_GRANT,
+    RIGHTS_EQ_POST, RIGHTS_EQ_RECV, RIGHTS_IOPORT_USE, RIGHTS_IRQ_MINT, RIGHTS_IRQ_NOTIFY,
+    RIGHTS_KLOG_READ, RIGHTS_MEM_EXECUTE, RIGHTS_MEM_MAP, RIGHTS_MEM_MAP_RW, RIGHTS_MEM_MAP_RX,
+    RIGHTS_MEM_PHYS, RIGHTS_MEM_RETYPE, RIGHTS_MEM_WRITE, RIGHTS_MMIO_MAP, RIGHTS_MMIO_WRITE,
+    RIGHTS_NTF_NOTIFY, RIGHTS_NTF_WAIT, RIGHTS_PMU_CONFIGURE, RIGHTS_SBI_BASE, RIGHTS_SBI_RESET,
+    RIGHTS_THREAD, RIGHTS_THREAD_CONTROL, RIGHTS_THREAD_OBSERVE, RIGHTS_THREAD_UPCALL,
+    RIGHTS_WS_MODIFY, RIGHTS_WS_WAIT, WAIT_TRY_ONCE,
 };
 pub use syscall_abi::{
     EXT_REGS_RISCV64_F0_OFFSET, EXT_REGS_RISCV64_FCSR_OFFSET, EXT_REGS_RISCV64_V0_OFFSET,
@@ -2696,17 +2696,37 @@ pub fn aspace_query(aspace_cap: u64, virt: u64) -> Result<u64, i64>
 pub fn aspace_harvest(aspace_cap: u64, virt: u64, pages: u64, bitmap: &mut [u8])
 -> Result<u64, i64>
 {
+    aspace_harvest_flags(aspace_cap, virt, pages, bitmap, 0)
+}
+
+/// [`aspace_harvest`] with `flags`: [`HARVEST_SPLIT`] splits each large leaf
+/// the call clears whose accessed bit is set, so the next call reads the bit
+/// of each of its pages (`core/kernel/docs/syscalls.md`
+/// § `SYS_ASPACE_HARVEST` (66)).
+///
+/// # Errors
+/// As [`aspace_harvest`]; `InvalidArgument` also for a flag bit other than
+/// [`HARVEST_SPLIT`].
+#[inline]
+pub fn aspace_harvest_flags(
+    aspace_cap: u64,
+    virt: u64,
+    pages: u64,
+    bitmap: &mut [u8],
+    flags: u64,
+) -> Result<u64, i64>
+{
     if (bitmap.len() as u64) < pages.div_ceil(8)
     {
         return Err(SyscallError::InvalidArgument as i64);
     }
     // SAFETY: `bitmap` is a live, exclusively borrowed slice holding the
     // `pages.div_ceil(8)` bytes the kernel writes, and any byte is a valid `u8`.
-    unsafe { aspace_harvest_raw(aspace_cap, virt, pages, bitmap.as_mut_ptr()) }
+    unsafe { aspace_harvest_raw(aspace_cap, virt, pages, bitmap.as_mut_ptr(), flags) }
 }
 
 /// Raw `SYS_ASPACE_HARVEST`: the kernel writes `pages.div_ceil(8)` bytes
-/// through `bitmap`.
+/// through `bitmap`, with `flags` as [`aspace_harvest_flags`] takes them.
 ///
 /// For harness tests of the kernel's own bitmap validation, which must hand
 /// it a pointer no slice can name (a null, unmapped, or kernel-half address).
@@ -2722,9 +2742,9 @@ pub fn aspace_harvest(aspace_cap: u64, virt: u64, pages: u64, bitmap: &mut [u8])
 /// (`core/kernel/docs/syscalls.md` § Restartable Syscalls).
 ///
 /// # Errors
-/// As [`aspace_harvest`], without its length check; `InvalidAddress` also if
-/// `bitmap` is null, the span is not wholly in the user half, or a fault on
-/// it is unhandled.
+/// As [`aspace_harvest_flags`], without its length check; `InvalidAddress`
+/// also if `bitmap` is null, the span is not wholly in the user half, or a
+/// fault on it is unhandled.
 #[expect(
     clippy::cast_sign_loss,
     reason = "ret is proven non-negative in the Ok branch; it is a page count"
@@ -2735,12 +2755,23 @@ pub unsafe fn aspace_harvest_raw(
     virt: u64,
     pages: u64,
     bitmap: *mut u8,
+    flags: u64,
 ) -> Result<u64, i64>
 {
-    // SAFETY: syscall4 issues the raw syscall; the caller's contract makes the
+    // SAFETY: syscall5 issues the raw syscall; the caller's contract makes the
     // bitmap span valid for the kernel's writes or one the kernel refuses; the
-    // call changes no mapping, IPC page, or thread entry state.
-    let ret = unsafe { syscall4(SYS_ASPACE_HARVEST, aspace_cap, virt, pages, bitmap as u64) };
+    // call changes no mapping's translation, IPC page, or thread entry state
+    // (a split rewrites a large leaf as the 4 KiB leaves it stands for).
+    let ret = unsafe {
+        syscall5(
+            SYS_ASPACE_HARVEST,
+            aspace_cap,
+            virt,
+            pages,
+            bitmap as u64,
+            flags,
+        )
+    };
     if ret < 0 { Err(ret) } else { Ok(ret as u64) }
 }
 

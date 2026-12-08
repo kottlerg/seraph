@@ -227,7 +227,10 @@ stop labels refuse on the `:deny` one, and that a job the fixture started is gon
 has exited. Its `oom_policy` phase has the fixture exit, so the instance svcmgr restarts starts
 after oomd, start a job before memhog fills memory, and, while crashd holds a write, set the gate
 and withdraw it to decide when oomd moves on to memhog: oomd stops the job before memhog, and the
-fixture reports it stopped ([services/svctest/README.md](../../svctest/README.md)). A fixture that
+fixture reports it stopped ([services/svctest/README.md](../../svctest/README.md)). Its
+`rtc_create_retry` phase sets the gate before memhog fills memory and withdraws it once devmgr's
+restart of the RTC driver has settled, so oomd stops memhog only after devmgr's create was made
+while memory was critical. A fixture that
 lacks its endpoint or nonce logs an error and exits.
 
 Source: `src/stopsrc.rs`.

@@ -95,7 +95,9 @@ pub enum Fixture
     /// the reserve while memory is critical.
     ReserveCreator,
     /// `stopsrc`, the stop source of the program class the
-    /// `svcmgr_stop_service` and `oom_policy` phases read and stop.
+    /// `svcmgr_stop_service` and `oom_policy` phases read and stop, and
+    /// whose gate the `oom_policy` and `rtc_create_retry` phases hold oomd
+    /// off memhog with.
     Stopsrc,
 }
 

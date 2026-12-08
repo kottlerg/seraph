@@ -1810,7 +1810,7 @@ to the tiers below.
 | Canonical | `build-test.yml` | every push / PR: the cells its change owes ([conventions.md § CI Gating](conventions.md#ci-gating)) | full arch × profile × harness at the fixed defaults, and the `bench` cell (Cells below) |
 | Burn-in | `burnin.yml` | tag push; manual dispatch on any ref | each canonical arch × profile × harness `run --runs` boot × 20 iterations, 2-way parallel (no `crasher` co-staging, `memhog`, `reserve-creator` and `stopsrc` co-staged in the svctest cell, the svctest boots headless in both profiles, no `cargo xtask test` case or cell boots), and every bounded proof whose pass no run of the repository stored at the same inputs (the `kani` jobs, [Bounded verification](#bounded-verification)) |
 | Local host runs | developer host, commands below | REQUIRED for a PR whose own diff changes the CPU-count surface, the memory surface, or a device surface, or that states a concurrency-fix purpose as Repeat count defines it and makes a non-inert change (see Boundary surface, Memory surface, Device surfaces, and Repeat count below; a stated concurrency-fix purpose owes the boundary set on its own), once per PR (see When the runs are owed below) | CPU-count and memory variations CI runners cannot reach, and the device cells CI does not boot |
-| Release host runs | local host, commands below | before each tag, on the commit to be tagged or an earlier one with the bump and a documentation- or comment-only change since | every boundary below (riscv64 16 and 128 harts; x86_64 16 and 128 vCPUs) once in the debug profile and once in the release profile, and the memory variation, the large-memory cell, the one-CPU cell, and every device cell (the disk variations, the no-IOMMU variant, the framebuffer cell, the debug-port cell, the hotplug cell, the CET cell, and the TPM cell) once, the host-mode boots of Benchmarks on x86_64, 5 runs each, and every bounded proof, whatever the release's PRs touched, and the fuzz campaign, a manual dispatch of `fuzz.yml` (see Release host runs below) |
+| Release host runs | local host, commands below | before each tag, on the commit to be tagged or an earlier one with the bump and a documentation- or comment-only change since | every boundary below (riscv64 16 and 128 harts; x86_64 16 and 128 vCPUs) once in the debug profile and once in the release profile, the userspace boundary boots once, and the memory variation, the large-memory cell, the one-CPU cell, and every device cell (the disk variations, the no-IOMMU variant, the framebuffer cell, the debug-port cell, the hotplug cell, the CET cell, and the TPM cell) once, the host-mode boots of Benchmarks on x86_64, 5 runs each, and every bounded proof, whatever the release's PRs touched, and the fuzz campaign, a manual dispatch of `fuzz.yml` (see Release host runs below) |
 
 **Cells.** A cell is one launch configuration and the boots made on it; each differs from every
 other cell in that configuration, which is why it stands alone. The table states every cell, its
@@ -1827,7 +1827,8 @@ registry runs it on (its `md-test-cells` rule).
 | `usertest` | Canonical | x86_64, riscv64; debug, release | the main set; usertest staged; vfsd at debug (`mkdisk --log-levels`) | `terminal`, `pstore-logd`, `signing`, `dma-confinement`, `rollback`, `enrolment`, `secureboot`, `wedge`, `vmgenid` (x86_64), `storage-roles`, `blk-stall`, `launch-stall`, `shutdown` | the programs surface, a boot with no crash report ([Crash reports](#crash-reports)), the delivery of log levels ([Log levels](#log-levels-usertest-cell)), and what each case covers (Gating) |
 | `ktest` | Canonical | x86_64, riscv64; debug, release | the composed ktest bundle with the `mapredo` knob; on riscv64 debug with `--idle-wait on`, and on x86_64 debug a second boot, of a focused ktest with `--idle-wait on` | `kaslr`, `pstore` | the kernel tests, the bootloader's redo of steps 6 and 7 ([Steps 6 and 7 redo](#steps-6-and-7-redo-ktest-cell)), KASLR, the persistent-store region across a warm reset ([Persistent store](#persistent-store-pstore-case)), and the monitored idle wait ([Idle wait](#idle-wait-ktest-cell)) |
 | `bench` | Canonical | x86_64, riscv64; release | the bench-only ktest bundle, then the init image with ubench staged and a framebuffer, each under icount (`--icount`), at 1 CPU (three runs) and 4 CPUs (one) | none | each kernel and userspace benchmark's instruction count against its baseline ([Benchmarks](#benchmarks-bench-cell)), and ktest's Tier I counts, exact at 1 CPU ([core/ktest/README.md § Tier I](../core/ktest/README.md#tier-i--archrun_icount)) |
-| boundary | Local and release host runs | x86_64, riscv64; debug, and release at release runs | the ktest bundle at 16 and at 128 CPUs | none | the CPU-count surface (Boundary surface below) |
+| boundary | Local and release host runs | x86_64, riscv64; debug, and release at release runs | the ktest bundle at 16 and at 128 CPUs | none | the CPU-count surface in the crates the ktest bundle builds (Boundary surface below) |
+| userspace-boundary | Local and release host runs | x86_64, riscv64; debug | svctest staged as the canonical svctest cell stages it, with the test devices, usertest staged as Gating stages it, or the launch of the cell that runs the changed code, each at riscv64 16 harts and at x86_64 16 and 128 vCPUs on the architectures its cell boots (the TPM cell's on x86_64 alone) | none | the CPU-count surface in the code the userspace images run (Userspace boundary boots below) |
 | memory | Local and release host runs | x86_64 or riscv64; debug | the current sysroot at 4 CPUs and 1024 MiB | none | the memory surface (Memory surface below) |
 | large-memory | Release host runs | x86_64, riscv64; debug | svctest staged as the canonical svctest cell stages it, at 4 CPUs and 8192 MiB | none | svctest's phases past the RAM sizes at which a RAM-proportional cost overtakes a fixed margin, and RAM-sized byte counts past 2^32 (Large-memory cell below) |
 | one-cpu | Release host runs | x86_64, riscv64; debug | svctest staged as the canonical svctest cell stages it, with the test devices, then usertest staged as Gating stages it, each at 1 CPU (`--cpus 1`) | none | a wait of a thread at an RT level that ends only while another CPU runs the threads below its level (One-CPU cell below) |
@@ -1972,15 +1973,20 @@ of them, so identical images are no evidence about them. The verdict does not co
 A PR whose changes outside Markdown are all inert owes no local host run of this section, whatever
 purpose it states. The surfaces below, and Repeat count, are judged on the non-inert lines only.
 
-**Boundary surface.** The boundary set below is owed when, and only when, the PR's own diff (see
-When the runs are owed below) makes a non-inert change to the CPU-count surface; a stated
-concurrency-fix purpose owes the whole boundary set on its own (see Repeat count below). The
-CPU-count surface is the code that fixes the CPU-count width, enumerates and brings up CPUs, sizes
-per-CPU storage, or signals across CPUs, and it is exactly what this paragraph lists. Code that only
-reads `CPU_COUNT` or a `cpu_count` argument to iterate over CPUs is not on it unless it lies in a
-whole-surface file, names a listed item, lies within one's definition, or is a test case whose
-work grows with the CPU count (below); the rules of [coding-standards.md](coding-standards.md)
-§ CPU-Count Width and the release host runs cover it. The surface is these files as a whole:
+**Boundary surface.** The boundary boots below are owed when, and only when, the PR's own diff (see
+When the runs are owed below) makes a non-inert change to the CPU-count surface, and the images that
+run the changed line decide which: a line in a crate the ktest bundle builds (the kernel, the
+bootloader, ktest, and every in-tree crate their builds reach) owes the boundary set, the ktest
+bundle's boots; a line in a crate a userspace image builds owes the userspace boundary boots of the
+code that runs it (Userspace boundary boots below); and a line in a crate both build, such as
+`shared/ipc/`, owes both. A stated concurrency-fix purpose owes the whole boundary set on its own
+(see Repeat count below). The CPU-count surface is the code that fixes the CPU-count width,
+enumerates and brings up CPUs, sizes per-CPU storage, or signals across CPUs, and it is exactly what
+this paragraph lists. Code that only reads `CPU_COUNT` or a `cpu_count` argument to iterate over
+CPUs is not on it unless it lies in a whole-surface file, names a listed item, lies within one's
+definition, or is a test case whose work grows with the CPU count (below); the rules of
+[coding-standards.md](coding-standards.md) § CPU-Count Width and the release host runs cover it. The
+surface is these files as a whole:
 
 - `core/kernel/src/cpu_mask.rs` (the CPU mask type and its width);
 - `core/kernel/src/percpu.rs` (per-CPU data and its slabs);
@@ -2228,6 +2234,74 @@ from runs at a commit of that PR whose boot-image code (the `ktest-commit` of
 [xtask/README.md](../xtask/README.md#cargo-xtask-ktest-timing)) is the code its merge brings to
 `master`, taken again when `master` changes that code before the merge.
 
+**Userspace boundary boots.** A per-CPU structure, or a test case whose work grows with the CPU
+count, in a service, in svctest, in a program, or in a runtime runs in no ktest boot, so a line of
+it on the CPU-count surface owes a boot of the code that runs it, once each (`--runs 1`) on a
+debug-profile sysroot at riscv64 16 harts, x86_64 16 vCPUs, and x86_64 128 vCPUs: svctest staged as
+the canonical svctest cell stages it, with the test devices and its crash reports read, for the
+services, drivers, and runtimes its boot starts and for svctest itself; usertest, staged as Gating
+stages it, for a program only usertest runs (under `programs/`); and, for code neither boot starts,
+the launch of the cell that runs it with `--cpus` at each count, on the architectures that cell
+boots: ubench, on a debug-profile sysroot staged with `mkdisk --harness init --ubench`, booted with
+a framebuffer and without `--icount`, so under KVM on x86_64 as every other boot here; or the device
+cell of a driver the svctest boot does not start (the framebuffer, TPM, and virtio-console drivers
+and the GDB stub; Device surfaces above), so the TPM driver's at x86_64 16 and 128 vCPUs alone. The
+commands below give each launch. A device cell's launch keeps that cell's own bounds, or its budget
+for a `run` boot; the ubench boot's budget is provisional at the `bench` cell's 900 s, unmeasured;
+and a run that outlives a bound or budget at these counts is a HANG to be examined. Userspace reads
+the CPU count from `SYS_SYSTEM_INFO` and holds no CPU set of its own, so its per-CPU work does not
+depend on the architecture: the 128-vCPU boot, under KVM, runs it at the widest count the boundary
+set boots, and the 16-hart boot runs it past the canonical 4 CPUs on riscv64. No boot runs svctest
+or usertest at 128 harts on riscv64: svctest's timed checks are not stretched by the
+oversubscription factor as ktest's are, and a 128-hart svctest boot under TCG, at 8x
+oversubscription, runs for about half an hour (Known boundaries below). Each budget is
+the larger of three times the measured run on the reference host and that run plus 100 s, rounded up
+to a minute, the rule the disk variations' budget follows; a change to these boots' times re-derives
+them. The measured runs, at `master` f74636161, are svctest's 348 s at riscv64 16 harts and 135 s at
+x86_64 16 vCPUs, and usertest's 20 s at riscv64 16 harts; at `master` 595875201, svctest's slowest
+of four runs at x86_64 128 vCPUs, 209 s (the others 150 s, 153 s, and 186 s, the last failing its
+crash-report check on [#2242](https://github.com/kottlerg/seraph/issues/2242) after svctest
+passed), and usertest's 4.5 s at x86_64 16 vCPUs and 6.9 s at x86_64 128 vCPUs. The first measured
+ubench run re-derives that boot's provisional budget. The x86_64 times were taken on a host keeping
+time on the acpi_pm clocksource.
+
+```sh
+# Userspace boundary boots, svctest (clean between architectures):
+cargo xtask build --arch riscv64
+cargo xtask mkdisk --arch riscv64 --repack-only --svctest ci
+cargo xtask run --arch riscv64 --cpus 16 --runs 1 --timeout 1080 --test-devices \
+    --crash-reports reports
+cargo xtask clean
+cargo xtask build
+cargo xtask mkdisk --repack-only --svctest ci
+cargo xtask run --arch x86_64 --cpus 16 --runs 1 --timeout 420 --test-devices \
+    --crash-reports reports
+cargo xtask run --arch x86_64 --cpus 128 --runs 1 --timeout 660 --test-devices \
+    --crash-reports reports
+
+# Userspace boundary boots, usertest (for a line under programs/; per architecture, at the
+# counts above, usertest staged as the One-CPU cell's commands below stage it):
+cargo xtask run --arch <arch> --cpus <n> --runs 1 --timeout 120 --crash-reports none
+
+# Userspace boundary boots of code neither boot above starts (per architecture, at the
+# counts above; clean between architectures):
+# ubench (provisional budget, see above):
+cargo xtask build --arch <arch>
+cargo xtask mkdisk --arch <arch> --harness init --ubench
+cargo xtask run --arch <arch> --cpus <n> --runs 1 --timeout 900 --display framebuffer
+# the framebuffer driver: the framebuffer cell's boot (Framebuffer cell below)
+cargo xtask mkdisk --arch <arch> --harness init
+cargo xtask mkdisk --arch <arch> --repack-only --svctest ci
+cargo xtask run --arch <arch> --cpus <n> --runs 1 --timeout 960 \
+    --display framebuffer --test-devices --fail-also 'framebuffer case skipped'
+# the virtio-console driver and the GDB stub: the debug-port cell
+cargo xtask mkdisk --arch <arch> --harness init
+cargo xtask test debug-port --arch <arch> --cpus <n>
+# the TPM driver, x86_64 only: the TPM cell
+cargo xtask mkdisk --arch x86_64 --harness init
+cargo xtask test tpm --cpus <n>
+```
+
 **Memory surface.** The memory variation below is owed when, and only when, the PR's own diff makes
 a non-inert change to the memory surface: the code that sizes or maps physical memory by the guest's
 RAM, exactly as listed here. It is `core/kernel/src/mm/buddy.rs` and `core/kernel/src/mm/init.rs` as
@@ -2409,7 +2483,8 @@ re-run's outcome stands; `OK`, `RESET` and `ERR` count as failures. The
 PR's own diff at a head is the diff from that head's merge base with the fetched `master` to the
 head (after `git fetch origin`, `git diff $(git merge-base <head> origin/master) <head>`), so it
 excludes what a merge or rebase from `master` brings in. A run's surface is the surface that owes
-it: the CPU-count surface for the boundary set, the memory surface for the memory variation, the
+it: the CPU-count surface for the boundary set and the userspace boundary boots, the memory surface
+for the memory variation, the
 device surfaces that owe a device cell for that cell, and, for the runs a concurrency-fix purpose
 or a performance purpose ([Benchmarks](#benchmarks-bench-cell)) owes, every non-inert line of the
 PR's own diff. A run at head H covers a later head M when the
@@ -2598,7 +2673,8 @@ that contains the version bump when the change from it to the commit to be tagge
 or comments only as this section defines that: the whole boundary set (riscv64 16 and 128 harts,
 x86_64 16 and 128 vCPUs) once each (`--runs 1`) in the debug profile and once each in the release
 profile (`cargo xtask build --release`, then the same `run` command, per the boundary commands
-above), and the memory variation, the large-memory cell, the one-CPU cell, and every device cell
+above), the userspace boundary boots once each in the debug profile, and the memory variation, the
+large-memory cell, the one-CPU cell, and every device cell
 (the disk variations, the no-IOMMU variant, the framebuffer cell, the debug-port cell, the hotplug
 cell, the CET cell, and the TPM cell) once each, the host-mode boots of
 [Benchmarks](#benchmarks-bench-cell) (the release build's bench-only ktest image and its ubench
@@ -2610,8 +2686,9 @@ commit is that commit and whose conclusion is `success`, the report giving the r
 command, `--runs 1`, and `PASS` as its outcome when the conclusion is `success`; so every tag boots
 at each boundary CPU count in both profiles (CI boots release builds only at 4 CPUs), from a 4Kn
 disk, from two disks, with no IOMMU, with a framebuffer, with a debug port, with a hot-added device,
-on CET shadow stacks, with a TPM, with 8 GiB of RAM under svctest, and at one CPU under svctest and
-usertest, carries every proof a pull request's selection or a stored pass may have left unverified
+on CET shadow stacks, with a TPM, with 8 GiB of RAM under svctest, at one CPU under svctest and
+usertest, and at 16 CPUs under them (and 128 on x86_64), carries every proof a pull request's
+selection or a stored pass may have left unverified
 and a campaign of every fuzz target, and runs the timing report on the boundary logs and
 `bench-check --mode host` on the host-mode logs, each of which is reported and blocks nothing.
 A tag's repeated-run check is the burn-in tier, which the tag push starts. The no-IOMMU variant, the
@@ -2726,6 +2803,16 @@ list as the tracking Issues move):
   addressed in-tree. High-hart cross-architecture parity is therefore
   theoretical, with real testing on hold pending faster firmware, KVM-capable
   RISC-V emulation, or real hardware.
+- riscv64, userspace past 16 harts (residual): no local run boots svctest or usertest at more than
+  16 harts, since svctest's timed checks are not stretched for oversubscription (Userspace boundary
+  boots above). The x86_64 128-vCPU userspace boundary boot runs the same userspace code at that
+  width, and the boundary set boots the riscv64 kernel at 128 harts.
+- x86_64, svctest at 128 vCPUs ([#2236](https://github.com/kottlerg/seraph/issues/2236),
+  [#2242](https://github.com/kottlerg/seraph/issues/2242)): svctest's `memmgr_swap` phase fails in
+  about 2 of 7 boots, its SNAPSHOT replying OUT_OF_MEMORY (#2236), and a crash-report block can
+  lose its `CRASH-END` line to a log drop, which fails the boot's crash-report check after svctest
+  passes (#2242, 1 of 4 boots). Until both are fixed, an owed x86_64 128-vCPU userspace boundary
+  boot can fail on them.
 - Both arches, widths past 128 CPUs (residual): the boundary set stops at 128,
   so no local run exercises x2APIC destinations above APIC id 255, threshold
   effects that begin past 128 CPUs (a third CPU-set word, a bound that grows

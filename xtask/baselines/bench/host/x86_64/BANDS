@@ -16,8 +16,10 @@ fsbench.read size=65536 path=frame cpus=4 band=52.60
 fsbench.read size=65536 path=inline cpus=4 band=32.22
 fsbench.write size=4096 path=frame cpus=4 band=138.21
 fsbench.write size=65536 path=frame cpus=4 band=88.12
-ktest.aspace_harvest_all_accessed pages=32 cpus=4 band=54.42
-ktest.aspace_harvest_none_accessed pages=32 cpus=4 band=62.61
+ktest.aspace_harvest_all_accessed pages=32 va=congruent cpus=4 band=8.00
+ktest.aspace_harvest_all_accessed pages=32 va=offset cpus=4 band=5.88
+ktest.aspace_harvest_none_accessed pages=32 va=congruent cpus=4 band=3.07
+ktest.aspace_harvest_none_accessed pages=32 va=offset cpus=4 band=5.10
 ktest.cap_create_delete cpus=4 band=1.15
 ktest.cap_info_lookup cpus=4 band=36.52
 ktest.context_switch_pair cpus=4 band=71.15
@@ -47,8 +49,11 @@ ktest.ipc_round_trip words=16 cpus=4 band=0.94
 ktest.ipc_round_trip words=6 cpus=4 band=1.52
 ktest.ipc_round_trip words=64 cpus=4 band=1.34
 ktest.ipc_round_trip words=7 cpus=4 band=1.12
+ktest.large_leaf_promote promote=no cpus=4 band=6.53
+ktest.large_leaf_promote promote=yes cpus=4 band=59.71
 ktest.mem_map_unmap cpus=4 band=19.34
-ktest.mem_protect_pair cpus=4 band=21.15
+ktest.mem_protect_pair va=congruent cpus=4 band=2.23
+ktest.mem_protect_pair va=offset cpus=4 band=5.08
 ktest.notification_cross_cpu cpus=4 band=91.33
 ktest.notification_roundtrip cpus=4 band=3.08
 ktest.null_syscall_roundtrip cpus=4 band=2.74
@@ -59,10 +64,18 @@ ktest.tlb_reach pages=16 cpus=4 band=0.28
 ktest.tlb_reach pages=256 cpus=4 band=69.68
 ktest.tlb_reach pages=4096 cpus=4 band=42.03
 ktest.tlb_reach pages=64 cpus=4 band=0.28
+ktest.tlb_reach_leaf leaf=2m pages=1024 cpus=4 band=28.04
+ktest.tlb_reach_leaf leaf=2m pages=4096 cpus=4 band=144.85
+ktest.tlb_reach_leaf leaf=4k pages=1024 cpus=4 band=8.47
+ktest.tlb_reach_leaf leaf=4k pages=4096 cpus=4 band=78.65
 ktest.tlb_shootdown_concurrent op=map cpus=4 band=39.37
 ktest.tlb_shootdown_concurrent op=unmap cpus=4 band=90.79
 ktest.tlb_shootdown_unmap cpus=4 band=12.83
 ktest.wait_set_cycle cpus=4 band=1.18
+ubench.cap_lookup threads=1 slots=distinct cpus=4 band=12.76
+ubench.cap_lookup threads=1 slots=shared cpus=4 band=38.46
+ubench.cap_lookup threads=4 slots=distinct cpus=4 band=78.25
+ubench.cap_lookup threads=4 slots=shared cpus=4 band=50.12
 ubench.console_write bytes=4096 cpus=4 band=47.83
 ubench.console_write bytes=64 cpus=4 band=51.23
 ubench.cow_fault threads=1 cpus=4 band=54.71

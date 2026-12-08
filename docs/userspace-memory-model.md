@@ -213,6 +213,11 @@ the process via the page-reservation allocator inside `std::sys::seraph`.
   from the pool, when the cache is empty, takes its run with no alignment
   preference ([memmgr Memory
   Pool § Per-CPU caches](../services/memmgr/docs/memory-pool.md#per-cpu-caches)).
+  A 2 MiB-aligned window lying whole in a region is backed from one 2 MiB-aligned
+  run when its first fault comes at `NORMAL` with no chunk of it backed, and
+  the kernel maps it as one large leaf once its process has faulted every chunk
+  of it ([memmgr Memory Pool § Superpage
+  windows](../services/memmgr/docs/memory-pool.md#superpage-windows)).
   A guarded stack aligns its usable base, above its guard. The arena takes
   the lowest aligned fit; the head of the run it skips stays free for a later
   reservation, so the run table's bound holds. Foreign Memory caps keep page-granular

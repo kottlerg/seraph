@@ -635,6 +635,7 @@ pub fn sys_cap_create_aspace(tf: UserFrame) -> Result<u64, SyscallError>
                 address_space: aspace_ptr,
                 pt_growth_budget_bytes: AtomicU64::new(0),
                 pt_pool: PagePool::new(),
+                demote_head_phys: AtomicU64::new(0),
                 deferred_next: core::ptr::null_mut(),
             },
         );

@@ -84,7 +84,9 @@ pub const fn fill_path(state: ChunkState, backed: u16, mask: u16) -> FillPath
     }
     match state
     {
-        ChunkState::Unbacked | ChunkState::Resident => FillPath::Back,
+        // A reserved chunk's run goes back to the pool before the fill backs
+        // the chunk, as it does before any path but the chunk's own fault.
+        ChunkState::Unbacked | ChunkState::Reserved | ChunkState::Resident => FillPath::Back,
         ChunkState::Evicting
         | ChunkState::Compressed
         | ChunkState::Raw

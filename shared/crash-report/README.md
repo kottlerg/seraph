@@ -26,6 +26,7 @@ crash-report/
 | Item | Purpose |
 |---|---|
 | `Report` | One report as crashd fills it; `Report::emit` hands each line of its block to a sink, the end marker counting the field lines. |
+| `BlockLines` | A block's lines and how many the log has taken: `send_until_refused` sends them until the first the log does not take, and `owed` returns that one and the rest, which crashd sends after the decline. |
 | `parse(log)` | Every block in a log, by its begin marker, each a `Block`; a field line joins the open block whose id it carries, and a repeated line counts once. |
 | `Block` | One block read back: `get`, `hex`, `frames`, `is_complete`, and `check`, which returns the first `Defect` against the fields the block's kind, thread, and status require. |
 | `walk::scan` | The aligned stack words inside the image's text, in stack order, up to a limit. |

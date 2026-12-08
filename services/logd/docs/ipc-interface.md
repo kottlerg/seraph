@@ -809,8 +809,12 @@ neither are the kernel's records nor logd's own lines. The refusal allocates not
 and calls nothing, so a sender that resends at once costs logd a receive and a reply. The log
 library sleeps the hint and sends the message again while its call bound has room, and
 drops it, counted, past that; a process that has set `set_no_wait` (procmgr) drops it at once
-([shared/log/README.md](../../../shared/log/README.md)). The window is a pace, not a capacity: the
-history's bounds (§ History) do not depend on it.
+([shared/log/README.md](../../../shared/log/README.md)). A line sent through
+`std::os::seraph::log::emit_line` is handed back to its sender instead, uncounted, for the sender to
+send again: crashd's report blocks reach the history whole so, short of a line crashd sends after
+the decline that logd does not take within that call's bound
+([crashd block format](../../crashd/docs/block-format.md#delivery) § Delivery). The window is a
+pace, not a capacity: the history's bounds (§ History) do not depend on it.
 
 ## Flush barrier
 

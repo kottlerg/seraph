@@ -144,15 +144,15 @@ impl Window<'_>
         self.va
     }
 
-    /// Map `pages` pages of the Memory cap `cap`, from its page 0, read-only
-    /// at page `first` of the window. Draws nothing from memmgr's page-table
+    /// Map `pages` pages of the Memory cap `cap`, from its page `offset`,
+    /// read-only at page `first` of the window. Draws nothing from memmgr's page-table
     /// pool, so it needs no G. A map that fails leaves none of its pages
     /// mapped.
     ///
     /// # Errors
     /// The kernel's error code, or `InvalidArgument` for pages past the
     /// window.
-    pub(crate) fn map(&mut self, cap: u64, first: u64, pages: u64) -> Result<(), i64>
+    pub(crate) fn map(&mut self, cap: u64, offset: u64, first: u64, pages: u64) -> Result<(), i64>
     {
         if first.saturating_add(pages) > WINDOW_PAGES
         {
@@ -166,7 +166,7 @@ impl Window<'_>
         // SAFETY: the span lies in this thread's window, memmgr's own VA where
         // no image, stack or IPC page lies, and which only this borrow
         // reaches.
-        let mapped = unsafe { syscall::mem_map(cap, self_aspace(), va, 0, pages, MAP_READ) };
+        let mapped = unsafe { syscall::mem_map(cap, self_aspace(), va, offset, pages, MAP_READ) };
         if mapped.is_err()
         {
             // SAFETY: as above.
@@ -183,7 +183,7 @@ impl Window<'_>
         let mut at: u64 = 0;
         for run in runs
         {
-            if self.map(run.cap_slot, at, run.page_count).is_err()
+            if self.map(run.cap_slot, 0, at, run.page_count).is_err()
             {
                 self.unmap(WINDOW_PAGES);
                 return None;

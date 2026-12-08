@@ -256,12 +256,17 @@ pub fn logd_reserve_phase(caps: &Caps)
     require_reserve(flags, phase, "the running");
     let mut creates = super::critical_creates::Checks::prepare(phase);
     let mut killed_us = 0;
-    super::oom::critical_window(caps, phase, RESERVE_HOLD, || {
-        killed_us = super::oom::elapsed_us();
-        fault_main(&threads, phase);
-        creates.creates();
-        creates.fault_worker();
-    });
+    super::oom::critical_window(
+        caps,
+        phase,
+        super::oom::WindowEnd::Hold(RESERVE_HOLD),
+        || {
+            killed_us = super::oom::elapsed_us();
+            fault_main(&threads, phase);
+            creates.creates();
+            creates.fault_worker();
+        },
+    );
     // The level has fallen, so memhog has been stopped by now.
     let fallen_us = super::oom::elapsed_us();
     for cap in threads

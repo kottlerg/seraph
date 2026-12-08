@@ -116,6 +116,14 @@ Allocation Contract").
   own on procmgr's `MAKE_PRIVATE` (see
   [`docs/memory-pool.md`](docs/memory-pool.md#memory-objects) § Memory objects and
   [`docs/ipc-interface.md`](docs/ipc-interface.md) § Labels 27 to 29 and § Label 30).
+- **Superpage windows** — back a 2 MiB-aligned window of a demand region its
+  process fills while memory is plentiful from one 2 MiB-aligned run, reserving
+  the window's chunks on that run at its first fault, so the kernel maps the
+  window as one large leaf; release every reservation before a selection fails
+  and below `NORMAL`, split a warm window's large leaf in the clock's harvests
+  so its cold chunks are evicted, and make a split window one large leaf again
+  once the level has held at `NORMAL` (see
+  [`docs/memory-pool.md`](docs/memory-pool.md#superpage-windows) § Superpage windows).
 - **Coalescing** — fold adjacent free pages back into larger contiguous
   Memory caps via reverse-`memory_split`, sustaining the success rate of
   `REQUIRE_CONTIGUOUS` requests as the pool fragments. Each run merges with
@@ -260,6 +268,8 @@ The remaining constants are tuning values that bound no capacity:
 | `DEFERRED_RECHECK_BATCH` | 64 runs | Deferred runs one recheck checks; a run not pooled goes to the back |
 | `DEFERRED_RECHECK_WINDOWS` | 256 windows | Mapping-count windows one recheck spends; the run that crosses the budget is still read whole |
 | `PROCESS_INDEX_VA`..`PROCESS_INDEX_END` | 1 GiB | Bucket-array window; past it chains lengthen |
+| `RELEASE_WINDOWS` | 8 windows | Superpage windows whose reserved runs a short selection releases before it selects again, and a turn's tail below `NORMAL` releases ([`docs/memory-pool.md`](docs/memory-pool.md) § Superpage windows) |
+| `REPROMOTE_HOLD_US`, `REPROMOTE_SLICE_STEPS`, `REPROMOTE_SLICE_WINDOWS` | 1 s, 256 steps, 4 windows | The time with no slice of the clock, the level at `NORMAL`, before memmgr protects split superpage windows back to one large leaf; and a re-promotion slice's steps and protects ([`docs/memory-pool.md`](docs/memory-pool.md) § Superpage windows, Re-promotion) |
 | `SYSTEM_RESERVE_DIVISOR` | 64 | The system reserve is `pool_total / 64` free pages, which only a reserve budget node's charge may take; the pressure level is `CRITICAL` at or below the growth floor, the reserve and, while chunks are swapped, the restore headroom ([`docs/memory-pool.md`](docs/memory-pool.md) § Eviction) |
 | `WEIGHT_MIN`, `WEIGHT_DEFAULT`, `WEIGHT_MAX` | 1, 100, 10000 | The weights `NODE_SET_RECLAIM` takes, and that of a node none was set on: the eviction clock reclaims from a node in inverse proportion to its weight ([`docs/memory-pool.md`](docs/memory-pool.md) § Distribution policy, Floors and weights) |
 | `PRESSURE_LOW_DIVISOR` | 16 | The pressure level is `LOW` below `pool_total / 16` free pages outside `promised` ([`docs/memory-pool.md`](docs/memory-pool.md) § Memory pressure) |

@@ -511,7 +511,7 @@ pub(super) struct Hog
     /// Each grant's cap, region id and pages.
     grants: Vec<(u64, u64, u64)>,
     /// Pages held.
-    pages: u64,
+    pub(super) pages: u64,
     peaks: Peaks,
     /// The label and first three words of memmgr's last refusal of a grant,
     /// or [`HOLD_REFUSED`] and svctest's general headroom.

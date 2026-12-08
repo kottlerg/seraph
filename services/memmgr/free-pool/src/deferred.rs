@@ -49,7 +49,8 @@ fn deferred_of<S: SlotStore>(arena: &Arena<S>, idx: NodeIdx) -> Option<DeferredR
         | Node::Cells(_)
         | Node::Badge(_)
         | Node::Owned(_)
-        | Node::Holder(_) => None,
+        | Node::Holder(_)
+        | Node::Reserve(_) => None,
     }
 }
 

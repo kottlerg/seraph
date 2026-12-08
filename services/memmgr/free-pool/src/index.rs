@@ -84,6 +84,7 @@ pub const fn key_of(node: &Node) -> Option<u64>
         | Node::Badge(_)
         | Node::Owned(_)
         | Node::Holder(_)
+        | Node::Reserve(_)
         | Node::Run(_)
         | Node::Pooled(_)
         | Node::Deferred(_)

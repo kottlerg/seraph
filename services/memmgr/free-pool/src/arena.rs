@@ -58,7 +58,16 @@ pub struct FrameDesc
     /// where its holder's frames are: the budget node of its record, of its
     /// region's record or of its memory object.
     pub charge: NodeIdx,
+    /// [`OWN_CAP`] for a frame whose cap covers its pages alone; else the
+    /// slot of the record of its superpage window ([`Node::Reserve`]), whose
+    /// run `W` the cap `cap_slot` is, the frame being one whole chunk of the
+    /// window at its offset in `W` ([`FrameDesc::cap_offset`];
+    /// `services/memmgr/docs/memory-pool.md` § Superpage windows).
+    pub window: u32,
 }
+
+/// [`FrameDesc::window`] of a frame on a cap of its own.
+pub const OWN_CAP: u32 = u32::MAX;
 
 impl FrameDesc
 {
@@ -70,7 +79,42 @@ impl FrameDesc
         va: 0,
         region_id: NO_REGION_ID,
         charge: NODE_NULL,
+        window: OWN_CAP,
     };
+
+    /// Whether the frame lies on its superpage window's run.
+    #[must_use]
+    pub const fn in_window(&self) -> bool
+    {
+        self.window != OWN_CAP
+    }
+
+    /// The offset in pages of the frame's first page in its cap: `0` for a
+    /// frame on a cap of its own. A frame on its window's run `W` backs one
+    /// whole chunk of a window at a [`crate::SUPERPAGE_BYTES`]-aligned
+    /// address, and `W` lies at an aligned physical address, so its offset
+    /// in `W` is its address's in the window.
+    #[must_use]
+    pub fn cap_offset(&self) -> u64
+    {
+        if self.in_window()
+        {
+            (self.va % crate::SUPERPAGE_BYTES) / crate::PAGE_SIZE
+        }
+        else
+        {
+            0
+        }
+    }
+
+    /// The slot of the record of the superpage window whose run the frame
+    /// lies on ([`FrameDesc::window`]); `None` for a frame on a cap of its
+    /// own.
+    #[must_use]
+    pub fn window_record(&self) -> Option<NodeIdx>
+    {
+        self.in_window().then_some(NodeIdx::from(self.window))
+    }
 }
 
 impl Default for FrameDesc
@@ -582,7 +626,8 @@ pub struct RegionNode
     va_base: u64,
     len: u64,
     /// The region's `prot` in the bits of [`REGION_PROT_MASK`],
-    /// [`REGION_NO_EVICT`] for [`Evict::Never`], the region's isolation score
+    /// [`REGION_NO_EVICT`] for [`Evict::Never`], [`REGION_UNREGISTERING`] and
+    /// [`REGION_WINDOWED`] as their methods say, the region's isolation score
     /// in the bits of [`REGION_SCORE_MASK`], and the node's level in the region
     /// tree from [`REGION_LEVEL_SHIFT`].
     attrs: u64,
@@ -605,6 +650,10 @@ const REGION_NO_EVICT: u64 = 1 << 32;
 /// ([`RegionNode::unregistering`]).
 const REGION_UNREGISTERING: u64 = 1 << 33;
 
+/// The bit of a region node's attribute word set once a superpage window has
+/// opened in the region ([`RegionNode::windowed`]).
+const REGION_WINDOWED: u64 = 1 << 34;
+
 /// The bits of a region node's attribute word that hold the region's isolation
 /// score ([`RegionNode::fault_score`]), at most [`SPARSE_SCORE`].
 const REGION_SCORE_MASK: u64 = 0xF << REGION_SCORE_SHIFT;
@@ -619,15 +668,19 @@ const REGION_SCORE_SHIFT: u32 = 40;
 const REGION_LEVEL_SHIFT: u32 = 56;
 
 // Every protection bit a region takes, the eviction bit, the unregistering
-// bit and the score's bits lie below the level, each apart from the others,
-// and the score's bits hold every score.
+// bit, the windowed bit and the score's bits lie below the level, each apart
+// from the others, and the score's bits hold every score.
 const _: () = assert!(
     (MAP_READ | MAP_WRITABLE | MAP_EXECUTABLE) & !REGION_PROT_MASK == 0
         && REGION_NO_EVICT & REGION_PROT_MASK == 0
         && REGION_UNREGISTERING & (REGION_PROT_MASK | REGION_NO_EVICT) == 0
-        && REGION_SCORE_MASK & (REGION_PROT_MASK | REGION_NO_EVICT | REGION_UNREGISTERING) == 0
+        && REGION_WINDOWED & (REGION_PROT_MASK | REGION_NO_EVICT | REGION_UNREGISTERING) == 0
+        && REGION_SCORE_MASK
+            & (REGION_PROT_MASK | REGION_NO_EVICT | REGION_UNREGISTERING | REGION_WINDOWED)
+            == 0
         && REGION_NO_EVICT < 1 << REGION_LEVEL_SHIFT
         && REGION_UNREGISTERING < 1 << REGION_LEVEL_SHIFT
+        && REGION_WINDOWED < 1 << REGION_LEVEL_SHIFT
         && REGION_SCORE_MASK < 1 << REGION_LEVEL_SHIFT
         && REGION_SCORE_MASK >> REGION_SCORE_SHIFT == 0xF
         && SPARSE_SCORE <= 0xF
@@ -693,6 +746,26 @@ impl RegionNode
     pub const fn mark_unregistering(&mut self)
     {
         self.attrs |= REGION_UNREGISTERING;
+    }
+
+    /// Whether a superpage window has opened in the region at any time
+    /// (`services/memmgr/docs/memory-pool.md` § Superpage windows): a region
+    /// where none has holds no reserved chunk, so a fault's retry there reads
+    /// no chunk entry again to learn whether its chunk is reserved. The bit is never
+    /// cleared, and every writer of the node writes it whole from a copy read
+    /// in the same hold of the ledger lock ([`Self::fault_score`]), so it
+    /// holds for as long as the node does.
+    #[must_use]
+    pub const fn windowed(&self) -> bool
+    {
+        self.attrs & REGION_WINDOWED != 0
+    }
+
+    /// Mark the region as one a superpage window has opened in
+    /// ([`Self::windowed`]).
+    pub const fn mark_windowed(&mut self)
+    {
+        self.attrs |= REGION_WINDOWED;
     }
 
     /// The region's isolation score: the demand faults with no backed
@@ -918,6 +991,7 @@ const _: () = assert!(size_of::<BadgeLink>() <= size_of::<ProcessRecord>());
 const _: () = assert!(size_of::<PooledRun>() <= size_of::<ProcessRecord>());
 const _: () = assert!(size_of::<CacheNode>() <= size_of::<ProcessRecord>());
 const _: () = assert!(size_of::<BudgetCells>() <= size_of::<ProcessRecord>());
+const _: () = assert!(size_of::<ReserveNode>() <= size_of::<ProcessRecord>());
 
 /// A receive thread's cache of free demand-chunk runs
 /// (`services/memmgr/docs/memory-pool.md` § Per-CPU caches): its runs, each
@@ -932,6 +1006,53 @@ pub struct CacheNode
     pub runs: NodeIdx,
     /// Runs on the cache.
     pub count: u32,
+}
+
+/// A superpage window open on one aligned run, `W`
+/// (`services/memmgr/docs/memory-pool.md` § Superpage windows): its region,
+/// its first chunk, `W`'s cap and physical base, and which of its chunks no
+/// frame record holds on `W`. The record lives exactly as long as `W` is
+/// memmgr's: from the fault that opens the window until `W` goes back to the
+/// pool whole or a demotion splits every chunk off it
+/// ([`crate::Ledger::demote_window`]). A reserved chunk's entry
+/// ([`crate::chunk::ChunkState::Reserved`]) names this slot, and so does
+/// the frame record of a chunk held on `W` ([`FrameDesc::window`]). A
+/// record with a chunk reserved in `W` is chained
+/// through its own slot's `next` link from the free pool
+/// ([`crate::FreePool`]), oldest first, `prev` linking back, so a release
+/// reaches it and unlinks it in one step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReserveNode
+{
+    /// The region slot of the window.
+    pub reg: NodeIdx,
+    /// The index in its region of the window's first chunk.
+    pub first: u64,
+    /// The cap of `W`.
+    pub cap_slot: u64,
+    /// The physical base of `W`, a multiple of [`crate::SUPERPAGE_BYTES`].
+    pub phys_base: u64,
+    /// The window's reserved chunks ([`crate::chunk::ChunkState::Reserved`]),
+    /// bit `i` for its chunk `i`, whose parts of `W` no frame record holds:
+    /// their pages are the window's in the pool's reserved pages.
+    pub free: u32,
+    /// The number of chunks whose parts of `W` a frame record holds
+    /// ([`FrameDesc::window`]). A chunk of the window that `W` covers,
+    /// neither reserved nor held, is a part no owner holds, which goes back
+    /// to the pool with `W` or at its window's demotion.
+    pub held: u8,
+    /// The chunks of the window, from its first, that `W` still covers:
+    /// [`crate::SUPERPAGE_CHUNKS`] until a demotion splits the chunks above
+    /// off ([`crate::Ledger::demote_window`]).
+    pub span: u8,
+    /// The record is on the pool's chain, which holds the records of windows
+    /// with a reserved chunk. A record whose last reserved chunk a shared
+    /// fault took stays on it until an exclusive hold prunes it
+    /// ([`crate::FreePool::prune_filled`]).
+    pub chained: bool,
+    /// The record before this one on the chain; [`NODE_NULL`] for the first
+    /// and for a record off the chain.
+    pub prev: NodeIdx,
 }
 
 /// Where a write stands ([`DiskNode`]).
@@ -1031,6 +1152,8 @@ pub enum Node
     Grant(GrantLink),
     /// A receive thread's cache of free demand-chunk runs.
     Cache(CacheNode),
+    /// A superpage window whose chunks are reserved.
+    Reserve(ReserveNode),
     /// A process's node of the record tree.
     Badge(BadgeLink),
     /// A node handle state's or memory object's link on its owner's list of
@@ -1936,6 +2059,7 @@ mod tests
             va: 0,
             region_id: 0,
             charge: NODE_NULL,
+            window: OWN_CAP,
         })
     }
 

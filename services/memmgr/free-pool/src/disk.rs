@@ -489,7 +489,7 @@ pub const fn fault_path(entry: &ChunkEntry, registered: Registered) -> FaultPath
 {
     match entry.state()
     {
-        ChunkState::Unbacked | ChunkState::Resident => FaultPath::Back,
+        ChunkState::Unbacked | ChunkState::Reserved | ChunkState::Resident => FaultPath::Back,
         ChunkState::Evicting | ChunkState::Raw => FaultPath::Remap,
         ChunkState::Writing if entry.is_raw() => FaultPath::Remap,
         ChunkState::Compressed | ChunkState::Writing => FaultPath::RestoreFromStore,
@@ -532,7 +532,10 @@ pub const fn resident_path(entry: &ChunkEntry, wants: Registered) -> ResidentPat
 {
     match entry.state()
     {
-        ChunkState::Unbacked | ChunkState::Resident | ChunkState::Restoring => ResidentPath::Skip,
+        ChunkState::Unbacked
+        | ChunkState::Reserved
+        | ChunkState::Resident
+        | ChunkState::Restoring => ResidentPath::Skip,
         ChunkState::Evicting | ChunkState::Compressed | ChunkState::Raw | ChunkState::Writing =>
         {
             ResidentPath::Restore
@@ -578,7 +581,7 @@ pub const fn capture_source(entry: &ChunkEntry, wants: Registered) -> CaptureSou
 {
     match entry.state()
     {
-        ChunkState::Unbacked => CaptureSource::Skip,
+        ChunkState::Unbacked | ChunkState::Reserved => CaptureSource::Skip,
         ChunkState::Resident | ChunkState::Evicting | ChunkState::Raw => CaptureSource::Runs,
         ChunkState::Writing if entry.is_raw() => CaptureSource::Runs,
         // A capture holds the stripe of the process it reads, as every

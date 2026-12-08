@@ -51,7 +51,7 @@ pub mod window;
 pub use arena::{
     Arena, ArenaLayout, Attachment, BadgeLink, Commitment, DeferredRun, DiskNode, DiskState,
     FrameDesc, GrantLink, HolderLink, MemObject, NO_REGION_ID, NODE_NULL, Node, NodeHandle,
-    NodeIdx, OBJECT_MAX_ATTACHMENTS, ProcessCaps, ProcessRecord, RegionIds, RegionNode,
+    NodeIdx, OBJECT_MAX_ATTACHMENTS, OWN_CAP, ProcessCaps, ProcessRecord, RegionIds, RegionNode,
     SLOT_CACHE_LEVELS, SLOT_CACHE_MARK, SLOT_CACHE_SLOTS, SLOTS_PER_PAGE, Share, SlotCache,
     SlotStore, ZERO_FRAME_SPAN, ZeroFrame,
 };
@@ -70,8 +70,8 @@ pub use fill::{FILL_CHUNKS, FillChunk, FillPath, fill_chunks, fill_path};
 pub use index::{BUCKETS_PER_PAGE, ProcessIndex, WordStore, grant_key, key_of};
 pub use ledger::{
     BackError, ClockHand, Commit, Escalate, Finds, GRANT_RUN_SLOTS, HANDLE_SLOTS, Ledger,
-    Membership, NO_LEND_VISITS, NoLendStep, PROCESS_SLOTS, RegionError, ResizeError,
-    SUB_NODE_SLOTS, SWEEP_SPAN_CHUNKS, SealError, SectionState, SwapError, Teardown,
+    Membership, NO_LEND_VISITS, NoLendStep, PROCESS_SLOTS, Promotable, RegionError, ResizeError,
+    SUB_NODE_SLOTS, SWEEP_SPAN_CHUNKS, SealError, SectionState, Superpages, SwapError, Teardown,
     TeardownBudget, Victim, region_slots,
 };
 pub use pool::{
@@ -99,6 +99,29 @@ pub const DEMAND_CHUNK_PAGES: u32 = 16;
 
 /// Bytes of one demand chunk.
 pub const CHUNK_BYTES: u64 = DEMAND_CHUNK_PAGES as u64 * PAGE_SIZE;
+
+/// Pages of one superpage window: the 2 MiB span, aligned in its virtual
+/// address, that the kernel maps with one large leaf once every page of it
+/// is mapped from one physically contiguous run at an address congruent with
+/// it (core/kernel/docs/memory-internals.md). The window's chunks are
+/// reserved from one such run on its first fault
+/// (services/memmgr/docs/memory-pool.md § Superpage windows).
+pub const SUPERPAGE_PAGES: u32 = 512;
+
+/// Chunks of one superpage window.
+pub const SUPERPAGE_CHUNKS: u32 = SUPERPAGE_PAGES / DEMAND_CHUNK_PAGES;
+
+/// [`SUPERPAGE_CHUNKS`] as the byte a window's record keeps the chunks its
+/// run covers in ([`arena::ReserveNode::span`]).
+pub const SUPERPAGE_SPAN: u8 = 32;
+const _: () = assert!(SUPERPAGE_SPAN as u32 == SUPERPAGE_CHUNKS);
+
+/// Bytes of one superpage window.
+pub const SUPERPAGE_BYTES: u64 = SUPERPAGE_PAGES as u64 * PAGE_SIZE;
+
+// Hard size budget: a window record's mask holds one bit per chunk of a
+// superpage window.
+const _: () = assert!(SUPERPAGE_CHUNKS <= u32::BITS);
 
 /// Chunks one `UNREGISTER_REGION`, `SHRINK_REGION` or `DISCARD_RANGE` call
 /// unmaps and cuts at most (services/memmgr/docs/ipc-interface.md § Labels 9,
@@ -215,6 +238,18 @@ pub const fn chunk_index(region: &DemandRegion, page_base: u64) -> u64
     // page_base >= region.va_base: the caller found the page in the region,
     // and va_base is page-aligned, so the page cannot precede it.
     page_base.saturating_sub(region.va_base) / CHUNK_BYTES
+}
+
+/// Whether the chunks of `region` tile its superpage windows: its base lies on
+/// a chunk boundary, so each [`SUPERPAGE_BYTES`]-aligned window in it starts a
+/// chunk and holds [`SUPERPAGE_CHUNKS`] whole chunks of its own. Only such a
+/// region's windows are reserved, cut a fault's span, or count as filled
+/// (`services/memmgr/docs/memory-pool.md` § Superpage windows); a region at
+/// any other page-aligned base has chunks that straddle its windows.
+#[must_use]
+pub const fn chunks_tile_windows(region: &DemandRegion) -> bool
+{
+    region.va_base.is_multiple_of(CHUNK_BYTES)
 }
 
 /// The contiguous chunk of `region` that backs a fault at `page_base`: the

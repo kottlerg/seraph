@@ -37,12 +37,39 @@ CRASH-END id=<id> lines=<count>
 - The end marker closes the block; `count` is the number of field lines. A block whose end marker
   is missing, or whose count is not the number of field lines read, is incomplete. A field line
   that repeats one already read, key and value alike, is read once: crashd writes a line again
-  when its call deadline ended its first write, which may have landed.
+  when the call of its first write failed, which may have landed ([Delivery](#delivery)).
 
 The `id` is drawn from the kernel's entropy per block (from the time since crashd started when the
 draw fails, which still tells a boot's blocks apart). crashd also gives it as the reason of the
 decline that ends the thread, so the kernel's `fault unhandled: tid=<n> handler declined,
 reason=<id>` line on the serial console belongs to the block with that `id`.
+
+---
+
+## Delivery
+
+crashd sends a block's lines to logd in order, one log line each, and logd keeps them in its history
+in the order it takes them, among other senders' lines ([logd IPC
+interface](../../logd/docs/ipc-interface.md#history) § History). Within a report's bound crashd
+stops at the first line logd does not take: one logd refused past crashd's window with less of the
+bound left than the wait for room, or one whose call failed. That line and the rest follow the
+decline ([operation.md](operation.md) § Bounds). logd so takes every line of a block, in order, the
+end marker after every field line it counts; a line whose failed call had landed arrives twice and
+is read once.
+
+A sink gets of that what logd's sink contract gives it ([logd sinks](../../logd/docs/sinks.md#pace)
+§ Pace). A `hold` sink that shows notice, serial by default, writes every line of the block, unless
+it stalls, when the history may drop lines it has not written, which the sink counts on its drop
+line. A `skip` sink writes the lines the history still holds when its cursor reaches them and counts
+the others. No sink is required: a block is delivered to the sinks configured, whichever they are.
+
+A block lacks a line, and so reads incomplete, in these cases alone: a sink dropped it, counted as
+above; logd's instance died holding it unwritten ([logd IPC
+interface](../../logd/docs/ipc-interface.md#lines-lost-by-decision) § Lines lost by decision);
+crashd died before sending it; or logd did not take a line crashd sends after the decline within a
+log call's own bound, 5 s (`LOG_CALL_TIMEOUT_MS`, [shared/log](../../../shared/log/README.md)): it
+did not answer, or it refused the line past crashd's window for that long, a drop crashd's log
+library reports as `log: <n> lines dropped`.
 
 ---
 

@@ -988,9 +988,10 @@ Writing reports to disk is not the crash service's: the report persists through 
 logdisk ([services/logdisk/README.md](../services/logdisk/README.md)), so the report does not wait
 on the filesystem; its persistence through a network sink is design intent (#1499; not yet
 implemented).
-A core of the dead process is the crash service's: after the log report and before the decline,
-when the `CORE_DUMP` entry of its recipe's environment names the process (`no`, the default,
-names none), it stops the process's other threads, reads their registers and extended state and
+A core of the dead process is the crash service's: after the log report, or the lines of it logd
+took within the report's bound, the rest following the decline, and before the decline, when the
+`CORE_DUMP` entry of its recipe's environment names the process (`no`, the default, names none),
+it stops the process's other threads, reads their registers and extended state and
 the mapped pages, and writes an ELF core that host `gdb` reads to `/crash` on the root
 filesystem, under a bound of its own and within a per-core and a directory byte budget, the oldest
 core deleted first ([crashd Operation § Core Dump](../services/crashd/docs/operation.md#core-dump),

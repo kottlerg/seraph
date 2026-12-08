@@ -35,9 +35,9 @@ use std::time::{Duration, Instant};
 
 use core_file::notes::Cause;
 use core_file::policy::Policy;
-use crash_report::{Access, Fault, Image, Report, Status, Thread};
+use crash_report::{Access, BlockLines, Fault, Image, Report, Status, Thread};
 use ipc::serve::{Reply, next_request};
-use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
+use ipc::{IpcMessage, procmgr_errors, procmgr_labels, stream_labels};
 use syscall_abi::{
     FAULT_FORWARD_REASON_WORD, FAULT_KIND_VM, FAULT_LABEL, FAULT_REPLY_KILL, MAX_THREAD_MEM_COPY,
     PAGE_SIZE, SyscallError,
@@ -485,10 +485,14 @@ enum Dump
 /// until procmgr has torn the process down ([`await_teardown`]) before
 /// logging anything more. The block and the dump's line are logged before the
 /// decline, so the kernel's serial diagnostic of the kill, which the decline triggers,
-/// does not land among them. A report that passes its deadline ends there:
-/// the thread is declined at once, with no dump, and the block's remaining
-/// lines follow, when nothing can wait on the faulting thread any more. The
-/// decline goes through `slot` and is sent at once, before that wait.
+/// does not land among them. The block's logging stops at the first line the
+/// log does not take within the deadline: its call failed, or logd refused it
+/// past crashd's window with less of the deadline left than the wait for room.
+/// That line and the ones after it follow the teardown wait, when nothing can
+/// wait on the faulting thread any more, so the block reaches the log whole. A
+/// report that passes its deadline ends there: the thread is declined at once,
+/// with no dump. The decline goes through `slot` and is sent at once, before
+/// the teardown wait.
 fn handle_fault(
     msg: &IpcMessage,
     policy: &Policy,
@@ -502,39 +506,33 @@ fn handle_fault(
     let ip = msg.word(3);
     let (fault, cause) = decode(msg);
     let deadline = deadline_in(FAULT_BOUND);
-    let (gathered, lines, logged, cancelled) =
-        std::os::seraph::with_call_deadline(deadline, || {
-            let gathered = gather(msg.badge, ip, authority, ipc_buf);
-            let report = Report {
-                id,
-                badge: gathered.badge,
-                arch: arch::current::ARCH,
-                thread: gathered.thread,
-                status: gathered.status,
-                fault,
-                ip,
-                image: gathered.image,
-                regs: &gathered.regs,
-                code: &gathered.code,
-                frames: &gathered.frames,
-            };
-            let mut lines: Vec<String> = Vec::new();
-            report.emit(|line| lines.push(line.to_string()));
-            let mut logged = 0usize;
-            for line in &lines
-            {
-                if expired()
-                {
-                    break;
-                }
-                std::os::seraph::log!(notice: "{}", line);
-                // `line` came from `lines`, so `logged` stays at most
-                // `lines.len()`.
-                logged = logged.saturating_add(1);
-            }
-            let cancelled = expired();
-            (gathered, lines, logged, cancelled)
+    let (gathered, lines, cancelled) = std::os::seraph::with_call_deadline(deadline, || {
+        let gathered = gather(msg.badge, ip, authority, ipc_buf);
+        let report = Report {
+            id,
+            badge: gathered.badge,
+            arch: arch::current::ARCH,
+            thread: gathered.thread,
+            status: gathered.status,
+            fault,
+            ip,
+            image: gathered.image,
+            regs: &gathered.regs,
+            code: &gathered.code,
+            frames: &gathered.frames,
+        };
+        let mut lines = BlockLines::of(&report);
+        // The block's logging stops at the first line the log does not
+        // take: its call failed at the deadline, or logd refused it past
+        // crashd's window with less of the deadline left than the wait for
+        // room, so the deadline may not have passed yet. That line and the
+        // rest follow the decline.
+        let _ = lines.send_until_refused(|line| {
+            std::os::seraph::log::emit_line(stream_labels::LEVEL_NOTICE, line)
         });
+        let cancelled = expired();
+        (gathered, lines, cancelled)
+    });
 
     // A dump only after a report that ran within its bound and read the
     // process: a step that ran out waits on something a dump would wait on
@@ -577,17 +575,9 @@ fn handle_fault(
         await_teardown(gathered.badge, authority, ipc_buf);
     }
 
-    // A write the deadline cut short is written again, with the rest; a
-    // reader counts a line written twice once.
-    let resume = if cancelled
-    {
-        logged.saturating_sub(1)
-    }
-    else
-    {
-        lines.len()
-    };
-    for line in lines.iter().skip(resume)
+    // The lines the log did not take within the bound, from the first on; a
+    // reader counts once a line whose failed call had landed.
+    for line in lines.owed()
     {
         std::os::seraph::log!(notice: "{line}");
     }

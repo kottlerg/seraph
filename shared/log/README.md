@@ -37,7 +37,11 @@ serial sink has not written; [logd IPC interface](../../services/logd/docs/ipc-i
 § Hold window) carries a retry hint in `data[0]`: the library sleeps the hint and sends the message
 again within the call's bound, and drops it, counted, past that. A process that called
 `std::os::seraph::log::set_no_wait()` (procmgr does) drops it at once. The count is written as one
-`notice` line, `log: <n> lines dropped`, on a later log call.
+`notice` line, `log: <n> lines dropped`, on a later log call. `emit_line`, which std exposes as
+`std::os::seraph::log::emit_line`, sends one line as one message and returns whether logd took it:
+a line logd refused `WINDOW_FULL` and that is not sent again is handed back uncounted, for a
+sender that owes a run of lines whole and sends the line again, crashd for its report blocks
+([crashd operation](../../services/crashd/docs/operation.md) § Bounds).
 `receiver_restarted`, which std exposes as `std::os::seraph::log::receiver_restarted`, returns
 the process to the long bound when it knows a new receiver has started in place of one that
 stopped receiving: svcmgr calls it once it has restarted logd, before it writes the lines it held
@@ -58,7 +62,7 @@ shared/log/
 ├── Cargo.toml
 ├── README.md
 └── src/
-    └── lib.rs                  # Wire helpers, badged-cap cache, level filter, emit, emit_record
+    └── lib.rs                  # Wire helpers, badged-cap cache, level filter, emit entry points
 ```
 
 ---

@@ -472,3 +472,126 @@ fn the_scan_keeps_aligned_words_inside_text_in_stack_order_up_to_its_limit()
     let two: Vec<u64> = walk::scan(&stack, IMAGE.text_start, IMAGE.text_end, 2).collect();
     assert_eq!(two, [IMAGE.text_start, IMAGE.text_end - 1]);
 }
+
+/// A sender's path to the serial console through logd's hold window and the
+/// log library's resend, as the sender meets them
+/// (services/logd/docs/ipc-interface.md § Hold window; shared/log/README.md):
+/// logd retains a line while fewer than `HOLD_WINDOW` of the sender's lines
+/// are unwritten, and otherwise refuses it with a retry hint, the lines past
+/// the window times the writer's time per line; the library sleeps the hint
+/// and sends the line again when the sleep ends within the call's own bound
+/// and before the thread's call deadline, and otherwise gives the line up.
+/// The serial writer writes one line every `per_line_ms` while it has one,
+/// in the order logd retained them, which `console` holds.
+struct HoldWindow
+{
+    now_ms: u64,
+    per_line_ms: u64,
+    /// The sender's retained lines the writer has not written.
+    unwritten: u64,
+    /// When the writer finishes the oldest unwritten line.
+    written_at_ms: u64,
+    console: String,
+}
+
+impl HoldWindow
+{
+    /// logd's `HOLD_WINDOW`.
+    const WINDOW: u64 = 16;
+    /// The clamp on a retry hint, logd's `SINK_STALL_MS`.
+    const HINT_MAX_MS: u64 = 1000;
+    /// A log call's own bound, the library's `LOG_CALL_TIMEOUT_MS`.
+    const CALL_BOUND_MS: u64 = 5000;
+
+    fn new(now_ms: u64, per_line_ms: u64) -> Self
+    {
+        Self {
+            now_ms,
+            per_line_ms,
+            unwritten: 0,
+            written_at_ms: 0,
+            console: String::new(),
+        }
+    }
+
+    /// Send `line` under the call deadline `deadline_ms`, if any: whether
+    /// logd took it.
+    fn send(&mut self, line: &str, deadline_ms: Option<u64>) -> bool
+    {
+        let first_ms = self.now_ms;
+        loop
+        {
+            if deadline_ms.is_some_and(|d| self.now_ms >= d)
+            {
+                return false;
+            }
+            while self.unwritten > 0 && self.written_at_ms <= self.now_ms
+            {
+                self.unwritten -= 1;
+                self.written_at_ms += self.per_line_ms;
+            }
+            if self.unwritten < Self::WINDOW
+            {
+                if self.unwritten == 0
+                {
+                    self.written_at_ms = self.now_ms + self.per_line_ms;
+                }
+                self.unwritten += 1;
+                writeln!(self.console, "NOTICE [crashd] {line}").unwrap();
+                return true;
+            }
+            let hint = ((self.unwritten + 1 - Self::WINDOW) * self.per_line_ms)
+                .clamp(1, Self::HINT_MAX_MS);
+            let ends_ms = self.now_ms + hint;
+            if ends_ms - first_ms > Self::CALL_BOUND_MS || deadline_ms.is_some_and(|d| ends_ms >= d)
+            {
+                return false;
+            }
+            self.now_ms = ends_ms;
+        }
+    }
+}
+
+// Defect caught: a block line the log refused past crashd's window, whose wait
+// the report's deadline cut short while time was still left on it, neither
+// sent again after the decline nor followed by the rest of the block, so the
+// console shows the block without its end marker or with a field missing; or
+// a later line, the end marker among them, sent ahead of the refused one, so a
+// reader closes the block before the field arrives.
+#[test]
+fn a_block_line_refused_within_the_report_bound_is_sent_after_it_and_the_block_reads_whole()
+{
+    let regs: Vec<u64> = (0..21).collect();
+    let code = [0xc7, 0x04, 0x25, 0, 0, 0, 0];
+    let frames = [
+        0x7f00_0000_1234,
+        0x7f00_0000_2000,
+        0x7f00_0000_3000,
+        0x7f00_0000_4000,
+    ];
+    let report = main_vm_report(&regs, &code, &frames);
+    let mut lines = BlockLines::of(&report);
+    let count = lines.owed().len();
+
+    // The report's bound ends 2000 ms after the fault arrived; the gather
+    // took 1500 ms, and the serial writer takes 40 ms a line, so the window
+    // admits a line every 40 ms once it is full.
+    let deadline_ms = 2000;
+    let mut log = HoldWindow::new(1500, 40);
+    assert!(!lines.send_until_refused(|line| log.send(line, Some(deadline_ms))));
+    // The log refused a line with time left on the deadline: the deadline had
+    // not passed when the report stopped.
+    assert!(log.now_ms < deadline_ms);
+    let owed = lines.owed().len();
+    assert!(owed > 0 && owed < count);
+    assert!(!parse(&log.console)[0].is_complete());
+
+    // After the decline, under no deadline, the owed lines follow in order.
+    log.now_ms = deadline_ms + 10;
+    assert!(lines.send_until_refused(|line| log.send(line, None)));
+
+    let blocks = parse(&log.console);
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].check(), Ok(()));
+    assert_eq!(blocks[0].fields().len() + 2, count);
+}

@@ -276,6 +276,20 @@ enum Pace
     Once,
 }
 
+/// Who answers for a message logd refused [`WINDOW_FULL`] and that was not
+/// sent again ([`Outcome::Dropped`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Owner
+{
+    /// The library: it counts the message's lines ([`DROPPED`]), and the
+    /// next log call reports them ([`drop_notice`]).
+    Library,
+    /// The caller, which is told the message was not taken and sends it
+    /// again itself ([`emit_line`]): not counted, so no notice reports a
+    /// line that still arrives.
+    Caller,
+}
+
 /// What became of a log message ([`deliver`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Outcome
@@ -364,14 +378,15 @@ fn drop_notice(dropped: u64, named: u64) -> IpcMessage
 /// each call bounded ([`bounded_call`]), the process's registered name
 /// ([`REGISTERED_NAME`]) sent again when the receiver answers that it has
 /// lost it, and a message refused [`WINDOW_FULL`] sent again after the
-/// receiver's hint, or dropped and counted ([`DROPPED`]). The count of
-/// earlier drops goes first ([`drop_notice`]), and back to the count when
+/// receiver's hint, or dropped and left to `owner` ([`settle`]). The count
+/// of earlier drops goes first ([`drop_notice`]), and back to the count when
 /// it is not answered. `true` when the message's last call was answered.
 ///
 /// # Safety
 /// `ipc_buf` must be this thread's registered IPC buffer page (the contract
 /// of `ipc::ipc_call`).
-unsafe fn log_call(cap: u64, msg: &IpcMessage, ipc_buf: *mut u64, pace: Pace) -> bool
+unsafe fn log_call(cap: u64, msg: &IpcMessage, ipc_buf: *mut u64, pace: Pace, owner: Owner)
+-> bool
 {
     let pace = if NO_WAIT.load(Ordering::Relaxed)
     {
@@ -392,13 +407,26 @@ unsafe fn log_call(cap: u64, msg: &IpcMessage, ipc_buf: *mut u64, pace: Pace) ->
         }
     }
     // SAFETY: the caller's contract covers `ipc_buf`.
-    match unsafe { log_call_once(cap, msg, ipc_buf, pace) }
+    let outcome = unsafe { log_call_once(cap, msg, ipc_buf, pace) };
+    settle(outcome, owner, msg, &DROPPED)
+}
+
+/// Whether `msg`, whose delivery ended in `outcome`, was answered; a message
+/// dropped at the sender's window is counted in `dropped` ([`DROPPED`]) when
+/// `owner` is the library, and left uncounted to the caller, which sends it
+/// again, otherwise.
+fn settle(outcome: Outcome, owner: Owner, msg: &IpcMessage, dropped: &AtomicU64) -> bool
+{
+    match outcome
     {
         Outcome::Answered => true,
         Outcome::Failed => false,
         Outcome::Dropped =>
         {
-            DROPPED.fetch_add(lines_of(msg), Ordering::Relaxed);
+            if owner == Owner::Library
+            {
+                dropped.fetch_add(lines_of(msg), Ordering::Relaxed);
+            }
             false
         }
     }
@@ -843,7 +871,7 @@ unsafe fn send_bytes(cap: u64, ipc_buf: *mut u64, level: u64, bytes: &[u8], pace
             .build();
         // SAFETY: ipc_buf is non-null (checked above), so the caller's
         // contract makes it this thread's registered IPC buffer page.
-        if !unsafe { log_call(cap, &msg, ipc_buf, pace) }
+        if !unsafe { log_call(cap, &msg, ipc_buf, pace, Owner::Library) }
         {
             return false;
         }
@@ -888,7 +916,7 @@ pub unsafe fn write_record(cap: u64, ipc_buf: *mut u64, level: u64, record: &[u8
         .build();
     // SAFETY: ipc_buf is non-null (checked above), so the caller's contract
     // makes it this thread's registered IPC buffer page.
-    let _ = unsafe { log_call(cap, &msg, ipc_buf, Pace::Resend) };
+    let _ = unsafe { log_call(cap, &msg, ipc_buf, Pace::Resend, Owner::Library) };
 }
 
 /// The record of `message` and `fields`, each field's value formatted with
@@ -1041,6 +1069,67 @@ pub unsafe fn emit(ipc_buf: *mut u64, level: u64, args: core::fmt::Arguments<'_>
     }
     // SAFETY: the caller's contract covers `ipc_buf`.
     unsafe { write_args(cap, ipc_buf, level, args) };
+}
+
+/// The one `STREAM_BYTES` message of the line `line` at `level`, with its
+/// newline and the label bit `named` ([`SENDER_NAMED`] or 0): a line longer
+/// than the message holds, [`CHUNK_SIZE`] bytes with its newline, is cut at
+/// the last character boundary that leaves room for the newline.
+fn line_message(line: &str, level: u64, named: u64) -> IpcMessage
+{
+    let mut end = line.len().min(CHUNK_SIZE.saturating_sub(1));
+    while !line.is_char_boundary(end)
+    {
+        end = end.saturating_sub(1);
+    }
+    let text = line.as_bytes().get(..end).unwrap_or_default();
+    let mut bytes = [0u8; CHUNK_SIZE];
+    for (dst, &src) in bytes.iter_mut().zip(text.iter().chain(b"\n"))
+    {
+        *dst = src;
+    }
+    // `end` is below `CHUNK_SIZE`, so the newline fits.
+    let len = end.saturating_add(1);
+    IpcMessage::builder(stream_label(len, level) | named)
+        .bytes(0, bytes.get(..len).unwrap_or_default())
+        .build()
+}
+
+/// [`emit`] of one line, `line`, as one `STREAM_BYTES` message, reporting
+/// whether the log took it, for a sender that owes a run of lines whole and
+/// sends a line again when it was not taken (crashd's report blocks,
+/// `services/crashd/docs/operation.md` § Bounds).
+///
+/// Returns `false` when the line's call failed, a call unanswered within its
+/// bound or the thread's call deadline among them, after which the receiver
+/// may still hold the line ([`LOG_CALL_TIMEOUT_MS`]); when logd refused it
+/// [`WINDOW_FULL`] and the wait for room would pass the call's bound or the
+/// thread's call deadline; and on a null `ipc_buf`. A line refused so is
+/// handed back, not counted as dropped ([`DROPPED`]): the caller sends it
+/// again, and no notice reports a line that still arrives. Returns `true`
+/// when the call was answered, and when nothing is owed: no cap is installed,
+/// or `level` is more verbose than the process's ([`enabled`]). A line
+/// longer than one message is cut to fit it ([`line_message`]).
+///
+/// # Safety
+/// `ipc_buf` must be null or point to the calling thread's 4 KiB-aligned IPC
+/// buffer page as registered via `syscall::ipc_buffer_set` (the contract of
+/// `ipc::ipc_call`).
+pub unsafe fn emit_line(ipc_buf: *mut u64, level: u64, line: &str) -> bool
+{
+    let cap = ensure_badged_cap(ipc_buf);
+    if cap == 0 || !enabled(level)
+    {
+        return true;
+    }
+    if ipc_buf.is_null()
+    {
+        return false;
+    }
+    let msg = line_message(line, level, named_flag(cap));
+    // SAFETY: ipc_buf is non-null (checked above), so the caller's contract
+    // makes it this thread's registered IPC buffer page.
+    unsafe { log_call(cap, &msg, ipc_buf, Pace::Resend, Owner::Caller) }
 }
 
 /// One-shot emit of a record: build it from `message` and `fields`
@@ -1468,6 +1557,61 @@ mod tests
         let record =
             ipc::log_record::Record::decode(&notice.data_bytes()[..len]).expect("a record");
         assert_eq!(record.message(), b"log: 37 lines dropped");
+    }
+
+    // Defect caught: a line refused past its window whose wait the thread's
+    // call deadline cut short, with time still left on the deadline, reported
+    // as taken, so the caller that owes it does not send it again; or counted
+    // as dropped, so a notice reports the loss of a line the caller still
+    // delivers; or, sent through the library's own path, left uncounted, so
+    // its loss goes unreported.
+    #[test]
+    fn a_refused_line_is_handed_back_to_a_caller_that_owns_it_and_counted_otherwise()
+    {
+        let msg = line_message("CRASH-END id=0123456789abcdef lines=42", LEVEL_NOTICE, 0);
+        let left = Some(Duration::from_millis(9));
+        let outcome = deliver(
+            &msg,
+            || None,
+            |_| Some((WINDOW_FULL, 20)),
+            |hint| may_wait(0, hint, left),
+        );
+        assert_eq!(outcome, Outcome::Dropped);
+
+        let dropped = AtomicU64::new(0);
+        assert!(!settle(outcome, Owner::Caller, &msg, &dropped));
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
+        assert!(!settle(outcome, Owner::Library, &msg, &dropped));
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+        // A failed call is not a drop: the receiver may hold the line.
+        assert!(!settle(Outcome::Failed, Owner::Library, &msg, &dropped));
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+    }
+
+    // Defect caught: a line sent without its newline, so the next line joins
+    // it in the receiver; a line that fits cut; or one cut inside a character.
+    #[test]
+    fn a_line_is_one_message_with_its_newline_cut_to_fit()
+    {
+        let text = |m: &IpcMessage| {
+            let len = usize::try_from((m.label >> 16) & 0xFFFF).unwrap();
+            m.data_bytes()[..len].to_vec()
+        };
+        let short = line_message("frame.7=0x1", LEVEL_NOTICE, SENDER_NAMED);
+        assert_eq!(text(&short), b"frame.7=0x1\n");
+        assert_eq!(short.label & 0xFFFF, STREAM_BYTES);
+        assert_eq!(short.label & SENDER_NAMED, SENDER_NAMED);
+        assert_eq!(ipc::stream_labels::level_of(short.label), LEVEL_NOTICE);
+
+        let long = text(&line_message(&"a".repeat(CHUNK_SIZE), LEVEL_NOTICE, 0));
+        assert_eq!(long.len(), CHUNK_SIZE);
+        assert!(long.ends_with(b"a\n"));
+
+        // A two-byte character across the cut is left out whole.
+        let across = format!("{}\u{e9}", "a".repeat(CHUNK_SIZE - 2));
+        let cut = text(&line_message(&across, LEVEL_NOTICE, 0));
+        assert_eq!(cut.len(), CHUNK_SIZE - 1);
+        assert!(cut.ends_with(b"a\n"));
     }
 
     /// The label of the `STREAM_REGISTER_NAME` message carrying `name`.

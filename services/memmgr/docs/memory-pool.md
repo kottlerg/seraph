@@ -2134,14 +2134,14 @@ attachment. Every copy runs under G, or under the stripe of the process whose at
 object, and an attachment goes only under its process's stripe: its `UNREGISTER_REGION`, or a
 `PROCESS_DIED` call for the process, whose first call ends every lookup of its record
 ([Concurrency](#concurrency)). So no copy is in flight when its object retires, and none reads a
-frame the pool has handed on. Each call copies at least one page and at most the pages asked, and
-the site calls again until they are copied. A copy into a run memmgr has just taken from its pool
-(the write fault, `MAKE_PRIVATE`, `FILL_REGION`) fails only on a defect of memmgr's, and then fails
-the request as its other failures do. A copy into a Memory capability the caller presents
-(`OBJECT_READ`, `CAPTURE_CHUNKS`) the kernel also refuses for the caller's own reasons, a
-capability without the map and write rights, revoked, or a range of it the kernel refuses, and the
-request is answered `OUT_OF_MEMORY_BEST_EFFORT` ([ipc-interface.md](ipc-interface.md) § Label 31,
-§ Label 35). The copies, and the most one request copies:
+frame the pool has handed on. Each copy is one call, which the kernel continues between its batches
+and which returns once every page is copied or fails. A copy into a run memmgr has just taken from
+its pool (the write fault, `MAKE_PRIVATE`, `FILL_REGION`) fails only on a defect of memmgr's, and
+then fails the request as its other failures do. A copy into a Memory capability the caller presents
+(`OBJECT_READ`, `CAPTURE_CHUNKS`) the kernel also refuses for the caller's own reasons, a capability
+without the map and write rights, revoked, or a range of it the kernel refuses, and the request is
+answered `OUT_OF_MEMORY_BEST_EFFORT` ([ipc-interface.md](ipc-interface.md) § Label 31, § Label 35).
+The copies, and the most one request copies:
 
 | Copy | Held | Pages a request |
 |---|---|---|

@@ -1118,7 +1118,11 @@ impl FreePool
         let aligned = if want_pages.is_multiple_of(chunk) && arena.available() > 0
         {
             aligned_in(arena, first).or_else(|| {
-                let idx = wider(self, arena, want_pages.saturating_add(chunk - 1))?;
+                let idx = wider(
+                    self,
+                    arena,
+                    want_pages.saturating_add(chunk.saturating_sub(1)),
+                )?;
                 aligned_in(arena, idx)
             })
         }

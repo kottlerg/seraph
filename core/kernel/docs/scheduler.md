@@ -1410,7 +1410,7 @@ timer_tick():
     leaves = !reschedule && marked_to_leave(current)   // under current.sched_lock, below
     if !reschedule && !leaves: return
     if preemption_disabled():                 // see § Kernel-Mode Preemption Points
-        if reschedule: owe_expired_slice()    // a thread queued at its level or above
+        if reschedule: owe_expired_slice()    // a thread queued in its queue or higher
         return
     schedule(reschedule ? Requeue::Always     // requeue at its queue's tail, then dequeue_highest
                         : Requeue::Preempted) // keep its turn and slice where it is linked
@@ -1714,20 +1714,22 @@ charged to any turn: it preempts fair threads as the RT class does (§ Schedulin
 
 Syscall context is not preemptible. Syscall entry masks interrupts, and they stay masked
 for the whole syscall except in bounded preempt-disabled, interrupt-enabled windows. When
-`timer_tick` reaches a slice expiry while `percpu::preemption_disabled()` holds, it resets
-the slice and skips the switch. When a thread other than the idle thread is then queued at the
-running thread's level or above, which the expiry would have run, the tick records that the running
-thread owes the CPU (`PerCpuScheduler::owe_expired_slice`): it names the thread in the CPU's owed
-slice and posts `PREEMPT`. With no such thread queued the expiry would have selected the running
-thread again, and nothing is owed. The thread's next return to user mode takes the debt and
-requeues it at its queue's tail (`Requeue::Always`), as the tick would have, which comes before the
-head requeue of a preemption and the requeue of a displacement (`sched::preempt_if_outranked`); a
+`timer_tick` reaches a slice expiry while `percpu::preemption_disabled()` holds, it resets the slice
+and skips the switch. When a thread other than the idle thread is then queued in the running
+thread's run queue or a higher one (for a fair thread, any fair thread, whatever its level), which
+the expiry would have run, the tick records that the running thread owes the CPU
+(`PerCpuScheduler::owe_expired_slice`): it names the thread in the CPU's owed slice and posts
+`PREEMPT`. With no such thread queued the expiry would have selected the running thread again, and
+nothing is owed. The thread's next return to user mode takes the debt and requeues it at its queue's
+tail (`Requeue::Always`), as the tick would have, which comes before the head requeue of a
+preemption and the requeue of a displacement (`sched::preempt_if_outranked`); a
 caller-sized syscall (`SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE`, `SYS_MEMORY_COPY`) reads the debt at
 its next test between two batches and ends its call there (`syscall::long_call`). A thread of the
-running thread's level queued at the expiry therefore runs when the running thread next returns to
+running thread's queue queued at the expiry therefore runs when the running thread next returns to
 user mode, inside a caller-sized syscall at most one batch after the expiry; one linked just after
 an expiry waits for the next expiry. `set_running` clears the debt wherever the CPU makes a thread
-current, and taking it clears it too, so it names the running thread or none. A queued thread that outranks the running one is
+current, and taking it clears it too, so it names the running thread or none. A queued thread that
+outranks the running one is
 decided at its next return to user mode (§ Wake Preemption), and only there. A tick that finds the
 thread marked to leave likewise deschedules nothing there, and deschedules it at the first later
 tick with preemption enabled, or at the return of a caller-sized syscall that reads the mark

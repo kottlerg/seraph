@@ -12206,8 +12206,8 @@ unsafe fn current_marked_to_leave(
 ///
 /// When the slice expires ([`run_queue::PerCpuScheduler::tick_outcome`]), call
 /// `schedule(Requeue::Always)` unless preemption is disabled, and when it is,
-/// owe the expired slice to the threads queued at the running thread's level
-/// or above, for its next return to user mode ([`tick_switch`]). A running thread
+/// owe the expired slice to the threads queued in the running thread's run
+/// queue or a higher one, for its next return to user mode ([`tick_switch`]). A running thread
 /// marked to leave its CPU ([`current_marked_to_leave`]: stopped, exited,
 /// held, or moved by its affinity) is descheduled at the tick too, its slice
 /// left as it is (`Requeue::Preempted`), so a slice the turn it runs on keeps
@@ -12432,8 +12432,8 @@ pub unsafe fn timer_tick()
 
 /// The end of [`timer_tick`] when `current` is to leave this CPU: switch away
 /// with `requeue`, unless preemption is disabled. A slice that expired then
-/// (`Requeue::Always`) is owed to the threads queued at the thread's level or
-/// above (`PerCpuScheduler::owe_expired_slice`), so a long syscall ends its
+/// (`Requeue::Always`) is owed to the threads queued in the thread's run queue
+/// or a higher one (`PerCpuScheduler::owe_expired_slice`), so a long syscall ends its
 /// call at its next test between two batches and the return to user mode
 /// requeues the thread as this tick would have.
 ///
@@ -12446,7 +12446,7 @@ unsafe fn tick_switch(cpu: usize, requeue: Requeue)
     // If preemption is disabled (an interrupt-enabled window: a TLB shootdown
     // spin-wait, a batch window of a caller-sized walk, a dealloc cascade
     // between two teardowns), skip the context switch. An expired slice with a
-    // thread queued at the running level or above is owed, and the thread is
+    // thread queued in the running thread's queue or a higher one is owed, and the thread is
     // rescheduled at its next return to user mode, as it is when a queued
     // thread outranks it; a thread marked to leave, at its next tick with
     // preemption enabled, or when a long syscall reads the mark between two
@@ -12704,7 +12704,7 @@ unsafe fn preempt_outranked(sched: &PerCpuScheduler) -> bool
         }
     }
     // A thread that owes an expired slice goes to its queue's tail, as the
-    // tick whose expiry it owes would have sent it, so a thread of its level
+    // tick whose expiry it owes would have sent it, so a thread of its queue
     // runs before it once the outranking thread is done. A fair thread a home
     // pass asked this CPU to displace goes behind the front segment, as its
     // displacement would put it, so the thread passed home there runs before

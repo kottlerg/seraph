@@ -1933,16 +1933,17 @@ leave before it runs in user mode again.
 The return work is read only between batches, so every call zeroes at least one batch, and a caller
 that is always outranked still advances. A tick that lands in a window between batches refills an
 expired slice without rescheduling, as in every preemption-disabled window (§ `SYS_THREAD_STOP`,
-Latency contract), and when a thread other than the idle thread is queued on the CPU at the
-caller's level or above it records that the caller owes the CPU, which ends the call at its next
-batch. The return switches to a thread that outranks the caller; when the caller owes an expired
-slice, to the thread the CPU's dispatch takes with the caller at its queue's tail, so every thread
-of the caller's level queued at the expiry runs before it; or, when a displacement names the
+Latency contract), and when a thread other than the idle thread is queued on the CPU in the
+caller's run queue or a higher one (for a fair caller, any fair thread, whatever its level) it
+records that the caller owes the CPU, which ends the call at its next batch. The return switches to
+a thread that outranks the caller; when the caller owes an expired slice, to the thread the CPU's
+dispatch takes with the caller at its queue's tail, so every thread of the caller's queue queued at
+the expiry runs before it; or, when a displacement names the
 caller, to the thread the CPU's dispatch takes then: for a home pass or a pull, the head of the
 CPU's front segment, whose threads, the one passed home among them, run in the order of their links
 before the caller, which joins the segment's end; for a tick that found a thread at the tail of the
 fair queue due, the first thread behind the segment ([scheduler.md](scheduler.md) § Run Queue
-Structure). A thread at the caller's own level therefore runs within the rest of the caller's slice
+Structure). A thread of the caller's own queue therefore runs within the rest of the caller's slice
 and one batch, or, linked just after an expiry, within one more slice and one batch, not when the
 call returns. A
 batch after the first whose checks fail (a split shrank the region, a retype reached the range, the
@@ -4688,7 +4689,7 @@ intact (see [capability-internals.md](capability-internals.md) § Safe Delegatio
   caller chooses, also return between two of their batches when a thread may outrank the caller,
   a displacement names it (a home pass, a pull that keeps a pass, or a tick that finds a tail
   thread due), or the caller owes the CPU for a slice that expired during the call with a thread
-  queued at its level or above, with the pages stored so far (§ `SYS_MEMORY_ZERO`,
+  queued in its run queue or a higher one, with the pages stored so far (§ `SYS_MEMORY_ZERO`,
   § `SYS_MEMORY_WRITE`, § `SYS_MEMORY_COPY`).
 
 - **Blocking syscalls are interruptible.** Any syscall that can block (`SYS_IPC_CALL`,

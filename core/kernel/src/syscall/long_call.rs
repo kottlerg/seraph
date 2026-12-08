@@ -13,8 +13,8 @@
 //! mark ([`stops_after_batch`]) and ends early when the return to user mode
 //! has work that may not wait for the rest of the call: a stop, an upcall, a
 //! run-limit fault, a thread that outranks the caller or that a home pass
-//! asked this CPU to run, or a thread of the caller's level or above owed the
-//! CPU for a slice that expired in a window
+//! asked this CPU to run, or a thread queued in the caller's run queue or a
+//! higher one owed the CPU for a slice that expired in a window
 //! (core/kernel/docs/scheduler.md § Kernel-Mode Preemption Points).
 
 /// The return-work bits on which a caller-sized call stops between two
@@ -66,7 +66,7 @@ pub(super) enum End
 /// thread while the level is stale), a home pass, a pull, or a tick that
 /// found a tail thread due asks this CPU to displace it
 /// (`PerCpuScheduler::owes_displacement`), or a tick expired its slice in a
-/// window with a thread queued at its level or above
+/// window with a thread queued in its run queue or a higher one
 /// (`PerCpuScheduler::slice_owed`), and otherwise goes on.
 pub(super) fn end_after_batch(
     pending: u32,

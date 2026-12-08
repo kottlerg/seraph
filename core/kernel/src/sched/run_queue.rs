@@ -1331,7 +1331,8 @@ pub struct PerCpuScheduler
     displace: AtomicPtr<ThreadControlBlock>,
 
     /// The thread whose slice expired at a tick that found preemption disabled
-    /// on this CPU while a thread was queued at its level or above, or null:
+    /// on this CPU while a thread was queued in its run queue or a higher one
+    /// (for a fair thread, any fair thread), or null:
     /// the tick could not switch it out, so it owes the CPU to the queued
     /// threads, which a long syscall's test between two batches and the next
     /// return to user mode read ([`owe_expired_slice`](Self::owe_expired_slice)).
@@ -2434,8 +2435,8 @@ impl PerCpuScheduler
         self.displacement_requested() && self.runs_fair()
     }
 
-    /// Record that the running thread owes this CPU to the threads queued at
-    /// its level or above, for a tick that expired its slice while preemption
+    /// Record that the running thread owes this CPU to the threads queued in
+    /// its run queue or a higher one, for a tick that expired its slice while preemption
     /// was disabled and so could not switch it out (`sched::timer_tick`):
     /// name it in `slice_owed` and post `percpu::return_work::PREEMPT`, so a
     /// long syscall ends its call at its next test between two batches
@@ -5262,7 +5263,7 @@ mod tests
     // a debt posted without PREEMPT, so no return decides it; or a debt left
     // standing after a switch or taken twice.
     #[test]
-    fn an_expired_slice_is_owed_to_a_thread_queued_at_its_level_or_above()
+    fn an_expired_slice_is_owed_to_a_thread_of_its_run_queue_or_a_higher_one()
     {
         let fair = syscall::PRIORITY_MIN;
         let rt = RT_PRIORITY_MIN;
@@ -5274,6 +5275,8 @@ mod tests
             (rt, fair, false),
             (fair, fair, true),
             (fair, fair + 5, true),
+            // Every fair level shares the fair queue.
+            (fair + 5, fair, true),
             (fair, rt, true),
         ]
         {

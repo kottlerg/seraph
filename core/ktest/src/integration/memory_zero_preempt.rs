@@ -6,7 +6,7 @@
 //! Integration: a `SYS_MEMORY_ZERO` stops at the batch after the wake of a
 //! thread that outranks its caller, returning the pages zeroed so far, and
 //! the woken thread runs before the caller resumes; and it stops at the batch
-//! after its caller's slice expires with a thread of the caller's own level
+//! after its caller's slice expires with a thread of the caller's own run queue
 //! queued on its CPU, which then runs before the caller resumes
 //! (core/kernel/docs/syscalls.md § `SYS_MEMORY_ZERO` (79);
 //! core/kernel/docs/scheduler.md § Kernel-Mode Preemption Points).
@@ -48,7 +48,7 @@
 //! CET shadow stacks; both architectures): most attempts are conclusive, and
 //! [`ATTEMPT_LIMIT`] inconclusive attempts in a row do not happen while the
 //! kernel is right. A kernel that runs the call to its end whatever outranks
-//! it, or whatever thread of its level its expired slice leaves waiting,
+//! it, or whatever thread of its queue its expired slice leaves waiting,
 //! returns the whole piece every time, and one that lets the caller of a
 //! call that ended for the wake back into user mode before the waiter runs
 //! lets the zeroer record that call first, so no attempt is conclusive and

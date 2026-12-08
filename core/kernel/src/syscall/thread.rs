@@ -1043,8 +1043,8 @@ pub(crate) unsafe fn cancel_for_timeout(
 }
 
 /// Whether the timer's expiry of the popped park (`popped`, `popped_seq`) may
-/// claim `tcb`'s current park `(live, live_seq)`: the same receive or wait-set
-/// park, or the same call episode, and no fault delivery.
+/// claim `tcb`'s current park `(live, live_seq)`: no fault delivery, and
+/// [`timeout_may_claim`](crate::sched::thread::timeout_may_claim).
 ///
 /// # Safety
 /// `tcb` must be a valid TCB whose `sched_lock` the caller holds.
@@ -1056,28 +1056,13 @@ unsafe fn timeout_may_cancel(
     popped_seq: u32,
 ) -> bool
 {
-    use crate::sched::thread::{IpcThreadState, call_episode};
     // SAFETY: caller holds tcb.sched_lock, under which in_fault_delivery is
     // written.
     if unsafe { (*tcb).in_fault_delivery }
     {
         return false;
     }
-    match popped
-    {
-        IpcThreadState::BlockedOnSend | IpcThreadState::BlockedOnReply =>
-        {
-            matches!(
-                live,
-                IpcThreadState::BlockedOnSend | IpcThreadState::BlockedOnReply
-            ) && call_episode(live_seq) == call_episode(popped_seq)
-        }
-        IpcThreadState::BlockedOnRecv
-        | IpcThreadState::BlockedOnWaitSet
-        | IpcThreadState::BlockedOnNotification
-        | IpcThreadState::BlockedOnEventQueue => live == popped && live_seq == popped_seq,
-        IpcThreadState::None | IpcThreadState::BlockedOnFault => false,
-    }
+    crate::sched::thread::timeout_may_claim(popped, popped_seq, live, live_seq)
 }
 
 /// How the timer's expiry of a timed park reaches the park's source lock

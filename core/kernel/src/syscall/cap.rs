@@ -2771,6 +2771,53 @@ pub fn sys_cap_move(tf: UserFrame) -> Result<u64, SyscallError>
     }
 }
 
+/// Bytes of a new event queue's ring and observer pool that
+/// [`sys_cap_create_event_queue`] writes between two interrupt windows: the
+/// stores of one retype clear batch (`cap::retype::CLEAR_BATCH_PAGES`).
+#[cfg(not(test))]
+const EVENT_QUEUE_INIT_BATCH_BYTES: u64 =
+    crate::cap::retype::CLEAR_BATCH_PAGES as u64 * crate::mm::PAGE_SIZE as u64;
+
+/// Zero the `len` entries of a new event queue's ring at `ring`, taking this
+/// CPU's pending interrupts between batches of
+/// [`EVENT_QUEUE_INIT_BATCH_BYTES`], counted on `windows`, which the observer
+/// pool's construction goes on counting.
+///
+/// # Safety
+/// `ring` points at `len` writable entries of a retype slot that is the
+/// caller's alone, and the caller holds no lock.
+#[cfg(not(test))]
+unsafe fn zero_event_queue_ring(
+    ring: *mut crate::ipc::event_queue::EventEntry,
+    len: usize,
+    windows: &mut crate::cap::object::BatchWindows,
+)
+{
+    const ENTRY_BYTES: usize = core::mem::size_of::<crate::ipc::event_queue::EventEntry>();
+    // A whole number of 16-byte entries.
+    const BATCH_ENTRIES: usize = match (EVENT_QUEUE_INIT_BATCH_BYTES as usize)
+        .checked_div(ENTRY_BYTES)
+    {
+        Some(entries) => entries,
+        None => 1,
+    };
+    let mut zeroed = 0;
+    while zeroed < len
+    {
+        let entries = len.saturating_sub(zeroed).min(BATCH_ENTRIES);
+        if windows.step_weighted(entries.saturating_mul(ENTRY_BYTES) as u64)
+        {
+            crate::cap::object::interrupt_window();
+        }
+        // SAFETY: zeroed < len, so the offset stays inside the ring (contract).
+        let at = unsafe { ring.add(zeroed) };
+        // SAFETY: `[zeroed, zeroed + entries)` lies inside the ring, which is
+        // the caller's alone (contract).
+        unsafe { core::ptr::write_bytes(at, 0, entries) };
+        zeroed = zeroed.saturating_add(entries);
+    }
+}
+
 /// `SYS_CAP_CREATE_EVENT_Q` (9): retype a Memory cap into a new `EventQueue`.
 ///
 /// arg0 = Memory capability handle in the caller's `CSpace` (generation-checked;
@@ -2781,11 +2828,17 @@ pub fn sys_cap_move(tf: UserFrame) -> Result<u64, SyscallError>
 /// Constructs the `EventQueueObject` wrapper, its `EventQueueState`, the
 /// inline ring, and the observer node pool in place inside the source Memory
 /// cap's region, inserts a cap with `POST | RECV` rights into the caller's
-/// `CSpace`, and returns the new cap handle.
+/// `CSpace`, and returns the new cap handle. The ring and the pool are as
+/// large as the caller asks, so their initialisation takes this CPU's pending
+/// interrupts (`cap::object::interrupt_window`) between batches of
+/// [`EVENT_QUEUE_INIT_BATCH_BYTES`], before the queue is reachable.
 #[cfg(not(test))]
 pub fn sys_cap_create_event_queue(tf: UserFrame) -> Result<u64, SyscallError>
 {
-    use crate::cap::object::{EventQueueObject, KernelObjectHeader, MemoryObject, ObjectType};
+    use crate::cap::object::{
+        BatchWindows, EventQueueObject, KernelObjectHeader, MemoryObject, ObjectType,
+        interrupt_window,
+    };
     use crate::cap::retype::{
         EVENT_QUEUE_RING_OFFSET, event_queue_dispatch, event_queue_observer_offset,
         retype_allocate, retype_free,
@@ -2855,12 +2908,17 @@ pub fn sys_cap_create_event_queue(tf: UserFrame) -> Result<u64, SyscallError>
 
     let ancestor = memory_obj_nn;
 
+    // The ring and the pool are written in batches with an interrupt window
+    // between them. No lock is held from here to the `CSpace` lock below, and
+    // the slot is this call's alone until the insert publishes it.
+    let mut windows = BatchWindows::new(EVENT_QUEUE_INIT_BATCH_BYTES);
     // The ring lives inline; zero it first since retype memory is not
     // guaranteed clean (bump path returns uninitialised bytes; free-list
     // reuse may also return stale contents).
     // SAFETY: ring_ptr points at the `ring_len` entries of the ring inside
-    // the freshly-allocated retype slot, exclusively owned by this call.
-    unsafe { core::ptr::write_bytes(ring_ptr, 0, ring_len) };
+    // the freshly-allocated retype slot, exclusively owned by this call, and
+    // no lock is held.
+    unsafe { zero_event_queue_ring(ring_ptr, ring_len, &mut windows) };
     // SAFETY: ring_ptr is 8-byte aligned and points at the `capacity + 1`
     // entries zeroed above, inside the retype slot, which outlives the state.
     let eq_state = unsafe { EventQueueState::new(capacity, ring_ptr) };
@@ -2873,7 +2931,17 @@ pub fn sys_cap_create_event_queue(tf: UserFrame) -> Result<u64, SyscallError>
     // SAFETY: called once, before the queue is reachable by any other path;
     // nodes_ptr points at the `observers` nodes inside this queue's retype
     // slot, and eq_obj_ptr is the object that wraps this state.
-    unsafe { eq_state.init_observer_pool(nodes_ptr, observers, eq_obj_ptr) };
+    unsafe {
+        eq_state.init_observer_pool(nodes_ptr, observers, eq_obj_ptr, || {
+            let node_bytes = core::mem::size_of::<crate::ipc::event_queue::ObserverNode>();
+            if windows.step_weighted(node_bytes as u64)
+            {
+                // No lock is held, and the nodes and the slot are still
+                // this call's alone.
+                interrupt_window();
+            }
+        });
+    }
     // SAFETY: eq_obj_ptr is the start of the freshly-allocated retype slot,
     // aligned for EventQueueObject and exclusively owned by this call.
     unsafe {

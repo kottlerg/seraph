@@ -44,7 +44,8 @@
 //! The cases are `unit::retype`'s page-pool and placement cases,
 //! `unit::cap_batches`'s derivation-lock cases, `unit::teardown_windows`'s
 //! teardown cases and `unit::locked_windows`'s cases of the registry walks and
-//! wake-all drains that hold a lock for one batch at a time, `unit::memory_zero`'s zero of a
+//! wake-all drains that hold a lock for one batch at a time, `unit::creation_windows`'s
+//! event-queue creation, `unit::memory_zero`'s zero of a
 //! large piece, and `unit::mapping_windows`'s map, unmap, reclaiming unmap and reprotect of a
 //! large span. They run one at a time: the rig's words and the worker's
 //! stack are this module's own.
@@ -220,6 +221,14 @@ pub enum Call
         va: u64,
         pages: u64,
     },
+    /// `SYS_CAP_CREATE_EVENT_Q` from `memory` of a queue of `capacity`
+    /// entries and `observers` observer nodes; the result is the new cap.
+    CreateEventQueue
+    {
+        memory: u64,
+        capacity: u32,
+        observers: u32,
+    },
     /// `SYS_THREAD_EXIT` of the worker itself, which never returns: made by
     /// [`measure_exit`] alone, whose [`Witness`] takes the time of the exit's
     /// last death post for the call's end.
@@ -274,6 +283,11 @@ impl Call
                 va,
                 pages,
             } => (14, [memory, aspace, va, pages]),
+            Call::CreateEventQueue {
+                memory,
+                capacity,
+                observers,
+            } => (15, [memory, u64::from(capacity), u64::from(observers), 0]),
         }
     }
 }
@@ -309,6 +323,15 @@ fn make_call(op: u64, args: [u64; 4]) -> Result<(u64, u64), i64>
         13 => unsafe { mem_unmap_reclaim(a0, a1, a2) }.map(|()| (0, 0)),
         // SAFETY: as for op 11, the span is in another address space.
         14 => unsafe { mem_protect(a0, a1, a2, a3, 0) }.map(|()| (0, 0)),
+        // Both counts were `u32`s (`Call::encode`).
+        15 => match (u32::try_from(a1), u32::try_from(a2))
+        {
+            (Ok(capacity), Ok(observers)) =>
+            {
+                event_queue_create_observed(a0, capacity, observers).map(|c| (c, 0))
+            }
+            _ => Err(0),
+        },
         _ => Err(0),
     }
 }

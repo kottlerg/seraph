@@ -30,10 +30,10 @@
 
 use syscall::{
     MAP_WRITABLE, cap_copy, cap_create_cspace, cap_create_endpoint, cap_create_notification,
-    cap_create_thread, cap_delete, cap_info, event_queue_create_observed, fair_ticks, idle_halts,
-    late_ticks, mem_map, mem_unmap, memory_merge, memory_split, notification_send,
-    notification_wait, sched_stages, smt_sibling, speculation_controls, system_info, thread_exit,
-    thread_set_affinity, thread_sleep, thread_yield,
+    cap_create_thread, cap_delete, cap_info, fair_ticks, idle_halts, late_ticks, mem_map,
+    mem_unmap, memory_merge, memory_split, notification_send, notification_wait, sched_stages,
+    smt_sibling, speculation_controls, system_info, thread_exit, thread_set_affinity, thread_sleep,
+    thread_yield,
 };
 use syscall_abi::{
     CAP_INFO_MEMORY_AVAILABLE, CAP_INFO_MEMORY_SIZE, KERNEL_VERSION, LATE_TICKS_LOST,
@@ -1082,120 +1082,6 @@ fn check_late_tick_span() -> TestResult
         return Err("system_info(LateTicks) returned a host part larger than the lateness");
     }
     Ok(())
-}
-
-/// Event-queue creations `late_ticks_masked_delay_is_the_guests` makes before
-/// it fails.
-const MASKED_DELAY_TRIES: u32 = 8;
-
-/// `SYS_CAP_CREATE_EVENT_Q` at its largest capacity zeroes a 16 MiB ring, and
-/// initialises its observer pool, with interrupts masked in one syscall, so
-/// the tick due during the call is taken only once the call returns to user
-/// mode: in user mode at the PC the return resumed at, which proves no user
-/// instruction ran, or in the kernel on the way out. Either way the kernel
-/// counts none of the tick's lateness as the host's. The test, pinned to CPU
-/// 0, brackets each creation with `ElapsedUs` and reads the records written
-/// since: a record due inside a bracket with a host part of 0 passes it.
-///
-/// A record inside a bracket with a host part is not a failure: a host that
-/// held the vCPU in the bracket's user-mode instructions, before the
-/// `ecall`/`syscall`, makes one. The test fails when none of
-/// `MASKED_DELAY_TRIES` creations shows a guest record, and logs each
-/// bracket's length, so a creation fast enough to end before a tick fell due
-/// late (a period past its deadline) is told from a misclassified one. The
-/// case needs a syscall that holds interrupts masked for over a tick period,
-/// and the creation is the one the kernel has: a creation that opened an
-/// interrupt window would take the tick on time, record nothing, and fail
-/// the case until it is given another such syscall.
-///
-/// Defect caught: a kernel-mode delay counted as the host's, as a return to
-/// user mode that does not store its resume PC would make it (the tick at that
-/// PC would read as a user instruction retired after the return,
-/// core/kernel/docs/scheduler.md § Late Ticks), which would let a test excuse
-/// a delay the kernel caused.
-pub fn late_ticks_masked_delay_is_the_guests(ctx: &TestContext) -> TestResult
-{
-    let outcome = if run_on(ctx.thread_cap, 0)?
-    {
-        masked_delay_on_cpu(ctx)
-    }
-    else
-    {
-        Err("sysinfo::late_ticks: the thread never ran on CPU 0")
-    };
-    let _ = thread_set_affinity(ctx.thread_cap, AFFINITY_ANY);
-    outcome
-}
-
-/// `late_ticks_masked_delay_is_the_guests` on the CPU the calling thread is
-/// pinned to.
-fn masked_delay_on_cpu(ctx: &TestContext) -> TestResult
-{
-    let elapsed = || {
-        system_info(SystemInfoType::ElapsedUs as u64)
-            .map_err(|_| "sysinfo::late_ticks: system_info(ElapsedUs) failed")
-    };
-    // Set the cursor here, then read past every record written before.
-    let _ = late_ticks(LATE_TICKS_NEXT);
-    while late_ticks(LATE_TICKS_NEXT).is_ok_and(|due| due != 0)
-    {}
-    let mut observers = syscall_abi::EVENT_QUEUE_MAX_CAPACITY;
-    for attempt in 1..=MASKED_DELAY_TRIES
-    {
-        let before = elapsed()?;
-        let created = event_queue_create_observed(
-            ctx.memory_base,
-            syscall_abi::EVENT_QUEUE_MAX_CAPACITY,
-            observers,
-        );
-        let after = elapsed()?;
-        match created
-        {
-            Ok(queue) =>
-            {
-                cap_delete(queue)
-                    .map_err(|_| "sysinfo::late_ticks: cap_delete of the queue failed")?;
-            }
-            Err(e) if e == SyscallError::OutOfMemory as i64 && observers != 0 =>
-            {
-                observers /= 2;
-                continue;
-            }
-            Err(_) => return Err("sysinfo::late_ticks: event_queue_create_observed failed"),
-        }
-        crate::log_args(format_args!(
-            "late_ticks: masked event-queue creation lasted {} us",
-            after.saturating_sub(before)
-        ));
-        let mut guest = false;
-        for _ in 0..LATE_TICKS_DRAIN
-        {
-            let due = late_ticks(LATE_TICKS_NEXT)
-                .map_err(|_| "system_info(LateTicks) NEXT failed on the cursor's CPU")?;
-            if due == 0
-            {
-                break;
-            }
-            check_late_tick_span()?;
-            let (_, host) = late_tick_span()?;
-            if (before..=after).contains(&due) && host == 0
-            {
-                guest = true;
-            }
-        }
-        if guest
-        {
-            if attempt > 1
-            {
-                crate::log_u64(
-                    "late_ticks: guest record after creations=",
-                    u64::from(attempt),
-                );
-            }
-            return Ok(());
-        }
-    }
-    Err("system_info(LateTicks) recorded no masked event-queue creation as the guest's")
 }
 
 /// The kernel synchronised instruction fetch for ktest's own image before

@@ -185,6 +185,8 @@ impl EventQueueState
 
     /// Construct the queue's `count` observer nodes at `nodes`, each
     /// naming `eq` (this queue's object), and put them all on the free list.
+    /// `before_node` runs before each node is written, so a creation can
+    /// open an interrupt window between batches of nodes.
     ///
     /// # Safety
     /// Called once, before the queue is reachable by any other path. `nodes`
@@ -196,12 +198,14 @@ impl EventQueueState
         nodes: *mut ObserverNode,
         count: u32,
         eq: *mut crate::cap::object::EventQueueObject,
+        mut before_node: impl FnMut(),
     )
     {
         self.observer_count = count;
         self.observer_free = core::ptr::null_mut();
         for i in (0..count as usize).rev()
         {
+            before_node();
             // SAFETY: i < count, so the offset stays in the pool of `count`
             // nodes (contract).
             let node = unsafe { nodes.add(i) };
@@ -624,7 +628,7 @@ mod tests
         let (mut eq, mut nodes, _ring) = pool(5);
         let obj = core::ptr::NonNull::<crate::cap::object::EventQueueObject>::dangling().as_ptr();
         // SAFETY: nodes holds 5 writable nodes that outlive eq's use here.
-        unsafe { eq.init_observer_pool(nodes.as_mut_ptr(), 5, obj) };
+        unsafe { eq.init_observer_pool(nodes.as_mut_ptr(), 5, obj, || {}) };
         let list = free_list(&eq);
         assert_eq!(eq.observer_count, 5);
         assert_eq!(list.len(), 5);
@@ -652,7 +656,7 @@ mod tests
         let (mut eq, mut nodes, _ring) = pool(0);
         let obj = core::ptr::NonNull::<crate::cap::object::EventQueueObject>::dangling().as_ptr();
         // SAFETY: a zero-count pool writes no node.
-        unsafe { eq.init_observer_pool(nodes.as_mut_ptr(), 0, obj) };
+        unsafe { eq.init_observer_pool(nodes.as_mut_ptr(), 0, obj, || {}) };
         assert!(eq.observer_free.is_null());
         assert_eq!(eq.observer_count, 0);
     }

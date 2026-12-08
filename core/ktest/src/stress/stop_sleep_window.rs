@@ -22,8 +22,8 @@
 //!
 //! ## How this exercises it
 //!
-//! A sleeper pinned to CPU 0 — the CPU whose timer tick pops and claims
-//! expired sleepers — loops `thread_sleep(1)` and tallies each result. The
+//! A sleeper pinned to CPU 0 — whose own tick pops and claims the sleeper's
+//! expired sleeps — loops `thread_sleep(1)` and tallies each result. The
 //! controller, pinned to CPU 1, stops and restarts it [`CYCLES`] times with
 //! a varying spin between pairs, so stops also land between the timer's pop
 //! and its wake. The tripwires are the kernel's debug assertions (CI debug

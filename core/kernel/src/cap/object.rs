@@ -1619,6 +1619,25 @@ impl BatchWindows
         self.in_batch = self.in_batch.saturating_add(1);
         due
     }
+
+    /// Count one step of `weight` units, as an event-queue creation counts
+    /// a step of its ring or its observer pool by its bytes
+    /// (`syscall::cap`, `sys_cap_create_event_queue`); `true` when a window opens
+    /// before it: when the units since the last window, with this step's,
+    /// would pass `size`. A batch so holds at most `size` units, or one
+    /// step heavier than `size` alone, and no window opens before the first
+    /// step.
+    pub(crate) fn step_weighted(&mut self, weight: u64) -> bool
+    {
+        let due = self.in_batch != 0 && self.in_batch.saturating_add(weight) > self.size;
+        if due
+        {
+            self.in_batch = 0;
+        }
+        // At most `size` plus one step's units, so it never saturates.
+        self.in_batch = self.in_batch.saturating_add(weight);
+        due
+    }
 }
 
 /// Let this CPU take the interrupts pending on it, then return to the
@@ -1626,7 +1645,9 @@ impl BatchWindows
 /// interrupt taken here cannot switch the thread out. The page-pool seeding
 /// and reclaim walks call it between their batches, whose number a caller
 /// chooses, and so do the retype free's clear of a dead object's bytes
-/// between its batches (`cap::retype`, § Freed bytes), an explicit
+/// between its batches (`cap::retype`, § Freed bytes), an event-queue
+/// creation between the batches of its ring and observer pool
+/// (`syscall::cap`, `sys_cap_create_event_queue`), an explicit
 /// placement's pre-grow between its `CSpace`-lock holds
 /// (`syscall::cap`, `pre_grow_for_explicit_slot`), every derivation-lock
 /// loop between its holds
@@ -6225,6 +6246,58 @@ mod tests
                     "{steps} steps: a batch of {longest} over {size}"
                 );
             }
+        }
+    }
+
+    // A weighted loop counts each step by its units
+    // (`BatchWindows::step_weighted`). The defect caught: a batch
+    // that passes its size, a window before the first step or after the last,
+    // or a window where the next step still fits.
+    #[test]
+    fn weighted_steps_keep_each_batch_within_its_size()
+    {
+        let size = crate::syscall::mem::MAPPING_BATCH_PAGES;
+        for pattern in [
+            &[1u64][..],
+            &[16],
+            &[1, 16],
+            &[16, 1, 1, 1],
+            &[size],
+            &[size + 1, 1],
+        ]
+        {
+            for steps in [0usize, 1, 2, 31, 32, 33, 100, 1000]
+            {
+                let mut windows = super::BatchWindows::new(size);
+                let (mut run, mut total, mut opened) = (0u64, 0u64, 0u64);
+                for step in 0..steps
+                {
+                    let weight = pattern[step % pattern.len()];
+                    if windows.step_weighted(weight)
+                    {
+                        assert!(run > 0, "a window before the first step");
+                        assert!(run + weight > size, "a window where {weight} more fit");
+                        opened += 1;
+                        run = 0;
+                    }
+                    run += weight;
+                    total += weight;
+                    assert!(
+                        run <= size || run == weight,
+                        "{pattern:?}: a batch of {run} over {size}"
+                    );
+                }
+                if pattern == [1]
+                {
+                    assert_eq!(opened, total.saturating_sub(1) / size, "{steps} unit steps");
+                }
+            }
+        }
+        // Unit weights open the windows `step` opens.
+        let (mut unit, mut plain) = (super::BatchWindows::new(4), super::BatchWindows::new(4));
+        for _ in 0..20
+        {
+            assert_eq!(unit.step_weighted(1), plain.step());
         }
     }
 

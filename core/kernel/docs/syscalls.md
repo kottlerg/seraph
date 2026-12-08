@@ -941,7 +941,10 @@ observer nodes.
 The retype debit is `event_queue_retype_bytes(capacity, observers)`: the ring, and one node per
 observer, live inline in the queue's retype slot. Each `SYS_THREAD_BIND_NOTIFICATION`,
 `SYS_ASPACE_BIND_NOTIFICATION` or `SYS_CAP_BIND_SOLE_REFERENCE` onto the queue holds one node
-while its binding lives; a queue that receives no observer posts takes `observers = 0`.
+while its binding lives; a queue that receives no observer posts takes `observers = 0`. The ring
+and the pool are as large as the caller asks, so the call zeroes the ring and builds the pool in
+batches of 64 KiB of stores, the retype free clear's, and takes the interrupts pending on its CPU
+between them (`interrupt_window`), before the queue is reachable.
 
 **Return:** `rax`/`a0`: new capability descriptor (Post + Recv rights) on success;
 `SyscallError` on failure.
@@ -2401,7 +2404,8 @@ for a target dispatched at an RT level; see
 [scheduler.md § Time Slice Policy](scheduler.md#time-slice-policy)), except when the target runs a
 preemption-disabled kernel section with interrupts enabled (a TLB-shootdown or drain spin, or a
 page-pool seeding, teardown, explicit-placement pre-grow, registry-walk, waiter-drain,
-retype free-clear, or derivation-lock window between batches, `interrupt_window`):
+retype free-clear, event-queue creation, or derivation-lock window between batches,
+`interrupt_window`):
 `timer_tick` then deschedules nothing, and `preempt_enable` does not reschedule, so the stop
 completes at the first tick with preemption enabled after the section, or at the target's next
 return to user mode when a thread queued on its CPU outranks it. Callers that need a bounded stop

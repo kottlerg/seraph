@@ -777,6 +777,43 @@ mod tests
             .collect()
     }
 
+    /// The asm instructions of a source line's code, in order: each literal
+    /// split at its `\n` and `;` separators, each trimmed, the empty ones
+    /// dropped, and each leading label (`1:`, `name:`) split off as an
+    /// item of its own, so the walk refuses it as a label and reads the
+    /// instruction after it.
+    fn instructions(line: &str) -> Vec<String>
+    {
+        let mut out = Vec::new();
+        let pieces = code(line)
+            .split('"')
+            .skip(1)
+            .step_by(2)
+            .flat_map(|s| s.split("\\n").flat_map(|i| i.split(';')));
+        for piece in pieces
+        {
+            let mut rest = piece.trim();
+            while let Some((label, after)) = rest.split_once(':')
+            {
+                let is_label = !label.is_empty()
+                    && label
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '$');
+                if !is_label
+                {
+                    break;
+                }
+                out.push(format!("{label}:"));
+                rest = after.trim();
+            }
+            if !rest.is_empty()
+            {
+                out.push(rest.to_owned());
+            }
+        }
+        out
+    }
+
     /// The returns to user mode in `src`: asm lines that are one of
     /// `mnemonics`, less those whose comment marks them as not a return to
     /// user mode (`late_tick:`); and the uses of the store fragment.
@@ -806,46 +843,319 @@ mod tests
         (returns, exempt, stores)
     }
 
+    /// Every `.rs` file under the kernel's `src/`, but this one (whose tests
+    /// name the mnemonics in string literals), with its path relative to
+    /// `src/`.
+    fn kernel_sources() -> Vec<(String, String)>
+    {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut dirs = vec![root.clone()];
+        let mut files = Vec::new();
+        while let Some(dir) = dirs.pop()
+        {
+            for entry in std::fs::read_dir(&dir).expect("read a kernel source directory")
+            {
+                let path = entry.expect("read a directory entry").path();
+                if path.is_dir()
+                {
+                    dirs.push(path);
+                }
+                else if path.extension().is_some_and(|e| e == "rs")
+                {
+                    let rel = path
+                        .strip_prefix(&root)
+                        .expect("a path under src/")
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    if rel != "sched/late_tick.rs"
+                    {
+                        let src = std::fs::read_to_string(&path).expect("read a kernel source");
+                        files.push((rel, src));
+                    }
+                }
+            }
+        }
+        files
+    }
+
+    /// The returns, exempt returns and stores of `mnemonics` summed over the
+    /// kernel's sources whose path starts with `prefix`, and the returns found
+    /// in the sources outside it.
+    fn count_under(prefix: &str, mnemonics: &[&str]) -> ((usize, usize, usize), usize)
+    {
+        let (mut returns, mut exempt, mut stores, mut outside) = (0, 0, 0, 0);
+        for (path, src) in kernel_sources()
+        {
+            let (r, e, s) = returns_and_stores(&src, mnemonics);
+            if path.starts_with(prefix)
+            {
+                returns += r;
+                exempt += e;
+                stores += s;
+            }
+            else
+            {
+                outside += r + e;
+            }
+        }
+        ((returns, exempt, stores), outside)
+    }
+
+    /// The registers an x86-64 instruction names when it writes `eax`'s
+    /// register, the 64-bit one and each of its parts.
+    const X86_RAX: [&str; 5] = ["rax", "eax", "ax", "al", "ah"];
+
+    /// The x86-64 mnemonics the walk can read: each writes no register but
+    /// its first operand, and the first four not even that. Any other
+    /// mnemonic may write `rax` implicitly (`cpuid`, `rdmsr`, `cdqe`,
+    /// `lodsq`, `xchg`, a call, ...), so the walk counts it as a write.
+    const X86_EXPLICIT: [&str; 18] = [
+        "cmp", "test", "push", "nop", "mov", "movzx", "movsx", "lea", "add", "sub", "and", "or",
+        "xor", "pop", "shl", "shr", "inc", "dec",
+    ];
+
+    /// Whether `insn` (one asm instruction, trimmed) writes `reg`, or may: a
+    /// write to the register as the first operand, an instruction that writes
+    /// it implicitly, a call, or anything the walk cannot read.
+    fn writes(insn: &str, reg: &str) -> bool
+    {
+        let (mnemonic, operands) = insn.split_once(' ').unwrap_or((insn, ""));
+        let first = operands.split(',').next().unwrap_or("").trim();
+        if reg == "eax"
+        {
+            // Control and fence instructions write no general register.
+            let control = mnemonic.starts_with('j')
+                || ["cli", "sti", "swapgs", "lfence", "mfence", "sfence", "verw"]
+                    .contains(&mnemonic);
+            if control
+            {
+                return false;
+            }
+            if !X86_EXPLICIT.contains(&mnemonic)
+            {
+                return true;
+            }
+            let reads_only = X86_EXPLICIT[..4].contains(&mnemonic);
+            return !reads_only && X86_RAX.contains(&first);
+        }
+        if mnemonic == "call" || mnemonic == "jal" || mnemonic == "jalr"
+        {
+            return true;
+        }
+        let stores = ["sd", "sw", "sh", "sb", "fsd", "fsw"];
+        let reads_only = stores.contains(&mnemonic)
+            || mnemonic.starts_with('b')
+            || mnemonic.starts_with("csrw")
+            || mnemonic.starts_with("csrs")
+            || mnemonic.starts_with("csrc")
+            || mnemonic == "fence";
+        !reads_only && first == reg
+    }
+
+    /// Check each store of a resume PC in `src`: walking back from it, the
+    /// first instruction that writes (or may write) the stored register is a
+    /// load matching `is_load`, with no label, no macro and nothing else that
+    /// could write the register between the two. Returns the line index of
+    /// each store's load, or the first store it refuses, with the reason.
+    fn resume_pc_loads(src: &str, is_load: impl Fn(&str) -> bool) -> Result<Vec<usize>, String>
+    {
+        let lines: Vec<&str> = src.lines().collect();
+        let mut loads = Vec::new();
+        for (at, line) in lines.iter().enumerate()
+        {
+            if !code(line).contains("user_resume_store_asm!(")
+            {
+                continue;
+            }
+            let reg = literals(line)
+                .into_iter()
+                .next()
+                .ok_or_else(|| format!("line {}: a store naming no register", at + 1))?;
+            let mut found = None;
+            for back in (0..at).rev()
+            {
+                let prev = code(lines[back]).trim();
+                if prev.is_empty()
+                {
+                    continue;
+                }
+                let insns = instructions(lines[back]);
+                if literals(lines[back]).is_empty()
+                {
+                    return Err(format!(
+                        "line {}: the walk from the store met code it cannot read: {prev}",
+                        back + 1
+                    ));
+                }
+                for insn in insns.iter().rev()
+                {
+                    if insn.ends_with(':')
+                    {
+                        return Err(format!("line {}: a label between load and store", back + 1));
+                    }
+                    if writes(insn, &reg)
+                    {
+                        if is_load(insn)
+                        {
+                            found = Some(back);
+                            break;
+                        }
+                        return Err(format!(
+                            "line {}: {reg} last written by {insn}, not by the resume-PC load",
+                            back + 1
+                        ));
+                    }
+                }
+                if found.is_some()
+                {
+                    break;
+                }
+            }
+            loads.push(found.ok_or_else(|| format!("line {}: no load before the store", at + 1))?);
+        }
+        Ok(loads)
+    }
+
+    /// The x86-64 frames' resume-PC slot: the saved RIP at offset 120 of the
+    /// trap frame, whichever register points at it.
+    fn x86_rip_load(insn: &str) -> bool
+    {
+        ["rsp", "rdi", "rsi"]
+            .iter()
+            .any(|base| insn == format!("mov rax, [{base} + 120]"))
+    }
+
+    /// The riscv64 trap frame's resume-PC slot, the saved `sepc` at offset
+    /// 248, loaded into `t0`.
+    fn riscv_sepc_load(insn: &str) -> bool
+    {
+        insn == "ld t0, 248(sp)" || insn == "ld t0, 248(a0)"
+    }
+
+    // Defect guarded: a return to user mode that stores, as its resume PC, a
+    // value other than the PC it resumes at (another register, a stale load,
+    // a register clobbered between the load and the store), so a tick taken
+    // at the return reads as the host's. Each store site of each architecture
+    // must store the register last loaded from its frame's resume-PC slot,
+    // and riscv64's syscall return must load `sepc` after the dispatcher
+    // stepped it past the `ecall` (`trap_frame`, `a_step_moves_an_unchanged_
+    // sepc_past_the_ecall`). The check reads the source, not the running
+    // kernel.
+    #[test]
+    fn every_resume_pc_store_stores_the_frames_resume_pc()
+    {
+        // Every source under each architecture's directory is checked, and
+        // the sites checked are all the stores the count test counts, so a
+        // store added in any file is value-checked too.
+        let sites_under = |prefix: &str, is_load: &dyn Fn(&str, &str) -> bool| {
+            let mut sites = 0;
+            for (path, src) in kernel_sources()
+            {
+                if path.starts_with(prefix)
+                {
+                    let loads = resume_pc_loads(&src, |i| is_load(&path, i)).expect(&path);
+                    sites += loads.len();
+                }
+            }
+            sites
+        };
+        let (x86, _) = count_under("arch/x86_64/", &["iretq", "sysretq"]);
+        assert_eq!(sites_under("arch/x86_64/", &|_, i| x86_rip_load(i)), x86.2);
+        // The SSE completion's frame holds the interrupted `sepc` at 256.
+        let riscv_load = |path: &str, i: &str| {
+            if path == "arch/riscv64/sse.rs"
+            {
+                i == "ld t1, 256(sp)"
+            }
+            else
+            {
+                riscv_sepc_load(i)
+            }
+        };
+        let (riscv, _) = count_under("arch/riscv64/", &["sret"]);
+        assert_eq!(sites_under("arch/riscv64/", &riscv_load), riscv.2);
+
+        let src = kernel_sources()
+            .into_iter()
+            .find(|(p, _)| p == "arch/riscv64/interrupts.rs")
+            .map(|(_, s)| s)
+            .expect("the riscv64 trap source");
+        let loads = resume_pc_loads(&src, riscv_sepc_load).expect("riscv64 interrupts.rs");
+        assert_eq!(loads.len(), 1);
+        let dispatch = src
+            .lines()
+            .position(|l| instructions(l).iter().any(|i| i == "call {syscall}"))
+            .expect("the syscall dispatch call");
+        assert!(
+            dispatch < loads[0],
+            "the trap exit loads sepc before the syscall's step"
+        );
+    }
+
+    // Defect guarded: a value check that passes a wrong store. Each form of
+    // the defect, on each architecture, is refused.
+    #[test]
+    fn a_wrong_resume_pc_store_is_refused()
+    {
+        let x86_ok = "\"mov rax, [rsp + 120]\",\n\"cli\",\nuser_resume_store_asm!(\"eax\"),";
+        resume_pc_loads(x86_ok, x86_rip_load).expect("a correct store passes");
+        for bad in [
+            // The store above the load.
+            "\"cli\",\nuser_resume_store_asm!(\"eax\"),\n\"mov rax, [rsp + 120]\",",
+            // Another register stored.
+            "\"mov rax, [rsp + 120]\",\nuser_resume_store_asm!(\"ecx\"),",
+            // The register clobbered between.
+            "\"mov rax, [rsp + 120]\",\n\"rdmsr\",\nuser_resume_store_asm!(\"eax\"),",
+            // Another slot loaded.
+            "\"mov rax, [rsp + 128]\",\nuser_resume_store_asm!(\"eax\"),",
+            // A label a jump could reach between.
+            "\"mov rax, [rsp + 120]\",\n\"1:\",\nuser_resume_store_asm!(\"eax\"),",
+            // A clobber in an earlier literal of a line.
+            "\"mov rax, [rsp + 120]\",\n\"rdmsr\", \"lfence\",\nuser_resume_store_asm!(\"eax\"),",
+            // A clobber earlier in a literal of several instructions.
+            "\"mov rax, [rsp + 120]\",\n\"cdqe\\n nop\",\nuser_resume_store_asm!(\"eax\"),",
+            // An implicit writer the walk does not know.
+            "\"mov rax, [rsp + 120]\",\n\"lodsd\",\nuser_resume_store_asm!(\"eax\"),",
+        ]
+        {
+            assert!(resume_pc_loads(bad, x86_rip_load).is_err(), "{bad}");
+        }
+        let rv_ok = "\"ld t0, 248(sp)\",\n\"csrw sepc, t0\",\nuser_resume_store_asm!(\"t0\"),";
+        resume_pc_loads(rv_ok, riscv_sepc_load).expect("a correct store passes");
+        for bad in [
+            "user_resume_store_asm!(\"t0\"),\n\"ld t0, 248(sp)\",",
+            "\"ld t0, 248(sp)\",\nuser_resume_store_asm!(\"t1\"),",
+            "\"ld t0, 248(sp)\",\n\"ld t0, 272(sp)\",\nuser_resume_store_asm!(\"t0\"),",
+            // A clobber behind a label on its line, which a jump could reach.
+            "\"ld t0, 248(sp)\",\n\"1: li t0, 0\",\nuser_resume_store_asm!(\"t0\"),",
+            // A label alone before an unchanged load's store.
+            "\"ld t0, 248(sp)\",\n\"2: csrw sepc, t0\",\nuser_resume_store_asm!(\"t0\"),",
+            "\"ld t0, 248(sp)\",\n\"call {f}\",\nuser_resume_store_asm!(\"t0\"),",
+        ]
+        {
+            assert!(resume_pc_loads(bad, riscv_sepc_load).is_err(), "{bad}");
+        }
+    }
+
     // Defect guarded: a return to user mode added without the store of its
     // resume PC, which would leave the previous return's PC in the slot and
-    // let a tick taken at the new return's PC read as the host's. Every
-    // `sysretq` and `iretq` of the x86-64 kernel (the fragments counted once,
-    // as written) stores, apart from the three listed as not returning to
-    // ring 3: the ring-0 path of `common_irq_trampoline`, `isr_spurious`
+    // let a tick taken at the new return's PC read as the host's. Every file
+    // of the kernel's `src/` is read, so a return added in any file counts.
+    // Every `sysretq` and `iretq` of the x86-64 kernel (the fragments counted
+    // once, as written) stores, apart from the three listed as not returning
+    // to ring 3: the ring-0 path of `common_irq_trampoline`, `isr_spurious`
     // and the MSR probe's `#GP` handler. On riscv64 every `sret` stores, and
-    // the SSE completion, which resumes through the firmware, stores once.
+    // the SSE completion, which resumes through the firmware, stores once. No
+    // file outside an architecture's directory holds one of its returns.
     #[test]
     fn every_return_to_user_mode_stores_its_resume_pc()
     {
-        let x86 = [
-            include_str!("../arch/x86_64/idt.rs"),
-            include_str!("../arch/x86_64/syscall.rs"),
-            include_str!("../arch/x86_64/context.rs"),
-        ];
-        let (mut returns, mut exempt, mut stores) = (0, 0, 0);
-        for src in x86
-        {
-            let (r, e, s) = returns_and_stores(src, &["iretq", "sysretq"]);
-            returns += r;
-            exempt += e;
-            stores += s;
-        }
-        assert_eq!((returns, exempt, stores), (5, 3, 5));
+        let (x86, x86_outside) = count_under("arch/x86_64/", &["iretq", "sysretq"]);
+        assert_eq!(x86, (5, 3, 5));
+        assert_eq!(x86_outside, 0);
 
-        let riscv = [
-            include_str!("../arch/riscv64/interrupts.rs"),
-            include_str!("../arch/riscv64/context.rs"),
-        ];
-        let (mut returns, mut exempt, mut stores) = (0, 0, 0);
-        for src in riscv
-        {
-            let (r, e, s) = returns_and_stores(src, &["sret"]);
-            returns += r;
-            exempt += e;
-            stores += s;
-        }
-        assert_eq!((returns, exempt, stores), (2, 0, 2));
-        let sse = returns_and_stores(include_str!("../arch/riscv64/sse.rs"), &["sret"]);
-        assert_eq!(sse, (0, 0, 1));
+        let (riscv, riscv_outside) = count_under("arch/riscv64/", &["sret"]);
+        assert_eq!(riscv, (2, 0, 3));
+        assert_eq!(riscv_outside, 0);
     }
 }

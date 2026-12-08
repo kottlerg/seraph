@@ -438,6 +438,8 @@ pub fn sys_cap_create_notification(tf: UserFrame) -> Result<u64, SyscallError>
 ///   entries copied from the active root.
 /// - pages `2..init_pages` — PT growth pool. Drawn on demand by
 ///   [`AddressSpace::map_page_pooled`](crate::mm::address_space::AddressSpace::map_page_pooled)
+///   and
+///   [`LeafPiece::map_page`](crate::mm::address_space::LeafPiece::map_page)
 ///   for intermediate PT levels.
 ///
 /// Inserts a cap with `MAP | CONTROL` rights into the caller's `CSpace`,

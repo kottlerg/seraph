@@ -552,3 +552,134 @@ pub unsafe fn syscall6(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
     }
     ret
 }
+
+/// Issue a syscall with 4 arguments that the kernel may continue
+/// (`core/kernel/docs/syscalls.md` § Continued Syscalls), and return the
+/// primary return value. A continued call returns to user mode at the syscall
+/// instruction with its argument registers rewritten to the rest of the call,
+/// so every argument register is declared clobbered, unlike [`syscall4`]'s.
+///
+/// # Safety
+///
+/// The raw-wrapper contract in [`crate::arch`] § Safety.
+#[expect(
+    clippy::inline_always,
+    clippy::cast_possible_wrap,
+    reason = "syscall wrapper contains inline asm and must inline to the call site; the u64 \
+              syscall number is reinterpreted as an i64 register value with its bit pattern preserved"
+)]
+#[inline(always)]
+pub unsafe fn syscall4_continued(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64
+{
+    let ret: i64;
+    let nr = nr as i64;
+    // SAFETY: inline asm issues syscall instruction per x86-64 ABI; syscall number in rax,
+    // args in rdi/rsi/rdx/r10, each declared clobbered because a continued call rewrites
+    // it; clobbers rcx/r11 as SYSCALL does. `nomem` is omitted as in `syscall4`;
+    // `nostack` holds because the asm itself does not use the Rust stack.
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inout("rax") nr => ret,
+            inout("rdi") a0 => _,
+            inout("rsi") a1 => _,
+            inout("rdx") a2 => _,
+            inout("r10") a3 => _,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
+    ret
+}
+
+/// Issue a syscall with 5 arguments that the kernel may continue
+/// (`core/kernel/docs/syscalls.md` § Continued Syscalls), and return the
+/// primary return value. A continued call returns to user mode at the syscall
+/// instruction with its argument registers rewritten to the rest of the call,
+/// so every argument register is declared clobbered, unlike [`syscall5`]'s.
+///
+/// # Safety
+///
+/// The raw-wrapper contract in [`crate::arch`] § Safety.
+#[expect(
+    clippy::inline_always,
+    clippy::cast_possible_wrap,
+    reason = "syscall wrapper contains inline asm and must inline to the call site; the u64 \
+              syscall number is reinterpreted as an i64 register value with its bit pattern preserved"
+)]
+#[inline(always)]
+pub unsafe fn syscall5_continued(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i64
+{
+    let ret: i64;
+    let nr = nr as i64;
+    // SAFETY: inline asm issues syscall instruction per x86-64 ABI; syscall number in rax,
+    // args in rdi/rsi/rdx/r10/r8, each declared clobbered because a continued call rewrites
+    // it; clobbers rcx/r11 as SYSCALL does. `nomem` is omitted as in `syscall5`;
+    // `nostack` holds because the asm itself does not use the Rust stack.
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inout("rax") nr => ret,
+            inout("rdi") a0 => _,
+            inout("rsi") a1 => _,
+            inout("rdx") a2 => _,
+            inout("r10") a3 => _,
+            inout("r8") a4 => _,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
+    ret
+}
+
+/// Issue a syscall with 6 arguments that the kernel may continue
+/// (`core/kernel/docs/syscalls.md` § Continued Syscalls), and return the
+/// primary return value. A continued call returns to user mode at the syscall
+/// instruction with its argument registers rewritten to the rest of the call,
+/// so every argument register is declared clobbered, unlike [`syscall6`]'s.
+///
+/// # Safety
+///
+/// The raw-wrapper contract in [`crate::arch`] § Safety.
+#[expect(
+    clippy::inline_always,
+    clippy::cast_possible_wrap,
+    reason = "syscall wrapper contains inline asm and must inline to the call site; the u64 \
+              syscall number is reinterpreted as an i64 register value with its bit pattern preserved"
+)]
+#[inline(always)]
+pub unsafe fn syscall6_continued(
+    nr: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+) -> i64
+{
+    let ret: i64;
+    let nr = nr as i64;
+    // SAFETY: inline asm issues syscall instruction per x86-64 ABI; syscall number in rax,
+    // args in rdi/rsi/rdx/r10/r8/r9, each declared clobbered because a continued call rewrites
+    // it; clobbers rcx/r11 as SYSCALL does. `nomem` is omitted as in `syscall6`;
+    // `nostack` holds because the asm itself does not use the Rust stack.
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inout("rax") nr => ret,
+            inout("rdi") a0 => _,
+            inout("rsi") a1 => _,
+            inout("rdx") a2 => _,
+            inout("r10") a3 => _,
+            inout("r8") a4 => _,
+            inout("r9") a5 => _,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
+    ret
+}

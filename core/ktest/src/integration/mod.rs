@@ -61,7 +61,9 @@ pub mod ipc_receiver_order;
 pub mod irq_level_no_false_recovery;
 pub mod irq_preserves_user_regs;
 pub mod irq_shared_line;
+pub mod mapping_call_delivery;
 pub mod mem_map_retyped_refused;
+pub mod mem_unmap_preempt;
 pub mod memory_lifecycle;
 pub mod memory_zero_preempt;
 pub mod memory_zero_stop;
@@ -241,6 +243,22 @@ pub fn run_all(ctx: &TestContext)
         memory_zero_preempt::run(ctx)
     );
     run_integration_test!("integration::memory_zero_stop", memory_zero_stop::run(ctx));
+    run_integration_test!(
+        "integration::mem_unmap_preempt",
+        mem_unmap_preempt::run(ctx)
+    );
+    run_integration_test!(
+        "integration::mem_unmap_stop",
+        mem_unmap_preempt::run_stop(ctx)
+    );
+    run_integration_test!(
+        "integration::mapping_call_delivery_run_limit",
+        mapping_call_delivery::run_limit(ctx)
+    );
+    run_integration_test!(
+        "integration::mapping_call_delivery_upcall",
+        mapping_call_delivery::upcall(ctx)
+    );
     run_integration_test!(
         "integration::rt_wake_placement",
         rt_wake_placement::run(ctx)

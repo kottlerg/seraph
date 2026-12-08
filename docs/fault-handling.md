@@ -575,18 +575,22 @@ limit and the count are the scheduler's; their syscall is `SYS_THREAD_SET_RUN_LI
 - **Delivery.** A pending run-limit fault is delivered at the thread's next return to user mode on
   the CPU it runs on; when it leaves the CPU first, its next dispatch posts the fault again, as for
   a pending upcall. The returns are a syscall's return, with the syscall's result already in its
-  registers, or the return from an interrupt taken in user mode, or from an exception at whose end
+  registers, or with the rest of the call in them for a continued syscall
+  ([syscalls.md](../core/kernel/docs/syscalls.md) § Continued Syscalls), or the return from an
+  interrupt taken in user mode, or from an exception at whose end
   the kernel preempted the thread: the returns of an upcall's two points ([Delivery
   points](#delivery-points)). An exception's return with no preemption is none, and the fault stays
   pending to the thread's next such return. It is delivered ahead of an upcall pending at the same
   return, which follows once a resume resolves the fault ([Nesting](#nesting)). A restarted syscall
-  ([Kernel Copies](#kernel-copies)) keeps the fault pending until its re-execution returns.
+  ([Kernel Copies](#kernel-copies)) keeps the fault pending until its re-execution returns; a
+  continued one delivers it at the continuation, and a resume makes the rest of the call.
 - **Message.** It is a `FAULT_KIND_EXCEPTION` fault through the thread's exception binding, as
   any exception is: the normalized code `FAULT_EXC_RUN_LIMIT`, auxiliary code `0`, and the
   thread's instruction pointer as `SYS_THREAD_READ_REGS` reads it ([Fault Message](#fault-message)).
   That is the address the thread returns to, except on RISC-V at a syscall's return, where it
   names the `ecall`, as for an upcall at the syscall point: the kernel steps past it on resume
-  unless the handler wrote another `pc`.
+  unless the handler wrote another `pc`. At a continued syscall's return it names the syscall
+  instruction on both architectures, which a resume executes again.
 - **Outcome.** Every reply and cancellation of an exception applies
   ([Delivery, Resume, and Kill](#delivery-resume-and-kill), [Reply](#reply)). A resume returns the
   thread to its registers with its count at zero, so it runs a full limit again before its next
@@ -627,7 +631,10 @@ A pending upcall is delivered at the first delivery point the thread reaches aft
 - **Syscall point** (`UPCALL_POINT_SYSCALL`): the return of any syscall of the thread, with the
   syscall's result already in its registers. A restartable syscall that re-executes after a fault
   of its user copy ([Kernel Copies](#kernel-copies)) has no return to deliver at until its
-  re-execution returns.
+  re-execution returns. A continued syscall's return is a syscall point
+  ([syscalls.md](../core/kernel/docs/syscalls.md) § Continued Syscalls): the instruction pointer
+  names the syscall instruction and the argument registers the rest of the call, so a handler that
+  resumes the thread resumes the call.
 - **Interrupt point** (`UPCALL_POINT_INTERRUPT`): only for an `UPCALL_ANY_INSTRUCTION` post. This
   is the return to user mode of an interrupt that preempted the thread, or of an exception at
   whose end the kernel preempted it for a higher-priority thread, so it reaches a thread that makes
@@ -645,7 +652,8 @@ receiver of the upcall class's endpoint. The message carries `FAULT_LABEL` and t
 and its data words are `FAULT_KIND_UPCALL`, the cookie, the delivery point, and the thread's
 instruction pointer as `SYS_THREAD_READ_REGS` reads it. On RISC-V at the syscall point, that
 pointer names the `ecall`; the kernel steps past it on resume unless the handler wrote another
-`pc`. The handler reads and edits the thread's registers as for a fault
+`pc`. At a continued syscall's return it names the syscall instruction on both architectures,
+and the resume executes it again. The handler reads and edits the thread's registers as for a fault
 ([Modifying the faulting thread](#modifying-the-faulting-thread)).
 
 Every disposition resumes the thread at its registers:

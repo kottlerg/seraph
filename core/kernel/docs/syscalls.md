@@ -36,9 +36,10 @@ Seraph uses the `SYSCALL`/`SYSRET` instructions on x86-64.
 All other registers are preserved across a syscall, except the extra return registers
 the IPC calls name (`r10` for `SYS_IPC_CALL`; `rsi` and `r10` for `SYS_IPC_RECV` and
 `SYS_IPC_REPLY_RECV`; `rsi` for `SYS_EVENT_RECV`) and the message registers a delivered message
-writes (below). The callee-saved set matches the System V AMD64 ABI (`rbx`, `rbp`, `r12`–`r15`),
-so a wrapper of `SYS_IPC_CALL`, `SYS_IPC_RECV` or `SYS_IPC_REPLY_RECV` declares `r12`–`r15`
-among its outputs.
+writes (below), and the argument registers of a continued call (§ Continued Syscalls), which
+hold unspecified values on return. The callee-saved set matches the System V AMD64 ABI (`rbx`,
+`rbp`, `r12`–`r15`), so a wrapper of `SYS_IPC_CALL`, `SYS_IPC_RECV` or `SYS_IPC_REPLY_RECV`
+declares `r12`–`r15` among its outputs.
 
 **Message registers:** MR0..MR5 are `r8`, `r9`, `r12`, `r13`, `r14` and `r15`. A message of
 at most `MSG_REGS_DATA_MAX` (6) data words carries them all in these registers: a sent message's
@@ -79,7 +80,8 @@ Seraph uses the `ECALL` instruction on RISC-V. The trap handler in `stvec` dispa
 All other registers are preserved, except the extra return registers the IPC calls name
 (`a2` for `SYS_IPC_CALL`; `a2` and `a3` for `SYS_IPC_RECV` and `SYS_IPC_REPLY_RECV`; `a2` for
 `SYS_EVENT_RECV`)
-and the message registers a delivered message writes (below).
+and the message registers a delivered message writes (below), and the argument registers of a
+continued call (§ Continued Syscalls), which hold unspecified values on return.
 Callee-saved registers are `s0`–`s11` and `sp` (matching the RISC-V calling convention); the
 kernel also restores `ra`.
 
@@ -113,8 +115,8 @@ On `SYSCALL`:
    `dispatch` reads the number from `rax` and arguments 0–5 from `rdi`, `rsi`, `rdx`,
    `r10`, `r8`, `r9`
 7. Kernel writes return values into the saved register frame, except for a
-   restarted syscall (§ Restartable Syscalls), whose frame `rip` it rewinds to the
-   `SYSCALL` instruction
+   restarted syscall (§ Restartable Syscalls) or a continued one (§ Continued Syscalls), whose
+   frame `rip` it rewinds to the `SYSCALL` instruction
 8. `cli`: interrupts stay off until `SYSRET` restores the user's `IF`. With shadow stacks
    on, `clrssbsy` releases the thread's supervisor token, which the shadow-stack pointer
    names again once every call has returned, and the pointer becomes 0
@@ -152,9 +154,10 @@ On `ECALL` from U-mode:
    entry stub does; every other cause goes through `trap_dispatch`
 6. `dispatch` reads the number from `a7` and arguments 0–5 from `a0`–`a5`
 7. `dispatch` writes return values into the saved register frame (`a0`, `a1`, and for
-   the IPC calls `a2`/`a3`), except for a restarted syscall (§ Restartable Syscalls)
+   the IPC calls `a2`/`a3`), except for a restarted syscall (§ Restartable Syscalls) or a
+   continued one (§ Continued Syscalls)
 8. After the syscall's return work, `dispatch` advances the saved `sepc` by 4, past the
-   `ecall`, unless the syscall is restarted or `sepc` was rewritten since its entry
+   `ecall`, unless the syscall is restarted or continued, or `sepc` was rewritten since its entry
    (`SYS_THREAD_WRITE_REGS`); until then `sepc` names the `ecall`
 9. The trap handler checks that `sepc` is a user address (a kernel-half `sepc` is a
    corrupt frame, which halts the hart with a report) and restores the user register file
@@ -182,6 +185,47 @@ a syscall made restartable MUST meet the same rule. A copy fault the live tables
 kernel sets) is retried in the kernel and reaches neither the handler nor the caller. The
 IPC buffer copies are not restartable: their faults fail or lose the transfer as
 § `SYS_IPC_BUFFER_SET` states.
+
+### Continued Syscalls
+
+`SYS_MEM_MAP`, `SYS_MEM_UNMAP`, `SYS_MEM_PROTECT` and `SYS_MMIO_MAP` work on the pages the
+caller names in 2 MiB pieces: each piece is at most 512 pages and ends at a 2 MiB boundary of the
+virtual address or at the span's end. Between two pieces the call takes the interrupts pending on
+its CPU, then tests the CPU's return work as `SYS_MEMORY_ZERO` does between two batches (a stop, a
+hold or an affinity move of the caller, an upcall, a run-limit fault, a thread that outranks the
+caller or that a displacement names, or a thread owed the CPU for a slice that expired during the
+call; § `SYS_MEMORY_ZERO` (79)). When the test finds work that may not wait, the call is
+continued: `dispatch` writes no return value, rewrites the argument registers that name the span
+so that they name the pages not yet done, and leaves the frame's instruction pointer at the syscall
+instruction, as for a restarted syscall. The return work runs (it switches, stops or delivers),
+and when the thread next runs in user mode it executes the syscall instruction again, which makes
+the rest of the call as a new entry: the capabilities are resolved and the arguments checked
+again. Every entry does at least one piece, so a call always advances. To its caller a continued
+call is one call, which returns once, with the result of its last entry. An entry that fails ends
+the call with that error, the pages of the pieces before it done.
+
+| Syscall | Arguments a continuation advances by the pages done |
+|---|---|
+| `SYS_MEM_MAP` | `virt` (argument 2), `offset_pages` (3), `page_count` (4) |
+| `SYS_MEM_UNMAP` | `virt` (1), `page_count` (2) |
+| `SYS_MEM_PROTECT` | `virt` (2), `page_count` (3) |
+| `SYS_MMIO_MAP` | `offset_pages` (4) |
+
+Every other register keeps what the thread entered with, the syscall number's among them (`rax`
+on x86-64, `a7` on RISC-V). The argument registers of these four calls are therefore not
+preserved, and a caller declares them all clobbered, as `shared/syscall`'s wrappers do. No lock and
+no pin is held from one entry to the next: another thread of the address space may map, unmap or
+protect pages of the span in between, as between two calls.
+
+A continuation is a delivery point for a run-limit fault and an upcall
+([docs/fault-handling.md](../../../docs/fault-handling.md#delivery-points) § Delivery points):
+the fault's or the upcall's instruction pointer is the syscall instruction, and the registers hold
+the advanced arguments, so a handler that resumes the thread resumes the call, and one that
+rewrites those registers changes what the call does next, as it could change any syscall the
+thread has not made yet. A thread stopped or held at a continuation shows the same state:
+`SYS_THREAD_READ_REGS` reports the syscall instruction's address as its instruction pointer, with
+the advanced arguments, and a `SYS_THREAD_WRITE_REGS` of those registers changes the rest of the
+call.
 
 ---
 
@@ -1551,7 +1595,8 @@ Map pages from a physical memory capability into an address space.
 | 4 | `page_count` | Number of pages to map (nonzero) |
 | 5 | `prot_bits` | Protection bits: bit 0 = READ, bit 1 = WRITE, bit 2 = EXECUTE; if none of them is set, derived from memory cap rights. Bit 8 = `MAP_SHARED_TEXT`, the shared-text mark. Any other bit is refused |
 
-**Return:** `rax`/`a0`: 0 on success; `SyscallError` on failure.
+**Return:** `rax`/`a0`: 0 on success; `SyscallError` on failure. The call maps its span in 2 MiB
+pieces and is continued between two of them (§ Continued Syscalls).
 
 If `prot_bits` sets a permission bit, the requested permissions must be a subset of the memory
 cap's rights. W^X is enforced: WRITE and EXECUTE may not both be set. Bit 0 (READ)
@@ -1567,10 +1612,11 @@ has, and the mark lasts until the frame's last mapping is removed, whatever flag
 mappings were made with. A mapper passes it for a frame other processes may map later, such as a
 page of a shared image, which a process's own thread capability must not patch while it alone maps
 it. The flag only restricts, so any mapper may pass it; it is not a permission, and it does not
-make the derivation above take `prot_bits` as explicit. The frames are marked once every check has
-passed and before the first page is mapped, so a call a check refuses marks nothing; one that runs
-out of memory partway, leaving the pages before the failing one mapped, leaves the mark on each
-frame of its range that a mapping still holds (see
+make the derivation above take `prot_bits` as explicit. A piece's frames are marked once every check
+has passed and before the piece's first page is mapped, so a call a check refuses marks nothing;
+one that fails partway (out of memory, or a check of a later piece, below), leaving the pages
+before the failing one mapped, leaves the mark on each frame of its range that a mapping still
+holds (see
 [memory-internals.md § Frame Map Table](memory-internals.md#frame-map-table-mmframe_maprs),
 Shared-text mark).
 
@@ -1584,9 +1630,9 @@ Each page takes its frame's memory type: write-through inside the persistent-sto
 (`InitInfo.pstore_memory_cap`, and any cap derived from it), write-back elsewhere, whatever cap
 maps it (see [arch-interface.md § `paging`](arch-interface.md#paging--archcurrentpaging)).
 
-Once every page is mapped, each 2 MiB window of the range whose 512 pages are now one translation
+Once a piece is mapped, the 2 MiB window it completed, when its 512 pages are now one translation
 (contiguous frames from a 2 MiB-aligned one, the same rights, grant and write-back memory type,
-and on x86-64 not executable) becomes one large leaf; the call checks only when its `virt` and
+and on x86-64 not executable), becomes one large leaf; the call checks only when its `virt` and
 frame are congruent modulo 2 MiB. Every later call still works on 4 KiB pages: an unmap, protect
 or remap of part of the window makes it 512 leaves again first (see
 [memory-internals.md § Large Leaves](memory-internals.md#large-leaves)).
@@ -1601,11 +1647,16 @@ applies to its split offset (see
 [docs/capability-model.md § Typed Memory](../../../docs/capability-model.md#typed-memory)). While
 the mapping lives, no retype carves its pages (see [Capability Syscalls](#capability-syscalls)).
 A call that races a retype advancing the cursor over the requested range may fail with
-`InvalidArgument` even when that retype is itself refused. Once the range's frames are counted,
-the call resolves `memory_cap` a second time, and it fails with `InvalidCapability` if the
+`InvalidArgument` even when that retype is itself refused. Each piece is checked and counted on
+its own: under the Memory object's read lock its frames are counted in the frame map, and the
+piece must still lie inside the object's current size and at or above the page-rounded retype
+cursor; then the call resolves `memory_cap` again, and it fails with `InvalidCapability` if the
 capability was revoked or deleted in between. A revoke therefore either stops the map or is
 followed by a mappings count that includes it (see
-[memory-internals.md § Frame Map Table](memory-internals.md#frame-map-table)).
+[memory-internals.md § Frame Map Table](memory-internals.md#frame-map-table)). A split that
+shrinks the object below a later piece, a retype that reaches one, or a revoke or delete of
+`memory_cap` between two pieces ends the call with that error, the pages of the pieces before it
+mapped.
 
 **Capability requirements:** `memory_cap` (Map), `aspace_cap` (Map).
 
@@ -1614,7 +1665,8 @@ followed by a mappings count that includes it (see
 bit other than READ, WRITE, EXECUTE and `MAP_SHARED_TEXT`, checked before the capabilities; zero
 page count,
 size/offset overflow, `offset_pages` + `page_count` past the end of the memory cap's region, or
-`offset_pages` below the page-rounded retype bump cursor), `InvalidCapability` (also:
+`offset_pages` below the page-rounded retype bump cursor; also a piece the object no longer
+covers, or that a retype reached, while the call runs), `InvalidCapability` (also:
 `memory_cap` revoked or deleted while the call runs), `InsufficientRights` (requested prot
 exceeds cap rights), `WxViolation` (both WRITE and EXECUTE requested), `OutOfMemory` (page table
 allocation failure, or a frame already named by 2^31 - 1 user mappings).
@@ -1632,13 +1684,17 @@ Remove a mapping from an address space.
 | 0 | `aspace_cap` | Address space capability (Map rights) |
 | 1 | `virt` | Virtual address to unmap (page-aligned, user range) |
 | 2 | `page_count` | Number of pages to unmap (nonzero) |
-| 3 | `flags` | Bit `MEM_UNMAP_RECLAIM_PTS`: tear down the span in 2 MiB pieces and reclaim now-empty intermediate page tables, with one invalidation per piece that changed a translation, plus one more each time the piece's cleared frames overflow the frame-map release batch |
+| 3 | `flags` | Bit `MEM_UNMAP_RECLAIM_PTS`: also reclaim the intermediate page tables the unmap leaves empty |
 
-**Return:** `rax`/`a0`: 0 on success; `SyscallError` on failure.
+**Return:** `rax`/`a0`: 0 on success; `SyscallError` on failure. The call is continued between
+two of its 2 MiB pieces (§ Continued Syscalls).
 
 The physical frame is not freed — only the virtual mapping is removed. The memory
-capability continues to exist. TLB shootdowns are performed on all CPUs running
-threads in `aspace_cap` (see [memory-internals.md](memory-internals.md) § SMP TLB Shootdown).
+capability continues to exist. The call clears its span in 2 MiB pieces, passing over an absent
+page table whole, each piece that changed a translation invalidated on every CPU running threads
+in `aspace_cap` before the next begins, with one more invalidation each time the piece's cleared
+frames overflow the frame-map release batch (see [memory-internals.md](memory-internals.md) § SMP
+TLB Shootdown).
 
 **Capability requirement:** `aspace_cap` must have Map rights.
 
@@ -1672,11 +1728,13 @@ that mapped it, which `SYS_MEM_MAP` and `SYS_MMIO_MAP` record in the page (see
 [memory-internals.md § Leaf Grant](memory-internals.md#leaf-grant)): a page becomes writable only
 if that capability carried WRITE, and executable only if it carried EXECUTE, so a `SYS_MMIO_MAP`
 page never becomes executable, and one mapped through a Map-only cap stays read-only. Pages are
-changed in order, and a page that refuses ends the call with the pages before it already
+changed in order, in 2 MiB pieces, each piece whose pages lost a right invalidated once on the
+other CPUs running the space before the next begins, and the call is continued between two pieces
+(§ Continued Syscalls); a page that refuses ends the call with the pages before it already
 changed. Only the permissions change: each page keeps its memory type, so an uncacheable
 `SYS_MMIO_MAP` page stays uncacheable. A protect that changes the rights of part of a large leaf
-makes it 512 leaves first, and once every page is changed each 2 MiB window of the range that is
-one translation again becomes one large leaf (see
+makes it 512 leaves first, and once a piece is changed each 2 MiB window of it that is one
+translation again becomes one large leaf (see
 [memory-internals.md § Large Leaves](memory-internals.md#large-leaves)).
 
 A protect to executable synchronises instruction fetch on every CPU before the first leaf turns
@@ -1762,8 +1820,11 @@ rather than the default writeback caching (see
 | 1 | `mmio_cap` | MMIO region capability (Map rights) |
 | 2 | `virt` | Virtual address to map at (page-aligned, user range) |
 | 3 | `flags` | Reserved (cache-mode overrides, etc.); ignored today |
+| 4 | `offset_pages` | First page of the region to map, at `virt + offset_pages * 4096`; 0 maps the whole region. A continuation advances it (§ Continued Syscalls) |
 
-**Return:** `rax`/`a0`: 0 on success; `SyscallError` on failure.
+**Return:** `rax`/`a0`: 0 on success; `SyscallError` on failure. The call maps the region's pages
+from `offset_pages` on in 2 MiB pieces and is continued between two of them (§ Continued
+Syscalls).
 
 MMIO mappings are never executable, and mapping writability is derived from the
 `mmio_cap`'s Write right, not from `flags`. The kernel forces the uncacheable
@@ -1786,7 +1847,8 @@ object is freed); a retry at the same `virt` reuses the record.
 
 **Errors:** `InvalidAddress` (unaligned or non-canonical `virt`, `virt` below `USER_VA_FLOOR`, or
 range leaves the user half), `InvalidCapability`, `InsufficientRights` (a cap lacks Map),
-`InvalidArgument` (MMIO region size zero or not page-aligned, or size overflow), `OutOfMemory`
+`InvalidArgument` (MMIO region size zero or not page-aligned, size overflow, or `offset_pages` not
+below the region's page count), `OutOfMemory`
 (page table allocation failure, or the caller's `CSpace` pool cannot fund a spill chunk for a
 mapping past the inline records), `QuotaExceeded` (the address space's reference count is at its
 2^30 ceiling, which the record's reference is checked against; nothing is recorded or mapped).
@@ -2348,11 +2410,14 @@ retype free-clear, event-queue creation, or derivation-lock window between batch
 completes at the first tick with preemption enabled after the section, or at the target's next
 return to user mode when a thread queued on its CPU outranks it. Callers that need a bounded stop
 latency MUST budget a slice for each slice expiry the target can spend in such a section. A target
-inside `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` or `SYS_MEMORY_COPY` is the exception among the
-batched calls: the call reads the stop at its next batch, ends with the count so far, and its
-return deschedules the target, so the stop completes within one batch of the call
-(§ `SYS_MEMORY_ZERO` (79)). A stop that lands in the call's last batch finds no next batch: the
-call returns its whole count, and the stop completes at the target's first tick after the return.
+inside `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` or `SYS_MEMORY_COPY`, or inside `SYS_MEM_MAP`,
+`SYS_MEM_UNMAP`, `SYS_MEM_PROTECT` or `SYS_MMIO_MAP`, is the exception among the batched calls:
+the call reads the stop at its next batch or 2 MiB piece and ends, a store with the count so far
+(§ `SYS_MEMORY_ZERO` (79)) and a mapping call as a continuation (§ Continued Syscalls), and its
+return deschedules the target, so the stop completes within one batch or piece of the call. A
+target stopped at a continuation, started again, makes the rest of the call. A stop that lands in
+the call's last batch or piece finds no next one: the call returns, and the stop completes at the
+target's first tick after the return.
 
 **Capability requirement:** `thread_cap` must have Control rights.
 
@@ -4708,16 +4773,19 @@ intact (see [capability-internals.md](capability-internals.md) § Safe Delegatio
   shootdown before returning; fresh maps and permission widenings instead rely on the
   page-fault handler's spurious-fault retry, which re-walks the live page table on
   first remote access (see [memory-internals.md](memory-internals.md) § SMP TLB Shootdown).
-  Either way the end state is coherent before the access completes.
+  Either way the end state is coherent before the access completes. A call continued between its
+  2 MiB pieces (§ Continued Syscalls) is not atomic for its whole span: until it returns, another
+  thread can observe the pieces done changed and the rest not, and each piece completes its
+  shootdown before the next begins.
 
 - **Syscalls are not preempted.** Syscall context runs with interrupts masked.
   Long-running operations (revocation traversal, SMP TLB shootdown waits) proceed in
   bounded batches or in preempt-disabled, interrupt-enabled windows, and re-check
   state between batches (see [scheduling-internals.md](scheduling-internals.md)
   § Lock Hierarchy). `SYS_MEM_MAP`, `SYS_MEM_UNMAP`, `SYS_MEM_PROTECT` and `SYS_MMIO_MAP`, whose
-  pages the caller names, take the interrupts pending on their CPU between batches of 512 pages, and
-  a `MEM_UNMAP_RECLAIM_PTS` unmap between 2 MiB pieces, without returning early
-  ([memory-internals.md](memory-internals.md) § Interrupt Windows of the Mapping Syscalls).
+  pages the caller names, take the interrupts pending on their CPU between their 2 MiB pieces, and
+  are continued there on the conditions that end the stores below (§ Continued Syscalls;
+  [memory-internals.md](memory-internals.md) § Interrupt Windows of the Mapping Syscalls).
   `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` and `SYS_MEMORY_COPY`, whose length the
   caller chooses, also return between two of their batches when a thread may outrank the caller,
   a displacement names it (a home pass, a pull that keeps a pass, or a tick that finds a tail

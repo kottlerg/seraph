@@ -197,18 +197,21 @@ The frame map table holds one 32-bit word per 4 KiB frame of RAM: the frame's co
 Every path that installs or removes a user leaf keeps it, on both architectures, and the paging
 code's comments refer here rather than restate it:
 
-- **Install.** `AddressSpace::map_page` and `map_page_pooled` raise the new frame's count before
-  the leaf is written, so the count covers the leaf from the moment any CPU can walk it, and
-  `map_group_pooled` raises the counts of all 16 frames of a group before it writes any leaf and
-  lowers them again when it writes none (§ NAPOT Contiguity (RISC-V)). These three functions back
+- **Install.** `AddressSpace::map_page`, `map_page_pooled` and `LeafPiece::map_page` raise the
+  new frame's count before the leaf is written, so the count covers the leaf from the moment any CPU
+  can walk it, and `map_group_pooled` raises the counts of all 16 frames of a group before it writes
+  any leaf and lowers them again when it writes none (§ NAPOT Contiguity (RISC-V)). These four
+  functions back
   every user mapping: `SYS_MEM_MAP`, `SYS_MMIO_MAP`, and the Phase-9 bootstrap maps of init's
   address space. Each refuses a page outside the user range `[USER_VA_FLOOR, user_va_top)`, or a
   group with any page outside it, before a count is raised, so no path installs a leaf below the
   floor ([docs/memory-model.md § Userspace Layout](../../../docs/memory-model.md#userspace-layout)).
 - **Replace.** A map over a present leaf lowers the replaced frame's count after the rewrite's
-  TLB invalidation (the remote shootdown when the rewrite needs one) has completed.
+  TLB invalidation (the remote shootdown when the rewrite needs one) has completed: for a
+  `LeafPiece`, the piece's ranged invalidation, at its end or, when the batch of replaced frames
+  fills, before the batch is drained; for `map_page_pooled`, the page's own.
 - **Remove.** `unmap_page` lowers the count after its remote shootdown. The span paths
-  (`unmap_region_pooled`, and `unmap_region_if_phys` for a freed Mmio object's mappings) walk
+  (`unmap_piece`, and `unmap_region_if_phys` for a freed Mmio object's mappings) walk
   their span in 2 MiB pieces (§ Interrupt Windows of the Mapping Syscalls), collect each piece's
   cleared frames in a bounded batch and lower them after the piece's invalidation; a full batch is
   drained first behind an invalidation of the piece on every CPU running the space.
@@ -370,7 +373,7 @@ the retained reason under it (`AddressSpace::retained_end`).
    `pt_lock`, call `arch::current::paging::map_user_page_pooled` / `unmap_user_page`
    (`unmap_user_region_pooled` for a `MEM_UNMAP_RECLAIM_PTS` unmap) /
    `protect_user_page`, then perform TLB management (see TLB Management section
-   below). Each takes this CPU's pending interrupts between batches of its pages
+   below). Each takes this CPU's pending interrupts between its 2 MiB pieces
    (§ Interrupt Windows of the Mapping Syscalls).
 
 4. **Destruction**: when the address space's reference count reaches zero (see
@@ -397,49 +400,57 @@ when the page is first written
 A syscall runs with interrupts masked, and the pages of `SYS_MEM_MAP`, `SYS_MEM_UNMAP`,
 `SYS_MEM_PROTECT` and `SYS_MMIO_MAP` are as many as the caller names: up to the Memory object's
 size, or the whole user range for an unmap or a protect, mapped or not. Each page costs a page-table
-walk, a leaf write and a local invalidation. So each of these loops takes this CPU's pending
-interrupts (`cap::object::interrupt_window`) between batches of `MAPPING_BATCH_PAGES` (512) pages,
-one leaf table's worth, and a call masks interrupts for one batch at a time: a TLB-shootdown or
-wakeup IPI sent to the CPU is acknowledged, and its timer tick taken, meanwhile. A window takes the
-interrupts and returns to the loop: the call is not preempted, and keeps running on this CPU.
+walk, a leaf write and a local invalidation. So each call works in the 2 MiB-aligned pieces of
+`mm::address_space::region_pieces` (`syscall::long_call::in_pieces`), each at most one leaf table,
+`MAPPING_BATCH_PAGES` (512) pages, and between two pieces takes this CPU's pending interrupts
+(`cap::object::interrupt_window`) and reads its return work (`long_call::stops_after_batch`). A call
+masks interrupts for one piece at a time: a TLB-shootdown or wakeup IPI sent to the CPU is
+acknowledged, and its timer tick taken, between two pieces. When the return work holds work that may
+not wait for the rest of the call, the call ends as a continuation, and its return to user mode
+switches, stops or delivers ([syscalls.md](syscalls.md) § Continued Syscalls). No lock and no pin is
+held from one piece to the next.
 
-- **Page loops.** `SYS_MEM_UNMAP` without `MEM_UNMAP_RECLAIM_PTS`, `SYS_MEM_PROTECT` and
-  `SYS_MMIO_MAP` hold no lock between two pages, so a window opens before the page that follows a
-  full batch. `SYS_MEM_MAP`'s mapping loop (`syscall::mem::map_range`) counts a 16-page group as
-  its pages (§ NAPOT Contiguity (RISC-V)), so a batch never holds more than 512 pages.
-- **`SYS_MEM_MAP`'s Memory read lock.** The Memory object's read lock orders the call against a
-  split (`SYS_MEMORY_SPLIT` shrinks the object under the write lock) for the bound check, and for
-  the bound, base and retype-cursor checks the pins make final (§ Frame Map Table, Retype check).
-  A span of one batch at most is pinned and its cursor checked under the hold of the bound check:
-  its pin loop opens no window, so the hold masks a waiting writer for one batch at most. A longer
-  span is pinned with no lock held: a split or a merge waits on the write lock with interrupts
-  masked, holding the derivation lock, so a hold across a loop whose length the caller chooses
-  would mask that CPU, and every CPU waiting on the derivation lock, for the whole loop. Its checks
-  run under a second hold, after the pins; a split between the two holds that shrank the object
-  below the span fails them, and the pins drop. Either way the lock is released before the mapping
-  loop, which holds no lock. From there the pins, held to the call's return, order the call against
-  each party the lock ordered it against: a retype's `any_mapped` check sees them, on this object
-  or on a tail split off it later; a revocation is ordered by the second handle lookup, made after
-  them (Revoke check); and a split reads neither mappings nor pins, so a split that lands while the
-  loop runs leaves what the same split after the call leaves. The pins drop on every exit, with no
-  lock held, a failed mapping loop's included, and the pages it mapped before the failure stay
-  mapped, as `SYS_MEM_MAP` documents.
+- **Leaf pieces.** `SYS_MEM_MAP`, `SYS_MMIO_MAP` and `SYS_MEM_PROTECT` write a piece's leaves page
+  by page in one `mm::address_space::LeafPiece`, with preemption disabled: each page's leaf is
+  written, and invalidated on this CPU, under its own `pt_lock` hold, and the remote invalidation
+  that a replaced or narrowed leaf owes is made once for the piece, ranged, at its end
+  (§ SMP TLB Shootdown), the replaced frames' counts lowered after it (§ Frame Map Table).
+  `SYS_MEM_MAP`'s mapping loop (`syscall::mem::map_range`) maps a whole 16-page group in one step
+  where it can (§ NAPOT Contiguity (RISC-V)). A call of one page has no piece to share an
+  invalidation with: `SYS_MEM_MAP` maps it with `AddressSpace::map_page_pooled`, `SYS_MEM_PROTECT`
+  protects it with `AddressSpace::protect_page`, and `SYS_MEM_UNMAP` without
+  `MEM_UNMAP_RECLAIM_PTS` clears it with `AddressSpace::unmap_page`, each with the page's own
+  invalidation. A call whose span lies in one piece (`mm::address_space::in_one_piece`) makes that
+  piece with no piece walk.
+- **`SYS_MEM_MAP`'s Memory read lock.** The Memory object's read lock orders each piece against a
+  split (`SYS_MEMORY_SPLIT` shrinks the object under the write lock). Under one hold a piece's
+  frames are pinned and its bound, base and retype-cursor checks made final (§ Frame Map Table,
+  Retype check), and the lock is released before the piece is mapped. The pin loop covers one piece,
+  so the hold masks a waiting writer for one piece at most: a split or a merge waits on the write
+  lock with interrupts masked, holding the derivation lock, so a hold across the whole span, whose
+  length the caller chooses, would mask that CPU, and every CPU waiting on the derivation lock, for
+  the whole call. From there the piece's pins, held until the piece is mapped, order it against each
+  party the lock ordered it against: a retype's `any_mapped` check sees them, on this object or on a
+  tail split off it later; a revocation is ordered by the handle lookup each piece makes after its
+  pins (Revoke check); and a split reads neither mappings nor pins, so a split that lands while the
+  piece is mapped leaves what the same split after the piece leaves, and the next piece's checks see
+  it. A split that shrank the object below a later piece fails that piece's checks and ends the
+  call, the pages of the earlier pieces mapped, as `SYS_MEM_MAP` documents. The pins drop on every
+  exit, with no lock held, a failed piece's included.
 - **The frame pins.** The pin loop, the shared-text marks of `MAP_SHARED_TEXT` and the unpins, one
-  frame-map read-modify-write per frame each, take their windows like the page loops, with no lock
-  held. Two run under the read lock, and each covers one batch at most, so neither reaches a window:
-  the pin loop of a span of one batch at most, and the unpins of that loop when a frame's count is
-  saturated and the pin fails.
-- **Region walks.** `SYS_MEM_UNMAP` with `MEM_UNMAP_RECLAIM_PTS` (`unmap_region_pooled`) and the
-  withdrawal of a freed Mmio object's mappings (`unmap_region_if_phys`) walk their span in
-  2 MiB-aligned pieces (`mm::address_space::region_pieces`): each piece covers at most one leaf
-  table, is one `pt_lock` hold with preemption disabled that ends with the piece's invalidation
-  (§ SMP TLB Shootdown), and is followed by a window with no lock held. The reclaim walk still frees
-  every table its span leaves empty: a piece frees its leaf table when it empties it, and the upper
-  tables when their last child goes. A piece that cleared no leaf and freed no table invalidates
-  nothing.
-- **Promotion.** `SYS_MEM_MAP` and `SYS_MEM_PROTECT` promote the 2 MiB windows their range
-  completed after their page loop, with no lock held, in `pt_lock` holds of at most `PROMOTE_BATCH`
-  windows each, and take a window between two holds (§ Large Leaves).
+  frame-map read-modify-write per frame each, cover one piece each and open no window.
+- **Region walks.** `SYS_MEM_UNMAP` (`AddressSpace::unmap_piece`) and the withdrawal of a freed Mmio
+  object's mappings (`unmap_region_if_phys`) walk their span in the same pieces: each piece passes
+  over an absent table whole, is one `pt_lock` hold with preemption disabled that ends with the
+  piece's invalidation (§ SMP TLB Shootdown), and is followed by a window with no lock held. With
+  `MEM_UNMAP_RECLAIM_PTS` the walk frees every table its span leaves empty: a piece frees its leaf
+  table when it empties it, and the upper tables when their last child goes. Without it every table
+  stays, but a large leaf whose window lies wholly in the span is cleared whole, and its
+  demotion-stack frame is freed to the pool (§ Large Leaves). A piece that cleared no leaf and freed
+  no table invalidates nothing.
+- **Promotion.** `SYS_MEM_MAP` and `SYS_MEM_PROTECT` promote the 2 MiB windows a piece completed
+  once the piece has ended, with no lock held, in `pt_lock` holds of at most `PROMOTE_BATCH` windows
+  each, and take a window between two holds (§ Large Leaves).
 
 ---
 
@@ -575,7 +586,7 @@ bracket (`sfence.w.inval` … `sinval.vma` per page … `sfence.inval.ir`), arch
 equivalent to an `sfence.vma` per page but paying the fence cost once; on x86-64 the
 brackets are no-ops and the per-page calls are `invlpg` / INVPCID. The single-VA
 primitives stay `sfence.vma` — for one address a bracket is three instructions instead of
-one. Region teardown (`unmap_region_pooled`) invalidates each 2 MiB piece of its span with the
+one. A span unmap (`unmap_piece`) invalidates each 2 MiB piece of its span with the
 window when the piece covers up to `RANGE_FLUSH_CEILING_PAGES` (32) pages and with the coarse full
 flush above that, where one working-set refill is cheaper than per-page walks. A piece that frees
 an intermediate table takes the full flush on RISC-V whatever its size: a VA-form fence need only
@@ -706,7 +717,7 @@ Each hold runs:
    lock-free spurious-fault walk sees either shape.
 2. One invalidation of the space on every CPU that runs it, paging-structure caches included,
    for the whole batch (`AddressSpace::invalidate_everywhere`: the `tlb_gen` bump, a local full
-   flush where the space is active, and the full-flush shootdown, as `unmap_region_pooled` does).
+   flush where the space is active, and the full-flush shootdown, as `unmap_piece` does).
    The flush must drop every cached path to the old table before step 4 reuses its first word, and
    every 4 KiB entry of the window, which would otherwise keep serving its page and hide the large
    leaf. A ranged invalidation of the window is 512 pages, past `RANGE_FLUSH_CEILING_PAGES` (32),
@@ -784,12 +795,17 @@ When a mapping is modified in an address space that has active threads on other 
 stale TLB entries on those CPUs may need invalidation. The leaf PTE is edited under
 the per-address-space `pt_lock`, which is then **released before** any cross-CPU
 work: holding it across the IPI ack-wait would serialize every concurrent map/unmap
-on the address space behind cross-CPU latency. Region teardown (`unmap_region_pooled`) is
+on the address space behind cross-CPU latency. A span unmap (`unmap_piece`) is
 the exception: each 2 MiB piece of its span (§ Interrupt Windows of the Mapping Syscalls) holds
 `pt_lock` across the piece's shootdown, plus one invalidation of the piece under `pt_lock` each
 time the cleared frames overflow the frame-map release batch (§ Frame Map Table), so that no CPU can
 reuse a just-freed page-table frame before every TLB and paging-structure cache is clean; the
-contended `pt_lock` path enables interrupts, so a waiting CPU still acks the IPI.
+contended `pt_lock` path enables interrupts, so a waiting CPU still acks the IPI. A mapping
+syscall's leaf piece (`LeafPiece`, § Interrupt Windows of the Mapping Syscalls) edits each leaf
+under its own `pt_lock` hold as above, but makes the remote shootdowns its Replace rewrites owe as
+one, at the piece's end: ranged over the piece, a full flush above `RANGE_FLUSH_CEILING_PAGES`,
+after the `tlb_gen` bump of step 2. Preemption stays disabled from the piece's first edit to that
+shootdown, and the replaced frames' counts drop after it (§ Frame Map Table).
 The withdrawal of an `SYS_MMIO_MAP` mapping when its Mmio object is freed
 (`unmap_region_if_phys`) clears each 2 MiB piece's leaves under one `pt_lock` hold, skipping a
 page remapped to other memory, and issues one invalidation for the piece after releasing it (plus

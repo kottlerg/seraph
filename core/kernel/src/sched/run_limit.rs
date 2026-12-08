@@ -339,11 +339,13 @@ unsafe fn terminate(tcb: *mut ThreadControlBlock, ip: u64) -> !
 
 /// The delivery of a pending run-limit fault at a syscall's return, ahead of
 /// the syscall delivery point of an upcall: the thread's published
-/// `trap_frame` holds what the syscall returns with.
+/// `trap_frame` holds what the syscall returns with, its result or a
+/// continued call's rest (`ipc::upcall::deliver_at_syscall`).
 ///
 /// # Safety
 /// Syscall context on the caller's kernel stack, after the frame holds the
-/// syscall's result; no lock is held, interrupts disabled.
+/// syscall's result or a continued call's rest; no lock is held, interrupts
+/// disabled.
 #[cfg(not(test))]
 pub unsafe fn deliver_at_syscall()
 {

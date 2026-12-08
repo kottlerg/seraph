@@ -4695,8 +4695,6 @@ fn record_shared(l: &MemLedger, req: &IpcMessage, answer: &mut Answer) -> Option
     // with no split ([`free_pool::Ledger::fault_shared_window`]), and one of
     // another class's goes to an exclusive hold, which releases the window
     // ([`select_fault_pages`]).
-    let order = answer.order;
-    let class = l.pool.window_class(order.home(), |_| order);
     // SAFETY: this thread holds G shared and the stripe of `rec`, the
     // process the fault's badge names (`stripe_key`), which its turn took
     // before G; `answer.cache` and `answer.slots` are this thread's caches,
@@ -4712,7 +4710,10 @@ fn record_shared(l: &MemLedger, req: &IpcMessage, answer: &mut Answer) -> Option
             last_pressure_state(),
             pool_total_pages(),
             &mut answer.runs,
-            Superpages::Served { class },
+            Superpages::Served {
+                home: answer.order.home(),
+                order: &answer.order,
+            },
         )
     }
     .ok()?;

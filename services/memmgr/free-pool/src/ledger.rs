@@ -74,7 +74,7 @@ use crate::commit::{self, CommitNeed};
 use crate::deferred::{DeferredList, RecheckBudget};
 use crate::disk::SwapSlots;
 use crate::index::{ProcessIndex, WordStore, grant_key};
-use crate::pool::{FreePool, MAX_GRANT_RUNS};
+use crate::pool::{FreePool, MAX_GRANT_RUNS, NodeOrder};
 use crate::short_draw::{ShortDraw, Weighed};
 use crate::window::{self, FaultSpan, WindowRuns};
 use crate::{
@@ -254,17 +254,20 @@ pub enum BackError
 /// superpage windows (`services/memmgr/docs/memory-pool.md` § Superpage
 /// windows; [`Ledger::fault_shared_window`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Superpages
+pub enum Superpages<'o>
 {
-    /// At `NORMAL`, a reserved chunk of a window of node class `class`, the
-    /// faulting thread's window class ([`FreePool::window_class`]), is backed
-    /// with its part of its window's run; a reserved chunk of a window of
-    /// another class, which the exclusive hold releases, and a fault that
-    /// opens a window go to an exclusive hold.
+    /// At `NORMAL`, a reserved chunk of a window of the faulting thread's
+    /// window class ([`FreePool::window_class`] of `home` and `order`) is
+    /// backed with its part of its window's run; a reserved chunk of a window
+    /// of another class, which the exclusive hold releases, and a fault that
+    /// opens a window go to an exclusive hold. The class is read only for a
+    /// reserved chunk, so a fault on any other pays nothing for it.
     Served
     {
-        /// The faulting thread's window class.
-        class: u8,
+        /// The faulting thread's node class.
+        home: u16,
+        /// The faulting thread's node order.
+        order: &'o NodeOrder,
     },
     /// A reserved chunk's fault goes to an exclusive hold, and a fault is
     /// served as though no window opened.
@@ -5792,7 +5795,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         slots: &mut SlotCache,
         reserve: u64,
         probe: Option<chunk::Probe>,
-        windows: Superpages,
+        windows: Superpages<'_>,
     ) -> Result<FrameDesc, Escalate>
     {
         const PAGES: u64 = DEMAND_CHUNK_PAGES as u64;
@@ -5810,11 +5813,12 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         let entry = probe.entry();
         if chunk_pages == DEMAND_CHUNK_PAGES && entry.state() == ChunkState::Reserved
         {
-            let Superpages::Served { class } = windows
+            let Superpages::Served { home, order } = windows
             else
             {
                 return Err(Escalate::Window);
             };
+            let class = self.pool.window_class(home, |_| *order);
             let at = Placed {
                 rec,
                 charged,
@@ -6259,7 +6263,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         last: PressureState,
         pool_total: u64,
         runs: &mut WindowRuns,
-        windows: Superpages,
+        windows: Superpages<'_>,
     ) -> Result<(), Escalate>
     {
         let mut probes = WindowProbes::around(0);
@@ -10809,7 +10813,10 @@ mod tests
                 slots,
                 0,
                 None,
-                Superpages::Served { class: 0 },
+                Superpages::Served {
+                    home: 0,
+                    order: &NodeOrder::ONE_NODE,
+                },
             )
         }
     }
@@ -11875,7 +11882,21 @@ mod tests
         let mut slots = SlotCache::EMPTY;
         l.arena.fill_cache(&mut slots);
         let va = nth_chunk(0, 5);
-        for (class, taken) in [(0u8, false), (1, true)]
+        // Node 1 has memory, so a thread of node 1 is of window class 1, and
+        // one of node 0, which has none, of class 0, the only node of its
+        // order.
+        l.pool.place_by(|_| 1);
+        l.pool
+            .push(
+                &mut l.arena,
+                FreeRun {
+                    cap_slot: 900,
+                    page_count: CP,
+                    phys_base: SP_PHYS + 8 * SUPERPAGE_BYTES,
+                },
+            )
+            .unwrap();
+        for (home, taken) in [(0u16, false), (1, true)]
         {
             // SAFETY: the test ledger is not shared.
             let got = unsafe {
@@ -11887,10 +11908,13 @@ mod tests
                     &mut slots,
                     0,
                     None,
-                    Superpages::Served { class },
+                    Superpages::Served {
+                        home,
+                        order: &NodeOrder::ONE_NODE,
+                    },
                 )
             };
-            assert_eq!(got.is_ok(), taken, "class {class}");
+            assert_eq!(got.is_ok(), taken, "home {home}");
             if !taken
             {
                 assert!(matches!(got, Err(Escalate::Window)));
@@ -13075,7 +13099,10 @@ mod tests
                     PressureState::START,
                     total,
                     &mut runs,
-                    Superpages::Served { class: 0 },
+                    Superpages::Served {
+                        home: 0,
+                        order: &NodeOrder::ONE_NODE,
+                    },
                 )
             }
             .map(|()| runs)

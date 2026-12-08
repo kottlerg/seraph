@@ -1099,6 +1099,9 @@ impl FreePool
     /// `want` pages at `first`'s base, as [`FreePool::take_exactly`]
     /// does. Returns the cap and its physical base; `None` when a split is
     /// refused, the pool then holding the pages it held.
+    // Out of line, so a selection of no whole number of chunks, which
+    // `select` gives `take_exactly` itself, keeps the code it had.
+    #[inline(never)]
     fn take_contiguous<S: SlotStore>(
         &mut self,
         arena: &mut Arena<S>,
@@ -1207,9 +1210,18 @@ impl FreePool
             count: 0,
         };
         let covering = self.covering(arena, u64::from(want));
+        // A selection of no whole number of chunks takes the plain split,
+        // and so pays nothing for the chunk alignment.
         if let Some(c) = covering
-            && let Some((cap, phys)) =
+            && let Some((cap, phys)) = if u64::from(want)
+                .is_multiple_of(u64::from(DEMAND_CHUNK_PAGES))
+            {
                 self.take_contiguous(arena, c, FreePool::covering, want, &mut split)
+            }
+            else
+            {
+                self.take_exactly(arena, c, want, &mut split)
+            }
         {
             grant.entries[0] = (cap, want, phys);
             grant.count = 1;

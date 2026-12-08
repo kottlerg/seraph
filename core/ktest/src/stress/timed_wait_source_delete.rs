@@ -21,8 +21,8 @@
 //! ## How this exercises it
 //!
 //! Each cycle parks a waiter on a copy of a fresh source with a 1 ms timeout,
-//! re-arming on every timeout, and the controller — pinned off CPU 0, where
-//! the timer runs — destroys the source (revoke the copy, delete the
+//! re-arming on every timeout, and the controller — pinned to CPU 1, off the
+//! waiter's CPU, whose own tick expires the wait — destroys the source (revoke the copy, delete the
 //! original) after a sleep and a varying spin, so the delete lands around the
 //! waiter's deadlines. Half the cycles use a notification, half an event
 //! queue. The tripwires are the kernel's (a freed source's lock or waiter
@@ -45,7 +45,8 @@
 //! 1 ms span while the waiter is known to be running. The log counts the
 //! held cycles run.
 //!
-//! Needs **≥ 2 CPUs** (the destroy must run concurrently with CPU 0's timer).
+//! Needs **≥ 2 CPUs** (the destroy must run concurrently with the tick of the
+//! waiter's CPU).
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -263,8 +264,9 @@ fn race(
     // waiter is deleted before the next starts.
     // SAFETY: `STRESS_STACKS` is a static array of stacks, reached only through `addr_of!`.
     let stack = unsafe { ChildStack::top_at(core::ptr::addr_of!(super::STRESS_STACKS), 0) }?;
-    // The waiter alternates between CPU 0, which runs the timer, and a CPU
-    // other than the controller's 1 (CPU 0 again on a 2-CPU run).
+    // The waiter alternates between CPU 0 and a CPU other than the
+    // controller's 1 (CPU 0 again on a 2-CPU run); the tick of the CPU it
+    // parks on expires its wait on either.
     let waiter_cpu = if (cycle >> 1) & 1 == 0
     {
         0

@@ -28,7 +28,8 @@ missing fails, naming the flag.
 services/svctest/
 ├── Cargo.toml
 ├── fair-judge/                # `svctest-fair-judge` crate: the fair_load phase's per-call
-│                              #   judgement under a load, host stalls left out; host-tested
+│                              #   judgement under a load, the calls the late-tick record's
+│                              #   host holds account for left out; host-tested
 ├── fixtures/                  # `svctest-fixtures` crate: the fixtures, the named sets
 │                              #   `mkdisk --svctest` stages, and the SVCTEST_FIXTURES record
 ├── README.md
@@ -250,20 +251,30 @@ services/svctest/
         │                      #   a quarter of each spinner beside the probe in spinner
         │                      #   time, 25 ms at 2 CPUs or more, the median within 10
         │                      #   times the quiet one), two pinned beside the probe (all
-        │                      #   seven on one CPU) as the witness
-        │                      #   that tells a kernel miss from a host stall (at most 3
-        │                      #   stalls, left out); seven logd callers, logged; and both,
-        │                      #   with every logd call judged against the per-call bound of
-        │                      #   § Service Call Latency for the layout (395 ms) over at
-        │                      #   least 10 calls, the load run again (5 runs at most) while
-        │                      #   host stalls leave fewer (a kernel shortfall only when it
-        │                      #   made fewer calls over 2 s outside the stalls),
-        │                      #   the median logged, the slow ones a
-        │                      #   host stall overlapped left out, which an RT watcher pinned
-        │                      #   beside the probe sees (a hold of its CPU, whose tick ends
-        │                      #   its sleeps; not a hold of another CPU, and higher RT work
-        │                      #   or kernel time there reads as one), at most one call in 2
-        │                      #   left out (more runs the load again)
+        │                      #   seven on one CPU) as the witness that tells a kernel miss
+        │                      #   from a stall of the probe's CPU, which is a host stall (at
+        │                      #   most 3, left out) when that CPU's host holds account for
+        │                      #   it, and judged otherwise; seven logd callers, logged; and
+        │                      #   both, with every logd call judged against the per-call
+        │                      #   bound of § Service Call Latency for the layout (395 ms)
+        │                      #   over at least 10 calls, the load run again (5 runs at most)
+        │                      #   while host holds leave fewer (a kernel shortfall only when
+        │                      #   it made fewer calls over 2 s outside the holds), the median
+        │                      #   logged, a call past the bound left out only when the time
+        │                      #   inside it at which the host held every CPU (its path, as
+        │                      #   logd is not pinned) brings it within the bound, which can
+        │                      #   leave a call the host delayed judged, and excuses guest work
+        │                      #   only where it needs no tick and coincides with a hold of
+        │                      #   QEMU's main loop under TCG without icount, at most the hold's
+        │                      #   length, at most one call in 2 left out (more runs the load
+        │                      #   again);
+        │                      #   the host holds are each CPU's late-tick record, read by an
+        │                      #   RT reader pinned there: the host part of each tick a period
+        │                      #   or more late, which holds no time the guest ran with
+        │                      #   interrupts masked but an NMI or SSE handler in the idle
+        │                      #   halt; a hold that ends in the kernel reads as the guest's,
+        │                      #   and a call that guest work delayed stays judged but for a
+        │                      #   hold of QEMU's main loop under TCG without icount
         ├── unmount.rs         # vfsd `UNMOUNT`: refusals, busy then forced, stale handles,
         │                      #   fall-through, remount, a mapped page across the unmount,
         │                      #   a killed fs driver, its death's reason from a worker's exit
@@ -370,7 +381,7 @@ zero.
 | `caps[3]` | `devmgr.bind`     | devmgr class-deny, bind-deny, and on-demand-bind phases: the `SEND\|GRANT` registry cap `BIND_DRIVERS` needs |
 | `caps[4]` | `vfsd.mount`      | vfsd `MOUNT` rejection phases; vfsd unmount phases: `UNMOUNT`, the remounts, and the fs-driver death phase's remount; `vfsd_namespace_stray_caps` phase: its `UNMOUNT` and both its `MOUNT`s |
 | `caps[5]` | `vfsd.deny`       | vfsd `MOUNT` deny phase; `UNMOUNT` deny case |
-| `caps[6]` | `logd.query` (`SEND\|GRANT`) | `logd_death_forward`, `logd_concurrent`, `logd_reserve`, `logd_restart`, `logd_sinks`, `entropyd_contribution`, `devmgr_on_demand_bind`, `devmgr_iommu_restart`, `rtc_create_retry`, `oom_policy`, `memmgr_swap_commit`, `memmgr_commit_lend`, `vfsd_driver_death` phases: read logd's slots and history; `logd_flush` phase: the `logd.query` SEND `LOG_FLUSH` must refuse; `logd_follow` phase: `LOG_SUBSCRIBE` from the interactive pool, the signalled lines read oldest first with and without the severity filter, and `QUERY_STALE` on another epoch; `logd_control` phase: `SINK_LIST` and `SINK_SET` must refuse `QUERY_DENIED` |
+| `caps[6]` | `logd.query` (`SEND\|GRANT`) | `logd_death_forward`, `logd_concurrent`, `logd_reserve`, `logd_restart`, `logd_sinks`, `entropyd_contribution`, `devmgr_on_demand_bind`, `devmgr_iommu_restart`, `rtc_create_retry`, `oom_policy`, `memmgr_swap_commit`, `memmgr_commit_lend`, `vfsd_driver_death`, `procmgr_snapshot` phases: read logd's slots and history; `logd_flush` phase: the `logd.query` SEND `LOG_FLUSH` must refuse; `logd_follow` phase: `LOG_SUBSCRIBE` from the interactive pool, the signalled lines read oldest first with and without the severity filter, and `QUERY_STALE` on another epoch; `logd_control` phase: `SINK_LIST` and `SINK_SET` must refuse `QUERY_DENIED` |
 | `caps[7]` | `devmgr.class.serial` | device-location and drivers stray-cap phases, and the `serial_transmit` phase: the `serial` class SEND |
 | `caps[8]` | `devmgr.class.input` | input-ordinal, device-location, and drivers stray-cap phases: the `input` class SEND |
 | `caps[9]` | `devmgr.class.test-dma` | DMA confinement and MSI delivery, forge, churn, and release phases: the `test-dma` class SEND |

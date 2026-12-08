@@ -456,6 +456,44 @@ pub const fn call_episode(park_seq: u32) -> u32
     park_seq >> 1
 }
 
+/// Whether the timer's expiry of a popped park (`popped`, `popped_seq`, its
+/// sleep-list snapshot) may claim the thread's current park (`live`,
+/// `live_seq`), outside a fault delivery: a call's send or reply park of the
+/// same call episode ([`call_episode`]), or the same receive, wait-set,
+/// notification or event-queue park, `park_seq` and all. A later park of the
+/// thread, on the same source or another, has a later `park_seq` (every park
+/// commit advances it), so an expiry carried past the thread's wake never
+/// claims the wait the thread parked in next
+/// (core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List Invariants,
+/// invariant 6).
+#[inline]
+#[must_use]
+pub fn timeout_may_claim(
+    popped: IpcThreadState,
+    popped_seq: u32,
+    live: IpcThreadState,
+    live_seq: u32,
+) -> bool
+{
+    use IpcThreadState::{
+        BlockedOnEventQueue, BlockedOnFault, BlockedOnNotification, BlockedOnRecv, BlockedOnReply,
+        BlockedOnSend, BlockedOnWaitSet, None,
+    };
+    match popped
+    {
+        BlockedOnSend | BlockedOnReply =>
+        {
+            matches!(live, BlockedOnSend | BlockedOnReply)
+                && call_episode(live_seq) == call_episode(popped_seq)
+        }
+        BlockedOnRecv | BlockedOnWaitSet | BlockedOnNotification | BlockedOnEventQueue =>
+        {
+            live == popped && live_seq == popped_seq
+        }
+        None | BlockedOnFault => false,
+    }
+}
+
 /// Stamp `tcb`'s current park episode with `disposition`.
 ///
 /// The Release store pairs with the resume side's Acquire load, ordering the
@@ -1614,6 +1652,15 @@ pub struct ThreadControlBlock
     /// ([`fair_ticks_mark_cpu`](Self::fair_ticks_mark_cpu)); owned the same way.
     pub fair_ticks_mark: core::sync::atomic::AtomicU64,
 
+    // === Late-tick cursor ===
+    /// This thread's read position in the late-tick record of the CPU of its
+    /// previous `SYS_SYSTEM_INFO(LateTicks)` call, naming no CPU before its
+    /// first ([`crate::sched::late_tick::NO_CURSOR`]). A call on another CPU
+    /// resets it to that CPU's next record ([`crate::sched::late_tick::query`]).
+    /// Owned by the thread itself: read and written only by its own call, on
+    /// the CPU it runs on, Relaxed (the Late-tick cursor row).
+    pub late_ticks: crate::sched::late_tick::LateTickCursor,
+
     // === Use-after-free detection ===
     /// Magic cookie for use-after-free detection. Must be `TCB_MAGIC` when valid.
     /// Immutable from construction until the `dealloc_object(Thread)` poison
@@ -1649,6 +1696,50 @@ unsafe impl Send for ThreadControlBlock {}
 mod tests
 {
     use super::*;
+
+    // Defect guarded: the timer's expiry of a timed wait, carried to a later
+    // tick because the source's lock was busy, claiming the wait the thread
+    // parked in after a delivery woke it: an untimed wait on the same source
+    // (timing out a wait with no deadline), or any later wait of the thread.
+    #[test]
+    fn a_carried_expiry_never_claims_a_later_park_of_the_thread()
+    {
+        use IpcThreadState::{
+            BlockedOnEventQueue, BlockedOnFault, BlockedOnNotification, BlockedOnRecv,
+            BlockedOnReply, BlockedOnSend, BlockedOnWaitSet, None,
+        };
+        for state in [
+            BlockedOnNotification,
+            BlockedOnEventQueue,
+            BlockedOnRecv,
+            BlockedOnWaitSet,
+        ]
+        {
+            // The popped park itself is claimed.
+            assert!(timeout_may_claim(state, 6, state, 6));
+            // The next park on the same source: its commit advanced
+            // park_seq to the next even value.
+            assert!(!timeout_may_claim(state, 6, state, 8));
+            // Across the wrap of park_seq too.
+            assert!(!timeout_may_claim(state, u32::MAX - 1, state, 0));
+            // A later park on another kind of source.
+            assert!(!timeout_may_claim(state, 6, BlockedOnSend, 8));
+            assert!(!timeout_may_claim(state, 6, None, 6));
+        }
+        // A call's two parks share one episode; the next call does not.
+        assert!(timeout_may_claim(BlockedOnSend, 6, BlockedOnReply, 7));
+        assert!(timeout_may_claim(BlockedOnReply, 7, BlockedOnReply, 7));
+        assert!(!timeout_may_claim(BlockedOnSend, 6, BlockedOnSend, 8));
+        assert!(!timeout_may_claim(
+            BlockedOnReply,
+            7,
+            BlockedOnNotification,
+            8
+        ));
+        // A plain sleep or a fault park is never claimed this way.
+        assert!(!timeout_may_claim(None, 6, None, 6));
+        assert!(!timeout_may_claim(BlockedOnFault, 6, BlockedOnFault, 6));
+    }
 
     fn node(correlator: u64) -> DeathObserver
     {

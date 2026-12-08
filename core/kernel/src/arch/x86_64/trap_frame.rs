@@ -156,6 +156,25 @@ impl TrapFrame
         }
     }
 
+    /// Write syscall argument `n` (0-indexed, mapped as for [`arg`](Self::arg)),
+    /// which the thread reads back in user mode: a continued syscall's rest
+    /// (core/kernel/docs/syscalls.md § Continued Syscalls). An index past the
+    /// six argument registers writes nothing.
+    pub fn set_arg(&mut self, n: usize, val: u64)
+    {
+        match n
+        {
+            0 => self.rdi = val,
+            1 => self.rsi = val,
+            2 => self.rdx = val,
+            3 => self.r10 = val,
+            4 => self.r8 = val,
+            5 => self.r9 = val,
+            _ =>
+            {}
+        }
+    }
+
     /// Write IPC return values: primary in rax, label in rdx.
     pub fn set_ipc_return(&mut self, primary: u64, label: u64)
     {

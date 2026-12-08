@@ -4,36 +4,77 @@
 // services/svctest/fair-judge/src/lib.rs
 
 //! The judgement of the `fair_load` phase's calls under a load, as pure
-//! host-tested logic: which calls a host stall overlapped, whether every one of
-//! the rest is within the per-call bound, and whether too few calls are left
-//! to judge, with the cause of the shortfall. The phase
+//! host-tested logic: which calls the host's holds of the CPUs account for,
+//! whether every other call is within its bound, and whether too few calls are
+//! left to judge, with the cause of the shortfall. The phase
 //! (`services/svctest/src/phases/fair_load.rs`) measures; this crate decides.
 //!
-//! The stalls are the spans over which a sleeping thread at the lowest
-//! strict-priority level, pinned to the probe's CPU, did not run past its
-//! wake. The kernel runs it at its wake whatever fair work the CPU holds, and
-//! the tick of the CPU it slept on makes its timed wake, so a host hold of the
-//! probe's CPU makes a stall. Guest work it does not outrank makes one too: a
-//! ready thread at a higher strict-priority level on that CPU, or kernel time
-//! there, since the kernel preempts for a wake only at the CPU's next return
-//! to user mode. A stall is therefore no proof of a host hold. A hold of
-//! another CPU makes none. A call slower than the rules' `slow` that overlaps
-//! a stall is left out of the judgement, a call the kernel delayed as well
-//! when a stall overlaps it; one that no stall overlaps stays, however slow.
+//! The host holds are read from the kernel's late-tick record of each CPU
+//! (core/kernel/docs/scheduler.md § Late Ticks). Each record is a tick that
+//! entered a tick period or more past its deadline, and the part of that
+//! lateness the record shows was the host's ([`LateTick`]). That part is a
+//! span in which the host held the CPU, and it holds no time the guest ran
+//! with interrupts masked.
 //!
-//! The calls left out are bounded, so that stalls, of the host or of guest
-//! work the watcher cannot tell from them, cannot leave the judgement to the
-//! few calls they spared: at most one in the rules' `left_out_share` of the
-//! calls made is left out, and past that the judgement is
-//! [`CallVerdict::TooManyLeftOut`], which another run of the load can make up
-//! as it makes up a shortfall the host stalls caused.
+//! A call is excused only by host time that certainly delayed it, but for the
+//! limit below ([`path_held`]). Its path is the set of CPUs it may run on from its start
+//! to its completion: the probe's CPU alone for a timed call under a witness,
+//! which runs pinned there ([`judge_timed`]), and every CPU for a logd call,
+//! since logd is not pinned and the kernel may serve the call on any CPU
+//! ([`judge_calls`]). Where each record's host part is a hold of its vCPU, at
+//! an instant at which the host held every CPU of the path no CPU that could
+//! advance the call ran guest code, so the call waited on the host for that
+//! instant. At any other instant a CPU of the
+//! path may have run the call, or guest work ahead of it, so that instant may
+//! be guest delay. The excuse is therefore the time inside the call at which
+//! every CPU of its path has a recorded hold. A record shows no more of a
+//! hold than the host held, so the excuse is never longer than the host time
+//! that delayed the call. A call past its bound is left out only when its
+//! excuse brings it within the bound ([`excused`]), so its length less the
+//! host's delay, the part the guest and the kernel took, is within the bound
+//! too: a call that guest work delayed past its bound is never excused, but
+//! for the one limit below.
+//!
+//! The limit is the record's (core/kernel/docs/scheduler.md § Late Ticks).
+//! Under TCG without icount, QEMU's main-loop thread raises every vCPU's timer
+//! interrupt, so a hold of that thread delays every vCPU's tick at once, and
+//! each record counts the lateness as the host's: the hold reads as a hold of
+//! every CPU. For its length no CPU can take a tick, so no tick-driven
+//! preemption happens, and the part of a call's latency inside it that waited
+//! on a tick is the host's. What the rule cannot exclude is guest work that
+//! coincides with the hold and needs no tick, such as logd serving other
+//! callers' requests ahead of the probe's: that guest time can be excused, at
+//! most the hold's length in a call, and the calls so excused count toward
+//! `left_out_share`. The shortfall check can take as much from a window.
+//! Under KVM, and under TCG with icount, each vCPU's timer is its own
+//! thread's, and the limit does not arise.
+//!
+//! The rule under-excuses, and that is its safe side: a pass never rests on
+//! time the guest took, but for the limit above. A hold of one CPU of a path
+//! while another CPU of it ran the call excuses nothing, however long, though
+//! it may have delayed the call, and neither does a hold the record does not
+//! show. A call fails when host holds inside it that never cover every CPU of
+//! its path at once add up to its excess over the bound: a hold of logd's CPU
+//! or of the probe's alone, however long, holds of both at different moments,
+//! or several holds of one CPU. That is a timing failure in the sense of
+//! docs/testing.md § Coverage tiers.
+//!
+//! The calls left out are bounded: at most one in the rules'
+//! `left_out_share` of the calls made, so a pass cannot rest on the few
+//! calls the holds spared. Past that share the judgement is
+//! [`CallVerdict::TooManyLeftOut`], which another run of the load can make up,
+//! as it makes up a shortfall the host holds caused.
 //!
 //! The calls of several runs of one load are judged together, so that a phase
-//! whose run the host stalls can run the load again and judge the calls of
-//! every run: too few calls are a shortfall of the kernel's only when the
-//! probe made too few, judged or left out, over the rules' `ran_for` outside
-//! host stalls, summed over the runs. Calls it made that the stalls left out
-//! are the host's shortfall, which another run makes up.
+//! whose run the host holds can run the load again and judge the calls of
+//! every run. Too few calls are a shortfall of the kernel's only when the probe
+//! made too few, judged or left out, over the rules' `ran_for` outside host
+//! holds (each window less the time inside it at which the host held every
+//! CPU of the calls' path), summed over the runs. Calls it made that the holds
+//! excused are the host's shortfall, which another run makes up. The same
+//! rule under-excuses here: a host that held only some CPUs of the path leaves
+//! its time counted as time the probe ran, so a shortfall is never put down
+//! to the host when the kernel may have caused it, but for the limit above.
 
 use std::time::Duration;
 
@@ -72,35 +113,194 @@ impl Span
     }
 }
 
+/// One record of a CPU's late-tick record, as `SYS_SYSTEM_INFO(LateTicks)`
+/// returns it: the tick fell due at `deadline_us` on the kernel's
+/// `ElapsedUs` clock, the clock `std::time::Instant` reads, and entered
+/// `late_us` after that. The last `host_us` of that lateness were the host's,
+/// and the rest the guest's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LateTick
+{
+    pub deadline_us: u64,
+    pub late_us: u64,
+    pub host_us: u64,
+}
+
+impl LateTick
+{
+    /// The record of the tick due at `deadline_us`, `LATE_TICKS_NEXT`'s answer,
+    /// whose lateness and host part are `span`, `LATE_TICKS_SPAN`'s answer
+    /// `(late_us << 32) | host_us`. A host part past the lateness, which the
+    /// kernel never returns, is cut to the lateness.
+    #[must_use]
+    pub fn from_words(deadline_us: u64, span: u64) -> LateTick
+    {
+        let late_us = span >> 32;
+        LateTick {
+            deadline_us,
+            late_us,
+            host_us: (span & u64::from(u32::MAX)).min(late_us),
+        }
+    }
+
+    /// The guest's part of the lateness.
+    #[must_use]
+    pub fn guest_us(self) -> u64
+    {
+        self.late_us.saturating_sub(self.host_us)
+    }
+
+    /// The host's hold of the CPU this record shows, as a span from
+    /// `origin_us` on the same clock: the last `host_us` before the tick
+    /// entered. `None` when the host held none of the lateness, or the hold
+    /// ended by `origin_us`. A hold that began before `origin_us` starts at it.
+    #[must_use]
+    pub fn host_hold(self, origin_us: u64) -> Option<Span>
+    {
+        let end = self.deadline_us.saturating_add(self.late_us);
+        let from = end.saturating_sub(self.host_us).max(origin_us);
+        (end > from).then(|| Span {
+            at: Duration::from_micros(from.saturating_sub(origin_us)),
+            took: Duration::from_micros(end.saturating_sub(from)),
+        })
+    }
+}
+
+/// The time `holds` cover inside `window`, each moment counted once however
+/// many holds cover it. The holds may come from several CPUs, in any order.
+#[must_use]
+pub fn host_within(holds: &[Span], window: Span) -> Duration
+{
+    let mut sorted = holds.to_vec();
+    sorted.sort_unstable_by_key(|hold| hold.at);
+    let mut covered = Duration::ZERO;
+    let mut reached = window.at;
+    for hold in sorted
+    {
+        let from = hold.at.max(reached);
+        let to = hold.end().min(window.end());
+        if to > from
+        {
+            covered = covered.saturating_add(to.saturating_sub(from));
+            reached = to;
+        }
+    }
+    covered
+}
+
+/// The time inside `call` at which the host held every CPU of the call's
+/// path: `path` holds the holds of each CPU the call may run on from its
+/// start to its completion, one list per CPU, in any order. Where each hold is
+/// a hold of its vCPU, that time is host time that delayed the call, and no
+/// more than the host's delay: at such an instant no CPU that could advance
+/// the call ran guest code. Under TCG without icount a hold of QEMU's
+/// main-loop thread reads as a hold of every CPU while the guest runs (the
+/// crate's limit). An empty path, or a CPU of it with no hold inside `call`,
+/// excuses nothing.
+#[must_use]
+pub fn path_held(path: &[&[Span]], call: Span) -> Duration
+{
+    let Some((first, rest)) = path.split_first()
+    else
+    {
+        return Duration::ZERO;
+    };
+    let mut common = merged(first, call);
+    for cpu in rest
+    {
+        if common.is_empty()
+        {
+            break;
+        }
+        common = common_to(&common, &merged(cpu, call));
+    }
+    common
+        .iter()
+        .map(|&(from, to)| to.saturating_sub(from))
+        .fold(Duration::ZERO, Duration::saturating_add)
+}
+
+/// `holds` cut to `window`, as disjoint intervals `(from, to)` in order.
+fn merged(holds: &[Span], window: Span) -> Vec<(Duration, Duration)>
+{
+    let mut cut: Vec<(Duration, Duration)> = holds
+        .iter()
+        .map(|hold| (hold.at.max(window.at), hold.end().min(window.end())))
+        .filter(|&(from, to)| to > from)
+        .collect();
+    cut.sort_unstable();
+    let mut disjoint: Vec<(Duration, Duration)> = Vec::with_capacity(cut.len());
+    for (from, to) in cut
+    {
+        match disjoint.last_mut()
+        {
+            Some(last) if from <= last.1 => last.1 = last.1.max(to),
+            _ => disjoint.push((from, to)),
+        }
+    }
+    disjoint
+}
+
+/// The intervals both `a` and `b` cover, each disjoint and in order.
+fn common_to(a: &[(Duration, Duration)], b: &[(Duration, Duration)]) -> Vec<(Duration, Duration)>
+{
+    let mut common = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while let (Some(&(a_from, a_to)), Some(&(b_from, b_to))) = (a.get(i), b.get(j))
+    {
+        let (from, to) = (a_from.max(b_from), a_to.min(b_to));
+        if to > from
+        {
+            common.push((from, to));
+        }
+        if a_to <= b_to
+        {
+            i = i.saturating_add(1);
+        }
+        else
+        {
+            j = j.saturating_add(1);
+        }
+    }
+    common
+}
+
+/// Whether `host`, host time inside `call`, excuses it past `bound`: it is
+/// past `bound`, and `host` brings it within `bound`.
+#[must_use]
+pub fn excused(call: Span, host: Duration, bound: Duration) -> bool
+{
+    call.took > bound && call.took.saturating_sub(host) <= bound
+}
+
 /// The rules of a judgement of calls.
 #[derive(Clone, Copy, Debug)]
 pub struct CallRules
 {
-    /// The bound every call outside host stalls is within.
+    /// The bound every call the host holds do not excuse is within.
     pub bound: Duration,
-    /// The calls, outside host stalls, the judgement is taken over at least.
+    /// The calls the judgement is taken over at least, those the holds
+    /// excused left out.
     pub min_calls: usize,
-    /// The length past which a call a host stall overlaps is left out.
-    pub slow: Duration,
-    /// The time outside host stalls in which a probe the kernel runs makes
-    /// `min_calls` with room to spare: fewer calls made, judged or left out,
-    /// over at least this much are the kernel's shortfall; fewer over less,
-    /// or enough made of which the stalls left out too many, are the host's,
+    /// The time outside host holds in which a probe the kernel runs makes
+    /// `min_calls` with room to spare. Fewer calls made, judged or left out,
+    /// over at least this much are the kernel's shortfall. Fewer over less,
+    /// or enough made of which the holds excused too many, are the host's,
     /// which another run of the load can make up.
     pub ran_for: Duration,
-    /// The share, as a divisor, of the calls made that the stalls may leave
-    /// out: more than one in this many left out is
-    /// [`CallVerdict::TooManyLeftOut`].
+    /// The share, as a divisor, of the calls made that the holds may excuse:
+    /// more than one in this many excused is [`CallVerdict::TooManyLeftOut`].
     pub left_out_share: usize,
 }
 
-/// One run of a load: the probe's calls, the host stalls the watcher saw,
-/// and the probe's window, as spans from one origin of the run's own.
+/// One run of a load: the probe's calls, the host holds over the run of each
+/// CPU of the calls' path ([`path_held`]), one list per CPU, and the probe's
+/// window, as spans from one origin of the run's own.
 #[derive(Clone, Copy, Debug)]
 pub struct Run<'a>
 {
     pub calls: &'a [Span],
-    pub stalls: &'a [Span],
+    pub path: &'a [&'a [Span]],
     pub window: Span,
 }
 
@@ -108,13 +308,12 @@ pub struct Run<'a>
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shortfall
 {
-    /// The stalls left the probe less than the rules' `ran_for` to run, which
-    /// one window of the phase gives with no stall, or left out of the
-    /// judgement calls the probe made: the host held the CPUs, and another run
-    /// of the load can make up the calls.
-    HostStalls,
+    /// The host holds left the probe less than the rules' `ran_for` to run,
+    /// which one window of the phase gives with no hold, or excused calls the
+    /// probe made: another run of the load can make up the calls.
+    HostHolds,
     /// The probe made too few calls, judged or left out, over at least
-    /// `ran_for` outside the stalls: the kernel ran it too little.
+    /// `ran_for` outside the holds: the kernel ran it too little.
     Kernel,
 }
 
@@ -129,17 +328,19 @@ pub enum CallVerdict
         judged: usize,
         within: bool,
     },
-    /// Fewer than the minimum of calls are left outside host stalls; `ran`
-    /// is the time outside them, `stalled` the time inside, over every run.
+    /// Fewer than the minimum of calls are left once the holds' excused calls
+    /// are out; `host` is the time of each run's window at which the host held
+    /// every CPU of the path ([`path_held`]), and `ran` the rest of the
+    /// window, summed over the runs.
     TooFew
     {
         judged: usize,
         ran: Duration,
-        stalled: Duration,
+        host: Duration,
         cause: Shortfall,
     },
-    /// Enough calls are left outside host stalls, but the stalls left out
-    /// more than one in the rules' `left_out_share` of the `made` calls.
+    /// Enough calls are judged, but the holds excused more than one in the
+    /// rules' `left_out_share` of the `made` calls.
     TooManyLeftOut
     {
         judged: usize,
@@ -148,33 +349,15 @@ pub enum CallVerdict
     },
 }
 
-/// The time the stalls cover inside `window`, overlaps between stalls counted
-/// once. `stalls` are in order of their starts, as a watcher records them.
-#[must_use]
-pub fn stalled_within(stalls: &[Span], window: Span) -> Duration
-{
-    let mut covered = Duration::ZERO;
-    let mut reached = window.at;
-    for stall in stalls
-    {
-        let from = stall.at.max(reached);
-        let to = stall.end().min(window.end());
-        if to > from
-        {
-            covered = covered.saturating_add(to.saturating_sub(from));
-            reached = to;
-        }
-    }
-    covered
-}
-
-/// Judge every call of `runs` against `rules.bound`, the calls slower than
-/// `rules.slow` that a stall of their run overlaps left out.
+/// Judge every call of `runs` against `rules.bound`, the calls that the time
+/// at which the host held every CPU of their path excuses ([`excused`],
+/// [`path_held`]) left out.
 ///
 /// With fewer than `rules.min_calls` left, the shortfall is the kernel's when
 /// the runs made fewer than that many calls, judged or left out, and their
-/// windows, less the stalls in them, add up to `rules.ran_for` or more; it is
-/// the host's otherwise. With enough left but more than one in
+/// windows, each less the time inside it at which the host held every CPU of
+/// the path, add up to `rules.ran_for` or more.
+/// It is the host's otherwise. With enough left but more than one in
 /// `rules.left_out_share` of the calls made left out, the judgement is
 /// [`CallVerdict::TooManyLeftOut`].
 #[must_use]
@@ -185,9 +368,7 @@ pub fn judge_calls(runs: &[Run<'_>], rules: &CallRules) -> CallVerdict
         .flat_map(|run| {
             run.calls
                 .iter()
-                .filter(|call| {
-                    call.took <= rules.slow || !run.stalls.iter().any(|s| s.overlaps(**call))
-                })
+                .filter(|call| !excused(**call, path_held(run.path, **call), rules.bound))
                 .map(|call| call.took)
         })
         .collect();
@@ -197,27 +378,27 @@ pub fn judge_calls(runs: &[Run<'_>], rules: &CallRules) -> CallVerdict
         .fold(0, usize::saturating_add);
     if judged.len() < rules.min_calls
     {
-        let (ran, stalled) =
-            runs.iter()
-                .fold((Duration::ZERO, Duration::ZERO), |(ran, stalled), run| {
-                    let held = stalled_within(run.stalls, run.window);
-                    (
-                        ran.saturating_add(run.window.took.saturating_sub(held)),
-                        stalled.saturating_add(held),
-                    )
-                });
+        let (ran, host) = runs
+            .iter()
+            .fold((Duration::ZERO, Duration::ZERO), |(ran, host), run| {
+                let held = path_held(run.path, run.window);
+                (
+                    ran.saturating_add(run.window.took.saturating_sub(held)),
+                    host.saturating_add(held),
+                )
+            });
         let cause = if made < rules.min_calls && ran >= rules.ran_for
         {
             Shortfall::Kernel
         }
         else
         {
-            Shortfall::HostStalls
+            Shortfall::HostHolds
         };
         return CallVerdict::TooFew {
             judged: judged.len(),
             ran,
-            stalled,
+            host,
             cause,
         };
     }
@@ -273,13 +454,27 @@ impl Rate
     }
 }
 
-/// A timed call made under a witness: its length, and the witness's steps
-/// over it.
+/// A timed call made under a witness: its start, from the origin of the
+/// host holds it is judged with, its length, and the witness's steps over it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WitnessedCall
 {
+    pub at: Duration,
     pub took: Duration,
     pub advanced: u64,
+}
+
+impl WitnessedCall
+{
+    /// The call as a span.
+    #[must_use]
+    pub fn span(self) -> Span
+    {
+        Span {
+            at: self.at,
+            took: self.took,
+        }
+    }
 }
 
 /// What delayed a call past the rules' `slow`.
@@ -289,13 +484,20 @@ pub enum SlowCause
     /// The witness advanced over the call: the kernel ran a spinner while the
     /// call waited.
     KernelMiss,
-    /// The witness advanced too little: the host stopped the probe's CPU.
+    /// The witness advanced too little, and the host holds of the probe's CPU
+    /// inside the call bring it within the rules' `slow`: the host stopped
+    /// the CPU.
     HostStall,
+    /// The witness advanced too little, and the host holds of the probe's CPU
+    /// do not account for the call: the CPU ran neither the spinners nor the
+    /// call, held by the kernel, by strict-priority work, or by a host hold
+    /// the record does not show. Judged by its length.
+    GuestStall,
 }
 
-/// A call past the rules' `slow` and what the witness says of it: the steps
-/// its length gives at the window's rate, the spinner time its steps give,
-/// and its cause.
+/// A call past the rules' `slow` and what the witness and the host holds
+/// say of it: the steps its length gives at the window's rate, the spinner
+/// time its steps give, the host time inside it, and its cause.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SlowCall
 {
@@ -303,6 +505,7 @@ pub struct SlowCall
     pub advanced: u64,
     pub expected: u64,
     pub held: Duration,
+    pub host: Duration,
     pub cause: SlowCause,
 }
 
@@ -311,7 +514,7 @@ pub struct SlowCall
 pub struct TimedRules
 {
     /// The bound nine calls in ten are within; a call past it is classed by
-    /// the witness.
+    /// the witness and the host holds of the probe's CPU.
     pub slow: Duration,
     /// The share, as a divisor, of a slow call's expected steps at or above
     /// which the call is a kernel miss.
@@ -406,53 +609,71 @@ pub fn held_bound(spinners: u64, slice: Duration) -> Duration
     turns.saturating_add(turns.checked_div(4).unwrap_or_default())
 }
 
-/// Class `call`, past the rules' `slow`, by the witness's steps over it
-/// against the steps `rate` gives its length.
+/// Class `call`, past the rules' `slow`: a kernel miss when the witness's
+/// steps over it are at least one in the rules' `miss_share` of the steps
+/// `rate` gives its length; otherwise a host stall when the host holds
+/// inside it excuse it past `slow` ([`excused`]), and a guest stall when they
+/// do not. Its path is the probe's CPU alone, since it runs pinned there, so
+/// the holds are `holds`, those of the probe's CPU ([`path_held`]).
 #[must_use]
-pub fn classify(call: WitnessedCall, rate: Rate, miss_share: u64) -> SlowCall
+pub fn classify(call: WitnessedCall, rate: Rate, holds: &[Span], rules: &TimedRules) -> SlowCall
 {
     let expected = rate.steps_over(call.took);
-    let cause = if call.advanced.saturating_mul(miss_share) >= expected
+    let host = path_held(&[holds], call.span());
+    let cause = if call.advanced.saturating_mul(rules.miss_share) >= expected
     {
         SlowCause::KernelMiss
     }
-    else
+    else if excused(call.span(), host, rules.slow)
     {
         SlowCause::HostStall
+    }
+    else
+    {
+        SlowCause::GuestStall
     };
     SlowCall {
         took: call.took,
         advanced: call.advanced,
         expected,
         held: rate.time_of(call.advanced),
+        host,
         cause,
     }
 }
 
-/// The calls of `calls` past the rules' `slow`, each classed.
+/// The calls of `calls` past the rules' `slow`, each classed against
+/// `holds`, the host holds of the probe's CPU.
 pub fn slow_calls<'a>(
     calls: &'a [WitnessedCall],
     rate: Rate,
+    holds: &'a [Span],
     rules: &TimedRules,
 ) -> impl Iterator<Item = SlowCall> + 'a
 {
-    let (slow, miss_share) = (rules.slow, rules.miss_share);
+    let rules = *rules;
     calls
         .iter()
-        .filter(move |call| call.took > slow)
-        .map(move |&call| classify(call, rate, miss_share))
+        .filter(move |call| call.took > rules.slow)
+        .map(move |&call| classify(call, rate, holds, &rules))
 }
 
-/// Judge timed calls under a witness of `rate`: the host stalls left out,
-/// the rest are judged, nine in ten within the rules' `slow`, each kernel
-/// miss holding at most the rules' `held` of spinner time, and their median
-/// within the rules' `median`.
+/// Judge timed calls under a witness of `rate`, `holds` the host holds of
+/// the probe's CPU: the host stalls left out, the rest are judged, nine in
+/// ten within the rules' `slow`, each kernel miss holding at most the rules'
+/// `held` of spinner time, and their median within the rules' `median`.
 ///
 /// A kernel miss is judged by the spinner time it held, not by its length:
 /// the kernel's share of a call's wait is the spinners' turns it ran ahead of
-/// the call, and a host stall that lengthens the same call adds no step.
+/// the call, and a host hold that lengthens the same call adds no step. A
+/// guest stall is judged by its length.
 #[must_use]
-pub fn judge_timed(calls: &[WitnessedCall], rate: Rate, rules: &TimedRules) -> TimedVerdict
+pub fn judge_timed(
+    calls: &[WitnessedCall],
+    rate: Rate,
+    holds: &[Span],
+    rules: &TimedRules,
+) -> TimedVerdict
 {
     if rate.steps == 0
     {
@@ -460,11 +681,12 @@ pub fn judge_timed(calls: &[WitnessedCall], rate: Rate, rules: &TimedRules) -> T
     }
     let mut stalls = 0usize;
     let mut most_held: Option<SlowCall> = None;
-    for call in slow_calls(calls, rate, rules)
+    for call in slow_calls(calls, rate, holds, rules)
     {
         match call.cause
         {
             SlowCause::HostStall => stalls = stalls.saturating_add(1),
+            SlowCause::GuestStall => (),
             SlowCause::KernelMiss =>
             {
                 if most_held.is_none_or(|most| call.held > most.held)
@@ -482,7 +704,7 @@ pub fn judge_timed(calls: &[WitnessedCall], rate: Rate, rules: &TimedRules) -> T
         .iter()
         .filter(|call| {
             call.took <= rules.slow
-                || classify(**call, rate, rules.miss_share).cause == SlowCause::KernelMiss
+                || classify(**call, rate, holds, rules).cause != SlowCause::HostStall
         })
         .map(|call| call.took)
         .collect();

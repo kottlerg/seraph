@@ -22,6 +22,7 @@ pub mod fpu_switch;
 pub(crate) mod hardlockup;
 pub mod hold;
 pub mod idle_wake;
+pub mod late_tick;
 pub mod registry_list;
 pub mod residence;
 pub mod run_limit;
@@ -676,11 +677,12 @@ const fn owed_wake_rule(read: OwedWakeRead, horizon: u64, grace: u64) -> Option<
 }
 
 /// One CPU's diagnostic record, held in the `cpu_count`-sized `CPU_DIAG`
-/// slab: the softlockup watchdog's breadcrumbs and the CPU's idle-halt count.
-/// Each field is written by its own CPU only, which reaches its record through
-/// `PerCpuData::diag` ([`this_cpu_diag`]); the breadcrumbs are read by the
-/// watchdog on another CPU ([`cpu_diag`]), the idle-halt count by this CPU
-/// alone ([`idle_halts_since_mark`]). Diagnostic-only: no field gates the kernel's
+/// slab: the softlockup watchdog's breadcrumbs, the CPU's idle-halt count and
+/// its late-tick record. Each field is written by its own CPU only, which
+/// reaches its record through `PerCpuData::diag` ([`this_cpu_diag`]); the
+/// breadcrumbs are read by the watchdog on another CPU ([`cpu_diag`]), the
+/// idle-halt count and the late-tick record by this CPU alone
+/// ([`idle_halts_since_mark`], [`late_tick::query`]). Diagnostic-only: no field gates the kernel's
 /// control flow.
 pub(crate) struct CpuDiag
 {
@@ -738,6 +740,12 @@ pub(crate) struct CpuDiag
     /// another CPU, and never reported whole: a caller learns only its
     /// difference between two of its own calls.
     idle_halts: core::sync::atomic::AtomicU64,
+    /// This CPU's late-tick record ([`late_tick::LateTicks`]): the deadline
+    /// its timer is armed for, the idle halt's stamp, and the ring of its ticks
+    /// that came a period or more late. Written by this CPU's tick, idle loop
+    /// and interrupt entries with interrupts masked; read by a syscall on this
+    /// CPU only (`SYS_SYSTEM_INFO`'s `LateTicks`, [`late_tick::query`]).
+    late_ticks: late_tick::LateTicks,
 }
 
 /// Base of the `CPU_DIAG` slab: `CPU_COUNT` [`CpuDiag`] records, null until
@@ -3712,6 +3720,9 @@ fn idle_thread_entry(_cpu_id: u64) -> !
             // taken: the interrupt that ends it can switch straight to the
             // thread it woke, which must then read the halt in the count.
             note_idle_halt();
+            // Stamped after the count, with interrupts still masked: the
+            // halt's start for a tick it delays (late_tick module docs).
+            late_tick::note_halt();
             if monitored
             {
                 // SAFETY: interrupts are masked (step 1), the wait's
@@ -3725,6 +3736,8 @@ fn idle_thread_entry(_cpu_id: u64) -> !
             {
                 halt_until_interrupt();
             }
+            // The halt is over: from here a tick is taken in kernel mode.
+            late_tick::end_halt();
         }
 
         // Test mode: no real halt; the primitive is a host-side no-op.
@@ -3853,6 +3866,7 @@ fn idle_tcb(cpu: usize, stack_top: u64) -> ThreadControlBlock
         idle_halts_mark: core::sync::atomic::AtomicU64::new(0),
         fair_ticks_mark_cpu: core::sync::atomic::AtomicU32::new(thread::NO_FAIR_TICKS_MARK),
         fair_ticks_mark: core::sync::atomic::AtomicU64::new(0),
+        late_ticks: late_tick::LateTickCursor::new(),
         magic: thread::TCB_MAGIC,
     }
 }
@@ -10784,8 +10798,9 @@ impl Outgoing
 /// interrupts disabled, so no code on this CPU runs between the two stores
 /// (core/kernel/docs/scheduling-internals.md § Per-CPU Current Thread). A
 /// displacement request names the thread `current` held when its link or tick
-/// found it, so it is cleared first, under the same lock: a request made from
-/// here on names `tcb`.
+/// found it, and an owed slice the thread its tick expired, so both are
+/// cleared first, under the same lock: a request or a debt made from here on
+/// names `tcb`.
 ///
 /// # Safety
 /// `sched` is this CPU's scheduler, whose lock the caller holds (except in
@@ -10796,6 +10811,7 @@ impl Outgoing
 unsafe fn set_running(sched: &PerCpuScheduler, tcb: *mut ThreadControlBlock)
 {
     sched.clear_displacement();
+    sched.clear_owed_slice();
     sched.set_current(tcb);
     // SAFETY: the per-CPU pointer is installed and interrupts are disabled
     // (contract).
@@ -12203,7 +12219,9 @@ unsafe fn current_marked_to_leave(
 /// Timer interrupt handler: decrement current thread's time slice.
 ///
 /// When the slice expires ([`run_queue::PerCpuScheduler::tick_outcome`]), call
-/// `schedule(Requeue::Always)` unless preemption is disabled. A running thread
+/// `schedule(Requeue::Always)` unless preemption is disabled, and when it is,
+/// owe the expired slice to the threads queued in the running thread's run
+/// queue or a higher one, for its next return to user mode ([`tick_switch`]). A running thread
 /// marked to leave its CPU ([`current_marked_to_leave`]: stopped, exited,
 /// held, or moved by its affinity) is descheduled at the tick too, its slice
 /// left as it is (`Requeue::Preempted`), so a slice the turn it runs on keeps
@@ -12427,7 +12445,11 @@ pub unsafe fn timer_tick()
 }
 
 /// The end of [`timer_tick`] when `current` is to leave this CPU: switch away
-/// with `requeue`, unless preemption is disabled.
+/// with `requeue`, unless preemption is disabled. A slice that expired then
+/// (`Requeue::Always`) is owed to the threads queued in the thread's run queue
+/// or a higher one (`PerCpuScheduler::owe_expired_slice`), so a long syscall ends its
+/// call at its next test between two batches and the return to user mode
+/// requeues the thread as this tick would have.
 ///
 /// # Safety
 /// `cpu` is this CPU, `current` on it is a live, non-idle thread, and the
@@ -12437,10 +12459,12 @@ unsafe fn tick_switch(cpu: usize, requeue: Requeue)
 {
     // If preemption is disabled (an interrupt-enabled window: a TLB shootdown
     // spin-wait, a batch window of a caller-sized walk, a dealloc cascade
-    // between two teardowns), skip the context switch. The thread is
-    // rescheduled at its next slice expiry, or, when a queued thread outranks
-    // it, at its next return to user mode; a thread marked to leave, at its
-    // next tick with preemption enabled.
+    // between two teardowns), skip the context switch. An expired slice with a
+    // thread queued in the running thread's queue or a higher one is owed, and the thread is
+    // rescheduled at its next return to user mode, as it is when a queued
+    // thread outranks it; a thread marked to leave, at its next tick with
+    // preemption enabled, or when a long syscall reads the mark between two
+    // batches.
     let preemption = if crate::percpu::preemption_disabled()
     {
         Preemption::Disabled
@@ -12457,6 +12481,13 @@ unsafe fn tick_switch(cpu: usize, requeue: Requeue)
     }
     else
     {
+        if requeue == Requeue::Always
+        {
+            // SAFETY: an interrupt on a CPU whose per-CPU pointer is
+            // installed, as in timer_tick.
+            let sched = unsafe { crate::percpu::current_scheduler() };
+            sched.owe_expired_slice();
+        }
         // A live, preemption-disabled `current` still counts as non-idle
         // (core/kernel/docs/scheduling-internals.md § Softlockup Watchdog).
         watchdog_mark_non_idle(cpu);
@@ -12466,9 +12497,10 @@ unsafe fn tick_switch(cpu: usize, requeue: Requeue)
 // ── Return work and wake preemption ──────────────────────────────────────────
 /// Whether this CPU's running thread is marked to leave it
 /// ([`current_marked_to_leave`]: stopped, exited, held, or moved by its
-/// affinity). A direct-map store reads it between batches
-/// (`syscall::mem::store_stop`) and ends the call on it, so the stop, hold or
-/// move that marked the thread waits for one batch, not the whole call.
+/// affinity). A caller-sized syscall reads it between batches
+/// (`syscall::long_call::stops_after_batch`) and ends the call on it, so the
+/// stop, hold or move that marked the thread waits for one batch, not the
+/// whole call.
 ///
 /// # Safety
 /// Syscall context on this CPU, with no lock held.
@@ -12493,9 +12525,10 @@ pub(crate) unsafe fn current_leaves_cpu() -> bool
 /// ([`Requeue::Preempted`]), whose requeue stops the stopped or held thread
 /// and links the moved one on its new CPU, as at the tick; returns whether it
 /// rescheduled. A syscall's return work calls it for a set
-/// `percpu::return_work::STOPPED`, which a direct-map store posts when it
-/// ends between batches for the mark (`syscall::mem::store_stop`), so the
-/// stop, hold or move completes at the call's return. Does nothing during the
+/// `percpu::return_work::STOPPED`, which a caller-sized syscall posts when it
+/// ends between batches for the mark
+/// (`syscall::long_call::stops_after_batch`), so the stop, hold or move
+/// completes at the call's return. Does nothing during the
 /// BSP boot transient or while preemption is disabled, as
 /// [`preempt_outranked`] does, or for the idle thread.
 ///
@@ -12531,9 +12564,13 @@ pub unsafe fn leave_if_marked() -> bool
 
 /// Reschedule when a thread queued on this CPU outranks the running one
 /// ([`run_queue::PerCpuScheduler::outranked`]), the running thread keeping its
-/// turn ([`Requeue::Preempted`]), or when a home pass asked this CPU to
-/// displace the running fair thread ([`displace_if_requested`],
-/// [`Requeue::Displaced`]); returns whether it rescheduled. Called by the
+/// turn ([`Requeue::Preempted`]), when a home pass asked this CPU to
+/// displace the running fair thread ([`requeue_if_requested`],
+/// [`Requeue::Displaced`]), or when the running thread owes the CPU for a
+/// slice that expired while preemption was disabled
+/// (`PerCpuScheduler::owe_expired_slice`), the thread going to its queue's
+/// tail as the tick would have sent it ([`Requeue::Always`]), which comes
+/// before the other two; returns whether it rescheduled. Called by the
 /// out-of-line return work of a syscall, an interrupt or an exception taken
 /// from user mode ([`interrupt_return_work`], [`exception_return_work`],
 /// `syscall::finish_syscall`), which a set return-work bit sends there: a
@@ -12564,47 +12601,50 @@ pub unsafe fn preempt_if_outranked() -> bool
     let sched = unsafe { crate::percpu::current_scheduler() };
     if !sched.outranked()
     {
-        // SAFETY: the caller's contract is displace_if_requested's.
-        return unsafe { displace_if_requested(sched) };
+        // SAFETY: the caller's contract is requeue_if_requested's.
+        return unsafe { requeue_if_requested(sched) };
     }
     // SAFETY: the caller's contract is preempt_outranked's.
     unsafe { preempt_outranked(sched) }
 }
 
-/// The home pass's half of [`preempt_if_outranked`], for a running thread no
-/// queued thread outranks: one load and a branch when no home pass asked this
-/// CPU to displace it (`PerCpuScheduler::displacement_requested`), and
-/// otherwise [`displace_requested`]. Returns whether it rescheduled.
+/// The half of [`preempt_if_outranked`] for a running thread no queued
+/// thread outranks: two loads and a branch when no home pass asked this CPU
+/// to displace it (`PerCpuScheduler::displacement_requested`) and it owes no
+/// expired slice (`PerCpuScheduler::slice_owed`), and otherwise
+/// [`requeue_requested`]. Returns whether it rescheduled.
 ///
 /// # Safety
 /// As for [`preempt_if_outranked`]; `sched` is this CPU's scheduler.
 #[cfg(not(test))]
 #[inline]
-unsafe fn displace_if_requested(sched: &PerCpuScheduler) -> bool
+unsafe fn requeue_if_requested(sched: &PerCpuScheduler) -> bool
 {
-    if !sched.displacement_requested()
+    if !sched.displacement_requested() && !sched.slice_owed()
     {
         return false;
     }
-    // SAFETY: the caller's contract is displace_requested's.
-    unsafe { displace_requested(sched) }
+    // SAFETY: the caller's contract is requeue_requested's.
+    unsafe { requeue_requested(sched) }
 }
 
-/// Displace the running thread for the thread a home pass linked in this
-/// CPU's front segment ([`WakeLink::Home`]), with [`Requeue::Displaced`],
-/// when the request names it and it runs at a fair level, recorded and not
-/// stale (`PerCpuScheduler::takes_displacement`); the request is taken either
-/// way. Does nothing during the BSP boot transient or while preemption is
-/// disabled, and then posts `percpu::return_work::PREEMPT` again, keeping the
-/// request, so a later return decides (core/kernel/docs/scheduler.md § Wake
-/// Preemption).
+/// Requeue the running thread for an owed slice or a displacement request,
+/// taking both. An owed slice that names it sends it to its queue's tail
+/// ([`Requeue::Always`]), as the tick whose expiry it owes would have;
+/// otherwise a request that names it, at a fair level recorded and not stale
+/// (`PerCpuScheduler::takes_displacement`), displaces it for the thread a home
+/// pass linked in this CPU's front segment ([`WakeLink::Home`]), or a due
+/// tail thread, with [`Requeue::Displaced`]. Does nothing during the BSP boot
+/// transient or while preemption is disabled, and then posts
+/// `percpu::return_work::PREEMPT` again, keeping both, so a later return
+/// decides (core/kernel/docs/scheduler.md § Wake Preemption).
 ///
 /// # Safety
 /// As for [`preempt_if_outranked`]; `sched` is this CPU's scheduler.
 #[cfg(not(test))]
 #[cold]
 #[inline(never)]
-unsafe fn displace_requested(sched: &PerCpuScheduler) -> bool
+unsafe fn requeue_requested(sched: &PerCpuScheduler) -> bool
 {
     if BOOT_TRANSIENT_ACTIVE.load(core::sync::atomic::Ordering::Acquire)
         || crate::percpu::preemption_disabled()
@@ -12614,14 +12654,25 @@ unsafe fn displace_requested(sched: &PerCpuScheduler) -> bool
         unsafe { crate::percpu::post_return_work(crate::percpu::return_work::PREEMPT) };
         return false;
     }
-    if !sched.takes_displacement(sched.current())
+    let current = sched.current();
+    let owed = sched.takes_owed_slice(current);
+    let displaced = sched.takes_displacement(current);
+    let requeue = if owed
+    {
+        Requeue::Always
+    }
+    else if displaced
+    {
+        Requeue::Displaced
+    }
+    else
     {
         return false;
-    }
+    };
     // SAFETY: kernel context on the running thread's kernel stack with no lock
     // held (contract); schedule() switches away and returns when this thread
     // is dispatched again.
-    unsafe { schedule(Requeue::Displaced) };
+    unsafe { schedule(requeue) };
     true
 }
 
@@ -12662,14 +12713,21 @@ unsafe fn preempt_outranked(sched: &PerCpuScheduler) -> bool
         unsafe { lock.unlock_raw(saved) };
         if !sched.outranked()
         {
-            // SAFETY: the caller's contract is displace_if_requested's.
-            return unsafe { displace_if_requested(sched) };
+            // SAFETY: the caller's contract is requeue_if_requested's.
+            return unsafe { requeue_if_requested(sched) };
         }
     }
-    // A fair thread a home pass asked this CPU to displace goes behind the
-    // front segment, as its displacement would put it, so the thread passed
-    // home there runs before it once the outranking thread is done.
-    let requeue = if sched.displacement_requested() && sched.takes_displacement(current)
+    // A thread that owes an expired slice goes to its queue's tail, as the
+    // tick whose expiry it owes would have sent it, so a thread of its queue
+    // runs before it once the outranking thread is done. A fair thread a home
+    // pass asked this CPU to displace goes behind the front segment, as its
+    // displacement would put it, so the thread passed home there runs before
+    // it.
+    let requeue = if sched.slice_owed() && sched.takes_owed_slice(current)
+    {
+        Requeue::Always
+    }
+    else if sched.displacement_requested() && sched.takes_displacement(current)
     {
         Requeue::Displaced
     }

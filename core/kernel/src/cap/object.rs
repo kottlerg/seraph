@@ -1620,8 +1620,9 @@ impl BatchWindows
         due
     }
 
-    /// Count one step of `weight` units, as a mapping loop counts a step
-    /// that maps a group of pages as its pages; `true` when a window opens
+    /// Count one step of `weight` units, as an event-queue creation counts
+    /// a step of its ring or its observer pool by its bytes
+    /// (`syscall::cap`, `sys_cap_create_event_queue`); `true` when a window opens
     /// before it: when the units since the last window, with this step's,
     /// would pass `size`. A batch so holds at most `size` units, or one
     /// step heavier than `size` alone, and no window opens before the first
@@ -1644,7 +1645,9 @@ impl BatchWindows
 /// interrupt taken here cannot switch the thread out. The page-pool seeding
 /// and reclaim walks call it between their batches, whose number a caller
 /// chooses, and so do the retype free's clear of a dead object's bytes
-/// between its batches (`cap::retype`, § Freed bytes), an explicit
+/// between its batches (`cap::retype`, § Freed bytes), an event-queue
+/// creation between the batches of its ring and observer pool
+/// (`syscall::cap`, `sys_cap_create_event_queue`), an explicit
 /// placement's pre-grow between its `CSpace`-lock holds
 /// (`syscall::cap`, `pre_grow_for_explicit_slot`), every derivation-lock
 /// loop between its holds
@@ -1657,13 +1660,9 @@ impl BatchWindows
 /// address space's frame release and an Mmio object's mapping withdrawal
 /// (between mappings, and between the 2 MiB pieces of one), the batches of a
 /// large-leaf promotion (`AddressSpace::promote_windows`), and the
-/// mapping syscalls' walks whose length the caller chooses: the page loops
-/// of `SYS_MEM_MAP` (its frame pins, shared-text marks and mapping loop),
-/// `SYS_MEM_UNMAP`,
-/// `SYS_MEM_PROTECT` and `SYS_MMIO_MAP` between batches of
-/// `syscall::mem::MAPPING_BATCH_PAGES` pages, and `SYS_MEM_UNMAP`'s
-/// page-table reclaim between its 2 MiB pieces
-/// (`AddressSpace::unmap_region_pooled`), so that a syscall
+/// syscalls whose work the caller sizes, between two of their batches
+/// (`syscall::long_call::stops_after_batch`): the direct-map stores' batches
+/// and the 2 MiB pieces of the mapping calls, so that a syscall
 /// running one masks interrupts for one batch at a time: shootdown and wakeup
 /// IPIs are acknowledged, and the timer and the heartbeat tick, meanwhile
 /// (core/kernel/docs/capability-internals.md § Storage: Hybrid Radix
@@ -6250,8 +6249,8 @@ mod tests
         }
     }
 
-    // The mapping syscalls' loops count a step that maps a 16-page group as
-    // its pages (`BatchWindows::step_weighted`). The defect caught: a batch
+    // A weighted loop counts each step by its units
+    // (`BatchWindows::step_weighted`). The defect caught: a batch
     // that passes its size, a window before the first step or after the last,
     // or a window where the next step still fits.
     #[test]

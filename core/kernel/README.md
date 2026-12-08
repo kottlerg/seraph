@@ -150,6 +150,7 @@ core/kernel/
 │       ├── hw.rs               # MMIO, IRQ, and I/O-port syscalls and their splits
 │       ├── ipc.rs              # IPC syscall implementations
 │       ├── klog.rs             # SYS_KERNEL_LOG_READ and SYS_KERNEL_LOG_BIND
+│       ├── long_call.rs        # When a caller-sized call stops between two batches
 │       ├── mem.rs              # Memory syscall implementations
 │       ├── pmu.rs              # SYS_PMU_INFO, SYS_PMU_CONFIGURE, SYS_PMU_BIND
 │       ├── sbi.rs              # SYS_SBI_CALL (riscv64)

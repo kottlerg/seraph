@@ -227,6 +227,9 @@ unsafe extern "custom" fn syscall_entry()
         // with shadow stacks on, would push to SSP 0 after the release below.
         // sysretq restores the user's IF from R11.
         "cli",
+        // The return RIP, in rax since the check above, as this CPU's resume
+        // PC, its low half (`idt::user_resume_store_asm`).
+        super::idt::user_resume_store_asm!("eax"),
         // With shadow stacks on, release the thread's supervisor token, which
         // SSP names again now that every call has returned; SSP becomes 0.
         "cmp byte ptr [rip + {shadow}], 0",
@@ -276,6 +279,7 @@ unsafe extern "custom" fn syscall_entry()
         terminate = sym super::idt::common_exception_handler,
         canonical_limit = sym super::paging::USER_CANONICAL_LIMIT,
         shadow = sym super::shadow_stack::ENABLED,
+        resume_pc = const crate::percpu::PERCPU_USER_RESUME_PC_OFFSET,
     );
 }
 

@@ -583,13 +583,14 @@ the explicit-placement pre-grow's windows between its `CSpace`-lock holds, the d
 windows between two teardowns, a dying `CSpace`'s windows in its release pass, its arena-page pass
 and its kept-page sort and release, the windows of a death-observer chain's release, of an address
 space's frame release and of an Mmio object's mapping withdrawal, the windows of an exiting
-thread's death posts, the windows between the page batches of `SYS_MEM_MAP`, `SYS_MEM_UNMAP`,
-`SYS_MEM_PROTECT` and `SYS_MMIO_MAP` and between the 2 MiB pieces of a region unmap, the
+thread's death posts, the windows between the 2 MiB pieces of `SYS_MEM_MAP`, `SYS_MEM_UNMAP`,
+`SYS_MEM_PROTECT` and `SYS_MMIO_MAP`, the
 windows between a registry walk's batches (`thread_registry::for_each`)
 and between a multi-waiter drain's batches (`ipc::drain_in_batches`), the windows between the
-batches of a `SYS_MEMORY_ZERO`, a `SYS_MEMORY_WRITE` or a `SYS_MEMORY_COPY` (`store_stop`), the
-windows between the batches of retype's free clear (`FreedClear` in `cap/retype.rs`), and the
-windows between the derivation-lock holds of
+batches of a `SYS_MEMORY_ZERO`, a `SYS_MEMORY_WRITE` or a `SYS_MEMORY_COPY`
+(`syscall::long_call`), the windows between the batches of retype's free clear (`FreedClear` in
+`cap/retype.rs`), the windows between the batches of an event-queue creation's ring and
+observer pool (`sys_cap_create_event_queue`), and the windows between the derivation-lock holds of
 revocation, deletion, the range splits, a move, and the teardown drain
 (`interrupt_window` in `cap/object.rs`, through
 `DerivationLock::write_unlock_between_batches` for the last) — runs
@@ -1111,6 +1112,7 @@ Protocol Invariants, "Target CPU selection"), and `enqueue_and_wake` links the t
 | **Spurious-resume tripwire** (debug builds only) | `park_episode`, `deposit_episode` (`AtomicU32`) | None: lock-free counters. `park_episode` is bumped (Relaxed) by the thread itself when it opens a call or fault park episode (`open_call_episode` in `syscall/ipc.rs`, `ipc::fault::fault_dispatch`), before the park makes it claimable; `deposit_episode` is stamped (Relaxed) to `park_episode` by the episode's exclusive claim winner (`stamp_park_deposit`, `stamp_deposit_episode`), before that winner's Release of the disposition or fault outcome. | Read only by the resumed thread itself, after its Acquire of the disposition or fault outcome, in a `debug_assert!` that the two are equal (the #352-class spurious-resume tripwire); no other path reads them and no control flow depends on them. |
 | **Idle-halt mark** | `idle_halts_mark_cpu`, `idle_halts_mark` | The thread itself: written only by its own `SYS_SYSTEM_INFO(IdleHalts)` call (`sched::idle_halts_since_mark`), Relaxed, and set unmarked (`NO_IDLE_HALTS_MARK`) by every TCB construction: the Thread retype, the idle threads' and init's. | Read and written only by that call, on the CPU the thread runs on; no other CPU and no other path reads them. |
 | **Fair-tick mark** | `fair_ticks_mark_cpu`, `fair_ticks_mark` | The thread itself: written only by its own `SYS_SYSTEM_INFO(FairTicks)` call (`sched::fair_ticks_since_mark`), Relaxed, and set unmarked (`NO_FAIR_TICKS_MARK`) by every TCB construction: the Thread retype, the idle threads' and init's. | Read and written only by that call, on the CPU the thread runs on; no other CPU and no other path reads them. |
+| **Late-tick cursor** | `late_ticks` (`LateTickCursor`: `cpu`, `next`, `current`, `lost`) | The thread itself: written only by its own `SYS_SYSTEM_INFO(LateTicks)` call (`sched::late_tick::query`), Relaxed, and set to name no CPU (`NO_CURSOR`) by every TCB construction: the Thread retype, the idle threads' and init's. | Read and written only by that call, on the CPU the thread runs on, with interrupts masked; no other CPU and no other path reads them. |
 | **Reply prediction** | `serves_reply_recv` | The thread itself: written only by its own receive (`receive_on`), Relaxed, before the receive can link it on a recv queue or publish it in its CPU's parked-receiver slot, and cleared by every TCB construction. | Read Relaxed without a lock by `select_target_cpu`'s synchronous rule, on the wake of a call that claimed the thread, which orders the write before the read: a call that dequeued it from that queue under `ep.lock`, whose release after the link it acquired, or one that claimed its slot record, whose AcqRel compare-and-swap reads the record's SeqCst publish whether or not it holds `ep.lock`; and only with an unpinned waker outside a fault delivery; a placement hint (§ Wake Protocol Invariants, "Target CPU selection"). |
 | **Registry** | `registry` (its `next` and `prev` links) | `THREAD_REGISTRY_LOCK` (§ Thread Registry): spliced in at construction and out at dealloc under it. | Every registry walk (the softlockup watchdog's, the object-teardown, hold, release and `IoPort` walks) reads the links only under that lock. |
 
@@ -1417,13 +1419,13 @@ its own state as it did before the word existed. A bit says only that a check ma
 
 | Bit | Producer | CPU it posts |
 |---|---|---|
-| `STOPPED` | `commit_resident` committing `Exited` (behind `commit_state`, `commit_cancelling_park`, and `exit_current` for the thread's own exit), for a thread `current` on its resident CPU, and its fallback `commit_all_locks`, for a thread `current` on any CPU; a `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` or `SYS_MEMORY_COPY` that ends early with its caller marked to leave its CPU (`syscall::mem::store_stop`, below) | the resident CPU, found under its lock (`exit_current`: its own CPU), or for the fallback each CPU found under every CPU lock; its own |
+| `STOPPED` | `commit_resident` committing `Exited` (behind `commit_state`, `commit_cancelling_park`, and `exit_current` for the thread's own exit), for a thread `current` on its resident CPU, and its fallback `commit_all_locks`, for a thread `current` on any CPU; a `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` or `SYS_MEMORY_COPY` that ends early, or a mapping call continued, with its caller marked to leave its CPU (`syscall::long_call::stops_after_batch`, below) | the resident CPU, found under its lock (`exit_current`: its own CPU), or for the fallback each CPU found under every CPU lock; its own |
 | `RECLAIM` | `cap::object::push_deferred_reclaim` | its own |
 | `SOLE_REF` | a decrement that marks the sole-reference table or fires its observers (`KernelObjectHeader::dec_ref`), a drain pass that leaves work, and the timer tick while the table has work (`sched::timer_tick`) | its own |
 | `UPCALL_SYSCALL`, `UPCALL_ANY` | `ipc::upcall::post` for a `Running`, unmasked target; `schedule()`'s dispatch of a thread with an unmasked upcall pending; the unmask (`upcall::set_mask`) | the target's `resident_cpu`; the dispatching CPU; its own |
 | `RUN_LIMIT` | the timer tick that brings its current thread's run-limit count to the limit (`sched::run_limit::tick`); `schedule()`'s switch to a thread with a run-limit fault pending, after its `context_saved` Acquire (`sched::run_limit::follow_to_cpu`; [scheduler.md](scheduler.md#run-limit) § Run Limit) | its own; the switching CPU |
 | `PMU_GRANT` | `SYS_PMU_BIND` of a `Running` thread, under its `sched_lock` (`perfmon::bind`; [perfmon.md](perfmon.md) § The grant) | the target's `resident_cpu`, its own included |
-| `PREEMPT` | a run-queue link, or a priority change's move (`relink`), that leaves a queued thread outranking the running one; `mark_level_stale`; a displacement request of a home pass, of a pull that keeps a pass, or of a tick that finds a tail thread due (`request_displacement`); the wake IPI's handler; a preemption or displacement the boot transient or a preemption-disabled window declined | the linked CPU; the CPU running the thread; the IPI's target; its own |
+| `PREEMPT` | a run-queue link, or a priority change's move (`relink`), that leaves a queued thread outranking the running one; `mark_level_stale`; a displacement request of a home pass, of a pull that keeps a pass, or of a tick that finds a tail thread due (`request_displacement`); a tick that expires the running thread's slice in a preemption-disabled window with a thread queued in its run queue or a higher one, for a fair thread any fair thread (`owe_expired_slice`); the wake IPI's handler; a preemption, displacement or owed slice the boot transient or a preemption-disabled window declined | the linked CPU; the CPU running the thread; the IPI's target; its own |
 
 The return points and the bits they handle:
 
@@ -1433,6 +1435,9 @@ The return points and the bits they handle:
   point, and the preemption decision, which a taken `STOPPED` precedes with a reschedule of a live
   caller marked to leave its CPU (`sched::leave_if_marked`). A restarted syscall is no delivery
   point, so the run-limit and upcall bits it took are posted again for the re-execution's return.
+  A continued one is: its frame names the syscall instruction and the rest of the call
+  ([syscalls.md](syscalls.md) § Continued Syscalls), so a handler that resumes the thread resumes
+  the call.
 - The return from an interrupt taken in user mode (`sched::interrupt_return_work`): `SOLE_REF`,
   `RUN_LIMIT`, `UPCALL_ANY`, `PMU_GRANT` and `PREEMPT` (`AT_INTERRUPT`): the counter-read grant,
   the sole-reference pass, the delivery of a pending run-limit fault, the interrupt delivery point
@@ -1442,20 +1447,24 @@ The return points and the bits they handle:
   and `PREEMPT` (`AT_EXCEPTION`): the counter-read grant and the preemption decision, and the
   interrupt return's work after a reschedule.
 
-Three syscalls read the word before their return: `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` and
-`SYS_MEMORY_COPY`, whose length the caller chooses, make the one-load test between two of their
-batches, after an interrupt window, and end the call when `STOPPED`, `UPCALL_SYSCALL`, `UPCALL_ANY`
-or `RUN_LIMIT` is set, or when `PREEMPT` is set and `PerCpuScheduler::outranked` or
-`PerCpuScheduler::owes_displacement` holds, the tests the preemption decision makes (a queued thread
-outranks the caller, or a displacement request names it; [scheduler.md](scheduler.md) § Wake
-Preemption): a riscv64 shootdown IPI posts `PREEMPT` too, and ends no call
-(`syscall::mem::store_stop`; [syscalls.md](syscalls.md) § `SYS_MEMORY_ZERO` (79),
-§ `SYS_MEMORY_WRITE` (83), § `SYS_MEMORY_COPY` (84)). They also end it when the caller is marked to
-leave its CPU (`sched::current_leaves_cpu`, the test the tick makes: `Stopped`, held, or moved by
-its hard affinity), which posts no bit, and then post `STOPPED` themselves, whatever else ends the
-call, so the syscall's return reschedules the caller (`sched::leave_if_marked`) and the stop, hold
-or move completes there rather than at the caller's next tick. They clear nothing, so the syscall's
-return that follows takes the bits and runs their checks.
+Seven syscalls read the word before their return: `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` and
+`SYS_MEMORY_COPY`, whose length the caller chooses, and `SYS_MEM_MAP`, `SYS_MEM_UNMAP`,
+`SYS_MEM_PROTECT` and `SYS_MMIO_MAP`, whose pages it names, make the one-load test between two of
+their batches (for a mapping call, its 2 MiB pieces), after an interrupt window, and end the call, a
+store with the pages done and a mapping call as a continuation ([syscalls.md](syscalls.md) §
+Continued Syscalls), when `STOPPED`, `UPCALL_SYSCALL`, `UPCALL_ANY` or `RUN_LIMIT` is set, or when
+`PREEMPT` is set and `PerCpuScheduler::outranked`, `PerCpuScheduler::owes_displacement` or
+`PerCpuScheduler::slice_owed` holds, the tests the preemption decision makes (a queued thread
+outranks the caller, a displacement request names it, or it owes a slice that expired in a window;
+[scheduler.md](scheduler.md) § Wake Preemption, § Kernel-Mode Preemption Points): a riscv64
+shootdown IPI posts `PREEMPT` too, and ends no call (`syscall::long_call::stops_after_batch`;
+[syscalls.md](syscalls.md) § `SYS_MEMORY_ZERO` (79), § `SYS_MEMORY_WRITE` (83), § `SYS_MEMORY_COPY`
+(84), § Continued Syscalls). They also end it when the caller is marked to leave its CPU
+(`sched::current_leaves_cpu`, the test the tick makes: `Stopped`, held, or moved by its hard
+affinity), which posts no bit, and then post `STOPPED` themselves, whatever else ends the call, so
+the syscall's return reschedules the caller (`sched::leave_if_marked`) and the stop, hold or move
+completes there rather than at the caller's next tick. They clear nothing, so the syscall's return
+that follows takes the bits and runs their checks.
 
 Rules:
 
@@ -2353,7 +2362,10 @@ take no lock:
   pull, in its scan and its confirmation; its re-check under both CPUs' locks reads it exactly.
 - `outranked` (Relaxed): the owning CPU alone, with interrupts masked, at a return to user mode
   and between two batches of a `SYS_MEMORY_ZERO`, a `SYS_MEMORY_WRITE` or a `SYS_MEMORY_COPY`
-  (`syscall::mem::store_stop`, after an interrupt window, when `PREEMPT` is set).
+  (`syscall::long_call::stops_after_batch`, after an interrupt window, when `PREEMPT` is set).
+- `owe_expired_slice` (Relaxed): the owning CPU's tick alone, with interrupts masked and no lock,
+  when a slice expires in a preemption-disabled window; a thread linked after the read is found at
+  the next expiry.
 - `has_queued_thread` (Relaxed), through `has_no_work`: the softlockup watchdog's idle
   sample (`sched::cpu_has_no_work`, a window per BSP tick), the SMT core spread, and the idle
   pull's sibling hold.

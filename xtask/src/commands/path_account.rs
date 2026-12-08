@@ -20,7 +20,7 @@ use std::path::{Path as FsPath, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use bench::Summary;
+use bench::THRESHOLD_KEY;
 use object::{Object as _, ObjectSection as _, ObjectSymbol as _, SectionKind, SymbolKind};
 
 use crate::arch::Arch;
@@ -36,7 +36,7 @@ use crate::path_account::{
     Configuration, KERNEL, OTHER, Path, Place, Placement, Provenance, Tally, attributed,
     placements, render_block, replace_block,
 };
-use crate::path_record::{Record, Row, Window, rows, windows};
+use crate::path_record::{Line, Record, Row, Window, rows, windows};
 use crate::qemu::{
     Execution, Firmware, GdbMode, InterruptRemapping, Iommu, QemuDisplay, QemuLaunchSpec, RiscvMmu,
     RiscvZkr, X86Paging, X86ShadowStack, build_qemu_argv_for, validate_sysroot_for_launch,
@@ -623,7 +623,7 @@ fn account_boot(
     let mut paths = Vec::new();
     let mut failures = Vec::new();
     let mut programs: Vec<&str> = Vec::new();
-    for (key, _) in &results
+    for Line { key, .. } in &results
     {
         let suite = suite_of(key);
         if !programs.contains(&suite)
@@ -635,9 +635,9 @@ fn account_boot(
     {
         let text = resolver.text_of(program)?;
         let ws = windows(record, |pc| text.contains(&pc))?;
-        let lines_of: Vec<(Key, Summary)> = results
+        let lines_of: Vec<Line> = results
             .iter()
-            .filter(|(key, _)| suite_of(key) == program)
+            .filter(|line| suite_of(&line.key) == program)
             .cloned()
             .collect();
         let rows = rows(&lines_of, &ws).with_context(|| format!("{program}'s windows"))?;
@@ -952,11 +952,12 @@ fn boot(
     outcome
 }
 
-/// Every benchmark result line of a boot, as its measurement and summary.
+/// Every benchmark result line of a boot, as its measurement, summary and
+/// threshold.
 ///
 /// # Errors
 /// A malformed result line, or a benchmark that failed.
-fn result_lines(lines: &[String]) -> Result<Vec<(Key, Summary)>>
+fn result_lines(lines: &[String]) -> Result<Vec<Line>>
 {
     let mut out = Vec::new();
     for line in lines
@@ -973,8 +974,9 @@ fn result_lines(lines: &[String]) -> Result<Vec<(Key, Summary)>>
     Ok(out)
 }
 
-/// The measurement and summary of a benchmark result line, if `line` is one.
-fn result_of(line: &str) -> Result<Option<(Key, Summary)>>
+/// The measurement, summary and threshold (`bench::THRESHOLD_KEY`) of a
+/// benchmark result line, if `line` is one.
+fn result_of(line: &str) -> Result<Option<Line>>
 {
     let parsed = match bench::parse_line(line)
     {
@@ -991,7 +993,14 @@ fn result_of(line: &str) -> Result<Option<(Key, Summary)>>
             .join(" "),
         cpus: parsed.cpus,
     };
-    Ok(Some((key, parsed.summary)))
+    let threshold = parsed
+        .extras()
+        .find_map(|(k, v)| (k == THRESHOLD_KEY).then_some(v));
+    Ok(Some(Line {
+        key,
+        summary: parsed.summary,
+        threshold,
+    }))
 }
 
 /// The commit of the tree, `-dirty` appended when it differs from it.
@@ -1055,7 +1064,11 @@ mod tests
     {
         let line = "[0.316180] bench ktest.aspace_harvest_all_accessed pages=32 arch=x86_64 cpus=1 \
                     unit=cycles n=4096 min=4786 p50=4790 p90=4790 p99=4790 max=5672";
-        let (key, summary) = result_of(line).unwrap().unwrap();
+        let Line {
+            key,
+            summary,
+            threshold,
+        } = result_of(line).unwrap().unwrap();
         assert_eq!(
             key.to_string(),
             "ktest.aspace_harvest_all_accessed pages=32 cpus=1"
@@ -1063,6 +1076,10 @@ mod tests
         assert_eq!(suite_of(&key), "ktest");
         assert_eq!(summary.p50, 4790);
         assert_eq!(summary.n, 4096);
+        assert_eq!(threshold, None);
+        let tick = "[1.0] bench ktest.timer_tick arch=riscv64 cpus=1 unit=cycles n=128 min=900 \
+                    p50=910 p90=950 p99=1400 max=1500 threshold=16 idle_halts=0";
+        assert_eq!(result_of(tick).unwrap().unwrap().threshold, Some(16));
         assert!(
             result_of("[0.416305] [ktest] ALL TESTS PASSED")
                 .unwrap()

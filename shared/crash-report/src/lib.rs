@@ -10,10 +10,12 @@
 //! the lines of one block, each logged to logd; a host tool reads a boot's log
 //! back with [`parse`], which yields one [`Block`] per begin marker, and
 //! [`Block::check`] tells whether a block holds every field its kind requires.
+//! [`BlockLines`] is how crashd sends a block within its report's bound,
+//! keeping the lines the log did not take to send after it.
 //! [`walk::scan`] is the stack walk crashd runs for the block's frames.
 //!
-//! `no_std` with `alloc`: the parser builds owned blocks; the emitter
-//! allocates nothing.
+//! `no_std` with `alloc`: the parser builds owned blocks, and [`BlockLines`]
+//! owns a block's lines; [`Report::emit`] allocates nothing.
 
 #![no_std]
 
@@ -22,6 +24,8 @@ extern crate alloc;
 mod parse;
 pub mod walk;
 
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 use core::fmt;
 
 pub use parse::{Block, Defect, parse};
@@ -465,6 +469,52 @@ impl Report<'_>
                 field(Key::Frame(n), Value::Hex(*frame));
             }
         }
+    }
+}
+
+/// A block's lines, in order, and how many of them the log has taken: crashd
+/// sends them within its report's bound ([`BlockLines::send_until_refused`])
+/// and sends the lines still owed once nothing waits on that bound
+/// ([`BlockLines::owed`]; services/crashd/docs/operation.md § Bounds).
+pub struct BlockLines
+{
+    lines: Vec<String>,
+    /// The lines the log has taken, from the first: no line after them has
+    /// been sent.
+    taken: usize,
+}
+
+impl BlockLines
+{
+    /// The lines `report` emits ([`Report::emit`]), none of them taken yet.
+    #[must_use]
+    pub fn of(report: &Report<'_>) -> Self
+    {
+        let mut lines = Vec::new();
+        report.emit(|line| lines.push(line.to_string()));
+        Self { lines, taken: 0 }
+    }
+
+    /// Send the owed lines in order through `send`, which returns whether
+    /// the log took a line, and stop at the first line it did not take, which
+    /// stays owed with every line after it. No later line of the block goes
+    /// before an owed one, so the end marker, which closes the block for a
+    /// reader, never reaches the log ahead of a field line it counts. Returns
+    /// whether the log took every line.
+    pub fn send_until_refused(&mut self, mut send: impl FnMut(&str) -> bool) -> bool
+    {
+        let owed = self.lines.get(self.taken..).unwrap_or_default();
+        let taken_now = owed.iter().take_while(|line| send(line)).count();
+        self.taken = self.taken.saturating_add(taken_now);
+        self.owed().is_empty()
+    }
+
+    /// The lines the log has not taken, in order: from the first line it
+    /// refused, or whose call failed, on.
+    #[must_use]
+    pub fn owed(&self) -> &[String]
+    {
+        self.lines.get(self.taken..).unwrap_or_default()
     }
 }
 

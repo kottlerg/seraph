@@ -20,6 +20,10 @@
 //! `FairTicks` is read here across spins of a thread pinned to CPU 0, and
 //! for the same per-thread, per-CPU mark; `integration::fair_wake_behind_callers`
 //! reads it across each round of a pinned sleeper.
+//! `LateTicks` is read here for its words and for the same per-thread,
+//! per-CPU cursor; which share of a late tick is the guest's is checked by the
+//! kernel's `sched::late_tick` host tests, textually, not at run time
+//! (core/kernel/docs/scheduler.md § Late Ticks).
 //! `SchedStages` is read here for the answer each build of the kernel gives;
 //! `bench::thread`'s `context_switch_pair` reports its stage means. `NodeCount`,
 //! `CpuNode` and `NodeDistance` are read, with their refusals, by
@@ -27,16 +31,16 @@
 
 use syscall::{
     MAP_WRITABLE, cap_copy, cap_create_cspace, cap_create_endpoint, cap_create_notification,
-    cap_create_thread, cap_delete, cap_info, fair_ticks, idle_halts, mem_map, mem_unmap,
-    memory_merge, memory_split, notification_send, notification_wait, sched_stages, smt_sibling,
-    speculation_controls, system_info, thread_exit, thread_set_affinity, thread_sleep,
+    cap_create_thread, cap_delete, cap_info, fair_ticks, idle_halts, late_ticks, mem_map,
+    mem_unmap, memory_merge, memory_split, notification_send, notification_wait, sched_stages,
+    smt_sibling, speculation_controls, system_info, thread_exit, thread_set_affinity, thread_sleep,
     thread_yield,
 };
 use syscall_abi::{
-    CAP_INFO_MEMORY_AVAILABLE, CAP_INFO_MEMORY_SIZE, KERNEL_VERSION, PAGE_SIZE, RIGHTS_NTF_NOTIFY,
-    SCHED_STAGE_LOCK, SCHED_STAGES_ARM, SCHED_STAGES_RESUMES, SCHED_STAGES_SWITCHES,
-    SPECULATION_VIEW_IN_EFFECT, SPECULATION_VIEW_INPUTS, SPECULATION_VIEW_SELECTED, SyscallError,
-    SystemInfoType,
+    CAP_INFO_MEMORY_AVAILABLE, CAP_INFO_MEMORY_SIZE, KERNEL_VERSION, LATE_TICKS_LOST,
+    LATE_TICKS_NEXT, LATE_TICKS_SPAN, PAGE_SIZE, RIGHTS_NTF_NOTIFY, SCHED_STAGE_LOCK,
+    SCHED_STAGES_ARM, SCHED_STAGES_RESUMES, SCHED_STAGES_SWITCHES, SPECULATION_VIEW_IN_EFFECT,
+    SPECULATION_VIEW_INPUTS, SPECULATION_VIEW_SELECTED, SyscallError, SystemInfoType,
 };
 
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -975,6 +979,110 @@ fn fair_spins() -> Option<u64>
         }
     }
     Some(SPIN_NO_TICK)
+}
+
+/// `system_info(LateTicks)` answers only across two calls of one thread on
+/// one CPU, as `IdleHalts` does: a new thread's first call, and a call after
+/// the thread's previous call ran on another CPU, return `InvalidState` and
+/// set the thread's cursor on the CPU, and the next call there (`system_info`
+/// asks for `LATE_TICKS_NEXT`) answers.
+///
+/// Defect caught: a Thread retype that leaves a cursor naming CPU 0, as zeroed
+/// memory or a dead thread's TCB would (the new thread would read records from
+/// before it existed), or a cursor not tied to its CPU (a moved thread would
+/// read another CPU's ring at its old position).
+pub fn late_ticks_mark_per_thread_and_cpu(ctx: &TestContext) -> TestResult
+{
+    mark_per_thread_and_cpu(ctx, SystemInfoType::LateTicks)
+}
+
+/// Records `late_ticks_words` reads before it stops looking for the end:
+/// one more than the ring holds.
+const LATE_TICKS_DRAIN: u32 = 33;
+
+/// The words of `system_info(LateTicks)` on the cursor's CPU:
+/// `LATE_TICKS_NEXT` reaches 0 once the records written since the cursor was
+/// set are read, `LATE_TICKS_SPAN` after that 0 is `InvalidState`, a word
+/// past `LATE_TICKS_LOST` is `InvalidArgument`, and `LATE_TICKS_LOST`
+/// answers. Every record read on the way is a tick period (1 ms) or more late,
+/// with a host part no larger than its lateness.
+///
+/// Defect caught: a span answered for no record (a reader would take a stale
+/// slot for a late tick), a word past the last accepted, and a record the
+/// kernel wrote with a host part past its lateness or under a period late.
+pub fn late_ticks_words(ctx: &TestContext) -> TestResult
+{
+    let outcome = if run_on(ctx.thread_cap, 0)?
+    {
+        late_ticks_words_on_cpu()
+    }
+    else
+    {
+        Err("sysinfo::late_ticks: the thread never ran on CPU 0")
+    };
+    let _ = thread_set_affinity(ctx.thread_cap, AFFINITY_ANY);
+    outcome
+}
+
+/// `late_ticks_words` on the CPU the calling thread is pinned to.
+fn late_ticks_words_on_cpu() -> TestResult
+{
+    // The first call sets the cursor on this CPU, unless an earlier call of
+    // this thread here did; its value is not read.
+    let _ = late_ticks(LATE_TICKS_NEXT);
+    for _ in 0..LATE_TICKS_DRAIN
+    {
+        match late_ticks(LATE_TICKS_NEXT)
+        {
+            Ok(0) => break,
+            Ok(_) => check_late_tick_span()?,
+            Err(_) => return Err("system_info(LateTicks) NEXT failed on the cursor's CPU"),
+        }
+    }
+    if late_ticks(LATE_TICKS_SPAN) != Err(SyscallError::InvalidState as i64)
+    {
+        return Err("system_info(LateTicks) SPAN answered with no current record");
+    }
+    if late_ticks(LATE_TICKS_LOST + 1) != Err(SyscallError::InvalidArgument as i64)
+    {
+        return Err("system_info(LateTicks) accepted a word past LATE_TICKS_LOST");
+    }
+    if late_ticks(u64::MAX) != Err(SyscallError::InvalidArgument as i64)
+    {
+        return Err("system_info(LateTicks) accepted word u64::MAX");
+    }
+    if late_ticks(LATE_TICKS_LOST).is_err()
+    {
+        return Err("system_info(LateTicks) LOST failed on the cursor's CPU");
+    }
+    Ok(())
+}
+
+/// The lateness and host part of the record `LATE_TICKS_NEXT` last returned.
+fn late_tick_span() -> Result<(u64, u64), &'static str>
+{
+    let span = late_ticks(LATE_TICKS_SPAN)
+        .map_err(|_| "system_info(LateTicks) SPAN failed right after NEXT returned a record")?;
+    Ok((span >> 32, span & u64::from(u32::MAX)))
+}
+
+/// The tick period, in microseconds: the kernel's 1 ms tick.
+const TICK_PERIOD_US: u64 = 1000;
+
+/// Check the record `LATE_TICKS_NEXT` last returned: a period or more late,
+/// with a host part no larger than its lateness.
+fn check_late_tick_span() -> TestResult
+{
+    let (late, host) = late_tick_span()?;
+    if late < TICK_PERIOD_US
+    {
+        return Err("system_info(LateTicks) returned a record less than a tick period late");
+    }
+    if host > late
+    {
+        return Err("system_info(LateTicks) returned a host part larger than the lateness");
+    }
+    Ok(())
 }
 
 /// The kernel synchronised instruction fetch for ktest's own image before

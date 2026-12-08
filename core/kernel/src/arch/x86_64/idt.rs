@@ -309,8 +309,29 @@ macro_rules! tf_restore_asm {
     };
 }
 
+/// Naked-asm fragment: store `$reg`, the 32-bit register that holds the low
+/// half of the user RIP a return to ring 3 resumes at, in this CPU's
+/// `PerCpuData::user_resume_pc` (`gs:[{resume_pc}]`, the `resume_pc` operand
+/// being `percpu::PERCPU_USER_RESUME_PC_OFFSET`), for the late-tick record's
+/// test of a tick taken in ring 3 (`sched::late_tick`).
+/// Every return to ring 3 runs it with interrupts off, on the kernel GS base,
+/// after its last return work, so the slot always holds the low half of the
+/// RIP of this CPU's latest return to ring 3; a stub that returns to ring 0 runs it never, and
+/// the paranoid exit only for a ring-3 frame. A host test
+/// (`sched::late_tick`'s) counts its uses against the ring-3 return
+/// instructions.
+#[cfg(not(test))]
+macro_rules! user_resume_store_asm {
+    ($reg:literal) => {
+        concat!("mov gs:[{resume_pc}], ", $reg, "\n")
+    };
+}
+#[cfg(not(test))]
+pub(super) use user_resume_store_asm;
+
 /// Naked-asm fragment: disable interrupts and, on a return to ring 3 (the
-/// frame's CS at `[rsp + 144]` has a non-zero RPL), write the user-mode
+/// frame's CS at `[rsp + 144]` has a non-zero RPL), store the frame's RIP as
+/// this CPU's resume PC ([`user_resume_store_asm`]) and write the user-mode
 /// `IA32_SPEC_CTRL` value where the selection asks for it
 /// (`mitigation::ibrs_exit_asm`, which clobbers registers the frame restores);
 /// then [`tf_restore_asm`], the ring-3 GS exit ([`exit_swapgs_asm`], keyed on
@@ -323,6 +344,8 @@ macro_rules! tf_resume_asm {
             "cli\n",
             "test byte ptr [rsp + 144], 0x3\n",
             "jz 86f\n",
+            "mov rax, [rsp + 120]\n", // the frame's RIP, restored with the frame below
+            user_resume_store_asm!("eax"),
             super::mitigation::ibrs_exit_asm!(),
             "86:\n",
             tf_restore_asm!(),
@@ -442,7 +465,11 @@ macro_rules! paranoid_entry_asm {
     };
 }
 
-/// Naked-asm fragment: undo [`paranoid_entry_asm`]'s `IA32_SPEC_CTRL` write
+/// Naked-asm fragment: on a return to ring 3 (the saved CS at `[rsp + 144]`
+/// has a non-zero RPL), store the frame's RIP as this CPU's resume PC
+/// ([`user_resume_store_asm`]); a stub that interrupted ring 0, possibly between
+/// another return's store and its `sysretq` or `iretq`, stores nothing. Then
+/// undo [`paranoid_entry_asm`]'s `IA32_SPEC_CTRL` write
 /// (`mitigation::ibrs_paranoid_exit_asm`: the user-mode value on a return to
 /// ring 3, the saved one otherwise) and its swap (if it swapped), then restore
 /// the frame, run `mitigation::verw_asm`, and `iretq`.
@@ -457,6 +484,11 @@ macro_rules! paranoid_exit_asm {
     () => {
         concat!(
             "cli\n",
+            "test byte ptr [rsp + 144], 0x3\n", // saved CS RPL; 0 => ring 0
+            "jz 87f\n",
+            "mov rax, [rsp + 120]\n", // the frame's RIP, restored with the frame below
+            user_resume_store_asm!("eax"),
+            "87:\n",
             super::mitigation::ibrs_paranoid_exit_asm!("144"),
             "test r12, r12\n",
             "jz 84f\n",
@@ -920,6 +952,7 @@ unsafe extern "custom" fn common_exception_trampoline()
             tf_resume_asm!(),
         ),
         handler = sym exception_handler,
+        resume_pc = const crate::percpu::PERCPU_USER_RESUME_PC_OFFSET,
     );
 }
 
@@ -950,6 +983,7 @@ unsafe extern "custom" fn paranoid_exception_trampoline()
             paranoid_exit_asm!(),
         ),
         handler = sym exception_handler,
+        resume_pc = const crate::percpu::PERCPU_USER_RESUME_PC_OFFSET,
     );
 }
 
@@ -1081,9 +1115,22 @@ extern "C" fn irq_dispatch(vector: u64, user_frame: *mut TrapFrame)
         // current thread's kernel stack.
         unsafe { publish_user_frame(user_frame) };
     }
+    else if vector != u64::from(super::timer::TIMER_VECTOR)
+    {
+        // An interrupt from ring 0 other than the tick ends any idle halt's
+        // stamp: its handler runs masked, and a tick it delays is the
+        // guest's (sched::late_tick).
+        crate::sched::late_tick::end_halt();
+    }
     match vector
     {
-        v if v == u64::from(super::timer::TIMER_VECTOR) => super::timer::timer_isr(),
+        v if v == u64::from(super::timer::TIMER_VECTOR) =>
+        {
+            // SAFETY: a non-null frame is the live user frame the ring-3 path
+            // built (above); a single read.
+            let user_pc = (!user_frame.is_null()).then(|| unsafe { (*user_frame).rip });
+            super::timer::timer_isr(user_pc);
+        }
         v if (u64::from(super::ioapic::DEVICE_VECTOR_BASE)
             ..=u64::from(super::ioapic::DEVICE_VECTOR_LAST))
             .contains(&v) =>
@@ -1196,9 +1243,10 @@ unsafe extern "custom" fn common_irq_trampoline()
             "pop rcx\n",
             "pop rax\n",
             "add rsp, 16\n", // drop vector + placeholder
-            "iretq\n",
+            "iretq\n", // late_tick: ring 0 only, not a return to user mode
         ),
         dispatch = sym irq_dispatch,
+        resume_pc = const crate::percpu::PERCPU_USER_RESUME_PC_OFFSET,
     );
 }
 
@@ -1283,7 +1331,7 @@ pub unsafe extern "custom" fn isr_timer()
 #[unsafe(naked)]
 unsafe extern "custom" fn isr_spurious()
 {
-    core::arch::naked_asm!("iretq");
+    core::arch::naked_asm!("iretq"); // late_tick: transparent, stores no resume PC
 }
 
 /// Page-fault (`#PF`, vector 14) stub.
@@ -1313,6 +1361,7 @@ unsafe extern "custom" fn isr_page_fault()
             tf_resume_asm!(),
         ),
         handler = sym page_fault_handler,
+        resume_pc = const crate::percpu::PERCPU_USER_RESUME_PC_OFFSET,
     );
 }
 
@@ -1734,6 +1783,7 @@ unsafe extern "custom" fn nmi_stub()
             paranoid_exit_asm!(),
         ),
         handler = sym nmi_handler,
+        resume_pc = const crate::percpu::PERCPU_USER_RESUME_PC_OFFSET,
     );
 }
 
@@ -2090,7 +2140,7 @@ core::arch::global_asm!(
     "seraph_msr_probe_gp:",
     "    add rsp, 8",
     "    mov [rsp], r11",
-    "    iretq",
+    "    iretq", // late_tick: ring 0 only, not a return to user mode
     ".popsection",
 );
 

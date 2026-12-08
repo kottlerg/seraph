@@ -569,6 +569,10 @@ pub fn sys_irq_remap(_tf: &mut TrapFrame) -> Result<u64, SyscallError>
 /// arg2 = virtual base address (page-aligned, user half).
 /// arg3 = flags (reserved; ignored). Writability comes from the `Mmio` cap's
 /// WRITE right; mappings are never executable.
+/// arg4 = `offset_pages`: the first page of the region the call maps, at
+/// `virt + offset_pages * 4096`; 0 for a call that maps the whole region.
+/// A continued call (core/kernel/docs/syscalls.md § Continued Syscalls)
+/// advances it past the pages mapped.
 ///
 /// All pages are mapped with `uncacheable = true` (PCD|PWT on `x86_64`,
 /// Svpbmt PBMT=IO on RISC-V — see [`PageFlags`]).
@@ -589,7 +593,7 @@ pub fn sys_irq_remap(_tf: &mut TrapFrame) -> Result<u64, SyscallError>
 ///
 /// Returns 0 on success.
 #[cfg(not(test))]
-pub fn sys_mmio_map(tf: UserFrame) -> Result<u64, SyscallError>
+pub fn sys_mmio_map(tf: UserFrame) -> Result<super::Progress, SyscallError>
 {
     use crate::cap::object::{AddressSpaceObject, MmioObject};
     use crate::cap::slot::{AsRights, MmioRights};
@@ -604,6 +608,7 @@ pub fn sys_mmio_map(tf: UserFrame) -> Result<u64, SyscallError>
 
     let virt_base = tf.arg(2);
     let flags = tf.arg(3);
+    let offset_pages = tf.arg(4);
     // The base is page-aligned and in the user range, above `USER_VA_FLOOR`;
     // the whole range is checked once the region's size is known.
     crate::mm::check_user_base(virt_base)?;
@@ -647,9 +652,17 @@ pub fn sys_mmio_map(tf: UserFrame) -> Result<u64, SyscallError>
     // The region's physical end. A device region the kernel provisioned
     // cannot pass the end of the address space; the check refuses one that
     // would rather than wrap it.
-    let mmio_end = mmio_phys
+    mmio_phys
         .checked_add(mmio_size)
         .ok_or(SyscallError::InvalidArgument)?;
+    // The first page to map names a page of the region; clamped as data
+    // (`nospec::mask_index_u64`), so a path past a mispredicted check maps
+    // no frame outside it.
+    if offset_pages >= page_count as u64
+    {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let offset_pages = crate::arch::nospec::mask_index_u64(offset_pages, page_count as u64);
 
     // Resolve AddressSpace cap.
     // SAFETY: cspace is the current thread's CSpace pointer from its TCB; lookup_cap
@@ -699,32 +712,60 @@ pub fn sys_mmio_map(tf: UserFrame) -> Result<u64, SyscallError>
     // from the caller's arena.
     unsafe { mmio.record_mapping(aso_raw, virt_base, new_spill) }?;
 
-    // Map each page. The pages are as many as the region holds, so the loop
-    // takes this CPU's interrupts between batches
-    // (`syscall::mem::MAPPING_BATCH_PAGES`); no lock is held between two pages.
-    let virts = (virt_base..virt_end).step_by(PAGE_SIZE);
-    let frames = (mmio_phys..mmio_end).step_by(PAGE_SIZE);
-    let mut windows = crate::cap::object::BatchWindows::new(super::mem::MAPPING_BATCH_PAGES);
-    for (virt, phys) in virts.zip(frames)
+    // Map the pages from `offset_pages` on, in the 2 MiB pieces of
+    // `long_call::in_pieces`, each one `LeafPiece`, so that the leaves a piece
+    // replaces cost one remote invalidation; no lock is held between two
+    // pages.
+    // SAFETY: as_ptr is the AddressSpace of the AddressSpaceObject `as_slot`
+    // pins for the call.
+    let aspace = unsafe { &*as_ptr };
+    // SAFETY: aso_raw is the AddressSpaceObject `as_slot` pins for the call.
+    let aso = unsafe { &*aso_raw };
+    // Below the region's pages (checked above), so neither offset passes the
+    // region, which lies in the user range and below the end of the address
+    // space.
+    let offset_bytes = offset_pages.wrapping_mul(PAGE_BYTES);
+    let first = virt_base.wrapping_add(offset_bytes);
+    let rest = virt_end.wrapping_sub(first) / PAGE_BYTES;
+    let end = super::long_call::in_pieces(
+        first,
+        rest as usize,
+        |va, pages, _| {
+            // The piece lies in the region's range, so its frames do too.
+            let phys_base = mmio_phys.wrapping_add(va.wrapping_sub(virt_base));
+            // SAFETY: aso wraps aspace, both resolved from the same
+            // capability; the piece is page-aligned in the user range
+            // (validated above); no lock is held.
+            let mut piece =
+                unsafe { crate::mm::address_space::LeafPiece::begin(aspace, aso, va, pages) };
+            for i in 0..pages as u64
+            {
+                let offset = i.wrapping_mul(PAGE_BYTES);
+                // SAFETY: the page is in the user range (validated above); the
+                // frame is a 4 KiB-aligned frame of a kernel-provisioned Mmio
+                // boot object.
+                unsafe {
+                    piece.map_page(
+                        va.wrapping_add(offset),
+                        phys_base.wrapping_add(offset),
+                        page_flags,
+                        grant,
+                    )
+                }
+                .map_err(|()| SyscallError::OutOfMemory)?;
+            }
+            Ok::<(), SyscallError>(())
+        },
+        super::long_call::stops_after_batch,
+    )?;
+    Ok(match end
     {
-        if windows.step()
-        {
-            crate::cap::object::interrupt_window();
-        }
-        // SAFETY: as_ptr is the AddressSpace of the AddressSpaceObject
-        // `as_slot` pins for the call.
-        let aspace = unsafe { &*as_ptr };
-        // SAFETY: aso_raw is the AddressSpaceObject `as_slot` pins for the
-        // call.
-        let aso = unsafe { &*aso_raw };
-        // SAFETY: virt in user range (validated above); phys is a 4 KiB-aligned
-        // frame of a kernel-provisioned Mmio boot object; aso wraps aspace,
-        // both resolved from the same capability.
-        unsafe { aspace.map_page_pooled(virt, phys, page_flags, grant, aso) }
-            .map_err(|()| SyscallError::OutOfMemory)?;
-    }
-
-    Ok(0)
+        super::long_call::Pieces::Done => super::Progress::Done,
+        super::long_call::Pieces::Stopped(done) => super::Progress::Continued(
+            // Fewer than the region's pages, so the sum does not wrap.
+            tf.continue_call(&[(4, offset_pages.wrapping_add(done as u64))]),
+        ),
+    })
 }
 
 #[cfg(test)]

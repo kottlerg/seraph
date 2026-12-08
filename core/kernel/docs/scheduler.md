@@ -1409,7 +1409,9 @@ timer_tick():
     try_pull_balance(cpu)
     leaves = !reschedule && marked_to_leave(current)   // under current.sched_lock, below
     if !reschedule && !leaves: return
-    if preemption_disabled(): return          // see § Kernel-Mode Preemption Points
+    if preemption_disabled():                 // see § Kernel-Mode Preemption Points
+        if reschedule: owe_expired_slice()    // a thread queued in its queue or higher
+        return
     schedule(reschedule ? Requeue::Always     // requeue at its queue's tail, then dequeue_highest
                         : Requeue::Preempted) // keep its turn and slice where it is linked
 ```
@@ -1420,7 +1422,9 @@ sleepers that parked on that CPU (see
 Only CPU 0's tick runs the softlockup watchdog (`watchdog_tick_and_check`).
 
 On slice expiry the current thread goes back to the tail of its run queue (its RT level's, or
-the fair queue), and `dequeue_highest` picks the next thread. If no other thread is queued in
+the fair queue), and `dequeue_highest` picks the next thread; an expiry inside a
+preemption-disabled window defers that requeue to the thread's next return to user mode
+(§ Kernel-Mode Preemption Points). If no other thread is queued in
 its run queue or a higher one, the current thread is reselected and keeps running with no
 context switch, even though its slice expired.
 
@@ -1453,13 +1457,77 @@ same. The thread therefore leaves its CPU at the first tick with preemption enab
 mark, or earlier at its own park or yield or at its preemption by a thread that outranks it, so
 within one tick, inside the one-slice bound `SYS_THREAD_STOP`, `SYS_THREAD_SET_AFFINITY` and
 `SYS_ASPACE_HOLD` state ([syscalls.md](syscalls.md)). A tick inside a preemption-disabled
-window leaves it there, as it leaves an expired slice (§ Kernel-Mode Preemption Points).
+window leaves it there, as it leaves a thread whose slice expired there (§ Kernel-Mode Preemption
+Points).
 
 While the sole-reference table has work, each tick posts its own CPU's `SOLE_REF` return-work
 bit, so the next return to user mode of every CPU a tick reaches makes a drain pass, whichever
 CPU made the mark or left the fired nodes
 ([capability-internals.md](capability-internals.md#sole-reference-observers) § Sole-Reference
 Observers; [scheduling-internals.md](scheduling-internals.md#return-work) § Return Work).
+
+### Late Ticks
+
+Each CPU's timer interrupt, on entry and before `timer_tick`, reads the clock once, compares it
+with the deadline the previous tick armed, and arms the next (`sched::late_tick::on_tick`: on
+x86-64 the TSC against the TSC-deadline value, or the previous entry plus a period in periodic
+mode; on riscv64 `time` against `stimecmp`). A tick that entered a whole tick period or more past
+its deadline is recorded in a ring of 32 records in the CPU's `CpuDiag`
+(`LATE_TICK_RING`): the deadline in microseconds on the `ElapsedUs` clock, the tick's lateness,
+and the host part of it, the part the kernel can prove the guest did not cause. The rest of the
+lateness is the guest's. What the tick interrupted decides the host part
+(`sched::late_tick::classify`):
+
+- **User mode, at a PC other than the one this CPU's last return to user mode resumed at:** all
+  of it. Every return to user mode stores the low 32 bits of the PC it resumes at in the CPU's
+  `PerCpuData::user_resume_pc` (`user_resume_store_asm!` on each architecture,
+  [arch-interface.md](arch-interface.md) § `timer`). Interrupts are enabled by the return itself,
+  and neither `sysretq`, `iretq` nor `sret` opens an interrupt shadow, so a tick pending at the
+  return is taken before the first user instruction, at the stored PC. A tick taken at another
+  PC fell due after user code ran with interrupts on, and nothing in the guest kept it from being
+  taken. The slot is the 32-bit word beside `return_work`, so the per-CPU block keeps its size; a
+  PC that differs from the resume PC only above its low 32 bits reads as the resume PC, which
+  counts the tick as the guest's.
+- **User mode at the resume PC:** none. The tick may have fallen due while the kernel ran with
+  interrupts masked before the return.
+- **The idle halt:** the time from the later of the deadline and the halt's stamp. The idle loop
+  stamps the clock right before it halts (`note_halt`) and clears the stamp once the halt returns
+  (`end_halt`); every other interrupt taken in kernel mode clears it on entry, so a tick such an
+  interrupt delays is classified as kernel mode.
+- **Kernel mode anywhere else:** none.
+
+So the host part holds no time the kernel ran with interrupts masked, apart from the handler of an
+NMI (x86-64) or SSE event (riscv64) taken in the idle halt, which leaves the halt's stamp in
+place: microseconds, apart from a watchdog report, which fails the run in any case. An NMI or SSE
+event taken in user mode returns through a store, so a tick it delays is the guest's; a
+spurious interrupt (x86-64 vector 255) stores nothing, and a tick pending at its `iretq` is the
+host's, for the nanoseconds of that delivery. Unit tests of `sched::late_tick` read the kernel's
+sources: one counts the returns to user mode in every file of each architecture against the store's
+uses, so an exit added without the store fails `cargo xtask test`, and another checks at each store
+that the register stored is the one last loaded from its frame's resume-PC slot, with nothing
+between that could write it, and on riscv64 that the syscall return loads `sepc` after the
+dispatcher's step past the `ecall`. The value stored is so checked textually, not at run time: no
+test observes a tick taken at a return's resume PC, since no kernel path holds interrupts masked for
+a tick period.
+
+The record attributes tick lateness; it does not detect masked spans, which the hardlockup
+detector and the softlockup watchdog do. One limit follows. Under TCG without icount, QEMU's
+main-loop thread raises the timer's interrupt: when the host holds that thread while the vCPU
+runs, the tick cannot be taken before the hold ends, whatever the guest does, and the record
+rightly counts the lateness from the deadline as the host's; a guest masked span that ended
+inside that hold is hidden behind it. Under KVM the timer is delivered on the vCPU's own thread at
+the next instruction boundary with interrupts on, and under icount the vCPU thread runs expired
+timers at their exact deadlines, so no such hold arises. A masked span that recurs shows as guest
+lateness at every instance no hold coincides with.
+
+A thread reads its own CPU's ring through `SYS_SYSTEM_INFO(LateTicks)` and a cursor in its TCB
+(`LateTickCursor`), which the thread's first call on a CPU, and a call after its cursor was set
+on another CPU, set at that CPU's next record ([syscalls.md](syscalls.md) § `SYS_SYSTEM_INFO`).
+The tick is the ring's only writer and the call its only reader, both on the CPU with interrupts
+masked. The fast path, a tick on time, is one clock read shared with the timer's re-arm (x86-64
+periodic mode, which re-arms in hardware, reads the TSC for the record alone), two loads and two
+stores; the classification and the write are out of line
+([hot-path-account.md](hot-path-account.md)).
 
 ### Wake Preemption
 
@@ -1513,10 +1581,11 @@ overwrites the mark with the incoming thread's level, read under that thread's l
 
 A CPU decides at every return to user mode that can follow a link with no wake IPI pending
 (`sched::preempt_if_outranked`), and when a queued thread outranks the running one it calls
-`schedule(Requeue::Preempted)`. The decision runs when the CPU's `PREEMPT` return-work bit is set,
-which a link or a priority change's move (`relink`) leaving a queued thread outranking the
-running one posts, as do the wake IPI's handler and the stale mark of a priority change, so a
-return with nothing to decide makes one test
+`schedule(Requeue::Preempted)`, or `schedule(Requeue::Always)` when the running thread owes an
+expired slice (§ Kernel-Mode Preemption Points). The decision runs when the CPU's `PREEMPT`
+return-work bit is set, which a link or a priority change's move (`relink`) leaving a queued
+thread outranking the running one posts, as do the wake IPI's handler and the stale mark of a
+priority change, so a return with nothing to decide makes one test
 ([scheduling-internals.md](scheduling-internals.md#return-work) § Return Work):
 
 - the end of every syscall (`syscall::finish_syscall`), after the syscall delivery point of
@@ -1564,11 +1633,14 @@ fair queue due (§ Timer-Driven Preemption, § Run Queue Structure). Each names 
 runs, under the CPU's run-queue lock, in the CPU's displacement request
 (`PerCpuScheduler::request_displacement`) and posts `PREEMPT`. When the decision at the CPU's next
 return to user mode finds no queued thread outranking the running one, it takes the request
-(`sched::displace_if_requested`) and, when the request names the running thread and that thread's
+(`sched::requeue_if_requested`) and, when the request names the running thread and that thread's
 recorded level is fair and not stale, calls `schedule(Requeue::Displaced)`, which links the thread
 at the end of the front segment (§ Run Queue Structure), keeping its turn and the rest of its slice.
 When a queued thread outranks the running one and the request names it, the preemption requeues it
-the same way, so the caller does not wait behind it once the RT work is done. The request is never
+the same way, so the caller does not wait behind it once the RT work is done. In both branches a
+slice the running thread owes comes first: the decision takes the debt with the request and calls
+`schedule(Requeue::Always)`, which links the thread at its queue's tail, as the expiry the tick
+deferred would have (§ Kernel-Mode Preemption Points). The request is never
 applied to an RT thread, to a thread whose level a priority change left stale, or to a thread other
 than the one it names: `schedule()` clears it under the same lock where it makes another thread
 current, so a request names the running thread or none. A thread that `schedule()` made current and
@@ -1580,9 +1652,9 @@ point (§ Run Queue Structure). A home pass that finds the caller still the thre
 reply having come inside the caller's block window, links it at the head and makes no request: the
 CPU's `schedule()` re-selects it, as it would have run on had it not blocked, and the thread a
 displacement would name is the caller itself. A decision that the boot transient or a
-preemption-disabled window declines keeps the request and posts `PREEMPT` again. A direct-map store
-ends its call between batches for a request as it does for an outranking thread
-(`syscall::mem::store_stop`).
+preemption-disabled window declines keeps the request and posts `PREEMPT` again. A caller-sized
+syscall ends its call between batches for a request as it does for an outranking thread
+(`syscall::long_call::stops_after_batch`).
 
 **Latency bound.** A cross-CPU wake of an RT thread onto a CPU whose running thread it outranks runs
 within the waker's release of the thread's `sched_lock` and of the target's run-queue lock, the wake
@@ -1709,12 +1781,30 @@ charged to any turn: it preempts fair threads as the RT class does (§ Schedulin
 
 Syscall context is not preemptible. Syscall entry masks interrupts, and they stay masked
 for the whole syscall except in bounded preempt-disabled, interrupt-enabled windows. When
-`timer_tick` reaches a slice expiry while `percpu::preemption_disabled()` holds, it resets
-the slice and skips the switch, and the thread is rescheduled at its next slice expiry, or at its
-next return to user mode when a queued thread outranks it (§ Wake Preemption), which is decided
-only there. A tick that finds the thread marked to leave likewise deschedules nothing there, and
-deschedules it at the first later tick with preemption enabled. Kernel-mode preemption therefore
-happens only at a slice-expiry or marked-thread tick with preemption enabled.
+`timer_tick` reaches a slice expiry while `percpu::preemption_disabled()` holds, it resets the slice
+and skips the switch. When a thread other than the idle thread is then queued in the running
+thread's run queue or a higher one (for a fair thread, any fair thread, whatever its level), which
+the expiry would have run, the tick records that the running thread owes the CPU
+(`PerCpuScheduler::owe_expired_slice`): it names the thread in the CPU's owed slice and posts
+`PREEMPT`. With no such thread queued the expiry would have selected the running thread again, and
+nothing is owed. The thread's next return to user mode takes the debt and requeues it at its queue's
+tail (`Requeue::Always`), as the tick would have, which comes before the head requeue of a
+preemption and the requeue of a displacement (`sched::preempt_if_outranked`); a
+caller-sized syscall reads the debt at its next test between two batches and ends its call there
+(`syscall::long_call`): `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` and `SYS_MEMORY_COPY` with the pages
+done, and `SYS_MEM_MAP`, `SYS_MEM_UNMAP`, `SYS_MEM_PROTECT` and `SYS_MMIO_MAP`, whose batches are
+2 MiB pieces, as a continuation, which the thread makes when it runs again
+([syscalls.md](syscalls.md) § Continued Syscalls). A thread of the
+running thread's queue queued at the expiry therefore runs when the running thread next returns to
+user mode, inside a caller-sized syscall at most one batch after the expiry; one linked just after
+an expiry waits for the next expiry. `set_running` clears the debt wherever the CPU makes a thread
+current, and taking it clears it too, so it names the running thread or none. A queued thread that
+outranks the running one is
+decided at its next return to user mode (§ Wake Preemption), and only there. A tick that finds the
+thread marked to leave likewise deschedules nothing there, and deschedules it at the first later
+tick with preemption enabled, or at the return of a caller-sized syscall that reads the mark
+between two batches. Kernel-mode preemption therefore happens only at a slice-expiry or
+marked-thread tick with preemption enabled.
 The model, the spinlock hold-time bound, and lock ordering are specified in
 [scheduling-internals.md § Lock Hierarchy](scheduling-internals.md#lock-hierarchy) (its
 numbered ordering rules and the "Lock primitive" and "Bare spin locks" paragraphs).

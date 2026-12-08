@@ -337,9 +337,11 @@ pub unsafe extern "C" fn return_to_user(tf: *const super::trap_frame::TrapFrame)
         // partially zero (lower-half stale from page-zero), leaving the
         // new thread with a half-published pointer.
         "fence rw, rw",
-        // Set sepc = user entry point.
+        // Set sepc = user entry point, and store it as this hart's resume PC
+        // (`interrupts::user_resume_store_asm`); tp is still the kernel's.
         "ld t0, 248(a0)",
         "csrw sepc, t0",
+        super::interrupts::user_resume_store_asm!("t0"),
         // Set sstatus for U-mode return:
         //   SPP  = 0 (bit 8): return to U-mode after sret.
         //   SPIE = 1 (bit 5): enable interrupts after sret.
@@ -385,5 +387,6 @@ pub unsafe extern "C" fn return_to_user(tf: *const super::trap_frame::TrapFrame)
         "ld x31, 240(a0)", // t6
         "ld x10,  72(a0)", // a0 — restore last (was TrapFrame pointer)
         "sret",
+        resume_pc = const crate::percpu::PERCPU_USER_RESUME_PC_OFFSET,
     );
 }

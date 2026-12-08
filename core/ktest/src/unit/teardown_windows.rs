@@ -129,15 +129,15 @@ impl Drop for Owned
 /// A Memory piece split off the top of `memory_base`, merged back on drop
 /// (`SYS_MEMORY_MERGE` takes a piece whose retyped objects are all freed and
 /// whose mappings are all gone).
-struct Piece<'a>
+pub(crate) struct Piece<'a>
 {
     ctx: &'a TestContext,
-    cap: u64,
+    pub(crate) cap: u64,
 }
 
 impl<'a> Piece<'a>
 {
-    fn split(ctx: &'a TestContext, pages: u64) -> Result<Self, &'static str>
+    pub(crate) fn split(ctx: &'a TestContext, pages: u64) -> Result<Self, &'static str>
     {
         let size = cap_info(ctx.memory_base, CAP_INFO_MEMORY_SIZE)
             .map_err(|_| "teardown_windows: cap_info(memory_base, SIZE) failed")?;

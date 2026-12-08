@@ -202,6 +202,21 @@ measures what its row names. fsbench's `affinity=any` rows are such rows
 
 ---
 
+## Threshold rows
+
+A benchmark that times an event it cannot start, such as a tick of the timer, cannot place each
+window around one event. It times windows back to back instead and keeps only those that the
+event lengthened, the ones whose count exceeds a threshold that the benchmark sets above the
+loop's own windows. The rest of the loop's windows are untimed. Its line is a threshold row: it
+carries the extra `threshold=` (`THRESHOLD_KEY`), and its samples are the last `n` windows of
+its loop whose count exceeds that value, so the benchmark stops at its `n`-th such window. Every
+window of the loop is read at the same two addresses, so that
+[xtask/README.md § `cargo xtask path-account`](../../xtask/README.md#cargo-xtask-path-account)
+can find which windows are the row's samples. ktest's `timer_tick` is such a row
+([core/ktest/README.md](../../core/ktest/README.md)).
+
+---
+
 ## Idle halts
 
 Under QEMU's icount (`cargo xtask run --icount`) a timed window that idles counts host time: while

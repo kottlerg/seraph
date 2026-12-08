@@ -74,7 +74,7 @@ use crate::commit::{self, CommitNeed};
 use crate::deferred::{DeferredList, RecheckBudget};
 use crate::disk::SwapSlots;
 use crate::index::{ProcessIndex, WordStore, grant_key};
-use crate::pool::{FreePool, MAX_GRANT_RUNS, NodeOrder};
+use crate::pool::{FreePool, MAX_GRANT_RUNS};
 use crate::short_draw::{ShortDraw, Weighed};
 use crate::window::{self, FaultSpan, WindowRuns};
 use crate::{
@@ -292,19 +292,12 @@ unsafe impl<S: SlotStore, F: FnMut(u64, u64) -> Option<u64>> WindowCuts<S> for F
 /// superpage windows (`services/memmgr/docs/memory-pool.md` § Superpage
 /// windows; [`Ledger::fault_shared_window`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Superpages<'o>
+pub enum Superpages
 {
-    /// At `NORMAL`, a reserved chunk of a window of the faulting thread's
-    /// window class ([`FreePool::window_class`] of its order's home) is
-    /// backed with its part of its window's run; a reserved chunk of a window
-    /// of another class, which the exclusive hold releases, and a fault that
-    /// opens a window go to an exclusive hold. The class is read only for a
-    /// reserved chunk, so a fault on any other pays nothing for it.
-    Served
-    {
-        /// The faulting thread's node order, its home first.
-        order: &'o NodeOrder,
-    },
+    /// At `NORMAL`, a reserved chunk is backed with its part of its window's
+    /// run, whatever node the faulting thread is on; a fault that opens a
+    /// window goes to an exclusive hold.
+    Served,
     /// A reserved chunk's fault goes to an exclusive hold, and a fault is
     /// served as though no window opened.
     Unserved,
@@ -4699,18 +4692,12 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// directory above the window's leaves ([`chunk::set_span`]), and their
     /// pages are reserved. Returns chunk `k`'s part of `W`, a frame of the
     /// chunk's pages on `W`'s cap at its offset ([`FrameDesc::window`]), for
-    /// the fault to record as its chunk's run; `class` is the class `run`
-    /// was taken from ([`ReserveNode::class`]). `None` when the arena has
+    /// the fault to record as its chunk's run. `None` when the arena has
     /// fewer free slots than [`Ledger::window_slots`], or the chain of
     /// windows holds [`RESERVING_WINDOWS_MAX`] already
     /// ([`Ledger::window_room`]): then `run` is back in the pool and nothing
     /// else changed.
-    pub fn reserve_window(
-        &mut self,
-        reg: NodeIdx,
-        va: u64,
-        (run, class): (FreeRun, u8),
-    ) -> Option<FrameDesc>
+    pub fn reserve_window(&mut self, reg: NodeIdx, va: u64, run: FreeRun) -> Option<FrameDesc>
     {
         let win = va & !(SUPERPAGE_BYTES - 1);
         let placed = self.region_node(reg).map(|node| {
@@ -4729,9 +4716,9 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             let _ = self.pool.push(&mut self.arena, run);
             return None;
         };
-        let Some(w) =
-            self.pool
-                .open_window(&mut self.arena, (reg, first, class), run, !window_bit(k))
+        let Some(w) = self
+            .pool
+            .open_window(&mut self.arena, (reg, first), run, !window_bit(k))
         else
         {
             let _ = self.pool.push(&mut self.arena, run);
@@ -4814,11 +4801,10 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// is unbacked again, and its pages leave the reserved ones. The take of a
     /// window's last reserved chunk takes the record off the pool's chain,
     /// and counts the window filled when every chunk of it is held on `W`
-    /// ([`window_fills`]). `None`, changing nothing, when the chunk is not
-    /// reserved, or its window's class is not `class`, the faulting thread's
-    /// window class ([`FreePool::window_class`]), so no fault takes its part of
-    /// a window on another node's memory.
-    pub fn take_reserved_chunk(&mut self, reg: NodeIdx, va: u64, class: u8) -> Option<FrameDesc>
+    /// ([`window_fills`]). The faulting thread's node does not enter: a
+    /// window lies whole on the node it was opened from. `None`, changing
+    /// nothing, when the chunk is not reserved.
+    pub fn take_reserved_chunk(&mut self, reg: NodeIdx, va: u64) -> Option<FrameDesc>
     {
         let node = self.region_node(reg)?;
         let region = node.region();
@@ -4833,7 +4819,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         let mut record = crate::pool::window_record(&self.arena, w)?;
         let k = index.checked_sub(record.first)?;
         let bit = window_bit(k);
-        if record.free & bit == 0 || record.class != class
+        if record.free & bit == 0
         {
             return None;
         }
@@ -5584,15 +5570,6 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         None
     }
 
-    /// The node class of the window whose reserved chunk holds `va` in region
-    /// `reg` ([`ReserveNode::class`]); `None` when the chunk is not reserved.
-    #[must_use]
-    pub fn reserved_class(&self, reg: NodeIdx, va: u64) -> Option<u8>
-    {
-        let w = self.chunk_at(reg, va).reserved()?;
-        crate::pool::window_record(&self.arena, w).map(|r| r.class)
-    }
-
     /// The base of the first chunk of region `reg` that has an entry, at or
     /// past the chunk holding `va`, which lies in the region: `None` when no
     /// chunk from there has one, or when `reg` holds no region. The walk
@@ -5908,7 +5885,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         slots: &mut SlotCache,
         reserve: u64,
         probe: Option<chunk::Probe>,
-        windows: Superpages<'_>,
+        windows: Superpages,
     ) -> Result<FrameDesc, Escalate>
     {
         const PAGES: u64 = DEMAND_CHUNK_PAGES as u64;
@@ -5926,12 +5903,10 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         let entry = probe.entry();
         if chunk_pages == DEMAND_CHUNK_PAGES && entry.state() == ChunkState::Reserved
         {
-            let Superpages::Served { order } = windows
-            else
+            if windows != Superpages::Served
             {
                 return Err(Escalate::Window);
-            };
-            let class = self.pool.window_class(order.home(), |_| *order);
+            }
             let at = Placed {
                 rec,
                 charged,
@@ -5940,7 +5915,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
                 va: chunk_base,
             };
             // SAFETY: the caller's contract.
-            return unsafe { self.take_reserved_shared(&at, probe, slots, (reserve, class)) };
+            return unsafe { self.take_reserved_shared(&at, probe, slots, reserve) };
         }
         if chunk_pages != DEMAND_CHUNK_PAGES
             || entry.state() != ChunkState::Unbacked
@@ -6033,9 +6008,8 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// is backed with its part of its window's run `W`, a frame record on
     /// `W`'s cap at the chunk's offset ([`FrameDesc::window`]) in a slot of
     /// the thread's slot cache `slots`, as [`Ledger::take_reserved_chunk`]
-    /// backs one under an exclusive hold, with no split, when the window's
-    /// class is `class`, the faulting thread's window class. The admission is the
-    /// cached run's, all or nothing: the charge raises the chain's counts
+    /// backs one under an exclusive hold, with no split, whatever node the
+    /// faulting thread is on. The admission is the cached run's, all or nothing: the charge raises the chain's counts
     /// ([`budget::reserve`]) and the chunk's pages leave the selectable and
     /// the reserved ones ([`FreePool::reserve_reserved`]). The take of the
     /// window's last reserved chunk counts the window filled when every chunk
@@ -6053,8 +6027,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     ///
     /// # Errors
     /// [`Escalate::Window`] for a chunk its window's record does not hold
-    /// reserved or a window of another class than `class`, which the
-    /// exclusive hold releases, [`Escalate::Slots`] when `slots` is empty, and
+    /// reserved, [`Escalate::Slots`] when `slots` is empty, and
     /// [`Escalate::Limit`] and [`Escalate::Reserve`] for the admission.
     /// Nothing changes then.
     unsafe fn take_reserved_shared(
@@ -6062,7 +6035,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         at: &Placed,
         probe: chunk::Probe,
         slots: &mut SlotCache,
-        (reserve, class): (u64, u8),
+        reserve: u64,
     ) -> Result<FrameDesc, Escalate>
     {
         const PAGES: u64 = DEMAND_CHUNK_PAGES as u64;
@@ -6075,7 +6048,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         let mut record = crate::pool::window_record(&self.arena, w).ok_or(Escalate::Path)?;
         let k = at.index.checked_sub(record.first).ok_or(Escalate::Path)?;
         let bit = window_bit(k);
-        if record.free & bit == 0 || record.class != class
+        if record.free & bit == 0
         {
             return Err(Escalate::Window);
         }
@@ -6376,7 +6349,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         last: PressureState,
         pool_total: u64,
         runs: &mut WindowRuns,
-        windows: Superpages<'_>,
+        windows: Superpages,
     ) -> Result<(), Escalate>
     {
         let mut probes = WindowProbes::around(0);
@@ -10873,7 +10846,7 @@ mod tests
     ) -> FrameDesc
     {
         let f = l
-            .reserve_window(reg, SP_BASE + k * CHUNK, (superpage_run(), 0))
+            .reserve_window(reg, SP_BASE + k * CHUNK, superpage_run())
             .unwrap();
         l.back_chunk(rec, reg, f).unwrap();
         f
@@ -10888,7 +10861,7 @@ mod tests
         k: u64,
     ) -> FrameDesc
     {
-        let f = l.take_reserved_chunk(reg, SP_BASE + k * CHUNK, 0).unwrap();
+        let f = l.take_reserved_chunk(reg, SP_BASE + k * CHUNK).unwrap();
         l.back_chunk(rec, reg, f).unwrap();
         f
     }
@@ -10918,18 +10891,7 @@ mod tests
     {
         // SAFETY: the caller's contract.
         unsafe {
-            l.fault_shared_probed(
-                rec,
-                reg,
-                va,
-                NODE_NULL,
-                slots,
-                0,
-                None,
-                Superpages::Served {
-                    order: &NodeOrder::ONE_NODE,
-                },
-            )
+            l.fault_shared_probed(rec, reg, va, NODE_NULL, slots, 0, None, Superpages::Served)
         }
     }
 
@@ -10990,9 +10952,7 @@ mod tests
         l.add_region(rec, region(SP_BASE - CHUNK, len), Commit::Uncommitted)
             .unwrap();
         let reg = l.region_exact(rec, SP_BASE - CHUNK, len).unwrap();
-        let f = l
-            .reserve_window(reg, SP_BASE, (superpage_run(), 0))
-            .unwrap();
+        let f = l.reserve_window(reg, SP_BASE, superpage_run()).unwrap();
         l.back_chunk(rec, reg, f).unwrap();
         let reads = |l: &Ledger<CountingStore, VecWords>| l.arena.store().reads.get();
         let last = SP_BASE + (u64::from(SUPERPAGE_CHUNKS) - 1) * CHUNK + PAGE_SIZE;
@@ -11049,7 +11009,7 @@ mod tests
 
         // A take at any page of a reserved chunk.
         let g = l
-            .take_reserved_chunk(reg, SP_BASE + 6 * CHUNK + 3 * PAGE_SIZE, 0)
+            .take_reserved_chunk(reg, SP_BASE + 6 * CHUNK + 3 * PAGE_SIZE)
             .unwrap();
         assert_eq!(
             (g.cap_slot, g.phys_base, g.va, g.cap_offset()),
@@ -11057,8 +11017,8 @@ mod tests
         );
         l.back_chunk(rec, reg, g).unwrap();
         // A chunk not reserved, or outside the window, has no part to take.
-        assert_eq!(l.take_reserved_chunk(reg, f.va, 0), None);
-        assert_eq!(l.take_reserved_chunk(reg, SP_BASE - CHUNK, 0), None);
+        assert_eq!(l.take_reserved_chunk(reg, f.va), None);
+        assert_eq!(l.take_reserved_chunk(reg, SP_BASE - CHUNK), None);
         assert_eq!(l.pool.reserved_pages(), 30 * CP);
         assert_eq!(head_frame(&l, reg, 6).cap_slot, 100);
         check_window(&l, reg);
@@ -11230,9 +11190,7 @@ mod tests
         for departing in [3, 0]
         {
             let (mut l, rec, reg) = window_ledger();
-            let f = l
-                .reserve_window(reg, SP_BASE, (superpage_run(), 0))
-                .unwrap();
+            let f = l.reserve_window(reg, SP_BASE, superpage_run()).unwrap();
             let mut slots = SlotCache::EMPTY;
             l.arena.fill_cache(&mut slots);
             l.back_chunk_pinned(rec, reg, f, &mut slots).unwrap();
@@ -11577,9 +11535,7 @@ mod tests
         l.add_region(rec, region(SP_BASE, len), Commit::Uncommitted)
             .unwrap();
         let reg = l.region_exact(rec, SP_BASE, len).unwrap();
-        let f = l
-            .reserve_window(reg, SP_BASE, (superpage_run(), 0))
-            .unwrap();
+        let f = l.reserve_window(reg, SP_BASE, superpage_run()).unwrap();
         let mut slots = SlotCache::EMPTY;
         l.arena.fill_cache(&mut slots);
         l.back_chunk_pinned(rec, reg, f, &mut slots).unwrap();
@@ -11590,7 +11546,7 @@ mod tests
             ..superpage_run()
         };
         let g = l
-            .reserve_window(reg, SP_BASE + SUPERPAGE_BYTES, (next, 0))
+            .reserve_window(reg, SP_BASE + SUPERPAGE_BYTES, next)
             .unwrap();
         l.back_chunk(rec, reg, g).unwrap();
         let pooled = l.pool.pooled_pages();
@@ -11618,13 +11574,11 @@ mod tests
         let (mut l, rec, reg) = window_ledger();
         let pooled = l.pool.pooled_pages();
         let cuts = Cell::new(0);
-        let f = l
-            .reserve_window(reg, SP_BASE, (superpage_run(), 0))
-            .unwrap();
+        let f = l.reserve_window(reg, SP_BASE, superpage_run()).unwrap();
         assert_eq!(l.release_windows(1, counting_split(&cuts)), 0);
         assert_eq!(l.pool.pooled_pages(), pooled);
         l.back_chunk(rec, reg, f).unwrap();
-        let g = l.take_reserved_chunk(reg, SP_BASE + 5 * CHUNK, 0).unwrap();
+        let g = l.take_reserved_chunk(reg, SP_BASE + 5 * CHUNK).unwrap();
         assert_eq!(l.release_windows(1, counting_split(&cuts)), 0);
         assert_eq!((cuts.get(), l.pool.pooled_pages()), (0, pooled));
         l.back_chunk(rec, reg, g).unwrap();
@@ -11688,7 +11642,7 @@ mod tests
             l.arena.alloc(Node::Free, NODE_NULL).unwrap();
         }
         assert!(l.window_slots(reg, SP_BASE) > 1);
-        assert_eq!(l.reserve_window(reg, SP_BASE, (superpage_run(), 0)), None);
+        assert_eq!(l.reserve_window(reg, SP_BASE, superpage_run()), None);
         assert!(l.pool.oldest_window(&l.arena).is_none());
         assert_eq!(l.pool.reserved_pages(), 0);
         assert_eq!(
@@ -11768,7 +11722,7 @@ mod tests
         SP_BASE + i * SUPERPAGE_BYTES + k * CHUNK
     }
 
-    /// Open window `i` of a [`windows_ledger`] region, of class `class`, on
+    /// Open window `i` of a [`windows_ledger`] region on
     /// the physical superpage `i` above `SP_PHYS`, for a fault on its chunk
     /// 0, recording the part it returns as the fault does; `None` when the
     /// open is refused.
@@ -11776,7 +11730,6 @@ mod tests
         l: &mut Ledger<VecStore, VecWords>,
         (rec, reg): (NodeIdx, NodeIdx),
         i: u64,
-        class: u8,
     ) -> Option<FrameDesc>
     {
         let run = FreeRun {
@@ -11784,7 +11737,7 @@ mod tests
             page_count: u64::from(crate::SUPERPAGE_PAGES),
             phys_base: SP_PHYS + i * SUPERPAGE_BYTES,
         };
-        let f = l.reserve_window(reg, nth_chunk(i, 0), (run, class))?;
+        let f = l.reserve_window(reg, nth_chunk(i, 0), run)?;
         l.back_chunk(rec, reg, f).unwrap();
         Some(f)
     }
@@ -11797,7 +11750,7 @@ mod tests
         for i in 0..RESERVING_WINDOWS_MAX
         {
             assert!(l.window_room(no_split), "window {i}");
-            open_nth(l, (rec, reg), i, 0).unwrap();
+            open_nth(l, (rec, reg), i).unwrap();
         }
         assert_eq!(l.pool.chained_windows(), RESERVING_WINDOWS_MAX);
     }
@@ -11817,7 +11770,7 @@ mod tests
         );
         // At the bound no window opens until room is made.
         let next = RESERVING_WINDOWS_MAX;
-        assert!(open_nth(&mut l, (rec, reg), next, 0).is_none());
+        assert!(open_nth(&mut l, (rec, reg), next).is_none());
         assert_eq!(l.pool.chained_windows(), RESERVING_WINDOWS_MAX);
         // Room is made by releasing the oldest window, never taken past its
         // first chunk: one split cuts its reserved chunks off chunk 0's part.
@@ -11838,7 +11791,7 @@ mod tests
             );
         }
         // The next window opens, the chain at its bound again.
-        open_nth(&mut l, (rec, reg), next, 0).unwrap();
+        open_nth(&mut l, (rec, reg), next).unwrap();
         assert_eq!(l.pool.chained_windows(), RESERVING_WINDOWS_MAX);
         assert_eq!(
             l.chunk_at(reg, nth_chunk(next, 1)).state(),
@@ -11861,7 +11814,7 @@ mod tests
         };
         assert!(!l.window_room(refuse));
         assert_eq!(tries.get(), RESERVING_WINDOWS_MAX);
-        assert!(open_nth(&mut l, (rec, reg), RESERVING_WINDOWS_MAX, 0).is_none());
+        assert!(open_nth(&mut l, (rec, reg), RESERVING_WINDOWS_MAX).is_none());
         assert_eq!(l.pool.chained_windows(), RESERVING_WINDOWS_MAX);
         assert_eq!(l.pool.reserved_pages(), reserved);
     }
@@ -11882,7 +11835,7 @@ mod tests
         {
             for k in (2..u64::from(SUPERPAGE_CHUNKS)).step_by(2)
             {
-                let f = l.take_reserved_chunk(reg, nth_chunk(i, k), 0).unwrap();
+                let f = l.take_reserved_chunk(reg, nth_chunk(i, k)).unwrap();
                 l.back_chunk(rec, reg, f).unwrap();
             }
         }
@@ -11964,10 +11917,10 @@ mod tests
     fn alternating_window_in_a_full_arena() -> (Ledger<VecStore, VecWords>, NodeIdx)
     {
         let (mut l, rec, reg) = windows_ledger(1);
-        open_nth(&mut l, (rec, reg), 0, 0).unwrap();
+        open_nth(&mut l, (rec, reg), 0).unwrap();
         for k in (2..u64::from(SUPERPAGE_CHUNKS)).step_by(2)
         {
-            let f = l.take_reserved_chunk(reg, nth_chunk(0, k), 0).unwrap();
+            let f = l.take_reserved_chunk(reg, nth_chunk(0, k)).unwrap();
             l.back_chunk(rec, reg, f).unwrap();
         }
         l.arena.set_reserve(1);
@@ -12058,10 +12011,10 @@ mod tests
         let (mut l, rec, reg) = windows_ledger(RESERVING_WINDOWS_MAX + 1);
         // The last window filled, then pruned off the chain.
         let last = RESERVING_WINDOWS_MAX;
-        open_nth(&mut l, (rec, reg), last, 0).unwrap();
+        open_nth(&mut l, (rec, reg), last).unwrap();
         for k in 1..u64::from(SUPERPAGE_CHUNKS)
         {
-            let f = l.take_reserved_chunk(reg, nth_chunk(last, k), 0).unwrap();
+            let f = l.take_reserved_chunk(reg, nth_chunk(last, k)).unwrap();
             l.back_chunk(rec, reg, f).unwrap();
         }
         assert!(l.window_room(no_split));
@@ -12091,71 +12044,62 @@ mod tests
         };
         l.unback_chunk(rec, reg, g).unwrap();
         assert!(l.return_window_chunk(reg, &g));
-        assert_eq!(l.reserved_class(reg, g.va), Some(0));
+        assert_eq!(l.chunk_at(reg, g.va).state(), ChunkState::Reserved);
         assert_eq!(l.pool.chained_windows(), RESERVING_WINDOWS_MAX);
     }
 
-    // Defect caught: a fault on a reserved chunk took its part of a window
-    // another node's thread opened, so a thread's chunks came from a remote
-    // node; and, under an exclusive hold, a stream's further chunk did so
-    // still. The shared path takes only a window of the thread's own window
-    // class and escalates the others, whose exclusive path releases the
-    // window ([`Ledger::reserved_class`]); an exclusive take refuses them.
+    // Defect caught: a fault on a reserved chunk received by a thread of
+    // another node than the one its window's run came from released the
+    // window, so a process whose faults were served on both nodes, its thread
+    // moved between them while it filled a region, had every window released
+    // before its last chunk, and none was backed whole
+    // (`services/memmgr/docs/memory-pool.md` § Superpage windows). A take
+    // reads no node under either hold: faults served alternately with the
+    // ledger lock held shared and exclusive take every reserved chunk, and the
+    // window counts filled on the node it was opened from.
     #[test]
-    fn a_fault_takes_only_a_window_of_its_own_class()
+    fn a_window_fills_whole_whatever_its_faults_are_served_on()
     {
         let (mut l, rec, reg) = windows_ledger(1);
-        open_nth(&mut l, (rec, reg), 0, 1).unwrap();
-        assert_eq!(l.reserved_class(reg, nth_chunk(0, 5)), Some(1));
-        assert_eq!(l.reserved_class(reg, nth_chunk(0, 0)), None);
+        open_nth(&mut l, (rec, reg), 0).unwrap();
+        let filled = l.pool.window_counts().1;
         let mut slots = SlotCache::EMPTY;
-        l.arena.fill_cache(&mut slots);
-        let va = nth_chunk(0, 5);
-        // Runs are filed on node 0 and, from here, node 1, so each node is
-        // its own threads' window class.
-        l.pool.place_by(|_| 1);
-        l.pool
-            .push(
-                &mut l.arena,
-                FreeRun {
-                    cap_slot: 900,
-                    page_count: CP,
-                    phys_base: SP_PHYS + 8 * SUPERPAGE_BYTES,
-                },
-            )
-            .unwrap();
-        let node_1 = NodeOrder::by_distance(1, 2, |_, _| 20);
-        for (order, taken) in [(&NodeOrder::ONE_NODE, false), (&node_1, true)]
+        for k in 1..u64::from(SUPERPAGE_CHUNKS)
         {
-            // SAFETY: the test ledger is not shared.
-            let got = unsafe {
-                l.fault_shared_probed(
-                    rec,
-                    reg,
-                    va,
-                    NODE_NULL,
-                    &mut slots,
-                    0,
-                    None,
-                    Superpages::Served { order },
-                )
-            };
-            assert_eq!(got.is_ok(), taken, "home {}", order.home());
-            if !taken
+            let va = nth_chunk(0, k);
+            assert_eq!(
+                l.chunk_at(reg, va).state(),
+                ChunkState::Reserved,
+                "chunk {k}"
+            );
+            let frame = if k % 2 == 1
             {
-                assert!(matches!(got, Err(Escalate::Window)));
-                assert_eq!(l.chunk_at(reg, va).state(), ChunkState::Reserved);
+                l.arena.fill_cache(&mut slots);
+                // SAFETY: the test ledger is not shared.
+                unsafe {
+                    l.fault_shared_probed(
+                        rec,
+                        reg,
+                        va,
+                        NODE_NULL,
+                        &mut slots,
+                        0,
+                        None,
+                        Superpages::Served,
+                    )
+                }
+                .unwrap()
             }
+            else
+            {
+                let f = l.take_reserved_chunk(reg, va).unwrap();
+                l.back_chunk(rec, reg, f).unwrap();
+                f
+            };
+            assert!(frame.in_window(), "chunk {k}");
         }
-        // Under an exclusive hold, the faulting chunk and a stream's further
-        // chunk alike take a window's part only for its own class.
-        let further = nth_chunk(0, 6);
-        let reserved = l.pool.reserved_pages();
-        assert_eq!(l.take_reserved_chunk(reg, further, 0), None);
-        assert_eq!(l.chunk_at(reg, further).state(), ChunkState::Reserved);
-        assert_eq!(l.pool.reserved_pages(), reserved);
-        assert!(l.take_reserved_chunk(reg, further, 1).is_some());
-        assert_eq!(l.pool.reserved_pages(), reserved - CP);
+        assert_eq!(l.pool.window_counts().1, filled + 1);
+        assert_eq!(l.pool.reserved_pages(), 0);
     }
 
     /// Back every chunk of the window at `SP_BASE` with its own run, chunk
@@ -13325,9 +13269,7 @@ mod tests
                     PressureState::START,
                     total,
                     &mut runs,
-                    Superpages::Served {
-                        order: &NodeOrder::ONE_NODE,
-                    },
+                    Superpages::Served,
                 )
             }
             .map(|()| runs)

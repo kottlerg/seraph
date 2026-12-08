@@ -35,11 +35,11 @@
 //! [`crate::RESERVING_WINDOWS_MAX`] records ([`crate::Ledger::window_room`]),
 //! so a walk of it is bounded.
 //!
-//! A window's run comes from one node class, the faulting thread's window
-//! class ([`FreePool::window_class`]): its own node's, or, on a node with no
-//! memory, the nearest node's that has some. Its record keeps the class
-//! ([`ReserveNode::class`]), and only a thread of that window class takes a
-//! reserved chunk's part of it.
+//! A window's run comes from one node class, the window class of the thread
+//! whose fault opens it ([`FreePool::window_class`]): its own node's, or, on a
+//! node with no memory, the nearest node's that has some. A later fault on a
+//! reserved chunk takes its part whatever node its thread is on, so a window
+//! lies whole on the node it was opened from.
 
 use core::sync::atomic::Ordering;
 
@@ -101,8 +101,7 @@ impl FreePool
 
     /// The window class of a receive thread whose own node's class is
     /// `home`: the node class a superpage window its fault opens takes its
-    /// run from ([`FreePool::take_superpage`]), and the only one whose
-    /// windows' reserved chunks its faults take. It is `home` when a run has
+    /// run from ([`FreePool::take_superpage`]). It is `home` when a run has
     /// been filed under it, the node having memory ([`FreePool::class_filed`]),
     /// else the first node class of the thread's order, `order_of(home)`, that
     /// has had one, the nearest node with memory, where its refill and its
@@ -211,15 +210,14 @@ impl FreePool
     /// `reg` on the run `window` ([`FreePool::take_superpage`]), `first`
     /// being the index in the region of its first chunk and `free` its
     /// reserved chunks ([`ReserveNode::free`]), every other chunk held by the
-    /// faulting one's frame record, and `class` the class `window` was taken
-    /// from ([`ReserveNode::class`]), at the end of the chain, and
-    /// count it opened ([`FreePool::window_counts`]) and its free chunks'
+    /// faulting one's frame record, at the end of the chain, and count it
+    /// opened ([`FreePool::window_counts`]) and its free chunks'
     /// pages reserved ([`FreePool::add_reserved`]). `None`, changing nothing,
     /// when the arena has no free slot.
     pub fn open_window<S: SlotStore>(
         &mut self,
         arena: &mut Arena<S>,
-        (reg, first, class): (NodeIdx, u64, u8),
+        (reg, first): (NodeIdx, u64),
         window: FreeRun,
         free: u32,
     ) -> Option<NodeIdx>
@@ -229,7 +227,6 @@ impl FreePool
             first,
             cap_slot: window.cap_slot,
             phys_base: window.phys_base,
-            class,
             free,
             // The faulting chunk is the one chunk not reserved.
             held: 1,
@@ -586,7 +583,7 @@ mod tests
         pool.push(&mut a, run(1, 4, 0)).unwrap();
         let chunk = u64::from(crate::DEMAND_CHUNK_PAGES);
         let w = pool
-            .open_window(&mut a, (7, 32, 0), run(11, SUPERPAGE, 2 * MIB), 0b11)
+            .open_window(&mut a, (7, 32), run(11, SUPERPAGE, 2 * MIB), 0b11)
             .unwrap();
         assert_eq!(pool.reserved_pages(), 2 * chunk);
         assert_eq!(pool.free_pages(), 4 + 2 * chunk);
@@ -642,7 +639,7 @@ mod tests
         let mut a = arena();
         let mut pool = FreePool::new(merge_none);
         let open = |pool: &mut FreePool, a: &mut Arena<VecStore>, first: u64| {
-            pool.open_window(a, (1, first, 0), run(first, SUPERPAGE, first * MIB), 1)
+            pool.open_window(a, (1, first), run(first, SUPERPAGE, first * MIB), 1)
                 .unwrap()
         };
         let opened: Vec<NodeIdx> = (0..3u64).map(|i| open(&mut pool, &mut a, i * 32)).collect();
@@ -671,10 +668,10 @@ mod tests
         let mut a = arena();
         let mut pool = FreePool::new(merge_none);
         let filled = pool
-            .open_window(&mut a, (1, 0, 0), run(1, SUPERPAGE, 2 * MIB), 0b1)
+            .open_window(&mut a, (1, 0), run(1, SUPERPAGE, 2 * MIB), 0b1)
             .unwrap();
         let open = pool
-            .open_window(&mut a, (1, 32, 0), run(2, SUPERPAGE, 4 * MIB), 0b1)
+            .open_window(&mut a, (1, 32), run(2, SUPERPAGE, 4 * MIB), 0b1)
             .unwrap();
         let record = window_record(&a, filled).unwrap();
         a.set_node(filled, Node::Reserve(ReserveNode { free: 0, ..record }));

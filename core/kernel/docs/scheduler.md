@@ -1501,9 +1501,14 @@ NMI (x86-64) or SSE event (riscv64) taken in the idle halt, which leaves the hal
 place: microseconds, apart from a watchdog report, which fails the run in any case. An NMI or SSE
 event taken in user mode returns through a store, so a tick it delays is the guest's; a
 spurious interrupt (x86-64 vector 255) stores nothing, and a tick pending at its `iretq` is the
-host's, for the nanoseconds of that delivery. A unit test of `sched::late_tick` counts the
-returns to user mode in each architecture's entry and exit assembly against the store's uses, so
-an exit added without the store fails `cargo xtask test`.
+host's, for the nanoseconds of that delivery. Unit tests of `sched::late_tick` read the kernel's
+sources: one counts the returns to user mode in every file of each architecture against the store's
+uses, so an exit added without the store fails `cargo xtask test`, and another checks at each store
+that the register stored is the one last loaded from its frame's resume-PC slot, with nothing
+between that could write it, and on riscv64 that the syscall return loads `sepc` after the
+dispatcher's step past the `ecall`. The value stored is so checked textually, not at run time: no
+test observes a tick taken at a return's resume PC, since no kernel path holds interrupts masked for
+a tick period.
 
 The record attributes tick lateness; it does not detect masked spans, which the hardlockup
 detector and the softlockup watchdog do. One limit follows. Under TCG without icount, QEMU's

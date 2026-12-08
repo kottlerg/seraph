@@ -23,14 +23,16 @@
 //!
 //! Each cycle starts a waiter looping a 1 ms timed wait — a plain
 //! `thread_sleep`, a `notification_wait_timeout`, or an `event_recv_timeout`,
-//! by cycle — and the controller, pinned off CPU 0 where the timer runs,
+//! by cycle — and the controller, pinned to CPU 1, off the waiter's CPU,
+//! whose own tick expires the wait,
 //! deletes the waiter's only Thread capability after a sleep and a varying
 //! spin, so the delete lands around its deadlines. The tripwires are the
 //! kernel's (the TCB poison and liveness assertions, the wake-in-flight gate,
 //! the pop-time binding assertion). Each cycle waits for the waiter's first
 //! timed wait before the delete, so every delete lands on a looping waiter.
 //!
-//! Needs **≥ 2 CPUs** (the delete must run concurrently with CPU 0's timer).
+//! Needs **≥ 2 CPUs** (the delete must run concurrently with the tick of the
+//! waiter's CPU).
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -149,8 +151,9 @@ fn start_waiter(child: &spawn::SpawnedChild, cycle: u32, cpus: u32, sig: u64, eq
     // waiter is deleted (and off every CPU) before the next starts.
     // SAFETY: `STRESS_STACKS` is a static array of stacks, reached only through `addr_of!`.
     let stack = unsafe { ChildStack::top_at(core::ptr::addr_of!(super::STRESS_STACKS), 0) }?;
-    // The waiter alternates between CPU 0, which runs the timer, and a CPU
-    // other than the controller's 1 (CPU 0 again on a 2-CPU run).
+    // The waiter alternates between CPU 0 and a CPU other than the
+    // controller's 1 (CPU 0 again on a 2-CPU run); the tick of the CPU it
+    // parks on expires its wait on either.
     let waiter_cpu = if (cycle / 3) & 1 == 0
     {
         0

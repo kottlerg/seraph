@@ -16,6 +16,7 @@ pub mod boot_reclaim;
 pub mod cap;
 pub mod cap_batches;
 pub mod cap_info;
+pub mod creation_windows;
 pub mod crypto;
 pub mod dispatch;
 pub mod entropy;
@@ -560,6 +561,10 @@ pub fn run_all(ctx: &TestContext)
     run_test!(
         "memory_zero::zero_takes_interrupts",
         memory_zero::zero_takes_interrupts(ctx)
+    );
+    run_test!(
+        "creation_windows::creation_takes_interrupts",
+        creation_windows::creation_takes_interrupts(ctx)
     );
     run_test!(
         "mapping_windows::unmap_takes_interrupts",
@@ -1222,10 +1227,6 @@ pub fn run_all(ctx: &TestContext)
     run_test!(
         "sysinfo::late_ticks_mark_per_thread_and_cpu",
         sysinfo::late_ticks_mark_per_thread_and_cpu(ctx)
-    );
-    run_test!(
-        "sysinfo::late_ticks_masked_delay_is_the_guests",
-        sysinfo::late_ticks_masked_delay_is_the_guests(ctx)
     );
     run_test!(
         "sysinfo::sched_stages_words",

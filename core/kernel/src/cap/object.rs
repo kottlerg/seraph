@@ -1644,7 +1644,9 @@ impl BatchWindows
 /// interrupt taken here cannot switch the thread out. The page-pool seeding
 /// and reclaim walks call it between their batches, whose number a caller
 /// chooses, and so do the retype free's clear of a dead object's bytes
-/// between its batches (`cap::retype`, § Freed bytes), an explicit
+/// between its batches (`cap::retype`, § Freed bytes), an event-queue
+/// creation between the batches of its ring and observer pool
+/// (`syscall::cap`, `sys_cap_create_event_queue`), an explicit
 /// placement's pre-grow between its `CSpace`-lock holds
 /// (`syscall::cap`, `pre_grow_for_explicit_slot`), every derivation-lock
 /// loop between its holds

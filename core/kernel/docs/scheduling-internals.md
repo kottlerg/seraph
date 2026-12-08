@@ -589,7 +589,8 @@ windows between a registry walk's batches (`thread_registry::for_each`)
 and between a multi-waiter drain's batches (`ipc::drain_in_batches`), the windows between the
 batches of a `SYS_MEMORY_ZERO`, a `SYS_MEMORY_WRITE` or a `SYS_MEMORY_COPY`
 (`syscall::long_call`), the windows between the batches of retype's free clear (`FreedClear` in
-`cap/retype.rs`), and the windows between the derivation-lock holds of
+`cap/retype.rs`), the windows between the batches of an event-queue creation's ring and
+observer pool (`sys_cap_create_event_queue`), and the windows between the derivation-lock holds of
 revocation, deletion, the range splits, a move, and the teardown drain
 (`interrupt_window` in `cap/object.rs`, through
 `DerivationLock::write_unlock_between_batches` for the last) — runs

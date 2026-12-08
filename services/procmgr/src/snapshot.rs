@@ -223,13 +223,7 @@ pub fn capture(
     consent: Option<&mut Consent<'_>>,
 ) -> Result<Captured, u64>
 {
-    take(ctx, target, account, consent).map_err(|failure| {
-        if failure.code == procmgr_errors::OUT_OF_MEMORY
-        {
-            failure.log();
-        }
-        failure.code
-    })
+    take(ctx, target, account, consent).map_err(Failure::reported)
 }
 
 /// [`capture`], its failure carrying its step. Every guard it takes (the
@@ -381,7 +375,7 @@ fn read_bootstrap(thread: u64, section: Checkpoint) -> Result<Checkpoint, Failur
 /// Why a capture failed: the code its reply carries, the step of the
 /// capture that failed, and what memmgr or the kernel answered there.
 #[derive(Clone, Copy)]
-struct Failure
+pub struct Failure
 {
     code: u64,
     step: &'static str,
@@ -404,7 +398,7 @@ enum Cause
 impl Failure
 {
     /// `code` at `step`, with nothing answered.
-    const fn code(code: u64, step: &'static str) -> Self
+    pub const fn code(code: u64, step: &'static str) -> Self
     {
         Self {
             code,
@@ -414,7 +408,7 @@ impl Failure
     }
 
     /// `OUT_OF_MEMORY` at `step`, with nothing answered.
-    const fn oom(step: &'static str) -> Self
+    pub const fn oom(step: &'static str) -> Self
     {
         Self::code(procmgr_errors::OUT_OF_MEMORY, step)
     }
@@ -430,7 +424,7 @@ impl Failure
     }
 
     /// `OUT_OF_MEMORY` at `step`, a syscall having failed with `err`.
-    const fn failed(step: &'static str, err: i64) -> Self
+    pub const fn failed(step: &'static str, err: i64) -> Self
     {
         Self {
             code: procmgr_errors::OUT_OF_MEMORY,
@@ -439,8 +433,20 @@ impl Failure
         }
     }
 
+    /// The failure's reply code, the failure logged first when the code is
+    /// `OUT_OF_MEMORY` ([`Failure::log`]). Called with no hold and no
+    /// lock taken.
+    pub fn reported(self) -> u64
+    {
+        if self.code == procmgr_errors::OUT_OF_MEMORY
+        {
+            self.log();
+        }
+        self.code
+    }
+
     /// Log the failure: its step, and memmgr's label or the syscall's error
-    /// when there is one. Called with no hold taken.
+    /// when there is one.
     fn log(&self)
     {
         let step = self.step;

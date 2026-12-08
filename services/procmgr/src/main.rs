@@ -2656,13 +2656,18 @@ fn handle_snapshot(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply:
     let target = {
         let table = &mut ctx.tables.lock().table;
         process_table::snapshot_target(table, req.badge, req.word(0), account.cap())
-            .map_err(process_table::SnapshotRefusal::code)
+            .map_err(|refusal| {
+                snapshot::Failure::code(process_table::SnapshotRefusal::code(refusal), "target")
+            })
             .and_then(|entry| {
                 image_ref = entry.image_ref;
                 capture_target(entry)
             })
     };
-    let target = target.map(|target| with_image(target, image_ref));
+    // Logged, when it is, after the table lock.
+    let target = target
+        .map_err(snapshot::Failure::reported)
+        .map(|target| with_image(target, image_ref));
     let captured = target.and_then(|target| {
         snapshot::capture(&capture_context(ctx, ipc_buf), &target, account.cap(), None)
     });
@@ -2766,7 +2771,12 @@ fn handle_checkpoint(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, repl
     let found = {
         let table = &mut ctx.tables.lock().table;
         process_table::quiesce::checkpoint_target(table, req.badge, account.cap())
-            .map_err(process_table::quiesce::CheckpointRefusal::code)
+            .map_err(|refusal| {
+                snapshot::Failure::code(
+                    process_table::quiesce::CheckpointRefusal::code(refusal),
+                    "target",
+                )
+            })
             .and_then(|(entry, point)| {
                 image_ref = entry.image_ref;
                 let mut declarations = 0;
@@ -2803,6 +2813,8 @@ fn handle_checkpoint(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, repl
                 Ok((capture_target(entry)?, section, point.generation))
             })
     };
+    // Logged, when it is, after the table lock.
+    let found = found.map_err(snapshot::Failure::reported);
     let captured = found.and_then(|(target, section, generation)| {
         let target = with_image(target, image_ref);
         let mut check = || {
@@ -2859,16 +2871,17 @@ fn capture_context(ctx: &ProcmgrCtx, ipc_buf: *mut u64) -> snapshot::Context
 ///
 /// # Errors
 /// `OUT_OF_MEMORY` when a cap cannot be derived or the heap refuses the
-/// thread list.
-fn capture_target(entry: &mut process::ProcessEntry) -> Result<snapshot::Target, u64>
+/// thread list, its step and the derive's error carried for the caller to
+/// log after the lock ([`snapshot::Failure::reported`]).
+fn capture_target(entry: &mut process::ProcessEntry)
+-> Result<snapshot::Target, snapshot::Failure>
 {
-    let derive =
-        |cap| process::CapGuard::new(syscall::cap_derive(cap, syscall::RIGHTS_ALL).unwrap_or(0));
-    let (aspace, thread) = (derive(entry.aspace_cap), derive(entry.thread_cap));
-    if aspace.cap() == 0 || thread.cap() == 0
-    {
-        return Err(procmgr_errors::OUT_OF_MEMORY);
-    }
+    let derive = |cap| {
+        syscall::cap_derive(cap, syscall::RIGHTS_ALL)
+            .map(process::CapGuard::new)
+            .map_err(|e| snapshot::Failure::failed("target-caps", e))
+    };
+    let (aspace, thread) = (derive(entry.aspace_cap)?, derive(entry.thread_cap)?);
     Ok(snapshot::Target {
         aspace,
         thread,
@@ -2948,8 +2961,9 @@ fn reply_captured(
 ///
 /// # Errors
 /// `OUT_OF_MEMORY` when the heap refuses the list.
-fn derive_registered(entry: &mut process::ProcessEntry)
--> Result<Vec<snapshot::TargetThread>, u64>
+fn derive_registered(
+    entry: &mut process::ProcessEntry,
+) -> Result<Vec<snapshot::TargetThread>, snapshot::Failure>
 {
     entry.threads.sweep(
         |t| process::thread_is_listed(t.cap),
@@ -2957,7 +2971,7 @@ fn derive_registered(entry: &mut process::ProcessEntry)
     );
     let mut out = Vec::new();
     out.try_reserve_exact(entry.threads.len())
-        .map_err(|_| procmgr_errors::OUT_OF_MEMORY)?;
+        .map_err(|_| snapshot::Failure::oom("threads-heap"))?;
     for i in 0..entry.threads.len()
     {
         let Some(thread) = entry.threads.get(i)

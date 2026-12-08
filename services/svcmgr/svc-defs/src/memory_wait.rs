@@ -202,7 +202,8 @@ fn word_ends(text: &[u8]) -> bool
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CreateFailure
 {
-    /// procmgr replied `OUT_OF_MEMORY`.
+    /// procmgr replied `OUT_OF_MEMORY`, or the walk to the binary was
+    /// refused for want of memory ([`WalkError::OutOfMemory`]).
     OutOfMemory,
     /// The binary was not read: the walk to it answered an I/O error, which
     /// vfsd's bound on a call that falls through to the root filesystem
@@ -293,6 +294,12 @@ pub enum WalkError
     /// (`FALLTHROUGH_TIMEOUT_MS`), a file server's to a read it failed, and
     /// the std runtime's for an error label it does not know.
     Io,
+    /// The file server refused the walk for want of memory (`OutOfMemory`):
+    /// the root filesystem's driver could not take the page a node of a path
+    /// not walked since the mount needs. That page is charged outside the
+    /// system reserve (services/fs/fat/docs/storage-layout.md § Components), so the refusal
+    /// does not show the reserve spent.
+    OutOfMemory,
     /// Any other error: a name not found, a permission denied, a server gone.
     Failed,
 }
@@ -313,6 +320,10 @@ impl WalkError
         {
             Self::Io
         }
+        else if kind == std::io::ErrorKind::OutOfMemory
+        {
+            Self::OutOfMemory
+        }
         else
         {
             Self::Failed
@@ -326,6 +337,7 @@ impl WalkError
         {
             Self::TimedOut => "timed-out",
             Self::Io => "io",
+            Self::OutOfMemory => "out-of-memory",
             Self::Failed => "failed",
         }
     }
@@ -361,7 +373,8 @@ impl CreateCause
     }
 
     /// The class of the failure, on which the restart path decides:
-    /// [`CreateFailure::OutOfMemory`] for procmgr's `OUT_OF_MEMORY`;
+    /// [`CreateFailure::OutOfMemory`] for procmgr's `OUT_OF_MEMORY` and a
+    /// walk refused for want of memory;
     /// [`CreateFailure::NotRead`] for a walk that answered an I/O error or
     /// was not answered in time, and for procmgr's `IO_ERROR`, its failed
     /// read of the file; [`CreateFailure::Other`] for every other.
@@ -370,7 +383,8 @@ impl CreateCause
     {
         match self.step
         {
-            CreateStep::Refused(ipc::procmgr_errors::OUT_OF_MEMORY) => CreateFailure::OutOfMemory,
+            CreateStep::Refused(ipc::procmgr_errors::OUT_OF_MEMORY)
+            | CreateStep::Walk(WalkError::OutOfMemory) => CreateFailure::OutOfMemory,
             CreateStep::Walk(WalkError::TimedOut | WalkError::Io)
             | CreateStep::Refused(ipc::procmgr_errors::IO_ERROR) => CreateFailure::NotRead,
             CreateStep::Prepare
@@ -388,12 +402,17 @@ impl CreateCause
         let text = text.strip_prefix(STEP.as_bytes())?;
         let (step, rest) = if let Some(rest) = text.strip_prefix(WALK_ERROR.as_bytes())
         {
-            let error = [WalkError::TimedOut, WalkError::Io, WalkError::Failed]
-                .into_iter()
-                .find(|error| {
-                    rest.strip_prefix(error.word().as_bytes())
-                        .is_some_and(|rest| rest.starts_with(ELAPSED.as_bytes()))
-                })?;
+            let error = [
+                WalkError::TimedOut,
+                WalkError::Io,
+                WalkError::OutOfMemory,
+                WalkError::Failed,
+            ]
+            .into_iter()
+            .find(|error| {
+                rest.strip_prefix(error.word().as_bytes())
+                    .is_some_and(|rest| rest.starts_with(ELAPSED.as_bytes()))
+            })?;
             let rest = rest.get(error.word().len()..)?;
             (CreateStep::Walk(error), rest)
         }
@@ -446,7 +465,7 @@ impl CreateCause
 impl core::fmt::Display for CreateCause
 {
     /// `step=<step> elapsed_ms=<ms>`, `<step>` one of `walk error=<error>`
-    /// (`timed-out`, `io` or `failed`), `call error=<code>`,
+    /// (`timed-out`, `io`, `out-of-memory` or `failed`), `call error=<code>`,
     /// `create label=0x<label>`, `prepare` and `start`.
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
     {
@@ -554,8 +573,11 @@ pub enum WaitPath
     /// while svcmgr has the pressure Notification.
     Ordinary,
     /// A service created in the system reserve (`reserve = yes`), not the log
-    /// sink: it never waits, since its refusal means the reserve itself is
-    /// spent.
+    /// sink: procmgr's `OUT_OF_MEMORY` puts it down at once, since its
+    /// account's refusal means the reserve itself is spent; a walk refused for
+    /// memory puts it in the wait as any service, since that refusal comes from
+    /// the root filesystem's charge outside the reserve
+    /// ([`WalkError::OutOfMemory`]).
     Reserve,
     /// The log sink (`log_sink = yes`): it waits on any failure, with or
     /// without the Notification, up to [`LOG_SINK_RETRY_LIMIT`] timed retries.
@@ -796,9 +818,10 @@ impl MemoryWaits
 
     /// Where a create refused with `cause` leaves the restart of a service on
     /// `path`: `Some` the wait it is in, `None` down ([`WaitPath`]). A reserve
-    /// service never waits. Any other service waits on `OUT_OF_MEMORY` while
-    /// svcmgr has the Notification, up to [`MEMORY_RETRY_LIMIT`] counted
-    /// retries; the log sink waits on any failure, Notification or not, up to
+    /// service waits only on a walk refused for memory; any other service on
+    /// that and on procmgr's `OUT_OF_MEMORY`; each while svcmgr has the
+    /// Notification, up to [`MEMORY_RETRY_LIMIT`] counted retries. The log
+    /// sink waits on any failure, Notification or not, up to
     /// [`LOG_SINK_RETRY_LIMIT`].
     #[must_use]
     pub fn on_refusal(
@@ -810,13 +833,17 @@ impl MemoryWaits
     {
         let (log_sink, limit) = match path
         {
-            WaitPath::Reserve => return None,
+            WaitPath::Reserve
+                if cause.step != CreateStep::Walk(WalkError::OutOfMemory) || !self.registered =>
+            {
+                return None;
+            }
             WaitPath::Ordinary
                 if cause.failure() != CreateFailure::OutOfMemory || !self.registered =>
             {
                 return None;
             }
-            WaitPath::Ordinary => (false, MEMORY_RETRY_LIMIT),
+            WaitPath::Reserve | WaitPath::Ordinary => (false, MEMORY_RETRY_LIMIT),
             WaitPath::LogSink => (true, LOG_SINK_RETRY_LIMIT),
         };
         match refused
@@ -863,6 +890,11 @@ mod tests
     const OUT_OF_MEMORY: CreateCause = CreateCause {
         step: CreateStep::Refused(ipc::procmgr_errors::OUT_OF_MEMORY),
         elapsed_ms: 3,
+    };
+    /// A walk the root filesystem refused for want of memory, 2 ms in.
+    const WALK_OUT_OF_MEMORY: CreateCause = CreateCause {
+        step: CreateStep::Walk(WalkError::OutOfMemory),
+        elapsed_ms: 2,
     };
     /// A create that failed before its walk.
     const OTHER: CreateCause = CreateCause {
@@ -955,7 +987,51 @@ mod tests
             };
             assert_eq!(at(level).on_refusal(refused, OUT_OF_MEMORY, Reserve), None);
             assert_eq!(at(level).on_refusal(refused, OTHER, Ordinary), None);
+            assert_eq!(at(level).on_refusal(refused, OTHER, Reserve), None);
         }
+    }
+
+    // Decided -> waiting, for a reserve service too: a walk refused for
+    // memory is the root filesystem's charge outside the reserve refused, not
+    // the reserve spent. Its retries count as an ordinary wait's, up to
+    // MEMORY_RETRY_LIMIT, and without the Notification it is down.
+    #[test]
+    fn a_walk_refused_for_memory_waits_for_every_service()
+    {
+        let wait = MemoryWait {
+            first_cause: WALK_OUT_OF_MEMORY,
+            ..waiting()
+        };
+        for level in LEVELS
+        {
+            let refused = Refused::Decided {
+                exit_reason: KILLED,
+            };
+            for path in [Reserve, Ordinary]
+            {
+                assert_eq!(
+                    at(level).on_refusal(refused, WALK_OUT_OF_MEMORY, path),
+                    Some(wait)
+                );
+            }
+        }
+        let below = at(Some(PRESSURE_LOW));
+        let last = MemoryWait {
+            timed_retries: MEMORY_RETRY_LIMIT - 1,
+            ..wait
+        };
+        let retried = Refused::Retried {
+            wait: last,
+            retry: TIMER,
+        };
+        assert_eq!(below.on_refusal(retried, WALK_OUT_OF_MEMORY, Reserve), None);
+        let refused = Refused::Decided {
+            exit_reason: KILLED,
+        };
+        assert_eq!(
+            MemoryWaits::new(false).on_refusal(refused, WALK_OUT_OF_MEMORY, Reserve),
+            None
+        );
     }
 
     #[test]
@@ -1343,9 +1419,13 @@ mod tests
     // Each step a create can fail at, with its text on the waited line: the
     // line names the failure's class first, which the restart path decided
     // on, then the step, how it failed, and when.
-    fn causes() -> [(CreateCause, &'static str); 11]
+    fn causes() -> [(CreateCause, &'static str); 12]
     {
         [
+            (
+                WALK_OUT_OF_MEMORY,
+                "out-of-memory step=walk error=out-of-memory elapsed_ms=2",
+            ),
             (
                 OUT_OF_MEMORY,
                 "out-of-memory step=create label=0x2 elapsed_ms=3",
@@ -1427,6 +1507,7 @@ mod tests
     {
         let classes = [
             (OUT_OF_MEMORY, CreateFailure::OutOfMemory),
+            (WALK_OUT_OF_MEMORY, CreateFailure::OutOfMemory),
             (OTHER, CreateFailure::Other),
             (
                 cause(CreateStep::Walk(WalkError::Io), 0),
@@ -1462,6 +1543,10 @@ mod tests
         assert_eq!(
             WalkError::of(std::io::ErrorKind::TimedOut),
             WalkError::TimedOut
+        );
+        assert_eq!(
+            WalkError::of(std::io::ErrorKind::OutOfMemory),
+            WalkError::OutOfMemory
         );
         for kind in [
             std::io::ErrorKind::NotFound,

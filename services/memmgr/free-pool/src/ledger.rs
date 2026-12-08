@@ -254,9 +254,8 @@ pub enum BackError
 /// ([`Ledger::demote_window`]; `services/memmgr/docs/memory-pool.md`
 /// § Superpage windows): the splits that cut its run, and the map that lets a
 /// part no arena slot can hold carve one from its own first page
-/// ([`Ledger::file_part`]). A closure `FnMut(cap, offset) -> Option<cap>`
-/// only splits, so such a part of its release goes through the arena's
-/// reserve.
+/// ([`Ledger::file_part`]). In the crate's tests a closure
+/// `FnMut(cap, offset) -> Option<cap>` is one that only splits.
 ///
 /// # Safety
 /// [`WindowCuts::map_arena_page`] returns `true` only when it has mapped the
@@ -279,6 +278,8 @@ pub unsafe trait WindowCuts<S: SlotStore>
 }
 
 // SAFETY: a closure maps nothing: `map_arena_page` is the default, `false`.
+// Test builds alone have it, so memmgr passes its own cuts on every path.
+#[cfg(test)]
 unsafe impl<S: SlotStore, F: FnMut(u64, u64) -> Option<u64>> WindowCuts<S> for F
 {
     fn split(&mut self, cap: u64, offset: u64) -> Option<u64>
@@ -11960,7 +11961,7 @@ mod tests
     /// A ledger whose window 0 of a [`windows_ledger`] region holds its even
     /// chunks and reserves its odd ones, the most parts a release files, and
     /// whose arena has no free slot outside a reserve of one.
-    fn alternating_window_in_a_full_arena() -> Ledger<VecStore, VecWords>
+    fn alternating_window_in_a_full_arena() -> (Ledger<VecStore, VecWords>, NodeIdx)
     {
         let (mut l, rec, reg) = windows_ledger(1);
         open_nth(&mut l, (rec, reg), 0, 0).unwrap();
@@ -11972,7 +11973,7 @@ mod tests
         l.arena.set_reserve(1);
         while l.arena.alloc(Node::Free, NODE_NULL).is_some()
         {}
-        l
+        (l, reg)
     }
 
     // Defect caught: a window's release dropped each part of its run that no
@@ -11982,7 +11983,7 @@ mod tests
     #[test]
     fn a_release_into_a_full_arena_carves_a_page_of_its_own()
     {
-        let mut l = alternating_window_in_a_full_arena();
+        let (mut l, _) = alternating_window_in_a_full_arena();
         let half = u64::from(SUPERPAGE_CHUNKS) / 2;
         let (free, pooled, pages) = (l.pool.free_pages(), l.pool.pooled_pages(), l.arena.pages());
         let (cuts, tried) = (Cell::new(0), Cell::new(0));
@@ -11999,6 +12000,29 @@ mod tests
         assert_eq!(l.pool.stranded_pages(), 0);
     }
 
+    // An eviction's demotion of a window, a chunk of it leaving
+    // ([`Ledger::demote_chunk`]), files its parts as a release does: into a
+    // full arena, the first part's own first page becomes the arena's.
+    #[test]
+    fn a_demotion_into_a_full_arena_carves_a_page_of_its_own()
+    {
+        let (mut l, reg) = alternating_window_in_a_full_arena();
+        let half = u64::from(SUPERPAGE_CHUNKS) / 2;
+        let (free, pooled) = (l.pool.free_pages(), l.pool.pooled_pages());
+        let (cuts, tried) = (Cell::new(0), Cell::new(0));
+        let carving = CarvingCuts {
+            cuts: &cuts,
+            tried: &tried,
+            map: true,
+        };
+        let f = l.demote_chunk(reg, nth_chunk(0, 0), carving).unwrap();
+        assert!(!f.in_window());
+        assert_eq!(tried.get(), 1);
+        assert_eq!(l.pool.pooled_pages(), pooled + half * CP - 1);
+        assert_eq!(l.pool.free_pages(), free - 1);
+        assert_eq!(l.pool.stranded_pages(), 0);
+    }
+
     // A release into a full arena whose carve fails files a part through the
     // arena's reserve, the rest before the head; with the reserve spent, a
     // part that merges with no neighbour is counted stranded, so every page
@@ -12006,7 +12030,7 @@ mod tests
     #[test]
     fn a_failed_carve_files_through_the_reserve_and_counts_what_it_strands()
     {
-        let mut l = alternating_window_in_a_full_arena();
+        let (mut l, _) = alternating_window_in_a_full_arena();
         let half = u64::from(SUPERPAGE_CHUNKS) / 2;
         let (free, pooled) = (l.pool.free_pages(), l.pool.pooled_pages());
         let (cuts, tried) = (Cell::new(0), Cell::new(0));

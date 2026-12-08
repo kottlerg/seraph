@@ -42,10 +42,10 @@ use syscall_abi::PAGE_SIZE;
 
 use crate::chunk_space::{ChunkSpace, Window};
 use crate::{
-    Answer, ChunkBuf, FaultDecline, FaultTarget, Held, MapJob, MemLedger, Placed, RestoreClock,
-    current_pressure, ensure_slots, insert_run, map_client_chunk, map_self, pool_total_pages,
-    quiescent, recheck_deferred, release_unmapped_chunk, return_taken, select, select_at,
-    self_aspace, split, write_pages,
+    Answer, ChunkBuf, Cuts, FaultDecline, FaultTarget, Held, MapJob, MemLedger, Placed,
+    RestoreClock, current_pressure, ensure_slots, insert_run, map_client_chunk, map_self,
+    pool_total_pages, quiescent, recheck_deferred, release_unmapped_chunk, return_taken, select,
+    select_at, self_aspace, write_pages,
 };
 
 /// Job slots of the compression worker: evictions in flight at once.
@@ -1068,7 +1068,7 @@ fn begin(l: &mut MemLedger, v: &Victim, slot: usize, idle: u8, need: Need) -> Op
     // of its runs is on a cap of its own wherever the eviction takes it
     // (services/memmgr/docs/memory-pool.md § Superpage windows). A window
     // that refuses the demotion keeps the chunk resident.
-    l.demote_chunk(reg, v.page_base, split)?;
+    l.demote_chunk(reg, v.page_base, Cuts)?;
     let (chunk_base, _) = chunk_for(&region, v.page_base);
     let (runs, n) = chunk_runs(l, reg, v.page_base);
     let runs = runs.get(..n).unwrap_or(&[]);

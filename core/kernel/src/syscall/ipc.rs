@@ -1965,7 +1965,12 @@ impl ReplyFinish for KernelReply
         }
     }
 
-    #[inline]
+    #[expect(
+        clippy::inline_always,
+        reason = "the call arm of finish_reply, which every plain round trip runs; out of line, \
+                  it pays a frame and the callee-saved spills of its body"
+    )]
+    #[inline(always)]
     unsafe fn deposit_call(&mut self) -> Result<(), SyscallError>
     {
         // SAFETY: as for deposit_fault, caller being a SYS_IPC_CALL caller.
@@ -2112,9 +2117,51 @@ unsafe fn stage_call_reply(
     }
     // Pre-allocating here keeps OOM out of the transfer below;
     // `transfer_caps` pre-allocates again under the locks it moves under, so
-    // a slot consumed meanwhile is still caught. The caller's CSpace is
-    // resolved through the registry
-    // (core/kernel/docs/capability-internals.md § Move).
+    // a slot consumed meanwhile is still caught.
+    // SAFETY: caller is pinned by the won claim, so its TCB is live; no lock
+    // is held (contract).
+    unsafe { preallocate_reply_slots(caller, cap_count) }?;
+
+    // Transfer caps from server to caller. Cap result handles replace the
+    // server's handles in the caller's ipc_msg.
+    // SAFETY: caller is pinned by the claim, which owns its ipc_msg.
+    let handles = unsafe { (*caller).ipc_msg.caps() };
+    let mut dst_handles = [0u64; MSG_CAP_SLOTS_MAX];
+    // SAFETY: server is the running server; caller is pinned by the claim
+    // and parked BlockedOnReply; no lock is held.
+    let transferred =
+        unsafe { transfer_caps_between_threads(server, handles, caller, &mut dst_handles) }?;
+    // SAFETY: as for the read above.
+    unsafe {
+        (*caller)
+            .ipc_msg
+            .set_caps(leading(&dst_handles, transferred));
+    }
+    Ok(())
+}
+
+/// Pre-allocate `cap_count` destination slots for [`stage_call_reply`] in
+/// the `CSpace` of `caller`, resolved through the registry under the
+/// derivation lock (core/kernel/docs/capability-internals.md § Move).
+///
+/// Out of line: only a reply that carries capabilities runs it, and a copy
+/// inlined into each of the two reply syscalls tips the compiler into calling
+/// the registry lookup out of line on every path that resolves a `CSpace`.
+///
+/// # Errors
+/// `InvalidCapability` for a caller `CSpace` the registry no longer
+/// resolves, or the `CSpace`'s pre-allocation error.
+///
+/// # Safety
+/// `caller` must be a live TCB, pinned by the running server's won reply
+/// claim, in syscall context with no lock held.
+#[cfg(not(test))]
+#[inline(never)]
+unsafe fn preallocate_reply_slots(
+    caller: *mut crate::sched::thread::ThreadControlBlock,
+    cap_count: usize,
+) -> Result<(), SyscallError>
+{
     crate::cap::DERIVATION_LOCK.write_lock();
     // SAFETY: caller is pinned by the won claim, so its TCB is live.
     let caller_cspace = unsafe { crate::cap::CSpaceIdentity::of_thread(caller) };
@@ -2139,24 +2186,7 @@ unsafe fn stage_call_reply(
         None => Err(SyscallError::InvalidCapability),
     };
     crate::cap::DERIVATION_LOCK.write_unlock();
-    allocated?;
-
-    // Transfer caps from server to caller. Cap result handles replace the
-    // server's handles in the caller's ipc_msg.
-    // SAFETY: caller is pinned by the claim, which owns its ipc_msg.
-    let handles = unsafe { (*caller).ipc_msg.caps() };
-    let mut dst_handles = [0u64; MSG_CAP_SLOTS_MAX];
-    // SAFETY: server is the running server; caller is pinned by the claim
-    // and parked BlockedOnReply; no lock is held.
-    let transferred =
-        unsafe { transfer_caps_between_threads(server, handles, caller, &mut dst_handles) }?;
-    // SAFETY: as for the read above.
-    unsafe {
-        (*caller)
-            .ipc_msg
-            .set_caps(leading(&dst_handles, transferred));
-    }
-    Ok(())
+    allocated
 }
 
 /// `SYS_IPC_REPLY` (1): reply to a blocked caller.

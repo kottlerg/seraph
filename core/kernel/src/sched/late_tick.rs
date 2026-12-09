@@ -814,9 +814,11 @@ mod tests
         out
     }
 
-    /// The returns to user mode in `src`: asm lines that are one of
-    /// `mnemonics`, less those whose comment marks them as not a return to
-    /// user mode (`late_tick:`); and the uses of the store fragment.
+    /// The returns to user mode in `src`: asm lines holding an instruction
+    /// that is one of `mnemonics` ([`instructions`], so one inside a literal
+    /// of several instructions or behind a label counts), less those whose
+    /// comment marks them as not a return to user mode (`late_tick:`); and
+    /// the uses of the store fragment.
     fn returns_and_stores(src: &str, mnemonics: &[&str]) -> (usize, usize, usize)
     {
         let mut returns = 0;
@@ -826,7 +828,7 @@ mod tests
         {
             let is_return = literals(line)
                 .iter()
-                .any(|l| mnemonics.contains(&l.as_str()));
+                .any(|i| mnemonics.contains(&i.as_str()));
             if is_return && line.contains("// late_tick:")
             {
                 exempt += 1;
@@ -1159,3 +1161,14 @@ mod tests
         assert_eq!(riscv_outside, 0);
     }
 }
+    // Defect caught: the return count read a return only as a whole literal,
+    // so one inside a literal of several instructions or behind a label was
+    // not counted, and a return added that way without its store passed.
+    #[test]
+    fn a_return_inside_a_longer_literal_is_counted()
+    {
+        let src = "\"swapgs\\n sysretq\",\n\"87: iretq\",\n\"csrw sepc, t0; sret\",";
+        assert_eq!(returns_and_stores(src, &["iretq", "sysretq"]), (2, 0, 0));
+        assert_eq!(returns_and_stores(src, &["sret"]), (1, 0, 0));
+    }
+

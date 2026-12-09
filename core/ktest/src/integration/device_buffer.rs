@@ -15,20 +15,25 @@
 //! - `SYS_THREAD_READ_EXT_REGS` of a child held still by `SYS_THREAD_STOP`;
 //! - `SYS_KERNEL_LOG_READ`, through ktest's `KernelLog` cap.
 //!
-//! Each buffer starts [`BUF_OFFSET`] bytes into the page, past the probe
-//! device's registers on QEMU's machines, so a kernel that wrote it would not
-//! reprogram the device the console or the interrupt routing depends on. The
-//! case skips when the boot hands ktest no probe `Mmio` cap.
+//! Each buffer starts [`BUF_OFFSET`] bytes into the page, and the part of it
+//! on the device page lies past the probe device's registers on QEMU's
+//! machines in every window the device decodes, so a kernel that wrote it
+//! would not reprogram the device the console or the interrupt routing depends
+//! on. The record buffer of `SYS_KERNEL_LOG_READ`, longer than the rest of the
+//! page, runs on into a RAM page mapped after it, which leaves the buffer on
+//! device memory still. The case skips when the boot hands ktest no probe
+//! `Mmio` cap.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use init_protocol::{CapType, InitInfo};
 use syscall::{
-    cap_delete, cap_derive, kernel_log_read_raw, mem_unmap_reclaim, mmio_map, raw_syscall4,
-    thread_read_mem_raw, thread_stop, thread_write_mem_raw,
+    cap_delete, cap_derive, kernel_log_read_raw, mem_map, mem_unmap_reclaim, mmio_map,
+    raw_syscall4, thread_read_mem_raw, thread_stop, thread_write_mem_raw,
 };
 use syscall_abi::{
-    KLOG_RECORD_MAX, PageRun, SYS_THREAD_LIST_PAGES, SYS_THREAD_READ_EXT_REGS, SyscallError,
+    KLOG_RECORD_MAX, MAP_WRITABLE, PageRun, SYS_THREAD_LIST_PAGES, SYS_THREAD_READ_EXT_REGS,
+    SyscallError,
 };
 
 use crate::spawn::SpawnedChild;
@@ -37,14 +42,31 @@ use crate::{ChildStack, TestContext, TestResult, spawn};
 /// ktest scratch VA of the probe device's page (crate docs § Scratch VAs).
 const DEVICE_VA: u64 = 0x1_7600_0000;
 
-/// Offset of every buffer in the device page: past the I/O APIC's registers
-/// (x86-64, decoded from the low byte of the offset) and the UART's
-/// (riscv64), which QEMU leaves unassigned there.
-const BUF_OFFSET: usize = 0x80;
+/// ktest scratch VA of the RAM page mapped after the device page, which the
+/// record buffer runs on into.
+const RAM_VA: u64 = DEVICE_VA + 4096;
 
-// The run buffer and the record buffer fit the page where they are laid.
+/// The span of offsets a probe device decodes: QEMU's I/O APIC (x86-64)
+/// decodes the low byte of the offset, so its registers repeat every 256
+/// bytes of the page.
+const DECODE_WINDOW: usize = 0x100;
+
+/// The first offset of a decode window past the probe device's registers:
+/// the I/O APIC's (`IOREGSEL`, `IOWIN`, EOI at 0x40) and the UART's
+/// (riscv64), which QEMU leaves unassigned up to the window's end.
+const PAST_REGISTERS: usize = 0x80;
+
+/// Offset of every buffer in the device page: the last [`PAST_REGISTERS`]
+/// bytes of the page, past the registers of the last decode window.
+const BUF_OFFSET: usize = 4096 - PAST_REGISTERS;
+
+// The part of a buffer on the device page lies past the registers of one
+// decode window, the run buffer on the page, and the record buffer on it and
+// the RAM page after it.
+const _: () = assert!(BUF_OFFSET % DECODE_WINDOW >= PAST_REGISTERS);
+const _: () = assert!(4096 - BUF_OFFSET <= DECODE_WINDOW - BUF_OFFSET % DECODE_WINDOW);
 const _: () = assert!(BUF_OFFSET + core::mem::size_of::<PageRun>() <= 4096);
-const _: () = assert!(BUF_OFFSET + KLOG_RECORD_MAX <= 4096);
+const _: () = assert!(BUF_OFFSET + KLOG_RECORD_MAX <= 2 * 4096);
 
 /// The bytes `SYS_THREAD_READ_MEM` reads and `SYS_THREAD_WRITE_MEM` would
 /// write over.
@@ -169,17 +191,45 @@ fn read_stopped(child: &SpawnedChild) -> TestResult
     Ok(())
 }
 
-/// `SYS_KERNEL_LOG_READ` into the device page, of the records the log holds,
-/// leaving ktest's acknowledgement as it is.
+/// `SYS_KERNEL_LOG_READ` into a buffer that starts on the device page and
+/// runs on into a RAM page mapped at [`RAM_VA`], of the records the log
+/// holds, leaving ktest's acknowledgement as it is.
 fn klog(ctx: &TestContext) -> TestResult
 {
     if ctx.kernel_log_cap == 0
     {
         return Err("integration::device_buffer: no KernelLog descriptor in InitInfo");
     }
-    // SAFETY: the buffer is the device mapping, which holds no Rust object;
-    // the kernel refuses it, and a kernel that took it would write up to
-    // KLOG_RECORD_MAX bytes there, inside the page.
+    let mem =
+        crate::frame_pool::alloc().ok_or("integration::device_buffer: frame_pool::alloc failed")?;
+    // SAFETY: RAM_VA is a scratch VA (crate docs § Scratch VAs), so the page
+    // holds no Rust object or IPC page of ktest.
+    if unsafe { mem_map(mem, ctx.aspace_cap, RAM_VA, 0, 1, MAP_WRITABLE) }.is_err()
+    {
+        // SAFETY: mem is from the pool and was never mapped.
+        unsafe { crate::frame_pool::free(mem) };
+        return Err("integration::device_buffer: mem_map of the RAM page failed");
+    }
+    let read = klog_read(ctx);
+    // SAFETY: RAM_VA is the scratch page mapped above; no reference into it
+    // is live.
+    let unmapped = unsafe { mem_unmap_reclaim(ctx.aspace_cap, RAM_VA, 1) };
+    if unmapped.is_ok()
+    {
+        // SAFETY: mem is from the pool, and its one mapping is gone.
+        unsafe { crate::frame_pool::free(mem) };
+    }
+    read?;
+    unmapped.map_err(|_| "integration::device_buffer: unmap the RAM page failed")
+}
+
+/// The `SYS_KERNEL_LOG_READ` of [`klog`].
+fn klog_read(ctx: &TestContext) -> TestResult
+{
+    // SAFETY: the buffer is the device mapping and the RAM page after it,
+    // which hold no Rust object; the kernel refuses it, and a kernel that
+    // took it would write up to KLOG_RECORD_MAX bytes there, past the device
+    // page's registers.
     let read = unsafe {
         kernel_log_read_raw(
             ctx.kernel_log_cap,

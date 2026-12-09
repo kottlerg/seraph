@@ -247,13 +247,8 @@ const fn before(key: u64, idx: NodeIdx, other: u64, at: NodeIdx) -> bool
     key < other || (key == other && idx < at)
 }
 
-/// The most nodes one step of a rebalance holds: the path's node, its
-/// children, and the right spine below them that a removal's three skews and
-/// two splits reach, with their left children.
-const LOCAL_NODES: usize = 12;
-
-/// A node one step of a rebalance holds: its payload, its children, the link
-/// its slot held when read, and whether the step changed it.
+/// A node a rebalance holds: its payload, its children, and the link its
+/// slot held when read.
 #[derive(Clone, Copy)]
 struct Held<N>
 {
@@ -262,294 +257,55 @@ struct Held<N>
     left: NodeIdx,
     right: NodeIdx,
     next: NodeIdx,
-    dirty: bool,
 }
 
-/// The nodes one step of a rebalance reads and changes: each slot is read
-/// once when the step first reaches it, and written once, at the end of the
-/// step, when the step changed it.
-struct Local<N>
+impl<N: AaNode> Held<N>
 {
-    held: [Option<Held<N>>; LOCAL_NODES],
-}
-
-impl<N: AaNode> Local<N>
-{
-    const fn new() -> Self
-    {
-        Self {
-            held: [None; LOCAL_NODES],
-        }
-    }
-
-    /// Where the node at `idx` is held, read from its slot when it is not
-    /// yet; `None` for [`NODE_NULL`] or a slot that holds another payload.
-    fn find<S: SlotStore>(&mut self, arena: &mut Arena<S>, idx: NodeIdx) -> Option<usize>
+    /// The node at `idx`, read from its slot; `None` for [`NODE_NULL`] or a
+    /// slot that holds another payload.
+    fn fetch<S: SlotStore>(arena: &Arena<S>, idx: NodeIdx) -> Option<Self>
     {
         if idx == NODE_NULL
         {
             return None;
         }
-        if let Some(i) = self
-            .held
-            .iter()
-            .position(|h| h.is_some_and(|h| h.idx == idx))
-        {
-            return Some(i);
-        }
         let slot = arena.get(idx);
         let n = N::of(&slot.node)?;
         let (left, right) = n.children(slot.next);
-        let held = Held {
+        Some(Self {
             idx,
             n,
             left,
             right,
             next: slot.next,
-            dirty: false,
-        };
-        if !self.held.iter().any(Option::is_none)
-        {
-            // More nodes than a step reaches in a valid tree: write back what
-            // is held and start again, which costs reads but keeps the tree.
-            self.flush(arena);
-            self.held = [None; LOCAL_NODES];
-        }
-        let i = self.held.iter().position(Option::is_none)?;
-        let entry = self.held.get_mut(i)?;
-        *entry = Some(held);
-        Some(i)
+        })
     }
 
-    /// The node at `idx` with its left and right children.
-    fn get<S: SlotStore>(
-        &mut self,
-        arena: &mut Arena<S>,
-        idx: NodeIdx,
-    ) -> Option<(N, NodeIdx, NodeIdx)>
+    /// The level of the node, 0 for none.
+    fn level(held: Option<&Self>) -> u64
     {
-        let i = self.find(arena, idx)?;
-        self.held
-            .get(i)
-            .copied()
-            .flatten()
-            .map(|h| (h.n, h.left, h.right))
+        held.map_or(0, |h| h.n.level())
     }
 
-    /// The level of the node at `idx`, 0 for none.
-    fn level<S: SlotStore>(&mut self, arena: &mut Arena<S>, idx: NodeIdx) -> u64
+    /// Write the node into its slot, with the link it was read with.
+    fn store<S: SlotStore>(&mut self, arena: &mut Arena<S>)
     {
-        self.get(arena, idx).map_or(0, |(n, _, _)| n.level())
+        let next = self.n.set_children(self.left, self.right, self.next);
+        arena.set(
+            self.idx,
+            Slot {
+                node: self.n.into_node(),
+                next,
+            },
+        );
+        self.next = next;
     }
+}
 
-    /// The right child of the node at `idx`, [`NODE_NULL`] for none.
-    fn right<S: SlotStore>(&mut self, arena: &mut Arena<S>, idx: NodeIdx) -> NodeIdx
-    {
-        self.get(arena, idx)
-            .map_or(NODE_NULL, |(_, _, right)| right)
-    }
-
-    /// Hold `n` with children `left` and `right` as the node at `idx`, to be
-    /// written at the end of the step.
-    fn put<S: SlotStore>(
-        &mut self,
-        arena: &mut Arena<S>,
-        idx: NodeIdx,
-        n: N,
-        left: NodeIdx,
-        right: NodeIdx,
-    )
-    {
-        let Some(i) = self.find(arena, idx)
-        else
-        {
-            return;
-        };
-        if let Some(Some(h)) = self.held.get_mut(i)
-        {
-            h.n = n;
-            h.left = left;
-            h.right = right;
-            h.dirty = true;
-        }
-    }
-
-    /// Set the `side` child of the node at `parent` to `child`.
-    fn set_child<S: SlotStore>(
-        &mut self,
-        arena: &mut Arena<S>,
-        parent: NodeIdx,
-        side: Side,
-        child: NodeIdx,
-    )
-    {
-        let Some((n, left, right)) = self.get(arena, parent)
-        else
-        {
-            return;
-        };
-        match side
-        {
-            Side::Left if left != child => self.put(arena, parent, n, child, right),
-            Side::Right if right != child => self.put(arena, parent, n, left, child),
-            Side::Left | Side::Right =>
-            {}
-        }
-    }
-
-    /// Write every node the step changed into its slot.
-    fn flush<S: SlotStore>(&mut self, arena: &mut Arena<S>)
-    {
-        for h in self.held.iter_mut().flatten()
-        {
-            if h.dirty
-            {
-                let next = h.n.set_children(h.left, h.right, h.next);
-                arena.set(
-                    h.idx,
-                    Slot {
-                        node: h.n.into_node(),
-                        next,
-                    },
-                );
-                h.next = next;
-                h.dirty = false;
-            }
-        }
-    }
-
-    /// Write every changed node, and keep holding only the node at `idx`,
-    /// the subtree root the next step hangs in its parent.
-    fn carry<S: SlotStore>(&mut self, arena: &mut Arena<S>, idx: NodeIdx)
-    {
-        self.flush(arena);
-        for entry in &mut self.held
-        {
-            if entry.is_some_and(|h| h.idx != idx)
-            {
-                *entry = None;
-            }
-        }
-    }
-
-    /// AA skew: when the node at `t` has a left child of its own level,
-    /// rotate right so that the child is the subtree's root. Returns the
-    /// subtree's root.
-    fn skew<S: SlotStore>(&mut self, arena: &mut Arena<S>, t: NodeIdx) -> NodeIdx
-    {
-        let Some((tn, tl, tr)) = self.get(arena, t)
-        else
-        {
-            return t;
-        };
-        let Some((ln, ll, lr)) = self.get(arena, tl)
-        else
-        {
-            return t;
-        };
-        if ln.level() != tn.level()
-        {
-            return t;
-        }
-        self.put(arena, t, tn, lr, tr);
-        self.put(arena, tl, ln, ll, t);
-        tl
-    }
-
-    /// AA split: when the node at `t` has a right grandchild on the right of
-    /// its own level, rotate left and raise the right child's level, so that
-    /// the child is the subtree's root. Returns the subtree's root.
-    fn split<S: SlotStore>(&mut self, arena: &mut Arena<S>, t: NodeIdx) -> NodeIdx
-    {
-        let Some((tn, tl, tr)) = self.get(arena, t)
-        else
-        {
-            return t;
-        };
-        let Some((mut rn, rl, rr)) = self.get(arena, tr)
-        else
-        {
-            return t;
-        };
-        if self.level(arena, rr) != tn.level()
-        {
-            return t;
-        }
-        self.put(arena, t, tn, tl, rl);
-        rn.set_level(rn.level().saturating_add(1));
-        self.put(arena, tr, rn, t, rr);
-        tr
-    }
-
-    /// Whether the node at `t` on a removal's path, its new child hung, keeps
-    /// its level and needs no skew or split. A removal never raises a
-    /// subtree's root, so no node above such a node changes either.
-    fn removal_settled<S: SlotStore>(&mut self, arena: &mut Arena<S>, t: NodeIdx) -> bool
-    {
-        let Some((tn, tl, tr)) = self.get(arena, t)
-        else
-        {
-            return true;
-        };
-        let level = tn.level();
-        let left = self.level(arena, tl);
-        let should = left.min(self.level(arena, tr)).saturating_add(1);
-        if should < level || left == level
-        {
-            return false;
-        }
-        let rr = self.right(arena, tr);
-        self.level(arena, rr) != level
-    }
-
-    /// Rebalance the node at `t` on a removal's path: lower its level, and
-    /// its right child's, to one above its lower child's; then skew it, its
-    /// right child and its right grandchild, and split it and its right
-    /// child. Returns the subtree's root.
-    fn remove_rebalance<S: SlotStore>(&mut self, arena: &mut Arena<S>, t: NodeIdx) -> NodeIdx
-    {
-        let Some((mut tn, tl, tr)) = self.get(arena, t)
-        else
-        {
-            return t;
-        };
-        let should = self
-            .level(arena, tl)
-            .min(self.level(arena, tr))
-            .saturating_add(1);
-        if should < tn.level()
-        {
-            tn.set_level(should);
-            self.put(arena, t, tn, tl, tr);
-            if let Some((mut rn, rl, rr)) = self.get(arena, tr)
-                && should < rn.level()
-            {
-                rn.set_level(should);
-                self.put(arena, tr, rn, rl, rr);
-            }
-        }
-        let t = self.skew(arena, t);
-        let r = self.right(arena, t);
-        if r != NODE_NULL
-        {
-            let r = self.skew(arena, r);
-            self.set_child(arena, t, Side::Right, r);
-            let rr = self.right(arena, r);
-            if rr != NODE_NULL
-            {
-                let rr = self.skew(arena, rr);
-                self.set_child(arena, r, Side::Right, rr);
-            }
-        }
-        let t = self.split(arena, t);
-        let r = self.right(arena, t);
-        if r != NODE_NULL
-        {
-            let r = self.split(arena, r);
-            self.set_child(arena, t, Side::Right, r);
-        }
-        t
-    }
+/// The level of the node at `idx`, 0 for none, read from its slot.
+fn level_at<N: AaNode, S: SlotStore>(arena: &Arena<S>, idx: NodeIdx) -> u64
+{
+    Held::<N>::level(Held::fetch(arena, idx).as_ref())
 }
 
 /// What an ascent of a path ends with.
@@ -563,57 +319,285 @@ enum Ascent
     Stopped(usize),
 }
 
-/// The change an ascent rebalances after.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Change
-{
-    Insert,
-    Remove,
-}
-
-/// Hang `child` at the end of `path` and rebalance the path's nodes, deepest
-/// first, hanging each subtree's root in its parent's place, until a node
-/// that the change leaves at its level with no skew or split due. After an
-/// insert, that is the first node whose new child is below its own level:
-/// nothing at or above it rotates or rises. After a removal, it is the first
-/// node that keeps its level and needs neither a skew nor a split.
-fn ascend<N: AaNode, S: SlotStore>(
+/// Hang the subtree whose root is `child`, written, at the end of `path`,
+/// after an insert below it, and rebalance the path's nodes, deepest first,
+/// hanging each subtree's root in its parent's place, until the first node
+/// whose new child is below its own level: nothing at or above it rotates or
+/// rises. Each step reads the path's node and the one slot whose level decides
+/// a split, and writes the nodes it changes.
+fn insert_ascend<N: AaNode, S: SlotStore>(
     arena: &mut Arena<S>,
     path: &Path,
-    mut child: NodeIdx,
-    change: Change,
-    mut local: Local<N>,
+    mut child: Held<N>,
 ) -> Ascent
 {
     let mut i = path.len();
     while let Some(at) = i.checked_sub(1)
     {
         let (node, side) = path.get(at);
-        local.set_child(arena, node, side, child);
-        let settled = match change
+        let Some(mut t) = Held::<N>::fetch(arena, node)
+        else
         {
-            Change::Insert => local.level(arena, child) < local.level(arena, node),
-            Change::Remove => local.removal_settled(arena, node),
+            return Ascent::Stopped(at);
         };
-        if settled
+        let link = match side
         {
-            local.flush(arena);
+            Side::Left => &mut t.left,
+            Side::Right => &mut t.right,
+        };
+        let changed = *link != child.idx;
+        *link = child.idx;
+        let level = t.n.level();
+        if child.n.level() < level
+        {
+            if changed
+            {
+                t.store(arena);
+            }
             return Ascent::Stopped(at);
         }
-        child = match change
+        // An insert raises a subtree's root by one level at most, so the
+        // child is now at the node's level.
+        child = match side
         {
-            Change::Insert =>
+            // A left child of the node's level is skewed over it. The node,
+            // now the child's right child, is split over the child when its
+            // own right child is of that level too, which leaves the child as
+            // it was and raises the node with the child on its left.
+            Side::Left if level_at::<N, S>(arena, t.right) == level =>
             {
-                let t = local.skew(arena, node);
-                local.split(arena, t)
+                t.n.set_level(level.saturating_add(1));
+                t.store(arena);
+                t
             }
-            Change::Remove => local.remove_rebalance(arena, node),
+            Side::Left =>
+            {
+                t.left = child.right;
+                t.store(arena);
+                child.right = t.idx;
+                child.store(arena);
+                child
+            }
+            // A right child of the node's level is split over it when its own
+            // right child is of that level too; the node's left child is
+            // below its level, so no skew is due.
+            Side::Right if level_at::<N, S>(arena, child.right) == level =>
+            {
+                t.right = child.left;
+                t.store(arena);
+                child.left = t.idx;
+                child.n.set_level(level.saturating_add(1));
+                child.store(arena);
+                child
+            }
+            Side::Right =>
+            {
+                if changed
+                {
+                    t.store(arena);
+                }
+                t
+            }
         };
-        local.carry(arena, child);
         i = at;
     }
-    local.flush(arena);
-    Ascent::Root(child)
+    Ascent::Root(child.idx)
+}
+
+/// Hang the subtree whose root is `child` at the end of `path` after a
+/// removal below it, and rebalance the path's nodes, deepest first, hanging
+/// each subtree's root in its parent's place, until the first node that keeps
+/// its level: a removal lowers a subtree's root by one level at most and
+/// never raises it, so at such a node no skew or split is due and no node
+/// above it changes.
+fn remove_ascend<N: AaNode, S: SlotStore>(
+    arena: &mut Arena<S>,
+    path: &Path,
+    child: NodeIdx,
+) -> Ascent
+{
+    let mut child = Held::<N>::fetch(arena, child);
+    let mut i = path.len();
+    while let Some(at) = i.checked_sub(1)
+    {
+        let (node, side) = path.get(at);
+        let Some(t) = Held::<N>::fetch(arena, node)
+        else
+        {
+            return Ascent::Stopped(at);
+        };
+        match remove_step(arena, t, side, child)
+        {
+            Some(root) => child = Some(root),
+            None => return Ascent::Stopped(at),
+        }
+        i = at;
+    }
+    Ascent::Root(child.map_or(NODE_NULL, |c| c.idx))
+}
+
+/// Hang `child`, the written root of the subtree a removal changed, or none,
+/// as the `side` child of `t`, and rebalance `t`. Returns `None` when `t`
+/// keeps its level, and the subtree's new root, written, when it drops one.
+///
+/// A valid node at level L has a left child at L - 1 and a right child at L
+/// or L - 1, and the removal lowered `child` by one level at most, so `t`
+/// drops only when `child` is now at L - 2, and then to L - 1.
+fn remove_step<N: AaNode, S: SlotStore>(
+    arena: &mut Arena<S>,
+    mut t: Held<N>,
+    side: Side,
+    child: Option<Held<N>>,
+) -> Option<Held<N>>
+{
+    let child_idx = child.map_or(NODE_NULL, |c| c.idx);
+    let link = match side
+    {
+        Side::Left => &mut t.left,
+        Side::Right => &mut t.right,
+    };
+    let changed = *link != child_idx;
+    *link = child_idx;
+    let should = Held::level(child.as_ref()).saturating_add(1);
+    if should >= t.n.level()
+    {
+        if changed
+        {
+            t.store(arena);
+        }
+        return None;
+    }
+    t.n.set_level(should);
+    Some(match side
+    {
+        Side::Left => lowered_left(arena, t, should),
+        Side::Right => lowered_right(arena, t, should),
+    })
+}
+
+/// Rebalance `t`, lowered to `level` because its left subtree lost a level,
+/// and return the subtree's root, every changed node written.
+///
+/// A right child at `t`'s old level is lowered with it; its left child,
+/// then at its level, is skewed over it, and so is that child's right child
+/// when it is of the level too. The chain of right links at `level` from `t`
+/// is then split: its second node rises over `t`, and the next pair at
+/// `level` below it splits too.
+fn lowered_left<N: AaNode, S: SlotStore>(
+    arena: &mut Arena<S>,
+    mut t: Held<N>,
+    level: u64,
+) -> Held<N>
+{
+    let raised = level.saturating_add(1);
+    let Some(mut r) = Held::<N>::fetch(arena, t.right)
+    else
+    {
+        t.store(arena);
+        return t;
+    };
+    if r.n.level() <= level
+    {
+        // The right child was below t's old level: t, it and its right child
+        // may be a chain at the level, which splits.
+        if level_at::<N, S>(arena, r.right) == level
+        {
+            t.right = r.left;
+            t.store(arena);
+            r.left = t.idx;
+            r.n.set_level(raised);
+            r.store(arena);
+            return r;
+        }
+        t.store(arena);
+        return t;
+    }
+    r.n.set_level(level);
+    let Some(mut y) = Held::<N>::fetch(arena, r.left)
+    else
+    {
+        t.store(arena);
+        r.store(arena);
+        return t;
+    };
+    let yr = Held::<N>::fetch(arena, y.right).filter(|yr| yr.n.level() == level);
+    // The skews make the chain t, y, (yr,) r at the level, and the split of
+    // t raises y over it.
+    r.left = y.right;
+    t.right = y.left;
+    y.left = t.idx;
+    y.n.set_level(raised);
+    t.store(arena);
+    if let Some(mut yr) = yr
+    {
+        r.left = yr.right;
+        yr.right = r.idx;
+        y.right = yr.idx;
+        // yr, r and r's right child: r rises over yr.
+        if level_at::<N, S>(arena, r.right) == level
+        {
+            yr.right = r.left;
+            r.left = yr.idx;
+            r.n.set_level(raised);
+            y.right = r.idx;
+        }
+        yr.store(arena);
+    }
+    else
+    {
+        y.right = r.idx;
+        // r, its right child and that child's right child: the child rises
+        // over r.
+        if let Some(mut rr) = Held::<N>::fetch(arena, r.right)
+            && level_at::<N, S>(arena, rr.right) == level
+        {
+            r.right = rr.left;
+            rr.left = r.idx;
+            rr.n.set_level(raised);
+            y.right = rr.idx;
+            rr.store(arena);
+        }
+    }
+    r.store(arena);
+    y.store(arena);
+    y
+}
+
+/// Rebalance `t`, lowered to `level` because its right subtree lost a
+/// level, and return the subtree's root, every changed node written.
+///
+/// The left child, at `level`, is skewed over `t`, and so is its right
+/// child when it is of the level too; that chain of three then splits, its
+/// middle node rising.
+fn lowered_right<N: AaNode, S: SlotStore>(
+    arena: &mut Arena<S>,
+    mut t: Held<N>,
+    level: u64,
+) -> Held<N>
+{
+    let Some(mut x) = Held::<N>::fetch(arena, t.left)
+    else
+    {
+        t.store(arena);
+        return t;
+    };
+    if let Some(mut xr) = Held::<N>::fetch(arena, x.right).filter(|xr| xr.n.level() == level)
+    {
+        t.left = xr.right;
+        xr.right = t.idx;
+        x.right = xr.left;
+        xr.left = x.idx;
+        xr.n.set_level(level.saturating_add(1));
+        t.store(arena);
+        x.store(arena);
+        xr.store(arena);
+        return xr;
+    }
+    t.left = x.right;
+    x.right = t.idx;
+    t.store(arena);
+    x.store(arena);
+    x
 }
 
 /// The tree's root after an ascent of `path` that changed no node above the
@@ -636,7 +620,12 @@ pub fn insert_path<N: AaNode, S: SlotStore>(
     leaf: NodeIdx,
 ) -> NodeIdx
 {
-    let ascent = ascend::<N, S>(arena, path, leaf, Change::Insert, Local::new());
+    let Some(leaf_node) = Held::<N>::fetch(arena, leaf)
+    else
+    {
+        return if path.is_empty() { leaf } else { path.get(0).0 };
+    };
+    let ascent = insert_ascend(arena, path, leaf_node);
     root_after(path, ascent)
 }
 
@@ -647,13 +636,12 @@ pub fn insert_path<N: AaNode, S: SlotStore>(
 pub fn insert<N: AaNode, S: SlotStore>(arena: &mut Arena<S>, root: NodeIdx, idx: NodeIdx)
 -> NodeIdx
 {
-    let mut local = Local::<N>::new();
-    let Some((mut n, _, _)) = local.get(arena, idx)
+    let Some(mut leaf) = Held::<N>::fetch(arena, idx)
     else
     {
         return root;
     };
-    let key = n.key();
+    let key = leaf.n.key();
     let mut path = Path::new();
     let mut cur = root;
     while let Some((c, left, right)) = read::<N, S>(arena, cur)
@@ -669,9 +657,11 @@ pub fn insert<N: AaNode, S: SlotStore>(arena: &mut Arena<S>, root: NodeIdx, idx:
             cur = left;
         }
     }
-    n.set_level(1);
-    local.put(arena, idx, n, NODE_NULL, NODE_NULL);
-    let ascent = ascend::<N, S>(arena, &path, idx, Change::Insert, local);
+    leaf.n.set_level(1);
+    leaf.left = NODE_NULL;
+    leaf.right = NODE_NULL;
+    leaf.store(arena);
+    let ascent = insert_ascend(arena, &path, leaf);
     root_after(&path, ascent)
 }
 
@@ -715,39 +705,38 @@ pub fn remove<N: AaNode, S: SlotStore>(arena: &mut Arena<S>, root: NodeIdx, idx:
     {
         // A node with no left child is at level 1, its right child a leaf or
         // none, which takes its place.
-        let ascent = ascend::<N, S>(arena, &path, right, Change::Remove, Local::new());
+        let ascent = remove_ascend::<N, S>(arena, &path, right);
         return root_after(&path, ascent);
     }
     let at = path.len();
     let parent = at.checked_sub(1).map(|i| path.get(i));
     path.push(idx, Side::Left);
-    let mut local = Local::<N>::new();
     let mut pred = left;
-    let mut pred_node = None;
-    while let Some((q, ql, qr)) = local.get(arena, pred)
+    let mut q = loop
     {
-        pred_node = Some((q, ql));
-        if qr == NODE_NULL
+        let Some(q) = Held::<N>::fetch(arena, pred)
+        else
         {
-            break;
+            return root;
+        };
+        if q.right == NODE_NULL
+        {
+            break q;
         }
         path.push(pred, Side::Right);
-        local.carry(arena, NODE_NULL);
-        pred = qr;
-    }
-    let Some((mut q, orphan)) = pred_node
-    else
-    {
-        return root;
+        pred = q.right;
     };
+    let orphan = q.left;
     // The predecessor takes `idx`'s place, children and level. Its own left
     // child, none in a valid tree, takes the predecessor's old place, which is
     // `idx`'s left link, now the predecessor's own, when the predecessor was
     // `idx`'s left child: the path's last step hangs it there.
-    q.set_level(p.level());
-    local.put(arena, pred, q, left, right);
+    q.n.set_level(p.level());
+    q.left = left;
+    q.right = right;
+    q.store(arena);
     path.replace(at, pred);
-    match ascend::<N, S>(arena, &path, orphan, Change::Remove, local)
+    match remove_ascend::<N, S>(arena, &path, orphan)
     {
         Ascent::Root(root) => root,
         // The ascent stopped at or below the predecessor's new place, so
@@ -1146,19 +1135,18 @@ mod tests
     /// Slots one insert reads and writes at most per level of the tree, its
     /// descent's one read included: a level the walk back rebalances reads
     /// the node, its other child and the right grandchild a split checks, and
-    /// writes the nodes a rotation moves. The most measured is 9.2 per level,
-    /// keys rising at 4096 nodes, where every other level splits. Before the
-    /// walk back stopped at the first node an insert leaves as it was, an
-    /// insert touched up to 13 slots per level at 2 nodes, 14 at 64 and 16 at
-    /// 4096.
-    const INSERT_LEVEL_TOUCHES: u64 = 10;
+    /// writes the nodes a rotation moves. The most measured is 7.7 per level,
+    /// keys rising at 4096 nodes. Before the walk back stopped at the first
+    /// node an insert leaves as it was, an insert touched up to 13 slots per
+    /// level at 2 nodes, 14 at 64 and 16 at 4096.
+    const INSERT_LEVEL_TOUCHES: u64 = 8;
 
     /// Slots one removal reads and writes at most per level of the tree; the
-    /// most measured is 6.4 per level, keys rising at 4096 nodes. Before the
+    /// most measured is 4.2 per level, keys rising at 4096 nodes. Before the
     /// walk back stopped at the first node a removal leaves as it was and read
     /// each node once per step, a removal touched up to 12 slots per level at
     /// 2 nodes, 24 at 64 and 29 at 4096.
-    const REMOVE_LEVEL_TOUCHES: u64 = 7;
+    const REMOVE_LEVEL_TOUCHES: u64 = 5;
 
     // The defect caught: an insert or a removal that skews and splits every
     // node of its path back to the root, or reads a node's slot again for each

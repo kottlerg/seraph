@@ -803,9 +803,13 @@ fn a_rate_of_no_step_gives_any_step_the_longest_time()
 #[test]
 fn the_ci_kernel_miss_holds_one_spinner_turn_and_is_within_the_rules()
 {
-    let slow = classify(call(us(11_104), 1812), CI_RATE, &HELD, &TIMED_RULES);
+    let slow = classify(call(us(11_104), 1812), CI_RATE, &[], &TIMED_RULES);
     assert_eq!(slow.cause, SlowCause::KernelMiss);
     assert_eq!(slow.expected, 1901);
+    assert_eq!(
+        classify(call(us(11_104), 1812), CI_RATE, &HELD, &TIMED_RULES).cause,
+        SlowCause::KernelMiss
+    );
     assert!(
         slow.held > us(10_500) && slow.held < us(10_700),
         "{:?}",
@@ -813,7 +817,8 @@ fn the_ci_kernel_miss_holds_one_spinner_turn_and_is_within_the_rules()
     );
     let stall = classify(call(us(2026), 0), CI_RATE, &HELD, &TIMED_RULES);
     assert_eq!(stall.cause, SlowCause::HostStall);
-    assert_eq!(stall.expected, 346);
+    // A call the host held whole expects no step of the witness.
+    assert_eq!(stall.expected, 0);
     assert_eq!(stall.host, us(2026));
     let mut calls = quick(98, us(150));
     calls.push(call(us(11_104), 1812));
@@ -835,7 +840,36 @@ fn a_slow_call_is_a_kernel_miss_from_a_quarter_of_its_expected_steps()
         SlowCause::KernelMiss
     );
     assert_eq!(
-        classify(call(took, at - 1), CI_RATE, &HELD, &TIMED_RULES).cause,
+        classify(call(took, at - 1), CI_RATE, &[], &TIMED_RULES).cause,
+        SlowCause::GuestStall
+    );
+}
+
+// Defect caught: a call's expected steps taken over its whole length, host
+// holds included, so a host hold over most of a call hid a kernel miss of any
+// size as a guest stall, which the held bound never judged.
+#[test]
+fn a_kernel_miss_inside_a_long_host_hold_is_judged_by_the_time_it_held()
+{
+    // 200 ms of host hold and 50 ms of spinner time the kernel ran.
+    let hold = [Span {
+        at: Duration::ZERO,
+        took: ms(200),
+    }];
+    let long = miss(ms(250), ms(50));
+    let slow = classify(long, CI_RATE, &hold, &TIMED_RULES);
+    assert_eq!(slow.cause, SlowCause::KernelMiss);
+    assert_eq!(slow.host, ms(200));
+    assert_eq!(slow.expected, CI_RATE.steps_over(ms(50)));
+    let mut calls = quick(98, us(150));
+    calls.push(long);
+    assert!(matches!(
+        judge_timed(&calls, CI_RATE, &hold, &TIMED_RULES),
+        TimedVerdict::HeldPast { took, .. } if took == ms(250)
+    ));
+    // The same hold with no step of the witness is the host's.
+    assert_eq!(
+        classify(call(ms(201), 0), CI_RATE, &hold, &TIMED_RULES).cause,
         SlowCause::HostStall
     );
 }

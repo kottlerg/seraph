@@ -1094,11 +1094,17 @@ thread of any node, and is backed in that thread's order. The reply that resumes
 it after that thread's next receive, as a call's reply wakes its caller: onto that thread's CPU when
 the receive parks and the CPU queues no other thread
 ([core/kernel/docs/scheduling-internals.md](../../../core/kernel/docs/scheduling-internals.md) §
-Target CPU selection). An unpinned faulter then runs on the node its page was backed from, whichever
-node received the fault. A faulter with hard affinity returns to its own CPU, and a real-time one
-its handler outranks leaves the handler's CPU when the handler's receive does not park, so such a
-fault that another node's thread receives is backed remote from where the faulter runs: a limit of
-this design, which puts no CPU in the fault message.
+Target CPU selection). An unpinned faulter placed there runs on the node of the thread that received
+its fault. Its page lies on that node when that thread backed the fault from its own node, and on
+another node in every other case: a fault on a reserved chunk of a window opened from another node,
+which is backed from the window's node (below); a fault backed from a run that the thread's cache
+took from another node when a refill found no chunk-sized run on the thread's own node; and a fault
+whose receiving thread's node has no covering run, backed from the next node in that thread's order
+or from the largest free run of any node. A faulter with hard affinity returns to its own CPU, and
+any other faulter the reply does not place on the receiving thread's CPU, a real-time one its
+handler outranks when the handler's receive does not park among them, runs where the scheduler's
+other rules place it. In each of these cases the faulter can run on a node other than its page's: a
+limit of this design, which puts no CPU in the fault message.
 
 A thread's *window class* is the node class its superpage windows take their runs from ([Superpage
 windows](#superpage-windows)): its own node's class when a run of that node has entered the pool,
@@ -1109,9 +1115,9 @@ window class of the thread that receives the fault opening it, so a window never
 on a node farther than the one that thread's refill would use. A later fault on a reserved chunk of
 the window takes its part whatever node its receiving thread is on, so the window lies whole on the
 node it was opened from, as one large page would. The receiving thread's node stands for the
-faulting thread's only while that thread stays on one node: the reply to a fault received on another
-node moves an unpinned thread there, and the scheduler places its other wakes, and pulls it, with no
-regard to its node
+faulting thread's only while that thread stays on one node: the reply to a fault received on
+another node can move an unpinned thread there, and the scheduler places its other wakes, and pulls
+it, with no regard to its node
 ([core/kernel/docs/scheduling-internals.md](../../../core/kernel/docs/scheduling-internals.md) §
 Target CPU selection): a window released on such a fault would keep its filled chunks where they are
 and lose its large leaf, for no locality the thread keeps. On a machine of one node every thread's

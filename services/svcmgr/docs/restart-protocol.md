@@ -437,7 +437,10 @@ launch a seed of which names a name provided by a launch before it in launch ord
 be retried or held itself, is held, logged `<name>: launch held, provider=<provider>`, and is made
 once no launch before it holds it: its provider has launched, or the provider's retries are given
 up and the seed is unresolved, as the seed of any provider whose launch failed is. Only launches
-before it in launch order hold a launch, so a cycle of seeds holds nothing for good. While the
+before it in launch order hold a launch, so a cycle of seeds holds nothing for good. The log sink
+declares no seed, but its round resolves the `timed` publication at its first launch
+(`svcmgr_defs::LOG_SINK_RESOLVES`), so a launch providing `timed` holds it as a seed's provider
+does. While the
 shutdown actuator's first launch waits, to be retried or held, a graceful shutdown is held, logged
 `graceful shutdown held until the shutdown actuator launches`, and started once it no longer
 waits, as a shutdown is held while the serial clients wait
@@ -788,12 +791,14 @@ the receiver restarted (`std::os::seraph::log::receiver_restarted`), so a line i
 gate waits for it under the first call's bound, `LOG_CALL_TIMEOUT_MS` (docs/limits.md), rather than
 being dropped at the shorter bound a call the dead instance left unanswered set: such a line is
 taken before the held lines, and only a line written after the instance's start reaches it. While it
-watches the start of an instance with no receiver certain before its gate (kind `restart`, or one
-started once init-logd may have been released), svcmgr makes each of its log calls under the
-watch's next deadline (`std::os::seraph::with_call_deadline`, `Watch::call_bound_ms`, svcmgr's
-`sink_bound`), so no line it writes to an instance whose gate stays closed holds its main loop past
-the report or the kill: a line the deadline cuts is dropped, and once the watch is due a line is not
-sent until the main loop has read the open Notification. Its other calls, the namespace walk and the
+watches the start of an instance whose gate is closed, svcmgr makes each of its log calls under the
+watch's next deadline (`std::os::seraph::with_call_deadline`, `SinkStart::log_call_bound_ms`,
+svcmgr's `sink_bound`), so no line it writes to an instance whose gate stays closed holds its main
+loop past the report or the kill: a line the deadline cuts is dropped, and once the watch is due a
+line is not sent until the main loop has read the open Notification. That holds for an instance
+init-logd stood beside at its start too, since past its owner step its handover may have released
+init-logd; before that step init-logd answers at once, and the bound costs nothing. The kill's own
+lines are written once the kill is taken, under its `PRINT_BOUND_MS` alone. Its other calls, the namespace walk and the
 create of a restart among them, keep their own bounds, and the bootstrap round of another service's
 instance holds its thread for up to `BOOTSTRAP_ROUND_BOUND_MS` (§ Shared spawn primitives), by
 which the report and the kill can come later than their deadlines. svcmgr watches its gate

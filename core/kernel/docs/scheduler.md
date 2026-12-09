@@ -709,12 +709,13 @@ window idles; when none idles, it stays on `resident_cpu` if that CPU's load is 
 `LOAD_BALANCE_IMBALANCE_THRESHOLD` of the least-loaded CPU's, and goes to the least-loaded CPU if
 not. A tie goes to the CPU with the fewest busy SMT siblings (§ SMT Awareness), then to a CPU of the
 NUMA node of `resident_cpu` (§ NUMA Awareness), then to the first read; an RT thread is placed by
-level first (below). A start of a thread that has never run reads no node: its `resident_cpu` is the
-0 it was created with. The least-loaded CPU is that of the window the waker CPU's placement scan
-reads: every CPU in a boot of up to `CPU_SCAN_WINDOW` (128) CPUs, in index order, so a tie goes to
-the lowest index there, and 128 of them in a larger boot (§ Load Balancing, "Scan windows"). The
-placement is recorded in `tcb.resident_cpu` and used for subsequent wakeups, which place the thread
-by the same rule when they do not pass it (below).
+level first (below). A thread that has never been dispatched reads no node, by whatever path it
+starts: its `resident_cpu` is the 0 it was created with (`ThreadControlBlock::dispatched`). The
+least-loaded CPU is that of the window the waker CPU's placement scan reads: every CPU in a boot of
+up to `CPU_SCAN_WINDOW` (128) CPUs, in index order, so a tie goes to the lowest index there, and 128
+of them in a larger boot (§ Load Balancing, "Scan windows"). The placement is recorded in
+`tcb.resident_cpu` and used for subsequent wakeups, which place the thread by the same rule when
+they do not pass it (below).
 
 The fair rule is work-conserving, as the RT rule below is: a fair thread whose wake does not pass (a
 notification's, an interrupt's, a timer's, a wait set's, or its start) is not left queued behind a
@@ -933,33 +934,33 @@ Victim selection is mode-dependent:
 
 - **Busy CPU, `my_load > 0`** — pick a pseudo-random victim (splitmix-style hash of the global
   `LOAD_BALANCE_TICK` counter and the local CPU id). Skip if the victim is not significantly busier
-  than us (`their_load <= my_load + LOAD_BALANCE_IMBALANCE_THRESHOLD`). - **Busy CPU, `my_load ==
-  0`** — scan the other CPUs of its window (from `PerCpuScheduler::balance_cursor`) and pull from a
-  CPU whose load exceeds `LOAD_BALANCE_IMBALANCE_THRESHOLD` (`sched::empty_queue_victim`). In a boot
-  of up to 129 CPUs the window holds every other CPU and the scan pulls from the heaviest, a tie
-  past the threshold going to a CPU of its own NUMA node (§ NUMA Awareness), any other tie to the
-  first read, at the first tick that sees it past the threshold; a heaviest CPU with nothing
-  pullable on it is chosen again at each tick, so it hides a lighter one there. In a larger boot the
-  scan pulls from the first CPU of its window past the threshold; a scan that finds none moves the
-  cursor past its window, and a pull that finds nothing it can take on its victim
-  (`PullOutcome::NothingPullable`) moves the cursor to the CPU after the victim
-  (`sched::balance_cursor_after_pull`). The CPUs before the victim in the window are below the
-  threshold, so the move skips no CPU past it, and a CPU whose pinned threads keep its load past the
-  threshold does not hold the scan on its window. Scanning is cheap (one Relaxed atomic load per CPU
-  of the window, in a larger boot up to the first past the threshold). A pullable load past the
-  threshold, which stays so and which no heavier CPU hides in a boot of up to 129 CPUs, is found
-  within ceil((n - 1) / 128) ticks in a boot of n CPUs, plus a tick for each CPU ahead of it in the
-  cursor's order whose load is past the threshold with nothing pullable on it, and one for each pull
-  a contended try-lock defers or the re-check under the locks refuses, which reads the same window
-  again. Pure random victim selection converges only probabilistically and on small topologies
-  sometimes wastes many ticks before picking the busy CPU. - **Idle CPU** (running its idle thread,
-  its own queue empty) — a scan of the other CPUs of its window, from its cursor
-  (`PerCpuScheduler::idle_pull_cursor`), and a pull whatever the victim's load; a tick whose scan
-  finds no backlog moves the cursor past its window. The heaviest CPU's load above
-  `LOAD_BALANCE_IMBALANCE_THRESHOLD` is pulled at once, a tie on it going to a CPU of the idle CPU's
-  NUMA node (§ NUMA Awareness), any other tie to the first read. A smaller backlog, a thread other
-  than the idle thread queued on a CPU (a bit of the run-queue mask above the idle queue's), is
-  pulled once it has stood for a tick without a break: the idle CPU records the first such CPU in
+  than us (`their_load <= my_load + LOAD_BALANCE_IMBALANCE_THRESHOLD`).
+- **Busy CPU, `my_load == 0`** — scan the other CPUs of its window (from
+  `PerCpuScheduler::balance_cursor`) and pull from a CPU whose load exceeds
+  `LOAD_BALANCE_IMBALANCE_THRESHOLD` (`sched::empty_queue_victim`). In a boot of up to 129 CPUs the
+  window holds every other CPU and the scan pulls from the heaviest, a tie past the threshold going
+  to a CPU of its own NUMA node (§ NUMA Awareness), any other tie to the first read, at the first
+  tick that sees it past the threshold; a heaviest CPU with nothing pullable on it is chosen again
+  at each tick, so it hides a lighter one there. In a larger boot the scan pulls from the first CPU
+  of its window past the threshold; a scan that finds none moves the cursor past its window, and a
+  pull that finds nothing it can take on its victim (`PullOutcome::NothingPullable`) moves the
+  cursor to the CPU after the victim (`sched::balance_cursor_after_pull`). The CPUs before the
+  victim in the window are below the threshold, so the move skips no CPU past it, and a CPU whose
+  pinned threads keep its load past the threshold does not hold the scan on its window. Scanning is
+  cheap (one Relaxed atomic load per CPU of the window, in a larger boot up to the first past the
+  threshold). A pullable load past the threshold, which stays so and which no heavier CPU hides in a
+  boot of up to 129 CPUs, is found within ceil((n - 1) / 128) ticks in a boot of n CPUs, plus a tick
+  for each CPU ahead of it in the cursor's order whose load is past the threshold with nothing
+  pullable on it, and one for each pull a contended try-lock defers or the re-check under the locks
+  refuses, which reads the same window again. Pure random victim selection converges only
+  probabilistically and on small topologies sometimes wastes many ticks before picking the busy CPU.
+- **Idle CPU** (running its idle thread, its own queue empty) — a scan of the other CPUs of its
+  window, from its cursor (`PerCpuScheduler::idle_pull_cursor`), and a pull whatever the victim's
+  load; a tick whose scan finds no backlog moves the cursor past its window. The heaviest CPU's load
+  above `LOAD_BALANCE_IMBALANCE_THRESHOLD` is pulled at once, a tie on it going to a CPU of the idle
+  CPU's NUMA node (§ NUMA Awareness), any other tie to the first read. A smaller backlog, a thread
+  other than the idle thread queued on a CPU (a bit of the run-queue mask above the idle queue's),
+  is pulled once it has stood for a tick without a break: the idle CPU records the first such CPU in
   its scan's order as its candidate, whatever its node, which keeps the bound below
   (`PerCpuScheduler::idle_pull_candidate`; § NUMA Awareness), with that CPU's backlog episode
   (`PerCpuScheduler::backlog`), and, at its next idle tick, pulls from that CPU if its backlog is
@@ -1362,15 +1363,15 @@ changes state under it costs one placement its tie-break, never correctness.
   taken first when it idles, or, while no CPU of the window idles, when its load is within the
   threshold, since the caches it holds outweigh the spread. An RT thread keeps its preferred CPU
   only when it runs there at once. The save-window pin and a synchronous wake's waker CPU, when its
-  guard holds, come before both, and a hard affinity still wins. - **Idle pull** (`try_pull_idle`, §
-  Load Balancing): idle CPUs decide independently, each at its own tick, so the preference is a
-  delay. An idle CPU that would pull from its confirmed candidate while one of its siblings is busy
-  holds the candidate for one tick, once (`sched::IdlePullStep::Hold`, recorded in
-  `PerCpuScheduler::idle_pull_held`); an idle CPU of an idle core that confirms the same backlog in
-  that tick pulls it first. A pull above the threshold is not held, since a load past it is an
-  imbalance rather than a tie. The hold raises that CPU's bound to 3 + 3k + 3d + 3r + w ticks (§
-  Load Balancing). - A busy CPU's pull (`try_pull_balance`) takes no account of siblings: its own
-  core is busy already.
+  guard holds, come before both, and a hard affinity still wins.
+- **Idle pull** (`try_pull_idle`, § Load Balancing): idle CPUs decide independently, each at its own
+  tick, so the preference is a delay. An idle CPU that would pull from its confirmed candidate while
+  one of its siblings is busy holds the candidate for one tick, once (`sched::IdlePullStep::Hold`,
+  recorded in `PerCpuScheduler::idle_pull_held`); an idle CPU of an idle core that confirms the same
+  backlog in that tick pulls it first. A pull above the threshold is not held, since a load past it
+  is an imbalance rather than a tie. The hold raises that CPU's bound to 3 + 3k + 3d + 3r + w ticks
+  (§ Load Balancing).
+- A busy CPU's pull (`try_pull_balance`) takes no account of siblings: its own core is busy already.
 
 The preference is soft: when every core has a busy CPU, threads go to siblings as the loads
 direct, and affinity is unchanged. On a machine without SMT every CPU is alone on its core, no
@@ -1398,13 +1399,15 @@ node is read only on such a tie (`sched::on_other_node`, through `numa::cpu_node
 machine of one node no node is read and every scan chooses as it would without the term.
 
 - **Placement** (`select_target_cpu`, § Thread Assignment): the thread's node is the node of its
-  `resident_cpu`. A fair thread's key is the load, then the busy SMT siblings, then the node; an
-  RT thread's is the rank, then the load, then the busy siblings, then the node. The start of a
-  thread that has never run (`SYS_THREAD_START` of a `Created` thread, `sched::select_start_cpu`)
-  reads no node, since its `resident_cpu` is the 0 it was created with, which would draw every new
-  thread to CPU 0's node. A sticky preferred CPU, the pass, the save-window pin and a synchronous
-  wake come before the scan and are unchanged; they keep a thread on the CPU it last ran on, or put
-  it on its waker's, whose node may differ.
+  `resident_cpu`. A fair thread's key is the load, then the busy SMT siblings, then the node; an RT
+  thread's is the rank, then the load, then the busy siblings, then the node. A thread that has
+  never been dispatched reads no node, by whatever path it starts (a `SYS_THREAD_START`, the resume
+  of a suspended start, or the release of a start an address-space hold deferred), since its
+  `resident_cpu` is the 0 it was created with, which would draw every new thread to CPU 0's node.
+  Its first dispatch sets `ThreadControlBlock::dispatched`, which placement reads as a hint. A
+  sticky preferred CPU, the pass, the save-window pin and a synchronous wake come before the scan
+  and are unchanged; they keep a thread on the CPU it last ran on, or put it on its waker's, whose
+  node may differ.
 - **RT push** (§ Load Balancing): among the CPUs the push ranks alike, one of the pushing CPU's
   node, where the thread waits.
 - **Idle pull** (§ Load Balancing): a tie on the heaviest load past the imbalance threshold goes to

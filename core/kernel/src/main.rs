@@ -1732,6 +1732,7 @@ unsafe fn kernel_entry_post_rebase(
                         lent_turn: core::sync::atomic::AtomicU64::new(0),
                         cpu_affinity: sched::AFFINITY_ANY,
                         resident_cpu: 0,
+                        dispatched: core::sync::atomic::AtomicBool::new(false),
                         placement: crate::sched::thread::PlacementCounts::new(),
                         serves_reply_recv: core::sync::atomic::AtomicBool::new(false),
                         run_queue_next: None,

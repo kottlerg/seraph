@@ -3784,6 +3784,7 @@ fn idle_tcb(cpu: usize, stack_top: u64) -> ThreadControlBlock
         lent_turn: core::sync::atomic::AtomicU64::new(0),
         cpu_affinity: cpu as u32,
         resident_cpu: cpu as u32,
+        dispatched: core::sync::atomic::AtomicBool::new(true),
         placement: crate::sched::thread::PlacementCounts::new(),
         serves_reply_recv: core::sync::atomic::AtomicBool::new(false),
         run_queue_next: None,
@@ -9608,32 +9609,7 @@ pub unsafe fn select_target_cpu_excluding(
     exclude: Option<usize>,
 ) -> usize
 {
-    place_wake(&KernelWake { tcb, homed: true }, exclude, WakeHint::None).cpu
-}
-
-/// [`select_target_cpu`] for `SYS_THREAD_START`'s link of `tcb`, whose state
-/// the start read as `read_state`. A thread read `Created` has never run, and
-/// is placed with no NUMA node term, since its `resident_cpu` is the 0 it was created
-/// with rather than the CPU it last ran on, and nothing it touches yet has been
-/// backed where it runs (core/kernel/docs/scheduler.md § NUMA Awareness).
-///
-/// # Safety
-/// As for [`select_target_cpu`].
-#[cfg(not(test))]
-pub unsafe fn select_start_cpu(
-    tcb: *mut ThreadControlBlock,
-    read_state: thread::ThreadState,
-) -> usize
-{
-    place_wake(
-        &KernelWake {
-            tcb,
-            homed: read_state != thread::ThreadState::Created,
-        },
-        None,
-        WakeHint::None,
-    )
-    .cpu
+    place_wake(&KernelWake { tcb }, exclude, WakeHint::None).cpu
 }
 
 /// The placement of a wake whose waker `hint` describes, with `exclude` as
@@ -9656,7 +9632,7 @@ pub unsafe fn select_wake_target(
     hint: WakeHint,
 ) -> WakeTarget
 {
-    place_wake(&KernelWake { tcb, homed: true }, exclude, hint)
+    place_wake(&KernelWake { tcb }, exclude, hint)
 }
 
 /// [`select_wake_target`] for a reply's wake of its caller, the reply to a
@@ -9676,7 +9652,7 @@ pub unsafe fn select_reply_target(
     hint: WakeHint,
 ) -> WakeTarget
 {
-    place_reply_wake(&KernelWake { tcb, homed: true }, exclude, hint)
+    place_reply_wake(&KernelWake { tcb }, exclude, hint)
 }
 
 /// What [`WakeView::waker_can_move`] reads of the waker.
@@ -9781,7 +9757,8 @@ trait WakeView
     fn busy_siblings(&self, cpu: usize) -> u32;
     /// Whether `cpu` lies on another NUMA node than the woken thread's preferred
     /// CPU ([`on_other_node`]): false on a machine of one node, and for a thread
-    /// never dispatched, whose preferred CPU is no home (`select_start_cpu`).
+    /// never dispatched, whose preferred CPU is no home
+    /// (`ThreadControlBlock::dispatched`).
     fn off_node(&self, cpu: usize) -> bool;
     /// Where this CPU's placement scans start (`PerCpuScheduler::wake_cursor`).
     fn wake_cursor(&self) -> usize;
@@ -10135,10 +10112,6 @@ struct KernelWake
     /// The woken thread, valid and initialized (`select_target_cpu`'s
     /// contract).
     tcb: *mut ThreadControlBlock,
-    /// Whether the thread's preferred CPU names its NUMA node: false only for
-    /// its first start (`select_start_cpu`), its `resident_cpu` then being
-    /// the 0 it was created with.
-    homed: bool,
 }
 
 #[cfg(not(test))]
@@ -10283,7 +10256,13 @@ impl WakeView for KernelWake
 
     fn off_node(&self, cpu: usize) -> bool
     {
-        self.homed && on_other_node(self.preferred(), cpu)
+        // SAFETY: tcb is valid; dispatched is read as a placement hint.
+        let dispatched = unsafe {
+            (*self.tcb)
+                .dispatched
+                .load(core::sync::atomic::Ordering::Relaxed)
+        };
+        dispatched && on_other_node(self.preferred(), cpu)
     }
 
     fn wake_cursor(&self) -> usize
@@ -10392,16 +10371,6 @@ fn least_loaded_cpu<L: Ord + Copy>(
 /// Test stub for `select_target_cpu` (always returns CPU 0).
 #[cfg(test)]
 pub unsafe fn select_target_cpu(_tcb: *mut ThreadControlBlock) -> usize
-{
-    0
-}
-
-/// Test stub for `select_start_cpu` (always returns CPU 0).
-#[cfg(test)]
-pub unsafe fn select_start_cpu(
-    _tcb: *mut ThreadControlBlock,
-    _read_state: thread::ThreadState,
-) -> usize
 {
     0
 }
@@ -11023,6 +10992,9 @@ unsafe fn mark_dispatched(
         );
         (*tcb).state = ThreadState::Running;
         (*tcb).resident_cpu = cpu as u32;
+        (*tcb)
+            .dispatched
+            .store(true, core::sync::atomic::Ordering::Relaxed);
         // The level its slice is measured by (`timer_tick` may not read
         // `priority` without this sched_lock).
         sched.set_current_level((*tcb).priority);
@@ -13148,6 +13120,12 @@ pub unsafe fn enter() -> !
     sched.set_current_level(init_level);
     // SAFETY: as for the priority read above.
     unsafe { (*tcb).state = thread::ThreadState::Running };
+    // SAFETY: as for the priority read above.
+    unsafe {
+        (*tcb)
+            .dispatched
+            .store(true, core::sync::atomic::Ordering::Relaxed)
+    };
     // SAFETY: as for the priority read above; this function holds the only
     // reference to the init TCB until it enters user mode.
     let init_tcb = unsafe { &mut *tcb };
@@ -15328,8 +15306,8 @@ mod placement_tests
     // The defect caught: a fair or an RT wake sent to an idle CPU of another
     // NUMA node than its preferred CPU's while one of that node idles too (the
     // first read, the node-blind tie), or a thread kept queued on its node
-    // while another node's CPU idles (the node made a cost), or a first start
-    // drawn to node 0 by the `resident_cpu` of 0 a new thread is created with.
+    // while another node's CPU idles (the node made a cost), or a thread never
+    // dispatched drawn to node 0 by the `resident_cpu` of 0 it is created with.
     #[test]
     fn a_wake_goes_to_an_idle_cpu_of_its_node_when_one_is_as_good()
     {
@@ -15342,9 +15320,9 @@ mod placement_tests
         // Its node has no idle CPU: an idle CPU of the other node takes it.
         fair.loads = vec![0, 0, 1, 1];
         assert_eq!(fair.place(None, WakeHint::None), 0);
-        // A first start has no node.
+        // A thread never dispatched has no node.
         fair.loads = vec![0, 0, 0, 1];
-        fair.homed = false;
+        fair.dispatched = false;
         assert_eq!(fair.place(None, WakeHint::None), 0);
 
         let mut rt = Wake::new(4, 3, 0);
@@ -15391,9 +15369,9 @@ mod placement_tests
         cpu_reads: core::cell::Cell<usize>,
         /// Each CPU's NUMA node.
         nodes: Vec<u32>,
-        /// Whether the preferred CPU names the thread's node (`KernelWake`'s
-        /// `homed`).
-        homed: bool,
+        /// Whether the thread has been dispatched, so that its preferred CPU
+        /// names its node (`ThreadControlBlock::dispatched`).
+        dispatched: bool,
     }
 
     impl Wake
@@ -15423,7 +15401,7 @@ mod placement_tests
                 cursor_stores: core::cell::Cell::new(0),
                 cpu_reads: core::cell::Cell::new(0),
                 nodes: vec![0; cpus],
-                homed: true,
+                dispatched: true,
             }
         }
 
@@ -15500,7 +15478,7 @@ mod placement_tests
         fn off_node(&self, cpu: usize) -> bool
         {
             let home = self.nodes.get(self.preferred);
-            self.homed && home.is_some() && self.nodes.get(cpu) != home
+            self.dispatched && home.is_some() && self.nodes.get(cpu) != home
         }
         fn wake_cursor(&self) -> usize
         {

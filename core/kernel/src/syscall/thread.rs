@@ -315,11 +315,8 @@ pub fn sys_thread_start(tf: UserFrame) -> Result<u64, SyscallError>
     // The link is made only if this commit is still current: a concurrent
     // stop (and any restart, which links the thread itself) may have
     // superseded it, and the start then took effect and was stopped.
-    // A target that was `Created` at the read above has never run, so its
-    // `resident_cpu` names no NUMA node it has used: the placement reads none
-    // (`select_start_cpu`). The read is a hint, as every placement read is.
     // SAFETY: target_tcb is a valid, initialized TCB, pinned by `thread_slot`.
-    let target_cpu = unsafe { crate::sched::select_start_cpu(target_tcb, state) };
+    let target_cpu = unsafe { crate::sched::select_target_cpu(target_tcb) };
     // SAFETY: target_tcb is valid and pinned; Ready at `start_seq` it is
     // neither live nor linked on any CPU (the commit drained it); target_cpu comes from
     // select_target_cpu, so it is an initialised CPU; no run-queue lock is

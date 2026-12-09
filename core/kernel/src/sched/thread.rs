@@ -937,6 +937,16 @@ pub struct ThreadControlBlock
     /// holds.
     pub resident_cpu: u32,
 
+    /// Whether the thread has been dispatched: false from its creation until
+    /// its first dispatch, which stores true (`mark_dispatched`, and
+    /// `sched::enter` for init's first run) under
+    /// [`sched_lock`](Self::sched_lock), and never cleared. Until then
+    /// [`resident_cpu`](Self::resident_cpu) names no CPU the thread ran on, so
+    /// placement reads no NUMA node for it, by whatever path it starts
+    /// (core/kernel/docs/scheduler.md § NUMA Awareness). Read Relaxed without
+    /// a lock, as a placement hint.
+    pub dispatched: core::sync::atomic::AtomicBool,
+
     /// How wakes and the load balancer placed this thread
     /// ([`PlacementCounts`]). Each counter of a link is written under
     /// [`sched_lock`](Self::sched_lock), the synchronous wake rule's two by an

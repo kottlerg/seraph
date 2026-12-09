@@ -16,8 +16,9 @@
 //! class ([`node`]), each ordered by page count, so a selection within a
 //! class finds the smallest run that covers a request (best fit) and the
 //! largest run in one descent each, `O(log P)` steps however many runs share
-//! a size; each class's smallest run is also kept, so a request it covers,
-//! every one-page request among them, takes it with no descent. A node-blind
+//! a size; each class's first run at or above each of [`MARKS`] pages is also
+//! kept, so a request one of them covers, every one-page and every
+//! whole-chunk request among them, takes its run with no descent. A node-blind
 //! selection takes the best of the classes' bests, one descent on a pool of
 //! one node, which files every run in class 0. The
 //! address tree holds runs of every class, and a run merges only with a
@@ -135,13 +136,32 @@ const _: () = assert!(CLASSES as u64 == CLASS_MASK + 1);
 
 /// The size trees: one for each node class below [`MAX_NODES`] and one for
 /// [`NODE_NONE`], the classes a run is filed under ([`FreePool::class_of`]
-/// holds every class to [`NODE_NONE`] at most). [`FreePool`] keeps two words
-/// for each, its root and its smallest run, so the pair costs the pool what
-/// one root for each value of the class bits would.
+/// holds every class to [`NODE_NONE`] at most). [`FreePool`] keeps a word
+/// for each, its root, and one for each of [`MARKS`], its first run there.
 const SIZE_TREES: usize = NODE_NONE as usize + 1;
 
-// Two words for each size tree fit in the space of one for each class value.
-const _: () = assert!(2 * SIZE_TREES <= CLASSES + 2);
+/// The page counts at which [`FreePool`] keeps each size tree's first run,
+/// ascending: one page, so its smallest run, which covers every one-page
+/// request; one chunk, so the best fit of a whole-chunk request; and one
+/// chunk less a page past that, the least run that holds a chunk from a
+/// 64 KiB-aligned physical address wherever it starts, which a whole-chunk
+/// request takes when its best fit holds no such chunk
+/// ([`FreePool::take_contiguous`]). A selection, a split's remainder and a
+/// returned run reach these sizes in every boot
+/// (services/memmgr/docs/memory-pool.md § Free-Pool Data Structure).
+const MARKS: [u64; 3] = [
+    1,
+    DEMAND_CHUNK_PAGES as u64,
+    2 * DEMAND_CHUNK_PAGES as u64 - 1,
+];
+
+/// A word for each size tree, every one [`NODE_NULL`]: an empty pool's roots,
+/// and its first runs at each mark. A constant, so [`FreePool::new`] writes
+/// each array into the pool it returns rather than into a frame of its own.
+const NO_RUNS: [NodeIdx; SIZE_TREES] = [NODE_NULL; SIZE_TREES];
+
+/// [`NO_RUNS`] at each mark: an empty pool's first runs.
+const NO_FIRSTS: [[NodeIdx; SIZE_TREES]; MARKS.len()] = [NO_RUNS; MARKS.len()];
 
 // Every page count a run's bytes can have fits below the levels.
 const _: () = assert!(u64::MAX / PAGE_SIZE <= PAGES_MASK);
@@ -341,13 +361,17 @@ pub struct FreePool
     /// The roots of the size trees, indexed by node class ([`node_class`],
     /// [`SIZE_TREES`]), [`NODE_NULL`] for a class with no run.
     sizes: [NodeIdx; SIZE_TREES],
-    /// The smallest run of each size tree, indexed as `sizes`: the tree's
-    /// leftmost node, the lowest slot among the runs of its least page count,
-    /// [`NODE_NULL`] for a class with no run. A selection the smallest run
-    /// covers, every one-page selection among them, takes it with no descent
-    /// ([`FreePool::covering_in`]), so its steps do not follow the tree's
-    /// shape, which the order of every earlier link and unlink sets.
-    smallest: [NodeIdx; SIZE_TREES],
+    /// The first run at or above each of [`MARKS`] pages in each size tree,
+    /// indexed by mark, then as `sizes`: the node of least (page count,
+    /// slot) among the tree's runs of at least that many pages, so at the
+    /// first mark the tree's leftmost node, its smallest run; [`NODE_NULL`]
+    /// for none. A selection one of them covers, every one-page and every
+    /// whole-chunk selection among them, takes it with no descent
+    /// ([`FreePool::covering_in`]), and a split's remainder that stays at or
+    /// above its mark keeps its place with no walk ([`FreePool::refile`]), so
+    /// their steps do not follow the tree's shape, which the order of every
+    /// earlier link and unlink sets.
+    firsts: [[NodeIdx; SIZE_TREES]; MARKS.len()],
     /// The kernel's `memory_merge`: `merge(parent, tail)` folds the run of
     /// cap `tail`, which starts where the run of cap `parent` ends, into
     /// `parent`, and returns whether it did. Every run that joins the pool is
@@ -487,8 +511,8 @@ impl FreePool
     {
         Self {
             root: NODE_NULL,
-            sizes: [NODE_NULL; SIZE_TREES],
-            smallest: [NODE_NULL; SIZE_TREES],
+            sizes: NO_RUNS,
+            firsts: NO_FIRSTS,
             merge,
             free_pages: AtomicU64::new(0),
             runs: AtomicU64::new(0),
@@ -738,51 +762,65 @@ impl FreePool
         }
     }
 
-    /// The smallest run of class `class`'s size tree, its leftmost node,
-    /// [`NODE_NULL`] when it holds no run.
-    fn smallest_of(&self, class: u16) -> NodeIdx
+    /// The first run at or above mark `mark` ([`MARKS`]) of class `class`'s
+    /// size tree, [`NODE_NULL`] when it holds no run of that many pages.
+    fn first_of(&self, mark: usize, class: u16) -> NodeIdx
     {
-        self.smallest
-            .get(usize::from(class))
+        self.firsts
+            .get(mark)
+            .and_then(|firsts| firsts.get(usize::from(class)))
             .copied()
             .unwrap_or(NODE_NULL)
     }
 
-    /// Make `idx` the smallest run of class `class`'s size tree.
-    fn set_smallest(&mut self, class: u16, idx: NodeIdx)
+    /// Make `idx` the first run at or above mark `mark` of class `class`'s
+    /// size tree.
+    fn set_first(&mut self, mark: usize, class: u16, idx: NodeIdx)
     {
-        if let Some(s) = self.smallest.get_mut(usize::from(class))
+        if let Some(first) = self
+            .firsts
+            .get_mut(mark)
+            .and_then(|firsts| firsts.get_mut(usize::from(class)))
         {
-            *s = idx;
+            *first = idx;
         }
     }
 
-    /// Note `idx`, just linked into class `class`'s size tree, as the tree's
-    /// smallest run when it orders (page count, then slot) before the one
-    /// noted, or none is: no step of the tree.
+    /// Note `idx`, just linked into class `class`'s size tree or grown in
+    /// place there, as the first run at or above each mark its page count
+    /// reaches when it orders (page count, then slot) before the one noted
+    /// there, or none is: no step of the tree.
     fn note_linked<S: SlotStore>(&mut self, arena: &Arena<S>, class: u16, idx: NodeIdx)
     {
         let key = |at: NodeIdx| aa::read::<BySize, S>(arena, at).map(|(n, _, _)| (n.key(), at));
-        let first = match (key(idx), key(self.smallest_of(class)))
+        let Some(new) = key(idx)
+        else
         {
-            (Some(new), Some(noted)) => new < noted,
-            (Some(_), None) => true,
-            (None, _) => false,
+            return;
         };
-        if first
+        for (mark, &least) in MARKS.iter().enumerate()
         {
-            self.set_smallest(class, idx);
+            // The marks ascend, so a run below one is below every later one.
+            if new.0 < least
+            {
+                break;
+            }
+            if key(self.first_of(mark, class)).is_none_or(|noted| new < noted)
+            {
+                self.set_first(mark, class, idx);
+            }
         }
     }
 
-    /// Read class `class`'s smallest run again from its size tree, after the
-    /// one noted left it or moved in it: the end of the tree's left spine,
-    /// one descent.
-    fn reread_smallest<S: SlotStore>(&mut self, arena: &Arena<S>, class: u16)
+    /// Read the first run at or above mark `mark` of class `class`'s size
+    /// tree again, after the one noted left the tree, moved in it, or fell
+    /// below the mark: one descent.
+    fn reread_first<S: SlotStore>(&mut self, arena: &Arena<S>, mark: usize, class: u16)
     {
+        let least = MARKS.get(mark).copied().unwrap_or(u64::MAX);
         let first =
-            aa::at_or_above::<BySize, S>(arena, self.sizes_of(class), 0).unwrap_or(NODE_NULL);
-        self.set_smallest(class, first);
+            aa::at_or_above::<BySize, S>(arena, self.sizes_of(class), least).unwrap_or(NODE_NULL);
+        self.set_first(mark, class, first);
     }
 
     /// Descend the address tree to where a node of `phys_base` and slot `idx`
@@ -917,9 +955,12 @@ impl FreePool
         self.root = aa::remove::<ByAddress, S>(arena, self.root, idx);
         let root = aa::remove::<BySize, S>(arena, self.sizes_of(p.class()), idx);
         self.set_sizes(p.class(), root);
-        if idx == self.smallest_of(p.class())
+        for mark in 0..MARKS.len()
         {
-            self.reread_smallest(arena, p.class());
+            if idx == self.first_of(mark, p.class())
+            {
+                self.reread_first(arena, mark, p.class());
+            }
         }
         let pages = p.run().page_count;
         // `p` was a filed run, so both counters include it.
@@ -936,7 +977,10 @@ impl FreePool
     /// they came from. In the size tree the node keeps its place when its new
     /// key still lies between its in-order neighbours' (a split's remainder
     /// still above every smaller run of its class, the usual case), and is
-    /// taken out and linked again otherwise. Leaves the totals to the caller.
+    /// taken out and linked again otherwise. A remainder of the first run at
+    /// or above a mark ([`MARKS`]) that stays at or above it keeps its place
+    /// with no walk, since every run below it holds fewer pages than the mark.
+    /// Leaves the totals to the caller.
     fn refile<S: SlotStore>(&mut self, arena: &mut Arena<S>, idx: NodeIdx, run: FreeRun)
     {
         let Some(p) = pooled_of(arena, idx)
@@ -946,12 +990,18 @@ impl FreePool
         };
         let key = (run.page_count, idx);
         let class = p.class();
+        let grew = run.page_count > p.run().page_count;
         let stays = match run.page_count.cmp(&p.run().page_count)
         {
             core::cmp::Ordering::Equal => true,
-            core::cmp::Ordering::Less => self
-                .size_neighbour(arena, class, idx, Side::Left)
-                .is_none_or(|below| below < key),
+            core::cmp::Ordering::Less =>
+            {
+                MARKS.iter().enumerate().any(|(mark, &least)| {
+                    run.page_count >= least && idx == self.first_of(mark, class)
+                }) || self
+                    .size_neighbour(arena, class, idx, Side::Left)
+                    .is_none_or(|below| below < key)
+            }
             core::cmp::Ordering::Greater => self
                 .size_neighbour(arena, class, idx, Side::Right)
                 .is_none_or(|above| key < above),
@@ -959,19 +1009,26 @@ impl FreePool
         if stays
         {
             update(arena, idx, |q| q.set_run(run));
-            return;
-        }
-        let root = aa::remove::<BySize, S>(arena, self.sizes_of(class), idx);
-        update(arena, idx, |q| q.set_run(run));
-        let root = aa::insert::<BySize, S>(arena, root, idx);
-        self.set_sizes(class, root);
-        // The smallest run moved may no longer be the smallest; any other
-        // is the smallest now only when it orders before the one noted.
-        if idx == self.smallest_of(class)
-        {
-            self.reread_smallest(arena, class);
         }
         else
+        {
+            let root = aa::remove::<BySize, S>(arena, self.sizes_of(class), idx);
+            update(arena, idx, |q| q.set_run(run));
+            let root = aa::insert::<BySize, S>(arena, root, idx);
+            self.set_sizes(class, root);
+        }
+        // A first run that moved, or fell below its mark, may no longer be
+        // the first there. Any other run becomes the first at a mark only by
+        // moving or growing to order before the one noted: one that shrank in
+        // place still orders after the first at every mark it reaches.
+        for (mark, &least) in MARKS.iter().enumerate()
+        {
+            if idx == self.first_of(mark, class) && (!stays || run.page_count < least)
+            {
+                self.reread_first(arena, mark, class);
+            }
+        }
+        if !stays || grew
         {
             self.note_linked(arena, class, idx);
         }
@@ -981,9 +1038,7 @@ impl FreePool
     /// class `class`'s size tree on `side`: the one below for
     /// [`Side::Left`], above for [`Side::Right`]; `None` when there is none.
     /// The nearest node of `idx`'s own subtree on that side when it has one,
-    /// else the nearest ancestor on that side; `O(log P)` slots either way,
-    /// but none for the class's smallest run on [`Side::Left`], which has no
-    /// run below it.
+    /// else the nearest ancestor on that side; `O(log P)` slots either way.
     fn size_neighbour<S: SlotStore>(
         &self,
         arena: &Arena<S>,
@@ -992,11 +1047,6 @@ impl FreePool
         side: Side,
     ) -> Option<(u64, NodeIdx)>
     {
-        // The smallest run has none below it, and its tree is not walked.
-        if side == Side::Left && idx == self.smallest_of(class)
-        {
-            return None;
-        }
         let (n, left, right) = aa::read::<BySize, S>(arena, idx)?;
         let mut at = match side
         {
@@ -1052,8 +1102,9 @@ impl FreePool
     /// descent of class 0's size tree on a pool of one node, and on a pool of
     /// more one descent of each class's up to [`FreePool::top_class`] and of
     /// [`NODE_NONE`]'s, at most [`MAX_NODES`] and one, each `O(log P)` slots
-    /// however many runs share a size, and one slot where the class's smallest
-    /// run covers `want` ([`FreePool::covering_in`]). The run is the one a
+    /// however many runs share a size, and one slot where the class's first
+    /// run at the mark at or below `want` covers it ([`FreePool::covering_in`]),
+    /// as it does every one-page and every whole-chunk request. The run is the one a
     /// size tree of every run would give. `None` when no run covers `want`.
     #[must_use]
     // `select` calls it on every selection, a demand fault's included, and
@@ -1079,9 +1130,11 @@ impl FreePool
 
     /// The smallest run of class `class` covering at least `want` pages
     /// (best fit within one node), the one in the lowest slot among runs of
-    /// one size: the class's smallest run, read with no descent, when it covers
-    /// `want`, as it does every one-page request, else one descent of the
-    /// class's size tree. `None` when no run of the class covers `want`.
+    /// one size: the class's first run at the highest of [`MARKS`] at or below
+    /// `want`, read with no descent, when it covers `want`, as the smallest
+    /// run does every one-page request and the first run at a chunk every
+    /// whole-chunk one; else one descent of the class's size tree. `None` when
+    /// no run of the class covers `want`.
     #[must_use]
     pub fn covering_in<S: SlotStore>(
         &self,
@@ -1090,13 +1143,14 @@ impl FreePool
         want: u64,
     ) -> Option<NodeIdx>
     {
-        // The smallest run is the best fit whenever it covers `want`, as it
-        // does every one-page request: one slot read, whatever the tree's
-        // shape.
-        let smallest = self.smallest_of(class);
-        if aa::read::<BySize, S>(arena, smallest).is_some_and(|(n, _, _)| n.key() >= want)
+        // Every run of at least `want` pages is at or above the mark, so the
+        // first run there is the best fit whenever it covers `want`: one slot
+        // read, whatever the tree's shape.
+        let mark = MARKS.iter().rposition(|&least| least <= want).unwrap_or(0);
+        let first = self.first_of(mark, class);
+        if aa::read::<BySize, S>(arena, first).is_some_and(|(n, _, _)| n.key() >= want)
         {
-            return Some(smallest);
+            return Some(first);
         }
         aa::at_or_above::<BySize, S>(arena, self.sizes_of(class), want)
     }
@@ -1213,8 +1267,9 @@ impl FreePool
     /// [`FreePool::covering_in`]), at a [`crate::CHUNK_BYTES`]-aligned
     /// physical address when `want` is a whole number of chunks: from
     /// `first` when it holds such a stretch, else from the run `wider`
-    /// finds for `want` and one chunk less a page, which always holds one,
-    /// at most one more descent. The kernel maps an aligned chunk as one
+    /// finds for `want` and one chunk less a page, which always holds one:
+    /// for a one-chunk request the pool's first run at that mark ([`MARKS`]),
+    /// with no descent, and at most one more descent for a larger one. The kernel maps an aligned chunk as one
     /// translation where the architecture has one (a riscv64 Svnapot group),
     /// and every such grant then takes that one path, whatever the pool's
     /// layout (services/memmgr/docs/memory-pool.md § Free-Pool Data Structure). The pages
@@ -2355,8 +2410,8 @@ mod tests
     /// Check every invariant of the pool: each tree keeps the AA rules, its
     /// order and its height bound; the address tree's runs are disjoint, and
     /// no two adjacent runs of one node class are a pair `merges` accepts;
-    /// the two trees hold the same runs; each class's smallest run is its size
-    /// tree's leftmost; the totals match the runs.
+    /// the two trees hold the same runs; each class's first run at each mark
+    /// is its size tree's first of that many pages; the totals match the runs.
     fn check<S: SlotStore>(pool: &FreePool, a: &Arena<S>, merges: fn(u64, u64) -> bool)
     {
         let nodes = tree::<ByAddress, S>(a, pool.root);
@@ -2380,21 +2435,25 @@ mod tests
                 runs.iter().all(|(_, p)| usize::from(p.class()) == class),
                 "class {class}'s size tree holds a run of another class"
             );
-            assert_eq!(
-                pool.smallest[class],
-                runs.first().map_or(NODE_NULL, |(idx, _)| *idx),
-                "class {class}'s smallest run is not its size tree's leftmost"
-            );
-            // The smallest run's shortcut gives what the descent gives, at
-            // the sizes on each side of it.
-            let least = runs.first().map_or(1, |(_, p)| p.run().page_count);
-            for want in [1, least, least + 1]
+            for (mark, &least) in MARKS.iter().enumerate()
             {
+                let first = runs.iter().find(|(_, p)| p.run().page_count >= least);
                 assert_eq!(
-                    pool.covering_in(a, u16::try_from(class).unwrap(), want),
-                    aa::at_or_above::<BySize, S>(a, root, want),
-                    "class {class}'s best fit for {want} is not the descent's"
+                    pool.firsts[mark][class],
+                    first.map_or(NODE_NULL, |(idx, _)| *idx),
+                    "class {class}'s first run at {least} pages is not its size tree's"
                 );
+                // The first run's shortcut gives what the descent gives, at
+                // the sizes on each side of the mark and of the run.
+                let pages = first.map_or(least, |(_, p)| p.run().page_count);
+                for want in [least - 1, least, least + 1, pages, pages + 1]
+                {
+                    assert_eq!(
+                        pool.covering_in(a, u16::try_from(class).unwrap(), want),
+                        aa::at_or_above::<BySize, S>(a, root, want),
+                        "class {class}'s best fit for {want} is not the descent's"
+                    );
+                }
             }
             sized.extend(runs);
         }
@@ -2914,25 +2973,99 @@ mod tests
         }
     }
 
-    // Defect caught: a smallest run left stale by a link, an unlink or a
-    // refile (a run leaving whole, a split remainder or a merged run that
-    // moves in its size tree, a tie of page counts broken by slot, a class
-    // emptied and filled again), for some order of the steps; `check` holds
-    // the noted run to the tree's leftmost after each.
+    /// The slots a whole-chunk selection touches in a pool of `n` runs of 2
+    /// pages and `n` of 64 pages at 64 KiB-aligned bases, none adjacent to
+    /// another, returned in `order` of base, and with `unaligned` a run of
+    /// 20 pages whose first 64 KiB-aligned address lies 15 pages in: the best
+    /// fit, which holds no aligned chunk, so the chunk comes from a 64-page
+    /// run. The two orders leave the size tree in different shapes.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "`unaligned` is data: whether the pool holds the unaligned best fit"
+    )]
+    fn whole_chunk_cost(n: u64, order: Order, unaligned: bool) -> u64
+    {
+        let mut a = Arena::new(CountingStore::default());
+        for _ in 0..=(2 * n + 2) / SLOTS_PER_PAGE
+        {
+            // SAFETY: VecStore grows on write.
+            unsafe { a.add_page() };
+        }
+        let mut pool = FreePool::new(refuse);
+        for i in 0..n
+        {
+            let i = match order
+            {
+                Order::Ascending => i,
+                Order::Descending => n - 1 - i,
+            };
+            pool.push(&mut a, run(2 * i, 2, i * 0x20_0000)).unwrap();
+            pool.push(&mut a, run(2 * i + 1, 64, i * 0x20_0000 + 0x10_0000))
+                .unwrap();
+        }
+        if unaligned
+        {
+            pool.push(&mut a, run(2 * n, 20, n * 0x20_0000 + 0x1000))
+                .unwrap();
+        }
+        a.store().touched.set(0);
+        let g = pool
+            .select(&mut a, 16, Fit::Contiguous, |cap, _| Some(cap + 4 * n))
+            .unwrap();
+        let touched = a.store().touched.get();
+        assert_eq!(g.count, 1);
+        assert!(g.entries[0].2.is_multiple_of(crate::CHUNK_BYTES));
+        check(&pool, &a, refuse);
+        touched
+    }
+
+    // Defect caught: a whole-chunk selection whose steps follow the size
+    // tree's depth (its best-fit descent, the wider descent when the best fit
+    // holds no aligned chunk, and its remainder's neighbour walk), which the
+    // order of every earlier link and unlink sets, so the cost of a one-chunk
+    // grant differs between two pools of one content.
     #[test]
-    fn every_order_of_links_takes_and_merges_keeps_each_class_s_smallest_run()
+    fn a_whole_chunk_selection_touches_the_same_slots_whatever_the_tree()
+    {
+        for unaligned in [false, true]
+        {
+            let base = whole_chunk_cost(4, Order::Ascending, unaligned);
+            for k in 2..=11u64
+            {
+                for order in [Order::Ascending, Order::Descending]
+                {
+                    assert_eq!(
+                        whole_chunk_cost(1 << k, order, unaligned),
+                        base,
+                        "2^{k} runs, {order:?}, unaligned {unaligned}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Defect caught: a first run at a mark left stale by a link, an unlink or
+    // a refile (a run leaving whole, a split remainder or a merged run that
+    // moves in its size tree or crosses a mark, a tie of page counts broken
+    // by slot, a class emptied and filled again), for some order of the
+    // steps; `check` holds each noted run to the tree's first of that many
+    // pages after each.
+    #[test]
+    fn every_order_of_links_takes_and_merges_keeps_each_class_s_first_runs()
     {
         // Caps below 10 on node 0, the rest on node 1. Runs 0 and 1 are
-        // adjacent and of one cap group, so they merge; every other run lies
-        // apart; sizes repeat across and within classes.
+        // adjacent and of one cap group, so they merge, reaching a chunk;
+        // every other run lies apart; sizes repeat across and within classes
+        // and lie on each side of each mark. Run 2's first 64 KiB-aligned
+        // address lies 8 pages in, so a chunk taken from it splits those off.
         let at = |i: usize| match i
         {
-            0 => run(1, 2, 0x1000),
-            1 => run(2, 1, 0x3000),
-            2 => run(3, 2, 0x10_0000),
-            3 => run(14, 1, 0x20_0000),
+            0 => run(1, 15, 0x1000),
+            1 => run(2, 1, 0x10000),
+            2 => run(3, 31, 0x10_8000),
+            3 => run(14, 16, 0x20_0000),
             4 => run(15, 1, 0x30_0000),
-            _ => run(16, 3, 0x40_0000),
+            _ => run(16, 32, 0x40_0000),
         };
         for order in orders(6)
         {
@@ -2944,18 +3077,21 @@ mod tests
                 pool.push(&mut a, at(i)).unwrap();
                 check(&pool, &a, same_group);
             }
-            // Take one page off whatever is smallest until the pool is
-            // empty: splits whose remainders move, runs leaving whole, and
-            // each class emptied in turn.
+            // Take one page off whatever is smallest, then a chunk, in turn,
+            // until the pool is empty: splits whose remainders move or cross
+            // a mark, chunks carved past an unaligned head, runs leaving
+            // whole, and each class emptied in turn.
             let mut next_cap = 100;
+            let mut want = 1;
             while pool.run_count() > 0
             {
-                pool.select(&mut a, 1, Fit::Contiguous, |_, _| {
+                pool.select(&mut a, want, Fit::UpTo, |_, _| {
                     next_cap += 1;
                     Some(next_cap)
                 })
                 .unwrap();
                 check(&pool, &a, same_group);
+                want = 17 - want;
             }
             // Filled again, in the reverse order.
             for &i in order.iter().rev()

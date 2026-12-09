@@ -110,29 +110,36 @@ the one size tree, as on a machine without classes. Each class has a size tree
 of its own, so one descent finds a class's best fit or its largest run, the
 search a refill makes ([Per-CPU caches](#per-cpu-caches)); the address tree
 holds every class's runs, and a run merges only with a neighbour of its own
-class ([Coalescing](#coalescing)). The pool holds two words for each size tree,
-one for each node class and one for the none class (257): its root and its
-smallest run, the tree's leftmost node, so 4112 B in all.
+class ([Coalescing](#coalescing)). The pool holds four words for each size tree,
+one for each node class and one for the none class (257): its root and its first
+runs at three marks (below), so 8224 B in all.
 
-**Smallest run.** A size tree's smallest run is kept as runs join and leave it:
-a run linked into the tree becomes it when it orders before it (page count, then
-slot), with no step of the tree; when it leaves the tree, or moves in it as a
-merge or a split's remainder is linked again, the end of the tree's left spine
-is read again, one descent. A best fit the smallest run covers, every one-page
-request among them, takes it with no descent, and a split remainder of it needs
-no walk to find the run below it, since there is none. So a one-page demand
-fault, whose window is one page in a sparse region (§ Demand faults), takes the
-same steps however the tree is shaped while the smallest run holds more than one
-page, the case of almost every such fault; a descent's length follows the order
-of every earlier join and leave, which the order of host-timed events sets. A
-smallest run of one page is taken whole: it leaves the address tree and its size
-tree, and the new smallest run is read, each step `O(log P)` and as long as the
-trees are deep.
+**First runs.** A size tree's first run at each of three marks is kept as runs join and leave it:
+the run of least page count, then slot, among those of at least the mark's pages. The marks are
+one page, so the first run there is the tree's smallest, its leftmost node; one chunk
+(`DEMAND_CHUNK_PAGES`, 16 pages); and one chunk less a page past a chunk (31 pages), the least run
+that holds a chunk from a 64 KiB-aligned address wherever it starts (Chunk alignment, below). A run
+linked into the tree, or grown in place by a merge, becomes the first at each mark it reaches when
+it orders before the one kept there, with no step of the tree; when a first run leaves the tree,
+moves in it as a merge or a split's remainder is linked again, or falls below its mark, the first
+run at that mark is read again, one descent. A best fit of `N` pages is the first run at the
+highest mark at or below `N` whenever that run covers `N`, since every run that covers `N` is at
+or above that mark: every one-page request takes the smallest run, and every one-chunk request the
+first run at a chunk, with no descent. A split's remainder of a first run that stays at or above
+its mark keeps its place in the tree with no walk to find the run below it, since every run below
+holds fewer pages than the mark. So a one-page demand fault, whose window is one page in a sparse
+region (§ Demand faults), and a one-chunk grant take the same steps however the tree is shaped
+while the run they take stays at or above its mark, the case of almost every such request; a
+descent's length follows the order of every earlier join and leave, which the order of host-timed
+events sets. A run taken whole, a remainder that falls below its mark, and the pages split off
+below a chunk's aligned address, which go back to the pool, each take steps of `O(log P)` and as
+long as the trees are deep: the run leaves or moves in the trees and the first run at its mark is
+read again, or the pages join the pool.
 
 Selection descends the size trees and never walks the pool. A node-blind selection, every one but a
 demand fault's, takes no account of nodes: it finds the run one size tree of every run, ordered by
 page count alone, would give, with one descent of class 0's tree on a machine of one node (none
-for a best fit its smallest run covers), and on a machine of more one descent of each node class's
+for a best fit a first run covers, above), and on a machine of more one descent of each node class's
 tree up to the highest node class filed and of the none class's, at most `MAX_NODES` and one:
 
 - **Best fit.** A run covering at least `N` pages serves a
@@ -145,9 +152,10 @@ tree up to the highest node class filed and of the none class's, at most `MAX_NO
 - **Chunk alignment.** A best-fit request of a whole number of chunks (`DEMAND_CHUNK_PAGES`, 16
   pages) is carved from a 64 KiB-aligned physical address: in the best-fit run when it holds the
   request past that address, else in the run best fit finds for the request and one chunk less a
-  page, which holds it wherever it starts, at most one more descent. The pages below that address
-  are split off and go back to the pool. Such a chunk is congruent with a 64 KiB-aligned virtual
-  address, which on RISC-V the kernel maps as one Svnapot group in one step
+  page, which holds it wherever it starts: for a one-chunk request the first run at that mark
+  (First runs, above), with no descent, and for a larger one at most one more descent. The pages
+  below that address are split off and go back to the pool. Such a chunk is congruent with a
+  64 KiB-aligned virtual address, which on RISC-V the kernel maps as one Svnapot group in one step
   ([core/kernel/docs/memory-internals.md](../../../core/kernel/docs/memory-internals.md) § NAPOT
   Contiguity (RISC-V)), so every such grant takes that one path whatever the pool's layout. With no
   such run, or no free arena slot for the split-off pages, the request is carved at the best-fit

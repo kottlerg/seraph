@@ -434,6 +434,47 @@ fn second_cpus(nodes: u64) -> Vec<u64>
         .collect()
 }
 
+/// Check that every page of the unpinned regions `unpinned` of the process
+/// `process` is resident, and at least 7/8 of them on the node the fixture
+/// reported for each chunk.
+fn check_unpinned(authority: u64, process: u64, unpinned: &[(u64, u64, Vec<u64>)])
+{
+    let mut unpinned_resident = 0u64;
+    let mut unpinned_on_node = 0u64;
+    let mut unpinned_chunks = 0usize;
+    let mut unpinned_pages = 0u64;
+    for (unpinned_base, unpinned_len, unpinned_nodes) in unpinned
+    {
+        for (index, &node) in (0u64..).zip(unpinned_nodes)
+        {
+            let chunk = Region {
+                cpu: u64::MAX,
+                base: unpinned_base.saturating_add(index.saturating_mul(CHUNK_LEN)),
+                len: CHUNK_LEN,
+            };
+            let (resident, on_node) = count_region(authority, process, &chunk, node);
+            unpinned_resident = unpinned_resident.saturating_add(resident);
+            unpinned_on_node = unpinned_on_node.saturating_add(on_node);
+        }
+        unpinned_chunks = unpinned_chunks.saturating_add(unpinned_nodes.len());
+        unpinned_pages = unpinned_pages.saturating_add(unpinned_len / PAGE_SIZE);
+    }
+    std::os::seraph::log!(
+        "numa refill unpinned chunks={unpinned_chunks} resident={unpinned_resident} \
+         on_node={unpinned_on_node}"
+    );
+    assert_eq!(
+        unpinned_resident, unpinned_pages,
+        "{PHASE}: unpinned: resident {unpinned_resident} of {unpinned_pages} pages (on_node \
+         {unpinned_on_node})"
+    );
+    assert!(
+        unpinned_on_node.saturating_mul(8) >= unpinned_resident.saturating_mul(7),
+        "{PHASE}: unpinned: on_node {unpinned_on_node} of resident {unpinned_resident} pages, \
+         under 7/8"
+    );
+}
+
 fn numa_refill_phase(caps: &Caps)
 {
     let nodes = syscall::node_count().unwrap_or_else(|e| panic!("{PHASE}: node_count: {e}"));
@@ -490,40 +531,7 @@ fn numa_refill_phase(caps: &Caps)
         );
     }
 
-    let mut unpinned_resident = 0u64;
-    let mut unpinned_on_node = 0u64;
-    let mut unpinned_chunks = 0usize;
-    let mut unpinned_pages = 0u64;
-    for (unpinned_base, unpinned_len, unpinned_nodes) in &unpinned
-    {
-        for (index, &node) in (0u64..).zip(unpinned_nodes)
-        {
-            let chunk = Region {
-                cpu: u64::MAX,
-                base: unpinned_base.saturating_add(index.saturating_mul(CHUNK_LEN)),
-                len: CHUNK_LEN,
-            };
-            let (resident, on_node) = count_region(authority, process, &chunk, node);
-            unpinned_resident = unpinned_resident.saturating_add(resident);
-            unpinned_on_node = unpinned_on_node.saturating_add(on_node);
-        }
-        unpinned_chunks = unpinned_chunks.saturating_add(unpinned_nodes.len());
-        unpinned_pages = unpinned_pages.saturating_add(unpinned_len / PAGE_SIZE);
-    }
-    std::os::seraph::log!(
-        "numa refill unpinned chunks={unpinned_chunks} resident={unpinned_resident} \
-         on_node={unpinned_on_node}"
-    );
-    assert_eq!(
-        unpinned_resident, unpinned_pages,
-        "{PHASE}: unpinned: resident {unpinned_resident} of {unpinned_pages} pages (on_node \
-         {unpinned_on_node})"
-    );
-    assert!(
-        unpinned_on_node.saturating_mul(8) >= unpinned_resident.saturating_mul(7),
-        "{PHASE}: unpinned: on_node {unpinned_on_node} of resident {unpinned_resident} pages, \
-         under 7/8"
-    );
+    check_unpinned(authority, process, &unpinned);
 
     let first = regions
         .first()

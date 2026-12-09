@@ -1609,21 +1609,25 @@ unsafe fn write_pages(cap: u64, offset: u64, src: &[u8]) -> Result<(), i64>
 
 /// Map one pool frame as the next arena page and carve it into free slots.
 /// Returns `false` if the pool cannot spare a page, both arena zones are
-/// spent, or the map fails.
+/// spent, or the map fails. The page's address is read after the selection,
+/// which can itself grow the arena (`Cuts::map_arena_page`, when a released
+/// window's part is filed).
 fn arena_grow(l: &mut MemLedger) -> bool
 {
-    let Some(va) = l.arena.store().layout.page_va(l.arena.pages())
-    else
-    {
-        return false;
-    };
     let Ok(grant) = select(l, 1, Fit::Contiguous)
     else
     {
         return false;
     };
     let (outer, _, phys) = grant.entries[0];
-    // SAFETY: `va` is arena page `pages()`, the next one, not yet mapped.
+    let Some(va) = l.arena.store().layout.page_va(l.arena.pages())
+    else
+    {
+        return_taken(l, outer, 1, phys);
+        return false;
+    };
+    // SAFETY: `va` is arena page `pages()`, the next one, read after the
+    // selection that could map one, so not yet mapped.
     if !unsafe { map_self_page(l, outer, va) }
     {
         return_taken(l, outer, 1, phys);

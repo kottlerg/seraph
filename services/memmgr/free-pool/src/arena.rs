@@ -1988,10 +1988,12 @@ pub(crate) mod test_store
     use super::{NodeIdx, Slot, SlotStore, VACANT};
 
     /// Slots in cells, so [`SlotStore::slot_ptr`] may hand out a pointer
-    /// that is written through, and the count of slots read whole
-    /// ([`SlotStore::read`]), which the tests that bound a walk read.
+    /// that is written through, the count of slots read whole
+    /// ([`SlotStore::read`]), which the tests that bound a walk read, and the
+    /// count of slots written whole ([`SlotStore::write`] and
+    /// [`SlotStore::replace`], which [`super::Arena::set`] writes through).
     #[derive(Default)]
-    pub struct VecStore(pub Vec<UnsafeCell<Slot>>, pub AtomicU64);
+    pub struct VecStore(pub Vec<UnsafeCell<Slot>>, pub AtomicU64, pub AtomicU64);
 
     impl VecStore
     {
@@ -2031,11 +2033,13 @@ pub(crate) mod test_store
 
         unsafe fn write(&mut self, idx: NodeIdx, slot: Slot)
         {
+            self.2.fetch_add(1, Ordering::Relaxed);
             *self.grown(idx) = slot;
         }
 
         unsafe fn replace(&mut self, idx: NodeIdx, slot: Slot) -> Slot
         {
+            self.2.fetch_add(1, Ordering::Relaxed);
             core::mem::replace(self.grown(idx), slot)
         }
 

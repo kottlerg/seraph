@@ -702,8 +702,7 @@ impl FreePool
                 next: NODE_NULL,
             },
         );
-        self.root =
-            aa::rebuild::<ByAddress, S>(arena, &path, idx, aa::insert_rebalance::<ByAddress, S>);
+        self.root = aa::insert_path::<ByAddress, S>(arena, &path, idx);
         let root = aa::insert::<BySize, S>(arena, self.sizes_of(class), idx);
         self.set_sizes(class, root);
         self.note_linked(arena, class, idx);

@@ -23,6 +23,11 @@ use crate::root_routes::RootRoute;
 /// is skipped. A PCI host-bridge node sits directly under the root or under
 /// `/soc` (level 2 or 3, as on QEMU `virt`), so no real tree reaches this.
 const MAX_DEPTH: usize = 16;
+/// Deepest level (the root node is level 1) at which [`node_table`] reads a
+/// node: as deep as the bootloader's walks read (`boot_firmware::dtb::MAX_DEPTH`),
+/// so the supervisor-level APLIC domains devmgr numbers are the ones the
+/// kernel numbers, and a line devmgr gives reaches the source it names.
+pub(crate) const TABLE_DEPTH: usize = 32;
 /// `#address-cells` / `#size-cells` a node's children inherit when the node
 /// does not set them (Device Tree Specification § 2.3.5).
 const DEFAULT_CELLS: (usize, usize) = (2, 1);
@@ -136,8 +141,8 @@ pub trait PciRootRoutes
     /// order between equal bases. A pin whose entry names another parent, or
     /// a source outside its domain, has no route. A map's read ends at an
     /// entry whose parent no node is, that has no `#interrupt-cells`, or that
-    /// runs past the map; a short mask, and a node more than 16 levels deep,
-    /// are not read.
+    /// runs past the map; a short mask, and a node more than [`TABLE_DEPTH`]
+    /// (32) levels deep, as the bootloader's walks, are not read.
     ///
     /// # Errors
     /// Returns the allocation error when a list cannot grow.
@@ -231,7 +236,7 @@ pub(crate) struct NodeInfo<'a>
 /// `interrupts-extended` names for each hart.
 const IRQ_S_EXT: u32 = 9;
 
-/// Every node at most [`MAX_DEPTH`] levels deep, in tree order, with what
+/// Every node at most [`TABLE_DEPTH`] levels deep, in tree order, with what
 /// [`NodeInfo`] holds of it: [`Table::step`] over the structure block's
 /// events, each node it opens added and each property it gives taken by
 /// [`node_prop`]. The walk stops where the structure block closes more
@@ -275,12 +280,12 @@ pub(crate) struct Table
     /// The nodes open; the root node is depth 1.
     pub(crate) depth: usize,
     /// `open[d]`: the index in the table of the open node at depth `d`,
-    /// for `1 <= d <= MAX_DEPTH`.
-    pub(crate) open: [usize; MAX_DEPTH + 1],
+    /// for `1 <= d <= TABLE_DEPTH`.
+    pub(crate) open: [usize; TABLE_DEPTH + 1],
     /// `cells[d]`: the cell sizes the children of the node at depth `d`
-    /// decode their `reg` in, for `d <= MAX_DEPTH`; `cells[0]` the root's
+    /// decode their `reg` in, for `d <= TABLE_DEPTH`; `cells[0]` the root's
     /// `reg`'s, the defaults.
-    pub(crate) cells: [(usize, usize); MAX_DEPTH + 1],
+    pub(crate) cells: [(usize, usize); TABLE_DEPTH + 1],
 }
 
 /// What one event of the walk asks of [`node_table`].
@@ -315,13 +320,13 @@ impl Table
     {
         Self {
             depth: 0,
-            open: [0; MAX_DEPTH + 1],
-            cells: [DEFAULT_CELLS; MAX_DEPTH + 1],
+            open: [0; TABLE_DEPTH + 1],
+            cells: [DEFAULT_CELLS; TABLE_DEPTH + 1],
         }
     }
 
     /// Take `event`, the table holding `len` nodes: a node at most
-    /// [`MAX_DEPTH`] deep that opens is added at index `len` with its
+    /// [`TABLE_DEPTH`] deep that opens is added at index `len` with its
     /// children's cell sizes the defaults; a node closes; a property of
     /// such a node is taken into it, a `#address-cells` or `#size-cells`
     /// setting its children's cell sizes too; a property of a deeper node,
@@ -1531,6 +1536,65 @@ mod tests
         blob[len_off..len_off + 4].copy_from_slice(&0x1000u32.to_be_bytes());
         assert!(ecam(&blob).is_none());
     }
+
+    // Defect caught: devmgr's node table read nodes 16 levels deep and the
+    // bootloader's walks 32, so a supervisor-level APLIC domain between the
+    // two depths with a lower base than another counted in that domain's
+    // `gsi_base` for the kernel and not for devmgr, and a line devmgr gave
+    // reached another source.
+    #[test]
+    fn a_deep_domain_is_numbered_as_the_bootloader_numbers_it()
+    {
+        assert_eq!(TABLE_DEPTH, boot_firmware::dtb::MAX_DEPTH);
+        let aplic = |b: Builder, base: u64, sources: u32| {
+            b.begin("interrupt-controller")
+                .prop("compatible", b"riscv,aplic\0")
+                .prop("reg", &reg(base, 0x4000))
+                .prop("msi-parent", &0x21u32.to_be_bytes())
+                .prop("riscv,num-sources", &sources.to_be_bytes())
+                .end()
+        };
+        let two = 2u32.to_be_bytes();
+        let mut b = Builder::new()
+            .begin("")
+            .prop("#address-cells", &two)
+            .prop("#size-cells", &two)
+            .begin("imsics")
+            .prop("compatible", b"riscv,imsics\0")
+            .prop("phandle", &0x21u32.to_be_bytes())
+            .prop("reg", &reg(0x2800_0000, 0x1000))
+            .prop(
+                "interrupts-extended",
+                &[0x10u32.to_be_bytes(), IRQ_S_EXT.to_be_bytes()].concat(),
+            )
+            .end();
+        b = aplic(b, 0xd00_0000, 11);
+        // The deep domain sits at depth 20 (the root is 1), under wrappers
+        // that keep the root's cell sizes.
+        for _ in 2..20
+        {
+            b = b
+                .begin("n")
+                .prop("#address-cells", &two)
+                .prop("#size-cells", &two);
+        }
+        b = aplic(b, 0xc00_0000, 5);
+        for _ in 2..20
+        {
+            b = b.end();
+        }
+        let blob = b.end().finish();
+        let nodes = node_table(&Fdt::new(&blob).unwrap()).unwrap();
+        let tree = boot_firmware::dtb::Tree::new(&blob).unwrap();
+        let domains = tree.supervisor_aplics(0x21);
+        let boot: Vec<(u64, u32)> = domains
+            .as_slice()
+            .iter()
+            .map(|d| (d.base, d.gsi_base))
+            .collect();
+        assert_eq!(boot, [(0xc00_0000, 0), (0xd00_0000, 5)]);
+        assert_eq!(aplic_bases(&nodes), boot);
+    }
 }
 
 /// The proofs of the walks' steps (docs/testing.md § Bounded verification), on
@@ -1750,9 +1814,9 @@ mod proofs
     /// Every step of the node table's walk over the block from any state, at
     /// any depth, takes a node opening at any offset into a table of any
     /// length, and a node closing, as the walk does. The loops are the
-    /// comparison of the state's 17 open nodes and cell sizes.
+    /// comparison of the state's 33 open nodes and cell sizes ([`TABLE_DEPTH`] + 1).
     #[kani::proof]
-    #[kani::unwind(18)]
+    #[kani::unwind(34)]
     fn every_table_step_takes_its_node()
     {
         let mut table = Table {
@@ -1777,9 +1841,9 @@ mod proofs
     /// Every step of the node table's walk takes a `#address-cells`, a
     /// `#size-cells` and any other property, of up to 4 bytes, as the walk
     /// does: 4 bytes hold a cell. The loops are the names' bytes and the
-    /// comparison of the state's 17 open nodes and cell sizes.
+    /// comparison of the state's 33 open nodes and cell sizes ([`TABLE_DEPTH`] + 1).
     #[kani::proof]
-    #[kani::unwind(18)]
+    #[kani::unwind(34)]
     fn every_table_step_takes_its_property()
     {
         let mut table = Table {

@@ -34,8 +34,13 @@
 //! vfsd ends one it cannot use, exits at its next receive
 //! (`ipc::recv_guard::EXIT_RECV_WEDGE`). A device that refuses the driver's
 //! region registrations at its region bound fails the mount with `LIMIT`
-//! (§ Label 10: `FS_MOUNT`). Every case that ends a driver ends its own.
+//! (§ Label 10: `FS_MOUNT`). A driver whose own memory memmgr refuses
+//! answers a request that needs it `OUT_OF_MEMORY`, and serves the same
+//! request once its memory is given back (`own_memory`;
+//! `ipc::fs_errors::OUT_OF_MEMORY`). Every case that ends a driver ends its
+//! own.
 
+mod own_memory;
 mod pressure;
 mod ramdisk;
 mod run_fill;
@@ -121,6 +126,7 @@ pub fn fs_block_faults_phase(_: &Caps)
     unmount_forced_releases_opens();
     revoked_service_ends_driver();
     region_limit_fails_mount();
+    own_memory::session_refused_while_driver_memory_refused();
 }
 
 /// Sectors in one page of fatfs's cache, which fills a page by one read
@@ -1143,6 +1149,9 @@ struct OwnFatfs
     root: u64,
     /// Event queue bound to the driver's main thread: its exit reason.
     deaths: u64,
+    /// memmgr node handle to the driver's budget node (`CREATE_NODE_HANDLE`):
+    /// its max and usage.
+    node: u64,
     block_ep: u64,
     block_stop: u64,
     block_gone: u64,
@@ -1193,7 +1202,7 @@ impl OwnFatfs
         let creator = syscall::cap_derive_badge(creator_ep, syscall::RIGHTS_EP_SEND, CREATOR_BADGE)
             .expect("fs_block_faults: creator SEND derive failed");
         let deaths = new_death_queue();
-        let process = spawn_fatfs(creator, deaths);
+        let (process, node) = spawn_fatfs(creator, deaths);
         // The wait for fatfs's request reads the death queue bound on its main
         // thread at every expiry, so a fatfs that dies before its request
         // fails the phase with its exit reason instead of holding the boot to
@@ -1238,6 +1247,7 @@ impl OwnFatfs
                 service,
                 root,
                 deaths,
+                node,
                 block_ep,
                 block_stop,
                 block_gone,
@@ -1375,6 +1385,7 @@ impl OwnFatfs
             self.root,
             self.service,
             self.deaths,
+            self.node,
             self.block_stop,
             self.block_gone,
             self.block_ep,
@@ -1401,9 +1412,11 @@ fn new_death_queue() -> u64
 }
 
 /// Create and start a fatfs process with `creator` as its creator endpoint
-/// (`CREATE_FROM_FILE`, services/procmgr/docs/ipc-interface.md), its main
-/// thread bound to `deaths` before it starts; returns its process handle.
-fn spawn_fatfs(creator: u64, deaths: u64) -> u64
+/// (`CREATE_FROM_FILE` with `CREATE_NODE_HANDLE`,
+/// services/procmgr/docs/ipc-interface.md), its main thread bound to `deaths`
+/// before it starts; returns its process handle and the node handle to its
+/// budget node.
+fn spawn_fatfs(creator: u64, deaths: u64) -> (u64, u64)
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let (file, size) = std::os::seraph::namespace_lookup_file(
@@ -1414,7 +1427,7 @@ fn spawn_fatfs(creator: u64, deaths: u64) -> u64
     let procmgr = std::os::seraph::startup_info().procmgr_endpoint;
     let reply = super::procmgr::create_call(
         procmgr,
-        procmgr_labels::CREATE_FROM_FILE,
+        procmgr_labels::CREATE_FROM_FILE | procmgr_labels::CREATE_NODE_HANDLE,
         &[size],
         "/services/fs/fatfs",
         &[file, creator],
@@ -1425,9 +1438,9 @@ fn spawn_fatfs(creator: u64, deaths: u64) -> u64
         procmgr_errors::SUCCESS,
         "fs_block_faults: CREATE_FROM_FILE of fatfs"
     );
-    let (process, thread) = match reply.caps()
+    let (process, thread, node) = match reply.caps()
     {
-        &[process, thread] => (process, thread),
+        &[process, thread, node] => (process, thread, node),
         other => panic!(
             "fs_block_faults: CREATE_FROM_FILE replied {} caps",
             other.len()
@@ -1448,5 +1461,5 @@ fn spawn_fatfs(creator: u64, deaths: u64) -> u64
         matches!(started, Ok(ref r) if r.label == procmgr_errors::SUCCESS),
         "fs_block_faults: START_PROCESS of fatfs failed"
     );
-    process
+    (process, node)
 }

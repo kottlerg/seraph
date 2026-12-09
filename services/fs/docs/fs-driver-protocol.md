@@ -82,6 +82,40 @@ Numeric label values live in `ipc::fs_labels` (this document) and
 
 ---
 
+## Refusals: memory, bounds, and failures
+
+A refusal the client did not cause by what it asked (a malformed request,
+missing rights, a name taken) is one of four labels, each with its own
+causes; no cause is answered under two of them. The labels below list each
+cause that applies to them.
+
+- `OUT_OF_MEMORY` (16): memory the request needs was refused, which a later
+  request can outlive. memmgr refuses a page charged to the session's node
+  for want of memory (the free pool at a floor the node may not take), or
+  the driver's own memory is refused: its heap cannot grow for a buffer the
+  request needs, memmgr refuses a page of its node table or of its session
+  index, a page that grows its `CSpace` for the request's slots, the
+  liveness Notification's object, or the page tables a session page's map
+  needs. The driver's own memory is charged to its own node or a sub-node of
+  it (the fat driver's: [storage-layout.md](../fat/docs/storage-layout.md)
+  § Components), so a max met there is the driver's want of memory, answered
+  here, not a bound of the client's.
+- `LIMIT` (14): a bound of the client's: the max of the session's node, or of
+  an ancestor, refuses a page charged to it; and at `FS_MOUNT`, the block
+  device's region bound.
+- `TOO_MANY_OPEN` (3): a bound of the driver's that no memory lifts: its
+  session and open ids are spent, its window for session pages is full, an
+  open's outstanding-page table is full, its node table holds its most nodes,
+  or its `CSpace` takes no more capabilities (the kernel refuses its growth,
+  or it has no slot for a capability the request keeps).
+- `IO_ERROR` (2): a failure: a block access failed, the volume is corrupt,
+  every cache page is held (the client MAY retry, since the driver queues a
+  held page for eviction), the driver could not mint a capability, a call to
+  memmgr failed or its reply carried no usable page, or the kernel refused a
+  session page's map for a reason other than memory.
+
+---
+
 ## Label 10: `FS_MOUNT`
 
 Mount-time probe. Sent by vfsd on the un-badged service endpoint
@@ -234,13 +268,16 @@ a capability on the driver's endpoint that names no live session),
 page and memmgr refuses the session's handle, as it does once the node's
 handle state has ended), `LIMIT` (the open's record needs another page and
 the max of the session's node or of an ancestor refuses it),
-`TOO_MANY_OPEN` (the open ids are spent, or the heap or the driver's
-`CSpace` cannot grow, or the driver cannot map a session's page),
+`TOO_MANY_OPEN` (the open ids are spent, the driver's window for
+session pages is full, or its `CSpace` takes no more capabilities),
 `OUT_OF_MEMORY` (the open's record needs another page and memmgr refuses it
 for want of memory: the free pool is at a floor the session's node may not
-take), `IO_ERROR` (the driver could not mint the cap, or memmgr's call fails
-or its reply carries no usable page). Every refusal deletes the carried
-caps.
+take; or the driver's own memory for the open is refused: a page that grows
+its `CSpace`, a page of its session index, its heap, or the page tables
+the page's map needs), `IO_ERROR` (the driver could not mint the cap,
+memmgr's call fails or its reply carries no usable page, or the kernel
+refuses the page's map otherwise). Every refusal deletes the carried caps
+([Refusals](#refusals-memory-bounds-and-failures)).
 
 **Lifetime and bounds of an open.** It lives until its
 `FS_CLOSE`, until an [`FS_REMOVE`](#label-14-fs_remove) or
@@ -320,11 +357,15 @@ cap is always accepted), `PERMISSION_DENIED` (the badge carries no rights),
 handle), `LIMIT` (the max of the node or of an ancestor refuses the
 session's first page), `OUT_OF_MEMORY` (memmgr refuses that page for want of
 memory: the free pool is at a floor the node may not take, as outside the
-system reserve while memory is critical), `IO_ERROR` (the call to memmgr
-fails, or its reply carries no usable page),
-`TOO_MANY_OPEN` (the session ids are spent, or the heap or the driver's
-`CSpace` cannot grow, or the driver cannot create the liveness object or map
-the page). Every refusal deletes the handle.
+system reserve while memory is critical; or the driver's own memory for the
+session is refused: a page that grows its `CSpace`, the liveness
+Notification's object, the first page of its session index, its heap, or
+the page tables the page's map needs), `IO_ERROR` (the call to memmgr
+fails, its reply carries no usable page, the driver could not mint the
+session cap, or the kernel refuses the page's map otherwise),
+`TOO_MANY_OPEN` (the session ids are spent, the driver's window for session
+pages is full, or its `CSpace` takes no more capabilities). Every refusal
+deletes the handle ([Refusals](#refusals-memory-bounds-and-failures)).
 
 **Session cap.** A session cap names its session to `FS_OPEN` and carries no
 request of its own: a filesystem label sent on it is answered
@@ -358,7 +399,7 @@ two 4-byte heads per live session or open. The fat driver keeps the index,
 and the pages that grow its `CSpace` for these slots past what it funds at
 start, on a sub-node of its own outside the system reserve, and at
 `CRITICAL`, with those pages refused, serves a request while the slots one
-request takes are free and refuses it `TOO_MANY_OPEN` once they are not
+request takes are free and refuses it `OUT_OF_MEMORY` once they are not
 ([storage-layout.md](../fat/docs/storage-layout.md) § Components). The
 client pays in its own `CSpace` for the capabilities it receives.
 
@@ -520,14 +561,17 @@ never received.
 (the badge lacks `READ`), `INVALID_BADGE` (a node cap, a closed open, or
 an open whose node was freed), `BAD_MEMORY_OFFSET` (cookie zero),
 `TOO_MANY_OPEN` (the open's outstanding-page table is full, the driver's
-`CSpace` cannot grow, or, in a session, the page's record needs another
-session page the driver cannot map), `LIMIT`, `OUT_OF_MEMORY` and
-`INVALID_ARGUMENT` (in a session: the page's record needs another session
-page, refused as for
-[`FS_OPEN`](#label-18-fs_open)), `IO_ERROR`
-(the file's cluster chain is corrupt, a block read
-failed, or every cache page is held; the client MAY retry, since the
-driver queues a held page for eviction).
+`CSpace` takes no more capabilities, or, in a session, the page's record
+needs another session page and the driver's window for session pages is
+full), `LIMIT` and `INVALID_ARGUMENT` (in a session: the page's record
+needs another session page, refused as for
+[`FS_OPEN`](#label-18-fs_open)), `OUT_OF_MEMORY` (a page that grows the
+driver's `CSpace` is refused, or, in a session, the page's record needs
+another session page, refused as for `FS_OPEN`), `IO_ERROR`
+(the file's cluster chain is corrupt, a block read failed, every cache
+page is held, or, in a session, another session page fails as for
+`FS_OPEN`; the client MAY retry a held cache, since the driver queues a
+held page for eviction).
 
 ---
 
@@ -777,7 +821,10 @@ data, or a block past the old end.
 
 **Errors**: `INVALID_BADGE`, `IS_A_DIRECTORY`, `INVALID_ARGUMENT` (a
 `byte_len` of zero, or one past the payload bytes the message carries),
-`IO_ERROR`, `PERMISSION_DENIED`, `NO_SPACE` (no free cluster, or the write would end
+`IO_ERROR` (a failed block access, or a corrupt chain), `OUT_OF_MEMORY`
+(the driver's heap cannot hold a buffer the write needs; the sector being
+written is left as it was, cached and on the device),
+`PERMISSION_DENIED`, `NO_SPACE` (no free cluster, or the write would end
 past `u32::MAX` bytes, the largest FAT file size; the driver refuses
 the latter before allocating).
 
@@ -814,8 +861,9 @@ which another process can then be granted.
 A write whose offset lies past the file's end leaves the gap reading as zeros, as for
 [`FS_WRITE`](#label-4-fs_write).
 
-**Errors**: `INVALID_BADGE`, `IS_A_DIRECTORY`, `IO_ERROR`,
-`PERMISSION_DENIED`, `NO_SPACE` (as for [`FS_WRITE`](#label-4-fs_write)),
+**Errors**: `INVALID_BADGE`, `IS_A_DIRECTORY`, `IO_ERROR` and
+`OUT_OF_MEMORY` (as for [`FS_WRITE`](#label-4-fs_write)),
+`PERMISSION_DENIED`, `NO_SPACE` (as for `FS_WRITE`),
 `BAD_MEMORY_OFFSET`.
 
 ---
@@ -894,8 +942,9 @@ carried caps:
   name: `PERMISSION_DENIED` (the badge lacks `LOOKUP`), `IS_A_DIRECTORY` (the
   entry is a directory).
 - `EXISTS` (the directory already holds an entry of that name, and the
-  request does not open an existing file), `NO_SPACE`, `IO_ERROR`: writing
-  the entry failed.
+  request does not open an existing file), `NO_SPACE`, `IO_ERROR`,
+  `OUT_OF_MEMORY` (the driver's heap cannot hold a buffer the directory's
+  walk or the entry's write needs): writing the entry failed.
 
 Every refusal but the last group leaves the directory as it was: the driver
 refuses before writing anything, and no entry is created.
@@ -923,8 +972,9 @@ Unlink a file or empty directory. Badge = parent-directory cap with
 
 **Errors**: `INVALID_ARGUMENT` (an empty name, or one longer than the
 message), `NOT_FOUND`, `NOT_EMPTY` (directory has entries other than `.`
-and `..`), `IO_ERROR`, `PERMISSION_DENIED`, `INVALID_BADGE` (the badge is
-not a directory node).
+and `..`), `IO_ERROR`, `OUT_OF_MEMORY` (the driver's heap cannot hold a
+buffer the directory's walk or a slot's write needs), `PERMISSION_DENIED`,
+`INVALID_BADGE` (the badge is not a directory node).
 
 `FS_REMOVE` is not atomic: the driver marks the entry's LFN slots, then
 its 8.3 slot, each with its own block write (see
@@ -937,7 +987,9 @@ leaves the entry live, and when that write failed, the driver reads the
 slot back from the device, past its cache:
 
 - **Entry still live**: the driver writes back the first bytes of the LFN
-  slots it marked and replies the error (`IO_ERROR`). The entry stays,
+  slots it marked and replies the error (`IO_ERROR`, or `OUT_OF_MEMORY` when
+  the write failed for want of the driver's heap, which leaves the sector as
+  it was on the device too). The entry stays,
   with its long name and its node, so caps held on it keep working. An
   LFN slot whose restore also fails stays marked, leaving the entry
   visible only under its short alias.
@@ -945,7 +997,9 @@ slot back from the device, past its cache:
   cluster chain, drops its node, and replies as for a removal whose writes
   all succeeded.
 - **Slot unreadable** (only after the 8.3 slot's write failed): the
-  driver replies `IO_ERROR` and drops the entry's node, since it may be
+  driver replies the read's error (`IO_ERROR` for a failed read,
+  `OUT_OF_MEMORY` when its heap cannot hold the read's buffer) and drops
+  the entry's node, since it may be
   gone; caps held on it then reply `INVALID_BADGE`. The entry may remain
   on the device without its LFN run.
 
@@ -1024,12 +1078,14 @@ the source's 8.3 slot, as `FS_REMOVE` does:
 - **Source still live**: the driver undoes the rename. It marks the
   destination's slots deleted first, so a failure part-way leaves at
   worst both names and never neither, then writes back the first bytes of
-  the source's LFN slots it marked, and replies the error (`IO_ERROR`).
+  the source's LFN slots it marked, and replies the error (`IO_ERROR` or
+  `OUT_OF_MEMORY`, as `FS_REMOVE` says).
   The source keeps its node.
 - **Source deleted**: the rename took effect. The driver drops the
   source's node and replies success.
 - **Slot unreadable** (only after the source's 8.3 write failed): the
-  driver replies `IO_ERROR` without undoing anything and drops the
+  driver replies the read's error, as `FS_REMOVE` does, without undoing
+  anything and drops the
   source's node. Both names may remain.
 
 **Errors**: `INVALID_ARGUMENT` (malformed name lengths, an invalid source or
@@ -1039,8 +1095,9 @@ occupied), `NO_SPACE`, `IO_ERROR` (a failed block access, or a corrupt
 directory), `PERMISSION_DENIED`, `INVALID_BADGE` (the badge is not a
 directory node), `TOO_MANY_OPEN` (the node table is full) and
 `OUT_OF_MEMORY` (its new page is refused for want of memory, as `FS_CREATE`
-says). None of the `INVALID_ARGUMENT`, `TOO_MANY_OPEN` and `OUT_OF_MEMORY`
-refusals writes anything.
+says, or the driver's heap cannot hold a buffer the rename needs). None of
+the `INVALID_ARGUMENT` and `TOO_MANY_OPEN` refusals, nor an
+`OUT_OF_MEMORY` for the node table's page, writes anything.
 
 ---
 
@@ -1068,7 +1125,9 @@ empty and its old clusters are orphaned, as
 
 **Errors**: `INVALID_BADGE`, `IS_A_DIRECTORY`, `PERMISSION_DENIED`,
 `IO_ERROR` (directory-entry write or chain walk failure, or non-zero
-`new_len` until the v2 extend path lands).
+`new_len` until the v2 extend path lands), `OUT_OF_MEMORY` (the driver's
+heap cannot hold a buffer the directory-entry write or the chain's freeing
+needs).
 
 ---
 

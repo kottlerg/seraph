@@ -1499,13 +1499,16 @@ fn handle_session_node_cap(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .start_session(grant, handle, liveness.parent);
-    let Ok(id) = started
-    else
+    let id = match started
     {
-        liveness.discard();
-        session::release_page(grant);
-        refuse(ipc::fs_errors::TOO_MANY_OPEN);
-        return None;
+        Ok(id) => id,
+        Err(refusal) =>
+        {
+            liveness.discard();
+            session::release_page(grant);
+            refuse(refusal_code(refusal));
+            return None;
+        }
     };
     // A session cap carries no namespace rights: it names the session, and
     // FS_OPEN reads it from the cap the open carries. Its endpoint rights add

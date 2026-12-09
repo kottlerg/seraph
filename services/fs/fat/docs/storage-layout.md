@@ -91,7 +91,7 @@ each mutation in [crash-safety.md](crash-safety.md).
   can outnumber the slots, and the top-up keeps the funding free whatever they hold. The init
   funding is charged to the driver's own node and every top-up to its store node (below); a request
   whose top-up memmgr refuses is served while the slots one request takes are free, and refused
-  `TOO_MANY_OPEN` once they are not. Write-through: the cached page is updated in place before the
+  `OUT_OF_MEMORY` once they are not. Write-through: the cached page is updated in place before the
   on-disk write so any outstanding `FS_READ_MEMORY` cap aliasing the page observes new bytes
   immediately, and every sector of the run is put back when the write fails. `reload_sector` reads
   one sector from the device past the cache and refreshes the cached copy; a failed `FS_REMOVE` or
@@ -112,7 +112,9 @@ each mutation in [crash-safety.md](crash-safety.md).
   evicts, a walk, create or rename that needs a new page of the node table fails (`OutOfResources`,
   `OUT_OF_MEMORY`), a refused index page lengthens the index's chains, and a session, an open or a
   held page is served while the `CSpace` still has the slots one request takes (`REQUEST_SLOTS`, 8)
-  and refused `TOO_MANY_OPEN` once it has not. A driver refused its store node exits at start
+  and refused `OUT_OF_MEMORY` once it has not, as is the first session, whose index's first page is
+  refused. A max met on the driver's own node refuses these pages as `CRITICAL` does, and is
+  answered as a want of memory too. A driver refused its store node exits at start
   ([services/memmgr/docs/memory-pool.md](../../../memmgr/docs/memory-pool.md) § Distribution policy,
   **System reserve** and **Server-side charges**).
 * **NodeTable** (`src/backend.rs`): dedupes by on-disk slot

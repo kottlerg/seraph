@@ -9,15 +9,20 @@
 pub const SUCCESS: u64 = 0;
 /// File not found, or filesystem failed to validate on mount.
 pub const NOT_FOUND: u64 = 1;
-/// I/O error, or out of memory other than a session's page or a node-table
-/// page memmgr refuses (`OUT_OF_MEMORY`).
+/// A failure: a block access failed, the volume is corrupt, every cache page
+/// is held by clients' reads, the driver could not mint a capability, a call
+/// to memmgr failed or its reply carried no usable page, or the kernel
+/// refused a session page's map for a reason other than memory. Never a want
+/// of memory (`OUT_OF_MEMORY`) or a bound (`TOO_MANY_OPEN`, `LIMIT`);
+/// services/fs/docs/fs-driver-protocol.md § Refusals: memory, bounds, and
+/// failures.
 pub const IO_ERROR: u64 = 2;
-/// Out of file-handle resources, each label's causes as
-/// services/fs/docs/fs-driver-protocol.md states them. Among them: the
-/// driver's capability slots for a session, an open or a held page cannot be
-/// funded, its session or open ids are spent, an open's outstanding-page table
-/// is full, or its node table is full (`FS_CREATE`, a create that opens,
-/// `FS_MKDIR`, `FS_RENAME`).
+/// Refused at a bound of the driver's that no memory lifts: its session or
+/// open ids are spent, its window for session pages is full, an open's
+/// outstanding-page table is full, its node table holds its most nodes
+/// (`FS_CREATE`, a create that opens, `FS_MKDIR`, `FS_RENAME`), or its
+/// `CSpace` takes no more capabilities (the kernel refuses its growth, or it
+/// has no slot for a capability the request keeps).
 pub const TOO_MANY_OPEN: u64 = 3;
 /// File badge is invalid or expired.
 pub const INVALID_BADGE: u64 = 4;
@@ -54,8 +59,8 @@ pub const IS_A_DIRECTORY: u64 = 12;
 /// `FS_UNMOUNT` without `UNMOUNT_FORCE` refused: live opens remain;
 /// `data[0]` carries their count.
 pub const BUSY: u64 = 13;
-/// Refused at a bound: the page a session needs is over the max of the
-/// session's node, or of an ancestor (`FS_SESSION`, `FS_OPEN` and
+/// Refused at a bound of the client's: the page a session needs is over the
+/// max of the session's node, or of an ancestor (`FS_SESSION`, `FS_OPEN` and
 /// `FS_READ_MEMORY` in a session), or the block device refused the
 /// driver's buffers at its region bound (`FS_MOUNT`,
 /// `blk_errors::REGION_LIMIT`).
@@ -69,13 +74,17 @@ pub const LIMIT: u64 = 14;
 /// `FS_MKDIR` cannot create, an `FS_RENAME` source `validate_name` refuses
 /// or destination it cannot create, and malformed `FS_RENAME` lengths.
 pub const INVALID_ARGUMENT: u64 = 15;
-/// Refused for want of memory: memmgr refused the page a session needs
-/// (`FS_SESSION`, `FS_OPEN` and `FS_READ_MEMORY` in a session), or the
-/// page the driver's node table needs for a new node (`FS_CREATE`, a create
-/// that opens, `FS_MKDIR`, `FS_RENAME`), as exhaustion, the free pool at
-/// the growth floor its node may not take
-/// (`memmgr_errors::OUT_OF_MEMORY_CONTIGUOUS` or
-/// `OUT_OF_MEMORY_BEST_EFFORT`), not by a max.
+/// Refused for want of memory, which a later request can outlive. memmgr
+/// refused the page a session needs (`FS_SESSION`, `FS_OPEN` and
+/// `FS_READ_MEMORY` in a session) as exhaustion, the free pool at the growth
+/// floor its node may not take (`memmgr_errors::OUT_OF_MEMORY_CONTIGUOUS` or
+/// `OUT_OF_MEMORY_BEST_EFFORT`), not by a max (`LIMIT`); or the driver's
+/// own memory was refused, for want of memory or by a max of the driver's
+/// own node: its heap cannot grow for a buffer the request needs, or memmgr
+/// refuses a page of its node table (`FS_CREATE`, a create that opens,
+/// `FS_MKDIR`, `FS_RENAME`) or of its session index, a page that grows its
+/// `CSpace`, the liveness Notification's object, or the page tables a
+/// session page's map needs.
 pub const OUT_OF_MEMORY: u64 = 16;
 /// Unknown opcode on fs-driver endpoint.
 pub const UNKNOWN_OPCODE: u64 = 0xFF;

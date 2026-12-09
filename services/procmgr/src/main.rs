@@ -3340,9 +3340,9 @@ pub struct ProcmgrCtx
     /// Procmgr's baseline `SchedControl` cap, delivered via its own
     /// `ProcessInfo.sched_control_cap` (band
     /// `[1, sched_policy::BASELINE_PRIORITY_MAX]`). The fan-out source for
-    /// every child band (copied whole or copy-then-split narrowed) and the
-    /// authority behind creating child threads at their assigned level.
-    /// Zero if init delegated none; children are then created at the floor
+    /// every child band (copy-then-split narrowed below the baseline's top)
+    /// and the authority behind creating child threads at their assigned
+    /// level. Zero if init delegated none; children are then created at the floor
     /// and cannot set any priority.
     pub sched_baseline: u64,
     /// The trust store every create's object is verified against

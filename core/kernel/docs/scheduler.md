@@ -79,9 +79,10 @@ Classes); any partition into tiers of authority is userspace policy, expressed b
 - Every spawned process receives a band through
   `ProcessInfo.sched_control_cap`. Init hands memmgr and procmgr each a copy of the
   baseline, and procmgr mints every other process's band from its copy at
-  create time, whole or `SYS_SCHED_SPLIT`-narrowed to the `[1, band_max]` the
-  spawner requested, and creates the child's initial thread at the requested
-  level under its own baseline authority. The per-service level map is pure
+  create time, `SYS_SCHED_SPLIT`-narrowed to the `[1, band_max]` the spawner
+  requested, `band_max` being at most `PROCMGR_PRIORITY`, below the baseline's
+  top, and creates the child's initial thread at the requested level under
+  its own baseline authority. The per-service level map is pure
   userspace policy — `shared/ipc`'s `sched_policy` module for the
   init/procmgr/devmgr/vfsd-assigned levels, svcmgr `.svc` recipes
   (`priority = ...` / `sched_max = ...`) for supervised services. The mint is specified in

@@ -380,13 +380,18 @@ fn drop_notice(dropped: u64, named: u64) -> IpcMessage
 /// lost it, and a message refused [`WINDOW_FULL`] sent again after the
 /// receiver's hint, or dropped and left to `owner` ([`settle`]). The count
 /// of earlier drops goes first ([`drop_notice`]), and back to the count when
-/// it is not answered. `true` when the message's last call was answered.
+/// it is not answered. Returns what became of the message.
 ///
 /// # Safety
 /// `ipc_buf` must be this thread's registered IPC buffer page (the contract
 /// of `ipc::ipc_call`).
-unsafe fn log_call(cap: u64, msg: &IpcMessage, ipc_buf: *mut u64, pace: Pace, owner: Owner)
--> bool
+unsafe fn log_call(
+    cap: u64,
+    msg: &IpcMessage,
+    ipc_buf: *mut u64,
+    pace: Pace,
+    owner: Owner,
+) -> Outcome
 {
     let pace = if NO_WAIT.load(Ordering::Relaxed)
     {
@@ -408,7 +413,8 @@ unsafe fn log_call(cap: u64, msg: &IpcMessage, ipc_buf: *mut u64, pace: Pace, ow
     }
     // SAFETY: the caller's contract covers `ipc_buf`.
     let outcome = unsafe { log_call_once(cap, msg, ipc_buf, pace) };
-    settle(outcome, owner, msg, &DROPPED)
+    settle(outcome, owner, msg, &DROPPED);
+    outcome
 }
 
 /// Whether `msg`, whose delivery ended in `outcome`, was answered; a message
@@ -849,11 +855,11 @@ pub unsafe fn write_bytes(cap: u64, ipc_buf: *mut u64, level: u64, bytes: &[u8])
     let _ = unsafe { send_bytes(cap, ipc_buf, level, bytes, Pace::Resend) };
 }
 
-/// [`write_bytes`], reporting whether every chunk's call was answered: `false`
-/// on a zero `cap`, a null `ipc_buf`, or a failed call. The chunks after a
-/// failed call are not sent; a chunk whose call timed out may still have been
-/// received, and then written, so a `false` does not say its bytes were
-/// dropped ([`LOG_CALL_TIMEOUT_MS`]). Empty `bytes` sends nothing and succeeds.
+/// [`write_bytes`], reporting whether no chunk's call failed: `false` on a
+/// zero `cap`, a null `ipc_buf`, or a failed call ([`send_chunks`]). A
+/// chunk whose call timed out may still have been received, and then
+/// written, so a `false` does not say its bytes were dropped
+/// ([`LOG_CALL_TIMEOUT_MS`]). Empty `bytes` sends nothing and succeeds.
 ///
 /// # Safety
 /// As for [`write_bytes`].
@@ -864,19 +870,26 @@ unsafe fn send_bytes(cap: u64, ipc_buf: *mut u64, level: u64, bytes: &[u8], pace
         return false;
     }
     let named = named_flag(cap);
-    for chunk in bytes.chunks(CHUNK_SIZE)
-    {
+    send_chunks(bytes, |chunk| {
         let msg = IpcMessage::builder(stream_label(chunk.len(), level) | named)
             .bytes(0, chunk)
             .build();
         // SAFETY: ipc_buf is non-null (checked above), so the caller's
         // contract makes it this thread's registered IPC buffer page.
-        if !unsafe { log_call(cap, &msg, ipc_buf, pace, Owner::Library) }
-        {
-            return false;
-        }
-    }
-    true
+        unsafe { log_call(cap, &msg, ipc_buf, pace, Owner::Library) }
+    })
+}
+
+/// Send `bytes` in [`CHUNK_SIZE`] chunks through `call`. A chunk dropped at
+/// the receiver's window, which `call` counts ([`settle`]), loses that
+/// chunk alone: the rest of the message is still sent, so no line after it
+/// goes uncounted and the line it cut is ended. The chunks after a failed
+/// call are not sent, and then the result is `false`.
+fn send_chunks(bytes: &[u8], mut call: impl FnMut(&[u8]) -> Outcome) -> bool
+{
+    bytes
+        .chunks(CHUNK_SIZE)
+        .all(|chunk| call(chunk) != Outcome::Failed)
 }
 
 /// [`write_bytes`] for the panic path (std's panic output): each chunk is
@@ -1129,7 +1142,8 @@ pub unsafe fn emit_line(ipc_buf: *mut u64, level: u64, line: &str) -> bool
     let msg = line_message(line, level, named_flag(cap));
     // SAFETY: ipc_buf is non-null (checked above), so the caller's contract
     // makes it this thread's registered IPC buffer page.
-    unsafe { log_call(cap, &msg, ipc_buf, Pace::Resend, Owner::Caller) }
+    let outcome = unsafe { log_call(cap, &msg, ipc_buf, Pace::Resend, Owner::Caller) };
+    outcome == Outcome::Answered
 }
 
 /// One-shot emit of a record: build it from `message` and `fields`
@@ -1166,6 +1180,43 @@ mod tests
     use super::*;
 
     use ipc::stream_labels::RECORD_REJECTED;
+
+    // Defect caught: a chunk dropped at logd's window ending the message, so
+    // the lines of the chunks after it were neither sent nor counted, and the
+    // line the dropped chunk cut stayed open in logd for the next to join.
+    #[test]
+    fn a_dropped_chunk_loses_itself_alone_and_a_failed_call_ends_the_message()
+    {
+        let bytes = [b'x'; CHUNK_SIZE * 3];
+        let mut calls = 0;
+        let sent = send_chunks(&bytes, |_| {
+            calls += 1;
+            if calls == 2
+            {
+                Outcome::Dropped
+            }
+            else
+            {
+                Outcome::Answered
+            }
+        });
+        assert!(sent);
+        assert_eq!(calls, 3);
+        let mut calls = 0;
+        let sent = send_chunks(&bytes, |_| {
+            calls += 1;
+            if calls == 2
+            {
+                Outcome::Failed
+            }
+            else
+            {
+                Outcome::Answered
+            }
+        });
+        assert!(!sent);
+        assert_eq!(calls, 2);
+    }
 
     #[test]
     fn a_record_is_built_from_its_message_and_displayed_fields()

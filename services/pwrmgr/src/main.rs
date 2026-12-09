@@ -212,12 +212,30 @@ fn serve(
         }
         pwrmgr_labels::SHUTDOWN =>
         {
-            std::os::seraph::log!("SHUTDOWN requested");
+            let Some(flush) = pwrmgr_labels::shutdown_flush(msg.word(0))
+            else
+            {
+                std::os::seraph::log!(warn: "SHUTDOWN refused: unknown flags {:#x}", msg.word(0));
+                reply.set_status(pwrmgr_errors::INVALID_REQUEST);
+                return;
+            };
+            if flush == Flush::OrderlyEnd
+            {
+                std::os::seraph::log!("SHUTDOWN requested");
+            }
+            else
+            {
+                std::os::seraph::log!("SHUTDOWN requested after a failure");
+            }
             if let Some(act) = actuator
             {
-                drain_log(FLUSH_BOUND_MS, Flush::OrderlyEnd);
-                arch::current::shutdown(act, Flush::OrderlyEnd, ipc_buf);
-                orderly_end_failed();
+                drain_log(FLUSH_BOUND_MS, flush);
+                arch::current::shutdown(act, flush, ipc_buf);
+                // Only an orderly end's flush cleared the persistent store.
+                if flush == Flush::OrderlyEnd
+                {
+                    orderly_end_failed();
+                }
             }
             // Reached here → no actuator or shutdown failed. Reply so
             // the caller does not hang on its ipc_call.

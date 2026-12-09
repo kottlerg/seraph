@@ -51,7 +51,11 @@ its two seeds and deletes the other at startup:
 It exposes a small IPC surface (`shared/ipc/src/pwrmgr_labels.rs`):
 
 - `SHUTDOWN` — power off the platform (ACPI S5 through acpid on x86-64, SBI SRST type 0
-  on RISC-V).
+  on RISC-V). `data[0]` carries its flags: 0, an empty body, for an orderly end, or
+  `SHUTDOWN_AFTER_FAILURE` for a power-off that follows a failure, which svcmgr's graceful
+  shutdown sets. Any other flag is refused with `pwrmgr_errors::INVALID_REQUEST`, never read as
+  an orderly end. The flag needs no authority beyond `SHUTDOWN_AUTHORITY`: a caller that holds
+  it can already end the system, and the flag only keeps more of the record.
 - `REBOOT` — cold reboot the platform (the FADT's `RESET_REG` through acpid on x86-64, SBI SRST
   type 1 on RISC-V). `cargo xtask test shutdown --cause reboot` checks it on both
   ([docs/testing.md](../../docs/testing.md#reboot-shutdown-case) § Reboot).
@@ -80,18 +84,21 @@ so a power-off the platform does not act on fails about 11 s after it was
 issued, and a reboot about one second after.
 
 Before it acts on `SHUTDOWN`, `REBOOT` or the power button, pwrmgr waits on logd's flush barrier
-(`log_labels::LOG_FLUSH` with the `ORDERLY` flag in `data[1]`, through its `logd.flush` seed;
-[logd IPC interface § Flush barrier](../logd/docs/ipc-interface.md#flush-barrier)) until logd
-answers that the sinks holding the log have written the lines it had taken, for at most 5 s
-(`log::LOG_CALL_TIMEOUT_MS`), so the lines logged before the request, a harness's pass marker and
-crash reports among them, reach the serial console before the platform stops. logd answers at once
-when no sink holds the log or the one that does is stalled; without the seed, on a refusal, or with
-no answer, pwrmgr acts without the wait (`ipc::log_flush::wait` holds the steps). These three are an
-orderly end: the flush carries `ORDERLY`, so logd also clears its persistent store and the next boot
-shows none of this boot's lines, and the `SLEEP` or `RESET` pwrmgr then calls on acpid carries
-`acpid_labels::END_ORDERLY` in `data[2]`. When the power-off or reset returns and the platform runs
-on, pwrmgr flushes once more with `RESUME`, so logd reopens its persistent store and a failure that
-follows is kept for the next boot.
+(`log_labels::LOG_FLUSH`, with the `ORDERLY` flag in `data[1]` for an orderly end, through its
+`logd.flush` seed; [logd IPC interface § Flush
+barrier](../logd/docs/ipc-interface.md#flush-barrier)) until logd answers that the sinks holding the
+log have written the lines it had taken, for at most 5 s (`log::LOG_CALL_TIMEOUT_MS`), so the lines
+logged before the request, a harness's pass marker and crash reports among them, reach the serial
+console before the platform stops. logd answers at once when no sink holds the log or the one that
+does is stalled; without the seed, on a refusal, or with no answer, pwrmgr acts without the wait
+(`ipc::log_flush::wait` holds the steps). These three, `SHUTDOWN` without `SHUTDOWN_AFTER_FAILURE`,
+are an orderly end: the flush carries `ORDERLY`, so logd also clears its persistent store and the
+next boot shows none of this boot's lines, and the `SLEEP` or `RESET` pwrmgr then calls on acpid
+carries `acpid_labels::END_ORDERLY` in `data[2]`. When the power-off or reset returns and the
+platform runs on, pwrmgr flushes once more with `RESUME`, so logd reopens its persistent store and a
+failure that follows is kept for the next boot. A `SHUTDOWN` with `SHUTDOWN_AFTER_FAILURE` is not:
+its flush is a plain one, without `ORDERLY`, so logd keeps its persistent store and the next boot
+shows the failure that led to it, and its `SLEEP` carries `acpid_labels::END_ABRUPT`.
 
 Both labels are gated by `pwrmgr_labels::SHUTDOWN_AUTHORITY` (badge bit
 `1<<63`). Calls without the bit reply `pwrmgr_errors::UNAUTHORIZED`.

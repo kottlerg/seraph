@@ -1356,6 +1356,14 @@ impl Registry
                     ipc::devmgr_errors::NO_DEVICE,
                     reply,
                 );
+                // The reply leaves inside the hold that derived its SEND: a
+                // withdrawal takes the driver out under the lock and revokes
+                // its endpoint after, so it cannot revoke the SEND before the
+                // client holds it. A pooled worker's flush is one
+                // `SYS_IPC_REPLY`, which never blocks.
+                // SAFETY: ipc_buf is this worker's registered IPC buffer.
+                unsafe { reply.flush(self.endpoint, ipc_buf) };
+                drop(state);
             }
             ipc::devmgr_labels::MINT_CLASS_SEND => self.mint_class_send(msg, reply),
             ipc::devmgr_labels::SET_DRIVERS_DIR => self.set_drivers_dir(msg, ipc_buf, reply),
@@ -1780,7 +1788,9 @@ const IOMMU_DRIVERS: usize = 1;
 /// service endpoint of the served driver `lookup` names; `WITHDRAWN` when
 /// that driver was withdrawn, `absent` when no driver is served there, and
 /// `INVALID_REQUEST` when the derivation fails. A reply that fails moves no
-/// cap, so the derived one is deleted.
+/// cap, so the derived one is deleted. The caller holds the registry lock
+/// from the lookup until the reply is sent (`reply.flush`), so a withdrawal
+/// cannot revoke the derived SEND before the client holds it.
 fn reply_served(lookup: Lookup<'_, ServedDriver>, verb_bits: u64, absent: u64, reply: &mut Reply)
 {
     let driver = match lookup

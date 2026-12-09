@@ -420,8 +420,8 @@ impl PlacementCounts
 /// whose deposit it reads normally (fail-open).
 pub const PARK_DISPOSITION_NONE: u8 = 0;
 
-/// A reply message was deposited into `ipc_msg` (`sys_ipc_reply`'s normal arm
-/// or `deposit_transfer_failed_reply`'s synthetic failure reply). Stamped only
+/// A reply message was deposited into `ipc_msg` (`reply_to_call`'s reply or
+/// its synthetic failure reply). Stamped only
 /// for reply-bound (`sys_ipc_call`) episodes.
 pub const PARK_DISPOSITION_REPLY: u8 = 1;
 

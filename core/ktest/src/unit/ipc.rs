@@ -1045,9 +1045,10 @@ extern "C" fn snapshot_caller_entry(arg: u64) -> !
 /// [`syscall_abi::IPC_REPLY_TRANSFER_FAILED`] label so it un-parks
 /// gracefully instead of dead-locking.
 ///
-/// The caller fills its general slots and calls twice. The first reply
+/// The caller fills its general slots and calls three times. The first reply
 /// carries `MSG_CAP_SLOTS_MAX` (4) caps, which take the reserve; the second
-/// carries one cap and must fail.
+/// carries one cap and must fail; the third carries none and must arrive, the
+/// failed reply having left the server serving no call on its caller's turn.
 ///
 /// The reply-failure wake this test pins is specified in
 /// core/kernel/docs/syscalls.md § `SYS_IPC_REPLY` and docs/ipc-design.md
@@ -1174,13 +1175,17 @@ pub fn reply_oom_wakes_caller_with_transfer_failed(ctx: &TestContext) -> TestRes
         Ok(()) => return Err("reply_oom: cap-bearing reply succeeded unexpectedly"),
     }
 
-    // The child must have un-parked observing the synthetic transfer-failed
-    // label. It signals 0xFA11 in that case (see reply_oom_caller_entry).
+    serve_call_after_failed_reply(ctx, ep)?;
+
+    // The child signals 0xFA11 when it saw the four caps, then the synthetic
+    // transfer-failed label, then the third reply (see reply_oom_caller_entry).
     let done_bits =
         notification_wait(done).map_err(|_| "notification_wait(done) for reply_oom failed")?;
     if done_bits != 0xFA11
     {
-        return Err("reply_oom: child did not get 4 caps and then IPC_REPLY_TRANSFER_FAILED");
+        return Err(
+            "reply_oom: child did not get 4 caps, then IPC_REPLY_TRANSFER_FAILED, then the third reply",
+        );
     }
 
     child.delete_thread().ok();
@@ -1194,6 +1199,41 @@ pub fn reply_oom_wakes_caller_with_transfer_failed(ctx: &TestContext) -> TestRes
     }
     child.delete_cspace().ok();
     Ok(())
+}
+
+/// Receive and answer, as `reply_oom_wakes_caller_with_transfer_failed`'s
+/// server, the call its child makes after the failed reply: the child
+/// un-parks observing the synthetic transfer-failed label and calls a third
+/// time, and the failed reply left the server bound to no call and holding no
+/// turn of the child's, so this call binds and is served as any other
+/// (core/kernel/docs/scheduler.md § Time Slice Policy, "Lent turns").
+fn serve_call_after_failed_reply(ctx: &TestContext, ep: u64) -> TestResult
+{
+    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    let msg = unsafe { ipc::ipc_recv(ep, ctx.ipc_buf) }
+        .map_err(|_| "reply_oom: ipc_recv after the failed reply failed")?;
+    if msg.label != 0xCA11
+    {
+        return Err("reply_oom: the call after the failed reply had the wrong label");
+    }
+    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    unsafe { ipc::ipc_reply(&IpcMessage::new(0xD0E), ctx.ipc_buf) }
+        .map_err(|_| "reply_oom: the reply after the failed reply failed")
+}
+
+/// The label and capability count of the reply to a call labelled `label` on
+/// `ep`, or `None` when the call failed. Out of line, so that each call's
+/// `Result` of a whole message takes no stack of its own in the caller.
+///
+/// # Safety
+/// `buf` is the calling thread's registered IPC buffer.
+#[inline(never)]
+unsafe fn call_reply_label(ep: u64, label: u64, buf: u64) -> Option<(u64, usize)>
+{
+    // SAFETY: buf is the calling thread's registered IPC buffer (contract).
+    unsafe { ipc::ipc_call(ep, &IpcMessage::new(label), buf as *mut u64) }
+        .ok()
+        .map(|msg| (msg.label, msg.caps().len()))
 }
 
 /// Mint `MSG_CAP_SLOTS_MAX` (4) notifications from `memory` for a
@@ -1222,9 +1262,9 @@ fn four_cap_message(label: u64, caps: [u64; 4]) -> IpcMessage
 
 /// Child for `reply_oom_wakes_caller_with_transfer_failed`: registers IPC
 /// buffer, fills its own `CSpace`'s general slots, signals readiness, then
-/// issues two `ipc_call`s. Reports `0xFA11` if the first reply delivers four
-/// caps and the second is the kernel-synthesised `IPC_REPLY_TRANSFER_FAILED`
-/// label, `0xBAD` otherwise.
+/// issues three `ipc_call`s. Reports `0xFA11` if the first reply delivers four
+/// caps, the second is the kernel-synthesised `IPC_REPLY_TRANSFER_FAILED`
+/// label, and the third is the server's `0xD0E`, `0xBAD` otherwise.
 extern "C" fn reply_oom_caller_entry(arg: u64) -> !
 {
     // SAFETY: `arg` is the entry the test published for this child.
@@ -1265,30 +1305,23 @@ extern "C" fn reply_oom_caller_entry(arg: u64) -> !
     notification_send(ready_slot, 0x1).ok();
 
     // SAFETY: buf_addr was registered as this thread's IPC buffer above.
-    let first = unsafe { ipc::ipc_call(ep_slot, &IpcMessage::new(0xCAFE), buf_addr as *mut u64) };
-    let reserve_filled = first.is_ok_and(|msg| msg.label == 0xBEEF && msg.caps().len() == 4);
-
-    // SAFETY: buf_addr was registered as this thread's IPC buffer above.
-    let reply = unsafe { ipc::ipc_call(ep_slot, &IpcMessage::new(0xCAFE), buf_addr as *mut u64) };
-    match reply
+    let first = unsafe { call_reply_label(ep_slot, 0xCAFE, buf_addr) };
+    let reserve_filled = first == Some((0xBEEF, 4));
+    // SAFETY: as above.
+    let second = unsafe { call_reply_label(ep_slot, 0xCAFE, buf_addr) };
+    let failed = second.is_some_and(|(label, _)| label == syscall_abi::IPC_REPLY_TRANSFER_FAILED);
+    // SAFETY: as above.
+    let third = unsafe { call_reply_label(ep_slot, 0xCA11, buf_addr) };
+    let served = third.is_some_and(|(label, _)| label == 0xD0E);
+    let bits = if reserve_filled && failed && served
     {
-        Ok(msg) =>
-        {
-            let bits = if reserve_filled && msg.label == syscall_abi::IPC_REPLY_TRANSFER_FAILED
-            {
-                0xFA11
-            }
-            else
-            {
-                0xBAD
-            };
-            notification_send(done_slot, bits).ok();
-        }
-        Err(_) =>
-        {
-            notification_send(done_slot, 0xBAD).ok();
-        }
+        0xFA11
     }
+    else
+    {
+        0xBAD
+    };
+    notification_send(done_slot, bits).ok();
     thread_exit()
 }
 
@@ -1499,7 +1532,7 @@ extern "C" fn dup_reply_caller_entry(arg: u64) -> !
 /// Exercises the generation-mismatch branch of the reply direction's
 /// pre-validation — a distinct rejection cause from the duplicate-index
 /// branch `reply_duplicate_cap_slot_rejected` covers, routed through the
-/// same post-claim `deposit_transfer_failed_reply` wake.
+/// same post-claim failure wake (`finish_reply`).
 #[expect(
     clippy::large_stack_frames,
     reason = "the received `msg`, the `cap_reply` `IpcMessage` and the builder values of its \

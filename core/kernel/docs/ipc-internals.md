@@ -461,29 +461,31 @@ released.
    deposit the label and data word 0 (the decline reason or the redirect
    word, when sent and readable, by `deposit_reply_word`, from MR0 within
    MSG_REGS_DATA_MAX words), with the named
-   cap's badge for REDIRECTED, in caller_tcb's ipc_msg; stamp the episode. A
-   REDIRECT_REFUSED reply gives caller_tcb its turn back, wakes it here
-   with WakeHint::None, as a failed transfer wakes a caller, and returns
-   the error to the server; any other fault reply goes to step 6
+   cap's badge for REDIRECTED, in caller_tcb's ipc_msg; stamp the episode,
+   and go to step 6, a REDIRECT_REFUSED reply with its error
 3. Stage the reply in caller_tcb.ipc_msg, which the won claim owns: its
    label, its data words and its cap handles; pre-validate the reply cap
    slots; when caps are
    attached, pre-allocate the slots in the caller's CSpace (resolved
    through the registry from caller_tcb's cspace_id/epoch); on any of these
-   failures, deposit the IPC_REPLY_TRANSFER_FAILED reply instead, wake the
-   caller (step 6), and return the error to the server
+   failures, deposit the IPC_REPLY_TRANSFER_FAILED reply instead, stamp
+   REPLY, and go to step 6 with the error (`reply_to_call`)
 4. Transfer reply capability slots; if the transfer fails, deposit the
-   IPC_REPLY_TRANSFER_FAILED reply instead, wake the caller (step 6), and
-   return the error to the server
+   IPC_REPLY_TRANSFER_FAILED reply instead, stamp REPLY, and go to step 6
+   with the error
 5. Replace the handles in caller_tcb.ipc_msg with the cap results (the
    label and count for the caller's return registers and the data words
    for it to write to its own message registers or IPC buffer page when it
    resumes are already there) and stamp REPLY
-6. select_wake_target(caller_tcb, exclude, hint) and enqueue_and_wake_at on the
+6. Move caller_tcb's turn back out of the server's word (return_turn),
+   once, whatever steps 2 to 5 did (finish_reply); with an error from
+   them, wake caller_tcb as step 7 does with WakeHint::None and return the
+   error to the server
+7. select_wake_target(caller_tcb, exclude, hint) and enqueue_and_wake_at on the
    target it returns; return to the server
 ```
 
-`sys_ipc_reply` runs steps 1 to 5 as `deposit_reply`, then step 6 with `WakeHint::WakerRuns`, for
+`sys_ipc_reply` runs steps 1 to 6 as `deposit_reply`, then step 7 with `WakeHint::WakerRuns`, for
 a fault reply as for any other: the server runs on, and the caller, or the faulter, gets back what
 is left of its turn. A reply whose caller's turn ran out during the
 request wakes it with `WakeHint::None`, to the tail with a fresh turn
@@ -499,12 +501,13 @@ on").
 1. Resolve endpoint_cap → verify Receive rights, and pre-allocate the
    receive's cap-slot headroom, as Receive Path step 1 (preallocate_receive);
    a failure returns here, replies nothing, and leaves the binding
-2. Reply Path steps 1 to 5 (deposit_reply): a failure returns here without
-   receiving, its pending caller already woken with the
-   IPC_REPLY_TRANSFER_FAILED reply, or a faulter whose REDIRECT reply was
-   refused with the unhandled outcome. On success the claimed caller, a
-   SYS_IPC_CALL caller or a faulter alike, stays pinned by the won claim,
-   its deposit stamped, and its wake is owed
+2. Reply Path steps 1 to 6 (deposit_reply): a failure returns here without
+   receiving, its pending caller already given its turn back and woken
+   with the IPC_REPLY_TRANSFER_FAILED reply, or a faulter whose REDIRECT
+   reply was refused with the unhandled outcome. On success the claimed
+   caller, a SYS_IPC_CALL caller or a faulter alike, stays pinned by the
+   won claim, its deposit stamped and its turn given back, and its wake is
+   owed
 3. Open the park episode and receive, as Receive Path steps 3 to 5
    (receive_on). Step 2 of the Receive Path is not run: the binding was
    consumed in step 2. The receive reports a bound sender (step 4), a
@@ -582,7 +585,7 @@ same `(*tcb).sched_lock`, which carries it to the refusing parker (see
 | Deposit site | Exclusive claim | Stamp |
 |---|---|---|
 | `deposit_reply` normal arm (`SYS_IPC_REPLY`, `SYS_IPC_REPLY_RECV`) | `reply_tcb` CAS won in `endpoint_reply` | episode + REPLY (after cap-result writes) |
-| `deposit_reply` payload, cap-validation, pre-allocation, or cap-transfer refusal arm (`deposit_transfer_failed_reply`) | same CAS | episode + REPLY (the synthetic `IPC_REPLY_TRANSFER_FAILED` message, with no reply staged; the server receives the error) |
+| `deposit_reply` payload, cap-validation, pre-allocation, or cap-transfer refusal arm (`reply_to_call`) | same CAS | episode + REPLY (the synthetic `IPC_REPLY_TRANSFER_FAILED` message, with no reply staged; the server receives the error) |
 | `deposit_reply` fault arm (`reply_to_fault`) | same CAS | episode only (`fault_outcome` carries RESUME, DECLINED, FORWARDED, REDIRECTED, or REDIRECT_REFUSED; a DECLINED, FORWARDED, or REDIRECTED reply's label and word go to `ipc_msg`) |
 | `release_unreplied_caller` (`SYS_IPC_RECV` entry, a caller bound by an earlier unreplied receive) | `reply_tcb.swap(null)` non-null | episode + INTERRUPTED (faulter: episode + KILL) |
 | `release_displaced_caller` after a try-once receive's rebind (`endpoint_try_recv`, a caller bound by an earlier unreplied receive) | the rebind's `reply_tcb.swap(sender)` returning non-null | episode + INTERRUPTED (faulter: episode + KILL) |

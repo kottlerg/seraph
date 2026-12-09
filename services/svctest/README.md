@@ -664,14 +664,17 @@ svctest copies `spawn-target` to `/data/svctest/reserve-staged` and renames the 
 `/data/svctest/reserve-target`, and inside it the fixture walks to the renamed file and makes a
 `CREATE_FROM_FILE | CREATE_RESERVE` of it, which must succeed: a rename makes the destination's
 node, so the walk is warm and takes no page of the driver's node table (svctest cannot write the
-root volume, and the `/data` driver runs the same code). Check 5, last in the window: svctest walks
-each of the 128 empty files under `/tests/fixtures/cold-names/`, which the build installs on the
-root volume of a test image and nothing walks before (`svctest_fixtures::COLD_NAMES`); each walk
-must succeed or be refused `OutOfResources`, and at least one must be refused, since their nodes
-need a page of the root mount's driver's node table, which the driver charges to a sub-node outside
-the reserve. After the window the first name refused must walk, so a refused walk leaves no entry
-behind. The phase's line `logd_reserve: creates at critical memory, ...` reports `renamed_create`
-and `cold_walks_refused=<n>/128`.
+root volume, and the `/data` driver runs the same code). Check 5, first in the window, before the
+kill: svctest walks each of the 128 empty files under `/tests/fixtures/cold-names/`, which the build
+installs on the root volume of a test image and nothing walks before
+(`svctest_fixtures::COLD_NAMES`); each walk must succeed or be refused `OutOfResources`, and at
+least one must be refused, since their nodes need a page of the root mount's driver's node table,
+which the driver charges to a sub-node outside the reserve. After the window the first name refused
+must walk, so a refused walk leaves no entry behind. The walks precede every step of the window that
+frees frames (the kill, the destroys of checks 1 and 2, the worker's fault): memhog takes back freed
+frames only at its next tick, and a walk in that gap would take its page from them whatever its
+node. The phase's line `logd_reserve: creates at critical memory, ...` reports `renamed_create`,
+`cold_walks_refused=<n>/128` and `cold_walks_ms`, how long the walks delayed the kill.
 
 Every seed is seed-only in svcmgr's registry. The no-authority `pwrmgr.deny` cap is
 public, so svctest resolves it through `QUERY_ENDPOINT` on its per-process `service_registry_cap`

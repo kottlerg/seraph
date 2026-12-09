@@ -35,12 +35,19 @@
 //!    `spawn-target` renamed into place on `/data`, whose driver runs the
 //!    same code.
 //! 5. svctest's walks of the [`COLD_NAMES`] cold-name files on the root
-//!    volume, which nothing walks before the window, each succeed or are
-//!    refused `OutOfResources`, and at least one is refused: their nodes need
-//!    a new page of the root filesystem driver's node table, which the driver
+//!    volume, which nothing walks before the window and which come first in
+//!    it, before the kill of logd, each succeed or are refused
+//!    `OutOfResources`, and at least one is refused: their nodes need a new
+//!    page of the root filesystem driver's node table, which the driver
 //!    charges to a sub-node outside the system reserve, so memmgr refuses it
 //!    although the driver itself is a reserve node. After the window the first
-//!    name refused walks, so a refused walk leaves no entry behind.
+//!    name refused walks, so a refused walk leaves no entry behind. The walks
+//!    precede every step of the window that frees frames (the kill, the
+//!    destroys of the children of checks 1 and 2, the worker's fault), since
+//!    memhog takes back freed frames only at its next tick and memmgr serves a
+//!    page from them to any node meanwhile: a walk in that gap would take its
+//!    node table's page from them and succeed. The phase's line reports how
+//!    long the walks took (`cold_walks_ms`), the time they delay the kill.
 //!
 //! Before the window the phase also requires the root mount's filesystem
 //! driver (`fatfs:/`) to be a reserve node and the `/data` mount's
@@ -301,6 +308,8 @@ pub(super) struct Checks
     /// The outcome of each cold walk: [`WALKED`], the error label, or
     /// [`NO_REPLY`] for a walk not made.
     cold: [u64; COLD_NAMES],
+    /// How long the cold walks took, in milliseconds.
+    cold_walks_ms: u128,
 }
 
 impl Checks
@@ -350,6 +359,7 @@ impl Checks
             renamed_label: None,
             cold_dir,
             cold: [NO_REPLY; COLD_NAMES],
+            cold_walks_ms: 0,
         }
     }
 
@@ -365,10 +375,12 @@ impl Checks
         }
     }
 
-    /// Check 5's walks, inside the window. Allocates nothing and logs
+    /// Check 5's walks, first in the window, before any step that frees
+    /// frames (see the module documentation). Allocates nothing and logs
     /// nothing.
     pub(super) fn cold_walks(&mut self)
     {
+        let start = std::time::Instant::now();
         let ipc_buf = std::os::seraph::current_ipc_buf();
         for (index, slot) in self.cold.iter_mut().enumerate()
         {
@@ -383,6 +395,7 @@ impl Checks
                 Err(label) => label,
             };
         }
+        self.cold_walks_ms = start.elapsed().as_millis();
     }
 
     /// Check 3's fault, inside the window. Allocates nothing and logs nothing.
@@ -464,10 +477,12 @@ impl Checks
         let shown = |staged: bool| if staged { "ok" } else { "not staged" };
         std::os::seraph::log!(
             "{phase}: creates at critical memory, attempts={attempts} reserve_create={} \
-             renamed_create={} worker_restart={} cold_walks_refused={refused}/{COLD_NAMES}",
+             renamed_create={} worker_restart={} cold_walks_refused={refused}/{COLD_NAMES} \
+             cold_walks_ms={}",
             shown(self.creator.is_some()),
             shown(self.creator.is_some()),
-            shown(self.worker.is_some())
+            shown(self.worker.is_some()),
+            self.cold_walks_ms
         );
         if self.creator.is_none()
         {

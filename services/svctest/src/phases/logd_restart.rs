@@ -100,9 +100,11 @@
 //! reports, and when no stop line follows it, the phase reports the stop as
 //! served during the wait or before logd's death reached svcmgr.
 //!
-//! The kill comes first in the window: oomd stops the fixture its grace after
-//! the level reads `CRITICAL` (`OOMD_GRACE_MS`, 2 s in its test recipe), and
-//! the restart has to come before that stop, though logd's death reaches
+//! The kill comes first in the window but for the cold walks of
+//! `super::critical_creates`, which precede every step that frees frames:
+//! oomd stops the fixture its grace after the level reads `CRITICAL`
+//! (`OOMD_GRACE_MS`, 2 s in its test recipe), and the restart has to come
+//! before that stop, though logd's death reaches
 //! svcmgr only once the crash service, when the boot stages it, has reported
 //! and declined the fault, which its `FAULT_BOUND` holds to 2 s
 //! (`services/crashd/docs/operation.md` § Bounds). Nothing orders the two: a
@@ -261,11 +263,11 @@ pub fn logd_reserve_phase(caps: &Caps)
         phase,
         super::oom::WindowEnd::Hold(RESERVE_HOLD),
         || {
+            creates.cold_walks();
             killed_us = super::oom::elapsed_us();
             fault_main(&threads, phase);
             creates.creates();
             creates.fault_worker();
-            creates.cold_walks();
         },
     );
     // The level has fallen, so memhog has been stopped by now.

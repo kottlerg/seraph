@@ -490,9 +490,8 @@ fn trace(ctx: &Context, args: &PathAccountTraceArgs) -> Result<()>
         {
             ensure!(
                 ctx.sysroot.join(UBENCH_RECIPE).is_file(),
-                "the init image runs no benchmark: stage ubench (`cp \
-                 sysroot/config/svcmgr/tests/ubench.svc sysroot/{UBENCH_RECIPE}`, then \
-                 `cargo xtask mkdisk --repack-only`)"
+                "the init image runs no benchmark: stage ubench with `cargo xtask mkdisk \
+                 --arch {arch} --harness init --ubench`"
             );
         }
         // The trace boots, so `main` admitted no build: the plugin's compile

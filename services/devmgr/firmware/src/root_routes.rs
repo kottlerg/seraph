@@ -19,8 +19,10 @@ use alloc::vec::Vec;
 use ::aml::encoding::{OP_PACKAGE, OP_VAR_PACKAGE, data_object_len, integer, name_string, package};
 use firmware_tables::acpi::{SDT_HDR_LEN, sdt_length};
 
+use ::aml::resource::{self, Resource};
+
 use crate::aml::{
-    Collect, CrsResource, MAX_DEPTH, Term, crs_resources, method, named_package, record, term_step,
+    Collect, MAX_CRS_RESOURCES, MAX_DEPTH, Term, method, named_package, record, term_step,
 };
 
 /// One `INTx` route of a PCI root bus.
@@ -82,8 +84,9 @@ pub(crate) struct Link
 {
     /// The last segment of its name.
     pub(crate) name: [u8; 4],
-    /// The interrupts of its static `_CRS`, in template order.
-    pub(crate) lines: Option<Vec<u32>>,
+    /// The interrupt each descriptor of its static `_CRS` allocates, by the
+    /// descriptor's position in the template ([`interrupts`]).
+    pub(crate) lines: Option<Vec<Option<u32>>>,
 }
 
 /// The `_PRT` packages of a machine's PCI host bridges and its interrupt
@@ -100,9 +103,11 @@ pub(crate) struct Link
 /// Package `{Address, Pin, Source, Source Index}` (ACPI 6.5 § 6.2.13): the
 /// device number is the high word of Address, the pin 0..=3 for
 /// `INTA`..=`INTD`. A Source of zero makes Source Index the GSI. A Source
-/// that names a device takes the interrupt at position Source Index among
-/// those the static `_CRS` of the interrupt link device (`_HID` or `_CID`
-/// `PNP0C0F`) of that name reports ([`crs_resources`]); the name is matched
+/// that names a device takes the interrupt of the resource descriptor at
+/// position Source Index of the static `_CRS` of the interrupt link device
+/// (`_HID` or `_CID` `PNP0C0F`) of that name, the first line of an IRQ or
+/// Extended Interrupt descriptor, and no line from any other descriptor
+/// ([`interrupts`]); the name is matched
 /// on its last segment, and one that no link device or several have, or a
 /// link device whose `_CRS` is a Method, gives the entry no line. The walk
 /// is [`crate::aml::devices`]'s: static, bounded, and stopped at a construct
@@ -417,9 +422,10 @@ pub(crate) fn take<'a>(d: &Dev<'a>, name: Option<[u8; 4]>) -> Take<'a>
     }
 }
 
-/// The interrupt at `index` of the one link device of `links` named
-/// `name`: none when no link device or several have the name, or its
-/// `_CRS` is not static or reports fewer interrupts.
+/// The interrupt of the descriptor at `index` of the static `_CRS` of the
+/// one link device of `links` named `name`: none when no link device or
+/// several have the name, its `_CRS` is not static or has fewer
+/// descriptors, or that descriptor allocates no interrupt.
 pub(crate) fn link_line(links: &[Link], name: [u8; 4], index: u32) -> Option<u32>
 {
     let mut named = links.iter().filter(|l| l.name == name);
@@ -428,29 +434,33 @@ pub(crate) fn link_line(links: &[Link], name: [u8; 4], index: u32) -> Option<u32
     {
         return None;
     }
-    link.lines
-        .as_ref()?
-        .get(usize::try_from(index).ok()?)
-        .copied()
+    *link.lines.as_ref()?.get(usize::try_from(index).ok()?)?
 }
 
-/// The interrupt lines the resource template `crs` reports, in order.
-fn interrupts(crs: &[u8]) -> Result<Vec<u32>, TryReserveError>
+/// The interrupt each descriptor of the resource template `crs` allocates,
+/// in template order, so a `_PRT` Source Index names its entry (ACPI 6.5
+/// § 6.2.13): the first line of an IRQ descriptor (its lowest mask bit) or of
+/// an Extended Interrupt descriptor, as an OS reads a link's current
+/// setting; none for a descriptor that names no line, for any other kind, and
+/// for one whose length does not fit its kind. At most
+/// [`MAX_CRS_RESOURCES`] descriptors, ending at the End Tag or at a
+/// descriptor running past the template.
+fn interrupts(crs: &[u8]) -> Result<Vec<Option<u32>>, TryReserveError>
 {
     let mut lines = Vec::new();
-    let mut error = None;
-    crs_resources(crs, |resource| {
-        if let CrsResource::Interrupt { line, .. } = resource
-            && error.is_none()
+    for descriptor in resource::descriptors(crs).take(MAX_CRS_RESOURCES)
+    {
+        let line = match descriptor
         {
-            match lines.try_reserve(1)
-            {
-                Ok(()) => lines.push(line),
-                Err(e) => error = Some(e),
-            }
-        }
-    });
-    error.map_or(Ok(lines), Err)
+            Ok(Resource::Irq(irq)) => (irq.mask != 0).then(|| irq.mask.trailing_zeros()),
+            Ok(Resource::ExtendedIrq(irq)) => irq.lines().next(),
+            Ok(_) | Err(resource::Error::Malformed { .. }) => None,
+            Err(resource::Error::Truncated) => break,
+        };
+        lines.try_reserve(1)?;
+        lines.push(line);
+    }
+    Ok(lines)
 }
 
 /// Call `take` with the device number, the pin (1..=4) and the source of
@@ -625,6 +635,14 @@ pub(crate) mod tests
     /// An Extended Interrupt descriptor of `lines`, and the End Tag.
     fn ext_irq(lines: &[u32]) -> Vec<u8>
     {
+        let mut out = ext_irq_descriptor(lines);
+        out.extend([0x79, 0x00]);
+        out
+    }
+
+    /// An Extended Interrupt descriptor of `lines`.
+    fn ext_irq_descriptor(lines: &[u32]) -> Vec<u8>
+    {
         let len = u16::try_from(2 + 4 * lines.len()).unwrap();
         let mut out = vec![0x89];
         out.extend(len.to_le_bytes());
@@ -633,7 +651,6 @@ pub(crate) mod tests
         {
             out.extend(l.to_le_bytes());
         }
-        out.extend([0x79, 0x00]);
         out
     }
 
@@ -701,7 +718,11 @@ pub(crate) mod tests
             entry(4, 3, &path, 0),
             entry(5, 2, b"LNKB", 1),
         ]);
-        let mut body = link("LNKB", &[50, 51]);
+        let mut crs = ext_irq_descriptor(&[50, 51]);
+        crs.extend(ext_irq(&[60]));
+        let mut body = named("_HID", &string("PNP0C0F"));
+        body.extend(named("_CRS", &buffer(&crs)));
+        let mut body = device("LNKB", &body);
         body.extend(bridge(&named("_PRT", &prt)));
         let first = table(&body);
         let second = table(&link("LNKA", &[40]));
@@ -711,8 +732,37 @@ pub(crate) mod tests
                 route(2, 2, 77),
                 route(3, 1, 40),
                 route(4, 4, 40),
-                route(5, 3, 51)
+                route(5, 3, 60)
             ]
+        );
+    }
+
+    // Defect caught: Source Index read as a position among the interrupts the
+    // link's `_CRS` reports, not among its resource descriptors, so a
+    // descriptor of several lines, or an IRQ descriptor of several mask bits,
+    // shifted every index after it, and an index inside one descriptor named a
+    // line the firmware does not route.
+    #[test]
+    fn source_index_names_a_resource_descriptor()
+    {
+        let prt = package_val(&[
+            entry(1, 0, b"LNKC", 0),
+            entry(2, 0, b"LNKC", 1),
+            entry(3, 0, b"LNKC", 2),
+            entry(4, 0, b"LNKC", 3),
+        ]);
+        // An IRQ descriptor of IRQs 5 and 9, a fixed I/O range, an Extended
+        // Interrupt descriptor of 70 and 71, and the End Tag.
+        let mut crs = vec![0x22, 0x20, 0x02];
+        crs.extend([0x4B, 0x60, 0x00, 0x08]);
+        crs.extend(ext_irq(&[70, 71]));
+        let mut link = named("_HID", &string("PNP0C0F"));
+        link.extend(named("_CRS", &buffer(&crs)));
+        let mut body = device("LNKC", &link);
+        body.extend(bridge(&named("_PRT", &prt)));
+        assert_eq!(
+            routes_of(&[&table(&body)]),
+            [route(1, 1, 5), route(3, 1, 70)]
         );
     }
 
@@ -778,7 +828,7 @@ pub(crate) mod tests
 /// one term to the next with `term`'s dispatch of each term to its step and
 /// its recursion under `MAX_DEPTH`, the element loop of `prt_entries`, the
 /// loop of `routes` over the entries, and the collection of a link's lines by
-/// `interrupts` over `crs_resources`; the fuzz target `devmgr-firmware`, the
+/// `interrupts` over the template's descriptors; the fuzz target `devmgr-firmware`, the
 /// replay of the checked-in inputs and the unit tests check them. The steps
 /// shared with `crate::aml` are proven there.
 #[cfg(kani)]
@@ -950,7 +1000,7 @@ mod proofs
                 kani::assume(n <= 2);
                 for _ in 0..n
                 {
-                    lines.push(kani::any());
+                    lines.push(kani::any::<Option<u32>>());
                 }
                 Some(lines)
             }

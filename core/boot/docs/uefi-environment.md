@@ -125,17 +125,17 @@ and nothing the kernel reads is kept on it (§ Stack). UEFI memory map entries f
 protocol, notifying to the kernel that these regions are in use and must not be reused until
 explicitly reclaimed; [memory-map.md](memory-map.md) owns the full translation policy.
 
-Two `AllocatePages` allocations are returned with `FreePages` before `ExitBootServices`,
-each zeroed first: the kernel ELF file buffer, once step 3 has copied the image out, and,
-on RISC-V, the paging-mode probe root, once the mode is negotiated
-([memory-map.md](memory-map.md) § Allocation-Class Classification). The only other
-deallocation before `ExitBootServices` is `FreePool` on the pool buffers firmware returns
-from `LocateHandleBuffer` and GOP `QueryMode`. A persistent-store region whose base the
-firmware refused to record is freed unzeroed, since the bootloader never wrote it
-([boot-flow.md](boot-flow.md) § Persistent store). Every other allocation is made once and
-kept; the bootloader does not implement a heap, and the scratch it keeps past
-`ExitBootServices`, its stack aside (§ Stack), is recorded in `BootInfo.reclaim_ranges` for the
-kernel to reclaim.
+Two `AllocatePages` allocations are returned with `FreePages` before `ExitBootServices`, each zeroed
+first: the kernel ELF file buffer, once step 3 has copied the image out, and, on RISC-V, the
+paging-mode probe root, once the mode is negotiated ([memory-map.md](memory-map.md)
+§ Allocation-Class Classification). The only other deallocation before `ExitBootServices` is
+`FreePool` on the pool buffers firmware returns from `LocateHandleBuffer` and GOP `QueryMode`. A
+persistent-store region whose base the firmware refused to record is freed unzeroed, since the
+bootloader never wrote it ([boot-flow.md](boot-flow.md) § Persistent store), and so is the
+persistent-store placement's memory map buffer, once the largest conventional run is read from it.
+Every other allocation is made once and kept; the bootloader does not implement a heap, and the
+scratch it keeps past `ExitBootServices`, its stack aside (§ Stack), is recorded in
+`BootInfo.reclaim_ranges` for the kernel to reclaim.
 
 ---
 

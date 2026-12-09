@@ -1014,7 +1014,7 @@ fn query_sleep(
     let Some(derived) = power.derive_control()
     else
     {
-        std::os::seraph::log!(warn: "sleep: S{state} query refused, no sleep register");
+        std::os::seraph::log!(warn: "sleep: S{state} query refused, sleep register not derived");
         return Err(acpid_errors::NO_DEVICE);
     };
     let register = match derived.register

@@ -778,10 +778,10 @@ mod tests
     }
 
     /// The asm instructions of a source line's code, in order: each literal
-    /// split at its `\n` and `;` separators, each trimmed, the empty ones
-    /// dropped, and each leading label (`1:`, `name:`) split off as an
-    /// item of its own, so the walk refuses it as a label and reads the
-    /// instruction after it.
+    /// split at its `\n` and `;` separators, its `\t` escapes read as
+    /// spaces, each trimmed, the empty ones dropped, and each leading label
+    /// (`1:`, `name:`) split off as an item of its own, so the walk refuses
+    /// it as a label and reads the instruction after it.
     fn instructions(line: &str) -> Vec<String>
     {
         let mut out = Vec::new();
@@ -792,6 +792,7 @@ mod tests
             .flat_map(|s| s.split("\\n").flat_map(|i| i.split(';')));
         for piece in pieces
         {
+            let piece = piece.replace("\\t", " ");
             let mut rest = piece.trim();
             while let Some((label, after)) = rest.split_once(':')
             {
@@ -826,7 +827,7 @@ mod tests
         let mut stores = 0;
         for line in src.lines()
         {
-            let is_return = literals(line)
+            let is_return = instructions(line)
                 .iter()
                 .any(|i| mnemonics.contains(&i.as_str()));
             if is_return && line.contains("// late_tick:")
@@ -916,12 +917,33 @@ mod tests
         "xor", "pop", "shl", "shr", "inc", "dec",
     ];
 
+    /// The riscv64 integer registers by number: the ABI name of `x<n>`.
+    const RISCV_ABI: [&str; 32] = [
+        "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1", "a0", "a1", "a2", "a3", "a4",
+        "a5", "a6", "a7", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "t3", "t4",
+        "t5", "t6",
+    ];
+
+    /// The one name of riscv64 register `reg`, whichever it is written by: its
+    /// ABI name for `x<n>` and for `fp` (`s0`); any other text as it is.
+    fn riscv_register(reg: &str) -> &str
+    {
+        if reg == "fp"
+        {
+            return "s0";
+        }
+        reg.strip_prefix('x')
+            .and_then(|n| n.parse::<usize>().ok())
+            .and_then(|n| RISCV_ABI.get(n).copied())
+            .unwrap_or(reg)
+    }
+
     /// Whether `insn` (one asm instruction, trimmed) writes `reg`, or may: a
     /// write to the register as the first operand, an instruction that writes
     /// it implicitly, a call, or anything the walk cannot read.
     fn writes(insn: &str, reg: &str) -> bool
     {
-        let (mnemonic, operands) = insn.split_once(' ').unwrap_or((insn, ""));
+        let (mnemonic, operands) = insn.split_once(char::is_whitespace).unwrap_or((insn, ""));
         let first = operands.split(',').next().unwrap_or("").trim();
         if reg == "eax"
         {
@@ -951,7 +973,7 @@ mod tests
             || mnemonic.starts_with("csrs")
             || mnemonic.starts_with("csrc")
             || mnemonic == "fence";
-        !reads_only && first == reg
+        !reads_only && riscv_register(first) == riscv_register(reg)
     }
 
     /// Check each store of a resume PC in `src`: walking back from it, the
@@ -982,7 +1004,9 @@ mod tests
                     continue;
                 }
                 let insns = instructions(lines[back]);
-                if literals(lines[back]).is_empty()
+                // A macro's literal arguments are no instructions of its
+                // expansion, which may write the register.
+                if literals(lines[back]).is_empty() || prev.contains("!(")
                 {
                     return Err(format!(
                         "line {}: the walk from the store met code it cannot read: {prev}",
@@ -1133,10 +1157,28 @@ mod tests
             // A label alone before an unchanged load's store.
             "\"ld t0, 248(sp)\",\n\"2: csrw sepc, t0\",\nuser_resume_store_asm!(\"t0\"),",
             "\"ld t0, 248(sp)\",\n\"call {f}\",\nuser_resume_store_asm!(\"t0\"),",
+            // A clobber through the register's number.
+            "\"ld t0, 248(sp)\",\n\"addi x5, x5, 4\",\nuser_resume_store_asm!(\"t0\"),",
+            "\"ld t0, 248(sp)\",\n\"mv x5, a0\",\nuser_resume_store_asm!(\"t0\"),",
+            // A clobber with a tab after its mnemonic.
+            "\"ld t0, 248(sp)\",\n\"li\\tt0, 0\",\nuser_resume_store_asm!(\"t0\"),",
+            // A macro between, whose literal argument reads as no instruction.
+            "\"ld t0, 248(sp)\",\nclobber!(\"t0\"),\nuser_resume_store_asm!(\"t0\"),",
         ]
         {
             assert!(resume_pc_loads(bad, riscv_sepc_load).is_err(), "{bad}");
         }
+    }
+
+    // Defect caught: the return count read a return only as a whole literal,
+    // so one inside a literal of several instructions or behind a label was
+    // not counted, and a return added that way without its store passed.
+    #[test]
+    fn a_return_inside_a_longer_literal_is_counted()
+    {
+        let src = "\"swapgs\\n sysretq\",\n\"87: iretq\",\n\"csrw sepc, t0; sret\",";
+        assert_eq!(returns_and_stores(src, &["iretq", "sysretq"]), (2, 0, 0));
+        assert_eq!(returns_and_stores(src, &["sret"]), (1, 0, 0));
     }
 
     // Defect guarded: a return to user mode added without the store of its
@@ -1161,14 +1203,3 @@ mod tests
         assert_eq!(riscv_outside, 0);
     }
 }
-    // Defect caught: the return count read a return only as a whole literal,
-    // so one inside a literal of several instructions or behind a label was
-    // not counted, and a return added that way without its store passed.
-    #[test]
-    fn a_return_inside_a_longer_literal_is_counted()
-    {
-        let src = "\"swapgs\\n sysretq\",\n\"87: iretq\",\n\"csrw sepc, t0; sret\",";
-        assert_eq!(returns_and_stores(src, &["iretq", "sysretq"]), (2, 0, 0));
-        assert_eq!(returns_and_stores(src, &["sret"]), (1, 0, 0));
-    }
-

@@ -1555,8 +1555,8 @@ unsafe fn deposit_transfer_failed_reply(caller: *mut crate::sched::thread::Threa
 /// when the receive parked, since the server then blocks, and with
 /// [`WakeHint::WakerRuns`] otherwise, since the server runs on. A caller
 /// placed on the server's CPU at the server's rank or above runs before the
-/// server returns to user mode. A reply to a fault-blocked thread wakes it
-/// at once, as `SYS_IPC_REPLY` does (core/kernel/docs/syscalls.md
+/// server returns to user mode. A fault-blocked caller is woken the same way,
+/// resuming in its fault path (core/kernel/docs/syscalls.md
 /// § `SYS_IPC_REPLY_RECV`).
 ///
 /// [`WakeHint::Sync`]: crate::sched::WakeHint::Sync
@@ -1600,16 +1600,12 @@ pub fn sys_ipc_reply_recv(tf: UserFrame) -> Result<u64, SyscallError>
     unsafe { preallocate_receive(tcb, cspace_ptr) }?;
 
     // SAFETY: tcb is the calling thread's valid TCB and tf its frame; no lock
-    // is held. An owed caller is woken below, on every path.
-    let caller = match unsafe { deposit_reply(tf, tcb, label, data_count, cap_count) }?
-    {
-        ReplyDeposit::Owed(caller) => Some(caller),
-        ReplyDeposit::Woken => None,
-    };
+    // is held. The caller is woken below, on every path.
+    let caller = unsafe { deposit_reply(tf, tcb, label, data_count, cap_count) }?;
     // The reply gives the caller back its turn, before the receive below can
     // take the next caller's.
     // SAFETY: caller is pinned by the claim; tcb is the running thread.
-    let returned = caller.map(|caller| unsafe { crate::sched::turn::return_turn(tcb, caller) });
+    let returned = unsafe { crate::sched::turn::return_turn(tcb, caller) };
 
     // Open the park episode before the recv-queue link can publish.
     // SAFETY: tcb is the running caller, not yet claimable.
@@ -1623,37 +1619,35 @@ pub fn sys_ipc_reply_recv(tf: UserFrame) -> Result<u64, SyscallError>
     // is read before the wake, after which it may run and exit elsewhere. A
     // parked receive's wake may reserve the caller for the schedule() of
     // deliver_after_park below.
-    let (runs_first, passed) = caller.map_or((false, None), |caller| {
-        let hint = if returned == Some(crate::sched::turn::Returned::RanOut)
-        {
-            crate::sched::WakeHint::None
-        }
-        else if matches!(received, Ok(Received::Parked))
-        {
-            crate::sched::WakeHint::Sync
-        }
-        else
-        {
-            crate::sched::WakeHint::WakerRuns
-        };
-        if hint == crate::sched::WakeHint::Sync
-        {
-            // SAFETY: caller is pinned by the claim; its deposit is stamped,
-            // and this is its wake. tcb is the running thread, the waker, its
-            // park committed in this syscall, and its pin dropped before
-            // this wake; its schedule() follows in deliver_after_park, which
-            // takes the reservation, with interrupts disabled from the
-            // reservation until then.
-            (false, unsafe { wake_replied_passing(caller) })
-        }
-        else
-        {
-            // SAFETY: caller is pinned by the claim; its deposit is stamped,
-            // and this is its wake. tcb is the running thread, the waker,
-            // which runs on.
-            (unsafe { wake_replied(caller, tcb, hint) }, None)
-        }
-    });
+    let hint = if returned == crate::sched::turn::Returned::RanOut
+    {
+        crate::sched::WakeHint::None
+    }
+    else if matches!(received, Ok(Received::Parked))
+    {
+        crate::sched::WakeHint::Sync
+    }
+    else
+    {
+        crate::sched::WakeHint::WakerRuns
+    };
+    let (runs_first, passed) = if hint == crate::sched::WakeHint::Sync
+    {
+        // SAFETY: caller is pinned by the claim; its deposit is stamped, and
+        // this is its wake. tcb is the running thread, the waker, its park
+        // committed in this syscall, and its pin dropped before this wake;
+        // its schedule() follows in deliver_after_park, which takes the
+        // reservation, with interrupts disabled from the reservation until
+        // then.
+        (false, unsafe { wake_replied_passing(caller) })
+    }
+    else
+    {
+        // SAFETY: caller is pinned by the claim; its deposit is stamped, and
+        // this is its wake. tcb is the running thread, the waker, which runs
+        // on.
+        (unsafe { wake_replied(caller, tcb, hint) }, None)
+    };
 
     // SAFETY: tcb validated above; ipc_buffer is written only by this thread's
     // own SYS_IPC_BUFFER_SET, so it cannot change during this syscall.
@@ -1785,25 +1779,15 @@ unsafe fn wake_replied_passing(
     }
 }
 
-/// What [`deposit_reply`] leaves owed.
-#[cfg(not(test))]
-enum ReplyDeposit
-{
-    /// The reply is deposited in the `SYS_IPC_CALL` caller, which the won
-    /// reply claim pins, and its disposition stamped; its wake is owed.
-    Owed(*mut crate::sched::thread::ThreadControlBlock),
-    /// The reply went to a fault-blocked thread, already woken
-    /// ([`reply_to_fault`]).
-    Woken,
-}
-
 /// The reply of `SYS_IPC_REPLY` and `SYS_IPC_REPLY_RECV` as the running
 /// server `tcb`: claim the binding, stage the reply's `label`, its
 /// `data_count` data words and its `cap_count` capabilities into the
 /// claimed caller, move the capabilities, and stamp the deposit
-/// ([`sys_ipc_reply`] describes the protocol). The caller's wake is left to
-/// the syscall, which places it by what the server does next; a reply to a
-/// fault-blocked thread wakes it here.
+/// ([`sys_ipc_reply`] describes the protocol), or, for a fault-blocked
+/// caller, record the fault's outcome ([`reply_to_fault`]). Returns the
+/// caller, whose wake is left to the syscall, which places it by what the
+/// server does next, a `SYS_IPC_CALL` caller and a fault-blocked thread
+/// alike.
 ///
 /// # Errors
 /// `InvalidCapability` when no caller is bound, after the payload and
@@ -1814,9 +1798,9 @@ enum ReplyDeposit
 ///
 /// # Safety
 /// `tcb` must be the calling thread's valid TCB and `tf` its frame, in
-/// syscall context with no lock held. An [`ReplyDeposit::Owed`] caller must
-/// be woken with `enqueue_and_wake` before the syscall returns: its
-/// `wake_in_flight` pin holds its teardown until then.
+/// syscall context with no lock held. The returned caller must be woken
+/// with `enqueue_and_wake` before the syscall returns: its `wake_in_flight`
+/// pin holds its teardown until then.
 #[cfg(not(test))]
 #[expect(
     clippy::inline_always,
@@ -1830,7 +1814,7 @@ unsafe fn deposit_reply(
     label: u64,
     data_count: usize,
     cap_count: usize,
-) -> Result<ReplyDeposit, SyscallError>
+) -> Result<*mut crate::sched::thread::ThreadControlBlock, SyscallError>
 {
     // Claim the binding first. `endpoint_reply` CASes `reply_tcb` from the
     // bound caller to null; a canceller or a dealloc of either thread that
@@ -1861,7 +1845,7 @@ unsafe fn deposit_reply(
         // SAFETY: tcb is the calling thread's valid TCB; caller is the
         // fault-blocked thread whose reply claim it won; no lock is held.
         return unsafe { reply_to_fault(tf, tcb, caller, label, data_count, cap_count) }
-            .map(|_| ReplyDeposit::Woken);
+            .map(|()| caller);
     }
 
     // A SYS_IPC_CALL caller: read the reply's data words and the reply cap
@@ -1967,7 +1951,7 @@ unsafe fn deposit_reply(
             crate::sched::thread::PARK_DISPOSITION_REPLY,
         );
     }
-    Ok(ReplyDeposit::Owed(caller))
+    Ok(caller)
 }
 
 /// `SYS_IPC_REPLY` (1): reply to a blocked caller.
@@ -2020,11 +2004,7 @@ pub fn sys_ipc_reply(tf: UserFrame) -> Result<u64, SyscallError>
     }
     // SAFETY: tcb is the calling thread's valid TCB and tf its frame; no lock
     // is held. An owed caller is woken below.
-    let caller = match unsafe { deposit_reply(tf, tcb, label, data_count, cap_count) }?
-    {
-        ReplyDeposit::Owed(caller) => caller,
-        ReplyDeposit::Woken => return Ok(0),
-    };
+    let caller = unsafe { deposit_reply(tf, tcb, label, data_count, cap_count) }?;
 
     // SAFETY: caller is pinned by the claim.
     debug_assert_eq!(unsafe { (*caller).magic }, crate::sched::thread::TCB_MAGIC);
@@ -2066,14 +2046,16 @@ pub fn sys_ipc_reply(tf: UserFrame) -> Result<u64, SyscallError>
 /// an unreadable word deposits no reason rather than failing the reply. A
 /// REDIRECT reply's one cap is resolved in `server`'s `CSpace`
 /// ([`stage_redirect`]); a refusal takes the unhandled outcome and returns its
-/// error. The outcome is recorded for the fault helper and the faulter woken;
-/// it resumes in `fault_dispatch`, not with a syscall value. The won
-/// `reply_tcb` CAS means no canceller also wakes the faulter, so recording the
-/// outcome here is race-free.
+/// error. The outcome is recorded for the fault helper and the deposit
+/// stamped; the faulter's wake is left to the syscall, as a `SYS_IPC_CALL`
+/// caller's is, and it resumes in `fault_dispatch`, not with a syscall value.
+/// The won `reply_tcb` CAS means no canceller also wakes the faulter, so
+/// recording the outcome here is race-free.
 ///
 /// # Errors
 /// [`stage_redirect`]'s, for a refused REDIRECT reply; the faulter is woken
-/// with the unhandled outcome first.
+/// here with the unhandled outcome first, as a failed `SYS_IPC_REPLY` wakes
+/// its caller, since the syscall returns the error without a wake.
 ///
 /// # Safety
 /// `server` must be the calling thread's valid TCB and `tf` its frame, in
@@ -2087,9 +2069,9 @@ unsafe fn reply_to_fault(
     label: u64,
     data_count: usize,
     cap_count: usize,
-) -> Result<u64, SyscallError>
+) -> Result<(), SyscallError>
 {
-    let mut result = Ok(0);
+    let mut result = Ok(());
     let outcome = if label == syscall::FAULT_REPLY_REDIRECT
     {
         // SAFETY: the contract above, which is stage_redirect's.
@@ -2129,32 +2111,28 @@ unsafe fn reply_to_fault(
     // SAFETY: caller pinned by the claim; the episode's exclusive claim is the
     // reply_tcb CAS won inside endpoint_reply.
     unsafe { crate::sched::thread::stamp_deposit_episode(caller) };
-    // The fault reply gives the faulter back its turn and, between fair
-    // threads, passes it on this CPU unless that turn ran out; the handler
-    // runs on. Any other pair is placed with no hint, as the faulter's wake
-    // comes before the rest of the handler's syscall.
-    // SAFETY: caller pinned by the claim; server is the running thread.
-    let returned = unsafe { crate::sched::turn::return_turn(server, caller) };
-    // SAFETY: caller pinned by the claim.
-    debug_assert_eq!(unsafe { (*caller).magic }, crate::sched::thread::TCB_MAGIC);
-    // SAFETY: caller pinned by the claim; the level is read as a hint.
-    let caller_level = unsafe { (*caller).priority };
-    // SAFETY: server is the running thread.
-    let server_level = unsafe { (*server).priority };
-    let both_fair =
-        crate::sched::is_fair_level(caller_level) && crate::sched::is_fair_level(server_level);
-    let hint = if both_fair && returned != crate::sched::turn::Returned::RanOut
+    if result.is_ok()
     {
-        crate::sched::WakeHint::WakerRuns
+        return result;
     }
-    else
+    // A refused redirect: the syscall returns the error and wakes no one, so
+    // the faulter is woken here as a SYS_IPC_REPLY wakes its caller, with its
+    // turn given back, the handler running on.
+    // SAFETY: caller pinned by the claim; server is the running thread.
+    let hint = match unsafe { crate::sched::turn::return_turn(server, caller) }
     {
-        crate::sched::WakeHint::None
+        crate::sched::turn::Returned::RanOut => crate::sched::WakeHint::None,
+        crate::sched::turn::Returned::NotHeld | crate::sched::turn::Returned::InTime =>
+        {
+            crate::sched::WakeHint::WakerRuns
+        }
     };
     // SAFETY: caller pinned by the claim, its deposit stamped, and this its
     // only wake; server is the running thread. The handler does not yield
-    // here, inside its reply's deposit: a fair pair's wake passes, and no
-    // other pair's wake is a WakerRuns one.
+    // here, inside its reply's deposit, where SYS_IPC_REPLY_RECV still holds
+    // its endpoint's pin: a faulter above the handler's rank preempts it at
+    // its return to user mode, and one at its rank waits for it to block or
+    // its slice to end, on this error path alone.
     let _ = unsafe { wake_replied(caller, server, hint) };
     result
 }

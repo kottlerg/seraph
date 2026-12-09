@@ -1075,8 +1075,12 @@ a superpage window, which is backed from the window's node (below). Otherwise th
 the next node in the thread's order, and, when no node has a covering run, from the largest free run
 of any node. A fault taken by a queued receive thread (one whose CPU's table had no slot left for
 memmgr's endpoint), or that finds no thread parked on its node, every one of them busy, goes to a
-thread of any node, and is backed in that thread's order. This is a limit of this design, which puts
-no CPU in the fault message.
+thread of any node, and is backed in that thread's order. The reply that resumes the faulter wakes
+it after that thread's next receive, as a call's reply wakes its caller: onto that thread's CPU when
+the receive parks and the CPU queues no other thread
+([core/kernel/docs/scheduling-internals.md](../../../core/kernel/docs/scheduling-internals.md)
+§ Target CPU selection). The faulter then runs on the node its page was backed from, whichever node
+received the fault, and the fault message carries no CPU.
 
 A thread's *window class* is the node class its superpage windows take their runs from
 ([Superpage windows](#superpage-windows)): its own node's class when a run of that node has entered
@@ -1087,8 +1091,9 @@ window class of the thread that receives the fault opening it, so a window never
 on a node farther than the one that thread's refill would use. A later fault on a reserved chunk of
 the window takes its part whatever node its receiving thread is on, so the window lies whole on the
 node it was opened from, as one large page would. The receiving thread's node stands for the
-faulting thread's only while that thread stays on one node, and the scheduler places a thread with
-no regard to its node, a reply passing it to the replier's CPU
+faulting thread's only while that thread stays on one node: the reply to a fault received on
+another node moves the thread there, and the scheduler places its other wakes, and pulls it, with no
+regard to its node
 ([core/kernel/docs/scheduling-internals.md](../../../core/kernel/docs/scheduling-internals.md)
 § Target CPU selection): a window released on such a fault would keep its filled chunks where they
 are and lose its large leaf, for no locality the thread keeps. On a machine of one node every

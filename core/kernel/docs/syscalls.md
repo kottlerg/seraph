@@ -686,7 +686,8 @@ which a longer received message overwrites from word 0 (§ Calling Convention).
 2. The reply, as `SYS_IPC_REPLY`: it consumes the binding whether it succeeds or fails, and its
    errors are `SYS_IPC_REPLY`'s, with the same wake of a pending caller with the
    `IPC_REPLY_TRANSFER_FAILED` label on a payload or cap failure. A reply to a fault-blocked thread
-   resumes it at once, as `SYS_IPC_REPLY` does. An error here returns without receiving.
+   wakes it after part 3, as it wakes a caller, apart from a refused `FAULT_REPLY_REDIRECT`,
+   which wakes it here, with this thread running on. An error here returns without receiving.
 3. The receive, as `SYS_IPC_RECV`, with every timeout mode. The binding was consumed in part 2, so
    the receive releases no pending caller.
 

@@ -1089,8 +1089,7 @@ which `sys_thread_start`'s commit also takes, and holds it across its writes.
 (the `cpu_affinity` enforcement invariant below). Its synchronous rule reads `priority`, of the
 woken thread and of the waker running on its own CPU, and its RT rule the woken thread's, without
 `sched_lock`, as placement hints (the synchronous rule reads the woken thread's `serves_reply_recv`
-and the waker's `cpu_affinity` so too, the Reply prediction row below, and the waker's own
-`in_fault_delivery`, which the waker wrote itself before its delivery): a read that races a
+and the waker's `cpu_affinity` so too, the Reply prediction row below,): a read that races a
 priority change misjudges one placement, which the rules after it and the idle pull bound (§ Wake
 Protocol Invariants, "Target CPU selection"), and `enqueue_and_wake` links the thread at the
 `priority` it reads under the lock.
@@ -1763,7 +1762,7 @@ holds:
   to bound the wait.
 -  **The woken thread does not outrank the waker** (`run_queue::outranks` on the two `priority`
   values: one run queue above the other), **or its latest receive was a `SYS_IPC_REPLY_RECV`'s and
-  the waker can leave k** (the waker's `cpu_affinity` `AFFINITY_ANY` and `in_fault_delivery` clear,
+  the waker can leave k** (the waker's `cpu_affinity` `AFFINITY_ANY`,
   `WakerMobility` through `WakeView::waker_can_move`, read only when the woken thread outranks the
   waker; then `serves_reply_recv`, read only when, in addition, the waker can move). A fair waker's
   reply wake returns it to k, by its affinity or its sticky `resident_cpu`; a recipient that
@@ -1779,16 +1778,16 @@ holds:
   receive, with `Sync` when the receive parks, onto k with the server gone, and with `WakerRuns`
   when it runs on, which `wake_replied` places with k excluded when the server outranks an RT caller
   (below), and which passes a fair caller behind the server, as it would on any CPU the server ran
-  on. A waker that cannot leave k is not admitted: one with hard
-  affinity, which rule 1 returns to k ahead of any exclusion, so that it would wait behind a
-  recipient serving a backlog there, and a thread in a fault delivery, whose resume reply wakes it
-  at once (`reply_to_fault`, `WakeHint::None`), before the handler's receive, and so by rule 4 to k
-  behind the handler while no CPU of its window idles. When the recipient outranks such a waker,
-  the other rules place it with k excluded, as `select_target_cpu_excluding` excludes a CPU, the RT
-  rule's preferred pick included, so the recipient's preferred CPU being k (where it last ran beside
-  an unpinned caller) does not return it there. The waker's two fields are read without a lock:
-  `in_fault_delivery` is its own, written by the waker before its delivery and read on its own CPU
-  in the syscall that wakes the recipient, and `cpu_affinity` is a placement hint, as the woken
+  on. A waker that cannot leave k is not admitted: one with hard affinity, which rule 1 returns to
+  k ahead of any exclusion, so that it would wait behind a recipient serving a backlog there. When
+  the recipient outranks such a waker, the other rules place it with k excluded, as
+  `select_target_cpu_excluding` excludes a CPU, the RT rule's preferred pick included, so the
+  recipient's preferred CPU being k (where it last ran beside an unpinned caller) does not return it
+  there. A thread in a fault delivery is a waker like any other: its handler's reply wakes it as a
+  caller's, a `SYS_IPC_REPLY_RECV`'s after its receive, and only a refused `FAULT_REPLY_REDIRECT`
+  wakes it inside the reply (`reply_to_fault`), with `WakeHint::WakerRuns`, as a plain reply wakes
+  its caller. The waker's `cpu_affinity` is read without a lock,
+  as a placement hint, as the woken
   thread's is; an affinity change racing the call misjudges one placement, which the pull bounds.
   The bit is the recipient's own prediction of how it replies, written by the thread itself
   (`receive_on`, Relaxed) before its receive can link it on the recv queue or publish it in its
@@ -1806,8 +1805,9 @@ holds:
 
 **The waker that runs on.** A reply after which the server runs on passes `WakeHint::WakerRuns`:
 a `SYS_IPC_REPLY`, the reply of a `SYS_IPC_REPLY_RECV` whose receive did not park (it bound a
-queued caller, a try-once found none, its park was refused, or it failed), and the reply to a fault
-(`reply_to_fault`) when the handler and the faulter are both fair. Its CPU k is busy whatever its
+queued caller, a try-once found none, its park was refused, or it failed), each of them to a
+fault-blocked thread as to a caller, and a refused `FAULT_REPLY_REDIRECT` (`reply_to_fault`), whose
+reply wakes the faulter before any receive. Its CPU k is busy whatever its
 load reads. A reply whose caller's turn ran out during the request passes `WakeHint::None` instead
 (`turn::Returned::RanOut`), so the caller goes to the tail with a fresh turn
 ([scheduler.md](scheduler.md) § Time Slice Policy). A fair caller is passed on k (rule P), whatever

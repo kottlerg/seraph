@@ -445,8 +445,11 @@ kernel code, per [arch-interface.md](arch-interface.md) § `cpu`.
    [abi/boot-protocol/README.md](../../../abi/boot-protocol/README.md) § riscv64 Interrupt Ids)
    are below `ROOT_IRQ_COUNT` and disjoint from an admitted domain's; put each in MSI delivery
    mode with every source disabled and inactive, enable it, and keep it if it reads back MSI
-   delivery mode. A refused domain is logged with its base and the check it failed
-   (`aia: APLIC domain refused base=<base> check=<check>`), and the domains the bootloader
+   delivery mode. A domain refused after its window check passed is disabled (`domaincfg` written
+   0), so one the firmware left enabled forwards nothing. A refused domain is logged with its id
+   range and the check it failed
+   (`aia: APLIC domain refused gsi-base=<gsi-base> sources=<sources> check=<check>`), its base on
+   the serial port alone, and the domains the bootloader
    could not hand over are counted in a log line; the boot halts when no domain is admitted.
    The BSP's IMSIC file is initialised, and the domains probed, after its per-CPU install
    (below). Then allocate the per-id route words, one per id below the highest an admitted

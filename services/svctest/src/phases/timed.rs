@@ -36,10 +36,13 @@
 //! class to answer `WITHDRAWN` at the dead driver's ordinal, the withdrawal
 //! having posted the restart, then queries the next ordinal, which waits for
 //! the restart's settle and answers `NO_DEVICE` once the create was refused
-//! and its retry queued. It queries the dead ordinal back to back, so a query
-//! that names the dead driver is in flight when devmgr withdraws it and
-//! revokes its endpoint: devmgr delivers that reply before the revoke, and a
-//! reply that arrives as `IPC_REPLY_TRANSFER_FAILED` instead fails the phase. oomd's stop of the fixture cannot end the window
+//! and its retry queued. It queries the dead ordinal back to back, which makes
+//! it likely, not certain, that a query naming the dead driver is in flight
+//! when devmgr withdraws it and revokes its endpoint; devmgr sends that reply
+//! before the revoke, and a reply that arrives as `IPC_REPLY_TRANSFER_FAILED`
+//! fails the phase. The count of answers that named the dead driver, logged
+//! at the end, shows whether such a query was made; the phase alone does not
+//! reliably catch a reply sent outside devmgr's registry hold. oomd's stop of the fixture cannot end the window
 //! first: `stopsrc`'s gate holds oomd off it until the phase withdraws the
 //! gate. A driver served at that ordinal inside the window was created while
 //! memory was critical, and fails the phase. The phase requires devmgr's line for the refusal
@@ -318,10 +321,11 @@ enum Settle
 /// the driver it served at `dead` to settle: until `dead` answers
 /// `WITHDRAWN`, read back to back, yielding between the reads, for up to
 /// [`RETRY_TIMEOUT`], then once at the next ordinal. Back to back, a read
-/// that names the dead driver is in flight when devmgr's withdrawal revokes
-/// the driver's endpoint, so the phase sees whether devmgr delivers such a
-/// reply before the revoke ([`Settle::TransferFailed`] when it does not).
-/// The count beside the outcome is the reads that named the dead driver. devmgr withdraws a dead driver and posts its
+/// that names the dead driver is likely, not certain, to be in flight when
+/// devmgr's withdrawal revokes the driver's endpoint; such a reply that
+/// arrives without its cap is [`Settle::TransferFailed`]. The count beside
+/// the outcome is the reads that named the dead driver, which shows whether
+/// one was made. devmgr withdraws a dead driver and posts its
 /// restart in one hold of its registry lock, and a query at an ordinal with no
 /// driver waits while a posted job runs
 /// (services/devmgr/docs/responsibilities.md § When a driver restarts), so

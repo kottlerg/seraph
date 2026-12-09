@@ -948,12 +948,14 @@ Victim selection is mode-dependent:
   victim in the window are below the threshold, so the move skips no CPU past it, and a CPU whose
   pinned threads keep its load past the threshold does not hold the scan on its window. Scanning is
   cheap (one Relaxed atomic load per CPU of the window, in a larger boot up to the first past the
-  threshold). A pullable load past the threshold, which stays so and which no heavier CPU hides in a
-  boot of up to 129 CPUs, is found within ceil((n - 1) / 128) ticks in a boot of n CPUs, plus a tick
-  for each CPU ahead of it in the cursor's order whose load is past the threshold with nothing
-  pullable on it, and one for each pull a contended try-lock defers or the re-check under the locks
-  refuses, which reads the same window again. Pure random victim selection converges only
-  probabilistically and on small topologies sometimes wastes many ticks before picking the busy CPU.
+  threshold, and in a boot of up to 129 CPUs up to two node tests, § NUMA Awareness, for each tie on
+  the heaviest load past the threshold). A pullable load past the threshold, which stays so and
+  which no heavier CPU hides in a boot of up to 129 CPUs, is found within ceil((n - 1) / 128) ticks
+  in a boot of n CPUs, plus a tick for each CPU ahead of it in the cursor's order whose load is past
+  the threshold with nothing pullable on it, and one for each pull a contended try-lock defers or
+  the re-check under the locks refuses, which reads the same window again. Pure random victim
+  selection converges only probabilistically and on small topologies sometimes wastes many ticks
+  before picking the busy CPU.
 - **Idle CPU** (running its idle thread, its own queue empty) — a scan of the other CPUs of its
   window, from its cursor (`PerCpuScheduler::idle_pull_cursor`), and a pull whatever the victim's
   load; a tick whose scan finds no backlog moves the cursor past its window. The heaviest CPU's load
@@ -1177,12 +1179,12 @@ What a push adds to the worst-case tick of the thread it interrupts, beyond the 
 below: the waiting test, two Relaxed loads; on a hit, the walk of the waiting queues under the CPU's
 own lock, two loads per thread linked there up to the first movable one; the scan, one `ranks`
 sample (two Relaxed loads) per CPU of the window at or above the level, and for a CPU below it a
-second sample, its load, and on a tie the `has_no_work` reads of its SMT siblings; and, on a
-target, the two CPU try-locks, the re-decision under them (the source's waiting mask, the target's
-ranks, and the walk of the window), the thread's `sched_lock` try-lock, the relocation (one
-`remove_from_queue` and one tail link), and the wake IPI to the target. A miss stores the cursor,
-a field only this CPU writes. The push takes no lock on a miss, and every lock it takes is
-try-acquired, so it waits on no other CPU.
+second sample, its load, and on a tie the `has_no_work` reads of its SMT siblings and the node tests
+of the tied CPUs (§ NUMA Awareness), at most one a CPU; and, on a target, the two CPU try-locks, the
+re-decision under them (the source's waiting mask, the target's ranks, and the walk of the window),
+the thread's `sched_lock` try-lock, the relocation (one `remove_from_queue` and one tail link), and
+the wake IPI to the target. A miss stores the cursor, a field only this CPU writes. The push takes
+no lock on a miss, and every lock it takes is try-acquired, so it waits on no other CPU.
 
 Migration goes through `pull_unpinned_ready(src_cpu, dst_cpu, rule)`, which shares the
 validate-then-move core `relocate_ready_thread` with `migrate_ready_thread`:
@@ -1240,25 +1242,27 @@ deferred to a later tick. Pinned threads (`cpu_affinity != AFFINITY_ANY`)
 are invisible to the `find_runnable` predicate and are never migrated.
 
 Hot-path cost per CPU per tick:
-- Idle CPU: one Relaxed load of its own load, one Relaxed load of the load per CPU of its window
-  (at most `CPU_SCAN_WINDOW`) to find the heaviest victim, one Acquire load of the run-queue mask
-  per CPU of the window whose load is non-zero up to the first with a queued thread and one
-  Relaxed load of that CPU's backlog episode, one Relaxed load each of its own candidate, its
-  episode and its cursor, one Acquire load of the candidate's run-queue mask and one Relaxed load
-  of its backlog episode, and a Relaxed store of its own candidate and episode (and of its cursor
-  when a pull from the candidate found nothing pullable or, in a boot above 129 CPUs, the scan
-  found no backlog), fields only this CPU writes. A pull above the threshold that finds nothing
-  pullable adds a second scan of the same cost. Each idle tick also loads its own
-  `idle_pull_held` (Relaxed) and stores it with its candidate, and a confirmed candidate not held
-  the tick before adds a `has_no_work` read of each of the idle CPU's SMT siblings (§ SMT
-  Awareness).
+- Idle CPU: one Relaxed load of its own load, one Relaxed load of the load per CPU of its window (at
+  most `CPU_SCAN_WINDOW`) to find the heaviest victim, with up to two node tests (§ NUMA Awareness)
+  for each tie on the heaviest load past the threshold, one Acquire load of the run-queue mask per
+  CPU of the window whose load is non-zero up to the first with a queued thread and one Relaxed load
+  of that CPU's backlog episode, one Relaxed load each of its own candidate, its episode and its
+  cursor, one Acquire load of the candidate's run-queue mask and one Relaxed load of its backlog
+  episode, and a Relaxed store of its own candidate and episode (and of its cursor when a pull from
+  the candidate found nothing pullable or, in a boot above 129 CPUs, the scan found no backlog),
+  fields only this CPU writes. A pull above the threshold that finds nothing pullable adds a second
+  scan of the same cost. Each idle tick also loads its own `idle_pull_held` (Relaxed) and stores it
+  with its candidate, and a confirmed candidate not held the tick before adds a `has_no_work` read
+  of each of the idle CPU's SMT siblings (§ SMT Awareness).
 - Busy CPU: one Relaxed load of its own candidate (a store only on the first busy tick after an idle
   one) and one of its own load, plus, with an empty queue, one Relaxed load of its `balance_cursor`
-  and one per CPU of its window (at most `CPU_SCAN_WINDOW`), and in a boot above 129 CPUs a Relaxed
-  store of the cursor when the scan finds no load past the threshold or its pull finds nothing
-  pullable, or, with queued threads, one Relaxed increment + one Relaxed load for the victim. Before
-  the balancer, the RT push's waiting test makes two Relaxed loads of its own run-queue mask and
-  `outranking` under the lock the tick already holds; only a hit costs more (above, "RT push").
+  and one per CPU of its window (at most `CPU_SCAN_WINDOW`), with, in a boot of up to 129 CPUs, up
+  to two node tests (§ NUMA Awareness) for each tie on the heaviest load past the threshold, and in
+  a boot above 129 CPUs a Relaxed store of the cursor when the scan finds no load past the threshold
+  or its pull finds nothing pullable, or, with queued threads, one Relaxed increment + one Relaxed
+  load for the victim. Before the balancer, the RT push's waiting test makes two Relaxed loads of
+  its own run-queue mask and `outranking` under the lock the tick already holds; only a hit costs
+  more (above, "RT push").
 - Scheduler locks are try-acquired: by a busy CPU only when an imbalance above
   `LOAD_BALANCE_IMBALANCE_THRESHOLD` is observed, and by an idle CPU when the idle rule
   above decides a pull (a second time in the tick when a pull above the threshold moves
@@ -1393,10 +1397,12 @@ kernel migrates no page, so a thread that moves to another node leaves those pag
 ### Scheduling Preference
 
 The node is the last term of every scan that chooses among CPUs, and never a cost: a CPU of the
-thread's node wins only over CPUs that every other term ranks alike, so no scan chooses a CPU that
-a node-blind scan would rank below another, and no thread waits, and no CPU idles, for a node. The
-node is read only on such a tie (`sched::on_other_node`, through `numa::cpu_node`), and on a
-machine of one node no node is read and every scan chooses as it would without the term.
+thread's node wins only over CPUs that every other term ranks alike, so no scan chooses a CPU that a
+node-blind scan would rank below another, and no thread waits, and no CPU idles, for a node. The
+node is read only on such a tie, by the node test (`sched::on_other_node`): an Acquire load of the
+node count and, on a machine of more than one node, the `numa::cpu_node` reads of the two CPUs it
+compares. On a machine of one node no node is read and every scan chooses as it would without the
+term.
 
 - **Placement** (`select_target_cpu`, § Thread Assignment): the thread's node is the node of its
   `resident_cpu`. A fair thread's key is the load, then the busy SMT siblings, then the node; an RT

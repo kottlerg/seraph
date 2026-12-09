@@ -130,20 +130,48 @@ fn run_show(
     {
         return follow(show, &filter, call);
     }
+    // A subscription names the instance the read is checked against, so a
+    // logd that restarts during it ends the read with an error rather than
+    // mixing its entries, named through the old slots, into the output. With
+    // no free subscription the read goes on unchecked.
+    let mut follower = Follower::new().ok_or(Error::Call(SyscallError::OutOfMemory as i64))?;
+    let sub = match follower.subscribe(call)
+    {
+        Ok(sub) => Some(sub),
+        Err(log_follow::Error::Refused(ipc::log_query::QUERY_FULL)) =>
+        {
+            eprintln!("log: logd has no free subscription; a restart during the read goes unseen");
+            None
+        }
+        Err(e) => return Err(e.into()),
+    };
+    // Read once subscribed, so they are the subscribed instance's.
     let mut slots = Slots::read(call)?;
     if let Some(sender) = show.sender.as_ref().filter(|s| !s.any_in(&slots))
     {
         eprintln!("log: no sender matches {sender}");
     }
-    match show.count
+    let Some(count) = show.count
+    else
     {
-        Some(count) =>
-        {
-            emit(&last(count, None, &filter, &mut slots, call)?.concat());
-            Ok(())
-        }
-        None => read_up(&mut 0, 0, &filter, &mut slots, call, &mut emit),
+        let epoch = sub.as_ref().map_or(0, |s| s.epoch);
+        return read_up(&mut 0, epoch, &filter, &mut slots, call, &mut emit);
+    };
+    let lines = last(
+        count,
+        sub.as_ref().map(|s| s.next),
+        &filter,
+        &mut slots,
+        call,
+    )?;
+    // A newest-first walk carries no epoch: the subscription's end says
+    // whether logd ended during it.
+    if sub.is_some() && follower.current_ended()
+    {
+        return Err(Error::Refused(ipc::log_query::QUERY_STALE));
     }
+    emit(&lines.concat());
+    Ok(())
 }
 
 /// The logd instance a follow reads: its epoch, its slot table, and the

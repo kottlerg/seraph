@@ -1007,7 +1007,8 @@ of its own to a thread's lifecycle:
    the re-check under the locks, until the CPU's next return to user mode with a thread queued
    re-records the level, the tick's own return among them, which costs the push one tick.
    The target's choice reads other CPUs' `ranks`, `current_load` and, on a tie, their siblings'
-   `has_no_work`, all Relaxed and advisory (§ Lock-free readers of a CPU's run queues), and the
+   `has_no_work` and then their NUMA nodes (`numa::cpu_node`, fixed at boot), the first three
+   Relaxed and advisory (§ Lock-free readers of a CPU's run queues), and the
    source's own `rt_push_cursor`. Every decision those reads feed is made again under the locks,
    save the target's running level, whose staleness costs the push's bound again (item 3).
 
@@ -1685,40 +1686,36 @@ the caller.
 
 A plain wake resolves `enqueue_and_wake`'s `target_cpu` via `select_target_cpu(tcb)`; a call, a
 reply and a fault delivery resolve a `WakeTarget`, a CPU and the end of its queue to link at
-(`WakeLink::Tail`, `WakeLink::Front`, or `WakeLink::Home` for a reply), via
-`select_wake_target(tcb, exclude, hint)` (`select_reply_target` for a reply), and link it
-with `enqueue_and_wake_at`. `place_wake` decides both. The selection policy is, in priority
-order: (1) hard affinity (`cpu_affinity != AFFINITY_ANY`), at the tail of that CPU unless the
-pass below takes it there, (P) the pass, (2) save-window pinning to
-`resident_cpu` while `context_saved == 0` (closes the cross-CPU
-`schedule()` spin against the source CPU's in-flight save), (3) for a
-`WakeHint::Sync` wake, the waker's CPU, under the guard below, then, for a woken
-thread at an RT level, the RT rule below, which places it on its preferred CPU when it
-runs there at once and otherwise on the CPU of the lowest rank, (4) sticky
-`resident_cpu` when its load is 0 (it idles), or when the `min_load` of the waker CPU's scan
-window is not 0 (no CPU of the window idles) and its load is within
+(`WakeLink::Tail`, `WakeLink::Front`, or `WakeLink::Home` for a reply), via `select_wake_target(tcb,
+exclude, hint)` (`select_reply_target` for a reply), and link it with `enqueue_and_wake_at`.
+`place_wake` decides both. The selection policy is, in priority order: (1) hard affinity
+(`cpu_affinity != AFFINITY_ANY`), at the tail of that CPU unless the pass below takes it there, (P)
+the pass, (2) save-window pinning to `resident_cpu` while `context_saved == 0` (closes the cross-CPU
+`schedule()` spin against the source CPU's in-flight save), (3) for a `WakeHint::Sync` wake, the
+waker's CPU, under the guard below, then, for a woken thread at an RT level, the RT rule below,
+which places it on its preferred CPU when it runs there at once and otherwise on the CPU of the
+lowest rank, (4) sticky `resident_cpu` when its load is 0 (it idles), or when the `min_load` of the
+waker CPU's scan window is not 0 (no CPU of the window idles) and its load is within
 `LOAD_BALANCE_IMBALANCE_THRESHOLD` of it (`keeps_preferred`), and (5) the least-loaded CPU of that
-window, an idle one whenever one is, a tie
-going to the CPU with the fewest busy SMT siblings, then the first read (`least_loaded_cpu`;
-[scheduler.md](scheduler.md) § SMT Awareness). The window is every CPU in index order in a boot
-of up to `CPU_SCAN_WINDOW` (128) CPUs, so a tie goes to the lowest index there, and 128 CPUs
-from the waker CPU's `wake_cursor` in a larger boot, which each scan moves past its window
-(`sched::wake_window`; [scheduler.md](scheduler.md) § Load Balancing, "Scan windows"). Hard
-affinity overrides the pin, so an in-window wake of a thread whose affinity
-names another CPU links it there while it is still `current` on the CPU it
-parks on; that CPU's `schedule()` leaves it to the CPU that claims it
-(§ ThreadState Transitions, "Hard-affinity wake in the voluntary-block
-window"). The
-`LOAD_BALANCE_IMBALANCE_THRESHOLD` knob is shared with `try_pull_balance`,
-a busy CPU's pull ([scheduler.md](scheduler.md) § Load Balancing),
-so the wake-side stickiness and the busy-CPU pull's imbalance test
-agree on what counts as "real" load asymmetry while every CPU of the window
-is busy. While one idles, rule 4 keeps a busy preferred CPU for no thread: the
-thread goes to an idle CPU, where it runs at once, rather than queued behind a
-running thread until the idle CPU's pull (`try_pull_idle`) takes it a tick or
-more later ([scheduler.md](scheduler.md) § Thread Assignment). That pull still
-takes a thread the stickiness left queued behind a running one while no CPU
-idled, once that backlog has stood for a tick without a break.
+window, an idle one whenever one is, a tie going to the CPU with the fewest busy SMT siblings, then
+to a CPU of the NUMA node of `resident_cpu`, then the first read (`least_loaded_cpu`;
+[scheduler.md](scheduler.md) § SMT Awareness, § NUMA Awareness). The start of a thread that has
+never run (`sched::select_start_cpu`) reads no node, its `resident_cpu` being the 0 it was created
+with. The window is every CPU in index order in a boot of up to `CPU_SCAN_WINDOW` (128) CPUs, so a
+tie goes to the lowest index there, and 128 CPUs from the waker CPU's `wake_cursor` in a larger
+boot, which each scan moves past its window (`sched::wake_window`; [scheduler.md](scheduler.md) §
+Load Balancing, "Scan windows"). Hard affinity overrides the pin, so an in-window wake of a thread
+whose affinity names another CPU links it there while it is still `current` on the CPU it parks on;
+that CPU's `schedule()` leaves it to the CPU that claims it (§ ThreadState Transitions,
+"Hard-affinity wake in the voluntary-block window"). The `LOAD_BALANCE_IMBALANCE_THRESHOLD` knob is
+shared with `try_pull_balance`, a busy CPU's pull ([scheduler.md](scheduler.md) § Load Balancing),
+so the wake-side stickiness and the busy-CPU pull's imbalance test agree on what counts as "real"
+load asymmetry while every CPU of the window is busy. While one idles, rule 4 keeps a busy preferred
+CPU for no thread: the thread goes to an idle CPU, where it runs at once, rather than queued behind
+a running thread until the idle CPU's pull (`try_pull_idle`) takes it a tick or more later
+([scheduler.md](scheduler.md) § Thread Assignment). That pull still takes a thread the stickiness
+left queued behind a running one while no CPU idled, once that backlog has stood for a tick without
+a break.
 
 **The pass (rule P).** A wake of a fair thread (`sched::is_fair_level` of its `priority`) with a
 hint other than `WakeHint::None` passes the thread when it does not outrank the waker and the
@@ -1864,8 +1861,9 @@ affinity mask, less the excluded CPU), the rule returns:
 - its `resident_cpu` when the thread runs there at once, except on a `WakeHint::WakerRuns` wake
   whose waker's CPU k it is;
 - otherwise the CPU of the lowest effective rank in the waker CPU's scan window (rule 5's), a tie
-  going to the lower `current_load`, then to the fewest busy SMT siblings, then to the first read
-  (`least_loaded_cpu` over the key of rank and load).
+  going to the lower `current_load`, then to the fewest busy SMT siblings, then to a CPU of
+  `resident_cpu`'s NUMA node, then to the first read (`least_loaded_cpu` over the key of rank and
+  load).
 
 It returns nothing only when no CPU is eligible, or when the only eligible CPU is the waker's CPU k
 that a `Sync` wake leaves out of the scan, and rules 4 and 5 then decide as for a fair wake.

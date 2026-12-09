@@ -16,8 +16,9 @@
 //! an idle CPU. A requeue that leaves the idle thread unlinked when it leaves
 //! for another thread makes a busy CPU with nothing queued read 0, tied with
 //! every idle CPU; the least-load placement then breaks the tie by busy SMT
-//! siblings and the lowest index, which can pick the busy CPU, so the woken
-//! thread queues behind its running thread while whole cores idle.
+//! siblings, the NUMA node and the lowest index, which can pick the busy CPU,
+//! so the woken thread queues behind its running thread while whole cores
+//! idle.
 //!
 //! ## How this exercises it
 //!

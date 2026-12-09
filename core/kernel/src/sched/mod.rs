@@ -9576,7 +9576,8 @@ impl WakeTarget
 ///
 /// The policy (hard affinity, save-window pin, an RT thread's CPU where it
 /// runs at once or else of the lowest rank, sticky preferred CPU, min load
-/// with ties to the CPU with the fewest busy SMT siblings) is specified in
+/// with ties to the CPU with the fewest busy SMT siblings, then to one of the
+/// thread's NUMA node) is specified in
 /// core/kernel/docs/scheduling-internals.md § Wake Protocol Invariants,
 /// "Target CPU selection", and decided by [`place_wake`].
 ///

@@ -49,8 +49,10 @@
 //!   death it restarts was charged. Success leaves the wait: the service runs.
 //!   A new instance that dies during its bootstrap is a new death, decided
 //!   from the start and charged. A refusal ([`Refused::Retried`]) for want of
-//!   memory moves it back to *waiting*, counting a timed retry made below
-//!   `CRITICAL`, and to *down* once the counted retries reach
+//!   memory that the wait's entry admits for the service (for a reserve
+//!   service, only a walk refused for memory; procmgr's `OUT_OF_MEMORY`
+//!   moves a reserve service to *down* at once) moves it back to *waiting*,
+//!   counting a timed retry made below `CRITICAL`, and to *down* once the counted retries reach
 //!   [`MEMORY_RETRY_LIMIT`]; any other failure moves it to *down*. The log
 //!   sink's refusals, for memory or not, move it back to *waiting*, counting
 //!   every timed retry at every level, and to *down* once they reach

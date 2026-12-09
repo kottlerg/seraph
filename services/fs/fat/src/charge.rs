@@ -27,7 +27,7 @@
 
 use fat_parse::paged::{PageSource, SOURCE_WORDS};
 use fat_parse::session_pool::{Page, PageStore};
-use ipc::{IpcMessage, fs_errors, memmgr_labels};
+use ipc::{IpcMessage, memmgr_labels};
 use syscall_abi::{
     CAP_INFO_CSPACE_BUDGET, CAP_INFO_CSPACE_CAPACITY, CAP_INFO_CSPACE_USED,
     CSPACE_IPC_RECV_RESERVE, cspace_topup_pages,
@@ -84,36 +84,13 @@ fn cspace_short(cspace: u64, slots: u64) -> u64
     cspace_topup_pages(general_headroom(cspace), budget, slots)
 }
 
-/// The `fs_errors` code a request is answered when memmgr refuses a page
-/// fatfs charges to its own sub-node, [`request_page`]'s code `code`. The
-/// sub-node has no max, so a max met is fatfs's own node's or an
-/// ancestor's, never the client's: `LIMIT` is the driver's want of memory,
-/// `OUT_OF_MEMORY`, as memmgr's own want of memory is. A handle memmgr
-/// refuses is fatfs's own, so its `INVALID_ARGUMENT` is the driver's
-/// failure, `IO_ERROR`. Every other code stands.
-pub const fn own_page_refusal(code: u64) -> u64
-{
-    match code
-    {
-        fs_errors::LIMIT => fs_errors::OUT_OF_MEMORY,
-        fs_errors::INVALID_ARGUMENT => fs_errors::IO_ERROR,
-        other => other,
-    }
-}
-
 /// Top `cspace` up until `slots` general slots are free, with a page of
 /// growth budget beyond them, donating one-page grants charged to the node of
 /// `handle` with augment-mode `cap_create_cspace`. The donation is kept for
-/// the process's life, as every `CSpace` donation is.
-///
-/// # Errors
-/// The `fs_errors` code of the refusal: [`own_page_refusal`] of memmgr's
-/// when it refuses a page (`OUT_OF_MEMORY` for want of memory, as at
-/// `CRITICAL` for a node outside the reserve), and `TOO_MANY_OPEN` when the
-/// kernel refuses the donation, the `CSpace` at the most slots it holds
-/// (the page is then given back), or the short fall outlasts the pages the
-/// loop bounds.
-pub fn fund_cspace(cspace: u64, slots: u64, handle: u64) -> Result<(), u64>
+/// the process's life, as every `CSpace` donation is. `false` when memmgr
+/// refuses a page, as it does at `CRITICAL` for a node outside the reserve,
+/// or the kernel refuses the donation (the page is then given back).
+pub fn fund_cspace(cspace: u64, slots: u64, handle: u64) -> bool
 {
     // The kernel keeps its donation records in donated pages, so now and then
     // a donated page seeds no slots; the short fall is read again after each
@@ -126,21 +103,24 @@ pub fn fund_cspace(cspace: u64, slots: u64, handle: u64) -> Result<(), u64>
         let Some(rest) = left.checked_sub(1)
         else
         {
-            return Err(fs_errors::TOO_MANY_OPEN);
+            return false;
         };
         left = rest;
-        let grant =
-            request_page(handle, std::os::seraph::current_ipc_buf()).map_err(own_page_refusal)?;
+        let Ok(grant) = request_page(handle, std::os::seraph::current_ipc_buf())
+        else
+        {
+            return false;
+        };
         if syscall::cap_create_cspace(grant.cap, cspace, 1).is_err()
         {
             release_page(grant);
-            return Err(fs_errors::TOO_MANY_OPEN);
+            return false;
         }
         // The page is the CSpace's now; the cap that named it is not needed.
         let _ = syscall::cap_delete(grant.cap);
         short = cspace_short(cspace, slots);
     }
-    Ok(())
+    true
 }
 
 /// Pages of a fatfs table, each a one-page grant charged to the node of

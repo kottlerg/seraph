@@ -3,10 +3,11 @@
 
 // services/svctest/src/phases/fs_faults/own_memory.rs
 
-//! fatfs answers a request that needs its own memory `OUT_OF_MEMORY` while
-//! memmgr refuses that memory, and serves the request once the memory is
-//! given back (`ipc::fs_errors::OUT_OF_MEMORY`;
-//! services/fs/docs/fs-driver-protocol.md § Label 23: `FS_SESSION`).
+//! fatfs answers a request whose session index cannot grow `TOO_MANY_OPEN`
+//! while memmgr refuses the driver's own memory, keeps serving, and serves
+//! the request once the memory is given back (`ipc::fs_errors::TOO_MANY_OPEN`;
+//! services/fs/docs/fs-driver-protocol.md § Refusals: memory, bounds, and
+//! failures, and § Label 23: `FS_SESSION`).
 //!
 //! A max below the driver's usage, set through the node handle procmgr
 //! returns for the driver's budget node, makes memmgr refuse every later
@@ -14,13 +15,14 @@
 //! (services/memmgr/docs/ipc-interface.md § Label 14: `NODE_SET_MAX`). The
 //! sub-node fatfs charges its tables to is in that subtree
 //! (services/fs/fat/src/charge.rs), so a new driver's first `FS_SESSION`
-//! cannot have the first page of its session index, and every other page
-//! of its own the request may take is refused the same way: the `CSpace`
-//! top-up, the liveness Notification's slab, the session window's page
-//! bits. Each is the driver's own memory, which a later request can
-//! outlive, so the refusal is `OUT_OF_MEMORY`, never `TOO_MANY_OPEN` (a
-//! bound of the driver) or `IO_ERROR` (a failed device). The session's own
-//! page is the client's, charged to a sub-node of svctest's with no max.
+//! cannot have the first page of its session index. The index is the
+//! driver's per-client bookkeeping, which other clients' sessions hold, so
+//! its refusal is a bound of the driver, `TOO_MANY_OPEN`, however the index
+//! would be funded, never `OUT_OF_MEMORY`, which for the root driver would
+//! show a reserve service's read refused by memory outside the reserve
+//! (services/fs/fat/docs/storage-layout.md § Components), or `IO_ERROR` (a
+//! failed device). The session's own page is the client's, charged to a
+//! sub-node of svctest's with no max.
 
 use ipc::{IpcMessage, fs_errors, fs_labels, memmgr_errors, memmgr_labels};
 use namespace_protocol::{NamespaceRights, NodeId};
@@ -31,7 +33,7 @@ use crate::phases::fs_sessions::{charge_handle, sub_node};
 use crate::phases::node_handle::{expect, node_usage, release_refused};
 
 /// An `FS_SESSION` to a driver whose max is below its usage is refused
-/// `OUT_OF_MEMORY`, the driver keeps serving, and the same request succeeds
+/// `TOO_MANY_OPEN`, the driver keeps serving, and the same request succeeds
 /// once the max is lifted.
 pub(super) fn session_refused_while_driver_memory_refused()
 {
@@ -73,7 +75,7 @@ pub(super) fn session_refused_while_driver_memory_refused()
     });
     assert_eq!(
         refused.label,
-        fs_errors::OUT_OF_MEMORY,
+        fs_errors::TOO_MANY_OPEN,
         "{what}: the refusal"
     );
     for &cap in refused.caps()

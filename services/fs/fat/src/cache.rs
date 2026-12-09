@@ -577,17 +577,14 @@ impl PageCache
     /// top-up's pages are charged to the store node outside the system reserve
     /// (`crate::charge::fund_cspace`), so the root mount's driver, a reserve
     /// node, grows no `CSpace` from the reserve for its clients. A no-op beyond
-    /// reading the `CSpace`'s headroom while it suffices. `Ok` when the
-    /// target is funded, or, when the top-up is refused, as memmgr refuses it
-    /// at `CRITICAL`, while the slots one request takes are still free
-    /// ([`crate::charge::REQUEST_SLOTS`]).
-    ///
-    /// # Errors
-    /// The `fs_errors` code of the top-up's refusal
-    /// ([`crate::charge::fund_cspace`]) when fewer slots are free:
-    /// `OUT_OF_MEMORY` when memmgr refuses its page, `TOO_MANY_OPEN` when the
-    /// `CSpace` holds no more.
-    pub fn fund_run_time_headroom(&self, cspace: u64) -> Result<(), u64>
+    /// reading the `CSpace`'s headroom while it suffices. `true` when the
+    /// target is funded, or, when memmgr refuses the top-up, as it does at
+    /// `CRITICAL`, while the slots one request takes are still free
+    /// ([`crate::charge::REQUEST_SLOTS`]); `false` otherwise, which a request
+    /// is answered `TOO_MANY_OPEN`: the slots are a bound of the driver that
+    /// other clients' sessions and opens hold, however their growth would be
+    /// funded.
+    pub fn fund_run_time_headroom(&self, cspace: u64) -> bool
     {
         let ceiling = self.slot_ceiling();
         // At most the ceiling holds a page. The sum is a count of capability
@@ -598,16 +595,8 @@ impl PageCache
             .saturating_add(ceiling)
             .saturating_add(QUARANTINE_MAX + RUN_TIME_CSPACE_HEADROOM);
         let slots = u64::try_from(slots).unwrap_or(u64::MAX);
-        crate::charge::fund_cspace(cspace, slots, self.charge_node).or_else(|code| {
-            if crate::charge::general_headroom(cspace) >= crate::charge::REQUEST_SLOTS
-            {
-                Ok(())
-            }
-            else
-            {
-                Err(code)
-            }
-        })
+        crate::charge::fund_cspace(cspace, slots, self.charge_node)
+            || crate::charge::general_headroom(cspace) >= crate::charge::REQUEST_SLOTS
     }
 
     /// The slots that can hold a page: the provisioned prefix of `slots`.

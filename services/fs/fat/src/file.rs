@@ -132,15 +132,15 @@ pub enum SessionRefusal
     /// The session needs another page first; its charge-only handle, which
     /// [`session::request_page`] takes.
     NeedPage(u64),
-    /// The driver's ids are spent, or the open holds its most pages: a bound
-    /// of the driver, answered `TOO_MANY_OPEN`.
+    /// The driver's ids are spent, the open holds its most pages, or the
+    /// session index cannot have another page ([`PoolError::Index`]), which
+    /// the driver charges to its store sub-node outside the reserve: a bound
+    /// of the driver that other clients' sessions and opens hold, answered
+    /// `TOO_MANY_OPEN` however the index would be funded.
     Spent,
-    /// The page could not be had or mapped, or the session index's pages
-    /// could not; the `fs_errors` code to answer: memmgr's refusal of a
-    /// session's page as [`session::request_page`] maps it,
-    /// [`PageWindow::map`]'s refusal, and `OUT_OF_MEMORY` for the index's
-    /// pages ([`PoolError::Index`]), which the driver charges to its own
-    /// sub-node.
+    /// The page could not be had or mapped; the `fs_errors` code to answer:
+    /// memmgr's refusal of a session's page as [`session::request_page`]
+    /// maps it, and [`PageWindow::map`]'s refusal.
     Refused(u64),
 }
 
@@ -153,8 +153,7 @@ fn pool_refusal(error: PoolError, charge_cap: impl FnOnce() -> u64) -> SessionRe
     {
         PoolError::Gone => SessionRefusal::Gone,
         PoolError::NeedPage => SessionRefusal::NeedPage(charge_cap()),
-        PoolError::Index => SessionRefusal::Refused(ipc::fs_errors::OUT_OF_MEMORY),
-        PoolError::Full | PoolError::Exhausted => SessionRefusal::Spent,
+        PoolError::Index | PoolError::Full | PoolError::Exhausted => SessionRefusal::Spent,
     }
 }
 
@@ -425,8 +424,7 @@ impl Opens
                 // and the ids can refuse a new session.
                 Err(match e
                 {
-                    PoolError::Index => SessionRefusal::Refused(ipc::fs_errors::OUT_OF_MEMORY),
-                    PoolError::Exhausted => SessionRefusal::Spent,
+                    PoolError::Index | PoolError::Exhausted => SessionRefusal::Spent,
                     PoolError::Gone | PoolError::NeedPage | PoolError::Full =>
                     {
                         SessionRefusal::Refused(ipc::fs_errors::IO_ERROR)

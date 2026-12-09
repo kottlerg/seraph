@@ -228,12 +228,12 @@ pub const FS_OPEN: u64 = 18;
 /// `PERMISSION_DENIED`, `INVALID_ARGUMENT` (no handle, or memmgr refuses
 /// it), `LIMIT` (the node's max refuses the first page), `OUT_OF_MEMORY`
 /// (memmgr refuses it for want of memory, or the driver's own memory for the
-/// session is refused: its `CSpace`'s growth, the liveness object, its
-/// session index, its heap), `IO_ERROR` (memmgr's call fails or its reply
-/// carries no usable page, or the driver could not mint the session cap or
-/// map the page), `TOO_MANY_OPEN` (the driver's session ids are spent, its
-/// window for session pages is full, or its `CSpace` takes no more
-/// capabilities). Every refusal deletes the handle. Specified in
+/// session is refused: the liveness object, its heap, the page tables of
+/// the page's map), `IO_ERROR` (memmgr's call fails or its reply carries no
+/// usable page, or the driver could not mint the session cap or map the
+/// page), `TOO_MANY_OPEN` (the driver's session ids are spent, its window
+/// for session pages is full, its session index cannot have its first page,
+/// or its `CSpace` takes no more capabilities). Every refusal deletes the handle. Specified in
 /// `services/fs/docs/fs-driver-protocol.md` § Label 23: `FS_SESSION`.
 pub const FS_SESSION: u64 = 23;
 /// Unmount: the driver ends its service and exits.

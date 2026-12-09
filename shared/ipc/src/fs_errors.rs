@@ -17,12 +17,16 @@ pub const NOT_FOUND: u64 = 1;
 /// services/fs/docs/fs-driver-protocol.md § Refusals: memory, bounds, and
 /// failures.
 pub const IO_ERROR: u64 = 2;
-/// Refused at a bound of the driver's that no memory lifts: its session or
-/// open ids are spent, its window for session pages is full, an open's
-/// outstanding-page table is full, its node table holds its most nodes
-/// (`FS_CREATE`, a create that opens, `FS_MKDIR`, `FS_RENAME`), or its
-/// `CSpace` takes no more capabilities (the kernel refuses its growth, or it
-/// has no slot for a capability the request keeps).
+/// Refused at a bound of the driver's: its per-client bookkeeping, which
+/// other clients' sessions and opens hold, is full or cannot grow however it
+/// would be funded, and lifts as they close. Its session or open ids are
+/// spent, its window for session pages is full, an open's outstanding-page
+/// table is full, its session index cannot have its first page, or its
+/// `CSpace` takes no more capabilities (it has fewer free slots than the
+/// request takes and cannot grow, whether memmgr refuses the page or the
+/// kernel the growth, or it has no slot for a capability the request keeps);
+/// and its node table holds its most nodes (`FS_CREATE`, a create that
+/// opens, `FS_MKDIR`, `FS_RENAME`).
 pub const TOO_MANY_OPEN: u64 = 3;
 /// File badge is invalid or expired.
 pub const INVALID_BADGE: u64 = 4;
@@ -82,9 +86,9 @@ pub const INVALID_ARGUMENT: u64 = 15;
 /// own memory was refused, for want of memory or by a max of the driver's
 /// own node: its heap cannot grow for a buffer the request needs, or memmgr
 /// refuses a page of its node table (`FS_CREATE`, a create that opens,
-/// `FS_MKDIR`, `FS_RENAME`) or of its session index, a page that grows its
-/// `CSpace`, the liveness Notification's object, or the page tables a
-/// session page's map needs.
+/// `FS_MKDIR`, `FS_RENAME`) or the liveness Notification's object, or the
+/// page tables the map of a session page or of an `FS_WRITE_MEMORY` source
+/// page needs are refused.
 pub const OUT_OF_MEMORY: u64 = 16;
 /// Unknown opcode on fs-driver endpoint.
 pub const UNKNOWN_OPCODE: u64 = 0xFF;

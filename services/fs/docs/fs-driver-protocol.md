@@ -86,28 +86,41 @@ Numeric label values live in `ipc::fs_labels` (this document) and
 
 A refusal the client did not cause by what it asked (a malformed request,
 missing rights, a name taken) is one of four labels, each with its own
-causes; no cause is answered under two of them. The labels below list each
-cause that applies to them.
+causes; no cause is answered under two of them. Memory and bounds split by
+one rule: `OUT_OF_MEMORY` is memory refused for what the request itself
+makes or reads (a buffer, the session's page, a node kept while its entry
+exists, the liveness object, the page tables of its maps), and
+`TOO_MANY_OPEN` is the driver's per-client bookkeeping that other clients'
+sessions and opens hold (its ids, its capability slots, its session index,
+its window for session pages, an open's page table), full or unable to
+grow however it would be funded, which lifts as they close. The labels
+below list each cause that applies to them.
 
 - `OUT_OF_MEMORY` (16): memory the request needs was refused, which a later
   request can outlive. memmgr refuses a page charged to the session's node
   for want of memory (the free pool at a floor the node may not take), or
   the driver's own memory is refused: its heap cannot grow for a buffer the
-  request needs, memmgr refuses a page of its node table or of its session
-  index, a page that grows its `CSpace` for the request's slots, the
-  liveness Notification's object, or the page tables a session page's map
-  needs. The driver's own memory is charged to its own node or a sub-node of
-  it (the fat driver's: [storage-layout.md](../fat/docs/storage-layout.md)
-  § Components), so a max met there is the driver's want of memory, answered
-  here, not a bound of the client's.
+  request needs, memmgr refuses a page of its node table or the liveness
+  Notification's object, or the page tables the map of a session page or of
+  an `FS_WRITE_MEMORY` source page needs are refused. The driver's own
+  memory is charged to its own node or a sub-node of it (the fat driver's:
+  [storage-layout.md](../fat/docs/storage-layout.md) § Components), so a
+  max met there is the driver's want of memory, answered here, or, for its
+  per-client bookkeeping, `TOO_MANY_OPEN`; never a bound of the client's.
 - `LIMIT` (14): a bound of the client's: the max of the session's node, or of
   an ancestor, refuses a page charged to it; and at `FS_MOUNT`, the block
   device's region bound.
 - `TOO_MANY_OPEN` (3): a bound of the driver's that no memory lifts: its
   session and open ids are spent, its window for session pages is full, an
   open's outstanding-page table is full, its node table holds its most nodes,
-  or its `CSpace` takes no more capabilities (the kernel refuses its growth,
-  or it has no slot for a capability the request keeps).
+  its session index cannot have its first page, or its `CSpace` takes no
+  more capabilities (it has fewer free slots than the request takes and
+  cannot grow, whether memmgr refuses the page or the kernel the growth, or
+  it has no slot for a capability the request keeps). The fat driver
+  charges the session index and the `CSpace`'s growth to a sub-node
+  outside the system reserve, so this is how a read of a reserve service
+  sees them at `CRITICAL`
+  ([storage-layout.md](../fat/docs/storage-layout.md) § Components).
 - `IO_ERROR` (2): a failure: a block access failed, the volume is corrupt,
   every cache page is held (the client MAY retry, since the driver queues a
   held page for eviction), the driver could not mint a capability, a call to
@@ -272,9 +285,8 @@ the max of the session's node or of an ancestor refuses it),
 session pages is full, or its `CSpace` takes no more capabilities),
 `OUT_OF_MEMORY` (the open's record needs another page and memmgr refuses it
 for want of memory: the free pool is at a floor the session's node may not
-take; or the driver's own memory for the open is refused: a page that grows
-its `CSpace`, a page of its session index, its heap, or the page tables
-the page's map needs), `IO_ERROR` (the driver could not mint the cap,
+take; or the driver's own memory for the open is refused: its heap, or the
+page tables the page's map needs), `IO_ERROR` (the driver could not mint the cap,
 memmgr's call fails or its reply carries no usable page, or the kernel
 refuses the page's map otherwise). Every refusal deletes the carried caps
 ([Refusals](#refusals-memory-bounds-and-failures)).
@@ -358,13 +370,13 @@ handle), `LIMIT` (the max of the node or of an ancestor refuses the
 session's first page), `OUT_OF_MEMORY` (memmgr refuses that page for want of
 memory: the free pool is at a floor the node may not take, as outside the
 system reserve while memory is critical; or the driver's own memory for the
-session is refused: a page that grows its `CSpace`, the liveness
-Notification's object, the first page of its session index, its heap, or
-the page tables the page's map needs), `IO_ERROR` (the call to memmgr
-fails, its reply carries no usable page, the driver could not mint the
-session cap, or the kernel refuses the page's map otherwise),
-`TOO_MANY_OPEN` (the session ids are spent, the driver's window for session
-pages is full, or its `CSpace` takes no more capabilities). Every refusal
+session is refused: the liveness Notification's object, its heap, or the
+page tables the page's map needs), `IO_ERROR` (the call to memmgr fails,
+its reply carries no usable page, the driver could not mint the session
+cap, or the kernel refuses the page's map otherwise), `TOO_MANY_OPEN` (the
+session ids are spent, the driver's window for session pages is full, its
+session index cannot have its first page, or its `CSpace` takes no more
+capabilities). Every refusal
 deletes the handle ([Refusals](#refusals-memory-bounds-and-failures)).
 
 **Session cap.** A session cap names its session to `FS_OPEN` and carries no
@@ -399,7 +411,7 @@ two 4-byte heads per live session or open. The fat driver keeps the index,
 and the pages that grow its `CSpace` for these slots past what it funds at
 start, on a sub-node of its own outside the system reserve, and at
 `CRITICAL`, with those pages refused, serves a request while the slots one
-request takes are free and refuses it `OUT_OF_MEMORY` once they are not
+request takes are free and refuses it `TOO_MANY_OPEN` once they are not
 ([storage-layout.md](../fat/docs/storage-layout.md) § Components). The
 client pays in its own `CSpace` for the capabilities it receives.
 
@@ -565,9 +577,9 @@ an open whose node was freed), `BAD_MEMORY_OFFSET` (cookie zero),
 needs another session page and the driver's window for session pages is
 full), `LIMIT` and `INVALID_ARGUMENT` (in a session: the page's record
 needs another session page, refused as for
-[`FS_OPEN`](#label-18-fs_open)), `OUT_OF_MEMORY` (a page that grows the
-driver's `CSpace` is refused, or, in a session, the page's record needs
-another session page, refused as for `FS_OPEN`), `IO_ERROR`
+[`FS_OPEN`](#label-18-fs_open)), `OUT_OF_MEMORY` (in a session, the
+page's record needs another session page, refused as for `FS_OPEN`),
+`IO_ERROR`
 (the file's cluster chain is corrupt, a block read failed, every cache
 page is held, or, in a session, another session page fails as for
 `FS_OPEN`; the client MAY retry a held cache, since the driver queues a
@@ -862,7 +874,8 @@ A write whose offset lies past the file's end leaves the gap reading as zeros, a
 [`FS_WRITE`](#label-4-fs_write).
 
 **Errors**: `INVALID_BADGE`, `IS_A_DIRECTORY`, `IO_ERROR` and
-`OUT_OF_MEMORY` (as for [`FS_WRITE`](#label-4-fs_write)),
+`OUT_OF_MEMORY` (as for [`FS_WRITE`](#label-4-fs_write); `OUT_OF_MEMORY` also
+when the page tables the map of the source page needs are refused),
 `PERMISSION_DENIED`, `NO_SPACE` (as for `FS_WRITE`),
 `BAD_MEMORY_OFFSET`.
 

@@ -685,11 +685,11 @@ read, and so what one read can take of the reserve. A max refusal of the session
 (`fs_errors::LIMIT`) fails the create with `LIMIT`; a want of memory (`fs_errors::OUT_OF_MEMORY`:
 the session's page refused outside the reserve while memory is critical, or the server's own memory
 refused) fails it with `OUT_OF_MEMORY`, as a refusal of the copy's own pages would, so svcmgr's
-memory wait holds a restart it refuses
+memory wait holds a restart it refuses outside the reserve
 ([services/svcmgr/docs/restart-protocol.md](../../svcmgr/docs/restart-protocol.md) § Decision tree,
-**The memory wait**); a refusal of the sub-node or its handle fails it as a refusal of the copy
-does.
-
+**The memory wait**). The fat driver answers a reserve account's read `OUT_OF_MEMORY` only for
+memory of the reserve ([storage-layout.md](../../fs/fat/docs/storage-layout.md) § Components). A
+refusal of the sub-node or its handle fails the create as a refusal of the copy does.
 The file cap's server is the caller's to choose, so procmgr bounds each call it makes on the file
 cap and on its open (`FS_SESSION`, `FS_OPEN`, `FS_READ_MEMORY`, `FS_RELEASE_MEMORY`, `FS_CLOSE`) at
 `FILE_CAP_CALL_TIMEOUT_MS` (10 s): an `FS_SESSION`, an `FS_OPEN` or a read the server has not

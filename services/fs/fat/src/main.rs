@@ -969,9 +969,9 @@ fn service_loop(
         // each open bounded alone by the slot ceiling, can outnumber the
         // per-slot ancestors the funding counts.
         if opcode == fs_labels::FS_READ_MEMORY
-            && let Err(code) = cache.fund_run_time_headroom(startup_info().self_cspace)
+            && !cache.fund_run_time_headroom(startup_info().self_cspace)
         {
-            reply_err(code, &mut reply);
+            reply_err(ipc::fs_errors::TOO_MANY_OPEN, &mut reply);
             continue;
         }
         // A memory-cap read in a session first makes room for the record of
@@ -1471,9 +1471,9 @@ fn handle_session_node_cap(
     {
         sweep_sessions(opens, session_sweeps, cache);
     }
-    if let Err(code) = cache.fund_run_time_headroom(startup_info().self_cspace)
+    if !cache.fund_run_time_headroom(startup_info().self_cspace)
     {
-        refuse(code);
+        refuse(ipc::fs_errors::TOO_MANY_OPEN);
         return None;
     }
     let grant = match session::request_page(handle, ipc_buf)
@@ -1725,9 +1725,9 @@ fn record_open(
     reply: &mut Reply,
 ) -> Option<u64>
 {
-    if let Err(code) = cache.fund_run_time_headroom(startup_info().self_cspace)
+    if !cache.fund_run_time_headroom(startup_info().self_cspace)
     {
-        open.refuse(code, reply);
+        open.refuse(ipc::fs_errors::TOO_MANY_OPEN, reply);
         return None;
     }
     let room = opens
@@ -2463,11 +2463,6 @@ fn handle_write(
               it, copy, unmap, write, patch the entry, reply) whose every exit returns the carried \
               cap to the caller in its reply"
 )]
-#[expect(
-    clippy::large_stack_frames,
-    reason = "the source page's 4 KiB copy before it is boxed and the `IpcMessage`s (568 B each) \
-              of its reply paths, counted apart; on the 32 KiB main-thread stack of fatfs"
-)]
 fn handle_write_memory(
     node_id: NodeId,
     msg: &IpcMessage,
@@ -2563,6 +2558,17 @@ fn handle_write_memory(
     // x from the cap rights and trips the kernel's W^X check. Derive a
     // sub-cap restricted to RIGHTS_MEM_MAP (no WRITE or EXECUTE) first;
     // delete it after the unmap.
+    // Heap-allocated: a 4 KiB on-stack buffer would push the
+    // FS_WRITE_MEMORY path past the default 32 KiB stack envelope
+    // once it cascades into `write_file_bytes → insert_entry → …`. A heap
+    // that cannot hold it is the driver's want of memory.
+    let mut buf = Vec::new();
+    if buf.try_reserve_exact(byte_count).is_err()
+    {
+        reply_with(ipc::fs_errors::OUT_OF_MEMORY, reply);
+        return;
+    }
+    buf.resize(byte_count, 0);
     let Ok(restricted_cap) = syscall::cap_derive(src_cap, RIGHTS_MEM_MAP)
     else
     {
@@ -2582,17 +2588,23 @@ fn handle_write_memory(
             syscall_abi::MAP_FROM_CAP,
         )
     };
-    if mapped.is_err()
+    if let Err(e) = mapped
     {
         let _ = syscall::cap_delete(restricted_cap);
-        reply_with(ipc::fs_errors::IO_ERROR, reply);
+        // The page tables the map needs are funded from the driver's own
+        // node: their refusal is the driver's want of memory.
+        let code = if e == syscall_abi::SyscallError::OutOfMemory as i64
+        {
+            ipc::fs_errors::OUT_OF_MEMORY
+        }
+        else
+        {
+            ipc::fs_errors::IO_ERROR
+        };
+        reply_with(code, reply);
         return;
     }
 
-    // Heap-allocated: a 4 KiB on-stack buffer would push the
-    // FS_WRITE_MEMORY path past the default 32 KiB stack envelope
-    // once it cascades into `write_file_bytes → insert_entry → …`.
-    let mut buf = Box::new([0u8; PAGE_BYTES]);
     // SAFETY: va was just mapped read-only for one page (MAP_FROM_CAP on the
     // Map-only cap); bounds checked above.
     unsafe {
@@ -2610,23 +2622,16 @@ fn handle_write_memory(
     // the caller in the reply.
     let _ = syscall::cap_delete(restricted_cap);
 
-    let (new_cluster, new_size) = match write_file_bytes(
-        node.cluster,
-        node.size,
-        offset,
-        buf.get(..byte_count).unwrap_or_default(),
-        state,
-        cache,
-        ipc_buf,
-    )
-    {
-        Ok(r) => r,
-        Err(e) =>
+    let (new_cluster, new_size) =
+        match write_file_bytes(node.cluster, node.size, offset, &buf, state, cache, ipc_buf)
         {
-            reply_with(e.fs_code(), reply);
-            return;
-        }
-    };
+            Ok(r) => r,
+            Err(e) =>
+            {
+                reply_with(e.fs_code(), reply);
+                return;
+            }
+        };
 
     if (new_cluster != node.cluster || new_size != node.size) && node.loc.sector_lba != 0
     {
@@ -3375,13 +3380,15 @@ fn restore_lfn_slots(
     ipc_buf: *mut u64,
 )
 {
-    let lfn: Vec<dir::SlotFirstByte> = failure
-        .touched
-        .iter()
-        .copied()
-        .filter(|slot| slot.loc != sfn_loc)
-        .collect();
-    if dir::restore_slot_first_bytes(&lfn, cache, ipc_buf).is_err()
+    // One slot at a time, so the restore takes no heap: it runs after a
+    // failure that may be the heap's own.
+    let mut restored = true;
+    for slot in failure.touched.iter().filter(|slot| slot.loc != sfn_loc)
+    {
+        restored &=
+            dir::restore_slot_first_bytes(core::slice::from_ref(slot), cache, ipc_buf).is_ok();
+    }
+    if !restored
     {
         std::os::seraph::log!(warn: "could not restore an LFN slot after a failed removal");
     }

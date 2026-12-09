@@ -469,7 +469,14 @@ pub fn remove_entry(
             error,
             touched: Vec::new(),
         })?;
-    let mut touched = Vec::with_capacity(scan.run().len());
+    let mut touched = Vec::new();
+    if touched.try_reserve_exact(scan.run().len()).is_err()
+    {
+        return Err(RemoveFailure {
+            error: FatError::NoMemory,
+            touched,
+        });
+    }
     for slot in scan.run()
     {
         let mut buf = match sector_buffer()

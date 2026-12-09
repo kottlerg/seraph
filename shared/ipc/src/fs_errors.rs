@@ -18,8 +18,10 @@ pub const NOT_FOUND: u64 = 1;
 /// failures.
 pub const IO_ERROR: u64 = 2;
 /// Refused at a bound of the driver's: its per-client bookkeeping, which
-/// other clients' sessions and opens hold, is full or cannot grow however it
-/// would be funded, and lifts as they close. Its session or open ids are
+/// clients' sessions and opens hold, is full or cannot grow however it would
+/// be funded. It lifts as other clients close, or, where its growth was
+/// refused (the session index's first page, a `CSpace` top-up), as memory
+/// comes back, so a client may retry it later. Its session or open ids are
 /// spent, its window for session pages is full, an open's outstanding-page
 /// table is full, its session index cannot have its first page, or its
 /// `CSpace` takes no more capabilities (it has fewer free slots than the

@@ -90,10 +90,12 @@ causes; no cause is answered under two of them. Memory and bounds split by
 one rule: `OUT_OF_MEMORY` is memory refused for what the request itself
 makes or reads (a buffer, the session's page, a node kept while its entry
 exists, the liveness object, the page tables of its maps), and
-`TOO_MANY_OPEN` is the driver's per-client bookkeeping that other clients'
+`TOO_MANY_OPEN` is the driver's per-client bookkeeping that clients'
 sessions and opens hold (its ids, its capability slots, its session index,
 its window for session pages, an open's page table), full or unable to
-grow however it would be funded, which lifts as they close. The labels
+grow however it would be funded. It lifts as other clients close, or, where
+its growth was refused (the session index's first page, a `CSpace`
+top-up), as memory comes back, so a client MAY retry it later. The labels
 below list each cause that applies to them.
 
 - `OUT_OF_MEMORY` (16): memory the request needs was refused, which a later
@@ -110,7 +112,7 @@ below list each cause that applies to them.
 - `LIMIT` (14): a bound of the client's: the max of the session's node, or of
   an ancestor, refuses a page charged to it; and at `FS_MOUNT`, the block
   device's region bound.
-- `TOO_MANY_OPEN` (3): a bound of the driver's that no memory lifts: its
+- `TOO_MANY_OPEN` (3): a bound of the driver's (the rule above): its
   session and open ids are spent, its window for session pages is full, an
   open's outstanding-page table is full, its node table holds its most nodes,
   its session index cannot have its first page, or its `CSpace` takes no

@@ -16,13 +16,13 @@
 //! sub-node fatfs charges its tables to is in that subtree
 //! (services/fs/fat/src/charge.rs), so a new driver's first `FS_SESSION`
 //! cannot have the first page of its session index. The index is the
-//! driver's per-client bookkeeping, which other clients' sessions hold, so
-//! its refusal is a bound of the driver, `TOO_MANY_OPEN`, however the index
-//! would be funded, never `OUT_OF_MEMORY`, which for the root driver would
-//! show a reserve service's read refused by memory outside the reserve
-//! (services/fs/fat/docs/storage-layout.md § Components), or `IO_ERROR` (a
-//! failed device). The session's own page is the client's, charged to a
-//! sub-node of svctest's with no max.
+//! driver's per-client bookkeeping, so its refusal is a bound of the
+//! driver, `TOO_MANY_OPEN`, however the index would be funded, which lifts
+//! here as memory comes back. It is never `OUT_OF_MEMORY`, which for the
+//! root driver would show a reserve service's read refused by memory outside
+//! the reserve (services/fs/fat/docs/storage-layout.md § Components), nor
+//! `IO_ERROR` (a failed device). The session's own page is the client's,
+//! charged to a sub-node of svctest's with no max.
 
 use ipc::{IpcMessage, fs_errors, fs_labels, memmgr_errors, memmgr_labels};
 use namespace_protocol::{NamespaceRights, NodeId};

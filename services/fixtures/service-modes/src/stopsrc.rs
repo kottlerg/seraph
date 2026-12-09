@@ -276,15 +276,20 @@ fn start_job(job: &mut Job, next_key: &mut u64, pages: u64) -> IpcMessage
 
 /// `LIST_CANDIDATES` from `cursor`: at cursor 0, the job while it runs, then
 /// the gate while it is set, with no pages; the list is at most two entries
-/// long, so every page is short.
+/// long, so every page is short. `UNAVAILABLE` when the job runs and memmgr
+/// does not report its pages, so a list without it is never read as whole.
 fn list(job: &mut Job, cursor: u64) -> IpcMessage
 {
     let mut words = [0u64; syscall_abi::MSG_DATA_WORDS_MAX];
     let mut count = 0usize;
-    if cursor == 0
-        && running(job)
-        && let Some(pages) = job_pages()
-        && stop::pack_candidate(
+    if cursor == 0 && running(job)
+    {
+        let Some(pages) = job_pages()
+        else
+        {
+            return IpcMessage::new(stop::UNAVAILABLE);
+        };
+        if stop::pack_candidate(
             &mut words,
             count,
             job.key,
@@ -292,8 +297,9 @@ fn list(job: &mut Job, cursor: u64) -> IpcMessage
             pages,
             src::JOB_NAME,
         )
-    {
-        count = count.saturating_add(1);
+        {
+            count = count.saturating_add(1);
+        }
     }
     if cursor == 0
         && job.gate

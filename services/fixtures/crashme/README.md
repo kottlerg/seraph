@@ -10,9 +10,9 @@ log.
 svctest drives the fixture through the `crashd_faults`, `crashd_cores`, `crashd_live_core`, and
 `crashd_oom_hold` phases (§ Driven By), through its `crash_endpoint` phase, in the `vm`,
 `exception`, `registry-main`, `registry-worker`, and `debugger-tag` modes, through its `oom_policy`
-phase, in the `oom-touch` mode with 1024 pages, and, through the [`leader`](../leader/README.md)
-fixture of an operator session it opens, in the `oom-hold` mode ([services/svctest/README.md §
-Fixtures](../../svctest/README.md#fixtures)). The fixture installs at
+phase, in the `oom-touch` mode with 4096 pages, and, through the [`leader`](../leader/README.md)
+fixture of an operator session it opens, in the `oom-hold` mode
+([services/svctest/README.md § Fixtures](../../svctest/README.md#fixtures)). The fixture installs at
 `/tests/fixtures/programs/crashme`.
 
 | Mode | Fault |
@@ -133,7 +133,7 @@ success; and no core is new in `/crash`.
 It runs after the swap phases and checks the crash service's hold of a fault declined for want of
 memory ([services/crashd/docs/operation.md](../../crashd/docs/operation.md) § Hold). The stall it
 uses is the one the staged crash service's recipe sets, read from the recipe. In each of two cases
-it starts `oom-touch 1024`, waits for its `ready`, touches 16 KiB of its own stack so its window
+it starts `oom-touch 4096`, waits for its `ready`, touches 16 KiB of its own stack so its window
 faults no new stack page, starts `oom-fill <ms>` and waits for `full`, and tells the fixture to
 write. Either fixture still running 30 s after it was waited on (30 s and the stall for the timeout
 case's `oom-touch`) is killed and the phase panics.

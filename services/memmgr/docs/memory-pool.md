@@ -1094,8 +1094,9 @@ thread of any node, and is backed in that thread's order. The reply that resumes
 it as a call's reply wakes its caller, sent with that thread's next receive or, in a turn that has
 work past the request, alone first ([Receive loop](#receive-loop)): a fair faulter, which memmgr's
 receive threads outrank, is passed onto that thread's CPU unless its turn ran out, and a real-time
-one they outrank is placed there only when the reply goes with a receive that parks and the CPU
-queues no other thread
+one they outrank is placed there only by a reply that goes with a receive that parks, when that CPU
+queues no other thread or the RT rule, which then ranks the CPU by its queued threads alone, picks
+it; a reply sent alone, or with a receive that does not park, places it on another CPU
 ([core/kernel/docs/scheduling-internals.md](../../../core/kernel/docs/scheduling-internals.md) §
 Target CPU selection). An unpinned faulter placed there runs on the node of the thread that received
 its fault. Its page lies on that node when that thread backs it from its own node, and can lie on

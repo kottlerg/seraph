@@ -1068,10 +1068,11 @@ without one, and its faults take every run from the pool.
   128 (`free_pool::cache_bound`), so all the caches together hold at most a 128th of the pool. A
   pool of fewer than 128 chunks for each receive thread caches nothing.
 - **Grant.** A `REQUEST_MEMORY_CAPS` for one contiguous demand chunk takes the first run of its
-  receiving thread's cache, as a fault does, once its charge is admitted, and selects from the pool
-  only when the cache is empty (`select_admitted`). A one-chunk grant then costs the same whatever
-  layout the pool's history left: no selection, no split of a wider run, no arena slot taken for a
-  remainder.
+  receiving thread's cache, as a fault does, once its charge is admitted, when that run starts at a
+  64 KiB-aligned address, and otherwise selects from the pool (`select_admitted`), which carves the
+  chunk aligned where the pool allows (§ Free-Pool Data Structure, Chunk alignment). A one-chunk
+  grant from a cache filled by aligned refills then costs the same whatever layout the pool's
+  history left: no selection, no split of a wider run, no arena slot taken for a remainder.
 - **Refill.** After the pressure step of a turn that ends at `NORMAL` (§ Receive loop), a thread
   refills its cache when it holds fewer than half its bound, in a turn that served a fault or a
   grant or received nothing, or fewer than its bound, in a turn that handled any other request
@@ -1479,8 +1480,10 @@ state with a holder left to tell, or an object queued for retirement; a job slot
 clock slice due (the clock runs and `SWEEP_INTERVAL_US` has passed since the last); a change of the
 level or an opening of the draw room, or a pressure pass still running; a cache below its refill
 mark at `NORMAL` (§ Per-CPU caches, Refill); a slot cache below its refill mark at `NORMAL`
-(§ Metadata Arena: `SLOT_CACHE_MARK` after a fault or no request, `SLOT_CACHE_SLOTS` after another
-request) with too few free arena slots to fill it, whose work is the arena's growth; the headroom
+(§ Metadata Arena: `SLOT_CACHE_MARK` after a fault, a grant or no request, `SLOT_CACHE_SLOTS` after
+any other request) with too few free arena slots to fill it, or, after any other request, too few
+free beside the slot cache for a grant's slots (`CacheFill::arena_headroom`), whose work is the
+arena's growth; the headroom
 or the growth budget low enough to call for a top-up.
 A reply that rides the receive therefore waits behind the request's own handling and, past it, only
 these checks (an atomic

@@ -2148,10 +2148,11 @@ fn pop_frames(l: &mut MemLedger, rec: NodeIdx, n: usize)
 /// whatever part of it the pool could serve; one that would take the growth
 /// floor fails as exhaustion, with the out-of-memory code of the fit, as a
 /// failed selection does. A contiguous grant of one demand chunk takes the
-/// first run of the receiving thread's cache `cache` when it has one, as a
-/// demand fault does, with no selection or split, so its cost follows no
-/// layout the pool's history left (services/memmgr/docs/memory-pool.md
-/// § Per-CPU caches).
+/// first run of the receiving thread's cache `cache` when that run starts
+/// at a 64 KiB-aligned address, as a demand fault takes it, with no
+/// selection or split, so its cost follows no layout the pool's history left
+/// and it is carved as aligned as a selection would carve it
+/// (services/memmgr/docs/memory-pool.md § Per-CPU caches).
 fn select_admitted(
     l: &mut MemLedger,
     rec: NodeIdx,
@@ -2183,6 +2184,9 @@ fn select_admitted(
         {
             if fit == Fit::Contiguous
                 && want_pages == DEMAND_CHUNK_PAGES
+                && l.pool
+                    .cache_first(&l.arena, cache)
+                    .is_some_and(|(run, _)| run.phys_base.is_multiple_of(CHUNK_BYTES))
                 && let Some(run) = l.pool.cache_pop(&mut l.arena, cache)
             {
                 let mut grant = Grant {

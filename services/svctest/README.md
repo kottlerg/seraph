@@ -755,7 +755,7 @@ the set declares `stopsrc`, the phase first sends the fixture `EXIT`, waits for 
 instance's new nonce, so the source oomd finds started after oomd, and has it start a job of 64
 pages; oomd must then log one `stopped stopsrc-job: ` line before its stop of memhog, and the
 fixture must report the job stopped. When crashd is staged with a stall and `stopsrc` is declared, a
-child (`/tests/fixtures/programs/crashme oom-touch 4096`) writes the pages of a demand region in
+child (`/tests/fixtures/programs/crashme oom-touch 1024`) writes the pages of a demand region in
 turn during the fill, and crashd logs the write memmgr declines held, then resumed. After starting
 stopsrc's job and before the fill, the phase sets stopsrc's gate, which oomd stops after every job
 and session and before every service and fails to stop while it is set, so oomd stops nothing past

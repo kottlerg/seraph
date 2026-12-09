@@ -163,7 +163,7 @@ impl PageSource for ChargedPages
     fn take(&mut self) -> Option<u32>
     {
         let grant = request_page(self.handle, std::os::seraph::current_ipc_buf()).ok()?;
-        let Some(no) = self.window.map(grant.cap)
+        let Ok(no) = self.window.map(grant.cap)
         else
         {
             release_page(grant);

@@ -32,12 +32,13 @@ use core::ops::Range;
 /// leaving it to that node.
 pub const READ_SESSION_MAX_PAGES: u64 = 1;
 
-/// The procmgr error for an `FS_SESSION` or `FS_OPEN` refusal of the file
-/// server: `LIMIT` when the max of the session's node, or of an ancestor's,
-/// refused the charge (`fs_errors::LIMIT`), `OUT_OF_MEMORY` when memmgr
-/// refused it for want of memory (`fs_errors::OUT_OF_MEMORY`), which a
-/// creator such as svcmgr reads as a refusal its memory wait holds,
-/// `IO_ERROR` otherwise.
+/// The procmgr error for an `FS_SESSION`, `FS_OPEN` or `FS_READ_MEMORY`
+/// refusal of the file server: `LIMIT` when the max of the session's node,
+/// or of an ancestor's, refused the charge (`fs_errors::LIMIT`),
+/// `OUT_OF_MEMORY` when the server refused for want of memory, memmgr's
+/// refusal of the session's page or of the server's own memory
+/// (`fs_errors::OUT_OF_MEMORY`), which a creator such as svcmgr reads as a
+/// refusal its memory wait holds, `IO_ERROR` otherwise.
 #[must_use]
 pub const fn fs_refusal(label: u64) -> u64
 {

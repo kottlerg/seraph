@@ -946,8 +946,12 @@ last cases end their driver themselves, each observed through an event queue bou
 main thread: the block server revokes every capability derived from its endpoint, two more drivers,
 each on a volume of its own, take `FS_UNMOUNT`, and a fourth loses its service endpoint as vfsd ends
 a driver it cannot use and must exit at its next receive; a fifth's mount, on a device that refuses
-its region registrations at its region bound (`REGION_LIMIT`), fails with `LIMIT`. The
-`fs_pressure_release` phase before it
+its region registrations at its region bound (`REGION_LIMIT`), fails with `LIMIT`. A sixth,
+spawned with a node handle to its budget node (`CREATE_NODE_HANDLE`), as every driver of the phase
+is, has its max set below its usage, so memmgr refuses the driver's own memory: its first
+`FS_SESSION`, whose session index cannot have its first page, must be refused `TOO_MANY_OPEN` (a
+bound of the driver, however the index would be funded) with the driver still serving, and the
+same request must succeed once the max is lifted. The `fs_pressure_release` phase before it
 starts a fatfs the same way, reads a file twice, drives memmgr's level to `Low` and back as
 `memmgr_pressure` does, and checks from the block server's log of reads that the driver gave back
 every idle cache page but the one svctest still maps and the few it keeps, with its children's

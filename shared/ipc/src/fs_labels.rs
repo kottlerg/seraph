@@ -198,10 +198,12 @@ pub const FS_TRUNCATE: u64 = 17;
 /// the driver's endpoint that names no live session), `PERMISSION_DENIED`,
 /// `LIMIT` (the session needs a page its node's max refuses),
 /// `OUT_OF_MEMORY` (the session needs a page memmgr refuses for want of
-/// memory), `TOO_MANY_OPEN` (the driver's open ids are spent, or its heap
-/// or `CSpace` cannot grow), `IO_ERROR` (the driver could not mint the open
-/// cap, or memmgr's call fails or its reply carries no usable page). Every
-/// refusal deletes the carried caps. Specified in
+/// memory, or the driver's own memory for the open is refused),
+/// `TOO_MANY_OPEN` (the driver's open ids are spent, its window for session
+/// pages is full, or its `CSpace` takes no more capabilities), `IO_ERROR`
+/// (the driver could not mint the open cap, memmgr's call fails or its reply
+/// carries no usable page, or the kernel refuses the page's map otherwise).
+/// Every refusal deletes the carried caps. Specified in
 /// `services/fs/docs/fs-driver-protocol.md` § Label 18: `FS_OPEN`.
 pub const FS_OPEN: u64 = 18;
 /// Start a filesystem session: the records of the opens made in it live in
@@ -225,10 +227,13 @@ pub const FS_OPEN: u64 = 18;
 /// Errors: `INVALID_BADGE` (an open cap or a session cap),
 /// `PERMISSION_DENIED`, `INVALID_ARGUMENT` (no handle, or memmgr refuses
 /// it), `LIMIT` (the node's max refuses the first page), `OUT_OF_MEMORY`
-/// (memmgr refuses it for want of memory), `IO_ERROR` (memmgr's call fails
-/// or its reply carries no usable page), `TOO_MANY_OPEN` (the driver's
-/// session ids are spent, or its heap or `CSpace` cannot grow, or it cannot
-/// create the liveness object). Every refusal deletes the handle. Specified in
+/// (memmgr refuses it for want of memory, or the driver's own memory for the
+/// session is refused: the liveness object, its heap, the page tables of
+/// the page's map), `IO_ERROR` (memmgr's call fails or its reply carries no
+/// usable page, or the driver could not mint the session cap or map the
+/// page), `TOO_MANY_OPEN` (the driver's session ids are spent, its window
+/// for session pages is full, its session index cannot have its first page,
+/// or its `CSpace` takes no more capabilities). Every refusal deletes the handle. Specified in
 /// `services/fs/docs/fs-driver-protocol.md` § Label 23: `FS_SESSION`.
 pub const FS_SESSION: u64 = 23;
 /// Unmount: the driver ends its service and exits.

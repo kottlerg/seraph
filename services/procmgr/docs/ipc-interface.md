@@ -681,14 +681,15 @@ the sub-node (`NODE_RELEASE`) and deletes its handle, which ends the session at 
 sweep when the close did not reach it. The max is one page by design: the node is not procmgr's own
 but the creator's, charged per read, and one page holds the session, its one open and the one page
 procmgr holds, while it bounds what a server procmgr does not trust can charge the account for a
-read, and so what one read can take of the reserve. A max refusal of the session or the open
-(`fs_errors::LIMIT`) fails the create with `LIMIT`; a want of memory (`fs_errors::OUT_OF_MEMORY`,
-the server's page refused outside the reserve while memory is critical) fails it with
-`OUT_OF_MEMORY`, as a refusal of the copy's own pages would, so svcmgr's memory wait holds a restart
-it refuses ([services/svcmgr/docs/restart-protocol.md](../../svcmgr/docs/restart-protocol.md) §
-Decision tree, **The memory wait**); a refusal of the sub-node or its handle fails it as a refusal
-of the copy does.
-
+read, and so what one read can take of the reserve. A max refusal of the session, the open or a read
+(`fs_errors::LIMIT`) fails the create with `LIMIT`; a want of memory (`fs_errors::OUT_OF_MEMORY`:
+the session's page refused outside the reserve while memory is critical, or the server's own memory
+refused) fails it with `OUT_OF_MEMORY`, as a refusal of the copy's own pages would, so svcmgr's
+memory wait holds a restart it refuses outside the reserve
+([services/svcmgr/docs/restart-protocol.md](../../svcmgr/docs/restart-protocol.md) § Decision tree,
+**The memory wait**). The fat driver answers a reserve account's read `OUT_OF_MEMORY` only for
+memory of the reserve ([storage-layout.md](../../fs/fat/docs/storage-layout.md) § Components). A
+refusal of the sub-node or its handle fails the create as a refusal of the copy does.
 The file cap's server is the caller's to choose, so procmgr bounds each call it makes on the file
 cap and on its open (`FS_SESSION`, `FS_OPEN`, `FS_READ_MEMORY`, `FS_RELEASE_MEMORY`, `FS_CLOSE`) at
 `FILE_CAP_CALL_TIMEOUT_MS` (10 s): an `FS_SESSION`, an `FS_OPEN` or a read the server has not
@@ -709,14 +710,14 @@ included, as for `CREATE_PROCESS`.
 | Code | Name | Meaning |
 |---|---|---|
 | 1 | `INVALID_ELF` | The verified body's ELF validation or relocation failed (the TLS block's checks aside, see `OUT_OF_MEMORY`) |
-| 2 | `OUT_OF_MEMORY` | procmgr's own `CSpace` is short of its headroom and its top-up was refused ([README.md](../README.md) § CSpace headroom), or memory-cap, kernel-object, or badge allocation failed, the copy of the object among them, for a reason other than a max (`LIMIT`), the main thread's TLS block could not be built (an oversized or overaligned `PT_TLS`, or a mapping), the stack or IPC-buffer pages could not be mapped, the pager of a child that attaches a shared image or is restored could not be bound (§ Label 1, **Pinned flag**), the file's server refused the read session's page for want of memory (`fs_errors::OUT_OF_MEMORY`, **Read session**), or, with `CREATE_DMA_HOLD`, the room for the child's held reclaim or the derivation of its release token (the child, never started, is destroyed and its pages returned) |
+| 2 | `OUT_OF_MEMORY` | procmgr's own `CSpace` is short of its headroom and its top-up was refused ([README.md](../README.md) § CSpace headroom), or memory-cap, kernel-object, or badge allocation failed, the copy of the object among them, for a reason other than a max (`LIMIT`), the main thread's TLS block could not be built (an oversized or overaligned `PT_TLS`, or a mapping), the stack or IPC-buffer pages could not be mapped, the pager of a child that attaches a shared image or is restored could not be bound (§ Label 1, **Pinned flag**), the file's server refused the read session, its open or a read for want of memory, the session's page or its own (`fs_errors::OUT_OF_MEMORY`, **Read session**), or, with `CREATE_DMA_HOLD`, the room for the child's held reclaim or the derivation of its release token (the child, never started, is destroyed and its pages returned) |
 | 7 | `INVALID_ARGUMENT` | No file cap, `file_size` zero, no name block or a name not in the canonical form (§ Image Verification), `CREATE_DEATH_RELAY`, `CREATE_ARGV_ENV` or `CREATE_CHARGE_NODE` set without a cap of its own, reserved label bits `[38..64]` set, `CREATE_PHYS_ACCESS` from a creator that is not phys-class (Label 1's **Physical-address flag**), a badge that names no live process or one a destroy has begun on before the reply delivers the child, a destroy that marked the child itself before the reply delivered it (§ Process Tree), `CREATE_MEMORY_MAX` without its data word, or `CREATE_RESERVE` from a creator outside the system reserve or with `CREATE_CHARGE_NODE` (Label 1's **Memory max and reserve**), the scheduling fields violate the resolution rules (band above the creator's ceiling, or priority above the resolved band), or the argv and env violate the rules of **argv and env** (§ Label 1), `CREATE_RESTORE` comes with `CREATE_ARGV_ENV`, `CREATE_PINNED`, `CREATE_PHYS_ACCESS` or `CREATE_DMA_HOLD`, or memmgr takes its handle for no object handle (**Restore**, § Label 1) |
-| 10 | `IO_ERROR` | The `FS_SESSION` or the `FS_OPEN` of the file cap failed, for a reason other than a max (`LIMIT`) or a want of memory (`OUT_OF_MEMORY`), or went unanswered for `FILE_CAP_CALL_TIMEOUT_MS`, or the object's bytes did not all arrive: an `FS_READ_MEMORY` against procmgr's open failed, went unanswered for that long or returned zero bytes before `file_size`, its cache page could not be mapped, or its reply named a range past that page |
+| 10 | `IO_ERROR` | The `FS_SESSION` or the `FS_OPEN` of the file cap failed, for a reason other than a max (`LIMIT`) or a want of memory (`OUT_OF_MEMORY`), or went unanswered for `FILE_CAP_CALL_TIMEOUT_MS`, or the object's bytes did not all arrive: an `FS_READ_MEMORY` against procmgr's open failed for such another reason, went unanswered for that long or returned zero bytes before `file_size`, its cache page could not be mapped, or its reply named a range past that page |
 | 11 | `MAP_FAILED` | A copy frame or a segment could not be mapped |
 | 12 | `INSUFFICIENT_RIGHTS` | Rights derivation failed during segment load |
 | 14 | `ARGV_ENV_STILL_MAPPED` | As for `CREATE_PROCESS` (§ Label 1, **argv and env**) |
 | 18 | `SIGNATURE_REFUSED` | As for `CREATE_PROCESS` (§ Image Verification) |
-| 21 | `LIMIT` | As for `CREATE_PROCESS` (§ Label 1), or the max of the read session's node or of an ancestor's refused the session or the open (**Read session**) |
+| 21 | `LIMIT` | As for `CREATE_PROCESS` (§ Label 1), or the max of the read session's node or of an ancestor's refused the session, the open or a read (**Read session**) |
 | 23 | `NOT_RESTORABLE` | With `CREATE_RESTORE`: the object carries no checkpoint mark, or is not a complete checkpoint of the verified body (**Restore**, § Label 1) |
 
 ### Label 25: `BIND_DEATH_OBSERVER`
@@ -1613,14 +1614,14 @@ memmgr cap; its death releases the run with its record.
 
 | Code | Name | Meaning |
 |---|---|---|
-| 2 | `OUT_OF_MEMORY` | The run could not be had on the sender's account for a reason other than a max (`LIMIT`), the file's server refused the read session's page for want of memory (§ Label 13, **Read session**), the sender has no memmgr SEND, or the map-only cap could not be derived |
+| 2 | `OUT_OF_MEMORY` | The run could not be had on the sender's account for a reason other than a max (`LIMIT`), the file's server refused the read session, its open or a read for want of memory (§ Label 13, **Read session**), the sender has no memmgr SEND, or the map-only cap could not be derived |
 | 4 | `INVALID_BADGE` | Sent on a process handle, or no live process carries the badge |
 | 7 | `INVALID_ARGUMENT` | No file cap, a length of zero or past the role's bound, a role word other than the three, or no name block or a name not in the canonical form |
 | 10 | `IO_ERROR` | As for `CREATE_FROM_FILE` (§ Label 13) |
 | 11 | `MAP_FAILED` | The run could not be mapped in procmgr, or its mapping would not come down |
 | 13 | `UNAUTHORIZED` | The role is the driver role and the sender's signature policy does not load drivers |
 | 18 | `SIGNATURE_REFUSED` | The copy does not verify in the requested role under the name |
-| 21 | `LIMIT` | The max of the sender's budget node or of an ancestor refused the run (`memmgr_errors::LIMIT`), or the read session or its open (§ Label 13, **Read session**) |
+| 21 | `LIMIT` | The max of the sender's budget node or of an ancestor refused the run (`memmgr_errors::LIMIT`), or the read session, its open or a read (§ Label 13, **Read session**) |
 
 svctest's `procmgr_read_verified` phase reads its data-role fixture back and checks the copy's
 charge and that the read session's charge has left the sender's subtree when the reply arrives,

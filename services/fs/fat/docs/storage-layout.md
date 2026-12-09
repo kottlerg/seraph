@@ -112,7 +112,13 @@ each mutation in [crash-safety.md](crash-safety.md).
   evicts, a walk, create or rename that needs a new page of the node table fails (`OutOfResources`,
   `OUT_OF_MEMORY`), a refused index page lengthens the index's chains, and a session, an open or a
   held page is served while the `CSpace` still has the slots one request takes (`REQUEST_SLOTS`, 8)
-  and refused `TOO_MANY_OPEN` once it has not. A driver refused its store node exits at start
+  and refused `TOO_MANY_OPEN` once it has not, as is the first session, whose index's first page
+  is refused. A max met on the driver's own node refuses these pages as `CRITICAL` does. What is
+  charged here is answered, on the requests a read makes (`FS_SESSION`, `FS_OPEN`,
+  `FS_READ_MEMORY`), as a bound of the driver (`TOO_MANY_OPEN`) or a held cache (`IO_ERROR`), never
+  `OUT_OF_MEMORY`, so a reserve service's read never sees `OUT_OF_MEMORY` from outside the reserve;
+  a change that charges a read's memory here keeps that. A driver refused its store node exits at
+  start
   ([services/memmgr/docs/memory-pool.md](../../../memmgr/docs/memory-pool.md) § Distribution policy,
   **System reserve** and **Server-side charges**).
 * **NodeTable** (`src/backend.rs`): dedupes by on-disk slot

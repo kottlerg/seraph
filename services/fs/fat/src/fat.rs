@@ -62,12 +62,7 @@ pub fn chain_next(
     // volume, means the chain is corrupt or the FAT-sector read returned bad
     // bytes: an out-of-range cluster would address sectors outside the data
     // region. The fault is logged where it converts.
-    Ok(next_link(
-        state.fat_type,
-        state.total_clusters,
-        cluster,
-        val,
-    )?)
+    next_link(state.fat_type, state.total_clusters, cluster, val).map_err(crate::dir::chain_fault)
 }
 
 /// Byte-range location within a file, used by `read_file_data`.

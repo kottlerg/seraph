@@ -71,7 +71,7 @@ fn next_dir_cluster(
     );
     if *steps > limit
     {
-        return Err(ChainFault::TooLong { cluster }.into());
+        return Err(chain_fault(ChainFault::TooLong { cluster }));
     }
     chain_next(state, cluster, cache, ipc_buf)
 }
@@ -95,10 +95,9 @@ fn dir_start_cluster(state: &FatState, dir_cluster: u32) -> Result<u32, FatError
     }
     else
     {
-        Err(ChainFault::StartOutsideData {
+        Err(chain_fault(ChainFault::StartOutsideData {
             cluster: dir_cluster,
-        }
-        .into())
+        }))
     }
 }
 
@@ -118,6 +117,11 @@ impl DirReader for CacheReader<'_>
 {
     type Error = FatError;
 
+    fn chain_fault(fault: ChainFault) -> FatError
+    {
+        chain_fault(fault)
+    }
+
     fn read_sector(&mut self, lba: u32) -> Result<&[u8], FatError>
     {
         if !self
@@ -135,11 +139,10 @@ impl DirReader for CacheReader<'_>
     }
 }
 
-/// A chain fault is on-disk corruption: logged, and answered as
-/// [`FatError::Corrupt`].
-impl From<ChainFault> for FatError
+/// The driver's error for the chain fault `fault`: on-disk corruption,
+/// logged, and answered as [`FatError::Corrupt`].
+pub fn chain_fault(fault: ChainFault) -> FatError
 {
-    fn from(fault: ChainFault) -> Self
     {
         match fault
         {
@@ -466,7 +469,14 @@ pub fn remove_entry(
             error,
             touched: Vec::new(),
         })?;
-    let mut touched = Vec::with_capacity(scan.run().len());
+    let mut touched = Vec::new();
+    if touched.try_reserve_exact(scan.run().len()).is_err()
+    {
+        return Err(RemoveFailure {
+            error: FatError::NoMemory,
+            touched,
+        });
+    }
     for slot in scan.run()
     {
         let mut buf = match sector_buffer()
@@ -491,12 +501,9 @@ pub fn remove_entry(
             first_byte: raw[0],
         });
         raw[0] = 0xE5;
-        if !cache.write_sector(u64::from(slot.sector_lba), &*buf, ipc_buf)
+        if let Err(error) = cache.write_sector(u64::from(slot.sector_lba), &*buf, ipc_buf)
         {
-            return Err(RemoveFailure {
-                error: FatError::Io,
-                touched,
-            });
+            return Err(RemoveFailure { error, touched });
         }
     }
     Ok(entry)
@@ -539,9 +546,9 @@ pub fn restore_slot_first_bytes(
             continue;
         };
         raw[0] = slot.first_byte;
-        if !cache.write_sector(u64::from(slot.loc.sector_lba), &*buf, ipc_buf)
+        if let Err(error) = cache.write_sector(u64::from(slot.loc.sector_lba), &*buf, ipc_buf)
         {
-            result = Err(FatError::Io);
+            result = Err(error);
         }
     }
     result
@@ -559,8 +566,10 @@ pub enum DeviceSlotState
     Live,
     /// The slot carries the deleted marker.
     Deleted,
-    /// The sector could not be read.
-    Unreadable,
+    /// The sector could not be read: [`FatError::NoMemory`] when the heap
+    /// cannot hold the sector's buffer, [`FatError::Io`] when the read
+    /// fails.
+    Unreadable(FatError),
 }
 
 /// Read the 8.3 slot at `loc` from the block device; see
@@ -571,20 +580,20 @@ pub fn device_slot_state(
     ipc_buf: *mut u64,
 ) -> DeviceSlotState
 {
-    let Ok(mut buf) = sector_buffer()
-    else
+    let mut buf = match sector_buffer()
     {
-        return DeviceSlotState::Unreadable;
+        Ok(buf) => buf,
+        Err(error) => return DeviceSlotState::Unreadable(error),
     };
     if !cache.reload_sector(u64::from(loc.sector_lba), &mut *buf, ipc_buf)
     {
-        return DeviceSlotState::Unreadable;
+        return DeviceSlotState::Unreadable(FatError::Io);
     }
     match slot_mut(&mut buf, loc.offset_in_sector)
     {
         Ok(raw) if raw[0] == 0xE5 => DeviceSlotState::Deleted,
         Ok(_) => DeviceSlotState::Live,
-        Err(_) => DeviceSlotState::Unreadable,
+        Err(_) => DeviceSlotState::Unreadable(FatError::Io),
     }
 }
 
@@ -610,11 +619,7 @@ pub fn update_entry_metadata(
     raw[20..22].copy_from_slice(&cluster[2..4]);
     raw[26..28].copy_from_slice(&cluster[0..2]);
     raw[28..32].copy_from_slice(&new_size.to_le_bytes());
-    if !cache.write_sector(u64::from(loc.sector_lba), &*buf, ipc_buf)
-    {
-        return Err(FatError::Io);
-    }
-    Ok(())
+    cache.write_sector(u64::from(loc.sector_lba), &*buf, ipc_buf)
 }
 
 /// Check whether the directory whose chain starts at `dir_cluster` holds
@@ -694,20 +699,14 @@ pub fn write_dot_entries(
     *slot_mut(&mut buf, 32)? = dotdot;
     // A cluster holds at least one sector.
     let first = sectors.next().ok_or(FatError::Corrupt)?;
-    if !cache.write_sector(u64::from(first), &*buf, ipc_buf)
-    {
-        return Err(FatError::Io);
-    }
+    cache.write_sector(u64::from(first), &*buf, ipc_buf)?;
     // Zero out the rest of the cluster so a stale neighbour sector
     // (the allocator reuses freed clusters) does not surface as ghost
     // entries.
     let zeros = sector_buffer()?;
     for lba in sectors
     {
-        if !cache.write_sector(u64::from(lba), &*zeros, ipc_buf)
-        {
-            return Err(FatError::Io);
-        }
+        cache.write_sector(u64::from(lba), &*zeros, ipc_buf)?;
     }
     Ok(())
 }
@@ -857,10 +856,7 @@ fn zero_cluster(
     let zeros = sector_buffer()?;
     for lba in state.cluster_sectors(cluster)
     {
-        if !cache.write_sector(u64::from(lba), &*zeros, ipc_buf)
-        {
-            return Err(FatError::Io);
-        }
+        cache.write_sector(u64::from(lba), &*zeros, ipc_buf)?;
     }
     Ok(())
 }
@@ -878,11 +874,7 @@ fn write_dir_slot(
         return Err(FatError::Io);
     }
     *slot_mut(&mut buf, loc.offset_in_sector)? = *raw;
-    if !cache.write_sector(u64::from(loc.sector_lba), &*buf, ipc_buf)
-    {
-        return Err(FatError::Io);
-    }
-    Ok(())
+    cache.write_sector(u64::from(loc.sector_lba), &*buf, ipc_buf)
 }
 
 /// The 32-byte directory slot at byte `offset` of the sector in `buf`.

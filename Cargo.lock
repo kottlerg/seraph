@@ -266,6 +266,9 @@ dependencies = [
 [[package]]
 name = "fatfs-parse"
 version = "0.1.5"
+dependencies = [
+ "ipc",
+]
 
 [[package]]
 name = "fb-charset"

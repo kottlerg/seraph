@@ -126,8 +126,11 @@ pub enum ChainFault
 /// The block reads a walk makes, supplied by the driver.
 pub trait DirReader
 {
-    /// The reader's error; a [`ChainFault`] the walk finds converts into it.
-    type Error: From<ChainFault>;
+    /// The reader's error.
+    type Error;
+
+    /// The reader's error for the [`ChainFault`] `fault` the walk found.
+    fn chain_fault(fault: ChainFault) -> Self::Error;
 
     /// The bytes of sector `lba`, one sector long.
     ///
@@ -209,7 +212,7 @@ pub fn next_link(
 /// [`ChainFault::StartOutsideData`] when a clustered directory's first
 /// cluster lies outside the data region; the faults of [`next_link`];
 /// [`ChainFault::TooLong`] past the cluster limit. Each [`ChainFault`]
-/// reaches the caller converted into the reader's error.
+/// reaches the caller as the reader's error ([`DirReader::chain_fault`]).
 pub fn walk<R, T>(
     layout: &DirLayout,
     dir: Dir,
@@ -244,7 +247,9 @@ where
     // `cluster_to_sector`, so the walk would read another directory.
     if !is_data_cluster(first, layout.total_clusters)
     {
-        return Err(ChainFault::StartOutsideData { cluster: first }.into());
+        return Err(R::chain_fault(ChainFault::StartOutsideData {
+            cluster: first,
+        }));
     }
     let limit = dir_chain_limit(
         layout.total_clusters,
@@ -266,7 +271,8 @@ where
             }
         }
         let value = reader.fat_entry(cluster)?;
-        let Some(next) = next_link(layout.fat_type, layout.total_clusters, cluster, value)?
+        let Some(next) = next_link(layout.fat_type, layout.total_clusters, cluster, value)
+            .map_err(R::chain_fault)?
         else
         {
             return Ok(None);
@@ -274,7 +280,7 @@ where
         clusters = clusters.saturating_add(1);
         if clusters > limit
         {
-            return Err(ChainFault::TooLong { cluster: next }.into());
+            return Err(R::chain_fault(ChainFault::TooLong { cluster: next }));
         }
         cluster = next;
     }
@@ -478,14 +484,6 @@ mod tests
         Chain(ChainFault),
     }
 
-    impl From<ChainFault> for Fail
-    {
-        fn from(fault: ChainFault) -> Self
-        {
-            Self::Chain(fault)
-        }
-    }
-
     /// An in-memory volume: its sectors, its FAT, the sectors and FAT
     /// entries whose reads fail, and the sectors read so far.
     struct Volume
@@ -567,6 +565,11 @@ mod tests
     impl DirReader for Volume
     {
         type Error = Fail;
+
+        fn chain_fault(fault: ChainFault) -> Fail
+        {
+            Fail::Chain(fault)
+        }
 
         fn read_sector(&mut self, lba: u32) -> Result<&[u8], Fail>
         {

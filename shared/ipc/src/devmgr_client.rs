@@ -188,7 +188,8 @@ pub unsafe fn watch_class(class_send: u64, ipc_buf: *mut u64)
 }
 
 /// [`watch_class`] bounded by `timeout_ms` milliseconds ([`ipc_call_timeout`]).
-/// Logs nothing. devmgr may still register a watch whose reply came after the
+/// A `timeout_ms` of 0 is a bound already passed: no call is made. Logs
+/// nothing. devmgr may still register a watch whose reply came after the
 /// bound; its Notification then reaches no one.
 ///
 /// # Safety
@@ -196,7 +197,7 @@ pub unsafe fn watch_class(class_send: u64, ipc_buf: *mut u64)
 ///
 /// # Errors
 /// As [`watch_class`], and [`ClassCallError::Call`] with `WouldBlock` when
-/// the bound passes with no answer.
+/// the bound passes with no answer or `timeout_ms` is 0.
 #[expect(
     clippy::large_stack_frames,
     reason = "the request and reply `IpcMessage`s (568 B each) and the builder's copy; on its \
@@ -208,6 +209,7 @@ pub unsafe fn watch_class_timeout(
     timeout_ms: u32,
 ) -> Result<ClassWatch, ClassCallError>
 {
+    let timeout_ms = call_bound(Some(timeout_ms))?;
     let request = IpcMessage::builder(devmgr_labels::WATCH_CLASS)
         .word(0, u64::from(DEVMGR_LABELS_VERSION))
         .build();
@@ -307,14 +309,15 @@ pub unsafe fn query_device_location(
 
 /// [`query_device`] with its call bounded by `timeout_ms` milliseconds
 /// (`ipc_call_timeout`), for a caller that must not wait on a devmgr that
-/// does not answer. Logs nothing.
+/// does not answer. A `timeout_ms` of 0 is a bound already passed: no call
+/// is made. Logs nothing.
 ///
 /// # Safety
 /// `ipc_buf` must point to the calling thread's registered IPC buffer page.
 ///
 /// # Errors
 /// As [`query_device`], and [`ClassCallError::Call`] with `WouldBlock` when
-/// the bound passes with no answer.
+/// the bound passes with no answer or `timeout_ms` is 0.
 #[expect(
     clippy::large_stack_frames,
     reason = "the request and reply `IpcMessage`s (568 B each) and the builder's copy; on its \
@@ -327,6 +330,7 @@ pub unsafe fn query_device_timeout(
     timeout_ms: u32,
 ) -> Result<u64, ClassCallError>
 {
+    let timeout_ms = call_bound(Some(timeout_ms))?;
     let request = IpcMessage::builder(devmgr_labels::QUERY_DEVICE)
         .word(0, u64::from(DEVMGR_LABELS_VERSION))
         .word(1, ordinal)
@@ -403,14 +407,16 @@ pub unsafe fn first_device_from(
 /// [`first_device_from`] with each `QUERY_DEVICE` bounded by the
 /// milliseconds `timeout_ms` gives before it ([`query_device_timeout`]): a
 /// caller bounds the whole walk so, giving the time left to its deadline.
-/// `None` ends the walk before the call, the deadline passed. Logs nothing.
+/// `None` or `Some(0)` ends the walk before the call, the deadline passed.
+/// Logs nothing.
 ///
 /// # Safety
 /// `ipc_buf` must point to the calling thread's registered IPC buffer page.
 ///
 /// # Errors
 /// As [`first_device_from`], and [`ClassCallError::Call`] with `WouldBlock`
-/// when a call's bound passes with no answer or `timeout_ms` gives `None`.
+/// when a call's bound passes with no answer or `timeout_ms` gives `None` or
+/// `Some(0)`.
 pub unsafe fn first_device_from_within(
     class_send: u64,
     start: u64,
@@ -419,16 +425,21 @@ pub unsafe fn first_device_from_within(
 ) -> Result<(u64, u64), ClassCallError>
 {
     first_live_from(start, |ordinal| {
-        let Some(ms) = timeout_ms()
-        else
-        {
-            return Err(ClassCallError::Call(
-                syscall_abi::SyscallError::WouldBlock as i64,
-            ));
-        };
+        let ms = call_bound(timeout_ms())?;
         // SAFETY: the caller guarantees `ipc_buf` is the registered IPC buffer.
         unsafe { query_device_timeout(class_send, ordinal, ipc_buf, ms) }
     })
+}
+
+/// The bound of a call given `ms`, the milliseconds left to its caller's
+/// deadline: `ms` when some are left. `None` or `Some(0)`, the deadline
+/// passed, is [`ClassCallError::Call`] with `WouldBlock` before any call, since
+/// `ipc_call_timeout` reads a bound of 0 as none.
+fn call_bound(ms: Option<u32>) -> Result<u32, ClassCallError>
+{
+    ms.filter(|&ms| ms > 0).ok_or(ClassCallError::Call(
+        syscall_abi::SyscallError::WouldBlock as i64,
+    ))
 }
 
 /// [`first_device_from`]'s walk over the answers of `query`, the
@@ -762,6 +773,22 @@ mod tests
 
     use std::format;
     use std::vec::Vec;
+
+    // Defect caught: a deadline closure's `Some(0)`, its time up, passed to
+    // `ipc_call_timeout` as a bound of 0, which waits on devmgr without one.
+    #[test]
+    fn a_bound_of_no_time_left_makes_no_call()
+    {
+        let would_block = syscall_abi::SyscallError::WouldBlock as i64;
+        for ms in [None, Some(0)]
+        {
+            assert!(
+                matches!(super::call_bound(ms), Err(super::ClassCallError::Call(e)) if e == would_block),
+                "{ms:?}"
+            );
+        }
+        assert!(matches!(super::call_bound(Some(1)), Ok(1)));
+    }
 
     use super::*;
 

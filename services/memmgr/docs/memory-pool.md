@@ -1856,7 +1856,7 @@ its cache's pages, lie in one-page grants charged to a sub-node of fatfs's own n
 `SUB_NODE_RESERVE`, none on its heap, and the pages that grow its `CSpace` for the slots above past
 what it funds at start are charged there too, so the root mount's driver, a reserve node (System
 reserve, above), draws none of them from the reserve. At `CRITICAL` it serves a request while the
-slots one request takes are free, and refuses it `TOO_MANY_OPEN` once they are not. std makes one
+slots one request takes are free, and refuses it `OUT_OF_MEMORY` once they are not. std makes one
 session for each filesystem driver a process opens files on, charged to a sub-node of the process's
 own node with no max of its own, a design decision: the process's node bounds what its sessions
 charge, and a fixed max would cap the files the process can hold open whatever memory its creator

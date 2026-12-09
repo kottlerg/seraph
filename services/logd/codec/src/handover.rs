@@ -108,9 +108,10 @@ pub const DRAINING_FLUSH_RETRY_MS: u32 = 10;
 ///   writes each line it takes before it answers the sender, and holds no
 ///   persistent store. Once the drain has begun real-logd may have opened its
 ///   sinks and its persistent store, which only it ends or reopens, so the
-///   answer is `FLUSH_PENDING` with the request's token (0 for none) and a
-///   retry hint of [`DRAINING_FLUSH_RETRY_MS`]: the client asks again until
-///   real-logd's owner thread takes the call.
+///   answer is `FLUSH_PENDING` with token 0, which no logd issues, and a
+///   retry hint of [`DRAINING_FLUSH_RETRY_MS`]: the client asks again, for a
+///   new flush, until real-logd's owner thread takes the call, so real-logd
+///   marks the token itself.
 /// * `HANDOVER_PULL` and `HANDOVER_RELEASE`: [`HANDOVER_REFUSED`].
 /// * Any other label, `GET_LOG_CAP` included, the empty reply: no protocol
 ///   is spoken with it, and `GET_LOG_CAP`'s caller finds no capability in it.
@@ -137,8 +138,8 @@ pub fn unserved_reply(drain_begun: bool, msg: &IpcMessage) -> IpcMessage
             }
             match ipc::log_flush::decode_request(msg)
             {
-                Ok(request) if drain_begun => FlushAnswer::Pending {
-                    token: request.token.unwrap_or(0),
+                Ok(_) if drain_begun => FlushAnswer::Pending {
+                    token: 0,
                     retry_ms: DRAINING_FLUSH_RETRY_MS,
                 }
                 .reply(),
@@ -807,7 +808,8 @@ mod tests
     /// Defect caught: an orderly end or a resume init-logd answered `FLUSHED`
     /// while real-logd, past the drain's start, held the persistent store
     /// open, so the end cleared nothing and the next boot showed an ordered
-    /// shutdown as a failure's lines.
+    /// shutdown as a failure's lines; and a deferred flush asked again with
+    /// the request's token or 0, which real-logd answered `FLUSHED` at once.
     #[test]
     fn init_logd_defers_a_flush_once_the_drain_has_begun()
     {
@@ -816,15 +818,36 @@ mod tests
 
         for kind in [Flush::Barrier, Flush::OrderlyEnd, Flush::Resume]
         {
-            let reply =
-                super::unserved_reply(true, &badged(request(Some(7), kind), LOG_FLUSH_AUTHORITY));
-            assert_eq!(
-                FlushAnswer::decode(&reply),
-                Ok(FlushAnswer::Pending {
-                    token: 7,
-                    retry_ms: super::DRAINING_FLUSH_RETRY_MS
-                })
-            );
+            for token in [None, Some(7)]
+            {
+                let reply =
+                    super::unserved_reply(true, &badged(request(token, kind), LOG_FLUSH_AUTHORITY));
+                assert_eq!(
+                    FlushAnswer::decode(&reply),
+                    Ok(FlushAnswer::Pending {
+                        token: 0,
+                        retry_ms: super::DRAINING_FLUSH_RETRY_MS
+                    })
+                );
+                // The client's next call is a new flush, which real-logd
+                // marks with a token of its own, not one it reads as flushed.
+                let mut next = None;
+                ipc::log_flush::wait(
+                    1000,
+                    kind,
+                    || 0,
+                    |req, _| {
+                        let first = next.is_none();
+                        next = Some(ipc::log_flush::decode_request(req));
+                        first.then_some(reply)
+                    },
+                    |_| {},
+                );
+                assert_eq!(
+                    next,
+                    Some(Ok(ipc::log_flush::FlushRequest { token: None, kind }))
+                );
+            }
         }
         let reply = super::unserved_reply(
             true,

@@ -873,7 +873,10 @@ The reply's label is its status:
   while the new instance has retained fewer entries) answers `FLUSHED`, and a lower one waits on
   the new instance's entries up to it, within the same bounds. Before the handover, init-logd
   answers an authorised flush `FLUSHED`: it writes each line it takes to the UART before it
-  answers ([handover-protocol.md](handover-protocol.md) § Answers before the release).
+  answers ([handover-protocol.md](handover-protocol.md) § Answers before the release). Once
+  real-logd has begun to drain it, init-logd answers `FLUSH_PENDING` with token 0, which no
+  instance issues as a pending token (one is above a sink's cursor), and a client asks again with
+  a new flush.
 - **Flushed.** The log is flushed for a token once the cursor of every holding `hold` sink, serial's
   by default, is at or past it: every entry before it that the sink shows written, or given up
   (§ Output sinks). A sink that holds nobody (stalled, unserved, absent or `off`)

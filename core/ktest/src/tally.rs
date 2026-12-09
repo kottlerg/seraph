@@ -164,6 +164,36 @@ pub fn await_all(done: u64, acc: &mut u64, mask: u64, err: &'static str) -> Test
     await_bits(done, acc, |bits| bits & mask == mask, err)
 }
 
+/// Like [`await_all`], over the same bound, but each wait runs to the
+/// bound's end rather than for a slice, so the waiting thread wakes only at a
+/// child's signal or when the bound runs out: the wait of a benchmark whose
+/// children's samples would otherwise take a switch into the waiting thread
+/// at every expired slice.
+///
+/// # Errors
+///
+/// `err` when the bound runs out; a fixed message when the wait on `done`
+/// itself fails.
+pub fn await_all_unsliced(done: u64, acc: &mut u64, mask: u64, err: &'static str) -> TestResult
+{
+    let bound_us = crate::scaled_bound(REPORT_SLICES)
+        .saturating_mul(REPORT_SLICE_MS)
+        .saturating_mul(1000);
+    let start = crate::elapsed_us();
+    while *acc & mask != mask
+    {
+        let left_us = bound_us.saturating_sub(crate::elapsed_us().saturating_sub(start));
+        if left_us == 0
+        {
+            return Err(err);
+        }
+        // A timeout of 0 waits without one: wait at least 1 ms.
+        *acc |= syscall::notification_wait_timeout(done, left_us.div_ceil(1000).max(1))
+            .map_err(|_| "tally: wait on the report notification failed")?;
+    }
+    Ok(())
+}
+
 /// Accumulate `done`'s bits into `acc` until `reached` holds of them, in at
 /// most [`REPORT_SLICES`] slices through [`crate::scaled_bound`]; the bound
 /// [`await_report`] and [`await_all`] share.

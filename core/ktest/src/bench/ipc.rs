@@ -1603,7 +1603,9 @@ fn timed_children(
     unsafe { spawn::configure_and_start_pinned(caller, timed_caller_entry, stack_top, arg, 0) }
         .map_err(|_| "child start failed")?;
     let mut signalled = 0u64;
-    crate::tally::await_all(done, &mut signalled, 1, "the caller never signalled")?;
+    // No periodic wake: one would switch into the harness, pinned to CPU 0
+    // with ktest's port bindings, inside a sample.
+    crate::tally::await_all_unsliced(done, &mut signalled, 1, "the caller never signalled")?;
     samples.record_children();
     Ok(samples.summary())
 }

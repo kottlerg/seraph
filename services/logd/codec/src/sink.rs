@@ -37,6 +37,18 @@ pub const fn write_overdue(started_us: Option<u64>, now_us: u64) -> bool
     }
 }
 
+/// What of `chunk` is left to send after the serial driver answered its
+/// write `STALLED` having taken `taken` bytes (`data[0]`): the bytes after
+/// them, which it did not take, since those it took are on the wire or on
+/// their way and are never sent again (`services/drivers/serial/README.md`
+/// § Label 1). `None` for a count past the chunk, which no driver that
+/// speaks the protocol answers: the write is then lost.
+#[must_use]
+pub fn stalled_rest(chunk: &[u8], taken: u64) -> Option<&[u8]>
+{
+    chunk.get(usize::try_from(taken).ok()?..)
+}
+
 /// The retry hint, in milliseconds, of a wait on `entries` entries of a
 /// `hold` sink whose writer took `entry_us` microseconds for its last entry:
 /// their expected time, rounded up, at least 1 ms, so a waiter does not ask
@@ -78,6 +90,20 @@ pub fn drop_text(what: &str, dropped: u64) -> BoundedStr<64>
 #[cfg(test)]
 mod tests
 {
+    // Defect caught: a chunk the polled serial driver wrote in part before it
+    // stalled sent again whole, so its first bytes went out twice; or a count
+    // past the chunk taken as a place in it.
+    #[test]
+    fn a_stalled_write_sends_only_what_the_driver_did_not_take()
+    {
+        let chunk = b"abcdef";
+        assert_eq!(super::stalled_rest(chunk, 0), Some(&chunk[..]));
+        assert_eq!(super::stalled_rest(chunk, 4), Some(&b"ef"[..]));
+        assert_eq!(super::stalled_rest(chunk, 6), Some(&b""[..]));
+        assert_eq!(super::stalled_rest(chunk, 7), None);
+        assert_eq!(super::stalled_rest(chunk, u64::MAX), None);
+    }
+
     use super::*;
 
     // Defect caught: a sink read as stalled before its bound, which lets a

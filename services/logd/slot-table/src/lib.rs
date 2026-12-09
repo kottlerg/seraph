@@ -1385,14 +1385,27 @@ impl SlotTable
     }
 
     /// Retain `entry` in `sender`'s previous slot, made when the table holds
-    /// none of its badge, name (in its stored form) and instance number,
+    /// none of its badge, name (in its stored form; the store holds the stored
+    /// form already, and the kernel's slot keeps the `kernel` it was written
+    /// under) and instance number,
     /// under the history's byte bound and no bound on the slot's entries:
     /// the store holds the end of the previous boot, which one sender may
     /// fill. Returns its `seq`.
     fn install_previous(&mut self, sender: PreviousSender<'_>, entry: HistoryEntry) -> u64
     {
         let mut stored = [0u8; MAX_NAME_LEN];
-        let len = stored_name(sender.name, &mut stored);
+        let len = if sender.badge == ipc::log_badges::LOG_BADGE_KERNEL
+            && sender.name == logd_codec::kernel::KERNEL_NAME
+        {
+            stored.get_mut(..sender.name.len()).map_or(0, |dst| {
+                dst.copy_from_slice(sender.name);
+                sender.name.len()
+            })
+        }
+        else
+        {
+            stored_name(sender.name, &mut stored)
+        };
         let name = stored.get(..len).unwrap_or_default();
         let Self {
             previous,
@@ -2320,6 +2333,22 @@ mod tests
         let len = stored_name(b"svc#2", &mut stored);
         let rows: Vec<_> = table.slot_rows().map(|r| r.name.to_vec()).collect();
         assert_eq!(rows, [stored[..len].to_vec()]);
+    }
+
+    // Defect caught: the previous boot's kernel lines, kept in the store under
+    // `kernel`, installed under `kernel_`, the name of a process that
+    // registered the kernel's.
+    #[test]
+    fn a_previous_kernel_line_keeps_the_kernels_name()
+    {
+        use ipc::log_badges::LOG_BADGE_KERNEL;
+        use logd_codec::kernel::KERNEL_NAME;
+
+        let mut table = SlotTable::default();
+        table.install_previous_line(sender(LOG_BADGE_KERNEL, KERNEL_NAME, 1), 1, INFO, b"panic");
+        table.install_previous_line(sender(9, KERNEL_NAME, 1), 2, INFO, b"impostor");
+        let rows: Vec<_> = table.slot_rows().map(|r| r.name.to_vec()).collect();
+        assert_eq!(rows, [KERNEL_NAME.to_vec(), b"kernel_".to_vec()]);
     }
 
     // Defect caught: a previous slot listed after the history dropped every

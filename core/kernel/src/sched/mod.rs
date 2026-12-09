@@ -13124,7 +13124,7 @@ pub unsafe fn enter() -> !
     unsafe {
         (*tcb)
             .dispatched
-            .store(true, core::sync::atomic::Ordering::Relaxed)
+            .store(true, core::sync::atomic::Ordering::Relaxed);
     };
     // SAFETY: as for the priority read above; this function holds the only
     // reference to the init TCB until it enters user mode.

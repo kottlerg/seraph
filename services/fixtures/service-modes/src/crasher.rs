@@ -5,8 +5,9 @@
 
 //! Deliberate-crash fixture validating svcmgr's restart path.
 //!
-//! Three roles, chosen by `argv[1]`: `selftest` checks its restart surfaces and
-//! faults its main thread; `worker-fault` serves `ipc::restart_probe_labels`
+//! Three roles, chosen by `argv[2]`, the argument after the mode name
+//! `crasher` (`argv = service-modes crasher <role>`): `selftest` checks its
+//! restart surfaces and faults its main thread; `worker-fault` serves `ipc::restart_probe_labels`
 //! and, on request, faults a worker thread; `boot-fault` faults its main
 //! thread before its bootstrap request when it finds a token file, and is
 //! `worker-fault` otherwise. Gating, the surface checks, the fail rules, and

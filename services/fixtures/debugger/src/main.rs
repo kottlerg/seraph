@@ -29,15 +29,15 @@
 //!    restores the text, and resumes the child at the restored instruction.
 //!
 //! The fixture prints `PASS` once both debuggees have seen the debugger's
-//! memory writes. Driven by its per-program tester (`tester/`), which
-//! `usertest` runs.
+//! memory writes. Driven by svctest's `debugger` phase
+//! (services/svctest/src/phases/debugger.rs).
 
 #![expect(
     clippy::expect_used,
     clippy::panic,
     reason = "a test fixture, which reports a defect by panicking (docs/coding-standards.md § E): \
               a failed step must abort the fixture, and the panic's non-zero exit is its FAIL \
-              verdict for the tester"
+              verdict for svctest's `debugger` phase"
 )]
 
 use std::io::{BufRead, BufReader};

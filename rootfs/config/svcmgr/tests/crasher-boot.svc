@@ -2,9 +2,9 @@
 # before its bootstrap request.
 #
 # Recipe lives under /config/svcmgr/tests/, which svcmgr does NOT scan.
-# Co-staged with svctest in CI and stageable by hand: copy this file into
-# /config/svcmgr/services/ between `cargo xtask build` and `cargo xtask
-# run`. See docs/testing.md.
+# Co-staged with svctest by
+# `cargo xtask mkdisk --svctest ci`; a hand copy fails svctest's
+# svctest_fixtures phase (docs/testing.md § Gating).
 #
 # An instance that finds the token /data/crasher-boot/die-early (its
 # namespace's /die-early) removes it and faults before it asks svcmgr for its

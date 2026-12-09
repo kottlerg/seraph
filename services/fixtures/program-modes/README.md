@@ -801,7 +801,7 @@ for the exit status. A pinned run's panic message names its mode with ` (pinned)
   [Process Lifecycle § Exit reason](../../../docs/process-lifecycle.md#exit-reason) (otherwise
   `death reason is not a fault class`), so a Fault or Killed reason passes. Before these, no
   stdout line starts with `layout:` (otherwise `no mapped memory directly below the guard`),
-  which only `bigframe`, `splitframe` and `span` print.
+  which only `bigframe`, `splitframe`, `span` and `eager-bigframe` print.
 
 After the eleven runs the phase returns, and svctest's runner logs `phase=threadstack passed`.
 

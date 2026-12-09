@@ -3,9 +3,9 @@
 # logd_reserve).
 #
 # Recipe lives under /config/svcmgr/tests/, which svcmgr does NOT scan.
-# Co-staged with svctest (services-surface harness) in CI and stageable
-# by hand: copy this file into /config/svcmgr/services/ between
-# `cargo xtask build` and `cargo xtask run`. See docs/testing.md.
+# Co-staged with svctest (services-surface harness) by
+# `cargo xtask mkdisk --svctest ci` or `--svctest burn-in`; a hand copy
+# fails svctest's svctest_fixtures phase (docs/testing.md § Gating).
 #
 # The fixture is svctest's own binary in its `reserve-creator` role: svctest
 # asks it, on the endpoint it provides, to make a CREATE_FROM_FILE |

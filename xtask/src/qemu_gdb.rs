@@ -352,9 +352,13 @@ impl Stub
 }
 
 /// A jump to itself, as it lies in memory: `jmp .` (`EB FE`) on x86-64, `j .`
-/// (`jal x0, 0`) on riscv64. The `wedge` case writes it over a halt
-/// instruction, so it is no longer than one; the `shutdown` case's
-/// `memmgr-loop` cause writes it at a stopped thread's program counter.
+/// (`jal x0, 0`) on riscv64. The `wedge` case writes it over `halt_loop`'s
+/// halt instruction. On riscv64 it is as long as `wfi`; on x86-64 it is two
+/// bytes over the one-byte `hlt` and covers the byte after it too, which is
+/// harmless only because execution never falls through the spin, and the case
+/// refuses a halt whose patch would run past `halt_loop`'s end. The
+/// `shutdown` case's `memmgr-loop` cause writes it at a stopped thread's
+/// program counter.
 pub fn spin_instruction(arch: Arch) -> &'static [u8]
 {
     match arch

@@ -129,7 +129,7 @@ pub(crate) fn check_log(log: &str, tag: &str) -> Result<Summary>
     let end = format!("{tag} end ");
     let numbered_prefix = format!("{tag} t=");
     let all: Vec<&str> = log.lines().map(|l| l.trim_end_matches('\r')).collect();
-    let spans = stall_spans(&all, &numbered_prefix);
+    let spans = stall_spans(&all, Some(&numbered_prefix));
     // Each line with its 1-based number in the log.
     let mut lines = (1usize..).zip(all.iter().copied());
     let Some((begin_number, _)) = lines
@@ -142,7 +142,7 @@ pub(crate) fn check_log(log: &str, tag: &str) -> Result<Summary>
     let mut window = Window::new(begin_number);
     for (number, line) in lines
     {
-        let text = match whole_text(line, &numbered_prefix)
+        let text = match whole_text(line, Some(&numbered_prefix))
         {
             Ok(text) => text,
             Err(why) =>
@@ -333,7 +333,7 @@ impl Window
 /// reports a stall only while the reader is attached, and the records come in
 /// the order of their reports. A span with no record after it runs to the
 /// log's end.
-fn stall_spans(lines: &[&str], numbered_prefix: &str) -> Vec<Span>
+fn stall_spans(lines: &[&str], numbered_prefix: Option<&str>) -> Vec<Span>
 {
     let mut spans = Vec::new();
     let mut open: Option<(usize, usize)> = None;
@@ -397,7 +397,12 @@ const KERNEL_NAME: &str = "kernel";
 /// holds a `[` after its first byte, the report's opening bracket. A line that
 /// holds no such bracket, or one before a line the report opens, holds no byte
 /// of the report.
-fn report_start(lines: &[&str], from: usize, at: usize, numbered_prefix: &str) -> Option<usize>
+fn report_start(
+    lines: &[&str],
+    from: usize,
+    at: usize,
+    numbered_prefix: Option<&str>,
+) -> Option<usize>
 {
     let lowest = from.max(at.saturating_add(1).saturating_sub(STALL_REPORT_LINES));
     let start = (lowest..=at).rev().find(|&s| {
@@ -447,8 +452,12 @@ fn is_subsequence(hay: impl Iterator<Item = u8>, needle: &str) -> bool
 }
 
 /// The text of `line` when it is one whole console line, and, for a
-/// numbered line, one whose payload is whole; why not otherwise.
-fn whole_text<'a>(line: &'a str, numbered_prefix: &str) -> core::result::Result<&'a str, String>
+/// numbered line (one whose text starts `numbered_prefix`, when the window
+/// has numbered lines), one whose payload is whole; why not otherwise.
+fn whole_text<'a>(
+    line: &'a str,
+    numbered_prefix: Option<&str>,
+) -> core::result::Result<&'a str, String>
 {
     let Some(text) = console_text(line)
     else
@@ -462,8 +471,8 @@ fn whole_text<'a>(line: &'a str, numbered_prefix: &str) -> core::result::Result<
             excerpt(line)
         ));
     }
-    if text
-        .strip_prefix(numbered_prefix)
+    if numbered_prefix
+        .and_then(|prefix| text.strip_prefix(prefix))
         .is_some_and(|rest| parse_numbered(rest).is_none())
     {
         return Err(format!("a cut numbered line: {:?}", excerpt(line)));
@@ -541,15 +550,28 @@ const INIT_LOGD_LAST: &str = "handover complete; init-logd thread exiting";
 /// init-logd writes the UART directly in that window, so a byte another
 /// userspace writer sent the serial driver meanwhile breaks one of its lines
 /// (`docs/console-model.md` § Ownership across the boot lifecycle, items 3
-/// and 4). Returns the count of lines in the window.
+/// and 4).
+///
+/// The one tear the console model allows there is the kernel's: init-logd
+/// stops reading the kernel log at real logd's first pull but writes the UART
+/// up to its last line, and a release that takes longer than the kernel's
+/// stall bound detaches the reader, so the kernel writes its own lines
+/// directly meanwhile (`services/logd/docs/handover-protocol.md`). A line
+/// that is not one console line is therefore accepted inside a stall span
+/// that ends in a record of the reader's next attach, as [`check_log`]
+/// accepts it, and fails outside one or after a report with no such record;
+/// a control byte fails anywhere. init-logd's last line torn inside such a
+/// span still ends the window. Returns the count of lines in the window.
 pub(crate) fn check_init_logd_window(log: &str) -> Result<usize>
 {
     let is_own = |line: &str, text: Option<&str>| {
         console_line(line)
             .is_some_and(|(name, t)| name == INIT_LOGD && text.is_none_or(|want| t == want))
     };
+    let all: Vec<&str> = log.lines().map(|l| l.trim_end_matches('\r')).collect();
+    let spans = stall_spans(&all, None);
     let mut lines = (1usize..)
-        .zip(log.lines().map(|l| l.trim_end_matches('\r')))
+        .zip(all.iter().copied())
         .skip_while(|&(_, line)| !is_own(line, None))
         .peekable();
     if lines.peek().is_none()
@@ -567,19 +589,26 @@ pub(crate) fn check_init_logd_window(log: &str) -> Result<usize>
                 excerpt(line)
             );
         }
-        if console_text(line).is_none()
+        if let Err(why) = whole_text(line, None)
         {
-            bail!(
-                "log line {number}: not one console line: {:?}",
-                excerpt(line)
-            );
-        }
-        if let Some(stamp) = second_stamp(line)
-        {
-            bail!(
-                "log line {number}: a second line starts at byte {stamp}: {:?}",
-                excerpt(line)
-            );
+            let Some(span) = spans.iter().find(|s| s.holds(number))
+            else
+            {
+                bail!("log line {number}: {why}");
+            };
+            if span.last.is_none()
+            {
+                bail!(
+                    "log line {number}: {why}, after the kernel's report of a stalled log reader \
+                     at log line {}, with no {REATTACH_RECORD:?} record after it",
+                    span.first
+                );
+            }
+            if line.contains(INIT_LOGD_LAST)
+            {
+                return Ok(inside);
+            }
+            continue;
         }
         if is_own(line, Some(INIT_LOGD_LAST))
         {
@@ -597,6 +626,10 @@ const SERIAL_CLIENTS_RELEASED: &str = "serial clients released: ";
 /// The reason in svcmgr's line when the log sink's signal ended the wait.
 const RELEASED_BY_SIGNAL: &str = "log sink open";
 
+/// The starts of the reasons in svcmgr's line when the wait ended without the
+/// signal: no log sink runs, or the bound passed.
+const RELEASED_OTHERWISE: [&str; 2] = ["no log sink runs", "no log sink open signal in "];
+
 /// Check that svcmgr launched the serial clients of `log`, a boot's serial
 /// log, on the log sink's signal that its console writers are open: its one
 /// [`SERIAL_CLIENTS_RELEASED`] line reads [`RELEASED_BY_SIGNAL`], not that no
@@ -608,7 +641,11 @@ const RELEASED_BY_SIGNAL: &str = "log sink open";
 /// each console line wherever it starts on a log line ([`console_lines`]):
 /// logd writes svcmgr's line behind the senders, and the terminal, launched
 /// on the release, writes the serial driver beside it, so the shell's first
-/// prompt, which ends no line, can stand before it.
+/// prompt, which ends no line, can stand before it. It reads the reason by
+/// its start, up to a stamp another writer started inside it, so a kernel
+/// line written directly into svcmgr's during a stall of the kernel's log
+/// reader leaves the verdict alone; a reason cut inside such a stall's span
+/// fails naming the stall, not svcmgr's release.
 pub(crate) fn check_serial_clients_release(log: &str) -> Result<()>
 {
     let mut handed_over = false;
@@ -630,8 +667,21 @@ pub(crate) fn check_serial_clients_release(log: &str) -> Result<()>
             {
                 continue;
             }
-            if reason != RELEASED_BY_SIGNAL
+            // The reason up to a line another writer started inside it.
+            let reason = reason
+                .get(..second_stamp(reason).unwrap_or(reason.len()))
+                .unwrap_or(reason);
+            if !reason.starts_with(RELEASED_BY_SIGNAL)
             {
+                if !RELEASED_OTHERWISE.iter().any(|r| reason.starts_with(r))
+                    && let Some(span) = stall_span_of(log, number)
+                {
+                    bail!(
+                        "log line {number}: svcmgr's release line was cut inside the kernel's \
+                         stall span from log line {span}, so its reason cannot be read: {:?}",
+                        excerpt(line)
+                    );
+                }
                 bail!(
                     "log line {number}: svcmgr launched the serial clients without the log sink's signal: {:?}",
                     excerpt(line)
@@ -647,7 +697,27 @@ pub(crate) fn check_serial_clients_release(log: &str) -> Result<()>
             return Ok(());
         }
     }
+    let spans = stall_spans(&log.lines().collect::<Vec<_>>(), None);
+    if let Some(span) = spans.first()
+    {
+        bail!(
+            "no line of svcmgr's reads {SERIAL_CLIENTS_RELEASED:?}; the kernel's log reader \
+             stalled from log line {}, and a line torn inside its span can hide it",
+            span.first
+        );
+    }
     bail!("no line of svcmgr's reads {SERIAL_CLIENTS_RELEASED:?}");
+}
+
+/// The first log line of the stall span of `log` that holds log line
+/// `number`, when one does.
+fn stall_span_of(log: &str, number: usize) -> Option<usize>
+{
+    let all: Vec<&str> = log.lines().map(|l| l.trim_end_matches('\r')).collect();
+    stall_spans(&all, None)
+        .iter()
+        .find(|s| s.holds(number))
+        .map(|s| s.first)
 }
 
 /// The sender's name and the text of each console line that starts on
@@ -1249,6 +1319,57 @@ mod tests
             format!("{err}").contains("before init-logd's last line"),
             "{err}"
         );
+    }
+
+    // Defect caught: a kernel line written into svcmgr's release line during
+    // a stall read as part of its reason, so a release on the signal fails as
+    // one without it; or a reason the kernel cut blamed on svcmgr.
+    #[test]
+    fn the_release_reason_is_read_by_its_start_up_to_another_line()
+    {
+        let after = init_logd_window(&[])
+            + "\r\n[2.100000] INFO   [svcmgr] serial clients released: log sink open"
+            + &FAULT_LINE[..20]
+            + "\r\n";
+        check_serial_clients_release(&after).unwrap();
+        let inside = format!(
+            "{}\r\n{STALL_LINE}\r\n[2.100000] INFO   [svcmgr] serial clients released: \
+             log s{FAULT_LINE}\r\nink open\r\n{REATTACH_LINE}\r\n",
+            init_logd_window(&[])
+        );
+        let err = check_serial_clients_release(&inside).unwrap_err();
+        assert!(
+            format!("{err}").contains("cut inside the kernel's stall span"),
+            "{err}"
+        );
+        let bound = init_logd_window(&[])
+            + "\r\n[2.100000] INFO   [svcmgr] serial clients released: no log sink runs"
+            + &FAULT_LINE[..20]
+            + "\r\n";
+        let err = check_serial_clients_release(&bound).unwrap_err();
+        assert!(
+            format!("{err}").contains("without the log sink's signal"),
+            "{err}"
+        );
+    }
+
+    // Defect caught: init-logd's window failing a boot on the kernel's
+    // direct line torn into one of init-logd's lines inside a stall span the
+    // console model allows; or accepting such a tear outside a span, or after
+    // a report with no record of the next attach.
+    #[test]
+    fn a_line_torn_inside_a_stall_span_passes_in_init_logd_window()
+    {
+        let user = "[1.500000] INFO   [init-logd] badge=4 registered name='vfsd'";
+        let torn = tear(FAULT_LINE, user, 1);
+        let held = init_logd_window(&[STALL_LINE, &torn, REATTACH_LINE]);
+        assert_eq!(check_init_logd_window(&held).unwrap(), 6);
+        let outside = init_logd_window(&[&torn, STALL_LINE, REATTACH_LINE]);
+        let err = check_init_logd_window(&outside).unwrap_err();
+        assert!(format!("{err}").contains("log line 4: "), "{err}");
+        let open = init_logd_window(&[STALL_LINE, &torn]);
+        let err = check_init_logd_window(&open).unwrap_err();
+        assert!(format!("{err}").contains("with no"), "{err}");
     }
 
     // The saved failure (PR #2217 at ac05e1f4e, x86_64 debug usertest cell,

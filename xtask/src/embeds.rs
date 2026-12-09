@@ -15,14 +15,37 @@
 /// not one: it reads Rust tokens, so a comment in its file is a comment.
 const EMBEDDING: [&[u8]; 2] = [b"include_str", b"include_bytes"];
 
+/// The macros whose argument names a file a build reads: the embedding ones
+/// and `include!`.
+const READING: [&[u8]; 3] = [b"include_str", b"include_bytes", b"include"];
+
 /// The repository paths `text`, the source at the repository path
 /// `source`, embeds, in order, each once; an argument that leaves the
 /// repository is left out.
 #[must_use]
 pub fn embedded_by(source: &str, text: &str) -> Vec<String>
 {
+    resolved(source, arguments(text, &EMBEDDING, &[]))
+}
+
+/// The repository paths `text`, the source at the repository path `source`,
+/// reads at its build, in order, each once: the string-literal argument of
+/// each `include_str!`, `include_bytes!` and `include!` call and of each
+/// `#[path = "..."]` attribute, read as tokens as [`embedded_by`] reads
+/// them, so an argument on a later line than its macro's name is one; an
+/// argument that leaves the repository is left out.
+#[must_use]
+pub fn read_by(source: &str, text: &str) -> Vec<String>
+{
+    resolved(source, arguments(text, &READING, &[b"path"]))
+}
+
+/// `literals`, each resolved against `source`'s directory ([`resolve`]),
+/// in order, each once.
+fn resolved(source: &str, literals: Vec<&str>) -> Vec<String>
+{
     let mut out: Vec<String> = Vec::new();
-    for literal in arguments(text)
+    for literal in literals
     {
         if let Some(path) = resolve(source, literal)
             && !out.contains(&path)
@@ -57,8 +80,10 @@ pub fn resolve(source: &str, literal: &str) -> Option<String>
     Some(parts.join("/"))
 }
 
-/// The string-literal arguments of the embedding calls in `text`'s code.
-fn arguments(text: &str) -> Vec<&str>
+/// The string-literal arguments of the calls of `macros` in `text`'s code,
+/// and the string-literal values of its `#[<name> = "..."]` attributes whose
+/// name is one of `attributes`, in order.
+fn arguments<'a>(text: &'a str, macros: &[&[u8]], attributes: &[&[u8]]) -> Vec<&'a str>
 {
     let mut cursor = Cursor { text, at: 0 };
     let mut out = Vec::new();
@@ -73,6 +98,14 @@ fn arguments(text: &str) -> Vec<&str>
                 cursor.string();
             }
             b'\'' => cursor.char_or_lifetime(),
+            b'#' if !attributes.is_empty() =>
+            {
+                cursor.bump(1);
+                if let Some(literal) = cursor.attribute_value(attributes)
+                {
+                    out.push(literal);
+                }
+            }
             b if b.is_ascii_alphabetic() || b == b'_' =>
             {
                 let word = cursor.word();
@@ -80,7 +113,7 @@ fn arguments(text: &str) -> Vec<&str>
                 {
                     cursor.raw_string();
                 }
-                else if EMBEDDING.contains(&word)
+                else if macros.contains(&word)
                     && let Some(literal) = cursor.call_argument()
                 {
                     out.push(literal);
@@ -269,6 +302,39 @@ impl<'a> Cursor<'a>
         {
             self.bump(1);
         }
+    }
+
+    /// After an attribute's `#`: the string literal of a `[<name> = "..."]`
+    /// attribute whose name is one of `names`; the position is left past
+    /// what was read.
+    fn attribute_value(&mut self, names: &[&[u8]]) -> Option<&'a str>
+    {
+        self.skip_whitespace();
+        if self.peek(0) != Some(b'[')
+        {
+            return None;
+        }
+        self.bump(1);
+        self.skip_whitespace();
+        if !self
+            .peek(0)
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            || !names.contains(&self.word())
+        {
+            return None;
+        }
+        self.skip_whitespace();
+        if self.peek(0) != Some(b'=')
+        {
+            return None;
+        }
+        self.bump(1);
+        self.skip_whitespace();
+        if self.peek(0) != Some(b'"')
+        {
+            return None;
+        }
+        self.string()
     }
 
     /// After a macro's name: the string literal its call takes first, when

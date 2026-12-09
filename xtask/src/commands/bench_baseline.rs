@@ -108,6 +108,27 @@ fn logs_in(dir: &Path) -> Result<Vec<PathBuf>>
     Ok(logs)
 }
 
+/// The stored bands of `dir` in `mode`: none when `calibrating` (`--bands`)
+/// and `dir` holds no band file yet, since the run then writes the first,
+/// calibrating every measurement; [`read_bands`]'s otherwise.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "`calibrating` is `--bands`, the one flag that decides whether a missing band file is \
+              an error"
+)]
+fn stored_bands(
+    dir: &Path,
+    mode: BenchMode,
+    calibrating: bool,
+) -> Result<std::collections::BTreeMap<crate::benchmark::Key, u64>>
+{
+    if calibrating && !dir.join(BANDS_FILE).exists()
+    {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    read_bands(dir, mode)
+}
+
 /// Rewrite the baselines of one mode and architecture from `logs`; the ENV
 /// file from `env` (the cell's), or from this host when `None`, when
 /// `--all` is given or the file does not exist yet.
@@ -123,10 +144,14 @@ fn rewrite(
     let set = gather(mode, &runs)?;
     let dir = mode_dir(ctx, &args.baselines, mode, &set.arch);
     let stored = read_baselines(&dir)?;
-    let bands = read_bands(&dir, mode)?;
+    let bands = stored_bands(&dir, mode, args.bands)?;
     let which = if args.all
     {
         Rewrite::All
+    }
+    else if args.bands
+    {
+        Rewrite::MovedOrUnbanded
     }
     else
     {
@@ -185,6 +210,29 @@ fn rewrite(
 mod tests
 {
     use super::*;
+
+    // Defect caught: `--host --bands` refusing a baselines root with no
+    // band file, so the first calibration cannot run; or a missing band file
+    // read as no bands where nothing calibrates them.
+    #[test]
+    fn a_calibration_starts_from_no_band_file()
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "xtask-bench-bands-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(
+            stored_bands(&dir, BenchMode::Host, true)
+                .unwrap()
+                .is_empty()
+        );
+        let refused = stored_bands(&dir, BenchMode::Host, false);
+        std::fs::remove_dir_all(&dir).unwrap();
+        refused.unwrap_err();
+    }
 
     #[test]
     fn the_logs_of_an_artifact_are_those_at_its_top_and_one_directory_down()

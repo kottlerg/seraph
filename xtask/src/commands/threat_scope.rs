@@ -140,35 +140,43 @@ fn trimmed(lines: &[&str]) -> String
     }
 }
 
-/// The items of a block's text: each bullet with its indented continuation
-/// lines, a paragraph before the first bullet counting as one item; or the
-/// whole text when it has no bullet.
+/// The items of a block's text: each bullet with its continuation lines
+/// (blank lines and the indented paragraphs and lists after them included),
+/// a paragraph before the first bullet counting as one item, and each
+/// unindented paragraph after a bullet as one more; or the whole text when it
+/// has no bullet. No line of the text is left out of every item.
 fn items_of(text: &str) -> Vec<String>
 {
     let mut bullets: Vec<Vec<&str>> = Vec::new();
     let mut lead: Vec<&str> = Vec::new();
-    let mut in_bullet = false;
+    // The blank lines since the last line of the open item.
+    let mut blanks = 0usize;
     for line in text.lines()
     {
         if line.starts_with("- ")
         {
             bullets.push(vec![line]);
-            in_bullet = true;
-        }
-        else if in_bullet && line.starts_with("  ")
-        {
-            if let Some(last) = bullets.last_mut()
-            {
-                last.push(line);
-            }
+            blanks = 0;
         }
         else if bullets.is_empty()
         {
             lead.push(line);
         }
-        else
+        else if line.trim().is_empty()
         {
-            in_bullet = false;
+            blanks = blanks.saturating_add(1);
+        }
+        else if blanks > 0 && !line.starts_with("  ")
+        {
+            // An unindented paragraph after a blank line ends the bullet.
+            bullets.push(vec![line]);
+            blanks = 0;
+        }
+        else if let Some(last) = bullets.last_mut()
+        {
+            last.extend(std::iter::repeat_n("", blanks));
+            last.push(line);
+            blanks = 0;
         }
     }
     let lead = trimmed(&lead);
@@ -1188,6 +1196,27 @@ mod tests
                 unresolved: Vec::new(),
                 unlocated: Vec::new(),
             }]
+        );
+    }
+
+    // Defect caught: a bullet's second paragraph, or a paragraph after the
+    // list, dropped from every item, so a path it names leaves the scope with
+    // no report.
+    #[test]
+    fn no_line_after_a_blank_line_is_dropped_from_the_items()
+    {
+        let items = items_of(
+            "Lead.\n\n- The IOMMU confines it.\n\n  See `a/dmar.rs`.\n\n  - nested `a/b.rs`\n\
+             - Second.\n\nAfter the list, `c/d.rs`.\ncontinued.",
+        );
+        assert_eq!(
+            items,
+            [
+                "Lead.",
+                "- The IOMMU confines it.\n\n  See `a/dmar.rs`.\n\n  - nested `a/b.rs`",
+                "- Second.",
+                "After the list, `c/d.rs`.\ncontinued.",
+            ]
         );
     }
 

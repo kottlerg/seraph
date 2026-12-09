@@ -120,13 +120,14 @@ subcommands! {
         /// the command. See xtask/README.md for the tables and the baseline format.
         KtestTiming(KtestTimingArgs),
 
-        /// Compare the benchmark result lines of saved run logs (from
-        /// `run --runs N --save-logs`) with the checked-in baselines of their
-        /// mode and architecture: each measurement's lowest p50 over the runs
-        /// against its stored p50 and band. Icount mode fails on a one-CPU
-        /// measurement past its band in either direction, one with no
-        /// baseline or no run, and a benchmark's FAIL line; host mode reports
-        /// only. See xtask/README.md for the rules and the file formats.
+        /// Compare the benchmark result lines of saved run logs (from `run --runs N --save-logs`)
+        /// with the checked-in baselines of their mode and architecture: each measurement's lowest
+        /// p50 over the runs against its stored p50 and band. Icount mode fails on a gating
+        /// measurement (one CPU, a benchmark not in `ICOUNT_IO_BOUND`) past its band in either
+        /// direction, with no baseline, or whose measured loop idled or whose lines lack
+        /// `idle_halts=`; on any measurement with a baseline that no run measured, four-CPU ones
+        /// included; and on a benchmark's FAIL line; host mode reports only. See xtask/README.md
+        /// for the rules and the file formats.
         BenchCheck(BenchCheckArgs),
 
         /// Rewrite the benchmark baselines from the bench cell's artifacts of
@@ -811,9 +812,11 @@ args! {
         #[arg(long, default_value = "30", requires = "runs")]
         pub timeout: u64,
 
-        /// Regex marking a successful run of `--runs`. On match (and every
-        /// `--require` and `--crash-reports` check holding) the log is
-        /// discarded and the run is classified PASS. The default is the
+        /// Regex marking a successful run of `--runs`. On match, with no
+        /// svcmgr line before it giving up or losing the harness, no svcmgr
+        /// refusal of a configuration file anywhere in the log, and every
+        /// `--require`, `--crash-reports` and `--whole-lines` check holding,
+        /// the log is discarded and the run is classified PASS. The default is the
         /// terminal marker `[<harness>] ALL TESTS PASSED`
         /// ([`docs/testing.md`](../../docs/testing.md)) of the one harness the
         /// image boots, as its pack recorded it, or `[ktest] SELECTED TESTS
@@ -972,7 +975,8 @@ args! {
         /// services-layer harness, removed from `config/svcmgr/services/`;
         /// svctest's recipe, sessiond's test recipe, the set's fixture
         /// recipes, crashd's test recipe (no crashd for `crash-endpoint`),
-        /// and oomd's test recipe copied into it from `config/svcmgr/tests/`, every
+        /// and oomd's and logdisk's test recipes copied into it from
+        /// `config/svcmgr/tests/`, every
         /// other fixture's recipe removed from it; the test class files of
         /// `config/devmgr/tests/` copied into `config/devmgr/classes/`; and
         /// the set's record written into the staged recipe's `env` line as
@@ -986,9 +990,12 @@ args! {
         /// Stage the ubench boot: ubench's recipe copied from
         /// `config/svcmgr/tests/` into `config/svcmgr/services/` on the
         /// services layer, as `--svctest` stages svctest's: every recipe that
-        /// starts a program, or another services-layer harness, removed, and
-        /// sessiond's test recipe staged over its default. The pack then
-        /// leaves the programs layer out of the image.
+        /// starts a program, or another services-layer harness, removed,
+        /// logdisk's recipe removed, svctest's fixture recipes removed, and
+        /// sessiond's test recipe staged over its default. Refused when
+        /// crashd's or oomd's staged recipe is svctest's test recipe, which
+        /// an earlier svctest staging left and only the re-mirror replaces.
+        /// The pack then leaves the programs layer out of the image.
         #[arg(long, conflicts_with = "svctest")]
         pub ubench: bool,
 

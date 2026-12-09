@@ -362,22 +362,22 @@ impl Scan
         {
             self.last = Some(s.at);
         }
-        let due = std::mem::take(&mut self.message_due);
         if let Some((at, msg)) = locate_ktest_message(line, &stamps)
         {
-            if msg.is_empty()
-            {
-                self.message_due = true;
-            }
-            else
+            // A message whose prefix other output followed at once is due
+            // until a line opens with it, however many whole lines of other
+            // senders come between.
+            self.message_due = msg.is_empty();
+            if !msg.is_empty()
             {
                 self.ktest_line(p, at, msg);
             }
         }
-        else if due
+        else if self.message_due
             && let Some(at) = before
             && let Some(msg) = orphan_message(line, &stamps)
         {
+            self.message_due = false;
             self.ktest_line(p, at, msg);
         }
     }
@@ -444,10 +444,11 @@ fn locate_ktest_message<'a>(line: &'a str, stamps: &[Stamp]) -> Option<(f64, &'a
     Some((at, line.get(start..end)?.trim_end()))
 }
 
-/// The ktest message that opens `line`, a line after one whose ktest prefix a
-/// kernel line followed at once (ktest wrote its prefix, the kernel its own
-/// line, then ktest its message and newline): the text up to the line's first
-/// stamp; `None` when the line opens with a stamp or holds no text.
+/// The ktest message that opens `line`, a line after one whose ktest prefix
+/// other output followed at once (ktest wrote its prefix, the kernel or
+/// another sender one or more whole lines, then ktest its message and
+/// newline): the text up to the line's first stamp; `None` when the line
+/// opens with a stamp or holds no text, so the message is still due.
 fn orphan_message<'a>(line: &'a str, stamps: &[Stamp]) -> Option<&'a str>
 {
     let end = stamps.first().map_or(line.len(), |s| s.start);
@@ -1261,6 +1262,23 @@ mod tests
         let c = cell(&t, "cap::a");
         assert_eq!(c.outcome, CellOutcome::Pass);
         assert!(close(c.secs, 0.21));
+    }
+
+    // Defect caught: a message taken only from the line right after its
+    // prefix's, so one that a multi-line kernel report separated from its
+    // prefix is dropped and its cell reads unfinished.
+    #[test]
+    fn a_ktest_message_several_lines_split_from_its_prefix_takes_the_latest_stamp()
+    {
+        let text = "[    1.000000] INFO   [ktest] RUN cap::a\n\
+                    [    1.200000] INFO   [ktest] [    1.210000] CRIT   [kernel] === WATCHDOG ===\n\
+                    [    1.220000] CRIT   [kernel] cpu1 report\n\
+                    [    1.230000] CRIT   [kernel] === END WATCHDOG ===\n\
+                    PASS cap::a\n";
+        let t = parse_log(text).unwrap();
+        let c = cell(&t, "cap::a");
+        assert_eq!(c.outcome, CellOutcome::Pass);
+        assert!(close(c.secs, 0.23));
     }
 
     #[test]

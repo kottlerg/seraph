@@ -640,7 +640,9 @@ pub fn run_cell(ctx: &Context, tester: Tester, args: &TestArgs) -> Result<()>
 
 /// The lanes `args` asks a cell for (1 without `--lanes`), refused past
 /// [`super::lanes::LANES_MAX`], and beside `--alone` or `--timing`, which
-/// run beside no other QEMU.
+/// run beside no other QEMU, or a `--cpus` above
+/// [`crate::host_lock::SMALL_BOOT_VCPUS_MAX`], whose boots need the host to
+/// themselves.
 fn check_lanes(args: &TestArgs) -> Result<u32>
 {
     if args.lane_root.is_some()
@@ -658,6 +660,16 @@ fn check_lanes(args: &TestArgs) -> Result<u32>
     if lanes > 1 && (args.host.alone || args.host.timing)
     {
         bail!("--lanes above 1 runs boots side by side, and --alone and --timing run one alone");
+    }
+    if let Some(cpus) = args.cpus
+        && lanes > 1
+        && cpus > crate::host_lock::SMALL_BOOT_VCPUS_MAX
+    {
+        bail!(
+            "--lanes above 1 runs boots side by side, and a boot of --cpus {cpus}, above {}, \
+             needs the host to itself: run the cell in one lane",
+            crate::host_lock::SMALL_BOOT_VCPUS_MAX
+        );
     }
     Ok(lanes)
 }
@@ -701,6 +713,30 @@ mod tests
             unreachable!()
         };
         parsed
+    }
+
+    // Defect caught: lanes whose boots each need the host to itself, so the
+    // host refuses all but one and the cell reports their cases as failed.
+    #[test]
+    fn lanes_refuse_a_boot_above_the_small_boot_size()
+    {
+        let refused = check_lanes(&test_args(&[
+            "--cell", "svctest", "--lanes", "3", "--cpus", "5",
+        ]))
+        .unwrap_err()
+        .to_string();
+        assert!(refused.contains("--cpus 5"), "{refused}");
+        assert_eq!(
+            check_lanes(&test_args(&[
+                "--cell", "svctest", "--lanes", "3", "--cpus", "4"
+            ]))
+            .unwrap(),
+            3
+        );
+        assert_eq!(
+            check_lanes(&test_args(&["--cell", "svctest", "--cpus", "8"])).unwrap(),
+            1
+        );
     }
 
     // Defect caught: a case CI no longer runs, or one moved to another cell,

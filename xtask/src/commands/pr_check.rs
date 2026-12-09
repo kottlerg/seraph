@@ -2215,9 +2215,17 @@ impl BaseCi
 }
 
 /// The CI state of a commit from the runs `gh run list --commit <commit>
-/// --json status,conclusion,updatedAt` returns for it, newest first: the
-/// newest decides, so a re-run that succeeded turns a red commit green.
-pub fn base_ci(runs: &Value) -> BaseCi
+/// --json status,conclusion,updatedAt,attempt` returns for it, newest first:
+/// the newest decides, so a re-run that succeeded turns a red commit green.
+///
+/// A re-run in progress (`attempt` above 1) keeps the verdict of the attempt
+/// before it, `earlier` (that attempt as `gh api
+/// repos/{owner}/{repo}/actions/runs/<id>/attempts/<n>` gives it), until it
+/// concludes: a run that ended red or without a verdict stays so while it
+/// re-runs, so that the red-tip rule, not the pending-tip one, judges a head
+/// meanwhile. Only a re-run of a run that succeeded is pending, and one whose
+/// earlier attempt could not be read is unread.
+pub fn base_ci(runs: &Value, earlier: Option<&Value>) -> BaseCi
 {
     let Some(run) = runs.as_array().and_then(|runs| runs.first())
     else
@@ -2226,10 +2234,38 @@ pub fn base_ci(runs: &Value) -> BaseCi
     };
     if run["status"].as_str() != Some("completed")
     {
-        return BaseCi::Pending;
+        if run["attempt"].as_u64().unwrap_or(1) <= 1
+        {
+            return BaseCi::Pending;
+        }
+        let Some(earlier) = earlier.filter(|e| e["status"].as_str() == Some("completed"))
+        else
+        {
+            return BaseCi::Unknown(
+                "the attempt before the re-run in progress could not be read".to_owned(),
+            );
+        };
+        return match concluded(
+            earlier["conclusion"].as_str(),
+            earlier["updated_at"].as_str(),
+        )
+        {
+            BaseCi::Green => BaseCi::Pending,
+            kept @ (BaseCi::Pending
+            | BaseCi::Red { .. }
+            | BaseCi::Unproven { .. }
+            | BaseCi::NoRun
+            | BaseCi::Unknown(_)) => kept,
+        };
     }
-    let at = run["updatedAt"].as_str().unwrap_or("").to_owned();
-    match run["conclusion"].as_str().unwrap_or("")
+    concluded(run["conclusion"].as_str(), run["updatedAt"].as_str())
+}
+
+/// The state of a run that concluded `conclusion` at `at`.
+fn concluded(conclusion: Option<&str>, at: Option<&str>) -> BaseCi
+{
+    let at = at.unwrap_or("").to_owned();
+    match conclusion.unwrap_or("")
     {
         "success" => BaseCi::Green,
         conclusion @ ("cancelled" | "skipped" | "") => BaseCi::Unproven {
@@ -2651,18 +2687,35 @@ fn read_base_ci(root: &Path, branch: &str, tip: &str) -> (BaseCi, Option<u64>)
             "--event",
             "push",
             "--json",
-            "status,conclusion,updatedAt,databaseId",
+            "status,conclusion,updatedAt,databaseId,attempt",
         ],
     )
     {
         Ok(runs) =>
         {
-            let id = runs
-                .as_array()
-                .and_then(|runs| runs.first())
+            let newest = runs.as_array().and_then(|runs| runs.first());
+            let id = newest
                 .and_then(|run| run.get("databaseId"))
                 .and_then(Value::as_u64);
-            (base_ci(&runs), id)
+            let attempt = newest
+                .and_then(|run| run.get("attempt"))
+                .and_then(Value::as_u64)
+                .unwrap_or(1);
+            let rerunning = newest.is_some_and(|run| run["status"].as_str() != Some("completed"));
+            // A re-run in progress keeps its earlier attempt's verdict.
+            let earlier = match id
+            {
+                Some(id) if rerunning && attempt > 1 =>
+                {
+                    let path = format!(
+                        "repos/{{owner}}/{{repo}}/actions/runs/{id}/attempts/{}",
+                        attempt.saturating_sub(1)
+                    );
+                    gh::json(root, &["api", &path]).ok()
+                }
+                _ => None,
+            };
+            (base_ci(&runs, earlier.as_ref()), id)
         }
         Err(err) => (BaseCi::Unknown(format!("{err:#}")), None),
     }
@@ -4737,32 +4790,80 @@ mod tests
     {
         let parse = |text: &str| -> Value { json::parse(text).unwrap() };
         assert_eq!(
-            base_ci(&parse(
-                r#"[{"status":"completed","conclusion":"success"},
+            base_ci(
+                &parse(
+                    r#"[{"status":"completed","conclusion":"success"},
                     {"status":"completed","conclusion":"failure"}]"#
-            )),
+                ),
+                None
+            ),
             BaseCi::Green
         );
         assert_eq!(
-            base_ci(&parse(
-                r#"[{"status":"completed","conclusion":"failure","updatedAt":"2026-11-24T12:40:05Z"}]"#
-            )),
+            base_ci(
+                &parse(
+                    r#"[{"status":"completed","conclusion":"failure","updatedAt":"2026-11-24T12:40:05Z"}]"#
+                ),
+                None
+            ),
             BaseCi::Red {
                 conclusion: "failure".to_owned(),
                 at: "2026-11-24T12:40:05Z".to_owned()
             }
         );
         assert_eq!(
-            base_ci(&parse(r#"[{"status":"in_progress","conclusion":""}]"#)),
+            base_ci(
+                &parse(r#"[{"status":"in_progress","conclusion":""}]"#),
+                None
+            ),
             BaseCi::Pending
         );
         assert!(matches!(
-            base_ci(&parse(
-                r#"[{"status":"completed","conclusion":"cancelled"}]"#
-            )),
+            base_ci(
+                &parse(r#"[{"status":"completed","conclusion":"cancelled"}]"#),
+                None
+            ),
             BaseCi::Unproven { .. }
         ));
-        assert_eq!(base_ci(&parse("[]")), BaseCi::NoRun);
+        assert_eq!(base_ci(&parse("[]"), None), BaseCi::NoRun);
+    }
+
+    // Defect caught: a re-run of a red or cancelled tip read as pending, so
+    // the gate admits under the pending-tip rule the merges the red-tip rule
+    // refuses while the failed run re-runs.
+    #[test]
+    fn a_re_run_keeps_its_earlier_attempt_s_verdict_until_it_concludes()
+    {
+        let parse = |text: &str| -> Value { json::parse(text).unwrap() };
+        let rerun = parse(r#"[{"status":"in_progress","conclusion":"","attempt":2}]"#);
+        let red = parse(
+            r#"{"status":"completed","conclusion":"failure","updated_at":"2026-11-24T12:40:05Z"}"#,
+        );
+        assert_eq!(
+            base_ci(&rerun, Some(&red)),
+            BaseCi::Red {
+                conclusion: "failure".to_owned(),
+                at: "2026-11-24T12:40:05Z".to_owned()
+            }
+        );
+        let cancelled =
+            parse(r#"{"status":"completed","conclusion":"cancelled","updated_at":"t"}"#);
+        assert!(matches!(
+            base_ci(&rerun, Some(&cancelled)),
+            BaseCi::Unproven { .. }
+        ));
+        let green = parse(r#"{"status":"completed","conclusion":"success","updated_at":"t"}"#);
+        assert_eq!(base_ci(&rerun, Some(&green)), BaseCi::Pending);
+        assert!(matches!(base_ci(&rerun, None), BaseCi::Unknown(_)));
+        // The red-tip rule then refuses a contained head that selected its
+        // cells before the failure.
+        let batch = walk_batch(&[("c1".to_owned(), "s".to_owned())], |_| {
+            (base_ci(&rerun, Some(&red)), None)
+        });
+        assert_eq!(
+            check_contained(Some(&batch), Some("2026-11-24T12:30:00Z"), "master").len(),
+            1
+        );
     }
 
     #[test]

@@ -26,7 +26,9 @@
 //! set's record, and its phase selection when it makes one, written into the
 //! staged recipe's `env` line, which svctest checks the image against
 //! (docs/testing.md § Gating). The ubench boot stages ubench's recipe and
-//! removes logdisk's, whose writes would run beside the measurements.
+//! removes logdisk's, whose writes would run beside the measurements, and
+//! every fixture's; it refuses a sysroot an earlier svctest staging left with
+//! crashd's or oomd's svctest recipe, which only a re-mirror replaces.
 
 use std::fs;
 use std::path::Path;
@@ -159,14 +161,58 @@ pub fn services_layer(sysroot: &Path) -> Result<bool>
 ///
 /// # Errors
 ///
-/// As [`stage_services_layer`] fails, when ubench's test recipe is missing,
-/// or on an I/O failure.
+/// When an earlier svctest staging left its crashd or oomd test recipe
+/// staged ([`refuse_svctest_recipes`]), as [`stage_services_layer`] fails,
+/// when ubench's test recipe is missing, or on an I/O failure.
 pub fn stage_ubench(sysroot: &Path) -> Result<()>
 {
+    refuse_svctest_recipes(sysroot)?;
     stage_services_layer(sysroot)?;
+    for fixture in Fixture::ALL
+    {
+        remove_recipe(sysroot, fixture.recipe())?;
+    }
     remove_recipe(sysroot, LOGDISK_RECIPE)?;
     copy_recipe(sysroot, UBENCH_RECIPE)?;
     step("ubench staged on the services layer");
+    Ok(())
+}
+
+/// Refuse a ubench staging over an earlier svctest staging that left crashd's
+/// or oomd's svctest recipe in place of the default: ubench would measure
+/// beside it, and a staging without the re-mirror (`--repack-only`) cannot
+/// put the default back, while a plain `cargo xtask mkdisk --ubench` mirrors
+/// `rootfs/` first. A recipe is svctest's when its body is the test recipe's.
+///
+/// # Errors
+///
+/// When either recipe staged is svctest's, or a staged object's signature
+/// trailer cannot be read.
+fn refuse_svctest_recipes(sysroot: &Path) -> Result<()>
+{
+    for name in [CRASHD_RECIPE, OOMD_RECIPE]
+    {
+        let staged = sysroot.join(SERVICES_DIR).join(name);
+        let (Ok(staged_object), Ok(test_object)) = (
+            fs::read(&staged),
+            fs::read(sysroot.join(TESTS_DIR).join(name)),
+        )
+        else
+        {
+            continue;
+        };
+        let staged_body =
+            body_of(&staged_object).with_context(|| format!("reading {}", staged.display()))?;
+        if body_of(&test_object).is_ok_and(|test_body| test_body == staged_body)
+        {
+            bail!(
+                "{} is svctest's test recipe, left by an earlier `--svctest` staging, which \
+                 ubench would measure beside and `--repack-only` cannot undo: stage ubench with \
+                 a plain `cargo xtask mkdisk --ubench`, which mirrors rootfs/ first",
+                staged.display()
+            );
+        }
+    }
     Ok(())
 }
 
@@ -636,6 +682,36 @@ mod tests
         let root = sysroot("layer-default");
         assert!(!services_layer(&root).unwrap());
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    // Defect caught: a ubench staging over an earlier svctest staging
+    // keeping that staging's fixtures (crasher faulting on every spawn) or its
+    // crashd and oomd test recipes beside the measurements.
+    #[test]
+    fn a_ubench_staging_drops_svctest_s_fixtures_and_refuses_its_recipes()
+    {
+        let root = sysroot("ubench-over-svctest");
+        for fixture in Fixture::ALL
+        {
+            copy_recipe(&root, fixture.recipe()).unwrap();
+        }
+        stage_ubench(&root).unwrap();
+        for fixture in Fixture::ALL
+        {
+            assert_eq!(staged(&root, fixture.recipe()), None, "{}", fixture.name());
+        }
+        fs::remove_dir_all(&root).unwrap();
+        for name in [CRASHD_RECIPE, OOMD_RECIPE]
+        {
+            let root = sysroot("ubench-over-svctest-recipe");
+            copy_recipe(&root, name).unwrap();
+            let refused = stage_ubench(&root).unwrap_err().to_string();
+            assert!(
+                refused.contains("plain `cargo xtask mkdisk --ubench`"),
+                "{refused}"
+            );
+            fs::remove_dir_all(&root).unwrap();
+        }
     }
 
     // Defect caught: a hand-staged usertest recipe beside an earlier

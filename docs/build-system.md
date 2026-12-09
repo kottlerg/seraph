@@ -407,7 +407,9 @@ focused ktest build
 (`cargo xtask build --ktest-only`) records its test-name prefixes in `sysroot/.ktest-selection`,
 which a build of the full ktest removes; a pack of the ktest bundle copies them onto the `ktest`
 line of `sysroot/.image-harness`, and `run --runs` refuses the image of a focused ktest, as that
-record names it, without `--ktest-only-ok`.
+record names it, without `--ktest-only-ok`. A bench-only build (`--ktest-bench-only`) records
+`bench-only` there, and `run --runs` boots its image only under `--icount` or `--timing`, as a
+measurement, never as a validation boot.
 
 Cargo's own output stays in `target/`. The builds of the std-user programs compile `std`, with
 `core` and `alloc`, from the seraph toolchain mirror, `target/seraph-toolchain/`, which carries

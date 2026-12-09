@@ -32,8 +32,8 @@ crate::argparse::value_enum! {
         /// count of a window that does not idle, and that no interrupt or other
         /// thread enters, repeats, unless the path's cost depends on the order
         /// of earlier host-timed events, so the gate holds those counts to a
-        /// fixed band; four-CPU counts are reported
-        /// (docs/testing.md § Benchmarks).
+        /// fixed band; four-CPU counts are reported, and fail only when no run
+        /// measured them (docs/testing.md § Benchmarks).
         Icount,
         /// Time on the reference host: `x86_64` boots under a native accelerator,
         /// reported against per-measurement bands and never gated.
@@ -951,6 +951,11 @@ pub enum Rewrite
 {
     /// Those whose measurements moved, appeared or went.
     Moved,
+    /// Those of `Moved`, and those holding a host-mode measurement with no
+    /// band (`NO-BAND`): `bench-baseline --host --bands` with no `--all`,
+    /// which calibrates those bands from the same logs, so the baseline the
+    /// new band is centred on is written beside it.
+    MovedOrUnbanded,
     /// Every file (`bench-baseline --all`).
     All,
 }
@@ -959,7 +964,8 @@ pub enum Rewrite
 /// is to change, its new content; `None` for a file to remove.
 ///
 /// A file changes when `rewrite` is `Rewrite::All`, when one of its gated measurements (in
-/// host mode, any of them) moved (`Verdict::moved`), or when its benchmark measures
+/// host mode, any of them) moved (`Verdict::moved`), with `Rewrite::MovedOrUnbanded` when
+/// one of its measurements has no band (`Verdict::NoBand`), or when its benchmark measures
 /// lines its file lacks or lacks lines its file holds. Each written file
 /// holds every measurement of its benchmark that the runs made, at its
 /// lowest p50. A file whose benchmark no run measured is removed, unless the
@@ -1012,6 +1018,7 @@ pub fn regenerate(
             || of_bench.clone().any(|r| {
                 matches!(r.verdict, Verdict::New | Verdict::Missing)
                     || (r.verdict.moved() && (r.gated || mode == BenchMode::Host))
+                    || (rewrite == Rewrite::MovedOrUnbanded && r.verdict == Verdict::NoBand)
             });
         if !changed
         {
@@ -1050,8 +1057,9 @@ pub const BAND_SPREADS: u64 = 3;
 /// A measurement's band is `BAND_SPREADS` times its spread: the range of its
 /// p50s over the runs, at least one count, the counter's resolution, over
 /// their median (the nearest-rank p50, as shared/bench's), in hundredths of a
-/// percent rounded up. `Rewrite::Moved` keeps every stored band of a
-/// measurement the runs made and calibrates those with none; `Rewrite::All`
+/// percent rounded up. `Rewrite::Moved` and `Rewrite::MovedOrUnbanded` keep
+/// every stored band of a measurement the runs made and calibrate those with
+/// none; `Rewrite::All`
 /// calibrates every measurement the runs made. Either way a band of a
 /// measured suite that no run measured goes, and the bands of a suite the runs
 /// measure nothing of stay: that suite's boot did not run.
@@ -1090,7 +1098,7 @@ pub fn calibrate_bands(
         .iter()
         .filter(|(key, _)| {
             !measured_suites.contains(suite_of(&key.bench))
-                || (rewrite == Rewrite::Moved && set.measured.contains_key(*key))
+                || (rewrite != Rewrite::All && set.measured.contains_key(*key))
         })
         .map(|(key, band)| (key.clone(), *band))
         .collect();
@@ -1976,6 +1984,40 @@ mod tests
                 run
             })
             .collect()
+    }
+
+    // Defect caught: `--host --bands` calibrating a new band around the logs'
+    // median while it leaves the measurement's old baseline in place, so the
+    // band and the baseline it bounds come from different runs.
+    #[test]
+    fn a_measurement_with_no_band_has_its_baseline_written_when_bands_are_calibrated()
+    {
+        let runs = host_runs(&[("unbanded", &[100; 5])]);
+        let set = gather(BenchMode::Host, &runs).unwrap();
+        let base = stored(&[(key("unbanded", "", 4), 120)]);
+        let moved = regenerate(
+            BenchMode::Host,
+            &set,
+            &base,
+            &BTreeMap::new(),
+            Rewrite::Moved,
+        )
+        .unwrap();
+        assert!(moved.is_empty(), "{moved:?}");
+        let calibrating = regenerate(
+            BenchMode::Host,
+            &set,
+            &base,
+            &BTreeMap::new(),
+            Rewrite::MovedOrUnbanded,
+        )
+        .unwrap();
+        assert!(
+            calibrating["ktest.unbanded"]
+                .as_deref()
+                .unwrap()
+                .contains("p50=100")
+        );
     }
 
     #[test]

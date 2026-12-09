@@ -436,14 +436,15 @@ feature it halts with a message naming the specific feature, rather than failing
   hart's named message covers a malformed `vlenb`. Ssstateen is asserted by access on every hart,
   the boot hart in Phase 5 and each secondary hart at its bring-up: a hart without it, or whose
   firmware keeps `sstateen0` from S-mode, traps at the write, and the trap's fixup halts the boot
-  with a message naming Ssstateen, as does a write that does not read back; a hart whose firmware
+  with a message naming `sstateen0`, as does a write that does not read back; a hart whose firmware
   keeps `senvcfg` from S-mode (`mstateen0.ENVCFG` clear) halts the same way, with a message naming
-  `senvcfg` and that bit. Extension requirements introduced by a subsystem (the timer, the paging
-  extensions, AIA) are asserted by that subsystem during boot — the timer, for example, refuses to
-  boot unless the bootloader confirmed Sstc (and a timebase frequency) for every hart from the
-  firmware tables (ACPI RHCT, or the DTB `/cpus` nodes), and the interrupt initialisation unless it
-  confirmed Ssaia for every hart and reported at least one supervisor-level APLIC domain and an
-  IMSIC layout, and halts when no reported domain passes the boot probe.
+  `senvcfg`; a trap's message says RVA23 requires the CSR. Extension requirements introduced by a
+  subsystem (the timer, the paging extensions, AIA) are asserted by that subsystem during boot — the
+  timer, for example, refuses to boot unless the bootloader confirmed Sstc (and a timebase
+  frequency) for every hart from the firmware tables (ACPI RHCT, or the DTB `/cpus` nodes), and the
+  interrupt initialisation unless it confirmed Ssaia for every hart and reported at least one
+  supervisor-level APLIC domain and an IMSIC layout, and halts when no reported domain passes the
+  boot probe.
 
 Platform features that are not CPU-detectable (the PIT, UEFI, ACPI/DTB, the UART) are not probed by
 the gate; their absence manifests as a boot failure on the discovery path they feed. Where the

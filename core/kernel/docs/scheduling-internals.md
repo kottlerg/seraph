@@ -2878,8 +2878,9 @@ running TCB at entry and exit, which
 feeds the lock-holder line, and its per-CPU `note_cpu_syscall` stamp at
 entry, which feeds the per-CPU dump line); on a CPU whose hardlockup detector
 is armed, one overflow handler, with its counter's re-arm, per 2 s of the
-CPU's kernel-mode cycles, and a release and claim of the kernel counter per
-`SYS_PMU_CONFIGURE`. Zero dump overhead when healthy.
+CPU's kernel-mode cycles on riscv64, with a release and claim of the kernel
+counter per `SYS_PMU_CONFIGURE`, and per 2 s of its unhalted cycles in every
+mode on x86-64, where a configure leaves the kernel counter alone. Zero dump overhead when healthy.
 
 **Catches:** all-CPUs-idle with work queued (a lost reschedule: a thread
 linked on a run queue no CPU dispatches); every CPU stalled with a non-idle

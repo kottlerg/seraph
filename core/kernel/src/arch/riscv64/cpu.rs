@@ -361,7 +361,7 @@ pub unsafe fn probe_asid_bits() -> u32
 // a hart without the CSR, makes the access raise an illegal-instruction
 // exception. Each hart's first access to each of these CSRs is made through
 // the routines below, which recover from that trap so the boot halts naming
-// the CSR and its bit; later accesses go direct, since the grants do not
+// the CSR; later accesses go direct, since the grants do not
 // change after boot.
 //
 // `__sstateen0_write` and `__senvcfg_write` each write their CSR (by number)
@@ -511,7 +511,7 @@ pub(super) unsafe fn imsic_csrs_reachable() -> bool
 /// (`mstateen0.SE0` and `mstateen0.ENVCFG`; docs/platform-requirements.md
 /// § riscv64 Classification). A hart without Ssstateen, or whose firmware keeps
 /// either CSR from S-mode, traps at the access, and the fixup turns the trap into
-/// a halt that names the CSR and its `mstateen0` bit; a hart without `senvcfg`
+/// a halt that names the CSR and says RVA23 requires it; a hart without `senvcfg`
 /// (outside the RVA23 floor, which carries Privileged Architecture 1.13) halts
 /// the same way. The CSRs are per hart: the BSP calls this in Phase 5 and each AP
 /// in `kernel_entry_ap`. `sstateen1` to `sstateen3` are not written: no

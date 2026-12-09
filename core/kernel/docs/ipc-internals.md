@@ -481,8 +481,9 @@ released.
    once, whatever steps 2 to 5 did (finish_reply); with an error from
    them, wake caller_tcb as step 7 does with WakeHint::None and return the
    error to the server
-7. select_wake_target(caller_tcb, exclude, hint) and enqueue_and_wake_at on the
-   target it returns; return to the server
+7. select_reply_target(caller_tcb, exclude, hint), which makes the home pass
+   for a fair caller pinned to another CPU unless the hint is WakeHint::None,
+   and enqueue_and_wake_at on the target it returns; return to the server
 ```
 
 `sys_ipc_reply` runs steps 1 to 6 as `deposit_reply`, then step 7 with `WakeHint::WakerRuns`, for

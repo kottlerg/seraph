@@ -982,7 +982,7 @@ pub fn sync_instruction_fetch();
 /// a context switch. Called once per CPU after its trap vector and per-CPU
 /// pointer are installed: the BSP in Phase 5 after `percpu::init_bsp`, each AP
 /// in `kernel_entry_ap` after `interrupts::init_ap`. RISC-V writes `sstateen0`
-/// with no state enabled and halts the boot, naming Ssstateen, when the access
+/// with no state enabled and halts the boot, naming `sstateen0`, when the access
 /// traps (no Ssstateen, or the firmware left `mstateen0.SE0` clear) or the value
 /// does not read back, then writes `senvcfg` whole with 0 (no U-mode cache-block
 /// operation, pointer masking, landing pads or shadow stack) and halts the boot,

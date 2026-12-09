@@ -583,7 +583,7 @@ unsafe fn leave_syscall()
 /// § Self-teardown); the syscall delivery point of a pending upcall
 /// (docs/fault-handling.md § Asynchronous Upcalls); the store that marks the
 /// thread out of its syscall; the departure of a thread marked to leave its
-/// CPU, for a `STOPPED` that a direct-map store posted
+/// CPU, for a `STOPPED` that a continued call posted
 /// (`sched::leave_if_marked`); and the wake preemption of a thread linked on
 /// this CPU above the caller (core/kernel/docs/scheduler.md § Wake
 /// Preemption). The delivery of a pending run-limit fault precedes the upcall
@@ -665,7 +665,7 @@ unsafe fn finish_syscall_work(exit: SyscallExit)
             // SAFETY: syscall context; the caller is the running thread.
             unsafe { leave_syscall() };
             // A live thread with STOPPED taken: a call whose work the caller
-            // sizes (a direct-map store, or a mapping call continued) ended
+            // sizes (a direct-map store or a mapping call, continued) ended
             // for its mark to leave the CPU, which the return makes here.
             // SAFETY: syscall context on the caller's kernel stack, the frame
             // holding what the thread resumes with, no lock held and
@@ -687,9 +687,10 @@ unsafe fn finish_syscall_work(exit: SyscallExit)
 
 /// The result of one handler call in `dispatch_in_range`: a plain handler's
 /// error as [`HandlerEnd::Failed`], a restartable handler's as its
-/// [`RestartableError`] reads, and a continuing handler's
-/// [`Progress::Done`] as the return value 0 and [`Progress::Continued`] as
-/// [`HandlerEnd::Continued`].
+/// [`RestartableError`] reads, a continuing handler's [`Progress::Done`] as
+/// the return value 0 and [`Progress::Continued`] as
+/// [`HandlerEnd::Continued`], and a restartable continuing handler's
+/// [`Progress`] as a continuing one's and its error as a restartable one's.
 #[cfg(not(test))]
 macro_rules! handler_result {
     (restartable $call:expr) => {
@@ -704,6 +705,14 @@ macro_rules! handler_result {
             Ok(Progress::Done) => Ok(0),
             Ok(Progress::Continued(_)) => Err(HandlerEnd::Continued),
             Err(e) => Err(HandlerEnd::Failed(e)),
+        }
+    };
+    (restartable_continuing $call:expr) => {
+        match $call
+        {
+            Ok(Progress::Done) => Ok(0),
+            Ok(Progress::Continued(_)) => Err(HandlerEnd::Continued),
+            Err(e) => Err(HandlerEnd::from(e)),
         }
     };
 }
@@ -857,12 +866,12 @@ syscall_handlers! {
         SYS_KERNEL_LOG_READ => restartable klog::sys_kernel_log_read,
         SYS_KERNEL_LOG_BIND => plain klog::sys_kernel_log_bind,
         SYS_THREAD_SET_RUN_LIMIT => plain thread::sys_thread_set_run_limit,
-        SYS_MEMORY_ZERO => plain mem::sys_memory_zero,
+        SYS_MEMORY_ZERO => continuing mem::sys_memory_zero,
         SYS_PMU_INFO => plain pmu::sys_pmu_info,
         SYS_PMU_CONFIGURE => plain pmu::sys_pmu_configure,
         SYS_PMU_BIND => plain pmu::sys_pmu_bind,
-        SYS_MEMORY_WRITE => restartable mem::sys_memory_write,
-        SYS_MEMORY_COPY => plain mem::sys_memory_copy,
+        SYS_MEMORY_WRITE => restartable_continuing mem::sys_memory_write,
+        SYS_MEMORY_COPY => continuing mem::sys_memory_copy,
     }
 }
 

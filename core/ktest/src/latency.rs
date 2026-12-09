@@ -313,7 +313,7 @@ fn make_call(op: u64, args: [u64; 4]) -> Result<(u64, u64), i64>
         9 => aspace_hold(a0).map(|()| (0, 0)),
         // SAFETY: a `Call::Zero` names a piece mapped nowhere in ktest, so the
         // zero changes no memory ktest's program uses.
-        10 => unsafe { syscall::memory_zero(a0, a1, a2) }.map(|pages| (pages, 0)),
+        10 => unsafe { syscall::memory_zero(a0, a1, a2) }.map(|()| (0, 0)),
         // SAFETY: a `Call::MapPages` names an address space ktest never runs
         // in, so the map changes no mapping of ktest's own.
         11 => unsafe { mem_map(a0, a1, a2, 0, a3, MAP_WRITABLE) }.map(|()| (0, 0)),

@@ -1419,7 +1419,7 @@ its own state as it did before the word existed. A bit says only that a check ma
 
 | Bit | Producer | CPU it posts |
 |---|---|---|
-| `STOPPED` | `commit_resident` committing `Exited` (behind `commit_state`, `commit_cancelling_park`, and `exit_current` for the thread's own exit), for a thread `current` on its resident CPU, and its fallback `commit_all_locks`, for a thread `current` on any CPU; a `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` or `SYS_MEMORY_COPY` that ends early, or a mapping call continued, with its caller marked to leave its CPU (`syscall::long_call::stops_after_batch`, below) | the resident CPU, found under its lock (`exit_current`: its own CPU), or for the fallback each CPU found under every CPU lock; its own |
+| `STOPPED` | `commit_resident` committing `Exited` (behind `commit_state`, `commit_cancelling_park`, and `exit_current` for the thread's own exit), for a thread `current` on its resident CPU, and its fallback `commit_all_locks`, for a thread `current` on any CPU; a continued call (a `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` or `SYS_MEMORY_COPY`, or a mapping call) with its caller marked to leave its CPU (`syscall::long_call::stops_after_batch`, below) | the resident CPU, found under its lock (`exit_current`: its own CPU), or for the fallback each CPU found under every CPU lock; its own |
 | `RECLAIM` | `cap::object::push_deferred_reclaim` | its own |
 | `SOLE_REF` | a decrement that marks the sole-reference table or fires its observers (`KernelObjectHeader::dec_ref`), a drain pass that leaves work, and the timer tick while the table has work (`sched::timer_tick`) | its own |
 | `UPCALL_SYSCALL`, `UPCALL_ANY` | `ipc::upcall::post` for a `Running`, unmasked target; `schedule()`'s dispatch of a thread with an unmasked upcall pending; the unmask (`upcall::set_mask`) | the target's `resident_cpu`; the dispatching CPU; its own |
@@ -1450,21 +1450,21 @@ The return points and the bits they handle:
 Seven syscalls read the word before their return: `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` and
 `SYS_MEMORY_COPY`, whose length the caller chooses, and `SYS_MEM_MAP`, `SYS_MEM_UNMAP`,
 `SYS_MEM_PROTECT` and `SYS_MMIO_MAP`, whose pages it names, make the one-load test between two of
-their batches (for a mapping call, its 2 MiB pieces), after an interrupt window, and end the call, a
-store with the pages done and a mapping call as a continuation ([syscalls.md](syscalls.md) §
-Continued Syscalls), when `STOPPED`, `UPCALL_SYSCALL`, `UPCALL_ANY` or `RUN_LIMIT` is set, or when
-`PREEMPT` is set and `PerCpuScheduler::outranked`, `PerCpuScheduler::owes_displacement` or
-`PerCpuScheduler::slice_owed` holds, the tests the preemption decision makes (a queued thread
-outranks the caller, a displacement request names it, or it owes a slice that expired in a window;
-[scheduler.md](scheduler.md) § Wake Preemption, § Kernel-Mode Preemption Points): a riscv64
-shootdown IPI posts `PREEMPT` too, and ends no call (`syscall::long_call::stops_after_batch`;
-[syscalls.md](syscalls.md) § `SYS_MEMORY_ZERO` (79), § `SYS_MEMORY_WRITE` (83), § `SYS_MEMORY_COPY`
-(84), § Continued Syscalls). They also end it when the caller is marked to leave its CPU
-(`sched::current_leaves_cpu`, the test the tick makes: `Stopped`, held, or moved by its hard
-affinity), which posts no bit, and then post `STOPPED` themselves, whatever else ends the call, so
-the syscall's return reschedules the caller (`sched::leave_if_marked`) and the stop, hold or move
-completes there rather than at the caller's next tick. They clear nothing, so the syscall's return
-that follows takes the bits and runs their checks.
+their batches (for a mapping call, its 2 MiB pieces), after an interrupt window, and end the entry
+as a continuation ([syscalls.md](syscalls.md) § Continued Syscalls), when `STOPPED`,
+`UPCALL_SYSCALL`, `UPCALL_ANY` or `RUN_LIMIT` is set, or when `PREEMPT` is set and
+`PerCpuScheduler::outranked`, `PerCpuScheduler::owes_displacement` or `PerCpuScheduler::slice_owed`
+holds, the tests the preemption decision makes (a queued thread outranks the caller, a displacement
+request names it, or it owes a slice that expired in a window; [scheduler.md](scheduler.md) § Wake
+Preemption, § Kernel-Mode Preemption Points): a riscv64 shootdown IPI posts `PREEMPT` too, and ends
+no call (`syscall::long_call::stops_after_batch`; [syscalls.md](syscalls.md) § `SYS_MEMORY_ZERO`
+(79), § `SYS_MEMORY_WRITE` (83), § `SYS_MEMORY_COPY` (84), § Continued Syscalls). They also end it
+when the caller is marked to leave its CPU (`sched::current_leaves_cpu`, the test the tick makes:
+`Stopped`, held, or moved by its hard affinity), which posts no bit, and then post `STOPPED`
+themselves, whatever else ends the call, so the syscall's return reschedules the caller
+(`sched::leave_if_marked`) and the stop, hold or move completes there rather than at the caller's
+next tick. They clear nothing, so the syscall's return that follows takes the bits and runs their
+checks.
 
 Rules:
 
@@ -2410,13 +2410,14 @@ Four invariants make their samples sound:
    costs them a halt the IPI ends, a return to user mode the IPI's return re-decides, a futile lock
    round, or one pull the idle pull's bound allows, never a lost thread. The `outranked` sample of
    `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` and `SYS_MEMORY_COPY` between batches decides only whether
-   the call ends early: a link it misses is read again after the wake IPI, taken in the next window,
-   at the next batch's test, or at the syscall's own return, which runs the full decision, so a miss
-   costs at most a batch; a false hit, a stale level, ends the call with a short count the caller
-   already handles. `has_no_work`'s consumers act on one sample with no locked step after it: a
-   missed thread makes the watchdog count the tick idle and restart its stall clock (§ Softlockup
-   Watchdog states the cost), and makes the core spread or the sibling hold count the sibling idle
-   ([scheduler.md § SMT Awareness](scheduler.md#smt-awareness)). `ranks`' consumer acts on one
+   the entry ends as a continuation: a link it misses is read again after the wake IPI, taken in the
+   next window, at the next batch's test, or at the syscall's own return, which runs the full
+   decision, so a miss costs at most a batch; a false hit, a stale level, ends the entry early, and
+   the next entry makes the rest of the call. `has_no_work`'s consumers act on one sample with no
+   locked step after it: a missed thread makes the watchdog count the tick idle and restart its
+   stall clock (§ Softlockup Watchdog states the cost), and makes the core spread or the sibling
+   hold count the sibling idle ([scheduler.md § SMT Awareness](scheduler.md#smt-awareness)).
+   `ranks`' consumer acts on one
    sample too: a missed thread, or a level the CPU has since left, places an RT wake behind a thread
    it does not outrank (§ Wake Protocol Invariants, "The RT rule"). The RT push's consumer re-reads
    the target's ranks under its lock, so a stale sample costs it a futile lock round, save a running

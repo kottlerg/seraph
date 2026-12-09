@@ -154,7 +154,7 @@ pub(crate) unsafe fn write_object(
             // SAFETY: the caller's contract maps no page of the range in
             // memmgr's address space, so the zero changes no memory memmgr
             // reads.
-            return unsafe { syscall::memory_zero_all(cap, to, left) };
+            return unsafe { syscall::memory_zero(cap, to, left) };
         };
         // At least the page `off`, which the frame holds.
         let run = u64::from(frame.page_count)
@@ -165,7 +165,7 @@ pub(crate) unsafe fn write_object(
         // is a frame of the object `obj`, `off` plus `run` at most its page
         // count, and its `cap_slot` stays the object's until the object
         // retires, which no object does inside a turn.
-        unsafe { syscall::memory_copy_all(cap, to, run, frame.cap_slot, off) }?;
+        unsafe { syscall::memory_copy(cap, to, run, frame.cap_slot, off) }?;
         done = done.saturating_add(run);
     }
     Ok(())

@@ -7,8 +7,8 @@
 //! through its direct map.
 //!
 //! Covers the zero itself (a range that crosses batch boundaries reads zero
-//! and every page around it keeps its pattern), the short-count contract of
-//! one call, the refusals (a cap without Map or without Write, a zero count,
+//! and every page around it keeps its pattern, in one call that returns once
+//! every page is zeroed), the refusals (a cap without Map or without Write, a zero count,
 //! a range past the cap's end or overflowing, a range below the retype
 //! cursor, a deleted handle), each of which zeroes nothing, and, on the
 //! latency rig of `crate::latency`, the interrupt windows between batches: a
@@ -20,7 +20,7 @@
 
 use syscall::{
     cap_create_cspace, cap_delete, cap_derive, cap_info, mem_map, mem_unmap, memory_merge,
-    memory_split, memory_zero, memory_zero_all,
+    memory_split, memory_zero,
 };
 use syscall_abi::{
     CAP_INFO_MEMORY_SIZE, MAP_WRITABLE, PAGE_SIZE, RIGHTS_MEM_MAP, RIGHTS_MEM_MAP_RW,
@@ -150,16 +150,15 @@ fn word_ptr(word: u64) -> *mut u64
 }
 
 /// A zero of pages 3 to 40 of a 48-page piece, three batches of 16 pages and
-/// a part of one, reads zero across the range, and every page around it
-/// keeps its pattern; a single call returns a count of at least one page and
-/// at most the pages asked for, short only at a batch's end.
+/// a part of one, in one call, reads zero across the range, and every page
+/// around it keeps its pattern; a call of the last pages zeroes them too.
 pub fn zeroes_the_range_and_nothing_else(ctx: &TestContext) -> TestResult
 {
     let mapped = Mapped::new(ctx)?;
     let cap = mapped.piece.cap;
     // SAFETY: the piece's only mapping in ktest is the scratch one at
     // ZERO_VA, which no reference covers.
-    unsafe { memory_zero_all(cap, 3, 37) }.map_err(|_| "memory_zero: memory_zero_all failed")?;
+    unsafe { memory_zero(cap, 3, 37) }.map_err(|_| "memory_zero: memory_zero failed")?;
     if !Mapped::pages_read(&mapped, 3, 40, 0)
     {
         return Err("memory_zero: a page of the zeroed range does not read zero");
@@ -171,17 +170,11 @@ pub fn zeroes_the_range_and_nothing_else(ctx: &TestContext) -> TestResult
     }
 
     // SAFETY: as above.
-    let count =
-        unsafe { memory_zero(cap, 40, 8) }.map_err(|_| "memory_zero: memory_zero failed")?;
-    if count == 0 || count > 8
+    unsafe { memory_zero(cap, 40, 8) }.map_err(|_| "memory_zero: memory_zero (last) failed")?;
+    if !Mapped::pages_read(&mapped, 0, 3, PATTERN)
+        || !Mapped::pages_read(&mapped, 3, PIECE_PAGES, 0)
     {
-        crate::log_u64("unit::memory_zero: count=", count);
-        return Err("memory_zero: one call returned a count outside 1..=page_count");
-    }
-    if !Mapped::pages_read(&mapped, 40, count.saturating_add(40), 0)
-        || !Mapped::pages_read(&mapped, count.saturating_add(40), PIECE_PAGES, PATTERN)
-    {
-        return Err("memory_zero: a call's count does not match the pages it zeroed");
+        return Err("memory_zero: the last pages' zero did not zero them alone");
     }
     Ok(())
 }
@@ -211,7 +204,7 @@ pub fn refuses_without_map_and_write(ctx: &TestContext) -> TestResult
     // SAFETY: as above.
     let got = unsafe { memory_zero(derived, PIECE_PAGES - 1, 1) };
     cap_delete(derived).map_err(|_| "memory_zero: delete the Map and Write cap failed")?;
-    if got != Ok(1)
+    if got != Ok(())
     {
         return Err("memory_zero: a cap with Map and Write alone was refused");
     }
@@ -273,7 +266,7 @@ pub fn refuses_below_the_retype_cursor(ctx: &TestContext) -> TestResult
     {
         return Err("memory_zero: a range below the retype cursor was not refused");
     }
-    if past != Ok(1)
+    if past != Ok(())
     {
         return Err("memory_zero: a page past the retype cursor was not zeroed");
     }
@@ -316,8 +309,8 @@ pub fn zero_takes_interrupts(ctx: &TestContext) -> TestResult
                 pages,
             },
         )?;
-        // A count, never an error: the worker's call zeroes at least a batch.
-        if m.result == u64::MAX || m.result == 0 || m.result > pages
+        // The worker's call returns once the whole piece is zeroed.
+        if m.result == u64::MAX
         {
             return Err("memory_zero: the rig's zero failed");
         }

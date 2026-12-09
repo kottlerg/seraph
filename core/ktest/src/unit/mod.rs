@@ -589,8 +589,8 @@ pub fn run_all(ctx: &TestContext)
         memory_write::writes_the_range_and_nothing_else(ctx)
     );
     run_test!(
-        "memory_write::a_source_fault_returns_the_pages_before_it",
-        memory_write::a_source_fault_returns_the_pages_before_it(ctx)
+        "memory_write::a_source_fault_writes_the_pages_before_it",
+        memory_write::a_source_fault_writes_the_pages_before_it(ctx)
     );
     run_test!(
         "memory_write::refuses_without_map_and_write",

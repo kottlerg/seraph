@@ -1590,7 +1590,7 @@ fn zero_run(cap: u64, pages: u64) -> Result<(), i64>
     // memmgr maps nowhere in its own address space: no pooled run is an arena
     // page or mapped at a window, which every use leaves unmapped. The zero
     // changes no memory memmgr reads.
-    unsafe { syscall::memory_zero_all(cap, 0, pages) }
+    unsafe { syscall::memory_zero(cap, 0, pages) }
 }
 
 /// Zero the pages of the run `frame` describes, as [`zero_run`] does, from
@@ -1603,7 +1603,7 @@ fn zero_frame(frame: &FrameDesc) -> Result<(), i64>
     // free pool or a window's run, which memmgr maps nowhere in its own
     // address space.
     unsafe {
-        syscall::memory_zero_all(
+        syscall::memory_zero(
             frame.cap_slot,
             frame.cap_offset(),
             u64::from(frame.page_count),
@@ -1638,7 +1638,7 @@ unsafe fn write_pages(cap: u64, offset: u64, src: &[u8]) -> Result<(), i64>
     // address space, so the write changes no memory memmgr reads; `src` is
     // borrowed for the call, so its pages stay mapped while the kernel reads
     // them.
-    unsafe { syscall::memory_write_all(cap, offset, src.len() as u64 / PAGE_SIZE, va) }
+    unsafe { syscall::memory_write(cap, offset, src.len() as u64 / PAGE_SIZE, va) }
 }
 
 /// Map one pool frame as the next arena page and carve it into free slots.
@@ -5224,7 +5224,7 @@ fn fill_run(
             // object's until the object retires, which no attached object does
             // while the faulting process's stripe is held, so the copy reads
             // none of another owner's.
-            unsafe { syscall::memory_copy_all(cap_slot, offset, 1, cap, page) }?;
+            unsafe { syscall::memory_copy(cap_slot, offset, 1, cap, page) }?;
         }
     }
     if let Some((va, n)) = before
@@ -6431,7 +6431,7 @@ fn private_copy_locked(
                 // just taken from the free pool, mapped nowhere in memmgr's
                 // address space, and `src` memmgr's cap on a frame of the
                 // attached object, which stays the object's while G is held.
-                unsafe { syscall::memory_copy_all(cap, 0, 1, src, page) }?;
+                unsafe { syscall::memory_copy(cap, 0, 1, src, page) }?;
             }
             None => zero_run(cap, u64::from(pages))?,
         }

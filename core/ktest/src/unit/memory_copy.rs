@@ -7,8 +7,8 @@
 //! cap into pages of another through its direct map.
 //!
 //! Covers the copy itself (a range that crosses batch boundaries holds the
-//! source's pages and every page around it keeps its pattern), the
-//! short-count contract of one call, the rights each side needs (the source
+//! source's pages and every page around it keeps its pattern, in one call
+//! that returns once every page is copied), the rights each side needs (the source
 //! Map alone, the destination Map and Write), and the refusals, each of which
 //! copies nothing: a zero count, a range past either cap's end or
 //! overflowing, a range below either side's retype cursor, a deleted handle
@@ -24,7 +24,7 @@
 
 use syscall::{
     cap_create_cspace, cap_delete, cap_derive, cap_info, mem_map, mem_unmap, memory_copy,
-    memory_copy_all, memory_merge, memory_split,
+    memory_merge, memory_split,
 };
 use syscall_abi::{
     CAP_INFO_MEMORY_SIZE, MAP_READ, MAP_WRITABLE, PAGE_SIZE, RIGHTS_MEM_MAP, RIGHTS_MEM_MAP_RW,
@@ -188,7 +188,7 @@ fn pieces(ctx: &TestContext) -> Result<(Piece<'_>, Piece<'_>), &'static str>
 
 /// Copy `count` pages from source page `src_offset` to destination page
 /// `dst_offset` in one call.
-fn copy(dst: u64, dst_offset: u64, count: u64, src: u64, src_offset: u64) -> Result<u64, i64>
+fn copy(dst: u64, dst_offset: u64, count: u64, src: u64, src_offset: u64) -> Result<(), i64>
 {
     // SAFETY: every destination piece's only mapping in ktest is its scratch
     // one, which no reference covers.
@@ -196,16 +196,13 @@ fn copy(dst: u64, dst_offset: u64, count: u64, src: u64, src_offset: u64) -> Res
 }
 
 /// A copy of source pages 5 to 42 to destination pages 3 to 40 of 48-page
-/// pieces, three batches of 16 pages and a part of one, holds the source's
-/// pages in order, and every page around it keeps its pattern; a single call
-/// returns a count of at least one page and at most the pages asked for, and
-/// writes exactly that many pages from its first.
+/// pieces, three batches of 16 pages and a part of one, in one call, holds
+/// the source's pages in order, and every page around it keeps its pattern; a
+/// call of the last pages copies them too.
 pub fn copies_the_range_and_nothing_else(ctx: &TestContext) -> TestResult
 {
     let (dst, src) = pieces(ctx)?;
-    // SAFETY: as in copy.
-    unsafe { memory_copy_all(dst.cap, 3, 37, src.cap, 5) }
-        .map_err(|_| "memory_copy: memory_copy_all failed")?;
+    copy(dst.cap, 3, 37, src.cap, 5).map_err(|_| "memory_copy: memory_copy failed")?;
     // Bounded: every page index here is below PIECE_PAGES, so no sum wraps.
     if !dst.pages_read(3, 40, |p| src_word(p.wrapping_add(2)))
     {
@@ -216,18 +213,12 @@ pub fn copies_the_range_and_nothing_else(ctx: &TestContext) -> TestResult
         return Err("memory_copy: a page outside the copied range lost its pattern");
     }
 
-    let count = copy(dst.cap, 40, 8, src.cap, 0).map_err(|_| "memory_copy: memory_copy failed")?;
-    if count == 0 || count > 8
+    copy(dst.cap, 40, 8, src.cap, 0).map_err(|_| "memory_copy: memory_copy (last) failed")?;
+    // Bounded: the pages read lie at or past 40.
+    if !dst.pages_read(40, PIECE_PAGES, |p| src_word(p.wrapping_sub(40)))
+        || !dst.pages_read(0, 3, |_| PATTERN)
     {
-        crate::log_u64("unit::memory_copy: count=", count);
-        return Err("memory_copy: one call returned a count outside 1..=page_count");
-    }
-    // Bounded: count <= 8, and the pages read lie at or past 40.
-    let end = count.wrapping_add(40);
-    if !dst.pages_read(40, end, |p| src_word(p.wrapping_sub(40)))
-        || !dst.pages_read(end, PIECE_PAGES, |_| PATTERN)
-    {
-        return Err("memory_copy: a call's count does not match the pages it wrote");
+        return Err("memory_copy: the last pages' copy did not write them alone");
     }
     if !src.pages_read(0, PIECE_PAGES, src_word)
     {
@@ -274,7 +265,7 @@ pub fn refuses_without_the_rights_each_side_needs(ctx: &TestContext) -> TestResu
     let got = copy(dst_cap, PIECE_PAGES - 1, 1, src_cap, 0);
     cap_delete(dst_cap).map_err(|_| "memory_copy: delete the destination copy failed")?;
     cap_delete(src_cap).map_err(|_| "memory_copy: delete the source copy failed")?;
-    if got != Ok(1) || !dst.pages_read(PIECE_PAGES - 1, PIECE_PAGES, |_| src_word(0))
+    if got != Ok(()) || !dst.pages_read(PIECE_PAGES - 1, PIECE_PAGES, |_| src_word(0))
     {
         return Err("memory_copy: a Map source and a Map and Write destination were refused");
     }
@@ -341,7 +332,7 @@ pub fn refuses_below_either_retype_cursor(ctx: &TestContext) -> TestResult
     {
         return Err("memory_copy: a range below a retype cursor was not refused");
     }
-    if to_past != Ok(1) || from_past != Ok(1)
+    if to_past != Ok(()) || from_past != Ok(())
     {
         return Err("memory_copy: a page past a retype cursor was not copied");
     }
@@ -364,8 +355,7 @@ pub fn a_freed_retype_reads_as_a_mapping_does(ctx: &TestContext) -> TestResult
     let cspace = cap_create_cspace(src.cap, 0, 1)
         .map_err(|_| "memory_copy: retype a CSpace from the source failed")?;
     cap_delete(cspace).map_err(|_| "memory_copy: delete the retyped CSpace failed")?;
-    // SAFETY: as in copy.
-    unsafe { memory_copy_all(dst.cap, 0, PIECE_PAGES, src.cap, 0) }
+    copy(dst.cap, 0, PIECE_PAGES, src.cap, 0)
         .map_err(|_| "memory_copy: a copy of the freed pages failed")?;
     src.map(PIECE_PAGES, MAP_READ)?;
     for page in 0..PIECE_PAGES
@@ -444,16 +434,13 @@ pub fn one_object_copies_disjoint_ranges_and_refuses_overlap(ctx: &TestContext) 
     {
         return Err("memory_copy: two ranges of one object sharing a page were not refused");
     }
-    let copied = match disjoint
+    if disjoint.is_err()
     {
-        Ok(count) if count > 0 && count <= 24 => count,
-        _ => return Err("memory_copy: two disjoint ranges of one object were refused"),
-    };
+        return Err("memory_copy: two disjoint ranges of one object were refused");
+    }
     // Bounded: every page index here is below PIECE_PAGES.
     if !dst.pages_read(0, 24, src_word)
-        || !dst.pages_read(24, copied.wrapping_add(24), |p| {
-            src_word(p.wrapping_sub(24))
-        })
+        || !dst.pages_read(24, PIECE_PAGES, |p| src_word(p.wrapping_sub(24)))
     {
         return Err("memory_copy: a copy within one object wrote other than its range");
     }

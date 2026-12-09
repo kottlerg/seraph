@@ -20,6 +20,7 @@
     )
 )]
 
+use super::long_call::Pieces;
 #[cfg(not(test))]
 use super::{Progress, UserFrame};
 // The host-test stubs keep the arch frame type in their signatures.
@@ -42,10 +43,9 @@ pub(crate) const MAPPING_BATCH_PAGES: u64 = 512;
 /// calls uses.
 const PAGE_BYTES: u64 = crate::mm::PAGE_SIZE as u64;
 
-/// The address `done` pages past `base`, where a continued mapping call
-/// resumes. The pages lie in the call's checked span, so the sum does not
-/// wrap.
-#[cfg(not(test))]
+/// The address `done` pages past `base`, where a continued mapping call or
+/// `SYS_MEMORY_WRITE`'s source resumes. The pages lie in the call's checked
+/// span, so the sum does not wrap.
 fn advanced(base: u64, done: usize) -> u64
 {
     base.wrapping_add((done as u64).wrapping_mul(PAGE_BYTES))
@@ -2020,7 +2020,7 @@ struct BatchFailure<E>
 {
     /// Whole pages stored, from the batch's first, before the failure.
     stored: usize,
-    /// What the call returns when no page of it was stored.
+    /// What the entry returns when it stored no page.
     error: E,
 }
 
@@ -2036,24 +2036,27 @@ impl<E: From<SyscallError>> From<SyscallError> for BatchFailure<E>
     }
 }
 
-/// The batch loop of a direct-map store of `page_count` pages, nonzero.
+/// The batch loop of one entry of a direct-map store of `page_count` pages,
+/// nonzero.
 ///
 /// `batch(done, pages)` stores the `pages` pages from page `done` of the
-/// request, a whole batch or the rest of the request; `stop()`, called only
-/// between two batches, says whether the call returns now. Returns the pages
-/// stored from the request's first: `page_count`, or fewer when `stop` ended
-/// the call or a batch failed after the call stored at least one page, the
-/// failed batch counting the whole pages it stored. `stop` is consulted only
-/// between batches, so a call stores at least one batch unless that batch
-/// fails.
+/// entry's range, a whole batch or the rest of the range; `stop()`, called
+/// only between two batches, says whether the entry ends now. Returns
+/// [`Pieces::Done`] once every page is stored, and [`Pieces::Stopped`] with
+/// the pages stored from the range's first when `stop` ended the entry, or
+/// when a batch failed after the entry stored at least one page, the failed
+/// batch counting the whole pages it stored: the call is continued at the
+/// first page not stored, where the next entry meets the failure as its first
+/// batch. `stop` is consulted only between batches, so an entry stores at
+/// least one batch unless that batch fails.
 ///
 /// # Errors
-/// The error of a batch that failed before the call stored any page.
+/// The error of a batch that failed before the entry stored any page.
 fn store_run<E>(
     page_count: usize,
     mut batch: impl FnMut(usize, usize) -> Result<(), BatchFailure<E>>,
     mut stop: impl FnMut() -> bool,
-) -> Result<usize, E>
+) -> Result<Pieces, E>
 {
     let mut done: usize = 0;
     loop
@@ -2065,16 +2068,28 @@ fn store_run<E>(
         {
             // A batch stores no more than its own pages.
             done = done.saturating_add(failure.stored.min(pages));
-            if done == 0
+            return if done == 0
             {
-                return Err(failure.error);
+                Err(failure.error)
             }
-            return Ok(done);
+            else if done >= page_count
+            {
+                // The failed batch stored its pages before it failed.
+                Ok(Pieces::Done)
+            }
+            else
+            {
+                Ok(Pieces::Stopped(done))
+            };
         }
         done = done.saturating_add(pages);
-        if done >= page_count || stop()
+        if done >= page_count
         {
-            return Ok(done);
+            return Ok(Pieces::Done);
+        }
+        if stop()
+        {
+            return Ok(Pieces::Stopped(done));
         }
     }
 }
@@ -2128,22 +2143,22 @@ fn read_lock_order<T>(a: (usize, T), b: (usize, T)) -> (T, Option<T>)
     }
 }
 
-/// The body `SYS_MEMORY_ZERO` and `SYS_MEMORY_WRITE` share: resolve
-/// `memory_idx` with Map and Write, check that pages
+/// The body of one entry that `SYS_MEMORY_ZERO` and `SYS_MEMORY_WRITE`
+/// share: resolve `memory_idx` with Map and Write, check that pages
 /// `[offset_pages, offset_pages + page_count)` lie inside the region's
-/// current size, so a request past its end stores nothing, then store them in
+/// current size, so a range past its end stores nothing, then store them in
 /// batches of [`STORE_BATCH_PAGES`] ([`store_run`]), each checked and
 /// committed on its own ([`store_batch`]), with no lock and no frame pin held
-/// from one batch to the next. Between two batches the call opens an
-/// interrupt window (`cap::object::interrupt_window`) and then returns the
-/// pages stored so far when `long_call::end_after_batch` says the return
-/// work wants it; the caller calls again for the rest. The bits are read only between
-/// batches, so every call stores at least one batch unless that batch fails,
-/// and a caller that is always outranked still advances. A later batch whose checks fail also
-/// ends the call with the count so far, and the next call, starting at that
-/// batch, reports the error.
+/// from one batch to the next. Between two batches the entry opens an
+/// interrupt window (`cap::object::interrupt_window`) and then ends, for the
+/// caller to continue, when `long_call::end_after_batch` says the return work
+/// wants it (core/kernel/docs/syscalls.md § Continued Syscalls). The bits are
+/// read only between batches, so every entry stores at least one batch unless
+/// that batch fails, and a caller that is always outranked still advances. A
+/// later batch that fails also ends the entry at the pages stored so far, and
+/// the next entry, starting at that batch, reports the error.
 ///
-/// `store(done, dst, len)` stores the batch from page `done` of the request,
+/// `store(done, dst, len)` stores the batch from page `done` of the range,
 /// as [`store_batch`] gives its store `dst` and `len`.
 ///
 /// # Errors
@@ -2156,7 +2171,7 @@ fn store_pages<E: From<SyscallError>>(
     offset_pages: usize,
     page_count: usize,
     mut store: impl FnMut(usize, *mut u8, usize) -> Result<(), BatchFailure<E>>,
-) -> Result<u64, E>
+) -> Result<Pieces, E>
 {
     use crate::cap::slot::MemRights;
 
@@ -2198,8 +2213,7 @@ fn store_pages<E: From<SyscallError>>(
             )
         }
     };
-    let stored = store_run(page_count, batch, super::long_call::stops_after_batch)?;
-    Ok(stored as u64)
+    store_run(page_count, batch, super::long_call::stops_after_batch)
 }
 
 /// The caller's `CSpace`, non-null.
@@ -2316,22 +2330,69 @@ unsafe fn resolve_pages(
 /// direct map.
 ///
 /// Arguments, return, and errors: `core/kernel/docs/syscalls.md`
-/// § `SYS_MEMORY_ZERO` (79). The batches and the early return are
-/// [`store_pages`]'s.
+/// § `SYS_MEMORY_ZERO` (79). The batches and the end of an entry are
+/// [`store_pages`]'s; a stopped entry is continued with `offset_pages`
+/// and `page_count` advanced past the pages it zeroed.
 #[cfg(not(test))]
-pub fn sys_memory_zero(tf: UserFrame) -> Result<u64, SyscallError>
+pub fn sys_memory_zero(tf: UserFrame) -> Result<Progress, SyscallError>
 {
-    store_pages(
-        tf.arg(0),
-        tf.arg(1) as usize,
-        tf.arg(2) as usize,
-        |_, dst, len| {
-            // SAFETY: dst is valid for len bytes of writes and holds no
-            // kernel object while the batch stores (store_batch's contract).
-            unsafe { core::ptr::write_bytes(dst, 0, len) };
-            Ok(())
-        },
-    )
+    let offset_pages = tf.arg(1) as usize;
+    let page_count = tf.arg(2) as usize;
+    let end = store_pages::<SyscallError>(tf.arg(0), offset_pages, page_count, |_, dst, len| {
+        // SAFETY: dst is valid for len bytes of writes and holds no kernel
+        // object while the batch stores (store_batch's contract).
+        unsafe { core::ptr::write_bytes(dst, 0, len) };
+        Ok(())
+    })?;
+    Ok(match end
+    {
+        Pieces::Done => Progress::Done,
+        Pieces::Stopped(done) =>
+        {
+            Progress::Continued(tf.continue_call(&zero_rest(offset_pages, page_count, done)))
+        }
+    })
+}
+
+/// The argument rewrites that continue `SYS_MEMORY_ZERO` past the `done`
+/// pages an entry zeroed from page `offset_pages` of a `page_count`-page
+/// range: `offset_pages` (argument 1) and `page_count` (argument 2), as
+/// core/kernel/docs/syscalls.md § Continued Syscalls lists them. `done` is
+/// below `page_count`, of a range the checks admitted, so neither wraps.
+fn zero_rest(offset_pages: usize, page_count: usize, done: usize) -> [(usize, u64); 2]
+{
+    [
+        (1, offset_pages.wrapping_add(done) as u64),
+        (2, page_count.wrapping_sub(done) as u64),
+    ]
+}
+
+/// The argument rewrites that continue `SYS_MEMORY_WRITE` past the `done`
+/// pages an entry wrote: those of [`zero_rest`], and `src_va` (argument 3)
+/// advanced from `src_base` by the same pages.
+fn write_rest(
+    offset_pages: usize,
+    page_count: usize,
+    src_base: u64,
+    done: usize,
+) -> [(usize, u64); 3]
+{
+    let [offset, count] = zero_rest(offset_pages, page_count, done);
+    [offset, count, (3, advanced(src_base, done))]
+}
+
+/// The argument rewrites that continue `SYS_MEMORY_COPY` past the `done`
+/// pages an entry copied: `dst_offset` (argument 1), `page_count` (argument
+/// 2) and `src_offset` (argument 4), each in a range the checks admitted.
+fn copy_rest(
+    dst_offset: usize,
+    page_count: usize,
+    src_offset: usize,
+    done: usize,
+) -> [(usize, u64); 3]
+{
+    let [dst, count] = zero_rest(dst_offset, page_count, done);
+    [dst, count, (4, src_offset.wrapping_add(done) as u64)]
 }
 
 /// `SYS_MEMORY_WRITE` (83): copy pages of the caller's memory into pages of a
@@ -2340,22 +2401,25 @@ pub fn sys_memory_zero(tf: UserFrame) -> Result<u64, SyscallError>
 /// Arguments, return, and errors: `core/kernel/docs/syscalls.md`
 /// § `SYS_MEMORY_WRITE` (83). The source range is checked whole first, so a
 /// source outside the user range, or not page-aligned, stores nothing. The
-/// batches and the early return are [`store_pages`]'s. Each batch translates
-/// its source pages through the caller's page tables and pins their frames
-/// under the caller's `pt_lock` ([`AddressSpace::pin_source_frames`]), then
-/// releases the lock and copies the pinned frames, in ascending order, from
-/// the direct map into the destination's, so no user access runs in the batch
-/// and no device memory is read. A source page that stops the walk ends the
-/// call with the whole pages stored before it when the call stored at least
-/// one. When it stored none, a page no leaf maps readable is the restartable
-/// copy's fault at that page ([`crate::uaccess::RestartableError::Faulted`]),
-/// and the re-executed call reads the page again (docs/fault-handling.md
-/// § Kernel Copies); device memory, a frame at or above the top of RAM, and a
-/// saturated frame count fail the call.
+/// batches and the end of an entry are [`store_pages`]'s; a stopped entry is
+/// continued with `offset_pages`, `page_count` and `src_va` advanced past
+/// the pages it wrote. Each batch translates its source pages through the
+/// caller's page tables and pins their frames under the caller's `pt_lock`
+/// ([`AddressSpace::pin_source_frames`]), then releases the lock and copies
+/// the pinned frames, in ascending order, from the direct map into the
+/// destination's, so no user access runs in the batch and no device memory is
+/// read. A source page that stops the walk ends the entry at the whole pages
+/// stored before it when the entry stored at least one, so that the next entry
+/// meets it as its first page. On an entry's first page, a page no leaf maps
+/// readable is the restartable copy's fault at that page
+/// ([`crate::uaccess::RestartableError::Faulted`]), before the entry writes a
+/// register, and the re-executed entry reads the page again
+/// (docs/fault-handling.md § Kernel Copies); device memory, a frame at or above
+/// the top of RAM, and a saturated frame count fail the call.
 ///
 /// [`AddressSpace::pin_source_frames`]: crate::mm::address_space::AddressSpace::pin_source_frames
 #[cfg(not(test))]
-pub fn sys_memory_write(tf: UserFrame) -> Result<u64, crate::uaccess::RestartableError>
+pub fn sys_memory_write(tf: UserFrame) -> Result<Progress, crate::uaccess::RestartableError>
 {
     use crate::mm::PAGE_SIZE;
     use crate::syscall::current_tcb;
@@ -2392,7 +2456,7 @@ pub fn sys_memory_write(tf: UserFrame) -> Result<u64, crate::uaccess::Restartabl
     // stays allocated while its thread runs in it, for the whole call.
     let aspace = unsafe { &*aspace_ptr };
 
-    store_pages(memory_idx, offset_pages, page_count, |done, dst, len| {
+    let end = store_pages(memory_idx, offset_pages, page_count, |done, dst, len| {
         // Page `done` of the source: inside the checked range, so neither the
         // product nor the sum wraps.
         let src = src_base.wrapping_add((done as u64).wrapping_mul(PAGE_SIZE as u64));
@@ -2423,11 +2487,21 @@ pub fn sys_memory_write(tf: UserFrame) -> Result<u64, crate::uaccess::Restartabl
             stored,
             error: source_stop_error(stop, src, stored),
         })
+    })?;
+    Ok(match end
+    {
+        Pieces::Done => Progress::Done,
+        Pieces::Stopped(done) => Progress::Continued(tf.continue_call(&write_rest(
+            offset_pages,
+            page_count,
+            src_base,
+            done,
+        ))),
     })
 }
 
 /// What a batch of `SYS_MEMORY_WRITE` whose source walk from `src` stopped
-/// at page `stored` for `stop` returns when the call stored no page: the
+/// at page `stored` for `stop` returns when the entry stored no page: the
 /// restartable copy's fault at that page, a read, for a page no leaf maps
 /// readable; `InvalidAddress` for device memory or a frame past the top of
 /// RAM; `OutOfMemory` for a saturated frame count.
@@ -2662,11 +2736,13 @@ fn pin_span(
 /// destination with Map and Write, each whole range checked inside its
 /// region's current size ([`resolve_pages`]), the source below the top of
 /// RAM and the two spans disjoint ([`copy_spans_check`]), all before the
-/// first batch; the batches ([`copy_batch`]) and the early return are
-/// [`store_run`]'s and `long_call::stops_after_batch`'s, as for `SYS_MEMORY_ZERO` and
-/// `SYS_MEMORY_WRITE`.
+/// first batch; the batches ([`copy_batch`]) and the end of an entry are
+/// [`store_run`]'s and `long_call::stops_after_batch`'s, as for
+/// `SYS_MEMORY_ZERO` and `SYS_MEMORY_WRITE`, and a stopped entry is continued
+/// with `dst_offset`, `page_count` and `src_offset` advanced past the pages
+/// it copied.
 #[cfg(not(test))]
-pub fn sys_memory_copy(tf: UserFrame) -> Result<u64, SyscallError>
+pub fn sys_memory_copy(tf: UserFrame) -> Result<Progress, SyscallError>
 {
     use crate::cap::slot::MemRights;
 
@@ -2730,8 +2806,14 @@ pub fn sys_memory_copy(tf: UserFrame) -> Result<u64, SyscallError>
         }
         .map_err(BatchFailure::<SyscallError>::from)
     };
-    let copied = store_run(page_count, batch, super::long_call::stops_after_batch)?;
-    Ok(copied as u64)
+    let end = store_run(page_count, batch, super::long_call::stops_after_batch)?;
+    Ok(match end
+    {
+        Pieces::Done => Progress::Done,
+        Pieces::Stopped(done) => Progress::Continued(
+            tf.continue_call(&copy_rest(dst_offset, page_count, src_offset, done)),
+        ),
+    })
 }
 
 /// Copy `pages` pages of `src` from page `src_first` to `dst` from page
@@ -2845,8 +2927,9 @@ pub fn sys_memory_copy(_tf: &mut TrapFrame) -> Result<u64, SyscallError>
 mod tests
 {
     use super::{
-        BatchFailure, STORE_BATCH_PAGES, copy_spans_check, phys_span, prot_known, read_lock_order,
-        requested_rights, split_prot, store_run,
+        BatchFailure, Pieces, STORE_BATCH_PAGES, copy_rest, copy_spans_check, phys_span,
+        prot_known, read_lock_order, requested_rights, split_prot, store_run, write_rest,
+        zero_rest,
     };
     use crate::cap::slot::{MemRights, Rights};
     use syscall::SyscallError;
@@ -2934,7 +3017,7 @@ mod tests
                     false
                 },
             );
-            assert_eq!(got, Ok(count));
+            assert_eq!(got, Ok(Pieces::Done));
             assert_eq!(next, count);
             assert_eq!(
                 stops,
@@ -2944,10 +3027,11 @@ mod tests
         }
     }
 
-    /// A stop after a batch returns the pages stored so far, and a request
-    /// of one batch never consults it, so every call stores a batch.
+    /// A stop after a batch ends the entry at the pages stored so far, where
+    /// the call is continued, and a range of one batch never consults it, so
+    /// every entry stores a batch.
     #[test]
-    fn a_stop_returns_the_pages_stored_so_far_and_never_precedes_a_batch()
+    fn a_stop_ends_the_entry_at_the_pages_stored_and_never_precedes_a_batch()
     {
         let mut batches = 0;
         let got = store_run::<()>(
@@ -2958,25 +3042,30 @@ mod tests
             },
             || true,
         );
-        assert_eq!(got, Ok(STORE_BATCH_PAGES));
+        assert_eq!(got, Ok(Pieces::Stopped(STORE_BATCH_PAGES)));
         assert_eq!(batches, 1);
         let one = store_run::<()>(
             STORE_BATCH_PAGES,
             |_, _| Ok(()),
             || panic!("the stop was consulted after the last batch"),
         );
-        assert_eq!(one, Ok(STORE_BATCH_PAGES));
+        assert_eq!(one, Ok(Pieces::Done));
     }
 
-    /// A batch that fails before the call stored a page is the call's error;
-    /// one that fails after returns the pages stored, its own whole pages
-    /// included and bounded by its size, and no batch runs after it.
+    // The defect caught: an entry that stored pages and then returned a later
+    // batch's error, or the pages stored as a count, instead of ending at the
+    // first page it did not store, which leaves the caller no rest to continue
+    // from; and a failed batch that stored its whole range continued with no
+    // page left, which the next entry refuses as a zero count.
     #[test]
-    fn a_failed_batch_is_the_error_only_when_nothing_was_stored()
+    fn a_failed_batch_is_the_error_only_when_the_entry_stored_nothing()
     {
         let fail = |stored| Err(BatchFailure { stored, error: 7 });
         assert_eq!(store_run(40, |_, _| fail(0), || false), Err(7));
-        assert_eq!(store_run(40, |_, _| fail(5), || false), Ok(5));
+        assert_eq!(
+            store_run(40, |_, _| fail(5), || false),
+            Ok(Pieces::Stopped(5))
+        );
         let mut batches = 0;
         let got = store_run(
             40,
@@ -2986,20 +3075,39 @@ mod tests
             },
             || false,
         );
-        assert_eq!(got, Ok(STORE_BATCH_PAGES));
+        assert_eq!(got, Ok(Pieces::Stopped(STORE_BATCH_PAGES)));
         assert_eq!(batches, 2);
         let got = store_run(
             40,
             |done, _| if done < 32 { Ok(()) } else { fail(3) },
             || false,
         );
-        assert_eq!(got, Ok(35));
+        assert_eq!(got, Ok(Pieces::Stopped(35)));
         let got = store_run(
             20,
             |done, pages| if done == 0 { Ok(()) } else { fail(pages + 10) },
             || false,
         );
-        assert_eq!(got, Ok(20));
+        assert_eq!(got, Ok(Pieces::Done));
+    }
+
+    // The defect caught: a stopped store continued with an argument the
+    // call does not advance (COPY's source handle, argument 3, instead of its
+    // offset, argument 4), or with an argument left where the entry started,
+    // so that the next entry stores the pages already stored again, or past
+    // the range's end.
+    #[test]
+    fn a_stopped_store_continues_at_the_first_page_it_did_not_store()
+    {
+        let p = crate::mm::PAGE_SIZE as u64;
+        assert_eq!(zero_rest(5, 100, 16), [(1, 21), (2, 84)]);
+        assert_eq!(
+            write_rest(5, 100, 0x40_0000, 16),
+            [(1, 21), (2, 84), (3, 0x40_0000 + 16 * p)]
+        );
+        assert_eq!(copy_rest(5, 100, 7, 16), [(1, 21), (2, 84), (4, 23)]);
+        // The last page of a range: one page left, after it.
+        assert_eq!(zero_rest(0, 33, 32), [(1, 32), (2, 1)]);
     }
 
     /// A range's physical span is its region's base plus its offset, as long

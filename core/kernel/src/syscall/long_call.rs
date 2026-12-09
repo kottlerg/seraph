@@ -12,13 +12,12 @@
 //! of [`in_pieces`]. An interrupt window opens between two batches, with
 //! preemption disabled throughout, so a tick that lands in a window does not
 //! switch the caller out. After each window the call reads this CPU's return
-//! work and the caller's leave mark ([`stops_after_batch`]) and ends early,
-//! a store with a short count and a mapping call as a continuation
-//! (core/kernel/docs/syscalls.md § Continued Syscalls), when the return to user mode
-//! has work that may not wait for the rest of the call: a stop, an upcall, a
-//! run-limit fault, a thread that outranks the caller or that a home pass
-//! asked this CPU to run, or a thread queued in the caller's run queue or a
-//! higher one owed the CPU for a slice that expired in a window
+//! work and the caller's leave mark ([`stops_after_batch`]) and ends early as
+//! a continuation (core/kernel/docs/syscalls.md § Continued Syscalls), when the
+//! return to user mode has work that may not wait for the rest of the call: a
+//! stop, an upcall, a run-limit fault, a thread that outranks the caller or
+//! that a home pass asked this CPU to run, or a thread queued in the caller's
+//! run queue or a higher one owed the CPU for a slice that expired in a window
 //! (core/kernel/docs/scheduler.md § Kernel-Mode Preemption Points).
 
 /// The return-work bits on which a caller-sized call stops between two
@@ -133,14 +132,15 @@ pub(super) fn stops_after_batch() -> bool
     end != End::Continue
 }
 
-/// How a call that works in pieces ended ([`in_pieces`]).
+/// How an entry of a call that works in pieces or batches ended ([`in_pieces`],
+/// and the direct-map stores' `syscall::mem::store_run`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Pieces
 {
     /// Every piece is done.
     Done,
-    /// The call stopped with this many pages done, before the piece that
-    /// starts at the next one; the call continues there.
+    /// The entry stopped with this many pages done, before the piece or batch
+    /// that starts at the next one; the call continues there.
     Stopped(usize),
 }
 

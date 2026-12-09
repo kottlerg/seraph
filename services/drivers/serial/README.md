@@ -51,22 +51,18 @@ The interrupt cap is optional: without it the driver is polled (§ Transmit and 
 answers reads and writes, and reports `REGISTER_FAILED` to `SERIAL_REGISTER_RX_NOTIFY`, so the
 client's bounded wait polls.
 
-The driver is debuggable, and a fault of it reaches the crash service like any driver's. logd
-writes every log line to it, each ending with a zero-length `SERIAL_WRITE_SENT` write, from its
-serial sink's writer thread, the
-only logd thread that waits on the driver; a debug-authority holder that stops it holds the log
-stream for at most logd's
-`SINK_STALL_MS` once, after which logd queues and then drops and counts the lines meant for
-serial until the driver writes again, and keeps writing them to the framebuffer and retaining
-them in its history. Should logd fail to spawn that writer, each line's producer writes it, and a
-stopped driver then costs every line up to that bound
+The driver is debuggable, and a fault of it reaches the crash service like any driver's. logd writes
+every log line to it, each ending with a zero-length `SERIAL_WRITE_SENT` write, from its serial
+sink's writer thread, the only logd thread that waits on the driver; a debug-authority holder that
+stops it holds the log stream for at most logd's `SINK_STALL_MS` once, after which logd queues and
+then drops and counts the lines meant for serial until the driver writes again, and keeps writing
+them to the framebuffer and retaining them in its history. A sink whose writer logd cannot spawn is
+absent: it writes nothing and holds no sender
 ([logd IPC Interface](../../logd/docs/ipc-interface.md#output-sinks) § Output sinks). A stopped
 transmitter alone, the driver's main thread, holds no read and no write its transmit ring has room
-for, and answers a write that waits on it `STALLED` after `TX_STALL_MS` (§ Transmit and
-receive).
-devmgr creates it with its install path `/services/drivers/serial` as its
-`argv[0]`, under which procmgr's
-`LIST_PROCESSES` names it to a debugger.
+for, and answers a write that waits on it `STALLED` after `TX_STALL_MS` (§ Transmit and receive).
+devmgr creates it with its install path `/services/drivers/serial` as its `argv[0]`, under which
+procmgr's `LIST_PROCESSES` names it to a debugger.
 
 The bootstrap is the resource list (`driver_binding::resources`), decoded with
 `PlatformDelivery`: the register resource, the wired line when present, and in the end round the
@@ -124,7 +120,11 @@ are packed into the data words. Gated by `WRITE_AUTHORITY`.
   `TX_STALL_MS` (1000 ms, [docs/limits.md](../../../docs/limits.md) § Drivers): a UART that takes
   none, or a transmitter thread a debugger stopped. A write refused while it waited for room
   appended nothing; one refused while it waited for `TEMT` is in the ring and leaves when the
-  transmitter moves again; a polled write stops at the byte the UART did not take.
+  transmitter moves again; a polled write stops at the byte the UART did not take. The `STALLED`
+  reply's `data[0]` counts the call's bytes the driver took, in both modes: 0 for a write refused
+  for room, all of them for one refused while it waited for `TEMT`, and, polled, the bytes before
+  the one the UART did not take. Those bytes are on the wire or in the ring on their way to it,
+  and the client never sends them again; it may send the rest.
 
 **Request:**
 
@@ -138,6 +138,7 @@ are packed into the data words. Gated by `WRITE_AUTHORITY`.
 | Field | Value |
 |---|---|
 | label | `0` (`SUCCESS`), `6` (`STALLED` — the transmitter took no byte for `TX_STALL_MS`), `5` (`UNAUTHORIZED` — badge lacks `WRITE_AUTHORITY`), or `2` (`UNKNOWN_OPCODE`) |
+| data[0] | with `STALLED`, the count of the call's bytes the driver took (**Stall.** above), at most `byte_len`; no data otherwise |
 
 ### Label 2: `SERIAL_READ_BYTES`
 

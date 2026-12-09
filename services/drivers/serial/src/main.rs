@@ -34,8 +34,9 @@
 //! Unlike the sibling RTC drivers, this driver MUST NOT call
 //! `std::os::seraph::log!`; the rule and its ground are in
 //! `docs/console-model.md` § Logging constraint on the serial and framebuffer
-//! drivers. Diagnostics are dropped; fatal bootstrap failures `thread_exit`
-//! silently. The driver is debuggable: logd's serial writer is the only logd
+//! drivers. Diagnostics are dropped; a fatal bootstrap failure ends the
+//! driver silently: `thread_exit` before a second thread runs, and
+//! `ipc::setup_failure::exit`, the whole process, after. The driver is debuggable: logd's serial writer is the only logd
 //! thread that waits on it (`services/logd/docs/ipc-interface.md` § Output
 //! sinks), and a stopped transmitter holds a write for [`TX_STALL_MS`] at
 //! most.
@@ -576,7 +577,7 @@ impl Server
             guard.on_success();
             let answer = match parse(&msg)
             {
-                Request::Write { bytes, sent } => IpcMessage::new(self.write(bytes, sent)),
+                Request::Write { bytes, sent } => write_reply(self.write(bytes, sent)),
                 Request::Read => self.read(),
                 Request::RegisterRxNotify(notification) => self.register_rx_notify(notification),
                 Request::Unknown => IpcMessage::new(serial_errors::UNKNOWN_OPCODE),
@@ -591,6 +592,7 @@ impl Server
     /// the UART. `STALLED` when a wait sees the transmitter make no progress
     /// for [`TX_STALL_MS`]: the bytes were not appended (the ring stayed
     /// full), or, with `sent`, they are queued and not yet seen to leave.
+    /// Returns the status and the bytes taken: none or all of them.
     #[expect(
         clippy::fn_params_excessive_bools,
         reason = "`sent` is the request's SERIAL_WRITE_SENT bit, data the caller sent"
@@ -600,7 +602,7 @@ impl Server
         reason = "the producer guard is held over the wait for room, so writes enter the ring \
                   in the order they took it"
     )]
-    fn write(&self, bytes: &[u8], sent: bool) -> u64
+    fn write(&self, bytes: &[u8], sent: bool) -> (u64, usize)
     {
         let mark = {
             let mut tx = self
@@ -624,7 +626,7 @@ impl Server
                 self.kick();
                 if !self.wait_for(|| tx.room() >= bytes.len())
                 {
-                    return serial_errors::STALLED;
+                    return (serial_errors::STALLED, 0);
                 }
             }
         };
@@ -634,18 +636,18 @@ impl Server
         }
         if !sent
         {
-            return serial_errors::SUCCESS;
+            return (serial_errors::SUCCESS, bytes.len());
         }
         self.kick();
         let drained = self.wait_for(|| TX_RING.drained() >= mark);
         self.drain_mark.store(0, Ordering::Release);
         if drained
         {
-            serial_errors::SUCCESS
+            (serial_errors::SUCCESS, bytes.len())
         }
         else
         {
-            serial_errors::STALLED
+            (serial_errors::STALLED, bytes.len())
         }
     }
 
@@ -831,26 +833,41 @@ fn poll_lsr(uart: Uart, bit: u8) -> bool
 /// Write `bytes` to the UART one at a time, each once THR is empty; with
 /// `sent`, then wait for the transmitter to empty. `STALLED` when the UART
 /// takes no byte, or does not empty, for [`TX_STALL_MS`]; the bytes after
-/// the stall are not written.
+/// the stall are not written. Returns the status and the bytes written.
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "`sent` is the request's SERIAL_WRITE_SENT bit, data the caller sent"
 )]
-fn poll_write(uart: Uart, bytes: &[u8], sent: bool) -> u64
+fn poll_write(uart: Uart, bytes: &[u8], sent: bool) -> (u64, usize)
 {
-    for &byte in bytes
+    for (written, &byte) in bytes.iter().enumerate()
     {
         if !poll_lsr(uart, uart::LSR_THR_EMPTY)
         {
-            return serial_errors::STALLED;
+            return (serial_errors::STALLED, written);
         }
         uart.write(uart::DATA, byte);
     }
     if sent && !poll_lsr(uart, uart::LSR_TX_EMPTY)
     {
-        return serial_errors::STALLED;
+        return (serial_errors::STALLED, bytes.len());
     }
-    serial_errors::SUCCESS
+    (serial_errors::SUCCESS, bytes.len())
+}
+
+/// The reply to a write that ended in `status` having taken `taken` bytes:
+/// `STALLED` carries the count in `data[0]`, bytes the driver wrote or will
+/// write, which the client does not send again (`SERIAL_WRITE_BYTES`).
+fn write_reply((status, taken): (u64, usize)) -> IpcMessage
+{
+    if status == serial_errors::STALLED
+    {
+        IpcMessage::builder(status).word(0, taken as u64).build()
+    }
+    else
+    {
+        IpcMessage::new(status)
+    }
 }
 
 /// The polled driver's one thread: serve the endpoint, writing and reading
@@ -879,7 +896,7 @@ fn polled_loop(uart: Uart, service_ep: u64, ipc_buf: *mut u64) -> !
         guard.on_success();
         let answer = match parse(&msg)
         {
-            Request::Write { bytes, sent } => IpcMessage::new(poll_write(uart, bytes, sent)),
+            Request::Write { bytes, sent } => write_reply(poll_write(uart, bytes, sent)),
             Request::Read =>
             {
                 let mut buf = [0u8; MAX_MESSAGE_BYTES];
@@ -948,7 +965,9 @@ fn main() -> !
     // SAFETY: ipc_buf is the registered IPC buffer page.
     if unsafe { ipc::report_driver_ready(device.endpoints.devmgr_query, ipc_buf) }.is_err()
     {
-        syscall::thread_exit();
+        // The service threads may already run: end the process, so they go
+        // with it and devmgr sees the driver die.
+        ipc::setup_failure::exit();
     }
     match transmitter
     {

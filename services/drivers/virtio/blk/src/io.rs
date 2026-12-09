@@ -9,15 +9,14 @@
 //! requests (`VirtIO` 1.2 section 5.2.6) and a single submit/wait helper
 //! parameterised over direction.
 //!
-//! `IoLayout` owns the driver's permanent 1-page DMA buffer. The request
-//! header (offset 0, 16 bytes) and status byte (offset 1024, 1 byte) live
-//! there permanently. The data segment, `count * block_size` bytes for a
-//! request of `count` logical blocks, is supplied per-request by the caller
-//! as a Memory cap; [`IoLayout::read_chain`] / [`IoLayout::write_chain`] parameterise
-//! the data segment's device address and length. Every address a chain
-//! carries is a device address devmgr returned for the frames
-//! (`virtio_core::dma`), never a physical one. The driver's own page never
-//! holds bulk data.
+//! `IoLayout` owns the driver's permanent 1-page DMA buffer. The request header (offset 0, 16
+//! bytes) and status byte (offset 1024, 1 byte) live there permanently. The data segment,
+//! `count * block_size` bytes for a request of `count` logical blocks, lies in a region the client
+//! registered, which the driver mapped for the device once at registration; no Memory cap comes
+//! with a request. [`IoLayout::read_chain`] / [`IoLayout::write_chain`] parameterise the data
+//! segment's device address (the region's, at the transfer's offset) and length. Every address a
+//! chain carries is a device address devmgr returned for the frames (`virtio_core::dma`), never a
+//! physical one. The driver's own page never holds bulk data.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -35,9 +34,9 @@ const VIRTIO_BLK_T_OUT: u32 = 1;
 #[derive(Copy, Clone)]
 pub enum IoDirection
 {
-    /// Sector read: device DMAs data into the caller-supplied memory cap.
+    /// Sector read: device DMAs data into the registered region.
     Read,
-    /// Sector write: device DMAs data out of the caller-supplied memory cap.
+    /// Sector write: device DMAs data out of the registered region.
     Write,
 }
 
@@ -65,11 +64,10 @@ pub struct VirtioBlkReqHeader
 
 /// Device-address/virtual layout for the driver's permanent DMA page.
 ///
-/// Hosts the request header (offset 0, 16 bytes) and status byte (offset
-/// 1024, 1 byte). The data segment, `count * block_size` bytes for a request
-/// of `count` logical blocks, is supplied per-request (address and length) via
-/// [`read_chain`](IoLayout::read_chain) and
-/// [`write_chain`](IoLayout::write_chain).
+/// Hosts the request header (offset 0, 16 bytes) and status byte (offset 1024, 1 byte). The data
+/// segment, `count * block_size` bytes for a request of `count` logical blocks, lies in a
+/// registered region and is supplied per-request (address and length) via
+/// [`read_chain`](IoLayout::read_chain) and [`write_chain`](IoLayout::write_chain).
 pub struct IoLayout
 {
     /// Virtual address of the mapped page.
@@ -124,9 +122,9 @@ impl IoLayout
     /// sourced from `data_addr` and is `data_len` bytes long (`data_len`
     /// must be a non-zero multiple of the logical block size).
     ///
-    /// Mirror of [`Self::read_chain`] with the data segment's writable
-    /// flag flipped: the device reads from the caller-supplied memory cap and
-    /// writes only the completion status byte in the driver's page.
+    /// Mirror of [`Self::read_chain`] with the data segment's writable flag flipped: the device
+    /// reads from the registered region and writes only the completion status byte in the driver's
+    /// page.
     pub fn write_chain(&self, data_addr: u64, data_len: u32) -> [(u64, u32, bool); 3]
     {
         [

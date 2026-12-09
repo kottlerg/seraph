@@ -311,7 +311,6 @@ mod tests
             VecStore::default(),
             VecWords::default(),
             VecWords::default(),
-            VecWords::default(),
             |_, _| false,
         );
         for _ in 0..8

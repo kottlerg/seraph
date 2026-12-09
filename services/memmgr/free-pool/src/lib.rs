@@ -67,7 +67,7 @@ pub use disk::{
     WantList, capture_source, fault_path, pending_from, resident_path,
 };
 pub use fill::{FILL_CHUNKS, FillChunk, FillPath, fill_chunks, fill_path};
-pub use index::{BUCKETS_PER_PAGE, ProcessIndex, WordStore, grant_key, key_of};
+pub use index::{BUCKETS_PER_PAGE, ProcessIndex, WordStore, key_of};
 pub use ledger::{
     BackError, ClockHand, Commit, Escalate, Finds, GRANT_RUN_SLOTS, HANDLE_SLOTS, Ledger,
     Membership, NO_LEND_VISITS, NoLendStep, PROCESS_SLOTS, Promotable, RegionError, ResizeError,

@@ -144,7 +144,9 @@ pub struct ProcessRecord
     /// The root of the record's region tree ([`RegionNode`]), [`NODE_NULL`]
     /// for none.
     pub region_root: NodeIdx,
-    /// The [`Node::Caps`] slot made with the record and freed with it.
+    /// The [`Node::Caps`] slot made with the record and freed with it, whose
+    /// `next` link is the root of the record's grant tree ([`GrantLink`]),
+    /// [`NODE_NULL`] for none, and holds nothing else.
     pub caps: NodeIdx,
     /// The region id the record's next grant takes, a per-process sequence
     /// from 1, so an id names one grant of this process for the record's
@@ -283,7 +285,9 @@ impl RegionIds
 
 /// The caps memmgr holds for one process, in a slot of their own beside its
 /// [`ProcessRecord`], so the record stays within the slot size. A handle of
-/// `0` is no cap.
+/// `0` is no cap. The slot's `next` link is the root of the record's grant
+/// tree ([`GrantLink`]) and nothing else, so the slot is rewritten only
+/// through [`Arena::set_node`], which keeps the link, never written whole.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProcessCaps
 {
@@ -550,29 +554,97 @@ impl AaNode for BadgeLink
     }
 }
 
-/// One grant of a process, filed in the grant index by its owner's badge and
-/// its region id ([`crate::Ledger::push_grant`]): a slot of its own beside
-/// the grant's frame, chained in its [`crate::ProcessIndex`] bucket by its
-/// slot `next` link, so `RELEASE_MEMORY_CAPS` and `SEAL_OBJECT` find the
-/// frame without a walk of the frame list (`services/memmgr/docs/memory-pool.md`
-/// § Per-Process Tracking). Made with the grant and freed with it; a grant
-/// sealed into a memory object keeps its link, marked, until the object
-/// retires ([`crate::Ledger::seal_object`]).
+/// One grant of a process: a slot of its own beside the grant's frame, a node
+/// of the record's grant tree, an AA tree keyed by region id ([`crate::aa`])
+/// whose root is the link of the record's [`Node::Caps`] slot, whose left child
+/// and level are here and whose right child is the slot's `next` link, so
+/// `RELEASE_MEMORY_CAPS` and `SEAL_OBJECT` find the frame in O(log g) of the
+/// record's g grants, whatever other processes hold
+/// (`services/memmgr/docs/memory-pool.md` § Per-Process Tracking). Made with
+/// the grant and freed with it; a grant sealed into a memory object keeps its
+/// link in the sealer's tree, marked, until the object retires or the sealer's
+/// teardown frees it ([`crate::Ledger::seal_object`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GrantLink
 {
-    /// The memmgr badge of the process the grant was made to.
-    pub owner: u64,
     /// The grant's region id ([`FrameDesc::region_id`]), never
-    /// [`NO_REGION_ID`].
+    /// [`NO_REGION_ID`], the tree's key: a record gives each id once.
     pub region_id: u64,
     /// The [`Node::Frame`] slot that holds the grant: on the owner's frame
     /// list, or, while `sealed`, on the runs of the memory object the owner
     /// sealed it into ([`MemObject::runs`]).
     pub frame: NodeIdx,
-    /// Whether the grant is sealed into a memory object: no lookup finds it,
-    /// and an undone seal clears the mark ([`crate::Ledger::unseal_object`]).
+    /// Whether the grant is sealed into a memory object: no lookup of a grant
+    /// finds it, and an undone seal clears the mark
+    /// ([`crate::Ledger::unseal_object`]).
     pub sealed: bool,
+    /// The left child, [`NODE_NULL`] for none.
+    left: NodeIdx,
+    /// The node's level in the tree.
+    level: u64,
+}
+
+impl GrantLink
+{
+    /// An unsealed link to the grant `region_id` in the frame slot `frame`,
+    /// in no tree yet.
+    #[must_use]
+    pub const fn new(region_id: u64, frame: NodeIdx) -> Self
+    {
+        Self {
+            region_id,
+            frame,
+            sealed: false,
+            left: NODE_NULL,
+            level: 0,
+        }
+    }
+}
+
+impl AaNode for GrantLink
+{
+    fn of(node: &Node) -> Option<Self>
+    {
+        if let Node::Grant(g) = node
+        {
+            Some(*g)
+        }
+        else
+        {
+            None
+        }
+    }
+
+    fn into_node(self) -> Node
+    {
+        Node::Grant(self)
+    }
+
+    fn key(&self) -> u64
+    {
+        self.region_id
+    }
+
+    fn level(&self) -> u64
+    {
+        self.level
+    }
+
+    fn set_level(&mut self, level: u64)
+    {
+        self.level = level;
+    }
+
+    fn children(&self, next: NodeIdx) -> (NodeIdx, NodeIdx)
+    {
+        (self.left, next)
+    }
+
+    fn set_children(&mut self, left: NodeIdx, right: NodeIdx, _next: NodeIdx) -> NodeIdx
+    {
+        self.left = left;
+        right
+    }
 }
 
 /// A limit-event registration on one handle state: the Notification and bits
@@ -1148,7 +1220,7 @@ pub enum Node
     /// A process holding grants charged to the node of the handle state
     /// whose holder tree this slot is a node of.
     Holder(HolderLink),
-    /// The link of one grant in the grant index.
+    /// The link of one grant in its record's grant tree.
     Grant(GrantLink),
     /// A receive thread's cache of free demand-chunk runs.
     Cache(CacheNode),

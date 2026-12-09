@@ -4,9 +4,8 @@
 // services/memmgr/free-pool/src/ledger.rs
 
 //! memmgr's whole bookkeeping state: the arena, the free pool over it, the
-//! deferred list beside it, and the process and grant indexes, with the
-//! per-process frame and region list operations and the chunk tables of the
-//! regions.
+//! deferred list beside it, and the process index, with the per-process
+//! frame, grant and region operations and the chunk tables of the regions.
 //!
 //! A [`Ledger`] owns no global state and is mutated only through `&mut`, so
 //! the service holds one instance today and a sharded pager can hold one per
@@ -73,7 +72,7 @@ use crate::chunk::{self, ChunkEntry, ChunkError, ChunkState, RECLAIM_IDLE_SWEEPS
 use crate::commit::{self, CommitNeed};
 use crate::deferred::{DeferredList, RecheckBudget};
 use crate::disk::SwapSlots;
-use crate::index::{ProcessIndex, WordStore, grant_key};
+use crate::index::{ProcessIndex, WordStore};
 use crate::pool::{FreePool, MAX_GRANT_RUNS};
 use crate::short_draw::{ShortDraw, Weighed};
 use crate::window::{self, FaultSpan, WindowRuns};
@@ -620,7 +619,7 @@ pub const fn region_slots(commit: Commit) -> u64
 }
 
 /// The slots a grant of [`MAX_GRANT_RUNS`] runs takes, two a run
-/// ([`Ledger::push_grant`]): its frame descriptor and its grant-index link.
+/// ([`Ledger::push_grant`]): its frame descriptor and its grant link.
 pub const GRANT_RUN_SLOTS: u64 = 2 * MAX_GRANT_RUNS as u64;
 
 /// The bookkeeping state.
@@ -632,11 +631,6 @@ pub struct Ledger<S, W>
     /// caller's quiescence check accepts them.
     pub deferred: DeferredList,
     pub index: ProcessIndex<W>,
-    /// The grant index: one [`Node::Grant`] link for each grant on a
-    /// record's frame list, found by its owner's badge and region id
-    /// ([`Ledger::granted_frame`]), and one, marked sealed, for each grant
-    /// sealed into a memory object ([`Ledger::seal_object`]).
-    pub grants: ProcessIndex<W>,
     /// The turn state of the exclusive holder of the ledger lock
     /// ([`SectionState`]).
     pub section: SectionState,
@@ -718,24 +712,17 @@ pub struct Ledger<S, W>
 
 impl<S: SlotStore, W: WordStore> Ledger<S, W>
 {
-    /// A ledger over the arena storage `slots`, the process index's `words`,
-    /// the grant index's `grant_words` and the swap slot map's `swap_words`,
+    /// A ledger over the arena storage `slots`, the process index's `words`
+    /// and the swap slot map's `swap_words`,
     /// whose free pool merges runs through `merge`, the kernel's
     /// `memory_merge` ([`FreePool::new`]).
-    pub const fn new(
-        slots: S,
-        words: W,
-        grant_words: W,
-        swap_words: W,
-        merge: fn(u64, u64) -> bool,
-    ) -> Self
+    pub const fn new(slots: S, words: W, swap_words: W, merge: fn(u64, u64) -> bool) -> Self
     {
         Self {
             arena: Arena::new(slots),
             pool: FreePool::new(merge),
             deferred: DeferredList::new(),
             index: ProcessIndex::new(words),
-            grants: ProcessIndex::new(grant_words),
             section: SectionState::NEW,
             promised: AtomicU64::new(0),
             in_flight: AtomicU64::new(0),
@@ -783,7 +770,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     }
 
     /// Pool pages memmgr holds as its own metadata, charged to no node: the
-    /// arena's pages, the process and grant indexes', the swap slot map's, the zero
+    /// arena's pages, the process index's, the swap slot map's, the zero
     /// frames, and the pages retyped into its own kernel objects
     /// ([`Self::add_own_pages`]). None goes back to the pool but a zero
     /// frame a refused request took ([`Self::remove_zero_frame`]).
@@ -793,7 +780,6 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         self.arena
             .pages()
             .saturating_add(self.index.pages())
-            .saturating_add(self.grants.pages())
             .saturating_add(self.slots.pages())
             .saturating_add(self.zero_frame_count)
             .saturating_add(self.own_pages)
@@ -2485,7 +2471,9 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// needs no cursor, in this order: a handle state it owns
     /// ([`Self::drop_first_owned`]); a registration it made
     /// ([`Self::drop_first_limit`]), `release` taking each cap the two free;
-    /// a frame of its frame list, taken back with its grant link; a leaf of
+    /// a frame of its frame list, taken back with its grant link; the first
+    /// link left in its grant tree, of a grant sealed into an object that has
+    /// not retired, taken out and freed; a leaf of
     /// its first region's chunk table, cut from the top, or the region, taken
     /// out of the tree and freed with its commitment once its table is empty
     /// ([`Self::cut_dying_region`]); and last the record, unindexed and
@@ -2543,6 +2531,11 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
                 steps = steps.saturating_sub(1);
                 self.return_first_frame(rec, &r, &f, &mut checked);
             }
+            else if let Some(link) = aa::first::<GrantLink, _>(&self.arena, self.grant_root(&r))
+            {
+                steps = steps.saturating_sub(1);
+                self.drop_link(&r, link);
+            }
             else if let Some(reg) = self.first_region(rec)
                 && self.region_node(reg).is_some()
             {
@@ -2554,6 +2547,9 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             }
             else
             {
+                // The grant step above emptied the tree, so freeing the caps
+                // slot strands no link.
+                debug_assert_eq!(self.grant_root(&r), NODE_NULL);
                 let _ = self.index.remove(&mut self.arena, badge);
                 self.arena.free(rec);
                 self.arena.free(r.caps);
@@ -2568,8 +2564,8 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         Teardown::More
     }
 
-    /// Take the first frame of the frame list of `rec`, `f`, back, with its
-    /// grant link, pooled or deferred as `quiescent` decides ([`retire`]).
+    /// Take the first frame of the frame list of `rec`, `f`, back, pooled or
+    /// deferred as `quiescent` decides ([`retire`]), with its grant link.
     fn return_first_frame(
         &mut self,
         rec: NodeIdx,
@@ -2578,9 +2574,9 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         quiescent: &mut impl FnMut(&FreeRun) -> bool,
     )
     {
-        if let Some(link) = self.grant_link(r.badge, f.region_id)
+        if let Some(link) = self.grant_link(r, f.region_id)
         {
-            self.drop_link(link);
+            self.drop_link(r, link);
         }
         let idx = self.detach_frame(rec, r.frame_head);
         let charged = self.unhold(r, f);
@@ -2865,14 +2861,14 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     }
 
     /// The frame of the frame list of `rec` that the grant `region_id`
-    /// returned, with its slot, found through the grant index; `None` for
+    /// returned, with its slot, found in the record's grant tree; `None` for
     /// [`NO_REGION_ID`], an id that names no grant of `rec`, or a grant
     /// sealed into an object.
     #[must_use]
     pub fn granted_frame(&self, rec: NodeIdx, region_id: u64) -> Option<(NodeIdx, FrameDesc)>
     {
         let r = self.record(rec)?;
-        let link = self.grant_link(r.badge, region_id)?;
+        let link = self.grant_link(&r, region_id)?;
         let idx = self.link(link)?.frame;
         if let Node::Frame(f) = self.arena.get(idx).node
         {
@@ -2884,35 +2880,49 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         }
     }
 
-    /// The slot of the grant index's link of the grant `region_id` of the
-    /// process `owner`, not sealed; `None` for [`NO_REGION_ID`] or an id
-    /// that names no grant of `owner`. A lookup in the grant index, so it
-    /// reads its bucket's chain, whatever grants `owner` holds.
-    fn grant_link(&self, owner: u64, region_id: u64) -> Option<NodeIdx>
+    /// The root of the grant tree of the record `r` ([`GrantLink`]), the
+    /// link of its caps slot; [`NODE_NULL`] for none.
+    fn grant_root(&self, r: &ProcessRecord) -> NodeIdx
     {
-        if region_id == NO_REGION_ID
+        if matches!(self.arena.get(r.caps).node, Node::Caps(_))
         {
-            return None;
+            self.arena.get(r.caps).next
         }
-        self.grants.find_by(&self.arena, grant_key(owner, region_id), |n| {
-            matches!(n, Node::Grant(g) if g.owner == owner && g.region_id == region_id && !g.sealed)
-        })
+        else
+        {
+            NODE_NULL
+        }
     }
 
-    /// The slot of the sealed link of the grant `region_id` of the process
-    /// `owner` whose frame is the slot `frame` ([`Self::seal_object`]);
-    /// `None` for [`NO_REGION_ID`].
-    fn sealed_link(&self, owner: u64, region_id: u64, frame: NodeIdx) -> Option<NodeIdx>
+    /// The slot of the link of the grant `region_id` in the grant tree of the
+    /// record `r`, sealed or not; `None` for [`NO_REGION_ID`] or an id that
+    /// names no grant of `r`. One descent of the record's tree, whatever other
+    /// processes hold.
+    fn any_link(&self, r: &ProcessRecord, region_id: u64) -> Option<NodeIdx>
     {
         if region_id == NO_REGION_ID
         {
             return None;
         }
-        self.grants
-            .find_by(&self.arena, grant_key(owner, region_id), |n| {
-                matches!(n, Node::Grant(g)
-                if g.owner == owner && g.region_id == region_id && g.sealed && g.frame == frame)
-            })
+        aa::find::<GrantLink, _>(&self.arena, self.grant_root(r), region_id)
+    }
+
+    /// The slot of the link of the grant `region_id` of the record `r`, not
+    /// sealed ([`Self::any_link`]).
+    fn grant_link(&self, r: &ProcessRecord, region_id: u64) -> Option<NodeIdx>
+    {
+        self.any_link(r, region_id)
+            .filter(|&link| self.link(link).is_some_and(|g| !g.sealed))
+    }
+
+    /// The slot of the sealed link of the grant `region_id` of the record
+    /// `r` whose frame is the slot `frame` ([`Self::seal_object`]).
+    fn sealed_link(&self, r: &ProcessRecord, region_id: u64, frame: NodeIdx) -> Option<NodeIdx>
+    {
+        self.any_link(r, region_id).filter(|&link| {
+            self.link(link)
+                .is_some_and(|g| g.sealed && g.frame == frame)
+        })
     }
 
     /// The grant link in slot `link`.
@@ -2928,16 +2938,18 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         }
     }
 
-    /// Unindex the grant link in slot `link` and free its slot.
-    fn drop_link(&mut self, link: NodeIdx)
+    /// Take the grant link in slot `link` out of the grant tree of the record
+    /// `r` and free its slot.
+    fn drop_link(&mut self, r: &ProcessRecord, link: NodeIdx)
     {
-        if let Some(g) = self.link(link)
+        if self.link(link).is_none() || !matches!(self.arena.get(r.caps).node, Node::Caps(_))
         {
-            let _ = self
-                .grants
-                .remove_slot(&mut self.arena, grant_key(g.owner, g.region_id), link);
-            self.arena.free(link);
+            return;
         }
+        let root = self.grant_root(r);
+        let root = aa::remove::<GrantLink, _>(&mut self.arena, root, link);
+        self.arena.set_next(r.caps, root);
+        self.arena.free(link);
     }
 
     /// Take the frame in slot `idx` off the frame list of `rec` in constant
@@ -2968,7 +2980,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         // is still at the head.
         let head_link = if let Node::Frame(f) = top.node
         {
-            self.grant_link(r.badge, f.region_id)
+            self.grant_link(&r, f.region_id)
         }
         else
         {
@@ -2980,10 +2992,10 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         r.frame_head = top.next;
         self.set_record(rec, r);
         if let Some(link) = head_link
-            && let Some(g) = self.link(link)
+            && let Some(mut g) = self.link(link)
         {
-            self.arena
-                .set_node(link, Node::Grant(GrantLink { frame: idx, ..g }));
+            g.frame = idx;
+            self.arena.set_node(link, Node::Grant(g));
         }
         head
     }
@@ -2992,12 +3004,12 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// new memory object keyed by `key` (a badge no slot is keyed by), its
     /// pages in the order of the ids, owned by `rec` and live. The frames
     /// leave the record's frame list and keep their charge on its budget node,
-    /// which the object names; their grant links stay in the grant index,
-    /// marked sealed, so no lookup finds them, for as long as the frames are
-    /// the object's: [`Self::retire_drained`] frees them with the frames, and
+    /// which the object names; their grant links stay in the record's grant
+    /// tree, marked sealed, so no lookup of a grant finds them, for as long as
+    /// the frames are the object's: [`Self::retire_drained`] frees each with
+    /// its frame, or the sealer's teardown frees them all first, and
     /// [`Self::unseal_object`] clears the marks, so an undone seal takes no
-    /// slot. That
-    /// no process can still write a frame (the
+    /// slot. That no process can still write a frame (the
     /// caller's quiescence check) is the caller's to establish first. Each
     /// frame keeps the `va` its grant carries, the caller-owned-mapping
     /// marker: memmgr maps no object frame itself ([`MemObject::runs`]).
@@ -3071,20 +3083,19 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         let mut runs = NODE_NULL;
         for &id in region_ids.iter().rev()
         {
-            if let Some(link) = self.grant_link(r.badge, id)
+            if let Some(link) = self.grant_link(&r, id)
                 && let Some(g) = self.link(link)
             {
                 let idx = self.detach_frame(rec, g.frame);
                 self.arena.set_next(idx, runs);
                 runs = idx;
-                self.arena.set_node(
-                    link,
-                    Node::Grant(GrantLink {
-                        frame: idx,
-                        sealed: true,
-                        ..g
-                    }),
-                );
+                // Read again: the detach may have re-pointed this link.
+                if let Some(mut g) = self.link(link)
+                {
+                    g.frame = idx;
+                    g.sealed = true;
+                    self.arena.set_node(link, Node::Grant(g));
+                }
             }
         }
         self.set_object(obj, |o| {
@@ -3097,9 +3108,10 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// Undo the seal of the memory object `obj`, which no region attaches,
     /// whose reply did not reach its sealer `rec`: its frames go back onto
     /// the record's frame list under the region ids they had, still charged,
-    /// each with the `va` it kept from its grant, and their grant links lose
-    /// the sealed mark, so the sealer holds its grants as before the seal and
-    /// a repeat of the call finds them; no slot is taken. Returns `false`,
+    /// each with the `va` it kept from its grant, and their grant links, still
+    /// in the record's grant tree, lose the sealed mark, so the sealer holds
+    /// its grants as before the seal and a repeat of the call finds them; no
+    /// slot is taken and no link moves. Returns `false`,
     /// changing nothing, when `obj` holds no live object of `rec` or one a
     /// region attaches.
     pub fn unseal_object(&mut self, rec: NodeIdx, obj: NodeIdx) -> bool
@@ -3124,11 +3136,11 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         while let Node::Frame(f) = self.arena.get(cur).node
         {
             let next = self.arena.get(cur).next;
-            if let Some(link) = self.sealed_link(o.owner, f.region_id, cur)
-                && let Some(g) = self.link(link)
+            if let Some(link) = self.sealed_link(&r, f.region_id, cur)
+                && let Some(mut g) = self.link(link)
             {
-                self.arena
-                    .set_node(link, Node::Grant(GrantLink { sealed: false, ..g }));
+                g.sealed = false;
+                self.arena.set_node(link, Node::Grant(g));
             }
             self.arena.set_next(cur, r.frame_head);
             r.frame_head = cur;
@@ -3276,7 +3288,9 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// `cost` of its run. A step takes the first frame of the first object:
     /// the frame moves to the free pool, its charge on the object's budget
     /// node released, when `quiescent` accepts it, else to the deferred list,
-    /// still charged ([`retire`]), and its sealed grant link is freed
+    /// still charged ([`retire`]), and its sealed grant link is taken out of
+    /// the sealer's grant tree and freed, the sealer's record found by the
+    /// object's owner badge in the process index, while it still has one
     /// ([`Self::seal_object`]); or it frees an object left with no frame.
     /// Returns the steps taken.
     pub fn retire_drained(
@@ -3310,9 +3324,10 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             };
             let next = self.arena.get(cur).next;
             self.set_object(obj, |o| o.runs = next);
-            if let Some(link) = self.sealed_link(o.owner, frame.region_id, cur)
+            if let Some(r) = self.find_any(o.owner).and_then(|rec| self.record(rec))
+                && let Some(link) = self.sealed_link(&r, frame.region_id, cur)
             {
-                self.drop_link(link);
+                self.drop_link(&r, link);
             }
             let mut checked = |run: &FreeRun| {
                 left = left.saturating_sub(cost(run));
@@ -3740,10 +3755,9 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// budget node `charge`, a node with handle state, in whose holder tree
     /// `rec` is counted ([`HolderLink`]), or to the record's own node for
     /// [`NODE_NULL`]. The grant takes two slots: its frame, and its link in the
-    /// grant index ([`GrantLink`]). `None` when the arena has no two free
-    /// slots outside its reserve, the grant index has no bucket storage,
-    /// `charge` is a node without handle state, or the record's id sequence
-    /// is spent; nothing changes then.
+    /// record's grant tree ([`GrantLink`]). `None` when the arena has no two
+    /// free slots outside its reserve, `charge` is a node without handle
+    /// state, or the record's id sequence is spent; nothing changes then.
     pub fn push_grant(
         &mut self,
         rec: NodeIdx,
@@ -3755,6 +3769,10 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     ) -> Option<u64>
     {
         let mut r = self.record(rec)?;
+        if !matches!(self.arena.get(r.caps).node, Node::Caps(_))
+        {
+            return None;
+        }
         let region_id = r.region_ids.next();
         let region_ids = r.region_ids.advanced()?;
         let frame = FrameDesc {
@@ -3767,13 +3785,9 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             window: OWN_CAP,
         };
         let idx = self.arena.alloc(Node::Frame(frame), r.frame_head)?;
-        let link = GrantLink {
-            owner: r.badge,
-            region_id,
-            frame: idx,
-            sealed: false,
-        };
-        let Some(link) = self.arena.alloc(Node::Grant(link), NODE_NULL)
+        let Some(link) = self
+            .arena
+            .alloc(Node::Grant(GrantLink::new(region_id, idx)), NODE_NULL)
         else
         {
             self.arena.free(idx);
@@ -3785,16 +3799,9 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             self.arena.free(idx);
             return None;
         }
-        if !self.grants.insert(&mut self.arena, link)
-        {
-            if charge != NODE_NULL
-            {
-                self.drop_holder_frame(charge, r.badge);
-            }
-            self.arena.free(link);
-            self.arena.free(idx);
-            return None;
-        }
+        let root = self.grant_root(&r);
+        let root = aa::insert::<GrantLink, _>(&mut self.arena, root, link);
+        self.arena.set_next(r.caps, root);
         r.frame_head = idx;
         r.region_ids = region_ids;
         self.set_record(rec, r);
@@ -3897,9 +3904,9 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         {
             return None;
         };
-        if let Some(link) = self.grant_link(r.badge, f.region_id)
+        if let Some(link) = self.grant_link(&r, f.region_id)
         {
-            self.drop_link(link);
+            self.drop_link(&r, link);
         }
         self.arena.free(r.frame_head);
         r.frame_head = slot.next;
@@ -8382,7 +8389,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     }
 
     /// Take back the grant of `rec` that [`Ledger::push_grant`] gave
-    /// `region_id`, found through the grant index and taken off the frame
+    /// `region_id`, found in the record's grant tree and taken off the frame
     /// list in constant time ([`Self::detach_frame`]), pooled or deferred as
     /// `quiescent` decides. Returns whether one matched; [`NO_REGION_ID`], an
     /// id of another process and a sealed grant's id match none.
@@ -8399,13 +8406,13 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             return false;
         };
         let Some((link, g)) = self
-            .grant_link(r.badge, region_id)
+            .grant_link(&r, region_id)
             .and_then(|link| self.link(link).map(|g| (link, g)))
         else
         {
             return false;
         };
-        self.drop_link(link);
+        self.drop_link(&r, link);
         let idx = self.detach_frame(rec, g.frame);
         let Node::Frame(f) = self.arena.get(idx).node
         else
@@ -9165,7 +9172,6 @@ mod tests
             VecStore::default(),
             VecWords::default(),
             VecWords::default(),
-            VecWords::default(),
             refuse_merge,
         );
         // SAFETY: the test slot store grows on write, so it accepts every
@@ -9174,8 +9180,6 @@ mod tests
         // SAFETY: the test word store grows on write, so it accepts every
         // word of the page.
         unsafe { l.index.add_page(&mut l.arena) };
-        // SAFETY: as for the process index.
-        unsafe { l.grants.add_page(&mut l.arena) };
         l
     }
 
@@ -9239,7 +9243,6 @@ mod tests
     {
         let mut l = Ledger::new(
             VecStore::default(),
-            VecWords::default(),
             VecWords::default(),
             VecWords::default(),
             refuse_merge,
@@ -9567,12 +9570,17 @@ mod tests
         assert_eq!(l.pool.free_pages(), 12);
     }
 
-    /// Slots a release or a seal of one grant reads ([`grant_op_reads`])
-    /// at most, whatever grants the caller holds: the record, its caps and
-    /// the object's index chain for a seal, the grant index's chain, the
-    /// grant's frame and link, the head frame moved into its place, and the
-    /// run's way to the deferred list.
+    /// Slots a release or a seal of one grant reads ([`grant_op_reads`]) at
+    /// most beside its descents of the caller's grant tree: the record, its
+    /// caps and the object's index chain for a seal, the grant's frame and
+    /// link, the head frame moved into its place, and the run's way to the
+    /// deferred list.
     const GRANT_OP_READS: u64 = 64;
+
+    /// Slots a release or a seal reads at most for each level of the caller's
+    /// grant tree: the descents that find the grant and the head frame's link,
+    /// and the removal's path, rebalanced ([`crate::aa::remove`]).
+    const GRANT_OP_LEVEL_READS: u64 = 32;
 
     /// The slots `RELEASE_MEMORY_CAPS` and `SEAL_OBJECT` read to take one
     /// grant of a caller that holds `n` (`n` at least 2), the oldest, which
@@ -9581,7 +9589,6 @@ mod tests
     {
         let mut l = Ledger::new(
             CountingStore::default(),
-            VecWords::default(),
             VecWords::default(),
             VecWords::default(),
             refuse_merge,
@@ -9597,11 +9604,6 @@ mod tests
         let mut ids = Vec::new();
         for i in 0..n
         {
-            if l.grants.wants_page()
-            {
-                // SAFETY: the test word store grows on write.
-                unsafe { l.grants.add_page(&mut l.arena) };
-            }
             ids.push(
                 l.push_grant(rec, i, 1, i * PAGE_SIZE, UNMAPPED, NODE_NULL)
                     .unwrap(),
@@ -9618,16 +9620,19 @@ mod tests
 
     // The defect caught: a release or a seal that walks the caller's frame
     // list to find the grant its id names, so the time it holds the ledger
-    // lock grows with the grants the caller holds (#2063).
+    // lock grows with the grants the caller holds (#2063), or that reads more
+    // than a bounded number of slots for each level of the caller's grant
+    // tree.
     #[test]
-    fn a_release_and_a_seal_read_a_bounded_number_of_slots_whatever_grants_the_caller_holds()
+    fn a_release_and_a_seal_read_a_number_of_slots_logarithmic_in_the_grants_the_caller_holds()
     {
-        for n in [2, 64, 4096]
+        for n in [2u64, 64, 4096]
         {
             let (release, seal) = grant_op_reads(n);
+            let bound = GRANT_OP_READS + GRANT_OP_LEVEL_READS * u64::from(n.ilog2());
             assert!(
-                release <= GRANT_OP_READS && seal <= GRANT_OP_READS,
-                "{n} grants: a release read {release} slots, a seal {seal}"
+                release <= bound && seal <= bound,
+                "{n} grants: a release read {release} slots, a seal {seal}, of {bound}"
             );
         }
     }
@@ -9647,7 +9652,7 @@ mod tests
     }
 
     /// A memory object of the grant model: its slot, and its grants' ids and
-    /// pages.
+    /// pages in the order of its runs.
     struct ModelObject
     {
         obj: NodeIdx,
@@ -9680,11 +9685,13 @@ mod tests
         }
     }
 
-    /// The grant model: three processes, and the counters that make each
-    /// cap, badge and object key new.
+    /// The grant model: three processes, the objects whose sealer died and
+    /// which wait to retire, and the counters that make each cap, badge and
+    /// object key new.
     struct GrantModel
     {
         procs: Vec<ModelProcess>,
+        orphans: Vec<ModelObject>,
         next_badge: u64,
         next_key: u64,
         cap: u64,
@@ -9694,14 +9701,17 @@ mod tests
     {
         /// One random step on the process `p`: a grant, a frame with no id, a
         /// grant undone at once, a release (with releases that must miss), a
-        /// seal kept or undone, an object's release and retirement, or the
-        /// process's death and a new one in its place.
+        /// seal kept or undone at once, an undone seal of an object kept since,
+        /// an object's release and retirement, a caps update, a retirement of
+        /// the objects a dead sealer left, or the process's death, whole or in
+        /// small batches with retirements between them, and a new one in its
+        /// place.
         fn step(&mut self, l: &mut Ledger<VecStore, VecWords>, rng: &mut Rng, p: usize)
         {
             self.cap += 1;
             let cap = self.cap;
-            let (rec, badge) = (self.procs[p].rec, self.procs[p].badge);
-            match rng.below(9)
+            let rec = self.procs[p].rec;
+            match rng.below(12)
             {
                 0 | 1 if self.procs[p].grants.len() < 24 =>
                 {
@@ -9735,12 +9745,15 @@ mod tests
                 4 | 5 if !self.procs[p].grants.is_empty() => self.release(l, rng, p),
                 6 if !self.procs[p].grants.is_empty() =>
                 {
-                    let n = self.procs[p].grants.len().min(3);
-                    let grants: Vec<(u64, u64)> = self.procs[p].grants.drain(..n).collect();
+                    let n = self.procs[p].grants.len();
+                    let take = usize::try_from(rng.below(3) + 1).unwrap().min(n);
+                    let from = usize::try_from(rng.below((n - take + 1) as u64)).unwrap();
+                    let grants: Vec<(u64, u64)> =
+                        self.procs[p].grants.drain(from..from + take).collect();
                     self.next_key += 1;
                     let ids: Vec<u64> = grants.iter().map(|g| g.0).collect();
                     let obj = l.seal_object(rec, &ids, self.next_key).unwrap();
-                    if rng.below(2) == 0
+                    if rng.below(3) == 0
                     {
                         // The reply was not delivered.
                         assert!(l.unseal_object(rec, obj));
@@ -9753,20 +9766,76 @@ mod tests
                 }
                 7 if !self.procs[p].sealed.is_empty() =>
                 {
-                    let gone = self.procs[p].sealed.remove(0);
+                    let n = self.procs[p].sealed.len() as u64;
+                    let gone = self.procs[p]
+                        .sealed
+                        .swap_remove(usize::try_from(rng.below(n)).unwrap());
                     assert!(l.release_object(gone.obj));
-                    assert_eq!(retire_waiting(l, pool_all), 1);
+                    assert_eq!(retire_waiting(l, pool_all), 1 + self.orphans.len());
+                    self.orphans.clear();
                 }
-                8 if rng.below(4) == 0 =>
+                8 if !self.procs[p].sealed.is_empty() =>
                 {
-                    l.remove_process(badge, pool_all, |_| {}).unwrap();
-                    retire_waiting(l, pool_all);
-                    self.next_badge += 1;
-                    self.procs[p] = ModelProcess::new(l, self.next_badge);
+                    // An undone seal of an object kept while grants, releases
+                    // and other seals reshaped the sealer's grant tree.
+                    let n = self.procs[p].sealed.len() as u64;
+                    let back = self.procs[p]
+                        .sealed
+                        .swap_remove(usize::try_from(rng.below(n)).unwrap());
+                    assert!(l.unseal_object(rec, back.obj));
+                    self.procs[p].grants.extend(back.grants);
                 }
+                9 =>
+                {
+                    // A caps update rewrites the slot whose link is the root
+                    // of the grant tree.
+                    l.set_aspace_cap(rec, cap);
+                }
+                10 if !self.orphans.is_empty() =>
+                {
+                    assert_eq!(retire_waiting(l, pool_all), self.orphans.len());
+                    self.orphans.clear();
+                }
+                11 if rng.below(3) == 0 => self.die(l, rng, p),
                 _ =>
                 {}
             }
+        }
+
+        /// The death of the process `p` and a new one in its place: its
+        /// teardown runs whole, its objects left to retire at a later step
+        /// after its record is gone, or in batches of one to three steps
+        /// with every queued object retired between them, while the dying
+        /// record still holds part of its grant tree.
+        fn die(&mut self, l: &mut Ledger<VecStore, VecWords>, rng: &mut Rng, p: usize)
+        {
+            let badge = self.procs[p].badge;
+            if rng.below(2) == 0
+            {
+                l.remove_process(badge, pool_all, |_| {}).unwrap();
+                self.orphans.append(&mut self.procs[p].sealed);
+            }
+            else
+            {
+                let _ = l.begin_teardown(self.procs[p].rec);
+                loop
+                {
+                    let budget = TeardownBudget {
+                        steps: rng.below(3) + 1,
+                        cost: u64::MAX,
+                    };
+                    let done = l.teardown(badge, budget, |_| 0, pool_all, |_| {});
+                    let _ = l.retire_released(u64::MAX, |_, _| {});
+                    retire_waiting(l, pool_all);
+                    self.orphans.clear();
+                    if done == Teardown::Gone
+                    {
+                        break;
+                    }
+                }
+            }
+            self.next_badge += 1;
+            self.procs[p] = ModelProcess::new(l, self.next_badge);
         }
 
         /// Release a random live grant of the process `p`, then the same id
@@ -9795,16 +9864,59 @@ mod tests
         }
     }
 
-    /// Check the grant index against the model: every grant on a record's
-    /// frame list is found by its id through one unsealed link naming its
-    /// slot, and no other id is (G1); every sealed grant has a sealed link
-    /// and is found by no lookup (G2); the index counts every link slot and
-    /// nothing else (G3); and the pages the frames hold are the model's (G4).
-    fn check_grant_index(l: &Ledger<VecStore, VecWords>, model: &[ModelProcess])
+    /// Walk the grant tree rooted at `t` in order into `out`, checking the AA
+    /// invariants ([`crate::aa`]): a leaf is at level 1, a left child one level
+    /// below its parent, a right child at its parent's level or one below, and
+    /// a right grandchild below its grandparent. Returns the level of `t`, 0
+    /// for none.
+    fn walk_grant_tree(
+        l: &Ledger<VecStore, VecWords>,
+        t: NodeIdx,
+        out: &mut Vec<(NodeIdx, GrantLink)>,
+    ) -> u64
+    {
+        use crate::aa::AaNode;
+        let Some((g, left, right)) = aa::read::<GrantLink, _>(&l.arena, t)
+        else
+        {
+            assert_eq!(
+                t, NODE_NULL,
+                "the grant tree names slot {t}, which holds no link"
+            );
+            return 0;
+        };
+        let level = g.level();
+        let left_level = walk_grant_tree(l, left, out);
+        out.push((t, g));
+        let right_level = walk_grant_tree(l, right, out);
+        assert_eq!(left_level + 1, level, "link {t}: left child level");
+        assert!(
+            right_level == level || right_level + 1 == level,
+            "link {t}: right child level"
+        );
+        if let Some((_, _, grand)) = aa::read::<GrantLink, _>(&l.arena, right)
+            && let Some((gg, _, _)) = aa::read::<GrantLink, _>(&l.arena, grand)
+        {
+            assert!(gg.level() < level, "link {t}: right grandchild level");
+        }
+        level
+    }
+
+    /// Check the grant trees against the model after a step. For every live
+    /// record: every grant on its frame list is found by its id, naming its
+    /// slot, and no other id is; its grant tree is a valid AA tree in strictly
+    /// rising region-id order holding exactly the links of its live and sealed
+    /// grants (invariant (a)); a link is sealed exactly when its grant is on
+    /// the runs of an object the record sealed, its frame the run's slot, and
+    /// unsealed links name their frame on the list (invariant (b)); each
+    /// object's runs are its grants in seal order. Across the arena, no link
+    /// lies outside a live record's tree, and the pages the frames hold are
+    /// the model's.
+    fn check_grants(l: &Ledger<VecStore, VecWords>, model: &GrantModel)
     {
         let mut pages = 0;
-        let (mut live, mut sealed) = (0, 0);
-        for p in model
+        let mut tree_links = 0;
+        for p in &model.procs
         {
             let r = l.record(p.rec).unwrap();
             assert_eq!(r.badge, p.badge);
@@ -9820,64 +9932,85 @@ mod tests
                 else
                 {
                     assert_eq!(l.granted_frame(p.rec, f.region_id), Some((cur, f)));
-                    on_list.push((f.region_id, u64::from(f.page_count)));
+                    on_list.push((f.region_id, u64::from(f.page_count), cur));
                 }
                 cur = l.arena.get(cur).next;
             }
             on_list.sort_unstable();
             let mut want = p.grants.clone();
             want.sort_unstable();
-            assert_eq!(on_list, want);
+            assert_eq!(on_list.iter().map(|g| (g.0, g.1)).collect::<Vec<_>>(), want);
             assert_eq!(plain, p.plain_pages);
             pages += plain + want.iter().map(|g| g.1).sum::<u64>();
-            live += want.len();
+            // The slot of each sealed grant's frame, from the objects' runs.
+            let mut sealed = Vec::new();
             for o in &p.sealed
             {
                 let object_pages = l.object_pages(o.obj);
                 assert_eq!(object_pages, o.grants.iter().map(|g| g.1).sum::<u64>());
                 pages += object_pages;
+                let mut runs = Vec::new();
+                let mut cur = l.object(o.obj).unwrap().runs;
+                while let Node::Frame(f) = l.arena.get(cur).node
+                {
+                    runs.push((f.region_id, u64::from(f.page_count)));
+                    sealed.push((f.region_id, cur));
+                    cur = l.arena.get(cur).next;
+                }
+                assert_eq!(runs, o.grants);
                 for &(id, _) in &o.grants
                 {
                     assert_eq!(l.granted_frame(p.rec, id), None);
                 }
-                sealed += o.grants.len();
             }
+            sealed.sort_unstable();
+            let mut tree = Vec::new();
+            walk_grant_tree(l, l.grant_root(&r), &mut tree);
+            assert!(tree.windows(2).all(|w| w[0].1.region_id < w[1].1.region_id));
+            let (unsealed_links, sealed_links): (Vec<_>, Vec<_>) =
+                tree.iter().partition(|(_, g)| !g.sealed);
+            assert_eq!(
+                unsealed_links
+                    .iter()
+                    .map(|(_, g)| (g.region_id, g.frame))
+                    .collect::<Vec<_>>(),
+                on_list.iter().map(|g| (g.0, g.2)).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                sealed_links
+                    .iter()
+                    .map(|(_, g)| (g.region_id, g.frame))
+                    .collect::<Vec<_>>(),
+                sealed
+            );
+            tree_links += tree.len();
         }
-        let (mut unsealed_links, mut sealed_links) = (0, 0);
-        for idx in 0..l.arena.pages() * crate::SLOTS_PER_PAGE
+        for o in &model.orphans
         {
-            if let Node::Grant(g) = l.arena.get(idx).node
-            {
-                let Node::Frame(f) = l.arena.get(g.frame).node
-                else
-                {
-                    panic!("grant link {idx} names no frame");
-                };
-                assert_eq!(f.region_id, g.region_id);
-                if g.sealed
-                {
-                    sealed_links += 1;
-                }
-                else
-                {
-                    unsealed_links += 1;
-                }
-            }
+            pages += l.object_pages(o.obj);
         }
-        assert_eq!((unsealed_links, sealed_links), (live, sealed));
-        assert_eq!(l.grants.len(), (live + sealed) as u64);
+        let links = (0..l.arena.pages() * crate::SLOTS_PER_PAGE)
+            .filter(|&idx| matches!(l.arena.get(idx).node, Node::Grant(_)))
+            .count();
+        assert_eq!(
+            links, tree_links,
+            "a grant link outside every live record's tree"
+        );
         assert_eq!(l.held_pages(), pages);
     }
 
-    // The defect caught: a grant index that drifts from the frame lists it
-    // indexes under some order of grants, releases, pops, seals, undone seals,
-    // retirements and deaths: a lookup that finds a released, sealed or
-    // foreign grant, misses a live one, or names a moved frame's old slot; a
-    // link leaked or freed twice; or pages lost or counted twice.
+    // The defect caught: a grant tree that drifts from the frame lists and
+    // objects it indexes under some order of grants, releases, pops, seals,
+    // undone seals (at once, or after the tree changed shape), caps updates,
+    // retirements and deaths, whole or in batches, with the sealer dead or
+    // dying before its objects retire: a lookup that finds a released, sealed
+    // or foreign grant, misses a live one, or names a moved frame's old slot;
+    // a link out of order or an unbalanced tree; a link leaked, stranded by a
+    // freed record or freed twice; or pages lost or counted twice.
     #[test]
-    fn the_grant_index_follows_every_grant_through_a_random_history()
+    fn the_grant_trees_follow_every_grant_through_a_random_history()
     {
-        for seed in 1..=8u64
+        for seed in 1..=16u64
         {
             let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
             let mut l = roomy_ledger(4000);
@@ -9891,15 +10024,16 @@ mod tests
                 .collect();
             let mut model = GrantModel {
                 procs,
+                orphans: Vec::new(),
                 next_badge: 100,
                 next_key: 10_000,
                 cap: 1,
             };
-            for _ in 0..600
+            for _ in 0..1500
             {
                 let p = usize::try_from(rng.below(3)).unwrap();
                 model.step(&mut l, &mut rng, p);
-                check_grant_index(&l, &model.procs);
+                check_grants(&l, &model);
             }
         }
     }
@@ -10194,7 +10328,7 @@ mod tests
 
     /// The steps the teardown of `badge` has left: a step for each handle
     /// state or object it owns, each registration it made, each frame on its
-    /// frame list, each leaf of each region's chunk table, or the region
+    /// frame list, each sealed grant link, each leaf of each region's chunk table, or the region
     /// itself when it has none, and the record; `0` once no dying record has
     /// the badge.
     fn teardown_work(l: &Ledger<VecStore, VecWords>, badge: u64) -> u64
@@ -10223,6 +10357,14 @@ mod tests
         {
             n += 1;
             cur = l.arena.get(cur).next;
+        }
+        // A step for each sealed link left once the frames are back.
+        let root = l.grant_root(&r);
+        let mut link = crate::aa::first::<GrantLink, _>(&l.arena, root);
+        while let Some(at) = link
+        {
+            n += u64::from(l.link(at).is_some_and(|g| g.sealed));
+            link = crate::aa::after::<GrantLink, _>(&l.arena, root, at);
         }
         cur = l.first_region(rec).unwrap_or(NODE_NULL);
         while let Some(node) = l.region_node(cur)
@@ -10935,7 +11077,6 @@ mod tests
             CountingStore::default(),
             VecWords::default(),
             VecWords::default(),
-            VecWords::default(),
             refuse_merge,
         );
         for _ in 0..2
@@ -10945,8 +11086,6 @@ mod tests
         }
         // SAFETY: the test word store grows on write.
         unsafe { l.index.add_page(&mut l.arena) };
-        // SAFETY: as for the process index.
-        unsafe { l.grants.add_page(&mut l.arena) };
         let rec = l.insert_process(1, NodeSpec::TOP).unwrap();
         let len = (u64::from(SUPERPAGE_CHUNKS) + 2) * CHUNK;
         l.add_region(rec, region(SP_BASE - CHUNK, len), Commit::Uncommitted)
@@ -14412,7 +14551,6 @@ mod tests
             CountingStore::default(),
             VecWords::default(),
             VecWords::default(),
-            VecWords::default(),
             refuse_merge,
         );
         for _ in 0..128
@@ -14422,8 +14560,6 @@ mod tests
         }
         // SAFETY: the test word store grows on write.
         unsafe { l.index.add_page(&mut l.arena) };
-        // SAFETY: as for the process index.
-        unsafe { l.grants.add_page(&mut l.arena) };
         let rec = l.insert_process(1, NodeSpec::TOP).unwrap();
         for i in 0..200
         {
@@ -18758,11 +18894,6 @@ mod tests
                 }
                 let s = if seed % 4 == 1
                 {
-                    if l.grants.wants_page()
-                    {
-                        // SAFETY: the test word store grows on write.
-                        unsafe { l.grants.add_page(&mut l.arena) };
-                    }
                     let g = l
                         .push_grant(rec, id, 1, id * PAGE_SIZE, UNMAPPED, NODE_NULL)
                         .unwrap();
@@ -18807,7 +18938,6 @@ mod tests
     {
         let mut l = Ledger::new(
             CountingStore::default(),
-            VecWords::default(),
             VecWords::default(),
             VecWords::default(),
             refuse_merge,

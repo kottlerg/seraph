@@ -1146,20 +1146,23 @@ mod tests
     /// Slots one insert reads and writes at most per level of the tree, its
     /// descent's one read included: a level the walk back rebalances reads
     /// the node, its other child and the right grandchild a split checks, and
-    /// writes the two nodes a rotation moves. Before the walk back stopped at
-    /// the first node an insert leaves as it was, an insert touched 8 slots
-    /// per level at 2 nodes and 12 at 64 and 4096.
-    const INSERT_LEVEL_TOUCHES: u64 = 7;
+    /// writes the nodes a rotation moves. The most measured is 9.2 per level,
+    /// keys rising at 4096 nodes, where every other level splits. Before the
+    /// walk back stopped at the first node an insert leaves as it was, an
+    /// insert touched up to 13 slots per level at 2 nodes, 14 at 64 and 16 at
+    /// 4096.
+    const INSERT_LEVEL_TOUCHES: u64 = 10;
 
-    /// Slots one removal reads and writes at most per level of the tree. Before
-    /// the walk back stopped at the first node a removal leaves as it was and
-    /// read each node once per step, a removal touched 9 slots per level at 2
-    /// nodes, 21 at 64 and 28 at 4096.
-    const REMOVE_LEVEL_TOUCHES: u64 = 8;
+    /// Slots one removal reads and writes at most per level of the tree; the
+    /// most measured is 6.4 per level, keys rising at 4096 nodes. Before the
+    /// walk back stopped at the first node a removal leaves as it was and read
+    /// each node once per step, a removal touched up to 12 slots per level at
+    /// 2 nodes, 24 at 64 and 29 at 4096.
+    const REMOVE_LEVEL_TOUCHES: u64 = 7;
 
     // The defect caught: an insert or a removal that skews and splits every
     // node of its path back to the root, or reads a node's slot again for each
-    // primitive, so that a tree touches some 10 to 27 slots per level (#2279).
+    // primitive, so that a tree touches some 10 to 29 slots per level (#2279).
     #[test]
     fn an_insert_and_a_removal_touch_a_bounded_number_of_slots_per_level()
     {

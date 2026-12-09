@@ -1539,8 +1539,10 @@ mode; on riscv64 `time` against `stimecmp`). A tick that entered a whole tick pe
 its deadline is recorded in a ring of 32 records in the CPU's `CpuDiag`
 (`LATE_TICK_RING`): the deadline in microseconds on the `ElapsedUs` clock, the tick's lateness,
 and the host part of it, the part the kernel can prove the guest did not cause. The rest of the
-lateness is the guest's. What the tick interrupted decides the host part
-(`sched::late_tick::classify`):
+lateness is the guest's. The lateness and the host part are in microseconds, each saturating at
+`i32::MAX` (`late_tick::SPAN_MAX`, about 35.8 minutes), so that `LATE_TICKS_SPAN`'s word, which
+the syscall's primary register returns, never reads as a negative error code. What the tick
+interrupted decides the host part (`sched::late_tick::classify`):
 
 - **User mode, at a PC other than the one this CPU's last return to user mode resumed at:** all
   of it. Every return to user mode stores the low 32 bits of the PC it resumes at in the CPU's

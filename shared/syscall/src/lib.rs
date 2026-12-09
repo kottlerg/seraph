@@ -2311,7 +2311,8 @@ pub fn fair_ticks() -> Result<u64, i64>
 /// thread's cursor on that CPU: `syscall_abi::LATE_TICKS_NEXT` moves to the
 /// next record and returns its deadline in microseconds on the `ElapsedUs`
 /// clock, 0 when none follows; `LATE_TICKS_SPAN` returns that record's
-/// `(late_us << 32) | host_us`; `LATE_TICKS_LOST` the records the ring
+/// `(late_us << 32) | host_us`, each saturating at `i32::MAX`, so a record
+/// never reads as an error; `LATE_TICKS_LOST` the records the ring
 /// overwrote before the cursor reached them. A thread's first call on a CPU
 /// sets its cursor there, so a thread pinned to one CPU reads the records
 /// written after that call; the kernel reports none from before it.

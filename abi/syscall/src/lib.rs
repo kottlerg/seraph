@@ -2487,8 +2487,9 @@ pub enum SystemInfoType
 pub const LATE_TICKS_NEXT: u64 = 0;
 /// `SystemInfoType::LateTicks` word: the record `LATE_TICKS_NEXT` last
 /// returned, as `(late_us << 32) | host_us`: the tick's lateness and the
-/// host's part of it, in microseconds, each saturating at `u32::MAX`, with
-/// `host_us` at most `late_us`. `InvalidState` when that call returned no
+/// host's part of it, in microseconds, each saturating at `i32::MAX` (about
+/// 35.8 minutes), so the word is never negative, with `host_us` at most
+/// `late_us`. `InvalidState` when that call returned no
 /// record, or the ring has overwritten the record since.
 pub const LATE_TICKS_SPAN: u64 = 1;
 /// `SystemInfoType::LateTicks` word: the records the ring overwrote before

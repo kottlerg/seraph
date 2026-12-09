@@ -4422,8 +4422,9 @@ pub enum SystemInfoType
     /// or 0 when no record follows; records the ring overwrote before the
     /// cursor reached them are skipped and counted. LATE_TICKS_SPAN (1)
     /// returns the record NEXT last returned as (late_us << 32) | host_us,
-    /// each saturating at u32::MAX, host_us at most late_us; InvalidState when
-    /// NEXT returned none or the ring has overwritten it since.
+    /// each saturating at i32::MAX, so the word is never negative, host_us at
+    /// most late_us; InvalidState when NEXT returned none or the ring has
+    /// overwritten it since.
     /// LATE_TICKS_LOST (2) returns the records skipped since the cursor was
     /// set on this CPU. A thread's first call on a CPU, whatever the word,
     /// and a call after its cursor was set on another CPU set the cursor at

@@ -125,7 +125,7 @@ pub fn classify(entry: u64, due: u64, period: u64, interrupted: Interrupted) -> 
 
 /// One record as `SYS_SYSTEM_INFO(LateTicks)` returns it: the deadline in
 /// microseconds on the `ElapsedUs` clock, and the lateness and its host part
-/// in microseconds, each saturating at `u32::MAX` (over an hour).
+/// in microseconds, each saturating at [`SPAN_MAX`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LateTick
 {
@@ -138,6 +138,12 @@ pub struct LateTick
     /// `late`.
     pub host: u32,
 }
+
+/// The bound of a record's lateness and host part, in microseconds: 2^31 - 1,
+/// about 35.8 minutes. It keeps bit 63 of the `LATE_TICKS_SPAN` word clear, so
+/// the word, which `SYS_SYSTEM_INFO` returns in the primary register, never
+/// reads as a negative error code.
+pub const SPAN_MAX: u32 = i32::MAX.cast_unsigned();
 
 impl LateTick
 {
@@ -158,7 +164,7 @@ impl LateTick
         {
             return None;
         }
-        let narrow = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
+        let narrow = |v: u64| u32::try_from(v.min(u64::from(SPAN_MAX))).unwrap_or(SPAN_MAX);
         Some(Self {
             due: due_us,
             late: narrow(entry_us.saturating_sub(due_us)),
@@ -620,10 +626,33 @@ mod tests
         assert_eq!(tick.map(LateTick::span), Some(5_000 * (1 << 32) + 3_000));
 
         let long = LateTick::of(u64::MAX, 10, u64::MAX, us).map(|t| (t.late, t.host));
-        assert_eq!(long, Some((u32::MAX, u32::MAX)));
+        assert_eq!(long, Some((SPAN_MAX, SPAN_MAX)));
 
         assert_eq!(LateTick::of(100_000, 5, 0, us), None);
         assert_eq!(LateTick::of(100_000, 50_000, 0, |_| None), None);
+    }
+
+    // Defect guarded: a span word with bit 63 set, which the primary return
+    // register carries as a negative error code, so a tick 2^31 us or more
+    // late reads as a failed call rather than the record it is.
+    #[test]
+    fn a_span_word_is_never_negative()
+    {
+        let late_by = |late_us: u64| {
+            LateTick::of((1 + late_us) * 10, 10, late_us * 10, us)
+                .map(|t| (t.late, t.host, t.span()))
+        };
+        let below = u64::from(SPAN_MAX);
+        assert_eq!(
+            late_by(below).map(|(l, h, _)| (l, h)),
+            Some((SPAN_MAX, SPAN_MAX))
+        );
+        for late_us in [below + 1, 1 << 31, 1 << 32, (1 << 32) + 7, u64::MAX / 20]
+        {
+            let (late, host, span) = late_by(late_us).expect("a record");
+            assert_eq!((late, host), (SPAN_MAX, SPAN_MAX), "late {late_us} us");
+            assert!(span.cast_signed() >= 0, "late {late_us} us: span {span:#x}");
+        }
     }
 
     // Defect guarded: a record that carries anything beyond its deadline, its

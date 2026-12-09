@@ -889,10 +889,11 @@ pub fn cap_create_thread(
 /// the program reaches only through raw pointers that never touch the span,
 /// such as an unused guard field of a static, may lie in it. A call on
 /// another address space changes nothing the calling program runs on, and
-/// neither does a refusal other than `OutOfMemory`: the
-/// kernel checks every argument before it maps a page, but maps page by page
-/// and returns `OutOfMemory` with the pages before the failing one already
-/// mapped, so the contract covers the whole span even for a call that fails.
+/// neither does a refusal of the first 2 MiB piece's checks. The kernel maps
+/// the span in pieces, checking each piece before it maps a page of it, and
+/// an error from a later piece (`InvalidArgument`, `InvalidCapability`) or
+/// an `OutOfMemory` leaves the pages before it mapped, so the contract covers
+/// the whole span even for a call that fails.
 ///
 /// # Errors
 /// Returns a negative `i64` error code: `InvalidAddress` (`virt` unaligned,

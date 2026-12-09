@@ -834,8 +834,7 @@ turn (§ Time Slice Policy). A `SYS_IPC_REPLY_RECV` wakes its caller after its r
 its reply resumes from a fault the same way. When the receive parks, the server blocks in the same
 syscall, and the caller is woken with `WakeHint::Sync`: a fair caller is passed onto the server's
 CPU and runs at once, and an RT one is placed there under the guard above with the server as the
-waker. Otherwise the server runs on, as it does after every `SYS_IPC_REPLY` and after a refused
-`FAULT_REPLY_REDIRECT`, whose reply wakes the faulter before any receive, and the caller is woken
+waker. Otherwise the server runs on, as it does after every `SYS_IPC_REPLY`, and the caller is woken
 with `WakeHint::WakerRuns`. A fair caller is passed onto the server's CPU, whatever the server's
 class: it runs when the server blocks or its slice ends, ahead of every fair thread linked at the
 tail, while a fair server serves its backlog on the turns of the callers that queued it (§ Service

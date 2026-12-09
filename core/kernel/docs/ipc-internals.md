@@ -462,8 +462,8 @@ released.
    word, when sent and readable, by `deposit_reply_word`, from MR0 within
    MSG_REGS_DATA_MAX words), with the named
    cap's badge for REDIRECTED, in caller_tcb's ipc_msg; stamp the episode. A
-   REDIRECT_REFUSED reply wakes caller_tcb here, as step 6 with
-   WakeHint::WakerRuns (WakeHint::None when its turn ran out), and returns
+   REDIRECT_REFUSED reply gives caller_tcb its turn back, wakes it here
+   with WakeHint::None, as a failed transfer wakes a caller, and returns
    the error to the server; any other fault reply goes to step 6
 3. Stage the reply in caller_tcb.ipc_msg, which the won claim owns: its
    label, its data words and its cap handles; pre-validate the reply cap
@@ -665,8 +665,7 @@ CPU, which the placement grants a fair receiver the caller does not
 outrank whatever that CPU queues (the pass), and an RT receiver when that
 CPU queues no thread but its idle thread and the receiver does not outrank
 the caller, or outranks it but last
-received through `SYS_IPC_REPLY_RECV` and the caller has no hard affinity and
-is not in a fault delivery
+received through `SYS_IPC_REPLY_RECV` and the caller has no hard affinity
 ([scheduling-internals.md](scheduling-internals.md) § Target CPU selection); a
 refused park passes `WakeHint::None`. A `SYS_IPC_REPLY` wakes its caller with
 `WakeHint::WakerRuns`, and a `SYS_IPC_REPLY_RECV` wakes its replied caller after its receive, with

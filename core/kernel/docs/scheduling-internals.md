@@ -1112,7 +1112,7 @@ Protocol Invariants, "Target CPU selection"), and `enqueue_and_wake` links the t
 | **Idle-halt mark** | `idle_halts_mark_cpu`, `idle_halts_mark` | The thread itself: written only by its own `SYS_SYSTEM_INFO(IdleHalts)` call (`sched::idle_halts_since_mark`), Relaxed, and set unmarked (`NO_IDLE_HALTS_MARK`) by every TCB construction: the Thread retype, the idle threads' and init's. | Read and written only by that call, on the CPU the thread runs on; no other CPU and no other path reads them. |
 | **Fair-tick mark** | `fair_ticks_mark_cpu`, `fair_ticks_mark` | The thread itself: written only by its own `SYS_SYSTEM_INFO(FairTicks)` call (`sched::fair_ticks_since_mark`), Relaxed, and set unmarked (`NO_FAIR_TICKS_MARK`) by every TCB construction: the Thread retype, the idle threads' and init's. | Read and written only by that call, on the CPU the thread runs on; no other CPU and no other path reads them. |
 | **Late-tick cursor** | `late_ticks` (`LateTickCursor`: `cpu`, `next`, `current`, `lost`) | The thread itself: written only by its own `SYS_SYSTEM_INFO(LateTicks)` call (`sched::late_tick::query`), Relaxed, and set to name no CPU (`NO_CURSOR`) by every TCB construction: the Thread retype, the idle threads' and init's. | Read and written only by that call, on the CPU the thread runs on, with interrupts masked; no other CPU and no other path reads them. |
-| **Reply prediction** | `serves_reply_recv` | The thread itself: written only by its own receive (`receive_on`), Relaxed, before the receive can link it on a recv queue or publish it in its CPU's parked-receiver slot, and cleared by every TCB construction. | Read Relaxed without a lock by `select_target_cpu`'s synchronous rule, on the wake of a call that claimed the thread, which orders the write before the read: a call that dequeued it from that queue under `ep.lock`, whose release after the link it acquired, or one that claimed its slot record, whose AcqRel compare-and-swap reads the record's SeqCst publish whether or not it holds `ep.lock`; and only with an unpinned waker outside a fault delivery; a placement hint (§ Wake Protocol Invariants, "Target CPU selection"). |
+| **Reply prediction** | `serves_reply_recv` | The thread itself: written only by its own receive (`receive_on`), Relaxed, before the receive can link it on a recv queue or publish it in its CPU's parked-receiver slot, and cleared by every TCB construction. | Read Relaxed without a lock by `select_target_cpu`'s synchronous rule, on the wake of a call that claimed the thread, which orders the write before the read: a call or a fault delivery that dequeued it from that queue under `ep.lock`, whose release after the link it acquired, or one that claimed its slot record, whose AcqRel compare-and-swap reads the record's SeqCst publish whether or not it holds `ep.lock`; and only with an unpinned waker; a placement hint (§ Wake Protocol Invariants, "Target CPU selection"). |
 | **Registry** | `registry` (its `next` and `prev` links) | `THREAD_REGISTRY_LOCK` (§ Thread Registry): spliced in at construction and out at dealloc under it. | Every registry walk (the softlockup watchdog's, the object-teardown, hold, release and `IoPort` walks) reads the links only under that lock. |
 
 **`sched_lock` (`core/kernel/src/sched/thread.rs`).** A per-TCB IRQ-disabling ticket `Spinlock` (the
@@ -1785,8 +1785,8 @@ holds:
   recipient's preferred CPU being k (where it last ran beside an unpinned caller) does not return it
   there. A thread in a fault delivery is a waker like any other: its handler's reply wakes it as a
   caller's, a `SYS_IPC_REPLY_RECV`'s after its receive, and only a refused `FAULT_REPLY_REDIRECT`
-  wakes it inside the reply (`reply_to_fault`), with `WakeHint::WakerRuns`, as a plain reply wakes
-  its caller. The waker's `cpu_affinity` is read without a lock,
+  wakes it inside the reply (`reply_to_fault`), with `WakeHint::None`, as a failed transfer wakes
+  a caller (`deposit_transfer_failed_reply`). The waker's `cpu_affinity` is read without a lock,
   as a placement hint, as the woken
   thread's is; an affinity change racing the call misjudges one placement, which the pull bounds.
   The bit is the recipient's own prediction of how it replies, written by the thread itself
@@ -1806,8 +1806,7 @@ holds:
 **The waker that runs on.** A reply after which the server runs on passes `WakeHint::WakerRuns`:
 a `SYS_IPC_REPLY`, the reply of a `SYS_IPC_REPLY_RECV` whose receive did not park (it bound a
 queued caller, a try-once found none, its park was refused, or it failed), each of them to a
-fault-blocked thread as to a caller, and a refused `FAULT_REPLY_REDIRECT` (`reply_to_fault`), whose
-reply wakes the faulter before any receive. Its CPU k is busy whatever its
+fault-blocked thread as to a caller. Its CPU k is busy whatever its
 load reads. A reply whose caller's turn ran out during the request passes `WakeHint::None` instead
 (`turn::Returned::RanOut`), so the caller goes to the tail with a fresh turn
 ([scheduler.md](scheduler.md) § Time Slice Policy). A fair caller is passed on k (rule P), whatever

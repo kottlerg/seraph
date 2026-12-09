@@ -2116,24 +2116,22 @@ unsafe fn reply_to_fault(
         return result;
     }
     // A refused redirect: the syscall returns the error and wakes no one, so
-    // the faulter is woken here as a SYS_IPC_REPLY wakes its caller, with its
-    // turn given back, the handler running on.
+    // the faulter is woken here, with its turn given back, as a failed
+    // transfer wakes a SYS_IPC_CALL caller (`deposit_transfer_failed_reply`):
+    // with no hint, since the handler yields nowhere inside its reply's
+    // deposit, where SYS_IPC_REPLY_RECV still holds its endpoint's pin, and
+    // the faulter takes the unhandled outcome, whose placement matters to no
+    // receive.
     // SAFETY: caller pinned by the claim; server is the running thread.
-    let hint = match unsafe { crate::sched::turn::return_turn(server, caller) }
-    {
-        crate::sched::turn::Returned::RanOut => crate::sched::WakeHint::None,
-        crate::sched::turn::Returned::NotHeld | crate::sched::turn::Returned::InTime =>
-        {
-            crate::sched::WakeHint::WakerRuns
-        }
-    };
+    let _ = unsafe { crate::sched::turn::return_turn(server, caller) };
     // SAFETY: caller pinned by the claim, its deposit stamped, and this its
-    // only wake; server is the running thread. The handler does not yield
-    // here, inside its reply's deposit, where SYS_IPC_REPLY_RECV still holds
-    // its endpoint's pin: a faulter above the handler's rank preempts it at
-    // its return to user mode, and one at its rank waits for it to block or
-    // its slice to end, on this error path alone.
-    let _ = unsafe { wake_replied(caller, server, hint) };
+    // only wake; server is the running thread. A WakeHint::None wake never
+    // asks the server to yield.
+    let must_yield = unsafe { wake_replied(caller, server, crate::sched::WakeHint::None) };
+    debug_assert!(
+        !must_yield,
+        "a WakeHint::None reply wake asked the server to yield"
+    );
     result
 }
 

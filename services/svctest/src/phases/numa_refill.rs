@@ -27,16 +27,17 @@
 //! resident and at least seven in eight of them on frames that node holds.
 //! Seven in eight is a margin, not a bound the design derives: it fails a head
 //! that loses node-local backing, and it leaves room for two superpage windows
-//! of a region opened on the other node, each 32 chunks. The kernel gives a fault to a parked memmgr
-//! receive thread of the faulting CPU's node first, and that thread backs it in
+//! of a region opened on the other node, each 32 chunks. The kernel gives a
+//! fault to a parked memmgr receive thread of the faulting CPU's node first, and that thread backs it in
 //! its node order, but a call takes a queued receive thread (one whose CPU's
 //! parked-receiver table had no slot left for memmgr's endpoint) before any
 //! parked one, and a node whose threads are all busy has none parked: such a
 //! fault goes to a thread of any node and is backed in that thread's order
-//! (memmgr's `docs/memory-pool.md` § Per-CPU caches), and the faulter resumes on
-//! that thread's CPU, so its page lies on the node the faulter runs on. For the
-//! first whole superpage window of the region filled from every node, it requires every page resident and all of
-//! them on one node's frames: a fault on a reserved chunk takes its part of its
+//! (memmgr's `docs/memory-pool.md` § Per-CPU caches), and a faulter pinned
+//! to its CPU, as the fixture is in these rounds, resumes there, so no share of
+//! the pages is guaranteed. For the first whole superpage window of the region
+//! filled from every node, it requires every page resident and all of them on
+//! one node's frames: a fault on a reserved chunk takes its part of its
 //! window whatever node receives it, so the window lies whole on the node it
 //! was opened from (the same section). A node word past the node count is
 //! refused `INVALID_ARGUMENT`.
@@ -44,8 +45,9 @@
 //! The unpinned round checks that resume. The spinners keep the second CPU of
 //! each node busy, so a resume placed with no regard to the handler's CPU, its
 //! own CPU being busy with the handler, would go to the idle first CPU of the
-//! other node, and the pages would alternate between the nodes. The phase counts each chunk of the unpinned region against the node the
-//! fixture recorded for it, and requires every page resident and at least seven
+//! other node, and the pages would alternate between the nodes. The phase
+//! counts each chunk of the unpinned region against the node the fixture
+//! recorded for it, and requires every page resident and at least seven
 //! in eight on the recorded nodes; as above, seven in eight is a margin, not a
 //! derived bound.
 //!

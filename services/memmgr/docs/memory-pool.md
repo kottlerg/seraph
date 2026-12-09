@@ -734,9 +734,10 @@ carved from its own pool:
   array of slot indices in the thread's own state, so a draw from it finds its slot with no read or
   write of any other. A cached slot is off the free list and counts as allocated. In its turn's tail
   ([Receive loop](#receive-loop)), a thread whose cache holds fewer than `SLOT_CACHE_MARK` (6) slots
-  refills it from the free list, and so does one whose turn handled a request other than a fault
-  and whose cache holds fewer than `SLOT_CACHE_SLOTS` (12) ([Per-CPU caches](#per-cpu-caches),
-  Refill): at `NORMAL` the arena grows first when too few slots are free, and
+  refills it from the free list, and so does one whose turn handled a request other than a fault or
+  a grant and whose cache holds fewer than `SLOT_CACHE_SLOTS` (12); that turn also keeps a grant's
+  slots free beside the cache ([Per-CPU caches](#per-cpu-caches), Refill): at `NORMAL` the arena
+  grows first when too few slots are free, and
   at any other level the cache takes only the slots already free, so the pages a growth takes stay
   with the pool. The mark is the most a stream's window takes from the cache, `WINDOW_MAX` /
   `DEMAND_CHUNK_PAGES` + `SLOT_CACHE_LEVELS` (2 + 4): a leaf for each chunk of the window, and,
@@ -751,7 +752,7 @@ carved from its own pool:
   every other allocation sees the arena as full while that slot is still free,
   and the arena grows first. A run such a return cannot file, the reserve spent,
   is counted stranded (`FreePool::stranded_pages`), which `QUERY_POOL_STATUS` reports
-  ([ipc-interface.md](ipc-interface.md) § Label 6, `data[54]`).
+  ([ipc-interface.md](ipc-interface.md) § Label 6, `data[48]`).
 - When no slot outside the reserve is free, memmgr pulls one frame from the pool
   (contiguous, one page), maps it at the next arena page in its own address
   space, and carves it into free slots. When the pool itself is empty (the
@@ -936,28 +937,40 @@ both (§ Demand faults), so the faults of different processes record their runs 
 takes G exclusively. Each thread draws from and refills only its own slot cache, which no other
 thread reaches. The run's zeroing or copy and its map into the client, the kernel calls that are
 most of a fault's cost, run with G released, under the faulting process's stripe alone, the chunk
-pinned against eviction. `MAKE_PRIVATE` and
-`FILL_REGION` write and map their runs under G. A restore of an evicted chunk, for a fault, a
-`MAKE_RESIDENT` or a `SWAP_RESTORE`, holds G likewise (§ Eviction, States): for its admission,
-whose direct reclaim runs in the same section, the selection of its runs and their record on the
-chunk, which is then restoring, and, after their fill and map with G released, for its completion
-or its undo. The restoring state keeps eviction, a write-out and a second restore off the chunk,
-and its process's stripe keeps that process's other requests off it. A remap of an evicting or raw
-chunk, which maps the chunk's own runs back and fills nothing, holds G whole. `QUERY_POOL_STATUS`
-reports the contended takes of G and of the stripes and the spins they cost, and the restores and
-the time they held G, in `data[24]` to `data[29]` ([ipc-interface.md](ipc-interface.md) § Label 6),
-so a measurement shows what each lock costs. It reports every exclusive hold of G by kind too, in
-`data[31]` to `data[42]`: a fault's holds until its map, its hold after it, a cache refill's holds,
-and every other hold, and a fault's shared holds, until its map and after it, in `data[43]` to
-`data[48]`, with the shared takes that waited and their spins in `data[49]` and `data[50]`; each
-kind's count, and of a sample of them, one hold in 16 picked at random as it is
-taken, the count and the ticks of the holder's cycle counter they lasted, so a measurement shows
-which sections of the fault path hold G and for how long. Timing one hold in 16 costs the path a
-sixteenth of what timing each would: the two counter reads fall inside the hold, and at many CPUs
-G's holds are the path's serial part. Only a holder that excludes every other counts an exclusive
-hold, and each receive thread counts its shared holds in counters of its own reader slot, alone on
-their cache line, so the counts are written by one holder at a time and add no write that
-concurrent holders would contend for.
+pinned against eviction. `MAKE_PRIVATE` and `FILL_REGION` write and map their runs under G. A
+restore of an evicted chunk, for a fault, a `MAKE_RESIDENT` or a `SWAP_RESTORE`, holds G likewise (§
+Eviction, States): for its admission, whose direct reclaim runs in the same section, the selection
+of its runs and their record on the chunk, which is then restoring, and, after their fill and map
+with G released, for its completion or its undo. The restoring state keeps eviction, a write-out and
+a second restore off the chunk, and its process's stripe keeps that process's other requests off it.
+A remap of an evicting or raw chunk, which maps the chunk's own runs back and fills nothing, holds G
+whole. `QUERY_POOL_STATUS` reports the contended takes of G and of the stripes and the spins they
+cost, and the restores and the time they held G, in `data[24]` to `data[29]`
+([ipc-interface.md](ipc-interface.md) § Label 6), so a measurement shows what each lock costs. It
+reports every exclusive hold of G by kind too, in `data[31]` to `data[38]`: a fault's holds until
+its map, its hold after it, a cache refill's holds, and every other hold, and a fault's shared
+holds, until its map and after it, in `data[39]` to `data[42]`, with the shared takes that waited
+and their spins in `data[43]` and `data[44]`; each kind's count and the ticks of the holder's cycle
+counter its holds lasted, so a measurement shows which sections of the fault path hold G and for how
+long. Every hold is timed: the holder reads its CPU's cycle counter at the take and at the release
+(`hold_ticks`), `rdtsc` between fences on x86-64 and `csrr cycle` on riscv64
+(`shared/bench/src/arch/riscv64/mod.rs`). The riscv64 read is a plain CSR read the hart executes
+with no trap: the kernel grants it to U-mode in `scounteren.CY` (`USER_COUNTERS`,
+`core/kernel/src/arch/riscv64/interrupts.rs`), and the firmware grants it to S-mode in
+`mcounteren.CY`, which the kernel's own read of `cycle` needs too (`read_cycle`,
+`core/kernel/src/arch/riscv64/pmu.rs`). The two reads fall inside the hold, and at many CPUs G's
+holds are the path's serial part: with the count they cost a hold about 12 instructions on riscv64
+and about 22 on x86-64, read from the release build's code, where the sampled timing that preceded
+it cost about 15 on every hold for its pick alone; in cycles, an estimate not measured on hardware,
+a few on riscv64 and some 50 to 80 on x86-64, whose `rdtsc` between fences takes tens of cycles
+each, against holds of thousands of cycles on the fault path. Timing every hold is the design
+because it makes that cost the same on every hold: a sample, picked as holds are taken, would put a
+timed hold in some measured windows and not in others, so a one-CPU benchmark's instruction count
+would vary with which holds the pick fell on, and any pick that costs the same whether it times a
+hold or not reads the counter on every hold anyway. The means are then exact rather than a sample's.
+Only a holder that excludes every other counts an exclusive hold, and each receive thread counts its
+shared holds in counters of its own reader slot, alone on their cache line, so the counts are
+written by one holder at a time and add no write that concurrent holders would contend for.
 
 **A grant's zero.** `REQUEST_MEMORY_CAPS` (`handle_request_memory_caps`) selects its runs under
 G, admitted to the node it charges, and charges them to that node (`charge_in_flight`); then it
@@ -1054,35 +1067,44 @@ without one, and its faults take every run from the pool.
   `pool_total / (CACHE_POOL_SHARE * threads * DEMAND_CHUNK_PAGES)` runs, `CACHE_POOL_SHARE` being
   128 (`free_pool::cache_bound`), so all the caches together hold at most a 128th of the pool. A
   pool of fewer than 128 chunks for each receive thread caches nothing.
+- **Grant.** A `REQUEST_MEMORY_CAPS` for one contiguous demand chunk takes the first run of its
+  receiving thread's cache, as a fault does, once its charge is admitted, and selects from the pool
+  only when the cache is empty (`select_admitted`). A one-chunk grant then costs the same whatever
+  layout the pool's history left: no selection, no split of a wider run, no arena slot taken for a
+  remainder.
 - **Refill.** After the pressure step of a turn that ends at `NORMAL` (§ Receive loop), a thread
-  refills its cache when it holds fewer than half its bound, in a turn that served a fault or
-  received nothing, or fewer than its bound, in a turn that handled any other request
-  (`free_pool::CacheFill`). Faults are memmgr's latency path, and a request turn holds the exclusive
-  section for its request anyway, so refills are prepaid there: faults drawn from full caches take
-  half the bound before one of them pays for a refill, its run's selection from the pool included,
-  and a burst that draws no more pays for none. Faults with no other request between them still
-  refill below half the bound, each refill as large as the cache's room, so their refills are as
-  many as before. A turn that received nothing keeps the fault's mark, since a bounded wait's end,
-  which follows host time, sets when it runs. The reply goes first, alone, and the level is read
-  again past it, the refill made only at `NORMAL` still. Under G, one run of the cache's room leaves
-  the pool, counted as cached, the room halved until a run covers it; with G released, the run is
-  split into chunk runs; under G again, they are filed on the cache. The run comes from the thread's
-  CPU's NUMA node first: each thread computes once, when it starts to serve, the order of the node
-  classes it refills from (`free_pool::NodeOrder`), its CPU's node (`SystemInfoType::CpuNode`), then
-  every other node by its distance from that one (`NodeDistance`, the firmware's SLIT), the lower
-  index first among equals, then the none class. The room is halved down to one chunk in the
-  thread's own node before any other is tried; each other class is tried in order only when its
-  largest run holds a chunk, which one descent of its size tree reads, and then searched the same
-  way. So a refill makes at most one descent of a size tree for each class and the halving search of
-  one, and makes no kernel call to choose a node; on a machine of one node it is the halving search
-  alone. The run is at most what leaves the level at `NORMAL` (`free_pool::normal_room`): of the
-  free pages outside `promised`, the low threshold or one page above the growth floor, whichever is
-  more, stays selectable, so a refill takes no page a committed region is promised and none of the
-  growth floor. A run that covers the chunks from its first 64 KiB-aligned physical address is
-  preferred, when that room holds the pages below that address too: the refill then takes those
-  pages with it, splits them off first and returns them to the pool, so every chunk run it caches
-  starts at a 64 KiB-aligned address. A demand chunk of a 64 KiB-aligned region backed from the
-  cache is then congruent with its run, and on RISC-V the kernel maps it as one Svnapot group
+  refills its cache when it holds fewer than half its bound, in a turn that served a fault or a
+  grant or received nothing, or fewer than its bound, in a turn that handled any other request
+  (`free_pool::CacheFill`). Faults and grants are memmgr's latency paths, and another request's turn
+  holds the exclusive section for its request anyway, so refills are prepaid there: faults and
+  one-chunk grants drawn from full caches take half the bound before one of them pays for a refill,
+  its run's selection from the pool included, and a burst that draws no more pays for none. The same
+  turns prepay the arena's growth for a grant: they leave `GRANT_RUN_SLOTS` and a holder link free
+  beside the slot cache (`CacheFill::arena_headroom`), the slots a grant checks for before any run
+  leaves the pool, so a grant that follows one grows no arena page. Faults with no other request
+  between them still refill below half the bound, each refill as large as the cache's room, so their
+  refills are as many as before. A turn that received nothing keeps the fault's mark, since a
+  bounded wait's end, which follows host time, sets when it runs. The reply goes first, alone, and
+  the level is read again past it, the refill made only at `NORMAL` still. Under G, one run of the
+  cache's room leaves the pool, counted as cached, the room halved until a run covers it; with G
+  released, the run is split into chunk runs; under G again, they are filed on the cache. The run
+  comes from the thread's CPU's NUMA node first: each thread computes once, when it starts to serve,
+  the order of the node classes it refills from (`free_pool::NodeOrder`), its CPU's node
+  (`SystemInfoType::CpuNode`), then every other node by its distance from that one (`NodeDistance`,
+  the firmware's SLIT), the lower index first among equals, then the none class. The room is halved
+  down to one chunk in the thread's own node before any other is tried; each other class is tried in
+  order only when its largest run holds a chunk, which one descent of its size tree reads, and then
+  searched the same way. So a refill makes at most one descent of a size tree for each class and the
+  halving search of one, and makes no kernel call to choose a node; on a machine of one node it is
+  the halving search alone. The run is at most what leaves the level at `NORMAL`
+  (`free_pool::normal_room`): of the free pages outside `promised`, the low threshold or one page
+  above the growth floor, whichever is more, stays selectable, so a refill takes no page a committed
+  region is promised and none of the growth floor. A run that covers the chunks from its first 64
+  KiB-aligned physical address is preferred, when that room holds the pages below that address too:
+  the refill then takes those pages with it, splits them off first and returns them to the pool, so
+  every chunk run it caches starts at a 64 KiB-aligned address. A demand chunk of a 64 KiB-aligned
+  region backed from the cache is then congruent with its run, and on RISC-V the kernel maps it as
+  one Svnapot group
   ([core/kernel/docs/memory-internals.md](../../../core/kernel/docs/memory-internals.md) § NAPOT
   Contiguity (RISC-V)). A chunk backed from the pool, when the cache is empty, takes its run as
   `REQUIRE_CONTIGUOUS` selects it, 64 KiB-aligned as best fit carves a whole chunk, in the receiving
@@ -1219,11 +1241,11 @@ cannot hold the window's records or holds its record in a slot past the 32 bits 
 it in, the fault is backed as any other and the window stays as it was.
 
 **Accounting.** A reserved chunk's part of `W` is free: mapped nowhere, charged to no budget node,
-its pages counted in the pool's free pages (`QUERY_POOL_STATUS` `data[3]`) and, as `data[51]`, in
+its pages counted in the pool's free pages (`QUERY_POOL_STATUS` `data[3]`) and, as `data[45]`, in
 its reserved pages, and reachable by every selection, since a selection that comes up short releases
 reservations before it fails (below). The admissions and the pressure level read it as free, as they
 read a cached run, so a reservation moves no identity of [`ipc-interface.md`](ipc-interface.md) §
-Label 6. `data[52]` counts the windows reserved, and `data[53]` the windows filled: the take of a
+Label 6. `data[46]` counts the windows reserved, and `data[47]` the windows filled: the take of a
 window's last reserved chunk counts it when every chunk of the window is held on `W`, with one
 atomic add under either hold (`FreePool::count_window_filled`), so every chunk of such a window was
 backed from its one run.
@@ -1242,7 +1264,7 @@ arena page carved from the run's own first page, mapped once with no page-table 
 (`WindowCuts::map_arena_page`), and when that carve fails, through the reserve
 (`Ledger::file_last`). With the reserve spent too, a run that merges with no neighbour stays owned,
 counted in the pool's total and out of circulation, and its pages are counted stranded
-(`FreePool::stranded_pages`), which `QUERY_POOL_STATUS` reports as `data[54]`, a part of the
+(`FreePool::stranded_pages`), which `QUERY_POOL_STATUS` reports as `data[48]`, a part of the
 pages in no account ([ipc-interface.md](ipc-interface.md) § Label 6). It stays 0 while every run
 is filed, and svctest requires it 0 whenever a phase settles memory and at the end of its run.
 The kernel counts a Memory object's mappings per frame

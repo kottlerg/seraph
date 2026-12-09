@@ -10,7 +10,7 @@
 //!
 //! * the fixture's main region, filled at once at the level `NORMAL`, with at
 //!   least one window of it backed whole from one aligned run, which
-//!   `QUERY_POOL_STATUS` `data[53]` (windows filled) counts;
+//!   `QUERY_POOL_STATUS` `data[47]` (windows filled) counts;
 //! * with the hog holding the level at `LOW` and the fixture reading one page
 //!   of a window of that region throughout, at least one other chunk of that
 //!   window not present: the hot page does not keep its window's cold chunks
@@ -46,16 +46,16 @@ const PHASE: &str = "memmgr_superpage";
 /// Bytes of a window memmgr backs from one aligned run.
 const WINDOW_LEN: u64 = 2 * 1024 * 1024;
 /// The `QUERY_POOL_STATUS` reply word that counts the windows reserved.
-const WINDOWS_RESERVED_WORD: usize = 52;
+const WINDOWS_RESERVED_WORD: usize = 46;
 /// The `QUERY_POOL_STATUS` reply word that counts the windows backed whole.
-const WINDOWS_FILLED_WORD: usize = 53;
+const WINDOWS_FILLED_WORD: usize = 47;
 /// How long the phase waits, with the hog holding the level at `LOW` and the
 /// hot page read each tick, for memmgr to evict a cold chunk of the hot
 /// window. A test wait bound.
 const COLD_BOUND: Duration = Duration::from_secs(90);
 
 /// The windows memmgr has reserved and those it has backed whole so far,
-/// from one `QUERY_POOL_STATUS` (`data[52]`, `data[53]`).
+/// from one `QUERY_POOL_STATUS` (`data[46]`, `data[47]`).
 fn windows() -> (u64, u64)
 {
     let reply = memmgr_call(

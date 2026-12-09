@@ -346,10 +346,82 @@ fn charged_pages() -> Result<u64, String>
     memory_usage().map(|usage| usage.own)
 }
 
+/// The `QUERY_POOL_STATUS` data words a grant's window is checked by
+/// (services/memmgr/docs/ipc-interface.md § Label 6): memmgr's metadata
+/// bytes, its receive threads' cached bytes, and its cache refills' holds of
+/// its ledger lock.
+const METADATA_WORD: usize = 20;
+const CACHED_WORD: usize = 23;
+const REFILL_HOLDS_WORD: usize = 35;
+
+/// memmgr's counts a grant's window is checked by ([`METADATA_WORD`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct GrantCounts
+{
+    metadata: u64,
+    cached: u64,
+    refills: u64,
+}
+
+impl GrantCounts
+{
+    /// The counts now, from one `QUERY_POOL_STATUS`.
+    fn read() -> Result<Self, String>
+    {
+        let memmgr = startup_info().memmgr_endpoint;
+        let ipc_buf = std::os::seraph::current_ipc_buf();
+        let msg = ipc::IpcMessage::new(ipc::memmgr_labels::QUERY_POOL_STATUS);
+        // SAFETY: ipc_buf is this thread's registered IPC buffer page.
+        let reply = unsafe { ipc::ipc_call(memmgr, &msg, ipc_buf) }
+            .map_err(|e| format!("QUERY_POOL_STATUS: err={e}"))?;
+        if reply.label != ipc::memmgr_errors::SUCCESS || reply.word_count() <= REFILL_HOLDS_WORD
+        {
+            return Err(format!(
+                "QUERY_POOL_STATUS: label={:#x} words={}",
+                reply.label,
+                reply.word_count()
+            ));
+        }
+        Ok(Self {
+            metadata: reply.word(METADATA_WORD),
+            cached: reply.word(CACHED_WORD),
+            refills: reply.word(REFILL_HOLDS_WORD),
+        })
+    }
+
+    /// Fails unless a window that ran from `self` to `after` took its chunk
+    /// from the receive thread's run cache, refilled no cache and grew no
+    /// metadata: at one CPU each such grant costs the same, whatever layout
+    /// the pool's history left (services/memmgr/docs/memory-pool.md
+    /// § Per-CPU caches).
+    fn check_window(self, after: Self, chunk: u64) -> Outcome
+    {
+        let chunk_bytes = CHUNK_PAGES.saturating_mul(PAGE_SIZE);
+        let refills = after.refills.wrapping_sub(self.refills);
+        let drawn = self.cached.wrapping_sub(after.cached);
+        if refills == 0 && drawn == chunk_bytes && after.metadata == self.metadata
+        {
+            return Ok(());
+        }
+        Err(format!(
+            "path=grant: chunk {chunk}: the timed window held {refills} refill holds, drew {drawn} cached bytes of {chunk_bytes}, and moved memmgr's metadata from {} to {} bytes",
+            self.metadata, after.metadata
+        ))
+    }
+}
+
 /// The grant path: `REQUEST_MEMORY_CAPS` for one chunk's pages with
 /// `REQUIRE_CONTIGUOUS`, the cap's map into a reservation with
 /// `mem_map_funded`, which funds page tables when the map is refused for want
 /// of them, and the first store into it, which then faults on nothing.
+///
+/// Before each window ubench reads memmgr's pool status twice, outside the
+/// counter reads: the first read's turn fills memmgr's caches and prepays its
+/// arena's growth for a grant, after its reply, and the second, which finds
+/// nothing to refill, is the window's baseline; a third read follows the
+/// window. At one CPU memmgr's one receive thread serves the grant, so a
+/// window that refilled a cache, grew the metadata or did not draw its chunk
+/// from the run cache fails the row ([`GrantCounts::check_window`]).
 ///
 /// The granted chunks stay mapped until ubench exits, when memmgr reclaims
 /// them with the process.
@@ -363,6 +435,8 @@ fn fill_by_grant(counters: &Counters, cpus: u32) -> Outcome
     for chunk in 0..TOTAL_CHUNKS
     {
         let va = chunk_va(base, chunk);
+        let _prepay = GrantCounts::read()?;
+        let before = GrantCounts::read()?;
         let start = counters.read();
         let cap = request_contiguous(info.memmgr_endpoint, CHUNK_PAGES)
             .ok_or_else(|| format!("path=grant: chunk {chunk}: memmgr granted no chunk"))?;
@@ -376,8 +450,13 @@ fn fill_by_grant(counters: &Counters, cpus: u32) -> Outcome
         // reservation and holds no Rust object.
         unsafe { core::ptr::write_volatile(va as *mut u64, 1) };
         let cycles = counters.read().since(&start).cycles;
+        let after = GrantCounts::read()?;
         if chunk >= WARMUP_CHUNKS
         {
+            if cpus == 1
+            {
+                before.check_window(after, chunk)?;
+            }
             samples.push(cycles);
         }
     }

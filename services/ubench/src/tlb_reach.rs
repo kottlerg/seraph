@@ -106,11 +106,11 @@ const WINDOWS_WHOLE_KEY: &str = "windows_whole";
 
 /// The `QUERY_POOL_STATUS` data word of the superpage windows memmgr has
 /// reserved (`memmgr_labels::QUERY_POOL_STATUS`).
-const WINDOWS_RESERVED_WORD: usize = 52;
+const WINDOWS_RESERVED_WORD: usize = 46;
 
 /// The `QUERY_POOL_STATUS` data word of the windows a fault took the last
 /// reserved chunk of, each then backed whole.
-const WINDOWS_WHOLE_WORD: usize = 53;
+const WINDOWS_WHOLE_WORD: usize = 47;
 
 // The windows run whole laps of the cycle, so the chase ends where it began,
 // which the case checks.

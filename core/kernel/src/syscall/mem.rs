@@ -2158,19 +2158,25 @@ fn read_lock_order<T>(a: (usize, T), b: (usize, T)) -> (T, Option<T>)
 /// later batch that fails also ends the entry at the pages stored so far, and
 /// the next entry, starting at that batch, reports the error.
 ///
-/// `store(done, dst, len)` stores the batch from page `done` of the range,
-/// as [`store_batch`] gives its store `dst` and `len`.
+/// `prepare(done, pages)` runs first for the batch of `pages` pages from page
+/// `done` of the range, with no lock held, before [`store_batch`] takes the
+/// object's read lock: what a batch must do under a lock that no Memory
+/// object's lock may hold (the caller's `pt_lock`, which `SYS_MEMORY_WRITE`'s
+/// source walk takes) goes there. `store(done, dst, len, prepared)` then
+/// stores the batch, as [`store_batch`] gives its store `dst` and `len`, with
+/// what `prepare` returned; a batch that [`store_batch`] refuses drops it.
 ///
 /// # Errors
 /// `InvalidArgument` (`page_count` zero, or the range overflows or lies past
 /// the region's end), `InvalidCapability`, `InsufficientRights` (the cap
 /// lacks Map or Write), and the error of a first batch that stored nothing.
 #[cfg(not(test))]
-fn store_pages<E: From<SyscallError>>(
+fn store_pages<E: From<SyscallError>, P>(
     memory_idx: u64,
     offset_pages: usize,
     page_count: usize,
-    mut store: impl FnMut(usize, *mut u8, usize) -> Result<(), BatchFailure<E>>,
+    mut prepare: impl FnMut(usize, usize) -> P,
+    mut store: impl FnMut(usize, *mut u8, usize, P) -> Result<(), BatchFailure<E>>,
 ) -> Result<Pieces, E>
 {
     use crate::cap::slot::MemRights;
@@ -2199,6 +2205,7 @@ fn store_pages<E: From<SyscallError>>(
         // `done` plus `offset_pages` passed the checks above, so the sum
         // does not saturate.
         let first = offset_pages.saturating_add(done);
+        let prepared = prepare(done, pages);
         // SAFETY: caller_cspace is the caller's CSpace, validated above;
         // target.get() is the object target.pin pins; no lock is held.
         unsafe {
@@ -2209,7 +2216,7 @@ fn store_pages<E: From<SyscallError>>(
                 target.get(),
                 first,
                 pages,
-                |dst, len| store(done, dst, len),
+                |dst, len| store(done, dst, len, prepared),
             )
         }
     };
@@ -2338,12 +2345,18 @@ pub fn sys_memory_zero(tf: UserFrame) -> Result<Progress, SyscallError>
 {
     let offset_pages = tf.arg(1) as usize;
     let page_count = tf.arg(2) as usize;
-    let end = store_pages::<SyscallError>(tf.arg(0), offset_pages, page_count, |_, dst, len| {
-        // SAFETY: dst is valid for len bytes of writes and holds no kernel
-        // object while the batch stores (store_batch's contract).
-        unsafe { core::ptr::write_bytes(dst, 0, len) };
-        Ok(())
-    })?;
+    let end = store_pages::<SyscallError, ()>(
+        tf.arg(0),
+        offset_pages,
+        page_count,
+        |_, _| (),
+        |_, dst, len, ()| {
+            // SAFETY: dst is valid for len bytes of writes and holds no kernel
+            // object while the batch stores (store_batch's contract).
+            unsafe { core::ptr::write_bytes(dst, 0, len) };
+            Ok(())
+        },
+    )?;
     Ok(match end
     {
         Pieces::Done => Progress::Done,
@@ -2403,12 +2416,13 @@ fn copy_rest(
 /// source outside the user range, or not page-aligned, stores nothing. The
 /// batches and the end of an entry are [`store_pages`]'s; a stopped entry is
 /// continued with `offset_pages`, `page_count` and `src_va` advanced past
-/// the pages it wrote. Each batch translates its source pages through the
-/// caller's page tables and pins their frames under the caller's `pt_lock`
-/// ([`AddressSpace::pin_source_frames`]), then releases the lock and copies
-/// the pinned frames, in ascending order, from the direct map into the
-/// destination's, so no user access runs in the batch and no device memory is
-/// read. A source page that stops the walk ends the entry at the whole pages
+/// the pages it wrote. Each batch first translates its source pages through
+/// the caller's page tables and pins their frames under the caller's
+/// `pt_lock` ([`AddressSpace::pin_source_frames`]), with no lock of the
+/// destination held, so no `pt_lock` is ever taken under a Memory object's
+/// lock; then, under the destination's read lock, it copies the pinned frames,
+/// in ascending order, from the direct map into the destination's, so no user
+/// access runs in the batch and no device memory is read. A source page that stops the walk ends the entry at the whole pages
 /// stored before it when the entry stored at least one, so that the next entry
 /// meets it as its first page. On an entry's first page, a page no leaf maps
 /// readable is the restartable copy's fault at that page
@@ -2456,38 +2470,54 @@ pub fn sys_memory_write(tf: UserFrame) -> Result<Progress, crate::uaccess::Resta
     // stays allocated while its thread runs in it, for the whole call.
     let aspace = unsafe { &*aspace_ptr };
 
-    let end = store_pages(memory_idx, offset_pages, page_count, |done, dst, len| {
-        // Page `done` of the source: inside the checked range, so neither the
-        // product nor the sum wraps.
-        let src = src_base.wrapping_add((done as u64).wrapping_mul(PAGE_SIZE as u64));
-        let pages = len / PAGE_SIZE;
+    // Page `done` of the source: inside the checked range, so neither the
+    // product nor the sum wraps.
+    let source = |done: usize| src_base.wrapping_add((done as u64).wrapping_mul(PAGE_SIZE as u64));
+    let pin = |done: usize, pages: usize| {
         let mut pins = SourcePins::new();
         // SAFETY: aspace stays allocated for the call (above); [src, src +
-        // len) lies in its user half (checked above); this batch holds the
-        // destination's read lock and pins, no pt_lock, and no lock a
-        // shootdown IPI's handler takes; the pin closure takes no lock.
-        let walked = unsafe { aspace.pin_source_frames(src, pages, |phys| pins.push(phys)) };
-        for (index, &phys) in pins.frames().iter().enumerate()
-        {
-            // Page `index` of the batch: below `pages`, so the offset stays in
-            // the destination span.
-            let to = dst.wrapping_add(index.wrapping_mul(PAGE_SIZE));
-            let from = crate::mm::paging::phys_to_virt(phys) as *const u8;
-            // SAFETY: `from` is the direct-map alias of a write-back frame
-            // below the top of RAM (memory_write_source_check), which the
-            // direct map covers and the pin keeps from being carved or
-            // freed until it drops (pin_source_frames); `to` is
-            // PAGE_SIZE writable bytes of the destination span (store_batch's
-            // contract). The two are the same frame or share no byte, both
-            // being whole frames, and `ptr::copy` admits the first.
-            unsafe { core::ptr::copy(from, to, PAGE_SIZE) };
-        }
-        drop(pins);
-        walked.map_err(|(stored, stop)| BatchFailure {
-            stored,
-            error: source_stop_error(stop, src, stored),
-        })
-    })?;
+        // pages pages) lies in its user half (checked above); the batch holds
+        // no lock yet (store_pages runs this before store_batch), so no
+        // pt_lock and no lock a shootdown IPI's handler takes, and no Memory
+        // object's lock, under which no pt_lock is taken; the pin closure
+        // takes no lock.
+        let walked =
+            unsafe { aspace.pin_source_frames(source(done), pages, |phys| pins.push(phys)) };
+        (pins, walked)
+    };
+    let end = store_pages(
+        memory_idx,
+        offset_pages,
+        page_count,
+        pin,
+        |done, dst, len, (pins, walked)| {
+            let src = source(done);
+            // At most the span's pages: the span store_batch gives is the
+            // batch's, which the pins were taken for, and a span clamped as
+            // data is written no further than its length.
+            let pages = len / PAGE_SIZE;
+            for (index, &phys) in pins.frames().iter().take(pages).enumerate()
+            {
+                // Page `index` of the batch: below `pages`, so the offset stays in
+                // the destination span.
+                let to = dst.wrapping_add(index.wrapping_mul(PAGE_SIZE));
+                let from = crate::mm::paging::phys_to_virt(phys) as *const u8;
+                // SAFETY: `from` is the direct-map alias of a write-back frame
+                // below the top of RAM (memory_write_source_check), which the
+                // direct map covers and the pin keeps from being carved or
+                // freed until it drops (pin_source_frames); `to` is
+                // PAGE_SIZE writable bytes of the destination span (store_batch's
+                // contract). The two are the same frame or share no byte, both
+                // being whole frames, and `ptr::copy` admits the first.
+                unsafe { core::ptr::copy(from, to, PAGE_SIZE) };
+            }
+            drop(pins);
+            walked.map_err(|(stored, stop)| BatchFailure {
+                stored,
+                error: source_stop_error(stop, src, stored),
+            })
+        },
+    )?;
     Ok(match end
     {
         Pieces::Done => Progress::Done,
@@ -2601,9 +2631,9 @@ impl Drop for SourcePins
 /// time, as through any writable mapping of them: that is the holder's own
 /// memory, which no kernel invariant reads. `store` runs with the read lock
 /// and the pins held and interrupts masked; it MUST NOT block, and takes no
-/// lock but the caller's own `pt_lock`, inside the read lock. No path takes a
-/// Memory object's lock while it holds a `pt_lock`, so that nesting closes no
-/// cycle.
+/// lock: a `pt_lock` holder may wait for a shootdown's acknowledgement from a
+/// CPU spinning, interrupts masked, for this object's write lock, which waits
+/// for this read lock.
 ///
 /// # Errors
 /// From the checks, with nothing stored: `InvalidArgument` (the batch lies
@@ -2932,6 +2962,46 @@ mod tests
         zero_rest,
     };
     use crate::cap::slot::{MemRights, Rights};
+
+    // Defect caught: SYS_MEMORY_WRITE walked and pinned its source under the
+    // caller's pt_lock inside the store, under the destination's read lock,
+    // so a pt_lock holder waiting for a shootdown's acknowledgement from a CPU
+    // spinning, interrupts masked, for that object's write lock (a split or a
+    // merge), which waited for the read lock, closed a cycle. The walk runs
+    // only in the kernel, so where it runs is read from the source: in the
+    // batch's prepare step, which store_pages calls before store_batch takes
+    // the read lock, and not in its store.
+    #[test]
+    fn memory_write_pins_its_source_before_the_destinations_lock()
+    {
+        let src = include_str!("mem.rs");
+        let start = src
+            .find("pub fn sys_memory_write(")
+            .expect("sys_memory_write is defined");
+        let body = &src[start..];
+        let body = &body[..body.find("\n}\n").expect("sys_memory_write ends")];
+        let walk = body
+            .find("pin_source_frames(")
+            .expect("the source walk is in sys_memory_write");
+        assert_eq!(body.matches("pin_source_frames(").count(), 1);
+        let call = body.find("store_pages(").expect("store_pages is called");
+        assert!(
+            walk < call,
+            "the walk is the prepare closure's, defined before the call"
+        );
+
+        let start = src.find("fn store_pages<").expect("store_pages is defined");
+        let body = &src[start..];
+        let body = &body[..body.find("\n}\n").expect("store_pages ends")];
+        let prepare = body
+            .find("prepare(done, pages)")
+            .expect("store_pages prepares");
+        let batch = body.find("store_batch(").expect("store_pages stores");
+        assert!(
+            prepare < batch,
+            "the prepare step runs before the read lock"
+        );
+    }
     use syscall::SyscallError;
 
     // Defect caught: a prot bit the kernel does not know taken silently, so a

@@ -1063,13 +1063,13 @@ fn memmgr_cspace_used() -> u64
 /// zero and the poll times out. memmgr counts a donated page on ownership,
 /// not on free-pool residency, so a run parked by a full pool still closes
 /// the identity. Registered last, the phase also requires that memmgr
-/// stranded no run in any phase before it (`QUERY_POOL_STATUS` `data[54]`):
+/// stranded no run in any phase before it (`QUERY_POOL_STATUS` `data[48]`):
 /// a run it could not file, its arena's reserve spent, stays out of
 /// circulation for good.
 pub fn ram_accounted_identity_phase(_: &Caps)
 {
     /// The `QUERY_POOL_STATUS` reply word of the pages memmgr stranded.
-    const STRANDED_WORD: usize = 54;
+    const STRANDED_WORD: usize = 48;
     // A test wait bound: it limits only how long the phase polls before it
     // fails.
     const MAX_POLL: u32 = 4096;
@@ -1098,7 +1098,7 @@ pub fn ram_accounted_identity_phase(_: &Caps)
             assert_eq!(
                 stranded, 0,
                 "ram_accounted_identity FAILED: memmgr stranded {stranded} bytes, runs it could \
-                 not file with its arena's reserve spent (QUERY_POOL_STATUS data[54])"
+                 not file with its arena's reserve spent (QUERY_POOL_STATUS data[48])"
             );
             std::os::seraph::log!(
                 "ram_accounted_identity: system_ram={system_ram} kernel_reserved={kernel_reserved} \

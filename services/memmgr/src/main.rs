@@ -470,8 +470,8 @@ enum HoldKind
 /// The kinds of [`HoldKind`].
 const HOLD_KINDS: usize = 4;
 
-/// The exclusive holds of G by kind, and of a sample of them their
-/// cycle-counter ticks ([`hold_ticks`]), reported in `QUERY_POOL_STATUS`
+/// The exclusive holds of G by kind and their cycle-counter ticks
+/// ([`hold_ticks`]), reported in `QUERY_POOL_STATUS`
 /// (services/memmgr/docs/ipc-interface.md § Label 6), so a measurement shows
 /// which sections of the fault path hold G and for how long
 /// (services/memmgr/docs/memory-pool.md § Concurrency). Every hold that
@@ -495,15 +495,8 @@ struct Held
 {
     guard: SpinWriteGuard<'static, MemLedger>,
     kind: HoldKind,
-    /// [`hold_ticks`] at the take, when the hold is one [`HOLDS`] times.
-    taken: Option<u64>,
-}
-
-/// The start of a hold of G just taken: [`hold_ticks`] when [`HOLDS`]
-/// picks the hold to time, else none.
-fn hold_start() -> Option<u64>
-{
-    HOLDS.sample().then(hold_ticks)
+    /// [`hold_ticks`] at the take.
+    taken: u64,
 }
 
 impl Held
@@ -511,10 +504,7 @@ impl Held
     /// Count the hold of G that ends now ([`HOLDS`]).
     fn count_hold(&self)
     {
-        HOLDS.count(
-            self.kind as usize,
-            self.taken.map(|taken| (taken, hold_ticks())),
-        );
+        HOLDS.count(self.kind as usize, self.taken, hold_ticks());
     }
 
     /// Count the hold this guard is in, and every later one, as `kind`.
@@ -559,7 +549,7 @@ fn lock_ledger() -> Held
     let mut held = Held {
         guard,
         kind: HoldKind::Other,
-        taken: hold_start(),
+        taken: hold_ticks(),
     };
     begin_section(&mut held);
     held
@@ -626,18 +616,15 @@ struct SharedHeld
     /// The holder's reader slot ([`reader_slot`]).
     slot: usize,
     kind: HoldKind,
-    /// [`hold_ticks`] at the take, when the hold is one its slot's
-    /// [`SharedHolds`] times.
-    taken: Option<u64>,
+    /// [`hold_ticks`] at the take.
+    taken: u64,
 }
 
 /// Take G shared, for a hold of kind `kind`, marking reader slot `slot`.
 fn read_ledger(slot: usize, kind: HoldKind) -> SharedHeld
 {
     let guard = LEDGER.read(slot);
-    let taken = SHARED_HOLDS
-        .get(slot)
-        .and_then(|holds| holds.0.sample().then(hold_ticks));
+    let taken = hold_ticks();
     SharedHeld {
         guard,
         slot,
@@ -663,10 +650,7 @@ impl Drop for SharedHeld
     {
         if let Some(holds) = SHARED_HOLDS.get(self.slot)
         {
-            holds.0.count(
-                self.kind as usize,
-                self.taken.map(|taken| (taken, hold_ticks())),
-            );
+            holds.0.count(self.kind as usize, self.taken, hold_ticks());
         }
     }
 }
@@ -705,7 +689,7 @@ fn release_for<R>(held: &mut Held, f: impl FnOnce() -> R) -> R
     signal_limits(held);
     held.count_hold();
     let r = held.guard.unlocked(f);
-    held.taken = hold_start();
+    held.taken = hold_ticks();
     begin_section(held);
     r
 }
@@ -2163,13 +2147,19 @@ fn pop_frames(l: &mut MemLedger, rec: NodeIdx, n: usize)
 /// before any run leaves the pool: a charge over a max fails `LIMIT`,
 /// whatever part of it the pool could serve; one that would take the growth
 /// floor fails as exhaustion, with the out-of-memory code of the fit, as a
-/// failed selection does.
+/// failed selection does. A contiguous grant of one demand chunk takes the
+/// first run of the receiving thread's cache `cache` when that run starts
+/// at a 64 KiB-aligned address, as a demand fault takes it, with no
+/// selection or split, so its cost follows no layout the pool's history left
+/// and it is carved as aligned as a selection would carve it
+/// (services/memmgr/docs/memory-pool.md § Per-CPU caches).
 fn select_admitted(
     l: &mut MemLedger,
     rec: NodeIdx,
     charge: NodeIdx,
     want_pages: u32,
     flags: u32,
+    cache: NodeIdx,
 ) -> Result<Grant, u64>
 {
     let fit = if flags & memmgr_labels::REQUIRE_CONTIGUOUS == 0
@@ -2190,7 +2180,24 @@ fn select_admitted(
     };
     match admitted
     {
-        Ok(()) => select(l, want_pages, fit),
+        Ok(()) =>
+        {
+            if fit == Fit::Contiguous
+                && want_pages == DEMAND_CHUNK_PAGES
+                && l.pool
+                    .cache_first(&l.arena, cache)
+                    .is_some_and(|(run, _)| run.phys_base.is_multiple_of(CHUNK_BYTES))
+                && let Some(run) = l.pool.cache_pop(&mut l.arena, cache)
+            {
+                let mut grant = Grant {
+                    entries: [(0, 0, 0); MAX_GRANT_RUNS],
+                    count: 1,
+                };
+                grant.entries[0] = (run.cap_slot, want_pages, run.phys_base);
+                return Ok(grant);
+            }
+            select(l, want_pages, fit)
+        }
         Err(ChargeError::Limit) => Err(memmgr_errors::LIMIT),
         Err(ChargeError::Reserve) => Err(match fit
         {
@@ -2296,7 +2303,7 @@ fn handle_request_memory_caps(
         return;
     }
 
-    let grant = match select_admitted(l, rec, charge, want_pages, flags)
+    let grant = match select_admitted(l, rec, charge, want_pages, flags, answer.cache)
     {
         Ok(g) => g,
         Err(memmgr_errors::LIMIT) =>
@@ -3000,22 +3007,16 @@ fn handle_query_pool_status(l: &mut MemLedger, answer: &mut Answer, boot: &InitB
         l.lent_pages().saturating_mul(PAGE_SIZE),
         take.0,
         take.1,
-        take.2,
         end.0,
         end.1,
-        end.2,
         refill.0,
         refill.1,
-        refill.2,
         other.0,
         other.1,
-        other.2,
         shared_take.0,
         shared_take.1,
-        shared_take.2,
         shared_end.0,
         shared_end.1,
-        shared_end.2,
         shared_waits.0,
         shared_waits.1,
         l.pool.reserved_pages().saturating_mul(PAGE_SIZE),
@@ -3029,18 +3030,14 @@ fn handle_query_pool_status(l: &mut MemLedger, answer: &mut Answer, boot: &InitB
     answer.set(reply);
 }
 
-/// The shared holds of G of kind `kind` counted so far, the timed holds of
-/// them, and the timed holds' ticks, summed over the reader slots
-/// ([`SHARED_HOLDS`]); each count wraps, as its slot's does.
-fn shared_holds(kind: usize) -> (u64, u64, u64)
+/// The shared holds of G of kind `kind` counted so far and the ticks they
+/// lasted, summed over the reader slots ([`SHARED_HOLDS`]); each count
+/// wraps, as its slot's does.
+fn shared_holds(kind: usize) -> (u64, u64)
 {
-    SHARED_HOLDS.iter().fold((0, 0, 0), |sum, holds| {
-        let (count, timed, ticks) = holds.0.read(kind);
-        (
-            sum.0.wrapping_add(count),
-            sum.1.wrapping_add(timed),
-            sum.2.wrapping_add(ticks),
-        )
+    SHARED_HOLDS.iter().fold((0, 0), |sum, holds| {
+        let (count, ticks) = holds.0.read(kind);
+        (sum.0.wrapping_add(count), sum.1.wrapping_add(ticks))
     })
 }
 
@@ -8650,22 +8647,35 @@ fn refill_due(l: &MemLedger, cache: NodeIdx, fill: CacheFill) -> Option<u32>
 }
 
 /// Refill this thread's cache of free arena slots when it holds fewer than
-/// `fill`'s slots (`CacheFill::slots`), [`SLOT_CACHE_MARK`] on the fault path
-/// and [`SLOT_CACHE_SLOTS`] on a request turn
-/// (services/memmgr/docs/memory-pool.md § Metadata Arena): the cache takes free slots outside the arena's reserve
-/// (`free_pool::Arena::fill_cache`). At NORMAL, when too few are free, the
-/// arena grows first ([`ensure_slots`]), after the reply goes alone
-/// ([`Answer::flush`]); at any other level the cache takes only the slots
-/// already free, so the pages a growth takes stay with the pool.
+/// `fill`'s slots (`CacheFill::slots`), [`SLOT_CACHE_MARK`] on the fault and
+/// grant paths and [`SLOT_CACHE_SLOTS`] on another request's turn
+/// (services/memmgr/docs/memory-pool.md § Metadata Arena): the cache takes
+/// free slots outside the arena's reserve (`free_pool::Arena::fill_cache`).
+/// Another request's turn also leaves `CacheFill::arena_headroom` slots free
+/// beside the cache, those the next grant checks for. At NORMAL, when too few
+/// are free, the arena grows first ([`ensure_slots`]), after the reply goes
+/// alone ([`Answer::flush`]); at any other level the cache takes only the
+/// slots already free, so the pages a growth takes stay with the pool.
 fn refill_slots(held: &mut Held, answer: &mut Answer, fill: CacheFill)
 {
     let have = answer.slots.len();
-    if have >= fill.slots()
+    let want = if have < fill.slots()
+    {
+        SLOT_CACHE_SLOTS.saturating_sub(have)
+    }
+    else
+    {
+        0
+    };
+    // The slots the arena keeps free beside the cache: on the turn of a
+    // request other than a fault or a grant, those the next grant checks
+    // for, so its growth is paid there.
+    let need = want.saturating_add(fill.arena_headroom());
+    if need == 0
     {
         return;
     }
-    let want = SLOT_CACHE_SLOTS.saturating_sub(have);
-    if held.arena.available() < want && current_pressure() == PressureLevel::Normal
+    if held.arena.available() < need && current_pressure() == PressureLevel::Normal
     {
         answer.flush(held);
         // The flush released G: another thread may have moved the level off
@@ -8673,10 +8683,13 @@ fn refill_slots(held: &mut Held, answer: &mut Answer, fill: CacheFill)
         // the cache still takes.
         if current_pressure() == PressureLevel::Normal
         {
-            let _ = ensure_slots(held, want);
+            let _ = ensure_slots(held, need);
         }
     }
-    held.arena.fill_cache(&mut answer.slots);
+    if want != 0
+    {
+        held.arena.fill_cache(&mut answer.slots);
+    }
 }
 
 /// A receive thread other than the main one: register its IPC buffer page,
@@ -8868,12 +8881,14 @@ fn exclusive_turn(
     signal_pressure(&mut held, answer);
     // After the pressure step, which drains the caches when the level
     // left NORMAL, so a refill starts only at NORMAL. A turn that handled a
-    // request other than a fault holds G exclusively for it anyway and fills
-    // both caches; a fault's turn, and one that received nothing, whose
-    // timing a wait's end sets, refills only a cache below its mark, so faults
-    // drawn from full caches take half a run cache's bound before one refills
+    // request other than a fault or a grant holds G exclusively for it anyway
+    // and fills both caches, with the arena's headroom for a grant; a fault's
+    // turn, a grant's, whose one-chunk grant draws from the run cache, and one
+    // that received nothing, whose timing a wait's end sets, refill only a
+    // cache below its mark, so faults and grants drawn from full caches take
+    // half a run cache's bound before one refills
     // (services/memmgr/docs/memory-pool.md § Per-CPU caches).
-    let fill = if matches!(turn, Turn::Request(req) if req.label != syscall_abi::FAULT_LABEL)
+    let fill = if matches!(turn, Turn::Request(req) if !draws_from_caches(req))
     {
         CacheFill::Full
     }
@@ -8884,6 +8899,15 @@ fn exclusive_turn(
     refill_cache(&mut held, answer, fill);
     refill_slots(&mut held, answer, fill);
     held
+}
+
+/// Whether `req` is a demand fault or a grant (`REQUEST_MEMORY_CAPS`): the
+/// requests whose turns draw from the receiving thread's caches, and so
+/// refill them only below their marks ([`exclusive_turn`]).
+fn draws_from_caches(req: &IpcMessage) -> bool
+{
+    req.label == syscall_abi::FAULT_LABEL
+        || req.label & 0xFFFF == memmgr_labels::REQUEST_MEMORY_CAPS
 }
 
 /// The key of the stripe a request takes ([`STRIPES`]): the process it acts

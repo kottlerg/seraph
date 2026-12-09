@@ -4,8 +4,8 @@
 // services/memmgr/free-pool/src/lib.rs
 
 //! Pure bookkeeping logic for memmgr: the metadata arena, the free pool, the
-//! deferred list of reclaimed frames not yet pooled, the process and grant
-//! indexes, the budget nodes processes are charged to, the chunk table of each
+//! deferred list of reclaimed frames not yet pooled, the process index, the
+//! per-record grant trees, the budget nodes processes are charged to, the chunk table of each
 //! demand region, the commitment bounds of a committed region, the
 //! memory-pressure levels, the demand-region interval arithmetic and protection
 //! check, the window of pages a demand fault backs, the chunks a `FILL_REGION`

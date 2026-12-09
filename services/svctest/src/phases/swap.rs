@@ -313,7 +313,7 @@ pub(super) struct Pool
     /// `data[23]`: the free pages memmgr's receive threads hold cached,
     /// which `free` counts.
     pub(super) cached: u64,
-    /// `data[54]`: the pages of the runs memmgr could not file, out of
+    /// `data[48]`: the pages of the runs memmgr could not file, out of
     /// circulation for good, a part of the pages in no account.
     stranded: u64,
 }
@@ -460,7 +460,7 @@ pub(super) fn pool() -> Pool
         metadata: reply.word(20),
         held: reply.word(21),
         cached: reply.word(23),
-        stranded: reply.word(54),
+        stranded: reply.word(48),
     }
 }
 
@@ -1907,7 +1907,7 @@ pub(super) fn settle(phase: &str, baseline: Option<&Baseline>) -> u64
         assert_eq!(
             status.stranded, 0,
             "{phase}: memmgr stranded {} bytes, runs it could not file with its arena's reserve \
-             spent (QUERY_POOL_STATUS data[54]), out of circulation for good",
+             spent (QUERY_POOL_STATUS data[48]), out of circulation for good",
             status.stranded
         );
         let unaccounted = status.unaccounted();

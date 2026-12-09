@@ -306,24 +306,23 @@ pub const DONATE_MEMORY_CAPS: u64 = 5;
 ///   committed draws leave was short of `data[6]`. The growth floor
 ///   (`data[11]`) counts them; the committed draws' floor (`data[16]`) does
 ///   not, and their restores are committed draws.
-/// * `data[31]` to `data[42]` — the exclusive holds of memmgr's ledger
-///   lock by kind, three words each: the kind's holds, the holds of them
-///   memmgr timed (one in 16, picked at random), and the ticks of the
-///   holder's cycle counter the timed holds lasted; the kinds are a demand
-///   fault's holds until its map, its hold after it, a cache refill's holds,
-///   and every other hold. Counts that only move up.
-/// * `data[43]` to `data[48]` — the shared holds of memmgr's ledger lock by
-///   kind, three words each as above: a demand fault's shared hold until its
-///   map, and its shared hold after it. `data[49]`, `data[50]` — the shared
+/// * `data[31]` to `data[38]` — the exclusive holds of memmgr's ledger
+///   lock by kind, two words each: the kind's holds and the ticks of the
+///   holder's cycle counter they lasted, memmgr timing every hold; the kinds
+///   are a demand fault's holds until its map, its hold after it, a cache
+///   refill's holds, and every other hold. Counts that only move up.
+/// * `data[39]` to `data[42]` — the shared holds of memmgr's ledger lock by
+///   kind, two words each as above: a demand fault's shared hold until its
+///   map, and its shared hold after it. `data[43]`, `data[44]` — the shared
 ///   takes that found an exclusive take served or holding the lock, and their
 ///   spin iterations. Counts that only move up.
-/// * `data[51]` — `reserved_bytes`: the part of `data[3]` in the parts
+/// * `data[45]` — `reserved_bytes`: the part of `data[3]` in the parts
 ///   of superpage windows' runs that back their reserved chunks, which
 ///   every selection that comes up short releases first.
-/// * `data[52]`, `data[53]` — the superpage windows memmgr has reserved,
+/// * `data[46]`, `data[47]` — the superpage windows memmgr has reserved,
 ///   and the windows a fault took the last reserved chunk of, each then
 ///   backed whole from its one aligned run. Counts that only move up.
-/// * `data[54]` — `stranded_bytes`: the pages of the runs memmgr could not
+/// * `data[48]` — `stranded_bytes`: the pages of the runs memmgr could not
 ///   file, the arena's reserve spent, each kept owned and out of circulation
 ///   for good: a part of the pages in no account. Only moves up; 0 while
 ///   every run has been filed.
@@ -331,12 +330,12 @@ pub const DONATE_MEMORY_CAPS: u64 = 5;
 /// The pages in no account are `data[2]` less `data[3]`, `data[4]`,
 /// `data[9]`, `data[20]` and `data[21]`. memmgr keeps each page it owns
 /// in one of those five accounts, so they rise only when memmgr loses a page:
-/// `data[54]` counts those of a run it could not file.
+/// `data[48]` counts those of a run it could not file.
 ///
 /// The all-RAM-accounted identity is `data[0] == data[1] + data[2]`: every
 /// page of RAM is either fixed kernel reserve or in memmgr's pool, with no
 /// invisible residue. A nonzero `data[0] - data[1] - data[2]` is leaked
-/// "dark" memory. `data[3]` to `data[54]` are appended fields — readers
+/// "dark" memory. `data[3]` to `data[48]` are appended fields — readers
 /// needing only the identity may ignore them.
 pub const QUERY_POOL_STATUS: u64 = 6;
 /// Register a demand-paged anonymous region for the calling process.

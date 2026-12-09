@@ -36,7 +36,7 @@ use crate::arena::{
     Arena, CacheNode, NODE_NULL, Node, NodeIdx, OwnedSlots, SLOT_CACHE_MARK, SLOT_CACHE_SLOTS,
     SlotStore,
 };
-use crate::{CHUNK_BYTES, DEMAND_CHUNK_PAGES, FreeRun, PAGE_SIZE};
+use crate::{CHUNK_BYTES, DEMAND_CHUNK_PAGES, FreeRun, GRANT_RUN_SLOTS, PAGE_SIZE};
 
 /// The most runs one cache holds. ubench's `fault_rate` faults half of it per
 /// window at one CPU (`CHUNKS` in `services/ubench/src/fault_rate.rs`), so its
@@ -72,20 +72,23 @@ pub fn cache_bound(pool_total: u64, threads: u64) -> u32
 }
 
 /// How far a receive thread's turn refills its caches: its run cache of free
-/// demand-chunk runs ([`FreePool::begin_refill`]) and its slot cache of free
-/// arena slots (`Arena::fill_cache`) (services/memmgr/docs/memory-pool.md
-/// § Per-CPU caches).
+/// demand-chunk runs ([`FreePool::begin_refill`]), its slot cache of free
+/// arena slots (`Arena::fill_cache`), and the free arena slots a grant takes
+/// (services/memmgr/docs/memory-pool.md § Per-CPU caches).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CacheFill
 {
-    /// A turn that served a fault, or received none: a cache refills only
-    /// once it is below its mark, a run cache below half its bound and a slot
-    /// cache below [`SLOT_CACHE_MARK`]. Faults drawn from full caches thus
-    /// take half a run cache's bound before one of them refills it.
+    /// A turn that served a fault or a grant (`REQUEST_MEMORY_CAPS`), or
+    /// received none: a cache refills only once it is below its mark, a run
+    /// cache below half its bound and a slot cache below [`SLOT_CACHE_MARK`],
+    /// and the arena grows only as far as the request itself needs. Faults
+    /// and one-chunk grants drawn from full caches thus take half a run
+    /// cache's bound before one of them refills it.
     Mark,
-    /// A turn that handled a request other than a fault, under the exclusive
-    /// hold of G it took for that request: each cache below its bound refills
-    /// to it.
+    /// A turn that handled any other request, under the exclusive hold of G
+    /// it took for that request: each cache below its bound refills to it,
+    /// and the arena keeps [`CacheFill::arena_headroom`] slots free beside
+    /// the slot cache, so the next grant takes its slots with no growth.
     Full,
 }
 
@@ -113,6 +116,21 @@ impl CacheFill
         {
             Self::Mark => SLOT_CACHE_MARK,
             Self::Full => SLOT_CACHE_SLOTS,
+        }
+    }
+
+    /// The free arena slots the turn leaves beside the slot cache, outside
+    /// the arena's reserve: none for [`CacheFill::Mark`]; for
+    /// [`CacheFill::Full`], those a grant checks for before any run leaves
+    /// the pool, [`GRANT_RUN_SLOTS`] and a charged grant's holder link
+    /// (`handle_request_memory_caps`).
+    #[must_use]
+    pub const fn arena_headroom(self) -> u64
+    {
+        match self
+        {
+            Self::Mark => 0,
+            Self::Full => GRANT_RUN_SLOTS + 1,
         }
     }
 }
@@ -969,6 +987,8 @@ mod tests
         }
         assert_eq!(CacheFill::Mark.slots(), SLOT_CACHE_MARK);
         assert_eq!(CacheFill::Full.slots(), SLOT_CACHE_SLOTS);
+        assert_eq!(CacheFill::Mark.arena_headroom(), 0);
+        assert_eq!(CacheFill::Full.arena_headroom(), GRANT_RUN_SLOTS + 1);
     }
 
     #[test]

@@ -659,29 +659,23 @@ universal — returns aggregate counts only, no caps and no state change.
 | data[29] | `restore_held_us` — the microseconds those restores held the ledger lock: a restore's sections that admit it, select and record its runs, and complete or undo it, its fill and map running with the lock released, and a remap's whole; a sum that only moves up, wrapping |
 | data[30] | `lent_swapped_bytes` — the part of `data[10]` in the chunks of uncommitted regions lent to the committed draws: evicted for a committed draw that found too few free pages while the restore headroom the committed draws leave was short of `data[6]`; `data[11]` counts them and `data[16]`'s floor does not, and a lent chunk's restore is a committed draw ([`memory-pool.md`](memory-pool.md#eviction) § Eviction, Lent chunks) |
 | data[31] | `fault_take_holds` — the exclusive holds of memmgr's ledger lock by a demand fault until its map: the selection and record of its run, the funding of its map, an undo, and the one hold of a fault that maps nothing, with its turn's tail; a count that only moves up, wrapping ([`memory-pool.md`](memory-pool.md#concurrency) § Concurrency) |
-| data[32] | `fault_take_timed` — the holds of `data[31]` that memmgr timed: one hold in 16 on average, picked at random as it is taken; a count that only moves up, wrapping |
-| data[33] | `fault_take_timed_ticks` — the ticks the holds of `data[32]` lasted, a sum that only moves up, wrapping: ticks of the cycle counter of the CPU that held the lock (`rdtsc` on x86-64, `cycle` on RISC-V), each hold taken and released on one CPU, which a reader converts at a rate it measures; `data[33]` / `data[32]` is the mean hold, and that mean times `data[31]` the time the kind held the lock |
-| data[34] | `fault_end_holds` — the exclusive holds by a demand fault after its map: the unpin of its chunk and its turn's tail; a count that only moves up, wrapping |
-| data[35] | `fault_end_timed` — the holds of `data[34]` that memmgr timed, as `data[32]` |
-| data[36] | `fault_end_timed_ticks` — the ticks those timed holds lasted, as `data[33]` |
-| data[37] | `refill_holds` — the holds by a cache refill, from its reply's send to its end ([`memory-pool.md`](memory-pool.md#per-cpu-caches) § Per-CPU caches); a count that only moves up, wrapping |
-| data[38] | `refill_timed` — the holds of `data[37]` that memmgr timed, as `data[32]` |
-| data[39] | `refill_timed_ticks` — the ticks those timed holds lasted, as `data[33]` |
-| data[40] | `other_holds` — every other exclusive hold of the ledger lock; a count that only moves up, wrapping |
-| data[41] | `other_timed` — the holds of `data[40]` that memmgr timed, as `data[32]` |
-| data[42] | `other_timed_ticks` — the ticks those timed holds lasted, as `data[33]` |
-| data[43] | `fault_take_shared_holds` — the shared holds of the ledger lock by a demand fault until its map: the record of its run, from its thread's cache, and its charge; a count that only moves up, wrapping ([`memory-pool.md`](memory-pool.md#concurrency) § Concurrency) |
-| data[44] | `fault_take_shared_timed` — the holds of `data[43]` that memmgr timed, as `data[32]` |
-| data[45] | `fault_take_shared_timed_ticks` — the ticks those timed holds lasted, as `data[33]` |
-| data[46] | `fault_end_shared_holds` — the shared holds by a demand fault after its map: the unpin of its chunk and the read of its turn's tail for work; a count that only moves up, wrapping |
-| data[47] | `fault_end_shared_timed` — the holds of `data[46]` that memmgr timed, as `data[32]` |
-| data[48] | `fault_end_shared_timed_ticks` — the ticks those timed holds lasted, as `data[33]` |
-| data[49] | `shared_contended` — the shared takes of the ledger lock that found an exclusive take served or holding it, a count that only moves up, wrapping |
-| data[50] | `shared_spins` — the spin iterations those takes made until the exclusive hold ended, a count that only moves up, wrapping |
-| data[51] | `reserved_bytes` — subset of `data[3]` in the parts of superpage windows' runs that back their reserved chunks: free pages of runs each kept whole for its window, owned, mapped nowhere and charged to no node; released to the free runs below `PRESSURE_NORMAL` and before a selection fails ([`memory-pool.md`](memory-pool.md#superpage-windows) § Superpage windows) |
-| data[52] | `windows_reserved` — the superpage windows memmgr has reserved, a count that only moves up, wrapping |
-| data[53] | `windows_filled` — the superpage windows a fault took the last reserved chunk of, each then backed whole from its one aligned run ([memory-pool.md](memory-pool.md) § Superpage windows); a count that only moves up, wrapping |
-| data[54] | `stranded_bytes` — the pages of the runs memmgr could not file: a run returned to the pool through the arena's reserve, the last resort once no other slot can be had (`Ledger::file_last`), that found the reserve spent and merged with no neighbour. Any return of a run to the pool can come to it, a grant's rollback, a fault's or an eviction's give-back and a part of a released superpage window's run among them: owned, counted in `pool_total_bytes` and in no other account, and out of circulation for good ([`memory-pool.md`](memory-pool.md#metadata-arena) § Metadata Arena; [`memory-pool.md`](memory-pool.md#superpage-windows) § Superpage windows, Demotion); a part of the pages in no account (below), 0 while every run has been filed, and it only moves up |
+| data[32] | `fault_take_ticks` — the ticks the holds of `data[31]` lasted, a sum that only moves up, wrapping: ticks of the cycle counter of the CPU that held the lock (`rdtsc` on x86-64, `cycle` on RISC-V), each hold taken and released on one CPU, which a reader converts at a rate it measures; memmgr times every hold, so `data[32]` / `data[31]` is the mean hold |
+| data[33] | `fault_end_holds` — the exclusive holds by a demand fault after its map: the unpin of its chunk and its turn's tail; a count that only moves up, wrapping |
+| data[34] | `fault_end_ticks` — the ticks the holds of `data[33]` lasted, as `data[32]` |
+| data[35] | `refill_holds` — the holds by a cache refill, from its reply's send to its end ([`memory-pool.md`](memory-pool.md#per-cpu-caches) § Per-CPU caches); a count that only moves up, wrapping |
+| data[36] | `refill_ticks` — the ticks the holds of `data[35]` lasted, as `data[32]` |
+| data[37] | `other_holds` — every other exclusive hold of the ledger lock; a count that only moves up, wrapping |
+| data[38] | `other_ticks` — the ticks the holds of `data[37]` lasted, as `data[32]` |
+| data[39] | `fault_take_shared_holds` — the shared holds of the ledger lock by a demand fault until its map: the record of its run, from its thread's cache, and its charge; a count that only moves up, wrapping ([`memory-pool.md`](memory-pool.md#concurrency) § Concurrency) |
+| data[40] | `fault_take_shared_ticks` — the ticks the holds of `data[39]` lasted, as `data[32]` |
+| data[41] | `fault_end_shared_holds` — the shared holds by a demand fault after its map: the unpin of its chunk and the read of its turn's tail for work; a count that only moves up, wrapping |
+| data[42] | `fault_end_shared_ticks` — the ticks the holds of `data[41]` lasted, as `data[32]` |
+| data[43] | `shared_contended` — the shared takes of the ledger lock that found an exclusive take served or holding it, a count that only moves up, wrapping |
+| data[44] | `shared_spins` — the spin iterations those takes made until the exclusive hold ended, a count that only moves up, wrapping |
+| data[45] | `reserved_bytes` — subset of `data[3]` in the parts of superpage windows' runs that back their reserved chunks: free pages of runs each kept whole for its window, owned, mapped nowhere and charged to no node; released to the free runs below `PRESSURE_NORMAL` and before a selection fails ([`memory-pool.md`](memory-pool.md#superpage-windows) § Superpage windows) |
+| data[46] | `windows_reserved` — the superpage windows memmgr has reserved, a count that only moves up, wrapping |
+| data[47] | `windows_filled` — the superpage windows a fault took the last reserved chunk of, each then backed whole from its one aligned run ([memory-pool.md](memory-pool.md) § Superpage windows); a count that only moves up, wrapping |
+| data[48] | `stranded_bytes` — the pages of the runs memmgr could not file: a run returned to the pool through the arena's reserve, the last resort once no other slot can be had (`Ledger::file_last`), that found the reserve spent and merged with no neighbour. Any return of a run to the pool can come to it, a grant's rollback, a fault's or an eviction's give-back and a part of a released superpage window's run among them: owned, counted in `pool_total_bytes` and in no other account, and out of circulation for good ([`memory-pool.md`](memory-pool.md#metadata-arena) § Metadata Arena; [`memory-pool.md`](memory-pool.md#superpage-windows) § Superpage windows, Demotion); a part of the pages in no account (below), 0 while every run has been filed, and it only moves up |
 
 The all-RAM-accounted identity is `data[0] == data[1] + data[2]`: every page
 is either fixed kernel reserve or in memmgr's pool. `pool_total` counts owned
@@ -742,20 +736,19 @@ or a grant memmgr is zeroing, or in no account. memmgr keeps each page it owns
 in one of the five accounts, so the pages in no account do not rise while it
 loses none; a reader that finds
 them above an earlier read once eviction has settled (`data[9]` and `data[10]`
-zero) has found pages memmgr lost. `stranded_bytes` (`data[54]`) counts those
+zero) has found pages memmgr lost. `stranded_bytes` (`data[48]`) counts those
 of the runs memmgr could not file, which it knows it lost; a rise of the pages
 in no account beyond it is a page lost unawares. Each of the five accounts is kept as a
 running sum, so the reply costs no walk.
-`cached_bytes` (`data[23]`) and `reserved_bytes` (`data[51]`) are part of
+`cached_bytes` (`data[23]`) and `reserved_bytes` (`data[45]`) are part of
 `data[3]`, so no identity above moves when a free run enters or leaves a
 cache or a reservation. `data[24]` to `data[29]`, and
-`data[31]` to `data[50]`, measure memmgr's locks: a reader takes two
+`data[31]` to `data[44]`, measure memmgr's locks: a reader takes two
 replies around a workload and reads the differences, the lock waits against
 the faults served, and the restores' hold and the holds of each kind against
-the time elapsed. memmgr times a sample of the holds, not each, so that the
-timing costs the holds a sixteenth of what timing every one would; the
-sample's mean hold stands for the kind's.
-`data[3]` to `data[54]` are appended after the identity terms;
+the time elapsed. memmgr times every hold, so each hold of a kind costs the
+same two counter reads and the means are exact.
+`data[3]` to `data[48]` are appended after the identity terms;
 readers needing only the identity may ignore them.
 
 ### Label 7: `REGISTER_REGION`

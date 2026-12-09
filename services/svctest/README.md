@@ -474,8 +474,12 @@ once the level reads `CRITICAL`, starts devmgr's main thread again, so devmgr's 
 driver makes its create while no page is left to a driver outside the system reserve, and procmgr
 refuses it. Nothing bounds how long devmgr's reads before that create take, so the window lasts
 until the restart has settled: with oomd's stop mode the phase sets stopsrc's gate before the
-fill, which holds every act of oomd's off memhog, and in the window waits on `caps[19]` for the
-dead driver's ordinal to answer `WITHDRAWN` and then queries the next ordinal, which devmgr answers
+fill, which holds every act of oomd's off memhog, and in the window queries `caps[19]` back to
+back until the dead driver's ordinal answers `WITHDRAWN`, so a query that names the dead driver is
+in flight when devmgr withdraws it, and fails on such a reply that arrives as
+`IPC_REPLY_TRANSFER_FAILED` (devmgr sends it before the withdrawal revokes its cap,
+[services/devmgr/docs/responsibilities.md](../devmgr/docs/responsibilities.md)); it then queries
+the next ordinal, which devmgr answers
 once the restart's job is done: `NO_DEVICE` when the create was refused, and a driver served there
 fails the phase. The phase then withdraws the gate, and oomd's next act stops memhog, or svctest
 stops it through `caps[27]` when no oomd stops it. It requires devmgr's line for the refusal and

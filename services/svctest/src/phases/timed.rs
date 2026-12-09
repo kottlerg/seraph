@@ -36,7 +36,10 @@
 //! class to answer `WITHDRAWN` at the dead driver's ordinal, the withdrawal
 //! having posted the restart, then queries the next ordinal, which waits for
 //! the restart's settle and answers `NO_DEVICE` once the create was refused
-//! and its retry queued. oomd's stop of the fixture cannot end the window
+//! and its retry queued. It queries the dead ordinal back to back, so a query
+//! that names the dead driver is in flight when devmgr withdraws it and
+//! revokes its endpoint: devmgr delivers that reply before the revoke, and a
+//! reply that arrives as `IPC_REPLY_TRANSFER_FAILED` instead fails the phase. oomd's stop of the fixture cannot end the window
 //! first: `stopsrc`'s gate holds oomd off it until the phase withdraws the
 //! gate. A driver served at that ordinal inside the window was created while
 //! memory was critical, and fails the phase. The phase requires devmgr's line for the refusal
@@ -233,7 +236,7 @@ pub fn rtc_create_retry_phase(caps: &Caps)
     super::logd_sinks::kill(authority, rtc, "RTC");
     super::logd_sinks::await_gone(authority, rtc, RTC_DRIVER_NAME, "RTC");
     let mut resumed = Ok(());
-    let mut settled = Settle::TimedOut;
+    let mut settled = (Settle::TimedOut, 0);
     super::oom::critical_window(caps, phase, super::oom::WindowEnd::Done, || {
         // The driver's death post waits on devmgr's queue: the restart it
         // admits makes its create now, with the pool at the growth floor.
@@ -246,6 +249,7 @@ pub fn rtc_create_retry_phase(caps: &Caps)
     resumed.unwrap_or_else(|e| panic!("{phase}: starting devmgr's main thread ({e})"));
     detach(authority, devmgr, threads, phase);
     let next = ordinal.saturating_add(1);
+    let (settled, live) = settled;
     match settled
     {
         Settle::NoDriver =>
@@ -253,6 +257,11 @@ pub fn rtc_create_retry_phase(caps: &Caps)
         Settle::Served => panic!(
             "{phase}: devmgr served the restarted RTC driver at ordinal {next} while memory was \
              critical: procmgr refused none of its creates"
+        ),
+        Settle::TransferFailed => panic!(
+            "{phase}: a query of the RTC driver at ordinal {ordinal} arrived as \
+             IPC_REPLY_TRANSFER_FAILED after {live} answers that named it: devmgr's reply lost its \
+             cap to the driver's withdrawal"
         ),
         Settle::Failed(e) => panic!("{phase}: querying the RTC class in the window ({e:?})"),
         Settle::TimedOut => panic!(
@@ -280,7 +289,8 @@ pub fn rtc_create_retry_phase(caps: &Caps)
     );
     let took = retried_us.saturating_sub(refused_us) / 1000;
     std::os::seraph::log!(
-        "rtc_create_retry: first create retry {took} ms after the refused restart"
+        "rtc_create_retry: first create retry {took} ms after the refused restart, {live} \
+         answers named the dead driver before WITHDRAWN"
     );
 }
 
@@ -294,6 +304,9 @@ enum Settle
     NoDriver,
     /// A driver is served at the next ordinal: the restart's create was made.
     Served,
+    /// A query of the dead ordinal arrived as `IPC_REPLY_TRANSFER_FAILED`:
+    /// devmgr's reply named the driver and lost its cap.
+    TransferFailed,
     /// A query failed or was refused otherwise.
     Failed(ipc::ClassCallError),
     /// The dead driver's ordinal did not read `WITHDRAWN` within
@@ -303,19 +316,23 @@ enum Settle
 
 /// Wait, through `class`, the `rtc` class's SEND, for devmgr's restart of
 /// the driver it served at `dead` to settle: until `dead` answers
-/// `WITHDRAWN`, read every [`POLL_INTERVAL`] for up to [`RETRY_TIMEOUT`],
-/// then once at the next ordinal. devmgr withdraws a dead driver and posts its
+/// `WITHDRAWN`, read back to back, yielding between the reads, for up to
+/// [`RETRY_TIMEOUT`], then once at the next ordinal. Back to back, a read
+/// that names the dead driver is in flight when devmgr's withdrawal revokes
+/// the driver's endpoint, so the phase sees whether devmgr delivers such a
+/// reply before the revoke ([`Settle::TransferFailed`] when it does not).
+/// The count beside the outcome is the reads that named the dead driver. devmgr withdraws a dead driver and posts its
 /// restart in one hold of its registry lock, and a query at an ordinal with no
 /// driver waits while a posted job runs
 /// (services/devmgr/docs/responsibilities.md § When a driver restarts), so
 /// that query answers once the restart has settled: `NO_DEVICE` when its
 /// create was refused, the driver when it was made. Runs inside the critical
 /// window: allocates nothing and logs nothing.
-fn await_settle(class: u64, dead: u64) -> Settle
+fn await_settle(class: u64, dead: u64) -> (Settle, u32)
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
-    let poll_ms = u64::try_from(POLL_INTERVAL.as_millis()).unwrap_or(u64::MAX);
     let start_at = Instant::now();
+    let mut live = 0u32;
     loop
     {
         // SAFETY: ipc_buf is this thread's registered IPC buffer page.
@@ -324,18 +341,23 @@ fn await_settle(class: u64, dead: u64) -> Settle
             Ok(served) =>
             {
                 let _ = syscall::cap_delete(served);
+                live = live.saturating_add(1);
             }
             Err(ipc::ClassCallError::Refused(ipc::devmgr_errors::WITHDRAWN)) => break,
-            Err(e) => return Settle::Failed(e),
+            Err(ipc::ClassCallError::Refused(syscall::IPC_REPLY_TRANSFER_FAILED)) =>
+            {
+                return (Settle::TransferFailed, live);
+            }
+            Err(e) => return (Settle::Failed(e), live),
         }
         if start_at.elapsed() >= RETRY_TIMEOUT
         {
-            return Settle::TimedOut;
+            return (Settle::TimedOut, live);
         }
-        let _ = syscall::thread_sleep(poll_ms);
+        let _ = syscall::thread_yield();
     }
     // SAFETY: ipc_buf is this thread's registered IPC buffer page.
-    match unsafe { ipc::query_device(class, dead.saturating_add(1), ipc_buf) }
+    let settled = match unsafe { ipc::query_device(class, dead.saturating_add(1), ipc_buf) }
     {
         Ok(served) =>
         {
@@ -344,7 +366,8 @@ fn await_settle(class: u64, dead: u64) -> Settle
         }
         Err(ipc::ClassCallError::Refused(ipc::devmgr_errors::NO_DEVICE)) => Settle::NoDriver,
         Err(e) => Settle::Failed(e),
-    }
+    };
+    (settled, live)
 }
 
 /// Wait until devmgr serves a driver at the `rtc` class's ordinal `next`,

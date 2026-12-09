@@ -308,6 +308,17 @@ pub enum WalkError
 
 impl WalkError
 {
+    /// Whether the create that failed its walk with this error writes a line
+    /// of its own for it: every error but [`WalkError::OutOfMemory`]. That one
+    /// puts the restart in the memory wait, whose retries come once a second at
+    /// `CRITICAL` with no limit, so its once-per-decision line (svcmgr's
+    /// `restart.rs`) is its only report.
+    #[must_use]
+    pub const fn logged(self) -> bool
+    {
+        !matches!(self, Self::OutOfMemory)
+    }
+
     /// The error a walk that failed with `kind` is.
     #[must_use]
     pub fn of(kind: std::io::ErrorKind) -> Self
@@ -679,6 +690,25 @@ impl MemoryWait
         self
     }
 
+    /// Whether `retry` of this wait, refused, is the counted retry that reaches
+    /// its limit ([`MEMORY_RETRY_LIMIT`], or [`LOG_SINK_RETRY_LIMIT`] for the log
+    /// sink's): what [`MemoryWaits::on_refusal`] ends a wait down for, besides
+    /// a refusal no wait takes, such as a reserve service's create refused by
+    /// procmgr's `OUT_OF_MEMORY` at any count.
+    #[must_use]
+    pub const fn reaches_limit(self, retry: Retry) -> bool
+    {
+        let limit = if self.log_sink
+        {
+            LOG_SINK_RETRY_LIMIT
+        }
+        else
+        {
+            MEMORY_RETRY_LIMIT
+        };
+        self.retried(retry).timed_retries >= limit
+    }
+
     /// What a restart this wait made reports of it ([`WaitedLine`]).
     #[must_use]
     pub const fn waited(&self) -> Waited
@@ -1034,6 +1064,50 @@ mod tests
             MemoryWaits::new(false).on_refusal(refused, WALK_OUT_OF_MEMORY, Reserve),
             None
         );
+    }
+
+    // Defect caught: a reserve service's wait, its retry refused by procmgr's
+    // OUT_OF_MEMORY, ends down at any count, and svcmgr reported it as given up
+    // after MEMORY_RETRY_LIMIT timed retries; only the retry that reaches the
+    // limit reports so.
+    #[test]
+    fn only_the_retry_at_the_limit_ends_a_wait_at_it()
+    {
+        let below = at(Some(PRESSURE_LOW));
+        let wait = MemoryWait {
+            first_cause: WALK_OUT_OF_MEMORY,
+            ..waiting()
+        };
+        let first = Refused::Retried { wait, retry: TIMER };
+        assert_eq!(below.on_refusal(first, OUT_OF_MEMORY, Reserve), None);
+        assert!(!wait.reaches_limit(TIMER));
+        let last = MemoryWait {
+            timed_retries: MEMORY_RETRY_LIMIT - 1,
+            ..wait
+        };
+        let at_limit = Refused::Retried {
+            wait: last,
+            retry: TIMER,
+        };
+        assert_eq!(below.on_refusal(at_limit, OUT_OF_MEMORY, Ordinary), None);
+        assert!(last.reaches_limit(TIMER));
+        assert!(!last.reaches_limit(TIMER_AT_CRITICAL));
+    }
+
+    // Defect caught: a walk refused for memory wrote its line on every timed
+    // retry of the wait it puts the restart in, once a second at CRITICAL.
+    #[test]
+    fn a_walk_refused_for_memory_writes_no_line_of_its_own()
+    {
+        for (error, logged) in [
+            (WalkError::TimedOut, true),
+            (WalkError::Io, true),
+            (WalkError::OutOfMemory, false),
+            (WalkError::Failed, true),
+        ]
+        {
+            assert_eq!(error.logged(), logged, "{error:?}");
+        }
     }
 
     #[test]

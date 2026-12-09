@@ -388,12 +388,13 @@ fn create_from_file(
         Ok(p) => p,
         Err(e) =>
         {
-            if written
+            let error = WalkError::of(e.kind());
+            if written && error.logged()
             {
                 crate::log!(warn: "create: NS_LOOKUP {path:?} failed: {e}");
             }
             let _ = syscall::cap_delete(badged_creator);
-            return Err(failed(CreateStep::Walk(WalkError::of(e.kind()))));
+            return Err(failed(CreateStep::Walk(error)));
         }
     };
 
@@ -980,7 +981,8 @@ pub fn handle_death(
 /// (`svcmgr_defs::memory_wait`). A new instance that runs ends the wait; one
 /// that dies during its bootstrap is a new death, decided by [`handle_death`]
 /// and charged; a refusal for want of memory waits again, until the timed
-/// retries reach their limit; any other failure leaves the service
+/// retries reach their limit, except procmgr's `OUT_OF_MEMORY` for a reserve
+/// service, whose reserve it shows spent; any other failure leaves the service
 /// permanently down. The log sink's wait takes any refusal and writes no line
 /// until a next instance runs, then the death's held lines and its own, as
 /// [`handle_death`] writes them; when none follows it writes them at once
@@ -1040,11 +1042,21 @@ pub fn retry_memory_wait(
             }
             if cause.failure() == CreateFailure::OutOfMemory && lines == DeathLines::Written
             {
-                crate::log!(
-                    warn: "restart of {} given up: no memory after {} timed retries",
-                    svc.name_str(),
-                    svcmgr_defs::memory_wait::MEMORY_RETRY_LIMIT
-                );
+                if wait.reaches_limit(retry)
+                {
+                    crate::log!(
+                        warn: "restart of {} given up: no memory after {} timed retries",
+                        svc.name_str(),
+                        svcmgr_defs::memory_wait::MEMORY_RETRY_LIMIT
+                    );
+                }
+                else
+                {
+                    crate::log!(
+                        warn: "restart of {} refused for want of memory",
+                        svc.name_str()
+                    );
+                }
             }
             let held = held(wait.retried(retry).waited());
             Some(permanent_death_outcome(

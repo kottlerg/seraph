@@ -1020,15 +1020,15 @@ milliseconds, and a grant's zero, which no other memmgr thread waits on, about a
 `GRANT_REPLY_PAGES` ([docs/limits.md](../../../docs/limits.md#memmgr) § memmgr). Every other stretch
 under G is held to a batch, a span or an index: a run joins the pool's ordered index in O(log P),
 merged with its neighbours there; a teardown runs in batches of `TEARDOWN_STEPS`, and a region's
-unmap and cut in spans of `REGION_SPAN_CHUNKS`; a grant is found by its region id through the grant
-index; a size class's walk and a record's lists are bounded or indexed; a walk of a budget chain (a
-charge, its admission and a fault's reservation, a resident count, a reclaim rate or floor, a limit
-event, the free of a chain) visits at most `MAX_NODE_DEPTH` (256) nodes (§ Distribution policy),
-reading at most 8 slots a node, so an eviction slice's 512 rate walks read at most about 655 000
-slots, about 7 ms at an assumed 10 ns a slot; a short selection's release of superpage windows
-makes one pass over at most `RESERVING_WINDOWS_MAX` (256) windows, about 18 ms at an estimated
-2 µs a split (§ Superpage windows, Bound); a seal maps nothing, and an object's retire unmaps
-nothing ([Memory objects](#memory-objects)).
+unmap and cut in spans of `REGION_SPAN_CHUNKS`; a grant is found by its region id in its record's
+grant tree, in O(log g) of the caller's g grants; a size class's walk and a record's lists are
+bounded or indexed; a walk of a budget chain (a charge, its admission and a fault's reservation, a
+resident count, a reclaim rate or floor, a limit event, the free of a chain) visits at most
+`MAX_NODE_DEPTH` (256) nodes (§ Distribution policy), reading at most 8 slots a node, so an eviction
+slice's 512 rate walks read at most about 655 000 slots, about 7 ms at an assumed 10 ns a slot; a
+short selection's release of superpage windows makes one pass over at most `RESERVING_WINDOWS_MAX`
+(256) windows, about 18 ms at an estimated 2 µs a split (§ Superpage windows, Bound); a seal maps
+nothing, and an object's retire unmaps nothing ([Memory objects](#memory-objects)).
 
 ---
 

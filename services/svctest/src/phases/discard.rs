@@ -425,8 +425,10 @@ fn partial_call(label: u64, va: u64, len: u64, (low, high): (u64, u64), what: &s
 /// each take part of the region a call and finish over the calls after it; the
 /// discarded pages read zero; the region an `UNREGISTER_REGION` has begun to
 /// take refuses a resize and a discard; and svctest's charge returns to its
-/// level once both are unregistered (services/memmgr/docs/ipc-interface.md
-/// § Label 9, § Label 13 and § Label 20).
+/// level once both are unregistered, but for the page-table donations their
+/// maps drew, which stay charged and which each region's page-table
+/// reservation bounds (services/memmgr/docs/ipc-interface.md § Label 9,
+/// § Label 13 and § Label 20; services/memmgr/docs/memory-pool.md § Commit).
 fn spanned_regions()
 {
     use memmgr_labels::{DISCARD_RANGE, EXTEND_REGION, SHRINK_REGION, UNREGISTER_REGION};
@@ -515,11 +517,16 @@ fn spanned_regions()
         "UNREGISTER_REGION of the rest of a large region"
     );
     unreserve_pages(range);
-    assert_eq!(
-        own_usage(),
-        own,
-        "svctest's charge did not return to its level once its large committed regions were \
-         unregistered"
+    // A committed fault's page-table donation stays charged once its region
+    // is unregistered; how many the maps drew depends on the tables svctest's
+    // address space already held. Each region's reservation bounds them.
+    let donations = free_pool::commit::pt_reserve(SPANNED_PAGES).saturating_mul(2);
+    let left = own_usage();
+    assert!(
+        left >= own && left <= own.saturating_add(donations),
+        "svctest's charge was {left} pages once its large committed regions were unregistered, \
+         not within the {donations} pages of their page-table reservations above its level \
+         {own}"
     );
 }
 

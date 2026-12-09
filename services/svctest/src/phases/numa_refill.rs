@@ -18,9 +18,10 @@
 //! from the nodes in turn. Last it runs an unpinned round: it starts one spinner
 //! thread per node that has a second CPU, pinned to that CPU and spinning until
 //! told to stop, pins its main thread to the first CPU of node 0 and clears the
-//! pin, registers a region of [`UNPINNED_CHUNKS`] chunks and writes one byte to
-//! every page in address order, and reads the node of the CPU it runs on after
-//! each chunk. It keeps every region alive.
+//! pin, registers [`UNPINNED_REGIONS`] regions of [`UNPINNED_CHUNKS`] chunks
+//! one after another and writes one byte to every page of each in address
+//! order, and reads the node of the CPU it runs on after each chunk. It keeps
+//! every region alive.
 //!
 //! The phase asks procmgr's `QUERY_RESIDENCY`, over the debug authority, for
 //! each region with the CPU's node as the node word, and requires every page
@@ -45,8 +46,11 @@
 //! The unpinned round checks that resume. The spinners keep the second CPU of
 //! each node busy, so a resume placed with no regard to the handler's CPU, its
 //! own CPU being busy with the handler, would go to the idle first CPU of the
-//! other node, and the pages would alternate between the nodes. The phase
-//! counts each chunk of the unpinned region against the node the fixture
+//! other node, and the pages would alternate between the nodes. Each region of
+//! the round is smaller than a superpage window, so none opens a window, whose
+//! later chunks would lie on the node that opened it wherever the fixture has
+//! moved since, and each chunk is backed from its own fault's node. The phase
+//! counts each chunk of the unpinned regions against the node the fixture
 //! recorded for it, and requires every page resident and at least seven
 //! in eight on the recorded nodes; as above, seven in eight is a margin, not a
 //! derived bound.
@@ -105,8 +109,15 @@ const REGION_CHUNKS: u64 = 512;
 /// ([`STREAM_CHUNKS`]): 4 MiB, which holds a whole 2 MiB-aligned window wherever
 /// its chunk-aligned base lies.
 const WINDOW_REGION_CHUNKS: u64 = 64;
-/// Chunks of the unpinned region: 128 chunks, 8 MiB.
-const UNPINNED_CHUNKS: u64 = 128;
+/// Regions of the unpinned round, filled one after another.
+const UNPINNED_REGIONS: u64 = 4;
+/// Chunks of each region of the unpinned round: 31, fewer than the 32 of a
+/// superpage window, so no window lies whole in the region and none opens
+/// (services/memmgr/docs/memory-pool.md § Superpage windows, Reservation),
+/// and each chunk is backed from the node of the thread that received its
+/// fault.
+const UNPINNED_CHUNKS: u64 = 31;
+const _: () = assert!(UNPINNED_CHUNKS < WINDOW_LEN / CHUNK_LEN);
 /// Bytes of a superpage window.
 const WINDOW_LEN: u64 = 2 * 1024 * 1024;
 /// Chunks the fixture touches on one CPU before it moves to the next when it
@@ -126,9 +137,6 @@ const FIXTURE_PIN_FAILED: i32 = 15;
 const FIXTURE_SPAWN_FAILED: i32 = 16;
 /// Exit code of the fixture: reading its CPU or the CPU's node failed.
 const FIXTURE_PLACEMENT_FAILED: i32 = 17;
-/// Exit code of the fixture: a node number is 10 or more, which a node digit
-/// of the `numa-unpinned` line cannot hold.
-const FIXTURE_NODE_TOO_HIGH: i32 = 18;
 /// Exit code of the fixture: clearing its main thread's pin failed.
 const FIXTURE_UNPIN_FAILED: i32 = 19;
 /// The argv token between the first CPUs and the second CPUs.
@@ -293,8 +301,9 @@ fn parse_window(line: &str) -> Region
     parsed.unwrap_or_else(|| panic!("{PHASE}: unparsable window line {line:?}"))
 }
 
-/// Parse a `numa-unpinned <base hex> <len hex> <nodes>` line into the base,
-/// the length and the node digit of each chunk.
+/// Parse a `numa-unpinned <base hex> <len hex> <nodes>` line, `<nodes>` the
+/// comma-separated decimal node of each chunk, into the base, the length and
+/// the nodes.
 fn parse_unpinned(line: &str) -> (u64, u64, Vec<u64>)
 {
     let mut words = line.split_whitespace();
@@ -307,8 +316,8 @@ fn parse_unpinned(line: &str) -> (u64, u64, Vec<u64>)
         let len = u64::from_str_radix(words.next()?, 16).ok()?;
         let nodes: Vec<u64> = words
             .next()?
-            .chars()
-            .map(|c| c.to_digit(10).map(u64::from))
+            .split(',')
+            .map(|node| node.parse().ok())
             .collect::<Option<_>>()?;
         let chunks = u64::try_from(nodes.len()).ok()?;
         (chunks.checked_mul(CHUNK_LEN)? == len).then_some((base, len, nodes))
@@ -445,8 +454,9 @@ fn numa_refill_phase(caps: &Caps)
         .map(|_| parse_region(&fixture.line("numa-region")))
         .collect();
     let window = parse_window(&fixture.line("numa-window"));
-    let (unpinned_base, unpinned_len, unpinned_nodes) =
-        parse_unpinned(&fixture.line("numa-unpinned"));
+    let unpinned: Vec<(u64, u64, Vec<u64>)> = (0..UNPINNED_REGIONS)
+        .map(|_| parse_unpinned(&fixture.line("numa-unpinned")))
+        .collect();
     let ready = fixture.line("numa-ready");
     assert_eq!(
         ready.trim(),
@@ -482,26 +492,32 @@ fn numa_refill_phase(caps: &Caps)
 
     let mut unpinned_resident = 0u64;
     let mut unpinned_on_node = 0u64;
-    for (index, &node) in (0u64..).zip(&unpinned_nodes)
+    let mut unpinned_chunks = 0usize;
+    let mut unpinned_pages = 0u64;
+    for (unpinned_base, unpinned_len, unpinned_nodes) in &unpinned
     {
-        let chunk = Region {
-            cpu: u64::MAX,
-            base: unpinned_base.saturating_add(index.saturating_mul(CHUNK_LEN)),
-            len: CHUNK_LEN,
-        };
-        let (resident, on_node) = count_region(authority, process, &chunk, node);
-        unpinned_resident = unpinned_resident.saturating_add(resident);
-        unpinned_on_node = unpinned_on_node.saturating_add(on_node);
+        for (index, &node) in (0u64..).zip(unpinned_nodes)
+        {
+            let chunk = Region {
+                cpu: u64::MAX,
+                base: unpinned_base.saturating_add(index.saturating_mul(CHUNK_LEN)),
+                len: CHUNK_LEN,
+            };
+            let (resident, on_node) = count_region(authority, process, &chunk, node);
+            unpinned_resident = unpinned_resident.saturating_add(resident);
+            unpinned_on_node = unpinned_on_node.saturating_add(on_node);
+        }
+        unpinned_chunks = unpinned_chunks.saturating_add(unpinned_nodes.len());
+        unpinned_pages = unpinned_pages.saturating_add(unpinned_len / PAGE_SIZE);
     }
     std::os::seraph::log!(
-        "numa refill unpinned chunks={} resident={unpinned_resident} on_node={unpinned_on_node}",
-        unpinned_nodes.len()
+        "numa refill unpinned chunks={unpinned_chunks} resident={unpinned_resident} \
+         on_node={unpinned_on_node}"
     );
     assert_eq!(
-        unpinned_resident,
-        unpinned_len / PAGE_SIZE,
-        "{PHASE}: unpinned: resident {unpinned_resident} of {} pages (on_node {unpinned_on_node})",
-        unpinned_len / PAGE_SIZE
+        unpinned_resident, unpinned_pages,
+        "{PHASE}: unpinned: resident {unpinned_resident} of {unpinned_pages} pages (on_node \
+         {unpinned_on_node})"
     );
     assert!(
         unpinned_on_node.saturating_mul(8) >= unpinned_resident.saturating_mul(7),
@@ -600,13 +616,14 @@ fn start_spinners(seconds: &[u32], stop: &Arc<AtomicBool>) -> Vec<JoinHandle<()>
 }
 
 /// Run the unpinned round: start the spinners on `seconds`, pin the main
-/// thread to `first` and clear the pin, fill a region of [`UNPINNED_CHUNKS`]
-/// chunks in address order, read the node of the CPU the thread runs on after
-/// each chunk, stop and join the spinners, and print the `numa-unpinned` line.
-/// The CPU is read with `cap_info_thread_placement` of the thread's own cap,
-/// view `THREAD_PLACEMENT_CPU`. Exits [`FIXTURE_REGION_FAILED`],
-/// [`FIXTURE_UNPIN_FAILED`], [`FIXTURE_PLACEMENT_FAILED`] or
-/// [`FIXTURE_NODE_TOO_HIGH`] on the matching failure.
+/// thread to `first` and clear the pin, fill [`UNPINNED_REGIONS`] regions of
+/// [`UNPINNED_CHUNKS`] chunks each in address order, read the node of the CPU
+/// the thread runs on after each chunk, stop and join the spinners, and print
+/// a `numa-unpinned` line for each region. The CPU is read with
+/// `cap_info_thread_placement` of the thread's own cap, view
+/// `THREAD_PLACEMENT_CPU`. Exits [`FIXTURE_REGION_FAILED`],
+/// [`FIXTURE_UNPIN_FAILED`] or [`FIXTURE_PLACEMENT_FAILED`] on the matching
+/// failure.
 fn unpinned_round(first: u32, seconds: &[u32])
 {
     let stop = Arc::new(AtomicBool::new(false));
@@ -618,41 +635,46 @@ fn unpinned_round(first: u32, seconds: &[u32])
         exit(FIXTURE_UNPIN_FAILED);
     }
     std::thread::yield_now();
-    let Ok(region) = register_demand_paged(UNPINNED_CHUNKS.saturating_mul(CHUNK_PAGES))
-    else
+    let mut lines = Vec::new();
+    for _ in 0..UNPINNED_REGIONS
     {
-        exit(FIXTURE_REGION_FAILED);
-    };
-    let base = region.va_start();
-    let mut digits = String::new();
-    for chunk in 0..UNPINNED_CHUNKS
-    {
-        for page in 0..CHUNK_PAGES
+        let Ok(region) = register_demand_paged(UNPINNED_CHUNKS.saturating_mul(CHUNK_PAGES))
+        else
         {
-            let at = base
-                .saturating_add(chunk.saturating_mul(CHUNK_LEN))
-                .saturating_add(page.saturating_mul(PAGE_SIZE));
-            // SAFETY: as in [`touch_region`].
-            unsafe { std::ptr::write_volatile(at as *mut u8, 1) };
+            exit(FIXTURE_REGION_FAILED);
+        };
+        let base = region.va_start();
+        let mut nodes = Vec::new();
+        for chunk in 0..UNPINNED_CHUNKS
+        {
+            for page in 0..CHUNK_PAGES
+            {
+                let at = base
+                    .saturating_add(chunk.saturating_mul(CHUNK_LEN))
+                    .saturating_add(page.saturating_mul(PAGE_SIZE));
+                // SAFETY: as in [`touch_region`].
+                unsafe { std::ptr::write_volatile(at as *mut u8, 1) };
+            }
+            let node = syscall::cap_info_thread_placement(thread, THREAD_PLACEMENT_CPU)
+                .and_then(syscall::cpu_node)
+                .unwrap_or_else(|_| exit(FIXTURE_PLACEMENT_FAILED));
+            nodes.push(node.to_string());
         }
-        let node = syscall::cap_info_thread_placement(thread, THREAD_PLACEMENT_CPU)
-            .and_then(syscall::cpu_node)
-            .unwrap_or_else(|_| exit(FIXTURE_PLACEMENT_FAILED));
-        let digit = u32::try_from(node)
-            .ok()
-            .and_then(|n| char::from_digit(n, 10))
-            .unwrap_or_else(|| exit(FIXTURE_NODE_TOO_HIGH));
-        digits.push(digit);
+        lines.push(format!(
+            "numa-unpinned {base:x} {:x} {}",
+            UNPINNED_CHUNKS.saturating_mul(CHUNK_LEN),
+            nodes.join(",")
+        ));
     }
     stop.store(true, Ordering::Relaxed);
     for spinner in spinners
     {
         let _ = spinner.join();
     }
-    println!(
-        "numa-unpinned {base:x} {:x} {digits}",
-        UNPINNED_CHUNKS.saturating_mul(CHUNK_LEN)
-    );
+    for line in lines
+    {
+        println!("{line}");
+    }
     let _ = std::io::stdout().flush();
 }
 

@@ -9580,7 +9580,7 @@ mod tests
     /// Slots a release or a seal reads at most for each level of the caller's
     /// grant tree: the descents that find the grant and the head frame's link,
     /// and the removal's path, rebalanced ([`crate::aa::remove`]).
-    const GRANT_OP_LEVEL_READS: u64 = 32;
+    const GRANT_OP_LEVEL_READS: u64 = 5;
 
     /// The slots `RELEASE_MEMORY_CAPS` and `SEAL_OBJECT` read to take one
     /// grant of a caller that holds `n` (`n` at least 2), the oldest, which

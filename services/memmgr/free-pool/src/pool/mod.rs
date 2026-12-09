@@ -575,7 +575,8 @@ impl FreePool
     }
 
     /// Pages of the runs on the pool's lists, which a selection takes from:
-    /// the free pages less the cached ones.
+    /// the free pages less the cached and the reserved ones
+    /// ([`FreePool::cached_pages`], [`FreePool::reserved_pages`]).
     #[must_use]
     pub fn pooled_pages(&self) -> u64
     {

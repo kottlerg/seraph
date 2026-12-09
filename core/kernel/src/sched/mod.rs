@@ -3784,6 +3784,7 @@ fn idle_tcb(cpu: usize, stack_top: u64) -> ThreadControlBlock
         lent_turn: core::sync::atomic::AtomicU64::new(0),
         cpu_affinity: cpu as u32,
         resident_cpu: cpu as u32,
+        dispatched: core::sync::atomic::AtomicBool::new(true),
         placement: crate::sched::thread::PlacementCounts::new(),
         serves_reply_recv: core::sync::atomic::AtomicBool::new(false),
         run_queue_next: None,
@@ -7556,15 +7557,32 @@ impl IdleScan
     /// `None` otherwise, and is called only for a non-zero load while no
     /// backlogged CPU is recorded, the one case where the answer can matter, so
     /// an idle CPU's scan reads no run-queue mask of an idle remote CPU, nor
-    /// any past the first backlog. A CPU replaces the recorded heaviest only
-    /// with a strictly greater load, so ties go to the CPU noted first.
-    fn note(&mut self, cpu: usize, load: u32, backlog: impl FnOnce() -> Option<u32>)
+    /// any past the first backlog. A CPU replaces the recorded heaviest with a
+    /// strictly greater load, and with an equal load past the imbalance
+    /// threshold only when `off_node` places the recorded CPU on another NUMA
+    /// node than the idle CPU and `cpu` on its own (core/kernel/docs/scheduler.md
+    /// § NUMA Awareness); other ties go to the CPU noted first. `off_node` is
+    /// called only for such a tie, the only one whose CPU the idle CPU pulls
+    /// from at once.
+    fn note(
+        &mut self,
+        cpu: usize,
+        load: u32,
+        backlog: impl FnOnce() -> Option<u32>,
+        off_node: impl Fn(usize) -> bool,
+    )
     {
         if load == 0
         {
             return;
         }
-        if self.heaviest.is_none_or(|(_, max)| load > max)
+        if self.heaviest.is_none_or(|(heaviest, max)| {
+            load > max
+                || (load == max
+                    && exceeds_imbalance(load, 0)
+                    && off_node(heaviest)
+                    && !off_node(cpu))
+        })
         {
             self.heaviest = Some((cpu, load));
         }
@@ -7654,6 +7672,9 @@ trait IdlePullView
     /// Whether a sibling of the idle CPU, another CPU of its core, has work
     /// (`PerCpuScheduler::has_no_work` does not hold for it).
     fn sibling_busy(&self) -> bool;
+    /// Whether `cpu` lies on another NUMA node than the idle CPU
+    /// ([`on_other_node`]).
+    fn off_node(&self, cpu: usize) -> bool;
 }
 
 /// What an idle CPU keeps from one idle tick to the next: the
@@ -7684,8 +7705,9 @@ const fn cpu_after(cpu: usize, cpu_count: usize) -> usize
 
 /// Scan the window of `this_cpu` from `start` ([`ScanWindow`], which leaves
 /// `this_cpu` out) but `skip` through [`IdleScan::note`]: one load per CPU,
-/// and one run-queue mask read per CPU whose load is non-zero up to the first
-/// with a queued thread. `skip` stays in the window, so a scan that skips the
+/// one run-queue mask read per CPU whose load is non-zero up to the first
+/// with a queued thread, and on a machine of more than one NUMA node the nodes
+/// of two CPUs per tie on the heaviest load past the threshold. `skip` stays in the window, so a scan that skips the
 /// victim of a pull reads the same window less that CPU.
 fn idle_scan(
     view: &impl IdlePullView,
@@ -7700,7 +7722,12 @@ fn idle_scan(
         .cpus()
         .filter(|&cpu| Some(cpu) != skip)
     {
-        scan.note(cpu, view.load(cpu), || view.backlog(cpu));
+        scan.note(
+            cpu,
+            view.load(cpu),
+            || view.backlog(cpu),
+            |c| view.off_node(c),
+        );
     }
     scan
 }
@@ -7863,7 +7890,9 @@ const fn pass_broken_candidate(
 /// the imbalance threshold over an empty queue, or else, as `Err`, where the
 /// CPU's `balance_cursor` moves ([`ScanWindow::moved_cursor`]), so the next
 /// empty-queue tick reads the next window. A window that holds every other CPU
-/// yields the most-loaded one ([`heaviest_in_window`]) and moves no cursor. A
+/// yields the most-loaded one ([`heaviest_in_window`], a tie going to a CPU
+/// `off_node` does not place on another NUMA node than the busy CPU) and
+/// moves no cursor. A
 /// narrower one yields the first such CPU in its order, so that moving the
 /// cursor past a victim the pull found nothing on
 /// ([`balance_cursor_after_pull`]) skips no CPU: a heavier victim later in the
@@ -7872,11 +7901,12 @@ const fn pass_broken_candidate(
 fn empty_queue_victim(
     window: ScanWindow,
     load: impl Fn(usize) -> u32,
+    off_node: impl Fn(usize) -> bool,
 ) -> Result<usize, Option<usize>>
 {
     if window.covers_all()
     {
-        return match heaviest_in_window(window, load)
+        return match heaviest_in_window(window, load, off_node)
         {
             Some((cpu, load)) if exceeds_imbalance(load, 0) => Ok(cpu),
             _ => Err(None),
@@ -7915,15 +7945,27 @@ fn balance_cursor_after_pull(
 
 /// The most-loaded CPU of `window` by `load` and its load, or `None` when
 /// every CPU the window holds has a load of zero: one `load` per CPU of the
-/// window. Ties go to the first read.
-fn heaviest_in_window(window: ScanWindow, load: impl Fn(usize) -> u32) -> Option<(usize, u32)>
+/// window. A tie past the imbalance threshold goes to a CPU `off_node` does
+/// not place on another NUMA node (core/kernel/docs/scheduler.md § NUMA
+/// Awareness), read only for such a tie; other ties go to the first read.
+fn heaviest_in_window(
+    window: ScanWindow,
+    load: impl Fn(usize) -> u32,
+    off_node: impl Fn(usize) -> bool,
+) -> Option<(usize, u32)>
 {
-    let mut heaviest = None;
+    let mut heaviest: Option<(usize, u32)> = None;
     let mut max_load = 0u32;
     for cpu in window.cpus()
     {
         let cpu_load = load(cpu);
-        if cpu_load > max_load
+        let wins_tie = || {
+            cpu_load == max_load
+                && exceeds_imbalance(cpu_load, 0)
+                && heaviest.is_some_and(|(held, _)| off_node(held))
+                && !off_node(cpu)
+        };
+        if cpu_load > max_load || wins_tie()
         {
             max_load = cpu_load;
             heaviest = Some((cpu, cpu_load));
@@ -8000,6 +8042,11 @@ impl IdlePullView for KernelCpus
     {
         crate::topology::busy_siblings(self.this_cpu, |cpu| !self.scheduler(cpu).has_no_work()) != 0
     }
+
+    fn off_node(&self, cpu: usize) -> bool
+    {
+        on_other_node(self.this_cpu, cpu)
+    }
 }
 
 /// Per-tick load-balance step of a CPU running a thread other than its idle
@@ -8052,7 +8099,7 @@ unsafe fn try_pull_balance(this_cpu: usize)
             // through shared references only; the load is atomic.
             unsafe { (*their_sched).current_load() }
         };
-        match empty_queue_victim(window, load)
+        match empty_queue_victim(window, load, |cpu| on_other_node(this_cpu, cpu))
         {
             Ok(cpu) => cpu,
             Err(moved) =>
@@ -8440,10 +8487,16 @@ struct PushScan
 /// more, so the push's bound is one tick there): of those whose effective rank by `rank`
 /// is below `level`'s, so that the thread outranks everything there, the one
 /// of the lowest rank, a tie going to the lower load by `load`, then to the
-/// fewest busy SMT siblings by `busy_siblings`, then to the first read, as an
-/// RT wake is placed (core/kernel/docs/scheduler.md § Thread Assignment,
+/// fewest busy SMT siblings by `busy_siblings`, then to a CPU `off_node` does
+/// not place on another NUMA node than `this_cpu`, then to the first read, as
+/// an RT wake is placed (core/kernel/docs/scheduler.md § Thread Assignment,
 /// § Load Balancing, "RT push"). Two `rank` reads and one `load` read per CPU
 /// below the level, one `rank` read for any other.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the scan's window and level, and one reader for each term of the push's key, which \
+              the host tests replace one by one"
+)]
 fn rt_push_target(
     this_cpu: usize,
     cpu_count: usize,
@@ -8452,6 +8505,7 @@ fn rt_push_target(
     rank: impl Fn(usize) -> u32,
     load: impl Fn(usize) -> u32,
     busy_siblings: impl Fn(usize) -> u32,
+    off_node: impl Fn(usize) -> bool,
 ) -> PushScan
 {
     let level_rank = run_queue::level_rank(level);
@@ -8460,6 +8514,7 @@ fn rt_push_target(
         window.cpus().filter(|&cpu| rank(cpu) < level_rank),
         |cpu| (rank(cpu), load(cpu)),
         busy_siblings,
+        off_node,
     );
     PushScan {
         target: best.map(|(cpu, _)| cpu),
@@ -8502,6 +8557,7 @@ unsafe fn try_push_waiting_rt(this_cpu: usize, level: u8)
         |cpu| scheduler(cpu).ranks().effective(),
         |cpu| scheduler(cpu).current_load(),
         |cpu| crate::topology::busy_siblings(cpu, |sibling| !scheduler(sibling).has_no_work()),
+        |cpu| on_other_node(this_cpu, cpu),
     );
     let Some(target) = scan.target
     else
@@ -9521,7 +9577,8 @@ impl WakeTarget
 ///
 /// The policy (hard affinity, save-window pin, an RT thread's CPU where it
 /// runs at once or else of the lowest rank, sticky preferred CPU, min load
-/// with ties to the CPU with the fewest busy SMT siblings) is specified in
+/// with ties to the CPU with the fewest busy SMT siblings, then to one of the
+/// thread's NUMA node) is specified in
 /// core/kernel/docs/scheduling-internals.md § Wake Protocol Invariants,
 /// "Target CPU selection", and decided by [`place_wake`].
 ///
@@ -9698,6 +9755,11 @@ trait WakeView
     fn ranks(&self, cpu: usize) -> CpuRanks;
     /// How many SMT siblings of `cpu` are at work (`topology::busy_siblings`).
     fn busy_siblings(&self, cpu: usize) -> u32;
+    /// Whether `cpu` lies on another NUMA node than the woken thread's preferred
+    /// CPU ([`on_other_node`]): false on a machine of one node, and for a thread
+    /// never dispatched, whose preferred CPU is no home
+    /// (`ThreadControlBlock::dispatched`).
+    fn off_node(&self, cpu: usize) -> bool;
     /// Where this CPU's placement scans start (`PerCpuScheduler::wake_cursor`).
     fn wake_cursor(&self) -> usize;
     /// Record `cpu` as where this CPU's next placement scan starts.
@@ -9924,13 +9986,15 @@ fn place_by_rank_and_load(view: &impl WakeView, exclude: Option<usize>, hint: Wa
 
     // Scan the ELIGIBLE CPUs of this CPU's window for min load, ties going to
     // the CPU with the fewest siblings at work (core/kernel/docs/scheduler.md
-    // § SMT Awareness), then to the first read. `usize::MAX` marks "no
-    // eligible CPU" (degenerate: cpu_count == 1 and that CPU excluded).
+    // § SMT Awareness), then to a CPU of the thread's NUMA node (§ NUMA
+    // Awareness), then to the first read. `usize::MAX` marks "no eligible CPU"
+    // (degenerate: cpu_count == 1 and that CPU excluded).
     let window = wake_window(view, cpu_count);
     let (min_cpu, min_load) = least_loaded_cpu(
         window.cpus().filter(|&c| eligible(c)),
         |cpu| view.load(cpu),
         |cpu| view.busy_siblings(cpu),
+        |cpu| view.off_node(cpu),
     )
     .unwrap_or((usize::MAX, u32::MAX));
     pass_wake_window(view, window);
@@ -9974,8 +10038,9 @@ fn place_by_rank_and_load(view: &impl WakeView, exclude: Option<usize>, hint: Wa
 /// that CPU's effective rank, [`CpuRanks`]), and otherwise the eligible CPU of
 /// the lowest effective rank in this CPU's wake window ([`wake_window`]), a
 /// tie going to the lower load, then to the CPU with the fewest busy SMT
-/// siblings, then to the first read, the lowest index in a boot no window
-/// narrows (core/kernel/docs/scheduling-internals.md § Wake Protocol Invariants,
+/// siblings, then to a CPU of the thread's NUMA node, then to the first read,
+/// the lowest index in a boot no window narrows
+/// (core/kernel/docs/scheduling-internals.md § Wake Protocol Invariants,
 /// "Target CPU selection"). `None` for a fair thread, which the sticky and
 /// least-load rules place, and when no CPU is eligible.
 ///
@@ -10032,6 +10097,7 @@ fn place_rt_wake(
             .filter(|&cpu| eligible(cpu) && Some(cpu) != left_out),
         |cpu| (rank(cpu), view.load(cpu)),
         |cpu| view.busy_siblings(cpu),
+        |cpu| view.off_node(cpu),
     );
     pass_wake_window(view, window);
     lowest.map(|(cpu, _)| cpu)
@@ -10188,6 +10254,17 @@ impl WakeView for KernelWake
         crate::topology::busy_siblings(cpu, |sibling| !Self::scheduler(sibling).has_no_work())
     }
 
+    fn off_node(&self, cpu: usize) -> bool
+    {
+        // SAFETY: tcb is valid; dispatched is read as a placement hint.
+        let dispatched = unsafe {
+            (*self.tcb)
+                .dispatched
+                .load(core::sync::atomic::Ordering::Relaxed)
+        };
+        dispatched && on_other_node(self.preferred(), cpu)
+    }
+
     fn wake_cursor(&self) -> usize
     {
         Self::scheduler(self.this_cpu()).wake_cursor()
@@ -10200,56 +10277,95 @@ impl WakeView for KernelWake
 }
 
 /// The least-loaded CPU of `cpus` by `load` and its load, ties going to the
-/// one with the fewest siblings at work by `busy_siblings`, then to the first
-/// in `cpus`' order; `None` when `cpus` is empty. The load is a CPU's
-/// `current_load`, or for an RT wake its effective rank and then its
-/// `current_load` ([`place_rt_wake`]). The placement's core spread
-/// (core/kernel/docs/scheduler.md § SMT Awareness): among CPUs of equal load,
-/// one whose core has no other thread running takes the thread.
+/// one with the fewest siblings at work by `busy_siblings`, then to one that
+/// `off_node` does not place on another NUMA node than the thread's, then to
+/// the first in `cpus`' order; `None` when `cpus` is empty. The load is a
+/// CPU's `current_load`, or for an RT wake or push its effective rank and then
+/// its `current_load` ([`place_rt_wake`], [`rt_push_target`]). The
+/// placement's core spread (core/kernel/docs/scheduler.md § SMT Awareness):
+/// among CPUs of equal load, one whose core has no other thread running takes
+/// the thread. The node term ranks last (§ NUMA Awareness): it decides only
+/// between CPUs the load and the core spread rank as equal, so no CPU is chosen
+/// that a node-blind scan would rank below another.
 ///
 /// `busy_siblings` is called only for a CPU whose load equals the least seen
-/// so far, at most once each, and not again once a CPU with no busy sibling
-/// holds the least load, so a scan of CPUs whose loads differ, or one that
-/// meets an idle core early, walks few rings.
+/// so far, and `off_node` only for one whose busy-sibling count also equals
+/// the least seen at that load, each at most once a CPU, and neither again once
+/// a CPU of the thread's node with no busy sibling holds the least load, so a
+/// scan of CPUs whose loads differ, or one that meets such a CPU early, walks
+/// few rings and reads few nodes.
 fn least_loaded_cpu<L: Ord + Copy>(
     cpus: impl Iterator<Item = usize>,
     load: impl Fn(usize) -> L,
     busy_siblings: impl Fn(usize) -> u32,
+    off_node: impl Fn(usize) -> bool,
 ) -> Option<(usize, L)>
 {
-    // The best CPU, its load, and its busy-sibling count once computed.
-    let mut best: Option<(usize, L, Option<u32>)> = None;
+    /// The best CPU read so far, with its tie-break terms once computed.
+    #[derive(Clone, Copy)]
+    struct Best<L>
+    {
+        cpu: usize,
+        load: L,
+        busy: Option<u32>,
+        off_node: Option<bool>,
+    }
+    let fresh = |cpu: usize, load: L| Best {
+        cpu,
+        load,
+        busy: None,
+        off_node: None,
+    };
+    let mut best: Option<Best<L>> = None;
     for cpu in cpus
     {
         let cpu_load = load(cpu);
-        let Some((best_cpu, best_load, best_busy)) = best
+        let Some(mut held) = best
         else
         {
-            best = Some((cpu, cpu_load, None));
+            best = Some(fresh(cpu, cpu_load));
             continue;
         };
-        if cpu_load < best_load
+        if cpu_load < held.load
         {
-            best = Some((cpu, cpu_load, None));
+            best = Some(fresh(cpu, cpu_load));
             continue;
         }
-        if cpu_load > best_load
+        if cpu_load > held.load
         {
             continue;
         }
-        let best_busy = best_busy.unwrap_or_else(|| busy_siblings(best_cpu));
-        best = Some((best_cpu, best_load, Some(best_busy)));
-        if best_busy == 0
+        let held_busy = *held.busy.get_or_insert_with(|| busy_siblings(held.cpu));
+        // A CPU of an idle core is beaten only by one of the thread's node
+        // with no busy sibling either: its node is read once it ties.
+        if held_busy == 0 && !*held.off_node.get_or_insert_with(|| off_node(held.cpu))
         {
+            best = Some(held);
             continue;
         }
         let cpu_busy = busy_siblings(cpu);
-        if cpu_busy < best_busy
+        if cpu_busy < held_busy
         {
-            best = Some((cpu, cpu_load, Some(cpu_busy)));
+            best = Some(Best {
+                busy: Some(cpu_busy),
+                ..fresh(cpu, cpu_load)
+            });
+            continue;
         }
+        if cpu_busy == held_busy
+            && *held.off_node.get_or_insert_with(|| off_node(held.cpu))
+            && !off_node(cpu)
+        {
+            held = Best {
+                cpu,
+                load: cpu_load,
+                busy: Some(cpu_busy),
+                off_node: Some(false),
+            };
+        }
+        best = Some(held);
     }
-    best.map(|(cpu, cpu_load, _)| (cpu, cpu_load))
+    best.map(|held| (held.cpu, held.load))
 }
 
 /// Test stub for `select_target_cpu` (always returns CPU 0).
@@ -10257,6 +10373,24 @@ fn least_loaded_cpu<L: Ord + Copy>(
 pub unsafe fn select_target_cpu(_tcb: *mut ThreadControlBlock) -> usize
 {
     0
+}
+
+/// Whether `cpu` lies on another NUMA node than `home`, the node term of
+/// placement and the pulls, which ranks below every other term
+/// (core/kernel/docs/scheduler.md § NUMA Awareness): false on a machine of one
+/// node, which reads no CPU's node, and for a CPU index past the CPU count.
+#[cfg(not(test))]
+fn on_other_node(home: usize, cpu: usize) -> bool
+{
+    if crate::numa::node_count() <= 1
+    {
+        return false;
+    }
+    match (crate::numa::cpu_node(home), crate::numa::cpu_node(cpu))
+    {
+        (Some(home_node), Some(cpu_node)) => home_node != cpu_node,
+        _ => false,
+    }
 }
 
 /// Wake `target_cpu` after a link on its run queues: clear its idle wake flag
@@ -10858,6 +10992,9 @@ unsafe fn mark_dispatched(
         );
         (*tcb).state = ThreadState::Running;
         (*tcb).resident_cpu = cpu as u32;
+        (*tcb)
+            .dispatched
+            .store(true, core::sync::atomic::Ordering::Relaxed);
         // The level its slice is measured by (`timer_tick` may not read
         // `priority` without this sched_lock).
         sched.set_current_level((*tcb).priority);
@@ -12983,6 +13120,12 @@ pub unsafe fn enter() -> !
     sched.set_current_level(init_level);
     // SAFETY: as for the priority read above.
     unsafe { (*tcb).state = thread::ThreadState::Running };
+    // SAFETY: as for the priority read above.
+    unsafe {
+        (*tcb)
+            .dispatched
+            .store(true, core::sync::atomic::Ordering::Relaxed);
+    };
     // SAFETY: as for the priority read above; this function holds the only
     // reference to the init TCB until it enters user mode.
     let init_tcb = unsafe { &mut *tcb };
@@ -13495,7 +13638,7 @@ mod idle_pull_tests
         let mut scan = IdleScan::EMPTY;
         for &(cpu, load, queued) in samples
         {
-            scan.note(cpu, load, || queued.then_some(0));
+            scan.note(cpu, load, || queued.then_some(0), |_| false);
         }
         scan
     }
@@ -13560,6 +13703,8 @@ mod idle_pull_tests
         load_reads: core::cell::Cell<usize>,
         /// The most loads one tick read.
         most_reads_in_a_tick: usize,
+        /// The CPUs on another NUMA node than the idle CPU.
+        other_node: Vec<bool>,
     }
 
     impl Model
@@ -13576,6 +13721,7 @@ mod idle_pull_tests
                 relink_on_pull: None,
                 load_reads: core::cell::Cell::new(0),
                 most_reads_in_a_tick: 0,
+                other_node: vec![false; cpus.len()],
             }
         }
 
@@ -13682,6 +13828,61 @@ mod idle_pull_tests
         {
             self.sibling_busy
         }
+
+        fn off_node(&self, cpu: usize) -> bool
+        {
+            self.other_node[cpu]
+        }
+    }
+
+    // The defect caught: an idle CPU's pull above the threshold, or a busy
+    // CPU's empty-queue pull, taking from a CPU of another NUMA node while one
+    // of its own node is as loaded, or the node overriding a heavier load; or
+    // a tie at or below the threshold, which no pull takes at once, reading
+    // nodes.
+    #[test]
+    fn a_tie_on_the_heaviest_load_past_the_threshold_goes_to_the_pullers_node()
+    {
+        let past = LOAD_BALANCE_IMBALANCE_THRESHOLD + 1;
+        let off = [true, true, false, false];
+        let fold = |samples: &[(usize, u32)]| {
+            let mut scan = IdleScan::EMPTY;
+            for &(cpu, load) in samples
+            {
+                scan.note(cpu, load, || None, |c| off[c]);
+            }
+            scan.heaviest
+        };
+        assert_eq!(fold(&[(0, past), (1, past), (2, past)]), Some((2, past)));
+        assert_eq!(fold(&[(0, past + 1), (2, past)]), Some((0, past + 1)));
+        let mut below = IdleScan::EMPTY;
+        below.note(0, 2, || None, |_| false);
+        below.note(
+            2,
+            2,
+            || None,
+            |_| panic!("a node read for a tie below the threshold"),
+        );
+        assert_eq!(below.heaviest, Some((0, 2)));
+
+        // The tick of idle CPU 3 pulls from CPU 2, of its node.
+        let mut model = Model::idle_but(4, &[(0, busy(0, past - 1)), (2, busy(0, past - 1))]);
+        model.other_node = off.to_vec();
+        assert_eq!(model.ticks_to_pull(3, 1), Some(1));
+        assert_eq!(model.moved_from, Some(2));
+
+        // A busy CPU 3's empty-queue scan likewise.
+        let window = ScanWindow::new(4, 0, Some(3));
+        let loads = [past, past, past, 0];
+        assert_eq!(
+            empty_queue_victim(window, |cpu| loads[cpu], |c| off[c]),
+            Ok(2)
+        );
+        let loads = [past + 1, past, past, 0];
+        assert_eq!(
+            empty_queue_victim(window, |cpu| loads[cpu], |c| off[c]),
+            Ok(0)
+        );
     }
 
     // The defect caught: a backlog at or below the threshold left on its CPU
@@ -13917,11 +14118,21 @@ mod idle_pull_tests
     fn the_scan_keeps_the_first_most_loaded_cpu_and_the_first_backlog()
     {
         let mut empty = IdleScan::EMPTY;
-        empty.note(1, 0, || panic!("the mask of an empty CPU is read"));
+        empty.note(
+            1,
+            0,
+            || panic!("the mask of an empty CPU is read"),
+            |_| false,
+        );
         assert_eq!(empty, IdleScan::EMPTY);
 
         let mut scan = folded(&[(0, 2, false), (1, 3, false), (2, 2, true), (3, 3, true)]);
-        scan.note(4, 4, || panic!("a mask past the first backlog is read"));
+        scan.note(
+            4,
+            4,
+            || panic!("a mask past the first backlog is read"),
+            |_| false,
+        );
         assert_eq!(scan.heaviest, Some((4, 4)));
         assert_eq!(scan.backlogged, Some(bl(2)));
     }
@@ -14451,10 +14662,14 @@ mod idle_pull_tests
                     {
                         let window = ScanWindow::new(count, cursor, Some(this_cpu));
                         let reads = core::cell::Cell::new(0usize);
-                        let pick = empty_queue_victim(window, |cpu| {
-                            reads.set(reads.get() + 1);
-                            if cpu == heavy { heavy_load } else { 0 }
-                        });
+                        let pick = empty_queue_victim(
+                            window,
+                            |cpu| {
+                                reads.set(reads.get() + 1);
+                                if cpu == heavy { heavy_load } else { 0 }
+                            },
+                            |_| false,
+                        );
                         assert!(reads.get() <= CPU_SCAN_WINDOW);
                         match pick
                         {
@@ -14511,7 +14726,7 @@ mod idle_pull_tests
                                 cpu if cpu == pullable => pullable_load,
                                 _ => 0,
                             };
-                            match empty_queue_victim(window, load)
+                            match empty_queue_victim(window, load, |_| false)
                             {
                                 Ok(cpu) if cpu == pullable =>
                                 {
@@ -14717,6 +14932,7 @@ mod rt_push_tests
             |cpu| ranks[cpu],
             |cpu| loads[cpu],
             |_| 0,
+            |_| false,
         )
         .target
     }
@@ -14756,6 +14972,7 @@ mod rt_push_tests
                 },
                 |_| 0,
                 |_| 0,
+                |_| false,
             );
             if scan.target.is_some() || read.borrow()[this_cpu]
             {
@@ -14814,6 +15031,7 @@ mod rt_push_tests
             },
             |_| 0,
             |_| 0,
+            |_| false,
         );
         assert_eq!(reads.get(), CPU_SCAN_WINDOW);
         assert_eq!(
@@ -14835,7 +15053,16 @@ mod rt_push_tests
                 above
             }
         };
-        let first = rt_push_target(5, cpu_count, 0, RT_PRIORITY_MIN, rank, |_| 0, |_| 0);
+        let first = rt_push_target(
+            5,
+            cpu_count,
+            0,
+            RT_PRIORITY_MIN,
+            rank,
+            |_| 0,
+            |_| 0,
+            |_| false,
+        );
         assert_eq!(first.target, None);
         let second = rt_push_target(
             5,
@@ -14845,8 +15072,37 @@ mod rt_push_tests
             rank,
             |_| 0,
             |_| 0,
+            |_| false,
         );
         assert_eq!(second.target, Some(2 * CPU_SCAN_WINDOW));
+    }
+
+    // The defect caught: an RT push to a CPU of another NUMA node while one
+    // of the pushing CPU's node is as good, or the node overriding a lower
+    // load or fewer busy SMT siblings.
+    #[test]
+    fn a_push_tie_goes_to_a_cpu_of_the_pushing_cpus_node()
+    {
+        let fair = run_queue::level_rank(syscall::PRIORITY_MIN);
+        // Pushed from CPU 0; CPUs 1 and 2 on another node, CPU 3 on its own.
+        let off = [false, true, true, false];
+        let push = |loads: [u32; 4], busy: [u32; 4]| {
+            rt_push_target(
+                0,
+                4,
+                0,
+                RT_PRIORITY_MIN,
+                |_| fair,
+                |cpu| loads[cpu],
+                |cpu| busy[cpu],
+                |cpu| off[cpu],
+            )
+            .target
+        };
+        assert_eq!(push([0; 4], [0; 4]), Some(3));
+        assert_eq!(push([0, 0, 1, 1], [0; 4]), Some(1));
+        assert_eq!(push([0; 4], [0, 0, 0, 1]), Some(1));
+        assert_eq!(push([0; 4], [0, 1, 1, 1]), Some(3));
     }
 
     // Defect caught: a push to a CPU whose effective rank is at or above the
@@ -14922,6 +15178,7 @@ mod placement_tests
                 asked.borrow_mut().push(cpu);
                 busy[cpu]
             },
+            |_| false,
         )
     }
 
@@ -14955,7 +15212,131 @@ mod placement_tests
     #[test]
     fn no_cpu_gives_none()
     {
-        assert_eq!(least_loaded_cpu(0..0, |_| 0, |_| 0), None);
+        assert_eq!(least_loaded_cpu(0..0, |_| 0, |_| 0, |_| false), None);
+    }
+
+    /// `least_loaded_cpu` over CPUs `0..loads.len()` with `loads`, `busy`
+    /// (busy siblings per CPU) and `off` (the CPUs on another node than the
+    /// thread's), recording each CPU whose node was asked for.
+    fn pick_on_nodes(
+        loads: &[u32],
+        busy: &[u32],
+        off: &[bool],
+        asked: &mut Vec<usize>,
+    ) -> Option<(usize, u32)>
+    {
+        let asked = core::cell::RefCell::new(asked);
+        least_loaded_cpu(
+            0..loads.len(),
+            |cpu| loads[cpu],
+            |cpu| busy[cpu],
+            |cpu| {
+                asked.borrow_mut().push(cpu);
+                off[cpu]
+            },
+        )
+    }
+
+    // The defect caught: a tie on the load and the busy siblings going to a
+    // CPU of another NUMA node while one of the thread's node is as good, or
+    // the node term overriding a lower load or fewer busy siblings, so a
+    // placement is worse than a node-blind one (an idle core given up for a
+    // busy one of the thread's node).
+    #[test]
+    fn the_node_decides_only_between_cpus_of_equal_load_and_busy_siblings()
+    {
+        let mut asked = Vec::new();
+        let off = [true, true, false, false];
+        // Equal on both terms: the thread's node.
+        assert_eq!(
+            pick_on_nodes(&[0; 4], &[0; 4], &off, &mut asked),
+            Some((2, 0))
+        );
+        // A lower load elsewhere wins.
+        assert_eq!(
+            pick_on_nodes(&[0, 1, 1, 1], &[0; 4], &off, &mut asked),
+            Some((0, 0))
+        );
+        // An idle core elsewhere wins over a busy sibling at home.
+        assert_eq!(
+            pick_on_nodes(&[0; 4], &[0, 1, 1, 1], &off, &mut asked),
+            Some((0, 0))
+        );
+        // Among equal sibling counts the node decides.
+        assert_eq!(
+            pick_on_nodes(&[0; 4], &[1, 1, 1, 0], &off, &mut asked),
+            Some((3, 0))
+        );
+        assert_eq!(
+            pick_on_nodes(&[0; 4], &[1, 1, 1, 1], &off, &mut asked),
+            Some((2, 0))
+        );
+    }
+
+    // The defect caught: nodes read for CPUs that cannot win (a load or a
+    // sibling count above the best), or read again once a CPU of the thread's
+    // node with no busy sibling holds the least load, so the wake path's cost
+    // grows with the CPU count on a machine of several nodes.
+    #[test]
+    fn nodes_are_read_only_for_full_ties_until_a_home_idle_core_is_found()
+    {
+        let mut asked = Vec::new();
+        let off = [true, false, false, false];
+        assert_eq!(
+            pick_on_nodes(&[3, 2, 1, 0], &[0; 4], &off, &mut asked),
+            Some((3, 0))
+        );
+        assert_eq!(asked, Vec::<usize>::new());
+        assert_eq!(
+            pick_on_nodes(&[0, 0, 0, 0], &[1, 1, 0, 0], &off, &mut asked),
+            Some((2, 0))
+        );
+        // CPU 1, of the thread's node, ties CPU 0 on the load and the siblings
+        // and takes the lead; CPU 2 has fewer busy siblings and, of the
+        // thread's node too, ends the reads.
+        assert_eq!(asked, vec![0, 1, 2]);
+        asked.clear();
+        assert_eq!(
+            pick_on_nodes(&[0, 0, 0, 0], &[0, 0, 0, 0], &off, &mut asked),
+            Some((1, 0))
+        );
+        assert_eq!(asked, vec![0, 1]);
+    }
+
+    // The defect caught: a fair or an RT wake sent to an idle CPU of another
+    // NUMA node than its preferred CPU's while one of that node idles too (the
+    // first read, the node-blind tie), or a thread kept queued on its node
+    // while another node's CPU idles (the node made a cost), or a thread never
+    // dispatched drawn to node 0 by the `resident_cpu` of 0 it is created with.
+    #[test]
+    fn a_wake_goes_to_an_idle_cpu_of_its_node_when_one_is_as_good()
+    {
+        // CPUs 0 and 1 on node 0, 2 and 3 on node 1; the thread prefers CPU 3,
+        // which runs another thread.
+        let mut fair = Wake::new(4, 3, 0);
+        fair.nodes = vec![0, 0, 1, 1];
+        fair.loads = vec![0, 0, 0, 1];
+        assert_eq!(fair.place(None, WakeHint::None), 2);
+        // Its node has no idle CPU: an idle CPU of the other node takes it.
+        fair.loads = vec![0, 0, 1, 1];
+        assert_eq!(fair.place(None, WakeHint::None), 0);
+        // A thread never dispatched has no node.
+        fair.loads = vec![0, 0, 0, 1];
+        fair.dispatched = false;
+        assert_eq!(fair.place(None, WakeHint::None), 0);
+
+        let mut rt = Wake::new(4, 3, 0);
+        rt.nodes = vec![0, 0, 1, 1];
+        rt.level = WOKEN;
+        rt.ranks = vec![
+            runs(IDLE_PRIORITY),
+            runs(IDLE_PRIORITY),
+            runs(IDLE_PRIORITY),
+            runs(TOP),
+        ];
+        assert_eq!(rt.place(None, WakeHint::None), 2);
+        rt.ranks[2] = runs(TOP);
+        assert_eq!(rt.place(None, WakeHint::None), 0);
     }
 
     /// A wake as a host test models it: the woken thread and the CPUs, how
@@ -14986,6 +15367,11 @@ mod placement_tests
         cursor_stores: core::cell::Cell<u32>,
         /// The loads and ranks the placement read, one each per read.
         cpu_reads: core::cell::Cell<usize>,
+        /// Each CPU's NUMA node.
+        nodes: Vec<u32>,
+        /// Whether the thread has been dispatched, so that its preferred CPU
+        /// names its node (`ThreadControlBlock::dispatched`).
+        dispatched: bool,
     }
 
     impl Wake
@@ -15014,6 +15400,8 @@ mod placement_tests
                 cursor: core::cell::Cell::new(0),
                 cursor_stores: core::cell::Cell::new(0),
                 cpu_reads: core::cell::Cell::new(0),
+                nodes: vec![0; cpus],
+                dispatched: true,
             }
         }
 
@@ -15086,6 +15474,11 @@ mod placement_tests
         fn busy_siblings(&self, _cpu: usize) -> u32
         {
             0
+        }
+        fn off_node(&self, cpu: usize) -> bool
+        {
+            let home = self.nodes.get(self.preferred);
+            self.dispatched && home.is_some() && self.nodes.get(cpu) != home
         }
         fn wake_cursor(&self) -> usize
         {
@@ -16214,7 +16607,7 @@ mod outgoing_requeue_tests
         let loads = [u32::from(idle_linked), 0, 0, 0];
         let busy_siblings = [0, 1, 0, 0];
         assert_eq!(
-            least_loaded_cpu(0..4, |cpu| loads[cpu], |cpu| busy_siblings[cpu]),
+            least_loaded_cpu(0..4, |cpu| loads[cpu], |cpu| busy_siblings[cpu], |_| false),
             Some((2, 0))
         );
     }

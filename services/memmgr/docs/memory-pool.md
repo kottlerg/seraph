@@ -1146,13 +1146,12 @@ window class of the thread that receives the fault opening it, so a window never
 on a node farther than the one that thread's refill would use. A later fault on a reserved chunk of
 the window takes its part whatever node its receiving thread is on, so the window lies whole on the
 node it was opened from, as one large page would. The receiving thread's node stands for the
-faulting thread's only while that thread stays on one node: the reply to a fault received on
-another node can move an unpinned thread there, and the scheduler places its other wakes, and pulls
-it, with no regard to its node
-([core/kernel/docs/scheduling-internals.md](../../../core/kernel/docs/scheduling-internals.md) §
-Target CPU selection): a window released on such a fault would keep its filled chunks where they are
-and lose its large leaf, for no locality the thread keeps. On a machine of one node every thread's
-window class is class 0.
+faulting thread's only while that thread stays on one node: the reply to a fault received on another
+node can move an unpinned thread there, and the scheduler places its other wakes, and pulls it, by
+load first, its node deciding only between CPUs it ranks alike
+([core/kernel/docs/scheduler.md](../../../core/kernel/docs/scheduler.md) § NUMA Awareness): a window
+released on such a fault would keep its filled chunks where they are and lose its large leaf, for no
+locality the thread keeps. On a machine of one node every thread's window class is class 0.
 
 Each thread pops from and refills only its own cache; any thread drains them all. Every step is
 made under an exclusive hold of G but a refill's split, which runs with G released on a run no other

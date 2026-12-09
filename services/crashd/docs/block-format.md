@@ -90,7 +90,7 @@ not know is skipped.
 | `access` | `read`, `write`, or `fetch` | `vm` |
 | `addr` | The faulting address, hexadecimal | `vm` |
 | `pager_reason` | The pager's decline reason, hexadecimal ([memmgr's table](../../memmgr/docs/ipc-interface.md#kernel-origin-fault-message-fault_label)) | `vm`, when the pager sent one |
-| `exception` | The normalized class: `illegal-instruction`, `breakpoint`, `debug`, `divide`, `overflow`, `bound-range`, `alignment`, `access`, `protection`, `fp`, or `unknown` | `exception` |
+| `exception` | The normalized class: `illegal-instruction`, `breakpoint`, `debug`, `divide`, `overflow`, `bound-range`, `alignment`, `access`, `protection`, `fp`, `run-limit` (raised by the kernel, `aux` `0`), or `unknown` | `exception` |
 | `aux` | The architecture's auxiliary code: the x86-64 error code, or the riscv64 `stval`, hexadecimal | `exception` |
 | `ip` | The faulting instruction pointer from the fault message, hexadecimal | always |
 | `load_bias` | The bias the loader added to every ELF address of the image, hexadecimal | `complete` |

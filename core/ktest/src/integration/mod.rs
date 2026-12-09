@@ -72,6 +72,7 @@ pub mod mmio_revoke_unmaps;
 pub mod mmio_spill_withdrawn;
 pub mod multi_caller_ipc_fifo;
 pub mod numa_topology;
+pub mod numa_wake_placement;
 pub mod park_interrupted_stop_start;
 pub mod pinned_reply_passes;
 pub mod pmu;
@@ -302,6 +303,10 @@ pub fn run_all(ctx: &TestContext)
     run_integration_test!(
         "integration::async_wake_placement",
         async_wake_placement::run(ctx)
+    );
+    run_integration_test!(
+        "integration::numa_wake_placement",
+        numa_wake_placement::run(ctx)
     );
     run_integration_test!("integration::thread_placement", thread_placement::run(ctx));
     run_integration_test!(

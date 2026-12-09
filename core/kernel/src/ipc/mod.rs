@@ -475,8 +475,11 @@ impl BoundSource
 /// delivery through the reference its binding holds on the Notification, which
 /// an unbind or a rebind releases only once it has waited the delivery out
 /// (`irq::unregister`, `irq::register`), fault delivery through its pin
-/// on the endpoint (`ipc::fault::fault_dispatch`), and the death post through
-/// the observer binding's reference on its `EventQueue`.
+/// on the endpoint (`ipc::fault::fault_dispatch`), the death post through
+/// the observer binding's reference on its `EventQueue`, and the kernel log's
+/// reader signal through `klog`'s `BINDING_LOCK`, held across its wake, which
+/// the Notification's deallocation and a rebind take before the free
+/// (`klog::forget_notification`).
 ///
 /// The source lock orders before the `sched_lock`
 /// (core/kernel/docs/scheduling-internals.md § Lock Hierarchy), so it is never

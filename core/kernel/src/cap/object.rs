@@ -5147,8 +5147,9 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
 
                 // The kernel log's binding holds no reference: clear it here,
                 // before the state is freed, so the timer tick's signal never
-                // reaches a freed notification. It takes the binding's lock
-                // only when the binding names this state.
+                // reaches a freed notification, and its wake of a waiter the
+                // signal claimed has nulled that waiter's binding. It takes
+                // the binding's lock only when the binding names this state.
                 crate::klog::forget_notification(state);
 
                 // Wait-set membership holds a +1 cap-level ref on the source
@@ -5218,9 +5219,11 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
             {
                 // A canceller that took its turn on this source's lock while a
                 // thread's binding named it waits for that turn with no lock
-                // held; the drain above nulled every such binding, so this
-                // acquisition queues behind each such turn and returns once
-                // all are released (ipc::lock_bound_source).
+                // held; the drain above nulled every such binding, and
+                // forget_notification above followed the kernel log's wake of
+                // a waiter its signal claimed, so this acquisition queues
+                // behind each such turn and returns once all are released
+                // (ipc::lock_bound_source).
                 // SAFETY: state is live until its drop below.
                 let lock = unsafe { &(*state).lock };
                 // SAFETY: the state is drained, so no binding names it;

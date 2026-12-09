@@ -34,7 +34,9 @@
 //! emptied, so a reply that wins the binding after such a hand-back still
 //! finds that the turn ran out and sends the caller to the tail, as with no
 //! hand-back before it. The mark lasts until the server next binds a call,
-//! which takes its word or, for a pair that moves no turn, drops the mark.
+//! which takes its word or, for a pair that moves no turn, drops the mark: a
+//! call the server makes and a tail wake keep it, as they keep a caller's turn
+//! that ran out ([`lend_turn_out`], [`start_turn`]).
 
 use core::sync::atomic::Ordering;
 
@@ -54,7 +56,9 @@ const LENT: u64 = 1 << 31;
 /// back into such a word are the ended caller's and are dropped
 /// ([`give_ticks`]), not credited to the server; a reply that finds the word
 /// spent under its caller's tag sends the caller to the tail
-/// ([`Returned::RanOut`]); every other reader takes it for no turn. The bit
+/// ([`Returned::RanOut`]); a call the server makes and a tail wake keep it, as
+/// they keep a caller's turn that ran out; every other reader finds no tick in
+/// it. The bit
 /// lies outside [`TURN_TICKS`], so a spent word's [`tag`] is no
 /// [`lender_tag`] and no tag compare-and-swap moves it but a reply's, which
 /// masks the bit out ([`after_take`]).
@@ -216,7 +220,10 @@ unsafe fn give_ticks(tcb: *mut ThreadControlBlock, more: u64)
 /// tick charges the word first and expires the slice when the word's last
 /// tick goes ([`TickCharge::OwnTurnEnds`]). A caller whose word already holds
 /// a turn (one it serves on, its own given back by an earlier reply, or one a
-/// tail wake started) keeps it, and the bind moves that.
+/// tail wake started) keeps it, and the bind moves that; so does one whose
+/// word is a caller's turn that ran out or was marked [spent](SPENT), whose
+/// mark a reply that still wins its binding reads ([`return_turn`]): the
+/// bind moves no tick, and the nested reply sends the caller to the tail.
 ///
 /// # Safety
 /// `caller` is the thread running on this CPU, with interrupts masked, so no
@@ -245,7 +252,7 @@ pub unsafe fn lend_turn_out(caller: *mut ThreadControlBlock)
     {
         let _ = lent.compare_exchange(held, word, Ordering::Relaxed, Ordering::Relaxed);
     }
-    if word != 0 && !is_spent(word)
+    if word != 0
     {
         return;
     }
@@ -545,7 +552,8 @@ pub unsafe fn reclaim_turn(server: *mut ThreadControlBlock, caller: *mut ThreadC
 /// a full quantum in its word, which the tick charges before the slice and
 /// whose last tick expires the slice ([`TickCharge::OwnTurnEnds`]). A word that
 /// holds a caller's turn, which a server woken while it serves a call runs on,
-/// is kept; a [spent](SPENT) one is no turn, and is replaced.
+/// is kept, a [spent](SPENT) one too, whose mark a reply that still wins its
+/// binding reads ([`return_turn`]).
 ///
 /// # Safety
 /// `tcb` is a valid TCB whose `sched_lock` the caller holds, and the wake
@@ -562,7 +570,7 @@ pub unsafe fn start_turn(tcb: *mut ThreadControlBlock, priority: u8)
         (*tcb)
             .lent_turn
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |w| {
-                (w & LENT == 0 || is_spent(w)).then_some(quantum)
+                (w & LENT == 0).then_some(quantum)
             })
     };
 }
@@ -903,8 +911,13 @@ mod tests
         assert_eq!((word(first), slice(first)), (spent, 4));
         assert_eq!(tick(first), TickCharge::Slice);
 
-        // A spent word is no turn: the server's next call lends its own
-        // slice, and a tail wake starts a fresh turn over it.
+        // A spent word stays until the server binds a call: its next call
+        // lends no tick, as with a caller's turn that ran out, and a tail
+        // wake keeps it.
+        lend(first);
+        assert_eq!((word(first), slice(first)), (spent, 4));
+        start(first);
+        assert_eq!(word(first), spent);
         let other = tcb(SERVER + 2, LEVEL, 4);
         lend(other);
         assert_eq!(take(first, other), Some(spent));
@@ -917,13 +930,17 @@ mod tests
         assert_eq!(tick(first), TickCharge::Lent);
         reclaim(first, ran_out);
         assert_eq!(word(first), spent_tag(lender_tag(CALLER + 3)));
+        let slice_before = slice(first);
         lend(first);
-        assert_eq!((word(first), slice(first)), (4, 1));
+        assert_eq!(
+            (word(first), slice(first)),
+            (spent_tag(lender_tag(CALLER + 3)), slice_before)
+        );
         let marked = tcb(SERVER + 3, LEVEL, 2);
         // SAFETY: marked is a live TCB of this test.
         unsafe { (*marked).lent_turn.store(spent, Ordering::Relaxed) };
         start(marked);
-        assert_eq!(word(marked), quantum());
+        assert_eq!(word(marked), spent);
     }
 
     // Defect caught: a claimant on the caller's side that hands the turn back
@@ -955,6 +972,33 @@ mod tests
         // A later claimant's hand-back moves nothing either.
         reclaim(server, caller);
         assert_eq!((word(caller), word(server)), (5, 0));
+    }
+
+    // Defect caught: a nested call or a tail wake of the server between a
+    // caller-side hand-back that left the turn spent and a reply that still
+    // wins the binding replaced the spent mark with a turn of the server's
+    // own, so the reply found no turn and passed the caller whose turn ran
+    // out ahead of its queue.
+    #[test]
+    fn a_spent_mark_lasts_through_a_nested_call_and_a_tail_wake()
+    {
+        let caller = tcb(CALLER, LEVEL, 1);
+        let server = tcb(SERVER, LEVEL, 4);
+        let nested = tcb(SERVER + 1, LEVEL, 4);
+        lend(caller);
+        assert_eq!(take(server, caller), Some(0));
+        assert_eq!(tick(server), TickCharge::Lent);
+        reclaim(server, caller);
+        let spent = spent_tag(lender_tag(CALLER));
+        assert_eq!(word(server), spent);
+        lend(server);
+        assert_eq!(take(nested, server), Some(0));
+        assert_eq!(word(server), spent);
+        assert_eq!(back(nested, server), Returned::RanOut);
+        start(server);
+        assert_eq!(word(server), spent);
+        assert_eq!(back(server, caller), Returned::RanOut);
+        assert_eq!((word(caller), word(server)), (0, 0));
     }
 
     // Defect caught: a spent mark that an ended call left in its server's word

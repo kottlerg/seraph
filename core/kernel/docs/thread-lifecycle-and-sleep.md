@@ -61,7 +61,7 @@ touches these):
   Protocol).
 - `core/kernel/src/syscall/ipc.rs` — `sys_ipc_call`, `sys_ipc_recv`, `sys_notification_wait`,
   `sys_event_recv`, `sys_wait_set_wait`, `sys_ipc_reply`, `sys_ipc_reply_recv`, `deposit_reply`,
-  `deposit_transfer_failed_reply`.
+  `reply_to_call`, `finish_reply`.
 - `core/kernel/src/ipc/mod.rs` — `WaitQueue`, `arm_timed_park` (called by `notification_wait`,
   `event_queue_recv`, `waitset_wait`, `endpoint_recv`, and `endpoint_call`),
   `cancel_timed_entry` (invariant 7), and the waiter claims that drop a sleep-list entry:
@@ -792,7 +792,7 @@ domains:
 7. **Server on the `SYS_IPC_REPLY` failure path** — makes no claim of its own: a payload,
    capability, or destination failure is detected after actor 3's claim, so `deposit_reply`
    deposits a synthetic `IPC_REPLY_TRANSFER_FAILED` reply under that claim
-   (`deposit_transfer_failed_reply`) and wakes the caller. With no caller bound the claim returns
+   (`reply_to_call`) and wakes the caller (`finish_reply`). With no caller bound the claim returns
    `None` and nothing is woken.
 8. **Server at receive entry via `release_unreplied_caller`** — `endpoint_recv` first runs
    `swap(null, AcqRel)` with no lock held. A non-null result is a caller bound by an earlier

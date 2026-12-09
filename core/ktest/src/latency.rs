@@ -1276,6 +1276,48 @@ pub fn attempt_growing(
     })
 }
 
+/// Make calls `once` measures, each on a fresh fixture of the size it is
+/// given (`first` for the first call), with the first probe issued inside
+/// the call's stretch held past the call ([`hold_next_inside_probe`]),
+/// until a call had a probe issued inside its stretch, and return that
+/// call's measure. A call with none held nothing, so it shows nothing of how
+/// a held probe is judged: the next call's fixture grows as
+/// [`attempt_growing`]'s does.
+///
+/// # Errors
+/// `once`'s; and a message that the hold was never exercised when no call
+/// had a probe inside its stretch within [`ATTEMPT_BUDGET_US`].
+pub fn attempt_held(
+    first: u64,
+    most: u64,
+    mut once: impl FnMut(u64) -> Result<Measured, &'static str>,
+) -> Result<Measured, &'static str>
+{
+    let budget = crate::scaled_bound(ATTEMPT_BUDGET_US);
+    let begun = crate::elapsed_us();
+    let mut size = first.min(most);
+    let mut delay_us = 0u64;
+    loop
+    {
+        crate::log_u64("latency held attempt size=", size);
+        hold_next_inside_probe();
+        let m = once(size)?;
+        log_attempt(&m);
+        if m.judged_return_us.is_some()
+        {
+            return Ok(m);
+        }
+        delay_us = delay_us.max(probe_delay_us(&m));
+        size = grown_size(size, most, delay_us, m.span_us);
+        if crate::elapsed_us().saturating_sub(begun) >= budget
+        {
+            return Err(
+                "latency: no call had a probe inside its stretch, so the hold was never exercised",
+            );
+        }
+    }
+}
+
 /// The probe delay a call with measure `m` showed: the longer of its longest
 /// probe wait and the return of the probe it was judged by, counted from the
 /// call's start.

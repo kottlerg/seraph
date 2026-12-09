@@ -14,7 +14,8 @@
 //! memmgr's window grows along them and one fault backs several; in the
 //! `paired` layout they come in pairs with a chunk left out after each pair,
 //! so each store is one fault backing its chunk alone
-//! (services/memmgr/docs/memory-pool.md § Demand faults). The spawner drives it over stdin and stdout one byte at a time
+//! (services/memmgr/docs/memory-pool.md § Demand faults), for at most
+//! [`PAIRED_THREADS_MAX`] threads. The spawner drives it over stdin and stdout one byte at a time
 //! (services/fixtures/program-modes/README.md § faultstorm): `g` faults every
 //! thread's chunks and answers `d`; `t` does the same and answers `d` with
 //! the round's start and end on the kernel's elapsed clock; `n` replaces the
@@ -41,8 +42,17 @@ const CHUNK_PAGES: u64 = 16;
 /// Bytes of one chunk.
 const CHUNK_BYTES: u64 = CHUNK_PAGES * PAGE_SIZE;
 
-/// Exit code: an argument is missing or does not parse.
+/// Exit code: an argument is missing or does not parse, or `paired` is given
+/// more than [`PAIRED_THREADS_MAX`] threads.
 const EXIT_ARGS: u8 = 2;
+
+/// The most threads the `paired` layout takes. Each thread's first chunk of
+/// a pair is a fault with no backed neighbour, and memmgr turns a region
+/// sparse once `SPARSE_SCORE` (8) such faults come in a row
+/// (services/memmgr/free-pool/src/window.rs). Each thread alternates one with
+/// a stream fault, so up to as many come in a row as there are threads: eight
+/// threads keep the region from turning sparse.
+const PAIRED_THREADS_MAX: u32 = 8;
 /// Exit code: a thread could not be pinned to its CPU.
 const EXIT_PIN: u8 = 3;
 /// Exit code: a region could not be registered.
@@ -81,7 +91,8 @@ enum Layout
     /// In pairs, a chunk left out after each: chunk i is the slice's chunk
     /// `3 * (i / 2) + i % 2`. The first of a pair has no backed neighbour,
     /// and the second only the first's 16 pages below it, so memmgr backs
-    /// each chunk alone on its own fault, and the region never turns sparse.
+    /// each chunk alone on its own fault, and, for at most
+    /// [`PAIRED_THREADS_MAX`] threads, the region never turns sparse.
     Paired,
 }
 
@@ -171,7 +182,7 @@ fn parse() -> Option<Args>
     let layout = match args.next().as_deref()
     {
         None | Some("packed") => Layout::Packed,
-        Some("paired") => Layout::Paired,
+        Some("paired") if threads <= PAIRED_THREADS_MAX => Layout::Paired,
         Some(_) => return None,
     };
     Some(Args {

@@ -1091,20 +1091,25 @@ the next node in the thread's order, and, when no node has a covering run, from 
 of any node. A fault taken by a queued receive thread (one whose CPU's table had no slot left for
 memmgr's endpoint), or that finds no thread parked on its node, every one of them busy, goes to a
 thread of any node, and is backed in that thread's order. The reply that resumes the faulter wakes
-it after that thread's next receive, as a call's reply wakes its caller: onto that thread's CPU when
-the receive parks and the CPU queues no other thread
+it as a call's reply wakes its caller, sent with that thread's next receive or, in a turn that has
+work past the request, alone first ([Receive loop](#receive-loop)): a fair faulter, which memmgr's
+receive threads outrank, is passed onto that thread's CPU unless its turn ran out, and a real-time
+one they outrank is placed there only when the reply goes with a receive that parks and the CPU
+queues no other thread
 ([core/kernel/docs/scheduling-internals.md](../../../core/kernel/docs/scheduling-internals.md) §
 Target CPU selection). An unpinned faulter placed there runs on the node of the thread that received
-its fault. Its page lies on that node when that thread backed the fault from its own node, and on
-another node in every other case: a fault on a reserved chunk of a window opened from another node,
-which is backed from the window's node (below); a fault backed from a run that the thread's cache
-took from another node when a refill found no chunk-sized run on the thread's own node; and a fault
-whose receiving thread's node has no covering run, backed from the next node in that thread's order
-or from the largest free run of any node. A faulter with hard affinity returns to its own CPU, and
-any other faulter the reply does not place on the receiving thread's CPU, a real-time one its
-handler outranks when the handler's receive does not park among them, runs where the scheduler's
-other rules place it. In each of these cases the faulter can run on a node other than its page's: a
-limit of this design, which puts no CPU in the fault message.
+its fault. Its page lies on that node when that thread backs it from its own node, and can lie on
+another node otherwise: when the thread backs it from another node (a reserved chunk of a window
+opened from another node, backed from the window's node, below; a run its cache took from another
+node when a refill found no chunk-sized run on the thread's own node; a fault its node has no
+covering run for, backed from the next node in the thread's order or from the largest free run of
+any node), and when the fault maps runs or frames backed before (an evicting or raw chunk's runs, an
+attachment's origin). A fault on a chunk on disk is resumed by the swap service after its read-back
+([Disk tier](#disk-tier), Read-back), whose reply places the faulter as any reply places its caller,
+by that service's thread's CPU rather than memmgr's. A faulter with hard affinity returns to its own
+CPU, and any other faulter the reply does not place on the receiving thread's CPU runs where the
+scheduler's other rules place it. In each of these cases the faulter can run on a node other than
+its page's: a limit of this design, which puts no CPU in the fault message.
 
 A thread's *window class* is the node class its superpage windows take their runs from ([Superpage
 windows](#superpage-windows)): its own node's class when a run of that node has entered the pool,

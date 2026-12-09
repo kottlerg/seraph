@@ -198,28 +198,72 @@ const fn chunk_va(base: u64, chunk: u64) -> u64
     base.wrapping_add(chunk.wrapping_mul(CHUNK_BYTES))
 }
 
-/// Reserve VA for `chunks` chunks and return its base, which `reserve_pages`
-/// places 64 KiB-aligned for a range of whole chunks: memmgr carves a
-/// whole-chunk grant at a 64 KiB-aligned frame where its pool allows
+/// Entries of one page table: a table is one page of 8-byte entries on both
+/// architectures (x86-64 4- and 5-level paging, riscv64 Sv39 and Sv48).
+const TABLE_ENTRIES: u64 = PAGE_SIZE / 8;
+
+/// Bytes one last-level page table maps: 2 MiB.
+const TABLE_SPAN: u64 = TABLE_ENTRIES * PAGE_SIZE;
+
+/// Bytes one table of the level above maps: 1 GiB.
+const DIRECTORY_SPAN: u64 = TABLE_ENTRIES * TABLE_SPAN;
+
+/// Reserve VA for `chunks` chunks and return the base the chunks start at:
+/// the first [`TABLE_SPAN`] boundary of the reservation whose whole spans for
+/// the chunks lie inside one [`DIRECTORY_SPAN`].
+///
+/// A grant maps its chunk with `mem_map_funded`, and the chunk that opens a
+/// span no mapping has touched takes the kernel's new last-level table, which
+/// it zeroes inside the grant's window. From a base on a span boundary that is
+/// every `TABLE_SPAN / CHUNK_BYTES`th chunk from the first, in every boot,
+/// where a base anywhere else in its span would put those chunks at windows
+/// that move with the reservation's address, which the arena's ASLR draw sets
+/// (services/ubench/README.md § Benchmarks). The chunks' spans are the
+/// reservation's own, so no other mapping holds their tables, and keeping
+/// them in one directory span keeps the table of the level above out of every
+/// window but the first's. The base is 64 KiB-aligned with it: memmgr carves
+/// a whole-chunk grant at a 64 KiB-aligned frame where its pool allows
 /// (docs/userspace-memory-model.md § Page Reservations, Placement), and the
 /// kernel maps a chunk as one translation where the architecture has one (a
 /// riscv64 Svnapot group) only when its address is aligned too
 /// (core/kernel/docs/memory-internals.md § NAPOT Contiguity (RISC-V)), so a
-/// grant row measures that one map in every boot whose pool allows it. The
-/// reservation is never given back: ubench exits after its rows.
+/// grant row measures that one map in every boot whose pool allows it.
+///
+/// The reservation is twice the chunks' spans and one span more, which holds
+/// such a base wherever the arena places it: the first span boundary is less
+/// than a span above its start, and when the chunks' spans from there cross a
+/// directory boundary, that boundary, at most their length above, is the base.
+/// The reservation is never given back: ubench exits after its rows.
 fn reserve_chunks(chunks: u64) -> Result<u64, String>
 {
-    let reservation = reserve_pages(chunks.saturating_mul(CHUNK_PAGES))
+    let spans = chunks
+        .saturating_mul(CHUNK_BYTES)
+        .next_multiple_of(TABLE_SPAN);
+    let bytes = spans.saturating_mul(2).saturating_add(TABLE_SPAN);
+    let reservation = reserve_pages(bytes / PAGE_SIZE)
         .map_err(|e| format!("reserve the chunks' pages: {e:?}"))?;
-    let base = reservation.va_start();
-    if !base.is_multiple_of(CHUNK_BYTES)
+    let start = reservation.va_start();
+    let first = start.next_multiple_of(TABLE_SPAN);
+    let last = first.saturating_add(spans).saturating_sub(1);
+    let base = if first / DIRECTORY_SPAN == last / DIRECTORY_SPAN
+    {
+        first
+    }
+    else
+    {
+        last.saturating_sub(last % DIRECTORY_SPAN)
+    };
+    if base.saturating_add(spans) > start.saturating_add(bytes)
     {
         return Err(format!(
-            "the chunks' reservation at {base:#x} is not chunk-aligned"
+            "the chunks' spans at {base:#x} pass the reservation's end"
         ));
     }
     Ok(base)
 }
+
+// A span holds whole chunks, so a base on a span boundary is chunk-aligned.
+const _: () = assert!(TABLE_SPAN.is_multiple_of(CHUNK_BYTES));
 
 /// Timed grants of the `path=grant affinity=any` row, split into windows
 /// ([`WindowShape::for_ops`]).

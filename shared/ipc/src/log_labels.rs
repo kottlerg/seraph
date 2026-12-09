@@ -87,10 +87,13 @@ pub const HANDOVER_RELEASE: u64 = 14;
 pub const LOG_QUERY_AUTHORITY: u64 = 1u64 << 63;
 
 /// Read logd's sender slots: its badge table and its retired slots,
-/// ascending by badge and then state, a page of up to
-/// [`crate::log_query::SLOTS_PAGE`] entries per call, each the badge, its
-/// state (live, or evicted by a death with its exit reason, or by a
-/// resync), its display name, its slot serial and its name generation.
+/// ascending by badge and then state, then the previous boot's slots
+/// ([`crate::log_query::SLOT_PREVIOUS`]) by ascending slot serial, a page of
+/// up to [`crate::log_query::SLOTS_PAGE`] entries per call, each the badge,
+/// its state (live, evicted by a death with its exit reason, evicted by a
+/// resync, or of the previous boot), its display name, its slot serial and
+/// its name generation. A resume at a previous slot names it by its slot
+/// serial in place of the badge (`crate::log_query::SlotEntry::cursor`).
 /// Served only on a badge carrying [`LOG_QUERY_AUTHORITY`] or
 /// [`LOG_FOLLOW_AUTHORITY`]. Wire format: [`crate::log_query`]; specified
 /// in `services/logd/docs/ipc-interface.md` § Queries.

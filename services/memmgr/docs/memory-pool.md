@@ -110,15 +110,30 @@ the one size tree, as on a machine without classes. Each class has a size tree
 of its own, so one descent finds a class's best fit or its largest run, the
 search a refill makes ([Per-CPU caches](#per-cpu-caches)); the address tree
 holds every class's runs, and a run merges only with a neighbour of its own
-class ([Coalescing](#coalescing)). The pool holds a size-tree root for each
-value of the class bits, 512 of 8 B (4 KiB), so a run's class indexes the roots
-with no bounds check; the roots past the none class's stay empty.
+class ([Coalescing](#coalescing)). The pool holds two words for each size tree,
+one for each node class and one for the none class (257): its root and its
+smallest run, the tree's leftmost node, so 4112 B in all.
+
+**Smallest run.** A size tree's smallest run is kept as runs join and leave it:
+a run linked into the tree becomes it when it orders before it (page count, then
+slot), with no step of the tree; when it leaves the tree, or moves in it as a
+merge or a split's remainder is linked again, the end of the tree's left spine
+is read again, one descent. A best fit the smallest run covers, every one-page
+request among them, takes it with no descent, and a split remainder of it needs
+no walk to find the run below it, since there is none. So a one-page demand
+fault, whose window is one page in a sparse region (§ Demand faults), takes the
+same steps however the tree is shaped while the smallest run holds more than one
+page, the case of almost every such fault; a descent's length follows the order
+of every earlier join and leave, which the order of host-timed events sets. A
+smallest run of one page is taken whole: it leaves the address tree and its size
+tree, and the new smallest run is read, each step `O(log P)` and as long as the
+trees are deep.
 
 Selection descends the size trees and never walks the pool. A node-blind selection, every one but a
 demand fault's, takes no account of nodes: it finds the run one size tree of every run, ordered by
-page count alone, would give, with one descent of class 0's tree on a machine of one node, and on a
-machine of more one descent of each node class's tree up to the highest node class filed and of the
-none class's, at most `MAX_NODES` and one:
+page count alone, would give, with one descent of class 0's tree on a machine of one node (none
+for a best fit its smallest run covers), and on a machine of more one descent of each node class's
+tree up to the highest node class filed and of the none class's, at most `MAX_NODES` and one:
 
 - **Best fit.** A run covering at least `N` pages serves a
   `REQUIRE_CONTIGUOUS` request and the single-run case of best-effort

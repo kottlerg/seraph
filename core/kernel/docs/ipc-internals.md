@@ -461,7 +461,10 @@ released.
    deposit the label and data word 0 (the decline reason or the redirect
    word, when sent and readable, by `deposit_reply_word`, from MR0 within
    MSG_REGS_DATA_MAX words), with the named
-   cap's badge for REDIRECTED, in caller_tcb's ipc_msg; stamp the episode, and go to step 6
+   cap's badge for REDIRECTED, in caller_tcb's ipc_msg; stamp the episode. A
+   REDIRECT_REFUSED reply gives caller_tcb its turn back, wakes it here
+   with WakeHint::None, as a failed transfer wakes a caller, and returns
+   the error to the server; any other fault reply goes to step 6
 3. Stage the reply in caller_tcb.ipc_msg, which the won claim owns: its
    label, its data words and its cap handles; pre-validate the reply cap
    slots; when caps are
@@ -480,10 +483,9 @@ released.
    target it returns; return to the server
 ```
 
-`sys_ipc_reply` runs steps 1 to 5 as `deposit_reply`, which step 2's fault arm leaves having woken
-the faulter itself (`reply_to_fault`, with `WakeHint::WakerRuns` when the handler and the faulter
-are both fair, else `WakeHint::None`), then step 6 with `WakeHint::WakerRuns`: the server runs on,
-and the caller gets back what is left of its turn. A reply whose caller's turn ran out during the
+`sys_ipc_reply` runs steps 1 to 5 as `deposit_reply`, then step 6 with `WakeHint::WakerRuns`, for
+a fault reply as for any other: the server runs on, and the caller, or the faulter, gets back what
+is left of its turn. A reply whose caller's turn ran out during the
 request wakes it with `WakeHint::None`, to the tail with a fresh turn
 ([scheduling-internals.md](scheduling-internals.md) § Target CPU selection, "The waker that runs
 on").
@@ -499,9 +501,10 @@ on").
    a failure returns here, replies nothing, and leaves the binding
 2. Reply Path steps 1 to 5 (deposit_reply): a failure returns here without
    receiving, its pending caller already woken with the
-   IPC_REPLY_TRANSFER_FAILED reply; a fault reply wakes the faulter here.
-   On success the claimed caller stays pinned by the won claim, its
-   deposit stamped, and its wake is owed
+   IPC_REPLY_TRANSFER_FAILED reply, or a faulter whose REDIRECT reply was
+   refused with the unhandled outcome. On success the claimed caller, a
+   SYS_IPC_CALL caller or a faulter alike, stays pinned by the won claim,
+   its deposit stamped, and its wake is owed
 3. Open the park episode and receive, as Receive Path steps 3 to 5
    (receive_on). Step 2 of the Receive Path is not run: the binding was
    consumed in step 2. The receive reports a bound sender (step 4), a
@@ -662,8 +665,7 @@ CPU, which the placement grants a fair receiver the caller does not
 outrank whatever that CPU queues (the pass), and an RT receiver when that
 CPU queues no thread but its idle thread and the receiver does not outrank
 the caller, or outranks it but last
-received through `SYS_IPC_REPLY_RECV` and the caller has no hard affinity and
-is not in a fault delivery
+received through `SYS_IPC_REPLY_RECV` and the caller has no hard affinity
 ([scheduling-internals.md](scheduling-internals.md) § Target CPU selection); a
 refused park passes `WakeHint::None`. A `SYS_IPC_REPLY` wakes its caller with
 `WakeHint::WakerRuns`, and a `SYS_IPC_REPLY_RECV` wakes its replied caller after its receive, with

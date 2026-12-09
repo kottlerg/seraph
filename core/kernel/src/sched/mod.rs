@@ -9602,8 +9602,6 @@ pub unsafe fn select_reply_target(
 #[derive(Clone, Copy)]
 struct WakerMobility
 {
-    /// The waker is in a fault delivery.
-    in_fault_delivery: bool,
     /// The waker's hard affinity, `AFFINITY_ANY` when it has none.
     affinity: u32,
 }
@@ -9612,11 +9610,12 @@ impl WakerMobility
 {
     /// Whether the waker can leave its CPU when a woken thread that outranks
     /// it runs on there: it has no hard affinity, which would return its reply
-    /// wake to that CPU, and is not in a fault delivery, whose reply wakes it
-    /// at once, before the handler's receive.
+    /// wake to that CPU. A waker in a fault delivery is no exception: the
+    /// reply that resumes it wakes it as a call's reply wakes its caller,
+    /// after the handler's receive.
     fn can_move(self) -> bool
     {
-        !self.in_fault_delivery && self.affinity == AFFINITY_ANY
+        self.affinity == AFFINITY_ANY
     }
 }
 
@@ -9687,8 +9686,7 @@ trait WakeView
     /// waits for its receive.
     fn replies_with_receive(&self) -> bool;
     /// Whether the waker, the thread running on this CPU, can leave it
-    /// ([`WakerMobility`]): it has no hard affinity and is not in a fault
-    /// delivery.
+    /// ([`WakerMobility`]): it has no hard affinity.
     fn waker_can_move(&self) -> bool;
     /// Count the synchronous wake rule's decision in the woken thread's
     /// placement counters: one wake that reached the rule, and one placed on
@@ -9877,10 +9875,9 @@ fn place_unpinned(view: &impl WakeView, exclude: Option<usize>, hint: WakeHint) 
     // plain reply or a reply-and-receive that does not park, sends an RT
     // waker to another CPU (wake_replied) and passes a fair one, which runs
     // when the server blocks or a pull takes it, as on any CPU the server
-    // ran on. A waker that cannot move (hard affinity, or a fault delivery,
-    // whose reply wakes it before the handler's receive) is never left
-    // behind a woken thread that outranks it: the other rules then leave
-    // this CPU out. The prediction is read only when the rank check fails and
+    // ran on. A waker that cannot move (hard affinity) is never left behind
+    // a woken thread that outranks it: the other rules then leave this CPU
+    // out. The prediction is read only when the rank check fails and
     // the waker can move.
     let exclude = if hint == WakeHint::Sync
     {
@@ -10155,17 +10152,10 @@ impl WakeView for KernelWake
             return true;
         }
         // SAFETY: waker is the thread running on this CPU, which the wake runs
-        // on: its in_fault_delivery is its own, written by it before its
-        // delivery.
-        let in_fault_delivery = unsafe { (*waker).in_fault_delivery };
-        // SAFETY: as above; cpu_affinity is read as a placement hint, as
-        // select_target_cpu reads the woken thread's.
+        // on; cpu_affinity is read as a placement hint, as select_target_cpu
+        // reads the woken thread's.
         let affinity = unsafe { (*waker).cpu_affinity };
-        WakerMobility {
-            in_fault_delivery,
-            affinity,
-        }
-        .can_move()
+        WakerMobility { affinity }.can_move()
     }
 
     fn note_sync(&self, decision: SyncDecision)
@@ -15555,43 +15545,52 @@ mod placement_tests
         assert_eq!(outranking.prediction_reads.get(), 1);
     }
 
-    // The defect caught: a waker pinned to its CPU, or in a fault delivery
-    // (whose reply wakes it before the handler's receive), counted as one
-    // that can move, so an outranking server is admitted beside it; or an
-    // unpinned waker outside a fault delivery counted as one that cannot.
+    // The defect caught: a waker pinned to its CPU counted as one that can
+    // move, so an outranking server is admitted beside it; or an unpinned
+    // waker counted as one that cannot, so an outranking server is sent off
+    // its CPU and the caller's reply wake follows it there.
     #[test]
-    fn only_an_unpinned_waker_outside_a_fault_delivery_can_move()
+    fn only_an_unpinned_waker_can_move()
     {
-        let free = WakerMobility {
-            in_fault_delivery: false,
-            affinity: AFFINITY_ANY,
-        };
-        assert!(free.can_move());
-        for stays in [
+        assert!(
             WakerMobility {
-                in_fault_delivery: true,
-                ..free
-            },
-            WakerMobility {
-                affinity: 0,
-                ..free
-            },
-            WakerMobility {
-                affinity: 3,
-                ..free
-            },
-        ]
+                affinity: AFFINITY_ANY
+            }
+            .can_move()
+        );
+        for affinity in [0, 3]
         {
-            assert!(!stays.can_move());
+            assert!(!WakerMobility { affinity }.can_move());
         }
+    }
+
+    // The defect caught: a waker in a fault delivery kept off the guard's
+    // second branch, so an unpinned faulter's outranking reply-and-receive
+    // handler is sent to another CPU, where the resume reply's Sync wake then
+    // takes the faulter, off the CPU and the node it faulted on. The faulter
+    // is an unpinned waker like any caller (WakerMobility), and its handler
+    // is admitted onto its CPU, which queues nothing else.
+    #[test]
+    fn an_outranking_reply_recv_handler_runs_on_an_unpinned_faulters_cpu()
+    {
+        let mut handler = rt_wake([IDLE_PRIORITY; 4]);
+        handler.outranks_waker = true;
+        handler.replies_with_receive = true;
+        handler.waker_can_move = WakerMobility {
+            affinity: AFFINITY_ANY,
+        }
+        .can_move();
+        handler.preferred = 2;
+        assert_eq!(handler.place(None, WakeHint::Sync), 0);
+        assert_eq!(handler.syncs.get(), (1, 1));
     }
 
     // The defect caught (review of PR #1699): an outranking server whose
     // caller cannot move placed on the caller's CPU after all, by the RT
     // rule's preferred pick (the server's preferred CPU being the caller's,
     // where it last ran beside an unpinned caller), by the admission, or by
-    // the least load, so the caller's reply wake, which hard affinity or the
-    // fault reply returns there, waits behind a server serving a backlog; or
+    // the least load, so the caller's reply wake, which hard affinity returns
+    // there, waits behind a server serving a backlog; or
     // the prediction read for such a waker.
     #[test]
     fn an_outranking_receiver_never_runs_on_the_cpu_of_a_caller_that_cannot_move()

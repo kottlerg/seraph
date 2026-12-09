@@ -792,7 +792,7 @@ home, while its turn lasts (a hint other than `WakeHint::None`): the caller is l
 segment of the fair queue of the CPU its affinity names (`WakeLink::Home`,
 `sched::select_reply_target`), ahead of every fair thread queued there, and that CPU displaces the
 fair thread it runs at its next return to user mode (§ Wake Preemption). The reply to a fault
-between fair threads is such a reply. The caller runs on the turn the reply gave back, as a passed
+is such a reply. The caller runs on the turn the reply gave back, as a passed
 thread does. A call, a fault delivery and every other wake of a thread pinned elsewhere link it at
 the tail there: a server woken by a call runs on its caller's turn, which began on the caller's CPU,
 and a home pass of it would bring every caller's turn to the server's CPU, so callers on several
@@ -824,22 +824,21 @@ unpinned fair clients that way runs on each caller's CPU that queues nothing els
 waits behind an RT server that runs on wherever that server runs, so for a fair caller the
 prediction decides only where the server runs. A caller that cannot leave its CPU is never made to
 share it with a receiver that outranks it: one pinned there by hard affinity, which its reply wake
-must return to that CPU whatever the server does, and a thread in a fault delivery, whose resume
-reply wakes it before the handler's receive. Their receivers go by the other rules with that CPU
+must return to that CPU whatever the server does. Its receivers go by the other rules with that CPU
 left out, even when it is the receiver's preferred CPU, so such a pair stays apart, each call and
 each reply waking another CPU. At the call the kernel cannot tell how the receiver will reply; it
 takes the syscall of the receiver's latest receive as the prediction.
 
 A reply's wake is placed by what its server does next, and gives the caller back what is left of its
-turn (§ Time Slice Policy). A `SYS_IPC_REPLY_RECV` wakes its caller after its receive. When the
-receive parks, the server blocks in the same syscall, and the caller is woken with `WakeHint::Sync`:
-a fair caller is passed onto the server's CPU and runs at once, and an RT one is placed there under
-the guard above with the server as the waker. Otherwise the server runs on, as it does after every
-`SYS_IPC_REPLY` and, between fair threads, after the reply to a fault, and the caller is woken with
-`WakeHint::WakerRuns`. A fair caller is passed onto the server's CPU, whatever the server's class:
-it runs when the server blocks or its slice ends, ahead of every fair thread linked at the tail,
-while a fair server serves its backlog on the turns of the callers that queued it (§ Service Call
-Latency), and while an RT server runs on, every pull reads the segment it waits in (§ Load
+turn (§ Time Slice Policy). A `SYS_IPC_REPLY_RECV` wakes its caller after its receive, and a thread
+its reply resumes from a fault the same way. When the receive parks, the server blocks in the same
+syscall, and the caller is woken with `WakeHint::Sync`: a fair caller is passed onto the server's
+CPU and runs at once, and an RT one is placed there under the guard above with the server as the
+waker. Otherwise the server runs on, as it does after every `SYS_IPC_REPLY`, and the caller is woken
+with `WakeHint::WakerRuns`. A fair caller is passed onto the server's CPU, whatever the server's
+class: it runs when the server blocks or its slice ends, ahead of every fair thread linked at the
+tail, while a fair server serves its backlog on the turns of the callers that queued it (§ Service
+Call Latency), and while an RT server runs on, every pull reads the segment it waits in (§ Load
 Balancing). When the server outranks an RT caller, every rule but hard affinity leaves the server's
 CPU out. An RT caller goes to its preferred CPU when that is another where it runs at once, and
 otherwise by rank; one still placed on the server's CPU, at the server's level or above, runs before

@@ -429,30 +429,31 @@ phase waits, the same way, until devmgr serves an input and a serial driver, the
 UART being a platform device. The drivers stray-cap phase takes granted SENDs on the serial and
 input drivers' endpoints through `caps[7]` and `caps[8]` (`QUERY_DEVICE`) and floods each driver
 with calls carrying `MSG_CAP_SLOTS_MAX` caps: an unknown label, a zero-byte `SERIAL_WRITE_BYTES`,
-`SERIAL_READ_BYTES`, a `SERIAL_REGISTER_RX_NOTIFY` whose stray notification `SYS_IRQ_REGISTER`
-rejects, and one whose fresh notification each call rebinds the UART line to. It requires each
-call's normal reply and each cap to leave svctest's `CSpace`. A driver that keeps a cap it should
-delete exhausts its `CSpace` within one case and exits on its failing receive. For the input driver,
-devmgr's withdrawal then fails the call in flight, and the phase fails. For the serial driver,
-logd's writes stall on it, and the boot ends as a `HANG`. The svctest image stages no program, so no
-terminal reads the UART or the input driver beside these cases. The same phase floods the virtio-rng
-driver, through a granted SEND from `caps[16]`, with two cases: an unknown label (`UNKNOWN_OPCODE`)
-and `READ` with no data word (`SUCCESS`, zero bytes). It floods the RTC driver, through a granted
-SEND from `caps[19]`, with an unknown label (`UNKNOWN_OPCODE`) and `RTC_GET_EPOCH_TIME` (`SUCCESS`),
-and the framebuffer driver, through a SEND from `caps[13]`, with an `FB_WRITE_BYTES` the driver
-refuses for its badge (`UNAUTHORIZED`), which stands for every label, since the driver checks the
-badge before the label; on a headless boot, with no framebuffer driver, that case logs
-`framebuffer case skipped`, and the phase goes on to the serial and input cases. `caps[11]` to
-`caps[13]` are the `serial-deny`, `input-deny`, and `framebuffer-deny` class SENDs, and `caps[17]`
-the `hwrng-deny` class SEND, each published from a class file of `/config/devmgr/tests/` that names
-its class with `class =` and carries `verbs = 58`, a verb mask none of the drivers checks; a
-`QUERY_DEVICE` on one hands the drivers deny phase a SEND on the serial, input, framebuffer, or
-hwrng driver's endpoint badged with none of the driver's verb bits. That phase requires an
-`UNAUTHORIZED` reply to `SERIAL_WRITE_BYTES`, `SERIAL_READ_BYTES`, `SERIAL_REGISTER_RX_NOTIFY`, and
-`INPUT_READ_EVENTS` (at once, without blocking for a key), and `READ` on the `hwrng-deny` SEND, and
-to `FB_WRITE_BYTES` and `FB_SET_ATTRS` when a framebuffer driver runs; on a headless boot (CI's
-debug svctest cells) devmgr runs none and the framebuffer case logs a skip, which fails CI's release
-svctest cells and the framebuffer device cell
+`SERIAL_READ_BYTES`, a `SERIAL_REGISTER_RX_NOTIFY` whose stray SEND the driver refuses as not a
+notification it may signal, deleting it and keeping the one registered before, and one whose fresh
+notification each call stores in place of the one kept before, which it deletes; the UART line
+stays bound to the driver's transmitter. It requires each call's normal reply and each cap to leave
+svctest's `CSpace`. A driver that keeps a cap it should delete exhausts its `CSpace` within one case
+and exits on its failing receive. For the input driver, devmgr's withdrawal then fails the call in
+flight, and the phase fails. For the serial driver, logd's writes stall on it, and the boot ends as
+a `HANG`. The svctest image stages no program, so no terminal reads the UART or the input driver
+beside these cases. The same phase floods the virtio-rng driver, through a granted SEND from
+`caps[16]`, with two cases: an unknown label (`UNKNOWN_OPCODE`) and `READ` with no data word
+(`SUCCESS`, zero bytes). It floods the RTC driver, through a granted SEND from `caps[19]`, with an
+unknown label (`UNKNOWN_OPCODE`) and `RTC_GET_EPOCH_TIME` (`SUCCESS`), and the framebuffer driver,
+through a SEND from `caps[13]`, with an `FB_WRITE_BYTES` the driver refuses for its badge
+(`UNAUTHORIZED`), which stands for every label, since the driver checks the badge before the label;
+on a headless boot, with no framebuffer driver, that case logs `framebuffer case skipped`, and the
+phase goes on to the serial and input cases. `caps[11]` to `caps[13]` are the `serial-deny`,
+`input-deny`, and `framebuffer-deny` class SENDs, and `caps[17]` the `hwrng-deny` class SEND, each
+published from a class file of `/config/devmgr/tests/` that names its class with `class =` and
+carries `verbs = 58`, a verb mask none of the drivers checks; a `QUERY_DEVICE` on one hands the
+drivers deny phase a SEND on the serial, input, framebuffer, or hwrng driver's endpoint badged with
+none of the driver's verb bits. That phase requires an `UNAUTHORIZED` reply to `SERIAL_WRITE_BYTES`,
+`SERIAL_READ_BYTES`, `SERIAL_REGISTER_RX_NOTIFY`, and `INPUT_READ_EVENTS` (at once, without blocking
+for a key), and `READ` on the `hwrng-deny` SEND, and to `FB_WRITE_BYTES` and `FB_SET_ATTRS` when a
+framebuffer driver runs; on a headless boot (CI's debug svctest cells) devmgr runs none and the
+framebuffer case logs a skip, which fails CI's release svctest cells and the framebuffer device cell
 ([docs/testing.md](../../docs/testing.md#coverage-tiers) § Coverage tiers), both of which boot a
 framebuffer. The
 `logd_sinks` phase's framebuffer cases log the same skip on such a boot

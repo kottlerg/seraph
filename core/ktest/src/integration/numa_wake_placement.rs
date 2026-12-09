@@ -19,9 +19,11 @@
 //!
 //! ## How this exercises it
 //!
-//! Needs a boot of more than one NUMA node in which some CPU shares its node
-//! with another (skips otherwise): the two-node ktest boot
-//! (`--cpus 4 --numa-nodes 2 --mem 1024`). P is the last CPU that shares its
+//! Needs 3 CPUs, of which some CPU shares its node with another (skips
+//! otherwise). The node term is tested on a boot of more than one NUMA node,
+//! the two-node ktest boot (`--cpus 4 --numa-nodes 2 --mem 1024`); on one
+//! node, every CPU being of P's node, the case tests only that a wake off its
+//! busy preferred CPU goes to an idle CPU. P is the last CPU that shares its
 //! node and whose node does not hold the first other CPU, the one a node-blind
 //! scan of idle CPUs picks; on a layout with no such CPU, the last CPU that
 //! shares its node. The harness, at its RT level, pins itself to P. A worker
@@ -43,8 +45,9 @@
 //! of P's node that runs a thread at the wake sends the worker to another
 //! node, as the rule requires). Without the node term every wake that leaves
 //! P goes to the lowest-indexed idle CPU, which P's choice puts on another
-//! node; on a layout where no P allows that, the test cannot tell the two
-//! rules apart, and says so in its log line (`discriminates=false`).
+//! node; on a layout where no P allows that, as on one node, the test cannot
+//! tell the two rules apart, and says so in its log line, which names the
+//! boot's node count (`nodes=1 ... discriminates=false`).
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -107,29 +110,46 @@ static WORKER_ARGS: spawn::ArgBlock<WorkerArgs, 1> = spawn::ArgBlock::new(Worker
 /// The worker's stack, which each worker uses in turn.
 static mut STACKS: [ChildStack; 1] = [const { ChildStack::ZERO }; 1];
 
-/// Where the CPUs lie: P, the node of each CPU (of the first 64), and the CPU
-/// count read.
+/// Where the CPUs lie: P, the node of each CPU (of the first 64), the count of
+/// CPUs read, and the boot's CPU and NUMA node counts.
 struct Layout
 {
     home: u32,
     nodes: [Option<u64>; 64],
     count: u32,
+    total: u64,
+    node_count: u64,
 }
 
 impl Layout
 {
-    /// The node of `cpu`, `None` past the CPUs read.
+    /// The node of `cpu`: of the first 64 CPUs, as read into `nodes`; of a
+    /// later CPU of the boot, read now; `None` past the boot's CPUs.
     fn node(&self, cpu: u32) -> Option<u64>
     {
-        usize::try_from(cpu)
-            .ok()
-            .and_then(|i| self.nodes.get(i).copied().flatten())
+        if cpu < self.count
+        {
+            usize::try_from(cpu)
+                .ok()
+                .and_then(|i| self.nodes.get(i).copied().flatten())
+        }
+        else if u64::from(cpu) < self.total
+        {
+            cpu_node(u64::from(cpu)).ok()
+        }
+        else
+        {
+            None
+        }
     }
 
     /// Whether `cpu` is a CPU of P's node other than P.
     fn home_mate(&self, cpu: u32) -> bool
     {
-        cpu != self.home && cpu < self.count && self.node(cpu) == self.node(self.home)
+        cpu != self.home
+            && self
+                .node(self.home)
+                .is_some_and(|home| self.node(cpu) == Some(home))
     }
 
     /// Whether the lowest-indexed CPU other than P, a node-blind scan's pick
@@ -144,13 +164,13 @@ impl Layout
 
 pub fn run(ctx: &TestContext) -> TestResult
 {
-    let nodes = system_info(SystemInfoType::NodeCount as u64)
-        .map_err(|_| "numa_wake_placement: system_info(NodeCount) failed")?;
     let cpus = system_info(SystemInfoType::CpuCount as u64)
         .map_err(|_| "numa_wake_placement: system_info(CpuCount) failed")?;
-    if nodes < 2 || cpus < 3
+    let node_count = system_info(SystemInfoType::NodeCount as u64)
+        .map_err(|_| "numa_wake_placement: system_info(NodeCount) failed")?;
+    if cpus < 3
     {
-        crate::log("numa_wake_placement SKIP (needs 2 NUMA nodes and 3 CPUs)");
+        crate::log("numa_wake_placement SKIP (needs 3 CPUs)");
         return Ok(());
     }
     let count = u32::try_from(cpus.min(64)).map_err(|_| "numa_wake_placement: CPU count")?;
@@ -158,6 +178,8 @@ pub fn run(ctx: &TestContext) -> TestResult
         home: count.saturating_sub(1),
         nodes: [None; 64],
         count,
+        total: cpus,
+        node_count,
     };
     for (cpu, node) in (0..u64::from(count)).zip(layout.nodes.iter_mut())
     {
@@ -377,7 +399,8 @@ fn check(layout: &Layout, class: &str) -> TestResult
         }
     }
     crate::log_args(format_args!(
-        "numa_wake_placement {class} home_node={home_node} other_node={other_node} discriminates={}",
+        "numa_wake_placement {class} nodes={} home_node={home_node} other_node={other_node} discriminates={}",
+        layout.node_count,
         layout.discriminates()
     ));
     if home_node < ROUNDS / 2

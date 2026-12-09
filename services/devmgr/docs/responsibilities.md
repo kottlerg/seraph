@@ -495,7 +495,10 @@ devmgr's responsibilities are:
   thread makes an IPC call or logs; a reply carrying a SEND derived from a
   driver's endpoint is sent while the lock is held, so a withdrawal, which
   takes the driver out under the lock and revokes its endpoint after, cannot
-  delete that SEND before the reply.
+  delete that SEND before the reply. Such a reply would otherwise reach its
+  caller as `IPC_REPLY_TRANSFER_FAILED` with no cap. The hold then spans one
+  `SYS_IPC_REPLY` from the pooled worker, which never blocks, so it adds no
+  unbounded wait to the lock.
 
   The settle does not deadlock against the log path as long as the drivers'
   synchronous log calls reach a receiver that does not wait on devmgr. During

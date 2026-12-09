@@ -852,7 +852,7 @@ fn labelled(id: u64, len: usize, level: u64) -> u64
 pub unsafe fn write_bytes(cap: u64, ipc_buf: *mut u64, level: u64, bytes: &[u8])
 {
     // SAFETY: the caller's contract covers `ipc_buf`.
-    let _ = unsafe { send_bytes(cap, ipc_buf, level, bytes, Pace::Resend) };
+    let _ = unsafe { send_bytes(cap, ipc_buf, level, bytes, Pace::Resend, &mut false) };
 }
 
 /// [`write_bytes`], reporting whether no chunk's call failed: `false` on a
@@ -860,36 +860,76 @@ pub unsafe fn write_bytes(cap: u64, ipc_buf: *mut u64, level: u64, bytes: &[u8])
 /// chunk whose call timed out may still have been received, and then
 /// written, so a `false` does not say its bytes were dropped
 /// ([`LOG_CALL_TIMEOUT_MS`]). Empty `bytes` sends nothing and succeeds.
+/// `open` carries, across the sends of one message, whether the receiver
+/// holds a line of it not yet ended ([`send_chunks`]).
 ///
 /// # Safety
 /// As for [`write_bytes`].
-unsafe fn send_bytes(cap: u64, ipc_buf: *mut u64, level: u64, bytes: &[u8], pace: Pace) -> bool
+unsafe fn send_bytes(
+    cap: u64,
+    ipc_buf: *mut u64,
+    level: u64,
+    bytes: &[u8],
+    pace: Pace,
+    open: &mut bool,
+) -> bool
 {
     if cap == 0 || ipc_buf.is_null()
     {
         return false;
     }
     let named = named_flag(cap);
-    send_chunks(bytes, |chunk| {
-        let msg = IpcMessage::builder(stream_label(chunk.len(), level) | named)
+    let message = |chunk: &[u8]| {
+        IpcMessage::builder(stream_label(chunk.len(), level) | named)
             .bytes(0, chunk)
-            .build();
+            .build()
+    };
+    send_chunks(
+        bytes,
+        open,
         // SAFETY: ipc_buf is non-null (checked above), so the caller's
         // contract makes it this thread's registered IPC buffer page.
-        unsafe { log_call(cap, &msg, ipc_buf, pace, Owner::Library) }
-    })
+        |chunk| unsafe { log_call(cap, &message(chunk), ipc_buf, pace, Owner::Library) },
+        // Sent once and, when dropped, not counted: it carries no line of the
+        // message, only the end of one the receiver holds.
+        // SAFETY: as above.
+        || unsafe { log_call(cap, &message(b"\n"), ipc_buf, Pace::Once, Owner::Caller) },
+    )
 }
 
 /// Send `bytes` in [`CHUNK_SIZE`] chunks through `call`. A chunk dropped at
 /// the receiver's window, which `call` counts ([`settle`]), loses that
 /// chunk alone: the rest of the message is still sent, so no line after it
-/// goes uncounted and the line it cut is ended. The chunks after a failed
-/// call are not sent, and then the result is `false`.
-fn send_chunks(bytes: &[u8], mut call: impl FnMut(&[u8]) -> Outcome) -> bool
+/// goes uncounted. When the receiver holds a line the chunks answered before
+/// it began and did not end (`open`, which a message sent in several calls
+/// carries from one to the next), `end` sends a lone newline at once, so the
+/// line the dropped chunk cut is ended and no later text joins it. The chunks
+/// after a failed call are not sent, and then the result is `false`.
+fn send_chunks(
+    bytes: &[u8],
+    open: &mut bool,
+    mut call: impl FnMut(&[u8]) -> Outcome,
+    mut end: impl FnMut() -> Outcome,
+) -> bool
 {
-    bytes
-        .chunks(CHUNK_SIZE)
-        .all(|chunk| call(chunk) != Outcome::Failed)
+    for chunk in bytes.chunks(CHUNK_SIZE)
+    {
+        match call(chunk)
+        {
+            Outcome::Answered => *open = chunk.last() != Some(&b'\n'),
+            Outcome::Dropped if *open => match end()
+            {
+                Outcome::Answered => *open = false,
+                Outcome::Dropped =>
+                {}
+                Outcome::Failed => return false,
+            },
+            Outcome::Dropped =>
+            {}
+            Outcome::Failed => return false,
+        }
+    }
+    true
 }
 
 /// [`write_bytes`] for the panic path (std's panic output): each chunk is
@@ -902,7 +942,7 @@ fn send_chunks(bytes: &[u8], mut call: impl FnMut(&[u8]) -> Outcome) -> bool
 pub unsafe fn write_bytes_once(cap: u64, ipc_buf: *mut u64, level: u64, bytes: &[u8])
 {
     // SAFETY: the caller's contract covers `ipc_buf`.
-    let _ = unsafe { send_bytes(cap, ipc_buf, level, bytes, Pace::Once) };
+    let _ = unsafe { send_bytes(cap, ipc_buf, level, bytes, Pace::Once, &mut false) };
 }
 
 /// Send `record`, a record's payload (`ipc::log_record`), at `level` as one
@@ -995,8 +1035,10 @@ pub unsafe fn register_name(cap: u64, ipc_buf: *mut u64, name: &[u8])
 /// `ipc::ipc_call`).
 pub unsafe fn write_args(cap: u64, ipc_buf: *mut u64, level: u64, args: core::fmt::Arguments<'_>)
 {
+    let mut open = false;
     // SAFETY: the caller's contract covers `ipc_buf`.
-    let send = |chunk: &[u8]| unsafe { send_bytes(cap, ipc_buf, level, chunk, Pace::Resend) };
+    let send =
+        |chunk: &[u8]| unsafe { send_bytes(cap, ipc_buf, level, chunk, Pace::Resend, &mut open) };
     format_line(args, send);
 }
 
@@ -1187,33 +1229,100 @@ mod tests
     #[test]
     fn a_dropped_chunk_loses_itself_alone_and_a_failed_call_ends_the_message()
     {
+        use core::cell::Cell;
         let bytes = [b'x'; CHUNK_SIZE * 3];
+        let ends = Cell::new(0);
+        let end = || {
+            ends.set(ends.get() + 1);
+            Outcome::Answered
+        };
+        let mut open = false;
         let mut calls = 0;
-        let sent = send_chunks(&bytes, |_| {
-            calls += 1;
-            if calls == 2
-            {
-                Outcome::Dropped
-            }
-            else
-            {
-                Outcome::Answered
-            }
-        });
+        let sent = send_chunks(
+            &bytes,
+            &mut open,
+            |_| {
+                calls += 1;
+                if calls == 2
+                {
+                    Outcome::Dropped
+                }
+                else
+                {
+                    Outcome::Answered
+                }
+            },
+            end,
+        );
         assert!(sent);
         assert_eq!(calls, 3);
-        let mut calls = 0;
-        let sent = send_chunks(&bytes, |_| {
-            calls += 1;
-            if calls == 2
+        // The first chunk left its line open, so the drop ended it.
+        assert_eq!(ends.get(), 1);
+
+        // The last chunk, which carries the newline, dropped: the line the
+        // earlier chunks began is ended, in this call or after a send of its
+        // own (a message formatted in several calls).
+        let mut line = [b'x'; CHUNK_SIZE * 2];
+        if let Some(last) = line.last_mut()
+        {
+            *last = b'\n';
+        }
+        for split in [false, true]
+        {
+            ends.set(0);
+            let mut open = false;
+            let mut calls = 0;
+            let mut call = |_: &[u8]| {
+                calls += 1;
+                if calls == 2
+                {
+                    Outcome::Dropped
+                }
+                else
+                {
+                    Outcome::Answered
+                }
+            };
+            let sent = if split
             {
-                Outcome::Failed
+                let (head, tail) = line.split_at(CHUNK_SIZE);
+                send_chunks(head, &mut open, &mut call, end)
+                    && send_chunks(tail, &mut open, &mut call, end)
             }
             else
             {
-                Outcome::Answered
-            }
-        });
+                send_chunks(&line, &mut open, &mut call, end)
+            };
+            assert!(sent);
+            assert_eq!(ends.get(), 1);
+            assert!(!open);
+        }
+
+        // A dropped first chunk leaves no line open: nothing to end.
+        ends.set(0);
+        let mut open = false;
+        let sent = send_chunks(&line, &mut open, |_| Outcome::Dropped, end);
+        assert!(sent);
+        assert_eq!(ends.get(), 0);
+
+        let mut open = false;
+        let mut calls = 0;
+        let sent = send_chunks(
+            &bytes,
+            &mut open,
+            |_| {
+                calls += 1;
+                if calls == 2
+                {
+                    Outcome::Failed
+                }
+                else
+                {
+                    Outcome::Answered
+                }
+            },
+            end,
+        );
         assert!(!sent);
         assert_eq!(calls, 2);
     }

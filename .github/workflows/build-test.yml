@@ -498,13 +498,13 @@ jobs:
         #
         # The `ci` set stages crashd's test recipe over the default one, so
         # crashd writes a core of each crashme death to /crash, which svctest's
-        # crashd phases check, and the boot checks the crashme fixture's
-        # reports (`--crash-reports reports`, below). The svctest cell's
-        # second boot, of the `crash-endpoint` set, stages no crashd, so one
-        # boot per arch and profile runs an image without it: svctest takes
-        # procmgr's crash endpoint, and the faults it does not take must kill
-        # as with no handler and leave no crash report. The usertest image
-        # stages no crashd and runs no faulting fixture.
+        # crashd phases check, and the boot checks the crashme fixture's reports
+        # (`--crash-reports reports`, below). The svctest cell's second boot, of
+        # the `crash-endpoint` set, stages no crashd, so one boot per arch and
+        # profile runs an image without it: svctest takes procmgr's crash
+        # endpoint, and the faults it does not take must kill as with no handler
+        # and leave no crash report. The usertest image runs the default crashd
+        # without its test recipe and runs no faulting fixture.
         #
         # `mkdisk --svctest` also stages the test-only device class files of
         # `sysroot/config/devmgr/tests/` (svcmgr does not scan that directory)
@@ -586,12 +586,12 @@ jobs:
             fi
           }
           # --save-logs keeps every run's log, a PASS included, for the
-          # run-saved artifact below, so a cell's per-phase timings
-          # can be compared across heads.
-          # The boot also checks the crash service's report blocks in its log:
-          # the svctest boot ran the crashme fixture with crashd staged, whose
-          # reports must be there and well-formed; the usertest image staged
-          # no crashd, so its log must hold no crash report.
+          # run-saved artifact below, so a cell's per-phase timings can be
+          # compared across heads. The boot also checks the crash service's
+          # report blocks in its log: the svctest boot ran the crashme fixture
+          # with crashd staged, whose reports must be there and well-formed; the
+          # usertest image runs the default crashd without its test recipe and
+          # runs no faulting fixture, so its log must hold no crash report.
           crash_reports=
           case "${{ matrix.tester }}" in
             svctest)  crash_reports="--crash-reports reports" ;;
@@ -663,9 +663,9 @@ jobs:
         # (docs/build-system.md § Continuous Integration) from an estimated
         # worst: the svctest cell's worst time to the end of its
         # svctest_fixtures phase plus its crash_endpoint phase, in the 8 master
-        # runs above, and 5 s for the firmware and the power-off; its logs go
-        # to their own directory, since
-        # a saved log is named by its architecture, CPU count and run alone.
+        # runs from 2026-11-22 to 2026-11-24, and 5 s for the firmware and the
+        # power-off; its logs go to their own directory, since a saved log is
+        # named by its architecture, CPU count and run alone.
         run: |
           xtask mkdisk --arch ${{ matrix.arch }} --repack-only \
             --svctest crash-endpoint
@@ -686,18 +686,17 @@ jobs:
         # The host-driven cases of `cargo xtask test`'s registry this cell's
         # tester runs (xtask/README.md § `cargo xtask test`; docs/testing.md
         # § Coverage tiers): on usertest the terminal, pstore-logd, wedge,
-        # shutdown, signing, dma-confinement, rollback, enrolment, secureboot
-        # and storage-roles cases, and vmgenid on x86_64; on ktest the kaslr
-        # and pstore cases;
-        # svctest has none. Each case boots its bundle's image unstaged, but
-        # for what the case stages itself, so the plain repack first
-        # re-mirrors rootfs (dropping the staged
-        # test recipes and restoring terminal.svc), installs the repository's
-        # log-level configuration, and removes the knobs, keeping the
-        # recorded harness. The signing and rollback cases build their
-        # bootloaders in the cell's profile. Each case runs whatever another's outcome,
-        # and the step fails naming the cases that failed. The cases run in
-        # three lanes side by side, each on its own copy of the checkout,
+        # shutdown, signing, dma-confinement, rollback, enrolment, secureboot,
+        # storage-roles, blk-stall and launch-stall cases, and vmgenid on
+        # x86_64; on ktest the kaslr and pstore cases; svctest has none. Each
+        # case boots its bundle's image unstaged, but for what the case stages
+        # itself, so the plain repack first re-mirrors rootfs (dropping the
+        # staged test recipes and restoring terminal.svc), installs the
+        # repository's log-level configuration, and removes the knobs, keeping
+        # the recorded harness. The signing and rollback cases build their
+        # bootloaders in the cell's profile. Each case runs whatever another's
+        # outcome, and the step fails naming the cases that failed. The cases
+        # run in three lanes side by side, each on its own copy of the checkout,
         # since each boot keeps about one of the runner's four vCPUs busy
         # (xtask/README.md § Cells); the step reports each case's and each
         # lane's wall and CPU time.

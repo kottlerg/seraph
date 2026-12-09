@@ -157,23 +157,29 @@ jobs:
         # are beside the values. The svctest cells' worsts are over their
         # passes alone, which svctest's oom_policy failures (#1292) thinned
         # to 5 (riscv64 debug), 9 (riscv64 release), 10 (x86_64 debug) and 8
-        # (x86_64 release) of 20. The svctest worsts marked (est.) add to that
-        # worst the largest sum of the seven testers whose checks svctest's
+        # (x86_64 release) of 20. The svctest worsts marked (est.) are the
+        # larger of two estimates until a burn-in re-derives them: that worst
+        # plus the largest sum of the seven testers whose checks svctest's
         # phases took over, in build-test.yml's usertest logs of 8 master runs
-        # (2026-11-22 to 2026-11-24); the usertest budgets keep the worst of a
-        # boot that ran them, an upper bound until a burn-in re-derives both.
+        # (2026-11-22 to 2026-11-24), scaled by the ratio of measured to
+        # estimated worst that build-test.yml's validate cells showed for the
+        # same arch and profile (1.36 x86_64 debug, 1.36 x86_64 release, 1.33
+        # riscv64 release); and the validate cell's measured single-boot
+        # worst, which a 2-way burn-in boot does not beat. The usertest
+        # budgets keep the worst of a boot that ran the seven testers, an
+        # upper bound until a burn-in re-derives them.
         run: |
           case "${{ matrix.arch }}-${{ matrix.profile }}-${{ matrix.tester }}" in
-            riscv64-debug-svctest)    budget=1140 ;; # worst pass 362.8 s (est.)
+            riscv64-debug-svctest)    budget=1380 ;; # worst pass 448.2 s (est.)
             riscv64-debug-usertest)   budget=360 ;;  # worst pass 114.1 s
             riscv64-debug-ktest)      budget=480 ;;  # worst pass 140.8 s
-            riscv64-release-svctest)  budget=660 ;;  # worst pass 219.4 s (est.)
+            riscv64-release-svctest)  budget=1020 ;; # worst pass 327.3 s (est.)
             riscv64-release-usertest) budget=240 ;;  # worst pass 74.2 s
             riscv64-release-ktest)    budget=300 ;;  # worst pass 83.0 s
-            x86_64-debug-svctest)     budget=540 ;;  # worst pass 175.3 s (est.)
+            x86_64-debug-svctest)     budget=840 ;;  # worst pass 278.5 s (est.)
             x86_64-debug-usertest)    budget=240 ;;  # worst pass 76.3 s
             x86_64-debug-ktest)       budget=420 ;;  # worst pass 127.0 s
-            x86_64-release-svctest)   budget=540 ;;  # worst pass 176.1 s (est.)
+            x86_64-release-svctest)   budget=780 ;;  # worst pass 240.1 s (est.)
             x86_64-release-usertest)  budget=180 ;;  # worst pass 48.5 s
             x86_64-release-ktest)     budget=420 ;;  # worst pass 121.6 s
             *) echo "no budget for this cell" >&2; exit 1 ;;

@@ -48,15 +48,19 @@ pub fn cache_mode(phys: u64) -> CacheMode
     cache_mode_in(span(), phys)
 }
 
-/// [`cache_mode`] for the region `span`.
+/// [`cache_mode`] for the region `span`, whose `base + size` fits in a
+/// `u64`, as `PstoreRegion::check` holds for every region [`accept`]
+/// accepts.
+///
+/// One compare decides it for every frame: a frame below `base` wraps to an
+/// offset of at least `2^64 - base`, which is not below `size` while
+/// `base + size` fits, so the per-page cost of a mapping does not depend on
+/// where its frames lie.
 fn cache_mode_in(span: Option<(u64, u64)>, phys: u64) -> CacheMode
 {
     match span
     {
-        Some((base, size)) if phys.checked_sub(base).is_some_and(|off| off < size) =>
-        {
-            CacheMode::WriteThrough
-        }
+        Some((base, size)) if phys.wrapping_sub(base) < size => CacheMode::WriteThrough,
         _ => CacheMode::WriteBack,
     }
 }
@@ -80,17 +84,23 @@ fn range_cache_mode_in(span: Option<(u64, u64)>, phys: u64, len: u64) -> Option<
         return Some(CacheMode::WriteBack);
     };
     let region_end = base.saturating_add(size);
-    if phys >= base && end <= region_end
+    // Non-short-circuit `&` and `|`: a range below the region and one above
+    // it take the same compares, as in [`cache_mode_in`].
+    #[expect(
+        clippy::needless_bitwise_bool,
+        reason = "both compares run for every range, so its side of the region does not change the path"
+    )]
+    let inside = (phys >= base) & (end <= region_end);
+    #[expect(
+        clippy::needless_bitwise_bool,
+        reason = "both compares run for every range, so its side of the region does not change the path"
+    )]
+    let outside = (end <= base) | (phys >= region_end);
+    match (inside, outside)
     {
-        Some(CacheMode::WriteThrough)
-    }
-    else if end <= base || phys >= region_end
-    {
-        Some(CacheMode::WriteBack)
-    }
-    else
-    {
-        None
+        (true, _) => Some(CacheMode::WriteThrough),
+        (false, true) => Some(CacheMode::WriteBack),
+        (false, false) => None,
     }
 }
 
@@ -435,15 +445,33 @@ mod tests
 
     // Defect caught: a frame of the region mapped write-back (its newest
     // stores lost in the caches at a reset, or two memory types on one
-    // frame), or a frame outside it mapped write-through.
+    // frame), or a frame outside it mapped write-through, including a frame
+    // below the region whose wrapped offset a single compare reads, at either
+    // end of the address space.
     #[test]
     fn exactly_the_frames_of_the_region_write_through()
     {
-        let span = Some((0x8010_0000, 0x1_0000));
-        assert_eq!(cache_mode_in(span, 0x8010_0000), CacheMode::WriteThrough);
-        assert_eq!(cache_mode_in(span, 0x8010_F000), CacheMode::WriteThrough);
-        assert_eq!(cache_mode_in(span, 0x8011_0000), CacheMode::WriteBack);
-        assert_eq!(cache_mode_in(span, 0x800F_F000), CacheMode::WriteBack);
+        let regions = [
+            (0x8010_0000, 0x1_0000),
+            (0x1000, 0x1_0000),
+            (0xFFFF_FFFF_FFFE_0000, 0x1_0000),
+            (0xFFFF_FFFF_FFFF_0000, 0xFFFF),
+        ];
+        for (base, size) in regions
+        {
+            let span = Some((base, size));
+            let mode = |phys| cache_mode_in(span, phys);
+            assert_eq!(mode(base), CacheMode::WriteThrough, "{base:#x} base");
+            assert_eq!(
+                mode(base + size - 1),
+                CacheMode::WriteThrough,
+                "{base:#x} last"
+            );
+            assert_eq!(mode(base + size), CacheMode::WriteBack, "{base:#x} end");
+            assert_eq!(mode(base - 1), CacheMode::WriteBack, "{base:#x} below");
+            assert_eq!(mode(0), CacheMode::WriteBack, "{base:#x} zero");
+            assert_eq!(mode(u64::MAX), CacheMode::WriteBack, "{base:#x} top");
+        }
         assert_eq!(cache_mode_in(None, 0x8010_0000), CacheMode::WriteBack);
     }
 
@@ -462,6 +490,23 @@ mod tests
         assert_eq!(mode(0x8011_8000, 0x1_0000), None);
         assert_eq!(mode(0x800F_0000, 0x4_0000), None);
         assert_eq!(mode(u64::MAX - 0xFFF, 0x1_0000), None);
+        let top = Some((0xFFFF_FFFF_FFFE_0000, 0x1_0000));
+        let mode = |phys, len| range_cache_mode_in(top, phys, len);
+        assert_eq!(mode(0, 0x1_0000), Some(CacheMode::WriteBack));
+        assert_eq!(
+            mode(0xFFFF_FFFF_FFFD_0000, 0x1_0000),
+            Some(CacheMode::WriteBack)
+        );
+        assert_eq!(
+            mode(0xFFFF_FFFF_FFFE_0000, 0x1_0000),
+            Some(CacheMode::WriteThrough)
+        );
+        assert_eq!(mode(0xFFFF_FFFF_FFFF_0000, 0x1_0000), None);
+        assert_eq!(
+            mode(0xFFFF_FFFF_FFFF_0000, 0xF000),
+            Some(CacheMode::WriteBack)
+        );
+        assert_eq!(mode(0xFFFF_FFFF_FFFD_8000, 0x1_0000), None);
         assert_eq!(
             range_cache_mode_in(None, 0x8010_0000, 0x1_0000),
             Some(CacheMode::WriteBack)

@@ -133,8 +133,8 @@ use std::time::{Duration, Instant};
 use syscall_abi::{MAP_WRITABLE, MSG_DATA_WORDS_MAX, PAGE_SIZE, SyscallError};
 
 use fat_parse::page_index::PageIndex;
+use fat_parse::{FatError, RELEASE_KEEP, RUN_PAGES, VictimView};
 pub use fat_parse::{QUARANTINE_MAX, SLOT_COUNT, slot_ceiling};
-use fat_parse::{RELEASE_KEEP, RUN_PAGES, VictimView};
 
 /// Process-static scratch page, a registered region (module docs, Fill path):
 /// the device side of writeback in [`PageCache::write_run`], a run of at most
@@ -577,11 +577,17 @@ impl PageCache
     /// top-up's pages are charged to the store node outside the system reserve
     /// (`crate::charge::fund_cspace`), so the root mount's driver, a reserve
     /// node, grows no `CSpace` from the reserve for its clients. A no-op beyond
-    /// reading the `CSpace`'s headroom while it suffices. `true` when the
-    /// target is funded, or, when memmgr refuses the top-up, as it does at
-    /// `CRITICAL`, while the slots one request takes are still free
-    /// ([`crate::charge::REQUEST_SLOTS`]); `false` otherwise.
-    pub fn fund_run_time_headroom(&self, cspace: u64) -> bool
+    /// reading the `CSpace`'s headroom while it suffices. `Ok` when the
+    /// target is funded, or, when the top-up is refused, as memmgr refuses it
+    /// at `CRITICAL`, while the slots one request takes are still free
+    /// ([`crate::charge::REQUEST_SLOTS`]).
+    ///
+    /// # Errors
+    /// The `fs_errors` code of the top-up's refusal
+    /// ([`crate::charge::fund_cspace`]) when fewer slots are free:
+    /// `OUT_OF_MEMORY` when memmgr refuses its page, `TOO_MANY_OPEN` when the
+    /// `CSpace` holds no more.
+    pub fn fund_run_time_headroom(&self, cspace: u64) -> Result<(), u64>
     {
         let ceiling = self.slot_ceiling();
         // At most the ceiling holds a page. The sum is a count of capability
@@ -592,8 +598,16 @@ impl PageCache
             .saturating_add(ceiling)
             .saturating_add(QUARANTINE_MAX + RUN_TIME_CSPACE_HEADROOM);
         let slots = u64::try_from(slots).unwrap_or(u64::MAX);
-        crate::charge::fund_cspace(cspace, slots, self.charge_node)
-            || crate::charge::general_headroom(cspace) >= crate::charge::REQUEST_SLOTS
+        crate::charge::fund_cspace(cspace, slots, self.charge_node).or_else(|code| {
+            if crate::charge::general_headroom(cspace) >= crate::charge::REQUEST_SLOTS
+            {
+                Ok(())
+            }
+            else
+            {
+                Err(code)
+            }
+        })
     }
 
     /// The slots that can hold a page: the provisioned prefix of `slots`.
@@ -786,12 +800,13 @@ impl PageCache
     /// Write one sector, the first sector-size bytes of `data`, through the
     /// cache: [`Self::write_run`] of that one sector.
     ///
-    /// Returns `false` when `data` is shorter than a sector, and as
-    /// [`Self::write_run`] does.
-    pub fn write_sector(&self, lba: u64, data: &[u8], ipc_buf: *mut u64) -> bool
+    /// # Errors
+    /// [`FatError::Io`] when `data` is shorter than a sector, and as
+    /// [`Self::write_run`] errs.
+    pub fn write_sector(&self, lba: u64, data: &[u8], ipc_buf: *mut u64) -> Result<(), FatError>
     {
-        data.get(..self.sector_bytes())
-            .is_some_and(|sector| self.write_run(lba, sector, ipc_buf))
+        let sector = data.get(..self.sector_bytes()).ok_or(FatError::Io)?;
+        self.write_run(lba, sector, ipc_buf)
     }
 
     /// Write a run of contiguous sectors from `lba` on, `data` holding their
@@ -814,17 +829,20 @@ impl PageCache
     /// never a cache page as a unit: a cached page's other sectors have no
     /// known-good source if the write fails mid-flight.
     ///
-    /// Returns `false` when `data` is empty, not whole sectors, or longer
-    /// than a page, when no memory holds the run's prior bytes, on cache
-    /// acquire failure, missing scratch page (cache init never ran), or
-    /// block-driver error.
-    pub fn write_run(&self, lba: u64, data: &[u8], ipc_buf: *mut u64) -> bool
+    /// # Errors
+    /// [`FatError::NoMemory`] when the heap cannot hold the run's prior
+    /// bytes or its sector list, before anything is changed, so the cache
+    /// and the device are as they were; [`FatError::Io`] when `data` is
+    /// empty, not whole sectors, or longer than a page, on cache acquire
+    /// failure, missing scratch page (cache init never ran), or block-driver
+    /// error.
+    pub fn write_run(&self, lba: u64, data: &[u8], ipc_buf: *mut u64) -> Result<(), FatError>
     {
         let len = self.sector_bytes();
         let Some(scratch) = SCRATCH_MEMORY.get()
         else
         {
-            return false;
+            return Err(FatError::Io);
         };
         let Some(count) = data
             .len()
@@ -833,27 +851,27 @@ impl PageCache
             .filter(|&n| n.checked_mul(len) == Some(data.len()))
         else
         {
-            return false;
+            return Err(FatError::Io);
         };
         // The run's bytes before the write, put back if the device refuses
-        // it.
+        // it, and the VA of each of its sectors.
         let mut previous = Vec::new();
-        if previous.try_reserve_exact(data.len()).is_err()
+        let mut vas = Vec::new();
+        if previous.try_reserve_exact(data.len()).is_err() || vas.try_reserve_exact(count).is_err()
         {
-            return false;
+            return Err(FatError::NoMemory);
         }
         previous.resize(data.len(), 0);
         let Some(held) = self.acquire_run_pages(lba, count, ipc_buf)
         else
         {
-            return false;
+            return Err(FatError::Io);
         };
-        let Some(vas) = self.run_sector_vas(&held, lba, count)
-        else
+        if self.run_sector_vas(&held, lba, count, &mut vas).is_none()
         {
             held.release(self);
-            return false;
-        };
+            return Err(FatError::Io);
+        }
         let sectors = vas
             .iter()
             .zip(data.chunks_exact(len).zip(previous.chunks_exact_mut(len)));
@@ -899,7 +917,7 @@ impl PageCache
             }
         }
         held.release(self);
-        ok
+        ok.then_some(()).ok_or(FatError::Io)
     }
 
     /// Acquire the cache pages holding the `count` sectors from `lba` on, at
@@ -933,20 +951,25 @@ impl PageCache
         })
     }
 
-    /// The VA of each of the `count` sectors from `lba` on in the pages
-    /// `held` holds; `None` when a sector lies in none of them, which
-    /// [`Self::acquire_run_pages`] rules out.
-    fn run_sector_vas(&self, held: &RunPages, lba: u64, count: usize) -> Option<Vec<u64>>
+    /// Push onto `vas`, which has room for them, the VA of each of the
+    /// `count` sectors from `lba` on in the pages `held` holds; `None`
+    /// when a sector lies in none of them, which [`Self::acquire_run_pages`]
+    /// rules out.
+    fn run_sector_vas(
+        &self,
+        held: &RunPages,
+        lba: u64,
+        count: usize,
+        vas: &mut Vec<u64>,
+    ) -> Option<()>
     {
-        let mut vas = Vec::new();
-        vas.try_reserve_exact(count).ok()?;
         for i in 0..count
         {
             let (base, offset) = self.page_of(lba.checked_add(u64::try_from(i).ok()?)?);
             let &(_, idx) = held.held().iter().find(|&&(b, _)| b == base)?;
             vas.push(self.slot_va(idx, offset)?);
         }
-        Some(vas)
+        Some(())
     }
 
     /// Read one sector from the block device into `buf`, bypassing
@@ -954,7 +977,7 @@ impl PageCache
     /// is cached.
     ///
     /// The device copy is the one a failed write leaves in doubt: after
-    /// [`Self::write_run`] returns `false`, the cache holds the bytes
+    /// [`Self::write_run`] fails with [`FatError::Io`], the cache holds the bytes
     /// before the write, and the device holds either those or the new ones.
     /// One `BLK_READ_REGION` of one sector lands in the scratch page and is
     /// copied out from there.

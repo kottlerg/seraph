@@ -969,9 +969,9 @@ fn service_loop(
         // each open bounded alone by the slot ceiling, can outnumber the
         // per-slot ancestors the funding counts.
         if opcode == fs_labels::FS_READ_MEMORY
-            && !cache.fund_run_time_headroom(startup_info().self_cspace)
+            && let Err(code) = cache.fund_run_time_headroom(startup_info().self_cspace)
         {
-            reply_err(ipc::fs_errors::TOO_MANY_OPEN, &mut reply);
+            reply_err(code, &mut reply);
             continue;
         }
         // A memory-cap read in a session first makes room for the record of
@@ -1115,7 +1115,7 @@ fn handle_read(
         Ok(n) => n,
         Err(e) =>
         {
-            reply_err(fat_error_to_wire(e), reply);
+            reply_err(e.fs_code(), reply);
             return;
         }
     };
@@ -1471,9 +1471,9 @@ fn handle_session_node_cap(
     {
         sweep_sessions(opens, session_sweeps, cache);
     }
-    if !cache.fund_run_time_headroom(startup_info().self_cspace)
+    if let Err(code) = cache.fund_run_time_headroom(startup_info().self_cspace)
     {
-        refuse(ipc::fs_errors::TOO_MANY_OPEN);
+        refuse(code);
         return None;
     }
     let grant = match session::request_page(handle, ipc_buf)
@@ -1485,12 +1485,15 @@ fn handle_session_node_cap(
             return None;
         }
     };
-    let Some(liveness) = Liveness::create()
-    else
+    let liveness = match Liveness::create()
     {
-        session::release_page(grant);
-        refuse(ipc::fs_errors::TOO_MANY_OPEN);
-        return None;
+        Ok(liveness) => liveness,
+        Err(code) =>
+        {
+            session::release_page(grant);
+            refuse(code);
+            return None;
+        }
     };
     let started = opens
         .lock()
@@ -1719,9 +1722,9 @@ fn record_open(
     reply: &mut Reply,
 ) -> Option<u64>
 {
-    if !cache.fund_run_time_headroom(startup_info().self_cspace)
+    if let Err(code) = cache.fund_run_time_headroom(startup_info().self_cspace)
     {
-        open.refuse(ipc::fs_errors::TOO_MANY_OPEN, reply);
+        open.refuse(code, reply);
         return None;
     }
     let room = opens
@@ -1765,7 +1768,7 @@ fn take_page(
         return Err(refusal);
     };
     // Only this thread ends a session, so the handle outlives the call.
-    let grant = session::request_page(handle, ipc_buf).map_err(SessionRefusal::Memmgr)?;
+    let grant = session::request_page(handle, ipc_buf).map_err(SessionRefusal::Refused)?;
     let added = opens
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -1783,7 +1786,7 @@ const fn refusal_code(refusal: SessionRefusal) -> u64
     match refusal
     {
         SessionRefusal::Gone => ipc::fs_errors::INVALID_BADGE,
-        SessionRefusal::Memmgr(code) => code,
+        SessionRefusal::Refused(code) => code,
         // A page was just added, or none can be: the driver is spent.
         SessionRefusal::NeedPage(_) | SessionRefusal::Spent => ipc::fs_errors::TOO_MANY_OPEN,
     }
@@ -1821,24 +1824,44 @@ struct Liveness
 impl Liveness
 {
     /// Retype a Notification from fatfs's own object slab and derive the
-    /// client's copy. `None` when memmgr cannot fund the retype or the
-    /// `CSpace` has no slot for either cap.
-    fn create() -> Option<Self>
+    /// client's copy.
+    ///
+    /// # Errors
+    /// The `fs_errors` code of the refusal: `OUT_OF_MEMORY` when the slab
+    /// cannot be had for the retype (memmgr refuses fatfs's own memory, which
+    /// a later request can outlive), `TOO_MANY_OPEN` when the retype or the
+    /// derivation is refused, as for a `CSpace` with no slot for the cap.
+    fn create() -> Result<Self, u64>
     {
+        let mut retype_refused = false;
         let parent = std::os::seraph::object_slab_retype(
             std::os::seraph::NOTIFICATION_RETYPE_BYTES,
-            |slab| syscall::cap_create_notification(slab).ok(),
+            |slab| {
+                let made = syscall::cap_create_notification(slab).ok();
+                retype_refused = made.is_none();
+                made
+            },
+        )
+        .ok_or(
+            if retype_refused
+            {
+                ipc::fs_errors::TOO_MANY_OPEN
+            }
+            else
+            {
+                ipc::fs_errors::OUT_OF_MEMORY
+            },
         )?;
         // Zero rights: the copy can neither signal nor wait; holding it is
         // its only use.
         if let Ok(child) = syscall::cap_derive(parent, 0)
         {
-            Some(Self { parent, child })
+            Ok(Self { parent, child })
         }
         else
         {
             let _ = syscall::cap_delete(parent);
-            None
+            Err(ipc::fs_errors::TOO_MANY_OPEN)
         }
     }
 
@@ -2022,23 +2045,6 @@ fn release_orphaned_open_files(nodes: &mut NodeTable, opens: &Mutex<Opens>, cach
 }
 
 // ── Write / mutation handlers ──────────────────────────────────────────────
-
-/// Map a [`FatError`] to its wire-side `fs_errors` code.
-fn fat_error_to_wire(err: FatError) -> u64
-{
-    match err
-    {
-        // I/O and corrupt are both surfaced as IO_ERROR — clients
-        // don't distinguish, and "corrupt" without recovery state is
-        // an I/O-level failure from their point of view. The fs protocol
-        // answers the driver's own heap exhaustion IO_ERROR too:
-        // OUT_OF_MEMORY is memmgr's refusal of a session's page.
-        FatError::Io | FatError::Corrupt | FatError::NoMemory => ipc::fs_errors::IO_ERROR,
-        // A FAT file cannot grow past u32::MAX bytes: no space for it.
-        FatError::NoSpace | FatError::FileTooLarge => ipc::fs_errors::NO_SPACE,
-        FatError::Exists => ipc::fs_errors::EXISTS,
-    }
-}
 
 /// Leave the refusal `code` in `reply`, sent with the loop's next receive.
 fn reply_err(code: u64, reply: &mut Reply)
@@ -2364,14 +2370,7 @@ impl fat_parse::file_write::SectorIo for CacheIo<'_>
 
     fn write_run(&mut self, lba: u64, sectors: &[u8]) -> Result<(), FatError>
     {
-        if self.cache.write_run(lba, sectors, self.ipc_buf)
-        {
-            Ok(())
-        }
-        else
-        {
-            Err(FatError::Io)
-        }
+        self.cache.write_run(lba, sectors, self.ipc_buf)
     }
 }
 
@@ -2427,7 +2426,7 @@ fn handle_write(
         Ok(r) => r,
         Err(e) =>
         {
-            reply_err(fat_error_to_wire(e), reply);
+            reply_err(e.fs_code(), reply);
             return;
         }
     };
@@ -2436,7 +2435,7 @@ fn handle_write(
     {
         if let Err(e) = update_entry_metadata(node.loc, new_cluster, new_size, cache, ipc_buf)
         {
-            reply_err(fat_error_to_wire(e), reply);
+            reply_err(e.fs_code(), reply);
             return;
         }
         nodes.update_size_and_cluster(node_id, new_cluster, new_size);
@@ -2621,7 +2620,7 @@ fn handle_write_memory(
         Ok(r) => r,
         Err(e) =>
         {
-            reply_with(fat_error_to_wire(e), reply);
+            reply_with(e.fs_code(), reply);
             return;
         }
     };
@@ -2630,7 +2629,7 @@ fn handle_write_memory(
     {
         if let Err(e) = update_entry_metadata(node.loc, new_cluster, new_size, cache, ipc_buf)
         {
-            reply_with(fat_error_to_wire(e), reply);
+            reply_with(e.fs_code(), reply);
             return;
         }
         nodes.update_size_and_cluster(node_id, new_cluster, new_size);
@@ -2846,7 +2845,7 @@ fn make_entry(
                     alloc::claim_cluster(state, new_cluster, None, cache, ipc_buf)?;
                     Ok(new_cluster)
                 })
-                .map_err(fat_error_to_wire)?
+                .map_err(FatError::fs_code)?
         }
     };
     insert_entry(
@@ -2865,7 +2864,7 @@ fn make_entry(
         {
             let _ = alloc::free_cluster_chain(state, start_cluster, cache, ipc_buf);
         }
-        fat_error_to_wire(e)
+        e.fs_code()
     })
 }
 
@@ -3181,7 +3180,7 @@ fn file_to_open(
     let found = match open_existing
     {
         Some(rights) => find_in_directory(parent_cluster, name, state, cache, ipc_buf)
-            .map_err(fat_error_to_wire)?
+            .map_err(FatError::fs_code)?
             .map(|found| (rights, found)),
         None => None,
     };
@@ -3266,7 +3265,7 @@ fn handle_remove_node_cap(
             }
             Err(e) =>
             {
-                reply_err_now(fat_error_to_wire(e), reply, service, ipc_buf);
+                reply_err_now(e.fs_code(), reply, service, ipc_buf);
                 return;
             }
         };
@@ -3284,7 +3283,7 @@ fn handle_remove_node_cap(
             }
             Err(e) =>
             {
-                reply_err_now(fat_error_to_wire(e), reply, service, ipc_buf);
+                reply_err_now(e.fs_code(), reply, service, ipc_buf);
                 return;
             }
         }
@@ -3300,16 +3299,16 @@ fn handle_remove_node_cap(
             DeviceSlotState::Live =>
             {
                 restore_lfn_slots(&failure, removed_loc, cache, ipc_buf);
-                reply_err_now(fat_error_to_wire(failure.error), reply, service, ipc_buf);
+                reply_err_now(failure.error.fs_code(), reply, service, ipc_buf);
                 return;
             }
             DeviceSlotState::Deleted => RemovedEntry {
                 start_cluster: entry.cluster,
             },
-            DeviceSlotState::Unreadable =>
+            DeviceSlotState::Unreadable(e) =>
             {
                 nodes.invalidate_for_loc(removed_loc);
-                reply_err_now(ipc::fs_errors::IO_ERROR, reply, service, ipc_buf);
+                reply_err_now(e.fs_code(), reply, service, ipc_buf);
                 return;
             }
         },
@@ -3318,7 +3317,7 @@ fn handle_remove_node_cap(
     if let Err(e) = free_entry_data(state, &removed, cache, ipc_buf)
     {
         nodes.invalidate_for_loc(removed_loc);
-        reply_err_now(fat_error_to_wire(e), reply, service, ipc_buf);
+        reply_err_now(e.fs_code(), reply, service, ipc_buf);
         return;
     }
 
@@ -3336,8 +3335,10 @@ fn handle_remove_node_cap(
 /// Where a failed removal of the entry whose 8.3 slot is `sfn_loc` left
 /// that slot. The removal writes the 8.3 slot last and stops at its first
 /// failure, so the slot is still live unless its own write was the one that
-/// failed; only then is the device read, past the cache, to tell
-/// ([`dir::device_slot_state`]).
+/// failed and reached the device; only then is the device read, past the
+/// cache, to tell ([`dir::device_slot_state`]). A write that failed for
+/// want of the driver's memory ([`FatError::NoMemory`]) changed neither the
+/// cache nor the device ([`PageCache::write_run`]).
 fn failed_removal_state(
     failure: &dir::RemoveFailure,
     sfn_loc: dir::DirEntryLocation,
@@ -3345,10 +3346,11 @@ fn failed_removal_state(
     ipc_buf: *mut u64,
 ) -> DeviceSlotState
 {
-    if failure
-        .touched
-        .last()
-        .is_some_and(|slot| slot.loc == sfn_loc)
+    if failure.error != FatError::NoMemory
+        && failure
+            .touched
+            .last()
+            .is_some_and(|slot| slot.loc == sfn_loc)
     {
         dir::device_slot_state(sfn_loc, cache, ipc_buf)
     }
@@ -3449,7 +3451,7 @@ fn handle_rename_node_cap(
             }
             Err(e) =>
             {
-                reply_err_now(fat_error_to_wire(e), reply, service, ipc_buf);
+                reply_err_now(e.fs_code(), reply, service, ipc_buf);
                 return;
             }
         };
@@ -3488,7 +3490,7 @@ fn handle_rename_node_cap(
         Ok(loc) => loc,
         Err(e) =>
         {
-            reply_err_now(fat_error_to_wire(e), reply, service, ipc_buf);
+            reply_err_now(e.fs_code(), reply, service, ipc_buf);
             return;
         }
     };
@@ -3508,15 +3510,15 @@ fn handle_rename_node_cap(
                     std::os::seraph::log!(warn: "could not undo a failed rename's destination");
                 }
                 restore_lfn_slots(&failure, src_loc, cache, ipc_buf);
-                reply_err_now(fat_error_to_wire(failure.error), reply, service, ipc_buf);
+                reply_err_now(failure.error.fs_code(), reply, service, ipc_buf);
                 return;
             }
             DeviceSlotState::Deleted =>
             {}
-            DeviceSlotState::Unreadable =>
+            DeviceSlotState::Unreadable(e) =>
             {
                 nodes.invalidate_for_loc(src_loc);
-                reply_err_now(ipc::fs_errors::IO_ERROR, reply, service, ipc_buf);
+                reply_err_now(e.fs_code(), reply, service, ipc_buf);
                 return;
             }
         }
@@ -3591,7 +3593,7 @@ fn handle_truncate(
     if entry_loc.sector_lba != 0
         && let Err(e) = update_entry_metadata(entry_loc, 0, 0, cache, ipc_buf)
     {
-        reply_err(fat_error_to_wire(e), reply);
+        reply_err(e.fs_code(), reply);
         return;
     }
     nodes.update_size_and_cluster(node_id, 0, 0);
@@ -3599,7 +3601,7 @@ fn handle_truncate(
     if old_cluster >= 2
         && let Err(e) = alloc::free_cluster_chain(state, old_cluster, cache, ipc_buf)
     {
-        reply_err(fat_error_to_wire(e), reply);
+        reply_err(e.fs_code(), reply);
         return;
     }
 

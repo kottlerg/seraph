@@ -44,6 +44,7 @@ extern crate alloc;
 use core::num::{NonZeroU8, NonZeroU32, NonZeroU64};
 
 pub mod dir_walk;
+mod error;
 pub mod file_write;
 pub mod node_slab;
 pub mod page_index;
@@ -52,6 +53,8 @@ pub mod paged;
 pub mod property;
 pub mod session_pool;
 pub mod sweep;
+
+pub use error::FatError;
 
 // ── BIOS Parameter Block ────────────────────────────────────────────────────
 

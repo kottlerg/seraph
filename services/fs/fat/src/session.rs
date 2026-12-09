@@ -22,7 +22,7 @@
 use fat_parse::session_pool::{MAX_PAGES, Page, PageStore};
 use ipc::{IpcMessage, fs_errors, memmgr_errors, memmgr_labels};
 use std::os::seraph::{mem_map_funded, reserve_pages, startup_info};
-use syscall_abi::{MAP_WRITABLE, PAGE_SIZE};
+use syscall_abi::{MAP_WRITABLE, PAGE_SIZE, SyscallError};
 
 /// One page memmgr granted a session: its Memory cap and the region id that
 /// gives it back.
@@ -149,27 +149,40 @@ impl PageWindow
     }
 
     /// Map `cap`, a one-page grant, writable at the lowest free page of the
-    /// window. Returns its page number, or `None` when the window is full,
-    /// the heap cannot grow the page bits, or the map fails; the grant is
-    /// then the caller's still.
-    pub fn map(&mut self, cap: u64) -> Option<u32>
+    /// window. Returns its page number, or the `fs_errors` code of the
+    /// refusal, the grant then the caller's still: `TOO_MANY_OPEN` when the
+    /// window is full, `OUT_OF_MEMORY` when the heap cannot grow the page
+    /// bits or the page tables the map needs cannot be funded, and
+    /// `IO_ERROR` when the kernel refuses the map otherwise.
+    pub fn map(&mut self, cap: u64) -> Result<u32, u64>
     {
-        let no = self.free_page()?;
-        let va = self.va(no)?;
+        let no = self.free_page().ok_or(fs_errors::TOO_MANY_OPEN)?;
+        let va = self.va(no).ok_or(fs_errors::TOO_MANY_OPEN)?;
         let (word, bit) = Self::bit(no);
         if word >= self.mapped.len()
         {
-            self.mapped.try_reserve(1).ok()?;
+            self.mapped
+                .try_reserve(1)
+                .map_err(|_| fs_errors::OUT_OF_MEMORY)?;
             self.mapped.push(0);
         }
         // SAFETY: va is a page of the window reserved at start for session
         // pages, which only this store maps and unmaps; its bit is clear, so
         // no page is mapped there, and no Rust object or IPC buffer lies in
         // it.
-        unsafe { mem_map_funded(cap, self.aspace, va, 0, 1, MAP_WRITABLE) }.ok()?;
-        let w = self.mapped.get_mut(word)?;
+        unsafe { mem_map_funded(cap, self.aspace, va, 0, 1, MAP_WRITABLE) }.map_err(|e| {
+            if e == SyscallError::OutOfMemory as i64
+            {
+                fs_errors::OUT_OF_MEMORY
+            }
+            else
+            {
+                fs_errors::IO_ERROR
+            }
+        })?;
+        let w = self.mapped.get_mut(word).ok_or(fs_errors::IO_ERROR)?;
         *w |= bit;
-        Some(no)
+        Ok(no)
     }
 
     /// Unmap page `no`, freeing its place in the window. `false` when it is

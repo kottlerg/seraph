@@ -25,28 +25,9 @@ use crate::bpb::{FatState, FatType, MAX_SECTOR_SIZE, sector_buffer};
 use crate::cache::PageCache;
 use crate::fat::chain_next;
 
-/// Per-module error surface. Mapped to `fs_errors` wire codes at the
-/// dispatch boundary.
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub enum FatError
-{
-    /// Block-device read or write failure, or cache-acquire failure.
-    Io,
-    /// The heap cannot hold a buffer the request needs. The namespace
-    /// protocol answers it `OutOfResources`; the fs protocol, `IO_ERROR`
-    /// (`ipc::fs_errors::IO_ERROR`).
-    NoMemory,
-    /// No free cluster, directory slot run, or short-name alias remains.
-    NoSpace,
-    /// A write would end past the largest size a FAT directory entry
-    /// records (`u32::MAX` bytes).
-    FileTooLarge,
-    /// The target name already exists in the parent directory.
-    Exists,
-    /// FAT chain or directory entry violates an invariant we cannot
-    /// recover from (e.g. cluster index past `total_clusters`).
-    Corrupt,
-}
+/// Per-module error surface, mapped to `fs_errors` wire codes at the
+/// dispatch boundary ([`FatError::fs_code`]).
+pub use fat_parse::FatError;
 
 /// End-of-chain sentinel for the given FAT type, written into the
 /// terminal cluster of a newly-allocated chain.
@@ -176,10 +157,7 @@ pub fn update_fat_entry(
         )
         .ok_or(FatError::Corrupt)?;
 
-        if !cache.write_sector(u64::from(fat_sector), &*sector_buf, ipc_buf)
-        {
-            return Err(FatError::Io);
-        }
+        cache.write_sector(u64::from(fat_sector), &*sector_buf, ipc_buf)?;
 
         // Invalidate the per-FatState private cache if it currently
         // holds the sector we just modified. Skipping this is the
@@ -493,7 +471,9 @@ pub fn flush_fsinfo(state: &mut FatState, cache: &PageCache, ipc_buf: *mut u64)
     let fsinfo: &mut [u8; MAX_SECTOR_SIZE] = &mut buf;
     fsinfo[488..492].copy_from_slice(&state.free_count_hint.to_le_bytes());
     fsinfo[492..496].copy_from_slice(&state.next_free_hint.to_le_bytes());
-    if !cache.write_sector(u64::from(state.fsinfo_sector), &*buf, ipc_buf)
+    if cache
+        .write_sector(u64::from(state.fsinfo_sector), &*buf, ipc_buf)
+        .is_err()
     {
         std::os::seraph::log!(warn: "FSInfo flush: sector write failed");
     }

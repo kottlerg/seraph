@@ -7,5 +7,10 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[dependencies]
+# `fs_errors`: the fs protocol's answer to each driver error
+# (`FatError::fs_code`), so the mapping is host-tested.
+ipc = { path = "../../../../shared/ipc" }
+
 [lints]
 workspace = true

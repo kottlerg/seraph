@@ -132,12 +132,30 @@ pub enum SessionRefusal
     /// The session needs another page first; its charge-only handle, which
     /// [`session::request_page`] takes.
     NeedPage(u64),
-    /// The driver's ids, heap, or address-space window are spent, or memmgr
-    /// refused the first pages of the session index.
+    /// The driver's ids are spent, or the open holds its most pages: a bound
+    /// of the driver, answered `TOO_MANY_OPEN`.
     Spent,
-    /// memmgr gave no page; the `fs_errors` code to answer
-    /// ([`session::request_page`]).
-    Memmgr(u64),
+    /// The page could not be had or mapped, or the session index's pages
+    /// could not; the `fs_errors` code to answer: memmgr's refusal of a
+    /// session's page as [`session::request_page`] maps it,
+    /// [`PageWindow::map`]'s refusal, and `OUT_OF_MEMORY` for the index's
+    /// pages ([`PoolError::Index`]), which the driver charges to its own
+    /// sub-node.
+    Refused(u64),
+}
+
+/// The refusal the pool's error `error` answers for a record of a live
+/// session or open; `charge_cap` reads the session's charge-only handle,
+/// which a [`PoolError::NeedPage`] carries.
+fn pool_refusal(error: PoolError, charge_cap: impl FnOnce() -> u64) -> SessionRefusal
+{
+    match error
+    {
+        PoolError::Gone => SessionRefusal::Gone,
+        PoolError::NeedPage => SessionRefusal::NeedPage(charge_cap()),
+        PoolError::Index => SessionRefusal::Refused(ipc::fs_errors::OUT_OF_MEMORY),
+        PoolError::Full | PoolError::Exhausted => SessionRefusal::Spent,
+    }
 }
 
 /// Every session of the driver and every open made in one, in the
@@ -379,9 +397,9 @@ impl Opens
     // ── sessions ─────────────────────────────────────────────────────────
 
     /// Start a session in `grant`, its first page, with its charge-only
-    /// handle and the parent of its liveness cap. Returns its id. On
-    /// [`SessionRefusal::Spent`] nothing of the session is kept and the
-    /// grant, the handle and the liveness cap are the caller's still.
+    /// handle and the parent of its liveness cap. Returns its id. On a
+    /// refusal nothing of the session is kept and the grant, the handle and
+    /// the liveness cap are the caller's still.
     pub fn start_session(
         &mut self,
         grant: Grant,
@@ -393,18 +411,28 @@ impl Opens
             .sessions
             .store_mut()
             .map(grant.cap)
-            .ok_or(SessionRefusal::Spent)?;
+            .map_err(SessionRefusal::Refused)?;
         let started = self
             .sessions
             .new_session(page, grant.words(), handle, liveness);
-        if let Ok(l) = started
+        match started
         {
-            Ok(self.sessions.id_of(l))
-        }
-        else
-        {
-            self.sessions.store_mut().unmap(page);
-            Err(SessionRefusal::Spent)
+            Ok(l) => Ok(self.sessions.id_of(l)),
+            Err(e) =>
+            {
+                self.sessions.store_mut().unmap(page);
+                // The store holds the page just mapped, so only the index
+                // and the ids can refuse a new session.
+                Err(match e
+                {
+                    PoolError::Index => SessionRefusal::Refused(ipc::fs_errors::OUT_OF_MEMORY),
+                    PoolError::Exhausted => SessionRefusal::Spent,
+                    PoolError::Gone | PoolError::NeedPage | PoolError::Full =>
+                    {
+                        SessionRefusal::Refused(ipc::fs_errors::IO_ERROR)
+                    }
+                })
+            }
         }
     }
 
@@ -476,11 +504,13 @@ impl Opens
             .sessions
             .store_mut()
             .map(grant.cap)
-            .ok_or(SessionRefusal::Spent)?;
+            .map_err(SessionRefusal::Refused)?;
+        // The pool refuses only a page the store does not hold, which the
+        // map rules out.
         if self.sessions.add_page(l, page, grant.words()).is_err()
         {
             self.sessions.store_mut().unmap(page);
-            return Err(SessionRefusal::Spent);
+            return Err(SessionRefusal::Refused(ipc::fs_errors::IO_ERROR));
         }
         Ok(())
     }
@@ -504,11 +534,9 @@ impl Opens
         match self.sessions.new_open(l, fields)
         {
             Ok(open) => Ok(self.sessions.id_of(open)),
-            Err(PoolError::Gone) => Err(SessionRefusal::Gone),
-            Err(PoolError::NeedPage) => Err(SessionRefusal::NeedPage(
-                self.sessions.session_fields(l).charge_cap,
-            )),
-            Err(_) => Err(SessionRefusal::Spent),
+            Err(e) => Err(pool_refusal(e, || {
+                self.sessions.session_fields(l).charge_cap
+            })),
         }
     }
 

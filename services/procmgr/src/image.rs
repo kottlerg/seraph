@@ -476,11 +476,12 @@ pub fn read_module(
 ///
 /// # Errors
 /// `LIMIT` when the max of the account's node, or of an ancestor's, refuses
-/// the session or the open; `OUT_OF_MEMORY` when the file server refuses
-/// the session's or the open's page for want of memory
-/// ([`process_table::fs_reads::fs_refusal`]); `IO_ERROR` when the session or
-/// the open fails otherwise, a read fails, is unanswered, or returns no bytes, ends before
-/// `len` bytes, or names a range past the page it lends; [`ImageBuffer`]'s
+/// the session, the open or a read; `OUT_OF_MEMORY` when the file server
+/// refuses the session, the open or a read for want of memory, the
+/// session's page or its own ([`process_table::fs_reads::fs_refusal`]);
+/// `IO_ERROR` when the session, the open or a read fails otherwise, a read
+/// is unanswered, or returns no bytes, ends before `len` bytes, or names a
+/// range past the page it lends; [`ImageBuffer`]'s
 /// code when the buffer cannot be had; and, when memmgr does not make the
 /// session's node, `LIMIT` for its `LIMIT` (a max, or the account's node
 /// already `memmgr_labels::MAX_NODE_DEPTH` deep) and `OUT_OF_MEMORY` for
@@ -550,8 +551,9 @@ pub fn read_file(
 /// which are never zero.
 ///
 /// # Errors
-/// `IO_ERROR` when the read fails or lends no bytes, the page cannot be
-/// mapped, the reply's range runs past the page, or `target` has no room.
+/// [`vfs_read_memory`]'s code when the read fails or lends no bytes;
+/// `IO_ERROR` when the page cannot be mapped, the reply's range runs past
+/// the page, or `target` has no room.
 fn copy_cache_page(
     self_aspace: u64,
     file_cap: u64,
@@ -561,7 +563,7 @@ fn copy_cache_page(
 ) -> Result<usize, u64>
 {
     let (memory_cap, bytes_valid, data_offset, cookie) =
-        vfs_read_memory(file_cap, ipc_buf, offset).ok_or(procmgr_errors::IO_ERROR)?;
+        vfs_read_memory(file_cap, ipc_buf, offset)?;
     let copied = (|| {
         let mut page = ScratchMapping::map(self_aspace, memory_cap, 1, syscall::MAP_FROM_CAP)
             .map_err(|_| {
@@ -686,26 +688,34 @@ fn next_memory_cookie() -> Option<u64>
 /// The file cap is client-supplied, so its server is untrusted: every reply
 /// cap other than the returned one is deleted, and on a failed or empty reply
 /// every reply cap ([`process_table::fs_reads::read_memory_reply_caps`]).
+///
+/// # Errors
+/// [`process_table::fs_reads::fs_refusal`] of the server's refusal, so a
+/// want of memory at the server is `OUT_OF_MEMORY`; `IO_ERROR` when the
+/// cookie cannot be drawn, the call fails, or a success reply lends no bytes
+/// or no cap.
 fn vfs_read_memory(
     file_cap: u64,
     ipc_buf: *mut u64,
     offset: u64,
-) -> Option<(u64, usize, usize, u64)>
+) -> Result<(u64, usize, usize, u64), u64>
 {
-    let cookie = next_memory_cookie()?;
+    let cookie = next_memory_cookie().ok_or(procmgr_errors::IO_ERROR)?;
     let msg = IpcMessage::builder(ipc::fs_labels::FS_READ_MEMORY)
         .word(0, offset)
         .word(1, cookie)
         .build();
 
     // SAFETY: ipc_buf is the registered IPC buffer page.
-    let reply = unsafe { file_call(file_cap, &msg, ipc_buf) }.ok()?;
+    let reply =
+        unsafe { file_call(file_cap, &msg, ipc_buf) }.map_err(|_| procmgr_errors::IO_ERROR)?;
     let bytes_valid = reply.word(0) as usize;
     let (kept, surplus) =
         process_table::fs_reads::read_memory_reply_caps(reply.label, bytes_valid, reply.caps());
     crate::release_caps(surplus);
     let memory_data_offset = reply.word(2) as usize;
-    Some((kept?, bytes_valid, memory_data_offset, cookie))
+    let kept = kept.ok_or(process_table::fs_reads::fs_refusal(reply.label))?;
+    Ok((kept, bytes_valid, memory_data_offset, cookie))
 }
 
 /// The session one file read opens its file in

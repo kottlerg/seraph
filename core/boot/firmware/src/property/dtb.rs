@@ -888,6 +888,7 @@ pub(crate) fn imsic_layout_holds(node: &FdtNode<'_>)
     let ie = node.aia.interrupts_extended;
     let entries = ie_entries(node);
     let supervisor = entries > 0
+        && ie.len() % 8 == 0
         && (0..entries).all(|i| be32(ie, 8usize.saturating_mul(i).saturating_add(4)) == Some(9));
     assert_eq!(is_supervisor_imsic(node), supervisor);
 

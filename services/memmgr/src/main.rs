@@ -2049,8 +2049,9 @@ fn grant_rights(badge: u64) -> u64
 /// it (a teardown of its requester waits in procmgr, [`handle_process_died`]),
 /// but counts toward the zeroing thread's run limit ([`RUN_LIMIT_TICKS`]): about a
 /// second at the 1 GiB/s of a slow memory system, five times under the limit
-/// (docs/limits.md § memmgr).
-const GRANT_REPLY_PAGES: u32 = 1 << 18;
+/// (docs/limits.md § memmgr). The value is the IPC contract's
+/// ([`memmgr_labels::GRANT_REPLY_PAGES`]), which a caller sizes its requests by.
+const GRANT_REPLY_PAGES: u32 = memmgr_labels::GRANT_REPLY_PAGES;
 
 /// Run `f` with neither G nor the turn's stripe held, then take the stripe of
 /// `key` and G again, in that order (services/memmgr/docs/memory-pool.md

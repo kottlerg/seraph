@@ -6,18 +6,16 @@
 //! devmgr's DMA endpoint: the DMA capability of each DMA-capable device's
 //! driver, and the thread that serves it.
 //!
-//! [`DmaService::start`] creates the endpoint and the thread that receives
-//! on it. For each DMA-capable device devmgr carves, [`DmaService::grant`]
-//! registers the device in the shared [`DmaTable`] with its confinement and
-//! derives a SEND on the endpoint badged with the device's badge, which
-//! devmgr keeps and from which it derives the driver's copy
-//! (`driver_binding::resources::SLOT_DMA`). The thread serves `DMA_MAP`,
-//! `DMA_UNMAP`, and `DMA_FAULTS` (`ipc::devmgr_dma_labels`) on its own, at the boot drivers'
-//! level (`BOOT_DRIVER_PRIORITY`, above devmgr's), so a driver's mapping never
-//! waits for the control thread: that thread makes nested calls (a
-//! `READ_VERIFIED` of a driver image reads it through virtio-blk, which maps
-//! the read's buffer) and settles a batch whose drivers map their rings
-//! before they report ready.
+//! [`DmaService::start`] creates the endpoint and the thread that receives on it. For each
+//! DMA-capable device devmgr carves, [`DmaService::grant`] registers the device in the shared
+//! [`DmaTable`] with its confinement and derives a SEND on the endpoint badged with the device's
+//! badge, which devmgr keeps and from which it derives the driver's copy
+//! (`driver_binding::resources::SLOT_DMA`). The thread serves `DMA_MAP`, `DMA_UNMAP`, and
+//! `DMA_FAULTS` (`ipc::devmgr_dma_labels`) on its own, at the boot drivers' level
+//! (`BOOT_DRIVER_PRIORITY`, above devmgr's), so a driver's mapping never waits for the control
+//! thread: that thread makes nested calls (a `READ_VERIFIED` of a driver image reads it through
+//! virtio-blk, whose one thread may be blocked in a `DMA_MAP` for a region another client
+//! registers) and settles a batch whose drivers map their rings before they report ready.
 //!
 //! A device the IOMMU confines gets an IOVA from its own IOVA space for each
 //! mapping, and the thread has the IOMMU driver install the mapping (`MAP`,

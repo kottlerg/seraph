@@ -325,10 +325,10 @@ inputs, the selection, and the controls in effect on every CPU (or on the first 
 across six stuck-entry check periods, acknowledged at each delivery, is delivered at every unmask,
 and that neither that storm nor the idle line after it logs an I/O APIC stuck-entry recovery
 ([core/kernel/src/arch/x86_64/ioapic.rs](../kernel/src/arch/x86_64/ioapic.rs) module doc § Stuck
-entries). On RISC-V, `src/arch/riscv64/sbi_gating.rs` checks that `SYS_SBI_CALL` refuses, through a cap holding
-every right, the SBI extensions outside the kernel floor (TIME, HSM, PMU, SUSP, DBCN and CPPC), a
-function of an admitted extension outside it (SRST function 1, Base function 7) and a reserved reset
-type, and refuses an admitted call the cap lacks the right for, and
+entries). On RISC-V, `src/arch/riscv64/sbi_gating.rs` checks that `SYS_SBI_CALL` refuses, through a
+cap holding every right, the SBI extensions outside the kernel floor (TIME, HSM, PMU, SUSP, DBCN and
+CPPC), a function of an admitted extension outside it (SRST function 1, Base function 7) and a
+reserved reset type, and refuses an admitted call the cap lacks the right for, and
 `src/arch/riscv64/single_step.rs` checks that a handler steps a thread of a fresh address space
 through a stub written there, one
 instruction at a time, by planting `c.ebreak` at the successor `riscv_step` computes (with

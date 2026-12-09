@@ -363,8 +363,9 @@ parser error. The same svcmgr-minted round drives the first launch (`cap[1]` pre
 from init-logd per the [logd handover protocol](../../logd/docs/handover-protocol.md)). A slot whose
 source is absent from the endowment or not published (slots 3 and 4 when no class file configured
 the class, slot 5 when init held no `KernelLog`, slot 6 when no recipe provides `timed` or its
-launch's retries were given up, slot 7 when svcmgr has no log-sink open Notification, slot 8 when the boot has no persistent-store region), or
-whose derive fails, is absent from the round; logd requires only `cap[0]`.
+launch's retries were given up, slot 7 when svcmgr has no log-sink open Notification, slot 8 when
+the boot has no persistent-store region), or whose derive fails, is absent from the round; logd
+requires only `cap[0]`.
 svcmgr holds the master-log source, the `KernelLog` source and the persistent-store source for
 the system's life, so the round
 also drives every restart (`cap[1]` absent and the history pull skipped once

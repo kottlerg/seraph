@@ -755,15 +755,15 @@ copy carries `RIGHTS_IRQ_NOTIFY` only and which the driver binds with `SYS_IRQ_R
 A step that fails at the bind (a mint, a message that does not fit, an interrupt file, the table's
 pages, the configuration page) falls back: MSI-X to MSI when the function has it, else to the wired
 line, and MSI to the wired line. A step that fails after it mapped an interrupt file, or whose
-`MAP_MSI` call failed with `HARDWARE_TIMEOUT` (the IOMMU driver may have died after mapping it), is the
-exception: the domain keeps a mapped file until it is blocked (`UNMAP` refuses it), so a fallback
-would leave the device reaching a hart's file no target of its own sits on, and devmgr refuses the
-bind instead, which blocks the domain. A `MAP_MSI` devmgr does not send, because no IOMMU driver
-instance serves while a restart runs, mapped nothing, and its step falls back. When it withdraws the driver
-devmgr clears MSI Enable, and MSI-X Enable with Function Mask set, beside Interrupt Disable, before
-the declared reset; it deletes its cap on the table's pages, and a target is freed once no cap to it
-remains. The table's entries keep their messages until the next bind masks and rewrites them before
-it enables MSI-X again.
+`MAP_MSI` call failed with `HARDWARE_TIMEOUT` (the IOMMU driver may have died after mapping it), is
+the exception: the domain keeps a mapped file until it is blocked (`UNMAP` refuses it), so a
+fallback would leave the device reaching a hart's file no target of its own sits on, and devmgr
+refuses the bind instead, which blocks the domain. A `MAP_MSI` devmgr does not send, because no
+IOMMU driver instance serves while a restart runs, mapped nothing, and its step falls back. When it
+withdraws the driver devmgr clears MSI Enable, and MSI-X Enable with Function Mask set, beside
+Interrupt Disable, before the declared reset; it deletes its cap on the table's pages, and a target
+is freed once no cap to it remains. The table's entries keep their messages until the next bind
+masks and rewrites them before it enables MSI-X again.
 
 devmgr is the one writer of every message: no driver of a function devmgr may give MSI-X is
 delivered the pages holding that function's MSI-X table or Pending Bit Array. devmgr withholds each

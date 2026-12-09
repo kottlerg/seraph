@@ -798,10 +798,11 @@ loop past the report or the kill: a line the deadline cuts is dropped, and once 
 line is not sent until the main loop has read the open Notification. That holds for an instance
 init-logd stood beside at its start too, since past its owner step its handover may have released
 init-logd; before that step init-logd answers at once, and the bound costs nothing. The kill's own
-lines are written once the kill is taken, under its `PRINT_BOUND_MS` alone. Its other calls, the namespace walk and the
-create of a restart among them, keep their own bounds, and the bootstrap round of another service's
-instance holds its thread for up to `BOOTSTRAP_ROUND_BOUND_MS` (§ Shared spawn primitives), by
-which the report and the kill can come later than their deadlines. svcmgr watches its gate
+lines are written once the kill is taken, under its `PRINT_BOUND_MS` alone. Its other calls, the
+namespace walk and the create of a restart among them, keep their own bounds, and the bootstrap
+round of another service's instance holds its thread for up to `BOOTSTRAP_ROUND_BOUND_MS` (§ Shared
+spawn primitives), by which the report and the kill can come later than their deadlines. svcmgr
+watches its gate
 (`SinkStart::poll`):
 its main loop's wait is bounded by the time left, beside the memory wait's timer and the serial
 clients' wait. When `SINK_OPEN_BOUND_MS` (8000 ms) have passed since the instance's round, svcmgr

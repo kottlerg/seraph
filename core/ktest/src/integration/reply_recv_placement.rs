@@ -39,7 +39,7 @@
 //! the wakes that linked it off its preferred CPU.
 //! It records them with the CPU its call returned on. In the runs-on case, C
 //! and the server each mark the round as they return from it, and the first
-//! mark stands.
+//! mark stands; the server also records whether its reply-and-receive parked.
 //!
 //! ## Pass criterion
 //!
@@ -55,7 +55,12 @@
 //!   while C or the server on C's turn runs, so a round whose call returns
 //!   less than [`TURN_TICKS`] - [`TURN_SLACK_TICKS`] ticks after the sleep
 //!   cannot have run it out: a wake that moved C off P in such a round fails.
-//! - runs on: the server returns first in every round, and C returns on P.
+//! - runs on: the server returns first in every round whose reply-and-receive
+//!   bound a queued call, and C returns on P. The server reads its own remote
+//!   wakes (`THREAD_PLACEMENT_REMOTE_WAKES`) around its reply-and-receive: one
+//!   that parked, the second caller not yet queued, is woken from K by its
+//!   call, and the kernel then passes C, pinned to P, the CPU at once, so a
+//!   round whose count moved is excluded; some round is counted.
 //! - A round whose counts moved by more than its one wake fails.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -177,6 +182,12 @@ static SPAN_US: [AtomicU64; ROUNDS as usize] = [const { AtomicU64::new(0) }; ROU
 /// The first mark of each round of the runs-on case.
 static FIRST: [AtomicU32; ROUNDS as usize] = [const { AtomicU32::new(0) }; ROUNDS as usize];
 
+/// How far the server's remote wakes (`THREAD_PLACEMENT_REMOTE_WAKES`) moved
+/// across its reply-and-receive of each round of the runs-on case: a receive
+/// that bound a queued call wakes no one, and one that parked is woken from K
+/// by the second caller's call.
+static PARKED: [AtomicU32; ROUNDS as usize] = [const { AtomicU32::new(0) }; ROUNDS as usize];
+
 /// The `CAP_INFO_THREAD_PLACEMENT` views C reads around a call, in the order
 /// of [`REACHED`], [`LOCAL`], [`PULLED`] and [`MOVED`].
 const COUNTED_VIEWS: [u64; 4] = [
@@ -193,8 +204,9 @@ static CHILD_ERRORS: AtomicU32 = AtomicU32::new(0);
 #[derive(Clone, Copy)]
 struct ChildArgs
 {
-    /// C's copy of its own Thread cap and of `done`; unused otherwise.
+    /// Its copy of its own Thread cap.
     me: u64,
+    /// C's copy of `done`; unused otherwise.
     done: u64,
     /// Its copy of the endpoint.
     ep: u64,
@@ -317,8 +329,8 @@ fn run_case(ctx: &TestContext, index: usize, case: Case) -> TestResult
 }
 
 /// Spawn the child of `slot` at the fair level, give it `ep` with
-/// `ep_rights`, and start it on `entry`, pinned to `cpu`; `me` and `done`
-/// give it a copy of its own Thread cap and of `done` when set.
+/// `ep_rights` and a copy of its own Thread cap, and start it on `entry`,
+/// pinned to `cpu`; `done` gives it a copy of `done` when set.
 #[expect(
     clippy::too_many_arguments,
     reason = "one child's whole set-up; a struct would only restate the arguments"
@@ -336,15 +348,8 @@ fn start_child(
 {
     *child = spawn::new_child_at(ctx, ctx.sched_control_cap, FAIR)
         .map_err(|_| "reply_recv_placement: spawn child failed")?;
-    let me = if done.is_some()
-    {
-        cap_copy(child.th, child.cs, syscall_abi::RIGHTS_THREAD_CONTROL)
-            .map_err(|_| "reply_recv_placement: cap_copy thread failed")?
-    }
-    else
-    {
-        0
-    };
+    let me = cap_copy(child.th, child.cs, syscall_abi::RIGHTS_THREAD_CONTROL)
+        .map_err(|_| "reply_recv_placement: cap_copy thread failed")?;
     let done = match done
     {
         Some(done) => cap_copy(done, child.cs, syscall_abi::RIGHTS_NTF_NOTIFY)
@@ -392,6 +397,7 @@ fn rounds(
         .chain(&PULLED)
         .chain(&MOVED)
         .chain(&FIRST)
+        .chain(&PARKED)
     {
         count.store(0, Ordering::Release);
     }
@@ -455,12 +461,13 @@ fn rounds(
 fn check(case: Case) -> TestResult
 {
     let mut counted = 0u32;
-    for ((((ran_on, reached), local), ((pulled, moved), first)), span) in RAN_ON
+    for (((((ran_on, reached), local), ((pulled, moved), first)), span), parked) in RAN_ON
         .iter()
         .zip(&REACHED)
         .zip(&LOCAL)
         .zip(PULLED.iter().zip(&MOVED).zip(&FIRST))
         .zip(&SPAN_US)
+        .zip(&PARKED)
     {
         let cpu = ran_on.load(Ordering::Acquire);
         let moved = moved.load(Ordering::Acquire);
@@ -523,19 +530,13 @@ fn check(case: Case) -> TestResult
             }
             Case::RunsOn =>
             {
-                if first.load(Ordering::Acquire) != FIRST_SERVER
+                if !runs_on_round(
+                    parked.load(Ordering::Acquire),
+                    first.load(Ordering::Acquire),
+                    cpu,
+                )?
                 {
-                    return Err(
-                        "reply_recv_placement: a server whose receive bound a caller did not \
-                         run on ahead of the caller it replied to",
-                    );
-                }
-                if cpu != P
-                {
-                    return Err(
-                        "reply_recv_placement: a caller pinned to the server's CPU returned \
-                         elsewhere",
-                    );
+                    continue;
                 }
             }
         }
@@ -551,6 +552,30 @@ fn check(case: Case) -> TestResult
         return Err("reply_recv_placement: no round of a case was counted");
     }
     Ok(())
+}
+
+/// Check one round of the runs-on case: how far the server's remote wakes
+/// moved across its reply-and-receive (`parked`), the round's first mark and
+/// the CPU C's call returned on. `Ok(false)` for a round whose receive parked,
+/// which is excluded; `Ok(true)` for one counted.
+fn runs_on_round(parked: u32, first: u32, cpu: u32) -> Result<bool, &'static str>
+{
+    if parked != 0
+    {
+        return Ok(false);
+    }
+    if first != FIRST_SERVER
+    {
+        return Err(
+            "reply_recv_placement: a server whose receive bound a caller did not run on ahead of \
+             the caller it replied to",
+        );
+    }
+    if cpu != P
+    {
+        return Err("reply_recv_placement: a caller pinned to the server's CPU returned elsewhere");
+    }
+    Ok(true)
 }
 
 /// Whether C's turn can have run out in a round whose call returned `span_us`
@@ -609,7 +634,7 @@ fn index_of(round: u64) -> Option<usize>
 extern "C" fn server_entry(arg: u64) -> !
 {
     // SAFETY: `arg` is the entry `rounds` published for the server.
-    let ChildArgs { ep, slot, .. } = unsafe { spawn::child_args(arg) };
+    let ChildArgs { me, ep, slot, .. } = unsafe { spawn::child_args(arg) };
     let Some(buf) = ipc_buffer(slot)
     else
     {
@@ -639,21 +664,60 @@ extern "C" fn server_entry(arg: u64) -> !
             let _ = thread_sleep(SETTLE_MS);
         }
         let reply = IpcMessage::new(0);
+        // The runs-on case's remote wakes before the reply-and-receive.
+        let woken_before = (round != 0 && case == Case::RunsOn).then(|| remote_wakes(me));
         // SAFETY: as for the receive.
         let Ok(next) = (unsafe { ipc::ipc_reply_recv(ep, &reply, buf, 0) })
         else
         {
             break;
         };
-        if round != 0
-            && case == Case::RunsOn
-            && let Some(first) = index_of(round).and_then(|i| FIRST.get(i))
+        if let Some(before) = woken_before
         {
-            let _ = first.compare_exchange(0, FIRST_SERVER, Ordering::AcqRel, Ordering::Acquire);
+            mark_server_return(me, round, before);
         }
         request = next;
     }
     thread_exit()
+}
+
+/// The remote wakes (`THREAD_PLACEMENT_REMOTE_WAKES`) of the thread `me`
+/// names, `None` when the read fails. Out of line, so the server's frame,
+/// which holds two messages, stays within the stack bound.
+#[inline(never)]
+fn remote_wakes(me: u64) -> Option<u64>
+{
+    syscall::cap_info_thread_placement(me, syscall_abi::THREAD_PLACEMENT_REMOTE_WAKES).ok()
+}
+
+/// Mark round `round` of the runs-on case as the server's return from its
+/// reply-and-receive, when C has not returned first, then record how far the
+/// server's remote wakes moved across it from `before` in [`PARKED`]: read
+/// after the mark, so the read does not delay it.
+#[inline(never)]
+fn mark_server_return(me: u64, round: u64, before: Option<u64>)
+{
+    let Some(index) = index_of(round)
+    else
+    {
+        return;
+    };
+    if let Some(first) = FIRST.get(index)
+    {
+        let _ = first.compare_exchange(0, FIRST_SERVER, Ordering::AcqRel, Ordering::Acquire);
+    }
+    match (before, remote_wakes(me))
+    {
+        (Some(before), Some(after)) =>
+        {
+            if let Some(parked) = PARKED.get(index)
+            {
+                let moved = u32::try_from(after.wrapping_sub(before)).unwrap_or(u32::MAX);
+                parked.store(moved, Ordering::Release);
+            }
+        }
+        _ => fail(),
+    }
 }
 
 /// C: each round, run on its case's CPU and sleep a tick there, for a fresh

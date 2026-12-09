@@ -12,15 +12,16 @@ cell boots it under icount beside the ktest benchmarks
 
 svcmgr spawns ubench from
 [`rootfs/config/svcmgr/tests/ubench.svc`](../../rootfs/config/svcmgr/tests/ubench.svc), which
-svcmgr does not scan. To run it, stage the recipe as svctest's is, with the terminal dropped so
-that it adds no output of its own to the framebuffer `console_write` measures; logd's framebuffer
-sink, at its default level of critical, draws no line of a run that fails nothing:
+svcmgr does not scan. To run it, stage it with `mkdisk --ubench`, which copies the recipe into
+`/config/svcmgr/services/`, removes every recipe that starts a program (the terminal among them,
+so that it adds no output of its own to the framebuffer `console_write` measures), and stages
+sessiond's test recipe over its default ([docs/testing.md § Gating](../../docs/testing.md#gating));
+logd's framebuffer sink, at its default level of critical, draws no line of a run that fails
+nothing:
 
 ```sh
 cargo xtask build --arch x86_64 --release
-cp sysroot/config/svcmgr/tests/ubench.svc sysroot/config/svcmgr/services/
-rm -f sysroot/config/svcmgr/services/terminal.svc
-cargo xtask mkdisk --arch x86_64 --repack-only
+cargo xtask mkdisk --arch x86_64 --repack-only --ubench
 cargo xtask run --arch x86_64 --icount --cpus 1 --display framebuffer --runs 1 --timeout 900 \
     --save-logs target/xtask/bench/ubench
 ```

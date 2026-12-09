@@ -444,10 +444,11 @@ held from one piece to the next.
   over an absent table whole, is one `pt_lock` hold with preemption disabled that ends with the
   piece's invalidation (§ SMP TLB Shootdown), and is followed by a window with no lock held. With
   `MEM_UNMAP_RECLAIM_PTS` the walk frees every table its span leaves empty: a piece frees its leaf
-  table when it empties it, and the upper tables when their last child goes. Without it every table
-  stays, but a large leaf whose window lies wholly in the span is cleared whole, and its
-  demotion-stack frame is freed to the pool (§ Large Leaves). A piece that cleared no leaf and freed
-  no table invalidates nothing.
+  table when it empties it, and the upper tables when their last child goes, and a large leaf whose
+  window lies wholly in the span is cleared whole, its demotion-stack frame freed to the pool
+  (§ Large Leaves). Without it every table stays: a large leaf is demoted to its leaf table first,
+  which the clear leaves linked. A piece that cleared no leaf and freed no table invalidates
+  nothing.
 - **Promotion.** `SYS_MEM_MAP` and `SYS_MEM_PROTECT` promote the 2 MiB windows a piece completed
   once the piece has ended, with no lock held, in `pt_lock` holds of at most `PROMOTE_BATCH` windows
   each, and take a window between two holds (§ Large Leaves).
@@ -757,12 +758,13 @@ as the rewrite of a 4 KiB leaf would), a map over one of
 its pages (the pooled walk), and a split harvest (§ Accessed Bits). A protect or a map that leaves
 the window one translation again promotes it again.
 
-**Unmap and accounting.** An unmap that covers a window whole clears the large leaf, passes its
-512 frames to the frame-map release in VA order, and frees the leaf's stack frame to the pool, the
-leaf table a 4 KiB unmap of the window would have emptied and freed. Promotion and demotion change
-no frame-map count and no pool debit; an unmap or a teardown of a large leaf lowers 512 counts
-(§ Frame Map Table), and the stack's frames go back with the pool's donations when the space is
-destroyed (§ Page Table Node Ownership).
+**Unmap and accounting.** An unmap with `MEM_UNMAP_RECLAIM_PTS` that covers a window whole clears
+the large leaf, passes its 512 frames to the frame-map release in VA order, and frees the leaf's
+stack frame to the pool, the leaf table a 4 KiB unmap of the window would have emptied and freed.
+One without the flag demotes the leaf first and keeps that table, as it keeps every table. Promotion
+and demotion change no frame-map count and no pool debit; an unmap or a teardown of a large leaf
+lowers 512 counts (§ Frame Map Table), and the stack's frames go back with the pool's donations when
+the space is destroyed (§ Page Table Node Ownership).
 
 **Readers.** `translate_user_page` (`SYS_ASPACE_QUERY`) adds the page's offset in the window to
 the leaf's frame. The teardown walk (`for_each_user_leaf`) and the page-run scan

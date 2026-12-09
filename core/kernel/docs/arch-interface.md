@@ -250,8 +250,10 @@ pub unsafe fn finish_user_promotion(
 /// (core/kernel/docs/memory-internals.md § Page Table Node Ownership); with
 /// `EmptyTables::Keep` every table stays. Returns the number of tables freed,
 /// and passes the frame of each present leaf it clears to `on_leaf`, in VA
-/// order. A large leaf the span covers whole passes its 512 frames and frees
-/// its demotion-stack frame to the pool; one the span cuts is demoted first.
+/// order. With `EmptyTables::Reclaim`, a large leaf the span covers whole
+/// passes its 512 frames and frees its demotion-stack frame to the pool; one
+/// the span cuts, and every one under `EmptyTables::Keep`, is demoted first,
+/// so under `Keep` its leaf table stays.
 /// The caller holds the address space's `pt_lock` and performs the shootdown.
 pub unsafe fn unmap_user_region_pooled(
     root_virt: u64,

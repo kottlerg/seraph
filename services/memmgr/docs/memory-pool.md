@@ -1098,24 +1098,32 @@ a superpage window, which is backed from the window's node (below). Otherwise th
 the next node in the thread's order, and, when no node has a covering run, from the largest free run
 of any node. A fault taken by a queued receive thread (one whose CPU's table had no slot left for
 memmgr's endpoint), or that finds no thread parked on its node, every one of them busy, goes to a
-thread of any node, and is backed in that thread's order. This is a limit of this design, which puts
-no CPU in the fault message.
+thread of any node, and is backed in that thread's order. The reply that resumes the faulter wakes
+it after that thread's next receive, as a call's reply wakes its caller: onto that thread's CPU when
+the receive parks and the CPU queues no other thread
+([core/kernel/docs/scheduling-internals.md](../../../core/kernel/docs/scheduling-internals.md) §
+Target CPU selection). An unpinned faulter then runs on the node its page was backed from, whichever
+node received the fault. A faulter with hard affinity returns to its own CPU, and a real-time one
+its handler outranks leaves the handler's CPU when the handler's receive does not park, so such a
+fault that another node's thread receives is backed remote from where the faulter runs: a limit of
+this design, which puts no CPU in the fault message.
 
-A thread's *window class* is the node class its superpage windows take their runs from
-([Superpage windows](#superpage-windows)): its own node's class when a run of that node has entered
-the pool, else the first node class in its order that has had one, the nearest node with memory
+A thread's *window class* is the node class its superpage windows take their runs from ([Superpage
+windows](#superpage-windows)): its own node's class when a run of that node has entered the pool,
+else the first node class in its order that has had one, the nearest node with memory
 (`free_pool::FreePool::window_class`). The none class is never a window class: its runs are no
 node's memory, and the RAM the kernel gives memmgr lies in one node. A window is taken from the
 window class of the thread that receives the fault opening it, so a window never puts its 32 chunks
 on a node farther than the one that thread's refill would use. A later fault on a reserved chunk of
 the window takes its part whatever node its receiving thread is on, so the window lies whole on the
 node it was opened from, as one large page would. The receiving thread's node stands for the
-faulting thread's only while that thread stays on one node, and the scheduler places a thread with
-no regard to its node, a reply passing it to the replier's CPU
-([core/kernel/docs/scheduling-internals.md](../../../core/kernel/docs/scheduling-internals.md)
-§ Target CPU selection): a window released on such a fault would keep its filled chunks where they
-are and lose its large leaf, for no locality the thread keeps. On a machine of one node every
-thread's window class is class 0.
+faulting thread's only while that thread stays on one node: the reply to a fault received on another
+node moves an unpinned thread there, and the scheduler places its other wakes, and pulls it, with no
+regard to its node
+([core/kernel/docs/scheduling-internals.md](../../../core/kernel/docs/scheduling-internals.md) §
+Target CPU selection): a window released on such a fault would keep its filled chunks where they are
+and lose its large leaf, for no locality the thread keeps. On a machine of one node every thread's
+window class is class 0.
 
 Each thread pops from and refills only its own cache; any thread drains them all. Every step is
 made under an exclusive hold of G but a refill's split, which runs with G released on a run no other

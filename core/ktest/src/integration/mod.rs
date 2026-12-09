@@ -46,6 +46,7 @@ pub mod fault_handler_rebind;
 pub mod fault_kills_thread;
 pub mod fault_pager_roundtrip;
 pub mod fault_redirect;
+pub mod fault_reply_placement;
 pub mod fault_resume_modifies_pc;
 pub mod fault_stop_redelivery;
 pub mod fault_syscall_buffer;
@@ -310,6 +311,10 @@ pub fn run_all(ctx: &TestContext)
     run_integration_test!(
         "integration::reply_recv_placement",
         reply_recv_placement::run(ctx)
+    );
+    run_integration_test!(
+        "integration::fault_reply_placement",
+        fault_reply_placement::run(ctx)
     );
     run_integration_test!("integration::rt_reply_pull", rt_reply_pull::run(ctx));
     run_integration_test!(

@@ -686,7 +686,9 @@ which a longer received message overwrites from word 0 (§ Calling Convention).
 2. The reply, as `SYS_IPC_REPLY`: it consumes the binding whether it succeeds or fails, and its
    errors are `SYS_IPC_REPLY`'s, with the same wake of a pending caller with the
    `IPC_REPLY_TRANSFER_FAILED` label on a payload or cap failure. A reply to a fault-blocked thread
-   resumes it at once, as `SYS_IPC_REPLY` does. An error here returns without receiving.
+   wakes it after part 3, as it wakes a caller, apart from a refused `FAULT_REPLY_REDIRECT`,
+   which wakes it here with no placement hint, as a failed transfer wakes a caller. An error here
+   returns without receiving.
 3. The receive, as `SYS_IPC_RECV`, with every timeout mode. The binding was consumed in part 2, so
    the receive releases no pending caller.
 
@@ -703,7 +705,7 @@ of this thread's CPU, at this thread's level or above, runs before this thread r
 When this thread outranks an RT caller, the reply wake leaves this thread's CPU out unless the
 caller is pinned to it. A call that finds this thread parked in the receive runs it on the caller's
 CPU when that CPU queues nothing else, even when this thread outranks the caller, provided the
-caller has no hard affinity and is not in a fault delivery, since a reply sent this way places the
+caller has no hard affinity, since a reply sent this way places the
 caller's wake by whether the receive parks ([scheduler.md](scheduler.md) § Thread Assignment).
 
 **Capability requirement:** `endpoint_cap` must have Receive rights; the reply needs the implicit

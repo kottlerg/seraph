@@ -339,7 +339,8 @@ pub enum EncodeError
     /// A body ends in the trailer magic, so its signed object would parse as
     /// a nested trailer.
     NestedTrailer,
-    /// A directory index would not parse (`index::Index::parse`).
+    /// An index would not parse under the names it was encoded for (`index::Index::parse_as`), a
+    /// directory's or the bundle's.
     Index,
 }
 

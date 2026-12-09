@@ -208,8 +208,10 @@ pub(crate) enum LaunchKind
 /// logd's recipe declares `log_sink`, which excludes `seed`, so svcmgr
 /// resolves these three publications for it here. logd provides no name,
 /// so it launches after every provider, `timed` among them
-/// (`svcmgr_defs::launch_order`), and the publications persist for its
-/// respawns.
+/// (`svcmgr_defs::launch_order`), and its first launch is held behind a
+/// launch of `timed` that waits to be retried
+/// (`svcmgr_defs::LOG_SINK_RESOLVES`, `launch_retry::held_by`); the
+/// publications persist for its respawns.
 /// A source absent from the endowment, an unpublished class, or a derive
 /// that fails, yields `0` in its slot. The slots are positional; [`serve_boot_slots`] transfers
 /// only the present caps and names the slot each fills in the round's
@@ -257,7 +259,9 @@ pub(crate) fn mint_logd_boot_caps(
     };
     let serial = class_send(b"serial");
     let framebuffer = class_send(b"framebuffer");
-    let timed = registry_lookup_derived(registry, b"timed", Resolver::Seed).unwrap_or(0);
+    let [timed_name] = svcmgr_defs::LOG_SINK_RESOLVES;
+    let timed =
+        registry_lookup_derived(registry, timed_name.as_bytes(), Resolver::Seed).unwrap_or(0);
     let kernel_log = if ctx.kernel_log_source != 0
     {
         syscall::cap_derive(ctx.kernel_log_source, syscall::RIGHTS_KLOG_READ).unwrap_or(0)

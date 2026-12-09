@@ -604,9 +604,10 @@ requires the next instance to run and serve before the level falls. Outside the 
 of the next instance and every first touch of its heap and stacks are refused while memhog holds the
 pool, except from the frames the kill frees until memhog's next tick takes them back, so the attach
 flags, not the timing, are what fail for a logd outside the reserve. It attaches to logd before the
-fill, has memhog fill the pool, faults logd's main thread as soon as the level reads `CRITICAL`, and
-waits for the level to fall: oomd's stop of memhog ends the window when oomd is staged in its stop
-mode, and svctest's own stop through `caps[27]`, 5 s after the fill, otherwise. It then requires,
+fill, has memhog fill the pool, faults logd's main thread once the level reads `CRITICAL` and the
+cold walks of check 5 below are done, and waits for the level to fall: oomd's stop of memhog ends
+the window when oomd is staged in its stop mode, and svctest's own stop through `caps[27]`, 5 s
+after the fill, otherwise. It then requires,
 through `caps[6]`, svcmgr's `stop memhog` line in the new instance's history stamped after the
 kill, and memhog's next instance to answer `PROBE` with a new nonce and no pages. svcmgr writes the
 stop line once procmgr has destroyed memhog, which frees the memory, and serves a stop and a restart
@@ -629,10 +630,12 @@ kill: it reports the failure the line names, `out-of-memory` for procmgr's refus
 memory, `not-read` for a create whose binary was not read, and `other` for any other, with the
 cause the line carries (the step that failed, how, and its time), and, when no stop
 line follows that line, the stop as served during the wait or before logd's death reached svcmgr.
-The kill comes first in the window because logd's death reaches svcmgr only once crashd, which every
-svctest set but `crash-endpoint` stages, has reported the fault, and the restart has to come before
-oomd's stop, its grace after the level reads `CRITICAL`. Nothing orders the two: crashd's report is
-bounded at 2 s (`FAULT_BOUND`), oomd's test grace is 2 s, and a death that reaches svcmgr after the
+The kill comes first in the window but for check 5's cold walks, whose time (`cold_walks_ms`) comes
+out of the restart's margin before oomd's stop, because logd's death reaches svcmgr only once
+crashd, which every svctest set but `crash-endpoint` stages, has reported the fault, and the restart
+has to come before oomd's stop, its grace after the level reads `CRITICAL`. Nothing orders the two:
+crashd's report is bounded at 2 s (`FAULT_BOUND`), oomd's test grace is 2 s, and a death that
+reaches svcmgr after the
 stop leaves the stop line to the faulted instance, whose history the next one does not hold. The
 phase then fails naming that order, since the new instance holds no stop line after the kill. crashd
 logs nothing after it declines logd's fault until procmgr has torn the old instance down, so a block

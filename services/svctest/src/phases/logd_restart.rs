@@ -68,7 +68,8 @@
 //! them whatever its node: the restart check shows that a logd in the reserve
 //! restarts while memory is critical, and the attach flags are what fail for a
 //! logd outside it. The phase attaches to logd before the fill, faults it once
-//! the level reads `CRITICAL`, and, once the level has fallen, requires the
+//! the level reads `CRITICAL` and the cold walks of `super::critical_creates`
+//! are done, and, once the level has fallen, requires the
 //! new instance's history to hold svcmgr's line for its stop of the fixture,
 //! stamped after the kill. svcmgr writes the stop line once procmgr has
 //! destroyed the fixture, which frees the memory, and it serves a stop and
@@ -101,8 +102,9 @@
 //! served during the wait or before logd's death reached svcmgr.
 //!
 //! The kill comes first in the window but for the cold walks of
-//! `super::critical_creates`, which precede every step that frees frames:
-//! oomd stops the fixture its grace after the level reads `CRITICAL`
+//! `super::critical_creates`, which precede every step that frees frames and
+//! whose time comes out of the restart's margin before oomd's stop: oomd
+//! stops the fixture its grace after the level reads `CRITICAL`
 //! (`OOMD_GRACE_MS`, 2 s in its test recipe), and the restart has to come
 //! before that stop, though logd's death reaches
 //! svcmgr only once the crash service, when the boot stages it, has reported

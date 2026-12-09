@@ -10,7 +10,7 @@
 //! A session keeps its records in pages charged to its client's node. Each
 //! page is a one-page grant fatfs asks memmgr for with `REQUEST_CHARGE_NODE`
 //! and a copy of the session's charge-only handle ([`request_page`]), maps
-//! writable into a window of its own address space ([`SessionPages`]), and
+//! writable into a window of its own address space ([`PageWindow`]), and
 //! gives back with `RELEASE_MEMORY_CAPS` when the session no longer needs it
 //! ([`release_page`]), so the charge returns to the node with it. The window
 //! is reserved once, at start, for as many pages as the machine has RAM (at
@@ -55,7 +55,7 @@ impl Grant
 /// The window of fatfs's address space that maps session pages, by page
 /// number: page `n` lies at `base + n * PAGE_SIZE`. Implements
 /// [`PageStore`] over the pages it maps.
-pub struct SessionPages
+pub struct PageWindow
 {
     /// First VA of the window.
     base: u64,
@@ -70,7 +70,7 @@ pub struct SessionPages
     first_free: usize,
 }
 
-impl SessionPages
+impl PageWindow
 {
     /// Reserve the window in `aspace`, fatfs's own address space: one page
     /// per page of the machine's `ram_pages` of RAM, at most [`MAX_PAGES`],
@@ -204,7 +204,7 @@ impl SessionPages
     }
 }
 
-impl PageStore for SessionPages
+impl PageStore for PageWindow
 {
     fn page(&self, no: u32) -> Option<&Page>
     {

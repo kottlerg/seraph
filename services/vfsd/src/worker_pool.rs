@@ -86,6 +86,9 @@ pub struct CreateFromFileOrder
     /// which the worker's `CREATE_FROM_FILE` carries; `None` creates it
     /// unnamed.
     pub argv_env: Option<ArgvEnvCap>,
+    /// Whether the child is created with `CREATE_RESERVE`
+    /// (`crate::driver::spawn_fatfs_driver`).
+    pub membership: crate::driver::Membership,
     /// The bootstrap caps to deliver once the child REQUESTs.
     pub bootstrap: BootstrapOrder,
 }

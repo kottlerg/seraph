@@ -22,11 +22,12 @@
 
 use std::hash::RandomState;
 
-use fat_parse::node_slab::{self, NodeSlab};
+use fat_parse::node_slab::{self, NodeSlab, Record};
 
 use crate::alloc::FatError;
 use crate::bpb::{FatState, FatType};
 use crate::cache::PageCache;
+use crate::charge::ChargedPages;
 use crate::dir::{
     DirEntry, DirEntryLocation, MAX_LFN_UTF8, find_in_directory, read_dir_entry_at_index,
 };
@@ -76,25 +77,86 @@ fn node_key(loc: DirEntryLocation) -> NodeKey
     (loc.sector_lba, loc.offset_in_sector)
 }
 
+/// A node in the table's pages: its cluster and size in one word, its kind,
+/// and its entry's location.
+impl Record for FatNode
+{
+    const WORDS: usize = 3;
+
+    fn write(&self, to: &mut [u64])
+    {
+        // An entry's offset lies within its sector, below 2^32.
+        let offset = u32::try_from(self.loc.offset_in_sector).unwrap_or(u32::MAX);
+        let words = [
+            u64::from(self.cluster) | (u64::from(self.size) << 32),
+            self.kind as u64,
+            u64::from(self.loc.sector_lba) | (u64::from(offset) << 32),
+        ];
+        for (slot, value) in to.iter_mut().zip(words)
+        {
+            *slot = value;
+        }
+    }
+
+    fn read(from: &[u64]) -> Self
+    {
+        let w = |i: usize| from.get(i).copied().unwrap_or(0);
+        let low = |x: u64| u32::try_from(x & u64::from(u32::MAX)).unwrap_or(0);
+        Self {
+            cluster: low(w(0)),
+            size: low(w(0) >> 32),
+            kind: if w(1) == NodeKind::Dir as u64
+            {
+                NodeKind::Dir
+            }
+            else
+            {
+                NodeKind::File
+            },
+            loc: DirEntryLocation {
+                sector_lba: low(w(2)),
+                offset_in_sector: usize::try_from(w(2) >> 32).unwrap_or(0),
+            },
+        }
+    }
+}
+
 /// The non-root nodes minted by [`FatfsBackend::lookup`] and by
-/// `FS_CREATE` / `FS_MKDIR`, over a [`NodeSlab`].
+/// `FS_CREATE`, `FS_MKDIR` and `FS_RENAME`, over a [`NodeSlab`] in pages
+/// charged to fatfs's sub-node outside the system reserve ([`ChargedPages`]).
 ///
 /// `NodeId(0)` is reserved as the fatfs root and never appears here. Every
 /// other `NodeId` packs a slab index and its generation. Every lookup of one
 /// on-disk entry returns its one node, which lives until `FS_REMOVE` or
 /// `FS_RENAME` unlinks the entry; `FS_CLOSE` frees an open, never a node,
 /// since a node cap is not closed and `stat()`-style lookups never close
-/// anything. A freed index is
-/// reused under a new generation, so a cap kept past the removal of its file
-/// names no node rather than the one that reused the index. The heap-grown
-/// slab holds one node per distinct live entry looked up, up to
-/// [`node_slab::MAX_ENTRIES`].
+/// anything. A freed index is reused under a new generation, so a cap kept
+/// past the removal of its file names no node rather than the one that
+/// reused the index. The slab holds one node per distinct live entry looked
+/// up, up to [`node_slab::MAX_ENTRIES`], in pages taken as it grows and
+/// never given back while the volume is mounted.
+///
+/// # Invariant: a path once walked is warm
+///
+/// A node, once minted, stays in the table while its entry exists: nothing
+/// drops it but the removal or rename of the entry itself, and no memory
+/// pressure gives its page back. Every operation that puts a file at a path
+/// mints the file's node there: `FS_CREATE` and the open-or-create path
+/// reserve the node before they write the entry, and `FS_RENAME` reserves the
+/// destination's before it inserts it and mints it once the source is
+/// unlinked. So a walk of a path that was walked, created or renamed into
+/// place since the mount takes no new page of the table, and a walk that
+/// needs one is the walk of a path nothing has reached yet. memmgr refuses a
+/// page charged outside the reserve at `CRITICAL`, so a walk of a warm path
+/// succeeds then and a cold one fails `OutOfResources` without drawing on
+/// the reserve; a restarted service's walk to its own binary is warm
+/// (services/memmgr/docs/memory-pool.md § Distribution policy).
 pub struct NodeTable
 {
     /// Keyed per process with std's `RandomState`, a secret from the
     /// kernel's random source, since whoever wrote the disk chooses the keys
     /// (`fat_parse::node_slab` module docs).
-    slab: NodeSlab<NodeKey, FatNode, RandomState>,
+    slab: NodeSlab<NodeKey, FatNode, RandomState, ChargedPages>,
     /// The node [`Self::invalidate_for_loc`] last freed, whose opens the
     /// dispatch loop releases under the open-file table's lock after the
     /// request. One request frees at most one node (its `FS_REMOVE` or
@@ -105,10 +167,11 @@ pub struct NodeTable
 
 impl NodeTable
 {
-    pub fn new() -> Self
+    /// An empty table whose pages come from `pages`. Takes no page.
+    pub fn new(pages: ChargedPages) -> Self
     {
         Self {
-            slab: NodeSlab::with_hasher(RandomState::new()),
+            slab: NodeSlab::new(RandomState::new(), pages),
             orphaned_node: None,
         }
     }
@@ -120,7 +183,7 @@ impl NodeTable
     #[must_use]
     pub fn get(&self, id: NodeId) -> Option<FatNode>
     {
-        self.slab.get(id.raw()).copied()
+        self.slab.get(id.raw())
     }
 
     /// Public-to-the-crate wrapper around `alloc` so dispatch handlers
@@ -133,12 +196,25 @@ impl NodeTable
     }
 
     /// Make room for one new node: the next [`Self::alloc_for_dispatch`] of
-    /// an on-disk slot the table does not hold then cannot fail. A create
-    /// reserves before it writes the directory entry, so a full table refuses
-    /// it with no entry made. `false` when the table cannot grow.
-    pub fn reserve(&mut self) -> bool
+    /// an on-disk slot the table does not hold then cannot fail. A create or
+    /// a rename reserves before it writes the directory entry, so a table
+    /// that cannot grow refuses it with no entry made. `Err` carries the
+    /// `fs_errors` code that refuses the request: `TOO_MANY_OPEN` at the
+    /// table's bound, `OUT_OF_MEMORY` when memmgr refuses the page.
+    pub fn reserve(&mut self) -> Result<(), u64>
     {
-        self.slab.reserve().is_some()
+        if self.slab.reserve().is_some()
+        {
+            Ok(())
+        }
+        else if self.slab.len() >= node_slab::MAX_ENTRIES
+        {
+            Err(ipc::fs_errors::TOO_MANY_OPEN)
+        }
+        else
+        {
+            Err(ipc::fs_errors::OUT_OF_MEMORY)
+        }
     }
 
     /// The id of the node for `node`'s on-disk slot, recording `node` when
@@ -182,10 +258,11 @@ impl NodeTable
     /// Used by `FS_WRITE` after extending the file's cluster chain.
     pub fn update_size_and_cluster(&mut self, id: NodeId, new_cluster: u32, new_size: u32)
     {
-        if let Some(node) = self.slab.get_mut(id.raw())
+        if let Some(mut node) = self.slab.get(id.raw())
         {
             node.cluster = new_cluster;
             node.size = new_size;
+            let _ = self.slab.set(id.raw(), node);
         }
     }
 }

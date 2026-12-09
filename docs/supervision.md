@@ -166,6 +166,23 @@ disk (devmgr withdraws the disk when its driver dies or the device is removed), 
 death svcmgr routes to the graceful shutdown above ([Storage § Failure and Revocation
 Invariants](storage.md#failure-and-revocation-invariants)).
 
+Both drivers are nodes of the system reserve, so a pressure episode does not end the system
+through them, and every process a reserve service's restart reads its binary through is a reserve
+node: devmgr creates the disk's driver in the reserve and vfsd the root mount's driver, which keeps
+what its clients make it store on a sub-node outside the reserve
+([memmgr Memory Pool](../services/memmgr/docs/memory-pool.md) § Distribution policy, **System
+reserve**). A restart's walk to its binary takes no new memory of that driver, since the first start
+walked the same path and the driver keeps a node while its entry exists, so a reserve service's
+restart depends on no memory outside the reserve. It does depend on a few free capability slots of
+that driver, which other clients' opens can spend while memory is critical, as they can hold every
+page of its cache; a read refused so is a binary not read, which the launch retry makes again (§
+Restart Authority). A first launch has no such walk behind it: while
+memory is critical, the driver refuses the walk of a path no walk, create or rename has reached
+since the mount (`walk error=out-of-memory`), and neither the launch retry nor the memory wait takes
+a first launch so refused, so a reserve service svcmgr first launches then is given up, logged
+`launch failed: <name>` ([Restart Protocol § Decision
+tree](../services/svcmgr/docs/restart-protocol.md#decision-tree)).
+
 The path from a core or critical death to power-off MUST NOT depend on the service that died.
 `cargo xtask test shutdown` kills memmgr, procmgr (a request worker, and its reaper thread),
 svcmgr, devmgr, vfsd and logd (until svcmgr's restart budget for it is spent), one boot each, by a

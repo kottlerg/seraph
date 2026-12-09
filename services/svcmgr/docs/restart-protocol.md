@@ -276,19 +276,33 @@ wait is one state machine, `svcmgr_defs::memory_wait` (host-tested over every tr
 
 | State | Event | Next state |
 |---|---|---|
-| decided (step 1 charged the death's restart to the budget) | create refused `OUT_OF_MEMORY`, the service outside the reserve and not the log sink, svcmgr holding the pressure Notification | waiting |
+| decided (step 1 charged the death's restart to the budget) | create refused for want of memory (procmgr's `OUT_OF_MEMORY`, or the walk to the binary refused so), the service outside the reserve and not the log sink, svcmgr holding the pressure Notification | waiting |
+| decided, a reserve service other than the log sink | the walk to its binary refused for want of memory, svcmgr holding the Notification | waiting |
 | decided, the log sink | its create refused or failed in any way, with or without the Notification | waiting (the log sink's wait) |
-| decided | any other create failure, or one of a reserve service other than the log sink, or with no Notification | down |
+| decided | any other create failure, procmgr's `OUT_OF_MEMORY` for a reserve service other than the log sink, or no Notification | down |
 | waiting | a signal (a change of level) read below `CRITICAL` | retry (on a signal) |
 | waiting | a signal read at `CRITICAL` | waiting |
 | waiting, level read, or the log sink waiting | the retry deadline, armed `MEMORY_RETRY_MS` (1 s) ahead and moved by no other event, passes, whatever woke the main loop | retry (timed, counted only when the level reads below `CRITICAL`, and always for the log sink; with the level unread, of the log sink alone); the next deadline armed |
 | waiting, the log sink not waiting | the level reads unread (memmgr did not answer) | waiting; deadline cleared, no timer |
 | retry | the new instance runs | restarted |
 | retry | the new instance dies during its bootstrap | a new death: step 1, charged |
-| retry | create refused `OUT_OF_MEMORY` | waiting, a counted retry counted; down once the counted retries reach `MEMORY_RETRY_LIMIT` (60) |
+| retry | create refused for want of memory as the entry above admits it for the service | waiting, a counted retry counted; down once the counted retries reach `MEMORY_RETRY_LIMIT` (60) |
 | retry, the log sink | create refused or failed in any way | waiting, a timed retry counted; down once the timed retries reach `LOG_SINK_RETRY_LIMIT` (10) |
 | retry | any other failure | down |
 
+- **A walk refused for memory.** The root filesystem's driver is a reserve node, but it charges the
+  nodes of its node table to a sub-node of its own outside the reserve
+  ([memmgr Memory Pool](../../memmgr/docs/memory-pool.md) § Distribution policy, **System
+  reserve**), so at `CRITICAL` it refuses the walk of a path no walk, create or rename has reached
+  since the mount (`walk error=out-of-memory`). That refusal does not show the reserve spent, so
+  every service waits on it, a reserve service included, as a service outside the reserve waits on
+  procmgr's `OUT_OF_MEMORY`; procmgr's `OUT_OF_MEMORY` for a reserve service's account still puts
+  it down, since only a spent reserve refuses that account. A restart's walk is warm: the
+  service's first start walked its binary, and the driver keeps an entry's node while the entry
+  exists and makes it for every file it puts at a path. oomd's restart, the one that ends an
+  episode, therefore takes nothing outside the reserve, and the wait on a refused walk covers a
+  path the first start did not reach, as a service's first start at `CRITICAL` may meet
+  ([docs/supervision.md](../../../docs/supervision.md) § Core Set and System Death).
 - **Waiting.** The entry is inactive, holds no instance, and records the death's exit reason and
   its timed retries (`ServiceEntry::memory_wait`); `handle_death` returns `WaitingForMemory`, on
   which the caller does nothing more, `critical = yes` or not. svcmgr logs `restart of <name>
@@ -320,20 +334,19 @@ wait is one state machine, `svcmgr_defs::memory_wait` (host-tested over every tr
   (§ Supervision hierarchy), then
   `restart of logd waited <n> timed retries, first_failure=<failure> <cause>` and
   `service restarted`, `<failure>` naming the failure of the create that entered the wait:
-  `out-of-memory` for procmgr's refusal for want of memory, `not-read` for a create whose binary
-  was not read (§ Launch retry), `other` for any other. `<cause>` is that create's
-  `svcmgr_defs::memory_wait::CreateCause`, `step=<step> elapsed_ms=<ms>`: `<step>` is
-  `walk error=<error>` for the walk to the binary (`<error>` `io`, `timed-out` or `failed`),
-  `create label=0x<label>` for procmgr's error label, `call error=<code>` for the create call's
-  transport error, `prepare` for a step of svcmgr's before the walk and `start` for a step after
-  the create, and `<ms>` is the time from the create's start to the failure, which tells a bound
-  that ran out (`FALLTHROUGH_TIMEOUT_MS` and procmgr's `FILE_CAP_CALL_TIMEOUT_MS`, 10 s each) from a
-  failure answered at once. The restart writes no line of a failed step, from the walk to the
+  `out-of-memory` for procmgr's refusal for want of memory or a walk refused so, `not-read` for a
+  create whose binary was not read (§ Launch retry), `other` for any other. `<cause>` is that
+  create's `svcmgr_defs::memory_wait::CreateCause`, `step=<step> elapsed_ms=<ms>`: `<step>` is `walk
+  error=<error>` for the walk to the binary (`<error>` `io`, `timed-out`, `out-of-memory` or
+  `failed`), `create label=0x<label>` for procmgr's error label, `call error=<code>` for the create
+  call's transport error, `prepare` for a step of svcmgr's before the walk and `start` for a step
+  after the create, and `<ms>` is the time from the create's start to the failure, which tells a
+  bound that ran out (`FALLTHROUGH_TIMEOUT_MS` and procmgr's `FILE_CAP_CALL_TIMEOUT_MS`, 10 s each)
+  from a failure answered at once. The restart writes no line of a failed step, from the walk to the
   bootstrap round, while no receiver exists (§ Supervision hierarchy), so this line is where its
-  cause is read. When the wait
-  ends down, svcmgr writes them at once, with `restart of logd given up: create failed` and the
-  waited line counting the last refused retry, on the serial driver itself unless svcmgr knows
-  init-logd serves (§ Log sink start and emergency print). An instance a
+  cause is read. When the wait ends down, svcmgr writes them at once, with `restart of logd given
+  up: create failed` and the waited line counting the last refused retry, on the serial driver
+  itself unless svcmgr knows init-logd serves (§ Log sink start and emergency print). An instance a
   retry makes that dies during its bootstrap is a new death, charged to the budget; a wait it enters
   carries the timed retries and that failure on, so the log sink's whole wait stays within the
   limit, and its held lines name the death the wait restarted and count the instances that died
@@ -448,7 +461,7 @@ it:
 | the new instance runs | restarted, `service restarted: <name>` |
 | the new instance dies during its bootstrap | a new death: step 1, charged |
 | create refused, the binary not read | the next retry; down once the retries are given up |
-| create refused `OUT_OF_MEMORY` | the memory wait, as a decided restart's refusal (§ Decision tree) |
+| create refused for want of memory | the memory wait, as a decided restart's refusal (§ Decision tree) |
 | any other failure | down |
 
 Down is `permanent_death_outcome`, whose `critical` flag decides the rest. The log sink's restart

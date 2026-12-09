@@ -9,10 +9,15 @@
 pub const SUCCESS: u64 = 0;
 /// File not found, or filesystem failed to validate on mount.
 pub const NOT_FOUND: u64 = 1;
-/// I/O error, or out of memory other than a session's page memmgr refuses
-/// (`OUT_OF_MEMORY`).
+/// I/O error, or out of memory other than a session's page or a node-table
+/// page memmgr refuses (`OUT_OF_MEMORY`).
 pub const IO_ERROR: u64 = 2;
-/// Out of file-handle slots.
+/// Out of file-handle resources, each label's causes as
+/// services/fs/docs/fs-driver-protocol.md states them. Among them: the
+/// driver's capability slots for a session, an open or a held page cannot be
+/// funded, its session or open ids are spent, an open's outstanding-page table
+/// is full, or its node table is full (`FS_CREATE`, a create that opens,
+/// `FS_MKDIR`, `FS_RENAME`).
 pub const TOO_MANY_OPEN: u64 = 3;
 /// File badge is invalid or expired.
 pub const INVALID_BADGE: u64 = 4;
@@ -65,8 +70,10 @@ pub const LIMIT: u64 = 14;
 /// or destination it cannot create, and malformed `FS_RENAME` lengths.
 pub const INVALID_ARGUMENT: u64 = 15;
 /// Refused for want of memory: memmgr refused the page a session needs
-/// (`FS_SESSION`, `FS_OPEN` and `FS_READ_MEMORY` in a session) as
-/// exhaustion, the free pool at the growth floor its node may not take
+/// (`FS_SESSION`, `FS_OPEN` and `FS_READ_MEMORY` in a session), or the
+/// page the driver's node table needs for a new node (`FS_CREATE`, a create
+/// that opens, `FS_MKDIR`, `FS_RENAME`), as exhaustion, the free pool at
+/// the growth floor its node may not take
 /// (`memmgr_errors::OUT_OF_MEMORY_CONTIGUOUS` or
 /// `OUT_OF_MEMORY_BEST_EFFORT`), not by a max.
 pub const OUT_OF_MEMORY: u64 = 16;

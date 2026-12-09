@@ -2341,10 +2341,13 @@ fn do_mount_internal(
 
     // `spawn_fatfs_driver` owns `partition_ep` from here: it is the child's
     // on success and released on failure.
+    // The root mount's driver is a reserve node: every binary a reserve
+    // service's restart reads goes through it (namespace-composition.md).
     let Some(fatfs) = driver::spawn_fatfs_driver(
         &rt.caps,
         &rt.pool,
         path,
+        driver::Membership::of_mount(path),
         partition_ep,
         module_cap_for_spawn,
         rt.system_root_cap,

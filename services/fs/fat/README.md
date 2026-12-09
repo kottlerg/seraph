@@ -12,10 +12,10 @@ fat/
 ├── README.md
 ├── fat-parse/                  # `fatfs-parse`: BPB/dir decoders, slot scans, cluster bounds,
 │                               #   FAT entries, file positions, name encoding, LFN slots
-│                               #   and tails, node slab, cache bounds and victim pick,
-│                               #   page index, session pool (records in client-paid pages),
-│                               #   session sweep schedule, a file write's sector runs,
-│                               #   the read-only directory walk;
+│                               #   and tails, paged tables, node slab,
+│                               #   cache bounds and victim pick, page index, session pool
+│                               #   (records in client-paid pages), session sweep schedule,
+│                               #   a file write's sector runs, the read-only directory walk;
 │                               #   the decoders' property, fuzz seeds and proofs
 ├── docs/
 │   ├── crash-safety.md         # Per-op write ordering and post-crash visible states
@@ -31,6 +31,7 @@ fat/
     ├── eviction.rs             # Cooperative-release eviction worker
     ├── file.rs                 # Opens: sessions and the opens made in them, held pages
     ├── session.rs              # Session pages: window, memmgr charged grants
+    ├── charge.rs               # Store node: tables and cache, charged outside the reserve
     └── backend.rs              # NamespaceBackend impl + NodeTable
 ```
 
@@ -92,8 +93,10 @@ The driver's storage engine is a cluster allocator (`src/alloc.rs`), directory m
 back under memory pressure, up to 256 or 1/512 of RAM, whichever is more, and which fills a
 sequential scan's miss with a run of up to 16 pages in one block request and writes a file's
 contiguous sectors a page at a time in one block request (`src/cache.rs`), a
-node table that dedupes by on-disk slot and recycles the nodes of removed or renamed entries
-(`src/backend.rs`), the sessions and the opens made in them, whose records live in pages charged
+node table that dedupes by on-disk slot, keeps a node while its entry exists and recycles the nodes
+of removed or renamed entries (`src/backend.rs`), the cache's pages, the node table and the session
+index all in pages charged to a sub-node of the driver's own outside the system reserve
+(`src/charge.rs`), the sessions and the opens made in them, whose records live in pages charged
 to a node of their client (`src/file.rs`, `src/session.rs`), and a cooperative-release
 eviction worker (`src/eviction.rs`). Sectors are the
 device's logical blocks, 512 to 4096 bytes. Each component's behavior is specified in

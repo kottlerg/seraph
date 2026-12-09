@@ -27,8 +27,9 @@ use fat_parse::session_pool::{Frame, HeldPage, Link, OpenFields, PoolError, Sess
 use namespace_protocol::{NodeId, OpenRef};
 
 use crate::cache::PageCache;
+use crate::charge::ChargedPages;
 use crate::eviction::EvictReq;
-use crate::session::{self, Grant, SessionPages};
+use crate::session::{self, Grant, PageWindow};
 
 /// One outstanding page handed to a client via `FS_READ_MEMORY`.
 #[derive(Clone, Copy)]
@@ -131,7 +132,8 @@ pub enum SessionRefusal
     /// The session needs another page first; its charge-only handle, which
     /// [`session::request_page`] takes.
     NeedPage(u64),
-    /// The driver's ids, heap, or address-space window are spent.
+    /// The driver's ids, heap, or address-space window are spent, or memmgr
+    /// refused the first pages of the session index.
     Spent,
     /// memmgr gave no page; the `fs_errors` code to answer
     /// ([`session::request_page`]).
@@ -145,18 +147,19 @@ pub enum SessionRefusal
 pub struct Opens
 {
     /// The sessions, their opens, and the pages their opens hold.
-    sessions: SessionPool<SessionPages>,
+    sessions: SessionPool<PageWindow, ChargedPages>,
 }
 
 impl Opens
 {
     /// No open and no session; session pages map into `pages`, the id
-    /// counter as wide as an open or session badge carries
-    /// (`namespace_protocol::KIND_ID_BITS`).
-    pub const fn new(pages: SessionPages) -> Self
+    /// index lies in pages of `index`, charged outside the system reserve
+    /// (`crate::charge`), and the id counter is as wide as an open or session
+    /// badge carries (`namespace_protocol::KIND_ID_BITS`).
+    pub const fn new(pages: PageWindow, index: ChargedPages) -> Self
     {
         Self {
-            sessions: SessionPool::with_id_bits(pages, namespace_protocol::KIND_ID_BITS),
+            sessions: SessionPool::with_id_bits(pages, index, namespace_protocol::KIND_ID_BITS),
         }
     }
 

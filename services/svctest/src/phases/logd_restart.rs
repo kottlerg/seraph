@@ -68,7 +68,8 @@
 //! them whatever its node: the restart check shows that a logd in the reserve
 //! restarts while memory is critical, and the attach flags are what fail for a
 //! logd outside it. The phase attaches to logd before the fill, faults it once
-//! the level reads `CRITICAL`, and, once the level has fallen, requires the
+//! the level reads `CRITICAL` and the cold walks of `super::critical_creates`
+//! are done, and, once the level has fallen, requires the
 //! new instance's history to hold svcmgr's line for its stop of the fixture,
 //! stamped after the kill. svcmgr writes the stop line once procmgr has
 //! destroyed the fixture, which frees the memory, and it serves a stop and
@@ -100,9 +101,12 @@
 //! reports, and when no stop line follows it, the phase reports the stop as
 //! served during the wait or before logd's death reached svcmgr.
 //!
-//! The kill comes first in the window: oomd stops the fixture its grace after
-//! the level reads `CRITICAL` (`OOMD_GRACE_MS`, 2 s in its test recipe), and
-//! the restart has to come before that stop, though logd's death reaches
+//! The kill comes first in the window but for the cold walks of
+//! `super::critical_creates`, which precede every step that frees frames and
+//! whose time comes out of the restart's margin before oomd's stop: oomd
+//! stops the fixture its grace after the level reads `CRITICAL`
+//! (`OOMD_GRACE_MS`, 2 s in its test recipe), and the restart has to come
+//! before that stop, though logd's death reaches
 //! svcmgr only once the crash service, when the boot stages it, has reported
 //! and declined the fault, which its `FAULT_BOUND` holds to 2 s
 //! (`services/crashd/docs/operation.md` § Bounds). Nothing orders the two: a
@@ -254,13 +258,14 @@ pub fn logd_reserve_phase(caps: &Caps)
         .unwrap_or_else(|| panic!("{phase}: LIST_PROCESSES lists no logd"));
     let (threads, flags) = attach(authority, killed, phase);
     require_reserve(flags, phase, "the running");
-    let mut creates = super::critical_creates::Checks::prepare(phase);
+    let mut creates = super::critical_creates::Checks::prepare(phase, authority);
     let mut killed_us = 0;
     super::oom::critical_window(
         caps,
         phase,
         super::oom::WindowEnd::Hold(RESERVE_HOLD),
         || {
+            creates.cold_walks();
             killed_us = super::oom::elapsed_us();
             fault_main(&threads, phase);
             creates.creates();
@@ -618,7 +623,7 @@ pub(crate) fn kill(authority: u64, process: u64, what: &str)
 /// its thread caps, its main thread's first, which the caller deletes, and the
 /// reply's `ATTACH_WORD_FLAGS`. `what` names the phase and the process in a
 /// failure.
-fn attach(authority: u64, process: u64, what: &str) -> (Vec<u64>, u64)
+pub(super) fn attach(authority: u64, process: u64, what: &str) -> (Vec<u64>, u64)
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let attach = IpcMessage::builder(procmgr_labels::ATTACH_PROCESS)

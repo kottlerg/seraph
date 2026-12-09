@@ -156,6 +156,7 @@ fn handle_create_from_file(
         badged_creator,
         death_queue,
         argv_env,
+        membership,
         bootstrap,
     } = order;
     let badge = bootstrap.badge;
@@ -186,6 +187,7 @@ fn handle_create_from_file(
         badged_creator,
         relay,
         argv_env,
+        membership,
         ipc_buf,
     )
     else
@@ -241,6 +243,10 @@ fn handle_create_from_file(
 /// `file_cap`, `badged_creator` and `relay` move to procmgr with the
 /// request; on `None` (the call failed) none of them is left in vfsd's
 /// `CSpace`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is a cap the request moves or a fact of the create"
+)]
 fn call_create_from_file(
     procmgr_ep: u64,
     file_cap: u64,
@@ -248,6 +254,7 @@ fn call_create_from_file(
     badged_creator: u64,
     relay: u64,
     argv_env: Option<ArgvEnvCap>,
+    membership: crate::driver::Membership,
     ipc_buf: *mut u64,
 ) -> Option<IpcMessage>
 {
@@ -257,6 +264,7 @@ fn call_create_from_file(
         badged_creator,
         argv_env.as_ref(),
         relay,
+        membership,
     );
 
     // SAFETY: ipc_buf is the thread-registered IPC buffer page.
@@ -289,6 +297,7 @@ fn create_from_file_msg(
     badged_creator: u64,
     argv_env: Option<&ArgvEnvCap>,
     relay: u64,
+    membership: crate::driver::Membership,
 ) -> IpcMessage
 {
     let argv_env_flag = if argv_env.is_some()
@@ -307,6 +316,7 @@ fn create_from_file_msg(
     // the last cap (`services/procmgr/docs/ipc-interface.md` § Label 13).
     let label = procmgr_labels::CREATE_FROM_FILE
         | argv_env_flag
+        | membership.create_flag()
         | procmgr_labels::CREATE_DEATH_RELAY
         | procmgr_labels::create_sched_bits(
             ipc::sched_policy::FS_DRIVER_PRIORITY,

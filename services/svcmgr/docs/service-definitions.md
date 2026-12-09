@@ -637,18 +637,25 @@ refused while the pool stays there. svcmgr then holds the restart in a memory wa
 as memory comes free, the death charged to the restart budget once, until the wait's limit of timed
 retries leaves it down ([Restart Protocol § Decision tree](restart-protocol.md#decision-tree), the
 memory wait); a reserve
-service's create refused for want of memory leaves it permanently down, and a `critical = yes` one
-shuts the system down, except the log sink's, whose restart waits on any failure of its create until
-`LOG_SINK_RETRY_LIMIT` timed retries leave it down (the same section, the log sink's wait).
-Five recipes of the default image set the key. oomd's lists and stops
-services ([services/oomd/docs/operation.md](../../oomd/docs/operation.md)), sessiond's lists and
-stops sessions and jobs ([docs/session-supervision.md](../../../docs/session-supervision.md)),
-crashd's reports, holds and dumps a fault memmgr declined for want of memory
-([services/crashd/docs/operation.md](../../crashd/docs/operation.md) § Hold), and logd's
-receives the lines each of the three writes with a synchronous call
+service's create procmgr refuses for want of memory leaves it permanently down, and a
+`critical = yes` one shuts the system down, except the log sink's, whose restart waits on any
+failure of its create until `LOG_SINK_RETRY_LIMIT` timed retries leave it down (the same section,
+the log sink's wait). Five recipes of the default image set the key. oomd's lists and stops services
+([services/oomd/docs/operation.md](../../oomd/docs/operation.md)), sessiond's lists and stops
+sessions and jobs ([docs/session-supervision.md](../../../docs/session-supervision.md)), crashd's
+reports, holds and dumps a fault memmgr declined for want of memory
+([services/crashd/docs/operation.md](../../crashd/docs/operation.md) § Hold), and logd's receives
+the lines each of the three writes with a synchronous call
 ([services/logd/README.md](../../logd/README.md)), and swapd's writes chunks out at `CRITICAL` and
 restores them ([services/swapd/README.md](../../swapd/README.md)). With logd in the reserve, every
-`critical = yes` service is a reserve node.
+`critical = yes` service is a reserve node. The rule reaches past svcmgr's recipes: the servers a
+reserve service's restart reads its binary through are reserve nodes too, devmgr creating the block
+drivers in the reserve and vfsd the root mount's filesystem driver, so the restart takes no memory
+outside the reserve; the walk to the binary of a restart, warm since the first start walked it, is
+refused for want of memory only for a path that start did not reach, and the restart then waits as
+any service's does ([memmgr Memory Pool § Distribution
+policy](../../memmgr/docs/memory-pool.md#distribution-policy), **System reserve**; [Restart Protocol
+§ Decision tree](restart-protocol.md#decision-tree)).
 
 ## `private_image`
 

@@ -158,10 +158,12 @@ fn start_driver(
         return None;
     };
     // `spawn_fatfs_driver` owns `partition_ep` from here.
+    // A restart is never of the root mount, whose driver is a reserve node.
     let Some(fatfs) = driver::spawn_fatfs_driver(
         &rt.caps,
         &rt.pool,
         &path,
+        driver::Membership::Outside,
         partition_ep,
         0,
         rt.system_root_cap,

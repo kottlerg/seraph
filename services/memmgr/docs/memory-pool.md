@@ -1796,7 +1796,24 @@ procmgr honours only from a reserve creator, as it does `CREATE_PHYS_ACCESS`. A 
 creator creates without the flag is outside the reserve, so svcmgr's services are outside it unless
 the recipe's `reserve = yes` has svcmgr pass the flag, as oomd's, sessiond's, crashd's and logd's do
 ([services/svcmgr/docs/service-definitions.md](../../svcmgr/docs/service-definitions.md) §
-`reserve`). The reserve is `pool_total / 64` ([docs/limits.md](../../../docs/limits.md) § memmgr).
+`reserve`). The servers a reserve service's restart reads its binary through are reserve nodes
+too: devmgr creates the block drivers in the reserve, and vfsd creates the root mount's filesystem
+driver, `fatfs:/`, with `CREATE_RESERVE`, and every other mount's driver outside it
+([services/vfsd/docs/namespace-composition.md](../../vfsd/docs/namespace-composition.md) § Two
+endpoints, one process). That driver keeps what its clients make it store, and the growth of its
+`CSpace` for the capability slots they make it hold, on a sub-node of its own made without
+`SUB_NODE_RESERVE` (Server-side charges, below), so at `CRITICAL` memmgr refuses those pages: the
+walk of an entry that no walk, create or rename has reached since the mount fails, a cache miss
+reuses a page the cache holds, and a session or an open is served while the driver's free slots
+last. The walk of a path once reached takes no page, since the
+driver keeps an entry's node while the entry exists
+([services/fs/fat/docs/storage-layout.md](../../fs/fat/docs/storage-layout.md) § Components),
+so a reserve service's restart, whose binary its first start walked, takes no memory outside the
+reserve. Its read does take a few of the driver's free capability slots, which other clients' opens
+can spend while memory is critical; a read refused so is a binary not read, which svcmgr's launch
+retry makes again. Its first start while memory is critical can be refused its walk
+([docs/supervision.md](../../../docs/supervision.md) § Core Set and System Death). The reserve is
+`pool_total / 64` ([docs/limits.md](../../../docs/limits.md) § memmgr).
 
 **Create-time ceiling.** procmgr registers each process with its creator's node as the parent (a
 child of init is a top-level node: init's own record holds only init's bootstrap arenas and parents
@@ -1824,19 +1841,26 @@ charge-only handle the client hands it (Node handles, below). fatfs does so for 
 records of the session, of each open made in it (128 bytes) and of each page such an open holds
 mapped (64 bytes) live in pages charged to the session's node, the first held for the session's life
 and each later one given back when its last record goes, and a session or an open the node's max
-refuses fails with fatfs's `LIMIT` while other clients' requests go on. What stays on fatfs's own
-node is, for each session, about 0.35 KiB (three 72-byte capability slots and a 128-byte
+refuses fails with fatfs's `LIMIT` while other clients' requests go on. What fatfs keeps for its
+clients is, for each session, about 0.35 KiB (three 72-byte capability slots and a 128-byte
 Notification) against the 4 KiB first page the client pays; a 72-byte capability slot for each
-further page; for each open in a session the 72-byte slot of its release SEND, and for each page
-it holds the slot of the page's capability, each matched by the 72-byte slot the client's own
-`CSpace` gives the capability it receives; and the index from ids to records, at most 8 bytes per
-live session or open, which halves as they go. The page tables that map session pages into fatfs
-stay at the most pages mapped at once, at most 8 bytes per page. fatfs refuses an open made without
-a session, so a client can make fatfs spend on its own node only these slots and index entries, each
-beside a record the client's node pays for. std makes one session for each filesystem driver a
-process opens files on, charged to a sub-node of the process's own node with no max of its own, a
-design decision: the process's node bounds what its sessions charge, and a fixed max would cap the
-files the process can hold open whatever memory its creator granted it
+further page; for each open in a session the 72-byte slot of its release SEND, and for each page it
+holds the slot of the page's capability, each matched by the 72-byte slot the client's own `CSpace`
+gives the capability it receives; and the index from ids to records, at most 8 bytes per live
+session or open, which halves as they go. The page tables that map session pages into fatfs stay at
+the most pages mapped at once, at most 8 bytes per page. fatfs refuses an open made without a
+session, so a client can make fatfs spend only these slots and index entries, each beside a record
+the client's node pays for. The stores of fatfs that grow with what its clients do, that index, its
+node table (48 bytes for each distinct entry walked, kept until the entry is removed or renamed) and
+its cache's pages, lie in one-page grants charged to a sub-node of fatfs's own node made without
+`SUB_NODE_RESERVE`, none on its heap, and the pages that grow its `CSpace` for the slots above past
+what it funds at start are charged there too, so the root mount's driver, a reserve node (System
+reserve, above), draws none of them from the reserve. At `CRITICAL` it serves a request while the
+slots one request takes are free, and refuses it `TOO_MANY_OPEN` once they are not. std makes one
+session for each filesystem driver a process opens files on, charged to a sub-node of the process's
+own node with no max of its own, a design decision: the process's node bounds what its sessions
+charge, and a fixed max would cap the files the process can hold open whatever memory its creator
+granted it
 ([runtime/ruststd/README.md](../../../runtime/ruststd/README.md) § Filesystem sessions). procmgr
 makes one session for each image or `READ_VERIFIED` read, charged to a sub-node of the account the
 read's buffer is granted on with a max of one page, a design decision too: that node is not

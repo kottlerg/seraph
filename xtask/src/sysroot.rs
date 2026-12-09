@@ -512,6 +512,7 @@ pub fn install_rootfs(ctx: &BuildContext, arch: Arch) -> Result<()>
     keep.insert(synthesise_svctest_large_bin(ctx)?);
     keep.insert(synthesise_svctest_bench_bin(ctx)?);
     keep.insert(synthesise_svctest_verified(ctx)?);
+    synthesise_svctest_cold_names(ctx)?;
     // Each configuration and drivers directory's index, which every pack
     // writes afresh from the files the directory holds then.
     keep.extend(crate::signing::signed_indexes(&ctx.sysroot));
@@ -642,6 +643,31 @@ fn synthesise_svctest_verified(ctx: &BuildContext) -> Result<PathBuf>
         dst.display()
     ));
     Ok(dst)
+}
+
+/// Emit the cold-name files, `svctest_fixtures::COLD_NAMES` empty files
+/// named by `svctest_fixtures::cold_name` under
+/// `svctest_fixtures::COLD_NAMES_DIR`, which svctest's `logd_reserve` phase
+/// walks once each while memory is critical (services/svctest/README.md
+/// § `logd_reserve`). Their install row is `tests/fixtures/`, a test
+/// feature, so only an image that holds the test features packs them; the
+/// directory is outside the managed roots, so the prune pass leaves it.
+fn synthesise_svctest_cold_names(ctx: &BuildContext) -> Result<()>
+{
+    let dir = ctx.sysroot.join(svctest_fixtures::COLD_NAMES_DIR);
+    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    for index in 0..svctest_fixtures::COLD_NAMES
+    {
+        let name = svctest_fixtures::cold_name(index);
+        let dst = dir.join(std::str::from_utf8(&name).context("a cold name is ASCII")?);
+        fs::write(&dst, b"").with_context(|| format!("writing {}", dst.display()))?;
+    }
+    step(&format!(
+        "Rootfs: {} ({} empty files, synthesised)",
+        dir.display(),
+        svctest_fixtures::COLD_NAMES
+    ));
+    Ok(())
 }
 
 /// The content of `bench.bin`: byte `i` is `i` modulo 256.
@@ -879,6 +905,18 @@ mod tests
         assert!(
             sysroot.join("data/svctest/bench.bin").exists(),
             "bench fixture kept"
+        );
+        let cold = sysroot.join(svctest_fixtures::COLD_NAMES_DIR);
+        assert_eq!(
+            fs::read_dir(&cold).unwrap().count(),
+            svctest_fixtures::COLD_NAMES,
+            "every cold-name file written"
+        );
+        assert_eq!(
+            crate::layers::install_row(&format!("{}/c000", svctest_fixtures::COLD_NAMES_DIR))
+                .map(|row| row.role),
+            Some(crate::layers::Role::Test),
+            "the cold-name files are a test feature"
         );
         assert_eq!(
             fs::read(sysroot.join("data/svctest/signed/verified.dat")).unwrap(),

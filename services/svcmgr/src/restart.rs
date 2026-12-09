@@ -1235,8 +1235,9 @@ pub fn retry_launch(
 /// (`svcmgr_defs::memory_wait::MemoryWaits::on_refusal`): `Some` the memory
 /// wait it is in, `None` permanently down. A refusal for want of memory
 /// records memmgr's level first, which arms or disarms the main loop's retry
-/// timer. A reserve service never waits; the log sink waits on any failure
-/// (`WaitPath`).
+/// timer. A reserve service waits only on a walk refused for memory, which
+/// the root filesystem's charge outside the reserve answers; the log sink
+/// waits on any failure (`WaitPath`).
 fn refused_create(
     ctx: &RestartCtx,
     refused: Refused,

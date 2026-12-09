@@ -6,7 +6,7 @@
 //! Process creation while memory is critical (`services/procmgr/docs/ipc-interface.md` § Label 13,
 //! `services/svcmgr/docs/restart-protocol.md`).
 //!
-//! Three checks the `logd_reserve` phase makes in its window
+//! The checks the `logd_reserve` phase makes in its window
 //! (`super::logd_restart`), while the `memhog` fixture holds the pool at the
 //! system reserve ([`super::oom::critical_window`]). They share that window
 //! because svcmgr restarts memhog at most three times a window
@@ -26,15 +26,45 @@
 //! 3. The `crasher-worker` fixture's service restart, started by its worker's
 //!    fault inside the window, is held and made: its next instance answers
 //!    after the window with a new nonce.
+//! 4. The reserve creator's create of a binary renamed into place before the
+//!    window, which it walks to inside it, succeeds: a rename mints the
+//!    destination's node, so the walk is warm and the driver takes no page
+//!    of its node table for it (`services/fs/fat/src/backend.rs`
+//!    `NodeTable`, **Invariant: a path once walked is warm**). svctest
+//!    cannot write the root volume, so the binary is a copy of
+//!    `spawn-target` renamed into place on `/data`, whose driver runs the
+//!    same code.
+//! 5. svctest's walks of the [`COLD_NAMES`] cold-name files on the root
+//!    volume, which nothing walks before the window and which come first in
+//!    it, before the kill of logd, each succeed or are refused
+//!    `OutOfResources`, and at least one is refused: their nodes need a new
+//!    page of the root filesystem driver's node table, which the driver
+//!    charges to a sub-node outside the system reserve, so memmgr refuses it
+//!    although the driver itself is a reserve node. After the window the first
+//!    name refused walks, so a refused walk leaves no entry behind. The walks
+//!    precede every step of the window that frees frames (the kill, the
+//!    destroys of the children of checks 1 and 2, the worker's fault), since
+//!    memhog takes back freed frames only at its next tick and memmgr serves a
+//!    page from them to any node meanwhile: a walk in that gap would take its
+//!    node table's page from them and succeed. The phase's line reports how
+//!    long the walks took (`cold_walks_ms`), the time they delay the kill.
 //!
-//! Check 2 runs when the staged fixture set declares `reserve-creator`,
+//! Before the window the phase also requires the root mount's filesystem
+//! driver (`fatfs:/`) to be a reserve node and the `/data` mount's
+//! (`fatfs:/data`) not to be (`ATTACH_FLAG_RESERVE`): every process a
+//! reserve service's restart reads its binary through is a reserve node
+//! (services/memmgr/docs/memory-pool.md § Distribution policy).
+//!
+//! Checks 2 and 4 run when the staged fixture set declares `reserve-creator`,
 //! check 3 when it declares `crasher-worker` ([`super::fixtures`]); each
 //! check left out logs the skip line. Everything the window needs is allocated before it
 //! ([`Checks::prepare`]), and the window's steps ([`Checks::creates`],
-//! [`Checks::fault_worker`]) allocate nothing and log nothing.
+//! [`Checks::fault_worker`], [`Checks::cold_walks`]) allocate nothing and
+//! log nothing.
 
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels, restart_probe_labels as probe};
-use svctest_fixtures::Fixture;
+use namespace_protocol::NsError;
+use svctest_fixtures::{COLD_NAMES, Fixture, cold_name};
 
 use super::fixtures;
 
@@ -50,6 +80,32 @@ const PREPARE: u64 = 1;
 /// The fixture's request that makes a reserve create, replied with procmgr's
 /// reply label (0, `SUCCESS`, for a child made).
 const CREATE: u64 = 2;
+
+/// The fixture's request that walks to the renamed binary
+/// ([`RENAMED_COMPONENTS`]) and makes a reserve create of it, replied as
+/// [`CREATE`] is, or [`WALK_FAILED`].
+const CREATE_RENAMED: u64 = 3;
+
+/// The fixture's reply when its walk to the renamed binary failed.
+const WALK_FAILED: u64 = 0xFD;
+
+/// The path svctest copies `spawn-target` to before it renames the copy into
+/// place at [`RENAMED_PATH`].
+const STAGED_PATH: &str = "/data/svctest/reserve-staged";
+
+/// The path of the binary renamed into place (check 4).
+const RENAMED_PATH: &str = "/data/svctest/reserve-target";
+
+/// The components of [`RENAMED_PATH`], which the fixture walks one by one.
+const RENAMED_COMPONENTS: [&[u8]; 3] = [b"data", b"svctest", b"reserve-target"];
+
+/// The process names of the root mount's filesystem driver and the `/data`
+/// mount's (`LIST_PROCESSES`).
+const ROOT_DRIVER: &[u8] = b"fatfs:/";
+const DATA_DRIVER: &[u8] = b"fatfs:/data";
+
+/// The label recorded for a cold walk that succeeded.
+const WALKED: u64 = 0;
 
 /// The fixture's reply when it holds no file cap to create from.
 const NO_FILE: u64 = 0xFE;
@@ -121,6 +177,69 @@ fn discard_child(reply: &IpcMessage)
     }
 }
 
+/// Walk `components` from this process's root, one `NS_LOOKUP` each: the
+/// last node's cap and its size hint, or the error label of the step that
+/// failed. Deletes every cap but the last's. Allocates nothing.
+fn walk<'a>(components: impl IntoIterator<Item = &'a [u8]>) -> Result<(u64, u64), u64>
+{
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let mut node = std::os::seraph::root_dir_cap();
+    let mut held = false;
+    let mut size = 0;
+    for name in components
+    {
+        let step = crate::ipc_util::ns::ns_lookup(node, name, 0xFFFF, ipc_buf);
+        if held
+        {
+            let _ = syscall::cap_delete(node);
+        }
+        let (next, _, next_size) = step?;
+        node = next;
+        size = next_size;
+        held = true;
+    }
+    Ok((node, size))
+}
+
+/// Require the root mount's filesystem driver to be a reserve node and the
+/// `/data` mount's not to be, by their attach flags (`ATTACH_FLAG_RESERVE`).
+fn check_driver_membership(authority: u64, phase: &str)
+{
+    for (name, reserve) in [(ROOT_DRIVER, true), (DATA_DRIVER, false)]
+    {
+        let shown = String::from_utf8_lossy(name);
+        let badge = super::crash::badge_named(authority, name)
+            .unwrap_or_else(|| panic!("{phase}: LIST_PROCESSES lists no {shown}"));
+        let (threads, flags) = super::logd_restart::attach(authority, badge, phase);
+        for cap in threads
+        {
+            let _ = syscall::cap_delete(cap);
+        }
+        let member = flags & procmgr_labels::ATTACH_FLAG_RESERVE != 0;
+        assert_eq!(
+            member,
+            reserve,
+            "{phase}: {shown}'s budget node is {} the system reserve; vfsd creates the root \
+             mount's filesystem driver, and only it, with CREATE_RESERVE",
+            if member { "in" } else { "outside" }
+        );
+    }
+}
+
+/// Copy `spawn-target` to [`STAGED_PATH`] and rename the copy into place at
+/// [`RENAMED_PATH`], over what an earlier run left there.
+fn stage_renamed(phase: &str)
+{
+    let image = std::fs::read(super::procmgr::SPAWN_TARGET_PATH)
+        .unwrap_or_else(|e| panic!("{phase}: reading spawn-target failed ({e})"));
+    let _ = std::fs::remove_file(RENAMED_PATH);
+    std::fs::write(STAGED_PATH, &image)
+        .unwrap_or_else(|e| panic!("{phase}: writing {STAGED_PATH} failed ({e})"));
+    std::fs::rename(STAGED_PATH, RENAMED_PATH).unwrap_or_else(|e| {
+        panic!("{phase}: renaming {STAGED_PATH} to {RENAMED_PATH} failed ({e})")
+    });
+}
+
 /// Call `fixture` with `label` and no data: the reply's label, or
 /// [`NO_REPLY`]. Allocates nothing.
 fn call_label(fixture: u64, label: u64) -> u64
@@ -182,16 +301,40 @@ pub(super) struct Checks
     creator_label: Option<u64>,
     /// The worker-fault fixture's reply to `PROBE_FAULT_WORKER`.
     worker_label: Option<u64>,
+    /// The reserve creator's reply to [`CREATE_RENAMED`].
+    renamed_label: Option<u64>,
+    /// The cap of the cold-name files' directory.
+    cold_dir: u64,
+    /// The outcome of each cold walk: [`WALKED`], the error label, or
+    /// [`NO_REPLY`] for a walk not made.
+    cold: [u64; COLD_NAMES],
+    /// How long the cold walks took, in milliseconds.
+    cold_walks_ms: u128,
 }
 
 impl Checks
 {
-    /// Look up the file caps, and reach each staged fixture, before the
-    /// window.
-    pub(super) fn prepare(phase: &str) -> Self
+    /// Check the filesystem drivers' membership, look up the file caps and
+    /// the cold-name files' directory, stage the renamed binary, and reach
+    /// each staged fixture, before the window. `authority` is svctest's
+    /// debug authority.
+    pub(super) fn prepare(phase: &str, authority: u64) -> Self
     {
+        check_driver_membership(authority, phase);
         let files = lookup_files();
+        let (cold_dir, _) = walk(
+            svctest_fixtures::COLD_NAMES_DIR
+                .split('/')
+                .map(str::as_bytes),
+        )
+        .unwrap_or_else(|label| {
+            panic!(
+                "{phase}: the walk to /{} failed ({label:#x})",
+                svctest_fixtures::COLD_NAMES_DIR
+            )
+        });
         let creator = fixtures::staged(Fixture::ReserveCreator).then(|| {
+            stage_renamed(phase);
             let fixture = super::svcmgr::provided_endpoint(RESERVE_NAME, phase);
             let label = call_label(fixture, PREPARE);
             assert_eq!(
@@ -213,17 +356,46 @@ impl Checks
             attempts: 0,
             creator_label: None,
             worker_label: None,
+            renamed_label: None,
+            cold_dir,
+            cold: [NO_REPLY; COLD_NAMES],
+            cold_walks_ms: 0,
         }
     }
 
-    /// Checks 1 and 2, inside the window. Allocates nothing and logs nothing.
+    /// Checks 1, 2 and 4, inside the window. Allocates nothing and logs
+    /// nothing.
     pub(super) fn creates(&mut self)
     {
         self.attempts = own_creates(&self.files, &mut self.labels);
         if let Some(fixture) = self.creator
         {
             self.creator_label = Some(call_label(fixture, CREATE));
+            self.renamed_label = Some(call_label(fixture, CREATE_RENAMED));
         }
+    }
+
+    /// Check 5's walks, first in the window, before any step that frees
+    /// frames (see the module documentation). Allocates nothing and logs
+    /// nothing.
+    pub(super) fn cold_walks(&mut self)
+    {
+        let start = std::time::Instant::now();
+        let ipc_buf = std::os::seraph::current_ipc_buf();
+        for (index, slot) in self.cold.iter_mut().enumerate()
+        {
+            let name = cold_name(index);
+            *slot = match crate::ipc_util::ns::ns_lookup(self.cold_dir, &name, 0xFFFF, ipc_buf)
+            {
+                Ok((cap, _, _)) =>
+                {
+                    let _ = syscall::cap_delete(cap);
+                    WALKED
+                }
+                Err(label) => label,
+            };
+        }
+        self.cold_walks_ms = start.elapsed().as_millis();
     }
 
     /// Check 3's fault, inside the window. Allocates nothing and logs nothing.
@@ -268,6 +440,17 @@ impl Checks
                  critical replied {label:#x}"
             );
         }
+        if let Some(label) = self.renamed_label
+        {
+            assert_eq!(
+                label, 0,
+                "{phase}: a reserve creator's walk to {RENAMED_PATH}, renamed into place before \
+                 the window, and its CREATE_FROM_FILE | CREATE_RESERVE while memory was critical \
+                 replied {label:#x} ({WALK_FAILED:#x}: the walk failed)"
+            );
+            let _ = std::fs::remove_file(RENAMED_PATH);
+        }
+        let refused = self.judge_cold_walks(phase);
         if let (Some((fixture, first)), Some(label)) = (self.worker, self.worker_label)
         {
             assert_eq!(
@@ -294,9 +477,12 @@ impl Checks
         let shown = |staged: bool| if staged { "ok" } else { "not staged" };
         std::os::seraph::log!(
             "{phase}: creates at critical memory, attempts={attempts} reserve_create={} \
-             worker_restart={}",
+             renamed_create={} worker_restart={} cold_walks_refused={refused}/{COLD_NAMES} \
+             cold_walks_ms={}",
             shown(self.creator.is_some()),
-            shown(self.worker.is_some())
+            shown(self.creator.is_some()),
+            shown(self.worker.is_some()),
+            self.cold_walks_ms
         );
         if self.creator.is_none()
         {
@@ -306,6 +492,61 @@ impl Checks
         {
             fixtures::skip(phase, Fixture::CrasherWorker);
         }
+    }
+}
+
+impl Checks
+{
+    /// Judge check 5 after the window: every cold walk succeeded or was
+    /// refused `OutOfResources`, at least one was refused, and the first name
+    /// refused walks now. Returns how many were refused.
+    fn judge_cold_walks(&self, phase: &str) -> usize
+    {
+        let out_of_resources = NsError::OutOfResources.as_label();
+        let name = |index: usize| String::from_utf8_lossy(&cold_name(index)).into_owned();
+        if let Some((index, &label)) = self
+            .cold
+            .iter()
+            .enumerate()
+            .find(|&(_, &label)| label != WALKED && label != out_of_resources)
+        {
+            panic!(
+                "{phase}: the walk of the cold name {} while memory was critical replied \
+                 {label:#x}, neither success nor OutOfResources ({out_of_resources:#x})",
+                name(index)
+            );
+        }
+        let refused = self
+            .cold
+            .iter()
+            .filter(|&&label| label == out_of_resources)
+            .count();
+        let first = self
+            .cold
+            .iter()
+            .position(|&label| label == out_of_resources)
+            .unwrap_or_else(|| {
+                panic!(
+                    "{phase}: all {COLD_NAMES} walks of cold names succeeded while memory was \
+                     critical, so fatfs:/ took the new pages of its node table from the system \
+                     reserve"
+                )
+            });
+        let ipc_buf = std::os::seraph::current_ipc_buf();
+        match crate::ipc_util::ns::ns_lookup(self.cold_dir, &cold_name(first), 0xFFFF, ipc_buf)
+        {
+            Ok((cap, _, _)) =>
+            {
+                let _ = syscall::cap_delete(cap);
+            }
+            Err(label) => panic!(
+                "{phase}: the cold name {}, whose walk was refused while memory was critical, \
+                 does not walk after the window ({label:#x})",
+                name(first)
+            ),
+        }
+        let _ = syscall::cap_delete(self.cold_dir);
+        refused
     }
 }
 
@@ -398,6 +639,7 @@ fn fixture_main() -> !
                 0
             }
             CREATE => reserve_create(&mut files, &mut next),
+            CREATE_RENAMED => renamed_create(),
             _ => CREATE_FAILED,
         };
         // SAFETY: ipc_buf is the registered IPC buffer page.
@@ -421,6 +663,34 @@ fn reserve_create(files: &mut Files, next: &mut usize) -> u64
     else
     {
         std::os::seraph::log!(info: "CREATE_FROM_FILE | CREATE_RESERVE returned no reply");
+        return CREATE_FAILED;
+    };
+    if reply.label == procmgr_errors::SUCCESS
+    {
+        discard_child(&reply);
+    }
+    reply.label
+}
+
+/// Walk to the renamed binary ([`RENAMED_COMPONENTS`]), make a reserve create
+/// of it, destroy the unstarted child, and return the fixture's reply label:
+/// procmgr's, [`WALK_FAILED`] when the walk failed, [`CREATE_FAILED`] when
+/// the call returned no reply.
+fn renamed_create() -> u64
+{
+    let (file, size) = match walk(RENAMED_COMPONENTS)
+    {
+        Ok(found) => found,
+        Err(label) =>
+        {
+            std::os::seraph::log!(info: "the walk to the renamed binary failed, label={label:#x}");
+            return WALK_FAILED;
+        }
+    };
+    let Some(reply) = create_spawn_target(file, size, procmgr_labels::CREATE_RESERVE)
+    else
+    {
+        std::os::seraph::log!(info: "CREATE_FROM_FILE | CREATE_RESERVE of the renamed binary returned no reply");
         return CREATE_FAILED;
     };
     if reply.label == procmgr_errors::SUCCESS

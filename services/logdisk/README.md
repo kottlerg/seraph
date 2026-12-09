@@ -13,15 +13,17 @@ sinks): a process of its own that reads logd's history through the query interfa
 change to its interface for it. No sink is mandatory: an image without logdisk's recipe keeps its
 log in logd's history and logd's own sinks alone, as before.
 
-At start logdisk subscribes on `logd.follow`, writes its start line, `disk: started`, and walks
-the history from its oldest entry, `relayed` ones included, so a boot's lines begin with what logd
-still holds of the boot. It renders each entry it shows in its format and appends it to the newest
-file, then waits on its subscription's signal and reads on from where it stopped. The walk is
-unfiltered, so every `seq` missing between two entries it reads is an entry the history evicted
-before logdisk reached it; logdisk counts them, and the entries before its start that logd no
-longer holds, and writes the count as one drop line, `disk: <n> lines dropped`, before the next
-line it writes ([sinks.md](../logd/docs/sinks.md) § Drops). An entry below its level, or a
-`relayed` one its settings do not show, is skipped, uncounted.
+At start logdisk subscribes on `logd.follow`, writes its start line, `disk: started`, and walks the
+history from its oldest entry, `relayed` and `previous` ones included, so the files begin with the
+previous boot's tail from logd's persistent store and then what logd still holds of this boot. It
+renders each entry it shows in its format and appends it to the newest file, then waits on its
+subscription's signal and reads on from where it stopped. The walk is unfiltered, so every `seq`
+missing between two entries it reads is an entry the history evicted before logdisk reached it;
+logdisk counts them, and the entries before its start that logd no longer holds, and writes the
+count as one drop line, `disk: <n> lines dropped`, before the next entry of this boot it writes
+([sinks.md](../logd/docs/sinks.md) § Drops), so a `previous` entry never follows it directly. An
+entry below its level, or a `relayed` or `previous` one its settings do not show, is skipped,
+uncounted.
 
 A subscription refused `QUERY_STALE` or interrupted is made again after a 10 ms pause: before
 logd's handover, init-logd refuses it so ([handover-protocol.md](../logd/docs/handover-protocol.md)
@@ -91,7 +93,7 @@ restart.
 
 | Entry | Values | Default | Meaning |
 |---|---|---|---|
-| `LOGD_SINK_DISK` | logd's sink settings syntax ([sinks.md](../logd/docs/sinks.md) § Settings), the keys `level`, `format`, `fields`, `time`, `relayed` and `facility` | `level=debug,format=console,fields=time:host:level:name:procid:msg,time=wall,relayed=yes,facility=3` | the lines shown and their format; `pace`, `backlog` and `colour` are refused, since an external sink is always `skip`, starts from the oldest entry, and writes no colour |
+| `LOGD_SINK_DISK` | logd's sink settings syntax ([sinks.md](../logd/docs/sinks.md) § Settings), the keys `level`, `format`, `fields`, `time`, `relayed`, `previous` and `facility` | `level=debug,format=console,fields=time:host:level:name:procid:msg,time=wall,relayed=yes,previous=yes,facility=3` | the lines shown and their format; `pace`, `backlog` and `colour` are refused, since an external sink is always `skip`, starts from the oldest entry, and writes no colour |
 | `LOGDISK_FILES` | 2 to 64 | 4 | the files kept, the one written included |
 | `LOGDISK_FILE_BYTES` | 4096 to 16 777 216 | 1 048 576 | the size a file is rotated at |
 | `LOGD_HOSTNAME` | a host name, as logd reads its own | none | the `host` field |
@@ -103,7 +105,8 @@ more than its partition holds has its writes fail, which logdisk counts as dropp
 The wall time a line shows is the uptime of its entry plus the boot wall offset, which logdisk reads
 once at start through its `timed` seed, as logd does ([sinks.md](../logd/docs/sinks.md) § Wall
 time). Without the seed, or while timed knows no wall time, a console line shows its uptime and an
-rfc5424 line `-`.
+rfc5424 line `-`. A `previous` entry takes no wall time, whatever `time` is: a console line shows
+the previous boot's uptime and an rfc5424 line `-`.
 
 ---
 
@@ -132,7 +135,8 @@ The host tests of `src/lib.rs` cover the settings and the rotation's bounds, the
 rotation at the size bound with the deletion of the oldest files, a new start's new file beside a
 torn one, a failed write's next page in a new file with no number skipped, the walk against
 `shared/log-follow`'s fake logd with every gap reported once before the next line, a page read again
-or lost to a failed write, the `relayed` setting, and the rendering in each format.
+or lost to a failed write, the `relayed` and `previous` settings, a `previous` entry's lack of wall
+time, and the rendering in each format.
 
 svctest's `logdisk` phase runs logdisk under its test recipe
 (`rootfs/config/svcmgr/tests/logdisk.svc`, files of 32 KiB, 64 kept): it logs numbered lines and

@@ -4,10 +4,12 @@
 // core/ktest/src/integration/fault_reply_placement.rs
 
 //! Integration: a fault resume answered by `SYS_IPC_REPLY_RECV` whose receive parks
-//! wakes the faulter through the synchronous wake rule, and a fault delivery
-//! from an unpinned faulter admits a handler that outranks it onto the
+//! wakes the faulter through the synchronous wake rule, unless the faulter's
+//! turn ran out while a fair handler served the fault on it, and a fault
+//! delivery from an unpinned faulter admits a handler that outranks it onto the
 //! faulter's CPU when that CPU queues nothing else (core/kernel/docs/scheduler.md
-//! § Service Call Latency; docs/fault-handling.md § Mechanism Overview).
+//! § Service Call Latency, § Time Slice Policy; docs/fault-handling.md
+//! § Mechanism Overview).
 //!
 //! ## The hazard
 //!
@@ -24,41 +26,55 @@
 //! itself to CPU 0. P is CPU 1 and K is CPU 2. A faulter F, a child in ktest's
 //! address space at fair level [`FAIR`], has its `FAULT_CLASS_VM` handler bound to
 //! an endpoint a handler thread H receives on. Each round F pins itself to K,
-//! yields until it runs there, clears its affinity, and stores to one unmapped
-//! scratch page. H maps a pool frame at the faulting page and answers
-//! `FAULT_REPLY_RESUME` with `ipc_reply_recv`, which parks, as no other fault is
-//! pending. [`ROUNDS`] rounds run per [`Case`], after one warm-up round whose counts
-//! are not judged, so H's latest receive is an `ipc_reply_recv` in every judged
-//! round:
+//! yields until it runs there, sleeps a tick there, clears its affinity, and
+//! stores to one unmapped scratch page. The sleep's wake links F at the tail of
+//! K, which starts a fresh turn (scheduler.md § Time Slice Policy): a fault
+//! delivery to a fair handler lends the faulter's turn to it as a call does, and
+//! a reply after that turn ran out wakes the faulter with no hint, at the tail,
+//! which the synchronous wake rule does not count. H maps a pool frame at the
+//! faulting page and answers `FAULT_REPLY_RESUME` with `ipc_reply_recv`, which
+//! parks, as no other fault is pending. [`ROUNDS`] rounds run per [`Case`], after
+//! one warm-up round whose counts are not judged, so H's latest receive is an
+//! `ipc_reply_recv` in every judged round:
 //!
 //! - fair pinned: H at the fair level, pinned to P.
 //! - rt pinned: H at the RT level [`RT`], pinned to P.
 //! - rt unpinned: H at the RT level, pinned to P until its first park, then
 //!   unpinned by H itself before its first `ipc_reply_recv`.
+//! - fair, turn runs out: as fair pinned, with H running [`HOLD_US`] on F's
+//!   turn before each reply, twice the turn, so that every reply finds it run
+//!   out.
 //!
 //! F reads its own placement counts (`CAP_INFO_THREAD_PLACEMENT`: wakes that
 //! reached the synchronous wake rule, those it placed on the waker's CPU, and
 //! the load balancer's pulls) before and after the faulting store, and its CPU
-//! after it. H reads its own wakes and local placements before its
-//! `ipc_reply_recv` and after the receive returns the next fault, and the CPU it
-//! runs on then.
+//! after it, and the span from its sleep's return to the store's. H reads its
+//! own wakes and local placements before its `ipc_reply_recv` and after the
+//! receive returns the next fault, and the CPU it runs on then.
 //!
 //! The scratch VAs are the low band's `0x1_C000_0000` up, one 2 MiB leaf-table
 //! span per case, whose leaf tables the harness makes beforehand.
 //!
 //! ## Pass criterion
 //!
-//! - fair pinned, rt pinned: in every judged round F's wakes rose by exactly
+//! - fair pinned, rt pinned: in every counted round F's wakes rose by exactly
 //!   one; in every round where F's local placements rose, F's CPU after the
 //!   store is P unless F's pulls rose; and local placements rose in at least
-//!   half the judged rounds.
+//!   half the counted rounds, of which there is at least one. A fair pinned
+//!   round whose wakes did not rise is excluded when F's turn can have run out
+//!   in it: the turn holds [`TURN_TICKS`] ticks from the sleep's wake, and a
+//!   tick charges it only while F, or H on F's turn, runs, so a round whose
+//!   store returns less than [`TURN_TICKS`] - [`TURN_SLACK_TICKS`] ticks after
+//!   the sleep cannot have run it out, and fails. An RT handler takes no turn,
+//!   so the rt cases exclude no round.
 //! - rt unpinned: in every judged round H's wakes rose by exactly one (the
 //!   delivery's wake); in at least half the judged rounds H's local placements
 //!   rose and H's receive returned on K; and F's CPU after the store equals H's
 //!   CPU of that round unless F's pulls rose.
+//! - fair, turn runs out: in every judged round F's wakes did not rise.
 //! - A round whose local placements moved by more than its wakes fails.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use ipc::IpcMessage;
 use syscall::{
@@ -90,6 +106,24 @@ const FAIR: u8 = 10;
 /// The handler's RT level, as `rt_reply_pull` uses.
 const RT: u8 = 24;
 
+/// The ticks of the fresh turn F's sleep starts each round: a fair thread's
+/// quantum is its level in ticks (core/kernel/docs/scheduler.md § Time Slice
+/// Policy).
+const TURN_TICKS: u64 = FAIR as u64;
+
+/// Microseconds of one timer tick (scheduler.md § Time Slice Policy, the
+/// 1 ms tick).
+const TICK_US: u64 = 1_000;
+
+/// Ticks a round's measured span can miss: the tick in flight when the
+/// span begins and one charged on the sleep's return path after F's
+/// dispatch, before the span's first read.
+const TURN_SLACK_TICKS: u64 = 2;
+
+/// Microseconds H runs on F's turn before each reply in the run-out case:
+/// two turns, so that the turn has run out whatever F spent of it first.
+const HOLD_US: u64 = 2 * TURN_TICKS * TICK_US;
+
 /// `SYS_THREAD_SET_AFFINITY`'s value clearing a hard affinity.
 const AFFINITY_ANY: u32 = u32::MAX;
 
@@ -114,13 +148,15 @@ const FAULTS: u32 = ROUNDS + 1;
 /// Badge of the endpoint cap bound as F's handler.
 const FAULT_BADGE: u64 = 0xFA17_0002;
 
-/// One case: H's level and whether H unpins itself.
+/// One case: H's level, whether H unpins itself, and whether H runs F's turn
+/// out before each reply.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Case
 {
     FairPinned,
     RtPinned,
     RtUnpinned,
+    FairRunsOut,
 }
 
 impl Case
@@ -132,16 +168,29 @@ impl Case
             Self::FairPinned => "fair pinned",
             Self::RtPinned => "rt pinned",
             Self::RtUnpinned => "rt unpinned",
+            Self::FairRunsOut => "fair, turn runs out",
         }
     }
 
     fn handler_level(self) -> u8
     {
-        if self == Self::FairPinned { FAIR } else { RT }
+        if matches!(self, Self::FairPinned | Self::FairRunsOut)
+        {
+            FAIR
+        }
+        else
+        {
+            RT
+        }
     }
 }
 
-const CASES: [Case; 3] = [Case::FairPinned, Case::RtPinned, Case::RtUnpinned];
+const CASES: [Case; 4] = [
+    Case::FairPinned,
+    Case::RtPinned,
+    Case::RtUnpinned,
+    Case::FairRunsOut,
+];
 
 /// The case running, as its index in [`CASES`].
 static CASE: AtomicU32 = AtomicU32::new(0);
@@ -153,6 +202,9 @@ static F_WAKES: [AtomicU32; ROUNDS as usize] = [const { AtomicU32::new(0) }; ROU
 static F_LOCAL: [AtomicU32; ROUNDS as usize] = [const { AtomicU32::new(0) }; ROUNDS as usize];
 static F_PULLS: [AtomicU32; ROUNDS as usize] = [const { AtomicU32::new(0) }; ROUNDS as usize];
 static F_CPU: [AtomicU32; ROUNDS as usize] = [const { AtomicU32::new(u32::MAX) }; ROUNDS as usize];
+
+/// Microseconds from F's sleep's return to its store's, each judged round.
+static SPAN_US: [AtomicU64; ROUNDS as usize] = [const { AtomicU64::new(0) }; ROUNDS as usize];
 
 /// H's counts across the receive that returned each judged round's fault, as
 /// differences, and the CPU that receive returned on.
@@ -347,6 +399,10 @@ fn rounds(
     {
         count.store(0, Ordering::Release);
     }
+    for span in &SPAN_US
+    {
+        span.store(0, Ordering::Release);
+    }
     let [handler, faulter] = children;
     let handler_args = ChildArgs {
         me: 0,
@@ -437,7 +493,7 @@ fn failed(case: Case, round: usize, msg: &'static str) -> TestResult
     };
     crate::log_args(format_args!(
         "{msg}: case {} round {}: f_wakes={} f_local={} f_pulls={} f_cpu={} h_wakes={} h_local={} \
-         h_cpu={}",
+         h_cpu={} span_us={}",
         case.name(),
         round.saturating_add(1),
         ld(&F_WAKES),
@@ -447,15 +503,45 @@ fn failed(case: Case, round: usize, msg: &'static str) -> TestResult
         ld(&H_WAKES),
         ld(&H_LOCAL),
         ld(&H_CPU),
+        span_of(round),
     ));
     Err(msg)
 }
 
-/// Judge one round of `case` against the counts F and H recorded: whether
-/// it counts as placed on the CPU the case expects (the faulter on the
-/// handler's in the pinned cases, the handler on the faulter's in the unpinned
-/// one), or the criterion it fails.
-fn judge(case: Case, round: usize) -> Result<bool, &'static str>
+/// How [`judge`] counts a round.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Round
+{
+    /// Counted, and placed on the CPU the case expects: the faulter on the
+    /// handler's in the pinned cases, the handler on the faulter's in the
+    /// unpinned one; in the run-out case, every round that passes.
+    Placed,
+    /// Counted, and placed elsewhere, which the case allows.
+    Elsewhere,
+    /// Left out: a fair pinned round whose resume made no counted wake, in
+    /// which F's turn can have run out.
+    Excluded,
+}
+
+/// F's span of judged round `round`, in microseconds.
+fn span_of(round: usize) -> u64
+{
+    SPAN_US
+        .get(round)
+        .map_or(0, |cell| cell.load(Ordering::Acquire))
+}
+
+/// Whether F's turn can have run out in a round whose store returned
+/// `span_us` after F's sleep returned: whether the ticks of the span, with
+/// [`TURN_SLACK_TICKS`] it can miss, reach [`TURN_TICKS`].
+fn turn_can_run_out(span_us: u64) -> bool
+{
+    (span_us / TICK_US).saturating_add(TURN_SLACK_TICKS) >= TURN_TICKS
+}
+
+/// Judge one round of `case` against the counts F and H recorded: how it
+/// counts ([`Round`]), or the criterion it fails.
+fn judge(case: Case, round: usize) -> Result<Round, &'static str>
 {
     let ld = |a: &[AtomicU32; ROUNDS as usize]| {
         a.get(round).map_or(0, |cell| cell.load(Ordering::Acquire))
@@ -470,20 +556,53 @@ fn judge(case: Case, round: usize) -> Result<bool, &'static str>
     {
         return Err("fault_reply_placement: a round's local placements exceeded its wakes");
     }
-    if case == Case::RtUnpinned
+    match case
     {
-        if hw != 1
+        Case::RtUnpinned =>
         {
-            return Err("fault_reply_placement: a fault delivery's wake count was not one");
+            if hw != 1
+            {
+                return Err("fault_reply_placement: a fault delivery's wake count was not one");
+            }
+            if fc != hc && fp == 0
+            {
+                return Err(
+                    "fault_reply_placement: a faulter resumed off its handler's CPU, unpulled",
+                );
+            }
+            return Ok(
+                if hl > 0 && hc == K
+                {
+                    Round::Placed
+                }
+                else
+                {
+                    Round::Elsewhere
+                },
+            );
         }
-        if fc != hc && fp == 0
+        Case::FairRunsOut =>
         {
-            return Err("fault_reply_placement: a faulter resumed off its handler's CPU, unpulled");
+            if fw != 0
+            {
+                return Err(
+                    "fault_reply_placement: a fault resume whose faulter's turn ran out reached \
+                     the synchronous wake rule",
+                );
+            }
+            return Ok(Round::Placed);
         }
-        return Ok(hl > 0 && hc == K);
+        Case::FairPinned | Case::RtPinned =>
+        {}
     }
     if fw != 1
     {
+        // A fair handler serves the fault on F's turn; a reply after it ran
+        // out wakes F with no hint, which the rule does not count.
+        if case == Case::FairPinned && fw == 0 && turn_can_run_out(span_of(round))
+        {
+            return Ok(Round::Excluded);
+        }
         return Err("fault_reply_placement: a fault resume's wake count was not one");
     }
     if fl > 0 && fc != P && fp == 0
@@ -492,37 +611,55 @@ fn judge(case: Case, round: usize) -> Result<bool, &'static str>
             "fault_reply_placement: a faulter placed on the handler's CPU ran elsewhere, unpulled",
         );
     }
-    Ok(fl > 0)
+    Ok(
+        if fl > 0
+        {
+            Round::Placed
+        }
+        else
+        {
+            Round::Elsewhere
+        },
+    )
 }
 
-/// Check each round of `case` ([`judge`]), and that at least half of them
-/// were placed on the CPU the case expects.
+/// Check each round of `case` ([`judge`]), and that some round was counted
+/// and at least half the counted rounds were placed on the CPU the case
+/// expects.
 fn check(case: Case) -> TestResult
 {
-    let mut placed = 0u32;
+    let (mut placed, mut counted) = (0u32, 0u32);
     for round in 0..ROUNDS as usize
     {
         match judge(case, round)
         {
-            Ok(true) => placed = placed.saturating_add(1),
-            Ok(false) =>
+            Ok(Round::Placed) =>
+            {
+                placed = placed.saturating_add(1);
+                counted = counted.saturating_add(1);
+            }
+            Ok(Round::Elsewhere) => counted = counted.saturating_add(1),
+            Ok(Round::Excluded) =>
             {}
             Err(msg) => return failed(case, round, msg),
         }
     }
-    let what = if case == Case::RtUnpinned
+    let what = match case
     {
-        "handler placed on the faulter's CPU"
-    }
-    else
-    {
-        "faulter placed on the handler's CPU"
+        Case::RtUnpinned => "handler placed on the faulter's CPU",
+        Case::FairRunsOut => "faulter resumed with no synchronous wake",
+        Case::FairPinned | Case::RtPinned => "faulter placed on the handler's CPU",
     };
     crate::log_args(format_args!(
-        "fault_reply_placement {}: {what} in {placed} of {ROUNDS} rounds",
-        case.name()
+        "fault_reply_placement {}: {what} in {placed} of {counted} rounds counted, excluded={}",
+        case.name(),
+        ROUNDS.saturating_sub(counted)
     ));
-    if placed.saturating_mul(2) < ROUNDS
+    if counted == 0
+    {
+        return Err("fault_reply_placement: no round of a case was counted");
+    }
+    if placed.saturating_mul(2) < counted
     {
         return Err(match case
         {
@@ -531,7 +668,7 @@ fn check(case: Case) -> TestResult
                 "fault_reply_placement: a handler outranking an unpinned faulter was placed on \
                  its CPU in fewer than half the rounds"
             }
-            Case::FairPinned | Case::RtPinned =>
+            Case::FairPinned | Case::RtPinned | Case::FairRunsOut =>
             {
                 "fault_reply_placement: a fault resume placed its faulter on the handler's CPU \
                  in fewer than half the rounds"
@@ -601,11 +738,30 @@ fn resume_and_recv(ep: u64, buf: *mut u64) -> Result<u64, i64>
     unsafe { ipc::ipc_reply_recv(ep, &reply, buf, 0) }.map(|msg| msg.word(1))
 }
 
+/// Run for [`HOLD_US`] without blocking, so the ticks charge the turn H
+/// serves the fault on. A clock that fails ends the hold, rather than spinning
+/// on a zero reading.
+fn hold()
+{
+    let start = crate::elapsed_us();
+    loop
+    {
+        let now = crate::elapsed_us();
+        if now == 0 || now.saturating_sub(start) >= HOLD_US
+        {
+            return;
+        }
+        core::hint::spin_loop();
+    }
+}
+
 /// H: receive the first fault, then serve every fault by mapping the frame
 /// at the faulting page and answering `FAULT_REPLY_RESUME` with
 /// `ipc_reply_recv`. In the unpinned case it clears its affinity before its
-/// first `ipc_reply_recv`. Each receive after the first records H's counts
-/// across the `ipc_reply_recv` and the CPU it returned on, for fault `n`.
+/// first `ipc_reply_recv`; in the run-out case it holds each fault for
+/// [`HOLD_US`] before the reply. Each receive after the first records H's
+/// counts across the `ipc_reply_recv` and the CPU it returned on, for fault
+/// `n`.
 extern "C" fn handler_entry(arg: u64) -> !
 {
     // SAFETY: `arg` is the entry `rounds` published for H.
@@ -653,6 +809,10 @@ extern "C" fn handler_entry(arg: u64) -> !
         {
             fail();
         }
+        if case == Case::FairRunsOut
+        {
+            hold();
+        }
         let before = counts(me);
         let Ok(next) = resume_and_recv(ep, buf)
         else
@@ -684,9 +844,11 @@ extern "C" fn handler_entry(arg: u64) -> !
     thread_exit()
 }
 
-/// F: each fault, pin to K and yield until there, clear its affinity, read its
-/// counts, store to a fresh unmapped page (faulting), read its counts and CPU
-/// again, and record them for each judged fault; then report on `done`.
+/// F: each fault, pin to K and yield until there, sleep a tick there for a
+/// fresh turn, clear its affinity, read its counts, store to a fresh unmapped
+/// page (faulting), read its counts and CPU again, and record them with the
+/// span from the sleep's return to the store's for each judged fault; then
+/// report on `done`.
 extern "C" fn faulter_entry(arg: u64) -> !
 {
     // SAFETY: `arg` is the entry `rounds` published for F.
@@ -698,6 +860,10 @@ extern "C" fn faulter_entry(arg: u64) -> !
         {
             fail();
         }
+        // The sleep's wake links F at the tail of K, where it is pinned, which
+        // starts a fresh turn for the fault.
+        let _ = thread_sleep(1);
+        let span_start = crate::elapsed_us();
         if thread_set_affinity(me, AFFINITY_ANY).is_err()
         {
             fail();
@@ -709,6 +875,7 @@ extern "C" fn faulter_entry(arg: u64) -> !
         // fault handler, maps a frame there and resumes it. No Rust object
         // lives there.
         unsafe { page.write_volatile(u64::from(n)) };
+        let span = crate::elapsed_us().saturating_sub(span_start);
         let cpu = placement_cpu(me);
         let after = counts(me);
         if let Some(slot) = n.checked_sub(1).and_then(|i| usize::try_from(i).ok())
@@ -721,6 +888,10 @@ extern "C" fn faulter_entry(arg: u64) -> !
                     if let Some(cell) = F_CPU.get(slot)
                     {
                         cell.store(cpu, Ordering::Release);
+                    }
+                    if let Some(cell) = SPAN_US.get(slot)
+                    {
+                        cell.store(span, Ordering::Release);
                     }
                 }
                 _ => fail(),

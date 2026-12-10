@@ -2744,17 +2744,17 @@ its CPU from every level below its own, the whole fair class included ([Schedule
 Classes](../core/kernel/docs/scheduler.md#scheduling-classes)); at more than one CPU another CPU
 runs those threads and the wait ends, so only a boot at one CPU finds such a wait. No changed line
 identifies one, so no surface could owe the cell to a pull request without a judgement call; the
-release host runs boot it whatever the release's pull requests touched. Its budgets, 960 s for
+release host runs boot it whatever the release's pull requests touched. Its budgets, 1020 s for
 svctest and 120 s for usertest, are each the larger of three times the slower of two riscv64 boots
-on the reference host (svctest 302 s and 274 s, usertest 19 s and 16 s) and that boot plus 100 s,
+on the reference host (svctest 339 s and 331 s, usertest 19 s and 16 s) and that boot plus 100 s,
 rounded up to a minute, the rule the disk variations' budget follows; a change to those boots' times
-re-derives them. The x86_64 boots, under KVM, take 140 s and 3 s.
+re-derives them. The x86_64 boots, under KVM, take 158 s and 3 s.
 
 ```sh
 # One-CPU cell, per architecture (clean between architectures):
 cargo xtask build --arch <arch>
 cargo xtask mkdisk --arch <arch> --repack-only --svctest ci
-cargo xtask run --arch <arch> --cpus 1 --runs 1 --timeout 960 --test-devices \
+cargo xtask run --arch <arch> --cpus 1 --runs 1 --timeout 1020 --test-devices \
     --crash-reports reports
 cargo xtask mkdisk --arch <arch>
 cp sysroot/config/svcmgr/tests/usertest.svc sysroot/config/svcmgr/services/

@@ -145,33 +145,32 @@
 //!
 //! The calls the holds excuse are therefore bounded: at most one in
 //! [`LEFT_OUT_SHARE`] of the calls that the runs judged together made. Past
-//! that, the phase runs the load again, as for a shortfall the host holds
-//! caused. With fewer than [`MIN_JUDGED_CALLS`] calls left, the phase runs the
-//! mixed load again and judges the calls of every run together. It stops when
-//! that many are left, or when the probe has had [`JUDGE_RAN_FOR`] outside the
-//! holds over the runs and made fewer than that many calls, judged or left out.
-//! That shortfall is the kernel running the probe too little, and it fails the
-//! phase (`svctest_fair_judge`). The floor is a liveness check of the probe,
-//! which a hold of every CPU does not fail: such a hold takes calls out of the
-//! count, and the next run makes them up. A hold of only some CPUs counts as
-//! time the probe ran, by the same safe side, so a host that held some CPUs
-//! long enough to cut the probe's calls below the floor fails the phase as the
-//! kernel's shortfall, a timing failure as below. A hold of QEMU's main loop
-//! under TCG without icount is the exception: it counts as a hold of every
-//! CPU (above).
+//! that, the phase runs the load again, as for a shortfall of calls. With
+//! fewer than [`MIN_JUDGED_CALLS`] calls left, the phase runs the mixed load
+//! again and judges the calls of every run together, until that many are left
+//! or [`MIXED_RUNS`] runs are made (`svctest_fair_judge::runs_again`). The
+//! floor is a liveness check of the probe over the runs, and it puts a
+//! shortfall down to no cause. The kernel's bound on the probe's wakes counts
+//! ticks of fair work, with the strict-priority work on the probe's CPU and the
+//! passes of its calls on top (core/kernel/docs/scheduler.md § Run Queue
+//! Structure, "The bound"), so the wall time of a round within it grows with
+//! the threads that queue on the probe's CPU and with work the phase does not
+//! measure. At one CPU, where every spinner, every caller and logd queue
+//! there, the bound lets a round take about 660 ms before that work, the probe
+//! makes about six calls a run, and the phase judges two runs. A hold of every CPU takes calls out of the count, and the next run
+//! makes them up. A hold of QEMU's main loop under TCG without icount counts
+//! as a hold of every CPU (above).
 //!
-//! At most [`MIXED_RUNS`] runs are made, which bounds the boot's length. The
-//! phase does not control the host, but a host that holds the CPUs through all
-//! of the runs fails it, as host holds. It does so when the holds leave the
-//! probe less than [`JUDGE_RAN_FOR`] to run, excuse calls it made, or excuse
-//! more than one in [`LEFT_OUT_SHARE`] of them. The phase then judged nothing,
-//! and a pass would let the host's scheduling alone pass it. The attribution
-//! rests on the kernel's classification of each late tick, which gives the
-//! guest every tick taken in the kernel, so a kernel that delayed the calls
-//! cannot show its delay as host holds, apart from the limits above. The
-//! failure is a timing failure in the sense of docs/testing.md § Coverage tiers
-//! (When the runs are owed): a boot that ran beside another QEMU and fails this
-//! way is run again once with `--alone`, and the re-run's outcome stands.
+//! At most [`MIXED_RUNS`] runs are made, which bounds the boot's length. Once
+//! they are spent, a shortfall of calls, or too many left out, fails the phase
+//! whatever its cause: a kernel that ran the probe too little, or a host that
+//! held the CPUs through the runs. The phase then judged too few calls, and a
+//! pass would rest on them. The failure reports the time of the runs' windows
+//! outside and inside the holds of every CPU, from which a reader tells the
+//! two apart. It is a timing failure in the sense of docs/testing.md § Coverage
+//! tiers (When the runs are owed): a boot that ran beside another QEMU and
+//! fails this way is run again once with `--alone`, and the re-run's outcome
+//! stands.
 
 use std::os::seraph::thread::BuilderExt;
 use std::process::Command;
@@ -182,8 +181,8 @@ use std::time::{Duration, Instant, SystemTime};
 use ipc::IpcMessage;
 use ipc::stream_labels::{LEVEL_INFO, STREAM_BYTES, WINDOW_FULL, level_bits};
 use svctest_fair_judge::{
-    CallRules, CallVerdict, LateTick, Rate, Run, Shortfall, SlowCause, Span, TimedRules,
-    TimedVerdict, WitnessedCall, quantile,
+    CallRules, CallVerdict, LateTick, Rate, Run, SlowCause, Span, TimedRules, TimedVerdict,
+    WitnessedCall, quantile,
 };
 use syscall_abi::{LATE_TICKS_LOST, LATE_TICKS_NEXT, LATE_TICKS_SPAN, SyscallError};
 
@@ -252,19 +251,9 @@ const MEDIAN_FACTOR: u32 = 10;
 /// The calls the host holds do not excuse that the judgement of logd's
 /// calls under the mixed load is taken over at least, so that a probe the kernel ran too
 /// little fails rather than pass on a few calls. The probe makes about thirty
-/// logd calls under the mixed load on a riscv64 debug boot at 4 CPUs under
-/// TCG.
+/// logd calls a run under the mixed load on a riscv64 debug boot at 4 CPUs
+/// under TCG, and about six on an x86_64 debug boot at one CPU under KVM.
 const MIN_JUDGED_CALLS: usize = 10;
-
-/// The time outside host holds (each run's window less the time in it at
-/// which the host held every CPU), summed over the runs of the mixed load, in
-/// which the probe is to make [`MIN_JUDGED_CALLS`] logd calls: most of one
-/// probe window (`LOAD_FOR` less `SETTLE` and `MARGIN`, 2.4 s), in which
-/// the probe makes about thirty on a riscv64 debug boot at 4 CPUs under TCG.
-/// Fewer calls made, judged or left out, over this much are the kernel's
-/// shortfall; fewer over less, or enough made of which the holds excused
-/// too many, are the host's, which another run makes up.
-const JUDGE_RAN_FOR: Duration = Duration::from_secs(2);
 
 /// The share, as a divisor, of the logd calls the mixed load's runs made
 /// that the host holds may excuse: one in two. More excused runs the load
@@ -454,23 +443,23 @@ fn fair_load_phase(_: &Caps)
         report(MIXED_CALLERS.role, &run.probe);
         mixed.push(run);
         let verdict = judge_runs(&mixed);
+        if !svctest_fair_judge::runs_again(&verdict, mixed.len(), MIXED_RUNS)
+        {
+            break verdict;
+        }
         match verdict
         {
-            CallVerdict::TooFew {
-                judged,
-                ran,
-                cause: Shortfall::HostHolds,
-                ..
-            } if mixed.len() < MIXED_RUNS =>
+            CallVerdict::TooFew { judged, ran, host } =>
             {
                 std::os::seraph::log!(
-                    "fair_load: {}: host holds left judged={judged} logd calls over ran={} us, \
+                    "fair_load: {}: judged={judged} logd calls over ran={} us host={} us, \
                      running the load again",
                     MIXED_CALLERS.role,
-                    ran.as_micros()
+                    ran.as_micros(),
+                    host.as_micros()
                 );
             }
-            CallVerdict::TooManyLeftOut { left_out, made, .. } if mixed.len() < MIXED_RUNS =>
+            CallVerdict::TooManyLeftOut { left_out, made, .. } =>
             {
                 std::os::seraph::log!(
                     "fair_load: {}: host holds excused left_out={left_out} of made={made} logd \
@@ -478,9 +467,8 @@ fn fair_load_phase(_: &Caps)
                     MIXED_CALLERS.role
                 );
             }
-            CallVerdict::Judged { .. }
-            | CallVerdict::TooFew { .. }
-            | CallVerdict::TooManyLeftOut { .. } => break verdict,
+            CallVerdict::Judged { .. } =>
+            {}
         }
     };
     judge_calls("logd", MIXED_CALLERS.role, &mixed, verdict);
@@ -849,7 +837,6 @@ fn judge_runs(runs: &[SpinRun]) -> CallVerdict
     let rules = CallRules {
         bound: LOGD_CALL_BOUND,
         min_calls: MIN_JUDGED_CALLS,
-        ran_for: JUDGE_RAN_FOR,
         left_out_share: LEFT_OUT_SHARE,
     };
     let paths: Vec<Vec<&[Span]>> = runs.iter().map(SpinRun::every_cpu).collect();
@@ -869,8 +856,8 @@ fn judge_runs(runs: &[SpinRun]) -> CallVerdict
 /// under the load `what` over `runs`, found every judged call at most
 /// [`LOGD_CALL_BOUND`], over at least [`MIN_JUDGED_CALLS`] calls, with at
 /// most one in [`LEFT_OUT_SHARE`] left out. A shortfall of calls, or too many
-/// left out, fails it whatever its cause, once the runs are spent for one the
-/// host holds caused (the module documentation says why).
+/// left out, fails it whatever its cause once the runs are spent (the module
+/// documentation says why).
 fn judge_calls(service: &str, what: &str, runs: &[SpinRun], verdict: CallVerdict)
 {
     let window = runs
@@ -904,27 +891,11 @@ fn judge_calls(service: &str, what: &str, runs: &[SpinRun], verdict: CallVerdict
                 LOGD_CALL_BOUND.as_micros()
             );
         }
-        CallVerdict::TooFew {
-            judged,
-            ran,
-            host,
-            cause: Shortfall::HostHolds,
-        } => panic!(
-            "fair_load: too few {service} calls under {what} not excused by host holds over \
-             {made} runs, judged={judged} min={MIN_JUDGED_CALLS} ran={} us host={} us window={} us",
+        CallVerdict::TooFew { judged, ran, host } => panic!(
+            "fair_load: too few {service} calls under {what} to judge over {made} runs, \
+             judged={judged} min={MIN_JUDGED_CALLS} ran={} us host={} us window={} us",
             ran.as_micros(),
             host.as_micros(),
-            window.as_micros()
-        ),
-        CallVerdict::TooFew {
-            judged,
-            ran,
-            cause: Shortfall::Kernel,
-            ..
-        } => panic!(
-            "fair_load: too few {service} calls under {what} to judge over {made} runs, \
-             judged={judged} min={MIN_JUDGED_CALLS} ran={} us window={} us",
-            ran.as_micros(),
             window.as_micros()
         ),
         CallVerdict::TooManyLeftOut {

@@ -41,9 +41,10 @@
 //! - rt pinned: H at the RT level [`RT`], pinned to P.
 //! - rt unpinned: H at the RT level, pinned to P until its first park, then
 //!   unpinned by H itself before its first `ipc_reply_recv`.
-//! - fair, turn runs out: as fair pinned, with H running [`HOLD_US`] on F's
-//!   turn before each reply, twice the turn, so that every reply finds it run
-//!   out.
+//! - fair, turn runs out: as fair pinned, with H running on F's turn before
+//!   each reply until P's timer has counted [`HOLD_TICKS`] ticks that found a
+//!   fair thread running (`SYS_SYSTEM_INFO(FairTicks)`), twice the turn, so that
+//!   every reply finds it run out.
 //!
 //! F reads its own placement counts (`CAP_INFO_THREAD_PLACEMENT`: wakes that
 //! reached the synchronous wake rule, those it placed on the waker's CPU, and
@@ -72,7 +73,10 @@
 //!   delivery's wake); in at least half the judged rounds H's local placements
 //!   rose and H's receive returned on K; and F's CPU after the store equals H's
 //!   CPU of that round unless F's pulls rose.
-//! - fair, turn runs out: in every judged round F's wakes did not rise.
+//! - fair, turn runs out: in every judged round F's wakes did not rise, but
+//!   a round whose hold ended at [`HOLD_CAP_US`] short of [`HOLD_TICKS`] is
+//!   excluded when they did, since its turn need not have run out; at least
+//!   one round is counted.
 //! - A round whose local placements moved by more than its wakes fails.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -80,8 +84,8 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use ipc::IpcMessage;
 use syscall::{
     cap_copy, cap_create_endpoint, cap_create_notification, cap_delete, cap_info_thread_placement,
-    notification_send, notification_wait_timeout, system_info, thread_exit, thread_set_affinity,
-    thread_sleep, thread_yield,
+    fair_ticks, notification_send, notification_wait_timeout, system_info, thread_exit,
+    thread_set_affinity, thread_sleep, thread_yield,
 };
 use syscall_abi::{
     FAULT_REPLY_RESUME, MAP_WRITABLE, PAGE_SIZE, SystemInfoType, THREAD_PLACEMENT_CPU,
@@ -123,9 +127,18 @@ const TICK_US: u64 = 1_000;
 /// charged on both.
 const TURN_SLACK_TICKS: u64 = 3;
 
-/// Microseconds H runs on F's turn before each reply in the run-out case:
-/// two turns, so that the turn has run out whatever F spent of it first.
-const HOLD_US: u64 = 2 * TURN_TICKS * TICK_US;
+/// Ticks of P's timer that found a fair thread running, H pinned there, that
+/// H runs through on F's turn before each reply in the run-out case, read
+/// with `SYS_SYSTEM_INFO(FairTicks)`: two turns, so that the turn has run out
+/// whatever F spent of it first, and still when another fair thread on P took
+/// half of them. A hold timed by the clock alone can end with the turn left,
+/// since a CPU the host stalls takes one tick on resume, whatever the stall's
+/// length (core/kernel/docs/scheduler.md § Run Limit).
+const HOLD_TICKS: u64 = 2 * TURN_TICKS;
+
+/// Microseconds after which H's hold ends short of [`HOLD_TICKS`], so a CPU
+/// whose fair ticks stop rising ends the round rather than the test.
+const HOLD_CAP_US: u64 = 1_000_000;
 
 /// `SYS_THREAD_SET_AFFINITY`'s value clearing a hard affinity.
 const AFFINITY_ANY: u32 = u32::MAX;
@@ -208,6 +221,10 @@ static F_CPU: [AtomicU32; ROUNDS as usize] = [const { AtomicU32::new(u32::MAX) }
 
 /// Microseconds from F's sleep's return to its store's, each judged round.
 static SPAN_US: [AtomicU64; ROUNDS as usize] = [const { AtomicU64::new(0) }; ROUNDS as usize];
+
+/// The fair ticks of H's hold before each judged round's resume, in the
+/// run-out case.
+static HELD_TICKS: [AtomicU64; ROUNDS as usize] = [const { AtomicU64::new(0) }; ROUNDS as usize];
 
 /// H's counts across the receive that returned each judged round's fault, as
 /// differences, and the CPU that receive returned on.
@@ -402,9 +419,9 @@ fn rounds(
     {
         count.store(0, Ordering::Release);
     }
-    for span in &SPAN_US
+    for value in SPAN_US.iter().chain(&HELD_TICKS)
     {
-        span.store(0, Ordering::Release);
+        value.store(0, Ordering::Release);
     }
     let [handler, faulter] = children;
     let handler_args = ChildArgs {
@@ -488,15 +505,16 @@ fn start_prepared(
         .map_err(|_| "fault_reply_placement: start child failed")
 }
 
-/// Log a failed round's values with `msg`, and return `msg`.
+/// Log a failed round's values, in one line short of the log's 128-byte cut,
+/// and return `msg`, which the harness logs after it.
 fn failed(case: Case, round: usize, msg: &'static str) -> TestResult
 {
     let ld = |a: &[AtomicU32; ROUNDS as usize]| {
         a.get(round).map_or(0, |cell| cell.load(Ordering::Acquire))
     };
     crate::log_args(format_args!(
-        "{msg}: case {} round {}: f_wakes={} f_local={} f_pulls={} f_cpu={} h_wakes={} h_local={} \
-         h_cpu={} span_us={}",
+        "fault_reply_placement {} round {}: fw={} fl={} fp={} fc={} hw={} hl={} hc={} span_us={} \
+         held={}",
         case.name(),
         round.saturating_add(1),
         ld(&F_WAKES),
@@ -507,6 +525,7 @@ fn failed(case: Case, round: usize, msg: &'static str) -> TestResult
         ld(&H_LOCAL),
         ld(&H_CPU),
         span_of(round),
+        held_of(round),
     ));
     Err(msg)
 }
@@ -522,7 +541,8 @@ enum Round
     /// Counted, and placed elsewhere, which the case allows.
     Elsewhere,
     /// Left out: a fair pinned round whose resume made no counted wake, in
-    /// which F's turn can have run out.
+    /// which F's turn can have run out, or a run-out round whose resume made
+    /// one after a hold short of [`HOLD_TICKS`].
     Excluded,
 }
 
@@ -530,6 +550,14 @@ enum Round
 fn span_of(round: usize) -> u64
 {
     SPAN_US
+        .get(round)
+        .map_or(0, |cell| cell.load(Ordering::Acquire))
+}
+
+/// The fair ticks of H's hold before judged round `round`'s resume.
+fn held_of(round: usize) -> u64
+{
+    HELD_TICKS
         .get(round)
         .map_or(0, |cell| cell.load(Ordering::Acquire))
 }
@@ -588,6 +616,11 @@ fn judge(case: Case, round: usize) -> Result<Round, &'static str>
         {
             if fw != 0
             {
+                // A hold cut short by its cap need not have run the turn out.
+                if held_of(round) < HOLD_TICKS
+                {
+                    return Ok(Round::Excluded);
+                }
                 return Err(
                     "fault_reply_placement: a fault resume whose faulter's turn ran out reached \
                      the synchronous wake rule",
@@ -741,28 +774,41 @@ fn resume_and_recv(ep: u64, buf: *mut u64) -> Result<u64, i64>
     unsafe { ipc::ipc_reply_recv(ep, &reply, buf, 0) }.map(|msg| msg.word(1))
 }
 
-/// Run for [`HOLD_US`] without blocking, so the ticks charge the turn H
-/// serves the fault on. A clock that fails ends the hold, rather than spinning
-/// on a zero reading.
-fn hold()
+/// Run without blocking until P's timer has counted [`HOLD_TICKS`] ticks that
+/// found a fair thread running, so that the ticks charge the turn H serves the
+/// fault on, or until [`HOLD_CAP_US`] has passed; the ticks counted. The first
+/// read marks P in H's thread, or ends the count of the previous hold, and
+/// counts nothing. A read or a clock that fails ends the hold, rather than
+/// spinning on it.
+fn hold() -> u64
 {
     let start = crate::elapsed_us();
-    loop
+    let _ = fair_ticks();
+    let mut ticks = 0u64;
+    while ticks < HOLD_TICKS
     {
-        let now = crate::elapsed_us();
-        if now == 0 || now.saturating_sub(start) >= HOLD_US
+        let Ok(more) = fair_ticks()
+        else
         {
-            return;
+            break;
+        };
+        ticks = ticks.saturating_add(more);
+        let now = crate::elapsed_us();
+        if now == 0 || now.saturating_sub(start) >= HOLD_CAP_US
+        {
+            break;
         }
         core::hint::spin_loop();
     }
+    ticks
 }
 
 /// H: receive the first fault, then serve every fault by mapping the frame
 /// at the faulting page and answering `FAULT_REPLY_RESUME` with
 /// `ipc_reply_recv`. In the unpinned case it clears its affinity before its
 /// first `ipc_reply_recv`; in the run-out case it holds each fault for
-/// [`HOLD_US`] before the reply. Each receive after the first records H's
+/// [`HOLD_TICKS`] fair ticks before the reply ([`hold`]), and records them
+/// for the judged round the reply resumes. Each receive after the first records H's
 /// counts across the `ipc_reply_recv` and the CPU it returned on, for fault
 /// `n`.
 extern "C" fn handler_entry(arg: u64) -> !
@@ -814,7 +860,15 @@ extern "C" fn handler_entry(arg: u64) -> !
         }
         if case == Case::FairRunsOut
         {
-            hold();
+            let held = hold();
+            // The reply resumes fault `n`, F's judged round `n - 1`.
+            if let Some(cell) = n
+                .checked_sub(1)
+                .and_then(|i| usize::try_from(i).ok())
+                .and_then(|i| HELD_TICKS.get(i))
+            {
+                cell.store(held, Ordering::Release);
+            }
         }
         let before = counts(me);
         let Ok(next) = resume_and_recv(ep, buf)

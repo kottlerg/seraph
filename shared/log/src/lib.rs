@@ -380,7 +380,9 @@ fn drop_notice(dropped: u64, named: u64) -> IpcMessage
 /// lost it, and a message refused [`WINDOW_FULL`] sent again after the
 /// receiver's hint, or dropped and left to `owner` ([`settle`]). The count
 /// of earlier drops goes first ([`drop_notice`]), and back to the count when
-/// it is not answered. Returns what became of the message.
+/// it is not answered; a text message goes after the end of the line a
+/// dropped one cut, or not at all ([`TextLine::deliver`]). Returns what
+/// became of the message.
 ///
 /// # Safety
 /// `ipc_buf` must be this thread's registered IPC buffer page (the contract
@@ -412,9 +414,106 @@ unsafe fn log_call(
         }
     }
     // SAFETY: the caller's contract covers `ipc_buf`.
-    let outcome = unsafe { log_call_once(cap, msg, ipc_buf, pace) };
+    let send = |m: &IpcMessage| unsafe { log_call_once(cap, m, ipc_buf, pace) };
+    let outcome = if msg.label & 0xFFFF == STREAM_BYTES
+    {
+        TEXT_LINE.deliver(msg, || send(&line_end(msg)), || send(msg))
+    }
+    else
+    {
+        send(msg)
+    };
     settle(outcome, owner, msg, &DROPPED);
     outcome
+}
+
+/// The receiver's end of the process's text, as far as the library knows: logd
+/// holds one partial line per sender, which the next `STREAM_BYTES` message of
+/// any thread of the process continues.
+// restore: none
+static TEXT_LINE: TextLine = TextLine::new();
+
+/// Whether the receiver holds a text line of the process not yet ended, and
+/// whether a dropped message cut it.
+struct TextLine
+{
+    /// The last text message the receiver took did not end with a newline.
+    open: AtomicBool,
+    /// A text message was dropped while the line was open, so the line holds
+    /// part of a message whose rest was not taken: it is ended before any
+    /// more text is sent, or text of another message would join it.
+    cut: AtomicBool,
+}
+
+impl TextLine
+{
+    const fn new() -> Self
+    {
+        Self {
+            open: AtomicBool::new(false),
+            cut: AtomicBool::new(false),
+        }
+    }
+
+    /// Deliver the text message `msg` through `call`. A cut line is first
+    /// ended through `end`, a lone newline sent at the message's pace; when
+    /// that is not answered, the message is not sent, since it would join the
+    /// cut line, and the result is `end`'s: [`Outcome::Dropped`] for a window still full,
+    /// [`Outcome::Failed`] for a failed call. A message dropped while the line
+    /// is open cuts it. Each thread of a process sends into the one line, so
+    /// the state is the process's; two threads that race leave at worst an
+    /// empty line or a line not ended, as their text interleaved in it does.
+    fn deliver(
+        &self,
+        msg: &IpcMessage,
+        end: impl FnOnce() -> Outcome,
+        call: impl FnOnce() -> Outcome,
+    ) -> Outcome
+    {
+        if self.cut.load(Ordering::Relaxed)
+        {
+            match end()
+            {
+                Outcome::Answered =>
+                {
+                    self.cut.store(false, Ordering::Relaxed);
+                    self.open.store(false, Ordering::Relaxed);
+                }
+                refused @ (Outcome::Dropped | Outcome::Failed) => return refused,
+            }
+        }
+        let outcome = call();
+        match outcome
+        {
+            Outcome::Answered => self.open.store(!ends_line(msg), Ordering::Relaxed),
+            Outcome::Dropped if self.open.load(Ordering::Relaxed) =>
+            {
+                self.cut.store(true, Ordering::Relaxed);
+            }
+            Outcome::Dropped | Outcome::Failed =>
+            {}
+        }
+        outcome
+    }
+}
+
+/// Whether the text message `msg`'s last byte is a newline.
+fn ends_line(msg: &IpcMessage) -> bool
+{
+    let len = usize::try_from((msg.label >> 16) & 0xFFFF).unwrap_or(0);
+    len.checked_sub(1)
+        .and_then(|last| msg.data_bytes().get(last))
+        .is_some_and(|&b| b == b'\n')
+}
+
+/// The lone newline that ends a cut line, with the level and the
+/// [`SENDER_NAMED`] bit of the text message `msg` it goes before.
+fn line_end(msg: &IpcMessage) -> IpcMessage
+{
+    // The message's own label, its length field (bits 16..32) set to 1.
+    IpcMessage::builder((msg.label & !0xFFFF_0000) | (1 << 16))
+        .bytes(0, b"\n")
+        .build()
 }
 
 /// Whether `msg`, whose delivery ended in `outcome`, was answered; a message
@@ -852,7 +951,7 @@ fn labelled(id: u64, len: usize, level: u64) -> u64
 pub unsafe fn write_bytes(cap: u64, ipc_buf: *mut u64, level: u64, bytes: &[u8])
 {
     // SAFETY: the caller's contract covers `ipc_buf`.
-    let _ = unsafe { send_bytes(cap, ipc_buf, level, bytes, Pace::Resend, &mut false) };
+    let _ = unsafe { send_bytes(cap, ipc_buf, level, bytes, Pace::Resend) };
 }
 
 /// [`write_bytes`], reporting whether no chunk's call failed: `false` on a
@@ -860,76 +959,37 @@ pub unsafe fn write_bytes(cap: u64, ipc_buf: *mut u64, level: u64, bytes: &[u8])
 /// chunk whose call timed out may still have been received, and then
 /// written, so a `false` does not say its bytes were dropped
 /// ([`LOG_CALL_TIMEOUT_MS`]). Empty `bytes` sends nothing and succeeds.
-/// `open` carries, across the sends of one message, whether the receiver
-/// holds a line of it not yet ended ([`send_chunks`]).
 ///
 /// # Safety
 /// As for [`write_bytes`].
-unsafe fn send_bytes(
-    cap: u64,
-    ipc_buf: *mut u64,
-    level: u64,
-    bytes: &[u8],
-    pace: Pace,
-    open: &mut bool,
-) -> bool
+unsafe fn send_bytes(cap: u64, ipc_buf: *mut u64, level: u64, bytes: &[u8], pace: Pace) -> bool
 {
     if cap == 0 || ipc_buf.is_null()
     {
         return false;
     }
     let named = named_flag(cap);
-    let message = |chunk: &[u8]| {
-        IpcMessage::builder(stream_label(chunk.len(), level) | named)
+    send_chunks(bytes, |chunk| {
+        let msg = IpcMessage::builder(stream_label(chunk.len(), level) | named)
             .bytes(0, chunk)
-            .build()
-    };
-    send_chunks(
-        bytes,
-        open,
+            .build();
         // SAFETY: ipc_buf is non-null (checked above), so the caller's
         // contract makes it this thread's registered IPC buffer page.
-        |chunk| unsafe { log_call(cap, &message(chunk), ipc_buf, pace, Owner::Library) },
-        // Sent once and, when dropped, not counted: it carries no line of the
-        // message, only the end of one the receiver holds.
-        // SAFETY: as above.
-        || unsafe { log_call(cap, &message(b"\n"), ipc_buf, Pace::Once, Owner::Caller) },
-    )
+        unsafe { log_call(cap, &msg, ipc_buf, pace, Owner::Library) }
+    })
 }
 
 /// Send `bytes` in [`CHUNK_SIZE`] chunks through `call`. A chunk dropped at
 /// the receiver's window, which `call` counts ([`settle`]), loses that
 /// chunk alone: the rest of the message is still sent, so no line after it
-/// goes uncounted. When the receiver holds a line the chunks answered before
-/// it began and did not end (`open`, which a message sent in several calls
-/// carries from one to the next), `end` sends a lone newline at once, so the
-/// line the dropped chunk cut is ended and no later text joins it. The chunks
-/// after a failed call are not sent, and then the result is `false`.
-fn send_chunks(
-    bytes: &[u8],
-    open: &mut bool,
-    mut call: impl FnMut(&[u8]) -> Outcome,
-    mut end: impl FnMut() -> Outcome,
-) -> bool
+/// goes uncounted, and the line it cut is ended before them
+/// ([`TextLine::deliver`]). The chunks after a failed call are not sent, and
+/// then the result is `false`.
+fn send_chunks(bytes: &[u8], mut call: impl FnMut(&[u8]) -> Outcome) -> bool
 {
-    for chunk in bytes.chunks(CHUNK_SIZE)
-    {
-        match call(chunk)
-        {
-            Outcome::Answered => *open = chunk.last() != Some(&b'\n'),
-            Outcome::Dropped if *open => match end()
-            {
-                Outcome::Answered => *open = false,
-                Outcome::Dropped =>
-                {}
-                Outcome::Failed => return false,
-            },
-            Outcome::Dropped =>
-            {}
-            Outcome::Failed => return false,
-        }
-    }
-    true
+    bytes
+        .chunks(CHUNK_SIZE)
+        .all(|chunk| call(chunk) != Outcome::Failed)
 }
 
 /// [`write_bytes`] for the panic path (std's panic output): each chunk is
@@ -942,7 +1002,7 @@ fn send_chunks(
 pub unsafe fn write_bytes_once(cap: u64, ipc_buf: *mut u64, level: u64, bytes: &[u8])
 {
     // SAFETY: the caller's contract covers `ipc_buf`.
-    let _ = unsafe { send_bytes(cap, ipc_buf, level, bytes, Pace::Once, &mut false) };
+    let _ = unsafe { send_bytes(cap, ipc_buf, level, bytes, Pace::Once) };
 }
 
 /// Send `record`, a record's payload (`ipc::log_record`), at `level` as one
@@ -1035,10 +1095,8 @@ pub unsafe fn register_name(cap: u64, ipc_buf: *mut u64, name: &[u8])
 /// `ipc::ipc_call`).
 pub unsafe fn write_args(cap: u64, ipc_buf: *mut u64, level: u64, args: core::fmt::Arguments<'_>)
 {
-    let mut open = false;
     // SAFETY: the caller's contract covers `ipc_buf`.
-    let send =
-        |chunk: &[u8]| unsafe { send_bytes(cap, ipc_buf, level, chunk, Pace::Resend, &mut open) };
+    let send = |chunk: &[u8]| unsafe { send_bytes(cap, ipc_buf, level, chunk, Pace::Resend) };
     format_line(args, send);
 }
 
@@ -1224,107 +1282,129 @@ mod tests
     use ipc::stream_labels::RECORD_REJECTED;
 
     // Defect caught: a chunk dropped at logd's window ending the message, so
-    // the lines of the chunks after it were neither sent nor counted, and the
-    // line the dropped chunk cut stayed open in logd for the next to join.
+    // the lines of the chunks after it were neither sent nor counted.
     #[test]
     fn a_dropped_chunk_loses_itself_alone_and_a_failed_call_ends_the_message()
     {
-        use core::cell::Cell;
         let bytes = [b'x'; CHUNK_SIZE * 3];
-        let ends = Cell::new(0);
-        let end = || {
-            ends.set(ends.get() + 1);
-            Outcome::Answered
-        };
-        let mut open = false;
         let mut calls = 0;
-        let sent = send_chunks(
-            &bytes,
-            &mut open,
-            |_| {
-                calls += 1;
-                if calls == 2
-                {
-                    Outcome::Dropped
-                }
-                else
-                {
-                    Outcome::Answered
-                }
-            },
-            end,
-        );
-        assert!(sent);
-        assert_eq!(calls, 3);
-        // The first chunk left its line open, so the drop ended it.
-        assert_eq!(ends.get(), 1);
-
-        // The last chunk, which carries the newline, dropped: the line the
-        // earlier chunks began is ended, in this call or after a send of its
-        // own (a message formatted in several calls).
-        let mut line = [b'x'; CHUNK_SIZE * 2];
-        if let Some(last) = line.last_mut()
-        {
-            *last = b'\n';
-        }
-        for split in [false, true]
-        {
-            ends.set(0);
-            let mut open = false;
-            let mut calls = 0;
-            let mut call = |_: &[u8]| {
-                calls += 1;
-                if calls == 2
-                {
-                    Outcome::Dropped
-                }
-                else
-                {
-                    Outcome::Answered
-                }
-            };
-            let sent = if split
+        let sent = send_chunks(&bytes, |_| {
+            calls += 1;
+            if calls == 2
             {
-                let (head, tail) = line.split_at(CHUNK_SIZE);
-                send_chunks(head, &mut open, &mut call, end)
-                    && send_chunks(tail, &mut open, &mut call, end)
+                Outcome::Dropped
             }
             else
             {
-                send_chunks(&line, &mut open, &mut call, end)
-            };
-            assert!(sent);
-            assert_eq!(ends.get(), 1);
-            assert!(!open);
-        }
-
-        // A dropped first chunk leaves no line open: nothing to end.
-        ends.set(0);
-        let mut open = false;
-        let sent = send_chunks(&line, &mut open, |_| Outcome::Dropped, end);
+                Outcome::Answered
+            }
+        });
         assert!(sent);
-        assert_eq!(ends.get(), 0);
-
-        let mut open = false;
+        assert_eq!(calls, 3);
         let mut calls = 0;
-        let sent = send_chunks(
-            &bytes,
-            &mut open,
-            |_| {
-                calls += 1;
-                if calls == 2
-                {
-                    Outcome::Failed
-                }
-                else
-                {
-                    Outcome::Answered
-                }
-            },
-            end,
-        );
+        let sent = send_chunks(&bytes, |_| {
+            calls += 1;
+            if calls == 2
+            {
+                Outcome::Failed
+            }
+            else
+            {
+                Outcome::Answered
+            }
+        });
         assert!(!sent);
         assert_eq!(calls, 2);
+    }
+
+    // Defect caught: a message whose last chunk, the one with its newline,
+    // was dropped at logd's window left the line its earlier chunks began
+    // open, and the next text of the process joined it; and the lone newline
+    // that ends it, refused by the same full window, let the next text join
+    // it all the same.
+    #[test]
+    fn a_line_a_dropped_message_cut_is_ended_before_more_text()
+    {
+        use core::cell::Cell;
+        let line = TextLine::new();
+        let text = |bytes: &[u8]| {
+            IpcMessage::builder(stream_label(bytes.len(), LEVEL_INFO))
+                .bytes(0, bytes)
+                .build()
+        };
+        let (open, whole) = (text(b"ab"), text(b"c\n"));
+        let ends = &Cell::new(0);
+        let end = |outcome| {
+            move || {
+                ends.set(ends.get() + 1);
+                outcome
+            }
+        };
+        // A chunk that leaves the line open, then the last one, dropped.
+        assert_eq!(
+            line.deliver(&open, end(Outcome::Answered), || Outcome::Answered),
+            Outcome::Answered
+        );
+        assert_eq!(
+            line.deliver(&whole, end(Outcome::Answered), || Outcome::Dropped),
+            Outcome::Dropped
+        );
+        assert_eq!(ends.get(), 0);
+        // The window is still full: the newline is refused, and the next
+        // text is not sent, so it joins nothing.
+        let sent = Cell::new(false);
+        let call = || {
+            sent.set(true);
+            Outcome::Answered
+        };
+        assert_eq!(
+            line.deliver(&whole, end(Outcome::Dropped), call),
+            Outcome::Dropped
+        );
+        assert!(!sent.get());
+        assert_eq!(
+            line.deliver(&whole, end(Outcome::Failed), || Outcome::Answered),
+            Outcome::Failed
+        );
+        // The newline is taken, then the text goes, and the line is ended
+        // once.
+        assert_eq!(
+            line.deliver(&whole, end(Outcome::Answered), call),
+            Outcome::Answered
+        );
+        assert!(sent.get());
+        assert_eq!(ends.get(), 3);
+        assert_eq!(
+            line.deliver(&whole, end(Outcome::Answered), || Outcome::Answered),
+            Outcome::Answered
+        );
+        assert_eq!(ends.get(), 3);
+        // A message dropped while no line is open cuts nothing.
+        assert_eq!(
+            line.deliver(&whole, end(Outcome::Answered), || Outcome::Dropped),
+            Outcome::Dropped
+        );
+        assert_eq!(
+            line.deliver(&whole, end(Outcome::Answered), || Outcome::Answered),
+            Outcome::Answered
+        );
+        assert_eq!(ends.get(), 3);
+    }
+
+    #[test]
+    fn the_line_end_keeps_the_text_label_but_its_length()
+    {
+        let msg = IpcMessage::builder(stream_label(3, LEVEL_WARN) | SENDER_NAMED)
+            .bytes(0, b"ab\n")
+            .build();
+        assert!(ends_line(&msg));
+        let end = line_end(&msg);
+        assert_eq!(end.label, stream_label(1, LEVEL_WARN) | SENDER_NAMED);
+        assert!(ends_line(&end));
+        let open = IpcMessage::builder(stream_label(2, LEVEL_WARN))
+            .bytes(0, b"ab")
+            .build();
+        assert!(!ends_line(&open));
     }
 
     #[test]

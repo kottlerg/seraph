@@ -4018,10 +4018,11 @@ enum Wrote
 /// bounded by `bound`; then, when `sent` is not 0, with one zero-length
 /// `op | sent` call, a barrier the driver answers once every byte written
 /// before it has left the device. Two steps, so each of the serial driver's
-/// `STALLED` answers means one thing: a chunk answered `STALLED` was not
-/// appended to the transmit ring, and is written again; a barrier answered
-/// `STALLED` was, and is asked again (`services/drivers/serial/README.md`
-/// § Label 1). Neither is asked again under [`Bound::Each`].
+/// `STALLED` answers means one thing: a chunk answered `STALLED` was taken
+/// up to the count the answer carries, and the rest is written again; a
+/// barrier answered `STALLED` was taken, and is asked again
+/// (`services/drivers/serial/README.md` § Label 1). Neither is asked again
+/// under [`Bound::Each`].
 fn write_line(cap: u64, op: u64, sent: u64, bytes: &[u8], ipc_buf: *mut u64, bound: Bound)
 -> Wrote
 {
@@ -4055,11 +4056,13 @@ enum Step2
 }
 
 /// One step of [`write_line`]: the call of `chunk` with `op`, made again
-/// while the driver answers `STALLED` and `bound` repeats, and, for a
-/// barrier, while the call is interrupted.
+/// for the bytes the driver did not take while it answers `STALLED` and
+/// `bound` repeats, and, for a barrier, while the call is interrupted. A
+/// `STALLED` count past the bytes sent is a protocol error: the step is lost.
 fn call_step(cap: u64, op: u64, chunk: &[u8], ipc_buf: *mut u64, bound: Bound, step: Step2)
 -> Wrote
 {
+    let mut rest = chunk;
     loop
     {
         let Some(ms) = bound.next_ms()
@@ -4067,17 +4070,29 @@ fn call_step(cap: u64, op: u64, chunk: &[u8], ipc_buf: *mut u64, bound: Bound, s
         {
             return Wrote::Lost;
         };
-        match call_chunk(cap, op, chunk, ipc_buf, ms)
+        match call_chunk(cap, op, rest, ipc_buf, ms)
         {
             Answer::Taken => return Wrote::All,
-            Answer::Stalled if bound.repeats() =>
-            {}
+            Answer::Stalled(taken) =>
+            {
+                let Some(left) = logd_codec::sink::stalled_rest(rest, taken)
+                else
+                {
+                    return Wrote::Lost;
+                };
+                if left.is_empty() && step == Step2::Chunk
+                {
+                    return Wrote::All;
+                }
+                if !bound.repeats()
+                {
+                    return Wrote::Lost;
+                }
+                rest = left;
+            }
             Answer::Interrupted if step == Step2::Barrier =>
             {}
-            Answer::Stalled | Answer::Refused | Answer::Unanswered | Answer::Interrupted =>
-            {
-                return Wrote::Lost;
-            }
+            Answer::Refused | Answer::Unanswered | Answer::Interrupted => return Wrote::Lost,
             Answer::Failed => return Wrote::Gone,
         }
     }
@@ -4091,8 +4106,9 @@ enum Answer
     /// leave.
     Taken,
     /// The serial driver's `STALLED`: the transmitter made no progress for its
-    /// stall bound.
-    Stalled,
+    /// stall bound, after the driver took the count of the call's bytes it
+    /// carries (`data[0]`).
+    Stalled(u64),
     /// Any other answer.
     Refused,
     /// No answer within the call's bound (`WouldBlock`): the driver may
@@ -4123,7 +4139,7 @@ fn call_chunk(cap: u64, op: u64, chunk: &[u8], ipc_buf: *mut u64, timeout_ms: u3
     match unsafe { ipc::ipc_call_timeout(cap, &msg, ipc_buf, timeout_ms) }
     {
         Ok(reply) if reply.label == WRITE_SUCCESS => Answer::Taken,
-        Ok(reply) if reply.label == ipc::serial_errors::STALLED => Answer::Stalled,
+        Ok(reply) if reply.label == ipc::serial_errors::STALLED => Answer::Stalled(reply.word(0)),
         Ok(_) => Answer::Refused,
         Err(e) if e == syscall_abi::SyscallError::WouldBlock as i64 => Answer::Unanswered,
         Err(e) if e == syscall_abi::SyscallError::Interrupted as i64 => Answer::Interrupted,

@@ -447,15 +447,19 @@ impl IommuClient
     /// `handle` at its own address (`MAP_MSI`), so the domain's function
     /// reaches that file with its message-signaled interrupts.
     ///
+    /// `None` when no instance serves now (a restart runs), the call then not
+    /// made and nothing installed; `Some` the call's outcome otherwise.
+    ///
     /// # Errors
     /// The driver's error label (`INVALID_REQUEST` from a family whose
     /// messages its DMA translation does not carry), after which nothing is
     /// installed; `HARDWARE_TIMEOUT` also when the instance died with the
-    /// call in flight ([`Self::call`]), after which its tables may hold
-    /// the page, which the units translate through until a restart commits.
-    pub fn map_msi(&self, handle: u64, file: u64) -> Result<(), u64>
+    /// call in flight, after which its tables may hold the page, which the
+    /// units translate through until a restart commits.
+    pub fn map_msi(&self, handle: u64, file: u64) -> Option<Result<(), u64>>
     {
-        self.call(&map_msi_msg(handle, file)).map(|_| ())
+        let ep = self.serving()?;
+        Some(call_on(ep, &map_msi_msg(handle, file)).map(|_| ()))
     }
 
     /// Remove the range at `iova` of the domain `handle` (`UNMAP`), on the

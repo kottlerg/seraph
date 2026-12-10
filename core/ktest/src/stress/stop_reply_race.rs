@@ -96,8 +96,9 @@
 //! that does not delay the stopper, the stopper therefore enters
 //! `thread_stop` no later than the controller does.
 //! Both run the same path to `thread_stop`'s state precheck, and past that
-//! precheck the controller must still cancel the client's park and take every
-//! CPU's scheduler lock before it commits `Stopped`. So in those cycles the
+//! precheck the controller must still cancel the client's park and take the
+//! client's `sched_lock` and its resident CPU's lock (`commit_resident`)
+//! before it commits `Stopped`. So in those cycles the
 //! stopper's precheck reads the client still reply-blocked unless its CPU is
 //! descheduled in that span, and its stop returns `Ok`.
 //! The ordering is relative between the two threads, not a matter of

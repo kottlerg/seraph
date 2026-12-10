@@ -122,10 +122,13 @@ impl SlotId
 /// `Null` means the slot is empty. All other variants correspond to a specific
 /// kernel object type with its own rights and operations.
 ///
-/// To add a new type: append a variant here, define its rights space with
-/// `define_typed_rights!` below, and mint it from the relevant object
-/// creation path (`CSpace::insert_cap` in core/kernel/src/cap/cspace.rs stores
-/// any tag unchanged).
+/// To add a new type: append a variant here, add its byte to the decode in
+/// `HeaderWord::tag` (`core/kernel/src/cap/slot_header.rs`, whose wildcard arm
+/// reads any other byte as `Null`) and the tag bound of that file's Kani
+/// `any_word` and `occupied_round_trips_every_field` harnesses, define its
+/// rights space with `define_typed_rights!` below, and mint it from the
+/// relevant object creation path (`CSpace::insert_cap` in
+/// core/kernel/src/cap/cspace.rs stores any tag unchanged).
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CapTag

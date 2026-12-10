@@ -94,6 +94,21 @@ extern "C" fn ctxswitch_child_entry(done_slot: u64) -> !
     thread_exit()
 }
 
+/// Partner entry of an `iopb=` case: one yield more than the timing child
+/// makes, so each of the timer's `BENCH_CTXSWITCH_ITERS` timed yields ends at
+/// a yield of the partner's and the partner's send and exit fall after the
+/// timer's last read; then a send on the `done_slot` notification and exit.
+extern "C" fn ctxswitch_partner_entry(done_slot: u64) -> !
+{
+    let n = BENCH_CTXSWITCH_ITERS.load(Ordering::Acquire);
+    for _ in 0..n.saturating_add(1)
+    {
+        let _ = syscall::thread_yield();
+    }
+    notification_send(done_slot, PARTNER_BIT).ok();
+    thread_exit()
+}
+
 /// The notification bit the yielding child signals.
 const PARTNER_BIT: u64 = 0x1;
 /// The notification bit an `iopb=` case's timing child signals.
@@ -389,7 +404,8 @@ fn bench_context_switch_iopb(ctx: &crate::TestContext, h: &mut Harness, iopb: Io
 
 /// Start the partner and the timer of an `iopb=` case into `children`, on
 /// stacks `first` and `first + 1` of [`BENCH_IOPB_STACKS`], binding
-/// `port_cap` to the timer when it is `Some`; wait for both, and return the
+/// `port_cap` to the timer when it is `Some`; wait for both, waking only at a
+/// signal (`tally::await_all_unsliced`), and return the
 /// timer's measurement, with CPU 0's idle halts over the pair's run, and the
 /// stage means.
 fn iopb_pair(
@@ -402,7 +418,7 @@ fn iopb_pair(
 {
     BENCH_CTXSWITCH_ITERS.store(u64::from(h.iters()), Ordering::Release);
     super::CHILD_COMPLETED.store(0, Ordering::Relaxed);
-    let entries: [extern "C" fn(u64) -> !; 2] = [ctxswitch_child_entry, ctxswitch_timer_entry];
+    let entries: [extern "C" fn(u64) -> !; 2] = [ctxswitch_partner_entry, ctxswitch_timer_entry];
     let mut handles = [0u64; 2];
     for (child, handle) in children.iter_mut().zip(&mut handles)
     {
@@ -443,7 +459,9 @@ fn iopb_pair(
             .map_err(|_| "a child did not start")?;
     }
     let mut signalled = 0u64;
-    crate::tally::await_all(
+    // No periodic wake: one would switch into the harness, pinned to CPU 0 at
+    // the children's level with ktest's port bindings, inside a sample.
+    crate::tally::await_all_unsliced(
         done,
         &mut signalled,
         PARTNER_BIT | TIMER_BIT,

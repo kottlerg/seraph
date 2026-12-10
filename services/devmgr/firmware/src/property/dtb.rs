@@ -465,15 +465,16 @@ pub(crate) fn fallback_holds(before: &[(EcamLocation, bool)], found: &mut [(Ecam
 
 // ── Routes ──────────────────────────────────────────────────────────────────
 
-/// Deepest level (the root node is level 1) at which the table reads a node,
-/// by the Devicetree Specification's depth and the decoder's documentation.
-const TABLE_DEPTH: usize = 16;
+/// Deepest level (the root node is level 1) at which the table reads a node:
+/// the depth the bootloader's devicetree walks read, by the decoder's
+/// documentation.
+const TABLE_DEPTH: usize = 32;
 
 /// [`Table::step`] takes `event`, the table holding `len` nodes, as the walk of
 /// the structure block does: a node opening gives the node, when it is at most
-/// 16 deep, its index `len` and, for its children, the default cells (2 and
+/// 32 deep, its index `len` and, for its children, the default cells (2 and
 /// 1); a node closing at depth 0 stops the walk, else it rises; a property of
-/// an open node at most 16 deep is given to that node with the cells of its
+/// an open node at most 32 deep is given to that node with the cells of its
 /// parent, a `#address-cells` or `#size-cells` first setting its children's
 /// (a value shorter than 4 bytes reads as 0); a property of a deeper node, or
 /// before the root opens, is not taken. Returns the step's answer.
@@ -610,7 +611,7 @@ fn reg_base(data: &[u8], cells: (usize, usize)) -> Option<u64>
     Some(base)
 }
 
-/// The nodes of the table the property reads: every node at most 16 levels
+/// The nodes of the table the property reads: every node at most 32 levels
 /// deep, in tree order, from the steps [`table_step_holds`] and
 /// [`node_prop_holds`] judge, ending where the structure block closes more
 /// nodes than it opened. Judges [`dtb::node_table`] against them.
@@ -620,7 +621,7 @@ fn read_nodes<'a>(fdt: &Fdt<'a>) -> Vec<NodeInfo<'a>>
     let mut table = Table::new();
     assert_eq!(
         (table.depth, table.open, table.cells),
-        (0, [0; 17], [(2, 1); 17]),
+        (0, [0; TABLE_DEPTH + 1], [(2, 1); TABLE_DEPTH + 1]),
         "a table starts with no node open"
     );
     let mut nodes: Vec<NodeInfo<'a>> = Vec::new();

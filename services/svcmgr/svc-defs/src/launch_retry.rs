@@ -140,7 +140,8 @@ pub fn poll<'a>(retries: impl IntoIterator<Item = &'a LaunchRetry>, now_ns: u64)
 
 /// The first of `waiting` that holds the first launch of `def`: a launch
 /// waiting to be retried, or held itself, that provides a name a seed of
-/// `def` names; `None` when none does. `waiting` holds the launches before
+/// `def` names, or for the log sink a name its round resolves
+/// ([`crate::LOG_SINK_RESOLVES`]); `None` when none does. `waiting` holds the launches before
 /// `def` in launch order (`crate::launch_order`).
 #[must_use]
 pub fn held_by<'a>(
@@ -150,7 +151,7 @@ pub fn held_by<'a>(
 {
     waiting
         .into_iter()
-        .find(|provider| crate::seeds_from(def, provider))
+        .find(|provider| crate::resolves_from(def, provider))
 }
 
 /// The index of the first held launch of `pending`, launches in launch order
@@ -271,6 +272,25 @@ mod tests
             Some("netd")
         );
         assert!(held_by(&free, [&provider]).is_none());
+    }
+
+    // Defect caught: the log sink declares no seed, so its first launch was
+    // never held, and launched with no `timed` while timed's launch waited to
+    // be retried; it reads the wall clock only at its start.
+    #[test]
+    fn the_log_sink_is_held_by_a_waiting_provider_of_what_its_round_resolves()
+    {
+        let timed = definition("timed", &["timed"], &[]);
+        let other = definition("netd", &["net:auth"], &[]);
+        let mut logd = definition("logd", &[], &[]);
+        logd.log_sink = true;
+        assert_eq!(
+            held_by(&logd, [&other, &timed]).map(|d| d.name.as_str()),
+            Some("timed")
+        );
+        assert!(held_by(&logd, [&other]).is_none());
+        let plain = definition("hello", &[], &[]);
+        assert!(held_by(&plain, [&timed]).is_none());
     }
 
     #[test]

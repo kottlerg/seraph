@@ -58,8 +58,6 @@ pub mod idle_pull_starved_ready;
 pub mod ipc_call_interrupted_stop_start;
 pub mod ipc_call_timeout_stop;
 pub mod ipc_receiver_order;
-#[cfg(target_arch = "x86_64")]
-pub mod irq_level_no_false_recovery;
 pub mod irq_preserves_user_regs;
 pub mod irq_shared_line;
 pub mod mapping_call_delivery;
@@ -230,11 +228,6 @@ pub fn run_all(ctx: &TestContext)
     );
     run_integration_test!("integration::arena_reclaim", arena_reclaim::run(ctx));
     run_integration_test!("integration::irq_shared_line", irq_shared_line::run(ctx));
-    #[cfg(target_arch = "x86_64")]
-    run_integration_test!(
-        "integration::irq_level_no_false_recovery",
-        irq_level_no_false_recovery::run(ctx)
-    );
     run_integration_test!(
         "integration::priority_preemption",
         priority_preemption::run(ctx)

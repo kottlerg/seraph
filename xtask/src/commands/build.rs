@@ -1026,9 +1026,9 @@ fn selection_env(args: &BuildArgs, names: &[&str]) -> Option<(&'static str, Stri
 }
 
 /// Install `spec`'s link output `cargo_out` at each of its install paths;
-/// for ktest, record the build's selection beside it
-/// ([`sysroot::record_ktest_selection`]), so the record always names the
-/// ktest the sysroot holds.
+/// for ktest, record the build's selection beside it, a bench-only build as
+/// [`sysroot::BENCH_KTEST`] ([`sysroot::record_ktest_selection`]), so the
+/// record always names the ktest the sysroot holds.
 fn install_spec(ctx: &BuildContext, args: &BuildArgs, spec: &Spec, cargo_out: &Path) -> Result<()>
 {
     for dst in install_paths(ctx, spec)
@@ -1042,9 +1042,24 @@ fn install_spec(ctx: &BuildContext, args: &BuildArgs, spec: &Spec, cargo_out: &P
     }
     if spec.name == "ktest"
     {
-        sysroot::record_ktest_selection(&ctx.sysroot, args.ktest_only.as_deref())?;
+        sysroot::record_ktest_selection(&ctx.sysroot, ktest_selection(args))?;
     }
     Ok(())
+}
+
+/// The selection a ktest build records ([`sysroot::record_ktest_selection`]):
+/// [`sysroot::BENCH_KTEST`] for a bench-only build, the `--ktest-only`
+/// prefixes for a focused one, and `None` for a ktest that runs every test.
+fn ktest_selection(args: &BuildArgs) -> Option<&str>
+{
+    if args.ktest_bench_only
+    {
+        Some(sysroot::BENCH_KTEST)
+    }
+    else
+    {
+        args.ktest_only.as_deref()
+    }
 }
 
 /// The cargo feature flags of a build of the components `names`: ktest's
@@ -1719,6 +1734,20 @@ fn opt_level_config_flags(args: &BuildArgs) -> Vec<String>
 mod tests
 {
     use super::*;
+
+    // Defect caught: a --ktest-bench-only build recorded the selection of
+    // --ktest-only, always none for it, so the record said the installed
+    // ktest runs every test and run --runs passed a bench-only image.
+    #[test]
+    fn a_bench_only_build_records_its_selection()
+    {
+        let mut args = build_args(BuildComponent::All, None);
+        assert_eq!(ktest_selection(&args), None);
+        args.ktest_bench_only = true;
+        assert_eq!(ktest_selection(&args), Some(sysroot::BENCH_KTEST));
+        let focused = build_args(BuildComponent::All, Some("ipc"));
+        assert_eq!(ktest_selection(&focused), Some("ipc"));
+    }
 
     /// A build of `component` with `--ktest-only` set to `ktest_only`, every
     /// other option at its default.

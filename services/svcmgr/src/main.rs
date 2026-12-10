@@ -1926,8 +1926,8 @@ pub(crate) fn substrate_alive(state: &SvcmgrState) -> bool
 /// Ask the shutdown actuator to power the system off: derive a SEND stamped
 /// with the badge of the `:auth` provided name its recipe declares
 /// (`shutdown_actuator = <name>`) from the actuator's own service endpoint,
-/// and call `pwrmgr_labels::SHUTDOWN`, the actuator's request label, through
-/// it. The registry is not consulted: its entry for the name may be another
+/// and call `pwrmgr_labels::SHUTDOWN`, the actuator's request label, with
+/// `SHUTDOWN_AFTER_FAILURE`, through it. The registry is not consulted: its entry for the name may be another
 /// publisher's. Called from [`route_death`] when a `system_critical` service
 /// dies unrecoverably.
 ///
@@ -2022,7 +2022,11 @@ fn initiate_graceful_shutdown(state: &mut SvcmgrState, ctx: &restart::RestartCtx
         return;
     };
 
-    let shutdown_msg = IpcMessage::new(ipc::pwrmgr_labels::SHUTDOWN);
+    // A shutdown svcmgr starts follows a failure: the actuator keeps logd's
+    // persistent store, so the next boot shows it.
+    let shutdown_msg = IpcMessage::builder(ipc::pwrmgr_labels::SHUTDOWN)
+        .word(0, ipc::pwrmgr_labels::SHUTDOWN_AFTER_FAILURE)
+        .build();
     // SAFETY: `ctx.ipc_buf` is the registered IPC buffer.
     let _ = unsafe { ipc::ipc_call(shutdown_cap, &shutdown_msg, ctx.ipc_buf) };
     // On the success path the actuator powers off and this never returns.

@@ -594,9 +594,8 @@ fn wedge_every_in_stop(
             let len = usize::try_from(halt_loop.end.saturating_sub(halt_loop.start))
                 .context("halt_loop's size")?;
             let code = stub.read_memory(halt_loop.start, len)?;
-            let at = find_halt(&code, halt, instruction_align(arch))
-                .context("no halt instruction in halt_loop")?;
             let spin = spin_instruction(arch);
+            let at = spin_patch_at(&code, halt, instruction_align(arch), spin)?;
             stub.expect_ok(
                 format!(
                     "M{:x},{:x}:{}",
@@ -611,6 +610,24 @@ fn wedge_every_in_stop(
         stub.expect_ok(format!("P{pc_reg:x}={}", le_hex(halt_loop.start)).as_bytes())?;
     }
     Ok(true)
+}
+
+/// The offset in `code`, `halt_loop`'s bytes, at which `spin` replaces its
+/// first `halt` instruction ([`find_halt`]); refused when there is none, or
+/// when the spin, longer than the halt on x86-64, would run past
+/// `halt_loop`'s end.
+fn spin_patch_at(code: &[u8], halt: &[u8], align: usize, spin: &[u8]) -> Result<usize>
+{
+    let at = find_halt(code, halt, align).context("no halt instruction in halt_loop")?;
+    if at.saturating_add(spin.len()) > code.len()
+    {
+        bail!(
+            "the spin's {} bytes at halt_loop's halt (offset {at}) would run past its {} bytes",
+            spin.len(),
+            code.len()
+        );
+    }
+    Ok(at)
 }
 
 /// The offset of the first `halt` instruction in `code` at an offset that is
@@ -1361,6 +1378,18 @@ terminal: READY for injection";
             Some(1)
         );
         assert!(spin_instruction(Arch::Riscv64).len() <= wfi.len());
+        // On x86-64 the spin covers the byte after `hlt`, which must lie in
+        // halt_loop.
+        let (hlt, jmp) = (
+            halt_instruction(Arch::X86_64),
+            spin_instruction(Arch::X86_64),
+        );
+        assert_eq!(
+            spin_patch_at(&[0x90, 0xF4, 0xEB, 0xFD], hlt, 1, jmp).unwrap(),
+            1
+        );
+        spin_patch_at(&[0x90, 0xF4], hlt, 1, jmp).unwrap_err();
+        spin_patch_at(&[0x90, 0x90], hlt, 1, jmp).unwrap_err();
         assert_eq!(bytes_hex(spin_instruction(Arch::Riscv64)), "6f000000");
         assert_eq!(bytes_hex(spin_instruction(Arch::X86_64)), "ebfe");
     }

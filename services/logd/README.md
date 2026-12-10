@@ -37,36 +37,31 @@ under its sender's name, the first after the restart included
   receives on it from one owner thread, spawned before the handover pull and receiving after it
   (see [`docs/ipc-interface.md`](docs/ipc-interface.md) § Owner thread).
 
-* **Driver-mediated serial writer.** logd emits received log lines
-  and its own diagnostics through the userspace serial driver
-  (`services/drivers/serial/`), resolved via devmgr's
-  `QUERY_DEVICE` on the `serial` class SEND and written with `SERIAL_WRITE_BYTES`. logd registers a
-  `WATCH_CLASS` watch on the class at start and resolves the driver then, on its main thread; it
-  resolves again, from that thread's wait-set loop, only when devmgr signals the watch: when
-  devmgr answers that the held driver's ordinal is withdrawn, logd resolves from the next ordinal
-  and deletes the replaced SEND, and it keeps a driver devmgr still serves. logd
-  holds no UART hardware authority. It cannot route its own
-  diagnostics through `seraph::log!` because it IS the log receiver;
-  the macro would self-IPC into the endpoint logd serves and
-  deadlock. For the same reason its panic / alloc-error / precondition
-  output routes to the serial driver through a
-  `std::os::seraph::set_panic_sink` sink rather than the log endpoint,
-  and logd deletes its procmgr-seeded `ProcessInfo.log_send_cap` at
+* **Driver-mediated serial writer.** logd emits received log lines and its own diagnostics through
+  the userspace serial driver (`services/drivers/serial/`), resolved via devmgr's `QUERY_DEVICE` on
+  the `serial` class SEND and written with `SERIAL_WRITE_BYTES`. logd registers a `WATCH_CLASS`
+  watch on the class at start and resolves the driver then, on its main thread; it resolves again,
+  from that thread's wait-set loop, only when devmgr signals the watch: when devmgr answers that the
+  held driver's ordinal is withdrawn, logd resolves from the next ordinal and deletes the replaced
+  SEND, and it keeps a driver devmgr still serves. logd holds no UART hardware authority. It cannot
+  route its own diagnostics through `seraph::log!` because it IS the log receiver; the macro would
+  self-IPC into the endpoint logd serves and deadlock. For the same reason its panic / alloc-error /
+  precondition output routes to the serial driver through a `std::os::seraph::set_panic_sink` sink
+  rather than the log endpoint, and logd deletes its procmgr-seeded `ProcessInfo.log_send_cap` at
   startup so no path can self-IPC. Each line reaches the driver through the serial sink, a cursor
-  into the history and one writer thread that writes from it, the only logd thread that waits on
-  the driver: no producer waits on a sink, and a log call returns once its line is retained, so a
-  driver that is stopped by a debugger or dead costs logd its writer and the entries the history
-  drops before the writer reaches them; a sink whose writer could not be spawned is written by the
-  thread that retains each line, and a stopped driver then costs every line up to `SINK_STALL_MS`
-  (see [`docs/ipc-interface.md`](docs/ipc-interface.md) § Output sinks). The panic sink calls the
-  driver directly, each call bounded by the same bound, and drops its output while no driver is
-  resolved. The emit path never calls devmgr: while devmgr serves no driver of a sink's class, the
-  history keeps the lines, and the sink writes them to the driver its class watch resolves next;
-  early-boot output is covered by init-logd's direct-UART fallback. logd retains its own
-  diagnostics in the history until init-logd, which writes the UART directly, has acknowledged the
-  handover release, so the two never write a line at
-  once (see [`docs/handover-protocol.md`](docs/handover-protocol.md) § Startup ordering). See
-  [docs/console-model.md](../../docs/console-model.md).
+  into the history and one writer thread that writes from it, the only logd thread that waits on the
+  driver: no producer waits on a sink, and a log call returns once its line is retained, so a driver
+  that is stopped by a debugger or dead costs logd its writer and the entries the history drops
+  before the writer reaches them; a sink whose writer could not be spawned is absent, writes nothing
+  and holds no sender, and logd logs the failure at warn (see
+  [`docs/ipc-interface.md`](docs/ipc-interface.md) § Output sinks). The panic sink calls the driver
+  directly, each call bounded by the same bound, and drops its output while no driver is resolved.
+  The emit path never calls devmgr: while devmgr serves no driver of a sink's class, the history
+  keeps the lines, and the sink writes them to the driver its class watch resolves next; early-boot
+  output is covered by init-logd's direct-UART fallback. logd retains its own diagnostics in the
+  history until init-logd, which writes the UART directly, has acknowledged the handover release, so
+  the two never write a line at once (see [`docs/handover-protocol.md`](docs/handover-protocol.md)
+  § Startup ordering). See [docs/console-model.md](../../docs/console-model.md).
 
 * **Driver-mediated framebuffer sink.** logd also writes the lines at or above the framebuffer
   sink's level to the framebuffer, resolved via
@@ -147,9 +142,9 @@ under its sender's name, the first after the restart included
   or that sink is stalled, unserved or off, and `FLUSH_PENDING` with a retry hint otherwise. It is
   served only on a SEND badged `LOG_FLUSH_AUTHORITY`, which svcmgr mints from its master-log source
   and publishes seed-only as `logd.flush`; pwrmgr and acpid wait on it before every power-off and
-  reset, with `ORDERLY` before one a request or the power button orders, which also clears the
-  persistent store, and pwrmgr with `RESUME` when such an end returns, which reopens it, and
-  crashd before it declines a fault (see
+  reset, with `ORDERLY` before a `SHUTDOWN` without `SHUTDOWN_AFTER_FAILURE`, a `REBOOT` or the
+  power button, which also clears the persistent store, and pwrmgr with `RESUME` when such an end
+  returns, which reopens it, and crashd before it declines a fault (see
   [`docs/ipc-interface.md`](docs/ipc-interface.md) § Flush barrier).
 
 * **Per-sender slot reclamation.** logd creates an `EventQueue` and

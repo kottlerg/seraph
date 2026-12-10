@@ -7,9 +7,10 @@
 //! partitions, an EFI System Partition (from sysroot/esp/), a Seraph root
 //! partition (from sysroot/), and a Seraph data partition (from
 //! sysroot/data/) that vfsd auto-mounts at /data, and a raw Seraph swap
-//! partition. `disk.img` carries all four, or all but the data partition,
-//! which then sits alone on a second image; the logical block size, 512 or
-//! 4096 bytes, is chosen per authoring. Every pack signs the sysroot for the
+//! partition. `disk.img` carries all four, or only the ESP and root, the data
+//! and swap partitions then sitting together on `disk-data.img`, which the
+//! storage statement staged on the root partition names; the logical block
+//! size, 512 or 4096 bytes, is chosen per authoring. Every pack signs the sysroot for the
 //! harness whose bundle it composes ([`crate::signing::sign_sysroot`]), then
 //! composes the ESP from the installed files ([`crate::esp::compose`]), then
 //! writes the images, then checks what it wrote ([`crate::image_check`]).

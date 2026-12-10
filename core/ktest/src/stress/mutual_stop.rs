@@ -10,23 +10,20 @@
 //!
 //! ## The hazard
 //!
-//! A stop of a thread running on another CPU commits `Stopped` under every
-//! CPU's scheduler lock and then drains it: the stopper spins, preemption
-//! disabled, until the target's CPU has descheduled it (at its next slice
-//! expiry, its preemption by an outranking thread at a return to user mode,
-//! or its own park or yield). Two threads stopping each other
-//! concurrently both commit, each while the other still runs its own stop,
-//! and each then drains the other. The drain used to watch the target alone,
-//! so each stopper, marked `Stopped` by the other, kept spinning for a target
-//! that was itself spinning: neither CPU ever descheduled anything, both
-//! wedged for good, and so did any thread whose restart then waited for one
-//! of them to leave its CPU. Each drain pass now also reads the stopper's own
-//! state under its `sched_lock`; a stopper that has itself been stopped
-//! deschedules in place and, once restarted, resumes the drain and returns
-//! once its target has left its CPU. Two threads stopping each other thus
-//! both end `Stopped`, restartable by a third
-//! (core/kernel/docs/thread-lifecycle-and-sleep.md § `sys_thread_stop`
-//! Cross-CPU Stop Protocol, step 4).
+//! A stop of a thread running on another CPU commits `Stopped` under the target's `sched_lock` and
+//! its resident CPU's lock and then drains it: the stopper spins, preemption disabled, until the
+//! target's CPU has descheduled it (at that CPU's next timer tick with preemption enabled, which
+//! deschedules a marked thread whatever its slice, at its preemption by an outranking thread at a
+//! return to user mode, or at its own park or yield). Two threads stopping each other concurrently
+//! both commit, each while the other still runs its own stop, and each then drains the other. The
+//! drain used to watch the target alone, so each stopper, marked `Stopped` by the other, kept
+//! spinning for a target that was itself spinning: neither CPU ever descheduled anything, both
+//! wedged for good, and so did any thread whose restart then waited for one of them to leave its
+//! CPU. Each drain pass now also reads the stopper's own state under its `sched_lock`; a stopper
+//! that has itself been stopped deschedules in place and, once restarted, resumes the drain and
+//! returns once its target has left its CPU. Two threads stopping each other thus both end
+//! `Stopped`, restartable by a third (core/kernel/docs/thread-lifecycle-and-sleep.md §
+//! `sys_thread_stop` Cross-CPU Stop Protocol, step 4).
 //!
 //! ## How this exercises it
 //!
@@ -125,8 +122,10 @@ const CONTROLLER_CPU: u32 = 0;
 const CHILD_CPUS: [u32; CHILDREN] = [1, 2];
 
 /// Bound on a round's wait for both children to count another loop, in
-/// microseconds. A child whose peer runs on marked `Stopped` waits for that
-/// peer's slice to expire, and the two may wait so in turn.
+/// microseconds. A child whose peer runs on marked `Stopped` waits for the
+/// next tick of the peer's CPU at which preemption is enabled, or, while the
+/// peer is inside its own preemption-disabled drain, for the drain's check of
+/// its own state, and the two may wait so in turn.
 const ROUND_WAIT_US: u64 = 50_000;
 
 /// Bound on each of a held round's waits, in microseconds: for both

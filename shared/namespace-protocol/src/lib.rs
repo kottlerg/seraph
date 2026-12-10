@@ -5,16 +5,13 @@
 
 //! Shared namespace-protocol implementation.
 //!
-//! This crate owns the security-relevant code path that every namespace
-//! server runs: IPC dispatch, name validation, rights composition,
-//! per-entry visibility filtering at `NS_LOOKUP` and `NS_READDIR`, and
-//! node-cap minting via `cap_derive_badge`. Storage backends — fatfs,
-//! future ext4, tmpfs, vfsd's synthetic root — implement
-//! [`NamespaceBackend`], own their own `ipc_recv` loop on their
-//! namespace endpoint, and route each `NS_*` request through
-//! [`dispatch_request`]. They do not re-implement namespace semantics
-//! or access checks. The model is documented in
-//! `docs/namespace-model.md`.
+//! This crate owns the security-relevant code path that every namespace server runs: IPC dispatch,
+//! name validation, rights composition, per-entry visibility filtering at `NS_LOOKUP` and
+//! `NS_READDIR`, and node-cap minting via `cap_derive_badge`. Storage backends — fatfs, future
+//! ext4, tmpfs, vfsd's synthetic root — implement [`NamespaceBackend`], run an `ipc::serve` receive
+//! loop on their namespace endpoint, and route each `NS_*` request through [`dispatch_request`],
+//! which leaves the reply for that loop's next receive to send. They do not re-implement namespace
+//! semantics or access checks. The model is documented in `docs/namespace-model.md`.
 
 #![cfg_attr(feature = "rustc-dep-of-std", feature(no_core))]
 #![cfg_attr(

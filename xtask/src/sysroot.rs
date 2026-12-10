@@ -133,12 +133,18 @@ impl ImageHarness
     }
 }
 
-/// The sysroot file that records the selection of the installed ktest, a
-/// focused build's comma-separated test-name prefixes
-/// ([`record_ktest_selection`]); absent when the installed ktest runs every
-/// test. A pack reads it into the image's record ([`record_image_harnesses`]),
-/// and a run reads only that record, since a build of ktest does not repack.
+/// The sysroot file that records the selection of the installed ktest, a focused build's
+/// comma-separated test-name prefixes, or [`BENCH_KTEST`] for a bench-only build
+/// ([`record_ktest_selection`]); absent when the installed ktest runs every test. A pack reads it
+/// into the image's record ([`record_image_harnesses`]), and a run reads only that record, since a
+/// build of ktest does not repack.
 pub const KTEST_SELECTION_FILE: &str = ".ktest-selection";
+
+/// The word the selection record and an image record's ktest line carry for
+/// a bench-only ktest (`cargo xtask build --ktest-bench-only`), which runs
+/// Tier 3 and Tier I alone, so that no run takes its pass marker for a full
+/// ktest's; no selection holds `-` ([`check_ktest_selection`]).
+pub const BENCH_KTEST: &str = "bench-only";
 
 /// Check a ktest selection (`cargo xtask build --ktest-only`): one or more
 /// comma-separated test-name prefixes, each non-empty and made of the
@@ -173,8 +179,8 @@ pub fn check_ktest_selection(selection: &str) -> std::result::Result<(), String>
 }
 
 /// Record `selection` as that of the ktest just installed in `sysroot`: the
-/// focused build's prefixes, or, with `None`, no record, for a ktest that
-/// runs every test.
+/// focused build's prefixes, [`BENCH_KTEST`] for a bench-only build, or, with
+/// `None`, no record, for a ktest that runs every test.
 ///
 /// # Errors
 ///
@@ -214,7 +220,11 @@ pub fn recorded_ktest_selection(sysroot: &Path) -> Result<Option<String>>
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
     let selection = text.trim();
-    check_ktest_selection(selection).map_err(|e| crate::error::err!("{}: {e}", path.display()))?;
+    if selection != BENCH_KTEST
+    {
+        check_ktest_selection(selection)
+            .map_err(|e| crate::error::err!("{}: {e}", path.display()))?;
+    }
     Ok(Some(selection.to_string()))
 }
 
@@ -338,6 +348,10 @@ fn recorded_image(ctx: &BuildContext) -> Result<(Vec<ImageHarness>, Option<Strin
             ),
             (ImageHarness::Ktest, Some(FULL_KTEST)) | (_, None) =>
             {}
+            (ImageHarness::Ktest, Some(BENCH_KTEST)) =>
+            {
+                selection = Some(BENCH_KTEST.to_string());
+            }
             (ImageHarness::Ktest, Some(focus)) =>
             {
                 check_ktest_selection(focus)
@@ -1068,6 +1082,24 @@ mod tests
         assert_eq!(
             recorded_image_harnesses(&ctx).unwrap(),
             [ImageHarness::Ktest]
+        );
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    // Defect caught: a bench-only ktest's image recorded as a full ktest's,
+    // so a run passes it on the full run's marker as if Tiers 1, 2 and S ran.
+    #[test]
+    fn a_bench_only_image_is_recorded_as_bench_only()
+    {
+        let (base, ctx) = ktest_image_then_build("image-bench", Some(BENCH_KTEST), None);
+        assert_eq!(
+            recorded_image_ktest_selection(&ctx).unwrap().as_deref(),
+            Some(BENCH_KTEST)
+        );
+        record_ktest_selection(&ctx.sysroot, Some(BENCH_KTEST)).unwrap();
+        assert_eq!(
+            recorded_ktest_selection(&ctx.sysroot).unwrap().as_deref(),
+            Some(BENCH_KTEST)
         );
         fs::remove_dir_all(&base).unwrap();
     }

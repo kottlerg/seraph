@@ -23,14 +23,40 @@
 
 /// Power off the platform.
 ///
-/// Wire format: empty body. The handler verifies the caller's badge
-/// carries [`SHUTDOWN_AUTHORITY`] and replies
-/// [`pwrmgr_errors::UNAUTHORIZED`] otherwise. On the success path the
-/// platform powers off and no reply is delivered (QEMU exits the
-/// process). A reply arrives only on a rejection, when pwrmgr has no
+/// Wire format: `data[0]` the request's flags, 0 or
+/// [`SHUTDOWN_AFTER_FAILURE`]; an empty body is 0. The handler verifies the
+/// caller's badge carries [`SHUTDOWN_AUTHORITY`] and replies
+/// [`pwrmgr_errors::UNAUTHORIZED`] otherwise, and replies
+/// [`pwrmgr_errors::INVALID_REQUEST`] to a flag it does not know. On the
+/// success path the platform powers off and no reply is delivered (QEMU exits
+/// the process). A reply arrives only on a rejection, when pwrmgr has no
 /// actuator, or when the platform call fails (see
 /// [`pwrmgr_errors::INVALID_REQUEST`]).
 pub const SHUTDOWN: u64 = 1;
+/// [`SHUTDOWN`]'s `data[0]` flag: the power-off follows a failure (svcmgr's
+/// graceful shutdown after a `system_critical` service died unrecoverably),
+/// not a request to end the system in order. pwrmgr's log flush is then a
+/// plain barrier, so logd keeps its persistent store and the next boot shows
+/// the failure, and acpid is told the end is abrupt. It needs no authority
+/// beyond [`SHUTDOWN_AUTHORITY`]: a holder can already end the system, and
+/// the flag only keeps more of its record.
+pub const SHUTDOWN_AFTER_FAILURE: u64 = 1;
+
+/// The log flush, and with it the kind of end, of a [`SHUTDOWN`] whose
+/// `data[0]` is `flags`: an orderly end with none, a plain barrier with
+/// [`SHUTDOWN_AFTER_FAILURE`]. `None` for any other flag, which pwrmgr
+/// refuses rather than read as an orderly end.
+#[must_use]
+pub const fn shutdown_flush(flags: u64) -> core::option::Option<crate::log_flush::Flush>
+{
+    use core::option::Option::{None, Some};
+    match flags
+    {
+        0 => Some(crate::log_flush::Flush::OrderlyEnd),
+        SHUTDOWN_AFTER_FAILURE => Some(crate::log_flush::Flush::Barrier),
+        _ => None,
+    }
+}
 /// Cold reboot the platform.
 ///
 /// Same authorization gate as [`SHUTDOWN`]. On the success path the
@@ -69,3 +95,24 @@ const _: () = core::assert!(
 /// [`SHUTDOWN`] and [`REBOOT`]. Without it the handler replies
 /// [`pwrmgr_errors::UNAUTHORIZED`].
 pub const SHUTDOWN_AUTHORITY: u64 = 1u64 << 63;
+
+#[cfg(test)]
+mod tests
+{
+    use crate::log_flush::Flush;
+
+    // Defect caught: svcmgr's shutdown after a system_critical death ended the
+    // log as an orderly end, so logd cleared its persistent store and the next
+    // boot showed none of the failure; and an unknown flag read as orderly.
+    #[test]
+    fn a_shutdown_after_a_failure_keeps_the_persistent_store()
+    {
+        assert_eq!(super::shutdown_flush(0), Some(Flush::OrderlyEnd));
+        assert_eq!(
+            super::shutdown_flush(super::SHUTDOWN_AFTER_FAILURE),
+            Some(Flush::Barrier)
+        );
+        assert_eq!(super::shutdown_flush(2), None);
+        assert_eq!(super::shutdown_flush(u64::MAX), None);
+    }
+}

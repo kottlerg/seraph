@@ -26,7 +26,8 @@
 //! ([`config_refusal`]). An image whose ktest a focused build made, as
 //! its pack recorded it (`crate::sysroot::recorded_image_ktest_selection`),
 //! runs only with `--ktest-only-ok`, and then passes on the focused run's
-//! marker ([`check_focus`]).
+//! marker; an image of a bench-only ktest runs only as a measurement, under
+//! `--icount` or `--timing` ([`check_focus`]).
 
 use std::fs::{File, OpenOptions};
 use std::io::Read;
@@ -168,7 +169,12 @@ pub fn run(ctx: &BuildContext, args: &RunArgs, runs: u32) -> Result<()>
     {
         KtestFocus::Full
     };
-    let focus = check_focus(image_selection(&harnesses, recorded.as_deref()), accepted)?;
+    let measuring = args.launch.icount || args.host.timing;
+    let focus = check_focus(
+        image_selection(&harnesses, recorded.as_deref()),
+        accepted,
+        measuring,
+    )?;
     let markers = Markers::for_image(args, &harnesses, focus)?;
     let interrupt_remapping = InterruptRemapping::for_image(&harnesses);
     // Held until the command returns, after the last wave's QEMUs have
@@ -675,11 +681,27 @@ fn check_stub_image(debug_target: Option<&str>, harnesses: &[ImageHarness]) -> R
 /// The focus of the image's ktest, refused unless it is the one the run
 /// accepts: an image of a focused ktest (`selection`) is no validation boot,
 /// so a run takes one only with `--ktest-only-ok`, and `--ktest-only-ok` on
-/// any other image is refused.
-fn check_focus(selection: Option<&str>, accepted: KtestFocus) -> Result<KtestFocus>
+/// any other image is refused. An image of a bench-only ktest
+/// ([`crate::sysroot::BENCH_KTEST`]) runs Tier 3 and Tier I alone and prints
+/// the full run's marker, so a run takes it only when `measuring` (under
+/// `--icount` or `--timing`), and never as a validation boot.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "`measuring` is whether the run measures (`--icount` or `--timing`), the one fact the \
+              bench-only arm reads"
+)]
+fn check_focus(selection: Option<&str>, accepted: KtestFocus, measuring: bool)
+-> Result<KtestFocus>
 {
     match (selection, accepted)
     {
+        (Some(crate::sysroot::BENCH_KTEST), KtestFocus::Full) if measuring => Ok(KtestFocus::Full),
+        (Some(crate::sysroot::BENCH_KTEST), _) => bail!(
+            "the image boots a bench-only ktest (`cargo xtask build --ktest-bench-only`), which \
+             runs Tier 3 and Tier I alone: a run boots it only to measure, under --icount or \
+             --timing, and without --ktest-only-ok; for a validation boot rebuild ktest without \
+             --ktest-bench-only and repack"
+        ),
         (None, KtestFocus::Full) => Ok(KtestFocus::Full),
         (Some(_), KtestFocus::Selected) => Ok(KtestFocus::Selected),
         (Some(selection), KtestFocus::Full) => bail!(
@@ -2656,14 +2678,14 @@ mod tests
             None
         );
 
-        let refused = check_focus(focused, KtestFocus::Full)
+        let refused = check_focus(focused, KtestFocus::Full, false)
             .unwrap_err()
             .to_string();
         assert!(
             refused.contains("--ktest-only-ok") && refused.contains("stress::stop_"),
             "{refused}"
         );
-        let unfocused = check_focus(None, KtestFocus::Selected)
+        let unfocused = check_focus(None, KtestFocus::Selected, false)
             .unwrap_err()
             .to_string();
         assert!(
@@ -2671,11 +2693,28 @@ mod tests
             "{unfocused}"
         );
         assert_eq!(
-            check_focus(None, KtestFocus::Full).unwrap(),
+            check_focus(None, KtestFocus::Full, false).unwrap(),
             KtestFocus::Full
         );
-        let focus = check_focus(focused, KtestFocus::Selected).unwrap();
+        let focus = check_focus(focused, KtestFocus::Selected, false).unwrap();
         assert_eq!(focus, KtestFocus::Selected);
+        // A bench-only ktest's image runs only to measure, on the full marker.
+        let bench = image_selection(&ktest, Some(crate::sysroot::BENCH_KTEST));
+        assert_eq!(
+            check_focus(bench, KtestFocus::Full, true).unwrap(),
+            KtestFocus::Full
+        );
+        for (accepted, measuring) in [
+            (KtestFocus::Full, false),
+            (KtestFocus::Selected, true),
+            (KtestFocus::Selected, false),
+        ]
+        {
+            let refused = check_focus(bench, accepted, measuring)
+                .unwrap_err()
+                .to_string();
+            assert!(refused.contains("bench-only"), "{refused}");
+        }
 
         let markers = Markers {
             pass: Regex::new(&default_pass(&ktest, focus).unwrap()).unwrap(),

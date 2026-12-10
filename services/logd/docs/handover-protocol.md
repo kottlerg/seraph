@@ -156,16 +156,20 @@ host-tested):
 |---|---|
 | `QUERY_SLOTS`, `QUERY_HISTORY`, `LOG_SUBSCRIBE` | `QUERY_DENIED` on a badge without `LOG_QUERY_AUTHORITY` or `LOG_FOLLOW_AUTHORITY`, `QUERY_VERSION_MISMATCH` for another version, otherwise `QUERY_STALE` |
 | `SINK_LIST`, `SINK_SET` | `QUERY_DENIED` on a badge without `LOG_CONTROL_AUTHORITY`, `QUERY_VERSION_MISMATCH` for another version, otherwise `QUERY_STALE` |
-| `LOG_FLUSH` | `FLUSH_DENIED` on a badge without `LOG_FLUSH_AUTHORITY`, `FLUSH_VERSION_MISMATCH` or `FLUSH_INVALID` for a request logd would refuse so, otherwise `FLUSHED` |
+| `LOG_FLUSH` | `FLUSH_DENIED` on a badge without `LOG_FLUSH_AUTHORITY`, `FLUSH_VERSION_MISMATCH` or `FLUSH_INVALID` for a request logd would refuse so, otherwise `FLUSHED` before real-logd's first `HANDOVER_PULL` or `HANDOVER_RELEASE`, and `FLUSH_PENDING` (token 0, which asks the client for a new flush, and a 10 ms retry hint) from then on |
 | `HANDOVER_PULL`, `HANDOVER_RELEASE` on a log sender's SEND | `HANDOVER_REFUSED` |
 | `GET_LOG_CAP`, and a label no protocol defines | the empty reply, which carries no capability |
 
 `QUERY_STALE` is the answer a follower already reads as the end of the logd instance it reached
 ([ipc-interface.md](ipc-interface.md) § Subscriptions): it subscribes again, and reaches logd once
-the handover is done. `FLUSHED` holds for init-logd, which writes each line it takes to the UART
-before it answers its sender. init-logd keeps no capability a message moves, a `LOG_SUBSCRIBE`'s
-signal among them: it deletes each, so a sender that asks again does not fill init's CSpace and the
-receive reserve init-logd receives into.
+the handover is done. `FLUSHED` holds for init-logd before the drain begins: it writes each line it
+takes to the UART before it answers its sender, and holds no persistent store. Once the drain has
+begun, real-logd may have opened its sinks and its persistent store, which only it clears at an
+orderly end or reopens at a resume, so init-logd defers every flush to it: the client asks again
+after the hint, for a new flush, until real-logd's owner thread takes the call and marks the token
+itself. init-logd keeps no capability a
+message moves, a `LOG_SUBSCRIBE`'s signal among them: it deletes each, so a sender that asks again
+does not fill init's CSpace and the receive reserve init-logd receives into.
 
 ## Chunk kinds
 

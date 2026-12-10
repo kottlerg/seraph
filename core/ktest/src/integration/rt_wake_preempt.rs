@@ -39,8 +39,12 @@
 //! leaves the wake to the slice expiry can take a short sample there. Past
 //! [`crate::UNSCALED_CPUS`] the case therefore judges only the rounds in
 //! phase, whose wake came within [`IN_PHASE_GAP_US`] of the waiter's run in
-//! the round before: the minimum latency among them must stay within the
-//! bound. One in-phase wake the host did not delay shows the IPI preempting in
+//! the round before and found the waiter blocked, as the round before's wake
+//! did (the waiter records the time before each wait): the minimum latency
+//! among them must stay within the bound. A waiter the host held off between
+//! its acknowledgement and its next wait takes the next wake as pending, at
+//! once, and leaves the spinner's slice where the hold put it, so neither
+//! that round nor the next is in phase. One in-phase wake the host did not delay shows the IPI preempting in
 //! time, and a kernel that leaves an in-phase wake to the slice expiry waits
 //! well past the bound. A boot with no round in phase logs it and is not
 //! judged: the host held CPU 0 off at every round.
@@ -122,8 +126,13 @@ static WOKE_AT_US: AtomicU64 = AtomicU64::new(0);
 static LATENCY_US: [AtomicU64; SAMPLES] = [const { AtomicU64::new(0) }; SAMPLES];
 
 /// Each cross-CPU round's gap (µs) from the waiter's run in the round before
-/// to the round's wake, `u64::MAX` for the first round.
+/// to the round's wake; `u64::MAX` for the first round, and for a round
+/// whose wake, or the wake of the round before, did not find the waiter
+/// blocked ([`BLOCKED_AT_US`]).
 static GAP_US: [AtomicU64; SAMPLES] = [const { AtomicU64::new(0) }; SAMPLES];
+
+/// `ElapsedUs` just before the cross-CPU waiter's wait of each round.
+static BLOCKED_AT_US: [AtomicU64; SAMPLES] = [const { AtomicU64::new(0) }; SAMPLES];
 
 /// The caps a child holds, in its own `CSpace`; a zero slot is unused.
 #[derive(Clone, Copy)]
@@ -197,13 +206,20 @@ extern "C" fn spinner(arg: u64) -> !
     thread_exit();
 }
 
-/// Cross-CPU waiter: for each wake, record `ElapsedUs` and acknowledge.
+/// Cross-CPU waiter: for each round, record `ElapsedUs` before its wait
+/// and again at its wake, and acknowledge.
 extern "C" fn cross_cpu_waiter(arg: u64) -> !
 {
     // SAFETY: arg is this child's ARGS entry, published before its start.
     let a: Args = unsafe { spawn::child_args(arg) };
-    for _ in 0..SAMPLES
+    for blocked_at in &BLOCKED_AT_US
     {
+        let Ok(now) = system_info(SystemInfoType::ElapsedUs as u64)
+        else
+        {
+            break;
+        };
+        blocked_at.store(now, Ordering::Release);
         if notification_wait(a.wake).is_err()
         {
             break;
@@ -230,7 +246,9 @@ extern "C" fn cross_cpu_waker(arg: u64) -> !
     let mut outcome = MEASURED;
     // The first round follows no run of the waiter: its gap is unknown.
     let mut woke_before = None;
-    for (slot, gap) in LATENCY_US.iter().zip(&GAP_US)
+    // Whether the round before's wake found the waiter blocked.
+    let mut blocked_before = false;
+    for ((slot, gap), blocked_at) in LATENCY_US.iter().zip(&GAP_US).zip(&BLOCKED_AT_US)
     {
         // A tick's sleep: the waiter has blocked again and the spinner runs.
         let sent_at = thread_sleep(1)
@@ -247,11 +265,19 @@ extern "C" fn cross_cpu_waker(arg: u64) -> !
         };
         let woke_at = WOKE_AT_US.load(Ordering::Acquire);
         slot.store(woke_at.saturating_sub(sent_at), Ordering::Relaxed);
+        // The waiter recorded the round's block before its wait, so before
+        // the acknowledgement: a block after the wake was sent means the
+        // waiter took a wake pending since before it blocked, with the
+        // spinner's slice left where the host's hold put it.
+        let blocked = blocked_at.load(Ordering::Acquire) <= sent_at;
         gap.store(
-            woke_before.map_or(u64::MAX, |before| sent_at.saturating_sub(before)),
+            woke_before
+                .filter(|_| blocked && blocked_before)
+                .map_or(u64::MAX, |before| sent_at.saturating_sub(before)),
             Ordering::Relaxed,
         );
         woke_before = Some(woke_at);
+        blocked_before = blocked;
     }
     notification_send(a.done, outcome).ok();
     thread_exit();

@@ -292,8 +292,11 @@ consecutive, so memmgr's window grows along them and one fault backs several
 ([memmgr Memory Pool § Demand faults](../../memmgr/docs/memory-pool.md#demand-faults)). `paired`
 places them in pairs with a chunk left out after each pair, a slice of 3 chunks per pair: the first
 of a pair has no backed neighbour and the second only the first's 16 pages below it, so each store
-is one fault that backs its own chunk, and the region never turns sparse. Once registered the
-process writes `r`, then serves one byte of stdin at a time:
+is one fault that backs its own chunk, and the region never turns sparse. That holds for at most 8
+threads, since memmgr turns a region sparse after 8 faults in a row with no backed neighbour
+(`SPARSE_SCORE`), and up to one per thread come in a row: `paired` with more threads exits 2, as
+an argument that does not parse does. Once registered the process writes `r`, then serves one byte
+of stdin at a time:
 
 | Byte | Action | Answer |
 |---|---|---|
@@ -801,7 +804,7 @@ for the exit status. A pinned run's panic message names its mode with ` (pinned)
   [Process Lifecycle § Exit reason](../../../docs/process-lifecycle.md#exit-reason) (otherwise
   `death reason is not a fault class`), so a Fault or Killed reason passes. Before these, no
   stdout line starts with `layout:` (otherwise `no mapped memory directly below the guard`),
-  which only `bigframe`, `splitframe` and `span` print.
+  which only `bigframe`, `splitframe`, `span` and `eager-bigframe` print.
 
 After the eleven runs the phase returns, and svctest's runner logs `phase=threadstack passed`.
 

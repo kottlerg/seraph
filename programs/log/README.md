@@ -59,7 +59,10 @@ do not change what `log` writes. A line ends with `\n`.
 `QUERY_SLOTS` at start, again for a serial it has not seen or whose name generation is below the
 entry's, and writes a serial logd no longer holds as the unnamed sender `[?]`
 ([sinks.md](../../services/logd/docs/sinks.md) § External sinks). `-n` walks the history newest
-first and stops once it holds the count; without `-n` the walk is oldest first.
+first and stops once it holds the count; without `-n` the walk is oldest first. Without `-f`, `log`
+subscribes before it reads, so a logd that restarts during the read ends it with `logd restarted`
+rather than mixing the new instance's entries in; with no free subscription it says so on stderr and
+reads unchecked.
 
 | Exit | Meaning |
 |---|---|

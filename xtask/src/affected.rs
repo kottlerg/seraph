@@ -385,11 +385,14 @@ fn relative(root: &str, path: &str) -> Option<String>
 }
 
 /// Each tracked Rust source that names a file it reads, with that file,
-/// both relative to the root.
+/// both relative to the root: `git grep` finds the sources that may, and
+/// each one's reads are taken from its tokens ([`crate::embeds::read_by`]),
+/// so a macro's argument that rustfmt moved to a later line is one and a
+/// mention in a comment is none.
 fn source_reads(root: &Path) -> Result<Vec<(String, String)>>
 {
     let output = Command::new("git")
-        .args(["grep", "-n", "-E", READ_PATTERN, "--", "*.rs"])
+        .args(["grep", "-l", "-E", READ_PATTERN, "--", "*.rs"])
         .current_dir(root)
         .output()
         .context("failed to launch git grep")?;
@@ -403,20 +406,26 @@ fn source_reads(root: &Path) -> Result<Vec<(String, String)>>
             String::from_utf8_lossy(&output.stderr).trim()
         ),
     };
-    Ok(hits.lines().filter_map(read_of).collect())
+    let mut out = Vec::new();
+    for source in hits.lines()
+    {
+        let path = root.join(source);
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        out.extend(reads_of(source, &text));
+    }
+    Ok(out)
 }
 
-/// The source and the file read of one `git grep -n` hit
-/// (`<source>:<line>:<text>`), the file resolved against the source's
-/// directory as `include!` and an outer `#[path]` resolve it; `None` when
-/// the hit names no string literal, or one that leaves the repository.
-fn read_of(hit: &str) -> Option<(String, String)>
+/// The source and each file it reads, of `text`, the source at the
+/// repository path `source`, each file resolved against the source's
+/// directory as `include!` and an outer `#[path]` resolve it.
+fn reads_of(source: &str, text: &str) -> Vec<(String, String)>
 {
-    let (source, rest) = hit.split_once(':')?;
-    let (_, text) = rest.split_once(':')?;
-    let literal = text.split_once('"')?.1.split_once('"')?.0;
-    let read = crate::embeds::resolve(source, literal)?;
-    Some((source.to_owned(), read))
+    crate::embeds::read_by(source, text)
+        .into_iter()
+        .map(|read| (source.to_owned(), read))
+        .collect()
 }
 
 /// Run `git` with `args` in `root` and return its output; fails on a
@@ -620,26 +629,50 @@ mod tests
     fn a_read_resolves_against_its_sources_directory()
     {
         assert_eq!(
-            read_of(r#"shared/policy/src/lib.rs:217:    include_str!("../../../rootfs/x.conf");"#),
-            Some((
+            reads_of(
+                "shared/policy/src/lib.rs",
+                r#"    include_str!("../../../rootfs/x.conf");"#
+            ),
+            [(
                 "shared/policy/src/lib.rs".to_owned(),
                 "rootfs/x.conf".to_owned()
-            ))
+            )]
         );
         assert_eq!(
-            read_of(r#"core/kernel/src/arch/mod.rs:13:#[path = "x86_64/mod.rs"]"#),
-            Some((
+            reads_of(
+                "core/kernel/src/arch/mod.rs",
+                r#"#[path = "x86_64/mod.rs"]"#
+            ),
+            [(
                 "core/kernel/src/arch/mod.rs".to_owned(),
                 "core/kernel/src/arch/x86_64/mod.rs".to_owned()
-            ))
+            )]
         );
         // A mention with no string literal, or one that leaves the
         // repository, names no file.
         assert_eq!(
-            read_of("a/src/lib.rs:3://! uses include_str! for its table"),
-            None
+            reads_of("a/src/lib.rs", "//! uses include_str! for its table"),
+            Vec::<(String, String)>::new()
         );
-        assert_eq!(read_of(r#"a.rs:1:include_str!("../../x")"#), None);
+        assert_eq!(
+            reads_of("a.rs", r#"include_str!("../../x")"#),
+            Vec::<(String, String)>::new()
+        );
+    }
+
+    // Defect caught: a read whose literal rustfmt moved to the line after
+    // the macro's name dropped, so the file it embeds or includes leaves the
+    // crate's inputs (Kani's key and selection, the cells' fuzz selection).
+    #[test]
+    fn a_read_whose_literal_starts_on_a_later_line_is_one()
+    {
+        let text = "let x = foo(\n    bar,\n    include_str!(\n        \"../x.conf\"\n    ),\n);\n\
+                    include!(\n    \"gen.rs\"\n);\n#[path =\n    \"y/mod.rs\"]\nmod y;\n";
+        let reads: Vec<String> = reads_of("a/src/lib.rs", text)
+            .into_iter()
+            .map(|(_, read)| read)
+            .collect();
+        assert_eq!(reads, ["a/x.conf", "a/src/gen.rs", "a/src/y/mod.rs"]);
     }
 
     // Defect caught: a branch behind its base charged the base's later

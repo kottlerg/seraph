@@ -391,10 +391,13 @@ draws where a fresh draw runs two every time.
 Interrupts are disabled for the whole draw, from before the CPU index is read to
 after the generator's last access (a reseed's pool lock restores the disabled
 state it saved), which pins the CPU and keeps every maskable interrupt out of the
-draw, and with it any other draw on that CPU. The non-maskable entries (NMI, `#DF`
-and `#MC` on x86-64; riscv64 S-mode takes none) go to the fatal path and draw
-nothing, and an exception raised inside a draw is a kernel-mode one, fatal too. So
-two draws on one CPU never overlap, and no byte is served twice. A draw MUST NOT
+draw, and with it any other draw on that CPU. The x86-64 NMI and the riscv64 SBI
+SSE PMU-overflow event can interrupt a draw and return: they run the hardlockup
+and backtrace handlers, which draw nothing and touch no generator or jitter state.
+`#DF` and `#MC`, and an NMI with no known source, take the fatal path, and an
+exception raised inside a draw is a kernel-mode one, fatal too. So, since no
+handler that resumes a draw draws itself, two draws on one CPU never overlap, and
+no byte is served twice. A draw MUST NOT
 be made from interrupt context (it takes non-reentrant per-CPU state) or before
 the pool is seeded.
 

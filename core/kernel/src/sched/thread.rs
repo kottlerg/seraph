@@ -356,10 +356,10 @@ pub struct EnqueueBreadcrumb
 ///
 /// Every increment of a link's counter holds the thread's `sched_lock`
 /// ([`Self::count`]), so each has one writer at a time and a load and a store
-/// make the increment. The two counters of the synchronous wake rule
-/// (`sync_wakes`, `sync_local`) are counted where the rule decides, which
-/// holds no lock of the thread, so each increment is one `Relaxed` atomic
-/// add. A reader takes no lock and reads each counter `Relaxed`, a snapshot.
+/// make the increment. The two counters of the synchronous wake
+/// (`sync_wakes`, `sync_local`) are counted where the pass or the rule
+/// decides, which holds no lock of the thread, so each increment is one
+/// `Relaxed` atomic add. A reader takes no lock and reads each counter `Relaxed`, a snapshot.
 /// Each counter is free-running and wraps.
 pub struct PlacementCounts
 {
@@ -371,11 +371,11 @@ pub struct PlacementCounts
     pub wake_moves: core::sync::atomic::AtomicU32,
     /// Load-balancer pulls and RT pushes that moved the thread to another CPU.
     pub pulls: core::sync::atomic::AtomicU32,
-    /// Wakes with the synchronous hint whose placement reached the synchronous
-    /// wake rule: the thread had no hard affinity and no context save in
-    /// flight.
+    /// Wakes with the synchronous hint that the pass placed on the waker's
+    /// CPU, or whose placement reached the synchronous wake rule: the thread
+    /// had no hard affinity and no context save in flight.
     pub sync_wakes: core::sync::atomic::AtomicU32,
-    /// Of those, the wakes the rule placed on the waker's CPU.
+    /// Of those, the wakes the pass or the rule placed on the waker's CPU.
     pub sync_local: core::sync::atomic::AtomicU32,
     /// Of the pulls, those that took the thread out of its source CPU's front
     /// segment while a scan for that puller skips the segment: none, unless

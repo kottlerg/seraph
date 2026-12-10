@@ -56,11 +56,12 @@ pub const FILE_BYTES_MAX: u64 = 16 * 1024 * 1024;
 const OWN_NAME: &[u8] = b"logdisk";
 
 /// The sink's settings before its recipe's entry: every entry, `relayed`
-/// ones included, in the console format with every field and the wall
+/// and `previous` ones included, in the console format with every field and the wall
 /// time; `skip`, with no backlog and no colour, which the sink does not
 /// take from its recipe.
 const DEFAULTS: &str = "level=debug,format=console,fields=time:host:level:name:procid:msg,\
-                        time=wall,relayed=yes,facility=3,pace=skip,backlog=0,colour=no";
+                        time=wall,relayed=yes,previous=yes,facility=3,pace=skip,\
+                        backlog=0,colour=no";
 
 /// The keys of logd's sink settings the disk sink does not take: an
 /// external sink is always `skip` and starts from the oldest entry, and a
@@ -483,8 +484,9 @@ impl Render
 /// The sink: what it renders a page of the walk into, and the entries it
 /// has not written and not yet reported. A count of missing entries, from
 /// the gaps the walk finds and from a page whose write failed, is written
-/// as one drop line, `disk: <n> lines dropped`, before the next entry the
-/// sink shows (services/logd/docs/sinks.md § Drops), at that entry's time.
+/// as one drop line, `disk: <n> lines dropped`, before the next entry of
+/// this boot the sink shows (services/logd/docs/sinks.md § Drops), at that
+/// entry's time.
 pub struct Sink<O>
 {
     pub render: Render,
@@ -634,7 +636,7 @@ mod tests
     use ipc::stream_labels::{LEVEL_INFO, LEVEL_WARN};
     use log_follow::fake::{Logd, kept_at, table};
     use log_follow::{Slots, read_up};
-    use logd_codec::settings::{Fields, Relayed, Time};
+    use logd_codec::settings::{Fields, Previous, Relayed, Time};
 
     use super::*;
 
@@ -673,6 +675,7 @@ mod tests
         assert_eq!(defaults.format, Format::Console);
         assert_eq!(defaults.time, Time::Wall);
         assert_eq!(defaults.relayed, Relayed::Show);
+        assert_eq!(defaults.previous, Previous::Show);
         assert_eq!(defaults.facility, 3);
         let all = settings(Some("fields=time:host:level:name:procid:msg"))
             .unwrap()

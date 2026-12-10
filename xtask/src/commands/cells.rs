@@ -336,7 +336,7 @@ fn master_runs(root: &Path) -> Result<json::Value>
             "--limit",
             &limit,
             "--json",
-            "headSha,status,conclusion",
+            "headSha,status,conclusion,attempt",
         ],
     )?;
     if !matches!(runs, json::Value::Array(_))
@@ -352,16 +352,19 @@ enum RunState
 {
     /// It concluded `success`.
     Passed,
-    /// It has not finished.
+    /// Its first attempt has not finished.
     Running,
-    /// It failed, was cancelled or was skipped: it proved nothing.
+    /// It failed, was cancelled or was skipped, or a re-run of it has not
+    /// finished: it proved nothing yet.
     Unproven,
     /// The commit has no run.
     None,
 }
 
 /// The state of the newest run of `commit` in `runs` (`gh run list`'s list,
-/// newest first).
+/// newest first). A re-run in progress (`attempt` above 1) follows an
+/// attempt that concluded, most often without succeeding, so it counts as
+/// unproven until it concludes: its commit's change stays owed meanwhile.
 fn run_state(runs: &[json::Value], commit: &str) -> RunState
 {
     let Some(run) = runs
@@ -373,7 +376,18 @@ fn run_state(runs: &[json::Value], commit: &str) -> RunState
     };
     if run.get("status").and_then(json::Value::as_str) != Some("completed")
     {
-        RunState::Running
+        if run
+            .get("attempt")
+            .and_then(json::Value::as_u64)
+            .unwrap_or(1)
+            > 1
+        {
+            RunState::Unproven
+        }
+        else
+        {
+            RunState::Running
+        }
     }
     else if run.get("conclusion").and_then(json::Value::as_str) == Some("success")
     {
@@ -968,6 +982,24 @@ mod tests
             )
             .map(String::as_str),
             Some("c2")
+        );
+    }
+
+    // Defect caught: a re-run of a red master commit read as running, so a
+    // pull request selected during the re-run takes that commit as its base
+    // and is not charged the change the failed attempt left unproven.
+    #[test]
+    fn a_re_running_master_commit_is_no_base_until_it_concludes()
+    {
+        let runs = json::parse(
+            r#"[{"headSha":"c2","status":"in_progress","conclusion":"","attempt":2},
+                {"headSha":"c1","status":"completed","conclusion":"success","attempt":1}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            base_commit(&history(&["c2", "c1"]), &runs, Proving::PassedOrRunning)
+                .map(String::as_str),
+            Some("c1")
         );
     }
 

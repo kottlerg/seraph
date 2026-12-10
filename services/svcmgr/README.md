@@ -191,7 +191,8 @@ svcmgr/
   SEND from the shutdown actuator's own service endpoint, stamped with the
   badge of the `:auth` name its recipe declares
   ([`shutdown_actuator`](docs/service-definitions.md#shutdown_actuator)), and
-  issue `pwrmgr_labels::SHUTDOWN` through it
+  issue `pwrmgr_labels::SHUTDOWN` with `SHUTDOWN_AFTER_FAILURE` through it, so the
+  actuator keeps logd's persistent store for the next boot
   ([docs/restart-protocol.md](docs/restart-protocol.md) § Decision tree).
 
 ---

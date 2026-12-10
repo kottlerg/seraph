@@ -1131,7 +1131,10 @@ upcall that the first three rows admit.
    - refuse a `Created` or `Exited` target, or one with no `FAULT_CLASS_UPCALL` binding
      (`InvalidState`), and one with an upcall pending (`QueueFull`);
    - otherwise write `upcall_cookie` and `upcall_any_instruction`, then set `upcall_pending`;
-   - read `upcall_masked`.
+   - read `upcall_masked`, and read `state` and `resident_cpu`;
+   - for a `Running`, unmasked target, post `UPCALL_ANY` (with `UPCALL_ANY_INSTRUCTION`) or
+     `UPCALL_SYSCALL` to `resident_cpu`'s return-work word (`percpu::post_return_work_to`). A
+     target not `Running` gets the bit from its dispatch (`sched::mark_dispatched`).
 
    A masked target ends the post here.
 2. **Cancel.** `cancel_for_upcall(target)` runs `cancel_ipc_block`'s cancel once, with two
@@ -1154,10 +1157,12 @@ upcall that the first three rows admit.
    makes the thread `Ready` and clears `wake_in_flight`. The resumed syscall consumes the
    `INTERRUPTED` stamp and returns `Interrupted`, and `finish_syscall` delivers the upcall
    (`ipc::upcall::deliver_at_syscall`).
-4. **Prod.** With no claim won and `UPCALL_ANY_INSTRUCTION` set, the post scans the CPUs for one
-   whose `current` is the target, under each CPU's lock, and prods it if it is not this CPU
-   (`prod_remote_cpu`). The forced interrupt's return to user mode delivers the upcall
-   (`ipc::upcall::deliver_at_interrupt`). A thread blocked in a call is current on no CPU, and is
+4. **Prod.** With no claim won and `UPCALL_ANY_INSTRUCTION` set, the post prods the
+   `resident_cpu` it read under the target's `sched_lock` in step 1, if the target was `Running`
+   there and that is not this CPU (`prod_remote_cpu`); no CPU is scanned. The forced interrupt's
+   return to user mode delivers the upcall (`ipc::upcall::deliver_at_interrupt`) because the
+   `UPCALL_ANY` bit is set ([scheduling-internals.md](scheduling-internals.md#return-work)
+   § Return Work, rule 5). A thread blocked in a call is current on no CPU, and is
    not prodded.
 
 **Call side.** A call's send park and reply park both commit with an upcall pending (Park side),

@@ -381,8 +381,9 @@ pub fn observer_release_held_probe_is_inconclusive(ctx: &TestContext) -> TestRes
     {
         return Ok(());
     }
-    latency::hold_next_inside_probe();
-    let m = observer_release_once(ctx, OBSERVERS)?;
+    let m = latency::attempt_held(OBSERVERS, MOST_OBSERVERS, |observers| {
+        observer_release_once(ctx, observers)
+    })?;
     held_probe_judged("teardown_windows call=observer_release_held", &m)
 }
 
@@ -431,7 +432,7 @@ fn observer_release_once(ctx: &TestContext, observers: u64) -> Result<Measured, 
 }
 
 /// Log `m`, the measure of a call whose first probe inside its stretch was
-/// held for longer than the whole call (`latency::hold_next_inside_probe`), as
+/// held for longer than the whole call (`latency::attempt_held`), as
 /// `call` (a log line naming it), and check that it was judged inconclusive.
 fn held_probe_judged(call: &'static str, m: &Measured) -> TestResult
 {
@@ -641,8 +642,9 @@ pub fn death_post_held_probe_is_inconclusive(ctx: &TestContext) -> TestResult
     {
         return Ok(());
     }
-    latency::hold_next_inside_probe();
-    let m = death_post_once(ctx, OBSERVERS)?;
+    let m = latency::attempt_held(OBSERVERS, MOST_OBSERVERS, |observers| {
+        death_post_once(ctx, observers)
+    })?;
     held_probe_judged("teardown_windows call=death_post_held", &m)
 }
 

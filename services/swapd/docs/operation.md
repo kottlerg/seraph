@@ -19,8 +19,10 @@ supervises it, and its bounds. The swap labels are specified in
    unused. A partition of no slot makes it log so and exit cleanly.
 4. It takes three buffers from memmgr, each a contiguous grant of a slot's 16 pages, which it never
    maps, registers each on the partition cap (`BLK_REGISTER_REGION`, access
-   `REGION_DEVICE_READS_WRITES`; a refused registration ends it with a fault), and takes a
-   Notification, touches its stack and heap, and allocates nothing after.
+   `REGION_DEVICE_READS_WRITES`), and takes a Notification, touches its stack and heap, and
+   allocates nothing after. A registration refused `DEVICE_FAULT` marks the partition lost (§ Disk
+   Failure), since a new instance would hold the same failed driver, and swapd goes on to register
+   with memmgr; any other refusal ends it with a fault.
 5. It registers with memmgr (`SWAP_REGISTER`): the slot count, a SEND on its endpoint badged with
    the redirect badge, and a Notify derivation of its Notification. A registration ends the writes
    in flight of an earlier instance and keeps every chunk on disk, which this instance restores. It

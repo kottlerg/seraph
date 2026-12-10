@@ -125,17 +125,24 @@ and nothing the kernel reads is kept on it (§ Stack). UEFI memory map entries f
 protocol, notifying to the kernel that these regions are in use and must not be reused until
 explicitly reclaimed; [memory-map.md](memory-map.md) owns the full translation policy.
 
-Two `AllocatePages` allocations are returned with `FreePages` before `ExitBootServices`,
-each zeroed first: the kernel ELF file buffer, once step 3 has copied the image out, and,
-on RISC-V, the paging-mode probe root, once the mode is negotiated
-([memory-map.md](memory-map.md) § Allocation-Class Classification). The only other
-deallocation before `ExitBootServices` is `FreePool` on the pool buffers firmware returns
-from `LocateHandleBuffer` and GOP `QueryMode`. A persistent-store region whose base the
-firmware refused to record is freed unzeroed, since the bootloader never wrote it
-([boot-flow.md](boot-flow.md) § Persistent store). Every other allocation is made once and
-kept; the bootloader does not implement a heap, and the scratch it keeps past
-`ExitBootServices`, its stack aside (§ Stack), is recorded in `BootInfo.reclaim_ranges` for the
-kernel to reclaim.
+Two `AllocatePages` allocations are returned with `FreePages` before `ExitBootServices` zeroed
+first: the kernel ELF file buffer, once step 3 has copied the image out, and, on RISC-V, the
+paging-mode probe root, once the mode is negotiated ([memory-map.md](memory-map.md)
+§ Allocation-Class Classification). The others the bootloader returns are freed unzeroed:
+
+- the trust-store workspace, once the effective store is copied into its module;
+- a trust request's read buffer, once the request is decided or its read fails;
+- the NUMA arrays' pages, when their build is refused;
+- every allocation of steps 6 and 7, before a redo of both with more slack;
+- on x86-64, the LA57 toggle page, when the toggle's template does not fit it;
+- a persistent-store region whose base the firmware refused to record, which the bootloader never
+  wrote ([boot-flow.md](boot-flow.md) § Persistent store), and the persistent-store placement's
+  memory map buffer, once the largest conventional run is read from it.
+
+The only other deallocation before `ExitBootServices` is `FreePool` on the pool buffers firmware
+returns from `LocateHandleBuffer` and GOP `QueryMode`. Every other allocation is kept; the
+bootloader does not implement a heap, and the scratch it keeps past `ExitBootServices`, its stack
+aside (§ Stack), is recorded in `BootInfo.reclaim_ranges` for the kernel to reclaim.
 
 ---
 

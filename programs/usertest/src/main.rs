@@ -192,7 +192,14 @@ fn run_one(name: &str, seeds: &[u64; SEED_SLOTS], decl: &Declarations) -> Result
         command.bootstrap_caps(&caps);
     }
     let start = Instant::now();
-    let mut child = command.spawn().map_err(|e| format!("spawn: {e}"))?;
+    // The spawn waits for a seeded tester to take its bootstrap caps; the
+    // bound covers that wait too, so a tester hung before it fails the spawn
+    // (`TimedOut`) and the run goes on to the next.
+    let deadline = start
+        .checked_add(decl.bound)
+        .ok_or_else(|| String::from("spawn: the bound is past the clock's range"))?;
+    let mut child = std::os::seraph::with_call_deadline(deadline, || command.spawn())
+        .map_err(|e| format!("spawn: {e}"))?;
 
     // Each stream is drained on its own thread, so a tester blocked on a
     // full pipe ring of one stream never stops the other from closing, and

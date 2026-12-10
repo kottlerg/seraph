@@ -79,9 +79,10 @@ Classes); any partition into tiers of authority is userspace policy, expressed b
 - Every spawned process receives a band through
   `ProcessInfo.sched_control_cap`. Init hands memmgr and procmgr each a copy of the
   baseline, and procmgr mints every other process's band from its copy at
-  create time, whole or `SYS_SCHED_SPLIT`-narrowed to the `[1, band_max]` the
-  spawner requested, and creates the child's initial thread at the requested
-  level under its own baseline authority. The per-service level map is pure
+  create time, `SYS_SCHED_SPLIT`-narrowed to the `[1, band_max]` the spawner
+  requested, `band_max` being at most `PROCMGR_PRIORITY`, below the baseline's
+  top, and creates the child's initial thread at the requested level under
+  its own baseline authority. The per-service level map is pure
   userspace policy — `shared/ipc`'s `sched_policy` module for the
   init/procmgr/devmgr/vfsd-assigned levels, svcmgr `.svc` recipes
   (`priority = ...` / `sched_max = ...`) for supervised services. The mint is specified in
@@ -366,11 +367,13 @@ on the tag, so only the holder of the caller's tag moves its turn. A path on the
 moves it before it claims the reply binding, since after that claim nothing keeps the server live
 ([scheduling-internals.md](scheduling-internals.md#cross-cpu-tcb-ownership) § Cross-CPU TCB
 Ownership), and leaves a turn that ran out marked spent under the caller's tag, which a reply that
-still wins the binding reads as run out. A turn that runs out while the
-server works on the request leaves the server on its own slice, and the reply then sends the
-caller to the tail of its queue. A wake that links a fair thread at the tail of its queue starts a
-fresh turn there, a full quantum in its word, as a slice expiry does (`turn::start_turn`); a word
-that holds a caller's turn, which a server woken mid-request runs on, is kept. A call, a reply and
+still wins the binding reads as run out. The mark stays until the server next binds a call: a call
+the server makes and a tail wake keep it, as they keep a caller's turn that ran out. A turn that
+runs out while the server works on the request leaves the server on its own slice, and the reply
+then sends the caller to the tail of its queue. A wake that links a fair thread at the tail of its
+queue starts a fresh turn there, a full quantum in its word, as a slice expiry does
+(`turn::start_turn`); a word that holds a caller's turn, which a server woken mid-request runs on,
+is kept. A call, a reply and
 a pass start no turn, so between two tail links a fair thread runs one turn of its own, plus the
 marker tick, however calls and passes carry it, and a thread that blocks outside IPC, as one that
 sleeps or waits for a notification does, makes its next calls on a whole turn. A call between
@@ -1536,8 +1539,10 @@ mode; on riscv64 `time` against `stimecmp`). A tick that entered a whole tick pe
 its deadline is recorded in a ring of 32 records in the CPU's `CpuDiag`
 (`LATE_TICK_RING`): the deadline in microseconds on the `ElapsedUs` clock, the tick's lateness,
 and the host part of it, the part the kernel can prove the guest did not cause. The rest of the
-lateness is the guest's. What the tick interrupted decides the host part
-(`sched::late_tick::classify`):
+lateness is the guest's. The lateness and the host part are in microseconds, each saturating at
+`i32::MAX` (`late_tick::SPAN_MAX`, about 35.8 minutes), so that `LATE_TICKS_SPAN`'s word, which
+the syscall's primary register returns, never reads as a negative error code. What the tick
+interrupted decides the host part (`sched::late_tick::classify`):
 
 - **User mode, at a PC other than the one this CPU's last return to user mode resumed at:** all
   of it. Every return to user mode stores the low 32 bits of the PC it resumes at in the CPU's

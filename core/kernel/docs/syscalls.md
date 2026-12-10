@@ -2074,12 +2074,13 @@ destination range is checked whole and written in batches of 16 pages exactly as
 its range, no lock and no pin held from one batch to the next, and the same continuation between two
 batches, read only there, so an entry ends early only after a whole batch.
 
-**Source pages.** Each batch, holding the destination's pins and the Memory object's read lock,
-translates its source pages in ascending order through the caller's page tables under the
-caller's page-table lock, and raises each page's frame count in the frame map, a pin as
-§ `SYS_MEM_MAP` takes of its range ([memory-internals.md](memory-internals.md) § Frame Map
-Table). It then releases the page-table lock and copies each pinned frame through the direct map
-into the destination's, so the call takes no user access and no fault in the kernel. A source
+**Source pages.** Each batch first translates its source pages in ascending order through the
+caller's page tables under the caller's page-table lock, holding no lock of the destination, and
+raises each page's frame count in the frame map, a pin as § `SYS_MEM_MAP` takes of its range
+([memory-internals.md](memory-internals.md) § Frame Map Table). It then releases the page-table
+lock and, holding the destination's pins and the Memory object's read lock, copies each pinned
+frame through the direct map into the destination's, so the call takes no user access and no
+fault in the kernel, and takes no page-table lock under a Memory object's lock. A source
 page must be mapped by a 4 KiB user leaf that grants read, of normal memory (a write-back or
 write-through leaf, as `SYS_MEM_MAP` installs; never a `SYS_MMIO_MAP` mapping, whose leaf is
 uncacheable), naming a
@@ -4421,8 +4422,9 @@ pub enum SystemInfoType
     /// or 0 when no record follows; records the ring overwrote before the
     /// cursor reached them are skipped and counted. LATE_TICKS_SPAN (1)
     /// returns the record NEXT last returned as (late_us << 32) | host_us,
-    /// each saturating at u32::MAX, host_us at most late_us; InvalidState when
-    /// NEXT returned none or the ring has overwritten it since.
+    /// each saturating at i32::MAX, so the word is never negative, host_us at
+    /// most late_us; InvalidState when NEXT returned none or the ring has
+    /// overwritten it since.
     /// LATE_TICKS_LOST (2) returns the records skipped since the cursor was
     /// set on this CPU. A thread's first call on a CPU, whatever the word,
     /// and a call after its cursor was set on another CPU set the cursor at

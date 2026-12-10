@@ -45,6 +45,8 @@
 //! - `speculation_controls.rs` — the transient-execution controls in effect on
 //!   every CPU are the ones selected, and the selection follows the design
 //!   note's rule over the reported inputs
+//! - `irq_level_no_false_recovery.rs` — the I/O APIC's stuck-entry check
+//!   recovers no level-triggered line that is delivering, nor one that is idle
 
 mod acpi_shutdown;
 pub mod callee_saved;
@@ -57,6 +59,7 @@ mod ioport_switch;
 mod ioport_syscalls;
 mod ioport_withdraw_cost;
 mod ioport_withdraw_windows;
+mod irq_level_no_false_recovery;
 mod page_fault_present_bit;
 mod sbi_call;
 pub mod serial;
@@ -411,5 +414,9 @@ pub fn run_integration(ctx: &TestContext)
     crate::run_integration_test!(
         "integration::speculation_controls",
         speculation_controls::run(ctx)
+    );
+    crate::run_integration_test!(
+        "integration::irq_level_no_false_recovery",
+        irq_level_no_false_recovery::run(ctx)
     );
 }

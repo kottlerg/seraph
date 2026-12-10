@@ -82,6 +82,18 @@ pub(super) enum DomainCheck
 
 impl DomainCheck
 {
+    /// Whether the kernel disables a domain this check refuses, by writing 0
+    /// to its `domaincfg`: one refused after its window passed and before
+    /// `bring_up` configured it (`Sources`, `IdSpace`, `Overlap`), which
+    /// the firmware may have left enabled and forwarding into identities the
+    /// kernel hands out. Not one whose window is unchecked (`Window`), nor
+    /// one `bring_up` left disabled (`MsiMode`) or configured with every
+    /// source inactive (`Probe`).
+    pub(super) const fn disables(self) -> bool
+    {
+        matches!(self, Self::Sources | Self::IdSpace | Self::Overlap)
+    }
+
     /// The check's name, as a refusal's log line gives it.
     pub(super) const fn name(self) -> &'static str
     {
@@ -364,6 +376,24 @@ mod tests
             gsi_base,
             sources,
         }
+    }
+
+    // Defect caught: a domain refused after its window check was left as the
+    // firmware left it, possibly enabled and forwarding into identities the
+    // kernel hands out to other lines.
+    #[test]
+    fn a_domain_refused_past_its_window_is_disabled()
+    {
+        let disabled = [
+            DomainCheck::Window,
+            DomainCheck::Sources,
+            DomainCheck::IdSpace,
+            DomainCheck::Overlap,
+            DomainCheck::MsiMode,
+            DomainCheck::Probe,
+        ]
+        .map(DomainCheck::disables);
+        assert_eq!(disabled, [false, true, true, true, false, false]);
     }
 
     // Defect caught: an APLIC domain admitted with a source count outside the

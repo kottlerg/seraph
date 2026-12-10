@@ -362,9 +362,10 @@ position in the round; declaring either alongside `log_sink = yes` is a
 parser error. The same svcmgr-minted round drives the first launch (`cap[1]` present, history pulled
 from init-logd per the [logd handover protocol](../../logd/docs/handover-protocol.md)). A slot whose
 source is absent from the endowment or not published (slots 3 and 4 when no class file configured
-the class, slot 5 when init held no `KernelLog`, slot 6 when no recipe provides `timed`, slot 7 when
-svcmgr has no log-sink open Notification, slot 8 when the boot has no persistent-store region), or
-whose derive fails, is absent from the round; logd requires only `cap[0]`.
+the class, slot 5 when init held no `KernelLog`, slot 6 when no recipe provides `timed` or its
+launch's retries were given up, slot 7 when svcmgr has no log-sink open Notification, slot 8 when
+the boot has no persistent-store region), or whose derive fails, is absent from the round; logd
+requires only `cap[0]`.
 svcmgr holds the master-log source, the `KernelLog` source and the persistent-store source for
 the system's life, so the round
 also drives every restart (`cap[1]` absent and the history pull skipped once
@@ -758,7 +759,8 @@ The order promises only which launch is attempted first, within the one pass:
   each launch a seed of which names a name it provides is held, logged, until it has launched or
   its retries are given up ([Restart Protocol § Launch
   retry](restart-protocol.md#launch-retry)); a provider earlier in the order holds a later one,
-  never the reverse.
+  never the reverse. The log sink, which declares no seed, is held so behind a launch providing
+  `timed`, the publication its round resolves (`svcmgr_defs::LOG_SINK_RESOLVES`).
 - A **bind only** service, which init already launched, is not launched again, so its place in
   the order does nothing.
 - A restarted service's seeds are resolved again at its restart, from what the registry then

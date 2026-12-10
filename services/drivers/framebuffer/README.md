@@ -64,16 +64,14 @@ badge carries the `WRITE` verb. Both labels below
 are gated by `WRITE_AUTHORITY`: a request whose badge lacks it is answered
 `UNAUTHORIZED` and has no effect.
 
-The driver is debuggable, and a fault of it reaches the crash service like any driver's. logd
-writes the log lines at or above its framebuffer sink's level to it from that sink's writer
-thread, the only logd thread that
-waits on the driver; a debug-authority holder that stops it holds the log stream for at most
-logd's `SINK_STALL_MS` once, after which logd queues and then drops and counts the lines meant
-for the framebuffer until the driver writes again, and keeps writing them to serial and retaining
-them in its history. Should logd fail to spawn that writer, each line's producer writes it, and a
-stopped driver then costs every line up to that bound
-([logd IPC Interface](../../logd/docs/ipc-interface.md#output-sinks) § Output sinks).
-devmgr creates it with its install path `/services/drivers/framebuffer` as its
+The driver is debuggable, and a fault of it reaches the crash service like any driver's. logd writes
+the log lines at or above its framebuffer sink's level to it from that sink's writer thread, the
+only logd thread that waits on the driver; a debug-authority holder that stops it holds the log
+stream for at most logd's `SINK_STALL_MS` once, after which logd queues and then drops and counts
+the lines meant for the framebuffer until the driver writes again, and keeps writing them to serial
+and retaining them in its history. A sink whose writer logd cannot spawn is absent: it writes
+nothing and holds no sender ([logd IPC Interface](../../logd/docs/ipc-interface.md#output-sinks)
+§ Output sinks). devmgr creates it with its install path `/services/drivers/framebuffer` as its
 `argv[0]`, under which procmgr's `LIST_PROCESSES` names it to a debugger.
 
 ---

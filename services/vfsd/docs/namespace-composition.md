@@ -515,11 +515,12 @@ removed, and the record's caps are vfsd's to release. A mount below `/`
 lasts until an `UNMOUNT` (§ Unmount), its driver's death with its
 restart budget spent, a restart that fails (§ Driver restart), or its
 disk's loss (§ Driver death and device loss) removes it, which releases the
-record's caps, a restart replacing the driver's caps in the record and
-keeping its partition cap; the root mount, and a node's walked `fallthrough_cap`,
-last until vfsd exits, which the root mount's loss makes it do. Per-process
-`system_root_cap` distribution (different processes seeing different
-roots) is not implemented.
+record's caps, a restart replacing the driver's caps and its partition grant
+in the record: the dead grant is cut off and the new record keeps the new
+grant (§ Driver restart); the root mount, and a node's walked
+`fallthrough_cap`, last until vfsd exits, which the root mount's loss makes
+it do. Per-process `system_root_cap` distribution (different processes
+seeing different roots) is not implemented.
 
 ---
 

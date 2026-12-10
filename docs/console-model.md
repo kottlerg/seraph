@@ -130,30 +130,28 @@ direct console paths remain as fallbacks for the life of the system.
 
 4. **Serial-driver-mediated path** — devmgr spawns the serial driver (`services/drivers/serial/`)
    from the root filesystem, in the drivers-directory pass that svcmgr's `SET_DRIVERS_DIR` posts
-   after the root mount;
-   once init-logd has released the master log endpoint to real-logd, every userspace UART writer
-   routes bytes to it via `serial_labels::SERIAL_WRITE_BYTES`, and its clients other than
-   real-logd start only then (item 3). real-logd
-   (`services/logd/src/main.rs`) is the primary client: svcmgr launches and supervises it, it
-   resolves the driver's write endpoint through `devmgr_labels::QUERY_DEVICE` sent on its serial
-   class SEND, registering a `WATCH_CLASS` watch on the class and resolving again only when devmgr
-   signals it, and it emits both received log lines and its own diagnostics through it — including
-   its own panic / alloc-error output, routed here via a `std::os::seraph::set_panic_sink` sink
-   rather than the log endpoint logd serves (logd deletes its seeded `log_send_cap` at startup so a
-   fault cannot self-IPC into it). A log call returns once logd has retained its line in its
-   history, the journal every sink writes from, not once the line is written. The serial sink is a
-   cursor into the journal and one writer thread, the only logd thread that waits on the driver.
-   The writer writes each line's bytes, then a zero-length `serial_labels::SERIAL_WRITE_SENT`
-   write, which the driver answers once the line's bytes have left the UART, and moves its cursor
-   only then, so a line counts as written when it is on the wire; a write without the flag, such
-   as the terminal's, is answered once its bytes are in the driver's transmit ring. A sender that
-   must know its lines are on the wire before it goes on, a power-off or a reset included, waits on
-   logd's flush barrier (`LOG_FLUSH`). A sender holding a full window of lines the serial sink has
-   not written is refused `WINDOW_FULL` and sends again after a hint, within its call's bound, so a
-   flood paces its own sender only; a driver that is stopped or dead stalls the sink after
-   `SINK_STALL_MS`, and a stalled sink holds no sender. A sink whose writer logd could not spawn is
-   written by the thread that retains each line instead, and a stopped driver then costs every line
-   up to that bound. The panic sink's direct calls are bounded the same way
+   after the root mount; once init-logd has released the master log endpoint to real-logd, every
+   userspace UART writer routes bytes to it via `serial_labels::SERIAL_WRITE_BYTES`, and its clients
+   other than real-logd start only then (item 3). real-logd (`services/logd/src/main.rs`) is the
+   primary client: svcmgr launches and supervises it, it resolves the driver's write endpoint
+   through `devmgr_labels::QUERY_DEVICE` sent on its serial class SEND, registering a `WATCH_CLASS`
+   watch on the class and resolving again only when devmgr signals it, and it emits both received
+   log lines and its own diagnostics through it — including its own panic / alloc-error output,
+   routed here via a `std::os::seraph::set_panic_sink` sink rather than the log endpoint logd serves
+   (logd deletes its seeded `log_send_cap` at startup so a fault cannot self-IPC into it). A log
+   call returns once logd has retained its line in its history, the journal every sink writes from,
+   not once the line is written. The serial sink is a cursor into the journal and one writer thread,
+   the only logd thread that waits on the driver. The writer writes each line's bytes, then a
+   zero-length `serial_labels::SERIAL_WRITE_SENT` write, which the driver answers once the line's
+   bytes have left the UART, and moves its cursor only then, so a line counts as written when it is
+   on the wire; a write without the flag, such as the terminal's, is answered once its bytes are in
+   the driver's transmit ring. A sender that must know its lines are on the wire before it goes on,
+   a power-off or a reset included, waits on logd's flush barrier (`LOG_FLUSH`). A sender holding a
+   full window of lines the serial sink has not written is refused `WINDOW_FULL` and sends again
+   after a hint, within its call's bound, so a flood paces its own sender only; a driver that is
+   stopped or dead stalls the sink after `SINK_STALL_MS`, and a stalled sink holds no sender. A sink
+   whose writer logd could not spawn is absent: it writes nothing and holds no sender, and logd logs
+   the failure at warn. The panic sink's direct calls are bounded the same way
    ([services/logd/docs/ipc-interface.md](../services/logd/docs/ipc-interface.md#output-sinks)
    § Output sinks, § Hold window, § Flush barrier).
 

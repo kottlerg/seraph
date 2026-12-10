@@ -25,22 +25,23 @@ a tester named twice, and a `TESTER_SEEDS` entry for a tester the list does not 
 before any tester starts.
 
 The env entry `TESTER_BOUND_MS` bounds each tester's run, from its spawn to its exit and the end of
-both its output streams. A tester still running at the bound is killed and reported as `<tester>:
-FAIL, no exit within <ms> ms`, and the testers after it run. A tester that exits while a process it
-started holds its output open fails at the bound too, with nothing to kill. After a kill, the run
-waits five seconds more for the tester's end and its streams' close, and goes on without them, the
-reason naming what stayed open. The bound detects a hung tester and does not judge a tester's speed,
-so it is sized from the time the CI cells' budgets leave a hang, not from a tester's pass. It is
-20000 ms: 13.7 times the slowest tester's worst CI pass (shell, 1.46 s on riscv64 debug, over 97
-runs), and five times the 4 s after which a loaded host's boot killed the shell tester as it passed
-(riscv64 debug at 4 vCPUs, a host load of about 36 beside other QEMUs, more than the host launch
-rules admit: [xtask/README.md](../../xtask/README.md) § Host launch rules). With the drain a hung
-tester holds a boot 25 s, and all three testers hung hold it 75 s, below the 100 s added bound the
-CI cells' budgets are derived with ([docs/build-system.md](../../docs/build-system.md) § Continuous
-Integration), so each hung tester's FAIL line and the testers after it reach the log before the
-cell's budget ends the boot; a change to the bound, the drain or the testers that takes it past 100
-s re-derives those budgets. A missing, zero or non-numeric bound fails the run before any tester
-starts.
+both its output streams. A tester still running at the bound is killed and reported as
+`<tester>: FAIL, no exit within <ms> ms`, and the testers after it run. A tester that exits while a
+process it started holds its output open fails at the bound too, with nothing to kill, and a seeded
+tester that has not taken its bootstrap caps by the bound fails its spawn, which ends the tester.
+After a kill, the run waits five seconds more for the tester's end and its streams' close, and goes
+on without them, the reason naming what stayed open. The bound detects a hung tester and does not
+judge a tester's speed, so it is sized from the time the CI cells' budgets leave a hang, not from a
+tester's pass. It is 20000 ms: 13.7 times the slowest tester's worst CI pass (shell, 1.46 s on
+riscv64 debug, over 97 runs), and five times the 4 s after which a loaded host's boot killed the
+shell tester as it passed (riscv64 debug at 4 vCPUs, a host load of about 36 beside other QEMUs,
+more than the host launch rules admit: [xtask/README.md](../../xtask/README.md) § Host launch
+rules). With the drain a hung tester holds a boot 25 s, and all three testers hung hold it 75 s,
+below the 100 s added bound the CI cells' budgets are derived with
+([docs/build-system.md](../../docs/build-system.md) § Continuous Integration), so each hung tester's
+FAIL line and the testers after it reach the log before the cell's budget ends the boot; a change to
+the bound, the drain or the testers that takes it past 100 s re-derives those budgets. A missing,
+zero or non-numeric bound fails the run before any tester starts.
 
 ---
 

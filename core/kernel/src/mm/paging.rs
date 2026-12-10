@@ -304,6 +304,21 @@ pub enum EmptyTables
     Keep,
 }
 
+impl EmptyTables
+{
+    /// Whether a region unmap clears whole the 2 MiB user large leaf it meets
+    /// over `[va, end)`, `window` bytes being the leaf's size, freeing the
+    /// demotion-stack frame the leaf holds to the pool: only when the span
+    /// covers the leaf's window whole and the unmap reclaims empty tables.
+    /// Otherwise the leaf is demoted to the table of its 4 KiB leaves first,
+    /// and the clear goes on there, so under [`Self::Keep`] that table stays
+    /// linked, as every table does.
+    pub const fn clears_large_leaf_whole(self, va: u64, end: u64, window: u64) -> bool
+    {
+        matches!(self, Self::Reclaim) && va.is_multiple_of(window) && end.wrapping_sub(va) == window
+    }
+}
+
 /// How a leaf-PTE rewrite changed an existing mapping, used to decide whether a
 /// cross-CPU TLB shootdown is required once the new PTE is committed.
 ///
@@ -1457,6 +1472,27 @@ mod tests
 {
     use super::*;
     use boot_protocol::{MemoryMapEntry, MemoryMapSlice, MemoryType};
+
+    // ── Region unmap of a large leaf ──────────────────────────────────────────
+
+    // The defect caught: an unmap with flags 0 (EmptyTables::Keep) that
+    // covered a large leaf's window whole cleared the leaf and freed the
+    // demotion-stack frame it held, so the window lost its leaf table, which
+    // flags 0 keeps, and the next map there drew a fresh one from the pool.
+    #[test]
+    fn only_a_reclaiming_unmap_clears_a_whole_large_leaf()
+    {
+        const W: u64 = 0x20_0000;
+        let base = 3 * W;
+        assert!(EmptyTables::Reclaim.clears_large_leaf_whole(base, base + W, W));
+        assert!(!EmptyTables::Keep.clears_large_leaf_whole(base, base + W, W));
+        // A span that cuts the window demotes it, whatever the tables.
+        for tables in [EmptyTables::Reclaim, EmptyTables::Keep]
+        {
+            assert!(!tables.clears_large_leaf_whole(base, base + W - 0x1000, W));
+            assert!(!tables.clears_large_leaf_whole(base + 0x1000, base + W, W));
+        }
+    }
 
     // ── Leaf grant ────────────────────────────────────────────────────────────
 

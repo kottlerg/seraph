@@ -7,13 +7,19 @@
 //! deferred list beside it, and the process index, with the per-process
 //! frame, grant and region operations and the chunk tables of the regions.
 //!
-//! A [`Ledger`] owns no global state and is mutated only through `&mut`, so
-//! the service holds one instance today and a sharded pager can hold one per
-//! shard behind its own lock (`services/memmgr/docs/memory-pool.md`
-//! § Concurrency). Operations that need a fresh slot report a full arena
-//! instead of growing it: growth takes a pool frame and maps it, which is the
-//! service's syscall surface, and [`Ledger::ensure_slots`] runs the growth the
-//! service supplies.
+//! A [`Ledger`] owns no global state. It is mutated through `&mut` under an
+//! exclusive hold of the ledger lock G, or through `&self` under a shared hold
+//! only on the shared fault paths ([`Ledger::fault_shared`],
+//! [`Ledger::fault_shared_window`], [`Ledger::unpin_shared`]), which write
+//! only within the faulting record's stripe, through
+//! [`crate::arena::Arena::owned`], the atomic cells and the pool's atomic
+//! counters (`services/memmgr/docs/memory-pool.md` § Concurrency). A `&self`
+//! reader under a shared hold may not assume another record's tables are
+//! stable. Other operations that need a fresh slot report a full arena instead of growing
+//! it: growth takes a pool frame and maps it, which is the service's syscall
+//! surface. [`Ledger::ensure_slots`] runs the growth the service supplies,
+//! and a window release grows the arena by a released part's own first page
+//! through [`WindowCuts::map_arena_page`] (`Ledger::file_part`).
 //!
 //! Every path that takes frames back from a process passes each one through a
 //! caller-supplied quiescence check (a kernel query in memmgr): a frame it

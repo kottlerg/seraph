@@ -71,15 +71,16 @@ pub enum ChunkState
     Unbacked,
     /// No page of the chunk holds data, and the chunk's pages, congruent with
     /// its address modulo [`crate::SUPERPAGE_PAGES`] pages, wait for its first
-    /// fault on a free run held for the span of the window's reserved chunks
-    /// it lies in, which the entry of the span's first chunk names: an earlier
-    /// fault in the chunk's superpage window took one aligned run for the
+    /// fault as its part, at its offset, of its window's one aligned run: an
+    /// earlier fault in the chunk's superpage window took that run for the
     /// whole window and reserved its other chunks on it
-    /// (`services/memmgr/docs/memory-pool.md` § Superpage windows). The run is
-    /// free: mapped nowhere, charged to no budget node, and counted in the
-    /// pool's free pages, and any path but a fault on a whole chunk of the
-    /// window gives the window's runs back to the pool before it acts on the
-    /// chunk.
+    /// (`services/memmgr/docs/memory-pool.md` § Superpage windows). Every
+    /// reserved chunk's entry names the window's record, which holds the run
+    /// ([`ChunkEntry::reserved`]). The run is free: mapped nowhere, charged to
+    /// no budget node, and counted in the pool's free pages. A path other than
+    /// a fault on the whole chunk either demotes the window first
+    /// (`Ledger::demote_window`), or, for a walk that retires whole windows,
+    /// hands the chunk to the walk, which gives the run back whole after it.
     Reserved,
     /// The runs on the entry's run list back the pages the backed mask names,
     /// mapped in the process.
@@ -145,7 +146,8 @@ pub struct ChunkEntry
     /// Sweeps since the chunk was last seen accessed, at most [`AGE_MAX`].
     age: u8,
     /// The job slot of the eviction in flight while evicting
-    /// ([`Self::begin_evict`]), 0 otherwise.
+    /// ([`Self::begin_evict`]); the chunk's index in its window while
+    /// reserved ([`Self::window_chunk`]); 0 otherwise.
     job: u8,
     /// Whether the chunk's pages are held raw, from [`Self::finish_raw`]
     /// until it is resident again or lost.
@@ -163,7 +165,8 @@ pub struct ChunkEntry
     /// on disk or lost.
     link: u64,
     /// The store handle a restoring chunk's pages are read from, while it is
-    /// restoring from the store; [`NODE_NULL`] otherwise.
+    /// restoring from the store; the slot of its window's record while
+    /// reserved ([`Self::reserved`]); [`NODE_NULL`] otherwise.
     source: u64,
     /// The disk node while writing or on disk, and while restoring from a swap
     /// slot; [`NODE_NULL`] otherwise.

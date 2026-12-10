@@ -32,7 +32,10 @@ use crate::{IpcMessage, LOG_LABELS_VERSION};
 /// the log for it. `0`, so an empty reply reads as flushed.
 pub const FLUSHED: u64 = 0;
 /// Reply status: lines before the token are still to be written; ask again
-/// with the token after the retry hint.
+/// with the token after the retry hint. Token 0, which logd never gives (its
+/// pending token is past a sink's cursor, so at least 1), asks for a new
+/// flush instead: init-logd's answer once real-logd's drain has begun
+/// (`services/logd/docs/handover-protocol.md` § Answers before the release).
 pub const FLUSH_PENDING: u64 = 1;
 /// Reply status: the request's badge carries no
 /// [`LOG_FLUSH_AUTHORITY`](crate::log_labels::LOG_FLUSH_AUTHORITY).
@@ -145,8 +148,8 @@ pub enum FlushAnswer
     {
         token: u64
     },
-    /// It is not yet: ask again with `token` after `retry_ms` milliseconds
-    /// ([`FLUSH_PENDING`]).
+    /// It is not yet: ask again with `token` after `retry_ms` milliseconds,
+    /// or with a new flush for token 0 ([`FLUSH_PENDING`]).
     Pending
     {
         token: u64, retry_ms: u32
@@ -205,7 +208,8 @@ pub enum Next
     /// The wait is over: the log is flushed, logd refused the call or did
     /// not answer it, or the bound has passed.
     Done,
-    /// Sleep `wait_ms`, then ask again with `token`.
+    /// Sleep `wait_ms`, then ask again with `token`, or with a new flush for
+    /// token 0 ([`FLUSH_PENDING`]).
     Again
     {
         token: u64, wait_ms: u64
@@ -255,10 +259,10 @@ pub fn next(reply: Option<&IpcMessage>, elapsed_ms: u64, bound_ms: u32) -> Next
 
 /// Wait, for at most `bound_ms`, until logd has written the lines it took
 /// before the wait to the sinks that hold the log, every call asking a flush
-/// of `kind`: ask for a new flush, and
-/// while logd answers [`FLUSH_PENDING`] sleep its retry hint and ask again
-/// with its token, until it answers [`FLUSHED`], refuses, or does not answer,
-/// or the bound passes. `elapsed_ms` reads the milliseconds since the wait
+/// of `kind`: ask for a new flush, and while logd answers [`FLUSH_PENDING`]
+/// sleep its retry hint and ask again with its token (with a new flush for
+/// token 0), until it answers [`FLUSHED`], refuses, or does not answer, or
+/// the bound passes. `elapsed_ms` reads the milliseconds since the wait
 /// began, `call` makes one `LOG_FLUSH` call with the given timeout in
 /// milliseconds (its reply, or `None` for a call that failed or timed out),
 /// and `sleep_ms` sleeps. Each call's timeout is the time left, so the wait
@@ -288,7 +292,7 @@ pub fn wait(
                 wait_ms,
             } =>
             {
-                token = Some(again);
+                token = (again != 0).then_some(again);
                 sleep_ms(wait_ms);
             }
         }
@@ -505,6 +509,44 @@ mod tests
                 wait_ms: 12
             }
         );
+    }
+
+    // Defect caught: a flush init-logd deferred to real-logd asked again for
+    // token 0, which real-logd answers FLUSHED at once, so the wait before a
+    // power-off ended before the lines real-logd held were written.
+    #[test]
+    fn a_pending_token_0_is_asked_again_as_a_new_flush()
+    {
+        let replies = [
+            pending(0, 10),
+            pending(5, 3),
+            FlushAnswer::Flushed { token: 5 }.reply(),
+        ];
+        let calls = Cell::new(0usize);
+        let asked = core::cell::RefCell::new([None; 3]);
+        wait(
+            1000,
+            Flush::OrderlyEnd,
+            || 0,
+            |req, _| {
+                let n = calls.get();
+                calls.set(n + 1);
+                if let (Some(slot), Ok(r)) = (asked.borrow_mut().get_mut(n), decode_request(req))
+                {
+                    *slot = Some(r);
+                }
+                replies.get(n).copied()
+            },
+            |_| {},
+        );
+        assert_eq!(calls.get(), 3);
+        let fresh = |token| {
+            Some(FlushRequest {
+                token,
+                kind: Flush::OrderlyEnd,
+            })
+        };
+        assert_eq!(*asked.borrow(), [fresh(None), fresh(None), fresh(Some(5))]);
     }
 
     // Defect caught: a wait that outlasted its bound on a long hint, or spun

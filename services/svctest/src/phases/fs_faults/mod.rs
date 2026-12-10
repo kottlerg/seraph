@@ -35,10 +35,10 @@
 //! (`ipc::recv_guard::EXIT_RECV_WEDGE`). A device that refuses the driver's
 //! region registrations at its region bound fails the mount with `LIMIT`
 //! (§ Label 10: `FS_MOUNT`). A driver whose own memory memmgr refuses
-//! answers a request that needs it `OUT_OF_MEMORY`, and serves the same
-//! request once its memory is given back (`own_memory`;
-//! `ipc::fs_errors::OUT_OF_MEMORY`). Every case that ends a driver ends its
-//! own.
+//! answers an `FS_SESSION` whose session index cannot have its first page
+//! `TOO_MANY_OPEN`, keeps serving, and serves the same request once its
+//! memory is given back (`own_memory`; `ipc::fs_errors::TOO_MANY_OPEN`).
+//! Every case that ends a driver ends its own.
 
 mod own_memory;
 mod pressure;

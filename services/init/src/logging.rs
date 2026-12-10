@@ -483,6 +483,10 @@ fn log_receive_loop(log_ep: u64, ipc_buf_raw: *mut u64) -> !
     // SAFETY: as for SENDERS: nothing else names HISTORY.
     let history = unsafe { &mut *core::ptr::addr_of_mut!(HISTORY) };
     let mut drain = HandoverDrain::new();
+    // Set at real-logd's first pull or release: from then on it may hold its
+    // sinks and persistent store open, and a flush is deferred to it
+    // (`handover::unserved_reply`).
+    let mut drain_begun = false;
     let mut kernel = KernelReader::start(log_ep);
     kernel.drain(history);
 
@@ -567,6 +571,7 @@ fn log_receive_loop(log_ep: u64, ipc_buf_raw: *mut u64) -> !
             // so far are written and in the history this drain sends, and
             // real-logd reads the rest after the release.
             kernel.stop(history);
+            drain_begun = true;
             reply.set(drain.next_chunk(senders, history));
         }
         else if label_id == HANDOVER_RELEASE && handover::drives_handover(recv.badge)
@@ -580,6 +585,7 @@ fn log_receive_loop(log_ep: u64, ipc_buf_raw: *mut u64) -> !
             // writes its held self-log lines once acked
             // (`services/logd/docs/handover-protocol.md` § Startup ordering),
             // and a line of each written at once would interleave on the UART.
+            drain_begun = true;
             let status = drain.name_resend.release_status();
             if status == handover::RELEASE_ACK
             {
@@ -606,7 +612,7 @@ fn log_receive_loop(log_ep: u64, ipc_buf_raw: *mut u64) -> !
             // sender rather than real-logd's unbadged SEND among them: the
             // refusal its protocol reads as one, the drain and the release
             // untouched.
-            reply.set(handover::unserved_reply(&recv));
+            reply.set(handover::unserved_reply(drain_begun, &recv));
         }
         delete_moved_caps(&recv);
     }

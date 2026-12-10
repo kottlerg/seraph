@@ -609,18 +609,19 @@ pub fn held_bound(spinners: u64, slice: Duration) -> Duration
     turns.saturating_add(turns.checked_div(4).unwrap_or_default())
 }
 
-/// Class `call`, past the rules' `slow`: a kernel miss when the witness's
-/// steps over it are at least one in the rules' `miss_share` of the steps
-/// `rate` gives its length; otherwise a host stall when the host holds
-/// inside it excuse it past `slow` ([`excused`]), and a guest stall when they
-/// do not. Its path is the probe's CPU alone, since it runs pinned there, so
-/// the holds are `holds`, those of the probe's CPU ([`path_held`]).
+/// Class `call`, past the rules' `slow`: a kernel miss when the witness
+/// advanced over it, by at least one in the rules' `miss_share` of the steps
+/// `rate` gives its time outside the host holds inside it, since a hold stops
+/// the spinners as it stops the call; otherwise a host stall when those holds
+/// excuse it past `slow` ([`excused`]), and a guest stall when they do not.
+/// Its path is the probe's CPU alone, since it runs pinned there, so the holds
+/// are `holds`, those of the probe's CPU ([`path_held`]).
 #[must_use]
 pub fn classify(call: WitnessedCall, rate: Rate, holds: &[Span], rules: &TimedRules) -> SlowCall
 {
-    let expected = rate.steps_over(call.took);
     let host = path_held(&[holds], call.span());
-    let cause = if call.advanced.saturating_mul(rules.miss_share) >= expected
+    let expected = rate.steps_over(call.took.saturating_sub(host));
+    let cause = if call.advanced > 0 && call.advanced.saturating_mul(rules.miss_share) >= expected
     {
         SlowCause::KernelMiss
     }

@@ -637,7 +637,7 @@ when another sink follows, or none past the last sink:
 | 0 | the state in bits 0-7 (`SINK_SERVED` 0, its driver resolved and answering; `SINK_UNSERVED` 1, no driver of its class resolved; `SINK_STALLED` 2, its current write older than the stall bound), the name's length in bits 8-15, the settings' length in bits 16-31 |
 | 1 | the cursor: the `seq` of the next entry the sink considers |
 | 2 | the entries the sink owed and dropped since logd started |
-| 3 on | the name (`serial`, `framebuffer`), at most `SINK_NAME_MAX` (16) bytes, zero-padded to a word, then the settings in the recipe's syntax, every key with its value, at most `SETTINGS_TEXT_MAX` (256) bytes |
+| 3 on | the name (`serial`, `framebuffer`, `pstore`), at most `SINK_NAME_MAX` (16) bytes, zero-padded to a word, then the settings in the recipe's syntax, every key the sink takes with its value (all of them for serial and the framebuffer, `level` and `relayed` for pstore), at most `SETTINGS_TEXT_MAX` (256) bytes |
 
 ### `log_labels::SINK_SET` (21)
 
@@ -766,15 +766,16 @@ writer, and the entries the history drops before the writer reaches them.
   once every byte before it has left the UART ([serial
   driver](../../drivers/serial/README.md#label-1-serial_write_bytes) § Label 1), and moves its
   cursor only then, so an entry counts as written when it is on the wire. A step the driver answers
-  `STALLED` (its `TX_STALL_MS`, 1000 ms, without progress) is made again and the cursor does not
-  move; a call that fails, as every call to a driver devmgr has withdrawn does, writes the entry
-  again from its first chunk to the next driver resolved. Any other refusal gives the entry up,
-  counted. A `hold` sink, serial by default, holds senders (§ Hold window), a flush (§ Flush
-  barrier) and the kernel reader while it is *holding*: its level is not `off`, its class SEND was
-  delivered, its writer runs, devmgr serves a driver of its class, and its current write is not
-  older than `SINK_STALL_MS` (1000 ms, [docs/limits.md](../../../docs/limits.md) § init and logd).
-  It holds them only for the entries it shows. A sink that is stalled, unserved, absent or `off`
-  holds nobody, so no driver is required: a stopped driver holds senders for `SINK_STALL_MS` once.
+  `STALLED` (its `TX_STALL_MS`, 1000 ms, without progress) is made again for the bytes the answer's
+  count says the driver did not take, and the cursor does not move; a call that fails, as every call
+  to a driver devmgr has withdrawn does, writes the entry again from its first chunk to the next
+  driver resolved. Any other refusal gives the entry up, counted. A `hold` sink, serial by default,
+  holds senders (§ Hold window), a flush (§ Flush barrier) and the kernel reader while it is
+  *holding*: its level is not `off`, its class SEND was delivered, its writer runs, devmgr serves a
+  driver of its class, and its current write is not older than `SINK_STALL_MS` (1000 ms,
+  [docs/limits.md](../../../docs/limits.md) § init and logd). It holds them only for the entries it
+  shows. A sink that is stalled, unserved, absent or `off` holds nobody, so no driver is required: a
+  stopped driver holds senders for `SINK_STALL_MS` once.
 - **Framebuffer: `skip` by default, at critical.** The framebuffer sink holds nobody. When its
   driver comes up behind, its cursor starts `backlog` (64 by default) entries before the newest,
   and the entries it passes that it shows are counted as dropped. Before an emergency entry it
@@ -872,7 +873,10 @@ The reply's label is its status:
   while the new instance has retained fewer entries) answers `FLUSHED`, and a lower one waits on
   the new instance's entries up to it, within the same bounds. Before the handover, init-logd
   answers an authorised flush `FLUSHED`: it writes each line it takes to the UART before it
-  answers ([handover-protocol.md](handover-protocol.md) § Answers before the release).
+  answers ([handover-protocol.md](handover-protocol.md) § Answers before the release). Once
+  real-logd has begun to drain it, init-logd answers `FLUSH_PENDING` with token 0, which no
+  instance issues as a pending token (one is above a sink's cursor), and a client asks again with
+  a new flush.
 - **Flushed.** The log is flushed for a token once the cursor of every holding `hold` sink, serial's
   by default, is at or past it: every entry before it that the sink shows written, or given up
   (§ Output sinks). A sink that holds nobody (stalled, unserved, absent or `off`)
@@ -897,10 +901,11 @@ The reply's label is its status:
   was asked to ([sinks.md](sinks.md) § Persistent store, The orderly end); logd clears it on the
   first such request after its start or after a `RESUME`, and writes nothing more of the boot to it
   until a `RESUME` reopens it, so a request asked again finds it cleared and an orderly end after a
-  resume clears it again. pwrmgr sets the flag before the power-off or reset a `SHUTDOWN` or
-  `REBOOT` request or the power button orders, and acpid before a write that pwrmgr's request marks
-  orderly (`acpid_labels::END_ORDERLY` in `data[2]`); pwrmgr's power-off on a core service's death,
-  and every other holder's flush, set none, so the ring keeps the lines that led to them.
+  resume clears it again. pwrmgr sets the flag before the power-off or reset a `SHUTDOWN` without
+  `SHUTDOWN_AFTER_FAILURE`, a `REBOOT` request or the power button orders, and acpid before a
+  write that pwrmgr's request marks orderly (`acpid_labels::END_ORDERLY` in `data[2]`); pwrmgr's
+  power-off on a core service's death or for a `SHUTDOWN` after a failure (svcmgr's graceful
+  shutdown), and every other holder's flush, set none, so the ring keeps the lines that led to them.
 - **Resume.** A request with `RESUME` (`ipc::log_flush::Flush::Resume`) says that the orderly end
   did not happen: the power-off or reset returned. logd reopens its persistent store and writes the
   entries its history holds to it again before it answers, so a failure that follows is kept for

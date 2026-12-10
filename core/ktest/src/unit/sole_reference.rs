@@ -19,7 +19,7 @@ use syscall::{
     RIGHTS_ALL, RIGHTS_EQ_RECV, cap_bind_sole_reference, cap_copy, cap_create_cspace,
     cap_create_notification, cap_delete, cap_derive, cap_info, cap_move,
     event_queue_create_observed, event_recv_entry, system_info, thread_exit, thread_set_affinity,
-    thread_sleep, thread_yield,
+    thread_yield,
 };
 use syscall_abi::{CAP_INFO_MEMORY_AVAILABLE, SyscallError, SystemInfoType};
 
@@ -369,16 +369,30 @@ fn cycles() -> u64
     ::bench::Counters::open().read().cycles
 }
 
-/// Cycle-counter ticks per millisecond on this CPU, measured over a 20 ms
-/// sleep against the kernel's elapsed-microseconds clock.
+/// Cycle-counter ticks per millisecond on this CPU, measured against the
+/// kernel's elapsed-microseconds clock over 20 ms in which the thread spins
+/// with no blocking call, so the CPU never idles: a CPU whose cycle counter
+/// stops while it waits for an interrupt (`wfi` on some riscv64 hardware)
+/// would otherwise read a fraction of the rate.
 fn cycles_per_ms() -> Result<u64, &'static str>
 {
-    let elapsed = || system_info(SystemInfoType::ElapsedUs as u64);
-    let us0 = elapsed().map_err(|_| "busy_cpu: system_info(ElapsedUs) failed")?;
+    /// The span of the measurement.
+    const SPAN_US: u64 = 20_000;
+    let elapsed = || {
+        system_info(SystemInfoType::ElapsedUs as u64)
+            .map_err(|_| "busy_cpu: system_info(ElapsedUs) failed")
+    };
+    let us0 = elapsed()?;
     let c0 = cycles();
-    thread_sleep(20).map_err(|_| "busy_cpu: thread_sleep failed")?;
-    let c1 = cycles();
-    let us1 = elapsed().map_err(|_| "busy_cpu: system_info(ElapsedUs) failed")?;
+    let (c1, us1) = loop
+    {
+        let c1 = cycles();
+        let us1 = elapsed()?;
+        if us1.saturating_sub(us0) >= SPAN_US
+        {
+            break (c1, us1);
+        }
+    };
     let us = us1.saturating_sub(us0).max(1);
     u128::from(c1.wrapping_sub(c0))
         .saturating_mul(1000)

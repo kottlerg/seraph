@@ -125,7 +125,7 @@ pub fn classify(entry: u64, due: u64, period: u64, interrupted: Interrupted) -> 
 
 /// One record as `SYS_SYSTEM_INFO(LateTicks)` returns it: the deadline in
 /// microseconds on the `ElapsedUs` clock, and the lateness and its host part
-/// in microseconds, each saturating at `u32::MAX` (over an hour).
+/// in microseconds, each saturating at [`SPAN_MAX`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LateTick
 {
@@ -138,6 +138,12 @@ pub struct LateTick
     /// `late`.
     pub host: u32,
 }
+
+/// The bound of a record's lateness and host part, in microseconds: 2^31 - 1,
+/// about 35.8 minutes. It keeps bit 63 of the `LATE_TICKS_SPAN` word clear, so
+/// the word, which `SYS_SYSTEM_INFO` returns in the primary register, never
+/// reads as a negative error code.
+pub const SPAN_MAX: u32 = i32::MAX.cast_unsigned();
 
 impl LateTick
 {
@@ -158,7 +164,7 @@ impl LateTick
         {
             return None;
         }
-        let narrow = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
+        let narrow = |v: u64| u32::try_from(v.min(u64::from(SPAN_MAX))).unwrap_or(SPAN_MAX);
         Some(Self {
             due: due_us,
             late: narrow(entry_us.saturating_sub(due_us)),
@@ -620,10 +626,33 @@ mod tests
         assert_eq!(tick.map(LateTick::span), Some(5_000 * (1 << 32) + 3_000));
 
         let long = LateTick::of(u64::MAX, 10, u64::MAX, us).map(|t| (t.late, t.host));
-        assert_eq!(long, Some((u32::MAX, u32::MAX)));
+        assert_eq!(long, Some((SPAN_MAX, SPAN_MAX)));
 
         assert_eq!(LateTick::of(100_000, 5, 0, us), None);
         assert_eq!(LateTick::of(100_000, 50_000, 0, |_| None), None);
+    }
+
+    // Defect guarded: a span word with bit 63 set, which the primary return
+    // register carries as a negative error code, so a tick 2^31 us or more
+    // late reads as a failed call rather than the record it is.
+    #[test]
+    fn a_span_word_is_never_negative()
+    {
+        let late_by = |late_us: u64| {
+            LateTick::of((1 + late_us) * 10, 10, late_us * 10, us)
+                .map(|t| (t.late, t.host, t.span()))
+        };
+        let below = u64::from(SPAN_MAX);
+        assert_eq!(
+            late_by(below).map(|(l, h, _)| (l, h)),
+            Some((SPAN_MAX, SPAN_MAX))
+        );
+        for late_us in [below + 1, 1 << 31, 1 << 32, (1 << 32) + 7, u64::MAX / 20]
+        {
+            let (late, host, span) = late_by(late_us).expect("a record");
+            assert_eq!((late, host), (SPAN_MAX, SPAN_MAX), "late {late_us} us");
+            assert!(span.cast_signed() >= 0, "late {late_us} us: span {span:#x}");
+        }
     }
 
     // Defect guarded: a record that carries anything beyond its deadline, its
@@ -778,10 +807,10 @@ mod tests
     }
 
     /// The asm instructions of a source line's code, in order: each literal
-    /// split at its `\n` and `;` separators, each trimmed, the empty ones
-    /// dropped, and each leading label (`1:`, `name:`) split off as an
-    /// item of its own, so the walk refuses it as a label and reads the
-    /// instruction after it.
+    /// split at its `\n` and `;` separators, its `\t` escapes read as
+    /// spaces, each trimmed, the empty ones dropped, and each leading label
+    /// (`1:`, `name:`) split off as an item of its own, so the walk refuses
+    /// it as a label and reads the instruction after it.
     fn instructions(line: &str) -> Vec<String>
     {
         let mut out = Vec::new();
@@ -792,6 +821,7 @@ mod tests
             .flat_map(|s| s.split("\\n").flat_map(|i| i.split(';')));
         for piece in pieces
         {
+            let piece = piece.replace("\\t", " ");
             let mut rest = piece.trim();
             while let Some((label, after)) = rest.split_once(':')
             {
@@ -814,9 +844,11 @@ mod tests
         out
     }
 
-    /// The returns to user mode in `src`: asm lines that are one of
-    /// `mnemonics`, less those whose comment marks them as not a return to
-    /// user mode (`late_tick:`); and the uses of the store fragment.
+    /// The returns to user mode in `src`: asm lines holding an instruction
+    /// that is one of `mnemonics` ([`instructions`], so one inside a literal
+    /// of several instructions or behind a label counts), less those whose
+    /// comment marks them as not a return to user mode (`late_tick:`); and
+    /// the uses of the store fragment.
     fn returns_and_stores(src: &str, mnemonics: &[&str]) -> (usize, usize, usize)
     {
         let mut returns = 0;
@@ -824,9 +856,9 @@ mod tests
         let mut stores = 0;
         for line in src.lines()
         {
-            let is_return = literals(line)
+            let is_return = instructions(line)
                 .iter()
-                .any(|l| mnemonics.contains(&l.as_str()));
+                .any(|i| mnemonics.contains(&i.as_str()));
             if is_return && line.contains("// late_tick:")
             {
                 exempt += 1;
@@ -914,12 +946,33 @@ mod tests
         "xor", "pop", "shl", "shr", "inc", "dec",
     ];
 
+    /// The riscv64 integer registers by number: the ABI name of `x<n>`.
+    const RISCV_ABI: [&str; 32] = [
+        "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1", "a0", "a1", "a2", "a3", "a4",
+        "a5", "a6", "a7", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "t3", "t4",
+        "t5", "t6",
+    ];
+
+    /// The one name of riscv64 register `reg`, whichever it is written by: its
+    /// ABI name for `x<n>` and for `fp` (`s0`); any other text as it is.
+    fn riscv_register(reg: &str) -> &str
+    {
+        if reg == "fp"
+        {
+            return "s0";
+        }
+        reg.strip_prefix('x')
+            .and_then(|n| n.parse::<usize>().ok())
+            .and_then(|n| RISCV_ABI.get(n).copied())
+            .unwrap_or(reg)
+    }
+
     /// Whether `insn` (one asm instruction, trimmed) writes `reg`, or may: a
     /// write to the register as the first operand, an instruction that writes
     /// it implicitly, a call, or anything the walk cannot read.
     fn writes(insn: &str, reg: &str) -> bool
     {
-        let (mnemonic, operands) = insn.split_once(' ').unwrap_or((insn, ""));
+        let (mnemonic, operands) = insn.split_once(char::is_whitespace).unwrap_or((insn, ""));
         let first = operands.split(',').next().unwrap_or("").trim();
         if reg == "eax"
         {
@@ -949,7 +1002,7 @@ mod tests
             || mnemonic.starts_with("csrs")
             || mnemonic.starts_with("csrc")
             || mnemonic == "fence";
-        !reads_only && first == reg
+        !reads_only && riscv_register(first) == riscv_register(reg)
     }
 
     /// Check each store of a resume PC in `src`: walking back from it, the
@@ -980,7 +1033,9 @@ mod tests
                     continue;
                 }
                 let insns = instructions(lines[back]);
-                if literals(lines[back]).is_empty()
+                // A macro's literal arguments are no instructions of its
+                // expansion, which may write the register.
+                if literals(lines[back]).is_empty() || prev.contains("!(")
                 {
                     return Err(format!(
                         "line {}: the walk from the store met code it cannot read: {prev}",
@@ -1131,10 +1186,28 @@ mod tests
             // A label alone before an unchanged load's store.
             "\"ld t0, 248(sp)\",\n\"2: csrw sepc, t0\",\nuser_resume_store_asm!(\"t0\"),",
             "\"ld t0, 248(sp)\",\n\"call {f}\",\nuser_resume_store_asm!(\"t0\"),",
+            // A clobber through the register's number.
+            "\"ld t0, 248(sp)\",\n\"addi x5, x5, 4\",\nuser_resume_store_asm!(\"t0\"),",
+            "\"ld t0, 248(sp)\",\n\"mv x5, a0\",\nuser_resume_store_asm!(\"t0\"),",
+            // A clobber with a tab after its mnemonic.
+            "\"ld t0, 248(sp)\",\n\"li\\tt0, 0\",\nuser_resume_store_asm!(\"t0\"),",
+            // A macro between, whose literal argument reads as no instruction.
+            "\"ld t0, 248(sp)\",\nclobber!(\"t0\"),\nuser_resume_store_asm!(\"t0\"),",
         ]
         {
             assert!(resume_pc_loads(bad, riscv_sepc_load).is_err(), "{bad}");
         }
+    }
+
+    // Defect caught: the return count read a return only as a whole literal,
+    // so one inside a literal of several instructions or behind a label was
+    // not counted, and a return added that way without its store passed.
+    #[test]
+    fn a_return_inside_a_longer_literal_is_counted()
+    {
+        let src = "\"swapgs\\n sysretq\",\n\"87: iretq\",\n\"csrw sepc, t0; sret\",";
+        assert_eq!(returns_and_stores(src, &["iretq", "sysretq"]), (2, 0, 0));
+        assert_eq!(returns_and_stores(src, &["sret"]), (1, 0, 0));
     }
 
     // Defect guarded: a return to user mode added without the store of its

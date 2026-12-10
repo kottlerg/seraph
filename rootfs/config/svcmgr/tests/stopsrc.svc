@@ -2,9 +2,9 @@
 # svcmgr's list of stop sources and oomd's program class.
 #
 # Recipe lives under /config/svcmgr/tests/, which svcmgr does NOT scan.
-# Co-staged with svctest (services-surface harness) in CI and stageable
-# by hand: copy this file into /config/svcmgr/services/ between
-# `cargo xtask build` and `cargo xtask run`. See docs/testing.md.
+# Co-staged with svctest (services-surface harness) by
+# `cargo xtask mkdisk --svctest ci` or `--svctest burn-in`; a hand copy
+# fails svctest's svctest_fixtures phase (docs/testing.md § Gating).
 #
 # stopsrc serves `ipc::stopsrc_labels` on the endpoint of the name it
 # provides: on request it starts one job, a child of its own binary holding

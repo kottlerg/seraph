@@ -108,20 +108,28 @@ const LOGD_RECLAIM_ROLE: &str = "logd-reclaim-child";
 /// refuse, and a record with a `code` field of [`LOGD_RECLAIM_EXIT_CODE`].
 /// The phase reads the record from logd's history, and the text line whole
 /// after it: a record leaves a sender's pending text line as it was. A
-/// refused record or a failed send panics, so the exit code differs.
+/// refused registration or record, or a failed send, panics, so the exit
+/// code differs. Every send, the registration and the records among them, is
+/// a raw stream message through [`logd_child_send`], since the std client
+/// drops a send logd leaves unanswered without telling the child.
 fn logd_reclaim_child_main() -> !
 {
     use ipc::stream_labels::{
-        LEVEL_INFO, RECORD_REJECTED, STREAM_BYTES, STREAM_RECORD, level_bits,
+        LEVEL_INFO, RECORD_ACCEPTED, RECORD_REJECTED, STREAM_BYTES, STREAM_RECORD,
+        STREAM_REGISTER_NAME, level_bits,
     };
 
-    std::os::seraph::log::register_name(LOGD_RECLAIM_NAME);
     let cap = std::os::seraph::log::acquire();
     let send = |id: u64, bytes: &[u8]| {
         let label = id | ((bytes.len() as u64) << 16) | level_bits(LEVEL_INFO);
         let msg = ipc::IpcMessage::builder(label).bytes(0, bytes).build();
         logd_child_send(cap, &msg, "logd_reclaim child").label
     };
+    assert_eq!(
+        send(STREAM_REGISTER_NAME, LOGD_RECLAIM_NAME),
+        0,
+        "logd_reclaim child: logd refused the name"
+    );
     send(STREAM_BYTES, LOGD_PARTIAL_TEXT);
     // A message length of 5 with no message bytes after it.
     assert_eq!(
@@ -129,7 +137,13 @@ fn logd_reclaim_child_main() -> !
         RECORD_REJECTED,
         "logd_reclaim child: logd accepted a malformed record"
     );
-    std::os::seraph::log!("logd-reclaim child exiting"; code = LOGD_RECLAIM_EXIT_CODE);
+    let mut record = ipc::log_record::RecordWriter::new(format_args!("logd-reclaim child exiting"));
+    record.field("code", format_args!("{LOGD_RECLAIM_EXIT_CODE}"));
+    assert_eq!(
+        send(STREAM_RECORD, record.as_bytes()),
+        RECORD_ACCEPTED,
+        "logd_reclaim child: logd refused the code record"
+    );
     send(STREAM_BYTES, LOGD_RESUMED_TEXT);
     std::process::exit(LOGD_RECLAIM_EXIT_CODE)
 }

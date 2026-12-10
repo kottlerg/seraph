@@ -16,10 +16,10 @@ use alloc::vec::Vec;
 
 use super::aml::{
     Device, Ident, Prior, collect_of, data_object_len, device_of, integer, name_string, package,
-    range_of, record, same, template, term_holds,
+    range_of, record, same, term_holds,
 };
-use super::{byte, sdt_length};
-use crate::aml::{CrsResource, MAX_DEPTH, Term};
+use super::{byte, le16, le32, sdt_length};
+use crate::aml::{MAX_CRS_RESOURCES, MAX_DEPTH, Term};
 use crate::root_routes::{
     AcpiRoutes, Dev, Link, RootRoute, Source, Take, link_line, method_of, name_of, prt_elements,
     prt_entry, take,
@@ -246,9 +246,10 @@ pub(crate) fn take_holds<'a>(d: &Dev<'a>, name: Option<[u8; 4]>) -> Take<'a>
     expected
 }
 
-/// [`link_line`] gives the interrupt at `index` of the one link device of `links`
-/// named `name`: none when no link device or several have the name, or its
-/// `_CRS` is not static or reports fewer interrupts. Returns it.
+/// [`link_line`] gives the interrupt of the descriptor at `index` of the
+/// static `_CRS` of the one link device of `links` named `name`: none when no
+/// link device or several have the name, its `_CRS` is not static or has fewer
+/// descriptors, or that descriptor allocates no interrupt. Returns it.
 pub(crate) fn link_line_holds(links: &[Link], name: [u8; 4], index: u32) -> Option<u32>
 {
     let mut named = None;
@@ -266,8 +267,7 @@ pub(crate) fn link_line_holds(links: &[Link], name: [u8; 4], index: u32) -> Opti
         (Some(link), 1) => link
             .lines
             .as_ref()
-            .and_then(|lines| lines.get(usize::try_from(index).ok()?))
-            .copied(),
+            .and_then(|lines| *lines.get(usize::try_from(index).ok()?)?),
         _ => None,
     };
     assert_eq!(
@@ -398,21 +398,65 @@ fn entries_of(prt: &[u8]) -> Vec<(u8, u8, Source)>
     out
 }
 
-/// The interrupt lines of the resource template `crs`, in order, of the
-/// resources [`super::aml`] reads from it.
-fn interrupts_of(crs: &[u8]) -> Vec<u32>
+/// The interrupt each resource descriptor of the template `crs` allocates,
+/// in template order (ACPI 6.5 § 6.4): for an IRQ descriptor (small
+/// item 0x4, 2 or 3 bytes) its lowest mask bit, for an Extended Interrupt
+/// descriptor (large item 0x89, at least 6 bytes) its first interrupt when
+/// its count is at least one, and none for every other descriptor, at most
+/// [`MAX_CRS_RESOURCES`] of them, ending at the End Tag (small item 0xF) or at
+/// a descriptor that runs past the template.
+fn interrupts_of(crs: &[u8]) -> Vec<Option<u32>>
 {
-    let reported = template(crs);
-    reported
-        .resources
-        .iter()
-        .take(reported.count)
-        .filter_map(|r| match r
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while out.len() < MAX_CRS_RESOURCES
+    {
+        let Some(tag) = byte(crs, pos)
+        else
         {
-            Some(CrsResource::Interrupt { line, .. }) => Some(*line),
-            _ => None,
-        })
-        .collect()
+            break;
+        };
+        let large = tag & 0x80 != 0;
+        let (body, length) = if large
+        {
+            let Some(length) = pos.checked_add(1).and_then(|at| le16(crs, at))
+            else
+            {
+                break;
+            };
+            (pos.saturating_add(3), usize::from(length))
+        }
+        else
+        {
+            (pos.saturating_add(1), usize::from(tag & 0x07))
+        };
+        let Some(next) = body.checked_add(length).filter(|&next| next <= crs.len())
+        else
+        {
+            break;
+        };
+        if !large && (tag >> 3) & 0x0F == 0x0F
+        {
+            break;
+        }
+        let line = if !large && (tag >> 3) & 0x0F == 0x4 && matches!(length, 2 | 3)
+        {
+            le16(crs, body)
+                .filter(|&mask| mask != 0)
+                .map(u16::trailing_zeros)
+        }
+        else if tag == 0x89 && length >= 6 && byte(crs, body.saturating_add(1)).unwrap_or(0) >= 1
+        {
+            le32(crs, body.saturating_add(2))
+        }
+        else
+        {
+            None
+        };
+        out.push(line);
+        pos = next;
+    }
+    out
 }
 
 /// The name of the `Device` (0x5B 0x82) at `pos` of `bytes`: the last segment of

@@ -152,7 +152,7 @@ pub fn name_block(req: &IpcMessage, at: usize, max: usize) -> Option<&[u8]>
 
 /// Wire-protocol version of [`procmgr_labels`]; bumped as the block comment above
 /// the label modules describes, which also lists its runtime check, if any.
-pub const PROCMGR_LABELS_VERSION: u32 = 26;
+pub const PROCMGR_LABELS_VERSION: u32 = 27;
 pub mod procmgr_labels;
 
 pub mod procmgr_snapshot;
@@ -171,7 +171,7 @@ pub mod sched_policy;
 
 /// Wire-protocol version of [`memmgr_labels`]; bumped as the block comment above
 /// the label modules describes, which also lists its runtime check, if any.
-pub const MEMMGR_LABELS_VERSION: u32 = 28;
+pub const MEMMGR_LABELS_VERSION: u32 = 29;
 pub mod memmgr_labels;
 
 pub mod memmgr_capture;
@@ -188,7 +188,7 @@ pub mod procmgr_process_state;
 
 /// Wire-protocol version of [`svcmgr_labels`]; bumped as the block comment above
 /// the label modules describes, which also lists its runtime check, if any.
-pub const SVCMGR_LABELS_VERSION: u32 = 18;
+pub const SVCMGR_LABELS_VERSION: u32 = 19;
 pub mod svcmgr_labels;
 
 /// Wire-protocol version of [`stop_labels`]; bumped as the block comment above
@@ -226,7 +226,7 @@ pub mod timed_errors;
 
 /// Wire-protocol version of [`pwrmgr_labels`]; bumped as the block comment above
 /// the label modules describes, which also lists its runtime check, if any.
-pub const PWRMGR_LABELS_VERSION: u32 = 3;
+pub const PWRMGR_LABELS_VERSION: u32 = 4;
 pub mod pwrmgr_labels;
 
 pub mod pwrmgr_errors;
@@ -306,7 +306,7 @@ pub mod blk_labels;
 
 /// Wire-protocol version of [`serial_labels`]; bumped as the block comment above
 /// the label modules describes, which also lists its runtime check, if any.
-pub const SERIAL_LABELS_VERSION: u32 = 3;
+pub const SERIAL_LABELS_VERSION: u32 = 4;
 pub mod serial_labels;
 
 pub mod serial_errors;

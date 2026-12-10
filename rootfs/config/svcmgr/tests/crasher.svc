@@ -1,9 +1,9 @@
 # /tests/fixtures/service-modes crasher — deliberate-crash fixture for svcmgr's restart path.
 #
 # Recipe lives under /config/svcmgr/tests/, which svcmgr does NOT scan.
-# Co-staged with svctest (services-surface harness) in CI and stageable
-# by hand: copy this file into /config/svcmgr/services/ between
-# `cargo xtask build` and `cargo xtask run`. See docs/testing.md.
+# Co-staged with svctest (services-surface harness) by
+# `cargo xtask mkdisk --svctest ci`; a hand copy fails svctest's
+# svctest_fixtures phase (docs/testing.md § Gating).
 #
 # Exercises restart-surface preservation: on every spawn crasher asserts
 # its argv / env / cwd / seed match this recipe, logs `[crasher] … ok`,

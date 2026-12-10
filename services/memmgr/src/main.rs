@@ -1609,21 +1609,25 @@ unsafe fn write_pages(cap: u64, offset: u64, src: &[u8]) -> Result<(), i64>
 
 /// Map one pool frame as the next arena page and carve it into free slots.
 /// Returns `false` if the pool cannot spare a page, both arena zones are
-/// spent, or the map fails.
+/// spent, or the map fails. The page's address is read after the selection,
+/// which can itself grow the arena (`Cuts::map_arena_page`, when a released
+/// window's part is filed).
 fn arena_grow(l: &mut MemLedger) -> bool
 {
-    let Some(va) = l.arena.store().layout.page_va(l.arena.pages())
-    else
-    {
-        return false;
-    };
     let Ok(grant) = select(l, 1, Fit::Contiguous)
     else
     {
         return false;
     };
     let (outer, _, phys) = grant.entries[0];
-    // SAFETY: `va` is arena page `pages()`, the next one, not yet mapped.
+    let Some(va) = l.arena.store().layout.page_va(l.arena.pages())
+    else
+    {
+        return_taken(l, outer, 1, phys);
+        return false;
+    };
+    // SAFETY: `va` is arena page `pages()`, the next one, read after the
+    // selection that could map one, so not yet mapped.
     if !unsafe { map_self_page(l, outer, va) }
     {
         return_taken(l, outer, 1, phys);
@@ -2049,8 +2053,9 @@ fn grant_rights(badge: u64) -> u64
 /// it (a teardown of its requester waits in procmgr, [`handle_process_died`]),
 /// but counts toward the zeroing thread's run limit ([`RUN_LIMIT_TICKS`]): about a
 /// second at the 1 GiB/s of a slow memory system, five times under the limit
-/// (docs/limits.md § memmgr).
-const GRANT_REPLY_PAGES: u32 = 1 << 18;
+/// (docs/limits.md § memmgr). The value is the IPC contract's
+/// ([`memmgr_labels::GRANT_REPLY_PAGES`]), which a caller sizes its requests by.
+const GRANT_REPLY_PAGES: u32 = memmgr_labels::GRANT_REPLY_PAGES;
 
 /// Run `f` with neither G nor the turn's stripe held, then take the stripe of
 /// `key` and G again, in that order (services/memmgr/docs/memory-pool.md

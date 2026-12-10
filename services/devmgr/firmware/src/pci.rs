@@ -737,6 +737,25 @@ pub enum FileUnreached
     Unknown,
 }
 
+impl FileUnreached
+{
+    /// What a `MAP_MSI` of the file that did not map it leaves, `failed` the
+    /// IOMMU driver's error label for a call made, `None` when no call was
+    /// made (no driver known, or none serving while a restart runs):
+    /// [`Self::Unknown`] for `HARDWARE_TIMEOUT` from a call made, whose
+    /// instance may have mapped the file before it died; [`Self::Refused`]
+    /// for any other label, and when no call was made, which mapped nothing.
+    #[must_use]
+    pub const fn of_map_msi(failed: Option<u64>) -> Self
+    {
+        match failed
+        {
+            Some(ipc::iommu_errors::HARDWARE_TIMEOUT) => Self::Unknown,
+            Some(_) | None => Self::Refused,
+        }
+    }
+}
+
 /// Check that every one of the minted targets `messages` fits the function
 /// (`fits`), then make the interrupt file each one sits on reachable by the
 /// device (`reach`: `Ok(true)` when it newly mapped the file, `Ok(false)`
@@ -1526,5 +1545,23 @@ mod tests
         assert_eq!(io_bar_size(0xFFFF_FFE1), 0x20);
         assert_eq!(io_bar_size(0x0000_FFE1), 0x20);
         assert_eq!(io_bar_size(0xFFFF_0001), 0);
+    }
+    // Defect caught: a `MAP_MSI` that no instance received, because none
+    // served while a restart ran, failed with HARDWARE_TIMEOUT and was read
+    // as a call whose instance may have mapped the file, so the bind kept a
+    // file the domain never got and refused itself instead of falling back.
+    #[test]
+    fn only_a_call_made_leaves_a_file_unknown()
+    {
+        use ipc::iommu_errors::{HARDWARE_TIMEOUT, INVALID_REQUEST};
+        assert_eq!(FileUnreached::of_map_msi(None), FileUnreached::Refused);
+        assert_eq!(
+            FileUnreached::of_map_msi(Some(INVALID_REQUEST)),
+            FileUnreached::Refused
+        );
+        assert_eq!(
+            FileUnreached::of_map_msi(Some(HARDWARE_TIMEOUT)),
+            FileUnreached::Unknown
+        );
     }
 }

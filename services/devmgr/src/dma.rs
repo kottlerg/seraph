@@ -6,18 +6,16 @@
 //! devmgr's DMA endpoint: the DMA capability of each DMA-capable device's
 //! driver, and the thread that serves it.
 //!
-//! [`DmaService::start`] creates the endpoint and the thread that receives
-//! on it. For each DMA-capable device devmgr carves, [`DmaService::grant`]
-//! registers the device in the shared [`DmaTable`] with its confinement and
-//! derives a SEND on the endpoint badged with the device's badge, which
-//! devmgr keeps and from which it derives the driver's copy
-//! (`driver_binding::resources::SLOT_DMA`). The thread serves `DMA_MAP`,
-//! `DMA_UNMAP`, and `DMA_FAULTS` (`ipc::devmgr_dma_labels`) on its own, at the boot drivers'
-//! level (`BOOT_DRIVER_PRIORITY`, above devmgr's), so a driver's mapping never
-//! waits for the control thread: that thread makes nested calls (a
-//! `READ_VERIFIED` of a driver image reads it through virtio-blk, which maps
-//! the read's buffer) and settles a batch whose drivers map their rings
-//! before they report ready.
+//! [`DmaService::start`] creates the endpoint and the thread that receives on it. For each
+//! DMA-capable device devmgr carves, [`DmaService::grant`] registers the device in the shared
+//! [`DmaTable`] with its confinement and derives a SEND on the endpoint badged with the device's
+//! badge, which devmgr keeps and from which it derives the driver's copy
+//! (`driver_binding::resources::SLOT_DMA`). The thread serves `DMA_MAP`, `DMA_UNMAP`, and
+//! `DMA_FAULTS` (`ipc::devmgr_dma_labels`) on its own, at the boot drivers' level
+//! (`BOOT_DRIVER_PRIORITY`, above devmgr's), so a driver's mapping never waits for the control
+//! thread: that thread makes nested calls (a `READ_VERIFIED` of a driver image reads it through
+//! virtio-blk, whose one thread may be blocked in a `DMA_MAP` for a region another client
+//! registers) and settles a batch whose drivers map their rings before they report ready.
 //!
 //! A device the IOMMU confines gets an IOVA from its own IOVA space for each
 //! mapping, and the thread has the IOMMU driver install the mapping (`MAP`,
@@ -453,9 +451,9 @@ impl DmaGrant
     /// life (`UNMAP` refuses it; only its `BLOCK` removes it), and
     /// `Ok(false)` when the device reached it already. Fails, logged, with
     /// [`FileUnreached::Refused`] when the table refuses the page, no IOMMU
-    /// driver is known, or the driver refuses `MAP_MSI`, the page then let
-    /// go of; with [`FileUnreached::Unknown`] when `MAP_MSI` fails with
-    /// `HARDWARE_TIMEOUT`, whose call may have mapped the file before its
+    /// driver is known or none serves (a restart runs), or the driver refuses
+    /// `MAP_MSI`, the page then let go of; with [`FileUnreached::Unknown`]
+    /// when a `MAP_MSI` call made fails with `HARDWARE_TIMEOUT` ([`FileUnreached::of_map_msi`]), whose call may have mapped the file before its
     /// instance died, the page then held for the domain's life as a mapped
     /// one is.
     pub fn reach_interrupt_file(&self, file: u64) -> Result<bool, FileUnreached>
@@ -495,8 +493,9 @@ impl DmaGrant
                 return Err(FileUnreached::Refused);
             }
         };
-        // With no client no `MAP_MSI` was sent, so nothing was mapped.
-        let refused = match self.shared.client().map(|c| c.map_msi(handle, file))
+        // With no client, or no instance serving, no `MAP_MSI` was sent, so
+        // nothing was mapped.
+        let failed = match self.shared.client().and_then(|c| c.map_msi(handle, file))
         {
             Some(Ok(())) => return Ok(true),
             Some(Err(code)) =>
@@ -507,24 +506,24 @@ impl DmaGrant
                     file,
                     code
                 );
-                if code == iommu_errors::HARDWARE_TIMEOUT
-                {
-                    return Err(FileUnreached::Unknown);
-                }
-                FileUnreached::Refused
+                Some(code)
             }
             None =>
             {
                 std::os::seraph::log!(
-                    warn: "device {}: interrupt file {:#x} not mapped, no IOMMU driver",
+                    warn: "device {}: interrupt file {:#x} not mapped, no IOMMU driver serving",
                     self.device_badge,
                     file
                 );
-                FileUnreached::Refused
+                None
             }
         };
-        lock(&self.shared.table).release_interrupt_file(self.device_badge, file);
-        Err(refused)
+        let unreached = FileUnreached::of_map_msi(failed);
+        if unreached == FileUnreached::Refused
+        {
+            lock(&self.shared.table).release_interrupt_file(self.device_badge, file);
+        }
+        Err(unreached)
     }
 
     /// Withdraw the device's DMA: revoke every copy of its DMA capability

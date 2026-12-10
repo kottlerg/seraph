@@ -13,14 +13,22 @@
 //! wrappers `syscall_ipc_call`, `syscall_ipc_recv`, `syscall_ipc_reply` and
 //! `syscall_ipc_reply_recv` (which carry the message registers MR0..MR5), and
 //! `syscall4_any` (every register the kernel can write declared clobbered,
-//! behind the untyped `raw_syscall3` and `raw_syscall4`).
+//! behind the untyped `raw_syscall3` and `raw_syscall4`), and
+//! `syscall3_continued` to `syscall6_continued` (every argument register
+//! declared clobbered), which serve the continued syscalls of
+//! `core/kernel/docs/syscalls.md` § Continued Syscalls.
 //!
 //! # Safety
 //!
 //! Every wrapper is an `unsafe fn` with one contract: `nr` must be a syscall
 //! number the kernel defines, and the remaining arguments must be that call's
-//! arguments, in the order `core/kernel/docs/syscalls.md` gives. Beyond that, the
-//! call's effects on memory must leave every live Rust object intact:
+//! arguments, in the order `core/kernel/docs/syscalls.md` gives. A continued
+//! syscall (`SYS_MEM_MAP`, `SYS_MEM_UNMAP`, `SYS_MEM_PROTECT`, `SYS_MMIO_MAP`,
+//! `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE`, `SYS_MEMORY_COPY`), whose
+//! continuation rewrites its argument registers, goes only through a
+//! `*_continued` wrapper or `syscall4_any`; `syscall2` to `syscall6` declare their argument
+//! registers input only and must not issue it. Beyond that, the call's effects
+//! on memory must leave every live Rust object intact:
 //!
 //! - a pointer argument must be valid for the access the call's contract specifies;
 //! - a call that reads or writes the calling thread's registered IPC buffer page
@@ -43,8 +51,10 @@
 //!   that thread.
 //!
 //! The exception is `syscall4_any`, which accepts any `nr` and arguments under
-//! its own `# Safety`. The kernel ABI's register clobbers are declared in each
-//! wrapper's asm.
+//! its own `# Safety`. Each wrapper's asm declares the registers the kernel
+//! writes for the calls the wrapper may issue: a syscall that writes a register
+//! other than the result goes only through a wrapper that declares it an
+//! output or a clobber.
 
 #[cfg(target_arch = "x86_64")]
 #[path = "x86_64/mod.rs"]

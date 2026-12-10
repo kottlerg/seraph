@@ -347,7 +347,8 @@ impl Named
     /// # Errors
     /// [`ErrorKind::Fields`] when `path` is given for a role that takes
     /// none, or missing for one that takes one; [`ErrorKind::Path`] when it
-    /// is not in its form.
+    /// is not in its form; [`ErrorKind::Disk`] for a PCI location whose
+    /// device is past 31 or function past 7, which no line names.
     pub fn new(
         role: Role,
         path: Option<&str>,
@@ -362,6 +363,11 @@ impl Named
             (false, None) => None,
             (true, None) | (false, Some(_)) => return Err(ErrorKind::Fields),
         };
+        if let Disk::Pci(at) = disk
+            && (at.device > MAX_PCI_DEVICE || at.function > MAX_PCI_FUNCTION)
+        {
+            return Err(ErrorKind::Disk);
+        }
         Ok(Self {
             role,
             path,
@@ -1027,6 +1033,33 @@ mod tests
                     .all(|&role| statement.entries().iter().any(|entry| entry.role == role))
             });
         assert!(taken, "no seed names a partition for every role");
+    }
+
+    // Defect caught: a PCI location no line names taken by `Named::new` and
+    // rendered as text that parses to another disk (function 0x10 as `0`).
+    #[test]
+    fn a_named_entry_refuses_a_pci_location_no_line_names()
+    {
+        let at = |device, function| {
+            Disk::Pci(PciLocation {
+                segment: 0,
+                bus: 0,
+                device,
+                function,
+            })
+        };
+        for disk in [at(32, 0), at(0, 8), at(0, 0x10)]
+        {
+            assert_eq!(
+                Named::new(Role::Swap, None, disk, [0; 16]).err(),
+                Some(ErrorKind::Disk),
+                "{disk:?}"
+            );
+        }
+        assert_eq!(
+            Named::new(Role::Swap, None, at(31, 7), [0; 16]).map(|n| n.disk),
+            Ok(at(31, 7))
+        );
     }
 }
 

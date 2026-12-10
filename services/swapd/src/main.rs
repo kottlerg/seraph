@@ -130,9 +130,10 @@ fn main()
         std::os::seraph::log!(warn: "swap partition holds no slot");
         std::process::exit(0);
     }
-    let restore_buf = buffer(partition, ipc_buf);
-    let write_buf = buffer(partition, ipc_buf);
-    let want_buf = buffer(partition, ipc_buf);
+    let mut lost = false;
+    let restore_buf = buffer(partition, ipc_buf, &mut lost);
+    let write_buf = buffer(partition, ipc_buf, &mut lost);
+    let want_buf = buffer(partition, ipc_buf, &mut lost);
     let want = want_notification();
     std::os::seraph::thread::touch_stack::<STACK_TOUCH_BYTES>();
     touch_heap();
@@ -145,6 +146,10 @@ fn main()
         geometry,
         lost: AtomicBool::new(false),
     });
+    if lost
+    {
+        swap.lose();
+    }
     let Some(pressure) = std::os::seraph::memory_pressure_notification()
     else
     {
@@ -227,8 +232,11 @@ struct Buffer
 /// device reading and writing it) with a derivation of its cap lent to the
 /// driver. The region's liveness cap is kept and never deleted, so the
 /// region lasts until swapd ends or vfsd retires the partition at its next
-/// hand-out. A refused registration ends swapd with a fault.
-fn buffer(partition: u64, ipc_buf: *mut u64) -> Buffer
+/// hand-out. A registration refused `DEVICE_FAULT` sets `lost` and gives a
+/// buffer with no region: the driver fails every request, and a new instance
+/// would meet the same driver, so swapd serves on with the partition lost.
+/// Any other refusal ends swapd with a fault.
+fn buffer(partition: u64, ipc_buf: *mut u64, lost: &mut bool) -> Buffer
 {
     let cap = grant();
     let lent = syscall::cap_derive(cap, syscall::RIGHTS_MEM_MAP_RW)
@@ -244,6 +252,11 @@ fn buffer(partition: u64, ipc_buf: *mut u64) -> Buffer
     match (reply.label, reply.caps())
     {
         (ipc::blk_errors::SUCCESS, &[region, _liveness]) => Buffer { cap, region },
+        (ipc::blk_errors::DEVICE_FAULT, _) =>
+        {
+            *lost = true;
+            Buffer { cap, region: 0 }
+        }
         (label, _) => fail(format_args!(
             "BLK_REGISTER_REGION refused, label={label:#x}"
         )),

@@ -3,11 +3,10 @@
 
 // services/svcmgr/src/sink_bound.rs
 
-//! svcmgr's log calls while it watches the start of a log-sink instance that
-//! no receiver certainly stands in for before its gate
-//! (`SinkStart::receives_before_gate`):
-//! each is made under the watch's next deadline
-//! (`std::os::seraph::with_call_deadline`, `Watch::call_bound_ms`), so no line
+//! svcmgr's log calls while it watches the start of a log-sink instance whose
+//! gate is closed, whether or not init-logd stood beside it at its start
+//! (`SinkStart::log_call_bound_ms`): each is made under the watch's next
+//! deadline (`std::os::seraph::with_call_deadline`), so no line
 //! svcmgr writes to an instance whose gate stays closed holds its only thread
 //! past the report or the kill, and a line the deadline cuts is dropped
 //! (`services/svcmgr/docs/restart-protocol.md` § Log sink start and emergency
@@ -62,16 +61,15 @@ impl WatchedStart
 }
 
 /// Run `log`, one log call of svcmgr's, under the watch's next deadline while
-/// the running log-sink instance has no receiver beside it before its gate;
-/// as it is otherwise. A watch already due gives no time, so the call is not
+/// the running log-sink instance's gate is closed and its kill not taken
+/// (`SinkStart::log_call_bound_ms`); as it is otherwise. A watch already due gives no time, so the call is not
 /// made: the main loop's next pass reads the open Notification and makes what
 /// is due.
 pub(crate) fn bounded<R>(log: impl FnOnce() -> R) -> R
 {
     let bound = WATCHED
         .with(Cell::get)
-        .filter(|start| !start.receives_before_gate())
-        .and_then(|start| start.poll(crate::now_ns()).call_bound_ms());
+        .and_then(|start| start.log_call_bound_ms(crate::now_ns()));
     match bound
         .and_then(|ms| std::time::Instant::now().checked_add(std::time::Duration::from_millis(ms)))
     {

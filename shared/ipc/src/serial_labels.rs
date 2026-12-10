@@ -32,7 +32,10 @@
 /// are on the line (output a power-off or reset may follow) sets
 /// [`SERIAL_WRITE_SENT`]. A write that waits on a transmitter that makes no
 /// progress (a full ring, or a `SERIAL_WRITE_SENT` wait) is answered
-/// [`super::serial_errors::STALLED`] after the driver's stall bound.
+/// [`super::serial_errors::STALLED`] after the driver's stall bound, with
+/// `data[0]` the count of the call's bytes the driver took: written, or in
+/// its transmit ring to be written. Those bytes are never sent again; the
+/// rest, if any, were not taken.
 ///
 /// # Label encoding
 /// - Bits 0-15: label ID (`SERIAL_WRITE_BYTES`)

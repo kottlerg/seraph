@@ -150,11 +150,15 @@ pub const QUERY_DEVICE_INFO: u64 = 2;
 /// `<PLATFORM_TABLES_PATH>/<entry>`, takes the one whose OEM table ID is
 /// the XSDT's and adds its device records, then deletes the cap
 /// (docs/driver-binding.md § Platform Description Tables). The
-/// drivers-directory pass (the listing, procmgr's read and verification
-/// of each entry ([`super::procmgr_labels::READ_VERIFIED`] in the driver
-/// role) and devmgr's read of its declaration from the verified body, and
-/// the bind of every PCI device and platform device record still unbound
-/// that a declaration matches, the RTC's among them), the
+/// drivers-directory pass (procmgr's read and verification of the
+/// directory's signed index, `/services/drivers/index`
+/// ([`super::procmgr_labels::READ_VERIFIED`] in the configuration role),
+/// procmgr's read and verification of each entry the index names, in the
+/// driver role, accepted only when its body's SHA-512 is the index line's,
+/// devmgr's read of its declaration from the verified body, a listing that
+/// only reports files the index does not name, and the bind of every PCI
+/// device and platform device record still unbound that a declaration
+/// matches, the RTC's among them), the
 /// [`super::procmgr_labels::CREATE_PROCESS`] calls from the verified runs
 /// and the bootstrap rounds they make, and the settle that waits for each driver to
 /// report ready ([`DRIVER_READY`]), run on devmgr's control thread
@@ -167,9 +171,12 @@ pub const QUERY_DEVICE_INFO: u64 = 2;
 /// Each spawn is attempted once per boot, with two exceptions: a restart
 /// after a served driver's death, and a start whose verified read or
 /// create procmgr refused with an error a later one can outlive, which
-/// devmgr retries a bounded number of times (`services/devmgr/docs/responsibilities.md` § Create retry).
-/// On a failure that is not retried (missing binary, ELF corrupt, carve
-/// failure, a refused signature, a driver that died or did not report
+/// devmgr retries a bounded number of times, as it does a read of the index
+/// refused so (`services/devmgr/docs/responsibilities.md` § Create retry). A directory
+/// with no index, or one procmgr refuses otherwise, binds no driver of the
+/// directory (docs/driver-binding.md § Driver Declarations). On a failure
+/// that is not retried (missing binary, ELF corrupt, carve failure, a
+/// refused signature, a driver that died or did not report
 /// ready within the settle bound, etc.), or once the retries are given
 /// up, devmgr marks the driver unavailable for this boot and replies
 /// [`super::devmgr_errors::NO_DEVICE`] to a subsequent [`QUERY_DEVICE`]

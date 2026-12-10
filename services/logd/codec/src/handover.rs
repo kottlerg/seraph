@@ -85,6 +85,11 @@ pub const fn drives_handover(badge: u64) -> bool
     badge == HANDOVER_SENDER_BADGE
 }
 
+/// The retry hint init-logd gives a flush once real-logd's drain has begun
+/// ([`unserved_reply`]): real-logd's owner thread takes the endpoint's calls
+/// within the handover, milliseconds away.
+pub const DRAINING_FLUSH_RETRY_MS: u32 = 10;
+
 /// init-logd's answer to a request on the master log endpoint that it does
 /// not serve: any label but the stream labels, and the handover labels on
 /// real-logd's SEND (`services/logd/docs/handover-protocol.md` § Answers
@@ -97,14 +102,26 @@ pub const fn drives_handover(badge: u64) -> bool
 ///   `QUERY_STALE`, which a follower reads as the end of the logd instance it
 ///   reached and subscribes again.
 /// * `LOG_FLUSH`: `FLUSH_DENIED` on a badge without `LOG_FLUSH_AUTHORITY`,
-///   the request's own refusal for one that does not decode, and otherwise
-///   `FLUSHED`, the answer that holds: init-logd writes each line it takes
-///   before it answers the sender.
+///   the request's own refusal for one that does not decode, and otherwise,
+///   before `drain_begun` (real-logd's first `HANDOVER_PULL` or
+///   `HANDOVER_RELEASE`), `FLUSHED`, the answer that holds: init-logd
+///   writes each line it takes before it answers the sender, and holds no
+///   persistent store. Once the drain has begun real-logd may have opened its
+///   sinks and its persistent store, which only it ends or reopens, so the
+///   answer is `FLUSH_PENDING` with token 0, which no logd issues, and a
+///   retry hint of [`DRAINING_FLUSH_RETRY_MS`]: the client asks again, for a
+///   new flush, until real-logd's owner thread takes the call, so real-logd
+///   marks the token itself.
 /// * `HANDOVER_PULL` and `HANDOVER_RELEASE`: [`HANDOVER_REFUSED`].
 /// * Any other label, `GET_LOG_CAP` included, the empty reply: no protocol
 ///   is spoken with it, and `GET_LOG_CAP`'s caller finds no capability in it.
 #[must_use]
-pub fn unserved_reply(msg: &IpcMessage) -> IpcMessage
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "`drain_begun` is the one fact of init-logd's loop the answer turns on, named and \
+              documented here"
+)]
+pub fn unserved_reply(drain_begun: bool, msg: &IpcMessage) -> IpcMessage
 {
     match msg.label & STATUS_MASK
     {
@@ -119,10 +136,13 @@ pub fn unserved_reply(msg: &IpcMessage) -> IpcMessage
             {
                 return ipc::log_flush::refusal(FLUSH_DENIED);
             }
-            // init-logd holds no persistent store, so an orderly end clears
-            // nothing here and a resume reopens nothing.
             match ipc::log_flush::decode_request(msg)
             {
+                Ok(_) if drain_begun => FlushAnswer::Pending {
+                    token: 0,
+                    retry_ms: DRAINING_FLUSH_RETRY_MS,
+                }
+                .reply(),
                 Ok(request) => FlushAnswer::Flushed {
                     token: request.token.unwrap_or(0),
                 }
@@ -702,25 +722,25 @@ mod tests
 
         for badge in [LOG_FOLLOW_AUTHORITY, LOG_QUERY_AUTHORITY]
         {
-            let reply = super::unserved_reply(&badged(subscribe_request(5), badge));
+            let reply = super::unserved_reply(false, &badged(subscribe_request(5), badge));
             assert_eq!(Subscribed::decode(&reply).err(), Some(QUERY_STALE));
-            let reply = super::unserved_reply(&badged(slots_request(None), badge));
+            let reply = super::unserved_reply(false, &badged(slots_request(None), badge));
             assert_eq!(reply_status(reply.label), QUERY_STALE);
             let history = ipc::IpcMessage::builder(QUERY_HISTORY)
                 .word(0, u64::from(ipc::LOG_LABELS_VERSION))
                 .build();
-            let reply = super::unserved_reply(&badged(history, badge));
+            let reply = super::unserved_reply(false, &badged(history, badge));
             assert_eq!(reply_status(reply.label), QUERY_STALE);
         }
-        let reply = super::unserved_reply(&badged(
-            subscribe_request(5),
-            ipc::log_badges::LOG_BADGE_FIRST_CHILD,
-        ));
+        let reply = super::unserved_reply(
+            false,
+            &badged(subscribe_request(5), ipc::log_badges::LOG_BADGE_FIRST_CHILD),
+        );
         assert_eq!(Subscribed::decode(&reply).err(), Some(QUERY_DENIED));
         let other = ipc::IpcMessage::builder(ipc::log_labels::QUERY_SLOTS)
             .word(0, u64::from(ipc::LOG_LABELS_VERSION) + 1)
             .build();
-        let reply = super::unserved_reply(&badged(other, LOG_QUERY_AUTHORITY));
+        let reply = super::unserved_reply(false, &badged(other, LOG_QUERY_AUTHORITY));
         assert_eq!(reply_status(reply.label), QUERY_VERSION_MISMATCH);
     }
 
@@ -731,14 +751,14 @@ mod tests
         use ipc::log_labels::{LOG_CONTROL_AUTHORITY, LOG_QUERY_AUTHORITY, SINK_SET};
         use ipc::log_query::{QUERY_DENIED, QUERY_STALE, reply_status};
 
-        let reply = super::unserved_reply(&badged(list_request(0), LOG_CONTROL_AUTHORITY));
+        let reply = super::unserved_reply(false, &badged(list_request(0), LOG_CONTROL_AUTHORITY));
         assert_eq!(decode_list_reply(&reply).err(), Some(QUERY_STALE));
-        let reply = super::unserved_reply(&badged(list_request(0), LOG_QUERY_AUTHORITY));
+        let reply = super::unserved_reply(false, &badged(list_request(0), LOG_QUERY_AUTHORITY));
         assert_eq!(decode_list_reply(&reply).err(), Some(QUERY_DENIED));
         let set = ipc::IpcMessage::builder(SINK_SET)
             .word(0, u64::from(ipc::LOG_LABELS_VERSION))
             .build();
-        let reply = super::unserved_reply(&badged(set, LOG_CONTROL_AUTHORITY));
+        let reply = super::unserved_reply(false, &badged(set, LOG_CONTROL_AUTHORITY));
         assert_eq!(reply_status(reply.label), QUERY_STALE);
     }
 
@@ -754,31 +774,86 @@ mod tests
 
         for kind in [Flush::Barrier, Flush::OrderlyEnd, Flush::Resume]
         {
-            let reply = super::unserved_reply(&badged(request(None, kind), LOG_FLUSH_AUTHORITY));
+            let reply =
+                super::unserved_reply(false, &badged(request(None, kind), LOG_FLUSH_AUTHORITY));
             assert_eq!(
                 FlushAnswer::decode(&reply),
                 Ok(FlushAnswer::Flushed { token: 0 })
             );
-            let reply = super::unserved_reply(&badged(request(Some(7), kind), LOG_FLUSH_AUTHORITY));
+            let reply =
+                super::unserved_reply(false, &badged(request(Some(7), kind), LOG_FLUSH_AUTHORITY));
             assert_eq!(
                 FlushAnswer::decode(&reply),
                 Ok(FlushAnswer::Flushed { token: 7 })
             );
         }
-        let reply =
-            super::unserved_reply(&badged(request(None, Flush::Barrier), LOG_QUERY_AUTHORITY));
+        let reply = super::unserved_reply(
+            false,
+            &badged(request(None, Flush::Barrier), LOG_QUERY_AUTHORITY),
+        );
         assert_eq!(FlushAnswer::decode(&reply), Err(FLUSH_DENIED));
         let other = ipc::IpcMessage::builder(LOG_FLUSH)
             .word(0, u64::from(ipc::LOG_LABELS_VERSION) + 1)
             .build();
-        let reply = super::unserved_reply(&badged(other, LOG_FLUSH_AUTHORITY));
+        let reply = super::unserved_reply(false, &badged(other, LOG_FLUSH_AUTHORITY));
         assert_eq!(FlushAnswer::decode(&reply), Err(FLUSH_VERSION_MISMATCH));
         let unknown = ipc::IpcMessage::builder(LOG_FLUSH)
             .word(0, u64::from(ipc::LOG_LABELS_VERSION))
             .word(1, 8)
             .build();
-        let reply = super::unserved_reply(&badged(unknown, LOG_FLUSH_AUTHORITY));
+        let reply = super::unserved_reply(false, &badged(unknown, LOG_FLUSH_AUTHORITY));
         assert_eq!(FlushAnswer::decode(&reply), Err(FLUSH_INVALID));
+    }
+
+    /// Defect caught: an orderly end or a resume init-logd answered `FLUSHED`
+    /// while real-logd, past the drain's start, held the persistent store
+    /// open, so the end cleared nothing and the next boot showed an ordered
+    /// shutdown as a failure's lines; and a deferred flush asked again with
+    /// the request's token or 0, which real-logd answered `FLUSHED` at once.
+    #[test]
+    fn init_logd_defers_a_flush_once_the_drain_has_begun()
+    {
+        use ipc::log_flush::{FLUSH_DENIED, Flush, FlushAnswer, request};
+        use ipc::log_labels::{LOG_FLUSH_AUTHORITY, LOG_QUERY_AUTHORITY};
+
+        for kind in [Flush::Barrier, Flush::OrderlyEnd, Flush::Resume]
+        {
+            for token in [None, Some(7)]
+            {
+                let reply =
+                    super::unserved_reply(true, &badged(request(token, kind), LOG_FLUSH_AUTHORITY));
+                assert_eq!(
+                    FlushAnswer::decode(&reply),
+                    Ok(FlushAnswer::Pending {
+                        token: 0,
+                        retry_ms: super::DRAINING_FLUSH_RETRY_MS
+                    })
+                );
+                // The client's next call is a new flush, which real-logd
+                // marks with a token of its own, not one it reads as flushed.
+                let mut next = None;
+                ipc::log_flush::wait(
+                    1000,
+                    kind,
+                    || 0,
+                    |req, _| {
+                        let first = next.is_none();
+                        next = Some(ipc::log_flush::decode_request(req));
+                        first.then_some(reply)
+                    },
+                    |_| {},
+                );
+                assert_eq!(
+                    next,
+                    Some(Ok(ipc::log_flush::FlushRequest { token: None, kind }))
+                );
+            }
+        }
+        let reply = super::unserved_reply(
+            true,
+            &badged(request(None, Flush::OrderlyEnd), LOG_QUERY_AUTHORITY),
+        );
+        assert_eq!(FlushAnswer::decode(&reply), Err(FLUSH_DENIED));
     }
 
     /// Defect caught: a log sender's `HANDOVER_RELEASE` got the empty reply,
@@ -794,7 +869,7 @@ mod tests
                 ipc::IpcMessage::new(label),
                 ipc::log_badges::LOG_BADGE_FIRST_CHILD,
             );
-            let reply = super::unserved_reply(&msg);
+            let reply = super::unserved_reply(false, &msg);
             assert_eq!(reply.label, super::HANDOVER_REFUSED);
             assert!(!super::is_done(reply.label));
             assert!(!super::is_release_pending(reply.label));
@@ -805,7 +880,7 @@ mod tests
             ipc::IpcMessage::new(GET_LOG_CAP),
             ipc::log_badges::LOG_BADGE_FIRST_CHILD,
         );
-        let reply = super::unserved_reply(&msg);
+        let reply = super::unserved_reply(false, &msg);
         assert_eq!(reply.label, 0);
         assert_eq!(reply.caps(), &[] as &[u64]);
     }

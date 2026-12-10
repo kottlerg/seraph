@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (C) 2026 George Kottler <mail@kottlerg.com>
 
-// core/ktest/src/integration/irq_level_no_false_recovery.rs
+// core/ktest/src/arch/x86_64/irq_level_no_false_recovery.rs
 
 //! Integration (x86-64): the I/O APIC's stuck-entry check recovers no
 //! level-triggered line that is delivering, nor one that is idle.

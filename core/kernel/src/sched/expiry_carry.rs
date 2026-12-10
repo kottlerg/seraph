@@ -171,31 +171,44 @@ impl<E: CarryLink> CarryQueue<E>
         let mut back = Self::new();
         retry(&mut back, head, Retry::Waited);
         // A waited retry puts nothing back; an element it did put back stays
-        // the oldest, and is not tried in this round.
+        // the oldest, at the head, and is not tried in this round: the tried
+        // retries begin, and go on past the tail, after it.
         // SAFETY: the queue's elements and the one put back are live.
-        let last = unsafe { self.splice_after(E::NULL, &back) };
-        if last != E::NULL && self.resume == E::NULL
-        {
-            self.resume = last;
-        }
+        let waited = unsafe { self.splice_after(E::NULL, &back) };
         let tries = queued.saturating_sub(1).min(max.saturating_sub(1));
         for _ in 0..tries
         {
-            let mut prev = self.resume;
+            let mut prev = if self.resume == E::NULL
+            {
+                waited
+            }
+            else
+            {
+                self.resume
+            };
             let mut e = if prev == E::NULL
             {
                 self.head
             }
             else
             {
-                // SAFETY: resume names a queued element, so live (contract).
+                // SAFETY: prev names a queued element, so live (contract).
                 unsafe { prev.next() }
             };
             if e == E::NULL
             {
-                // Past the tail: go on from the head.
-                prev = E::NULL;
-                e = self.head;
+                // Past the tail: go on from the head, or after the waited
+                // element put back there.
+                prev = waited;
+                e = if waited == E::NULL
+                {
+                    self.head
+                }
+                else
+                {
+                    // SAFETY: waited is queued, so live (contract).
+                    unsafe { waited.next() }
+                };
             }
             if e == E::NULL
             {
@@ -495,6 +508,54 @@ mod tests
                 .collect();
             assert_eq!(order, (0..len).collect::<Vec<_>>(), "put back in place");
         }
+    }
+
+    // Defect caught: a waited retry that put its element back, in a round
+    // whose tried retries began past the head, had them run off the tail and
+    // wrap to the head, trying the waited element again in the same round.
+    #[test]
+    fn a_waited_element_put_back_is_not_tried_in_its_round()
+    {
+        let nodes = arena(4);
+        let mut q: CarryQueue<P> = CarryQueue::new();
+        for n in &nodes
+        {
+            // SAFETY: every node of the arena is live for the test, and in
+            // no queue.
+            unsafe { q.push_back(P(core::ptr::from_ref(n))) };
+        }
+        let mut rounds = Vec::new();
+        for _ in 0..2
+        {
+            let mut seen = Vec::new();
+            // The first round resolves its waited head and puts its tried
+            // elements back, so the second round begins with a resume point;
+            // the second puts back every element, its waited head too.
+            let first = rounds.is_empty();
+            let retry = |q: &mut CarryQueue<P>, p: P, kind: Retry| {
+                seen.push((idx(&nodes, p), kind));
+                if !(first && kind == Retry::Waited)
+                {
+                    // SAFETY: as above; the round popped p.
+                    unsafe { q.push_back(p) };
+                }
+            };
+            // SAFETY: as above, and `retry` pushes only what the round popped.
+            unsafe { q.retry_round(3, retry) };
+            rounds.push(seen);
+        }
+        assert_eq!(
+            rounds,
+            [
+                vec![(0, Retry::Waited), (1, Retry::Tried), (2, Retry::Tried)],
+                vec![(1, Retry::Waited), (3, Retry::Tried), (2, Retry::Tried)],
+            ]
+        );
+        // SAFETY: as above.
+        let order: Vec<usize> = core::iter::from_fn(|| unsafe { q.pop_front() })
+            .map(|p| idx(&nodes, p))
+            .collect();
+        assert_eq!(order, [1, 2, 3], "put back in place");
     }
 
     // Each round's tried retries go on after the last round's, past the tail

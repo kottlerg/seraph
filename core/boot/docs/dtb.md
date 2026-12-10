@@ -108,7 +108,11 @@ parent sets none) and skips a node under any other size. For those nodes'
 `INTx` routes it also reads each `interrupt-map` and the APLIC and IMSIC
 nodes its entries name, numbering the APLIC domains as this walk does
 ([abi/boot-protocol/README.md](../../../abi/boot-protocol/README.md) § riscv64
-Interrupt Ids). It translates no `ranges`.
+Interrupt Ids) on every tree this walk reads as the specification lays it out:
+an APLIC under a parent whose cell sizes are not 2/2, whose `reg` this walk
+misreads, can be numbered differently by the two, and such a tree is outside
+the 2/2 assumption above. Both refuse an IMSIC whose `interrupts-extended`
+ends in a partial entry. It translates no `ranges`.
 
 Walker limits: `MAX_DEPTH = 32` for node nesting and `MAX_REG_ENTRIES = 8`
 for `reg` tuples per node. A node's PCI `ranges` entries carry no bound: the

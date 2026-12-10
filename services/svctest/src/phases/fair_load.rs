@@ -47,12 +47,14 @@
 //! progress in memory the probe reads around each timed call. The call runs
 //! wholly on the probe's CPU, timed passed there and the probe passed back, so
 //! they advance over it only when the kernel ran one of them while the call
-//! waited. A call past [`TIMED_BOUND`] over which they advanced at least one
-//! [`MISS_SHARE`]th of the steps their rate over the probe's window gives is a
-//! kernel miss, judged by the spinner time it held, its steps at that rate: the
-//! kernel's share of its wait, which a host hold that also lengthens the call
-//! does not add to. Over a call they advanced less over, the probe's CPU ran
-//! neither them nor the call. The host may have held it, or the kernel, or
+//! waited. A host hold of the probe's CPU stops them as it stops the call, so a
+//! call past [`TIMED_BOUND`] over which they advanced, by at least one
+//! [`MISS_SHARE`]th of the steps their rate over the probe's window gives the
+//! call's time outside the recorded host holds inside it, is a kernel miss,
+//! judged by the spinner time it held, its steps at that rate: the kernel's
+//! share of its wait, which a host hold that also lengthens the call does not
+//! add to. Over a call they advanced less over, the probe's CPU ran neither
+//! them nor the call outside those holds. The host may have held it, or the kernel, or
 //! strict-priority work. Such a call is a host stall when the host holds of the
 //! probe's CPU inside it bring it within [`TIMED_BOUND`]. Host stalls are left
 //! out of the judged calls, and more than [`HOST_STALLS_MAX`] of them fail the

@@ -415,12 +415,18 @@ impl SinkSettings
     /// Whether the emergency walk (`services/logd/docs/sinks.md` § Device
     /// sinks) writes an entry at `level` of `origin` that the sink has not
     /// written: one these settings would show at informational and do not
-    /// show at their level. A `relayed` or `previous` entry a sink passes is
-    /// never one: init-logd wrote it to the sink's device itself, or the sink
-    /// hides those.
+    /// show at their level. A `relayed` entry a sink passes is never one:
+    /// init-logd wrote it to the sink's device itself. A `previous` entry is
+    /// never one either: a previous boot's line is no context for this boot's
+    /// emergency, and a sink that shows those writes them between the
+    /// `previous boot:` notices.
     #[must_use]
     pub fn walks(&self, level: u64, origin: Origin) -> bool
     {
+        if origin == Origin::Previous
+        {
+            return false;
+        }
         let at_info = Self {
             level: Some(LEVEL_INFO),
             ..*self
@@ -1008,7 +1014,8 @@ mod tests
 
     // Defect caught: the emergency walk writing an entry the sink showed, a
     // debug entry, or a relayed one the sink passes (on serial, a line
-    // init-logd already wrote to the UART), or missing one below the level.
+    // init-logd already wrote to the UART), a previous boot's line written
+    // as this boot's context, or missing one below the level.
     #[test]
     fn the_emergency_walk_takes_what_info_shows_and_the_level_hides()
     {
@@ -1027,6 +1034,10 @@ mod tests
             "init-logd wrote it"
         );
         assert!(!warn.walks(LEVEL_WARN, Origin::Live));
+        assert!(
+            !warn.walks(LEVEL_INFO, Origin::Previous),
+            "a previous boot's line, which serial shows"
+        );
         let off = serial("level=off").unwrap();
         assert!(off.walks(LEVEL_INFO, Origin::Live));
     }

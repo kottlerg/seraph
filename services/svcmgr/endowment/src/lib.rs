@@ -979,4 +979,22 @@ mod tests
         assert_eq!(round.push_optional(6, 1), 0);
         assert_eq!(round.caps().len(), MSG_CAP_SLOTS_MAX);
     }
+
+    // Defect caught: the `LOGD_SOURCES` round gained a slot (`PSTORE_MEMORY`)
+    // with `SVCMGR_LABELS_VERSION` unchanged, so an init and an svcmgr that
+    // read the round differently passed the `CAPS` handshake. The rounds'
+    // layouts are pinned here with the version that names them: a change to
+    // either fails this test until both are changed together.
+    #[test]
+    fn the_round_layouts_are_pinned_to_their_version()
+    {
+        let logd_sources = logd_present::MASTER_LOG
+            | logd_present::PROCMGR_DEATH_AUTH
+            | logd_present::KERNEL_LOG
+            | logd_present::PSTORE_MEMORY;
+        assert_eq!(
+            (ipc::SVCMGR_LABELS_VERSION, CAPS_SLOTS, logd_sources),
+            (19, 10, 0b1111)
+        );
+    }
 }

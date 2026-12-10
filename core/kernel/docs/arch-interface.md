@@ -250,8 +250,10 @@ pub unsafe fn finish_user_promotion(
 /// (core/kernel/docs/memory-internals.md § Page Table Node Ownership); with
 /// `EmptyTables::Keep` every table stays. Returns the number of tables freed,
 /// and passes the frame of each present leaf it clears to `on_leaf`, in VA
-/// order. A large leaf the span covers whole passes its 512 frames and frees
-/// its demotion-stack frame to the pool; one the span cuts is demoted first.
+/// order. With `EmptyTables::Reclaim`, a large leaf the span covers whole
+/// passes its 512 frames and frees its demotion-stack frame to the pool; one
+/// the span cuts, and every one under `EmptyTables::Keep`, is demoted first,
+/// so under `Keep` its leaf table stays.
 /// The caller holds the address space's `pt_lock` and performs the shootdown.
 pub unsafe fn unmap_user_region_pooled(
     root_virt: u64,
@@ -982,7 +984,7 @@ pub fn sync_instruction_fetch();
 /// a context switch. Called once per CPU after its trap vector and per-CPU
 /// pointer are installed: the BSP in Phase 5 after `percpu::init_bsp`, each AP
 /// in `kernel_entry_ap` after `interrupts::init_ap`. RISC-V writes `sstateen0`
-/// with no state enabled and halts the boot, naming Ssstateen, when the access
+/// with no state enabled and halts the boot, naming `sstateen0`, when the access
 /// traps (no Ssstateen, or the firmware left `mstateen0.SE0` clear) or the value
 /// does not read back, then writes `senvcfg` whole with 0 (no U-mode cache-block
 /// operation, pointer masking, landing pads or shadow stack) and halts the boot,

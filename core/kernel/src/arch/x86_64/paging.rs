@@ -1459,11 +1459,13 @@ fn table_is_empty(table: &[PageTableEntry; 512]) -> bool
 /// `aso`'s pool) — emptiness, not span-containment, is the gate, so a boundary
 /// table shared with a live neighbour (or the guard-page table whose first
 /// slot sits just outside the span) is reclaimed exactly when its last live
-/// entry clears. A 2 MiB user leaf whose window lies wholly in the span is
-/// cleared whole: its 512 frames go to `on_leaf`, and the demotion-stack frame
-/// it holds is freed to the pool, as the emptied leaf table of the 4 KiB path
-/// would be. One the span cuts is demoted first ([`demote_large_leaf`]). The
-/// root frame is never freed.
+/// entry clears. With `Reclaim`, a 2 MiB user leaf whose window lies wholly
+/// in the span is cleared whole: its 512 frames go to `on_leaf`, and the
+/// demotion-stack frame it holds is freed to the pool, as the emptied leaf
+/// table of the 4 KiB path would be. One the span cuts, and every one under
+/// `Keep`, is demoted first ([`demote_large_leaf`]), so its leaf table stays
+/// linked under `Keep` ([`EmptyTables::clears_large_leaf_whole`]). The root
+/// frame is never freed.
 ///
 /// Issues no TLB flush: the caller (`AddressSpace::unmap_piece`, for one
 /// 2 MiB piece of a `SYS_MEM_UNMAP` span) invalidates the span's TLB and
@@ -1568,9 +1570,7 @@ unsafe fn unmap_span(
             && level == 1
             && is_user_large_leaf(*slot)
         {
-            let whole =
-                va & (LARGE_LEAF_BYTES - 1) == 0 && entry_end.wrapping_sub(va) == LARGE_LEAF_BYTES;
-            if whole
+            if tables.clears_large_leaf_whole(va, entry_end, LARGE_LEAF_BYTES)
             {
                 // SAFETY: pt_lock is held (this call's contract).
                 unsafe { unmap_large_leaf(slot, va, aso, freed, on_leaf) };

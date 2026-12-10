@@ -199,21 +199,23 @@ impl NodeTable
     /// an on-disk slot the table does not hold then cannot fail. A create or
     /// a rename reserves before it writes the directory entry, so a table
     /// that cannot grow refuses it with no entry made. `Err` carries the
-    /// `fs_errors` code that refuses the request: `TOO_MANY_OPEN` at the
-    /// table's bound, `OUT_OF_MEMORY` when memmgr refuses the page.
+    /// `fs_errors` code that refuses the request: the code that refused the
+    /// table's page ([`ChargedPages::take_refusal`]: `OUT_OF_MEMORY` when
+    /// memmgr or the kernel refuses memory, `TOO_MANY_OPEN` or `IO_ERROR`
+    /// for the other refusals, as for any memmgr page), and `TOO_MANY_OPEN`
+    /// when the table refuses with no page refused, at its bound.
     pub fn reserve(&mut self) -> Result<(), u64>
     {
-        if self.slab.reserve().is_some()
+        // A refusal recorded before this reserve is not its own.
+        let _ = self.slab.source_mut().take_refusal();
+        match self.slab.reserve()
         {
-            Ok(())
-        }
-        else if self.slab.len() >= node_slab::MAX_ENTRIES
-        {
-            Err(ipc::fs_errors::TOO_MANY_OPEN)
-        }
-        else
-        {
-            Err(ipc::fs_errors::OUT_OF_MEMORY)
+            Some(()) => Ok(()),
+            None => Err(self
+                .slab
+                .source_mut()
+                .take_refusal()
+                .unwrap_or(ipc::fs_errors::TOO_MANY_OPEN)),
         }
     }
 

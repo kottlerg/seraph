@@ -6,11 +6,11 @@
 //! The GUID Partition Table that `mkdisk` writes: a protective MBR, the primary and
 //! backup GPT headers, and their partition-entry arrays (UEFI 2.10 § 5.2 and § 5.3).
 //!
-//! The encoder is pure: [`encode`] turns a [`Table`] into the byte regions an image
-//! holds, and [`crate::disk`] writes them. It encodes what xtask authors and nothing
-//! more: 128 entries of 128 bytes, no attribute bits, and the disk and partition GUIDs the
-//! caller gives, so two authorings of one table are byte-identical. In-tree code replaces a
-//! registry crate here (`docs/coding-standards.md` § Dependencies).
+//! The encoder is pure: [`encode`] turns a [`Table`] into the byte regions an image holds, and
+//! [`crate::disk`] writes them. It encodes what xtask authors and nothing more: 128 entries of 128
+//! bytes, and the attribute bits (bits 48-63 being vfsd's priority) and the disk and partition
+//! GUIDs the caller gives, so two authorings of one table are byte-identical. In-tree code replaces
+//! a registry crate here (`docs/coding-standards.md` § Dependencies).
 
 use crate::error::{Context, Result, bail, ensure};
 

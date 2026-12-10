@@ -1051,7 +1051,8 @@ fn fragment_bounds(floor: u64) -> (u64, usize)
 /// floor's pages too:
 ///
 /// 1. Draw from the largest runs until `target` pages outside `promised` are
-///    free.
+///    free, each draw at most [`ipc::memmgr_labels::GRANT_REPLY_PAGES`], past
+///    which memmgr refuses any contiguous request.
 /// 2. Cut what is free into hole-sized grants (`DEMAND_CHUNK_PAGES - 1`
 ///    pages), the smallest run that fits first and each run
 ///    front first,
@@ -1059,8 +1060,9 @@ fn fragment_bounds(floor: u64) -> (u64, usize)
 ///    floor. A hole lies between two grants svctest holds, or at the end of
 ///    its run beside a remainder too short to cut.
 /// 3. Release the holes.
-/// 4. Draw whole every free run of a chunk or more: what the cut left uncut,
-///    and a hole merged with its run's remainder.
+/// 4. Draw every free run of a chunk or more, a run past
+///    `GRANT_REPLY_PAGES` in draws of that many: what the cut left uncut, and
+///    a hole merged with its run's remainder.
 ///
 /// Every grant kept goes onto `held` and every hole onto `holes`, which have
 /// room for every draw and the cut, and svctest's `CSpace` a slot for each
@@ -1084,7 +1086,8 @@ fn fragment_pool(held: &mut Grants, holes: &mut Grants, target: u64, phase: &str
         let pool = pool_admissible();
         let take = (pool.uncommitted / page)
             .saturating_sub(target)
-            .min(pool.largest / page);
+            .min(pool.largest / page)
+            .min(u64::from(ipc::memmgr_labels::GRANT_REPLY_PAGES));
         if take < hole_pages
         {
             reached = true;
@@ -1158,13 +1161,15 @@ fn fragment_pool(held: &mut Grants, holes: &mut Grants, target: u64, phase: &str
         {
             break;
         }
-        let take = u32::try_from(run).expect("fragment_pool: run beyond u32 pages");
+        let take = u32::try_from(run)
+            .expect("fragment_pool: run beyond u32 pages")
+            .min(ipc::memmgr_labels::GRANT_REPLY_PAGES);
         match try_request_contiguous(take)
         {
             Ok(grant) =>
             {
                 held.push(grant);
-                drawn_pages = drawn_pages.saturating_add(run);
+                drawn_pages = drawn_pages.saturating_add(u64::from(take));
                 seen.drawn_pages = drawn_pages;
             }
             Err(label) => pool_refused(label, phase, "a draw of a run of a chunk or more"),

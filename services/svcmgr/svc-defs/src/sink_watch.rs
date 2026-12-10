@@ -702,14 +702,32 @@ impl SinkStart
     }
 
     /// Whether the log endpoint certainly has a receiver while the instance
-    /// starts: init-logd, for an instance with a handover source
-    /// ([`Kind::has_handover_source`]) started while init-logd served
-    /// ([`InitLogd::Serves`]). Otherwise a line svcmgr logs before the
-    /// instance's gate may go to an endpoint no one drains.
+    /// starts, up to its owner step: init-logd, for an instance with a
+    /// handover source ([`Kind::has_handover_source`]) started while
+    /// init-logd served ([`InitLogd::Serves`]). Otherwise a line svcmgr logs
+    /// before the instance's gate may go to an endpoint no one drains. Past its
+    /// owner step even such an instance's handover may have released
+    /// init-logd, so svcmgr bounds every log call before the gate
+    /// ([`SinkStart::log_call_bound_ms`]).
     #[must_use]
     pub const fn receives_before_gate(&self) -> bool
     {
         self.kind.has_handover_source() && matches!(self.init_logd, InitLogd::Serves)
+    }
+
+    /// The time, in milliseconds, svcmgr gives one of its log calls at `now_ns`
+    /// while it watches this start (`std::os::seraph::with_call_deadline`):
+    /// [`Watch::call_bound_ms`] of [`SinkStart::poll`], for every start whose
+    /// gate is closed. One with a receiver beside it
+    /// ([`SinkStart::receives_before_gate`]) is bounded too, since past its
+    /// owner step its handover may have released init-logd, which svcmgr may
+    /// not yet have read; before it, init-logd answers at once and the bound
+    /// costs nothing. `None` once the gate is open or the kill taken, so the
+    /// kill's own lines are bounded by the kill alone.
+    #[must_use]
+    pub const fn log_call_bound_ms(&self, now_ns: u64) -> Option<u64>
+    {
+        self.poll(now_ns).call_bound_ms()
     }
 
     /// svcmgr served the instance's bootstrap round at `now_ns`.
@@ -1743,6 +1761,36 @@ mod tests
         assert_eq!(Watch::Wait { ms: 1 }.call_bound_ms(), Some(1));
         assert_eq!(Watch::Wait { ms: 7_999 }.call_bound_ms(), Some(7_999));
         assert_eq!(Watch::Due.call_bound_ms(), Some(0));
+    }
+
+    // Defect caught: an instance init-logd stood beside at its start got no
+    // bound on svcmgr's log calls, but past its owner step its handover can
+    // release init-logd, so a line svcmgr logged while it hung before its gate
+    // waited out LOG_CALL_TIMEOUT_MS past the kill's deadline. Every start
+    // whose gate is closed bounds the calls; the kill's lines, written once
+    // the kill is taken, are not cut by it.
+    #[test]
+    fn every_start_bounds_svcmgrs_log_calls_until_its_gate()
+    {
+        let mut start = SinkStart::new(Kind::Launch, InitLogd::Serves, 0);
+        assert!(start.receives_before_gate());
+        start.round_served(MS);
+        assert!(!start.on_bits(OWNER_STARTED, 2 * MS));
+        let now = 3 * MS;
+        let Some(ms) = start.log_call_bound_ms(now)
+        else
+        {
+            panic!("no bound past the owner step");
+        };
+        assert!(ms > 0 && ms <= SINK_STEP_BOUND_MS, "{ms}");
+        let kill_ns = start.kill_deadline_ns().unwrap_or(0);
+        assert_eq!(start.log_call_bound_ms(kill_ns), Some(0));
+        assert!(matches!(start.due(kill_ns), Some(Due::Kill(_))));
+        assert_eq!(start.log_call_bound_ms(kill_ns), None);
+        let mut open = SinkStart::new(Kind::Launch, InitLogd::Serves, 0);
+        open.round_served(MS);
+        assert!(open.on_bits(OWNER_STARTED | CONSOLE_WRITERS_OPEN | GATE_OPEN, 2 * MS));
+        assert_eq!(open.log_call_bound_ms(3 * MS), None);
     }
 
     #[test]

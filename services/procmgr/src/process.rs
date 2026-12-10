@@ -722,8 +722,8 @@ pub struct UniversalCaps
     /// Baseline `SchedControl` cap in procmgr's `CSpace` (procmgr's own
     /// `ProcessInfo.sched_control_cap`, band
     /// `[1, sched_policy::BASELINE_PRIORITY_MAX]`). Source of every child's
-    /// band: copied whole when the child's `band_max` equals the baseline
-    /// ceiling, or copy-then-split narrowed to `[1, band_max]` otherwise;
+    /// band: copy-then-split narrowed to `[1, band_max]` at `band_max + 1`,
+    /// `band_max` being at most `PROCMGR_PRIORITY`, below the baseline's top;
     /// the result is recorded in the child's
     /// `ProcessInfo.sched_control_cap`. Also the authority procmgr invokes
     /// to create child threads at their assigned level. Zero when procmgr

@@ -39,9 +39,11 @@
 //!   which it learns through logd's flush barrier (`logd.flush`,
 //!   `services/logd/docs/ipc-interface.md` § Flush barrier), trusting a
 //!   `FLUSHED` answer only while every `hold` sink is served (`SINK_LIST`
-//!   on `logd.control`), and waits for its oldest one otherwise ([`Window`]). A host that slows the serial sink, or a sink left
-//!   behind by the phases before, makes the probe wait, and logd refuses a
-//!   sender within its window nothing; the waits are logged, not bounded;
+//!   on `logd.control`), and waits for its oldest one otherwise
+//!   ([`Window`]). A host that slows the serial sink, or a sink left behind
+//!   by the phases before, makes the probe wait, and logd refuses a sender
+//!   within its window nothing; each wait is logged and bounded by
+//!   [`WRITTEN_WITHIN`];
 //! - both children still flooding when the probe's last call returns: they
 //!   flood until the phase closes their stdin, which it does after that call
 //!   on every path, so a child that stopped before it failed or exited on its
@@ -104,9 +106,11 @@ const FLOODED_GAP: Duration = Duration::from_millis(30);
 const FLOOD_THREADS: u64 = 4 + 2;
 
 /// How long the probe waits, at most, for logd to write a line it took: past
-/// logd's stall bound (`SINK_STALL_MS`), after which a stalled sink holds
-/// nobody and the wait ends, and past the time a slow sink takes to write the
-/// flood's windows and the probe's ahead of the line.
+/// the time a slow sink takes to write the flood's windows and the probe's
+/// ahead of the line, and past the longest stall the boot tolerates. The probe
+/// waits through a stall, since a `FLUSHED` answer given while a `hold` sink
+/// is stalled says nothing about its window, so a serial sink stalled, or not
+/// served, for longer than this fails the phase.
 const WRITTEN_WITHIN: Duration = Duration::from_secs(10);
 
 /// The probe's pause before it asks again after a `hold` sink that holds

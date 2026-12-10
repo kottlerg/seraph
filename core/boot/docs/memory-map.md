@@ -102,12 +102,14 @@ handoff trampoline), the kernel image, the kernel handoff stack with its guard p
 (the stack is kept as the BSP boot stack), and the persistent-store region, which the kernel
 hands init as one Memory capability.
 
-Two scratch allocations never reach the final map: the kernel ELF file read
-buffer, freed in step 3 once `load_kernel` has copied the image out, and, on
-riscv64, the paging-mode probe page, freed once the mode is negotiated. Both are
-zeroed and returned with `FreePages` before `ExitBootServices`, so their frames
-surface as `Usable` (or back a later bootloader allocation); a free the firmware
-refuses leaves the allocation `Loaded` and permanent, with a console diagnostic.
+The scratch allocations the bootloader returns with `FreePages` before
+`ExitBootServices` never reach the final map
+([uefi-environment.md](uefi-environment.md) § Memory Allocation Strategy lists them). Two are zeroed
+first: the kernel ELF file read buffer, freed in step 3 once `load_kernel` has
+copied the image out, and, on riscv64, the paging-mode probe page, freed once the
+mode is negotiated. Their frames surface as `Usable` (or back a later bootloader
+allocation); a free the firmware refuses leaves the allocation `Loaded` and
+permanent, with a console diagnostic.
 
 The `Loaded` allocations are:
 

@@ -442,6 +442,14 @@ fn stall_check()
 
 /// Signal the bound notification, if any, and wake the waiter it released.
 ///
+/// The wake runs under [`BINDING_LOCK`]: the send claims the waiter and leaves
+/// its park binding naming the notification, which only the wake nulls, and
+/// the binding holds no reference on the notification. Inside the section, the
+/// wake comes before a deallocation's [`forget_notification`], or a rebind's
+/// store, that the section orders before the notification is freed, so no
+/// canceller reads a binding that names a freed notification
+/// (`crate::ipc::lock_bound_source`).
+///
 /// # Safety
 /// Interrupt context with interrupts disabled.
 #[cfg(not(test))]
@@ -450,6 +458,7 @@ unsafe fn signal_reader()
     // SAFETY: released below. notification_send takes, under it, the
     // notification's lock and, for a notification in a wait set, the wait
     // set's lock and the woken waiter's sched_lock and a CPU's scheduler
+    // lock, and the wake takes the waiter's sched_lock and a CPU's scheduler
     // lock; the caller holds no lock, and no holder of those takes
     // BINDING_LOCK.
     let saved = unsafe { BINDING_LOCK.lock_raw() };
@@ -466,16 +475,19 @@ unsafe fn signal_reader()
         // (forget_notification).
         unsafe { crate::ipc::notification::notification_send(sig, bits) }
     };
-    // SAFETY: paired with lock_raw above.
-    unsafe { BINDING_LOCK.unlock_raw(saved) };
     if let Some(tcb) = woken
     {
+        // Woken before BINDING_LOCK is released, so the notification stays
+        // allocated until the wake has nulled the waiter's binding (the
+        // function's doc).
         // SAFETY: tcb is the waiter notification_send claimed for wake; the
         // waker is the timer tick, not a thread, so the wake takes no hint.
         let target_cpu = unsafe { crate::sched::select_target_cpu(tcb) };
         // SAFETY: tcb and target_cpu are valid; as in irq's signal.
         unsafe { crate::sched::enqueue_and_wake(tcb, target_cpu) };
     }
+    // SAFETY: paired with lock_raw above.
+    unsafe { BINDING_LOCK.unlock_raw(saved) };
 }
 
 /// Bind `sig` as the reader's notification, signalled with `bits`, replacing
@@ -528,6 +540,33 @@ pub fn forget_notification(sig: *mut NotificationState)
 mod tests
 {
     use super::*;
+
+    // Defect caught: the tick's signal woke the waiter its send claimed after
+    // releasing BINDING_LOCK, so a deallocation's forget_notification could
+    // pass before the wake nulled the waiter's binding, and a canceller then
+    // took a ticket on the freed notification's lock through that binding.
+    // signal_reader runs only in the kernel, so the order is read from its
+    // source.
+    #[test]
+    fn the_readers_signal_wakes_its_waiter_under_the_binding_lock()
+    {
+        let src = include_str!("mod.rs");
+        let start = src
+            .find("unsafe fn signal_reader()")
+            .expect("signal_reader is defined");
+        let body = &src[start..];
+        let body = &body[..body.find("\n}\n").expect("signal_reader ends")];
+        let at = |what: &str| {
+            body.find(what)
+                .unwrap_or_else(|| panic!("signal_reader holds {what}"))
+        };
+        let lock = at("BINDING_LOCK.lock_raw()");
+        let send = at("notification_send(sig, bits)");
+        let wake = at("enqueue_and_wake(tcb, target_cpu)");
+        let unlock = at("BINDING_LOCK.unlock_raw(saved)");
+        assert!(lock < send && send < wake && wake < unlock);
+        assert_eq!(body.matches("unlock_raw").count(), 1);
+    }
 
     // Defect caught: a flush that prints a record the reader acknowledged,
     // drops one it did not, prints them out of order or without their

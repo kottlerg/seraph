@@ -571,9 +571,10 @@ pub const THREAD_UPCALL_IN_CALL: u64 = 1 << 2;
 
 /// Thread only — one value of the thread's placement on the CPUs, the view
 /// named in argument 2 (one of the `THREAD_PLACEMENT_*` constants): the CPU
-/// it was last linked or dispatched on, or one of six counts of how its wakes
-/// and migrations placed it (core/kernel/docs/scheduler.md § Placement
-/// Counters). A diagnostic that decides nothing, read by a benchmark to name
+/// it was last linked or dispatched on, or one of the counts of how its wakes
+/// and migrations placed it, [`THREAD_PLACEMENT_REMOTE_WAKES`] to
+/// [`THREAD_PLACEMENT_FRONT_STEALS`] (core/kernel/docs/scheduler.md
+/// § Placement Counters). A diagnostic that decides nothing, read by a benchmark to name
 /// where its threads ran and what their wakes cost. Each count is the thread's
 /// own since its creation, a free-running 32-bit counter that wraps, so a
 /// reader takes the wrapping difference of two reads. Holding the slot
@@ -603,11 +604,12 @@ pub const MEMORY_NODE_NONE: u64 = u32::MAX as u64;
 /// a run queue of, or dispatched on, the one a wake of it next prefers.
 pub const THREAD_PLACEMENT_CPU: u64 = 0;
 /// [`CAP_INFO_THREAD_PLACEMENT`] view: wakes of the thread that linked it on
-/// a CPU other than the waker's, each of which sent that CPU a wake IPI.
+/// a CPU other than the waker's, each of which cleared that CPU's idle wake
+/// flag or sent it a wake IPI.
 pub const THREAD_PLACEMENT_REMOTE_WAKES: u64 = 1;
 /// [`CAP_INFO_THREAD_PLACEMENT`] view: of the remote wakes, those that found
-/// their CPU running its idle thread, which halts while it has no work, so
-/// that the thread waited for the CPU to leave its halt.
+/// their CPU running its idle thread, which halts or waits while it has no
+/// work, so that the thread waited for the CPU to leave its halt or wait.
 pub const THREAD_PLACEMENT_IDLE_WAKES: u64 = 2;
 /// [`CAP_INFO_THREAD_PLACEMENT`] view: wakes that linked the thread on a CPU
 /// other than the one it was last on.
@@ -618,12 +620,16 @@ pub const THREAD_PLACEMENT_PULLS: u64 = 4;
 /// [`CAP_INFO_THREAD_PLACEMENT`] view: wakes of the thread by a synchronous
 /// IPC call, a fault delivery, or the reply of a `SYS_IPC_REPLY_RECV` to a
 /// `SYS_IPC_CALL` caller or a fault-blocked thread when its receive parked,
-/// whose placement reached the synchronous wake rule, the thread having no
-/// hard affinity and no context save in flight.
+/// whose placement passed the thread on the waker's CPU (a fair thread that
+/// does not outrank the waker, whatever that CPU queues and whether or not
+/// its context save is in flight) or reached the synchronous wake rule (the
+/// thread having no hard affinity and no context save in flight).
 pub const THREAD_PLACEMENT_SYNC_WAKES: u64 = 5;
-/// [`CAP_INFO_THREAD_PLACEMENT`] view: of those, the wakes the rule placed on
-/// the waker's CPU, which queued no other thread and ran a waker the thread
-/// does not outrank.
+/// [`CAP_INFO_THREAD_PLACEMENT`] view: of those, the wakes placed on the
+/// waker's CPU: by the pass, whatever that CPU queues, or by the rule, when
+/// that CPU queued no other thread and the thread did not outrank the waker,
+/// or outranked it but last received through `SYS_IPC_REPLY_RECV` and the
+/// waker could move.
 pub const THREAD_PLACEMENT_SYNC_LOCAL: u64 = 6;
 /// [`CAP_INFO_THREAD_PLACEMENT`] view: of the pulls, those that took the
 /// thread out of the front segment of its CPU's fair queue, where a woken
@@ -1881,7 +1887,11 @@ pub const FAULT_KIND_UPCALL: u64 = 2;
 
 /// Upcall delivery point (`FAULT_KIND_UPCALL` data word 2): the return of a
 /// syscall of the thread, a blocking syscall that the post interrupted among
-/// them. The thread's registers hold that syscall's result; a restartable
+/// them. The thread's registers hold that syscall's result, or, at a
+/// continued syscall's return, the rest of the call in the argument
+/// registers with the instruction pointer naming the syscall instruction, so
+/// a handler that resumes the thread resumes the call
+/// (core/kernel/docs/syscalls.md § Continued Syscalls); a restartable
 /// syscall that re-executes is a delivery point only at its re-execution's
 /// return.
 pub const UPCALL_POINT_SYSCALL: u64 = 0;
@@ -1955,13 +1965,15 @@ pub const FAULT_EXC_ACCESS: u64 = 8;
 pub const FAULT_EXC_PROTECTION: u64 = 9;
 /// Normalized exception: floating-point / SIMD error (x86-64 `#MF` / `#XM`).
 pub const FAULT_EXC_FP: u64 = 10;
-/// Normalized exception: the thread ran past its run limit
-/// ([`SYS_THREAD_SET_RUN_LIMIT`]). Raised by the kernel's timer tick, not by
-/// the CPU, on both architectures: `arch_aux_code` is 0, and the instruction
-/// pointer is where the thread returns to user mode, except on RISC-V at a
-/// syscall's return, where it names the `ecall`, which the kernel steps past on
-/// resume unless the handler wrote another `pc` (`docs/fault-handling.md`
-/// § Run-Limit Faults). A handler that resumes the thread gives it a fresh limit.
+/// Normalized exception: the thread ran past its run limit ([`SYS_THREAD_SET_RUN_LIMIT`]). Raised
+/// by the kernel's timer tick, not by the CPU, on both architectures: `arch_aux_code` is 0, and the
+/// instruction pointer is where the thread returns to user mode, except on RISC-V at a syscall's
+/// return, where it names the `ecall`, which the kernel steps past on resume unless the handler
+/// wrote another `pc`. At a continued syscall's return (core/kernel/docs/syscalls.md § Continued
+/// Syscalls) it names the syscall instruction on both architectures, the argument registers holding
+/// the rest of the call, which a resume executes again; the kernel does not step past it
+/// (`docs/fault-handling.md` § Run-Limit Faults). A handler that resumes the thread gives it a
+/// fresh limit.
 pub const FAULT_EXC_RUN_LIMIT: u64 = 11;
 
 /// Fault reply label: resume the faulting thread (re-execute the faulting
@@ -2475,8 +2487,9 @@ pub enum SystemInfoType
 pub const LATE_TICKS_NEXT: u64 = 0;
 /// `SystemInfoType::LateTicks` word: the record `LATE_TICKS_NEXT` last
 /// returned, as `(late_us << 32) | host_us`: the tick's lateness and the
-/// host's part of it, in microseconds, each saturating at `u32::MAX`, with
-/// `host_us` at most `late_us`. `InvalidState` when that call returned no
+/// host's part of it, in microseconds, each saturating at `i32::MAX` (about
+/// 35.8 minutes), so the word is never negative, with `host_us` at most
+/// `late_us`. `InvalidState` when that call returned no
 /// record, or the ring has overwritten the record since.
 pub const LATE_TICKS_SPAN: u64 = 1;
 /// `SystemInfoType::LateTicks` word: the records the ring overwrote before

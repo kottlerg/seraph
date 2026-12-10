@@ -239,11 +239,11 @@ Device sinks run inside logd, each with its own writer thread, the only logd thr
 driver. A device sink whose writer cannot be spawned is absent: it writes nothing and holds
 nobody, and the failure is logged at warn.
 
-| Sink | Level | Format | Pace | Backlog | Relayed | Colour |
-|---|---|---|---|---|---|---|
-| `serial` | info | console | `hold` | none | no | no |
-| `framebuffer` | critical | console | `skip` | 64 | yes | yes |
-| `pstore` | debug | records | `skip` | none | yes | no |
+| Sink | Level | Format | Pace | Backlog | Relayed | Previous | Colour |
+|---|---|---|---|---|---|---|---|
+| `serial` | info | console | `hold` | none | no | yes | no |
+| `framebuffer` | critical | console | `skip` | 64 | yes | no | yes |
+| `pstore` | debug | records | `skip` | none | yes | no | no |
 
 - **serial.** The authoritative console and the channel CI reads. As a `hold` sink it has no
   backlog: its cursor starts before logd's oldest entry and moves only as it writes, so a driver
@@ -265,10 +265,12 @@ nobody, and the failure is logged at warn.
   #1703). A `STALLED` answer does not move serial's cursor: the sink is stalled (§ Pace)
   and the writer repeats the step that stalled until it is answered without `STALLED`, each attempt
   bounded by the driver's stall bound.
-  1. Each chunk of the entry as a plain write. `STALLED` here means the chunk was not appended to
-     the ring, so the writer writes that chunk again and goes on from it, not from the entry's
-     first chunk. Without the transmit interrupt the driver writes a chunk byte by byte and stops
-     at the byte the UART did not take, so the chunk's first part shows twice.
+  1. Each chunk of the entry as a plain write. `STALLED` here carries the count of the chunk's
+     bytes the driver took (`data[0]`): none with the transmit interrupt, where the chunk was not
+     appended to the ring, and, without it, the bytes the driver wrote byte by byte before the one
+     the UART did not take. The writer writes the rest of that chunk again and goes on from it,
+     never the bytes the driver took, so no byte shows twice. A count past the bytes sent is a
+     protocol error, and the entry is given up, counted.
   2. A zero-length write with the flag. `STALLED` here means the entry's bytes are in the ring
      and not yet sent, so the writer writes the barrier again.
 
@@ -286,10 +288,10 @@ nobody, and the failure is logged at warn.
 - **framebuffer.** For the person at the screen. Its level is critical, so a healthy boot shows no
   log line on it. When an emergency entry reaches it, the sink first writes the last `backlog`
   entries at info or more severe that precede the emergency entry in the history and that it has not
-  written (a `relayed` entry only when the sink shows those), then the emergency entry, so the
-  screen of a dead machine carries its context. The backlog is a walk back through the history, not
-  a buffer of the sink's own. On a (re)attach, its cursor starts `backlog` entries before the
-  newest, `relayed` ones included, when it is further behind than that.
+  written (a `relayed` entry only when the sink shows those, never a `previous` one), then the
+  emergency entry, so the screen of a dead machine carries its context. The backlog is a walk back
+  through the history, not a buffer of the sink's own. On a (re)attach, its cursor starts `backlog`
+  entries before the newest, `relayed` ones included, when it is further behind than that.
 - **pstore.** A ring of records in RAM that a warm reset keeps, written by the owner thread as it
   retains each entry, with no writer thread and no driver (§ Persistent store). Its `PSTORE` entry
   takes `level` and `relayed` alone.
@@ -366,6 +368,7 @@ reads its entry from its own recipe (§ External sinks): `DISK` from logdisk's.
 | `pace` | `hold`, `skip` | § Pace |
 | `backlog` | 0 to 256 | § Device sinks |
 | `relayed` | `yes`, `no` | whether `relayed` entries are shown |
+| `previous` | `yes`, `no` | whether `previous` entries are shown (default `yes` on serial, `no` on the framebuffer; pstore takes no such key) |
 | `colour` | `yes`, `no` | the level tag's colour (§ Colour); the framebuffer only |
 | `facility` | 0 to 23 | the rfc5424 format's facility (default 3, daemon) |
 
@@ -643,15 +646,17 @@ record payload. The data area holds some 480 lines of 60 characters from senders
 An end of the boot that a service orders clears the ring, so the next boot shows nothing of a boot
 that ended as it was asked to. The service asks with the flag `ORDERLY` on its last `LOG_FLUSH`
 ([ipc-interface.md](ipc-interface.md) § Flush barrier): pwrmgr before the power-off or reset a
-`SHUTDOWN` or `REBOOT` request or the power button orders, and on x86-64 acpid, which pwrmgr asks to
-end the machine, before its write of the sleep or reset register for such an end. logd clears the
-ring on the first such flush after its start or after a resume, and writes nothing more of the boot
-to it until a resume reopens it. When the power-off or reset returns and the platform runs on,
-pwrmgr flushes once more with the flag `RESUME`: logd reopens the ring under this boot's count and
-writes to it again every entry its history still holds, from the oldest, so a failure that follows
-is kept for the next boot; an orderly end after the resume clears the ring again. pwrmgr's power-off
-on a core service's death is no orderly end: its flush carries no flag, and the ring keeps the lines
-that led to the death.
+`SHUTDOWN` (without `SHUTDOWN_AFTER_FAILURE`) or `REBOOT` request or the power button orders, and on
+x86-64 acpid, which pwrmgr asks to end the machine, before its write of the sleep or reset register
+for such an end. logd clears the ring on the first such flush after its start or after a resume, and
+writes nothing more of the boot to it until a resume reopens it. When the power-off or reset returns
+and the platform runs on, pwrmgr flushes once more with the flag `RESUME`: logd reopens the ring
+under this boot's count and writes to it again every entry its history still holds, from the oldest,
+so a failure that follows is kept for the next boot; an orderly end after the resume clears the ring
+again. pwrmgr's power-off on a core service's death is no orderly end, nor is the `SHUTDOWN`
+svcmgr's graceful shutdown asks for after a `critical` service's unrecoverable death, which carries
+`SHUTDOWN_AFTER_FAILURE`: each flush carries no flag, and the ring keeps the lines that led to the
+death.
 
 ### The next boot
 

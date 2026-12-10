@@ -132,6 +132,9 @@ pub struct ChargedPages
     window: PageWindow,
     /// A node handle to the node the pages are charged to.
     handle: u64,
+    /// The `fs_errors` code of the last take refused since
+    /// [`Self::take_refusal`] last read it.
+    refusal: Option<u64>,
 }
 
 impl ChargedPages
@@ -139,7 +142,20 @@ impl ChargedPages
     /// Pages charged to the node of `handle`, mapped into `window`.
     pub const fn new(window: PageWindow, handle: u64) -> Self
     {
-        Self { window, handle }
+        Self {
+            window,
+            handle,
+            refusal: None,
+        }
+    }
+
+    /// The `fs_errors` code that refused the last [`PageSource::take`]
+    /// refused since this was last called, as `request_page` or the window's
+    /// map answered it (`OUT_OF_MEMORY` only when memmgr or the kernel
+    /// refused memory); `None` when none was refused. Clears it.
+    pub fn take_refusal(&mut self) -> Option<u64>
+    {
+        self.refusal.take()
     }
 }
 
@@ -162,12 +178,24 @@ impl PageSource for ChargedPages
 {
     fn take(&mut self) -> Option<u32>
     {
-        let grant = request_page(self.handle, std::os::seraph::current_ipc_buf()).ok()?;
-        let Ok(no) = self.window.map(grant.cap)
-        else
+        let grant = match request_page(self.handle, std::os::seraph::current_ipc_buf())
         {
-            release_page(grant);
-            return None;
+            Ok(grant) => grant,
+            Err(code) =>
+            {
+                self.refusal = Some(code);
+                return None;
+            }
+        };
+        let no = match self.window.map(grant.cap)
+        {
+            Ok(no) => no,
+            Err(code) =>
+            {
+                release_page(grant);
+                self.refusal = Some(code);
+                return None;
+            }
         };
         // A grant is zeroed (memmgr's `zero_grant`): every word past the
         // grant's own is zero.

@@ -722,12 +722,18 @@ fn imsic_entries<'a>(node: &FdtNode<'a>) -> &'a [[u8; INTERRUPTS_EXTENDED_ENTRY_
 
 /// Whether `node`, an IMSIC node, serves supervisor mode: its
 /// `interrupts-extended` names at least one hart and only the supervisor
-/// external interrupt.
+/// external interrupt, in whole entries; one that ends in a partial entry is
+/// malformed, and devmgr's reader refuses it too.
 #[must_use]
 pub fn is_supervisor_imsic(node: &FdtNode<'_>) -> bool
 {
     let entries = imsic_entries(node);
-    !entries.is_empty() && entries.iter().all(|e| be_u32(e, 4) == IRQ_S_EXT)
+    node.aia
+        .interrupts_extended
+        .len()
+        .is_multiple_of(INTERRUPTS_EXTENDED_ENTRY_BYTES)
+        && !entries.is_empty()
+        && entries.iter().all(|e| be_u32(e, 4) == IRQ_S_EXT)
 }
 
 /// The layout the supervisor-level IMSIC `node` states: its first `reg`
@@ -2146,6 +2152,21 @@ mod tests
         }
         b.end_node();
         b.finish()
+    }
+
+    #[test]
+    fn an_imsic_whose_interrupts_extended_ends_in_a_partial_entry_is_refused()
+    {
+        // Defect caught: a partial trailing entry accepted where devmgr's
+        // reader refuses it, so the two numbered different IMSICs' domains.
+        let whole = [0, 0, 0, 1, 0, 0, 0, 9];
+        let mut partial = [0u8; 12];
+        partial[..8].copy_from_slice(&whole);
+        let mut node = FdtNode::EMPTY;
+        node.aia.interrupts_extended = &whole;
+        assert!(is_supervisor_imsic(&node));
+        node.aia.interrupts_extended = &partial;
+        assert!(!is_supervisor_imsic(&node));
     }
 
     // Defect caught: `gsi_base` summed in tree order rather than base order,

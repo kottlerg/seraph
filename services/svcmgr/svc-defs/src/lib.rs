@@ -318,6 +318,26 @@ pub fn launch_order(defs: &mut [Definition], mut on_cycle: impl FnMut(&Definitio
     }
 }
 
+/// The names the log sink's bootstrap round resolves from the registry at its
+/// first launch (svcmgr's `mint_logd_boot_caps`), which a recipe provides:
+/// the seeds it has in effect, since a `log_sink` recipe declares none. Its
+/// first launch is held behind a waiting launch that provides one
+/// ([`launch_retry::held_by`]), as a seed's consumer is.
+pub const LOG_SINK_RESOLVES: [&str; 1] = ["timed"];
+
+/// Whether `consumer` resolves a name `provider` provides at its launch: a
+/// seed of it ([`seeds_from`]), or for the log sink one of
+/// [`LOG_SINK_RESOLVES`].
+fn resolves_from(consumer: &Definition, provider: &Definition) -> bool
+{
+    seeds_from(consumer, provider)
+        || (consumer.log_sink
+            && provider
+                .provides
+                .iter()
+                .any(|p| LOG_SINK_RESOLVES.contains(&p.name.as_str())))
+}
+
 /// Whether `consumer` seeds a name `provider` provides.
 fn seeds_from(consumer: &Definition, provider: &Definition) -> bool
 {

@@ -19,8 +19,10 @@
 //! and keeps the admitted ones in [`DOMAINS`] sorted by `gsi_base`; an id is
 //! located in them by a binary search (`aia_encoding::locate`). [`probe_domains`]
 //! then checks that each one forwards (§ Probe). A refused domain is logged
-//! with its base and the check it failed, and implements no id; the boot halts
-//! when none is left.
+//! with its id range and the check it failed, its base on the serial port
+//! alone, and implements no id; one refused after its window check passed is
+//! disabled, so a domain the firmware left enabled forwards into no identity
+//! the kernel hands out. The boot halts when none is left.
 //!
 //! # Delivery
 //! The M-mode firmware delegates every wired source to a supervisor-level APLIC
@@ -304,7 +306,8 @@ fn require_hart_target(hart: u32)
 /// source count and ids pass `aia_encoding::admit_domain`, putting it in MSI
 /// delivery mode with every source inactive and disabled, and keep the ones
 /// that read back MSI delivery mode (module doc § Domains). A refused domain
-/// is logged with its base and the check. Halts the boot when AIA is missing
+/// is logged with the check ([`refuse`]); one refused after its window
+/// passed is disabled ([`DomainCheck::disables`]). Halts the boot when AIA is missing
 /// or no domain is admitted. The boot hart's IMSIC file is initialised later,
 /// by [`init_hart`] once its per-CPU pointer is installed, as every other
 /// hart's is, and the domains are probed after it ([`probe_domains`]).
@@ -354,7 +357,22 @@ pub unsafe fn init_bsp()
             Ok(admitted) => insert_domain(admitted),
             Err(check) =>
             {
-                refuse(reported.base, check);
+                if check.disables()
+                {
+                    // SAFETY: the window passed its check, so `domaincfg`,
+                    // at offset 0, lies in it; the direct map covers it as it
+                    // does an admitted domain's. Interrupts are disabled
+                    // (caller contract).
+                    unsafe { aplic_write(reported.base, APLIC_DOMAINCFG, 0) };
+                }
+                refuse(
+                    Domain {
+                        base: reported.base,
+                        gsi_base: reported.gsi_base,
+                        sources: reported.sources,
+                    },
+                    check,
+                );
                 first_refused.get_or_insert((reported.base, check));
             }
         }
@@ -368,11 +386,14 @@ pub unsafe fn init_bsp()
     {
         let admitted = domain(index);
         crate::kprintln!(
-            "aia: APLIC domain base={:#x} gsi-base={} sources={}",
-            admitted.base,
+            "aia: APLIC domain index={index} gsi-base={} sources={}",
             admitted.gsi_base,
             admitted.sources
         );
+        // A physical address goes to the serial port alone
+        // (core/kernel/docs/cross-boundary-disclosure.md § Kernel console
+        // diagnostics).
+        crate::kprintln_serial!("aia: APLIC domain index={index} base={:#x}", admitted.base);
     }
     crate::kprintln!(
         "aia: IMSIC {} identities per hart",
@@ -411,13 +432,22 @@ unsafe fn bring_up(admitted: Domain) -> bool
     true
 }
 
-/// Log the refusal of the domain at `base` for failing `check`.
-fn refuse(base: u64, check: DomainCheck)
+/// Log the refusal of `refused` for failing `check`: its id range and the
+/// check as a log line, its window's physical base on the serial port alone
+/// (core/kernel/docs/cross-boundary-disclosure.md § Kernel console
+/// diagnostics).
+fn refuse(refused: Domain, check: DomainCheck)
 {
     crate::kprintln!(
-        warn: "aia: APLIC domain refused base={:#x} check={}",
-        base,
+        warn: "aia: APLIC domain refused gsi-base={} sources={} check={}",
+        refused.gsi_base,
+        refused.sources,
         check.name()
+    );
+    crate::kprintln_serial!(
+        "aia: APLIC domain refused gsi-base={} base={:#x}",
+        refused.gsi_base,
+        refused.base
     );
 }
 
@@ -517,7 +547,7 @@ pub unsafe fn probe_domains(hart: u32)
         }
         else
         {
-            refuse(probed.base, DomainCheck::Probe);
+            refuse(probed, DomainCheck::Probe);
             first_refused.get_or_insert((probed.base, DomainCheck::Probe));
             store_domain(
                 index,

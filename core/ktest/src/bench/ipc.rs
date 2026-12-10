@@ -45,6 +45,11 @@
 //! space twice and the two lines differ by those switches alone. ktest's text
 //! is not mapped in the caller's space, hence the stub.
 //!
+//! In the cases whose harness serves (`words=` and `aspace=`), a caller that
+//! fails before its last call leaves the harness in a receive with no
+//! timeout, since that receive is what the case times; the boot's bound ends
+//! it, not a SKIP line.
+//!
 //! The case `words=0 iopb=none` (x86-64 alone; riscv64 has no I/O ports)
 //! runs the empty message between two children pinned to CPU 0, the caller
 //! timing its own calls while the harness waits: no thread of a round trip
@@ -1206,9 +1211,6 @@ const STUB_STACK: u64 = STUB_VA + 0x800;
 /// Words of one record of the caller's program (`code_stub::syscall_repeat`):
 /// the number, six arguments, and the repeat count.
 const RECORD_WORDS: usize = 8;
-/// The word of a record that holds its repeat count, and after the run the
-/// calls not completed.
-const REPEAT_WORD: usize = 7;
 
 /// The stub caller of an `aspace=` case and the pages it runs on. Drop
 /// deletes every cap and returns each frame to the pool once no mapping of it
@@ -1321,14 +1323,6 @@ impl StubCaller
         }
     }
 
-    /// The calls of the program's first record not completed.
-    fn calls_left() -> u64
-    {
-        // SAFETY: as for `write_program`; the caller has signalled `done`,
-        // after its last store to the record.
-        unsafe { Self::word(0, REPEAT_WORD).read_volatile() }
-    }
-
     /// Start the caller pinned to CPU 0, the stub entered with the
     /// program's VA.
     fn start(&self) -> Result<(), &'static str>
@@ -1437,12 +1431,12 @@ fn stub_round_trips(
     {
         return Err("a round trip failed");
     }
+    // Every round trip completed is a call of the caller completed, so the
+    // caller made all of its calls. A call of the caller that fails leaves the
+    // receive above waiting for good, which the boot's bound ends: the timed
+    // receive is the measured path, so it carries no timeout.
     let mut signalled = 0u64;
     crate::tally::await_all(done, &mut signalled, 1, "the caller never signalled")?;
-    if StubCaller::calls_left() != 0
-    {
-        return Err("a call of the caller failed");
-    }
     let extras = super::placement_extras(start.as_ref(), end.as_ref());
     let extras = extras.as_ref().map_or(&[][..], |e| &e[..]);
     h.report(
@@ -1603,7 +1597,9 @@ fn timed_children(
     unsafe { spawn::configure_and_start_pinned(caller, timed_caller_entry, stack_top, arg, 0) }
         .map_err(|_| "child start failed")?;
     let mut signalled = 0u64;
-    crate::tally::await_all(done, &mut signalled, 1, "the caller never signalled")?;
+    // No periodic wake: one would switch into the harness, pinned to CPU 0
+    // with ktest's port bindings, inside a sample.
+    crate::tally::await_all_unsliced(done, &mut signalled, 1, "the caller never signalled")?;
     samples.record_children();
     Ok(samples.summary())
 }

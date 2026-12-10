@@ -6,8 +6,8 @@
 //! The judgement of the `fair_load` phase's calls under a load, as pure
 //! host-tested logic: which calls the host's holds of the CPUs account for,
 //! whether every other call is within its bound, and whether too few calls are
-//! left to judge, with the cause of the shortfall. The phase
-//! (`services/svctest/src/phases/fair_load.rs`) measures; this crate decides.
+//! left to judge. The phase (`services/svctest/src/phases/fair_load.rs`)
+//! measures; this crate decides.
 //!
 //! The host holds are read from the kernel's late-tick record of each CPU
 //! (core/kernel/docs/scheduler.md § Late Ticks). Each record is a tick that
@@ -45,9 +45,8 @@
 //! coincides with the hold and needs no tick, such as logd serving other
 //! callers' requests ahead of the probe's: that guest time can be excused, at
 //! most the hold's length in a call, and the calls so excused count toward
-//! `left_out_share`. The shortfall check can take as much from a window.
-//! Under KVM, and under TCG with icount, each vCPU's timer is its own
-//! thread's, and the limit does not arise.
+//! `left_out_share`. Under KVM, and under TCG with icount, each vCPU's timer
+//! is its own thread's, and the limit does not arise.
 //!
 //! The rule under-excuses, and that is its safe side: a pass never rests on
 //! time the guest took, but for the limit above. A hold of one CPU of a path
@@ -63,22 +62,17 @@
 //! `left_out_share` of the calls made, so a pass cannot rest on the few
 //! calls the holds spared. Past that share the judgement is
 //! [`CallVerdict::TooManyLeftOut`], which another run of the load can make up,
-//! as it makes up a shortfall the host holds caused.
+//! as it makes up a shortfall of calls.
 //!
 //! The calls of several runs of one load are judged together, so that a phase
 //! whose runs leave too few calls can run the load again and judge the calls
-//! of every run. Too few calls are a shortfall of the kernel's only when its
-//! scheduling bound owed the probe more: when the probe made too few, judged
-//! or left out, over a time in which a kernel within that bound runs it
-//! through that many rounds and each run's start (the rules' `round` and
-//! `start`, [`round_bound`], [`start_bound`]). That time is each window
-//! less the time inside it at which the host held every CPU of the calls'
-//! path, the probe's calls outside that time, and its pauses, summed over the
-//! runs. Any other shortfall, and calls the probe made that the holds
-//! excused, another run makes up. The same rule under-excuses here: a host
-//! that held only some CPUs of the path leaves its time counted as time the
-//! probe ran, so a shortfall is never put down to the host when the kernel may
-//! have caused it, but for the limit above.
+//! of every run. A shortfall of calls is put down to no cause: the probe's
+//! rounds take a wall time the kernel's bound does not fix, since that bound
+//! counts ticks of fair work and lets the strict-priority work on the probe's
+//! CPU and the passes of its calls come on top (core/kernel/docs/scheduler.md
+//! § Run Queue Structure, "The bound"), and the phase measures neither. The
+//! judgement reports the time of the windows outside host holds and inside
+//! them, for the phase's message.
 
 use std::time::Duration;
 
@@ -286,13 +280,6 @@ pub struct CallRules
     /// The calls the judgement is taken over at least, those the holds
     /// excused left out.
     pub min_calls: usize,
-    /// The longest a round of the probe takes, outside its calls, its pauses
-    /// and the host holds, when the kernel runs it within its bound
-    /// ([`round_bound`]).
-    pub round: Duration,
-    /// The longest a run's window holds before the probe's first call when
-    /// the kernel runs it within its bound ([`start_bound`]).
-    pub start: Duration,
     /// The share, as a divisor, of the calls made that the holds may excuse:
     /// more than one in this many excused is [`CallVerdict::TooManyLeftOut`].
     pub left_out_share: usize,
@@ -300,73 +287,13 @@ pub struct CallRules
 
 /// One run of a load: the probe's calls, the host holds over the run of each
 /// CPU of the calls' path ([`path_held`]), one list per CPU, and the probe's
-/// window, as spans from one origin of the run's own, and the time the probe
-/// paused in it, outside its rounds, on its service's word to wait.
+/// window, as spans from one origin of the run's own.
 #[derive(Clone, Copy, Debug)]
 pub struct Run<'a>
 {
     pub calls: &'a [Span],
     pub path: &'a [&'a [Span]],
     pub window: Span,
-    pub paused: Duration,
-}
-
-/// What a shortfall of calls is put down to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Shortfall
-{
-    /// The runs gave the probe less time, outside the host holds, its calls
-    /// and its pauses, than a kernel within its bound needs to run it through
-    /// the rules' `min_calls` rounds and each run's start, or the holds
-    /// excused calls the probe made: another run of the load can make up the
-    /// calls.
-    Time,
-    /// The probe made too few calls, judged or left out, over at least that
-    /// time: the kernel ran it less than its bound owes.
-    Kernel,
-}
-
-/// The longest a fair thread waits from the start of a sleep of `gap` until
-/// it runs, on a CPU whose fair queue holds at most `turn` of quanta besides
-/// it, at ticks of `tick`: the sleep ends at the first tick past it, and the
-/// wake links the thread at the queue's tail, from where it runs within two
-/// turns and a tick of fair work, passes made meanwhile included
-/// (core/kernel/docs/scheduler.md § Run Queue Structure, "The bound").
-#[must_use]
-pub fn wake_bound(gap: Duration, turn: Duration, tick: Duration) -> Duration
-{
-    gap.saturating_add(tick)
-        .saturating_add(tail_bound(turn, tick))
-}
-
-/// The longest a fair thread linked at the tail of a queue of `turn` waits
-/// before it runs: two turns and a tick of fair work.
-fn tail_bound(turn: Duration, tick: Duration) -> Duration
-{
-    turn.saturating_mul(2).saturating_add(tick)
-}
-
-/// The longest a round of the probe takes, outside its calls and pauses,
-/// when the kernel runs it within its bound: two sleeps of `gap`, each
-/// followed by its wake ([`wake_bound`]).
-#[must_use]
-pub fn round_bound(gap: Duration, turn: Duration, tick: Duration) -> Duration
-{
-    wake_bound(gap, turn, tick).saturating_mul(2)
-}
-
-/// The longest a run's window holds before the probe's first call when the
-/// kernel runs the probe within its bound, the window opening a `settle`
-/// after the load's start, where the probe was to start: four waits at a
-/// queue's tail (the spawning thread's once its slice ends, the probe's at
-/// its spawn, at the yield that pins it, and at the wake from its settle),
-/// and the tick that ends the settle.
-#[must_use]
-pub fn start_bound(turn: Duration, tick: Duration) -> Duration
-{
-    tail_bound(turn, tick)
-        .saturating_mul(4)
-        .saturating_add(tick)
 }
 
 /// A judgement's outcome.
@@ -383,13 +310,12 @@ pub enum CallVerdict
     /// Fewer than the minimum of calls are left once the holds' excused calls
     /// are out; `host` is the time of each run's window at which the host held
     /// every CPU of the path ([`path_held`]), and `ran` the rest of the
-    /// window less the probe's calls and pauses, summed over the runs.
+    /// window, summed over the runs.
     TooFew
     {
         judged: usize,
         ran: Duration,
         host: Duration,
-        cause: Shortfall,
     },
     /// Enough calls are judged, but the holds excused more than one in the
     /// rules' `left_out_share` of the `made` calls.
@@ -405,14 +331,11 @@ pub enum CallVerdict
 /// at which the host held every CPU of their path excuses ([`excused`],
 /// [`path_held`]) left out.
 ///
-/// With fewer than `rules.min_calls` left, the shortfall is the kernel's when
-/// the runs made fewer than that many calls, judged or left out, and their
-/// windows, each less the time inside it at which the host held every CPU of
-/// the path, the calls' time outside that, and the run's pauses, add up to
-/// `rules.round` for each of the `rules.min_calls` and `rules.start` for
-/// each run, or more. It is a shortfall of time otherwise. With enough left
-/// but more than one in `rules.left_out_share` of the calls made left out,
-/// the judgement is [`CallVerdict::TooManyLeftOut`].
+/// With fewer than `rules.min_calls` left, the judgement is
+/// [`CallVerdict::TooFew`], with the time of the runs' windows outside and
+/// inside the holds of every CPU of the path. With enough left but more than
+/// one in `rules.left_out_share` of the calls made left out, the judgement is
+/// [`CallVerdict::TooManyLeftOut`].
 #[must_use]
 pub fn judge_calls(runs: &[Run<'_>], rules: &CallRules) -> CallVerdict
 {
@@ -435,37 +358,15 @@ pub fn judge_calls(runs: &[Run<'_>], rules: &CallRules) -> CallVerdict
             .iter()
             .fold((Duration::ZERO, Duration::ZERO), |(ran, host), run| {
                 let held = path_held(run.path, run.window);
-                let calls = run
-                    .calls
-                    .iter()
-                    .map(|call| call.took.saturating_sub(path_held(run.path, *call)))
-                    .fold(Duration::ZERO, Duration::saturating_add);
-                let own = run
-                    .window
-                    .took
-                    .saturating_sub(held)
-                    .saturating_sub(calls)
-                    .saturating_sub(run.paused);
-                (ran.saturating_add(own), host.saturating_add(held))
+                (
+                    ran.saturating_add(run.window.took.saturating_sub(held)),
+                    host.saturating_add(held),
+                )
             });
-        let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
-        let owed = rules
-            .round
-            .saturating_mul(count(rules.min_calls))
-            .saturating_add(rules.start.saturating_mul(count(runs.len())));
-        let cause = if made < rules.min_calls && ran >= owed
-        {
-            Shortfall::Kernel
-        }
-        else
-        {
-            Shortfall::Time
-        };
         return CallVerdict::TooFew {
             judged: judged.len(),
             ran,
             host,
-            cause,
         };
     }
     let left_out = made.saturating_sub(judged.len());
@@ -483,6 +384,21 @@ pub fn judge_calls(runs: &[Run<'_>], rules: &CallRules) -> CallVerdict
         judged: judged.len(),
         within: slowest <= rules.bound,
     }
+}
+
+/// Whether a phase that has made `runs` runs of a load, at most `max_runs`,
+/// runs it again after `verdict`, the judgement of their calls together: on
+/// too few calls left or too many left out while runs are left, since another
+/// run can make up the calls. A judgement of the calls, and a shortfall or too
+/// many left out once the runs are spent, end the runs.
+#[must_use]
+pub fn runs_again(verdict: &CallVerdict, runs: usize, max_runs: usize) -> bool
+{
+    runs < max_runs
+        && matches!(
+            verdict,
+            CallVerdict::TooFew { .. } | CallVerdict::TooManyLeftOut { .. }
+        )
 }
 
 /// The witness's rate over a probe's window: the steps the spinners pinned

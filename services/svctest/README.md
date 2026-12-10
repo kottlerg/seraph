@@ -260,9 +260,8 @@ services/svctest/
         │                      #   both, with every logd call judged against the per-call
         │                      #   bound of § Service Call Latency for the layout (395 ms)
         │                      #   over at least 10 calls, the load run again (5 runs at most)
-        │                      #   while fewer are left (a kernel shortfall only when it made
-        │                      #   fewer over the time the scheduler's bound owes them in,
-        │                      #   outside the holds, its calls and pauses), the median
+        │                      #   while fewer are left, whatever the cause (at one CPU the
+        │                      #   probe makes about six a run), the median
         │                      #   logged, a call past the bound left out only when the time
         │                      #   inside it at which the host held every CPU (its path, as
         │                      #   logd is not pinned) brings it within the bound, which can

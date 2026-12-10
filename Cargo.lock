@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "acpid"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "aml",
  "byte-size",
@@ -18,15 +18,15 @@ dependencies = [
 
 [[package]]
 name = "aml"
-version = "0.1.5"
+version = "0.1.6"
 
 [[package]]
 name = "ansi"
-version = "0.1.5"
+version = "0.1.6"
 
 [[package]]
 name = "bench"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "pmu",
  "syscall-abi",
@@ -34,7 +34,7 @@ dependencies = [
 
 [[package]]
 name = "boot"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "boot-firmware",
  "boot-protocol",
@@ -49,7 +49,7 @@ dependencies = [
 
 [[package]]
 name = "boot-firmware"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "boot-protocol",
  "firmware-tables",
@@ -57,7 +57,7 @@ dependencies = [
 
 [[package]]
 name = "boot-policy"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "objsig",
  "svc-grammar",
@@ -65,15 +65,15 @@ dependencies = [
 
 [[package]]
 name = "boot-protocol"
-version = "0.1.5"
+version = "0.1.6"
 
 [[package]]
 name = "byte-size"
-version = "0.1.5"
+version = "0.1.6"
 
 [[package]]
 name = "cmos-rtc"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "driver-binding",
  "ipc",
@@ -84,18 +84,18 @@ dependencies = [
 
 [[package]]
 name = "console-prefix"
-version = "0.1.5"
+version = "0.1.6"
 
 [[package]]
 name = "crash-report"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "syscall-abi",
 ]
 
 [[package]]
 name = "crashd"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "byte-size",
  "crash-report",
@@ -109,7 +109,7 @@ dependencies = [
 
 [[package]]
 name = "crashd-core-file"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "ipc",
  "syscall-abi",
@@ -117,11 +117,11 @@ dependencies = [
 
 [[package]]
 name = "crashd-oom-hold"
-version = "0.1.5"
+version = "0.1.6"
 
 [[package]]
 name = "crashme"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "ipc",
  "mem-fill",
@@ -131,21 +131,21 @@ dependencies = [
 
 [[package]]
 name = "crypto"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "crypto-testkit",
 ]
 
 [[package]]
 name = "crypto-testkit"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "json",
 ]
 
 [[package]]
 name = "death-set"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "ruststd-death-queues",
  "syscall",
@@ -154,7 +154,7 @@ dependencies = [
 
 [[package]]
 name = "debug-echo"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "device-tracker",
  "gdb-rsp",
@@ -165,7 +165,7 @@ dependencies = [
 
 [[package]]
 name = "debugger"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "ipc",
  "riscv-step",
@@ -175,7 +175,7 @@ dependencies = [
 
 [[package]]
 name = "device-tracker"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "ipc",
  "syscall",
@@ -184,7 +184,7 @@ dependencies = [
 
 [[package]]
 name = "devmgr"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "boot-policy",
  "boot-protocol",
@@ -208,7 +208,7 @@ dependencies = [
 
 [[package]]
 name = "devmgr-firmware"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "aml",
  "boot-firmware",
@@ -224,7 +224,7 @@ dependencies = [
 
 [[package]]
 name = "driver-binding"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "ipc",
  "process-abi",
@@ -234,14 +234,14 @@ dependencies = [
 
 [[package]]
 name = "elf"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "process-abi",
 ]
 
 [[package]]
 name = "entropyd"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "byte-size",
  "hwrng-protocol",
@@ -252,7 +252,7 @@ dependencies = [
 
 [[package]]
 name = "fatfs"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "byte-size",
  "fatfs-parse",
@@ -265,26 +265,26 @@ dependencies = [
 
 [[package]]
 name = "fatfs-parse"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "ipc",
 ]
 
 [[package]]
 name = "fb-charset"
-version = "0.1.5"
+version = "0.1.6"
 
 [[package]]
 name = "firmware-tables"
-version = "0.1.5"
+version = "0.1.6"
 
 [[package]]
 name = "font"
-version = "0.1.5"
+version = "0.1.6"
 
 [[package]]
 name = "framebuffer"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "boot-protocol",
  "driver-binding",
@@ -297,7 +297,7 @@ dependencies = [
 
 [[package]]
 name = "fsbench"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "bench",
  "syscall",
@@ -306,11 +306,11 @@ dependencies = [
 
 [[package]]
 name = "fuzz-engine"
-version = "0.1.5"
+version = "0.1.6"
 
 [[package]]
 name = "fuzz-targets"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "boot-firmware",
  "boot-protocol",
@@ -333,11 +333,11 @@ dependencies = [
 
 [[package]]
 name = "gdb-rsp"
-version = "0.1.5"
+version = "0.1.6"
 
 [[package]]
 name = "gdbstub"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "device-tracker",
  "gdb-rsp",
@@ -350,7 +350,7 @@ dependencies = [
 
 [[package]]
 name = "goldfish-rtc"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "driver-binding",
  "ipc",
@@ -361,18 +361,18 @@ dependencies = [
 
 [[package]]
 name = "hello"
-version = "0.1.5"
+version = "0.1.6"
 
 [[package]]
 name = "hello-tester"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "ipc",
 ]
 
 [[package]]
 name = "hotplug-check"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "driver-binding",
  "ipc",
@@ -382,14 +382,14 @@ dependencies = [
 
 [[package]]
 name = "hwrng-protocol"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "syscall-abi",
 ]
 
 [[package]]
 name = "init"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "boot-protocol",
  "elf",
@@ -410,7 +410,7 @@ dependencies = [
 
 [[package]]
 name = "init-log-levels"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "log",
  "objsig",
@@ -418,11 +418,11 @@ dependencies = [
 
 [[package]]
 name = "init-protocol"
-version = "0.1.5"
+version = "0.1.6"
 
 [[package]]
 name = "init-sender-table"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "ipc",
  "logd-codec",
@@ -430,7 +430,7 @@ dependencies = [
 
 [[package]]
 name = "iommu-core"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "driver-binding",
  "ipc",
@@ -440,7 +440,7 @@ dependencies = [
 
 [[package]]
 name = "iommu-riscv"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "driver-binding",
  "iommu-core",
@@ -454,7 +454,7 @@ dependencies = [
 
 [[package]]
 name = "iommu-store"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "iommu-core",
  "ipc",
@@ -464,7 +464,7 @@ dependencies = [
 
 [[package]]
 name = "iommu-vtd"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "driver-binding",
  "iommu-core",
@@ -477,7 +477,7 @@ dependencies = [
 
 [[package]]
 name = "ipc"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "rustc-std-workspace-core",
  "syscall",
@@ -486,11 +486,11 @@ dependencies = [
 
 [[package]]
 name = "json"
-version = "0.1.5"
+version = "0.1.6"
 
 [[package]]
 name = "kernel"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "bench",
  "boot-protocol",
@@ -509,7 +509,7 @@ dependencies = [
 
 [[package]]
 name = "ktest"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "bench",
  "boot-protocol",
@@ -528,11 +528,11 @@ dependencies = [
 
 [[package]]
 name = "leader"
-version = "0.1.5"
+version = "0.1.6"
 
 [[package]]
 name = "log"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "ipc",
  "rustc-std-workspace-core",
@@ -542,7 +542,7 @@ dependencies = [
 
 [[package]]
 name = "log-cli"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "ipc",
  "log",
@@ -553,7 +553,7 @@ dependencies = [
 
 [[package]]
 name = "log-follow"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "ipc",
  "logd-codec",
@@ -563,7 +563,7 @@ dependencies = [
 
 [[package]]
 name = "log-tester"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "ipc",
  "syscall",
@@ -571,7 +571,7 @@ dependencies = [
 
 [[package]]
 name = "logd"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "ansi",
  "death-set",
@@ -584,7 +584,7 @@ dependencies = [
 
 [[package]]
 name = "logd-codec"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "console-prefix",
  "ipc",
@@ -594,7 +594,7 @@ dependencies = [
 
 [[package]]
 name = "logd-slot-table"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "death-set",
  "ipc",
@@ -603,7 +603,7 @@ dependencies = [
 
 [[package]]
 name = "logdisk"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "ipc",
  "log-follow",
@@ -614,7 +614,7 @@ dependencies = [
 
 [[package]]
 name = "mem-fill"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "ipc",
  "syscall-abi",
@@ -622,7 +622,7 @@ dependencies = [
 
 [[package]]
 name = "memmgr"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "bench",
  "boot-protocol",
@@ -636,7 +636,7 @@ dependencies = [
 
 [[package]]
 name = "memmgr-free-pool"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "crypto",
  "ruststd-pool-funding",
@@ -645,11 +645,11 @@ dependencies = [
 
 [[package]]
 name = "mmio"
-version = "0.1.5"
+version = "0.1.6"
 
 [[package]]
 name = "namespace-protocol"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "ipc",
  "rustc-std-workspace-core",
@@ -659,7 +659,7 @@ dependencies = [
 
 [[package]]
 name = "ns-client"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "ipc",
  "namespace-protocol",
@@ -668,7 +668,7 @@ dependencies = [
 
 [[package]]
 name = "objsig"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "crypto",
  "crypto-testkit",
@@ -676,7 +676,7 @@ dependencies = [
 
 [[package]]
 name = "oomd"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "ipc",
  "oomd-policy",
@@ -686,14 +686,14 @@ dependencies = [
 
 [[package]]
 name = "oomd-policy"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "ipc",
 ]
 
 [[package]]
 name = "pmu"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "syscall",
  "syscall-abi",
@@ -701,14 +701,14 @@ dependencies = [
 
 [[package]]
 name = "process-abi"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "rustc-std-workspace-core",
 ]
 
 [[package]]
 name = "process-layout"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "process-abi",
  "rustc-std-workspace-core",
@@ -716,7 +716,7 @@ dependencies = [
 
 [[package]]
 name = "procmgr"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "byte-size",
  "death-set",
@@ -734,7 +734,7 @@ dependencies = [
 
 [[package]]
 name = "procmgr-process-table"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "death-set",
  "ipc",
@@ -744,7 +744,7 @@ dependencies = [
 
 [[package]]
 name = "program-modes"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "byte-size",
  "ipc",
@@ -756,7 +756,7 @@ dependencies = [
 
 [[package]]
 name = "pwrmgr"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "ipc",
  "log",
@@ -768,7 +768,7 @@ dependencies = [
 
 [[package]]
 name = "recv-pool"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "ipc",
  "syscall",
@@ -776,14 +776,14 @@ dependencies = [
 
 [[package]]
 name = "registry"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "ipc",
 ]
 
 [[package]]
 name = "registry-client"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "ipc",
  "rustc-std-workspace-core",
@@ -793,11 +793,11 @@ dependencies = [
 
 [[package]]
 name = "restart-budget"
-version = "0.1.5"
+version = "0.1.6"
 
 [[package]]
 name = "riscv-step"
-version = "0.1.5"
+version = "0.1.6"
 
 [[package]]
 name = "rustc-std-workspace-alloc"
@@ -813,14 +813,14 @@ checksum = "aa9c45b374136f52f2d6311062c7146bff20fec063c3f5d46a410bd937746955"
 
 [[package]]
 name = "ruststd-argv-env"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "rustc-std-workspace-core",
 ]
 
 [[package]]
 name = "ruststd-death-queues"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "rustc-std-workspace-alloc",
  "rustc-std-workspace-core",
@@ -829,21 +829,21 @@ dependencies = [
 
 [[package]]
 name = "ruststd-fs-sessions"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "rustc-std-workspace-core",
 ]
 
 [[package]]
 name = "ruststd-heap-fit"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "rustc-std-workspace-core",
 ]
 
 [[package]]
 name = "ruststd-pool-funding"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "rustc-std-workspace-core",
  "syscall-abi",
@@ -851,22 +851,22 @@ dependencies = [
 
 [[package]]
 name = "ruststd-spin-wait"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "rustc-std-workspace-core",
 ]
 
 [[package]]
 name = "seraph-path-account-plugin"
-version = "0.1.5"
+version = "0.1.6"
 
 [[package]]
 name = "seraph-wrapper-shim"
-version = "0.1.5"
+version = "0.1.6"
 
 [[package]]
 name = "serial"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "driver-binding",
  "ipc",
@@ -876,7 +876,7 @@ dependencies = [
 
 [[package]]
 name = "service-modes"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "ipc",
  "mem-fill",
@@ -886,7 +886,7 @@ dependencies = [
 
 [[package]]
 name = "sessiond"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "ipc",
  "sessiond-table",
@@ -896,7 +896,7 @@ dependencies = [
 
 [[package]]
 name = "sessiond-table"
-version = "0.1.5"
+version = "0.1.6"
 
 [[package]]
 name = "shell"
@@ -915,7 +915,7 @@ version = "0.0.1"
 
 [[package]]
 name = "shmem"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "rustc-std-workspace-core",
  "syscall",
@@ -924,26 +924,26 @@ dependencies = [
 
 [[package]]
 name = "spawn-target"
-version = "0.1.5"
+version = "0.1.6"
 
 [[package]]
 name = "stdiotest"
-version = "0.1.5"
+version = "0.1.6"
 
 [[package]]
 name = "storage-statement"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "boot-protocol",
 ]
 
 [[package]]
 name = "svc-grammar"
-version = "0.1.5"
+version = "0.1.6"
 
 [[package]]
 name = "svcmgr"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "death-set",
  "ipc",
@@ -960,7 +960,7 @@ dependencies = [
 
 [[package]]
 name = "svcmgr-defs"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "death-set",
  "ipc",
@@ -975,7 +975,7 @@ dependencies = [
 
 [[package]]
 name = "svcmgr-endowment"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "ipc",
  "syscall-abi",
@@ -983,7 +983,7 @@ dependencies = [
 
 [[package]]
 name = "svctest"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "bench",
  "byte-size",
@@ -1016,15 +1016,15 @@ dependencies = [
 
 [[package]]
 name = "svctest-fair-judge"
-version = "0.1.5"
+version = "0.1.6"
 
 [[package]]
 name = "svctest-fixtures"
-version = "0.1.5"
+version = "0.1.6"
 
 [[package]]
 name = "swapd"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "ipc",
  "recv-pool",
@@ -1035,7 +1035,7 @@ dependencies = [
 
 [[package]]
 name = "swapd-layout"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "ipc",
  "memmgr-free-pool",
@@ -1043,7 +1043,7 @@ dependencies = [
 
 [[package]]
 name = "syscall"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "rustc-std-workspace-core",
  "syscall-abi",
@@ -1051,7 +1051,7 @@ dependencies = [
 
 [[package]]
 name = "syscall-abi"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "rustc-std-workspace-core",
 ]
@@ -1069,7 +1069,7 @@ dependencies = [
 
 [[package]]
 name = "test-dma"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "driver-binding",
  "ipc",
@@ -1080,7 +1080,7 @@ dependencies = [
 
 [[package]]
 name = "test-fault"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "byte-size",
  "driver-binding",
@@ -1090,14 +1090,14 @@ dependencies = [
 
 [[package]]
 name = "text"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "font",
 ]
 
 [[package]]
 name = "timed"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "ipc",
  "recv-pool",
@@ -1107,7 +1107,7 @@ dependencies = [
 
 [[package]]
 name = "tpm"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "byte-size",
  "driver-binding",
@@ -1121,7 +1121,7 @@ dependencies = [
 
 [[package]]
 name = "ubench"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "bench",
  "device-tracker",
@@ -1133,7 +1133,7 @@ dependencies = [
 
 [[package]]
 name = "usertest"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "ipc",
  "syscall",
@@ -1142,7 +1142,7 @@ dependencies = [
 
 [[package]]
 name = "vfsd"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "boot-protocol",
  "ipc",
@@ -1160,11 +1160,11 @@ dependencies = [
 
 [[package]]
 name = "vfsd-gpt"
-version = "0.1.5"
+version = "0.1.6"
 
 [[package]]
 name = "vfsd-grant"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "ipc",
  "syscall-abi",
@@ -1172,7 +1172,7 @@ dependencies = [
 
 [[package]]
 name = "vfsd-root-backend"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "namespace-protocol",
  "restart-budget",
@@ -1180,7 +1180,7 @@ dependencies = [
 
 [[package]]
 name = "vfsd-swap"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "ipc",
  "vfsd-gpt",
@@ -1189,7 +1189,7 @@ dependencies = [
 
 [[package]]
 name = "virtio-blk"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "byte-size",
  "driver-binding",
@@ -1202,7 +1202,7 @@ dependencies = [
 
 [[package]]
 name = "virtio-console"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "driver-binding",
  "ipc",
@@ -1214,7 +1214,7 @@ dependencies = [
 
 [[package]]
 name = "virtio-core"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "driver-binding",
  "ipc",
@@ -1225,7 +1225,7 @@ dependencies = [
 
 [[package]]
 name = "virtio-input"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "driver-binding",
  "ipc",
@@ -1237,7 +1237,7 @@ dependencies = [
 
 [[package]]
 name = "virtio-rng"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "driver-binding",
  "hwrng-protocol",
@@ -1250,7 +1250,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "bench",
  "boot-policy",

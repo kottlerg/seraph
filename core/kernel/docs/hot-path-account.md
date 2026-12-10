@@ -163,8 +163,8 @@ direct map (`AddressSpace::copy_user_bytes`), not through `__copy_user`: 5162 of
 The benchmark cell gates the release profile (opt-level 2, LTO, one codegen
 unit), for its ktest rows, ubench and fsbench alike, so one rule states what the cell measures:
 the build that runs on hardware. Dev (opt-level 2 with debug assertions and overflow checks,
-without LTO) adds 4 % to 59 % to a path on x86_64 (the counter reads alone, `ktest.empty_window`,
-are 13 against 6), unevenly, so a dev count does not predict
+without LTO) adds 4 % to 59 % to each path of the table below on x86_64 (the counter reads alone,
+`ktest.empty_window`, are 13 against 6), unevenly, so a dev count does not predict
 the release count and a cut ranked on dev is mis-ranked:
 
 | Path (x86_64) | Dev | Release | Dev / release |

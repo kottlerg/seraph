@@ -63,7 +63,8 @@
 //!   half the counted rounds, of which there is at least one. A fair pinned
 //!   round whose wakes did not rise is excluded when F's turn can have run out
 //!   in it: the turn holds [`TURN_TICKS`] ticks from the sleep's wake, and a
-//!   tick charges it only while F, or H on F's turn, runs, so a round whose
+//!   tick charges it only while F runs on K, or H runs on F's turn on P, each
+//!   CPU's timer taking one tick the span need not show, so a round whose
 //!   store returns less than [`TURN_TICKS`] - [`TURN_SLACK_TICKS`] ticks after
 //!   the sleep cannot have run it out, and fails. An RT handler takes no turn,
 //!   so the rt cases exclude no round.
@@ -116,9 +117,11 @@ const TURN_TICKS: u64 = FAIR as u64;
 const TICK_US: u64 = 1_000;
 
 /// Ticks a round's measured span can miss: the tick in flight when the
-/// span begins and one charged on the sleep's return path after F's
-/// dispatch, before the span's first read.
-const TURN_SLACK_TICKS: u64 = 2;
+/// span begins, one charged on the sleep's return path after F's dispatch,
+/// before the span's first read, and the tick in flight on P when H starts
+/// on F's turn, since P's timer is not in step with K's and the turn is
+/// charged on both.
+const TURN_SLACK_TICKS: u64 = 3;
 
 /// Microseconds H runs on F's turn before each reply in the run-out case:
 /// two turns, so that the turn has run out whatever F spent of it first.

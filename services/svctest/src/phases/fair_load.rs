@@ -145,33 +145,43 @@
 //!
 //! The calls the holds excuse are therefore bounded: at most one in
 //! [`LEFT_OUT_SHARE`] of the calls that the runs judged together made. Past
-//! that, the phase runs the load again, as for a shortfall the host holds
-//! caused. With fewer than [`MIN_JUDGED_CALLS`] calls left, the phase runs the
-//! mixed load again and judges the calls of every run together. It stops when
-//! that many are left, or when the probe has had [`JUDGE_RAN_FOR`] outside the
-//! holds over the runs and made fewer than that many calls, judged or left out.
-//! That shortfall is the kernel running the probe too little, and it fails the
-//! phase (`svctest_fair_judge`). The floor is a liveness check of the probe,
-//! which a hold of every CPU does not fail: such a hold takes calls out of the
-//! count, and the next run makes them up. A hold of only some CPUs counts as
-//! time the probe ran, by the same safe side, so a host that held some CPUs
-//! long enough to cut the probe's calls below the floor fails the phase as the
-//! kernel's shortfall, a timing failure as below. A hold of QEMU's main loop
-//! under TCG without icount is the exception: it counts as a hold of every
-//! CPU (above).
+//! that, the phase runs the load again, as for a shortfall of calls. With
+//! fewer than [`MIN_JUDGED_CALLS`] calls left, the phase runs the mixed load
+//! again and judges the calls of every run together. It stops when that many
+//! are left, or when the probe made fewer than that many calls, judged or left
+//! out, over runs in which the kernel's scheduling bound owed it that many:
+//! a round per call and a start per run of time outside the holds, the
+//! probe's calls and its pauses on logd's word (`svctest_fair_judge`'s
+//! `round_bound` and `start_bound`), from the turn of the fair queue on the
+//! probe's CPU ([`mixed_turn`]). A thread linked at the tail of its CPU's fair
+//! queue runs within two turns and a tick of fair work
+//! (core/kernel/docs/scheduler.md § Run Queue Structure, "The bound"), and a
+//! round of the probe is two sleeps of [`GAP`], each ended by such a link.
+//! That shortfall is the kernel running the probe less than its bound owes,
+//! and it fails the phase. At one CPU the turn holds every spinner, every
+//! caller and logd, and the bound owes the minimum only over more than one
+//! window, so the phase judges two runs or more there. The floor is a
+//! liveness check of the probe, which a hold of every CPU does not fail: such
+//! a hold takes calls out of the count, and the next run makes them up. A
+//! hold of only some CPUs counts as time the probe ran, by the same safe side,
+//! so a host that held some CPUs long enough to cut the probe's calls below
+//! the floor fails the phase as the kernel's shortfall, a timing failure as
+//! below. A hold of QEMU's main loop under TCG without icount is the
+//! exception: it counts as a hold of every CPU (above).
 //!
 //! At most [`MIXED_RUNS`] runs are made, which bounds the boot's length. The
 //! phase does not control the host, but a host that holds the CPUs through all
-//! of the runs fails it, as host holds. It does so when the holds leave the
-//! probe less than [`JUDGE_RAN_FOR`] to run, excuse calls it made, or excuse
-//! more than one in [`LEFT_OUT_SHARE`] of them. The phase then judged nothing,
-//! and a pass would let the host's scheduling alone pass it. The attribution
-//! rests on the kernel's classification of each late tick, which gives the
-//! guest every tick taken in the kernel, so a kernel that delayed the calls
-//! cannot show its delay as host holds, apart from the limits above. The
-//! failure is a timing failure in the sense of docs/testing.md § Coverage tiers
-//! (When the runs are owed): a boot that ran beside another QEMU and fails this
-//! way is run again once with `--alone`, and the re-run's outcome stands.
+//! of the runs fails it, as a shortfall of time. It does so when the holds
+//! leave the probe less time than the bound owes the minimum in, excuse calls
+//! it made, or excuse more than one in [`LEFT_OUT_SHARE`] of them. The phase
+//! then judged nothing, and a pass would let the host's scheduling alone pass
+//! it. The attribution rests on the kernel's classification of each late
+//! tick, which gives the guest every tick taken in the kernel, so a kernel
+//! that delayed the calls cannot show its delay as host holds, apart from the
+//! limits above. The failure is a timing failure in the sense of
+//! docs/testing.md § Coverage tiers (When the runs are owed): a boot that ran
+//! beside another QEMU and fails this way is run again once with `--alone`,
+//! and the re-run's outcome stands.
 
 use std::os::seraph::thread::BuilderExt;
 use std::process::Command;
@@ -252,19 +262,14 @@ const MEDIAN_FACTOR: u32 = 10;
 /// The calls the host holds do not excuse that the judgement of logd's
 /// calls under the mixed load is taken over at least, so that a probe the kernel ran too
 /// little fails rather than pass on a few calls. The probe makes about thirty
-/// logd calls under the mixed load on a riscv64 debug boot at 4 CPUs under
-/// TCG.
+/// logd calls a run under the mixed load on a riscv64 debug boot at 4 CPUs
+/// under TCG, and about six on an x86_64 debug boot at one CPU under KVM.
 const MIN_JUDGED_CALLS: usize = 10;
 
-/// The time outside host holds (each run's window less the time in it at
-/// which the host held every CPU), summed over the runs of the mixed load, in
-/// which the probe is to make [`MIN_JUDGED_CALLS`] logd calls: most of one
-/// probe window (`LOAD_FOR` less `SETTLE` and `MARGIN`, 2.4 s), in which
-/// the probe makes about thirty on a riscv64 debug boot at 4 CPUs under TCG.
-/// Fewer calls made, judged or left out, over this much are the kernel's
-/// shortfall; fewer over less, or enough made of which the holds excused
-/// too many, are the host's, which another run makes up.
-const JUDGE_RAN_FOR: Duration = Duration::from_secs(2);
+/// The timer tick: the scheduler's slices are counted in ticks of 1 ms
+/// (core/kernel/docs/scheduler.md § Time Slice Policy), and a sleep ends at
+/// the first tick past its deadline.
+const TICK: Duration = Duration::from_millis(1);
 
 /// The share, as a divisor, of the logd calls the mixed load's runs made
 /// that the host holds may excuse: one in two. More excused runs the load
@@ -359,8 +364,9 @@ const MIXED_CALLERS: Load = Load {
     callers: LOAD_THREADS,
 };
 
-/// One probe's call times, when each call started, and for each timed call
-/// the witness's steps over it (empty with no witness).
+/// One probe's call times, when each call started, for each timed call the
+/// witness's steps over it (empty with no witness), and the time it paused
+/// on logd's `WINDOW_FULL` replies.
 struct Probe
 {
     logd: Vec<Duration>,
@@ -368,6 +374,7 @@ struct Probe
     timed: Vec<Duration>,
     timed_at: Vec<Instant>,
     witness: Vec<u64>,
+    paused: Duration,
 }
 
 /// A run of the CPU-bound load: the probe's calls and the witness's rate,
@@ -433,6 +440,7 @@ fn fair_load_phase(_: &Caps)
         Duration::from_millis(FAIR_SLICE_MS),
     );
     judge(&spun, quantile(&quiet.timed, 50), held);
+    let turn = mixed_turn(probe_cpu);
     let child = spawn_load(&FLOOD);
     let started = Instant::now();
     let flooded = std::thread::scope(|scope| {
@@ -453,21 +461,22 @@ fn fair_load_phase(_: &Caps)
         let run = spin_load(MIXED_CALLERS.role, probe_cpu, Some(&MIXED_CALLERS));
         report(MIXED_CALLERS.role, &run.probe);
         mixed.push(run);
-        let verdict = judge_runs(&mixed);
+        let verdict = judge_runs(&mixed, turn);
         match verdict
         {
             CallVerdict::TooFew {
                 judged,
                 ran,
-                cause: Shortfall::HostHolds,
-                ..
+                host,
+                cause: Shortfall::Time,
             } if mixed.len() < MIXED_RUNS =>
             {
                 std::os::seraph::log!(
-                    "fair_load: {}: host holds left judged={judged} logd calls over ran={} us, \
-                     running the load again",
+                    "fair_load: {}: judged={judged} logd calls over ran={} us host={} us, short \
+                     of the time the bound owes the minimum in, running the load again",
                     MIXED_CALLERS.role,
-                    ran.as_micros()
+                    ran.as_micros(),
+                    host.as_micros()
                 );
             }
             CallVerdict::TooManyLeftOut { left_out, made, .. } if mixed.len() < MIXED_RUNS =>
@@ -840,16 +849,36 @@ fn judge(run: &SpinRun, quiet_median: Duration, held: Duration)
     }
 }
 
+/// The fair queue's turn on the probe's CPU `probe_cpu` under the mixed
+/// load, besides the probe: the spinners pinned beside it and every caller
+/// at [`FAIR_SLICE_MS`], and logd's slice, since the callers and logd are
+/// not pinned and may all queue there. 158 ms at one CPU, 108 ms at more.
+fn mixed_turn(probe_cpu: u32) -> Duration
+{
+    let beside =
+        svctest_fair_judge::spinners_beside(LOAD_THREADS, SPINNERS_ON_PROBE_CPU, probe_cpu);
+    Duration::from_millis(
+        beside
+            .saturating_add(LOAD_THREADS)
+            .saturating_mul(FAIR_SLICE_MS)
+            .saturating_add(LOGD_SLICE_MS),
+    )
+}
+
 /// The judgement of the logd calls of the mixed load's `runs` together
 /// against [`LOGD_CALL_BOUND`], those past it that the time their run's host
-/// held every CPU excuses left out, at most one in [`LEFT_OUT_SHARE`]. A logd
-/// call's path is every CPU, since logd is not pinned.
-fn judge_runs(runs: &[SpinRun]) -> CallVerdict
+/// held every CPU excuses left out, at most one in [`LEFT_OUT_SHARE`], and a
+/// shortfall of calls judged against the time the kernel's bound owes the
+/// probe [`MIN_JUDGED_CALLS`] rounds in where the probe's CPU queues `turn`
+/// ([`mixed_turn`]). A logd call's path is every CPU, since logd is not
+/// pinned.
+fn judge_runs(runs: &[SpinRun], turn: Duration) -> CallVerdict
 {
     let rules = CallRules {
         bound: LOGD_CALL_BOUND,
         min_calls: MIN_JUDGED_CALLS,
-        ran_for: JUDGE_RAN_FOR,
+        round: svctest_fair_judge::round_bound(GAP, turn, TICK),
+        start: svctest_fair_judge::start_bound(turn, TICK),
         left_out_share: LEFT_OUT_SHARE,
     };
     let paths: Vec<Vec<&[Span]>> = runs.iter().map(SpinRun::every_cpu).collect();
@@ -860,6 +889,7 @@ fn judge_runs(runs: &[SpinRun]) -> CallVerdict
             calls: &run.logd,
             path,
             window: run.window,
+            paused: run.probe.paused,
         })
         .collect();
     svctest_fair_judge::judge_calls(&runs, &rules)
@@ -869,8 +899,8 @@ fn judge_runs(runs: &[SpinRun]) -> CallVerdict
 /// under the load `what` over `runs`, found every judged call at most
 /// [`LOGD_CALL_BOUND`], over at least [`MIN_JUDGED_CALLS`] calls, with at
 /// most one in [`LEFT_OUT_SHARE`] left out. A shortfall of calls, or too many
-/// left out, fails it whatever its cause, once the runs are spent for one the
-/// host holds caused (the module documentation says why).
+/// left out, fails it whatever its cause, once the runs are spent for a
+/// shortfall of time (the module documentation says why).
 fn judge_calls(service: &str, what: &str, runs: &[SpinRun], verdict: CallVerdict)
 {
     let window = runs
@@ -908,10 +938,11 @@ fn judge_calls(service: &str, what: &str, runs: &[SpinRun], verdict: CallVerdict
             judged,
             ran,
             host,
-            cause: Shortfall::HostHolds,
+            cause: Shortfall::Time,
         } => panic!(
-            "fair_load: too few {service} calls under {what} not excused by host holds over \
-             {made} runs, judged={judged} min={MIN_JUDGED_CALLS} ran={} us host={} us window={} us",
+            "fair_load: too few {service} calls under {what} over {made} runs in less time than \
+             the bound owes the minimum in, judged={judged} min={MIN_JUDGED_CALLS} ran={} us \
+             host={} us window={} us",
             ran.as_micros(),
             host.as_micros(),
             window.as_micros()
@@ -967,6 +998,7 @@ fn probe(from: Instant, window: Duration, witness: Option<&AtomicU64>) -> Probe
         timed: Vec::with_capacity(PROBE_ROUNDS),
         timed_at: Vec::with_capacity(PROBE_ROUNDS),
         witness: Vec::with_capacity(PROBE_ROUNDS),
+        paused: Duration::ZERO,
     };
     // The first read resolves timed's capability; every later one is one call.
     let _ = SystemTime::now();
@@ -987,7 +1019,9 @@ fn probe(from: Instant, window: Duration, witness: Option<&AtomicU64>) -> Probe
         out.logd_at.push(at);
         if reply.label == WINDOW_FULL
         {
+            let paused = Instant::now();
             std::thread::sleep(Duration::from_millis(reply.word(0)));
+            out.paused = out.paused.saturating_add(paused.elapsed());
         }
         std::thread::sleep(GAP);
         let before = steps();

@@ -12,7 +12,8 @@ use std::time::Duration;
 use super::{
     CallRules, CallVerdict, LateTick, Rate, Run, Shortfall, SlowCause, Span, TimedRules,
     TimedVerdict, WitnessedCall, classify, excused, held_bound, host_within, judge_calls,
-    judge_timed, path_held, quantile, slow_calls, spinner_cpu, spinners_beside,
+    judge_timed, path_held, quantile, round_bound, slow_calls, spinner_cpu, spinners_beside,
+    start_bound, wake_bound,
 };
 
 fn ms(n: u64) -> Duration
@@ -37,12 +38,26 @@ fn span(at: Duration, took: Duration) -> Span
     Span { at, took }
 }
 
+/// Rules whose shortfall of one run is the kernel's over 2 s outside the
+/// holds, the calls and the pauses, and of two runs over 2.5 s.
 const RULES: CallRules = CallRules {
     bound: Duration::from_millis(300),
     min_calls: 10,
-    ran_for: Duration::from_millis(2000),
+    round: Duration::from_millis(150),
+    start: Duration::from_millis(500),
     left_out_share: 2,
 };
+
+/// A run of `calls` over `path` in `window`, with no pause.
+fn run<'a>(calls: &'a [Span], path: &'a [&'a [Span]], window: Span) -> Run<'a>
+{
+    Run {
+        calls,
+        path,
+        window,
+        paused: Duration::ZERO,
+    }
+}
 
 /// `n` calls of `took` each, one every `every` from `from`.
 fn calls(n: u32, from: Duration, every: Duration, took: Duration) -> Vec<Span>
@@ -62,14 +77,7 @@ fn judge_one(calls: &[Span], holds: &[Span], window: Span) -> CallVerdict
 /// over its holds.
 fn judge_path(calls: &[Span], path: &[&[Span]], window: Span) -> CallVerdict
 {
-    judge_calls(
-        &[Run {
-            calls,
-            path,
-            window,
-        }],
-        &RULES,
-    )
+    judge_calls(&[run(calls, path, window)], &RULES)
 }
 
 /// Twenty calls of 400 us and one of 500 ms at 1 s, over a 2.4 s window: the
@@ -223,7 +231,7 @@ fn calls_are_never_judged_when_fewer_than_the_minimum()
         judge_one(&one, &[], window),
         CallVerdict::TooFew {
             judged: 1,
-            ran: ms(2400),
+            ran: ms(2400).saturating_sub(us(8051)),
             host: Duration::ZERO,
             cause: Shortfall::Kernel,
         }
@@ -244,7 +252,7 @@ fn a_shortfall_over_held_cpus_is_the_hosts()
             judged: 1,
             ran: ms(1050),
             host: ms(1350),
-            cause: Shortfall::HostHolds,
+            cause: Shortfall::Time,
         }
     );
 }
@@ -262,7 +270,7 @@ fn a_probe_a_hold_kept_out_of_all_but_microseconds_of_its_window_is_the_hosts()
             judged: 0,
             ran: us(12),
             host: ms(2100).saturating_sub(us(12)),
-            cause: Shortfall::HostHolds,
+            cause: Shortfall::Time,
         }
     );
 }
@@ -327,26 +335,15 @@ fn a_second_run_makes_up_the_calls_a_held_run_lost()
         held,
         CallVerdict::TooFew {
             judged: 8,
-            ran: ms(900),
+            ran: ms(896),
             host: ms(1500),
-            cause: Shortfall::HostHolds,
+            cause: Shortfall::Time,
         }
     );
     let second = calls(25, ms(300), ms(90), us(700));
     assert_eq!(
         judge_calls(
-            &[
-                Run {
-                    calls: &first,
-                    path: &[&holds],
-                    window,
-                },
-                Run {
-                    calls: &second,
-                    path: &[],
-                    window,
-                },
-            ],
+            &[run(&first, &[&holds], window), run(&second, &[], window)],
             &RULES,
         ),
         CallVerdict::Judged {
@@ -360,42 +357,46 @@ fn a_second_run_makes_up_the_calls_a_held_run_lost()
 #[test]
 fn runs_short_over_enough_time_outside_holds_are_the_kernels()
 {
-    // Two runs each held for 1.4 s of 2.4 s: 2 s outside the holds in all,
-    // over which the probe made six calls.
+    // Two runs each held for 1.1 s of 2.4 s: 2.6 s outside the holds in all,
+    // 2597 ms outside the calls too, over which the probe made six calls.
     let window = span(ms(0), ms(2400));
-    let holds = [span(ms(500), ms(1400))];
+    let holds = [span(ms(500), ms(1100))];
     let three = calls(3, ms(0), ms(100), us(500));
-    let runs = [
-        Run {
-            calls: &three,
-            path: &[&holds],
-            window,
-        },
-        Run {
-            calls: &three,
-            path: &[&holds],
-            window,
-        },
-    ];
+    let held: [&[Span]; 1] = [&holds];
+    let runs = [run(&three, &held, window), run(&three, &held, window)];
     assert_eq!(
         judge_calls(&runs, &RULES),
         CallVerdict::TooFew {
             judged: 6,
-            ran: ms(2000),
-            host: ms(2800),
+            ran: ms(2597),
+            host: ms(2200),
             cause: Shortfall::Kernel,
         }
     );
+    // The same time over three runs owes each run's start too, and is short.
+    let runs = [
+        run(&three, &held, window),
+        run(&three, &held, window),
+        run(&three, &[], span(ms(0), ms(100))),
+    ];
+    assert!(matches!(
+        judge_calls(&runs, &RULES),
+        CallVerdict::TooFew {
+            judged: 9,
+            cause: Shortfall::Time,
+            ..
+        }
+    ));
 }
 
 // Review of PR #2100 at 92f70f4db: holds that excuse most of the calls leave
-// few judged while the time outside them passes 2 s. The probe made its
-// calls, so the shortfall is the host's, and another run of the load is made,
-// not a failure put down to the kernel.
+// few judged while the time outside them passes what the rules owe. The probe
+// made its calls, so the shortfall is not the kernel's, and another run of
+// the load is made, not a failure put down to the kernel.
 #[test]
-fn calls_made_but_excused_by_holds_are_the_hosts_shortfall()
+fn calls_made_but_excused_by_holds_are_no_shortfall_of_the_kernels()
 {
-    let window = span(ms(0), ms(2400));
+    let window = span(ms(0), ms(3600));
     let mut all = calls(8, ms(0), ms(10), us(500));
     let slow = calls(4, ms(100), ms(400), ms(320));
     let holds: Vec<Span> = slow.iter().map(|c| span(c.at, ms(30))).collect();
@@ -404,9 +405,9 @@ fn calls_made_but_excused_by_holds_are_the_hosts_shortfall()
         judge_one(&all, &holds, window),
         CallVerdict::TooFew {
             judged: 8,
-            ran: ms(2280),
+            ran: ms(3600 - 120 - 4 - 4 * 290),
             host: ms(120),
-            cause: Shortfall::HostHolds,
+            cause: Shortfall::Time,
         }
     );
 }
@@ -422,18 +423,7 @@ fn a_hold_excuses_calls_of_its_own_run_only()
     let slow = [span(ms(200), ms(500))];
     assert_eq!(
         judge_calls(
-            &[
-                Run {
-                    calls: &first,
-                    path: &[&holds],
-                    window,
-                },
-                Run {
-                    calls: &slow,
-                    path: &[],
-                    window,
-                },
-            ],
+            &[run(&first, &[&holds], window), run(&slow, &[], window)],
             &RULES,
         ),
         CallVerdict::Judged {
@@ -677,7 +667,134 @@ fn a_shortfall_under_holds_of_some_cpus_of_the_path_is_the_kernels()
         judge_path(&few, &[&held, &held], window),
         CallVerdict::TooFew {
             judged: 5,
-            cause: Shortfall::HostHolds,
+            cause: Shortfall::Time,
+            ..
+        }
+    ));
+}
+
+/// The fair queue's turn on the probe's CPU under the mixed load on a
+/// machine of one CPU, besides the probe: the seven spinners and the seven
+/// callers at the default level's 10 ticks of 1 ms, and logd's 18.
+const ONE_CPU_TURN: Duration = Duration::from_millis(158);
+
+/// The same at two CPUs or more, where two spinners are pinned beside the
+/// probe and every caller and logd may queue there.
+const MANY_CPU_TURN: Duration = Duration::from_millis(108);
+
+/// The rules the phase judges the mixed load's logd calls by where the
+/// probe's CPU queues `turn`.
+fn rules_for(turn: Duration) -> CallRules
+{
+    CallRules {
+        bound: ms(395),
+        min_calls: 10,
+        round: round_bound(ms(10), turn, ms(1)),
+        start: start_bound(turn, ms(1)),
+        left_out_share: 2,
+    }
+}
+
+#[test]
+fn the_bounds_follow_the_kernels_tail_bound_for_the_layout()
+{
+    // A sleep of 10 ms, its tick, and two turns and a tick at the tail.
+    assert_eq!(wake_bound(ms(10), ONE_CPU_TURN, ms(1)), ms(328));
+    assert_eq!(round_bound(ms(10), ONE_CPU_TURN, ms(1)), ms(656));
+    assert_eq!(start_bound(ONE_CPU_TURN, ms(1)), ms(1269));
+    assert_eq!(round_bound(ms(10), MANY_CPU_TURN, ms(1)), ms(456));
+    assert_eq!(start_bound(MANY_CPU_TURN, ms(1)), ms(869));
+}
+
+// Sighting (#2292, the v0.1.6 release host runs at d3e7c127e): at one CPU the
+// probe made six logd calls in a 2.5 s window, a round every 361 ms, inside
+// the kernel's bound for a queue of seven spinners, seven callers and logd,
+// and the shortfall rule, 2 s outside the holds whatever the layout, put it
+// down to the kernel and failed the phase. The bound owes ten rounds only
+// over more time than a window: the run is a shortfall of time, which a
+// second run of the load makes up.
+#[test]
+fn a_one_cpu_run_within_the_kernels_bound_runs_again_and_two_are_judged()
+{
+    let six = calls(6, ms(616), ms(361), us(16));
+    let holds = [span(ms(1500), us(1052))];
+    let window = span(ms(300), us(2_533_026));
+    let rules = rules_for(ONE_CPU_TURN);
+    assert!(matches!(
+        judge_calls(&[run(&six, &[&holds], window)], &rules),
+        CallVerdict::TooFew {
+            judged: 6,
+            cause: Shortfall::Time,
+            ..
+        }
+    ));
+    assert_eq!(
+        judge_calls(
+            &[run(&six, &[&holds], window), run(&six, &[&holds], window)],
+            &rules
+        ),
+        CallVerdict::Judged {
+            slowest: us(16),
+            judged: 12,
+            within: true,
+        }
+    );
+}
+
+#[test]
+fn a_probe_below_the_kernels_bound_over_enough_runs_is_the_kernels()
+{
+    // Three calls a run at two CPUs or more, where the bound owes a round
+    // every 456 ms: three runs of 2.4 s owe ten rounds and three starts.
+    let rules = rules_for(MANY_CPU_TURN);
+    let window = span(ms(300), ms(2400));
+    let three = calls(3, ms(400), ms(700), us(30));
+    let runs = [
+        run(&three, &[], window),
+        run(&three, &[], window),
+        run(&three, &[], window),
+    ];
+    assert!(matches!(
+        judge_calls(&runs, &rules),
+        CallVerdict::TooFew {
+            judged: 9,
+            cause: Shortfall::Kernel,
+            ..
+        }
+    ));
+    let two = runs.get(..2).unwrap_or_default();
+    assert!(matches!(
+        judge_calls(two, &rules),
+        CallVerdict::TooFew {
+            judged: 6,
+            cause: Shortfall::Time,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn the_probes_pauses_are_out_of_the_time_it_ran()
+{
+    let window = span(ms(0), ms(2400));
+    let five = calls(5, ms(0), ms(400), us(500));
+    let paused = Run {
+        paused: ms(500),
+        ..run(&five, &[], window)
+    };
+    assert_eq!(
+        judge_calls(&[paused], &RULES),
+        CallVerdict::TooFew {
+            judged: 5,
+            ran: ms(1900).saturating_sub(us(2500)),
+            host: Duration::ZERO,
+            cause: Shortfall::Time,
+        }
+    );
+    assert!(matches!(
+        judge_calls(&[run(&five, &[], window)], &RULES),
+        CallVerdict::TooFew {
+            cause: Shortfall::Kernel,
             ..
         }
     ));

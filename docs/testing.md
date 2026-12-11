@@ -1859,11 +1859,13 @@ surface.
 **Driver coverage.** Every driver is covered in one of three tiers.
 
 - **Main set.** The devices of the QEMU machine the canonical and boundary boots use (`q35` on
-  x86_64, `virt` on riscv64), one per device type a boot needs, each the device of that type with
-  the broadest QEMU support on both machines that the system or its firmware drives (a VirtIO PCI
-  device where the system has a VirtIO driver of the type, or, for a type only the firmware
-  drives, where the firmware has one; else the machine's built-in device), and the filesystem the
-  boots mount. Each entry names the cells that exercise
+  x86_64, `virt` on riscv64, with AIA and the ACLINT's MTIMER in place of the SiFive CLINT, so the
+  IMSIC is the firmware's only IPI device: [build-system.md](build-system.md) § QEMU and Firmware
+  gives the firmware race a second IPI device opens), one per device type a boot needs, each the
+  device of that type with the broadest QEMU support on both machines that the system or its
+  firmware drives (a VirtIO PCI device where the system has a VirtIO driver of the type, or, for a
+  type only the firmware drives, where the firmware has one; else the machine's built-in device),
+  and the filesystem the boots mount. Each entry names the cells that exercise
   it, all of them canonical:
   - block: `virtio-blk-pci`, through the virtio-blk driver, which every svctest and usertest cell
     reads its disk through. Every launch has QEMU drop the guest's flushes of its disks

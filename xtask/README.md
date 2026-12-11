@@ -358,8 +358,9 @@ FreeBSD `pkg install edk2-qemu-x64`).
 automatically by QEMU's `virt` machine). Requires edk2 RISC-V firmware
 (`dnf install edk2-riscv64` / `apt install qemu-efi-riscv64`) and
 QEMU ≥ 9.0 (the V extension, and the `ssaia`/`smaia` CPU properties). `xtask`
-passes the explicit feature string, and `-machine virt,aia=aplic-imsic`, on
-every riscv64 QEMU launch and every supported QEMU; the named `-cpu rva23s64` model
+passes the explicit feature string, and `-machine virt,aia=aplic-imsic,aclint=on` (the IMSIC as
+the firmware's only IPI device, see [docs/build-system.md](../docs/build-system.md) § QEMU and
+Firmware), on every riscv64 QEMU launch and every supported QEMU; the named `-cpu rva23s64` model
 is a superset that `xtask` does not expose (see
 [docs/build-system.md](../docs/build-system.md) § QEMU and Firmware).
 

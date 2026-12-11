@@ -1740,7 +1740,16 @@ fn extend_riscv(args: &mut Vec<String>, spec: &QemuLaunchSpec, execution: Execut
     // AIA is the only interrupt controller the kernel drives: `aia=aplic-imsic`
     // gives the machine an APLIC (MSI delivery) and per-hart IMSIC files in
     // place of the PLIC, and the kernel refuses to boot without them.
-    args.extend(["-machine".into(), "virt,aia=aplic-imsic".into()]);
+    //
+    // `aclint=on` replaces the SiFive CLINT with the ACLINT, which under AIA
+    // QEMU builds as its MTIMER alone, so the machine has no MSWI and the IMSIC
+    // is the firmware's only IPI device, as on an AIA platform. With both
+    // devices, OpenSBI (since its commit 94f0f8465622) wakes a hart started
+    // through SBI HSM on each, and the hart clears them both only once, in its
+    // warm init: an MSWI write that lands after that clear stays pending, the
+    // IMSIC IPI device cannot clear it, and the hart spins in OpenSBI's M-mode
+    // trap loop, so the kernel reports it as an AP that did not come online.
+    args.extend(["-machine".into(), "virt,aia=aplic-imsic,aclint=on".into()]);
     // Pin the CPU model to a baseline that advertises the RVA23 features the
     // system requires: V (Vector) plus the Zba/Zbb/Zbs bitmanip set for
     // userspace, the supervisor paging extensions Svpbmt/Svinval/Svnapot, and
@@ -2343,10 +2352,13 @@ mod tests
     {
         // The kernel drives AIA only and refuses to boot without Ssaia, an
         // APLIC and an IMSIC; a launch without them would kill every riscv64
-        // QEMU run at boot.
+        // QEMU run at boot. `aclint=on` keeps the CLINT's MSWI off the
+        // machine, so the IMSIC is the firmware's only IPI device and a
+        // started hart cannot be left with an MSWI interrupt OpenSBI never
+        // clears.
         let argv = build_qemu_argv(&riscv_spec(1, 512)).unwrap();
         let machine = argv.iter().position(|a| a == "-machine").unwrap();
-        assert_eq!(argv[machine + 1], "virt,aia=aplic-imsic");
+        assert_eq!(argv[machine + 1], "virt,aia=aplic-imsic,aclint=on");
         let cpu = cpu_arg(&argv);
         assert!(cpu.contains(",ssaia=on"));
         assert!(cpu.contains(",smaia=on"));

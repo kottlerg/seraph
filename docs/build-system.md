@@ -764,7 +764,7 @@ table lives in [`xtask/README.md`](../xtask/README.md#environment-variables).
 
 **Minimum QEMU version:** QEMU ≥ 9.0 is required: 8.0 brought V extension support, and 9.0
 the non-experimental `ssaia` and `smaia` CPU properties. `xtask/src/qemu.rs` passes
-`-machine virt,aia=aplic-imsic` and
+`-machine virt,aia=aplic-imsic,aclint=on` and
 `-cpu rv64,v=true,zba=true,zbb=true,zbs=true,svpbmt=on,svinval=on,svnapot=on,ssaia=on,smaia=on`
 followed by `,smstateen=on,svadu=off,svade=on,sscofpmf=on`, the `--idle-wait` suffix (default
 `,zawrs=off`), the `--riscv-zkr` suffix (default `,zkr=on`) and the `--riscv-mmu` satp-mode
@@ -788,6 +788,14 @@ so `smstateen=on` gives the hart the state-enable CSRs, and the bundled OpenSBI 
 `sstateen0` and `senvcfg` (`mstateen0.SE0` and `mstateen0.ENVCFG`) on a hart that has them, and
 the AIA CSRs (`mstateen0.CSRIND` and `mstateen0.IMSIC`) on a hart with Smaia; the property is
 present from QEMU 9.0.
+`aclint=on` gives the machine the ACLINT in place of the SiFive CLINT, and under AIA QEMU builds
+only the ACLINT's MTIMER, so the machine has no MSWI and the IMSIC is the bundled OpenSBI's only
+IPI device, as on an AIA platform. With both an MSWI and an IMSIC, OpenSBI (from its commit
+94f0f8465622, in the v1.8.1 that QEMU 11.1.3 bundles) wakes a hart that SBI HSM starts through
+each device, and the hart clears both only once, in its warm init: an MSWI write that lands after
+that clear stays pending, the IMSIC device cannot clear it, and the hart spins in OpenSBI's M-mode
+trap loop, which the kernel reports as an AP that did not come online. The property is TCG-only,
+and every riscv64 launch runs under TCG.
 The `rv64` model enables Svadu and leaves Svade off, which with the bundled OpenSBI turns on
 hardware A/D updating (`menvcfg.ADUE`). `svadu=off,svade=on` boots the Svade baseline instead, so
 an access that finds A clear faults and the kernel's fault path sets the bit

@@ -511,10 +511,12 @@ fn bootstrap_caps(info: &StartupInfo, ipc_buf: *mut u64) -> Option<FatCaps>
 /// from `BLK_GET_GEOMETRY`: the cache addresses one device block per sector,
 /// so the BPB's `BytsPerSec` must equal the block size, and the volume may
 /// declare no more sectors than the partition holds
-/// ([`fat_parse::parse_bpb_geometry`]). The cache's device buffers are then
-/// registered with the block device ([`PageCache::register_regions`]), since
-/// every block read goes through them; a refused registration fails the mount
-/// with `LIMIT` when the device's region bound refused it, else `IO_ERROR`.
+/// ([`fat_parse::parse_bpb_geometry`]), and the cache reads no sector past
+/// the partition's end ([`PageCache::set_geometry`]). The cache's device
+/// buffers are then registered with the block device
+/// ([`PageCache::register_regions`]), since every block read goes through
+/// them; a refused registration fails the mount with `LIMIT` when the
+/// device's region bound refused it, else `IO_ERROR`.
 ///
 /// On a successful FAT32 parse, also loads the `FSInfo` sector (advisory
 /// next-free / free-count hints) so the cluster allocator can seed its
@@ -527,7 +529,7 @@ fn validate_bpb(caps: &FatCaps, state: &mut FatState, cache: &PageCache, ipc_buf
     {
         return ipc::fs_errors::IO_ERROR;
     };
-    cache.set_sector_size(block_size);
+    cache.set_geometry(block_size, partition_sectors);
     if let Err(code) = PageCache::register_regions(caps.block_dev, ipc_buf)
     {
         return code;

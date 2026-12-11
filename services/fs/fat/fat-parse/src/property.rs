@@ -1261,22 +1261,25 @@ pub(crate) fn remove_step_holds(
 }
 
 /// The states a free-run scan stands in: it looks for a run of 1 to
-/// [`MAX_SLOT_RUN`] slots, holds no more than that, and takes the marker
-/// slot only after a complete run that crossed the end of the directory.
+/// [`MAX_SLOT_RUN`] slots, holds no more than that, keeps the old marker's
+/// position inside the run it holds, and takes the marker slot only after a
+/// complete run that crossed the end of the directory.
 pub(crate) fn free_invariant(scan: &FreeRunScan<u32>) -> bool
 {
     (1..=MAX_SLOT_RUN).contains(&scan.count)
         && scan.slots.len <= scan.count
-        && (scan.end_marker.is_none() || (scan.slots.len >= scan.count && scan.past_end))
+        && scan.end_at.is_none_or(|at| at < scan.slots.len)
+        && (scan.end_marker.is_none() || (scan.slots.len >= scan.count && scan.end_at.is_some()))
 }
 
 /// Check one step of [`FreeRunScan::step`] from `before`, a state in the
 /// invariant, for the slot at `loc` whose first byte is `first`: once the
 /// run is complete, the step changes nothing but taking `loc` as the marker
 /// slot of a run that crossed the end, and needs no more slots; before that,
-/// an end marker puts the scan past the end, a free slot (deleted, or any
-/// past the end) extends the run and any other restarts it, and the scan
-/// needs no more slots once the run is complete before the end.
+/// the first end marker puts the scan past the end at the run position it
+/// takes, a free slot (deleted, or any past the end) extends the run and any
+/// other restarts it, and the scan needs no more slots once the run is
+/// complete before the end.
 pub(crate) fn free_step_holds(before: &FreeRunScan<u32>, first: u8, loc: u32)
 {
     assert!(
@@ -1286,7 +1289,7 @@ pub(crate) fn free_step_holds(before: &FreeRunScan<u32>, first: u8, loc: u32)
     let mut after = FreeRunScan {
         slots: copy_run(&before.slots),
         count: before.count,
-        past_end: before.past_end,
+        end_at: before.end_at,
         end_marker: before.end_marker,
     };
     let done = after.step(first, loc);
@@ -1299,8 +1302,8 @@ pub(crate) fn free_step_holds(before: &FreeRunScan<u32>, first: u8, loc: u32)
             same_run(after.run(), before.run()),
             "a complete run changes"
         );
-        assert_eq!(after.past_end, before.past_end);
-        let marker = if before.past_end && before.end_marker.is_none()
+        assert_eq!(after.end_at, before.end_at);
+        let marker = if before.end_at.is_some() && before.end_marker.is_none()
         {
             Some(loc)
         }
@@ -1311,8 +1314,11 @@ pub(crate) fn free_step_holds(before: &FreeRunScan<u32>, first: u8, loc: u32)
         assert_eq!(after.end_marker, marker);
         return;
     }
-    let past_end = before.past_end || first == 0x00;
-    assert_eq!(after.past_end, past_end);
+    let end_at = before
+        .end_at
+        .or((first == 0x00).then_some(before.slots.len));
+    assert_eq!(after.end_at, end_at, "the old marker's run position");
+    let past_end = end_at.is_some();
     assert_eq!(after.end_marker, None);
     if past_end || first == 0xE5
     {
@@ -1612,7 +1618,8 @@ fn remove_scan_holds(slots: &[[u8; SLOT_BYTES]], listed: &[Listed], name: &[u8])
 /// Drive a free-run scan for `count` slots over `slots`, checking each step:
 /// it takes the first `count` consecutive free slots (deleted, or at or past
 /// the end marker), and, when they reach past the marker, the slot after
-/// them as the new marker.
+/// them as the new marker, and writes the slot that held the old marker
+/// last.
 fn free_scan_holds(slots: &[[u8; SLOT_BYTES]], count: usize)
 {
     let end = slots
@@ -1658,11 +1665,21 @@ fn free_scan_holds(slots: &[[u8; SLOT_BYTES]], count: usize)
             scan.end_marker(),
             has_marker.then(|| u32::try_from(marker).unwrap_or(u32::MAX))
         );
+        // A run that crossed the marker starts at or before it (a free slot
+        // before the run would start it earlier), and writes the slot that
+        // held it last.
+        let at = end.wrapping_sub(start);
+        let order: Vec<usize> = (0..count).filter(|&i| i != at).chain([at]).collect();
+        assert_eq!(scan.write_order().collect::<Vec<_>>(), order);
     }
     else
     {
         assert_eq!(done_at, Some(last));
         assert_eq!(scan.end_marker(), None);
+        assert_eq!(
+            scan.write_order().collect::<Vec<_>>(),
+            (0..count).collect::<Vec<_>>()
+        );
     }
 }
 

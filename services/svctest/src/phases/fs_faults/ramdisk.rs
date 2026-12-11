@@ -10,7 +10,10 @@
 //! `BLK_WRITE_REGION`, `BLK_UNREGISTER_REGION`; [`Regions`]), with block faults
 //! armed by sector and attempt, or every request failed at once ([`RamDisk::fail_all`]).
 //! The device keeps a log of the reads and of the writes it served
-//! ([`RamDisk::take_reads`], [`RamDisk::take_writes`]).
+//! ([`RamDisk::take_reads`], [`RamDisk::take_writes`]). The volume fills
+//! the partition the device answers, [`TOTAL_SECTORS`] sectors, which is no
+//! multiple of a page's sectors, so the page of fatfs's cache that holds the
+//! last sectors runs past the end, where the device refuses a request.
 //!
 //! A region transfer moves up to [`RUN_PAGES`] pages of sectors, the run fill
 //! fatfs issues for a sequential read, from any sector-aligned offset in its
@@ -44,8 +47,10 @@ pub const DATA_LBA: usize = ROOT_LBA + ROOT_SECTORS;
 /// Data clusters, one sector each: past the 4085 below which a volume is
 /// FAT12, which fatfs refuses.
 const CLUSTERS: usize = 4096;
-/// Sectors on the volume.
-const TOTAL_SECTORS: usize = DATA_LBA + CLUSTERS;
+/// Sectors on the volume, and in the partition the device answers.
+pub const TOTAL_SECTORS: usize = DATA_LBA + CLUSTERS;
+/// The volume's last cluster, in the partition's last sector.
+pub const LAST_CLUSTER: u16 = 4097;
 /// What an unwritten sector reads as.
 const ZERO_SECTOR: [u8; SECTOR] = [0; SECTOR];
 /// Pages of the largest request fatfs issues, a run fill.
@@ -229,6 +234,67 @@ impl RamDisk
                 .position(|slot| slot[..11] == *sfn && slot[11] != 0x0F)
                 .map(|i| (lba, i.checked_mul(32).expect("root slot offset overflowed")))
         })
+    }
+
+    /// Lay a file down on the volume past fatfs: the root directory's first
+    /// slot takes the 8.3 entry `sfn` of `content`'s length, and the
+    /// consecutive clusters from `first` on, chained in the FAT and ended
+    /// there, take `content`, the last one zero-padded.
+    pub fn place_root_file(&mut self, sfn: &[u8; 11], first: u16, content: &[u8])
+    {
+        let mut entry = [0u8; 32];
+        entry[..11].copy_from_slice(sfn);
+        entry[11] = 0x20;
+        entry[26..28].copy_from_slice(&first.to_le_bytes());
+        entry[28..32].copy_from_slice(
+            &u32::try_from(content.len())
+                .expect("a placed file's length fits its entry")
+                .to_le_bytes(),
+        );
+        self.sector_mut(ROOT_LBA)[..32].copy_from_slice(&entry);
+        let mut cluster = first;
+        for (i, chunk) in content.chunks(SECTOR).enumerate()
+        {
+            let lba = Self::cluster_lba(cluster);
+            for (byte, &value) in self.sector_mut(lba).iter_mut().zip(chunk)
+            {
+                *byte = value;
+            }
+            let last = i
+                .checked_add(1)
+                .and_then(|n| n.checked_mul(SECTOR))
+                .is_some_and(|end| end >= content.len());
+            let next = if last
+            {
+                0xFFFF
+            }
+            else
+            {
+                cluster
+                    .checked_add(1)
+                    .expect("a placed file's next cluster")
+            };
+            let at = usize::from(cluster)
+                .checked_mul(2)
+                .expect("FAT entry byte offset overflowed");
+            let fat = self.sector_mut(
+                FAT_LBA
+                    .checked_add(at / SECTOR)
+                    .expect("FAT entry sector overflowed"),
+            );
+            *fat.get_mut(at % SECTOR..)
+                .and_then(<[u8]>::first_chunk_mut::<2>)
+                .expect("FAT entry straddles a sector") = next.to_le_bytes();
+            cluster = next;
+        }
+    }
+
+    /// The bytes of sector `lba`, written from now on.
+    fn sector_mut(&mut self, lba: usize) -> &mut [u8; SECTOR]
+    {
+        self.sectors
+            .entry(lba)
+            .or_insert_with(|| Box::new(ZERO_SECTOR))
     }
 
     /// Arm `fault` for the request of its direction starting at `lba` once

@@ -679,6 +679,49 @@ pub fn file_position(
     })
 }
 
+// ── Cache fills ────────────────────────────────────────────────────────────
+
+/// The sectors a `fatfs` cache fill of `pages` pages of `sectors_per_page`
+/// sectors from the page-aligned `page_lba_base` reads from a partition of
+/// `partition_sectors` blocks: the run's sectors, cut at the partition's end.
+/// A volume may end anywhere in its partition ([`parse_bpb_geometry`]), and a
+/// partition's length need not be a multiple of the sectors per page, so the
+/// page holding the partition's last sectors can run past its end, where the
+/// block driver refuses a read; the fill reads up to the end, and the cache
+/// zeroes the rest of the page, which holds no sector of the volume. `None`
+/// when the run starts at or past the partition's end, or its length
+/// overflows.
+#[must_use]
+pub fn fill_sectors(
+    page_lba_base: u64,
+    pages: u64,
+    sectors_per_page: NonZeroU64,
+    partition_sectors: u64,
+) -> Option<u64>
+{
+    let left = partition_sectors
+        .checked_sub(page_lba_base)
+        .filter(|&n| n > 0)?;
+    Some(pages.checked_mul(sectors_per_page.get())?.min(left))
+}
+
+/// How many of the `pages` pages of `sectors_per_page` sectors from
+/// `page_lba_base` start inside a partition of `partition_sectors` blocks:
+/// the pages a run fill may take, since a page past the partition's end holds
+/// no sector of the volume ([`fill_sectors`]). 0 when the run starts at or
+/// past the end.
+#[must_use]
+pub fn pages_in_partition(
+    page_lba_base: u64,
+    pages: u64,
+    sectors_per_page: NonZeroU64,
+    partition_sectors: u64,
+) -> u64
+{
+    let left = partition_sectors.saturating_sub(page_lba_base);
+    pages.min(left.div_ceil(sectors_per_page.get()))
+}
+
 // ── Sequential reads ───────────────────────────────────────────────────────
 
 /// Most pages one `fatfs` cache fill reads from the block device, in one
@@ -1627,12 +1670,18 @@ impl<L: Copy + Default> Default for RemoveRunScan<L>
 /// the slot right after the run reads as the new end of the directory: its
 /// bytes may be anything, and a reader would parse them as an entry. The
 /// scan therefore takes that slot too ([`Self::end_marker`]), for the
-/// caller to write a `0x00` marker into before the entry.
+/// caller to write a `0x00` marker into before the entry. The run's own
+/// slots past the old marker hold such bytes too until the entry's writes
+/// reach them, so the caller writes the slot that held the old marker last
+/// ([`Self::write_order`]).
 pub struct FreeRunScan<L>
 {
     slots: SlotRun<L>,
     count: usize,
-    past_end: bool,
+    /// The position in the run of the slot that held the end-of-directory
+    /// marker, once the scan has passed it; `None` before. The run never
+    /// restarts past the marker, so the position stays in it.
+    end_at: Option<usize>,
     end_marker: Option<L>,
 }
 
@@ -1645,7 +1694,7 @@ impl<L: Copy + Default> FreeRunScan<L>
         Self {
             slots: SlotRun::new(),
             count: count.clamp(1, MAX_SLOT_RUN),
-            past_end: false,
+            end_at: None,
             end_marker: None,
         }
     }
@@ -1655,7 +1704,7 @@ impl<L: Copy + Default> FreeRunScan<L>
     #[must_use]
     pub fn past_end(&self) -> bool
     {
-        self.past_end
+        self.end_at.is_some()
     }
 
     /// The run found: `count` slot positions in on-disk order. Meaningful
@@ -1688,6 +1737,22 @@ impl<L: Copy + Default> FreeRunScan<L>
         self.end_marker
     }
 
+    /// The positions in [`Self::run`] in the order an insert writes the
+    /// run's slots: disk order, but the slot that held the end-of-directory
+    /// marker last when the run crossed it. Until that slot is written, the
+    /// slots after it lie past the marker, where no reader looks, and the
+    /// ones before it are deleted slots now holding LFN slots that the
+    /// marker follows, a run with no 8.3 entry, which readers discard; its
+    /// write makes the whole entry visible at once
+    /// (services/fs/fat/docs/crash-safety.md § Write ordering). Meaningful
+    /// only once [`Self::run_complete`] holds.
+    pub fn write_order(&self) -> impl Iterator<Item = usize>
+    {
+        let len = self.slots.len();
+        let last = self.end_at.filter(|&at| at < len);
+        (0..len).filter(move |&at| Some(at) != last).chain(last)
+    }
+
     /// Feed the slot at `loc` whose first byte is `first`; once the scan is
     /// [past the end](Self::past_end) the byte is ignored. Returns `true`
     /// when the scan needs no further slot: the run holds `count` slots and,
@@ -1698,17 +1763,18 @@ impl<L: Copy + Default> FreeRunScan<L>
     {
         if self.run_complete()
         {
-            if self.past_end && self.end_marker.is_none()
+            if self.past_end() && self.end_marker.is_none()
             {
                 self.end_marker = Some(loc);
             }
             return true;
         }
-        if first == 0x00
+        if first == 0x00 && self.end_at.is_none()
         {
-            self.past_end = true;
+            // The slot is pushed below, at this position.
+            self.end_at = Some(self.slots.len());
         }
-        if self.past_end || first == 0xE5
+        if self.past_end() || first == 0xE5
         {
             self.slots.push(loc);
         }
@@ -1716,7 +1782,7 @@ impl<L: Copy + Default> FreeRunScan<L>
         {
             self.slots.clear();
         }
-        self.run_complete() && !self.past_end
+        self.run_complete() && !self.past_end()
     }
 }
 
@@ -2421,7 +2487,7 @@ mod proofs
         let scan = FreeRunScan {
             slots: any_run(),
             count: kani::any(),
-            past_end: kani::any(),
+            end_at: kani::any(),
             end_marker: kani::any(),
         };
         kani::assume(property::free_invariant(&scan));
@@ -2722,6 +2788,41 @@ mod tests
     fn contiguous_clusters_stops_at_the_last_cluster_number()
     {
         assert_eq!(contiguous_clusters(u32::MAX, 4, |_| Some(0)), 1);
+    }
+
+    #[test]
+    fn a_fill_is_cut_at_the_partition_end()
+    {
+        let spp = NonZeroU64::new(8).unwrap();
+        // A partition of 4118 sectors, 6 past a multiple of 8: a page below
+        // its last one is read whole, the last one up to the end, and a run
+        // that reaches the last page up to the end too.
+        assert_eq!(fill_sectors(0, 1, spp, 4118), Some(8));
+        assert_eq!(fill_sectors(4104, 1, spp, 4118), Some(8));
+        assert_eq!(fill_sectors(4112, 1, spp, 4118), Some(6));
+        assert_eq!(fill_sectors(4096, 16, spp, 4118), Some(22));
+        // A partition of whole pages is read in whole pages.
+        assert_eq!(fill_sectors(4112, 1, spp, 4120), Some(8));
+        // One sector per page (4096-byte sectors) is never cut.
+        assert_eq!(fill_sectors(4117, 1, NonZeroU64::MIN, 4118), Some(1));
+        // Nothing to read at or past the end, or past u64.
+        assert_eq!(fill_sectors(4118, 1, spp, 4118), None);
+        assert_eq!(fill_sectors(4120, 1, spp, 4118), None);
+        assert_eq!(fill_sectors(0, u64::MAX, spp, u64::MAX), None);
+    }
+
+    #[test]
+    fn a_run_takes_no_page_past_the_partition_end()
+    {
+        let spp = NonZeroU64::new(8).unwrap();
+        // From 4096, pages at 4096, 4104 and 4112 start inside a partition of
+        // 4118 sectors, and of 4120; a run of fewer takes those.
+        assert_eq!(pages_in_partition(4096, 16, spp, 4118), 3);
+        assert_eq!(pages_in_partition(4096, 16, spp, 4120), 3);
+        assert_eq!(pages_in_partition(4096, 2, spp, 4118), 2);
+        assert_eq!(pages_in_partition(4112, 16, spp, 4118), 1);
+        assert_eq!(pages_in_partition(4120, 16, spp, 4118), 0);
+        assert_eq!(pages_in_partition(0, 16, spp, u64::MAX), 16);
     }
 
     #[test]
@@ -3744,6 +3845,24 @@ mod tests
         assert_eq!(scan.end_marker(), Some(5));
         assert!(scan.step(b'S', 6));
         assert_eq!(scan.end_marker(), Some(5));
+        // The marker's slot, the run's first, is written last.
+        assert_eq!(scan.write_order().collect::<Vec<_>>(), [1, 2, 0]);
+    }
+
+    #[test]
+    fn free_run_writes_the_slot_that_held_the_marker_last()
+    {
+        // A deleted slot, then the marker: the run takes both and two stale
+        // slots past it, and writes the marker's slot, its second, last.
+        let mut scan = FreeRunScan::<usize>::new(4);
+        assert!(!scan.step(b'A', 0));
+        assert!(!scan.step(0xE5, 1));
+        assert!(!scan.step(0x00, 2));
+        assert!(!scan.step(b'Z', 3));
+        assert!(!scan.step(b'Z', 4));
+        assert!(scan.step(b'Z', 5));
+        assert_eq!(scan.run(), &[1, 2, 3, 4]);
+        assert_eq!(scan.write_order().collect::<Vec<_>>(), [0, 2, 3, 1]);
     }
 
     #[test]
@@ -3756,6 +3875,7 @@ mod tests
         assert!(scan.step(0xE5, 1));
         assert!(!scan.past_end());
         assert_eq!(scan.end_marker(), None);
+        assert_eq!(scan.write_order().collect::<Vec<_>>(), [0, 1]);
     }
 
     #[test]

@@ -30,11 +30,28 @@ the directory, as the directory-growth row says: the directory entry
 step of `FS_CREATE` and `FS_MKDIR` and the destination insert of
 `FS_RENAME`. The growth's states come before the operation's own.
 
-An insert whose run of free slots crosses the end-of-directory marker
-first writes a `0x00` marker into the slot after the run, when the
-directory has one without growing. That slot lies past the old marker,
-so the write changes nothing a reader sees until the entry's own slots
-land; a crash after it leaves the directory as it was.
+An insert writes the entry's slots one at a time. When its run of free
+slots lies before the end-of-directory marker, it writes them in disk
+order, the 8.3 slot last, so a failure before that slot leaves deleted
+slots holding a long-name run with no 8.3 entry, which readers discard.
+
+When the run crosses the end-of-directory marker, the insert first writes
+a `0x00` marker into the slot after the run, when the directory has one
+without growing, then the run's other slots in disk order, and the slot
+that held the old marker last. Until that last write, every slot the
+insert has written lies past the old marker, where no reader looks, or is
+a deleted slot before it holding a long-name run that the old marker
+follows, which readers discard; the slots of the run not yet written,
+whose bytes past the old marker may be anything, stay past it too. A
+crash or a failed write before the last write therefore leaves the
+directory showing what it showed before, state (a) of the `FS_CREATE`
+row, and the last write makes the whole entry visible at once, state (b).
+A failed write leaves the cached directory as it was before that write
+(state (a) on a live system), but the device may have taken the write it
+reported failed, so a remount after a failed last write finds (b).
+
+In either case the deleted slots that took a discarded long-name run are
+no longer free, and a later insert does not reuse them.
 
 The FAT mirror copies (`num_fats == 2` on the default xtask-formatted
 image) are written in `0..num_fats` order. A crash between them
@@ -118,6 +135,12 @@ that cluster before linking it. An `FS_MKDIR` whose dot-entries write is
 dropped leaves its cluster free in the FAT, and the next `FS_MKDIR` takes
 it. A write past a file's end over a removed file's clusters reads zeros
 in its gap, in the old last cluster and in the clusters the write takes.
+
+The `fat_parse` host tests write an insert whose run crosses the
+end-of-directory marker over a directory whose slots past the marker hold
+live-looking entries, stopping after each of its writes in turn, and
+confirm that a listing shows the directory as it was until the last write
+lands and the new entry after it, never a slot past the old marker.
 
 The other write-side phases (`fs_write_phase`, `fs_create_remove_phase`,
 `fs_mkdir_phase`, `fs_rename_phase`, `fs_write_memory_phase`) are

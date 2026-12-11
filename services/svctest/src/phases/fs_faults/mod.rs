@@ -38,8 +38,11 @@
 //! answers an `FS_SESSION` whose session index cannot have its first page
 //! `TOO_MANY_OPEN`, keeps serving, and serves the same request once its
 //! memory is given back (`own_memory`; `ipc::fs_errors::TOO_MANY_OPEN`).
-//! Every case that ends a driver ends its own.
+//! The volume's last sectors, whose cache page runs past the partition's
+//! end, are read and written (`last_page`). Every case that ends a driver
+//! ends its own.
 
+mod last_page;
 mod own_memory;
 mod pressure;
 mod ramdisk;
@@ -127,6 +130,7 @@ pub fn fs_block_faults_phase(_: &Caps)
     revoked_service_ends_driver();
     region_limit_fails_mount();
     own_memory::session_refused_while_driver_memory_refused();
+    last_page::last_page_reads_and_writes();
 }
 
 /// Sectors in one page of fatfs's cache, which fills a page by one read

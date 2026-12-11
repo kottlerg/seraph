@@ -315,9 +315,12 @@ pub struct RemovedEntry
 /// link is a bad-cluster marker, or the chain has a cycle;
 /// [`FatError::NoSpace`] when no free slot run is left (see
 /// `find_free_slot_run`); [`FatError::Io`] when a
-/// directory or FAT sector read or write fails, possibly after some LFN
-/// slots were written; [`FatError::NoMemory`] when the heap cannot hold a
-/// sector buffer or the short-name tail set.
+/// directory or FAT sector read or write fails, possibly after some of the
+/// entry's slots were written: the directory then shows no entry, though a
+/// device that took the last write it reported failed holds the whole one
+/// (services/fs/fat/docs/crash-safety.md § Write ordering);
+/// [`FatError::NoMemory`] when the heap cannot hold a sector buffer or the
+/// short-name tail set, after which the directory shows no entry either.
 #[expect(
     clippy::too_many_arguments,
     reason = "the parent directory, the new entry's name, kind, first cluster, and size, and the \
@@ -375,7 +378,8 @@ pub fn insert_entry(
     let scan = find_free_slot_run(state, parent_dir_cluster, total_slots, cache, ipc_buf)?;
     // The run holds `total_slots` slots, so it is never empty: the LFN
     // slots, then the 8.3 slot.
-    let Some((&entry_slot, lfn_slots)) = scan.run().split_last()
+    let run = scan.run();
+    let Some(&entry_slot) = run.last()
     else
     {
         return Err(FatError::NoSpace);
@@ -391,23 +395,39 @@ pub fn insert_entry(
         write_dir_slot(after, &[0u8; 32], cache, ipc_buf)?;
     }
 
-    // Emit LFN slots in reverse-seq order: the highest seq, flagged as the
-    // run's last slot, first on disk, then seq counting down to 1.
-    let units = chars.get(..unit_count).unwrap_or_default();
-    for (seq, &slot) in (1..=lfn_slot_count).rev().zip(lfn_slots)
-    {
-        let raw =
-            pack_lfn_slot(seq, seq == lfn_slot_count, chksum, units).ok_or(FatError::Corrupt)?;
-        write_dir_slot(slot, &raw, cache, ipc_buf)?;
-    }
-
     let attr = match kind
     {
         NewEntryKind::File => ATTR_ARCHIVE,
         NewEntryKind::Dir => ATTR_DIRECTORY,
     };
     let raw_83 = pack_83_entry(&sfn, nt_case.unwrap_or(0), attr, start_cluster, size);
-    write_dir_slot(entry_slot, &raw_83, cache, ipc_buf)?;
+    let units = chars.get(..unit_count).unwrap_or_default();
+    // The run's slots go in disk order, but the slot that held the old
+    // end-of-directory marker last (`FreeRunScan::write_order`): until it
+    // lands, the marker stands, so no reader reaches the slots past it,
+    // whatever bytes they hold, and the LFN slots written before it have no
+    // 8.3 slot, so readers discard them. A failure partway leaves no entry
+    // and exposes no stale slot.
+    for at in scan.write_order()
+    {
+        let slot = *run.get(at).ok_or(FatError::Corrupt)?;
+        // The LFN slots lie in reverse-seq order: the highest seq, flagged
+        // as the run's last slot, first on disk, then seq counting down to
+        // 1, then the 8.3 slot, at seq 0.
+        let seq = u8::try_from(at)
+            .ok()
+            .and_then(|at| lfn_slot_count.checked_sub(at))
+            .unwrap_or(0);
+        let raw = if seq > 0
+        {
+            pack_lfn_slot(seq, seq == lfn_slot_count, chksum, units).ok_or(FatError::Corrupt)?
+        }
+        else
+        {
+            raw_83
+        };
+        write_dir_slot(slot, &raw, cache, ipc_buf)?;
+    }
 
     Ok(entry_slot)
 }

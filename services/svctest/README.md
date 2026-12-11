@@ -958,7 +958,11 @@ spawned with a node handle to its budget node (`CREATE_NODE_HANDLE`), as every d
 is, has its max set below its usage, so memmgr refuses the driver's own memory: its first
 `FS_SESSION`, whose session index cannot have its first page, must be refused `TOO_MANY_OPEN` (a
 bound of the driver, however the index would be funded) with the driver still serving, and the
-same request must succeed once the max is lifted. The `fs_pressure_release` phase before it
+same request must succeed once the max is lifted. A last case, on a partition whose length is no
+multiple of a cache page's sectors, reads a file on the volume's last clusters through
+`FS_READ_MEMORY` and inline and writes its last sector: from the block server's log of reads, each
+fill of the page holding those sectors reads up to the partition's end, past which the server
+refuses a request. The `fs_pressure_release` phase before it
 starts a fatfs the same way, reads a file twice, drives memmgr's level to `Low` and back as
 `memmgr_pressure` does, and checks from the block server's log of reads that the driver gave back
 every idle cache page but the one svctest still maps and the few it keeps, with its children's

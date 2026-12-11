@@ -33,7 +33,9 @@ each mutation in [crash-safety.md](crash-safety.md).
   specification. An insert whose slot
   run crosses the end-of-directory marker writes a new `0x00` marker into
   the slot after the run, when the directory has one, since the slots past
-  the old marker may hold any bytes. A directory walk ends with `Corrupt`
+  the old marker may hold any bytes, and writes the slot that held the old
+  marker last, so no reader meets those bytes before the whole entry has
+  landed ([crash-safety.md](crash-safety.md) § Write ordering). A directory walk ends with `Corrupt`
   past the clusters the specification's 65536 entries fill
   (`fat_parse::dir_chain_limit`), so a cyclic chain ends, and a directory
   at that limit does not grow. `NS_READDIR` lists an entry whose long
@@ -50,41 +52,45 @@ each mutation in [crash-safety.md](crash-safety.md).
   open), which fills a longer run: one `BLK_READ_REGION` of up to `fat_parse::RUN_PAGES` (16) pages
   from the read's page, bounded by the clusters the file's chain holds at consecutive numbers from
   the read's cluster, by the file's end, and by the first page already cached, each page then copied
-  into a slot of its own. Each block request pays a fixed cost (the interrupt, the IPC round trips;
-  the run buffer is mapped for the device once, at registration), which a run pays once; the copy is
-  the price, since the slots are separate pages that the cache gives back to memmgr one by one. A
-  run read the device refuses falls back to a fill of the missed page alone; later misses fill runs
-  again. Runs land in a process-static run buffer of `RUN_PAGES` contiguous pages, which memmgr may
-  refuse at init (every fill is then a run of one through the scratch page). A separate
-  process-static scratch page serves the writebacks and single-sector device reads. `FS_MOUNT`
-  registers both buffers as regions on the block cap (`BLK_REGISTER_REGION`, access
+  into a slot of its own. A fill stops at the partition's end: when the partition's length is not a
+  multiple of the sectors per page, the page holding its last sectors runs past it, so the fill
+  reads that page up to the end and zeroes the rest of its slot (`fat_parse::fill_sectors`), since
+  the block driver refuses a read that leaves the partition and no sector of the volume lies past
+  it, and a run takes no page past the end. Each block request pays a fixed cost (the interrupt, the
+  IPC round trips; the run buffer is mapped for the device once, at registration), which a run pays
+  once; the copy is the price, since the slots are separate pages that the cache gives back to
+  memmgr one by one. A run read the device refuses falls back to a fill of the missed page alone;
+  later misses fill runs again. Runs land in a process-static run buffer of `RUN_PAGES` contiguous
+  pages, which memmgr may refuse at init (every fill is then a run of one through the scratch page).
+  A separate process-static scratch page serves the writebacks and single-sector device reads.
+  `FS_MOUNT` registers both buffers as regions on the block cap (`BLK_REGISTER_REGION`, access
   `REGION_DEVICE_READS_WRITES`, after the geometry query and before the first read; a retried mount
   registers once), and a refused registration fails the mount: with `LIMIT` when the device's region
-  bound refused it (`REGION_LIMIT`), else with `IO_ERROR`. Every read lands in a
-  registered buffer and is copied out once, into its slot or the caller's buffer; no cache slot's
-  page is lent to the device. A file write gathers its sectors into runs (`fat_parse::file_write`):
-  sectors that follow each other on the device, across clusters at consecutive numbers, up to a page
-  of them, each run written with one `BLK_WRITE_REGION` (`PageCache::write_run`) from the scratch
-  page, so a 4 KiB write over a contiguous region is one block request where it was one per sector.
-  Every other write (a FAT sector, a directory slot, FSInfo) is a run of one sector. A sector is one
-  logical block of the device, whose size `FS_MOUNT` reads with `BLK_GET_GEOMETRY` before the BPB,
-  with the partition's length, past which the BPB may declare no sector; a page holds `PAGE_SIZE`
-  over it. A slot takes its page from memmgr when a miss finds no slot that holds a page and no
-  sector run, and the cache evicts only once every slot holds a page or memmgr refuses one, so an
-  idle mount pays only for the pages it fills. When memmgr's memory-pressure level turns `Low` or
-  `Critical`, a pressure thread, which waits on the runtime's pressure Notification, wakes the
-  dispatch loop with an unbadged call on the service endpoint, and the loop gives memmgr back every
-  page no reference holds and no client maps, after the mapping check below for a page that went to
-  a client, but the `RELEASE_KEEP` (4) most recently used, which a miss evicts when memmgr refuses a
-  page, as at `Critical`; it gives back every spare page of the quarantine, too, and the slots take
-  pages again on demand. An open holds at most the slot ceiling of outstanding `FS_READ_MEMORY`
-  pages. Cache init funds the fs's own `CSpace` with general headroom for every slot page, the
-  quarantine's replacements, a per-read ancestor cap for every slot (each outstanding page holds
-  one), the two device buffers' caps (`DEVICE_BUFFER_CAPS`, 6: each buffer's Memory cap, region cap
-  and liveness cap), and 64 more (`std::os::seraph::fund_cspace_slot_budget`), so growing the cache,
-  or holding every slot outstanding, never meets an exhausted `CSpace`; a failed funding fails cache
-  init. Before it records an open's release SEND or a session's caps, each `FS_OPEN` and each
-  `FS_SESSION` tops the `CSpace` up so the same funding stays free, less the slot pages and the
+  bound refused it (`REGION_LIMIT`), else with `IO_ERROR`. Every read lands in a registered buffer
+  and is copied out once, into its slot or the caller's buffer; no cache slot's page is lent to the
+  device. A file write gathers its sectors into runs (`fat_parse::file_write`): sectors that follow
+  each other on the device, across clusters at consecutive numbers, up to a page of them, each run
+  written with one `BLK_WRITE_REGION` (`PageCache::write_run`) from the scratch page, so a 4 KiB
+  write over a contiguous region is one block request where it was one per sector. Every other write
+  (a FAT sector, a directory slot, FSInfo) is a run of one sector. A sector is one logical block of
+  the device, whose size `FS_MOUNT` reads with `BLK_GET_GEOMETRY` before the BPB, with the
+  partition's length, past which the BPB may declare no sector and the cache reads none; a page
+  holds `PAGE_SIZE` over it. A slot takes its page from memmgr when a miss finds no slot that holds
+  a page and no sector run, and the cache evicts only once every slot holds a page or memmgr refuses
+  one, so an idle mount pays only for the pages it fills. When memmgr's memory-pressure level turns
+  `Low` or `Critical`, a pressure thread, which waits on the runtime's pressure Notification, wakes
+  the dispatch loop with an unbadged call on the service endpoint, and the loop gives memmgr back
+  every page no reference holds and no client maps, after the mapping check below for a page that
+  went to a client, but the `RELEASE_KEEP` (4) most recently used, which a miss evicts when memmgr
+  refuses a page, as at `Critical`; it gives back every spare page of the quarantine, too, and the
+  slots take pages again on demand. An open holds at most the slot ceiling of outstanding
+  `FS_READ_MEMORY` pages. Cache init funds the fs's own `CSpace` with general headroom for every
+  slot page, the quarantine's replacements, a per-read ancestor cap for every slot (each outstanding
+  page holds one), the two device buffers' caps (`DEVICE_BUFFER_CAPS`, 6: each buffer's Memory cap,
+  region cap and liveness cap), and 64 more (`std::os::seraph::fund_cspace_slot_budget`), so growing
+  the cache, or holding every slot outstanding, never meets an exhausted `CSpace`; a failed funding
+  fails cache init. Before it records an open's release SEND or a session's caps, each `FS_OPEN` and
+  each `FS_SESSION` tops the `CSpace` up so the same funding stays free, less the slot pages and the
   device buffers' caps the cache already holds, so the opens' caps grow it rather than starve reads.
   Each `FS_READ_MEMORY` tops it up the same way before it takes its page's ancestor and, in a
   session, its record's page: every open may hold the ceiling, so the pages outstanding across opens

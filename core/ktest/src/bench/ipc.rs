@@ -45,10 +45,13 @@
 //! space twice and the two lines differ by those switches alone. ktest's text
 //! is not mapped in the caller's space, hence the stub.
 //!
-//! In the cases whose harness serves (`words=` and `aspace=`), a caller that
-//! fails before its last call leaves the harness in a receive with no
-//! timeout, since that receive is what the case times; the boot's bound ends
-//! it, not a SKIP line.
+//! In the cases whose harness serves (`words=` and `aspace=`), the receive
+//! the case times carries no timeout, which would arm and cancel a timer on
+//! every round trip. A watch on the caller's death (`spawn::PeerWatch`) bounds
+//! it instead: at the death it deletes the harness's endpoint cap, the only
+//! one with the Receive right, so a caller that dies before its last call ends
+//! the receive with `NoReceiver`, and the case logs
+//! `bench ipc_round_trip FAIL (<case>: <k> of <n> round trips completed)`.
 //!
 //! The case `words=0 iopb=none` (x86-64 alone; riscv64 has no I/O ports)
 //! runs the empty message between two children pinned to CPU 0, the caller
@@ -358,8 +361,8 @@ impl core::fmt::Display for Label
 }
 
 /// Run every case of [`CASES`] in turn, then the placement cases. A case of
-/// [`CASES`] that does not complete every round trip ends those cases: each
-/// later one logs a SKIP line. Each placement case runs on its own endpoint
+/// [`CASES`] that does not complete every round trip logs a FAIL line and
+/// ends those cases: each later one logs a SKIP line. Each placement case runs on its own endpoint
 /// and children, so one that fails logs its own SKIP line and the next runs.
 pub(super) fn bench_ipc_round_trip(ctx: &crate::TestContext, h: &mut Harness)
 {
@@ -422,7 +425,9 @@ fn bench_case(ctx: &crate::TestContext, h: &mut Harness, case: usize, c: Case) -
     let completed = run_round_trips(ctx, ep, done, &child, h, case, c);
 
     // One cleanup path for every exit: deleting the child's Thread cap also
-    // ends a child still parked in `ipc_call` after an early break.
+    // ends a child still parked in `ipc_call` after an early break. A peer
+    // watch that started has deleted `ep` by now, and nothing has filled its
+    // slot since, so the last delete is refused then.
     child.delete_thread().ok();
     child.delete_cspace().ok();
     cap_delete(done).ok();
@@ -430,13 +435,14 @@ fn bench_case(ctx: &crate::TestContext, h: &mut Harness, case: usize, c: Case) -
     completed
 }
 
-/// Start case `case`'s caller child on `ep`, serve [`Harness::iters`] round
-/// trips of `c.words` data words each way, touching a vector register before
-/// each reply when `c.fpu` asks for it, and report the result. A
-/// [`Serve::ReplyRecv`] case takes one untimed call first, then times each
-/// reply-and-receive, and answers the last call untimed. Returns
-/// whether every round trip completed; returns `false` early, leaving cleanup
-/// to the caller, when the child cannot be set up.
+/// Start case `case`'s caller child on `ep` under a peer watch that deletes
+/// `ep` at the child's death, serve [`Harness::iters`] round trips of
+/// `c.words` data words each way, touching a vector register before each
+/// reply when `c.fpu` asks for it, and report the result, or a FAIL line when
+/// a round trip did not complete. A [`Serve::ReplyRecv`] case takes one
+/// untimed call first, then times each reply-and-receive, and answers the last
+/// call untimed. Returns whether every round trip completed; returns `false`
+/// early, leaving cleanup to the caller, when the child cannot be set up.
 fn run_round_trips(
     ctx: &crate::TestContext,
     ep: u64,
@@ -498,6 +504,15 @@ fn run_round_trips(
         return false;
     };
 
+    let watch = match spawn::PeerWatch::start(ctx, child.th, ep, watch_cpu(h))
+    {
+        Ok(watch) => watch,
+        Err(e) =>
+        {
+            h.skip(NAME, format_args!("{label}: {e}"));
+            return false;
+        }
+    };
     // SAFETY: the stack is entry `case` of `BENCH_IPC_STACKS`, this case's own
     // `ChildStack`, on which no other live thread runs (`ChildStack`'s rule).
     if unsafe { spawn::configure_and_start(child, ipc_caller_entry, stack_top, arg) }.is_err()
@@ -515,15 +530,40 @@ fn run_round_trips(
     let end = super::Placement::read(ctx.thread_cap, child.th);
 
     // After every round trip the child's last call has returned and it is on
-    // its way to `done`; after an early break it may be parked in `ipc_call`
-    // for good, so the caller's Thread-cap delete ends it instead of a wait.
+    // its way to `done`. After an early break it may be parked in `ipc_call`:
+    // the watch's end deletes `ep`, which returns that call `NoReceiver`, and
+    // the caller's Thread-cap delete ends the child in any case.
     if completed == n
     {
         notification_wait(done).ok();
     }
+    let watched = watch.finish();
+    if completed != n
+    {
+        h.fail(
+            NAME,
+            format_args!("{label}: {completed} of {n} round trips completed"),
+        );
+        return false;
+    }
+    if let Err(e) = watched
+    {
+        h.fail(NAME, format_args!("{label}: {e}"));
+        return false;
+    }
 
     let extras = super::placement_extras(start.as_ref(), end.as_ref());
     let extras = extras.as_ref().map_or(&[][..], |e| &e[..]);
+    report_case(h, c, summary, extras);
+    completed == n
+}
+
+/// Log case `c`'s result line: `measured` with its `words=` and, as the case
+/// has them, its `fpu=` and `server=`, and `extras`. Kept out of line, so
+/// that [`run_round_trips`]'s frame holds no result line.
+#[inline(never)]
+fn report_case(h: &Harness, c: Case, summary: super::Measured, extras: &[(&str, u64)])
+{
     let words = ("words", Value::Num(c.words as u64));
     match (c.fpu, c.serve.param())
     {
@@ -542,13 +582,21 @@ fn run_round_trips(
             extras,
         ),
     }
-    completed == n
+}
+
+/// The CPU a case's peer watcher is pinned to: the last, away from CPU 0, where
+/// the harness thread and the `aspace=` callers run, so that the watcher's
+/// start and park take nothing from a timed round trip; unpinned at one CPU.
+fn watch_cpu(h: &Harness) -> Option<u32>
+{
+    h.cpus.checked_sub(1).filter(|&cpu| cpu > 0)
 }
 
 /// The timed loop of a [`Serve::RecvReply`] case `c`: `n` round trips on
 /// `ep`, each an `ipc_recv` and an `ipc_reply`, touching a vector register
 /// between them when `c.fpu` asks for it. Returns their measurement and how
-/// many completed.
+/// many completed. The receive has no timeout: the case's peer watch ends it
+/// by deleting `ep` when the caller dies before its last call.
 #[inline(never)]
 fn serve_recv_reply(
     ctx: &crate::TestContext,
@@ -586,7 +634,8 @@ fn serve_recv_reply(
 /// `ipc_recv` of the first call on `ep`, then `n` reply-and-receives, each
 /// the reply to one call and the receive of the next, then an untimed
 /// `ipc_reply` to the last. Returns their measurement and how many completed;
-/// none when the last reply fails.
+/// none when the last reply fails. As in [`serve_recv_reply`], the case's peer
+/// watch ends a receive the caller's death leaves waiting.
 #[inline(never)]
 fn serve_reply_recv(
     ctx: &crate::TestContext,
@@ -1403,12 +1452,16 @@ fn bench_aspace(ctx: &crate::TestContext, h: &mut Harness, space: Aspace)
         h.skip(NAME, format_args!("words=0 aspace={word}: {e}"));
     }
     cap_delete(done).ok();
+    // Refused when a peer watch started: it has deleted `ep`, and nothing has
+    // filled its slot since.
     cap_delete(ep).ok();
 }
 
-/// The measured part of [`bench_aspace`]: the program, the caller's start,
-/// the timed round trips and the report. A caller parked in a call after an
-/// early break is ended by the drop of `caller`.
+/// The measured part of [`bench_aspace`]: the program, the caller's start
+/// under a peer watch that deletes `ep` at the caller's death, the timed round
+/// trips, and the report, or a FAIL line when a round trip did not complete. A
+/// caller parked in a call after an early break is ended by the watch's delete
+/// of `ep` or, failing that, by the drop of `caller`.
 fn stub_round_trips(
     ctx: &crate::TestContext,
     h: &mut Harness,
@@ -1423,20 +1476,33 @@ fn stub_round_trips(
     let child_done = cap_copy(done, caller.cspace, syscall_abi::RIGHTS_NTF_NOTIFY)
         .map_err(|_| "cap_copy of notification failed")?;
     StubCaller::write_program(child_ep, child_done, n);
+    let watch = spawn::PeerWatch::start(ctx, caller.thread, ep, watch_cpu(h))?;
     caller.start()?;
     let start = super::Placement::read(ctx.thread_cap, caller.thread);
     let (summary, completed) = serve_recv_reply(ctx, h, ep, EMPTY, n);
     let end = super::Placement::read(ctx.thread_cap, caller.thread);
     if completed != n
     {
-        return Err("a round trip failed");
+        drop(watch);
+        h.fail(
+            NAME,
+            format_args!(
+                "words=0 aspace={}: {completed} of {n} round trips completed",
+                space.word()
+            ),
+        );
+        return Ok(());
     }
     // Every round trip completed is a call of the caller completed, so the
-    // caller made all of its calls. A call of the caller that fails leaves the
-    // receive above waiting for good, which the boot's bound ends: the timed
-    // receive is the measured path, so it carries no timeout.
+    // caller made all of its calls. A call of the caller that fails, or its
+    // death, before its last call ends the receive above through the watch.
     let mut signalled = 0u64;
     crate::tally::await_all(done, &mut signalled, 1, "the caller never signalled")?;
+    if let Err(e) = watch.finish()
+    {
+        h.fail(NAME, format_args!("words=0 aspace={}: {e}", space.word()));
+        return Ok(());
+    }
     let extras = super::placement_extras(start.as_ref(), end.as_ref());
     let extras = extras.as_ref().map_or(&[][..], |e| &e[..]);
     h.report(

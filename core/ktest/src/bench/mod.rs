@@ -263,6 +263,19 @@ impl Harness
         crate::log_args(format_args!("bench {name} SKIP ({reason})"));
     }
 
+    /// Log `bench <name> FAIL (<reason>)` in place of the result line of a
+    /// benchmark whose measured operation failed partway, so that no line of
+    /// a partial run reads as a result.
+    #[expect(
+        clippy::unused_self,
+        reason = "a method, so that a benchmark logs its FAIL line through the Harness it \
+                  reports through"
+    )]
+    pub(super) fn fail(&self, name: &str, reason: impl core::fmt::Display)
+    {
+        crate::log_args(format_args!("bench {name} FAIL ({reason})"));
+    }
+
     /// Log the result line `bench ktest.<name> ...` of `measured`, with its
     /// variant parameters and extras, and then its `idle_halts=` when it has
     /// the count; a benchmark that recorded no sample logs

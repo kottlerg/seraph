@@ -29,6 +29,7 @@
 //! generation and aliases a recycled slot.
 
 use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use syscall::{
     cap_create_cspace, cap_create_thread, thread_configure, thread_set_affinity, thread_start,
@@ -464,6 +465,210 @@ pub fn wait_memory_baseline(memory: u64, baseline: u64, max_polls: u32)
         syscall::thread_sleep(1).ok();
     }
 }
+
+/// The stack the [`PeerWatch`] watcher runs on; one watch runs at a time.
+static mut PEER_WATCH_STACK: crate::ChildStack = crate::ChildStack::ZERO;
+
+/// Whether a [`PeerWatch`] holds [`PEER_WATCH_STACK`] and [`PEER_WATCH_ARGS`]:
+/// set by its `start`, cleared once its watcher is gone.
+static PEER_WATCH_BUSY: AtomicBool = AtomicBool::new(false);
+
+/// The watcher's arguments, both handles of ktest's own `CSpace`: the queue
+/// it waits on and the cap it deletes.
+#[derive(Clone, Copy)]
+struct PeerWatchArgs
+{
+    queue: u64,
+    cap: u64,
+}
+
+/// The [`PeerWatch`] watcher's argument entry.
+static PEER_WATCH_ARGS: ArgBlock<PeerWatchArgs, 1> =
+    ArgBlock::new(PeerWatchArgs { queue: 0, cap: 0 });
+
+/// The [`PeerWatch`] watcher: wait for one entry on the queue, the peer's
+/// death or the watch's own post, delete the cap, and exit.
+extern "C" fn peer_watch_entry(arg: u64) -> !
+{
+    // SAFETY: `arg` is entry 0 of `PEER_WATCH_ARGS`, published by
+    // `PeerWatch::start` before this watcher started; `PEER_WATCH_BUSY` keeps
+    // it unwritten until this watcher is gone.
+    let args: PeerWatchArgs = unsafe { child_args(arg) };
+    // An error that ends the wait early deletes the cap too: the watched
+    // receive then fails at once, which its caller reports, rather than wait.
+    let _ = syscall::event_recv(args.queue);
+    let _ = syscall::cap_delete(args.cap);
+    syscall::thread_exit()
+}
+
+/// A watch on a peer thread that deletes a cap of ktest's own `CSpace` when
+/// the peer dies: the bound on a receive with no timeout whose only sender is
+/// the peer.
+///
+/// A harness that serves a child from such a receive (one whose timeout would
+/// arm and cancel a timer on every round trip it times) would wait for good
+/// on a child that dies before its last call. The watch's watcher, a thread of
+/// ktest's own `CSpace` and address space, blocks on an event queue the peer's
+/// death is bound to (`SYS_THREAD_BIND_NOTIFICATION`), and at the post deletes
+/// the cap: given the endpoint's only Receive-right cap, its delete ends the
+/// receive parked on it with `NoReceiver` (docs/ipc-design.md § Endpoints).
+/// The peer dies only after its last call has returned, so a peer that makes
+/// every call has had each one served before the cap goes.
+///
+/// From a successful [`start`](Self::start) the watch owns the cap: the
+/// watcher deletes it at the peer's death or at the post that
+/// [`finish`](Self::finish) or the drop makes, whichever comes first, and the
+/// caller deletes it no more. One watch runs at a time, on one static stack:
+/// a `start` while another watch lives is refused.
+pub struct PeerWatch
+{
+    queue: u64,
+    thread: u64,
+    cap: u64,
+    /// Whether the watcher was started, so that ending the watch must wake
+    /// it and wait for its exit.
+    started: bool,
+    /// Whether this watch holds `PEER_WATCH_BUSY`.
+    busy: bool,
+    /// Whether the watch deletes the cap itself, its watcher having missed
+    /// the bound on its exit and been deleted, wherever it stopped.
+    cap_owed: bool,
+}
+
+impl PeerWatch
+{
+    /// Bind `peer`'s death (a Thread cap with Control rights) to a new queue,
+    /// and start the watcher of `cap` on it, pinned to `cpu` when given.
+    /// Call it before the peer starts, so that every death of the peer is
+    /// seen; a bind onto a peer that has already exited posts at once.
+    ///
+    /// # Errors
+    ///
+    /// A watch is already running, or a step of the setup failed. On an
+    /// error the caller still owns `cap`.
+    pub fn start(
+        ctx: &TestContext,
+        peer: u64,
+        cap: u64,
+        cpu: Option<u32>,
+    ) -> Result<Self, &'static str>
+    {
+        if PEER_WATCH_BUSY.swap(true, Ordering::Acquire)
+        {
+            return Err("spawn::PeerWatch: a watch is already running");
+        }
+        let mut watch = Self {
+            queue: 0,
+            thread: 0,
+            cap,
+            started: false,
+            busy: true,
+            cap_owed: false,
+        };
+        // Two entries: the death's and the post that ends the watch.
+        watch.queue = syscall::event_queue_create_observed(ctx.memory_base, 2, 1)
+            .map_err(|_| "spawn::PeerWatch: create the queue failed")?;
+        syscall::thread_bind_notification(peer, watch.queue, 0)
+            .map_err(|_| "spawn::PeerWatch: bind the peer's death failed")?;
+        watch.thread = cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0)
+            .map_err(|_| "spawn::PeerWatch: create the watcher failed")?;
+        // SAFETY: this watch holds `PEER_WATCH_BUSY`, so no watcher reads the
+        // entry, and this one has not started.
+        let arg = unsafe {
+            PEER_WATCH_ARGS.publish(
+                0,
+                PeerWatchArgs {
+                    queue: watch.queue,
+                    cap,
+                },
+            )
+        };
+        // SAFETY: `PEER_WATCH_STACK` is a static stack, reached only through
+        // `addr_of!`.
+        let stack = unsafe { crate::ChildStack::top(core::ptr::addr_of!(PEER_WATCH_STACK)) };
+        // SAFETY: the entry is an `extern "C" fn(u64) -> !` of the entry ABI,
+        // and `PEER_WATCH_STACK` is this watcher's own: `PEER_WATCH_BUSY` keeps
+        // every other watcher off it, and is cleared only once this one is gone.
+        unsafe {
+            thread_configure(
+                watch.thread,
+                peer_watch_entry as *const () as u64,
+                stack,
+                arg,
+            )
+        }
+        .map_err(|_| "spawn::PeerWatch: configure the watcher failed")?;
+        if let Some(cpu) = cpu
+        {
+            thread_set_affinity(watch.thread, cpu)
+                .map_err(|_| "spawn::PeerWatch: pin the watcher failed")?;
+        }
+        thread_start(watch.thread).map_err(|_| "spawn::PeerWatch: start the watcher failed")?;
+        watch.started = true;
+        Ok(watch)
+    }
+
+    /// End the watch: wake the watcher if the peer still lives, wait until it
+    /// has exited, the cap deleted, and delete it and the queue.
+    ///
+    /// # Errors
+    ///
+    /// The watcher did not exit within the bound; the watch then deletes the
+    /// watcher, which ends it, and the cap itself.
+    pub fn finish(mut self) -> Result<(), &'static str>
+    {
+        self.stop()
+    }
+
+    /// [`finish`](Self::finish)'s work, which the drop repeats for whatever
+    /// a refused delete left.
+    fn stop(&mut self) -> Result<(), &'static str>
+    {
+        let mut outcome = Ok(());
+        if self.started
+        {
+            self.started = false;
+            // A refused post leaves the queue holding the death's entry, which
+            // wakes the watcher as well.
+            let _ = syscall::event_post(self.queue, 0);
+            if wait_until_exited(self.thread, crate::scaled_polls(PEER_WATCH_EXIT_POLLS)).is_err()
+            {
+                outcome = Err("spawn::PeerWatch: the watcher did not exit");
+                self.cap_owed = true;
+            }
+        }
+        // The delete ends a watcher still running, wherever it stopped.
+        let _ = delete_held(&mut self.thread);
+        if self.cap_owed && self.thread == 0
+        {
+            self.cap_owed = false;
+            // A watcher ended before its delete leaves the cap; one ended
+            // after it leaves a handle whose slot is empty or holds a cap of a
+            // later generation, either of which the delete refuses.
+            let _ = syscall::cap_delete(self.cap);
+        }
+        let _ = delete_held(&mut self.queue);
+        if self.busy && self.thread == 0
+        {
+            self.busy = false;
+            PEER_WATCH_BUSY.store(false, Ordering::Release);
+        }
+        outcome
+    }
+}
+
+impl Drop for PeerWatch
+{
+    fn drop(&mut self)
+    {
+        // Best-effort: a guard has no caller to report to.
+        let _ = self.stop();
+    }
+}
+
+/// Polls, scaled by [`crate::scaled_polls`], that [`PeerWatch::finish`]
+/// waits for the woken watcher to exit.
+const PEER_WATCH_EXIT_POLLS: u32 = 2000;
 
 /// Scratch VA in ktest's own address space through which
 /// [`install_stub`] writes a stub (crate docs § Scratch VAs).

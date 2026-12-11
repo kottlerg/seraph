@@ -122,7 +122,8 @@ const GROWTH_DELAYS: u64 = 4;
 /// The probe's page (crate docs § Scratch VAs).
 const PROBE_VA: u64 = 0x1_6600_0000;
 const PROBE_CPU: u32 = 0;
-const WORKER_CPU: u32 = 1;
+/// The CPU the worker makes the measured call on.
+pub(crate) const WORKER_CPU: u32 = 1;
 /// The CPU above the rig's two that the cases of `unit::locked_windows` pin
 /// their parked waiters to when the guest has it.
 const SPARE_CPU: u32 = 2;

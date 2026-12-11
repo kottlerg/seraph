@@ -472,7 +472,11 @@ vfsd holds two un-badged endpoints:
   carries a cap; the dispatcher deletes every cap a request carries
   before it serves or refuses it, whatever its label. Such a cap arrives
   only through a synthetic intermediate's cap, minted `SEND_GRANT`: the
-  system-root cap is `SEND` alone.
+  system-root cap is `SEND` alone. Nor does a reply leave a cap behind:
+  a lookup reply's node cap, minted by vfsd's own dispatch or, for a
+  fall-through lookup, by the root filesystem, is kept by no one in vfsd,
+  and vfsd deletes it when the reply is not delivered (the caller is gone,
+  or its `CSpace` cannot take the cap).
 
 At startup vfsd spawns the namespace dispatcher first, then self-mounts
 root, `/esp`, and `/data`, then spawns the service threads, and its

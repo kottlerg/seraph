@@ -3,9 +3,11 @@
 
 // services/svctest/src/phases/vfsd_caps.rs
 
-//! Caps a request on vfsd's namespace endpoint carries: vfsd deletes every
-//! one, whatever the request's label and whatever it answers
-//! (services/vfsd/docs/namespace-composition.md § Two endpoints, one process).
+//! Caps that pass through vfsd's namespace endpoint: vfsd deletes every cap a
+//! request on it carries, whatever the request's label and whatever it
+//! answers (services/vfsd/docs/namespace-composition.md § Two endpoints, one
+//! process), and the node cap of a fall-through lookup reply its caller
+//! cannot take.
 //!
 //! A cap reaches that endpoint only through the cap vfsd mints for a
 //! synthetic intermediate directory, `SEND_GRANT`; the system root is `SEND`
@@ -17,10 +19,10 @@
 //! Receive right is left (docs/ipc-design.md § Endpoints), and queues it while
 //! vfsd keeps one.
 //!
-//! The phase runs after the unmount phases and leaves `/data` mounted, with
-//! svctest's cwd set to it, as it found it.
+//! The stray-caps phase runs after the unmount phases and leaves `/data`
+//! mounted, with svctest's cwd set to it, as it found it.
 
-use std::os::seraph::current_ipc_buf;
+use std::os::seraph::{current_ipc_buf, startup_info};
 
 use ipc::{IpcMessage, IpcMessageBuilder};
 use namespace_protocol::NsError;
@@ -35,15 +37,34 @@ use crate::runner::Phase;
 
 pub fn phases() -> &'static [Phase]
 {
-    &[Phase {
-        name: "vfsd_namespace_stray_caps",
-        run: stray_caps_phase,
-    }]
+    &[
+        Phase {
+            name: "vfsd_namespace_stray_caps",
+            run: stray_caps_phase,
+        },
+        Phase {
+            name: "vfsd_undelivered_lookup_caps",
+            run: undelivered_lookup_phase,
+        },
+    ]
 }
 
-/// Bound on the call that checks an endpoint has no Receive right left: a
-/// bound for a hang, not a timing. A call fails at once with `NoReceiver`;
-/// it waits out the bound only when vfsd kept the endpoint's Receive right.
+/// Child-mode dispatch for the argv token this module owns: an
+/// `undelivered-lookup-child` exits with its result; on a miss control
+/// returns to the caller.
+pub fn reentry_main(role: &str)
+{
+    if role == UNDELIVERED_LOOKUP_CHILD_ROLE
+    {
+        undelivered_lookup_child_main();
+    }
+}
+
+/// Bound on the call that checks an endpoint has no Receive right left, and
+/// on each fall-through lookup of the undelivered-lookup phase: a bound for a
+/// hang, not a timing. A probe call fails at once with `NoReceiver`; it waits
+/// out the bound only when vfsd kept the endpoint's Receive right. A lookup
+/// waits it out only when vfsd no longer receives.
 const PROBE_BOUND_MS: u32 = 30_000;
 
 /// `NS_LOOKUP` of `name` asking every right the parent allows.
@@ -195,5 +216,142 @@ fn stray_caps_phase(caps: &Caps)
     std::os::seraph::log!(
         "vfsd_namespace_stray_caps: vfsd deleted the caps of {} requests on /config",
         CASES.len()
+    );
+}
+
+/// Role token for [`undelivered_lookup_child_main`].
+const UNDELIVERED_LOOKUP_CHILD_ROLE: &str = "undelivered-lookup-child";
+
+/// An entry of the root filesystem's `/` that no mount shadows, so vfsd
+/// answers its lookup on the system root through the fall-through call to the
+/// root filesystem.
+const FALLTHROUGH_NAME: &[u8] = b"tests";
+
+/// Fall-through lookups the child makes with no slot free for the reply's
+/// node cap. Each such reply, left with the cap in vfsd's `CSpace`, would
+/// keep a slot there. vfsd funds no growth of its `CSpace` but a thread
+/// spawn's, which tops it up by 128 slots when fewer than 32 are free
+/// (`runtime/ruststd/src/sys/thread/seraph.rs`), over the 335 slots procmgr
+/// seeds it with (`CSPACE_RETYPE_PAGES`), so far fewer slots than this are
+/// free when the phase runs (269 in an x86_64 svctest boot: 66 of the 335 in
+/// use). Kept caps would spend them, then the IPC receive reserve, after
+/// which vfsd's receive fails and vfsd, a critical service, exits.
+const UNDELIVERED_LOOKUPS: u32 = 4096;
+
+/// The child's `NS_LOOKUP` of [`FALLTHROUGH_NAME`] on `root`, bounded by
+/// [`PROBE_BOUND_MS`]: the reply's label, its cap count and its first cap (0
+/// for none), `None` when the call fails.
+fn fallthrough_lookup(root: u64, ipc_buf: *mut u64) -> Option<(u64, usize, u64)>
+{
+    let msg = lookup_request(FALLTHROUGH_NAME).build();
+    // SAFETY: ipc_buf is the kernel-registered IPC buffer page.
+    let reply = unsafe { ipc::ipc_call_timeout(root, &msg, ipc_buf, PROBE_BOUND_MS) }.ok()?;
+    Some((
+        reply.label,
+        reply.caps().len(),
+        reply.caps().first().copied().unwrap_or(0),
+    ))
+}
+
+/// An `undelivered-lookup-child`: check that a fall-through lookup on the
+/// system root lands, then exhaust this process's `CSpace`, its IPC receive
+/// reserve included, and make [`UNDELIVERED_LOOKUPS`] fall-through lookups,
+/// each of whose replies must fail its transfer. Exit codes: 2 = the first
+/// lookup, 3 = `CSpace` exhaustion, 4 = a lookup reply landed or was refused,
+/// 5 = a lookup call failed or was not answered within [`PROBE_BOUND_MS`].
+fn undelivered_lookup_child_main() -> !
+{
+    let ipc_buf = current_ipc_buf();
+    let root = std::os::seraph::root_dir_cap();
+    match fallthrough_lookup(root, ipc_buf)
+    {
+        Some((0, 1, cap)) =>
+        {
+            let _ = syscall::cap_delete(cap);
+        }
+        _ => std::process::exit(2),
+    }
+
+    // Fill every general slot with copies of the root cap, then spend the IPC
+    // receive reserve, which general allocations leave free, on one-page
+    // memmgr grants: each lands until the reserve is gone.
+    while syscall::cap_derive(root, syscall::RIGHTS_EP_SEND).is_ok()
+    {}
+    let grant = IpcMessage::builder(ipc::memmgr_labels::REQUEST_MEMORY_CAPS)
+        .word(0, 1)
+        .build();
+    let mut exhausted = false;
+    for _ in 0..=syscall_abi::CSPACE_IPC_RECV_RESERVE
+    {
+        // SAFETY: ipc_buf is the kernel-registered IPC buffer page.
+        match unsafe { ipc::ipc_call(startup_info().memmgr_endpoint, &grant, ipc_buf) }
+        {
+            Ok(reply) if reply.label == syscall::IPC_REPLY_TRANSFER_FAILED =>
+            {
+                exhausted = true;
+                break;
+            }
+            Ok(reply) if reply.label == ipc::memmgr_errors::SUCCESS && !reply.caps().is_empty() =>
+            {
+            }
+            _ => std::process::exit(3),
+        }
+    }
+    if !exhausted
+    {
+        std::process::exit(3);
+    }
+
+    for _ in 0..UNDELIVERED_LOOKUPS
+    {
+        match fallthrough_lookup(root, ipc_buf)
+        {
+            Some((label, _, _)) if label == syscall::IPC_REPLY_TRANSFER_FAILED =>
+            {}
+            Some(_) => std::process::exit(4),
+            None => std::process::exit(5),
+        }
+    }
+    std::process::exit(0);
+}
+
+/// vfsd deletes the node cap of a fall-through `NS_LOOKUP` reply that is not
+/// delivered: after an `undelivered-lookup-child`, whose `CSpace` cannot
+/// take a reply's cap, made [`UNDELIVERED_LOOKUPS`] fall-through lookups,
+/// more than vfsd's `CSpace` has slots free, vfsd still answers a
+/// fall-through lookup with a node cap. vfsd once left each such cap in its
+/// own `CSpace`, so any holder of a namespace cap could fill it.
+fn undelivered_lookup_phase(_: &Caps)
+{
+    let status = std::process::Command::new("/tests/svctest")
+        .arg(UNDELIVERED_LOOKUP_CHILD_ROLE)
+        .status()
+        .expect("vfsd_undelivered_lookup_caps: spawning undelivered-lookup-child failed");
+    assert!(
+        status.success(),
+        "vfsd_undelivered_lookup_caps: undelivered-lookup-child exited {status} (2 = the first \
+         lookup, 3 = CSpace exhaustion, 4 = a lookup reply landed or was refused, 5 = a lookup \
+         call failed or timed out)"
+    );
+
+    let ipc_buf = current_ipc_buf();
+    let root = std::os::seraph::root_dir_cap();
+    assert_ne!(root, 0, "vfsd_undelivered_lookup_caps: no root_dir_cap");
+    let answer = fallthrough_lookup(root, ipc_buf);
+    if let Some((_, _, cap)) = answer
+        && cap != 0
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    assert!(
+        matches!(answer, Some((0, 1, _))),
+        "vfsd_undelivered_lookup_caps: after {UNDELIVERED_LOOKUPS} undelivered fall-through \
+         lookups, a lookup of /{} answered (label, caps) {:?}: vfsd kept their node caps",
+        String::from_utf8_lossy(FALLTHROUGH_NAME),
+        answer.map(|(label, caps, _)| (label, caps))
+    );
+    std::os::seraph::log!(
+        "vfsd_undelivered_lookup_caps: vfsd answered a fall-through lookup after \
+         {UNDELIVERED_LOOKUPS} undelivered ones"
     );
 }

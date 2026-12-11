@@ -77,6 +77,7 @@ pub fn dispatch(role: &str)
     phases::process_tree::reentry_main(role);
     phases::fs_std::reentry_main(role);
     phases::fs_opens::reentry_main(role);
+    phases::vfsd_caps::reentry_main(role);
     phases::blk_regions::reentry_main(role);
     phases::fs_sessions::reentry_main(role);
     phases::fs_create_open::reentry_main(role);

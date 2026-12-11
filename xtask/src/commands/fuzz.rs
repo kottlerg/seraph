@@ -668,18 +668,18 @@ mod tests
         assert_eq!(cap(&replay), None);
     }
 
-    /// Whether the process `pid` was sent `SIGKILL`: it is gone, it is a
-    /// zombie or dead, or `SIGKILL` is pending for it. A kill of its process
-    /// group queues the signal on the process's shared pending set
-    /// (`ShdPnd`), where it stays until the process is reaped, so the check
-    /// holds from the kill on, however long the host takes to run the exit.
-    fn sent_sigkill(pid: &str) -> bool
+    /// Whether the `/proc/<pid>/status` text `status` shows that its process
+    /// was sent `SIGKILL`: it is a zombie or dead, `SIGKILL` is pending for
+    /// it, or its reaper is releasing it. A kill of its process group queues
+    /// the signal on the process's shared pending set (`ShdPnd`), where it
+    /// stays until the release. The release detaches the process's signal
+    /// state before it takes the process out of `/proc`, and in that window
+    /// the status reports `Threads: 0` and no pending signal, while its
+    /// `State:` line can still read running. A live process has at least one
+    /// thread, so the check holds from the kill on, however long the host
+    /// takes to run the exit.
+    fn sigkill_shown(status: &str) -> bool
     {
-        let Ok(status) = fs::read_to_string(Path::new("/proc").join(pid).join("status"))
-        else
-        {
-            return true;
-        };
         let field = |key: &str| {
             status
                 .lines()
@@ -688,11 +688,56 @@ mod tests
         };
         let kill_bit = 1u64 << (crate::sys::unix::SIGKILL - 1);
         field("State:").is_some_and(|state| state.starts_with(['Z', 'X']))
+            || field("Threads:") == Some("0")
             || ["ShdPnd:", "SigPnd:"].iter().any(|key| {
                 field(key)
                     .and_then(|mask| u64::from_str_radix(mask, 16).ok())
                     .is_some_and(|mask| mask & kill_bit != 0)
             })
+    }
+
+    /// Whether the process `pid` was sent `SIGKILL`: it is gone from
+    /// `/proc`, or its status shows the kill ([`sigkill_shown`]). Otherwise
+    /// the status lines that say why, for the failure to report.
+    fn sent_sigkill(pid: &str) -> std::result::Result<(), String>
+    {
+        const SHOWN: [&str; 7] = [
+            "Name:", "State:", "PPid:", "NSpgid:", "Threads:", "SigPnd:", "ShdPnd:",
+        ];
+        match fs::read_to_string(Path::new("/proc").join(pid).join("status"))
+        {
+            Ok(status) if !sigkill_shown(&status) => Err(status
+                .lines()
+                .filter(|line| SHOWN.iter().any(|key| line.starts_with(key)))
+                .collect::<Vec<_>>()
+                .join("; ")),
+            _ => Ok(()),
+        }
+    }
+
+    // Defect caught: a killed process read during its release, which reports
+    // no pending signal and can still read running, taken for one the kill
+    // missed; or a live process with no SIGKILL pending taken for a killed
+    // one.
+    #[test]
+    fn a_killed_process_shows_the_kill_until_it_leaves_proc()
+    {
+        let status = |state: &str, threads: u32, shared: &str| {
+            format!(
+                "Name:\tsleep\nState:\t{state}\nThreads:\t{threads}\n\
+                 SigPnd:\t0000000000000000\nShdPnd:\t{shared}\n"
+            )
+        };
+        let none = "0000000000000000";
+        let kill = "0000000000000100";
+        assert!(!sigkill_shown(&status("S (sleeping)", 1, none)));
+        let term = "0000000000004000";
+        assert!(!sigkill_shown(&status("R (running)", 1, term)));
+        assert!(sigkill_shown(&status("S (sleeping)", 1, kill)));
+        assert!(sigkill_shown(&status("R (running)", 1, kill)));
+        assert!(sigkill_shown(&status("Z (zombie)", 1, kill)));
+        assert!(sigkill_shown(&status("X (dead)", 0, none)));
+        assert!(sigkill_shown(&status("R (running)", 0, none)));
     }
 
     /// A shell that starts a child, `sleep 600`, writes the child's pid to
@@ -733,10 +778,8 @@ mod tests
         let ended = run_until(&mut parent_of_a_sleeper(&pid_file), &stop).unwrap();
         assert_eq!(ended, Err(Stop::Cap));
         let pid = fs::read_to_string(&pid_file).unwrap();
-        assert!(
-            sent_sigkill(pid.trim()),
-            "the child of the stopped run was not killed"
-        );
+        sent_sigkill(pid.trim())
+            .unwrap_or_else(|state| panic!("the child of the stopped run was not killed: {state}"));
         assert!(
             !dir.join("ended").exists(),
             "the stopped run ended on its own"
@@ -783,10 +826,9 @@ mod tests
         .expect_err("an interrupted run fails");
         assert!(error.to_string().contains("interrupted"), "{error}");
         let pid = fs::read_to_string(&pid_file).unwrap();
-        assert!(
-            sent_sigkill(pid.trim()),
-            "the child of the interrupted run was not killed"
-        );
+        sent_sigkill(pid.trim()).unwrap_or_else(|state| {
+            panic!("the child of the interrupted run was not killed: {state}")
+        });
         assert!(
             !dir.join("ended").exists(),
             "the interrupted run ended on its own"

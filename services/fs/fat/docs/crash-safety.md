@@ -18,7 +18,7 @@ they may observe after an interrupted operation.
 | `FS_WRITE` (extending) | per new cluster: mark it end-of-chain, then link it after the chain's last cluster (a file with no chain takes its first cluster unlinked) → in file order, the sectors from the old size (or from the offset, when lower) to the write's end: zeros up to the offset, then the data, in runs of up to a page of sectors that follow each other on the device, one device write each; at each cluster boundary the next cluster is allocated and linked (or read from the chain) before the run ending at the previous cluster is written, so that run joins the next cluster when it follows on the device, and a failed allocation or sector read leaves the pending run unwritten → directory `first_cluster` and `size` | (a) old size, nothing changed; (b) old size, new clusters past EOF holding an earlier owner's bytes, zeros, or part of the new data, in an orphan cluster (no chain before) or an orphaned chain past EOF, and data sectors below the old size possibly already rewritten; (c) new size, the gap between the old size and the offset zeroed, new data |
 | `FS_WRITE` (in-place) | data cluster sectors, in runs of up to a page of contiguous sectors, one device write each | (a) old bytes; (b) new bytes; (c) within one run, some sectors new and the rest old, in any pattern, since the device may land a request's sectors in any order. A partial sector is read-modify-written: each sector holds its old bytes or its new ones, never a mix. |
 | `FS_CREATE` | (none yet — first cluster allocated lazily by the first `FS_WRITE`) → directory entry | (a) no entry; (b) entry present with `first_cluster = 0`, `size = 0` |
-| `FS_MKDIR` | write "."/".." in a free cluster's first sector → zero its other sectors → mark it end-of-chain → directory entry | (a) no entry; (b) orphaned cluster holding "."/".." and zeros (looks like a stray empty directory by inode); (c) entry present pointing at the new cluster. A failed sector write leaves the FAT unchanged, so a failed request claims no cluster |
+| `FS_MKDIR` | write "."/".." in a free cluster's first sector → zero its other sectors → mark it end-of-chain → directory entry | (a) no entry; (b) orphaned cluster holding "."/".." and zeros (looks like a stray empty directory by inode); (c) entry present pointing at the new cluster. A failed sector write leaves the FAT unchanged, so a failed request claims no cluster, except one whose entry's last write failed with the slot unreadable from the device, which keeps it claimed: (b) or (c) |
 | `FS_REMOVE` | LFN slots → `0xE5`; 8.3 entry → `0xE5`; FAT chain → free; on a failed slot write with the 8.3 entry still live on the device: restore the LFN slots' first bytes | (a) entry present; (b) LFN run deleted, 8.3 entry present (visible only under its short alias); (c) entry deleted, chain still linked → orphan cluster chain; (d) entry deleted, chain freed |
 | `FS_TRUNCATE` (to zero) | directory entry `first_cluster` and `size` → 0; FAT chain → free | (a) old entry, chain linked; (b) entry empty, old chain still linked → orphan cluster chain; (c) entry empty, chain freed. A failed free on a live system leaves (b) or a partly freed orphan chain, never the entry on freed clusters |
 | `FS_RENAME` | insert dest entry → mark src LFN slots, then src 8.3 entry, `0xE5`; on a failed src write with the src 8.3 entry still live on the device: mark dst slots `0xE5` → restore src LFN slots' first bytes | (a) only src present (after an interrupted undo with its LFN run still deleted, visible only under its short alias); (b) **both** src and dst present (two names referring to the same cluster chain — readers see the file twice; with the src LFN run already deleted, src is visible only under its short alias); (c) only dst present |
@@ -46,9 +46,16 @@ whose bytes past the old marker may be anything, stay past it too. A
 crash or a failed write before the last write therefore leaves the
 directory showing what it showed before, state (a) of the `FS_CREATE`
 row, and the last write makes the whole entry visible at once, state (b).
-A failed write leaves the cached directory as it was before that write
-(state (a) on a live system), but the device may have taken the write it
-reported failed, so a remount after a failed last write finds (b).
+A failed write leaves the cached directory as it was before that write,
+but the device may have taken the write it reported failed. That matters
+only for the last write: when it fails, the insert reads its slot back
+from the device, past the cache, as a removal reads its 8.3 slot. A slot
+that holds the new bytes took the write, so the entry is whole and the
+request succeeds, state (b); one that does not leaves no entry anywhere,
+state (a). A slot that cannot be read fails the request with the entry in
+doubt: (a) in the cache, (a) or (b) on the device, and `FS_MKDIR` then
+keeps its cluster claimed, so a remount finds its row's (b) or (c), never
+an entry on a free cluster.
 
 In either case the deleted slots that took a discarded long-name run are
 no longer free, and a later insert does not reuse them.
@@ -132,9 +139,13 @@ read. A directory growth whose zeroing write is dropped leaves the
 directory's chain and the FAT as they were, so the stale entries of the
 cluster it would have taken never surface, and the next growth zeroes
 that cluster before linking it. An `FS_MKDIR` whose dot-entries write is
-dropped leaves its cluster free in the FAT, and the next `FS_MKDIR` takes
-it. A write past a file's end over a removed file's clusters reads zeros
-in its gap, in the old last cluster and in the clusters the write takes.
+dropped leaves its cluster free in the FAT, and the next `FS_MKDIR`
+takes it. An `FS_MKDIR` whose entry write, its last, lands and is
+reported failed succeeds with its cluster claimed; one whose entry write
+is dropped fails and frees its cluster; and one whose dropped entry
+write cannot be read back fails with its cluster still claimed. A write
+past a file's end over a removed file's clusters reads zeros in its gap,
+in the old last cluster and in the clusters the write takes.
 
 The `fat_parse` host tests write an insert whose run crosses the
 end-of-directory marker over a directory whose slots past the marker hold

@@ -316,11 +316,14 @@ pub struct RemovedEntry
 /// [`FatError::NoSpace`] when no free slot run is left (see
 /// `find_free_slot_run`); [`FatError::Io`] when a
 /// directory or FAT sector read or write fails, possibly after some of the
-/// entry's slots were written: the directory then shows no entry, though a
-/// device that took the last write it reported failed holds the whole one
-/// (services/fs/fat/docs/crash-safety.md § Write ordering);
-/// [`FatError::NoMemory`] when the heap cannot hold a sector buffer or the
-/// short-name tail set, after which the directory shows no entry either.
+/// entry's slots were written; [`FatError::NoMemory`] when the heap cannot
+/// hold a sector buffer or the short-name tail set. Each error comes as an
+/// [`InsertFailure`]: the directory shows no entry, and the device holds
+/// none either unless the entry's last write failed and its slot could not
+/// be read back ([`InsertFailure::entry_may_exist`]). A last write that
+/// failed but reached the device is no failure: the entry is whole there,
+/// and the insert returns its location
+/// (services/fs/fat/docs/crash-safety.md § Write ordering).
 #[expect(
     clippy::too_many_arguments,
     reason = "the parent directory, the new entry's name, kind, first cluster, and size, and the \
@@ -337,7 +340,7 @@ pub fn insert_entry(
     size: u32,
     cache: &PageCache,
     ipc_buf: *mut u64,
-) -> Result<DirEntryLocation, FatError>
+) -> Result<DirEntryLocation, InsertFailure>
 {
     // The long name is stored as UTF-16 code units, so its length bound is
     // in units, not bytes: a character outside the Basic Multilingual Plane
@@ -346,13 +349,13 @@ pub fn insert_entry(
     let Some(unit_count) = encode_lfn(name, &mut chars).filter(|&n| n > 0)
     else
     {
-        return Err(FatError::Corrupt);
+        return Err(FatError::Corrupt.into());
     };
     // A read failure is an error, never "absent": inserting past an entry
     // that could not be read would create a duplicate name.
     if find_in_directory(parent_dir_cluster, name, state, cache, ipc_buf)?.is_some()
     {
-        return Err(FatError::Exists);
+        return Err(FatError::Exists.into());
     }
 
     let sfn = generate_sfn(state, parent_dir_cluster, name, cache, ipc_buf)?;
@@ -382,7 +385,7 @@ pub fn insert_entry(
     let Some(&entry_slot) = run.last()
     else
     {
-        return Err(FatError::NoSpace);
+        return Err(FatError::NoSpace.into());
     };
 
     // A run that crossed the end-of-directory marker moves the end of the
@@ -408,7 +411,8 @@ pub fn insert_entry(
     // whatever bytes they hold, and the LFN slots written before it have no
     // 8.3 slot, so readers discard them. A failure partway leaves no entry
     // and exposes no stale slot.
-    for at in scan.write_order()
+    let mut order = scan.write_order().peekable();
+    while let Some(at) = order.next()
     {
         let slot = *run.get(at).ok_or(FatError::Corrupt)?;
         // The LFN slots lie in reverse-seq order: the highest seq, flagged
@@ -426,10 +430,71 @@ pub fn insert_entry(
         {
             raw_83
         };
-        write_dir_slot(slot, &raw, cache, ipc_buf)?;
+        match write_dir_slot(slot, &raw, cache, ipc_buf)
+        {
+            Ok(()) =>
+            {}
+            // Only the last write makes the entry visible, and only a failed
+            // device write (`Io`) may have reached the device: a refusal for
+            // want of the heap comes before anything is written.
+            Err(error @ FatError::Io) if order.peek().is_none() =>
+            {
+                return settle_last_write(slot, &raw, entry_slot, error, cache, ipc_buf);
+            }
+            Err(error) => return Err(error.into()),
+        }
     }
 
     Ok(entry_slot)
+}
+
+/// A failed [`insert_entry`]: its error, and whether the device may hold
+/// the whole entry although the cache shows none.
+pub struct InsertFailure
+{
+    /// The error of the step that failed.
+    pub error: FatError,
+    /// The entry's last write failed and its slot could not be read back
+    /// from the device, which may therefore hold the whole entry. `false`
+    /// for every other failure, after which the device holds no entry.
+    pub entry_may_exist: bool,
+}
+
+impl From<FatError> for InsertFailure
+{
+    fn from(error: FatError) -> Self
+    {
+        Self {
+            error,
+            entry_may_exist: false,
+        }
+    }
+}
+
+/// Settle an insert whose last write, of `raw` into `slot`, failed with
+/// `error`: the cache holds the slot as it was before, and the device holds
+/// either that or `raw`, which [`device_slot`] reads. `raw` starts with
+/// neither the end-of-directory marker nor the deleted marker, which the
+/// slot held before, so a slot that reads back as `raw` took the write: the
+/// entry is whole on the device, and the read put it in the cache too.
+fn settle_last_write(
+    slot: DirEntryLocation,
+    raw: &[u8; 32],
+    entry_slot: DirEntryLocation,
+    error: FatError,
+    cache: &PageCache,
+    ipc_buf: *mut u64,
+) -> Result<DirEntryLocation, InsertFailure>
+{
+    match device_slot(slot, cache, ipc_buf)
+    {
+        Ok(held) if held == *raw => Ok(entry_slot),
+        Ok(_) => Err(error.into()),
+        Err(_) => Err(InsertFailure {
+            error,
+            entry_may_exist: true,
+        }),
+    }
 }
 
 /// A directory slot and its first byte before a removal marked it.
@@ -600,21 +665,34 @@ pub fn device_slot_state(
     ipc_buf: *mut u64,
 ) -> DeviceSlotState
 {
-    let mut buf = match sector_buffer()
-    {
-        Ok(buf) => buf,
-        Err(error) => return DeviceSlotState::Unreadable(error),
-    };
-    if !cache.reload_sector(u64::from(loc.sector_lba), &mut *buf, ipc_buf)
-    {
-        return DeviceSlotState::Unreadable(FatError::Io);
-    }
-    match slot_mut(&mut buf, loc.offset_in_sector)
+    match device_slot(loc, cache, ipc_buf)
     {
         Ok(raw) if raw[0] == 0xE5 => DeviceSlotState::Deleted,
         Ok(_) => DeviceSlotState::Live,
-        Err(_) => DeviceSlotState::Unreadable(FatError::Io),
+        Err(error) => DeviceSlotState::Unreadable(error),
     }
+}
+
+/// The slot at `loc` as the block device holds it, read past the cache
+/// with [`PageCache::reload_sector`], which also refreshes the cached copy.
+///
+/// # Errors
+/// [`FatError::NoMemory`] when the heap cannot hold the sector's buffer,
+/// [`FatError::Io`] when the read fails.
+fn device_slot(
+    loc: DirEntryLocation,
+    cache: &PageCache,
+    ipc_buf: *mut u64,
+) -> Result<[u8; 32], FatError>
+{
+    let mut buf = sector_buffer()?;
+    if !cache.reload_sector(u64::from(loc.sector_lba), &mut *buf, ipc_buf)
+    {
+        return Err(FatError::Io);
+    }
+    slot_mut(&mut buf, loc.offset_in_sector)
+        .map(|raw| *raw)
+        .map_err(|_| FatError::Io)
 }
 
 /// Patch the 8.3 entry at `loc` with new `first_cluster` and `size`

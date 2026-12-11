@@ -2828,8 +2828,12 @@ fn create_name(msg: &IpcMessage) -> Option<&[u8]>
 /// Write a new entry `name` of `kind` in the directory at `parent_cluster`:
 /// for a directory, first its cluster, holding `.` and `..`. Returns the
 /// entry's start cluster (0 for a file, which starts empty) and its on-disk
-/// location. A failure leaves no entry and no claimed cluster; the error is
-/// the `fs_errors` code.
+/// location. A failure leaves no entry and no claimed cluster, except when
+/// the entry's last write failed and the device could not be read back
+/// ([`dir::InsertFailure::entry_may_exist`]): the device may then hold the
+/// entry, so a directory's cluster stays claimed rather than freed under it
+/// (services/fs/fat/docs/crash-safety.md § Write ordering). The error is the
+/// `fs_errors` code.
 fn make_entry(
     state: &mut FatState,
     parent_cluster: u32,
@@ -2869,12 +2873,12 @@ fn make_entry(
         ipc_buf,
     )
     .map(|loc| (start_cluster, loc))
-    .map_err(|e| {
-        if matches!(kind, NewEntryKind::Dir)
+    .map_err(|failure| {
+        if matches!(kind, NewEntryKind::Dir) && !failure.entry_may_exist
         {
             let _ = alloc::free_cluster_chain(state, start_cluster, cache, ipc_buf);
         }
-        e.fs_code()
+        failure.error.fs_code()
     })
 }
 
@@ -3500,9 +3504,9 @@ fn handle_rename_node_cap(
     )
     {
         Ok(loc) => loc,
-        Err(e) =>
+        Err(failure) =>
         {
-            reply_err_now(e.fs_code(), reply, service, ipc_buf);
+            reply_err_now(failure.error.fs_code(), reply, service, ipc_buf);
             return;
         }
     };

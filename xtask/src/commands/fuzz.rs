@@ -672,11 +672,11 @@ mod tests
     /// was sent `SIGKILL`: it is a zombie or dead, `SIGKILL` is pending for
     /// it, or its reaper is releasing it. A kill of its process group queues
     /// the signal on the process's shared pending set (`ShdPnd`), where it
-    /// stays until the release. The release detaches the process's signal
-    /// state before it takes the process out of `/proc`, and in that window
-    /// the status reports `Threads: 0` and no pending signal, while its
-    /// `State:` line can still read running. A live process has at least one
-    /// thread, so the check holds from the kill on, however long the host
+    /// stays until the release. A status read that reached the process before
+    /// the release and reads its signal state after the release has detached
+    /// it reports `Threads: 0` and no pending signal, while its `State:`
+    /// line, read earlier, can still say running. A live process has at least
+    /// one thread, so the check holds from the kill on, however long the host
     /// takes to run the exit.
     fn sigkill_shown(status: &str) -> bool
     {

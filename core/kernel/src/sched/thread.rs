@@ -885,10 +885,14 @@ impl ExpiryCarry
 pub struct ThreadControlBlock
 {
     // === Scheduling state ===
-    /// Current lifecycle state. Owned by [`sched_lock`](Self::sched_lock); the
-    /// lifecycle commits also hold every CPU's `scheduler.lock`, and the unlocked
-    /// reads the Scheduling row admits (monotone `Exited` probes and prechecks
-    /// re-decided under the commit's locks) are listed there.
+    /// Current lifecycle state. Owned by [`sched_lock`](Self::sched_lock): every
+    /// write holds it. A lifecycle commit also holds the scheduler lock of the
+    /// resident CPU (`resident_cpu`), every CPU's only in the `commit_all_locks`
+    /// fallback, and that lock is what makes `Stopped` and `Exited` visible to
+    /// that CPU's run-queue skip check. A reader that needs a coherent `state`
+    /// holds `sched_lock`; the unlocked reads the Scheduling row admits (monotone
+    /// `Exited` probes and prechecks re-decided under the commit's locks) are
+    /// listed there.
     pub state: ThreadState,
 
     /// Scheduling priority; levels and their reservations per

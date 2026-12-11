@@ -394,7 +394,7 @@ pub enum SyscallError
     QueueFull = -13,
     // -14 retired (`DmaUnsafe`, removed with `SYS_DMA_GRANT`); never reuse.
     /// The target object is not in the required state for this operation
-    /// (e.g. thread not `Stopped` for `read_regs`/`write_regs`), or the
+    /// (e.g. a running thread for `read_regs`/`write_regs`), or the
     /// calling thread has no `IdleHalts` or `FairTicks` mark, or no
     /// `LateTicks` cursor, on its CPU, the one the call queries, or no current
     /// `LateTicks` record for `LATE_TICKS_SPAN`.

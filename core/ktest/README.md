@@ -376,7 +376,8 @@ of whose expiry fails a test, apply through `scaled_bound` (`src/main.rs`), or t
 the CI widths check are unchanged, and multiplied past it by the oversubscription factor the
 width implies (CPUs / 16), by which each cross-CPU handoff slows, so the bound still separates a
 slow step from a stuck or wrong one. They are the report bound of `tally::await_report` and
-`tally::await_all`; the round bounds of `configure_start_race`, `stop_target_vanishes`,
+`tally::await_all` and the exit polls of `spawn::PeerWatch::finish`; the round bounds of
+`configure_start_race`, `stop_target_vanishes`,
 `thread_cap_delete_under_use`, `copy_source_delete`, `affinity_swap_handoff` and
 `stop_contended_source`, and the exit polls of `thread_cap_delete_under_use`, `copy_source_delete`
 and `stop_contended_source`; the progress bound of
@@ -434,8 +435,8 @@ and exit bounds of `retype::pool_seeding_takes_interrupts`,
 `retype::explicit_placement_takes_interrupts`, `retype::cspace_teardown_takes_interrupts`,
 `retype::aspace_teardown_takes_interrupts`, the five `cap_batches` cases, the eight
 `teardown_windows` cases, the eight `locked_windows` cases, the four `mapping_windows` cases and
-`creation_windows::creation_takes_interrupts`; the
-phase polls, the child's spin bound and the cleanup
+`creation_windows::creation_takes_interrupts`; the sentinel and waiter exit polls of the
+five `locked_windows` drain cases; the phase polls, the child's spin bound and the cleanup
 exit wait of `integration::tlb_widen_retry` (the cleanup wait only gives up, and is stretched so its
 `cap_delete` does not race a still-running pinned child); the migration polls of
 `thread::affinity_migrate_running`, the report wait of `thread::affinity_migrate_ready_queued` and
@@ -457,7 +458,8 @@ polls of `thread::load_balancer_redistributes_skewed`, the death-entry waits of
 of the timed-wait IPC cells (`ipc::recv_try_once_takes_queued_caller`, whose try-once retries
 are scaled too, `ipc::recv_try_once_keeps_reply_binding` and
 `ipc::call_timeout_late_reply_refused`, whose call attempts and server receive and go waits are
-scaled too); and the call timeout, the stopped wait past it, and the report waits of
+scaled too); the receive bound of `ipc::watched_recv_ends_at_peer_death`; and the call timeout,
+the stopped wait past it, and the report waits of
 `integration::ipc_call_timeout_stop`. Every other bound applies as written.
 
 The boundary runs measure the scaling rather than assume it: they save their logs, and

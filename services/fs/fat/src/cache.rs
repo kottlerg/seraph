@@ -11,11 +11,16 @@
 //! *page* of contiguous on-disk sectors: [`PageCache::sectors_per_page`],
 //! `PAGE_SIZE` over the sector size (8 for 512-byte sectors, 1 for 4 KiB
 //! ones). A sector is one logical block of the device, whose size mount sets
-//! with [`PageCache::set_sector_size`] before the first read. Slots are keyed
-//! on the page-aligned LBA-base; a single cache miss fills the whole page
-//! with one block read, amortising the round-trip cost over the page, or a
-//! run of pages (§ Run fills). LRU eviction by monotonic sequence counter;
-//! only slots with `refcount == 0` are eviction candidates.
+//! with [`PageCache::set_geometry`] before the first read, with the
+//! partition's length. Slots are keyed on the page-aligned LBA-base; a single
+//! cache miss fills the whole page with one block read, amortising the
+//! round-trip cost over the page, or a run of pages (§ Run fills). A
+//! partition's length need not be a multiple of the sectors per page, so the
+//! page holding its last sectors is read up to the partition's end, which the
+//! block driver refuses a read to cross, and the rest of the slot's page is
+//! zeroed (`fat_parse::fill_sectors`): no volume sector lies there, since a
+//! volume ends within its partition. LRU eviction by monotonic sequence
+//! counter; only slots with `refcount == 0` are eviction candidates.
 //!
 //! Fill path: every block transfer goes through one of two device buffers,
 //! the run buffer ([`RUN_BUFFER`]) and the scratch page ([`SCRATCH_MEMORY`]),
@@ -53,10 +58,12 @@
 //! slots scale with RAM, and a slot's page goes to clients), and the cache
 //! gives a slot's page back by its own region id, so the run cannot be one
 //! multi-page grant split among slots: a fill copies out of the run buffer,
-//! as every fill does out of a region (Fill path). A run stops
-//! before the first page already cached, so a fill never overwrites a cached
-//! page, and the pages past the first take a slot only as a miss would (a
-//! slot with no sector run, a new slot, or the least recently used one),
+//! as every fill does out of a region (Fill path). A run stops before the
+//! first page already cached, so a fill never overwrites a cached page, and
+//! at the page holding the partition's end
+//! (`fat_parse::pages_in_partition`). The pages past the first take a slot
+//! only as a miss would (a slot with no sector run, a new slot, or the least
+//! recently used one),
 //! never marking the cache under pressure. A run read the device refuses
 //! falls back to the fill of its first page alone, a run of one.
 //!
@@ -248,7 +255,7 @@ impl RunPages
 #[expect(clippy::cast_possible_truncation, reason = "RUN_PAGES is 16")]
 const RUN_SLOTS: usize = RUN_PAGES as usize;
 
-/// Sector size before mount sets the device's ([`PageCache::set_sector_size`]).
+/// Sector size before mount sets the device's ([`PageCache::set_geometry`]).
 const DEFAULT_SECTOR_SIZE: u32 = 512;
 
 /// [`DEFAULT_SECTOR_SIZE`], as the divisor the page arithmetic takes.
@@ -329,6 +336,9 @@ pub struct PageCache
     index: Mutex<PageIndex>,
     /// Bytes per sector: the device's logical block size, set at mount.
     sector_size: AtomicU32,
+    /// The partition's length in sectors, set at mount: no fill reads past
+    /// it. `u64::MAX`, no bound, until mount sets it.
+    partition_sectors: AtomicU64,
     next_seq: AtomicU64,
     /// memmgr endpoint replacement pages are requested from.
     memmgr_ep: u64,
@@ -441,6 +451,7 @@ impl PageCache
             pages: AtomicUsize::new(0),
             index: Mutex::new(index),
             sector_size: AtomicU32::new(DEFAULT_SECTOR_SIZE),
+            partition_sectors: AtomicU64::new(u64::MAX),
             next_seq: AtomicU64::new(1),
             memmgr_ep,
             charge_node,
@@ -496,15 +507,25 @@ impl PageCache
             .map_or(Ok(()), |run| register_buffer(run, block_dev, ipc_buf))
     }
 
-    /// Set the sector size, the device's logical block size. Mount calls it
-    /// once, before the first read; every cached page is keyed and laid out
-    /// in this unit.
-    pub fn set_sector_size(&self, bytes: u32)
+    /// Set the sector size, the device's logical block size, and the
+    /// partition's length in those sectors, both from `BLK_GET_GEOMETRY`.
+    /// Mount calls it once, before the first read; every cached page is keyed
+    /// and laid out in this unit, and no fill reads past the partition's end
+    /// (module docs).
+    pub fn set_geometry(&self, bytes: u32, partition_sectors: u64)
     {
         self.sector_size.store(bytes, Ordering::Release);
+        self.partition_sectors
+            .store(partition_sectors, Ordering::Release);
     }
 
-    /// Bytes per sector ([`Self::set_sector_size`]).
+    /// The partition's length in sectors ([`Self::set_geometry`]).
+    fn partition_sectors(&self) -> u64
+    {
+        self.partition_sectors.load(Ordering::Acquire)
+    }
+
+    /// Bytes per sector ([`Self::set_geometry`]).
     fn sector_bytes(&self) -> usize
     {
         self.sector_size.load(Ordering::Acquire) as usize
@@ -1162,11 +1183,19 @@ impl PageCache
 
     /// Pages of a run fill from `page_lba_base`, whose page is not cached: at
     /// most `pages` and [`Self::run_capacity`], ending before the first page
-    /// already cached; at least 1.
+    /// already cached and at the partition's end; at least 1.
     fn uncached_run(&self, page_lba_base: u64, pages: u64) -> u64
     {
-        let spp = self.sectors_per_page().get();
-        let max = pages.min(Self::run_capacity());
+        let spp = self.sectors_per_page();
+        let max = pages
+            .min(Self::run_capacity())
+            .min(fat_parse::pages_in_partition(
+                page_lba_base,
+                pages,
+                spp,
+                self.partition_sectors(),
+            ));
+        let spp = spp.get();
         let mut run = 1;
         while run < max
         {
@@ -1191,13 +1220,15 @@ impl PageCache
     /// the run buffer, or into the scratch page when the cache has no run
     /// buffer, copy the first into slot `first`, which the caller holds and
     /// fills, and cache each later page in a slot of its own for as long as
-    /// one is free or evictable (module docs § Run fills). `false`, with no
-    /// slot changed, when the read fails or the buffer is shorter than the
-    /// run. `run` is at most [`Self::run_capacity`], and no page of the run
-    /// is cached ([`Self::uncached_run`]).
+    /// one is free or evictable (module docs § Run fills). The read stops at
+    /// the partition's end, and each slot's page past it is zeroed (module
+    /// docs). `false`, with no slot changed, when the read fails, the buffer
+    /// is shorter than the run, or the run starts past the partition's end.
+    /// `run` is at most [`Self::run_capacity`], no page of the run is cached,
+    /// and none starts past the partition's end ([`Self::uncached_run`]).
     fn fill_run(&self, first: usize, page_lba_base: u64, run: u64, ipc_buf: *mut u64) -> bool
     {
-        let spp = self.sectors_per_page().get();
+        let spp = self.sectors_per_page();
         let Some(transfer) = RUN_BUFFER
             .get()
             .or_else(|| SCRATCH_MEMORY.get())
@@ -1206,11 +1237,15 @@ impl PageCache
         {
             return false;
         };
-        let Some(sectors) = run.checked_mul(spp)
+        let Some(sectors) =
+            fat_parse::fill_sectors(page_lba_base, run, spp, self.partition_sectors())
         else
         {
             return false;
         };
+        let spp = spp.get();
+        // At most `run` pages of sectors, so at most `run` pages of bytes.
+        let filled = sectors.saturating_mul(self.sector_divisor().get());
         if !region_transfer(
             transfer,
             blk_labels::BLK_READ_REGION,
@@ -1221,7 +1256,7 @@ impl PageCache
         {
             return false;
         }
-        self.copy_from_transfer(transfer, 0, first);
+        self.copy_from_transfer(transfer, 0, first, filled);
         // The later pages' slots, held until the run is cached so no pick
         // within it takes one back.
         let mut held = [0usize; RUN_SLOTS];
@@ -1252,7 +1287,7 @@ impl PageCache
             // At most `RUN_SLOTS`: `held` had room for this one.
             held_count = held_count.saturating_add(1);
             self.set_page_base(idx, PAGE_BASE_EMPTY);
-            self.copy_from_transfer(transfer, page, idx);
+            self.copy_from_transfer(transfer, page, idx, filled);
             self.set_page_base(idx, base);
             slot.lru_seq.store(self.bump_seq(), Ordering::Release);
         }
@@ -1264,27 +1299,38 @@ impl PageCache
     }
 
     /// Copy page `page` of device buffer `transfer` into slot `idx`'s page:
-    /// the one copy out of the region (module docs, Fill path). The caller
-    /// holds a reference on the slot and has read at least `page + 1` pages
-    /// into the buffer.
-    fn copy_from_transfer(&self, transfer: &DeviceBuffer, page: u64, idx: usize)
+    /// the one copy out of the region (module docs, Fill path). The read
+    /// filled the buffer's first `filled` bytes; the slot's bytes past them,
+    /// which lie past the partition's end, are zeroed. The caller holds a
+    /// reference on the slot and has read into at least `page + 1` pages of
+    /// the buffer.
+    fn copy_from_transfer(&self, transfer: &DeviceBuffer, page: u64, idx: usize, filled: u64)
     {
-        let (Some(slot), Some(src)) = (
-            self.slots.get(idx),
-            page.checked_mul(PAGE_SIZE)
-                .and_then(|off| transfer.va.checked_add(off)),
-        )
+        let Some(offset) = page.checked_mul(PAGE_SIZE)
         else
         {
             return;
         };
+        let (Some(slot), Some(src)) = (self.slots.get(idx), transfer.va.checked_add(offset))
+        else
+        {
+            return;
+        };
+        // At most a page, so the conversion holds.
+        let copied = usize::try_from(filled.saturating_sub(offset).min(PAGE_SIZE)).unwrap_or(0);
+        let zeroed = PAGE_BYTES.saturating_sub(copied);
         // SAFETY: `page` is below the pages the buffer maps (a run is at most
         // its length), so `src` is one mapped page of a process-static device
         // buffer, which the device may write but no Rust reference points into; slot.va maps the slot's page writable for this process, and a
         // reference holds the slot, so no other user is inside it. The two are
         // distinct pages.
         unsafe {
-            core::ptr::copy_nonoverlapping(src as *const u8, slot.va as *mut u8, PAGE_BYTES);
+            core::ptr::copy_nonoverlapping(src as *const u8, slot.va as *mut u8, copied);
+        }
+        // SAFETY: as above, for the slot's page: `copied` and `zeroed` add up
+        // to one page, so the zeroed bytes lie inside it.
+        unsafe {
+            core::ptr::write_bytes((slot.va as *mut u8).wrapping_add(copied), 0, zeroed);
         }
     }
 

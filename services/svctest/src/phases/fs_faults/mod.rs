@@ -12,8 +12,10 @@
 //! that slot's write, and as the device holds the slot when that write
 //! failed (services/fs/docs/fs-driver-protocol.md § Label 14: `FS_REMOVE`
 //! and § Label 16: `FS_RENAME`), and a directory grows, and `FS_MKDIR`
-//! claims a cluster, only once the cluster is written
-//! (services/fs/fat/docs/crash-safety.md § Write ordering). A rewrite of a
+//! claims a cluster, only once the cluster is written, and frees it after a
+//! failed entry write only when the device shows no entry, succeeding when
+//! the failed write reached it (services/fs/fat/docs/crash-safety.md § Write
+//! ordering). A rewrite of a
 //! page over consecutive clusters is one block write of its sectors, and one
 //! the device drops leaves every cached sector of the run as it was
 //! (`run_write`). A write past a
@@ -38,8 +40,11 @@
 //! answers an `FS_SESSION` whose session index cannot have its first page
 //! `TOO_MANY_OPEN`, keeps serving, and serves the same request once its
 //! memory is given back (`own_memory`; `ipc::fs_errors::TOO_MANY_OPEN`).
-//! Every case that ends a driver ends its own.
+//! The volume's last sectors, whose cache page runs past the partition's
+//! end, are read and written (`last_page`). Every case that ends a driver
+//! ends its own.
 
+mod last_page;
 mod own_memory;
 mod pressure;
 mod ramdisk;
@@ -117,6 +122,9 @@ pub fn fs_block_faults_phase(_: &Caps)
     dir_growth_links_only_zeroed_cluster(&fs, &disk);
     sparse_write_reads_zeros_in_its_gap(&fs, &disk);
     mkdir_dropped_dot_write_claims_no_cluster(&fs, &disk);
+    mkdir_done_when_failed_entry_write_landed(&fs, &disk);
+    mkdir_unsettled_keeps_its_cluster(&fs, &disk);
+    mkdir_dropped_entry_write_frees_its_cluster(&fs, &disk);
     error_replies_keep_driver_serving(&fs, &disk);
     revoked_block_cap_ends_driver(&mut fs, &disk);
     fs.stop();
@@ -127,6 +135,7 @@ pub fn fs_block_faults_phase(_: &Caps)
     revoked_service_ends_driver();
     region_limit_fails_mount();
     own_memory::session_refused_while_driver_memory_refused();
+    last_page::last_page_reads_and_writes();
 }
 
 /// Sectors in one page of fatfs's cache, which fills a page by one read
@@ -972,15 +981,7 @@ fn sparse_write_reads_zeros_in_its_gap(fs: &OwnFatfs, disk: &SharedDisk)
 fn mkdir_dropped_dot_write_claims_no_cluster(fs: &OwnFatfs, disk: &SharedDisk)
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
-    let (holder, _) =
-        fs_create(fs.root, b"K1STALE.BIN", ipc_buf).expect("K1: stale holder FS_CREATE");
-    fs_write_inline(holder, 0, CONTENT, ipc_buf).expect("K1: stale holder FS_WRITE");
-    let (root_lba, root_off) = lock(disk)
-        .find_root_sfn(b"K1STALE BIN")
-        .expect("K1: stale holder entry not on disk");
-    let stale_cluster = slot_cluster(disk, root_lba, root_off / 32);
-    fs_remove(fs.root, b"K1STALE.BIN", ipc_buf).expect("K1: stale holder FS_REMOVE");
-    let _ = syscall::cap_delete(holder);
+    let stale_cluster = freed_cluster(fs, disk, b"K1STALE.BIN", b"K1STALE BIN", "K1");
     let stale_lba = RamDisk::cluster_lba(stale_cluster);
 
     lock(disk).arm(stale_lba, 0, Fault::DropWrite);
@@ -1013,7 +1014,111 @@ fn mkdir_dropped_dot_write_claims_no_cluster(fs: &OwnFatfs, disk: &SharedDisk)
     let _ = syscall::cap_delete(dir);
 }
 
+/// `FS_MKDIR` of `K2SUB` in a case directory whose single sector holds `.`
+/// and `..` and then the end-of-directory marker: the insert writes the new
+/// marker after the entry's slot, then the entry over the old marker, its
+/// last write, which the device takes and reports failed. The insert reads
+/// the slot back and finds the entry whole, so the request succeeds and the
+/// new directory keeps its cluster.
+fn mkdir_done_when_failed_entry_write_landed(fs: &OwnFatfs, disk: &SharedDisk)
+{
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let (dir, lba) = fs.case_dir(disk, b"K2");
+
+    lock(disk).arm(lba, 1, Fault::FailAfterWrite);
+    let got = fs_mkdir(dir, b"K2SUB", ipc_buf);
+    assert_fired(disk, "K2");
+    let (sub, _) = got.expect("K2: a mkdir whose failed entry write reached the disk");
+    let cluster = slot_cluster(disk, lba, 2);
+    assert_eq!(
+        lock(disk).fat_entry(cluster),
+        FAT16_EOC,
+        "K2: the new directory's cluster ends its chain"
+    );
+    expect_present(dir, b"K2SUB", "K2: the new directory");
+    let _ = syscall::cap_delete(sub);
+    let _ = syscall::cap_delete(dir);
+}
+
+/// As K2, with the entry's write dropped and the device then refusing the
+/// read back: the request fails with the entry in doubt, so the cluster it
+/// took stays claimed rather than freed under an entry the device may hold.
+fn mkdir_unsettled_keeps_its_cluster(fs: &OwnFatfs, disk: &SharedDisk)
+{
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let (dir, lba) = fs.case_dir(disk, b"K3");
+    let cluster = freed_cluster(fs, disk, b"K3STALE.BIN", b"K3STALE BIN", "K3");
+
+    {
+        let mut disk = lock(disk);
+        disk.arm(lba, 1, Fault::DropWrite);
+        disk.arm(lba, 0, Fault::FailRead);
+    }
+    let got = fs_mkdir(dir, b"K3SUB", ipc_buf).map(|(cap, _)| {
+        let _ = syscall::cap_delete(cap);
+    });
+    assert_fired(disk, "K3");
+    assert_eq!(
+        got,
+        Err(fs_errors::IO_ERROR),
+        "K3: a mkdir whose entry write was dropped and could not be read back"
+    );
+    assert_eq!(
+        lock(disk).fat_entry(cluster),
+        FAT16_EOC,
+        "K3: the unsettled mkdir freed its cluster"
+    );
+    expect_missing(dir, b"K3SUB", "K3: directory after the unsettled mkdir");
+    let _ = syscall::cap_delete(dir);
+}
+
+/// As K2, with the entry's write dropped and the device read back: the slot
+/// still holds the old marker, so the request fails and frees its cluster.
+fn mkdir_dropped_entry_write_frees_its_cluster(fs: &OwnFatfs, disk: &SharedDisk)
+{
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let (dir, lba) = fs.case_dir(disk, b"K4");
+    let cluster = freed_cluster(fs, disk, b"K4STALE.BIN", b"K4STALE BIN", "K4");
+
+    lock(disk).arm(lba, 1, Fault::DropWrite);
+    let got = fs_mkdir(dir, b"K4SUB", ipc_buf).map(|(cap, _)| {
+        let _ = syscall::cap_delete(cap);
+    });
+    assert_fired(disk, "K4");
+    assert_eq!(
+        got,
+        Err(fs_errors::IO_ERROR),
+        "K4: a mkdir whose entry write was dropped"
+    );
+    assert_eq!(
+        lock(disk).fat_entry(cluster),
+        0,
+        "K4: the failed mkdir left its cluster allocated"
+    );
+    expect_missing(dir, b"K4SUB", "K4: directory after the failed mkdir");
+    let _ = syscall::cap_delete(dir);
+}
+
 // ── Case helpers ───────────────────────────────────────────────────────────
+
+/// Create `name` (8.3 entry `sfn`) in the root, write [`CONTENT`] to it and
+/// remove it; returns the cluster it held, which the next allocation takes.
+fn freed_cluster(fs: &OwnFatfs, disk: &SharedDisk, name: &[u8], sfn: &[u8; 11], case: &str) -> u16
+{
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let (holder, _) = fs_create(fs.root, name, ipc_buf)
+        .unwrap_or_else(|code| panic!("{case}: stale holder FS_CREATE: {code}"));
+    fs_write_inline(holder, 0, CONTENT, ipc_buf)
+        .unwrap_or_else(|code| panic!("{case}: stale holder FS_WRITE: {code}"));
+    let (root_lba, root_off) = lock(disk)
+        .find_root_sfn(sfn)
+        .unwrap_or_else(|| panic!("{case}: stale holder entry not on disk"));
+    let cluster = slot_cluster(disk, root_lba, root_off / 32);
+    fs_remove(fs.root, name, ipc_buf)
+        .unwrap_or_else(|code| panic!("{case}: stale holder FS_REMOVE: {code}"));
+    let _ = syscall::cap_delete(holder);
+    cluster
+}
 
 /// Whether `cap` still names a capability in this `CSpace`: one its
 /// deriver revoked does not.

@@ -36,7 +36,7 @@ const SHIFT_B: usize = 7;
 
 /// The byte at file offset `at` of the content shifted by `shift`: content A
 /// for 0 and content B for [`SHIFT_B`].
-fn content_byte(at: usize, shift: usize) -> u8
+pub(super) fn content_byte(at: usize, shift: usize) -> u8
 {
     u8::try_from(at.checked_add(shift).expect("fs_run_fill: content offset") % 251)
         .expect("a residue of 251 fits a byte")
@@ -263,7 +263,7 @@ fn close_all(fs: OwnFatfs, open: u64, caps: &[u64])
 /// Read the file through `FS_READ_MEMORY` from `from` while the offset is
 /// under `to`, checking each page against the content shifted by `shift`;
 /// returns the offset the scan ends at. `cookie` numbers the reads.
-fn scan(open: u64, from: usize, to: usize, shift: usize, cookie: &mut u64) -> usize
+pub(super) fn scan(open: u64, from: usize, to: usize, shift: usize, cookie: &mut u64) -> usize
 {
     let mut at = from;
     while at < to

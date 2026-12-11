@@ -829,4 +829,151 @@ mod tests
         );
         assert_eq!(next_link(FatType::Fat16, CLUSTERS, 2, 3), Ok(Some(3)));
     }
+
+    /// Slot `at` of a directory on the chain 2 -> 3, counting from cluster
+    /// 2's first slot.
+    fn chain_slot(at: usize) -> DirEntryLocation
+    {
+        let slots = SECTOR / 32;
+        DirEntryLocation {
+            sector_lba: DATA_START + u32::try_from(at / slots).unwrap(),
+            offset_in_sector: (at % slots) * 32,
+        }
+    }
+
+    /// A directory on the chain 2 -> 3: `live` entries A00.., `deleted`
+    /// deleted slots, the end-of-directory marker, and past it, to the
+    /// chain's end, live-looking entries Znn, bytes the specification
+    /// declares free that a reader would parse as entries.
+    fn dir_with_stale_slots(live: usize, deleted: usize) -> Volume
+    {
+        let mut vol = Volume::new(FatType::Fat32);
+        vol.chain(&[2, 3]);
+        let marker = live + deleted;
+        for at in 0..2 * SECTOR / 32
+        {
+            let mut raw = [0u8; 32];
+            let n = u8::try_from(at).unwrap();
+            if at < live
+            {
+                raw = short(&name(b'A', n), 0);
+            }
+            else if at < marker
+            {
+                raw = short(&name(b'D', n), 0);
+                raw[0] = 0xE5;
+            }
+            else if at > marker
+            {
+                raw = short(&name(b'Z', n), 0);
+            }
+            let loc = chain_slot(at);
+            vol.put(loc.sector_lba, loc.offset_in_sector / 32, raw);
+        }
+        vol
+    }
+
+    /// The names a listing of `vol`'s directory on cluster 2 shows, in
+    /// order.
+    fn listed_names(vol: &mut Volume) -> Vec<Vec<u8>>
+    {
+        let layout = vol.layout();
+        let mut names = Vec::new();
+        while let Some(entry) =
+            entry_at_index(&layout, Dir::Clustered(2), names.len() as u64, vol).unwrap()
+        {
+            let mut out = [0u8; 255];
+            let len = entry.write_display_name(&mut out, 255);
+            names.push(out[..len].to_vec());
+        }
+        names
+    }
+
+    /// An insert whose slot run crosses the end-of-directory marker, failed
+    /// at each of its slot writes in turn: the writes before the failed one
+    /// landed, and the failed one either did not or did (a device may take
+    /// a write it reports failed), so every prefix of the writes is a state
+    /// a reader can meet (services/fs/fat/docs/crash-safety.md § Write
+    /// ordering). Each prefix short of all of them lists the directory as it
+    /// was, and the whole insert lists the new entry after it, so no stale
+    /// slot past the old marker is ever read as an entry. The runs start at
+    /// the marker or at deleted slots before it, with one to three LFN
+    /// slots, inside one sector, across a sector and cluster end, and from
+    /// a marker that opens the second cluster.
+    #[test]
+    fn an_insert_across_the_end_marker_shows_no_stale_slot_at_any_failed_write()
+    {
+        let sfn = *b"INSERT~1   ";
+        let chksum = crate::lfn_checksum(&sfn);
+        for (live, deleted) in [(1, 0), (1, 2), (13, 2), (14, 1), (14, 2), (15, 0)]
+        {
+            for lfn in 1..=3usize
+            {
+                let long: Vec<u8> = (0..13 * lfn - 3)
+                    .map(|i| b"abcdefghijklmnopqrstuvwxyz"[i % 26])
+                    .collect();
+                let mut units = [0u16; crate::MAX_LFN_CHARS];
+                let unit_count = crate::encode_lfn(&long, &mut units).unwrap();
+                let units = &units[..unit_count];
+
+                let mut vol = dir_with_stale_slots(live, deleted);
+                let before = listed_names(&mut vol);
+                let mut scan = crate::FreeRunScan::new(lfn + 1);
+                let mut at = 0;
+                loop
+                {
+                    let loc = chain_slot(at);
+                    let byte = vol.sectors[loc.sector_lba as usize][loc.offset_in_sector];
+                    let first = if scan.past_end() { 0x00 } else { byte };
+                    if scan.step(first, loc)
+                    {
+                        break;
+                    }
+                    at += 1;
+                }
+                let run = scan.run().to_vec();
+                // A run that ends before the marker (deleted slots alone)
+                // needs no new marker.
+                let mut writes: Vec<_> = scan
+                    .end_marker()
+                    .map(|loc| (loc, [0u8; 32]))
+                    .into_iter()
+                    .collect();
+                for at in scan.write_order()
+                {
+                    let raw = if at < lfn
+                    {
+                        let seq = u8::try_from(lfn - at).unwrap();
+                        crate::pack_lfn_slot(seq, at == 0, chksum, units).unwrap()
+                    }
+                    else
+                    {
+                        short(&sfn, 7)
+                    };
+                    writes.push((run[at], raw));
+                }
+
+                for landed in 0..=writes.len()
+                {
+                    let mut vol = dir_with_stale_slots(live, deleted);
+                    for (loc, raw) in &writes[..landed]
+                    {
+                        vol.put(loc.sector_lba, loc.offset_in_sector / 32, *raw);
+                    }
+                    let mut expected = before.clone();
+                    if landed == writes.len()
+                    {
+                        expected.push(long.clone());
+                    }
+                    assert_eq!(
+                        listed_names(&mut vol),
+                        expected,
+                        "{live} live, {deleted} deleted, {lfn} LFN slots: {landed} of {} writes \
+                         landed",
+                        writes.len()
+                    );
+                }
+            }
+        }
+    }
 }

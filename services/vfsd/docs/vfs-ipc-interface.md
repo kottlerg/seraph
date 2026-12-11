@@ -63,7 +63,13 @@ partition cap.
 | 61 | `vfsd_labels::SWAP_AUTHORITY` | `GET_SWAP_PARTITION` | svcmgr's `vfsd.swap` |
 
 All requests use `SYS_IPC_CALL` (synchronous call/reply). Numeric
-labels live in `ipc::vfsd_labels` in `shared/ipc`.
+labels live in `ipc::vfsd_labels` in `shared/ipc`. A reply that hands the
+caller a cap (`MOUNT`'s root cap, `GET_SYSTEM_ROOT_CAP`'s system-root cap,
+`GET_SWAP_PARTITION`'s partition cap) moves a cap vfsd keeps no use for:
+when the reply is not delivered (the caller is gone, or its `CSpace` cannot
+take the cap), vfsd deletes the cap
+([`shared/ipc/src/serve.rs`](../../../shared/ipc/src/serve.rs),
+`Reply::set_or_delete_caps`).
 
 ---
 

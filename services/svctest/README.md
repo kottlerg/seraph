@@ -282,7 +282,8 @@ services/svctest/
         │                      #   a killed fs driver, its death's reason from a worker's exit
         ├── vfsd.rs            # `MOUNT` gate: deny, mounted-path and short-path rejections
         └── vfsd_caps.rs       # Caps a request on vfsd's namespace endpoint carries, deleted
-                               #   whatever its label, through a synthetic intermediate
+                               #   whatever its label, through a synthetic intermediate; the
+                               #   node caps of fall-through lookup replies not delivered
 ```
 
 Each module under `phases/` covers one surface and exports its `Phase` entries;
@@ -989,7 +990,10 @@ tears the mount down, `/data` falls through and is not found, and a fresh `MOUNT
 succeeds on the same disk. They mount `/data` again and set svctest's cwd to it before they end. The
 `vfsd_namespace_stray_caps` phase after them mounts the data partition over `/config/svcmgr/tests`
 in place of `/data`, sends requests carrying caps through vfsd's synthetic `/config`, and mounts
-`/data` again and sets the cwd to it before it ends. When a storage statement is staged
+`/data` again and sets the cwd to it before it ends. The `vfsd_undelivered_lookup_caps` phase
+spawns a child whose `CSpace` cannot take a cap, which makes more fall-through lookups on the system
+root than vfsd's `CSpace` has free slots, each reply failing its transfer, and then requires vfsd to
+answer svctest's own fall-through lookup with a node cap. When a storage statement is staged
 (`mkdisk --split-data`, which names the data partition on the disk at the second disk's slot for
 `/data`), the data role at any other path resolves on the boot disk, which carries none: the unmount
 phases mount nothing over `/config/svcmgr/tests`, the `vfsd_namespace_stray_caps` phase is skipped,

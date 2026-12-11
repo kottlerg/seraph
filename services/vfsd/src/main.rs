@@ -849,11 +849,13 @@ fn namespace_loop(rt: &'static VfsdRuntime) -> !
 /// caller's `word(0)` verbatim would launder authority because the
 /// receiving fs driver composes against the *destination cap's*
 /// badge (the fall-through cap, full rights), not the caller's. The
-/// reply travels back unchanged: any cap it surfaces is the upstream
-/// fs's freshly-minted node cap, handed to the original caller
-/// directly. vfsd performs no cap derivation here, so no per-lookup
-/// cap leak in vfsd's `CSpace`. A call that has not returned within
-/// [`FALLTHROUGH_TIMEOUT_MS`] is answered `NsError::IoError`; any other
+/// reply travels back unchanged: the node cap it carries, which the root
+/// fs minted for the caller, arrives in vfsd's `CSpace` and leaves with
+/// the reply ([`Reply::set_or_delete_caps`]), so a reply the caller cannot
+/// take (its `CSpace` full, or the caller gone, as when its own call timed
+/// out during the fall-through call) deletes the cap rather than leaving a
+/// slot of vfsd's `CSpace` taken per lookup. A call that has not returned
+/// within [`FALLTHROUGH_TIMEOUT_MS`] is answered `NsError::IoError`; any other
 /// failed call goes to normal dispatch, which answers `NotFound`.
 fn try_forward_lookup_fallthrough(
     rt: &'static VfsdRuntime,
@@ -934,7 +936,7 @@ fn try_forward_lookup_fallthrough(
     {
         return false;
     };
-    reply.set(answer);
+    reply.set_or_delete_caps(answer);
     true
 }
 
@@ -1258,7 +1260,10 @@ fn handle_get_swap_partition(ipc_buf: *mut u64, rt: &VfsdRuntime, reply: &mut Re
             IpcMessage::new(label)
         }
     };
-    reply.set(answer);
+    // The caller's cap is derived for it alone: vfsd keeps the grant it
+    // derives from, so a reply that is not delivered deletes the cap and the
+    // grant stays for the next hand-out to cut off.
+    reply.set_or_delete_caps(answer);
 }
 
 // ── MOUNT handler ──────────────────────────────────────────────────────────
@@ -1739,7 +1744,10 @@ fn handle_mount_request(recv: &IpcMessage, ipc_buf: *mut u64, rt: &VfsdRuntime, 
         after_root_mount(rt, ipc_buf);
     }
 
-    reply.set(answer);
+    // The caller's root cap is minted for it and kept by no one (the mount
+    // record keeps the driver's endpoint), so a reply that is not delivered
+    // deletes it.
+    reply.set_or_delete_caps(answer);
 }
 
 /// The path a `MOUNT` or `UNMOUNT` request names: `data[1]` bytes from

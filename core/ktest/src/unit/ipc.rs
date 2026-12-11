@@ -2181,6 +2181,91 @@ pub fn recv_try_once_empty(ctx: &TestContext) -> TestResult
     Ok(())
 }
 
+/// Stack of [`watched_recv_ends_at_peer_death`]'s peer.
+static mut WATCHED_PEER_STACK: ChildStack = ChildStack::ZERO;
+
+/// How long [`watched_recv_ends_at_peer_death`]'s peer waits before its exit,
+/// in ms: time for the harness to park in its receive first.
+const WATCHED_PEER_DELAY_MS: u64 = 20;
+
+/// The bound on [`watched_recv_ends_at_peer_death`]'s receive, in ms before
+/// scaling: far past the peer's delay, so that only a watch that never acts
+/// reaches it.
+const WATCHED_RECV_MS: u64 = 5000;
+
+/// The peer of [`watched_recv_ends_at_peer_death`]: exit after a delay,
+/// having made no call.
+extern "C" fn exit_without_call(_arg: u64) -> !
+{
+    thread_sleep(WATCHED_PEER_DELAY_MS).ok();
+    thread_exit()
+}
+
+/// A receive on an endpoint whose only Receive-right cap a `spawn::PeerWatch`
+/// holds ends, rather than waits, when the watched peer exits without calling:
+/// the bound the `ipc_round_trip` benchmark's harness relies on when its caller
+/// dies before its last call. It returns `NoReceiver` when it parked before
+/// the watch deleted the cap, as the peer's delay arranges, and
+/// `InvalidCapability` when a host that held the harness off past the delay
+/// let the delete come first. Its bound turns a watch that never acts into
+/// `WouldBlock`, not a hang.
+pub fn watched_recv_ends_at_peer_death(ctx: &TestContext) -> TestResult
+{
+    use syscall_abi::SyscallError;
+    let ep = cap_create_endpoint(ctx.memory_base)
+        .map_err(|_| "ipc::watched_recv_ends_at_peer_death: cap_create_endpoint failed")?;
+    let child = match crate::spawn::new_child(ctx)
+    {
+        Ok(child) => child,
+        Err(e) =>
+        {
+            cap_delete(ep).ok();
+            return Err(e);
+        }
+    };
+    let watch = match crate::spawn::PeerWatch::start(ctx, child.th, ep, None)
+    {
+        Ok(watch) => watch,
+        Err(e) =>
+        {
+            cap_delete(ep).ok();
+            return Err(e);
+        }
+    };
+    // From here the watch owns `ep`, and its drop deletes it on every path.
+    // SAFETY: `WATCHED_PEER_STACK` is a static stack, reached only through
+    // `addr_of!`.
+    let stack = unsafe { ChildStack::top(core::ptr::addr_of!(WATCHED_PEER_STACK)) };
+    // SAFETY: `WATCHED_PEER_STACK` is this test's own stack, on which no other
+    // live thread runs; `child`'s drop ends the peer before the test returns.
+    unsafe { crate::spawn::configure_and_start(&child, exit_without_call, stack, 0) }?;
+    let received = syscall::raw_ipc_recv_timeout(ep, crate::scaled_bound(WATCHED_RECV_MS));
+    let finished = watch.finish();
+    drop(child);
+    match received
+    {
+        Err(e) if e == SyscallError::NoReceiver as i64 =>
+        {}
+        Err(e) if e == SyscallError::InvalidCapability as i64 =>
+        {}
+        Err(e) if e == SyscallError::WouldBlock as i64 =>
+        {
+            return Err(
+                "ipc::watched_recv_ends_at_peer_death: the receive waited out its bound after the \
+                 peer's death",
+            );
+        }
+        _ =>
+        {
+            return Err(
+                "ipc::watched_recv_ends_at_peer_death: the receive did not end with NoReceiver or \
+                 InvalidCapability",
+            );
+        }
+    }
+    finished
+}
+
 /// `raw_ipc_recv_timeout` with a 50 ms bound and no caller returns
 /// `WouldBlock` once the bound has elapsed.
 pub fn recv_timeout_expires(ctx: &TestContext) -> TestResult

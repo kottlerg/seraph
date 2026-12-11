@@ -33,13 +33,13 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use syscall::{
     aspace_release, cap_create_aspace, cap_create_cspace, cap_create_endpoint,
     cap_create_notification, cap_create_thread, cap_delete, cap_derive, cap_info_thread_placement,
-    event_queue_create, mem_map, mem_unmap, thread_configure, thread_set_affinity, thread_sleep,
-    thread_start, thread_yield, wait_set_create,
+    event_queue_create, mem_map, mem_unmap, thread_configure, thread_set_affinity, thread_start,
+    thread_yield, wait_set_create,
 };
 use syscall_abi::{
     MAP_WRITABLE, RIGHTS_ALL, RIGHTS_EP_RECEIVE, SYS_EVENT_RECV, SYS_IPC_CALL, SYS_IPC_RECV,
-    SYS_NOTIFICATION_WAIT, SYS_THREAD_EXIT, SYS_WAIT_SET_WAIT, THREAD_PLACEMENT_REMOTE_WAKES,
-    ipc_call_count_arg,
+    SYS_NOTIFICATION_WAIT, SYS_THREAD_EXIT, SYS_WAIT_SET_WAIT, THREAD_PLACEMENT_CPU,
+    THREAD_PLACEMENT_REMOTE_WAKES, ipc_call_count_arg,
 };
 
 use super::teardown_windows::{Owned, delete_bracketed, run};
@@ -93,9 +93,8 @@ const HOST_DATA_VA: u64 = 0x3E_7300_0000;
 const STACK: u64 = STUB_VA + 0x800;
 /// Words of one record: the syscall number, six arguments and the result.
 const RECORD_WORDS: u64 = 8;
-/// Milliseconds the waiters are given to park after the last start.
-const SETTLE_MS: u64 = 10;
-/// Poll bound for the waiters' exits, applied through [`crate::scaled_polls`].
+/// Poll bound for the waiters' exits and the sentinel's, applied through
+/// [`crate::scaled_polls`].
 const MAX_POLLS: u32 = 2000;
 /// Label of the callers' messages.
 const CALL_LABEL: u64 = 0x4C57;
@@ -207,6 +206,8 @@ struct Case
     line: &'static str,
     /// The error of a worker delete that failed.
     delete_failed: &'static str,
+    /// The error of a waiter that did not exit within the bound.
+    not_exited: &'static str,
     /// The error of a waiter that was not woken exactly once.
     not_woken: &'static str,
 }
@@ -287,7 +288,8 @@ impl Waiters
     }
 
     /// Start [`WAITERS`] threads one by one, each pinned to `latency::waiter_cpu()`
-    /// and given a yield to park, then let them settle.
+    /// and given a yield to park, then wait until they have parked
+    /// ([`Waiters::await_parked`]).
     fn park(&mut self, ctx: &TestContext) -> TestResult
     {
         for _ in 0..WAITERS
@@ -304,7 +306,33 @@ impl Waiters
             thread_start(thread).map_err(|_| "locked_windows: start a waiter failed")?;
             thread_yield().ok();
         }
-        thread_sleep(SETTLE_MS).ok();
+        self.await_parked(ctx)
+    }
+
+    /// Wait until every waiter has parked and switched out: a sentinel thread
+    /// of the space, pinned to the waiters' CPU and started after the last of
+    /// them, enters the program at record 1 and exits. That CPU's fair queue is
+    /// one FIFO, and a waiter's blocking syscall runs to its park with
+    /// interrupts masked, so the sentinel runs only once each waiter queued
+    /// ahead of it has parked and dropped its pin on the source
+    /// (core/kernel/docs/scheduler.md § Scheduling Classes). A waiter that a tick
+    /// preempts before its syscall queues behind the sentinel and parks next.
+    fn await_parked(&self, ctx: &TestContext) -> TestResult
+    {
+        let sentinel = Owned(
+            cap_create_thread(ctx.memory_base, self.space, ctx.cspace_cap, 0, 0)
+                .map_err(|_| "locked_windows: create the sentinel failed")?,
+        );
+        let exit_record = DATA_VA.wrapping_add(RECORD_WORDS.wrapping_mul(8));
+        // SAFETY: the thread is bound to the space this test created, not
+        // ktest's own, so its entry state touches nothing ktest runs on.
+        unsafe { thread_configure(sentinel.0, STUB_VA, STACK, exit_record) }
+            .map_err(|_| "locked_windows: configure the sentinel failed")?;
+        thread_set_affinity(sentinel.0, latency::waiter_cpu())
+            .map_err(|_| "locked_windows: pin the sentinel failed")?;
+        thread_start(sentinel.0).map_err(|_| "locked_windows: start the sentinel failed")?;
+        crate::spawn::wait_until_exited(sentinel.0, crate::scaled_polls(MAX_POLLS))
+            .map_err(|_| "locked_windows: the sentinel did not exit")?;
         Ok(())
     }
 
@@ -319,22 +347,49 @@ impl Waiters
     }
 
     /// Require every waiter to have exited and to have been woken exactly
-    /// once since [`Waiters::snapshot`]; `why` is the error otherwise.
-    fn check_woken_once(&self, why: &'static str) -> TestResult
+    /// once since [`Waiters::snapshot`]. A waiter that does not exit within
+    /// the bound fails the case with `case.not_exited`, and a remote-wake
+    /// count that moved by other than one with `case.not_woken`, each logged
+    /// first with the values read: the first such waiter's index, its count's
+    /// move and CPU, how many waiters were not woken and how many were woken
+    /// more than once, and the worker's CPU.
+    fn check_woken_once(&self, case: &Case) -> TestResult
     {
-        for thread in self.threads.iter()
+        for (index, thread) in self.threads.iter().enumerate()
         {
-            crate::spawn::wait_until_exited(thread, crate::scaled_polls(MAX_POLLS))
-                .map_err(|_| why)?;
-        }
-        for (count, thread) in BEFORE.iter().zip(self.threads.iter())
-        {
-            if remote_wakes(thread)?.wrapping_sub(count.load(Ordering::Relaxed)) != 1
+            if crate::spawn::wait_until_exited(thread, crate::scaled_polls(MAX_POLLS)).is_err()
             {
-                return Err(why);
+                crate::log_args(format_args!("{} waiter={index}", case.not_exited));
+                return Err(case.not_exited);
             }
         }
-        Ok(())
+        let mut first_off = None;
+        let (mut unwoken, mut rewoken) = (0usize, 0usize);
+        for (index, (count, thread)) in BEFORE.iter().zip(self.threads.iter()).enumerate()
+        {
+            let moved = remote_wakes(thread)?.wrapping_sub(count.load(Ordering::Relaxed));
+            match moved
+            {
+                1 => continue,
+                0 => unwoken = unwoken.saturating_add(1),
+                _ => rewoken = rewoken.saturating_add(1),
+            }
+            first_off.get_or_insert((index, thread, moved));
+        }
+        let Some((index, thread, moved)) = first_off
+        else
+        {
+            return Ok(());
+        };
+        let cpu = cap_info_thread_placement(thread, THREAD_PLACEMENT_CPU)
+            .map_err(|_| "locked_windows: cap_info(THREAD_PLACEMENT) failed")?;
+        crate::log_args(format_args!(
+            "{} waiter={index} remote_wakes_moved={moved} unwoken={unwoken} rewoken={rewoken} \
+             waiter_cpu={cpu} worker_cpu={}",
+            case.not_woken,
+            latency::WORKER_CPU
+        ));
+        Err(case.not_woken)
     }
 }
 
@@ -413,7 +468,7 @@ fn drain_once(
         || Ok(remote_wakes(last)? != last_before.load(Ordering::Relaxed)),
         case.delete_failed,
     )?;
-    waiters.check_woken_once(case.not_woken)?;
+    waiters.check_woken_once(case)?;
     Ok(m)
 }
 
@@ -448,6 +503,7 @@ pub fn notification_drain_takes_interrupts(ctx: &TestContext) -> TestResult
     let case = Case {
         line: "locked_windows call=notification_drain",
         delete_failed: "locked_windows::notification_drain: the worker's delete failed",
+        not_exited: "locked_windows::notification_drain: a waiter did not exit",
         not_woken: "locked_windows::notification_drain: a waiter was not woken once",
     };
     drain_case(ctx, &case, make)
@@ -470,6 +526,7 @@ pub fn event_queue_drain_takes_interrupts(ctx: &TestContext) -> TestResult
     let case = Case {
         line: "locked_windows call=event_queue_drain",
         delete_failed: "locked_windows::event_queue_drain: the worker's delete failed",
+        not_exited: "locked_windows::event_queue_drain: a waiter did not exit",
         not_woken: "locked_windows::event_queue_drain: a waiter was not woken once",
     };
     drain_case(ctx, &case, make)
@@ -492,6 +549,7 @@ pub fn wait_set_drain_takes_interrupts(ctx: &TestContext) -> TestResult
     let case = Case {
         line: "locked_windows call=wait_set_drain",
         delete_failed: "locked_windows::wait_set_drain: the worker's delete failed",
+        not_exited: "locked_windows::wait_set_drain: a waiter did not exit",
         not_woken: "locked_windows::wait_set_drain: a waiter was not woken once",
     };
     drain_case(ctx, &case, make)
@@ -519,6 +577,7 @@ pub fn endpoint_receivers_drain_takes_interrupts(ctx: &TestContext) -> TestResul
     let case = Case {
         line: "locked_windows call=endpoint_receivers_drain",
         delete_failed: "locked_windows::endpoint_receivers_drain: the worker's delete failed",
+        not_exited: "locked_windows::endpoint_receivers_drain: a waiter did not exit",
         not_woken: "locked_windows::endpoint_receivers_drain: a waiter was not woken once",
     };
     drain_case(ctx, &case, make)
@@ -562,6 +621,7 @@ pub fn endpoint_callers_drain_takes_interrupts(ctx: &TestContext) -> TestResult
     let case = Case {
         line: "locked_windows call=endpoint_callers_drain",
         delete_failed: "locked_windows::endpoint_callers_drain: the worker's delete failed",
+        not_exited: "locked_windows::endpoint_callers_drain: a waiter did not exit",
         not_woken: "locked_windows::endpoint_callers_drain: a waiter was not woken once",
     };
     drain_case(ctx, &case, make)

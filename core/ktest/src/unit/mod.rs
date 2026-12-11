@@ -866,6 +866,10 @@ pub fn run_all(ctx: &TestContext)
     run_test!("ipc::recv_try_once_empty", ipc::recv_try_once_empty(ctx));
     run_test!("ipc::recv_timeout_expires", ipc::recv_timeout_expires(ctx));
     run_test!(
+        "ipc::watched_recv_ends_at_peer_death",
+        ipc::watched_recv_ends_at_peer_death(ctx)
+    );
+    run_test!(
         "ipc::recv_try_once_takes_queued_caller",
         ipc::recv_try_once_takes_queued_caller(ctx)
     );

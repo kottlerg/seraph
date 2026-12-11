@@ -24,8 +24,11 @@ devmgr's responsibilities are:
   to acpid (below). When neither yields an ECAM, devmgr on RISC-V falls back to
   the QEMU `virt` platform-default ECAM window (`platform_default_ecam`:
   `0x3000_0000`, 256 MiB, buses 0..=255); on x86-64 the boot halts. devmgr
-  derives per-device interrupt lines from PCI configuration space; resolving
-  interrupt routing and power domains from firmware tables is design intent;
+  takes each function's interrupt line from its Interrupt Line register, else
+  from the arch `INTx` fallback (on riscv64 the firmware's static `_PRT` or
+  `interrupt-map` routes, on x86-64 the `_PRT` acpid pushes; see
+  [`docs/pci-enumeration.md`](pci-enumeration.md) § Per-Device Capability
+  Creation); resolving power domains from firmware tables is design intent;
   not yet implemented.
 - **Enumerate PCI devices** — for each ECAM window, reserve VA, map the
   window via `std::os::seraph::mmio_map_funded`, which funds the AS's

@@ -19,8 +19,10 @@
 # it hands /programs/log. See docs/testing.md § Per-program tester protocol.
 #
 # Recipe lives under /config/svcmgr/tests/, which svcmgr does NOT scan.
-# To enable in a boot, copy this file into /config/svcmgr/services/
-# between `cargo xtask build` and `cargo xtask run`. See docs/testing.md.
+# To enable in a boot, after `cargo xtask build` copy this file into
+# sysroot/config/svcmgr/services/, remove terminal.svc there, run
+# `cargo xtask mkdisk --repack-only`, then `cargo xtask run --crash-reports
+# none`. docs/testing.md § Gating gives the staging.
 binary    = /tests/usertest
 priority  = 10
 sched_max = 10

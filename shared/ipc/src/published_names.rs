@@ -125,8 +125,9 @@ pub const ACPID_DENY: &[u8] = b"acpid.deny";
 
 /// SEND on vfsd's service endpoint badged
 /// `vfsd_labels::MOUNT_AUTHORITY` alone: the `MOUNT` surface, without
-/// `GET_SYSTEM_ROOT_CAP`. Seed-only and seeded only by svctest, whose
-/// vfsd phases drive `MOUNT`'s rejection paths.
+/// `GET_SYSTEM_ROOT_CAP`. Seed-only, seeded by svctest, whose vfsd phases
+/// drive `MOUNT`'s rejection paths, and by the hotplug-check disk fixture's
+/// recipe, whose fixture mounts the hot-added disk's data partition through it.
 pub const VFSD_MOUNT: &[u8] = b"vfsd.mount";
 
 /// SEND on vfsd's service endpoint badged `vfsd_labels::DENY_BADGE`,

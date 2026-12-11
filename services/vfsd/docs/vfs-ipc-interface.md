@@ -52,8 +52,8 @@ one carrying `SWAP_AUTHORITY` alone, published seed-only as `vfsd.swap`.
 svctest seeds `vfsd.mount` and `vfsd.deny`, to drive `MOUNT`'s and
 `UNMOUNT`'s refusal and rejection paths and to unmount and remount the
 data partition; the `hotplug-check` disk fixture's recipe also seeds
-`vfsd.mount`, to mount the hot-added disk's data partition. `vfsd.swap` is swapd's, and svctest's recipe
-seeds it too, to drive only the stale-version refusal of `GET_SWAP_PARTITION`
+`vfsd.mount`, to mount the hot-added disk's data partition. `vfsd.swap` is swapd's, and
+svctest's recipe seeds it too, to drive only the stale-version refusal of `GET_SWAP_PARTITION`
 (`LABEL_VERSION_MISMATCH`), which hands nothing out; a hand-out to svctest would revoke swapd's
 partition cap.
 

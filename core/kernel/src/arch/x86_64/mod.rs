@@ -72,12 +72,15 @@ pub use gdt::{IOPB_PART_BYTES, IOPB_PARTS, ThreadIopb};
 /// Forward a call the `SYS_SBI_CALL` kernel floor admits — unsupported on
 /// x86-64.
 ///
-/// x86-64 has no SBI firmware interface, so this always fails. Unreachable in
-/// practice: `syscall::sbi::sys_sbi_call` gates on [`HAS_SBI`] before calling.
+/// x86-64 has no SBI firmware interface, so this always fails, with the SBI
+/// error `SBI_ERR_NOT_SUPPORTED` (-2). Unreachable in practice:
+/// `syscall::sbi::sys_sbi_call` gates on [`HAS_SBI`] before calling.
 #[cfg(not(test))]
-pub fn sbi_forward(_call: crate::syscall::sbi::SanctionedSbiCall) -> Result<u64, ()>
+pub fn sbi_forward(_call: crate::syscall::sbi::SanctionedSbiCall) -> Result<u64, i64>
 {
-    Err(())
+    /// SBI error code: the extension or function is not implemented.
+    const SBI_ERR_NOT_SUPPORTED: i64 = -2;
+    Err(SBI_ERR_NOT_SUPPORTED)
 }
 
 /// Allocate the x86-64 per-CPU tables (per-AP GDT/TSS, AP IST stacks, the NMI-backtrace

@@ -76,11 +76,12 @@ const _: () = assert!(
 /// port-binding table).
 pub use gdt::{IOPB_PART_BYTES, IOPB_PARTS, ThreadIopb};
 
-/// Forward a call the `SYS_SBI_CALL` kernel floor admits to M-mode firmware,
-/// mapping any SBI error to a generic failure. Cap-rights enforcement happens in
-/// the neutral `syscall::sbi` handler before this is reached.
+/// Forward a call the `SYS_SBI_CALL` kernel floor admits to M-mode firmware:
+/// `Ok(sbiret.value)` when the firmware succeeds, `Err(sbiret.error)` when it
+/// returns an SBI error. Cap-rights enforcement happens in the neutral
+/// `syscall::sbi` handler before this is reached.
 #[cfg(not(test))]
-pub fn sbi_forward(call: crate::syscall::sbi::SanctionedSbiCall) -> Result<u64, ()>
+pub fn sbi_forward(call: crate::syscall::sbi::SanctionedSbiCall) -> Result<u64, i64>
 {
     let [a0, a1, a2] = call.args();
     // SAFETY: `call` comes from `syscall::sbi::sbi_floor`, its only
@@ -95,7 +96,7 @@ pub fn sbi_forward(call: crate::syscall::sbi::SanctionedSbiCall) -> Result<u64, 
     let ret = unsafe { sbi::sbi_call(call.extension(), call.function(), a0, a1, a2) };
     if ret.error != 0
     {
-        return Err(());
+        return Err(ret.error);
     }
     Ok(ret.value)
 }

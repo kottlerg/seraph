@@ -24,9 +24,11 @@
 //!   forwards 0)
 //!
 //! # Returns
-//! On success: the SBI return value (`sbiret.value`). A non-zero SBI error is
-//! reported as `SyscallError::NotSupported`; no secondary return register is
-//! written. See core/kernel/docs/syscalls.md § `SYS_SBI_CALL` (44).
+//! A call the kernel forwards returns a status in the primary register and
+//! the firmware's word in the secondary (`syscall::sbi_call_return_words`):
+//! `SBI_CALL_DONE` with `sbiret.value`, or `SBI_CALL_FIRMWARE_ERROR` with
+//! `sbiret.error`. A call the kernel refuses returns its `SyscallError`. See
+//! core/kernel/docs/syscalls.md § `SYS_SBI_CALL` (44).
 
 #[cfg(not(test))]
 use super::UserFrame;
@@ -192,8 +194,11 @@ pub fn sys_sbi_call(tf: UserFrame) -> Result<u64, SyscallError>
     // SAFETY: cspace from current TCB; lookup_cap validates tag and rights.
     let _slot = unsafe { super::lookup_cap(cspace, sbi_cap_idx, call.right()) }?;
 
-    // Forward the SBI call to firmware; SBI errors map to NotSupported.
-    crate::arch::current::sbi_forward(call).map_err(|()| SyscallError::NotSupported)
+    // The firmware's word goes in the secondary register and a status in the
+    // primary, so that no value the firmware returns reads as a SyscallError.
+    let (status, word) = syscall::sbi_call_return_words(crate::arch::current::sbi_forward(call));
+    tf.set_ipc_return(status, word);
+    Ok(status)
 }
 
 /// Test stub.

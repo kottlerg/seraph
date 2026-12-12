@@ -113,7 +113,7 @@ mod arch;
 use arch::current::{
     syscall_ipc_call, syscall_ipc_recv, syscall_ipc_reply, syscall_ipc_reply_recv, syscall2,
     syscall2_ret3, syscall3, syscall3_continued, syscall4, syscall4_any, syscall4_continued,
-    syscall5, syscall5_continued, syscall5_ret2, syscall6, syscall6_continued,
+    syscall5, syscall5_continued, syscall5_ret2, syscall6_continued, syscall6_ret2,
 };
 
 /// Issue syscall `nr` with three argument registers exactly as given, bypassing
@@ -4240,15 +4240,18 @@ fn pmu_bind_raw(pmu_cap: u64, thread_cap: u64, on: u64) -> Result<(), i64>
 /// - `function`: SBI function ID
 /// - `a0`–`a2`: SBI arguments
 ///
-/// Returns the SBI return value on success.
+/// Returns `Ok` with the firmware's result when the kernel forwards the call:
+/// `Ok(value)` with `sbiret.value`, at full width, when the firmware succeeds,
+/// and `Err(code)` with `sbiret.error`, an SBI error code (`-2` for
+/// `SBI_ERR_NOT_SUPPORTED`), when it refuses the call
+/// (`syscall_abi::sbi_call_result`).
 ///
 /// # Errors
-/// Returns a negative `i64` error code if the kernel rejects the call:
-/// `InvalidArgument` if the kernel floor does not admit the extension, function
-/// and argument values, `InsufficientRights` if `sbi_cap` lacks the right of
-/// the call's extension (e.g.
-/// `RIGHTS_SBI_RESET` for SRST), `InvalidCapability` for a bad handle, or
-/// `NotSupported` on x86-64 or if SBI firmware itself returns an error.
+/// Returns `Err` with a negative `i64` `SyscallError` code when the kernel
+/// refuses the call: `InvalidArgument` if the kernel floor does not admit the
+/// extension, function and argument values, `InsufficientRights` if `sbi_cap`
+/// lacks the right of the call's extension (e.g. `RIGHTS_SBI_RESET` for SRST),
+/// `InvalidCapability` for a bad handle, or `NotSupported` on x86-64.
 #[inline]
 pub fn sbi_call(
     sbi_cap: u64,
@@ -4257,18 +4260,14 @@ pub fn sbi_call(
     a0: u64,
     a1: u64,
     a2: u64,
-) -> Result<u64, i64>
+) -> Result<Result<u64, i64>, i64>
 {
-    // SAFETY: syscall6 issues raw syscall instruction; all arguments are plain u64 values.
-    let ret = unsafe { syscall6(SYS_SBI_CALL, sbi_cap, extension, function, a0, a1, a2) };
-    if ret < 0
-    {
-        Err(ret)
-    }
-    else
-    {
-        Ok(ret.cast_unsigned())
-    }
+    // SAFETY: syscall6_ret2 issues the raw syscall; all arguments are plain u64
+    // values, and the kernel writes the firmware's word to the secondary return
+    // register.
+    let (ret, word) =
+        unsafe { syscall6_ret2(SYS_SBI_CALL, sbi_cap, extension, function, a0, a1, a2) };
+    syscall_abi::sbi_call_result(ret, word)
 }
 
 /// Sleep the calling thread for `ms` milliseconds.

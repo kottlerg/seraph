@@ -468,7 +468,7 @@ pub unsafe fn syscall_ipc_reply_recv(
     (ret, label, badge, counts, [m0, m1, m2, m3, m4, m5])
 }
 
-/// Issue a syscall with 6 arguments. Returns the primary return value.
+/// Issue a syscall with 6 arguments. Returns (primary, secondary).
 ///
 /// # Safety
 ///
@@ -480,12 +480,22 @@ pub unsafe fn syscall_ipc_reply_recv(
               is reinterpreted as an i64 register value with its bit pattern preserved"
 )]
 #[inline(always)]
-pub unsafe fn syscall6(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64
+pub unsafe fn syscall6_ret2(
+    nr: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+) -> (i64, u64)
 {
     let ret: i64;
+    let secondary: u64;
     let a0 = a0 as i64;
     // SAFETY: inline asm issues ecall instruction per RISC-V ABI; syscall number in a7,
-    // args in a0-a5; no caller-saved registers clobbered beyond return.
+    // args in a0-a5; reads the secondary return from a1 (inout); no other register is
+    // clobbered.
     // The kernel may read or write user memory that pointer arguments or the registered
     // IPC buffer name, and may change the caller's mappings, so `nomem`/`readonly` are
     // deliberately omitted; `nostack` holds because the asm itself does not use the Rust
@@ -494,7 +504,7 @@ pub unsafe fn syscall6(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
         core::arch::asm!(
             "ecall",
             inout("a0") a0 => ret,
-            in("a1") a1,
+            inout("a1") a1 => secondary,
             in("a2") a2,
             in("a3") a3,
             in("a4") a4,
@@ -503,7 +513,7 @@ pub unsafe fn syscall6(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
             options(nostack),
         );
     }
-    ret
+    (ret, secondary)
 }
 
 /// Issue a syscall with 3 arguments that the kernel may continue
@@ -624,7 +634,7 @@ pub unsafe fn syscall5_continued(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4
 /// (`core/kernel/docs/syscalls.md` § Continued Syscalls), and return the
 /// primary return value. A continued call returns to user mode at the syscall
 /// instruction with its argument registers rewritten to the rest of the call,
-/// so every argument register is declared clobbered, unlike [`syscall6`]'s.
+/// so every argument register is declared clobbered, unlike [`syscall6_ret2`]'s.
 ///
 /// # Safety
 ///
@@ -650,7 +660,7 @@ pub unsafe fn syscall6_continued(
     let a0 = a0 as i64;
     // SAFETY: inline asm issues ecall instruction per RISC-V ABI; syscall number in a7,
     // args in a0-a5, each declared clobbered because a continued call rewrites it.
-    // `nomem` is omitted as in `syscall6`; `nostack` holds because the asm itself does
+    // `nomem` is omitted as in `syscall6_ret2`; `nostack` holds because the asm itself does
     // not use the Rust stack.
     unsafe {
         core::arch::asm!(

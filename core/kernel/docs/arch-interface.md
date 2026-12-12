@@ -1431,12 +1431,13 @@ pub struct ThreadIopb { pub parts: [*mut [u8; IOPB_PART_BYTES]; IOPB_PARTS], pub
 pub const IOPB_PART_BYTES: usize;
 pub const IOPB_PARTS: usize;
 
-/// Forward a call the `SYS_SBI_CALL` kernel floor admits to firmware, mapping
-/// SBI errors to `Err(())` (and always `Err(())` on x86-64, which has no SBI).
-/// Called only by the neutral `syscall::sbi` handler. `SanctionedSbiCall` is
+/// Forward a call the `SYS_SBI_CALL` kernel floor admits to firmware:
+/// `Ok(sbiret.value)` on success, `Err(sbiret.error)` on an SBI error (and
+/// always `Err(SBI_ERR_NOT_SUPPORTED)` on x86-64, which has no SBI). Called
+/// only by the neutral `syscall::sbi` handler. `SanctionedSbiCall` is
 /// constructed only by `syscall::sbi::sbi_floor`, so the call is one of the
 /// floor's rows.
-pub fn sbi_forward(call: syscall::sbi::SanctionedSbiCall) -> Result<u64, ()>;
+pub fn sbi_forward(call: syscall::sbi::SanctionedSbiCall) -> Result<u64, i64>;
 
 /// Allocate architecture-specific per-CPU tables during SMP bring-up: x86-64
 /// per-AP GDT/TSS, AP IST stacks, and NMI-backtrace storage; RISC-V each CPU's

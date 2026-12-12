@@ -308,6 +308,10 @@ pub fn run_unit(ctx: &TestContext)
         sbi_call::get_spec_version(ctx)
     );
     crate::run_test!(
+        "hw::sbi_call_probe_and_machine_ids",
+        sbi_call::probe_and_machine_ids(ctx)
+    );
+    crate::run_test!(
         "hw::fp_refused_instruction_faults",
         fp_refusal::refused_instruction_faults(ctx)
     );

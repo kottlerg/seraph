@@ -1105,8 +1105,7 @@ pub enum SyscallError
     /// No memory available to satisfy the request.
     OutOfMemory = -8,
     /// The operation is not supported: on this object type, on this
-    /// architecture, or (for a diagnostic query) in this boot; or the firmware
-    /// returned an error (`SYS_SBI_CALL`).
+    /// architecture, or (for a diagnostic query) in this boot.
     NotSupported = -9,
     /// The capability rights bitmask violates the W^X constraint.
     WxViolation = -10,
@@ -1722,6 +1721,55 @@ pub const RIGHTS_SBI_BASE: u64 = 1 << 3;
 // Bits 4 and 5 are reserved: `SYS_SBI_CALL` never forwards the SBI Debug Console
 // (DBCN) or Performance Monitoring Unit (PMU) extension, and no other extension's
 // right takes either bit (docs/capability-model.md § `SbiControl`).
+
+// SYS_SBI_CALL return registers ──
+
+/// [`SYS_SBI_CALL`] primary return: the kernel forwarded the call and the
+/// firmware succeeded; the secondary return register holds `sbiret.value`.
+pub const SBI_CALL_DONE: u64 = 0;
+
+/// [`SYS_SBI_CALL`] primary return: the kernel forwarded the call and the
+/// firmware refused it; the secondary return register holds `sbiret.error`, an
+/// SBI error code, as its two's-complement bits.
+pub const SBI_CALL_FIRMWARE_ERROR: u64 = 1;
+
+/// The [`SYS_SBI_CALL`] return registers `(primary, secondary)` of a call the
+/// kernel forwarded, whose firmware result is `firmware`: `Ok(sbiret.value)` or
+/// `Err(sbiret.error)`. The primary is a status, never the firmware's word, so
+/// no value the firmware returns reads as a `SyscallError`; [`sbi_call_result`]
+/// reads the pair back.
+#[must_use]
+pub const fn sbi_call_return_words(firmware: Result<u64, i64>) -> (u64, u64)
+{
+    match firmware
+    {
+        Ok(value) => (SBI_CALL_DONE, value),
+        Err(error) => (SBI_CALL_FIRMWARE_ERROR, error.cast_unsigned()),
+    }
+}
+
+/// The result of a [`SYS_SBI_CALL`] from its return registers: `Ok` with the
+/// firmware's result when the kernel forwarded the call, `Ok(sbiret.value)` for
+/// [`SBI_CALL_DONE`] and `Err(sbiret.error)` for any other non-negative status.
+///
+/// # Errors
+/// `Err` with the kernel's `SyscallError` code when `primary` is negative: the
+/// kernel refused the call, and `secondary` holds no firmware word.
+pub const fn sbi_call_result(primary: i64, secondary: u64) -> Result<Result<u64, i64>, i64>
+{
+    if primary < 0
+    {
+        Err(primary)
+    }
+    else if primary.cast_unsigned() == SBI_CALL_DONE
+    {
+        Ok(Ok(secondary))
+    }
+    else
+    {
+        Ok(Err(secondary.cast_signed()))
+    }
+}
 
 // EntropyControl ──
 
@@ -2956,5 +3004,50 @@ mod tests
         let mut bad = buf;
         bad[16..24].copy_from_slice(&(((KLOG_LINE_MAX as u64) + 1) << 16).to_le_bytes());
         assert_eq!(kernel_log_records(&bad[..off]).count(), 0);
+    }
+
+    // Defect guarded: a firmware value with its most significant bit set (a
+    // commercial core's `marchid`), or any value in the error codes' range,
+    // read back as a kernel refusal, or a firmware error code read back as a
+    // value or as the kernel's error.
+    #[test]
+    fn sbi_call_firmware_result_round_trips_at_full_width()
+    {
+        for firmware in [
+            Ok(0),
+            Ok(0x8000_0000_0000_0001),
+            Ok((SyscallError::NotSupported as i64).cast_unsigned()),
+            Ok(u64::MAX),
+            Err(-2),
+            Err(i64::MIN),
+            Err(i64::MAX),
+        ]
+        {
+            let (primary, secondary) = sbi_call_return_words(firmware);
+            assert_eq!(
+                sbi_call_result(primary.cast_signed(), secondary),
+                Ok(firmware),
+                "{firmware:?}"
+            );
+        }
+    }
+
+    // Defect guarded: a kernel refusal read as a forwarded call, so a caller
+    // takes the stale secondary register for the firmware's value.
+    #[test]
+    fn sbi_call_kernel_refusal_reads_as_the_kernels_error()
+    {
+        for error in [
+            SyscallError::InvalidArgument,
+            SyscallError::InvalidCapability,
+            SyscallError::InsufficientRights,
+            SyscallError::NotSupported,
+        ]
+        {
+            assert_eq!(
+                sbi_call_result(error as i64, 0x8000_0000_0000_0001),
+                Err(error as i64)
+            );
+        }
     }
 }

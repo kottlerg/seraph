@@ -9,8 +9,8 @@
 //! This is the only file in this crate permitted to contain
 //! `#[cfg(target_arch)]` guards (`docs/coding-standards.md` § C. Architecture
 //! Invariants). Every architecture defines the same wrappers: `syscall2` to
-//! `syscall6` (primary return only), `syscall5_ret2`, `syscall2_ret3`, the IPC
-//! wrappers `syscall_ipc_call`, `syscall_ipc_recv`, `syscall_ipc_reply` and
+//! `syscall5` (primary return only), `syscall5_ret2`, `syscall6_ret2`,
+//! `syscall2_ret3`, the IPC wrappers `syscall_ipc_call`, `syscall_ipc_recv`, `syscall_ipc_reply` and
 //! `syscall_ipc_reply_recv` (which carry the message registers MR0..MR5), and
 //! `syscall4_any` (every register the kernel can write declared clobbered,
 //! behind the untyped `raw_syscall3` and `raw_syscall4`), and
@@ -26,8 +26,8 @@
 //! syscall (`SYS_MEM_MAP`, `SYS_MEM_UNMAP`, `SYS_MEM_PROTECT`, `SYS_MMIO_MAP`,
 //! `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE`, `SYS_MEMORY_COPY`), whose
 //! continuation rewrites its argument registers, goes only through a
-//! `*_continued` wrapper or `syscall4_any`; `syscall2` to `syscall6` declare their argument
-//! registers input only and must not issue it. Beyond that, the call's effects
+//! `*_continued` wrapper or `syscall4_any`; every other wrapper keeps an argument register
+//! it does not return a value in as an input only, and must not issue it. Beyond that, the call's effects
 //! on memory must leave every live Rust object intact:
 //!
 //! - a pointer argument must be valid for the access the call's contract specifies;

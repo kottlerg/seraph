@@ -381,8 +381,7 @@ pub enum SyscallError
     /// No memory available to satisfy the request.
     OutOfMemory = -8,
     /// The operation is not supported: on this object type, on this
-    /// architecture, or (for a diagnostic query) in this boot; or the firmware
-    /// returned an error (`SYS_SBI_CALL`).
+    /// architecture, or (for a diagnostic query) in this boot.
     NotSupported = -9,
     /// The capability rights bitmask violates the W^X constraint.
     WxViolation = -10,
@@ -4455,8 +4454,13 @@ per-extension `SbiControl` capability right.
 | 4 | `arg_a1` | SBI call argument `a1` |
 | 5 | `arg_a2` | SBI call argument `a2` (no admitted function takes it; the kernel forwards 0) |
 
-**Return:** `rax`/`a0`: the SBI call's return value on success; `SyscallError` on
-failure. A nonzero SBI firmware error collapses to `NotSupported`.
+**Return:** a call the kernel forwards returns a status in `rax`/`a0` and the firmware's word,
+at full width, in `rdx`/`a1`: `SBI_CALL_DONE` (0) with `sbiret.value` when the firmware
+succeeds, or `SBI_CALL_FIRMWARE_ERROR` (1) with `sbiret.error`, an SBI error code, when it
+refuses the call. The primary register never holds the firmware's word, so no firmware value reads
+as a `SyscallError`. A call the kernel refuses returns a negative `SyscallError` in `rax`/`a0`
+and leaves `rdx`/`a1` unchanged. `abi/syscall`'s `sbi_call_return_words` and
+`sbi_call_result` define the encoding.
 
 The kernel floor forwards only System Reset (SRST) function 0 with a reset type and reason the SBI
 specification defines, under the Reset right, and Base functions 0 to 6, under the Base right; the
@@ -4469,7 +4473,7 @@ or value a later specification or firmware adds.
 **Capability requirement:** `sbi_cap` must be an `SbiControl` cap holding the right of the
 call's extension.
 
-**Errors:** `NotSupported` (x86-64, or firmware returned an error), `InvalidArgument`
+**Errors:** `NotSupported` (x86-64), `InvalidArgument`
 (extension, function or argument value outside the kernel floor), `InvalidCapability`,
 `InsufficientRights`
 (`SbiControl` cap lacks the extension's required right).

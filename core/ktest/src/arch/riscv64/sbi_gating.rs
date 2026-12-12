@@ -87,8 +87,8 @@ pub fn run(ctx: &TestContext) -> TestResult
 
     // ── Kernel floor: SUSP, whose caller would choose the S-mode resume address ─
     // Function 0 is `sbi_system_suspend`; sleep type 0x7FFF_FFFF is reserved, so
-    // firmware refuses it (`SBI_ERR_INVALID_PARAM`, `NotSupported` here) if the
-    // floor lets it through, and the hart never suspends.
+    // firmware refuses it (`SBI_ERR_INVALID_PARAM`) if the floor lets it
+    // through, and the hart never suspends.
     if sbi_call(ctx.sbi_control_cap, SBI_EXT_SUSP, 0, 0x7FFF_FFFF, 0, 0)
         != Err(SyscallError::InvalidArgument as i64)
     {

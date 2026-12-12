@@ -128,7 +128,7 @@ fn sbi_reset(act: Actuator, reset_type: u64, op: &str)
         Ok(Ok(_)) => crate::await_reset(op),
         Ok(Err(sbi_err)) =>
         {
-            std::os::seraph::log!(error: "{op} refused by firmware, sbi_err={sbi_err}")
+            std::os::seraph::log!(error: "{op} refused by firmware, sbi_err={sbi_err}");
         }
         Err(e) => std::os::seraph::log!(error: "{op} failed, err={e}"),
     }

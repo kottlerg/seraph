@@ -263,9 +263,12 @@ service executes as built, since procmgr verified it.
   drivers directory (`list_dir` in `services/devmgr/src/decls.rs`), procmgr's park call to the
   crash service (`services/procmgr/src/crash.rs`), svcmgr's `SHUTDOWN` to the shutdown actuator
   (`services/svcmgr/src/main.rs`), and every path walk of devmgr and vfsd into a filesystem
-  driver: `walk` in `shared/ns-client/src/lib.rs` checks the reply's label and takes its first
-  capability in place and leaves its capability count unchecked, and vfsd's
-  `walk_root_mount_path` (`services/vfsd/src/main.rs`) walks with no `PathWalk` at all.
+  driver through `walk` in `shared/ns-client/src/lib.rs`, which checks the reply's label and
+  takes its first capability in place and leaves its capability count unchecked. vfsd's
+  `walk_root_mount_path` (`services/vfsd/src/main.rs`) bounds each lookup
+  (`FALLTHROUGH_TIMEOUT_MS`) but walks with no `PathWalk`: it checks the reply's label, reads its
+  kind word and takes its first capability in place, leaves its capability count unchecked, and
+  deletes no capability of a refused reply.
 
 ---
 

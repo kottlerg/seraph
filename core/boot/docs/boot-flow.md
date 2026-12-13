@@ -493,13 +493,15 @@ The bootloader never writes the region's bytes.
 The base is remembered in the UEFI variable `SeraphPstore` under the Seraph vendor GUID: eight
 bytes, the base little-endian, with exactly the attributes non-volatile and boot-services access
 ([uefi-environment.md](uefi-environment.md) § Variable Services). Without runtime access, no
-operating system can set it. `pstore::reserve` runs before any other allocation of the boot but
-two, which the firmware places (`AllocateAnyPages`): the bootloader's own stack, which `efi_main`
-allocates first ([uefi-environment.md](uefi-environment.md) § Stack), and the buffer of the
-memory-map snapshot it takes next ([firmware-parsing.md](firmware-parsing.md) § Table Bounds).
-Those two are the only allocations of the boot that can hold the base an earlier boot recorded,
-and only a base the `AllocateAnyPages` fallback below chose, in which case the region is placed
-afresh. The reservation runs as follows:
+variable service reaches it once boot services have exited; on riscv64 the running system writes it
+in the variable store's flash ([docs/boot-media.md](../../../docs/boot-media.md) § Firmware Variable
+Store), and a base the firmware no longer gives is placed afresh. `pstore::reserve` runs before any
+other allocation of the boot but two, which the firmware places (`AllocateAnyPages`): the
+bootloader's own stack, which `efi_main` allocates first ([uefi-environment.md](uefi-environment.md)
+§ Stack), and the buffer of the memory-map snapshot it takes next
+([firmware-parsing.md](firmware-parsing.md) § Table Bounds). Those two are the only allocations of
+the boot that can hold the base an earlier boot recorded, and only a base the `AllocateAnyPages`
+fallback below chose, in which case the region is placed afresh. The reservation runs as follows:
 
 1. It reads the variable. Another length, other attributes, or a base that is zero, not
    page-aligned, or wraps the address space is ignored and later overwritten.

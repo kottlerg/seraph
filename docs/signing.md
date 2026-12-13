@@ -1469,7 +1469,9 @@ Firmware verifies the bootloader only when the platform enables UEFI Secure Boot
 used when it is enabled and is never a default boot dependency
 ([platform-requirements.md](platform-requirements.md)): the chain from the bootloader onward does
 not depend on it, and without it the chain is as strong as the ESP's integrity. Secure Boot is
-also what makes the machine's security floor a boundary (§ Rollback Floor). The project ships no
+also what makes the machine's security floor a boundary (§ Rollback Floor), apart from riscv64,
+where the running system can rewrite the variable store that holds both the floor and Secure
+Boot's own keys (§ Trust Store, The effective lock). The project ships no
 shim and relies on no third-party certificate authority; a deployer remains free to boot through a
 shim of their own.
 
@@ -1511,9 +1513,11 @@ refuses a floor below the machine's and a lock looser than the variable's, and n
 writer stages enrols a root, loosens the lock or turns the debug knobs on. A machine whose deployer
 sets none of it keeps the unlocked boot this section describes. On riscv64 the posture is no
 boundary against the running system, which can rewrite the variable's lock, the enrolled store and
-the floor (§ Trust Store, The effective lock): what remains is what the firmware's Secure Boot and
-the built-in lock of the signed bootloader enforce, and once the floor is gone an older bootloader
-the deployer signed boots again.
+the floor (§ Trust Store, The effective lock). Secure Boot's own keys live in the same store
+(§ Rollback Floor), and the firmware guards them only in its variable services, so the raw write
+that changes the floor reaches them too, which is inferred and not measured: the running system can
+put the firmware in setup mode or enrol a db key of its own for the boots after it. Neither Secure
+Boot nor the built-in lock of the signed bootloader is then a boundary against it.
 
 **Testing.** `cargo xtask test secureboot` signs the bootloader with development keys, enrols
 them in a variable store, and checks that the firmware boots the signed bootloader and refuses it

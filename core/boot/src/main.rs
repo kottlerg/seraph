@@ -402,8 +402,9 @@ struct TrustWorkspace
 }
 
 /// The length of the buffer of the enrolled roots' key files: one key file
-/// for each root the enrolled store holds at its bound.
-const KEY_FILES_LEN: usize = objsig::enrol::MAX_ANCHORS * objsig::enrol::KEY_FILE_LEN;
+/// for each root the enrolled store holds at its bound, and one for its
+/// `lock_root`.
+const KEY_FILES_LEN: usize = objsig::enrol::MAX_KEYS * objsig::enrol::KEY_FILE_LEN;
 
 impl TrustWorkspace
 {
@@ -2650,7 +2651,8 @@ unsafe fn knob_present(ctx: &UefiContext, path: &[u16], name: &'static str, knob
             if knobs == Knobs::Refused
             {
                 bprintln!(
-                    "[--------] boot: knob {name} present; not applied: the lock sets                      debug_knobs_refused"
+                    "[--------] boot: knob {name} present; not applied: the lock sets \
+                     debug_knobs_refused"
                 );
                 return false;
             }

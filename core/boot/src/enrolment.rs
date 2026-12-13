@@ -99,6 +99,13 @@ pub static KEYS_DIR: [u16; KEYS_DIR_LEN] = ascii_path(KEYS_DIR_TEXT);
 pub const KEY_PATH_LEN: usize = KEYS_DIR_TEXT.len() + 1 + 2 * PIN_LEN + 1;
 
 /// `text`, ASCII, as NUL-terminated UTF-16 of `N` units.
+#[expect(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    reason = "the loop bounds `i` by both lengths, and the function initializes a static \
+              only, so an index out of range or an overflow fails the build; a `const fn` \
+              has no iterator to write it without them"
+)]
 const fn ascii_path<const N: usize>(text: &[u8]) -> [u16; N]
 {
     let mut out = [0u16; N];
@@ -118,14 +125,24 @@ const fn ascii_path<const N: usize>(text: &[u8]) -> [u16; N]
 pub fn key_path(pin: &Pin) -> [u16; KEY_PATH_LEN]
 {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut path: [u16; KEY_PATH_LEN] = ascii_path(KEYS_DIR_TEXT);
-    let (_, rest) = path.split_at_mut(KEYS_DIR_TEXT.len());
-    let (separator, digits) = rest.split_at_mut(1);
-    separator[0] = u16::from(b'\\');
-    for (pair, byte) in digits.as_chunks_mut::<2>().0.iter_mut().zip(pin)
+    let hex = |nibble: u8| {
+        DIGITS
+            .get(usize::from(nibble))
+            .map_or(0, |digit| u16::from(*digit))
+    };
+    let mut path = [0u16; KEY_PATH_LEN];
+    let (dir, rest) = path.split_at_mut(KEYS_DIR_TEXT.len());
+    for (unit, byte) in dir.iter_mut().zip(KEYS_DIR_TEXT)
     {
-        pair[0] = u16::from(DIGITS[usize::from(byte >> 4)]);
-        pair[1] = u16::from(DIGITS[usize::from(byte & 0xf)]);
+        *unit = u16::from(*byte);
+    }
+    if let Some((separator, digits)) = rest.split_first_mut()
+    {
+        *separator = u16::from(b'\\');
+        for (pair, byte) in digits.as_chunks_mut::<2>().0.iter_mut().zip(pin)
+        {
+            *pair = [hex(byte >> 4), hex(byte & 0xf)];
+        }
     }
     path
 }
@@ -424,12 +441,13 @@ const NO_HELD_KEY: HeldKey<'static> = HeldKey {
     key: &NO_KEY,
 };
 
-/// The keys of the enrolled store's pinned roots that this boot read from
-/// their key files and matched to their pins ([`resolve_keys`]).
+/// The keys of the enrolled store's pinned roots, and of its `lock_root`,
+/// that this boot read from their key files and matched to their pins
+/// ([`resolve_keys`]).
 pub struct Resolved<'k>
 {
-    held: [HeldKey<'k>; MAX_ANCHORS],
-    pins: [Pin; MAX_ANCHORS],
+    held: [HeldKey<'k>; MAX_KEYS],
+    pins: [Pin; MAX_KEYS],
     count: usize,
 }
 
@@ -457,8 +475,9 @@ impl<'k> Resolved<'k>
     }
 }
 
-/// Read the key file of each pinned root of `enrolled` from `files` into its
-/// slot of `buffer`, [`MAX_ANCHORS`] key files long, once, and keep each whose
+/// Read the key file of each pinned root of `enrolled`, and of its
+/// `lock_root` when no pinned root is that root, from `files` into its slot
+/// of `buffer`, [`MAX_KEYS`] key files long, once, and keep each whose
 /// SHA-512 equals its pin. Each root whose key file is missing or differs is
 /// logged with its pin and label: it is unusable for the boot.
 pub fn resolve_keys<'k>(
@@ -468,18 +487,35 @@ pub fn resolve_keys<'k>(
 ) -> Resolved<'k>
 {
     let mut resolved = Resolved {
-        held: [NO_HELD_KEY; MAX_ANCHORS],
-        pins: [[0; PIN_LEN]; MAX_ANCHORS],
+        held: [NO_HELD_KEY; MAX_KEYS],
+        pins: [[0; PIN_LEN]; MAX_KEYS],
         count: 0,
     };
-    let pinned = enrolled.entries().filter(|entry| entry.key.is_none());
-    for (entry, slot) in pinned.zip(buffer.as_chunks_mut::<KEY_FILE_LEN>().0.iter_mut())
+    let is_pinned = |pin: &Pin| {
+        enrolled
+            .entries()
+            .any(|entry| entry.key.is_none() && entry.pin == *pin)
+    };
+    let pinned = enrolled
+        .entries()
+        .filter(|entry| entry.key.is_none())
+        .map(|entry| (entry.pin, entry.key_id, entry.label));
+    // A parsed store pins at most `MAX_ANCHORS` roots, so with `lock_root`
+    // every key file has its slot of the `MAX_KEYS`.
+    let lock_root = enrolled
+        .lock()
+        .and_then(|lock| lock.lock_root)
+        .filter(|root| !is_pinned(root))
+        .map(|root| (root, enrol::pin_key_id(&root), "lock_root"));
+    let roots = pinned.chain(lock_root);
+    for ((root, key_id, label), slot) in
+        roots.zip(buffer.as_chunks_mut::<KEY_FILE_LEN>().0.iter_mut())
     {
-        let read = files.read(&key_path(&entry.pin), slot);
+        let read = files.read(&key_path(&root), slot);
         let slot: &'k [u8] = slot;
         let why = match read
         {
-            FileRead::Read => match enrol::key_file_key(&entry.pin, slot)
+            FileRead::Read => match enrol::key_file_key(&root, slot)
             {
                 Some(key) =>
                 {
@@ -488,12 +524,9 @@ pub fn resolve_keys<'k>(
                         resolved.pins.get_mut(resolved.count),
                     )
                     {
-                        *held = HeldKey {
-                            pin: entry.pin,
-                            key,
-                        };
-                        *pin = entry.pin;
-                        resolved.count += 1;
+                        *held = HeldKey { pin: root, key };
+                        *pin = root;
+                        resolved.count = resolved.count.saturating_add(1);
                     }
                     continue;
                 }
@@ -506,9 +539,9 @@ pub fn resolve_keys<'k>(
         bprintln!(
             "[--------] boot: WARNING: key file \\EFI\\seraph\\keys\\{} of root \"{}\" key id {} \
              {why}; the root is unusable this boot",
-            PinHex(&entry.pin),
-            LabelText(entry.label),
-            KeyIdHex(&entry.key_id),
+            PinHex(&root),
+            LabelText(label),
+            KeyIdHex(&key_id),
         );
     }
     resolved
@@ -652,7 +685,8 @@ pub struct Stores<'a>
     /// The two merged: the store the boot runs on unless a request is
     /// applied.
     pub current: TrustStore<'a>,
-    /// The keys of the enrolled store's pinned roots this boot resolved.
+    /// The keys of the enrolled store's pinned roots, and of its
+    /// `lock_root`, this boot resolved.
     pub resolved: &'a Resolved<'a>,
     /// The `machine_id` this boot's entropy gave, or `None` with no draw.
     pub machine_id: Option<MachineId>,
@@ -1084,8 +1118,8 @@ fn write_applied<V: VariableServices, C, F: EspFiles>(
 /// The new effective store a request gives, built into `out`,
 /// [`merged_capacity`] bytes, under the lock of `new_enrolled`: the built-in
 /// store and `new_enrolled`, each pinned root of it present whose key this
-/// boot resolved, the request carries, or an anchor the request adds holds.
-/// Returns the store and its length.
+/// boot resolved or holds to write as its key file ([`key_for`]). Returns
+/// the store and its length.
 ///
 /// # Errors
 /// [`Refused::Build`] when the store does not build.
@@ -1096,22 +1130,22 @@ fn effective_after<'o>(
     out: &'o mut [u8],
 ) -> Result<(TrustStore<'o>, usize), Refused>
 {
-    let mut held = [NO_HELD_KEY; 2 * MAX_ANCHORS + MAX_KEYS];
-    let mut count = 0;
-    let carried = request.keys().iter().map(HeldKey::new);
-    let added = request.additions().map(|anchor| HeldKey::new(anchor.key));
-    for (slot, key) in held.iter_mut().zip(
-        stores
-            .resolved
-            .held()
-            .iter()
-            .copied()
-            .chain(carried)
-            .chain(added),
-    )
+    // A parsed store pins at most `MAX_ANCHORS` roots, so each pinned root
+    // whose key the boot holds has its slot.
+    let mut held = [NO_HELD_KEY; MAX_ANCHORS];
+    let mut count: usize = 0;
+    let keys = new_enrolled
+        .entries()
+        .filter(|entry| entry.key.is_none())
+        .filter_map(|entry| {
+            enrol::find_key(stores.resolved.held(), &entry.pin)
+                .or_else(|| key_for(stores, request, &entry.pin, &entry.key_id))
+                .map(HeldKey::new)
+        });
+    for (slot, key) in held.iter_mut().zip(keys)
     {
         *slot = key;
-        count += 1;
+        count = count.saturating_add(1);
     }
     let held = held.get(..count).unwrap_or_default();
     let lock = Lock::effective(stores.builtin.lock(), new_enrolled.lock().as_ref());
@@ -1542,10 +1576,10 @@ mod tests
 
     use super::{
         Authorized, CONFIRM_SECONDS, ConsoleInput, Enrolled, EnrolledStore, HeldKey, KEY_FILE_LEN,
-        KEYS_DIR, LineRead, Lock, MAX_ANCHORS, MachineId, Malformed, Migration, Outcome, Pin,
-        REQUEST_NAME, Refused, STORE_ATTRIBUTES, STORE_VARIABLE, Scratch, Stores, TrustRequest,
-        VERSION, VariableInfo, VariableRead, VariableServices, decide, decode, key_path,
-        lock_root_capacity, merge_current, merged_capacity, migrate_store, read_enrolled,
+        KEYS_DIR, LineRead, Lock, MAX_ANCHORS, MAX_KEYS, MachineId, Malformed, Migration, Outcome,
+        Pin, REQUEST_NAME, Refused, STORE_ATTRIBUTES, STORE_VARIABLE, Scratch, Stores,
+        TrustRequest, VERSION, VariableInfo, VariableRead, VariableServices, decide, decode,
+        key_path, lock_root_capacity, merge_current, merged_capacity, migrate_store, read_enrolled,
         resolve_keys, settle_lock,
     };
     use super::{EspFiles, FileRead, Firmware};
@@ -2042,7 +2076,7 @@ mod tests
         let builtin_bytes = store_of(&ROOT_SEED);
         let builtin = TrustStore::parse(&builtin_bytes).unwrap();
         let enrolled = EnrolledStore::parse(enrolled).unwrap();
-        let mut keys = vec![0u8; MAX_ANCHORS * KEY_FILE_LEN];
+        let mut keys = vec![0u8; MAX_KEYS * KEY_FILE_LEN];
         let resolved = resolve_keys(&enrolled, files, &mut keys);
         let lock = Lock::effective(builtin.lock(), enrolled.lock().as_ref());
         let mut current_buf = vec![0u8; merged_capacity(&builtin)];
@@ -2753,7 +2787,7 @@ mod tests
             key_path(&pin_of(&SEEDS[3])).to_vec(),
             key_of(&SEEDS[0]).to_vec(),
         );
-        let mut buffer = vec![0u8; MAX_ANCHORS * KEY_FILE_LEN];
+        let mut buffer = vec![0u8; MAX_KEYS * KEY_FILE_LEN];
         let resolved = resolve_keys(&enrolled, &mut files, &mut buffer);
         assert!(resolved.holds(&pin_of(&SEEDS[0])));
         for seed in &SEEDS[1..]
@@ -3101,5 +3135,187 @@ mod tests
         // which refuses unread a request the bounds admit, or one past it
         // that the docs/limits.md row no longer states.
         assert_eq!(super::REQUEST_MAX_LEN, 190_172);
+    }
+
+    /// An enrolled store of version 2 that requires Secure Boot, pins the
+    /// root of `SEEDS[0]`, and names the root of [`LOCK_ROOT_SEED`], which it
+    /// does not pin, as its `lock_root`.
+    fn locked_unpinned() -> (Lock, Vec<u8>)
+    {
+        let lock = Lock {
+            level: REQUIRED,
+            lock_root: Some(pin_of(&LOCK_ROOT_SEED)),
+            machine_id: MACHINE,
+            generation: 0,
+        };
+        (lock, v2_store(&lock, vec![pinned(&SEEDS[0], usage())], &[]))
+    }
+
+    // Defect caught: the key file of a `lock_root` that no pinned root is
+    // never read, so every loosening has to carry its key, and the request
+    // that set it, still staged, is taken on every boot for one that restores
+    // a key file, which the boot then writes again.
+    #[test]
+    fn the_key_file_of_a_lock_root_that_is_not_pinned_is_read()
+    {
+        let (lock, store) = locked_unpinned();
+        let enrolled = EnrolledStore::parse(&store).unwrap();
+        let mut files = Files::default()
+            .with_key_of(&SEEDS[0])
+            .with_key_of(&LOCK_ROOT_SEED);
+        let mut buffer = vec![0u8; MAX_KEYS * KEY_FILE_LEN];
+        let resolved = resolve_keys(&enrolled, &mut files, &mut buffer);
+        assert!(resolved.holds(&pin_of(&SEEDS[0])));
+        assert!(resolved.holds(&pin_of(&LOCK_ROOT_SEED)));
+        assert_eq!(resolved.held().len(), 2);
+
+        // The request that set the lock, carrying lock_root's key, is a
+        // replay once its key file is on the ESP.
+        let staged = request_with(Some(&lock), &[], &[], &[LOCK_ROOT_SEED]);
+        let mut vars = Vars::holding(store.clone());
+        let run = decide_with(
+            BARE,
+            &staged,
+            &store,
+            &mut vars,
+            &mut files,
+            Answer::Typed("yes"),
+            |_| Ok(()),
+        );
+        assert!(
+            matches!(run.outcome, Outcome::Unchanged),
+            "{:?}",
+            run.outcome
+        );
+        assert_eq!(run.asked, 0);
+        assert_eq!(vars.writes, names(&[]));
+        assert_eq!(files.writes, names(&[]));
+
+        // A loosening signed under lock_root verifies against the key from
+        // its key file, carrying none.
+        let loosened = Lock {
+            level: BuiltinLock::NONE,
+            ..lock
+        };
+        let body = request_with(Some(&loosened), &[], &[], &[]);
+        let file = signed_under(
+            &LOCK_ROOT_SEED,
+            &SEEDS[2],
+            &body,
+            &[Role::Enrolment],
+            REQUEST_NAME,
+        );
+        let id = pin_key_id(&pin_of(&LOCK_ROOT_SEED));
+        let run = decide_with(
+            BARE,
+            &file,
+            &store,
+            &mut vars,
+            &mut files,
+            Answer::Unavailable,
+            |_| Ok(()),
+        );
+        assert!(
+            matches!(run.outcome, Outcome::Applied { by: Authorized::LockRoot(by), .. } if by == id),
+            "{:?}",
+            run.outcome
+        );
+        assert_eq!(vars.writes, names(&[&STORE_VARIABLE]));
+        assert_eq!(files.writes, names(&[]));
+    }
+
+    // Defect caught: the keys of the roots a request adds cut off at a fixed
+    // count, so a request of version 1, which has no bound, listing more
+    // anchors than that (those the store has revoked change nothing) is
+    // applied, but the boot and the commit rule judge without the root it
+    // enrols; or a root of a store of version 1 that a request migrates
+    // missing from the effective store, its key held only by the old store.
+    #[test]
+    fn every_root_the_new_store_pins_is_in_the_effective_store()
+    {
+        let mut seeds: Vec<[u8; SEED_LEN]> = (40u8..96).map(|byte| [byte; SEED_LEN]).collect();
+        seeds.sort_by_key(id_of);
+        let added = seeds.pop().unwrap();
+        assert!(seeds.len() > 2 * MAX_ANCHORS + MAX_KEYS);
+        let no_ops: Vec<KeyId> = seeds.iter().map(id_of).collect();
+        let store = v2_store(
+            &lock_of_machine(),
+            vec![pinned(&SEEDS[0], usage())],
+            &no_ops,
+        );
+        let keys: Vec<PublicKey> = seeds
+            .iter()
+            .chain([&added])
+            .map(composite::public_key)
+            .collect();
+        let specs: Vec<AnchorSpec<'_>> = keys.iter().map(|key| spec(key, "enrolled")).collect();
+        let mut body = vec![0u8; MAX_STORE_LEN * 32];
+        let len = TrustRequest::encode_v1(&specs, &[], &mut body).unwrap();
+        body.truncate(len);
+        let file = signed(&ROOT_SEED, &body, &[Role::Enrolment], REQUEST_NAME);
+        let mut vars = Vars::holding(store.clone());
+        let mut files = Files::default().with_key_of(&SEEDS[0]);
+        let mut committed = false;
+        let run = decide_with(
+            BARE,
+            &file,
+            &store,
+            &mut vars,
+            &mut files,
+            Answer::Unavailable,
+            |effective| {
+                committed = effective.anchor(&id_of(&added)).is_some();
+                Ok(())
+            },
+        );
+        assert!(
+            matches!(
+                run.outcome,
+                Outcome::Applied {
+                    change: objsig::enrol::Applied { added: 1, .. },
+                    ..
+                }
+            ),
+            "{:?}",
+            run.outcome
+        );
+        assert!(committed, "the commit rule saw the added root");
+        let effective = run.effective.unwrap();
+        let effective = TrustStore::parse(&effective).unwrap();
+        for seed in [&SEEDS[0], &added, &ROOT_SEED]
+        {
+            assert!(effective.anchor(&id_of(seed)).is_some());
+        }
+
+        // A request onto a store of version 1 that migrates it keeps the
+        // store's root in the effective store.
+        let version_1 = enrolled_of(&[SEEDS[0]], &[]);
+        let file = request(&[SEEDS[1]], &[]);
+        let setup = Setup {
+            machine_id: Some(MACHINE),
+            plan: Plan::Keep,
+        };
+        let mut vars = Vars::holding(version_1.clone());
+        let mut files = Files::default();
+        let run = decide_with(
+            setup,
+            &file,
+            &version_1,
+            &mut vars,
+            &mut files,
+            Answer::Typed("yes"),
+            |_| Ok(()),
+        );
+        assert!(
+            matches!(run.outcome, Outcome::Applied { .. }),
+            "{:?}",
+            run.outcome
+        );
+        let effective = run.effective.unwrap();
+        let effective = TrustStore::parse(&effective).unwrap();
+        for seed in [&SEEDS[0], &SEEDS[1], &ROOT_SEED]
+        {
+            assert!(effective.anchor(&id_of(seed)).is_some());
+        }
     }
 }

@@ -110,10 +110,10 @@ the trust store: the enrolled store's version 2 is written only with the `machin
 gives. Before the kernel or the bundle is verified, the bootloader settles the trust store the boot
 runs on ([docs/signing.md](../../../docs/signing.md) § Trust Store):
 
-- It reads the key file of each root the enrolled store pins, `\EFI\seraph\keys\<pin>`, and
-  holds a root only when its file's SHA-512 equals the pin; a root whose key file is missing or
-  differs is unusable for the boot, with a warning. It merges the enrolled store with the built-in
-  store under the effective lock.
+- It reads the key file of each root the enrolled store pins, and of its `lock_root`,
+  `\EFI\seraph\keys\<pin>`, and holds a root only when its file's SHA-512 equals the pin; a root
+  whose key file is missing or differs is unusable for the boot, with a warning. It merges the
+  enrolled store with the built-in store under the effective lock.
 - When the ESP holds a trust request, `\EFI\seraph\trust-request` of at most `REQUEST_MAX_LEN`
   (190,172 bytes), it decides it against the kernel and the bundle as read: it skips one that
   changes nothing, refuses one past the enrolled store's bound, holding a change neither a

@@ -11,13 +11,13 @@ RSDP / Device Tree blob) for passthrough to userspace, and jumps to the kernel e
 point. The full sequence is in [core/boot/docs/boot-flow.md](docs/boot-flow.md).
 
 The bootloader keeps the enrolled store at version 2, holding the boot chain's lock and root pins,
-migrating version 1 to it; reads each pinned root's key from its key file under
-`\EFI\seraph\keys\`, and writes the key files a trust request carries; and boots under the
-stricter of its built-in lock and the variable's (Secure Boot required, who may enrol roots,
-whether the presence-only knobs apply), read before any trust request
-([docs/signing.md](../../docs/signing.md) § Trust Store). Design intent, not yet implemented
-([docs/signing.md](../../docs/signing.md) § Configuration; #2126): it accepts the bundle's boot
-policy and index signed in boot-configuration as well as configuration.
+migrating version 1 to it; reads each pinned root's key, and `lock_root`'s, from its key file under
+`\EFI\seraph\keys\`, and writes the key files a trust request carries; and boots under the stricter
+of its built-in lock and the variable's (Secure Boot required, who may enrol roots, whether the
+presence-only knobs apply), read before any trust request ([docs/signing.md](../../docs/signing.md)
+§ Trust Store). Design intent, not yet implemented ([docs/signing.md](../../docs/signing.md) §
+Configuration; #2126): it accepts the bundle's boot policy and index signed in boot-configuration as
+well as configuration.
 
 The boot protocol contract — `BootInfo` layout, `BOOT_PROTOCOL_VERSION`,
 `KernelMmio` / `MmioAperture` shape, and the compliant-bootloader

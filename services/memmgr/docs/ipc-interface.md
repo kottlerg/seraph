@@ -65,26 +65,25 @@ Two privilege classes:
 - The **object** label (`OBJECT_RELEASE`) is callable only over an object
   handle, and acts on the memory object it names (§ Object Handles).
 
-memmgr tells the classes apart by the kind and rights of the badge, the pattern
-of [docs/capability-model.md](../../../docs/capability-model.md) § Kind and
-rights pattern. A client badge (kind 0) carries two rights,
-`memmgr_labels::PHYS_CLASS` (right 0) and `memmgr_labels::SWAP_AUTHORITY`
-(right 1). A node handle is a badge of kind `memmgr_labels::NODE_HANDLE` (kind 1)
-with one right per node label (`memmgr_labels::node_label_right`) and
-`memmgr_labels::NODE_REGISTER`, and an object handle a badge of kind
-`memmgr_labels::OBJECT_HANDLE` (kind 2) with no rights. memmgr
-(`memmgr_labels::served_on`) serves a node label only on a `NODE_HANDLE` badge
-that carries its right, a swap label only on a client badge that carries
-`SWAP_AUTHORITY`, the object label only on an `OBJECT_HANDLE` badge, and every
-other label on any client badge whatever its rights. A badge of any other kind is
-served nothing, and memmgr replies `UNAUTHORIZED` where it refuses, deleting any
-cap the message carries. A swap authority's badge sent a label that is not a swap
-label passes the gate and finds no process record (its identity is 0), so memmgr
-refuses it `INVALID_ARGUMENT`. memmgr draws a process badge as a client badge over
-48 random bits of nonzero identity, carrying `PHYS_CLASS` for a phys-class process
-and no right otherwise, a node handle's key and an object handle's key over 48
-random bits, and init mints procmgr's badge on memmgr's endpoint as a client badge
-with no rights over 48 random bits of nonzero identity.
+memmgr tells the classes apart by the kind and rights of the badge, the pattern of
+[docs/capability-model.md](../../../docs/capability-model.md) § Kind and rights pattern. A client
+badge (kind 0) carries two rights, `memmgr_labels::PHYS_CLASS` (right 0) and
+`memmgr_labels::SWAP_AUTHORITY` (right 1). A node handle is a badge of kind
+`memmgr_labels::NODE_HANDLE` (kind 1) with one right per node label
+(`memmgr_labels::node_label_right`) and `memmgr_labels::NODE_REGISTER`, and an object handle a badge
+of kind `memmgr_labels::OBJECT_HANDLE` (kind 2) with no rights. memmgr (`memmgr_labels::served_on`)
+serves a node label only on a `NODE_HANDLE` badge that carries its right, a swap label only on a
+client badge that carries `SWAP_AUTHORITY`, the object label only on an `OBJECT_HANDLE` badge, and
+every other label on any client badge whatever its rights. A badge of any other kind is served
+nothing, and memmgr replies `UNAUTHORIZED` where it refuses, deleting any cap the message carries.
+The swap authority's badge, a client badge, passes the gate for every label that is not a node or
+object label, and is served as one that names no process (its identity is 0): a label that looks up
+the sender's record refuses it `INVALID_ARGUMENT`, a procmgr-only label `UNAUTHORIZED`, and
+`QUERY_POOL_STATUS` and `OBJECT_READ`, which read no record, serve it as they serve any client.
+memmgr draws a process badge as a client badge over 48 random bits of nonzero identity, carrying
+`PHYS_CLASS` for a phys-class process and no right otherwise, a node handle's key and an object
+handle's key over 48 random bits, and init mints procmgr's badge on memmgr's endpoint as a client
+badge with no rights over 48 random bits of nonzero identity.
 
 The badge on an ordinary IPC message is the badge of the sender's cap,
 and it cannot be forged: badges are minted by `cap_derive_badge` only
@@ -220,8 +219,8 @@ over a node handle, every label but `NODE_QUERY_USAGE` and
 `NODE_CHARGE_HANDLE` over a charge-only one, and every label but the object label
 (`OBJECT_RELEASE`) over an object handle (§ Badge Discipline); the node labels' tables
 list the refusal over any other badge, as § Labels 22 to 26 does for the swap labels and
-§ Label 29 for the object label. A swap authority sent a label that is not a swap label
-replies `INVALID_ARGUMENT`, since its identity names no process.
+§ Label 29 for the object label. The swap authority sent a label that is not a swap label
+is served as a badge that names no process (§ Badge Discipline).
 
 ### Label 1: `REQUEST_MEMORY_CAPS`
 
@@ -1544,7 +1543,7 @@ object handle to it.
 |---|---|---|
 | 3 | `QUOTA` | memmgr's metadata arena could not grow, or the handle could not be derived |
 | 4 | `INVALID_ARGUMENT` | Unknown badge, a count out of range or past the words sent, an id that names no grant of the caller or is named twice, a grant charged to a node handle's node, or a grant that fails the quiescence check |
-| 5 | `UNAUTHORIZED` | A phys-class caller, or a badge that is a handle or the swap authority |
+| 5 | `UNAUTHORIZED` | A phys-class caller, or a badge that is a handle |
 
 #### Label 28: `ATTACH_OBJECT`
 
@@ -1610,7 +1609,7 @@ whose call was interrupted makes it again.
 | 2 | `OUT_OF_MEMORY_BEST_EFFORT` | The attachment's share of `promised`, and the metadata pages its slots add, would leave fewer of the free pages and the overcommit allowance outside `promised` than the growth floor, for a caller outside the system reserve, or than none ([`memory-pool.md`](memory-pool.md#commit) § Commit, Overcommit), or the zero frame of a zero-object attachment could not be taken |
 | 3 | `QUOTA` | Tracking-metadata arena could not grow (system RAM exhausted), for the region or for a new zero frame's record |
 | 4 | `INVALID_ARGUMENT` | Unknown badge, bad alignment, zero length, an unknown prot or flag bit, `MAP_EXECUTABLE` with `MAP_WRITABLE` or for the zero object, `MAP_WRITABLE` without `ATTACH_PRIVATE`, a cap that is no live object handle, pages past the object's end, a `first_page` other than 0 for the zero object, or overlap |
-| 5 | `UNAUTHORIZED` | The badge is a handle or the swap authority |
+| 5 | `UNAUTHORIZED` | The badge is a handle |
 | 8 | `LIMIT` | The attachment's charge, the metadata pages its slots add included, would take the subtree of the caller's budget node, or of an ancestor, over its max; or it would map a frame past the bound memmgr keeps its mappings under: the object is attached `OBJECT_MAX_ATTACHMENTS` times, or a zero-object attachment is longer than `ZERO_FRAME_SPAN` pages, the most one zero frame backs ([`memory-pool.md`](memory-pool.md#memory-objects) § Memory objects, Mapping bound) |
 
 #### Label 29: `OBJECT_RELEASE`
@@ -1885,7 +1884,7 @@ is not told; its grants keep their charge until it releases them or dies.
 |---|---|---|
 | 3 | `QUOTA` | The registration's arena slot could not be allocated: system RAM exhausted; memmgr deletes the cap, and any earlier registration stays |
 | 4 | `INVALID_ARGUMENT` | Zero `bits`, `cap[0]` missing or not a Notification with Notify rights, or the badge names no process; memmgr deletes the cap, and any earlier registration stays |
-| 5 | `UNAUTHORIZED` | The badge is a node handle, the swap authority or an object handle; memmgr deletes the cap |
+| 5 | `UNAUTHORIZED` | The badge is a node handle or an object handle; memmgr deletes the cap |
 
 ### Labels 35 to 37: checkpoint and restore
 
@@ -1939,7 +1938,7 @@ object's pages; no caps.
 |---|---|---|
 | 2 | `OUT_OF_MEMORY_BEST_EFFORT` | The kernel did not copy into a destination page (`SYS_MEMORY_COPY`): a cap without the map and write rights, or a range of it the kernel refuses |
 | 4 | `INVALID_ARGUMENT` | No cap, a `cap[0]` that is not a SEND on memmgr's endpoint carrying a live object handle (one whose state is gone included, § Label 29), `data[0]` past the object's end, or a destination page count missing for a cap |
-| 5 | `UNAUTHORIZED` | The badge is a node handle, the swap authority or an object handle |
+| 5 | `UNAUTHORIZED` | The badge is a node handle or an object handle |
 
 #### Label 36: `FILL_REGION`
 
@@ -1985,7 +1984,7 @@ cannot meet does.
 | 2 | `OUT_OF_MEMORY_BEST_EFFORT` | No page of the pool could back a page, a committed region's commitment was spent, a map failed, or the request's own draws evicted a chunk it names |
 | 3 | `QUOTA` | The arena slots recording a run could not be allocated |
 | 4 | `INVALID_ARGUMENT` | The badge names no process, the process has no delegated address space (§ Label 8), `n` is out of range, a base is no chunk's base in such a region or not above the one before, a mask names a page past its chunk, `cap[0]` is missing or no live object handle, the masks name pages past the object's end, or a chunk that is not resident has a named page holding no data |
-| 5 | `UNAUTHORIZED` | The badge is a node handle, the swap authority or an object handle |
+| 5 | `UNAUTHORIZED` | The badge is a node handle or an object handle |
 | 8 | `LIMIT` | The max of the caller's budget node or of an ancestor refused a page, as for a fault |
 
 #### Label 37: `MARK_CHECKPOINT`

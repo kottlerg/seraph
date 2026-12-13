@@ -668,13 +668,14 @@ fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &m
     reap_checks(ctx);
     let mut req = *req;
     let label = req.label;
-    // A process handle is a badge of kind `PROCESS_HANDLE` over its child's
-    // badge. Every label is served under the child's badge alone, but the
-    // three that name their sender, `DECLARE_NO_DEBUG`, `DECLARE_NO_CORE`
-    // and `REGISTER_THREAD`, are refused on a handle, so its holder can
-    // neither declare the child nor register a thread into the child's
-    // registry, and `BIND_DEATH_OBSERVER` is refused on any other cap, so only the
-    // creator chooses who observes the child.
+    // A label is served only on a badge of a kind procmgr serves it on
+    // (`sender_refusal`): a process handle, a badge of kind `PROCESS_HANDLE`
+    // over its child's badge, is refused the labels that name their sender,
+    // so its holder can neither declare the child nor register a thread into
+    // the child's registry; the labels of a handle alone, such as
+    // `BIND_DEATH_OBSERVER`, are refused on any other badge, so only the
+    // creator chooses who observes the child; and a release token is served
+    // `RELEASE_HOLD` alone.
     if let Some(code) = process_table::sender_refusal(label & 0xFFFF, req.badge)
     {
         release_caps(req.caps());

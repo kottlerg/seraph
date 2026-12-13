@@ -33,11 +33,15 @@ which tells it from the child's own procmgr cap (`ProcessInfo.procmgr_endpoint_c
 the process badge alone (kind 0). procmgr serves a label on a handle under that identity, so a
 handle names its child to every label, and refuses `DECLARE_NO_DEBUG`, `DECLARE_NO_CORE`,
 `REGISTER_THREAD`, `REGISTER_END_QUEUE`, `READ_VERIFIED` and `QUIESCE`, which name their sender, on
-a badge carrying it with `INVALID_BADGE`, deleting the caps the request carried: only the process
+a badge of that kind with `UNAUTHORIZED`, deleting the caps the request carried: only the process
 itself sends them (§ Label 21, § Label 22, § Label 26, § Label 29, § Label 31, § Label 34).
 `BIND_DEATH_OBSERVER`, `LIST_CHILDREN`, `DESTROY_CHILD` and `CHECKPOINT` are served on a process
 handle only, and refused on any other cap with `UNAUTHORIZED` (§ Label 25, § Process Tree, § Label
-35). Labels 14–18 are specified in § `REGISTER_DEATH_EQ`, § `REGISTER_INIT_TEARDOWN`, §
+35). A release token is served `RELEASE_HOLD` alone, and `RELEASE_HOLD` is served on no other badge
+(§ Label 3). A badge of a kind procmgr's main endpoint does not define is served no label. Each of
+these refusals is `UNAUTHORIZED`, made before the label is served, and deletes the caps the request
+carried ([docs/capability-model.md](../../../docs/capability-model.md) § Kind and rights pattern).
+Labels 14–18 are specified in § `REGISTER_DEATH_EQ`, § `REGISTER_INIT_TEARDOWN`, §
 `INIT_TEARDOWN_DONE`, § `QUERY_INIT_REAP`, and § `QUERY_LIVE_PROCESSES` below, labels 19–24 and 26
 in § Crash Endpoint and Debug Authority, label 25 in § Label 25: `BIND_DEATH_OBSERVER`, labels 27–29
 in § Process Tree, label 30 in § Label 30: `MAKE_RESIDENT`, label 31 in § Label 31: `READ_VERIFIED`,
@@ -851,19 +855,18 @@ child of the process, a grandchild or a child a destroy has marked among them.
 | cap[0] | A cap on an `EventQueue` carrying `POST`, the end queue |
 
 The sender registers an end queue on itself. procmgr posts the process's end to it once, as the
-entry `(reason, correlator)`, with the reason and at the point it posts to a death relay
-(§ Label 1, **Death relay**): the exit reason or fault class at the reap, or the destroyed
-process's reason after a destroy, whoever caused it. procmgr learns of every end, since it reaps
-each process through its own death observers and makes each destroy, so the holder of the queue's
-receive right learns of the end whoever caused it. A process registers one queue for its life:
-procmgr refuses a second with `END_QUEUE_PRESENT`, so no process replaces the queue another
-holder watches its end through. procmgr does not check the cap's type or rights: a cap that is no
-`POST` cap on an event queue is kept as the queue, and the post to it fails. procmgr deletes caps
-past cap[0], the queue of a refused request, and its copy of the queue once it has posted.
-Replies `SUCCESS`; `INVALID_ARGUMENT` without a cap; `INVALID_BADGE` when the badge names no live
-process or the request came on a process handle; `END_QUEUE_PRESENT` (19) when the process
-registered a queue before. Telling another holder of one's own end confers no authority over
-anything.
+entry `(reason, correlator)`, with the reason and at the point it posts to a death relay (§ Label 1,
+**Death relay**): the exit reason or fault class at the reap, or the destroyed process's reason
+after a destroy, whoever caused it. procmgr learns of every end, since it reaps each process through
+its own death observers and makes each destroy, so the holder of the queue's receive right learns of
+the end whoever caused it. A process registers one queue for its life: procmgr refuses a second with
+`END_QUEUE_PRESENT`, so no process replaces the queue another holder watches its end through.
+procmgr does not check the cap's type or rights: a cap that is no `POST` cap on an event queue is
+kept as the queue, and the post to it fails. procmgr deletes caps past cap[0], the queue of a
+refused request, and its copy of the queue once it has posted. Replies `SUCCESS`; `INVALID_ARGUMENT`
+without a cap; `INVALID_BADGE` when the badge names no live process; `UNAUTHORIZED` when the request
+came on a process handle; `END_QUEUE_PRESENT` (19) when the process registered a queue before.
+Telling another holder of one's own end confers no authority over anything.
 
 ---
 
@@ -1263,11 +1266,12 @@ debug-authority holder, so none attaches to itself. logd does not declare: every
 bounded, so a holder that stops it waits on its own log output for at most that bound. Nor do the
 serial and framebuffer drivers: no thread of logd's but a sink's own writer waits on either for
 longer than `SINK_STALL_MS` ([logd IPC interface](../../logd/docs/ipc-interface.md#output-sinks) §
-Output sinks). Replies `SUCCESS`; `INVALID_BADGE` when the badge names no live process or the
-request came on a process handle, or when memmgr holds no record of the sender, as for a process
-being torn down; or `OUT_OF_MEMORY` when the call to memmgr failed. Either failure makes no
-declaration: the sender stays debuggable. crashd ignores the reply, which leaves it bound after a
-failure, never lendable: its budget node is in the system reserve, whose chunks memmgr never evicts.
+Output sinks). Replies `SUCCESS`; `UNAUTHORIZED` when the request came on a process handle;
+`INVALID_BADGE` when the badge names no live process, or when memmgr holds no record of the sender,
+as for a process being torn down; or `OUT_OF_MEMORY` when the call to memmgr failed. Either failure
+makes no declaration: the sender stays debuggable. crashd ignores the reply, which leaves it bound
+after a failure, never lendable: its budget node is in the system reserve, whose chunks memmgr never
+evicts.
 
 Any process may declare itself, on its own cap alone: the badge names the sender, and the process
 handle its creator holds is of kind `procmgr_labels::PROCESS_HANDLE`, on which procmgr refuses the
@@ -1372,8 +1376,8 @@ thread's exception class to a handler of its own. A restore of the creator's lea
 thread unbound when the creator's registration found it under the child's badge and a debugger then
 bound it (Label 24).
 
-Replies `SUCCESS`; refusals, in order: `INVALID_BADGE` when the badge names no live process, or the
-request came on a process handle (§ Messages);
+Replies `SUCCESS`; refusals, in order: `UNAUTHORIZED` when the request came on a process handle
+(§ Messages); `INVALID_BADGE` when the badge names no live process;
 `NOT_ATTACHABLE` when the process declared itself undebuggable (Label 21), after procmgr unbinds
 the thread as the declaration unbinds the declarer's threads, and on which the runtime sends no
 further registration; `INVALID_ARGUMENT` without a Thread cap carrying `RIGHTS_THREAD`;
@@ -1497,8 +1501,8 @@ wait on the process it describes. procmgr marks the sender, and every `ATTACH_PR
 from then on carries `ATTACH_FLAG_NO_CORE` in `data[7]` (Label 20); the crash service writes no core
 of a process whose reply carries it, and still reports the fault in the log. The mark changes
 nothing else: the process stays attachable and bound to the crash endpoint. It is one-way for the
-process's life. A repeat is answered as the first. Replies `SUCCESS`, or `INVALID_BADGE` when the
-badge names no live process or the request came on a process handle.
+process's life. A repeat is answered as the first. Replies `SUCCESS`, `UNAUTHORIZED` when the
+request came on a process handle, or `INVALID_BADGE` when the badge names no live process.
 
 The duty falls on every process a dump can wait on: vfsd, each filesystem driver, each block driver,
 devmgr, and each IOMMU driver, which each send the declaration at startup, before they serve a
@@ -1575,8 +1579,8 @@ procmgr serves it as follows:
    refused with `INVALID_ARGUMENT` before procmgr opens the file. A request in the driver role from
    a sender whose signature policy does not load drivers is refused with `UNAUTHORIZED` before any
    read. A request sent on a process
-   handle, which names another process, is refused with `INVALID_BADGE` (§ Messages), as is one
-   whose badge names no live process. Every cap past cap[0] is deleted at once.
+   handle, which names another process, is refused with `UNAUTHORIZED` (§ Messages), and one
+   whose badge names no live process with `INVALID_BADGE`. Every cap past cap[0] is deleted at once.
 2. **The account.** Under the table lock procmgr derives a copy of the sender's memmgr SEND from its
    table entry, so the copy is charged to the sender: its budget bounds it, and a teardown of the
    sender that deletes the entry's slot meanwhile cannot hand the request another cap. A sender
@@ -1612,11 +1616,11 @@ memmgr cap; its death releases the run with its record.
 | Code | Name | Meaning |
 |---|---|---|
 | 2 | `OUT_OF_MEMORY` | The run could not be had on the sender's account for a reason other than a max (`LIMIT`), the file's server refused the read session, its open or a read for want of memory (§ Label 13, **Read session**), the sender has no memmgr SEND, or the map-only cap could not be derived |
-| 4 | `INVALID_BADGE` | Sent on a process handle, or no live process carries the badge |
+| 4 | `INVALID_BADGE` | No live process carries the badge |
 | 7 | `INVALID_ARGUMENT` | No file cap, a length of zero or past the role's bound, a role word other than the three, or no name block or a name not in the canonical form |
 | 10 | `IO_ERROR` | As for `CREATE_FROM_FILE` (§ Label 13) |
 | 11 | `MAP_FAILED` | The run could not be mapped in procmgr, or its mapping would not come down |
-| 13 | `UNAUTHORIZED` | The role is the driver role and the sender's signature policy does not load drivers |
+| 13 | `UNAUTHORIZED` | Sent on a process handle (§ Messages), or the role is the driver role and the sender's signature policy does not load drivers |
 | 18 | `SIGNATURE_REFUSED` | The copy does not verify in the requested role under the name |
 | 21 | `LIMIT` | The max of the sender's budget node or of an ancestor refused the run (`memmgr_errors::LIMIT`), or the read session, its open or a read (§ Label 13, **Read session**) |
 

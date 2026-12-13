@@ -12,7 +12,9 @@
 //!
 //! The phase reuses `memmgr_swap`'s fixture and hog (`super::swap`), whose
 //! failure messages name that phase. It first requires the swap labels to
-//! refuse a process badge and the swap authority to refuse another label.
+//! refuse a process badge, and the swap authority, which names no process,
+//! to be refused a label that looks up the sender's record and a
+//! procmgr-only label.
 //! The hog then holds the level at `LOW` until memmgr holds chunks of the
 //! fixture's main region swapped, and is released; with the level back at
 //! `NORMAL`, where memmgr evicts nothing, the phase makes every other range
@@ -293,7 +295,9 @@ pub(super) fn disk_and_free() -> (u64, u64)
 }
 
 /// The swap labels refuse svctest's own memmgr SEND, a process badge, with
-/// `UNAUTHORIZED`, and the swap authority refuses `QUERY_POOL_STATUS` so.
+/// `UNAUTHORIZED`; the swap authority, a client badge that names no process,
+/// is refused a label that looks up the sender's record with
+/// `INVALID_ARGUMENT` and a procmgr-only label with `UNAUTHORIZED`.
 fn require_refusals(swap: u64)
 {
     for label in [
@@ -311,17 +315,26 @@ fn require_refusals(swap: u64)
             reply.label
         );
     }
-    let reply = swap_call(
-        swap,
-        &IpcMessage::new(memmgr_labels::QUERY_POOL_STATUS),
-        "QUERY_POOL_STATUS",
-    );
-    assert_eq!(
-        reply.label,
-        memmgr_errors::UNAUTHORIZED,
-        "{PHASE}: QUERY_POOL_STATUS on the swap authority replied {:#x}",
-        reply.label
-    );
+    for (label, expected, what) in [
+        (
+            memmgr_labels::QUERY_MEMORY_USAGE,
+            memmgr_errors::INVALID_ARGUMENT,
+            "QUERY_MEMORY_USAGE",
+        ),
+        (
+            memmgr_labels::PROCESS_DIED,
+            memmgr_errors::UNAUTHORIZED,
+            "PROCESS_DIED",
+        ),
+    ]
+    {
+        let reply = swap_call(swap, &IpcMessage::new(label), what);
+        assert_eq!(
+            reply.label, expected,
+            "{PHASE}: {what} on the swap authority replied {:#x}",
+            reply.label
+        );
+    }
 }
 
 /// The chi-square of `bytes`' counts over the 256 byte values, rounded

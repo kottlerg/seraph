@@ -1660,29 +1660,33 @@ pub fn served_on_handle_only(opcode: u64) -> bool
     )
 }
 
-/// The error procmgr refuses `opcode` with for the kind of cap it came on,
-/// read from the request's `badge` as received ([`request_badge`]: a
-/// process handle's is of kind `PROCESS_HANDLE`), before it serves it:
-/// `INVALID_BADGE` for a label not served on a handle
-/// ([`served_on_handle`]), and `UNAUTHORIZED` for a label served on a
-/// handle alone ([`served_on_handle_only`]) sent on any other cap; `None`
-/// when it serves it.
+/// The error procmgr refuses `opcode` with for the kind of the badge it came
+/// on, read from the request's `badge` as received, before it serves it
+/// (docs/capability-model.md § Kind and rights pattern): `UNAUTHORIZED` for
+/// a label sent on a badge of a kind procmgr does not serve it on, `None`
+/// when it serves it. A client badge (kind 0, a process's own cap or an
+/// authority) is served every label but `RELEASE_HOLD` and those served on a
+/// process handle alone ([`served_on_handle_only`]); a process handle every
+/// label [`served_on_handle`] admits but `RELEASE_HOLD`; a release token
+/// `RELEASE_HOLD` alone; and a badge of any other kind nothing.
 #[must_use]
 pub fn sender_refusal(opcode: u64, badge: u64) -> Option<u64>
 {
-    let (_, on_handle) = request_badge(badge);
-    if on_handle && !served_on_handle(opcode)
+    use ipc::procmgr_labels::{PROCESS_HANDLE, RELEASE_HOLD, RELEASE_TOKEN};
+    let kind = Badge::from_raw(badge).kind();
+    let served = if kind == ipc::badge::Kind::CLIENT
     {
-        Some(ipc::procmgr_errors::INVALID_BADGE)
+        opcode != RELEASE_HOLD && !served_on_handle_only(opcode)
     }
-    else if !on_handle && served_on_handle_only(opcode)
+    else if kind == PROCESS_HANDLE
     {
-        Some(ipc::procmgr_errors::UNAUTHORIZED)
+        opcode != RELEASE_HOLD && served_on_handle(opcode)
     }
     else
     {
-        None
-    }
+        kind == RELEASE_TOKEN && opcode == RELEASE_HOLD
+    };
+    (!served).then_some(ipc::procmgr_errors::UNAUTHORIZED)
 }
 
 /// Whether procmgr's own `CSpace` held its headroom for the request being
@@ -2765,7 +2769,7 @@ mod tests
     #[test]
     fn sender_refusal_matches_each_label_to_its_cap()
     {
-        use ipc::procmgr_errors::{INVALID_BADGE, UNAUTHORIZED};
+        use ipc::procmgr_errors::UNAUTHORIZED;
         use ipc::procmgr_labels::{
             BIND_DEATH_OBSERVER, DECLARE_NO_CORE, DECLARE_NO_DEBUG, QUERY_PROCESS, READ_VERIFIED,
             REGISTER_THREAD,
@@ -2780,7 +2784,7 @@ mod tests
             READ_VERIFIED,
         ]
         {
-            assert_eq!(sender_refusal(opcode, handle), Some(INVALID_BADGE));
+            assert_eq!(sender_refusal(opcode, handle), Some(UNAUTHORIZED));
             assert_eq!(sender_refusal(opcode, own), None);
         }
         // The observer bind is the creator's: refused on any other cap.
@@ -2789,7 +2793,7 @@ mod tests
         // Quiescing is the process's own consent, a checkpoint its controller's.
         assert_eq!(
             sender_refusal(ipc::procmgr_labels::QUIESCE, handle),
-            Some(INVALID_BADGE)
+            Some(UNAUTHORIZED)
         );
         assert_eq!(sender_refusal(ipc::procmgr_labels::QUIESCE, own), None);
         assert_eq!(
@@ -2803,6 +2807,49 @@ mod tests
         // Every other label is served on both.
         assert_eq!(sender_refusal(QUERY_PROCESS, handle), None);
         assert_eq!(sender_refusal(QUERY_PROCESS, own), None);
+    }
+
+    #[test]
+    fn sender_refusal_refuses_a_badge_of_another_kind()
+    {
+        use ipc::badge::{Badge, Kind, Rights};
+        use ipc::procmgr_errors::UNAUTHORIZED;
+        use ipc::procmgr_labels::{
+            DECLARE_NO_DEBUG, DESTROY_PROCESS, QUERY_PROCESS, RELEASE_HOLD, START_PROCESS,
+        };
+        let (own, handle) = (0x50, handle_of(0x50));
+        let token = crate::release_token_badge(0x50).unwrap();
+        // The release token is served `RELEASE_HOLD` alone, and no other
+        // badge is served it.
+        assert_eq!(sender_refusal(RELEASE_HOLD, token), None);
+        for opcode in [
+            DESTROY_PROCESS,
+            QUERY_PROCESS,
+            START_PROCESS,
+            DECLARE_NO_DEBUG,
+        ]
+        {
+            assert_eq!(sender_refusal(opcode, token), Some(UNAUTHORIZED));
+        }
+        assert_eq!(sender_refusal(RELEASE_HOLD, own), Some(UNAUTHORIZED));
+        assert_eq!(sender_refusal(RELEASE_HOLD, handle), Some(UNAUTHORIZED));
+        // A kind the main endpoint does not define is served nothing.
+        let other = Badge::new(Kind::new::<3>(), Rights::NONE, 0x50)
+            .unwrap()
+            .raw();
+        for opcode in [
+            QUERY_PROCESS,
+            DESTROY_PROCESS,
+            RELEASE_HOLD,
+            DECLARE_NO_DEBUG,
+        ]
+        {
+            assert_eq!(sender_refusal(opcode, other), Some(UNAUTHORIZED));
+        }
+        // An authority's rights leave a client badge served as one.
+        let auth = authority(ipc::procmgr_labels::DEBUG_AUTHORITY);
+        assert_eq!(sender_refusal(QUERY_PROCESS, auth), None);
+        assert_eq!(sender_refusal(RELEASE_HOLD, auth), Some(UNAUTHORIZED));
     }
 
     #[test]
@@ -4313,7 +4360,7 @@ mod tests
         let handle = handle_of(own);
         assert_eq!(
             sender_refusal(REGISTER_END_QUEUE, handle),
-            Some(ipc::procmgr_errors::INVALID_BADGE)
+            Some(ipc::procmgr_errors::UNAUTHORIZED)
         );
         assert_eq!(sender_refusal(REGISTER_END_QUEUE, own), None);
         for opcode in [LIST_CHILDREN, DESTROY_CHILD]

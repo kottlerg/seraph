@@ -2264,8 +2264,8 @@ fn run_held_child_to_teardown(handle: u64)
 /// process handle, whose badge is of another kind than the release token's
 /// (`RELEASE_TOKEN`) as every copy of the child's own procmgr cap's is, is
 /// refused and the hold stays; `RELEASE_HOLD` on a live child, or on one
-/// never started, finds nothing to release; `DESTROY_PROCESS` on the token
-/// names no process and leaves the child; and a held child destroyed before
+/// never started, finds nothing to release; `DESTROY_PROCESS` on the token,
+/// a badge of another kind than the label's, is refused and leaves the child; and a held child destroyed before
 /// its start is reclaimed at once. This is the procmgr
 /// side of devmgr's order for a DMA-capable driver (docs/process-lifecycle.md
 /// § Process Death); no boot can kill a `VirtIO` driver with a request in
@@ -2287,13 +2287,12 @@ pub fn procmgr_dma_hold_phase(_: &Caps)
             procmgr_errors::INVALID_BADGE,
             "RELEASE_HOLD on a live held child",
         );
-        // The token is a badge of its own kind over the child's badge, so no
-        // other label names the child on it: a destroy sent on it names no
-        // live process, and the child is untouched.
+        // The token is a badge of its own kind, served `RELEASE_HOLD` alone:
+        // a destroy sent on it is refused, and the child is untouched.
         expect_reply(
             child.token,
             &IpcMessage::new(procmgr_labels::DESTROY_PROCESS),
-            procmgr_errors::SUCCESS,
+            procmgr_errors::UNAUTHORIZED,
             "DESTROY_PROCESS on a held child's release token",
         );
         assert_eq!(

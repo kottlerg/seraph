@@ -13,7 +13,7 @@
 //! - a `CHECKPOINT` of the child before it quiesces is refused
 //!   `NOT_QUIESCED`, one without an account `INVALID_ARGUMENT`, and one on
 //!   svctest's own procmgr cap, which is no process handle, `UNAUTHORIZED`;
-//!   a `QUIESCE` on the child's process handle is refused `INVALID_BADGE`;
+//!   a `QUIESCE` on the child's process handle is refused `UNAUTHORIZED`;
 //! - the child's quiesce with a `std::fs::File` open is refused
 //!   `ResourceBusy`, and once the file is closed the fs release handler, the
 //!   runtime's own thread, does not refuse it;
@@ -391,7 +391,7 @@ fn refusals(handle: u64)
     let quiesce = IpcMessage::builder(procmgr_labels::QUIESCE).build();
     assert_eq!(
         call(handle, &quiesce, "QUIESCE").label,
-        procmgr_errors::INVALID_BADGE,
+        procmgr_errors::UNAUTHORIZED,
         "{PHASE}: a QUIESCE on a process handle"
     );
 }

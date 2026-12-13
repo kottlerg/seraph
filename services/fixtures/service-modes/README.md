@@ -69,15 +69,16 @@ that lacks its endpoint or nonce logs `FATAL: worker-fault: ...`.
 A third role, selected by argv `service-modes crasher boot-fault`, checks that svcmgr routes the
 death of a service that dies before its bootstrap request. Its recipe,
 `rootfs/system/config/svcmgr/tests/crasher-boot.svc` (`restart = on_failure`, `critical = no`,
-`namespace = subtree:/data/crasher-boot:LOOKUP+STAT+MUTATE_DIR`, `provides = crasher.boot`), is
-co-staged with `svctest` wherever `crasher.svc` is. Before it asks for its bootstrap round, an
-instance removes the token `/die-early` of its namespace (`/data/crasher-boot/die-early`): when the
+`namespace = subtree:/data/machine/state/crasher-boot:LOOKUP+STAT+MUTATE_DIR`, `provides =
+crasher.boot`), is co-staged with `svctest` wherever `crasher.svc` is. Before it asks for its
+bootstrap round, an instance removes the token `/die-early` of its namespace
+(`/data/machine/state/crasher-boot/die-early`): when the
 removal succeeds it logs `boot-fault: token taken` and
 faults its main thread; when the token is not there it serves as the `worker-fault` role does, on
-`crasher.boot`. Any other failure of the removal logs `FATAL: boot-fault: ...`. The data partition
-ships the token (`rootfs/data/crasher-boot/die-early`), so the first launch dies so, and svctest's
-`svcmgr_boot_death` phase writes it again before it faults a serving instance's worker, so a
-restart dies so too.
+`crasher.boot`. Any other failure of the removal logs `FATAL: boot-fault: ...`. The root partition
+ships the token (`rootfs/data/machine/state/crasher-boot/die-early`), so the first launch dies so,
+and svctest's `svcmgr_boot_death` phase writes it again before it faults a serving instance's
+worker, so a restart dies so too.
 
 The `worker-fault` role also runs under a second recipe,
 `rootfs/system/config/svcmgr/tests/crasher-once.svc` (`restart = never`, `critical = no`,

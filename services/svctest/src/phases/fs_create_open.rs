@@ -19,14 +19,14 @@
 //! session whose node is at its max a create, and an open of an existing file, are `LIMIT` and make
 //! no entry. Three children drive std's create: a `fs-create-open-full` child
 //! ([`full_session_main`]) fills its node to its max and its session with the
-//! `/data` driver to its pages, and its `File::create` and `create_new` fail
+//! `/data/owners` driver to its pages, and its `File::create` and `create_new` fail
 //! with no entry made; a `fs-create-open-cwd` child ([`cwd_at_max_main`]),
-//! whose working directory procmgr installed from the `/data/svctest` cap
+//! whose working directory procmgr installed from the `/data/owners/svctest` cap
 //! with its grant right kept, creates a file by a relative path at its max,
-//! with no session with the `/data` driver, and the refused session start
+//! with no session with the `/data/owners` driver, and the refused session start
 //! fails the create with no entry made; and a `fs-create-open-send-only`
 //! child ([`send_only_main`]), whose root is a `SEND`-only cap on
-//! `/data/svctest`, has its create refused `PermissionDenied` with no entry
+//! `/data/owners/svctest`, has its create refused `PermissionDenied` with no entry
 //! made, and finds the working directory std's spawn inherited with the grant
 //! right svctest's own carries.
 
@@ -244,7 +244,7 @@ fn create_in(
     create_open(dir, name, flags, &[session_copy(session)], ipc_buf)
 }
 
-/// A cap on `/data/svctest` with every right but `LOOKUP`.
+/// A cap on `/data/owners/svctest` with every right but `LOOKUP`.
 fn no_lookup_dir(ipc_buf: *mut u64) -> u64
 {
     use namespace_protocol::{NamespaceRights, rights};
@@ -254,11 +254,11 @@ fn no_lookup_dir(ipc_buf: *mut u64) -> u64
             .difference(NamespaceRights::from_raw(rights::LOOKUP))
             .raw(),
     );
-    let (data, _kind, _size) = ns_lookup(std::os::seraph::root_dir_cap(), b"data", 0xFFFF, ipc_buf)
-        .expect("lookup of /data");
+    let data = crate::ipc_util::fs::owners_cap(ipc_buf);
     let dir = ns_lookup(data, b"svctest", mask, ipc_buf);
     let _ = syscall::cap_delete(data);
-    dir.expect("lookup of /data/svctest without LOOKUP").0
+    dir.expect("lookup of /data/owners/svctest without LOOKUP")
+        .0
 }
 
 /// The size of the file `name` in `dir`, `None` when `dir` holds no such
@@ -287,7 +287,7 @@ fn close(open: u64, ipc_buf: *mut u64)
 }
 
 /// The raw requests, in a session charged to a two-page node, on
-/// `/data/svctest` (`svctest`).
+/// `/data/owners/svctest` (`svctest`).
 fn raw_requests(svctest: u64, ipc_buf: *mut u64)
 {
     let names = [NEW, LIMITED, NO_SESSION, EXISTING_ALONE, DIR];
@@ -296,7 +296,7 @@ fn raw_requests(svctest: u64, ipc_buf: *mut u64)
     let node = sub_node(top, SESSION_MAX, "NODE_CREATE of the session's node");
     let (session, liveness) =
         fs_session(svctest, charge_handle(node, "NODE_CHARGE_HANDLE"), ipc_buf)
-            .expect("FS_SESSION on the /data/svctest directory cap");
+            .expect("FS_SESSION on the /data/owners/svctest directory cap");
     raw_creates(svctest, session, ipc_buf);
     let (file, opens) = raw_creates_at_max(svctest, session, ipc_buf);
     // The session ends at the close of its last open, its liveness cap gone.
@@ -512,13 +512,13 @@ fn procmgr_call(handle: u64, msg: &IpcMessage, step: &str, what: &str)
 }
 
 /// A `fs-create-open-full` child ([`full_session_main`]) fills its node and
-/// its session with the `/data` driver; its creates fail, and no entry is
+/// its session with the `/data/owners` driver; its creates fail, and no entry is
 /// made.
 fn full_session(svctest: u64, ipc_buf: *mut u64)
 {
     let what = "the fs-create-open-full child";
     remove_all(svctest, &[FULL_CREATE, FULL_CREATE_NEW], ipc_buf);
-    std::fs::write(format!("/data/svctest/{FULL_PROBE}"), PAYLOAD)
+    std::fs::write(format!("/data/owners/svctest/{FULL_PROBE}"), PAYLOAD)
         .expect("fs_create_open: write the probe file");
     let (process, thread) = budget::create_with_max(FULL_ROLE, AT_MAX_PAGES, what);
     let reason = budget::run_to_exit(process, what);
@@ -538,8 +538,8 @@ fn full_session(svctest: u64, ipc_buf: *mut u64)
     );
 }
 
-/// Child role: open `/data/svctest/` [`FULL_PROBE`] [`FULL_OPENS`] times
-/// and drop them, which starts std's session with the `/data` driver; touch
+/// Child role: open `/data/owners/svctest/` [`FULL_PROBE`] [`FULL_OPENS`] times
+/// and drop them, which starts std's session with the `/data/owners` driver; touch
 /// the stack; fill this process's node to its max; hold opens of the probe
 /// until the session's next page is refused; and create [`FULL_CREATE`] with
 /// `create` and [`FULL_CREATE_NEW`] with `create_new`, whose opens need that
@@ -550,7 +550,7 @@ fn full_session_main() -> !
     use std::io::ErrorKind;
     use std::process::exit;
 
-    let probe = format!("/data/svctest/{FULL_PROBE}");
+    let probe = format!("/data/owners/svctest/{FULL_PROBE}");
     let mut files = Vec::with_capacity(FULL_OPENS);
     for _ in 0..FULL_OPENS
     {
@@ -588,7 +588,7 @@ fn full_session_main() -> !
             .write(true)
             .create(!create_new)
             .create_new(create_new)
-            .open(format!("/data/svctest/{name}"))
+            .open(format!("/data/owners/svctest/{name}"))
         {
             Ok(_) => exit(CREATED),
             Err(e) if e.kind() == ErrorKind::QuotaExceeded =>
@@ -600,7 +600,7 @@ fn full_session_main() -> !
 }
 
 /// A `fs-create-open-cwd` child ([`cwd_at_max_main`]), whose working
-/// directory is `/data/svctest` as a `SEND_GRANT` lookup minted it, creates a
+/// directory is `/data/owners/svctest` as a `SEND_GRANT` lookup minted it, creates a
 /// file in it at its max; the create fails, and no entry is made.
 fn cwd_at_max(svctest: u64, ipc_buf: *mut u64)
 {
@@ -628,7 +628,7 @@ fn carries_grant(cap: u64) -> bool
 
 /// Child role: check that the working directory cap carries the grant right
 /// procmgr kept, open [`ESP_PROBE`] with std, which starts std's release
-/// handler and a session with the `/esp` driver but none with `/data`'s,
+/// handler and a session with the `/esp` driver but none with `/data/owners`'s,
 /// touch the stack, fill this process's node to its max, and create
 /// [`CWD_CREATE`] by a relative path: the session start the create takes
 /// first is refused. Exit 0 when the create fails with `QuotaExceeded` or
@@ -664,13 +664,13 @@ fn cwd_at_max_main() -> !
 }
 
 /// A `fs-create-open-send-only` child ([`send_only_main`]), spawned by std
-/// with a `SEND`-only cap on `/data/svctest` as its root, has its create in
+/// with a `SEND`-only cap on `/data/owners/svctest` as its root, has its create in
 /// the root refused, and no entry is made.
 fn send_only_root(svctest: u64, ipc_buf: *mut u64)
 {
     remove_all(svctest, &[SEND_ONLY_CREATE], ipc_buf);
     let root = syscall::cap_derive(svctest, syscall::RIGHTS_EP_SEND)
-        .expect("a SEND-only copy of the /data/svctest cap");
+        .expect("a SEND-only copy of the /data/owners/svctest cap");
     let cwd_grant = if carries_grant(std::os::seraph::current_dir_cap())
     {
         CWD_GRANT

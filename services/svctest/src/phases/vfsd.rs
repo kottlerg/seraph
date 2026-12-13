@@ -96,8 +96,8 @@ fn assert_mounts_answer(what: &str)
         );
     }
     assert!(
-        std::fs::metadata("/data").is_ok_and(|m| m.is_dir()),
-        "{what}: /data no longer resolves as a directory"
+        std::fs::metadata("/data/owners/svctest").is_ok_and(|m| m.is_dir()),
+        "{what}: /data/owners/svctest no longer resolves as a directory"
     );
 }
 
@@ -125,16 +125,16 @@ fn mount_deny_phase(caps: &Caps)
 /// `MOUNT` of the root role at `/` and of the data role at `/esp`, both
 /// already mount points, replies `TABLE_FULL` in every one of
 /// `REJECT_ROUNDS` rounds, and the mounted filesystems still answer
-/// afterwards. With the data partition named for `/data` alone
+/// afterwards. With the data partition named for `/data/owners` alone
 /// ([`data_named_for_data_path`]) the data role at `/esp` resolves on the
 /// boot disk, which carries no data partition, so the data role is asked
-/// at `/data`, where it resolves and the mount point is taken.
+/// at `/data/owners`, where it resolves and the mount point is taken.
 fn mount_rejects_mounted_paths_phase(caps: &Caps)
 {
     assert_ne!(caps.vfsd_mount, 0, "vfsd_mount_rejects: no vfsd.mount seed");
     let data_path = if data_named_for_data_path()
     {
-        "/data"
+        super::unmount::OWNERS
     }
     else
     {
@@ -157,11 +157,11 @@ fn mount_rejects_mounted_paths_phase(caps: &Caps)
 }
 
 /// `MOUNT` of the data role at a fresh path, while the data partition is
-/// mounted at `/data`, replies `TABLE_FULL` in every one of
+/// mounted at `/data/owners`, replies `TABLE_FULL` in every one of
 /// `REJECT_ROUNDS` rounds and installs nothing: one driver serves a
 /// partition (vfs-ipc-interface.md § Label 10). A second driver over the
 /// partition would show as `SUCCESS` and a path that resolves. With the
-/// data partition named for `/data` alone ([`data_named_for_data_path`])
+/// data partition named for `/data/owners` alone ([`data_named_for_data_path`])
 /// the fresh path resolves on the boot disk, which carries no data
 /// partition, and each round replies `NO_MOUNT` instead: a partition the
 /// statement names takes the role at its own path only.

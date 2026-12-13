@@ -17,7 +17,7 @@ use crate::runner::Phase;
 
 /// The data-role fixture xtask synthesises and the pack signs under its
 /// install path (`xtask/src/sysroot.rs`, `synthesise_svctest_verified`).
-pub(super) const VERIFIED_PATH: &str = "/data/svctest/signed/verified.dat";
+pub(super) const VERIFIED_PATH: &str = "/data/owners/svctest/signed/verified.dat";
 
 /// The fixture's body. Kept in sync with `xtask/src/sysroot.rs`,
 /// `SVCTEST_VERIFIED_BODY`.
@@ -25,13 +25,13 @@ const VERIFIED_BODY: &[u8] = b"seraph: the body procmgr's verified read returns\
 
 /// A copy of the fixture with one body byte flipped, which the phase
 /// writes.
-const TAMPERED_PATH: &str = "/data/svctest/tampered.dat";
+const TAMPERED_PATH: &str = "/data/owners/svctest/tampered.dat";
 
 /// A file with no signature, which the phase writes.
-const UNSIGNED_PATH: &str = "/data/svctest/unsigned.dat";
+const UNSIGNED_PATH: &str = "/data/owners/svctest/unsigned.dat";
 
 /// A synthesised 64 KiB fixture, past `READ_VERIFIED_MAX`.
-const OVERSIZED_PATH: &str = "/data/svctest/bench.bin";
+const OVERSIZED_PATH: &str = "/system/tests/data/bench.bin";
 
 pub fn phases() -> &'static [Phase]
 {
@@ -144,7 +144,7 @@ fn procmgr_read_verified_phase(_caps: &Caps)
 
     expect_refused(
         VERIFIED_PATH,
-        &Request::data("/data/svctest/signed/other.dat"),
+        &Request::data("/data/owners/svctest/signed/other.dat"),
         ErrorKind::InvalidData,
         "the fixture under another name",
     );

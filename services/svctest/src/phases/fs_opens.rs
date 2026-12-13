@@ -44,13 +44,13 @@ pub fn phases() -> &'static [Phase]
 
 const PAGE: usize = 4096;
 
-/// Write a file of `pages` pages at `/data/svctest/<name>` through `std::fs`
-/// and return the `/data/svctest` directory cap and the file's node cap.
+/// Write a file of `pages` pages at `/data/owners/svctest/<name>` through `std::fs`
+/// and return the `/data/owners/svctest` directory cap and the file's node cap.
 fn scratch_file(name: &str, pages: usize, ipc_buf: *mut u64) -> (u64, u64)
 {
     use std::io::Write;
 
-    let path = format!("/data/svctest/{name}");
+    let path = format!("/data/owners/svctest/{name}");
     let mut f = std::fs::File::create(&path).expect("fs_opens: create the scratch file");
     let page = vec![0x5Au8; PAGE];
     for _ in 0..pages
@@ -352,7 +352,7 @@ pub fn fs_eviction_routes_release_to_its_open_phase(_: &Caps)
     );
     let held_files: Vec<std::fs::File> = (0..HELD_FILES)
         .map(|i| {
-            std::fs::File::open("/data/svctest/bench.bin")
+            std::fs::File::open("/data/owners/svctest/large.bin")
                 .unwrap_or_else(|e| panic!("fs_eviction: holding open File {i}: {e}"))
         })
         .collect();

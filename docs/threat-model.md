@@ -375,11 +375,11 @@ use (§ Boot-Chain Signatures), so this boundary is about the parsers, not about
 - A named partition is bound to the PCI location the statement names for its disk, which the
   machine's topology sets and no disk proves. A disk placed at that location while the named disk is
   absent (not attached, removed, or not yet served) that carries the named unique GUID and type,
-  which are written on a disk and readable, takes that role (`/data` at its path, or swap, whose
-  pages it then stores and serves back); one placed there beside the named disk (two namespaces or
-  units behind one controller) denies it, skipped and logged, and the boot goes on. A statement
-  signed earlier at a security version the machine still admits verifies, and names what it named
-  ([#1416](https://github.com/kottlerg/seraph/issues/1416)).
+  which are written on a disk and readable, takes that role (`/data/owners` at its path, or swap,
+  whose pages it then stores and serves back); one placed there beside the named disk (two
+  namespaces or units behind one controller) denies it, skipped and logged, and the boot goes on. A
+  statement signed earlier at a security version the machine still admits verifies, and names what
+  it named ([#1416](https://github.com/kottlerg/seraph/issues/1416)).
 - Two disks at the boot controller's location that both carry the boot ESP (two namespaces or
   units behind one controller), or, with a controller that reports no PCI location, a copy of the
   boot disk anywhere, leave no boot disk, and the boot halts: a driver of such a controller
@@ -897,7 +897,7 @@ owner registry that is malformed or hostile in its content, within its signature
 
 **Assets.** Each owner's directory under `/data/owners` and the spaces granted to it; the servers
 an owner's sessions run and their clients; sessiond's availability, on which every session depends;
-the console's availability whatever `/data` holds; and machine state on the root partition.
+the console's availability whatever `/data/owners` holds; and machine state on the root partition.
 
 **Assumptions.** The system-wide assumptions above. A provisioning statement verifies in the
 machine-configuration role under its signed index, and image profiles and image policy in the
@@ -930,8 +930,7 @@ configuration role ([signing.md](signing.md)).
   (`services/sessiond`; [#2156](https://github.com/kottlerg/seraph/issues/2156)).
 - Machine state lives apart from owners' storage, vfsd never serves a `/data/owners` path from the
   root filesystem, and on the loss of owners' storage sessiond hangs up every session that holds it
-  (`services/vfsd`, `services/sessiond`; [#2122](https://github.com/kottlerg/seraph/issues/2122),
-  [#2138](https://github.com/kottlerg/seraph/issues/2138)).
+  (`services/vfsd`, `services/sessiond`; [#2138](https://github.com/kottlerg/seraph/issues/2138)).
 
 **Fuzz targets and proof harnesses.** None yet. The owner registry's record decoder, the profile
 and image-policy grammar and the configuration reader's records land with their properties, seeds,

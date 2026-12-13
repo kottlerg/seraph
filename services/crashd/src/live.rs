@@ -170,7 +170,7 @@ fn log(name: &[u8], ended: &Result<Written, Fail>)
     crate::bounded(|| match ended
     {
         Ok(core) => std::os::seraph::log!(
-            notice: "live core of {name} badge={} written /crash/{} size={}{}",
+            notice: "live core of {name} badge={} written /data/machine/crash/{} size={}{}",
             core.process,
             core.file,
             byte_size::ByteSize(core.bytes),

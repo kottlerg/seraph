@@ -5,9 +5,9 @@
 
 //! Build GPT disk images from sysroot contents. The images hold three FAT
 //! partitions, an EFI System Partition (from sysroot/esp/), a Seraph root
-//! partition (from sysroot/), and a Seraph data partition (from
-//! sysroot/data/) that vfsd auto-mounts at /data, and a raw Seraph swap
-//! partition. `disk.img` carries all four, or only the ESP and root, the data
+//! partition (from sysroot/, the machine's state under sysroot/data/machine/
+//! included), and a Seraph data partition (from sysroot/data/owners/) that
+//! vfsd auto-mounts at /data/owners, and a raw Seraph swap partition. `disk.img` carries all four, or only the ESP and root, the data
 //! and swap partitions then sitting together on `disk-data.img`, which the
 //! storage statement staged on the root partition names; the logical block
 //! size, 512 or 4096 bytes, is chosen per authoring. Every pack signs the sysroot for the
@@ -20,8 +20,10 @@
 //! rows (`crate::layers`): a ktest image holds nothing there, its ESP carrying
 //! the kernel layer's bundle; a services-layer harness's image no file of the
 //! programs layer; an image whose staged recipes name a test feature the whole
-//! system; and the default image no test feature. A file no install row places
-//! fails the pack. The refusal boots of the `signing` case pack through
+//! system; and the default image no test feature. An image that holds test
+//! features also carries a decoy copy of the owners' tree on its root
+//! partition ([`root_carries_decoy`]), which a boot shows vfsd never serves.
+//! A file no install row places fails the pack. The refusal boots of the `signing` case pack through
 //! [`create_disk_image_substituting`], which writes bytes the harness staged
 //! in place of named sysroot files and leaves the sysroot as it was.
 
@@ -53,8 +55,8 @@ const ESP_PARTITION_SIZE: u64 = 64 * 1024 * 1024;
 /// `--debug` rebuild and ample future components.
 const ROOT_PARTITION_SIZE: u64 = 192 * 1024 * 1024;
 
-/// Data partition size. Backs the `/data` mountpoint (namespace-marker
-/// fixture plus svctest scratch space); 256 MiB leaves generous headroom
+/// Data partition size. Backs the `/data/owners` mountpoint (the owners'
+/// storage: svctest's fixtures and scratch space); 256 MiB leaves generous headroom
 /// for the test phases' scratch writes.
 const DATA_PARTITION_SIZE: u64 = 256 * 1024 * 1024;
 
@@ -183,7 +185,7 @@ impl DiskLayout
 {
     /// The image a boot of this layout attaches as its second disk:
     /// `disk-data.img` when the layout puts the data partition there, so the
-    /// boot has its `/data`.
+    /// boot has its `/data/owners`.
     #[must_use]
     pub fn second_image(self, ctx: &BuildContext) -> Option<PathBuf>
     {
@@ -246,7 +248,7 @@ struct Keep
 pub struct Substitute
 {
     /// The file's path relative to the sysroot: under `esp/` on the ESP,
-    /// under `data/` on the data partition, and on the root partition
+    /// under `data/owners/` on the data partition, and on the root partition
     /// otherwise. The sysroot holds a file there.
     pub path: PathBuf,
     /// The host file whose bytes the partition holds in its place.
@@ -273,8 +275,9 @@ struct Sources
 /// The images hold three FAT partitions and a raw one:
 /// - ESP ([`ESP_PARTITION_SIZE`]): populated from `sysroot/esp/`
 /// - ROOT ([`ROOT_PARTITION_SIZE`]): populated from `sysroot/`
-///   excluding `esp/` and `data/`
-/// - DATA ([`DATA_PARTITION_SIZE`]): populated from `sysroot/data/`
+///   excluding `esp/` and, but for the decoy ([`root_carries_decoy`]),
+///   `data/owners/`
+/// - DATA ([`DATA_PARTITION_SIZE`]): populated from `sysroot/data/owners/`
 /// - SWAP ([`SWAP_PARTITION_SIZE`]): raw, left zero
 ///
 /// `disk.img` carries the ESP and ROOT, and DATA and SWAP too unless
@@ -296,9 +299,8 @@ struct Sources
 /// GUID (see [`boot_protocol::role_guids`]) so vfsd can identify each by
 /// role on the boot disk, and the statement can name DATA and SWAP on
 /// `disk-data.img` by their unique GUIDs. vfsd auto-mounts the data
-/// partition at `/data`. The data tree is placed only on the data partition, not
-/// duplicated onto root; vfsd's fall-through still serves `/data` from
-/// root on images that choose to carry it there instead.
+/// partition at `/data/owners`, and serves `/data/machine` from the root
+/// partition (docs/filesystem-layout.md § The machine's tree).
 pub fn create_disk_image(ctx: &BuildContext, arch: Arch, layout: DiskLayout) -> Result<()>
 {
     let harness = crate::sysroot::recorded_harness(ctx)?;
@@ -382,7 +384,7 @@ fn pack(
     let sources = Sources {
         esp: ctx.sysroot_esp(),
         root: ctx.sysroot.clone(),
-        data: ctx.sysroot.join("data"),
+        data: ctx.sysroot.join(OWNERS_DIR),
         substitutes,
         image,
     };
@@ -548,15 +550,15 @@ fn author_images(
         attributes: 0,
         contents: fat(&sources.root, on_root, keep("")),
     };
-    // The data tree is not also written to the root partition
-    // (populate_dir skips top-level data/).
+    // The owners' tree is written to the root partition only as the decoy
+    // (host_tree, root_carries_decoy).
     let data = Volume {
         name: "DATA",
         type_guid: role_guids::SERAPH_DATA,
         unique_guid: DATA_UNIQUE_GUID,
         bytes: DATA_PARTITION_SIZE,
         attributes: 0,
-        contents: fat(&sources.data, on_data, keep("data/")),
+        contents: fat(&sources.data, on_data, keep("data/owners/")),
     };
     let swap = Volume {
         name: "SWAP",
@@ -647,7 +649,7 @@ pub fn create_foreign_image(
 
 /// The storage statement the split layout stages for `disk-data.img` at
 /// `at`, at `storage_statement::PATH` on the root partition: the data
-/// partition at `/data` and the swap partition, each by its unique GUID,
+/// partition at `/data/owners` and the swap partition, each by its unique GUID,
 /// both on the disk at `at`'s location.
 #[must_use]
 pub fn statement(at: DataDisk) -> String
@@ -656,7 +658,7 @@ pub fn statement(at: DataDisk) -> String
     let named = [
         storage_statement::Named::new(
             storage_statement::Role::Data,
-            Some("/data"),
+            Some("/data/owners"),
             at.disk(),
             DATA_UNIQUE_GUID,
         ),
@@ -1047,7 +1049,7 @@ fn write_fat_partition(
 
 /// `substitutes`, whose paths are relative to the sysroot, split by the volume each lands
 /// on, `[ESP, root, data]`, each path made relative to its volume's directory: the ESP's
-/// under `esp/`, the data partition's under `data/`, and the root partition's every
+/// under `esp/`, the data partition's under `data/owners/`, and the root partition's every
 /// other.
 ///
 /// # Errors
@@ -1070,10 +1072,10 @@ fn split_substitutes(substitutes: &[Substitute]) -> Result<[Vec<Substitute>; 3]>
             };
             names.push(name);
         }
-        let (volume, within) = match names.split_first()
+        let (volume, within) = match names.as_slice()
         {
-            Some((first, rest)) if *first == "esp" => (0, rest),
-            Some((first, rest)) if *first == "data" => (2, rest),
+            [first, rest @ ..] if *first == "esp" => (0, rest),
+            [first, second, rest @ ..] if *first == "data" && *second == "owners" => (2, rest),
             _ => (1, names.as_slice()),
         };
         if let Some(list) = volumes.get_mut(volume)
@@ -1127,9 +1129,10 @@ fn substitute(tree: &mut [fat::Entry], path: &Path, source: &Path) -> Result<()>
 /// The files and directories under `host_dir`, in name order, as a FAT volume holds them.
 ///
 /// Skips build metadata (`.arch`, `.harness`, `.image-harness`, `.ktest-selection`, `NvVars`), the
-/// `esp` directory, and
-/// at the top of `sysroot_root` the `data` directory: `esp` and `data` are mount
-/// points with their own partitions, and so not root content. Entries other than files and
+/// `esp` directory, and, on the root partition (a `keep` with an empty prefix, or
+/// none), `data/owners` under `sysroot_root` unless the image carries the decoy
+/// ([`root_carries_decoy`]): `esp` and `data/owners` are mount points with their
+/// own partitions, and so not root content. Entries other than files and
 /// directories are skipped. With `keep`, so is each file the image's kind does not hold, by
 /// its install path (its path relative to `sysroot_root` after `keep.prefix`), and each
 /// directory that holds none of its files; a directory empty on the host is kept when the
@@ -1169,11 +1172,16 @@ fn host_tree(host_dir: &Path, sysroot_root: &Path, keep: Option<Keep>) -> Result
             continue;
         }
 
-        // `data` is a mount point with its own SERAPH_DATA partition, so it
-        // is excluded from the root partition (symmetric with `esp`). Skip
-        // it only at the sysroot top level — a nested `data/` elsewhere in
-        // the tree is still copied.
-        if name == "data" && host_dir == sysroot_root
+        // `data/owners` is a mount point with its own SERAPH_DATA partition,
+        // so it is excluded from the root partition (symmetric with `esp`)
+        // unless the image carries the decoy. Skip it only below the sysroot
+        // top level's `data` — a nested `data/owners` elsewhere is still
+        // copied.
+        let on_root = keep.is_none_or(|keep| keep.prefix.is_empty());
+        if on_root
+            && name == "owners"
+            && host_dir == sysroot_root.join("data")
+            && !keep.is_some_and(|keep| root_carries_decoy(keep.image))
         {
             continue;
         }
@@ -1245,6 +1253,23 @@ fn host_tree(host_dir: &Path, sysroot_root: &Path, keep: Option<Keep>) -> Result
         tree.push(fat::Entry { name, kind });
     }
     Ok(tree)
+}
+
+/// The owners' tree, relative to the sysroot: the data partition's files,
+/// which vfsd mounts at `/data/owners`.
+const OWNERS_DIR: &str = "data/owners";
+
+/// Whether an image of the kind `image` carries a decoy copy of the owners'
+/// tree (`data/owners/`) on its root partition, beside the data partition's.
+/// vfsd never serves owners' storage from the root filesystem
+/// (docs/storage.md § GPT Role-GUID Discovery), so a walk under
+/// `/data/owners` that reached it would be a defect; svctest's unmount phase
+/// shows none does. An image that holds test features carries it; the
+/// default image, which holds none, and the ktest image do not.
+#[must_use]
+pub fn root_carries_decoy(image: Image) -> bool
+{
+    matches!(image, Image::Services | Image::Harness)
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -1551,7 +1576,7 @@ mod tests
 
     // Defect caught: a split layout with no statement naming its second
     // image's partitions, so vfsd gives them no role and the boot has no
-    // `/data` and no swap; a statement vfsd's parser refuses; or a single
+    // `/data/owners` and no swap; a statement vfsd's parser refuses; or a single
     // image left with a statement naming partitions it carries, or with a
     // deployer's statement removed.
     #[test]
@@ -1572,7 +1597,7 @@ mod tests
                     .map(|entry| (entry.disk, entry.guid))
             };
             assert_eq!(
-                named(storage_statement::Role::Data, Some(b"/data")),
+                named(storage_statement::Role::Data, Some(b"/data/owners")),
                 Some((at.disk(), DATA_UNIQUE_GUID))
             );
             assert_eq!(
@@ -1690,7 +1715,7 @@ mod tests
     }
 
     // Defect caught: a split layout booted without its data disk, so the
-    // boot had no /data.
+    // boot had no /data/owners.
     #[test]
     fn only_a_split_layout_boots_a_second_image()
     {
@@ -1729,7 +1754,7 @@ mod tests
             ("esp/EFI/seraph/kernel", b"kernel".as_slice()),
             ("system/services/timed", b"timed"),
             ("system/services/drivers/timed", b"driver"),
-            ("data/note", b"note"),
+            ("data/owners/note", b"note"),
         ];
         for (path, bytes) in files
         {
@@ -1745,7 +1770,7 @@ mod tests
         let sources = |substitutes| Sources {
             esp: sysroot.join("esp"),
             root: sysroot.clone(),
-            data: sysroot.join("data"),
+            data: sysroot.join(OWNERS_DIR),
             substitutes,
             image: Image::Harness,
         };
@@ -1761,7 +1786,7 @@ mod tests
                 source: staged("timed.new", b"tampered timed"),
             },
             Substitute {
-                path: PathBuf::from("data/note"),
+                path: PathBuf::from("data/owners/note"),
                 source: staged("note.new", b"tampered note"),
             },
         ];
@@ -1790,6 +1815,8 @@ mod tests
             root.get("/system/services/drivers/timed"),
             file(b"driver").as_ref()
         );
+        // The decoy is the sysroot's file: a substitute lands on its own volume.
+        assert_eq!(root.get("/data/owners/note"), file(b"note").as_ref());
         let data = read_volume(
             &mut image,
             IMAGE_MARGIN + ESP_PARTITION_SIZE + ROOT_PARTITION_SIZE,
@@ -1807,6 +1834,7 @@ mod tests
             "system/services/drivers",
             "esp",
             "/system/services/timed",
+            "data/note",
         ]
         {
             let refused = vec![Substitute {
@@ -1852,7 +1880,7 @@ mod tests
         let sources = Sources {
             esp: sysroot.join("esp"),
             root: sysroot.clone(),
-            data: sysroot.join("data"),
+            data: sysroot.join(OWNERS_DIR),
             substitutes: Vec::new(),
             image: Image::Harness,
         };
@@ -1890,7 +1918,7 @@ mod tests
     }
 
     /// Every path the sysroot of [`each_kind_of_image_holds_what_its_kind_holds`] puts on
-    /// the root and data partitions (the latter under `/data`), its directories included.
+    /// the root and data partitions (the latter after `[data]`), its directories included.
     const EVERY: &[&str] = &[
         "/programs",
         "/programs/shell",
@@ -1914,11 +1942,21 @@ mod tests
         "/system/config/svcmgr/tests/svctest.svc",
         "/system/config/svcmgr/services",
         "/system/config/svcmgr/services/sessiond.svc",
-        "/crash",
-        "/log",
-        "/data/test.txt",
-        "/data/notes",
-        "/data/notes/a.txt",
+        "/system/tests/data",
+        "/system/tests/data/test.txt",
+        "/data",
+        "/data/machine",
+        "/data/machine/crash",
+        "/data/machine/log",
+        "/data/owners",
+        "/data/owners/notes",
+        "/data/owners/notes/a.txt",
+        "/data/owners/svctest",
+        "/data/owners/svctest/large.bin",
+        "[data]/notes",
+        "[data]/notes/a.txt",
+        "[data]/svctest",
+        "[data]/svctest/large.bin",
     ];
 
     // Defect caught: an image holding what its kind does not (a program, a
@@ -1927,7 +1965,9 @@ mod tests
     // the default image; any file on the kernel layer's root or data
     // partition), leaving out what its kind holds (a services-layer file whose
     // path shares a prefix with a programs-layer one, crashd's and logdisk's
-    // empty directories), or keeping a directory the omission emptied.
+    // empty directories), keeping a directory the omission emptied, or the
+    // decoy owners' tree on the root partition of an image that holds no test
+    // feature, or missing from one that does.
     #[test]
     fn each_kind_of_image_holds_what_its_kind_holds()
     {
@@ -1955,22 +1995,23 @@ mod tests
                 "system/config/svcmgr/services/sessiond.svc",
                 "binary = /system/services/sessiond\nargv = sessiond /programs/shell\n",
             ),
-            ("data/test.txt", "seraph"),
-            ("data/notes/a.txt", "a"),
+            ("system/tests/data/test.txt", "seraph"),
+            ("data/owners/notes/a.txt", "a"),
+            ("data/owners/svctest/large.bin", "large"),
         ]
         {
             let full = sysroot.join(path);
             fs::create_dir_all(full.parent().unwrap()).unwrap();
             fs::write(&full, bytes).unwrap();
         }
-        fs::create_dir_all(sysroot.join("crash")).unwrap();
-        fs::create_dir_all(sysroot.join("log")).unwrap();
+        fs::create_dir_all(sysroot.join("data/machine/crash")).unwrap();
+        fs::create_dir_all(sysroot.join("data/machine/log")).unwrap();
         let main = scratch.0.join("disk.img");
         let held = |image: Image| {
             let sources = Sources {
                 esp: sysroot.join("esp"),
                 root: sysroot.clone(),
-                data: sysroot.join("data"),
+                data: sysroot.join(OWNERS_DIR),
                 substitutes: Vec::new(),
                 image,
             };
@@ -1991,7 +2032,7 @@ mod tests
             )
             .unwrap();
             root.into_keys()
-                .chain(data.into_keys().map(|path| format!("/data{path}")))
+                .chain(data.into_keys().map(|path| format!("[data]{path}")))
                 .collect::<std::collections::BTreeSet<String>>()
         };
         let but = |absent: &[&str]| -> std::collections::BTreeSet<String> {
@@ -2022,7 +2063,8 @@ mod tests
                 "/system/tests",
                 "/system/services/drivers",
                 "/system/config/svcmgr/tests",
-                "/data/test.txt",
+                "/data/owners",
+                "[data]/svctest",
             ])
         );
         assert_eq!(held(Image::Kernel), but(EVERY));
@@ -2040,7 +2082,7 @@ mod tests
         let sources = Sources {
             esp: sysroot.join("esp"),
             root: sysroot.clone(),
-            data: sysroot.join("data"),
+            data: sysroot.join(OWNERS_DIR),
             substitutes: Vec::new(),
             image: Image::Harness,
         };

@@ -51,14 +51,15 @@ vfsd/
   [`docs/namespace-composition.md`](docs/namespace-composition.md).
 - **Root self-mount** — at startup, after parsing every disk's GPT,
   vfsd mounts the Seraph root partition at `/`, the ESP at `/esp`, and
-  the data partition at `/data` on its own initiative, before any
+  the data partition at `/data/owners` on its own initiative, before any
   service thread begins serving. The namespace dispatcher is spawned
-  first because the `/esp` and `/data` mounts re-enter vfsd's namespace
+  first because the `/esp` and `/data/owners` mounts re-enter vfsd's namespace
   endpoint to resolve `/system/services/fs/fatfs`; service threads are spawned
   only after the mounts, so `GET_SYSTEM_ROOT_CAP` is never served
-  against an unmounted root. The `/esp` and `/data` mounts are
-  best-effort: an absent partition is skipped (non-fatal) and the mount
-  point falls through to the root partition. See
+  against an unmounted root. The `/esp` and `/data/owners` mounts are
+  best-effort: an absent partition is skipped (non-fatal), after which
+  `/esp` falls through to the root partition and `/data/owners` is vfsd's
+  empty directory. See
   [`docs/namespace-composition.md`](docs/namespace-composition.md#two-endpoints-one-process)
   and [`docs/storage.md`](../../docs/storage.md).
 - **Service endpoint** — handles `MOUNT`, `UNMOUNT`, `GET_SYSTEM_ROOT_CAP`
@@ -118,7 +119,7 @@ vfsd/
   and the partition cap (see
   [`docs/namespace-composition.md`](docs/namespace-composition.md#mount-record)),
   from which an unmount tears the driver down. Each driver's `argv[0]`
-  is `fatfs:` and its mount path (`fatfs:/`, `fatfs:/data`).
+  is `fatfs:` and its mount path (`fatfs:/`, `fatfs:/data/owners`).
 - **Driver death and device loss** — vfsd's main thread, once the
   service threads run, waits on the death queue of every mount and on a
   watch of devmgr's `block` class. A driver's death restarts the driver
@@ -174,8 +175,8 @@ vfsd/
   disk the root self-mount fails. After root, vfsd reads the statement and
   auto-mounts the boot ESP (the partition the bootloader's descriptor
   names on the boot disk) at `/esp`, each data partition the statement
-  names at its path, and, unless it names one for `/data`, the boot
-  disk's `SERAPH_DATA` partition at `/data`; there is no
+  names at its path, and, unless it names one for `/data/owners`, the boot
+  disk's `SERAPH_DATA` partition at `/data/owners`; there is no
   `mounts.conf` and no `INGEST_CONFIG_MOUNTS` IPC. The runtime `MOUNT`
   handler decodes a `MountRole` byte from the wire payload and reuses
   the same resolution path. See

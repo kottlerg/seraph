@@ -74,25 +74,26 @@ fault count. It invokes no shutdown: the host test computes the verdict and kill
 ### Disk mode
 
 The mode runs on the split-data layout with the data disk behind the first root port from boot,
-so vfsd mounts `/data` at startup. It finds the root mount's driver by its process name `fatfs:/`
-(`LIST_PROCESSES`), writes a file under `/data`, holds it open, and logs `HOLDING a file open on
-/data; READY for the removal of its disk`, on which the host removes the disk. It then checks that:
+so vfsd mounts `/data/owners` at startup. It finds the root mount's driver by its process name
+`fatfs:/` (`LIST_PROCESSES`), writes a file under `/data/owners`, holds it open, and logs `HOLDING a
+file open on /data/owners; READY for the removal of its disk`, on which the host removes the disk.
+It then checks that:
 
 1. vfsd marked the disk removed: `MOUNT` answers `NO_MOUNT` where it answered `TABLE_FULL`;
-2. the mount is torn down: `/data` is not found;
+2. the mount is torn down: `/data/owners` is vfsd's empty directory again;
 3. the open file is stale: it fails with `StaleNetworkFileHandle`.
 
-It logs `TORN DOWN /data, its disk removed; READY for the re-added disk`, on which the host adds a
-copy of the disk, taken before the boot, behind the second root port, requires vfsd's line that the
-partition the storage statement names for `/data` is not on its disk and is seen on the copy, and
-then adds the disk again behind the first. Meanwhile the fixture's `MOUNT` answers `NO_MOUNT`. It
-then mounts `/data` through a fresh `MOUNT` on the disk back at the location the statement names,
-beside the copy, reads back the file, which the copy does not hold, and logs `MOUNTED /data on the
-re-added disk beside the copy of it`. It then stops
-the root driver's threads through a debug attach, checks that a lookup falling through at `/`
-errors within 30 s while `/data` still reads, logs `PASS`, and kills the root driver; vfsd exits and
-svcmgr shuts the system down. In the second storage boot, whose boot disk sits behind the port, the
-host removes the boot disk while the fixture waits.
+It logs `TORN DOWN /data/owners, its disk removed; READY for the re-added disk`, on which the host
+adds a copy of the disk, taken before the boot, behind the second root port, requires vfsd's line
+that the partition the storage statement names for `/data/owners` is not on its disk and is seen on
+the copy, and then adds the disk again behind the first. Meanwhile the fixture's `MOUNT` answers
+`NO_MOUNT`. It then mounts `/data/owners` through a fresh `MOUNT` on the disk back at the location
+the statement names, beside the copy, reads back the file, which the copy does not hold, and logs
+`MOUNTED /data/owners on the re-added disk beside the copy of it`. It then stops the root driver's
+threads through a debug attach, checks that a lookup falling through at `/` errors within 30 s while
+`/data/owners` still reads, logs `PASS`, and kills the root driver; vfsd exits and svcmgr shuts the
+system down. In the second storage boot, whose boot disk sits behind the port, the host removes the
+boot disk while the fixture waits.
 
 ---
 

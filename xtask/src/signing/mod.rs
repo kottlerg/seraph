@@ -87,9 +87,12 @@ const SIGNED_TREES: &[&str] = &["system/services", "programs", "system/tests"];
 /// data role, each under its install path: the data files a process reads
 /// from the root filesystem as trusted input through procmgr's verified
 /// read (docs/signing.md § Which Stage Verifies What): `system/config/devmgr/platform`
-/// the platform description tables devmgr reads, and `data/svctest/signed`
+/// the platform description tables devmgr reads, and `data/owners/svctest/signed`
 /// svctest's fixture of that read.
-const DATA_TREES: &[&str] = &["system/config/devmgr/platform", "data/svctest/signed"];
+const DATA_TREES: &[&str] = &[
+    "system/config/devmgr/platform",
+    "data/owners/svctest/signed",
+];
 
 /// The sysroot directories of configuration files a service reads through
 /// the directory's signed index (docs/signing.md § Configuration), each
@@ -2124,9 +2127,9 @@ mod tests
     fn a_file_under_a_data_tree_is_signed_in_the_data_role_under_its_install_path()
     {
         let arch = Arch::Riscv64;
-        let fixture = "data/svctest/signed/verified.dat";
-        let nested = "data/svctest/signed/sub/nested.dat";
-        let plain = "data/svctest/large.bin";
+        let fixture = "data/owners/svctest/signed/verified.dat";
+        let nested = "data/owners/svctest/signed/sub/nested.dat";
+        let plain = "data/owners/svctest/large.bin";
         let (root, ctx) = sysroot_of(
             "data-trees",
             &[

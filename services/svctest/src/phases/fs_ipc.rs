@@ -174,7 +174,7 @@ pub(crate) fn assert_bootstrap_bundle_header(phase: &str)
 
 pub fn fs_release_on_close_phase(_: &Caps)
 {
-    let path = "/data/svctest/large.bin";
+    let path = "/data/owners/svctest/large.bin";
 
     for iter in 0..8u32
     {
@@ -301,12 +301,11 @@ pub fn fs_rights_attenuation_phase(_: &Caps)
 
     let ipc_buf = std::os::seraph::current_ipc_buf();
 
-    let (data_cap, _kind, _) = ns_lookup(system_root_cap, b"data", 0xFFFF, ipc_buf)
-        .expect("fs_rights_attenuation: NS_LOOKUP /data failed");
+    let data_cap = crate::ipc_util::fs::tests_data_cap(ipc_buf);
 
     let stat_only = u64::from(rights::STAT);
     let (stat_cap, _kind, _) = ns_lookup(data_cap, b"test.txt", stat_only, ipc_buf)
-        .expect("fs_rights_attenuation: NS_LOOKUP /data/test.txt (STAT) failed");
+        .expect("fs_rights_attenuation: NS_LOOKUP /system/tests/data/test.txt (STAT) failed");
 
     let read_msg = ipc::IpcMessage::builder(ipc::fs_labels::FS_READ)
         .word(0, 0)
@@ -359,13 +358,13 @@ pub fn fs_rights_attenuation_phase(_: &Caps)
     let denied = namespace_protocol::NsError::PermissionDenied.as_label();
     assert!(
         matches!(empty, Err(code) if code == denied),
-        "fs_rights_attenuation: NS_LOOKUP /data/test.txt with empty rights returned {empty:?} \
+        "fs_rights_attenuation: NS_LOOKUP /system/tests/data/test.txt with empty rights returned {empty:?} \
          (expected Err(PermissionDenied={denied}))",
     );
     std::os::seraph::log!("fs_rights_attenuation: empty-rights NS_LOOKUP refused");
 
     let (full_cap, _kind, _) = ns_lookup(data_cap, b"test.txt", 0xFFFF, ipc_buf)
-        .expect("fs_rights_attenuation: NS_LOOKUP /data/test.txt (full) failed");
+        .expect("fs_rights_attenuation: NS_LOOKUP /system/tests/data/test.txt (full) failed");
 
     let read_msg = ipc::IpcMessage::builder(ipc::fs_labels::FS_READ)
         .word(0, 0)
@@ -668,7 +667,7 @@ fn malformed_write_and_remove(dir: u64, file: u64, ipc_buf: *mut u64)
 /// `FS_RENAME`s of `src` to `dst` in `dir` with a zero length on either
 /// side or a destination past the name bytes the message carries, and std's
 /// `File::create`, `create_dir` and `rename` of a name holding U+FFFF in
-/// `/data/svctest/invn` (`dir`), which are `InvalidInput`. `dir` must
+/// `/data/owners/svctest/invn` (`dir`), which are `InvalidInput`. `dir` must
 /// still list `before` after them.
 fn malformed_and_std_refusals(
     dir: u64,
@@ -702,8 +701,8 @@ fn malformed_and_std_refusals(
     );
 
     // Through std, the refusal is `InvalidInput`.
-    let std_src = "/data/svctest/invn/src.bin";
-    let std_bad = "/data/svctest/invn/std-\u{FFFF}.bin";
+    let std_src = "/data/owners/svctest/invn/src.bin";
+    let std_bad = "/data/owners/svctest/invn/std-\u{FFFF}.bin";
     let kind = |r: std::io::Result<()>| r.err().map(|e| e.kind());
     assert_eq!(
         kind(std::fs::File::create(std_bad).map(drop)),
@@ -980,7 +979,7 @@ pub fn fs_write_memory_phase(_: &Caps)
     let _ = unsafe { syscall::mem_unmap(info.self_aspace, va, 1) };
     let _ = syscall::cap_delete(file_cap);
 
-    let mut f = std::fs::File::open("/data/svctest/wrtf.bin").expect("open wrtf.bin");
+    let mut f = std::fs::File::open("/data/owners/svctest/wrtf.bin").expect("open wrtf.bin");
     let mut buf = vec![0u8; WRITE_LEN];
     let mut total = 0;
     while total < WRITE_LEN
@@ -1057,12 +1056,10 @@ pub fn fs_write_invariants_phase(_: &Caps)
         let scratch_name: &[u8] = b"inv_rights.bin";
         let _ = fs_remove(svctest_full, scratch_name, ipc_buf);
 
-        let root = std::os::seraph::root_dir_cap();
-        let (data_cap, _, _) =
-            ns_lookup(root, b"data", 0xFFFF, ipc_buf).expect("ns_lookup /data for attenuated walk");
+        let data_cap = crate::ipc_util::fs::owners_cap(ipc_buf);
         let attenuated = |parent_rights: u32| {
             ns_lookup(data_cap, b"svctest", u64::from(parent_rights), ipc_buf)
-                .expect("ns_lookup /data/svctest attenuated")
+                .expect("ns_lookup /data/owners/svctest attenuated")
                 .0
         };
 
@@ -1252,20 +1249,22 @@ pub fn fs_open_relative_phase(_: &Caps)
         std::env::current_dir().expect_err("std::env::current_dir() pre-set should still fail");
     assert_eq!(pre_err.kind(), std::io::ErrorKind::Unsupported);
 
-    std::os::seraph::set_current_dir("/data").expect("set_current_dir(/data) failed");
+    std::os::seraph::set_current_dir("/system/tests/data")
+        .expect("set_current_dir(/system/tests/data) failed");
     assert_ne!(std::os::seraph::current_dir_cap(), 0);
 
     assert_eq!(
         std::env::current_dir().expect("std::env::current_dir after cap-native set"),
-        std::path::PathBuf::from("/data"),
+        std::path::PathBuf::from("/system/tests/data"),
         "std::env::current_dir disagrees with cap-native set_current_dir",
     );
 
-    std::env::set_current_dir("/data").expect("std::env::set_current_dir(/data) failed");
+    std::env::set_current_dir("/system/tests/data")
+        .expect("std::env::set_current_dir(/system/tests/data) failed");
     assert_ne!(std::os::seraph::current_dir_cap(), 0);
     assert_eq!(
         std::env::current_dir().expect("std::env::current_dir after std-env set"),
-        std::path::PathBuf::from("/data"),
+        std::path::PathBuf::from("/system/tests/data"),
     );
 
     let mut f = File::open("test.txt").expect("relative open after set_current_dir failed");
@@ -1273,7 +1272,7 @@ pub fn fs_open_relative_phase(_: &Caps)
     f.read_to_string(&mut buf).expect("relative read failed");
     assert!(!buf.is_empty(), "relative open returned empty file");
 
-    let abs_meta = File::open("/data/test.txt")
+    let abs_meta = File::open("/system/tests/data/test.txt")
         .expect("absolute open after set_current_dir failed")
         .metadata()
         .expect("absolute metadata failed");
@@ -1282,6 +1281,10 @@ pub fn fs_open_relative_phase(_: &Caps)
         buf.len() as u64,
         "absolute and relative opens disagree on size",
     );
+
+    // The cwd svctest starts with, on the data partition, which the unmount
+    // phases rely on.
+    super::unmount::set_cwd_to_owners();
 }
 
 /// A name that needs an LFN run, created in a fresh directory whose
@@ -1796,7 +1799,7 @@ fn opens_outstanding(node_cap: u64, open: u64, slots: usize, ipc_buf: *mut u64)
 /// per-open eviction phase (`fs_opens`), which runs first and writes it, and
 /// the slot-reuse phase, which removes it, since writing it is most of either
 /// phase's time.
-pub(crate) const SLOT_REUSE_PATH: &str = "/data/svctest/slotreuse.bin";
+pub(crate) const SLOT_REUSE_PATH: &str = "/data/owners/svctest/slotreuse.bin";
 pub(crate) const SLOT_REUSE_NAME: &[u8] = b"slotreuse.bin";
 
 /// Write the slot-reuse file unless a file of its size is already there, and

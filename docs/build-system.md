@@ -524,16 +524,20 @@ sysroot/
                           # entries in xtask/src/commands/build.rs
                           # SPECS). Loaded by procmgr from the root
                           # partition via VFS at runtime.
-  data/                   # Data files used by fs / namespace tests
-                          # (from rootfs/), plus deterministic svctest
-                          # fixtures synthesised under data/svctest/,
-                          # which svctest also uses as scratch space;
-                          # data/svctest/signed/ is signed in the data
-                          # role (docs/signing.md § Signing).
-  crash/                  # Created empty: the directory crashd writes
+  data/
+    machine/              # The machine's state, on the root partition:
+      crash/              # Created empty: the directory crashd writes
                           # cores to (services/crashd/docs/core-format.md).
-  log/                    # Created empty: the directory logdisk writes
+      log/                # Created empty: the directory logdisk writes
                           # the log to (services/logdisk/README.md).
+      state/              # Created empty: svcmgr makes a recipe's
+                          # state/<name>/ in it (state = yes).
+    owners/               # The data partition's tree, mounted at
+                          # /data/owners: deterministic svctest fixtures
+                          # synthesised under data/owners/svctest/, which
+                          # svctest also uses as scratch space;
+                          # data/owners/svctest/signed/ is signed in the
+                          # data role (docs/signing.md § Signing).
 ```
 
 The UEFI firmware discovers the bootloader at `EFI/BOOT/BOOT<arch>.EFI`
@@ -543,19 +547,18 @@ directory within the EFI partition.
 
 `system/tests/` holds the test harnesses, per-program testers, and test fixtures,
 but test-only artifacts also install under `system/services/drivers/`,
-`system/config/svcmgr/tests/`, `system/config/devmgr/tests/`, and `data/`;
+`system/config/svcmgr/tests/`, `system/config/devmgr/tests/`, and `data/owners/`;
 [testing.md § Sysroot layout](testing.md#sysroot-layout) lists them.
 
-Non-ESP, non-`data` directories (`system/kernel/`, `system/services/`, `programs/`, `system/tests/`,
-`system/config/`, `crash/`, `log/`) populate the GPT image's root partition, which userspace
-services mount via vfsd / fatfs after boot. `data/` populates a
+Non-ESP, non-`data/owners` directories (`system/kernel/`, `system/services/`, `programs/`,
+`system/tests/`, `system/config/`, `data/machine/`) populate the GPT image's root partition, which
+userspace services mount via vfsd / fatfs after boot. `data/owners/` populates a
 dedicated `SERAPH_DATA` partition instead of the root partition; vfsd
-auto-mounts it at `/data`. (vfsd would also serve `/data` from a root-fs
-directory via fall-through, so carrying it on its own partition is a
-disk-authoring choice — see [storage.md](storage.md); the in-tree image
-uses the partition.) The split mirrors real deployments: anything the
+auto-mounts it at `/data/owners` and never serves that path from the root
+partition, so owners' storage is on the data partition or nowhere (see
+[storage.md](storage.md)). The split mirrors real deployments: anything the
 firmware must reach lives on the ESP; everything else lives on the root
-partition, except the discoverable `/data` mountpoint.
+partition, except the discoverable `/data/owners` mountpoint.
 
 The ESP is derived from the installed files ([boot-media.md](boot-media.md)): every object on it,
 the bootloader and the kernel included, is a byte copy of a file installed in the sysroot (on the
@@ -586,9 +589,10 @@ The `esp/` and root-partition trees are populated from two sources:
 - Static files in [`rootfs/`](../rootfs/) are mirrored directly into
   the sysroot — every file's path under `rootfs/` is its path under
   `sysroot/`. The mirror is authoritative over the subtrees it owns
-  (`system/config/`, `data/`): files deleted from `rootfs/` are pruned from the
-  sysroot on the next build, while the installed binaries above and the
-  synthesised `data/svctest/` fixtures are left untouched (see
+  (`system/config/`, `system/tests/data/`, `data/`): files deleted from
+  `rootfs/` are pruned from the sysroot on the next build, while the installed
+  binaries above, outside those subtrees, and the synthesised fixtures, which
+  the build keeps by name, are left untouched (see
   [`rootfs/README.md`](../rootfs/README.md)).
 
 Each packing of a disk image signs the kernel, the ELF images under `system/services/`, `programs/`

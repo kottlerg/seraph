@@ -9,8 +9,8 @@
 # boot with no framebuffer (headless) leaves it serving no driver, and the
 # benchmark logs a SKIP line. pwrmgr.shutdown is the SHUTDOWN_AUTHORITY SEND
 # ubench powers the system off through once it logged its pass marker.
-# fsbench, which ubench spawns, reads /data/svctest/bench.bin and writes a
-# scratch file beside it, so the namespace is universal.
+# fsbench, which ubench spawns, reads /system/tests/data/bench.bin and writes
+# a scratch file under /data/owners/svctest, so the namespace is universal.
 binary    = /system/tests/ubench
 priority  = 10
 sched_max = 10
@@ -18,5 +18,5 @@ argv      = ubench
 restart   = never
 critical  = no
 namespace = universal
-cwd       = /data
+cwd       = /data/owners
 seed      = devmgr.class.framebuffer pwrmgr.shutdown

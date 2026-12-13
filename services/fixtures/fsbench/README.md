@@ -38,14 +38,14 @@ services/fixtures/fsbench/
 
 ## Fixture
 
-`fsbench` reads `/data/svctest/bench.bin`, a 64 KiB file that xtask synthesises into the
+`fsbench` reads `/system/tests/data/bench.bin`, a 64 KiB file that xtask synthesises into the
 sysroot at build time rather than storing it under `rootfs/`
 ([rootfs/README.md](../../../rootfs/README.md)). Byte `i` holds `i & 0xFF`. Before timing,
 `fsbench` checks the first 64 bytes against that pattern and checks that a read starting at
 offset 4080, which straddles a page tail, returns `0xF0` first.
 
-The writes rewrite `/data/svctest/fsbench-write.bin`, a scratch file `fsbench` creates beside the
-fixture, writes to 64 KiB before the first timed write, so no timed write extends the file, and
+The writes rewrite `/data/owners/svctest/fsbench-write.bin`, a scratch file `fsbench` creates beside
+the fixture, writes to 64 KiB before the first timed write, so no timed write extends the file, and
 removes once the writes end. Its pages hold byte `i % 251` at offset `i` within the page, which
 differs from every fixture page, so a write that reached the fixture instead fails its check.
 
@@ -136,12 +136,11 @@ measured, and their closes fall outside the span and the placement reads too.
 ## Output
 
 Lines are logged under the name `fsbench`. The run opens with
-`starting, fixture=/data/svctest/bench.bin read_iters=<n> write_iters=<n>`, emits one result line
-per size and path of each case, then the `open` case's, and closes with `done`. Each result line
-has the form
-[shared/bench/README.md § Result line](../../../shared/bench/README.md#result-line) specifies, where
-`<bytes>` is the size, `<path>` is `inline` or `frame` for a read and `frame` for a write, and
-`n=` is the case's iteration count:
+`starting, fixture=/system/tests/data/bench.bin read_iters=<n> write_iters=<n>`, emits one result
+line per size and path of each case, then the `open` case's, and closes with `done`. Each result
+line has the form [shared/bench/README.md § Result
+line](../../../shared/bench/README.md#result-line) specifies, where `<bytes>` is the size, `<path>`
+is `inline` or `frame` for a read and `frame` for a write, and `n=` is the case's iteration count:
 
 ```text
 bench fsbench.read size=<bytes> path=<path> arch=<arch> cpus=<k> unit=cycles
@@ -200,7 +199,7 @@ memory-cap `read` that returns `Interrupted` is retried, not a failure.
 
 | Document | Content |
 |---|---|
-| [docs/testing.md](../../../docs/testing.md) | Test fixtures under `/programs/` and the `/data/` fixtures |
+| [docs/testing.md](../../../docs/testing.md) | Test fixtures under `/programs/` and the `/system/tests/data/` and `/data/owners/` fixtures |
 | [Filesystem Driver Protocol](../../fs/docs/fs-driver-protocol.md) | `FS_READ`, `FS_READ_MEMORY` and `FS_WRITE_MEMORY`, the client read and write policy, and recorded `fsbench` results |
 | [rootfs/README.md](../../../rootfs/README.md) | Build-synthesised data fixtures |
 

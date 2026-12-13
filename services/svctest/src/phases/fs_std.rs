@@ -103,7 +103,7 @@ pub fn reentry_main(role: &str)
 
 pub fn std_write_phase(_: &Caps)
 {
-    let path = "/data/svctest/std_w.bin";
+    let path = "/data/owners/svctest/std_w.bin";
     let _ = std::fs::remove_file(path);
     std::fs::write(path, b"hello std::fs").expect("std::fs::write");
     let got = std::fs::read(path).expect("std::fs::read");
@@ -114,7 +114,7 @@ pub fn std_write_phase(_: &Caps)
 pub fn std_create_phase(_: &Caps)
 {
     use std::io::Write;
-    let path = "/data/svctest/std_c.bin";
+    let path = "/data/owners/svctest/std_c.bin";
     let _ = std::fs::remove_file(path);
     {
         let mut f = std::fs::File::create(path).expect("File::create");
@@ -129,7 +129,7 @@ pub fn std_create_phase(_: &Caps)
 pub fn std_truncate_phase(_: &Caps)
 {
     use std::io::Write;
-    let path = "/data/svctest/std_t.bin";
+    let path = "/data/owners/svctest/std_t.bin";
     let _ = std::fs::remove_file(path);
     std::fs::write(path, vec![0xAAu8; 1024]).expect("seed 1 KiB");
     {
@@ -149,7 +149,7 @@ pub fn std_truncate_phase(_: &Caps)
 pub fn std_append_phase(_: &Caps)
 {
     use std::io::Write;
-    let path = "/data/svctest/std_a.bin";
+    let path = "/data/owners/svctest/std_a.bin";
     let _ = std::fs::remove_file(path);
     std::fs::write(path, b"head ").expect("seed");
     {
@@ -166,8 +166,8 @@ pub fn std_append_phase(_: &Caps)
 
 pub fn std_mkdir_remove_phase(_: &Caps)
 {
-    let d = "/data/svctest/std_d";
-    let f = "/data/svctest/std_d/inner.bin";
+    let d = "/data/owners/svctest/std_d";
+    let f = "/data/owners/svctest/std_d/inner.bin";
     let _ = std::fs::remove_file(f);
     let _ = std::fs::remove_dir(d);
 
@@ -181,8 +181,8 @@ pub fn std_mkdir_remove_phase(_: &Caps)
 
 pub fn std_rename_phase(_: &Caps)
 {
-    let a = "/data/svctest/std_r_a.bin";
-    let b = "/data/svctest/std_r_b.bin";
+    let a = "/data/owners/svctest/std_r_a.bin";
+    let b = "/data/owners/svctest/std_r_b.bin";
     let _ = std::fs::remove_file(a);
     let _ = std::fs::remove_file(b);
     std::fs::write(a, b"renameme").expect("seed");
@@ -218,10 +218,10 @@ pub fn std_rename_names_too_long_phase(_: &Caps)
 
 pub fn std_remove_dir_all_phase(_: &Caps)
 {
-    let top = "/data/svctest/std_tree";
-    let sub = "/data/svctest/std_tree/sub";
-    let f1 = "/data/svctest/std_tree/file.bin";
-    let f2 = "/data/svctest/std_tree/sub/leaf.bin";
+    let top = "/data/owners/svctest/std_tree";
+    let sub = "/data/owners/svctest/std_tree/sub";
+    let f1 = "/data/owners/svctest/std_tree/file.bin";
+    let f2 = "/data/owners/svctest/std_tree/sub/leaf.bin";
     let _ = std::fs::remove_dir_all(top);
 
     std::fs::create_dir(top).expect("create top");
@@ -244,7 +244,7 @@ pub fn std_remove_dir_all_phase(_: &Caps)
 pub fn std_bulk_write_phase(_: &Caps)
 {
     use std::io::{Read, Write};
-    let path = "/data/svctest/std_bulk.bin";
+    let path = "/data/owners/svctest/std_bulk.bin";
     let _ = std::fs::remove_file(path);
     let mut buf = vec![0u8; STD_BULK_LEN];
     for (i, b) in buf.iter_mut().enumerate()
@@ -429,7 +429,7 @@ pub fn std_frame_write_pool_phase(_: &Caps)
         calls_written,
         calls_dropped,
     } = measure_frame_writes(
-        "/data/svctest/std_frame_pool.bin",
+        "/data/owners/svctest/std_frame_pool.bin",
         ReadBack::LastWrite,
         |f, chunk| {
             f.write_all(chunk).expect("frame write");
@@ -474,7 +474,7 @@ pub fn std_frame_write_past_deadline_phase(_: &Caps)
         calls_written,
         calls_dropped,
     } = measure_frame_writes(
-        "/data/svctest/std_frame_deadline.bin",
+        "/data/owners/svctest/std_frame_deadline.bin",
         ReadBack::WarmUp,
         |f, chunk| {
             let wrote =
@@ -507,12 +507,12 @@ pub fn std_frame_write_past_deadline_phase(_: &Caps)
 
 pub fn std_read_dir_phase(_: &Caps)
 {
-    let d = "/data/svctest/STD_RD";
+    let d = "/data/owners/svctest/STD_RD";
     let _ = std::fs::remove_dir_all(d);
     std::fs::create_dir(d).expect("create_dir");
-    std::fs::write("/data/svctest/STD_RD/A.BIN", b"a").expect("A.BIN");
-    std::fs::write("/data/svctest/STD_RD/B.BIN", b"bb").expect("B.BIN");
-    std::fs::create_dir("/data/svctest/STD_RD/SUB").expect("create SUB");
+    std::fs::write("/data/owners/svctest/STD_RD/A.BIN", b"a").expect("A.BIN");
+    std::fs::write("/data/owners/svctest/STD_RD/B.BIN", b"bb").expect("B.BIN");
+    std::fs::create_dir("/data/owners/svctest/STD_RD/SUB").expect("create SUB");
 
     let mut saw_a = false;
     let mut saw_b = false;
@@ -556,7 +556,7 @@ pub fn std_read_dir_phase(_: &Caps)
 
 pub fn std_metadata_phase(_: &Caps)
 {
-    let f = "/data/svctest/std_md.bin";
+    let f = "/data/owners/svctest/std_md.bin";
     let _ = std::fs::remove_file(f);
     std::fs::write(f, b"meta").expect("seed");
     let md = std::fs::metadata(f).expect("metadata file");
@@ -564,13 +564,15 @@ pub fn std_metadata_phase(_: &Caps)
     assert!(!md.is_dir());
     assert_eq!(md.len(), 4);
 
-    let d = "/data/svctest";
+    let d = "/data/owners/svctest";
     let md_d = std::fs::metadata(d).expect("metadata dir");
     assert!(md_d.is_dir());
     assert!(!md_d.is_file());
 
     assert!(std::fs::exists(f).expect("exists present"));
-    assert!(!std::fs::exists("/data/svctest/__definitely_not_here__").expect("exists missing"));
+    assert!(
+        !std::fs::exists("/data/owners/svctest/__definitely_not_here__").expect("exists missing")
+    );
 
     std::fs::remove_file(f).expect("cleanup");
 }
@@ -584,7 +586,7 @@ pub fn std_metadata_phase(_: &Caps)
 )]
 pub fn std_open_options_invalid_phase(_: &Caps)
 {
-    let path = "/data/svctest/__ooopt.bin";
+    let path = "/data/owners/svctest/__ooopt.bin";
 
     let no_mode = std::fs::OpenOptions::new().open(path);
     assert!(no_mode.is_err(), "open with no access mode must reject");

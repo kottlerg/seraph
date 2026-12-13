@@ -14,7 +14,7 @@
 //!    else touches them.
 //! 2. [`fs_opens`], [`fs_ipc`], [`fs_std`], [`fs_sessions`], [`fs_create_open`], and
 //!    [`fs_faults`] near the end (but before [`pwrmgr`]). [`fs_opens`] comes before
-//!    [`fs_ipc`]: its eviction phase needs `/data`'s page cache cold (slots
+//!    [`fs_ipc`]: its eviction phase needs `/data/owners`'s page cache cold (slots
 //!    not yet provisioned), and it writes the slot-reuse file that
 //!    `fs_ipc`'s slot-reuse phase reads and removes.
 //! 3. `fs_open_relative_phase` last inside [`fs_ipc`]: it installs a
@@ -32,7 +32,7 @@
 //! 7. [`procmgr::logd_forward`] just after [`procmgr::spawn_only`]: it
 //!    reads its child's retired slot from logd before many other children
 //!    die and retire theirs, and polls until logd has drained the death.
-//! 8. [`unmount`] after every phase that uses `/data` or the cwd: it
+//! 8. [`unmount`] after every phase that uses `/data/owners` or the cwd: it
 //!    unmounts the data partition, killing every cap on it, before it
 //!    mounts it again and sets the cwd to it again. [`vfsd_caps`] after it,
 //!    for the same reason.
@@ -300,9 +300,9 @@ fn ordered() -> Vec<Phase>
     out.extend_from_slice(pipes::phases());
     out.extend_from_slice(pipestress::phases());
     out.extend_from_slice(namespace::early());
-    // fs_opens runs while /data's cache is still cold (its eviction phase's
-    // CSpace case needs slots not yet provisioned) and writes the file the
-    // slot-reuse phase of fs_ipc reads and removes.
+    // fs_opens runs while the data partition's cache is still cold (its
+    // eviction phase's CSpace case needs slots not yet provisioned) and writes
+    // the file the slot-reuse phase of fs_ipc reads and removes.
     out.extend_from_slice(fs_opens::phases());
     out.extend_from_slice(fs_ipc::phases_pre_relative());
     out.extend_from_slice(fs_std::phases());

@@ -163,7 +163,7 @@ images and the layer rules above are unchanged.
   names `/data`, which the session's view does not hold: usertest starts in `/files` and starts each
   tester there, with that directory's path, so the tester's `std::env::current_dir` reports it
   (#2141); from #2151 the directory is the `/scratch` of the tester's job. The `shell` tester's
-  read-only fixture is `/system/tests/data/test.txt`, which it shares with svctest (#2122), reached
+  read-only fixture is `/system/tests/data/test.txt`, which it shares with svctest, reached
   through the test profile's read-only view of `/system` (#2141); from #2151 the `shell` tester
   writes its fixture into its job's `/scratch` instead. From #2151
   usertest and every tester are apps: usertest leads the session as one, and each tester runs in the
@@ -415,16 +415,20 @@ mode, `capexhaust`, `deadline`, `demandpaged`, `faultstorm`, `narrow`, `pipefaul
 and by each fixture's README (`services/fixtures/<name>/README.md`, the modes of `program-modes` and
 `service-modes` each a section of theirs). Under `/system/config/svcmgr/tests/` are the harness
 recipes, and under `/system/config/devmgr/tests/` the test device class files the svctest recipe
-stages (see [Gating](#gating)). Under `/data/` are `/data/test.txt`, a fixture shared by `svctest`
-and the `shell` tester, and the build-synthesised `svctest`-only fixtures `/data/svctest/large.bin`,
-`/data/svctest/bench.bin`, and `/data/svctest/signed/verified.dat`, the data-role fixture of
-procmgr's verified read, which every pack signs ([signing.md](signing.md) § Signing).
+stages (see [Gating](#gating)). Under `/system/tests/data/` are `test.txt`, a read-only fixture
+shared by `svctest` and the `shell` tester, and the build-synthesised `bench.bin`; on the data
+partition, under `/data/owners/svctest/`, are the `svctest`-only fixtures `large.bin` and
+`signed/verified.dat`, the data-role fixture of procmgr's verified read, which every pack signs
+([signing.md](signing.md) § Signing). The root partition of the services-layer and harness images
+also carries a decoy copy of the data partition's tree under `/data/owners/`, which svctest's
+unmount phases show no walk reaches ([xtask/README.md](../xtask/README.md#cargo-xtask-mkdisk)), and
+`/data/machine/state/crasher-boot/die-early`, the token of the `crasher` boot-fault fixture.
 
 Design intent; not yet implemented (§ Harnesses in sessions): the test sets and their stores install
 under `/system/tests/` (#2130, which names their paths). The services layer's profiles and image
 policy, the test profile, and sessiond's usertest-image recipe are test features, each present where
 sessiond or svcmgr reads it only in the image its harness stages (#2135, #2141). `test.txt`, the
-fixture svctest and the `shell` tester share, moves to `/system/tests/data/test.txt` (#2122). No
+fixture svctest and the `shell` tester share, is `/system/tests/data/test.txt`. No
 tester names `/data`: the command-line testers make their fixture directories in the working
 directory usertest starts them in (#2141). From #2151 usertest and the testers are test apps of the
 programs layer's test sets; the `leader` fixture, `stdiotest` and the job the `leader` fixture
@@ -1103,10 +1107,11 @@ Fault](../services/crashd/docs/operation.md#per-fault)).
   must hold no block, the check that the absent service changes nothing a fault does.
 
 The svctest boot's crashd names `crashme` in its `CORE_DUMP` ([Gating](#gating)), so each of the
-fixture's faulting deaths also leaves an ELF core in `/crash`, which svctest's `crashd_cores` phase
-checks in the guest: its machine, the faulting thread's signal, instruction pointer and stack
-pointer against the page runs it holds, the illegal instruction's bytes, and the `worker` core's
-threads ([services/fixtures/crashme/README.md](../services/fixtures/crashme/README.md)). Its
+fixture's faulting deaths also leaves an ELF core in `/data/machine/crash`, which svctest's
+`crashd_cores` phase checks in the guest: its machine, the faulting thread's signal, instruction
+pointer and stack pointer against the page runs it holds, the illegal instruction's bytes, and the
+`worker` core's threads
+([services/fixtures/crashme/README.md](../services/fixtures/crashme/README.md)). Its
 `crashd_live_core` phase asks crashd, through the `crashd.core` seed, for a live core of the
 running fixture and checks that the fixture ran on unchanged and that the core records its threads,
 their stacks and a page it marked, and none of the binary's text; asks for one of a fixture on the
@@ -1757,15 +1762,16 @@ Discovery); no boot set without a second disk shows either. `cargo xtask test st
 [--arch]` (both arches) boots the default boot set five times with a second disk, each to the
 terminal's `terminal: READY for injection` line and swapd's `swap partition:` line, and reads
 vfsd's lines: the boot disk it found must be at the location of the boot controller it was told
-of, and each of the root, `/esp`, `/data` and swap must be on the disk the boot says:
+of, and each of the root, `/esp`, `/data/owners` and swap must be on the disk the boot says:
 
 1. Repack the images in the split-data layout, which stages the statement naming the data and
    swap partitions on `disk-data.img` at the second slot's PCI location, and boot with that image
-   on the second slot: the root and `/esp` are on the boot disk, `/data` and swap named by the
-   statement on the second disk.
+   on the second slot: the root and `/esp` are on the boot disk, `/data/owners` and swap named by
+   the statement on the second disk.
 2. Boot the same images with `disk-data.img` at another slot: the root and `/esp` are on the
-   boot disk, and `/data` and swap are not taken, vfsd logging that each named partition is not
-   on its disk and naming the disk it saw it on, and swapd logging that it has no swap partition.
+   boot disk, and `/data/owners` and swap are not taken, vfsd logging that each named partition is
+   not on its disk and naming the disk it saw it on, and swapd logging that it has no swap
+   partition.
 3. Repack the single image, and boot with a foreign disk on the second slot whose ESP, root, data
    and swap partitions carry priority `0xFFFF`, above the boot disk's, under GUIDs of their own:
    every role is on the boot disk.
@@ -1881,23 +1887,23 @@ per hotplug control, and then makes a disk leave and arrive again and a second d
    partitions are on `disk-data.img`, named by the storage statement the layout stages on the disk
    at the first port's location, and swapd takes its partition from that disk. Boot under native
    control with that image's `virtio-blk-pci` behind the first port, and wait for devmgr's `managed`
-   line and the fixture's `HOLDING a file open on /data` line: vfsd mounted `/data` on the disk at
-   startup, and the fixture holds a file open there and knows the root mount's driver by its name,
-   `fatfs:/`.
+   line and the fixture's `HOLDING a file open on /data/owners` line: vfsd mounted `/data/owners` on
+   the disk at startup, and the fixture holds a file open there and knows the root mount's driver by
+   its name, `fatfs:/`.
 9. Remove the disk with its driver idle, and require devmgr's removal lines, vfsd's
-   `disk removed, ordinal=N` line, and the fixture's `TORN DOWN /data` line: the
+   `disk removed, ordinal=N` line, and the fixture's `TORN DOWN /data/owners` line: the
    mount is gone, the disk marked removed, the open file stale. Hot-add a copy of
    `disk-data.img`, taken before the boot, behind the second port, and require vfsd's line that
-   `/data`'s named partition is not on its disk and is seen on the disk at the second port's
+   `/data/owners`'s named partition is not on its disk and is seen on the disk at the second port's
    location: the copy carries the partition the statement names, at a location the statement
    does not name, and takes nothing; a fixture's mount before the data disk is back fails the
-   case. Add the disk again on the same block node, and require vfsd's line placing `/data`'s
-   named partition on the disk at the first port's location and the fixture's `MOUNTED /data on
-   the re-added disk beside the copy of it` line: a fresh `MOUNT` mounts `/data` on it, a disk
-   added after start, which the copy beside it does not deny, and the fixture's file, which the
+   case. Add the disk again on the same block node, and require vfsd's line placing `/data/owners`'s
+   named partition on the disk at the first port's location and the fixture's `MOUNTED /data/owners
+   on the re-added disk beside the copy of it` line: a fresh `MOUNT` mounts `/data/owners` on it, a
+   disk added after start, which the copy beside it does not deny, and the fixture's file, which the
    copy does not hold, reads back ([docs/storage.md](storage.md#gpt-role-guid-discovery) § GPT
    Role-GUID Discovery). Wait for the fixture's verdict: with the root mount's driver stopped a
-   lookup at `/` ends in an error within vfsd's bound while `/data` still reads. The fixture
+   lookup at `/` ends in an error within vfsd's bound while `/data/owners` still reads. The fixture
    then kills the root mount's driver; require vfsd's `FATAL: root filesystem lost` line,
    svcmgr's `critical service unrecoverable: vfsd` line, and QEMU's exit.
 10. Boot with the boot disk itself behind the first port and the data disk at the second disk's
@@ -1955,24 +1961,24 @@ fixture. `crasher` (`restart = always`, never shuts down) and its worker-fault r
 exercised in the services-surface CI cell (svctest's `svcmgr_worker_fault_restart` phase drives the
 worker fault, and its `svcmgr_stop_service` phase stops and restarts the fixture through svcmgr's
 stop authority), as is its boot-fault role (`crasher-boot.svc`, `restart = on_failure`), whose
-instance that finds the token `/data/crasher-boot/die-early`, which the data partition ships,
-removes it and dies before its bootstrap request (svctest's `svcmgr_boot_death` phase), and its
-one-shot role (`crasher-once.svc`, `restart = never`), whose death svcmgr logs and does not restart
-(svctest's `svcmgr_one_shot_death` phase); its bounded faults complete long before `svctest`'s
-terminal marker, so the kernel fault dump never clobbers it.
-The `memhog` fixture (`memhog.svc`, `restart = on_failure`, `oom_stop = yes`) is in the `ci` and
-`burn-in` sets: svctest's `oom_policy` phase has it fill memory until oomd stops it, and its
-`logd_reserve` phase has it fill memory while logd is killed and restarted. The `ci`, `burn-in` and
-`none` sets stage crashd, so the held-write path of that phase (a child's page fault crashd holds
-until oomd's stop frees memory), and the write part of the `memmgr_swap_commit` phase (a child's
-commitment past the draw room, served by memmgr's direct reclaim or held by crashd until write-out
-to swap opens memmgr's draw room, neither required), and the `memmgr_commit_lend` phase (the same
-commitment written with none of it resident at the floor, served by uncommitted chunks lent to the
-committed draws), run in each of them. The `stopsrc` fixture (`stopsrc.svc`, `restart
-= always`, `stop_source = program`) is in both sets: svctest's `svcmgr_stop_service` phase reads
-that svcmgr lists it, beside sessiond, as a stop source of the program class and that a job it
-started ends with it, and its `oom_policy` phase has it start a job that oomd stops before memhog.
-The `oom_policy` phase also opens an operator session whose leader, the `leader` fixture, runs
+instance that finds the token `/data/machine/state/crasher-boot/die-early`, which the root partition
+ships, removes it and dies before its bootstrap request (svctest's `svcmgr_boot_death` phase), and
+its one-shot role (`crasher-once.svc`, `restart = never`), whose death svcmgr logs and does not
+restart (svctest's `svcmgr_one_shot_death` phase); its bounded faults complete long before
+`svctest`'s terminal marker, so the kernel fault dump never clobbers it. The `memhog` fixture
+(`memhog.svc`, `restart = on_failure`, `oom_stop = yes`) is in the `ci` and `burn-in` sets:
+svctest's `oom_policy` phase has it fill memory until oomd stops it, and its `logd_reserve` phase
+has it fill memory while logd is killed and restarted. The `ci`, `burn-in` and `none` sets stage
+crashd, so the held-write path of that phase (a child's page fault crashd holds until oomd's stop
+frees memory), and the write part of the `memmgr_swap_commit` phase (a child's commitment past the
+draw room, served by memmgr's direct reclaim or held by crashd until write-out to swap opens
+memmgr's draw room, neither required), and the `memmgr_commit_lend` phase (the same commitment
+written with none of it resident at the floor, served by uncommitted chunks lent to the committed
+draws), run in each of them. The `stopsrc` fixture (`stopsrc.svc`, `restart = always`, `stop_source
+= program`) is in both sets: svctest's `svcmgr_stop_service` phase reads that svcmgr lists it,
+beside sessiond, as a stop source of the program class and that a job it started ends with it, and
+its `oom_policy` phase has it start a job that oomd stops before memhog. The `oom_policy` phase also
+opens an operator session whose leader, the `leader` fixture, runs
 `/system/tests/fixtures/programs/crashme oom-hold 512`, a job oomd stops before `stopsrc`'s, and
 svctest's `sessiond_operator` phase checks sessiond's operator interface; oomd is a default service,
 which every svctest boot stages, and every svctest boot stages sessiond's test recipe in place of
@@ -1980,11 +1986,11 @@ its default one, which names the `leader` fixture (`/system/tests/fixtures/progr
 session leader. The `reserve-creator` fixture (`reserve-creator.svc`, `reserve = yes`) is in both
 sets: svctest's `logd_reserve` phase has it make a `CREATE_FROM_FILE | CREATE_RESERVE` of
 `/system/tests/fixtures/programs/spawn-target` while memhog holds memory critical, which must
-succeed, and of a copy of it renamed into place on `/data`. The build installs 128 empty files under
-`/system/tests/fixtures/cold-names/` on the root volume of every image that holds the test features
-(`svctest_fixtures::COLD_NAMES`), which the same phase walks while memory is critical to show that
-the root filesystem's driver takes the pages of its node table outside the system reserve
-([services/svctest/README.md](../services/svctest/README.md)).
+succeed, and of a copy of it renamed into place on `/data/owners`. The build installs 128 empty
+files under `/system/tests/fixtures/cold-names/` on the root volume of every image that holds the
+test features (`svctest_fixtures::COLD_NAMES`), which the same phase walks while memory is critical
+to show that the root filesystem's driver takes the pages of its node table outside the system
+reserve ([services/svctest/README.md](../services/svctest/README.md)).
 
 **Test isolation.** The functional harness boots run a controlled substrate:
 they drop the autostarted `terminal` (a service no harness phase tests).
@@ -2105,7 +2111,7 @@ registry runs it on (its `md-test-cells` rule).
 | large-memory | Release host runs | x86_64, riscv64; debug | svctest staged as the canonical svctest cell stages it, at 4 CPUs and 8192 MiB | none | svctest's phases past the RAM sizes at which a RAM-proportional cost overtakes a fixed margin, and RAM-sized byte counts past 2^32 (Large-memory cell below) |
 | one-cpu | Release host runs | x86_64, riscv64; debug | svctest staged as the canonical svctest cell stages it, with the test devices, then usertest staged as Gating stages it, each at 1 CPU (`--cpus 1`) | none | a wait of a thread at an RT level that ends only while another CPU runs the threads below its level (One-CPU cell below) |
 | 4kn | Local and release host runs | x86_64, riscv64; debug | svctest from a 4Kn disk (`mkdisk --block-size 4096`) | none | 4096-byte logical blocks (Disk variations below) |
-| second-disk | Local and release host runs | x86_64, riscv64; debug | svctest with `/data` and swap on a second disk (`mkdisk --split-data`, `--second-disk`) | none | the data and swap partitions on their own disk, named by the storage statement |
+| second-disk | Local and release host runs | x86_64, riscv64; debug | svctest with `/data/owners` and swap on a second disk (`mkdisk --split-data`, `--second-disk`) | none | the data and swap partitions on their own disk, named by the storage statement |
 | shared-line | Local and release host runs | x86_64, riscv64; debug | as second-disk, both disks on one `INTx` line (`--second-disk-shared-line`), requiring virtio-blk's first wired delivery; on riscv64 a second boot at two NUMA nodes (`--cpus 4 --numa-nodes 2 --mem 1024`) | none | two virtio-blk devices served on one interrupt line, and its delivery; on riscv64 a wired line of an APLIC domain past the first, and svctest's `memmgr_numa_refill` phase (Disk variations below) |
 | oversize-block | Local and release host runs | x86_64, riscv64; debug | svctest with a second disk at 8192-byte blocks (`--second-disk-block-size 8192`) | none | the refusal of a disk above virtio-blk's largest block size |
 | no-iommu | Local and release host runs | x86_64, riscv64; debug | svctest with the IOMMU detached (`--iommu absent`) | none | devmgr's unconfined path (Release host runs below) |
@@ -2787,20 +2793,20 @@ timing report is neither a HANG nor a failure.
 **Disk variations.** Four svctest boots on x86_64, and five on riscv64, vary the disk: a 4Kn disk
 (`mkdisk --block-size 4096`), booted from a 4096-byte-block ESP with its root and data partitions at
 4096-byte blocks; the data and swap partitions on a second disk, which the storage statement the
-pack stages names (`mkdisk --split-data`, booted with `--second-disk disk-data.img`), so `/data`
-lives only there; the same two disks on one `INTx` line (`--second-disk-shared-line`, which moves
-the first disk onto the second's line and launches both with no MSI-X), so the svctest phases that
-read `/data` pass only when devmgr serves both virtio-blk devices on one line (a lost interrupt
-costs a disk request up to its interrupt-service thread's timed read, `ISR_POLL_MS`, not the boot,
-so the boot's time, not its outcome, shows whether both drivers acknowledge every delivery, and the
-boot requires virtio-blk's `interrupt: first delivery on the wired line`, without which the timed
-read alone would complete every request, and a line that stops delivering later in the boot is
-logged by virtio-blk's `interrupt: no delivery on the wired line` at WARN, which `run` names in a
-failed run's notes; on riscv64 the shared-line boot runs a second time at two
-NUMA nodes, where QEMU's `virt` wires the PCI `INTx` lines to the second socket's APLIC domain); and
-a second disk at 8192-byte blocks (`--second-disk-block-size 8192`), above virtio-blk's
-`MAX_BLOCK_SIZE` (4096), which the boot goes on without. The storage and device documents own what
-each boot exercises ([storage.md](storage.md) § GPT Role-GUID Discovery,
+pack stages names (`mkdisk --split-data`, booted with `--second-disk disk-data.img`), so
+`/data/owners` lives only there; the same two disks on one `INTx` line (`--second-disk-shared-line`,
+which moves the first disk onto the second's line and launches both with no MSI-X), so the svctest
+phases that read `/data/owners` pass only when devmgr serves both virtio-blk devices on one line (a
+lost interrupt costs a disk request up to its interrupt-service thread's timed read, `ISR_POLL_MS`,
+not the boot, so the boot's time, not its outcome, shows whether both drivers acknowledge every
+delivery, and the boot requires virtio-blk's `interrupt: first delivery on the wired line`, without
+which the timed read alone would complete every request, and a line that stops delivering later in
+the boot is logged by virtio-blk's `interrupt: no delivery on the wired line` at WARN, which `run`
+names in a failed run's notes; on riscv64 the shared-line boot runs a second time at two NUMA nodes,
+where QEMU's `virt` wires the PCI `INTx` lines to the second socket's APLIC domain); and a second
+disk at 8192-byte blocks (`--second-disk-block-size 8192`), above virtio-blk's `MAX_BLOCK_SIZE`
+(4096), which the boot goes on without. The storage and device documents own what each boot
+exercises ([storage.md](storage.md) § GPT Role-GUID Discovery,
 [device-management.md](device-management.md) § Relationship to Other Services and § Interrupt
 Delivery), and [xtask/README.md](../xtask/README.md#cargo-xtask-run) gives the options. svctest is
 staged as the canonical cells stage it, and its pass marker passes each boot. Each budget, 1200 s,

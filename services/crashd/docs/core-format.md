@@ -1,17 +1,17 @@
 # Core Format
 
 The ELF core crashd writes for a process that died on a fault, and the directory it writes cores
-to: the contract host `gdb` and any other reader of `/crash` rely on. When crashd writes a core
-is in [operation.md](operation.md) § Core Dump.
+to: the contract host `gdb` and any other reader of `/data/machine/crash` rely on. When crashd
+writes a core is in [operation.md](operation.md) § Core Dump.
 
 ---
 
 ## Directory
 
-Cores are files in `/crash` on the root filesystem. crashd's recipe grants it that directory as
-its namespace root with `LOOKUP`, `READDIR`, `STAT`, `WRITE` and `MUTATE_DIR`, and not
+Cores are files in `/data/machine/crash` on the root filesystem. crashd's recipe grants it that
+directory as its namespace root with `LOOKUP`, `READDIR`, `STAT`, `WRITE` and `MUTATE_DIR`, and not
 `READ`: a core holds the process's memory, secrets included, so reading one takes a cap to
-`/crash` that crashd does not hand out. The build creates the directory on every image
+`/data/machine/crash` that crashd does not hand out. The build creates the directory on every image
 ([rootfs/README.md](../../../rootfs/README.md)).
 
 A core is named `<seq>-<label>.core`:
@@ -148,8 +148,8 @@ than from the process itself:
 
 ## Reading a Core
 
-Copy the core off the root partition, or read it in the system with a cap to `/crash`, and give
-`gdb` the binary the process ran:
+Copy the core off the root partition, or read it in the system with a cap to `/data/machine/crash`,
+and give `gdb` the binary the process ran:
 
 ```
 gdb <binary> <core>

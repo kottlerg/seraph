@@ -1486,18 +1486,18 @@ classes it rebound, and the same restore once an attach's watch thread exits.
 | caps | none; procmgr deletes any cap the message carried |
 
 The sender declares itself on the **core path**, the processes a core dump waits on: the crash
-service writes a core to `/crash` through vfsd, the filesystem driver of the root partition, the
-block driver beneath it, devmgr, whose `DMA_MAP` or `DMA_UNMAP` of a region another client
-registers or unregisters the block driver's service loop may be waiting on, and the IOMMU driver
-devmgr installs those mappings through, and logs the dump's outcome through logd, which
-every process's log output waits on too ([crashd Operation](../../crashd/docs/operation.md) § Core
-Dump). A dump stops every thread of its process but the faulting one, so a core of one of them would
-wait on the process it describes. procmgr marks the sender, and every `ATTACH_PROCESS` reply for it
-from then on carries `ATTACH_FLAG_NO_CORE` in `data[7]` (Label 20); the crash service writes no core
-of a process whose reply carries it, and still reports the fault in the log. The mark changes
-nothing else: the process stays attachable and bound to the crash endpoint. It is one-way for the
-process's life. A repeat is answered as the first. Replies `SUCCESS`, `UNAUTHORIZED` when the
-request came on a process handle, or `INVALID_BADGE` when the badge names no live process.
+service writes a core to `/data/machine/crash` through vfsd, the filesystem driver of the root
+partition, the block driver beneath it, devmgr, whose `DMA_MAP` or `DMA_UNMAP` of a region another
+client registers or unregisters the block driver's service loop may be waiting on, and the IOMMU
+driver devmgr installs those mappings through, and logs the dump's outcome through logd, which every
+process's log output waits on too ([crashd Operation](../../crashd/docs/operation.md) § Core Dump).
+A dump stops every thread of its process but the faulting one, so a core of one of them would wait
+on the process it describes. procmgr marks the sender, and every `ATTACH_PROCESS` reply for it from
+then on carries `ATTACH_FLAG_NO_CORE` in `data[7]` (Label 20); the crash service writes no core of a
+process whose reply carries it, and still reports the fault in the log. The mark changes nothing
+else: the process stays attachable and bound to the crash endpoint. It is one-way for the process's
+life. A repeat is answered as the first. Replies `SUCCESS`, `UNAUTHORIZED` when the request came on
+a process handle, or `INVALID_BADGE` when the badge names no live process.
 
 The duty falls on every process a dump can wait on: vfsd, each filesystem driver, each block driver,
 devmgr, and each IOMMU driver, which each send the declaration at startup, before they serve a

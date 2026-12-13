@@ -2038,8 +2038,9 @@ fn create_process(
     )?;
 
     let cwd = recipe.and_then(|r| r.cwd.as_deref());
+    let state = recipe.is_some_and(|r| r.state);
     let child = (created.process_handle, created.thread_cap);
-    if !apply_namespace_policy(svc, cwd, child, ctx, lines)
+    if !apply_namespace_policy(svc, (cwd, state), child, ctx, lines)
     {
         delete_caps(&[created.node_handle]);
         return Err(CreateCause::since(
@@ -2071,7 +2072,10 @@ fn create_process(
 /// `cwd` is the recipe's optional working-directory path, walked and
 /// delivered alongside the namespace cap by [`configure_namespace_caps`]
 /// so relative `std::fs` ops resolve identically across restarts. It is
-/// `None` for `NS_POLICY_NONE` (the parser forbids `cwd` there).
+/// `None` for `NS_POLICY_NONE` (the parser forbids `cwd` there). `state`
+/// is the recipe's `state = yes`: the service's state directory is created,
+/// when absent, before the namespace walk ([`ensure_state_dir`]); the parser
+/// forbids it under `NS_POLICY_NONE`.
 ///
 /// On any failure the partial child is destroyed and `false` is
 /// returned (caller treats handle as no longer usable); `lines` says whether
@@ -2079,7 +2083,7 @@ fn create_process(
 /// process handle and thread cap.
 pub(crate) fn apply_namespace_policy(
     svc: &ServiceEntry,
-    cwd: Option<&str>,
+    (cwd, state): (Option<&str>, bool),
     (process_handle, thread_cap): (u64, u64),
     ctx: &RestartCtx,
     lines: FailureLine,
@@ -2089,6 +2093,12 @@ pub(crate) fn apply_namespace_policy(
     if svc.ns_policy_kind == ipc::svcmgr_labels::NS_POLICY_NONE
     {
         return true;
+    }
+    // Before the walk, which a subtree on the directory needs to find.
+    if state && !ensure_state_dir(svc.name_str(), lines)
+    {
+        destroy_partial_child(process_handle, thread_cap, ctx.ipc_buf);
+        return false;
     }
 
     let root_cap = std::os::seraph::root_dir_cap();
@@ -2171,6 +2181,42 @@ pub(crate) fn apply_namespace_policy(
         ctx,
         lines,
     )
+}
+
+/// Create the state directory of the service `name`
+/// (`svcmgr_defs::state_dir`, under `/data/machine/state` on the root
+/// partition) when it is absent, as its recipe's `state = yes` asks, before
+/// the launch or restart walks the service's namespace. The directory is made
+/// through svcmgr's own root, the universal root init hands over, whose
+/// rights svcmgr already holds and copies to a `namespace = universal`
+/// child; no other authority is used. Returns `false` when the directory
+/// can be neither made nor found, the failure's line written as `lines`
+/// says ([`FailureLine`]).
+pub(crate) fn ensure_state_dir(name: &str, lines: FailureLine) -> bool
+{
+    let written = lines == FailureLine::Written;
+    let Some(dir) = svcmgr_defs::state_dir(name)
+    else
+    {
+        if written
+        {
+            crate::log!(warn: "state dir of {name}: no memory for its path");
+        }
+        return false;
+    };
+    match std::fs::create_dir(&dir)
+    {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => true,
+        Err(e) =>
+        {
+            if written
+            {
+                crate::log!(warn: "state dir {dir:?} not made: {e}");
+            }
+            false
+        }
+    }
 }
 
 /// Walk the optional `cwd` against `root_cap` requesting `cwd_rights`

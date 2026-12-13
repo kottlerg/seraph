@@ -5,7 +5,7 @@
 
 //! logd's disk sink, logdisk (services/logdisk/README.md), as svctest's
 //! recipe of it runs it (rootfs/system/config/svcmgr/tests/logdisk.svc): files of
-//! [`FILE_BYTES`] in `/log`, at most [`FILES`] of them.
+//! [`FILE_BYTES`] in `/data/machine/log`, at most [`FILES`] of them.
 //!
 //! The phase sends [`LINES`] lines of its own at debug on its log cap, past
 //! svctest's own level, info, which would filter them before they reach
@@ -52,7 +52,7 @@ pub fn phases() -> &'static [Phase]
 }
 
 /// The directory svctest's recipe of logdisk grants it.
-const DIR: &str = "/log";
+const DIR: &str = "/data/machine/log";
 /// The files kept: `LOGDISK_FILES` in svctest's recipe.
 const FILES: u64 = 64;
 /// A file's size bound: `LOGDISK_FILE_BYTES` in svctest's recipe.

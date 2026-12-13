@@ -1424,10 +1424,10 @@ Stage Verifies What), and their readers take the body through the parse-only spl
 Discipline). A platform table, installed at `/system/config/devmgr/platform/`, is signed with the
 data role alone, and procmgr verifies it for devmgr before devmgr parses it (§ Which Stage Verifies
 What). Every regular file under a data tree (`DATA_TREES` in `xtask/src/signing/mod.rs`:
-`/system/config/devmgr/platform/` and `/data/svctest/signed/`, svctest's fixture of the verified
-read) is signed with the data role under its install path, beside the role the bootloader verifies
-its bundle entry in when a bundle list names it (configuration under `/system/config/` but a
-platform table, boot module elsewhere). Every regular file of a configuration directory
+`/system/config/devmgr/platform/` and `/data/owners/svctest/signed/`, svctest's fixture of the
+verified read) is signed with the data role under its install path, beside the role the bootloader
+verifies its bundle entry in when a bundle list names it (configuration under `/system/config/` but
+a platform table, boot module elsewhere). Every regular file of a configuration directory
 (`CONFIG_TREES` in `xtask/src/signing/mod.rs`: `/system/config/svcmgr/services/`, whose files are
 `.svc` recipes, and `/system/config/devmgr/classes/`, whose files are `.class` files) is signed with
 the configuration role under its install path, and the pack writes the directory's index from the

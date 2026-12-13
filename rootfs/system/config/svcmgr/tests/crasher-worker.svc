@@ -15,11 +15,15 @@
 # restart budget is spent. `oom_stop = yes` makes it one of the staged
 # fixtures (with memhog) a stop-authority holder may stop: svctest's
 # svcmgr_stop_service phase lists it, stops it, and reads the restarted
-# instance's nonce.
+# instance's nonce. `state = yes`: svcmgr makes the state directory
+# /data/machine/state/crasher-worker, which the image does not ship, before
+# each launch; each serving instance writes its nonce to the directory's
+# instance file (argv `state`), and svctest reads it there.
 binary    = /system/tests/fixtures/service-modes
-argv      = service-modes crasher worker-fault
+argv      = service-modes crasher worker-fault state
 restart   = on_failure
 critical  = no
-namespace = none
+namespace = subtree:/data/machine/state/crasher-worker:LOOKUP+STAT+READ+WRITE+MUTATE_DIR
+state     = yes
 provides  = crasher.worker
 oom_stop  = yes

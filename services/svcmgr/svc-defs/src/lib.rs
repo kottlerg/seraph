@@ -51,6 +51,26 @@ pub use death_tag::DeathTag;
 
 use namespace_protocol::rights as ns_rights;
 
+/// The directory holding each service's state directory
+/// (docs/filesystem-layout.md § The machine's tree), on the root partition.
+pub const STATE_ROOT: &str = "/data/machine/state";
+
+/// The state directory of the service `name`, `<STATE_ROOT>/<name>`, the
+/// directory a recipe's `state = yes` names
+/// (`services/svcmgr/docs/service-definitions.md` § `state`); `None` when
+/// the heap cannot hold it.
+#[must_use]
+pub fn state_dir(name: &str) -> Option<String>
+{
+    let mut dir = String::new();
+    dir.try_reserve_exact(STATE_ROOT.len().checked_add(1)?.checked_add(name.len())?)
+        .ok()?;
+    dir.push_str(STATE_ROOT);
+    dir.push('/');
+    dir.push_str(name);
+    Some(dir)
+}
+
 /// Rights svcmgr requests when it walks a recipe's `cwd`: what a child needs
 /// for relative `std::fs` operations (`LOOKUP | READDIR | STAT | READ`),
 /// intersected with the subtree's rights mask under `namespace = subtree:`
@@ -400,7 +420,7 @@ pub enum NamespaceShape
     clippy::struct_excessive_bools,
     reason = "each bool is one independent `yes | no` recipe key: `critical`, `log_sink`, \
               `debug_authority`, `oom_stop`, `stop_authority`, `entropy_authority`, \
-              `pmu_authority` and `reserve`"
+              `pmu_authority`, `reserve`, `private_image` and `state`"
 )]
 pub struct Definition
 {
@@ -520,6 +540,12 @@ pub struct Definition
     /// badged and a restarted service (`restart` other than `never`). `None`
     /// for every other service.
     pub stop_source: Option<stop::StopClass>,
+    /// `state = yes` gives the service its state directory, [`state_dir`] of
+    /// its name, which svcmgr creates when absent before it walks the
+    /// namespace on the launch and on every restart. The parser requires a
+    /// namespace that reaches it: `universal`, or a subtree that is the
+    /// directory or a directory above it.
+    pub state: bool,
     /// Priority level the service's initial thread is created at
     /// (`priority = ...`, range `1..=30`). `None` = unspecified: procmgr
     /// applies its default (`sched_policy::DEFAULT_SPAWN_PRIORITY` clamped

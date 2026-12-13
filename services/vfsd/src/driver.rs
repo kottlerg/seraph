@@ -603,7 +603,7 @@ const DRIVER_NAME_PREFIX: &[u8] = b"fatfs:";
 
 /// The argv an fs driver mounted at `mount_path` is created with: one
 /// string, its name, `fatfs:` and the mount path (`fatfs:/` for the root,
-/// `fatfs:/data`), with its terminating NUL. procmgr lists the driver under
+/// `fatfs:/data/owners`), with its terminating NUL. procmgr lists the driver under
 /// it, truncated to `svcmgr_labels::NAME_MAX` bytes
 /// (`procmgr_labels::LIST_PROCESSES`), so a debugger tells the drivers of
 /// the mounts apart.

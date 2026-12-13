@@ -69,10 +69,10 @@ const MEASURE_ITERS: u32 = 256;
 /// Timed write iterations per size when no count is given on the command
 /// line. Each writes through to the disk, so fewer than the reads.
 const WRITE_ITERS: u32 = 64;
-const FIXTURE_PATH: &str = "/data/svctest/bench.bin";
+const FIXTURE_PATH: &str = "/system/tests/data/bench.bin";
 /// The scratch file the writes rewrite, created at the largest write size
 /// before the first timed write and removed after the last.
-const WRITE_PATH: &str = "/data/svctest/fsbench-write.bin";
+const WRITE_PATH: &str = "/data/owners/svctest/fsbench-write.bin";
 /// Write sizes: one page, and the read grid's largest size.
 const WRITE_SIZES: &[u64] = &[4096, 65536];
 /// The CPU the benchmark thread is pinned to: CPU 0 is online on every boot.

@@ -292,7 +292,7 @@ services/svctest/
 Each module under `phases/` covers one surface and exports its `Phase` entries;
 `phases::all()` composes them in an order that encodes their dependencies (startup first, the
 relative-open phase that installs a process-global cwd cap late, the unmount phases after every
-phase that uses `/data` or the cwd, the all-RAM-accounted identity last).
+phase that uses `/data/owners` or the cwd, the all-RAM-accounted identity last).
 
 ---
 
@@ -411,7 +411,7 @@ zero.
 | `caps[25]` | `devmgr.class.block` | `blk_regions` phase: the `block` class SEND, on which `QUERY_DEVICE` answers with the first live device's `MOUNT_AUTHORITY`-badged whole-disk cap, to register a scratch partition in the GPT gap |
 | `caps[26]` | `vfsd.sessions` | `vfsd_session_minter` phase: every label of vfsd's service endpoint through it replies `UNAUTHORIZED`; svcmgr seed-only check |
 | `caps[27]` | `logd.sessions` | `logd_session_minter` phase: logd's query, subscription, sink-control and flush labels through it are refused and a record is rejected; svcmgr seed-only check |
-| `caps[28]` | (`debug_authority`) | `crash_endpoint` phase; `logd_reserve` and `logd_restart` phases: find and attach to logd, and the `logd_reserve` phase to the `fatfs:/` and `fatfs:/data` drivers; `logd_flush` phase: finds, attaches to, stops, and starts the serial driver; `logd_sinks` phase: finds, attaches to, stops, and kills the sink drivers, and finds, attaches to, and stops the restarted framebuffer driver; `serial_transmit` phase: finds and attaches to the serial driver, and stops and starts its transmitter thread; drivers hwrng restart phase: kills the virtio-rng driver; `rtc_create_retry` phase: finds devmgr and the RTC driver, attaches to devmgr, stops and starts its main thread, and kills the RTC driver; `timed_rtc_restart` phase: finds and kills the RTC driver and timed; `logdisk` phase: finds and kills logdisk; `vfsd_driver_death` phase: finds and kills the `/data` fatfs driver, `RESTART_BURST` plus one times, the first time by pointing two of its threads at exit syscalls; `memmgr_swap` phase: finds the fixture child and attaches to it and to logd, reads their memory, and sends `MAKE_RESIDENT` for every process; `memmgr_node_reclaim` phase: sends `MAKE_RESIDENT` for every process; `memmgr_swap_client` phase: the same for its fixture child, and every other process's ranges; `memmgr_swap_raw` phase: the same, and `MAKE_RESIDENT` of one chunk of its fixture child, and `QUERY_RESIDENCY` of its main region, and for its badge once it has exited; `memmgr_superpage` phase: finds its fixture child, attaches to it and reads its memory, and sends `MAKE_RESIDENT` for every process; `swapd` phase: the same, and attaches to, stops, and reads the stacks of swapd, devmgr, virtio-blk, and the IOMMU driver, and kills swapd; `devmgr_iommu_restart` phase: finds and kills the IOMMU driver; `svcmgr_stop_service` phase: `LIST_PROCESSES` for `stopsrc`'s job; `memmgr_memory_object_text` phase: finds its child and svctest itself, and sends `MAKE_PRIVATE` for each; `procmgr_image_sharing` phase: finds its children, and sends `MAKE_RESIDENT` and `MAKE_PRIVATE` for them; `procmgr_snapshot` phase: finds its child and sends `SNAPSHOT` for it, and for its badge once it has exited; `memmgr_swap` and `swapd` phases: send `SNAPSHOT` for the fixture child; `memmgr_numa_refill` phase: finds its fixture child and sends `QUERY_RESIDENCY` of its regions by node; svctest declares itself undebuggable at startup |
+| `caps[28]` | (`debug_authority`) | `crash_endpoint` phase; `logd_reserve` and `logd_restart` phases: find and attach to logd, and the `logd_reserve` phase to the `fatfs:/` and `fatfs:/data/owners` drivers; `logd_flush` phase: finds, attaches to, stops, and starts the serial driver; `logd_sinks` phase: finds, attaches to, stops, and kills the sink drivers, and finds, attaches to, and stops the restarted framebuffer driver; `serial_transmit` phase: finds and attaches to the serial driver, and stops and starts its transmitter thread; drivers hwrng restart phase: kills the virtio-rng driver; `rtc_create_retry` phase: finds devmgr and the RTC driver, attaches to devmgr, stops and starts its main thread, and kills the RTC driver; `timed_rtc_restart` phase: finds and kills the RTC driver and timed; `logdisk` phase: finds and kills logdisk; `vfsd_driver_death` phase: finds and kills the `/data/owners` fatfs driver, `RESTART_BURST` plus one times, the first time by pointing two of its threads at exit syscalls; `memmgr_swap` phase: finds the fixture child and attaches to it and to logd, reads their memory, and sends `MAKE_RESIDENT` for every process; `memmgr_node_reclaim` phase: sends `MAKE_RESIDENT` for every process; `memmgr_swap_client` phase: the same for its fixture child, and every other process's ranges; `memmgr_swap_raw` phase: the same, and `MAKE_RESIDENT` of one chunk of its fixture child, and `QUERY_RESIDENCY` of its main region, and for its badge once it has exited; `memmgr_superpage` phase: finds its fixture child, attaches to it and reads its memory, and sends `MAKE_RESIDENT` for every process; `swapd` phase: the same, and attaches to, stops, and reads the stacks of swapd, devmgr, virtio-blk, and the IOMMU driver, and kills swapd; `devmgr_iommu_restart` phase: finds and kills the IOMMU driver; `svcmgr_stop_service` phase: `LIST_PROCESSES` for `stopsrc`'s job; `memmgr_memory_object_text` phase: finds its child and svctest itself, and sends `MAKE_PRIVATE` for each; `procmgr_image_sharing` phase: finds its children, and sends `MAKE_RESIDENT` and `MAKE_PRIVATE` for them; `procmgr_snapshot` phase: finds its child and sends `SNAPSHOT` for it, and for its badge once it has exited; `memmgr_swap` and `swapd` phases: send `SNAPSHOT` for the fixture child; `memmgr_numa_refill` phase: finds its fixture child and sends `QUERY_RESIDENCY` of its regions by node; svctest declares itself undebuggable at startup |
 | `caps[29]` | (`stop_authority`) | `svcmgr_stop_service` phase: svcmgr's `STOP_CANDIDATE`, `LIST_CANDIDATES` and `LIST_STOP_SOURCES`; `sessiond_operator` and `oom_policy` phases: `LIST_STOP_SOURCES` for sessiond's stop SEND; `oom_policy`, `logd_reserve` and `rtc_create_retry` phases, no-stop case: `LIST_CANDIDATES` and `STOP_CANDIDATE` of memhog |
 | `caps[30]` | (`pmu_authority`) | `pmu_authority` phase: checks the copy carries `Configure` alone, refuses an event set a reading cannot hold, and, pinned, counts a loop's instructions and core cycles through `bench::EventCounters` where the CPU has counters (riscv64 under QEMU), or requires the open refused `NotSupported` where it has none (x86-64 under QEMU) |
 
@@ -521,15 +521,15 @@ right, or whose request moves two capabilities, refused `QUERY_INVALID` with log
 
 The `logdisk` phase ([`logdisk.rs`](src/phases/logdisk.rs) states its cases) runs right after
 `logd_follow`, whose pool count holds logdisk's subscription. It sends 320 numbered lines at debug,
-past svctest's own level, a batch at a time, each batch awaited in `/log`, and requires them in the
-files in the order logged, any one missing after a drop line; the files' numbers consecutive and at
-most 64; each file within its 32 KiB bound and, but for the newest, a run of whole lines left only
-for a line past the bound, or at a failed write, which the next file's opening drop line counts;
-and the first and the last line in different files. It then kills logdisk
-through `caps[28]` and requires svcmgr's restart of it, whose start line, written to the files alone
-and never through logd, opens the first file past the killed one's start file that opens with one,
-the file before it, the killed one's last, unchanged unless the count kept deleted it, and a line
-sent after the restart in the files.
+past svctest's own level, a batch at a time, each batch awaited in `/data/machine/log`, and requires
+them in the files in the order logged, any one missing after a drop line; the files' numbers
+consecutive and at most 64; each file within its 32 KiB bound and, but for the newest, a run of
+whole lines left only for a line past the bound, or at a failed write, which the next file's opening
+drop line counts; and the first and the last line in different files. It then kills logdisk through
+`caps[28]` and requires svcmgr's restart of it, whose start line, written to the files alone and
+never through logd, opens the first file past the killed one's start file that opens with one, the
+file before it, the killed one's last, unchanged unless the count kept deleted it, and a line sent
+after the restart in the files.
 
 The `logd_flush` phase ([`logd_sinks.rs`](src/phases/logd_sinks.rs) states its cases) checks logd's
 flush barrier through `caps[22]`: `LOG_FLUSH` on `caps[6]` and `QUERY_SLOTS` on `caps[22]` are
@@ -552,13 +552,12 @@ spawns a driver, so a rejection that started a spawn first would change a later 
 mounted filesystems still answer afterwards. The vfsd unmount phases require an `UNAUTHORIZED`
 reply to `UNMOUNT` on `caps[5]`, forced or not, and on `caps[4]` of `/`; `NO_MOUNT` for a path
 with no mount; `LABEL_VERSION_MISMATCH` and `NOT_FOUND` for a wrong version and a short path;
-then, on `caps[4]`, `BUSY` with svctest's open files counted, a forced unmount of `/data`, and
-the mounts and unmounts of the data partition below; services/vfsd/docs/vfs-ipc-interface.md
-§ Label 11 owns the wire shape. `caps[14]` is a SEND on the same endpoint badged
-`SWAP_AUTHORITY`; the `vfsd_swap_partition` phase, which runs after the short-path phase, requires
-`UNAUTHORIZED` to `GET_SWAP_PARTITION` on `caps[4]` and `caps[5]`, and
-`LABEL_VERSION_MISMATCH` on `caps[14]` for a stale version; no hand-out is made, since a hand-out
-would revoke the partition cap swapd holds. The
+then, on `caps[4]`, `BUSY` with svctest's open files counted, a forced unmount of `/data/owners`,
+and the mounts and unmounts of the data partition below; services/vfsd/docs/vfs-ipc-interface.md
+§ Label 11 owns the wire shape. `caps[14]` is a SEND on the same endpoint badged `SWAP_AUTHORITY`;
+the `vfsd_swap_partition` phase, which runs after the short-path phase, requires `UNAUTHORIZED` to
+`GET_SWAP_PARTITION` on `caps[4]` and `caps[5]`, and `LABEL_VERSION_MISMATCH` on `caps[14]` for a
+stale version; no hand-out is made, since a hand-out would revoke the partition cap swapd holds. The
 `vfsd.mount` and `vfsd.deny` seeds ride in a second bootstrap round, so every svctest boot
 receives a seed list longer than one round, and the svcmgr second-seed-round phase fails the run
 when either arrives empty.
@@ -666,8 +665,8 @@ it reports after logd's, that of the worker fault check 3 makes among them, reac
 whole.
 
 Before the window the phase attaches to the root mount's filesystem driver, `fatfs:/`, which must
-report `ATTACH_FLAG_RESERVE`, and to the `/data` mount's, `fatfs:/data`, which must not: every
-process a reserve service's restart reads its binary through is a reserve node
+report `ATTACH_FLAG_RESERVE`, and to the `/data/owners` mount's, `fatfs:/data/owners`, which must
+not: every process a reserve service's restart reads its binary through is a reserve node
 ([services/memmgr/docs/memory-pool.md](../memmgr/docs/memory-pool.md) § Distribution policy,
 **System reserve**). On a tree where vfsd creates the root mount's driver outside the reserve, this
 check fails. In the same window the `logd_reserve` phase makes five more checks
@@ -686,21 +685,21 @@ inside the window and requires the fixture's next instance to answer, after the 
 nonce. Check 3 passes whether or not its restart falls in the gap the killed instances' freed frames
 open before memhog's next tick, as for logd above, so it shows the restart is held and made, not
 that the refusal was `OUT_OF_MEMORY`, which check 1 shows. Check 4 runs with check 2: before the
-window svctest copies `spawn-target` to `/data/svctest/reserve-staged` and renames the copy to
-`/data/svctest/reserve-target`, and inside it the fixture walks to the renamed file and makes a
-`CREATE_FROM_FILE | CREATE_RESERVE` of it, which must succeed: a rename makes the destination's
-node, so the walk is warm and takes no page of the driver's node table (svctest cannot write the
-root volume, and the `/data` driver runs the same code). Check 5, first in the window, before the
-kill: svctest walks each of the 128 empty files under `/system/tests/fixtures/cold-names/`, which
-the build installs on the root volume of a services-layer image or a test image and nothing walks
-before
-(`svctest_fixtures::COLD_NAMES`); each walk must succeed or be refused `OutOfResources`, and at
-least one must be refused, since their nodes need a page of the root mount's driver's node table,
-which the driver charges to a sub-node outside the reserve. After the window the first name refused
-must walk, so a refused walk leaves no entry behind. The walks precede every step of the window that
-frees frames (the kill, the destroys of checks 1 and 2, the worker's fault): memhog takes back freed
-frames only at its next tick, and a walk in that gap would take its page from them whatever its
-node. The phase's line `logd_reserve: creates at critical memory, ...` reports `renamed_create`,
+window svctest copies `spawn-target` to `/data/owners/svctest/reserve-staged` and renames the copy
+to `/data/owners/svctest/reserve-target`, and inside it the fixture walks to the renamed file and
+makes a `CREATE_FROM_FILE | CREATE_RESERVE` of it, which must succeed: a rename makes the
+destination's node, so the walk is warm and takes no page of the driver's node table (svctest cannot
+write the root volume, and the `/data/owners` driver runs the same code). Check 5, first in the
+window, before the kill: svctest walks each of the 128 empty files under
+`/system/tests/fixtures/cold-names/`, which the build installs on the root volume of a
+services-layer image or a test image and nothing walks before (`svctest_fixtures::COLD_NAMES`); each
+walk must succeed or be refused `OutOfResources`, and at least one must be refused, since their
+nodes need a page of the root mount's driver's node table, which the driver charges to a sub-node
+outside the reserve. After the window the first name refused must walk, so a refused walk leaves no
+entry behind. The walks precede every step of the window that frees frames (the kill, the destroys
+of checks 1 and 2, the worker's fault): memhog takes back freed frames only at its next tick, and a
+walk in that gap would take its page from them whatever its node. The phase's line
+`logd_reserve: creates at critical memory, ...` reports `renamed_create`,
 `cold_walks_refused=<n>/128` and `cold_walks_ms`, how long the walks delayed the kill.
 
 Every seed is seed-only in svcmgr's registry. The no-authority `pwrmgr.deny` cap, which pwrmgr's
@@ -722,13 +721,14 @@ The `svcmgr_boot_death` phase skips when the staged fixture set does not declare
 declared, it fails if `crasher.boot` is not published within 10 s. It checks that svcmgr routes the
 death of a service that dies before its bootstrap request ([Restart Protocol § Death
 detection](../svcmgr/docs/restart-protocol.md#death-detection)). The fixture's instance that finds
-the token `/data/crasher-boot/die-early` removes it and faults before its request, and any other
-serves `PROBE_INSTANCE` and `PROBE_FAULT_WORKER` on `crasher.boot`. The data partition ships the
-token, so the first launch dies so: the phase requires an instance's nonce, which only an instance
-svcmgr started after routing that death answers, and the token gone. It then writes the token, sends
-`PROBE_FAULT_WORKER`, and requires a different nonce and the token gone: the restart after the
-worker's fault took the token and died before its request, and a later restart answered. It writes
-the token again at its end, so a later boot of the same image repeats the first-launch case.
+the token `/data/machine/state/crasher-boot/die-early` removes it and faults before its request, and
+any other serves `PROBE_INSTANCE` and `PROBE_FAULT_WORKER` on `crasher.boot`. The root partition
+ships the token, so the first launch dies so: the phase requires an instance's nonce, which only an
+instance svcmgr started after routing that death answers, and the token gone. It then writes the
+token, sends `PROBE_FAULT_WORKER`, and requires a different nonce and the token gone: the restart
+after the worker's fault took the token and died before its request, and a later restart answered.
+It writes the token again at its end, so a later boot of the same image repeats the first-launch
+case.
 
 The `svcmgr_one_shot_death` phase, which runs right after it, skips when the staged fixture set does
 not declare `crasher-once`; declared, it fails if `crasher.once` is not published within 10 s. It
@@ -996,36 +996,45 @@ pages, and a read off the sequence fills one page; a scan whose first run read t
 served by its page's own fill (a run of one page through the run buffer's region), and later misses
 of the scan fill runs again; then an open whose chain cursor stands deep in the file reads the
 file's new bytes after a truncate and rewrite give the file the same first cluster and different
-later links. The FS, namespace, and procmgr phases read `/data/test.txt`; the FS phases also read
-the build-synthesised `/data/svctest/large.bin` and write their scratch files under
-`/data/svctest/`; `fsbench`, spawned by the `fs_crossover_bench` phase, reads the build-synthesised
-`/data/svctest/bench.bin`, which the `fs_eviction_routes_release_to_its_open` phase also holds open,
-and creates, rewrites and removes the scratch file `/data/svctest/fsbench-write.bin`. The vfsd
-unmount phases hold `/data/test.txt` and `/data/svctest/large.bin` open across an unforced and a
-forced unmount of `/data`, and a `stale-map-child` maps a cache page of `/data/test.txt`; while
-`/data` is unmounted they mount the data partition over `/system/config/svcmgr/tests`, the root
-filesystem's directory of svctest's own recipe, read `test.txt` there, and after unmounting it read
+later links. The FS, namespace, and procmgr phases read `/system/tests/data/test.txt` on the
+root volume; the FS phases also read the build-synthesised `/data/owners/svctest/large.bin`, which
+the `fs_eviction_routes_release_to_its_open` phase also holds open, and write their scratch files
+under `/data/owners/svctest/`; `fsbench`, spawned by the `fs_crossover_bench` phase, reads the
+build-synthesised `/system/tests/data/bench.bin` and creates, rewrites and removes the scratch file
+`/data/owners/svctest/fsbench-write.bin`. svctest's cwd is `/data/owners`. The vfsd unmount
+phases hold `/data/owners/svctest/large.bin` open twice across an unforced and a forced unmount of
+`/data/owners`, and a `stale-map-child` maps a cache page of it. While the data partition is
+unmounted, `/data/owners` is vfsd's empty synthetic directory: `/data/owners/svctest` is not
+found, though the root volume of the services image carries a decoy copy of it, no spelling of the
+file's path that the root volume's FAT driver would match (another case, a trailing dot) resolves,
+and `/data` lists `machine` beside `owners`. A `MOUNT` of the free data partition at `/data`,
+`/data/machine` and `/data/machine/log` is refused `TABLE_FULL`. The phases then mount the data
+partition over `/system/config/svcmgr/tests`, the root filesystem's directory of svctest's own
+recipe, read `svctest/large.bin` there, and after unmounting it read
 `/system/config/svcmgr/tests/svctest.svc` through the fall-through again. The `vfsd_driver_death`
-phase holds a file on `/data` open and kills the data mount's fs driver (found by its name
-`fatfs:/data`) through a debug attach `RESTART_BURST` times; the first time a worker thread ends the
-driver with exit code 43 and its main thread then exits with 44 (`phases/thread_exits.rs`), and
-vfsd's line about the death must carry the reason of code 43, the process's, which procmgr's relay
-gives. Each time vfsd restarts the driver, a new `fatfs:/data` is listed, `/data/test.txt` reads
-again, `/data` is never not found, and the open file is stale. One more kill finds the restart
-budget spent: vfsd tears the mount down, `/data` falls through and is not found, and a fresh `MOUNT`
-at `/data` succeeds on the same disk. They mount `/data` again and set svctest's cwd to it before
-they end. The `vfsd_namespace_stray_caps` phase after them mounts the data partition over
-`/system/config/svcmgr/tests` in place of `/data`, sends requests carrying caps through vfsd's
-synthetic `/system/config`, and mounts `/data` again and sets the cwd to it before it ends. The
-`vfsd_undelivered_lookup_caps` phase spawns a child whose `CSpace` cannot take a cap, which makes
-more fall-through lookups on the system root than vfsd's `CSpace` has free slots, each reply failing
-its transfer, and then requires vfsd to answer svctest's own fall-through lookup with a node cap.
-When a storage statement is staged (`mkdisk --split-data`, which names the data partition on the
-disk at the second disk's slot for `/data`), the data role at any other path resolves on the boot
-disk, which carries none: the unmount phases mount nothing over `/system/config/svcmgr/tests`, the
-`vfsd_namespace_stray_caps` phase is skipped, and the mounted-partition phase expects `NO_MOUNT`
-where it otherwise expects `TABLE_FULL`. The sysroot placement of all of these is listed in
-[docs/testing.md § Sysroot layout](../../docs/testing.md#sysroot-layout).
+phase holds `/data/owners/svctest/large.bin` open and kills the data mount's fs driver (found by its
+name `fatfs:/data/owners`) through a debug attach `RESTART_BURST` times; the first time a worker
+thread ends the driver with exit code 43 and its main thread then exits with 44
+(`phases/thread_exits.rs`), and vfsd's line about the death must carry the reason of code 43, the
+process's, which procmgr's relay gives. Each time vfsd restarts the driver, a new
+`fatfs:/data/owners` is listed, the file reads again by its path and is never not found, and the
+open file is stale. One more kill finds the restart budget spent: vfsd tears the mount down,
+`/data/owners` is its empty synthetic directory again, with `/data/owners/svctest` not found and no
+decoy spelling resolving, and a fresh `MOUNT` at `/data/owners` succeeds on the same disk. They
+mount `/data/owners` again and set svctest's cwd to it before they end. The
+`vfsd_namespace_stray_caps` phase after them mounts the data partition over
+`/system/config/svcmgr/tests` in place of `/data/owners`, sends requests carrying caps through
+vfsd's synthetic `/system/config`, and mounts `/data/owners` again and sets the cwd to it before
+it ends. The `vfsd_undelivered_lookup_caps` phase spawns a child whose `CSpace` cannot take a cap,
+which makes more fall-through lookups on the system root than vfsd's `CSpace` has free slots, each
+reply failing its transfer, and then requires vfsd to answer svctest's own fall-through lookup with
+a node cap. When a storage statement is staged (`mkdisk --split-data`, which names the data
+partition on the disk at the second disk's slot for `/data/owners`), the data role at any other
+path resolves on the boot disk, which carries none: the unmount phases make neither the refused
+mounts nor the mount over `/system/config/svcmgr/tests`, the `vfsd_namespace_stray_caps` phase is
+skipped, and the mounted-partition phase expects `NO_MOUNT` where it otherwise expects `TABLE_FULL`.
+The sysroot placement of all of these is listed in [docs/testing.md § Sysroot
+layout](../../docs/testing.md#sysroot-layout).
 
 ---
 

@@ -95,10 +95,7 @@ Implementation status: design intent; not yet implemented. This subsection state
 test a system whose programs are apps ([Application Model](application-model.md)), each part under
 the Issue that builds it. The PR that builds a part removes its row and its marks, here and in
 § Reporting marker, § Per-program tester protocol, § Sysroot layout, § One shutdown-invoking harness
-per boot and § Cross-harness conventions; in this subsection, § Per-program tester protocol and
-§ Sysroot layout, the rows and marks of #2141 and #2144 are removed by
-[#2146](https://github.com/kottlerg/seraph/issues/2146), which states the model once both are
-built.
+per boot and § Cross-harness conventions, and states as fact what its part makes so.
 
 | Part | Issue |
 |---|---|
@@ -118,20 +115,25 @@ path the system no longer uses to start a program is never a harness's path to i
 images and the layer rules above are unchanged.
 
 - **Test apps and test sets** (#2130). A test app is packed by the pack and signed in the app role,
-  in a test set the pack signs. The test sets and their stores install under `/system/tests/`; they
-  are test features, so only a test image holds them, and the image set,
-  `/system/config/apps.set`, names no test app. A refusal fixture, a seal or a set entry broken as
-  the refusal it shows needs, is written into a test set and its store by a test-only path past the
-  packer's own refusals. The image check knows each refusal fixture by name and checks that it is
-  broken as listed, so no other broken entry passes it
+  in a test set the pack signs. Each layer with test apps has test sets of its own, as the layer
+  rules above require: the services layer's hold its fixture apps (the apps svctest's phases launch,
+  the refusal fixtures, the composition fixtures, and from #2151 the `leader` fixture, `stdiotest`
+  and the `crashme` job), and the programs layer's hold the test apps usertest launches (#2144) and,
+  from #2151, usertest and the testers. The test sets and their stores install under
+  `/system/tests/`; they are test features, so only an image that holds test features (a
+  services-layer image or a test image) holds them, each only in images of its layer and above, and
+  the image set, `/system/config/apps.set`, names no test app. A refusal fixture, a seal or a set
+  entry broken as the refusal it shows needs, is written into a test set and its store by a
+  test-only path past the packer's own refusals. The image check knows each refusal fixture by name
+  and checks that it is broken as listed, so no other broken entry passes it
   ([xtask/README.md](../xtask/README.md#the-image-check) § The image check).
 - **Refusals shown by a boot.** Every refusal the app and session model adds at a verifier is shown
-  by a boot of a test image, as § Signature refusals holds for signatures: procmgr's at
-  `CREATE_FROM_APP`, by svctest's procmgr phases on the refusal fixtures (#2131); sessiond's at
-  profile validation and at an open, by svctest on the services layer's profiles (#2135); the view
-  service's composition and launch refusals, by svctest on a second test set and by usertest on the
-  test apps (#2141, #2144). A refusal no boot can reach is a host test, and the PR that adds it says
-  so ([coding-standards.md](coding-standards.md#d-testing-invariants) § D).
+  by a boot of an image that holds test features, as § Signature refusals holds for signatures:
+  procmgr's at `CREATE_FROM_APP`, by svctest's procmgr phases on the refusal fixtures (#2131);
+  sessiond's at profile validation and at an open, by svctest on the services layer's profiles
+  (#2135); the view service's composition and launch refusals, by svctest on a second test set and
+  by usertest on the test apps (#2141, #2144). A refusal no boot can reach is a host test, and the
+  PR that adds it says so ([coding-standards.md](coding-standards.md#d-testing-invariants) § D).
 - **Parsers.** The image inputs the model stages, the services layer's profiles and image policy and
   the test profile, are decoded by sessiond's image-profile and image-policy decoders in
   `svc-grammar`, which fall under the parser rule (§ Fuzzing) (#2135). The test profile's shutdown
@@ -139,14 +141,14 @@ images and the layer rules above are unchanged.
   decoder's property, seeds, replay test, fuzz target and proof harnesses. The model adds no parser
   of its own.
 - **The services layer.** svctest and ubench stay services svcmgr launches from their recipes, never
-  in a session. svctest's procmgr phases launch the services layer's fixture apps from the test set
+  in a session. svctest's procmgr phases launch the services layer's fixture apps from its test sets
   through `CREATE_FROM_APP` (#2131), the checks of procmgr's that need no view service. The svctest
   and ubench images' sessions are started by sessiond from the services layer's profiles and image
   policy, which their staging puts over the image's, and are led by the `leader` fixture (#2135).
   The job-leader fixture app leads a session of a services-layer profile of its own, and svctest's
   phases that launch apps inside a job launch them through it and the view service (#2146).
-  svctest's server-session phases run a server fixture app of the test set (#2157). Every file
-  these sessions use is a test feature of the services layer.
+  svctest's server-session phases run a server fixture app of the services layer's test sets
+  (#2157). Every file these sessions use is a test feature of the services layer.
 - **The programs layer.** usertest leads a session of the test profile, a profile only test images
   carry: sessiond starts the session at boot and creates usertest as its leader, in place of
   svcmgr's `usertest.svc` (#2141). The test profile is a test feature, so the image check refuses a
@@ -166,8 +168,9 @@ one exception, and only a test image carries it (#2141):
 
 - **The seeds.** sessiond's usertest-image recipe, a test feature, is seeded `pwrmgr.shutdown`,
   `pwrmgr.deny`, `logd.query` and `logd.control`. No other recipe of sessiond's carries any of
-  them, the services layer's included. `pwrmgr.deny` and `acpid.deny` are published in test images
-  only, by pwrmgr's and acpid's test recipes.
+  them, the services layer's included. `pwrmgr.deny` and `acpid.deny` are published only in images
+  that hold test features, by pwrmgr's and acpid's test recipes, which the svctest and usertest
+  stagings stage.
 - **The shutdown field.** A field of the test profile has sessiond invoke `pwrmgr.shutdown` when the
   session's leader exits: after usertest prints its marker, and on any other end of usertest, so a
   usertest that dies before its marker still ends the boot, without the pass marker. sessiond cannot
@@ -256,9 +259,9 @@ default. A test fixture under `services/fixtures/` ships none: svctest's phases 
 ### Install
 
 - The tester binary lands at `/tests/programs/<name>` in the sysroot, regardless of the tester
-  crate's `[[bin]]` name. From #2151 a tester is a test app of the test set in place of that file,
-  and usertest launches it through the view service (§ Harnesses in sessions; design intent; not yet
-  implemented, #2151).
+  crate's `[[bin]]` name. From #2151 a tester is a test app of the programs layer's test sets in
+  place of that file, and usertest launches it through the view service (§ Harnesses in sessions;
+  design intent; not yet implemented, #2151).
 - The install path is controlled by `xtask`'s `SPECS` entry for the tester
   crate; the tester crate MUST NOT rely on its own binary name to land at
   the correct sysroot path.
@@ -399,8 +402,9 @@ Design intent; not yet implemented (§ Harnesses in sessions): the test sets and
 under `/system/tests/` (#2130, which names their paths). The services layer's profiles and image
 policy, the test profile, and sessiond's usertest-image recipe are test features, each present where
 sessiond or svcmgr reads it only in the image its harness stages (#2135, #2141). From #2151
-usertest, the testers, the `leader` fixture, `stdiotest` and the job the `leader` fixture starts
-for svctest's session phases are test apps of the test set, `/programs/` is removed, and the
+usertest and the testers are test apps of the programs layer's test sets, the `leader` fixture,
+`stdiotest` and the job the `leader` fixture starts for svctest's session phases test apps of the
+services layer's, `/programs/` is removed, and the
 program-role fixtures svctest itself creates stay under `/system/tests/fixtures/programs/`.
 
 ---

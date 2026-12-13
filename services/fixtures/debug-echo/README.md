@@ -58,7 +58,7 @@ The bootstrap round delivers the recipe's one seed:
 
 | Slot      | Cap                                                                   |
 |-----------|-----------------------------------------------------------------------|
-| `caps[0]` | `devmgr.class.debug-port`: the `debug-port` class SEND (serial `WRITE` and `READ` verbs) |
+| `caps[0]` | `devmgr.class.debug-port`: the `debug-port` class SEND (serial `WRITE` and `READ` rights) |
 
 ---
 

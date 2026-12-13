@@ -66,7 +66,8 @@ layer and the layers below and nothing above.
   a services-layer image when svctest or ubench is staged, a test image, the whole system with its
   test features, when a staged recipe names a test feature (usertest's, a case's fixture's) or
   publishes a negative-test twin (a `provides` name of the form `<provider>.deny`, which only a
-  refusal test resolves: pwrmgr's and acpid's test recipes publish `pwrmgr.deny` and `acpid.deny`),
+  refusal test resolves: pwrmgr's, acpid's and sessiond's test recipes publish `pwrmgr.deny`,
+  `acpid.deny` and `sessiond.deny`),
   and
   the default image, the whole system without any test feature, otherwise. Every pack reads its
   images back and fails when they hold a file their kind does not
@@ -454,7 +455,7 @@ rootfs/system/config/svcmgr/
 │   ├── svctest.svc
 │   ├── usertest.svc
 │   ├── ubench.svc            # userspace benchmark suite; staged by the `bench` cell
-│   ├── sessiond.svc          # sessiond with a fixture leader; staged with svctest and ubench
+│   ├── sessiond.svc          # sessiond: fixture leader, sessiond.deny; staged with svctest, ubench
 │   ├── crasher.svc           # restart-path fixture; co-staged with svctest
 │   ├── crasher-worker.svc    # worker-fault restart fixture; co-staged with svctest
 │   ├── crasher-boot.svc      # death-before-bootstrap fixture; co-staged with svctest

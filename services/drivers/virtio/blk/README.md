@@ -49,18 +49,19 @@ its device is set up, immediately before its service loop, the driver reports
 endpoint only after that report, so a driver that exits in its device setup
 is never handed to a client (see [devmgr
 Responsibilities](../../../devmgr/docs/responsibilities.md#responsibilities)). vfsd
-obtains a `MOUNT_AUTHORITY`-badged whole-disk `SEND_GRANT` cap through
-devmgr's `QUERY_DEVICE` on the `block` class SEND. The delegation chain is owned by
+obtains a whole-disk `SEND_GRANT` cap through devmgr's `QUERY_DEVICE` on the `block` class SEND,
+carrying `MOUNT_AUTHORITY`. The delegation chain is owned by
 [docs/storage.md](../../../../docs/storage.md) § Capability Delegation Chain.
 
 Two access tiers exist on this endpoint, distinguished by the kernel-supplied
 caller badge; unbadged callers are rejected:
 
-1. **Whole-disk (`MOUNT_AUTHORITY`-badged)** — minted by devmgr on
-   `QUERY_DEVICE` on the `block` class and held by vfsd. Reads and writes are bounded only
+1. **Whole-disk (client badge carrying `MOUNT_AUTHORITY`, right 0, over identity 1)** — minted by
+   devmgr on `QUERY_DEVICE` on the `block` class and held by vfsd. Reads and writes are bounded only
    by device capacity. Permitted to issue `REGISTER_PARTITION`.
-2. **Per-partition (partition badge, `MOUNT_AUTHORITY` clear)** — minted by
-   the driver and returned in the `REGISTER_PARTITION` reply; vfsd keeps each
+2. **Per-partition (client badge with no right over an identity of 2 or more)** — minted by
+   the driver (`blk_labels::partition_badge`, one per registration, never reused, within the
+   48-bit identity field) and returned in the `REGISTER_PARTITION` reply; vfsd keeps each
    and hands a derivation of it to the filesystem driver. The kernel rejects
    re-badging a badged source, so the caller cannot derive partition caps
    itself. Reads and writes are bounded by the partition LBA range registered
@@ -68,15 +69,16 @@ caller badge; unbadged callers are rejected:
 
 Either tier's cap may register regions (`BLK_REGISTER_REGION`). Each region
 gets its own **region cap**, a `SEND` on this endpoint the driver mints with
-a region badge: bit 62 set, with the region's identifier below it. A region
+a region badge (`blk_labels::region_badge`): of the region kind (kind 1), over the region's
+identity. A region
 cap serves only the three region labels, and names its one
 region, bounded by the range of the badge that registered it; every holder of
 a partition cap shares the partition badge, so the partition badge alone names
-no region. Partition badges stay below bit 62, and `MOUNT_AUTHORITY` is bit
-63, so the three kinds never collide. Each registration takes a fresh
-identifier from a counter that only grows, so a region cap of an ended
-registration names nothing. One more badge in the region space,
-`SWEEPER_BADGE`, above every region's, is held only by the driver's own
+no region. A partition badge is of the client kind and a region badge of the region kind, so
+the kinds never collide. Each registration takes a fresh
+identity from a counter that only grows, so a region cap of an ended
+registration names nothing. One more region badge, of the reserved identity `IDENTITY_MASK`
+(the identity field's largest value), above every region's, is held only by the driver's own
 sweeper thread (§ DMA Discipline).
 
 ---
@@ -440,7 +442,7 @@ slow request: write blocks=1 sector=136304 badge=0x4000000000000003 time=35279 m
     completion=interrupt waits=36 cause=device empty_at=35001 ms relay_at=35278 ms max_gap=1001 ms
 ```
 
-The badge is the region cap's (bit 62 set). Each time is measured from the submission:
+The badge is the region cap's (of the region kind). Each time is measured from the submission:
 
 | Field | Value |
 |---|---|

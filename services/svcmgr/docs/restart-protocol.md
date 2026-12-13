@@ -374,7 +374,7 @@ service that is down does.
 `initiate_graceful_shutdown`, which derives a SEND from the service
 endpoint of the shutdown actuator, the service whose recipe declares
 [`shutdown_actuator`](service-definitions.md#shutdown_actuator), stamped
-with the badge of the `:auth` name it declares, and issues
+with the badge of the provides entry it names, and issues
 `pwrmgr_labels::SHUTDOWN` through it. An actuator whose entry is active but
 whose current instance the kernel shows dead has its own death routed first, so it restarts or
 ends down before svcmgr calls it. Edge case: with no actuator recorded, or

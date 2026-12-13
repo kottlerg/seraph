@@ -100,8 +100,8 @@ failure that follows is kept for the next boot. A `SHUTDOWN` with `SHUTDOWN_AFTE
 its flush is a plain one, without `ORDERLY`, so logd keeps its persistent store and the next boot
 shows the failure that led to it, and its `SLEEP` carries `acpid_labels::END_ABRUPT`.
 
-Both labels are gated by `pwrmgr_labels::SHUTDOWN_AUTHORITY` (badge bit
-`1<<63`). Calls without the bit reply `pwrmgr_errors::UNAUTHORIZED`.
+Both labels are gated by `pwrmgr_labels::SHUTDOWN_AUTHORITY` (right 0 of the client
+kind). Calls without the right reply `pwrmgr_errors::UNAUTHORIZED`.
 
 pwrmgr owns the death of the core set, svcmgr, memmgr and procmgr
 ([docs/supervision.md](../../docs/supervision.md#core-set-and-system-death) § Core Set and System
@@ -154,12 +154,12 @@ its power-off is armed, and checks the power-off
 ## Cap flow
 
 1. svcmgr launches pwrmgr post-handover from its `pwrmgr.svc` recipe. The
-   `provides = pwrmgr.shutdown:auth` directive makes svcmgr create pwrmgr's
+   `provides = pwrmgr.shutdown:client+shutdown` directive makes svcmgr create pwrmgr's
    service endpoint, serve its RECV as bootstrap `cap[0]`, and publish the
-   `SHUTDOWN_AUTHORITY`-badged SEND `pwrmgr.shutdown` into the discovery
+   `SHUTDOWN_AUTHORITY`-carrying SEND `pwrmgr.shutdown` into the discovery
    registry. An svctest image and a test image stage pwrmgr's test recipe,
-   whose `provides` adds `pwrmgr.deny:deny`, so svcmgr also publishes
-   `pwrmgr.deny`, a no-authority twin. The endpoint persists across restarts.
+   whose `provides` adds `pwrmgr.deny:client`, so svcmgr also publishes
+   `pwrmgr.deny`, a no-right twin. The endpoint persists across restarts.
    Both behaviours are specified in
    [`provides`](../svcmgr/docs/service-definitions.md#provides).
 2. `seed = devmgr.shutdown acpid.power logd.flush` delivers, per

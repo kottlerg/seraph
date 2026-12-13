@@ -525,13 +525,15 @@ process as a concept below the language runtimes
   `DESTROY_CHILD`, `STOP`, `CONTINUE`, `INTERRUPT` and `NARROW`; it never carries
   `CONFIGURE_NAMESPACE`, `CHECKPOINT` or `DEBUG`, so it reaches neither the process's namespace nor
   its memory. A job-control handle carries `STOP`, `CONTINUE`, `INTERRUPT` and `OBSERVE`. `NARROW`
-  is the only way to a narrower handle. Each verb acts on what its handle names: one process, or a
-  whole job.
-- **Jobs below a root.** The launcher handle of a process `CONFIGURE_TREE` marked a job root (a
-  session's leader) also carries `LIST_JOBS`, which lists the jobs whose first process the root
-  created, each under an opaque key drawn per listing and with the pages of its processes, and
-  `DESTROY_JOB`, which destroys every process of the job a key names; a key names no job id, and
-  the destroy of a job that has ended is refused. sessiond uses them for its stop candidates
+  is the only way to a narrower handle, and it never yields a job-root capability. Each verb acts
+  on what its handle names: one process, or a whole job.
+- **Jobs below a root.** The job-root capability is a kind of procmgr's main endpoint of its own,
+  whose identity names one job root and whose two rights are `LIST_JOBS`, which lists the jobs whose
+  first process the root created, each under an opaque key drawn per listing and with the pages of
+  its processes, and `DESTROY_JOB`, which destroys every process of the job a key names; a key names
+  no job id, and the destroy of a job that has ended is refused. procmgr mints it when
+  `CONFIGURE_TREE` marks the job root, and returns it in the reply to the commit that sets the
+  mark, to the marker alone; no other request mints one. sessiond uses it for its stop candidates
   ([session-supervision.md](session-supervision.md) § Stop Sources).
 - **Observation.** `OBSERVE` binds an observer, to which procmgr posts every end of what the handle
   names (an exit, a destroy, a reap) with its cause and event code, and each stop and continue.
@@ -550,7 +552,8 @@ process as a concept below the language runtimes
 - **A process's own SEND.** A process may stop itself (`STOP_SELF`), take the events queued for it
   (`TAKE_EVENTS`), and end with a stated end cause (`EXIT_AS`), which a runtime uses to end as
   another process it stood in for ended.
-- **Holders.** sessiond holds each leader's launcher handle; a leader holds the handles of the jobs
+- **Holders.** sessiond holds each leader's launcher handle and the leader's job-root capability; a
+  leader holds the handles of the jobs
   it starts, and passes a job-control handle to whatever presents the job to a person (the PTY
   service from v0.3.0, [#150](https://github.com/kottlerg/seraph/issues/150)).
 
@@ -582,8 +585,9 @@ entry, `CONFIGURE_TREE` and `TRUST_EXTEND`.
   which withholds memmgr's full pool-status right; and the private-image attribute
   (`CREATE_PRIVATE_IMAGE`), under which no process of the tree attaches a shared image of its text.
 - **Through `CONFIGURE_TREE`**, between the create and the start, in bounded rounds ended by a
-  commit and refused after the start or outside the tree: the job-root mark, the unsealed flag, the
-  log source and the origin token.
+  commit and refused after the start or outside the tree: the job-root mark, whose commit returns
+  the job-root capability (§ Jobs and Job Control), the unsealed flag, the log source and the origin
+  token.
 - **The per-tree log source.** procmgr mints each process's `log_send_cap` from its tree's log
   source: a session's leader and services from the session's source, which sessiond configures, and
   every other process of a session from its creator's. A process outside every session is minted

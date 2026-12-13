@@ -876,7 +876,7 @@ number of rights it defines:
 
 | Endpoint | Kinds (rights) | Kinds | Most rights |
 |---|---|---|---|
-| procmgr main | client (2: death event queue, debug); process handle (0); release token (0); launcher (11); job control (4); view installer (0); session creator (4) | 7 | 11 |
+| procmgr main | client (2: death event queue, debug); process handle (0); release token (0); launcher (11); job control (4); view installer (0); session creator (4); job root (2: list jobs, destroy a job) | 8 | 11 |
 | procmgr crash endpoint | process binding (0); thread crash binding (0); debugger binding (0) | 3 | 0 |
 | memmgr | client (2: phys class, swap); node handle (8: its 7 node labels and registering a process under the node, a charge-only handle holding a subset); object handle (0) | 3 | 8 |
 | svcmgr | client (2: publish, handover); stop (0) | 2 | 2 |
@@ -889,7 +889,7 @@ number of rights it defines:
 | pwrmgr, acpid, crashd, framebuffer, input, rtc, hwrng | client (1) | 1 | 1 |
 | serial | client (2: write, read) | 1 | 2 |
 
-The widths hold the largest of each with room: 7 kinds of 16, and 11 rights of
+The widths hold the largest of each with room: 8 kinds of 16, and 11 rights of
 12. A badge whose meaning its endpoint fixes is a kind 0 badge with a reserved
 nonzero identity: logd's identities 1 to 4, vfsd's `DENY_BADGE` and svcmgr's
 `PUBLISHED_SEND_BADGE`; virtio-blk's sweeper holds a region badge of a reserved

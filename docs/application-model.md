@@ -310,7 +310,9 @@ A process is created from an app inside a job of its session:
   scratch and records are freed when its last process ends.
 - **Same-app children.** A process starts a program of its own seal as a same-app child, which runs
   under its creator's view. A process of the app's own identity may start any program-role file of
-  its seal, a hidden entry's among them.
+  its seal, a hidden entry's among them. The leader never starts a same-app child, since one would
+  run under the leader's whole view: it runs a program of its own app as a job, which gets a launch
+  view.
 - **Another app's entry.** A process in a job launches another app's entry through the job badge,
   so the child gets that app's launch view, built from what the job holds, never its parent's.
 

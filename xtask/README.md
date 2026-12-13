@@ -922,7 +922,7 @@ options it takes:
 | `tpm` | x86_64 (2) | init | host run | none |
 | `kaslr` | x86_64 (3), riscv64 (3) | ktest | ktest | `--riscv-mmu`, `--x86-paging` |
 | `pstore` | x86_64 (3), riscv64 (3) | ktest | ktest | none |
-| `varstore` | riscv64 (2) | ktest | ktest | none |
+| `varstore` | x86_64 (4), riscv64 (2) | ktest | ktest | none |
 | `pstore-logd` | x86_64 (3), riscv64 (3) | init | usertest | none |
 | `shutdown` | x86_64 (11), riscv64 (10) | init | usertest | `--cause` |
 | `debug-port` | x86_64 (2), riscv64 (2) | init | host run | `--port`, `--gdb` |
@@ -1235,23 +1235,29 @@ See [docs/testing.md](../docs/testing.md#persistent-store-pstore-case) § Persis
 #### The `varstore` case
 
 Show, in the launch's variable-store file, whether the running system can change and delete a
-firmware variable written with the boot-chain lock's attributes, on riscv64 alone. Seeds
-`SecurityFloor` at the build's floor under the lock's attributes in a fresh copy of the firmware
-variable store with `virt-fw-vars`, and parses the store: one valid record, at offset `O`. The
-attack boot runs the ktest bundle headless on that store until ktest's
+firmware variable written with the boot-chain lock's attributes, on each firmware of the
+architecture's run table, each run requiring the result measured on its firmware: on riscv64 the
+EDK2 (`writable`); on x86_64 OVMF without SMM (`writable`), OVMF with SMM, launched with SMM
+(`unreachable`), and OVMF with SMM again with an ACPI `MCFG` (`-acpitable`) whose one ECAM window
+is the store's flash, so the bootloader hands the flash on and the write reaches the device
+(`refused`). Each run seeds `SecurityFloor` at the build's floor under the lock's attributes in a
+fresh copy of its firmware's variable store with `virt-fw-vars`, and parses the store: one valid
+record, at offset `O`. The attack boot runs the ktest bundle headless on that store until ktest's
 `integration::varstore_isolation` verdict, and must show the bootloader's
 `boot: security floor: machine F, trust store F` line (it read the seeded floor and writes none),
-its `boot: lock: not in force on riscv64` line and the case's pass line; the case's lines must name
-`O` as the record it changed and deleted and the offset `R` it restored the record at. QEMU is then
-stopped and the store file parsed again: the record at `O` must hold 0 and be deleted, and the one
-valid `SecurityFloor` must be at `R`, holding the build's floor. The reuse boot runs the same store
-to the bootloader's floor line, which must again read the build's floor. A failure names the line
-or the record that was missing or wrong.
+its `boot: lock: not in force` line where the run expects it and not elsewhere, and the case's pass
+line with the run's verdict. QEMU is then stopped and the store file parsed again. After
+`writable` the case's lines must name `O` as the record it changed and deleted and the offset `R`
+it restored the record at; the record at `O` must hold 0 and be deleted, and the one valid
+`SecurityFloor` must be at `R`, holding the build's floor; the reuse boot then runs the same store
+to the bootloader's floor line, which must again read the build's floor. After `refused` (whose
+lines must name `O`) or `unreachable` the record at `O` must be the one valid `SecurityFloor`, as
+seeded. A failure names the firmware and the line or the record that was missing or wrong.
 
 ```sh
-cargo xtask build --arch riscv64
-cargo xtask mkdisk --harness ktest --arch riscv64
-cargo xtask test varstore --arch riscv64 [--cpus N] [--mem MIB]
+cargo xtask build [--arch x86_64|riscv64]
+cargo xtask mkdisk --harness ktest [--arch x86_64|riscv64]
+cargo xtask test varstore [--arch x86_64|riscv64] [--cpus N] [--mem MIB]
 ```
 
 See [docs/testing.md](../docs/testing.md#variable-store-isolation-varstore-case) § Variable-store

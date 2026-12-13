@@ -500,7 +500,7 @@ Arguments:
           - terminal:        Keyboard and serial input through the terminal, and keyboard input again after a restart of the input driver
           - kaslr:           The kernel's randomized layout differs between boots, and the `nokaslr` knob gives the deterministic one
           - pstore:          The persistent-store region keeps its bytes across a warm reset and its boot count rises, and the `nopstore` knob switches it off
-          - varstore:        Whether the running system can change and delete a firmware variable written with the boot-chain lock's attributes, read from the launch's variable store (`riscv64` only)
+          - varstore:        Whether the running system can change and delete a firmware variable written with the boot-chain lock's attributes, on each firmware the case boots, read from the launch's variable store
           - pstore-logd:     Lines logd retained before a kernel fault are shown after the warm reset that follows it, and none after an orderly end
           - signing:         Each signature verifier refuses a tampered kernel, a tampered bundle entry, a bundle entry its signed index does not name or holds with another body, a bundle without its boot-time policy or with one signed by a key not trusted for configuration, a revoked key, and tampered, wrong-role and foreign-signed rootfs images
           - dma-confinement: With the boot policy requiring DMA confinement, devmgr gives no driver to a device no IOMMU unit confines, and the boot set runs behind the IOMMU

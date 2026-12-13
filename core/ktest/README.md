@@ -225,6 +225,7 @@ concurrent notification and queue events.
 | `endpoint_no_receiver.rs` | Once no capability with an endpoint's Receive right is left, nothing waits on the endpoint for a receiver, as [docs/ipc-design.md § Endpoints](../../docs/ipc-design.md#endpoints) defines: a call queued when the last one is deleted returns `NoReceiver` and the next call fails at once with it; a call still waits while the only one sits in another `CSpace`, and that `CSpace`'s teardown releases it with `NoReceiver`; two receivers parked on copies stay parked through the copies' revoke, which leaves the controller's capability, and its delete releases both with `NoReceiver`; a fault delivered to the endpoint, queued when its last Receive-right capability goes or after, is unhandled and the faulting thread exits with the fault's exit reason |
 | `queued_waiters_fifo.rs` | Two threads waiting on one notification or event queue are woken in arrival order, as [docs/ipc-design.md § Notifications](../../docs/ipc-design.md#notifications) and [§ Event Queues](../../docs/ipc-design.md#event-queues) define: each delivery wakes the longest waiter only, and a queued waiter whose timed wait expires (at the head or the tail) leaves the other waiting for the next delivery |
 | `cap_delegation_chain.rs` | Multi-level rights attenuation and cascaded revocation |
+| `varstore_isolation.rs` | Whether the running system can change and delete `SecurityFloor`, the variable the bootloader writes with the boot-chain lock's attributes: through the boot `Mmio` aperture that covers a base where the architecture's `varstore` module says the firmware variable store's flash may lie (QEMU `virt`'s second pflash unit; on x86-64 the bottom of OVMF's flash below 4 GiB), child threads program the record's data to 0 and delete the record, as the firmware's flash driver writes, then write it anew after the last record when both reached the flash, each attempt logged as reached, unchanged, other or faulted with its cause; it logs one verdict, `writable`, `refused` or `unreachable` (no aperture covers a base), and fails on any other result. The `varstore` xtask case judges the verdict against the result measured on the firmware it boots ([docs/boot-media.md § Firmware Variable Store](../../docs/boot-media.md#firmware-variable-store); [docs/testing.md](../../docs/testing.md#variable-store-isolation-varstore-case) § Variable-store isolation) |
 | `tlb_coherency.rs` | Map/unmap cycles across CPUs to exercise TLB shootdown, then the same with `mem_unmap_reclaim` |
 | `retype_reclaim.rs` | Auto-reclaim invariant for every retypable kernel object |
 | `cspace_nested_teardown.rs` | Deleting the root of a 256-deep chain of nested `CSpace`s, each held only by its predecessor's slot, reclaims every one in bounded kernel stack ([core/kernel/docs/capability-internals.md § Teardown](../kernel/docs/capability-internals.md#teardown)) |
@@ -338,15 +339,6 @@ instruction at a time, by planting `c.ebreak` at the successor `riscv_step` comp
 next instruction across a fall-through, a taken and a not-taken branch, `jal`, `c.addi`, a not-taken
 `c.beqz`, `c.j`, `auipc` and `jalr`, and the stub reads back as written, as [docs/fault-handling.md
 § Debugging](../../docs/fault-handling.md#debugging) defines.
-`src/arch/riscv64/varstore_isolation.rs` checks whether the running system can change and delete
-`SecurityFloor`, the variable the bootloader writes with the boot-chain lock's attributes: through
-the boot `Mmio` aperture that covers QEMU `virt`'s second pflash unit, child threads program the
-record's data to 0, delete the record, and write it anew after the last record, each logged as
-reached, unchanged, other or faulted with its cause; it passes when all three reach the flash, the
-measured result ([docs/boot-media.md § Firmware Variable
-Store](../../docs/boot-media.md#firmware-variable-store);
-[docs/testing.md](../../docs/testing.md#variable-store-isolation-varstore-case) § Variable-store
-isolation).
 
 ### Tier S — `src/stress/`
 

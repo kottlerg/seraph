@@ -260,8 +260,9 @@ the call fails without being made.
 
 Every Seraph variable is named under the Seraph vendor GUID (`SERAPH_VENDOR_GUID`) and carries
 `NON_VOLATILE | BOOTSERVICE_ACCESS` and never `RUNTIME_ACCESS`, so no variable service reaches it
-once boot services have exited; on riscv64 the running system writes the variable store's flash
-directly ([docs/boot-media.md](../../../docs/boot-media.md) § Firmware Variable Store). The Secure
+once boot services have exited; on riscv64, and on x86_64 under OVMF built without SMM, the running
+system writes the variable store's flash directly
+([docs/boot-media.md](../../../docs/boot-media.md) § Firmware Variable Store). The Secure
 Boot state is the firmware's `SecureBoot` and `SetupMode`, under the global variable GUID
 (`EFI_GLOBAL_VARIABLE_GUID`), each one byte of 0 or 1 with `BOOTSERVICE_ACCESS | RUNTIME_ACCESS` and
 not `NON_VOLATILE`, as the firmware sets them; the

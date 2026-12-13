@@ -156,10 +156,11 @@ pub fn case(case: TestCase) -> Case
             weight: None,
             run: pstore::run,
         },
-        // An attack boot that runs ktest's case on a seeded store, then a boot
-        // of the same store to the bootloader's floor line.
+        // For each firmware, an attack boot that runs ktest's case on a seeded
+        // store, then, where the store is writable, a boot of the same store
+        // to the bootloader's floor line.
         TestCase::Varstore => Case {
-            arches: &[(Arch::Riscv64, 2)],
+            arches: &[(Arch::X86_64, 4), (Arch::Riscv64, 2)],
             bundle: Harness::Ktest,
             cell: Cell::Ci(Tester::Ktest),
             options: &[],
@@ -795,7 +796,10 @@ mod tests
                 Shutdown
             ]
         );
-        assert_eq!(cell_cases(Tester::Ktest, Arch::X86_64), [Kaslr, Pstore]);
+        assert_eq!(
+            cell_cases(Tester::Ktest, Arch::X86_64),
+            [Kaslr, Pstore, Varstore]
+        );
         assert_eq!(
             cell_cases(Tester::Ktest, Arch::Riscv64),
             [Kaslr, Pstore, Varstore]

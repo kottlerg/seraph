@@ -16,6 +16,8 @@
 //! - `code_stub.rs` — machine-code stub encoders for `unit::retype`
 //! - `user_controls.rs` — the instructions ring 3 is denied and the checks of
 //!   the controls it is granted, for `integration::user_mode_controls`
+//! - `varstore.rs` — where the firmware variable store's flash lies and how it
+//!   is programmed, for `integration::varstore_isolation`
 //!
 //! Tier 1 tests:
 //! - `ioport_syscalls.rs` — `SYS_IOPORT_BIND` and `SYS_IOPORT_SPLIT`
@@ -70,6 +72,7 @@ mod trap_redelivery;
 mod umip;
 pub mod user_controls;
 mod user_half_top;
+pub mod varstore;
 
 use init_protocol::InitInfo;
 

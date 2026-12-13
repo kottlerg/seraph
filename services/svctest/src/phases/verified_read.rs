@@ -99,9 +99,10 @@ fn parse_pin(text: &[u8]) -> [u8; 64]
         "verified read: {ROOT_PIN_PATH} holds other than 128 hex digits"
     );
     let mut pin = [0u8; 64];
-    for (byte, pair) in pin.iter_mut().zip(digits.chunks_exact(2))
+    let (pairs, _) = digits.as_chunks::<2>();
+    for (byte, pair) in pin.iter_mut().zip(pairs)
     {
-        let pair = core::str::from_utf8(pair)
+        let pair = core::str::from_utf8(pair.as_slice())
             .unwrap_or_else(|e| panic!("verified read: {ROOT_PIN_PATH}: {e}"));
         *byte = u8::from_str_radix(pair, 16)
             .unwrap_or_else(|e| panic!("verified read: {ROOT_PIN_PATH}: {e}"));
@@ -128,13 +129,7 @@ fn expect_refused(path: &str, request: &Request<'_>, want: ErrorKind, what: &str
 ///    (services/procmgr/docs/ipc-interface.md § Label 13). The root pin
 ///    procmgr reports for it, and for the root pin file read the same way,
 ///    is the pin that file states.
-/// 2. The fixture asked for under another name, or in the configuration or
-///    machine-configuration role, is refused.
-/// 3. A copy of it with one body byte flipped, asked for under the
-///    fixture's name, is refused.
-/// 4. A file with no signature is refused.
-/// 5. A request past `READ_VERIFIED_MAX`, and one of zero bytes, are
-///    refused before any read.
+/// 2. The refusals of [`expect_refusals`].
 fn procmgr_read_verified_phase(_caps: &Caps)
 {
     let before = own_pages();
@@ -181,6 +176,18 @@ fn procmgr_read_verified_phase(_caps: &Caps)
         "verified read: the read session's charge stayed on this process's subtree after the reply"
     );
 
+    expect_refusals();
+}
+
+/// 1. The fixture asked for under another name, or in the configuration or
+///    machine-configuration role, is refused.
+/// 2. A copy of it with one body byte flipped, asked for under the
+///    fixture's name, is refused.
+/// 3. A file with no signature is refused.
+/// 4. A request past `READ_VERIFIED_MAX`, and one of zero bytes, are
+///    refused before any read.
+fn expect_refusals()
+{
     expect_refused(
         VERIFIED_PATH,
         &Request::data("/data/owners/svctest/signed/other.dat"),

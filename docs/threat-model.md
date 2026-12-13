@@ -755,8 +755,16 @@ Planned mitigations, each design intent in [signing.md](signing.md) until its Is
   ([#1420](https://github.com/kottlerg/seraph/issues/1420)), and no project root key signs releases
   yet ([#1073](https://github.com/kottlerg/seraph/issues/1073)).
 - An attacker at the firmware's shell who deletes the enrolled store drops its lock to the built-in
-  one; and on riscv64 the lock is not counted as in force until its variable-store isolation is
-  verified ([#2125](https://github.com/kottlerg/seraph/issues/2125)).
+  one.
+- On riscv64 the machine's floor, the enrolled store and the variable's lock are no boundary against
+  the running system: code that holds S-mode, or the variable store's flash aperture, which the
+  bootloader hands on and init receives with the other device windows, can lower or delete the
+  floor, enrol roots, delete revocations and loosen the lock for the boots after it, so a
+  compromised kernel suffices and so does a userspace holder of that aperture
+  ([#2351](https://github.com/kottlerg/seraph/issues/2351)). The bootloader logs
+  at every boot that the lock is not in force ([signing.md](signing.md) § Trust Store, The effective
+  lock; [boot-media.md](boot-media.md) § Firmware Variable Store). Measured on QEMU `virt` with the
+  EDK2 the project runs; riscv64 hardware firmware and other EDK2 builds are unverified.
 - Planned with the machine scope ([#2147](https://github.com/kottlerg/seraph/issues/2147)): an
   older signed provisioning statement or set restored while the system is off is accepted: a set's
   `sequence` holds within one boot, and a statement's, kept in machine state

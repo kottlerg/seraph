@@ -64,6 +64,20 @@ struct EfiRiscvBootProtocol
 /// ELF machine type expected for RISC-V 64-bit kernel binaries.
 pub const EXPECTED_ELF_MACHINE: u16 = EM_RISCV;
 
+/// Log that the lock is not in force: the riscv64 EDK2 keeps its variable
+/// store in flash the running system can write, so the running system can
+/// rewrite the lock, the enrolled store and the floor for the boots after it
+/// (docs/signing.md § Trust Store, The effective lock; docs/boot-media.md
+/// § Firmware Variable Store). Every boot logs it before it reads the floor or
+/// the lock, so a boot that either refuses logs it too.
+pub fn log_lock_reach()
+{
+    crate::bprintln!(
+        "[--------] boot: lock: not in force on riscv64: the running system can rewrite the \
+         firmware variable store"
+    );
+}
+
 /// Discover UART base and update the serial backend before `serial_init()`.
 ///
 /// Tries ACPI SPCR first, then DTB, then falls back to the QEMU default.

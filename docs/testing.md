@@ -733,6 +733,24 @@ must show the bootloader's knob line and no region in the kernel and in ktest. S
 the `ktest` cell's `cargo xtask test --cell ktest` runs it (both arches, both profiles), after
 the `kaslr` case.
 
+### Variable-store isolation (`varstore` case)
+
+Whether the running system can change and delete a firmware variable written with the boot-chain
+lock's attributes decides whether riscv64's lock is in force ([boot-media.md](boot-media.md)
+§ Firmware Variable Store). ktest's riscv64 case `integration::varstore_isolation` (Tier 2, in
+every riscv64 ktest boot) maps the variable store's flash through the boot `Mmio` aperture that
+covers it, finds the one valid `SecurityFloor` record, and from child threads changes its data,
+deletes it and writes it anew in the erased space after the last record, as EDK2's flash driver
+does; it logs each attempt as reached, unchanged, other or faulted with its cause, fails when no
+record is found, and passes when all three reach the flash. `cargo xtask test varstore` (riscv64
+alone, on the ktest bundle) seeds `SecurityFloor` at the build's floor in a fresh variable store,
+boots ktest on it to the case's verdict, and compares the store file with its state before the boot:
+the seeded record must be changed and deleted, and the one valid `SecurityFloor` the record the case
+restored, holding the same floor. A second boot of the same store must read that floor. See
+[xtask/README.md § The `varstore` case](../xtask/README.md#the-varstore-case) for the command. In
+CI the `ktest` cell's `cargo xtask test --cell ktest` runs it (riscv64, both profiles), after the
+`pstore` case.
+
 ### Persistent store across a kernel fault (`pstore-logd` case)
 
 Lines logd retained before a kernel fault must be shown after the warm reset that follows it, and
@@ -1977,7 +1995,8 @@ two boots, the `rollback` case's three boots, the `enrolment` case's twenty-two 
 the `vmgenid` case's save/restore boot pair, the `storage-roles` case's five boots, the `blk-stall`
 case's boot, the `launch-stall` case's boot, and the `shutdown` case's boots, nine on x86_64 (the
 reboot, the power button and the seven core deaths) and eight on riscv64.
-The `ktest` cell's cases are the `kaslr` case's three boots and the `pstore` case's three; the
+The `ktest` cell's cases are the `kaslr` case's three boots, the `pstore` case's three and, on
+riscv64, the `varstore` case's two; the
 `svctest` cell has none. The terminal and wedge boots have *no* shutdown-invoking harness: the
 `terminal` and `wedge` cases compute the verdict host-side and kill QEMU themselves. The reboot
 boot's fixture invokes `REBOOT`, the host reads the reset over QMP, and QEMU exits on its own. Each
@@ -2065,7 +2084,7 @@ registry runs it on (its `md-test-cells` rule).
 |---|---|---|---|---|---|
 | `svctest` | Canonical | x86_64, riscv64; debug, release | the main set with the test devices (`--test-devices`); svctest staged with its fixtures (`crasher`, `crasher-worker`, `crasher-boot`, `crasher-once`, `memhog`, `reserve-creator`, `stopsrc`), crashd's test recipe, oomd's test recipe and logdisk's test recipe; in release, QEMU std VGA with no window (`--display framebuffer`), failing on `framebuffer case skipped` | none | the services harness: the main set's drivers and the test devices, in release the framebuffer driver and the framebuffer cases of svctest's drivers and `logd_sinks` phases (Framebuffer cell below), in debug the boot with no display, DMA confinement and MSI delivery, the filesystem, the restart, out-of-memory, and stop-source paths its fixtures drive, the crash reports of its boot ([Crash reports](#crash-reports)), and the console's whole lines ([Console whole lines](#console-whole-lines)) |
 | `usertest` | Canonical | x86_64, riscv64; debug, release | the main set; usertest staged; vfsd at debug (`mkdisk --log-levels`) | `terminal`, `pstore-logd`, `signing`, `dma-confinement`, `rollback`, `enrolment`, `secureboot`, `wedge`, `vmgenid` (x86_64), `storage-roles`, `blk-stall`, `launch-stall`, `shutdown` | the programs surface, a boot with no crash report ([Crash reports](#crash-reports)), the delivery of log levels ([Log levels](#log-levels-usertest-cell)), and what each case covers (Gating) |
-| `ktest` | Canonical | x86_64, riscv64; debug, release | the composed ktest bundle with the `mapredo` knob; on riscv64 debug with `--idle-wait on`, and on x86_64 debug a second boot, of a focused ktest with `--idle-wait on` | `kaslr`, `pstore` | the kernel tests, the bootloader's redo of steps 6 and 7 ([Steps 6 and 7 redo](#steps-6-and-7-redo-ktest-cell)), KASLR, the persistent-store region across a warm reset ([Persistent store](#persistent-store-pstore-case)), and the monitored idle wait ([Idle wait](#idle-wait-ktest-cell)) |
+| `ktest` | Canonical | x86_64, riscv64; debug, release | the composed ktest bundle with the `mapredo` knob; on riscv64 debug with `--idle-wait on`, and on x86_64 debug a second boot, of a focused ktest with `--idle-wait on` | `kaslr`, `pstore`, `varstore` (riscv64) | the kernel tests, the bootloader's redo of steps 6 and 7 ([Steps 6 and 7 redo](#steps-6-and-7-redo-ktest-cell)), KASLR, the persistent-store region across a warm reset ([Persistent store](#persistent-store-pstore-case)), and the monitored idle wait ([Idle wait](#idle-wait-ktest-cell)) |
 | `bench` | Canonical | x86_64, riscv64; release | the bench-only ktest bundle, then the init image with ubench staged and a framebuffer, each under icount (`--icount`), at 1 CPU (three runs) and 4 CPUs (one) | none | each kernel and userspace benchmark's instruction count against its baseline ([Benchmarks](#benchmarks-bench-cell)), and ktest's Tier I counts, exact at 1 CPU ([core/ktest/README.md § Tier I](../core/ktest/README.md#tier-i--archrun_icount)) |
 | boundary | Local and release host runs | x86_64, riscv64; debug, and release at release runs | the ktest bundle at 16 and at 128 CPUs | none | the CPU-count surface in the crates the ktest bundle builds (Boundary surface below) |
 | userspace-boundary | Local and release host runs | x86_64, riscv64; debug | svctest staged as the canonical svctest cell stages it, with the test devices, usertest staged as Gating stages it, or the launch of the cell that runs the changed code, each at riscv64 16 harts and at x86_64 16 and 128 vCPUs on the architectures its cell boots (the TPM cell's on x86_64 alone) | none | the CPU-count surface in the code the userspace images run (Userspace boundary boots below) |

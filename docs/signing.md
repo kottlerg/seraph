@@ -102,7 +102,6 @@ builds each part. The PR that builds a part removes its row and its marks.
 
 | Part | Issue |
 |---|---|
-| riscv64's variable-store isolation, before riscv64 counts as locked (§ Trust Store, § Secure Boot) | #2125 |
 | The app, machine-configuration, owner-trust and boot-configuration roles; `READ_VERIFIED`'s role word and pin; the floor on release-line roles; the prefix on app-only certificates (§ Signed Attributes, § Certificate Format, § Rollback Floor, § Configuration) | #2126 |
 | Three-key chains in xtask's signing (§ Roots) | #2127 |
 | The seal, the set and the identifier name form (§ Signed Attributes, § Seals and Sets) | #2128 |
@@ -171,13 +170,13 @@ holds to code it runs (§ Code with no signer).
 | **Tampering.** Change the bytes of a signed object. | The signed attributes carry the SHA-512 of the body and the body's length; the verifier hashes the bytes it will load. | None within the chain. |
 | **Signature substitution.** Copy a valid record onto another body. | The record signs the body's hash, so it verifies only over the body it was made for. | None. |
 | **Object swap.** Put one legitimately signed object where another is expected (a signed program in place of a service, `fatfs` in place of `procmgr`). | The signed attributes carry the object's roles and name; the verifier requires a role its caller accepts and the name it is loading. | An image packed with a test harness in its `init` slot carries the harness signed `init` (§ Signing); a system whose store trusts the key that signed that image boots the harness if it is copied into its own `init` slot. |
-| **Replay.** Replace an object with an older, legitimately signed one that has a known vulnerability. | The signed attributes carry a security version; the trust store sets a floor, a key's certificate bounds the versions it may sign, and a compromised key is revoked. Design intent (#2126): the floor binds the release-line roles (§ Rollback Floor); an app's freshness is its set's `sequence`, and a machine statement's its index's `sequence` (§ Seals and Sets, § Scopes). | Design intent: an older signed set or provisioning statement restored while the system is off is accepted: a set's `sequence` is held within one boot, and a statement's, kept in machine state (#2156), is restored with it by the same writer; until the local signer's counter ([#1416](https://github.com/kottlerg/seraph/issues/1416)). Without Secure Boot, a whole older image boots whose bootloader ignores the machine's floor in firmware storage (§ Rollback Floor); with it, every Seraph bootloader the firmware admits refuses itself below that floor. A platform whose firmware refuses the floor's write, or fails its read, never raises the machine's floor, so there even under Secure Boot a whole older image boots, its bootloader carrying its own lower floor. |
+| **Replay.** Replace an object with an older, legitimately signed one that has a known vulnerability. | The signed attributes carry a security version; the trust store sets a floor, a key's certificate bounds the versions it may sign, and a compromised key is revoked. Design intent (#2126): the floor binds the release-line roles (§ Rollback Floor); an app's freshness is its set's `sequence`, and a machine statement's its index's `sequence` (§ Seals and Sets, § Scopes). | Design intent: an older signed set or provisioning statement restored while the system is off is accepted: a set's `sequence` is held within one boot, and a statement's, kept in machine state (#2156), is restored with it by the same writer; until the local signer's counter ([#1416](https://github.com/kottlerg/seraph/issues/1416)). Without Secure Boot, a whole older image boots whose bootloader ignores the machine's floor in firmware storage (§ Rollback Floor); with it, every Seraph bootloader the firmware admits refuses itself below that floor. A platform whose firmware refuses the floor's write, or fails its read, never raises the machine's floor, so there even under Secure Boot a whole older image boots, its bootloader carrying its own lower floor. On riscv64 the running system can lower or delete the machine's floor, with the same result (§ Rollback Floor). |
 | **Key compromise.** Steal a signing key. | A key signs only the object roles and security versions every link of its chain allows; the chain is at most three keys deep, a root, at most one intermediate and the signing key; each certificate's identifier prefix lies under its issuer's; a revoked key id at any link refuses the record. Design intent (#2126): an app key's prefix keeps it to its party's identifiers (§ Certificate Format). | An intermediate's compromise is that of every key it certifies, which revoking its key id retires. Revocation reaches a system whose bootloader carries the updated trust store, or that has applied a trust request revoking the key id (§ Trust Store). A key trusted for the enrolment role enrols roots on every system that trusts it, so its compromise is that of the systems' stores. A locally generated root's compromise is its builder's own risk. |
 | **Verifier bypass.** Reach a path that loads without verifying, or that continues after a failed check. | Every check has one exit on failure and no fallback; the verifier returns the body only on success, and loaders read only what it returns. | None. |
 | **Carrier confusion.** Duplicate, nested, truncated or malformed trailers, or bytes after the trailer. | The footer and every record parse strictly; any parse error rejects the whole object; a body that itself ends in a trailer is rejected. | None. |
 | **TOCTOU.** Change the bytes between verification and use. | The verifier reads the object once into memory no other process can write, verifies that copy, and the loader parses and loads only from it. | None. |
-| **Trust-store substitution.** Replace the roots the system trusts. | The built-in trust store is built into the bootloader; replacing it means replacing the bootloader. The enrolled store lies in a variable boot services alone reach, and changes only by a trust request that a key the store trusts signed in the enrolment role, or that someone at the console confirms after seeing each change (§ Trust Store). The enrolled store holds root pins, and the bootloader uses a root's key file only when its SHA-512 equals the pin, so a changed key file makes no other key trusted. | Without Secure Boot, an attacker who can write the ESP replaces the bootloader and its roots: the chain is as strong as the ESP's integrity (§ Secure Boot). Someone at the console who confirms a request an attacker placed on the ESP enrols its roots. An attacker at the firmware's shell can delete the enrolled store, and its revocations with it. An ESP writer who deletes or changes key files makes their roots unusable, a denial, and blocks no signed revocation. |
-| **Lock rollback.** Loosen the boot chain's lock (whether Secure Boot is required, who may enrol roots, whether the debug knobs apply) by putting back an older signed object. | The lock is in no signed object a storage writer can put back: it lives in the enrolled store and the built-in store, the boot runs under the stricter of the two, read once the floor check has passed and before any trust request, and the variable's lock loosens only by a request signed under its `lock_root` that names this machine's `machine_id` and `generation`, which the loosening raises, so no request replays (§ Trust Store). | An attacker at the firmware's shell who deletes the variable drops the lock to the built-in one. On riscv64 the lock is not counted as in force until its variable-store isolation is verified ([#2125](https://github.com/kottlerg/seraph/issues/2125)). |
+| **Trust-store substitution.** Replace the roots the system trusts. | The built-in trust store is built into the bootloader; replacing it means replacing the bootloader. The enrolled store lies in a variable boot services alone reach, and changes only by a trust request that a key the store trusts signed in the enrolment role, or that someone at the console confirms after seeing each change (§ Trust Store). The enrolled store holds root pins, and the bootloader uses a root's key file only when its SHA-512 equals the pin, so a changed key file makes no other key trusted. | Without Secure Boot, an attacker who can write the ESP replaces the bootloader and its roots: the chain is as strong as the ESP's integrity (§ Secure Boot). Someone at the console who confirms a request an attacker placed on the ESP enrols its roots. An attacker at the firmware's shell can delete the enrolled store, and its revocations with it; on riscv64 so can the running system, which can also enrol roots in it for the boots after it (§ Trust Store, The effective lock). An ESP writer who deletes or changes key files makes their roots unusable, a denial, and blocks no signed revocation. |
+| **Lock rollback.** Loosen the boot chain's lock (whether Secure Boot is required, who may enrol roots, whether the debug knobs apply) by putting back an older signed object. | The lock is in no signed object a storage writer can put back: it lives in the enrolled store and the built-in store, the boot runs under the stricter of the two, read once the floor check has passed and before any trust request, and the variable's lock loosens only by a request signed under its `lock_root` that names this machine's `machine_id` and `generation`, which the loosening raises, so no request replays (§ Trust Store). | An attacker at the firmware's shell who deletes the variable drops the lock to the built-in one. On riscv64 the running system can rewrite the variable, so the lock there is no boundary (§ Trust Store, The effective lock). |
 | **Scope widening.** A machine or an owner root signs software that runs outside its scope (a service, a driver, an app in another owner's session), or an app takes another party's identifier. | Design intent (#2147, #2148, #2172): a machine or an owner root counts for the app role alone, only in the process trees sessiond gives it, and never under a boot-store root's key id with another pin (§ Scopes); an identifier lies under every prefix of the chain that signed its seal (§ Certificate Format); an identity shown to a person carries its root's scope and label from trust material (§ Showing scope). | Two roots of different scopes may sign one identifier; a session holds one of them, and a person tells them apart by scope and label. |
 | **Unverified code.** Run code no trusted key signed. | Design intent (#2158): only a process of an entry whose seal carries `runs-unsealed`, in a process tree its profile flags, creates unsealed code, which runs as an agent of its creator, under its creator's view and with nothing more (§ Code with no signer). | An agent holds everything its creator's view holds: a creator that runs code an attacker supplied hands it that view. |
 | **Configuration tampering.** Change a policy-bearing configuration file (`/system/config/svcmgr/services/*.svc`) so a verified binary runs under altered policy. | Each policy-bearing file is signed in the configuration role, which no binary is accepted in, and its consumer has procmgr verify it before it parses it (§ Configuration). | None within the chain. |
@@ -610,7 +609,8 @@ would drift from the bootloader's.
 
 The enrolled store is the UEFI variable `TrustStore` under the Seraph vendor GUID
 `a53c3964-9d31-4f44-843a-526baa1271b8`, non-volatile and reachable by boot services alone, so
-nothing running after `ExitBootServices` can write it:
+nothing running after `ExitBootServices` can write it, except on riscv64 (The effective lock,
+below):
 
 | Offset | Size | Field |
 |---|---|---|
@@ -666,9 +666,20 @@ variable's: `secure_boot_required` and `debug_knobs_refused` are set when either
 `enrolment` is the later in the order `console`, `signed`, `closed`. The bootloader reads it once
 the floor check has passed (§ Rollback Floor) and before it reads a trust request, so neither a
 request nor an older signed bundle decides the lock a boot runs under: the lock is in no bundle
-entry. Under `debug_knobs_refused` the bootloader logs each knob it finds and applies none. Design
-intent (#2125): riscv64 counts as locked only once its firmware's isolation of the variable store
-from the running system is verified; until then no document counts the lock as a boundary there.
+entry. Under `debug_knobs_refused` the bootloader logs each knob it finds and applies none.
+
+On riscv64 the lock is never in force. The riscv64 EDK2 keeps its variable store in flash that
+S-mode writes directly, and the bootloader hands that flash on in a device aperture, which init
+receives, so today a userspace holder of the aperture writes it as well
+([#2351](https://github.com/kottlerg/seraph/issues/2351)). A boot on QEMU `virt`
+shows the running system changing and deleting a variable with the lock's attributes
+([boot-media.md](boot-media.md) § Firmware Variable Store). A running system there can rewrite the
+lock, the enrolled store and the floor for the boots after it, so the lock on riscv64 is not a
+security boundary; it still decides the boot that reads it, and the bootloader logs at every boot,
+before it reads the floor or the lock, that the lock is not in force. riscv64 hardware firmware and
+other EDK2 builds are unverified: a firmware that confines its variable store below S-mode would
+make the lock a boundary there, and the `varstore` case booted on it would show it
+([testing.md](testing.md) § Variable-store isolation).
 
 **Key files.** Each pinned root's key, and `lock_root`'s, is the file
 `\EFI\seraph\keys\<pin>` on the ESP, `<pin>` being the 128 lowercase hex digits of the pin: the
@@ -852,7 +863,9 @@ reads (§ Trust Store) already holds the effective floor: `BootInfo`, `shared/ob
 the kernel do not read the variable. Both variable calls come before `ExitBootServices` and none
 follows it ([core/boot/docs/uefi-environment.md](../core/boot/docs/uefi-environment.md)
 § Variable Services); without runtime access, nothing that runs after the exit, the kernel and a
-compromised driver included, can reach the variable.
+compromised driver included, can reach the variable, except on riscv64, where the running system
+writes the variable store's flash directly and can lower or delete the floor for the boots after
+it (§ Trust Store, The effective lock).
 
 **Release-line roles.** Design intent, not yet implemented (#2126). The floor binds a record whose
 `roles` holds a role of the project's release line (kernel, init, boot module, service, driver,
@@ -1496,8 +1509,11 @@ built-in lock of the bootloader they sign or in the variable's by a signed reque
 `lock_root`'s key offline, or sets none. The firmware then admits only their bootloader, which
 refuses a floor below the machine's and a lock looser than the variable's, and no request an ESP
 writer stages enrols a root, loosens the lock or turns the debug knobs on. A machine whose deployer
-sets none of it keeps the unlocked boot this section describes. riscv64 counts as locked only once
-its firmware's isolation of the variable store from the running system is verified (#2125).
+sets none of it keeps the unlocked boot this section describes. On riscv64 the posture is no
+boundary against the running system, which can rewrite the variable's lock, the enrolled store and
+the floor (§ Trust Store, The effective lock): what remains is what the firmware's Secure Boot and
+the built-in lock of the signed bootloader enforce, and once the floor is gone an older bootloader
+the deployer signed boots again.
 
 **Testing.** `cargo xtask test secureboot` signs the bootloader with development keys, enrols
 them in a variable store, and checks that the firmware boots the signed bootloader and refuses it

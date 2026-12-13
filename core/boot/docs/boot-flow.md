@@ -51,7 +51,10 @@ After step 1 the bootloader reads the firmware's UEFI Secure Boot state, its `Se
 not implement it, setup mode, keys enrolled with verification off, or a `SetupMode` that is
 missing or not of the shape the firmware gives it), or `unknown` when `SecureBoot` is not of
 that shape ([docs/signing.md](../../../docs/signing.md) § Secure Boot). No state stops the boot
-unless the lock requires Secure Boot (below).
+unless the lock requires Secure Boot (below). On riscv64 it then logs that the lock is not in
+force, since the running system can rewrite the firmware variable store the floor and the lock
+live in ([docs/signing.md](../../../docs/signing.md) § Trust Store, The effective lock); every
+riscv64 boot logs it, before anything that can refuse the boot reads the floor or the lock.
 
 It then parses the trust store its build embedded
 ([docs/signing.md](../../../docs/signing.md) § Trust Store), the built-in half of the store

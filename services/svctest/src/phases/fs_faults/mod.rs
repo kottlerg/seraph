@@ -1241,7 +1241,7 @@ fn expect_dropped(cap: u64, what: &str)
 
 // ── The svctest-owned fatfs ────────────────────────────────────────────────
 
-/// A fatfs svctest spawned from `/services/fs/fatfs`, as vfsd spawns one
+/// A fatfs svctest spawned from `/system/services/fs/fatfs`, as vfsd spawns one
 /// (services/fs/docs/fs-driver-protocol.md § Bootstrap caps), mounted on a
 /// [`RamDisk`] its own thread serves.
 struct OwnFatfs
@@ -1526,15 +1526,15 @@ fn spawn_fatfs(creator: u64, deaths: u64) -> (u64, u64)
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let (file, size) = std::os::seraph::namespace_lookup_file(
         std::os::seraph::root_dir_cap(),
-        "/services/fs/fatfs",
+        "/system/services/fs/fatfs",
     )
-    .expect("fs_block_faults: lookup of /services/fs/fatfs failed");
+    .expect("fs_block_faults: lookup of /system/services/fs/fatfs failed");
     let procmgr = std::os::seraph::startup_info().procmgr_endpoint;
     let reply = super::procmgr::create_call(
         procmgr,
         procmgr_labels::CREATE_FROM_FILE | procmgr_labels::CREATE_NODE_HANDLE,
         &[size],
-        "/services/fs/fatfs",
+        "/system/services/fs/fatfs",
         &[file, creator],
     )
     .expect("fs_block_faults: CREATE_FROM_FILE ipc_call failed");

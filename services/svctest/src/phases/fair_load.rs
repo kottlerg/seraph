@@ -477,7 +477,7 @@ fn fair_load_phase(_: &Caps)
 /// Start a child of svctest that runs `load`.
 fn spawn_load(load: &Load) -> std::process::Child
 {
-    Command::new("/tests/svctest")
+    Command::new("/system/tests/svctest")
         .arg(load.role)
         .spawn()
         .unwrap_or_else(|e| panic!("fair_load: spawning {} failed: {e}", load.role))

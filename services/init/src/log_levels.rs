@@ -4,7 +4,7 @@
 // services/init/src/log_levels.rs
 
 //! The log levels of the services init spawns: read from the
-//! `/config/init/log-levels.conf` boot module ([`read`]) and handed to each
+//! `/system/config/init/log-levels.conf` boot module ([`read`]) and handed to each
 //! service as the `SERAPH_LOG` entry of its environment, procmgr's in the
 //! argv/env region init maps for it (`bootstrap::bootstrap_procmgr`),
 //! devmgr's, vfsd's and svcmgr's in their create requests ([`SpawnEnv`]),
@@ -20,7 +20,7 @@ use ipc::stream_labels::LEVEL_WARN;
 
 /// Name of the boot module that holds the configuration: the install path
 /// its signature names.
-pub(crate) const MODULE_NAME: &[u8] = b"/config/init/log-levels.conf";
+pub(crate) const MODULE_NAME: &[u8] = b"/system/config/init/log-levels.conf";
 
 /// Read the levels the [`MODULE_NAME`] boot module sets: the configuration its
 /// body holds, after the trailer the bootloader verified

@@ -13,7 +13,7 @@ svctest drives the fixture through the `crashd_faults`, `crashd_cores`, `crashd_
 phase, in the `oom-touch` mode with 1024 pages, and, through the [`leader`](../leader/README.md)
 fixture of an operator session it opens, in the `oom-hold` mode
 ([services/svctest/README.md § Fixtures](../../svctest/README.md#fixtures)). The fixture installs at
-`/tests/fixtures/programs/crashme`.
+`/system/tests/fixtures/programs/crashme`.
 
 | Mode | Fault |
 |---|---|
@@ -46,7 +46,7 @@ its exit, since a fault of its own would be held too.
 ## Driven By
 
 The phases live in `services/svctest/src/phases/crashd.rs`. The staged crash service's recipe,
-`rootfs/config/svcmgr/tests/crashd.svc`, sets `CORE_DUMP` to `crashme`
+`rootfs/system/config/svcmgr/tests/crashd.svc`, sets `CORE_DUMP` to `crashme`
 ([docs/testing.md](../../../docs/testing.md) § Gating), so each faulting death leaves an ELF core
 ([services/crashd/docs/core-format.md](../../crashd/docs/core-format.md)). The report blocks
 themselves are checked host-side, in the boot's serial log, by `cargo xtask run --crash-reports`
@@ -56,8 +56,8 @@ through the badge logd's `reclaim:` line names.
 ### `crashd_faults`
 
 For each of `vm`, `exception`, and `worker`, in that order, it spawns
-`/tests/fixtures/programs/crashme <mode>` with a piped stdout, reads stdout to EOF, and waits. It
-asserts:
+`/system/tests/fixtures/programs/crashme <mode>` with a piped stdout, reads stdout to EOF, and
+waits. It asserts:
 
 - stdout contains `faulting (<mode>)`;
 - the exit is not a success;

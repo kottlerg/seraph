@@ -561,7 +561,7 @@ fn hwrng_read_phase(caps: &Caps)
 
 /// The entropy driver's process name: its install path, which devmgr creates
 /// it with as its `argv[0]`.
-const HWRNG_NAME: &[u8] = b"/services/drivers/virtio-rng";
+const HWRNG_NAME: &[u8] = b"/system/services/drivers/virtio-rng";
 
 /// How long the restart phase waits, at most, for the killed driver to be
 /// gone and its ordinal withdrawn.

@@ -39,7 +39,7 @@ and `-x`.
 
 ## Tester
 
-The `grep-tester` crate, `programs/grep/tester`, installs at `/tests/programs/grep`, per the
+The `grep-tester` crate, `programs/grep/tester`, installs at `/system/tests/programs/grep`, per the
 [per-program tester protocol](../../docs/testing.md#per-program-tester-protocol). It writes its
 fixtures in a directory of its own, runs `/programs/grep` there, and checks:
 

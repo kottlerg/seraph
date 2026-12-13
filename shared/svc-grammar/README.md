@@ -35,9 +35,9 @@ parser, which keeps its own error type over this one.
 
 | Consumer | Files |
 |---|---|
-| [`services/svcmgr/svc-defs`](../../services/svcmgr/README.md) | The `.svc` service definitions and the device class files (`/config/devmgr/classes/<class>.class`) |
+| [`services/svcmgr/svc-defs`](../../services/svcmgr/README.md) | The `.svc` service definitions and the device class files (`/system/config/devmgr/classes/<class>.class`) |
 | [`services/devmgr/firmware`](../../services/devmgr/README.md) | The platform description tables (`firmware::platform::parse_table`) |
-| [`shared/boot-policy`](../boot-policy/README.md) | The boot-time policy, `/config/boot/policy.conf` (`boot_policy::parse`) |
+| [`shared/boot-policy`](../boot-policy/README.md) | The boot-time policy, `/system/config/boot/policy.conf` (`boot_policy::parse`) |
 
 ---
 

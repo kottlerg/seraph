@@ -349,7 +349,7 @@ Built (#1494): `SINK_SET`. Built (#1498): the `PSTORE` entry, with the keys `lev
 `relayed`.*
 
 Each device sink's settings come from one `env` entry of logd's recipe
-(`rootfs/config/svcmgr/services/logd.svc`), so they are set per distribution, signed as
+(`rootfs/system/config/svcmgr/services/logd.svc`), so they are set per distribution, signed as
 configuration, and replayed on every restart. logd reads no file.
 
 ```

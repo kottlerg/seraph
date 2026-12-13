@@ -21,7 +21,7 @@
 //! unregistration has begun to take refuses a resize and a discard
 //! ([`spanned_regions`]).
 //!
-//! It then runs two children of `/tests/svctest`: a `discard-hog`
+//! It then runs two children of `/system/tests/svctest`: a `discard-hog`
 //! ([`discard_hog_main`]), which shows that a later touch of a discarded
 //! committed page cannot fail with all that memmgr can promise taken, and a
 //! `heap-release` child ([`heap_release_main`]), whose heap discards a large
@@ -530,11 +530,11 @@ fn spanned_regions()
     );
 }
 
-/// Run `/tests/svctest <role>` (`what`, for the messages) to its exit and
+/// Run `/system/tests/svctest <role>` (`what`, for the messages) to its exit and
 /// check it exited 0; `codes` reads its other exit codes.
 fn run_child(role: &str, what: &str, codes: &str)
 {
-    let status = std::process::Command::new("/tests/svctest")
+    let status = std::process::Command::new("/system/tests/svctest")
         .arg(role)
         .status()
         .unwrap_or_else(|e| panic!("spawning {what} failed: {e}"));

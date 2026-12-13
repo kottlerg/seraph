@@ -80,10 +80,10 @@ mod tests
             &b"kernel"[..],
             b"init",
             b"trust-request",
-            b"/services/svcmgr",
-            b"/services/fs/fatfs",
+            b"/system/services/svcmgr",
+            b"/system/services/fs/fatfs",
             b"/programs/a.b",
-            b"/tests/programs/..x",
+            b"/system/tests/programs/..x",
             "/programs/\u{e9}t\u{e9}".as_bytes(),
         ]
         {
@@ -140,16 +140,16 @@ mod tests
             &b""[..],
             b"/",
             b"//services/svcmgr",
-            b"/services//svcmgr",
-            b"/services/svcmgr/",
+            b"/system/services//svcmgr",
+            b"/system/services/svcmgr/",
             b"services/svcmgr",
-            b"/services/./svcmgr",
-            b"/services/../services/svcmgr",
+            b"/system/services/./svcmgr",
+            b"/system/services/../services/svcmgr",
             b".",
             b"..",
-            b"/services/svc\0mgr",
+            b"/system/services/svc\0mgr",
             b"svc\0",
-            b"/services/\xff",
+            b"/system/services/\xff",
         ]
         {
             assert!(!name_is_canonical(name), "{name:?}");

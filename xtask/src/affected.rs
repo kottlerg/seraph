@@ -549,14 +549,17 @@ mod tests
     #[test]
     fn a_file_a_package_reads_from_outside_its_directory_is_its_input()
     {
-        let reads = [("shared/util/src/lib.rs", "rootfs/config/table.conf")];
+        let reads = [("shared/util/src/lib.rs", "rootfs/system/config/table.conf")];
         assert_eq!(
-            first(&reads, &["rootfs/config/table.conf"]),
-            Some(input("rootfs/config/table.conf", "util"))
+            first(&reads, &["rootfs/system/config/table.conf"]),
+            Some(input("rootfs/system/config/table.conf", "util"))
         );
         // A read by a package outside the closure is not its input.
-        let reads = [("services/other/src/main.rs", "rootfs/config/table.conf")];
-        assert_eq!(first(&reads, &["rootfs/config/table.conf"]), None);
+        let reads = [(
+            "services/other/src/main.rs",
+            "rootfs/system/config/table.conf",
+        )];
+        assert_eq!(first(&reads, &["rootfs/system/config/table.conf"]), None);
     }
 
     fn names(packages: &[&Package]) -> Vec<String>

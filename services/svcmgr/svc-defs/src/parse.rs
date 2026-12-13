@@ -1005,7 +1005,8 @@ mod tests
     }
 
     /// Minimal valid recipe body; tests append the lines under test.
-    const BASE: &str = "binary = /services/x\nrestart = never\ncritical = no\nnamespace = none\n";
+    const BASE: &str =
+        "binary = /system/services/x\nrestart = never\ncritical = no\nnamespace = none\n";
 
     fn parse_with(extra: &str) -> Result<Definition, ParseError>
     {
@@ -1019,23 +1020,23 @@ mod tests
     {
         let contents = "\
 # comment\n\
-binary    = /services/timed\n\
-argv      = timed /config/timed.conf\n\
+binary    = /system/services/timed\n\
+argv      = timed /system/config/timed.conf\n\
 env       = KEY=VAL\n\
 restart   = on_failure\n\
 critical  = yes\n\
-namespace = subtree:/tests:LOOKUP+READ\n\
-cwd       = /tests\n\
+namespace = subtree:/system/tests:LOOKUP+READ\n\
+cwd       = /system/tests\n\
 seed      = devmgr.registry\n\
 priority  = 10\n\
 sched_max = 12\n";
         let def = parse("timed", contents).expect("valid recipe");
-        assert_eq!(def.binary, "/services/timed");
-        assert_eq!(def.argv, ["timed", "/config/timed.conf"]);
+        assert_eq!(def.binary, "/system/services/timed");
+        assert_eq!(def.argv, ["timed", "/system/config/timed.conf"]);
         assert_eq!(def.restart, RestartPolicy::OnFailure);
         assert!(def.system_critical);
         assert!(matches!(def.namespace, NamespaceShape::Subtree { .. }));
-        assert_eq!(def.cwd.as_deref(), Some("/tests"));
+        assert_eq!(def.cwd.as_deref(), Some("/system/tests"));
         assert_eq!(def.seed, ["devmgr.registry"]);
         assert_eq!(def.priority, Some(10));
         assert_eq!(def.sched_max, Some(12));
@@ -1124,7 +1125,7 @@ sched_max = 12\n";
     fn supervised_with(extra: &str) -> Result<Definition, ParseError>
     {
         let contents = format!(
-            "binary = /services/x\nrestart = on_failure\ncritical = no\nnamespace = none\n{extra}"
+            "binary = /system/services/x\nrestart = on_failure\ncritical = no\nnamespace = none\n{extra}"
         );
         parse("x", &contents)
     }
@@ -1198,7 +1199,7 @@ sched_max = 12\n";
         ]
         {
             let contents = format!(
-                "binary = /services/x\nrestart = on_failure\nnamespace = none\noom_stop = yes\n{}{extra}",
+                "binary = /system/services/x\nrestart = on_failure\nnamespace = none\noom_stop = yes\n{}{extra}",
                 if extra.starts_with("critical")
                 {
                     ""
@@ -1224,7 +1225,7 @@ sched_max = 12\n";
                 .expect("eligible")
                 .oom_stop
         );
-        let always = "binary = /services/x\nrestart = always\ncritical = no\nnamespace = none\n\
+        let always = "binary = /system/services/x\nrestart = always\ncritical = no\nnamespace = none\n\
                       oom_stop = yes\n";
         assert!(parse("x", always).expect("eligible, always").oom_stop);
     }
@@ -1451,7 +1452,7 @@ sched_max = 12\n";
     fn actuator_recipe(provides: &str, name: &str) -> String
     {
         format!(
-            "binary = /services/x\nrestart = on_failure\ncritical = no\nnamespace = none\n\
+            "binary = /system/services/x\nrestart = on_failure\ncritical = no\nnamespace = none\n\
              provides = {provides}\nshutdown_actuator = {name}\n"
         )
     }
@@ -1614,7 +1615,7 @@ sched_max = 12\n";
     fn recipe_with_subtree_len(len: usize) -> String
     {
         format!(
-            "binary = /services/x\nrestart = never\ncritical = no\n\
+            "binary = /system/services/x\nrestart = never\ncritical = no\n\
              namespace = subtree:/{}:LOOKUP\n",
             "s".repeat(len - 1)
         )
@@ -1636,10 +1637,10 @@ sched_max = 12\n";
     fn binary_path_must_be_canonical()
     {
         for path in [
-            "/services//timed",
-            "/services/timed/",
-            "/services/./timed",
-            "/services/../services/timed",
+            "/system/services//timed",
+            "/system/services/timed/",
+            "/system/services/./timed",
+            "/system/services/../services/timed",
         ]
         {
             let recipe =
@@ -1652,7 +1653,8 @@ sched_max = 12\n";
                 "{path}"
             );
         }
-        let ok = "binary = /services/timed\nrestart = never\ncritical = no\nnamespace = none\n";
+        let ok =
+            "binary = /system/services/timed\nrestart = never\ncritical = no\nnamespace = none\n";
         parse("x", ok).expect("a canonical binary path parses");
     }
 
@@ -1674,7 +1676,7 @@ sched_max = 12\n";
     fn subtree_recipe_with_cwd(cwd: &str) -> String
     {
         format!(
-            "binary = /services/x\nrestart = never\ncritical = no\n\
+            "binary = /system/services/x\nrestart = never\ncritical = no\n\
              namespace = subtree:/data:LOOKUP\ncwd = {cwd}\n"
         )
     }
@@ -1694,7 +1696,7 @@ sched_max = 12\n";
     {
         let recipe = |subtree: &str, cwd: &str| {
             format!(
-                "binary = /services/x\nrestart = never\ncritical = no\n\
+                "binary = /system/services/x\nrestart = never\ncritical = no\n\
                  namespace = subtree:{subtree}:LOOKUP\ncwd = {cwd}\n"
             )
         };
@@ -1714,7 +1716,7 @@ sched_max = 12\n";
         for path in ["/", "//"]
         {
             let recipe = format!(
-                "binary = /services/x\nrestart = never\ncritical = no\n\
+                "binary = /system/services/x\nrestart = never\ncritical = no\n\
                  namespace = subtree:{path}:LOOKUP\n"
             );
             assert!(matches!(
@@ -1727,7 +1729,7 @@ sched_max = 12\n";
     #[test]
     fn subtree_cwd_needs_lookup_in_the_subtree_rights()
     {
-        let recipe = "binary = /services/x\nrestart = never\ncritical = no\n\
+        let recipe = "binary = /system/services/x\nrestart = never\ncritical = no\n\
                       namespace = subtree:/data:READ+STAT\ncwd = /data\n";
         assert!(matches!(
             parse("x", recipe),
@@ -1765,7 +1767,7 @@ sched_max = 12\n";
         for cwd in ["/", "//"]
         {
             let recipe = format!(
-                "binary = /services/x\nrestart = never\ncritical = no\n\
+                "binary = /system/services/x\nrestart = never\ncritical = no\n\
                  namespace = universal\ncwd = {cwd}\n"
             );
             assert!(matches!(

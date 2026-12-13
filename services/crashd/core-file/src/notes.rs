@@ -670,7 +670,7 @@ mod tests
     {
         let notes = parse(&encode(
             Machine::X86_64,
-            &process(b"/services/a-rather-long-service-name"),
+            &process(b"/system/services/a-rather-long-service-name"),
             &[],
         ));
         let desc = &notes[0].2;
@@ -680,6 +680,6 @@ mod tests
             "bfd reads a 64-bit elf_prpsinfo of 136 bytes"
         );
         assert_eq!(&desc[40..56], b"a-rather-long-s\0");
-        assert!(desc[56..].starts_with(b"/services/a-rather-long-service-name\0"));
+        assert!(desc[56..].starts_with(b"/system/services/a-rather-long-service-name\0"));
     }
 }

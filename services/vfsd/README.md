@@ -54,7 +54,7 @@ vfsd/
   the data partition at `/data` on its own initiative, before any
   service thread begins serving. The namespace dispatcher is spawned
   first because the `/esp` and `/data` mounts re-enter vfsd's namespace
-  endpoint to resolve `/services/fs/fatfs`; service threads are spawned
+  endpoint to resolve `/system/services/fs/fatfs`; service threads are spawned
   only after the mounts, so `GET_SYSTEM_ROOT_CAP` is never served
   against an unmounted root. The `/esp` and `/data` mounts are
   best-effort: an absent partition is skipped (non-fatal) and the mount
@@ -105,9 +105,9 @@ vfsd/
 - **Filesystem driver lifecycle** — vfsd is the dispatcher for fs
   driver processes. The root self-mount spawns fatfs from a boot
   module cap; subsequent mounts walk vfsd's own held system-root cap
-  to `/services/fs/fatfs` and pass the resulting file cap to procmgr
+  to `/system/services/fs/fatfs` and pass the resulting file cap to procmgr
   via `CREATE_FROM_FILE`. The boot-module path is permanent and
-  structural — `/services/fs/fatfs` is unreachable until root mounts,
+  structural — `/system/services/fs/fatfs` is unreachable until root mounts,
   so spawning the fatfs that brings the root online cannot be moved
   elsewhere. vfsd supplies each driver with a partition-scoped block
   device endpoint, derived from the partition cap vfsd keeps, and the
@@ -124,7 +124,7 @@ vfsd/
   watch of devmgr's `block` class. A driver's death restarts the driver
   of its mount, revoke and re-resolve: every cap through the dead
   instance fails closed, a new driver from the installed
-  `/services/fs/fatfs` serves the same partition at the same path, and
+  `/system/services/fs/fatfs` serves the same partition at the same path, and
   lookups into the mount are answered `IoError` meanwhile; once the
   mount's restart budget (shared/restart-budget) is spent, a death tears
   the mount down and the path falls through to the root filesystem (see
@@ -166,7 +166,7 @@ vfsd/
   root GUID in `src/role_guids.rs` on it via `gpt::lookup_on_disk` for
   the self-mount; the DPS priority tie-break runs on the boot disk alone,
   and a tie at the highest priority is ambiguous. Another disk takes a
-  role only where the signed storage statement `/config/vfsd/storage.conf`
+  role only where the signed storage statement `/system/config/vfsd/storage.conf`
   names its partition by unique partition GUID on the disk it binds it
   to, the boot disk or the disk at a PCI location (`gpt::resolve_named`,
   which reads only that disk); a

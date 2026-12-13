@@ -31,7 +31,7 @@ matching virtio-input PCI device, carves the device's per-device capabilities (a
 every range of the BARs its VirtIO register regions name, its interrupt: one MSI-X vector, which
 the declaration asks for, else its own derivation of its line's `Interrupt` cap, a line another
 device shares included; and the device's DMA capability), and spawns this driver from the
-rootfs (`/services/drivers/virtio-input`) — it is not bootstrap-essential, so it loads lazily
+rootfs (`/system/services/drivers/virtio-input`) — it is not bootstrap-essential, so it loads lazily
 through devmgr's `SET_DRIVERS_DIR` subtree cap, like the RTC drivers (see
 [docs/device-management.md](../../../../docs/device-management.md)). The driver reports
 `DRIVER_READY` on its devmgr query endpoint once its device is set up, immediately before its

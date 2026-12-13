@@ -23,7 +23,7 @@ It reads no standard input and has neither POSIX option `-L` nor `-P`.
 
 ## Tester
 
-The `pwd-tester` crate (`programs/pwd/tester`) installs at `/tests/programs/pwd`, per the
+The `pwd-tester` crate (`programs/pwd/tester`) installs at `/system/tests/programs/pwd`, per the
 [per-program tester protocol](../../docs/testing.md#per-program-tester-protocol). It checks:
 
 - the fixture directory, a subdirectory of it, and `/` are each written as their path

@@ -5,7 +5,7 @@
 
 //! Programs-surface test orchestrator.
 //!
-//! Compares the testers under `/tests/programs/` with those its recipe names,
+//! Compares the testers under `/system/tests/programs/` with those its recipe names,
 //! spawns each named one present as a child process under the recipe's
 //! bounds, and reports a pass/fail verdict from the child's exit status. Each
 //! child (per-program tester) drives its target `/programs/<name>` through
@@ -31,7 +31,7 @@ use usertest::{
     TESTER_SEEDS, TESTERS, TesterList, parse_bound, supervise, tester_bound,
 };
 
-const TESTERS_DIR: &str = "/tests/programs";
+const TESTERS_DIR: &str = "/system/tests/programs";
 
 /// The recipe seed slots usertest takes: its own `pwrmgr.shutdown` at
 /// [`OWN_SLOT`] and the authorities its testers are declared to take. A seed
@@ -168,7 +168,7 @@ fn declarations() -> Result<Declarations, String>
     })
 }
 
-/// The names of the files under `/tests/programs/`, sorted for the same
+/// The names of the files under `/system/tests/programs/`, sorted for the same
 /// order on every boot. A directory that cannot be read is logged and holds
 /// none, so every tester the recipe names is reported missing and the run
 /// fails; a name that is not UTF-8 is taken lossily, and fails the run as

@@ -3,7 +3,7 @@
 
 // services/ubench/src/fsbench.rs
 
-//! The filesystem benchmarks: `/tests/fixtures/programs/fsbench` run at its full counts.
+//! The filesystem benchmarks: `/system/tests/fixtures/programs/fsbench` run at its full counts.
 //!
 //! fsbench measures `std::fs::File`'s read and write paths and the open of a
 //! three-component path, and logs its own result lines, `fsbench.read`,
@@ -13,7 +13,7 @@
 use crate::harness::Outcome;
 
 /// Where the build installs fsbench.
-const FSBENCH: &str = "/tests/fixtures/programs/fsbench";
+const FSBENCH: &str = "/system/tests/fixtures/programs/fsbench";
 
 /// Run fsbench with no iteration count, its full benchmark, and wait for it.
 ///

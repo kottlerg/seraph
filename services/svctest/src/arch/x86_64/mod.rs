@@ -38,4 +38,4 @@ pub const STORE_PAGE_FAULT: u64 = 14;
 
 /// The RTC driver's process name: its install path, which devmgr creates it
 /// with as its `argv[0]`.
-pub const RTC_DRIVER_NAME: &[u8] = b"/services/drivers/cmos-rtc";
+pub const RTC_DRIVER_NAME: &[u8] = b"/system/services/drivers/cmos-rtc";

@@ -177,8 +177,8 @@ mod tests
     #[test]
     fn layout_matches_the_specification()
     {
-        let bytes = encoded(&sample(b"/services/svcmgr"));
-        assert_eq!(bytes.len(), 99 + 16);
+        let bytes = encoded(&sample(b"/system/services/svcmgr"));
+        assert_eq!(bytes.len(), 99 + 23);
         assert_eq!(&bytes[0..16], b"seraph/obj/v3\0\0\0");
         assert_eq!(&bytes[16..24], &0x0102_0304_0506_0708u64.to_le_bytes());
         assert_eq!(&bytes[24..28], &0x1122_3344u32.to_le_bytes());
@@ -188,9 +188,9 @@ mod tests
             "roles boot module and service"
         );
         assert_eq!(&bytes[32..96], &[0xa5; 64]);
-        assert_eq!(&bytes[96..98], &16u16.to_le_bytes());
+        assert_eq!(&bytes[96..98], &23u16.to_le_bytes());
         assert_eq!(bytes[98], 2, "arch riscv64");
-        assert_eq!(&bytes[99..], b"/services/svcmgr");
+        assert_eq!(&bytes[99..], b"/system/services/svcmgr");
     }
 
     #[test]
@@ -269,7 +269,7 @@ mod tests
     {
         for tag in [b"seraph/obj/v1\0\0\0", b"seraph/obj/v2\0\0\0"]
         {
-            let mut old = encoded(&sample(b"/services/svcmgr"));
+            let mut old = encoded(&sample(b"/system/services/svcmgr"));
             old[..16].copy_from_slice(tag);
             for kind in 1..=7
             {

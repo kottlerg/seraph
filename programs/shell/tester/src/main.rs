@@ -221,7 +221,7 @@ fn main()
     // Defect guarded: input lines not forwarded to a running child. The
     // command is given as a path, which proves a path runs; stdiotest
     // uppercases the line it reads.
-    let out = sh.turn("/tests/fixtures/programs/stdiotest\nhello-stdio\n");
+    let out = sh.turn("/system/tests/fixtures/programs/stdiotest\nhello-stdio\n");
     if !out.contains("shouted: HELLO-STDIO")
     {
         fail(
@@ -237,7 +237,10 @@ fn main()
     // Defect guarded: a command naming no program, or a file that is no
     // program, that ends the shell or writes no error line.
     for (command, after) in [
-        ("/tests/fixtures/programs/absent", "after-missing-path"),
+        (
+            "/system/tests/fixtures/programs/absent",
+            "after-missing-path",
+        ),
         ("absent", "after-missing-name"),
         ("/data/test.txt", "after-not-a-program"),
     ]
@@ -254,7 +257,7 @@ fn main()
     let (err, ok) = sh.finish();
     for line in [
         "shell: command not found: absent",
-        "shell: command not found: /tests/fixtures/programs/absent",
+        "shell: command not found: /system/tests/fixtures/programs/absent",
     ]
     {
         expect_line(&err, line, "an error line for a missing program is missing");

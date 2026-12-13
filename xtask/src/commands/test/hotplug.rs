@@ -103,13 +103,13 @@ use crate::sysroot::ImageHarness;
 use crate::util::{require_tool, step};
 
 /// The fixture's recipe for the device boots, as `cargo xtask build`
-/// installs it under `config/svcmgr/tests/`, staged into
-/// `config/svcmgr/services/` for them.
+/// installs it under `system/config/svcmgr/tests/`, staged into
+/// `system/config/svcmgr/services/` for them.
 const RECIPE: &str = "hotplug-check.svc";
 
 /// The class of the driver the fixture waits for in the device boots, as
-/// `cargo xtask build` installs it under `config/devmgr/tests/`, staged into
-/// `config/devmgr/classes/` for them.
+/// `cargo xtask build` installs it under `system/config/devmgr/tests/`, staged into
+/// `system/config/devmgr/classes/` for them.
 const CLASS: &str = "test-dma.class";
 
 /// The fixture's disk-mode recipe for the storage boots, installed and
@@ -318,7 +318,7 @@ pub fn run(ctx: &Context, args: &CaseArgs) -> Result<()>
     }
     // Held until the case returns, after its last QEMU has exited.
     let _host = crate::host_lock::admit_boot(ctx, &args.host, args.cpus, 1)?;
-    let config = ctx.sysroot.join("config");
+    let config = ctx.sysroot.join("system/config");
     let staged = |dir: &str, into: &str, file: &str| {
         (
             config.join(dir).join("tests").join(file),
@@ -359,7 +359,7 @@ pub fn run(ctx: &Context, args: &CaseArgs) -> Result<()>
 }
 
 /// The directory of the sysroot whose recipes svcmgr starts at boot.
-const SERVICES: &str = "config/svcmgr/services";
+const SERVICES: &str = "system/config/svcmgr/services";
 
 /// The harness svcmgr launches (`ImageHarness::SUPERVISED`) whose recipe
 /// the sysroot at `sysroot` stages, if any. Such a harness runs beside the
@@ -1039,9 +1039,17 @@ mod tests
             std::env::temp_dir().join(format!("xtask-hotplug-staged-{}", std::process::id()));
         let services = root.join(SERVICES);
         std::fs::create_dir_all(&services).unwrap();
-        std::fs::write(services.join("vfsd.svc"), "binary = /services/vfsd\n").unwrap();
+        std::fs::write(
+            services.join("vfsd.svc"),
+            "binary = /system/services/vfsd\n",
+        )
+        .unwrap();
         assert_eq!(staged_harness(&root), None);
-        std::fs::write(services.join("svctest.svc"), "binary = /tests/svctest\n").unwrap();
+        std::fs::write(
+            services.join("svctest.svc"),
+            "binary = /system/tests/svctest\n",
+        )
+        .unwrap();
         assert_eq!(staged_harness(&root), Some(ImageHarness::Svctest));
         std::fs::remove_dir_all(&root).unwrap();
     }

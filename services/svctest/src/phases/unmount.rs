@@ -74,7 +74,7 @@ const ROLE_DATA: u64 = 1;
 /// A directory of the root filesystem that svcmgr does not scan (its recipes
 /// are staged from it at build time), over which the data partition is
 /// mounted to show the fall-through to a directory that exists.
-pub(super) const SHADOWED_DIR: &str = "/config/svcmgr/tests";
+pub(super) const SHADOWED_DIR: &str = "/system/config/svcmgr/tests";
 
 /// Whether a storage statement is staged on the root filesystem. Only
 /// `mkdisk --split-data` stages one, naming the data partition of the second
@@ -88,7 +88,7 @@ pub(super) fn data_named_for_data_path() -> bool
 }
 
 /// A file of [`SHADOWED_DIR`] on the root filesystem.
-const SHADOWED_FILE: &str = "/config/svcmgr/tests/svctest.svc";
+const SHADOWED_FILE: &str = "/system/config/svcmgr/tests/svctest.svc";
 
 /// Child role of [`unmount_stale_mapping_phase`].
 const STALE_MAP_CHILD_ROLE: &str = "stale-map-child";
@@ -223,7 +223,7 @@ fn unmount_refusals_phase(caps: &Caps)
         ipc::vfsd_errors::UNAUTHORIZED,
         "UNMOUNT of / must reply UNAUTHORIZED (got {label:#x})"
     );
-    for path in ["/svctest-no-mount", "/config"]
+    for path in ["/svctest-no-mount", "/system/config"]
     {
         let label = unmount(caps.vfsd_mount, path, FORCED).label;
         assert_eq!(
@@ -382,12 +382,12 @@ fn unmount_falls_through_phase(caps: &Caps)
         "{SHADOWED_FILE} still resolves with a mount over its directory"
     );
     assert!(
-        std::fs::metadata("/config/svcmgr/services").is_ok_and(|m| m.is_dir()),
-        "/config/svcmgr/services no longer resolves beside the mount"
+        std::fs::metadata("/system/config/svcmgr/services").is_ok_and(|m| m.is_dir()),
+        "/system/config/svcmgr/services no longer resolves beside the mount"
     );
     assert!(
-        root_names().iter().any(|n| n == "config"),
-        "/ does not list config with a mount below it"
+        root_names().iter().any(|n| n == "system"),
+        "/ does not list system with a mount below it"
     );
 
     let reply = unmount(caps.vfsd_mount, SHADOWED_DIR, UNFORCED);
@@ -445,7 +445,7 @@ fn unmount_remount_phase(caps: &Caps)
 /// afterwards.
 fn unmount_stale_mapping_phase(caps: &Caps)
 {
-    let mut child = Command::new("/tests/svctest")
+    let mut child = Command::new("/system/tests/svctest")
         .arg(STALE_MAP_CHILD_ROLE)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

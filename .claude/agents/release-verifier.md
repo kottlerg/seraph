@@ -22,9 +22,9 @@ final text is a return value, not a message to a person.
 - When refuting, you did not write the finding and you did not write the code.
   Refute only on evidence; say when you could not confirm rather than guess.
 - When scoping, run the one `cargo xtask release-scope` or
-  `cargo xtask threat-scope` command the prompt names and return the JSON
-  object it prints, every field and list item exactly as printed; derive,
-  correct, or abridge nothing, and do not review.
+  `cargo xtask threat-scope` command the prompt names and return the `path`
+  it prints exactly, or its error message when it fails. The workflow reads
+  the files the command writes itself: do not open them, and do not review.
 - When rendering, reproduce every finding you were given; add nothing,
   drop nothing, soften nothing.
 - When drafting, take every statement from the sources the prompt names and

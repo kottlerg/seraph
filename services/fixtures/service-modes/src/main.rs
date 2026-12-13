@@ -17,7 +17,7 @@ mod stopsrc;
 
 /// Where the build installs this binary, which a mode that spawns itself
 /// starts.
-pub(crate) const PATH: &str = "/tests/fixtures/service-modes";
+pub(crate) const PATH: &str = "/system/tests/fixtures/service-modes";
 
 fn main()
 {

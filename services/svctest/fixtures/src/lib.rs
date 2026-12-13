@@ -7,8 +7,8 @@
 //! picks, and the record of the staged set that svctest checks the image
 //! against (docs/testing.md § Gating).
 //!
-//! A fixture is a test recipe under `/config/svcmgr/tests/` that one or more
-//! svctest phases drive when it is staged into `/config/svcmgr/services/`.
+//! A fixture is a test recipe under `/system/config/svcmgr/tests/` that one or more
+//! svctest phases drive when it is staged into `/system/config/svcmgr/services/`.
 //! `cargo xtask mkdisk --svctest <set>` stages svctest's recipe with the
 //! fixtures of one [`Set`] and writes the set into the staged recipe's `env`
 //! line as [`ENV`]`=<fixture>,...`, or [`ENV`]`=`[`NONE`] for the empty set.
@@ -45,18 +45,18 @@ pub const NONE: &str = "none";
 /// a set that runs only some phases writes ([`Set::phases`]).
 pub const PHASES_ENV: &str = "SVCTEST_PHASES";
 
-/// The file name of crashd's svctest recipe under `/config/svcmgr/tests/`,
+/// The file name of crashd's svctest recipe under `/system/config/svcmgr/tests/`,
 /// staged over crashd's default recipe of the same name.
 pub const CRASHD_RECIPE: &str = "crashd.svc";
 
 /// The path svcmgr reads crashd's staged recipe from.
-pub const CRASHD_STAGED_PATH: &str = "/config/svcmgr/services/crashd.svc";
+pub const CRASHD_STAGED_PATH: &str = "/system/config/svcmgr/services/crashd.svc";
 
 /// The directory of the cold-name files, which the build installs on the
 /// root volume of every image that holds the test features: empty files
 /// that nothing walks before the `logd_reserve` phase looks each up once
 /// while memory is critical (services/svctest/README.md § `logd_reserve`).
-pub const COLD_NAMES_DIR: &str = "tests/fixtures/cold-names";
+pub const COLD_NAMES_DIR: &str = "system/tests/fixtures/cold-names";
 
 /// The number of cold-name files, more than the nodes one page of the root
 /// filesystem driver's node table holds (85: `fat_parse::paged::USE_WORDS`
@@ -112,8 +112,8 @@ pub fn selects(phases: &str, phase: &str) -> bool
 }
 
 /// A fixture the svctest boot may co-stage. Its recipe is
-/// `/config/svcmgr/tests/<name>.svc`, staged as
-/// `/config/svcmgr/services/<name>.svc`.
+/// `/system/config/svcmgr/tests/<name>.svc`, staged as
+/// `/system/config/svcmgr/services/<name>.svc`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fixture
 {
@@ -195,13 +195,13 @@ impl Fixture
     {
         match self
         {
-            Fixture::Crasher => "/config/svcmgr/services/crasher.svc",
-            Fixture::CrasherWorker => "/config/svcmgr/services/crasher-worker.svc",
-            Fixture::CrasherBoot => "/config/svcmgr/services/crasher-boot.svc",
-            Fixture::CrasherOnce => "/config/svcmgr/services/crasher-once.svc",
-            Fixture::Memhog => "/config/svcmgr/services/memhog.svc",
-            Fixture::ReserveCreator => "/config/svcmgr/services/reserve-creator.svc",
-            Fixture::Stopsrc => "/config/svcmgr/services/stopsrc.svc",
+            Fixture::Crasher => "/system/config/svcmgr/services/crasher.svc",
+            Fixture::CrasherWorker => "/system/config/svcmgr/services/crasher-worker.svc",
+            Fixture::CrasherBoot => "/system/config/svcmgr/services/crasher-boot.svc",
+            Fixture::CrasherOnce => "/system/config/svcmgr/services/crasher-once.svc",
+            Fixture::Memhog => "/system/config/svcmgr/services/memhog.svc",
+            Fixture::ReserveCreator => "/system/config/svcmgr/services/reserve-creator.svc",
+            Fixture::Stopsrc => "/system/config/svcmgr/services/stopsrc.svc",
         }
     }
 
@@ -491,7 +491,7 @@ mod tests
         assert!(crashd_staged(None));
         assert_eq!(
             CRASHD_STAGED_PATH,
-            format!("/config/svcmgr/services/{CRASHD_RECIPE}")
+            format!("/system/config/svcmgr/services/{CRASHD_RECIPE}")
         );
     }
 
@@ -506,7 +506,7 @@ mod tests
             assert_eq!(fixture.recipe(), format!("{}.svc", fixture.name()));
             assert_eq!(
                 fixture.staged_path(),
-                format!("/config/svcmgr/services/{}", fixture.recipe())
+                format!("/system/config/svcmgr/services/{}", fixture.recipe())
             );
         }
         assert_eq!(Fixture::from_name(NONE), None);
@@ -570,7 +570,7 @@ mod tests
         assert!(
             Mismatch::Missing(Fixture::Memhog)
                 .to_string()
-                .contains("/config/svcmgr/services/memhog.svc")
+                .contains("/system/config/svcmgr/services/memhog.svc")
         );
     }
 }

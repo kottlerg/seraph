@@ -22,8 +22,8 @@ mkdir [-p] dir...
 
 ## Tester
 
-The `mkdir-tester` crate (`programs/mkdir/tester`) installs at `/tests/programs/mkdir`, per the
-[per-program tester protocol](../../docs/testing.md#per-program-tester-protocol). It checks:
+The `mkdir-tester` crate (`programs/mkdir/tester`) installs at `/system/tests/programs/mkdir`, per
+the [per-program tester protocol](../../docs/testing.md#per-program-tester-protocol). It checks:
 
 - a directory is made, and made again is refused with `1`
 - `-p` makes `b/c/d` and accepts an existing directory

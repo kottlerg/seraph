@@ -102,12 +102,12 @@ capabilities of its own.
 ## Testing
 
 Per-program tester at `tester/` (crate `shell-tester`), installed to
-`/tests/programs/shell` and run by the `usertest` orchestrator. It drives one
+`/system/tests/programs/shell` and run by the `usertest` orchestrator. It drives one
 shell over piped stdio a command at a time, reading to each next prompt before it
 writes the next line: `echo`, `pwd`, `ls` and `cat` run as programs in the
 shell's working directory after absolute and relative `cd`s, with relative and
 `..` operands; an external `/programs/hello` spawn;
-`/tests/fixtures/programs/stdiotest`, a command given as a path, fed one line to
+`/system/tests/fixtures/programs/stdiotest`, a command given as a path, fed one line to
 prove stdin forwarding; and a missing path, a missing bare name and a file that is
 no program, each of which fails with an error line while the shell reads on. It
 exits non-zero on any mismatch. The terminal interactive

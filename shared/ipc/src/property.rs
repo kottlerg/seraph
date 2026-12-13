@@ -47,8 +47,14 @@
 //! its ready, class and DMA calls ([`devmgr_replies_hold`],
 //! [`dma_replies_hold`]), and a debugger procmgr's `MAKE_RESIDENT` and
 //! `MAKE_PRIVATE` replies and the step after each ([`debug_replies_hold`]).
+//!
+//! A server of a verb-gated endpoint reads its caller's badge as a kind,
+//! rights and an identity ([`Badge::from_raw`], [`badge_holds`]), and a
+//! minter encodes them ([`Badge::new`], [`badge_round_trip_holds`]).
 
 use syscall_abi::{MSG_CAP_SLOTS_MAX, MSG_DATA_WORDS_MAX, PAGE_SIZE};
+
+use crate::badge::{Badge, Kind, Rights};
 
 use crate::bootstrap::{
     self, BootstrapRound, SlotAccumulator, request_refusal, round_of, spread_slots, unpack_slots,
@@ -295,17 +301,13 @@ fn messages_hold(words: &[u64], shape: u64)
     );
 
     // memmgr's grant reply and label classes, a stream label, a PCI function
-    // word and an input event word.
+    // word, and each data word as a word of its own.
     grant_layout_holds(&msg);
     memmgr_label_holds(at(0));
     stream_label_holds(at(0));
     pci_location_holds(at(0));
     process_reason_holds(at(META_WORDS), at(META_WORDS + 1), at(0));
-    for &word in data
-    {
-        event_holds(word);
-        pci_location_holds(word);
-    }
+    data_words_hold(data);
 
     // vfsd's boot device record, a stop source's candidates and procmgr's
     // list entries.
@@ -321,6 +323,24 @@ fn messages_hold(words: &[u64], shape: u64)
         list_entry_round_trip_holds(data, index);
         child_entry_holds(data, index);
         child_entry_round_trip_holds(data, index);
+    }
+}
+
+/// Each data word read as an input event word, a PCI function word and a
+/// badge of a verb-gated endpoint, and its top byte, next two bytes and whole
+/// value as a kind code, a rights value and an identity to encode as a badge.
+fn data_words_hold(data: &[u64])
+{
+    for &word in data
+    {
+        event_holds(word);
+        pci_location_holds(word);
+        badge_holds(word);
+        badge_round_trip_holds(
+            byte(word, 7),
+            u16::from_le_bytes([byte(word, 5), byte(word, 6)]),
+            word,
+        );
     }
 }
 
@@ -3117,6 +3137,71 @@ fn next_expected(at: u64, end: u64, step: ResidentStep, paused: u32) -> Resident
     else
     {
         ResidentNext::GiveUp
+    }
+}
+
+// ── badge: the badge layout of the verb-gated endpoints ────────────────────
+
+/// The width of the identity field, by the layout's own statement
+/// (docs/capability-model.md § Kind and rights pattern): bits 0 to 47.
+const BADGE_IDENTITY: u64 = (1 << 48) - 1;
+
+/// [`Badge::from_raw`] reads any word as a kind in bits 60 to 63, rights in
+/// bits 48 to 59 and an identity in bits 0 to 47, each within its width, and
+/// the three fields encode back to the word.
+pub(crate) fn badge_holds(raw: u64)
+{
+    let badge = Badge::from_raw(raw);
+    let (kind, rights, identity) = (badge.kind(), badge.rights(), badge.identity());
+    assert!(
+        kind.code() < 16 && rights.raw() < 1 << 12 && identity <= BADGE_IDENTITY,
+        "a badge's field was read past its width"
+    );
+    assert!(
+        u64::from(kind.code()) == raw >> 60
+            && u64::from(rights.raw()) == (raw >> 48) & 0xFFF
+            && identity == raw & BADGE_IDENTITY,
+        "a badge's field was read off its bits"
+    );
+    assert!(
+        Badge::new(kind, rights, identity).map(Badge::raw) == Some(raw),
+        "a badge's fields did not encode back to it"
+    );
+}
+
+/// [`Kind::from_code`] takes exactly the codes below 16, [`Rights::from_raw`]
+/// exactly the values below 2^12, and [`Badge::new`] exactly the identities
+/// of 48 bits; a badge built of fields it takes holds each at its bits and
+/// decodes to them.
+pub(crate) fn badge_round_trip_holds(code: u8, raw_rights: u16, identity: u64)
+{
+    let kind = Kind::from_code(code);
+    let rights = Rights::from_raw(raw_rights);
+    assert!(
+        kind.is_some() == (code < 16) && rights.is_some() == (raw_rights < 1 << 12),
+        "a kind code or a rights value was misjudged"
+    );
+    let (Some(kind), Some(rights)) = (kind, rights)
+    else
+    {
+        return;
+    };
+    match Badge::new(kind, rights, identity)
+    {
+        None => assert!(identity > BADGE_IDENTITY, "a 48-bit identity was refused"),
+        Some(badge) =>
+        {
+            assert!(
+                identity <= BADGE_IDENTITY
+                    && badge.raw()
+                        == (u64::from(code) << 60) | (u64::from(raw_rights) << 48) | identity,
+                "a badge was encoded off its fields' bits"
+            );
+            assert!(
+                badge.kind() == kind && badge.rights() == rights && badge.identity() == identity,
+                "a badge did not decode to the fields it was built of"
+            );
+        }
     }
 }
 

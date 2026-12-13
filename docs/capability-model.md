@@ -824,6 +824,78 @@ external publisher MUST NOT publish a verb-bit cap there
 ([services/svcmgr/docs/ipc-interface.md](../services/svcmgr/docs/ipc-interface.md)
 § Label 3 and § Label 4).
 
+§ Kind and rights pattern below is to replace this pattern (design intent; not
+yet implemented).
+
+### Kind and rights pattern
+
+Implementation status: design intent; not yet implemented. The badge type
+`ipc::badge::Badge` and its build-time check of the table below exist; no
+endpoint mints or decodes its badges through them yet, and every endpoint this
+section names gates its labels as § Verb-bit authority pattern says.
+
+Every endpoint that gates labels on its callers' badges reads a badge as three
+fields:
+
+| Bits | Field | Width | Meaning |
+|---|---|---|---|
+| 0..=47 | identity | 48 bits | What the badge names on its endpoint: a process, a node, an object, a region, a binding |
+| 48..=59 | rights | 12 bits | The verbs the badge's holder may call, each a bit whose meaning is its kind's |
+| 60..=63 | kind | 4 bits | What the badge is on its endpoint, and so what its identity names and its rights mean |
+
+- Kind 0 is a plain client badge: a client's own SEND on the endpoint, its
+  identity naming the client. An un-badged capability delivers the zero badge,
+  kind 0 with no rights and identity 0, so a minter whose badge must differ from
+  an un-badged source's sets one of the three fields.
+- An endpoint defines its other kinds, one per thing an identity names on it
+  (a handle, a token, a binding, a class slot, a region). A holder whose
+  authority names nothing beyond itself carries that authority as rights of
+  kind 0, not as a kind of its own.
+- Rights are the verbs within a kind. A server serves a label only on a badge
+  of the label's kind carrying the label's rights (`Badge::grants`), and
+  replies `UNAUTHORIZED` otherwise.
+- Only the server and its trusted minters mint a badge of a kind other than
+  0, or one carrying rights. The set-once rule and the un-badged-source rule
+  above are unchanged: an un-badged SEND on a verb-gated endpoint stays with
+  the server and its trusted minters, since its holder could badge it with any
+  kind and rights.
+- The stop kind takes one code on svcmgr's endpoint and on every stop source's
+  endpoint.
+- A field value past its width is refused where it is built: a kind or rights
+  constant fails the build, and an identity past 48 bits makes `Badge::new`
+  return `None`. Decoding takes any badge.
+- Namespace badges keep their own layout
+  ([shared/namespace-protocol/README.md](../shared/namespace-protocol/README.md)).
+
+Each verb-gated endpoint defines these kinds; the rights count of a kind is the
+number of rights it defines:
+
+| Endpoint | Kinds (rights) | Kinds | Most rights |
+|---|---|---|---|
+| procmgr main | client (2: death event queue, debug); process handle (0); release token (0); launcher (11); job control (4); view installer (0); session creator (4) | 7 | 11 |
+| procmgr crash endpoint | process binding (0); thread crash binding (0); debugger binding (0) | 3 | 0 |
+| memmgr | client (2: phys class, swap); node handle (8: its 7 node labels and registering a process under the node, a charge-only handle holding a subset); object handle (0) | 3 | 8 |
+| svcmgr | client (2: publish, handover); stop (0) | 2 | 2 |
+| sessiond (a stop source) | client (1: operator); stop (0) | 2 | 1 |
+| stopsrc (a stop source) | client (0); stop (0) | 2 | 0 |
+| logd master | client (4: query, flush, control, follow); session minter (0) | 2 | 4 |
+| vfsd | client (3: mount, seed, swap); session minter (0) | 2 | 3 |
+| devmgr registry | client (6: its verbs); class (2: the rights its class grants on the driver endpoint); device (0) | 3 | 6 |
+| virtio-blk, and svctest's ramdisk | client, a partition or the whole disk (1: mount); region (0) | 2 | 1 |
+| pwrmgr, acpid, crashd, framebuffer, input, rtc, hwrng | client (1) | 1 | 1 |
+| serial | client (2: write, read) | 1 | 2 |
+
+The widths hold the largest of each with room: 7 kinds of 16, and 11 rights of
+12. A badge with no authority and a fixed meaning is a kind 0 badge with no
+rights and a reserved nonzero identity: logd's identities 1 to 4, vfsd's
+`DENY_BADGE` and svcmgr's `PUBLISHED_SEND_BADGE`; virtio-blk's sweeper holds a
+region badge of a reserved region identity. procmgr's hold-release authority becomes the release token
+kind. A name a provider publishes through svcmgr's `provides` selects a kind on
+the provider's endpoint and needs no row of its own. `ENDPOINT_KINDS` in
+`shared/ipc/src/badge.rs` holds a row per row of this table, and a build-time
+assertion checks that each defines kind 0 and no kind twice; every kind and
+right already fits its field by construction.
+
 ---
 
 ## Capabilities as Namespaces

@@ -26,11 +26,12 @@ pub struct Caps
     pub pwrmgr_auth: u64,
     /// `pwrmgr.deny`, resolved through `QUERY_ENDPOINT`.
     pub pwrmgr_noauth: u64,
-    /// `REGISTRY_QUERY_AUTHORITY`-badged SEND on devmgr's registry
-    /// endpoint (`devmgr.registry`).
+    /// SEND on devmgr's registry endpoint whose client badge carries
+    /// `REGISTRY_QUERY_AUTHORITY` (`devmgr.registry`).
     pub devmgr_registry: u64,
-    /// `REGISTRY_QUERY_AUTHORITY | BIND_AUTHORITY`-badged `SEND|GRANT` on
-    /// devmgr's registry endpoint (`devmgr.bind`), for `BIND_DRIVERS`.
+    /// `SEND|GRANT` on devmgr's registry endpoint whose client badge carries
+    /// `REGISTRY_QUERY_AUTHORITY` and `BIND_AUTHORITY` (`devmgr.bind`), for
+    /// `BIND_DRIVERS`.
     pub devmgr_bind: u64,
     /// `MOUNT_AUTHORITY`-badged SEND on vfsd's service endpoint
     /// (`vfsd.mount`), in slot 4.
@@ -53,8 +54,8 @@ pub struct Caps
     /// The `test-fault` class SEND (`devmgr.class.test-fault`), in slot 10,
     /// from a test class file the svctest recipe stages.
     pub test_fault_class: u64,
-    /// SENDs on the `serial`, `input`, and `framebuffer` classes whose verb
-    /// mask holds only bit 58, which none of those drivers checks
+    /// SENDs on the `serial`, `input`, and `framebuffer` classes granting
+    /// the drivers' client kind with no right
     /// (`devmgr.class.serial-deny`, `input-deny`, `framebuffer-deny`), in
     /// slots 11 to 13, from test class files the svctest recipe stages.
     pub serial_deny_class: u64,
@@ -70,8 +71,8 @@ pub struct Caps
     /// The `hwrng` class SEND on devmgr's registry endpoint
     /// (`devmgr.class.hwrng`), in slot 16.
     pub hwrng_class: u64,
-    /// A SEND on the `hwrng` class whose verb mask holds only bit 58, which
-    /// no hwrng driver checks (`devmgr.class.hwrng-deny`), in slot 17, from
+    /// A SEND on the `hwrng` class granting the drivers' client kind with no
+    /// right (`devmgr.class.hwrng-deny`), in slot 17, from
     /// a test class file the svctest recipe stages.
     pub hwrng_deny_class: u64,
     /// `SWAP_AUTHORITY`-badged `SEND|GRANT` on memmgr's endpoint

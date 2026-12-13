@@ -20,7 +20,7 @@ services/drivers/
 │   ├── Cargo.toml
 │   ├── README.md                   # Framebuffer IPC interface (FB_WRITE_BYTES, FB_SET_ATTRS)
 │   └── src/
-│       ├── authority.rs            # WRITE_AUTHORITY verb-bit gate (host-tested)
+│       ├── authority.rs            # WRITE_AUTHORITY right gate (host-tested)
 │       ├── lib.rs                  # Library root exposing authority and render (host-tested)
 │       ├── main.rs
 │       ├── render.rs               # 9×20 bitmap glyph blit + cursor + scroll
@@ -111,7 +111,7 @@ services/drivers/
 │   │   ├── Cargo.toml
 │   │   ├── README.md               # Input-driver IPC interface (INPUT_READ_EVENTS)
 │   │   └── src/
-│   │       ├── lib.rs              # READ_AUTHORITY verb-bit gate (host-tested)
+│   │       ├── lib.rs              # READ_AUTHORITY right gate (host-tested)
 │   │       ├── main.rs
 │   │       ├── input.rs            # Event virtqueue receive-buffer ring
 │   │       └── decode.rs           # Keycode → keysym tables + modifier state
@@ -119,13 +119,13 @@ services/drivers/
 │   │   ├── Cargo.toml
 │   │   ├── README.md               # Debug-port binding, serial protocol, queues
 │   │   └── src/
-│   │       ├── lib.rs              # Serial verb-bit gate, received-byte queue (host-tested)
+│   │       ├── lib.rs              # Serial right gate, received-byte queue (host-tested)
 │   │       └── main.rs
 │   └── rng/                        # VirtIO entropy device driver: the hwrng class (binary + lib)
 │       ├── Cargo.toml
 │       ├── README.md               # hwrng binding, READ, requestq and DMA discipline
 │       └── src/
-│           ├── lib.rs              # READ verb-bit gate, read length arithmetic (host-tested)
+│           ├── lib.rs              # READ right gate, read length arithmetic (host-tested)
 │           └── main.rs
 └── docs/
     ├── driver-model.md             # Driver lifecycle and capability delegation

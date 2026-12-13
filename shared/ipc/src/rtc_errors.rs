@@ -20,6 +20,6 @@ pub const LABEL_VERSION_MISMATCH: u64 = 3;
 /// Caller's badge lacked [`rtc_labels::READ_AUTHORITY`]. Backstops
 /// the upstream gate at the `rtc` class SEND: a
 /// well-behaved client only ever sees this if a SEND cap leaked
-/// without the verb bit (or a future verb-set partition refuses
+/// without the right (or a future partition refuses
 /// reads with a more restrictive badge).
 pub const UNAUTHORIZED: u64 = 4;

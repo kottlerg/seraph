@@ -20,10 +20,11 @@
 # spent. A reserve holder has a core role: no stop-authority holder may stop
 # crashd.
 #
-# `provides = crashd.core:grant` makes svcmgr create crashd's live-core
-# endpoint and publish one SEND on it, seed-only, carrying the authority to
-# ask for a live core: an ELF core of a process that keeps running
-# (services/crashd/docs/operation.md § Live Core). It is `:grant` because the
+# `provides = crashd.core:client+live-core:grant` makes svcmgr create
+# crashd's live-core endpoint and publish one SEND on it, seed-only, the
+# client kind carrying the right to ask for a live core: an ELF core of a
+# process that keeps running (services/crashd/docs/operation.md § Live
+# Core). It carries `:grant` because the
 # request moves the memmgr account the capture is charged to. No recipe here
 # seeds it; a recipe that seeds it can copy any live process's memory.
 #
@@ -50,7 +51,7 @@ binary          = /system/services/crashd
 priority        = 20
 restart         = on_failure
 critical        = no
-provides        = crashd.core:grant
+provides        = crashd.core:client+live-core:grant
 seed            = logd.flush
 env             = CORE_DUMP=no CRASHD_OOM_STALL_MS=10000
 namespace       = subtree:/crash:LOOKUP+READDIR+STAT+WRITE+MUTATE_DIR

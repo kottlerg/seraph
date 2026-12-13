@@ -119,13 +119,13 @@ services/svctest/
         │                      #   concurrent logging through logd
         ├── no_receiver.rs     # A call queued on an endpoint whose last Receive right dies,
         │                      #   and the call after it, fail with `NoReceiver`
-        ├── devmgr.rs          # Block, shutdown, bind deny; input ordinal; on-demand
+        ├── devmgr.rs          # Block, shutdown, bind, class-kind deny; input ordinal; on-demand
         │                      #   driver bind; DMA confinement; MSI delivery, forge,
         │                      #   churn, and release
         ├── acpi.rs            # acpid's results read from devmgr (`acpi_host_bridges`); the
         │                      #   `ACPI_AUTHORITY` gate (`acpi_authority_deny`); the power
         │                      #   deny check (`acpid_power_deny`)
-        ├── drivers.rs         # Serial, input, framebuffer, and hwrng verb-bit deny; serial,
+        ├── drivers.rs         # Serial, input, framebuffer, and hwrng right deny; serial,
         │                      #   input, hwrng, RTC, and framebuffer stray caps; hwrng read;
         │                      #   hwrng killed and restarted
         ├── pager.rs           # Demand paging: backed, declined, pinned; forged-badge bind;
@@ -339,9 +339,10 @@ and MSI delivery, forge, churn, and release phases (`caps[9]`), the drivers stra
 (`caps[16]`), the drivers hwrng restart phase (`caps[16]` and `caps[28]`), the drivers deny phase
 (`caps[11]` to `caps[13]` and `caps[17]`), the `logd_sinks` phase's framebuffer-killed and
 framebuffer-restarted cases (`caps[13]`), the svcmgr seed-only phase (every seed-only seed, plus the
-public `svcmgr`, `pwrmgr.deny` and `acpid.deny` names it resolves), the svcmgr second-seed-round
-phase (`caps[4]` and `caps[5]`), the svcmgr stray-cap phase (`caps[20]`), the vfsd and vfsd unmount
-phases (`caps[4]`, `caps[5]`), the `vfsd_namespace_stray_caps` phase (`caps[4]`), the
+public `svcmgr`, `pwrmgr.deny`, `acpid.deny` and `sessiond.deny` names it resolves), the svcmgr
+second-seed-round phase (`caps[4]` and `caps[5]`), the svcmgr stray-cap phase (`caps[20]`), the vfsd
+and vfsd unmount phases (`caps[4]`, `caps[5]`), the `vfsd_namespace_stray_caps` phase
+(`caps[4]`), the
 `logd_death_forward`, `logd_concurrent`, `logd_reserve`, `logd_restart`, `logd_sinks`,
 `entropyd_contribution`, `devmgr_on_demand_bind`, `devmgr_iommu_restart`, `rtc_create_retry`,
 `oom_policy`, `memmgr_swap_commit` and `memmgr_commit_lend` phases (`caps[6]`), the `logd_follow`
@@ -393,13 +394,13 @@ zero.
 | `caps[8]` | `devmgr.class.input` | input-ordinal, device-location, and drivers stray-cap phases: the `input` class SEND |
 | `caps[9]` | `devmgr.class.test-dma` | DMA confinement and MSI delivery, forge, churn, and release phases: the `test-dma` class SEND |
 | `caps[10]` | `devmgr.class.test-fault` | on-demand-bind phase: the `test-fault` class SEND |
-| `caps[11]` | `devmgr.class.serial-deny` | drivers deny phase: a `serial` class SEND without the driver's verb bits |
-| `caps[12]` | `devmgr.class.input-deny` | drivers deny phase: an `input` class SEND without the driver's verb bits |
-| `caps[13]` | `devmgr.class.framebuffer-deny` | drivers deny phase: a `framebuffer` class SEND without the driver's verb bits; `logd_sinks` phase: the class it waits on for the killed framebuffer driver's withdrawal and queries for the restarted instance at ordinal 1; drivers stray-cap phase: the SEND its framebuffer case floods |
+| `caps[11]` | `devmgr.class.serial-deny` | drivers deny phase: a `serial` class SEND without the driver's rights |
+| `caps[12]` | `devmgr.class.input-deny` | drivers deny phase: an `input` class SEND without the driver's rights |
+| `caps[13]` | `devmgr.class.framebuffer-deny` | drivers deny phase: a `framebuffer` class SEND without the driver's rights; `logd_sinks` phase: the class it waits on for the killed framebuffer driver's withdrawal and queries for the restarted instance at ordinal 1; drivers stray-cap phase: the SEND its framebuffer case floods |
 | `caps[14]` | `vfsd.swap`      | vfsd `GET_SWAP_PARTITION` phase: the stale-version refusal only, swapd holding the partition |
 | `caps[15]` | `sessiond.operator` (`SEND\|GRANT`) | `sessiond_operator` phase: `OPEN_SESSION`, `REGISTER_INTERFACE`; `oom_policy` phase: opens the operator session whose leader runs the large job |
 | `caps[16]` | `devmgr.class.hwrng` | drivers hwrng read, hwrng restart, and stray-cap phases: the `hwrng` class SEND |
-| `caps[17]` | `devmgr.class.hwrng-deny` | drivers deny phase: an `hwrng` class SEND without the driver's verb bits |
+| `caps[17]` | `devmgr.class.hwrng-deny` | drivers deny phase: an `hwrng` class SEND without the driver's rights |
 | `caps[18]` | `memmgr.swap` (`SEND\|GRANT`) | `memmgr_swap_client`, `memmgr_swap_raw` and `swapd` phases: memmgr's swap labels, as a second swap client beside swapd, registering nothing, over a RAM slot store |
 | `caps[19]` | `devmgr.class.rtc` | `rtc_create_retry` phase: the `rtc` class SEND, on which it waits for devmgr to serve the RTC driver its create retry started; drivers stray-cap phase: the SEND its RTC cases flood |
 | `caps[20]` | `svcmgr.grant` | svcmgr stray-cap phase: the `SEND\|GRANT` on svcmgr's service endpoint, under the published `svcmgr` SEND's badge, on which it sends requests that carry caps |
@@ -454,9 +455,9 @@ on a headless boot, with no framebuffer driver, that case logs `framebuffer case
 phase goes on to the serial and input cases. `caps[11]` to `caps[13]` are the `serial-deny`,
 `input-deny`, and `framebuffer-deny` class SENDs, and `caps[17]` the `hwrng-deny` class SEND, each
 published from a class file of `/system/config/devmgr/tests/` that names its class with `class =`
-and carries `verbs = 58`, a verb mask none of the drivers checks; a `QUERY_DEVICE` on one hands the
+and carries `grants = client`, the client kind with no right; a `QUERY_DEVICE` on one hands the
 drivers deny phase a SEND on the serial, input, framebuffer, or hwrng driver's endpoint badged with
-none of the driver's verb bits. That phase requires an `UNAUTHORIZED` reply to `SERIAL_WRITE_BYTES`,
+none of the driver's rights. That phase requires an `UNAUTHORIZED` reply to `SERIAL_WRITE_BYTES`,
 `SERIAL_READ_BYTES`, `SERIAL_REGISTER_RX_NOTIFY`, and `INPUT_READ_EVENTS` (at once, without blocking
 for a key), and `READ` on the `hwrng-deny` SEND, and to `FB_WRITE_BYTES` and `FB_SET_ATTRS` when a
 framebuffer driver runs; on a headless boot (CI's debug svctest cells) devmgr runs none and the
@@ -708,7 +709,8 @@ test recipe publishes in the svctest images, is public, so svctest resolves it t
 the pwrmgr cap-deny phase, which requires an `UNAUTHORIZED` reply to `SHUTDOWN`. The public
 `acpid.deny` is resolved the same way and drives the `acpid_power_deny` phase, which requires an
 `UNAUTHORIZED` reply carrying no cap to `SLEEP(5)`, to `QUERY_SLEEP(5)`, to `RESET` and to
-`WAIT_EVENT`.
+`WAIT_EVENT`. The public `sessiond.deny`, which sessiond's test recipe publishes, is resolved the
+same way by the `sessiond_operator` phase.
 
 The `svcmgr_worker_fault_restart` phase skips when the staged fixture set does not declare
 `crasher-worker`; declared, it fails if `crasher.worker` is not published within 10 s. It reads the
@@ -793,7 +795,8 @@ it under before the fill. In every case memhog's next instance answers `PROBE` w
 
 The `sessiond_operator` phase (`phases/sessiond.rs`, right after the svcmgr phases) fails when
 `caps[15]` is not set. Through the stop SEND svcmgr hands svctest for sessiond, operator labels must
-reply `UNAUTHORIZED`, as must stop labels through the operator SEND. `OPEN_SESSION` under an
+reply `UNAUTHORIZED`, as must stop labels through the operator SEND, and operator labels through
+`sessiond.deny`, with no cap. `OPEN_SESSION` under an
 unregistered nonce replies `UNKNOWN_INTERFACE`, `REGISTER_INTERFACE` of another version
 `VERSION_MISMATCH`, and a second one under one nonce `INVALID_ARGUMENT`. A cap of the wrong type or
 rights replies `INVALID_ARGUMENT`: a POST cap as `REGISTER_INTERFACE`'s end queue, a RECV cap as

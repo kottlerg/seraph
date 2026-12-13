@@ -60,11 +60,11 @@ handles the ACPI events: the fixed power button, which it reports to pwrmgr, and
 events (GPEs), whose `\_GPE` methods it runs (§ Events). It posts the firmware's PCI hotplug events
 to devmgr and completes each with the slot's `_EJ0` and `_OST` (§ Hotplug).
 
-acpid is a provider: its recipe's `provides = acpid.power:auth` makes svcmgr create its service
-endpoint and publish on it the seed-only `acpid.power`, carrying `POWER_AUTHORITY`, which only
-pwrmgr seeds. An svctest image and a test image stage acpid's test recipe, whose `provides` adds
-`acpid.deny:deny`, so svcmgr also publishes the public `acpid.deny`, a SEND without that
-authority. Once its start-up ends, two receiver threads serve the power requests on that
+acpid is a provider: its recipe's `provides = acpid.power:client+power` makes svcmgr create its
+service endpoint and publish on it the seed-only `acpid.power`, carrying the `POWER_AUTHORITY`
+right, which only pwrmgr seeds. An svctest image and a test image stage acpid's test recipe, whose
+`provides` adds `acpid.deny:client`, so svcmgr also publishes the public `acpid.deny`, a SEND
+without that right. Once its start-up ends, two receiver threads serve the power requests on that
 endpoint (§ Power requests); a request sent during start-up waits in the endpoint's queue.
 
 ---

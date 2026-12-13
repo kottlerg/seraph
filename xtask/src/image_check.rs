@@ -803,7 +803,7 @@ mod tests
         put(
             &root,
             recipe,
-            b"binary = /system/services/pwrmgr\nprovides = pwrmgr.shutdown:auth\n",
+            b"binary = /system/services/pwrmgr\nprovides = pwrmgr.shutdown:client+shutdown\n",
         );
         pack(&image, &esp, &root, &data);
         contents(&image, Image::Default).unwrap();
@@ -811,7 +811,7 @@ mod tests
         put(
             &root,
             recipe,
-            b"binary = /system/services/pwrmgr\nprovides = pwrmgr.shutdown:auth pwrmgr.deny:deny\n",
+            b"binary = /system/services/pwrmgr\nprovides = pwrmgr.shutdown:client+shutdown pwrmgr.deny:client\n",
         );
         pack(&image, &esp, &root, &data);
         contents(&image, Image::Harness).unwrap();

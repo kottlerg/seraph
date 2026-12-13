@@ -174,7 +174,7 @@ enum Request<'a>
     RegisterRxNotify(u64),
     /// A label the driver does not serve.
     Unknown,
-    /// A served label the caller's badge lacks the verb bit for.
+    /// A served label the caller's badge grants no right to.
     Unauthorized,
 }
 
@@ -187,24 +187,22 @@ fn parse(msg: &IpcMessage) -> Request<'_>
     // Label encoding mirrors `stream_labels::STREAM_BYTES`: opcode in bits
     // 0-15, payload byte length in bits 16-31.
     let op = msg.label & 0xFFFF;
-    // Verb-bit gate (docs/capability-model.md): writes need WRITE_AUTHORITY,
-    // reads and RX-notify need READ_AUTHORITY. Unknown opcodes carry no gate
-    // and fall through to UNKNOWN_OPCODE.
-    let required_authority = match op
-    {
-        serial_labels::SERIAL_WRITE_BYTES => serial_labels::WRITE_AUTHORITY,
-        serial_labels::SERIAL_READ_BYTES | serial_labels::SERIAL_REGISTER_RX_NOTIFY =>
-        {
-            serial_labels::READ_AUTHORITY
-        }
-        _ => 0,
-    };
-    let authorized = required_authority == 0 || msg.badge & required_authority != 0;
-    // Only an authorized RX-notify request keeps a cap, its first one. No
-    // client delivers a cap on an unauthorized request today: devmgr mints
-    // its test-deny SENDs without GRANT, and every SEND it grants carries all
-    // of this driver's verb bits. The `authorized` term keeps a future
-    // partial-authority SEND from leaving its notification here.
+    // Gate (docs/capability-model.md § Kind and rights pattern): writes need a
+    // client badge carrying WRITE_AUTHORITY, reads and RX-notify one carrying
+    // READ_AUTHORITY (`serial_labels::served_on`). Unknown opcodes carry no
+    // gate and fall through to UNKNOWN_OPCODE.
+    let gated = matches!(
+        op,
+        serial_labels::SERIAL_WRITE_BYTES
+            | serial_labels::SERIAL_READ_BYTES
+            | serial_labels::SERIAL_REGISTER_RX_NOTIFY
+    );
+    let authorized = !gated || serial_labels::served_on(op, msg.badge);
+    // Only an authorized RX-notify request keeps a cap, its first one. A
+    // client may deliver a cap on an unauthorized request, since every driver
+    // SEND devmgr mints carries GRANT and a class may grant fewer of this
+    // driver's rights (`serial-deny` grants none); the `authorized` term
+    // keeps such a request's notification from staying here.
     let kept = usize::from(authorized && op == serial_labels::SERIAL_REGISTER_RX_NOTIFY);
     for &cap in msg.caps().iter().skip(kept)
     {

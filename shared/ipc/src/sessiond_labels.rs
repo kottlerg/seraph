@@ -9,9 +9,9 @@
 //! (docs/session-supervision.md).
 //!
 //! sessiond serves every label on the one endpoint its recipe provides, as
-//! [`crate::published_names::SESSIOND_OPERATOR`], badged
-//! [`OPERATOR_AUTHORITY`]: the interface labels on a badge carrying that bit,
-//! and [`crate::stop_labels`] on a badge of the stop kind
+//! [`crate::published_names::SESSIOND_OPERATOR`] on a client badge carrying
+//! [`OPERATOR_AUTHORITY`]: the interface labels on a client badge carrying
+//! that right ([`served_on`]), and [`crate::stop_labels`] on a badge of the stop kind
 //! [`crate::stop_labels::STOP_AUTHORITY`], which only the SEND svcmgr hands a
 //! stop-authority holder carries. Each refuses every other badge with
 //! [`UNAUTHORIZED`]. The interface labels avoid the stop labels' values.
@@ -24,15 +24,43 @@
 //! a session or, without that bit, a job (a child of a session's leader) by
 //! its process badge.
 
-/// The badge of the SEND svcmgr publishes under
-/// [`crate::published_names::SESSIOND_OPERATOR`] (the recipe's `:grant`
-/// entry): the authority to open operator sessions.
-pub const OPERATOR_AUTHORITY: u64 = 1u64 << 63;
+// Under `rustc-dep-of-std` the crate is `no_core`, so this module, which
+// defines functions, imports the prelude the crate root imports.
+#[cfg(feature = "rustc-dep-of-std")]
+use core::prelude::rust_2024::*;
 
-const _: () = core::assert!(
-    OPERATOR_AUTHORITY & crate::VERB_BIT_MASK != 0
-        && !crate::stop_labels::is_stop_badge(OPERATOR_AUTHORITY)
-);
+use crate::badge::{Badge, Kind, Rights};
+
+/// Right of a client badge on sessiond's endpoint, right 0 of kind 0
+/// (docs/capability-model.md § Kind and rights pattern): the authority to
+/// open operator sessions. svcmgr mints it on the recipe's
+/// `sessiond.operator` entry and publishes the SEND under
+/// [`crate::published_names::SESSIOND_OPERATOR`].
+pub const OPERATOR_AUTHORITY: Rights = Rights::bit::<0>();
+
+/// Every right a client badge on sessiond's endpoint may carry:
+/// [`OPERATOR_AUTHORITY`]. The endpoint's other kind is the stop kind every
+/// stop source serves (`crate::stop_labels`).
+pub const CLIENT_RIGHTS: Rights = OPERATOR_AUTHORITY;
+
+/// Whether sessiond serves `label` on `badge` as an operator label:
+/// [`REGISTER_INTERFACE`], [`OPEN_SESSION`], [`SESSION_STDIO`] and
+/// [`START_SESSION`] on a client badge carrying [`OPERATOR_AUTHORITY`]; no
+/// other label. The stop labels are gated on the stop kind
+/// (`crate::stop_labels`).
+#[must_use]
+pub const fn served_on(label: u64, badge: u64) -> bool
+{
+    let badge = Badge::from_raw(badge);
+    match label
+    {
+        REGISTER_INTERFACE | OPEN_SESSION | SESSION_STDIO | START_SESSION =>
+        {
+            badge.grants(Kind::CLIENT, OPERATOR_AUTHORITY)
+        }
+        _ => false,
+    }
+}
 
 /// Register an interface: `data[0]` its nonce, nonzero, `data[1]`
 /// [`crate::SESSIOND_LABELS_VERSION`], `caps[0]` a RECV cap on the end
@@ -117,3 +145,41 @@ const _: () = core::assert!(
         && START_SESSION != crate::stop_labels::STOP_CANDIDATE
         && START_SESSION != crate::stop_labels::LIST_CANDIDATES
 );
+
+#[cfg(test)]
+mod tests
+{
+    use super::*;
+
+    // Defect caught: a gate that serves a label on a badge without its right,
+    // on another kind or on the un-badged 0, or refuses one its right admits,
+    // or serves a label the endpoint does not define.
+    #[test]
+    fn the_gate_serves_each_label_on_its_kind_and_right()
+    {
+        let holder = Badge::new(Kind::CLIENT, OPERATOR_AUTHORITY, 1)
+            .unwrap()
+            .raw();
+        let other_kind = Badge::new(Kind::new::<1>(), Rights::first::<12>(), 1)
+            .unwrap()
+            .raw();
+        let without = Badge::new(
+            Kind::CLIENT,
+            Rights::from_raw(Rights::first::<12>().raw() & !OPERATOR_AUTHORITY.raw()).unwrap(),
+            1,
+        )
+        .unwrap()
+        .raw();
+        for label in 0..=0x40
+        {
+            let gated = label == REGISTER_INTERFACE
+                || label == OPEN_SESSION
+                || label == SESSION_STDIO
+                || label == START_SESSION;
+            assert_eq!(served_on(label, holder), gated, "label {label}");
+            assert!(!served_on(label, other_kind), "label {label}");
+            assert!(!served_on(label, without), "label {label}");
+            assert!(!served_on(label, 0), "label {label}");
+        }
+    }
+}

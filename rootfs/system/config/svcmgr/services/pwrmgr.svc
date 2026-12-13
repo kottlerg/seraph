@@ -2,19 +2,19 @@
 #
 # svcmgr launches pwrmgr post-handover as a provider. `provides` makes
 # svcmgr create pwrmgr's service endpoint, serve its RECV as bootstrap
-# cap[0], and publish a SEND on it, pwrmgr.shutdown:auth, SHUTDOWN_AUTHORITY-
-# tokened (1 << 63), for consumers permitted to power the platform off;
-# seed-only, so only recipes that seed it hold it. The svctest and test images
-# stage tests/pwrmgr.svc over this recipe, which also publishes
-# pwrmgr.deny:deny, a no-authority twin (sentinel token 1) that the
+# cap[0], and publish a SEND on it, pwrmgr.shutdown:client+shutdown, the
+# client kind carrying SHUTDOWN_AUTHORITY, for consumers permitted to power
+# the platform off; seed-only, so only recipes that seed it hold it. The
+# svctest and test images stage tests/pwrmgr.svc over this recipe, which also
+# publishes pwrmgr.deny:client, a twin carrying no right that the
 # SHUTDOWN/REBOOT gate rejects, for svctest and the hello tester to assert the
 # deny path; the default image publishes no such name.
 # `seed = devmgr.shutdown acpid.power logd.flush` delivers cap[1] to cap[3]:
-#   * devmgr.shutdown — the REGISTRY_QUERY_AUTHORITY |
-#     SHUTDOWN_DEVICE_AUTHORITY-tokened SEND on devmgr's registry; on
+#   * devmgr.shutdown — the SEND on devmgr's registry whose client badge
+#     carries REGISTRY_QUERY_AUTHORITY and SHUTDOWN_DEVICE_AUTHORITY; on
 #     RISC-V pwrmgr acquires its SbiControl through QUERY_SHUTDOWN_DEVICE.
 #     pwrmgr is the only recipe seeding it.
-#   * acpid.power — the POWER_AUTHORITY-tokened SEND on acpid's endpoint; on
+#   * acpid.power — the SEND on acpid's endpoint carrying POWER_AUTHORITY; on
 #     x86-64 pwrmgr powers off and resets through acpid's SLEEP(5) and RESET,
 #     and waits in its WAIT_EVENT for the power button
 #     (services/acpid/README.md § Power requests). svcmgr launches acpid
@@ -50,6 +50,6 @@ priority          = 16
 restart           = on_failure
 critical          = no
 namespace         = none
-provides          = pwrmgr.shutdown:auth
+provides          = pwrmgr.shutdown:client+shutdown
 seed              = devmgr.shutdown acpid.power logd.flush
 shutdown_actuator = pwrmgr.shutdown

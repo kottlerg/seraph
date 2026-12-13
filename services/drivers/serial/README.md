@@ -78,7 +78,7 @@ not a service
 devmgr answers `devmgr_labels::QUERY_DEVICE` by minting
 a `SEND_GRANT` cap on the driver's service endpoint badged with
 `serial_labels::WRITE_AUTHORITY` | `serial_labels::READ_AUTHORITY`. The caller sends it on the
-`serial` class SEND, whose badge carries those verbs.
+`serial` class SEND, whose badge carries those rights.
 
 The boot-phase ownership of console output (bootloader → kernel early console →
 init-logd direct-UART fallback → this driver) is described in

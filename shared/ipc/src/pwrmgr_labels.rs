@@ -10,8 +10,8 @@
 //! ([`acpid_labels::SLEEP`](crate::acpid_labels::SLEEP), [`acpid_labels::RESET`](crate::acpid_labels::RESET)), and SBI SRST on
 //! RISC-V, through the `SbiControl` cap it acquires from devmgr at startup
 //! via [`devmgr_labels::QUERY_SHUTDOWN_DEVICE`](crate::devmgr_labels::QUERY_SHUTDOWN_DEVICE). Callers that may invoke
-//! shutdown receive a badged SEND on pwrmgr's service endpoint with the
-//! [`pwrmgr_labels::SHUTDOWN_AUTHORITY`](crate::pwrmgr_labels::SHUTDOWN_AUTHORITY) verb bit set.
+//! shutdown receive a SEND on pwrmgr's service endpoint with a client badge
+//! carrying the right [`SHUTDOWN_AUTHORITY`].
 //!
 //! The module also names the correlators of the core-death queue's entries
 //! ([`CORE_DEATH_SVCMGR`], [`CORE_DEATH_MEMMGR`], [`CORE_DEATH_PROCMGR`]),
@@ -20,6 +20,13 @@
 //! reads.
 //!
 //! See `services/pwrmgr/README.md` for the authoritative description.
+
+// Under `rustc-dep-of-std` the crate is `no_core`, so this module, which
+// defines functions, imports the prelude the crate root imports.
+#[cfg(feature = "rustc-dep-of-std")]
+use core::prelude::rust_2024::*;
+
+use crate::badge::{Badge, Kind, Rights};
 
 /// Power off the platform.
 ///
@@ -90,15 +97,34 @@ const _: () = core::assert!(
     (CORE_DEATH_SVCMGR | CORE_DEATH_MEMMGR | CORE_DEATH_PROCMGR) & CORE_DEATH_ADDRESS_SPACE == 0
 );
 
-/// Authority bit in the pwrmgr-service-endpoint badge's high u64
-/// bit. Set on caps minted for consumers permitted to call
-/// [`SHUTDOWN`] and [`REBOOT`]. Without it the handler replies
+/// Right of a client badge on pwrmgr's service endpoint, right 0 of kind 0
+/// (docs/capability-model.md § Kind and rights pattern): the authority to
+/// call [`SHUTDOWN`] and [`REBOOT`]. svcmgr mints it on the recipe's
+/// `pwrmgr.shutdown` entry; without it the handler replies
 /// [`pwrmgr_errors::UNAUTHORIZED`].
-pub const SHUTDOWN_AUTHORITY: u64 = 1u64 << 63;
+pub const SHUTDOWN_AUTHORITY: Rights = Rights::bit::<0>();
+
+/// Every right a client badge on pwrmgr's service endpoint may carry:
+/// [`SHUTDOWN_AUTHORITY`].
+pub const CLIENT_RIGHTS: Rights = SHUTDOWN_AUTHORITY;
+
+/// Whether pwrmgr serves `label` on `badge`: [`SHUTDOWN`] and [`REBOOT`]
+/// on a client badge carrying [`SHUTDOWN_AUTHORITY`]; no other label.
+#[must_use]
+pub const fn served_on(label: u64, badge: u64) -> bool
+{
+    let badge = Badge::from_raw(badge);
+    match label
+    {
+        SHUTDOWN | REBOOT => badge.grants(Kind::CLIENT, SHUTDOWN_AUTHORITY),
+        _ => false,
+    }
+}
 
 #[cfg(test)]
 mod tests
 {
+    use super::*;
     use crate::log_flush::Flush;
 
     // Defect caught: svcmgr's shutdown after a system_critical death ended the
@@ -114,5 +140,34 @@ mod tests
         );
         assert_eq!(super::shutdown_flush(2), None);
         assert_eq!(super::shutdown_flush(u64::MAX), None);
+    }
+
+    // Defect caught: a gate that serves a label on a badge without its right,
+    // on another kind or on the un-badged 0, or refuses one its right admits,
+    // or serves a label the endpoint does not define.
+    #[test]
+    fn the_gate_serves_each_label_on_its_kind_and_right()
+    {
+        let holder = Badge::new(Kind::CLIENT, SHUTDOWN_AUTHORITY, 1)
+            .unwrap()
+            .raw();
+        let other_kind = Badge::new(Kind::new::<1>(), Rights::first::<12>(), 1)
+            .unwrap()
+            .raw();
+        let without = Badge::new(
+            Kind::CLIENT,
+            Rights::from_raw(Rights::first::<12>().raw() & !SHUTDOWN_AUTHORITY.raw()).unwrap(),
+            1,
+        )
+        .unwrap()
+        .raw();
+        for label in 0..=0x40
+        {
+            let gated = label == SHUTDOWN || label == REBOOT;
+            assert_eq!(served_on(label, holder), gated, "label {label}");
+            assert!(!served_on(label, other_kind), "label {label}");
+            assert!(!served_on(label, without), "label {label}");
+            assert!(!served_on(label, 0), "label {label}");
+        }
     }
 }

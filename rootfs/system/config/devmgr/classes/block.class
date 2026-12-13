@@ -1,7 +1,7 @@
 # block: whole-disk block drivers (virtio-blk, nvme).
 #
-# A QUERY_DEVICE reply through the class SEND carries
-# blk_labels::MOUNT_AUTHORITY (bit 63), which gates REGISTER_PARTITION.
+# A QUERY_DEVICE reply through the class SEND carries the drivers' client
+# kind with blk_labels::MOUNT_AUTHORITY, which gates REGISTER_PARTITION.
 # init requests vfsd's block class SEND itself; svcmgr publishes this one
 # seed-only as `devmgr.class.block` for a service that seeds it.
-verbs = 63
+grants = client+mount

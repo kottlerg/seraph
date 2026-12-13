@@ -267,13 +267,12 @@ Only public names resolve. A name whose cap carries authority is published seed-
 `UNKNOWN_NAME`, as an unknown name does: `rootfs.root`, the five `devmgr.*` names (`devmgr.bind` and
 `devmgr.acpi` included), `vfsd.mount`, `vfsd.swap`, `vfsd.sessions`, `memmgr.swap`, `logd.query`,
 `logd.follow`, `logd.control`, `logd.flush`, `logd.sessions`, and each provider name whose badge
-carries a kind or rights bit, a verb bit of `ipc::VERB_BIT_MASK` among them, or whose SEND
-carries `GRANT` (the `:auth` and `:grant` entries, today `pwrmgr.shutdown`, `acpid.power`,
-`swapd.restore`, `sessiond.operator` and `crashd.core`). `vfsd.deny` and `svcmgr.grant` carry no
-authority but are seed-only too: they are svctest's test twins, reached only through svctest's
-recipe. `vfsd.sessions` and `logd.sessions` are SENDs of the session-minter kind of vfsd and logd,
-which serve no label on it; sessiond's and svctest's recipes seed them. Labels on a session minter
-are design intent; not yet implemented.
+carries a kind or rights bit, or whose SEND carries `GRANT` (today `pwrmgr.shutdown`,
+`acpid.power`, `swapd.restore`, `sessiond.operator` and `crashd.core`). `vfsd.deny` and
+`svcmgr.grant` carry no authority but are seed-only too: they are svctest's test twins, reached
+only through svctest's recipe. `vfsd.sessions` and `logd.sessions` are SENDs of the session-minter
+kind of vfsd and logd, which serve no label on it; sessiond's and svctest's recipes seed them.
+Labels on a session minter are design intent; not yet implemented.
 `svcmgr.grant` is a `SEND|GRANT` on svcmgr's own service endpoint under the published `svcmgr`
 badge, through which svctest sends requests that carry caps, which svcmgr deletes. A seed-only name
 reaches a process only through a recipe's `seed = ...` line, which svcmgr resolves itself, so its
@@ -285,7 +284,8 @@ authority stays with the recipes that seed it ([service-definitions.md §
 `:grant` name's seeds move caps to its provider. The public names are `svcmgr`, `timed`, any name
 published through [`PUBLISH_ENDPOINT`](#label-3-publish_endpoint), and, only in an image that
 stages pwrmgr's and acpid's test recipes (an svctest image or a test image), `pwrmgr.deny` and
-`acpid.deny`.
+`acpid.deny`, and only in an image that stages sessiond's test recipe (an svctest or ubench image),
+`sessiond.deny`.
 
 **Request:**
 
@@ -457,8 +457,7 @@ message body, and the IPC kernel requires the GRANT bit on the
 caller's send-cap to transfer caps.
 
 See [Capability Model § Kind and rights
-pattern](../../../docs/capability-model.md#kind-and-rights-pattern) for the rationale. The verb-bit
-authority pattern still gates `pwrmgr_labels::SHUTDOWN_AUTHORITY`.
+pattern](../../../docs/capability-model.md#kind-and-rights-pattern) for the rationale.
 
 ---
 
@@ -562,7 +561,7 @@ policy + budget):
 | Document | Content |
 |---|---|
 | [docs/ipc-design.md](../../../docs/ipc-design.md) | IPC message format, EventQueue semantics |
-| [docs/capability-model.md](../../../docs/capability-model.md) | Kind and rights pattern, verb-bit authority, cap rights |
+| [docs/capability-model.md](../../../docs/capability-model.md) | Kind and rights pattern, cap rights |
 | [service-definitions.md](service-definitions.md) | `.svc` recipe format and reconciliation |
 | [restart-protocol.md](restart-protocol.md) | Restart sequencing, shared spawn primitives |
 

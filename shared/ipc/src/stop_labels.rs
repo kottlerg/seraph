@@ -248,7 +248,7 @@ mod tests
     use crate::{MSG_DATA_WORDS_MAX, stop_labels, svcmgr_labels};
 
     // Defect caught: a stop source that serves its stop labels on a badge of
-    // another kind (a client badge carrying a right, the old verb bit 61), or
+    // another kind (a client badge carrying a right), or
     // refuses svcmgr's stop badge.
     #[test]
     fn only_a_badge_of_the_stop_kind_is_a_stop_badge()

@@ -147,7 +147,7 @@ The library (`src/lib.rs` and its modules) holds everything the driver does with
 its host tests run it against a simulated TPM 2.0 behind a FIFO window and a CRB window
 (`src/sim.rs`): the interface id, both interfaces' transactions, the start-up on
 `TPM_RC_INITIALIZE`, the retried codes, the per-call limit, the bounds, malformed responses, CRB
-buffers outside the window, and the verb-bit gate. The bootloader's host tests cover the `TPM2`
+buffers outside the window, and the right gate. The bootloader's host tests cover the `TPM2`
 table's seed.
 
 `cargo xtask test tpm` (x86-64) boots the default boot set once with QEMU's `tpm-tis` device

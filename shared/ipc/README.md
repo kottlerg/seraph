@@ -12,7 +12,7 @@ error-code modules, the shared policy tables (`sched_policy`, `published_names`,
 `keysym` codes and event packing, the `memmgr_bootstrap`, `device_info_kind`, and
 `procmgr_process_state` constants, the `vfsd_bootstrap` layout of init's round 1 to vfsd, the create
 requests' argv/env header codec (`procmgr_labels::ArgvEnvHeader`), the crate-level limits and masks
-(`VERB_BIT_MASK`, `MAX_PATH_LEN`), the svcmgr name limit and codec (`svcmgr_labels::NAME_MAX`,
+(`MAX_PATH_LEN`), the svcmgr name limit and codec (`svcmgr_labels::NAME_MAX`,
 `pack_name`, `unpack_name`), reply-shape decoders (today `memmgr_grant_layout`), the driver-side
 `DMA_MAP` and `DMA_UNMAP` calls (`dma_map`, `dma_unmap`), and the log record codec (`log_record`:
 the `STREAM_RECORD` payload's encoder `RecordWriter`, decoder `Record`, limits, and key alphabet;

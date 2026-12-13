@@ -45,8 +45,8 @@ the core from the snapshot to `/crash` as it writes a crash core. A process that
 on the core path gets none.
 
 svcmgr starts crashd from `rootfs/system/config/svcmgr/services/crashd.svc`, which sets
-`debug_authority = yes`, `provides = crashd.core:grant`, which no shipped recipe seeds,
-`seed = logd.flush`, and
+`debug_authority = yes`, `provides = crashd.core:client+live-core:grant`, which no shipped
+recipe seeds, `seed = logd.flush`, and
 `reserve = yes`, which creates it inside memmgr's system reserve
 ([`.svc` Service Definitions](../svcmgr/docs/service-definitions.md)).
 Whether a system reports crashes is a staging decision: an image without the recipe has no crash

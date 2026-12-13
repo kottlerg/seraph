@@ -10,8 +10,9 @@
 # `stop_source = program` makes svcmgr create sessiond contained and list it
 # to a stop-authority holder (oomd) with a stop-badged SEND on its endpoint:
 # sessiond lists each started session and the jobs of its leader, and stops
-# one by its key. The one provided name is `:grant`, the operator authority,
-# which is not of the stop kind: its seeders hold it with GRANT, since an
+# one by its key. The one provided name is the client kind carrying the
+# operator right, which is not of the stop kind, with `:grant`: its seeders
+# hold it with GRANT, since an
 # interface hands sessiond the caps of each session (its end queue, the
 # relay, the stdio rings), which sessiond checks before it keeps any.
 #
@@ -37,6 +38,6 @@ restart     = on_failure
 critical    = no
 namespace   = universal
 seed        = vfsd.sessions logd.sessions
-provides    = sessiond.operator:grant
+provides    = sessiond.operator:client+operator:grant
 stop_source = program
 reserve     = yes

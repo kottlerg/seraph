@@ -5,7 +5,7 @@
 
 //! The fuzz target of svcmgr's recipe and class-file parsers
 //! (`services/svcmgr/svc-defs`): its property `svcmgr_defs_holds` over inputs
-//! read as a recipe, a class file, `provides` entries and `verbs` values.
+//! read as a recipe, a class file, `provides` entries and `grants` values.
 
 #[cfg(fuzzing)]
 fn main()
@@ -15,7 +15,7 @@ fn main()
         inputs: Some("services/svcmgr/svc-defs/fuzz/svcmgr-defs"),
         // The longest shipped recipe, svctest's, is about 8 KiB of comments
         // and keys; 2 KiB holds every key of a recipe with its comments cut,
-        // and many entries and `verbs` lines.
+        // and many entries and `grants` lines.
         max_len: 2048,
         property: svcmgr_defs::property::svcmgr_defs_holds,
     })

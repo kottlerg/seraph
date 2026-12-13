@@ -14,6 +14,13 @@
 //! The handler checks the label first, then the badge, then the version,
 //! then the argument.
 
+// Under `rustc-dep-of-std` the crate is `no_core`, so this module, which
+// defines functions, imports the prelude the crate root imports.
+#[cfg(feature = "rustc-dep-of-std")]
+use core::prelude::rust_2024::*;
+
+use crate::badge::{Badge, Kind, Rights};
+
 /// Enter a sleep state: write `SLP_TYP` and then `SLP_TYP | SLP_EN` to
 /// `PM1a_CNT`, the `SLP_TYP` read from the state's `\_Sx_` package,
 /// after `\_PTS` of the state when the tables define it and after
@@ -173,15 +180,63 @@ pub const fn sleep_control_value(slp_typ: u16) -> u8
 /// (`PWRBTN_STS`).
 pub const EVENT_POWER_BUTTON: u64 = 1;
 
-/// Authority bit in the acpid-service-endpoint badge's high u64 bit, set
-/// on `acpid.power`. Without it [`SLEEP`], [`QUERY_SLEEP`], [`RESET`] and
-/// [`WAIT_EVENT`] reply [`super::acpid_errors::UNAUTHORIZED`].
-pub const POWER_AUTHORITY: u64 = 1u64 << 63;
+/// Right of a client badge on acpid's service endpoint, right 0 of kind 0
+/// (docs/capability-model.md § Kind and rights pattern), which svcmgr mints
+/// on the recipe's `acpid.power` entry. Without it [`SLEEP`],
+/// [`QUERY_SLEEP`], [`RESET`] and [`WAIT_EVENT`] reply
+/// [`super::acpid_errors::UNAUTHORIZED`].
+pub const POWER_AUTHORITY: Rights = Rights::bit::<0>();
+
+/// Every right a client badge on acpid's service endpoint may carry:
+/// [`POWER_AUTHORITY`].
+pub const CLIENT_RIGHTS: Rights = POWER_AUTHORITY;
+
+/// Whether acpid serves `label` on `badge`: [`SLEEP`], [`RESET`],
+/// [`WAIT_EVENT`] and [`QUERY_SLEEP`] on a client badge carrying
+/// [`POWER_AUTHORITY`]; no other label.
+#[must_use]
+pub const fn served_on(label: u64, badge: u64) -> bool
+{
+    let badge = Badge::from_raw(badge);
+    match label
+    {
+        SLEEP | RESET | WAIT_EVENT | QUERY_SLEEP => badge.grants(Kind::CLIENT, POWER_AUTHORITY),
+        _ => false,
+    }
+}
 
 #[cfg(test)]
 mod tests
 {
     use super::*;
+
+    // Defect caught: a gate that serves a label on a badge without its right,
+    // on another kind or on the un-badged 0, or refuses one its right admits,
+    // or serves a label the endpoint does not define.
+    #[test]
+    fn the_gate_serves_each_label_on_its_kind_and_right()
+    {
+        let holder = Badge::new(Kind::CLIENT, POWER_AUTHORITY, 1).unwrap().raw();
+        let other_kind = Badge::new(Kind::new::<1>(), Rights::first::<12>(), 1)
+            .unwrap()
+            .raw();
+        let without = Badge::new(
+            Kind::CLIENT,
+            Rights::from_raw(Rights::first::<12>().raw() & !POWER_AUTHORITY.raw()).unwrap(),
+            1,
+        )
+        .unwrap()
+        .raw();
+        for label in 0..=0x40
+        {
+            let gated =
+                label == SLEEP || label == RESET || label == WAIT_EVENT || label == QUERY_SLEEP;
+            assert_eq!(served_on(label, holder), gated, "label {label}");
+            assert!(!served_on(label, other_kind), "label {label}");
+            assert!(!served_on(label, without), "label {label}");
+            assert!(!served_on(label, 0), "label {label}");
+        }
+    }
 
     // Defect caught: a write that loses SCI_EN or another bit, keeps a stale
     // SLP_TYP or SLP_EN, or lets an oversized type spill out of its field.

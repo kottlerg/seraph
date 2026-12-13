@@ -21,7 +21,7 @@ framebuffer/
 ├── Cargo.toml
 ├── README.md
 └── src/
-    ├── authority.rs             # WRITE_AUTHORITY verb-bit gate (host-tested)
+    ├── authority.rs             # WRITE_AUTHORITY right gate (host-tested)
     ├── lib.rs                   # Library root exposing authority and render (host-tested)
     ├── main.rs                  # Driver entry, bootstrap, write service loop
     ├── render.rs                # FramebufferWriter (geometry checks, cursor, glyph blit, scroll)
@@ -60,7 +60,7 @@ is a device, not a service. Devmgr answers
 `devmgr_labels::QUERY_DEVICE` by minting a
 `fb_labels::WRITE_AUTHORITY`-badged `SEND_GRANT` cap on the driver's
 service endpoint. The caller sends it on the `framebuffer` class SEND, whose
-badge carries the `WRITE` verb. Both labels below
+badge carries the `WRITE` right. Both labels below
 are gated by `WRITE_AUTHORITY`: a request whose badge lacks it is answered
 `UNAUTHORIZED` and has no effect.
 

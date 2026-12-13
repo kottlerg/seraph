@@ -95,7 +95,8 @@ const CLASSES_DIR: &str = "system/config/devmgr/classes";
 const SVCTEST_RECIPE: &str = "svctest.svc";
 /// ubench's recipe's file name.
 const UBENCH_RECIPE: &str = "ubench.svc";
-/// sessiond's recipe's file name, the default's and the svctest one's.
+/// sessiond's recipe's file name, the default's and the svctest one's, which
+/// alone publishes `sessiond.deny`.
 const SESSIOND_RECIPE: &str = "sessiond.svc";
 /// oomd's recipe's file name, the default's and the svctest one's.
 const OOMD_RECIPE: &str = "oomd.svc";
@@ -893,61 +894,79 @@ mod tests
         .unwrap();
         assert!(tests.join(UBENCH_RECIPE).is_file());
 
-        // Each differs from its default in the one line that makes it the
+        // Each differs from its default in the lines that make it the
         // services layer's: crashd's names crashme for core dumps and holds a
         // fault for a shorter stall, oomd's acts after a shorter cooldown,
         // sessiond's leads sessions with the leader fixture, logdisk's keeps
-        // smaller files, pwrmgr's and acpid's publish their no-authority twins.
-        for (name, default_line, test_line) in [
+        // smaller files, sessiond's, pwrmgr's and acpid's publish their
+        // no-right twins.
+        for (name, swaps) in [
             (
                 CRASHD_RECIPE,
-                "env = CORE_DUMP=no CRASHD_OOM_STALL_MS=10000",
-                "env = CORE_DUMP=crashme CRASHD_OOM_STALL_MS=5000",
+                &[(
+                    "env = CORE_DUMP=no CRASHD_OOM_STALL_MS=10000",
+                    "env = CORE_DUMP=crashme CRASHD_OOM_STALL_MS=5000",
+                )][..],
             ),
             (
                 OOMD_RECIPE,
-                "env = OOMD_GRACE_MS=2000 OOMD_COOLDOWN_MS=5000 OOMD_STOP=yes",
-                "env = OOMD_GRACE_MS=2000 OOMD_COOLDOWN_MS=1000 OOMD_STOP=yes",
+                &[(
+                    "env = OOMD_GRACE_MS=2000 OOMD_COOLDOWN_MS=5000 OOMD_STOP=yes",
+                    "env = OOMD_GRACE_MS=2000 OOMD_COOLDOWN_MS=1000 OOMD_STOP=yes",
+                )],
             ),
             (
                 SESSIOND_RECIPE,
-                "argv = sessiond /programs/shell",
-                "argv = sessiond /system/tests/fixtures/programs/leader",
+                &[
+                    (
+                        "argv = sessiond /programs/shell",
+                        "argv = sessiond /system/tests/fixtures/programs/leader",
+                    ),
+                    (
+                        "provides = sessiond.operator:client+operator:grant",
+                        "provides = sessiond.operator:client+operator:grant sessiond.deny:client",
+                    ),
+                ],
             ),
             (
                 LOGDISK_RECIPE,
-                "env = LOGDISK_FILES=4 LOGDISK_FILE_BYTES=1048576",
-                "env = LOGDISK_FILES=64 LOGDISK_FILE_BYTES=32768",
+                &[(
+                    "env = LOGDISK_FILES=4 LOGDISK_FILE_BYTES=1048576",
+                    "env = LOGDISK_FILES=64 LOGDISK_FILE_BYTES=32768",
+                )],
             ),
             (
                 PWRMGR_RECIPE,
-                "provides = pwrmgr.shutdown:auth",
-                "provides = pwrmgr.shutdown:auth pwrmgr.deny:deny",
+                &[(
+                    "provides = pwrmgr.shutdown:client+shutdown",
+                    "provides = pwrmgr.shutdown:client+shutdown pwrmgr.deny:client",
+                )],
             ),
             (
                 ACPID_RECIPE,
-                "provides = acpid.power:auth",
-                "provides = acpid.power:auth acpid.deny:deny",
+                &[(
+                    "provides = acpid.power:client+power",
+                    "provides = acpid.power:client+power acpid.deny:client",
+                )],
             ),
         ]
         {
             let default = settings(SERVICES_DIR, name);
             let test = settings(TESTS_DIR, name);
-            assert!(
-                default.iter().any(|l| l == default_line),
-                "{name}: {default:?}"
-            );
+            for (default_line, _) in swaps
+            {
+                assert!(
+                    default.iter().any(|l| l == default_line),
+                    "{name}: {default:?}"
+                );
+            }
             let swapped: Vec<String> = default
                 .iter()
                 .map(|l| {
-                    if l == default_line
-                    {
-                        test_line.to_owned()
-                    }
-                    else
-                    {
-                        l.clone()
-                    }
+                    swaps
+                        .iter()
+                        .find(|(default_line, _)| l == default_line)
+                        .map_or_else(|| l.clone(), |(_, test_line)| (*test_line).to_owned())
                 })
                 .collect();
             assert_eq!(test, swapped, "{name}");

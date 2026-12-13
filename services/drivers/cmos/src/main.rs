@@ -174,21 +174,15 @@ fn handle_request(msg: &IpcMessage, century_reg: Option<u8>, out: &mut Reply)
 {
     let reply = match msg.label
     {
-        rtc_labels::RTC_GET_EPOCH_TIME =>
+        rtc_labels::RTC_GET_EPOCH_TIME if !rtc_labels::served_on(msg.label, msg.badge) =>
         {
-            if msg.badge & rtc_labels::READ_AUTHORITY == 0
-            {
-                IpcMessage::new(rtc_errors::UNAUTHORIZED)
-            }
-            else
-            {
-                match snapshot_cmos(century_reg).and_then(epoch_us)
-                {
-                    Some(us) => IpcMessage::builder(rtc_errors::SUCCESS).word(0, us).build(),
-                    None => IpcMessage::new(rtc_errors::READ_FAILED),
-                }
-            }
+            IpcMessage::new(rtc_errors::UNAUTHORIZED)
         }
+        rtc_labels::RTC_GET_EPOCH_TIME => match snapshot_cmos(century_reg).and_then(epoch_us)
+        {
+            Some(us) => IpcMessage::builder(rtc_errors::SUCCESS).word(0, us).build(),
+            None => IpcMessage::new(rtc_errors::READ_FAILED),
+        },
         _ => IpcMessage::new(rtc_errors::UNKNOWN_OPCODE),
     };
     out.set(reply);

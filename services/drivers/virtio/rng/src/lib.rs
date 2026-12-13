@@ -6,23 +6,23 @@
 //! Host-testable logic of the `VirtIO` entropy driver.
 //!
 //! The driver binary (`main.rs`) owns the device, the request virtqueue, and
-//! the IPC loop. This library holds the service endpoint's verb-bit gate,
-//! [`hwrng_protocol::READ`] gated on [`hwrng_protocol::READ_AUTHORITY`] in
-//! the caller's badge, and the length arithmetic of a read: how much of the
+//! the IPC loop. This library holds the service endpoint's gate,
+//! [`hwrng_protocol::READ`] served on a client badge carrying
+//! [`hwrng_protocol::READ_AUTHORITY`] ([`hwrng_protocol::served_on`]), and the length arithmetic of a read: how much of the
 //! request buffer the driver posts, and how many bytes of a completion it
 //! hands the caller, given a length the device wrote and so does not vouch
 //! for.
 
-use hwrng_protocol::{MAX_READ_BYTES, READ, READ_AUTHORITY};
+use hwrng_protocol::{MAX_READ_BYTES, READ};
 
 /// Whether a request with label `label` from a caller badged `badge` may be
-/// served: `false` when `label` is [`READ`] and `badge` lacks
-/// [`READ_AUTHORITY`]. Unknown labels carry no gate and are answered
+/// served: `false` when `label` is [`READ`] and `badge` is no client badge
+/// carrying [`hwrng_protocol::READ_AUTHORITY`]. Unknown labels carry no gate and are answered
 /// `UNKNOWN_OPCODE`.
 #[must_use]
 pub fn authorized(label: u64, badge: u64) -> bool
 {
-    label != READ || badge & READ_AUTHORITY != 0
+    label != READ || hwrng_protocol::served_on(label, badge)
 }
 
 /// The length of the device-writable buffer the driver posts for a read of
@@ -51,13 +51,24 @@ mod tests
 {
     use super::*;
 
+    // Defect caught: a read served on a badge without the read right or on
+    // another kind.
     #[test]
     fn read_is_refused_without_read_authority()
     {
-        // A badge carrying some other bit is no substitute for the verb bit.
+        use hwrng_protocol::READ_AUTHORITY;
+        use ipc::badge::{Badge, Kind, Rights};
+        let holder = Badge::new(Kind::CLIENT, READ_AUTHORITY, 0).unwrap().raw();
+        let other_right = Badge::new(Kind::CLIENT, Rights::bit::<1>(), 0)
+            .unwrap()
+            .raw();
+        let other_kind = Badge::new(Kind::new::<1>(), READ_AUTHORITY, 0)
+            .unwrap()
+            .raw();
         assert!(!authorized(READ, 0));
-        assert!(!authorized(READ, 1u64 << 62));
-        assert!(authorized(READ, READ_AUTHORITY));
+        assert!(!authorized(READ, other_right));
+        assert!(!authorized(READ, other_kind));
+        assert!(authorized(READ, holder));
     }
 
     #[test]

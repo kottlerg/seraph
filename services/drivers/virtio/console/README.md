@@ -14,7 +14,7 @@ virtio/console/
 ├── Cargo.toml
 ├── README.md
 └── src/
-    ├── lib.rs                 # Serial-protocol verb-bit gate, received-byte queue (host-tested)
+    ├── lib.rs                 # Serial-protocol right gate, received-byte queue (host-tested)
     └── main.rs                # Driver entry, PCI bring-up, queues, interrupt service, IPC loop
 ```
 
@@ -59,7 +59,7 @@ intent; not yet implemented.
 
 ## Messages
 
-The three operations of the serial protocol, with the labels, wire shapes, and verb-bit gates
+The three operations of the serial protocol, with the labels, wire shapes, and right gates
 [services/drivers/serial/README.md](../../serial/README.md) § Messages specifies:
 
 - `SERIAL_WRITE_BYTES` sends the bytes through the transmit queue and replies once the device

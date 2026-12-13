@@ -41,7 +41,8 @@ pub enum Request
 /// # Errors
 ///
 /// The `acpid_errors` code to reply: `UNKNOWN_OPCODE`, `UNAUTHORIZED` for
-/// a badge without `POWER_AUTHORITY`, `LABEL_VERSION_MISMATCH`, or
+/// a badge that is no client badge carrying `POWER_AUTHORITY`
+/// (`acpid_labels::served_on`), `LABEL_VERSION_MISMATCH`, or
 /// `INVALID_REQUEST` for a sleep state other than S5 (`SLEEP` and
 /// `QUERY_SLEEP`) or an end other than `END_ORDERLY` and `END_ABRUPT`
 /// (`SLEEP` and `RESET`).
@@ -54,7 +55,7 @@ pub fn decode(label: u64, badge: u64, version: u64, arg: u64, end: u64) -> Resul
     {
         return Err(acpid_errors::UNKNOWN_OPCODE);
     }
-    if badge & acpid_labels::POWER_AUTHORITY == 0
+    if !acpid_labels::served_on(label, badge)
     {
         return Err(acpid_errors::UNAUTHORIZED);
     }
@@ -217,6 +218,17 @@ mod tests
     use super::*;
     use crate::sim::{self, Sim, name, package};
 
+    /// The badge of `acpid.power`: a client badge carrying the power right.
+    fn power_badge() -> u64
+    {
+        ipc::badge::Badge::with_identity_bits(
+            ipc::badge::Kind::CLIENT,
+            acpid_labels::POWER_AUTHORITY,
+            1,
+        )
+        .raw()
+    }
+
     /// `ZeroOp`, an integer element.
     const ZERO: u8 = 0x00;
     /// `OneOp`.
@@ -246,7 +258,7 @@ mod tests
     #[test]
     fn decode_checks_the_opcode_then_the_authority_then_the_version_then_the_state()
     {
-        let auth = acpid_labels::POWER_AUTHORITY;
+        let auth = power_badge();
         let v = u64::from(ipc::ACPID_LABELS_VERSION);
         let s5 = acpid_labels::STATE_S5;
         let abrupt = acpid_labels::END_ABRUPT;
@@ -274,9 +286,20 @@ mod tests
             decode(acpid_labels::WAIT_EVENT, auth, v + 1, 0, abrupt),
             Err(acpid_errors::LABEL_VERSION_MISMATCH)
         );
-        // The deny twin's badge, 1, carries no verb bit.
+        // The deny twin's badge, 1, carries no right; the power right on
+        // another kind is no client badge's.
         assert_eq!(
             decode(acpid_labels::SLEEP, 1, v + 1, 3, abrupt),
+            Err(acpid_errors::UNAUTHORIZED)
+        );
+        let other_kind = ipc::badge::Badge::with_identity_bits(
+            ipc::badge::Kind::new::<1>(),
+            acpid_labels::POWER_AUTHORITY,
+            1,
+        )
+        .raw();
+        assert_eq!(
+            decode(acpid_labels::SLEEP, other_kind, v, s5, abrupt),
             Err(acpid_errors::UNAUTHORIZED)
         );
         assert_eq!(
@@ -323,7 +346,7 @@ mod tests
     #[test]
     fn decode_reads_the_end_of_sleep_and_reset_and_refuses_another()
     {
-        let auth = acpid_labels::POWER_AUTHORITY;
+        let auth = power_badge();
         let v = u64::from(ipc::ACPID_LABELS_VERSION);
         let s5 = acpid_labels::STATE_S5;
         let orderly = acpid_labels::END_ORDERLY;

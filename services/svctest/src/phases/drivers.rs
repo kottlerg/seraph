@@ -3,15 +3,14 @@
 
 // services/svctest/src/phases/drivers.rs
 
-//! Device-driver verb-bit gates: the serial, virtio-input, framebuffer, and
-//! virtio-rng drivers refuse a label whose verb bit the caller's badge lacks.
+//! Device-driver gates: the serial, virtio-input, framebuffer, and virtio-rng
+//! drivers refuse a label whose right the caller's client badge lacks.
 //!
-//! devmgr mints a client SEND on these endpoints with the verb bits of the
-//! class SEND it is asked through, and a holder cannot strip a bit from a
-//! badged cap, so the phase takes its no-authority SENDs through the
-//! test-only `devmgr.class.serial-deny`, `input-deny`, `framebuffer-deny`,
-//! and `hwrng-deny` class SENDs, whose verb mask holds only bit 58, which
-//! none of these drivers checks. Every gated label sent on such a SEND must
+//! devmgr mints a client SEND on these endpoints with the rights of the class
+//! SEND it is asked through, and a holder cannot strip a right from a badged
+//! cap, so the phase takes its right-less SENDs through the test-only
+//! `devmgr.class.serial-deny`, `input-deny`, `framebuffer-deny`, and
+//! `hwrng-deny` class SENDs, which grant the client kind with no right. Every gated label sent on such a SEND must
 //! reply the driver's `UNAUTHORIZED` at once, without blocking for input or
 //! consuming a byte. The serial, input, and entropy drivers are part of every
 //! boot's device set; the framebuffer case skips on a headless boot (CI's debug
@@ -56,8 +55,8 @@ pub fn phases() -> &'static [Phase]
 {
     &[
         Phase {
-            name: "drivers_verb_bit_deny",
-            run: verb_bit_deny_phase,
+            name: "drivers_right_deny",
+            run: right_deny_phase,
         },
         Phase {
             name: "drivers_stray_cap_flood",
@@ -84,17 +83,17 @@ pub fn phases() -> &'static [Phase]
 /// wait. Shared with the devmgr phases.
 pub(crate) const DEVICE_WAIT_MS: u64 = 5_000;
 
-/// `msg` sent on the no-authority `cap` replies `unauthorized` and carries
+/// `msg` sent on the right-less `cap` replies `unauthorized` and carries
 /// no cap.
 fn assert_denied(cap: u64, msg: &ipc::IpcMessage, unauthorized: u64, what: &str)
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
     // SAFETY: ipc_buf is the kernel-registered IPC buffer page.
     let reply = unsafe { ipc::ipc_call(cap, msg, ipc_buf) }
-        .unwrap_or_else(|_| panic!("{what} on a no-authority SEND: ipc_call failed"));
+        .unwrap_or_else(|_| panic!("{what} on a right-less SEND: ipc_call failed"));
     assert_eq!(
         reply.label, unauthorized,
-        "{what} without its verb bit must reply UNAUTHORIZED (got {:#x})",
+        "{what} without its right must reply UNAUTHORIZED (got {:#x})",
         reply.label
     );
     assert!(reply.caps().is_empty(), "{what} deny must carry no cap");
@@ -115,7 +114,7 @@ fn hwrng_denied(deny_class: u64)
     let _ = syscall::cap_delete(hwrng);
 }
 
-fn verb_bit_deny_phase(caps: &Caps)
+fn right_deny_phase(caps: &Caps)
 {
     use crate::phases::devmgr::TEST_DEVICES_HINT;
 
@@ -286,7 +285,7 @@ const RTC_CASES: [StrayCapCase; 2] = [
     },
 ];
 
-/// The framebuffer driver's case, through a SEND without its verb bits: the
+/// The framebuffer driver's case, through a SEND without its right: the
 /// driver refuses the badge before it reads the label, so a write that
 /// would draw stands for every label.
 const FRAMEBUFFER_CASE: StrayCapCase = StrayCapCase {
@@ -307,7 +306,7 @@ const INPUT_CASE: StrayCapCase = StrayCapCase {
 };
 
 /// The SEND on the first live driver of the class whose class SEND is
-/// `class_send` (`ipc::first_device`), carrying that class SEND's verb bits,
+/// `class_send` (`ipc::first_device`), carrying that class SEND's rights,
 /// or `None` when devmgr reports `NO_DEVICE`: at once with no `wait_ms`, or
 /// once a `WATCH_CLASS` wait of `wait_ms` milliseconds ends with no driver
 /// (`ipc::await_device`).

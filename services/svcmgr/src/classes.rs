@@ -70,7 +70,7 @@ pub fn configure(
     let Ok(minter) = syscall::cap_derive_badge(
         devmgr_registry,
         syscall::RIGHTS_EP_SEND,
-        ipc::devmgr_labels::CLASS_AUTHORITY,
+        ipc::devmgr_labels::authority_badge(ipc::devmgr_labels::CLASS_AUTHORITY),
     )
     else
     {
@@ -163,7 +163,7 @@ fn configure_one(
     };
     // SAFETY: `ipc_buf` is svcmgr's registered IPC buffer.
     let send =
-        match unsafe { ipc::mint_class_send(minter, def.name.as_bytes(), def.verbs, ipc_buf) }
+        match unsafe { ipc::mint_class_send(minter, def.name.as_bytes(), def.rights, ipc_buf) }
         {
             Ok(send) => send,
             Err(e) =>

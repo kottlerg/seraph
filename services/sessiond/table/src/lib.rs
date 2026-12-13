@@ -14,8 +14,8 @@
 //! of about 2^-31. sessiond keeps its sessions and
 //! its interfaces in one each, sized at build time, so no table operation
 //! allocates. [`Key`] tells the two kinds of candidate key sessiond lists
-//! apart: a session's carries [`SESSION_KEY_BIT`], a verb bit no procmgr
-//! process badge carries, and a job's is the job's process badge. [`Page`]
+//! apart: a session's carries [`SESSION_KEY_BIT`], a bit above the identity
+//! field that no procmgr process badge carries, and a job's is the job's process badge. [`Page`]
 //! places the entries of a `LIST_CANDIDATES` walk on the page a cursor asks
 //! for. [`session_name`] is the name a session is listed under. Nothing here
 //! makes a syscall.

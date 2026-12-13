@@ -775,8 +775,9 @@ procmgr reaps once both its threads have exited after init's
 [process-lifecycle.md § Init reap](process-lifecycle.md#init-reap)), plus
 procmgr, svcmgr, devmgr, and vfsd, which hold un-badged sources on other servers'
 endpoints for the system's lifetime to mint per-client badges: devmgr on the
-driver service endpoints it creates, from which it mints the verb-bit query caps,
-and vfsd on the fs-driver endpoint it keeps for each terminal mount until its unmount.
+driver service endpoints it creates, from which it mints the client SENDs its
+`QUERY_DEVICE` replies carry, and vfsd on the fs-driver endpoint it keeps for each
+terminal mount until its unmount.
 sessiond and vfsd are trusted minters of per-session endpoints (§ Per-session endpoint
 pattern; design intent, not yet implemented): sessiond holds the original of each
 server session's declared endpoints and of each session's vfsd and logd endpoints for the
@@ -790,63 +791,29 @@ chain that would produce the well-known constant can produce any other u64.
 Security comes from controlling *who holds an un-badged cap*, not from secrecy
 of the badge bits.
 
-### Verb-bit authority pattern
-
-Endpoints that serve a mix of unprivileged and privileged labels gate
-the privileged labels on a verb-bit in the caller's badge, rather than
-splitting across separate endpoints. By convention the high bit
-(`1u64 << 63`) is the first verb-bit. The set-once badge rules above
-mean only the server and its trusted minters can set
-the verb-bit; a holder of an unprivileged cap cannot re-derive an
-authority cap. The server's dispatcher checks
-`msg.badge & VERB_BIT != 0` before servicing the privileged label and
-replies `UNAUTHORIZED` otherwise. The verb-bits in use are bits 58 through 63
-(`ipc::VERB_BIT_MASK`). On an endpoint that gates labels this way, a
-minter that hands out badges carrying other information keeps them clear:
-procmgr's random per-process badge, stamped on the child's svcmgr registry and
-log SENDs, is a kind 0 badge with no rights over 48 bits of identity (§ Kind and
-rights pattern), so it sets none of them. An
-un-badged SEND on such an endpoint stays with the server and its trusted
-minters, since its holder could badge it with any verb-bit. svcmgr's `QUERY_ENDPOINT` answers every
-process, so a queryable verb-bit cap would be ambient: a verb-bit cap
-svcmgr publishes itself (its well-known names and each provider's
-`provides` names) is seed-only, reaching only the recipes that seed it,
-and a name published through `PUBLISH_ENDPOINT` is always public, so an
-external publisher MUST NOT publish a verb-bit cap there
-([services/svcmgr/docs/ipc-interface.md](../services/svcmgr/docs/ipc-interface.md)
-§ Label 3 and § Label 4).
-
-§ Kind and rights pattern below replaces this pattern. procmgr's main and crash
-endpoints, memmgr's, svcmgr's, logd's master and vfsd's service endpoints, and
-every stop source's stop check gate their labels on it; on every other endpoint
-this section's pattern still holds, and the move to the kind and rights pattern
-is design intent; not yet implemented.
-
 ### Kind and rights pattern
 
-Implementation status: implemented for procmgr's main endpoint, procmgr's crash
-endpoint, memmgr, svcmgr, logd's master endpoint, vfsd's service endpoint, and
-the stop kind on every stop source's endpoint, which mint and decode their
-badges through the badge type `ipc::badge::Badge`
-([procmgr IPC Interface](../services/procmgr/docs/ipc-interface.md) § Messages;
-[memmgr IPC Interface](../services/memmgr/docs/ipc-interface.md) § Badge
-Discipline; [svcmgr IPC Interface](../services/svcmgr/docs/ipc-interface.md)
+Implementation status: implemented for every endpoint this section names, each
+of which mints and decodes its badges through the badge type
+`ipc::badge::Badge` ([procmgr IPC Interface](../services/procmgr/docs/ipc-interface.md)
+§ Messages; [memmgr IPC Interface](../services/memmgr/docs/ipc-interface.md)
+§ Badge Discipline; [svcmgr IPC Interface](../services/svcmgr/docs/ipc-interface.md)
 § Badge discipline; [logd IPC Interface](../services/logd/docs/ipc-interface.md)
 § Endpoint; [vfsd IPC Interface](../services/vfsd/docs/vfs-ipc-interface.md)
-§ Service endpoint badges). procmgr's launcher, job-control, view-installer,
-session-creator and job-root kinds, the labels on logd's and vfsd's
-session-minter kinds, and sessiond's operator right as a right of kind 0 are
-design intent; not yet implemented. Every other endpoint this section names is
-design intent; not yet implemented: it gates its labels as § Verb-bit authority
-pattern says.
+§ Service endpoint badges; [devmgr Responsibilities](../services/devmgr/docs/responsibilities.md)
+§ Responsibilities). procmgr's launcher, job-control, view-installer,
+session-creator and job-root kinds, and the labels on logd's and vfsd's
+session-minter kinds, are design intent; not yet implemented.
 
-Every endpoint that gates labels on its callers' badges reads a badge as three
+An endpoint that serves a mix of unprivileged and privileged labels gates the
+privileged labels on its callers' badges rather than splitting them across
+separate endpoints. Every endpoint that gates labels on its callers' badges reads a badge as three
 fields:
 
 | Bits | Field | Width | Meaning |
 |---|---|---|---|
 | 0..=47 | identity | 48 bits | What the badge names on its endpoint: a process, a node, an object, a region, a binding |
-| 48..=59 | rights | 12 bits | The verbs the badge's holder may call, each a bit whose meaning is its kind's |
+| 48..=59 | rights | 12 bits | The labels the badge's holder may call, each right a bit whose meaning is its kind's |
 | 60..=63 | kind | 4 bits | What the badge is on its endpoint, and so what its identity names and its rights mean |
 
 - Kind 0 is a plain client badge: a client's own SEND on the endpoint, its
@@ -857,14 +824,25 @@ fields:
   (a handle, a token, a binding, a class slot, a region). A holder whose
   authority names nothing beyond itself carries that authority as rights of
   kind 0, not as a kind of its own.
-- Rights are the verbs within a kind. A server serves a label only on a badge
+- Rights are the labels within a kind. A server serves a label only on a badge
   of the label's kind carrying the label's rights (`Badge::grants`), and
   replies `UNAUTHORIZED` otherwise.
 - Only the server and its trusted minters mint a badge of a kind other than
-  0, or one carrying rights. The set-once rule and the un-badged-source rule
-  above are unchanged: an un-badged SEND on a verb-gated endpoint stays with
-  the server and its trusted minters, since its holder could badge it with any
-  kind and rights.
+  0, or one carrying rights: the set-once rule above means a holder of a
+  badged cap cannot re-derive one. An un-badged SEND on a gated endpoint stays
+  with the server and its trusted minters, since its holder could badge it
+  with any kind and rights. A minter that hands out badges carrying other
+  information keeps the kind and the rights clear: procmgr's random
+  per-process badge, stamped on the child's svcmgr registry and log SENDs, is
+  a kind 0 badge with no rights over 48 bits of identity.
+- svcmgr's `QUERY_ENDPOINT` answers every process, so a queryable SEND whose
+  badge carries a kind other than 0 or a right would be ambient: such a SEND
+  svcmgr publishes itself (its well-known names and each provider's
+  `provides` names) is seed-only, reaching only the recipes that seed it, and
+  a name published through `PUBLISH_ENDPOINT` is always public, so an
+  external publisher MUST NOT publish such a SEND there
+  ([services/svcmgr/docs/ipc-interface.md](../services/svcmgr/docs/ipc-interface.md)
+  § Label 3 and § Label 4).
 - The stop kind takes one code on svcmgr's endpoint and on every stop source's
   endpoint.
 - A field value past its width is refused where it is built: a kind or rights
@@ -886,15 +864,16 @@ number of rights it defines:
 | stopsrc (a stop source) | client (0); stop (0) | 2 | 0 |
 | logd master | client (4: query, flush, control, follow); session minter (0) | 2 | 4 |
 | vfsd | client (3: mount, seed, swap); session minter (0) | 2 | 3 |
-| devmgr registry | client (6: its verbs); class (2: the rights its class grants on the driver endpoint); device (0) | 3 | 6 |
+| devmgr registry | client (6: registry query, drivers directory, shutdown device, bind, class, ACPI); class (2: the rights its class grants on the driver endpoint); device (0) | 3 | 6 |
 | virtio-blk, and svctest's ramdisk | client, a partition or the whole disk (1: mount); region (0) | 2 | 1 |
-| pwrmgr, acpid, crashd, framebuffer, input, rtc, hwrng | client (1) | 1 | 1 |
+| pwrmgr, acpid, crashd, swapd, framebuffer, input, rtc, hwrng | client (1) | 1 | 1 |
 | serial | client (2: write, read) | 1 | 2 |
 
 The widths hold the largest of each with room: 8 kinds of 16, and 11 rights of
 12. A badge whose meaning its endpoint fixes is a kind 0 badge with a reserved
 nonzero identity: logd's identities 1 to 4, vfsd's `DENY_BADGE` and svcmgr's
-`PUBLISHED_SEND_BADGE`; virtio-blk's sweeper holds a region badge of a reserved
+`PUBLISHED_SEND_BADGE`; swapd admits its right over identity 0 alone
+(`REDIRECT_BADGE`); virtio-blk's sweeper holds a region badge of a reserved
 region identity. procmgr's hold-release authority is the release token kind. A
 name a provider publishes through svcmgr's `provides` selects a kind on the
 provider's endpoint and needs no row of its own. `ENDPOINT_KINDS` in

@@ -319,8 +319,10 @@ impl Session
 /// sessiond's gates, a session's life through the relay, and the list and
 /// stop of its candidates through svcmgr's stop authority.
 ///
-/// - The operator labels through sessiond's stop SEND, and the stop labels
-///   through the operator SEND, reply `UNAUTHORIZED`.
+/// - The operator labels through sessiond's stop SEND (another kind) and
+///   through the public `sessiond.deny` (the client kind without
+///   `OPERATOR_AUTHORITY`), and the stop labels through the operator SEND,
+///   reply `UNAUTHORIZED`, the deny twin's replies with no cap.
 /// - `OPEN_SESSION` under a nonce sessiond never registered replies
 ///   `UNKNOWN_INTERFACE`; `REGISTER_INTERFACE` of another version replies
 ///   `VERSION_MISMATCH`, and a second one under the same nonce
@@ -353,6 +355,9 @@ fn sessiond_phase(caps: &Caps)
 /// The badge gates, and the refusal of an open under an unregistered nonce.
 fn gates(operator: u64, send: u64, phase: &str)
 {
+    let deny = std::os::seraph::registry::lookup(ipc::published_names::SESSIOND_DENY)
+        .unwrap_or_else(|| panic!("{phase}: sessiond.deny must resolve"));
+    let ipc_buf = std::os::seraph::current_ipc_buf();
     for label in [
         sl::REGISTER_INTERFACE,
         sl::OPEN_SESSION,
@@ -366,7 +371,21 @@ fn gates(operator: u64, send: u64, phase: &str)
             sl::UNAUTHORIZED,
             "{phase}: operator label {label} through the stop SEND replied {got:#x}"
         );
+        // SAFETY: ipc_buf is the registered IPC buffer.
+        let reply = unsafe { ipc::ipc_call(deny, &IpcMessage::new(label), ipc_buf) }
+            .unwrap_or_else(|e| panic!("{phase}: call of label {label} failed: {e:?}"));
+        assert_eq!(
+            reply.label,
+            sl::UNAUTHORIZED,
+            "{phase}: operator label {label} through sessiond.deny replied {:#x}",
+            reply.label
+        );
+        assert!(
+            reply.caps().is_empty(),
+            "{phase}: operator label {label} through sessiond.deny carried a cap"
+        );
     }
+    let _ = syscall::cap_delete(deny);
     for label in [stop_labels::LIST_CANDIDATES, stop_labels::STOP_CANDIDATE]
     {
         let (got, _) = call(operator, label, &[], &[], phase);

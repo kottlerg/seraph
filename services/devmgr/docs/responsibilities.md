@@ -576,12 +576,12 @@ responsibilities are:
   platform RTC, and netd (design intent; not yet implemented, #30). devmgr
   owns each driver's service endpoint and mints a badged SEND on query. One
   label, `QUERY_DEVICE`, serves every class, sent on a *class SEND*: a SEND on
-  the registry endpoint whose badge names a class slot and the verb bits the
-  reply carries (`devmgr_labels::class_badge`). The class and the verbs come
+  the registry endpoint whose badge is of the class kind and names a class slot and the
+  rights the reply carries (`devmgr_labels::class_badge`). The class and the rights come
   from the badge, never the message; `data[1]` is the instance ordinal
   (absent means the first), counted over the class's served drivers (those
   that reported their device ready) in PCI segment, bus, device, function
-  order and not stable across boots. A registry SEND without a class slot
+  order and not stable across boots. A registry SEND not of the class kind
   (`devmgr.registry`, `devmgr.bind`) gets `UNAUTHORIZED`. A withdrawn driver's
   ordinal replies `WITHDRAWN` (above) and an ordinal past the last served
   driver of the class `NO_DEVICE`. The query logs nothing.
@@ -589,7 +589,7 @@ responsibilities are:
   A second label on a class SEND, `WATCH_CLASS`, registers a watch on the
   class ([driver-binding.md § Device
   Classes](../../../docs/driver-binding.md#device-classes)), refused
-  `UNAUTHORIZED` to a SEND without a class slot. A class SEND carries no grant
+  `UNAUTHORIZED` to a SEND not of the class kind. A class SEND carries no grant
   right, so devmgr creates the watch's Notification from its own object slab,
   before it takes the registry lock, and replies with a wait-only copy and the
   class's ordinal count, read in the hold that adds the watch to the class's
@@ -614,16 +614,16 @@ responsibilities are:
   class's drivers in serving order; the location names the device. A driver
   of a platform device (the serial, framebuffer, and RTC drivers) gets
   `NO_LOCATION`. Like the query, it is refused `UNAUTHORIZED` to a SEND
-  without a class slot, answers `WITHDRAWN` and `NO_DEVICE` at the same
+  not of the class kind, answers `WITHDRAWN` and `NO_DEVICE` at the same
   ordinals, waits for a settle as the query does, and logs nothing. vfsd
   asks it of each disk it holds ([services/vfsd/README.md](../../vfsd/README.md)).
 
   devmgr mints class SENDs on `MINT_CLASS_SEND`, gated on `CLASS_AUTHORITY`
-  (badge bit 59), which svcmgr and init each derive from their badge-0
-  registry source and no published name carries. The request carries the verbs
+  (right 4 of the registry's client kind), which svcmgr and init each derive from their badge-0
+  registry source and no published name carries. The request carries the rights
   and the class name (at most `MAX_CLASS_NAME_BYTES`, 32, bytes); devmgr
   interns the class into its class table and replies a SEND whose badge
-  carries the class's slot and the verbs. svcmgr sends one per
+  carries the class's slot and those rights. svcmgr sends one per
   class file before `SET_DRIVERS_DIR` ([service-definitions.md § Device class
   files](../../svcmgr/docs/service-definitions.md#device-class-files)); init requests the
   `block` class SEND for vfsd. The class table holds at most
@@ -633,7 +633,7 @@ responsibilities are:
   each class configured with no served driver and each served class no class
   file configured.
 
-  The `block` class's reply is the `MOUNT_AUTHORITY`-badged whole-disk cap,
+  The `block` class's reply is the whole-disk cap carrying `MOUNT_AUTHORITY`,
   and it reaches only vfsd, through the
   class SEND init requests for it, and a service whose definition seeds
   `devmgr.class.block`, which no shipped definition does. The `debug-port`
@@ -844,20 +844,20 @@ is `bind::restart` (`services/devmgr/src/bind.rs`), run by the control thread.
 
 Every driver bound to a device record serves on an endpoint devmgr creates at the bind; the driver
 is delivered its receive copy, and a client holds a SEND devmgr derives from it at
-`QUERY_DEVICE`, badged with the verbs the client may use
+`QUERY_DEVICE`, badged with the rights the client may use
 ([`devmgr_labels`](../../../shared/ipc/src/devmgr_labels.rs)). No driver creates an endpoint of
 its own. What a badge names differs:
 
 | Driver | A client's badge names | A client registers |
 |---|---|---|
-| `virtio-blk` | its verbs (`MOUNT_AUTHORITY`); on a partition's SEND, the partition | a partition range, whose badged SEND the driver derives (vfsd) |
-| `virtio-input` | its verbs (`READ_AUTHORITY`) | nothing |
-| `virtio-console` | its verbs | the receive notification (`SERIAL_REGISTER_RX_NOTIFY`) |
-| `virtio-rng` | its verbs (`READ_AUTHORITY`) | nothing |
-| `tpm` | its verbs (`READ_AUTHORITY`) | nothing |
-| `serial` | its verbs | the receive notification (`SERIAL_REGISTER_RX_NOTIFY`) |
-| `framebuffer` | its verbs (`WRITE_AUTHORITY`) | nothing |
-| `cmos`, `goldfish-rtc` | its verbs (`READ_AUTHORITY`) | nothing |
+| `virtio-blk` | its rights (`MOUNT_AUTHORITY`); on a partition's SEND, the partition | a partition range, whose badged SEND the driver derives (vfsd) |
+| `virtio-input` | its rights (`READ_AUTHORITY`) | nothing |
+| `virtio-console` | its rights | the receive notification (`SERIAL_REGISTER_RX_NOTIFY`) |
+| `virtio-rng` | its rights (`READ_AUTHORITY`) | nothing |
+| `tpm` | its rights (`READ_AUTHORITY`) | nothing |
+| `serial` | its rights | the receive notification (`SERIAL_REGISTER_RX_NOTIFY`) |
+| `framebuffer` | its rights (`WRITE_AUTHORITY`) | nothing |
+| `cmos`, `goldfish-rtc` | its rights (`READ_AUTHORITY`) | nothing |
 | `test-dma`, `test-fault` | nothing | nothing |
 
 Every driver restarts by revoke and re-resolve. The withdrawal of the dead instance revokes its

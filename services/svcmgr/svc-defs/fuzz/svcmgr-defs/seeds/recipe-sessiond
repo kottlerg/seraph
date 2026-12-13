@@ -6,6 +6,6 @@ restart     = on_failure
 critical    = no
 namespace   = universal
 seed        = vfsd.sessions logd.sessions
-provides    = sessiond.operator:grant
+provides    = sessiond.operator:client+operator:grant
 stop_source = program
 reserve     = yes

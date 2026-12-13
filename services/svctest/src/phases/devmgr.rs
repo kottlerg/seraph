@@ -8,15 +8,19 @@
 //! bind with its settle, mid-bootstrap teardown (#176), and withdrawal, DMA
 //! confinement, and MSI delivery, forgery, churn, and release.
 //!
-//! The deny phases send the gated labels on `devmgr.registry`, a cap
-//! carrying `REGISTRY_QUERY_AUTHORITY` but none of `CLASS_AUTHORITY`,
-//! `SHUTDOWN_DEVICE_AUTHORITY`, and `BIND_AUTHORITY` and no class slot, and
-//! assert `UNAUTHORIZED`: such a holder cannot reach any class's drivers
-//! (the whole-disk block cap and the debug port among them), mint a class
-//! SEND, acquire the platform shutdown actuators, or have devmgr bind
-//! drivers. The class gates are also checked on `devmgr.bind`, whose badge
-//! carries `BIND_AUTHORITY` and no class slot. They are checked before any
-//! device lookup, so they hold on a boot with no driver of a class too.
+//! The deny phases send the gated labels on `devmgr.registry`, a client
+//! badge carrying `REGISTRY_QUERY_AUTHORITY` but none of `CLASS_AUTHORITY`,
+//! `SHUTDOWN_DEVICE_AUTHORITY`, and `BIND_AUTHORITY`, and assert
+//! `UNAUTHORIZED`: such a holder cannot reach any class's drivers (the
+//! whole-disk block cap and the debug port among them), mint a class SEND,
+//! acquire the platform shutdown actuators, or have devmgr bind drivers. The
+//! class labels are also checked on `devmgr.bind`, a client badge carrying
+//! `BIND_AUTHORITY`, since only a badge of the class kind reaches them. They
+//! are checked before any device lookup, so they hold on a boot with no
+//! driver of a class too. The class-kind deny phase sends each label of the
+//! client kind on `devmgr.class.serial`, a badge of the class kind carrying
+//! the serial class's rights, and asserts `UNAUTHORIZED`: a class SEND's
+//! rights are driver rights, which grant no registry label.
 //!
 //! The ordinal phase asks the `input` class (`devmgr.class.input`) for the
 //! input driver at ordinal 0, absent and explicit, and past the one keyboard
@@ -120,6 +124,10 @@ pub fn phases() -> &'static [Phase]
             run: class_deny_phase,
         },
         Phase {
+            name: "devmgr_class_kind_deny",
+            run: class_kind_deny_phase,
+        },
+        Phase {
             name: "devmgr_shutdown_device_deny",
             run: shutdown_device_deny_phase,
         },
@@ -174,8 +182,8 @@ fn versioned(label: u64) -> ipc::IpcMessage
         .build()
 }
 
-/// `label` sent on `devmgr.registry`, whose badge lacks the label's
-/// authority bit (`bit_name`), replies `UNAUTHORIZED` and carries no cap.
+/// `label` sent on `devmgr.registry`, whose badge lacks the label's right
+/// (`bit_name`), replies `UNAUTHORIZED` and carries no cap.
 fn assert_registry_denies(caps: &Caps, label: u64, label_name: &str, bit_name: &str)
 {
     let devmgr = caps.devmgr_registry;
@@ -208,8 +216,8 @@ fn assert_denies(devmgr: u64, label: u64, label_name: &str, bit_name: &str)
 }
 
 /// `QUERY_DEVICE`, `QUERY_DEVICE_LOCATION`, `WATCH_CLASS`, and
-/// `MINT_CLASS_SEND` on `devmgr.registry`
-/// and on `devmgr.bind`, neither of whose badges carries a class slot or
+/// `MINT_CLASS_SEND` on `devmgr.registry` and on `devmgr.bind`, client
+/// badges neither of which is of the class kind or carries
 /// `CLASS_AUTHORITY`, reply `UNAUTHORIZED`.
 fn class_deny_phase(caps: &Caps)
 {
@@ -223,19 +231,19 @@ fn class_deny_phase(caps: &Caps)
             cap,
             ipc::devmgr_labels::QUERY_DEVICE,
             "QUERY_DEVICE",
-            "a class slot",
+            "the class kind",
         );
         assert_denies(
             cap,
             ipc::devmgr_labels::WATCH_CLASS,
             "WATCH_CLASS",
-            "a class slot",
+            "the class kind",
         );
         assert_denies(
             cap,
             ipc::devmgr_labels::QUERY_DEVICE_LOCATION,
             "QUERY_DEVICE_LOCATION",
-            "a class slot",
+            "the class kind",
         );
         assert_denies(
             cap,
@@ -243,6 +251,30 @@ fn class_deny_phase(caps: &Caps)
             "MINT_CLASS_SEND",
             "CLASS_AUTHORITY",
         );
+    }
+}
+
+/// Every label of the client kind on `devmgr.class.serial`, a badge of the
+/// class kind whose rights (the serial class's write and read) are driver
+/// rights, replies `UNAUTHORIZED`: no registry right rides a class badge.
+fn class_kind_deny_phase(caps: &Caps)
+{
+    use ipc::devmgr_labels as dl;
+
+    assert!(
+        caps.serial_class != 0,
+        "class kind deny: no devmgr.class.serial cap seeded"
+    );
+    for (label, name) in [
+        (dl::QUERY_ACPI_TABLE, "QUERY_ACPI_TABLE"),
+        (dl::SET_DRIVERS_DIR, "SET_DRIVERS_DIR"),
+        (dl::QUERY_SHUTDOWN_DEVICE, "QUERY_SHUTDOWN_DEVICE"),
+        (dl::BIND_DRIVERS, "BIND_DRIVERS"),
+        (dl::MINT_CLASS_SEND, "MINT_CLASS_SEND"),
+        (dl::ACPI_REGION_GRANT, "ACPI_REGION_GRANT"),
+    ]
+    {
+        assert_denies(caps.serial_class, label, name, "the client kind");
     }
 }
 

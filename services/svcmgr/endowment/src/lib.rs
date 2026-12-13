@@ -67,8 +67,8 @@ pub mod caps_slot
     /// root capability the kernel mints into init. Never published: svcmgr
     /// derives the `entropy_authority = yes` service's copy from it.
     pub const ENTROPY_SOURCE: usize = 7;
-    /// The `memmgr_labels::SWAP_AUTHORITY`-badged `SEND|GRANT` on memmgr's
-    /// endpoint (`memmgr.swap`).
+    /// The `SEND|GRANT` on memmgr's endpoint badged as a client badge carrying
+    /// `memmgr_labels::SWAP_AUTHORITY` (`memmgr.swap`).
     pub const MEMMGR_SWAP: usize = 8;
     /// The `PmuControl` source carrying `Configure`, derived from the root
     /// capability the kernel mints into init. Never published: svcmgr derives

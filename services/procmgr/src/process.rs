@@ -12,6 +12,7 @@
 use crate::image_cache::{self, Executable, ImageGuard};
 use crate::loader::{self, ScratchMapping};
 use death_set::DeathSet;
+use ipc::badge::{Badge, Rights};
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors};
 use process_abi::{PROCESS_ABI_VERSION, PROCESS_MAIN_TLS_MAX_PAGES, resolve_stack_pages};
 use process_layout::{ProcessLayout, choose_process_layout};
@@ -23,14 +24,16 @@ use syscall_abi::{
     EXIT_KILLED, FAULT_CLASS_EXCEPTION, FAULT_CLASS_UPCALL, FAULT_CLASS_VM, PAGE_SIZE, SyscallError,
 };
 
-/// Mint a fresh process badge: a random `u64` drawn from the kernel entropy
-/// pool ([`syscall::random_u64`]). The same value is procmgr's process-table
+/// Mint a fresh process badge: a badge of kind 0 with no rights over 48 bits
+/// drawn from the kernel entropy pool ([`syscall::random_u64`],
+/// `process_table::draw_process_badge`). The same value is procmgr's process-table
 /// key, the badged SEND-cap badge on the log endpoint (logd keys slots by the
 /// full `u64`), and procmgr's death-EQ correlator. Drawing it at random —
 /// rather than the former monotonic counter — keeps the per-process
 /// identifier and the spawn rate it would otherwise leak unguessable; the
 /// capability is still the sole authority, so this is defense-in-depth. The
-/// `u64` width is the kernel badge word, so the space never runs out.
+/// 48-bit identity field (`ipc::badge`) holds 2^48 badges, far more than
+/// live processes, so a redraw on a badge in use ends.
 ///
 /// Single allocation point so the value threads to `populate_child_info`
 /// (writes the badged SEND derivation into `pi.log_send_cap`) AND
@@ -43,8 +46,8 @@ use syscall_abi::{
 /// Redraws until the badge clears `LOG_BADGE_FIRST_CHILD` — keeping it out
 /// of the reserved log-badge / no-correlator range that the old monotonic
 /// counter held structurally by starting at 16 — and avoids the reserved
-/// init-reap correlator, and until no verb bit (`ipc::VERB_BIT_MASK`) is set;
-/// see [`badge_is_acceptable`]. It also redraws a badge a live process
+/// init-reap correlator; see `process_table::badge_is_acceptable`. It also
+/// redraws a badge a live process
 /// already holds, or a create in progress reserved, so the death correlator
 /// names one live process.
 ///
@@ -58,33 +61,23 @@ use syscall_abi::{
 /// from a badge that names no live process.
 fn next_process_badge(tables: &Tables, creator: u64) -> Result<BadgeReservation<'_>, u64>
 {
-    loop
-    {
-        let t = syscall::random_u64().map_err(|_| procmgr_errors::OUT_OF_MEMORY)?;
-        if !badge_is_acceptable(
-            t,
-            ipc::log_badges::LOG_BADGE_FIRST_CHILD,
-            ipc::procmgr_labels::INIT_REAP_CORRELATOR,
-            ipc::VERB_BIT_MASK,
-        )
-        {
-            continue;
-        }
-        let reserved = tables.lock().table.reserve_badge(t, creator);
-        match reserved
-        {
-            Ok(()) => return Ok(BadgeReservation { tables, badge: t }),
-            Err(process_table::InsertError::BadgeInUse) => (),
-            Err(process_table::InsertError::OutOfMemory) =>
+    let badge = draw_process_badge(
+        || syscall::random_u64().map_err(|_| procmgr_errors::OUT_OF_MEMORY),
+        |t| {
+            let reserved = tables.lock().table.reserve_badge(t, creator);
+            match reserved
             {
-                return Err(procmgr_errors::OUT_OF_MEMORY);
+                Ok(()) => Ok(true),
+                Err(process_table::InsertError::BadgeInUse) => Ok(false),
+                Err(process_table::InsertError::OutOfMemory) => Err(procmgr_errors::OUT_OF_MEMORY),
+                Err(process_table::InsertError::CreatorEnded) =>
+                {
+                    Err(procmgr_errors::INVALID_ARGUMENT)
+                }
             }
-            Err(process_table::InsertError::CreatorEnded) =>
-            {
-                return Err(procmgr_errors::INVALID_ARGUMENT);
-            }
-        }
-    }
+        },
+    )?;
+    Ok(BadgeReservation { tables, badge })
 }
 
 /// A badge [`next_process_badge`] reserved for a create in progress. Its
@@ -322,7 +315,7 @@ fn forward_death_to_logd(badge: u64, exit_reason: u64)
 // handlers, resolve through this module.
 pub use process_table::{
     ArgvEnvRefusal, CreateTailCaps, ImageSpan, ProcessEntry, ProcessTable, QueryState, RecentExits,
-    ReleaseRefusal, badge_is_acceptable, release_token_badge, resolve_spawn_sched,
+    ReleaseRefusal, draw_process_badge, release_token_badge, resolve_spawn_sched,
     resync_exit_reason, split_create_caps,
 };
 
@@ -1531,7 +1524,7 @@ unsafe fn populate_child_info(
     // procmgr's handlers a kernel-delivered identity for every IPC
     // the child makes, on which alone `DECLARE_NO_DEBUG` and
     // `REGISTER_THREAD` are served (the creator's process handle
-    // carries `procmgr_labels::PROCESS_HANDLE_TAG` too), and it
+    // is of kind `procmgr_labels::PROCESS_HANDLE`), and it
     // locks the child OUT of `cap_derive_badge` on this cap —
     // `sys_cap_derive_badge` rejects sources with `src_badge != 0`,
     // so the child cannot mint a parallel cap with a privileged
@@ -2492,20 +2485,24 @@ fn bind_death_observers(
 /// whose main thread is `child_thread`: the process handle, a badged SEND on
 /// procmgr's endpoint `self_endpoint`, and a copy of the thread cap. The
 /// handle's badge names this process on its later `START_PROCESS`,
-/// `CONFIGURE_*`, `QUERY_PROCESS`, and `DESTROY_PROCESS` calls; the handle
-/// tag tells it from the child's own procmgr cap, so `DECLARE_NO_DEBUG` and
-/// `REGISTER_THREAD`, which name their sender, are refused on it
-/// (`process_table::served_on_handle`).
+/// `CONFIGURE_*`, `QUERY_PROCESS`, and `DESTROY_PROCESS` calls; its kind,
+/// `procmgr_labels::PROCESS_HANDLE`, tells it from the child's own procmgr
+/// cap, so `DECLARE_NO_DEBUG` and `REGISTER_THREAD`, which name their
+/// sender, are refused on it (`process_table::served_on_handle`).
 ///
 /// # Errors
 /// `procmgr_errors::OUT_OF_MEMORY` when either cannot be derived; none is
 /// left.
 fn caller_caps(self_endpoint: u64, child_thread: u64, badge: u64) -> Result<(u64, u64), u64>
 {
+    // A process badge is a kind 0 badge with no rights
+    // (`process_table::draw_process_badge`), so it fits the identity field.
+    let handle_badge = Badge::new(ipc::procmgr_labels::PROCESS_HANDLE, Rights::NONE, badge)
+        .ok_or(procmgr_errors::OUT_OF_MEMORY)?;
     let process_handle = syscall::cap_derive_badge(
         self_endpoint,
         syscall::RIGHTS_EP_SEND_GRANT,
-        badge | ipc::procmgr_labels::PROCESS_HANDLE_TAG,
+        handle_badge.raw(),
     )
     .map_err(|_| procmgr_errors::OUT_OF_MEMORY)?;
     let Ok(thread_for_caller) = syscall::cap_derive(child_thread, syscall::RIGHTS_THREAD)
@@ -2588,7 +2585,7 @@ fn bind_exception_class(thread: u64, badge: u64) -> bool
 /// binding under any other badge, a watched debugger's, or none, is left as
 /// it is. The binding is told by its badge alone, which is all
 /// `SYS_THREAD_GET_FAULT_HANDLER` returns, so a debugger binds under
-/// `procmgr_labels::DEBUGGER_BADGE_TAG`
+/// a badge of kind `procmgr_labels::DEBUGGER_BINDING`
 /// (`services/procmgr/docs/ipc-interface.md` § `REGISTER_THREAD`). The entry
 /// records whose thread the binding showed before any rebind, carried
 /// through a thread procmgr already lists under that binding
@@ -2616,7 +2613,7 @@ pub fn register_thread(
 ) -> Result<(), u64>
 {
     // A crash badge the thread copied from a spawner that has exited, and
-    // that a sweep dropped, is still procmgr's: the tag tells it. A cap that
+    // that a sweep dropped, is still procmgr's: its kind tells it. A cap that
     // is not a Thread cap reads unbound and is refused below.
     let current = binding(thread_cap, FAULT_CLASS_EXCEPTION);
     // Whose thread it is, as its binding shows now, before procmgr rebinds

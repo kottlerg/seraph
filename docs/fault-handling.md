@@ -768,10 +768,10 @@ those caps from procmgr's attach request, which a holder of the debug authority 
 returns the process's main thread and every thread its runtime registered
 ([procmgr IPC Interface](../services/procmgr/docs/ipc-interface.md) § Label 20: `ATTACH_PROCESS`);
 a thread the process spawns after an attach is listed by the next one. Such a debugger MUST bind a
-listed thread's exception or upcall class under a badge carrying
-`procmgr_labels::DEBUGGER_BADGE_TAG` (bit 62) with bit 63 clear, the debugger tag, by which
-procmgr tells a debugger's binding from its own crash binding and from a handler the target bound
-itself (§ Label 20: `ATTACH_PROCESS` there). The pieces are:
+listed thread's exception or upcall class under a badge of kind
+`procmgr_labels::DEBUGGER_BINDING`, a debugger's binding, by which procmgr tells a debugger's
+binding from its own crash binding and from a handler the target bound itself (§ Label 20:
+`ATTACH_PROCESS` there). The pieces are:
 
 - **Breakpoints.** A software breakpoint is `int3` on x86-64 and `ebreak` on RISC-V. It reaches
   the exception handler as `FAULT_KIND_EXCEPTION` with `FAULT_EXC_BREAKPOINT`. The reported

@@ -1542,6 +1542,17 @@ fn derive_or_absent(source: u64, rights: u64) -> u64
     syscall::cap_derive(source, rights).unwrap_or(0)
 }
 
+/// memmgr's swap authority's badge: a client badge carrying
+/// [`ipc::memmgr_labels::SWAP_AUTHORITY`] over identity 0, which names no
+/// process record. Badged, so neither svcmgr nor a recipe seeding the cap can
+/// re-badge it into a process or node-handle badge.
+const MEMMGR_SWAP_BADGE: u64 = ipc::badge::Badge::with_identity_bits(
+    ipc::badge::Kind::CLIENT,
+    ipc::memmgr_labels::SWAP_AUTHORITY,
+    0,
+)
+.raw();
+
 /// Start svcmgr, then serve the handover endowment over the bootstrap
 /// protocol.
 ///
@@ -1558,8 +1569,8 @@ fn derive_or_absent(source: u64, rights: u64) -> u64
 /// (`vfsd.mount`), `DENY_BADGE`-badged (`vfsd.deny`), and
 /// `SWAP_AUTHORITY`-badged (`vfsd.swap`), and an `EntropyControl` copy
 /// carrying `Contribute`, which svcmgr keeps as a source and never
-/// publishes, and a `SWAP_AUTHORITY`-badged `SEND|GRANT` on memmgr's
-/// endpoint, which svcmgr publishes seed-only as `memmgr.swap`, and a
+/// publishes, and a `SEND|GRANT` on memmgr's endpoint badged
+/// [`MEMMGR_SWAP_BADGE`], which svcmgr publishes seed-only as `memmgr.swap`, and a
 /// `PmuControl` copy carrying `Configure`, which svcmgr keeps as a source
 /// while a recipe holds `pmu_authority` and never publishes. An absent source
 /// cap is left off its round and its presence bit clear (the
@@ -1650,10 +1661,8 @@ fn endow_svcmgr(
     let vfsd_mount = vfsd_send(ipc::vfsd_labels::MOUNT_AUTHORITY);
     let vfsd_deny = vfsd_send(ipc::vfsd_labels::DENY_BADGE);
     let vfsd_swap = vfsd_send(ipc::vfsd_labels::SWAP_AUTHORITY);
-    // memmgr's swap authority: a SEND badged SWAP_AUTHORITY alone, with
-    // GRANT, since each swap label but SWAP_DONE moves a cap to memmgr.
-    // Badged, so neither svcmgr nor a recipe seeding it can re-badge it into
-    // a process or node-handle badge.
+    // memmgr's swap authority (`MEMMGR_SWAP_BADGE`), with GRANT, since each
+    // swap label but SWAP_DONE moves a cap to memmgr.
     let memmgr_swap = if endow.memmgr_service_ep == 0
     {
         0
@@ -1663,7 +1672,7 @@ fn endow_svcmgr(
         syscall::cap_derive_badge(
             endow.memmgr_service_ep,
             syscall::RIGHTS_EP_SEND_GRANT,
-            ipc::memmgr_labels::SWAP_AUTHORITY,
+            MEMMGR_SWAP_BADGE,
         )
         .unwrap_or(0)
     };

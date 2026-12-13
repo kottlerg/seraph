@@ -182,9 +182,11 @@ belongs to its session's owner, and an owner holds nothing outside its directory
 
 ## Session view
 
-The session namespace is the tree a session's view service composes. The leader's view is the
-session namespace, less the containers of apps other than the leader's own; every other view of
-the session is a restriction of it, never wider than the leader's, and an entry a view does not hold
+The session namespace is the tree a session's view service composes. An interactive session's
+leader's view is the session namespace, less the containers of apps other than the leader's own; a
+server session's leader's view is composed as a launch view is
+([Application Model](application-model.md) § Server preset); every other view of the session is a
+restriction of it, never wider than the leader's, and an entry a view does not hold
 is absent from it: not listed, and a lookup of it answers not found
 ([Namespace Model](namespace-model.md) § Views, design intent there).
 

@@ -563,11 +563,12 @@ Implementation status: design intent; not yet implemented. The session-creator c
 [#2161](https://github.com/kottlerg/seraph/issues/2161).
 
 A tree attribute is a value procmgr keeps for a process and gives every process that process
-creates, so it holds for a whole process tree. Only the holder of the session-creator capability
-sets one, and only on a process it created through that capability. The session-creator capability
-is a kind of procmgr's main endpoint, minted only on a create flag of an un-badged creator (svcmgr,
-for sessiond); its rights are minting a view installer, starting a profile's hidden entry,
-`CONFIGURE_TREE` and `TRUST_EXTEND`.
+creates, so it holds for a whole process tree; the job-root mark alone is the marked process's own
+and passes to no process it creates (§ Jobs and Job Control). Only the holder of the session-creator
+capability sets one, and only on a process it created through that capability. The session-creator
+capability is a kind of procmgr's main endpoint, minted only on a create flag of an un-badged
+creator (svcmgr, for sessiond); its rights are minting a view installer, starting a profile's hidden
+entry, `CONFIGURE_TREE` and `TRUST_EXTEND`.
 
 - **At the create**, the attributes that must hold from the process's first instruction: the anchor
   set, given through `TRUST_EXTEND` at `CREATE_FROM_APP` so that procmgr verifies the leader against

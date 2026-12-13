@@ -39,9 +39,9 @@ Elsewhere:
 ## Implementation Status
 
 § Today states the system as built. Elsewhere, what the code builds today is stated as fact (the
-procmgr mechanism of § procmgr Mechanism but its last item, the attribution to a session's node,
-the stop sources and oomd's order), and the parts below state design intent, not yet implemented,
-each under the Issue that builds it; the PR that builds a part removes its row.
+procmgr mechanism of § procmgr Mechanism but its last two items, the attribution to a session's
+node, the stop sources and oomd's order), and the parts below state design intent, not yet
+implemented, each under the Issue that builds it; the PR that builds a part removes its row.
 
 | Part | Issue |
 |---|---|
@@ -53,11 +53,12 @@ each under the Issue that builds it; the PR that builds a part removes its row.
 | Per-session fs-driver endpoints (§ Per-session endpoints) | #2139 |
 | The view service and the test profile (§ A session's services, § Profiles) | #2141 |
 | The recovery console and `persist = none` (§ Profiles) | #2142 |
-| The configuration reader and machine profiles (§ The configuration reader) | #2156 |
+| The configuration reader and machine profiles, the reader as a stop candidate (§ The configuration reader, § Stop Sources) | #2156 |
 | Server sessions started from profiles (§ Sessions, § Per-session endpoints, § Session end) | #2157 |
 | The session's log endpoint and the per-tree log source (§ Per-session endpoints) | #2159 |
-| The session-creator capability and the tree attributes (§ sessiond, § procmgr Mechanism) | #2133 |
+| The session-creator capability, the tree attributes, job ids and sessiond's jobs (§ Sessions, § sessiond, § procmgr Mechanism, § Stop Sources) | #2133 |
 | Every leader an app (§ Sessions) | #2151 |
+| Job control: the handle kinds, observation, `INTERRUPT` and the stop (§ Sessions) | #2132 |
 | The hangup on an interface's death, its grace and detach (§ Session end) | #1235 (v0.3.0) |
 | Accounts as owners (§ Profiles and Interfaces) | #2170 (v0.5.0) |
 | Desktop sessions (§ Profiles and Interfaces) | #1239 (v0.6.0) |
@@ -94,9 +95,10 @@ A session is the set of processes started from one profile: its leader, every pr
 starts, transitively, and the services sessiond starts for it (§ A session's services). The leader
 is the session's first process, which sessiond creates as the profile names it: an app's entry
 ([Application Model](application-model.md) § Launching), or, until the base programs are apps
-(#2151), a program by path. A job is a child of the leader together with every process below it;
-procmgr keeps each job whole under a job id ([Process Lifecycle](process-lifecycle.md) § Jobs and
-Job Control).
+(#2151), a program by path. A job is a process the leader creates together with every process
+created below it: each carries the job id the leader's create drew, and procmgr keeps the job whole
+under that id after its first process exits ([Process Lifecycle](process-lifecycle.md) § Jobs and
+Job Control). Today, before job ids, a job is a child of the leader with its subtree.
 
 There is one kind of session. What differs between sessions is their profile, and a profile is of
 one of two presets:
@@ -121,10 +123,10 @@ interface handed over. procmgr keeps attributes of the leader's process tree (§
 none of which names the session.
 
 The coordination of a session's members (a foreground job, stopping and continuing a job,
-interrupting it) is procmgr's job control: verbs on the handles procmgr issues for a process or a
-job, held by whoever started it, with no POSIX name below the language runtimes
-([Process Lifecycle](process-lifecycle.md) § Jobs and Job Control). A member cannot leave its job,
-and a handle reaches only the processes it names.
+interrupting it) is procmgr's job control (design intent, #2132 and #2133): verbs on the handles
+procmgr issues for a process or a job, held by whoever started it, with no POSIX name below the
+language runtimes ([Process Lifecycle](process-lifecycle.md) § Jobs and Job Control). A member
+cannot leave its job, and a handle reaches only the processes it names.
 
 ---
 
@@ -211,11 +213,16 @@ profile to the authority its processes receive, stay in sessiond and out of ever
   marked a job root, with the interface's queue as its death relay. It observes the leader's end
   through procmgr's observation of the handle the create returns, delivers the leader's named
   capabilities in its bootstrap rounds, and starts it. A session starts only after the sessions
-  and services its profile `requires`.
-- **Restart.** A server session whose leader ends is started again under its profile's restart
-  limit and backoff. An oomd stop of a session is charged to that limit, so a stopped server does
-  not return at once to the memory it was stopped for; only the wait for the pressure level to
-  fall below `CRITICAL` before the restart is free.
+  and services its profile `requires`. sessiond hands a session no capability that svcmgr
+  publishes seed-only, its own seeds included (the session-creator capability, vfsd's and logd's
+  session-minter capabilities), save the exception for test images that
+  [Testing](testing.md) states.
+- **Restart.** A server session that ends, by its leader's end or an oomd stop, is started again as
+  a new session of its profile under the profile's restart limit and backoff. The originals of its
+  declared endpoints are held for the profile, not the session (§ Per-session endpoints), so its
+  clients' capabilities outlive the restart. An oomd stop of a session is charged to that limit, so
+  a stopped server does not return at once to the memory it was stopped for; only the wait for the
+  pressure level to fall below `CRITICAL` before the restart is free.
 
 ---
 
@@ -246,14 +253,16 @@ session's end; no revoke waits on the server the endpoint reaches.
 | Server | Endpoint created by | What it mints on it |
 |---|---|---|
 | vfsd | sessiond, over vfsd's seed-only session-minter capability; vfsd charges its records for the session to a charge-only handle of the session's services node | every node capability the session's walks reach in vfsd's root: the owner's directory, the stores the profile's sets name, each space granted to the owner, and what the operator option exposes |
-| Each fs driver the session's walks reach | vfsd, the first time a walk of the session reaches the driver; handed again to a restarted driver | every node, open and filesystem-session capability for the session |
+| Each fs driver the session's walks reach | vfsd, the first time a walk of the session reaches the driver; at the driver's restart vfsd revokes it, so every capability minted on it fails closed, and creates a fresh one for the new driver | every node, open and filesystem-session capability for the session |
 | logd | sessiond, over logd's seed-only session-minter capability, with the owner, the profile's name and the origin class | nothing: procmgr mints each of the session's processes' log capability from the session's source (§ procmgr Mechanism) |
 | A server session's declared endpoints | sessiond, from the profile's `endpoints` | a SEND for each client session whose profile names the endpoint in `uses` and which image policy admits, badged with an identity sessiond draws for that (client, endpoint) pair, never reused within a boot |
 | The view service | the view service | the session namespace's entries and every view's root |
 
-- **Server sessions.** sessiond holds a declared endpoint's original and hands the server's leader
-  the receive side at each start, so a restarted server keeps its endpoints; a profile that asks
-  for revoke-and-re-resolve has the original revoked at each restart and fresh SENDs issued. By
+- **Server sessions.** sessiond holds a declared endpoint's original for the server's profile,
+  across the profile's sessions, and hands each session's leader the receive side at its start, so
+  a restarted server keeps its endpoints; a profile that asks for revoke-and-re-resolve has the
+  original revoked at each restart and fresh SENDs issued, and the original is revoked when the
+  profile's restart limit is spent or sessiond is told to stop the profile. By
   default an endpoint serves only sessions of its server's owner; a client of another owner is
   admitted only by the image or a provisioning statement, within image policy's ceiling. A
   client's SEND is revoked at the client's end, and two servers cannot correlate one client.
@@ -285,7 +294,8 @@ trust material. Machine profiles and grants beyond image policy's ceiling are re
 A session ends when its leader ends (an exit, a fault, a stop), when sessiond is told to stop it,
 when its view service dies, or after a hangup or a terminate and the profile's `hangup_grace`. The
 leader is contained, so procmgr destroys what is left of its subtree; sessiond destroys the
-session's services, revokes the endpoints it holds for the session, drops its record and releases
+session's services, revokes the endpoints it holds for the session (a server profile's declared
+endpoints, held for the profile, excepted: § sessiond, **Restart**), drops its record and releases
 the session's nodes. The interface learns of the end from the leader's death relay, which the
 leader's end reaches once (§ procmgr Mechanism), and opens a new session if it wants one. The
 terminal does.
@@ -311,15 +321,18 @@ terminal does.
   the terminate code to every session and waits for their ends, at most the profile's
   `hangup_grace` clamped to image policy's `shutdown_grace_max` and to `SHUTDOWN_GRACE_CEILING_MS`
   ([services/pwrmgr/README.md](../services/pwrmgr/README.md)).
-- **sessiond's death.** procmgr destroys every session with it, servers and clients alike, and the
-  endpoint originals it held die with it. Each interface receives its leader's end through the
+- **sessiond's death.** procmgr destroys every session with it, servers and clients alike. The
+  teardown of sessiond's CSpace revokes nothing ([Capability Model](capability-model.md) §
+  Revocation), so the restarted sessiond's first request over each session-minter capability resets
+  that server: vfsd and logd drop the receive sides and records of every session an earlier instance
+  made, and vfsd revokes every fs-driver endpoint it created for one, so no capability minted for a
+  lost session is served once sessiond is back. Each interface receives its leader's end through the
   relay and opens a new session once svcmgr has restarted sessiond; the restarted sessiond starts
-  the server sessions its profiles name again, and a new client session reaches their endpoints
-  with fresh SENDs. Every session is lost; that is the cost of keeping no process past the
-  supervisor that can stop it.
+  the server sessions its profiles name again, and a new client session reaches their endpoints with
+  fresh SENDs. Every session is lost; that is the cost of keeping no process past the supervisor
+  that can stop it.
 
 ---
-## procmgr Mechanism
 
 ## procmgr Mechanism
 
@@ -366,8 +379,9 @@ What procmgr records and guarantees. The labels and their wire format are
 - **No session record.** procmgr keeps no session: no session object, identifier or member list.
   What a session needs of procmgr is carried as attributes of the leader's process tree, each set
   by sessiond through its session-creator capability, at the create or through `CONFIGURE_TREE`
-  before the leader starts, and inherited by every process the leader starts: the job-root mark,
-  the anchor set, the session mark that withholds memmgr's full pool-status right, the
+  before the leader starts: the job-root mark, which is the leader's alone and makes each process
+  it creates the first of a new job, and, inherited by every process the leader starts, the anchor
+  set, the session mark that withholds memmgr's full pool-status right, the
   private-image attribute, the unsealed flag, and the log source from which procmgr mints each
   descendant's log capability ([Process Lifecycle](process-lifecycle.md) § Tree Attributes). No
   attribute names the session.
@@ -404,8 +418,6 @@ to the session's services node once a server charges per-client state to its cli
 
 ## Stop Sources
 
-## Stop Sources
-
 A stop source is a service that holds kill authority over a set of processes and offers oomd the
 stop of them. svcmgr is the source of the service class, through the stop authority it already
 serves. Every other source is a service whose recipe sets `stop_source = <class>`; `program` is
@@ -438,10 +450,13 @@ the one class, and sessiond its one source.
   a candidate that is gone is refused and changes nothing. The source stops through the handles it
   holds, and oomd holds no process handle. svcmgr serves the shared labels for the service class, a
   service's key naming its table slot and instance.
-- **sessiond's candidates.** Each job, with the subtree pages procmgr's child list gives; each
-  session, with its node's subtree pages; and the configuration reader while it runs. The stop of a
-  job destroys that child of the leader with its subtree, and the job's starter sees it end through
-  its death relay. The stop of a session destroys the leader, which ends the session.
+- **sessiond's candidates.** Each job, with the pages of its processes; each session, with its
+  node's subtree pages; and the configuration reader while it runs. The stop of a job destroys
+  every process of its job id, and the job's starter sees the job end through its observation. The
+  stop of a session destroys the leader, which ends the session. Jobs by job id and the reader as a
+  candidate are design intent (#2133, #2156): today a job is a child of the leader, listed with the
+  subtree pages procmgr's child list gives, and its stop destroys that child with its subtree, the
+  starter seeing it end through its death relay.
 - **Rank encoding.** A job of a session ranks `r` and the session `2^32 + r`, where `r < 2^32` is
   the rank image policy gives the session's profile, so no session ranks below any job. Today a job
   ranks `RANK_JOB` (0) and a session `RANK_SESSION` (1).

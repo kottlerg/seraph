@@ -70,13 +70,20 @@ Every node capability the system ever issues derives from a server's
 **namespace endpoint capability**: the un-badged endpoint capability the
 server receives on, or the un-badged SEND copy of it that a composing
 server holds to mint caps across a mount (see
-[Cross-server entries](#cross-server-entries)). The namespace tree
-therefore lives in server state, not in the kernel's derivation graph.
+[Cross-server entries](#cross-server-entries)). A server that serves
+per-session endpoints (§ Revocation, design intent) also issues node
+capabilities on each of them, and each per-session endpoint is a
+derivation root of its own, whose original the endpoint's creator holds.
+The namespace tree therefore lives in server state, not in the kernel's
+derivation graph.
 
 ### Revocation
 
 `cap_revoke` on a server's namespace endpoint capability revokes every
-node capability that server has ever issued. This is the
+node capability that server has issued on it, and revoking a
+per-session endpoint's original revokes every capability issued on that
+endpoint; tearing a server down revokes its namespace endpoint and the
+original of each of its per-session endpoints. This is the
 "kill the server" hammer.
 
 `cap_revoke` on a single derived node capability invalidates only that
@@ -363,10 +370,12 @@ session namespace holds and where each lies in storage are
 
 ### The view rules
 
-- **One session namespace.** The view service composes one namespace for its session. The
-  leader's view is that namespace, less the containers of apps other than the leader's own. Every
-  other process's view is the session namespace restricted by that process's grants: its
-  manifest's declarations, its asks, the person's designation and the profile's rules
+- **One session namespace.** The view service composes one namespace for its session. An interactive
+  session's leader's view is that namespace, less the containers of apps other than the leader's
+  own; a server session's leader's view is composed as a launch view is, from the profile's grants
+  within the grant ceiling ([application-model.md](application-model.md) § Server preset). Every
+  other process's view is the session namespace restricted by that process's grants: its manifest's
+  declarations, its asks, the person's designation and the profile's rules
   ([application-model.md](application-model.md) § Asks and declarations, § Grants). A view is never
   wider than the session namespace, and a launch view never wider than the leader's.
 - **Absent, not hidden.** An entry a view is not granted is absent from it: not in it, not listed,

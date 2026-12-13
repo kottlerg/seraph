@@ -13,13 +13,26 @@ kernel mechanisms and userspace policy.
 - Architecture-specific code isolated behind a shared arch-dispatch surface
 - Self-hosting as a long-term goal
 
-Seraph defines its own native interfaces; POSIX API compatibility is not
-a goal. Filesystem formats and network protocols may be adopted as data
-formats, not as API commitments. Seraph does not provide binary
-compatibility with other operating systems. 32-bit and legacy x86 are
-not targeted. Userspace targets these native interfaces through standard
-language runtimes (`ruststd`; `libc` is design intent, not yet implemented), not through
-compatibility shims.
+Seraph defines its own native interfaces, and none of them is POSIX-shaped: no service, IPC
+protocol or kernel interface carries a process group, a signal name, a user id, a current session
+or any other ambient state. Filesystem formats and network protocols may be adopted as data
+formats, not as API commitments. Seraph does not provide binary compatibility with other operating
+systems. 32-bit and legacy x86 are not targeted.
+
+The language runtimes are the compatibility layer. Userspace targets the native interfaces through
+the standard language runtimes (`ruststd`; `libc` is design intent, not yet implemented), which look
+and behave like their language standards, POSIX-shaped where a standard is, and present the surfaces
+ported programs expect (environment variables, paths, process numbers, descriptors, job control's
+names) over the native interfaces. Every such surface is built from capabilities the process holds
+and grants no ambient authority, so code that relies on ambient authority (granting access by
+permission bits, signalling an arbitrary process number, opening any absolute path without a held
+namespace capability) does not work without change. No compatibility shim sits below the runtimes,
+and conformance to POSIX is not a goal: a runtime presents the POSIX-shaped surfaces its standard
+and the programs it ports need. The surfaces ruststd presents for apps are design intent
+([#2152](https://github.com/kottlerg/seraph/issues/2152),
+[#2153](https://github.com/kottlerg/seraph/issues/2153)), and libc's
+([#681](https://github.com/kottlerg/seraph/issues/681),
+[#2177](https://github.com/kottlerg/seraph/issues/2177)).
 
 ---
 

@@ -776,7 +776,11 @@ procmgr reaps once both its threads have exited after init's
 procmgr, svcmgr, devmgr, and vfsd, which hold un-badged sources on other servers'
 endpoints for the system's lifetime to mint per-client badges: devmgr on the
 driver service endpoints it creates, from which it mints the verb-bit query caps,
-and vfsd on the fs-driver endpoint it keeps for each terminal mount until its unmount. Every other
+and vfsd on the fs-driver endpoint it keeps for each terminal mount until its unmount.
+sessiond and vfsd are trusted minters of per-session endpoints (§ Per-session endpoint
+pattern; design intent, not yet implemented): sessiond holds the original of each
+server session's declared endpoints and of each session's vfsd and logd endpoints for the
+session's life, and vfsd the original of each fs driver's endpoint for a session. Every other
 client receives a badged cap whose badge value is chosen by the trusted minter —
 the client cannot subsequently re-badgeize it because of the set-once rule above.
 
@@ -981,6 +985,41 @@ intermediate holder therefore cannot take a lineage out of its ancestors' reach,
 by exiting. While a CSpace is being torn down, no IPC transfer moves a capability into or out of
 it (see [capability-internals.md](../core/kernel/docs/capability-internals.md#teardown-drain)
 § Teardown Drain).
+
+### Per-session endpoint pattern
+
+Implementation status: design intent; not yet implemented. sessiond's endpoints for vfsd, logd and
+server sessions are built by [#2138](https://github.com/kottlerg/seraph/issues/2138),
+[#2159](https://github.com/kottlerg/seraph/issues/2159) and
+[#2137](https://github.com/kottlerg/seraph/issues/2137), and vfsd's for the fs drivers by
+[#2139](https://github.com/kottlerg/seraph/issues/2139).
+
+A per-session service capability is one a server mints for one session on an endpoint made for that
+session alone, so that one revoke at the session's end withdraws every capability minted for it,
+wherever the capability went:
+
+- The endpoint's creator, a trusted minter of the server (§ Server-side rule for authority-bearing
+  endpoints), creates the endpoint when the session starts or when the session first needs the
+  server, keeps its original, and hands the server the receive side, with a charge-only handle to a
+  budget node of the session for the server's records of it.
+- The server mints every capability it issues for the session from that endpoint, and receives on
+  its sessions' endpoints through wait sets.
+- At the session's end the creator revokes the original, which reaches every capability derived
+  from it in every CSpace (§ Revocation), and tells the server, which frees its records of the
+  session. No revoke waits on the server.
+- A restarted server whose session capabilities name nothing its restart loses is handed its live
+  sessions' receive sides again, and the capabilities clients hold outlive the restart: a server
+  session that keeps its records (the default), and logd, whose log capabilities name only their
+  session's record, which the creator hands the new instance with the receive side. A server whose
+  state its restart loses (a filesystem driver) is restarted revoke and re-resolve: the creator
+  revokes the original, so every capability minted for the session fails closed, and makes a fresh
+  endpoint for the new instance ([storage.md](storage.md) § Failure and Revocation Invariants).
+
+sessiond is the creator for the session's vfsd and logd endpoints and for the endpoints a server
+session declares, and vfsd for each fs driver a session's walks reach
+([session-supervision.md](session-supervision.md) § Per-session endpoints).
+[namespace-model.md](namespace-model.md) § Revocation makes the pattern a MUST for every system
+namespace server.
 
 ---
 

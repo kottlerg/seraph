@@ -43,7 +43,7 @@ svcmgr          supervises devmgr and vfsd and every service it launches from a 
    │            timed, pwrmgr, crashd, ...), and records memmgr and procmgr
    ├── devmgr   observes each driver's death, withdraws a dead driver, restarts a served one
    ├── vfsd     observes each fs driver's death, restarts the driver of a mount below /
-   └── sessiond supervises each session's leader
+   └── sessiond supervises each session's leader and services, and the configuration reader
 pwrmgr          observes the core set (svcmgr, memmgr, procmgr); powers the system off on a
                 death of any of them
 ```
@@ -55,7 +55,7 @@ pwrmgr          observes the core set (svcmgr, memmgr, procmgr); powers the syst
 | svcmgr | each service it launches, a `restart = never` one included | two death observers, bound before `START_PROCESS`: one on the main thread, through the thread cap procmgr's create reply returns, and one on the address space, which procmgr binds on the process handle (`BIND_DEATH_OBSERVER`) with a `POST` copy of a svcmgr death queue | the recipe's `restart` policy and budget, then `critical` ([Restart Protocol § Decision tree](../services/svcmgr/docs/restart-protocol.md#decision-tree)) |
 | devmgr | drivers it spawns | a death observer bound on each driver's main thread, and one procmgr binds on its address space (`BIND_DEATH_OBSERVER`), which the first terminal end of any of its threads, a fault or an exit, posts | the driver is withdrawn and its DMA hold released once its device is quiesced, and a served driver that died of a fault or a kill is restarted ([devmgr responsibilities](../services/devmgr/docs/responsibilities.md#driver-restart)); the IOMMU driver is restarted beneath its units, and devmgr fails closed only when its death is an exit of its own, its restart budget is spent, or devmgr lacks what a restart needs ([devmgr responsibilities](../services/devmgr/docs/responsibilities.md#relationship-to-drivers); [Device Management § IOMMU Driver Restart](device-management.md#iommu-driver-restart)) |
 | vfsd | fs drivers it spawns | a death queue per mount, bound on no thread, to whose relay (`CREATE_DEATH_RELAY`) procmgr posts the driver's end, whoever ends it, a terminal fault in any of its threads included | the driver of a mount below `/` is restarted on the same partition, within a per-mount budget, and once the budget is spent the mount is torn down and its path falls through to the root filesystem; the root mount's driver's death ends vfsd, so the system shuts down ([Storage § Failure and Revocation Invariants](storage.md#failure-and-revocation-invariants); [vfsd namespace composition § Driver restart](../services/vfsd/docs/namespace-composition.md#driver-restart)) |
-| sessiond | each session's leader and, through containment, every process the leader starts | a death observer on the leader's main thread, and one procmgr binds on its address space | the session ends: procmgr destroys what is left of the leader's subtree ([Session Supervision](session-supervision.md#sessiond)) |
+| sessiond | each session's leader and, through containment, every process the leader starts; each session's services; the configuration reader | a death observer on the leader's main thread, and one procmgr binds on its address space; design intent, not yet implemented (#2135, #2141, #2156): procmgr's observation (`OBSERVE`) of the handle each create on the session-creator capability returns, in place of both | the session ends: procmgr destroys what is left of the leader's subtree, and sessiond restarts a server session within its profile's limit ([Session Supervision](session-supervision.md#sessiond)); a session service's death ends its session after the profile's grace; the configuration reader's death refuses the input it was reading ([Session Supervision](session-supervision.md#the-configuration-reader)) |
 | pwrmgr | svcmgr, memmgr, procmgr | the core-death queue svcmgr binds their deaths to (§ Observing the Core Set) | power-off |
 
 A `restart = never` service that svcmgr launches, rather than binds, is observed as every service
@@ -95,6 +95,13 @@ and its restart, and the authority it receives is what that recipe grants. A new
 recipe under `/config/svcmgr/services/`, not an init stage. The stage-by-stage bring-up is specified
 in [Process Lifecycle § Userspace Boot Order](process-lifecycle.md#userspace-boot-order) and [init
 Bootstrap Stages](../services/init/docs/bootstrap.md).
+
+The rule governs top-level services. sessiond creates a session's own services (the view service)
+and the configuration reader through its session-creator capability, with no svcmgr recipe: a
+session's profile names its services, each lives and dies with its session, and the reader lives
+for one read. sessiond supervises each, and its authority is what sessiond's create gives it
+([Session Supervision](session-supervision.md) § A session's services, § The configuration
+reader; design intent, not yet implemented: #2141, #2156).
 
 ---
 
@@ -471,7 +478,8 @@ Each item below is specified above or in the document it names, and is not yet i
   IPC Handlers](threat-model.md#ipc-handlers).
 - The enumeration of USB devices runs in a restartable process, and devmgr parses no USB
   descriptor: #1985.
-- sessiond supervises every session, and oomd stops a session's programs before any service
+- sessiond starts every session from a profile, supervises its leader and its services and the
+  configuration reader, and observes each through procmgr's observation of its handle
   ([Session Supervision](session-supervision.md)).
 
 ---

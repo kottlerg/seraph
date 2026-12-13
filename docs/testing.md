@@ -105,7 +105,7 @@ per boot and § Cross-harness conventions, and states as fact what its part make
 | Test apps, test sets and the refusal fixtures | [#2130](https://github.com/kottlerg/seraph/issues/2130) |
 | svctest's procmgr phases on fixture apps | [#2131](https://github.com/kottlerg/seraph/issues/2131) |
 | The services layer's sessions from staged profiles, and sessiond's profile refusals | [#2135](https://github.com/kottlerg/seraph/issues/2135) |
-| usertest leading the test-profile session, the test-image exception, the interim views | [#2141](https://github.com/kottlerg/seraph/issues/2141) |
+| usertest leading the test-profile session, the test-image exception, the interim views, the testers' fixtures off `/data` | [#2141](https://github.com/kottlerg/seraph/issues/2141) |
 | usertest launching test apps through the view service | [#2144](https://github.com/kottlerg/seraph/issues/2144) |
 | The job-leader fixture app's session, and no fixture launcher | [#2146](https://github.com/kottlerg/seraph/issues/2146) |
 | usertest and its testers as apps, and the end of the interim views | [#2151](https://github.com/kottlerg/seraph/issues/2151) |
@@ -158,10 +158,17 @@ images and the layer rules above are unchanged.
   default image that holds it, and xtask recognises the usertest image by sessiond's usertest-image
   recipe and the test profile. As the leader, usertest runs each tester as a program by path
   (#2141), and launches test apps through its job badge, `CREATE_FROM_APP` and `LAUNCH_VIEW`
-  (#2144). From #2151 usertest and every tester are apps: usertest leads the session as one, and
-  each tester runs in the launch view the view service composes for it, with what its manifest asks
-  and the test profile's image grants allow (#2155). usertest keeps the reporting marker, and each
-  tester the contract of § Per-program tester protocol.
+  (#2144). A tester's fixture root is the working directory usertest starts it in, and no tester
+  names `/data`, which the session's view does not hold: usertest starts in `/files` and starts each
+  tester there, with that directory's path, so the tester's `std::env::current_dir` reports it
+  (#2141); from #2151 the directory is the `/scratch` of the tester's job. The `shell` tester's
+  read-only fixture is `/system/tests/data/test.txt`, which it shares with svctest (#2122), reached
+  through the test profile's read-only view of `/system` (#2141); from #2151 the `shell` tester
+  writes its fixture into its job's `/scratch` instead. From #2151
+  usertest and every tester are apps: usertest leads the session as one, and each tester runs in the
+  launch view the view service composes for it, with what its manifest asks and the test profile's
+  image grants allow (#2155). usertest keeps the reporting marker, and each tester the contract
+  of § Per-program tester protocol.
 
 #### Test-image exception
 
@@ -194,14 +201,15 @@ one exception, and only a test image carries it (#2141):
 Until the base programs are apps (#2151), a profile whose leader is not an app adds a read-only view
 of `/programs`, and the test profile and the services layer's profiles, and no other, add a
 read-only view of `/system`, the operator option of
-[Filesystem Layout](filesystem-layout.md#session-view) § Session view (#2141). A leader that is not
-an app, and what it starts by path, so run as they did before sessions: usertest's testers under
-`/system/tests/programs/`, and the `leader` fixture's program-role children under
-`/system/tests/fixtures/programs/`. Both views end when the base programs become apps (#2151).
-usertest's image is signed in the service role, so as a leader it holds the creator set sessiond's
-creates give it, the app role included from #2131. The `leader` fixture's image is of the program
-role, and no interim rule lets a program-role leader create from an app: it launches apps once it is
-a test app (#2151).
+[Filesystem Layout](filesystem-layout.md#session-view) § Session view (#2141). Through them a leader
+that is not an app starts programs by path as it did before sessions: usertest its testers under
+`/system/tests/programs/`, and the `leader` fixture its program-role children under
+`/system/tests/fixtures/programs/`. What changes for them is the view they run in, which holds no
+`/data`: the testers' fixtures move as the programs layer above states. Both views end when the base
+programs become apps (#2151). usertest's image is signed in the service role, so as a leader it
+holds the creator set sessiond's creates give it, the app role included from #2131. The `leader`
+fixture's image is of the program role, and no interim rule lets a program-role leader create from
+an app: it launches apps once it is a test app (#2151).
 
 ---
 
@@ -297,8 +305,11 @@ default. A test fixture under `services/fixtures/` ships none: svctest's phases 
   rely on this line for the verdict.
 - The tester drives the program under test, `/programs/<name>`, through its real I/O surface — stdio
   (via `std::process::Command` with `Stdio::piped()`), argv, environment, filesystem — and asserts
-  whatever invariant fits that program. From #2151 the tester starts its subject through `/commands`
-  or its job badge, never by a path (design intent; not yet implemented, #2151).
+  whatever invariant fits that program. From #2141 a tester writes its fixtures only in the working
+  directory usertest starts it in, reads a read-only fixture only under `/system/tests/data/`, and
+  names no `/data` (§ Harnesses in sessions; design intent; not yet implemented, #2141). From #2151
+  the tester starts its subject through `/commands` or its job badge, never by a path (design
+  intent; not yet implemented, #2151).
 
 ### Seeds
 
@@ -408,11 +419,14 @@ procmgr's verified read, which every pack signs ([signing.md](signing.md) § Sig
 Design intent; not yet implemented (§ Harnesses in sessions): the test sets and their stores install
 under `/system/tests/` (#2130, which names their paths). The services layer's profiles and image
 policy, the test profile, and sessiond's usertest-image recipe are test features, each present where
-sessiond or svcmgr reads it only in the image its harness stages (#2135, #2141). From #2151 usertest
-and the testers are test apps of the programs layer's test sets; the `leader` fixture,
-`stdiotest` and the job the `leader` fixture starts for svctest's session phases are test apps of
-the services layer's test sets; `/programs/` is removed; and the program-role fixtures svctest
-itself creates stay under `/system/tests/fixtures/programs/`.
+sessiond or svcmgr reads it only in the image its harness stages (#2135, #2141). `test.txt`, the
+fixture svctest and the `shell` tester share, moves to `/system/tests/data/test.txt` (#2122). No
+tester names `/data`: the command-line testers make their fixture directories in the working
+directory usertest starts them in (#2141). From #2151 usertest and the testers are test apps of the
+programs layer's test sets; the `leader` fixture, `stdiotest` and the job the `leader` fixture
+starts for svctest's session phases are test apps of the services layer's test sets; `/programs/` is
+removed; and the program-role fixtures svctest itself creates stay under
+`/system/tests/fixtures/programs/`.
 
 ---
 

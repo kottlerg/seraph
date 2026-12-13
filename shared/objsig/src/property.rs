@@ -19,17 +19,18 @@
 use core::ptr;
 
 use crate::attrs::Attributes;
-use crate::cert::{self, Certificate};
+use crate::cert::Certificate;
 use crate::enrol::{self, EnrolError, EnrolledStore, Lists, TrustRequest};
 use crate::index::{Digest, Index, IndexError, Names};
 use crate::store::{self, ANCHOR_LEN, TrustStore};
-use crate::trailer::{self, Record, RecordParts};
+use crate::trailer::{self, MAX_CERTIFICATES, Record, RecordParts};
 use crate::{KeyId, ParseError, StoreError, key_id};
 
 /// Check the contract of every parser of the crate on `input`: read as a
-/// signed object, as signed attributes, as a certificate (its first 5,409
-/// bytes, when it holds them), as a trust store, as an enrolled store, as
-/// a trust request, and as an index of a directory and of the bundle.
+/// signed object, as signed attributes, as a certificate (its first 5,409 or
+/// 5,474 bytes, as its tag names a version, or the whole input for any other
+/// tag), as a trust store, as an enrolled store, as a trust request, and as
+/// an index of a directory and of the bundle.
 ///
 /// # Panics
 ///
@@ -38,10 +39,11 @@ pub fn objsig_holds(input: &[u8])
 {
     split_holds(input);
     let _ = attributes_holds(input);
-    if let Some(bytes) = input.first_chunk::<{ cert::LEN }>()
-    {
-        let _ = certificate_holds(bytes);
-    }
+    let _ = certificate_holds(
+        certificate_len(input)
+            .and_then(|len| input.get(..len))
+            .unwrap_or(input),
+    );
     trust_store_holds(input);
     enrolled_store_holds(input);
     trust_request_holds(input);
@@ -93,6 +95,31 @@ fn range(bytes: &[u8], from: usize, len: usize) -> &[u8]
 const fn usage_is_foreign(bits: u32) -> bool
 {
     bits & !(0x3fe | 0x8000_0000) != 0
+}
+
+/// Whether a usage mask holds `CERTIFY` (bit 31).
+const fn usage_certifies(bits: u32) -> bool
+{
+    bits & 0x8000_0000 != 0
+}
+
+/// The length of the certificate whose domain tag `bytes` begins with:
+/// 5,409 for `seraph/cert/v2`, 5,474 for `seraph/cert/v3`, `None` for any
+/// other 16 bytes or fewer than 16.
+fn certificate_len(bytes: &[u8]) -> Option<usize>
+{
+    match bytes.first_chunk::<16>()
+    {
+        Some(b"seraph/cert/v2\0\0") => Some(5409),
+        Some(b"seraph/cert/v3\0\0") => Some(5474),
+        _ => None,
+    }
+}
+
+/// Whether two slices are one place: the same slice, or both empty.
+fn same_place(left: &[u8], right: &[u8]) -> bool
+{
+    ptr::eq(left, right) || (left.is_empty() && right.is_empty())
 }
 
 // ── The signed object ───────────────────────────────────────────────────────
@@ -169,9 +196,10 @@ pub(crate) fn footer_holds(object: &[u8]) -> Result<Footer<'_>, ParseError>
 }
 
 /// The record at the start of `block`, read at its offsets: `record_len`,
-/// `algorithm` (2), `cert_count` (0 or 1), `attrs_len` and the signer's key
-/// id, then the attributes, the certificate (5,409 bytes each) and the
-/// signature (3,373 bytes) filling `record_len`.
+/// `algorithm` (2), `cert_count` (0 to 2), `attrs_len` and the signer's key
+/// id; the record, the block's first `record_len` bytes; and in it the
+/// attributes, each certificate (as long as its tag's version) and the
+/// signature (3,373 bytes), which ends the record.
 fn parts_reading(block: &[u8]) -> Result<(RecordParts<'_>, &[u8]), ParseError>
 {
     if block.len() < 24
@@ -184,34 +212,58 @@ fn parts_reading(block: &[u8]) -> Result<(RecordParts<'_>, &[u8]), ParseError>
     {
         return Err(ParseError::Algorithm);
     }
-    let cert_len = match cert_count
+    if cert_count > 2
     {
-        0 => 0,
-        1 => 5409,
-        _ => return Err(ParseError::CertificateCount),
+        return Err(ParseError::CertificateCount);
+    }
+    let Some((record, rest)) = usize::try_from(u32_at(block, 0))
+        .ok()
+        .and_then(|len| block.split_at_checked(len))
+    else
+    {
+        return Err(ParseError::RecordBlock);
     };
-    let len = attrs_len.saturating_add(cert_len).saturating_add(24 + 3373);
-    if usize::try_from(u32_at(block, 0)) != Ok(len)
+    let chain_at = attrs_len.saturating_add(24);
+    if record.len() < chain_at
     {
         return Err(ParseError::RecordLength);
     }
-    let Some((record, rest)) = block.split_at_checked(len)
+    let mut tail = range(record, chain_at, record.len().saturating_sub(chain_at));
+    let mut certificates = [&[][..]; 2];
+    for slot in certificates.iter_mut().take(usize::from(cert_count))
+    {
+        if tail.len() < 16
+        {
+            return Err(ParseError::RecordLength);
+        }
+        // Each version's length is cut in its own arm, so the bytes after
+        // the certificate begin at one of two places, which a proof reads
+        // the next tag at.
+        let cut = match certificate_len(tail)
+        {
+            None => return Err(ParseError::CertificateDomain),
+            Some(5409) => tail.split_at_checked(5409),
+            Some(_) => tail.split_at_checked(5474),
+        };
+        let Some((certificate, after)) = cut
+        else
+        {
+            return Err(ParseError::RecordLength);
+        };
+        *slot = certificate;
+        tail = after;
+    }
+    let Ok(signature) = <&[u8; 3373]>::try_from(tail)
     else
     {
-        return Err(ParseError::RecordBlock);
+        return Err(ParseError::RecordLength);
     };
-    let signature_at = attrs_len.saturating_add(cert_len).saturating_add(24);
-    let Some(signature) = record
-        .get(signature_at..)
-        .and_then(|bytes| <&[u8; 3373]>::try_from(bytes).ok())
-    else
-    {
-        return Err(ParseError::RecordBlock);
-    };
+    let chain_len = record.len().saturating_sub(chain_at).saturating_sub(3373);
     let parts = RecordParts {
         signer_key_id: bytes_at(block, 8),
         signed: range(record, 24, attrs_len),
-        certificate: range(record, attrs_len.saturating_add(24), cert_len),
+        chain: range(record, chain_at, chain_len),
+        certificates,
         signature,
     };
     Ok((parts, rest))
@@ -234,7 +286,12 @@ pub(crate) fn parts_holds(block: &[u8]) -> Result<(RecordParts<'_>, &[u8]), Pars
             assert!(
                 parts.signer_key_id == want.signer_key_id
                     && ptr::eq(parts.signed, want.signed)
-                    && ptr::eq(parts.certificate, want.certificate)
+                    && ptr::eq(parts.chain, want.chain)
+                    && parts
+                        .certificates
+                        .iter()
+                        .zip(want.certificates.iter())
+                        .all(|(cut, read)| same_place(cut, read))
                     && ptr::eq(parts.signature, want.signature)
                     && ptr::eq(rest, want_rest),
                 "a record cut into other fields"
@@ -253,10 +310,12 @@ pub(crate) fn parts_holds(block: &[u8]) -> Result<(RecordParts<'_>, &[u8]), Pars
 }
 
 /// [`trailer::record_of`] decodes a record's fields into the record of its
-/// attributes as [`attributes_holds`] judges them and its certificate as
-/// [`Certificate::parse`] decodes it (which [`certificate_holds`] judges on
-/// its own), the attributes' refusal first, and a certificate of neither
-/// length refused as `RecordBlock`. Returns the record.
+/// attributes as [`attributes_holds`] judges them and its certificates, the
+/// non-empty ones in order, as [`Certificate::parse`] decodes each (which
+/// [`certificate_holds`] judges on its own): the attributes' refusal first,
+/// then each certificate's, then `CertificateCertify` unless the usage of
+/// every certificate but the last holds `CERTIFY` and the last's does not.
+/// Returns the record.
 #[expect(
     clippy::panic_in_result_fn,
     reason = "a check panics on a defect of the parser by design; its Result is the reading it hands the walk's next step"
@@ -264,27 +323,41 @@ pub(crate) fn parts_holds(block: &[u8]) -> Result<(RecordParts<'_>, &[u8]), Pars
 pub(crate) fn record_of_holds(parts: RecordParts<'_>) -> Result<Record<'_>, ParseError>
 {
     let record = trailer::record_of(parts);
-    let attrs = attributes_holds(parts.signed);
-    let certificate = if parts.certificate.is_empty()
-    {
-        Ok(None)
-    }
-    else
-    {
-        <&[u8; cert::LEN]>::try_from(parts.certificate)
-            .map_err(|_| ParseError::RecordBlock)
-            .and_then(Certificate::parse)
-            .map(Some)
-    };
-    match (&record, attrs.and_then(|attrs| Ok((attrs, certificate?))))
-    {
-        (Ok(record), Ok((attrs, certificate))) =>
+    let expected = attributes_holds(parts.signed).and_then(|attrs| {
+        let mut links = [None; MAX_CERTIFICATES];
+        let count = parts
+            .certificates
+            .iter()
+            .take_while(|raw| !raw.is_empty())
+            .count();
+        for (link, &raw) in links.iter_mut().zip(parts.certificates.iter()).take(count)
         {
+            *link = Some(Certificate::parse(raw)?);
+        }
+        for (at, raw) in parts.certificates.iter().take(count).enumerate()
+        {
+            let last = at.saturating_add(1) == count;
+            if usage_certifies(u32_at(raw, 2024)) == last
+            {
+                return Err(ParseError::CertificateCertify);
+            }
+        }
+        Ok((attrs, links))
+    });
+    match (&record, expected)
+    {
+        (Ok(record), Ok((attrs, links))) =>
+        {
+            let mut decoded = record.certificates.iter();
             assert!(
                 record.signer_key_id == parts.signer_key_id
                     && same_attributes(&record.attrs, &attrs)
                     && ptr::eq(record.signed, parts.signed)
-                    && same_certificate(record.certificate, certificate)
+                    && ptr::eq(record.certificates.as_bytes(), parts.chain)
+                    && links
+                        .iter()
+                        .all(|link| same_certificate(decoded.next().copied(), *link))
+                    && decoded.next().is_none()
                     && ptr::eq(record.signature, parts.signature),
                 "a record decoded as other fields"
             );
@@ -332,6 +405,8 @@ fn same_certificate(left: Option<Certificate<'_>>, right: Option<Certificate<'_>
                 && one.usage == other.usage
                 && one.min_security_version == other.min_security_version
                 && one.max_security_version == other.max_security_version
+                && one.version == other.version
+                && ptr::eq(one.prefix, other.prefix)
         }
         _ => false,
     }
@@ -537,26 +612,34 @@ pub(crate) fn attributes_holds(bytes: &[u8]) -> Result<Attributes<'_>, ParseErro
 }
 
 /// The refusal of a certificate, read at its offsets: the domain tag
-/// `seraph/cert/v2`, a usage of no foreign bit and without `CERTIFY`, and a
-/// security-version range `min` (at 2,028) to `max` (at 2,032) not empty.
-fn certificate_refusal(bytes: &[u8; cert::LEN]) -> Option<ParseError>
+/// `seraph/cert/v2` or `seraph/cert/v3`, a length of that version's 5,409 or
+/// 5,474 bytes, a usage of no foreign bit, a security-version range `min` (at
+/// 2,028) to `max` (at 2,032) not empty, and for version 3 a prefix
+/// ([`prefix_reading`]).
+fn certificate_refusal(bytes: &[u8]) -> Option<ParseError>
 {
-    let usage = u32_at(bytes, 2024);
-    if bytes_at::<16>(bytes, 0) != *b"seraph/cert/v2\0\0"
+    let Some(len) = certificate_len(bytes)
+    else
     {
-        Some(ParseError::CertificateDomain)
+        return Some(ParseError::CertificateDomain);
+    };
+    // The length is compared with each version's constant, so a proof over
+    // bytes of one length reads them by that length alone.
+    if !matches!((len, bytes.len()), (5409, 5409) | (5474, 5474))
+    {
+        Some(ParseError::CertificateLength)
     }
-    else if usage_is_foreign(usage)
+    else if usage_is_foreign(u32_at(bytes, 2024))
     {
         Some(ParseError::CertificateUsage)
-    }
-    else if usage & 0x8000_0000 != 0
-    {
-        Some(ParseError::CertificateCertify)
     }
     else if u32_at(bytes, 2032) < u32_at(bytes, 2028)
     {
         Some(ParseError::CertificateRange)
+    }
+    else if bytes.len() == 5474 && prefix_reading(bytes).is_none()
+    {
+        Some(ParseError::CertificatePrefix)
     }
     else
     {
@@ -564,16 +647,67 @@ fn certificate_refusal(bytes: &[u8; cert::LEN]) -> Option<ParseError>
     }
 }
 
+/// The prefix of a version-3 certificate, read at its offsets: `prefix_len`
+/// at 2,036 and the 64-byte field at 2,037, judged as [`prefix_form_reading`]
+/// says; the prefix at its place, or `None` for any other field.
+fn prefix_reading(bytes: &[u8]) -> Option<&[u8]>
+{
+    let len = usize::from(*bytes.get(2036)?);
+    (bytes.len() >= 2101 && prefix_form_reading(len, &bytes_at::<64>(bytes, 2037)))
+        .then(|| range(bytes, 2037, len))
+}
+
+/// Whether a 64-byte prefix field holds a prefix of `len` bytes: `len` at
+/// most 64, NUL bytes after the prefix, and the prefix of the form
+/// `crate::prefix` defines: empty, or components of `a` to `z`, `0` to `9`
+/// and `-`, neither beginning nor ending with `-`, joined by single `.`.
+fn prefix_form_reading(len: usize, field: &[u8; 64]) -> bool
+{
+    if len > 64
+    {
+        return false;
+    }
+    // Scan the whole field byte by byte, every byte judged: past the prefix
+    // a NUL; in it a component's byte, or a `.` between two components; a
+    // `-` neither after nor before a boundary.
+    let mut held = true;
+    let mut boundary = true;
+    for (at, &byte) in field.iter().enumerate()
+    {
+        let next = field
+            .get(at.saturating_add(1))
+            .copied()
+            .filter(|_| at.saturating_add(1) < len);
+        held &= if at >= len
+        {
+            byte == 0
+        }
+        else
+        {
+            match byte
+            {
+                b'a'..=b'z' | b'0'..=b'9' => true,
+                b'-' => !boundary && next.is_some_and(|next| next != b'.'),
+                b'.' => !boundary && next.is_some(),
+                _ => false,
+            }
+        };
+        boundary = byte == b'.';
+    }
+    held
+}
+
 /// [`Certificate::parse`] refuses `bytes` as its reading does, and decodes
-/// a certificate it takes as its fields at their offsets: the subject key at
-/// 16, the issuer's key id at 2,000, the serial at 2,016, the usage, the
-/// range, and the signature after the 2,036 signed bytes, each slice at its
-/// place. Returns the parse.
+/// a certificate it takes as its fields at their offsets: the version its tag
+/// names, the subject key at 16, the issuer's key id at 2,000, the serial at
+/// 2,016, the usage, the range, the prefix (empty for version 2), and the
+/// signature after the 2,036 or 2,101 signed bytes, each slice at its place.
+/// Returns the parse.
 #[expect(
     clippy::panic_in_result_fn,
     reason = "a check panics on a defect of the parser by design; its Result is the reading it hands the walk's next step"
 )]
-pub(crate) fn certificate_holds(bytes: &[u8; cert::LEN]) -> Result<Certificate<'_>, ParseError>
+pub(crate) fn certificate_holds(bytes: &[u8]) -> Result<Certificate<'_>, ParseError>
 {
     let parsed = Certificate::parse(bytes);
     match (&parsed, certificate_refusal(bytes))
@@ -581,15 +715,30 @@ pub(crate) fn certificate_holds(bytes: &[u8; cert::LEN]) -> Result<Certificate<'
         (Ok(certificate), None) =>
         {
             let body = &certificate.body;
+            let v3 = bytes.len() == 5474;
+            let signed_len = if v3 { 2101 } else { 2036 };
+            let prefix = if v3
+            {
+                prefix_reading(bytes)
+            }
+            else
+            {
+                Some(range(bytes, 0, 0))
+            };
             assert!(
-                ptr::eq(body.subject_key.as_slice(), range(bytes, 16, 1984))
+                (body.version == crate::cert::Version::V3) == v3
+                    && ptr::eq(body.subject_key.as_slice(), range(bytes, 16, 1984))
                     && body.issuer_key_id == bytes_at::<16>(bytes, 2000)
                     && body.serial == u64_at(bytes, 2016)
                     && body.usage.to_bits() == u32_at(bytes, 2024)
                     && body.min_security_version == u32_at(bytes, 2028)
                     && body.max_security_version == u32_at(bytes, 2032)
-                    && ptr::eq(certificate.signature.as_slice(), range(bytes, 2036, 3373))
-                    && ptr::eq(certificate.signed().as_slice(), range(bytes, 0, 2036))
+                    && prefix.is_some_and(|prefix| same_place(body.prefix, prefix))
+                    && ptr::eq(
+                        certificate.signature.as_slice(),
+                        range(bytes, signed_len, 3373)
+                    )
+                    && ptr::eq(certificate.signed(), range(bytes, 0, signed_len))
                     && ptr::eq(certificate.as_bytes(), bytes),
                 "a certificate decoded as other fields"
             );

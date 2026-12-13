@@ -23,7 +23,10 @@
 //!   use; an external signer in place of the key.
 //! - [`store`]: the trust store, from the identity's anchors and a deployer's
 //!   store.
+//! - [`chain`]: keys and certificate chains no build holds, which the
+//!   `signing` test case signs objects with.
 
+pub mod chain;
 mod identity;
 pub mod request;
 mod store;
@@ -276,6 +279,17 @@ impl Signer
                 .map(|(bytes, mode)| (bytes.as_slice(), *mode)),
             SECURITY_VERSION,
         )?;
+        if identity.certificate().is_none() && anchor_certifies(&store, identity.public_key())?
+        {
+            bail!(
+                "the signing identity in {} has no certificate, and its key is an anchor of the \
+                 build's trust store whose usage holds CERTIFY: a root that certifies signs no \
+                 record, so every object it signed would be refused. Sign with a key the root \
+                 certifies, or enrol the root without CERTIFY to sign directly (docs/signing.md \
+                 § Certificate Format, Chains)",
+                config.dir.display()
+            );
+        }
         let missing = missing_roles(&store, identity.public_key(), identity.certificate())?;
         if !missing.is_empty()
         {
@@ -337,6 +351,25 @@ impl Signer
         store::with_scoped_anchors(&self.store, &pairs)
     }
 
+    /// The build's trust store with the anchors of the store `anchors` added
+    /// as they are, and the key ids of `revoked` among its revoked ones: a
+    /// store a test builds a bootloader under to have it verify and refuse
+    /// records of keys the build does not hold ([`chain`]).
+    ///
+    /// # Errors
+    ///
+    /// When a store does not parse; when the build's store holds an anchor of
+    /// a key `anchors` holds; when the result does not encode.
+    pub fn store_adding(&self, anchors: &[u8], revoked: &[KeyId]) -> Result<Vec<u8>>
+    {
+        let mut store = store::with_scoped_anchors(&self.store, &[(anchors, RoleSet::ALL)])?;
+        for id in revoked
+        {
+            store = store::with_revoked(&store, *id)?;
+        }
+        Ok(store)
+    }
+
     /// The build's trust store with its floor set to `security_floor`: under
     /// a higher floor, a store that refuses every record [`Self::sign`] makes
     /// (`RecordFailure::SecurityFloor`), as a later build's would.
@@ -393,35 +426,20 @@ impl Signer
                 "signing {name}: the name is not in the canonical form of docs/signing.md § Signed Attributes"
             );
         }
-        let body = body_of(object)?;
-        let refused = |e| err!("signing {name}: {e:?}");
-        let attrs = Attributes {
-            body_len: u64::try_from(body.len()).context("an object longer than u64")?,
-            security_version,
-            roles,
-            arch: self.arch,
-            body_hash: crypto::sha512(body),
-            name: name.as_bytes(),
-        };
-        let mut signed = vec![0u8; attrs.encoded_len().map_err(refused)?];
-        attrs.encode(&mut signed).map_err(refused)?;
-        let signature = self.identity.sign(&signed)?;
-        let record = RecordSpec {
-            signer_key_id: self.key_id(),
-            attrs,
-            certificate: self.identity.certificate(),
-            signature: &signature,
-        };
-        let trailer = objsig::trailer_len(&[record]).map_err(refused)?;
-        let mut out = body.to_vec();
-        out.resize(
-            body.len()
-                .checked_add(trailer)
-                .context("a signed object longer than usize")?,
-            0,
-        );
-        let (_, tail) = out.split_at_mut(body.len());
-        objsig::encode_trailer(body, &[record], tail).map_err(refused)?;
+        let out = sign_body(
+            body_of(object)?,
+            Claims {
+                roles,
+                name,
+                arch: self.arch,
+                security_version,
+            },
+            self.key_id(),
+            self.identity
+                .certificate()
+                .map_or(&[][..], |certificate| &certificate[..]),
+            &|signed| self.identity.sign(signed),
+        )?;
         self.check(&out, roles, name)?;
         Ok(out)
     }
@@ -470,6 +488,64 @@ impl Signer
     }
 }
 
+/// What a record's signed attributes say of the object beside its body.
+#[derive(Clone, Copy)]
+struct Claims<'a>
+{
+    roles: RoleSet,
+    name: &'a str,
+    arch: objsig::Arch,
+    security_version: u32,
+}
+
+/// `body` followed by a trailer of one record of the key `signer_key_id`:
+/// the attributes of `body` and `claims`, their signature by `sign`, and
+/// `certificates`, the encoded certificates of the key's chain in chain
+/// order (docs/signing.md § Record). Nothing is verified.
+///
+/// # Errors
+///
+/// When the attributes or the trailer do not encode, or `sign` fails.
+fn sign_body(
+    body: &[u8],
+    claims: Claims<'_>,
+    signer_key_id: KeyId,
+    certificates: &[u8],
+    sign: &dyn Fn(&[u8]) -> Result<Box<objsig::Signature>>,
+) -> Result<Vec<u8>>
+{
+    let name = claims.name;
+    let refused = |e| err!("signing {name}: {e:?}");
+    let attrs = Attributes {
+        body_len: u64::try_from(body.len()).context("an object longer than u64")?,
+        security_version: claims.security_version,
+        roles: claims.roles,
+        arch: claims.arch,
+        body_hash: crypto::sha512(body),
+        name: name.as_bytes(),
+    };
+    let mut message = vec![0u8; attrs.encoded_len().map_err(refused)?];
+    attrs.encode(&mut message).map_err(refused)?;
+    let signature = sign(&message)?;
+    let record = RecordSpec {
+        signer_key_id,
+        attrs,
+        certificates,
+        signature: &signature,
+    };
+    let trailer = objsig::trailer_len(&[record]).map_err(refused)?;
+    let mut out = body.to_vec();
+    out.resize(
+        body.len()
+            .checked_add(trailer)
+            .context("a signed object longer than usize")?,
+        0,
+    );
+    let (_, tail) = out.split_at_mut(body.len());
+    objsig::encode_trailer(body, &[record], tail).map_err(refused)?;
+    Ok(out)
+}
+
 /// The roles of [`Role::ALL`] the store `store` does not trust the key `key`
 /// to sign in, the key certified by `certificate` when it has one: those the
 /// usage of the anchor (the issuer's, or the key's own when it is a root) or
@@ -484,7 +560,7 @@ impl Signer
 fn missing_roles(
     store: &[u8],
     key: &objsig::PublicKey,
-    certificate: Option<&[u8; objsig::cert::LEN]>,
+    certificate: Option<&[u8; objsig::cert::LEN_V2]>,
 ) -> Result<Vec<Role>>
 {
     let store = TrustStore::parse(store)
@@ -514,6 +590,22 @@ fn missing_roles(
         .into_iter()
         .filter(|&role| !roles.contains(role))
         .collect())
+}
+
+/// Whether `key` is an anchor of `store` whose usage holds `CERTIFY`: a
+/// key the verifier refuses as the signer of a record that carries no
+/// certificate (docs/signing.md § Verification).
+///
+/// # Errors
+///
+/// When the store does not parse.
+fn anchor_certifies(store: &[u8], key: &objsig::PublicKey) -> Result<bool>
+{
+    let store = TrustStore::parse(store)
+        .map_err(|e| err!("the build's trust store does not parse ({e:?})"))?;
+    Ok(store
+        .anchor(&objsig::key_id(key))
+        .is_some_and(|anchor| anchor.usage.certify))
 }
 
 /// The body of `object`: the object less its trailer when it ends in one,
@@ -2269,6 +2361,57 @@ mod tests
         fs::remove_file(services.join("notes.txt")).unwrap();
         fs::create_dir(ctx.sysroot.join("system/config/devmgr/classes/sub.class")).unwrap();
         sign_sysroot(&ctx, &signer, arch, Harness::Init).unwrap_err();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // Defect caught: a build that signs every object with a root whose
+    // anchor holds CERTIFY, each of which the verifier then refuses as
+    // signed by a key that certifies, found only at the boot.
+    #[test]
+    fn a_root_signer_whose_anchor_certifies_is_refused()
+    {
+        let root = scratch("certifying-root");
+        let write_root = |dir: &Path, certify| {
+            fs::create_dir_all(dir).unwrap();
+            let seed = [0x6bu8; objsig::composite::SEED_LEN];
+            let public = objsig::composite::public_key(&seed);
+            let anchor = objsig::AnchorSpec {
+                key: &public,
+                usage: objsig::Usage {
+                    roles: RoleSet::ALL,
+                    certify,
+                },
+                local: true,
+                label: "test root",
+            };
+            let store = store::encode(SECURITY_VERSION, &[anchor], &[]).unwrap();
+            fs::write(dir.join(identity::SEED_FILE), seed).unwrap();
+            fs::write(dir.join(identity::PUB_FILE), public).unwrap();
+            fs::write(dir.join(identity::STORE_FILE), store).unwrap();
+        };
+        let certifying = root.join("certifying");
+        write_root(&certifying, true);
+        let Err(refused) = Signer::new(
+            &config(&certifying),
+            &work_tree(),
+            Arch::Riscv64,
+            &mut counter(1),
+        )
+        else
+        {
+            panic!("a root signer whose anchor certifies was accepted");
+        };
+        let refused = refused.to_string();
+        assert!(refused.contains("CERTIFY"), "{refused}");
+        let signing = root.join("signing");
+        write_root(&signing, false);
+        Signer::new(
+            &config(&signing),
+            &work_tree(),
+            Arch::Riscv64,
+            &mut counter(1),
+        )
+        .unwrap();
         let _ = fs::remove_dir_all(&root);
     }
 

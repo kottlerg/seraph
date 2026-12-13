@@ -3348,8 +3348,8 @@ pub struct ProcmgrCtx
     /// ([`image::verify`]), parsed once from procmgr's copy, which lives for
     /// procmgr's life.
     pub trust_store: objsig::TrustStore<'static>,
-    /// The certificates whose signature has verified, so the certificate
-    /// every object of one signer carries is checked once; a memo, copied
-    /// out and back by each verification ([`image::verify`]).
+    /// The certificates whose signature has verified, so each certificate of
+    /// the chain every object of one signer carries is checked once; a memo,
+    /// copied out and back by each verification ([`image::verify`]).
     pub cert_cache: Mutex<objsig::CertificateCache>,
 }

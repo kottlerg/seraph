@@ -40,7 +40,10 @@ pub struct Anchor<'a>
     pub key: &'a PublicKey,
     /// The key id of [`Self::key`], computed.
     pub key_id: KeyId,
-    /// The roles the root may sign directly, and whether it may certify.
+    /// The root's roles and whether it may certify. A root without
+    /// `CERTIFY` signs records in these roles directly; one with it signs no
+    /// record, and its roles bound every chain it certifies (docs/signing.md
+    /// § Certificate Format, Chains).
     pub usage: Usage,
     /// Whether the root was generated on the build machine (`LOCAL`).
     pub local: bool,

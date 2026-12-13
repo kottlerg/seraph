@@ -239,7 +239,7 @@ mod tests
                 body_hash: [0; 64],
                 name: b"/system/config/init/log-levels.conf",
             },
-            certificate: None,
+            certificates: &[],
             signature: &[0; objsig::composite::SIGNATURE_LEN],
         };
         let mut trailer = vec![0u8; objsig::trailer_len(&[record]).unwrap()];

@@ -40,11 +40,11 @@ its identity and an unsealed agent are is specified in [application-model.md](ap
 
 The primitives exist: [`shared/crypto`](../shared/crypto/README.md) provides `ed25519_verify`,
 `ml_dsa::verify` and `Sha512`, tested against known-answer vectors, Wycheproof, and reference
-vectors computed with OpenSSL, and, behind its `sign` feature, the key generation and signing that §
-Signing requires of it (`ed25519_public_key`, `ed25519_sign`, `ml_dsa::public_key`, `ml_dsa::sign`),
-tested against the same reference vectors and the verifiers. The composite signature of § Composite
-Signature, the formats of § Signed Object Format, § Certificate Format and § Trust Store, and the
-verification of § Verification, are implemented and host-tested in
+vectors computed with OpenSSL, and, behind its `sign` feature, the key generation and signing that
+§ Signing requires of it (`ed25519_public_key`, `ed25519_sign`, `ml_dsa::public_key`,
+`ml_dsa::sign`), tested against the same reference vectors and the verifiers. The composite
+signature of § Composite Signature, the formats of § Signed Object Format, § Certificate Format and
+§ Trust Store, and the verification of § Verification, are implemented and host-tested in
 [`shared/objsig`](../shared/objsig/README.md), which xtask and the bootloader link; its `sign`
 feature, which enables `shared/crypto`'s, composes the signers. xtask, the host signer, enables the
 feature, and core/boot enables it as a dev-dependency only, since its host tests sign fixtures.
@@ -83,15 +83,18 @@ line's; configuration files tampered with, unsigned, or signed by a key not trus
 configuration role, a service signed by a key trusted for configuration alone, a recipe validly
 signed over a body other than its index line's, and a directory index that names a missing file and
 omits a present one; and the indexes of both configuration directories and of the drivers directory
-tampered with ([testing.md](testing.md) § Gating, Signature refusals). The bootloader keeps the
-machine's security floor in a boot-services-only UEFI variable, raises it, and refuses itself below
-it (§ Rollback Floor); `cargo xtask test rollback` boots the floor written, raised, and refusing an
-older bootloader on both architectures ([testing.md](testing.md) § Gating, Rollback floor). The
-bootloader keeps the enrolled trust store in firmware storage and applies trust requests to it (§
-Trust Store); `cargo xtask test enrolment` boots a root enrolled by a signed request and by one
-confirmed at the console, a request refused at the timeout and by the commit rule, and the build's
-roots revoked, on both architectures ([testing.md](testing.md) § Gating, Root enrolment). The local
-signer of § Configuration is design intent, not yet implemented.
+tampered with; and a three-key chain both verifiers accept, beside chains procmgr refuses: through a
+revoked intermediate, from a root that certifies signing with no certificate, from an intermediate
+signing, under a certificate another key issued, and under a certificate with a prefix
+([testing.md](testing.md) § Gating, Signature refusals). The bootloader keeps the machine's security
+floor in a boot-services-only UEFI variable, raises it, and refuses itself below it (§ Rollback
+Floor); `cargo xtask test rollback` boots the floor written, raised, and refusing an older
+bootloader on both architectures ([testing.md](testing.md) § Gating, Rollback floor). The bootloader
+keeps the enrolled trust store in firmware storage and applies trust requests to it (§ Trust Store);
+`cargo xtask test enrolment` boots a root enrolled by a signed request and by one confirmed at the
+console, a request refused at the timeout and by the commit rule, and the build's roots revoked, on
+both architectures ([testing.md](testing.md) § Gating, Root enrolment). The local signer of
+§ Configuration is design intent, not yet implemented.
 
 The trust design this document states beside the system as built is design intent, not yet
 implemented: each statement of it is marked where it is made, and the table names the Issue that
@@ -99,7 +102,6 @@ builds each part. The PR that builds a part removes its row and its marks.
 
 | Part | Issue |
 |---|---|
-| Certificate version 3, identifier prefixes, records of up to two certificates (§ Signed Object Format, § Certificate Format, § Verification) | #2123 |
 | The enrolled store's version 2: the lock, root pins and key files; the trust request's version 2; `MACHINE_LOCAL`; the built-in lock; the migration and its floor raise (§ Trust Store, § Rollback Floor, § Secure Boot) | #2124 |
 | riscv64's variable-store isolation, before riscv64 counts as locked (§ Trust Store, § Secure Boot) | #2125 |
 | The app, machine-configuration, owner-trust and boot-configuration roles; `READ_VERIFIED`'s role word and pin; the floor on release-line roles; the prefix on app-only certificates (§ Signed Attributes, § Certificate Format, § Rollback Floor, § Configuration) | #2126 |
@@ -171,7 +173,7 @@ holds to code it runs (§ Code with no signer).
 | **Signature substitution.** Copy a valid record onto another body. | The record signs the body's hash, so it verifies only over the body it was made for. | None. |
 | **Object swap.** Put one legitimately signed object where another is expected (a signed program in place of a service, `fatfs` in place of `procmgr`). | The signed attributes carry the object's roles and name; the verifier requires a role its caller accepts and the name it is loading. | An image packed with a test harness in its `init` slot carries the harness signed `init` (§ Signing); a system whose store trusts the key that signed that image boots the harness if it is copied into its own `init` slot. |
 | **Replay.** Replace an object with an older, legitimately signed one that has a known vulnerability. | The signed attributes carry a security version; the trust store sets a floor, a key's certificate bounds the versions it may sign, and a compromised key is revoked. Design intent (#2126): the floor binds the release-line roles (§ Rollback Floor); an app's freshness is its set's `sequence`, and a machine statement's its index's `sequence` (§ Seals and Sets, § Scopes). | Design intent: an older signed set or provisioning statement restored while the system is off is accepted: a set's `sequence` is held within one boot, and a statement's, kept in machine state (#2156), is restored with it by the same writer; until the local signer's counter ([#1416](https://github.com/kottlerg/seraph/issues/1416)). Without Secure Boot, a whole older image boots whose bootloader ignores the machine's floor in firmware storage (§ Rollback Floor); with it, every Seraph bootloader the firmware admits refuses itself below that floor. A platform whose firmware refuses the floor's write, or fails its read, never raises the machine's floor, so there even under Secure Boot a whole older image boots, its bootloader carrying its own lower floor. |
-| **Key compromise.** Steal a signing key. | A key signs only the object roles and security versions its certificate names; the chain is at most two keys deep; a revoked key id is refused. Design intent (#2123, #2126): the chain is at most three keys deep, a root, at most one intermediate and the signing key; each link narrows roles, security versions and identifier prefix, a revoked key id at any link refuses the record, and an app key's prefix keeps it to its party's identifiers (§ Certificate Format). | Design intent: an intermediate's compromise is that of every key it certifies, which revoking its key id retires. Revocation reaches a system whose bootloader carries the updated trust store, or that has applied a trust request revoking the key id (§ Trust Store). A key trusted for the enrolment role enrols roots on every system that trusts it, so its compromise is that of the systems' stores. A locally generated root's compromise is its builder's own risk. |
+| **Key compromise.** Steal a signing key. | A key signs only the object roles and security versions every link of its chain allows; the chain is at most three keys deep, a root, at most one intermediate and the signing key; each certificate's identifier prefix lies under its issuer's; a revoked key id at any link refuses the record. Design intent (#2126): an app key's prefix keeps it to its party's identifiers (§ Certificate Format). | An intermediate's compromise is that of every key it certifies, which revoking its key id retires. Revocation reaches a system whose bootloader carries the updated trust store, or that has applied a trust request revoking the key id (§ Trust Store). A key trusted for the enrolment role enrols roots on every system that trusts it, so its compromise is that of the systems' stores. A locally generated root's compromise is its builder's own risk. |
 | **Verifier bypass.** Reach a path that loads without verifying, or that continues after a failed check. | Every check has one exit on failure and no fallback; the verifier returns the body only on success, and loaders read only what it returns. | None. |
 | **Carrier confusion.** Duplicate, nested, truncated or malformed trailers, or bytes after the trailer. | The footer and every record parse strictly; any parse error rejects the whole object; a body that itself ends in a trailer is rejected. | None. |
 | **TOCTOU.** Change the bytes between verification and use. | The verifier reads the object once into memory no other process can write, verifies that copy, and the loader parses and loads only from it. | None. |
@@ -271,8 +273,8 @@ The footer is the object's last 16 bytes:
 | 8 | 8 | magic `SERAPHSG` |
 
 `MAX_RECORDS` bounds the work a verifier does for one object, since every record that chains to a
-trusted root costs up to two composite signature verifications, its certificate's and its own;
-design intent (#2123), up to three, with an intermediate's certificate.
+trusted root costs up to three composite signature verifications, its two certificates' and its
+own.
 
 ### Record
 
@@ -282,21 +284,19 @@ design intent (#2123), up to three, with an intermediate's certificate.
 |---|---|---|
 | 0 | 4 | `record_len`: the record's length in bytes, this field included |
 | 4 | 1 | `algorithm`: 2 = the composite of Ed25519 and ML-DSA-65 (§ Composite Signature) |
-| 5 | 1 | `cert_count`: 0 or 1; design intent (#2123), 0 to 2 |
+| 5 | 1 | `cert_count`: 0 to 2 |
 | 6 | 2 | `attrs_len`: the length of the signed attributes |
 | 8 | 16 | `signer_key_id`: the key id of the key that made `signature` |
 | 24 | `attrs_len` | The signed attributes |
-| 24 + `attrs_len` | 5,409 × `cert_count` | The certificate of the signing key, when it is not a root; design intent (#2123), the certificates in chain order |
+| 24 + `attrs_len` | the certificates' lengths | The certificates of the signing key's chain, when it is not a root, in chain order (below) |
 | `record_len` − 3,373 | 3,373 | `signature`: the composite signature over the signed attributes |
 
-`record_len` is exactly 3,397 + `attrs_len` + 5,409 × `cert_count`, and the records' lengths add
-up exactly to `records_len`. A record with a certificate and a name of 20 bytes is 8,925 bytes.
-
-Design intent (#2123): a record carries 0 to 2 certificates in chain order: the first issued by the
-anchor, the second, when present, by the first's subject, certifying the signing key (§ Certificate
-Format, Chains). Each certificate is of version 2 (5,409 bytes) or version 3 (5,474 bytes), its
-version read from its domain tag, and `record_len` is exactly 3,397 + `attrs_len` + the lengths
-of its certificates.
+A record carries 0 to 2 certificates in chain order: the first issued by the anchor, the second,
+when present, by the first's subject, certifying the signing key (§ Certificate Format, Chains).
+Each certificate is of version 2 (5,409 bytes) or version 3 (5,474 bytes), its version read from
+its domain tag. `record_len` is exactly 3,397 + `attrs_len` + the lengths of its certificates, and
+the records' lengths add up exactly to `records_len`. A record with a version-2 certificate and a
+name of 20 bytes is 8,925 bytes.
 
 A key id is the first 16 bytes of the SHA-512 of the key's 1,984-byte composite public key, both
 halves. It is always
@@ -473,8 +473,8 @@ figures were measured in the debug and the release build, which differ by little
 4 vCPUs beside no other QEMU; the riscv64 figures are the emulator's, and no rule bounds the cost.
 
 The messages are short and carry their own domain tags (`seraph/obj/v3` for a record's signed
-attributes, `seraph/cert/v2` for a certificate's signed bytes, and, design intent (#2123),
-`seraph/cert/v3`), so neither half hashes the message
+attributes, `seraph/cert/v2` and `seraph/cert/v3` for a certificate's signed bytes), so neither half
+hashes the message
 first and the Ed25519 half needs no context of its own. Seraph's encoding of the composite is its
 own, like the formats above, and not the X.509 encoding of the IETF composite signature drafts.
 
@@ -485,15 +485,16 @@ own, like the formats above, and not the X.509 encoding of the IETF composite si
 Implemented by [`shared/objsig`](../shared/objsig/README.md), which xtask links to sign and the
 bootloader to verify.
 
-Seraph's certificate is a fixed 5,409-byte record, not X.509: no ASN.1 parser enters the
-bootloader, and the composite is the only algorithm (§ Composite Signature). A root (an anchor of
-the trust store) issues it to a signing key:
+Seraph's certificate is a fixed-length record, not X.509: no ASN.1 parser enters the bootloader,
+and the composite is the only algorithm (§ Composite Signature). A root (an anchor of the trust
+store) issues it to a signing key or an intermediate, and an intermediate to a signing key. A
+version-2 certificate is 5,409 bytes:
 
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 16 | Domain tag: `seraph/cert/v2` padded with NUL bytes to 16 |
-| 16 | 1,984 | `subject_key`: the signing key's composite public key |
-| 2,000 | 16 | `issuer_key_id`: the key id of the root that issued it |
+| 16 | 1,984 | `subject_key`: the certified key's composite public key |
+| 2,000 | 16 | `issuer_key_id`: the key id of the key that issued it |
 | 2,016 | 8 | `serial` |
 | 2,024 | 4 | `usage` (below) |
 | 2,028 | 4 | `min_security_version` |
@@ -501,11 +502,9 @@ the trust store) issues it to a signing key:
 | 2,036 | 3,373 | `signature`: the issuer's composite signature over bytes 0 to 2,035 |
 
 The `usage` mask is a set of roles in the numbering of § Signed Attributes (Role bits): the roles
-the key may sign, and `CERTIFY` when the key may issue certificates. A certificate's `CERTIFY` bit
-is clear: the chain is at most two keys deep (a root, a signing key, the object), so a signing key
-certifies nothing; design intent (#2123), version 3 adds one intermediate (below). A root signs an
-object directly when its record carries no certificate; design intent (#2123), only a root whose
-usage lacks `CERTIFY` (§ Certificate Format, Chains).
+the key may sign, and `CERTIFY` when the key may issue certificates. An intermediate's certificate
+has `CERTIFY` set and a signing key's has it clear. A root signs an object directly when its record
+carries no certificate, and only a root whose usage lacks `CERTIFY` (§ Certificate Format, Chains).
 
 A certificate has no validity dates: the system has no trusted clock at boot
 ([platform-requirements.md](platform-requirements.md) lists the RTC as no boot dependency).
@@ -513,10 +512,11 @@ Security versions and revocation take the place of expiry: `min_security_version
 `max_security_version` bound what the key may sign, so a key of one release line cannot sign an
 object of a later one.
 
-**Version 3.** Design intent, not yet implemented (#2123). The bootloader, procmgr and
-`shared/objsig` read version 3 beside version 2; xtask writes it only once the floor raise of
-§ Trust Store, Migration, has retired every bootloader unable to read it (#2124, #2127). A
-version-3 certificate is a fixed 5,474-byte record:
+**Version 3.** The bootloader, procmgr and `shared/objsig` read version 3 beside version 2. A
+build signs with version 2 alone until the floor raise of § Trust Store, Migration, has retired
+every bootloader unable to read version 3 (#2124, #2127); until then only the `signing` test case
+writes it ([testing.md](testing.md) § Gating, Signature refusals). A version-3 certificate is a
+fixed 5,474-byte record:
 
 | Offset | Size | Field |
 |---|---|---|
@@ -534,17 +534,19 @@ group lies under a non-empty prefix when it equals the prefix or begins with the
 `.`, so a prefix matches only at a component boundary. A certificate's prefix lies under its
 issuer's when its issuer is a certified key with a non-empty prefix; an anchor carries no prefix. A
 certificate whose usage holds any role but app carries an empty prefix (#2126), so a prefix is never
-read as a limit on a role it does not constrain; until #2126, every non-empty prefix is refused at
-verification (#2123).
+read as a limit on a role it does not constrain; until #2126 defines the app role, every non-empty
+prefix is refused at verification.
 
-**Chains.** With version 3, a chain is at most three keys deep: a root, at most one intermediate,
-and the signing key. The intermediate's certificate, issued by the root, has `CERTIFY` set; the
-signing key's, issued by the root or by the intermediate, has it clear. A key whose usage holds
+**Chains.** A chain is at most three keys deep: a root, at most one intermediate, and the signing
+key. The intermediate's certificate, issued by the root, has `CERTIFY` set; the signing key's,
+issued by the root or by the intermediate, has it clear. A certificate's version does not depend on
+its place in the chain. A key whose usage holds
 `CERTIFY` signs no record, whether the usage is a certificate's or an anchor's: a root that
 certifies signs only certificates, so it may be kept offline by the check, and a root that signs
-objects directly is enrolled without `CERTIFY`. Each link narrows: a certified key's roles lie
-within its issuer's usage, its security-version range within its issuer's when the issuer is
-certified, and its prefix under its issuer's. The root may then stay offline while an intermediate
+objects directly is enrolled without `CERTIFY`. Each link narrows: a record's roles lie within the
+usage of every link, the anchor's included, and its security version within the range of every
+certificate, so a link granted more than its issuer gains nothing; and a certificate's prefix lies
+under its issuer's. The root may then stay offline while an intermediate
 certifies the keys that sign.
 
 ---
@@ -717,9 +719,10 @@ a store that would not fit. A request whose result would pass the bound is refus
 naming the bound; nothing of it is applied.
 
 **Trust requests.** A trust request is the file `\EFI\seraph\trust-request` on the ESP
-([boot-media.md](boot-media.md) § The ESP), at most 64 KiB (design intent, #2124:
-`REQUEST_MAX_LEN`, the length of the largest well-formed request of version 2, trailer
-included):
+([boot-media.md](boot-media.md) § The ESP), at most 128 KiB, which holds a request the enrolled
+store's bound admits with a trailer of `MAX_RECORDS` records of two version-3 certificates each
+(design intent, #2124: `REQUEST_MAX_LEN`, the length of the largest well-formed request of version
+2, trailer included):
 
 | Offset | Size | Field |
 |---|---|---|
@@ -852,8 +855,8 @@ program, data, configuration, enrolment), whatever else it holds, and no other r
 machine-configuration, owner-trust and boot-configuration are bound by the freshness of their own
 kind, an app's by its set's `sequence` (§ Seals and Sets), a provisioning statement's by its
 index's `sequence` (§ Scopes), and a boot configuration the local signer signs by its counter
-([#1416](https://github.com/kottlerg/seraph/issues/1416)). A key's certificate range still bounds
-every record it signs.
+([#1416](https://github.com/kottlerg/seraph/issues/1416)). The certificate ranges of a key's chain
+still bound every record it signs.
 
 The floor rises only when a release raises its store's floor (§ Signing), a deliberate revocation,
 and not on every release; design intent (#2124), the release that brings the enrolled store's
@@ -892,39 +895,36 @@ returns the body, with the attributes and the anchor of the record that passed, 
    `record_count` is 1 to `MAX_RECORDS`; `records_len` is at most the object's length less 16.
 2. **Records.** Every record parses: its lengths obey § Record and § Signed Attributes, its
    `algorithm` is 2, its attributes carry their domain tag, a `roles` set that obeys § Signed
-   Attributes and a defined `arch` value, its certificate (when present) carries its domain tag, a
-   clear `CERTIFY` bit, no undefined usage bit and a range whose maximum is at least its minimum,
-   and the records fill the record block exactly. Design intent (#2123): of two certificates, the
-   first has `CERTIFY` set and the second clear, and a version-3 certificate's prefix obeys
-   § Certificate Format, Prefix. A body whose last 8 bytes are the footer magic is
+   Attributes and a defined `arch` value, each certificate carries a domain tag of version 2 or 3,
+   no undefined usage bit, a range whose maximum is at least its minimum and, in version 3, a prefix
+   that obeys § Certificate Format, Prefix; a lone certificate has `CERTIFY` clear, and of two the
+   first has it set and the second clear; and the records fill the record block exactly. A body
+   whose last 8 bytes are the footer magic is
    a nested trailer. Any of these errors refuses the object, whatever the other records hold.
 3. **Hash.** The verifier computes the SHA-512 of the body once.
 4. **Records in order.** The object passes on the first record that passes every check below. A
    record passes when:
    - its signing key chains to an anchor: with no certificate, `signer_key_id` is an anchor's key
-     id and the anchor is the signing key (design intent, #2123: and the anchor's `usage` lacks
-     `CERTIFY`); with a certificate, `issuer_key_id` is an anchor's key
-     id, that anchor's `usage` has `CERTIFY`, the certificate's composite signature verifies under
-     the anchor's key, and `signer_key_id` is the key id of `subject_key`; design intent (#2123),
-     with two certificates, the first is issued by such an anchor as above, the second's
+     id, the anchor is the signing key, and the anchor's `usage` lacks `CERTIFY`; with
+     certificates, the first's `issuer_key_id` is an anchor's key id, that anchor's `usage` has
+     `CERTIFY` and the first's signature verifies under the anchor's key; with two, the second's
      `issuer_key_id` is the key id computed from the first's `subject_key` and its signature
-     verifies under that key, and `signer_key_id` is the key id of the second's `subject_key`;
-   - neither the anchor's key id nor the signing key's is revoked (design intent: nor the
-     intermediate's);
-   - every role of `roles` is in the signing key's usage (with a certificate, in both the
-     certificate's and the anchor's; design intent, in every certificate's of the chain and the
-     anchor's), and `roles` holds a role of the caller's set;
-   - design intent (#2123, #2126): each certificate's prefix lies under its issuer's, and a
-     certificate whose usage holds a role but app carries none;
+     verifies under that key; and `signer_key_id` is the key id of the last certificate's
+     `subject_key`;
+   - no key id of the chain is revoked: the anchor's, the intermediate's or the signing key's;
+   - every role of `roles` is in the usage of the anchor and of every certificate of the chain,
+     and `roles` holds a role of the caller's set;
+   - each certificate's prefix lies under its issuer's, and, until #2126 defines the app role, every
+     prefix is empty; design intent (#2126): a certificate whose usage holds a role but app carries
+     none;
    - `name` and `arch` equal the caller's;
    - `body_len` and `body_hash` equal the body's length and hash;
    - `security_version` is at least the store's floor (design intent, #2126: when `roles` holds a
-     release-line role, § Rollback Floor) and, with a certificate, inside the certificate's range
-     (design intent: inside every certificate's);
+     release-line role, § Rollback Floor) and inside the range of every certificate of the chain;
    - `signature` verifies under the signing key as a composite signature, both halves
      (§ Composite Signature).
 5. **Refusal.** When no record passes, the object is refused. The refusal says whether any record
-   named an anchor (by `signer_key_id` without a certificate, by the certificate's
+   named an anchor (by `signer_key_id` without a certificate, by the first certificate's
    `issuer_key_id` with one) and, when one did, the check the first such record failed, so a log
    tells an object from an untrusted root from one whose trusted record failed.
 
@@ -934,10 +934,10 @@ the signature check of a record whose anchor key and certificate give a held dig
 The check is a function of those bytes alone, and a digest stands for them unless SHA-512
 collides, on which every signature already rests, so the result is the one a fresh verification
 gives; every other check of step 4 is made for every record. A digest is 64 bytes where the key
-and the certificate are 7,393. The bootloader holds the certificates for the whole boot, so the
-certificate every object of one signing key carries is verified once. Design intent (#2123): each
-certificate of a chain is held under its own issuer's key, an intermediate's certificate under the
-anchor's and the signing key's under the intermediate's.
+and the certificate are at most 7,458. Each certificate of a chain is held under its own issuer's
+key, an intermediate's certificate under the anchor's and the signing key's under the
+intermediate's. The bootloader holds the certificates for the whole boot, so each certificate of the
+chain every object of one signing key carries is verified once.
 
 A record that chains to no anchor is how one object carries the signatures of several parties:
 each system passes over the records of roots it does not trust and accepts the object on the one
@@ -1046,8 +1046,9 @@ declares `runs-unsealed`, in a process tree its profile flags, and what it creat
 agent. It is a capability, not a mode or a mount.
 
 Each create therefore costs one composite verification of its image, with the SHA-512 of the
-image, and one more, of the signer's certificate, when procmgr's certificate cache
-(`CERTIFICATE_CACHE_LEN`, 4, the oldest replaced first) does not hold it, or when another create's
+image, and one more for each certificate of the signer's chain, two at most, that procmgr's
+certificate cache (`CERTIFICATE_CACHE_LEN`, 8, the oldest replaced first) does not hold, or that
+another create's
 write-back of the cache lost it ([`shared/objsig`](../shared/objsig/README.md)). A composite
 verification is one Ed25519 verification and one ML-DSA-65 verification (§ Composite Signature
 states their cost in the bootloader). On x86_64 under KVM they cost procmgr about what they cost
@@ -1332,12 +1333,14 @@ and the roles, 1 to 9, the key is certified for, so an identity of the earlier E
 one certified before the configuration or the enrolment role existed, in the directory it used, is
 never loaded;
 xtask refuses a directory `SERAPH_SIGNING_DIR` names that holds one of another format, saying that
-its format is the reason, and a signing key the build's trust store does not trust for every role,
-naming the roles it lacks. xtask refuses a directory or a key file whose canonical path lies inside
-the work tree, `target/` included. CI generates its keys per build job in the runner's temporary
-directory; `build-test.yml`'s build job ships them to the cells of its run with the tree they
-sign, as an artifact kept three days, and the other jobs discard them with the job. No store but the
-ones those jobs build trusts them.
+its format is the reason, a signing key the build's trust store does not trust for every role,
+naming the roles it lacks, and an identity without a certificate whose key is an anchor of that
+store holding `CERTIFY`: a key that is its own root signs only as an anchor without `CERTIFY`, since
+a root that certifies signs no record (§ Certificate Format, Chains). xtask refuses a directory or a
+key file whose canonical path lies inside the work tree, `target/` included. CI generates its keys
+per build job in the runner's temporary directory; `build-test.yml`'s build job ships them to the
+cells of its run with the tree they sign, as an artifact kept three days, and the other jobs discard
+them with the job. No store but the ones those jobs build trusts them.
 
 **External signer.** In place of a key file, xtask runs a configured signer command
 (`SERAPH_SIGNER`): it receives the encoded signed attributes on its standard input and writes the

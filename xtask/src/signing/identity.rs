@@ -13,8 +13,8 @@
 //!   ML-DSA-65 seed of its composite key, absent when an external signer holds
 //!   the key;
 //! - `signer.cert`: the signing key's 5,409-byte certificate, or, for a signing
-//!   key that is itself a root, `signer.pub`, its 1,984-byte composite public
-//!   key;
+//!   key that is itself a root, an anchor without `CERTIFY`, `signer.pub`, its
+//!   1,984-byte composite public key;
 //! - `trust.store`: a trust store of the anchors the identity contributes.
 //!
 //! An absent or empty directory gets a local identity on first use
@@ -75,13 +75,13 @@ impl Seed
     }
 
     /// The secret's composite public key.
-    fn public_key(&self) -> PublicKey
+    pub(super) fn public_key(&self) -> PublicKey
     {
         composite::public_key(&self.0)
     }
 
     /// The composite signature of `message`.
-    fn sign(&self, message: &[u8]) -> Result<Signature>
+    pub(super) fn sign(&self, message: &[u8]) -> Result<Signature>
     {
         composite::sign(&self.0, message).map_err(|e| err!("signing ({e:?})"))
     }
@@ -119,7 +119,7 @@ pub struct Identity
 {
     key: KeySource,
     public: Box<PublicKey>,
-    certificate: Option<Box<[u8; cert::LEN]>>,
+    certificate: Option<Box<[u8; cert::LEN_V2]>>,
     store: Vec<u8>,
 }
 
@@ -182,7 +182,7 @@ impl Identity
         let public = match &certificate
         {
             Some(bytes) => Box::new(
-                *Certificate::parse(bytes)
+                *Certificate::parse(&bytes[..])
                     .map_err(|e| err!("not a certificate ({e:?})"))?
                     .body
                     .subject_key,
@@ -223,7 +223,7 @@ impl Identity
     }
 
     /// The signing key's encoded certificate; `None` when the key is a root.
-    pub fn certificate(&self) -> Option<&[u8; cert::LEN]>
+    pub fn certificate(&self) -> Option<&[u8; cert::LEN_V2]>
     {
         self.certificate.as_deref()
     }
@@ -420,7 +420,7 @@ pub fn generate(dir: &Path, fill: &mut dyn FnMut(&mut [u8; 32])) -> Result<()>
 struct LocalFiles
 {
     seed: Seed,
-    certificate: Box<[u8; cert::LEN]>,
+    certificate: Box<[u8; cert::LEN_V2]>,
     store: Vec<u8>,
 }
 
@@ -431,7 +431,10 @@ fn local_identity(fill: &mut dyn FnMut(&mut [u8; 32])) -> Result<LocalFiles>
     let seed = Seed::drawn(fill);
     let root_key = root.public_key();
     let subject_key = seed.public_key();
+    // Version 2: a bootloader older than version 3 reads it, and the build
+    // writes no prefix (docs/signing.md § Certificate Format, Version 3).
     let body = CertificateBody {
+        version: cert::Version::V2,
         subject_key: &subject_key,
         issuer_key_id: key_id(&root_key),
         serial: 1,
@@ -441,12 +444,13 @@ fn local_identity(fill: &mut dyn FnMut(&mut [u8; 32])) -> Result<LocalFiles>
         },
         min_security_version: 0,
         max_security_version: u32::MAX,
+        prefix: b"",
     };
     let encoding = |e| err!("encoding the signing key's certificate ({e:?})");
-    let mut signed = Box::new([0u8; cert::SIGNED_LEN]);
-    body.encode_signed(&mut signed).map_err(encoding)?;
-    let mut certificate = Box::new([0u8; cert::LEN]);
-    body.encode(&root.sign(&signed[..])?, &mut certificate)
+    let mut signed = Box::new([0u8; cert::SIGNED_LEN_V2]);
+    body.encode_signed(&mut signed[..]).map_err(encoding)?;
+    let mut certificate = Box::new([0u8; cert::LEN_V2]);
+    body.encode(&root.sign(&signed[..])?, &mut certificate[..])
         .map_err(encoding)?;
     let anchor = AnchorSpec {
         key: &root_key,
@@ -544,14 +548,15 @@ fn read_exact<const N: usize>(path: &Path) -> Result<Box<[u8; N]>>
         .map_err(|bytes| err!("{} holds {} bytes, not {N}", path.display(), bytes.len()))
 }
 
-/// A certificate file's bytes, checked to be exactly one certificate.
-fn parse_certificate(bytes: &[u8]) -> Result<Box<[u8; cert::LEN]>>
+/// A certificate file's bytes, checked to be exactly one version-2
+/// certificate, the version the build signs under.
+fn parse_certificate(bytes: &[u8]) -> Result<Box<[u8; cert::LEN_V2]>>
 {
-    let raw = <&[u8; cert::LEN]>::try_from(bytes).map_err(|_| {
+    let raw = <&[u8; cert::LEN_V2]>::try_from(bytes).map_err(|_| {
         err!(
             "{} bytes, not a {}-byte certificate",
             bytes.len(),
-            cert::LEN
+            cert::LEN_V2
         )
     })?;
     Certificate::parse(raw).map_err(|e| err!("not a certificate ({e:?})"))?;

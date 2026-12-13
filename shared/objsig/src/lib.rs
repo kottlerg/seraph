@@ -24,7 +24,10 @@
 //! - [`composite`]: the composite signature, Ed25519 and ML-DSA-65, that
 //!   every record and certificate carries.
 //! - [`attrs`]: the signed attributes a record's signature covers.
-//! - [`cert`]: the fixed-layout certificate a root issues to a signing key.
+//! - [`cert`]: the fixed-layout certificate, of version 2 or 3, an anchor
+//!   issues to an intermediate or a signing key, or an intermediate to a
+//!   signing key.
+//! - [`prefix`]: the identifier prefix a version-3 certificate carries.
 //! - [`store`]: the trust store: anchors, revoked key ids, security floor.
 //! - [`enrol`]: the trust store enrolled in firmware storage, the change
 //!   request that alters it, and its merge with the built-in store.
@@ -43,6 +46,7 @@ pub mod embed;
 pub mod enrol;
 pub mod index;
 pub mod name;
+pub mod prefix;
 #[cfg(any(test, kani, fuzzing))]
 pub mod property;
 pub mod store;
@@ -59,7 +63,7 @@ pub use cert::{Certificate, CertificateBody};
 pub use index::{INDEX_NAME, Index, IndexError, Names};
 pub use name::{NAME_MAX, name_is_canonical, name_is_component, name_is_install_path};
 pub use store::{Anchor, AnchorSpec, TrustStore};
-pub use trailer::{Record, RecordSpec, Records, Signed, encode_trailer, split, trailer_len};
+pub use trailer::{Chain, Record, RecordSpec, Records, Signed, encode_trailer, split, trailer_len};
 pub use verify::{
     CERTIFICATE_CACHE_LEN, CertificateCache, Expectation, RecordFailure, Refusal, Verified, verify,
     verify_cached,
@@ -329,8 +333,9 @@ pub enum EncodeError
     EmptyName,
     /// A record's role set breaks a rule of [`RoleSet::is_signable`].
     Roles,
-    /// A certificate's usage has `CERTIFY`, or its security-version range
-    /// is empty.
+    /// A certificate's security-version range is empty, or its prefix is
+    /// not in its form or is in a version-2 certificate; or a record's
+    /// certificates are not a chain the parser takes.
     Certificate,
     /// A trust store holds no anchor, an anchor's label is empty, longer
     /// than [`store::LABEL_LEN`] or holds a NUL, or the anchors or revoked
@@ -362,12 +367,12 @@ pub enum ParseError
     RecordsLength,
     /// The records overrun the record block or leave bytes of it unused.
     RecordBlock,
-    /// A record's `record_len` is not 3,397 + `attrs_len` + 5,409 ×
-    /// `cert_count`.
+    /// A record's fields do not end where its `record_len` does: it is
+    /// not 3,397 + `attrs_len` + its certificates' lengths.
     RecordLength,
     /// A record's `algorithm` is not 2 (the composite).
     Algorithm,
-    /// A record's `cert_count` is above 1.
+    /// A record's `cert_count` is above 2.
     CertificateCount,
     /// The signed attributes are shorter than their fixed part, longer than
     /// a record holds, or not 99 + `name_len` bytes long.
@@ -380,15 +385,22 @@ pub enum ParseError
     Arch,
     /// The signed name is empty.
     EmptyName,
-    /// A certificate does not begin with its domain tag.
+    /// A certificate does not begin with the domain tag of a version.
     CertificateDomain,
+    /// A certificate is not as long as its version.
+    CertificateLength,
     /// A certificate's usage has a bit no role and not `CERTIFY` has.
     CertificateUsage,
-    /// A certificate's usage has `CERTIFY`.
+    /// A record's certificates hold `CERTIFY` out of its place: the last
+    /// certificate holds it, or one before it lacks it.
     CertificateCertify,
     /// A certificate's `max_security_version` is below its
     /// `min_security_version`.
     CertificateRange,
+    /// A version-3 certificate's `prefix_len` is above 64, a byte of its
+    /// prefix field after the prefix is not NUL, or its prefix is not in the
+    /// form of [`prefix::is_prefix`].
+    CertificatePrefix,
     /// The body ends in the footer magic: the object holds a nested
     /// trailer.
     NestedTrailer,
@@ -427,7 +439,8 @@ mod tests
     extern crate std;
     use std::vec::Vec;
 
-    use super::{Attributes, Certificate, Index, Names, TrustStore, cert, property, split};
+    use super::{Attributes, Certificate, Index, Names, TrustStore, property, split};
+    use crate::cert::Version;
     use crate::enrol::{EnrolledStore, TrustRequest};
 
     /// The checked-in fuzz inputs of the kinds given (`seeds`,
@@ -473,24 +486,36 @@ mod tests
             taken(&|bytes| split(bytes).is_ok_and(|signed| signed.records().count() == 2)),
             "no seed is an object of two records"
         );
-        assert!(
-            taken(&|bytes| {
-                split(bytes)
-                    .is_ok_and(|signed| signed.records().any(|record| record.certificate.is_some()))
-            }),
-            "no seed is an object of a certified record"
-        );
+        for count in 1..=crate::trailer::MAX_CERTIFICATES
+        {
+            assert!(
+                taken(&|bytes| {
+                    split(bytes).is_ok_and(|signed| {
+                        signed
+                            .records()
+                            .any(|record| record.certificates.len() == count)
+                    })
+                }),
+                "no seed is an object of a record of {count} certificates"
+            );
+        }
         assert!(
             taken(&|bytes| Attributes::parse(bytes).is_ok()),
             "no seed is signed attributes"
         );
+        for version in [Version::V2, Version::V3]
+        {
+            assert!(
+                taken(&|bytes| {
+                    Certificate::parse(bytes).is_ok_and(|parsed| parsed.body.version == version)
+                }),
+                "no seed is a certificate of {version:?}"
+            );
+        }
         assert!(
-            taken(&|bytes| {
-                bytes
-                    .first_chunk::<{ cert::LEN }>()
-                    .is_some_and(|raw| Certificate::parse(raw).is_ok())
-            }),
-            "no seed is a certificate"
+            taken(&|bytes| Certificate::parse(bytes)
+                .is_ok_and(|parsed| !parsed.body.prefix.is_empty())),
+            "no seed is a certificate with a prefix"
         );
         assert!(
             taken(&|bytes| TrustStore::parse(bytes).is_ok_and(|store| !store.revoked().is_empty())),

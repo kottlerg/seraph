@@ -425,7 +425,7 @@ const STAGED_RECIPES: &str = "system/config/svcmgr/services";
 /// the sysroot stages a services-layer harness
 /// (`crate::svctest_stage::services_layer`); a test image when a recipe it
 /// stages in `system/config/svcmgr/services/` names a test feature or
-/// publishes a `:deny` name ([`layers::installed`]); the default image otherwise.
+/// publishes a negative-test twin ([`layers::installed`]); the default image otherwise.
 ///
 /// # Errors
 /// When the staged recipes are two harnesses' (`services_layer`), or a staged

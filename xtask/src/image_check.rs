@@ -787,7 +787,7 @@ mod tests
     }
 
     // Defect caught: a default image publishing a no-authority twin (`pwrmgr.deny`, which only
-    // a refusal test resolves) passing the check: a recipe whose `provides` names a `:deny`
+    // a refusal test resolves) passing the check: a recipe whose `provides` names such a twin
     // entry judged a system file.
     #[test]
     fn a_default_image_publishing_a_deny_twin_is_refused()

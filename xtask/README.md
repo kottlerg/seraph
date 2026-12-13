@@ -768,16 +768,16 @@ layer's image, whose root and data partitions hold no file. When the staged serv
 `svctest.svc` or `ubench.svc`, it writes a services-layer image, which holds no file of the programs
 layer (`/programs/`, `/system/tests/programs/`, `/system/tests/usertest`, and every recipe that
 names one). When a staged recipe names a test feature (usertest's, a case's fixture's) or publishes
-a `:deny` name (pwrmgr's and acpid's test recipes), it writes a test image, the whole system with
-its test features. Otherwise it writes the default image, the whole system without any test
+a negative-test twin (pwrmgr's and acpid's test recipes), it writes a test image, the whole system
+with its test features. Otherwise it writes the default image, the whole system without any test
 feature: nothing under `/system/tests/`, and neither `test-dma`, nor the test recipes, class files
-and data files, nor the ktest bundle's list. A file no install row
-places fails the pack, and so does a staging whose services hold the recipes of two harnesses
-(`svctest.svc`, `ubench.svc`, `usertest.svc`): an image boots one harness, so the pack names each
-recipe and how it is staged rather than leave one out, and the way back is a full `mkdisk`, then the
-one harness's staging. `--svctest` and `--ubench` remove from `system/config/svcmgr/services/` every
-recipe that names a file of the programs layer (the autostarted `terminal` and the default sessiond
-among them) or another services-layer harness, and stage sessiond's test recipe
+and data files, nor the ktest bundle's list. A file no install row places fails the pack, and so
+does a staging whose services hold the recipes of two harnesses (`svctest.svc`, `ubench.svc`,
+`usertest.svc`): an image boots one harness, so the pack names each recipe and how it is staged
+rather than leave one out, and the way back is a full `mkdisk`, then the one harness's staging.
+`--svctest` and `--ubench` remove from `system/config/svcmgr/services/` every recipe that names a
+file of the programs layer (the autostarted `terminal` and the default sessiond among them) or
+another services-layer harness, and stage sessiond's test recipe
 (`system/config/svcmgr/tests/sessiond.svc`, whose session leader is the fixture
 `/system/tests/fixtures/programs/leader`) over the default one, so a later `--repack-only` keeps the
 composition and the boot runs no program.

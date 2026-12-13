@@ -191,11 +191,19 @@ fn stray_caps_phase(caps: &Caps)
     let ipc_buf = current_ipc_buf();
     let root = std::os::seraph::root_dir_cap();
     assert_ne!(root, 0, "vfsd_namespace_stray_caps: no root_dir_cap");
-    let (config, kind, _) = ns_lookup(root, b"system", 0xFFFF, ipc_buf)
+    let (system, kind, _) = ns_lookup(root, b"system", 0xFFFF, ipc_buf)
         .unwrap_or_else(|e| panic!("vfsd_namespace_stray_caps: NS_LOOKUP(/, system): {e:#x}"));
     assert_eq!(
         kind, 1,
         "vfsd_namespace_stray_caps: /system must be a directory"
+    );
+    let (config, kind, _) = ns_lookup(system, b"config", 0xFFFF, ipc_buf).unwrap_or_else(|e| {
+        panic!("vfsd_namespace_stray_caps: NS_LOOKUP(/system, config): {e:#x}")
+    });
+    let _ = syscall::cap_delete(system);
+    assert_eq!(
+        kind, 1,
+        "vfsd_namespace_stray_caps: /system/config must be a directory"
     );
     for case in &CASES
     {
@@ -214,7 +222,7 @@ fn stray_caps_phase(caps: &Caps)
     std::env::set_current_dir("/data")
         .expect("vfsd_namespace_stray_caps: set_current_dir(/data) after the remount");
     std::os::seraph::log!(
-        "vfsd_namespace_stray_caps: vfsd deleted the caps of {} requests on /system",
+        "vfsd_namespace_stray_caps: vfsd deleted the caps of {} requests on /system/config",
         CASES.len()
     );
 }

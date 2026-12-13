@@ -315,18 +315,19 @@ seed-only ([ipc-interface.md § Label 4](ipc-interface.md#label-4-query_endpoint
 | *(none)* | `0` (unbadged) | Plain SEND, for an endpoint whose server gates no label on a verb-bit: a consumer can badge an unbadged SEND itself ([Capability Model](../../../docs/capability-model.md#verb-bit-authority-pattern)). e.g. `timed`. |
 | `:auth` | `1 << 63` | The first verb bit, the one a server's primary `*_AUTHORITY` gate tests — the server's `badge & (1 << 63)` gate passes. Seed-only: `QUERY_ENDPOINT` refuses the name. e.g. `pwrmgr.shutdown:auth`. |
 | `:grant` | `1 << 63` | As `:auth`, and svcmgr publishes the SEND with `GRANT`, so each recipe seeding the name receives `SEND\|GRANT` and can move caps to the provider in its calls. Seed-only, as `:auth`, so `QUERY_ENDPOINT` never yields `GRANT`. e.g. `sessiond.operator:grant`. |
-| `:deny` | `1` | Present so the cap resolves, but the authority gate fails. The negative-test twin. e.g. `pwrmgr.deny:deny`. |
+| `:deny` | `1` | Present so the cap resolves, but the authority gate fails: a negative-test twin, e.g. `pwrmgr.deny:deny`, or a stop source's endpoint ([`stop_source`](#stop_source)). |
 
 ```
 provides = pwrmgr.shutdown:auth pwrmgr.deny:deny
 ```
 
-A `:deny` name exists only for a test to resolve, so a recipe that provides one is a test feature:
-the image packer makes an image staging one a test image and the image check refuses one in the
-default image ([Testing](../../../docs/testing.md) § Harnesses). pwrmgr's and acpid's default
-recipes provide no `:deny` name; their test recipes under `/system/config/svcmgr/tests/`, which the
-test images stage over them ([Testing](../../../docs/testing.md) § Gating), add `pwrmgr.deny:deny`
-and `acpid.deny:deny`.
+A negative-test twin is named `<provider>.deny` and exists only for a refusal test to resolve, so a
+recipe that provides a name of that form is a test feature: the image packer makes an image staging
+one a test image and the image check refuses one in the default image
+([Testing](../../../docs/testing.md) § Harnesses). A `:deny` entry under another name, such as a
+stop source's endpoint, is no twin. pwrmgr's and acpid's default recipes provide no twin; their test
+recipes under `/system/config/svcmgr/tests/`, which the test images stage over them
+([Testing](../../../docs/testing.md) § Gating), add `pwrmgr.deny:deny` and `acpid.deny:deny`.
 
 A `:grant` name is for a server whose clients hand it capabilities: sessiond's interfaces hand it
 each session's end queue, death relay and stdio rings. A seeder of the name can send the provider

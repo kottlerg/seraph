@@ -657,8 +657,8 @@ pub fn installed(path: &str, read: impl FnOnce() -> Result<Vec<u8>>) -> Result<I
 /// (its `binary`, its `argv`, its `env`, its `namespace`; comment lines
 /// aside): the highest layer of them, the services layer, which svcmgr is of,
 /// at least; and the test role when it names a test feature or publishes a
-/// no-authority twin ([`provides_deny`]). A path no install row holds counts
-/// for nothing.
+/// negative-test twin ([`provides_test_twin`]). A path no install row holds
+/// counts for nothing.
 #[must_use]
 pub fn recipe(text: &str) -> Install
 {
@@ -671,7 +671,7 @@ pub fn recipe(text: &str) -> Install
         .filter(|line| !line.trim_start().starts_with('#'));
     for line in lines
     {
-        if provides_deny(line)
+        if provides_test_twin(line)
         {
             named.role = Role::Test;
         }
@@ -690,17 +690,21 @@ pub fn recipe(text: &str) -> Install
     named
 }
 
-/// Whether the recipe line `line` is a `provides` line with a `:deny` entry:
-/// a no-authority twin, which exists only for a refusal test to resolve
-/// (services/svcmgr/docs/service-definitions.md § `provides`), so the recipe
-/// that publishes it is a test feature and the default image holds none.
-fn provides_deny(line: &str) -> bool
+/// Whether the recipe line `line` is a `provides` line that publishes a
+/// negative-test twin, a name of the form `<provider>.deny`, which exists only
+/// for a refusal test to resolve (services/svcmgr/docs/service-definitions.md
+/// § `provides`), so the recipe that publishes it is a test feature and the
+/// default image holds none. A `:deny` entry under another name (a stop
+/// source's endpoint, § `stop_source` there) is no twin.
+fn provides_test_twin(line: &str) -> bool
 {
     line.split_once('=').is_some_and(|(key, value)| {
         key.trim() == "provides"
-            && value
-                .split_whitespace()
-                .any(|entry| entry.ends_with(":deny"))
+            && value.split_whitespace().any(|entry| {
+                let name = entry.split_once(':').map_or(entry, |(name, _)| name);
+                name.rsplit_once('.')
+                    .is_some_and(|(_, last)| last == "deny")
+            })
     })
 }
 
@@ -759,7 +763,7 @@ pub enum Image
     /// of the programs layer.
     Services,
     /// An image whose staged recipes name a test feature (usertest's, a case's
-    /// fixture's) or publish a `:deny` name (pwrmgr's and acpid's test
+    /// fixture's) or publish a negative-test twin (pwrmgr's and acpid's test
     /// recipes): the whole system with its test features.
     Harness,
     /// The default image, which stages no test: the whole system and no test
@@ -1342,9 +1346,11 @@ mod tests
         assert_eq!((tampered.layer, tampered.role), (programs, system));
     }
 
-    // Defect caught: a recipe publishing a no-authority twin (`pwrmgr.deny`,
+    // Defect caught: a recipe publishing a negative-test twin (`pwrmgr.deny`,
     // `acpid.deny`) taken as a system file, so the default image could
-    // publish a name that exists only for the refusal tests.
+    // publish a name that exists only for the refusal tests; or a recipe
+    // publishing another name `:deny` (a stop source's endpoint) taken as a
+    // test feature.
     #[test]
     fn a_recipe_providing_a_deny_twin_is_a_test_feature()
     {
@@ -1366,6 +1372,11 @@ mod tests
                  pwrmgr.deny:deny\n"
             ),
             (services, Role::Test)
+        );
+        // A stop source's endpoint published `:deny` is no twin.
+        assert_eq!(
+            judged("binary = /system/services/x\nprovides = x.ctl:deny\nstop_source = program\n"),
+            (services, Role::System)
         );
         // A comment naming the twin, or another key, publishes nothing.
         assert_eq!(

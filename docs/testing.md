@@ -65,8 +65,9 @@ layer and the layers below and nothing above.
   record ([`xtask/src/disk.rs`](../xtask/src/disk.rs)): the kernel layer's for the ktest bundle,
   a services-layer image when svctest or ubench is staged, a test image, the whole system with its
   test features, when a staged recipe names a test feature (usertest's, a case's fixture's) or
-  publishes a no-authority twin (a `:deny` name of its `provides`, which only a refusal test
-  resolves: pwrmgr's and acpid's test recipes publish `pwrmgr.deny` and `acpid.deny`), and
+  publishes a negative-test twin (a `provides` name of the form `<provider>.deny`, which only a
+  refusal test resolves: pwrmgr's and acpid's test recipes publish `pwrmgr.deny` and `acpid.deny`),
+  and
   the default image, the whole system without any test feature, otherwise. Every pack reads its
   images back and fails when they hold a file their kind does not
   ([xtask/README.md](../xtask/README.md#the-image-check) § The image check).
@@ -335,11 +336,11 @@ To enable a harness for a boot, copy its recipe from
 `cargo xtask build`, then repack with `cargo xtask mkdisk --repack-only` before
 `cargo xtask run` (`run` boots the existing `disk.img`, and a normal `mkdisk`
 re-mirror prunes the hand-staged recipe). A staged recipe that names a test feature, usertest's
-among them, or publishes a `:deny` name, as pwrmgr's and acpid's test recipes do, makes the pack
-write a test image, the whole system with its test features; a sysroot that stages none packs the
-default image, which holds no test feature ([Harnesses](#harnesses)). svctest and ubench are staged
-by `mkdisk` itself: svctest with a fixture set (`--svctest ci|burn-in|none|crash-endpoint`, below),
-ubench with `--ubench`:
+among them, or publishes a negative-test twin, as pwrmgr's and acpid's test recipes do, makes the
+pack write a test image, the whole system with its test features; a sysroot that stages none packs
+the default image, which holds no test feature ([Harnesses](#harnesses)). svctest and ubench are
+staged by `mkdisk` itself: svctest with a fixture set (`--svctest ci|burn-in|none|crash-endpoint`,
+below), ubench with `--ubench`:
 
 ```sh
 cargo xtask build

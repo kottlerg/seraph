@@ -3,10 +3,13 @@
 Static source files mirrored into the sysroot during `cargo xtask build`. Every
 file's path under `rootfs/` becomes its path under `sysroot/`; no rename or
 remap table is involved. The mirror is authoritative over the subtrees it owns
-(`system/config/`, `system/tests/data/`, `data/machine/`): a file deleted from `rootfs/` is removed
-from the sysroot (and the disk image) on the next `cargo xtask build` or `mkdisk`. Build-installed
-binaries and the synthesised `data/owners/svctest/` and `system/tests/data/bench.bin` fixtures live
-in the sysroot but outside `rootfs/`, and are never pruned.
+(`system/config/`, `system/tests/data/`, `data/`, both `data/machine/` and `data/owners/`): a file
+under them that no build step installed is removed from the sysroot (and the disk image) on the
+next `cargo xtask build` or `mkdisk`, so a file deleted from `rootfs/` goes. The synthesised
+`data/owners/svctest/` and `system/tests/data/bench.bin` fixtures survive the prune only because
+the build adds each to the set it keeps (`install_rootfs` in `xtask/src/sysroot.rs`); a new
+synthesised fixture under these subtrees is added there too. Build-installed binaries live outside
+them and are never pruned.
 
 This directory holds the non-binary parts of the runtime image: system
 configuration (svcmgr `.svc` recipes) and pre-populated data files for

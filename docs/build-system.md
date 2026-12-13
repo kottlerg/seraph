@@ -585,9 +585,10 @@ The `esp/` and root-partition trees are populated from two sources:
 - Static files in [`rootfs/`](../rootfs/) are mirrored directly into
   the sysroot — every file's path under `rootfs/` is its path under
   `sysroot/`. The mirror is authoritative over the subtrees it owns
-  (`system/config/`, `data/`): files deleted from `rootfs/` are pruned from the
-  sysroot on the next build, while the installed binaries above and the
-  synthesised `data/svctest/` fixtures are left untouched (see
+  (`system/config/`, `system/tests/data/`, `data/`): files deleted from
+  `rootfs/` are pruned from the sysroot on the next build, while the installed
+  binaries above, outside those subtrees, and the synthesised fixtures, which
+  the build keeps by name, are left untouched (see
   [`rootfs/README.md`](../rootfs/README.md)).
 
 Each packing of a disk image signs the kernel, the ELF images under `system/services/`, `programs/`

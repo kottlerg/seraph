@@ -455,8 +455,9 @@ pub fn record_arch(ctx: &BuildContext, arch: Arch) -> Result<()>
 /// Top-level sysroot subtrees the rootfs mirror owns exclusively: rootfs static
 /// files, the repository's data files ([`install_data_files`]), the files the
 /// file-system tests read (`system/tests/data/`) and the synthesised
-/// `data/owners/svctest/` and `system/tests/data/bench.bin` fixtures. The prune pass is authoritative over these
-/// and only these. Build-owned trees (`system/kernel/`, `esp/`,
+/// `data/owners/svctest/` and `system/tests/data/bench.bin` fixtures, which
+/// survive the prune because [`install_rootfs`] keeps each. The prune pass is
+/// authoritative over these and only these. Build-owned trees (`system/kernel/`, `esp/`,
 /// `system/services/`, `programs/`, the rest of `system/tests/`) and metadata
 /// (`.arch`, `.harness`, `.image-harness`, `.ktest-selection`, `NvVars`) are
 /// deliberately absent, so a scoping mistake cannot delete a binary.

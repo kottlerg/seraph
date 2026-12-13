@@ -228,42 +228,41 @@ fn parts_reading(block: &[u8]) -> Result<(RecordParts<'_>, &[u8]), ParseError>
     {
         return Err(ParseError::RecordLength);
     }
-    let mut at = chain_at;
+    let mut tail = range(record, chain_at, record.len().saturating_sub(chain_at));
     let mut certificates = [&[][..]; 2];
     for slot in certificates.iter_mut().take(usize::from(cert_count))
     {
-        let tail = range(record, at, record.len().saturating_sub(at));
         if tail.len() < 16
         {
             return Err(ParseError::RecordLength);
         }
-        let Some(len) = certificate_len(tail)
+        // Each version's length is cut in its own arm, so the bytes after
+        // the certificate begin at one of two places, which a proof reads
+        // the next tag at.
+        let cut = match certificate_len(tail)
+        {
+            None => return Err(ParseError::CertificateDomain),
+            Some(5409) => tail.split_at_checked(5409),
+            Some(_) => tail.split_at_checked(5474),
+        };
+        let Some((certificate, after)) = cut
         else
         {
-            return Err(ParseError::CertificateDomain);
-        };
-        if tail.len() < len
-        {
             return Err(ParseError::RecordLength);
-        }
-        *slot = range(record, at, len);
-        at = at.saturating_add(len);
+        };
+        *slot = certificate;
+        tail = after;
     }
-    if record.len() != at.saturating_add(3373)
-    {
-        return Err(ParseError::RecordLength);
-    }
-    let Some(signature) = record
-        .get(at..)
-        .and_then(|bytes| <&[u8; 3373]>::try_from(bytes).ok())
+    let Ok(signature) = <&[u8; 3373]>::try_from(tail)
     else
     {
         return Err(ParseError::RecordLength);
     };
+    let chain_len = record.len().saturating_sub(chain_at).saturating_sub(3373);
     let parts = RecordParts {
         signer_key_id: bytes_at(block, 8),
         signed: range(record, 24, attrs_len),
-        chain: range(record, chain_at, at.saturating_sub(chain_at)),
+        chain: range(record, chain_at, chain_len),
         certificates,
         signature,
     };
@@ -291,7 +290,7 @@ pub(crate) fn parts_holds(block: &[u8]) -> Result<(RecordParts<'_>, &[u8]), Pars
                     && parts
                         .certificates
                         .iter()
-                        .zip(want.certificates)
+                        .zip(want.certificates.iter())
                         .all(|(cut, read)| same_place(cut, read))
                     && ptr::eq(parts.signature, want.signature)
                     && ptr::eq(rest, want_rest),

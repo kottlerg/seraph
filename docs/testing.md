@@ -3139,10 +3139,11 @@ slower than run 45738265526 did. In it, boot-firmware's three shards then took 6
 so the crate is split in five, which put it at 518 s at most by that run's times. devmgr-firmware's
 four shards took 186 to 557 s and elf's two 439 and 377 s. In the five-way split's run (`build-test`
 run 45811677579), devmgr-firmware's four shards took 259 to 723 s, so the crate is split in five,
-and objsig's one job 594 s. Each job adds about 1.5 minutes of setup and build. The whole set runs
-as 22 jobs side by side. In that run, the 19 jobs of the three-way split took 22.5 minutes from the
-first start to the last end, as runners came free beside the rest of the run, which ended a minute
-later.
+and objsig's one job 594 s; objsig's chain proofs then took its harnesses to 916 s on a local host,
+so it is split in three, which put it at 352 s at most by that host's times. Each job adds about
+1.5 minutes of setup and build. The whole set runs as 22 jobs side by side. In that run, the 19
+jobs of the three-way split took 22.5 minutes from the first start to the last end, as runners came
+free beside the rest of the run, which ended a minute later.
 
 Kani verifies sequential code only: concurrency stays with the booted harnesses and the coverage
 tiers above. It compiles inline assembly to a failing check, so a harness fails only if it reaches

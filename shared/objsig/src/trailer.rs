@@ -12,7 +12,7 @@
 //! signature check.
 
 use crate::attrs::Attributes;
-use crate::cert::{Certificate, Version};
+use crate::cert::{Certificate, LEN_V2, LEN_V3, Version};
 use crate::composite;
 use crate::wire::{Reader, Writer};
 use crate::{EncodeError, KeyId, ParseError, Signature};
@@ -413,10 +413,16 @@ pub(crate) fn record_parts(block: &[u8]) -> Result<(RecordParts<'_>, &[u8]), Par
 fn cut_certificate(bytes: &[u8]) -> Result<(&[u8], &[u8]), ParseError>
 {
     let tag = bytes.first_chunk::<16>().ok_or(ParseError::RecordLength)?;
-    let version = Version::of_domain(tag).ok_or(ParseError::CertificateDomain)?;
-    bytes
-        .split_at_checked(version.encoded_len())
-        .ok_or(ParseError::RecordLength)
+    // Each version's length is cut in its own arm, so the bytes after the
+    // certificate begin at one of two places, never at a computed one, which
+    // keeps a proof's read of the next tag at fixed offsets (docs/testing.md
+    // § Bounded verification).
+    match Version::of_domain(tag).ok_or(ParseError::CertificateDomain)?
+    {
+        Version::V2 => bytes.split_at_checked(LEN_V2),
+        Version::V3 => bytes.split_at_checked(LEN_V3),
+    }
+    .ok_or(ParseError::RecordLength)
 }
 
 /// Decode the fields of a record.
@@ -969,9 +975,10 @@ mod tests
 /// is [`record_parts`] then [`record_of`], its state the rest of the block,
 /// and it is proven by induction: the footer proof shows that the walk
 /// starts on the block the footer gives, the bytes between the body and the
-/// footer; the record-cut proof runs the step's cut on any block, so the rest
-/// it hands the next step is the block after the record, wherever the record
-/// ends; the record-decode proofs run its decode on any fields of each
+/// footer; the record-cut proofs, one for a header that names no
+/// certificate or too many and one for a header that names one or two, run
+/// the step's cut on any block, so the rest it hands the next step is the
+/// block after the record, wherever the record ends; the record-decode proofs run its decode on any fields of each
 /// certificate count and length; and the close proof checks what the walk
 /// leaves. The attributes and the certificates the decode reads are proven on
 /// any input by the proofs of `attrs.rs` and `cert.rs`. What lies outside
@@ -1000,20 +1007,57 @@ mod proofs
         let _ = property::footer_holds(&bytes[..len]);
     }
 
-    /// Every block of at most 14,446 bytes is cut into the fields of the
-    /// record at its start, or refused as the record's header, length and
-    /// certificates' tags judge it: 14,446 bytes hold a record of two
-    /// version-3 certificates whose attributes are 100 bytes (the fixed part
-    /// and a one-byte name), and one byte after it, so each refusal, a record
-    /// of no, one and two certificates of either version, a record
-    /// overrunning the block and one leaving bytes after it are reached.
-    /// Loops: the cut of at most two certificates, and in each the compares
-    /// of its 16-byte tag with the two versions' tags.
+    /// Every block of at most 3,498 bytes whose header names no certificate,
+    /// or more than two, is cut into the fields of the record at its start,
+    /// or refused as the record's header and length judge it: 3,498 bytes
+    /// hold a record of no certificate whose attributes are 100 bytes (the
+    /// fixed part and a one-byte name), and one byte after it, so each
+    /// refusal of the header, a record of no certificate at every attributes'
+    /// length, a record overrunning the block and one leaving bytes after it
+    /// are reached. [`a_block_of_certificates_cuts_into_its_record_fields`]
+    /// proves the counts of one and two. Loops: none past the header's reads.
     #[kani::proof]
     #[kani::unwind(17)]
     fn every_block_cuts_into_its_record_fields()
     {
-        let bytes: [u8; 14_446] = kani::any();
+        let bytes: [u8; 3_498] = kani::any();
+        kani::assume(bytes[5] == 0 || usize::from(bytes[5]) > MAX_CERTIFICATES);
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        let _ = property::parts_holds(&bytes[..len]);
+    }
+
+    /// Every block of at most 14,446 bytes whose header names one or two
+    /// certificates and 100 bytes of attributes is cut into the fields of the
+    /// record at its start, or refused as its header, its length and the
+    /// certificates' tags judge it: 14,446 bytes hold a record of two
+    /// version-3 certificates and one byte after it, so a record of one
+    /// certificate and of two of each pair of versions, each refusal of a
+    /// certificate's tag and length, a record overrunning the block and one
+    /// leaving bytes after it are reached. The attributes' length only moves
+    /// where the first certificate starts, a cut
+    /// [`every_block_cuts_into_its_record_fields`] proves at every length,
+    /// and each certificate is cut by one step from where the one before it
+    /// ends. The cut reads no byte but the header's and the tags', so those
+    /// are any bytes and every other byte is zero, which stands for any.
+    /// Loops: the cut of at most two certificates, and in each the compares
+    /// of its 16-byte tag with the two versions' tags.
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn a_block_of_certificates_cuts_into_its_record_fields()
+    {
+        let mut bytes = [0u8; 14_446];
+        let header: [u8; 24] = kani::any();
+        kani::assume(header[5] == 1 || header[5] == 2);
+        bytes[..24].copy_from_slice(&header);
+        bytes[6..8].copy_from_slice(&100u16.to_le_bytes());
+        // The first tag after the attributes, and the second after a first
+        // certificate of either version.
+        for at in [124, 124 + cert::LEN_V2, 124 + cert::LEN_V3]
+        {
+            let tag: [u8; 16] = kani::any();
+            bytes[at..at + 16].copy_from_slice(&tag);
+        }
         let len: usize = kani::any();
         kani::assume(len <= bytes.len());
         let _ = property::parts_holds(&bytes[..len]);

@@ -825,8 +825,11 @@ fields:
   authority names nothing beyond itself carries that authority as rights of
   kind 0, not as a kind of its own.
 - Rights are the labels within a kind. A server serves a label only on a badge
-  of the label's kind carrying the label's rights (`Badge::grants`), and
-  replies `UNAUTHORIZED` otherwise.
+  of the label's kind carrying the label's rights (`Badge::grants`). A server
+  that serves through the request gate refuses any other with
+  `REQUEST_REFUSED` and the wrong-kind or missing-right reason
+  ([IPC Design § Request Contract](ipc-design.md#request-contract)); any other
+  server replies `UNAUTHORIZED`.
 - Only the server and its trusted minters mint a badge of a kind other than
   0, or one carrying rights: the set-once rule above means a holder of a
   badged cap cannot re-derive one. An un-badged SEND on a gated endpoint stays

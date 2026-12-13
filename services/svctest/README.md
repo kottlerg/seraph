@@ -241,7 +241,7 @@ services/svctest/
         ├── pwrmgr.rs          # Shutdown cap-deny check, terminal shutdown, `reboot` role
         ├── svcmgr.rs          # Handover refused; publish gate; badged SEND; seed-only; round 2;
         │                      #   stray caps
-        ├── sessiond.rs        # sessiond's operator interface: gate refusals, interface registration
+        ├── sessiond.rs        # sessiond's operator interface: gate refusals, registration
         │                      #   refusals, a session's leader, listed jobs, stopped whole
         ├── oom.rs             # Out-of-memory policy: memhog filled until oomd stops it, a
         │                      #   stop source's job stopped first, a held write resumed
@@ -794,11 +794,13 @@ it under before the fill. In every case memhog's next instance answers `PROBE` w
 0 pages ([oomd](../oomd/README.md)).
 
 The `sessiond_operator` phase (`phases/sessiond.rs`, right after the svcmgr phases) fails when
-`caps[15]` is not set. Through the stop SEND svcmgr hands svctest for sessiond, operator labels must
-reply `UNAUTHORIZED`, as must stop labels through the operator SEND, and operator labels through
-`sessiond.deny`, with no cap. `OPEN_SESSION` under an
-unregistered nonce replies `UNKNOWN_INTERFACE`, `REGISTER_INTERFACE` of another version
-`VERSION_MISMATCH`, and a second one under one nonce `INVALID_ARGUMENT`. A cap of the wrong type or
+`caps[15]` is not set. sessiond's request gate must refuse with `REQUEST_REFUSED`, its reason and
+no cap: a label sessiond does not define (an unknown label); operator labels through the stop SEND
+svcmgr hands svctest for sessiond, and stop labels through the operator SEND (a wrong kind);
+operator labels through `sessiond.deny` (a missing right); `REGISTER_INTERFACE` with a second data
+word (the word count); and `REGISTER_INTERFACE` without its cap and `OPEN_SESSION` with a second
+one (the cap count). `OPEN_SESSION` under an unregistered nonce replies `UNKNOWN_INTERFACE`, and a
+second `REGISTER_INTERFACE` under one nonce `INVALID_ARGUMENT`. A cap of the wrong type or
 rights replies `INVALID_ARGUMENT`: a POST cap as `REGISTER_INTERFACE`'s end queue, a RECV cap as
 `OPEN_SESSION`'s relay, and a notification as `SESSION_STDIO`'s memory cap, which also ends the
 session, whose relay is then posted. A session runs the [`leader`](../fixtures/leader/README.md)

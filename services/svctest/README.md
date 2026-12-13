@@ -676,7 +676,8 @@ window svctest copies `spawn-target` to `/data/svctest/reserve-staged` and renam
 node, so the walk is warm and takes no page of the driver's node table (svctest cannot write the
 root volume, and the `/data` driver runs the same code). Check 5, first in the window, before the
 kill: svctest walks each of the 128 empty files under `/system/tests/fixtures/cold-names/`, which
-the build installs on the root volume of a test image and nothing walks before
+the build installs on the root volume of a services-layer image or a test image and nothing walks
+before
 (`svctest_fixtures::COLD_NAMES`); each walk must succeed or be refused `OutOfResources`, and at
 least one must be refused, since their nodes need a page of the root mount's driver's node table,
 which the driver charges to a sub-node outside the reserve. After the window the first name refused

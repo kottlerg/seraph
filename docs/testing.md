@@ -398,7 +398,8 @@ name each. Under `/system/services/drivers/` is
 [`test-dma`](../services/drivers/test-dma/README.md), the test-only driver of the `edu` DMA test
 device. Under `/system/tests/drivers/` is [`test-fault`](../services/drivers/test-fault/README.md),
 a test-only fault-injection driver that no drivers-directory pass at boot reads: devmgr binds it
-only through `BIND_DRIVERS`, from the signed index a test image's pack writes in that directory.
+only through `BIND_DRIVERS`, from the signed index the pack of a services-layer image or a test
+image writes in that directory.
 Under `/system/tests/fixtures/` are the test fixtures the harnesses spawn, sourced from
 [`services/fixtures/`](../services/fixtures/README.md): under `/system/tests/fixtures/programs/` the
 ones spawned as programs, `crashme`, `debugger`, `fsbench`, `leader`, `program-modes`,

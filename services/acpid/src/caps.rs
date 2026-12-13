@@ -7,9 +7,9 @@
 //!
 //! svcmgr delivers three capabilities: `caps[0]`, the RECV on acpid's own
 //! service endpoint (`provides`), on which svcmgr publishes `acpid.power`,
-//! and in a test image `acpid.deny`; `caps[1]`, the `devmgr.acpi` seed, a SEND on
-//! devmgr's registry endpoint badged `REGISTRY_QUERY_AUTHORITY |
-//! ACPI_AUTHORITY`; and `caps[2]`, the `logd.flush` seed, a SEND on the
+//! and in an svctest or test image `acpid.deny`; `caps[1]`, the
+//! `devmgr.acpi` seed, a SEND on devmgr's registry endpoint badged
+//! `REGISTRY_QUERY_AUTHORITY | ACPI_AUTHORITY`; and `caps[2]`, the `logd.flush` seed, a SEND on the
 //! master log endpoint badged `LOG_FLUSH_AUTHORITY`, through which acpid
 //! waits for logd to write its line before a write that ends the machine.
 

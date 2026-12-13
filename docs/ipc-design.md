@@ -389,6 +389,67 @@ to a fault-blocked thread, whose reply the kernel reads as a disposition
 
 ---
 
+## Interface Versions
+
+Implementation status: the release note and procmgr's check of it at create are design intent;
+not yet implemented ([#2319](https://github.com/kottlerg/seraph/issues/2319)). Until its server
+serves its requests through the request gate (§ Request Contract), a protocol keeps its version
+constant and its check, as [shared/ipc/README.md](../shared/ipc/README.md) § Wire Stability lists
+them.
+
+The rules are [conventions.md](conventions.md) § ABI / wire-protocol versions: a released label
+keeps its request shape, reply shape and meaning, and from v1.0.0 a change adds a label and retires
+the old one only at a release whose notes announce it; every binary declares the release it was
+built for in its `.note.seraph.release` note, and procmgr refuses to create a process from a binary
+that declares a release newer than the image's or older than `MIN_SERVED_RELEASE`. This section
+applies them to each kind of IPC peer.
+
+A version is a value the sender states, so it decides compatibility and never authority: the gate
+keeps a server safe from every request, whatever release sent it. No request carries a version
+word and no badge carries a version: a badge has no field for one, and every copy of a badge keeps
+the value of its first mint ([capability-model.md](capability-model.md) § Badges), so a
+transferred capability would carry its first holder's version. A retired label is an unknown label
+to the gate, so the gate's refusal is that label's version check, made at use. The check at create
+refuses a whole binary of a release the image does not serve before it runs.
+
+| Peer | Mechanism | Reason |
+|---|---|---|
+| A badged service | Released labels keep their meaning; the client's release is checked at create | The client is a binary procmgr created, and the service serves every label of every release from `MIN_SERVED_RELEASE` to the image's |
+| A namespace capability minted by an fs server | The same; a node badge carries no version | The holder of a node capability is a binary procmgr created, whichever capability it reached it through |
+| A capability transferred between clients | Not applicable | What moves is a capability: its server serves every label of the served releases, and the receiver's release was checked when it was created |
+| A spawn-time endowment | Not applicable to its capabilities, as above; `PROCESS_ABI_VERSION` for the `ProcessInfo` page | `ProcessInfo` is a handover structure with one writer and one reader, checked at the child's startup; the check at create refuses a binary of another release first |
+| A kernel-originated fault message | Fault kinds keep their meaning; the handler's release is checked at create | The kernel is part of the image; a fault kind is added only with an outcome that is safe for a handler that does not know it, a kill |
+| A bootstrap round | Round kinds keep their meaning; both binaries' releases are checked at create | The creator and the child may be binaries of different releases: the creator sends only round kinds every served release knows, and the child refuses a kind it does not know |
+| std's release endpoint | Released labels keep their meaning; the sender sends only labels every served release knows | The endpoint is served by std in the app, and the fs driver, a binary of the image, calls it, so the served releases bind the sender |
+
+A sender toward a binary it did not build sends only labels and round kinds that every release from
+`MIN_SERVED_RELEASE` to the image's serves. A retired label surfaces at use for a binary inside the
+served releases, and only to a binary that sends it.
+
+### Reconciliation with the release plans
+
+- **One SDK per image before v1.0.0** (D45 of
+  [#682](https://github.com/kottlerg/seraph/issues/682)). `MIN_SERVED_RELEASE` is the image's
+  release and a newer release is refused, so the check at create admits on image N exactly the
+  binaries the SDK of release N builds, and an unsupported pair is refused at create, not served
+  with a misread request. Labels MAY change in place before v1.0.0 because no binary of another
+  release runs. A development image between releases carries the last release's number, since the
+  version changes only in the release PR ([conventions.md](conventions.md) § Release Production),
+  so it is not an image a release's SDK targets.
+- **One version per snapshot** (D54 of [#683](https://github.com/kottlerg/seraph/issues/683)). A
+  snapshot's packages are built with the snapshot's SDK, so each declares the image's release, and
+  a whole-system upgrade moves the image and the packages together. A mixed state, a rollback to a
+  previous boot environment under newer packages or an interrupted upgrade, is refused at create.
+  System services change only with a boot environment, so the server side of every badged service
+  is the image's.
+- **Breaking changes after v1.0.0** (D75 of [#687](https://github.com/kottlerg/seraph/issues/687)).
+  A breaking change to a label adds a label instead of bumping a constant; the old label is served
+  until a release that announces its retirement with its migration, and `MIN_SERVED_RELEASE` rises
+  only at a release whose notes announce it. A handover structure keeps its version constant,
+  bumped at each breaking change.
+
+---
+
 ## Receive-Failure Policy
 
 `SYS_IPC_RECV` grows the receiver's CSpace to `MSG_CAP_SLOTS_MAX` free slots before parking.
@@ -464,5 +525,6 @@ The kernel does not provide:
 [services/fixtures/program-modes/README.md](../services/fixtures/program-modes/README.md),
 [logd IPC interface](../services/logd/docs/ipc-interface.md),
 [procmgr IPC Interface](../services/procmgr/docs/ipc-interface.md),
+[shared/ipc/README.md](../shared/ipc/README.md),
 [shared/namespace-protocol/README.md](../shared/namespace-protocol/README.md),
 [shared/recv-pool/README.md](../shared/recv-pool/README.md)

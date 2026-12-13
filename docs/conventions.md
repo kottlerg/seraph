@@ -52,15 +52,31 @@ child's `Cargo.toml`.
 
 ### ABI / wire-protocol versions
 
-Hand-maintained integer constants that version cross-boundary protocols; where a protocol has a
-handshake or handover point, the constant is checked there at runtime to gate compatibility.
+The program interface is what a binary built apart from the image relies on: the system calls, the
+handover structures, the IPC labels of `shared/ipc` and the protocol crates, the bootstrap rounds,
+and the kernel's fault messages. It changes under the rules below, which
+[docs/ipc-design.md](ipc-design.md) § Interface Versions applies to each kind of IPC peer.
 
-- Constants live inside the crate that owns the protocol: the ABI crates for
-  `BOOT_PROTOCOL_VERSION`, `PROCESS_ABI_VERSION`, and `INIT_PROTOCOL_VERSION`, and `shared/ipc` for
-  the per-namespace `<NAMESPACE>_LABELS_VERSION` constants.
-- One protocol = one version constant. Every breaking change to that protocol MUST bump its
-  constant.
-- ABI protocol versions are independent of the project version and of Cargo crate versions.
+- A handover structure with one writer and one reader has a hand-maintained integer constant in the
+  ABI crate that owns it: `BOOT_PROTOCOL_VERSION`, `INIT_PROTOCOL_VERSION` and
+  `PROCESS_ABI_VERSION`. Every breaking change to its layout or field semantics MUST bump the
+  constant, and the reader refuses a mismatch where the structure is handed over.
+- An IPC label, a system call number, a bootstrap round kind and a fault kind each name one request
+  shape, one reply shape and one meaning. Before v1.0.0 a change MAY alter one in place. From v1.0.0
+  a change to a released one MUST add a new one and leave the old one served, and the old one is
+  retired only at a release whose notes announce the retirement and its migration.
+- Every binary declares the release it was built for, the project version of its `process-abi`, in
+  its `.note.seraph.release` note. procmgr refuses to create a process from a binary without the
+  note, or from one that declares a release newer than the image's or older than the oldest release
+  the image serves (`MIN_SERVED_RELEASE`). Before v1.0.0 the oldest release served is the image's
+  own. From v1.0.0 it rises only at a release whose notes announce it. (Design intent; not yet
+  implemented: [#2319](https://github.com/kottlerg/seraph/issues/2319).)
+- No request carries a version word, and no badge carries a version. Until its server serves its
+  requests through the request gate, a protocol keeps its `<NAMESPACE>_LABELS_VERSION` constant
+  and the check `shared/ipc`'s README lists (§ Wire Stability), and every breaking change to it
+  MUST bump that constant.
+- These versions are independent of Cargo crate versions; the release a binary declares is a
+  project version.
 
 ### Cargo crate versions
 
@@ -831,6 +847,7 @@ Producing a release for tag `v<X>.<Y>.<Z>`:
 ## Summarized By
 
 [abi/syscall/README.md](../abi/syscall/README.md), [Build System](build-system.md),
-[Documentation Standards](documentation-standards.md),
+[Documentation Standards](documentation-standards.md), [IPC Design](ipc-design.md),
 [docs/releases/README.md](releases/README.md), [Testing](testing.md),
+[shared/hwrng-protocol/README.md](../shared/hwrng-protocol/README.md),
 [shared/ipc/README.md](../shared/ipc/README.md), [xtask/README.md](../xtask/README.md)

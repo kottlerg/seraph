@@ -26,10 +26,11 @@ budget beyond it for its body arena.
 (`#[repr(C)]` structs, fixed-width integer-repr enums); no dependencies outside `core` (the
 optional `rustc-std-workspace-core` facade stands in for `core` when std builds the crate).
 While the kernel is pre-stable the syscall ABI is fluid and may change freely between releases;
-`KERNEL_VERSION` here tracks the project version (see
-[docs/conventions.md](../../docs/conventions.md)), not syscall-ABI breaks. Where a protocol has a
-handshake or handover point, its `*_VERSION` constant is checked there (see
+from v1.0.0 a system call number and a fault kind keep their meaning, and a change adds a new one
+(see
 [docs/conventions.md § ABI / wire-protocol versions](../../docs/conventions.md#abi--wire-protocol-versions)).
+`KERNEL_VERSION` here tracks the project version (see
+[docs/conventions.md](../../docs/conventions.md)), not syscall-ABI breaks.
 
 Both the kernel and all userspace components import this crate. The bootloader does not.
 

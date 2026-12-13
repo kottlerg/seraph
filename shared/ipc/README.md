@@ -126,10 +126,18 @@ failure. The state machine is host-tested over a stand-in for the three syscalls
 ## Wire Stability
 
 The per-service label modules (`procmgr_labels`, `vfsd_labels`, `ns_labels`, `fs_labels`, and the
-rest) define inter-process wire formats. Each module has a `*_LABELS_VERSION` constant that is
-bumped, per the version rule in docs/conventions.md § [ABI / wire-protocol
-versions](../../docs/conventions.md#abi--wire-protocol-versions), on any breaking change: a label
-added, removed, or repurposed, or a payload shape changed. The constants fall into four categories.
+rest) define inter-process wire formats. They change under the rules of docs/conventions.md
+§ [ABI / wire-protocol versions](../../docs/conventions.md#abi--wire-protocol-versions), which
+[docs/ipc-design.md](../../docs/ipc-design.md) § Interface Versions applies to each kind of IPC
+peer: a released label keeps its request shape, reply shape and meaning, no request carries a
+version word, and procmgr checks the release each binary declares when it creates the process
+(design intent; not yet implemented, [#2319](https://github.com/kottlerg/seraph/issues/2319)).
+
+Until its server serves its requests through the request gate
+([docs/ipc-design.md](../../docs/ipc-design.md) § Request Contract), each module keeps a
+`*_LABELS_VERSION` constant, bumped on any breaking change: a label added, removed, or repurposed,
+or a payload shape changed. The change that moves a server to the gate removes its constants and
+their checks. The constants fall into four categories.
 Handshake-checked namespaces carry the version in their first-contact handshake, and the receiver
 rejects a mismatch; `devmgr_labels` and `devmgr_dma_labels` instead carry it in `data[0]` of every
 request, which devmgr checks each time, and `iommu_labels` does the same, checked by the IOMMU
@@ -149,9 +157,9 @@ label modules in `src/lib.rs` lists which namespace falls in which category.
 
 | Document | Content |
 |---|---|
-| [docs/ipc-design.md](../../docs/ipc-design.md) | Message format, call/reply model, receive-failure policy |
+| [docs/ipc-design.md](../../docs/ipc-design.md) | Message format, call/reply model, request contract, interface versions, receive-failure policy |
 | [docs/process-lifecycle.md](../../docs/process-lifecycle.md) | Creator-to-child bootstrap and `ProcessInfo` handover |
-| [docs/conventions.md](../../docs/conventions.md) | Version-constant rule for wire protocols (§ ABI / wire-protocol versions) |
+| [docs/conventions.md](../../docs/conventions.md) | Interface-version rules for wire protocols (§ ABI / wire-protocol versions) |
 | [shared/namespace-protocol/README.md](../namespace-protocol/README.md) | `NS_*` wire format carried under `ns_labels` |
 
 ---

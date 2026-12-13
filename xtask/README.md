@@ -2867,28 +2867,26 @@ JSON alone.
 
 ### `cargo xtask release-scope`
 
-Print the scope of a release review as JSON, for the `release-review` workflow
-(`.claude/workflows/release-review.js`), which has no file or process access of its own and
-reads the scope through agents that return this command's output.
+Write the scope of a release review as workflow data scripts, for the `release-review` workflow
+(`.claude/workflows/release-review.js`), which has no file or process access of its own and loads
+them itself with the runtime's `workflow({scriptPath})` (§ Workflow data scripts).
 
 ```
-cargo xtask release-scope --from <previous tag> [--head <rev>] [--page-entries <n>]
-cargo xtask release-scope --from <previous tag> --head <sha> [--page-entries <n>] \
-    --page (files|units|issues):<n>
+cargo xtask release-scope --from <previous tag> [--head <rev>]
 ```
 
-The range runs from `--from` to `--head` (`HEAD` by default). Without `--page` the command prints
-the summary: `head` and `from_sha` (full SHAs), `repo_root`, `tree_at_head` (the working tree is
-clean and checked out at the head), `from_ancestor`, `version_at_head` and `version_at_from`
+The range runs from `--from` to `--head` (`HEAD` by default). The scope holds `from` (`--from` as
+given), `head` and `from_sha` (full SHAs), `repo_root`, `tree_at_head` (the working tree is clean
+and checked out at the head), `from_ancestor`, `version_at_head` and `version_at_from`
 (`[workspace.package] version` of the root `Cargo.toml`), `milestones` (the open milestones'
-titles), `page_entries`, and for each of its three lists the count, the page count, and the
-digest of the whole list (`range_file_count`, `range_file_pages`, `range_files_digest`;
-`unit_count`, `unit_pages`, `units_digest`; `open_issue_count`, `open_issue_pages`,
-`open_issues_digest`), `unit_file_entries` (the files of all units together), and `digest`.
+titles), for each of its three lists the count and the digest of the whole list (`range_file_count`,
+`range_files_digest`; `unit_count`, `units_digest`; `open_issue_count`, `open_issues_digest`),
+`unit_file_entries` (the files of all units together), `digest`, and the three lists whole:
+`range_files`, `units` and `open_issues`.
 
 The three lists:
 
-- `files`: one entry per path `git diff --numstat --no-renames <from> <head>` prints, with
+- `range_files`: one entry per path `git diff --numstat --no-renames <from> <head>` prints, with
   `changed` (added plus deleted lines, 0 for a binary file), `at_head`, and `kind`: `rules` under
   `.claude/` or `.github/`, `markdown` for any other `.md` file, `other` for the repository
   metadata files (`LICENSE`, `.gitignore`, `.gitattributes`, `.gitkeep`, `.editorconfig`,
@@ -2897,15 +2895,8 @@ The three lists:
   `pr` (N when the subject is `Merge pull request #N ...`, else 0), `title` (a merge's first
   non-empty body line, else the subject), and `files`, every path
   `git diff --name-only --no-renames <sha>^1 <sha>` prints.
-- `issues`: every open Issue by `number` and `title`, in ascending number. The command refuses a
-  list of 1000 or more, which `gh` may have truncated.
-
-With `--page <list>:<n>` it prints page `n` (1-based) of one list instead: `list`, `head`,
-`from_sha`, `page`, `pages`, `page_entries`, `items`, and `digest`. A page holds at most
-`--page-entries` entries (200 by default): a range file, an open Issue, or one file of a unit, a
-unit with no file counting one. A unit's file list is split where a page fills, so each unit item
-carries `file_count` (the unit's whole count) and `offset` (where its `files` start in the unit's
-list); joining the items of all pages in order restores every unit.
+- `open_issues`: every open Issue by `number` and `title`, in ascending number. The command
+  refuses a list of 1000 or more, which `gh` may have truncated.
 
 Each `digest` is FNV-1a 64 over a sequence of fields, each field's UTF-8 bytes followed by a NUL
 byte, printed as 16 hexadecimal digits; a boolean is `true` or `false` and a number is in decimal.
@@ -2913,30 +2904,30 @@ The fields:
 
 | Digest | Fields, in order |
 |---|---|
-| a whole list | the list's name, then each entry's fields |
-| a page | `list`, `head`, `from_sha`, `page`, `pages`, `page_entries`, then each item's fields |
-| the summary | `summary`, `head`, `from_sha`, `repo_root`, `tree_at_head`, `from_ancestor`, `version_at_head`, `version_at_from`, `page_entries`, the count, page count and digest of `files`, `units` and `issues` in that order, `unit_file_entries`, the number of milestones, then each milestone |
+| a whole list | the list's name (`files`, `units` or `issues`), then each entry's fields |
+| the scope | `summary`, `from`, `head`, `from_sha`, `repo_root`, `tree_at_head`, `from_ancestor`, `version_at_head`, `version_at_from`, the count and digest of `files`, `units` and `issues` in that order, `unit_file_entries`, the number of milestones, then each milestone |
 | a range file | `path`, `changed`, `at_head`, `kind` |
-| a unit (whole list) | `sha`, `pr`, `title`, the number of files, then each file |
-| a unit item (page) | `sha`, `pr`, `title`, `file_count`, `offset`, the number of `files`, then each file |
+| a unit | `sha`, `pr`, `title`, the number of files, then each file |
 | an open Issue | `number`, `title` |
 
-The workflow recomputes every digest: a page or summary an agent truncated or altered fails its
-own digest, and a list joined from its pages must match the summary's count and digest, so a
-short, empty, or altered unit list ends the run with an error instead of a plan. The command's
+The workflow recomputes every digest: an altered scope file fails the scope's digest or the name it
+was loaded by, a scope read for another `--from` fails the check of `from`, and each list must
+match its count and digest, so a short, empty, or altered unit list ends the run with an error
+instead of a plan. The command removes every other scope's files when it writes one (§ Workflow
+data scripts), so the directory holds no index an earlier call left. The command's
 test `the_digest_of_the_shared_vector_is_pinned` and the workflow's self-test pin the digest of
 the same fields to the same value.
 
 ### `cargo xtask threat-scope`
 
-Print the scope of a threat audit of one section of `docs/threat-model.md` as JSON, for the
-`threat-audit` workflow (`.claude/workflows/threat-audit.js`), which, like the release review, has
-no file or process access of its own ([conventions.md](../docs/conventions.md) § Threat audit).
+Write the scope of a threat audit of one section of `docs/threat-model.md` as workflow data
+scripts, for the `threat-audit` workflow (`.claude/workflows/threat-audit.js`), which, like the
+release review, has no file or process access of its own
+([conventions.md](../docs/conventions.md) § Threat audit) and loads them itself (§ Workflow data
+scripts).
 
 ```
-cargo xtask threat-scope --section <name> [--head <rev>] [--page-entries <n>] [--allow-incomplete]
-cargo xtask threat-scope --section <name> --head <sha> [--page-entries <n>] --page issues:<n> \
-    --issues <digest>
+cargo xtask threat-scope --section <name> [--head <rev>] [--allow-incomplete]
 ```
 
 The command reads the document and the files at `--head` (`HEAD` by default) through git. The
@@ -2965,37 +2956,48 @@ The files are packed into shards in that order, never split: a shard holds at mo
 shard, and a file longer than the line bound takes a shard of its own. Each shard lists the scoped
 items (`<label>#<n>`, 1-based) that name one of its files.
 
-Without `--page` the command prints the summary: `head`, `repo_root`, `tree_at_head` (the
-working tree is clean and checked out at the head), `document`, `section`, `slug` (the name's
-ASCII letters and digits in lower case, each other run one hyphen), `system_assumptions` (the
-document's `### System-wide assumptions`, verbatim), `blocks` (each `label`, its raw `text`, and
-its `items` with `text`, `files`, `unresolved` and `unlocated`), `documents` (the existing
-documents the section links), `unanchored`, `unresolved` (item ids), `complete`, `shards` (each
-`lines`, `files` with `path` and `lines`, and `items`), `page_entries`, `open_issue_count`,
-`open_issue_pages`, `open_issues_digest`, `issues_as_of` (when the list was read from GitHub, UTC to
-the minute), and `digest`. With `--page issues:<n>` it prints page `n` (1-based) of the open
-Issues, at most `--page-entries` (200 by default) a page: `list`, `head`, `page`, `pages`,
-`page_entries`, `items` (`number` and `title`), and `digest`.
-
-The summary saves the open Issues it read, with `issues_as_of`, as
-`target/xtask/threat-scope/issues-<open_issues_digest>.json`, and a page is cut from the list that
-`--issues <open_issues_digest>` names, never from GitHub: an Issue filed or closed while the
-workflow fetches the pages changes nothing it receives, so a run does not depend on a quiet
-tracker. A page asked for without `--issues`, or under a digest with no saved list or a saved list
-that does not digest to it, is refused.
+The scope holds `head`, `repo_root`, `tree_at_head` (the working tree is clean and checked out at
+the head), `document`, `section`, `slug` (the name's ASCII letters and digits in lower case, each
+other run one hyphen), `system_assumptions` (the document's `### System-wide assumptions`,
+verbatim), `blocks` (each `label`, its raw `text`, and its `items` with `text`, `files`,
+`unresolved` and `unlocated`), `documents` (the existing documents the section links),
+`unanchored`, `unresolved` (item ids), `complete`, `shards` (each `lines`, `files` with `path` and
+`lines`, and `items`), `open_issue_count`, `open_issues_digest`, `issues_as_of` (when the list
+was read from GitHub, UTC to the minute), `digest`, and `open_issues`, every open Issue by
+`number` and `title`. The command refuses to write the scope of an incomplete section without
+`--allow-incomplete`.
 
 Each `digest` is the FNV-1a 64 of `cargo xtask release-scope`, over these fields:
 
 | Digest | Fields, in order |
 |---|---|
-| the summary | `threat-summary`, `head`, `repo_root`, `tree_at_head`, `document`, `section`, `slug`, `system_assumptions`, the number of blocks, then each block's `label`, `text` and number of items, then each item's `text` and its `files`, `unresolved` and `unlocated` lists; the `documents`, `unanchored` and `unresolved` lists; `complete`, the number of shards, then each shard's `lines`, number of files, each file's `path` and `lines`, and its `items` list; `page_entries`, `open_issue_count`, `open_issue_pages`, `open_issues_digest`, `issues_as_of` |
-| a list in the summary | its length, then each entry |
-| a page | `threat-issues`, `head`, `page`, `pages`, `page_entries`, then each Issue's `number` and `title` |
+| the scope | `threat-summary`, `head`, `repo_root`, `tree_at_head`, `document`, `section`, `slug`, `system_assumptions`, the number of blocks, then each block's `label`, `text` and number of items, then each item's `text` and its `files`, `unresolved` and `unlocated` lists; the `documents`, `unanchored` and `unresolved` lists; `complete`, the number of shards, then each shard's `lines`, number of files, each file's `path` and `lines`, and its `items` list; `open_issue_count`, `open_issues_digest`, `issues_as_of` |
+| a list in the scope | its length, then each entry |
 | the whole open-Issue list | `issues`, then each Issue's `number` and `title` (the release scope's digest of the list) |
 
-The workflow recomputes each digest, so a section text an agent altered or cut ends the run with
-an error before any reviewer runs, and the reviewers read the attacker model as the document
-states it.
+The workflow recomputes each digest and checks that `section` is the section it was called for, so
+an altered scope, or one of another section, ends the run with an error before any reviewer runs,
+and the reviewers read the attacker model as the document states it. The command removes every
+other scope's files when it writes one (§ Workflow data scripts).
+
+### Workflow data scripts
+
+A workflow script has no file or process access; its one read of a file is the runtime's
+`workflow({scriptPath})`, which runs a script file of at most 524288 bytes and returns the value it
+returns. `release-scope` and `threat-scope` write their scope as such data scripts under
+`<repo_root>/target/xtask/release-scope/` and `<repo_root>/target/xtask/threat-scope/`, so the
+scope reaches the workflow without passing through a model. Each file is an `export const meta`
+line followed by `return (<JSON>)`, and each stays under the limit however large the scope: the
+scope's JSON text is cut into parts `scope-<digest>.<k>.js` (1-based), each returning
+`{ part, text }`, and the index `scope-<digest>.js`, written last, returns `{ digest, parts }`.
+Every file is written beside its name and renamed onto it, so no reader sees part of one. Once
+the index is written, the command removes from its directory every file of another scope (a
+`scope-<digest>.js` or `scope-<digest>.<k>.js` another digest names). It prints one JSON object
+on standard output: `path` (the index), `digest` and `parts`. The workflow's one scope agent
+runs the command and returns `path`; the workflow loads the index and each part, joins the
+parts' texts, parses them, checks the digest, and accepts the scope only when it was read for the
+call's own arguments: `release-review`'s `from` (the release scope's `from` field, `--from` as
+given) and `threat-audit`'s `section`.
 
 ### `cargo xtask issue-edit`
 

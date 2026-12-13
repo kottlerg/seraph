@@ -805,6 +805,10 @@ Issue that builds it.
   service grants every ask within the launching job's ceiling, the leader's own included.
 - Until the attention screen ([#2166](https://github.com/kottlerg/seraph/issues/2166), v0.3.0), no
   person consents: the leader refuses every referral.
+- When sessiond stays down after svcmgr's restart budget is spent (its recipe is `critical = no`),
+  no restarted sessiond resets vfsd and logd: the servers' per-session records, and any capability
+  minted for a session that escaped to a process outside every session, last until the next boot
+  ([session-supervision.md](session-supervision.md) § Session end).
 
 ---
 

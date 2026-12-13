@@ -172,15 +172,14 @@ starts each from its profile, creates its leader and its services, holds their h
 their ends, and ends the session. Kill authority over a session's programs, and the path from a
 profile to the authority its processes receive, stay in sessiond and out of every interface.
 
-- **Recipe.** `restart = on_failure`, `critical = no`, `reserve = yes` and
-  `stop_source = program` (§ Stop Sources;
-  [`.svc` Service Definitions § `stop_source`](../services/svcmgr/docs/service-definitions.md#stop_source)).
-  The last two are core roles, so svcmgr never offers sessiond to oomd. A reserve service, it
-  touches what it uses at start and allocates nothing on its list and stop paths, so it answers
-  oomd while the free pool is spent. svcmgr creates every `stop_source` service contained
-  (§ Stop Sources): sessiond's death ends every session, and no session outlives its supervisor.
-  A recipe key has svcmgr give sessiond's procmgr SEND the session-creator capability
-  (§ procmgr Mechanism).
+- **Recipe.** `restart = on_failure`, `critical = no`, `reserve = yes` and `stop_source = program`
+  (§ Stop Sources; [`.svc` Service Definitions
+  § `stop_source`](../services/svcmgr/docs/service-definitions.md#stop_source)). The last two are
+  core roles, so svcmgr never offers sessiond to oomd. A reserve service, it touches what it uses at
+  start and allocates nothing on its list and stop paths, so it answers oomd while the free pool is
+  spent. svcmgr creates every `stop_source` service contained (§ Stop Sources): sessiond's death
+  ends every session, and no session outlives its supervisor. A recipe key has svcmgr give
+  sessiond's procmgr SEND the session-creator capability (§ procmgr Mechanism).
 - **Requirements.** sessiond carries every session on the machine and is not a fatal service, so
   its availability is every session's:
   - its tables grow on demand, with a quota per interface in place of a global cap, and slots
@@ -215,12 +214,14 @@ profile to the authority its processes receive, stay in sessiond and out of ever
   capabilities in its bootstrap rounds, and starts it. A session starts only after the sessions
   and services its profile `requires`. sessiond hands a session no capability that svcmgr
   publishes seed-only, its own seeds included (the session-creator capability, vfsd's and logd's
-  session-minter capabilities). The one exception is a test image's (design intent,
-  [#2120](https://github.com/kottlerg/seraph/issues/2120), which states it in
-  [Testing](testing.md)): sessiond's recipe there is seeded `pwrmgr.shutdown`, and only while it
-  holds that seed does sessiond hand the test profile's leader, as named capabilities, the
-  test-image seeds that profile names (`pwrmgr.shutdown`, `logd.query`, `logd.control`,
-  `pwrmgr.deny`); without the seed it refuses the field.
+  session-minter capabilities). The one exception is a test image's (design intent, #2141;
+  [#2120](https://github.com/kottlerg/seraph/issues/2120) writes it into [Testing](testing.md)
+  § Test-image exception): sessiond's usertest-image recipe, and no other recipe of sessiond's, is
+  seeded `pwrmgr.shutdown`, `pwrmgr.deny`, `logd.query` and `logd.control`. The test profile's
+  shutdown field has sessiond itself invoke `pwrmgr.shutdown` when the leader exits, and sessiond
+  honours the field only while it holds that seed, otherwise refusing the profile at validation and
+  logging the refusal; `logd.query`, `logd.control` and `pwrmgr.deny` reach the leader as named
+  capabilities, which sessiond takes from its own seeds. The leader never holds `pwrmgr.shutdown`.
 - **Restart.** A server session that ends, by its leader's end or an oomd stop, is started again as
   a new session of its profile under the profile's restart limit and backoff. The originals of its
   declared endpoints are held for the profile, not the session (§ Per-session endpoints), so its
@@ -326,15 +327,19 @@ terminal does.
   `hangup_grace` clamped to image policy's `shutdown_grace_max` and to `SHUTDOWN_GRACE_CEILING_MS`
   ([services/pwrmgr/README.md](../services/pwrmgr/README.md)).
 - **sessiond's death.** procmgr destroys every session with it, servers and clients alike. The
-  teardown of sessiond's CSpace revokes nothing ([Capability Model](capability-model.md) §
-  Revocation), so the restarted sessiond's first request over each session-minter capability resets
-  that server: vfsd and logd drop the receive sides and records of every session an earlier instance
-  made, and vfsd revokes every fs-driver endpoint it created for one, so no capability minted for a
-  lost session is served once sessiond is back. Each interface receives its leader's end through the
-  relay and opens a new session once svcmgr has restarted sessiond; the restarted sessiond starts
-  the server sessions its profiles name again, and a new client session reaches their endpoints with
-  fresh SENDs. Every session is lost; that is the cost of keeping no process past the supervisor
-  that can stop it.
+  teardown of sessiond's CSpace revokes nothing ([Capability Model](capability-model.md)
+  § Revocation), so the restarted sessiond's first request over each session-minter capability
+  resets that server: vfsd and logd drop the receive sides and records of every session an earlier
+  instance made, and vfsd revokes every fs-driver endpoint it created for one, so no capability
+  minted for a lost session is served once sessiond is back. Each interface receives its leader's
+  end through the relay and opens a new session once svcmgr has restarted sessiond; the restarted
+  sessiond starts the server sessions its profiles name again, and a new client session reaches
+  their endpoints with fresh SENDs. Every session is lost; that is the cost of keeping no process
+  past the supervisor that can stop it. When sessiond stays down (its recipe is `restart =
+  on_failure`, `critical = no`, so svcmgr's spent restart budget leaves the system running without
+  it), no reset comes: vfsd's, the fs drivers' and logd's per-session records, and any capability
+  minted for a session that escaped to a process outside every session, last until the next boot
+  ([threat-model.md](threat-model.md) § Sessions and Apps, Gaps).
 
 ---
 
@@ -458,13 +463,13 @@ the one class, and sessiond its one source.
   service's key naming its table slot and instance.
 - **sessiond's candidates.** Each job, with the pages of its processes; each session, with its
   node's subtree pages; and the configuration reader while it runs. sessiond lists a session's jobs
-  and stops one through the leader's launcher handle ([Process Lifecycle](process-lifecycle.md) §
-  Jobs and Job Control, **Jobs below a root**). The stop of a job destroys every process of the job,
-  and the job's starter sees the job end through its observation. The stop of a session destroys the
-  leader, which ends the session. Jobs by job id and the reader as a candidate are design intent
-  (#2133, #2156): today a job is a child of the leader, listed with the subtree pages procmgr's
-  child list gives, and its stop destroys that child with its subtree, the starter seeing it end
-  through its death relay.
+  and stops one through the leader's launcher handle ([Process Lifecycle](process-lifecycle.md)
+  § Jobs and Job Control, **Jobs below a root**). The stop of a job destroys every process of the
+  job, and the job's starter sees the job end through its observation. The stop of a session
+  destroys the leader, which ends the session. Jobs by job id and the reader as a candidate are
+  design intent (#2133, #2156): today a job is a child of the leader, listed with the subtree pages
+  procmgr's child list gives, and its stop destroys that child with its subtree, the starter seeing
+  it end through its death relay.
 - **Rank encoding.** A job of a session ranks `r` and the session `2^32 + r`, where `r < 2^32` is
   the rank image policy gives the session's profile, so no session ranks below any job. Today a job
   ranks `RANK_JOB` (0) and a session `RANK_SESSION` (1).

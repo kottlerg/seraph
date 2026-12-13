@@ -30,6 +30,9 @@
 //!   each successor (RISC-V has no user-mode single-step without a debug
 //!   trigger, which the kernel does not program; docs/fault-handling.md
 //!   § Debugging)
+//! - `varstore_isolation.rs` — the running system changes, deletes and
+//!   restores the firmware variable `SecurityFloor` through the variable
+//!   store's flash (docs/boot-media.md § Firmware Variable Store)
 
 pub mod callee_saved;
 pub mod code_stub;
@@ -43,6 +46,7 @@ mod sbi_shutdown;
 pub mod serial;
 mod single_step;
 pub mod user_controls;
+mod varstore_isolation;
 
 use init_protocol::InitInfo;
 
@@ -329,4 +333,8 @@ pub fn run_integration(ctx: &TestContext)
 {
     crate::run_integration_test!("integration::sbi_gating", sbi_gating::run(ctx));
     crate::run_integration_test!("integration::single_step", single_step::run(ctx));
+    crate::run_integration_test!(
+        "integration::varstore_isolation",
+        varstore_isolation::run(ctx)
+    );
 }

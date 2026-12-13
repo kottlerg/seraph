@@ -51,7 +51,10 @@ After step 1 the bootloader reads the firmware's UEFI Secure Boot state, its `Se
 not implement it, setup mode, keys enrolled with verification off, or a `SetupMode` that is
 missing or not of the shape the firmware gives it), or `unknown` when `SecureBoot` is not of
 that shape ([docs/signing.md](../../../docs/signing.md) § Secure Boot). No state stops the boot
-unless the lock requires Secure Boot (below).
+unless the lock requires Secure Boot (below). On riscv64 it then logs that the lock is not in
+force, since the running system can rewrite the firmware variable store the floor and the lock
+live in ([docs/signing.md](../../../docs/signing.md) § Trust Store, The effective lock); every
+riscv64 boot logs it, before anything that can refuse the boot reads the floor or the lock.
 
 It then parses the trust store its build embedded
 ([docs/signing.md](../../../docs/signing.md) § Trust Store), the built-in half of the store
@@ -490,13 +493,15 @@ The bootloader never writes the region's bytes.
 The base is remembered in the UEFI variable `SeraphPstore` under the Seraph vendor GUID: eight
 bytes, the base little-endian, with exactly the attributes non-volatile and boot-services access
 ([uefi-environment.md](uefi-environment.md) § Variable Services). Without runtime access, no
-operating system can set it. `pstore::reserve` runs before any other allocation of the boot but
-two, which the firmware places (`AllocateAnyPages`): the bootloader's own stack, which `efi_main`
-allocates first ([uefi-environment.md](uefi-environment.md) § Stack), and the buffer of the
-memory-map snapshot it takes next ([firmware-parsing.md](firmware-parsing.md) § Table Bounds).
-Those two are the only allocations of the boot that can hold the base an earlier boot recorded,
-and only a base the `AllocateAnyPages` fallback below chose, in which case the region is placed
-afresh. The reservation runs as follows:
+variable service reaches it once boot services have exited; on riscv64 the running system writes it
+in the variable store's flash ([docs/boot-media.md](../../../docs/boot-media.md) § Firmware Variable
+Store), and a base the firmware no longer gives is placed afresh. `pstore::reserve` runs before any
+other allocation of the boot but two, which the firmware places (`AllocateAnyPages`): the
+bootloader's own stack, which `efi_main` allocates first ([uefi-environment.md](uefi-environment.md)
+§ Stack), and the buffer of the memory-map snapshot it takes next
+([firmware-parsing.md](firmware-parsing.md) § Table Bounds). Those two are the only allocations of
+the boot that can hold the base an earlier boot recorded, and only a base the `AllocateAnyPages`
+fallback below chose, in which case the region is placed afresh. The reservation runs as follows:
 
 1. It reads the variable. Another length, other attributes, or a base that is zero, not
    page-aligned, or wraps the address space is ignored and later overwritten.

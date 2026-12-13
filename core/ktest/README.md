@@ -338,6 +338,15 @@ instruction at a time, by planting `c.ebreak` at the successor `riscv_step` comp
 next instruction across a fall-through, a taken and a not-taken branch, `jal`, `c.addi`, a not-taken
 `c.beqz`, `c.j`, `auipc` and `jalr`, and the stub reads back as written, as [docs/fault-handling.md
 § Debugging](../../docs/fault-handling.md#debugging) defines.
+`src/arch/riscv64/varstore_isolation.rs` checks whether the running system can change and delete
+`SecurityFloor`, the variable the bootloader writes with the boot-chain lock's attributes: through
+the boot `Mmio` aperture that covers QEMU `virt`'s second pflash unit, child threads program the
+record's data to 0, delete the record, and write it anew after the last record, each logged as
+reached, unchanged, other or faulted with its cause; it passes when all three reach the flash, the
+measured result ([docs/boot-media.md § Firmware Variable
+Store](../../docs/boot-media.md#firmware-variable-store);
+[docs/testing.md](../../docs/testing.md#variable-store-isolation-varstore-case) § Variable-store
+isolation).
 
 ### Tier S — `src/stress/`
 

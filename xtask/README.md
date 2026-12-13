@@ -922,6 +922,7 @@ options it takes:
 | `tpm` | x86_64 (2) | init | host run | none |
 | `kaslr` | x86_64 (3), riscv64 (3) | ktest | ktest | `--riscv-mmu`, `--x86-paging` |
 | `pstore` | x86_64 (3), riscv64 (3) | ktest | ktest | none |
+| `varstore` | riscv64 (2) | ktest | ktest | none |
 | `pstore-logd` | x86_64 (3), riscv64 (3) | init | usertest | none |
 | `shutdown` | x86_64 (11), riscv64 (10) | init | usertest | `--cause` |
 | `debug-port` | x86_64 (2), riscv64 (2) | init | host run | `--port`, `--gdb` |
@@ -936,10 +937,11 @@ options it takes:
 | `launch-stall` | x86_64 (1), riscv64 (1) | init | usertest | none |
 
 Before a case runs, `test` checks that the case runs on the architecture, that the sysroot was built
-for it, and that the recorded harness is the case's bundle (`ktest` for `kaslr`, `pstore` and `cet`,
-`init` for every other), and when it is not, names the `cargo xtask mkdisk --arch A --harness X`
-that records it. A case is a pure runner: it builds nothing but the `signing` case's revoking,
-role-scoped and chain bootloaders and the `rollback` case's raising one, boots the sysroot as the
+for it, and that the recorded harness is the case's bundle (`ktest` for `kaslr`, `pstore`,
+`varstore` and `cet`, `init` for every other), and when it is not, names the
+`cargo xtask mkdisk --arch A --harness X` that records it. A case is a pure runner: it builds
+nothing but the `signing` case's revoking, role-scoped and chain bootloaders and the `rollback`
+case's raising one, boots the sysroot as the
 last pack left it but for a staged trust request, which the runner sets aside (above), stages and
 removes only what it needs itself, and leaves the images in the layout it found them in; the
 sections below state each one's staging. A new host-driven QEMU test is a case, added to the
@@ -1229,6 +1231,31 @@ cargo xtask test pstore [--arch x86_64|riscv64] [--cpus N] [--mem MIB]
 ```
 
 See [docs/testing.md](../docs/testing.md#persistent-store-pstore-case) § Persistent store.
+
+#### The `varstore` case
+
+Show, in the launch's variable-store file, whether the running system can change and delete a
+firmware variable written with the boot-chain lock's attributes, on riscv64 alone. Seeds
+`SecurityFloor` at the build's floor under the lock's attributes in a fresh copy of the firmware
+variable store with `virt-fw-vars`, and parses the store: one valid record, at offset `O`. The
+attack boot runs the ktest bundle headless on that store until ktest's
+`integration::varstore_isolation` verdict, and must show the bootloader's
+`boot: security floor: machine F, trust store F` line (it read the seeded floor and writes none),
+its `boot: lock: not in force on riscv64` line and the case's pass line; the case's lines must name
+`O` as the record it changed and deleted and the offset `R` it restored the record at. QEMU is then
+stopped and the store file parsed again: the record at `O` must hold 0 and be deleted, and the one
+valid `SecurityFloor` must be at `R`, holding the build's floor. The reuse boot runs the same store
+to the bootloader's floor line, which must again read the build's floor. A failure names the line
+or the record that was missing or wrong.
+
+```sh
+cargo xtask build --arch riscv64
+cargo xtask mkdisk --harness ktest --arch riscv64
+cargo xtask test varstore --arch riscv64 [--cpus N] [--mem MIB]
+```
+
+See [docs/testing.md](../docs/testing.md#variable-store-isolation-varstore-case) § Variable-store
+isolation.
 
 #### The `pstore-logd` case
 

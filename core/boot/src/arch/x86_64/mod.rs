@@ -40,6 +40,11 @@ use elf::EM_X86_64;
 /// ELF machine type expected for x86-64 kernel binaries.
 pub const EXPECTED_ELF_MACHINE: u16 = EM_X86_64;
 
+/// Log the lock's reach where the running system can write the firmware
+/// variable store (`arch::riscv64::log_lock_reach`); on x86_64 nothing
+/// (docs/signing.md § Trust Store, The effective lock).
+pub fn log_lock_reach() {}
+
 /// Reserve a 4 KiB page for the AP startup trampoline.
 ///
 /// On x86-64 the 8-bit SIPI vector (ICR[7:0]) supplies bits `[19:12]` of

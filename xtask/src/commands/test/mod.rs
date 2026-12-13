@@ -27,6 +27,7 @@ mod signing;
 mod storage_roles;
 mod terminal;
 mod tpm;
+mod varstore;
 mod vmgenid;
 mod wedge;
 

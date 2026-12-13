@@ -53,6 +53,10 @@ addressed node:
   open's `FS_READ_MEMORY`, `FS_RELEASE_MEMORY`, and `FS_CLOSE` go to it
   ([services/fs/docs/fs-driver-protocol.md](../services/fs/docs/fs-driver-protocol.md)
   § Label 18).
+- Either kind also takes `NS_FORWARD`, which walks a path from the node
+  within a bound on its rights, or with no path re-mints the node at
+  fewer rights ([shared/namespace-protocol/README.md](../shared/namespace-protocol/README.md)
+  § `NS_FORWARD`).
 - **Session capability** — minted by `FS_SESSION`, which any node
   capability of a filesystem driver takes: names one session, whose
   opens' records live in pages charged to a memory node of its client.
@@ -62,7 +66,8 @@ addressed node:
 
 The kernel layer holds no notion of "directory" or "file." Type
 distinctions are server-private and surface to clients via the
-kind word of the `NS_LOOKUP`, `NS_STAT`, and `NS_READDIR` replies.
+kind word of the `NS_LOOKUP`, `NS_FORWARD`, `NS_STAT`, and `NS_READDIR`
+replies.
 
 ### Derivation root
 

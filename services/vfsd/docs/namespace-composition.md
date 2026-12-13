@@ -124,14 +124,15 @@ back to *mounted*, when the driver refuses the unmount. The tree keeps a
 restart budget with each record (§ Driver restart), which a restore keeps.
 The root mount is never removed or restarted: its loss ends vfsd (§ Driver
 death and device loss).
-`NS_LOOKUP`, `NS_READDIR`, the shadowing of fall-through entries, and a
-node's child count skip a node that is not visible, so the name of a
-vacant node, or of a node whose own mount is being removed with no
-mount below it, falls through to the root filesystem as an absent name
-does. Only those two requests fall through: `NS_STAT` on a synthetic
-node is answered locally (§ NS_LOOKUP composition), and any other
-request on one is answered `NotSupported`, so nothing is created on the
-root filesystem through one. An `UNMOUNT` (§ Unmount), a driver's
+`NS_LOOKUP`, an `NS_FORWARD` with a path, `NS_READDIR`, the shadowing of
+fall-through entries, and a node's child count skip a node that is not
+visible, so the name of a vacant node, or of a node whose own mount is
+being removed with no mount below it, falls through to the root
+filesystem as an absent name does. Only those requests fall through:
+`NS_STAT` on a synthetic node, and an `NS_FORWARD` with no path, which
+re-mints the node at fewer rights, are answered locally (§ NS_LOOKUP
+composition), and any other request on one is answered `NotSupported`,
+so nothing is created on the root filesystem through one. An `UNMOUNT` (§ Unmount), a driver's
 death once its mount's restart budget is spent, and a disk's loss (§ Driver
 death and device loss) are the callers of `begin_unmount`; a restart that
 cannot start its driver ends as a removal too (§ Driver restart).

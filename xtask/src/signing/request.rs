@@ -4,20 +4,22 @@
 // xtask/src/signing/request.rs
 
 //! Trust requests: the file on the ESP, `\EFI\seraph\trust-request`, that
-//! asks the bootloader to enrol roots and revoke key ids in the trust store it
-//! keeps in firmware storage (docs/signing.md § Trust Store).
+//! asks the bootloader to enrol roots, revoke key ids and change the lock of
+//! the trust store it keeps in firmware storage, and carries keys for its key
+//! files (docs/signing.md § Trust Store).
 //!
-//! [`build`] encodes a request from the anchors of trust store files and the
-//! key ids to revoke, unsigned or signed by a signing identity in the
-//! enrolment role under `objsig::enrol::REQUEST_NAME`. [`stage`] puts one in the
+//! [`build`] encodes a request of version 2 from its [`Contents`]: the
+//! anchors of trust store files, the key ids to revoke, a lock, and keys;
+//! unsigned or signed by a signing identity in the enrolment role under
+//! `objsig::enrol::REQUEST_NAME`. [`stage`] puts one in the
 //! sysroot's ESP, where the next pack's image carries it, and [`clear`] removes
 //! it; [`is_request`] is what the ESP check accepts there.
 
 use std::fs;
 use std::path::PathBuf;
 
-use objsig::enrol::{TrustRequest, encoded_len};
-use objsig::{AnchorSpec, KeyId, ParseError, Role, RoleSet, TrustStore};
+use objsig::enrol::{Lock, TrustRequest};
+use objsig::{AnchorSpec, KeyId, ParseError, PublicKey, Role, RoleSet, TrustStore};
 
 use super::Signer;
 use crate::context::Context as BuildContext;
@@ -34,18 +36,52 @@ pub fn staged_path(ctx: &BuildContext) -> PathBuf
     ctx.sysroot_efi_seraph().join(FILE_NAME)
 }
 
-/// A request adding every anchor of each trust store of `stores` and revoking
-/// `revoke`, signed by `signer` in the enrolment role, or unsigned when it is
-/// `None`. An anchor two stores hold is added once, and a key id named twice
-/// revoked once.
+/// What a request holds.
+#[derive(Clone, Debug, Default)]
+pub struct Contents
+{
+    /// Trust store files whose every anchor the request adds.
+    pub add: Vec<Vec<u8>>,
+    /// The key ids it revokes.
+    pub revoke: Vec<KeyId>,
+    /// The lock it asks for: every field of the variable's new lock, with
+    /// the `machine_id` and `generation` a loosening names, zero otherwise.
+    pub lock: Option<Lock>,
+    /// The keys it carries for key files: one a pin of the store already
+    /// holds restores its key file, and `lock_root`'s is written with it.
+    pub keys: Vec<PublicKey>,
+}
+
+/// The keys of every anchor of the trust store file `bytes`, the `index`th
+/// named (from 1), in a message.
 ///
 /// # Errors
-/// When a store does not parse, the request is empty, or the signature
-/// cannot be made (an identity whose certificate lacks the enrolment role).
-pub fn build(stores: &[Vec<u8>], revoke: &[KeyId], signer: Option<&Signer>) -> Result<Vec<u8>>
+/// When the store does not parse.
+pub fn anchor_keys(bytes: &[u8], index: usize) -> Result<Vec<PublicKey>>
 {
+    let bytes = super::store::upgrade(bytes);
+    let store = TrustStore::parse(&bytes)
+        .map_err(|e| err!("trust store {index} does not parse ({e:?})"))?;
+    Ok(store.anchors().map(|anchor| *anchor.key).collect())
+}
+
+/// A request of `contents`, signed by `signer` in the enrolment role, or
+/// unsigned when it is `None`. An anchor two stores hold is added once, a
+/// key id named twice revoked once, and a key given twice carried once.
+///
+/// # Errors
+/// When a store does not parse, the request is empty or past a bound, or the
+/// signature cannot be made (an identity whose certificate lacks the
+/// enrolment role).
+pub fn build(contents: &Contents, signer: Option<&Signer>) -> Result<Vec<u8>>
+{
+    let upgraded: Vec<_> = contents
+        .add
+        .iter()
+        .map(|bytes| super::store::upgrade(bytes))
+        .collect();
     let mut anchors: Vec<AnchorSpec<'_>> = Vec::new();
-    for (index, bytes) in stores.iter().enumerate()
+    for (index, bytes) in upgraded.iter().enumerate()
     {
         let store = TrustStore::parse(bytes).map_err(|e| {
             err!(
@@ -53,30 +89,34 @@ pub fn build(stores: &[Vec<u8>], revoke: &[KeyId], signer: Option<&Signer>) -> R
                 index.saturating_add(1)
             )
         })?;
-        for anchor in store.anchors()
-        {
-            anchors.push(AnchorSpec {
-                key: anchor.key,
-                usage: anchor.usage,
-                local: anchor.local,
-                label: anchor.label,
-            });
-        }
+        anchors.extend(store.anchors().map(AnchorSpec::from));
     }
     anchors.sort_by_key(|anchor| objsig::key_id(anchor.key));
     anchors.dedup_by_key(|anchor| objsig::key_id(anchor.key));
-    let mut revoked = revoke.to_vec();
+    let mut revoked = contents.revoke.clone();
     revoked.sort_unstable();
     revoked.dedup();
+    let mut keys: Vec<&PublicKey> = contents.keys.iter().collect();
+    keys.sort_by_key(|key| objsig::key_id(key));
+    keys.dedup_by_key(|key| objsig::key_id(key));
     ensure!(
-        !anchors.is_empty() || !revoked.is_empty(),
-        "a trust request adds an anchor or revokes a key id"
+        !anchors.is_empty() || !revoked.is_empty() || contents.lock.is_some() || !keys.is_empty(),
+        "a trust request adds an anchor, revokes a key id, asks for a lock or carries a key"
     );
-    let len = encoded_len(anchors.len(), revoked.len())
+    let len = TrustRequest::encoded_len(anchors.len(), revoked.len(), keys.len())
         .map_err(|e| err!("the request is too long to encode ({e:?})"))?;
     let mut body = vec![0u8; len];
-    TrustRequest::encode(&anchors, &revoked, &mut body)
-        .map_err(|e| err!("encoding the request ({e:?})"))?;
+    TrustRequest::encode(contents.lock.as_ref(), &anchors, &revoked, &keys, &mut body).map_err(
+        |e| {
+            err!(
+                "encoding the request ({e:?}): at most {} anchors, {} key ids and {} keys, \
+                 sorted, no anchor revoked, at most one MACHINE_LOCAL",
+                objsig::enrol::MAX_ANCHORS,
+                objsig::enrol::MAX_REVOKED,
+                objsig::enrol::MAX_KEYS
+            )
+        },
+    )?;
     match signer
     {
         Some(signer) => signer
@@ -182,8 +222,14 @@ mod tests
             [1u8; objsig::KEY_ID_LEN],
             [3u8; objsig::KEY_ID_LEN],
         ];
-        let bare = build(&[store.clone(), store.clone()], &revoked, None).unwrap();
+        let contents = Contents {
+            add: vec![store.clone(), store.clone()],
+            revoke: revoked.to_vec(),
+            ..Contents::default()
+        };
+        let bare = build(&contents, None).unwrap();
         let request = TrustRequest::parse(&bare).unwrap();
+        assert_eq!(request.version(), objsig::enrol::VERSION);
         assert_eq!(request.additions().count(), 1);
         assert_eq!(
             request.revocations(),
@@ -191,7 +237,11 @@ mod tests
         );
         assert!(is_request(&bare));
 
-        let sealed = build(std::slice::from_ref(&store), &[], Some(&signer)).unwrap();
+        let add = Contents {
+            add: vec![store.clone()],
+            ..Contents::default()
+        };
+        let sealed = build(&add, Some(&signer)).unwrap();
         assert!(is_request(&sealed));
         let trusted = TrustStore::parse(&store).unwrap();
         let expect = objsig::Expectation {
@@ -200,7 +250,29 @@ mod tests
             arch: objsig::Arch::X86_64,
         };
         objsig::verify(&sealed, &trusted, &expect).unwrap();
-        build(&[], &[], None).unwrap_err();
+        build(&Contents::default(), None).unwrap_err();
+
+        // A lock and keys alone make a request; a key given twice is
+        // carried once, sorted.
+        let keys = anchor_keys(&store, 1).unwrap();
+        let lock = Lock {
+            level: objsig::BuiltinLock {
+                secure_boot_required: true,
+                ..objsig::BuiltinLock::NONE
+            },
+            ..Lock::NONE
+        };
+        let locking = Contents {
+            lock: Some(lock),
+            keys: [keys.clone(), keys.clone()].concat(),
+            ..Contents::default()
+        };
+        let bytes = build(&locking, None).unwrap();
+        let request = TrustRequest::parse(&bytes).unwrap();
+        assert_eq!(
+            (request.lock(), request.keys()),
+            (Some(lock), keys.as_slice())
+        );
         assert!(!is_request(b"not a request"));
         assert!(!is_request(&store));
     }

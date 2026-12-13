@@ -8,7 +8,7 @@
 //! the Secure Boot state (docs/signing.md § Secure Boot).
 //!
 //! The case generates a development PK, KEK and db ([`DevKeys`]) and signs
-//! the installed bootloader with the db key, then boots four times, each on
+//! the installed bootloader with the db key, then boots five times, each on
 //! a variable store of its own, with the image in place of both ESP copies of
 //! the installed one:
 //!
@@ -20,6 +20,10 @@
 //! - `unsigned`: the bootloader with no signature; owes the refusal.
 //! - `default`: the installed bootloader on the default firmware and its
 //!   template store; owes the bootloader's `Secure Boot: off` line.
+//! - `required`: a bootloader built under the build's store with the
+//!   built-in lock's `secure_boot_required` set, on the default firmware;
+//!   owes the `Secure Boot: off` line, the lock's line naming the field
+//!   built in, and the bootloader's refusal of the boot.
 //!
 //! A boot passes when every line it is owed appears, as the `signing` case
 //! judges one. A firmware that does not enforce Secure Boot fails the first
@@ -39,13 +43,16 @@ use std::process::Command;
 
 use crate::arch::Arch;
 use crate::commands::test::cases::CaseArgs;
-use crate::commands::test::signing::{BOOTLOADER_TIMEOUT, Case, boot_case, read_sysroot, stage};
+use crate::commands::test::signing::{
+    BOOT_FATAL, BOOTLOADER_TIMEOUT, Case, boot_case, bootloader_under, read_sysroot, stage,
+};
 use crate::context::Context;
 use crate::disk::Substitute;
 use crate::error::{Context as _, Result, bail, ensure};
 use crate::firmware;
 use crate::qemu::{Firmware, validate_sysroot_for_launch};
 use crate::secure_boot::{DevKeys, enroll, sign};
+use crate::signing::Signer;
 use crate::util::{require_tool, step};
 
 /// The sysroot path of the installed bootloader.
@@ -58,6 +65,15 @@ const STATE_ON: &str = "boot: Secure Boot: on";
 /// The start of the bootloader's line when Secure Boot is off, whatever the
 /// reason it gives.
 const STATE_OFF: &str = "boot: Secure Boot: off";
+
+/// The bootloader's line of the effective lock under a built-in lock that
+/// requires Secure Boot and sets nothing else (`core/boot/src/enrolment.rs`).
+const LOCK_REQUIRED: &str = "boot: lock: secure_boot_required 1 (built in), enrolment console \
+                             (unset), debug_knobs_refused 0 (unset)";
+
+/// The bootloader's fatal line refusing a boot its lock requires Secure Boot
+/// for (`core/boot/src/error.rs`).
+const REQUIRED_REFUSAL: &str = "the trust store's lock requires Secure Boot, and it is not on";
 
 /// EDK2's boot manager's line once Secure Boot refused an image (`BdsDxe`).
 const FIRMWARE_REFUSAL: &str = "Access Denied -- rejected probably by Secure Boot";
@@ -92,7 +108,7 @@ pub fn run(ctx: &Context, args: &CaseArgs) -> Result<()>
     // Read before anything changes, so a failure cannot change what the
     // restore writes.
     let layout = crate::disk::current_layout(ctx)?;
-    let results = prepare(ctx, args.arch, &dir).and_then(|(keys, cases)| {
+    let results = prepare(ctx, args, &dir).and_then(|(keys, cases)| {
         // Resolved before the boots, so a host without a Secure Boot
         // firmware fails here, naming what it looked for.
         let secure = Firmware::prepare_secure_boot(ctx, args.arch)?;
@@ -148,7 +164,8 @@ pub fn run(ctx: &Context, args: &CaseArgs) -> Result<()>
         );
     }
     step(
-        "secure boot test: PASS (the firmware booted the signed bootloader and refused the others)",
+        "secure boot test: PASS (the firmware booted the signed bootloader and refused the others; \
+         the bootloader refused a boot its lock requires Secure Boot for)",
     );
     Ok(())
 }
@@ -177,8 +194,8 @@ fn not_enforcing(arch: Arch, firmware: &Firmware) -> String
     )
 }
 
-/// The keys, and the four boots with their images under `dir`.
-fn prepare(ctx: &Context, arch: Arch, dir: &Path) -> Result<(DevKeys, Vec<(On, Case)>)>
+/// The keys, and the five boots with their images under `dir`.
+fn prepare(ctx: &Context, args: &CaseArgs, dir: &Path) -> Result<(DevKeys, Vec<(On, Case)>)>
 {
     step("secure boot test: generating a development PK, KEK and db");
     let keys = DevKeys::generate(&dir.join("keys"))?;
@@ -190,7 +207,8 @@ fn prepare(ctx: &Context, arch: Arch, dir: &Path) -> Result<(DevKeys, Vec<(On, C
     let tampered = stage(dir, "boot.efi.tampered", &tampered_bytes)?;
     refuse_check(&tampered, &keys.db.cert)?;
 
-    let copies = |image: &Path| bootloader_substitutes(ctx, arch, image);
+    let required = required_bootloader(ctx, args, dir)?;
+    let copies = |image: &Path| bootloader_substitutes(ctx, args.arch, image);
     let refused = |name: &'static str, image: &Path| -> Result<(On, Case)> {
         Ok((
             On::SecureBoot,
@@ -228,8 +246,40 @@ fn prepare(ctx: &Context, arch: Arch, dir: &Path) -> Result<(DevKeys, Vec<(On, C
                     answer: None,
                 },
             ),
+            (
+                On::Default,
+                Case {
+                    name: "required",
+                    substitutes: required,
+                    expect: vec![
+                        STATE_OFF.to_owned(),
+                        LOCK_REQUIRED.to_owned(),
+                        format!("{BOOT_FATAL}{REQUIRED_REFUSAL}"),
+                    ],
+                    timeout: BOOTLOADER_TIMEOUT,
+                    answer: None,
+                },
+            ),
         ],
     ))
+}
+
+/// A bootloader built under the build's trust store with the built-in
+/// lock's `secure_boot_required` set, staged under `dir` in place of both
+/// ESP copies of the installed one.
+fn required_bootloader(ctx: &Context, args: &CaseArgs, dir: &Path) -> Result<Vec<Substitute>>
+{
+    let lock = objsig::BuiltinLock {
+        secure_boot_required: true,
+        ..objsig::BuiltinLock::NONE
+    };
+    let store = stage(
+        dir,
+        "trust-store.required",
+        &Signer::open(ctx, args.arch)?.store_with_lock(lock)?,
+    )?;
+    step("secure boot test: building a bootloader whose lock requires Secure Boot");
+    bootloader_under(ctx, args, &store, &dir.join("boot.efi.required"))
 }
 
 /// Check that `sbverify` refuses `image` under `cert`, so a boot of it

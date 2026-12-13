@@ -1061,6 +1061,43 @@ args! {
         #[arg(long)]
         pub sign: bool,
 
+        /// Carry the key of every anchor of the trust store FILE, for its key
+        /// file under `\EFI\seraph\keys\`: a request carrying only keys
+        /// restores the key files of roots the store already pins, and needs
+        /// no authorization. Repeatable.
+        #[arg(long, value_name = "FILE")]
+        pub key: Vec<PathBuf>,
+
+        /// Ask for a lock in which a boot whose Secure Boot state is not on
+        /// is refused. Any lock option writes the request's lock field: each
+        /// field it does not name is the least.
+        #[arg(long)]
+        pub secure_boot_required: bool,
+
+        /// Ask for a lock with this enrolment rule.
+        #[arg(long, value_name = "RULE")]
+        pub enrolment: Option<EnrolmentRule>,
+
+        /// Ask for a lock under which the bootloader ignores its
+        /// presence-only knobs.
+        #[arg(long)]
+        pub debug_knobs_refused: bool,
+
+        /// Ask for a lock whose `lock_root` is the one anchor of the trust
+        /// store FILE, whose key the request carries.
+        #[arg(long, value_name = "FILE")]
+        pub lock_root: Option<PathBuf>,
+
+        /// The `machine_id` a loosening names, 32 hex digits as the
+        /// bootloader logs it.
+        #[arg(long, value_name = "HEX")]
+        pub machine_id: Option<String>,
+
+        /// The `generation` a loosening names: the variable's, as the
+        /// bootloader logs it.
+        #[arg(long, value_name = "N")]
+        pub generation: Option<u64>,
+
         /// Write the request to FILE instead of staging it in the sysroot's
         /// ESP.
         #[arg(long, value_name = "FILE")]
@@ -1070,6 +1107,20 @@ args! {
         /// option.
         #[arg(long)]
         pub clear: bool,
+    }
+}
+
+value_enum! {
+    /// Who may add a root under a lock (docs/signing.md § Trust Store).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum EnrolmentRule
+    {
+        /// A signature in the enrolment role, or the console's confirmation.
+        Console,
+        /// A signature in the enrolment role alone.
+        Signed,
+        /// No request adds a root.
+        Closed,
     }
 }
 
@@ -1390,9 +1441,10 @@ args! {
         #[arg(long, requires = "case")]
         pub gdb: Option<String>,
 
-        /// Build the bootloader the `signing` case revokes under, or the
-        /// `rollback` case raises the floor with, in release mode, as the
-        /// sysroot's was built (default: debug).
+        /// Build the bootloader the `signing` case revokes under, the
+        /// `rollback` case raises the floor with, or the `secureboot` case
+        /// requires Secure Boot under, in release mode, as the sysroot's was
+        /// built (default: debug).
         #[arg(long)]
         pub release: bool,
 

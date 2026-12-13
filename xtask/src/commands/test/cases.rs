@@ -194,25 +194,28 @@ pub fn case(case: TestCase) -> Case
             weight: Some(30),
             run: rollback::run,
         },
-        // A root enrolled signed, one refused at the timeout then confirmed,
-        // a revocation refused by the commit rule, the build's roots revoked,
-        // and the revocation holding, on one variable store.
+        // A version-1 store migrated, its key files restored, roots enrolled
+        // signed and confirmed, a commit refused, the anchor flags, the lock
+        // tightened, its knob refusal, lock_root and closed enrolment, the
+        // loosenings refused and made, a replay, the build's roots revoked
+        // and the revocation holding: 20 boots on one variable store.
         TestCase::Enrolment => Case {
-            arches: &[(Arch::X86_64, 6), (Arch::Riscv64, 6)],
+            arches: &[(Arch::X86_64, 20), (Arch::Riscv64, 20)],
             bundle: Harness::Init,
             cell: Cell::Ci(Tester::Usertest),
             options: &[],
-            weight: Some(112),
+            weight: Some(350),
             run: enrolment::run,
         },
         // The signed bootloader on enrolled keys, the tampered and the
-        // unsigned one refused, and the default firmware's boot.
+        // unsigned one refused, the default firmware's boot, and a bootloader
+        // whose lock requires Secure Boot refusing itself there.
         TestCase::Secureboot => Case {
-            arches: &[(Arch::X86_64, 4), (Arch::Riscv64, 4)],
+            arches: &[(Arch::X86_64, 5), (Arch::Riscv64, 5)],
             bundle: Harness::Init,
             cell: Cell::Ci(Tester::Usertest),
-            options: &[],
-            weight: Some(38),
+            options: &[CaseOption::Release],
+            weight: Some(60),
             run: secureboot::run,
         },
         // An AP, then the BSP; on riscv64 then every CPU spinning, at the case's
@@ -577,9 +580,9 @@ pub fn cell_cases(tester: Tester, arch: Arch) -> Vec<TestCase>
 }
 
 /// Refuse a case option `args` gives that a cell does not pass on to its
-/// cases: every one but `--release`, which the `signing` and `rollback`
-/// cases take. The
-/// parser does not hold them to a case once `--cell` stands in its place.
+/// cases: every one but `--release`, which the `signing`, `rollback` and
+/// `secureboot` cases take. The parser does not hold them to a case once
+/// `--cell` stands in its place.
 fn check_cell_options(args: &TestArgs) -> Result<()>
 {
     if let Some(option) = given(args)

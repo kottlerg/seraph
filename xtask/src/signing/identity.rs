@@ -193,7 +193,10 @@ impl Identity
                 })
                 .with_context(|| format_hint(dir))?,
         };
+        // A store file an identity generated before the built-in lock is of
+        // version 2; it is read at the current version.
         let store = fs::read(dir.join(STORE_FILE))
+            .map(|bytes| super::store::upgrade(&bytes).into_owned())
             .with_context(|| format!("reading {}", dir.join(STORE_FILE).display()))?;
         TrustStore::parse(&store)
             .map_err(|e| {
@@ -459,9 +462,15 @@ fn local_identity(fill: &mut dyn FnMut(&mut [u8; 32])) -> Result<LocalFiles>
             certify: true,
         },
         local: true,
+        machine_local: false,
         label: LOCAL_LABEL,
     };
-    let store = super::store::encode(super::SECURITY_VERSION, &[anchor], &[])?;
+    let store = super::store::encode(
+        super::SECURITY_VERSION,
+        objsig::BuiltinLock::NONE,
+        &[anchor],
+        &[],
+    )?;
     Ok(LocalFiles {
         seed,
         certificate,

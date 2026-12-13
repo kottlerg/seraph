@@ -36,7 +36,7 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 
 use ipc::serve::{Reply, next_request};
 use ipc::{IpcMessage, blk_labels, ns_labels};
-use namespace_protocol::{GateError, NsError, compose_forward_lookup_rights, gate};
+use namespace_protocol::{GateError, NsError, gate, relay_rights_word};
 use root_backend::{Mount, VfsdRootBackend};
 use worker_pool::WorkerPool;
 
@@ -793,10 +793,10 @@ fn namespace_loop(rt: &'static VfsdRuntime) -> !
             let _ = syscall::cap_delete(cap);
         }
 
-        // Fall-through delegation: an `NS_LOOKUP` on any synthetic
-        // tree node (the synthetic root or a multi-component
+        // Fall-through delegation: an `NS_LOOKUP` or `NS_FORWARD` on any
+        // synthetic tree node (the synthetic root or a multi-component
         // intermediate) for a path whose first component does not match
-        // any local child forwards to that node's `fallthrough_cap`.
+        // any local child is relayed to that node's `fallthrough_cap`.
         // The cap addresses the corresponding directory in the root
         // filesystem, captured at install time. This preserves the
         // namespace-model invariant that root-fs entries remain
@@ -825,10 +825,11 @@ fn namespace_loop(rt: &'static VfsdRuntime) -> !
     }
 }
 
-/// If `recv` is an `NS_LOOKUP` whose parent `NodeId` resolves to a
-/// synthetic tree node that has no local child matching the first
-/// component of the requested path, forward the request to that node's
-/// `fallthrough_cap` and reply with the upstream response. Returns `true`
+/// If `recv` is an `NS_LOOKUP`, or an `NS_FORWARD` with a path, whose
+/// parent `NodeId` resolves to a synthetic tree node that has no local
+/// child matching the first component of the requested path, relay the
+/// request to that node's `fallthrough_cap` and reply with the upstream
+/// response. Returns `true`
 /// when the request was handled (caller skips normal dispatch).
 ///
 /// The whole path is forwarded: every component of it lies under the
@@ -841,15 +842,15 @@ fn namespace_loop(rt: &'static VfsdRuntime) -> !
 /// later component falls through reaches this function in a request of
 /// its own.
 ///
-/// The outbound message is rebuilt with the same label, path bytes,
-/// and shape, but its `caller_requested` word (`word(0)`) is replaced
-/// by the intersection of the caller's parent rights (extracted from
-/// `recv.badge`) with the caller's original `caller_requested` —
-/// computed via [`compose_forward_lookup_rights`]. Forwarding the
-/// caller's `word(0)` verbatim would launder authority because the
-/// receiving fs driver composes against the *destination cap's*
-/// badge (the fall-through cap, full rights), not the caller's. The
-/// reply travels back unchanged: the node cap it carries, which the root
+/// The request is relayed as an `NS_FORWARD` carrying the same path, whose
+/// rights word ([`relay_rights_word`]) bounds the walk by the caller's
+/// rights (`recv.badge`'s, within the request's own bound for an
+/// `NS_FORWARD`) and asks for the caller's requested rights. The root fs
+/// then walks as the caller's own cap would: a relayed `NS_LOOKUP` would be
+/// walked with the fall-through cap's full rights instead, which would widen
+/// the rights it mints and reveal the entries the caller's rights hide
+/// (`shared/namespace-protocol/README.md` § `NS_FORWARD`). The reply
+/// travels back unchanged: the node cap it carries, which the root
 /// fs minted for the caller, arrives in vfsd's `CSpace` and leaves with
 /// the reply ([`Reply::set_or_delete_caps`]), so a reply the caller cannot
 /// take (its `CSpace` full, or the caller gone, as when its own call timed
@@ -865,7 +866,7 @@ fn try_forward_lookup_fallthrough(
 ) -> bool
 {
     let opcode = recv.label & 0xFFFF;
-    if opcode != ns_labels::NS_LOOKUP
+    if opcode != ns_labels::NS_LOOKUP && opcode != ns_labels::NS_FORWARD
     {
         return false;
     }
@@ -919,15 +920,17 @@ fn try_forward_lookup_fallthrough(
         return false;
     }
 
-    // Repack the request: replace the caller's `word(0)` with the
-    // intersection of their parent rights and their original request,
-    // so the receiving fs driver's
-    // `parent_rights ∩ entry.max_rights ∩ caller_requested`
-    // composition reflects the original caller's authority rather
-    // than the fall-through cap's full-rights badge.
-    let composed_rights = compose_forward_lookup_rights(recv.badge, recv.word(0));
-    let forward = IpcMessage::builder(recv.label)
-        .word(0, u64::from(composed_rights))
+    // Relay as an `NS_FORWARD` bounded by the caller's rights, so the root
+    // fs walks as the caller's cap would and not as the fall-through cap's
+    // full-rights badge would. A word with a reserved bit set goes to normal
+    // dispatch, which refuses it.
+    let Ok(rights_word) = relay_rights_word(recv.label, recv.badge, recv.word(0))
+    else
+    {
+        return false;
+    };
+    let forward = IpcMessage::builder((recv.label & 0xFFFF_0000) | ns_labels::NS_FORWARD)
+        .word(0, rights_word)
         .bytes(1, path)
         .build();
 
@@ -2392,15 +2395,15 @@ fn do_mount_internal(
     // What the backend retains for this mount depends on its role:
     //   - Root mount (`/`): a *badged* full-rights SEND on the root fs,
     //     kept as the synthetic root's `fallthrough_cap`. The
-    //     fall-through forwarder pre-composes each forwarded request
-    //     with the caller's own rights (`compose_forward_lookup_rights`),
-    //     so a full-rights badge here cannot over-grant; `driver_ep` is
+    //     fall-through relays each request as an `NS_FORWARD` bounded by
+    //     the caller's own rights (`relay_rights_word`), so a full-rights
+    //     badge here cannot over-grant; `driver_ep` is
     //     not retained, and is deleted once the badged caps exist (they
     //     stay derived from `fatfs.endpoint`).
     //   - Terminal mount (`/esp`, `/data`, …): the *unbadged* driver
     //     endpoint itself. Every `NS_LOOKUP` crossing the mount mints a
     //     freshly-attenuated badged SEND from it (the
-    //     `EntryTarget::External` arm of `handle_lookup`). Storing the
+    //     `EntryTarget::External` arm of the protocol crate's walk). Storing the
     //     endpoint rather than a pre-badged root cap is what carries
     //     attenuation across the mount boundary: the kernel forbids
     //     re-badging an already-badged cap, so a stored badged cap

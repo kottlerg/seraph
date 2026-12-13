@@ -10,7 +10,7 @@
 //! `ns_fixtures_subtree_phase` respectively.
 
 use crate::bootstrap::Caps;
-use crate::ipc_util::ns::{ns_lookup, ns_lookup_path, ns_readdir, ns_stat};
+use crate::ipc_util::ns::{ns_forward, ns_lookup, ns_lookup_path, ns_readdir, ns_stat};
 use crate::runner::Phase;
 
 /// Phases that run before the FS-IPC and FS-std clusters.
@@ -39,6 +39,10 @@ pub fn late() -> &'static [Phase]
         Phase {
             name: "ns_multi_component",
             run: ns_multi_component_phase,
+        },
+        Phase {
+            name: "ns_forward",
+            run: ns_forward_phase,
         },
         Phase {
             name: "ns_sandbox",
@@ -535,6 +539,91 @@ fn multi_component_lookups(system_root_cap: u64, ipc_buf: *mut u64)
         "ns_multi_component: std's walk of /services/fs/fatfs must make one NS_LOOKUP"
     );
     std::os::seraph::log!("ns_multi_component: std walks /services/fs/fatfs in one NS_LOOKUP ok");
+}
+
+/// `NS_FORWARD` (shared/namespace-protocol/README.md § `NS_FORWARD`) on the
+/// system root and on the root fs: with no path it re-mints the addressed
+/// node at the rights in common, so a holder attenuates its own cap; with a
+/// path, vfsd relays it through its fall-through and the root fs walks it as
+/// a cap of the badge's rights within the bound would.
+pub fn ns_forward_phase(_: &Caps)
+{
+    use namespace_protocol::rights::{LOOKUP, READ, READDIR, STAT};
+    use namespace_protocol::{NamespaceRights, NodeKind, NsError, forward_rights_word};
+
+    let system_root_cap = std::os::seraph::root_dir_cap();
+    assert!(
+        system_root_cap != 0,
+        "ns_forward: root_dir_cap() returned 0"
+    );
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let word = |requested: u32, bound: u32| {
+        forward_rights_word(
+            NamespaceRights::from_raw(requested),
+            NamespaceRights::from_raw(bound),
+        )
+    };
+    let all = NamespaceRights::ALL.raw();
+    let denied = NsError::PermissionDenied.as_label();
+
+    // No path, on vfsd: the system root re-minted at STAT alone, which then
+    // stats but walks nothing.
+    let (stat_root, _, consumed) = ns_forward(system_root_cap, b"", word(STAT, all), ipc_buf)
+        .expect("ns_forward: NS_FORWARD(/, no path, STAT) failed");
+    assert_eq!(consumed, 0, "ns_forward: a re-mint consumes no component");
+    ns_stat(stat_root, ipc_buf).expect("ns_forward: NS_STAT on the re-minted root failed");
+    assert_eq!(
+        ns_lookup_path(stat_root, b"services", 0xFFFF, ipc_buf).err(),
+        Some((denied, 0)),
+        "ns_forward: a STAT-only root must not walk"
+    );
+    // Nothing in common with the badge: no cap.
+    assert_eq!(
+        ns_forward(stat_root, b"", word(READ, all), ipc_buf).err(),
+        Some((denied, 0)),
+        "ns_forward: a re-mint with no right in common must be refused"
+    );
+    let _ = syscall::cap_delete(stat_root);
+    std::os::seraph::log!("ns_forward: re-mint of the system root at STAT ok");
+
+    // A path through vfsd's fall-through, bounded to LOOKUP | STAT |
+    // READDIR: the root fs walks it in the one relayed call, and the cap it
+    // mints carries no READ.
+    let bound = LOOKUP | STAT | READDIR;
+    let (fs_cap, kind, consumed) = ns_forward(
+        system_root_cap,
+        b"services/fs/fatfs",
+        word(all, bound),
+        ipc_buf,
+    )
+    .expect("ns_forward: NS_FORWARD(/, services/fs/fatfs) failed");
+    assert_eq!(
+        (kind, consumed),
+        (NodeKind::File as u64, 3),
+        "ns_forward: services/fs/fatfs must resolve in one relayed request"
+    );
+    ns_stat(fs_cap, ipc_buf).expect("ns_forward: NS_STAT on the bounded file cap failed");
+    assert_eq!(
+        ns_forward(fs_cap, b"", word(READ, all), ipc_buf).err(),
+        Some((denied, 0)),
+        "ns_forward: a file cap bounded without READ must not re-mint READ"
+    );
+    let _ = syscall::cap_delete(fs_cap);
+    std::os::seraph::log!("ns_forward: bounded walk through the fall-through ok");
+
+    // A bound without LOOKUP walks nothing, refused at component 0 by the
+    // root fs behind the fall-through; a reserved bit is refused.
+    assert_eq!(
+        ns_forward(system_root_cap, b"services/fs", word(all, STAT), ipc_buf).err(),
+        Some((denied, 0)),
+        "ns_forward: a bound without LOOKUP must be refused at component 0"
+    );
+    assert_eq!(
+        ns_forward(system_root_cap, b"services", 1 << 30, ipc_buf).err(),
+        Some((NsError::NotSupported.as_label(), 0)),
+        "ns_forward: a reserved bit must be refused"
+    );
+    std::os::seraph::log!("ns_forward: refusals ok");
 }
 
 pub fn ns_sandbox_phase(_: &Caps)

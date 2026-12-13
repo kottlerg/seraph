@@ -467,14 +467,16 @@ pub(crate) fn forward_reply_holds(
     let got = walk.composed(upstream);
     let (w0, w1, w2) = (upstream.word(0), upstream.word(1), upstream.word(2));
     let caps = upstream.caps();
-    let at = |label: u64, index: u64| (label, [index, 0, 0], 1, None);
+    // Tuples, not arrays, so the comparison is word by word: an array's is a
+    // memcmp, a loop over its bytes for a proof to unwind.
+    let at = |label: u64, index: u64| (label, (index, 0, 0), 1, None);
     let malformed = at(NsError::IoError.as_label(), skip.saturating_sub(1));
     let expected = match (upstream.label, caps)
     {
-        (0, &[cap]) if carried == 0 && w2 == 0 => (0, [kind as u64, size_hint, skip], 3, Some(cap)),
+        (0, &[cap]) if carried == 0 && w2 == 0 => (0, (kind as u64, size_hint, skip), 3, Some(cap)),
         (0, &[cap]) if carried != 0 && (1..=carried).contains(&w2) && w0 <= 1 =>
         {
-            (0, [w0, w1, skip.saturating_add(w2)], 3, Some(cap))
+            (0, (w0, w1, skip.saturating_add(w2)), 3, Some(cap))
         }
         (1..=12, &[]) if carried == 0 && w0 == 0 => at(upstream.label, skip.saturating_sub(1)),
         (1..=12, &[]) if carried != 0 && w0 < carried =>
@@ -483,14 +485,13 @@ pub(crate) fn forward_reply_holds(
         }
         _ => malformed,
     };
-    let words = [got.word(0), got.word(1), got.word(2)];
     let words = if got.word_count() == 1
     {
-        [words[0], 0, 0]
+        (got.word(0), 0, 0)
     }
     else
     {
-        words
+        (got.word(0), got.word(1), got.word(2))
     };
     assert_eq!(
         (

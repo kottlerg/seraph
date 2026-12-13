@@ -1,0 +1,13 @@
+binary    = /system/tests/svctest
+priority  = 10
+sched_max = 21
+argv      = svctest run
+env       = SERAPH_TEST=1 SERAPH_MODE=boot
+restart   = never
+critical  = no
+namespace = universal
+cwd       = /data
+seed      = rootfs.root pwrmgr.shutdown devmgr.registry devmgr.bind vfsd.mount vfsd.deny logd.query devmgr.class.serial devmgr.class.input devmgr.class.test-dma devmgr.class.test-fault devmgr.class.serial-deny devmgr.class.input-deny devmgr.class.framebuffer-deny vfsd.swap sessiond.operator devmgr.class.hwrng devmgr.class.hwrng-deny memmgr.swap devmgr.class.rtc svcmgr.grant crashd.core logd.flush logd.follow logd.control devmgr.class.block vfsd.sessions logd.sessions
+debug_authority = yes
+stop_authority  = yes
+pmu_authority   = yes

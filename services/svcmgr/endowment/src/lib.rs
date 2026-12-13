@@ -54,14 +54,14 @@ pub mod caps_slot
     pub const ROOTFS_ROOT: usize = 2;
     /// The badge-0 `SEND|GRANT` source on devmgr's registry endpoint.
     pub const DEVMGR_REGISTRY: usize = 3;
-    /// The `vfsd_labels::MOUNT_AUTHORITY`-badged SEND on vfsd's service
-    /// endpoint (`vfsd.mount`).
+    /// The SEND on vfsd's service endpoint badged as a client badge carrying
+    /// `vfsd_labels::MOUNT_AUTHORITY` (`vfsd.mount`).
     pub const VFSD_MOUNT: usize = 4;
-    /// The `vfsd_labels::DENY_BADGE`-badged SEND on vfsd's service endpoint
-    /// (`vfsd.deny`).
+    /// The `vfsd_labels::DENY_BADGE`-badged SEND on vfsd's service endpoint, a
+    /// client badge with no right (`vfsd.deny`).
     pub const VFSD_DENY: usize = 5;
-    /// The `vfsd_labels::SWAP_AUTHORITY`-badged SEND on vfsd's service
-    /// endpoint (`vfsd.swap`).
+    /// The SEND on vfsd's service endpoint badged as a client badge carrying
+    /// `vfsd_labels::SWAP_AUTHORITY` (`vfsd.swap`).
     pub const VFSD_SWAP: usize = 6;
     /// The `EntropyControl` source carrying `Contribute`, derived from the
     /// root capability the kernel mints into init. Never published: svcmgr
@@ -75,11 +75,15 @@ pub mod caps_slot
     /// the `pmu_authority = yes` service's copy from it, and deletes it once
     /// the recipes are read when no recipe holds the key.
     pub const PMU_SOURCE: usize = 9;
+    /// The SEND on vfsd's service endpoint badged
+    /// `vfsd_labels::SESSION_MINTER_BADGE`, of vfsd's session-minter kind
+    /// (`vfsd.sessions`).
+    pub const VFSD_SESSIONS: usize = 10;
 }
 
 /// Number of slots in the `CAPS` slot list: one per role in [`caps_slot`],
 /// whose roles are fixed, so the list cannot overflow.
-pub const CAPS_SLOTS: usize = 10;
+pub const CAPS_SLOTS: usize = 11;
 
 /// Number of `CAPS` rounds the slot list takes.
 pub const CAPS_ROUNDS: usize = slot_round_count(CAPS_SLOTS);
@@ -136,12 +140,14 @@ pub struct CapsRound
     pub rootfs_root: u64,
     /// Badge-0 `SEND|GRANT` source on devmgr's registry endpoint, or `0`.
     pub devmgr_registry: u64,
-    /// `MOUNT_AUTHORITY`-badged SEND on vfsd's service endpoint, or `0`.
+    /// SEND on vfsd's service endpoint carrying `MOUNT_AUTHORITY`, or `0`.
     pub vfsd_mount: u64,
     /// `DENY_BADGE`-badged SEND on vfsd's service endpoint, or `0`.
     pub vfsd_deny: u64,
-    /// `SWAP_AUTHORITY`-badged SEND on vfsd's service endpoint, or `0`.
+    /// SEND on vfsd's service endpoint carrying `SWAP_AUTHORITY`, or `0`.
     pub vfsd_swap: u64,
+    /// SEND of vfsd's session-minter kind on its service endpoint, or `0`.
+    pub vfsd_sessions: u64,
     /// `EntropyControl` source carrying `Contribute`, or `0`.
     pub entropy_source: u64,
     /// `SWAP_AUTHORITY`-badged `SEND|GRANT` on memmgr's endpoint, or `0`.
@@ -166,6 +172,7 @@ impl CapsRound
         slots[caps_slot::ENTROPY_SOURCE] = self.entropy_source;
         slots[caps_slot::MEMMGR_SWAP] = self.memmgr_swap;
         slots[caps_slot::PMU_SOURCE] = self.pmu_source;
+        slots[caps_slot::VFSD_SESSIONS] = self.vfsd_sessions;
         slots
     }
 
@@ -182,6 +189,7 @@ impl CapsRound
             entropy_source: slots[caps_slot::ENTROPY_SOURCE],
             memmgr_swap: slots[caps_slot::MEMMGR_SWAP],
             pmu_source: slots[caps_slot::PMU_SOURCE],
+            vfsd_sessions: slots[caps_slot::VFSD_SESSIONS],
         }
     }
 }
@@ -653,6 +661,7 @@ mod tests
             entropy_source: 0,
             memmgr_swap: 0,
             pmu_source: 0,
+            vfsd_sessions: 0,
         }
     }
 
@@ -672,13 +681,13 @@ mod tests
         last
     }
 
-    // The ten slots take three rounds; each optional source, in any window,
-    // round-trips present or absent.
+    // The eleven slots take three rounds; each optional source, in any
+    // window, round-trips present or absent.
     #[test]
     fn caps_round_trips_with_every_source_present_or_absent()
     {
         assert_eq!(CAPS_ROUNDS, 3);
-        for mask in 0u32..256
+        for mask in 0u32..512
         {
             let pick = |bit: u32, cap: u64| if mask & bit != 0 { cap } else { 0 };
             let sent = CapsRound {
@@ -688,6 +697,7 @@ mod tests
                 entropy_source: pick(32, 0x26),
                 memmgr_swap: pick(64, 0x27),
                 pmu_source: pick(128, 0x28),
+                vfsd_sessions: pick(256, 0x29),
                 ..caps_round(pick(1, 0x21), pick(2, 0x22))
             };
             assert_eq!(decode_all(&encode_caps(&sent)), Ok(Some(sent)));
@@ -994,7 +1004,7 @@ mod tests
             | logd_present::PSTORE_MEMORY;
         assert_eq!(
             (ipc::SVCMGR_LABELS_VERSION, CAPS_SLOTS, logd_sources),
-            (19, 10, 0b1111)
+            (20, 11, 0b1111)
         );
     }
 }

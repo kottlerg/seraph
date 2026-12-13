@@ -10,6 +10,8 @@
 #[cfg(feature = "rustc-dep-of-std")]
 use core::prelude::rust_2024::*;
 
+use crate::badge::{Badge, Kind, Rights};
+
 /// The one name limit of the svcmgr protocol, in bytes: a service name
 /// (a `.svc` file's stem and a `SUBSTRATE` round's name), a published
 /// registry name, and a `PUBLISH_ENDPOINT` / `QUERY_ENDPOINT` name. Set
@@ -120,29 +122,36 @@ pub const NS_POLICY_NONE: u8 = 1;
 /// crash-restart cycle.
 pub const NS_POLICY_SUBTREE: u8 = 2;
 /// Notification that init handover is complete. Honoured once, and
-/// only from a caller whose badge carries [`HANDOVER_AUTHORITY`];
-/// svcmgr replies [`svcmgr_errors::UNAUTHORIZED`] to any other caller
-/// and to a repeat.
+/// only from a client badge carrying [`HANDOVER_AUTHORITY`]
+/// ([`served_on`]); svcmgr replies [`svcmgr_errors::UNAUTHORIZED`] to any
+/// other caller and to a repeat.
 pub const HANDOVER_COMPLETE: u64 = 2;
-/// Verb-bit authorising [`HANDOVER_COMPLETE`]. init alone mints it, on
-/// a SEND it derives for the handover call and deletes after. Only
-/// svcmgr and its trusted minters hold an unbadged SEND on svcmgr's
-/// endpoint (init, and procmgr's per-child source), which is what keeps
-/// the bit theirs: every other SEND on the endpoint is already badged (a
-/// badge is set once) without it — devmgr's with [`PUBLISH_AUTHORITY`],
-/// each stop-authority holder's with
-/// [`crate::stop_labels::STOP_AUTHORITY`], the published
-/// `svcmgr` name's with [`PUBLISHED_SEND_BADGE`], and each per-process
-/// `service_registry_cap` with a process badge, which
-/// [`VERB_BIT_MASK`](crate::VERB_BIT_MASK) keeps clear of verb bits.
-pub const HANDOVER_AUTHORITY: u64 = 1u64 << 62;
+/// Right of a client badge on svcmgr's service endpoint, right 1 of kind 0,
+/// authorising [`HANDOVER_COMPLETE`]. init alone mints it, as
+/// [`HANDOVER_BADGE`], on a SEND it derives for the handover call and
+/// deletes after. Only svcmgr and its trusted minters hold an unbadged SEND
+/// on svcmgr's endpoint (init, and procmgr's per-child source), which is what
+/// keeps the right theirs: every other SEND on the endpoint is already badged
+/// (a badge is set once) without it — devmgr's with [`PUBLISH_AUTHORITY`],
+/// each stop-authority holder's of the stop kind
+/// ([`crate::stop_labels::STOP_AUTHORITY`]), the published `svcmgr` name's
+/// with [`PUBLISHED_SEND_BADGE`], and each per-process
+/// `service_registry_cap` with a process badge, a client badge with no rights
+/// over 48 bits of identity.
+pub const HANDOVER_AUTHORITY: Rights = Rights::bit::<1>();
+/// The badge init derives its handover SEND with: a client badge carrying
+/// [`HANDOVER_AUTHORITY`] over identity 0, which names nothing.
+pub const HANDOVER_BADGE: u64 =
+    Badge::with_identity_bits(Kind::CLIENT, HANDOVER_AUTHORITY, 0).raw();
 /// Badge on the SEND svcmgr publishes on its own endpoint under the
-/// `svcmgr` name: a fixed value with no verb bit, so a consumer can
-/// `QUERY_ENDPOINT` through it but cannot re-badge it to mint
-/// [`HANDOVER_AUTHORITY`], [`PUBLISH_AUTHORITY`] or
-/// [`crate::stop_labels::STOP_AUTHORITY`].
+/// `svcmgr` name: a client badge with no rights over the reserved identity
+/// 1, so a consumer can `QUERY_ENDPOINT` through it but cannot re-badge it
+/// to mint [`HANDOVER_AUTHORITY`], [`PUBLISH_AUTHORITY`] or the stop kind
+/// ([`crate::stop_labels::STOP_AUTHORITY`]).
 pub const PUBLISHED_SEND_BADGE: u64 = 1;
-const _: () = core::assert!(PUBLISHED_SEND_BADGE & crate::VERB_BIT_MASK == 0);
+const _: () = core::assert!(
+    PUBLISHED_SEND_BADGE == Badge::with_identity_bits(Kind::CLIENT, Rights::NONE, 1).raw()
+);
 /// Publish a named endpoint into the discovery registry.
 ///
 /// Label bits 16..31 carry `name_len`; data words from 0 carry the name
@@ -170,38 +179,74 @@ pub const PUBLISH_ENDPOINT: u64 = 3;
 /// later query of the name gets `UNKNOWN_NAME`.
 pub const QUERY_ENDPOINT: u64 = 4;
 
-/// Verb-bit carried by the caller's badge to authorise
-/// [`PUBLISH_ENDPOINT`] by an *external* publisher (no per-publisher
-/// identity in the low bits today — server-side auth is binary: have
-/// the bit, or don't). svcmgr publishes the well-known names it owns
-/// (those listed in `services/svcmgr/docs/ipc-interface.md` § Handover
-/// endowment, each device class's `devmgr.class.<stem>` name, and each
-/// provider's `provides` names) directly into its own registry, so those
-/// need no badge. The gate exists for a future external publisher — devmgr
-/// holds a `PUBLISH_AUTHORITY`-badged SEND from its bootstrap bundle,
-/// reserved for driver registrations.
+/// Right of a client badge on svcmgr's service endpoint, right 0 of kind 0,
+/// authorising [`PUBLISH_ENDPOINT`] by an *external* publisher (no
+/// per-publisher identity: server-side auth is binary, have the right or
+/// don't). svcmgr publishes the well-known names it owns (those listed in
+/// `services/svcmgr/docs/ipc-interface.md` § Handover endowment, each device
+/// class's `devmgr.class.<stem>` name, and each provider's `provides`
+/// names) directly into its own registry, so those need no badge. The gate
+/// exists for a future external publisher — devmgr holds a SEND badged
+/// [`PUBLISH_BADGE`] from its bootstrap bundle, reserved for driver
+/// registrations.
 ///
 /// The SEND distributed to every process via
-/// `ProcessInfo.service_registry_cap` carries the child's
-/// per-process badge (no `PUBLISH_AUTHORITY` bit), so it is
-/// accepted for `QUERY_ENDPOINT` only; svcmgr rejects publish
-/// attempts whose badge lacks the bit with
-/// [`svcmgr_errors::UNAUTHORIZED`]. See
-/// `docs/capability-model.md` "verb-bit authority pattern" for
-/// the rationale and parallel use in
-/// `pwrmgr_labels::SHUTDOWN_AUTHORITY`.
+/// `ProcessInfo.service_registry_cap` carries the child's per-process badge,
+/// a client badge with no rights, so it is accepted for `QUERY_ENDPOINT`
+/// only; svcmgr rejects publish attempts whose badge lacks the right with
+/// [`svcmgr_errors::UNAUTHORIZED`]. See `docs/capability-model.md`
+/// § Kind and rights pattern.
 ///
-/// Per-publisher attenuation (e.g. name-prefix restrictions in
-/// the low badge bits, so a session daemon can publish only
-/// `user.*`) is the future-work shape and the badge namespace
-/// reserves it — see GitHub issue #76.
-pub const PUBLISH_AUTHORITY: u64 = 1u64 << 63;
+/// Per-publisher attenuation (e.g. name-prefix restrictions in the badge's
+/// identity, so a session daemon can publish only `user.*`) is the
+/// future-work shape — see GitHub issue #76.
+pub const PUBLISH_AUTHORITY: Rights = Rights::bit::<0>();
+
+/// The badge init derives devmgr's publish SEND with: a client badge carrying
+/// [`PUBLISH_AUTHORITY`] over identity 0, which names nothing.
+pub const PUBLISH_BADGE: u64 = Badge::with_identity_bits(Kind::CLIENT, PUBLISH_AUTHORITY, 0).raw();
+
+/// Every right a client badge on svcmgr's service endpoint may carry:
+/// [`PUBLISH_AUTHORITY`] and [`HANDOVER_AUTHORITY`]
+/// (docs/capability-model.md § Kind and rights pattern).
+pub const CLIENT_RIGHTS: Rights = PUBLISH_AUTHORITY.union(HANDOVER_AUTHORITY);
+
+/// Whether svcmgr serves label `opcode` (the label's low 16 bits) on a
+/// request badged `badge`, by the badge's kind and rights:
+/// [`HANDOVER_COMPLETE`] on a client badge carrying [`HANDOVER_AUTHORITY`],
+/// [`PUBLISH_ENDPOINT`] on one carrying [`PUBLISH_AUTHORITY`],
+/// [`QUERY_ENDPOINT`] on any client badge, whatever its rights, and
+/// [`LIST_STOP_SOURCES`], `stop_labels::STOP_CANDIDATE` and
+/// `stop_labels::LIST_CANDIDATES` on a badge of the stop kind
+/// ([`crate::stop_labels::STOP_AUTHORITY`]) alone. Every other label, and
+/// every label on a badge of any other kind, is served nothing; svcmgr refuses
+/// a known label it does not serve with `UNAUTHORIZED` (`svcmgr_errors` or
+/// `stop_labels`) and an unknown one with `svcmgr_errors::UNKNOWN_OPCODE`.
+/// Specified in `services/svcmgr/docs/ipc-interface.md` § Badge discipline.
+#[must_use]
+pub const fn served_on(opcode: u64, badge: u64) -> bool
+{
+    let badge = Badge::from_raw(badge);
+    match opcode
+    {
+        HANDOVER_COMPLETE => badge.grants(Kind::CLIENT, HANDOVER_AUTHORITY),
+        PUBLISH_ENDPOINT => badge.grants(Kind::CLIENT, PUBLISH_AUTHORITY),
+        QUERY_ENDPOINT => badge.grants(Kind::CLIENT, Rights::NONE),
+        LIST_STOP_SOURCES
+        | crate::stop_labels::STOP_CANDIDATE
+        | crate::stop_labels::LIST_CANDIDATES =>
+        {
+            badge.grants(crate::stop_labels::STOP_AUTHORITY, Rights::NONE)
+        }
+        _ => false,
+    }
+}
 
 /// List the stop sources: the running services whose recipes set
 /// `stop_source`, each with its class and a SEND on its service endpoint
-/// badged with [`crate::stop_labels::STOP_AUTHORITY`], through which the
-/// holder lists and stops that source's candidates. Served only on a badge
-/// carrying that bit (`svcmgr_errors::UNAUTHORIZED` otherwise).
+/// badged [`crate::stop_labels::STOP_BADGE`], of the stop kind, through which
+/// the holder lists and stops that source's candidates. Served only on a badge
+/// of the stop kind (`svcmgr_errors::UNAUTHORIZED` otherwise).
 ///
 /// `data[0]` is the cursor: 0 starts the walk, and each reply's `data[1]`
 /// is the cursor that resumes it. The reply carries the page's count in
@@ -289,15 +334,63 @@ fn stop_source_base(index: usize) -> Option<usize>
         .checked_add(STOP_SOURCES_HEADER_WORDS)
 }
 
-const _: () = core::assert!(
-    crate::stop_labels::STOP_AUTHORITY != PUBLISH_AUTHORITY
-        && crate::stop_labels::STOP_AUTHORITY != HANDOVER_AUTHORITY
-);
-
 #[cfg(test)]
 mod tests
 {
-    use crate::{MSG_CAP_SLOTS_MAX, MSG_DATA_WORDS_MAX, svcmgr_labels};
+    use crate::badge::{Badge, Kind, Rights};
+    use crate::{MSG_CAP_SLOTS_MAX, MSG_DATA_WORDS_MAX, stop_labels, svcmgr_labels};
+
+    // Defect caught: a gate that serves a label on a badge of the wrong kind
+    // or without its right (a stop holder publishing, a process badge
+    // completing the handover), or refuses one a badge's kind and rights admit.
+    #[test]
+    fn the_gate_serves_each_label_on_its_kind_and_right()
+    {
+        use svcmgr_labels::{
+            HANDOVER_AUTHORITY, HANDOVER_COMPLETE, LIST_STOP_SOURCES, PUBLISH_AUTHORITY,
+            PUBLISH_ENDPOINT, QUERY_ENDPOINT, served_on,
+        };
+        let badge = |kind, rights| Badge::new(kind, rights, 0x40).unwrap().raw();
+        let process = badge(Kind::CLIENT, Rights::NONE);
+        let publish = svcmgr_labels::PUBLISH_BADGE;
+        let handover = svcmgr_labels::HANDOVER_BADGE;
+        let stop = stop_labels::STOP_BADGE;
+        let other_kind = badge(Kind::new::<2>(), svcmgr_labels::CLIENT_RIGHTS);
+        let stop_labels_all = [
+            LIST_STOP_SOURCES,
+            stop_labels::STOP_CANDIDATE,
+            stop_labels::LIST_CANDIDATES,
+        ];
+        for op in 0..=0x40
+        {
+            let is_stop = stop_labels_all.contains(&op);
+            assert_eq!(served_on(op, process), op == QUERY_ENDPOINT, "label {op}");
+            assert_eq!(
+                served_on(op, svcmgr_labels::PUBLISHED_SEND_BADGE),
+                op == QUERY_ENDPOINT,
+                "label {op}"
+            );
+            assert_eq!(
+                served_on(op, publish),
+                op == QUERY_ENDPOINT || op == PUBLISH_ENDPOINT,
+                "label {op}"
+            );
+            assert_eq!(
+                served_on(op, handover),
+                op == QUERY_ENDPOINT || op == HANDOVER_COMPLETE,
+                "label {op}"
+            );
+            assert_eq!(served_on(op, stop), is_stop, "label {op}");
+            assert!(!served_on(op, other_kind), "label {op}");
+        }
+        // A stop-kind badge carrying a client right gains no client label.
+        let stop_with_publish = badge(stop_labels::STOP_AUTHORITY, PUBLISH_AUTHORITY);
+        assert!(!served_on(PUBLISH_ENDPOINT, stop_with_publish));
+        assert!(served_on(
+            HANDOVER_COMPLETE,
+            badge(Kind::CLIENT, PUBLISH_AUTHORITY.union(HANDOVER_AUTHORITY))
+        ));
+    }
 
     #[test]
     fn a_stop_source_page_round_trips_and_holds_one_entry_per_cap()
@@ -380,6 +473,14 @@ mod proofs
 
     use super::{NAME_MAX, NAME_WORDS, STOP_SOURCE_WORDS, STOP_SOURCES_HEADER_WORDS};
     use crate::property;
+
+    /// The request gate serves each label on its own kind with its right
+    /// alone, and adding a right to a badge never refuses a label. No loop.
+    #[kani::proof]
+    fn the_gate_serves_by_kind_and_additive_rights()
+    {
+        property::svcmgr_gate_holds(kani::any(), kani::any(), kani::any());
+    }
 
     /// The longest reply the stop-source harness reads: the header, one
     /// entry and a word of a second.

@@ -640,7 +640,9 @@ fn service_loop(rt: &'static VfsdRuntime) -> !
 }
 
 /// Serves one request received on the service endpoint: gates it on its
-/// badge's verb bit, then hands it to its label's handler, which replies.
+/// badge's kind and rights (`vfsd_labels::served_on`), then hands it to its
+/// label's handler, which replies. A known label the badge does not reach,
+/// a session minter's included, is `UNAUTHORIZED`.
 fn dispatch_service_request(
     recv: &IpcMessage,
     ipc_buf: *mut u64,
@@ -649,16 +651,16 @@ fn dispatch_service_request(
 )
 {
     let opcode = recv.label & 0xFFFF;
-    let badge = recv.badge;
+    let served = ipc::vfsd_labels::served_on(opcode, recv.badge);
 
     match opcode
     {
         ipc::vfsd_labels::MOUNT =>
         {
-            // Verb-bit gate (docs/capability-model.md): MOUNT spawns a
-            // driver and installs a mount, so only a MOUNT_AUTHORITY
-            // badge reaches the handler.
-            if badge & ipc::vfsd_labels::MOUNT_AUTHORITY == 0
+            // Kind and rights gate (docs/capability-model.md): MOUNT spawns a
+            // driver and installs a mount, so only a client badge carrying
+            // MOUNT_AUTHORITY reaches the handler.
+            if !served
             {
                 std::os::seraph::log!(warn: "MOUNT rejected: badge lacks MOUNT_AUTHORITY");
                 reply.set_status(ipc::vfsd_errors::UNAUTHORIZED);
@@ -670,8 +672,8 @@ fn dispatch_service_request(
         }
         ipc::vfsd_labels::UNMOUNT =>
         {
-            // Who may mount may unmount: the same verb bit gates it.
-            if badge & ipc::vfsd_labels::MOUNT_AUTHORITY == 0
+            // Who may mount may unmount: the same right gates it.
+            if !served
             {
                 std::os::seraph::log!(warn: "UNMOUNT rejected: badge lacks MOUNT_AUTHORITY");
                 reply.set_status(ipc::vfsd_errors::UNAUTHORIZED);
@@ -683,7 +685,7 @@ fn dispatch_service_request(
         }
         ipc::vfsd_labels::GET_SYSTEM_ROOT_CAP =>
         {
-            if badge & ipc::vfsd_labels::SEED_AUTHORITY == 0
+            if !served
             {
                 std::os::seraph::log!(
                     warn: "GET_SYSTEM_ROOT_CAP rejected: badge lacks SEED_AUTHORITY"
@@ -707,10 +709,10 @@ fn dispatch_service_request(
         }
         ipc::vfsd_labels::GET_SWAP_PARTITION =>
         {
-            // Verb-bit gate: the hand-out revokes the previous holder's
-            // cap, so only the swap service's SWAP_AUTHORITY badge
-            // reaches it.
-            if badge & ipc::vfsd_labels::SWAP_AUTHORITY == 0
+            // Kind and rights gate: the hand-out revokes the previous
+            // holder's cap, so only the swap service's client badge carrying
+            // SWAP_AUTHORITY reaches it.
+            if !served
             {
                 std::os::seraph::log!(
                     warn: "GET_SWAP_PARTITION rejected: badge lacks SWAP_AUTHORITY"
@@ -1117,8 +1119,8 @@ fn try_forward_readdir_fallthrough(
 ///
 /// Source for the seed cap init holds at bootstrap and from which all
 /// later tier-3 namespace-cap distribution flows. The dispatcher gates
-/// this entry on [`vfsd_labels::SEED_AUTHORITY`] in the caller's
-/// service-endpoint badge: holding the bit is equivalent to holding
+/// this entry on a client badge carrying [`vfsd_labels::SEED_AUTHORITY`]
+/// on the caller's service-endpoint cap: holding the right is equivalent to holding
 /// the system-root cap, so only consumers explicitly entrusted with
 /// seed authority reach this handler.
 ///
@@ -1224,7 +1226,7 @@ impl swap::SwapOps for SwapIo<'_>
 /// `SEND_GRANT` on the swap partition from a grant of its own, cutting off
 /// the grant an earlier hand-out made ([`swap::SwapPartition::hand_out`]).
 ///
-/// The dispatcher admits only a `SWAP_AUTHORITY` badge. Each request
+/// The dispatcher admits only a client badge carrying `SWAP_AUTHORITY`. Each request
 /// resolves and registers the partition, never startup
 /// ([`resolve_role`], after [`discover_new_disks`]): the one the storage
 /// statement names, else the boot disk's by type and priority. With none,
@@ -1693,7 +1695,8 @@ fn decline_root_disk_restart(rt: &VfsdRuntime, ipc_buf: *mut u64)
 /// ([`self_mount`]); `MOUNT` mounts the root or the data role at a path at
 /// runtime. Its in-tree callers are test fixtures alone: svctest and the
 /// `hotplug-check` disk fixture. The service loop admits a request here
-/// only when the caller's badge carries `vfsd_labels::MOUNT_AUTHORITY`.
+/// only when the caller's badge is a client badge carrying
+/// `vfsd_labels::MOUNT_AUTHORITY`.
 ///
 /// IPC data layout (services/vfsd/docs/vfs-ipc-interface.md, `MOUNT`):
 /// - `data[0]` low byte: [`MountRole`] discriminant
@@ -1783,8 +1786,8 @@ fn request_path<'a>(recv: &'a IpcMessage, what: &str) -> Option<&'a [u8]>
 
 /// Handle an `UNMOUNT` request from an authorized client
 /// (`services/vfsd/docs/vfs-ipc-interface.md` § Label 11). The service
-/// loop admits a request here only when the caller's badge carries
-/// `vfsd_labels::MOUNT_AUTHORITY`.
+/// loop admits a request here only when the caller's badge is a client badge
+/// carrying `vfsd_labels::MOUNT_AUTHORITY`.
 ///
 /// IPC data layout:
 /// - `data[0]`: the caller's `VFSD_LABELS_VERSION`

@@ -16,7 +16,7 @@
 //! `stopsrc_labels::RANK_GATE`, whose stop it refuses, so that svctest
 //! decides when oomd's ladder passes on to the service class. It serves `ipc::stopsrc_labels` on any badge on the endpoint of
 //! the name its recipe provides, which svcmgr delivers in bootstrap slot 0,
-//! and the stop labels there as well on a badge carrying
+//! and the stop labels there as well on a badge of the stop kind
 //! `stop_labels::STOP_AUTHORITY`, which only the SEND svcmgr hands a
 //! stop-authority holder carries; on any other badge they reply
 //! `stop_labels::UNAUTHORIZED`.
@@ -106,7 +106,7 @@ fn job(pages: usize) -> !
 }
 
 /// Serve `src`'s labels on `service` on any badge, and the stop labels as
-/// well on a badge carrying the stop bit.
+/// well on a badge of the stop kind.
 fn serve(service: u64, nonce: u64, ipc_buf: *mut u64) -> !
 {
     // Job keys start at the instance's nonce, so a key an earlier instance
@@ -142,7 +142,7 @@ fn serve(service: u64, nonce: u64, ipc_buf: *mut u64) -> !
         {
             let _ = syscall::cap_delete(cap);
         }
-        let authorized = msg.badge & stop::STOP_AUTHORITY != 0;
+        let authorized = stop::is_stop_badge(msg.badge);
         let answer = match msg.label
         {
             stop::LIST_CANDIDATES | stop::STOP_CANDIDATE if !authorized =>

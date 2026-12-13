@@ -21,14 +21,15 @@ use ipc::log_badges::LOG_BADGE_FIRST_CHILD;
 use ipc::procmgr_labels::LIVE_PROCESSES_PAGE;
 
 /// Whether a resync may evict the slot of `badge`: a procmgr-spawned
-/// child's, at or above `LOG_BADGE_FIRST_CHILD` and with no
-/// `ipc::VERB_BIT_MASK` bit, which procmgr never draws for a process. The
-/// system specials below it (init, procmgr) and a verb-bit badge such as
-/// `log_labels::LOG_QUERY_AUTHORITY` have no procmgr table entry.
+/// child's, a client badge with no right whose identity is at or above
+/// `LOG_BADGE_FIRST_CHILD`, as procmgr draws every process badge. The
+/// system specials below it (init, procmgr) and a badge with a right, such
+/// as a client badge carrying `log_labels::LOG_QUERY_AUTHORITY`, or of
+/// another kind have no procmgr table entry.
 #[must_use]
 pub const fn is_resync_candidate(badge: u64) -> bool
 {
-    badge >= LOG_BADGE_FIRST_CHILD && badge & ipc::VERB_BIT_MASK == 0
+    badge >= LOG_BADGE_FIRST_CHILD && badge & !ipc::badge::IDENTITY_MASK == 0
 }
 
 /// Check one `QUERY_LIVE_PROCESSES` reply against the cursor `after` the
@@ -159,10 +160,12 @@ mod tests
         assert!(!is_resync_candidate(ipc::log_badges::LOG_BADGE_PROCMGR));
         assert!(!is_resync_candidate(LOG_BADGE_FIRST_CHILD - 1));
         assert!(is_resync_candidate(LOG_BADGE_FIRST_CHILD));
-        assert!(is_resync_candidate(!ipc::VERB_BIT_MASK));
-        assert!(!is_resync_candidate(ipc::log_labels::LOG_QUERY_AUTHORITY));
+        assert!(is_resync_candidate(ipc::badge::IDENTITY_MASK));
+        let query = ipc::log_labels::authority_badge(ipc::log_labels::LOG_QUERY_AUTHORITY);
+        assert!(!is_resync_candidate(query));
+        assert!(!is_resync_candidate(LOG_BADGE_FIRST_CHILD | query));
         assert!(!is_resync_candidate(
-            LOG_BADGE_FIRST_CHILD | ipc::log_labels::LOG_QUERY_AUTHORITY
+            LOG_BADGE_FIRST_CHILD | ipc::log_labels::SESSION_MINTER_BADGE
         ));
     }
 

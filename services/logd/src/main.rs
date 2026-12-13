@@ -40,8 +40,7 @@ use ipc::log_badges::LOG_BADGE_LOGD;
 use ipc::log_control::{SINK_SERVED, SINK_STALLED, SINK_UNSERVED, SetRequest, SinkView};
 use ipc::log_flush::{FLUSH_DENIED, Flush, FlushAnswer};
 use ipc::log_labels::{
-    LOG_CONTROL_AUTHORITY, LOG_FLUSH, LOG_FLUSH_AUTHORITY, LOG_FOLLOW_AUTHORITY,
-    LOG_QUERY_AUTHORITY, LOG_SUBSCRIBE, QUERY_HISTORY, QUERY_SLOTS, SINK_LIST, SINK_SET,
+    LOG_FLUSH, LOG_SUBSCRIBE, QUERY_HISTORY, QUERY_SLOTS, SINK_LIST, SINK_SET, follows, served_on,
 };
 use ipc::log_query::{
     HistoryRequest, QUERY_DENIED, QUERY_FULL, QUERY_INVALID, QUERY_NO_SINK, QUERY_OK, QUERY_STALE,
@@ -1385,7 +1384,25 @@ fn serve_request(st: &mut LogdState, logd: &Logd, msg: &IpcMessage, reply: &mut 
     drain_deaths(st, logd);
     let label_id = msg.label & 0xFFFF;
     let byte_len = ((msg.label >> 16) & 0xFFFF) as usize;
-    if label_id == STREAM_BYTES
+    let stream =
+        label_id == STREAM_BYTES || label_id == STREAM_RECORD || label_id == STREAM_REGISTER_NAME;
+    if stream && !served_on(label_id, msg.badge)
+    {
+        // A badge of another kind than the client kind (a session minter's)
+        // is no log sender: its message makes no slot and is dropped,
+        // answered as an evicted sender's is.
+        reply.set_status(
+            if label_id == STREAM_RECORD
+            {
+                RECORD_REJECTED
+            }
+            else
+            {
+                0
+            },
+        );
+    }
+    else if label_id == STREAM_BYTES
     {
         consume_bytes(st, msg.badge, msg, byte_len).reply(reply);
     }
@@ -1583,12 +1600,13 @@ fn slowest_entry_us(holding: [bool; MARKS]) -> u64
 /// and history logd owns (`services/logd/docs/ipc-interface.md` § Queries),
 /// from the owner's state `st`. It reads only that state and calls
 /// no other service, so a query never waits on one. `QUERY_DENIED` for a badge
-/// with neither `LOG_QUERY_AUTHORITY` nor `LOG_FOLLOW_AUTHORITY`;
+/// that is not a client badge carrying `LOG_QUERY_AUTHORITY` or
+/// `LOG_FOLLOW_AUTHORITY` (`log_labels::served_on`);
 /// `QUERY_STALE` for an ascending walk that names another instance's epoch.
 fn answer_query(st: &LogdState, msg: &IpcMessage) -> IpcMessage
 {
     let table = &st.table;
-    if msg.badge & (LOG_QUERY_AUTHORITY | LOG_FOLLOW_AUTHORITY) == 0
+    if !served_on(msg.label & 0xFFFF, msg.badge)
     {
         return refusal(QUERY_DENIED);
     }
@@ -1656,20 +1674,20 @@ const fn correlator(index: usize, generation: u32) -> u64
 }
 
 /// The indices of the pool a `LOG_SUBSCRIBE` on `badge` draws from; `None`
-/// for a badge with neither authority.
+/// for a badge logd does not serve the label on (`log_labels::served_on`).
 fn subscription_pool(badge: u64) -> Option<core::ops::Range<usize>>
 {
-    if badge & LOG_FOLLOW_AUTHORITY != 0
+    if !served_on(LOG_SUBSCRIBE, badge)
+    {
+        None
+    }
+    else if follows(badge)
     {
         Some(SUBSCRIBERS_MAX..SUBSCRIPTIONS)
     }
-    else if badge & LOG_QUERY_AUTHORITY != 0
-    {
-        Some(0..SUBSCRIBERS_MAX)
-    }
     else
     {
-        None
+        Some(0..SUBSCRIBERS_MAX)
     }
 }
 
@@ -1832,10 +1850,11 @@ fn end_subscriptions(st: &mut LogdState, eq: u64)
 
 /// Answer a `SINK_LIST` request (`services/logd/docs/ipc-interface.md`
 /// § Sink control) from the sink's settings and cursor in the state `st`.
-/// `QUERY_DENIED` for a badge without `LOG_CONTROL_AUTHORITY`.
+/// `QUERY_DENIED` for a badge that is not a client badge carrying
+/// `LOG_CONTROL_AUTHORITY`.
 fn answer_sink_list(st: &LogdState, msg: &IpcMessage) -> IpcMessage
 {
-    if msg.badge & LOG_CONTROL_AUTHORITY == 0
+    if !served_on(SINK_LIST, msg.badge)
     {
         return refusal(QUERY_DENIED);
     }
@@ -1893,12 +1912,12 @@ const PSTORE_NAME: &str = "pstore";
 /// § Sink control): parse its settings string over the named sink's settings
 /// and, when it parses, make them the sink's, and wake the writers and the
 /// kernel reader, whose sinks may hold differently now.
-/// `QUERY_DENIED` for a badge without `LOG_CONTROL_AUTHORITY`,
-/// `QUERY_NO_SINK` for a name no sink has, `QUERY_INVALID` for a string that
-/// does not parse, which changes nothing.
+/// `QUERY_DENIED` for a badge that is not a client badge carrying
+/// `LOG_CONTROL_AUTHORITY`, `QUERY_NO_SINK` for a name no sink has,
+/// `QUERY_INVALID` for a string that does not parse, which changes nothing.
 fn answer_sink_set(st: &mut LogdState, msg: &IpcMessage) -> IpcMessage
 {
-    if msg.badge & LOG_CONTROL_AUTHORITY == 0
+    if !served_on(SINK_SET, msg.badge)
     {
         return refusal(QUERY_DENIED);
     }
@@ -1964,10 +1983,10 @@ fn answer_sink_set(st: &mut LogdState, msg: &IpcMessage) -> IpcMessage
 /// once, so a flush waits on nothing; one that marks an orderly end first
 /// clears the persistent store ([`pstore::end`]), and one that marks the
 /// end's failure reopens it ([`pstore::resume`]). `FLUSH_DENIED` for a badge
-/// without `LOG_FLUSH_AUTHORITY`.
+/// that is not a client badge carrying `LOG_FLUSH_AUTHORITY`.
 fn answer_flush(st: &mut LogdState, msg: &IpcMessage) -> IpcMessage
 {
-    if msg.badge & LOG_FLUSH_AUTHORITY == 0
+    if !served_on(LOG_FLUSH, msg.badge)
     {
         return ipc::log_flush::refusal(FLUSH_DENIED);
     }

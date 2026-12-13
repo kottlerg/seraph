@@ -510,7 +510,7 @@ fn service_key(slot: u64, instance: u64) -> u64
 /// through svcmgr's stop authority `stop_cap` lists `sessiond`, and `stopsrc`
 /// when the staged set declares it, each with the program class, and nothing
 /// else; the SEND each carries reaches the source's stop labels,
-/// and the fixture's own `:deny` SEND does not.
+/// and the fixture's own `:client` SEND does not.
 fn check_stop_sources(stop_cap: u64, phase: &str)
 {
     use ipc::stop_labels::{
@@ -565,7 +565,7 @@ fn check_stop_sources(stop_cap: u64, phase: &str)
             let got = call_label(deny, label, 0, phase);
             assert_eq!(
                 got, UNAUTHORIZED,
-                "{phase}: {what} through stopsrc's :deny SEND replied {got:#x}"
+                "{phase}: {what} through stopsrc's :client SEND replied {got:#x}"
             );
         }
         let _ = syscall::cap_delete(deny);
@@ -588,7 +588,7 @@ fn check_source_contained(authority: u64, phase: &str)
     use ipc::stopsrc_labels as src;
     assert_ne!(
         authority, 0,
-        "{phase}: no debug-authority cap in slot 26 (debug_authority = yes)"
+        "{phase}: no debug-authority cap in slot 28 (debug_authority = yes)"
     );
     let fixture = provided_endpoint(src::NAME, phase);
     let before = badges_named(authority, STOPSRC_PATH);
@@ -626,10 +626,11 @@ fn check_source_contained(authority: u64, phase: &str)
 
 /// End to end: the stop authority (services/svcmgr/docs/ipc-interface.md
 /// § Stop authority). `STOP_CANDIDATE`, `LIST_CANDIDATES` and
-/// `LIST_STOP_SOURCES` through the per-process SEND, which carries no verb
-/// bit, reply `UNAUTHORIZED`.
+/// `LIST_STOP_SOURCES` through the per-process SEND, a client badge, reply
+/// `UNAUTHORIZED`, and so do `QUERY_ENDPOINT` and `PUBLISH_ENDPOINT` through
+/// the SEND of the stop kind.
 ///
-/// Through the `STOP_AUTHORITY` SEND svctest's recipe (`stop_authority =
+/// Through the SEND of the stop kind svctest's recipe (`stop_authority =
 /// yes`) delivers after the debug-authority slot, the whole
 /// `LIST_CANDIDATES` walk lists the staged fixtures whose recipes set
 /// `oom_stop = yes` (`crasher-worker`, and `memhog`, which the `oom` phase
@@ -647,7 +648,7 @@ fn check_source_contained(authority: u64, phase: &str)
 /// ([`check_stop_sources`]). The SEND each entry carries reaches that
 /// source's stop labels: its list replies `SUCCESS`, and a stop of a key it
 /// never gave replies `NO_CANDIDATE`. The fixture's SEND reaches its own
-/// labels too: its `PROBE` replies `SUCCESS`. The fixture's own `:deny`
+/// labels too: its `PROBE` replies `SUCCESS`. The fixture's own `:client`
 /// SEND, which any process can query, gets `UNAUTHORIZED` for both, and the
 /// job an instance of the fixture started ends with that instance
 /// ([`check_source_contained`]).
@@ -667,7 +668,7 @@ fn svcmgr_stop_service_phase(caps: &Caps)
     let stop_cap = caps.stop_authority;
     assert_ne!(
         stop_cap, 0,
-        "{phase}: no stop-authority cap in slot 27 (stop_authority = yes)"
+        "{phase}: no stop-authority cap in slot 29 (stop_authority = yes)"
     );
 
     for (label, want, what) in [
@@ -684,6 +685,19 @@ fn svcmgr_stop_service_phase(caps: &Caps)
         assert_eq!(
             got, want,
             "{phase}: {what} through the per-process SEND replied {got:#x}"
+        );
+    }
+    // The stop kind reaches no client label.
+    for (label, what) in [
+        (ipc::svcmgr_labels::QUERY_ENDPOINT, "QUERY_ENDPOINT"),
+        (ipc::svcmgr_labels::PUBLISH_ENDPOINT, "PUBLISH_ENDPOINT"),
+    ]
+    {
+        let got = call_label(stop_cap, label, 0, phase);
+        assert_eq!(
+            got,
+            ipc::svcmgr_errors::UNAUTHORIZED,
+            "{phase}: {what} through the stop-authority SEND replied {got:#x}"
         );
     }
 

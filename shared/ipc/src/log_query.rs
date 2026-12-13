@@ -31,8 +31,8 @@ use crate::{IpcMessage, LOG_LABELS_VERSION};
 
 /// Reply status: the page follows.
 pub const QUERY_OK: u64 = 0;
-/// Reply status: the request's badge carries none of the verb bits that
-/// authorise its label ([`crate::log_labels`]).
+/// Reply status: the request's badge is not a client badge carrying a right
+/// that authorises its label (`crate::log_labels::served_on`).
 pub const QUERY_DENIED: u64 = 1;
 /// Reply status: `data[0]` is not the receiver's
 /// [`LOG_LABELS_VERSION`](crate::LOG_LABELS_VERSION).

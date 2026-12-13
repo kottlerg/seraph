@@ -356,20 +356,20 @@ fn publish_provided(
             );
             continue;
         };
-        // An entry whose badge carries a verb bit (`:auth`, `:grant`) is
-        // authority; only the recipes seeding it may hold it. A `:grant`
-        // entry always carries the verb bit (the parser stamps it).
+        // An entry whose badge has a kind or a right (`:auth`, a kind entry
+        // with rights), or which carries `GRANT`, is authority; only the
+        // recipes seeding it may hold it.
         let visibility = if p.grant
         {
             Visibility::SeedOnlyGrant
         }
-        else if p.badge & ipc::VERB_BIT_MASK == 0
+        else if p.seed_only()
         {
-            Visibility::Public
+            Visibility::SeedOnly
         }
         else
         {
-            Visibility::SeedOnly
+            Visibility::Public
         };
         if registry
             .publish(p.name.as_bytes(), send, visibility)

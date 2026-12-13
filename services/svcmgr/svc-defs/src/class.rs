@@ -58,7 +58,7 @@ const VERB_BIT_FIRST: u32 = ipc::VERB_BIT_MASK.trailing_zeros();
 
 /// Whether `name` is 1 to `ipc::devmgr_labels::MAX_CLASS_NAME_BYTES`
 /// lowercase ASCII letters, digits, `-`, and `_`.
-fn valid_class_name(name: &str) -> bool
+pub(crate) fn valid_class_name(name: &str) -> bool
 {
     !name.is_empty()
         && name.len() <= ipc::devmgr_labels::MAX_CLASS_NAME_BYTES
@@ -135,7 +135,7 @@ pub fn parse_class(stem: &str, contents: &str) -> Result<ClassDefinition, ParseE
 
 /// The verb mask `value` names: space-separated bit positions of
 /// `ipc::VERB_BIT_MASK`, at least one, none repeated.
-fn parse_verbs(lineno: usize, value: &str) -> Result<u64, ParseError>
+pub(crate) fn parse_verbs(lineno: usize, value: &str) -> Result<u64, ParseError>
 {
     let mut mask = 0u64;
     for token in value.split_whitespace()
@@ -161,6 +161,37 @@ fn parse_verbs(lineno: usize, value: &str) -> Result<u64, ParseError>
         return Err(ParseError::InvalidValue(lineno, "verbs names no bit"));
     }
     Ok(mask)
+}
+
+/// Bounded proofs of the class-file parser's contract (`crate::property`,
+/// docs/testing.md § Bounded verification, Parser proofs): the `verbs` value,
+/// the one value the parser decodes, is read exactly on every value up to the
+/// bound below. What lies outside them is the line grammar
+/// (`svc_grammar::entries`), the key dispatch and the class name check in
+/// [`parse_class`]; the fuzz target `svcmgr-defs`, the replay of the
+/// checked-in inputs and the unit tests check them.
+#[cfg(kani)]
+mod proofs
+{
+    use crate::property;
+
+    /// Every `verbs` value of at most 8 bytes is read exactly, or refused as
+    /// the grammar refuses it: 8 bytes hold three bit positions (`63 62 58`),
+    /// a repeat, a position outside the mask, and a token that is no number.
+    /// The longest loop is the walk of the value's bytes, so an unwind bound
+    /// of the length and two covers it.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn every_short_verbs_value_is_read_exactly()
+    {
+        let bytes: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        if let Ok(value) = core::str::from_utf8(&bytes[..len])
+        {
+            property::verbs_holds(value);
+        }
+    }
 }
 
 #[cfg(test)]

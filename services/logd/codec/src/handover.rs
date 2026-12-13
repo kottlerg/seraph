@@ -15,9 +15,8 @@
 
 use ipc::log_flush::{FLUSH_DENIED, FlushAnswer};
 use ipc::log_labels::{
-    HANDOVER_PULL, HANDOVER_RELEASE, LOG_CONTROL_AUTHORITY, LOG_FLUSH, LOG_FLUSH_AUTHORITY,
-    LOG_FOLLOW_AUTHORITY, LOG_QUERY_AUTHORITY, LOG_SUBSCRIBE, QUERY_HISTORY, QUERY_SLOTS,
-    SINK_LIST, SINK_SET,
+    HANDOVER_PULL, HANDOVER_RELEASE, LOG_FLUSH, LOG_SUBSCRIBE, QUERY_HISTORY, QUERY_SLOTS,
+    SINK_LIST, SINK_SET, served_on,
 };
 use ipc::log_query::{QUERY_DENIED, QUERY_STALE, QUERY_VERSION_MISMATCH};
 use ipc::log_record::RECORD_MAX_BYTES;
@@ -97,11 +96,12 @@ pub const DRAINING_FLUSH_RETRY_MS: u32 = 10;
 /// as a refusal, never the empty reply that reads as success in every one:
 ///
 /// * `QUERY_SLOTS`, `QUERY_HISTORY` and `LOG_SUBSCRIBE`, and `SINK_LIST` and
-///   `SINK_SET`: `QUERY_DENIED` on a badge without the label's authority,
+///   `SINK_SET`: `QUERY_DENIED` on a badge logd does not serve the label on,
 ///   `QUERY_VERSION_MISMATCH` for another version, and otherwise
 ///   `QUERY_STALE`, which a follower reads as the end of the logd instance it
 ///   reached and subscribes again.
-/// * `LOG_FLUSH`: `FLUSH_DENIED` on a badge without `LOG_FLUSH_AUTHORITY`,
+/// * `LOG_FLUSH`: `FLUSH_DENIED` on a badge that is not a client badge
+///   carrying `LOG_FLUSH_AUTHORITY`,
 ///   the request's own refusal for one that does not decode, and otherwise,
 ///   before `drain_begun` (real-logd's first `HANDOVER_PULL` or
 ///   `HANDOVER_RELEASE`), `FLUSHED`, the answer that holds: init-logd
@@ -125,14 +125,13 @@ pub fn unserved_reply(drain_begun: bool, msg: &IpcMessage) -> IpcMessage
 {
     match msg.label & STATUS_MASK
     {
-        QUERY_SLOTS | QUERY_HISTORY | LOG_SUBSCRIBE =>
+        label @ (QUERY_SLOTS | QUERY_HISTORY | LOG_SUBSCRIBE | SINK_LIST | SINK_SET) =>
         {
-            query_refusal(msg, LOG_QUERY_AUTHORITY | LOG_FOLLOW_AUTHORITY)
+            query_refusal(label, msg)
         }
-        SINK_LIST | SINK_SET => query_refusal(msg, LOG_CONTROL_AUTHORITY),
         LOG_FLUSH =>
         {
-            if msg.badge & LOG_FLUSH_AUTHORITY == 0
+            if !served_on(LOG_FLUSH, msg.badge)
             {
                 return ipc::log_flush::refusal(FLUSH_DENIED);
             }
@@ -155,12 +154,12 @@ pub fn unserved_reply(drain_begun: bool, msg: &IpcMessage) -> IpcMessage
     }
 }
 
-/// The refusal of a request of one of the `ipc::log_query` statuses' labels,
-/// which `authority` authorises: as logd refuses it, and `QUERY_STALE` where
-/// logd would serve it.
-fn query_refusal(msg: &IpcMessage, authority: u64) -> IpcMessage
+/// The refusal of a request of `label`, one of the `ipc::log_query`
+/// statuses' labels: as logd refuses it (`log_labels::served_on`), and
+/// `QUERY_STALE` where logd would serve it.
+fn query_refusal(label: u64, msg: &IpcMessage) -> IpcMessage
 {
-    let status = if msg.badge & authority == 0
+    let status = if !served_on(label, msg.badge)
     {
         QUERY_DENIED
     }
@@ -682,6 +681,8 @@ impl<const N: usize> Default for NameResend<N>
 #[cfg(test)]
 mod tests
 {
+    use ipc::log_labels::authority_badge;
+
     /// Defect caught: init-logd served `HANDOVER_PULL` and
     /// `HANDOVER_RELEASE` whatever the sender's badge, so a log sender could
     /// pull the drain or end init-logd.
@@ -720,7 +721,10 @@ mod tests
             slots_request, subscribe_request,
         };
 
-        for badge in [LOG_FOLLOW_AUTHORITY, LOG_QUERY_AUTHORITY]
+        for badge in [
+            authority_badge(LOG_FOLLOW_AUTHORITY),
+            authority_badge(LOG_QUERY_AUTHORITY),
+        ]
         {
             let reply = super::unserved_reply(false, &badged(subscribe_request(5), badge));
             assert_eq!(Subscribed::decode(&reply).err(), Some(QUERY_STALE));
@@ -740,7 +744,8 @@ mod tests
         let other = ipc::IpcMessage::builder(ipc::log_labels::QUERY_SLOTS)
             .word(0, u64::from(ipc::LOG_LABELS_VERSION) + 1)
             .build();
-        let reply = super::unserved_reply(false, &badged(other, LOG_QUERY_AUTHORITY));
+        let reply =
+            super::unserved_reply(false, &badged(other, authority_badge(LOG_QUERY_AUTHORITY)));
         assert_eq!(reply_status(reply.label), QUERY_VERSION_MISMATCH);
     }
 
@@ -751,14 +756,21 @@ mod tests
         use ipc::log_labels::{LOG_CONTROL_AUTHORITY, LOG_QUERY_AUTHORITY, SINK_SET};
         use ipc::log_query::{QUERY_DENIED, QUERY_STALE, reply_status};
 
-        let reply = super::unserved_reply(false, &badged(list_request(0), LOG_CONTROL_AUTHORITY));
+        let reply = super::unserved_reply(
+            false,
+            &badged(list_request(0), authority_badge(LOG_CONTROL_AUTHORITY)),
+        );
         assert_eq!(decode_list_reply(&reply).err(), Some(QUERY_STALE));
-        let reply = super::unserved_reply(false, &badged(list_request(0), LOG_QUERY_AUTHORITY));
+        let reply = super::unserved_reply(
+            false,
+            &badged(list_request(0), authority_badge(LOG_QUERY_AUTHORITY)),
+        );
         assert_eq!(decode_list_reply(&reply).err(), Some(QUERY_DENIED));
         let set = ipc::IpcMessage::builder(SINK_SET)
             .word(0, u64::from(ipc::LOG_LABELS_VERSION))
             .build();
-        let reply = super::unserved_reply(false, &badged(set, LOG_CONTROL_AUTHORITY));
+        let reply =
+            super::unserved_reply(false, &badged(set, authority_badge(LOG_CONTROL_AUTHORITY)));
         assert_eq!(reply_status(reply.label), QUERY_STALE);
     }
 
@@ -774,14 +786,18 @@ mod tests
 
         for kind in [Flush::Barrier, Flush::OrderlyEnd, Flush::Resume]
         {
-            let reply =
-                super::unserved_reply(false, &badged(request(None, kind), LOG_FLUSH_AUTHORITY));
+            let reply = super::unserved_reply(
+                false,
+                &badged(request(None, kind), authority_badge(LOG_FLUSH_AUTHORITY)),
+            );
             assert_eq!(
                 FlushAnswer::decode(&reply),
                 Ok(FlushAnswer::Flushed { token: 0 })
             );
-            let reply =
-                super::unserved_reply(false, &badged(request(Some(7), kind), LOG_FLUSH_AUTHORITY));
+            let reply = super::unserved_reply(
+                false,
+                &badged(request(Some(7), kind), authority_badge(LOG_FLUSH_AUTHORITY)),
+            );
             assert_eq!(
                 FlushAnswer::decode(&reply),
                 Ok(FlushAnswer::Flushed { token: 7 })
@@ -789,19 +805,26 @@ mod tests
         }
         let reply = super::unserved_reply(
             false,
-            &badged(request(None, Flush::Barrier), LOG_QUERY_AUTHORITY),
+            &badged(
+                request(None, Flush::Barrier),
+                authority_badge(LOG_QUERY_AUTHORITY),
+            ),
         );
         assert_eq!(FlushAnswer::decode(&reply), Err(FLUSH_DENIED));
         let other = ipc::IpcMessage::builder(LOG_FLUSH)
             .word(0, u64::from(ipc::LOG_LABELS_VERSION) + 1)
             .build();
-        let reply = super::unserved_reply(false, &badged(other, LOG_FLUSH_AUTHORITY));
+        let reply =
+            super::unserved_reply(false, &badged(other, authority_badge(LOG_FLUSH_AUTHORITY)));
         assert_eq!(FlushAnswer::decode(&reply), Err(FLUSH_VERSION_MISMATCH));
         let unknown = ipc::IpcMessage::builder(LOG_FLUSH)
             .word(0, u64::from(ipc::LOG_LABELS_VERSION))
             .word(1, 8)
             .build();
-        let reply = super::unserved_reply(false, &badged(unknown, LOG_FLUSH_AUTHORITY));
+        let reply = super::unserved_reply(
+            false,
+            &badged(unknown, authority_badge(LOG_FLUSH_AUTHORITY)),
+        );
         assert_eq!(FlushAnswer::decode(&reply), Err(FLUSH_INVALID));
     }
 
@@ -820,8 +843,10 @@ mod tests
         {
             for token in [None, Some(7)]
             {
-                let reply =
-                    super::unserved_reply(true, &badged(request(token, kind), LOG_FLUSH_AUTHORITY));
+                let reply = super::unserved_reply(
+                    true,
+                    &badged(request(token, kind), authority_badge(LOG_FLUSH_AUTHORITY)),
+                );
                 assert_eq!(
                     FlushAnswer::decode(&reply),
                     Ok(FlushAnswer::Pending {
@@ -851,7 +876,10 @@ mod tests
         }
         let reply = super::unserved_reply(
             true,
-            &badged(request(None, Flush::OrderlyEnd), LOG_QUERY_AUTHORITY),
+            &badged(
+                request(None, Flush::OrderlyEnd),
+                authority_badge(LOG_QUERY_AUTHORITY),
+            ),
         );
         assert_eq!(FlushAnswer::decode(&reply), Err(FLUSH_DENIED));
     }

@@ -9,12 +9,12 @@
 //! svcmgr serves it on its own endpoint for the service class; every other
 //! source is a service whose recipe sets `stop_source`, which serves it on
 //! the endpoint its recipe provides, and svcmgr hands the holder of its stop
-//! authority a SEND on that endpoint badged with [`STOP_AUTHORITY`]
-//! (`svcmgr_labels::LIST_STOP_SOURCES`).
+//! authority a SEND on that endpoint badged [`STOP_BADGE`], of the stop kind
+//! [`STOP_AUTHORITY`] (`svcmgr_labels::LIST_STOP_SOURCES`).
 //!
-//! A source serves both labels only on a badge carrying [`STOP_AUTHORITY`],
-//! and its own labels avoid [`STOP_CANDIDATE`] and [`LIST_CANDIDATES`]. A
-//! key names one candidate and no other across the source's instances: the
+//! A source serves both labels only on a badge of the stop kind
+//! ([`is_stop_badge`]), and its own labels avoid [`STOP_CANDIDATE`] and
+//! [`LIST_CANDIDATES`]. A key names one candidate and no other across the source's instances: the
 //! endpoint persists across the source's restarts, and a stopper can hold a
 //! key it listed past one, so a source draws its keys from a value of each
 //! instance's own (svcmgr's carry the service's instance; sessiond seeds its
@@ -28,26 +28,39 @@
 use core::prelude::rust_2024::*;
 
 use super::svcmgr_labels::{NAME_MAX, NAME_WORDS, pack_name, unpack_name};
+use crate::badge::{Badge, Kind, Rights};
 
-/// Verb bit authorising [`STOP_CANDIDATE`] and [`LIST_CANDIDATES`] on a
+/// The stop kind, kind 1 with no rights, on svcmgr's service endpoint and on
+/// every stop source's (docs/capability-model.md § Kind and rights pattern):
+/// the authority to call [`STOP_CANDIDATE`] and [`LIST_CANDIDATES`] on a
 /// source's endpoint, and on svcmgr's also `svcmgr_labels::LIST_STOP_SOURCES`.
-/// svcmgr alone mints it: on a SEND on its own service endpoint it
-/// delivers to a service whose recipe sets `stop_authority = yes`, in the
-/// bootstrap slot after the seeds and the debug-authority cap, fresh on
-/// every launch and restart; and on each SEND a `LIST_STOP_SOURCES` reply
-/// carries, derived from the source's endpoint. A source's recipe provides
-/// only badged names, so no holder of a name can mint it. The SEND carries
-/// no other verb bit.
-pub const STOP_AUTHORITY: u64 = 1u64 << 61;
+/// svcmgr alone mints it, as [`STOP_BADGE`]: on a SEND on its own service
+/// endpoint it delivers to a service whose recipe sets
+/// `stop_authority = yes`, in the bootstrap slot after the seeds and the
+/// debug-authority cap, fresh on every launch and restart; and on each SEND a
+/// `LIST_STOP_SOURCES` reply carries, derived from the source's endpoint. A
+/// source's recipe provides only badged names, and no `provides` entry may
+/// name this kind, so no holder of a name can mint it.
+pub const STOP_AUTHORITY: Kind = Kind::new::<1>();
 
-const _: () = core::assert!(STOP_AUTHORITY & crate::VERB_BIT_MASK != 0);
+/// The badge svcmgr mints the stop kind with: [`STOP_AUTHORITY`] with no
+/// rights over identity 0, which names nothing.
+pub const STOP_BADGE: u64 = Badge::with_identity_bits(STOP_AUTHORITY, Rights::NONE, 0).raw();
+
+/// Whether `badge` is of the stop kind ([`STOP_AUTHORITY`]): the test each
+/// source makes before it serves [`STOP_CANDIDATE`] or [`LIST_CANDIDATES`].
+#[must_use]
+pub const fn is_stop_badge(badge: u64) -> bool
+{
+    Badge::from_raw(badge).grants(STOP_AUTHORITY, Rights::NONE)
+}
 
 /// Stop the candidate whose key is `data[0]`, through the authority the
 /// source holds over it. The reply is [`SUCCESS`] once it is stopped,
 /// [`NO_CANDIDATE`] when the key names no current candidate (it is gone,
 /// or never was one), [`UNAVAILABLE`] when the source cannot stop it now,
-/// and [`UNAUTHORIZED`] on a badge without [`STOP_AUTHORITY`]. A refusal
-/// changes nothing.
+/// and [`UNAUTHORIZED`] on a badge of another kind than [`STOP_AUTHORITY`].
+/// A refusal changes nothing.
 pub const STOP_CANDIDATE: u64 = 5;
 
 /// List the candidates the source would stop, one page per call.
@@ -59,7 +72,7 @@ pub const STOP_CANDIDATE: u64 = 5;
 /// bytes ([`pack_candidate`]); at most [`LIST_CANDIDATES_PAGE`] entries,
 /// and a page shorter than that ends the walk. [`UNAVAILABLE`] when the
 /// source cannot read its candidates now, [`UNAUTHORIZED`] on a badge
-/// without [`STOP_AUTHORITY`].
+/// of another kind than [`STOP_AUTHORITY`].
 pub const LIST_CANDIDATES: u64 = 6;
 
 /// Data words one [`LIST_CANDIDATES`] entry takes: the key, the rank, the
@@ -92,7 +105,7 @@ pub const RANK_SESSION: u64 = 1;
 
 /// The reply label of a handled request.
 pub const SUCCESS: u64 = 0;
-/// The caller's badge lacks [`STOP_AUTHORITY`].
+/// The caller's badge is not of the stop kind ([`STOP_AUTHORITY`]).
 pub const UNAUTHORIZED: u64 = 1;
 /// [`STOP_CANDIDATE`]: the key names no current candidate; nothing
 /// changed.
@@ -231,7 +244,31 @@ mod proofs
 #[cfg(test)]
 mod tests
 {
+    use crate::badge::{Badge, Kind, Rights};
     use crate::{MSG_DATA_WORDS_MAX, stop_labels, svcmgr_labels};
+
+    // Defect caught: a stop source that serves its stop labels on a badge of
+    // another kind (a client badge carrying a right, the old verb bit 61), or
+    // refuses svcmgr's stop badge.
+    #[test]
+    fn only_a_badge_of_the_stop_kind_is_a_stop_badge()
+    {
+        use stop_labels::{STOP_AUTHORITY, STOP_BADGE, is_stop_badge};
+        assert!(is_stop_badge(STOP_BADGE));
+        assert!(is_stop_badge(
+            Badge::new(STOP_AUTHORITY, Rights::NONE, 9).unwrap().raw()
+        ));
+        assert!(!is_stop_badge(0));
+        assert!(!is_stop_badge(1u64 << 61));
+        assert!(!is_stop_badge(
+            Badge::new(Kind::CLIENT, Rights::first::<12>(), 9)
+                .unwrap()
+                .raw()
+        ));
+        assert!(!is_stop_badge(
+            Badge::new(Kind::new::<2>(), Rights::NONE, 0).unwrap().raw()
+        ));
+    }
 
     #[test]
     fn a_candidate_list_page_round_trips_every_field_and_name_length()

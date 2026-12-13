@@ -18,6 +18,7 @@ argv        = sessiond /system/tests/fixtures/programs/leader
 restart     = on_failure
 critical    = no
 namespace   = universal
+seed        = vfsd.sessions logd.sessions
 provides    = sessiond.operator:grant
 stop_source = program
 reserve     = yes

@@ -1158,14 +1158,14 @@ fn run(info_ptr: u64) -> !
         syscall::thread_exit();
     };
 
-    // Derive a badged call cap with the `SEED_AUTHORITY` bit set so vfsd's
+    // Derive a client call cap carrying `SEED_AUTHORITY` so vfsd's
     // `GET_SYSTEM_ROOT_CAP` accepts the init request. MOUNT and UNMOUNT are
     // gated on `MOUNT_AUTHORITY`, which init mints onto the SEND it endows
     // svcmgr with in Phase 3; init issues neither itself.
     let Ok(vfsd_seed_cap) = syscall::cap_derive_badge(
         vfsd_service_ep,
         syscall::RIGHTS_EP_SEND,
-        ipc::vfsd_labels::SEED_AUTHORITY,
+        ipc::vfsd_labels::authority_badge(ipc::vfsd_labels::SEED_AUTHORITY),
     )
     else
     {

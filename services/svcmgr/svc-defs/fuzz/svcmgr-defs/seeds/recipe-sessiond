@@ -1,0 +1,11 @@
+binary      = /system/services/sessiond
+priority    = 10
+sched_max   = 10
+argv        = sessiond /programs/shell
+restart     = on_failure
+critical    = no
+namespace   = universal
+seed        = vfsd.sessions logd.sessions
+provides    = sessiond.operator:grant
+stop_source = program
+reserve     = yes

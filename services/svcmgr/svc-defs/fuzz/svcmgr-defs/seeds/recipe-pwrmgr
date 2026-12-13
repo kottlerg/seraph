@@ -1,0 +1,8 @@
+binary            = /system/services/pwrmgr
+priority          = 16
+restart           = on_failure
+critical          = no
+namespace         = none
+provides          = pwrmgr.shutdown:auth
+seed              = devmgr.shutdown acpid.power logd.flush
+shutdown_actuator = pwrmgr.shutdown

@@ -184,6 +184,7 @@ pub mod recv_guard;
 pub mod recv_pool;
 pub mod restore;
 pub mod serial_transmit;
+pub mod session_minters;
 pub mod sessiond;
 pub mod setup_failure;
 pub mod shmem;
@@ -352,6 +353,7 @@ fn ordered() -> Vec<Phase>
     out.extend_from_slice(logdisk::phases());
     out.extend_from_slice(acpi::phases());
     out.extend_from_slice(vfsd::phases());
+    out.extend_from_slice(session_minters::phases());
     out.extend_from_slice(unmount::phases());
     out.extend_from_slice(vfsd_caps::phases());
     out.extend_from_slice(procmgr::init_reap());

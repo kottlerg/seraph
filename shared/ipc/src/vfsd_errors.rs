@@ -19,8 +19,9 @@ pub const SPAWN_FAILED: u64 = 4;
 pub const IO_ERROR: u64 = 5;
 /// Mount table full.
 pub const TABLE_FULL: u64 = 6;
-/// Caller's badge lacks the verb bit required by the handler
-/// (e.g. `SEED_AUTHORITY` for `GET_SYSTEM_ROOT_CAP`).
+/// Caller's badge is not served the label (`vfsd_labels::served_on`): it is
+/// not a client badge carrying the label's right (e.g. `SEED_AUTHORITY` for
+/// `GET_SYSTEM_ROOT_CAP`).
 pub const UNAUTHORIZED: u64 = 9;
 /// Caller's compiled `VFSD_LABELS_VERSION` does not match the receiver's.
 /// The handshake-checked entry point (`GET_SYSTEM_ROOT_CAP`) and

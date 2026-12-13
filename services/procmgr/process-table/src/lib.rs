@@ -2092,8 +2092,8 @@ pub fn resync_exit_reason(
 /// would grant the child an authority its servers reserve to trusted
 /// minters, and is the identity of its process handle and release token,
 /// which carry their own kinds ([`request_badge`]). A badge with a bit of
-/// `ipc::VERB_BIT_MASK` set has a kind or a right, so none carries a verb
-/// bit either.
+/// `ipc::VERB_BIT_MASK` set has a kind or a right, so none carries one of
+/// those bits either.
 ///
 /// Every case is reachable under random badge draws ([`draw_process_badge`]).
 #[must_use]

@@ -37,7 +37,7 @@ pub const FLUSHED: u64 = 0;
 /// flush instead: init-logd's answer once real-logd's drain has begun
 /// (`services/logd/docs/handover-protocol.md` § Answers before the release).
 pub const FLUSH_PENDING: u64 = 1;
-/// Reply status: the request's badge carries no
+/// Reply status: the request's badge is not a client badge carrying
 /// [`LOG_FLUSH_AUTHORITY`](crate::log_labels::LOG_FLUSH_AUTHORITY).
 pub const FLUSH_DENIED: u64 = 2;
 /// Reply status: `data[0]` is not the receiver's

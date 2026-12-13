@@ -665,8 +665,10 @@ that the functional harness boots drop `terminal` (per
 | `entropyd` | svcmgr-launched (entropy-authority holder) | `on_failure` | `no` |
 
 memmgr and procmgr are in the core set and never restart; devmgr and vfsd
-are not, but no restart of either is designed. svcmgr holds none of the
-authority init created them with, so it could not respawn any of the four
+are not, and are fatal services that do not restart by design
+([Supervision § Fatal Services](../../../docs/supervision.md#fatal-services)).
+svcmgr holds none of the authority init created them with, so it could not
+respawn any of the four
 ([Supervision § Restart Authority](../../../docs/supervision.md#restart-authority)).
 
 `timed`, `pwrmgr`, and `logd` restart on a persistent endpoint

@@ -24,9 +24,11 @@ code aside, and covers three classes:
   every read of it.
 - **The kernel's reads of user memory.** Every caller of the `uaccess` copies and of the
   address space's software-walk copies (`AddressSpace::copy_caller_memory`,
-  `AddressSpace::copy_user_bytes`). `uaccess::copy_from_user` and its restartable form copy
-  through assembly the compiler cannot repeat, so a caller of them is listed only when it reads
-  one user range twice in one call; no caller does.
+  `AddressSpace::copy_user_bytes`), and every read of the frames the kernel pins to copy a
+  Memory object's pages through the direct map (`pin_span`, `AddressSpace::pin_source_frames`),
+  which user code may write through a mapping meanwhile. `uaccess::copy_from_user` and its
+  restartable form copy through assembly the compiler cannot repeat, so a caller of them is listed
+  only when it reads one user range twice in one call; no caller does.
 
 A site is listed under the function that reads, with its file. A function that only writes
 peer-writable memory, a device's registers (`shared/mmio`), and a thread's IPC buffer (which the
@@ -96,6 +98,7 @@ wrong.
 | `with_table` | `services/acpid/src/startup.rs` | Not following: a slice over the firmware table's pages |
 | `with_module` | `services/devmgr/src/decls.rs` | Not following: a slice over a boot module init still holds writable |
 | `with_mapped` | `services/devmgr/src/tables.rs` | Not following: a slice over the firmware table's pages |
+| `Region::copy`, `Region::load` (the pstore region, read by `Writer::append` in `services/logd/codec/src/pstore.rs`) | `services/logd/src/pstore.rs` | Not following: volatile reads of the project's own layout, record lengths among them, where svcmgr holds a writable capability to the region; `Writer::append` reads a record's length from the live region and places its next load by it |
 
 ### Device-written memory
 
@@ -107,7 +110,6 @@ wrong.
 | `EventRing::read_event` | `services/drivers/virtio/input/src/input.rs` | Following: one volatile read of each event |
 | `poll_faults` | `services/drivers/iommu/riscv/src/backend.rs` | Following: volatile reads of each fault record, once |
 | `poll_faults` and the queue's wait | `services/drivers/iommu/vtd/src/backend.rs` | Following: each status read is a fresh volatile read, compared at once |
-| `Region::load` (the pstore ring and header) | `services/logd/src/pstore.rs` | Following: one volatile read per word, into a private copy |
 | `Console::drain_rx` | `services/drivers/virtio/console/src/main.rs` | Not following: a slice over the receive buffer |
 | `reload_sector`, `copy_from_transfer` | `services/fs/fat/src/cache.rs` | Not following: plain copies from the device buffer |
 
@@ -121,6 +123,7 @@ wrong.
 | `uaccess::copy_from_caller` (`sys_thread_write_mem`) | `core/kernel/src/uaccess.rs` | Not following, form only: `AddressSpace::copy_caller_memory` copies with `copy_nonoverlapping` through the direct map |
 | `AddressSpace::copy_user_bytes` (`sys_thread_read_mem`, `sys_thread_write_mem`) | `core/kernel/src/mm/address_space.rs` | Not following, form only: a plain copy through the direct map |
 | `sys_memory_write` | `core/kernel/src/syscall/mem.rs` | Not following, form only: `ptr::copy` of the source frame |
+| `copy_batch` (`sys_memory_copy`) | `core/kernel/src/syscall/mem.rs` | Not following, form only: `ptr::copy` of the source span through the direct map |
 
 ---
 

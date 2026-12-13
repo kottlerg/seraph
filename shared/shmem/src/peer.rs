@@ -71,15 +71,16 @@ impl<'a> PeerMemory<'a>
     /// # Safety
     /// `base` must be non-null, and the `len` bytes at it must be mapped readable in this
     /// program's address space and stay mapped for `'a`, within `isize::MAX` bytes. Another
-    /// process or a device may write them at any time; for `'a`, nothing in this program may
-    /// access them other than by an atomic access, nor form a reference over them other than to
-    /// atomics.
+    /// process or a device may write them at any time. For `'a`, nothing in this program may write
+    /// them while a load through the value can run, nor access them other than by an atomic load,
+    /// nor form a reference over them other than to atomics: an atomic write of another size that
+    /// races a load through this type is undefined behaviour.
     #[must_use]
     pub unsafe fn new(base: *const u8, len: usize) -> Self
     {
         // SAFETY: the caller maps the `len` bytes at the non-null `base` readable for `'a`, and
         // `AtomicU8` has the size and alignment of `u8`. A shared slice of atomics admits the
-        // writes of the peer, which no access of this program races with a non-atomic one (the
+        // writes of the peer, which no write or non-atomic access of this program races (the
         // caller's contract), and this type only loads through it, relaxed and at most 8 bytes at
         // a time, which is defined on a read-only mapping.
         let bytes = unsafe { core::slice::from_raw_parts(base.cast::<AtomicU8>(), len) };
@@ -87,8 +88,13 @@ impl<'a> PeerMemory<'a>
     }
 
     /// Wrap a span of atomics this program holds.
+    ///
+    /// # Safety
+    /// For `'a`, no write of this program to `bytes` may race a load through the value: this type
+    /// loads up to 8 bytes at once, and an atomic write of another size that races such a load
+    /// is undefined behaviour.
     #[must_use]
-    pub fn from_atomics(bytes: &'a [AtomicU8]) -> Self
+    pub unsafe fn from_atomics(bytes: &'a [AtomicU8]) -> Self
     {
         Self { bytes }
     }
@@ -386,7 +392,9 @@ mod tests
 
         fn memory(&self) -> PeerMemory<'a>
         {
-            PeerMemory::from_atomics(&self.region.0)
+            // SAFETY: only `Hostile` writes the region, on this thread, after a load has
+            // returned and before the next starts, so no write races a load.
+            unsafe { PeerMemory::from_atomics(&self.region.0) }
         }
 
         /// Record a load of `bytes` at `offset`, then let the peer write.
@@ -524,7 +532,8 @@ mod tests
     fn a_word_off_its_boundary_is_refused()
     {
         let region = Region::patterned();
-        let memory = PeerMemory::from_atomics(&region.0);
+        // SAFETY: nothing writes the region while the test reads it.
+        let memory = unsafe { PeerMemory::from_atomics(&region.0) };
         assert_eq!(
             memory.load_u32(2, Load::Relaxed),
             Err(PeerError::Misaligned)
@@ -662,7 +671,8 @@ mod proofs
         let span = any_span();
         let len: usize = kani::any();
         kani::assume(len <= 16);
-        let peer = PeerMemory::from_atomics(&span.0[..len]);
+        // SAFETY: nothing writes the span during the proof.
+        let peer = unsafe { PeerMemory::from_atomics(&span.0[..len]) };
         let offset: usize = kani::any();
         let max: u32 = kani::any();
         let order = if kani::any()
@@ -698,7 +708,8 @@ mod proofs
     fn a_counted_record_copies_its_clamped_count()
     {
         let span = any_span();
-        let peer = PeerMemory::from_atomics(&span.0);
+        // SAFETY: nothing writes the span during the proof.
+        let peer = unsafe { PeerMemory::from_atomics(&span.0) };
         let body: usize = kani::any();
         let dst_len: usize = kani::any();
         kani::assume(dst_len <= 8);

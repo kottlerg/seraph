@@ -769,8 +769,9 @@ pub fn irq_line_count() -> u32;
 pub fn set_remap(remap: irq::Remap) -> Result<(), irq::RemapError>;
 /// The remapping entry an IOMMU needs for `target`, packed for `SYS_CAP_INFO`'s
 /// `CAP_INFO_IRQ_REMAP_ENTRY` (x86-64: the handle in bits 15:0, the vector in bits 23:16
-/// and the CPU's APIC id in bits 63:32). Fails with `irq::RemapError::State` with
-/// remapping off or for a target with no handle, `NotSupported` on RISC-V.
+/// and the CPU's APIC id in bits 55:24, bits 63:56 zero). Fails with
+/// `irq::RemapError::State` with remapping off or for a target with no handle,
+/// `NotSupported` on RISC-V.
 pub fn remap_entry(target: irq::Target) -> Result<u64, irq::RemapError>;
 /// The handles the remapping table needs for this boot's CPUs, for `SYS_CAP_INFO`'s
 /// `CAP_INFO_IRQ_REMAP_HANDLES`. `NotSupported` on RISC-V.

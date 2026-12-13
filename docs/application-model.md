@@ -426,7 +426,8 @@ transport of one app (#683, v0.9.0).
 - The image store and the image set are written when the image is built, by xtask's packer, and
   change only with the image.
 - The machine store and the machine set arrive with a provisioning statement signed off the
-  machine.
+  machine or, design intent ([#1416](https://github.com/kottlerg/seraph/issues/1416), v0.5.0), on
+  it by its local signer ([signing.md](signing.md) § Configuration, Local signer).
 - On the running system, the updater is the one writer of stores and sets (#2176, v0.9.0): it
   installs apps into the machine's store and into owners' stores for their owners, and has the
   sets it replaces signed. procmgr stays the only verifier of signatures, and the system itself is

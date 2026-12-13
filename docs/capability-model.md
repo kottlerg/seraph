@@ -799,21 +799,9 @@ authority cap. The server's dispatcher checks
 replies `UNAUTHORIZED` otherwise. The verb-bits in use are bits 58 through 63
 (`ipc::VERB_BIT_MASK`). On an endpoint that gates labels this way, a
 minter that hands out badges carrying other information keeps them clear:
-procmgr's random per-process badge, stamped on every SEND procmgr mints
-for a child (its procmgr, registry, and log SENDs) and on its process
-handle, is redrawn until none of them is set; the handle alone also
-carries a verb-bit procmgr sets itself,
-`procmgr_labels::PROCESS_HANDLE_TAG`, which tells it from the child's own
-procmgr SEND ([procmgr IPC Interface](../services/procmgr/docs/ipc-interface.md)
-§ Messages). memmgr does the same on its endpoint: its per-process badges keep
-bits 58 to 62 clear, bit 63 marking a phys-class process, its node
-handles carry `memmgr_labels::NODE_HANDLE_TAG` (bit 62), which selects the
-labels that act on a budget node, and a charge-only node handle also
-`memmgr_labels::NODE_CHARGE_ONLY` (bit 59), which narrows them to
-`NODE_QUERY_USAGE` and `NODE_CHARGE_HANDLE` ([memmgr IPC
-Interface](../services/memmgr/docs/ipc-interface.md) § Node Handles), and its
-object handles `memmgr_labels::OBJECT_HANDLE_TAG` (bit 60), which selects the
-label that releases a memory object (§ Object Handles there). An
+procmgr's random per-process badge, stamped on the child's svcmgr registry and
+log SENDs, is a kind 0 badge with no rights over 48 bits of identity (§ Kind and
+rights pattern), so it sets none of them. An
 un-badged SEND on such an endpoint stays with the server and its trusted
 minters, since its holder could badge it with any verb-bit. svcmgr's `QUERY_ENDPOINT` answers every
 process, so a queryable verb-bit cap would be ambient: a verb-bit cap
@@ -824,15 +812,22 @@ external publisher MUST NOT publish a verb-bit cap there
 ([services/svcmgr/docs/ipc-interface.md](../services/svcmgr/docs/ipc-interface.md)
 § Label 3 and § Label 4).
 
-§ Kind and rights pattern below is to replace this pattern (design intent; not
-yet implemented).
+§ Kind and rights pattern below replaces this pattern. procmgr's main and crash
+endpoints and memmgr's endpoint gate their labels on it; on every other endpoint
+this section's pattern still holds, and the move to the kind and rights pattern
+is design intent; not yet implemented.
 
 ### Kind and rights pattern
 
-Implementation status: design intent; not yet implemented. The badge type
-`ipc::badge::Badge` and its build-time check of the table below exist; no
-endpoint mints or decodes its badges through them yet, and every endpoint this
-section names gates its labels as § Verb-bit authority pattern says.
+Implementation status: implemented for procmgr's main endpoint, procmgr's crash
+endpoint and memmgr, which mint and decode their badges through the badge type
+`ipc::badge::Badge`
+([procmgr IPC Interface](../services/procmgr/docs/ipc-interface.md) § Messages;
+[memmgr IPC Interface](../services/memmgr/docs/ipc-interface.md) § Badge
+Discipline). procmgr's launcher, job-control, view-installer and
+session-creator kinds are design intent; not yet implemented. Every other
+endpoint this section names is design intent; not yet implemented: it gates its
+labels as § Verb-bit authority pattern says.
 
 Every endpoint that gates labels on its callers' badges reads a badge as three
 fields:
@@ -889,10 +884,11 @@ The widths hold the largest of each with room: 7 kinds of 16, and 11 rights of
 12. A badge whose meaning its endpoint fixes is a kind 0 badge with a reserved
 nonzero identity: logd's identities 1 to 4, vfsd's `DENY_BADGE` and svcmgr's
 `PUBLISHED_SEND_BADGE`; virtio-blk's sweeper holds a region badge of a reserved
-region identity. procmgr's hold-release authority becomes the release token
-kind. A name a provider publishes through svcmgr's `provides` selects a kind on
-the provider's endpoint and needs no row of its own. `ENDPOINT_KINDS` in
-`shared/ipc/src/badge.rs` holds a row per row of this table, and a build-time
+region identity. procmgr's hold-release authority is the release token kind. A
+name a provider publishes through svcmgr's `provides` selects a kind on the
+provider's endpoint and needs no row of its own. `ENDPOINT_KINDS` in
+`shared/ipc/src/badge.rs` holds a row per row of this table, built from an
+endpoint's own kind and rights constants where it defines them, and a build-time
 assertion checks that each defines kind 0 and no kind twice; every kind and
 right already fits its field by construction.
 

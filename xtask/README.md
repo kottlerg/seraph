@@ -2632,23 +2632,23 @@ indented below it; a frame past `frame.0` is a candidate return address, so it r
 address less one, inside the call it returns from, and an `ip` outside `text` reads
 `outside the image's text`.
 
-A process that registered no log name with logd has a `reclaim:` line naming it `?` when it wrote
-to the log, and none when it did not; either way its block's header reads
+A process that registered no log name with logd has a `reclaim:` line naming it `?` when it wrote to
+the log, and none when it did not; either way its block's header reads
 `process unnamed (badge <badge>: …)`. A block whose attach failed carries the fault message's badge,
-which for a registered thread is its thread crash badge (procmgr's `CRASH_BADGE_TAG`, bit 63, set);
-such a block names no process, and its header reads
-`process unknown (thread crash badge <badge>: the attach failed, so the block names no process)`.
-An unnamed process's image is then the one binary of those directories whose
-executable segments span the block's text in the same way, labelled as found that way; when none or
-several match, the block is not symbolized, and no name is guessed. In place of the `image:` line a
-block that is not symbolized says why (the process is unnamed and its text matches no binary or
-several, no sysroot binary has its name, the named binary's text differs from the block's, the
-block's `arch` is not the sysroot's, it carries no `load_bias` and `text` because the report's
-attach failed, a sysroot file cannot be read, or the image is not an ELF image) and, when it has a
-`load_bias`, gives the address-form command that resolves its addresses once the binary is known;
-its fields then print as logged. An incomplete or defective block is marked
-`defective block (<defect>)` and printed all the same. A log without a block prints that it has
-none. `run --runs` writes the same report beside each log it keeps.
+which for a registered thread is its thread crash badge (a badge of procmgr's `THREAD_CRASH_BINDING`
+kind); such a block names no process, and its header reads
+`process unknown (thread crash badge <badge>: the attach failed, so the block names no process)`. An
+unnamed process's image is then the one binary of those directories whose executable segments span
+the block's text in the same way, labelled as found that way; when none or several match, the block
+is not symbolized, and no name is guessed. In place of the `image:` line a block that is not
+symbolized says why (the process is unnamed and its text matches no binary or several, no sysroot
+binary has its name, the named binary's text differs from the block's, the block's `arch` is not the
+sysroot's, it carries no `load_bias` and `text` because the report's attach failed, a sysroot file
+cannot be read, or the image is not an ELF image) and, when it has a `load_bias`, gives the
+address-form command that resolves its addresses once the binary is known; its fields then print as
+logged. An incomplete or defective block is marked `defective block (<defect>)` and printed all the
+same. A log without a block prints that it has none. `run --runs` writes the same report beside each
+log it keeps.
 
 ---
 

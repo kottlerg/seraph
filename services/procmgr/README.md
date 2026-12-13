@@ -136,7 +136,7 @@ procmgr/
   fields (parent-chosen, per-process).
 - **Death-notification fan-out to logd** — accept
   `REGISTER_DEATH_EQ` from real-logd (gated by the
-  `DEATH_EQ_AUTHORITY` badge), store logd's `EventQueue` cap in place of
+  `DEATH_EQ_AUTHORITY` right of the sender's badge), store logd's `EventQueue` cap in place of
   the one a previous logd instance registered, and post
   to it the death entry `(exit_reason, process badge)` of every process
   procmgr tears down after that (the badge is logd's per-sender slot
@@ -395,12 +395,12 @@ unless heap exhaustion drops or evicts its record first (see
 The teardown of a started child created with `CREATE_DMA_HOLD` parks the child's memmgr record (its
 memmgr badge and procmgr's badged memmgr SEND) in a held list (`DmaHolds`) instead of sending
 `PROCESS_DIED`; the creator's `RELEASE_HOLD` on the release token takes the record and sends it. The
-token is the create reply's third cap, badged with the child's badge and `HOLD_RELEASE_AUTHORITY`;
-`release_target` in the process-table crate is the check that refuses any other sender. The room
-each record takes is reserved when the create arms the hold, so a create the heap cannot reserve it
-for fails with `OUT_OF_MEMORY`, and a teardown never has to free a held child's frames for want of a
-record. A held record keeps its badge in use, so badge minting never hands it to a new child, whose
-release token would otherwise release it.
+token is the create reply's third cap, badged with a badge of kind `RELEASE_TOKEN` over the child's
+badge; `release_target` in the process-table crate is the check that refuses any other sender. The
+room each record takes is reserved when the create arms the hold, so a create the heap cannot
+reserve it for fails with `OUT_OF_MEMORY`, and a teardown never has to free a held child's frames
+for want of a record. A held record keeps its badge in use, so badge minting never hands it to a new
+child, whose release token would otherwise release it.
 
 ---
 

@@ -27,11 +27,11 @@ Label numbers, error codes, and query states are defined in
 `LIST_CHILDREN`, `DESTROY_CHILD` and `CHECKPOINT` are sent on a **process handle** (the badged
 endpoint a create call returns), and `RELEASE_HOLD` on a **release token** (the third cap a
 `CREATE_DMA_HOLD` create returns); procmgr identifies the target process by the badge `ipc_recv`
-delivers. A process handle is badged with the child's process badge and
-`procmgr_labels::PROCESS_HANDLE_TAG` (bit 59, a bit of `ipc::VERB_BIT_MASK`, which no process badge
-carries), which tells it from the child's own procmgr cap (`ProcessInfo.procmgr_endpoint_cap`),
-badged with the process badge alone. procmgr clears the tag before it serves a request, so a handle
-names its child to every label, and refuses `DECLARE_NO_DEBUG`, `DECLARE_NO_CORE`,
+delivers. A process handle is badged with a badge of kind
+`procmgr_labels::PROCESS_HANDLE` (kind 1, no rights) whose identity is the child's process badge,
+which tells it from the child's own procmgr cap (`ProcessInfo.procmgr_endpoint_cap`), badged with
+the process badge alone (kind 0). procmgr serves a label on a handle under that identity, so a
+handle names its child to every label, and refuses `DECLARE_NO_DEBUG`, `DECLARE_NO_CORE`,
 `REGISTER_THREAD`, `REGISTER_END_QUEUE`, `READ_VERIFIED` and `QUIESCE`, which name their sender, on
 a badge carrying it with `INVALID_BADGE`, deleting the caps the request carried: only the process
 itself sends them (§ Label 21, § Label 22, § Label 26, § Label 29, § Label 31, § Label 34).
@@ -130,9 +130,9 @@ pages already allocated to the child return to memmgr's pool.
 |---|---|
 | label | 0 (success) |
 | data[0] | The max in pages the child's budget node took, `u64::MAX` for none (**Memory max and reserve** below) |
-| cap[0] | Process handle (a SEND on procmgr's endpoint badged with the child's process badge and `procmgr_labels::PROCESS_HANDLE_TAG`; § Messages) |
+| cap[0] | Process handle (a SEND on procmgr's endpoint badged `procmgr_labels::PROCESS_HANDLE` over the child's process badge; § Messages) |
 | cap[1] | Child `Thread` capability (Control, Observe, and Upcall rights, `RIGHTS_THREAD`) |
-| cap[2] | With `CREATE_DMA_HOLD` only: the release token (a SEND on procmgr's endpoint badged with the child's process badge and `procmgr_labels::HOLD_RELEASE_AUTHORITY`; **DMA hold flag** below) |
+| cap[2] | With `CREATE_DMA_HOLD` only: the release token (a SEND on procmgr's endpoint badged `procmgr_labels::RELEASE_TOKEN` over the child's process badge; **DMA hold flag** below) |
 | last cap | With `CREATE_NODE_HANDLE` only: a node handle to the child's budget node (**Memory max and reserve** below) |
 
 The process handle is a badged endpoint capability. The caller uses it for the
@@ -290,8 +290,8 @@ stopped, and never when it cannot, which leaves the frames quarantined for the
 rest of the boot
 ([docs/device-management.md](../../../docs/device-management.md#dma-safe-teardown)
 § DMA-Safe Teardown). The release token is the create reply's cap[2], a SEND
-badged with the child's process badge and `procmgr_labels::HOLD_RELEASE_AUTHORITY`,
-a verb bit no process badge carries; procmgr mints it only here, so only the
+badged with a badge of kind `procmgr_labels::RELEASE_TOKEN` (kind 2, no rights) whose identity is
+the child's process badge; procmgr mints it only here, so only the
 creator, or a process the creator hands it to, can release the hold. On any
 label but `RELEASE_HOLD` the token names no process: procmgr answers it as for
 a badge no process holds. A child destroyed before `START_PROCESS` never ran,
@@ -313,7 +313,7 @@ devmgr, the phys-class child every boot creates, checks its own at startup
 ([services/devmgr/docs/responsibilities.md](../../devmgr/docs/responsibilities.md)
 § Capabilities Received). procmgr honours `CREATE_PHYS_ACCESS` only from a creator that is
 phys-class itself: an un-badged one (badge 0: init, or svcmgr's mint source) or one whose memmgr
-badge carries `memmgr_labels::PHYS_CLASS_BADGE_BIT`; from any other it replies
+badge carries `memmgr_labels::PHYS_CLASS`; from any other it replies
 `INVALID_ARGUMENT` before any resource is acquired. init sets it for devmgr and devmgr for the
 IOMMU driver, the processes
 [docs/device-management.md](../../../docs/device-management.md#dma-authorisation) § DMA
@@ -328,7 +328,7 @@ donations. The creator is the process the request's badge names, and the child's
 the creator's node, so a max on the creator's node bounds its children too. A child of the
 un-badged creator (badge 0: init, or svcmgr's mint source) is a top-level node. procmgr refuses a
 request whose badge names no live process (a reaped process's own cap or handle, or a cap whose
-badge carries a verb bit, such as a release token) with `INVALID_ARGUMENT` before any resource is
+badge is of another kind, such as a release token) with `INVALID_ARGUMENT` before any resource is
 acquired: its child would sit under no creator's node.
 
 The label's bit 31 (`CREATE_MEMORY_MAX`) carries a max in pages in the data word after the fixed
@@ -481,9 +481,8 @@ memmgr `PROCESS_DIED` for the child's memmgr badge, deletes its copy of the
 child's badged memmgr SEND, and drops the held record, so memmgr returns the
 child's frames to its free pool.
 
-procmgr serves the label only when the sender's badge carries
-`procmgr_labels::HOLD_RELEASE_AUTHORITY`, and looks the child up by the badge
-with every verb bit (`ipc::VERB_BIT_MASK`) cleared. Any other sender carrying
+procmgr serves the label only when the sender's badge is of kind
+`procmgr_labels::RELEASE_TOKEN`, and looks the child up by its identity. Any other sender carrying
 the child's badge, its process handle and the child's own procmgr cap included,
 however the child granted a copy onward before it died, is refused
 `UNAUTHORIZED` and the hold stays. Like every badge-gated label, the token can
@@ -511,7 +510,7 @@ to a new child.
 | Code | Name | Meaning |
 |---|---|---|
 | 4 | `INVALID_BADGE` | procmgr holds no reclaim for the token's child |
-| 13 | `UNAUTHORIZED` | The sender's badge lacks `HOLD_RELEASE_AUTHORITY`: it is not a release token; any hold stays |
+| 13 | `UNAUTHORIZED` | The sender's badge is not of kind `RELEASE_TOKEN`: it is not a release token; any hold stays |
 
 ### Label 8: `DESTROY_PROCESS`
 
@@ -908,7 +907,7 @@ Wire format:
 | Field | Meaning |
 |---|---|
 | label | `procmgr_labels::REGISTER_DEATH_EQ` (14) |
-| caller's cap badge | MUST equal `procmgr_labels::DEATH_EQ_AUTHORITY` (`1 << 62`); svcmgr mints this badged `SEND\|GRANT` cap for real-logd on each launch, from the badge-0 `SEND\|GRANT` procmgr source init hands it at the handover (see the [svcmgr IPC interface](../../svcmgr/docs/ipc-interface.md)) |
+| caller's cap badge | MUST be a client badge (kind 0) carrying `procmgr_labels::DEATH_EQ_AUTHORITY` (right 0); svcmgr mints this badged `SEND\|GRANT` cap for real-logd on each launch, from the badge-0 `SEND\|GRANT` procmgr source init hands it at the handover (see the [svcmgr IPC interface](../../svcmgr/docs/ipc-interface.md)) |
 | `caps[0]` | `EventQueue` cap with `POST` right; it needs no death-observer nodes, since nothing binds it |
 
 Procmgr stores the cap in
@@ -958,7 +957,7 @@ Wire format:
 | Field | Meaning |
 |---|---|
 | label | `procmgr_labels::QUERY_LIVE_PROCESSES` (18) |
-| caller's cap badge | MUST equal `procmgr_labels::DEATH_EQ_AUTHORITY`, as for `REGISTER_DEATH_EQ`; a badge names a process handle, so the list is not public |
+| caller's cap badge | MUST carry `procmgr_labels::DEATH_EQ_AUTHORITY`, as for `REGISTER_DEATH_EQ`; a badge names a process handle, so the list is not public |
 | `data[0]` | `0` to start the walk, `1` to resume after the badge in `data[1]` |
 | `data[1]` | The cursor badge when `data[0]` is `1` |
 | caps | none; procmgr deletes any cap the message carried |
@@ -996,10 +995,10 @@ Every other process holds only SENDs on procmgr badged with a process badge (or
 a badge svcmgr mints from its source), so none of them can stage a handoff or
 hand procmgr caps to forward to memmgr's `DONATE_MEMORY_CAPS`. The handoff is
 one-shot: once the reap has run, every further round and `INIT_TEARDOWN_DONE`
-is refused. The gate is badge 0 rather than a verb bit
-([docs/capability-model.md](../../../docs/capability-model.md) § Verb-bit
-authority pattern) because the handoff's sender is init itself, which holds
-procmgr's un-badged endpoint from before any badge is minted; a verb bit would
+is refused. The gate is badge 0 rather than a right
+([docs/capability-model.md](../../../docs/capability-model.md) § Kind and
+rights pattern) because the handoff's sender is init itself, which holds
+procmgr's un-badged endpoint from before any badge is minted; a right would
 only add a badged cap for init to derive and for svcmgr's mint source to be
 able to forge.
 
@@ -1038,7 +1037,7 @@ reap ran) or the state machine is already armed; it deletes any cap the message
 carried. Init proceeds to `sys_thread_exit` immediately (per
 [services/init/docs/bootstrap.md](../../init/docs/bootstrap.md#handover) § Handover).
 Each death-EQ event with
-`INIT_REAP_CORRELATOR` (reserved `u64::MAX`) calls
+`INIT_REAP_CORRELATOR` (reserved `u64::MAX`, which no 48-bit process badge equals) calls
 [`init_reap::run_reap`](../src/init_reap.rs), which counts the death and, on the
 second, executes the six-step teardown (Threads → AddressSpace →
 DONATE_MEMORY_CAPS → revoke and delete procmgr's CSpace capability, the last
@@ -1091,22 +1090,21 @@ svcmgr mints the restarted logd the handover SEND.
 
 ## Crash Endpoint and Debug Authority
 
-procmgr creates one **crash endpoint** at startup, before any process, and holds it for its life.
-At finalize it binds every child's main-thread exception class (`FAULT_CLASS_EXCEPTION`) to a SEND
-on it badged with the child's process badge, whether or not the child is pinned; the runtime copies
-the binding onto every thread the child spawns, and procmgr binds each thread that registers
-(Label 22) again under a **crash badge** of the thread's own, so a fault message's badge names the
-faulting thread: the process badge its main thread, or a thread that never registered and kept its
-spawner's binding; a crash badge, which carries bit 63 (a bit of `ipc::VERB_BIT_MASK`, which no
-process badge carries) and is unique for procmgr's life, the registered thread procmgr bound under
-it. memmgr forwards each page fault it cannot back to
-the same class (`FAULT_REPLY_FORWARD`), so the endpoint receives every fault that would kill a
-procmgr-created process that has not declared itself undebuggable (Label 21), except a page fault of
-a child created `CREATE_PINNED` or whose pager binding failed, which no pager forwards
-([docs/fault-handling.md](../../../docs/fault-handling.md) § Crash Reports). A fault of a
-restartable syscall's user copy, which the process survives, does not reach it either: the forward
-of one is a decline. A failure to create the endpoint, or to bind a child, is logged and leaves the
-class unbound; it never fails a creation.
+procmgr creates one **crash endpoint** at startup, before any process, and holds it for its life. At
+finalize it binds every child's main-thread exception class (`FAULT_CLASS_EXCEPTION`) to a SEND on
+it badged with the child's process badge, whether or not the child is pinned; the runtime copies the
+binding onto every thread the child spawns, and procmgr binds each thread that registers (Label 22)
+again under a **crash badge** of the thread's own, so a fault message's badge names the faulting
+thread: the process badge its main thread, or a thread that never registered and kept its spawner's
+binding; a crash badge, a badge of kind `procmgr_labels::THREAD_CRASH_BINDING` (kind 1, no rights)
+over a count from 1 that wraps to 1 past 2^48 - 1, the registered thread procmgr bound under it.
+memmgr forwards each page fault it cannot back to the same class (`FAULT_REPLY_FORWARD`), so the
+endpoint receives every fault that would kill a procmgr-created process that has not declared itself
+undebuggable (Label 21), except a page fault of a child created `CREATE_PINNED` or whose pager
+binding failed, which no pager forwards ([docs/fault-handling.md](../../../docs/fault-handling.md) §
+Crash Reports). A fault of a restartable syscall's user copy, which the process survives, does not
+reach it either: the forward of one is a decline. A failure to create the endpoint, or to bind a
+child, is logged and leaves the class unbound; it never fails a creation.
 
 While no crash service is registered, a procmgr thread of its own, the **decliner**, receives on
 the endpoint and declines each fault with `FAULT_REPLY_KILL`, carrying the forwarder's reason for a
@@ -1118,11 +1116,11 @@ notification, so a receive on the endpoint never waits behind a request.
 Labels 19–21, 23, 24, 30, 32, 33 and 36 are the **debug authority**, label 22 the **thread
 registry** it reads, and label 26 the **core-path declaration** its `ATTACH_PROCESS` reply reports.
 `REGISTER_CRASH_SERVICE`, `ATTACH_PROCESS`, `LIST_PROCESSES`, `DETACH_PROCESS`, `MAKE_RESIDENT`,
-`MAKE_PRIVATE`, `SNAPSHOT` and `QUERY_RESIDENCY` are served only on a badge carrying
-`procmgr_labels::DEBUG_AUTHORITY`, which svcmgr mints, from the un-badged procmgr source init endows
-it, for a service whose definition sets `debug_authority = yes`
-([`.svc` Service Definitions](../../svcmgr/docs/service-definitions.md)); no other path mints it,
-so an image that stages no such service has no attach path. The crash service
+`MAKE_PRIVATE`, `SNAPSHOT` and `QUERY_RESIDENCY` are served only on a client badge carrying
+`procmgr_labels::DEBUG_AUTHORITY` (right 1), which svcmgr mints, from the un-badged procmgr source
+init endows it, for a service whose definition sets `debug_authority = yes` ([`.svc` Service
+Definitions](../../svcmgr/docs/service-definitions.md)); no other path mints it, so an image that
+stages no such service has no attach path. The crash service
 ([services/crashd/README.md](../../crashd/README.md)) and the GDB stub
 ([services/gdbstub/README.md](../../gdbstub/README.md)) are its consumers.
 
@@ -1175,20 +1173,21 @@ Reply `SUCCESS` with:
 | `data[7]` | The target's declarations and placement (`ATTACH_WORD_FLAGS`): `ATTACH_FLAG_NO_CORE` (bit 0) once it sent `DECLARE_NO_CORE` (Label 26); `ATTACH_FLAG_RESERVE` (bit 1) when its budget node is a system-reserve node (Label 1, **Memory max and reserve**); other bits `0` |
 | caps | The Thread caps of threads `data[1]..`, each with `OBSERVE`, `CONTROL`, and `UPCALL`, at most `ATTACH_THREADS_PAGE` (`MSG_CAP_SLOTS_MAX`, 4); none past the count |
 
-The list is the main thread at index 0, then the registered threads in registration order. Before
-it replies, procmgr drops from the target's registry each thread that has exited or whose cap the
-runtime revoked (its reclaim of a joined or reaped thread does), so no thread that exited before
-the request is listed; a thread blocked on a fault has not exited and stays listed. A thread whose
-cap the runtime revokes between that sweep and the derivation of the reply's caps is swept out and
-the page derived again, in at most four derivations in all. The list can change between two calls
-of a paged walk, as threads register and exit; the named thread's index is the one in the reply
-that carries it, and a caller that needs that thread's cap from a later page reads `data[6]` of
-that page's reply too. The caps are derivations of procmgr's own; procmgr's teardown of the target,
-and the runtime's reclaim of a registered thread, revoke them. A debugger that binds a listed
-thread's exception or upcall class MUST bind it under a badge carrying
-`procmgr_labels::DEBUGGER_BADGE_TAG` (bit 62) with bit 63 clear: the **debugger tag**, by which
-procmgr tells a debugger's binding from its own crash bindings (the process badge `data[5]` returns,
-and the crash badges, bit 63) and from a handler the target bound itself (§ Label 22, § Label 24).
+The list is the main thread at index 0, then the registered threads in registration order. Before it
+replies, procmgr drops from the target's registry each thread that has exited or whose cap the
+runtime revoked (its reclaim of a joined or reaped thread does), so no thread that exited before the
+request is listed; a thread blocked on a fault has not exited and stays listed. A thread whose cap
+the runtime revokes between that sweep and the derivation of the reply's caps is swept out and the
+page derived again, in at most four derivations in all. The list can change between two calls of a
+paged walk, as threads register and exit; the named thread's index is the one in the reply that
+carries it, and a caller that needs that thread's cap from a later page reads `data[6]` of that
+page's reply too. The caps are derivations of procmgr's own; procmgr's teardown of the target, and
+the runtime's reclaim of a registered thread, revoke them. A debugger that binds a listed thread's
+exception or upcall class MUST bind it under a badge of kind `procmgr_labels::DEBUGGER_BINDING`
+(kind 2, no rights) over an identity of its choice: **a debugger's binding**, by which procmgr tells
+a debugger's binding from its own crash bindings (the process badge `data[5]` returns, kind 0, and
+the crash badges, kind `THREAD_CRASH_BINDING`) and from a handler the target bound itself (§ Label
+22, § Label 24).
 
 A debugger that rebinds the target's threads sends the watch with its first request. When the attach
 succeeds, procmgr keeps the watch as the target's debugger, replacing, and deleting, the one an
@@ -1236,44 +1235,42 @@ the page, the caps already derived for the reply then deleted. The refusal order
 | caps | none; procmgr deletes any cap the message carried |
 
 The sender declares itself undebuggable. procmgr first has memmgr mark it no-lend
-(`memmgr_labels::MARK_NO_LEND`, asked again from where each reply stopped until one says the walk
-is done), after the table lock is released, so memmgr lends none of its
-chunks to a committed draw and none stays lent: memmgr declines the restore of a lent chunk with
-code 11, which only the crash binding the declaration removes would deliver to a crash service
-([memmgr IPC Interface](../../memmgr/docs/ipc-interface.md) § Label 38: `MARK_NO_LEND`). A mark
-that fails fails the declaration, with nothing unbound; a process created while memmgr was unwired,
-which has no memmgr record, takes no mark. Then procmgr marks it; deletes the debugger watch an
-attach left
+(`memmgr_labels::MARK_NO_LEND`, asked again from where each reply stopped until one says the walk is
+done), after the table lock is released, so memmgr lends none of its chunks to a committed draw and
+none stays lent: memmgr declines the restore of a lent chunk with code 11, which only the crash
+binding the declaration removes would deliver to a crash service ([memmgr IPC
+Interface](../../memmgr/docs/ipc-interface.md) § Label 38: `MARK_NO_LEND`). A mark that fails fails
+the declaration, with nothing unbound; a process created while memmgr was unwired, which has no
+memmgr record, takes no mark. Then procmgr marks it; deletes the debugger watch an attach left
 (Label 20), so no debugger's death binds it back; unbinds the exception class of its main thread and
 of every thread it registered (Label 22) wherever procmgr bound it (under the process badge or a
-crash badge) or a debugger did (under the debugger tag, Label 20), and the upcall class wherever a
-debugger bound it, leaving a handler the process bound itself; releases the registered threads; and
-refuses `ATTACH_PROCESS` and `REGISTER_THREAD` on it from then on. A debugger attached at the
+crash badge) or a debugger did (under a debugger's binding, Label 20), and the upcall class wherever
+a debugger bound it, leaving a handler the process bound itself; releases the registered threads;
+and refuses `ATTACH_PROCESS` and `REGISTER_THREAD` on it from then on. A debugger attached at the
 declaration loses its bindings on the threads procmgr holds, the watch, and the registered threads'
 caps its attach was given, which procmgr revokes. The main thread's cap it was given keeps its
 rights, since procmgr cannot revoke it without revoking the creator's: such a debugger can still
-stop that thread and bind its classes, and nothing binds back what it binds after the declaration.
-A process sends it before it spawns a thread: a thread spawned before that copies its spawner's
+stop that thread and bind its classes, and nothing binds back what it binds after the declaration. A
+process sends it before it spawns a thread: a thread spawned before that copies its spawner's
 binding, and the declaration reaches it only once it is registered. One whose registration reaches
 procmgr after the declaration is unbound then (Label 22). One procmgr does not hold at the
-declaration, its runtime having sent no registration, or its registration having been refused at
-the registry's bound or for procmgr's heap, keeps a binding: the one it copied, or procmgr's under
-the process badge when that was a debugger's (Label 22).
-The senders are the processes a stop of which would hold a debug-authority holder, which waits on
-them for its own progress: the debug port's virtio-console driver, through which the GDB stub
-reaches its host for every packet, and every debug-authority holder, so none attaches to itself.
-logd does not declare: every log call to it is bounded, so a holder that stops it waits on its own
-log output for at most that bound. Nor do the serial and framebuffer drivers: no thread of logd's
-but a sink's own writer waits on either for longer than `SINK_STALL_MS`
-([logd IPC interface](../../logd/docs/ipc-interface.md#output-sinks) § Output sinks). Replies
-`SUCCESS`; `INVALID_BADGE` when the badge names no live process or the request came on a
-process handle, or when memmgr holds no record of the sender, as for a process being torn down; or
-`OUT_OF_MEMORY` when the call to memmgr failed. Either failure makes no declaration: the sender
-stays debuggable. crashd ignores the reply, which leaves it bound after a failure, never lendable:
-its budget node is in the system reserve, whose chunks memmgr never evicts.
+declaration, its runtime having sent no registration, or its registration having been refused at the
+registry's bound or for procmgr's heap, keeps a binding: the one it copied, or procmgr's under the
+process badge when that was a debugger's (Label 22). The senders are the processes a stop of which
+would hold a debug-authority holder, which waits on them for its own progress: the debug port's
+virtio-console driver, through which the GDB stub reaches its host for every packet, and every
+debug-authority holder, so none attaches to itself. logd does not declare: every log call to it is
+bounded, so a holder that stops it waits on its own log output for at most that bound. Nor do the
+serial and framebuffer drivers: no thread of logd's but a sink's own writer waits on either for
+longer than `SINK_STALL_MS` ([logd IPC interface](../../logd/docs/ipc-interface.md#output-sinks) §
+Output sinks). Replies `SUCCESS`; `INVALID_BADGE` when the badge names no live process or the
+request came on a process handle, or when memmgr holds no record of the sender, as for a process
+being torn down; or `OUT_OF_MEMORY` when the call to memmgr failed. Either failure makes no
+declaration: the sender stays debuggable. crashd ignores the reply, which leaves it bound after a
+failure, never lendable: its budget node is in the system reserve, whose chunks memmgr never evicts.
 
 Any process may declare itself, on its own cap alone: the badge names the sender, and the process
-handle its creator holds carries `procmgr_labels::PROCESS_HANDLE_TAG`, on which procmgr refuses the
+handle its creator holds is of kind `procmgr_labels::PROCESS_HANDLE`, on which procmgr refuses the
 request (§ Messages), so a declaration affects the declarer and no other process, apart from
 another process's thread the declarer registered (Label 22), whose crash or debugger binding is
 unbound with the declarer's own since procmgr tells a binding by its badge alone; and it removes no
@@ -1299,20 +1296,20 @@ bound ([crashd Operation](../../crashd/docs/operation.md) § Bounds) declines th
 
 The sender hands procmgr a cap of one of its threads, which procmgr keeps in the process's registry
 until the thread exits, the cap is revoked, or the process is torn down; `ATTACH_PROCESS` lists it.
-The runtime sends it from each thread it spawns, before the thread runs its code, with a copy of
-the thread's own cap ([runtime/ruststd/README.md](../../../runtime/ruststd/README.md) § Thread
+The runtime sends it from each thread it spawns, before the thread runs its code, with a copy of the
+thread's own cap ([runtime/ruststd/README.md](../../../runtime/ruststd/README.md) § Thread
 registration). When the thread's exception class is bound under the sender's process badge or under
-a crash badge, any badge with bit 63 set, as a thread that copied its spawner's bindings is
-(whether or not that spawner is still registered), procmgr binds it again under a fresh crash
-badge. So it does when the class is bound under the debugger tag (Label 20) while the process has
-no debugger watch: the thread copied a debugger's binding from its spawner, and that debugger has
-since detached or died; procmgr then also unbinds the upcall class a debugger bound on it. A
-debugger's binding while a watch is held, a binding of another handler, or none, is left, and the
-thread is then listed without a crash badge. procmgr reads the binding's badge, which
+a crash badge, a badge of kind `THREAD_CRASH_BINDING`, as a thread that copied its spawner's
+bindings is (whether or not that spawner is still registered), procmgr binds it again under a fresh
+crash badge. So it does when the class is bound under a debugger's binding (Label 20) while the
+process has no debugger watch: the thread copied a debugger's binding from its spawner, and that
+debugger has since detached or died; procmgr then also unbinds the upcall class a debugger bound on
+it. A debugger's binding while a watch is held, a binding of another handler, or none, is left, and
+the thread is then listed without a crash badge. procmgr reads the binding's badge, which
 `SYS_THREAD_GET_FAULT_HANDLER` returns, not its endpoint, so it tells its own binding and a
-debugger's by the badge alone: a debugger binds under the debugger tag (Label 20), and a handler a
-process binds on its own threads under a badge that carries neither bit 62 nor bit 63, or procmgr
-takes it for a debugger's or its own.
+debugger's by the badge alone: a debugger binds under `DEBUGGER_BINDING` (Label 20), and a handler a
+process binds on its own threads under a badge of neither kind, or procmgr takes it for a debugger's
+or its own.
 
 Before it adds the thread, procmgr drops from the registry the threads that have exited or whose cap
 was revoked, when the registry has reached the count its last sweep set (64 at first, then twice
@@ -1325,7 +1322,7 @@ half a registry's worth of requests.
 The registry holds at most `procmgr_labels::REGISTERED_THREADS_MAX` (16384) threads per process
 ([docs/limits.md](../../../docs/limits.md) § Shared IPC and protocol crates); past it a thread runs
 unregistered, so no spawn fails for the bound. A thread refused there, for procmgr's heap, or while
-procmgr's own `CSpace` is short of its headroom, that carries a binding under the debugger tag, a
+procmgr's own `CSpace` is short of its headroom, that carries a debugger's binding, a
 watched debugger's included, is bound back to the crash endpoint under the process badge at the
 refusal, with a debugger's upcall binding unbound, since no attach lists an unregistered thread and
 no restore reaches it. procmgr does not compare a
@@ -1339,7 +1336,7 @@ procmgr does not check that the thread runs in the sender's address space, which
 gives: a sender can register only a thread it holds `CONTROL` on, which already lets it read and
 change that thread. It records with each thread whose it is, as the binding shows before procmgr
 rebinds it, and a restore binds the thread back by that record alone (Label 24). The sender's own,
-as far as procmgr can tell: its process badge, the debugger tag, a crash badge no live registry
+as far as procmgr can tell: its process badge, a debugger's binding, a crash badge no live registry
 lists, or a crash badge its own registry lists on a thread recorded as its own, so the record
 carries through a thread that copied a binding procmgr gave. Another live process's: that process's
 badge, which procmgr leaves on the thread (that process's main thread, or a thread that copied it
@@ -1351,7 +1348,7 @@ registry whoever listed it: its faults then reach the crash service under a cras
 process holds, and are reported against the sender's image; the other process's `DECLARE_NO_DEBUG`
 still unbinds it while that process's registry holds it, since the declaration unbinds any crash
 badge (Label 21), and no restore of the sender's binds it back unless it is recorded as the sender's
-own. One bound under the debugger tag while the sender has no debugger watch is rebound into the
+own. One bound under a debugger's binding while the sender has no debugger watch is rebound into the
 sender's registry too, whichever process's debugger bound it, since procmgr cannot tell; the
 sender's declaration (Label 21) and restore (Label 24) likewise treat a debugger's binding on such a
 thread as one on the sender's own, and procmgr records the thread as the sender's, as it does one
@@ -1360,15 +1357,15 @@ endpoint even once its own process has declared itself undebuggable (Label 21). 
 from the other process itself, from a debug-authority holder's attach, or, for the other process's
 main thread alone, from its creation (`CREATE_PROCESS` and `CREATE_FROM_FILE` give the creator that
 cap), whose binding is its process badge, which procmgr does not rebind and records as that
-process's, none once that process has declared itself undebuggable, the debugger tag while a
+process's, none once that process has declared itself undebuggable, a debugger's binding while a
 debugger attached to that process holds it, a crash badge another registry put on it, or any binding
 the cap's holder sets with its `CONTROL`. So no process gains this over a spawned thread it was not
 given. No restore of the creator's binds a declared child's main thread back (Label 24) unless one
 of the creator's registrations of it recorded it as the creator's own, since procmgr records each
-registration by the binding it then shows: the creator's process badge, the debugger tag, a crash
-badge no live registry lists, or a crash badge the creator's registry lists on a thread recorded as
-its own. The creator can bring any of these about itself before it registers the thread: by binding
-it to its own procmgr cap, or under a badge that carries the debugger tag, or by copying onto it the
+registration by the binding it then shows: the creator's process badge, a debugger's binding, a
+crash badge no live registry lists, or a crash badge the creator's registry lists on a thread
+recorded as its own. The creator can bring any of these about itself before it registers the thread:
+by binding it to its own procmgr cap, or under a debugger's binding, or by copying onto it the
 binding of one of its own registered threads (`SYS_THREAD_INHERIT_FAULT_HANDLER`). That gives it
 nothing over the thread its `CONTROL` does not already give, since that cap lets it bind the
 thread's exception class to a handler of its own. A restore of the creator's leaves the child's main
@@ -1424,15 +1421,15 @@ process its host names ([services/gdbstub/README.md](../../gdbstub/README.md)).
 | caps | none; procmgr deletes any cap the message carried |
 
 procmgr hands the target's crash bindings back after a debugger's attach. It binds the main thread
-to the crash endpoint again under the process badge when its exception class is bound under the
-debugger tag (Label 20), is unbound, or is bound by procmgr under another badge. A registered thread
-(Label 22) it restores by whose thread it recorded at the registration
+to the crash endpoint again under the process badge when its exception class is bound under a
+debugger's binding (Label 20), is unbound, or is bound by procmgr under another badge. A registered
+thread (Label 22) it restores by whose thread it recorded at the registration
 (`process_table::ProcessTable::restore_action`):
 
-- The target's own, by the main thread's rule: when its class is bound under the debugger tag, is
-  unbound, or is bound by procmgr under a badge other than the thread's crash badge, it binds again
-  under that crash badge, minting one for a thread that has none (one that registered while the
-  debugger's binding was on it, which a registration leaves).
+- The target's own, by the main thread's rule: when its class is bound under a debugger's binding,
+  is unbound, or is bound by procmgr under a badge other than the thread's crash badge, it binds
+  again under that crash badge, minting one for a thread that has none (one that registered while
+  the debugger's binding was on it, which a registration leaves).
 - Any other, another process's left under that process's badge at the registration among them:
   never bound to the crash endpoint, and a debugger's binding on it is unbound. procmgr reads a
   binding's badge, not its endpoint, and any process can bind a thread of its own under any badge
@@ -1447,17 +1444,17 @@ debugger tag (Label 20), is unbound, or is bound by procmgr under another badge.
 
 A thread bound to any other handler is left: one the target bound itself, or another process's
 thread bound under that process's own badge. Since procmgr tells whose a thread is by its binding at
-the registration, another process's thread that then carried the target's process badge, the
-debugger tag, or a crash badge no live registry lists, directly or through the target's own earlier
-record of it, is restored as the target's own (Label 22). procmgr also unbinds each listed thread's
-upcall class that is bound under the debugger tag, and deletes the debugger watch the attach left
-(Label 20). A thread whose bind fails keeps the binding it has, as does each thread that needs a
-fresh crash badge when procmgr's heap cannot hold them, which procmgr logs; a failure to bind the
-main thread is logged. procmgr rebinds over the debugger's binding, so no thread it binds back is
-unbound meanwhile, and a fault in flight under the debugger's binding is delivered again to the
-crash endpoint; on a thread whose debugger's binding it unbinds instead, such a fault is unhandled;
-an upcall pending under the debugger's binding is dropped and its thread resumes (§ Delivery,
-Resume, and Kill, Rebind, and § Asynchronous Upcalls, in
+the registration, another process's thread that then carried the target's process badge, a
+debugger's binding, or a crash badge no live registry lists, directly or through the target's own
+earlier record of it, is restored as the target's own (Label 22). procmgr also unbinds each listed
+thread's upcall class that is bound under a debugger's binding, and deletes the debugger watch the
+attach left (Label 20). A thread whose bind fails keeps the binding it has, as does each thread that
+needs a fresh crash badge when procmgr's heap cannot hold them, which procmgr logs; a failure to
+bind the main thread is logged. procmgr rebinds over the debugger's binding, so no thread it binds
+back is unbound meanwhile, and a fault in flight under the debugger's binding is delivered again to
+the crash endpoint; on a thread whose debugger's binding it unbinds instead, such a fault is
+unhandled; an upcall pending under the debugger's binding is dropped and its thread resumes (§
+Delivery, Resume, and Kill, Rebind, and § Asynchronous Upcalls, in
 [docs/fault-handling.md](../../../docs/fault-handling.md)). A debugger holds no SEND on the crash
 endpoint, so it cannot restore those bindings itself: it writes back the text it changed and resumes
 the threads it held, then sends this, and then unbinds any other class it bound. procmgr restores

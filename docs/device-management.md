@@ -193,12 +193,12 @@ its own or devmgr withdrew it:
    counted and never handed out again, for the rest of the boot.
 
 Only devmgr can release the hold. procmgr serves `RELEASE_HOLD` only on the release token the
-driver's create reply carries, a capability badged with the driver's process badge and a verb bit
-no process badge carries, and refuses it on the driver's process handle and on every copy of the
-driver's own procmgr capability (procmgr's
-[§ Label 3](../services/procmgr/docs/ipc-interface.md#label-3-release_hold)). devmgr keeps the
-token with the device and passes it to no one, so a compromised driver that granted its procmgr
-capability onward before it died cannot have its frames freed early.
+driver's create reply carries, a capability badged with a badge of kind
+`procmgr_labels::RELEASE_TOKEN` over the driver's process badge, and refuses it on the driver's
+process handle and on every copy of the driver's own procmgr capability (procmgr's [§ Label
+3](../services/procmgr/docs/ipc-interface.md#label-3-release_hold)). devmgr keeps the token with the
+device and passes it to no one, so a compromised driver that granted its procmgr capability onward
+before it died cannot have its frames freed early.
 
 A frame a client lends a driver for a registered region (the memory capability a virtio-blk client
 registers) is on the client's memmgr record, which no hold covers. devmgr holds it instead, by a

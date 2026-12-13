@@ -85,9 +85,8 @@ Framing, command parsing, and the target descriptions are `shared/gdb-rsp`
    `argv`.
 4. It attaches (`ATTACH_PROCESS`), paging the thread list, with a cap of its own main thread as
    procmgr's watch ([Detach](#detach)), and binds each listed thread's exception and upcall classes
-   to its fault endpoint under a badge carrying the debugger tag (`DEBUGGER_BADGE_TAG`, bit 62,
-   bit 63 clear) with the index of the stub's table the thread is stored at plus one, by which
-   procmgr tells a debugger's binding
+   to its fault endpoint under a badge of kind `DEBUGGER_BINDING` with no rights over the index
+   of the stub's table the thread is stored at plus one, by which procmgr tells a debugger's binding
    ([procmgr IPC Interface](../procmgr/docs/ipc-interface.md) § Label 20: `ATTACH_PROCESS`). A
    thread whose bind fails keeps its place in the table, so the indices after it stay those of
    procmgr's list, and is not shown to GDB. A refused or failed page deletes the caps already
@@ -322,16 +321,17 @@ to each stop that reaches its endpoint meanwhile, first setting a hit of a break
 to the breakpoint's address, so the thread runs the restored bytes. It then sends procmgr
 `DETACH_PROCESS`, which binds the target's main thread, and each listed thread procmgr recorded as
 the target's own at its registration, back to the crash endpoint when its exception class is bound
-under the debugger tag, is unbound, or is bound by procmgr under another badge. Any other listed
-thread, one procmgr left under another process's badge among them, it never binds to the crash
-endpoint, and it unbinds the debugger's binding on it. It leaves a thread bound to any other
-handler, unbinds each upcall class bound under the debugger tag, and does so as well when every
-thread has exited. The stub's own unbind of the upcall class after it changes nothing. The stub
-drops the thread caps and logs `detached from <name>, crash_bindings_restored=<bool>`. The stub
-cannot restore the crash bindings itself, since it holds no SEND on procmgr's crash endpoint. A
-handler the target had bound on a thread's exception or upcall class itself, which the attach's bind
-replaced, is not bound back: procmgr restores its own bindings, not the target's
-([procmgr IPC Interface](../procmgr/docs/ipc-interface.md) § Label 24: `DETACH_PROCESS`).
+under a debugger's binding (`DEBUGGER_BINDING`), is unbound, or is bound by procmgr under another
+badge. Any other listed thread, one procmgr left under another process's badge among them, it never
+binds to the crash endpoint, and it unbinds the debugger's binding on it. It leaves a thread bound
+to any other handler, unbinds each upcall class bound under a debugger's binding, and does so as
+well when every thread has exited. The stub's own unbind of the upcall class after it changes
+nothing. The stub drops the thread caps and logs
+`detached from <name>, crash_bindings_restored=<bool>`. The stub cannot restore the crash bindings
+itself, since it holds no SEND on procmgr's crash endpoint. A handler the target had bound on a
+thread's exception or upcall class itself, which the attach's bind replaced, is not bound back:
+procmgr restores its own bindings, not the target's ([procmgr IPC
+Interface](../procmgr/docs/ipc-interface.md) § Label 24: `DETACH_PROCESS`).
 
 When the stub dies attached, procmgr restores the crash bindings the same way: the attach left it
 a cap of the stub's main thread, and procmgr restores the target once that thread has exited

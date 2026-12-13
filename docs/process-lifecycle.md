@@ -127,7 +127,8 @@ procmgr's ELF identically to memmgr. Before starting procmgr's thread,
 init:
 
 1. Mints a badged `SEND|GRANT` cap on memmgr's endpoint (`cap_derive_badge`
-   with a bootstrap badge, its phys-class bit clear so procmgr's own grants
+   with a client badge (kind 0) over 48 random bits of nonzero identity and
+   without the `memmgr_labels::PHYS_CLASS` right, so procmgr's own grants
    lack the Memory `Phys` right) identifying procmgr, and passes that badge to
    memmgr in memmgr's bootstrap round so memmgr gates the procmgr-only
    labels on it.
@@ -345,7 +346,8 @@ at creation time. Examples:
 - `ProcessInfo.log_send_cap` — badged SEND cap on the master log
   endpoint, minted by procmgr per child via
   `cap_derive_badge(log_send_source, RIGHTS_EP_SEND, process_badge)`.
-  The cap's kernel-attached badge equals procmgr's process badge,
+  The cap's kernel-attached badge equals procmgr's process badge, a
+  client badge (kind 0, no rights) over 48 random bits of identity,
   which is also the death-EQ correlator procmgr binds and the
   correlator of the death entry procmgr posts to logd's death queue
   (logd evicts the slot of that exact badge). Identity is

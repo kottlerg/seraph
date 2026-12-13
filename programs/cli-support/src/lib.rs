@@ -75,12 +75,15 @@ pub fn split_flags<'a>(args: &'a [String], allowed: &str) -> Result<Parsed<'a>, 
 }
 
 /// The line count of a `-n <count>` (or `-n<count>`) option at the front of
-/// `args`, `default` without one, and the arguments after it.
+/// `args`, `default` without one, and the operands after it. A `--` after the
+/// option (or in its place) ends the options and is dropped; `-` alone is an
+/// operand.
 ///
 /// # Errors
 ///
 /// The option's value, or the missing value as an empty string, when it is
-/// not a decimal count.
+/// not a decimal count; or the first other argument starting with `-` before
+/// the operands, a flag the tool does not take.
 pub fn line_count(args: &[String], default: usize) -> Result<(usize, &[String]), String>
 {
     let Some((first, tail)) = args.split_first()
@@ -88,7 +91,11 @@ pub fn line_count(args: &[String], default: usize) -> Result<(usize, &[String]),
     {
         return Ok((default, args));
     };
-    let (value, rest) = if first == "-n"
+    let (value, rest) = if first == "--" || first == "-" || !first.starts_with('-')
+    {
+        return Ok((default, operands(args)?));
+    }
+    else if first == "-n"
     {
         match tail.split_first()
         {
@@ -102,12 +109,25 @@ pub fn line_count(args: &[String], default: usize) -> Result<(usize, &[String]),
     }
     else
     {
-        return Ok((default, args));
+        return Err(first.clone());
     };
     match value.parse::<usize>()
     {
-        Ok(count) if !value.starts_with('+') => Ok((count, rest)),
+        Ok(count) if !value.starts_with('+') => Ok((count, operands(rest)?)),
         _ => Err(value.to_owned()),
+    }
+}
+
+/// The operands of `args`, which follow the options: a leading `--` dropped,
+/// and any other leading argument that starts with `-` but is not `-` alone
+/// refused.
+fn operands(args: &[String]) -> Result<&[String], String>
+{
+    match args.split_first()
+    {
+        Some((first, rest)) if first == "--" => Ok(rest),
+        Some((first, _)) if first.starts_with('-') && first != "-" => Err(first.clone()),
+        _ => Ok(args),
     }
 }
 
@@ -134,6 +154,30 @@ pub fn resolve(operand: &str) -> String
         },
         Err(_) => operand.to_owned(),
     }
+}
+
+/// `operand` resolved as [`resolve`] does, but only to an absolute path:
+/// `None` for a relative operand when the working directory's path is
+/// unknown. A tool that compares two operands' paths (`cp`, `mv`) uses this,
+/// since a relative path and an absolute one can name the same file.
+#[must_use]
+pub fn absolute(operand: &str) -> Option<String>
+{
+    let cwd = std::env::current_dir().ok();
+    absolute_in(cwd.as_ref().and_then(|c| c.to_str()), operand)
+}
+
+/// [`absolute`] against the working directory path `cwd`, `None` when it
+/// is unknown.
+#[must_use]
+pub fn absolute_in(cwd: Option<&str>, operand: &str) -> Option<String>
+{
+    if operand.starts_with('/')
+    {
+        return Some(shell_path::resolve_path("/", operand));
+    }
+    cwd.filter(|c| c.starts_with('/'))
+        .map(|c| shell_path::resolve_path(c, operand))
 }
 
 /// Write `<tool>: <subject>: <error>` on stderr.
@@ -221,6 +265,41 @@ mod tests
         );
         assert_eq!(line_count(&args(&["-n+3", "f"]), 10), Err("+3".to_owned()));
         assert_eq!(line_count(&args(&["-n-1", "f"]), 10), Err("-1".to_owned()));
+    }
+
+    // Defect guarded: an unknown flag, a bare-number count or `--` before the
+    // operands opened as a file name, which exits 1 where the command line is
+    // a usage error.
+    #[test]
+    fn a_flag_other_than_the_count_is_refused_and_dashdash_ends_the_options()
+    {
+        assert_eq!(line_count(&args(&["-x", "f"]), 10), Err("-x".to_owned()));
+        assert_eq!(line_count(&args(&["-5", "f"]), 10), Err("-5".to_owned()));
+        assert_eq!(
+            line_count(&args(&["-n", "2", "-x", "f"]), 10),
+            Err("-x".to_owned())
+        );
+        let a = args(&["--", "-x"]);
+        assert_eq!(line_count(&a, 10), Ok((10, &a[1..])));
+        let b = args(&["-n", "2", "--", "-x"]);
+        assert_eq!(line_count(&b, 10), Ok((2, &b[3..])));
+        let c = args(&["-", "f"]);
+        assert_eq!(line_count(&c, 10), Ok((10, &c[..])));
+    }
+
+    // Defect guarded: a relative operand compared with an absolute one while
+    // the working directory's path is unknown, so `cp f /d/f` run in `/d`
+    // truncates the file it reads.
+    #[test]
+    fn an_operand_is_absolute_only_against_a_known_working_directory()
+    {
+        assert_eq!(absolute_in(None, "f.txt"), None);
+        assert_eq!(absolute_in(Some("rel"), "f.txt"), None);
+        assert_eq!(absolute_in(None, "/d/./f.txt"), Some("/d/f.txt".to_owned()));
+        assert_eq!(
+            absolute_in(Some("/d/x"), "../f.txt"),
+            Some("/d/f.txt".to_owned())
+        );
     }
 
     // Defect guarded: an absolute operand passed on with a `..` the

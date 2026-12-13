@@ -1010,6 +1010,25 @@ pub(crate) fn current_dir_path() -> Option<PathBuf> {
         .clone()
 }
 
+/// A copy of the cwd cap in `cspace`, with `rights`, and the path recorded
+/// for it, taken under the path lock, so the pair is the one
+/// [`set_current_dir`] last installed even while another thread changes
+/// directory: `set_current_dir` swaps the cap and the path under the same
+/// lock and deletes the cap it replaced only after releasing it. The copy is
+/// the caller's to delete. `(0, None)` with no cwd cap, or when the copy
+/// fails; the path is `None` without a recorded one.
+pub(crate) fn current_dir_copy(cspace: u64, rights: u64) -> (u64, Option<PathBuf>) {
+    let guard = CURRENT_DIR_PATH.lock().unwrap_or_else(|p| p.into_inner());
+    let cap = CURRENT_DIR_CAP.load(crate::sync::atomic::Ordering::Acquire);
+    if cap == 0 {
+        return (0, None);
+    }
+    match syscall::cap_copy(cap, cspace, rights) {
+        Ok(slot) => (slot, guard.clone()),
+        Err(_) => (0, None),
+    }
+}
+
 /// Walk `path` from `root_dir_cap()` and install the resolved
 /// directory cap as the process-wide current-directory cap. Also
 /// records `path` as the string mirror returned by

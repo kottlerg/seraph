@@ -13,7 +13,7 @@
 
 use std::fs::File;
 
-use cli_support::{EXIT_FAILURE, report, resolve, split_flags, usage};
+use cli_support::{EXIT_FAILURE, absolute, report, split_flags, usage};
 
 const TOOL: &str = "mv";
 const SYNOPSIS: &str = "source dest | source... directory";
@@ -22,8 +22,24 @@ const SYNOPSIS: &str = "source dest | source... directory";
 /// line is written here.
 fn move_one(source: &str, target: &str) -> bool
 {
-    let from = resolve(source);
-    let to = resolve(target);
+    let (Some(from), Some(to)) = (absolute(source), absolute(target))
+    else
+    {
+        let relative = if source.starts_with('/')
+        {
+            target
+        }
+        else
+        {
+            source
+        };
+        report(
+            TOOL,
+            relative,
+            &"relative, and the working directory's path is unknown",
+        );
+        return false;
+    };
     if from == to
     {
         report(TOOL, source, &"is the same file as the target");
@@ -77,7 +93,8 @@ fn main()
     {
         usage(TOOL, SYNOPSIS)
     };
-    let is_dir = |operand: &str| std::fs::metadata(resolve(operand)).is_ok_and(|m| m.is_dir());
+    let is_dir =
+        |operand: &str| std::fs::metadata(cli_support::resolve(operand)).is_ok_and(|m| m.is_dir());
     let Ok(pairs) = mv::plan(parsed.operands, is_dir)
     else
     {

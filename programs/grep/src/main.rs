@@ -12,7 +12,7 @@
 
 use std::io::Write;
 
-use cli_support::{EXIT_FAILURE, EXIT_USAGE, report, resolve, split_flags, usage};
+use cli_support::{EXIT_USAGE, report, resolve, split_flags, usage};
 use grep::{Options, selected};
 
 const TOOL: &str = "grep";
@@ -66,7 +66,7 @@ fn main()
         if let Err(e) = written
         {
             report(TOOL, "stdout", &e);
-            std::process::exit(EXIT_FAILURE);
+            std::process::exit(EXIT_USAGE);
         }
     }
     if let Err(e) = out.flush()

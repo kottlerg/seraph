@@ -15,7 +15,8 @@ source dest | source... directory
   name, when the last operand is an existing directory; otherwise exactly two operands are required.
 - A source that is a directory is refused (`is a directory; cp copies files only`), and a source
   that resolves to the same path as its target is refused (`is the same file as the target`)
-  before anything is opened, so the file is never truncated.
+  before anything is opened, so the file is never truncated. With the working directory's path
+  unknown, a relative operand is refused, since it cannot be compared with its target's path.
 - It takes no flags and writes nothing to stdout. A failed source is an error line
   `cp: <operand>: <error>` on stderr and the sources after it are still copied.
 - Exit `0` when every copy succeeded, `1` when one failed, `2` for a command line it does not take

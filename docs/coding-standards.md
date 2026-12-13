@@ -428,7 +428,7 @@ states the guarantee for each architecture.
   `#[expect(clippy::non_send_fields_in_send_ty, reason = "...")]` naming the lock, or the owner
   rule above, that serialises those fields; its SAFETY comment shows that the rule holds.
 - Prefer message passing over shared memory; shared memory is a deliberate optimisation,
-  not the default.
+  not the default; every read of it follows § Peer-Writable Memory.
 - Lock ordering MUST be documented and consistent. When acquiring multiple locks, always
   take them in the documented order.
 - A lock SHOULD NOT be held across an IPC call or any operation that may block.
@@ -487,6 +487,46 @@ fields, fault and exception messages, exit and death reasons, `SYS_CAP_INFO` /
 New or changed cross-boundary outputs MUST be classified in the kernel
 cross-boundary disclosure inventory (`core/kernel/docs/cross-boundary-disclosure.md`)
 in the same change.
+
+### Peer-Writable Memory
+
+Memory is peer-writable to the code that reads it when another party can write it during the
+read: a mapping of a Memory capability that another process can also write (memory a client lends
+a server, a shared ring, a page mapped from a capability another process holds writable), memory
+a device writes by DMA (a virtqueue's used ring, a buffer a device fills), and, for the kernel,
+user memory, which another thread of the process can write. Memory is not peer-writable to the
+reader when every other party that can write it is one no read form defends against: a holder of a
+Thread capability with `RIGHTS_THREAD_CONTROL` on one of the reader's threads, which can write any
+page of the reader's address space (`SYS_THREAD_WRITE_MEM`), and memmgr for a page it allocated,
+to which it keeps a writable capability and which, as its allocator, it could hand to any party. A
+device's registers are not memory; § C and `volatile_composites` (§ Clippy) govern their reads.
+These rules bind every read of peer-writable memory, whatever the reader's trust in the peer:
+
+- Each value MUST be read once, into a local or into memory the peer cannot reach, before any
+  check of it.
+- Every check and every use of the value MUST read that copy. A read of the same bytes again
+  yields a new value, which MUST be checked again before it is used.
+- The read MUST be an atomic load, a volatile read of one primitive, or a copy that runs once by
+  construction: `shmem::PeerMemory` in userspace, which copies into private memory, loads a word
+  once, and loads a header word once and clamps it, and, in the kernel, `uaccess::copy_from_user`
+  and its restartable form, whose assembly copy the compiler cannot repeat. A plain load, a
+  dereference, `copy_nonoverlapping` and a slice formed over the memory MUST NOT be used: the
+  compiler may repeat such a read, or replace a later read of the copy with a read of the source,
+  which makes one read two.
+- A Rust reference (`&T`, `&mut T`, `&[T]`) MUST NOT be formed over peer-writable memory, apart
+  from a shared reference to an atomic type or to a `#[repr(C)]` struct whose every field is
+  atomic (`SpscHeader`), which MAY be formed: a reference asserts that no other party writes the
+  bytes while it lives, which the peer can break at will.
+- A field the peer writes and the reader uses to size, place or count an access (an index, a
+  length, a count, an offset) MUST be read by an atomic load where the project defines its layout,
+  and MAY be read by a volatile read where a device specification does.
+- Such a field MUST be clamped to, or checked against, a bound held in the reader's own memory
+  (the size it mapped, the requests it has outstanding) before that use. The bound MUST NOT come
+  from peer-writable memory.
+
+[docs/peer-writable-memory.md](peer-writable-memory.md) states how the sites that read
+peer-writable memory are found and lists each, marked as following these rules or not. A change
+that adds a site, removes one, or changes how one reads MUST update the list in the same change.
 
 ---
 
@@ -861,4 +901,5 @@ crate (§ Log Messages).
 [core/boot/README.md](../core/boot/README.md),
 [Architecture Abstraction Layer](../core/kernel/docs/arch-interface.md),
 [Kernel Cross-Boundary Disclosure Inventory](../core/kernel/docs/cross-boundary-disclosure.md),
-[xtask/README.md](../xtask/README.md)
+[Peer-Writable Memory Inventory](peer-writable-memory.md), [Threat Model](threat-model.md),
+[shared/shmem/README.md](../shared/shmem/README.md), [xtask/README.md](../xtask/README.md)

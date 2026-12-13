@@ -47,6 +47,10 @@ use core::prelude::rust_2024::*;
 
 use core::sync::atomic::{AtomicU32, Ordering, fence};
 
+mod peer;
+
+pub use peer::{Counted, Load, PeerError, PeerMemory};
+
 /// Page size on both supported architectures.
 const PAGE_SIZE: u64 = 4096;
 

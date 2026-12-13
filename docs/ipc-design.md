@@ -298,6 +298,163 @@ services it with the ordinary receive/reply cycle. See [Fault Handling](fault-ha
 
 ---
 
+## Request Contract
+
+Implementation status: design intent; not yet implemented. The gate, its table type, the refusal
+reply and the capability-deletion rule below are built by
+[#1910](https://github.com/kottlerg/seraph/issues/1910), with one pilot namespace, and every other
+server moves to them in [#1911](https://github.com/kottlerg/seraph/issues/1911) to
+[#1918](https://github.com/kottlerg/seraph/issues/1918). Until its server moves, a protocol's
+dispatcher checks its own labels, word counts and badges
+([threat-model.md](threat-model.md) § IPC Handlers), and the namespace protocol checks its badged
+labels against its rights table
+([shared/namespace-protocol/README.md](../shared/namespace-protocol/README.md)).
+
+Every server checks each request it receives against one constant table before any handler runs,
+through one generic gate in `shared/ipc`. A request the table does not admit is refused by the gate
+with one reply, and no handler sees it.
+
+### Gate table
+
+Each protocol's table lives in the crate that owns the protocol, beside its label constants. A row
+names one operation for one badge kind:
+
+| Field | Meaning |
+|---|---|
+| `op` | The protocol's operation, a value of its operation enum, which the handler matches exhaustively |
+| `opcode`, `mask` | A label is the row's when `label & mask == opcode`; the label's bits outside `mask` are packed fields (a length, a level, a count), which the operation's typed decoder reads |
+| `kind` | The one badge kind the row admits |
+| `rights` | What the badge's rights field must hold: every bit of a non-empty mask, any bit, or nothing |
+| `words` | The least and the most data words the request carries |
+| `caps` | The least and the most capabilities the request carries |
+
+A label served to badges of two kinds has a row for each, since a rights field means what its kind
+says. The table has no version column: no request carries a version word.
+
+### Badge decode
+
+The gate reads a badge's kind and rights through the layout its table names. A verb-gated
+endpoint's badge uses the shared badge type of `shared/ipc`
+([#2113](https://github.com/kottlerg/seraph/issues/2113)): an identity, a rights field and a kind.
+A namespace endpoint's badge keeps the namespace layout, whose node, open and session forms, told
+apart by its kind flags, are its kinds: a node badge's rights field is its bits 40 to 63, an open
+badge's its bits 40 to 47, and a session badge has none; the kind flags and the identifier bits are
+never read as rights ([shared/namespace-protocol/README.md](../shared/namespace-protocol/README.md)
+§ Badge shape). An un-badged capability's badge, 0, is kind 0 with no rights.
+
+### Admission
+
+The gate refuses a request on the first of these that holds, in this order:
+
+1. No row's `opcode` matches the label (unknown label).
+2. Rows match the label, but none is for the badge's kind (wrong kind).
+3. The badge's rights field does not satisfy the row's `rights` (missing right).
+4. The data-word count is outside the row's `words`.
+5. The capability count is outside the row's `caps`.
+
+A request none of these refuses is admitted: the gate returns a typed admitted request carrying the
+row's `op`, the whole label, the badge's identity, kind and rights, the data words, whose count is
+within the row's bounds, and the delivered capabilities. The handler takes only that type. The
+decision is a pure function of the table, the label, the badge, the word count and the capability
+count; the receive, the reply and the deletion wrap it.
+
+### Refusal reply
+
+A refused request is answered with the label `REQUEST_REFUSED` (`u64::MAX - 2`), no capabilities,
+and data word 0 holding the reason: 1 for an unknown label, 2 for a wrong kind, 3 for a missing
+right, 4 for the word count and 5 for the capability count, in the order of § Admission. A
+protocol's own error codes answer only the refusals a handler makes on a request's content.
+
+Labels with bits 48 to 63 all set are reserved for labels every protocol shares: the kernel's
+`IPC_REPLY_TRANSFER_FAILED` (`u64::MAX`) and `FAULT_LABEL` (`u64::MAX - 1`) (§ Message Format,
+§ Fault Delivery), and `REQUEST_REFUSED`. No request label and no label a reply packs fields into
+sets them all, so a refusal never reads as a packed reply. A client compares a reply's whole label
+with `REQUEST_REFUSED` before it decodes a packed status.
+
+### Capability deletion
+
+When the gate refuses a request, it deletes every capability the request delivered before it
+replies. When it admits one, the handler owns the delivered capabilities and deletes each one it
+does not keep before its reply or its next receive. A request carrying more capabilities than its
+row's `caps` allows is refused, and its capabilities deleted, so no client fills a server's CSpace
+through requests the server does not serve.
+
+### Fault endpoints
+
+An endpoint that receives fault messages has a `FAULT_LABEL` row in its table for each badge kind
+a fault reaches it with: the kind of each binding of a thread's faults to it, inherited bindings
+included, and the kind of each capability a handler's `FAULT_REPLY_REDIRECT` names to it
+([fault-handling.md](fault-handling.md) § Fault Message). Each row has the kernel's shape: the data
+words of a fault message (four, or five for a forward or a redirect) and no capabilities. The gate
+answers a `FAULT_LABEL` message it refuses with `FAULT_REPLY_KILL`, not `REQUEST_REFUSED`: the
+kernel reads every reply label to a fault-blocked thread it does not define as
+`FAULT_REPLY_RESUME` ([fault-handling.md](fault-handling.md) § Reply), which would deliver the
+fault again.
+
+---
+
+## Interface Versions
+
+Implementation status: the release note and procmgr's check of it at create are design intent;
+not yet implemented ([#2319](https://github.com/kottlerg/seraph/issues/2319)). Until its server
+serves its requests through the request gate (§ Request Contract), a protocol keeps its version
+constant and its check, as [shared/ipc/README.md](../shared/ipc/README.md) § Wire Stability lists
+them.
+
+The rules are [conventions.md](conventions.md) § ABI / wire-protocol versions: a released label
+keeps its request shape, reply shape and meaning, and from v1.0.0 a change adds a label and retires
+the old one only at a release whose notes announce it; every binary declares the release it was
+built for in its `.note.seraph.release` note, and procmgr refuses to create a process from a binary
+that declares a release newer than the image's or older than `MIN_SERVED_RELEASE`. This section
+applies them to each kind of IPC peer.
+
+A version is a value the sender states, so it decides compatibility and never authority: the gate
+keeps a server safe from every request, whatever release sent it. No request carries a version
+word and no badge carries a version: a badge has no field for one, and every copy of a badge keeps
+the value of its first mint ([capability-model.md](capability-model.md) § Badges), so a
+transferred capability would carry its first holder's version. A retired label is an unknown label
+to the gate, so the gate's refusal is that label's version check, made at use. The check at create
+refuses a whole binary of a release the image does not serve before it runs.
+
+| Peer | Mechanism | Reason |
+|---|---|---|
+| A badged service | Released labels keep their meaning; the client's release is checked at create | The client is a binary procmgr created, and the service serves every label of every release from `MIN_SERVED_RELEASE` to the image's |
+| A namespace capability minted by an fs server | The same; a node badge carries no version | The holder of a node capability is a binary procmgr created, whichever capability it reached it through |
+| A capability transferred between clients | Not applicable | What moves is a capability: its server serves every label of the served releases, and the receiver's release was checked when it was created |
+| A spawn-time endowment | Not applicable to its capabilities, as above; `PROCESS_ABI_VERSION` for the `ProcessInfo` page | `ProcessInfo` is a handover structure with one writer and one reader, checked at the child's startup; a breaking change to it raises `MIN_SERVED_RELEASE` from v1.0.0, so the check at create refuses a binary that reads another layout before it runs |
+| A kernel-originated fault message | Fault kinds keep their meaning; the handler's release is checked at create | The kernel is part of the image; a fault kind is added only with an outcome that is safe for a handler that does not know it, a kill |
+| A bootstrap round | Round kinds keep their meaning; both binaries' releases are checked at create | The creator and the child may be binaries of different releases: the creator sends only round kinds every served release knows, and the child refuses a kind it does not know |
+| std's release endpoint | Released labels keep their meaning; the sender sends only labels every served release knows | The endpoint is served by std in the app, and the fs driver, a binary of the image, calls it, so the served releases bind the sender |
+
+A sender toward a binary it did not build sends only labels and round kinds that every release from
+`MIN_SERVED_RELEASE` to the image's serves. A retired label surfaces at use for a binary inside the
+served releases, and only to a binary that sends it.
+
+### Reconciliation with the release plans
+
+- **One SDK per image before v1.0.0** (D45 of
+  [#682](https://github.com/kottlerg/seraph/issues/682)). `MIN_SERVED_RELEASE` is the image's
+  release and a newer release is refused, so the check at create admits on image N exactly the
+  binaries the SDK of release N builds, and an unsupported pair is refused at create, not served
+  with a misread request. Labels MAY change in place before v1.0.0 because no binary of another
+  release runs. A development image between releases carries the last release's number, since the
+  version changes only in the release PR ([conventions.md](conventions.md) § Release Production),
+  so it is not an image a release's SDK targets.
+- **One version per snapshot** (D54 of [#683](https://github.com/kottlerg/seraph/issues/683)). A
+  snapshot's packages are built with the snapshot's SDK, so each declares the image's release, and
+  a whole-system upgrade moves the image and the packages together. A mixed state, a rollback to a
+  previous boot environment under newer packages or an interrupted upgrade, is refused at create.
+  System services change only with a boot environment, so the server side of every badged service
+  is the image's.
+- **Breaking changes after v1.0.0** (D75 of [#687](https://github.com/kottlerg/seraph/issues/687)).
+  A breaking change to a label adds a label instead of bumping a constant; the old label is served
+  until a release that announces its retirement with its migration, and `MIN_SERVED_RELEASE` rises
+  only at a release whose notes announce it. A handover structure keeps its version constant,
+  bumped at each breaking change, and a breaking change to `ProcessInfo`, which a binary built apart
+  from the image reads, raises `MIN_SERVED_RELEASE` at that release.
+
+---
+
 ## Receive-Failure Policy
 
 `SYS_IPC_RECV` grows the receiver's CSpace to `MSG_CAP_SLOTS_MAX` free slots before parking.
@@ -373,5 +530,6 @@ The kernel does not provide:
 [services/fixtures/program-modes/README.md](../services/fixtures/program-modes/README.md),
 [logd IPC interface](../services/logd/docs/ipc-interface.md),
 [procmgr IPC Interface](../services/procmgr/docs/ipc-interface.md),
+[shared/ipc/README.md](../shared/ipc/README.md),
 [shared/namespace-protocol/README.md](../shared/namespace-protocol/README.md),
 [shared/recv-pool/README.md](../shared/recv-pool/README.md)

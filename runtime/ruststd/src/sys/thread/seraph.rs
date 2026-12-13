@@ -1179,10 +1179,16 @@ extern "C" fn thread_entry(arg: u64) -> ! {
     syscall::thread_exit();
 }
 
+/// The CPUs the kernel brought up at boot (`SystemInfoType::CpuCount`), every
+/// one of which may run the process's threads. A count the kernel does not
+/// give, or that is zero or past `usize`, is an error, as upstream reports a
+/// count it cannot read.
 pub fn available_parallelism() -> io::Result<NonZero<usize>> {
-    // We don't currently expose CPU topology. Report 1 — callers relying on
-    // >1 will degrade to single-threaded scheduling hints, never incorrect.
-    Ok(unsafe { NonZero::new_unchecked(1) })
+    syscall::system_info(SystemInfoType::CpuCount as u64)
+        .ok()
+        .and_then(|count| usize::try_from(count).ok())
+        .and_then(NonZero::new)
+        .ok_or_else(|| io::const_error!(io::ErrorKind::Unsupported, "the CPU count is unavailable"))
 }
 
 pub fn current_os_id() -> Option<u64> {

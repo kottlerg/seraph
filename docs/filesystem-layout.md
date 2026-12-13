@@ -98,11 +98,12 @@ exists.
   vfsd never serves a `/data/owners` path from the root filesystem.
 - **Every persistent byte of a session belongs to an owner** (§ Owners).
 - **One name per thing in a session.** Every entry any view of a session holds lies at one path of
-  the session namespace and names the same tree in every view that holds it. The only names one
-  process holds and another does not see the same are `/self` and `/scratch` (§ Launch view). The
-  view service also places second names of entries the session namespace holds, which lie at no
-  session-namespace path: `/tmp` (§ Launch view), and `/usr/share/<x>` and `/etc/<x>` from the app
-  an entry's `views` names (#2180, v0.7.0; § Compatibility mapping).
+  the session namespace and names the same tree in every view that holds it. `/tmp` is a second name
+  of `/temp` that lies at no session-namespace path and names the same node in every view that
+  holds it (§ Launch view). The only names one process holds and another does not see the same are
+  `/self` and `/scratch` (§ Launch view), and `/usr/share/<x>` and `/etc/<x>`, which hold the tree
+  of the app an entry's `views` names, so two entries' views can hold different trees there (#2180,
+  v0.7.0; § Compatibility mapping).
 - **A name grants nothing.** A path names a node within a view; the capability the view holds is
   the authority ([Namespace Model](namespace-model.md) § Principles).
 

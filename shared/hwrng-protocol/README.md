@@ -50,8 +50,10 @@ credits them with no entropy, as the kernel's contribution path does
 ([core/kernel/docs/entropy.md](../../core/kernel/docs/entropy.md)).
 
 `HWRNG_LABELS_VERSION` is marker-only: no request carries it, and `PROCESS_ABI_VERSION` covers
-the driver and its consumers, which build together. It is bumped on any breaking change, per
-[docs/conventions.md](../../docs/conventions.md) § ABI / wire-protocol versions.
+the driver and its consumers, which build together. Until the driver serves its requests through
+the request gate ([docs/ipc-design.md](../../docs/ipc-design.md) § Request Contract), it is bumped
+on any breaking change, per [docs/conventions.md](../../docs/conventions.md) § ABI / wire-protocol
+versions.
 
 ---
 

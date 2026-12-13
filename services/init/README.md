@@ -16,7 +16,7 @@ init/
 ├── clippy.toml                 # Clippy settings; frame threshold of init's 16 KiB stack
 ├── README.md
 ├── log-levels.conf             # Log level of each service init spawns; installed at, and
-│                               # bundled as, /config/init/log-levels.conf
+│                               # bundled as, /system/config/init/log-levels.conf
 │                               # (docs/bootstrap.md § Log levels)
 ├── log-levels-vfsd-debug.conf  # The configuration CI's usertest cell packs: vfsd at debug
 │                               # (docs/testing.md § Log levels (usertest cell))
@@ -104,7 +104,7 @@ Init runs three stages between `_start` and `sys_thread_exit`:
    `vfsd.mount`, `vfsd.deny`, `vfsd.swap`, `memmgr.swap`, `logd.query`, `logd.follow`,
    `logd.control`, `logd.flush`), configures devmgr's device classes and publishes each as
    `devmgr.class.<stem>` (the class file's name without `.class`), and installs devmgr's
-   `/services/drivers/` cap via `SET_DRIVERS_DIR` from the endowment (see [svcmgr
+   `/system/services/drivers/` cap via `SET_DRIVERS_DIR` from the endowment (see [svcmgr
    IPC interface](../svcmgr/docs/ipc-interface.md)); it then launches the non-bootstrap services
    itself — real-logd (the log sink), `timed` and `pwrmgr` (providers), `entropyd`, `terminal`, the
    staged test harnesses — and publishes their names (see [svcmgr](../svcmgr/README.md)). The

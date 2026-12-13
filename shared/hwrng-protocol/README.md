@@ -16,7 +16,7 @@ This crate is authoritative for the **wire format** of the `hwrng` class: the la
 and reply layouts, the reply bound, the error codes, and the verb bit. The class model (class
 files, verb masks, `QUERY_DEVICE` through a class SEND) is specified in
 [docs/driver-binding.md](../../docs/driver-binding.md) § Device Classes; the class file is
-`rootfs/config/devmgr/classes/hwrng.class`.
+`rootfs/system/config/devmgr/classes/hwrng.class`.
 
 ---
 

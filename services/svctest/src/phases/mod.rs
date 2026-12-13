@@ -124,7 +124,7 @@ pub(crate) fn concurrent(name: &str) -> bool
 
 /// The shared program fixture the phases spawn in the mode its first argument
 /// names (services/fixtures/program-modes/README.md).
-pub(crate) const PROGRAM_MODES_PATH: &str = "/tests/fixtures/programs/program-modes";
+pub(crate) const PROGRAM_MODES_PATH: &str = "/system/tests/fixtures/programs/program-modes";
 
 pub mod acpi;
 pub mod blk_regions;

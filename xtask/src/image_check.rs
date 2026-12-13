@@ -27,7 +27,7 @@
 //! It then checks that every object on the ESP equals the installed file it
 //! copies, as composition checks the ESP it writes (`crate::esp::check`): the
 //! installed files and the bundle lists are those on the root partition, under
-//! `/config/bundle/`, or, for the kernel layer's image, whose root partition
+//! `/system/config/bundle/`, or, for the kernel layer's image, whose root partition
 //! holds nothing, the sysroot's, whose ktest bundle must then name only files of
 //! the kernel layer; the bundle's entries choose the harness. A pack that wrote
 //! one side alone fails, naming the object. A pack that writes substitutes in
@@ -590,16 +590,19 @@ mod tests
         let (esp, root, image) = (dir.join("esp"), dir.join("root"), dir.join("disk.img"));
         put(&dir.join("data"), "notes/a.txt", b"data");
         for (path, bytes) in [
-            ("boot/boot.efi", b"MZ bootloader".as_slice()),
-            ("boot/kernel", b"\x7fELF kernel"),
-            ("services/init", b"\x7fELF init"),
-            ("services/vfsd", b"\x7fELF vfsd"),
-            ("tests/ktest", b"\x7fELF ktest"),
+            ("system/kernel/boot.efi", b"MZ bootloader".as_slice()),
+            ("system/kernel/kernel", b"\x7fELF kernel"),
+            ("system/services/init", b"\x7fELF init"),
+            ("system/services/vfsd", b"\x7fELF vfsd"),
+            ("system/tests/ktest", b"\x7fELF ktest"),
             (
-                "config/bundle/init.list",
-                b"init /services/init\n/services/vfsd\n",
+                "system/config/bundle/init.list",
+                b"init /system/services/init\n/system/services/vfsd\n",
             ),
-            ("config/bundle/ktest.list", b"init /tests/ktest\n"),
+            (
+                "system/config/bundle/ktest.list",
+                b"init /system/tests/ktest\n",
+            ),
         ]
         {
             put(&root, path, bytes);
@@ -611,7 +614,7 @@ mod tests
             &esp.join("EFI/seraph/bootstrap.bundle"),
             &[
                 ("init", b"\x7fELF init"),
-                ("/services/vfsd", b"\x7fELF vfsd"),
+                ("/system/services/vfsd", b"\x7fELF vfsd"),
             ],
         );
         put(&root, &bundle::INDEX_NAME[1..], &index);
@@ -671,14 +674,16 @@ mod tests
         let (esp, root, image) = fixture(&dir);
         esp_copies(&image).unwrap();
 
-        put(&root, "services/vfsd", b"\x7fELF vfsd, rebuilt");
+        put(&root, "system/services/vfsd", b"\x7fELF vfsd, rebuilt");
         pack(&image, &esp, &root, &dir.join("data"));
         let error = format!("{:#}", esp_copies(&image).unwrap_err());
         assert!(
-            error.contains("entry /services/vfsd differs from its installed file /services/vfsd"),
+            error.contains(
+                "entry /system/services/vfsd differs from its installed file /system/services/vfsd"
+            ),
             "{error}"
         );
-        put(&root, "services/vfsd", b"\x7fELF vfsd");
+        put(&root, "system/services/vfsd", b"\x7fELF vfsd");
         put(&esp, "EFI/seraph/kernel", b"\x7fELF stale kernel");
         pack(&image, &esp, &root, &dir.join("data"));
         let error = format!("{:#}", esp_copies(&image).unwrap_err());
@@ -723,8 +728,8 @@ mod tests
         // The `signing` case's tampered recipe: a body byte that is no UTF-8.
         put(
             &root,
-            "config/svcmgr/services/timed.svc",
-            b"binary = /services/timed\n\xff\n",
+            "system/config/svcmgr/services/timed.svc",
+            b"binary = /system/services/timed\n\xff\n",
         );
         pack(&image, &esp, &root, &dir.join("data"));
         let work = dir.join("work");
@@ -747,21 +752,21 @@ mod tests
         contents(&image, Image::Services).unwrap();
         let error = format!("{:#}", contents(&image, Image::Default).unwrap_err());
         assert!(
-            error.contains("/tests/ktest, a test feature of the Kernel layer")
-                && error.contains("/config/bundle/ktest.list"),
+            error.contains("/system/tests/ktest, a test feature of the Kernel layer")
+                && error.contains("/system/config/bundle/ktest.list"),
             "{error}"
         );
         let error = format!("{:#}", contents(&image, Image::Kernel).unwrap_err());
         assert!(
-            error.contains("/services/vfsd") && error.contains("/data/notes/a.txt"),
+            error.contains("/system/services/vfsd") && error.contains("/data/notes/a.txt"),
             "{error}"
         );
 
         put(&root, "programs/shell", b"\x7fELF shell");
         put(
             &root,
-            "config/svcmgr/services/sessiond.svc",
-            b"binary = /services/sessiond\nargv = sessiond /programs/shell\n",
+            "system/config/svcmgr/services/sessiond.svc",
+            b"binary = /system/services/sessiond\nargv = sessiond /programs/shell\n",
         );
         pack(&image, &esp, &root, &data);
         contents(&image, Image::Harness).unwrap();
@@ -769,7 +774,7 @@ mod tests
         assert!(
             error.contains("/programs/shell, a system file of the Programs layer")
                 && error.contains(
-                    "/config/svcmgr/services/sessiond.svc, a system file of the Programs layer"
+                    "/system/config/svcmgr/services/sessiond.svc, a system file of the Programs layer"
                 ),
             "{error}"
         );
@@ -778,6 +783,45 @@ mod tests
         pack(&image, &esp, &root, &data);
         let error = format!("{:#}", contents(&image, Image::Harness).unwrap_err());
         assert!(error.contains("stray/file: no install row"), "{error}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Defect caught: a default image publishing a no-authority twin (`pwrmgr.deny`, which only
+    // a refusal test resolves) passing the check: a recipe whose `provides` names such a twin
+    // entry judged a system file.
+    #[test]
+    fn a_default_image_publishing_a_deny_twin_is_refused()
+    {
+        let dir = scratch("deny");
+        let (esp, root, image) = fixture(&dir);
+        let data = dir.join("data");
+        for test_feature in ["system/tests/ktest", "system/config/bundle/ktest.list"]
+        {
+            fs::remove_file(root.join(test_feature)).unwrap();
+        }
+        let recipe = "system/config/svcmgr/services/pwrmgr.svc";
+        put(
+            &root,
+            recipe,
+            b"binary = /system/services/pwrmgr\nprovides = pwrmgr.shutdown:auth\n",
+        );
+        pack(&image, &esp, &root, &data);
+        contents(&image, Image::Default).unwrap();
+
+        put(
+            &root,
+            recipe,
+            b"binary = /system/services/pwrmgr\nprovides = pwrmgr.shutdown:auth pwrmgr.deny:deny\n",
+        );
+        pack(&image, &esp, &root, &data);
+        contents(&image, Image::Harness).unwrap();
+        let error = format!("{:#}", contents(&image, Image::Default).unwrap_err());
+        assert!(
+            error.contains(
+                "/system/config/svcmgr/services/pwrmgr.svc, a test feature of the Services layer"
+            ),
+            "{error}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -803,14 +847,14 @@ mod tests
 
         put(
             &sysroot,
-            "config/bundle/ktest.list",
-            b"init /tests/ktest\n/services/vfsd\n",
+            "system/config/bundle/ktest.list",
+            b"init /system/tests/ktest\n/system/services/vfsd\n",
         );
         let index = write_indexed(
             &esp.join("EFI/seraph/bootstrap.bundle"),
             &[
                 ("init", b"\x7fELF ktest"),
-                ("/services/vfsd", b"\x7fELF vfsd"),
+                ("/system/services/vfsd", b"\x7fELF vfsd"),
             ],
         );
         put(&sysroot, &bundle::INDEX_NAME[1..], &index);
@@ -821,7 +865,9 @@ mod tests
             check_esp_copies(&volumes, Image::Kernel, &sysroot).unwrap_err()
         );
         assert!(
-            error.contains("names [\"/services/vfsd\"], which no install row places in the kernel"),
+            error.contains(
+                "names [\"/system/services/vfsd\"], which no install row places in the kernel"
+            ),
             "{error}"
         );
         let _ = fs::remove_dir_all(&dir);

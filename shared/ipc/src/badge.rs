@@ -327,6 +327,9 @@ const ENDPOINT_KINDS: &[&[KindRights]] = &[
         counted::<4, 4>(),
         counted::<5, 0>(),
         counted::<6, 4>(),
+        // The job root (design intent, #2133): listing and destroying the
+        // jobs below a job root.
+        counted::<7, 2>(),
     ],
     // procmgr's crash endpoint and a debugger's bindings: the process's own
     // binding, a thread's crash binding and a debugger's binding.

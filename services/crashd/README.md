@@ -44,7 +44,7 @@ process is held for the capture alone and the requester pays for the capture's p
 the core from the snapshot to `/crash` as it writes a crash core. A process that declared itself
 on the core path gets none.
 
-svcmgr starts crashd from `rootfs/config/svcmgr/services/crashd.svc`, which sets
+svcmgr starts crashd from `rootfs/system/config/svcmgr/services/crashd.svc`, which sets
 `debug_authority = yes`, `provides = crashd.core:grant`, which no shipped recipe seeds,
 `seed = logd.flush`, and
 `reserve = yes`, which creates it inside memmgr's system reserve

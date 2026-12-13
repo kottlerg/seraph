@@ -282,7 +282,7 @@ mod tests
             }
         };
         let contents = format!(
-            "binary = /services/x\nrestart = on_failure\ncritical = no\nnamespace = none\n{}{}",
+            "binary = /system/services/x\nrestart = on_failure\ncritical = no\nnamespace = none\n{}{}",
             line("provides", provides),
             line("seed", seed)
         );

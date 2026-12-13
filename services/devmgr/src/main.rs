@@ -641,7 +641,7 @@ struct RegistryState
     /// Jobs posted and not yet done. While it is not 0, a query whose
     /// answer a job could still change waits for it ([`Registry::lock_settled`]).
     unsettled: usize,
-    /// The `LOOKUP | READ | READDIR`-attenuated `/services/drivers/` subtree
+    /// The `LOOKUP | READ | READDIR`-attenuated `/system/services/drivers/` subtree
     /// cap svcmgr delivers with `SET_DRIVERS_DIR`; 0 until then. Kept once,
     /// so the drivers-directory pass it posts runs at most once per boot, and
     /// a driver not served by it replies `NO_DEVICE` thereafter (timed so

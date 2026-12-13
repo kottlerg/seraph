@@ -16,7 +16,7 @@ use std::process::Command;
 
 /// A service image a program may not start: svctest's shared service
 /// fixture, which, started with no mode, logs that and exits.
-const SERVICE_IMAGE: &str = "/tests/fixtures/service-modes";
+const SERVICE_IMAGE: &str = "/system/tests/fixtures/service-modes";
 
 /// Exit code: the start of [`SERVICE_IMAGE`] failed, but not as refused.
 const EXIT_OTHER_ERROR: i32 = 3;

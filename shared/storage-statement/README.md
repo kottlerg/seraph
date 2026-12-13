@@ -1,7 +1,7 @@
 # shared/storage-statement
 
-The storage statement: the format, parser and writer of `/config/vfsd/storage.conf`, the signed
-file by which a disk other than the boot disk takes a storage role
+The storage statement: the format, parser and writer of `/system/config/vfsd/storage.conf`, the
+signed file by which a disk other than the boot disk takes a storage role
 ([docs/storage.md](../../docs/storage.md#gpt-role-guid-discovery) § GPT Role-GUID Discovery).
 
 ---

@@ -6,7 +6,7 @@
 //! memmgr's eviction of cold demand-region chunks into its compressed store
 //! and their restore (services/memmgr/docs/memory-pool.md), end to end.
 //!
-//! A `swap-fixture` child of `/tests/svctest` registers an uncommitted demand
+//! A `swap-fixture` child of `/system/tests/svctest` registers an uncommitted demand
 //! region of twice memmgr's system reserve, and at least 8 MiB, which it
 //! fills with a word of each page's offset, repeated over the page, except for
 //! one chunk it never touches, so no fault backs its pages (one of them the
@@ -820,7 +820,7 @@ impl Fixture
     /// line it prints on.
     fn spawn(main_pages: u64, fill: Fill) -> Self
     {
-        let mut child = Command::new("/tests/svctest")
+        let mut child = Command::new("/system/tests/svctest")
             .arg(FIXTURE_ROLE)
             .arg(main_pages.to_string())
             .arg(fill.token())
@@ -1046,7 +1046,7 @@ fn procmgr_call(authority: u64, msg: &IpcMessage, what: &str) -> IpcMessage
 
 /// The name `LIST_PROCESSES` lists a child svctest spawns of itself under: the
 /// first string of its argv, which `Command` makes the program path.
-pub(super) const SVCTEST_CHILD_NAME: &[u8] = b"/tests/svctest";
+pub(super) const SVCTEST_CHILD_NAME: &[u8] = b"/system/tests/svctest";
 
 /// The badge of the child of svctest's own binary spawned since `before`, a
 /// [`listed_badges`] taken before the spawn: the one process

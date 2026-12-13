@@ -1,0 +1,21 @@
+# /system/config/svcmgr/tests/acpid.svc — acpid with acpid.deny, for test images.
+#
+# Recipe lives under /system/config/svcmgr/tests/, which svcmgr does NOT scan.
+# `cargo xtask mkdisk --svctest <set>` stages it over
+# /system/config/svcmgr/services/acpid.svc for every set, and the usertest
+# staging copies it there (docs/testing.md § Gating), so acpid.deny, a
+# no-authority twin (sentinel token 1) that the SLEEP/RESET/WAIT_EVENT gate
+# rejects, resolves for svctest's acpid power deny phase. The default image
+# holds the default recipe alone and publishes no such name.
+#
+# The same recipe as services/acpid.svc but for its `provides` line, which
+# adds `acpid.deny:deny`; services/acpid.svc documents every other line.
+# xtask's svctest_stage tests hold the recipe to the default but for that
+# line.
+binary    = /system/services/acpid
+priority  = 16
+restart   = on_failure
+critical  = no
+namespace = none
+provides  = acpid.power:auth acpid.deny:deny
+seed      = devmgr.acpi logd.flush

@@ -449,9 +449,9 @@ mod tests
     fn a_bundle_index_names_init_and_install_paths()
     {
         let names: [&[u8]; 4] = [
-            b"/config/boot/policy.conf",
-            b"/services/devmgr",
-            b"/services/drivers/virtio-blk",
+            b"/system/config/boot/policy.conf",
+            b"/system/services/devmgr",
+            b"/system/services/drivers/virtio-blk",
             b"init",
         ];
         let entries: Vec<Entry<'_>> = names.iter().map(|name| entry_of(name)).collect();
@@ -464,8 +464,8 @@ mod tests
         for (name, error) in [
             ("devmgr", IndexError::Name),
             ("services/devmgr", IndexError::Name),
-            ("/services/../devmgr", IndexError::Name),
-            ("/services/", IndexError::Name),
+            ("/system/services/../devmgr", IndexError::Name),
+            ("/system/services/", IndexError::Name),
             ("/", IndexError::Name),
             ("", IndexError::Name),
         ]

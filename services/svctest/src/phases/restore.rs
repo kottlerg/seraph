@@ -79,7 +79,7 @@ const PHASE: &str = "procmgr_restore";
 const CHILD_ROLE: &str = "restore-child";
 
 /// The binary the child runs, which a restore names.
-const BINARY: &str = "/tests/svctest";
+const BINARY: &str = "/system/tests/svctest";
 
 /// The heap value the child holds across its point.
 const HEAP_VALUE: u64 = 0x5e4a_9417_c0de_0001;
@@ -128,7 +128,7 @@ fn child_main() -> !
         {
             "thread" => joined_thread(),
             "detached" => detached_thread(),
-            "readdir" => held(std::fs::read_dir("/tests")),
+            "readdir" => held(std::fs::read_dir("/system/tests")),
             "verified" => held(verified()),
             "checkpoint" => held(grandchild_checkpoint()),
             "argv-env" => held(argv_env()),
@@ -496,7 +496,7 @@ fn refused_restores(authority: u64, badge: u64, checkpoint: &Checkpoint)
     );
     assert_eq!(
         refused(
-            "/tests/fixtures/programs/spawn-target",
+            "/system/tests/fixtures/programs/spawn-target",
             checkpoint.handle(),
             false
         ),

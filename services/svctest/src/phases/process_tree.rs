@@ -89,7 +89,7 @@ const POST_TIMEOUT_MS: u64 = 10_000;
 /// only guards against a post that should not exist.
 const QUIET_MS: u64 = 100;
 
-/// Exit reason of a `/tests/fixtures/programs/spawn-target` that runs to its end.
+/// Exit reason of a `/system/tests/fixtures/programs/spawn-target` that runs to its end.
 const SPAWN_TARGET_EXIT_REASON: u64 = 0;
 
 /// Call `target` with `msg` and return the reply.
@@ -183,9 +183,9 @@ impl Node
 
 /// Create a process with a raw `CREATE_FROM_FILE` sent on `on`: svctest's
 /// own procmgr cap, which makes a child of svctest, or the process handle of
-/// the process that is to be its parent. The process runs `/tests/fixtures/programs/spawn-target`,
-/// or `/tests/svctest <role>` when `role` is given; the create carries
-/// `flags` and a death relay on a fresh queue. Not started.
+/// the process that is to be its parent. The process runs
+/// `/system/tests/fixtures/programs/spawn-target`, or `/system/tests/svctest <role>` when `role` is
+/// given; the create carries `flags` and a death relay on a fresh queue. Not started.
 fn create(on: u64, role: Option<&str>, flags: u64, what: &str) -> Node
 {
     use std::os::seraph::process::ArgvEnvCap;
@@ -206,7 +206,7 @@ fn create(on: u64, role: Option<&str>, flags: u64, what: &str) -> Node
         }
         Some(role) =>
         {
-            let args = format!("/tests/svctest\0{role}\0");
+            let args = format!("/system/tests/svctest\0{role}\0");
             let argv_env = ArgvEnvCap::new(args.as_bytes(), 2, b"", 0)
                 .unwrap_or_else(|e| panic!("process_tree: argv/env cap of {what} ({e:?})"))
                 .expect("a nonempty argv builds a cap");
@@ -220,7 +220,7 @@ fn create(on: u64, role: Option<&str>, flags: u64, what: &str) -> Node
                     | procmgr_labels::CREATE_DEATH_RELAY
                     | flags,
                 &words,
-                "/tests/svctest",
+                "/system/tests/svctest",
                 &[file, argv_env.cap(), post_cap(relay)],
             );
             argv_env.settle(reply.as_ref().map_or(0, |r| r.label));
@@ -247,15 +247,18 @@ fn create(on: u64, role: Option<&str>, flags: u64, what: &str) -> Node
     }
 }
 
-/// The file cap and size of `/tests/svctest`.
+/// The file cap and size of `/system/tests/svctest`.
 fn svctest_file() -> (u64, u64)
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let root = std::os::seraph::root_dir_cap();
-    let (tests, _, _) = crate::ipc_util::ns::ns_lookup(root, b"tests", 0xFFFF, ipc_buf)
-        .expect("process_tree: ns_lookup /tests failed");
+    let (system, _, _) = crate::ipc_util::ns::ns_lookup(root, b"system", 0xFFFF, ipc_buf)
+        .expect("process_tree: ns_lookup /system failed");
+    let (tests, _, _) = crate::ipc_util::ns::ns_lookup(system, b"tests", 0xFFFF, ipc_buf)
+        .expect("process_tree: ns_lookup /system/tests failed");
+    let _ = syscall::cap_delete(system);
     let (file, _, size) = crate::ipc_util::ns::ns_lookup(tests, b"svctest", 0xFFFF, ipc_buf)
-        .expect("process_tree: ns_lookup /tests/svctest failed");
+        .expect("process_tree: ns_lookup /system/tests/svctest failed");
     let _ = syscall::cap_delete(tests);
     (file, size)
 }
@@ -388,7 +391,7 @@ pub fn subtree_destroy_phase(_: &Caps)
         ),
     };
     assert!(
-        name == b"/tests/svctest",
+        name == b"/system/tests/svctest",
         "process_tree: the root's child is listed as {:?}",
         String::from_utf8_lossy(&name)
     );
@@ -793,7 +796,7 @@ fn spawn_end_queue_child(mode: &str, queue: u64) -> std::process::Child
         .name("end_queue_server".into())
         .spawn(move || serve_end_queue_child(ep, queue, &server_ready))
         .expect("process_tree: end-queue server spawn failed");
-    let mut child = std::process::Command::new("/tests/svctest")
+    let mut child = std::process::Command::new("/system/tests/svctest")
         .arg(END_QUEUE_ROLE)
         .arg(mode)
         .namespace_cap(send)

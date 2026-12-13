@@ -27,21 +27,20 @@ mount in [storage.md](storage.md).
 
 ## Implementation Status
 
-Partly implemented. Implemented: every shipped object, the kernel (`/boot/kernel`) and the
-bootloader (`/boot/boot.efi`) included, is installed on the root filesystem at its install path,
-and every signed one is signed there once, with the set of roles it may be loaded in
-([signing.md](signing.md) § Signing); every pack composes the ESP from the installed files, so
-each object on it is its installed file byte for byte, and the composition copies files, signs
-nothing and reads no key; the bundle's entries are chosen by a list per harness in configuration
-(`/config/bundle/`), and every entry other than `init` is named by its install path; every pack
-checks, once it has composed the ESP, that each object on it equals its installed file, and
-the pack then checks the same of the image it wrote, its ESP against the installed files
-(§ The ESP); the
-bootloader refuses an entry without the boot-module role, or, under `/config/` (a platform table
-excepted), without the configuration role, and a bundle without the boot-time policy
-`/config/boot/policy.conf` ([signing.md](signing.md) § Configuration); the default bundle is the
-bootstrap closure, the consoles' drivers and the platform description tables loaded from the root
-filesystem (§ The Bootstrap Closure); the bundle is used during bootstrap alone, apart from the
+Partly implemented. Implemented: every shipped object, the kernel (`/system/kernel/kernel`) and the
+bootloader (`/system/kernel/boot.efi`) included, is installed on the root filesystem at its install
+path, and every signed one is signed there once, with the set of roles it may be loaded in
+([signing.md](signing.md) § Signing); every pack composes the ESP from the installed files, so each
+object on it is its installed file byte for byte, and the composition copies files, signs nothing
+and reads no key; the bundle's entries are chosen by a list per harness in configuration
+(`/system/config/bundle/`), and every entry other than `init` is named by its install path; every
+pack checks, once it has composed the ESP, that each object on it equals its installed file, and the
+pack then checks the same of the image it wrote, its ESP against the installed files (§ The ESP);
+the bootloader refuses an entry without the boot-module role, or, under `/system/config/` (a
+platform table excepted), without the configuration role, and a bundle without the boot-time policy
+`/system/config/boot/policy.conf` ([signing.md](signing.md) § Configuration); the default bundle is
+the bootstrap closure, the consoles' drivers and the platform description tables loaded from the
+root filesystem (§ The Bootstrap Closure); the bundle is used during bootstrap alone, apart from the
 IOMMU driver's image, which devmgr keeps for the driver's restart (§ Bootstrap-Only Boot Copies);
 the loss of the root filesystem's driver or of its disk is system death; and the ESP holds no
 secret.
@@ -49,15 +48,27 @@ secret.
 The policy-bearing configuration files are signed in the configuration role, and each is verified
 before its consumer parses it ([signing.md](signing.md) § Configuration).
 
+Design intent, not yet implemented: the key files of `\EFI\seraph\keys\` (§ Installed Copies,
+§ The ESP; #2124), and the bundle index a machine's local signer signs (§ Installed Copies; #1416).
+
 ---
 
 ## Installed Copies
 
 Every shipped object has one real copy: a file on the root filesystem at its install path. The
 kernel and the bootloader are included. An object that is signed is signed when it is built or
-packaged, never on the machine that runs it, so no signing key is ever needed on that machine.
-Every other copy of the object (on the ESP, in the bundle, in memory) is a byte copy of the
-installed file, made by a step that needs no key.
+packaged, never on the machine that runs it, so no signing key is ever needed on that machine
+(design intent: one exception below). Every other copy of the object (on the ESP, in the bundle, in
+memory) is a byte copy of the installed file, made by a step that needs no key.
+
+Two files are exceptions, both design intent. The bootloader's key files under
+`\EFI\seraph\keys\` are written on the machine by the bootloader, from the keys a trust request
+carries, and copy no installed file (§ The ESP; [signing.md](signing.md) § Trust Store, Key files;
+#2124). The bundle index of a machine whose bundle differs from the image's is signed on the
+machine, by its local signer in the boot-configuration role; the entries it names stay byte copies
+of installed files, the boot policy among them the image's ([signing.md](signing.md) §
+Configuration, Local signer; #1416). No object in a role of the project's release line is signed on
+the machine.
 
 The signature belongs to the object, not to the place it is copied to: an object has one
 identity, signed once, under its install path, with the set of roles it may be loaded in
@@ -75,26 +86,33 @@ fallback path), the kernel (`\EFI\seraph\kernel`), and the bootstrap bundle
 in configuration, and the bundle's signed index, which the compose appends. Beside them it holds
 only the bootloader's presence-only knobs, which carry no content ([bootstrap.md](bootstrap.md)),
 and, when one is staged, a trust request (`\EFI\seraph\trust-request`), which changes the trust
-store the bootloader keeps in firmware storage ([signing.md](signing.md) § Trust Store).
+store the bootloader keeps in firmware storage ([signing.md](signing.md) § Trust Store). Design
+intent (#2124): it holds too the bootloader's key files, `\EFI\seraph\keys\<pin>`, the keys of the
+roots the enrolled store pins, each named by the 128 lowercase hex digits of its pin, which the
+bootloader writes when it applies a request.
 
 Composing the ESP copies files. It never signs, needs no key, and writes nothing secret: every
 object on the ESP is signed and public, and the trust stores the bootloader verifies against are
 built into it or kept in firmware storage ([signing.md](signing.md) § Trust Store). The build
 composes the ESP this way, and so does any later recomposition on a running system. The list names
-only objects that carry the boot-module role, or, under `/config/` (a platform table excepted), the
-configuration role; the bootloader refuses an entry without it, so writing the list cannot make an
-object bootable that its signer did not permit.
+only objects that carry the boot-module role, or, under `/system/config/` (a platform table
+excepted), the configuration role; the bootloader refuses an entry without it, so writing the list
+cannot make an object bootable that its signer did not permit.
 
 An ESP whose objects all equal their installed files verifies as those files do. Composition checks
 that equality once it has written the ESP, and refuses an ESP it cannot establish it for: one whose
 object is missing, differs from its installed file or copies one that is not installed, whose bundle
 holds an entry its list does not name, its signed index apart, or lacks one it names, or that holds
 any other file than an empty presence-only knob in `\EFI\seraph\` or a trust request at
-`\EFI\seraph\trust-request`. Once it has written the disk image, the pack makes the same check of
-the image, its ESP against the installed files (those of its root partition, or the sysroot's for
-the kernel layer's image, whose root and data partitions hold no file), read back by xtask's FAT
-reader, after `fsck.fat -n` has checked every FAT volume of it, so a pack that wrote one side alone,
-or wrote a volume an independent reader refuses, fails
+`\EFI\seraph\trust-request`. Design intent (#2124): composition keeps the key files the bootloader
+wrote, and accepts a file under `\EFI\seraph\keys\` whose name is the 128 lowercase hex digits of a
+pin, whose length is 1,984 bytes and whose SHA-512 equals its name, and refuses any other file
+there. A key file is public, and the bootloader uses one only when its SHA-512 equals a pin the
+enrolled store holds, so a kept key file makes no key trusted. Once it has written the disk image,
+the pack makes the same check of the image, its ESP against the installed files (those of its root
+partition, or the sysroot's for the kernel layer's image, whose root and data partitions hold no
+file), read back by xtask's FAT reader, after `fsck.fat -n` has checked every FAT volume of it, so a
+pack that wrote one side alone, or wrote a volume an independent reader refuses, fails
 ([xtask/README.md](../xtask/README.md#the-image-check) § The image check).
 
 ---
@@ -106,9 +124,9 @@ loading from it, and nothing else. On the default boot that is:
 
 - `init`, which starts the bootstrap services, and the log-level configuration it reads before
   the root is mounted;
-- the boot-time policy, `/config/boot/policy.conf`, which every bundle carries: the bootloader
-  refuses a bundle without it ([signing.md](signing.md) § Configuration);
-- the bundle's signed index, `/config/boot/bundle.index`, which names every other entry: the
+- the boot-time policy, `/system/config/boot/policy.conf`, which every bundle carries: the
+  bootloader refuses a bundle without it ([signing.md](signing.md) § Configuration);
+- the bundle's signed index, `/system/config/boot/bundle.index`, which names every other entry: the
   bootloader refuses a bundle with an entry the index does not name, and exposes the index as no
   boot module ([signing.md](signing.md) § Which Stage Verifies What);
 - memmgr and procmgr, which init loads itself, and devmgr and vfsd, which it starts through
@@ -120,11 +138,11 @@ loading from it, and nothing else. On the default boot that is:
 
 A test harness in the `init` slot (ktest) is its own closure together with the boot-time policy
 every bundle carries. Anything else is loaded from the root filesystem once vfsd has mounted it: by
-svcmgr from its recipes, by devmgr from `/services/drivers/`, the serial and framebuffer drivers of
-the consoles included, by vfsd from `/services/fs/`. Each is verified before it is used: an image by
-procmgr as it creates the process, and a data file by procmgr at its reader's request, the platform
-description tables devmgr reads from `/config/devmgr/platform/` among them
-([driver-binding.md](driver-binding.md) § Platform Description Tables) and svcmgr's recipes and
+svcmgr from its recipes, by devmgr from `/system/services/drivers/`, the serial and framebuffer
+drivers of the consoles included, by vfsd from `/system/services/fs/`. Each is verified before it is
+used: an image by procmgr as it creates the process, and a data file by procmgr at its reader's
+request, the platform description tables devmgr reads from `/system/config/devmgr/platform/` among
+them ([driver-binding.md](driver-binding.md) § Platform Description Tables) and svcmgr's recipes and
 class files, in the configuration role ([signing.md](signing.md) § Configuration). An object outside
 the closure costs memory on every boot and is a second path by which the same object starts.
 
@@ -148,7 +166,7 @@ boot passes), and init donates the modules' sources to memmgr at its reap
 
 Every later start of an object, a restart of the IOMMU driver aside (below), is from its installed
 path, a further instance of a driver that also booted included: vfsd starts `fatfs` from the
-bundle for the root mount alone and from `/services/fs/fatfs` for every later mount
+bundle for the root mount alone and from `/system/services/fs/fatfs` for every later mount
 ([storage.md](storage.md) § First-mount structural
 constraint), and devmgr starts a driver from its bundle copy in its IOMMU and boot passes alone, and
 from the root filesystem in every later pass, a hot-added device's included
@@ -199,12 +217,16 @@ The model sets these constraints for work it does not design. Each is met by the
 - **Update.** Composition on the machine is the same copy-only step the build runs. Between an
   update of the root filesystem and the recomposition of the ESP the two can disagree, which the
   updater detects ([#683](https://github.com/kottlerg/seraph/issues/683)). The release key never
-  needs to be on a machine, since nothing is signed there
-  ([#1073](https://github.com/kottlerg/seraph/issues/1073)).
-- **Anti-rollback and enrolment.** A composed ESP is as old as the installed files it copies, so
-  the floor that refuses an older image is not state composition writes: the bootloader keeps it in
+  needs to be on a machine, since no object of a release-line role is signed there
+  ([#1073](https://github.com/kottlerg/seraph/issues/1073)); the local signer's keys sign the
+  machine's roles alone (design intent, [#1416](https://github.com/kottlerg/seraph/issues/1416)).
+- **Anti-rollback and enrolment.** A composed ESP is as old as the installed files it copies, so the
+  floor that refuses an older image is not state composition writes: the bootloader keeps it in
   firmware storage ([signing.md](signing.md) § Rollback Floor). Nor is a root enrolled without
-  rebuilding the bootloader ([#1074](https://github.com/kottlerg/seraph/issues/1074)).
+  rebuilding the bootloader ([#1074](https://github.com/kottlerg/seraph/issues/1074)). Nor, design
+  intent ([#2124](https://github.com/kottlerg/seraph/issues/2124)), is the boot chain's lock: it
+  lives in the enrolled store and the built-in store, never in a bundle entry an older signed bundle
+  could put back ([signing.md](signing.md) § Trust Store).
 
 ---
 

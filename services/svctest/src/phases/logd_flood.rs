@@ -439,7 +439,7 @@ fn stop_framebuffer(authority: u64) -> Option<(u64, Vec<u64>)>
 /// stdin, whose close tells it to stop flooding.
 fn spawn_flooding(role: &str) -> (Child, ChildStdin)
 {
-    let mut child = Command::new("/tests/svctest")
+    let mut child = Command::new("/system/tests/svctest")
         .arg(role)
         .stdin(Stdio::piped())
         .spawn()

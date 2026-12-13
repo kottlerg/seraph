@@ -41,7 +41,7 @@ architectures. It holds no logic a host test can reach apart from the `hwrng` co
 
 ## Bootstrap
 
-One round from svcmgr (recipe `rootfs/config/svcmgr/services/entropyd.svc`:
+One round from svcmgr (recipe `rootfs/system/config/svcmgr/services/entropyd.svc`:
 `seed = devmgr.class.hwrng`, `entropy_authority = yes`, no `provides`):
 
 | Slot | Cap |

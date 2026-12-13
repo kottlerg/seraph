@@ -267,7 +267,7 @@ fn create_msg(
 ///
 /// `path` is interpreted relative to svcmgr's own `root_dir_cap`
 /// (universal), so callers pass paths exactly
-/// as they appear in `.svc` files — e.g. `"/services/logd"`.
+/// as they appear in `.svc` files — e.g. `"/system/services/logd"`.
 ///
 /// `blobs` carries argv/env for the child. Both paths build them from
 /// the recipe: launch from the parsed `Definition`, restart from the

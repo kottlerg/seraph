@@ -6,17 +6,18 @@
 //! `release-scope`: the scope of a release review, read from git and `gh`.
 //!
 //! The `release-review` workflow (`.claude/workflows/release-review.js`) has
-//! no file or process access of its own: every fact reaches it through an
-//! agent's structured output. This command produces those facts, so no agent
-//! derives them, and cuts every list into pages of at most `--page-entries`
-//! entries, so no agent's output grows with the range. Each printed object
-//! carries an FNV-1a 64 digest of its own content, and the summary carries
-//! the digest of each whole list: the workflow recomputes them and refuses a
-//! scope that an agent truncated or altered (xtask/README.md
-//! § `cargo xtask release-scope` states the encoding).
+//! no file or process access of its own. Its one read of a file is the
+//! runtime's `workflow({scriptPath})`, which runs another script file and
+//! returns the value that script returns. This command produces the scope's
+//! facts, so no agent derives them, and writes them as such a data script, so
+//! no agent reproduces them either: the agent the workflow asks returns only
+//! the file's path. The scope carries an FNV-1a 64 digest of its own fields
+//! and of each of its lists, which the workflow recomputes before it trusts
+//! the file (xtask/README.md § `cargo xtask release-scope` states the
+//! encoding).
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::error::{Context, Result, bail};
@@ -112,39 +113,6 @@ pub(super) struct Issue
 {
     pub(super) number: u64,
     pub(super) title: String,
-}
-
-/// The three paged lists.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum List
-{
-    Files,
-    Units,
-    Issues,
-}
-
-impl List
-{
-    fn name(self) -> &'static str
-    {
-        match self
-        {
-            List::Files => "files",
-            List::Units => "units",
-            List::Issues => "issues",
-        }
-    }
-}
-
-/// A unit's slice on one page: the files from `offset` on, `files.len()` of
-/// them. A unit whose file list does not fit the room a page has left
-/// continues on the next page.
-#[derive(Debug, PartialEq, Eq)]
-struct UnitChunk<'a>
-{
-    unit: &'a Unit,
-    offset: usize,
-    files: &'a [String],
 }
 
 /// The review kind of a range path: `rules` under `.claude/` or `.github/`,
@@ -275,76 +243,6 @@ fn numstat(out: &str) -> Result<Vec<(String, u64)>>
     Ok(entries)
 }
 
-// ── Paging ────────────────────────────────────────────────────────────────────
-
-/// Cut the units into pages of at most `per_page` entries, a file of a unit
-/// being one entry and a unit with no file one. A unit's file list is split
-/// where a page fills, so no page exceeds the bound however many files one
-/// unit has.
-fn unit_pages(units: &[Unit], per_page: usize) -> Vec<Vec<UnitChunk<'_>>>
-{
-    let per_page = per_page.max(1);
-    let mut pages = Vec::new();
-    let mut current: Vec<UnitChunk<'_>> = Vec::new();
-    let mut room = per_page;
-    for unit in units
-    {
-        if unit.files.is_empty()
-        {
-            if room == 0
-            {
-                pages.push(std::mem::take(&mut current));
-                room = per_page;
-            }
-            current.push(UnitChunk {
-                unit,
-                offset: 0,
-                files: &unit.files,
-            });
-            room = room.saturating_sub(1);
-            continue;
-        }
-        let mut rest: &[String] = &unit.files;
-        let mut offset: usize = 0;
-        while !rest.is_empty()
-        {
-            if room == 0
-            {
-                pages.push(std::mem::take(&mut current));
-                room = per_page;
-            }
-            let (files, tail) = rest
-                .split_at_checked(room.min(rest.len()))
-                .unwrap_or((rest, &[]));
-            current.push(UnitChunk {
-                unit,
-                offset,
-                files,
-            });
-            offset = offset.saturating_add(files.len());
-            room = room.saturating_sub(files.len());
-            rest = tail;
-        }
-    }
-    if !current.is_empty()
-    {
-        pages.push(current);
-    }
-    pages
-}
-
-/// The number of pages of `count` entries at `per_page` a page.
-fn page_count(count: usize, per_page: usize) -> usize
-{
-    count.div_ceil(per_page.max(1))
-}
-
-/// The entries the units occupy: one per file, one per unit with no file.
-fn unit_entries(units: &[Unit]) -> usize
-{
-    units.iter().map(|u| u.files.len().max(1)).sum()
-}
-
 // ── Encoding ──────────────────────────────────────────────────────────────────
 
 fn file_fields(d: &mut Digest, f: &RangeFile)
@@ -367,30 +265,16 @@ fn unit_fields(d: &mut Digest, u: &Unit)
     }
 }
 
-fn chunk_fields(d: &mut Digest, c: &UnitChunk<'_>)
-{
-    d.field(&c.unit.sha)
-        .field(&c.unit.pr.to_string())
-        .field(&c.unit.title)
-        .field(&c.unit.files.len().to_string())
-        .field(&c.offset.to_string())
-        .field(&c.files.len().to_string());
-    for f in c.files
-    {
-        d.field(f);
-    }
-}
-
-pub(super) fn issue_fields(d: &mut Digest, i: &Issue)
+fn issue_fields(d: &mut Digest, i: &Issue)
 {
     d.field(&i.number.to_string()).field(&i.title);
 }
 
 /// The digest of a whole list: its name, then each entry's fields.
-fn list_digest<T>(list: List, items: &[T], fields: fn(&mut Digest, &T)) -> String
+fn list_digest<T>(name: &str, items: &[T], fields: fn(&mut Digest, &T)) -> String
 {
     let mut d = Digest::new();
-    d.field(list.name());
+    d.field(name);
     for item in items
     {
         fields(&mut d, item);
@@ -401,7 +285,7 @@ fn list_digest<T>(list: List, items: &[T], fields: fn(&mut Digest, &T)) -> Strin
 /// The digest of the whole open-Issue list.
 pub(super) fn issues_digest(issues: &[Issue]) -> String
 {
-    list_digest(List::Issues, issues, issue_fields)
+    list_digest("issues", issues, issue_fields)
 }
 
 fn file_json(f: &RangeFile) -> Value
@@ -409,16 +293,9 @@ fn file_json(f: &RangeFile) -> Value
     json!({ "path": f.path, "changed": f.changed, "at_head": f.at_head, "kind": f.kind })
 }
 
-fn chunk_json(c: &UnitChunk<'_>) -> Value
+fn unit_json(u: &Unit) -> Value
 {
-    json!({
-        "sha": c.unit.sha,
-        "pr": c.unit.pr,
-        "title": c.unit.title,
-        "file_count": c.unit.files.len(),
-        "offset": c.offset,
-        "files": c.files,
-    })
+    json!({ "sha": u.sha, "pr": u.pr, "title": u.title, "files": u.files })
 }
 
 fn issue_json(i: &Issue) -> Value
@@ -430,6 +307,9 @@ fn issue_json(i: &Issue) -> Value
 /// versions, and the open milestones.
 struct Scope
 {
+    /// `--from` as the command was given it, which the workflow compares with
+    /// the tag it was called for.
+    from: String,
     head: String,
     from_sha: String,
     repo_root: String,
@@ -445,118 +325,32 @@ struct Scope
 
 impl Scope
 {
-    /// The page header's fields, digested before its entries.
-    fn page_digest(&self, list: List, page: usize, pages: usize, per_page: usize) -> Digest
+    /// The scope as the data script returns it: every field, each list's
+    /// count and digest, the three lists whole, and the digest of the fields
+    /// in the order xtask/README.md states.
+    fn data(&self) -> Value
     {
-        let mut d = Digest::new();
-        d.field(list.name())
-            .field(&self.head)
-            .field(&self.from_sha)
-            .field(&page.to_string())
-            .field(&pages.to_string())
-            .field(&per_page.to_string());
-        d
-    }
-
-    /// One page of one list, 1-based, with its digest.
-    fn page(&self, list: List, page: usize, per_page: usize) -> Result<Value>
-    {
-        let (items, pages, digest) = match list
-        {
-            List::Files =>
-            {
-                let chunks: Vec<&[RangeFile]> = self.files.chunks(per_page).collect();
-                let slice = page_slice(&chunks, list, page)?;
-                let mut d = self.page_digest(list, page, chunks.len(), per_page);
-                for f in *slice
-                {
-                    file_fields(&mut d, f);
-                }
-                (
-                    slice.iter().map(file_json).collect::<Vec<_>>(),
-                    chunks.len(),
-                    d.hex(),
-                )
-            }
-            List::Units =>
-            {
-                let chunks = unit_pages(&self.units, per_page);
-                let slice = page_slice(&chunks, list, page)?;
-                let mut d = self.page_digest(list, page, chunks.len(), per_page);
-                for c in slice
-                {
-                    chunk_fields(&mut d, c);
-                }
-                (
-                    slice.iter().map(chunk_json).collect(),
-                    chunks.len(),
-                    d.hex(),
-                )
-            }
-            List::Issues =>
-            {
-                let chunks: Vec<&[Issue]> = self.issues.chunks(per_page).collect();
-                let slice = page_slice(&chunks, list, page)?;
-                let mut d = self.page_digest(list, page, chunks.len(), per_page);
-                for i in *slice
-                {
-                    issue_fields(&mut d, i);
-                }
-                (
-                    slice.iter().map(issue_json).collect(),
-                    chunks.len(),
-                    d.hex(),
-                )
-            }
-        };
-        Ok(json!({
-            "list": list.name(),
-            "head": self.head,
-            "from_sha": self.from_sha,
-            "page": page,
-            "pages": pages,
-            "page_entries": per_page,
-            "items": items,
-            "digest": digest,
-        }))
-    }
-
-    /// The summary: everything but the lists, each list's count, page count
-    /// and digest, and the digest of these fields.
-    fn summary(&self, per_page: usize) -> Value
-    {
-        let files = (
-            self.files.len(),
-            page_count(self.files.len(), per_page),
-            list_digest(List::Files, &self.files, file_fields),
-        );
-        let entries = unit_entries(&self.units);
-        let units = (
-            self.units.len(),
-            page_count(entries, per_page),
-            list_digest(List::Units, &self.units, unit_fields),
-        );
-        let issues = (
-            self.issues.len(),
-            page_count(self.issues.len(), per_page),
-            issues_digest(&self.issues),
-        );
+        let files_digest = list_digest("files", &self.files, file_fields);
+        let units_digest = list_digest("units", &self.units, unit_fields);
+        let issues = issues_digest(&self.issues);
         let unit_file_entries: usize = self.units.iter().map(|u| u.files.len()).sum();
         let mut d = Digest::new();
         d.field("summary")
+            .field(&self.from)
             .field(&self.head)
             .field(&self.from_sha)
             .field(&self.repo_root)
             .field(&self.tree_at_head.to_string())
             .field(&self.from_ancestor.to_string())
             .field(&self.version_at_head)
-            .field(&self.version_at_from)
-            .field(&per_page.to_string());
-        for (count, pages, digest) in [&files, &units, &issues]
+            .field(&self.version_at_from);
+        for (count, digest) in [
+            (self.files.len(), &files_digest),
+            (self.units.len(), &units_digest),
+            (self.issues.len(), &issues),
+        ]
         {
-            d.field(&count.to_string())
-                .field(&pages.to_string())
-                .field(digest);
+            d.field(&count.to_string()).field(digest);
         }
         d.field(&unit_file_entries.to_string())
             .field(&self.milestones.len().to_string());
@@ -565,6 +359,7 @@ impl Scope
             d.field(m);
         }
         json!({
+            "from": self.from,
             "head": self.head,
             "from_sha": self.from_sha,
             "repo_root": self.repo_root,
@@ -572,54 +367,176 @@ impl Scope
             "from_ancestor": self.from_ancestor,
             "version_at_head": self.version_at_head,
             "version_at_from": self.version_at_from,
-            "page_entries": per_page,
-            "range_file_count": files.0,
-            "range_file_pages": files.1,
-            "range_files_digest": files.2,
-            "unit_count": units.0,
-            "unit_pages": units.1,
-            "units_digest": units.2,
-            "open_issue_count": issues.0,
-            "open_issue_pages": issues.1,
-            "open_issues_digest": issues.2,
+            "range_file_count": self.files.len(),
+            "range_files_digest": files_digest,
+            "unit_count": self.units.len(),
+            "units_digest": units_digest,
+            "open_issue_count": self.issues.len(),
+            "open_issues_digest": issues,
             "unit_file_entries": unit_file_entries,
             "milestones": self.milestones,
             "digest": d.hex(),
+            "range_files": self.files.iter().map(file_json).collect::<Vec<_>>(),
+            "units": self.units.iter().map(unit_json).collect::<Vec<_>>(),
+            "open_issues": self.issues.iter().map(issue_json).collect::<Vec<_>>(),
         })
     }
 }
 
-/// Page `page` (1-based) of `pages`, or an error naming the valid range.
-fn page_slice<T>(pages: &[T], list: List, page: usize) -> Result<&T>
+// ── The data scripts ──────────────────────────────────────────────────────────
+
+/// The most bytes the workflow runtime reads from one script file: it refuses
+/// a larger one.
+const SCRIPT_LIMIT: usize = 524_288;
+
+/// The most bytes a part's text takes as a JSON string literal, so a part's
+/// whole file, its frame included, stays under `SCRIPT_LIMIT`.
+const PART_LITERAL_BYTES: usize = 480_000;
+
+/// The text of a workflow data script: `export const meta`, a pure literal as
+/// the runtime requires, then `return (<value as JSON>)`. JSON is a subset of
+/// JavaScript, so `workflow({scriptPath})` returns `value` unchanged. `name`
+/// is this crate's constant, written between single quotes.
+fn data_script(name: &str, value: &Value) -> String
 {
-    page.checked_sub(1)
-        .and_then(|i| pages.get(i))
-        .with_context(|| {
-            format!(
-                "{} has {} page(s); page {page} does not exist",
-                list.name(),
-                pages.len()
-            )
-        })
+    format!(
+        "export const meta = {{ name: '{name}', description: 'Scope data for a workflow' }}\n\n\
+         return ({value})\n"
+    )
 }
 
-/// `--page <list>:<n>`.
-fn parse_page(spec: &str) -> Result<(List, usize)>
+/// The most bytes `c` can take inside a JSON string literal: a quote or a
+/// backslash is escaped to two, an ASCII control character to six, and any
+/// other character outside ASCII is counted as two `\u` escapes.
+fn literal_cost(c: char) -> usize
 {
-    let (name, number) = spec
-        .split_once(':')
-        .with_context(|| format!("--page takes <list>:<n>, not {spec}"))?;
-    let list = match name
+    match c
     {
-        "files" => List::Files,
-        "units" => List::Units,
-        "issues" => List::Issues,
-        _ => bail!("--page names files, units, or issues, not {name}"),
-    };
-    let page = number
-        .parse()
-        .with_context(|| format!("--page takes a page number, not {number}"))?;
-    Ok((list, page))
+        '"' | '\\' => 2,
+        c if c.is_ascii_control() => 6,
+        c if c.is_ascii() => 1,
+        _ => 12,
+    }
+}
+
+/// Cut `text` into pieces, at character boundaries, each of which takes at
+/// most `bound` bytes as a JSON string literal (its two quotes included).
+fn pieces(text: &str, bound: usize) -> Vec<&str>
+{
+    let mut out = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty()
+    {
+        let mut size: usize = 2;
+        let mut end = rest.len();
+        for (i, c) in rest.char_indices()
+        {
+            size = size.saturating_add(literal_cost(c));
+            if size > bound && i > 0
+            {
+                end = i;
+                break;
+            }
+        }
+        let (piece, tail) = rest.split_at_checked(end).unwrap_or((rest, ""));
+        out.push(piece);
+        rest = tail;
+    }
+    out
+}
+
+/// Write `text` to `path` beside it and rename it onto `path`, so a reader
+/// never sees part of it; refuse a text over `SCRIPT_LIMIT`.
+fn write_whole(path: &Path, text: &str) -> Result<()>
+{
+    if text.len() > SCRIPT_LIMIT
+    {
+        bail!(
+            "{} would hold {} bytes, over the workflow runtime's {SCRIPT_LIMIT}",
+            path.display(),
+            text.len()
+        );
+    }
+    let mut partial = path.as_os_str().to_owned();
+    partial.push(format!(".{}.partial", std::process::id()));
+    let partial = PathBuf::from(partial);
+    std::fs::write(&partial, text).with_context(|| format!("writing {}", partial.display()))?;
+    std::fs::rename(&partial, path)
+        .with_context(|| format!("renaming {} to {}", partial.display(), path.display()))
+}
+
+/// Write `data`, the scope whose `digest` field names it, as workflow data
+/// scripts under `<root>/<dir>`, and return what the command prints: the
+/// index's path, the digest, and the part count. Each part
+/// `scope-<digest>.<k>.js` (1-based) returns `{ part, text }`, and the parts'
+/// texts joined in order are `data` as JSON; the index `scope-<digest>.js`
+/// returns `{ digest, parts }` and is written last, so it names only parts
+/// already whole. Every file stays under `SCRIPT_LIMIT`, however large the
+/// scope. The files of every other scope in the directory are then removed.
+pub(super) fn write_scope(root: &Path, dir: &str, name: &str, data: &Value) -> Result<Value>
+{
+    let digest = data
+        .get("digest")
+        .and_then(Value::as_str)
+        .context("the scope has no digest")?;
+    let dir = root.join(dir);
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let text = data.to_string();
+    let parts = pieces(&text, PART_LITERAL_BYTES);
+    for (k, piece) in (1usize..).zip(&parts)
+    {
+        let part = json!({ "part": k, "text": *piece });
+        write_whole(
+            &dir.join(format!("scope-{digest}.{k}.js")),
+            &data_script(name, &part),
+        )?;
+    }
+    let index = dir.join(format!("scope-{digest}.js"));
+    write_whole(
+        &index,
+        &data_script(name, &json!({ "digest": digest, "parts": parts.len() })),
+    )?;
+    remove_other_scopes(&dir, digest)?;
+    Ok(json!({
+        "path": index.display().to_string(),
+        "digest": digest,
+        "parts": parts.len(),
+    }))
+}
+
+/// The digest a scope file `scope-<digest>.js` or `scope-<digest>.<k>.js` is
+/// named by; `None` for any other name, a partial write's among them.
+fn scope_file_digest(name: &str) -> Option<&str>
+{
+    let rest = name.strip_prefix("scope-")?;
+    let (digest, tail) = rest.split_at_checked(16)?;
+    let part = tail.strip_prefix('.')?.strip_suffix("js")?;
+    let part_ok = part.is_empty()
+        || part
+            .strip_suffix('.')
+            .is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()));
+    (digest.bytes().all(|b| b.is_ascii_hexdigit()) && part_ok).then_some(digest)
+}
+
+/// Remove every scope file in `dir` that another digest names, so the
+/// directory holds only the scope just written and an index an earlier call
+/// left cannot be returned in place of this call's.
+fn remove_other_scopes(dir: &Path, digest: &str) -> Result<()>
+{
+    for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))?
+    {
+        let entry = entry.with_context(|| format!("reading {}", dir.display()))?;
+        let name = entry.file_name();
+        if name
+            .to_str()
+            .and_then(scope_file_digest)
+            .is_some_and(|d| d != digest)
+        {
+            std::fs::remove_file(entry.path())
+                .with_context(|| format!("removing {}", entry.path().display()))?;
+        }
+    }
+    Ok(())
 }
 
 // ── Reading the scope ─────────────────────────────────────────────────────────
@@ -742,7 +659,7 @@ pub(super) fn read_issues(root: &Path) -> Result<Vec<Issue>>
     Ok(issues)
 }
 
-fn read_scope(root: &Path, from: &str, head: &str, list: Option<List>) -> Result<Scope>
+fn read_scope(root: &Path, from: &str, head: &str) -> Result<Scope>
 {
     let head = commit(root, head)?;
     let from_sha = commit(root, from)?;
@@ -754,9 +671,8 @@ fn read_scope(root: &Path, from: &str, head: &str, list: Option<List>) -> Result
         .status()
         .context("failed to launch git merge-base")?
         .success();
-    let summary = list.is_none();
-    let wants = |l: List| summary || list == Some(l);
     Ok(Scope {
+        from: from.to_owned(),
         repo_root: git(root, &["rev-parse", "--show-toplevel"])?
             .trim()
             .to_owned(),
@@ -764,55 +680,29 @@ fn read_scope(root: &Path, from: &str, head: &str, list: Option<List>) -> Result
         from_ancestor,
         version_at_head: version_at(root, &head)?,
         version_at_from: version_at(root, &from_sha)?,
-        milestones: if summary
-        {
-            gh::open_milestones(root)?
-        }
-        else
-        {
-            Vec::new()
-        },
-        files: if wants(List::Files)
-        {
-            read_files(root, &from_sha, &head)?
-        }
-        else
-        {
-            Vec::new()
-        },
-        units: if wants(List::Units)
-        {
-            read_units(root, &from_sha, &head)?
-        }
-        else
-        {
-            Vec::new()
-        },
-        issues: if wants(List::Issues)
-        {
-            read_issues(root)?
-        }
-        else
-        {
-            Vec::new()
-        },
+        milestones: gh::open_milestones(root)?,
+        files: read_files(root, &from_sha, &head)?,
+        units: read_units(root, &from_sha, &head)?,
+        issues: read_issues(root)?,
         head,
         from_sha,
     })
 }
 
+/// Where the command writes its data scripts, under the repository root.
+const DATA_DIR: &str = "target/xtask/release-scope";
+
 /// Entry point for `cargo xtask release-scope`.
 pub fn run(ctx: &BuildContext, args: &ReleaseScopeArgs) -> Result<()>
 {
-    let per_page = usize::try_from(args.page_entries).context("--page-entries is too large")?;
-    let page = args.page.as_deref().map(parse_page).transpose()?;
-    let scope = read_scope(&ctx.root, &args.from, &args.head, page.map(|(l, _)| l))?;
-    let out = match page
-    {
-        Some((list, n)) => scope.page(list, n, per_page)?,
-        None => scope.summary(per_page),
-    };
-    println!("{}", out.to_string_pretty());
+    let scope = read_scope(&ctx.root, &args.from, &args.head)?;
+    let printed = write_scope(
+        Path::new(&scope.repo_root),
+        DATA_DIR,
+        "release-scope-data",
+        &scope.data(),
+    )?;
+    println!("{}", printed.to_string_pretty());
     Ok(())
 }
 
@@ -849,64 +739,6 @@ mod tests
         let mut b = Digest::new();
         b.field("a").field("bc");
         assert_ne!(a.hex(), b.hex());
-    }
-
-    #[test]
-    fn a_large_unit_is_split_across_pages_without_exceeding_the_bound()
-    {
-        let units = vec![unit("a", 3), unit("b", 7), unit("c", 0), unit("d", 2)];
-        let pages = unit_pages(&units, 4);
-        for page in &pages
-        {
-            let entries: usize = page.iter().map(|c| c.files.len().max(1)).sum();
-            assert!(entries <= 4, "a page holds {entries} entries");
-        }
-        assert_eq!(pages.len(), page_count(unit_entries(&units), 4));
-        // Joining the chunks in order restores every unit, its files in
-        // order, and each chunk's offset is the files already seen.
-        let mut joined: Vec<(String, Vec<String>)> = Vec::new();
-        for c in pages.iter().flatten()
-        {
-            match joined.last_mut()
-            {
-                Some((sha, files)) if *sha == c.unit.sha && c.offset > 0 =>
-                {
-                    assert_eq!(c.offset, files.len());
-                    files.extend_from_slice(c.files);
-                }
-                _ =>
-                {
-                    assert_eq!(c.offset, 0);
-                    joined.push((c.unit.sha.clone(), c.files.to_vec()));
-                }
-            }
-        }
-        let expected: Vec<(String, Vec<String>)> = units
-            .iter()
-            .map(|u| (u.sha.clone(), u.files.clone()))
-            .collect();
-        assert_eq!(joined, expected);
-    }
-
-    #[test]
-    fn units_that_fill_a_page_exactly_open_no_empty_page()
-    {
-        let units = vec![unit("a", 2), unit("b", 2)];
-        let pages = unit_pages(&units, 2);
-        assert_eq!(pages.len(), 2);
-        assert!(pages.iter().all(|p| p.len() == 1));
-        assert_eq!(unit_pages(&[], 2).len(), 0);
-    }
-
-    #[test]
-    fn a_unit_with_no_file_takes_one_entry()
-    {
-        let units = vec![unit("a", 1), unit("b", 0), unit("c", 1)];
-        let pages = unit_pages(&units, 2);
-        assert_eq!(pages.len(), 2);
-        assert_eq!(pages[0][1].unit.sha, "b");
-        assert_eq!(pages[0][1].files.len(), 0);
-        assert_eq!(unit_entries(&units), 3);
     }
 
     #[test]
@@ -978,19 +810,10 @@ mod tests
         numstat("x\t1\tsrc/a.rs\0").unwrap_err();
     }
 
-    #[test]
-    fn a_page_is_named_by_list_and_number()
-    {
-        assert_eq!(parse_page("units:3").unwrap(), (List::Units, 3));
-        assert_eq!(parse_page("issues:1").unwrap(), (List::Issues, 1));
-        parse_page("units").unwrap_err();
-        parse_page("commits:1").unwrap_err();
-        parse_page("files:x").unwrap_err();
-    }
-
     fn scope() -> Scope
     {
         Scope {
+            from: "v0.1.2".to_owned(),
             head: "h".repeat(40),
             from_sha: "f".repeat(40),
             repo_root: "/repo".to_owned(),
@@ -1015,33 +838,170 @@ mod tests
         }
     }
 
+    // Defect caught: a list or a field the digest does not cover, so a stale
+    // or altered scope file passes the workflow's check.
     #[test]
-    fn a_page_outside_the_list_is_refused()
+    fn the_scope_digest_covers_every_list()
     {
-        let s = scope();
-        s.page(List::Files, 0, 2).unwrap_err();
-        s.page(List::Files, 4, 2).unwrap_err();
-        let last = s.page(List::Files, 3, 2).unwrap();
-        assert_eq!(last["items"].as_array().unwrap().len(), 1);
-        assert_eq!(last["pages"], 3);
+        let base = scope().data();
+        assert_eq!(base["range_file_count"], 5);
+        assert_eq!(base["unit_count"], 2);
+        assert_eq!(base["unit_file_entries"], 3);
+        assert_eq!(base["open_issue_count"], 1);
+        assert_eq!(
+            base["units"][0]["files"],
+            json!(["a/f0.rs", "a/f1.rs", "a/f2.rs"])
+        );
+        let mut s = scope();
+        s.units[0].files[1] = "a/other.rs".to_owned();
+        let unit_changed = s.data();
+        assert_ne!(unit_changed["units_digest"], base["units_digest"]);
+        assert_ne!(unit_changed["digest"], base["digest"]);
+        let mut s = scope();
+        s.issues[0].title = "u".to_owned();
+        assert_ne!(s.data()["digest"], base["digest"]);
+        let mut s = scope();
+        s.files[4].changed = 9;
+        assert_ne!(s.data()["digest"], base["digest"]);
     }
 
-    #[test]
-    fn the_summary_counts_each_list_in_the_pages_it_prints()
+    /// The value a data script `name` returns.
+    fn returned(text: &str, name: &str) -> Value
     {
-        let s = scope();
-        let summary = s.summary(2);
-        assert_eq!(summary["range_file_count"], 5);
-        assert_eq!(summary["range_file_pages"], 3);
-        assert_eq!(summary["unit_count"], 2);
-        assert_eq!(summary["unit_file_entries"], 3);
-        assert_eq!(summary["unit_pages"], 2);
-        assert_eq!(summary["open_issue_pages"], 1);
-        let pages = summary["unit_pages"].as_u64().unwrap();
-        for n in 1..=pages
+        let frame = format!(
+            "export const meta = {{ name: '{name}', description: 'Scope data for a workflow' }}\n\n\
+             return ("
+        );
+        let body = text
+            .strip_prefix(frame.as_str())
+            .and_then(|rest| rest.strip_suffix(")\n"))
+            .expect("the data script's frame");
+        json::parse(body).unwrap()
+    }
+
+    // Defect caught: a piece over its bound, a piece split inside a character,
+    // or pieces that do not rejoin into the text.
+    #[test]
+    fn pieces_stay_within_their_bound_and_rejoin()
+    {
+        let text = "ab\"c\\dé→😀".repeat(50);
+        for bound in [3, 7, 40, 1000]
         {
-            s.page(List::Units, usize::try_from(n).unwrap(), 2).unwrap();
+            let parts = pieces(&text, bound);
+            assert_eq!(parts.concat(), text);
+            for p in &parts
+            {
+                let cost: usize = 2 + p.chars().map(literal_cost).sum::<usize>();
+                assert!(cost <= bound || p.chars().count() == 1, "{p:?} at {bound}");
+                assert!(json!(*p).to_string().len() <= cost);
+            }
         }
-        s.page(List::Units, 3, 2).unwrap_err();
+        assert_eq!(pieces("", 10), Vec::<&str>::new());
+    }
+
+    // Defect caught: a scope too large for one script file (the runtime refuses
+    // a file over its limit), parts that do not rejoin into the scope, an index
+    // that names the wrong parts, or a file left half-written.
+    #[test]
+    fn a_large_scope_is_written_as_parts_under_the_limit()
+    {
+        let mut s = scope();
+        s.files = (0..6000)
+            .map(|i| RangeFile {
+                path: format!("core/kernel/src/a/deeply/nested/path/for/file_{i}.rs"),
+                changed: i,
+                at_head: i % 2 == 0,
+                kind: "code",
+            })
+            .collect();
+        s.issues[0].title = "quote ' \" backslash \\ é→   😀 </script>".to_owned();
+        let data = s.data();
+        let root =
+            std::env::temp_dir().join(format!("seraph-release-scope-{}", std::process::id()));
+        let printed = write_scope(&root, "out", "release-scope-data", &data).unwrap();
+        let digest = data["digest"].as_str().unwrap();
+        let dir = root.join("out");
+        assert_eq!(
+            printed["path"],
+            json!(dir.join(format!("scope-{digest}.js")).display().to_string())
+        );
+        let index = returned(
+            &std::fs::read_to_string(dir.join(format!("scope-{digest}.js"))).unwrap(),
+            "release-scope-data",
+        );
+        assert_eq!(index["digest"], json!(digest));
+        let parts = index["parts"].as_u64().unwrap();
+        assert!(parts > 1, "{parts} part(s)");
+        assert_eq!(printed["parts"], json!(parts));
+        let mut joined = String::new();
+        for k in 1..=parts
+        {
+            let text = std::fs::read_to_string(dir.join(format!("scope-{digest}.{k}.js"))).unwrap();
+            assert!(
+                text.len() <= SCRIPT_LIMIT,
+                "part {k} holds {} bytes",
+                text.len()
+            );
+            let part = returned(&text, "release-scope-data");
+            assert_eq!(part["part"], json!(k));
+            joined.push_str(part["text"].as_str().unwrap());
+        }
+        assert_eq!(json::parse(&joined).unwrap(), data);
+        let files = std::fs::read_dir(&dir).unwrap().count();
+        assert_eq!(
+            files,
+            usize::try_from(parts).unwrap() + 1,
+            "a file other than the scope's"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    // Defect caught: an index an earlier call left beside this call's, which
+    // an agent could return in place of the one just written.
+    #[test]
+    fn writing_a_scope_removes_every_other_scope()
+    {
+        let root =
+            std::env::temp_dir().join(format!("seraph-release-scope-old-{}", std::process::id()));
+        let dir = root.join("out");
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in [
+            "scope-00000000000000aa.js",
+            "scope-00000000000000aa.1.js",
+            "scope-00000000000000aa.12.js",
+            "scope-00000000000000aa.js.77.partial",
+            "notes.txt",
+        ]
+        {
+            std::fs::write(dir.join(name), "old").unwrap();
+        }
+        let data = scope().data();
+        let digest = data["digest"].as_str().unwrap().to_owned();
+        write_scope(&root, "out", "release-scope-data", &data).unwrap();
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "notes.txt".to_owned(),
+                "scope-00000000000000aa.js.77.partial".to_owned(),
+                format!("scope-{digest}.1.js"),
+                format!("scope-{digest}.js"),
+            ]
+        );
+        assert_eq!(
+            scope_file_digest("scope-0123456789abcdef.js"),
+            Some("0123456789abcdef")
+        );
+        assert_eq!(
+            scope_file_digest("scope-0123456789abcdef.3.js"),
+            Some("0123456789abcdef")
+        );
+        assert_eq!(scope_file_digest("scope-0123456789abcdef..js"), None);
+        assert_eq!(scope_file_digest("scope-0123456789abcdeg.js"), None);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

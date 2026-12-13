@@ -22,7 +22,7 @@ use crate::bootstrap::Caps;
 use crate::runner::Phase;
 
 /// The install path of the program most create requests here name.
-pub(crate) const SPAWN_TARGET_PATH: &str = "/tests/fixtures/programs/spawn-target";
+pub(crate) const SPAWN_TARGET_PATH: &str = "/system/tests/fixtures/programs/spawn-target";
 
 /// `head` followed by `rest`: the data words of a create request before its
 /// name block.
@@ -194,7 +194,7 @@ pub fn logd_death_forward_phase(caps: &Caps)
     let mut status = None;
     for children in 1..=LOGD_RECLAIM_CHILDREN
     {
-        let exited = std::process::Command::new("/tests/svctest")
+        let exited = std::process::Command::new("/system/tests/svctest")
             .arg(LOGD_RECLAIM_ROLE)
             .status()
             .expect("logd_death_forward: spawn failed");
@@ -804,7 +804,7 @@ const GROWTH_CHILDREN: usize = process_table::death_queues::FIRST_POOL_OBSERVERS
 /// Hold [`GROWTH_CHILDREN`] children alive at once, so procmgr's death
 /// binds outgrow its first death queue's pool, then let each exit and check
 /// its clean exit and procmgr's `QUERY_PROCESS` answer (`EXITED`, reason 0).
-/// Each child is `/tests/fixtures/programs/stdiotest`, blocked on its piped stdin until the
+/// Each child is `/system/tests/fixtures/programs/stdiotest`, blocked on its piped stdin until the
 /// phase writes a line to it. A procmgr whose pool did not grow refuses the
 /// spawns past it. The phase cannot observe which queue a bind landed on, so
 /// it tests growth only while [`GROWTH_CHILDREN`] follows procmgr's pool.
@@ -816,7 +816,7 @@ pub fn death_queue_growth_phase(_: &Caps)
     let mut children = Vec::with_capacity(GROWTH_CHILDREN);
     for i in 0..GROWTH_CHILDREN
     {
-        let child = Command::new("/tests/fixtures/programs/stdiotest")
+        let child = Command::new("/system/tests/fixtures/programs/stdiotest")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -913,15 +913,15 @@ pub fn spawn_phase(_: &Caps)
 {
     use std::process::Command;
 
-    let mut child = Command::new("/tests/fixtures/programs/spawn-target")
+    let mut child = Command::new("/system/tests/fixtures/programs/spawn-target")
         .arg("one")
         .arg("two")
         .env("SPAWNED_BY", "svctest")
         .spawn()
-        .expect("spawn /tests/fixtures/programs/spawn-target failed");
+        .expect("spawn /system/tests/fixtures/programs/spawn-target failed");
 
     let id = child.process_handle();
-    std::os::seraph::log!("spawned /tests/fixtures/programs/spawn-target handle={id}");
+    std::os::seraph::log!("spawned /system/tests/fixtures/programs/spawn-target handle={id}");
 
     {
         let ipc_buf = std::os::seraph::current_ipc_buf();
@@ -959,7 +959,7 @@ pub fn spawn_phase(_: &Caps)
     std::os::seraph::log!("spawn: child exited: {status}");
     assert!(
         status.success(),
-        "child /tests/fixtures/programs/spawn-target did not exit cleanly: {status}"
+        "child /system/tests/fixtures/programs/spawn-target did not exit cleanly: {status}"
     );
 
     let again = child.try_wait().expect("try_wait after wait failed");
@@ -999,7 +999,7 @@ pub fn command_cwd_inherit_phase(_: &Caps)
 {
     use std::process::Command;
 
-    let mut child = Command::new("/tests/svctest")
+    let mut child = Command::new("/system/tests/svctest")
         .arg("cwd-child")
         .current_dir("/data")
         .spawn()
@@ -1017,7 +1017,7 @@ pub fn command_cwd_missing_phase(_: &Caps)
 {
     use std::process::Command;
 
-    let err = Command::new("/tests/svctest")
+    let err = Command::new("/system/tests/svctest")
         .arg("cwd-child")
         .current_dir("/this/does/not/exist")
         .spawn()
@@ -1042,7 +1042,7 @@ pub fn command_invalid_elf_loop_phase(_: &Caps)
         let _ = err;
     }
 
-    let mut child = Command::new("/tests/fixtures/programs/spawn-target")
+    let mut child = Command::new("/system/tests/fixtures/programs/spawn-target")
         .spawn()
         .expect("legitimate spawn after invalid-ELF loop failed");
     let status = child
@@ -1058,7 +1058,7 @@ pub fn command_invalid_elf_loop_phase(_: &Caps)
 /// Fixture the blob cells spawn: svctest itself, re-entered through
 /// [`reentry_main`] as [`BLOBS_LARGE_ROLE`] so the child can check what
 /// reached it. Its path is argv[0] on the wire.
-const BLOB_FIXTURE: &str = "/tests/svctest";
+const BLOB_FIXTURE: &str = "/system/tests/svctest";
 /// argv[1] of the large-blob cell's child; dispatches to
 /// `blobs_large_child_main`.
 const BLOBS_LARGE_ROLE: &str = "blobs-large-child";
@@ -1199,7 +1199,7 @@ pub fn command_from_spawned_thread_phase(_: &Caps)
     let spawner = std::thread::Builder::new()
         .name("command_spawner".into())
         .spawn(|| {
-            let output = Command::new("/tests/fixtures/programs/spawn-target")
+            let output = Command::new("/system/tests/fixtures/programs/spawn-target")
                 .output()
                 .expect("Command::output from a spawned thread failed");
             assert!(
@@ -1212,7 +1212,7 @@ pub fn command_from_spawned_thread_phase(_: &Caps)
                 "spawn-target spawned from a thread produced no stdout"
             );
 
-            let mut child = Command::new("/tests/svctest")
+            let mut child = Command::new("/system/tests/svctest")
                 .arg(PARK_ROLE)
                 .spawn()
                 .expect("spawning the park child to kill failed");
@@ -1234,7 +1234,7 @@ pub fn command_from_spawned_thread_phase(_: &Caps)
                 "Child::kill from a spawned thread left the child in state {state} (reason {reason:#x})"
             );
 
-            let unwaited = Command::new("/tests/svctest")
+            let unwaited = Command::new("/system/tests/svctest")
                 .arg(PARK_ROLE)
                 .spawn()
                 .expect("spawning the park child to drop failed");
@@ -1285,7 +1285,7 @@ pub fn stdio_file_unsupported_phase(_: &Caps)
     use std::process::{Command, Stdio};
 
     let file = File::open("/data/test.txt").expect("open /data/test.txt for stdio probe");
-    let err = Command::new("/tests/fixtures/programs/spawn-target")
+    let err = Command::new("/system/tests/fixtures/programs/spawn-target")
         .stdout(Stdio::from(file))
         .spawn()
         .expect_err("Stdio::from(File) must surface as Unsupported on seraph");
@@ -1314,15 +1314,15 @@ const STALLED_FILE_SIZE: u64 = 4096;
 /// (services/procmgr/README.md § Concurrency). A thread of svctest serves an endpoint whose SEND
 /// cap is the file cap of a `CREATE_FROM_FILE` another thread makes, and holds procmgr's first
 /// call, the `FS_SESSION` of the read's session, unanswered. While it is held,
-/// [`CONCURRENT_SPAWNERS`] threads each spawn `/tests/fixtures/programs/spawn-target`
+/// [`CONCURRENT_SPAWNERS`] threads each spawn `/system/tests/fixtures/programs/spawn-target`
 /// [`SPAWNS_PER_THREAD`] times, at once, and every child must exit cleanly. The server never
 /// answers, and the stalled create must fail with `IO_ERROR` once procmgr's bound on the call
 /// passes (`FILE_CAP_CALL_TIMEOUT_MS`, services/procmgr/docs/ipc-interface.md § Label 13). A second
 /// stalled create runs beside it: its file server answers `FS_SESSION` and `FS_OPEN`, lends the
-/// first page of `/tests/fixtures/programs/spawn-target` through `FS_READ_MEMORY`, then leaves the
-/// read of the second page unanswered, and that create must also fail with `IO_ERROR` under the
-/// same bound. After the stall a closer thread answers procmgr's `FS_CLOSE`, so the close does not
-/// wait out a second bound.
+/// first page of `/system/tests/fixtures/programs/spawn-target` through `FS_READ_MEMORY`, then
+/// leaves the read of the second page unanswered, and that create must also fail with `IO_ERROR`
+/// under the same bound. After the stall a closer thread answers procmgr's `FS_CLOSE`, so the close
+/// does not wait out a second bound.
 pub fn procmgr_concurrent_spawn_phase(_: &Caps)
 {
     use ipc::{procmgr_errors, procmgr_labels};
@@ -1432,8 +1432,8 @@ pub fn procmgr_concurrent_spawn_phase(_: &Caps)
 }
 
 /// The second stalled create of [`procmgr_concurrent_spawn_phase`]: a file
-/// server that lends procmgr the first page of `/tests/fixtures/programs/spawn-target` and then
-/// leaves the read of the second unanswered.
+/// server that lends procmgr the first page of `/system/tests/fixtures/programs/spawn-target` and
+/// then leaves the read of the second unanswered.
 struct ReadStall
 {
     endpoint: u64,
@@ -1460,7 +1460,7 @@ fn first_page_of(data: &[u8]) -> (u64, u64, usize)
     let first_page = usize::try_from(syscall_abi::PAGE_SIZE).expect("a page size fits a usize");
     assert!(
         first_page < data.len(),
-        "procmgr_concurrent_spawn: /tests/fixtures/programs/spawn-target fits one page"
+        "procmgr_concurrent_spawn: /system/tests/fixtures/programs/spawn-target fits one page"
     );
     let (page, region) = super::memmgr::try_request_contiguous(1)
         .unwrap_or_else(|label| panic!("REQUEST_MEMORY_CAPS status {label:#x}"));
@@ -1524,8 +1524,8 @@ impl ReadStall
         use ipc::{IpcMessage, procmgr_labels};
         use std::sync::mpsc;
 
-        let data = std::fs::read("/tests/fixtures/programs/spawn-target").expect(
-            "procmgr_concurrent_spawn: reading /tests/fixtures/programs/spawn-target failed",
+        let data = std::fs::read("/system/tests/fixtures/programs/spawn-target").expect(
+            "procmgr_concurrent_spawn: reading /system/tests/fixtures/programs/spawn-target failed",
         );
         let len = data.len() as u64;
         let (page, region, first_page) = first_page_of(&data);
@@ -1791,14 +1791,19 @@ fn debug_authority_refused(procmgr: u64)
     );
 }
 
-/// Look up `/tests/fixtures/programs` and return its directory cap. Each hop's intermediate cap
-/// is deleted once the next is held.
+/// Look up `/system/tests/fixtures/programs` and return its directory cap. Each hop's intermediate
+/// cap is deleted once the next is held.
 pub(crate) fn fixture_programs_dir() -> u64
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let mut dir = std::os::seraph::root_dir_cap();
     let mut held = false;
-    for name in [&b"tests"[..], &b"fixtures"[..], &b"programs"[..]]
+    for name in [
+        &b"system"[..],
+        &b"tests"[..],
+        &b"fixtures"[..],
+        &b"programs"[..],
+    ]
     {
         let (next, _, _) = crate::ipc_util::ns::ns_lookup(dir, name, 0xFFFF, ipc_buf)
             .unwrap_or_else(|e| {
@@ -1820,7 +1825,7 @@ pub(crate) fn fixture_programs_dir() -> u64
 /// A program narrows what its creator may start: as a program, which may
 /// start programs only (docs/signing.md § Signature Policy in procmgr), the
 /// `narrow` mode of the shared program fixture starts the service image
-/// `/tests/fixtures/service-modes` and is refused `PermissionDenied`. It reports
+/// `/system/tests/fixtures/service-modes` and is refused `PermissionDenied`. It reports
 /// the outcome on its stdout and by its exit status.
 ///
 /// Defect guarded: a program starting an image in a role its creator's
@@ -1848,14 +1853,14 @@ fn procmgr_program_narrowing_phase(_caps: &Caps)
     );
 }
 
-/// Look up `/tests/fixtures/programs/spawn-target` and return `(file_cap, size)`.
+/// Look up `/system/tests/fixtures/programs/spawn-target` and return `(file_cap, size)`.
 pub(crate) fn spawn_target_file() -> (u64, u64)
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let programs = fixture_programs_dir();
     let (file, _, size) =
         crate::ipc_util::ns::ns_lookup(programs, b"spawn-target", 0xFFFF, ipc_buf)
-            .expect("ns_lookup /tests/fixtures/programs/spawn-target failed");
+            .expect("ns_lookup /system/tests/fixtures/programs/spawn-target failed");
     let _ = syscall::cap_delete(programs);
     (file, size)
 }
@@ -1961,7 +1966,7 @@ pub fn procmgr_refusals_phase(_: &Caps)
     bind_death_observer_cells();
     argv_env_refusals();
 
-    let status = std::process::Command::new("/tests/fixtures/programs/spawn-target")
+    let status = std::process::Command::new("/system/tests/fixtures/programs/spawn-target")
         .status()
         .expect("spawn after the refused requests failed");
     assert!(
@@ -1969,7 +1974,7 @@ pub fn procmgr_refusals_phase(_: &Caps)
         "spawn-target after the refused requests exited {status}"
     );
 
-    let status = std::process::Command::new("/tests/svctest")
+    let status = std::process::Command::new("/system/tests/svctest")
         .arg(UNDELIVERABLE_ROLE)
         .status()
         .expect("spawning the undeliverable-reply child failed");
@@ -2004,7 +2009,7 @@ fn argv_env_refusals()
 
     let procmgr = startup_info().procmgr_endpoint;
     let label = procmgr_labels::CREATE_FROM_FILE | procmgr_labels::CREATE_ARGV_ENV;
-    let blob = b"/tests/fixtures/programs/spawn-target\0";
+    let blob = b"/system/tests/fixtures/programs/spawn-target\0";
     let len = blob.len() as u64;
     let page = syscall_abi::PAGE_SIZE;
     let cells: [(&str, [u64; 4]); 3] = [
@@ -2102,7 +2107,7 @@ fn create_process_argv_env_refusals()
 
     let procmgr = startup_info().procmgr_endpoint;
     let label = procmgr_labels::CREATE_PROCESS | procmgr_labels::CREATE_ARGV_ENV;
-    let blob = b"/tests/fixtures/programs/spawn-target\0";
+    let blob = b"/system/tests/fixtures/programs/spawn-target\0";
     let len = blob.len() as u64;
     let page = syscall_abi::PAGE_SIZE;
     let cells: [(&str, [u64; 4]); 2] = [
@@ -2173,7 +2178,7 @@ impl HeldSpawnTarget
     }
 }
 
-/// Create `/tests/fixtures/programs/spawn-target` through raw `CREATE_FROM_FILE` with
+/// Create `/system/tests/fixtures/programs/spawn-target` through raw `CREATE_FROM_FILE` with
 /// `CREATE_DMA_HOLD` and return its reply caps, the release token among them.
 fn create_held_spawn_target() -> HeldSpawnTarget
 {
@@ -2471,14 +2476,15 @@ fn run_created_child(reply: &ipc::IpcMessage)
 
 /// A module procmgr creates from is verified before it is parsed, under the
 /// creator-supplied name and length (`services/procmgr/docs/ipc-interface.md`
-/// § Label 1). svctest holds no boot module, so it copies `/tests/fixtures/programs/spawn-target`
-/// into a contiguous memmgr grant and creates from map-only derivations of it.
+/// § Label 1). svctest holds no boot module, so it copies
+/// `/system/tests/fixtures/programs/spawn-target` into a contiguous memmgr grant and creates from
+/// map-only derivations of it.
 pub fn create_process_verifies_module_phase(_: &Caps)
 {
     use ipc::procmgr_errors;
 
     let image = std::fs::read(SPAWN_TARGET_PATH)
-        .expect("reading /tests/fixtures/programs/spawn-target failed");
+        .expect("reading /system/tests/fixtures/programs/spawn-target failed");
     let len = image.len() as u64;
     // One byte past the image too, so the overlong request below fails on
     // the object's trailer, not on the grant's end.
@@ -2503,7 +2509,11 @@ pub fn create_process_verifies_module_phase(_: &Caps)
 
     // Defect guarded: a module is accepted under a name other than the one it
     // was signed under.
-    let reply = create_process_of_grant(grant, len, Some("/tests/fixtures/programs/spawn-targer"));
+    let reply = create_process_of_grant(
+        grant,
+        len,
+        Some("/system/tests/fixtures/programs/spawn-targer"),
+    );
     assert_refused(
         &reply,
         procmgr_errors::SIGNATURE_REFUSED,
@@ -2555,8 +2565,8 @@ pub fn create_process_verifies_module_phase(_: &Caps)
     std::os::seraph::log!("create_process_verifies_module: {pages} pages verified");
 }
 
-/// procmgr refuses a `CREATE_FROM_FILE` of `/tests/fixtures/programs/spawn-target` under another
-/// name with `SIGNATURE_REFUSED` and creates no child.
+/// procmgr refuses a `CREATE_FROM_FILE` of `/system/tests/fixtures/programs/spawn-target` under
+/// another name with `SIGNATURE_REFUSED` and creates no child.
 pub fn create_from_file_refuses_wrong_name_phase(_: &Caps)
 {
     use ipc::{procmgr_errors, procmgr_labels};
@@ -2568,7 +2578,7 @@ pub fn create_from_file_refuses_wrong_name_phase(_: &Caps)
         startup_info().procmgr_endpoint,
         procmgr_labels::CREATE_FROM_FILE,
         &[size],
-        "/tests/fixtures/programs/spawn-targer",
+        "/system/tests/fixtures/programs/spawn-targer",
         &[file],
     )
     .expect("raw CREATE_FROM_FILE call failed");
@@ -2788,7 +2798,12 @@ fn undeliverable_reply_child_main() -> !
             .unwrap_or_else(|_| std::process::exit(UNDELIVERABLE_LOOKUP_FAILED))
     };
     let mut programs = std::os::seraph::root_dir_cap();
-    for name in [&b"tests"[..], &b"fixtures"[..], &b"programs"[..]]
+    for name in [
+        &b"system"[..],
+        &b"tests"[..],
+        &b"fixtures"[..],
+        &b"programs"[..],
+    ]
     {
         let next = lookup(programs, name).0;
         if programs != std::os::seraph::root_dir_cap()

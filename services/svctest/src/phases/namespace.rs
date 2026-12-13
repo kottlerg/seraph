@@ -117,17 +117,22 @@ fn fixtures_child_main() -> !
     }
 }
 
-/// Walk `root` -> `tests` -> `fixtures` -> `programs` one `NS_LOOKUP` per component, asking
-/// `last_rights` of the final hop and full rights of the others, deleting each intermediate cap.
-/// The result must be a directory.
+/// Walk `root` -> `system` -> `tests` -> `fixtures` -> `programs` one `NS_LOOKUP` per component,
+/// asking `last_rights` of the final hop and full rights of the others, deleting each intermediate
+/// cap. The result must be a directory.
 fn walk_fixture_programs(root: u64, last_rights: u64, ipc_buf: *mut u64) -> u64
 {
     let mut dir = root;
-    for (i, name) in [&b"tests"[..], &b"fixtures"[..], &b"programs"[..]]
-        .into_iter()
-        .enumerate()
+    for (i, name) in [
+        &b"system"[..],
+        &b"tests"[..],
+        &b"fixtures"[..],
+        &b"programs"[..],
+    ]
+    .into_iter()
+    .enumerate()
     {
-        let rights = if i == 2 { last_rights } else { 0xFFFF };
+        let rights = if i == 3 { last_rights } else { 0xFFFF };
         let cap = match ns_lookup(dir, name, rights, ipc_buf)
         {
             Ok((cap, kind, _size)) =>
@@ -157,7 +162,7 @@ fn walk_fixture_programs(root: u64, last_rights: u64, ipc_buf: *mut u64) -> u64
 #[expect(
     clippy::too_many_lines,
     reason = "one sequence of namespace-protocol checks (lookup, stat, readdir, case-insensitive \
-              lookup, not-found, rights denial) that share the `/tests/fixtures/programs` cap the \
+              lookup, not-found, rights denial) that share the `/system/tests/fixtures/programs` cap the \
               first walk returns until the phase's final delete"
 )]
 pub fn ns_phase(caps: &Caps)
@@ -174,13 +179,16 @@ pub fn ns_phase(caps: &Caps)
     let ipc_buf = std::os::seraph::current_ipc_buf();
 
     let programs_cap = walk_fixture_programs(root_fs, 0xFFFF, ipc_buf);
-    std::os::seraph::log!("ns: NS_LOOKUP /tests/fixtures/programs ok");
+    std::os::seraph::log!("ns: NS_LOOKUP /system/tests/fixtures/programs ok");
 
-    let (size, _mtime, kind) =
-        ns_stat(programs_cap, ipc_buf).expect("NS_STAT on /tests/fixtures/programs must succeed");
-    assert_eq!(kind, 1, "/tests/fixtures/programs stat: kind must be Dir");
+    let (size, _mtime, kind) = ns_stat(programs_cap, ipc_buf)
+        .expect("NS_STAT on /system/tests/fixtures/programs must succeed");
+    assert_eq!(
+        kind, 1,
+        "/system/tests/fixtures/programs stat: kind must be Dir"
+    );
     let _ = size;
-    std::os::seraph::log!("ns: NS_STAT /tests/fixtures/programs ok");
+    std::os::seraph::log!("ns: NS_STAT /system/tests/fixtures/programs ok");
 
     let mut readdir_names: Vec<Vec<u8>> = Vec::new();
     for idx in 0..32u64
@@ -198,7 +206,7 @@ pub fn ns_phase(caps: &Caps)
             Ok(None) => break,
             Err(code) =>
             {
-                panic!("NS_READDIR(/tests/fixtures/programs, {idx}) failed: code={code}")
+                panic!("NS_READDIR(/system/tests/fixtures/programs, {idx}) failed: code={code}")
             }
         }
     }
@@ -211,7 +219,7 @@ pub fn ns_phase(caps: &Caps)
     {
         assert!(
             readdir_names.iter().any(|n| n.as_slice() == expected),
-            "NS_READDIR did not surface {:?} verbatim under /tests/fixtures/programs \
+            "NS_READDIR did not surface {:?} verbatim under /system/tests/fixtures/programs \
              (LFN-canonical regression — saw {:?})",
             core::str::from_utf8(expected).unwrap(),
             readdir_names
@@ -221,7 +229,7 @@ pub fn ns_phase(caps: &Caps)
         );
     }
     std::os::seraph::log!(
-        "ns: NS_READDIR /tests/fixtures/programs saw lowercase LFN-canonical names"
+        "ns: NS_READDIR /system/tests/fixtures/programs saw lowercase LFN-canonical names"
     );
 
     let spawn_target_cap = match ns_lookup(programs_cap, b"SPAWN-TARGET", 0xFFFF, ipc_buf)
@@ -230,18 +238,20 @@ pub fn ns_phase(caps: &Caps)
         {
             assert_eq!(
                 kind, 0,
-                "expected /tests/fixtures/programs/SPAWN-TARGET to be a file (kind=0)"
+                "expected /system/tests/fixtures/programs/SPAWN-TARGET to be a file (kind=0)"
             );
             cap
         }
         Err(code) =>
         {
-            panic!("NS_LOOKUP(/tests/fixtures/programs, \"SPAWN-TARGET\") failed: code={code}")
+            panic!(
+                "NS_LOOKUP(/system/tests/fixtures/programs, \"SPAWN-TARGET\") failed: code={code}"
+            )
         }
     };
     let _ = ns_stat(spawn_target_cap, ipc_buf).expect("NS_STAT on SPAWN-TARGET must succeed");
     let _ = syscall::cap_delete(spawn_target_cap);
-    std::os::seraph::log!("ns: NS_LOOKUP /tests/fixtures/programs/SPAWN-TARGET ok");
+    std::os::seraph::log!("ns: NS_LOOKUP /system/tests/fixtures/programs/SPAWN-TARGET ok");
 
     match ns_lookup(root_fs, b"nonexistent_xyz", 0xFFFF, ipc_buf)
     {
@@ -343,7 +353,7 @@ fn system_root_readdir_index_bound(system_root_cap: u64, ipc_buf: *mut u64)
             Err(code) => panic!("NS_READDIR(system_root, {idx}) failed: code={code}"),
         }
     }
-    for expected in [&b"esp"[..], &b"config"[..]]
+    for expected in [&b"esp"[..], &b"system"[..]]
     {
         assert!(
             names.iter().any(|n| n.as_slice() == expected),
@@ -393,32 +403,38 @@ pub fn ns_mount_boundary_phase(_: &Caps)
 
     // Transparent root-fs delegation: paths that are not shadowed by a
     // mount on the synthetic root must resolve through the root fs.
-    // /config lives on the root partition and reaches
-    // `/config/svcmgr/services/logd.svc` through delegation (the only mount
+    // /system/config lives on the root partition and reaches
+    // `/system/config/svcmgr/services/logd.svc` through delegation (the only mount
     // on the synthetic root is /esp).
-    let (config_cap, kind, _size) = ns_lookup(system_root_cap, b"config", 0xFFFF, ipc_buf)
-        .expect("ns_mount_boundary: NS_LOOKUP(system_root, \"config\") failed");
+    let (system_cap, kind, _size) = ns_lookup(system_root_cap, b"system", 0xFFFF, ipc_buf)
+        .expect("ns_mount_boundary: NS_LOOKUP(system_root, \"system\") failed");
     assert_eq!(
         kind, 1,
-        "ns_mount_boundary: /config must be Dir (transparent root delegation regression?)"
+        "ns_mount_boundary: /system must be Dir (transparent root delegation regression?)"
     );
-    std::os::seraph::log!("ns_mount_boundary: NS_LOOKUP /config ok");
+    let (config_cap, kind, _size) = ns_lookup(system_cap, b"config", 0xFFFF, ipc_buf)
+        .expect("ns_mount_boundary: NS_LOOKUP(system, \"config\") failed");
+    assert_eq!(kind, 1, "ns_mount_boundary: /system/config must be Dir");
+    std::os::seraph::log!("ns_mount_boundary: NS_LOOKUP /system/config ok");
 
     let (svcmgr_cap, kind, _size) = ns_lookup(config_cap, b"svcmgr", 0xFFFF, ipc_buf)
         .expect("ns_mount_boundary: NS_LOOKUP(config, \"svcmgr\") failed");
-    assert_eq!(kind, 1, "ns_mount_boundary: /config/svcmgr must be Dir");
+    assert_eq!(
+        kind, 1,
+        "ns_mount_boundary: /system/config/svcmgr must be Dir"
+    );
     let (services_cap, kind, _size) = ns_lookup(svcmgr_cap, b"services", 0xFFFF, ipc_buf)
         .expect("ns_mount_boundary: NS_LOOKUP(svcmgr, \"services\") failed");
     assert_eq!(
         kind, 1,
-        "ns_mount_boundary: /config/svcmgr/services must be Dir"
+        "ns_mount_boundary: /system/config/svcmgr/services must be Dir"
     );
 
     let (file_cap, kind, size_hint) = ns_lookup(services_cap, b"logd.svc", 0xFFFF, ipc_buf)
         .expect("ns_mount_boundary: NS_LOOKUP(services, \"logd.svc\") failed");
     assert_eq!(
         kind, 0,
-        "ns_mount_boundary: /config/svcmgr/services/logd.svc must be File"
+        "ns_mount_boundary: /system/config/svcmgr/services/logd.svc must be File"
     );
     std::os::seraph::log!(
         "ns_mount_boundary: NS_LOOKUP logd.svc ok, size_hint={}",
@@ -434,6 +450,7 @@ pub fn ns_mount_boundary_phase(_: &Caps)
     let _ = syscall::cap_delete(services_cap);
     let _ = syscall::cap_delete(svcmgr_cap);
     let _ = syscall::cap_delete(config_cap);
+    let _ = syscall::cap_delete(system_cap);
 }
 
 pub fn ns_multi_component_phase(_: &Caps)
@@ -503,38 +520,46 @@ fn multi_component_lookups(system_root_cap: u64, ipc_buf: *mut u64)
     let _ = syscall::cap_delete(esp_cap);
     std::os::seraph::log!("ns_multi_component: NS_LOOKUP esp/EFI stops at the mount ok");
 
-    // `services` is the root fs's: vfsd forwards the whole path, which the
+    // `system` is the root fs's: vfsd forwards the whole path, which the
     // root fs walks in the one call.
-    let (fs_cap, kind, consumed) = ns_lookup_path(system_root_cap, b"services/fs", 0xFFFF, ipc_buf)
-        .expect("ns_multi_component: NS_LOOKUP(/, services/fs) failed");
+    let (fs_cap, kind, consumed) =
+        ns_lookup_path(system_root_cap, b"system/services/fs", 0xFFFF, ipc_buf)
+            .expect("ns_multi_component: NS_LOOKUP(/, system/services/fs) failed");
     assert_eq!(
         (kind, consumed),
-        (dir, 2),
-        "ns_multi_component: services/fs must resolve in one request"
+        (dir, 3),
+        "ns_multi_component: system/services/fs must resolve in one request"
     );
     let _ = syscall::cap_delete(fs_cap);
 
-    let missing = ns_lookup_path(system_root_cap, b"services/no_such/x", 0xFFFF, ipc_buf);
+    let missing = ns_lookup_path(
+        system_root_cap,
+        b"system/services/no_such/x",
+        0xFFFF,
+        ipc_buf,
+    );
     assert_eq!(
         missing.err(),
-        Some((NsError::NotFound.as_label(), 1)),
-        "ns_multi_component: services/no_such/x must fail at component 1"
+        Some((NsError::NotFound.as_label(), 2)),
+        "ns_multi_component: system/services/no_such/x must fail at component 2"
     );
     std::os::seraph::log!("ns_multi_component: NS_LOOKUP through the root-fs forward ok");
 
     let before = std::os::seraph::fs::ns_lookup_calls();
-    let meta = std::fs::metadata("/services/fs/fatfs")
-        .expect("ns_multi_component: std::fs::metadata(/services/fs/fatfs) failed");
+    let meta = std::fs::metadata("/system/services/fs/fatfs")
+        .expect("ns_multi_component: std::fs::metadata(/system/services/fs/fatfs) failed");
     let calls = std::os::seraph::fs::ns_lookup_calls().wrapping_sub(before);
     assert!(
         meta.is_file(),
-        "ns_multi_component: /services/fs/fatfs must be a file"
+        "ns_multi_component: /system/services/fs/fatfs must be a file"
     );
     assert_eq!(
         calls, 1,
-        "ns_multi_component: std's walk of /services/fs/fatfs must make one NS_LOOKUP"
+        "ns_multi_component: std's walk of /system/services/fs/fatfs must make one NS_LOOKUP"
     );
-    std::os::seraph::log!("ns_multi_component: std walks /services/fs/fatfs in one NS_LOOKUP ok");
+    std::os::seraph::log!(
+        "ns_multi_component: std walks /system/services/fs/fatfs in one NS_LOOKUP ok"
+    );
 }
 
 pub fn ns_sandbox_phase(_: &Caps)
@@ -558,12 +583,12 @@ pub fn ns_sandbox_phase(_: &Caps)
         Err(code) => panic!("ns_sandbox: walk-attenuate /data failed: code={code}"),
     };
 
-    let mut cmd = std::process::Command::new("/tests/svctest");
+    let mut cmd = std::process::Command::new("/system/tests/svctest");
     cmd.arg("sandbox-child");
     cmd.namespace_cap(attenuated);
     let status = cmd
         .status()
-        .expect("ns_sandbox: spawn /tests/svctest sandbox-child failed");
+        .expect("ns_sandbox: spawn /system/tests/svctest sandbox-child failed");
 
     assert!(
         status.success(),
@@ -589,14 +614,16 @@ pub fn ns_fixtures_subtree_phase(_: &Caps)
         NamespaceRights::from_raw(rights::LOOKUP | rights::STAT | rights::READ).raw();
     let programs_cap = match std::os::seraph::namespace_lookup_dir(
         root,
-        "/tests/fixtures/programs",
+        "/system/tests/fixtures/programs",
         u64::from(programs_rights),
     )
     {
         Ok(c) => c,
         Err(e) =>
         {
-            panic!("ns_fixtures_subtree: walk-attenuate /tests/fixtures/programs failed: {e}")
+            panic!(
+                "ns_fixtures_subtree: walk-attenuate /system/tests/fixtures/programs failed: {e}"
+            )
         }
     };
 
@@ -610,17 +637,17 @@ pub fn ns_fixtures_subtree_phase(_: &Caps)
         "ns_fixtures_subtree: narrowed walk of / must be InvalidInput, got {err:?}"
     );
 
-    let mut cmd = std::process::Command::new("/tests/svctest");
+    let mut cmd = std::process::Command::new("/system/tests/svctest");
     cmd.arg("fixtures-child");
     cmd.namespace_cap(programs_cap);
     let status = cmd
         .status()
-        .expect("ns_fixtures_subtree: spawn /tests/svctest fixtures-child failed");
+        .expect("ns_fixtures_subtree: spawn /system/tests/svctest fixtures-child failed");
 
     assert!(
         status.success(),
         "ns_fixtures_subtree: child exit status {status:?}; expected 0. \
-         1 = /spawn-target open failed (cap not rooted at /tests/fixtures/programs), \
+         1 = /spawn-target open failed (cap not rooted at /system/tests/fixtures/programs), \
          2 = /data/test.txt unexpectedly opened (cap not attenuated), \
          3 = /data/test.txt failed with unexpected error kind, \
          4 = no system_root_cap delivered to child"

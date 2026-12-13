@@ -6,7 +6,7 @@
 //! GDB stub batch test: the host's GDB debugs a guest process through the
 //! stub over the debug port.
 //!
-//! Stages the `gdb-target` recipe (`/tests/fixtures/programs/debugger --gdb-target`) and the
+//! Stages the `gdb-target` recipe (`/system/tests/fixtures/programs/debugger --gdb-target`) and the
 //! GDB stub naming it, repacks `disk.img`, and boots the current sysroot once
 //! with the debug port attached. Once the stub logs [`READY_MARKER`], the host
 //! runs `gdb -batch` against the port with the image's symbols ([`SCRIPT`]):
@@ -73,8 +73,8 @@ const FOLLOWED_MARKER: &str = "[gdbstub] debug port driver at ordinal 1";
 /// and the function the kill breaks on, which the driver runs on every
 /// `SERIAL_READ_BYTES`, so the stub's reads reach it. Kept in sync with
 /// `services/drivers/virtio/console/src/main.rs`.
-const PORT_DRIVER_NAME: &str = "/services/drivers/virtio-console";
-const PORT_DRIVER_BINARY: &str = "services/drivers/virtio-console";
+const PORT_DRIVER_NAME: &str = "/system/services/drivers/virtio-console";
+const PORT_DRIVER_BINARY: &str = "system/services/drivers/virtio-console";
 const PORT_DRIVER_FUNCTION: &str = "<virtio_console::Console>::drain_rx";
 
 /// Budget for each of the stub's answers in the restart round.
@@ -136,9 +136,12 @@ pub fn run(ctx: &Context, args: &CaseArgs) -> Result<()>
     let gdb = require_tool(&args.gdb)?;
     let target_staged = ctx
         .sysroot
-        .join("config/svcmgr/services")
+        .join("system/config/svcmgr/services")
         .join(TARGET_RECIPE);
-    let target_source = ctx.sysroot.join("config/svcmgr/tests").join(TARGET_RECIPE);
+    let target_source = ctx
+        .sysroot
+        .join("system/config/svcmgr/tests")
+        .join(TARGET_RECIPE);
     std::fs::copy(&target_source, &target_staged)
         .with_context(|| format!("staging {}", target_source.display()))?;
     let staged = debug_stub::stage(ctx, args.arch, TARGET_NAME);
@@ -204,7 +207,7 @@ fn boot(ctx: &Context, args: &CaseArgs, gdb: &Path, layout: DiskLayout) -> Resul
     // GDB reads the symbols of the stripped installed image from the symbols
     // store's file of its build id.
     let binary = Store::at(ctx.symbols_dir())
-        .symbols_path(&ctx.sysroot.join("tests/fixtures/programs/debugger"))?;
+        .symbols_path(&ctx.sysroot.join("system/tests/fixtures/programs/debugger"))?;
     let firmware = Firmware::prepare(ctx, args.arch)?;
     let vars = firmware.launch_vars()?;
     let disk_path = ctx.disk_image();

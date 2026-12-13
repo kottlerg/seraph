@@ -179,7 +179,7 @@ fn derive_badged_creator(bootstrap_ep: u64) -> Option<(u64, u64)>
 /// child's `current_dir_cap` is non-zero from the first instruction.
 ///
 /// Per-service subtree attenuation lives in svcmgr (parsed from each
-/// `/config/svcmgr/services/<name>.svc`'s `namespace =` line); init
+/// `/system/config/svcmgr/services/<name>.svc`'s `namespace =` line); init
 /// hands its sole namespace consumer — svcmgr — the universal root.
 ///
 /// On any failure the partial child is destroyed (`DESTROY_PROCESS`
@@ -1323,9 +1323,9 @@ pub fn create_vfsd_with_caps(
 
 /// Where svcmgr is installed: the path init walks to start it, and the name
 /// its signed object is verified under.
-const SVCMGR_PATH: &[u8] = b"/services/svcmgr";
+const SVCMGR_PATH: &[u8] = b"/system/services/svcmgr";
 
-/// Create svcmgr from `/services/svcmgr` via `CREATE_FROM_FILE` and install
+/// Create svcmgr from `/system/services/svcmgr` via `CREATE_FROM_FILE` and install
 /// init's seed system-root cap on the child via `CONFIGURE_NAMESPACE`.
 ///
 /// Returns svcmgr's process handle and the [`BootChild`] its endowment is
@@ -1432,9 +1432,9 @@ pub fn create_svcmgr_from_file(
     };
 
     // svcmgr is the supervisor and holds the universal root: it
-    // reads `/config/svcmgr/services/*.svc` at handover,
+    // reads `/system/config/svcmgr/services/*.svc` at handover,
     // walks the recipe's `binary` path (typically
-    // `/services/<name>` or `/programs/<name>`) for first-launch of
+    // `/system/services/<name>` or `/programs/<name>`) for first-launch of
     // defined-but-unregistered services, and applies per-service
     // namespace attenuation from each `.svc` recipe when configuring
     // the child. svcmgr therefore holds the universal root.
@@ -1853,8 +1853,8 @@ fn end_endowment(bootstrap_ep: u64, child: &BootChild, ipc_buf: *mut u64)
 /// endpoints + publish-role source caps + one `(name, thread_cap, observer)`
 /// round per init-bootstrapped substrate service + the reserved log-sink
 /// sources), then notification `HANDOVER_COMPLETE` so svcmgr reads
-/// `/config/svcmgr/services/` through its signed index. svcmgr owns all post-handover work from the
-/// endowment: it publishes the well-known names, installs devmgr's drivers
+/// `/system/config/svcmgr/services/` through its signed index. svcmgr owns all post-handover work
+/// from the endowment: it publishes the well-known names, installs devmgr's drivers
 /// dir, and launches + supervises the non-bootstrap services. On a normal
 /// boot the defined services are the bind-only substrate plus the
 /// svcmgr-launched services (`logd`, `timed`, `pwrmgr`, `entropyd`, ...); svcmgr's
@@ -1920,7 +1920,7 @@ pub fn phase3_svcmgr_handover(
     // round carries the reserved log-sink sources. svcmgr drains it all in `bootstrap_caps`, publishes
     // the well-known names it owns (`rootfs.root` / `svcmgr` / the `devmgr.*`
     // and `vfsd.*` names), installs devmgr's drivers dir, and reconciles
-    // `/config/svcmgr/services/` on HANDOVER_COMPLETE — launching
+    // `/system/config/svcmgr/services/` on HANDOVER_COMPLETE — launching
     // logd/timed/pwrmgr and acquiring their caps for them.
     //
     // The publish source for `rootfs.root` is the seed system-root cap

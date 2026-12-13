@@ -25,8 +25,8 @@ Userspace OS processes — managers, the crate-collections they bind, and freest
 | [`oomd/`](oomd/README.md) | Out-of-memory policy service — stops a service that opted in to being stopped when memory stays critical |
 | [`swapd/`](swapd/README.md) | Swap service — holds the swap partition and moves memmgr's sealed chunks between it and memmgr, writing chunks out while memory is critical and restoring each on a fault or a debugger's read |
 | [`svctest/`](svctest/README.md) | Services-surface test harness |
-| [`ubench/`](ubench/README.md) | Userspace benchmark suite, installed as `/tests/ubench`: IPC, demand faults, the pipe ring, console output, and fsbench |
-| [`fixtures/`](fixtures/README.md) | Test fixtures the harnesses and per-program testers spawn, installed under `/tests/fixtures/` (gated, opt-in) |
+| [`ubench/`](ubench/README.md) | Userspace benchmark suite, installed as `/system/tests/ubench`: IPC, demand faults, the pipe ring, console output, and fsbench |
+| [`fixtures/`](fixtures/README.md) | Test fixtures the harnesses and per-program testers spawn, installed under `/system/tests/fixtures/` (gated, opt-in) |
 
 ---
 

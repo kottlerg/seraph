@@ -75,7 +75,7 @@ process creation to procmgr IPC.
   whatever its level: it reads no recipe, so the sender's level ([Log levels](#log-levels)) alone
   filters what reaches the UART before the handover, and logd's serial level applies from the
   handover on ([logd sinks](../../logd/docs/sinks.md) § Settings).
-- Read the log-level configuration from the `/config/init/log-levels.conf` boot module
+- Read the log-level configuration from the `/system/config/init/log-levels.conf` boot module
   (`log_levels::read`, `../src/log_levels.rs`; see [Log levels](#log-levels)), taking its body
   through `init_log_levels::parse_module` (`objsig::split`, parse-only); a module whose trailer
   does not parse is logged and sets no level.
@@ -181,7 +181,7 @@ procmgr in later `REGISTER_INIT_TEARDOWN` rounds, sends
 well-known caps, registers services, and talks to devmgr, all from the
 endowment (see the [svcmgr IPC interface](../../svcmgr/docs/ipc-interface.md)).
 
-- Spawn svcmgr from `/services/svcmgr` with the `Universal` namespace
+- Spawn svcmgr from `/system/services/svcmgr` with the `Universal` namespace
   policy (`create_svcmgr_from_file`), then serve it the handover
   endowment over the bootstrap-round protocol (`endow_svcmgr`):
   - **`CAPS` rounds** (three for these ten slots, each with a rounds-left count) — svcmgr's
@@ -212,7 +212,7 @@ endowment (see the [svcmgr IPC interface](../../svcmgr/docs/ipc-interface.md)).
     death observers at its start on the core-death queue pwrmgr receives on
     ([Supervision § Observing the Core Set](../../../docs/supervision.md#observing-the-core-set)),
     and devmgr's and vfsd's at reconciliation, pairing against the matching `<name>.svc`
-    recipe in `/config/svcmgr/services/` — see
+    recipe in `/system/config/svcmgr/services/` — see
     [`../../svcmgr/docs/service-definitions.md`](../../svcmgr/docs/service-definitions.md)
     and [Death notification](../../svcmgr/docs/ipc-interface.md#death-notification).
     logd is not among them: it is a svcmgr-launched service (from the
@@ -266,7 +266,7 @@ endowment (see the [svcmgr IPC interface](../../svcmgr/docs/ipc-interface.md)).
     `BIND_DRIVERS` moves a directory cap and the kernel requires `GRANT` for a cap transfer. svctest
     is the only recipe seeding it.
   - `devmgr.class.<stem>` — one class SEND per class file of
-    `/config/devmgr/classes/`, minted by devmgr on `MINT_CLASS_SEND` and
+    `/system/config/devmgr/classes/`, minted by devmgr on `MINT_CLASS_SEND` and
     published seed-only ([svcmgr service definitions § Device class
     files](../../svcmgr/docs/service-definitions.md#device-class-files)):
     `programs/terminal` seeds `devmgr.class.input`, `devmgr.class.framebuffer`, and
@@ -306,30 +306,29 @@ endowment (see the [svcmgr IPC interface](../../svcmgr/docs/ipc-interface.md)).
     gating logd's `LOG_FLUSH` barrier ([logd IPC
     interface](../../logd/docs/ipc-interface.md#flush-barrier)); pwrmgr's, acpid's, crashd's and
     svctest's recipes seed it.
-  - `SET_DRIVERS_DIR` — svcmgr walks its universal root to `/services/drivers/` at `LOOKUP | READ |
-    READDIR` and hands devmgr the subtree cap, with the directory's absolute path as a name block,
-    on a `DRIVERS_DIR_AUTHORITY`-badged copy of the devmgr-registry source, and, when the walk finds
-    it, the platform description tables' directory (`devmgr_labels::PLATFORM_TABLES_PATH`) at the
-    same rights as an optional second cap. Devmgr replies SUCCESS *before* any spawn work, then
-    reads the directory's signed `index`, has procmgr read and verify each entry it names
-    (`READ_VERIFIED` in the driver role) and reads its driver declaration from the verified body
-    whose SHA-512 is the index's, binds the PCI devices still unbound,
-    and spawns the console drivers and the per-arch RTC driver on its control thread after the reply
-    (procmgr `CREATE_PROCESS` from the verified run — the binaries live on the rootfs, not in the
-    boot bundle; see [Driver binary
+  - `SET_DRIVERS_DIR` — svcmgr walks its universal root to `/system/services/drivers/` at
+    `LOOKUP | READ | READDIR` and hands devmgr the subtree cap, with the directory's absolute path
+    as a name block, on a `DRIVERS_DIR_AUTHORITY`-badged copy of the devmgr-registry source, and,
+    when the walk finds it, the platform description tables' directory
+    (`devmgr_labels::PLATFORM_TABLES_PATH`) at the same rights as an optional second cap. Devmgr
+    replies SUCCESS *before* any spawn work, then reads the directory's signed `index`, has procmgr
+    read and verify each entry it names (`READ_VERIFIED` in the driver role) and reads its driver
+    declaration from the verified body whose SHA-512 is the index's, binds the PCI devices still
+    unbound, and spawns the console drivers and the per-arch RTC driver on its control thread after
+    the reply (procmgr `CREATE_PROCESS` from the verified run — the binaries live on the rootfs, not
+    in the boot bundle; see [Driver binary
     sources](../../../docs/device-management.md#driver-binary-sources)). Best-effort: a failure
     leaves the system without a wallclock — timed degrades to `WALL_CLOCK_UNAVAILABLE` (see
-    [timed](../../timed/README.md)).
-  All four `devmgr.*` names, the three `vfsd.*` names, `logd.query`, `logd.follow`, `logd.control`,
-  and `logd.flush` are seed-only:
-  svcmgr's `QUERY_ENDPOINT` refuses them, so each badge reaches only the recipes that seed the name
-  ([svcmgr IPC interface § Label 4](../../svcmgr/docs/ipc-interface.md#label-4-query_endpoint)).
-  `QUERY_ENDPOINT` never yields `GRANT` for any name; a seed is `SEND` except those of
-  `devmgr.bind`, `memmgr.swap`, `logd.query`, `logd.follow`, `svcmgr.grant` and each `:grant` name
-  (`sessiond.operator`, `crashd.core`), which are `SEND|GRANT`.
+    [timed](../../timed/README.md)). All four `devmgr.*` names, the three `vfsd.*` names,
+    `logd.query`, `logd.follow`, `logd.control`, and `logd.flush` are seed-only: svcmgr's
+    `QUERY_ENDPOINT` refuses them, so each badge reaches only the recipes that seed the name
+    ([svcmgr IPC interface § Label 4](../../svcmgr/docs/ipc-interface.md#label-4-query_endpoint)).
+    `QUERY_ENDPOINT` never yields `GRANT` for any name; a seed is `SEND` except those of
+    `devmgr.bind`, `memmgr.swap`, `logd.query`, `logd.follow`, `svcmgr.grant` and each `:grant` name
+    (`sessiond.operator`, `crashd.core`), which are `SEND|GRANT`.
 
-  `pwrmgr.shutdown`, `pwrmgr.deny`, `acpid.power`, `acpid.deny`, and `timed` are published by
-  svcmgr's provider path on each provider's launch (see
+  `pwrmgr.shutdown`, `acpid.power`, `timed`, and, in a test image only, `pwrmgr.deny` and
+  `acpid.deny` are published by svcmgr's provider path on each provider's launch (see
   [`provides`](../../svcmgr/docs/service-definitions.md#provides)). Name constants are
   centralised in `ipc::published_names`.
 - The wallclock chain and pwrmgr are **not** spawned by init. `timed`
@@ -339,7 +338,7 @@ endowment (see the [svcmgr IPC interface](../../svcmgr/docs/ipc-interface.md)).
   `QUERY_SHUTDOWN_DEVICE` on RISC-V, acpid's `SLEEP` / `RESET` on x86-64, for
   [pwrmgr](../../pwrmgr/README.md)). The RTC chip driver (cmos-rtc on
   x86-64, goldfish-rtc on RISC-V) is spawned by devmgr from
-  `/services/drivers/<chip>` after svcmgr's `SET_DRIVERS_DIR` handshake
+  `/system/services/drivers/<chip>` after svcmgr's `SET_DRIVERS_DIR` handshake
   (see [Driver binary sources](../../../docs/device-management.md#driver-binary-sources)).
 - Move init's kernel-object caps (`AddressSpace`, `CSpace`, main
   `Thread`, init-logd `Thread`) to procmgr in the first
@@ -353,7 +352,7 @@ endowment (see the [svcmgr IPC interface](../../svcmgr/docs/ipc-interface.md)).
   the call and deletes after; svcmgr honours the label once, and only
   from a badge carrying that bit (see
   [Label 2](../../svcmgr/docs/ipc-interface.md#label-2-handover_complete)).
-  svcmgr reads the recipes the signed index of `/config/svcmgr/services/` names,
+  svcmgr reads the recipes the signed index of `/system/config/svcmgr/services/` names,
   reconciles the parked substrate against the recipes, and launches the
   defined-but-unparked services (`logd`, `timed`, `pwrmgr`, `entropyd`, `terminal`,
   staged harnesses) from disk (see
@@ -436,10 +435,10 @@ Setup Failure](../../../docs/supervision.md#setup-failure)).
 A std process logs at the level of its `SERAPH_LOG` environment entry ([logd IPC
 interface](../../logd/docs/ipc-interface.md) § Levels, "Filter"). The std services init spawns
 (procmgr, devmgr, vfsd, svcmgr) take theirs from the log-level configuration,
-`services/init/log-levels.conf`, which xtask installs at `/config/init/log-levels.conf` (or the
-file `cargo xtask mkdisk --log-levels` names in its place) and every pack of the disk image copies
-from there into the boot bundle as the module of that name, so an edit needs no rebuild. memmgr is
-`no_std` and has no level.
+`services/init/log-levels.conf`, which xtask installs at `/system/config/init/log-levels.conf` (or
+the file `cargo xtask mkdisk --log-levels` names in its place) and every pack of the disk image
+copies from there into the boot bundle as the module of that name, so an edit needs no rebuild.
+memmgr is `no_std` and has no level.
 
 - **Format.** Text, one setting per line, `<service> = <level>`: a service
   of the four above and a level `log::parse_level` accepts (`emergency`, `alert`,

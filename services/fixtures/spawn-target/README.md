@@ -10,8 +10,8 @@ one line and exits 0, whatever its arguments.
 The fixture is its own binary so that svctest, which runs no other program, has a program-role
 `std` image to hand procmgr. It is larger than one page, which the `procmgr_concurrent_spawn` phase
 relies on when it lends procmgr the first page of the file and withholds the rest, and its name is
-one the `namespace` phase looks up and lists under `/tests/fixtures/programs`. It installs at
-`/tests/fixtures/programs/spawn-target`, whose `programs` component gives it the program role
+one the `namespace` phase looks up and lists under `/system/tests/fixtures/programs`. It installs at
+`/system/tests/fixtures/programs/spawn-target`, whose `programs` component gives it the program role
 ([docs/signing.md](../../../docs/signing.md)).
 
 ---
@@ -48,10 +48,10 @@ and `namespace.rs`. The phases that read its exit or output assert as follows.
 
 - The `pipes` phase (section 1) spawns it with a piped stdout and asserts that stdout is not empty
   and that it exits cleanly; section 3 asserts the same of `Command::output()`.
-- The `namespace` phase asserts that `NS_READDIR` of `/tests/fixtures/programs` surfaces
+- The `namespace` phase asserts that `NS_READDIR` of `/system/tests/fixtures/programs` surfaces
   `spawn-target` verbatim, that `NS_LOOKUP` of `SPAWN-TARGET` there finds a file and `NS_STAT` on it
   succeeds (the lookup is case-insensitive), and that the `fixtures-child` role's capability,
-  rooted at `/tests/fixtures/programs`, opens `/spawn-target`.
+  rooted at `/system/tests/fixtures/programs`, opens `/spawn-target`.
 - The `procmgr_concurrent_spawn` phase asserts that the file is longer than one page.
 
 ---

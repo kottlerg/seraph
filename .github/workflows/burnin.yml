@@ -100,7 +100,7 @@ jobs:
 
       - name: Stage ${{ matrix.tester }} and repack disk
         # Recipe staging: svctest and usertest live in
-        # `sysroot/config/svcmgr/tests/` (svcmgr does not scan that
+        # `sysroot/system/config/svcmgr/tests/` (svcmgr does not scan that
         # directory). usertest is cp'd into services/ to enable it; svctest is
         # staged by `cargo xtask mkdisk --svctest burn-in`, which co-stages the
         # `burn-in` fixture set below and records it in svctest's staged
@@ -114,7 +114,7 @@ jobs:
         # bundle's `init` entry via `cargo xtask mkdisk --harness ktest`,
         # which repacks the disk image with the ktest bundle.
         # `mkdisk --svctest` also stages the test-only device class files of
-        # `sysroot/config/devmgr/tests/` into `classes/`, and its boots attach
+        # `sysroot/system/config/devmgr/tests/` into `classes/`, and its boots attach
         # the test devices (`--test-devices`, below) the test-only drivers bind.
         # The `burn-in` set co-stages memhog (memhog.svc), which svctest's
         # oom_policy phase has fill memory until oomd stops it. The set stages
@@ -138,9 +138,9 @@ jobs:
                 --svctest burn-in
               ;;
             usertest)
-              cp sysroot/config/svcmgr/tests/usertest.svc \
-                 sysroot/config/svcmgr/services/
-              rm -f sysroot/config/svcmgr/services/terminal.svc
+              (cd sysroot/system/config/svcmgr &&
+                cp tests/usertest.svc tests/pwrmgr.svc tests/acpid.svc services/)
+              rm -f sysroot/system/config/svcmgr/services/terminal.svc
               cargo xtask mkdisk --arch ${{ matrix.arch }} --repack-only
               ;;
             ktest)

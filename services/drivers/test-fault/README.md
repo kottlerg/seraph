@@ -3,8 +3,8 @@
 Test-only fault-injection driver for devmgr's on-demand bind, driver settle, mid-bootstrap
 teardown, and withdrawal. Its declaration matches QEMU's `pci-testdev` (PCI `1b36:0005`), which
 only the test launches attach (`cargo xtask run --test-devices`), and it is installed in
-`/tests/drivers/`, which no drivers-directory pass of the boot lists. devmgr binds it only when
-svctest sends `BIND_DRIVERS` with a cap on that directory, through its seed-only `devmgr.bind`
+`/system/tests/drivers/`, which no drivers-directory pass of the boot lists. devmgr binds it only
+when svctest sends `BIND_DRIVERS` with a cap on that directory, through its seed-only `devmgr.bind`
 cap, so a boot without svctest never starts it. Each instance takes the resource list of
 [`driver_binding::resources`](../../../shared/driver-binding/README.md) and its role from its
 device's BAR 2 (`ipc::test_fault_labels`):

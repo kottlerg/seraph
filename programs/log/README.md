@@ -112,7 +112,7 @@ programs/log/
 
 ## Tester
 
-The `log-tester` crate installs at `/tests/programs/log`, per the [per-program tester
+The `log-tester` crate installs at `/system/tests/programs/log`, per the [per-program tester
 protocol](../../docs/testing.md#per-program-tester-protocol). usertest's recipe declares
 `log:2,3`, `logd.query` and `logd.control` ([programs/usertest/README.md](../usertest/README.md)
 § Seeds), which the tester takes before any write. It registers the name `log-tester`, logs a

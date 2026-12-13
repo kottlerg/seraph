@@ -121,7 +121,7 @@ fn child_main() -> !
         {
             (Some("file"), None) =>
             {
-                let file = std::fs::File::open("/tests/svctest");
+                let file = std::fs::File::open("/system/tests/svctest");
                 let result = quiesce(Duration::from_millis(50));
                 drop(file);
                 println!("{}", outcome(result));
@@ -131,10 +131,10 @@ fn child_main() -> !
                 // A File dropped past its thread's call deadline sends no
                 // FS_CLOSE and keeps its open cap, which still counts as an
                 // open File until the next File::open sends the close.
-                let file = std::fs::File::open("/tests/svctest");
+                let file = std::fs::File::open("/system/tests/svctest");
                 with_call_deadline(Instant::now(), || drop(file));
                 println!("{}", outcome(quiesce(Duration::from_millis(50))));
-                drop(std::fs::File::open("/tests/svctest"));
+                drop(std::fs::File::open("/system/tests/svctest"));
                 println!("{}", outcome(quiesce(Duration::from_millis(50))));
             }
             (Some("quiesce"), Some(ms)) =>
@@ -193,7 +193,7 @@ impl Quiescer
 {
     pub(super) fn spawn() -> Self
     {
-        let mut child = Command::new("/tests/svctest")
+        let mut child = Command::new("/system/tests/svctest")
             .arg(CHILD_ROLE)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -437,7 +437,7 @@ fn check_section(object: &Attached)
 /// A pinned child's `QUIESCE` is refused `NOT_RESTORABLE`.
 fn pinned()
 {
-    let mut child = Command::new("/tests/svctest")
+    let mut child = Command::new("/system/tests/svctest")
         .arg(PINNED_ROLE)
         .pinned(true)
         .stdout(Stdio::piped())

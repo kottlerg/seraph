@@ -308,7 +308,7 @@ impl ImageChild
     fn spawn(image: Image, authority: u64) -> Box<Self>
     {
         let before = super::swap::listed_badges(authority);
-        let mut command = std::process::Command::new("/tests/svctest");
+        let mut command = std::process::Command::new("/system/tests/svctest");
         command
             .arg(CHILD_ROLE)
             .stdin(Stdio::piped())

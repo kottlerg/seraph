@@ -3,7 +3,7 @@
 
 // shared/storage-statement/src/lib.rs
 
-//! The storage statement: the format of `/config/vfsd/storage.conf`
+//! The storage statement: the format of `/system/config/vfsd/storage.conf`
 //! ([`PATH`]), the signed file by which a disk other than the boot disk
 //! takes a storage role (docs/storage.md § GPT Role-GUID Discovery).
 //!
@@ -43,7 +43,7 @@ use alloc::vec::Vec;
 
 /// The statement's install path, the name it is signed under in the
 /// configuration role (docs/signing.md § Configuration).
-pub const PATH: &str = "/config/vfsd/storage.conf";
+pub const PATH: &str = "/system/config/vfsd/storage.conf";
 
 /// The longest mount path a statement names, in bytes. vfsd's `MOUNT`
 /// carries longer paths, so every path a statement names can be mounted.

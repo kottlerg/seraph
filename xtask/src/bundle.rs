@@ -10,7 +10,7 @@
 //! this module is the only producer in the tree.
 //!
 //! Each [`Harness`] has a bundle list in configuration, installed under
-//! `/config/bundle/` from `rootfs/config/bundle/` ([`list_path`]): its
+//! `/system/config/bundle/` from `rootfs/system/config/bundle/` ([`list_path`]): its
 //! `init` line names the object copied into the `init` slot, and every other
 //! line an entry, by its install path, which is also the entry's name
 //! ([`parse_list`]). xtask holds no list of its own.
@@ -41,11 +41,11 @@ crate::argparse::value_enum! {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Harness
     {
-        /// The userspace init, `/services/init`, with every module the
+        /// The userspace init, `/system/services/init`, with every module the
         /// system needs to bootstrap userspace (`init.<arch>.list`).
         #[value(name = "init")]
         Init,
-        /// The kernel-test harness, `/tests/ktest`, as the `"init"` entry,
+        /// The kernel-test harness, `/system/tests/ktest`, as the `"init"` entry,
         /// with the boot-time policy every bundle carries: ktest is
         /// monolithic and spawns no module (`ktest.list`).
         #[value(name = "ktest")]
@@ -55,7 +55,7 @@ crate::argparse::value_enum! {
 
 /// The sysroot-relative directory the bundle lists are installed in, and the
 /// `rootfs/`-relative one they are installed from.
-pub const LIST_DIR: &str = "config/bundle";
+pub const LIST_DIR: &str = "system/config/bundle";
 
 /// A bundle list: the objects of one harness's bundle, by install path.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,7 +69,7 @@ pub struct BundleList
 }
 
 /// The installed bundle list of `harness` for `arch` ([`list_in`] of the
-/// sysroot's `config/bundle/`).
+/// sysroot's `system/config/bundle/`).
 ///
 /// # Errors
 ///
@@ -237,7 +237,7 @@ pub const ESP_PATH: &str = "/EFI/seraph/bootstrap.bundle";
 /// ([`fmt::INDEX_ENTRY_NAME`]), which `crate::signing::sign_sysroot` writes
 /// for the harness a pack composes and [`compose`] appends to the bundle as
 /// its last entry.
-pub const INDEX_NAME: &str = "/config/boot/bundle.index";
+pub const INDEX_NAME: &str = "/system/config/boot/bundle.index";
 
 /// The path of the bundle on the ESP the sysroot stages,
 /// `sysroot/esp/EFI/seraph/bootstrap.bundle` ([`ESP_PATH`]).
@@ -325,7 +325,7 @@ impl Entry
 }
 
 /// The role the bootloader verifies the bundle entry `name` in: init for the
-/// `init` slot, configuration for an install path under `/config/` save a
+/// `init` slot, configuration for an install path under `/system/config/` save a
 /// platform table ([`fmt::is_configuration`], [`fmt::is_platform_table`]),
 /// boot module for every other entry (docs/signing.md § Which Stage Verifies What).
 pub fn entry_role(name: &str) -> Role
@@ -692,16 +692,19 @@ mod tests
                     );
                 }
             }
-            assert_eq!(repository_list(arch, Harness::Init).init, "/services/init");
+            assert_eq!(
+                repository_list(arch, Harness::Init).init,
+                "/system/services/init"
+            );
             let ktest = repository_list(arch, Harness::Ktest);
-            assert_eq!(ktest.init, "/tests/ktest");
+            assert_eq!(ktest.init, "/system/tests/ktest");
             assert_eq!(ktest.entries, [POLICY]);
         }
         let x86 = repository_list(Arch::X86_64, Harness::Init).entries;
         let riscv = repository_list(Arch::Riscv64, Harness::Init).entries;
         let has = |list: &[String], path: &str| list.iter().any(|entry| entry == path);
-        assert!(has(&x86, "/services/drivers/iommu-vtd"));
-        assert!(has(&riscv, "/services/drivers/iommu-riscv"));
+        assert!(has(&x86, "/system/services/drivers/iommu-vtd"));
+        assert!(has(&riscv, "/system/services/drivers/iommu-riscv"));
         for list in [&x86, &riscv]
         {
             assert!(has(list, crate::sysroot::LOG_LEVELS.install));
@@ -709,9 +712,9 @@ mod tests
             // The bootstrap closure (docs/boot-media.md): the consoles and
             // the platform description tables load from the root filesystem.
             for outside in [
-                "/services/drivers/serial",
-                "/services/drivers/framebuffer",
-                "/config/devmgr/platform/qemu-virt.platform",
+                "/system/services/drivers/serial",
+                "/system/services/drivers/framebuffer",
+                "/system/config/devmgr/platform/qemu-virt.platform",
             ]
             {
                 assert!(!has(list, outside), "{outside}");
@@ -727,22 +730,25 @@ mod tests
     fn a_list_is_read_line_by_line_and_a_malformed_one_refused()
     {
         let list = parse_list(
-            "# comment\n\n  init /services/init  \n/services/a\n\t/config/b.conf\n# init /x\n",
+            "# comment\n\n  init /system/services/init  \n/system/services/a\n\t/system/config/b.conf\n# init /x\n",
         )
         .unwrap();
-        assert_eq!(list.init, "/services/init");
-        assert_eq!(list.entries, ["/services/a", "/config/b.conf"]);
-        let long = format!("/services/{}", "x".repeat(fmt::ENTRY_NAME_LEN));
+        assert_eq!(list.init, "/system/services/init");
+        assert_eq!(
+            list.entries,
+            ["/system/services/a", "/system/config/b.conf"]
+        );
+        let long = format!("/system/services/{}", "x".repeat(fmt::ENTRY_NAME_LEN));
         for text in [
-            "/services/a\n",
-            "init /services/init\ninit /tests/ktest\n",
-            "init /services/init\n/services/a /services/b\n",
-            "init /services/init\nkernel /services/a\n",
+            "/system/services/a\n",
+            "init /system/services/init\ninit /system/tests/ktest\n",
+            "init /system/services/init\n/system/services/a /system/services/b\n",
+            "init /system/services/init\nkernel /system/services/a\n",
             "init services/init\n",
-            "init /services/init\n/services/a\n/services/a\n",
-            "init /services/init\n/services/init\n",
-            "init /services/init\n/services/../a\n",
-            &format!("init /services/init\n{long}\n"),
+            "init /system/services/init\n/system/services/a\n/system/services/a\n",
+            "init /system/services/init\n/system/services/init\n",
+            "init /system/services/init\n/system/services/../a\n",
+            &format!("init /system/services/init\n{long}\n"),
         ]
         {
             parse_list(text).expect_err(text);
@@ -794,7 +800,7 @@ mod tests
         {
             let path = ctx.sysroot.join(&install[1..]);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
-            let body: Vec<u8> = if install.starts_with("/config/")
+            let body: Vec<u8> = if install.starts_with("/system/config/")
             {
                 format!("data of {install}\n").into_bytes()
             }
@@ -878,7 +884,7 @@ mod tests
         assert_eq!(entries[0].0, INIT_SLOT);
         assert_eq!(
             entries[0].1,
-            fs::read(ctx.sysroot.join("tests/ktest")).unwrap()
+            fs::read(ctx.sysroot.join("system/tests/ktest")).unwrap()
         );
         assert_eq!(entries[1].0, POLICY);
         assert_eq!(entries[2].0, INDEX_NAME);
@@ -921,17 +927,17 @@ mod tests
         };
 
         // Another validly signed body for an entry, the index left as it was.
-        let vfsd = ctx.sysroot.join("services/vfsd");
+        let vfsd = ctx.sysroot.join("system/services/vfsd");
         let good = fs::read(&vfsd).unwrap();
         fs::write(&vfsd, b"\x7fELF another vfsd").unwrap();
         signer
             .sign_file(
                 &vfsd,
                 RoleSet::of(&[Role::Service, Role::BootModule]),
-                "/services/vfsd",
+                "/system/services/vfsd",
             )
             .unwrap();
-        refused("names the entry /services/vfsd with another body");
+        refused("names the entry /system/services/vfsd with another body");
         fs::write(&vfsd, &good).unwrap();
         compose(&ctx, arch, Harness::Init, &out).unwrap();
 
@@ -950,22 +956,22 @@ mod tests
         sign_sysroot(&ctx, &signer, arch, Harness::Init).unwrap();
         let list = list_path(&ctx, arch, Harness::Init).unwrap();
         let text = fs::read_to_string(&list).unwrap();
-        fs::write(&list, format!("{text}/services/drivers/serial\n")).unwrap();
-        let serial = ctx.sysroot.join("services/drivers/serial");
+        fs::write(&list, format!("{text}/system/services/drivers/serial\n")).unwrap();
+        let serial = ctx.sysroot.join("system/services/drivers/serial");
         fs::write(&serial, b"\x7fELF serial").unwrap();
         signer
             .sign_file(
                 &serial,
                 RoleSet::of(&[Role::Driver, Role::BootModule]),
-                "/services/drivers/serial",
+                "/system/services/drivers/serial",
             )
             .unwrap();
-        refused("does not name the entry /services/drivers/serial");
+        refused("does not name the entry /system/services/drivers/serial");
         fs::write(&list, &text).unwrap();
         fs::remove_file(&installed).unwrap();
         refused(INDEX_NAME);
 
-        parse_list(&format!("init /services/init\n{INDEX_NAME}\n")).unwrap_err();
+        parse_list(&format!("init /system/services/init\n{INDEX_NAME}\n")).unwrap_err();
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -990,10 +996,14 @@ mod tests
         compose(&ctx, arch, Harness::Ktest, &out).unwrap_err();
 
         // An entry without the boot-module role.
-        let vfsd = ctx.sysroot.join("services/vfsd");
+        let vfsd = ctx.sysroot.join("system/services/vfsd");
         let good = fs::read(&vfsd).unwrap();
         signer
-            .sign_file(&vfsd, RoleSet::of(&[Role::Service]), "/services/vfsd")
+            .sign_file(
+                &vfsd,
+                RoleSet::of(&[Role::Service]),
+                "/system/services/vfsd",
+            )
             .unwrap();
         compose(&ctx, arch, Harness::Init, &out).unwrap_err();
         fs::write(&vfsd, &good).unwrap();
@@ -1011,7 +1021,7 @@ mod tests
             .sign_file(
                 &vfsd,
                 RoleSet::of(&[Role::Service, Role::BootModule]),
-                "/services/vfsd",
+                "/system/services/vfsd",
             )
             .unwrap();
         compose(&ctx, arch, Harness::Init, &out).unwrap_err();
@@ -1025,22 +1035,29 @@ mod tests
 
         // Names the bootloader refuses.
         let store = TrustStore::parse(signer.store()).unwrap();
-        let long = format!("/services/{}", "x".repeat(fmt::ENTRY_NAME_LEN));
+        let long = format!("/system/services/{}", "x".repeat(fmt::ENTRY_NAME_LEN));
         let object = signer
             .sign(
                 b"\x7fELF x",
                 RoleSet::of(&[Role::BootModule]),
-                "/services/x",
+                "/system/services/x",
             )
             .unwrap();
-        check_entry(&store, arch, "/services/x", Role::BootModule, &object).unwrap();
+        check_entry(
+            &store,
+            arch,
+            "/system/services/x",
+            Role::BootModule,
+            &object,
+        )
+        .unwrap();
         check_entry(&store, arch, &long, Role::BootModule, &object).unwrap_err();
-        check_entry(&store, arch, "services/x", Role::BootModule, &object).unwrap_err();
+        check_entry(&store, arch, "system/services/x", Role::BootModule, &object).unwrap_err();
         let _ = fs::remove_dir_all(&root);
     }
 
     /// The install path of the boot-time policy.
-    const POLICY: &str = "/config/boot/policy.conf";
+    const POLICY: &str = "/system/config/boot/policy.conf";
 
     // Defect caught: a configuration entry signed or checked in the
     // boot-module role, or a platform table in the configuration role,
@@ -1054,12 +1071,12 @@ mod tests
         assert_eq!(entry_role(INIT_SLOT), Role::Init);
         assert_eq!(entry_role(POLICY), Role::Configuration);
         assert_eq!(
-            entry_role("/config/init/log-levels.conf"),
+            entry_role("/system/config/init/log-levels.conf"),
             Role::Configuration
         );
-        assert_eq!(entry_role("/services/vfsd"), Role::BootModule);
+        assert_eq!(entry_role("/system/services/vfsd"), Role::BootModule);
         assert_eq!(
-            entry_role("/config/devmgr/platform/qemu-virt.platform"),
+            entry_role("/system/config/devmgr/platform/qemu-virt.platform"),
             Role::BootModule
         );
 
@@ -1094,11 +1111,11 @@ mod tests
 
         // A list without the policy.
         let list = ctx.sysroot.join(LIST_DIR).join("ktest.list");
-        fs::write(&list, "init /tests/ktest\n").unwrap();
+        fs::write(&list, "init /system/tests/ktest\n").unwrap();
         sign_sysroot(&ctx, &signer, arch, Harness::Ktest).unwrap();
         let error = compose(&ctx, arch, Harness::Ktest, &out).unwrap_err();
         assert!(
-            format!("{error:#}").contains("no /config/boot/policy.conf entry"),
+            format!("{error:#}").contains("no /system/config/boot/policy.conf entry"),
             "{error:#}"
         );
         let _ = fs::remove_dir_all(&root);
@@ -1114,7 +1131,7 @@ mod tests
         let out = tmp.join("bundle.bin");
         let entries = vec![
             ("init".to_owned(), b"alpha".to_vec()),
-            ("/services/svc".to_owned(), b"beta--".to_vec()),
+            ("/system/services/svc".to_owned(), b"beta--".to_vec()),
         ];
         write_bundle(&out, 2, &entries).expect("write_bundle");
 
@@ -1135,7 +1152,7 @@ mod tests
         assert_eq!(body0, b"alpha");
 
         let e1 = fmt::entry_at(&buf, 1).expect("entry 1");
-        assert_eq!(fmt::name_str(&e1.name), b"/services/svc");
+        assert_eq!(fmt::name_str(&e1.name), b"/system/services/svc");
         assert_eq!(e1.size, 6);
         assert!(e1.offset.is_multiple_of(fmt::BODY_ALIGNMENT));
         let body1 = &buf

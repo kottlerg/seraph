@@ -9,12 +9,12 @@ authority over driver processes.
 
 devmgr is launched by init early in the bootstrap sequence. It is a privileged service whose
 hardware, platform, and scheduling authority is only what it receives at bootstrap (from init,
-plus the SchedControl band procmgr delivers) and the `/services/drivers/` cap svcmgr sends after
-handover. Init exits after handover, and devmgr is `restart = never`, `critical = yes`, so its
-death triggers a graceful shutdown rather than re-delegation (see
-[docs/device-management.md § Security boundary](../../../docs/device-management.md#security-boundary)).
-The full design is specified in [docs/device-management.md](../../../docs/device-management.md);
-devmgr's responsibilities are:
+plus the SchedControl band procmgr delivers) and the `/system/services/drivers/` cap svcmgr sends
+after handover. Init exits after handover, and devmgr is `restart = never`, `critical = yes`, so its
+death triggers a graceful shutdown rather than re-delegation (see [docs/device-management.md §
+Security boundary](../../../docs/device-management.md#security-boundary)). The full design is
+specified in [docs/device-management.md](../../../docs/device-management.md); devmgr's
+responsibilities are:
 
 - **Parse firmware tables** — locate every PCI ECAM window, from read-only
   memory capabilities, through every allocation entry of the ACPI MCFG table
@@ -134,7 +134,7 @@ devmgr's responsibilities are:
   § Matching): the boot pass, over the declarations of the boot modules it
   holds, and the
   drivers-directory pass at `SET_DRIVERS_DIR`, over the declarations of the
-  `/services/drivers/` entries (below). Each pass gathers the declarations
+  `/system/services/drivers/` entries (below). Each pass gathers the declarations
   that match an unbound device, walks the unbound devices in PCI
   segment, bus, device, function order, and binds each to its most specific
   match: an exact vendor and device key outranks a class key, two equally
@@ -455,7 +455,7 @@ devmgr's responsibilities are:
   `UNAUTHORIZED` when the device is withdrawn or was never given DMA.
 
   The [`test-fault`](../../drivers/test-fault/README.md) fixture lives in
-  `/tests/drivers/`, which no boot-time pass reads: it binds the QEMU
+  `/system/tests/drivers/`, which no boot-time pass reads: it binds the QEMU
   `pci-testdev` functions (PCI `1b36:0005`) only through `BIND_DRIVERS`, its
   role taken from its resource list (no BAR 2 serves, a 4 KiB BAR 2 never
   reports ready, an 8 KiB BAR 2 fails its bootstrap's terminal round so devmgr
@@ -522,7 +522,7 @@ devmgr's responsibilities are:
     rounds. devmgr tells a module by its content, after taking the body of each through the
     parse-only `objsig::split` (`decls::classify`; a module whose trailer does not parse is logged
     and released): an ELF image is a driver, read for its declaration (one without a declaration is
-    logged and released); valid UTF-8 text named under `/config/devmgr/platform/`
+    logged and released); valid UTF-8 text named under `/system/config/devmgr/platform/`
     (`boot_protocol::bundle::is_platform_table`, which binds a table to the boot-module role the
     bootloader verified it in; [docs/signing.md](../../../docs/signing.md) § Configuration) is a
     platform description table, parsed by `firmware::platform::parse_module` (one rejected is
@@ -531,10 +531,10 @@ devmgr's responsibilities are:
     IOMMU family record in a pass of its own, and every other module by the declaration it
     carries, read from the module mapped read-only and bound in the boot pass (above). Every
     module cap is released once its pass ends.
-  - **On-disk rootfs** — the drivers at `/services/drivers/<driver>` (among them the per-arch RTC,
-    virtio-input, virtio-console, virtio-rng, test-dma, and a copy of virtio-blk), created by
+  - **On-disk rootfs** — the drivers at `/system/services/drivers/<driver>` (among them the per-arch
+    RTC, virtio-input, virtio-console, virtio-rng, test-dma, and a copy of virtio-blk), created by
     `procmgr_labels::CREATE_PROCESS` from a copy of the run procmgr verified. svcmgr delivers a
-    `LOOKUP | READ | READDIR`-attenuated `/services/drivers/` subtree cap via
+    `LOOKUP | READ | READDIR`-attenuated `/system/services/drivers/` subtree cap via
     `devmgr_labels::SET_DRIVERS_DIR` after handover (gated by `DRIVERS_DIR_AUTHORITY`), with the
     directory's absolute path as a name block from data word `DRIVERS_DIR_PATH_WORD`, so devmgr
     names each driver `<path>/<entry>` to procmgr (a request with no path is refused
@@ -545,30 +545,30 @@ devmgr's responsibilities are:
     unless a boot module's table matched, the job reads the platform description tables as
     [docs/driver-binding.md](../../../docs/driver-binding.md#platform-description-tables) § Platform
     Description Tables describes, and deletes the directory cap. The pass reads the directory's
-    signed index, `/services/drivers/index`, through procmgr's verified read in the configuration
-    role ([docs/signing.md](../../../docs/signing.md) § Configuration, Directory index), and lists
-    the directory (`NS_READDIR`, at most 4096 entries) only to report a file the index does not
-    name, which it does not read. It has procmgr read and verify each entry the index names, in its
-    order, once (`procmgr_labels::READ_VERIFIED` in the driver role, under the entry's install
-    path), as [docs/driver-binding.md](../../../docs/driver-binding.md) § Driver Declarations
-    describes, and accepts a body only when its SHA-512, which the reply carries, is the index
-    line's; a named entry the directory lacks or whose body differs is reported and not bound. With
-    no index, or one procmgr refuses, no driver of the directory is read; a read of the index
-    procmgr refuses with an error a later read can outlive is retried first. devmgr reads the
+    signed index, `/system/services/drivers/index`, through procmgr's verified read in the
+    configuration role ([docs/signing.md](../../../docs/signing.md) § Configuration, Directory
+    index), and lists the directory (`NS_READDIR`, at most 4096 entries) only to report a file the
+    index does not name, which it does not read. It has procmgr read and verify each entry the index
+    names, in its order, once (`procmgr_labels::READ_VERIFIED` in the driver role, under the entry's
+    install path), as [docs/driver-binding.md](../../../docs/driver-binding.md) § Driver
+    Declarations describes, and accepts a body only when its SHA-512, which the reply carries, is
+    the index line's; a named entry the directory lacks or whose body differs is reported and not
+    bound. With no index, or one procmgr refuses, no driver of the directory is read; a read of the
+    index procmgr refuses with an error a later read can outlive is retried first. devmgr reads the
     declaration from the verified body alone and creates the driver from a copy of the run's Memory
     cap, which procmgr verifies again. A read procmgr refuses with an error a later read can outlive
     is retried ([Create retry](#create-retry)). A file that does not verify is passed over, procmgr
     logging the refusal. A binary with no declaration note is passed over unlogged, one whose
     declaration matches no unbound device is not loaded, and the pass is skipped when every device
     is bound. Each spawn is at-most-once per boot, apart from the restart of a served driver that
-    dies, which devmgr serves at the class's next ordinal ([Driver
-    Restart](#driver-restart)), and the retries of a start whose read or create procmgr refuses with
-    an error a later one can outlive ([Create retry](#create-retry)); failure, including an on-disk
-    driver's death, or its overrun of the settle bound, before it reports ready, is sticky and
-    surfaced as `devmgr_errors::NO_DEVICE` on subsequent `QUERY_DEVICE` queries of the rtc, input,
-    hwrng, and debug-port classes, the same reply as before `SET_DRIVERS_DIR` arrives, so a client
-    that needs the class waits on a `WATCH_CLASS` watch. See [docs/device-management.md § Driver
-    binary sources](../../../docs/device-management.md#driver-binary-sources).
+    dies, which devmgr serves at the class's next ordinal ([Driver Restart](#driver-restart)), and
+    the retries of a start whose read or create procmgr refuses with an error a later one can
+    outlive ([Create retry](#create-retry)); failure, including an on-disk driver's death, or its
+    overrun of the settle bound, before it reports ready, is sticky and surfaced as
+    `devmgr_errors::NO_DEVICE` on subsequent `QUERY_DEVICE` queries of the rtc, input, hwrng, and
+    debug-port classes, the same reply as before `SET_DRIVERS_DIR` arrives, so a client that needs
+    the class waits on a `WATCH_CLASS` watch. See [docs/device-management.md § Driver binary
+    sources](../../../docs/device-management.md#driver-binary-sources).
 - **Expose device registry** — maintain an IPC service that other services
   query to discover device endpoints after drivers are bound: vfsd resolves
   every block device, logd the serial and framebuffer drivers,
@@ -733,7 +733,7 @@ derivation on RISC-V). Init's side of the transfer is summarized in [services/in
 | IoPort (x86-64, full-rights derivation of init's root) | Use / carve | Carve narrow per-driver port caps (a platform record's `IoPort` resource, such as CMOS or COM1) and acpid's FADT register-block ports |
 | SbiControl (RISC-V, Reset) | Reset | Steady-state holder of the platform power-state SBI authority (init is reaped); broker a Reset-only derivation to pwrmgr for SBI SRST shutdown / reboot |
 | Memory (firmware tables) | Map (read-only) | Parse ACPI RSDP / Device Tree blob; broker read-only ACPI tables via `QUERY_ACPI_TABLE`; read the DMAR's VT-d units, scopes, and RMRRs on x86-64, and the RIMT's PCI IOMMUs and ID mappings on riscv64 |
-| Memory (boot modules, MODULE rounds) | As held by init | Boot-bundle driver images (virtio-blk and the IOMMU driver, `iommu-vtd` on x86-64 and `iommu-riscv` on riscv64) and any platform description table a root mount needs, untagged and held in `DevmgrCaps.modules`, and the boot-time policy (`/config/boot/policy.conf`), told by its name; a driver is spawned via `procmgr_labels::CREATE_PROCESS` by the declaration devmgr reads from it (above), a table is parsed, the policy is read into `DevmgrCaps::dma_confinement` and released; a module that is neither, or that fails to read, is logged and released. The IOMMU driver's module is released once devmgr has copied its image into contiguous pages it allocates, from which every restart spawns the driver |
+| Memory (boot modules, MODULE rounds) | As held by init | Boot-bundle driver images (virtio-blk and the IOMMU driver, `iommu-vtd` on x86-64 and `iommu-riscv` on riscv64) and any platform description table a root mount needs, untagged and held in `DevmgrCaps.modules`, and the boot-time policy (`/system/config/boot/policy.conf`), told by its name; a driver is spawned via `procmgr_labels::CREATE_PROCESS` by the declaration devmgr reads from it (above), a table is parsed, the policy is read into `DevmgrCaps::dma_confinement` and released; a module that is neither, or that fails to read, is logged and released. The IOMMU driver's module is released once devmgr has copied its image into contiguous pages it allocates, from which every restart spawns the driver |
 | svcmgr publish authority (Endpoint, SVCMGR_BUNDLE round) | Send, Grant (`PUBLISH_AUTHORITY` badge) | Register service caps in svcmgr's registry; held but unused today, reserved for future devmgr publications |
 | SchedControl (baseline, via `ProcessInfo`) | band `[1, 26]` (`sched_policy::DEVMGR_BAND_MAX`) | Place spawned drivers at their assigned levels (each driver of the boot tier from a boot module, the IOMMU driver and each PCI-bound one, at 26; every other driver, the serial, framebuffer and RTC drivers included, at 25 — the `CREATE_PRIORITY` field of each driver spawn) and set devmgr's own threads' priorities (the DMA thread at 26, the IOMMU fault-log thread at 24, through `std::os::seraph::thread::BuilderExt::spawn_at_priority`). Like every process, devmgr receives this from procmgr (`ProcessInfo.sched_control_cap`); init requests the deliberately-elevated ceiling (above devmgr's own level 24) via the create label's `CREATE_BAND_MAX` field |
 
@@ -888,8 +888,8 @@ The death is restarted when every check passes, in this order:
 3. **Installed.** `SET_DRIVERS_DIR` has installed the drivers directory, and the driver's install
    path is an entry the directory's index names. A boot module is named by its install path
    ([docs/boot-media.md](../../../docs/boot-media.md)), so a driver of the boot pass restarts from
-   its entry under `/services/drivers/`, never from a boot module or an image kept from boot. A
-   driver started through `BIND_DRIVERS` from another directory is never restarted.
+   its entry under `/system/services/drivers/`, never from a boot module or an image kept from boot.
+   A driver started through `BIND_DRIVERS` from another directory is never restarted.
 4. **Quiet.** The withdrawal confirmed the device quiet: Bus Master Enable read back clear, every
    copy of its BAR caps revoked, and the reset its driver declares confirmed
    ([docs/device-management.md](../../../docs/device-management.md) § DMA-Safe Teardown). An

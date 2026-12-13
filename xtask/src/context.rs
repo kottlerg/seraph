@@ -114,24 +114,25 @@ impl Context
         self.sysroot.join("esp").join("EFI").join("seraph")
     }
 
-    /// Path to `sysroot/boot/`: the installed kernel and bootloader, whose
-    /// ESP copies every pack writes (docs/boot-media.md § Installed Copies).
-    pub fn sysroot_boot(&self) -> PathBuf
+    /// Path to `sysroot/system/kernel/`: the installed kernel and bootloader,
+    /// whose ESP copies every pack writes (docs/boot-media.md § Installed
+    /// Copies).
+    pub fn sysroot_kernel(&self) -> PathBuf
     {
-        self.sysroot.join("boot")
+        self.sysroot.join("system").join("kernel")
     }
 
-    /// Path to the installed kernel, `/boot/kernel`, signed there.
+    /// Path to the installed kernel, `/system/kernel/kernel`, signed there.
     pub fn installed_kernel(&self) -> PathBuf
     {
-        self.sysroot_boot().join("kernel")
+        self.sysroot_kernel().join("kernel")
     }
 
-    /// Path to the installed bootloader, `/boot/boot.efi`, whose embedded
+    /// Path to the installed bootloader, `/system/kernel/boot.efi`, whose embedded
     /// trust store every pack signs under.
     pub fn installed_bootloader(&self) -> PathBuf
     {
-        self.sysroot_boot().join("boot.efi")
+        self.sysroot_kernel().join("boot.efi")
     }
 
     /// Path to `symbols/`, the symbols store: the unstripped link output of

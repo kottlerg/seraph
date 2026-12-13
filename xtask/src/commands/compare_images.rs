@@ -1626,13 +1626,13 @@ mod tests
         let names = |list: &[&str]| list.iter().map(|s| String::from(*s)).collect::<Vec<_>>();
         assert_eq!(
             pair_paths(
-                &names(&["a", "services/init"]),
-                &names(&["b", "services/init"])
+                &names(&["a", "system/services/init"]),
+                &names(&["b", "system/services/init"])
             ),
             [
                 Presence::Base(String::from("a")),
                 Presence::Head(String::from("b")),
-                Presence::Both(String::from("services/init")),
+                Presence::Both(String::from("system/services/init")),
             ]
         );
     }

@@ -1,0 +1,30 @@
+# timed — wall-clock service (RTC-source-agnostic).
+#
+# svcmgr launches timed post-handover and owns its service endpoint.
+# `provides = timed` makes svcmgr create the endpoint, serve its RECV as
+# bootstrap cap[0], and publish a SEND under the name `timed` so consumers
+# resolve `SystemTime::now()` through the discovery registry.
+# `seed = devmgr.class.rtc` delivers the rtc class SEND on devmgr's
+# registry that timed sends `QUERY_DEVICE` on. The two together are timed's
+# bootstrap round (caps[0] = own service endpoint, caps[1] = the rtc class
+# SEND). As a provider, timed launches ahead of pure
+# consumers during reconciliation so its name is published before any
+# consumer resolves it.
+#
+# `restart = on_failure`: svcmgr re-creates timed from `/system/services/timed`
+# and re-serves a fresh RECV on the persistent endpoint, so a client cap
+# cached against the published `timed` name survives a crash-restart.
+# `critical = no`: a dead timed leaves `SystemTime::now()` returning
+# UNIX_EPOCH but does not break the system; logged and left inactive once
+# the restart budget is spent.
+# `argv = timed` names the process for procmgr's LIST_PROCESSES, through
+# which svctest's timed_rtc_restart phase finds and kills it; timed reads
+# no argument.
+binary    = /system/services/timed
+argv      = timed
+priority  = 16
+restart   = on_failure
+critical  = no
+namespace = none
+provides  = timed
+seed      = devmgr.class.rtc

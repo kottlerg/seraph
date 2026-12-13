@@ -177,8 +177,8 @@ mod tests
 {
     use super::{Calls, Outcome, Sent, Server, run};
 
-    const DRIVERS: &str = "/services/drivers";
-    const TABLES: &str = "/config/devmgr/platform";
+    const DRIVERS: &str = "/system/services/drivers";
+    const TABLES: &str = "/system/config/devmgr/platform";
 
     /// One call the step made.
     #[derive(Clone, Debug, PartialEq, Eq)]

@@ -19,16 +19,15 @@ for a guest that no longer runs userspace ([docs/testing.md](../../docs/testing.
 § Troubleshooting).
 
 It runs only on a boot that stages it. Its recipe is a template,
-`rootfs/config/svcmgr/debug/gdbstub.svc`, which svcmgr does not scan, so an image that does not
-stage it has no attach path through it. `cargo xtask run --debug-port <PORT> --debug-target
-<NAME>` writes the template into `/config/svcmgr/services/` with `<NAME>` appended to its `argv`,
-repacks the disk images in the layout they have, prints the host GDB command line, and removes it
-again after QEMU exits;
-`cargo xtask run --runs 1 --debug-port <PORT> --debug-target <NAME>` does the same
-around its runs, and the `debug-port` case's second boot stages it the same way
-([xtask/README.md](../../xtask/README.md)). The
-recipe sets `debug_authority = yes` and seeds `devmgr.class.debug-port`
-([`.svc` Service Definitions](../svcmgr/docs/service-definitions.md)).
+`rootfs/system/config/svcmgr/debug/gdbstub.svc`, which svcmgr does not scan, so an image that does
+not stage it has no attach path through it.
+`cargo xtask run --debug-port <PORT> --debug-target <NAME>` writes the template into
+`/system/config/svcmgr/services/` with `<NAME>` appended to its `argv`, repacks the disk images in
+the layout they have, prints the host GDB command line, and removes it again after QEMU exits;
+`cargo xtask run --runs 1 --debug-port <PORT> --debug-target <NAME>` does the same around its runs,
+and the `debug-port` case's second boot stages it the same way
+([xtask/README.md](../../xtask/README.md)). The recipe sets `debug_authority = yes` and seeds
+`devmgr.class.debug-port` ([`.svc` Service Definitions](../svcmgr/docs/service-definitions.md)).
 
 ---
 

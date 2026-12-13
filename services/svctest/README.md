@@ -1,20 +1,21 @@
 # svctest
 
-Services-surface test harness. A std-built binary installed at `/tests/svctest` that exercises the
-services tier (procmgr, memmgr, vfsd and fatfs, devmgr and the authority gates of its serial, input,
-framebuffer, and hwrng drivers, svcmgr, pwrmgr, timed, entropyd, logdisk), the kernel objects those
-services hand out, and the `ruststd` runtime layer end to end. `svcmgr` spawns it from the
-`svctest.svc` recipe, which lives in `/config/svcmgr/tests/` and runs only when staged into
-`/config/svcmgr/services/` by `cargo xtask mkdisk --svctest <set>`, which co-stages the set's
-fixtures, the test class files of `/config/devmgr/tests/` into `/config/devmgr/classes/`, and the
-set's `SVCTEST_FIXTURES` record into the recipe's environment, per [docs/testing.md §
-Gating](../../docs/testing.md#gating). The `svctest_fixtures` phase fails the run unless the image
-stages exactly the fixtures the record declares, and oomd and sessiond; a phase whose fixture the
-set does not declare skips and logs `phase=<phase> skipped: <recipe> not staged`. The same phase
-fails an image that stages crashd when the record selects phases, and one that does not when it
-selects none. Every set stages oomd's test recipe (`/config/svcmgr/tests/oomd.svc`) and logdisk's
-(`/config/svcmgr/tests/logdisk.svc`) over the default ones. The `ci`, `burn-in` and `none` sets
-stage crashd's test recipe (`/config/svcmgr/tests/crashd.svc`) over the default one; the
+Services-surface test harness. A std-built binary installed at `/system/tests/svctest` that
+exercises the services tier (procmgr, memmgr, vfsd and fatfs, devmgr and the authority gates of its
+serial, input, framebuffer, and hwrng drivers, svcmgr, pwrmgr, timed, entropyd, logdisk), the kernel
+objects those services hand out, and the `ruststd` runtime layer end to end. `svcmgr` spawns it from
+the `svctest.svc` recipe, which lives in `/system/config/svcmgr/tests/` and runs only when staged
+into `/system/config/svcmgr/services/` by `cargo xtask mkdisk --svctest <set>`, which co-stages the
+set's fixtures, the test class files of `/system/config/devmgr/tests/` into
+`/system/config/devmgr/classes/`, and the set's `SVCTEST_FIXTURES` record into the recipe's
+environment, per [docs/testing.md § Gating](../../docs/testing.md#gating). The `svctest_fixtures`
+phase fails the run unless the image stages exactly the fixtures the record declares, and oomd and
+sessiond; a phase whose fixture the set does not declare skips and logs
+`phase=<phase> skipped: <recipe> not staged`. The same phase fails an image that stages crashd when
+the record selects phases, and one that does not when it selects none. Every set stages oomd's test
+recipe (`/system/config/svcmgr/tests/oomd.svc`) and logdisk's
+(`/system/config/svcmgr/tests/logdisk.svc`) over the default ones. The `ci`, `burn-in` and `none`
+sets stage crashd's test recipe (`/system/config/svcmgr/tests/crashd.svc`) over the default one; the
 `crash-endpoint` set stages no fixture and no crashd and records `SVCTEST_PHASES=crash_endpoint`,
 and svctest then runs only its startup phases, `svctest_fixtures` and `crash_endpoint`. The devmgr
 phases also need a boot with `cargo xtask run --test-devices`; a phase that finds the devices
@@ -447,8 +448,8 @@ through a SEND from `caps[13]`, with an `FB_WRITE_BYTES` the driver refuses for 
 on a headless boot, with no framebuffer driver, that case logs `framebuffer case skipped`, and the
 phase goes on to the serial and input cases. `caps[11]` to `caps[13]` are the `serial-deny`,
 `input-deny`, and `framebuffer-deny` class SENDs, and `caps[17]` the `hwrng-deny` class SEND, each
-published from a class file of `/config/devmgr/tests/` that names its class with `class =` and
-carries `verbs = 58`, a verb mask none of the drivers checks; a `QUERY_DEVICE` on one hands the
+published from a class file of `/system/config/devmgr/tests/` that names its class with `class =`
+and carries `verbs = 58`, a verb mask none of the drivers checks; a `QUERY_DEVICE` on one hands the
 drivers deny phase a SEND on the serial, input, framebuffer, or hwrng driver's endpoint badged with
 none of the driver's verb bits. That phase requires an `UNAUTHORIZED` reply to `SERIAL_WRITE_BYTES`,
 `SERIAL_READ_BYTES`, `SERIAL_REGISTER_RX_NOTIFY`, and `INPUT_READ_EVENTS` (at once, without blocking
@@ -456,42 +457,40 @@ for a key), and `READ` on the `hwrng-deny` SEND, and to `FB_WRITE_BYTES` and `FB
 framebuffer driver runs; on a headless boot (CI's debug svctest cells) devmgr runs none and the
 framebuffer case logs a skip, which fails CI's release svctest cells and the framebuffer device cell
 ([docs/testing.md](../../docs/testing.md#coverage-tiers) § Coverage tiers), both of which boot a
-framebuffer. The
-`logd_sinks` phase's framebuffer cases log the same skip on such a boot
-([`logd_sinks.rs`](src/phases/logd_sinks.rs) states its cases). The drivers hwrng read phase
-waits (bounded by `DEVICE_WAIT_MS`) for a granted SEND from `caps[16]`, then requires two `READ`
-calls of `MAX_READ_BYTES` (504) each to answer `SUCCESS` with at least 16 and at most 504 bytes, the
-two answers to differ, and `READ(0)` to answer zero bytes; a `NOT_READY` reply, which the driver
-gives when its device fills nothing within its wait, is asked again for up to 10 s
-(`HWRNG_READY_BOUND`). The drivers hwrng restart phase kills the
-virtio-rng driver through `caps[26]`, requires its ordinal on `caps[16]` to answer `WITHDRAWN` and
-the class's next ordinal to answer with a new instance, and requires a `READ` through that instance
-to answer with bytes. The `rtc_create_retry` phase runs just before `timed_rtc_restart`; it skips
-when the staged fixture set does not declare memhog, or, when oomd stops memhog, does not declare
-[stopsrc](../fixtures/service-modes/README.md#stopsrc), and logs the skip line ([docs/testing.md §
-Gating](../../docs/testing.md#gating)). It stops devmgr's main thread, which runs every driver
-restart, through `caps[26]`, kills the RTC driver and waits until procmgr no longer lists it, then
-has [memhog](../fixtures/service-modes/README.md#memhog) fill the pool down to the growth floor and,
-once the level reads `CRITICAL`, starts devmgr's main thread again, so devmgr's restart of the
-driver makes its create while no page is left to a driver outside the system reserve, and procmgr
-refuses it. Nothing bounds how long devmgr's reads before that create take, so the window lasts
-until the restart has settled: with oomd's stop mode the phase sets stopsrc's gate before the
-fill, which holds every act of oomd's off memhog, and in the window queries `caps[19]` back to
-back until the dead driver's ordinal answers `WITHDRAWN`, which makes it likely, not certain,
-that a query naming the dead driver is in flight when devmgr withdraws it, and fails on such a
-reply that arrives as `IPC_REPLY_TRANSFER_FAILED` (devmgr sends it before the withdrawal revokes
-its cap, [services/devmgr/docs/responsibilities.md](../devmgr/docs/responsibilities.md)); its
-closing line counts the answers that named the dead driver, which shows whether such a query was
-made, so the phase alone does not reliably catch a reply sent outside devmgr's registry hold. It
-then queries the next ordinal, which devmgr answers
-once the restart's job is done: `NO_DEVICE` when the create was refused, and a driver served there
-fails the phase. The phase then withdraws the gate, and oomd's next act stops memhog, or svctest
-stops it through `caps[27]` when no oomd stops it. It requires devmgr's line for the refusal and
-its first retry in logd's history through `caps[6]`, stamped after the kill; once the window has
-ended, devmgr serving the retried driver at the `rtc` class's
-next ordinal on `caps[19]` within 90 s, before the next phase kills it, since devmgr restarts no
-driver that dies before its batch settles and serves it, and that driver a new process; and devmgr's
-line for a retry of its create ([devmgr
+framebuffer. The `logd_sinks` phase's framebuffer cases log the same skip on such a boot
+([`logd_sinks.rs`](src/phases/logd_sinks.rs) states its cases). The drivers hwrng read phase waits
+(bounded by `DEVICE_WAIT_MS`) for a granted SEND from `caps[16]`, then requires two `READ` calls of
+`MAX_READ_BYTES` (504) each to answer `SUCCESS` with at least 16 and at most 504 bytes, the two
+answers to differ, and `READ(0)` to answer zero bytes; a `NOT_READY` reply, which the driver gives
+when its device fills nothing within its wait, is asked again for up to 10 s (`HWRNG_READY_BOUND`).
+The drivers hwrng restart phase kills the virtio-rng driver through `caps[26]`, requires its ordinal
+on `caps[16]` to answer `WITHDRAWN` and the class's next ordinal to answer with a new instance, and
+requires a `READ` through that instance to answer with bytes. The `rtc_create_retry` phase runs just
+before `timed_rtc_restart`; it skips when the staged fixture set does not declare memhog, or, when
+oomd stops memhog, does not declare [stopsrc](../fixtures/service-modes/README.md#stopsrc), and logs
+the skip line ([docs/testing.md § Gating](../../docs/testing.md#gating)). It stops devmgr's main
+thread, which runs every driver restart, through `caps[26]`, kills the RTC driver and waits until
+procmgr no longer lists it, then has [memhog](../fixtures/service-modes/README.md#memhog) fill the
+pool down to the growth floor and, once the level reads `CRITICAL`, starts devmgr's main thread
+again, so devmgr's restart of the driver makes its create while no page is left to a driver outside
+the system reserve, and procmgr refuses it. Nothing bounds how long devmgr's reads before that
+create take, so the window lasts until the restart has settled: with oomd's stop mode the phase sets
+stopsrc's gate before the fill, which holds every act of oomd's off memhog, and in the window
+queries `caps[19]` back to back until the dead driver's ordinal answers `WITHDRAWN`, which makes it
+likely, not certain, that a query naming the dead driver is in flight when devmgr withdraws it, and
+fails on such a reply that arrives as `IPC_REPLY_TRANSFER_FAILED` (devmgr sends it before the
+withdrawal revokes its cap,
+[services/devmgr/docs/responsibilities.md](../devmgr/docs/responsibilities.md)); its closing line
+counts the answers that named the dead driver, which shows whether such a query was made, so the
+phase alone does not reliably catch a reply sent outside devmgr's registry hold. It then queries the
+next ordinal, which devmgr answers once the restart's job is done: `NO_DEVICE` when the create was
+refused, and a driver served there fails the phase. The phase then withdraws the gate, and oomd's
+next act stops memhog, or svctest stops it through `caps[27]` when no oomd stops it. It requires
+devmgr's line for the refusal and its first retry in logd's history through `caps[6]`, stamped after
+the kill; once the window has ended, devmgr serving the retried driver at the `rtc` class's next
+ordinal on `caps[19]` within 90 s, before the next phase kills it, since devmgr restarts no driver
+that dies before its batch settles and serves it, and that driver a new process; and devmgr's line
+for a retry of its create ([devmgr
 responsibilities](../devmgr/docs/responsibilities.md#create-retry)). The `timed_rtc_restart` phase
 kills the RTC driver (`cmos-rtc` on x86-64, `goldfish-rtc` on riscv64) through `caps[26]` and waits
 for devmgr's restart of it, then kills timed (its recipe's `argv = timed` names it), and requires
@@ -659,25 +658,25 @@ check fails. In the same window the `logd_reserve` phase makes five more checks
 (`critical_creates.rs`), the second, third and fourth skipped, each logging the skip line, when the
 staged set does not declare their fixture; they share its window because svcmgr restarts memhog at
 most three times a window and the boot's other memhog windows spend them. After the kill, check 1:
-svctest's own raw `CREATE_FROM_FILE` of `/tests/fixtures/programs/spawn-target`, outside the
+svctest's own raw `CREATE_FROM_FILE` of `/system/tests/fixtures/programs/spawn-target`, outside the
 reserve, must be refused with `OUT_OF_MEMORY` and no other label, the one label svcmgr's memory wait
 for a restart holds; the phase destroys each child it creates, waits for memhog's next tick to take
 back what the destroy freed, and tries up to four times, so a create the killed logd's freed frames
 serve before that tick is made again. Check 2 runs when the set declares `reserve-creator`: the
 fixture, a service in the system reserve, makes a `CREATE_FROM_FILE | CREATE_RESERVE` of
-`/tests/fixtures/programs/spawn-target` inside the window, which must succeed. After the kill, check
-3 runs when the set declares `crasher-worker`: the phase has the fixture's worker fault inside the
-window and requires the fixture's next instance to answer, after the window, with a new nonce. Check
-3 passes whether or not its restart falls in the gap the killed instances' freed frames open before
-memhog's next tick, as for logd above, so it shows the restart is held and made, not that the
-refusal was `OUT_OF_MEMORY`, which check 1 shows. Check 4 runs with check 2: before the window
-svctest copies `spawn-target` to `/data/svctest/reserve-staged` and renames the copy to
+`/system/tests/fixtures/programs/spawn-target` inside the window, which must succeed. After the
+kill, check 3 runs when the set declares `crasher-worker`: the phase has the fixture's worker fault
+inside the window and requires the fixture's next instance to answer, after the window, with a new
+nonce. Check 3 passes whether or not its restart falls in the gap the killed instances' freed frames
+open before memhog's next tick, as for logd above, so it shows the restart is held and made, not
+that the refusal was `OUT_OF_MEMORY`, which check 1 shows. Check 4 runs with check 2: before the
+window svctest copies `spawn-target` to `/data/svctest/reserve-staged` and renames the copy to
 `/data/svctest/reserve-target`, and inside it the fixture walks to the renamed file and makes a
 `CREATE_FROM_FILE | CREATE_RESERVE` of it, which must succeed: a rename makes the destination's
 node, so the walk is warm and takes no page of the driver's node table (svctest cannot write the
 root volume, and the `/data` driver runs the same code). Check 5, first in the window, before the
-kill: svctest walks each of the 128 empty files under `/tests/fixtures/cold-names/`, which the build
-installs on the root volume of a test image and nothing walks before
+kill: svctest walks each of the 128 empty files under `/system/tests/fixtures/cold-names/`, which
+the build installs on the root volume of a test image and nothing walks before
 (`svctest_fixtures::COLD_NAMES`); each walk must succeed or be refused `OutOfResources`, and at
 least one must be refused, since their nodes need a page of the root mount's driver's node table,
 which the driver charges to a sub-node outside the reserve. After the window the first name refused
@@ -687,12 +686,13 @@ frames only at its next tick, and a walk in that gap would take its page from th
 node. The phase's line `logd_reserve: creates at critical memory, ...` reports `renamed_create`,
 `cold_walks_refused=<n>/128` and `cold_walks_ms`, how long the walks delayed the kill.
 
-Every seed is seed-only in svcmgr's registry. The no-authority `pwrmgr.deny` cap is
-public, so svctest resolves it through `QUERY_ENDPOINT` on its per-process `service_registry_cap`
-and spends no seed slot on it; it drives the pwrmgr cap-deny phase, which requires an `UNAUTHORIZED`
-reply to `SHUTDOWN`. The public `acpid.deny` is resolved the same way and drives the
-`acpid_power_deny` phase, which requires an `UNAUTHORIZED` reply carrying no cap to `SLEEP(5)`,
-to `QUERY_SLEEP(5)`, to `RESET` and to `WAIT_EVENT`.
+Every seed is seed-only in svcmgr's registry. The no-authority `pwrmgr.deny` cap, which pwrmgr's
+test recipe publishes in the svctest images, is public, so svctest resolves it through
+`QUERY_ENDPOINT` on its per-process `service_registry_cap` and spends no seed slot on it; it drives
+the pwrmgr cap-deny phase, which requires an `UNAUTHORIZED` reply to `SHUTDOWN`. The public
+`acpid.deny` is resolved the same way and drives the `acpid_power_deny` phase, which requires an
+`UNAUTHORIZED` reply carrying no cap to `SLEEP(5)`, to `QUERY_SLEEP(5)`, to `RESET` and to
+`WAIT_EVENT`.
 
 The `svcmgr_worker_fault_restart` phase skips when the staged fixture set does not declare
 `crasher-worker`; declared, it fails if `crasher.worker` is not published within 10 s. It reads the
@@ -735,9 +735,9 @@ the staged set declares it, both with the program class; through the SEND it car
 stopsrc's `PROBE` `SUCCESS`, and through the fixture's `:deny` SEND, which `QUERY_ENDPOINT`
 resolves, both must reply `UNAUTHORIZED`. With `stopsrc` declared, the phase also checks that svcmgr
 creates the source contained: through `caps[26]`, `LIST_PROCESSES` must list one new process named
-`/tests/fixtures/service-modes`, the job's first argv word, after `START_JOB`; once the fixture has
-exited (`EXIT`, which leaves the job running) and its next instance answers `PROBE` with a new
-nonce, the job's badge must leave the list within 2 s. With `crasher-worker` declared,
+`/system/tests/fixtures/service-modes`, the job's first argv word, after `START_JOB`; once the
+fixture has exited (`EXIT`, which leaves the job running) and its next instance answers `PROBE` with
+a new nonce, the job's badge must leave the list within 2 s. With `crasher-worker` declared,
 `STOP_CANDIDATE` of its listed key must reply `SUCCESS`, the fixture must then answer
 `PROBE_INSTANCE` with a new instance's nonce, the restart its `on_failure` policy makes of the
 `EXIT_KILLED` death, and the same key must then reply `NO_CANDIDATE`; without it, the phase logs the
@@ -749,30 +749,30 @@ fixture set does not declare `memhog`. It waits for the pressure level to read `
 which fills memory until the level reads `CRITICAL`. With oomd's `OOMD_STOP=yes`, it waits for the
 level to fall to `NORMAL` and checks that oomd logged exactly one `stopped memhog: ` line after at
 least its grace critical, and no advice line. The phase also opens, through `caps[15]`, an operator
-session whose leader runs `/tests/fixtures/programs/crashme oom-hold 512`, a job larger than
-`stopsrc`'s; oomd must log one `stopped /tests/fixtures/programs/crashme: ` line before its stop of
-`stopsrc`'s job, then stop the session, whose relay gives the leader's end, and then memhog. When
-the set declares `stopsrc`, the phase first sends the fixture `EXIT`, waits for its restarted
+session whose leader runs `/system/tests/fixtures/programs/crashme oom-hold 512`, a job larger than
+`stopsrc`'s; oomd must log one `stopped /system/tests/fixtures/programs/crashme: ` line before its
+stop of `stopsrc`'s job, then stop the session, whose relay gives the leader's end, and then memhog.
+When the set declares `stopsrc`, the phase first sends the fixture `EXIT`, waits for its restarted
 instance's new nonce, so the source oomd finds started after oomd, and has it start a job of 64
 pages; oomd must then log one `stopped stopsrc-job: ` line before its stop of memhog, and the
 fixture must report the job stopped. When crashd is staged with a stall and `stopsrc` is declared, a
-child (`/tests/fixtures/programs/crashme oom-touch 1024`) writes the pages of a demand region in
-turn during the fill, and crashd logs the write memmgr declines held, then resumed. After starting
-stopsrc's job and before the fill, the phase sets stopsrc's gate, which oomd stops after every job
-and session and before every service and fails to stop while it is set, so oomd stops nothing past
-it and logs a failed stop of `stopsrc-gate` at each act. Once sessiond lists no candidate, the phase
-sends the child its `go`, then waits, allocating nothing, for crashd's `held` line for the child's
-badge, and withdraws the gate: oomd's next act stops memhog, and crashd resumes the write. The pages
-oomd's last stop freed lie above the reserve until memhog's next top-up takes them back, and the
-child's writes spend them, so one write is always declined, however late it comes. The phase first
-checks that crashd's stall outlasts what oomd takes from the gate's withdrawal to memhog's stop: a
-cooldown. With crashd staged but `stopsrc` not, the phase skips the held write and logs
-`phase=oom_policy skipped: <stopsrc's recipe> not staged`. With `OOMD_STOP=no`, it checks that
-memhog stays running and the level stays `CRITICAL` past the grace, the cooldown and 2000 ms, that
-oomd logged at least one `would stop ` line, which names the operator session while one is open, and
-no stop, and then stops memhog itself through `caps[27]`, by the key svcmgr listed it under before
-the fill. In every case memhog's next instance answers `PROBE` with a new nonce and 0 pages
-([oomd](../oomd/README.md)).
+child (`/system/tests/fixtures/programs/crashme oom-touch 1024`) writes the pages of a demand region
+in turn during the fill, and crashd logs the write memmgr declines held, then resumed. After
+starting stopsrc's job and before the fill, the phase sets stopsrc's gate, which oomd stops after
+every job and session and before every service and fails to stop while it is set, so oomd stops
+nothing past it and logs a failed stop of `stopsrc-gate` at each act. Once sessiond lists no
+candidate, the phase sends the child its `go`, then waits, allocating nothing, for crashd's `held`
+line for the child's badge, and withdraws the gate: oomd's next act stops memhog, and crashd resumes
+the write. The pages oomd's last stop freed lie above the reserve until memhog's next top-up takes
+them back, and the child's writes spend them, so one write is always declined, however late it
+comes. The phase first checks that crashd's stall outlasts what oomd takes from the gate's
+withdrawal to memhog's stop: a cooldown. With crashd staged but `stopsrc` not, the phase skips the
+held write and logs `phase=oom_policy skipped: <stopsrc's recipe> not staged`. With `OOMD_STOP=no`,
+it checks that memhog stays running and the level stays `CRITICAL` past the grace, the cooldown and
+2000 ms, that oomd logged at least one `would stop ` line, which names the operator session while
+one is open, and no stop, and then stops memhog itself through `caps[27]`, by the key svcmgr listed
+it under before the fill. In every case memhog's next instance answers `PROBE` with a new nonce and
+0 pages ([oomd](../oomd/README.md)).
 
 The `sessiond_operator` phase (`phases/sessiond.rs`, right after the svcmgr phases) fails when
 `caps[15]` is not set. Through the stop SEND svcmgr hands svctest for sessiond, operator labels must
@@ -783,17 +783,17 @@ rights replies `INVALID_ARGUMENT`: a POST cap as `REGISTER_INTERFACE`'s end queu
 `OPEN_SESSION`'s relay, and a notification as `SESSION_STDIO`'s memory cap, which also ends the
 session, whose relay is then posted. A session runs the [`leader`](../fixtures/leader/README.md)
 fixture (`echo`), lists with `RANK_SESSION` under its key and its job
-(`/tests/fixtures/programs/crashme oom-hold 16`) with `RANK_JOB` under
-`/tests/fixtures/programs/crashme` with at least 16 pages; `STOP_CANDIDATE` of the job leaves the
-leader answering. The leader's exit gives status 0 on the relay and its key `NO_CANDIDATE` after; a
-second session stopped whole gives `EXIT_KILLED` ([sessiond](../sessiond/README.md)).
+(`/system/tests/fixtures/programs/crashme oom-hold 16`) with `RANK_JOB` under
+`/system/tests/fixtures/programs/crashme` with at least 16 pages; `STOP_CANDIDATE` of the job leaves
+the leader answering. The leader's exit gives status 0 on the relay and its key `NO_CANDIDATE`
+after; a second session stopped whole gives `EXIT_KILLED` ([sessiond](../sessiond/README.md)).
 
 ---
 
 ## Child Modes
 
-Several phases respawn `/tests/svctest` with a role token as `argv[1]`. `main` hands the token
-to `reentry::dispatch`, which tries each owning module's `reentry_main`; a matching role runs
+Several phases respawn `/system/tests/svctest` with a role token as `argv[1]`. `main` hands the
+token to `reentry::dispatch`, which tries each owning module's `reentry_main`; a matching role runs
 its child body and exits (`park-child`, `reclaim-child`, `open-reclaim-child`, `node-reclaim-child`,
 and `no-receiver-child`, and `blk-region-child` park until their spawner tears them down), and an
 unmatched token falls through to the normal run.
@@ -858,12 +858,12 @@ unmatched token falls through to the normal run.
 
 ## Fixtures
 
-Phases spawn these fixtures from `/tests/fixtures/programs/`
+Phases spawn these fixtures from `/system/tests/fixtures/programs/`
 ([services/fixtures/README.md](../fixtures/README.md)): `spawn-target` (procmgr, pipes and the other
 spawning phases: whatever its arguments it prints `spawn-target ran` and exits 0), `stdiotest`
 (pipes, procmgr), `program-modes`
 ([services/fixtures/program-modes/README.md](../fixtures/program-modes/README.md)), one image run
-in a mode per phase: `narrow` (procmgr: it tries to start `/tests/fixtures/service-modes` and
+in a mode per phase: `narrow` (procmgr: it tries to start `/system/tests/fixtures/service-modes` and
 exits 0 only when refused `PermissionDenied`), `pipefault` (pipes), `stackoverflow` and
 `relrofault` (process faults and console whole lines), `capexhaust` (recv guard and console whole
 lines), `demandpaged` and `faultstorm` (pager), `threadchurn`,
@@ -883,7 +883,7 @@ own whose registration it refuses, svctest having declared itself undebuggable; 
 endpoint back and sees a second child declined by procmgr; and, for the `oom_policy` phase, an
 `oom-touch` child whose write crashd holds while memory is critical). The devmgr on-demand-bind
 phase registers a `WATCH_CLASS` watch on `caps[10]`, then sends `BIND_DRIVERS` on `caps[3]` over
-`/tests/drivers/`, which no drivers-directory pass at boot reads, so devmgr binds the
+`/system/tests/drivers/`, which no drivers-directory pass at boot reads, so devmgr binds the
 [`test-fault`](../drivers/test-fault/README.md) driver to the QEMU `pci-testdev` functions that
 `--test-devices` attaches, one instance each. The phase asks `caps[10]` for the fixtures: the two
 serving instances hold instance ordinals 0 and 1, and ordinal 2 answers `NO_DEVICE`;
@@ -941,7 +941,7 @@ message-signaled target it minted for it, on its control thread right after the 
 `WITHDRAWN`, and no request svctest makes observes the release end, so the `ram_accounted_identity`
 phase that ends the run asserts the identity again after it. The release phase runs last of the
 phases that use the fixture, since no fixture serves the class again in that boot. The
-`fs_block_faults` phase spawns a fatfs of its own from `/services/fs/fatfs` through procmgr,
+`fs_block_faults` phase spawns a fatfs of its own from `/system/services/fs/fatfs` through procmgr,
 delivers it a block endpoint a thread of its own serves from a RAM FAT16 volume, and tears it down
 with `DESTROY_PROCESS`. Its first case checks from the block server's log of writes that a 4 KiB
 `FS_WRITE_MEMORY` over consecutive clusters is one `BLK_WRITE_REGION` of its sectors, and that
@@ -981,29 +981,29 @@ the build-synthesised `/data/svctest/large.bin` and write their scratch files un
 and creates, rewrites and removes the scratch file `/data/svctest/fsbench-write.bin`. The vfsd
 unmount phases hold `/data/test.txt` and `/data/svctest/large.bin` open across an unforced and a
 forced unmount of `/data`, and a `stale-map-child` maps a cache page of `/data/test.txt`; while
-`/data` is unmounted they mount the data partition over `/config/svcmgr/tests`, the root
+`/data` is unmounted they mount the data partition over `/system/config/svcmgr/tests`, the root
 filesystem's directory of svctest's own recipe, read `test.txt` there, and after unmounting it read
-`/config/svcmgr/tests/svctest.svc` through the fall-through again. The `vfsd_driver_death` phase
-holds a file on `/data` open and kills the data mount's fs driver (found by its name `fatfs:/data`)
-through a debug attach `RESTART_BURST` times; the first time a worker thread ends the driver with
-exit code 43 and its main thread then exits with 44 (`phases/thread_exits.rs`), and vfsd's line
-about the death must carry the reason of code 43, the process's, which procmgr's relay gives. Each
-time vfsd restarts the driver, a new `fatfs:/data` is listed, `/data/test.txt` reads again, `/data`
-is never not found, and the open file is stale. One more kill finds the restart budget spent: vfsd
-tears the mount down, `/data` falls through and is not found, and a fresh `MOUNT` at `/data`
-succeeds on the same disk. They mount `/data` again and set svctest's cwd to it before they end. The
-`vfsd_namespace_stray_caps` phase after them mounts the data partition over `/config/svcmgr/tests`
-in place of `/data`, sends requests carrying caps through vfsd's synthetic `/config`, and mounts
-`/data` again and sets the cwd to it before it ends. The `vfsd_undelivered_lookup_caps` phase
-spawns a child whose `CSpace` cannot take a cap, which makes more fall-through lookups on the system
-root than vfsd's `CSpace` has free slots, each reply failing its transfer, and then requires vfsd to
-answer svctest's own fall-through lookup with a node cap. When a storage statement is staged
-(`mkdisk --split-data`, which names the data partition on the disk at the second disk's slot for
-`/data`), the data role at any other path resolves on the boot disk, which carries none: the unmount
-phases mount nothing over `/config/svcmgr/tests`, the `vfsd_namespace_stray_caps` phase is skipped,
-and the mounted-partition phase expects `NO_MOUNT` where it otherwise expects `TABLE_FULL`. The
-sysroot placement of all of these is listed in [docs/testing.md § Sysroot
-layout](../../docs/testing.md#sysroot-layout).
+`/system/config/svcmgr/tests/svctest.svc` through the fall-through again. The `vfsd_driver_death`
+phase holds a file on `/data` open and kills the data mount's fs driver (found by its name
+`fatfs:/data`) through a debug attach `RESTART_BURST` times; the first time a worker thread ends the
+driver with exit code 43 and its main thread then exits with 44 (`phases/thread_exits.rs`), and
+vfsd's line about the death must carry the reason of code 43, the process's, which procmgr's relay
+gives. Each time vfsd restarts the driver, a new `fatfs:/data` is listed, `/data/test.txt` reads
+again, `/data` is never not found, and the open file is stale. One more kill finds the restart
+budget spent: vfsd tears the mount down, `/data` falls through and is not found, and a fresh `MOUNT`
+at `/data` succeeds on the same disk. They mount `/data` again and set svctest's cwd to it before
+they end. The `vfsd_namespace_stray_caps` phase after them mounts the data partition over
+`/system/config/svcmgr/tests` in place of `/data`, sends requests carrying caps through vfsd's
+synthetic `/system/config`, and mounts `/data` again and sets the cwd to it before it ends. The
+`vfsd_undelivered_lookup_caps` phase spawns a child whose `CSpace` cannot take a cap, which makes
+more fall-through lookups on the system root than vfsd's `CSpace` has free slots, each reply failing
+its transfer, and then requires vfsd to answer svctest's own fall-through lookup with a node cap.
+When a storage statement is staged (`mkdisk --split-data`, which names the data partition on the
+disk at the second disk's slot for `/data`), the data role at any other path resolves on the boot
+disk, which carries none: the unmount phases mount nothing over `/system/config/svcmgr/tests`, the
+`vfsd_namespace_stray_caps` phase is skipped, and the mounted-partition phase expects `NO_MOUNT`
+where it otherwise expects `TABLE_FULL`. The sysroot placement of all of these is listed in
+[docs/testing.md § Sysroot layout](../../docs/testing.md#sysroot-layout).
 
 ---
 

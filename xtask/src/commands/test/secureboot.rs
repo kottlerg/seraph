@@ -49,7 +49,7 @@ use crate::secure_boot::{DevKeys, enroll, sign};
 use crate::util::{require_tool, step};
 
 /// The sysroot path of the installed bootloader.
-const BOOTLOADER: &str = "boot/boot.efi";
+const BOOTLOADER: &str = "system/kernel/boot.efi";
 
 /// The bootloader's line once the firmware verified it
 /// (`core/boot/src/secure_boot.rs`).

@@ -40,10 +40,10 @@ pub fn pipes_phase(_: &Caps)
 
     // ── (1) spawn-target capture ─────────────────────────────────────────────
     {
-        let mut child = Command::new("/tests/fixtures/programs/spawn-target")
+        let mut child = Command::new("/system/tests/fixtures/programs/spawn-target")
             .stdout(Stdio::piped())
             .spawn()
-            .expect("spawn /tests/fixtures/programs/spawn-target (piped) failed");
+            .expect("spawn /system/tests/fixtures/programs/spawn-target (piped) failed");
         let mut stdout_bytes = Vec::new();
         {
             let mut out = child
@@ -75,12 +75,12 @@ pub fn pipes_phase(_: &Caps)
 
     // ── (2) stdiotest round-trip ──────────────────────────────────────
     {
-        let mut child = Command::new("/tests/fixtures/programs/stdiotest")
+        let mut child = Command::new("/system/tests/fixtures/programs/stdiotest")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .expect("spawn /tests/fixtures/programs/stdiotest (piped) failed");
+            .expect("spawn /system/tests/fixtures/programs/stdiotest (piped) failed");
 
         // The child blocks on stdin until the write below, so it is alive:
         // a piped `try_wait` must report that without blocking.
@@ -159,7 +159,7 @@ pub fn pipes_phase(_: &Caps)
 
     // ── (3) Command::output() round-trip ──────────────────────────────
     {
-        let output = Command::new("/tests/fixtures/programs/spawn-target")
+        let output = Command::new("/system/tests/fixtures/programs/spawn-target")
             .output()
             .expect("Command::output on spawn-target failed");
         assert!(

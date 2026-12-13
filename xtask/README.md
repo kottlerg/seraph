@@ -212,7 +212,7 @@ image under `system/services/`, `programs/` and `system/tests/` (under its insta
 role of its location, and the boot-module role when a bundle list names it as an entry;
 `/system/services/init` as `init` with the init role, and `/system/tests/ktest` too when the pack
 composes the ktest harness's bundle), every regular file under a data tree (`DATA_TREES` in
-`src/signing/mod.rs`: `system/config/devmgr/platform/` and `data/svctest/signed/`), under its
+`src/signing/mod.rs`: `system/config/devmgr/platform/` and `data/owners/svctest/signed/`), under its
 install path with the data role, which procmgr's verified read accepts, and the role of its bundle
 entry when a bundle list names it, every regular file of a configuration directory (`CONFIG_TREES`
 in `src/signing/mod.rs`: `system/config/svcmgr/services/`, whose files are `.svc` recipes, and
@@ -620,17 +620,17 @@ clippy, and compile and install every binary). Requires a populated, arch-tagged
 prior `cargo xtask build`.
 
 The mirror is authoritative over the rootfs-managed subtrees (`system/config/`,
-`data/`): files deleted from `rootfs/` are pruned from the sysroot, while
-build-owned trees (`system/kernel/`, `esp/`, `system/services/`, `programs/`, `system/tests/`) and
-the synthesised `data/svctest/` fixtures are left untouched. To pack a hand-staged sysroot that
-diverges from `rootfs/` — e.g. a test recipe copied from `sysroot/system/config/svcmgr/tests/` into
-`sysroot/system/config/svcmgr/services/` — use `--repack-only`, which skips the re-mirror and packs
-the sysroot as it stands (a plain repack would prune the hand-added recipe); the repository's data
-files (the log-level configuration and the platform tables) are installed in either case. Every
-pack, `--repack-only` included, re-signs the kernel, the ELF images and the other files a bundle
-list names in place ([§ Signing](#signing)), so a hand-staged image is packed with the local
-identity's signature, not its own. The mirror rules are owned by
-[rootfs/README.md](../rootfs/README.md).
+`system/tests/data/`, `data/`): files deleted from `rootfs/` are pruned from the sysroot, while
+build-owned trees (`system/kernel/`, `esp/`, `system/services/`, `programs/`, the rest of
+`system/tests/`) and the synthesised fixtures, which the build keeps by name, are left untouched. To
+pack a hand-staged sysroot that diverges from `rootfs/` — e.g. a test recipe copied from
+`sysroot/system/config/svcmgr/tests/` into `sysroot/system/config/svcmgr/services/` — use
+`--repack-only`, which skips the re-mirror and packs the sysroot as it stands (a plain repack would
+prune the hand-added recipe); the repository's data files (the log-level configuration and the
+platform tables) are installed in either case. Every pack, `--repack-only` included, re-signs the
+kernel, the ELF images and the other files a bundle list names in place ([§ Signing](#signing)), so
+a hand-staged image is packed with the local identity's signature, not its own. The mirror rules are
+owned by [rootfs/README.md](../rootfs/README.md).
 
 Every pack, `mkdisk`'s included, composes the ESP from the installed files: the bootloader and
 the kernel, and `sysroot/esp/EFI/seraph/bootstrap.bundle` for the harness recorded in

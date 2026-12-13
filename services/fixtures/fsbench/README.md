@@ -199,7 +199,7 @@ memory-cap `read` that returns `Interrupted` is retried, not a failure.
 
 | Document | Content |
 |---|---|
-| [docs/testing.md](../../../docs/testing.md) | Test fixtures under `/programs/` and the `/data/` fixtures |
+| [docs/testing.md](../../../docs/testing.md) | Test fixtures under `/programs/` and the `/system/tests/data/` and `/data/owners/` fixtures |
 | [Filesystem Driver Protocol](../../fs/docs/fs-driver-protocol.md) | `FS_READ`, `FS_READ_MEMORY` and `FS_WRITE_MEMORY`, the client read and write policy, and recorded `fsbench` results |
 | [rootfs/README.md](../../../rootfs/README.md) | Build-synthesised data fixtures |
 

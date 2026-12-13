@@ -524,16 +524,20 @@ sysroot/
                           # entries in xtask/src/commands/build.rs
                           # SPECS). Loaded by procmgr from the root
                           # partition via VFS at runtime.
-  data/                   # Data files used by fs / namespace tests
-                          # (from rootfs/), plus deterministic svctest
-                          # fixtures synthesised under data/svctest/,
-                          # which svctest also uses as scratch space;
-                          # data/svctest/signed/ is signed in the data
-                          # role (docs/signing.md § Signing).
-  crash/                  # Created empty: the directory crashd writes
+  data/
+    machine/              # The machine's state, on the root partition:
+      crash/              # Created empty: the directory crashd writes
                           # cores to (services/crashd/docs/core-format.md).
-  log/                    # Created empty: the directory logdisk writes
+      log/                # Created empty: the directory logdisk writes
                           # the log to (services/logdisk/README.md).
+      state/              # Created empty: svcmgr makes a recipe's
+                          # state/<name>/ in it (state = yes).
+    owners/               # The data partition's tree, mounted at
+                          # /data/owners: deterministic svctest fixtures
+                          # synthesised under data/owners/svctest/, which
+                          # svctest also uses as scratch space;
+                          # data/owners/svctest/signed/ is signed in the
+                          # data role (docs/signing.md § Signing).
 ```
 
 The UEFI firmware discovers the bootloader at `EFI/BOOT/BOOT<arch>.EFI`

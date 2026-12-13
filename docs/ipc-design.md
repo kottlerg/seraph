@@ -300,11 +300,12 @@ services it with the ordinary receive/reply cycle. See [Fault Handling](fault-ha
 
 ## Request Contract
 
-Implementation status: design intent; not yet implemented. The gate, its table type, the refusal
-reply and the capability-deletion rule below are built by
-[#1910](https://github.com/kottlerg/seraph/issues/1910), with one pilot namespace, and every other
-server moves to them in [#1911](https://github.com/kottlerg/seraph/issues/1911) to
-[#1918](https://github.com/kottlerg/seraph/issues/1918). Until its server moves, a protocol's
+Implementation status: the gate, its table type, the refusal reply and the capability-deletion
+rule below are implemented in `shared/ipc` (`ipc::gate`), and sessiond serves its requests through
+them ([shared/ipc/README.md](../shared/ipc/README.md) § Serving). Every other server moving to them
+is design intent; not yet implemented
+([#1911](https://github.com/kottlerg/seraph/issues/1911) to
+[#1918](https://github.com/kottlerg/seraph/issues/1918)). Until its server moves, a protocol's
 dispatcher checks its own labels, word counts and badges
 ([threat-model.md](threat-model.md) § IPC Handlers), and the namespace protocol checks its badged
 labels against its rights table

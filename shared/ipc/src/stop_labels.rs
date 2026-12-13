@@ -29,6 +29,7 @@ use core::prelude::rust_2024::*;
 
 use super::svcmgr_labels::{NAME_MAX, NAME_WORDS, pack_name, unpack_name};
 use crate::badge::{Badge, Kind, Rights};
+use crate::gate::{Count, Need, Row, WHOLE_LABEL};
 
 /// The stop kind, kind 1 with no rights, on svcmgr's service endpoint and on
 /// every stop source's (docs/capability-model.md § Kind and rights pattern):
@@ -59,8 +60,9 @@ pub const fn is_stop_badge(badge: u64) -> bool
 /// source holds over it. The reply is [`SUCCESS`] once it is stopped,
 /// [`NO_CANDIDATE`] when the key names no current candidate (it is gone,
 /// or never was one), [`UNAVAILABLE`] when the source cannot stop it now,
-/// and [`UNAUTHORIZED`] on a badge of another kind than [`STOP_AUTHORITY`].
-/// A refusal changes nothing.
+/// and [`UNAUTHORIZED`] on a badge of another kind than [`STOP_AUTHORITY`],
+/// or the request gate's `REQUEST_REFUSED` from a source that serves
+/// through it ([`rows`]). A refusal changes nothing.
 pub const STOP_CANDIDATE: u64 = 5;
 
 /// List the candidates the source would stop, one page per call.
@@ -72,8 +74,40 @@ pub const STOP_CANDIDATE: u64 = 5;
 /// bytes ([`pack_candidate`]); at most [`LIST_CANDIDATES_PAGE`] entries,
 /// and a page shorter than that ends the walk. [`UNAVAILABLE`] when the
 /// source cannot read its candidates now, [`UNAUTHORIZED`] on a badge
-/// of another kind than [`STOP_AUTHORITY`].
+/// of another kind than [`STOP_AUTHORITY`], or the gate's refusal as for
+/// [`STOP_CANDIDATE`].
 pub const LIST_CANDIDATES: u64 = 6;
+
+/// The stop protocol's labels.
+pub const LABELS: [u64; 2] = [STOP_CANDIDATE, LIST_CANDIDATES];
+
+/// The request gate's rows of the stop protocol (`crate::gate`), which a
+/// source that serves through the gate puts in its table, with its own
+/// operations `stop` for [`STOP_CANDIDATE`] and `list` for
+/// [`LIST_CANDIDATES`]: each label on the stop kind with no right, one data
+/// word and no capability.
+#[must_use]
+pub const fn rows<Op: Copy>(stop: Op, list: Op) -> [Row<Op>; 2]
+{
+    [
+        stop_row(stop, STOP_CANDIDATE),
+        stop_row(list, LIST_CANDIDATES),
+    ]
+}
+
+/// The row of the stop label `opcode` as [`rows`] gives it.
+const fn stop_row<Op>(op: Op, opcode: u64) -> Row<Op>
+{
+    Row {
+        op,
+        opcode,
+        mask: WHOLE_LABEL,
+        kind: STOP_AUTHORITY,
+        rights: Need::Nothing,
+        words: Count::exactly(1),
+        caps: Count::exactly(0),
+    }
+}
 
 /// Data words one [`LIST_CANDIDATES`] entry takes: the key, the rank, the
 /// pages, the name's length, and the name in [`NAME_MAX`] bytes.

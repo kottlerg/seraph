@@ -241,7 +241,7 @@ services/svctest/
         ├── pwrmgr.rs          # Shutdown cap-deny check, terminal shutdown, `reboot` role
         ├── svcmgr.rs          # Handover refused; publish gate; badged SEND; seed-only; round 2;
         │                      #   stray caps
-        ├── sessiond.rs        # sessiond's operator interface: badge gates, interface registration
+        ├── sessiond.rs        # sessiond's operator interface: gate refusals, interface registration
         │                      #   refusals, a session's leader, listed jobs, stopped whole
         ├── oom.rs             # Out-of-memory policy: memhog filled until oomd stops it, a
         │                      #   stop source's job stopped first, a held write resumed

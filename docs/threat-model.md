@@ -168,6 +168,10 @@ service executes as built, since procmgr verified it.
   source stays with the server and its trusted minters ([capability-model.md](capability-model.md) §
   Badges). A partition's block-device badge, for example, bounds every transfer to the partition
   (`resolve_lba` in `services/drivers/virtio/blk/src/main.rs`).
+- sessiond checks every request against one constant table before any handler runs, through the
+  request gate of `shared/ipc` (`ipc::gate`, `sessiond_labels::TABLE`): a request whose label,
+  badge kind, rights, word count or capability count no row admits is refused with one reply, and
+  its capabilities deleted ([ipc-design.md](ipc-design.md) § Request Contract).
 - A service's blocking receive loop routes its failures through `ipc::recv_guard::RecvGuard`, which
   backs off and ends the process when a failure persists, so a wedged receive cannot spin
   ([ipc-design.md](ipc-design.md) § Receive-Failure Policy; `shared/ipc/src/recv_guard.rs`).
@@ -228,7 +232,8 @@ service executes as built, since procmgr verified it.
   names, logd's sink control and flush requests and a client's decode of their replies, memmgr's
   grant reply and label classes, a stream label, vfsd's boot device record, a stop source's
   candidates, procmgr's process and child list entries, a PCI function word, a `MINT_CLASS_SEND`
-  request's class name, an input event word, the reason a `QUERY_PROCESS` answer gives, and the
+  request's class name, an input event word, the reason a `QUERY_PROCESS` answer gives, the request
+  gate's decision on sessiond's table (`shared/ipc/src/gate.rs`), and the
   decoders inside the syscall wrappers: a creator's bootstrap round, its positional slots and a
   child's request (`shared/ipc/src/bootstrap.rs`), devmgr's replies to a driver's ready, class
   and DMA calls (`shared/ipc/src/devmgr_client.rs`, `shared/ipc/src/devmgr_dma_client.rs`), and
@@ -240,15 +245,18 @@ service executes as built, since procmgr verified it.
   and each entry at any offset of any payload or reply) and whole to a short bound, each request,
   reply, slot entry, name, stop source, descriptor, list entry and candidate on every message or
   word up to its bounds, each label, event word and process answer on every value, each
-  snapshot part at every offset of a buffer past its size, and each syscall wrapper's decoder on
-  every message up to its bounds ([testing.md](testing.md) § Bounded verification); CI's `kani`
-  jobs run them.
+  snapshot part at every offset of a buffer past its size, each syscall wrapper's decoder on
+  every message up to its bounds, and the request gate on every label, badge and request up to its
+  bounds ([testing.md](testing.md) § Bounded verification); CI's `kani` jobs run them.
 
 **Gaps.**
 
-- Each server's dispatcher checks its own labels, word counts, versions and badges; no shared layer
-  checks them, and no review has yet covered every label of every service against this attacker. The
-  audit of this section ([#680](https://github.com/kottlerg/seraph/issues/680)) is the first.
+- Each server's dispatcher but sessiond's checks its own labels, word counts, versions and badges;
+  no shared layer checks them until the request gate's conversions
+  ([#1911](https://github.com/kottlerg/seraph/issues/1911) to
+  [#1918](https://github.com/kottlerg/seraph/issues/1918)), and no review has yet covered every
+  label of every service against this attacker. The audit of this section
+  ([#680](https://github.com/kottlerg/seraph/issues/680)) is the first.
 - [coding-standards.md](coding-standards.md) § Peer-Writable Memory governs how a server reads
   memory a client lent it and can still write: each value is read once, and every check and use
   reads that copy. The sites [peer-writable-memory.md](peer-writable-memory.md) marks as not

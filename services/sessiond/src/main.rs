@@ -25,6 +25,9 @@
 //! (`stop_labels::RANK_SESSION`). It refuses to open a session while memory
 //! is critical, so a stop of a session is not undone before the level falls.
 //!
+//! Every request passes the request gate (`ipc::gate`) on
+//! `sessiond_labels::TABLE` before a handler sees it.
+//!
 //! One thread serves the endpoint, and waits on one wait set over the
 //! endpoint, the death queue every leader's end posts to, and each
 //! interface's end queue. The list and stop paths allocate nothing: every
@@ -33,6 +36,7 @@
 //! list and stop paths stays within the touched stack, whatever the open
 //! path's frames take.
 
+use ipc::gate::{Admitted, gate};
 use ipc::serve::Reply;
 use ipc::{
     IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors, procmgr_labels,
@@ -269,52 +273,29 @@ impl Sessiond
         }
     }
 
-    /// Answer one request. The caps it carries are deleted after, but those
-    /// a handler keeps or moves, which it clears from `caps`.
+    /// Answer one request: the gate refuses what `sl::TABLE` does not admit,
+    /// its caps deleted. An admitted request's caps are deleted after its
+    /// handler, but those it keeps or moves, which it clears from `caps`.
     fn dispatch(&mut self, msg: &IpcMessage) -> IpcMessage
     {
+        let request = match gate(&sl::TABLE, msg)
+        {
+            Ok(request) => request,
+            Err(refused) => return refused.reply(),
+        };
         let mut caps = [0u64; syscall_abi::MSG_CAP_SLOTS_MAX];
-        for (slot, &cap) in caps.iter_mut().zip(msg.caps())
+        for (slot, &cap) in caps.iter_mut().zip(request.caps())
         {
             *slot = cap;
         }
-        let reply = if stop::is_stop_badge(msg.badge)
+        let reply = match request.op()
         {
-            match msg.label
-            {
-                stop::LIST_CANDIDATES => self.list(msg.word(0)),
-                stop::STOP_CANDIDATE => self.stop(msg.word(0)),
-                sl::REGISTER_INTERFACE
-                | sl::OPEN_SESSION
-                | sl::SESSION_STDIO
-                | sl::START_SESSION => IpcMessage::new(sl::UNAUTHORIZED),
-                _ => IpcMessage::new(sl::UNKNOWN_OPCODE),
-            }
-        }
-        else if sl::served_on(msg.label, msg.badge)
-        {
-            match msg.label
-            {
-                sl::REGISTER_INTERFACE => self.register(msg, &mut caps),
-                sl::OPEN_SESSION => self.open(msg.word(0), &mut caps),
-                sl::SESSION_STDIO => self.stdio(msg, &mut caps),
-                sl::START_SESSION => self.start_session(msg.word(0), msg.word(1)),
-                _ => IpcMessage::new(sl::UNKNOWN_OPCODE),
-            }
-        }
-        // A badge the operator labels are served on, carrying another label:
-        // a stop label is refused, any other is unknown.
-        else if sl::served_on(sl::REGISTER_INTERFACE, msg.badge)
-        {
-            match msg.label
-            {
-                stop::LIST_CANDIDATES | stop::STOP_CANDIDATE => IpcMessage::new(sl::UNAUTHORIZED),
-                _ => IpcMessage::new(sl::UNKNOWN_OPCODE),
-            }
-        }
-        else
-        {
-            IpcMessage::new(sl::UNAUTHORIZED)
+            sl::Op::Register => self.register(request.word(0), &mut caps),
+            sl::Op::Open => self.open(request.word(0), &mut caps),
+            sl::Op::Stdio => self.stdio(&request, &mut caps),
+            sl::Op::Start => self.start_session(request.word(0), request.word(1)),
+            sl::Op::ListCandidates => self.list(request.word(0)),
+            sl::Op::StopCandidate => self.stop(request.word(0)),
         };
         for cap in caps.into_iter().filter(|&cap| cap != 0)
         {
@@ -335,16 +316,11 @@ impl Sessiond
         self.interfaces.find(|i| i.nonce == nonce)
     }
 
-    /// `REGISTER_INTERFACE`: `data[0]` the nonce, `data[1]` the version,
-    /// `caps[0]` the end queue's RECV cap, kept on success.
+    /// `REGISTER_INTERFACE`: `nonce` from `data[0]`, `caps[0]` the end
+    /// queue's RECV cap, kept on success.
     #[inline(never)]
-    fn register(&mut self, msg: &IpcMessage, caps: &mut [u64]) -> IpcMessage
+    fn register(&mut self, nonce: u64, caps: &mut [u64]) -> IpcMessage
     {
-        if msg.word(1) != u64::from(ipc::SESSIOND_LABELS_VERSION)
-        {
-            return IpcMessage::new(sl::VERSION_MISMATCH);
-        }
-        let nonce = msg.word(0);
         let queue = caps.first().copied().unwrap_or(0);
         if nonce == 0
             || !cap_is(
@@ -714,7 +690,7 @@ impl Sessiond
         reason = "clippy adds up each 576-byte message of the builder chains and calls without \
                   overlap; this is the open path, which runs only while memory is not critical"
     )]
-    fn stdio(&mut self, msg: &IpcMessage, caps: &mut [u64]) -> IpcMessage
+    fn stdio(&mut self, msg: &Admitted<'_, sl::Op>, caps: &mut [u64]) -> IpcMessage
     {
         let handle = match self.pending(msg.word(0), msg.word(1))
         {

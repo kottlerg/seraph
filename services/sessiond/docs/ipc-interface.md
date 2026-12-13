@@ -22,13 +22,27 @@ from svcmgr's `LIST_STOP_SOURCES` ([svcmgr IPC Interface](../../svcmgr/docs/ipc-
 Label 7). The endpoint persists across sessiond's restarts, so a SEND that is held reaches the next
 instance.
 
-| Badge carries | Labels served | Any other label |
-|---|---|---|
-| The stop kind (`stop_labels::is_stop_badge`) | `STOP_CANDIDATE` (5), `LIST_CANDIDATES` (6) | `UNAUTHORIZED` for an operator label, `UNKNOWN_OPCODE` otherwise |
-| `OPERATOR_AUTHORITY` (right 0 of the client kind) | `REGISTER_INTERFACE` (1), `OPEN_SESSION` (2), `SESSION_STDIO` (3), `START_SESSION` (4) | `UNAUTHORIZED` for a stop label, `UNKNOWN_OPCODE` otherwise |
-| neither | none | `UNAUTHORIZED` |
+sessiond checks every request against its gate table, `sessiond_labels::TABLE`, before any handler
+runs, through the request gate of `shared/ipc` ([IPC Design](../../../docs/ipc-design.md) § Request
+Contract). Each row admits one label on one badge kind with the data words and caps below; the gate
+refuses any other request with `REQUEST_REFUSED` and its reason in `data[0]`, deletes its caps, and
+changes nothing, so a gate refusal at any step of § Opening a session leaves the session as it was.
+The reply codes of each label below answer the refusals sessiond makes on a request's content.
 
-Every cap a request carries that sessiond does not keep or move is deleted, whatever the reply.
+| Label | Badge | Data words | Caps |
+|---|---|---|---|
+| `REGISTER_INTERFACE` (1) | Client kind with `OPERATOR_AUTHORITY` (right 0) | 1 | 1 |
+| `OPEN_SESSION` (2) | Client kind with `OPERATOR_AUTHORITY` | 1 | 1 |
+| `SESSION_STDIO` (3) | Client kind with `OPERATOR_AUTHORITY` | 4 | 0 to 3 |
+| `START_SESSION` (4) | Client kind with `OPERATOR_AUTHORITY` | 2 | 0 |
+| `STOP_CANDIDATE` (5) | The stop kind (`stop_labels::STOP_AUTHORITY`) | 1 | 0 |
+| `LIST_CANDIDATES` (6) | The stop kind | 1 | 0 |
+
+`SESSION_STDIO` admits fewer than its three caps because the kernel delivers a request whose cap
+transfer failed after the sender was committed with none ([IPC Design](../../../docs/ipc-design.md)
+§ Receive-Failure Policy); sessiond refuses it with `INVALID_ARGUMENT` and ends the session, as it
+does a cap of the wrong type. Every cap an admitted request carries that sessiond does not keep or
+move is deleted, whatever the reply.
 
 ---
 
@@ -63,8 +77,8 @@ the operator SEND:
 The interface learns of the session's end from the relay, which procmgr posts once, after it has
 torn the leader down: the leader's exit reason, its fault, or `EXIT_KILLED` for a destroy. No ring
 is mapped by a leader before step 2, so after a refusal at step 1 no leader holds one. A refusal at
-step 2 other than `UNKNOWN_INTERFACE` and `NO_SESSION`, and a refusal at step 3 other than those
-two, ends the session, and its relay is posted. ruststd's
+step 2 other than `UNKNOWN_INTERFACE`, `NO_SESSION` and the gate's `REQUEST_REFUSED`, and a
+refusal at step 3 other than those three, ends the session, and its relay is posted. ruststd's
 `std::os::seraph::process::SessionStdio` makes the three pipes and the relay, hands over their
 caps, and returns each ring to memmgr once the relay has been read, or at once after a refusal at
 step 1 ([runtime/ruststd/README.md](../../../runtime/ruststd/README.md)).
@@ -76,7 +90,6 @@ step 1 ([runtime/ruststd/README.md](../../../runtime/ruststd/README.md)).
 | Field | Value |
 |---|---|
 | `data[0]` | The interface's nonce, nonzero |
-| `data[1]` | `SESSIOND_LABELS_VERSION` (currently `1`) |
 | `caps[0]` | A RECV cap on the end queue the interface registered on itself with procmgr's `REGISTER_END_QUEUE`; kept on success |
 
 sessiond adds the queue to its wait set, and ends every session of the interface when the queue
@@ -85,8 +98,7 @@ receives an entry, the interface's end, whatever ended it.
 | Reply | When |
 |---|---|
 | `SUCCESS` (0) | Registered |
-| `VERSION_MISMATCH` (8) | `data[1]` is another version |
-| `INVALID_ARGUMENT` (5) | A zero nonce, a nonce already registered, no cap or a cap that is not an EventQueue with `RECV`, or a queue the wait set refuses |
+| `INVALID_ARGUMENT` (5) | A zero nonce, a nonce already registered, a cap that is not an EventQueue with `RECV`, or a queue the wait set refuses |
 | `TABLE_FULL` (4) | `INTERFACE_MAX` interfaces are registered |
 
 ---
@@ -102,7 +114,7 @@ receives an entry, the interface's end, whatever ended it.
 |---|---|
 | `SUCCESS` (0) | The leader is created, suspended; `data[0]` is the session's key |
 | `UNKNOWN_INTERFACE` (2) | No interface holds the nonce |
-| `INVALID_ARGUMENT` (5) | No cap, or a cap that is not an EventQueue with `POST` |
+| `INVALID_ARGUMENT` (5) | A cap that is not an EventQueue with `POST` |
 | `MEMORY_CRITICAL` (3) | memmgr's pressure level reads `CRITICAL`; the interface waits for it to change and asks again |
 | `TABLE_FULL` (4) | `SESSION_MAX` sessions are held |
 | `CREATE_FAILED` (6) | The node or the leader was not made; `data[0]` is memmgr's or procmgr's error, or 0 for a step of sessiond's own (the lookup of the leader's binary, a derivation, a death binding) |
@@ -154,7 +166,8 @@ working directory, then `START_PROCESS`.
 ## Label 5: `STOP_CANDIDATE`
 
 On a stop-kind badge, as [svcmgr IPC Interface](../../svcmgr/docs/ipc-interface.md)
-§ Label 5 specifies the label for every source. `data[0]` is the key:
+§ Label 5 specifies the label for every source; the gate refuses a badge of another kind with
+`REQUEST_REFUSED`, where svcmgr replies `UNAUTHORIZED`. `data[0]` is the key:
 
 - A session's key, of a started session: sessiond destroys the leader, procmgr destroys every
   process below it and posts the relay, and sessiond releases the session's node. `SUCCESS`.
@@ -168,8 +181,9 @@ On a stop-kind badge, as [svcmgr IPC Interface](../../svcmgr/docs/ipc-interface.
 ## Label 6: `LIST_CANDIDATES`
 
 On a stop-kind badge, as [svcmgr IPC Interface](../../svcmgr/docs/ipc-interface.md)
-§ Label 6 specifies the label for every source. The walk visits each started session in slot
-order, the session first, then each child of its leader:
+§ Label 6 specifies the label for every source, a badge of another kind refused as for Label 5.
+The walk visits each started session in slot order, the session first, then each child of its
+leader:
 
 | Candidate | Key | Rank | Pages | Name |
 |---|---|---|---|---|

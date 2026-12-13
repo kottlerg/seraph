@@ -10,11 +10,14 @@
 //!
 //! sessiond serves every label on the one endpoint its recipe provides, as
 //! [`crate::published_names::SESSIOND_OPERATOR`] on a client badge carrying
-//! [`OPERATOR_AUTHORITY`]: the interface labels on a client badge carrying
-//! that right ([`served_on`]), and [`crate::stop_labels`] on a badge of the stop kind
+//! [`OPERATOR_AUTHORITY`], through the request gate ([`crate::gate`]) and its
+//! table [`TABLE`]: the interface labels on a client badge carrying that
+//! right, and [`crate::stop_labels`] on a badge of the stop kind
 //! [`crate::stop_labels::STOP_AUTHORITY`], which only the SEND svcmgr hands a
-//! stop-authority holder carries. Each refuses every other badge with
-//! [`UNAUTHORIZED`]. The interface labels avoid the stop labels' values.
+//! stop-authority holder carries. The gate refuses every other request, with
+//! [`crate::gate::REQUEST_REFUSED`], and deletes its capabilities; the reply
+//! codes below answer the refusals the handlers make on a request's content.
+//! The interface labels avoid the stop labels' values.
 //!
 //! An interface names itself by a nonce, a random nonzero value it draws and
 //! registers ([`REGISTER_INTERFACE`]); the nonce confers nothing beyond the
@@ -29,7 +32,9 @@
 #[cfg(feature = "rustc-dep-of-std")]
 use core::prelude::rust_2024::*;
 
-use crate::badge::{Badge, Kind, Rights};
+use crate::badge::{Kind, Rights};
+use crate::gate::{BadgeLayout, Count, Need, Row, Table, WHOLE_LABEL};
+use crate::stop_labels;
 
 /// Right of a client badge on sessiond's endpoint, right 0 of kind 0
 /// (docs/capability-model.md § Kind and rights pattern): the authority to
@@ -43,32 +48,12 @@ pub const OPERATOR_AUTHORITY: Rights = Rights::bit::<0>();
 /// stop source serves (`crate::stop_labels`).
 pub const CLIENT_RIGHTS: Rights = OPERATOR_AUTHORITY;
 
-/// Whether sessiond serves `label` on `badge` as an operator label:
-/// [`REGISTER_INTERFACE`], [`OPEN_SESSION`], [`SESSION_STDIO`] and
-/// [`START_SESSION`] on a client badge carrying [`OPERATOR_AUTHORITY`]; no
-/// other label. The stop labels are gated on the stop kind
-/// (`crate::stop_labels`).
-#[must_use]
-pub const fn served_on(label: u64, badge: u64) -> bool
-{
-    let badge = Badge::from_raw(badge);
-    match label
-    {
-        REGISTER_INTERFACE | OPEN_SESSION | SESSION_STDIO | START_SESSION =>
-        {
-            badge.grants(Kind::CLIENT, OPERATOR_AUTHORITY)
-        }
-        _ => false,
-    }
-}
-
-/// Register an interface: `data[0]` its nonce, nonzero, `data[1]`
-/// [`crate::SESSIOND_LABELS_VERSION`], `caps[0]` a RECV cap on the end
-/// queue the interface registered on itself with procmgr
+/// Register an interface: `data[0]` its nonce, nonzero, `caps[0]` a RECV
+/// cap on the end queue the interface registered on itself with procmgr
 /// (`procmgr_labels::REGISTER_END_QUEUE`). sessiond ends the interface's
 /// sessions when the queue receives the interface's end. Replies
-/// [`SUCCESS`]; [`VERSION_MISMATCH`]; [`INVALID_ARGUMENT`] for a zero or
-/// registered nonce or no cap; [`TABLE_FULL`] when no interface slot is
+/// [`SUCCESS`]; [`INVALID_ARGUMENT`] for a zero or registered nonce or a
+/// cap that is not such a RECV cap; [`TABLE_FULL`] when no interface slot is
 /// free. The cap of a refused request is deleted.
 pub const REGISTER_INTERFACE: u64 = 1;
 
@@ -111,10 +96,6 @@ pub const START_SESSION: u64 = 4;
 
 /// The reply label of a handled request.
 pub const SUCCESS: u64 = 0;
-/// The badge carries neither [`OPERATOR_AUTHORITY`] nor, for the stop
-/// labels, the stop kind `stop_labels::STOP_AUTHORITY`. Equal to
-/// `stop_labels::UNAUTHORIZED`.
-pub const UNAUTHORIZED: u64 = 1;
 /// No registered interface holds the nonce: the interface registers again.
 pub const UNKNOWN_INTERFACE: u64 = 2;
 /// [`OPEN_SESSION`]: memory is critical. The interface waits for the level
@@ -128,15 +109,77 @@ pub const INVALID_ARGUMENT: u64 = 5;
 pub const CREATE_FAILED: u64 = 6;
 /// The key names no session of the interface that has not started.
 pub const NO_SESSION: u64 = 7;
-/// [`REGISTER_INTERFACE`]: `data[1]` is not
-/// [`crate::SESSIOND_LABELS_VERSION`].
-pub const VERSION_MISMATCH: u64 = 8;
-/// The label is none of sessiond's.
-pub const UNKNOWN_OPCODE: u64 = 9;
+
+/// sessiond's operations, one for each label it serves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op
+{
+    /// [`REGISTER_INTERFACE`].
+    Register,
+    /// [`OPEN_SESSION`].
+    Open,
+    /// [`SESSION_STDIO`].
+    Stdio,
+    /// [`START_SESSION`].
+    Start,
+    /// [`stop_labels::STOP_CANDIDATE`].
+    StopCandidate,
+    /// [`stop_labels::LIST_CANDIDATES`].
+    ListCandidates,
+}
+
+/// The row of an operator label: a client badge carrying
+/// [`OPERATOR_AUTHORITY`].
+const fn operator(op: Op, opcode: u64, words: u8, caps: Count) -> Row<Op>
+{
+    Row {
+        op,
+        opcode,
+        mask: WHOLE_LABEL,
+        kind: Kind::CLIENT,
+        rights: Need::Every(OPERATOR_AUTHORITY),
+        words: Count::exactly(words),
+        caps,
+    }
+}
+
+/// The stop protocol's rows, as every stop source serves them.
+const STOP_ROWS: [Row<Op>; 2] = stop_labels::rows(Op::StopCandidate, Op::ListCandidates);
+
+/// sessiond's gate rows. [`SESSION_STDIO`] admits fewer than its three caps,
+/// since the kernel delivers a request whose transfer failed after the sender
+/// was committed with none (docs/ipc-design.md § Receive-Failure Policy): the
+/// handler then refuses it with [`INVALID_ARGUMENT`] and ends the session,
+/// as it does a request whose caps are of the wrong type.
+const ROWS: [Row<Op>; 6] = [
+    operator(Op::Register, REGISTER_INTERFACE, 1, Count::exactly(1)),
+    operator(Op::Open, OPEN_SESSION, 1, Count::exactly(1)),
+    operator(Op::Stdio, SESSION_STDIO, 4, Count::between(0, 3)),
+    operator(Op::Start, START_SESSION, 2, Count::exactly(0)),
+    STOP_ROWS[0],
+    STOP_ROWS[1],
+];
+
+/// The table sessiond's gate checks every request against.
+pub const TABLE: Table<Op, BadgeLayout> = Table::new(&ROWS);
+
+/// Every label sessiond serves.
+pub const LABELS: [u64; 6] = [
+    REGISTER_INTERFACE,
+    OPEN_SESSION,
+    SESSION_STDIO,
+    START_SESSION,
+    stop_labels::LABELS[0],
+    stop_labels::LABELS[1],
+];
 
 const _: () = core::assert!(
-    UNAUTHORIZED == crate::stop_labels::UNAUTHORIZED
-        && REGISTER_INTERFACE != crate::stop_labels::STOP_CANDIDATE
+    TABLE.serves_labels(&LABELS),
+    "a sessiond label has no row, or a row no label"
+);
+
+const _: () = core::assert!(
+    REGISTER_INTERFACE != crate::stop_labels::STOP_CANDIDATE
         && REGISTER_INTERFACE != crate::stop_labels::LIST_CANDIDATES
         && OPEN_SESSION != crate::stop_labels::STOP_CANDIDATE
         && OPEN_SESSION != crate::stop_labels::LIST_CANDIDATES
@@ -150,36 +193,49 @@ const _: () = core::assert!(
 mod tests
 {
     use super::*;
+    use crate::badge::Badge;
+    use crate::gate::Refusal;
 
-    // Defect caught: a gate that serves a label on a badge without its right,
-    // on another kind or on the un-badged 0, or refuses one its right admits,
-    // or serves a label the endpoint does not define.
+    // Defect caught: a row that serves an operator label without its right,
+    // on the stop kind or on the un-badged 0, or a stop label on a client
+    // badge, so a holder of one SEND reaches the other's operations.
     #[test]
-    fn the_gate_serves_each_label_on_its_kind_and_right()
+    fn each_label_is_admitted_on_its_kind_and_right_alone()
     {
-        let holder = Badge::new(Kind::CLIENT, OPERATOR_AUTHORITY, 1)
+        let operator = Badge::new(Kind::CLIENT, OPERATOR_AUTHORITY, 1)
             .unwrap()
             .raw();
-        let other_kind = Badge::new(Kind::new::<1>(), Rights::first::<12>(), 1)
-            .unwrap()
-            .raw();
-        let without = Badge::new(
-            Kind::CLIENT,
-            Rights::from_raw(Rights::first::<12>().raw() & !OPERATOR_AUTHORITY.raw()).unwrap(),
-            1,
-        )
-        .unwrap()
-        .raw();
-        for label in 0..=0x40
+        let without = Badge::new(Kind::CLIENT, Rights::NONE, 1).unwrap().raw();
+        let stopper = stop_labels::STOP_BADGE;
+        let shapes = [
+            (REGISTER_INTERFACE, 1, 1),
+            (OPEN_SESSION, 1, 1),
+            (SESSION_STDIO, 4, 3),
+            (START_SESSION, 2, 0),
+        ];
+        for (label, words, caps) in shapes
         {
-            let gated = label == REGISTER_INTERFACE
-                || label == OPEN_SESSION
-                || label == SESSION_STDIO
-                || label == START_SESSION;
-            assert_eq!(served_on(label, holder), gated, "label {label}");
-            assert!(!served_on(label, other_kind), "label {label}");
-            assert!(!served_on(label, without), "label {label}");
-            assert!(!served_on(label, 0), "label {label}");
+            assert!(
+                TABLE.admit(label, operator, words, caps).is_ok(),
+                "label {label}"
+            );
+            assert_eq!(
+                TABLE.admit(label, without, words, caps),
+                Err(Refusal::MissingRight)
+            );
+            assert_eq!(
+                TABLE.admit(label, 0, words, caps),
+                Err(Refusal::MissingRight)
+            );
+            assert_eq!(
+                TABLE.admit(label, stopper, words, caps),
+                Err(Refusal::WrongKind)
+            );
+        }
+        for label in stop_labels::LABELS
+        {
+            assert!(TABLE.admit(label, stopper, 1, 0).is_ok(), "label {label}");
+            assert_eq!(TABLE.admit(label, operator, 1, 0), Err(Refusal::WrongKind));
         }
     }
 }

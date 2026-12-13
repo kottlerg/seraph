@@ -167,6 +167,13 @@ impl Rights
     {
         self.0 & other.0 == other.0
     }
+
+    /// Whether `self` holds some right of `other`; never for an empty set.
+    #[must_use]
+    pub const fn intersects(self, other: Self) -> bool
+    {
+        self.0 & other.0 != 0
+    }
 }
 
 /// A badge in the kind and rights layout: a kind, rights and an identity.
@@ -577,6 +584,20 @@ mod tests
         assert!(!badge.grants(Kind::CLIENT, Rights::NONE));
     }
 
+    // Defect caught: an any-of check that asks for every right, or that a set
+    // shares a right with the empty set, so a row needing one of several
+    // rights refuses a badge holding one or admits a badge holding none.
+    #[test]
+    fn rights_intersect_when_they_share_a_right_and_never_with_none()
+    {
+        let one = Rights::bit::<1>();
+        let held = Rights::bit::<0>().union(one);
+        assert!(held.intersects(one.union(Rights::bit::<5>())));
+        assert!(!held.intersects(Rights::bit::<5>()));
+        assert!(!held.intersects(Rights::NONE));
+        assert!(!Rights::NONE.intersects(Rights::NONE));
+    }
+
     // Defect caught: a count of rights placed off the low bits, or one off.
     #[test]
     fn the_first_rights_are_the_low_bits_of_the_field()
@@ -631,6 +652,13 @@ mod proofs
     fn every_word_keeps_its_identity_bits_alone()
     {
         property::badge_identity_bits_hold(kani::any(), kani::any(), kani::any());
+    }
+
+    /// Two rights sets share a right exactly when a bit is set in both.
+    #[kani::proof]
+    fn every_rights_pair_intersects_exactly_on_a_shared_bit()
+    {
+        property::rights_intersect_holds(kani::any(), kani::any());
     }
 
     /// Each gate of a client-kind endpoint serves each label on a client

@@ -7,7 +7,8 @@ the time left to a deadline (`call_timeout`; `WouldBlock` without a call once no
 [runtime/ruststd/README.md](../../runtime/ruststd/README.md) § Call deadline), that keep the
 kernel's per-thread IPC buffer as scratch at the syscall boundary, the generic bootstrap protocol,
 the `RecvGuard` receive-failure policy for blocking receive loops, the `serve` reply slot that
-sends a server's reply with its next receive (§ Serving), the per-service IPC label and
+sends a server's reply with its next receive and the request gate that checks each request against
+its protocol's table (§ Serving), the per-service IPC label and
 error-code modules, the shared policy tables (`sched_policy`, `published_names`, `log_badges`), the
 `keysym` codes and event packing, the `memmgr_bootstrap`, `device_info_kind`, and
 `procmgr_process_state` constants, the `vfsd_bootstrap` layout of init's round 1 to vfsd, the create
@@ -26,7 +27,7 @@ checked-in input under `fuzz/ipc/`, and the `proofs` module of each decoder's fi
 decoders' checks to their bounds ([docs/testing.md](../../docs/testing.md) § Fuzzing, § Bounded
 verification). The syscall wrappers take their verdicts from pure decoders in the same property: a
 bootstrap round and request, and the reply checks of `devmgr_client`, `devmgr_dma_client` and
-`procmgr_debug_client`.
+`procmgr_debug_client`. The request gate's decision is in it too (`property::request_gate_holds`).
 
 ---
 
@@ -46,6 +47,7 @@ shared/ipc/
     ├── recv_guard.rs           # RecvGuard backoff and EXIT_RECV_WEDGE policy
     ├── setup_failure.rs        # EXIT_SETUP_FAILED and the exit of a failed setup
     ├── serve.rs                # Reply slot and next_request: a reply sent with the next receive
+    ├── gate.rs                 # Request gate: Table, Row, gate, Admitted, the refusal reply
     ├── badge.rs                # Kind and rights badge layout: Badge, Kind, Rights
     ├── <protocol>_labels.rs    # One file per label module (procmgr_labels.rs, ...)
     ├── <protocol>_errors.rs    # One file per error-code module (procmgr_errors.rs, ...)
@@ -122,6 +124,18 @@ failed reply consumed the binding, that send fails with nothing to answer, and t
 alone. No reply is lost or sent twice, and a reply's failure is never returned as a receive
 failure. The state machine is host-tested over a stand-in for the three syscalls.
 
+A server whose protocol states a gate table passes each request it receives to `gate::gate` before
+any handler, as [IPC Design](../../docs/ipc-design.md) § Request Contract specifies. The table, a
+`gate::Table` of `gate::Row`s, lives in the protocol's label module, which asserts at build time
+that every label it defines has a row (`Table::serves_labels`); `Table::new` fails the build on
+rows that contradict one another or claim a shared label. The gate returns a `gate::Admitted`
+request, the only form in which a handler reads it, or a `gate::Refused` one whose capabilities it
+has deleted and whose `reply` the loop sends: `REQUEST_REFUSED` with the reason, or
+`FAULT_REPLY_KILL` for a fault message. A protocol whose labels a stop source serves takes its rows
+from `stop_labels::rows`. sessiond serves this way (`sessiond_labels::TABLE`); the other servers
+move to the gate in [#1911](https://github.com/kottlerg/seraph/issues/1911) to
+[#1918](https://github.com/kottlerg/seraph/issues/1918).
+
 ---
 
 ## Wire Stability
@@ -138,7 +152,8 @@ Until its server serves its requests through the request gate
 ([docs/ipc-design.md](../../docs/ipc-design.md) § Request Contract), each module keeps a
 `*_LABELS_VERSION` constant, bumped on any breaking change: a label added, removed, or repurposed,
 or a payload shape changed. The change that moves a server to the gate removes its constants and
-their checks. The constants fall into four categories.
+their checks, as the move of sessiond removed `SESSIOND_LABELS_VERSION`. The constants fall into
+four categories.
 Handshake-checked namespaces carry the version in their first-contact handshake, and the receiver
 rejects a mismatch; `devmgr_labels` and `devmgr_dma_labels` instead carry it in `data[0]` of every
 request, which devmgr checks each time, and `iommu_labels` does the same, checked by the IOMMU

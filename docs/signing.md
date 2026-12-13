@@ -503,7 +503,8 @@ The `usage` mask is a set of roles in the numbering of § Signed Attributes (Rol
 the key may sign, and `CERTIFY` when the key may issue certificates. A certificate's `CERTIFY` bit
 is clear: the chain is at most two keys deep (a root, a signing key, the object), so a signing key
 certifies nothing; design intent (#2123), version 3 adds one intermediate (below). A root signs an
-object directly when its record carries no certificate.
+object directly when its record carries no certificate; design intent (#2123), only a root whose
+usage lacks `CERTIFY` (§ Certificate Format, Chains).
 
 A certificate has no validity dates: the system has no trusted clock at boot
 ([platform-requirements.md](platform-requirements.md) lists the RTC as no boot dependency).
@@ -537,11 +538,13 @@ verification (#2123).
 
 **Chains.** With version 3, a chain is at most three keys deep: a root, at most one intermediate,
 and the signing key. The intermediate's certificate, issued by the root, has `CERTIFY` set; the
-signing key's, issued by the root or by the intermediate, has it clear, and a certified key whose
-certificate holds `CERTIFY` signs no record. Each link narrows: a certified key's roles lie within
-its issuer's usage, its security-version range within its issuer's when the issuer is certified,
-and its prefix under its issuer's. The root may then stay offline while an intermediate certifies
-the keys that sign.
+signing key's, issued by the root or by the intermediate, has it clear. A key whose usage holds
+`CERTIFY` signs no record, whether the usage is a certificate's or an anchor's: a root that
+certifies signs only certificates, so it may be kept offline by the check, and a root that signs
+objects directly is enrolled without `CERTIFY`. Each link narrows: a certified key's roles lie
+within its issuer's usage, its security-version range within its issuer's when the issuer is
+certified, and its prefix under its issuer's. The root may then stay offline while an intermediate
+certifies the keys that sign.
 
 ---
 
@@ -891,7 +894,8 @@ returns the body, with the attributes and the anchor of the record that passed, 
 4. **Records in order.** The object passes on the first record that passes every check below. A
    record passes when:
    - its signing key chains to an anchor: with no certificate, `signer_key_id` is an anchor's key
-     id and the anchor is the signing key; with a certificate, `issuer_key_id` is an anchor's key
+     id and the anchor is the signing key (design intent, #2123: and the anchor's `usage` lacks
+     `CERTIFY`); with a certificate, `issuer_key_id` is an anchor's key
      id, that anchor's `usage` has `CERTIFY`, the certificate's composite signature verifies under
      the anchor's key, and `signer_key_id` is the key id of `subject_key`; design intent (#2123),
      with two certificates, the first is issued by such an anchor as above, the second's

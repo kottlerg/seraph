@@ -886,10 +886,10 @@ number of rights it defines:
 | serial | client (2: write, read) | 1 | 2 |
 
 The widths hold the largest of each with room: 7 kinds of 16, and 11 rights of
-12. A badge with no authority and a fixed meaning is a kind 0 badge with no
-rights and a reserved nonzero identity: logd's identities 1 to 4, vfsd's
-`DENY_BADGE` and svcmgr's `PUBLISHED_SEND_BADGE`; virtio-blk's sweeper holds a
-region badge of a reserved region identity. procmgr's hold-release authority becomes the release token
+12. A badge whose meaning its endpoint fixes is a kind 0 badge with a reserved
+nonzero identity: logd's identities 1 to 4, vfsd's `DENY_BADGE` and svcmgr's
+`PUBLISHED_SEND_BADGE`; virtio-blk's sweeper holds a region badge of a reserved
+region identity. procmgr's hold-release authority becomes the release token
 kind. A name a provider publishes through svcmgr's `provides` selects a kind on
 the provider's endpoint and needs no row of its own. `ENDPOINT_KINDS` in
 `shared/ipc/src/badge.rs` holds a row per row of this table, and a build-time

@@ -48,9 +48,11 @@
 //! [`dma_replies_hold`]), and a debugger procmgr's `MAKE_RESIDENT` and
 //! `MAKE_PRIVATE` replies and the step after each ([`debug_replies_hold`]).
 //!
-//! A server of a verb-gated endpoint reads its caller's badge as a kind,
-//! rights and an identity ([`Badge::from_raw`], [`badge_holds`]), and a
-//! minter encodes them ([`Badge::new`], [`badge_round_trip_holds`]).
+//! The kind and rights badge layout (design intent; not yet implemented, no
+//! endpoint reads its badges through it, docs/capability-model.md § Kind and
+//! rights pattern) reads any badge as a kind, rights and an identity
+//! ([`Badge::from_raw`], [`badge_holds`]) and encodes them
+//! ([`Badge::new`], [`badge_round_trip_holds`]).
 
 use syscall_abi::{MSG_CAP_SLOTS_MAX, MSG_DATA_WORDS_MAX, PAGE_SIZE};
 
@@ -3140,7 +3142,7 @@ fn next_expected(at: u64, end: u64, step: ResidentStep, paused: u32) -> Resident
     }
 }
 
-// ── badge: the badge layout of the verb-gated endpoints ────────────────────
+// ── badge: the kind and rights badge layout ────────────────────────────────
 
 /// The width of the identity field, by the layout's own statement
 /// (docs/capability-model.md § Kind and rights pattern): bits 0 to 47.

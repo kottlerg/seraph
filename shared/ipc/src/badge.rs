@@ -3,9 +3,12 @@
 
 // shared/ipc/src/badge.rs
 
-//! The badge layout of every endpoint that gates labels on its callers'
-//! badges: an identity in bits 0..=47, a rights field in bits 48..=59 and a
-//! kind in bits 60..=63 (docs/capability-model.md § Kind and rights pattern).
+//! The kind and rights badge layout: an identity in bits 0..=47, a rights
+//! field in bits 48..=59 and a kind in bits 60..=63, which
+//! docs/capability-model.md § Kind and rights pattern specifies for every
+//! endpoint that gates labels on its callers' badges (design intent; not yet
+//! implemented: no endpoint mints or decodes its badges through this module,
+//! and each still gates its labels on the verb bits of `VERB_BIT_MASK`).
 //!
 //! [`Badge`] reads any `u64` as the three fields and encodes them back;
 //! [`Kind`] and [`Rights`] hold a field's value within its width. A kind or a
@@ -161,8 +164,7 @@ impl Rights
     }
 }
 
-/// A badge in the layout of the verb-gated endpoints: a kind, rights and an
-/// identity.
+/// A badge in the kind and rights layout: a kind, rights and an identity.
 ///
 /// Every `u64` is a badge ([`Badge::from_raw`]), so a server reads any
 /// delivered badge. The zero badge, kind 0 with no rights over identity 0, is
@@ -278,8 +280,9 @@ const fn counted<const CODE: u8, const RIGHTS: u32>() -> KindRights
     }
 }
 
-/// The kinds of every verb-gated endpoint, a row per row of the table in
-/// docs/capability-model.md § Kind and rights pattern, in its order. Each row
+/// The kinds the table in docs/capability-model.md § Kind and rights pattern
+/// specifies for every verb-gated endpoint (design intent), a row per row of
+/// the table, in its order. Each row
 /// stands for the table's counts: kind 0 first and the others in the table's
 /// order, each defining as many rights as the table counts for it. When an
 /// endpoint moves to the layout, its own kind and rights constants replace

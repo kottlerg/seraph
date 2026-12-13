@@ -203,7 +203,13 @@ pub use layout::{collect_mmio_direct_map_regions, direct_map_ceiling, max_ram_ad
 ///     [`bundle::POLICY_ENTRY_NAME`] and [`bundle::INDEX_ENTRY_NAME`] (under
 ///     `/system/config/boot/`), and the boot modules (`/system/services/`,
 ///     ktest's `/system/tests/ktest`). No layout change.
-pub const BOOT_PROTOCOL_VERSION: u32 = 29;
+/// v30: The [`TRUST_STORE_MODULE`] module is a trust store of version 3: a
+///     21-byte header that carries the built-in lock, and anchors that may
+///     carry the `MACHINE_LOCAL` flag (docs/signing.md § Trust Store). It holds
+///     only the anchors whose keys the bootloader holds this boot: the
+///     built-in anchors and the enrolled roots whose key files matched their
+///     pins. No `BootInfo` layout change.
+pub const BOOT_PROTOCOL_VERSION: u32 = 30;
 
 // ── Memory map ───────────────────────────────────────────────────────────────
 

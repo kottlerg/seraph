@@ -221,6 +221,53 @@ pub fn record_floor(vars: &mut impl VariableServices, plan: Plan) -> Recorded
     }
 }
 
+/// The floor [`read_floor`] planned, carried until it is recorded, once: by
+/// the first write of the enrolled store's version 2, which follows the
+/// raised floor (docs/signing.md § Trust Store, Migration), or else once the
+/// kernel and every bundle entry have verified.
+#[derive(Debug)]
+pub struct Floor
+{
+    plan: Plan,
+    recorded: Option<Recorded>,
+}
+
+impl Floor
+{
+    /// The floor of `plan`, not yet recorded.
+    #[must_use]
+    pub const fn new(plan: Plan) -> Self
+    {
+        Self {
+            plan,
+            recorded: None,
+        }
+    }
+
+    /// Record the floor through `vars` unless it was recorded before
+    /// ([`record_floor`]); return whether the machine's floor now stands at
+    /// the trust store's: it already did, or the write succeeded. A floor
+    /// the firmware could not read or refused to write does not stand.
+    pub fn ensure(&mut self, vars: &mut impl VariableServices) -> bool
+    {
+        let recorded = if let Some(recorded) = self.recorded
+        {
+            recorded
+        }
+        else
+        {
+            let recorded = record_floor(vars, self.plan);
+            self.recorded = Some(recorded);
+            recorded
+        };
+        match (self.plan, recorded)
+        {
+            (Plan::Keep, _) | (Plan::Raise { .. }, Recorded::Raised(_)) => true,
+            (Plan::Raise { .. } | Plan::Unknown, _) => false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests
 {
@@ -273,6 +320,38 @@ mod tests
             decode(VariableRead::Failed(EFI_UNSUPPORTED), two),
             Ok(Stored::Unavailable(EFI_UNSUPPORTED))
         );
+    }
+
+    // Defect caught: a floor written twice in one boot (by a migration and
+    // again after the objects verified), or one the firmware refused, or
+    // could not read, taken as standing, after which the enrolled store's
+    // version 2 would be written over a floor an older bootloader passes.
+    #[test]
+    fn a_floor_is_recorded_once_and_stands_only_when_raised_or_kept()
+    {
+        let mut store = Store::default();
+        let mut floor = Floor::new(Plan::Raise { to: 2 });
+        assert!(floor.ensure(&mut store));
+        assert!(floor.ensure(&mut store));
+        assert_eq!(store.writes, 1);
+        assert_eq!(
+            store.floor,
+            Some((FLOOR_ATTRIBUTES, 2u32.to_le_bytes().to_vec()))
+        );
+
+        let mut refusing = Store {
+            refuses: Some(WRITE_PROTECTED),
+            ..Store::default()
+        };
+        let mut floor = Floor::new(Plan::Raise { to: 2 });
+        assert!(!floor.ensure(&mut refusing));
+        assert!(!floor.ensure(&mut refusing));
+        assert_eq!(refusing.writes, 1);
+
+        let mut untouched = Store::default();
+        assert!(Floor::new(Plan::Keep).ensure(&mut untouched));
+        assert!(!Floor::new(Plan::Unknown).ensure(&mut untouched));
+        assert_eq!(untouched.writes, 0);
     }
 
     // Defect caught: an older bootloader let through, a floor lowered or

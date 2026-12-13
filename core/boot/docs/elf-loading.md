@@ -27,8 +27,9 @@ is a fatal error (init at load time, the kernel when its page tables are built; 
 ## File Paths
 
 Files are opened via `EFI_SIMPLE_FILE_SYSTEM_PROTOCOL` on the ESP volume. The
-bootloader carries five hardcoded ESP path constants in
-[`core/boot/src/main.rs`](../src/main.rs) (see
+bootloader carries its hardcoded ESP paths in
+[`core/boot/src/main.rs`](../src/main.rs), the key files' directory in
+[`core/boot/src/enrolment.rs`](../src/enrolment.rs) (see
 [uefi-environment.md](uefi-environment.md)):
 
 | File | Hardcoded ESP path |
@@ -39,6 +40,7 @@ bootloader carries five hardcoded ESP path constants in
 | Persistent-store off knob | `\EFI\seraph\nopstore` (presence-only; [boot-flow.md](boot-flow.md#persistent-store)) |
 | Steps 6 and 7 redo test knob | `\EFI\seraph\mapredo` (presence-only; [memory-map.md](memory-map.md#sizing-the-entry-array)) |
 | Trust request | `\EFI\seraph\trust-request` (optional; [docs/signing.md](../../../docs/signing.md) § Trust Store) |
+| Key files | `\EFI\seraph\keys\<pin>`, the directory in `core/boot/src/enrolment.rs`, each name the 128 lowercase hex digits of a pinned root's pin (read, and written when a request or a migration adds one; [docs/signing.md](../../../docs/signing.md) § Trust Store, Key files) |
 
 All paths use backslash separators as required by the UEFI file
 protocol. There is no per-file extension mechanism: the bundle is a

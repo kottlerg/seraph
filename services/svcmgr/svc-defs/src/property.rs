@@ -275,22 +275,28 @@ fn verbs_reading(value: &str) -> Option<u64>
     let mut mask = 0u64;
     for token in value.split_whitespace()
     {
-        let bit: u32 = token.parse().ok()?;
-        if !(58..=63).contains(&bit)
-        {
-            return None;
-        }
-        if mask & (1 << bit) != 0
-        {
-            return None;
-        }
-        mask |= 1 << bit;
+        mask = verb_reading(mask, token)?;
     }
     (mask != 0).then_some(mask)
 }
 
+/// `mask` with the bit `token` names added, read apart from
+/// `class::add_verb`: `None` when `token` is no bit position of
+/// `ipc::VERB_BIT_MASK` (58 to 63) or names a bit `mask` already holds.
+fn verb_reading(mask: u64, token: &str) -> Option<u64>
+{
+    let bit: u32 = token.parse().ok()?;
+    if !(58..=63).contains(&bit) || mask & (1 << bit) != 0
+    {
+        return None;
+    }
+    Some(mask | (1 << bit))
+}
+
 /// `class::parse_verbs` takes `value` exactly when [`verbs_reading`] does, as
-/// the same mask, a subset of `ipc::VERB_BIT_MASK`.
+/// the same mask, a subset of `ipc::VERB_BIT_MASK`; and each of its steps
+/// holds as [`verb_step_holds`] and [`verbs_end_holds`] state, the two checks
+/// the proofs of `class` make.
 pub(crate) fn verbs_holds(value: &str)
 {
     let got = class::parse_verbs(1, value).ok();
@@ -299,6 +305,42 @@ pub(crate) fn verbs_holds(value: &str)
     {
         assert_eq!(mask & !ipc::VERB_BIT_MASK, 0, "a verb outside the mask");
     }
+    let mut mask = 0u64;
+    for token in value.split_whitespace()
+    {
+        verb_step_holds(mask, token);
+        let Ok(next) = class::add_verb(mask, token)
+        else
+        {
+            return;
+        };
+        mask = next;
+    }
+    verbs_end_holds(mask);
+}
+
+/// `class::add_verb` takes `mask`, a subset of `ipc::VERB_BIT_MASK`, and
+/// `token` to the mask [`verb_reading`] gives, again a subset of the mask,
+/// and refuses `token` exactly when the reading does.
+pub(crate) fn verb_step_holds(mask: u64, token: &str)
+{
+    let got = class::add_verb(mask, token).ok();
+    assert_eq!(got, verb_reading(mask, token), "a verbs token misread");
+    if let Some(next) = got
+    {
+        assert_eq!(next & !ipc::VERB_BIT_MASK, 0, "a verb outside the mask");
+    }
+}
+
+/// `class::verbs_mask` takes the mask the steps built exactly when it names
+/// a bit, as that mask.
+pub(crate) fn verbs_end_holds(mask: u64)
+{
+    assert_eq!(
+        class::verbs_mask(mask).ok(),
+        (mask != 0).then_some(mask),
+        "a verbs mask misread"
+    );
 }
 
 /// [`parse_class`] takes a class file only with a valid class name and a

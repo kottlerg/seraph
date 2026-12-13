@@ -74,7 +74,7 @@ fn read(
 ) -> Result<IpcMessage, u64>
 {
     let obj = handle
-        .filter(|b| b & memmgr_labels::OBJECT_HANDLE_TAG != 0)
+        .filter(|&b| ipc::badge::Badge::from_raw(b).kind() == memmgr_labels::OBJECT_HANDLE)
         .and_then(|b| l.find_object(b))
         .ok_or(memmgr_errors::INVALID_ARGUMENT)?;
     let marked = l.object(obj).is_some_and(|o| o.checkpoint);
@@ -215,7 +215,7 @@ fn fill_region(l: &mut MemLedger, req: &IpcMessage, handle: Option<u64>) -> Resu
 {
     let rec = l.find(req.badge).ok_or(memmgr_errors::INVALID_ARGUMENT)?;
     let obj = handle
-        .filter(|b| b & memmgr_labels::OBJECT_HANDLE_TAG != 0)
+        .filter(|&b| ipc::badge::Badge::from_raw(b).kind() == memmgr_labels::OBJECT_HANDLE)
         .and_then(|b| l.find_object(b))
         .ok_or(memmgr_errors::INVALID_ARGUMENT)?;
     let mut words = [0u64; FILL_CHUNKS * 2];
@@ -435,7 +435,7 @@ pub(crate) fn handle_mark_checkpoint(
         return;
     }
     let obj = handle
-        .filter(|b| b & memmgr_labels::OBJECT_HANDLE_TAG != 0)
+        .filter(|&b| ipc::badge::Badge::from_raw(b).kind() == memmgr_labels::OBJECT_HANDLE)
         .and_then(|b| l.find_object(b));
     let marked = match (obj, account)
     {

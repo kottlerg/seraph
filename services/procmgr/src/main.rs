@@ -668,7 +668,7 @@ fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &m
     reap_checks(ctx);
     let mut req = *req;
     let label = req.label;
-    // A process handle carries `PROCESS_HANDLE_TAG` beside its child's
+    // A process handle is a badge of kind `PROCESS_HANDLE` over its child's
     // badge. Every label is served under the child's badge alone, but the
     // three that name their sender, `DECLARE_NO_DEBUG`, `DECLARE_NO_CORE`
     // and `REGISTER_THREAD`, are refused on a handle, so its holder can
@@ -895,7 +895,8 @@ pub(crate) fn release_caps(caps: &[u64])
 /// process's death entry (`process::forward_death_to_logd`).
 ///
 /// Wire format:
-/// * `caller badge` MUST equal `procmgr_labels::DEATH_EQ_AUTHORITY`
+/// * `caller badge` MUST be a client badge carrying
+///   `procmgr_labels::DEATH_EQ_AUTHORITY`
 ///   (who holds it is in `services/procmgr/docs/ipc-interface.md`
 ///   § `REGISTER_DEATH_EQ`).
 /// * `caps[0]` = `EventQueue` cap with POST right.
@@ -912,7 +913,7 @@ pub(crate) fn release_caps(caps: &[u64])
 fn handle_register_death_eq(req: &IpcMessage, reply: &mut Reply)
 {
     let caps = req.caps();
-    if req.badge != procmgr_labels::DEATH_EQ_AUTHORITY
+    if !process_table::death_eq_authorized(req.badge)
     {
         release_caps(caps);
         reply.set_status(procmgr_errors::UNAUTHORIZED);
@@ -1757,7 +1758,7 @@ fn handle_register_end_queue(req: &IpcMessage, table: &mut process::ProcessTable
 /// than 0 or 1.
 fn handle_query_live_processes(req: &IpcMessage, table: &process::ProcessTable, reply: &mut Reply)
 {
-    if req.badge != procmgr_labels::DEATH_EQ_AUTHORITY
+    if !process_table::death_eq_authorized(req.badge)
     {
         reply.set_status(procmgr_errors::UNAUTHORIZED);
         return;
@@ -2204,7 +2205,7 @@ enum HoldRefusal
 /// Arm the held reclaim of a child created with `CREATE_DMA_HOLD`, reserving
 /// its record's room, so its teardown never has to free its frames for want
 /// of a record, and derive the child's release token, the SEND on procmgr's
-/// endpoint badged `badge | HOLD_RELEASE_AUTHORITY` on which alone
+/// endpoint of kind `procmgr_labels::RELEASE_TOKEN` over `badge`, on which alone
 /// `RELEASE_HOLD` releases the hold. Returns the token's slot.
 ///
 /// # Errors
@@ -2218,12 +2219,9 @@ fn arm_held_reclaim(result: &process::CreateResult, ctx: &ProcmgrCtx) -> Result<
         process_table::ArmError::OutOfMemory => HoldRefusal::NoRoom,
         process_table::ArmError::NotFound => HoldRefusal::NotFound,
     })?;
-    syscall::cap_derive_badge(
-        ctx.self_endpoint,
-        syscall::RIGHTS_EP_SEND,
-        process::release_token_badge(result.badge),
-    )
-    .map_err(|_| HoldRefusal::NoToken)
+    let token = process::release_token_badge(result.badge).ok_or(HoldRefusal::NoToken)?;
+    syscall::cap_derive_badge(ctx.self_endpoint, syscall::RIGHTS_EP_SEND, token)
+        .map_err(|_| HoldRefusal::NoToken)
 }
 
 /// Refuse a `CREATE_DMA_HOLD` create whose hold [`arm_held_reclaim`] could

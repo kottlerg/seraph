@@ -11,6 +11,8 @@
 #[cfg(feature = "rustc-dep-of-std")]
 use core::prelude::rust_2024::*;
 
+use crate::badge::{Kind, Rights};
+
 /// Create a new process from a signed object in a Memory cap, a boot
 /// module's. Caps: `[module, creator_endpoint?, charge_node?, argv_env? |
 /// object?, death_relay?]`, `charge_node` present iff
@@ -156,7 +158,7 @@ pub const CREATE_SCHED_FIELD_MASK: u64 = 0x1F;
 /// teardown. procmgr tears the child down as any other, but sends memmgr
 /// its `memmgr_labels::PROCESS_DIED` only when the creator sends
 /// [`RELEASE_HOLD`] on the release token, a third cap of the create reply
-/// badged with [`HOLD_RELEASE_AUTHORITY`]; until then memmgr keeps the
+/// of kind [`RELEASE_TOKEN`]; until then memmgr keeps the
 /// child's frames on its record, out of the free pool. Set it for a driver
 /// whose device may DMA into its frames: the creator releases the hold
 /// once it has confirmed the device's DMA stopped, and never when it
@@ -218,7 +220,7 @@ pub const CREATE_RESERVE: u64 = 1 << 32;
 /// Label flag (bit 33) for [`CREATE_PROCESS`] / [`CREATE_FROM_FILE`]: the
 /// create reply carries the child's node handle as its last cap, a SEND on
 /// memmgr's endpoint naming the child's budget node
-/// (`memmgr_labels::NODE_HANDLE_TAG`), through which the creator sets the
+/// (`memmgr_labels::NODE_HANDLE`), through which the creator sets the
 /// node's max, reads its usage, makes sub-nodes and registers its limit
 /// event while the child runs. procmgr registers the child with
 /// `memmgr_labels::REGISTER_NODE_HANDLE` and passes the handle on. The
@@ -227,7 +229,7 @@ pub const CREATE_RESERVE: u64 = 1 << 32;
 /// `CREATE_PROCESS` (**Memory max and reserve**).
 pub const CREATE_NODE_HANDLE: u64 = 1 << 33;
 /// Label flag (bit 34) for [`CREATE_PROCESS`] / [`CREATE_FROM_FILE`]: the
-/// request carries a node handle (`memmgr_labels::NODE_HANDLE_TAG`) as a
+/// request carries a node handle (`memmgr_labels::NODE_HANDLE`) as a
 /// tail cap, directly before the argv/env cap or the [`CREATE_RESTORE`]
 /// object handle and before the death-relay cap, and the child's
 /// budget node is made under the node it names instead of under the
@@ -402,29 +404,24 @@ pub const fn create_sched_bits(priority: u8, band_max: u8) -> u64
 
 /// Release the held memory reclaim of a child created with
 /// [`CREATE_DMA_HOLD`], sent on the child's release token (the create
-/// reply's third cap, badged with [`HOLD_RELEASE_AUTHORITY`]) once the
+/// reply's third cap, a badge of kind [`RELEASE_TOKEN`]) once the
 /// child is torn down: procmgr sends memmgr `PROCESS_DIED` for it.
-/// Replies `SUCCESS`; `UNAUTHORIZED` when the sender's badge lacks
-/// [`HOLD_RELEASE_AUTHORITY`] (the process handle, or the child's own
-/// procmgr cap), the hold staying; or `INVALID_BADGE` when procmgr holds
+/// Replies `SUCCESS`; `UNAUTHORIZED` when the sender's badge is of another
+/// kind (the process handle, or the child's own procmgr cap), the hold
+/// staying; or `INVALID_BADGE` when procmgr holds
 /// no reclaim for the token (the child is live, was never held, or was
 /// released already). Specified in
 /// `services/procmgr/docs/ipc-interface.md` § Label 3: `RELEASE_HOLD`.
 pub const RELEASE_HOLD: u64 = 3;
 
-/// Badge bit of a release token, the SEND on procmgr's endpoint the
-/// create reply of a [`CREATE_DMA_HOLD`] child carries as its third cap,
-/// badged with the child's process badge and this bit: procmgr serves
-/// [`RELEASE_HOLD`] only on a badge carrying it, so only the creator can
-/// release the hold. No process badge carries a
-/// [`VERB_BIT_MASK`](crate::VERB_BIT_MASK) bit, so the token names no
-/// live process for any other label. Specified in
+/// Kind of a release token on procmgr's main endpoint, kind 2 with no
+/// rights: the SEND the create reply of a [`CREATE_DMA_HOLD`] child carries
+/// as its third cap, whose identity is the child's process badge. procmgr
+/// serves [`RELEASE_HOLD`] only on a badge of this kind, so only the
+/// creator can release the hold, and a process badge is of kind 0, so the
+/// token names no live process for any other label. Specified in
 /// `services/procmgr/docs/ipc-interface.md` § Label 3: `RELEASE_HOLD`.
-pub const HOLD_RELEASE_AUTHORITY: u64 = 1u64 << 61;
-const _: () = core::assert!(
-    HOLD_RELEASE_AUTHORITY & crate::VERB_BIT_MASK != 0
-        && HOLD_RELEASE_AUTHORITY != DEATH_EQ_AUTHORITY
-);
+pub const RELEASE_TOKEN: Kind = Kind::new::<2>();
 
 /// Destroy a process together with every process below it, sent on its
 /// badged `process_handle`: once the destroy begins, procmgr refuses a
@@ -497,7 +494,7 @@ pub const LIST_CHILDREN_PAGE: usize =
 pub const DESTROY_CHILD: u64 = 28;
 /// Register an end queue on the sender itself, sent on its own procmgr
 /// cap (its process badge names it; `INVALID_BADGE` on a
-/// [`PROCESS_HANDLE_TAG`] badge): `caps[0]` a `POST` cap on an
+/// [`PROCESS_HANDLE`] badge): `caps[0]` a `POST` cap on an
 /// `EventQueue` (not checked: a post to any other cap fails), `data[0]`
 /// the correlator. procmgr posts the process's end to the queue once, as the entry `(reason, correlator)` a death
 /// observer receives: the fault class, the exit reason, or the reason a
@@ -584,15 +581,16 @@ pub const CONFIGURE_NAMESPACE: u64 = 12;
 /// install logd's death queue.
 pub const REGISTER_DEATH_EQ: u64 = 14;
 
-/// Badge bit on procmgr service caps that authorises
-/// `REGISTER_DEATH_EQ`; un-badged or differently-badged callers are
-/// rejected. Who holds it is in `services/procmgr/docs/ipc-interface.md`
+/// Right of a client badge on procmgr's main endpoint, right 0 of kind 0,
+/// that authorises `REGISTER_DEATH_EQ` and [`QUERY_LIVE_PROCESSES`]; a
+/// badge without it is refused. svcmgr mints it over identity 0 for logd.
+/// Who holds it is in `services/procmgr/docs/ipc-interface.md`
 /// § `REGISTER_DEATH_EQ` — install logd's death queue.
-pub const DEATH_EQ_AUTHORITY: u64 = 1u64 << 62;
+pub const DEATH_EQ_AUTHORITY: Rights = Rights::bit::<0>();
 
 /// List the badges of the live processes procmgr tracks, one page per
-/// call, for real-logd's death-queue resync; callers whose badge is not
-/// [`DEATH_EQ_AUTHORITY`] are refused. `data[0]` is 0 to start the walk
+/// call, for real-logd's death-queue resync; callers whose badge is no
+/// client badge carrying [`DEATH_EQ_AUTHORITY`] are refused. `data[0]` is 0 to start the walk
 /// or 1 to resume after the badge in `data[1]`. The reply carries the
 /// page's count in `data[0]` and the badges, in ascending order, in
 /// `data[1..=count]`, at most [`LIVE_PROCESSES_PAGE`]; a page shorter
@@ -680,23 +678,31 @@ pub const ATTACH_FLAG_RESERVE: u64 = 1 << 1;
 /// IOMMU driver, through which a core is written, and by the log sink,
 /// which the dump's outcome line and every process's log output wait on
 /// while the dump holds its threads. No data, no caps. Replies `SUCCESS`,
-/// or `INVALID_BADGE` when the badge names no live process or carries
-/// [`PROCESS_HANDLE_TAG`]. Specified in
+/// or `INVALID_BADGE` when the badge names no live process or is a
+/// [`PROCESS_HANDLE`]. Specified in
 /// `services/procmgr/docs/ipc-interface.md` § `DECLARE_NO_CORE`.
 pub const DECLARE_NO_CORE: u64 = 26;
 
-/// The tag of a debugger's binding: a debugger that binds a thread
+/// Kind of a debugger's binding on procmgr's crash endpoint, kind 2 with no
+/// rights, its identity the debugger's own: a debugger that binds a thread
 /// [`ATTACH_PROCESS`] listed, on its exception or upcall class, binds it
-/// under a badge carrying this bit and not bit 63, which procmgr's own
-/// crash badges carry. procmgr tells a debugger's binding by this bit
-/// alone: it binds such a thread back to the crash endpoint when it
+/// under a badge of this kind. procmgr tells a debugger's binding by its
+/// kind alone: it binds such a thread back to the crash endpoint when it
 /// registers ([`REGISTER_THREAD`]) while no debugger is watched, when its
 /// registration is refused at [`REGISTERED_THREADS_MAX`] or for
 /// procmgr's heap (under the process badge), and on [`DETACH_PROCESS`];
 /// it unbinds it on [`DECLARE_NO_DEBUG`], and when its registration is
 /// refused because its process sent that declaration. Specified
 /// in `services/procmgr/docs/ipc-interface.md` § `ATTACH_PROCESS`.
-pub const DEBUGGER_BADGE_TAG: u64 = 1 << 62;
+pub const DEBUGGER_BINDING: Kind = Kind::new::<2>();
+
+/// Kind of a thread's crash binding on procmgr's crash endpoint, kind 1 with
+/// no rights: procmgr binds a registered thread ([`REGISTER_THREAD`]) under
+/// a badge of this kind over a count, so the badge of a fault message names
+/// the faulting thread. A process's own binding, its main thread's, is its
+/// process badge, of kind 0. Specified in
+/// `services/procmgr/docs/ipc-interface.md` § `REGISTER_THREAD`.
+pub const THREAD_CRASH_BINDING: Kind = Kind::new::<1>();
 
 /// Register the calling thread with procmgr, so [`ATTACH_PROCESS`]
 /// returns it. Sent on the sender's own procmgr cap (its process badge
@@ -706,10 +712,10 @@ pub const DEBUGGER_BADGE_TAG: u64 = 1 << 62;
 /// thread exits, its cap is revoked, or the process is torn down. procmgr
 /// binds the thread's exception class to the crash endpoint under a
 /// badge of the thread's own when the thread's binding is the process's,
-/// or a debugger's ([`DEBUGGER_BADGE_TAG`]) while the process has no
+/// or a debugger's ([`DEBUGGER_BINDING`]) while the process has no
 /// debugger watched ([`ATTACH_PROCESS`] `caps[0]`). Replies `SUCCESS`;
-/// `INVALID_BADGE` when the badge names no live process or carries
-/// [`PROCESS_HANDLE_TAG`]; `NOT_ATTACHABLE` when the process sent
+/// `INVALID_BADGE` when the badge names no live process or is a
+/// [`PROCESS_HANDLE`]; `NOT_ATTACHABLE` when the process sent
 /// [`DECLARE_NO_DEBUG`], after unbinding the thread as the declaration
 /// does when the cap carries the rights above;
 /// `INVALID_ARGUMENT` without a Thread cap carrying those rights;
@@ -734,7 +740,7 @@ pub const REGISTERED_THREADS_MAX: usize = 16384;
 /// (`crate::memmgr_labels::MARK_NO_LEND`), so none of its chunks is lent to
 /// a committed draw, then unbinds the exception class of its
 /// main thread and of every thread it registered ([`REGISTER_THREAD`])
-/// wherever procmgr or a debugger ([`DEBUGGER_BADGE_TAG`]) bound it, and
+/// wherever procmgr or a debugger ([`DEBUGGER_BINDING`]) bound it, and
 /// the upcall class wherever a debugger bound it, releases the registered
 /// threads, drops the debugger it watched for the process, and refuses
 /// [`ATTACH_PROCESS`] and [`REGISTER_THREAD`] on it from then on, so no
@@ -743,28 +749,22 @@ pub const REGISTERED_THREADS_MAX: usize = 16384;
 /// debug-authority holder: the debug port's driver and every
 /// debug-authority holder. No
 /// data, no caps. Replies `SUCCESS`; `INVALID_BADGE` when the badge names
-/// no live process, or one memmgr holds no record of, or carries
-/// [`PROCESS_HANDLE_TAG`]; or `OUT_OF_MEMORY` when the call to memmgr
+/// no live process, or one memmgr holds no record of, or is a
+/// [`PROCESS_HANDLE`]; or `OUT_OF_MEMORY` when the call to memmgr
 /// failed. Either failure declares nothing: the caller stays debuggable.
 /// Specified in
 /// `services/procmgr/docs/ipc-interface.md` § `DECLARE_NO_DEBUG`.
 pub const DECLARE_NO_DEBUG: u64 = 21;
 
-/// Badge bit of a process handle, the SEND on procmgr's endpoint a
-/// create reply carries as its first cap: badged with the child's process
-/// badge and this bit. procmgr clears it before it serves any label, so
-/// the handle names the child as before, and refuses [`DECLARE_NO_DEBUG`],
-/// [`DECLARE_NO_CORE`] and [`REGISTER_THREAD`] on a badge carrying it,
-/// since those name the sender itself: only the child's own procmgr cap,
-/// badged with the process badge alone, sends them. Specified in
-/// `services/procmgr/docs/ipc-interface.md` § Messages.
-pub const PROCESS_HANDLE_TAG: u64 = 1u64 << 59;
-const _: () = core::assert!(
-    PROCESS_HANDLE_TAG & crate::VERB_BIT_MASK != 0
-        && PROCESS_HANDLE_TAG != DEBUG_AUTHORITY
-        && PROCESS_HANDLE_TAG != DEATH_EQ_AUTHORITY
-        && PROCESS_HANDLE_TAG != HOLD_RELEASE_AUTHORITY
-);
+/// Kind of a process handle on procmgr's main endpoint, kind 1 with no
+/// rights: the SEND a create reply carries as its first cap, whose identity
+/// is the child's process badge. procmgr serves a label on it under that
+/// identity, so the handle names the child as the child's own cap does, and
+/// refuses [`DECLARE_NO_DEBUG`], [`DECLARE_NO_CORE`] and
+/// [`REGISTER_THREAD`] on it, since those name the sender itself: only the
+/// child's own procmgr cap, its process badge of kind 0, sends them.
+/// Specified in `services/procmgr/docs/ipc-interface.md` § Messages.
+pub const PROCESS_HANDLE: Kind = Kind::new::<1>();
 
 /// Thread caps one [`ATTACH_PROCESS`] reply carries at most.
 pub const ATTACH_THREADS_PAGE: usize = super::MSG_CAP_SLOTS_MAX;
@@ -946,7 +946,7 @@ fn entry_base(index: usize, stride: usize) -> Option<usize>
 /// Hand a process's crash bindings back after a debugger's attach:
 /// procmgr binds the exception class of its main thread, and of each
 /// registered thread ([`REGISTER_THREAD`]), that a debugger bound
-/// ([`DEBUGGER_BADGE_TAG`]) or that is unbound, back to the crash endpoint
+/// ([`DEBUGGER_BINDING`]) or that is unbound, back to the crash endpoint
 /// under the process badge or the thread's crash badge, minting one for a
 /// thread that has none, unbinds each upcall class a debugger bound, and
 /// forgets the debugger it watched for the process ([`ATTACH_PROCESS`]
@@ -1082,8 +1082,8 @@ pub const SNAPSHOT: u64 = 33;
 /// `NOT_RESTORABLE` when the sender was created pinned, phys-class or with a
 /// DMA hold; `INVALID_ARGUMENT` for a stack pointer without a cap, a cap
 /// without a stack pointer, or a point entered while one is recorded;
-/// `INVALID_BADGE` when the badge names no live process or carries
-/// [`PROCESS_HANDLE_TAG`]. Specified in `services/procmgr/docs/ipc-interface.md`
+/// `INVALID_BADGE` when the badge names no live process or is a
+/// [`PROCESS_HANDLE`]. Specified in `services/procmgr/docs/ipc-interface.md`
 /// § Label 34: `QUIESCE`.
 pub const QUIESCE: u64 = 34;
 
@@ -1219,18 +1219,19 @@ pub fn read_verified_name(req: &crate::IpcMessage) -> Option<&[u8]>
     crate::name_block(req, READ_VERIFIED_NAME_WORD, CREATE_NAME_MAX)
 }
 
-/// Badge bit on procmgr service caps that authorises
-/// [`REGISTER_CRASH_SERVICE`], [`ATTACH_PROCESS`], [`LIST_PROCESSES`],
+/// Right of a client badge on procmgr's main endpoint, right 1 of kind 0,
+/// that authorises [`REGISTER_CRASH_SERVICE`], [`ATTACH_PROCESS`], [`LIST_PROCESSES`],
 /// [`DETACH_PROCESS`], [`MAKE_RESIDENT`], [`MAKE_PRIVATE`], [`SNAPSHOT`] and
 /// [`QUERY_RESIDENCY`]. svcmgr mints it for a service whose definition sets
-/// `debug_authority = yes`; no other path mints it. Who holds it is in
-/// `services/procmgr/docs/ipc-interface.md` § `ATTACH_PROCESS`.
-pub const DEBUG_AUTHORITY: u64 = 1u64 << 60;
-const _: () = core::assert!(
-    DEBUG_AUTHORITY & crate::VERB_BIT_MASK != 0
-        && DEBUG_AUTHORITY != DEATH_EQ_AUTHORITY
-        && DEBUG_AUTHORITY != HOLD_RELEASE_AUTHORITY
-);
+/// `debug_authority = yes`, over identity 0; no other path mints it. Who
+/// holds it is in `services/procmgr/docs/ipc-interface.md`
+/// § `ATTACH_PROCESS`.
+pub const DEBUG_AUTHORITY: Rights = Rights::bit::<1>();
+
+/// Every right a client badge on procmgr's main endpoint may carry:
+/// [`DEATH_EQ_AUTHORITY`] and [`DEBUG_AUTHORITY`]
+/// (docs/capability-model.md § Kind and rights pattern).
+pub const CLIENT_RIGHTS: Rights = DEATH_EQ_AUTHORITY.union(DEBUG_AUTHORITY);
 
 /// Hand init's kernel-object caps and reclaimable Memory caps to
 /// procmgr for the reap after init exits; init calls it on its exit
@@ -1267,10 +1268,10 @@ pub const INIT_REAP_PROBE_RELEASED: u64 = 1;
 pub const INIT_REAP_PROBE_HELD: u64 = 2;
 
 /// Reserved death-notification correlator used by `REGISTER_INIT_TEARDOWN`.
-/// Per-child correlators are the full process badge; procmgr redraws a
-/// random badge below `log_badges::LOG_BADGE_FIRST_CHILD`, equal to this
-/// value, or carrying a `VERB_BIT_MASK` bit (this value carries all of
-/// them), so the two never collide.
+/// Per-child correlators are the full process badge, a kind 0 badge with no
+/// rights over 48 random bits, which procmgr redraws below
+/// `log_badges::LOG_BADGE_FIRST_CHILD`; this value sets every bit above the
+/// identity field, so the two never collide.
 pub const INIT_REAP_CORRELATOR: u64 = u64::MAX;
 
 #[cfg(kani)]

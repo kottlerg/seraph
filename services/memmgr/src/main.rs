@@ -36,6 +36,7 @@ use free_pool::lock::{
     HoldTimes, Once, ReaderSlot, SpinReadGuard, SpinRwLock, SpinWriteGuard, StripeGuard, Stripes,
 };
 use free_pool::window::{WINDOW_CHUNKS, WindowRuns};
+use ipc::badge::{Badge, Kind, Rights};
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels};
 use process_abi::{PROCESS_ABI_VERSION, ProcessInfo, StartupInfo, process_info_ref};
 use syscall_abi::{
@@ -1765,56 +1766,60 @@ fn insert_run(l: &mut MemLedger, run: FreeRun)
     }
 }
 
-/// Mint a fresh memmgr-minted process-identity badge: the 58 bits outside
-/// `ipc::VERB_BIT_MASK` drawn from the kernel entropy pool, the other verb
-/// bits clear (so no process badge is a node handle,
-/// `memmgr_labels::NODE_HANDLE_TAG`) but `PHYS_CLASS_BADGE_BIT` as
-/// `class_bit` gives it (set for a phys-class process, clear for every
-/// other), redrawn off every key in use and the reserved values a live
-/// record must never alias — the well-known reserved records
-/// `MEMMGR_SELF_BADGE` / `INIT_SELF_BADGE` — and off `0`, which no badged cap
-/// carries. Random rather than monotonic so the process-registration count it
-/// would otherwise leak across the `REGISTER_PROCESS` boundary stays
-/// unguessable. Returns `None` if the entropy draw fails (a kernel-contract
-/// violation). The `u64` width is the kernel badge word `cap_derive_badge`
-/// stamps, so 58 bits per class never run out; a draw that aliases a live
-/// badge is redrawn.
-fn mint_process_badge(l: &MemLedger, class_bit: u64) -> Option<u64>
+/// Mint a fresh memmgr-minted process-identity badge: a client badge (kind
+/// 0) carrying `rights` (`memmgr_labels::PHYS_CLASS` for a phys-class
+/// process, none for every other) over 48 bits drawn from the kernel entropy
+/// pool, so no process badge is a node or object handle, redrawn off every key
+/// in use and off identity 0, which the swap authority's badge carries. The
+/// reserved records `MEMMGR_SELF_BADGE` and `INIT_SELF_BADGE` are of kind 15,
+/// which no draw produces. Random rather than monotonic so the
+/// process-registration count it would otherwise leak across the
+/// `REGISTER_PROCESS` boundary stays unguessable. Returns `None` if the
+/// entropy draw fails (a kernel-contract violation). The 48-bit identity field
+/// (`ipc::badge`) holds far more badges than live records, so a draw that
+/// aliases a live badge is redrawn.
+fn mint_process_badge(l: &MemLedger, rights: Rights) -> Option<u64>
 {
     loop
     {
-        let b = (syscall::random_u64().ok()? & !ipc::VERB_BIT_MASK) | class_bit;
-        if b != 0 && b != MEMMGR_SELF_BADGE && b != INIT_SELF_BADGE && !l.key_in_use(b)
+        let b = Badge::with_identity_bits(Kind::CLIENT, rights, syscall::random_u64().ok()?);
+        if b.identity() != 0 && !l.key_in_use(b.raw())
         {
-            return Some(b);
+            return Some(b.raw());
         }
     }
 }
 
-/// Draw the badge of a new node handle: [`memmgr_labels::NODE_HANDLE_TAG`]
-/// and random bits outside `VERB_BIT_MASK` ([`mint_handle_key`]).
+/// Draw the key of a new full node handle: a badge of kind
+/// [`memmgr_labels::NODE_HANDLE`] carrying every node handle right
+/// ([`memmgr_labels::NODE_HANDLE_RIGHTS`]) over random bits
+/// ([`mint_handle_key`]).
 fn mint_node_key(l: &MemLedger) -> Option<u64>
 {
-    mint_handle_key(l, memmgr_labels::NODE_HANDLE_TAG)
+    mint_handle_key(
+        l,
+        memmgr_labels::NODE_HANDLE,
+        memmgr_labels::NODE_HANDLE_RIGHTS,
+    )
 }
 
-/// Draw the badge of a new object handle:
-/// [`memmgr_labels::OBJECT_HANDLE_TAG`] and random bits outside
-/// `VERB_BIT_MASK` ([`mint_handle_key`]).
+/// Draw the key of a new object handle: a badge of kind
+/// [`memmgr_labels::OBJECT_HANDLE`] with no rights over random bits
+/// ([`mint_handle_key`]).
 fn mint_object_key(l: &MemLedger) -> Option<u64>
 {
-    mint_handle_key(l, memmgr_labels::OBJECT_HANDLE_TAG)
+    mint_handle_key(l, memmgr_labels::OBJECT_HANDLE, Rights::NONE)
 }
 
-/// Draw a handle's badge: `tag` and random bits outside `VERB_BIT_MASK`,
-/// redrawn until no record, handle state or memory object is keyed by it.
-/// Random, as a process badge is, so a key reveals nothing of how many nodes
-/// or objects exist. `None` if the entropy draw fails.
-fn mint_handle_key(l: &MemLedger, tag: u64) -> Option<u64>
+/// Draw a handle's key: a badge of `kind` carrying `rights` over 48 random
+/// bits, redrawn until no record, handle state or memory object is keyed by
+/// it. Random, as a process badge is, so a key reveals nothing of how many
+/// nodes or objects exist. `None` if the entropy draw fails.
+fn mint_handle_key(l: &MemLedger, kind: Kind, rights: Rights) -> Option<u64>
 {
     loop
     {
-        let k = (syscall::random_u64().ok()? & !ipc::VERB_BIT_MASK) | tag;
+        let k = Badge::with_identity_bits(kind, rights, syscall::random_u64().ok()?).raw();
         if !l.key_in_use(k)
         {
             return Some(k);
@@ -1822,11 +1827,15 @@ fn mint_handle_key(l: &MemLedger, tag: u64) -> Option<u64>
     }
 }
 
-/// The badge bit that marks a phys-class process: one `REGISTER_PROCESS`
+/// Whether `badge` marks a phys-class process: one `REGISTER_PROCESS`
 /// registered with `memmgr_labels::REGISTER_PHYS_CLASS` (devmgr and the IOMMU
-/// drivers). Its grants keep `RIGHTS_MEM_PHYS` (`grant_rights`). The kernel
-/// stamps the badge on the caller's SEND cap, so no caller can set it.
-const PHYS_CLASS_BADGE_BIT: u64 = memmgr_labels::PHYS_CLASS_BADGE_BIT;
+/// drivers), whose client badge carries `memmgr_labels::PHYS_CLASS`. Its
+/// grants keep `RIGHTS_MEM_PHYS` (`grant_rights`). The kernel stamps the
+/// badge on the caller's SEND cap, so no caller can set it.
+fn is_phys_class(badge: u64) -> bool
+{
+    Badge::from_raw(badge).grants(Kind::CLIENT, memmgr_labels::PHYS_CLASS)
+}
 
 // ── Bootstrap protocol ───────────────────────────────────────────────────────
 //
@@ -1839,15 +1848,19 @@ const PHYS_CLASS_BADGE_BIT: u64 = memmgr_labels::PHYS_CLASS_BADGE_BIT;
 // memmgr owns, not only the free runs and reap donations.
 
 /// Reserved process-table badge for memmgr's own bootstrap-backing record.
-/// `mint_process_badge` explicitly excludes this value, so no
-/// `REGISTER_PROCESS` caller can ever be assigned it.
+/// It is of kind 15, and `mint_process_badge` draws kind 0 badges alone, so
+/// no `REGISTER_PROCESS` caller can ever be assigned it.
 const MEMMGR_SELF_BADGE: u64 = u64::MAX;
 
 /// Reserved process-table badge for init's orphaned bootstrap-backing record.
 /// init exits at reap, so no live process owns its arena; its pages stay
-/// parked and accounted here. Like `MEMMGR_SELF_BADGE`, excluded from
-/// `mint_process_badge`, so no minted badge can collide.
+/// parked and accounted here. Like `MEMMGR_SELF_BADGE`, of a kind
+/// `mint_process_badge` never draws, so no minted badge can collide.
 const INIT_SELF_BADGE: u64 = u64::MAX - 1;
+const _: () = assert!(
+    Badge::from_raw(MEMMGR_SELF_BADGE).kind().code() == 15
+        && Badge::from_raw(INIT_SELF_BADGE).kind().code() == 15
+);
 
 /// One in-use bootstrap arena delivered by init: a Memory cap covering a
 /// tier-1 service's whole backing (retype slabs + offset-mapped pages),
@@ -1989,19 +2002,16 @@ fn bootstrap_from_init(
     let _ = unsafe { syscall::mem_unmap(self_aspace_cap, phys_table_va, 1) };
     let _ = syscall::cap_delete(phys_table_cap);
 
-    // procmgr's badge is a process badge and carries no verb bit: the class
-    // bit would keep `RIGHTS_MEM_PHYS` on procmgr's own grants
-    // (`grant_rights`), and the node-handle tag would make it a node handle
-    // the procmgr-only labels are refused on, so init mints it clear of
-    // `VERB_BIT_MASK` and memmgr refuses the bootstrap otherwise.
-    if round.data[2] & ipc::VERB_BIT_MASK != 0
-    {
-        return None;
-    }
+    // procmgr's badge is a process badge, a client badge with no rights: the
+    // phys-class right would keep `RIGHTS_MEM_PHYS` on procmgr's own grants
+    // (`grant_rights`), and another kind would make it a handle the
+    // procmgr-only labels are refused on, so init mints it of kind 0 with no
+    // rights and memmgr refuses the bootstrap otherwise.
+    let procmgr_badge = Badge::new(Kind::CLIENT, Rights::NONE, round.data[2])?.raw();
 
     Some(InitBootstrap {
         service_ep: round.caps[0],
-        procmgr_badge: round.data[2],
+        procmgr_badge,
         memory_base: round.data[0],
         memory_count: round.data[1],
         in_use,
@@ -2035,13 +2045,13 @@ fn derive_for_caller(outer_slot: u64, badge: u64) -> Option<u64>
 /// (services/memmgr/docs/ipc-interface.md § Label 1).
 fn grant_rights(badge: u64) -> u64
 {
-    if badge & PHYS_CLASS_BADGE_BIT == 0
+    if is_phys_class(badge)
     {
-        syscall::RIGHTS_ALL & !syscall::RIGHTS_MEM_PHYS
+        syscall::RIGHTS_ALL
     }
     else
     {
-        syscall::RIGHTS_ALL
+        syscall::RIGHTS_ALL & !syscall::RIGHTS_MEM_PHYS
     }
 }
 
@@ -2218,7 +2228,7 @@ fn select_admitted(
 /// state is gone.
 fn charge_node_of(l: &MemLedger, badge: u64) -> Option<NodeIdx>
 {
-    if badge & memmgr_labels::NODE_HANDLE_TAG == 0
+    if Badge::from_raw(badge).kind() != memmgr_labels::NODE_HANDLE
     {
         return None;
     }
@@ -2550,7 +2560,9 @@ fn handle_register_process(
     else
     {
         charge_key
-            .filter(|k| k & memmgr_labels::NODE_HANDLE_TAG != 0)
+            .filter(|&k| {
+                Badge::from_raw(k).grants(memmgr_labels::NODE_HANDLE, memmgr_labels::NODE_REGISTER)
+            })
             .and_then(|k| handle_of(l, k))
             .map(|(_, s)| s.node)
     };
@@ -2572,15 +2584,15 @@ fn handle_register_process(
         },
         reserve: flags & memmgr_labels::REGISTER_RESERVE != 0,
     };
-    let class_bit = if flags & memmgr_labels::REGISTER_PHYS_CLASS == 0
+    let class = if flags & memmgr_labels::REGISTER_PHYS_CLASS == 0
     {
-        0
+        Rights::NONE
     }
     else
     {
-        PHYS_CLASS_BADGE_BIT
+        memmgr_labels::PHYS_CLASS
     };
-    let Some(new_badge) = mint_process_badge(l, class_bit)
+    let Some(new_badge) = mint_process_badge(l, class)
     else
     {
         // Unreachable: the entropy pool is seeded before any userspace runs.
@@ -6584,12 +6596,17 @@ fn handle_of(l: &MemLedger, badge: u64) -> Option<(NodeIdx, NodeHandle)>
 
 /// The handle state a node handle's badge names, full or charge-only
 /// (`memmgr_labels::NODE_CHARGE_ONLY`), for the labels a charge-only handle
-/// is served and the charge of a grant. Every other node label looks the
-/// badge up whole ([`handle_of`]), so a charge-only badge names no state
-/// there.
+/// is served and the charge of a grant: the state keyed by the full handle
+/// over the badge's identity. Every other node label looks the badge up whole
+/// ([`handle_of`]), so a charge-only badge names no state there.
 fn charge_handle_of(l: &MemLedger, badge: u64) -> Option<(NodeIdx, NodeHandle)>
 {
-    handle_of(l, badge & !memmgr_labels::NODE_CHARGE_ONLY)
+    let full = Badge::with_identity_bits(
+        memmgr_labels::NODE_HANDLE,
+        memmgr_labels::NODE_HANDLE_RIGHTS,
+        Badge::from_raw(badge).identity(),
+    );
+    handle_of(l, full.raw())
 }
 
 /// `NODE_SET_MAX`: set the max of the handle's node to `data[0]`, clamped to
@@ -6822,7 +6839,7 @@ fn handle_node_register_limit(
         return;
     };
     let by_badge =
-        cap_badge(service_ep, by_cap).filter(|b| b & memmgr_labels::NODE_HANDLE_TAG == 0);
+        cap_badge(service_ep, by_cap).filter(|&b| Badge::from_raw(b).kind() == Kind::CLIENT);
     let bits = req.word(0);
     let by = by_badge.and_then(|b| l.find(b));
     let target = handle_of(l, req.badge).map(|(h, _)| h);
@@ -6929,7 +6946,12 @@ fn handle_node_charge_handle(
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
         return;
     };
-    let key = s.key | memmgr_labels::NODE_CHARGE_ONLY;
+    let key = Badge::with_identity_bits(
+        memmgr_labels::NODE_HANDLE,
+        memmgr_labels::NODE_CHARGE_ONLY,
+        Badge::from_raw(s.key).identity(),
+    )
+    .raw();
     let Ok(cap) = syscall::cap_derive_badge(service_ep, syscall::RIGHTS_EP_SEND_GRANT, key)
     else
     {
@@ -7053,7 +7075,7 @@ fn admit_attach(l: &mut MemLedger, rec: NodeIdx, len: u64, share: Share)
 /// interrupted repeats it.
 fn handle_seal_object(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer, service_ep: u64)
 {
-    if req.badge & PHYS_CLASS_BADGE_BIT != 0
+    if is_phys_class(req.badge)
     {
         answer.set_status(memmgr_errors::UNAUTHORIZED);
         return;
@@ -7235,7 +7257,7 @@ fn handle_attach_object(
     {
         None => attach_zero_frame(l, len / PAGE_SIZE),
         Some(badge) => badge
-            .filter(|b| b & memmgr_labels::OBJECT_HANDLE_TAG != 0)
+            .filter(|&b| ipc::badge::Badge::from_raw(b).kind() == memmgr_labels::OBJECT_HANDLE)
             .and_then(|b| l.find_object(b))
             .map(|object| (object, false))
             .ok_or(memmgr_errors::INVALID_ARGUMENT),
@@ -8083,21 +8105,13 @@ fn dispatch(held: &mut Held, req: &IpcMessage, answer: &mut Answer, boot: &InitB
     let opcode = req.label & 0xFFFF;
     let (kept, stray) = attached.split_at(contract_cap_count(opcode, attached.len()));
     delete_caps(stray);
-    // A node handle is served the node labels and nothing else, a
-    // charge-only one only the charge-only labels, the swap authority the
-    // swap labels and nothing else, an object handle the object label
-    // (`OBJECT_RELEASE`) and nothing else, and every other
-    // badge everything else
+    // A node handle is served the node labels its rights name and nothing
+    // else, an object handle the object label (`OBJECT_RELEASE`) and nothing
+    // else, a client badge carrying the swap authority the swap labels, and
+    // every client badge everything else
     // (services/memmgr/docs/ipc-interface.md § Node Handles, § Object Handles,
     // § Badge Discipline).
-    let node_label = memmgr_labels::is_node_label(opcode);
-    let swap_label = (memmgr_labels::SWAP_REGISTER..=memmgr_labels::SWAP_WANTED).contains(&opcode);
-    let object_label = memmgr_labels::is_object_label(opcode);
-    let charge_only = req.badge & memmgr_labels::NODE_CHARGE_ONLY != 0;
-    if node_label != (req.badge & memmgr_labels::NODE_HANDLE_TAG != 0)
-        || swap_label != (req.badge & memmgr_labels::SWAP_AUTHORITY != 0)
-        || object_label != (req.badge & memmgr_labels::OBJECT_HANDLE_TAG != 0)
-        || (charge_only && !memmgr_labels::is_charge_only_label(opcode))
+    if !memmgr_labels::served_on(opcode, req.badge)
     {
         delete_caps(kept);
         answer.set_status(memmgr_errors::UNAUTHORIZED);

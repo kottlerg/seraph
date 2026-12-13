@@ -23,16 +23,10 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
-use ipc::procmgr_labels::REGISTERED_THREADS_MAX;
+use ipc::badge::{Badge, IDENTITY_MASK, Rights};
+use ipc::procmgr_labels::{DEBUGGER_BINDING, REGISTERED_THREADS_MAX, THREAD_CRASH_BINDING};
 
 use crate::Headroom;
-
-/// The tag every thread crash badge carries: bit 63, a verb bit
-/// (`ipc::VERB_BIT_MASK`) that no process badge carries
-/// ([`crate::badge_is_acceptable`]), so a thread's crash badge never equals a
-/// process badge and `ATTACH_PROCESS` tells the two kinds apart by it.
-pub const CRASH_BADGE_TAG: u64 = 1 << 63;
-const _: () = assert!(CRASH_BADGE_TAG & ipc::VERB_BIT_MASK != 0);
 
 /// Registered threads below which a registration never sweeps: the first
 /// sweep comes at this many, and later ones at twice what the last sweep
@@ -298,8 +292,11 @@ impl ThreadRegistry
     }
 }
 
-/// Mints thread crash badges: [`CRASH_BADGE_TAG`] above a count that never
-/// repeats within a boot (2^63 badges), so no two threads share one. The
+/// Mints thread crash badges: badges of kind
+/// `ipc::procmgr_labels::THREAD_CRASH_BINDING` with no rights over a count,
+/// from 1, that wraps only past the identity field (2^48 - 1 badges), so no
+/// two threads share one. A process badge is of kind 0, so a crash badge never
+/// equals one, and `ATTACH_PROCESS` tells the two apart by the kind. The
 /// badge reaches only the crash endpoint's receiver, through the fault
 /// messages of the thread it is bound to, and grants nothing; a count is
 /// enough, and procmgr draws no entropy for it.
@@ -311,7 +308,7 @@ pub struct CrashBadges
 
 impl CrashBadges
 {
-    /// A minter whose first badge is `CRASH_BADGE_TAG | 1`.
+    /// A minter whose first badge is over count 1.
     #[must_use]
     pub const fn new() -> Self
     {
@@ -321,35 +318,31 @@ impl CrashBadges
     /// The next crash badge.
     pub fn mint(&mut self) -> u64
     {
-        self.next = self.next.wrapping_add(1) & !CRASH_BADGE_TAG;
+        self.next = self.next.wrapping_add(1) & IDENTITY_MASK;
         if self.next == 0
         {
             self.next = 1;
         }
-        CRASH_BADGE_TAG | self.next
+        Badge::with_identity_bits(THREAD_CRASH_BINDING, Rights::NONE, self.next).raw()
     }
 }
 
-/// Whether `badge` is a thread crash badge rather than a process badge.
+/// Whether `badge` is a thread crash badge, of kind
+/// `ipc::procmgr_labels::THREAD_CRASH_BINDING`, rather than a process badge.
 #[must_use]
 pub fn is_crash_badge(badge: u64) -> bool
 {
-    badge & CRASH_BADGE_TAG != 0
+    Badge::from_raw(badge).kind() == THREAD_CRASH_BINDING
 }
 
-/// Whether a binding under `badge` is a debugger's: the badge carries
-/// `ipc::procmgr_labels::DEBUGGER_BADGE_TAG` and is not a crash badge, which
-/// no process badge is either ([`crate::badge_is_acceptable`] refuses every
-/// verb bit, the tag among them).
+/// Whether a binding under `badge` is a debugger's: the badge is of kind
+/// `ipc::procmgr_labels::DEBUGGER_BINDING`, which neither a crash badge nor
+/// a process badge is.
 #[must_use]
 pub fn is_debugger_badge(badge: u64) -> bool
 {
-    badge & ipc::procmgr_labels::DEBUGGER_BADGE_TAG != 0 && !is_crash_badge(badge)
+    Badge::from_raw(badge).kind() == DEBUGGER_BINDING
 }
-const _: () = assert!(
-    ipc::procmgr_labels::DEBUGGER_BADGE_TAG & ipc::VERB_BIT_MASK != 0
-        && ipc::procmgr_labels::DEBUGGER_BADGE_TAG & CRASH_BADGE_TAG == 0
-);
 
 #[cfg(test)]
 mod tests
@@ -519,19 +512,25 @@ mod tests
         assert_eq!(reg.get(2), None);
     }
 
+    /// The crash badge over `count`.
+    fn crash(count: u64) -> u64
+    {
+        Badge::with_identity_bits(THREAD_CRASH_BINDING, Rights::NONE, count).raw()
+    }
+
     #[test]
     fn a_crash_badge_names_the_thread_bound_under_it_and_zero_names_none()
     {
         let mut reg = ThreadRegistry::new();
-        for (cap, badge) in [(5, 0), (6, CRASH_BADGE_TAG | 9), (7, CRASH_BADGE_TAG | 4)]
+        for (cap, badge) in [(5, 0), (6, crash(9)), (7, crash(4))]
         {
             reg.reserve().unwrap();
             reg.push(thread(cap, badge));
         }
-        assert_eq!(reg.position_of_crash_badge(CRASH_BADGE_TAG | 4), Some(2));
-        assert_eq!(reg.position_of_crash_badge(CRASH_BADGE_TAG | 9), Some(1));
+        assert_eq!(reg.position_of_crash_badge(crash(4)), Some(2));
+        assert_eq!(reg.position_of_crash_badge(crash(9)), Some(1));
         assert_eq!(reg.position_of_crash_badge(0), None);
-        assert_eq!(reg.position_of_crash_badge(CRASH_BADGE_TAG | 5), None);
+        assert_eq!(reg.position_of_crash_badge(crash(5)), None);
     }
 
     #[test]
@@ -548,15 +547,21 @@ mod tests
         assert!(!reg.needs_sweep());
     }
 
+    // Defect caught: a binding read by a bit position, so a crash badge or a
+    // process badge whose identity sets that bit is taken for a debugger's.
     #[test]
-    fn a_debugger_badge_carries_the_tag_and_is_never_a_crash_badge()
+    fn a_debugger_badge_is_of_its_kind_and_never_a_crash_badge()
     {
-        let tag = ipc::procmgr_labels::DEBUGGER_BADGE_TAG;
-        assert!(is_debugger_badge(tag | 1));
+        let debugger =
+            |identity| Badge::with_identity_bits(DEBUGGER_BINDING, Rights::NONE, identity);
+        assert!(is_debugger_badge(debugger(1).raw()));
+        assert!(is_debugger_badge(debugger(IDENTITY_MASK).raw()));
         assert!(!is_debugger_badge(1));
         assert!(!is_debugger_badge(0));
-        // A crash badge whose count reached bit 62 stays procmgr's.
-        assert!(!is_debugger_badge(CRASH_BADGE_TAG | tag | 1));
+        assert!(!is_debugger_badge(IDENTITY_MASK));
+        assert!(!is_crash_badge(debugger(1).raw()));
+        // A crash badge over any count stays procmgr's.
+        assert!(!is_debugger_badge(crash(IDENTITY_MASK)));
     }
 
     #[test]
@@ -573,13 +578,12 @@ mod tests
                 badge,
                 ipc::log_badges::LOG_BADGE_FIRST_CHILD,
                 ipc::procmgr_labels::INIT_REAP_CORRELATOR,
-                ipc::VERB_BIT_MASK
             ));
         }
-        // The count past its top restarts at one, never at the bare tag.
+        // The count past the identity field restarts at one, never at zero.
         let mut wrapped = CrashBadges {
-            next: !CRASH_BADGE_TAG,
+            next: IDENTITY_MASK,
         };
-        assert_eq!(wrapped.mint(), CRASH_BADGE_TAG | 1);
+        assert_eq!(wrapped.mint(), crash(1));
     }
 }

@@ -6,9 +6,10 @@
 //! The kind and rights badge layout: an identity in bits 0..=47, a rights
 //! field in bits 48..=59 and a kind in bits 60..=63, which
 //! docs/capability-model.md § Kind and rights pattern specifies for every
-//! endpoint that gates labels on its callers' badges (design intent; not yet
-//! implemented: no endpoint mints or decodes its badges through this module,
-//! and each still gates its labels on the verb bits of `VERB_BIT_MASK`).
+//! endpoint that gates labels on its callers' badges. procmgr's main and crash
+//! endpoints and memmgr's mint and decode their badges through this module;
+//! every other verb-gated endpoint still gates its labels on the verb bits of
+//! `VERB_BIT_MASK` (design intent for those; not yet implemented).
 //!
 //! [`Badge`] reads any `u64` as the three fields and encodes them back;
 //! [`Kind`] and [`Rights`] hold a field's value within its width. A kind or a
@@ -21,6 +22,8 @@
 #[cfg(feature = "rustc-dep-of-std")]
 use core::prelude::rust_2024::*;
 
+use crate::{memmgr_labels, procmgr_labels};
+
 /// Width of a badge's identity field, in bits: bits 0..=47.
 pub const IDENTITY_BITS: u32 = 48;
 
@@ -32,6 +35,9 @@ pub const KIND_BITS: u32 = 4;
 
 /// Mask of the identity field, which holds the low [`IDENTITY_BITS`] bits.
 pub const IDENTITY_MASK: u64 = (1u64 << IDENTITY_BITS) - 1;
+// A badge with a bit of `VERB_BIT_MASK` set has a kind or a right, so a badge
+// that is an identity alone carries no verb bit.
+const _: () = assert!(IDENTITY_MASK & crate::VERB_BIT_MASK == 0);
 
 /// Mask of a rights value: [`RIGHTS_BITS`] bits.
 const RIGHTS_MASK: u16 = (1u16 << RIGHTS_BITS) - 1;
@@ -189,6 +195,19 @@ impl Badge
         ))
     }
 
+    /// The badge of `kind` carrying `rights` over the low [`IDENTITY_BITS`]
+    /// bits of `word`, its higher bits discarded: a minter's badge over an
+    /// identity drawn as a whole random word, which needs no refusal.
+    #[must_use]
+    pub const fn with_identity_bits(kind: Kind, rights: Rights, word: u64) -> Self
+    {
+        Self(
+            ((kind.0 as u64) << KIND_SHIFT)
+                | ((rights.0 as u64) << RIGHTS_SHIFT)
+                | (word & IDENTITY_MASK),
+        )
+    }
+
     /// The badge `raw` is: its kind, rights and identity, each within its
     /// field.
     #[must_use]
@@ -284,17 +303,26 @@ const fn counted<const CODE: u8, const RIGHTS: u32>() -> KindRights
 /// specifies for every verb-gated endpoint (design intent), a row per row of
 /// the table, in its order. Each row
 /// stands for the table's counts: kind 0 first and the others in the table's
-/// order, each defining as many rights as the table counts for it. When an
-/// endpoint moves to the layout, its own kind and rights constants replace
-/// its row.
+/// order, each defining as many rights as the table counts for it. The kinds
+/// of an endpoint that has moved to the layout are its own kind and rights
+/// constants; a kind it does not yet define is counted.
 const ENDPOINT_KINDS: &[&[KindRights]] = &[
-    // procmgr's main endpoint: the client, the process handle, the release
-    // token, the launcher handle, the job-control handle, the view installer
-    // and the session creator.
+    // procmgr's main endpoint: the client, the process handle and the release
+    // token, then, counted, the launcher handle, the job-control handle, the
+    // view installer and the session creator.
     &[
-        counted::<0, 2>(),
-        counted::<1, 0>(),
-        counted::<2, 0>(),
+        KindRights {
+            kind: Kind::CLIENT,
+            rights: procmgr_labels::CLIENT_RIGHTS,
+        },
+        KindRights {
+            kind: procmgr_labels::PROCESS_HANDLE,
+            rights: Rights::NONE,
+        },
+        KindRights {
+            kind: procmgr_labels::RELEASE_TOKEN,
+            rights: Rights::NONE,
+        },
         counted::<3, 11>(),
         counted::<4, 4>(),
         counted::<5, 0>(),
@@ -302,9 +330,35 @@ const ENDPOINT_KINDS: &[&[KindRights]] = &[
     ],
     // procmgr's crash endpoint and a debugger's bindings: the process's own
     // binding, a thread's crash binding and a debugger's binding.
-    &[counted::<0, 0>(), counted::<1, 0>(), counted::<2, 0>()],
+    &[
+        KindRights {
+            kind: Kind::CLIENT,
+            rights: Rights::NONE,
+        },
+        KindRights {
+            kind: procmgr_labels::THREAD_CRASH_BINDING,
+            rights: Rights::NONE,
+        },
+        KindRights {
+            kind: procmgr_labels::DEBUGGER_BINDING,
+            rights: Rights::NONE,
+        },
+    ],
     // memmgr: the client, the node handle and the object handle.
-    &[counted::<0, 2>(), counted::<1, 8>(), counted::<2, 0>()],
+    &[
+        KindRights {
+            kind: Kind::CLIENT,
+            rights: memmgr_labels::CLIENT_RIGHTS,
+        },
+        KindRights {
+            kind: memmgr_labels::NODE_HANDLE,
+            rights: memmgr_labels::NODE_HANDLE_RIGHTS,
+        },
+        KindRights {
+            kind: memmgr_labels::OBJECT_HANDLE,
+            rights: Rights::NONE,
+        },
+    ],
     // svcmgr's service endpoint: the client and the stop kind.
     &[counted::<0, 2>(), counted::<1, 0>()],
     // sessiond's endpoint, a stop source: the client and the stop kind.
@@ -391,6 +445,22 @@ mod tests
         assert_eq!(back.identity(), IDENTITY_MASK);
     }
 
+    // Defect caught: a draw's high bits spilling into the rights or the kind,
+    // so a random identity mints authority.
+    #[test]
+    fn identity_bits_keep_the_low_48_bits_and_the_given_kind_and_rights()
+    {
+        let rights = Rights::bit::<3>();
+        let badge = Badge::with_identity_bits(Kind::new::<2>(), rights, u64::MAX);
+        assert_eq!(badge.kind(), Kind::new::<2>());
+        assert_eq!(badge.rights(), rights);
+        assert_eq!(badge.identity(), IDENTITY_MASK);
+        assert_eq!(
+            Badge::with_identity_bits(Kind::CLIENT, Rights::NONE, (1 << IDENTITY_BITS) | 5),
+            Badge::new(Kind::CLIENT, Rights::NONE, 5).unwrap()
+        );
+    }
+
     // Defect caught: a gate that serves a label on a badge of the wrong kind,
     // or on one missing a right the label needs.
     #[test]
@@ -452,5 +522,13 @@ mod proofs
     fn every_valid_field_set_round_trips()
     {
         property::badge_round_trip_holds(kani::any(), kani::any(), kani::any());
+    }
+
+    /// A badge over any word's identity bits is the badge over the word's low
+    /// 48 bits, its kind and rights untouched.
+    #[kani::proof]
+    fn every_word_keeps_its_identity_bits_alone()
+    {
+        property::badge_identity_bits_hold(kani::any(), kani::any(), kani::any());
     }
 }

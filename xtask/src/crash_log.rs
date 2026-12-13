@@ -1176,7 +1176,8 @@ mod tests
         unattached.status = Status::Unattached;
         unattached.thread = Thread::Unidentified;
         unattached.image = None;
-        unattached.badge = threads::CRASH_BADGE_TAG | 7;
+        let crash_badge = threads::CrashBadges::new().mint();
+        unattached.badge = crash_badge;
         // crashme registered its log name; the reclaim line names its process
         // badge, which the block does not carry.
         let mut log = log_of(&unattached, None);
@@ -1191,8 +1192,7 @@ mod tests
         assert!(
             out.starts_with(&format!(
                 "crash report 00000000000000aa (format version 1): process unknown (thread crash \
-                 badge {}: the attach failed, so the block names no process)\n",
-                threads::CRASH_BADGE_TAG | 7
+                 badge {crash_badge}: the attach failed, so the block names no process)\n"
             )),
             "{out}"
         );

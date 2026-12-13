@@ -13,7 +13,7 @@
 //! svctest attaches to the process (`ATTACH_PROCESS`), which gives it each
 //! listed thread's cap with `CONTROL`, `OBSERVE` and `UPCALL`, binds the
 //! main thread's and another thread's upcall class to an endpoint of its own
-//! under the debugger tag, and posts each an upcall
+//! under a debugger's binding, and posts each an upcall
 //! (`docs/fault-handling.md` § Asynchronous Upcalls). A thread blocked in a
 //! syscall returns from it, `Interrupted`, and is delivered the upcall there,
 //! fault-blocked with the syscall's result already in its registers. svctest
@@ -60,9 +60,14 @@ use crate::arch::current::{
 /// first thread to read `Exited`.
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The badge svctest's upcall bindings carry: procmgr's debugger tag, as
-/// procmgr requires of a debugger's binding.
-const DEBUGGER_BADGE: u64 = procmgr_labels::DEBUGGER_BADGE_TAG | 2;
+/// The badge svctest's upcall bindings carry: procmgr's debugger binding
+/// kind over identity 2, as procmgr requires of a debugger's binding.
+const DEBUGGER_BADGE: u64 = ipc::badge::Badge::with_identity_bits(
+    procmgr_labels::DEBUGGER_BINDING,
+    ipc::badge::Rights::NONE,
+    2,
+)
+.raw();
 
 /// End `process` from the first thread other than its main thread it lists,
 /// with `SYS_ASPACE_EXIT` of `other_code`, and then end its main thread with

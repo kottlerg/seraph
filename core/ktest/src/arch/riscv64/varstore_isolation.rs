@@ -250,10 +250,14 @@ pub fn run(ctx: &TestContext) -> TestResult
         return Err("riscv64::varstore_isolation: mmio_map of the variable store failed");
     }
     let result = attack(ctx);
+    // The reclaiming unmap returns the tables the window needed to the
+    // address space's page-table budget, which later cells' large mappings
+    // (`bench::tlb`'s `tlb_reach`) draw on.
     // SAFETY: as for the map above; no access to the span follows.
-    let _ = unsafe { syscall::mem_unmap(ctx.aspace_cap, WINDOW_VA, WINDOW_PAGES) };
+    let unmapped = unsafe { syscall::mem_unmap_reclaim(ctx.aspace_cap, WINDOW_VA, WINDOW_PAGES) };
     syscall::cap_delete(window).ok();
-    result
+    result?;
+    unmapped.map_err(|_| "riscv64::varstore_isolation: the reclaiming unmap of the window failed")
 }
 
 /// Find the floor record and the erased space after the last record, then

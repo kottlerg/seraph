@@ -13,8 +13,8 @@
 //!   ML-DSA-65 seed of its composite key, absent when an external signer holds
 //!   the key;
 //! - `signer.cert`: the signing key's 5,409-byte certificate, or, for a signing
-//!   key that is itself a root, `signer.pub`, its 1,984-byte composite public
-//!   key;
+//!   key that is itself a root, an anchor without `CERTIFY`, `signer.pub`, its
+//!   1,984-byte composite public key;
 //! - `trust.store`: a trust store of the anchors the identity contributes.
 //!
 //! An absent or empty directory gets a local identity on first use

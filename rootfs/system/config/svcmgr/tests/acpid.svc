@@ -1,4 +1,4 @@
-# /system/config/svcmgr/tests/acpid.svc — acpid with acpid.deny, for test images.
+# /system/config/svcmgr/tests/acpid.svc — acpid with acpid.deny, for svctest and test images.
 #
 # Recipe lives under /system/config/svcmgr/tests/, which svcmgr does NOT scan.
 # `cargo xtask mkdisk --svctest <set>` stages it over

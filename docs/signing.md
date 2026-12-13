@@ -1201,7 +1201,7 @@ and acts on it with authority. Each is signed, and verified by its consumer befo
 | `/system/config/devmgr/platform/*.platform`, the platform description tables | devmgr | data (§ Verifier Discipline) |
 | `/system/config/init/log-levels.conf`, the log-level configuration | init, from its boot module | configuration, verified by the bootloader (below) |
 | `/system/config/boot/policy.conf`, the boot-time policy | devmgr, from its boot module | configuration, verified by the bootloader (below) |
-| `/system/services/drivers/index` and, in a test image, `/system/tests/drivers/index`, the drivers directories' indexes | devmgr | configuration, as a directory index (below); each driver image it names is signed in the driver role |
+| `/system/services/drivers/index` and, in a services-layer image or a test image, `/system/tests/drivers/index`, the drivers directories' indexes | devmgr | configuration, as a directory index (below); each driver image it names is signed in the driver role |
 | `/system/config/vfsd/storage.conf`, the storage statement | vfsd, through procmgr's verified read | configuration, under its install path; no index, since its removal withdraws the roles it gives and grants none ([storage.md](storage.md) § GPT Role-GUID Discovery) |
 | Image profiles, image grants and image policy (`/system/config/sessiond/policy.conf`); design intent (#2135) | sessiond, through procmgr's verified read | configuration; the profiles and grants with their directories' indexes, image policy alone |
 | The image set, `/system/config/apps.set`; design intent (#2130, #2141) | The view service, through procmgr's verified read | configuration, under its install path (§ Seals and Sets) |
@@ -1246,8 +1246,9 @@ TPM counter attests is [#1416](https://github.com/kottlerg/seraph/issues/1416).
 **Directory index.** A per-file signature does not show that a file was removed: a consumer that
 lists a directory starts a system without the recipe an attacker deleted, and one that binds the
 drivers it finds binds a driver an attacker added. Each directory svcmgr reads, and each drivers
-directory devmgr reads (`/system/services/drivers/`, and `/system/tests/drivers/` in a test image),
-therefore holds a file `index` beside the files it names, signed in the configuration role under
+directory devmgr reads (`/system/services/drivers/`, and `/system/tests/drivers/` in a
+services-layer image or a test image), therefore holds a file `index` beside the files it names,
+signed in the configuration role under
 `<directory>/index`: UTF-8 text, one line per file, each ending in `\n`: the file's name, one space,
 and the 128 lowercase hex digits of the SHA-512 of its body, the file less its signature trailer, so
 signing a file again leaves its line unchanged. The names are strictly ascending byte for byte, each
@@ -1412,9 +1413,10 @@ reads through the verified read (`CONFIG_FILES` in `xtask/src/signing/mod.rs`:
 configuration role under its install path, with no index. The pack writes the index of each drivers
 directory (`DRIVER_TREES` in `xtask/src/signing/mod.rs`: `/system/services/drivers/` and
 `/system/tests/drivers/`) whose index the image it composes holds, naming each driver image of the
-directory that image holds (a test driver only in a test image) with the SHA-512 of its signed body,
-and signs it with the configuration role under `<directory>/index`; a subdirectory, or a file that
-is not an ELF image, fails the pack. The pack writes, after every other object is signed, the
+directory that image holds (a test driver only in a services-layer image or a test image) with the
+SHA-512 of its signed body, and signs it with the configuration role under `<directory>/index`; a
+subdirectory, or a file that is not an ELF image, fails the pack. The pack writes, after every other
+object is signed, the
 bundle's index, `/system/config/boot/bundle.index` (§ Which Stage Verifies What), naming `init` and
 each install path the bundle list of the harness whose bundle it composes names, each with the
 SHA-512 of the signed body of the installed object, and signs it with the configuration role under

@@ -17,12 +17,13 @@ svcmgr also owns the system-wide discovery registry: it publishes the well-known
 class file (`<stem>` is the file's name without `.class`), and each provider's `provides` names like
 `pwrmgr.shutdown` / `acpid.power` / `timed`) into the registry itself — from the source caps init
 endows it with at handover, and from each provider's launch. Consumers resolve any name through
-their `.svc` `seed = ...` line at launch time, and the public names (`svcmgr`, `timed`, and in a
-test image `pwrmgr.deny` and `acpid.deny`) also via `QUERY_ENDPOINT`; a name whose cap carries
-authority is seed-only, so `QUERY_ENDPOINT` answers it `UNKNOWN_NAME`. `QUERY_ENDPOINT` never yields
-`GRANT`; a seed is `SEND` except `devmgr.bind`, `memmgr.swap`, `logd.query`, `logd.follow`,
-`svcmgr.grant` and each `:grant` name (`sessiond.operator`, `crashd.core`), which are `SEND|GRANT`.
-The endowment and registry wire format are in [docs/ipc-interface.md](docs/ipc-interface.md).
+their `.svc` `seed = ...` line at launch time, and the public names (`svcmgr`, `timed`, and in an
+svctest image or a test image `pwrmgr.deny` and `acpid.deny`) also via `QUERY_ENDPOINT`; a name
+whose cap carries authority is seed-only, so `QUERY_ENDPOINT` answers it `UNKNOWN_NAME`.
+`QUERY_ENDPOINT` never yields `GRANT`; a seed is `SEND` except `devmgr.bind`, `memmgr.swap`,
+`logd.query`, `logd.follow`, `svcmgr.grant` and each `:grant` name (`sessiond.operator`,
+`crashd.core`), which are `SEND|GRANT`. The endowment and registry wire format are in
+[docs/ipc-interface.md](docs/ipc-interface.md).
 
 svcmgr is also the stop authority: a service whose recipe sets `stop_authority = yes` receives a
 SEND on svcmgr's endpoint badged `STOP_BADGE`, of the stop kind, through which it lists the services
@@ -281,9 +282,9 @@ column). The handover endowment and
 | `vfsd.sessions` | svcmgr (endowed `SESSION_MINTER_BADGE` SEND) | SEND on vfsd's service endpoint of vfsd's session-minter kind, on which vfsd serves no label (seeded by sessiond's recipes and svctest's; per-session namespaces are design intent; not yet implemented) | no |
 | `logd.sessions` | svcmgr (minted from the reserved master-log source) | SEND on the master log endpoint of logd's session-minter kind, on which logd serves no label (seeded by sessiond's recipes and svctest's; per-session log endpoints are design intent; not yet implemented) | no |
 | `pwrmgr.shutdown` | svcmgr (`pwrmgr.svc` [provider](docs/service-definitions.md)) | `SHUTDOWN_AUTHORITY`-badged SEND on pwrmgr's service endpoint | no |
-| `pwrmgr.deny` | svcmgr (the test `pwrmgr.svc` [provider](docs/service-definitions.md), test images only) | no-authority SEND on pwrmgr's service endpoint (negative-test twin) | yes |
+| `pwrmgr.deny` | svcmgr (the test `pwrmgr.svc` [provider](docs/service-definitions.md), svctest images and test images only) | no-authority SEND on pwrmgr's service endpoint (negative-test twin) | yes |
 | `acpid.power` | svcmgr (`acpid.svc` [provider](docs/service-definitions.md)) | `POWER_AUTHORITY`-badged SEND on acpid's service endpoint, gating `SLEEP`, `RESET` and `WAIT_EVENT` (seeded by pwrmgr only) | no |
-| `acpid.deny` | svcmgr (the test `acpid.svc` [provider](docs/service-definitions.md), test images only) | no-authority SEND on acpid's service endpoint (negative-test twin) | yes |
+| `acpid.deny` | svcmgr (the test `acpid.svc` [provider](docs/service-definitions.md), svctest images and test images only) | no-authority SEND on acpid's service endpoint (negative-test twin) | yes |
 | `timed` | svcmgr (`timed.svc` [provider](docs/service-definitions.md)) | SEND on timed's service endpoint | yes |
 
 Centralised name constants live in `ipc::published_names`.

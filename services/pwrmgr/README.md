@@ -157,9 +157,10 @@ its power-off is armed, and checks the power-off
    `provides = pwrmgr.shutdown:auth` directive makes svcmgr create pwrmgr's
    service endpoint, serve its RECV as bootstrap `cap[0]`, and publish the
    `SHUTDOWN_AUTHORITY`-badged SEND `pwrmgr.shutdown` into the discovery
-   registry. A test image stages pwrmgr's test recipe, whose `provides` adds
-   `pwrmgr.deny:deny`, so svcmgr also publishes `pwrmgr.deny`, a no-authority
-   twin. The endpoint persists across restarts. Both behaviours are specified in
+   registry. An svctest image and a test image stage pwrmgr's test recipe,
+   whose `provides` adds `pwrmgr.deny:deny`, so svcmgr also publishes
+   `pwrmgr.deny`, a no-authority twin. The endpoint persists across restarts.
+   Both behaviours are specified in
    [`provides`](../svcmgr/docs/service-definitions.md#provides).
 2. `seed = devmgr.shutdown acpid.power logd.flush` delivers, per
    [`seed`](../svcmgr/docs/service-definitions.md#seed), a `REGISTRY_QUERY_AUTHORITY |
@@ -178,7 +179,7 @@ its power-off is armed, and checks the power-off
    pwrmgr's endpoint, because `pwrmgr.svc` declares
    `shutdown_actuator = pwrmgr.shutdown`
    ([`shutdown_actuator`](../svcmgr/docs/service-definitions.md#shutdown_actuator)). svctest
-   also resolves the public `pwrmgr.deny`, the negative-test twin of the test images, to
+   also resolves the public `pwrmgr.deny`, the negative-test twin its test recipe publishes, to
    assert the gate rejects an unauthorised cap
    ([`provides`](../svcmgr/docs/service-definitions.md#provides);
    [svctest Capabilities](../svctest/README.md#capabilities)).

@@ -283,8 +283,9 @@ authority stays with the recipes that seed it ([service-definitions.md §
 `crashd.core`), which are `SEND|GRANT`: `BIND_DRIVERS` moves a directory cap and the kernel requires
 `GRANT` for that, the swap labels move caps to memmgr, `LOG_SUBSCRIBE` moves a signal to logd, and a
 `:grant` name's seeds move caps to its provider. The public names are `svcmgr`, `timed`, any name
-published through [`PUBLISH_ENDPOINT`](#label-3-publish_endpoint), and, in a test image only,
-`pwrmgr.deny` and `acpid.deny`.
+published through [`PUBLISH_ENDPOINT`](#label-3-publish_endpoint), and, only in an image that
+stages pwrmgr's and acpid's test recipes (an svctest image or a test image), `pwrmgr.deny` and
+`acpid.deny`.
 
 **Request:**
 

@@ -160,8 +160,9 @@ meaning is sessiond's ([services/sessiond/README.md](../services/sessiond/README
   registry. `owner` is never a profile field.
 - **The image's profiles.** The console profile, led by the shell for the terminal; the recovery
   console, a profile with `persist = none`, which is the only profile sessiond starts while
-  `/data/owners` is absent; and, in test images only, the test profile led by usertest and the
-  services layer's profiles led by the `leader` fixture.
+  `/data/owners` is absent; and, in images that hold test features only, the test profile, in test
+  images, led by usertest, and the services layer's profiles, in services-layer images, led by the
+  `leader` fixture ([Testing](testing.md#harnesses-in-sessions) § Harnesses in sessions).
 
 ---
 

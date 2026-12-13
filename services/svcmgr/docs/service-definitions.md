@@ -270,9 +270,9 @@ through `QUERY_ENDPOINT`, which refuses a seed-only name and never yields `GRANT
 |---|---|---|---|
 | `rootfs.root` | svcmgr (endowed `rootfs.root` SEND) | badged SEND on vfsd's namespace endpoint at its synthetic root, with full namespace rights: the namespace root, which crosses mounts (derived from init's system-root cap) | no |
 | `pwrmgr.shutdown` | svcmgr (`pwrmgr.svc` provider) | `SHUTDOWN_AUTHORITY`-badged SEND on pwrmgr's service endpoint | no |
-| `pwrmgr.deny` | svcmgr (the test `pwrmgr.svc` provider, test images only) | no-authority SEND on pwrmgr's service endpoint (negative-test twin) | yes |
+| `pwrmgr.deny` | svcmgr (the test `pwrmgr.svc` provider, svctest images and test images only) | no-authority SEND on pwrmgr's service endpoint (negative-test twin) | yes |
 | `acpid.power` | svcmgr (`acpid.svc` provider) | `POWER_AUTHORITY`-badged SEND on acpid's service endpoint, gating `SLEEP`, `RESET` and `WAIT_EVENT` (seeded by pwrmgr only) | no |
-| `acpid.deny` | svcmgr (the test `acpid.svc` provider, test images only) | no-authority SEND on acpid's service endpoint (negative-test twin) | yes |
+| `acpid.deny` | svcmgr (the test `acpid.svc` provider, svctest images and test images only) | no-authority SEND on acpid's service endpoint (negative-test twin) | yes |
 | `timed` | svcmgr (`timed.svc` provider) | un-badged SEND on timed's service endpoint (wall-clock) | yes |
 | `svcmgr` | svcmgr (its own service endpoint) | `PUBLISHED_SEND_BADGE`-badged SEND on svcmgr's own service endpoint (client kind, no rights, identity 1: it serves `QUERY_ENDPOINT` only) | yes |
 | `svcmgr.grant` | svcmgr (its own service ep) | `PUBLISHED_SEND_BADGE`-badged `SEND\|GRANT` on svcmgr's own service endpoint (client kind, no rights), svctest's test twin for requests that carry caps, which svcmgr deletes; its seeds keep `GRANT` (seeded by svctest only) | no |
@@ -338,11 +338,12 @@ provides = pwrmgr.shutdown:auth pwrmgr.deny:deny
 
 A negative-test twin is named `<provider>.deny` and exists only for a refusal test to resolve, so a
 recipe that provides a name of that form is a test feature: the image packer makes an image staging
-one a test image and the image check refuses one in the default image
-([Testing](../../../docs/testing.md) § Harnesses). A `:deny` entry under another name is no twin.
-pwrmgr's and acpid's default recipes provide no twin; their test recipes under
-`/system/config/svcmgr/tests/`, which the test images stage over them
-([Testing](../../../docs/testing.md) § Gating), add `pwrmgr.deny:deny` and `acpid.deny:deny`.
+one a test image, unless it stages a services-layer harness, which makes it a services-layer image,
+and the image check refuses one in the default image ([Testing](../../../docs/testing.md)
+§ Harnesses). A `:deny` entry under another name is no twin. pwrmgr's and acpid's default recipes
+provide no twin; their test recipes under `/system/config/svcmgr/tests/`, which the svctest and
+usertest stagings stage over them ([Testing](../../../docs/testing.md) § Gating), add
+`pwrmgr.deny:deny` and `acpid.deny:deny`.
 
 A `:grant` name is for a server whose clients hand it capabilities: sessiond's interfaces hand it
 each session's end queue, death relay and stdio rings. A seeder of the name can send the provider

@@ -50,7 +50,8 @@
 //! [`published_names::SVCMGR_GRANT`](crate::published_names::SVCMGR_GRANT), whose seeds keep
 //! `GRANT`. `svcmgr`, `timed`, any name published through
 //! [`svcmgr_labels::PUBLISH_ENDPOINT`](crate::svcmgr_labels::PUBLISH_ENDPOINT), and
-//! `pwrmgr.deny` and `acpid.deny`, which only the test images publish, are public
+//! `pwrmgr.deny` and `acpid.deny`, which only an svctest image or a test
+//! image publishes, are public
 //! (services/svcmgr/docs/ipc-interface.md § Label 4).
 
 /// Badged SEND on vfsd's namespace endpoint at its synthetic root:

@@ -29,12 +29,13 @@
 //! the session minters
 //! [`published_names::VFSD_SESSIONS`](crate::published_names::VFSD_SESSIONS) and
 //! [`published_names::LOGD_SESSIONS`](crate::published_names::LOGD_SESSIONS), and
-//! each provider name whose badge has a kind or a right (bits 48 to 63: the
-//! `:auth` and `:grant` entries, today `pwrmgr.shutdown`, `acpid.power`,
-//! `swapd.restore`, `sessiond.operator` and `crashd.core`, and every entry
-//! naming a kind, today `stopsrc.ctl` in test images) resolve only
-//! through a recipe's `seed = ...` line, and
-//! `QUERY_ENDPOINT` answers them `UNKNOWN_NAME`. A name resolves to a SEND
+//! each provider name whose badge has a bit from 48 to 63 set (a kind or a
+//! right) or whose entry carries `:grant` (today the `:auth` and `:grant`
+//! entries `pwrmgr.shutdown`, `acpid.power`, `swapd.restore`,
+//! `sessiond.operator` and `crashd.core`) resolve only through a recipe's
+//! `seed = ...` line, and `QUERY_ENDPOINT` answers them `UNKNOWN_NAME`. A
+//! client-kind entry with no rights, such as `stopsrc.ctl:client` in test
+//! images, is public. A name resolves to a SEND
 //! without `GRANT`, apart from [`published_names::DEVMGR_BIND`](crate::published_names::DEVMGR_BIND), which its
 //! seeds receive with `GRANT`, since `devmgr_labels::BIND_DRIVERS` moves a cap
 //! to devmgr, [`published_names::MEMMGR_SWAP`](crate::published_names::MEMMGR_SWAP), whose seeds move caps to memmgr,

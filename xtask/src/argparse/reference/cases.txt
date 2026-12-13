@@ -211,8 +211,8 @@ error: the following required arguments were not provided:
   --write-baseline <FILE>
 
 ["release-scope","--from","v0","--page-entries","0"]
-ValueValidation
-error: invalid value '0' for '--page-entries <PAGE_ENTRIES>': 0 is not in 1..18446744073709551615
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["issue-file","--title","t","--body-file","f","--unscheduled","--reason","not-possible"]
 ok issue-file title=["t"] body_file=["f"] unscheduled reason=["not-possible"]
@@ -15215,7 +15215,7 @@ error: the following required arguments were not provided:
   --from <FROM>
 
 ["release-scope","--from","v0"]
-ok-all release-scope from=["v0"] head=default["HEAD"] page_entries=default["200"]
+ok-all release-scope from=["v0"] head=default["HEAD"]
 
 ["release-scope","-h"]
 help xtask release-scope -h
@@ -15408,219 +15408,220 @@ ArgumentConflict
 error: the argument '--head <HEAD>' cannot be used multiple times
 
 ["release-scope","--page-entries"]
-InvalidValue
-error: a value is required for '--page-entries <PAGE_ENTRIES>' but none was supplied
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--page-entries","7"]
-MissingRequiredArgument
-error: the following required arguments were not provided:
-  --from <FROM>
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--page-entries","0"]
-ValueValidation
-error: invalid value '0' for '--page-entries <PAGE_ENTRIES>': 0 is not in 1..18446744073709551615
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--page-entries","-1"]
 UnknownArgument
-error: unexpected argument '-1' found
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--page-entries=-1"]
-ValueValidation
-error: invalid value '-1' for '--page-entries <PAGE_ENTRIES>': invalid digit found in string
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--page-entries","18446744073709551616"]
-ValueValidation
-error: invalid value '18446744073709551616' for '--page-entries <PAGE_ENTRIES>': number too large to fit in target type
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--page-entries",""]
-ValueValidation
-error: invalid value '' for '--page-entries <PAGE_ENTRIES>': cannot parse integer from empty string
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--page-entries","--"]
-InvalidValue
-error: a value is required for '--page-entries <PAGE_ENTRIES>' but none was supplied
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--page-entries=--"]
-ValueValidation
-error: invalid value '--' for '--page-entries <PAGE_ENTRIES>': invalid digit found in string
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--page-entries","--x"]
 UnknownArgument
-error: unexpected argument '--x' found
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--page-entries=--x"]
-ValueValidation
-error: invalid value '--x' for '--page-entries <PAGE_ENTRIES>': invalid digit found in string
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--page-entries","7","--page-entries","7"]
-ArgumentConflict
-error: the argument '--page-entries <PAGE_ENTRIES>' cannot be used multiple times
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--from","v0","--page-entries"]
-InvalidValue
-error: a value is required for '--page-entries <PAGE_ENTRIES>' but none was supplied
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--from","v0","--page-entries","7"]
-ok release-scope from=["v0"] page_entries=["7"]
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--from","v0","--page-entries","-1"]
 UnknownArgument
-error: unexpected argument '-1' found
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--from","v0","--page-entries=-1"]
-ValueValidation
-error: invalid value '-1' for '--page-entries <PAGE_ENTRIES>': invalid digit found in string
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--from","v0","--page-entries","18446744073709551616"]
-ValueValidation
-error: invalid value '18446744073709551616' for '--page-entries <PAGE_ENTRIES>': number too large to fit in target type
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--from","v0","--page-entries",""]
-ValueValidation
-error: invalid value '' for '--page-entries <PAGE_ENTRIES>': cannot parse integer from empty string
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--from","v0","--page-entries","--"]
-InvalidValue
-error: a value is required for '--page-entries <PAGE_ENTRIES>' but none was supplied
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--from","v0","--page-entries=--"]
-ValueValidation
-error: invalid value '--' for '--page-entries <PAGE_ENTRIES>': invalid digit found in string
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--from","v0","--page-entries","--x"]
 UnknownArgument
-error: unexpected argument '--x' found
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--from","v0","--page-entries=--x"]
-ValueValidation
-error: invalid value '--x' for '--page-entries <PAGE_ENTRIES>': invalid digit found in string
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--from","v0","--page-entries","7","--page-entries","7"]
-ArgumentConflict
-error: the argument '--page-entries <PAGE_ENTRIES>' cannot be used multiple times
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--page"]
-InvalidValue
-error: a value is required for '--page <LIST:N>' but none was supplied
+UnknownArgument
+error: unexpected argument '--page' found
 
 ["release-scope","--page","7"]
-MissingRequiredArgument
-error: the following required arguments were not provided:
-  --from <FROM>
+UnknownArgument
+error: unexpected argument '--page' found
 
 ["release-scope","--page","-1"]
 UnknownArgument
-error: unexpected argument '-1' found
+error: unexpected argument '--page' found
 
 ["release-scope","--page",""]
-MissingRequiredArgument
-error: the following required arguments were not provided:
-  --from <FROM>
+UnknownArgument
+error: unexpected argument '--page' found
 
 ["release-scope","--page","--"]
-InvalidValue
-error: a value is required for '--page <LIST:N>' but none was supplied
+UnknownArgument
+error: unexpected argument '--page' found
 
 ["release-scope","--page=--"]
-MissingRequiredArgument
-error: the following required arguments were not provided:
-  --from <FROM>
+UnknownArgument
+error: unexpected argument '--page' found
 
 ["release-scope","--page","--x"]
 UnknownArgument
-error: unexpected argument '--x' found
+error: unexpected argument '--page' found
 
 ["release-scope","--page=--x"]
-MissingRequiredArgument
-error: the following required arguments were not provided:
-  --from <FROM>
+UnknownArgument
+error: unexpected argument '--page' found
 
 ["release-scope","--page","7","--page","7"]
-ArgumentConflict
-error: the argument '--page <LIST:N>' cannot be used multiple times
+UnknownArgument
+error: unexpected argument '--page' found
 
 ["release-scope","--from","v0","--page"]
-InvalidValue
-error: a value is required for '--page <LIST:N>' but none was supplied
+UnknownArgument
+error: unexpected argument '--page' found
 
 ["release-scope","--from","v0","--page","7"]
-ok release-scope from=["v0"] page=["7"]
+UnknownArgument
+error: unexpected argument '--page' found
 
 ["release-scope","--from","v0","--page","-1"]
 UnknownArgument
-error: unexpected argument '-1' found
+error: unexpected argument '--page' found
 
 ["release-scope","--from","v0","--page",""]
-ok release-scope from=["v0"] page=[""]
+UnknownArgument
+error: unexpected argument '--page' found
 
 ["release-scope","--from","v0","--page","--"]
-InvalidValue
-error: a value is required for '--page <LIST:N>' but none was supplied
+UnknownArgument
+error: unexpected argument '--page' found
 
 ["release-scope","--from","v0","--page=--"]
-ok release-scope from=["v0"] page=["--"]
+UnknownArgument
+error: unexpected argument '--page' found
 
 ["release-scope","--from","v0","--page","--x"]
 UnknownArgument
-error: unexpected argument '--x' found
+error: unexpected argument '--page' found
 
 ["release-scope","--from","v0","--page=--x"]
-ok release-scope from=["v0"] page=["--x"]
+UnknownArgument
+error: unexpected argument '--page' found
 
 ["release-scope","--from","v0","--page","7","--page","7"]
-ArgumentConflict
-error: the argument '--page <LIST:N>' cannot be used multiple times
+UnknownArgument
+error: unexpected argument '--page' found
 
 ["release-scope","--from","v0","--head","7","--page-entries","7"]
-ok release-scope from=["v0"] head=["7"] page_entries=["7"]
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--head","7","--page-entries","7"]
-MissingRequiredArgument
-error: the following required arguments were not provided:
-  --from <FROM>
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--from","v0","--head","7","--page","7"]
-ok release-scope from=["v0"] head=["7"] page=["7"]
+UnknownArgument
+error: unexpected argument '--page' found
 
 ["release-scope","--head","7","--page","7"]
-MissingRequiredArgument
-error: the following required arguments were not provided:
-  --from <FROM>
+UnknownArgument
+error: unexpected argument '--page' found
 
 ["release-scope","--from","v0","--page-entries","7","--head","7"]
-ok release-scope from=["v0"] head=["7"] page_entries=["7"]
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--page-entries","7","--head","7"]
-MissingRequiredArgument
-error: the following required arguments were not provided:
-  --from <FROM>
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--from","v0","--page-entries","7","--page","7"]
-ok release-scope from=["v0"] page_entries=["7"] page=["7"]
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--page-entries","7","--page","7"]
-MissingRequiredArgument
-error: the following required arguments were not provided:
-  --from <FROM>
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--from","v0","--page","7","--head","7"]
-ok release-scope from=["v0"] head=["7"] page=["7"]
+UnknownArgument
+error: unexpected argument '--page' found
 
 ["release-scope","--page","7","--head","7"]
-MissingRequiredArgument
-error: the following required arguments were not provided:
-  --from <FROM>
+UnknownArgument
+error: unexpected argument '--page' found
 
 ["release-scope","--from","v0","--page","7","--page-entries","7"]
-ok release-scope from=["v0"] page_entries=["7"] page=["7"]
+UnknownArgument
+error: unexpected argument '--page' found
 
 ["release-scope","--page","7","--page-entries","7"]
-MissingRequiredArgument
-error: the following required arguments were not provided:
-  --from <FROM>
+UnknownArgument
+error: unexpected argument '--page' found
 
 ["release-scope","--from","v0","--head","7","--page-entries","7","--page","7"]
-ok release-scope from=["v0"] head=["7"] page_entries=["7"] page=["7"]
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["issue-edit"]
 MissingRequiredArgument

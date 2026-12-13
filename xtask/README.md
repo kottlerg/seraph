@@ -776,8 +776,8 @@ does a staging whose services hold the recipes of two harnesses (`svctest.svc`, 
 `usertest.svc`): an image boots one harness, so the pack names each recipe and how it is staged
 rather than leave one out, and the way back is a full `mkdisk`, then the one harness's staging.
 `--svctest` and `--ubench` remove from `system/config/svcmgr/services/` every recipe that names a
-file of the programs layer (the autostarted `terminal` and the default sessiond among them) or
-another services-layer harness, and stage sessiond's test recipe
+file of the programs layer (the default sessiond among them) or another services-layer harness,
+and the autostarted terminal's `terminal.svc` by name, and stage sessiond's test recipe
 (`system/config/svcmgr/tests/sessiond.svc`, whose session leader is the fixture
 `/system/tests/fixtures/programs/leader`) over the default one, so a later `--repack-only` keeps the
 composition and the boot runs no program.
@@ -1046,7 +1046,7 @@ keysym decode, and Return/Backspace prove the named-key decodes.
 
 It stages only the GDB stub, which it removes again. `terminal.svc` is in the default
 boot set, so the terminal autostarts
-([programs/terminal/README.md](../programs/terminal/README.md) § Scope); just build and repack:
+([services/terminal/README.md](../services/terminal/README.md) § Scope); just build and repack:
 
 ```sh
 cargo xtask build
@@ -1414,7 +1414,7 @@ ESP's or the sysroot's files (`disk::create_disk_image_substituting`):
 | `bundle-mixed` | the bundle's `/system/services/drivers/virtio-blk` entry validly signed (same roles and name) over its body with one byte appended, its index as it was | `SERAPH BOOT FATAL: bootstrap.bundle does not match its signed index: /system/services/drivers/virtio-blk: its body is not the one the index names` |
 | `policy-missing` | the bundle without its `/system/config/boot/policy.conf` entry, its index signed again without that line | `` SERAPH BOOT FATAL: bootstrap.bundle is malformed or missing: bundle missing `/system/config/boot/policy.conf` entry `` |
 | `revoked` | both ESP copies of the bootloader, built under the build's trust store with the signing key's id revoked | `SERAPH BOOT FATAL: signature verification refused: kernel: Failed(Revoked)` |
-| `rootfs` | `/system/services/timed` with a body byte flipped, `/system/services/pwrmgr` signed with the data role alone, `/system/services/crashd` signed by a key no anchor holds; the kernel and `/programs/terminal` each with a record of that key before their own; `/system/services/drivers/virtio-console` with a byte of its declaration note flipped and the drivers directory's `/system/services/drivers/virtio-blk` unsigned; `/system/services/drivers/index`, validly signed, not naming one driver whose device the launch does not attach (`tpm` on x86_64, `framebuffer` on riscv64) and naming a `removed` driver the directory lacks; the directory's copy of the IOMMU driver (`iommu-vtd` on x86_64, `iommu-riscv` on riscv64; bound from its boot module) validly signed over another body; on riscv64 also `/system/config/devmgr/platform/qemu-virt.platform` with a body byte flipped | procmgr's `signature verification refused: <path>: <refusal>` (`Failed(BodyHash)`, `Failed(Role)`, `Untrusted`) and svcmgr's `create: "<path>" refused: its signature did not verify` for each of the three, and `terminal: READY for injection`, and procmgr's `signature verification refused: /system/services/drivers/virtio-console: Failed(BodyHash)` and `signature verification refused: /system/services/drivers/virtio-blk: Parse(Magic)`, and devmgr's `/system/services/drivers/<tpm|framebuffer>: not named by the index`, `/system/services/drivers/removed: named by the index, not read, err=NotFound` and `/system/services/drivers/<iommu>: body does not match the signed index`; on riscv64 also procmgr's `signature verification refused: /system/config/devmgr/platform/qemu-virt.platform: Failed(BodyHash)` and devmgr's `platform table /system/config/devmgr/platform/qemu-virt.platform: verified read refused, err=InvalidData` and `no platform description table` |
+| `rootfs` | `/system/services/timed` with a body byte flipped, `/system/services/pwrmgr` signed with the data role alone, `/system/services/crashd` signed by a key no anchor holds; the kernel and `/system/services/terminal` each with a record of that key before their own; `/system/services/drivers/virtio-console` with a byte of its declaration note flipped and the drivers directory's `/system/services/drivers/virtio-blk` unsigned; `/system/services/drivers/index`, validly signed, not naming one driver whose device the launch does not attach (`tpm` on x86_64, `framebuffer` on riscv64) and naming a `removed` driver the directory lacks; the directory's copy of the IOMMU driver (`iommu-vtd` on x86_64, `iommu-riscv` on riscv64; bound from its boot module) validly signed over another body; on riscv64 also `/system/config/devmgr/platform/qemu-virt.platform` with a body byte flipped | procmgr's `signature verification refused: <path>: <refusal>` (`Failed(BodyHash)`, `Failed(Role)`, `Untrusted`) and svcmgr's `create: "<path>" refused: its signature did not verify` for each of the three, and `terminal: READY for injection`, and procmgr's `signature verification refused: /system/services/drivers/virtio-console: Failed(BodyHash)` and `signature verification refused: /system/services/drivers/virtio-blk: Parse(Magic)`, and devmgr's `/system/services/drivers/<tpm|framebuffer>: not named by the index`, `/system/services/drivers/removed: named by the index, not read, err=NotFound` and `/system/services/drivers/<iommu>: body does not match the signed index`; on riscv64 also procmgr's `signature verification refused: /system/config/devmgr/platform/qemu-virt.platform: Failed(BodyHash)` and devmgr's `platform table /system/config/devmgr/platform/qemu-virt.platform: verified read refused, err=InvalidData` and `no platform description table` |
 | `configuration` | a bootloader built under the build's trust store with two more anchors, one trusted for every role but configuration and one for configuration alone; in `/system/config/svcmgr/services/`, `timed.svc` with a body byte flipped, `pwrmgr.svc` unsigned, `crashd.svc` signed by the first anchor's key, `oomd.svc` signed by the second's, which signs `/system/services/oomd` as a service too, `entropyd.svc` validly signed over a body other than the one the index holds, and an index, validly signed, that names a `removed.svc` the directory lacks and omits the `swapd.svc` it holds; `/system/config/devmgr/classes/rtc.class` with a body byte flipped | procmgr's `signature verification refused: <path>: <refusal>` for `timed.svc` (`Failed(BodyHash)`), `pwrmgr.svc` (`Parse(Magic)`), `crashd.svc` (`Failed(KeyUsage)`) and `rtc.class` (`Failed(BodyHash)`), each followed by svcmgr's `<path>: named by the index, not read, err=InvalidData`; procmgr's refusal of `/system/services/oomd` (`Failed(KeyUsage)`) and svcmgr's `create: "/system/services/oomd" refused: its signature did not verify`; svcmgr's `/system/config/svcmgr/services/entropyd.svc: body does not match the signed index`, followed by its `named by the index, not read, err=InvalidData`; `/system/config/svcmgr/services/removed.svc: named by the index, not read, err=NotFound`; `/system/config/svcmgr/services/swapd.svc: not named by the index`; and `terminal: READY for injection` |
 | `policy-key` | the `configuration` boot's bootloader; the bundle with its `/system/config/boot/policy.conf` entry signed in the configuration role by the key that bootloader's store trusts for every role but configuration | `SERAPH BOOT FATAL: signature verification refused: /system/config/boot/policy.conf: Failed(KeyUsage)` |
 | `index` | the indexes of `/system/config/svcmgr/services/`, `/system/config/devmgr/classes/` and `/system/services/drivers/` each with a body byte flipped | procmgr's `signature verification refused: <index path>: Failed(BodyHash)` for each, svcmgr's `<index path> not read, err=InvalidData` for its two, devmgr's `/system/services/drivers/index not read, err=InvalidData`, and `registered without definition: ` |
@@ -2636,23 +2636,23 @@ indented below it; a frame past `frame.0` is a candidate return address, so it r
 address less one, inside the call it returns from, and an `ip` outside `text` reads
 `outside the image's text`.
 
-A process that registered no log name with logd has a `reclaim:` line naming it `?` when it wrote
-to the log, and none when it did not; either way its block's header reads
+A process that registered no log name with logd has a `reclaim:` line naming it `?` when it wrote to
+the log, and none when it did not; either way its block's header reads
 `process unnamed (badge <badge>: …)`. A block whose attach failed carries the fault message's badge,
-which for a registered thread is its thread crash badge (procmgr's `CRASH_BADGE_TAG`, bit 63, set);
-such a block names no process, and its header reads
-`process unknown (thread crash badge <badge>: the attach failed, so the block names no process)`.
-An unnamed process's image is then the one binary of those directories whose
-executable segments span the block's text in the same way, labelled as found that way; when none or
-several match, the block is not symbolized, and no name is guessed. In place of the `image:` line a
-block that is not symbolized says why (the process is unnamed and its text matches no binary or
-several, no sysroot binary has its name, the named binary's text differs from the block's, the
-block's `arch` is not the sysroot's, it carries no `load_bias` and `text` because the report's
-attach failed, a sysroot file cannot be read, or the image is not an ELF image) and, when it has a
-`load_bias`, gives the address-form command that resolves its addresses once the binary is known;
-its fields then print as logged. An incomplete or defective block is marked
-`defective block (<defect>)` and printed all the same. A log without a block prints that it has
-none. `run --runs` writes the same report beside each log it keeps.
+which for a registered thread is its thread crash badge (a badge of procmgr's `THREAD_CRASH_BINDING`
+kind); such a block names no process, and its header reads
+`process unknown (thread crash badge <badge>: the attach failed, so the block names no process)`. An
+unnamed process's image is then the one binary of those directories whose executable segments span
+the block's text in the same way, labelled as found that way; when none or several match, the block
+is not symbolized, and no name is guessed. In place of the `image:` line a block that is not
+symbolized says why (the process is unnamed and its text matches no binary or several, no sysroot
+binary has its name, the named binary's text differs from the block's, the block's `arch` is not the
+sysroot's, it carries no `load_bias` and `text` because the report's attach failed, a sysroot file
+cannot be read, or the image is not an ELF image) and, when it has a `load_bias`, gives the
+address-form command that resolves its addresses once the binary is known; its fields then print as
+logged. An incomplete or defective block is marked `defective block (<defect>)` and printed all the
+same. A log without a block prints that it has none. `run --runs` writes the same report beside each
+log it keeps.
 
 ---
 
@@ -3417,7 +3417,7 @@ A new host-driven QEMU test is a registry case (`src/commands/test/cases.rs`), n
 [core/ktest/README.md](../core/ktest/README.md), [Architecture Overview](../docs/architecture.md),
 [Build System](../docs/build-system.md), [Coding Standards](../docs/coding-standards.md),
 [Memory Model](../docs/memory-model.md), [Testing](../docs/testing.md),
-[programs/terminal/README.md](../programs/terminal/README.md),
 [rootfs/README.md](../rootfs/README.md),
 [services/gdbstub/README.md](../services/gdbstub/README.md),
+[services/terminal/README.md](../services/terminal/README.md),
 [shared/aml/README.md](../shared/aml/README.md)

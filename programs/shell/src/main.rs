@@ -4,7 +4,7 @@
 // programs/shell/src/main.rs
 
 //! Minimal interactive shell (#112). The leader of an operator session
-//! sessiond opens for `programs/terminal`.
+//! sessiond opens for `services/terminal`.
 //!
 //! Reads `\n`-terminated lines from stdin, runs the built-ins that act on
 //! the shell itself (`help`, `exit`, `cd`), and otherwise spawns an external

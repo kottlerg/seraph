@@ -1956,7 +1956,7 @@ and the one page procmgr holds at a time
 session**).
 
 **Node handles.** Authority over a node is a capability: a node handle, a SEND on memmgr's
-endpoint badged with the node-handle verb bit and a random key that names one node
+endpoint badged with a badge of kind `NODE_HANDLE` over a random key that names one node
 ([ipc-interface.md](ipc-interface.md) § Node Handles). A holder sets the node's max
 (`NODE_SET_MAX`), clamped to its usage plus what its parent chain has left, so a max set while
 the process runs never exceeds what its ancestors allow and lowering it reclaims nothing, as
@@ -2793,12 +2793,12 @@ way.
 ## Disk tier
 
 A compressed chunk, or a raw one ([Eviction](#eviction), States), can leave memory for a swap slot
-the swap service holds on disk
-([#43](https://github.com/kottlerg/seraph/issues/43)). memmgr performs no device I/O and waits on no
-peer: the swap service drives every step over memmgr's swap labels, and a fault on a chunk on disk
-is redirected to it by a fault reply ([`ipc-interface.md`](ipc-interface.md) § Labels 22 to 26).
-The labels are served only on the swap authority, a SEND on memmgr's endpoint badged
-`SWAP_AUTHORITY` alone, which init mints and svcmgr publishes seed-only as `memmgr.swap`.
+the swap service holds on disk ([#43](https://github.com/kottlerg/seraph/issues/43)). memmgr
+performs no device I/O and waits on no peer: the swap service drives every step over memmgr's swap
+labels, and a fault on a chunk on disk is redirected to it by a fault reply
+([`ipc-interface.md`](ipc-interface.md) § Labels 22 to 26). The labels are served only on the swap
+authority, a SEND on memmgr's endpoint badged with a client badge carrying `SWAP_AUTHORITY` over
+identity 0, which init mints and svcmgr publishes seed-only as `memmgr.swap`.
 
 **Slots.** `SWAP_REGISTER` names the swap service's restore endpoint and how many slots its
 partition holds. A slot holds one chunk, at the slot's index times a chunk's bytes into the

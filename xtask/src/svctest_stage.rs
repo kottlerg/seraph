@@ -7,10 +7,10 @@
 //! (`cargo xtask mkdisk --svctest <set>`) and the ubench boot
 //! (`cargo xtask mkdisk --ubench`). Both stage the services layer
 //! ([`stage_services_layer`]): every recipe in `system/config/svcmgr/services/`
-//! that names a file of the programs layer (`crate::layers::recipe`), or
-//! another services-layer harness, is removed, and sessiond's svctest recipe,
-//! whose session leader is the fixture `/system/tests/fixtures/programs/leader`, is
-//! staged over the default one. A pack of a sysroot so staged writes a
+//! that names a file of the programs layer (`crate::layers::recipe`) or
+//! another services-layer harness is removed, and the terminal's with them,
+//! and sessiond's svctest recipe, whose session leader is the fixture
+//! `/system/tests/fixtures/programs/leader`, is staged over the default one. A pack of a sysroot so staged writes a
 //! services-layer image ([`services_layer`], `crate::layers::Image`), which
 //! holds no file of the programs layer, so the image runs no program.
 //!
@@ -107,6 +107,12 @@ const PWRMGR_RECIPE: &str = "pwrmgr.svc";
 /// acpid's recipe's file name, the default's and the test one's, which alone
 /// publishes `acpid.deny`.
 const ACPID_RECIPE: &str = "acpid.svc";
+/// The terminal's recipe, which the services-layer staging removes by name:
+/// the terminal is exercised in its own boot (the `terminal` case), and in a
+/// harness's boot it would open operator sessions beside the phases and write
+/// the serial line the verdict is read from. It names no file of the programs
+/// layer, so the layer rule alone would keep it.
+const TERMINAL_RECIPE: &str = "terminal.svc";
 /// The recipes of the services-layer harnesses, one of which, staged, makes
 /// a sysroot's image a services-layer image.
 const SERVICES_LAYER_HARNESSES: [&str; 2] = [SVCTEST_RECIPE, UBENCH_RECIPE];
@@ -226,9 +232,9 @@ fn refuse_svctest_recipes(sysroot: &Path) -> Result<()>
 }
 
 /// Stage the services layer in `sysroot`: remove each staged recipe that
-/// names a file of the programs layer (`crate::layers::installed`) or is a
-/// services-layer harness's, and stage sessiond's svctest recipe over the
-/// default one.
+/// names a file of the programs layer (`crate::layers::installed`), is the
+/// terminal's ([`TERMINAL_RECIPE`]) or is a services-layer harness's, and
+/// stage sessiond's svctest recipe over the default one.
 ///
 /// # Errors
 ///
@@ -253,11 +259,11 @@ fn stage_services_layer(sysroot: &Path) -> Result<()>
         {
             bail!("{} has a name that is not UTF-8", path.display());
         };
-        let harness = SERVICES_LAYER_HARNESSES.contains(&name);
+        let dropped = name == TERMINAL_RECIPE || SERVICES_LAYER_HARNESSES.contains(&name);
         let install = layers::installed(&format!("{SERVICES_DIR}/{name}"), || {
             fs::read(&path).with_context(|| format!("reading {}", path.display()))
         })?;
-        if harness || install.layer == Layer::Programs
+        if dropped || install.layer == Layer::Programs
         {
             fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
         }
@@ -483,7 +489,7 @@ mod tests
     /// A sysroot holding every fixture's test recipe, svctest's, ubench's,
     /// crashd's, oomd's and sessiond's, one test class file, and the services
     /// and classes directories; the services directory holds a default
-    /// crashd, oomd and sessiond, a program's recipe (the terminal's) and a
+    /// crashd, oomd and sessiond, the terminal's recipe and another
     /// service's.
     fn sysroot(tag: &str) -> PathBuf
     {
@@ -529,8 +535,8 @@ mod tests
         )
         .unwrap();
         fs::write(
-            services.join("terminal.svc"),
-            "binary    = /programs/terminal\n",
+            services.join(TERMINAL_RECIPE),
+            "binary    = /system/services/terminal\n",
         )
         .unwrap();
         fs::write(
@@ -639,9 +645,9 @@ mod tests
         }
     }
 
-    // Defect caught: a services-layer boot that still starts a program (the
-    // terminal, a hand-staged usertest, a service handed a program in its
-    // argv), leads its sessions with a program, or keeps the other
+    // Defect caught: a services-layer boot that still starts a program (a
+    // hand-staged usertest, a service handed a program in its argv) or the
+    // terminal, leads its sessions with a program, or keeps the other
     // services-layer harness of an earlier staging; a ubench boot that keeps
     // logdisk writing beside its measurements; a service removed because
     // its path shares a prefix with the programs layer's; or a sysroot so
@@ -696,7 +702,7 @@ mod tests
             {
                 stage(&root, Set::Ci).unwrap();
             }
-            assert_eq!(staged(&root, "terminal.svc"), None);
+            assert_eq!(staged(&root, TERMINAL_RECIPE), None);
             assert_eq!(staged(&root, "usertest.svc"), None);
             assert_eq!(staged(&root, "launcher.svc"), None);
             assert!(staged(&root, "near.svc").is_some());

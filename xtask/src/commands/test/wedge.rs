@@ -64,7 +64,7 @@ use crate::socket_dir::SocketDir;
 use crate::util::{require_tool, step};
 
 /// Marker the guest `terminal` prints once the default boot is up. Kept in
-/// sync with `programs/terminal`.
+/// sync with `services/terminal`.
 const READY_MARKER: &str = "terminal: READY for injection";
 
 /// The kernel's serial-only layout line (`core/kernel/src/main.rs`).

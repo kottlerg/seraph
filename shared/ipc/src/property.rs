@@ -28,7 +28,8 @@
 //! argv/env header ([`ArgvEnvHeader::from_words`]), and its clients its list
 //! entries ([`unpack_list_entry`], [`unpack_child_entry`]); memmgr reads a
 //! request's destination ([`dest_spans`]) and classes its labels
-//! ([`is_node_label`], [`is_charge_only_label`], [`is_object_label`]), and
+//! ([`is_node_label`], [`node_label_right`], [`is_object_label`]) and gates
+//! them on a badge's kind and rights ([`served_on`]), and
 //! its client its grant reply ([`memmgr_grant_layout`]); vfsd reads its boot
 //! device record ([`BootDevice::from_words`]), devmgr a PCI function word
 //! ([`PciLocation::from_word`]) and a `MINT_CLASS_SEND` request's class name
@@ -48,11 +49,12 @@
 //! [`dma_replies_hold`]), and a debugger procmgr's `MAKE_RESIDENT` and
 //! `MAKE_PRIVATE` replies and the step after each ([`debug_replies_hold`]).
 //!
-//! The kind and rights badge layout (design intent; not yet implemented, no
-//! endpoint reads its badges through it, docs/capability-model.md § Kind and
-//! rights pattern) reads any badge as a kind, rights and an identity
-//! ([`Badge::from_raw`], [`badge_holds`]) and encodes them
-//! ([`Badge::new`], [`badge_round_trip_holds`]).
+//! The kind and rights badge layout (docs/capability-model.md § Kind and
+//! rights pattern), through which procmgr and memmgr read their badges,
+//! reads any badge as a kind, rights and an identity ([`Badge::from_raw`],
+//! [`badge_holds`]) and encodes them ([`Badge::new`],
+//! [`badge_round_trip_holds`]), over a whole word's identity bits too
+//! ([`Badge::with_identity_bits`], [`badge_identity_bits_hold`]).
 
 use syscall_abi::{MSG_CAP_SLOTS_MAX, MSG_DATA_WORDS_MAX, PAGE_SIZE};
 
@@ -89,8 +91,9 @@ use crate::log_record::{
 };
 use crate::memmgr_capture::{Chunk, DESCRIPTOR_WORDS, Descriptor, Region, RegionClass, dest_spans};
 use crate::memmgr_labels::{
-    NODE_CHARGE_HANDLE, NODE_QUERY_USAGE, NODE_RELEASE, NODE_SET_MAX, NODE_SET_RECLAIM,
-    OBJECT_RELEASE, is_charge_only_label, is_node_label, is_object_label,
+    NODE_CHARGE_HANDLE, NODE_CHARGE_ONLY, NODE_HANDLE_RIGHTS, NODE_QUERY_USAGE, NODE_REGISTER,
+    NODE_RELEASE, NODE_SET_MAX, NODE_SET_RECLAIM, OBJECT_RELEASE, is_node_label, is_object_label,
+    node_label_right, served_on,
 };
 use crate::procmgr_debug_client::{
     Next as ResidentNext, PENDING_TRIES, ResidentStep, next as resident_next, private_reply,
@@ -306,6 +309,7 @@ fn messages_hold(words: &[u64], shape: u64)
     // word, and each data word as a word of its own.
     grant_layout_holds(&msg);
     memmgr_label_holds(at(0));
+    memmgr_gate_holds(at(0), at(META_WORDS), u16::from(byte(shape, 4)) << 4);
     stream_label_holds(at(0));
     pci_location_holds(at(0));
     process_reason_holds(at(META_WORDS), at(META_WORDS + 1), at(0));
@@ -330,7 +334,9 @@ fn messages_hold(words: &[u64], shape: u64)
 
 /// Each data word read as an input event word, a PCI function word and a
 /// badge of a verb-gated endpoint, and its top byte, next two bytes and whole
-/// value as a kind code, a rights value and an identity to encode as a badge.
+/// value as a kind code, a rights value and an identity to encode as a badge,
+/// and, cut to the kind and rights fields, as the badge over the word's
+/// identity bits.
 fn data_words_hold(data: &[u64])
 {
     for &word in data
@@ -341,6 +347,11 @@ fn data_words_hold(data: &[u64])
         badge_round_trip_holds(
             byte(word, 7),
             u16::from_le_bytes([byte(word, 5), byte(word, 6)]),
+            word,
+        );
+        badge_identity_bits_hold(
+            byte(word, 7) & 0xF,
+            u16::from_le_bytes([byte(word, 5), byte(word, 6)]) & 0xFFF,
             word,
         );
     }
@@ -2269,9 +2280,11 @@ pub(crate) fn event_holds(word: u64)
 // ── memmgr_labels: the badge discipline's label classes ─────────────────────
 
 /// [`is_node_label`] takes exactly [`NODE_SET_MAX`] to [`NODE_RELEASE`],
-/// [`NODE_SET_RECLAIM`] and [`NODE_CHARGE_HANDLE`]; [`is_charge_only_label`]
-/// exactly [`NODE_QUERY_USAGE`] and [`NODE_CHARGE_HANDLE`], each a node
-/// label; [`is_object_label`] exactly [`OBJECT_RELEASE`], no node label
+/// [`NODE_SET_RECLAIM`] and [`NODE_CHARGE_HANDLE`], each needing one right of
+/// a full handle's ([`node_label_right`]) other than [`NODE_REGISTER`]; a
+/// charge-only handle ([`NODE_CHARGE_ONLY`]) carries the rights of exactly
+/// [`NODE_QUERY_USAGE`] and [`NODE_CHARGE_HANDLE`]; [`is_object_label`]
+/// takes exactly [`OBJECT_RELEASE`], no node label
 /// (`services/memmgr/docs/ipc-interface.md` § Badge Discipline).
 pub(crate) fn memmgr_label_holds(opcode: u64)
 {
@@ -2281,18 +2294,62 @@ pub(crate) fn memmgr_label_holds(opcode: u64)
     let charge_only = opcode == NODE_QUERY_USAGE || opcode == NODE_CHARGE_HANDLE;
     let object = opcode == OBJECT_RELEASE;
     assert_eq!(is_node_label(opcode), node, "a node label was misjudged");
+    let right = node_label_right(opcode);
+    assert!(
+        right.is_none_or(|r| r.raw().is_power_of_two()
+            && NODE_HANDLE_RIGHTS.contains(r)
+            && r != NODE_REGISTER),
+        "a node label's right is not one right of a full handle"
+    );
     assert_eq!(
-        is_charge_only_label(opcode),
+        right.is_some_and(|r| NODE_CHARGE_ONLY.contains(r)),
         charge_only,
         "a charge-only label was misjudged"
     );
-    assert!(!charge_only || node, "a charge-only label is no node label");
     assert_eq!(
         is_object_label(opcode),
         object,
         "an object label was misjudged"
     );
     assert!(!(object && node), "an object label is a node label");
+}
+
+/// [`served_on`] serves a label only on a badge of the label's own kind:
+/// a node handle for a node label, a client badge for every label but the
+/// node and object labels, an object handle for the object label; and a badge
+/// carrying more rights of its kind is served every label the badge is
+/// (docs/ipc-design.md § Request Contract;
+/// `services/memmgr/docs/ipc-interface.md` § Badge Discipline).
+pub(crate) fn memmgr_gate_holds(opcode: u64, raw: u64, more: u16)
+{
+    let badge = Badge::from_raw(raw);
+    if served_on(opcode, raw)
+    {
+        let kind = if is_node_label(opcode)
+        {
+            memmgr_labels::NODE_HANDLE
+        }
+        else if is_object_label(opcode)
+        {
+            memmgr_labels::OBJECT_HANDLE
+        }
+        else
+        {
+            Kind::CLIENT
+        };
+        assert!(badge.kind() == kind, "a label was served on another kind");
+        let Some(more) = Rights::from_raw(more)
+        else
+        {
+            return;
+        };
+        let wider =
+            Badge::with_identity_bits(badge.kind(), badge.rights().union(more), badge.identity());
+        assert!(
+            served_on(opcode, wider.raw()),
+            "a badge with more rights was refused a label"
+        );
+    }
 }
 
 // ── stream_labels: a STREAM_BYTES or STREAM_RECORD label ────────────────────
@@ -3205,6 +3262,22 @@ pub(crate) fn badge_round_trip_holds(code: u8, raw_rights: u16, identity: u64)
             );
         }
     }
+}
+
+/// [`Badge::with_identity_bits`] over any word is the badge [`Badge::new`]
+/// builds over the word's low 48 bits, with the same kind and rights.
+pub(crate) fn badge_identity_bits_hold(code: u8, raw_rights: u16, word: u64)
+{
+    let (Some(kind), Some(rights)) = (Kind::from_code(code), Rights::from_raw(raw_rights))
+    else
+    {
+        return;
+    };
+    assert!(
+        Some(Badge::with_identity_bits(kind, rights, word))
+            == Badge::new(kind, rights, word & BADGE_IDENTITY),
+        "a word's bits past the identity field reached the badge"
+    );
 }
 
 #[cfg(test)]

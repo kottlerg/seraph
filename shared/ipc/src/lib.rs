@@ -152,7 +152,7 @@ pub fn name_block(req: &IpcMessage, at: usize, max: usize) -> Option<&[u8]>
 
 /// Wire-protocol version of [`procmgr_labels`]; bumped as the block comment above
 /// the label modules describes, which also lists its runtime check, if any.
-pub const PROCMGR_LABELS_VERSION: u32 = 27;
+pub const PROCMGR_LABELS_VERSION: u32 = 28;
 pub mod procmgr_labels;
 
 pub mod procmgr_snapshot;
@@ -171,7 +171,7 @@ pub mod sched_policy;
 
 /// Wire-protocol version of [`memmgr_labels`]; bumped as the block comment above
 /// the label modules describes, which also lists its runtime check, if any.
-pub const MEMMGR_LABELS_VERSION: u32 = 29;
+pub const MEMMGR_LABELS_VERSION: u32 = 30;
 pub mod memmgr_labels;
 
 pub mod memmgr_capture;
@@ -335,15 +335,13 @@ pub mod stream_labels;
 pub mod badge;
 
 /// Badge bits that endpoints gating a label on a verb-bit use for it: each
-/// `*_AUTHORITY` constant in this crate is one of these bits, as are
-/// `procmgr_labels::PROCESS_HANDLE_TAG`, `memmgr_labels::NODE_HANDLE_TAG` and
-/// `memmgr_labels::NODE_CHARGE_ONLY`.
+/// `u64` `*_AUTHORITY` constant in this crate is one of these bits.
 /// A minter whose badges carry other information onto such an endpoint keeps
-/// them clear — procmgr's random per-process badge, stamped on the child's
-/// svcmgr-registry and procmgr SENDs, and memmgr's per-process badges, which
-/// keep bits 58 to 62 clear and use bit 63 for the phys class — so only a
-/// server's trusted minters set a verb bit (docs/capability-model.md § Verb-bit
-/// authority pattern). Endpoints with no verb gate (bootstrap endpoints,
+/// them clear — procmgr's random per-process badge, 48 bits of identity
+/// (`badge`) stamped on the child's svcmgr-registry SEND — so only a server's
+/// trusted minters set a verb bit (docs/capability-model.md § Verb-bit
+/// authority pattern). procmgr's and memmgr's endpoints read their badges in
+/// the kind and rights layout instead (`badge`). Endpoints with no verb gate (bootstrap endpoints,
 /// namespace node caps) do not reserve them.
 pub const VERB_BIT_MASK: u64 =
     (1u64 << 63) | (1u64 << 62) | (1u64 << 61) | (1u64 << 60) | (1u64 << 59) | (1u64 << 58);

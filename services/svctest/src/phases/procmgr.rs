@@ -2266,11 +2266,12 @@ fn run_held_child_to_teardown(handle: u64)
 /// child that was started keeps its pages out of memmgr's free pool after its
 /// teardown, until its creator's `RELEASE_HOLD` on the release token, which
 /// returns them, and a second release finds nothing; `RELEASE_HOLD` on the
-/// process handle, whose badge lacks `HOLD_RELEASE_AUTHORITY` as every copy
-/// of the child's own procmgr cap's does, is refused and the hold stays;
-/// `RELEASE_HOLD` on a live child, or on one never started, finds nothing to
-/// release; and a held child destroyed before its start is reclaimed at
-/// once. This is the procmgr
+/// process handle, whose badge is of another kind than the release token's
+/// (`RELEASE_TOKEN`) as every copy of the child's own procmgr cap's is, is
+/// refused and the hold stays; `RELEASE_HOLD` on a live child, or on one
+/// never started, finds nothing to release; `DESTROY_PROCESS` on the token,
+/// a badge of another kind than the label's, is refused and leaves the child; and a held child destroyed before
+/// its start is reclaimed at once. This is the procmgr
 /// side of devmgr's order for a DMA-capable driver (docs/process-lifecycle.md
 /// § Process Death); no boot can kill a `VirtIO` driver with a request in
 /// flight and observe its frames reused
@@ -2290,6 +2291,19 @@ pub fn procmgr_dma_hold_phase(_: &Caps)
             &release,
             procmgr_errors::INVALID_BADGE,
             "RELEASE_HOLD on a live held child",
+        );
+        // The token is a badge of its own kind, served `RELEASE_HOLD` alone:
+        // a destroy sent on it is refused, and the child is untouched.
+        expect_reply(
+            child.token,
+            &IpcMessage::new(procmgr_labels::DESTROY_PROCESS),
+            procmgr_errors::UNAUTHORIZED,
+            "DESTROY_PROCESS on a held child's release token",
+        );
+        assert_eq!(
+            process_state_and_reason(child.handle).0,
+            ipc::procmgr_process_state::CREATED,
+            "a DESTROY_PROCESS sent on a held child's release token ended the child"
         );
         expect_reply(
             child.handle,

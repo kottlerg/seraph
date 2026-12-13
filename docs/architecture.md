@@ -167,8 +167,13 @@ Owner of the master log endpoint; drains log messages from every
 process holding a pre-installed log SEND cap. See
 [`services/logd/README.md`](../services/logd/README.md).
 
+**terminal**
+The operator console's interface: relays the input, framebuffer and serial drivers to the standard
+streams of the leader of an operator session, which sessiond creates. See
+[`services/terminal/README.md`](../services/terminal/README.md).
+
 **programs**
-Unprivileged applications (shell, terminal, and utilities) under `programs/`.
+Unprivileged applications (shell and utilities) under `programs/`.
 
 ---
 

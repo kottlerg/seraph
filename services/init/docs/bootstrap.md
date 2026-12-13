@@ -184,29 +184,26 @@ endowment (see the [svcmgr IPC interface](../../svcmgr/docs/ipc-interface.md)).
 - Spawn svcmgr from `/system/services/svcmgr` with the `Universal` namespace
   policy (`create_svcmgr_from_file`), then serve it the handover
   endowment over the bootstrap-round protocol (`endow_svcmgr`):
-  - **`CAPS` rounds** (three for these ten slots, each with a
-    rounds-left count) — svcmgr's service + bootstrap endpoints
-    (full rights), plus the publish-role source caps: a `SEND` on
-    vfsd's synthetic root derived from the system-root cap (svcmgr
-    publishes it as `rootfs.root`) and a badge-0 `SEND|GRANT` source on
-    `devmgr_registry_ep` (svcmgr mints the `devmgr.registry`,
-    `devmgr.shutdown`, and `devmgr.bind` publish caps, the `CLASS_AUTHORITY`
-    `MINT_CLASS_SEND` cap it configures devmgr's device classes with, and the
-    `DRIVERS_DIR_AUTHORITY` `SET_DRIVERS_DIR` cap from it; see
-    [Publish authority](../../svcmgr/docs/ipc-interface.md#publish-authority)), and three
-    SENDs on vfsd's service endpoint init mints from `vfsd_service_ep`: one
-    badged `MOUNT_AUTHORITY` alone (published seed-only as `vfsd.mount`), one
-    badged `DENY_BADGE` (published seed-only as `vfsd.deny`), and one badged
-    `SWAP_AUTHORITY` alone (published seed-only as `vfsd.swap`), and a copy carrying `Contribute`
-    of the `EntropyControl` root, which svcmgr never publishes and derives the
-    [`entropy_authority`](../../svcmgr/docs/service-definitions.md#entropy_authority) service's
-    copy from, a copy carrying `Configure` of the `PmuControl` root, which svcmgr never publishes,
-    derives the [`pmu_authority`](../../svcmgr/docs/service-definitions.md#pmu_authority)
-    service's copy from and deletes when no recipe it keeps sets the key, and a `SEND|GRANT` init
-    mints on `memmgr_service_ep` badged
-    `memmgr_labels::SWAP_AUTHORITY` alone (published seed-only as `memmgr.swap`). `data[1]`
-    carries `SVCMGR_LABELS_VERSION`. An absent source is left off its round and its bit in the
-    `data[2]` presence word clear, since the kernel refuses a null cap slot (the encoding is in the
+  - **`CAPS` rounds** (three for these ten slots, each with a rounds-left count) — svcmgr's
+    service + bootstrap endpoints (full rights), plus the publish-role source caps: a `SEND` on
+    vfsd's synthetic root derived from the system-root cap (svcmgr publishes it as `rootfs.root`)
+    and a badge-0 `SEND|GRANT` source on `devmgr_registry_ep` (svcmgr mints the `devmgr.registry`,
+    `devmgr.shutdown`, and `devmgr.bind` publish caps, the `CLASS_AUTHORITY` `MINT_CLASS_SEND` cap
+    it configures devmgr's device classes with, and the `DRIVERS_DIR_AUTHORITY` `SET_DRIVERS_DIR`
+    cap from it; see [Publish authority](../../svcmgr/docs/ipc-interface.md#publish-authority)), and
+    three SENDs on vfsd's service endpoint init mints from `vfsd_service_ep`: one badged
+    `MOUNT_AUTHORITY` alone (published seed-only as `vfsd.mount`), one badged `DENY_BADGE`
+    (published seed-only as `vfsd.deny`), and one badged `SWAP_AUTHORITY` alone (published seed-only
+    as `vfsd.swap`), and a copy carrying `Contribute` of the `EntropyControl` root, which svcmgr
+    never publishes and derives the
+    [`entropy_authority`](../../svcmgr/docs/service-definitions.md#entropy_authority) service's copy
+    from, a copy carrying `Configure` of the `PmuControl` root, which svcmgr never publishes,
+    derives the [`pmu_authority`](../../svcmgr/docs/service-definitions.md#pmu_authority) service's
+    copy from and deletes when no recipe it keeps sets the key, and a `SEND|GRANT` init mints on
+    `memmgr_service_ep` badged with a client badge carrying `memmgr_labels::SWAP_AUTHORITY` over
+    identity 0 (published seed-only as `memmgr.swap`). `data[1]` carries
+    `SVCMGR_LABELS_VERSION`. An absent source is left off its round and its bit in the `data[2]`
+    presence word clear, since the kernel refuses a null cap slot (the encoding is in the
     [svcmgr IPC interface](../../svcmgr/docs/ipc-interface.md#handover-endowment-bootstrap-rounds)).
   - **`SUBSTRATE` rounds** (after the `CAPS` rounds) — one `(name, thread_cap, observer)` per
     init-bootstrapped substrate service: `memmgr`, `procmgr`, `devmgr`,
@@ -272,7 +269,7 @@ endowment (see the [svcmgr IPC interface](../../svcmgr/docs/ipc-interface.md)).
     `/system/config/devmgr/classes/`, minted by devmgr on `MINT_CLASS_SEND` and
     published seed-only ([svcmgr service definitions § Device class
     files](../../svcmgr/docs/service-definitions.md#device-class-files)):
-    `programs/terminal` seeds `devmgr.class.input`, `devmgr.class.framebuffer`, and
+    `services/terminal` seeds `devmgr.class.input`, `devmgr.class.framebuffer`, and
     `devmgr.class.serial`; timed seeds `devmgr.class.rtc`; the `debug-echo` fixture, which
     only the `debug-port` case stages, and the GDB stub, which only the
     `--debug-target` option of `cargo xtask run`, and

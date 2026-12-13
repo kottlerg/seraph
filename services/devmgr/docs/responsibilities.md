@@ -572,7 +572,7 @@ responsibilities are:
 - **Expose device registry** — maintain an IPC service that other services
   query to discover device endpoints after drivers are bound: vfsd resolves
   every block device, logd the serial and framebuffer drivers,
-  `programs/terminal` the framebuffer, input, and serial drivers, timed the
+  `services/terminal` the framebuffer, input, and serial drivers, timed the
   platform RTC, and netd (design intent; not yet implemented, #30). devmgr
   owns each driver's service endpoint and mints a badged SEND on query. One
   label, `QUERY_DEVICE`, serves every class, sent on a *class SEND*: a SEND on

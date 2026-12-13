@@ -871,7 +871,7 @@ pub fn end_queue_phase(_: &Caps)
             &IpcMessage::builder(procmgr_labels::REGISTER_END_QUEUE)
                 .cap(post_cap(queue))
                 .build(),
-            procmgr_errors::INVALID_BADGE,
+            procmgr_errors::UNAUTHORIZED,
             "REGISTER_END_QUEUE on a process handle",
         );
         if mode == "park"

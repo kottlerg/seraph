@@ -241,10 +241,17 @@ pub(crate) fn mint_logd_boot_caps(
     };
     let death_auth = if ctx.procmgr_death_auth_source != 0
     {
+        // A client badge carrying the death-queue right over identity 0,
+        // which names no process.
+        let badge = ipc::badge::Badge::with_identity_bits(
+            ipc::badge::Kind::CLIENT,
+            procmgr_labels::DEATH_EQ_AUTHORITY,
+            0,
+        );
         syscall::cap_derive_badge(
             ctx.procmgr_death_auth_source,
             syscall::RIGHTS_EP_SEND_GRANT,
-            procmgr_labels::DEATH_EQ_AUTHORITY,
+            badge.raw(),
         )
         .unwrap_or(0)
     }

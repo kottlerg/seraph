@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (C) 2026 George Kottler <mail@kottlerg.com>
 
-// programs/terminal/src/output.rs
+// services/terminal/src/output.rs
 
 //! Output sink: mirror a byte run to both the framebuffer (primary) and serial
 //! TX (debug). One sink instance is owned by the single consumer thread, so no

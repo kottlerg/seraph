@@ -44,7 +44,7 @@ use crate::util::{require_tool, step};
 const ARMED_MARKER: &str = "events armed";
 
 /// The terminal's line once the system is up. Kept in sync with
-/// `programs/terminal`.
+/// `services/terminal`.
 const READY_MARKER: &str = "terminal: READY for injection";
 
 /// acpid's line when its event thread finds the press. Kept in sync with

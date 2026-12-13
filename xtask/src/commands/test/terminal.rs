@@ -71,7 +71,7 @@ use crate::socket_dir::SocketDir;
 use crate::util::{require_tool, step};
 
 /// Marker the guest `terminal` prints once it holds every driver cap and the
-/// keyboard thread is running. Kept in sync with `programs/terminal`.
+/// keyboard thread is running. Kept in sync with `services/terminal`.
 const READY_MARKER: &str = "terminal: READY for injection";
 
 /// Injected key events as `(qcode, down)`: types `help`, then a stray `x`

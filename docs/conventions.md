@@ -38,11 +38,11 @@ following hold:
 OS-internal services, kernel, bootloader, ABI crates, shared utility crates, `xtask`, runtime shims,
 and the demo/benchmark/test programs do not qualify and MUST stay workspace-inherited. The opt-out
 is a one-time decision per member, recorded with a comment in that member's `Cargo.toml` naming the
-criterion that justifies it.
+criterion that justifies it. A member that stops meeting both criteria returns to the workspace
+version, and the comment is removed from its `Cargo.toml`.
 
 An opted-out member's version is independent of the project version and MAY sit below it — a
-still-primitive `terminal` and `shell` at `0.0.1` below the project's `0.Y.Z` is expected, not an
-error.
+still-primitive `shell` at `0.0.1` below the project's `0.Y.Z` is expected, not an error.
 
 The opt-out covers the program's whole subtree: any internal library extracted from the program (for
 testability or structure) and the program's own test harness carry the **same** explicit version as

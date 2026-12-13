@@ -40,7 +40,6 @@ the table names the Issue that builds each part, and the PR that builds it remov
 | `/data/machine` on the root, `/data/owners` the data partition, never served from the root (§ The machine's tree) | #2122 |
 | The image store `/system/apps` and the image set (§ The machine's tree) | #2130 |
 | The machine store and the machine set (§ The machine's tree) | #2147 |
-| The terminal at `/system/services/terminal` (§ The machine's tree) | #2150 |
 | `/programs` removed (§ Today, § Session view) | #2151 |
 | Owner identifiers and the owner registry (§ Owners) | #2136 |
 | An owner's directory created on its first session; the loss of owners' storage (§ Owners) | #2138 |
@@ -114,7 +113,7 @@ vfsd's root, which no session's view holds whole:
 | `/system/services/` | the services, with `drivers/` and `fs/`, and the terminal | the updater |
 | `/system/config/` | the image's configuration: service recipes, device classes, platform tables, the bundle lists, the storage statement (`vfsd/`), session profiles (`profiles/`), image grants (`grants/`), image policy (`sessiond/policy.conf`), and the image set (`apps.set`) | the updater |
 | `/system/apps/` | the image store, apps by seal hash | the updater |
-| `/system/tests/` | the harnesses, testers and fixtures, and in test images the test sets and their stores | the updater |
+| `/system/tests/` | the harnesses, testers and fixtures, and, in an image that holds test features (a services-layer image or a test image), the test sets of its layer and the layers below, with their stores ([Testing](testing.md#harnesses-in-sessions) § Harnesses in sessions) | the updater |
 | `/data/machine/config/` | the provisioning statement: its index, `trust/`, machine profiles and grants, and the machine set (`apps.set`) | written off the machine, or (design intent, [#1416](https://github.com/kottlerg/seraph/issues/1416)) on it by its local signer, signed in the machine-configuration role |
 | `/data/machine/apps/` | the machine store | the updater |
 | `/data/machine/state/<service>/` | a service's state, the directory its recipe's `state` field names | that service |

@@ -52,7 +52,7 @@ const ARMED_MARKER: &str = "entropy: vmgenid armed";
 /// Kernel line the BSP tick poller prints on a generation change.
 const CHANGE_MARKER: &str = "entropy: VM generation change detected";
 
-/// Guest terminal READY marker; kept in sync with `programs/terminal`.
+/// Guest terminal READY marker; kept in sync with `services/terminal`.
 const READY_MARKER: &str = "terminal: READY for injection";
 
 /// Liveness key sequence and its expected shell output — the terminal test's

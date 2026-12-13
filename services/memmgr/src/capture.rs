@@ -132,7 +132,7 @@ fn serve(
         None => None,
         Some(badge) => Some(
             Some(badge)
-                .filter(|b| b & memmgr_labels::OBJECT_HANDLE_TAG != 0)
+                .filter(|&b| ipc::badge::Badge::from_raw(b).kind() == memmgr_labels::OBJECT_HANDLE)
                 .and_then(|b| l.find_object(b))
                 .ok_or(memmgr_errors::INVALID_ARGUMENT)?,
         ),

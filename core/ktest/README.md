@@ -837,6 +837,3 @@ test (`frame_pool::check_slots`, [§ Test infrastructure](#test-infrastructure))
 
 [System Bootstrap](../../docs/bootstrap.md), [Build System](../../docs/build-system.md),
 [Testing](../../docs/testing.md), [xtask/README.md](../../xtask/README.md)
-
-
-

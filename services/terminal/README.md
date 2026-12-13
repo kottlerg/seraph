@@ -2,9 +2,9 @@
 
 Userspace terminal: relays a byte stream between hardware drivers and the
 standard streams of an operator session's leader, with a minimal line
-discipline. This is the durable terminal
-abstraction; v0.0.1 (#111) ships an intentionally tiny feature surface that
-grows in later releases.
+discipline. It is a system service, installed as `/system/services/terminal`,
+and never an app. Its first version (#111) shipped an intentionally tiny
+feature surface that grows in later releases.
 
 The terminal owns its driver endpoint caps directly because no input/display
 broker exists yet. When a broker/compositor lands (a separate v0.2.0+ design
@@ -170,9 +170,9 @@ leader output appear on the serial stream. It runs as a boot in the `usertest` c
 
 ## Summarized By
 
-[Console Model](../../docs/console-model.md),
+[Architecture Overview](../../docs/architecture.md), [Console Model](../../docs/console-model.md),
 [Session Supervision](../../docs/session-supervision.md), [Testing](../../docs/testing.md),
-[programs/fb-charset/README.md](../fb-charset/README.md),
-[programs/shell/README.md](../shell/README.md),
+[programs/fb-charset/README.md](../../programs/fb-charset/README.md),
+[programs/shell/README.md](../../programs/shell/README.md),
 [services/drivers/framebuffer/README.md](../../services/drivers/framebuffer/README.md),
 [shared/ansi/README.md](../../shared/ansi/README.md), [xtask/README.md](../../xtask/README.md)

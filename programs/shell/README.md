@@ -1,7 +1,7 @@
 # shell
 
 Minimal interactive shell: the leader of an operator session that sessiond opens for
-[`programs/terminal`](../terminal/README.md).
+[`services/terminal`](../../services/terminal/README.md).
 It reads `\n`-terminated lines from stdin, runs its built-ins (`help`, `exit`, `cd`), and
 otherwise spawns an external command: `/programs/<name>` for a bare name, the
 file a path names for a command holding a `/`. Pure `std` — no
@@ -33,7 +33,7 @@ shell/
 - **Prompt**: `$ ` written (and flushed) before each line is read.
 - **Built-ins**:
   - `help` — list the built-ins.
-  - `exit` — exit the shell (the [terminal](../terminal/README.md) opens a new session).
+  - `exit` — exit the shell (the [terminal](../../services/terminal/README.md) opens a new session).
   - `cd <path>` — change directory.
 
   Only commands that act on the shell itself are built in. `ls`, `cat`, `echo`, `pwd` and the
@@ -76,12 +76,12 @@ The shell occupies bash's *role* — the interactive REPL, the leader of the ter
 spawns and reaps its own children — but over a different I/O substrate. A Unix shell does **not**
 relay stdin: the shell and its children share one kernel TTY, and the kernel routes input to the
 foreground process group (job control). Seraph has no shared tty and no job control yet ([#29]); the
-[terminal](../terminal/README.md) relays to exactly one pipe (the shell's stdin) and is oblivious to
-grandchildren. So the shell forwarding stdin to its child is the *interim* substitute for the
-shared-tty / foreground-group model — not a bash-faithful mechanism. The Unix-faithful design (the
-terminal re-pointing input at the foreground grandchild) is [#29] job control, deliberately
-deferred. Layering (shell → `ruststd` → IPC) mirrors shell → libc → syscalls; the shell holds no
-capabilities of its own.
+[terminal](../../services/terminal/README.md) relays to exactly one pipe (the shell's stdin) and is
+oblivious to grandchildren. So the shell forwarding stdin to its child is the *interim* substitute
+for the shared-tty / foreground-group model — not a bash-faithful mechanism. The Unix-faithful
+design (the terminal re-pointing input at the foreground grandchild) is [#29] job control,
+deliberately deferred. Layering (shell → `ruststd` → IPC) mirrors shell → libc → syscalls; the
+shell holds no capabilities of its own.
 
 ## Known limitations
 
@@ -121,7 +121,7 @@ path (the `$ ` prompt rendered via the terminal) is covered by
 | [docs/console-model.md](../../docs/console-model.md) | Console output ownership; the terminal relays the shell's stdout |
 | [docs/process-lifecycle.md](../../docs/process-lifecycle.md) | Process spawn and stdio handover |
 | [docs/testing.md](../../docs/testing.md) | Per-program tester protocol and the `usertest` orchestrator |
-| [programs/terminal/README.md](../terminal/README.md) | Parent process ([#111]) |
+| [services/terminal/README.md](../../services/terminal/README.md) | Parent process ([#111]) |
 
 [#29]: https://github.com/kottlerg/seraph/issues/29
 [#111]: https://github.com/kottlerg/seraph/issues/111

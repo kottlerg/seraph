@@ -598,7 +598,7 @@ pub fn ns_forward_phase(_: &Caps)
     assert_eq!(consumed, 0, "ns_forward: a re-mint consumes no component");
     ns_stat(stat_root, ipc_buf).expect("ns_forward: NS_STAT on the re-minted root failed");
     assert_eq!(
-        ns_lookup_path(stat_root, b"services", 0xFFFF, ipc_buf).err(),
+        ns_lookup_path(stat_root, b"system", 0xFFFF, ipc_buf).err(),
         Some((denied, 0)),
         "ns_forward: a STAT-only root must not walk"
     );
@@ -617,15 +617,15 @@ pub fn ns_forward_phase(_: &Caps)
     let bound = LOOKUP | STAT | READDIR;
     let (fs_cap, kind, consumed) = ns_forward(
         system_root_cap,
-        b"services/fs/fatfs",
+        b"system/services/fs/fatfs",
         word(all, bound),
         ipc_buf,
     )
-    .expect("ns_forward: NS_FORWARD(/, services/fs/fatfs) failed");
+    .expect("ns_forward: NS_FORWARD(/, system/services/fs/fatfs) failed");
     assert_eq!(
         (kind, consumed),
-        (NodeKind::File as u64, 3),
-        "ns_forward: services/fs/fatfs must resolve in one relayed request"
+        (NodeKind::File as u64, 4),
+        "ns_forward: system/services/fs/fatfs must resolve in one relayed request"
     );
     ns_stat(fs_cap, ipc_buf).expect("ns_forward: NS_STAT on the bounded file cap failed");
     assert_eq!(
@@ -639,12 +639,18 @@ pub fn ns_forward_phase(_: &Caps)
     // A bound without LOOKUP walks nothing, refused at component 0 by the
     // root fs behind the fall-through; a reserved bit is refused.
     assert_eq!(
-        ns_forward(system_root_cap, b"services/fs", word(all, STAT), ipc_buf).err(),
+        ns_forward(
+            system_root_cap,
+            b"system/services",
+            word(all, STAT),
+            ipc_buf
+        )
+        .err(),
         Some((denied, 0)),
         "ns_forward: a bound without LOOKUP must be refused at component 0"
     );
     assert_eq!(
-        ns_forward(system_root_cap, b"services", 1 << 30, ipc_buf).err(),
+        ns_forward(system_root_cap, b"system", 1 << 30, ipc_buf).err(),
         Some((NsError::NotSupported.as_label(), 0)),
         "ns_forward: a reserved bit must be refused"
     );

@@ -29,7 +29,8 @@ use crate::ProcessEntry;
 /// `badge`: kind `procmgr_labels::RELEASE_TOKEN` with no rights over the
 /// child's process badge. A process badge is of kind 0
 /// (`crate::badge_is_acceptable`), so the token's badge names no live
-/// process. `None` for a `badge` past the identity field, which no process
+/// process, and procmgr serves it `RELEASE_HOLD` alone
+/// (`crate::sender_refusal`). `None` for a `badge` past the identity field, which no process
 /// badge is.
 #[must_use]
 pub const fn release_token_badge(badge: u64) -> Option<u64>

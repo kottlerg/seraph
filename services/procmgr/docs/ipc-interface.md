@@ -281,29 +281,24 @@ sets the flag with `CREATE_ARGV_ENV`, `CREATE_PINNED`, `CREATE_PHYS_ACCESS` or `
 refused `INVALID_ARGUMENT` before any resource is acquired, as is one whose handle memmgr takes for
 no object handle.
 
-**DMA hold flag.** The label's bit 28 (`CREATE_DMA_HOLD`, in the window shared
-with `CREATE_FROM_FILE`) holds back the child's memory reclaim. Once the child
-has been started, its teardown, however it comes (its death, a death resync, or
-`DESTROY_PROCESS`), revokes and deletes its kernel objects as for any child but
-does not send memmgr `PROCESS_DIED`: procmgr parks the child's memmgr record
-until the creator sends `RELEASE_HOLD` (§ Label 3) on the child's release
-token, and until then memmgr keeps the child's frames on that record, out of
-its free pool. Set it for a driver whose device may DMA into its frames after
-it dies: the creator releases the hold once it has confirmed the device's DMA
-stopped, and never when it cannot, which leaves the frames quarantined for the
-rest of the boot
-([docs/device-management.md](../../../docs/device-management.md#dma-safe-teardown)
-§ DMA-Safe Teardown). The release token is the create reply's cap[2], a SEND
-badged with a badge of kind `procmgr_labels::RELEASE_TOKEN` (kind 2, no rights) whose identity is
-the child's process badge; procmgr mints it only here, so only the
-creator, or a process the creator hands it to, can release the hold. On any
-label but `RELEASE_HOLD` the token names no process: procmgr answers it as for
-a badge no process holds. A child destroyed before `START_PROCESS` never ran,
-so it touched no device, and its teardown sends `PROCESS_DIED` at once.
-procmgr reserves the room the child's parked record takes before it replies to
-the create, so no teardown frees a held child's pages for want of a record;
-when it cannot, or cannot derive the token, the create fails with
-`OUT_OF_MEMORY`.
+**DMA hold flag.** The label's bit 28 (`CREATE_DMA_HOLD`, in the window shared with
+`CREATE_FROM_FILE`) holds back the child's memory reclaim. Once the child has been started, its
+teardown, however it comes (its death, a death resync, or `DESTROY_PROCESS`), revokes and deletes
+its kernel objects as for any child but does not send memmgr `PROCESS_DIED`: procmgr parks the
+child's memmgr record until the creator sends `RELEASE_HOLD` (§ Label 3) on the child's release
+token, and until then memmgr keeps the child's frames on that record, out of its free pool. Set it
+for a driver whose device may DMA into its frames after it dies: the creator releases the hold once
+it has confirmed the device's DMA stopped, and never when it cannot, which leaves the frames
+quarantined for the rest of the boot
+([docs/device-management.md](../../../docs/device-management.md#dma-safe-teardown) § DMA-Safe
+Teardown). The release token is the create reply's cap[2], a SEND badged with a badge of kind
+`procmgr_labels::RELEASE_TOKEN` (kind 2, no rights) whose identity is the child's process badge;
+procmgr mints it only here, so only the creator, or a process the creator hands it to, can release
+the hold. procmgr refuses every label but `RELEASE_HOLD` on the token with `UNAUTHORIZED` (§
+Messages). A child destroyed before `START_PROCESS` never ran, so it touched no device, and its
+teardown sends `PROCESS_DIED` at once. procmgr reserves the room the child's parked record takes
+before it replies to the create, so no teardown frees a held child's pages for want of a record;
+when it cannot, or cannot derive the token, the create fails with `OUT_OF_MEMORY`.
 
 **Physical-address flag.** The label's bit 30 (`CREATE_PHYS_ACCESS`, in the window shared with
 `CREATE_FROM_FILE`) creates the child phys-class: procmgr registers it with memmgr with
@@ -331,9 +326,9 @@ child's account while it creates it, and the child's own grants, demand chunks a
 donations. The creator is the process the request's badge names, and the child's node sits under
 the creator's node, so a max on the creator's node bounds its children too. A child of the
 un-badged creator (badge 0: init, or svcmgr's mint source) is a top-level node. procmgr refuses a
-request whose badge names no live process (a reaped process's own cap or handle, or a cap whose
-badge is of another kind, such as a release token) with `INVALID_ARGUMENT` before any resource is
-acquired: its child would sit under no creator's node.
+request whose badge names no live process (a reaped process's own cap or handle) with
+`INVALID_ARGUMENT` before any resource is acquired: its child would sit under no creator's node. A
+cap of another kind, such as a release token, is refused `UNAUTHORIZED` before that (§ Messages).
 
 The label's bit 31 (`CREATE_MEMORY_MAX`) carries a max in pages in the data word after the fixed
 ones: data[1] of either create label, four words later with `CREATE_ARGV_ENV`. A request that sets

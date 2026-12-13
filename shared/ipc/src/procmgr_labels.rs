@@ -418,8 +418,8 @@ pub const RELEASE_HOLD: u64 = 3;
 /// rights: the SEND the create reply of a [`CREATE_DMA_HOLD`] child carries
 /// as its third cap, whose identity is the child's process badge. procmgr
 /// serves [`RELEASE_HOLD`] only on a badge of this kind, so only the
-/// creator can release the hold, and a process badge is of kind 0, so the
-/// token names no live process for any other label. Specified in
+/// creator can release the hold, and refuses every other label on it with
+/// `UNAUTHORIZED`. Specified in
 /// `services/procmgr/docs/ipc-interface.md` § Label 3: `RELEASE_HOLD`.
 pub const RELEASE_TOKEN: Kind = Kind::new::<2>();
 
@@ -493,7 +493,7 @@ pub const LIST_CHILDREN_PAGE: usize =
 /// § Label 28: `DESTROY_CHILD`.
 pub const DESTROY_CHILD: u64 = 28;
 /// Register an end queue on the sender itself, sent on its own procmgr
-/// cap (its process badge names it; `INVALID_BADGE` on a
+/// cap (its process badge names it; `UNAUTHORIZED` on a
 /// [`PROCESS_HANDLE`] badge): `caps[0]` a `POST` cap on an
 /// `EventQueue` (not checked: a post to any other cap fails), `data[0]`
 /// the correlator. procmgr posts the process's end to the queue once, as the entry `(reason, correlator)` a death
@@ -678,8 +678,8 @@ pub const ATTACH_FLAG_RESERVE: u64 = 1 << 1;
 /// IOMMU driver, through which a core is written, and by the log sink,
 /// which the dump's outcome line and every process's log output wait on
 /// while the dump holds its threads. No data, no caps. Replies `SUCCESS`,
-/// or `INVALID_BADGE` when the badge names no live process or is a
-/// [`PROCESS_HANDLE`]. Specified in
+/// `UNAUTHORIZED` on a [`PROCESS_HANDLE`] badge, or `INVALID_BADGE` when
+/// the badge names no live process. Specified in
 /// `services/procmgr/docs/ipc-interface.md` § `DECLARE_NO_CORE`.
 pub const DECLARE_NO_CORE: u64 = 26;
 
@@ -714,8 +714,8 @@ pub const THREAD_CRASH_BINDING: Kind = Kind::new::<1>();
 /// badge of the thread's own when the thread's binding is the process's,
 /// or a debugger's ([`DEBUGGER_BINDING`]) while the process has no
 /// debugger watched ([`ATTACH_PROCESS`] `caps[0]`). Replies `SUCCESS`;
-/// `INVALID_BADGE` when the badge names no live process or is a
-/// [`PROCESS_HANDLE`]; `NOT_ATTACHABLE` when the process sent
+/// `UNAUTHORIZED` on a [`PROCESS_HANDLE`] badge; `INVALID_BADGE` when the
+/// badge names no live process; `NOT_ATTACHABLE` when the process sent
 /// [`DECLARE_NO_DEBUG`], after unbinding the thread as the declaration
 /// does when the cap carries the rights above;
 /// `INVALID_ARGUMENT` without a Thread cap carrying those rights;
@@ -748,9 +748,9 @@ pub const REGISTERED_THREADS_MAX: usize = 16384;
 /// it spawns a thread, by each process a stop of which would deadlock a
 /// debug-authority holder: the debug port's driver and every
 /// debug-authority holder. No
-/// data, no caps. Replies `SUCCESS`; `INVALID_BADGE` when the badge names
-/// no live process, or one memmgr holds no record of, or is a
-/// [`PROCESS_HANDLE`]; or `OUT_OF_MEMORY` when the call to memmgr
+/// data, no caps. Replies `SUCCESS`; `UNAUTHORIZED` on a
+/// [`PROCESS_HANDLE`] badge; `INVALID_BADGE` when the badge names no live
+/// process, or one memmgr holds no record of; or `OUT_OF_MEMORY` when the call to memmgr
 /// failed. Either failure declares nothing: the caller stays debuggable.
 /// Specified in
 /// `services/procmgr/docs/ipc-interface.md` § `DECLARE_NO_DEBUG`.
@@ -986,8 +986,8 @@ pub const MAKE_RESIDENT: u64 = 30;
 /// Read a signed data file for the sender and give it the body read-only,
 /// once it verifies (docs/signing.md § Verifier Discipline). Sent on the
 /// sender's own procmgr cap: a process handle, which names another
-/// process, is refused `INVALID_BADGE`, as is a badge no live process
-/// carries.
+/// process, is refused `UNAUTHORIZED`, and a badge no live process carries
+/// `INVALID_BADGE`.
 ///
 /// `data[0]` is the file's length in bytes, 1 to [`READ_VERIFIED_MAX`], or to
 /// [`READ_VERIFIED_IMAGE_MAX`] for a driver image; `data[1]` the role the
@@ -1082,9 +1082,9 @@ pub const SNAPSHOT: u64 = 33;
 /// `NOT_RESTORABLE` when the sender was created pinned, phys-class or with a
 /// DMA hold; `INVALID_ARGUMENT` for a stack pointer without a cap, a cap
 /// without a stack pointer, or a point entered while one is recorded;
-/// `INVALID_BADGE` when the badge names no live process or is a
-/// [`PROCESS_HANDLE`]. Specified in `services/procmgr/docs/ipc-interface.md`
-/// § Label 34: `QUIESCE`.
+/// `UNAUTHORIZED` on a [`PROCESS_HANDLE`] badge; `INVALID_BADGE` when the
+/// badge names no live process. Specified in
+/// `services/procmgr/docs/ipc-interface.md` § Label 34: `QUIESCE`.
 pub const QUIESCE: u64 = 34;
 
 /// Capture a process at its quiesce point ([`QUIESCE`]) for its

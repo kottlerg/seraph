@@ -16,6 +16,8 @@
 //! (`core::sync::atomic`, § Atomic accesses to read-only memory). The only references formed over
 //! the span are to atomics.
 
+#[cfg(feature = "rustc-dep-of-std")]
+use core::prelude::rust_2024::*;
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
 
 /// Why a read of [`PeerMemory`] was refused.

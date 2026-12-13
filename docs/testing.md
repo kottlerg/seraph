@@ -401,11 +401,11 @@ procmgr's verified read, which every pack signs ([signing.md](signing.md) § Sig
 Design intent; not yet implemented (§ Harnesses in sessions): the test sets and their stores install
 under `/system/tests/` (#2130, which names their paths). The services layer's profiles and image
 policy, the test profile, and sessiond's usertest-image recipe are test features, each present where
-sessiond or svcmgr reads it only in the image its harness stages (#2135, #2141). From #2151
-usertest and the testers are test apps of the programs layer's test sets, the `leader` fixture,
-`stdiotest` and the job the `leader` fixture starts for svctest's session phases test apps of the
-services layer's, `/programs/` is removed, and the
-program-role fixtures svctest itself creates stay under `/system/tests/fixtures/programs/`.
+sessiond or svcmgr reads it only in the image its harness stages (#2135, #2141). From #2151 usertest
+and the testers are test apps of the programs layer's test sets; the `leader` fixture,
+`stdiotest` and the job the `leader` fixture starts for svctest's session phases are test apps of
+the services layer's test sets; `/programs/` is removed; and the program-role fixtures svctest
+itself creates stay under `/system/tests/fixtures/programs/`.
 
 ---
 

@@ -17,7 +17,8 @@
 //! front or the back), [`bounded_fields`] (the span of a declared field
 //! count), [`split_key_value`] (a `KEY=VALUE` split on the first `=`), and
 //! [`env_value`] (one key's value, which `_start` reads before the heap
-//! exists) —
+//! exists), and [`working_dir`] (the rule a working directory's path in
+//! the [`WORKING_DIR_KEY`] entry meets) —
 //! so the
 //! parse of spawner-supplied bytes is host-testable rather than entangled
 //! with the overlay's `OsString` glue. The crate performs no I/O and
@@ -204,6 +205,21 @@ pub fn env_value<'a>(blob: &'a [u8], count: usize, key: &[u8]) -> Option<&'a [u8
         cursor = next;
     }
     found
+}
+
+/// The env key of the working directory's path: a spawner names the
+/// directory its child's cwd cap addresses in this entry, and `_start`
+/// records it as the path `std::env::current_dir` reports.
+pub const WORKING_DIR_KEY: &[u8] = b"PWD";
+
+/// `value` as a working directory's path: UTF-8 and absolute (a leading
+/// `/`), or None. A relative or non-UTF-8 path names no directory a reader
+/// can resolve from the root, so neither side passes one.
+#[must_use]
+pub fn working_dir(value: &[u8]) -> Option<&str>
+{
+    let path = core::str::from_utf8(value).ok()?;
+    path.starts_with('/').then_some(path)
 }
 
 #[cfg(test)]
@@ -477,5 +493,18 @@ mod tests
         let blob = b"A=1\0SERAPH_LOG=warn\0";
         assert_eq!(env_value(blob, 1, b"SERAPH_LOG"), None);
         assert_eq!(env_value(blob, 9, b"SERAPH_LOG"), Some(&b"warn"[..]));
+    }
+
+    // Defect guarded: a working directory recorded from a relative or
+    // non-UTF-8 `PWD`, which `current_dir` would report as a path no
+    // walk from the root reaches, or an absolute one refused.
+    #[test]
+    fn a_working_dir_is_an_absolute_utf8_path()
+    {
+        assert_eq!(working_dir(b"/data/notes"), Some("/data/notes"));
+        assert_eq!(working_dir(b"/"), Some("/"));
+        assert_eq!(working_dir(b"data"), None);
+        assert_eq!(working_dir(b""), None);
+        assert_eq!(working_dir(b"/da\xffta"), None);
     }
 }

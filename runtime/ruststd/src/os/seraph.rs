@@ -781,6 +781,22 @@ pub extern "C" fn _start(info_ptr: u64) -> ! {
         // no free slot grows the CSpace. A refused request leaves the process
         // without one until a top-up takes it.
         pal_alloc::refill_cspace_reserve();
+
+        // The cwd's path, as the spawner named it in the `PWD` entry
+        // (`argv_env::WORKING_DIR_KEY`), so `std::env::current_dir` reports it
+        // from `main`'s first line. Read once the heap exists, since the path
+        // is held as a `PathBuf`, and only with a cwd cap, the directory the
+        // path names. It is not checked against the cap: the spawner chose
+        // both, and a walk to compare them would cost every start a lookup.
+        if info.current_dir_cap != 0 {
+            if let Some(path) =
+                argv_env::env_value(env_blob, info.env_count as usize, argv_env::WORKING_DIR_KEY)
+                    .and_then(argv_env::working_dir)
+            {
+                *CURRENT_DIR_PATH.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some(PathBuf::from(path));
+            }
+        }
     }
 
     // In a demand-paged process, let the main-thread stack grow on demand below
@@ -937,10 +953,11 @@ static CURRENT_DIR_CAP: crate::sync::atomic::AtomicU64 =
 // `set_current_dir` updates the cap and the path atomically (readers
 // of the pair never see a torn (new cap, old path) intermediate).
 //
-// `None` is the startup state: `_start` installs `CURRENT_DIR_CAP`
-// from `ProcessInfo.current_dir_cap`, but the cap does not carry a
-// path string — the spawner has no obligation to label it. Until a
-// process calls `set_current_dir`, `current_dir_path()` returns
+// `_start` installs `CURRENT_DIR_CAP` from `ProcessInfo.current_dir_cap`,
+// which carries no path string, and records the path the spawner named in
+// the `PWD` entry, when it names one (`std::process::Command` does whenever
+// it knows the child's cwd path). `None` is the state with no such entry:
+// until the process calls `set_current_dir`, `current_dir_path()` returns
 // `None` and `std::env::current_dir()` reports `Unsupported`.
 // restore: rebound
 static CURRENT_DIR_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
@@ -979,10 +996,10 @@ pub fn current_dir_cap() -> u64 {
     CURRENT_DIR_CAP.load(crate::sync::atomic::Ordering::Acquire)
 }
 
-/// Snapshot of the cwd path string recorded by the most recent
-/// successful `set_current_dir`. Returns `None` until `set_current_dir`
-/// has been called in this process — the startup cap installed from
-/// `ProcessInfo.current_dir_cap` carries no string label.
+/// Snapshot of the cwd path string: the one the most recent successful
+/// `set_current_dir` recorded, or else the one the spawner named in the
+/// `PWD` entry at start. Returns `None` while neither exists — the startup
+/// cap installed from `ProcessInfo.current_dir_cap` carries no string label.
 ///
 /// Backs `std::env::current_dir()` on seraph through
 /// `crate::sys::env::seraph::getcwd`.

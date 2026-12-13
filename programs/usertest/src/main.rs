@@ -7,7 +7,7 @@
 //!
 //! Compares the testers under `/tests/programs/` with those its recipe names,
 //! spawns each named one present as a child process under the recipe's
-//! bound, and reports a pass/fail verdict from the child's exit status. Each
+//! bounds, and reports a pass/fail verdict from the child's exit status. Each
 //! child (per-program tester) drives its target `/programs/<name>` through
 //! that program's real I/O surface; see
 //! [docs/testing.md](../../../docs/testing.md) for the protocol.
@@ -27,8 +27,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use usertest::{
-    Mismatch, OWN_SLOT, RunEnd, SeedPlan, Supervised, TESTER_BOUND_MS, TESTER_SEEDS, TESTERS,
-    TesterList, parse_bound, supervise,
+    Mismatch, OWN_SLOT, RunEnd, SeedPlan, Supervised, TESTER_BOUND_MS, TESTER_RUN_BOUND_MS,
+    TESTER_SEEDS, TESTERS, TesterList, parse_bound, supervise, tester_bound,
 };
 
 const TESTERS_DIR: &str = "/tests/programs";
@@ -48,12 +48,13 @@ const POLL: Duration = Duration::from_millis(20);
 const DRAIN: Duration = Duration::from_secs(5);
 
 /// The recipe's declarations: which seeds each tester takes, which testers
-/// the image holds, and the bound of each tester's run.
+/// the image holds, the bound of each tester's run and that of the whole run.
 struct Declarations
 {
     plan: SeedPlan,
     testers: TesterList,
     bound: Duration,
+    run_bound: Duration,
 }
 
 fn main()
@@ -96,10 +97,21 @@ fn main()
     }
 
     let mut passed = 0usize;
+    let run_start = Instant::now();
     for name in &reconciled.run
     {
+        let Some(bound) = tester_bound(decl.bound, decl.run_bound, run_start.elapsed())
+        else
+        {
+            std::os::seraph::log!(
+                "{name}: FAIL, not started: the run's bound of {} ms passed",
+                decl.run_bound.as_millis()
+            );
+            failed = failed.saturating_add(1);
+            continue;
+        };
         std::os::seraph::log!("running {TESTERS_DIR}/{name}");
-        match run_one(name, &seeds, &decl)
+        match run_one(name, &seeds, &decl.plan, bound)
         {
             Ok(()) =>
             {
@@ -145,10 +157,14 @@ fn declarations() -> Result<Declarations, String>
     let bound_ms = std::env::var(TESTER_BOUND_MS).unwrap_or_default();
     let bound =
         parse_bound(&bound_ms).ok_or_else(|| format!("{TESTER_BOUND_MS} refused: {bound_ms:?}"))?;
+    let run_bound_ms = std::env::var(TESTER_RUN_BOUND_MS).unwrap_or_default();
+    let run_bound = parse_bound(&run_bound_ms)
+        .ok_or_else(|| format!("{TESTER_RUN_BOUND_MS} refused: {run_bound_ms:?}"))?;
     Ok(Declarations {
         plan,
         testers,
         bound,
+        run_bound,
     })
 }
 
@@ -181,10 +197,15 @@ fn discover_testers() -> Vec<String>
 /// as its bootstrap caps, forward its stdout and stderr to the boot log
 /// under a per-tester prefix, each on a thread of its own, and turn its exit
 /// status into a pass/fail. A tester with no declared seeds gets no creator
-/// endpoint. A run that outlives `decl`'s bound fails, its tester killed.
-fn run_one(name: &str, seeds: &[u64; SEED_SLOTS], decl: &Declarations) -> Result<(), String>
+/// endpoint. A run that outlives `bound` fails, its tester killed.
+fn run_one(
+    name: &str,
+    seeds: &[u64; SEED_SLOTS],
+    plan: &SeedPlan,
+    bound: Duration,
+) -> Result<(), String>
 {
-    let caps = copy_seeds(decl.plan.slots_for(name), seeds)?;
+    let caps = copy_seeds(plan.slots_for(name), seeds)?;
     let mut command = Command::new(format!("{TESTERS_DIR}/{name}"));
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     if !caps.is_empty()
@@ -196,7 +217,7 @@ fn run_one(name: &str, seeds: &[u64; SEED_SLOTS], decl: &Declarations) -> Result
     // bound covers that wait too, so a tester hung before it fails the spawn
     // (`TimedOut`) and the run goes on to the next.
     let deadline = start
-        .checked_add(decl.bound)
+        .checked_add(bound)
         .ok_or_else(|| String::from("spawn: the bound is past the clock's range"))?;
     let mut child = std::os::seraph::with_call_deadline(deadline, || command.spawn())
         .map_err(|e| format!("spawn: {e}"))?;
@@ -234,7 +255,7 @@ fn run_one(name: &str, seeds: &[u64; SEED_SLOTS], decl: &Declarations) -> Result
         readers,
         start,
     };
-    let end = supervise(&mut run, decl.bound, DRAIN)?;
+    let end = supervise(&mut run, bound, DRAIN)?;
     // Readers still running hold a stream a process the tester started keeps
     // open; they are left to end with it.
     if run.streams_closed()
@@ -249,7 +270,7 @@ fn run_one(name: &str, seeds: &[u64; SEED_SLOTS], decl: &Declarations) -> Result
     let status = match end
     {
         RunEnd::Finished(status) => status,
-        RunEnd::Overran(overrun) => return Err(overrun.reason(decl.bound)),
+        RunEnd::Overran(overrun) => return Err(overrun.reason(bound)),
     };
     if let Some(e) = spawn_errors.into_iter().next()
     {

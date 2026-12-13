@@ -322,6 +322,52 @@ impl Command {
         CommandResolvedEnvs::new(self.env.capture())
     }
 
+    /// The child's environment: `CommandEnv::capture`, with its `PWD` entry
+    /// (`argv_env::WORKING_DIR_KEY`) naming the path of the directory the
+    /// child's cwd cap addresses, from which the child's `_start` records
+    /// the path `std::env::current_dir` reports. The entry is removed when
+    /// std does not know that path, so an inherited one never names another
+    /// directory. A `PWD` the caller set or removed itself is left as the
+    /// caller left it.
+    fn child_env(&self) -> crate::collections::BTreeMap<EnvKey, OsString> {
+        let mut env = self.env.capture();
+        let key = OsStr::new("PWD");
+        if self.env.iter().any(|(k, _)| k == key) {
+            return env;
+        }
+        match self.child_working_dir() {
+            Some(path) => {
+                env.insert(key.to_owned(), path);
+            }
+            None => {
+                env.remove(key);
+            }
+        }
+        env
+    }
+
+    /// The absolute path of the directory the child's cwd cap will address,
+    /// following the cwd cap's source chain in `spawn`: the `Command::cwd`
+    /// path, which `spawn` walks from the spawner's root, or the spawner's
+    /// own recorded cwd path when the child inherits its cwd cap. None when
+    /// std does not know it: a `cwd_dir_cap` override, a `namespace_cap`
+    /// override (the child's root is not the one the path is read from), a
+    /// relative or non-UTF-8 path, or no cwd cap or recorded path to inherit.
+    fn child_working_dir(&self) -> Option<OsString> {
+        if self.cwd_dir_cap != 0 || self.namespace_cap != 0 {
+            return None;
+        }
+        let path = match self.cwd.as_ref() {
+            Some(dir) => dir.clone(),
+            None if crate::os::seraph::current_dir_cap() != 0 => {
+                crate::os::seraph::current_dir_path()?.into_os_string()
+            }
+            None => return None,
+        };
+        argv_env::working_dir(path.as_encoded_bytes())?;
+        Some(path)
+    }
+
     pub fn get_current_dir(&self) -> Option<&Path> {
         self.cwd.as_ref().map(|cs| Path::new(cs))
     }
@@ -409,11 +455,11 @@ impl Command {
         }
         let args_count = self.args.len() as u64;
 
-        // Pack env (NUL-terminated KEY=VALUE concatenation of CommandEnv.capture()),
-        // UTF-8 like argv.
+        // Pack env (NUL-terminated KEY=VALUE concatenation of CommandEnv.capture(),
+        // with the child's `PWD` entry, `Command::child_env`), UTF-8 like argv.
         let mut env_blob: Vec<u8> = Vec::new();
         let mut env_count: u64 = 0;
-        for (key, val) in self.env.capture() {
+        for (key, val) in self.child_env() {
             let (Some(key_str), Some(val_str)) = (key.to_str(), val.to_str()) else {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,

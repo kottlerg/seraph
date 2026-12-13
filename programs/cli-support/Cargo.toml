@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+[package]
+name = "cli-support"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+# `resolve_path`: an operand resolves against the working directory as the
+# shell resolves its own paths.
+shell-path = { path = "../shell/path" }
+
+[lints]
+workspace = true

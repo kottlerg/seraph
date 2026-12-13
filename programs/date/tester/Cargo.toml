@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+[package]
+name = "date-tester"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "date-tester"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+# The fixture directory, the run of the tool and the verdict lines.
+cli-tester = { path = "../../cli-tester" }
+
+[lints]
+workspace = true

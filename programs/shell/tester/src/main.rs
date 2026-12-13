@@ -3,23 +3,22 @@
 
 // programs/shell/tester/src/main.rs
 
-//! Per-program tester for `/programs/shell` (#112). Drives the shell over piped
-//! stdin/stdout and asserts its built-ins, an external spawn, and stdin
-//! forwarding to a child. See [docs/testing.md](../../../../docs/testing.md).
+//! Per-program tester for `/programs/shell`. Drives one shell over piped
+//! stdin and stdout, a command at a time, and checks its built-ins, the
+//! programs it runs in its working directory, stdin forwarding to a child,
+//! and its error lines. See [docs/testing.md](../../../../docs/testing.md)
+//! § Per-program tester protocol.
 //!
-//! Two invocations are used because the shell forwards subsequent input lines
-//! to a running external child: any command after an external one would be
-//! consumed by that child's stdin. Each invocation therefore puts its external
-//! command last, before EOF — (A) the built-ins plus `/programs/hello`, and
-//! (B) `/tests/fixtures/programs/stdiotest`, a command given as a path, fed one
-//! line to prove stdin forwarding. (C) runs no program: a missing path, a
-//! missing bare name and a file that is no program each fail with an error
-//! line, and the shell reads on.
+//! Each turn writes one command line and reads the shell's stdout up to its
+//! next `$ ` prompt, which the shell writes only once the command is done
+//! (a child's exit and the last of its output). A turn must end before the
+//! next line goes: the shell forwards input lines to a running child's
+//! stdin, so a line written while a child runs is that child's input. The
+//! stdin-forwarding turn uses this: it writes the child's line with the
+//! command.
 //!
-//! There is no terminal here, so nothing echoes the typed commands; the shell's
-//! own `$ ` prompt and command output are the only bytes on its stdout. The
-//! prompt is written without a trailing newline, so it prefixes the next output
-//! line — [`strip_prompts`] removes it for exact-line checks.
+//! There is no terminal here, so nothing echoes the typed commands; the
+//! prompt and the commands' output are the only bytes on the shell's stdout.
 
 #![expect(
     clippy::expect_used,
@@ -29,231 +28,247 @@
 )]
 
 use std::io::{Read, Write};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::thread::JoinHandle;
 
-/// Drive a fresh `/programs/shell` with `script` on stdin (closed afterwards,
-/// so the shell exits on EOF). Returns its captured stdout and stderr and its
-/// clean-exit flag.
-fn run_shell(script: &str) -> (String, String, bool)
+/// The shell's prompt, which ends each turn's output.
+const PROMPT: &[u8] = b"$ ";
+
+/// One running shell, driven a turn at a time.
+struct Shell
 {
-    let mut child = Command::new("/programs/shell")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn /programs/shell");
-
-    // Drained on its own thread, so a full stderr pipe cannot stall the
-    // shell while stdout is read.
-    let mut stderr = child.stderr.take().expect("piped stderr");
-    let errors = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stderr.read_to_end(&mut bytes).expect("read shell stderr");
-        String::from_utf8_lossy(&bytes).into_owned()
-    });
-
-    {
-        let mut stdin = child.stdin.take().expect("piped stdin");
-        stdin.write_all(script.as_bytes()).expect("write script");
-    } // drop stdin → EOF → shell exits
-
-    let mut stdout = child.stdout.take().expect("piped stdout");
-    let mut bytes = Vec::new();
-    stdout.read_to_end(&mut bytes).expect("read shell stdout");
-    let status = child.wait().expect("wait /programs/shell");
-    let errors = errors.join().expect("join the stderr reader");
-
-    (
-        String::from_utf8_lossy(&bytes).into_owned(),
-        errors,
-        status.success(),
-    )
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: ChildStdout,
+    stderr: JoinHandle<String>,
 }
 
-/// Strip leading `$ ` prompts (the prompt has no trailing newline, so it
-/// prefixes the next output line) and surrounding whitespace.
-fn strip_prompts(line: &str) -> &str
+impl Shell
 {
-    let mut s = line.trim_start();
-    while let Some(rest) = s.strip_prefix("$ ")
+    /// Spawn `/programs/shell` and read up to its first prompt.
+    fn start() -> Self
     {
-        s = rest.trim_start();
+        let mut child = Command::new("/programs/shell")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn /programs/shell");
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().expect("piped stdout");
+        // Drained on its own thread, so a full stderr pipe cannot stall the
+        // shell while stdout is read.
+        let mut err = child.stderr.take().expect("piped stderr");
+        let stderr = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            err.read_to_end(&mut bytes).expect("read shell stderr");
+            String::from_utf8_lossy(&bytes).into_owned()
+        });
+        let mut shell = Self {
+            child,
+            stdin,
+            stdout,
+            stderr,
+        };
+        let first = shell.read_to_prompt();
+        if !first.is_empty()
+        {
+            fail("output before the first prompt", &first);
+        }
+        shell
     }
-    s.trim_end()
+
+    /// Write `input` (one or more lines) and return the stdout up to the
+    /// next prompt, the prompt left out.
+    fn turn(&mut self, input: &str) -> String
+    {
+        let stdin = self.stdin.as_mut().expect("the shell's stdin is open");
+        stdin
+            .write_all(input.as_bytes())
+            .expect("write a command line");
+        stdin.flush().expect("flush a command line");
+        self.read_to_prompt()
+    }
+
+    /// The stdout up to the next prompt; end-of-output before one fails the
+    /// tester with what was read.
+    fn read_to_prompt(&mut self) -> String
+    {
+        let mut bytes = Vec::new();
+        let mut buf = [0u8; 256];
+        while !bytes.ends_with(PROMPT)
+        {
+            let n = self.stdout.read(&mut buf).expect("read shell stdout");
+            if n == 0
+            {
+                fail(
+                    "the shell's stdout ended before a prompt",
+                    &String::from_utf8_lossy(&bytes),
+                );
+            }
+            bytes.extend_from_slice(buf.get(..n).expect("a read within the buffer"));
+        }
+        bytes.truncate(bytes.len().saturating_sub(PROMPT.len()));
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// Close stdin, so the shell exits on end-of-input; return its stderr
+    /// and whether it exited cleanly.
+    fn finish(mut self) -> (String, bool)
+    {
+        drop(self.stdin.take());
+        let mut rest = Vec::new();
+        self.stdout
+            .read_to_end(&mut rest)
+            .expect("read shell stdout");
+        let status = self.child.wait().expect("wait /programs/shell");
+        let errors = self.stderr.join().expect("join the stderr reader");
+        (errors, status.success())
+    }
 }
 
 fn fail(msg: &str, out: &str) -> !
 {
     println!("[shell-tester] FAIL {msg}");
-    println!("[shell-tester] captured stdout: {out:?}");
+    println!("[shell-tester] captured: {out:?}");
     std::process::exit(1);
+}
+
+/// Fail with `msg` unless one of `out`'s lines is `line`.
+fn expect_line(out: &str, line: &str, msg: &str)
+{
+    if !out.lines().any(|l| l.trim_end() == line)
+    {
+        fail(msg, out);
+    }
 }
 
 fn main()
 {
-    // Invocation A: built-ins exercising absolute and relative paths (incl.
-    // `..` and no-arg `ls`), then one external command (hello) last.
-    let script_a = "echo hello-shell\n\
-                    pwd\n\
-                    ls /\n\
-                    cd programs\n\
-                    pwd\n\
-                    cd ..\n\
-                    ls programs\n\
-                    cd /data\n\
-                    ls\n\
-                    cat test.txt\n\
-                    hello\n";
-    let (out_a, _, ok_a) = run_shell(script_a);
+    let mut sh = Shell::start();
 
-    if !out_a.contains("$ ")
+    // Defect guarded: a command line not run as /programs/<name>, or its
+    // arguments not passed.
+    let out = sh.turn("echo hello-shell\n");
+    expect_line(&out, "hello-shell", "echo output missing");
+
+    // Defect guarded: a child that does not learn its working directory's
+    // path (the spawner's PWD entry), so pwd fails in every child. The
+    // shell starts at the root, a path with no components.
+    let out = sh.turn("pwd\n");
+    expect_line(&out, "/", "pwd in a child is not the root `/`");
+
+    // `ls /` lists the root filesystem's entries alongside the synthetic
+    // `esp` mount: vfsd's root readdir falls through to the root filesystem.
+    let out = sh.turn("ls /\n");
+    expect_line(&out, "programs", "ls / did not list `programs`");
+    expect_line(&out, "data", "ls / did not list `data`");
+
+    // Defect guarded: a relative `cd` not followed by the child's working
+    // directory.
+    let out = sh.turn("cd programs\n");
+    if !out.is_empty()
     {
-        fail("prompt ($ ) missing", &out_a);
+        fail("cd programs wrote output", &out);
     }
-    if !out_a.lines().any(|l| strip_prompts(l) == "hello-shell")
+    let out = sh.turn("pwd\n");
+    expect_line(
+        &out,
+        "/programs",
+        "pwd after relative `cd programs` is not /programs",
+    );
+
+    // Defect guarded: `..` not returning to the root, or a relative operand
+    // of a child not opened in the shell's working directory.
+    sh.turn("cd ..\n");
+    let out = sh.turn("ls programs\n");
+    expect_line(
+        &out,
+        "shell",
+        "relative `ls programs` after `cd ..` did not list `shell`",
+    );
+    expect_line(
+        &out,
+        "ls",
+        "relative `ls programs` after `cd ..` did not list `ls`",
+    );
+
+    // Defect guarded: a child given the shell's working directory as a
+    // capability but not as a path: `ls` with no operand, a relative file
+    // operand and a `..` operand all resolve through the path.
+    sh.turn("cd /data\n");
+    let out = sh.turn("ls\n");
+    expect_line(
+        &out,
+        "test.txt",
+        "no-operand `ls` in /data did not list `test.txt`",
+    );
+    let out = sh.turn("cat test.txt\n");
+    expect_line(
+        &out,
+        "srv-test-marker",
+        "relative `cat test.txt` content missing",
+    );
+    let out = sh.turn("ls ..\n");
+    expect_line(&out, "programs", "`ls ..` in /data did not list the root");
+
+    let out = sh.turn("hello\n");
+    if !out.contains("hello from seraph userspace")
     {
-        fail("echo output missing", &out_a);
-    }
-    // Initial `pwd` is `/`. Exercises the ruststd root-walk fix (a path with no
-    // components resolving to the anchor directory).
-    if !out_a.lines().any(|l| strip_prompts(l) == "/")
-    {
-        fail("initial pwd is not the root `/`", &out_a);
-    }
-    // `ls /` exercises vfsd's root-readdir fall-through: root-fs entries
-    // (`programs`, `data`) enumerate alongside the synthetic `esp` mount.
-    if !out_a.lines().any(|l| strip_prompts(l) == "programs")
-    {
-        fail(
-            "ls / did not list `programs` (root readdir fall-through)",
-            &out_a,
-        );
-    }
-    if !out_a.lines().any(|l| strip_prompts(l) == "data")
-    {
-        fail(
-            "ls / did not list `data` (root readdir fall-through)",
-            &out_a,
-        );
-    }
-    // Relative `cd programs` (from `/`) then `pwd` proves cwd-relative cd.
-    if !out_a.lines().any(|l| strip_prompts(l) == "/programs")
-    {
-        fail("pwd after relative `cd programs` missing", &out_a);
-    }
-    // After `cd ..`, `ls programs` (relative arg, from `/`) must list the
-    // /programs entries — proves `..` returned to `/` and relative `ls`.
-    if !out_a.lines().any(|l| strip_prompts(l) == "shell")
-    {
-        fail(
-            "relative `ls programs` after `cd ..` did not list `shell`",
-            &out_a,
-        );
-    }
-    if !out_a.lines().any(|l| strip_prompts(l) == "hello")
-    {
-        fail(
-            "relative `ls programs` after `cd ..` did not list `hello`",
-            &out_a,
-        );
-    }
-    // No-arg `ls` after `cd /data` lists the cwd — the case that previously
-    // failed (round-tripping a relative cwd string through read_dir).
-    if !out_a.lines().any(|l| strip_prompts(l) == "test.txt")
-    {
-        fail(
-            "no-arg `ls` after `cd /data` did not list `test.txt`",
-            &out_a,
-        );
-    }
-    // Relative `cat test.txt` from `/data`.
-    if !out_a.lines().any(|l| strip_prompts(l) == "srv-test-marker")
-    {
-        fail("relative `cat test.txt` content missing", &out_a);
-    }
-    if !out_a.contains("hello from seraph userspace")
-    {
-        fail("external /programs/hello output missing", &out_a);
-    }
-    if !ok_a
-    {
-        fail("shell (invocation A) exited non-zero", &out_a);
+        fail("external /programs/hello output missing", &out);
     }
 
-    // Invocation B: an external child that reads stdin, last, to prove the
-    // shell forwards stdin to it, named by its path, which proves a command
-    // given as a path runs. stdiotest uppercases the line it reads.
-    let script_b = "/tests/fixtures/programs/stdiotest\nhello-stdio\n";
-    let (out_b, _, ok_b) = run_shell(script_b);
-
-    if !out_b.contains("shouted: HELLO-STDIO")
+    // Defect guarded: input lines not forwarded to a running child. The
+    // command is given as a path, which proves a path runs; stdiotest
+    // uppercases the line it reads.
+    let out = sh.turn("/tests/fixtures/programs/stdiotest\nhello-stdio\n");
+    if !out.contains("shouted: HELLO-STDIO")
     {
         fail(
             "stdin not forwarded to child (uppercased echo missing)",
-            &out_b,
+            &out,
         );
     }
-    if !out_b.contains("PASS")
+    if !out.contains("PASS")
     {
-        fail("stdiotest PASS marker missing", &out_b);
-    }
-    if !ok_b
-    {
-        fail("shell (invocation B) exited non-zero", &out_b);
+        fail("stdiotest PASS marker missing", &out);
     }
 
-    commands_that_name_no_program();
-
-    println!("[shell-tester] PASS");
-}
-
-/// Invocation C: a command given as a path that names no file fails as a
-/// bare name naming no program does, with `command not found`; one that
-/// names a file that is no program fails with an error line naming it. After
-/// each the shell reads its next command, which the `echo` lines prove.
-fn commands_that_name_no_program()
-{
-    let script_c = "/tests/fixtures/programs/absent\n\
-                    echo after-missing-path\n\
-                    absent\n\
-                    echo after-missing-name\n\
-                    /data/test.txt\n\
-                    echo after-not-a-program\n";
-    let (out_c, err_c, ok_c) = run_shell(script_c);
-    let both = format!("stdout {out_c:?} stderr {err_c:?}");
-
-    for line in [
-        "after-missing-path",
-        "after-missing-name",
-        "after-not-a-program",
+    // Defect guarded: a command naming no program, or a file that is no
+    // program, that ends the shell or writes no error line.
+    for (command, after) in [
+        ("/tests/fixtures/programs/absent", "after-missing-path"),
+        ("absent", "after-missing-name"),
+        ("/data/test.txt", "after-not-a-program"),
     ]
     {
-        if !out_c.lines().any(|l| strip_prompts(l) == line)
-        {
-            fail(
-                &format!("the shell did not read on to `echo {line}`"),
-                &both,
-            );
-        }
+        sh.turn(&format!("{command}\n"));
+        let out = sh.turn(&format!("echo {after}\n"));
+        expect_line(
+            &out,
+            after,
+            "the shell did not read on after a failed command",
+        );
     }
+
+    let (err, ok) = sh.finish();
     for line in [
         "shell: command not found: absent",
         "shell: command not found: /tests/fixtures/programs/absent",
     ]
     {
-        if !err_c.lines().any(|l| l.trim_end() == line)
-        {
-            fail(&format!("error line {line:?} missing"), &both);
-        }
+        expect_line(&err, line, "an error line for a missing program is missing");
     }
-    if !err_c
+    if !err
         .lines()
         .any(|l| l.starts_with("shell: ") && l.contains("/data/test.txt"))
     {
-        fail("no error line for a file that is no program", &both);
+        fail("no error line for a file that is no program", &err);
     }
-    if !ok_c
+    if !ok
     {
-        fail("shell (invocation C) exited non-zero", &both);
+        fail("the shell exited non-zero at end-of-input", &err);
     }
+
+    println!("[shell-tester] PASS");
 }

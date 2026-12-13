@@ -120,8 +120,8 @@ fn main() -> !
     );
 
     // Generic device-info catalog: each entry carries a kind discriminant +
-    // version + opaque payload bytes, and its index + 1 is the device badge
-    // of the driver spawned for it. A PCI function whose driver declares the
+    // version + opaque payload bytes, and the device badge of the driver
+    // spawned for it is `devmgr_labels::device_badge::encode(index)`. A PCI function whose driver declares the
     // VirtIO status reset, and so is given the VirtIO register layout, gets an
     // entry of kind VIRTIO_PCI, the framebuffer one of kind FRAMEBUFFER;
     // every other entry carries no startup info.

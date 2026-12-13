@@ -2659,7 +2659,8 @@ pub(crate) fn client_gates_hold(opcode: u64, raw: u64, more: u16)
         raw,
         more,
     );
-    // swapd names no label: its gate reads the badge alone.
+    // swapd names no label: its gate reads the badge alone, and admits the
+    // redirect right over identity 0 alone.
     client_gate_holds(
         |_, badge| swapd_labels::redirect_admitted(badge),
         &[(&[opcode], swapd_labels::REDIRECT_AUTHORITY)],

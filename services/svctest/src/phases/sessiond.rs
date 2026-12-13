@@ -16,6 +16,7 @@ use std::os::seraph::process::SessionStdio;
 use std::process::{ChildStderr, ChildStdin, ChildStdout, ExitStatus};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use ipc::gate::{REQUEST_REFUSED, Refusal, refusal_of};
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels, sessiond_labels as sl, stop_labels};
 use syscall::EXIT_KILLED;
 
@@ -119,6 +120,43 @@ fn call(cap: u64, label: u64, words: &[u64], caps: &[u64], phase: &str) -> (u64,
     (reply.label, reply.word(0))
 }
 
+/// Call `label` on `cap` with the data words `words` and the caps `caps`, a
+/// request sessiond's gate refuses: fails `phase` unless the reply is
+/// `REQUEST_REFUSED` with `reason` and no cap. The gate deletes `caps`. Its
+/// own frame holds the message.
+#[inline(never)]
+fn expect_refused(
+    cap: u64,
+    label: u64,
+    words: &[u64],
+    caps: &[u64],
+    reason: Refusal,
+    what: &str,
+    phase: &str,
+)
+{
+    let mut builder = IpcMessage::builder(label).words(0, words);
+    for &held in caps
+    {
+        builder = builder.cap(held);
+    }
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    // SAFETY: ipc_buf is the registered IPC buffer.
+    let reply = unsafe { ipc::ipc_call(cap, &builder.build(), ipc_buf) }
+        .unwrap_or_else(|e| panic!("{phase}: call of label {label} failed: {e:?}"));
+    assert_eq!(
+        (reply.label, refusal_of(&reply)),
+        (REQUEST_REFUSED, Some(reason)),
+        "{phase}: {what} (label {label}) replied {:#x} with data[0] {}",
+        reply.label,
+        reply.word(0)
+    );
+    assert!(
+        reply.caps().is_empty(),
+        "{phase}: the refusal of {what} (label {label}) carried a cap"
+    );
+}
+
 /// The nonce svctest is registered with sessiond under, registering an end
 /// queue with procmgr, and the interface with sessiond, on the first call.
 fn nonce(operator: u64, phase: &str) -> u64
@@ -152,33 +190,19 @@ fn nonce(operator: u64, phase: &str) -> u64
         END_QUEUE.store(queue, Ordering::Relaxed);
     }
     let queue = END_QUEUE.load(Ordering::Relaxed);
-    let register = |nonce: u64, version: u64| {
+    let register = |nonce: u64| {
         let recv = syscall::cap_derive(queue, syscall::RIGHTS_EQ_RECV)
             .unwrap_or_else(|e| panic!("{phase}: RECV derivation failed: {e}"));
-        call(
-            operator,
-            sl::REGISTER_INTERFACE,
-            &[nonce, version],
-            &[recv],
-            phase,
-        )
-        .0
+        call(operator, sl::REGISTER_INTERFACE, &[nonce], &[recv], phase).0
     };
     let nonce = fresh_nonce(phase);
-    let version = u64::from(ipc::SESSIOND_LABELS_VERSION);
-    let label = register(nonce, version.wrapping_add(1));
-    assert_eq!(
-        label,
-        sl::VERSION_MISMATCH,
-        "{phase}: REGISTER_INTERFACE of another version replied {label:#x}"
-    );
-    let label = register(nonce, version);
+    let label = register(nonce);
     assert_eq!(
         label,
         sl::SUCCESS,
         "{phase}: REGISTER_INTERFACE replied {label:#x}"
     );
-    let label = register(nonce, version);
+    let label = register(nonce);
     assert_eq!(
         label,
         sl::INVALID_ARGUMENT,
@@ -316,17 +340,20 @@ impl Session
     }
 }
 
-/// sessiond's gates, a session's life through the relay, and the list and
-/// stop of its candidates through svcmgr's stop authority.
+/// sessiond's request gate, a session's life through the relay, and the
+/// list and stop of its candidates through svcmgr's stop authority.
 ///
-/// - The operator labels through sessiond's stop SEND (another kind) and
-///   through the public `sessiond.deny` (the client kind without
-///   `OPERATOR_AUTHORITY`), and the stop labels through the operator SEND,
-///   reply `UNAUTHORIZED`, the deny twin's replies with no cap.
+/// - The gate refuses, with `REQUEST_REFUSED`, its reason and no cap: a label
+///   sessiond does not define (an unknown label); the operator labels through
+///   sessiond's stop SEND, and the stop labels through the operator SEND (a
+///   wrong kind); the operator labels through the public `sessiond.deny`, the
+///   client kind without `OPERATOR_AUTHORITY` (a missing right);
+///   `REGISTER_INTERFACE` with a second data word, as a client of the
+///   versioned protocol sent it (the word count); and `REGISTER_INTERFACE`
+///   without its cap and `OPEN_SESSION` with a second one (the cap count).
 /// - `OPEN_SESSION` under a nonce sessiond never registered replies
-///   `UNKNOWN_INTERFACE`; `REGISTER_INTERFACE` of another version replies
-///   `VERSION_MISMATCH`, and a second one under the same nonce
-///   `INVALID_ARGUMENT`.
+///   `UNKNOWN_INTERFACE`; a second `REGISTER_INTERFACE` under one nonce
+///   replies `INVALID_ARGUMENT`.
 /// - A cap of the wrong type or rights replies `INVALID_ARGUMENT`: a POST
 ///   cap as `REGISTER_INTERFACE`'s end queue, a RECV cap as
 ///   `OPEN_SESSION`'s relay, and a notification in `SESSION_STDIO`'s
@@ -352,12 +379,21 @@ fn sessiond_phase(caps: &Caps)
     let _ = syscall::cap_delete(send);
 }
 
-/// The badge gates, and the refusal of an open under an unregistered nonce.
+/// The gate's refusals by label, kind and right, and the refusal of an open
+/// under an unregistered nonce.
 fn gates(operator: u64, send: u64, phase: &str)
 {
     let deny = std::os::seraph::registry::lookup(ipc::published_names::SESSIOND_DENY)
         .unwrap_or_else(|| panic!("{phase}: sessiond.deny must resolve"));
-    let ipc_buf = std::os::seraph::current_ipc_buf();
+    expect_refused(
+        operator,
+        0,
+        &[],
+        &[],
+        Refusal::UnknownLabel,
+        "a label sessiond does not define",
+        phase,
+    );
     for label in [
         sl::REGISTER_INTERFACE,
         sl::OPEN_SESSION,
@@ -365,34 +401,36 @@ fn gates(operator: u64, send: u64, phase: &str)
         sl::START_SESSION,
     ]
     {
-        let (got, _) = call(send, label, &[], &[], phase);
-        assert_eq!(
-            got,
-            sl::UNAUTHORIZED,
-            "{phase}: operator label {label} through the stop SEND replied {got:#x}"
+        expect_refused(
+            send,
+            label,
+            &[],
+            &[],
+            Refusal::WrongKind,
+            "an operator label through the stop SEND",
+            phase,
         );
-        // SAFETY: ipc_buf is the registered IPC buffer.
-        let reply = unsafe { ipc::ipc_call(deny, &IpcMessage::new(label), ipc_buf) }
-            .unwrap_or_else(|e| panic!("{phase}: call of label {label} failed: {e:?}"));
-        assert_eq!(
-            reply.label,
-            sl::UNAUTHORIZED,
-            "{phase}: operator label {label} through sessiond.deny replied {:#x}",
-            reply.label
-        );
-        assert!(
-            reply.caps().is_empty(),
-            "{phase}: operator label {label} through sessiond.deny carried a cap"
+        expect_refused(
+            deny,
+            label,
+            &[],
+            &[],
+            Refusal::MissingRight,
+            "an operator label through sessiond.deny",
+            phase,
         );
     }
     let _ = syscall::cap_delete(deny);
-    for label in [stop_labels::LIST_CANDIDATES, stop_labels::STOP_CANDIDATE]
+    for label in stop_labels::LABELS
     {
-        let (got, _) = call(operator, label, &[], &[], phase);
-        assert_eq!(
-            got,
-            stop_labels::UNAUTHORIZED,
-            "{phase}: stop label {label} through the operator SEND replied {got:#x}"
+        expect_refused(
+            operator,
+            label,
+            &[0],
+            &[],
+            Refusal::WrongKind,
+            "a stop label through the operator SEND",
+            phase,
         );
     }
     let stray = SessionStdio::new().unwrap_or_else(|e| panic!("{phase}: SessionStdio::new: {e}"));
@@ -414,8 +452,9 @@ fn gates(operator: u64, send: u64, phase: &str)
     );
 }
 
-/// The checks sessiond makes of each cap an interface hands it: one of the
-/// wrong rights or type is refused before sessiond keeps or forwards it.
+/// The gate's refusals by word and cap count, and the checks sessiond makes
+/// of each cap an interface hands it: one of the wrong rights or type is
+/// refused before sessiond keeps or forwards it.
 fn cap_checks(operator: u64, phase: &str)
 {
     let nonce = nonce(operator, phase);
@@ -424,11 +463,40 @@ fn cap_checks(operator: u64, phase: &str)
         syscall::cap_derive(queue, rights)
             .unwrap_or_else(|e| panic!("{phase}: derivation of rights {rights:#x} failed: {e}"))
     };
-    let version = u64::from(ipc::SESSIOND_LABELS_VERSION);
+    expect_refused(
+        operator,
+        sl::REGISTER_INTERFACE,
+        &[fresh_nonce(phase), 2],
+        &[derive(syscall::RIGHTS_EQ_RECV)],
+        Refusal::WordCount,
+        "REGISTER_INTERFACE with a second data word",
+        phase,
+    );
+    expect_refused(
+        operator,
+        sl::REGISTER_INTERFACE,
+        &[fresh_nonce(phase)],
+        &[],
+        Refusal::CapCount,
+        "REGISTER_INTERFACE without its cap",
+        phase,
+    );
+    expect_refused(
+        operator,
+        sl::OPEN_SESSION,
+        &[nonce],
+        &[
+            derive(syscall::RIGHTS_EQ_POST),
+            derive(syscall::RIGHTS_EQ_POST),
+        ],
+        Refusal::CapCount,
+        "OPEN_SESSION with a second cap",
+        phase,
+    );
     let (got, _) = call(
         operator,
         sl::REGISTER_INTERFACE,
-        &[fresh_nonce(phase), version],
+        &[fresh_nonce(phase)],
         &[derive(syscall::RIGHTS_EQ_POST)],
         phase,
     );

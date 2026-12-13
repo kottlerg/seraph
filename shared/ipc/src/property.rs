@@ -58,9 +58,14 @@
 //! reads any badge as a kind, rights and an identity ([`Badge::from_raw`],
 //! [`badge_holds`]) and encodes them ([`Badge::new`],
 //! [`badge_round_trip_holds`]), over a whole word's identity bits too
-//! ([`Badge::with_identity_bits`], [`badge_identity_bits_hold`]).
+//! ([`Badge::with_identity_bits`], [`badge_identity_bits_hold`]), and the
+//! request gate decides a request on its table as the rows say
+//! ([`gate::gate`], [`request_gate_holds`]), its any-of rights through
+//! [`Rights::intersects`] ([`rights_intersect_holds`]).
 
-use syscall_abi::{MSG_CAP_SLOTS_MAX, MSG_DATA_WORDS_MAX, PAGE_SIZE};
+use syscall_abi::{
+    FAULT_LABEL, FAULT_REPLY_KILL, MSG_CAP_SLOTS_MAX, MSG_DATA_WORDS_MAX, PAGE_SIZE,
+};
 
 use crate::badge::{Badge, Kind, Rights};
 
@@ -73,6 +78,7 @@ use crate::devmgr_client::{
 };
 use crate::devmgr_dma_client::{DmaError, DmaFaults, faults_reply, map_reply, unmap_reply};
 use crate::devmgr_labels::{MAX_CLASS_NAME_BYTES, PciLocation};
+use crate::gate::{self, BadgeLayout, Need, REQUEST_REFUSED, Refusal, Row, Table};
 use crate::keysym::{pack_event, unpack_event};
 use crate::log_control::{
     SETTINGS_TEXT_MAX, SINK_NAME_MAX, SetRequest, SinkView, decode_list_reply, decode_list_request,
@@ -317,6 +323,7 @@ fn messages_hold(words: &[u64], shape: u64)
     grant_layout_holds(&msg);
     memmgr_label_holds(at(0));
     gates_hold(at(0), at(META_WORDS), shape);
+    request_gates_hold(&msg, at(META_WORDS), shape);
     stream_label_holds(at(0));
     pci_location_holds(at(0));
     process_reason_holds(at(META_WORDS), at(META_WORDS + 1), at(0));
@@ -2563,14 +2570,13 @@ fn client_gate_holds(
 
 /// Every gate of an endpoint whose labels need a right of the client kind
 /// alone holds as [`client_gate_holds`] says: pwrmgr's, acpid's, crashd's,
-/// the framebuffer's, input's, the RTC's, serial's, sessiond's operator
-/// labels, and swapd's redirected fault (docs/capability-model.md § Kind and
+/// the framebuffer's, input's, the RTC's, serial's, and swapd's redirected
+/// fault (docs/capability-model.md § Kind and
 /// rights pattern).
 pub(crate) fn client_gates_hold(opcode: u64, raw: u64, more: u16)
 {
     use acpid_labels as a;
     use serial_labels as s;
-    use sessiond_labels as o;
     client_gate_holds(
         pwrmgr_labels::served_on,
         &[(
@@ -2644,21 +2650,6 @@ pub(crate) fn client_gates_hold(opcode: u64, raw: u64, more: u16)
         raw,
         more,
     );
-    client_gate_holds(
-        o::served_on,
-        &[(
-            &[
-                o::REGISTER_INTERFACE,
-                o::OPEN_SESSION,
-                o::SESSION_STDIO,
-                o::START_SESSION,
-            ],
-            o::OPERATOR_AUTHORITY,
-        )],
-        opcode,
-        raw,
-        more,
-    );
     // swapd names no label: its gate reads the badge alone, and admits the
     // redirect right over identity 0 alone.
     client_gate_holds(
@@ -2667,6 +2658,180 @@ pub(crate) fn client_gates_hold(opcode: u64, raw: u64, more: u16)
         opcode,
         raw,
         more,
+    );
+}
+
+/// The request gate's checks on `msg`, badged `badge`: sessiond's table
+/// decides it as [`request_gate_holds`] says, a badge holding `shape`'s bytes 6
+/// and 7 as rights too admitted as one without them, and `shape`'s bytes 2 to 5
+/// read as two rights sets intersect as [`rights_intersect_holds`] says.
+fn request_gates_hold(msg: &IpcMessage, badge: u64, shape: u64)
+{
+    request_gate_holds(
+        &sessiond_labels::TABLE,
+        msg,
+        badge,
+        u16::from_le_bytes([byte(shape, 6), byte(shape, 7)]),
+    );
+    rights_intersect_holds(
+        u16::from_le_bytes([byte(shape, 2), byte(shape, 3)]),
+        u16::from_le_bytes([byte(shape, 4), byte(shape, 5)]),
+    );
+}
+
+/// The request gate ([`crate::gate`], docs/ipc-design.md § Admission) decides
+/// `msg`, badged `badge`, on `table` as the table's rows say, by its own
+/// reading of the badge's bits: refused for the first check that fails, with
+/// every capability deleted and the refusal's reply, or admitted by the first
+/// row of its label and kind with the request's fields; and a badge of the
+/// same kind and identity holding the rights `more` too is admitted as the
+/// one without them.
+pub(crate) fn request_gate_holds<Op>(
+    table: &Table<Op, BadgeLayout>,
+    msg: &IpcMessage,
+    badge: u64,
+    more: u16,
+) where
+    Op: Copy + PartialEq,
+{
+    let msg = IpcMessage { badge, ..*msg };
+    let kind = badge >> 60;
+    let rights = (badge >> 48) & 0xFFF;
+    let expected = expected_admission(table.rows(), &msg, kind, rights);
+    let mut deleted = [0u64; MSG_CAP_SLOTS_MAX];
+    let mut count = 0usize;
+    let decided = gate::gate_with(table, &msg, |cap| {
+        if let Some(slot) = deleted.get_mut(count)
+        {
+            *slot = cap;
+        }
+        count = count.saturating_add(1);
+    });
+    assert!(
+        decided.is_ok() == expected.is_ok(),
+        "the gate's decision was not its table's"
+    );
+    match (decided, expected)
+    {
+        (Ok(admitted), Ok(op)) =>
+        {
+            assert!(
+                admitted.op() == op && count == 0,
+                "a request was admitted by another row, or its capabilities deleted"
+            );
+            assert!(
+                admitted.label() == msg.label
+                    && admitted.identity() == badge & BADGE_IDENTITY
+                    && u64::from(admitted.kind().code()) == kind
+                    && u64::from(admitted.rights().raw()) == rights
+                    && admitted.words() == msg.words()
+                    && admitted.caps() == msg.caps(),
+                "an admitted request's fields were not the message's"
+            );
+        }
+        (Err(refused), Err(refusal)) =>
+        {
+            assert!(
+                refused.refusal() == refusal,
+                "a request was refused for another check than the first that fails"
+            );
+            assert!(
+                deleted.get(..count) == Some(msg.caps()),
+                "a refused request's capabilities were not each deleted"
+            );
+            let reply = refused.reply();
+            let reply_holds = if msg.label == FAULT_LABEL
+            {
+                reply.label == FAULT_REPLY_KILL && reply.word_count() == 0
+            }
+            else
+            {
+                reply.label == REQUEST_REFUSED && reply.words() == [refusal.code()]
+            };
+            assert!(
+                reply_holds && reply.caps().is_empty(),
+                "a refusal's reply was not the refusal's"
+            );
+        }
+        (Ok(_), Err(_)) | (Err(_), Ok(_)) =>
+        {}
+    }
+    if let Ok(op) = expected
+    {
+        let wider = badge | (u64::from(more & 0xFFF) << 48);
+        assert!(
+            expected_admission(table.rows(), &msg, kind, (wider >> 48) & 0xFFF) == Ok(op)
+                && table
+                    .admit(msg.label, wider, msg.word_count(), msg.caps().len())
+                    .map(|admission| admission.op)
+                    == Ok(op),
+            "adding a right refused a request"
+        );
+    }
+}
+
+/// The decision docs/ipc-design.md § Admission orders over `rows` for `msg`
+/// from a badge of kind code `kind` and rights bits `rights`.
+fn expected_admission<Op: Copy>(
+    rows: &[Row<Op>],
+    msg: &IpcMessage,
+    kind: u64,
+    rights: u64,
+) -> Result<Op, Refusal>
+{
+    let mut labelled = rows.iter().filter(|row| msg.label & row.mask == row.opcode);
+    if labelled.clone().next().is_none()
+    {
+        return Err(Refusal::UnknownLabel);
+    }
+    let row = labelled
+        .find(|row| u64::from(row.kind.code()) == kind)
+        .ok_or(Refusal::WrongKind)?;
+    let met = match row.rights
+    {
+        Need::Every(needed) => rights & u64::from(needed.raw()) == u64::from(needed.raw()),
+        Need::Any(needed) => rights & u64::from(needed.raw()) != 0,
+        Need::Nothing => true,
+    };
+    let within = |count: usize, bounds: gate::Count| {
+        usize::from(bounds.least()) <= count && count <= usize::from(bounds.most())
+    };
+    if !met
+    {
+        Err(Refusal::MissingRight)
+    }
+    else if !within(msg.word_count(), row.words)
+    {
+        Err(Refusal::WordCount)
+    }
+    else if !within(msg.caps().len(), row.caps)
+    {
+        Err(Refusal::CapCount)
+    }
+    else
+    {
+        Ok(row.op)
+    }
+}
+
+/// [`Rights::intersects`] holds exactly when two sets share a right, either
+/// way round, and a set that holds every right of a non-empty set shares one
+/// with it.
+pub(crate) fn rights_intersect_holds(a: u16, b: u16)
+{
+    let (Some(left), Some(right)) = (Rights::from_raw(a & 0xFFF), Rights::from_raw(b & 0xFFF))
+    else
+    {
+        return;
+    };
+    assert!(
+        left.intersects(right) == (a & b & 0xFFF != 0)
+            && left.intersects(right) == right.intersects(left),
+        "two rights sets were misjudged as sharing a right"
+    );
+    assert!(
+        !left.contains(right) || right == Rights::NONE || left.intersects(right),
+        "a set holding a non-empty set's rights shared none with it"
     );
 }
 

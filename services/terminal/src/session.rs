@@ -36,7 +36,8 @@ enum Unstarted
     /// sessiond replied: the session is ended, or was lost with the instance
     /// that opened it, and its relay is posted.
     Ended,
-    /// A call failed, so the relay may never be posted.
+    /// A call failed, or sessiond's request gate refused it, so the relay
+    /// may never be posted.
     Lost,
 }
 
@@ -225,6 +226,16 @@ impl Client
         match reply.label
         {
             sl::SUCCESS => Ok(()),
+            // The request gate refused the request, which changed nothing:
+            // the session is not ended, so its relay is not posted.
+            ipc::gate::REQUEST_REFUSED =>
+            {
+                std::os::seraph::log!(
+                    warn: "{what} refused by sessiond's gate: {:?}",
+                    ipc::gate::refusal_of(&reply)
+                );
+                Err(Unstarted::Lost)
+            }
             label =>
             {
                 if label == sl::UNKNOWN_INTERFACE
@@ -265,7 +276,6 @@ impl Client
         };
         let req = IpcMessage::builder(sl::REGISTER_INTERFACE)
             .word(0, nonce)
-            .word(1, u64::from(ipc::SESSIOND_LABELS_VERSION))
             .cap(recv)
             .build();
         match call(self.operator, &req).map(|r| r.label)

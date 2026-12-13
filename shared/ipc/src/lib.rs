@@ -60,7 +60,8 @@ use syscall_abi::{
 // its namespace. When it is bumped, and what each of the four categories
 // below means, is specified in shared/ipc/README.md § Wire Stability; this
 // block keeps the per-namespace assignment, with the handshake each check
-// rides on.
+// rides on. A namespace whose server serves through the request gate
+// (`gate`) has no version constant: sessiond_labels.
 //
 //   Handshake-checked at first contact (`data[0]` unless noted):
 //     FS_LABELS_VERSION     — fs_labels::FS_MOUNT             (vfsd ↔ fatfs)
@@ -76,8 +77,6 @@ use syscall_abi::{
 //     MEMMGR_LABELS_VERSION — memmgr_labels::REGISTER_PROCESS   (procmgr ↔ memmgr)
 //     SVCMGR_LABELS_VERSION — every svcmgr handover endowment `CAPS` round,
 //                             in `data[1]` after the round kind (init ↔ svcmgr)
-//     SESSIOND_LABELS_VERSION — sessiond_labels::REGISTER_INTERFACE, in
-//                             `data[1]` (interface ↔ sessiond)
 //
 //   Checked on every request (`data[0]`):
 //     DEVMGR_LABELS_VERSION     — every devmgr_labels request
@@ -196,9 +195,6 @@ pub mod svcmgr_labels;
 pub const STOP_LABELS_VERSION: u32 = 2;
 pub mod stop_labels;
 
-/// Wire-protocol version of [`sessiond_labels`]; bumped as the block comment
-/// above the label modules describes, which also lists its runtime check, if any.
-pub const SESSIOND_LABELS_VERSION: u32 = 2;
 pub mod sessiond_labels;
 
 /// Wire-protocol version of [`crashd_labels`]; bumped as the block comment
@@ -333,6 +329,8 @@ pub const STREAM_LABELS_VERSION: u32 = 5;
 pub mod stream_labels;
 
 pub mod badge;
+
+pub mod gate;
 
 pub mod swapd_labels;
 

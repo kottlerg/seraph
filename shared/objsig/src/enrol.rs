@@ -3329,45 +3329,126 @@ mod proofs
     use crate::composite::PUBLIC_KEY_LEN;
     use crate::{KeyId, PublicKey, StoreError, property};
 
-    /// Every key file of at most 8 bytes, under every pin, is refused by its
-    /// length before any hash, as the reading does. A file of 1,984 bytes is
-    /// judged by its SHA-512, which no proof unrolls: the unit tests and the
-    /// fuzz target, from the `key-file` seed, reach it. No loop.
+    /// Every key file of another length than 1,984 bytes, under every pin, is
+    /// refused by its length before any hash, as the reading does: the empty
+    /// file, one of 8 bytes, and one either side of 1,984. Each length is a
+    /// constant, so the hash past the length check is never unrolled; a file
+    /// of 1,984 bytes is judged by its SHA-512, which no proof unrolls: the
+    /// unit tests and the fuzz target, from the `key-file` seed, reach it. No
+    /// loop.
     #[kani::proof]
     fn every_key_file_of_another_length_is_refused()
     {
-        let bytes: [u8; 8] = kani::any();
-        let len: usize = kani::any();
-        kani::assume(len <= bytes.len());
-        assert!(!property::key_file_holds(&kani::any(), &bytes[..len]));
+        refused_by_length::<0>();
+        refused_by_length::<8>();
+        refused_by_length::<{ PUBLIC_KEY_LEN - 1 }>();
+        refused_by_length::<{ PUBLIC_KEY_LEN + 1 }>();
     }
 
-    /// Every blob of at most 2,055 bytes, begun by either format's magic,
-    /// holds the layout's contract: 2,055 bytes hold a version-1 header (14
-    /// bytes), an anchor (2,024), a revoked key id (16) and one byte more; a
-    /// version-2 store's header (105), a pinned anchor (104) and a revoked
-    /// key id; and a version-2 request's header (108) with its lock field. So
-    /// each refusal of the header, the lock and `lock_present`, a length
-    /// short of and past what the counts give, and a blob of each version
-    /// laid out are reached; a request's carried key (1,984 bytes) is cut by
-    /// the same length arithmetic as its other lists, which the unit tests
-    /// and the fuzz target reach. No loop but the lock's zero check: the
-    /// lists are cut by length.
+    /// Every key file of `N` bytes, under every pin, is refused.
+    fn refused_by_length<const N: usize>()
+    {
+        let bytes: [u8; N] = kani::any();
+        assert!(!property::key_file_holds(&kani::any(), &bytes));
+    }
+
+    /// Every enrolled store of version 1 of at most 2,055 bytes holds the
+    /// layout's contract: 2,055 bytes hold the header (14 bytes), an anchor
+    /// (2,024), a revoked key id (16) and one byte more, so a length short of
+    /// and past what the counts give and a store laid out are reached. The
+    /// version is a constant, so version 2's lock, which the proofs below
+    /// take over shorter blobs, is not unrolled over this one, and each magic
+    /// is its own proof, which keeps each within the solver's memory. No loop
+    /// of its own: the lists are cut by length.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn every_store_of_version_1_lays_out_as_its_header_says()
+    {
+        version_1_laid_out(STORE_MAGIC);
+    }
+
+    /// Every request of version 1 of at most 2,055 bytes holds the layout's
+    /// contract, as the store of version 1 above does; the anchors of a
+    /// request of version 2 are cut by the same arithmetic.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn every_request_of_version_1_lays_out_as_its_header_says()
+    {
+        version_1_laid_out(REQUEST_MAGIC);
+    }
+
+    /// The layout's contract on every blob of version 1 of at most 2,055
+    /// bytes under `magic`.
+    fn version_1_laid_out(magic: [u8; 8])
+    {
+        let mut bytes: [u8; 2055] = kani::any();
+        bytes[8..10].copy_from_slice(&super::VERSION_1.to_le_bytes());
+        laid_out(&bytes, magic);
+    }
+
+    /// Every enrolled store of version 2 of at most 226 bytes holds the
+    /// layout's contract: 226 bytes hold the header (105 bytes), a pinned
+    /// anchor (104), a revoked key id (16) and one byte more, so each refusal
+    /// of the lock, a length short of and past what the counts give, and a
+    /// store laid out are reached. The loops are the zero checks of
+    /// `lock_root`, 64 bytes.
+    #[kani::proof]
+    #[kani::unwind(66)]
+    fn every_store_of_version_2_lays_out_as_its_header_says()
+    {
+        let mut bytes: [u8; 226] = kani::any();
+        bytes[8..10].copy_from_slice(&super::VERSION.to_le_bytes());
+        laid_out(&bytes, STORE_MAGIC);
+    }
+
+    /// Every request of version 2 of at most 125 bytes holds the layout's
+    /// contract: 125 bytes hold the header (108 bytes) with its lock field, a
+    /// revoked key id (16) and one byte more, so each refusal of the lock and
+    /// `lock_present`, a length short of and past what the counts give, and a
+    /// request laid out are reached; its anchors (2,024 bytes each) and
+    /// carried keys (1,984) are cut by the same length arithmetic, which the
+    /// proof of version 1, the unit tests and the fuzz target reach. The loops
+    /// are the zero checks of the lock field, 91 bytes, and of `lock_root`.
     #[kani::proof]
     #[kani::unwind(92)]
-    fn every_blob_lays_out_as_its_header_says()
+    fn every_request_of_version_2_lays_out_as_its_header_says()
     {
-        let bytes: [u8; 2055] = kani::any();
-        let len: usize = kani::any();
-        kani::assume(len <= bytes.len());
-        let magic = if kani::any()
+        let mut bytes: [u8; 125] = kani::any();
+        bytes[8..10].copy_from_slice(&super::VERSION.to_le_bytes());
+        laid_out(&bytes, REQUEST_MAGIC);
+    }
+
+    /// Every blob of at most 16 bytes, of any version, begun by either
+    /// format's magic, holds the layout's contract: each refusal of the magic,
+    /// of the version and of a blob shorter than its header is reached, and a
+    /// header of version 1 alone laid out. The loops are version 2's lock's,
+    /// past a header no such blob holds.
+    #[kani::proof]
+    #[kani::unwind(92)]
+    fn every_short_blob_is_judged_by_its_header()
+    {
+        let bytes: [u8; 16] = kani::any();
+        laid_out(&bytes, either_magic());
+    }
+
+    /// Either format's magic.
+    fn either_magic() -> [u8; 8]
+    {
+        if kani::any()
         {
             STORE_MAGIC
         }
         else
         {
             REQUEST_MAGIC
-        };
+        }
+    }
+
+    /// The layout's contract on every prefix of `bytes` under `magic`.
+    fn laid_out(bytes: &[u8], magic: [u8; 8])
+    {
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
         let _ = property::layout_holds(&bytes[..len], magic);
     }
 

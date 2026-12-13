@@ -166,13 +166,13 @@ pub fn case(case: TestCase) -> Case
             run: pstore_logd::run,
         },
         // The kernel, bundle, bundle-added, bundle-mixed, policy-missing,
-        // revoked, rootfs, configuration, policy-key and index boots.
+        // revoked, rootfs, configuration, policy-key, index and chain boots.
         TestCase::Signing => Case {
-            arches: &[(Arch::X86_64, 10), (Arch::Riscv64, 10)],
+            arches: &[(Arch::X86_64, 11), (Arch::Riscv64, 11)],
             bundle: Harness::Init,
             cell: Cell::Ci(Tester::Usertest),
             options: &[CaseOption::Release],
-            weight: Some(110),
+            weight: Some(125),
             run: signing::run,
         },
         // The boot with no IOMMU, refused, then the boot behind one.

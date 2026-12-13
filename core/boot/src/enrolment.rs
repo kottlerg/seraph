@@ -64,10 +64,26 @@ pub const CONFIRM_SECONDS: u64 = 60;
 /// The answer that confirms a request, typed and followed by Enter.
 pub const CONFIRMATION: &[u8] = b"yes";
 
-/// The longest request file the bootloader reads, 64 KiB: a request the
+/// The longest request file the bootloader reads, 128 KiB: a request the
 /// bound admits, with a trailer of the most records a signed object holds,
-/// fits many times over.
-pub const REQUEST_MAX_LEN: usize = 64 * 1024;
+/// each of two version-3 certificates and the longest name, fits
+/// ([`LONGEST_REQUEST`]).
+pub const REQUEST_MAX_LEN: usize = 128 * 1024;
+
+/// The longest file of a trust request the enrolled store's bound admits, at
+/// most `MAX_STORE_LEN` bytes of header, anchors and key ids, signed with
+/// `MAX_RECORDS` records, each of the longest attributes and two
+/// certificates of the longest version: about 123 KiB.
+const LONGEST_REQUEST: usize = objsig::enrol::MAX_STORE_LEN
+    + objsig::trailer::MAX_RECORDS as usize
+        * (objsig::trailer::RECORD_HEADER_LEN
+            + objsig::attrs::FIXED_LEN
+            + objsig::NAME_MAX
+            + objsig::trailer::MAX_CERTIFICATES * objsig::cert::MAX_LEN
+            + objsig::trailer::SIGNATURE_LEN)
+    + objsig::trailer::FOOTER_LEN;
+
+const _: () = assert!(LONGEST_REQUEST <= REQUEST_MAX_LEN);
 
 /// How the enrolled store variable is malformed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

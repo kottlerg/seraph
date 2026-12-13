@@ -18,7 +18,7 @@ use std::vec;
 use std::vec::Vec;
 
 use crate::attrs::Attributes;
-use crate::cert::{self, CertificateBody};
+use crate::cert::{self, CertificateBody, Version};
 use crate::composite::{self, SEED_LEN};
 use crate::store::{AnchorSpec, TrustStore};
 use crate::trailer::{RecordSpec, encode_trailer, trailer_len};
@@ -61,13 +61,15 @@ impl Key
 }
 
 /// The fixed test keys: the trusted root, a signing key, a root no store
-/// trusts, and a second trusted root.
+/// trusts, a second trusted root, and an intermediate the root certifies to
+/// certify the signing key.
 pub(crate) struct Keys
 {
     pub(crate) root: Key,
     pub(crate) signer: Key,
     pub(crate) stranger: Key,
     pub(crate) second_root: Key,
+    pub(crate) intermediate: Key,
 }
 
 pub(crate) fn keys() -> &'static Keys
@@ -78,13 +80,22 @@ pub(crate) fn keys() -> &'static Keys
         signer: Key::from_seed([2; SEED_LEN]),
         stranger: Key::from_seed([3; SEED_LEN]),
         second_root: Key::from_seed([4; SEED_LEN]),
+        intermediate: Key::from_seed([5; SEED_LEN]),
     })
 }
 
-/// A root's usage: every role, and `CERTIFY`.
+/// The usage of a root that certifies: every role, and `CERTIFY`. It signs
+/// no record itself.
 pub(crate) const ROOT: Usage = Usage {
     roles: RoleSet::ALL,
     certify: true,
+};
+
+/// The usage of a root that signs records directly: every role, without
+/// `CERTIFY`.
+pub(crate) const SIGNING_ROOT: Usage = Usage {
+    roles: RoleSet::ALL,
+    certify: false,
 };
 
 /// A store of `anchors` (sorted here) and `revoked` (sorted here).
@@ -107,20 +118,55 @@ pub(crate) fn store(floor: u32, anchors: &[(&Key, Usage)], revoked: &[KeyId]) ->
     out
 }
 
-/// The encoded certificate `issuer` issues to `subject`, leaked.
+/// The version-2 certificate body naming `issuer_key_id` as the issuer of
+/// `subject`, of `usage`, at security versions `min` to `max`, with no
+/// prefix.
+pub(crate) fn body(
+    issuer_key_id: KeyId,
+    subject: &'static Key,
+    usage: Usage,
+    min: u32,
+    max: u32,
+) -> CertificateBody<'static>
+{
+    CertificateBody {
+        version: Version::V2,
+        subject_key: &subject.public,
+        issuer_key_id,
+        serial: 7,
+        usage,
+        min_security_version: min,
+        max_security_version: max,
+        prefix: b"",
+    }
+}
+
+/// The certificate of `body` with `issuer`'s signature, leaked.
+pub(crate) fn issue(issuer: &Key, body: &CertificateBody<'_>) -> &'static [u8]
+{
+    let mut signed = vec![0u8; cert::MAX_LEN];
+    let len = body.encode_signed(&mut signed).unwrap();
+    let mut out = vec![0u8; cert::MAX_LEN];
+    let len = body.encode(issuer.sign(&signed[..len]), &mut out).unwrap();
+    out.truncate(len);
+    out.leak()
+}
+
+/// The encoded certificate `issuer` issues to the signing key `subject`,
+/// leaked.
 pub(crate) fn certify(
     issuer: &Key,
     subject: &'static Key,
     roles: RoleSet,
     min: u32,
     max: u32,
-) -> &'static [u8; cert::LEN]
+) -> &'static [u8]
 {
     certify_as(issuer, issuer.id(), subject, roles, min, max)
 }
 
-/// The encoded certificate `issuer` signs for `subject` naming
-/// `issuer_key_id` as its issuer, leaked.
+/// The encoded certificate `issuer` signs for the signing key `subject`
+/// naming `issuer_key_id` as its issuer, leaked.
 pub(crate) fn certify_as(
     issuer: &Key,
     issuer_key_id: KeyId,
@@ -128,24 +174,20 @@ pub(crate) fn certify_as(
     roles: RoleSet,
     min: u32,
     max: u32,
-) -> &'static [u8; cert::LEN]
+) -> &'static [u8]
 {
-    let body = CertificateBody {
-        subject_key: &subject.public,
-        issuer_key_id,
-        serial: 7,
-        usage: Usage {
-            roles,
-            certify: false,
-        },
-        min_security_version: min,
-        max_security_version: max,
+    let usage = Usage {
+        roles,
+        certify: false,
     };
-    let mut signed = Box::new([0u8; cert::SIGNED_LEN]);
-    body.encode_signed(&mut signed).unwrap();
-    let mut out = Box::new([0u8; cert::LEN]);
-    body.encode(issuer.sign(&signed[..]), &mut out).unwrap();
-    Box::leak(out)
+    issue(issuer, &body(issuer_key_id, subject, usage, min, max))
+}
+
+/// The encoded certificates `links`, back to back as a record carries a
+/// chain, leaked.
+pub(crate) fn chain(links: &[&[u8]]) -> &'static [u8]
+{
+    links.concat().leak()
 }
 
 /// The attributes of `body` with the set of `roles`, named `name`, for
@@ -167,10 +209,11 @@ pub(crate) fn attrs<'n>(
     }
 }
 
-/// A record of `attrs` signed by `key`, with `certificate`.
+/// A record of `attrs` signed by `key`, with the encoded `certificates` of
+/// its chain (empty when `key` is an anchor).
 pub(crate) fn record<'n>(
     key: &Key,
-    certificate: Option<&'static [u8; cert::LEN]>,
+    certificates: &'static [u8],
     attrs: Attributes<'n>,
 ) -> RecordSpec<'n>
 {
@@ -179,7 +222,7 @@ pub(crate) fn record<'n>(
     RecordSpec {
         signer_key_id: key.id(),
         attrs,
-        certificate,
+        certificates,
         signature: key.sign(&signed),
     }
 }

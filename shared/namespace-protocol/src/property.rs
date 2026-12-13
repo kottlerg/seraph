@@ -8,16 +8,19 @@
 //! `namespace-protocol` (`xtask/fuzz/targets`) drives, the replay test of the
 //! checked-in inputs under `fuzz/namespace-protocol/` runs on every
 //! `cargo xtask test`, and the proofs of `badge.rs`, `gate.rs`, `name.rs`,
-//! `lib.rs` and `client.rs` check on every input up to their bounds
+//! `lib.rs`, `client.rs` and `forward.rs` check on every input up to their bounds
 //! (docs/testing.md § Fuzzing, § Bounded verification).
 //!
 //! A server decodes a client's request: the label and the kernel-delivered
-//! badge through [`gate`] and [`gate_open`], an `NS_LOOKUP`'s rights word
-//! through [`compose_forward_lookup_rights`] when it forwards the lookup, and
-//! its path through `lookup_path`, which checks each component with
-//! [`validate_name`]. A client decodes a server's `NS_LOOKUP` reply through
-//! [`PathWalk::advance`]. Each check states the contract from `README.md`
-//! (§ Badge shape, § `NS_LOOKUP`, § Names, § Rights) by its own reading of
+//! badge through [`gate`] and [`gate_open`], an `NS_FORWARD`'s rights word
+//! through [`forward_start`], the rights word of a request it relays through
+//! [`relay_rights_word`], and its path through `lookup_path`, which checks
+//! each component with [`validate_name`]. A client decodes a server's
+//! `NS_LOOKUP` reply through [`PathWalk::advance`], and a server that
+//! forwarded a walk the reply to its `NS_FORWARD` through the forwarded
+//! walk's composition. Each check states the contract from `README.md`
+//! (§ Badge shape, § `NS_LOOKUP`, § `NS_FORWARD`, § Forwarded entries, § Names,
+//! § Rights) by its own reading of
 //! the bits and bytes, never through the code it checks, save that a check
 //! of a walk runs the walk's step, which a check of its own holds to its
 //! contract.
@@ -30,7 +33,8 @@ use crate::badge::{
     session_id, unpack,
 };
 use crate::client::{PathWalk, StepError, consumed_in_range};
-use crate::gate::{GateError, compose_forward_lookup_rights, gate, gate_open};
+use crate::forward::{ForwardStart, ForwardedWalk, forward_start, relay_rights_word};
+use crate::gate::{GateError, gate, gate_open};
 use crate::name::{NameError, NameScan, name_char, validate_name};
 use crate::rights::{self, NamespaceRights};
 use crate::{
@@ -81,7 +85,8 @@ pub fn namespace_protocol_holds(input: &[u8])
     )]
     let rights = label as u32;
     gate_holds(label, badge);
-    forward_rights_holds(badge, first);
+    forward_rights_holds(label, badge, first);
+    forward_reply_holds_on(first, badge, label, data.get(1..).unwrap_or_default());
     badge_holds(first, label, rights);
     let scan = NameScan {
         len: usize::try_from(label >> 1).unwrap_or(usize::MAX),
@@ -265,7 +270,7 @@ fn requirement(opcode: u64) -> Option<u32>
         FS_CLOSE, FS_CREATE, FS_MKDIR, FS_OPEN, FS_READ, FS_READ_MEMORY, FS_RELEASE_MEMORY,
         FS_REMOVE, FS_RENAME, FS_SESSION, FS_TRUNCATE, FS_WRITE, FS_WRITE_MEMORY,
     };
-    use ipc::ns_labels::{NS_LOOKUP, NS_READDIR, NS_STAT};
+    use ipc::ns_labels::{NS_FORWARD, NS_LOOKUP, NS_READDIR, NS_STAT};
     match opcode
     {
         NS_LOOKUP => Some(rights::LOOKUP),
@@ -274,7 +279,7 @@ fn requirement(opcode: u64) -> Option<u32>
         FS_READ | FS_READ_MEMORY => Some(rights::READ),
         FS_WRITE | FS_WRITE_MEMORY | FS_TRUNCATE => Some(rights::WRITE),
         FS_CREATE | FS_REMOVE | FS_MKDIR | FS_RENAME => Some(rights::MUTATE_DIR),
-        FS_RELEASE_MEMORY | FS_CLOSE | FS_OPEN | FS_SESSION => Some(0),
+        NS_FORWARD | FS_RELEASE_MEMORY | FS_CLOSE | FS_OPEN | FS_SESSION => Some(0),
         _ => None,
     }
 }
@@ -357,27 +362,197 @@ pub(crate) fn gate_holds(label: u64, badge: u64)
     assert_eq!(is_open_instance(badge), fields.open);
 }
 
-/// [`compose_forward_lookup_rights`] of `badge` and the rights word `word`
-/// is the badge's rights and the word's requested rights in common: the
-/// word's defined bits, or every defined bit for the `0xFFFF` sentinel
-/// (README § `NS_LOOKUP`). So a forwarded lookup asks for no right the
-/// badge lacks.
-pub(crate) fn forward_rights_holds(badge: u64, word: u64)
+/// The `NS_FORWARD` rights word keeps its contract (README § `NS_FORWARD`)
+/// for a request `label` received on a cap of `badge` with `data[0]` `word`.
+///
+/// [`relay_rights_word`] relays an `NS_LOOKUP` with the badge's rights as
+/// the bound and the request's rights as the requested rights (every defined
+/// bit for the `0xFFFF` sentinel), an `NS_FORWARD` with its bound narrowed
+/// to the badge's rights, and refuses any other label and a word that sets a
+/// reserved bit. [`forward_start`] refuses a reserved bit, then mints the
+/// addressed node at the badge's rights within the bound and the request
+/// when the label carries no path, refusing them empty, and otherwise walks
+/// with the badge's rights within the bound, refusing them without
+/// `LOOKUP`. So a forward never acts with, or asks for, a right the badge
+/// lacks.
+pub(crate) fn forward_rights_holds(label: u64, badge: u64, word: u64)
 {
-    let requested = if word == 0xFFFF
+    use ipc::ns_labels::{NS_FORWARD, NS_LOOKUP};
+    let held = u64::from(BadgeFields::of(badge).rights);
+    // Bits 24..32 and 56..64 carry neither mask.
+    let reserved = word & 0xFF00_0000_FF00_0000 != 0;
+    let requested = word & DEFINED_RIGHTS;
+    let bound = (word >> 32) & DEFINED_RIGHTS;
+    let relayed = match label & 0xFFFF
     {
-        DEFINED_RIGHTS
+        NS_LOOKUP =>
+        {
+            let asked = if word == 0xFFFF
+            {
+                DEFINED_RIGHTS
+            }
+            else
+            {
+                word & DEFINED_RIGHTS
+            };
+            Ok(asked | (held << 32))
+        }
+        NS_FORWARD if !reserved => Ok(requested | ((held & bound) << 32)),
+        _ => Err(NsError::NotSupported),
+    };
+    assert_eq!(
+        relay_rights_word(label, badge, word),
+        relayed,
+        "a relay asked for, or acted with, other rights than the caller's"
+    );
+    let acting = held & bound;
+    let path_len = (label >> 16) & 0xFFFF;
+    let to_raw = |r: NamespaceRights| u64::from(r.raw());
+    let started = forward_start(label, badge, word).map(|start| match start
+    {
+        ForwardStart::Node(minted) => (true, to_raw(minted), 0),
+        ForwardStart::Walk { acting, requested } => (false, to_raw(acting), to_raw(requested)),
+    });
+    let expected = if reserved
+    {
+        Err(NsError::NotSupported)
+    }
+    else if path_len == 0
+    {
+        if acting & requested == 0
+        {
+            Err(NsError::PermissionDenied)
+        }
+        else
+        {
+            Ok((true, acting & requested, 0))
+        }
+    }
+    else if acting & u64::from(rights::LOOKUP) == 0
+    {
+        Err(NsError::PermissionDenied)
     }
     else
     {
-        word & DEFINED_RIGHTS
+        Ok((false, acting, requested))
     };
-    let held = u64::from(BadgeFields::of(badge).rights);
     assert_eq!(
-        u64::from(compose_forward_lookup_rights(badge, word)),
-        held & requested,
-        "a forwarded lookup asked for other rights than the caller's request within its badge"
+        started, expected,
+        "an NS_FORWARD started with other rights than its badge's within its word's masks"
     );
+}
+
+/// The reply a forwarded walk gives for the upstream reply `upstream` keeps
+/// its contract (README § Forwarded entries), for a walk that consumed
+/// `skip` components here, at least 1, and forwarded `carried`, from an
+/// entry of kind `kind` and size hint `size_hint`.
+///
+/// A success (label 0) with exactly one cap passes the cap on: with the
+/// entry's kind and size hint and consumed `skip` when nothing was carried
+/// and the upstream consumed 0; with the upstream's kind (0 or 1), size hint,
+/// and `skip` plus its consumed count when that is 1 to `carried`. An error
+/// (an `NsError` label) with no cap passes the error on: at component
+/// `skip - 1` when nothing was carried and its index is 0, at `skip` plus
+/// its index when that is below `carried`. Anything else is `IoError` at
+/// component `skip - 1`, with no cap.
+pub(crate) fn forward_reply_holds(
+    skip: u64,
+    carried: u64,
+    kind: NodeKind,
+    size_hint: u64,
+    upstream: &IpcMessage,
+)
+{
+    let walk = ForwardedWalk::of_parts(skip, carried, kind, size_hint);
+    let got = walk.composed(upstream);
+    let (w0, w1, w2) = (upstream.word(0), upstream.word(1), upstream.word(2));
+    let caps = upstream.caps();
+    // Tuples, not arrays, so the comparison is word by word: an array's is a
+    // memcmp, a loop over its bytes for a proof to unwind.
+    let at = |label: u64, index: u64| (label, (index, 0, 0), 1, None);
+    let malformed = at(NsError::IoError.as_label(), skip.saturating_sub(1));
+    let expected = match (upstream.label, caps)
+    {
+        (0, &[cap]) if carried == 0 && w2 == 0 => (0, (kind as u64, size_hint, skip), 3, Some(cap)),
+        (0, &[cap]) if carried != 0 && (1..=carried).contains(&w2) && w0 <= 1 =>
+        {
+            (0, (w0, w1, skip.saturating_add(w2)), 3, Some(cap))
+        }
+        (1..=12, &[]) if carried == 0 && w0 == 0 => at(upstream.label, skip.saturating_sub(1)),
+        (1..=12, &[]) if carried != 0 && w0 < carried =>
+        {
+            at(upstream.label, skip.saturating_add(w0))
+        }
+        _ => malformed,
+    };
+    let words = if got.word_count() == 1
+    {
+        (got.word(0), 0, 0)
+    }
+    else
+    {
+        (got.word(0), got.word(1), got.word(2))
+    };
+    assert_eq!(
+        (
+            got.label,
+            words,
+            got.word_count(),
+            got.caps().first().copied()
+        ),
+        expected,
+        "a forwarded walk's reply was composed against the contract"
+    );
+    assert!(
+        got.caps().len() <= 1,
+        "a forwarded walk's reply carried more than one cap"
+    );
+}
+
+/// [`forward_reply_holds`] on a walk and an upstream reply read from fuzz
+/// words: `shape` gives the walk's `skip` (bits 0..16), `carried` (bits
+/// 16..32) and entry kind (bit 32), and the upstream's cap count (bits
+/// 33..35, at most 3); `cap` is each cap's handle, `label` the upstream's
+/// label, and `data` its words 0..3 then the entry's size hint.
+pub(crate) fn forward_reply_holds_on(shape: u64, cap: u64, label: u64, data: &[u64])
+{
+    let max = u64::try_from(MAX_LOOKUP_PATH_LEN).unwrap_or(u64::MAX);
+    let skip = (shape & 0xFFFF)
+        .checked_rem(max)
+        .unwrap_or(0)
+        .saturating_add(1);
+    let carried = ((shape >> 16) & 0xFFFF)
+        .checked_rem(max.saturating_add(1))
+        .unwrap_or(0);
+    let kind = if (shape >> 32) & 1 == 0
+    {
+        NodeKind::File
+    }
+    else
+    {
+        NodeKind::Dir
+    };
+    let caps = ((shape >> 33) & 3).min(3);
+    let size_hint = data.get(3).copied().unwrap_or(0);
+    forward_reply_holds(
+        skip,
+        carried,
+        kind,
+        size_hint,
+        &upstream_of(label, data, cap, caps),
+    );
+}
+
+/// An upstream reply of `label`, the first three words of `data`, and
+/// `caps` caps of handle `cap`.
+fn upstream_of(label: u64, data: &[u64], cap: u64, caps: u64) -> IpcMessage
+{
+    let mut upstream = IpcMessage::builder(label).words(0, data.get(..3).unwrap_or(data));
+    for _ in 0..caps
+    {
+        upstream = upstream.cap(cap);
+    }
+    upstream.build()
 }
 
 /// The badge encoders keep their contract with the decoders (their docs,

@@ -266,7 +266,7 @@ The directory holds:
 | File | Content |
 |---|---|
 | `signer.seed` | The signing key's 64-byte secret, its Ed25519 seed and its ML-DSA-65 seed ([docs/signing.md](../docs/signing.md) § Composite Signature; mode `0600`, the directory `0700`); absent when an external signer holds the key |
-| `signer.cert` | The signing key's 5,409-byte certificate, or, for a key that is itself a root, `signer.pub`, its 1,984-byte composite public key |
+| `signer.cert` | The signing key's 5,409-byte certificate, or, for a key that is itself a root, `signer.pub`, its 1,984-byte composite public key; such a root signs only as an anchor of the build's trust store without `CERTIFY`, and an identity without a certificate whose key is an anchor holding `CERTIFY` is refused, since a root that certifies signs no record ([docs/signing.md](../docs/signing.md) § Certificate Format, Chains) |
 | `trust.store` | The trust store of the anchors the identity contributes |
 
 The build writes the trust store it signs under to `target/xtask/signing/trust-store`, before
@@ -275,7 +275,7 @@ bootloader embeds.
 
 | Variable | Default | Description |
 |---|---|---|
-| `SERAPH_SIGNING_DIR` | `seraph/signing/ed25519-ml-dsa-65-roles-1-9` in `XDG_DATA_HOME`, else in `$HOME/.local/share`, else in `LOCALAPPDATA` | The signing identity's directory; one that holds an identity of the earlier Ed25519 format is refused, and so is a signing key the build's trust store does not trust for every role, the error naming the roles it lacks. CI sets it to `$RUNNER_TEMP/seraph-signing`, so each job that builds signs with keys it generates, which `build-test.yml`'s build job ships to the cells of its run ([docs/build-system.md](../docs/build-system.md#continuous-integration) § Continuous Integration) |
+| `SERAPH_SIGNING_DIR` | `seraph/signing/ed25519-ml-dsa-65-roles-1-9` in `XDG_DATA_HOME`, else in `$HOME/.local/share`, else in `LOCALAPPDATA` | The signing identity's directory; one that holds an identity of the earlier Ed25519 format is refused, and so is a signing key the build's trust store does not trust for every role, the error naming the roles it lacks, and an identity without a certificate whose key is an anchor of that store holding `CERTIFY`. CI sets it to `$RUNNER_TEMP/seraph-signing`, so each job that builds signs with keys it generates, which `build-test.yml`'s build job ships to the cells of its run ([docs/build-system.md](../docs/build-system.md#continuous-integration) § Continuous Integration) |
 | `SERAPH_SIGNER` | (none) | An external signer program, which signs in place of `signer.seed`: it reads the encoded signed attributes on its standard input and writes the 3,373-byte composite signature to its standard output. The identity directory MUST already hold the certificate (or public key) and store |
 | `SERAPH_TRUST_STORE` | (none) | A deployer's trust store file, combined with the identity's |
 | `SERAPH_SECURE_BOOT_KEY` | (none) | The PEM private key of the db key `build` Authenticode-signs the installed bootloader, `/system/kernel/boot.efi`, with (`sbsign`, then `sbverify` against the certificate), so a firmware that enrols its certificate in db boots it under UEFI Secure Boot ([docs/signing.md](../docs/signing.md) § Secure Boot). Set together with `SERAPH_SECURE_BOOT_CERT`; with neither set the bootloader is not signed, and one alone is refused |
@@ -923,7 +923,7 @@ options it takes:
 | `pstore-logd` | x86_64 (3), riscv64 (3) | init | usertest | none |
 | `shutdown` | x86_64 (11), riscv64 (10) | init | usertest | `--cause` |
 | `debug-port` | x86_64 (2), riscv64 (2) | init | host run | `--port`, `--gdb` |
-| `signing` | x86_64 (10), riscv64 (10) | init | usertest | `--release` |
+| `signing` | x86_64 (11), riscv64 (11) | init | usertest | `--release` |
 | `dma-confinement` | x86_64 (2), riscv64 (2) | init | usertest | none |
 | `rollback` | x86_64 (3), riscv64 (3) | init | usertest | `--release` |
 | `enrolment` | x86_64 (6), riscv64 (6) | init | usertest | none |
@@ -936,16 +936,16 @@ options it takes:
 Before a case runs, `test` checks that the case runs on the architecture, that the sysroot was built
 for it, and that the recorded harness is the case's bundle (`ktest` for `kaslr`, `pstore` and `cet`,
 `init` for every other), and when it is not, names the `cargo xtask mkdisk --arch A --harness X`
-that records it. A case is a pure runner: it builds nothing but the `signing` case's revoking and
-role-scoped bootloaders and the `rollback` case's raising one, boots the sysroot as the last pack
-left it but for a staged trust request, which the runner sets aside (above), stages and removes only
-what it needs itself, and leaves the images in the layout it found them in; the sections below state
-each one's staging. A new host-driven QEMU test is a case, added to the registry and to `TestCase`
-in `src/cli.rs`, not a command; `cargo xtask lint-docs` fails until the table above, a section of
-its own below, a heading of [docs/testing.md](../docs/testing.md#gating) § Gating, and the cell
-table of its § Coverage tiers state it (its `md-test-cells` rule, [§ `cargo xtask
-lint-docs`](#cargo-xtask-lint-docs)). See [docs/testing.md](../docs/testing.md) for the harness
-model.
+that records it. A case is a pure runner: it builds nothing but the `signing` case's revoking,
+role-scoped and chain bootloaders and the `rollback` case's raising one, boots the sysroot as the
+last pack left it but for a staged trust request, which the runner sets aside (above), stages and
+removes only what it needs itself, and leaves the images in the layout it found them in; the
+sections below state each one's staging. A new host-driven QEMU test is a case, added to the
+registry and to `TestCase` in `src/cli.rs`, not a command; `cargo xtask lint-docs` fails until the
+table above, a section of its own below, a heading of [docs/testing.md](../docs/testing.md#gating)
+§ Gating, and the cell table of its § Coverage tiers state it (its `md-test-cells` rule, [§ `cargo
+xtask lint-docs`](#cargo-xtask-lint-docs)). See [docs/testing.md](../docs/testing.md) for the
+harness model.
 
 Every unix socket a case (or `capture-acpi`) has QEMU or `swtpm` serve, a QMP socket or QEMU's
 gdbstub, is in a directory of its own, `seraph-sock-<pid>-<n>` under the host's temporary directory
@@ -1402,7 +1402,7 @@ Check that every signature verifier refuses an object that does not verify, with
 owes, on either arch ([docs/signing.md](../docs/signing.md) § Which Stage Verifies What). The
 case packs the disk images once with the default-init bundle, so the sysroot is signed and the
 ESP holds that bundle, composed from the installed files; writes each boot's objects into
-`target/xtask/test/signing/<arch>/` from the signed ones; and boots the current sysroot ten
+`target/xtask/test/signing/<arch>/` from the signed ones; and boots the current sysroot eleven
 times, each from images packed with the default-init bundle and those objects in place of the
 ESP's or the sysroot's files (`disk::create_disk_image_substituting`):
 
@@ -1418,22 +1418,26 @@ ESP's or the sysroot's files (`disk::create_disk_image_substituting`):
 | `configuration` | a bootloader built under the build's trust store with two more anchors, one trusted for every role but configuration and one for configuration alone; in `/system/config/svcmgr/services/`, `timed.svc` with a body byte flipped, `pwrmgr.svc` unsigned, `crashd.svc` signed by the first anchor's key, `oomd.svc` signed by the second's, which signs `/system/services/oomd` as a service too, `entropyd.svc` validly signed over a body other than the one the index holds, and an index, validly signed, that names a `removed.svc` the directory lacks and omits the `swapd.svc` it holds; `/system/config/devmgr/classes/rtc.class` with a body byte flipped | procmgr's `signature verification refused: <path>: <refusal>` for `timed.svc` (`Failed(BodyHash)`), `pwrmgr.svc` (`Parse(Magic)`), `crashd.svc` (`Failed(KeyUsage)`) and `rtc.class` (`Failed(BodyHash)`), each followed by svcmgr's `<path>: named by the index, not read, err=InvalidData`; procmgr's refusal of `/system/services/oomd` (`Failed(KeyUsage)`) and svcmgr's `create: "/system/services/oomd" refused: its signature did not verify`; svcmgr's `/system/config/svcmgr/services/entropyd.svc: body does not match the signed index`, followed by its `named by the index, not read, err=InvalidData`; `/system/config/svcmgr/services/removed.svc: named by the index, not read, err=NotFound`; `/system/config/svcmgr/services/swapd.svc: not named by the index`; and `terminal: READY for injection` |
 | `policy-key` | the `configuration` boot's bootloader; the bundle with its `/system/config/boot/policy.conf` entry signed in the configuration role by the key that bootloader's store trusts for every role but configuration | `SERAPH BOOT FATAL: signature verification refused: /system/config/boot/policy.conf: Failed(KeyUsage)` |
 | `index` | the indexes of `/system/config/svcmgr/services/`, `/system/config/devmgr/classes/` and `/system/services/drivers/` each with a body byte flipped | procmgr's `signature verification refused: <index path>: Failed(BodyHash)` for each, svcmgr's `<index path> not read, err=InvalidData` for its two, devmgr's `/system/services/drivers/index not read, err=InvalidData`, and `registered without definition: ` |
+| `chain` | both ESP copies of the bootloader, built under the build's trust store with a chain root added, an anchor of every role that may certify, and one of two intermediates it certifies revoked; the kernel and `/system/services/terminal` each with one record alone, of a signing key the root certifies through the other intermediate, a chain of a version-3 and a version-2 certificate; `/system/services/timed` signed through the revoked intermediate, `/system/services/pwrmgr` by the root with no certificate, `/system/services/crashd` by the intermediate under its own certificate, which holds `CERTIFY`, `/system/services/oomd` under a certificate a key other than the intermediate issued, and `/system/services/swapd` under a certificate with the prefix `org.example` | procmgr's `signature verification refused: <path>: <refusal>` (`Failed(Revoked)`, `Failed(SignerCertifies)`, `Parse(CertificateCertify)`, `Failed(IssuerMismatch)`, `Failed(Prefix)`) and svcmgr's `create: "<path>" refused: its signature did not verify` for each of the five, and `terminal: READY for injection` |
 
-The untrusted key is a local identity generated for the run in a directory under the host's
-temporary directory, outside the work tree, and removed again. A boot passes once every owed line
-has appeared, in any order; it fails at once on another refusal line or a fatal marker (`KERNEL
-EXCEPTION`, `FATAL:`, a panic, the watchdog, the entropy self-test), and fails at its deadline,
-three minutes for a boot the bootloader ends and six for `rootfs`, naming the lines still missing. A
-staged test harness's own verdict is not judged. The host kills QEMU. Every boot's serial log is
-saved as `target/xtask/test/signing/<arch>/<boot>.log`, and the case reports every boot before it
-fails. The images are packed again from the sysroot in the layout they had, with the recorded
-harness's bundle, whatever the outcome; no boot changes a sysroot file, so a later pack cannot sign
-a tampered body.
+The `chain` boot's keys are drawn for the run and held only by the process, and its certificates
+written by `xtask/src/signing/chain.rs`, a writer no build uses; a record the encoder refuses to
+write, `/system/services/crashd`'s, is written with the intermediate's key certified without
+`CERTIFY` and its own certificate then put in that one's place. The untrusted key is a local
+identity generated for the run in a directory under the host's temporary directory, outside the work
+tree, and removed again. A boot passes once every owed line has appeared, in any order; it fails at
+once on another refusal line or a fatal marker (`KERNEL EXCEPTION`, `FATAL:`, a panic, the watchdog,
+the entropy self-test), and fails at its deadline, three minutes for a boot the bootloader ends and
+six for one that reaches the root filesystem, naming the lines still missing. A staged test
+harness's own verdict is not judged. The host kills QEMU. Every boot's serial log is saved as
+`target/xtask/test/signing/<arch>/<boot>.log`, and the case reports every boot before it fails. The
+images are packed again from the sysroot in the layout they had, with the recorded harness's bundle,
+whatever the outcome; no boot changes a sysroot file, so a later pack cannot sign a tampered body.
 
-The case compiles two bootloaders, the `revoked` boot's and the one the `configuration` and
-`policy-key` boots share, so the host admits each compile as a build and then each boot as one boot
-of `--cpus` vCPUs (§ Host launch rules). The compile reuses the bootloader's cargo output directory,
-so the next `cargo xtask build` compiles the bootloader again.
+The case compiles three bootloaders, the `revoked` boot's, the `chain` boot's and the one the
+`configuration` and `policy-key` boots share, so the host admits each compile as a build and then
+each boot as one boot of `--cpus` vCPUs (§ Host launch rules). The compile reuses the bootloader's
+cargo output directory, so the next `cargo xtask build` compiles the bootloader again.
 
 It requires a populated sysroot of the profile `--release` names:
 
@@ -1444,7 +1448,7 @@ cargo xtask test signing [--arch x86_64|riscv64] [--release] [--cpus N] [--mem M
 
 | Option | Default | Description |
 |---|---|---|
-| `--release` | `false` | Build the `revoked`, `configuration` and `policy-key` boots' bootloaders in release mode, as the sysroot's was built; a cell passes it on |
+| `--release` | `false` | Build the `revoked`, `configuration`, `policy-key` and `chain` boots' bootloaders in release mode, as the sysroot's was built; a cell passes it on |
 
 #### The `dma-confinement` case
 
@@ -3210,9 +3214,9 @@ themselves, from `src/host_lock.rs`, before they start: `build`, `clean`, `crypt
 cell (the unit tests) as builds (`CliCommand::build_host` in `src/cli.rs` names them); `run`,
 `capture-acpi`, `path-account trace` (but `--reuse`), and `test` with a case or a cell as boots,
 each boot admitted as above (the `shutdown` case admits once for its boots, which it runs one at a
-time). The `signing` case, which compiles its revoking and role-scoped bootloaders before it boots,
-and `path-account trace`, which compiles its plugin, are admitted as a build for each compile and
-then each boot as a boot. A cell's lanes (`test --cell T --lanes N`) start up to N cases side by
+time). The `signing` case, which compiles its revoking, role-scoped and chain bootloaders before it
+boots, and `path-account trace`, which compiles its plugin, are admitted as a build for each compile
+and then each boot as a boot. A cell's lanes (`test --cell T --lanes N`) start up to N cases side by
 side, each admitting its own boots, so each is a small boot counted with the others, and
 `--wait-host` lets a lane's boot wait for another lane's to end rather than fail.
 

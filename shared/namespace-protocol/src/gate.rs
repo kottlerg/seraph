@@ -107,45 +107,6 @@ fn check_rights(label: u64, rights: NamespaceRights) -> Result<(), GateError>
     }
 }
 
-/// Compute the `caller_requested` word for an `NS_LOOKUP` that one
-/// namespace server is about to forward to another (e.g. vfsd's
-/// fall-through delegation to a mounted filesystem driver).
-///
-/// Decodes the caller's parent rights from `recv_badge`, decodes
-/// `recv_word0` (treating the wire's `0xFFFF` "everything I'm allowed"
-/// sentinel as [`NamespaceRights::ALL`]), and returns the raw mask of
-/// their intersection. The forwarder writes this mask into the
-/// outbound message's `word(0)` before sending.
-///
-/// # Why
-///
-/// The receiving server composes its returned rights as
-/// `parent_rights ∩ entry.max_rights ∩ caller_requested`, where
-/// `parent_rights` is unpacked from the **destination cap's** badge —
-/// i.e. the forwarding intermediary's authority on the receiver, not
-/// the original caller's authority on the intermediary. Forwarding
-/// the caller's `word(0)` verbatim therefore launders authority: a
-/// caller holding an attenuated cap on the intermediary can obtain a
-/// child cap whose rights exceed its parent's, violating the
-/// monotonic-attenuation invariant in `docs/namespace-model.md`
-/// § Principles. Pre-intersecting the request body restores the
-/// invariant; the receiver still applies its own
-/// `entry.max_rights` ceiling on top.
-///
-/// # Wire impact
-///
-/// The `0xFFFF` sentinel is replaced by an explicit rights mask
-/// (defined bits only) on the forwarded message. Semantically
-/// identical — every receiver already decodes raw rights bits the same
-/// way — and no protocol version change is required.
-#[must_use]
-pub fn compose_forward_lookup_rights(recv_badge: u64, recv_word0: u64) -> u32
-{
-    let (_, parent_rights) = unpack(recv_badge);
-    let caller_requested = crate::decode_caller_requested(recv_word0);
-    (parent_rights & caller_requested).raw()
-}
-
 #[derive(Copy, Clone)]
 enum RightsRequirement
 {
@@ -190,6 +151,10 @@ const RIGHTS_TABLE: &[(u64, RightsRequirement)] = &[
         ipc::ns_labels::NS_READDIR,
         RightsRequirement::Bits(nz(rights::READDIR)),
     ),
+    // The walk it starts checks LOOKUP itself, against the badge's rights
+    // within the request's bound; a request with no path mints a cap of
+    // those rights, so the badge needs only some right.
+    (ipc::ns_labels::NS_FORWARD, RightsRequirement::AnyNonEmpty),
     (
         ipc::fs_labels::FS_READ,
         RightsRequirement::Bits(nz(rights::READ)),
@@ -488,84 +453,26 @@ mod tests
         let (_, r) = gate(ipc::ns_labels::NS_LOOKUP, badge_with(bits)).unwrap();
         assert_eq!(r.raw(), bits);
     }
-
-    #[test]
-    fn compose_forward_lookup_rights_intersects_parent_with_request()
-    {
-        let parent = rights::LOOKUP | rights::READ | rights::STAT;
-        let badge = badge_with(parent);
-        // Caller asks for exactly READ — receiver should see READ.
-        assert_eq!(
-            compose_forward_lookup_rights(badge, u64::from(rights::READ)),
-            rights::READ
-        );
-        // Caller asks for STAT|READ — receiver should see STAT|READ.
-        assert_eq!(
-            compose_forward_lookup_rights(badge, u64::from(rights::READ | rights::STAT)),
-            rights::READ | rights::STAT,
-        );
-    }
-
-    #[test]
-    fn compose_forward_lookup_rights_resolves_sentinel_against_parent()
-    {
-        let parent = rights::LOOKUP | rights::STAT;
-        let badge = badge_with(parent);
-        // 0xFFFF means "everything I'm allowed"; intersected with parent
-        // it must collapse to exactly the parent rights.
-        assert_eq!(compose_forward_lookup_rights(badge, 0xFFFF), parent);
-    }
-
-    #[test]
-    fn compose_forward_lookup_rights_drops_bits_caller_does_not_hold()
-    {
-        // Parent only has LOOKUP|STAT; caller's request body asks for READ.
-        // Forwarded mask must not include READ.
-        let badge = badge_with(rights::LOOKUP | rights::STAT);
-        assert_eq!(
-            compose_forward_lookup_rights(badge, u64::from(rights::READ)),
-            0
-        );
-    }
-
-    #[test]
-    fn compose_forward_lookup_rights_strips_bits_above_field_width()
-    {
-        // Reserved high bits in word(0) (above RIGHTS_MASK) must not
-        // bleed into the forwarded mask.
-        let badge = badge_with(rights::LOOKUP);
-        let raw = u64::from(rights::LOOKUP) | (1u64 << 31);
-        assert_eq!(compose_forward_lookup_rights(badge, raw), rights::LOOKUP,);
-    }
 }
 
 /// Proofs of the gates' contract (docs/testing.md § Bounded verification,
 /// Parser proofs), each on every input.
 ///
-/// [`gate`] and [`gate_open`] read a label and a badge, two words, and
-/// [`compose_forward_lookup_rights`] a badge and a rights word, so each proof
-/// takes every value of both words and the property whole.
+/// [`gate`] and [`gate_open`] read a label and a badge, two words, so the
+/// proof takes every value of both words and the property whole.
 #[cfg(kani)]
 mod proofs
 {
     use crate::property;
 
     /// Every label and badge is gated as README § Rights gate says. The longest
-    /// loop is the search of the 16 rows of `RIGHTS_TABLE`, so an unwind bound
-    /// of 17 covers it.
+    /// loop is the search of the 17 rows of `RIGHTS_TABLE`, so an unwind bound
+    /// of 18 covers it.
     #[kani::proof]
-    #[kani::unwind(17)]
+    #[kani::unwind(18)]
     fn every_badged_request_is_gated_by_its_kind_label_and_rights()
     {
-        const _: () = assert!(super::RIGHTS_TABLE.len() < 17);
+        const _: () = assert!(super::RIGHTS_TABLE.len() < 18);
         property::gate_holds(kani::any(), kani::any());
-    }
-
-    /// Every forwarded lookup asks for the caller's request within its
-    /// badge's rights, for every badge and rights word. No loop.
-    #[kani::proof]
-    fn every_forwarded_lookup_asks_within_the_callers_rights()
-    {
-        property::forward_rights_holds(kani::any(), kani::any());
     }
 }

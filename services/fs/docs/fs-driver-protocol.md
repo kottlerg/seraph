@@ -2,8 +2,8 @@
 
 IPC surface a filesystem driver implements **on top of** the cap-
 native namespace protocol. The namespace surface (`NS_LOOKUP`,
-`NS_STAT`, `NS_READDIR`, name validation, rights composition, error
-codes) is specified in
+`NS_FORWARD`, `NS_STAT`, `NS_READDIR`, name validation, rights
+composition, error codes) is specified in
 [`shared/namespace-protocol/README.md`](../../../shared/namespace-protocol/README.md);
 this document covers the labels that remain fs-driver-specific:
 

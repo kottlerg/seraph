@@ -124,14 +124,15 @@ back to *mounted*, when the driver refuses the unmount. The tree keeps a
 restart budget with each record (§ Driver restart), which a restore keeps.
 The root mount is never removed or restarted: its loss ends vfsd (§ Driver
 death and device loss).
-`NS_LOOKUP`, `NS_READDIR`, the shadowing of fall-through entries, and a
-node's child count skip a node that is not visible, so the name of a
-vacant node, or of a node whose own mount is being removed with no
-mount below it, falls through to the root filesystem as an absent name
-does. Only those two requests fall through: `NS_STAT` on a synthetic
-node is answered locally (§ NS_LOOKUP composition), and any other
-request on one is answered `NotSupported`, so nothing is created on the
-root filesystem through one. An `UNMOUNT` (§ Unmount), a driver's
+`NS_LOOKUP`, an `NS_FORWARD` with a path, `NS_READDIR`, the shadowing of
+fall-through entries, and a node's child count skip a node that is not
+visible, so the name of a vacant node, or of a node whose own mount is
+being removed with no mount below it, falls through to the root
+filesystem as an absent name does. Only those requests fall through:
+`NS_STAT` on a synthetic node, and an `NS_FORWARD` with no path, which
+re-mints the node at fewer rights, are answered locally (§ NS_LOOKUP
+composition), and any other request on one is answered `NotSupported`,
+so nothing is created on the root filesystem through one. An `UNMOUNT` (§ Unmount), a driver's
 death once its mount's restart budget is spent, and a disk's loss (§ Driver
 death and device loss) are the callers of `begin_unmount`; a restart that
 cannot start its driver ends as a removal too (§ Driver restart).
@@ -286,8 +287,12 @@ that disk; a disk elsewhere carrying the partition's GUIDs takes nothing
 
 ## NS_LOOKUP composition
 
-`NS_LOOKUP(parent, path)` against any cap on vfsd's namespace
-endpoint dispatches in two stages, from `vfsd::namespace_loop`:
+`NS_LOOKUP(parent, path)`, and `NS_FORWARD(parent, path)` with a path, against
+any cap on vfsd's namespace endpoint dispatch in two stages, from
+`vfsd::namespace_loop`. An `NS_FORWARD` with no path re-mints the
+addressed node at the rights it asks for within its badge's
+([`shared/namespace-protocol/README.md`](../../../shared/namespace-protocol/README.md)
+§ NS_FORWARD), in the protocol crate:
 
 1. **Local-child match.** The namespace-protocol crate walks the path's
    components, calling `VfsdRootBackend::lookup`, which searches a node's
@@ -313,29 +318,27 @@ endpoint dispatches in two stages, from `vfsd::namespace_loop`:
 
 2. **Fall-through.** If the path's first component matches no local
    child and the parent has a `fallthrough_cap`, vfsd's dispatcher (`try_forward_lookup_fallthrough`
-   in `services/vfsd/src/main.rs`) forwards the `NS_LOOKUP` to the
+   in `services/vfsd/src/main.rs`) relays the request to the
    fall-through cap and replies with the upstream response, or with
    `IoError` when the call has not returned within `FALLTHROUGH_TIMEOUT_MS`
-   (10 s). The
-   request body is repacked before forwarding: vfsd extracts the
-   caller's parent rights from the inbound cap's badge, intersects
-   them with the request's `caller_requested` word
-   (via `namespace_protocol::compose_forward_lookup_rights`), and
-   writes the resulting mask into the outbound message's `word(0)`.
-   The label, path bytes, and overall shape are preserved, so the root
-   filesystem walks the whole path; the reply travels back unchanged.
-   This is required because the fall-through
-   cap was minted by vfsd's own walk and carries full namespace
-   rights — the receiving fs driver composes its returned rights
-   against the destination cap's badge
+   (10 s). The request is relayed as an `NS_FORWARD` carrying the same
+   path, so the root filesystem walks the whole path and the reply
+   travels back unchanged. Its rights word
+   (`namespace_protocol::relay_rights_word`) bounds the walk by the
+   caller's rights, the inbound cap's badge rights (within the request's
+   own bound, for a relayed `NS_FORWARD`), and asks for the caller's
+   requested rights. This is required because the fall-through cap was
+   minted by vfsd's own walk and carries full namespace rights: the root
+   filesystem would walk a relayed `NS_LOOKUP` with those rights, minting
+   caps of rights the caller lacks and revealing entries the caller's
+   rights hide. Bounded by the caller's rights, the root filesystem checks
+   `LOOKUP` and visibility at each component, and composes each entry's
+   rights, as for the caller's own cap
    ([`shared/namespace-protocol/README.md`](../../../shared/namespace-protocol/README.md)
-   § NS_LOOKUP), so without the repack the
-   caller's attenuation would be discarded. Repacking keeps walking
-   monotonically attenuating across mount boundaries, as
+   § NS_FORWARD), which keeps walking monotonically attenuating across
+   the boundary, as
    [`docs/namespace-model.md`](../../../docs/namespace-model.md#cross-server-entries)
-   § Cross-server entries requires of a forwarder: a child cap minted
-   at the fs driver carries at most the caller's parent rights,
-   intersected with the entry's `max_rights` ceiling.
+   § Cross-server entries requires of a relay.
 
    The fall-through preserves the namespace-model rule that root-fs
    entries remain reachable unless explicitly shadowed by a
@@ -371,7 +374,7 @@ backend then retains the driver's **unbadged** namespace endpoint
 Every `NS_LOOKUP` that crosses the mount mints a *fresh* badged SEND on
 that endpoint carrying the composed
 `parent_rights ∩ entry.max_rights ∩ caller_requested` rights (the
-`EntryTarget::External` arm of `handle_lookup`; see
+`EntryTarget::External` arm of the protocol crate's walk; see
 [`shared/namespace-protocol/README.md`](../../../shared/namespace-protocol/README.md)
 § NS_LOOKUP). Storing the unbadged
 endpoint — rather than a pre-badged root cap — is what carries
@@ -457,7 +460,7 @@ vfsd holds two un-badged endpoints:
   one `REGISTER_PARTITION` call to the block driver and one discovery.
   Neither devmgr, nor memmgr, nor a block driver calls vfsd. A request
   past the last free handler waits in the endpoint queue.
-- **Namespace endpoint** — `NS_LOOKUP`, `NS_STAT`, `NS_READDIR`.
+- **Namespace endpoint** — `NS_LOOKUP`, `NS_FORWARD`, `NS_STAT`, `NS_READDIR`.
   Single dispatcher thread; the `NamespaceBackend` methods are
   in-memory walks of one node's children or ancestors, and the only
   blocking call is the optional fall-through call, bounded by

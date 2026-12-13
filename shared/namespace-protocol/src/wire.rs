@@ -77,6 +77,29 @@ impl NsError
     {
         self as u64
     }
+
+    /// The error whose reply label is `label`, or `None` when no error has
+    /// it (`0`, the success label, among them).
+    #[must_use]
+    pub const fn from_label(label: u64) -> Option<Self>
+    {
+        Some(match label
+        {
+            1 => Self::NotFound,
+            2 => Self::PermissionDenied,
+            3 => Self::NotADirectory,
+            4 => Self::IsADirectory,
+            5 => Self::InvalidName,
+            6 => Self::InvalidOffset,
+            7 => Self::InvalidMemoryCap,
+            8 => Self::InvalidCookie,
+            9 => Self::Evicted,
+            10 => Self::IoError,
+            11 => Self::NotSupported,
+            12 => Self::OutOfResources,
+            _ => return None,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -103,6 +126,20 @@ mod tests
         assert_eq!(NsError::IoError.as_label(), 10);
         assert_eq!(NsError::NotSupported.as_label(), 11);
         assert_eq!(NsError::OutOfResources.as_label(), 12);
+    }
+
+    #[test]
+    fn from_label_inverts_as_label_and_refuses_every_other_label()
+    {
+        for label in 0..64
+        {
+            match NsError::from_label(label)
+            {
+                Some(error) => assert_eq!(error.as_label(), label),
+                None => assert!(label == 0 || label > 12, "label {label} has an error"),
+            }
+        }
+        assert_eq!(NsError::from_label(u64::MAX), None);
     }
 
     #[test]

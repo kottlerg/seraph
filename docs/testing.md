@@ -1355,7 +1355,7 @@ device cell of the local and release host runs (Coverage tiers below).
 
 Every verifier of [signing.md](signing.md) § Which Stage Verifies What refuses an object that
 does not verify, and a refusal path no boot takes is not shown to work. `cargo xtask test signing
-[--arch] [--release]` (both arches) boots the current sysroot ten times from disk images that
+[--arch] [--release]` (both arches) boots the current sysroot eleven times from disk images that
 carry objects no build makes, written in place of the sysroot's files at pack time, so the
 sysroot itself is never changed:
 
@@ -1414,6 +1414,17 @@ sysroot itself is never changed:
    (`Failed(BodyHash)`), svcmgr reports that it read no recipe and configured no class, devmgr that
    it read no driver of the directory, and svcmgr reports every service init registered as one
    without a definition.
+11. `chain`: a bootloader built under the build's trust store with a chain root added, an anchor of
+   every role that may certify, and one of the two intermediates it certifies revoked. The kernel
+   and `/system/services/terminal` each carry one record alone, of a signing key the root certifies
+   through the other intermediate, a three-key chain of a version-3 and a version-2 certificate,
+   which the bootloader and procmgr accept, and the boot reaches the terminal's READY line. procmgr
+   refuses `/system/services/timed` signed through the revoked intermediate (`Failed(Revoked)`),
+   `/system/services/pwrmgr` signed by the root with no certificate (`Failed(SignerCertifies)`),
+   `/system/services/crashd` signed by the intermediate under its own certificate
+   (`Parse(CertificateCertify)`), `/system/services/oomd` under a certificate another key issued
+   (`Failed(IssuerMismatch)`), and `/system/services/swapd` under a certificate with an identifier
+   prefix (`Failed(Prefix)`), and svcmgr reports each refused launch.
 
 A boot passes when every line it owes appears, and fails on any other refusal or fatal line, or at
 its deadline. The images are packed again from the sysroot afterwards, whatever the outcome. See
@@ -1925,12 +1936,12 @@ CI matrix cells follow these rules per boot. The `usertest` cell boots `usertest
 present), `cargo xtask test --cell usertest --lanes 3` runs the cell's cases in three lanes side by
 side, each lane on its own copy of the checkout and its cases one after another in the registry's
 order ([xtask/README.md § Cells](../xtask/README.md#cells)): the `terminal` case's boot, the
-`pstore-logd` case's three boots, the `signing` case's ten boots, the `dma-confinement` case's two
-boots, the `rollback` case's three boots, the `enrolment` case's six boots, the `secureboot` case's
-four boots, the `wedge` case's boots (two on x86_64, four on riscv64), on x86_64 the `vmgenid`
-case's save/restore boot pair, the `storage-roles` case's five boots, the `blk-stall` case's boot,
-the `launch-stall` case's boot, and the `shutdown` case's boots, nine on x86_64 (the reboot, the
-power button and the seven core deaths) and eight on riscv64.
+`pstore-logd` case's three boots, the `signing` case's eleven boots, the `dma-confinement` case's
+two boots, the `rollback` case's three boots, the `enrolment` case's six boots, the `secureboot`
+case's four boots, the `wedge` case's boots (two on x86_64, four on riscv64), on x86_64 the
+`vmgenid` case's save/restore boot pair, the `storage-roles` case's five boots, the `blk-stall`
+case's boot, the `launch-stall` case's boot, and the `shutdown` case's boots, nine on x86_64 (the
+reboot, the power button and the seven core deaths) and eight on riscv64.
 The `ktest` cell's cases are the `kaslr` case's three boots and the `pstore` case's three; the
 `svctest` cell has none. The terminal and wedge boots have *no* shutdown-invoking harness: the
 `terminal` and `wedge` cases compute the verdict host-side and kill QEMU themselves. The reboot
@@ -3299,10 +3310,11 @@ slower than run 45738265526 did. In it, boot-firmware's three shards then took 6
 so the crate is split in five, which put it at 518 s at most by that run's times. devmgr-firmware's
 four shards took 186 to 557 s and elf's two 439 and 377 s. In the five-way split's run (`build-test`
 run 45811677579), devmgr-firmware's four shards took 259 to 723 s, so the crate is split in five,
-and objsig's one job 594 s. Each job adds about 1.5 minutes of setup and build. The whole set runs
-as 22 jobs side by side. In that run, the 19 jobs of the three-way split took 22.5 minutes from the
-first start to the last end, as runners came free beside the rest of the run, which ended a minute
-later.
+and objsig's one job 594 s; objsig's chain proofs then took its harnesses to 916 s on a local host,
+so it is split in three, which put it at 352 s at most by that host's times. Each job adds about
+1.5 minutes of setup and build. The whole set runs as 22 jobs side by side. In that run, the 19
+jobs of the three-way split took 22.5 minutes from the first start to the last end, as runners came
+free beside the rest of the run, which ended a minute later.
 
 Kani verifies sequential code only: concurrency stays with the booted harnesses and the coverage
 tiers above. It compiles inline assembly to a failing check, so a harness fails only if it reaches

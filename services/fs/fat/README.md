@@ -46,7 +46,7 @@ Each label's wire shape and error set are specified in
 |---|---|---|
 | `FS_MOUNT` | yes | vfsd's BPB-validation probe at mount time |
 | `FS_UNMOUNT` | yes | vfsd's unmount: refused `BUSY` while an open is live unless forced, else every open released, every session ended, and the driver exits |
-| `NS_LOOKUP` / `NS_STAT` / `NS_READDIR` | no | namespace dispatch |
+| `NS_LOOKUP` / `NS_FORWARD` / `NS_STAT` / `NS_READDIR` | no | namespace dispatch |
 | `FS_SESSION` | no | start a session whose records live in pages charged to the client's node, on a node cap |
 | `FS_OPEN` | no | mint a per-open cap on a file cap, in the session the request's session cap names |
 | `FS_READ` | no | inline read on a file cap or open cap |

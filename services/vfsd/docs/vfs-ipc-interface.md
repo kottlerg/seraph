@@ -2,8 +2,9 @@
 
 IPC interface vfsd exposes on its un-badged **service endpoint**.
 Four labels: `MOUNT`, `UNMOUNT`, `GET_SYSTEM_ROOT_CAP`, and
-`GET_SWAP_PARTITION`. The namespace surface (`NS_LOOKUP` / `NS_STAT` /
-`NS_READDIR` against the synthetic system root) lives on a separate endpoint and is specified in
+`GET_SWAP_PARTITION`. The namespace surface (`NS_LOOKUP` / `NS_FORWARD` /
+`NS_STAT` / `NS_READDIR` against the synthetic system root) lives on a separate endpoint and is
+specified in
 [`shared/namespace-protocol/README.md`](../../../shared/namespace-protocol/README.md);
 the synthetic-root composition that backs it is described in
 [`namespace-composition.md`](namespace-composition.md).

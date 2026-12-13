@@ -208,15 +208,17 @@ service executes as built, since procmgr verified it.
   ([testing.md](testing.md) § Bounded verification); CI's `kani` jobs run them.
 - `namespace-protocol` (`xtask/fuzz/targets/src/bin/namespace-protocol.rs`) drives
   `namespace_protocol::property::namespace_protocol_holds` over a server's rights gate (`gate`,
-  `gate_open`), its rights composition of a forwarded lookup (`compose_forward_lookup_rights`), its
-  decode of an `NS_LOOKUP` path (`validate_name` on each component), and a client's decode of a
-  lookup reply (`PathWalk::advance`), from the seeds in
+  `gate_open`), its decode of an `NS_FORWARD` rights word (`forward_start`) and its build of a
+  relayed one (`relay_rights_word`), its decode of an `NS_LOOKUP` path (`validate_name` on each
+  component), its answer to the reply of a forwarded walk (`ForwardedWalk`), and a client's decode
+  of a lookup reply (`PathWalk::advance`), from the seeds in
   `shared/namespace-protocol/fuzz/namespace-protocol/seeds/`; CI's gating `fuzz` job runs it as it
   runs `hwrng-protocol`.
 - The `proofs` modules of `shared/namespace-protocol` prove the badge decode and the rights gate on
-  every badge and label, the forwarded rights on every pair of rights words, the path's cut on every
-  request, the name and path checks by their steps (each character from any scan state, and every
-  name and path to a short bound), and a reply's count on every count and its kind on every kind
+  every badge and label, the `NS_FORWARD` rights word on every label, badge and word, the answer
+  to every upstream reply of a forwarded walk, the path's cut on every request, the name and path
+  checks by their steps (each character from any scan state, and every name and path to a short
+  bound), and a reply's count on every count and its kind on every kind
   ([testing.md](testing.md) § Bounded verification); CI's `kani` jobs run them.
 - `ipc` (`xtask/fuzz/targets/src/bin/ipc.rs`) drives `ipc::property::ipc_holds` over a log record's
   payload and a snapshot object's bytes, and over a received message's words, from the seeds in
@@ -680,18 +682,20 @@ roles, name, architecture and security version; the bootloader verifies the kern
 entry, and procmgr every image it creates and every data file, configuration file or driver image a
 reader asks it to, each on a copy no other process can write, with one exit on failure and no
 fallback ([signing.md](signing.md) § Which Stage Verifies What, § Verification, § Verifier
-Discipline). The machine's security floor is kept in firmware storage and raised, and the enrolled
-trust store changes only by a request signed in the enrolment role or confirmed at the console
-([signing.md](signing.md) § Rollback Floor, § Trust Store). The code is `shared/objsig` (the formats
-and the verifier), `shared/crypto` (the primitives), `core/boot/src/main.rs`,
-`core/boot/src/rollback.rs`, `core/boot/src/enrolment.rs`, `core/boot/src/secure_boot.rs` and
-`services/procmgr/src/image.rs`.
+Discipline). A signing key may sign only what every link of its chain allows, a chain of at most
+three keys, a root, at most one intermediate and the signing key, each certificate's identifier
+prefix under its issuer's, and a revoked key id at any link refuses the record
+([signing.md](signing.md) § Certificate Format, Chains). The machine's security floor is kept in
+firmware storage and raised, and the enrolled trust store changes only by a request signed in the
+enrolment role or confirmed at the console ([signing.md](signing.md) § Rollback Floor, § Trust
+Store). The code is `shared/objsig` (the formats and the verifier), `shared/crypto` (the
+primitives), `core/boot/src/main.rs`, `core/boot/src/rollback.rs`, `core/boot/src/enrolment.rs`,
+`core/boot/src/secure_boot.rs` and `services/procmgr/src/image.rs`.
 
 Planned mitigations, each design intent in [signing.md](signing.md) until its Issue builds it:
 
-- Three-key chains, whose links each narrow roles, security versions and identifier prefix, with
-  revocation at every link (`shared/objsig/src/cert.rs`, `shared/objsig/src/verify.rs`;
-  [#2123](https://github.com/kottlerg/seraph/issues/2123),
+- An identifier prefix on an app-only certificate, which keeps the key to its party's identifiers;
+  until then every non-empty prefix is refused (`shared/objsig/src/verify.rs`;
   [#2126](https://github.com/kottlerg/seraph/issues/2126)).
 - The lock in the enrolled store and the built-in store, read once the floor check has passed and
   before any trust request, loosened only under the store's `lock_root` for one `machine_id` and
@@ -709,23 +713,26 @@ Planned mitigations, each design intent in [signing.md](signing.md) until its Is
 
 **Fuzz targets and proof harnesses.**
 
-- `objsig` (`xtask/fuzz/targets/src/bin/objsig.rs`) drives `objsig::property::objsig_holds` over
-  an input read as a signed object, signed attributes, a certificate, a trust store, an enrolled
-  store, a trust request and a directory or bundle index, from the seeds in
+- `objsig` (`xtask/fuzz/targets/src/bin/objsig.rs`) drives `objsig::property::objsig_holds` over an
+  input read as a signed object, signed attributes, a certificate of either version, a trust store,
+  an enrolled store, a trust request and a directory or bundle index, from the seeds in
   `shared/objsig/fuzz/objsig/seeds/`: `split` and its records, `Attributes::parse`,
-  `Certificate::parse`, `TrustStore::parse`, `EnrolledStore::parse`, `TrustRequest::parse`, and
-  `index::Index::parse_as` under each names rule. CI's gating `fuzz` job runs it on a pull
-  request whose change can affect it and the campaign for 30 minutes.
+  `Certificate::parse` with the prefix's form, `TrustStore::parse`, `EnrolledStore::parse`,
+  `TrustRequest::parse`, and `index::Index::parse_as` under each names rule. CI's gating `fuzz` job
+  runs it on a pull request whose change can affect it and the campaign for 30 minutes.
 - The `proofs` modules of `shared/objsig/src/trailer.rs`, `shared/objsig/src/attrs.rs`,
-  `shared/objsig/src/cert.rs`, `shared/objsig/src/store.rs` and `shared/objsig/src/enrol.rs` prove
-  the same property by induction over each walk ([testing.md](testing.md) § Bounded
-  verification); CI's `kani` jobs run them. The footer, the record cut and the close
-  are proven on any input up to their bounds, a record's decode on any fields of each certificate
-  length, the attributes on any input of up to 103 bytes, the certificate on any input, each
-  store's header layout on any input up to one anchor and one revoked key id, an anchor's check on
-  any anchor, its checks on any usage and flags and on label fields of up to 4 bytes, the order of
-  its key id after any key id, and the order and lookup of revoked key ids on up to 3. The loops
-  that drive the steps, and the SHA-512 key id of each anchor, are left to the fuzz target.
+  `shared/objsig/src/cert.rs`, `shared/objsig/src/prefix.rs`, `shared/objsig/src/store.rs` and
+  `shared/objsig/src/enrol.rs` prove the same property by induction over each walk
+  ([testing.md](testing.md) § Bounded verification); CI's `kani` jobs run them. The footer, the
+  record cut and the close are proven on any input up to their bounds, a record's decode on any
+  fields with no certificate, one of either version's length or two, the attributes on any input of
+  up to 103 bytes, the certificate on any input of either version's length and on any of up to 17
+  bytes, the prefix's form on any input of up to 65 bytes and the rule of a name under a prefix on
+  any of up to 6 bytes each, each store's header layout on any input up to one anchor and one
+  revoked key id, an anchor's check on any anchor, its checks on any usage and flags and on label
+  fields of up to 4 bytes, the order of its key id after any key id, and the order and lookup of
+  revoked key ids on up to 3. The loops that drive the steps, and the SHA-512 key id of each anchor,
+  are left to the fuzz target.
 - The primitives are tested against known-answer and Wycheproof vectors, `shared/objsig` is
   host-tested, and the booted `signing`, `rollback`, `enrolment` and `secureboot` cases boot each
   refusal ([testing.md](testing.md) § Gating).

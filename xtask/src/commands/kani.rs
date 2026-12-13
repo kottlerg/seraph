@@ -95,6 +95,7 @@ const SHARDS: &[(&str, usize)] = &[
     ("elf", 2),
     ("fatfs-parse", 4),
     ("ipc", 12),
+    ("objsig", 3),
 ];
 
 /// A crate whose proof harnesses the command runs.

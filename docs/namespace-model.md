@@ -53,6 +53,10 @@ addressed node:
   open's `FS_READ_MEMORY`, `FS_RELEASE_MEMORY`, and `FS_CLOSE` go to it
   ([services/fs/docs/fs-driver-protocol.md](../services/fs/docs/fs-driver-protocol.md)
   § Label 18).
+- Either kind also takes `NS_FORWARD`, which walks a path from the node
+  within a bound on its rights, or with no path re-mints the node at
+  fewer rights ([shared/namespace-protocol/README.md](../shared/namespace-protocol/README.md)
+  § `NS_FORWARD`).
 - **Session capability** — minted by `FS_SESSION`, which any node
   capability of a filesystem driver takes: names one session, whose
   opens' records live in pages charged to a memory node of its client.
@@ -62,7 +66,8 @@ addressed node:
 
 The kernel layer holds no notion of "directory" or "file." Type
 distinctions are server-private and surface to clients via the
-kind word of the `NS_LOOKUP`, `NS_STAT`, and `NS_READDIR` replies.
+kind word of the `NS_LOOKUP`, `NS_FORWARD`, `NS_STAT`, and `NS_READDIR`
+replies.
 
 ### Derivation root
 
@@ -132,13 +137,20 @@ Servers MUST reject any operation requiring a rights bit that is not
 set in the caller's badge. Servers MUST NOT promote rights at any
 operation; rights can only narrow.
 
+Any holder can narrow its own capability: an `NS_FORWARD` with no path
+re-mints the addressed node carrying the rights its badge and the request
+have in common, and refuses them empty
+([shared/namespace-protocol/README.md](../shared/namespace-protocol/README.md)
+§ `NS_FORWARD`). The new capability carries no right the held one lacks.
+
 ---
 
 ## Per-Entry Rights and Visibility
 
 Each entry in a directory's storage carries two namespace-rights masks
-in addition to the child's target (a local `node_id` or a peer namespace
-endpoint; see [Cross-server entries](#cross-server-entries)) and `kind`:
+in addition to the child's target (a local `node_id`, a peer namespace
+endpoint, or another server's capability; see
+[Cross-server entries](#cross-server-entries)) and `kind`:
 
 - `max_rights` — the ceiling on rights any child capability minted for
   this entry MAY carry. Independent of the parent directory's rights.
@@ -181,7 +193,8 @@ requests, each against the capability the previous one returned. A server
 walks as many of a request's components as it owns, with the checks a
 request per component would apply at each, and returns the capability of
 the last one it walked and the number it consumed; the walk stops at a
-mount, whose server takes the rest. The client continues from that
+mount, whose server takes the rest, and goes on through a forwarded entry
+in the server that holds the entry's tree, within the same request. The client continues from that
 capability with the remaining components and drops intermediate
 capabilities as it advances. The wire form is
 [shared/namespace-protocol/README.md](../shared/namespace-protocol/README.md) § `NS_LOOKUP`.
@@ -262,13 +275,18 @@ A directory entry's stored target is one of:
   [docs/capability-model.md](capability-model.md) § Badges). The
   composing server therefore stores the peer's unbadged endpoint and
   badges each crossing lookup's result itself, or
-- a capability another server minted (a forwarded entry) — `NS_LOOKUP`
-  forwards the walk to that capability with the caller's rights
-  intersected into the forwarded request, and the reply's capability is
-  the other server's, minted by it at the intersected rights. A view is
+- a capability another server minted (a forwarded entry) — the walk
+  stops at the entry with its composed rights and the server sends the
+  components after it, none when it ends the path, to that capability in
+  one `NS_FORWARD`, which walks them as a capability of those rights
+  would. The reply's capability is the other server's, minted by it at
+  those rights within its own capability's, so the walk reaches what a
+  walk through a local directory with the entry's ceiling and visibility
+  would, and an entry hidden from the caller stays hidden. A view is
   composed of forwarded entries, so its server serves names without
-  serving their contents ([Views](#views); design intent, not yet
-  implemented: [#2140](https://github.com/kottlerg/seraph/issues/2140)).
+  serving their contents ([Views](#views);
+  [shared/namespace-protocol/README.md](../shared/namespace-protocol/README.md)
+  § Forwarded entries).
 
 This is how mounting works: there is no runtime mount-resolution table.
 A "mount" is a directory entry whose stored target is the mounted
@@ -276,11 +294,15 @@ filesystem server's namespace endpoint. The composing server holds those
 endpoints at boot or from runtime mount events; lookups crossing the
 mount point mint cross-server capabilities and subsequent operations
 go directly to the owning backend with no proxy hop. A composing server
-MAY instead forward a lookup to a peer through a held badged cap (vfsd's
+MAY instead relay a lookup to a peer through a held badged cap (vfsd's
 root-mount fall-through; see
-[services/vfsd/docs/namespace-composition.md](../services/vfsd/docs/namespace-composition.md));
-the forwarder MUST intersect the caller's rights into the forwarded
-request so walking stays monotonically attenuating.
+[services/vfsd/docs/namespace-composition.md](../services/vfsd/docs/namespace-composition.md)).
+The relay MUST bound the peer's walk by the caller's rights, as an
+`NS_FORWARD` whose bound is the caller's badge rights (within the
+request's own bound, for a relayed `NS_FORWARD`), so the peer walks as
+the caller's capability would: walking stays monotonically attenuating,
+and an entry hidden from the caller stays hidden, however wide the held
+cap.
 
 A "view" — for example, a per-process sandbox root — is a directory
 constructed in any backend (typically a small in-memory backend) whose
@@ -356,9 +378,9 @@ std bindings see
 
 ## Views
 
-Implementation status: design intent; not yet implemented. The view service and the session view
-are built by [#2141](https://github.com/kottlerg/seraph/issues/2141), the forwarded entry by
-[#2140](https://github.com/kottlerg/seraph/issues/2140), and launch views, the trees passed down a
+Implementation status: design intent; not yet implemented, apart from the forwarded entry
+(§ Cross-server entries), which is built. The view service and the session view are built by
+[#2141](https://github.com/kottlerg/seraph/issues/2141), and launch views, the trees passed down a
 job and the working directory's rule by [#2144](https://github.com/kottlerg/seraph/issues/2144).
 Designation stays design intent for [#153](https://github.com/kottlerg/seraph/issues/153) (v0.6.0).
 

@@ -336,10 +336,11 @@ says. The table has no version column: no request carries a version word.
 The gate reads a badge's kind and rights through the layout its table names. A verb-gated
 endpoint's badge uses the shared badge type of `shared/ipc`
 ([#2113](https://github.com/kottlerg/seraph/issues/2113)): an identity, a rights field and a kind.
-A namespace endpoint's badge keeps the namespace layout, whose node, open and session forms are its
-kinds and whose rights field is its 24 rights bits
-([shared/namespace-protocol/README.md](../shared/namespace-protocol/README.md)). An un-badged
-capability's badge, 0, is kind 0 with no rights.
+A namespace endpoint's badge keeps the namespace layout, whose node, open and session forms, told
+apart by its kind flags, are its kinds: a node badge's rights field is its bits 40 to 63, an open
+badge's its bits 40 to 47, and a session badge has none; the kind flags and the identifier bits are
+never read as rights ([shared/namespace-protocol/README.md](../shared/namespace-protocol/README.md)
+§ Badge shape). An un-badged capability's badge, 0, is kind 0 with no rights.
 
 ### Admission
 
@@ -380,12 +381,15 @@ through requests the server does not serve.
 
 ### Fault endpoints
 
-An endpoint that receives fault messages has a `FAULT_LABEL` row in its table of the kernel's
-shape: the data words of a fault message (four, or five for a forward or a redirect), no
-capabilities, and the kind of the badge its binding carries ([fault-handling.md](fault-handling.md)
-§ Fault Message). Every fault message the kernel delivers matches that row, so no refusal is sent
-to a fault-blocked thread, whose reply the kernel reads as a disposition
-([fault-handling.md](fault-handling.md) § Reply).
+An endpoint that receives fault messages has a `FAULT_LABEL` row in its table for each badge kind
+a fault reaches it with: the kind of each binding of a thread's faults to it, inherited bindings
+included, and the kind of each capability a handler's `FAULT_REPLY_REDIRECT` names to it
+([fault-handling.md](fault-handling.md) § Fault Message). Each row has the kernel's shape: the data
+words of a fault message (four, or five for a forward or a redirect) and no capabilities. The gate
+answers a `FAULT_LABEL` message it refuses with `FAULT_REPLY_KILL`, not `REQUEST_REFUSED`: the
+kernel reads every reply label to a fault-blocked thread it does not define as
+`FAULT_REPLY_RESUME` ([fault-handling.md](fault-handling.md) § Reply), which would deliver the
+fault again.
 
 ---
 
@@ -417,7 +421,7 @@ refuses a whole binary of a release the image does not serve before it runs.
 | A badged service | Released labels keep their meaning; the client's release is checked at create | The client is a binary procmgr created, and the service serves every label of every release from `MIN_SERVED_RELEASE` to the image's |
 | A namespace capability minted by an fs server | The same; a node badge carries no version | The holder of a node capability is a binary procmgr created, whichever capability it reached it through |
 | A capability transferred between clients | Not applicable | What moves is a capability: its server serves every label of the served releases, and the receiver's release was checked when it was created |
-| A spawn-time endowment | Not applicable to its capabilities, as above; `PROCESS_ABI_VERSION` for the `ProcessInfo` page | `ProcessInfo` is a handover structure with one writer and one reader, checked at the child's startup; the check at create refuses a binary of another release first |
+| A spawn-time endowment | Not applicable to its capabilities, as above; `PROCESS_ABI_VERSION` for the `ProcessInfo` page | `ProcessInfo` is a handover structure with one writer and one reader, checked at the child's startup; a breaking change to it raises `MIN_SERVED_RELEASE` from v1.0.0, so the check at create refuses a binary that reads another layout before it runs |
 | A kernel-originated fault message | Fault kinds keep their meaning; the handler's release is checked at create | The kernel is part of the image; a fault kind is added only with an outcome that is safe for a handler that does not know it, a kill |
 | A bootstrap round | Round kinds keep their meaning; both binaries' releases are checked at create | The creator and the child may be binaries of different releases: the creator sends only round kinds every served release knows, and the child refuses a kind it does not know |
 | std's release endpoint | Released labels keep their meaning; the sender sends only labels every served release knows | The endpoint is served by std in the app, and the fs driver, a binary of the image, calls it, so the served releases bind the sender |
@@ -446,7 +450,8 @@ served releases, and only to a binary that sends it.
   A breaking change to a label adds a label instead of bumping a constant; the old label is served
   until a release that announces its retirement with its migration, and `MIN_SERVED_RELEASE` rises
   only at a release whose notes announce it. A handover structure keeps its version constant,
-  bumped at each breaking change.
+  bumped at each breaking change, and a breaking change to `ProcessInfo`, which a binary built apart
+  from the image reads, raises `MIN_SERVED_RELEASE` at that release.
 
 ---
 

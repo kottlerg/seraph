@@ -60,7 +60,9 @@ and the kernel's fault messages. It changes under the rules below, which
 - A handover structure with one writer and one reader has a hand-maintained integer constant in the
   ABI crate that owns it: `BOOT_PROTOCOL_VERSION`, `INIT_PROTOCOL_VERSION` and
   `PROCESS_ABI_VERSION`. Every breaking change to its layout or field semantics MUST bump the
-  constant, and the reader refuses a mismatch where the structure is handed over.
+  constant, and the reader refuses a mismatch where the structure is handed over. From v1.0.0 a
+  breaking change to a structure that a binary built apart from the image reads (`ProcessInfo`)
+  MUST also raise `MIN_SERVED_RELEASE` to the release that makes it.
 - An IPC label, a system call number, a bootstrap round kind and a fault kind each name one request
   shape, one reply shape and one meaning. Before v1.0.0 a change MAY alter one in place. From v1.0.0
   a change to a released one MUST add a new one and leave the old one served, and the old one is

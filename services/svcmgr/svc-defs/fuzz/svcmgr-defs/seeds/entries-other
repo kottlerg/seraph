@@ -1,0 +1,4 @@
+x.ctl:client x.off:auth x.op:grant x.no:deny x.pub :client
+verbs = 63 62 58
+verbs = 57
+verbs = 63 63

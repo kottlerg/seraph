@@ -42,14 +42,15 @@ logs it at startup (`boot ESP` and `boot controller`). It takes the boot disk fr
 without its ESP part, or without exactly one held disk at its location carrying that ESP, there
 is no boot disk, no partition takes any role, and the root self-mount fails
 ([storage.md](../../../docs/storage.md#gpt-role-guid-discovery)).
-Init holds a badged `SEED_AUTHORITY` SEND for `GET_SYSTEM_ROOT_CAP`
+Init holds a SEND badged with the seed right for `GET_SYSTEM_ROOT_CAP`
 during boot; it issues no `MOUNT`, since vfsd self-mounts root (see
 [services/init/docs/bootstrap.md](../../init/docs/bootstrap.md#per-stage-authority-transfers)).
-At handover init endows svcmgr with three more SENDs on the endpoint, each
+At handover init endows svcmgr with four more SENDs on the endpoint, each
 badged and so not re-badgeable: one carrying `MOUNT_AUTHORITY` alone,
 which svcmgr publishes seed-only as `vfsd.mount`, one carrying
-`DENY_BADGE` (`1`, no verb bit), published seed-only as `vfsd.deny`, and
-one carrying `SWAP_AUTHORITY` alone, published seed-only as `vfsd.swap`.
+`DENY_BADGE` (`1`, no rights), published seed-only as `vfsd.deny`, one
+carrying `SWAP_AUTHORITY` alone, published seed-only as `vfsd.swap`, and the
+session minter (§ Service endpoint badges), published seed-only as `vfsd.sessions`.
 svctest seeds `vfsd.mount` and `vfsd.deny`, to drive `MOUNT`'s and
 `UNMOUNT`'s refusal and rejection paths and to unmount and remount the
 data partition; the `hotplug-check` disk fixture's recipe also seeds
@@ -58,11 +59,38 @@ svctest's recipe seeds it too, to drive only the stale-version refusal of `GET_S
 (`LABEL_VERSION_MISMATCH`), which hands nothing out; a hand-out to svctest would revoke swapd's
 partition cap.
 
-| Badge bit | Constant | Gates | Holder |
+| Right | Constant | Gates | Holder |
 |---|---|---|---|
-| 63 | `vfsd_labels::MOUNT_AUTHORITY` | `MOUNT`, `UNMOUNT` | svcmgr's `vfsd.mount` |
-| 62 | `vfsd_labels::SEED_AUTHORITY` | `GET_SYSTEM_ROOT_CAP` | init only |
-| 61 | `vfsd_labels::SWAP_AUTHORITY` | `GET_SWAP_PARTITION` | svcmgr's `vfsd.swap` |
+| 0 | `vfsd_labels::MOUNT_AUTHORITY` | `MOUNT`, `UNMOUNT` | svcmgr's `vfsd.mount` |
+| 1 | `vfsd_labels::SEED_AUTHORITY` | `GET_SYSTEM_ROOT_CAP` | init only |
+| 2 | `vfsd_labels::SWAP_AUTHORITY` | `GET_SWAP_PARTITION` | svcmgr's `vfsd.swap` |
+
+---
+
+## Service endpoint badges
+
+The service endpoint's badges use the kind and rights layout
+([docs/capability-model.md](../../../docs/capability-model.md) § Kind and rights pattern):
+identity bits 0 to 47, rights bits 48 to 59, kind bits 60 to 63. vfsd serves a label only on a
+badge of the label's kind that carries the label's rights (`vfsd_labels::served_on`).
+
+| Kind | Code | Rights | Served |
+|---|---|---|---|
+| client | 0 | `MOUNT_AUTHORITY` (0), `SEED_AUTHORITY` (1), `SWAP_AUTHORITY` (2) | the labels below |
+| session minter | 1 | none | no label |
+
+- `MOUNT` and `UNMOUNT` need the mount right, `GET_SYSTEM_ROOT_CAP` the seed right, and
+  `GET_SWAP_PARTITION` the swap right. A client badge without the right is refused.
+- Init mints each authority SEND with `vfsd_labels::authority_badge(right)`: that right over
+  identity 0. `DENY_BADGE` (`1`) is the client kind with no rights over identity 1, so it is served
+  no label.
+- The session minter is `vfsd_labels::SESSION_MINTER_BADGE`, the session-minter kind over
+  identity 0. Init mints it onto the SEND it endows svcmgr with in the endowment's CAPS slot 10,
+  and svcmgr publishes it seed-only, without `GRANT`, as `vfsd.sessions`. sessiond's and svctest's
+  recipes seed it. vfsd serves no label on it; labels that mint a per-session namespace through it
+  are design intent; not yet implemented.
+- A request on a badge that does not serve its label is refused with `vfsd_errors::UNAUTHORIZED`
+  for a known label and `UNKNOWN_OPCODE` for an unknown one, whatever the badge's kind.
 
 All requests use `SYS_IPC_CALL` (synchronous call/reply). Numeric
 labels live in `ipc::vfsd_labels` in `shared/ipc`. A reply that hands the
@@ -85,8 +113,8 @@ self-mounts root, `/esp`, and the data paths at startup through the same
 resolution path; the in-tree callers are test fixtures alone: svctest,
 whose cases drive the rejection paths below and mount the data partition
 again after an `UNMOUNT`, at `/data` and elsewhere, and the
-`hotplug-check` disk fixture. The caller's badge MUST carry
-`MOUNT_AUTHORITY`: vfsd replies `UNAUTHORIZED` otherwise, before it
+`hotplug-check` disk fixture. The caller's badge MUST be a
+client badge carrying `MOUNT_AUTHORITY`: vfsd replies `UNAUTHORIZED` otherwise, before it
 reads the request.
 
 Mount the partition identified by a Seraph-minted GPT type GUID at the
@@ -191,9 +219,9 @@ directory still fall through
 ## Label 11: `UNMOUNT`
 
 Unmount the filesystem mounted at a path. Who may mount may unmount: the caller's badge MUST
-carry `MOUNT_AUTHORITY`, and vfsd replies `UNAUTHORIZED` otherwise, before it reads the request.
-`/` is never unmounted. The path is the mount point a `MOUNT` named, so `/esp` and `/data` are
-covered.
+be a client badge carrying `MOUNT_AUTHORITY`, and vfsd replies `UNAUTHORIZED` otherwise, before it
+reads the request. `/` is never unmounted. The path is the mount point a `MOUNT` named, so `/esp`
+and `/data` are covered.
 
 vfsd stops resolving lookups across the mount, then sends the driver `FS_UNMOUNT`
 ([fs-driver-protocol.md](../../fs/docs/fs-driver-protocol.md#label-19-fs_unmount) § Label 19),
@@ -242,8 +270,8 @@ was lost while the driver answered `BUSY`).
 ## Label 13: `GET_SYSTEM_ROOT_CAP`
 
 Seed pull of the system-root cap by init; the delivery chain is in the introduction. The
-caller's badge MUST carry `SEED_AUTHORITY`: vfsd replies `UNAUTHORIZED` otherwise, before it
-checks the version word.
+caller's badge MUST be a client badge carrying `SEED_AUTHORITY`: vfsd replies `UNAUTHORIZED`
+otherwise, before it checks the version word.
 
 **Request**
 
@@ -274,8 +302,8 @@ vfsd never mounts it and runs no filesystem driver on it: the cap is a partition
 `SEND_GRANT` on the block driver of the disk that holds the partition, through which its holder
 reads and writes the partition's blocks, and no block outside it
 ([services/drivers/virtio/blk/README.md](../../drivers/virtio/blk/README.md)). The caller's badge
-MUST carry `SWAP_AUTHORITY`: vfsd replies `UNAUTHORIZED` otherwise, before it checks the version
-word.
+MUST be a client badge carrying `SWAP_AUTHORITY`: vfsd replies `UNAUTHORIZED`
+otherwise, before it checks the version word.
 
 Every request derives the caller's cap from a grant of its own. One holder at a time reaches the
 partition: a request first cuts off the grant the previous one made, if one stands (revoke the

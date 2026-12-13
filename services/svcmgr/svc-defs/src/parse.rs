@@ -15,18 +15,9 @@
 
 use namespace_protocol::rights as ns_rights;
 
+use super::provides::{self, AUTH_BADGE};
 use super::stop::{StopClass, StopFacts, StopRefusal, core_role, stop_refusal};
 use super::{Definition, NamespaceShape, ProvidedName, RestartPolicy, blob_len};
-
-/// Badge stamped on an `:auth` provider SEND — the first verb bit
-/// (`1 << 63`), the one a server's primary `*_AUTHORITY` gate tests; a
-/// provider name carrying it is published seed-only.
-const PROVIDES_AUTH_BADGE: u64 = 1 << 63;
-/// Badge stamped on a `:deny` provider SEND — present so the cap
-/// resolves, but lacking the authority bit, so the server's
-/// `badge & (1 << 63)` gate fails. Distinct from a bare (unbadged)
-/// entry only in intent; both are rejected by an authority gate.
-const PROVIDES_DENY_BADGE: u64 = 1;
 
 /// Reasons a `.svc` file is rejected. Stringified into the boot log so
 /// an operator can find the bad line at a glance.
@@ -386,33 +377,17 @@ pub fn parse(name: &str, contents: &str) -> Result<Definition, ParseError>
                 seen_provides = true;
                 for tok in value.split_whitespace()
                 {
-                    let (name, badge, grant) = match tok.split_once(':')
-                    {
-                        Some((n, "auth")) => (n, PROVIDES_AUTH_BADGE, false),
-                        Some((n, "grant")) => (n, PROVIDES_AUTH_BADGE, true),
-                        Some((n, "deny")) => (n, PROVIDES_DENY_BADGE, false),
-                        Some((_, _)) =>
-                        {
-                            return Err(ParseError::InvalidValue(
-                                lineno,
-                                "provides suffix must be :auth, :grant or :deny",
-                            ));
-                        }
-                        None => (tok, 0, false),
-                    };
-                    if name.is_empty() || name.len() > ipc::svcmgr_labels::NAME_MAX
-                    {
-                        return Err(ParseError::InvalidValue(
-                            lineno,
-                            "provides name must be non-empty and <= NAME_MAX bytes",
-                        ));
-                    }
+                    let read = provides::entry(name, tok.as_bytes())
+                        .map_err(|refusal| ParseError::InvalidValue(lineno, refusal.message()))?;
+                    // The name ends at the entry's first `:`, an ASCII byte,
+                    // so the slice ends on a character boundary.
+                    let entry_name = tok.get(..read.name_len).unwrap_or(tok);
                     push(
                         &mut provides,
                         ProvidedName {
-                            name: owned(name)?,
-                            badge,
-                            grant,
+                            name: owned(entry_name)?,
+                            badge: read.badge,
+                            grant: read.grant,
                         },
                     )?;
                 }
@@ -751,9 +726,9 @@ pub fn parse(name: &str, contents: &str) -> Result<Definition, ParseError>
 }
 
 /// Check a `stop_source` recipe: a source is reached on its service endpoint,
-/// so it provides a name; every name it provides is badged (`:auth` or
-/// `:deny`), since a holder of an unbadged SEND could badge it with
-/// `ipc::stop_labels::STOP_AUTHORITY` and stop the source's candidates; and
+/// so it provides a name; every name it provides is badged (`:auth`, `:deny`
+/// or a kind), since a holder of an unbadged SEND could badge it with the stop
+/// kind (`ipc::stop_labels::STOP_BADGE`) and stop the source's candidates; and
 /// it is restarted (`restart` other than `never`), since a source that ends
 /// is otherwise gone for the rest of the boot.
 fn check_stop_source(restart: RestartPolicy, provides: &[ProvidedName]) -> Result<(), ParseError>
@@ -766,7 +741,7 @@ fn check_stop_source(restart: RestartPolicy, provides: &[ProvidedName]) -> Resul
     {
         return Err(ParseError::InvalidValue(
             0,
-            "stop_source needs every provides entry badged (:auth or :deny)",
+            "stop_source needs every provides entry badged (:auth, :deny or a kind)",
         ));
     }
     if matches!(restart, RestartPolicy::Never)
@@ -843,7 +818,7 @@ fn check_shutdown_actuator(
 {
     let Some(entry) = provides
         .iter()
-        .find(|p| p.name == name && p.badge == PROVIDES_AUTH_BADGE && !p.grant)
+        .find(|p| p.name == name && p.badge == AUTH_BADGE && !p.grant)
     else
     {
         return Err(ParseError::InvalidValue(
@@ -1271,15 +1246,54 @@ sched_max = 12\n";
         assert_eq!(
             got,
             [
-                ("s.op", PROVIDES_AUTH_BADGE, true),
-                ("s.ctl", PROVIDES_AUTH_BADGE, false),
-                ("s.pub", PROVIDES_DENY_BADGE, false),
+                ("s.op", AUTH_BADGE, true),
+                ("s.ctl", AUTH_BADGE, false),
+                ("s.pub", provides::DENY_BADGE, false),
                 ("s.raw", 0, false),
             ]
         );
         assert!(matches!(
-            parse_with("provides = s.op:grants\n"),
-            Err(ParseError::InvalidValue(_, why)) if why.starts_with("provides suffix")
+            parse_with("provides = s.op:auth:grant\n"),
+            Err(ParseError::InvalidValue(_, why)) if why.starts_with("provides")
+        ));
+    }
+
+    // Defect caught: a recipe that names a kind its provider does not define,
+    // or a raw bit position, seeding a badge its provider never meant to
+    // hand out.
+    #[test]
+    fn a_kind_the_provider_does_not_define_is_refused()
+    {
+        let recipe = |provides: &str| {
+            format!(
+                "binary = /system/services/x\nrestart = on_failure\ncritical = no\n\
+                 namespace = none\nprovides = {provides}\nstop_source = program\n"
+            )
+        };
+        let def = parse("stopsrc", &recipe("stopsrc.ctl:client")).expect("stopsrc's client kind");
+        assert_eq!(def.provides[0].badge, provides::DENY_BADGE);
+        for (provides, why) in [
+            ("stopsrc.ctl:handle", provides::Refusal::UnknownKind),
+            (
+                "stopsrc.ctl:client+publish",
+                provides::Refusal::UnknownRight,
+            ),
+            ("stopsrc.ctl:63", provides::Refusal::RawBit),
+            ("stopsrc.ctl:stop", provides::Refusal::StopKind),
+        ]
+        {
+            assert!(
+                matches!(
+                    parse("stopsrc", &recipe(provides)),
+                    Err(ParseError::InvalidValue(5, got)) if got == why.message()
+                ),
+                "{provides}"
+            );
+        }
+        // A provider with no row names no kind at all.
+        assert!(matches!(
+            parse("x", &recipe("x.ctl:client")),
+            Err(ParseError::InvalidValue(5, got)) if got == provides::Refusal::NoKinds.message()
         ));
     }
 
@@ -1466,7 +1480,7 @@ sched_max = 12\n";
             .expect("actuator recipe");
         assert_eq!(
             def.shutdown_actuator.expect("declared actuator").badge,
-            PROVIDES_AUTH_BADGE
+            AUTH_BADGE
         );
     }
 
@@ -1478,7 +1492,7 @@ sched_max = 12\n";
         let actuator = def.shutdown_actuator.expect("declared actuator");
         assert_eq!(
             (actuator.name.as_str(), actuator.badge),
-            ("x.off", PROVIDES_AUTH_BADGE)
+            ("x.off", AUTH_BADGE)
         );
         assert!(parse_with("").expect("no key").shutdown_actuator.is_none());
     }

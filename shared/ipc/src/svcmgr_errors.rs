@@ -26,10 +26,13 @@ pub const REGISTER_REJECTED: u64 = 6;
 /// (after the `svcmgr_endowment::kind::CAPS` round kind in `data[0]`); on
 /// a mismatch svcmgr's bootstrap fails without replying this code.
 pub const LABEL_VERSION_MISMATCH: u64 = 7;
-/// Caller's badge lacks [`svcmgr_labels::PUBLISH_AUTHORITY`] on a
-/// `PUBLISH_ENDPOINT` request, [`svcmgr_labels::HANDOVER_AUTHORITY`] on
-/// a `HANDOVER_COMPLETE`, or [`crate::stop_labels::STOP_AUTHORITY`] on
-/// a `LIST_STOP_SOURCES`, or the handover has already run. The stop labels
+/// Caller's badge is not served the label ([`svcmgr_labels::served_on`]): a
+/// client badge lacking [`svcmgr_labels::PUBLISH_AUTHORITY`] on a
+/// `PUBLISH_ENDPOINT` request or [`svcmgr_labels::HANDOVER_AUTHORITY`] on a
+/// `HANDOVER_COMPLETE`, a badge of another kind than the stop kind
+/// ([`crate::stop_labels::STOP_AUTHORITY`]) on a `LIST_STOP_SOURCES`, or one
+/// of another kind than a client badge on a client label; or the handover has
+/// already run. The stop labels
 /// svcmgr serves reply in [`crate::stop_labels`]'s codes.
 pub const UNAUTHORIZED: u64 = 8;
 /// Client-side: the underlying `ipc_call` returned `Err` (no reply

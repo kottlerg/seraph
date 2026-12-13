@@ -164,7 +164,8 @@ service executes as built, since procmgr verified it.
   § Message Format; `read_data_words`, `deliver_data_words` and `transfer_caps` in
   `core/kernel/src/syscall/ipc.rs`).
 - A server identifies a client by the kernel-delivered badge, which only the server and its trusted
-  minters choose, and gates its privileged labels on verb bits of that badge; an un-badged source
+  minters choose, and gates its privileged labels on that badge's kind and rights or, on an
+  endpoint not yet moved to that layout, its verb bits; an un-badged source
   stays with the server and its trusted minters ([capability-model.md](capability-model.md)
   § Badges). A partition's block-device badge, for example, bounds every transfer to the partition
   (`resolve_lba` in `services/drivers/virtio/blk/src/main.rs`).

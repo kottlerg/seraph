@@ -1721,7 +1721,7 @@ pub struct ProcmgrBootstrap
     /// svcmgr's service endpoint (the global service registry).
     /// Procmgr uses it as the *source* for `cap_derive_badge` to mint
     /// a badged SEND cap per child (badge = the child's process
-    /// badge, no `PUBLISH_AUTHORITY` bit), which is placed in the
+    /// badge, a client badge without the `PUBLISH_AUTHORITY` right), which is placed in the
     /// child's `ProcessInfo.service_registry_cap`. The child can
     /// `QUERY_ENDPOINT` but not `PUBLISH_ENDPOINT` — publish-authority
     /// caps are minted separately and handed only to init / devmgr /
@@ -1985,9 +1985,9 @@ pub fn bootstrap_procmgr(
     // bootstrap round; procmgr uses it as the *source* for
     // `cap_derive_badge` to mint a badged SEND cap per child it
     // spawns, which becomes that child's
-    // `ProcessInfo.service_registry_cap`. Per-child badges omit the
-    // `PUBLISH_AUTHORITY` bit so children can `QUERY_ENDPOINT` but
-    // not `PUBLISH_ENDPOINT`.
+    // `ProcessInfo.service_registry_cap`. Per-child badges are client
+    // badges without the `PUBLISH_AUTHORITY` right, so children can
+    // `QUERY_ENDPOINT` but not `PUBLISH_ENDPOINT`.
     let pm_registry_send = if svcmgr_service_ep == 0
     {
         0

@@ -7,9 +7,11 @@
 //! field in bits 48..=59 and a kind in bits 60..=63, which
 //! docs/capability-model.md § Kind and rights pattern specifies for every
 //! endpoint that gates labels on its callers' badges. procmgr's main and crash
-//! endpoints and memmgr's mint and decode their badges through this module;
-//! every other verb-gated endpoint still gates its labels on the verb bits of
-//! `VERB_BIT_MASK` (design intent for those; not yet implemented).
+//! endpoints, memmgr's, svcmgr's, logd's master log endpoint and vfsd's service
+//! endpoint mint and decode their badges through this module, and so does the
+//! stop kind every stop source serves; every other verb-gated endpoint still
+//! gates its labels on the verb bits of `VERB_BIT_MASK` (design intent for
+//! those; not yet implemented).
 //!
 //! [`Badge`] reads any `u64` as the three fields and encodes them back;
 //! [`Kind`] and [`Rights`] hold a field's value within its width. A kind or a
@@ -22,7 +24,7 @@
 #[cfg(feature = "rustc-dep-of-std")]
 use core::prelude::rust_2024::*;
 
-use crate::{memmgr_labels, procmgr_labels};
+use crate::{log_labels, memmgr_labels, procmgr_labels, stop_labels, svcmgr_labels, vfsd_labels};
 
 /// Width of a badge's identity field, in bits: bits 0..=47.
 pub const IDENTITY_BITS: u32 = 48;
@@ -363,16 +365,59 @@ const ENDPOINT_KINDS: &[&[KindRights]] = &[
         },
     ],
     // svcmgr's service endpoint: the client and the stop kind.
-    &[counted::<0, 2>(), counted::<1, 0>()],
-    // sessiond's endpoint, a stop source: the client and the stop kind.
-    &[counted::<0, 1>(), counted::<1, 0>()],
+    &[
+        KindRights {
+            kind: Kind::CLIENT,
+            rights: svcmgr_labels::CLIENT_RIGHTS,
+        },
+        KindRights {
+            kind: stop_labels::STOP_AUTHORITY,
+            rights: Rights::NONE,
+        },
+    ],
+    // sessiond's endpoint, a stop source: the client, its operator right
+    // counted (#2116 names it), and the stop kind.
+    &[
+        counted::<0, 1>(),
+        KindRights {
+            kind: stop_labels::STOP_AUTHORITY,
+            rights: Rights::NONE,
+        },
+    ],
     // The stopsrc fixture's endpoint, a stop source: the client and the stop
     // kind.
-    &[counted::<0, 0>(), counted::<1, 0>()],
+    &[
+        KindRights {
+            kind: Kind::CLIENT,
+            rights: Rights::NONE,
+        },
+        KindRights {
+            kind: stop_labels::STOP_AUTHORITY,
+            rights: Rights::NONE,
+        },
+    ],
     // logd's master endpoint: the client and the session minter.
-    &[counted::<0, 4>(), counted::<1, 0>()],
+    &[
+        KindRights {
+            kind: Kind::CLIENT,
+            rights: log_labels::CLIENT_RIGHTS,
+        },
+        KindRights {
+            kind: log_labels::SESSION_MINTER,
+            rights: Rights::NONE,
+        },
+    ],
     // vfsd's service endpoint: the client and the session minter.
-    &[counted::<0, 3>(), counted::<1, 0>()],
+    &[
+        KindRights {
+            kind: Kind::CLIENT,
+            rights: vfsd_labels::CLIENT_RIGHTS,
+        },
+        KindRights {
+            kind: vfsd_labels::SESSION_MINTER,
+            rights: Rights::NONE,
+        },
+    ],
     // devmgr's registry: the client, the class badge and the device badge.
     &[counted::<0, 6>(), counted::<1, 2>(), counted::<2, 0>()],
     // virtio-blk, and svctest's ramdisk: the client (a partition or the whole

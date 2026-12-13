@@ -9,9 +9,9 @@
 //!
 //! svcmgr is loaded from the root filesystem by init (via procmgr's
 //! `CREATE_FROM_FILE`). Init serves svcmgr its handover endowment
-//! over bootstrap rounds, then sends `HANDOVER_COMPLETE` through a
-//! `HANDOVER_AUTHORITY`-badged SEND and exits. svcmgr runs for the lifetime
-//! of the system.
+//! over bootstrap rounds, then sends `HANDOVER_COMPLETE` through a SEND
+//! badged `HANDOVER_BADGE` (a client badge carrying `HANDOVER_AUTHORITY`) and
+//! exits. svcmgr runs for the lifetime of the system.
 //!
 //! Every supervised service other than memmgr and procmgr has two death
 //! observers on svcmgr's death queues: one on its main thread and one on its
@@ -290,7 +290,7 @@ fn bind_core_member(queue: u64, name: &str, thread: u64, aspace: u64, correlator
 
 /// Publish the well-known names svcmgr owns into its own discovery
 /// registry, from the caps init endowed at handover. These are internal
-/// `registry.publish` calls (no `PUBLISH_AUTHORITY` badge — svcmgr owns
+/// `registry.publish` calls (no `PUBLISH_AUTHORITY` right — svcmgr owns
 /// the registry). Each provider's own `provides` names are published
 /// separately on the launch path ([`definitions::launch`]).
 fn publish_well_known(registry: &mut registry::Registry, caps: &service::SvcmgrCaps)
@@ -304,13 +304,22 @@ fn publish_well_known(registry: &mut registry::Registry, caps: &service::SvcmgrC
         ipc::published_names::ROOTFS_ROOT,
     );
     // vfsd.mount / vfsd.deny / vfsd.swap — SENDs on vfsd's service
-    // endpoint, endowed pre-badged by init (`MOUNT_AUTHORITY`, the
-    // no-authority `DENY_BADGE`, and `SWAP_AUTHORITY`). Seed-only: svctest
+    // endpoint, endowed pre-badged by init (client badges carrying
+    // `MOUNT_AUTHORITY`, no right (`DENY_BADGE`), and `SWAP_AUTHORITY`). Seed-only: svctest
     // alone seeds the first two; swapd's recipe seeds `vfsd.swap`, which
     // svctest's seeds too, to drive only the stale-version refusal.
     publish_endowed_send(registry, caps.vfsd_mount, ipc::published_names::VFSD_MOUNT);
     publish_endowed_send(registry, caps.vfsd_deny, ipc::published_names::VFSD_DENY);
     publish_endowed_send(registry, caps.vfsd_swap, ipc::published_names::VFSD_SWAP);
+    // vfsd.sessions — vfsd's session minter, a SEND of its session-minter
+    // kind that init mints from vfsd's source, since svcmgr holds none it
+    // could mint it from. Seed-only, without `GRANT`: sessiond's recipes and
+    // svctest's seed it.
+    publish_endowed_send(
+        registry,
+        caps.vfsd_sessions,
+        ipc::published_names::VFSD_SESSIONS,
+    );
     // memmgr.swap — memmgr's swap authority, endowed pre-badged by init
     // (`SWAP_AUTHORITY`) with `GRANT`, which its seeds keep: each swap label
     // but `SWAP_DONE` moves a cap to memmgr. Seed-only: swapd's
@@ -325,7 +334,7 @@ fn publish_well_known(registry: &mut registry::Registry, caps: &service::SvcmgrC
 
     // svcmgr — SEND on svcmgr's own service endpoint (crasher seeds it),
     // badged so no consumer holds an unbadged source it could re-badge with
-    // a verb bit.
+    // a kind or a right.
     match syscall::cap_derive_badge(
         caps.service_ep,
         syscall::RIGHTS_EP_SEND,
@@ -345,7 +354,8 @@ fn publish_well_known(registry: &mut registry::Registry, caps: &service::SvcmgrC
         Err(_) => crate::log!(warn: "derive svcmgr SEND failed"),
     }
     // svcmgr.grant — the published `svcmgr` SEND's badge on a `SEND|GRANT`:
-    // no verb bit, so every label it reaches answers as through `svcmgr`,
+    // a client badge with no right, so every label it reaches answers as
+    // through `svcmgr`,
     // but its requests can carry caps, which `dispatch_ipc` deletes.
     // Seed-only, its seeds keeping `GRANT`, and seeded by svctest alone, as
     // the test twin that drives that deletion; besides it only devmgr's
@@ -404,31 +414,45 @@ fn publish_well_known(registry: &mut registry::Registry, caps: &service::SvcmgrC
 }
 
 /// Publish logd's authority names, each a SEND minted from the reserved
-/// master-log `source`: `logd.query`, `logd.follow`, `logd.control` and
-/// `logd.flush` (`services/logd/docs/ipc-interface.md` § Endpoint).
+/// master-log `source`: `logd.query`, `logd.follow`, `logd.control`,
+/// `logd.flush` and `logd.sessions` (`services/logd/docs/ipc-interface.md`
+/// § Endpoint).
 fn publish_logd_names(registry: &mut registry::Registry, source: u64)
 {
+    use ipc::log_labels::{
+        LOG_CONTROL_AUTHORITY, LOG_FLUSH_AUTHORITY, LOG_FOLLOW_AUTHORITY, LOG_QUERY_AUTHORITY,
+        authority_badge,
+    };
     // logd.query, logd.follow and logd.control — SENDs minted from the
-    // reserved master-log source and badged `LOG_QUERY_AUTHORITY` (logd's
-    // query labels and the interactive followers' subscriptions),
-    // `LOG_FOLLOW_AUTHORITY` (the external sinks' reads and subscriptions)
-    // and `LOG_CONTROL_AUTHORITY` (`SINK_LIST` and `SINK_SET`). Seed-only,
-    // as every name whose badge carries a verb bit; the two that subscribe keep `GRANT` for
-    // their seeds, since `LOG_SUBSCRIBE` moves a signal to logd.
+    // reserved master-log source, each a client badge carrying one right:
+    // `LOG_QUERY_AUTHORITY` (logd's query labels and the interactive
+    // followers' subscriptions), `LOG_FOLLOW_AUTHORITY` (the external sinks'
+    // reads and subscriptions) and `LOG_CONTROL_AUTHORITY` (`SINK_LIST` and
+    // `SINK_SET`). Seed-only, as every name whose badge has a kind or a
+    // right; the two that subscribe keep `GRANT` for their seeds, since
+    // `LOG_SUBSCRIBE` moves a signal to logd.
     for (name, badge, visibility) in [
         (
             ipc::published_names::LOGD_QUERY,
-            ipc::log_labels::LOG_QUERY_AUTHORITY,
+            authority_badge(LOG_QUERY_AUTHORITY),
             Visibility::SeedOnlyGrant,
         ),
         (
             ipc::published_names::LOGD_FOLLOW,
-            ipc::log_labels::LOG_FOLLOW_AUTHORITY,
+            authority_badge(LOG_FOLLOW_AUTHORITY),
             Visibility::SeedOnlyGrant,
         ),
         (
             ipc::published_names::LOGD_CONTROL,
-            ipc::log_labels::LOG_CONTROL_AUTHORITY,
+            authority_badge(LOG_CONTROL_AUTHORITY),
+            Visibility::SeedOnly,
+        ),
+        // logd.sessions — logd's session minter, a SEND of its session-minter
+        // kind, on which logd serves no label. Seed-only, without
+        // `GRANT`: sessiond's recipes and svctest's seed it.
+        (
+            ipc::published_names::LOGD_SESSIONS,
+            ipc::log_labels::SESSION_MINTER_BADGE,
             Visibility::SeedOnly,
         ),
     ]
@@ -436,16 +460,16 @@ fn publish_logd_names(registry: &mut registry::Registry, source: u64)
         publish_minted_send(registry, source, "master-log", name, badge, visibility);
     }
 
-    // logd.flush — a `LOG_FLUSH_AUTHORITY`-badged SEND minted from the same
-    // source: logd's flush barrier, which the shutdown actuator waits on
-    // before it powers off and crashd before it declines a fault, either of
-    // which can end logd with lines unwritten. Seed-only.
+    // logd.flush — a client badge carrying `LOG_FLUSH_AUTHORITY`, minted from
+    // the same source: logd's flush barrier, which the shutdown actuator
+    // waits on before it powers off and crashd before it declines a fault,
+    // either of which can end logd with lines unwritten. Seed-only.
     publish_minted_send(
         registry,
         source,
         "master-log",
         ipc::published_names::LOGD_FLUSH,
-        ipc::log_labels::LOG_FLUSH_AUTHORITY,
+        authority_badge(LOG_FLUSH_AUTHORITY),
         Visibility::SeedOnly,
     );
 }
@@ -1550,7 +1574,16 @@ fn dispatch_ipc(
         }
         svcmgr_labels::QUERY_ENDPOINT =>
         {
-            handle_query_endpoint(&msg, &mut state.registry, reply);
+            // Served on a client badge alone, whatever its rights: a SEND of
+            // the stop kind is for the stop labels.
+            if svcmgr_labels::served_on(opcode, msg.badge)
+            {
+                handle_query_endpoint(&msg, &mut state.registry, reply);
+            }
+            else
+            {
+                reply.set_status(ipc::svcmgr_errors::UNAUTHORIZED);
+            }
         }
         ipc::stop_labels::STOP_CANDIDATE =>
         {
@@ -1583,7 +1616,7 @@ fn handle_publish_endpoint(msg: &IpcMessage, registry: &mut registry::Registry) 
         code
     };
 
-    if msg.badge & svcmgr_labels::PUBLISH_AUTHORITY == 0
+    if !svcmgr_labels::served_on(svcmgr_labels::PUBLISH_ENDPOINT, msg.badge)
     {
         return reject(ipc::svcmgr_errors::UNAUTHORIZED);
     }

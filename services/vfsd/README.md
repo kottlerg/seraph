@@ -71,17 +71,17 @@ vfsd/
   memmgr and the block drivers calls vfsd), so the thread count
   is a concurrency knob, not a correctness bound. `MOUNT` mounts the root or the data role at a
   path, resolved as the self-mount resolves it, gated on the
-  `MOUNT_AUTHORITY` badge bit; root, `/esp`, and the data paths are
+  `MOUNT_AUTHORITY` badge right; root, `/esp`, and the data paths are
   self-mounted, and svctest and the hotplug-check fixture
   (disk mode) are its only in-tree callers. `UNMOUNT`, on
-  the same badge bit, removes a mount below `/`: it asks the driver to
+  the same badge right, removes a mount below `/`: it asks the driver to
   unmount (refused `BUSY` while a file is open, unless forced), tears the
   driver down, and leaves the path falling through to the root
   filesystem. See
   [`docs/vfs-ipc-interface.md`](docs/vfs-ipc-interface.md) and
   [`docs/namespace-composition.md`](docs/namespace-composition.md#unmount).
 - **Swap-partition hand-out** — `GET_SWAP_PARTITION`, gated on the
-  `SWAP_AUTHORITY` badge bit, hands the swap service a raw partition cap
+  `SWAP_AUTHORITY` badge right, hands the swap service a raw partition cap
   on the `SERAPH_SWAP` partition, which vfsd never mounts. Each request
   cuts off the grant handed out before (revoke, retire, delete), then looks
   the partition up and registers it as a new grant, so vfsd's startup does

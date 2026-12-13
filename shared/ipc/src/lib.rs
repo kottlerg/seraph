@@ -188,12 +188,12 @@ pub mod procmgr_process_state;
 
 /// Wire-protocol version of [`svcmgr_labels`]; bumped as the block comment above
 /// the label modules describes, which also lists its runtime check, if any.
-pub const SVCMGR_LABELS_VERSION: u32 = 19;
+pub const SVCMGR_LABELS_VERSION: u32 = 20;
 pub mod svcmgr_labels;
 
 /// Wire-protocol version of [`stop_labels`]; bumped as the block comment above
 /// the label modules describes, which also lists its runtime check, if any.
-pub const STOP_LABELS_VERSION: u32 = 1;
+pub const STOP_LABELS_VERSION: u32 = 2;
 pub mod stop_labels;
 
 /// Wire-protocol version of [`sessiond_labels`]; bumped as the block comment
@@ -240,7 +240,7 @@ pub mod acpid_errors;
 
 /// Wire-protocol version of [`vfsd_labels`]; bumped as the block comment above
 /// the label modules describes, which also lists its runtime check, if any.
-pub const VFSD_LABELS_VERSION: u32 = 5;
+pub const VFSD_LABELS_VERSION: u32 = 6;
 pub mod vfsd_labels;
 
 pub mod vfsd_bootstrap;
@@ -340,9 +340,10 @@ pub mod badge;
 /// them clear — procmgr's random per-process badge, 48 bits of identity
 /// (`badge`) stamped on the child's svcmgr-registry SEND — so only a server's
 /// trusted minters set a verb bit (docs/capability-model.md § Verb-bit
-/// authority pattern). procmgr's and memmgr's endpoints read their badges in
-/// the kind and rights layout instead (`badge`). Endpoints with no verb gate (bootstrap endpoints,
-/// namespace node caps) do not reserve them.
+/// authority pattern). procmgr's, memmgr's, svcmgr's, logd's and vfsd's
+/// endpoints and every stop source's stop check read their badges in the kind
+/// and rights layout instead (`badge`). Endpoints with no verb gate
+/// (bootstrap endpoints, namespace node caps) do not reserve them.
 pub const VERB_BIT_MASK: u64 =
     (1u64 << 63) | (1u64 << 62) | (1u64 << 61) | (1u64 << 60) | (1u64 << 59) | (1u64 << 58);
 const _: () = core::assert!(
@@ -351,29 +352,13 @@ const _: () = core::assert!(
         && devmgr_labels::CLASS_AUTHORITY & VERB_BIT_MASK != 0
         && devmgr_labels::ACPI_AUTHORITY & VERB_BIT_MASK != 0
         && acpid_labels::POWER_AUTHORITY & VERB_BIT_MASK != 0
-        && vfsd_labels::MOUNT_AUTHORITY & VERB_BIT_MASK != 0
-        && vfsd_labels::SEED_AUTHORITY & VERB_BIT_MASK != 0
-        && vfsd_labels::SWAP_AUTHORITY & VERB_BIT_MASK != 0
-        && vfsd_labels::DENY_BADGE & VERB_BIT_MASK == 0
-        && log_labels::LOG_QUERY_AUTHORITY & VERB_BIT_MASK != 0
-        && log_labels::LOG_FLUSH_AUTHORITY & VERB_BIT_MASK != 0
-        && log_labels::LOG_FOLLOW_AUTHORITY & VERB_BIT_MASK != 0
-        && log_labels::LOG_CONTROL_AUTHORITY & VERB_BIT_MASK != 0
-        && (log_labels::LOG_QUERY_AUTHORITY
-            | log_labels::LOG_FLUSH_AUTHORITY
-            | log_labels::LOG_FOLLOW_AUTHORITY
-            | log_labels::LOG_CONTROL_AUTHORITY)
-            .count_ones()
-            == 4
-        && log_badges::LOG_BADGE_INIT & VERB_BIT_MASK == 0
-        && log_badges::LOG_BADGE_PROCMGR & VERB_BIT_MASK == 0
 );
 
 pub mod log_badges;
 
 /// Wire-protocol version of [`log_labels`]; bumped as the block comment above
 /// the label modules describes, which also lists its runtime check, if any.
-pub const LOG_LABELS_VERSION: u32 = 10;
+pub const LOG_LABELS_VERSION: u32 = 11;
 pub mod log_labels;
 
 // ── Bootstrap protocol ──────────────────────────────────────────────────────

@@ -753,10 +753,11 @@ capability space.
   share its object with the signal or another subscription's token, and hold the subscription past
   its subscriber.
 - Subscriptions come from two pools, each a [docs/limits.md](../../../docs/limits.md) row, kept
-  apart by the verb bit of the SEND they arrive on: `SUBSCRIBERS_MAX` (8) for `logd.query`, which
-  every session program may hold (§ Authority to read and steer), and `SINK_SUBSCRIBERS_MAX` (4) for
-  `logd.follow` (`LOG_FOLLOW_AUTHORITY`), which only a recipe seeds, so interactive followers cannot
-  take an external sink's place. A full pool refuses one more with `QUERY_FULL`. The reply carries
+  apart by the right of the badge of the SEND they arrive on: `SUBSCRIBERS_MAX` (8) for
+  `logd.query`, which every session program may hold (§ Authority to read and steer), and
+  `SINK_SUBSCRIBERS_MAX` (4) for `logd.follow` (`LOG_FOLLOW_AUTHORITY`), which only a recipe seeds,
+  so interactive followers cannot take an external sink's place. A full pool refuses one more with
+  `QUERY_FULL`. The reply carries
   the subscription's index, the instance epoch (the monotonic time logd started, which no other
   instance shares), the oldest `seq` held and the `seq` the next entry takes.
 - logd signals every subscriber's Notification when it retains an entry. The signals coalesce: a
@@ -790,8 +791,9 @@ capability space.
   state (served, unserved, stalled).
 - `SINK_SET` carries a sink's name and a settings string in the recipe's syntax (§ Settings), parsed
   by the same type; a string that does not parse is refused and changes nothing.
-- Both are served only on a new verb bit, `LOG_CONTROL_AUTHORITY`, which svcmgr mints and publishes
-  seed-only as `logd.control`; any other badge is refused with `QUERY_DENIED`.
+- Both are served only on a client badge carrying the control right, `LOG_CONTROL_AUTHORITY`, which
+  svcmgr mints and publishes seed-only as `logd.control`; any other badge is refused with
+  `QUERY_DENIED`.
 
 ---
 
@@ -810,10 +812,10 @@ capability space.
   ([programs/log/README.md](../../../programs/log/README.md)).
 - A program a user runs has no recipe. The authorities reach it the way files do, as entries of the
   namespace: registry-fs (#75) serves `/svc`, including the seed-only authorities its own recipe
-  seeds, and a lookup of such an entry returns a copy of the held, verb-badged SEND. The walk needs
-  `LOOKUP` on `/svc` and the entry's `visible_requires` (none for `logd.query`, `ADMIN` for
-  `logd.control`), and logd then checks the verb bit as today. vfsd mounts `/svc` in the synthetic
-  root through a mount of a caller-supplied namespace endpoint (#1501).
+  seeds, and a lookup of such an entry returns a copy of the held, rights-badged SEND. The walk
+  needs `LOOKUP` on `/svc` and the entry's `visible_requires` (none for `logd.query`, `ADMIN` for
+  `logd.control`), and logd then checks the badge's rights as today. vfsd mounts `/svc` in the
+  synthetic root through a mount of a caller-supplied namespace endpoint (#1501).
 - Whoever's namespace includes the entries holds the authorities: every session program in a
   userless system, what each per-user view includes once #152's views exist. The terminal,
   sessiond, the shell and usermgr name neither.

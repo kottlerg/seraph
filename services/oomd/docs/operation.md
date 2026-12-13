@@ -118,7 +118,7 @@ A stop source lists the candidates oomd may stop, each with a key, a rank and th
 budget subtree holds, and stops the one oomd names by its key, through authority oomd does not
 hold ([docs/session-supervision.md](../../../docs/session-supervision.md) § Stop Sources). Every
 source serves the same two labels, `STOP_CANDIDATE` and `LIST_CANDIDATES` of `ipc::stop_labels`,
-on a badge carrying the stop bit ([svcmgr IPC Interface](../../svcmgr/docs/ipc-interface.md)
+on a stop-kind badge ([svcmgr IPC Interface](../../svcmgr/docs/ipc-interface.md)
 § Label 5, § Label 6).
 
 svcmgr is the source of the service class, reached on the stop authority itself. It lists a

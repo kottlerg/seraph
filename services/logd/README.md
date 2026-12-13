@@ -134,8 +134,10 @@ under its sender's name, the first after the restart included
   `LOG_QUERY_AUTHORITY` or `LOG_FOLLOW_AUTHORITY` (`QUERY_SLOTS` and `QUERY_HISTORY` on either),
   which svcmgr mints from its master-log source and publishes seed-only as `logd.query` and
   `logd.follow`. `SINK_LIST` and `SINK_SET` read and set the sinks' settings, and are served only
-  on a SEND badged `LOG_CONTROL_AUTHORITY`, published seed-only as `logd.control`. The owner thread
-  answers them from the state it holds and calls no other service to do so (see
+  on a SEND badged `LOG_CONTROL_AUTHORITY`, published seed-only as `logd.control`. svcmgr also mints
+  a session-minter badge, a kind of its own that logd serves no label on, and publishes it seed-only
+  as `logd.sessions` (labels on it are design intent; not yet implemented). The owner thread answers
+  them from the state it holds and calls no other service to do so (see
   [`docs/ipc-interface.md`](docs/ipc-interface.md) § Queries, § Subscriptions and § Sink control).
 * **Flush barrier.** `LOG_FLUSH` answers whether the sink that holds the log (serial) has written
   the lines logd had taken when the barrier was first asked, `FLUSHED` at once when no sink holds it

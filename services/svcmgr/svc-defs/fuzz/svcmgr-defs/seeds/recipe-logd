@@ -1,0 +1,8 @@
+binary    = /system/services/logd
+argv      = logd
+priority  = 18
+restart   = on_failure
+critical  = yes
+namespace = none
+log_sink  = yes
+reserve   = yes

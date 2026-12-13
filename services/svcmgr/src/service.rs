@@ -220,8 +220,8 @@ pub struct RestartRecipe
     /// handle (`svcmgr_defs::create_flags`), and a stop-authority holder may
     /// stop it (`svcmgr_defs::stop`).
     pub oom_stop: bool,
-    /// The `stop_authority = yes` service: a freshly minted
-    /// `STOP_AUTHORITY` SEND on svcmgr's service endpoint rides the slot after
+    /// The `stop_authority = yes` service: a freshly minted SEND of the stop
+    /// kind (`STOP_AUTHORITY`) on svcmgr's service endpoint rides the slot after
     /// its seeds and debug-authority cap on every launch. See
     /// `restart::mint_stop_authority`.
     pub stop_authority: bool,
@@ -293,15 +293,19 @@ pub struct SvcmgrCaps
     /// `devmgr.class.*` class SENDs with, and the `SET_DRIVERS_DIR` cap
     /// (`DRIVERS_DIR_AUTHORITY`) from it. Zero if absent.
     pub devmgr_registry: u64,
-    /// `MOUNT_AUTHORITY`-badged SEND on vfsd's service endpoint, published
-    /// seed-only as `vfsd.mount`. Zero if absent.
+    /// SEND on vfsd's service endpoint badged as a client badge carrying
+    /// `MOUNT_AUTHORITY`, published seed-only as `vfsd.mount`. Zero if absent.
     pub vfsd_mount: u64,
-    /// `DENY_BADGE`-badged SEND on vfsd's service endpoint, published
-    /// seed-only as `vfsd.deny`. Zero if absent.
+    /// `DENY_BADGE`-badged SEND on vfsd's service endpoint, a client badge
+    /// with no right, published seed-only as `vfsd.deny`. Zero if absent.
     pub vfsd_deny: u64,
-    /// `SWAP_AUTHORITY`-badged SEND on vfsd's service endpoint, published
-    /// seed-only as `vfsd.swap`. Zero if absent.
+    /// SEND on vfsd's service endpoint badged as a client badge carrying
+    /// `SWAP_AUTHORITY`, published seed-only as `vfsd.swap`. Zero if absent.
     pub vfsd_swap: u64,
+    /// SEND of vfsd's session-minter kind on its service endpoint
+    /// (`vfsd_labels::SESSION_MINTER_BADGE`), published seed-only as
+    /// `vfsd.sessions`. Zero if absent.
+    pub vfsd_sessions: u64,
     /// `EntropyControl` source carrying `Contribute`. svcmgr derives a copy
     /// from it per launch for the one `entropy_authority = yes` service, and
     /// never publishes it. Zero if absent.
@@ -318,9 +322,10 @@ pub struct SvcmgrCaps
     /// real-logd's master-log RECV from it on every (re)launch, and the
     /// one-shot `HANDOVER_PULL` SEND on the first launch and on a restart
     /// until procmgr reports init reaped, and publishes the
-    /// `LOG_QUERY_AUTHORITY`, `LOG_FOLLOW_AUTHORITY`, `LOG_CONTROL_AUTHORITY`
-    /// and `LOG_FLUSH_AUTHORITY` caps minted from it as `logd.query`,
-    /// `logd.follow`, `logd.control` and `logd.flush`. Holding it
+    /// client badges carrying `LOG_QUERY_AUTHORITY`, `LOG_FOLLOW_AUTHORITY`,
+    /// `LOG_CONTROL_AUTHORITY` and `LOG_FLUSH_AUTHORITY` minted from it as
+    /// `logd.query`, `logd.follow`, `logd.control` and `logd.flush`, and the
+    /// session minter (`log_labels::SESSION_MINTER_BADGE`) as `logd.sessions`. Holding it
     /// keeps the log endpoint object alive across a logd crash. Zero if
     /// absent.
     pub master_log_source: u64,
@@ -384,6 +389,7 @@ pub fn bootstrap_caps(
                             vfsd_mount: c.vfsd_mount,
                             vfsd_deny: c.vfsd_deny,
                             vfsd_swap: c.vfsd_swap,
+                            vfsd_sessions: c.vfsd_sessions,
                             entropy_source: c.entropy_source,
                             pmu_source: c.pmu_source,
                             memmgr_swap: c.memmgr_swap,

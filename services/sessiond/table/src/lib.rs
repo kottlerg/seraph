@@ -22,8 +22,8 @@
 
 #![cfg_attr(not(test), no_std)]
 
-/// The bit every session key carries. procmgr draws process badges with
-/// every verb bit clear (`ipc::VERB_BIT_MASK`), so no job key, a process
+/// The bit every session key carries. procmgr draws process badges within
+/// the identity field (`ipc::badge::IDENTITY_MASK`), so no job key, a process
 /// badge, carries it.
 pub const SESSION_KEY_BIT: u64 = 1u64 << 63;
 

@@ -6,8 +6,9 @@
 //! Pure `.svc` service-definition types and parser for svcmgr.
 //!
 //! Holds the plain-data recipe record ([`Definition`] and its component
-//! enums), the `key = value` parser ([`parse`]) and that of the device
-//! class files svcmgr configures devmgr's classes from ([`class`]), the
+//! enums), the `key = value` parser ([`parse`]), the grammar of a `provides`
+//! entry and the badge svcmgr mints for it ([`provides`]), the parser of the
+//! device class files svcmgr configures devmgr's classes from ([`class`]), the
 //! argv/env wire-blob encoder ([`build_blob`]) whose output the parser
 //! bounds by the child's argv/env region, and the policies svcmgr applies at
 //! runtime: the deadline of a child's bootstrap rounds ([`boot_round`]), the
@@ -21,8 +22,9 @@
 //! follows a restart whose create failed and when one that waits for memory is
 //! retried ([`memory_wait`]), the create flags a recipe asks procmgr for
 //! ([`create_flags`]), and the correlator of a core member's death observers
-//! ([`core_death_correlator`]). Nothing here touches a syscall, IPC, or `std::os::seraph` surface, so the whole crate
-//! is host-reachable and host-tested — the `.svc` and class files are
+//! ([`core_death_correlator`]). Nothing here touches a syscall, IPC, or
+//! `std::os::seraph` surface, so the whole crate is host-reachable and
+//! host-tested — the `.svc` and class files are
 //! external input and their parsers carry unit tests per
 //! [coding-standards.md](../../../../docs/coding-standards.md#d-testing-invariants).
 //! The impure launch/restart machinery that consumes a parsed [`Definition`]
@@ -38,6 +40,9 @@ pub mod held_lines;
 pub mod launch_retry;
 pub mod memory_wait;
 pub mod parse;
+#[cfg(any(test, kani, fuzzing))]
+pub mod property;
+pub mod provides;
 pub mod serial_clients;
 pub mod sink_watch;
 pub mod stop;
@@ -60,9 +65,11 @@ pub fn cwd_rights(subtree_rights: Option<u32>) -> u32
 
 /// Whether svcmgr honours a `HANDOVER_COMPLETE` from a caller whose cap
 /// carries `badge`, given whether an earlier call was honoured
-/// (`handover_done`): only the first call, and only through a SEND carrying
-/// the [`HANDOVER_AUTHORITY`](ipc::svcmgr_labels::HANDOVER_AUTHORITY) verb
-/// bit, which init alone mints.
+/// (`handover_done`): only the first call, and only through a SEND the
+/// request gate serves it on (`ipc::svcmgr_labels::served_on`), a client
+/// badge carrying the
+/// [`HANDOVER_AUTHORITY`](ipc::svcmgr_labels::HANDOVER_AUTHORITY) right, which
+/// init alone mints.
 #[must_use]
 #[expect(
     clippy::fn_params_excessive_bools,
@@ -71,7 +78,7 @@ pub fn cwd_rights(subtree_rights: Option<u32>) -> u32
 )]
 pub fn handover_permitted(badge: u64, handover_done: bool) -> bool
 {
-    badge & ipc::svcmgr_labels::HANDOVER_AUTHORITY != 0 && !handover_done
+    ipc::svcmgr_labels::served_on(ipc::svcmgr_labels::HANDOVER_COMPLETE, badge) && !handover_done
 }
 
 /// Whether a restarted log sink is minted the `HANDOVER_PULL` SEND, from
@@ -473,7 +480,7 @@ pub struct Definition
     /// `restart = never`, or a core role ([`stop::core_role`]).
     pub oom_stop: bool,
     /// `stop_authority = yes` endows the service with svcmgr's stop
-    /// authority: svcmgr mints a `STOP_AUTHORITY`-badged SEND on its own
+    /// authority: svcmgr mints a SEND of the stop kind (`STOP_AUTHORITY`) on its own
     /// service endpoint and delivers it in the bootstrap slot after the
     /// `seed` caps and the debug-authority cap. Exclusive of `log_sink`.
     pub stop_authority: bool,
@@ -506,7 +513,7 @@ pub struct Definition
     /// `stop_source = <class>` makes the service a stop source of that class:
     /// while it runs, svcmgr lists it to a stop-authority holder
     /// (`svcmgr_labels::LIST_STOP_SOURCES`) with the class and a SEND on its
-    /// service endpoint badged with `stop_labels::STOP_AUTHORITY`. Each
+    /// service endpoint of the stop kind (`stop_labels::STOP_BADGE`). Each
     /// instance is created contained (`procmgr_labels::CREATE_CONTAIN`,
     /// [`create_flags`]), so what it started ends with it. A core role
     /// ([`stop::core_role`]). The parser requires `provides` with every entry
@@ -527,27 +534,39 @@ pub struct Definition
 }
 
 /// One published name in a service's `provides = ...` list, with the
-/// badge svcmgr stamps on the SEND it publishes.
+/// badge svcmgr stamps on the SEND it publishes ([`provides`]).
 ///
 /// The badge rides through publish → registry → lookup unchanged
 /// (`cap_derive` inherits a source cap's badge), so a consumer that
-/// resolves the name receives a SEND already carrying it. The verb the
-/// server gates on is `badge & (1 << 63)`, the first verb bit; a name
-/// carrying it is seed-only (`QUERY_ENDPOINT` refuses it).
+/// resolves the name receives a SEND already carrying it. A name whose badge
+/// has a kind or a right, or which carries `GRANT`, is seed-only
+/// (`QUERY_ENDPOINT` refuses it; [`ProvidedName::seed_only`]).
 #[derive(Clone, Debug)]
 pub struct ProvidedName
 {
     pub name: String,
+    /// The entry's kind and rights over identity 1 for an entry naming a kind,
     /// `1 << 63` for an `:auth` or `:grant` entry (carries the
-    /// verb-authority bit), `1` for a `:deny` entry (present but
-    /// gate-failing), `0` for a bare entry (unbadged — published via
+    /// verb-authority bit), `1` for a `:deny` entry (the client kind with no
+    /// rights, gate-failing), `0` for a bare entry (unbadged — published via
     /// `cap_derive`, not `cap_derive_badge`).
     pub badge: u64,
-    /// `true` for a `:grant` entry: svcmgr publishes its SEND with
-    /// `GRANT`, so a recipe seeding the name can move caps to the provider.
-    /// Such a name is seed-only, as every verb-bit name is, so
+    /// `true` for a `:grant` entry, or one naming a kind with `:grant`:
+    /// svcmgr publishes its SEND with `GRANT`, so a recipe seeding the name
+    /// can move caps to the provider. Such a name is seed-only, so
     /// `QUERY_ENDPOINT` never yields `GRANT`.
     pub grant: bool,
+}
+
+impl ProvidedName
+{
+    /// Whether svcmgr publishes the name seed-only: its badge has a kind or a
+    /// right ([`provides::badge_is_authority`]), or it carries `GRANT`.
+    #[must_use]
+    pub const fn seed_only(&self) -> bool
+    {
+        self.grant || provides::badge_is_authority(self.badge)
+    }
 }
 
 /// Directory svcmgr scans for service definitions. Absolute path
@@ -790,12 +809,20 @@ mod tests
     #[test]
     fn handover_needs_the_authority_bit()
     {
-        let auth = ipc::svcmgr_labels::HANDOVER_AUTHORITY;
-        assert!(handover_permitted(auth, false));
-        assert!(handover_permitted(auth | 0x10, false));
+        use ipc::badge::{Badge, Kind, Rights};
+        use ipc::svcmgr_labels::{HANDOVER_AUTHORITY, HANDOVER_BADGE, PUBLISH_BADGE};
+        assert!(handover_permitted(HANDOVER_BADGE, false));
+        assert!(handover_permitted(HANDOVER_BADGE | 0x10, false));
         assert!(!handover_permitted(0, false));
+        assert!(!handover_permitted(PUBLISH_BADGE, false));
+        // The right on another kind (the stop kind) is no handover authority.
         assert!(!handover_permitted(
-            ipc::svcmgr_labels::PUBLISH_AUTHORITY,
+            Badge::with_identity_bits(ipc::stop_labels::STOP_AUTHORITY, HANDOVER_AUTHORITY, 0)
+                .raw(),
+            false
+        ));
+        assert!(!handover_permitted(
+            Badge::with_identity_bits(Kind::CLIENT, Rights::NONE, u64::MAX).raw(),
             false
         ));
     }
@@ -886,7 +913,7 @@ mod tests
     fn handover_is_honoured_only_once()
     {
         assert!(!handover_permitted(
-            ipc::svcmgr_labels::HANDOVER_AUTHORITY,
+            ipc::svcmgr_labels::HANDOVER_BADGE,
             true
         ));
     }

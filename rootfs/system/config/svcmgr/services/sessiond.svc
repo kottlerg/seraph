@@ -11,9 +11,14 @@
 # to a stop-authority holder (oomd) with a stop-badged SEND on its endpoint:
 # sessiond lists each started session and the jobs of its leader, and stops
 # one by its key. The one provided name is `:grant`, the operator authority,
-# which carries no stop bit: its seeders hold it with GRANT, since an
+# which is not of the stop kind: its seeders hold it with GRANT, since an
 # interface hands sessiond the caps of each session (its end queue, the
 # relay, the stdio rings), which sessiond checks before it keeps any.
+#
+# The seeds are vfsd's and logd's session minters (`vfsd.sessions`,
+# `logd.sessions`), from which per-session namespace and log endpoints are to
+# be minted; no other shipped recipe but svctest's seeds them. sessiond takes
+# both at start and holds them, and does not start without them.
 #
 # `reserve = yes` makes sessiond's own node a system-reserve node, so it lists
 # and stops while the free pool outside the reserve is spent; each session's
@@ -31,6 +36,7 @@ argv        = sessiond /programs/shell
 restart     = on_failure
 critical    = no
 namespace   = universal
+seed        = vfsd.sessions logd.sessions
 provides    = sessiond.operator:grant
 stop_source = program
 reserve     = yes

@@ -64,11 +64,47 @@ lifetime.
 |---|---|---|
 | logd's owner thread | `RECV` | receives on the endpoint, the only thread that does (§ Owner thread) |
 | every userspace sender | `SEND` (badged) | `STREAM_BYTES`, `STREAM_RECORD`, `STREAM_REGISTER_NAME` |
-| a service that seeds `logd.query` | `SEND|GRANT` badged `LOG_QUERY_AUTHORITY` | `QUERY_SLOTS`, `QUERY_HISTORY` (§ Queries), `LOG_SUBSCRIBE` from the `SUBSCRIBERS_MAX` pool (§ Subscriptions) |
-| a service that seeds `logd.follow` (an external sink) | `SEND|GRANT` badged `LOG_FOLLOW_AUTHORITY` | `QUERY_SLOTS`, `QUERY_HISTORY`, `LOG_SUBSCRIBE` from the `SINK_SUBSCRIBERS_MAX` pool |
-| a service that seeds `logd.control` | `SEND` badged `LOG_CONTROL_AUTHORITY` | `SINK_LIST`, `SINK_SET` (§ Sink control) |
-| a service that seeds `logd.flush` | `SEND` badged `LOG_FLUSH_AUTHORITY` | `LOG_FLUSH` (§ Flush barrier) |
+| a service that seeds `logd.query` | `SEND|GRANT` badged with the query right (`LOG_QUERY_AUTHORITY`) | `QUERY_SLOTS`, `QUERY_HISTORY` (§ Queries), `LOG_SUBSCRIBE` from the `SUBSCRIBERS_MAX` pool (§ Subscriptions) |
+| a service that seeds `logd.follow` (an external sink) | `SEND|GRANT` badged with the follow right (`LOG_FOLLOW_AUTHORITY`) | `QUERY_SLOTS`, `QUERY_HISTORY`, `LOG_SUBSCRIBE` from the `SINK_SUBSCRIBERS_MAX` pool |
+| a service that seeds `logd.control` | `SEND` badged with the control right (`LOG_CONTROL_AUTHORITY`) | `SINK_LIST`, `SINK_SET` (§ Sink control) |
+| a service that seeds `logd.flush` | `SEND` badged with the flush right (`LOG_FLUSH_AUTHORITY`) | `LOG_FLUSH` (§ Flush barrier) |
+| a service that seeds `logd.sessions` | `SEND` badged `SESSION_MINTER_BADGE` | none (§ Badge kinds) |
 | real-logd on its first launch, or on a restart before procmgr reports init reaped | `SEND` (un-badged) | single-use `HANDOVER_PULL` drain to init-logd, then `HANDOVER_RELEASE` (a failed call retried for up to `RELEASE_RETRY_BUDGET_US` (1 s); repeated after a further drain while init-logd defers it), then deleted via `cap_delete` whether or not it was acked. Absent (`cap[1]` reads as `0`) on a later restart. Each call is bounded by `HANDOVER_CALL_TIMEOUT_MS` (1 s) |
+
+### Badge kinds
+
+The endpoint's badges use the kind and rights layout
+([docs/capability-model.md](../../../docs/capability-model.md) § Kind and rights pattern):
+identity bits 0 to 47, rights bits 48 to 59, kind bits 60 to 63. logd serves a label only on a badge
+of the label's kind that carries the label's rights (`log_labels::served_on`).
+
+| Kind | Code | Rights | Served |
+|---|---|---|---|
+| client | 0 | query (0, `LOG_QUERY_AUTHORITY`), flush (1, `LOG_FLUSH_AUTHORITY`), control (2, `LOG_CONTROL_AUTHORITY`), follow (3, `LOG_FOLLOW_AUTHORITY`) | the labels below |
+| session minter | 1 | none | no label |
+
+| Label | Served on |
+|---|---|
+| `STREAM_BYTES`, `STREAM_RECORD`, `STREAM_REGISTER_NAME` | any client badge, whatever its rights |
+| `QUERY_SLOTS`, `QUERY_HISTORY`, `LOG_SUBSCRIBE` | a client badge with the query or the follow right |
+| `SINK_LIST`, `SINK_SET` | a client badge with the control right |
+| `LOG_FLUSH` | a client badge with the flush right |
+
+- A process badge procmgr draws is a client badge with no rights over 48 bits of identity
+  ([`log_badges`](../../../shared/ipc/src/log_badges.rs)), and `LOG_BADGE_INIT` and
+  `LOG_BADGE_PROCMGR` carry no rights, so every sender serves the stream labels and no other.
+- svcmgr mints each authority name from its master-log source over identity 0 with
+  `log_labels::authority_badge(right)`, and publishes it seed-only: `logd.query`, `logd.flush`,
+  `logd.control`, `logd.follow`.
+- The session minter is `log_labels::SESSION_MINTER_BADGE`, the session-minter kind over identity
+  0. svcmgr mints it from its master-log source, without `GRANT`, and publishes it seed-only as
+  `logd.sessions`; sessiond's and svctest's recipes seed it. logd serves no label on it; labels
+  that open a per-session log endpoint through it are design intent; not yet implemented.
+- A stream label on a badge of another kind makes no slot: a `STREAM_RECORD` is answered
+  `RECORD_REJECTED`, and `STREAM_BYTES` and `STREAM_REGISTER_NAME` get an empty reply (label 0)
+  and are dropped.
+- A query, subscribe or sink label on a badge that does not serve it is refused `QUERY_DENIED`, a
+  `LOG_FLUSH` `FLUSH_DENIED`.
 
 ## Labels accepted
 
@@ -401,16 +437,15 @@ is among logd's most recent evictions (§ Wait-set).
 ## Queries
 
 Two labels read the badge table, the retired slots, and the history. They are
-served only on a badge carrying `log_labels::LOG_QUERY_AUTHORITY` (`1 << 63`)
-or `log_labels::LOG_FOLLOW_AUTHORITY` (`1 << 60`), each a
-[verb bit](../../../docs/capability-model.md#verb-bit-authority-pattern):
+served only on a client badge carrying `log_labels::LOG_QUERY_AUTHORITY` or
+`log_labels::LOG_FOLLOW_AUTHORITY` (§ Badge kinds):
 svcmgr mints a `SEND|GRANT` on the master log endpoint with each badge from its
 master-log source and publishes them seed-only as `logd.query` and
 `logd.follow`
 ([`.svc` Service Definitions](../../svcmgr/docs/service-definitions.md) § `seed`),
 so only a recipe that seeds a name holds it. The two differ only in the pool a
 subscription on them draws from (§ Subscriptions). No sender's badge carries a
-verb bit: a process badge procmgr draws is 48 bits of identity, below every verb bit
+right: a process badge procmgr draws is 48 bits of identity, below every rights bit
 ([`log_badges`](../../../shared/ipc/src/log_badges.rs)), and `LOG_BADGE_INIT` and
 `LOG_BADGE_PROCMGR` carry none. A query on any other badge is refused with
 `QUERY_DENIED`.
@@ -421,7 +456,7 @@ it owns, as it serves the stream labels (§ Owner thread), and calls no other
 service to answer it, so none of them waits on another service (§ Death-queue
 resync gives the deadlock a call to procmgr would risk). The wire format is
 defined in `ipc::log_query` and `ipc::log_control`. Every request carries
-`ipc::LOG_LABELS_VERSION` (10) in `data[0]`, which logd checks on every request.
+`ipc::LOG_LABELS_VERSION` (11) in `data[0]`, which logd checks on every request.
 The reply's label carries the status in bits 0-15, the reply's entry count in
 bits 16-31, and in bit 32 whether more entries follow this page:
 
@@ -559,7 +594,7 @@ logd answers `QUERY_DENIED` on a badge with neither `LOG_QUERY_AUTHORITY` nor
 capability or a signal that is not a Notification or lacks the notify right, and
 `QUERY_FULL` when the badge's pool has no free subscription. A refused request
 leaves logd holding none of its capabilities. Subscriptions come from two
-pools, kept apart by the verb bit of the SEND the request arrives on, each a
+pools, kept apart by the right of the badge of the SEND the request arrives on, each a
 [docs/limits.md](../../../docs/limits.md) row:
 
 | Pool | Badge | Subscriptions |
@@ -621,7 +656,7 @@ no call and takes no wake-up, and neither side polls.
 
 Two labels read and change logd's device sinks (§ Output sinks) and their
 settings ([sinks.md](sinks.md) § Settings). They are served only on a badge
-carrying `log_labels::LOG_CONTROL_AUTHORITY` (`1 << 61`), a verb bit svcmgr
+carrying `log_labels::LOG_CONTROL_AUTHORITY` (§ Badge kinds), a right svcmgr
 mints on a SEND, without `GRANT`, from its master-log source and publishes
 seed-only as `logd.control`; any other badge is refused `QUERY_DENIED`. The
 wire format is defined in `ipc::log_control`.
@@ -837,13 +872,12 @@ Each holder of the barrier's authority holds it for one such act:
 | crashd | its decline of a fault ([crashd operation](../../crashd/docs/operation.md) § Per Fault) | the fault's report, since the decline can end logd itself |
 | svctest | its `logd_sinks` phase's framebuffer cases, and that phase's stop of the serial driver, which stalls the serial sink ([svctest](../../svctest/README.md)); its `logd_flush` phase tests the barrier itself; its `logd_flood` phase's probe lines, each sent only once the probe holds fewer than `HOLD_WINDOW` lines unwritten (§ Hold window) | the lines of the phases before, the windows the boot's whole-lines checks read among them; for the probe, the room in its window, counted only from a `FLUSHED` answer given while every `hold` sink was served (`SINK_LIST`), since one given while no sink holds says nothing of a window |
 
-The label is served only on a badge carrying `log_labels::LOG_FLUSH_AUTHORITY` (`1 << 62`, a
-[verb bit](../../../docs/capability-model.md#verb-bit-authority-pattern)). svcmgr mints a SEND on
-the master log endpoint with that badge from its master-log source and publishes it seed-only as
-`logd.flush` ([`.svc` Service Definitions](../../svcmgr/docs/service-definitions.md) § `seed`).
-The recipes of the holders above seed it, and no other. A request on any other badge, `logd.query`'s
-included, is refused `FLUSH_DENIED`, and a query on `logd.flush` is refused `QUERY_DENIED`
-(§ Queries).
+The label is served only on a badge carrying `log_labels::LOG_FLUSH_AUTHORITY` (§ Badge kinds).
+svcmgr mints a SEND on the master log endpoint with that badge from its master-log source and
+publishes it seed-only as `logd.flush`
+([`.svc` Service Definitions](../../svcmgr/docs/service-definitions.md) § `seed`). The recipes of
+the holders above seed it, and no other. A request on any other badge, `logd.query`'s included, is
+refused `FLUSH_DENIED`, and a query on `logd.flush` is refused `QUERY_DENIED` (§ Queries).
 
 The owner answers at once and waits on nothing. It reads the `hold` sinks' cursors, the history's
 next `seq` and the writers' state, and calls no service. A flush
@@ -851,7 +885,7 @@ does not wait inside logd: the caller asks again. The wire format is defined in 
 
 | Request word | Content |
 |---|---|
-| `data[0]` | `LOG_LABELS_VERSION` (10), checked on every request |
+| `data[0]` | `LOG_LABELS_VERSION` (11), checked on every request |
 | `data[1]` | flags: bit 0 (`AGAIN`) set to ask again for the token in `data[2]`, clear for a new flush; bit 1 (`ORDERLY`) set for a flush before an orderly end of the system; bit 2 (`RESUME`) set for one after an orderly end that did not happen; any other bit, or both `ORDERLY` and `RESUME`, set: `FLUSH_INVALID` |
 | `data[2]` | the token of an earlier answer, with `AGAIN` |
 
@@ -1026,8 +1060,8 @@ that drain or the next), so it asks the main thread for a resync
 
 1. The owner, at the main thread's call, snapshots the badges of its child
    slots: every badge at or above `log_badges::LOG_BADGE_FIRST_CHILD` with no
-   `ipc::VERB_BIT_MASK` bit, which only procmgr-spawned children carry. A
-   `LOG_QUERY_AUTHORITY` badge (§ Queries) that sent a stream label has a slot
+   kind or rights bit (`badge & !IDENTITY_MASK == 0`), which only procmgr-spawned children carry.
+   A `LOG_QUERY_AUTHORITY` badge (§ Queries) that sent a stream label has a slot
    but is no candidate.
 2. A helper thread walks procmgr's live badges with
    [`QUERY_LIVE_PROCESSES`](../../procmgr/docs/ipc-interface.md) through the

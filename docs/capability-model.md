@@ -817,21 +817,28 @@ external publisher MUST NOT publish a verb-bit cap there
 § Label 3 and § Label 4).
 
 § Kind and rights pattern below replaces this pattern. procmgr's main and crash
-endpoints and memmgr's endpoint gate their labels on it; on every other endpoint
+endpoints, memmgr's, svcmgr's, logd's master and vfsd's service endpoints, and
+every stop source's stop check gate their labels on it; on every other endpoint
 this section's pattern still holds, and the move to the kind and rights pattern
 is design intent; not yet implemented.
 
 ### Kind and rights pattern
 
 Implementation status: implemented for procmgr's main endpoint, procmgr's crash
-endpoint and memmgr, which mint and decode their badges through the badge type
-`ipc::badge::Badge`
+endpoint, memmgr, svcmgr, logd's master endpoint, vfsd's service endpoint, and
+the stop kind on every stop source's endpoint, which mint and decode their
+badges through the badge type `ipc::badge::Badge`
 ([procmgr IPC Interface](../services/procmgr/docs/ipc-interface.md) § Messages;
 [memmgr IPC Interface](../services/memmgr/docs/ipc-interface.md) § Badge
-Discipline). procmgr's launcher, job-control, view-installer, session-creator
-and job-root kinds are design intent; not yet implemented. Every other endpoint
-this section names is design intent; not yet implemented: it gates its labels
-as § Verb-bit authority pattern says.
+Discipline; [svcmgr IPC Interface](../services/svcmgr/docs/ipc-interface.md)
+§ Badge discipline; [logd IPC Interface](../services/logd/docs/ipc-interface.md)
+§ Endpoint; [vfsd IPC Interface](../services/vfsd/docs/vfs-ipc-interface.md)
+§ Service endpoint badges). procmgr's launcher, job-control, view-installer,
+session-creator and job-root kinds, the labels on logd's and vfsd's
+session-minter kinds, and sessiond's operator right as a right of kind 0 are
+design intent; not yet implemented. Every other endpoint this section names is
+design intent; not yet implemented: it gates its labels as § Verb-bit authority
+pattern says.
 
 Every endpoint that gates labels on its callers' badges reads a badge as three
 fields:

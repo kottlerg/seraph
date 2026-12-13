@@ -442,7 +442,7 @@ the one class, and sessiond its one source.
   whose recipe sets the key, svcmgr returns a SEND derived from the original of that service's
   endpoint, which it holds for the service's life
   ([Supervision § Restart Authority](supervision.md#restart-authority)), badged with the stop
-  verb bit, and the class the recipe names. oomd keeps no source between acts: it asks for the list
+  kind, and the class the recipe names. oomd keeps no source between acts: it asks for the list
   at each act, so a source that started, restarted or ended since is found as it is, and deletes
   the SENDs it received once the act is done. The endpoint persists across the source's restarts,
   so a SEND that is still held reaches the next instance. A message carries at most
@@ -455,7 +455,7 @@ the one class, and sessiond its one source.
   process a source started outlives it and each instance starts with no candidate. A source is
   reached on its service endpoint, so the `.svc` parser rejects the key on a recipe without
   `provides`; on one with a bare `provides` entry, whose unbadged SEND any holder could badge with
-  the stop bit; and with `restart = never`, since svcmgr lists only a source it supervises.
+  the stop kind; and with `restart = never`, since svcmgr lists only a source it supervises.
 - **Protocol.** Every source serves the same two labels, from one shared label module: a paged list
   of its candidates, each with a key, a rank, a name and the pages of its subtree; and the stop of
   one candidate, named by its key. A key names one candidate and no other across the source's

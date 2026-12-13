@@ -11,7 +11,7 @@
 //! sessiond serves every label on the one endpoint its recipe provides, as
 //! [`crate::published_names::SESSIOND_OPERATOR`], badged
 //! [`OPERATOR_AUTHORITY`]: the interface labels on a badge carrying that bit,
-//! and [`crate::stop_labels`] on a badge carrying
+//! and [`crate::stop_labels`] on a badge of the stop kind
 //! [`crate::stop_labels::STOP_AUTHORITY`], which only the SEND svcmgr hands a
 //! stop-authority holder carries. Each refuses every other badge with
 //! [`UNAUTHORIZED`]. The interface labels avoid the stop labels' values.
@@ -31,7 +31,7 @@ pub const OPERATOR_AUTHORITY: u64 = 1u64 << 63;
 
 const _: () = core::assert!(
     OPERATOR_AUTHORITY & crate::VERB_BIT_MASK != 0
-        && OPERATOR_AUTHORITY & crate::stop_labels::STOP_AUTHORITY == 0
+        && !crate::stop_labels::is_stop_badge(OPERATOR_AUTHORITY)
 );
 
 /// Register an interface: `data[0]` its nonce, nonzero, `data[1]`
@@ -84,7 +84,7 @@ pub const START_SESSION: u64 = 4;
 /// The reply label of a handled request.
 pub const SUCCESS: u64 = 0;
 /// The badge carries neither [`OPERATOR_AUTHORITY`] nor, for the stop
-/// labels, `stop_labels::STOP_AUTHORITY`. Equal to
+/// labels, the stop kind `stop_labels::STOP_AUTHORITY`. Equal to
 /// `stop_labels::UNAUTHORIZED`.
 pub const UNAUTHORIZED: u64 = 1;
 /// No registered interface holds the nonce: the interface registers again.

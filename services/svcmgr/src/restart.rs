@@ -144,7 +144,8 @@ pub(crate) fn mint_debug_authority(ctx: &RestartCtx) -> u64
     .unwrap_or(0)
 }
 
-/// Mint a `STOP_AUTHORITY` SEND on svcmgr's own service endpoint for a
+/// Mint a SEND of the stop kind (`STOP_AUTHORITY`, badged `STOP_BADGE`) on
+/// svcmgr's own service endpoint for a
 /// `stop_authority` service's bootstrap round. `0` when the derive fails,
 /// and the slot is then absent.
 pub(crate) fn mint_stop_authority(ctx: &RestartCtx) -> u64
@@ -152,7 +153,7 @@ pub(crate) fn mint_stop_authority(ctx: &RestartCtx) -> u64
     syscall::cap_derive_badge(
         ctx.service_ep,
         syscall::RIGHTS_EP_SEND,
-        ipc::stop_labels::STOP_AUTHORITY,
+        ipc::stop_labels::STOP_BADGE,
     )
     .unwrap_or(0)
 }
@@ -598,7 +599,7 @@ pub struct RestartCtx
 {
     pub procmgr_ep: u64,
     /// svcmgr's own service endpoint, from which it mints a
-    /// `stop_authority = yes` service's `STOP_AUTHORITY` SEND.
+    /// `stop_authority = yes` service's SEND of the stop kind (`STOP_AUTHORITY`).
     pub service_ep: u64,
     pub bootstrap_ep: u64,
     pub ipc_buf: *mut u64,

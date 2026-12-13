@@ -25,12 +25,17 @@
 //! [`published_names::LOGD_QUERY`](crate::published_names::LOGD_QUERY),
 //! [`published_names::LOGD_FOLLOW`](crate::published_names::LOGD_FOLLOW),
 //! [`published_names::LOGD_CONTROL`](crate::published_names::LOGD_CONTROL),
-//! [`published_names::LOGD_FLUSH`](crate::published_names::LOGD_FLUSH), and each
-//! provider name whose badge carries a verb bit ([`crate::VERB_BIT_MASK`]; the
-//! `:auth` and `:grant` entries, today `pwrmgr.shutdown`, `acpid.power`,
-//! `swapd.restore`, `sessiond.operator` and `crashd.core`) resolve only
-//! through a recipe's `seed = ...` line, and
-//! `QUERY_ENDPOINT` answers them `UNKNOWN_NAME`. A name resolves to a SEND
+//! [`published_names::LOGD_FLUSH`](crate::published_names::LOGD_FLUSH),
+//! the session minters
+//! [`published_names::VFSD_SESSIONS`](crate::published_names::VFSD_SESSIONS) and
+//! [`published_names::LOGD_SESSIONS`](crate::published_names::LOGD_SESSIONS), and
+//! each provider name whose badge has a bit from 48 to 63 set (a kind or a
+//! right) or whose entry carries `:grant` (today the `:auth` and `:grant`
+//! entries `pwrmgr.shutdown`, `acpid.power`, `swapd.restore`,
+//! `sessiond.operator` and `crashd.core`) resolve only through a recipe's
+//! `seed = ...` line, and `QUERY_ENDPOINT` answers them `UNKNOWN_NAME`. A
+//! client-kind entry with no rights, such as `stopsrc.ctl:client` in an svctest
+//! image, is public. A name resolves to a SEND
 //! without `GRANT`, apart from [`published_names::DEVMGR_BIND`](crate::published_names::DEVMGR_BIND), which its
 //! seeds receive with `GRANT`, since `devmgr_labels::BIND_DRIVERS` moves a cap
 //! to devmgr, [`published_names::MEMMGR_SWAP`](crate::published_names::MEMMGR_SWAP), whose seeds move caps to memmgr,
@@ -132,14 +137,14 @@ pub const ACPID_DENY: &[u8] = b"acpid.deny";
 /// recipe, whose fixture mounts the hot-added disk's data partition through it.
 pub const VFSD_MOUNT: &[u8] = b"vfsd.mount";
 
-/// SEND on vfsd's service endpoint badged `vfsd_labels::DENY_BADGE`,
-/// which carries no verb bit: the negative-test twin of [`VFSD_MOUNT`].
+/// SEND on vfsd's service endpoint badged `vfsd_labels::DENY_BADGE`, a
+/// client badge with no rights: the negative-test twin of [`VFSD_MOUNT`].
 /// Seed-only and seeded only by svctest.
 pub const VFSD_DENY: &[u8] = b"vfsd.deny";
 
 /// `SEND|GRANT` on svcmgr's service endpoint badged
 /// `svcmgr_labels::PUBLISHED_SEND_BADGE`, the published [`SVCMGR`] SEND's
-/// badge, which carries no verb bit: a request through it can carry caps,
+/// badge, a client badge with no rights: a request through it can carry caps,
 /// which svcmgr deletes on every label. Seed-only, its seeds keeping
 /// `GRANT`, and seeded only by svctest, whose stray-cap phase drives that
 /// deletion.
@@ -211,3 +216,21 @@ pub const SESSIOND_OPERATOR: &[u8] = b"sessiond.operator";
 /// Core), whose request moves the account the snapshot is charged to.
 /// Seed-only; seeded only by svctest's recipe, for its `crashd_live_core` phase.
 pub const CRASHD_CORE: &[u8] = b"crashd.core";
+
+/// SEND on vfsd's service endpoint badged
+/// `vfsd_labels::SESSION_MINTER_BADGE`, of vfsd's session-minter kind: the
+/// capability from which per-session namespace endpoints are to be minted
+/// (docs/capability-model.md § Kind and rights pattern). vfsd serves no label
+/// on it. init mints it and endows svcmgr with it. Seed-only, without
+/// `GRANT`; seeded by sessiond's recipes, and by svctest, whose
+/// `vfsd_session_minter` phase checks that vfsd refuses it every label.
+pub const VFSD_SESSIONS: &[u8] = b"vfsd.sessions";
+
+/// SEND on the master log endpoint badged
+/// `log_labels::SESSION_MINTER_BADGE`, of logd's session-minter kind: the
+/// capability from which per-session log endpoints are to be minted
+/// (docs/capability-model.md § Kind and rights pattern). logd serves no label
+/// on it. svcmgr mints it from its master-log source. Seed-only, without
+/// `GRANT`; seeded by sessiond's recipes, and by svctest, whose
+/// `logd_session_minter` phase checks that logd refuses it every label.
+pub const LOGD_SESSIONS: &[u8] = b"logd.sessions";

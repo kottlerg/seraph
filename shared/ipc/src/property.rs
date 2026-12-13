@@ -29,7 +29,9 @@
 //! entries ([`unpack_list_entry`], [`unpack_child_entry`]); memmgr reads a
 //! request's destination ([`dest_spans`]) and classes its labels
 //! ([`is_node_label`], [`node_label_right`], [`is_object_label`]) and gates
-//! them on a badge's kind and rights ([`served_on`]), and
+//! them on a badge's kind and rights ([`served_on`]), svcmgr, logd and vfsd
+//! gate their labels likewise ([`svcmgr_labels::served_on`],
+//! [`log_labels::served_on`], [`vfsd_labels::served_on`]), and
 //! its client its grant reply ([`memmgr_grant_layout`]); vfsd reads its boot
 //! device record ([`BootDevice::from_words`]), devmgr a PCI function word
 //! ([`PciLocation::from_word`]) and a `MINT_CLASS_SEND` request's class name
@@ -122,8 +124,9 @@ use crate::svcmgr_labels::{
 };
 use crate::vfsd_bootstrap::{BOOT_DEVICE_WORDS, BootDevice};
 use crate::{
-    IpcMessage, LOG_LABELS_VERSION, bootstrap_errors, devmgr_dma_labels, devmgr_errors,
-    memmgr_errors, memmgr_grant_layout, memmgr_labels, name_block,
+    IpcMessage, LOG_LABELS_VERSION, bootstrap_errors, devmgr_dma_labels, devmgr_errors, log_labels,
+    memmgr_errors, memmgr_grant_layout, memmgr_labels, name_block, stop_labels, stream_labels,
+    svcmgr_labels, vfsd_labels,
 };
 
 /// Words of an input before a message's data words: its label, its shape
@@ -310,6 +313,9 @@ fn messages_hold(words: &[u64], shape: u64)
     grant_layout_holds(&msg);
     memmgr_label_holds(at(0));
     memmgr_gate_holds(at(0), at(META_WORDS), u16::from(byte(shape, 4)) << 4);
+    svcmgr_gate_holds(at(0), at(META_WORDS), u16::from(byte(shape, 5)) << 4);
+    log_gate_holds(at(0), at(META_WORDS), u16::from(byte(shape, 6)) << 4);
+    vfsd_gate_holds(at(0), at(META_WORDS), u16::from(byte(shape, 7)) << 4);
     stream_label_holds(at(0));
     pci_location_holds(at(0));
     process_reason_holds(at(META_WORDS), at(META_WORDS + 1), at(0));
@@ -2350,6 +2356,158 @@ pub(crate) fn memmgr_gate_holds(opcode: u64, raw: u64, more: u16)
             "a badge with more rights was refused a label"
         );
     }
+}
+
+/// Whether a badge with more rights of its kind is still served `opcode` by
+/// `gate`, the additive half of each kind-and-rights gate's contract.
+fn wider_still_served(gate: fn(u64, u64) -> bool, opcode: u64, badge: Badge, more: u16)
+{
+    let Some(more) = Rights::from_raw(more)
+    else
+    {
+        return;
+    };
+    let wider =
+        Badge::with_identity_bits(badge.kind(), badge.rights().union(more), badge.identity());
+    assert!(
+        gate(opcode, wider.raw()),
+        "a badge with more rights was refused a label"
+    );
+}
+
+/// [`svcmgr_labels::served_on`] serves the stop labels on the stop kind
+/// alone, and the client labels on a client badge carrying the label's right:
+/// handover on [`svcmgr_labels::HANDOVER_AUTHORITY`], publish on
+/// [`svcmgr_labels::PUBLISH_AUTHORITY`], query on any; no other label is
+/// served; and a badge carrying more rights of its kind is served every label
+/// the badge is (`services/svcmgr/docs/ipc-interface.md` § Badge discipline).
+pub(crate) fn svcmgr_gate_holds(opcode: u64, raw: u64, more: u16)
+{
+    let badge = Badge::from_raw(raw);
+    if !svcmgr_labels::served_on(opcode, raw)
+    {
+        return;
+    }
+    let defined = match opcode
+    {
+        svcmgr_labels::HANDOVER_COMPLETE => Some((Kind::CLIENT, svcmgr_labels::HANDOVER_AUTHORITY)),
+        svcmgr_labels::PUBLISH_ENDPOINT => Some((Kind::CLIENT, svcmgr_labels::PUBLISH_AUTHORITY)),
+        svcmgr_labels::QUERY_ENDPOINT => Some((Kind::CLIENT, Rights::NONE)),
+        svcmgr_labels::LIST_STOP_SOURCES
+        | stop_labels::STOP_CANDIDATE
+        | stop_labels::LIST_CANDIDATES => Some((stop_labels::STOP_AUTHORITY, Rights::NONE)),
+        _ => None,
+    };
+    assert!(
+        defined.is_some(),
+        "svcmgr served a label it does not define"
+    );
+    let Some((kind, right)) = defined
+    else
+    {
+        return;
+    };
+    assert!(badge.kind() == kind, "a label was served on another kind");
+    assert!(
+        badge.rights().contains(right),
+        "a label was served without its right"
+    );
+    wider_still_served(svcmgr_labels::served_on, opcode, badge, more);
+}
+
+/// [`log_labels::served_on`] serves the stream labels on any client badge,
+/// the query labels on one carrying the query or the follow right, the sink
+/// labels on one carrying the control right and the flush label on one
+/// carrying the flush right; no label on another kind, the session minter
+/// among them; and a badge carrying more rights of its kind is served every
+/// label the badge is (`services/logd/docs/ipc-interface.md` § Endpoint).
+pub(crate) fn log_gate_holds(label_id: u64, raw: u64, more: u16)
+{
+    let badge = Badge::from_raw(raw);
+    assert!(
+        !(badge.kind() == log_labels::SESSION_MINTER && log_labels::served_on(label_id, raw)),
+        "a label was served on the session minter"
+    );
+    if !log_labels::served_on(label_id, raw)
+    {
+        return;
+    }
+    assert!(
+        badge.kind() == Kind::CLIENT,
+        "a label was served on another kind"
+    );
+    let rights = badge.rights();
+    let defined = match label_id
+    {
+        stream_labels::STREAM_BYTES
+        | stream_labels::STREAM_RECORD
+        | stream_labels::STREAM_REGISTER_NAME => true,
+        log_labels::QUERY_SLOTS | log_labels::QUERY_HISTORY | log_labels::LOG_SUBSCRIBE =>
+        {
+            assert!(
+                rights.contains(log_labels::LOG_QUERY_AUTHORITY)
+                    || rights.contains(log_labels::LOG_FOLLOW_AUTHORITY),
+                "a query was served without the query or follow right"
+            );
+            true
+        }
+        log_labels::SINK_LIST | log_labels::SINK_SET =>
+        {
+            assert!(
+                rights.contains(log_labels::LOG_CONTROL_AUTHORITY),
+                "a sink label was served without the control right"
+            );
+            true
+        }
+        log_labels::LOG_FLUSH =>
+        {
+            assert!(
+                rights.contains(log_labels::LOG_FLUSH_AUTHORITY),
+                "a flush was served without the flush right"
+            );
+            true
+        }
+        _ => false,
+    };
+    assert!(defined, "logd served a label it does not define");
+    wider_still_served(log_labels::served_on, label_id, badge, more);
+}
+
+/// [`vfsd_labels::served_on`] serves each service label on a client badge
+/// carrying the label's right (mount for `MOUNT` and `UNMOUNT`, seed for
+/// `GET_SYSTEM_ROOT_CAP`, swap for `GET_SWAP_PARTITION`); no label on another
+/// kind, the session minter among them; and a badge carrying more rights of
+/// its kind is served every label the badge is
+/// (`services/vfsd/docs/vfs-ipc-interface.md` § Service endpoint badges).
+pub(crate) fn vfsd_gate_holds(opcode: u64, raw: u64, more: u16)
+{
+    let badge = Badge::from_raw(raw);
+    if !vfsd_labels::served_on(opcode, raw)
+    {
+        return;
+    }
+    let defined = match opcode
+    {
+        vfsd_labels::MOUNT | vfsd_labels::UNMOUNT => Some(vfsd_labels::MOUNT_AUTHORITY),
+        vfsd_labels::GET_SYSTEM_ROOT_CAP => Some(vfsd_labels::SEED_AUTHORITY),
+        vfsd_labels::GET_SWAP_PARTITION => Some(vfsd_labels::SWAP_AUTHORITY),
+        _ => None,
+    };
+    assert!(defined.is_some(), "vfsd served a label it does not define");
+    let Some(right) = defined
+    else
+    {
+        return;
+    };
+    assert!(
+        badge.kind() == Kind::CLIENT,
+        "a label was served on another kind"
+    );
+    assert!(
+        badge.rights().contains(right),
+        "a label was served without its right"
+    );
+    wider_still_served(vfsd_labels::served_on, opcode, badge, more);
 }
 
 // ── stream_labels: a STREAM_BYTES or STREAM_RECORD label ────────────────────

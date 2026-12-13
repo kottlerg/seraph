@@ -16,14 +16,14 @@ sessiond serves one endpoint, the one its recipe provides. svcmgr publishes a SE
 end queue, relay and stdio caps to sessiond, and so lets it send any cap: sessiond checks the type
 and rights of each cap a request carries (`cap_info`) before it keeps or forwards one, replies
 `INVALID_ARGUMENT` to a cap that fails, and deletes every cap it does not keep. A stop-authority
-holder receives a SEND on it badged `stop_labels::STOP_AUTHORITY` from svcmgr's `LIST_STOP_SOURCES`
-([svcmgr IPC Interface](../../svcmgr/docs/ipc-interface.md) § Label 7). The endpoint persists across
-sessiond's restarts, so a SEND that is held reaches the next instance.
+holder receives a SEND on it of the stop kind (`stop_labels::STOP_BADGE`) from svcmgr's
+`LIST_STOP_SOURCES` ([svcmgr IPC Interface](../../svcmgr/docs/ipc-interface.md) § Label 7). The
+endpoint persists across sessiond's restarts, so a SEND that is held reaches the next instance.
 
 | Badge carries | Labels served | Any other label |
 |---|---|---|
-| `STOP_AUTHORITY` | `STOP_CANDIDATE` (5), `LIST_CANDIDATES` (6) | `UNAUTHORIZED` for an operator label, `UNKNOWN_OPCODE` otherwise |
-| `OPERATOR_AUTHORITY` | `REGISTER_INTERFACE` (1), `OPEN_SESSION` (2), `SESSION_STDIO` (3), `START_SESSION` (4) | `UNAUTHORIZED` for a stop label, `UNKNOWN_OPCODE` otherwise |
+| The stop kind (`stop_labels::is_stop_badge`) | `STOP_CANDIDATE` (5), `LIST_CANDIDATES` (6) | `UNAUTHORIZED` for an operator label, `UNKNOWN_OPCODE` otherwise |
+| `OPERATOR_AUTHORITY` (bit 63) | `REGISTER_INTERFACE` (1), `OPEN_SESSION` (2), `SESSION_STDIO` (3), `START_SESSION` (4) | `UNAUTHORIZED` for a stop label, `UNKNOWN_OPCODE` otherwise |
 | neither | none | `UNAUTHORIZED` |
 
 Every cap a request carries that sessiond does not keep or move is deleted, whatever the reply.
@@ -151,7 +151,7 @@ working directory, then `START_PROCESS`.
 
 ## Label 5: `STOP_CANDIDATE`
 
-On a `STOP_AUTHORITY` badge, as [svcmgr IPC Interface](../../svcmgr/docs/ipc-interface.md)
+On a stop-kind badge, as [svcmgr IPC Interface](../../svcmgr/docs/ipc-interface.md)
 § Label 5 specifies the label for every source. `data[0]` is the key:
 
 - A session's key, of a started session: sessiond destroys the leader, procmgr destroys every
@@ -165,7 +165,7 @@ On a `STOP_AUTHORITY` badge, as [svcmgr IPC Interface](../../svcmgr/docs/ipc-int
 
 ## Label 6: `LIST_CANDIDATES`
 
-On a `STOP_AUTHORITY` badge, as [svcmgr IPC Interface](../../svcmgr/docs/ipc-interface.md)
+On a stop-kind badge, as [svcmgr IPC Interface](../../svcmgr/docs/ipc-interface.md)
 § Label 6 specifies the label for every source. The walk visits each started session in slot
 order, the session first, then each child of its leader:
 

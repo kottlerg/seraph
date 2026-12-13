@@ -11,11 +11,11 @@
 //!
 //! The fixture serves them on the endpoint of the name its recipe provides,
 //! [`NAME`], on any badge, and serves [`crate::stop_labels`] there as well on
-//! a badge carrying [`crate::stop_labels::STOP_AUTHORITY`]; its labels avoid
+//! a badge of the stop kind [`crate::stop_labels::STOP_AUTHORITY`]; its labels avoid
 //! the stop labels' values.
 
-/// The name the fixture's recipe provides, badged `:deny`
-/// (`rootfs/system/config/svcmgr/tests/stopsrc.svc`).
+/// The name the fixture's recipe provides, as a client badge with no rights
+/// (`:client`, `rootfs/system/config/svcmgr/tests/stopsrc.svc`).
 pub const NAME: &[u8] = b"stopsrc.ctl";
 /// The name the fixture lists its job under.
 pub const JOB_NAME: &[u8] = b"stopsrc-job";

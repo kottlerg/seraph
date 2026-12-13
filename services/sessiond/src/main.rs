@@ -15,8 +15,11 @@
 //! interface hands it the leader's stdio pipes and death relay, and sessiond
 //! starts the leader with its own namespace root.
 //!
-//! sessiond is a stop source of the program class: on a badge carrying
-//! `stop_labels::STOP_AUTHORITY` it lists every started session and each
+//! It holds vfsd's and logd's session minters, seeded as `vfsd.sessions` and
+//! `logd.sessions`, and does not start without them.
+//!
+//! sessiond is a stop source of the program class: on a badge of the stop kind
+//! (`stop_labels::STOP_AUTHORITY`) it lists every started session and each
 //! leader's children, its jobs, and stops one by its key. A job goes first
 //! (`stop_labels::RANK_JOB`), then a whole session
 //! (`stop_labels::RANK_SESSION`). It refuses to open a session while memory
@@ -129,12 +132,27 @@ fn main() -> !
         reason = "the IPC buffer page is 4 KiB-aligned"
     )]
     let ipc_buf = info.ipc_buffer.cast::<u64>();
+    // Slot 0 is the service endpoint, then the recipe's seeds: vfsd's and
+    // logd's session minters (`vfsd.sessions`, `logd.sessions`).
     // SAFETY: ipc_buf is the registered IPC buffer page.
-    let endpoint = unsafe { ipc::bootstrap::request_slots::<1>(info.creator_endpoint, ipc_buf) }
-        .map_or(0, |[cap]| cap);
+    let [endpoint, vfsd_sessions, logd_sessions] =
+        unsafe { ipc::bootstrap::request_slots::<3>(info.creator_endpoint, ipc_buf) }
+            .unwrap_or([0; 3]);
     if endpoint == 0
     {
         std::os::seraph::log!(error: "no service endpoint");
+        syscall::thread_exit();
+    }
+    // The session minters stay in sessiond's capability space for its
+    // lifetime, the authority per-session namespace and log endpoints are
+    // minted from; sessiond does not start without both.
+    if vfsd_sessions == 0 || logd_sessions == 0
+    {
+        std::os::seraph::log!(
+            error: "no session minter (vfsd.sessions {}, logd.sessions {})",
+            vfsd_sessions != 0,
+            logd_sessions != 0
+        );
         syscall::thread_exit();
     }
     // The leader is the recipe's to name: the image that holds sessiond need
@@ -260,7 +278,7 @@ impl Sessiond
         {
             *slot = cap;
         }
-        let reply = if msg.badge & stop::STOP_AUTHORITY != 0
+        let reply = if stop::is_stop_badge(msg.badge)
         {
             match msg.label
             {

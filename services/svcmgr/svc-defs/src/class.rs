@@ -58,7 +58,7 @@ const VERB_BIT_FIRST: u32 = ipc::VERB_BIT_MASK.trailing_zeros();
 
 /// Whether `name` is 1 to `ipc::devmgr_labels::MAX_CLASS_NAME_BYTES`
 /// lowercase ASCII letters, digits, `-`, and `_`.
-fn valid_class_name(name: &str) -> bool
+pub(crate) fn valid_class_name(name: &str) -> bool
 {
     !name.is_empty()
         && name.len() <= ipc::devmgr_labels::MAX_CLASS_NAME_BYTES
@@ -135,32 +135,95 @@ pub fn parse_class(stem: &str, contents: &str) -> Result<ClassDefinition, ParseE
 
 /// The verb mask `value` names: space-separated bit positions of
 /// `ipc::VERB_BIT_MASK`, at least one, none repeated.
-fn parse_verbs(lineno: usize, value: &str) -> Result<u64, ParseError>
+pub(crate) fn parse_verbs(lineno: usize, value: &str) -> Result<u64, ParseError>
 {
     let mut mask = 0u64;
     for token in value.split_whitespace()
     {
-        let bit: u32 = token
-            .parse()
-            .map_err(|_| ParseError::InvalidValue(lineno, "verbs takes bit positions"))?;
-        let one = 1u64
-            .checked_shl(bit)
-            .filter(|&b| bit >= VERB_BIT_FIRST && b & ipc::VERB_BIT_MASK != 0)
-            .ok_or(ParseError::InvalidValue(
-                lineno,
-                "a verb bit outside VERB_BIT_MASK",
-            ))?;
-        if mask & one != 0
-        {
-            return Err(ParseError::InvalidValue(lineno, "a verb bit repeated"));
-        }
-        mask |= one;
+        mask = add_verb(mask, token).map_err(|why| ParseError::InvalidValue(lineno, why))?;
     }
+    verbs_mask(mask).map_err(|why| ParseError::InvalidValue(lineno, why))
+}
+
+/// One step of [`parse_verbs`]: `mask` with the bit `token` names added.
+/// Refused, with the reason, when `token` is no bit position, names a bit
+/// outside `ipc::VERB_BIT_MASK`, or names a bit `mask` already holds.
+pub(crate) fn add_verb(mask: u64, token: &str) -> Result<u64, &'static str>
+{
+    let bit: u32 = token.parse().map_err(|_| "verbs takes bit positions")?;
+    let one = 1u64
+        .checked_shl(bit)
+        .filter(|&b| bit >= VERB_BIT_FIRST && b & ipc::VERB_BIT_MASK != 0)
+        .ok_or("a verb bit outside VERB_BIT_MASK")?;
+    if mask & one != 0
+    {
+        return Err("a verb bit repeated");
+    }
+    Ok(mask | one)
+}
+
+/// The end of [`parse_verbs`]: the mask its tokens built, refused when it
+/// names no bit.
+pub(crate) fn verbs_mask(mask: u64) -> Result<u64, &'static str>
+{
     if mask == 0
     {
-        return Err(ParseError::InvalidValue(lineno, "verbs names no bit"));
+        return Err("verbs names no bit");
     }
     Ok(mask)
+}
+
+/// Bounded proofs of the class-file parser's contract (`crate::property`,
+/// docs/testing.md § Bounded verification, Parser proofs): the `verbs` value,
+/// the one value the parser decodes, is read exactly, by induction over its
+/// tokens. [`parse_verbs`] starts from the empty mask, which holds no bit
+/// outside `ipc::VERB_BIT_MASK`. The step harness proves that [`add_verb`]
+/// takes any mask within `ipc::VERB_BIT_MASK` and any token up to its bound
+/// to the mask the property's reading gives, again within the mask, or
+/// refuses the token where the reading does; the end harness proves that
+/// [`verbs_mask`] takes any such mask exactly when it names a bit. What lies
+/// outside them is the split of the value into tokens at whitespace and the
+/// loop that drives the steps in [`parse_verbs`], the line grammar
+/// (`svc_grammar::entries`), the key dispatch and the class name check in
+/// [`parse_class`]; the fuzz target `svcmgr-defs`, the replay of the
+/// checked-in inputs and the unit tests check them.
+#[cfg(kani)]
+mod proofs
+{
+    use crate::property;
+
+    /// Every token of at most 10 bytes, added to any mask within
+    /// `ipc::VERB_BIT_MASK`, is read exactly: 10 bytes hold each bit position
+    /// of the mask, one outside it on either side (`57`, `64`), a leading
+    /// sign or zero that `u32`'s parse takes (`+063`), a number past
+    /// `u32::MAX` (`4294967296`), and a token that is no number; a mask that
+    /// already holds the token's bit gives the repeat. The longest loop is the
+    /// walk of the token's bytes, so an unwind bound of the length and two
+    /// covers it.
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn every_short_verbs_token_is_read_exactly()
+    {
+        let mask: u64 = kani::any();
+        kani::assume(mask & !ipc::VERB_BIT_MASK == 0);
+        let bytes: [u8; 10] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        if let Ok(token) = core::str::from_utf8(&bytes[..len])
+        {
+            property::verb_step_holds(mask, token);
+        }
+    }
+
+    /// Every mask within `ipc::VERB_BIT_MASK` is taken at the end exactly
+    /// when it names a bit. The harness holds no loop.
+    #[kani::proof]
+    fn every_verbs_mask_is_taken_exactly_when_it_names_a_bit()
+    {
+        let mask: u64 = kani::any();
+        kani::assume(mask & !ipc::VERB_BIT_MASK == 0);
+        property::verbs_end_holds(mask);
+    }
 }
 
 #[cfg(test)]

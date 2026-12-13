@@ -80,8 +80,8 @@ Init runs three stages between `_start` and `sys_thread_exit`:
 3. **Handover** — load svcmgr and serve it the handover endowment over
    the bootstrap-round protocol: its own endpoints, the publish-role
    source caps (`rootfs.root` SEND, devmgr-registry `SEND|GRANT` source,
-   and the `MOUNT_AUTHORITY`-, `DENY_BADGE`- and `SWAP_AUTHORITY`-badged SENDs on vfsd's
-   service endpoint), a `Contribute` copy of the `EntropyControl` root (svcmgr derives the
+   and the `MOUNT_AUTHORITY`-, `DENY_BADGE`-, `SWAP_AUTHORITY`- and session-minter-badged SENDs on
+   vfsd's service endpoint), a `Contribute` copy of the `EntropyControl` root (svcmgr derives the
    `entropy_authority` service's copy from it), a `Configure` copy of the `PmuControl` root (svcmgr
    derives the `pmu_authority` service's copy from it), the `SWAP_AUTHORITY`-badged `SEND|GRANT` on
    memmgr's endpoint,

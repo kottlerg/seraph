@@ -510,7 +510,7 @@ fn service_key(slot: u64, instance: u64) -> u64
 /// through svcmgr's stop authority `stop_cap` lists `sessiond`, and `stopsrc`
 /// when the staged set declares it, each with the program class, and nothing
 /// else; the SEND each carries reaches the source's stop labels,
-/// and the fixture's own `:deny` SEND does not.
+/// and the fixture's own `:client` SEND does not.
 fn check_stop_sources(stop_cap: u64, phase: &str)
 {
     use ipc::stop_labels::{
@@ -565,7 +565,7 @@ fn check_stop_sources(stop_cap: u64, phase: &str)
             let got = call_label(deny, label, 0, phase);
             assert_eq!(
                 got, UNAUTHORIZED,
-                "{phase}: {what} through stopsrc's :deny SEND replied {got:#x}"
+                "{phase}: {what} through stopsrc's :client SEND replied {got:#x}"
             );
         }
         let _ = syscall::cap_delete(deny);
@@ -588,7 +588,7 @@ fn check_source_contained(authority: u64, phase: &str)
     use ipc::stopsrc_labels as src;
     assert_ne!(
         authority, 0,
-        "{phase}: no debug-authority cap in slot 26 (debug_authority = yes)"
+        "{phase}: no debug-authority cap in slot 28 (debug_authority = yes)"
     );
     let fixture = provided_endpoint(src::NAME, phase);
     let before = badges_named(authority, STOPSRC_PATH);
@@ -626,10 +626,11 @@ fn check_source_contained(authority: u64, phase: &str)
 
 /// End to end: the stop authority (services/svcmgr/docs/ipc-interface.md
 /// § Stop authority). `STOP_CANDIDATE`, `LIST_CANDIDATES` and
-/// `LIST_STOP_SOURCES` through the per-process SEND, which carries no verb
-/// bit, reply `UNAUTHORIZED`.
+/// `LIST_STOP_SOURCES` through the per-process SEND, a client badge, reply
+/// `UNAUTHORIZED`, and so do `QUERY_ENDPOINT` and `PUBLISH_ENDPOINT` through
+/// the SEND of the stop kind.
 ///
-/// Through the `STOP_AUTHORITY` SEND svctest's recipe (`stop_authority =
+/// Through the SEND of the stop kind svctest's recipe (`stop_authority =
 /// yes`) delivers after the debug-authority slot, the whole
 /// `LIST_CANDIDATES` walk lists the staged fixtures whose recipes set
 /// `oom_stop = yes` (`crasher-worker`, and `memhog`, which the `oom` phase
@@ -647,7 +648,7 @@ fn check_source_contained(authority: u64, phase: &str)
 /// ([`check_stop_sources`]). The SEND each entry carries reaches that
 /// source's stop labels: its list replies `SUCCESS`, and a stop of a key it
 /// never gave replies `NO_CANDIDATE`. The fixture's SEND reaches its own
-/// labels too: its `PROBE` replies `SUCCESS`. The fixture's own `:deny`
+/// labels too: its `PROBE` replies `SUCCESS`. The fixture's own `:client`
 /// SEND, which any process can query, gets `UNAUTHORIZED` for both, and the
 /// job an instance of the fixture started ends with that instance
 /// ([`check_source_contained`]).
@@ -667,7 +668,7 @@ fn svcmgr_stop_service_phase(caps: &Caps)
     let stop_cap = caps.stop_authority;
     assert_ne!(
         stop_cap, 0,
-        "{phase}: no stop-authority cap in slot 27 (stop_authority = yes)"
+        "{phase}: no stop-authority cap in slot 29 (stop_authority = yes)"
     );
 
     for (label, want, what) in [
@@ -684,6 +685,19 @@ fn svcmgr_stop_service_phase(caps: &Caps)
         assert_eq!(
             got, want,
             "{phase}: {what} through the per-process SEND replied {got:#x}"
+        );
+    }
+    // The stop kind reaches no client label.
+    for (label, what) in [
+        (ipc::svcmgr_labels::QUERY_ENDPOINT, "QUERY_ENDPOINT"),
+        (ipc::svcmgr_labels::PUBLISH_ENDPOINT, "PUBLISH_ENDPOINT"),
+    ]
+    {
+        let got = call_label(stop_cap, label, 0, phase);
+        assert_eq!(
+            got,
+            ipc::svcmgr_errors::UNAUTHORIZED,
+            "{phase}: {what} through the stop-authority SEND replied {got:#x}"
         );
     }
 
@@ -810,7 +824,7 @@ fn svcmgr_handover_refused_phase(_caps: &Caps)
 /// `PUBLISH_ENDPOINT` through the per-process SEND must fail the
 /// `PUBLISH_AUTHORITY` gate. svcmgr checks the badge before the attached
 /// cap, so a request with a valid name and no cap replies `UNAUTHORIZED`
-/// only when the process badge lacks the verb-bit; a badge carrying it
+/// only when the process badge lacks the right; a client badge carrying it
 /// would reach the cap check and reply `INSUFFICIENT_CAPS`.
 fn svcmgr_publish_gate_phase(_caps: &Caps)
 {
@@ -834,10 +848,11 @@ fn svcmgr_publish_gate_phase(_caps: &Caps)
 /// consumer cannot mint `HANDOVER_AUTHORITY` from it: the kernel refuses a
 /// re-badge of a badged source with `InvalidArgument`. Lacking
 /// `PUBLISH_AUTHORITY`, it fails the publish gate: a nameful, capless
-/// `PUBLISH_ENDPOINT` through it replies `UNAUTHORIZED`, where the bit would
-/// reach the cap check. Whether the badge carries `HANDOVER_AUTHORITY` is
-/// not observable after the handover; a compile-time assertion beside
-/// `ipc::svcmgr_labels::PUBLISHED_SEND_BADGE` keeps every verb-bit out of it.
+/// `PUBLISH_ENDPOINT` through it replies `UNAUTHORIZED`, where the right
+/// would reach the cap check. Whether the badge carries `HANDOVER_AUTHORITY`
+/// is not observable after the handover; a compile-time assertion beside
+/// `ipc::svcmgr_labels::PUBLISHED_SEND_BADGE` keeps it a client badge with no
+/// rights.
 fn svcmgr_published_send_badged_phase(_caps: &Caps)
 {
     let (registry_cap, ipc_buf) = registry_cap_and_buf("svcmgr_published_send_badged");
@@ -862,7 +877,7 @@ fn svcmgr_published_send_badged_phase(_caps: &Caps)
     let rebadged = syscall::cap_derive_badge(
         published,
         syscall::RIGHTS_EP_SEND,
-        ipc::svcmgr_labels::HANDOVER_AUTHORITY,
+        ipc::svcmgr_labels::HANDOVER_BADGE,
     );
     if let Ok(forged) = rebadged
     {
@@ -910,7 +925,7 @@ struct StrayCapCase
 }
 
 /// One case per path that answers without taking a cap: every label
-/// svcmgr serves, through a badge that carries no verb bit, and a label it
+/// svcmgr serves, through a client badge that carries no right, and a label it
 /// does not serve. `PUBLISH_ENDPOINT`, the one label that takes a cap,
 /// refuses the badge and deletes the cap it would have stored.
 const STRAY_CAP_CASES: [StrayCapCase; 7] = [
@@ -1036,6 +1051,8 @@ const SEED_ONLY_NAMES: &[&[u8]] = &[
     ipc::published_names::LOGD_FOLLOW,
     ipc::published_names::LOGD_CONTROL,
     ipc::published_names::LOGD_FLUSH,
+    ipc::published_names::VFSD_SESSIONS,
+    ipc::published_names::LOGD_SESSIONS,
     b"devmgr.class.block",
     b"devmgr.class.serial",
     b"devmgr.class.framebuffer",
@@ -1061,7 +1078,7 @@ const PUBLIC_NAMES: &[&[u8]] = &[
 
 /// `QUERY_ENDPOINT` through the per-process SEND refuses every seed-only
 /// name with `UNKNOWN_NAME` and no cap, and resolves the public ones with a
-/// cap. svctest's own non-zero seeds show twenty-four of the refused names
+/// cap. svctest's own non-zero seeds show twenty-six of the refused names
 /// are published; `devmgr.shutdown`, which only pwrmgr seeds, and `devmgr.acpi`,
 /// which only acpid seeds, are published by the same loop as
 /// `devmgr.registry` and `devmgr.bind`, `acpid.power`,
@@ -1099,6 +1116,8 @@ fn svcmgr_seed_only_names_refused_phase(caps: &Caps)
         (caps.logd_follow, "logd.follow"),
         (caps.logd_control, "logd.control"),
         (caps.logd_flush, "logd.flush"),
+        (caps.vfsd_sessions, "vfsd.sessions"),
+        (caps.logd_sessions, "logd.sessions"),
     ]
     {
         assert_ne!(cap, 0, "svcmgr_seed_only_names_refused: no {shown} seed");

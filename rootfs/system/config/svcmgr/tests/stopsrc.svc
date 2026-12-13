@@ -11,9 +11,9 @@
 # memory, which it lists to oomd as a candidate of the program class and
 # destroys on a stop, and a gate it lists after every job and session and refuses to stop while
 # svctest holds it (services/fixtures/service-modes/README.md#stopsrc).
-# `stop_source = program` makes svcmgr list it to a stop-authority holder with a stop-badged SEND on
-# that endpoint; the name is provided `:deny`, so no holder of it can stop
-# the job. `restart = always`: the fixture's EXIT label starts a new instance.
+# `stop_source = program` makes svcmgr list it to a stop-authority holder with a SEND of the stop kind
+# on that endpoint; the name is provided as the client kind (`:client`), a badged SEND, so no holder
+# of it can stop the job. `restart = always`: the fixture's EXIT label starts a new instance.
 # `universal`: it spawns its job from /system/tests/fixtures/service-modes, the path its image is
 # signed under, which a namespace rooted below / cannot name.
 binary      = /system/tests/fixtures/service-modes
@@ -21,5 +21,5 @@ argv        = service-modes stopsrc
 restart     = always
 critical    = no
 namespace   = universal
-provides    = stopsrc.ctl:deny
+provides    = stopsrc.ctl:client
 stop_source = program

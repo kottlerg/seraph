@@ -411,12 +411,12 @@ pub struct ProcessInfo
     pub memmgr_endpoint_cap: u64,
 
     /// `CSpace` slot of a SEND cap on svcmgr's service endpoint, used
-    /// as the system-wide service-discovery handle. The cap's badge
-    /// carries only the child's per-process badge — without the
-    /// `svcmgr_labels::PUBLISH_AUTHORITY` verb-bit — so svcmgr accepts
+    /// as the system-wide service-discovery handle. The cap's badge is the
+    /// child's per-process badge, a client badge with no rights — without
+    /// `svcmgr_labels::PUBLISH_AUTHORITY` — so svcmgr accepts
     /// `QUERY_ENDPOINT` from it but rejects `PUBLISH_ENDPOINT` with
     /// `svcmgr_errors::UNAUTHORIZED`. See `docs/capability-model.md`
-    /// "verb-bit authority pattern".
+    /// § Kind and rights pattern.
     ///
     /// Every process reads this slot and uses it (via the
     /// `registry-client` crate) to resolve a service name to a SEND cap
@@ -720,7 +720,7 @@ pub struct StartupInfo
 
     /// `CSpace` slot of a SEND cap on svcmgr's service endpoint, the
     /// system-wide service-discovery handle. The cap's badge lacks the
-    /// `svcmgr_labels::PUBLISH_AUTHORITY` verb-bit, so it answers
+    /// `svcmgr_labels::PUBLISH_AUTHORITY` right, so it answers
     /// `QUERY_ENDPOINT` only. `registry-client::lookup(name)` issues
     /// the QUERY against this cap. Zero when svcmgr is not reachable.
     /// See `ProcessInfo::service_registry_cap` for the long form.

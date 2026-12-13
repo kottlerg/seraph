@@ -410,6 +410,7 @@ dependencies = [
  "namespace-protocol",
  "objsig",
  "storage-statement",
+ "svcmgr-defs",
  "vfsd-gpt",
  "virtio-core",
 ]

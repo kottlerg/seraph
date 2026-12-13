@@ -86,7 +86,12 @@
 # blk_regions phase registers a scratch partition through it to drive
 # virtio-blk's registered regions. It rides after logd.control, and no
 # shipped definition seeds it.
-# stop_authority = yes delivers svcmgr's STOP_AUTHORITY SEND in the slot
+# vfsd.sessions and logd.sessions are vfsd's and logd's session minters, each
+# a SEND of its endpoint's session-minter kind, which only sessiond's recipes
+# and this one seed; the vfsd_session_minter and logd_session_minter phases
+# check that each arrives and that its server refuses it every label. They
+# ride after devmgr.class.block.
+# stop_authority = yes delivers svcmgr's stop-kind SEND in the slot
 # after that, through which the svcmgr_stop_service phase stops and lists
 # services and lists the stop sources. pmu_authority = yes delivers svcmgr's
 # PmuControl copy in the slot after that, through which the pmu_authority
@@ -113,7 +118,7 @@ restart   = never
 critical  = no
 namespace = universal
 cwd       = /data
-seed      = rootfs.root pwrmgr.shutdown devmgr.registry devmgr.bind vfsd.mount vfsd.deny logd.query devmgr.class.serial devmgr.class.input devmgr.class.test-dma devmgr.class.test-fault devmgr.class.serial-deny devmgr.class.input-deny devmgr.class.framebuffer-deny vfsd.swap sessiond.operator devmgr.class.hwrng devmgr.class.hwrng-deny memmgr.swap devmgr.class.rtc svcmgr.grant crashd.core logd.flush logd.follow logd.control devmgr.class.block
+seed      = rootfs.root pwrmgr.shutdown devmgr.registry devmgr.bind vfsd.mount vfsd.deny logd.query devmgr.class.serial devmgr.class.input devmgr.class.test-dma devmgr.class.test-fault devmgr.class.serial-deny devmgr.class.input-deny devmgr.class.framebuffer-deny vfsd.swap sessiond.operator devmgr.class.hwrng devmgr.class.hwrng-deny memmgr.swap devmgr.class.rtc svcmgr.grant crashd.core logd.flush logd.follow logd.control devmgr.class.block vfsd.sessions logd.sessions
 debug_authority = yes
 stop_authority  = yes
 pmu_authority   = yes

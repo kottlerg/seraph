@@ -184,17 +184,19 @@ endowment (see the [svcmgr IPC interface](../../svcmgr/docs/ipc-interface.md)).
 - Spawn svcmgr from `/system/services/svcmgr` with the `Universal` namespace
   policy (`create_svcmgr_from_file`), then serve it the handover
   endowment over the bootstrap-round protocol (`endow_svcmgr`):
-  - **`CAPS` rounds** (three for these ten slots, each with a rounds-left count) — svcmgr's
+  - **`CAPS` rounds** (three for these eleven slots, each with a rounds-left count) — svcmgr's
     service + bootstrap endpoints (full rights), plus the publish-role source caps: a `SEND` on
     vfsd's synthetic root derived from the system-root cap (svcmgr publishes it as `rootfs.root`)
     and a badge-0 `SEND|GRANT` source on `devmgr_registry_ep` (svcmgr mints the `devmgr.registry`,
     `devmgr.shutdown`, and `devmgr.bind` publish caps, the `CLASS_AUTHORITY` `MINT_CLASS_SEND` cap
     it configures devmgr's device classes with, and the `DRIVERS_DIR_AUTHORITY` `SET_DRIVERS_DIR`
     cap from it; see [Publish authority](../../svcmgr/docs/ipc-interface.md#publish-authority)), and
-    three SENDs on vfsd's service endpoint init mints from `vfsd_service_ep`: one badged
+    four SENDs on vfsd's service endpoint init mints from `vfsd_service_ep`: one badged
     `MOUNT_AUTHORITY` alone (published seed-only as `vfsd.mount`), one badged `DENY_BADGE`
-    (published seed-only as `vfsd.deny`), and one badged `SWAP_AUTHORITY` alone (published seed-only
-    as `vfsd.swap`), and a copy carrying `Contribute` of the `EntropyControl` root, which svcmgr
+    (published seed-only as `vfsd.deny`), one badged `SWAP_AUTHORITY` alone (published seed-only
+    as `vfsd.swap`), and one badged `vfsd_labels::SESSION_MINTER_BADGE`, of vfsd's session-minter
+    kind, which vfsd serves no label on (CAPS slot 10, published seed-only without `GRANT` as
+    `vfsd.sessions`), and a copy carrying `Contribute` of the `EntropyControl` root, which svcmgr
     never publishes and derives the
     [`entropy_authority`](../../svcmgr/docs/service-definitions.md#entropy_authority) service's copy
     from, a copy carrying `Configure` of the `PmuControl` root, which svcmgr never publishes,
@@ -225,7 +227,9 @@ endowment (see the [svcmgr IPC interface](../../svcmgr/docs/ipc-interface.md)).
     launch and on a restart until procmgr reports init reaped; see
     [`log_sink`](../../svcmgr/docs/service-definitions.md#log_sink); and the
     `LOG_QUERY_AUTHORITY`, `LOG_FOLLOW_AUTHORITY`, `LOG_CONTROL_AUTHORITY` and `LOG_FLUSH_AUTHORITY`
-    caps it publishes as `logd.query`, `logd.follow`, `logd.control` and `logd.flush`), and
+    caps it publishes as `logd.query`, `logd.follow`, `logd.control` and `logd.flush`, and the
+    `log_labels::SESSION_MINTER_BADGE` cap it publishes seed-only without `GRANT` as
+    `logd.sessions`), and
     `procmgr_death_auth_source`, a badge-0
     `RIGHTS_EP_SEND_GRANT` derive of procmgr's service endpoint (svcmgr
     mints real-logd's `DEATH_EQ_AUTHORITY` `SEND|GRANT` cap from it for per-sender
@@ -249,7 +253,7 @@ endowment (see the [svcmgr IPC interface](../../svcmgr/docs/ipc-interface.md)).
     derived from the system-root cap: the namespace root, which crosses
     mounts.
   - `svcmgr` — SEND on svcmgr's own service endpoint, badged
-    `svcmgr_labels::PUBLISHED_SEND_BADGE` (no verb-bit).
+    `svcmgr_labels::PUBLISHED_SEND_BADGE` (client kind, no rights).
   - `devmgr.registry` — `REGISTRY_QUERY_AUTHORITY`-badged SEND minted
     from the endowed devmgr-registry source. It carries no class slot, so
     `QUERY_DEVICE` on it replies `UNAUTHORIZED`; it gates `QUERY_ACPI_TABLE`
@@ -293,12 +297,12 @@ endowment (see the [svcmgr IPC interface](../../svcmgr/docs/ipc-interface.md)).
     the `SUBSCRIBERS_MAX` pool ([logd IPC interface](../../logd/docs/ipc-interface.md#queries));
     seeded with `GRANT`, since `LOG_SUBSCRIBE` moves a signal to logd; svctest is the
     only recipe seeding it.
-  - `logd.follow` — `LOG_FOLLOW_AUTHORITY`-badged (bit 60) `SEND|GRANT` minted from the endowed
+  - `logd.follow` — `LOG_FOLLOW_AUTHORITY`-badged `SEND|GRANT` minted from the endowed
     master-log source, for external sinks: the same reads and `LOG_SUBSCRIBE` from the
     `SINK_SUBSCRIBERS_MAX` pool ([logd IPC
     interface](../../logd/docs/ipc-interface.md#subscriptions)); svctest is the only recipe
     seeding it.
-  - `logd.control` — `LOG_CONTROL_AUTHORITY`-badged (bit 61) SEND minted from the endowed
+  - `logd.control` — `LOG_CONTROL_AUTHORITY`-badged SEND minted from the endowed
     master-log source, gating logd's `SINK_LIST` and `SINK_SET` ([logd IPC
     interface](../../logd/docs/ipc-interface.md#sink-control)); svctest is the only recipe seeding
     it.
@@ -319,8 +323,9 @@ endowment (see the [svcmgr IPC interface](../../svcmgr/docs/ipc-interface.md)).
     in the boot bundle; see [Driver binary
     sources](../../../docs/device-management.md#driver-binary-sources)). Best-effort: a failure
     leaves the system without a wallclock — timed degrades to `WALL_CLOCK_UNAVAILABLE` (see
-    [timed](../../timed/README.md)). All four `devmgr.*` names, the three `vfsd.*` names,
-    `logd.query`, `logd.follow`, `logd.control`, and `logd.flush` are seed-only: svcmgr's
+    [timed](../../timed/README.md)). All four `devmgr.*` names, the four `vfsd.*` names,
+    `logd.query`, `logd.follow`, `logd.control`, `logd.flush` and `logd.sessions` are seed-only:
+    svcmgr's
     `QUERY_ENDPOINT` refuses them, so each badge reaches only the recipes that seed the name
     ([svcmgr IPC interface § Label 4](../../svcmgr/docs/ipc-interface.md#label-4-query_endpoint)).
     `QUERY_ENDPOINT` never yields `GRANT` for any name; a seed is `SEND` except those of
@@ -349,9 +354,9 @@ endowment (see the [svcmgr IPC interface](../../svcmgr/docs/ipc-interface.md)).
   This round runs before `HANDOVER_COMPLETE` so procmgr's death
   observers are bound before real-logd can release init-logd.
 - Notification `HANDOVER_COMPLETE`, called through a SEND badged with
-  the `svcmgr_labels::HANDOVER_AUTHORITY` verb-bit that init derives for
-  the call and deletes after; svcmgr honours the label once, and only
-  from a badge carrying that bit (see
+  the `svcmgr_labels::HANDOVER_BADGE` (the client kind carrying `HANDOVER_AUTHORITY` over
+  identity 0) that init derives for the call and deletes after; svcmgr honours the label once, and
+  only from a badge carrying that right (see
   [Label 2](../../svcmgr/docs/ipc-interface.md#label-2-handover_complete)).
   svcmgr reads the recipes the signed index of `/system/config/svcmgr/services/` names,
   reconciles the parked substrate against the recipes, and launches the
@@ -531,7 +536,7 @@ enumerates init's side of it.
 | Raw bootstrap | procmgr | memmgr SEND cap, log endpoint SEND, svcmgr service endpoint SEND, a map-only `trust-store` boot-module cap (with the store's length), boot-module `Memory` caps for downstream `CREATE_PROCESS` |
 | Raw bootstrap | devmgr | MMIO apertures, Interrupt range, ACPI/DTB Memory caps; cap-less rounds with the physical extent of every Memory cap init holds but the firmware tables' (usable RAM, boot modules, reclaim ranges, init's own segment, stack, and `InitInfo` pages), the RAM memmgr pools now or at init's reap; `MODULE` rounds of one Memory cap each, a copy of every boot module outside init's bootstrap set (init, procmgr, memmgr, devmgr, vfsd, fatfs, the log-level configuration, trust-store), untagged, with the module's size in bytes and its bundle entry name, its install path (32 words): the driver images, any platform description table, and the boot-time policy; a full-rights `IoPort` derivation (x86-64) or an `SbiControl` derivation narrowed to Reset (RISC-V) via the terminal `SVCMGR_BUNDLE` round, the roots staying with init — the hardware + shutdown authority [devmgr](../../devmgr/docs/responsibilities.md#capabilities-received) brokers to drivers and to pwrmgr |
 | Raw bootstrap | vfsd | Round 1: a full-rights copy of vfsd's own service endpoint and the `block` class SEND, which init requests from devmgr with `MINT_CLASS_SEND`, and on which devmgr serves the whole-disk cap (`QUERY_DEVICE`; the only other `block` class SEND is svcmgr's seed-only `devmgr.class.block` publication, which no shipped definition seeds), with six data words, the boot device record from `InitInfo.boot_device`, laid out by [`shared/ipc/src/vfsd_bootstrap.rs`](../../../shared/ipc/src/vfsd_bootstrap.rs); round 2: the fatfs module `Memory` cap, with `data[0]` the module's size in bytes. Init keeps a `SEED_AUTHORITY`-badged SEND on vfsd's endpoint for its own `GET_SYSTEM_ROOT_CAP` call. vfsd self-mounts root, so init issues no `MOUNT` and keeps no FS access of its own. |
-| Handover | svcmgr | `Universal` namespace seed (full `system_root_cap`) installed via `procmgr_labels::CONFIGURE_NAMESPACE` before `START_PROCESS`; then the handover endowment over the bootstrap protocol — the `CAPS` rounds: full-rights (`RIGHTS_ALL`, incl. RECV) caps on its own service + bootstrap endpoints, a `SEND` on vfsd's synthetic root derived from `system_root_cap` (svcmgr publishes as `rootfs.root`) and a badge-0 `SEND\|GRANT` source on `devmgr_registry_ep` (svcmgr mints the `devmgr.registry`, `devmgr.shutdown`, `devmgr.bind` publish caps, the `MINT_CLASS_SEND` cap, and the `SET_DRIVERS_DIR` cap), and a `MOUNT_AUTHORITY`-badged, a `DENY_BADGE`-badged and a `SWAP_AUTHORITY`-badged SEND on vfsd's service endpoint (svcmgr publishes as `vfsd.mount`, `vfsd.deny` and `vfsd.swap`), an `EntropyControl` copy carrying `Contribute`, derived from init's root (svcmgr derives the `entropy_authority = yes` service's copy from it per launch), a `PmuControl` copy carrying `Configure`, derived from init's root (svcmgr derives the `pmu_authority = yes` service's copy from it per launch), and a `SWAP_AUTHORITY`-badged `SEND\|GRANT` on memmgr's endpoint (svcmgr publishes as `memmgr.swap`); then the `SUBSTRATE` rounds: one `(name, thread_cap, observer)` per substrate service for death-supervision binding (the observer a Control-only address-space cap for memmgr and procmgr, the process handle for devmgr and vfsd); terminal round (`LOGD_SOURCES`): a `RIGHTS_ALL` master-log endpoint source, a badge-0 `SEND\|GRANT` procmgr source, an optional `KernelLog` source carrying `Read` and an optional persistent-store `Memory` source carrying Map and Write, all reserved for the system's lifetime so svcmgr can launch and supervise real-logd, minting its master-log RECV and `DEATH_EQ_AUTHORITY` `SEND\|GRANT` cap per launch, restart included, and its `HANDOVER_PULL` SEND on the first launch and on a restart until procmgr reports init reaped, minting from the master-log source the `LOG_QUERY_AUTHORITY`, `LOG_FOLLOW_AUTHORITY`, `LOG_CONTROL_AUTHORITY` and `LOG_FLUSH_AUTHORITY` caps it publishes as `logd.query`, `logd.follow`, `logd.control` and `logd.flush`, and minting from the procmgr source a `debug_authority = yes` service's `DEBUG_AUTHORITY` `SEND\|GRANT` cap per launch. svcmgr publishes all well-known names itself, configures devmgr's device classes and publishes each class SEND as `devmgr.class.<stem>`, sends `SET_DRIVERS_DIR` from these sources, and launches real-logd; init publishes nothing and does not talk to devmgr (see the [svcmgr IPC interface](../../svcmgr/docs/ipc-interface.md)). |
+| Handover | svcmgr | `Universal` namespace seed (full `system_root_cap`) installed via `procmgr_labels::CONFIGURE_NAMESPACE` before `START_PROCESS`; then the handover endowment over the bootstrap protocol — the `CAPS` rounds: full-rights (`RIGHTS_ALL`, incl. RECV) caps on its own service + bootstrap endpoints, a `SEND` on vfsd's synthetic root derived from `system_root_cap` (svcmgr publishes as `rootfs.root`) and a badge-0 `SEND\|GRANT` source on `devmgr_registry_ep` (svcmgr mints the `devmgr.registry`, `devmgr.shutdown`, `devmgr.bind` publish caps, the `MINT_CLASS_SEND` cap, and the `SET_DRIVERS_DIR` cap), and a `MOUNT_AUTHORITY`-badged, a `DENY_BADGE`-badged, a `SWAP_AUTHORITY`-badged and a `vfsd_labels::SESSION_MINTER_BADGE`-badged SEND on vfsd's service endpoint (svcmgr publishes as `vfsd.mount`, `vfsd.deny`, `vfsd.swap` and `vfsd.sessions`), an `EntropyControl` copy carrying `Contribute`, derived from init's root (svcmgr derives the `entropy_authority = yes` service's copy from it per launch), a `PmuControl` copy carrying `Configure`, derived from init's root (svcmgr derives the `pmu_authority = yes` service's copy from it per launch), and a `SWAP_AUTHORITY`-badged `SEND\|GRANT` on memmgr's endpoint (svcmgr publishes as `memmgr.swap`); then the `SUBSTRATE` rounds: one `(name, thread_cap, observer)` per substrate service for death-supervision binding (the observer a Control-only address-space cap for memmgr and procmgr, the process handle for devmgr and vfsd); terminal round (`LOGD_SOURCES`): a `RIGHTS_ALL` master-log endpoint source, a badge-0 `SEND\|GRANT` procmgr source, an optional `KernelLog` source carrying `Read` and an optional persistent-store `Memory` source carrying Map and Write, all reserved for the system's lifetime so svcmgr can launch and supervise real-logd, minting its master-log RECV and `DEATH_EQ_AUTHORITY` `SEND\|GRANT` cap per launch, restart included, and its `HANDOVER_PULL` SEND on the first launch and on a restart until procmgr reports init reaped, minting from the master-log source the `LOG_QUERY_AUTHORITY`, `LOG_FOLLOW_AUTHORITY`, `LOG_CONTROL_AUTHORITY` and `LOG_FLUSH_AUTHORITY` caps it publishes as `logd.query`, `logd.follow`, `logd.control` and `logd.flush` and the `log_labels::SESSION_MINTER_BADGE` cap it publishes as `logd.sessions`, and minting from the procmgr source a `debug_authority = yes` service's `DEBUG_AUTHORITY` `SEND\|GRANT` cap per launch. svcmgr publishes all well-known names itself, configures devmgr's device classes and publishes each class SEND as `devmgr.class.<stem>`, sends `SET_DRIVERS_DIR` from these sources, and launches real-logd; init publishes nothing and does not talk to devmgr (see the [svcmgr IPC interface](../../svcmgr/docs/ipc-interface.md)). |
 | Reap | procmgr | Init's `AddressSpace`, `CSpace`, main `Thread`, init-logd `Thread`, every reclaimable Memory cap it solely owns (ELF segments, user stack, `InitInfo` pages, bootloader/bundle reclaim ranges, AP-trampoline memory cap, boot-module sources, the log-level env page) |
 
 ---

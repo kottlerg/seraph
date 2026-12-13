@@ -30,7 +30,7 @@ services/fixtures/fsbench/
 └── src/
     ├── main.rs            # Fixture check, the timed inline and memory-cap read loops, then the
     │                      # timed write loops and their read-back
-    ├── open.rs            # The timed open of /system/services/fs/fatfs and its NS_LOOKUP count
+    ├── open.rs            # The timed open of /system/services/vfsd and its NS_LOOKUP count
     └── unpinned.rs        # The windows of a client with no affinity, at more than one CPU
 ```
 
@@ -95,7 +95,7 @@ flush of the host's disk. Once the timed
 writes end, `fsbench` reads the 64 KiB back and panics on any page that differs from what it
 wrote.
 
-The `open` case then opens `/system/services/fs/fatfs`, a file three components deep that the root
+The `open` case then opens `/system/services/vfsd`, a file three components deep that the root
 filesystem owns, after 8 untimed warm-up opens, the timed ones (as many as each read size: 256, or
 `ITERS`). Each sample is one `File::open`: vfsd forwards the whole path to the root filesystem,
 which walks all three components in one `NS_LOOKUP`

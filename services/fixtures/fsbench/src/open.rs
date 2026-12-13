@@ -7,7 +7,7 @@
 //! the root filesystem owns, and the check that its walk makes one
 //! `NS_LOOKUP` call.
 //!
-//! `/system/services/fs/fatfs` is reached through vfsd's synthetic root, which
+//! `/system/services/vfsd` is reached through vfsd's synthetic root, which
 //! forwards the whole path to the root filesystem; that walks all three
 //! components in the one request (shared/namespace-protocol/README.md
 //! § `NS_LOOKUP`). The open then makes its `FS_OPEN` on the file's cap.
@@ -20,9 +20,33 @@ use crate::{Bench, IdleSpan, WARMUP_ITERS, idle_extras, settle};
 
 /// The path the case opens: three components, every one on the root
 /// filesystem.
-pub(crate) const OPEN_PATH: &str = "/system/services/fs/fatfs";
+pub(crate) const OPEN_PATH: &str = "/system/services/vfsd";
 /// The number of components of [`OPEN_PATH`], the `depth=` of the result line.
 pub(crate) const OPEN_DEPTH: u64 = 3;
+
+// A move of [`OPEN_PATH`] to another depth changes what the measurement
+// named `depth=3` measures, which its baseline would not show.
+const _: () = assert!(
+    components(OPEN_PATH) == OPEN_DEPTH,
+    "OPEN_PATH must have OPEN_DEPTH components"
+);
+
+/// The number of components of the absolute path `path`: its `/` separators.
+const fn components(path: &str) -> u64
+{
+    let bytes = path.as_bytes();
+    let mut count = 0;
+    let mut i = 0;
+    while i < bytes.len()
+    {
+        if bytes[i] == b'/'
+        {
+            count += 1;
+        }
+        i += 1;
+    }
+    count
+}
 
 /// Time `run.read_iters` opens of [`OPEN_PATH`], after [`WARMUP_ITERS`] untimed
 /// ones, each file closed outside its sample, and log their result line.

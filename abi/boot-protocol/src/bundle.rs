@@ -71,8 +71,10 @@ pub const INIT_ENTRY_NAME: &[u8] = b"init";
 
 /// The prefix of the name of every bundle entry that is configuration: the
 /// bootloader verifies an entry whose install path lies under `/system/config/`,
-/// outside [`PLATFORM_TABLE_PREFIX`], in the configuration role, and every
-/// other entry but [`INIT_ENTRY_NAME`] in the boot-module role
+/// outside [`PLATFORM_TABLE_PREFIX`], in the configuration role, the
+/// boot policy and the index ([`POLICY_ENTRY_NAME`], [`INDEX_ENTRY_NAME`])
+/// in configuration or boot-configuration, and every other entry but
+/// [`INIT_ENTRY_NAME`] in the boot-module role
 /// (docs/signing.md § Which Stage Verifies What).
 pub const CONFIG_PREFIX: &[u8] = b"/system/config/";
 
@@ -84,24 +86,29 @@ pub const PLATFORM_TABLE_PREFIX: &[u8] = b"/system/config/devmgr/platform/";
 
 /// Name of the bundle entry that holds the boot-time policy
 /// (docs/signing.md § Configuration), a configuration entry
-/// ([`CONFIG_PREFIX`]). Exactly one entry MUST carry this name: a
-/// requirement the policy sets would be turned off by a bundle without the
-/// entry, so the bootloader refuses a bundle without it, as it refuses any
-/// name twice.
+/// ([`CONFIG_PREFIX`]) the bootloader verifies in configuration or
+/// boot-configuration (`objsig::RoleSet::BOOT_POLICY`). Exactly one entry
+/// MUST carry this name: a requirement the policy sets would be turned off by
+/// a bundle without the entry, so the bootloader refuses a bundle without
+/// it, as it refuses any name twice.
 pub const POLICY_ENTRY_NAME: &[u8] = b"/system/config/boot/policy.conf";
 
 /// Name of the bundle entry that holds the bundle's signed index
 /// (docs/signing.md § Which Stage Verifies What), a configuration entry
-/// ([`CONFIG_PREFIX`]): `objsig::index`'s format under its bundle names,
-/// naming every other entry with the SHA-512 of its body. The header is the
+/// ([`CONFIG_PREFIX`]) the bootloader verifies in configuration or
+/// boot-configuration (`objsig::RoleSet::BOOT_POLICY`): `objsig::index`'s
+/// format under its bundle names, naming every other entry with the SHA-512
+/// of its body. The header is the
 /// one unsigned part of the bundle, so the bootloader acts on no entry the
 /// index does not name with its body, refuses a bundle that lacks an entry it
 /// names, and refuses a bundle without the index or with two.
 pub const INDEX_ENTRY_NAME: &[u8] = b"/system/config/boot/bundle.index";
 
 /// Whether the bundle entry `name` (NUL-trimmed) is configuration, verified
-/// in the configuration role: an install path under [`CONFIG_PREFIX`] that
-/// is not a platform description table ([`is_platform_table`]).
+/// in the configuration role, or for [`POLICY_ENTRY_NAME`] and
+/// [`INDEX_ENTRY_NAME`] in configuration or boot-configuration: an install
+/// path under [`CONFIG_PREFIX`] that is not a platform description table
+/// ([`is_platform_table`]).
 #[must_use]
 pub fn is_configuration(name: &[u8]) -> bool
 {

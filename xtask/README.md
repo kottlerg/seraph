@@ -237,7 +237,8 @@ verifies the kernel and each bundle entry as the bootloader will before it write
 has written the ESP, reads it back and refuses it unless every object on it equals its installed
 file and it holds no other file than a presence-only knob, a staged trust request ([§ `cargo xtask
 trust-request`](#cargo-xtask-trust-request)) or a key file under `\EFI\seraph\keys\` (named by the
-128 lowercase hex digits of a pin, of 1,984 bytes, whose SHA-512 equals its name;
+128 lowercase hex digits of a pin, of 1,984 bytes, whose key the bootloader uses only when its
+SHA-512 equals its name;
 [docs/boot-media.md](../docs/boot-media.md) § The ESP; [§ The image check](#the-image-check) makes
 the same check of the image the pack writes). Every signed object is verified under the build's
 trust store, with each of its roles, its name and the architecture its loaders expect, before it is
@@ -927,7 +928,7 @@ options it takes:
 | `signing` | x86_64 (11), riscv64 (11) | init | usertest | `--release` |
 | `dma-confinement` | x86_64 (2), riscv64 (2) | init | usertest | none |
 | `rollback` | x86_64 (3), riscv64 (3) | init | usertest | `--release` |
-| `enrolment` | x86_64 (20), riscv64 (20) | init | usertest | none |
+| `enrolment` | x86_64 (21), riscv64 (21) | init | usertest | none |
 | `secureboot` | x86_64 (5), riscv64 (5) | init | usertest | `--release` |
 | `hotplug` | x86_64 (4), riscv64 (3) | init | host run | none |
 | `storage-roles` | x86_64 (4), riscv64 (4) | init | usertest | none |
@@ -1524,10 +1525,10 @@ lock decides who may change the store, on either arch ([docs/signing.md](../docs
 § Trust Store). The case packs the disk images once with the default-init bundle, so the sysroot is
 signed; generates four local identities `G`, `E`, `F` and `H`, as the `signing` case generates
 its untrusted one, whose roots no built-in anchor trusts; writes the `revoked` boot's objects into
-`target/xtask/test/enrolment/<arch>/`; and boots the current sysroot twenty times on one variable
-store, one fresh copy of the firmware's template, given an enrolled store of version 1 holding
-`G`'s root (`virt-fw-vars`), kept across the twenty boots and removed after the last, so each
-boot reads the enrolled store the one before it left. `R` is the build's identity; `F` is
+`target/xtask/test/enrolment/<arch>/`; and boots the current sysroot twenty-one times on one
+variable store, one fresh copy of the firmware's template, given an enrolled store of version 1
+holding `G`'s root (`virt-fw-vars`), kept across the twenty-one boots and removed after the last,
+so each boot reads the enrolled store the one before it left. `R` is the build's identity; `F` is
 enrolled as the machine's local root (`MACHINE_LOCAL`). Before each boot the case stages its trust
 request in the sysroot's ESP ([§ `cargo xtask trust-request`](#cargo-xtask-trust-request)), with
 the key file of each enrolled root the boot should find under `EFI/seraph/keys/`, and the boot's
@@ -1552,7 +1553,8 @@ pack carries them. A key file not named below is staged as it should be:
 | `loosen-unrooted` | loosens the lock to the least, naming this machine's `machine_id` and `generation`, signed by `R` | none | nothing typed | the refusal `(LockRoot)` |
 | `loosen-elsewhere` | the loosening naming another `machine_id`, signed by `E` | none | nothing typed | `boot: trust request: refused: its lock field cannot apply (Stale); ...` |
 | `loosened` | the loosening naming this machine, signed by `E` | none | nothing typed | `boot: trust request: applied, signed under lock_root key id <E's root>: 0 anchors added, 0 removed, 0 key ids revoked, lock loosened` |
-| `replayed` | the same | none | nothing typed | the least lock, `generation 1`, and the refusal `(Stale)` |
+| `retightened` | the `lock-root` request again | none | nothing typed | the least lock, `generation 1`, and the request applied by `R`'s root |
+| `replayed` | the loosening again | none | nothing typed | the lock of `enrolment = signed`, `generation 1`, and the refusal `(Stale)` |
 | `revoked` | revokes `R`'s roots, signed by `E` for enrolment | `F`'s key file deleted; the kernel and every bundle entry signed again by `E` | nothing typed | `F`'s key file line, the request applied by `E`'s root with `R`'s roots revoked, `R`'s roots as built in and revoked |
 | `holds` | the same | `F`'s key file deleted | nothing typed | `boot: trust request: changes nothing (already applied); skipped`, `R`'s roots revoked, `SERAPH BOOT FATAL: signature verification refused: kernel: Failed(Revoked)` |
 

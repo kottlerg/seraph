@@ -1479,10 +1479,10 @@ The bootloader keeps an enrolled trust store in a boot-services-only UEFI variab
 boot chain's lock and the pins of its roots, whose keys it keeps in key files on the ESP, and
 changes it by the trust requests it finds there ([signing.md](signing.md) § Trust Store), which
 only boots after one another on the same variable store can show. `cargo xtask test enrolment
-[--arch]` (both arches) boots the current sysroot twenty times on one store, a copy of the
+[--arch]` (both arches) boots the current sysroot twenty-one times on one store, a copy of the
 firmware's template given an enrolled store of version 1 holding `G`'s root and kept across the
-twenty boots, with four local identities `G`, `E`, `F` and `H` whose roots the build's store does
-not trust:
+twenty-one boots, with four local identities `G`, `E`, `F` and `H` whose roots the build's store
+does not trust:
 
 1. `migrated`: no request. The bootloader migrates the store to version 2 once every object has
    verified, writing `G`'s key file.
@@ -1513,11 +1513,15 @@ not trust:
     the build's identity, not `lock_root`; refused.
 16. `loosen-elsewhere`: the loosening signed by `E` naming another `machine_id`; refused.
 17. `loosened`: the loosening signed by `E` naming this machine; applied, and `generation` rises.
-18. `replayed`: the same request again, naming the old `generation`; refused.
-19. `revoked`: `F`'s key file deleted, and a revocation of the build's roots signed for enrolment
+18. `retightened`: the `lock-root` request again, setting `enrolment = signed`; applied, and
+    `generation` stays.
+19. `replayed`: the loosening again, naming the old `generation`; refused. Replayed on the boot
+    after it applied, it would change nothing and be skipped ([signing.md](signing.md) § Trust
+    Store).
+20. `revoked`: `F`'s key file deleted, and a revocation of the build's roots signed for enrolment
     by `E`, with the kernel and every bundle entry signed again by `E`. The bootloader applies it,
     and boots with the build's roots revoked.
-20. `holds`: the same request again, with the sysroot's images. The request changes nothing and is
+21. `holds`: the same request again, with the sysroot's images. The request changes nothing and is
     skipped, and the bootloader refuses the build's kernel.
 
 A boot passes when every line it owes appears; a boot after a failed one is not made. A request past
@@ -1966,9 +1970,9 @@ present), `cargo xtask test --cell usertest --lanes 3` runs the cell's cases in 
 side, each lane on its own copy of the checkout and its cases one after another in the registry's
 order ([xtask/README.md § Cells](../xtask/README.md#cells)): the `terminal` case's boot, the
 `pstore-logd` case's three boots, the `signing` case's eleven boots, the `dma-confinement` case's
-two boots, the `rollback` case's three boots, the `enrolment` case's twenty boots, the `secureboot`
-case's five boots, the `wedge` case's boots (two on x86_64, four on riscv64), on x86_64 the
-`vmgenid` case's save/restore boot pair, the `storage-roles` case's five boots, the `blk-stall`
+two boots, the `rollback` case's three boots, the `enrolment` case's twenty-one boots, the
+`secureboot` case's five boots, the `wedge` case's boots (two on x86_64, four on riscv64), on x86_64
+the `vmgenid` case's save/restore boot pair, the `storage-roles` case's five boots, the `blk-stall`
 case's boot, the `launch-stall` case's boot, and the `shutdown` case's boots, nine on x86_64 (the
 reboot, the power button and the seven core deaths) and eight on riscv64.
 The `ktest` cell's cases are the `kaslr` case's three boots and the `pstore` case's three; the

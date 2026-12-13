@@ -8,7 +8,7 @@
 //! firmware storage and their keys in key files, with no rebuild of the
 //! bootloader (docs/signing.md § Trust Store).
 //!
-//! The case boots twenty times on one variable store, the firmware's
+//! The case boots twenty-one times on one variable store, the firmware's
 //! template copied once and given an enrolled store of version 1 holding
 //! `G`'s root, so each boot sees the enrolled store the one before it left.
 //! `R` is the build's identity, whose roots the bootloader carries; `G`, `E`,
@@ -56,8 +56,12 @@
 //!   `machine_id`; refused.
 //! - `loosened`: the loosening signed by `E` naming this machine; applied,
 //!   and `generation` rises.
-//! - `replayed`: the same request again; it names the old `generation`, and
-//!   is refused.
+//! - `retightened`: the `lock-root` request again, setting
+//!   `enrolment = signed`; applied, and `generation` stays.
+//! - `replayed`: the loosening again; it names the old `generation`, and is
+//!   refused. Replayed on the boot after it applied, it would change nothing
+//!   and be skipped (docs/signing.md § Trust Store), as `holds` shows of
+//!   another request.
 //! - `revoked`: `F`'s key file deleted; a request revoking `R`'s roots,
 //!   signed by `E`, with the kernel and every bundle entry signed again by
 //!   `E`; applied.
@@ -315,13 +319,14 @@ fn logged_machine_id(log: &Path) -> Result<MachineId>
         .with_context(|| format!("the machine_id {digits:?} {} logs", log.display()))
 }
 
-/// One root of an identity: its anchor as the bootloader logs it, and its
-/// key.
+/// One root of an identity: its anchor as the bootloader logs it, its key,
+/// and the usage the identity's store trusts it for.
 #[derive(Clone)]
 struct Root
 {
     label: String,
     key: PublicKey,
+    usage: objsig::Usage,
     local: bool,
     machine_local: bool,
 }
@@ -343,15 +348,18 @@ impl Root
         Ok(Self {
             label: anchor.label.to_owned(),
             key: *anchor.key,
+            usage: anchor.usage,
             local: anchor.local,
             machine_local: false,
         })
     }
 
-    /// The root marked the machine's local root.
+    /// The root marked the machine's local root, which no anchor marks
+    /// `LOCAL` too: a store or request of an anchor with both is refused.
     fn machine_local(self) -> Self
     {
         Self {
+            local: false,
             machine_local: true,
             ..self
         }
@@ -367,20 +375,14 @@ impl Root
         objsig::enrol::pin(&self.key)
     }
 
-    /// Its anchor, trusted for every role a root carries.
+    /// Its anchor, trusted for the usage its identity's store trusts it for,
+    /// so what the identity signs (the kernel, every bundle entry and the
+    /// bundle's index among them) verifies under a store that enrols it.
     fn spec(&self) -> AnchorSpec<'_>
     {
         AnchorSpec {
             key: &self.key,
-            usage: objsig::Usage {
-                roles: objsig::RoleSet::of(&[
-                    objsig::Role::Kernel,
-                    objsig::Role::Init,
-                    objsig::Role::BootModule,
-                    objsig::Role::Enrolment,
-                ]),
-                certify: true,
-            },
+            usage: self.usage,
             local: self.local,
             machine_local: self.machine_local,
             label: &self.label,
@@ -427,6 +429,7 @@ impl Identities
             .map(|anchor| Root {
                 label: anchor.label.to_owned(),
                 key: *anchor.key,
+                usage: anchor.usage,
                 local: anchor.local,
                 machine_local: anchor.machine_local,
             })
@@ -624,7 +627,7 @@ fn slide_randomized(text: &str) -> Result<()>
 /// of the default-init bundle signed.
 #[expect(
     clippy::too_many_lines,
-    reason = "the twenty boots are one sequence on one variable store, each with its request, \
+    reason = "the twenty-one boots are one sequence on one variable store, each with its request, \
               key files and owed lines, read in their order"
 )]
 fn prepare(ctx: &Context, ids: &Identities, dir: &Path) -> Result<Vec<Boot>>
@@ -667,10 +670,7 @@ fn prepare(ctx: &Context, ids: &Identities, dir: &Path) -> Result<Vec<Boot>>
     let add_e = request::build(&adding(&ids.e)?, Some(&ids.build))?;
     let add_f = request::build(&adding(&ids.f)?, None)?;
     let revoke_unsigned = request::build(&revoking, None)?;
-    let h_local = Root {
-        machine_local: true,
-        ..ids.h.clone()
-    };
+    let h_local = ids.h.clone().machine_local();
     let add_h_machine_local = request::build(&adding(&h_local)?, Some(&ids.build))?;
     let add_h_both_flags = both_flags(&ids.h)?;
     let mut not_alone = tighten(Enrolment::Signed, None);
@@ -904,7 +904,7 @@ fn prepare(ctx: &Context, ids: &Identities, dir: &Path) -> Result<Vec<Boot>>
         },
         boot(
             "lock-root",
-            Request::Bytes(rooted),
+            Request::Bytes(rooted.clone()),
             right(&enrolled_3),
             owed.lines(
                 &enrolled_3,
@@ -996,6 +996,21 @@ fn prepare(ctx: &Context, ids: &Identities, dir: &Path) -> Result<Vec<Boot>>
             ),
         ),
         boot(
+            "retightened",
+            Request::Bytes(rooted),
+            right(&enrolled_3),
+            owed.lines(
+                &enrolled_3,
+                Status::Trusted,
+                [
+                    lock_least,
+                    e_rooted(1),
+                    applied_signed_line(&signing_root, 0, 0),
+                    BUNDLE_VERIFIED.to_owned(),
+                ],
+            ),
+        ),
+        boot(
             "replayed",
             Request::Replay,
             right(&enrolled_3),
@@ -1003,7 +1018,7 @@ fn prepare(ctx: &Context, ids: &Identities, dir: &Path) -> Result<Vec<Boot>>
                 &enrolled_3,
                 Status::Trusted,
                 [
-                    lock_least,
+                    lock_line(Enrolment::Signed),
                     e_rooted(1),
                     refused_line("its lock field cannot apply (Stale)"),
                     BUNDLE_VERIFIED.to_owned(),
@@ -1255,6 +1270,10 @@ mod tests
         Root {
             label: label.to_owned(),
             key: objsig::composite::public_key(&[3; objsig::composite::SEED_LEN]),
+            usage: objsig::Usage {
+                roles: objsig::RoleSet::ALL,
+                certify: true,
+            },
             local: false,
             machine_local: false,
         }
@@ -1335,6 +1354,42 @@ mod tests
                 .is_err()
         );
         assert!(slide_randomized("no layout").is_err());
+    }
+
+    // Defect caught: an enrolled root trusted for fewer roles than its
+    // identity's store trusts it for, so the bundle's index, signed in the
+    // configuration role by the identity, does not verify under the store
+    // that revokes the build's roots, and the bootloader refuses the request.
+    #[test]
+    fn a_root_keeps_the_usage_of_its_identitys_anchor()
+    {
+        let usage = objsig::Usage {
+            roles: objsig::RoleSet::of(&[objsig::Role::Configuration, objsig::Role::Kernel]),
+            certify: false,
+        };
+        let made = Root { usage, ..root("e") };
+        let bytes = made.store().unwrap();
+        let store = TrustStore::parse(&bytes).unwrap();
+        assert_eq!(store.anchors().next().unwrap().usage, usage);
+        assert_eq!(Root::of(&bytes).unwrap().usage, usage);
+    }
+
+    // Defect caught: the machine's local root of a key generated on the
+    // build machine, as every test identity is, kept `LOCAL` too, so its
+    // store and the request adding it fail to encode and the case fails
+    // before its first boot.
+    #[test]
+    fn a_locally_generated_root_made_machine_local_encodes()
+    {
+        let made = Root {
+            local: true,
+            ..root("f")
+        }
+        .machine_local();
+        let bytes = made.store().unwrap();
+        let store = TrustStore::parse(&bytes).unwrap();
+        let anchor = store.anchors().next().unwrap();
+        assert!(anchor.machine_local && !anchor.local);
     }
 
     // Defect caught: the request that should carry both flags carrying

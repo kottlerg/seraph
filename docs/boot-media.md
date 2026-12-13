@@ -105,10 +105,11 @@ object is missing, differs from its installed file or copies one that is not ins
 holds an entry its list does not name, its signed index apart, or lacks one it names, or that holds
 any other file than an empty presence-only knob in `\EFI\seraph\` or a trust request at
 `\EFI\seraph\trust-request`. Composition keeps the key files the bootloader wrote, and accepts a
-file under `\EFI\seraph\keys\` whose name is the 128 lowercase hex digits of a pin, whose length is
-1,984 bytes and whose SHA-512 equals its name, and refuses any other file there. A key file is
-public, and the bootloader uses one only when its SHA-512 equals a pin the enrolled store holds, so
-a kept key file makes no key trusted. Once it has written the disk image, the pack makes the same
+file under `\EFI\seraph\keys\` whose name is the 128 lowercase hex digits of a pin and whose
+length is 1,984 bytes, and refuses any other file there. A key file is public, and the bootloader
+uses one only when its SHA-512 equals its name and a pin the enrolled store holds, so a kept key
+file makes no key trusted, and one whose SHA-512 is not its name makes its root unusable with a
+warning. Once it has written the disk image, the pack makes the same
 check of the image, its ESP against the installed files (those of its root partition, or the
 sysroot's for the kernel layer's image, whose root and data partitions hold no file), read back by
 xtask's FAT reader, after `fsck.fat -n` has checked every FAT volume of it, so a pack that wrote one

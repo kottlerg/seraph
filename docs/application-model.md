@@ -60,7 +60,9 @@ the table names the Issue that builds each part, and the PR that builds it remov
 | Unsealed agents and the runner entry (§ Unsealed agents) | #2158 |
 | Consent on the attention screen (§ Grants) | #2166 (v0.3.0) |
 | The `pty` ask (§ Asks and declarations) | #150 (v0.3.0) |
-| Owner scope, owner stores and sets, owner grants (§ Stores and sets, § Grants) | #2172, #152 (v0.5.0) |
+| Owner scope, owner stores and sets (§ Stores and sets) | #2172 (v0.5.0) |
+| Owner grants in the account record (§ Grants) | #2170 (v0.5.0) |
+| Machine grants made on the attention screen (§ Grants) | #2173 (v0.5.0) |
 | Designation: the `designated` ask, designated items at their own paths, and the working directory as a designated item's ancestor (§ Asks and declarations) | #153 (v0.6.0) |
 | Desktop sessions and the desktop defaults (§ Asks and declarations) | #1239 (v0.6.0) |
 | `provides-compat` (§ The manifest) | #2180 (v0.7.0) |
@@ -177,13 +179,17 @@ seal after a copy into pages it alone owns.
 **A set** is a signed listing that maps each identifier to one (root pin, seal hash) with the
 app's listing: the command names of its unhidden `terminal` and `none` entries, and whether it
 has a `display` entry. A set carries a `sequence`, the rollback floor of its apps within a
-boot: a set below the highest `sequence` accepted this boot is refused. The image set is
+boot, kept for each set apart: a machine set below the highest machine-set `sequence` accepted this
+boot is refused, and so is an owner's set below the highest accepted for that owner (#2172). The
+image set's `sequence` and the machine set's are unrelated. The image set is
 `/system/config/apps.set`. The machine set is the `apps.set` of the provisioning statement under
 `/data/machine/config/`, read through the verification of the statement's index.
 
-A set binds an identifier to one release. procmgr creates from an app only when its root pin and
-seal hash equal what the session's set names, so neither an older signed release nor an app no set
-admits starts under a current app's identity.
+A set binds an identifier to one release. procmgr holds no set: it creates from an app only when
+the app's seal matches the root pin and seal hash its creator passes, and records them (#2131).
+The launch view's check (§ Launching) compares the recorded root pin, identifier and seal hash
+with the session's set row, so neither an older signed release nor an app no set admits gets a
+view under a current app's identity.
 
 **Scopes.** Every root an app chains to belongs to one trust scope: system, machine or owner. What
 each scope is, where its roots are held, and the anchor set of a process tree are
@@ -286,8 +292,9 @@ A process is created from an app inside a job of its session:
 2. **Creation.** procmgr creates the process from the entry (§ Identity) and returns the launcher a
    handle that starts, ends, observes and controls the process, and reaches neither its namespace
    nor its memory.
-3. **The launch view.** The view service composes the child's view: it refuses an identity no set
-   of the session maps, and a `callers = leader` entry launched by a job; reads the manifest under
+3. **The launch view.** The view service composes the child's view: it refuses a child whose
+   recorded root pin, identifier and seal hash differ from the row a set of the session holds for
+   that identifier, and a `callers = leader` entry launched by a job; reads the manifest under
    the seal procmgr recorded; grants the asks within the job's ceiling and refers the others to the
    leader (§ Grants); and installs the view and the granted capabilities in the child.
 4. **Start.** The launcher starts the child.
@@ -336,8 +343,21 @@ ceiling.
 - Image grants, under `/system/config/grants/`, signed with the image.
 - Machine grants, from a provisioning statement under `/data/machine/config/`, within image
   policy's ceiling; one beyond it is refused and logged.
-- Owner grants (#152, v0.5.0).
+- Owner grants (#2170, v0.5.0).
 - A person's consent on the attention screen (#2166, v0.3.0).
+
+**Where a grant is kept.**
+
+- Image grants are kept in the signed image configuration, `/system/config/grants/` (#2155), and
+  change only with the image.
+- Machine grants are kept in the machine's configuration under `/data/machine/config/`: from a
+  provisioning statement (#2156), and from on-box administration on the attention screen (#2173,
+  v0.5.0).
+- Owner grants are kept in usermgr's account record, approved on the attention screen while the
+  owner is logged in, and apply to the account's sessions (#2170, v0.5.0).
+- A consent given on the attention screen (#2166, v0.3.0) answers the one ask it was shown for.
+  Nothing records it: until owner grants (#2170) a consent holds for that launch alone, and how
+  approvals are batched and remembered is #683's (v0.9.0).
 
 **A session with no person** runs its leader with profile ∩ (image grants ∪ (machine grants ∩
 image policy's ceiling)) for the leader's verified identity.
@@ -386,7 +406,9 @@ an app runs in it:
   ([Session Supervision](session-supervision.md)).
 
 A session of an interactive profile has a person at an interface: its leader's view is the
-session namespace, and its jobs' asks beyond their ceilings are referred to the leader.
+session namespace less the containers of apps other than its own
+([Filesystem Layout](filesystem-layout.md) § Session view), and its jobs' asks beyond their
+ceilings are referred to the leader.
 
 ---
 

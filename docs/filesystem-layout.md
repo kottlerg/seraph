@@ -53,6 +53,8 @@ the table names the Issue that builds each part, and the PR that builds it remov
 | `/volumes` (§ Session view) | #2145 |
 | The compatibility variables (§ Compatibility mapping) | #2152 |
 | `/unattended` (§ Owners, § Session view) | #2171 (v0.5.0) |
+| Accounts as owners (§ Owners) | #2170 (v0.5.0) |
+| An owner's `trust/`, store and set (§ Owners) | #2172 (v0.5.0) |
 | Designated items at their own paths (§ Launch view) | #153 (v0.6.0) |
 | The split `/home` and libc's compatibility paths (§ Compatibility mapping) | #2177 (v0.7.0) |
 | `/usr/share/<x>` and `/etc/<x>` from apps that declare `provides-compat` (§ Compatibility mapping) | #2180 (v0.7.0) |
@@ -97,7 +99,10 @@ exists.
 - **Every persistent byte of a session belongs to an owner** (§ Owners).
 - **One name per thing in a session.** Every entry any view of a session holds lies at one path of
   the session namespace and names the same tree in every view that holds it. The only names one
-  process holds and another does not see the same are `/self` and `/scratch` (§ Launch view).
+  process holds and another does not see the same are `/self` and `/scratch` (§ Launch view). The
+  view service also places second names of entries the session namespace holds, which lie at no
+  session-namespace path: `/tmp` (§ Launch view), and `/usr/share/<x>` and `/etc/<x>` from the app
+  an entry's `views` names (#2180, v0.7.0; § Compatibility mapping).
 - **A name grants nothing.** A path names a node within a view; the capability the view holds is
   the authority ([Namespace Model](namespace-model.md) § Principles).
 
@@ -118,7 +123,7 @@ vfsd's root, which no session's view holds whole:
 | `/data/machine/apps/` | the machine store | the updater |
 | `/data/machine/state/<service>/` | a service's state, the directory its recipe's `state` field names | that service |
 | `/data/machine/log/` | persisted log records | logdisk |
-| `/data/machine/crash/` | crash blocks and cores | crashd |
+| `/data/machine/crash/` | cores (crash blocks go to the system log through logd) | crashd |
 | `/data/owners/` | the data partition: one directory per owner (§ Owners) | vfsd, sessiond's sessions |
 | `/esp` | the ESP, derived state ([Boot Media](boot-media.md)) | the image's tools |
 
@@ -144,7 +149,7 @@ belongs to its session's owner, and an owner holds nothing outside its directory
   registry under `/data/machine/state/sessiond/`: identifier, kind, label and source, in
   fixed-size records each with a checksum. A record that fails to decode refuses its owner's
   sessions and no other owner's. `owner` is never a profile field.
-- **Accounts** are owners from v0.5.0 (#152).
+- **Accounts** are owners from v0.5.0 (#2170).
 
 **The owner directory**, `/data/owners/<owner id>/`:
 
@@ -155,6 +160,8 @@ belongs to its session's owner, and an owner holds nothing outside its directory
 | `settings/common/` | ported tools' dotfiles and XDG configuration |
 | `containers/<root pin>/<identifier>/<instance>/` | an app's container for one instance, with `state/` and `cache/` |
 | `groups/<root pin>/<group name>/` | a group's shared storage |
+| `trust/` | the owner's trust roots, one file per root under a signed index (#2172, v0.5.0) |
+| `apps/` and `apps.set` | the owner store, by seal hash, and the owner's set (#2172, v0.5.0) |
 | `unattended/` | an account's delegation to its linger sessions, with `files/`, `settings/`, `containers/`, `groups/` and `crash/` (#2171, v0.5.0) |
 
 - vfsd creates an owner's directory, with `files/` and `settings/`, on the owner's first session;
@@ -258,7 +265,8 @@ libc's compatibility work (design intent for #2177, v0.7.0) adds:
 - **Paths a ported program expects**, for an entry whose manifest declares them: `/dev/*`,
   `/proc/self/*`, `/etc/passwd` and `/etc/group` generated from the delivered identity,
   `/bin/<x>` and `/usr/bin` resolved to `/commands` entries, and `/usr/share/<x>` and
-  `/etc/<x>` from an app whose manifest declares `provides-compat` (#2180).
+  `/etc/<x>` from the app an entry's `views` names, when that app's manifest declares
+  `provides-compat` (#2180).
 
 ---
 

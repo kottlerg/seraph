@@ -863,7 +863,8 @@ number of rights it defines:
 | procmgr crash endpoint | process binding (0); thread crash binding (0); debugger binding (0) | 3 | 0 |
 | memmgr | client (2: phys class, swap); node handle (8: its 7 node labels and registering a process under the node, a charge-only handle holding a subset); object handle (0) | 3 | 8 |
 | svcmgr | client (2: publish, handover); stop (0) | 2 | 2 |
-| sessiond (a stop source) | client (1: operator); stop (0) | 2 | 1 |
+| sessiond service endpoint | client (3: operator, shutdown, console) | 1 | 3 |
+| sessiond stop endpoint (a stop source) | client (0); stop (0) | 2 | 0 |
 | stopsrc (a stop source) | client (0); stop (0) | 2 | 0 |
 | logd master | client (4: query, flush, control, follow); session minter (0) | 2 | 4 |
 | vfsd | client (3: mount, seed, swap); session minter (0) | 2 | 3 |

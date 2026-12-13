@@ -1933,6 +1933,19 @@ fn restart_boot_caps(
     {
         restart_caps.push(mint_core_death_recv(ctx));
     }
+    // A `stop_endpoint = yes` service's stop-endpoint RECV rides the last
+    // slot, as on first launch, derived from the source the entry holds.
+    if svc.stop_endpoint != 0
+    {
+        let Ok(recv) = syscall::cap_derive(svc.stop_endpoint, syscall::RIGHTS_EP_RECEIVE)
+        else
+        {
+            crate::log!(warn: "restart {}: stop RECV derive failed", svc.name_str());
+            delete_caps(&restart_caps);
+            return None;
+        };
+        restart_caps.push(recv);
+    }
 
     let provided_recv = if svc.provided_endpoint != 0
     {

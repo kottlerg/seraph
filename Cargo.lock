@@ -1087,6 +1087,7 @@ dependencies = [
 name = "sessiond"
 version = "0.1.6"
 dependencies = [
+ "death-set",
  "ipc",
  "sessiond-table",
  "syscall",

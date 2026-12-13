@@ -13,6 +13,8 @@ path = "src/main.rs"
 test = false
 
 [dependencies]
+# The death queues and the wait set the service threads wait on.
+death-set = { path = "../../shared/death-set" }
 ipc = { path = "../../shared/ipc" }
 sessiond-table = { path = "table" }
 syscall = { path = "../../shared/syscall" }

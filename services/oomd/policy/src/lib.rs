@@ -722,6 +722,38 @@ mod tests
         assert_eq!(kept.map(|(_, name)| name), Some("session"));
     }
 
+    // Defect caught: a rank encoding under which a session of some rank `r`
+    // ranks below a job, so oomd ends a whole session while a job it could
+    // stop instead still runs, or the stopsrc fixture's gate, which must go
+    // after every session, ranks among them.
+    #[test]
+    fn no_session_ranks_below_a_job_and_the_gate_ranks_above_every_session()
+    {
+        use ipc::stop_labels::{rank_job, rank_session};
+        let ranks = [0, 1, 2, 0xFFFF, 1 << 31, u32::MAX - 1, u32::MAX];
+        for job in ranks
+        {
+            for session in ranks
+            {
+                assert!(rank_job(job) < rank_session(session), "{job} {session}");
+                // Whatever the pages, the job goes first.
+                let (kept, _) = walk(&[
+                    (program(rank_session(session), 1), "session"),
+                    (program(rank_job(job), 0), "job"),
+                ]);
+                assert_eq!(kept.map(|(_, name)| name), Some("job"));
+            }
+            assert!(rank_session(job) < ipc::stopsrc_labels::RANK_GATE);
+            let (kept, _) = walk(&[
+                (program(ipc::stopsrc_labels::RANK_GATE, 0), "gate"),
+                (program(rank_session(job), 1), "session"),
+            ]);
+            assert_eq!(kept.map(|(_, name)| name), Some("session"));
+        }
+        // The ranks of one class keep the order of their `r`.
+        assert!(rank_job(0) < rank_job(1) && rank_session(0) < rank_session(1));
+    }
+
     #[test]
     fn the_program_class_code_names_the_program_class_and_no_other_code_a_class()
     {

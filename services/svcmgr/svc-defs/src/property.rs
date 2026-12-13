@@ -251,6 +251,10 @@ fn definition_holds(service: &str, def: &Definition)
             "a stop source never restarted"
         );
     }
+    assert!(
+        !def.stop_endpoint || def.stop_source.is_some(),
+        "a stop endpoint on a service that is no stop source"
+    );
     if def.state
     {
         assert!(

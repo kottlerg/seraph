@@ -192,7 +192,7 @@ pub mod svcmgr_labels;
 
 /// Wire-protocol version of [`stop_labels`]; bumped as the block comment above
 /// the label modules describes, which also lists its runtime check, if any.
-pub const STOP_LABELS_VERSION: u32 = 2;
+pub const STOP_LABELS_VERSION: u32 = 3;
 pub mod stop_labels;
 
 pub mod sessiond_labels;

@@ -22,18 +22,19 @@ svctest image or a test image `pwrmgr.deny` and `acpid.deny`) also via `QUERY_EN
 whose cap carries authority is seed-only, so `QUERY_ENDPOINT` answers it `UNKNOWN_NAME`.
 `QUERY_ENDPOINT` never yields `GRANT`; a seed is `SEND` except `devmgr.bind`, `memmgr.swap`,
 `logd.query`, `logd.follow`, `svcmgr.grant` and each `:grant` name (`sessiond.operator`,
-`crashd.core`), which are `SEND|GRANT`. The endowment and registry wire format are in
-[docs/ipc-interface.md](docs/ipc-interface.md).
+`sessiond.console`, `crashd.core`), which are `SEND|GRANT`. The endowment and registry wire format
+are in [docs/ipc-interface.md](docs/ipc-interface.md).
 
 svcmgr is also the stop authority: a service whose recipe sets `stop_authority = yes` receives a
 SEND on svcmgr's endpoint badged `STOP_BADGE`, of the stop kind, through which it lists the services
 svcmgr would stop, with each one's memory usage, and has svcmgr stop one, through the shared stop
 labels (`LIST_CANDIDATES`, `STOP_CANDIDATE`), and through which it learns the other stop sources,
-the services whose recipes set `stop_source`, each with a stop-badged SEND on its endpoint
-(`LIST_STOP_SOURCES`). svcmgr stops only a service it launched whose recipe opts in with `oom_stop =
-yes` and that is neither `critical`, nor `restart = never`, nor in a core role, and routes the stop
-through the service's restart policy ([docs/ipc-interface.md](docs/ipc-interface.md) § Stop
-authority; [docs/service-definitions.md](docs/service-definitions.md) § `oom_stop`).
+the services whose recipes set `stop_source`, each with a stop-badged SEND on its service endpoint,
+or on its stop endpoint when its recipe sets `stop_endpoint = yes` (`LIST_STOP_SOURCES`). svcmgr
+stops only a service it launched whose recipe opts in with `oom_stop = yes` and that is neither
+`critical`, nor `restart = never`, nor in a core role, and routes the stop through the service's
+restart policy ([docs/ipc-interface.md](docs/ipc-interface.md) § Stop authority;
+[docs/service-definitions.md](docs/service-definitions.md) § `oom_stop`).
 
 svcmgr supervises the top-level services and is itself in the core set with
 memmgr and procmgr: none of the three restarts, and the death of memmgr or

@@ -168,10 +168,21 @@ service executes as built, since procmgr verified it.
   source stays with the server and its trusted minters ([capability-model.md](capability-model.md) §
   Badges). A partition's block-device badge, for example, bounds every transfer to the partition
   (`resolve_lba` in `services/drivers/virtio/blk/src/main.rs`).
-- sessiond checks every request against one constant table before any handler runs, through the
-  request gate of `shared/ipc` (`ipc::gate`, `sessiond_labels::TABLE`): a request whose label,
-  badge kind, rights, word count or capability count no row admits is refused with one reply, and
-  its capabilities deleted ([ipc-design.md](ipc-design.md) § Request Contract).
+- sessiond checks every request against its endpoint's constant table before any handler runs,
+  through the request gate of `shared/ipc` (`ipc::gate`; `sessiond_labels::SERVICE_TABLE` on its
+  service endpoint, `STOP_TABLE` on its stop endpoint): a request whose label, badge kind, rights,
+  word count or capability count no row admits is refused with one reply, and its capabilities
+  deleted, so a label of one endpoint sent on the other is refused as one it does not serve
+  ([ipc-design.md](ipc-design.md) § Request Contract).
+- sessiond answers the stop calls on a stop endpoint of its own, on which the only SENDs are those
+  svcmgr's stop-source list hands a stop-authority holder, received by one thread that takes no
+  lock but that of sessiond's tables, which no thread holds across a call, and calls only procmgr
+  and memmgr, so no client of its service endpoint can delay a stop. An interface holds at most
+  `SESSIONS_PER_INTERFACE` sessions, and the slots the console reserve keeps are taken only by an
+  interface whose badge carries the console right, so no interface can take every slot from the
+  console. A session ranks above every job (`stop_labels::rank_session`), so oomd stops no session
+  while a job is listed ([session-supervision.md](session-supervision.md) § Stop Sources;
+  `services/sessiond`, `shared/ipc/src/stop_labels.rs`).
 - A service's blocking receive loop routes its failures through `ipc::recv_guard::RecvGuard`, which
   backs off and ends the process when a failure persists, so a wedged receive cannot spin
   ([ipc-design.md](ipc-design.md) § Receive-Failure Policy; `shared/ipc/src/recv_guard.rs`).
@@ -233,7 +244,7 @@ service executes as built, since procmgr verified it.
   grant reply and label classes, a stream label, vfsd's boot device record, a stop source's
   candidates, procmgr's process and child list entries, a PCI function word, a `MINT_CLASS_SEND`
   request's class name, an input event word, the reason a `QUERY_PROCESS` answer gives, the request
-  gate's decision on sessiond's table (`shared/ipc/src/gate.rs`), and the
+  gate's decision on sessiond's two tables (`shared/ipc/src/gate.rs`), and the
   decoders inside the syscall wrappers: a creator's bootstrap round, its positional slots and a
   child's request (`shared/ipc/src/bootstrap.rs`), devmgr's replies to a driver's ready, class
   and DMA calls (`shared/ipc/src/devmgr_client.rs`, `shared/ipc/src/devmgr_dma_client.rs`), and
@@ -851,9 +862,7 @@ servers of a session's endpoints execute as built.
   [#2139](https://github.com/kottlerg/seraph/issues/2139),
   [#2159](https://github.com/kottlerg/seraph/issues/2159)).
 - The budget split: a session's services and the servers' records for it are charged to a services
-  node whose share the jobs node cannot take, and oomd stops every job before any session
-  (`services/sessiond`, `services/oomd/policy`;
-  [#2134](https://github.com/kottlerg/seraph/issues/2134),
+  node whose share the jobs node cannot take (`services/sessiond`;
   [#2135](https://github.com/kottlerg/seraph/issues/2135)).
 - Code no key signed runs only as an agent of an entry that declares `runs-unsealed`, in a process
   tree its profile flags, under its creator's view (`services/procmgr`;

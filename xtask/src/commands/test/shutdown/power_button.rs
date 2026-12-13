@@ -12,9 +12,13 @@
 //! sends QMP `system_powerdown`, which on q35 sets `PWRBTN_STS` in the PM1
 //! event block and raises the SCI. acpid's event thread finds the press
 //! ([`PRESS_MARKER`]) and hands it to pwrmgr's `WAIT_EVENT`, and pwrmgr
-//! powers off through acpid's `SLEEP(5)` ([`PWRMGR_MARKER`], then acpid's
-//! [`SLEEP_MARKER`]). The test passes on the three lines, QMP's `SHUTDOWN` event with reason `guest-shutdown`, and
-//! QEMU exiting on its own. QEMU's `riscv64` `virt` machine has a
+//! powers off through acpid's `SLEEP(5)` ([`PWRMGR_MARKER`]). Before it does,
+//! it has sessiond end every session, the shutdown step: sessiond's
+//! [`SESSIOND_END_MARKER`], then pwrmgr's [`PWRMGR_END_MARKER`], which it
+//! logs only when sessiond answered within `SHUTDOWN_GRACE_CEILING_MS`, and
+//! before it waits on logd's flush; then acpid's [`SLEEP_MARKER`]. The test
+//! passes on those lines in that order, QMP's `SHUTDOWN` event with reason
+//! `guest-shutdown`, and QEMU exiting on its own. QEMU's `riscv64` `virt` machine has a
 //! hardware-reduced ACPI with no fixed power button, so the test has no
 //! `riscv64` form.
 //!
@@ -23,7 +27,7 @@
 
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::error::{Context as _, Result, bail};
 
@@ -37,6 +41,8 @@ use crate::qemu::{
 };
 use crate::qmp;
 use crate::socket_dir::SocketDir;
+
+use super::reboot::{PWRMGR_END_MARKER, SESSIOND_END_MARKER};
 use crate::util::{require_tool, step};
 
 /// acpid's line once the events are armed. Kept in sync with
@@ -94,7 +100,17 @@ pub(super) fn run(ctx: &Context, args: &CaseArgs) -> Result<()>
         let sock = sock.clone();
         std::thread::spawn(move || qmp::powerdown(&sock, PRESS_TIMEOUT))
     };
-    let lines = guest.wait_for_markers(&[PRESS_MARKER, PWRMGR_MARKER, SLEEP_MARKER], PRESS_TIMEOUT);
+    // In order: the press, sessiond's end of every session and pwrmgr's line
+    // that it was answered within the ceiling (the shutdown step, before
+    // logd's flush), then acpid's sleep.
+    // Every stage takes what is left of one `PRESS_TIMEOUT` from the press.
+    let pressed = Instant::now();
+    let left = || PRESS_TIMEOUT.saturating_sub(pressed.elapsed());
+    let lines = guest
+        .wait_for_markers(&[PRESS_MARKER, PWRMGR_MARKER], left())
+        .and_then(|()| guest.wait_for_markers(&[SESSIOND_END_MARKER], left()))
+        .and_then(|()| guest.wait_for_markers(&[PWRMGR_END_MARKER], left()))
+        .and_then(|()| guest.wait_for_markers(&[SLEEP_MARKER], left()));
     let reason = reason
         .join()
         .map_err(|_| crate::error::Error::msg("the QMP thread panicked"))?;

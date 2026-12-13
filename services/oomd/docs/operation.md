@@ -115,35 +115,40 @@ open ([`services/crashd/docs/operation.md`](../../crashd/docs/operation.md) § H
 ## Stop Sources
 
 A stop source lists the candidates oomd may stop, each with a key, a rank and the pages its memory
-budget subtree holds, and stops the one oomd names by its key, through authority oomd does not
-hold ([docs/session-supervision.md](../../../docs/session-supervision.md) § Stop Sources). Every
-source serves the same two labels, `STOP_CANDIDATE` and `LIST_CANDIDATES` of `ipc::stop_labels`,
-on a stop-kind badge ([svcmgr IPC Interface](../../svcmgr/docs/ipc-interface.md)
-§ Label 5, § Label 6).
+budget subtree holds, and stops the one oomd names by its key, through authority oomd does not hold
+([docs/session-supervision.md](../../../docs/session-supervision.md) § Stop Sources). Every source
+serves the same two labels, `STOP_CANDIDATE` and `LIST_CANDIDATES` of `ipc::stop_labels`, on a
+stop-kind badge ([svcmgr IPC Interface](../../svcmgr/docs/ipc-interface.md) § Label 5, § Label 6),
+on its service endpoint or on a stop endpoint of its own.
 
-svcmgr is the source of the service class, reached on the stop authority itself. It lists a
-service only when its recipe sets `oom_stop = yes` and the eligibility rule admits it, an instance
-runs and its usage reads, and checks the rule and the instance again on the stop
-([`.svc` Service Definitions](../../svcmgr/docs/service-definitions.md) § `oom_stop`). Every
-other source is a service whose recipe sets `stop_source`, of the program class, which ranks its
-jobs before its whole sessions. sessiond's recipe, the default image's, sets the key; the `stopsrc`
-test fixture's sets it too.
+svcmgr is the source of the service class, reached on the stop authority itself. It lists a service
+only when its recipe sets `oom_stop = yes` and the eligibility rule admits it, an instance runs and
+its usage reads, and checks the rule and the instance again on the stop ([`.svc` Service
+Definitions](../../svcmgr/docs/service-definitions.md) § `oom_stop`). Every other source is a
+service whose recipe sets `stop_source`, of the program class, which ranks its jobs before its whole
+sessions: a job of rank `r` takes `stop_labels::rank_job(r)`, `r`, and a session `rank_session(r)`,
+`2^32 + r`, for any `r < 2^32`, so no session ranks below a job. sessiond's recipe, the default
+image's, sets the key, and `stop_endpoint`, so its stop labels have an endpoint and a thread of
+their own, which no request on its service endpoint delays; the `stopsrc` test fixture's sets
+`stop_source` too, and ranks its gate candidate `stop_labels::RANK_ABOVE_SESSIONS`, above every
+session.
 
 **Discovery.** oomd keeps no source between acts: each act's walk asks svcmgr, on the stop
 authority, for the sources that run then (`LIST_STOP_SOURCES`; [svcmgr IPC
 Interface](../../svcmgr/docs/ipc-interface.md) § Label 7), so a source that started, restarted or
 ended since the last act is found as it is. A page lists at most four sources (`MSG_CAP_SLOTS_MAX`),
-each with the class svcmgr reads from its recipe and a SEND on its endpoint badged with the stop
-bit. svcmgr derives each SEND for the reply, an endpoint derive that makes no kernel body
-([capability-internals.md](../../../core/kernel/docs/capability-internals.md) § Body Arena), and
-the reply moves it out of svcmgr's CSpace, so svcmgr keeps none. oomd walks each source a page
-lists before it asks for the next page, deletes each source's cap once its candidates are read,
-unless the candidate it keeps is that source's, and deletes that one after the act. A walk so holds
-at most a page of sources' caps and the kept candidate's source's, five, the headroom oomd funds at
-start. The received caps take IPC transfer slots, which may take a CSpace's IPC receive reserve
-([capability-internals.md](../../../core/kernel/docs/capability-internals.md) § IPC Receive
-Reserve) and grow the CSpace only when no slot is free. A source whose class oomd does not know is
-logged and passed over. svcmgr's own candidates are walked last.
+each with the class svcmgr reads from its recipe and a SEND badged with the stop bit, on its stop
+endpoint when its recipe sets `stop_endpoint` and on its service endpoint otherwise. svcmgr derives
+each SEND for the reply, an endpoint derive that makes no kernel body
+([capability-internals.md](../../../core/kernel/docs/capability-internals.md) § Body Arena), and the
+reply moves it out of svcmgr's CSpace, so svcmgr keeps none. oomd walks each source a page lists
+before it asks for the next page, deletes each source's cap once its candidates are read, unless the
+candidate it keeps is that source's, and deletes that one after the act. A walk so holds at most a
+page of sources' caps and the kept candidate's source's, five, the headroom oomd funds at start. The
+received caps take IPC transfer slots, which may take a CSpace's IPC receive reserve
+([capability-internals.md](../../../core/kernel/docs/capability-internals.md) § IPC Receive Reserve)
+and grow the CSpace only when no slot is free. A source whose class oomd does not know is logged and
+passed over. svcmgr's own candidates are walked last.
 
 **Order.** A walk asks each source in turn for its whole list, a page per call, and offers every
 entry to the policy crate's `Best`, which keeps the one stopped first: the earliest class, the

@@ -540,6 +540,15 @@ pub struct Definition
     /// badged and a restarted service (`restart` other than `never`). `None`
     /// for every other service.
     pub stop_source: Option<stop::StopClass>,
+    /// `stop_endpoint = yes` gives a stop source an endpoint of its own for
+    /// the stop protocol: svcmgr creates it with the service, holds its
+    /// original across the service's restarts, delivers its RECV in the
+    /// bootstrap slot after the seeds and the authority caps, and derives from
+    /// it the SEND `svcmgr_labels::LIST_STOP_SOURCES` hands a stop-authority
+    /// holder, in place of one on the service endpoint. No name is published
+    /// for it. The parser requires `stop_source`. `false` for every other
+    /// service.
+    pub stop_endpoint: bool,
     /// `state = yes` gives the service its state directory, [`state_dir`] of
     /// its name, which svcmgr creates when absent before it walks the
     /// namespace on the launch and on every restart. The parser requires a

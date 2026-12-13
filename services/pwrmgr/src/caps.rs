@@ -22,7 +22,11 @@
 //!   endpoint (the `logd.flush` seed), through which pwrmgr waits for the
 //!   log to be written before it powers off or resets
 //!   (`services/logd/docs/ipc-interface.md` § Flush barrier).
-//! * `caps[4]` = a receive-only derivation of the core-death queue, which
+//! * `caps[4]` = `SHUTDOWN_AUTHORITY`-badged SEND on sessiond's service
+//!   endpoint (the `sessiond.shutdown` seed), through which pwrmgr ends every
+//!   operator session before a requested power-off or reset
+//!   (`ipc::sessiond_labels::END_SESSIONS`).
+//! * `caps[5]` = a receive-only derivation of the core-death queue, which
 //!   the death observers of svcmgr's, memmgr's and procmgr's main threads and
 //!   address spaces post to and which svcmgr serves the shutdown actuator
 //!   after its seeds; an entry on it is a core death (docs/supervision.md
@@ -45,6 +49,8 @@ pub struct Bootstrap
     pub acpid_power: u64,
     /// The `logd.flush` seed. Zero if absent.
     pub log_flush: u64,
+    /// The `sessiond.shutdown` seed. Zero if absent.
+    pub sessions: u64,
     /// The receive-only derivation of the core-death queue. Zero if absent.
     pub core_death: u64,
 }
@@ -65,13 +71,15 @@ pub fn request_bootstrap(info: &StartupInfo, ipc_buf: *mut u64) -> Option<Bootst
         devmgr_shutdown,
         acpid_power,
         log_flush,
+        sessions,
         core_death,
-    ] = unsafe { ipc::bootstrap::request_slots::<5>(creator, ipc_buf) }.ok()?;
+    ] = unsafe { ipc::bootstrap::request_slots::<6>(creator, ipc_buf) }.ok()?;
     Some(Bootstrap {
         service_ep,
         devmgr_shutdown,
         acpid_power,
         log_flush,
+        sessions,
         core_death,
     })
 }

@@ -32,16 +32,22 @@ tester that has not taken its bootstrap caps by the bound fails its spawn, which
 After a kill, the run waits five seconds more for the tester's end and its streams' close, and goes
 on without them, the reason naming what stayed open. The bound detects a hung tester and does not
 judge a tester's speed, so it is sized from the time the CI cells' budgets leave a hang, not from a
-tester's pass. It is 20000 ms: 13.7 times the slowest tester's worst CI pass (shell, 1.46 s on
-riscv64 debug, over 97 runs), and five times the 4 s after which a loaded host's boot killed the
-shell tester as it passed (riscv64 debug at 4 vCPUs, a host load of about 36 beside other QEMUs,
-more than the host launch rules admit: [xtask/README.md](../../xtask/README.md) § Host launch
-rules). With the drain a hung tester holds a boot 25 s, and all three testers hung hold it 75 s,
-below the 100 s added bound the CI cells' budgets are derived with
-([docs/build-system.md](../../docs/build-system.md) § Continuous Integration), so each hung tester's
-FAIL line and the testers after it reach the log before the cell's budget ends the boot; a change to
-the bound, the drain or the testers that takes it past 100 s re-derives those budgets. A missing,
-zero or non-numeric bound fails the run before any tester starts.
+tester's pass. It is 20000 ms: six times the slowest tester's pass on a loaded host (cp, 3.3 s on
+riscv64 debug at a host load of about 10). A missing, zero or non-numeric bound fails the run before
+any tester starts.
+
+The env entry `TESTER_RUN_BOUND_MS` bounds the whole run of the testers, from the first tester's
+spawn. Each tester's bound is the lesser of `TESTER_BOUND_MS` and the time the whole run has left,
+and a tester not started when the whole run's bound passes is a FAIL line of its own
+(`<tester>: FAIL, not started: the run's bound of <ms> ms passed`). So hung testers hold a boot at
+most the whole run's bound and one drain, however many testers the image holds. It is 75000 ms:
+three times the whole run of the 21 testers on a loaded host (24.4 s on riscv64 debug, the slowest
+canonical cell, at a host load of about 10), so a passing run does not reach it. With the drain the
+testers hold a boot at most 80 s, below the 100 s added bound the CI cells' budgets are derived with
+([docs/build-system.md](../../docs/build-system.md) § Continuous Integration), so every FAIL line
+reaches the log before the cell's budget ends the boot; a change to either bound or the drain that
+takes it past 100 s re-derives those budgets. A missing, zero or non-numeric whole-run bound fails
+the run before any tester starts.
 
 ---
 

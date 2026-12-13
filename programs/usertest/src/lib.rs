@@ -8,8 +8,9 @@
 //! (docs/testing.md § Per-program tester protocol).
 //!
 //! The recipe names the testers the image holds in the env entry
-//! `TESTERS` ([`TesterList`]), and bounds each tester's run in
-//! `TESTER_BOUND_MS` ([`parse_bound`], [`supervise`]).
+//! `TESTERS` ([`TesterList`]), bounds each tester's run in
+//! `TESTER_BOUND_MS` ([`parse_bound`], [`supervise`]), and the whole run of
+//! the testers in `TESTER_RUN_BOUND_MS` ([`tester_bound`]).
 //!
 //! usertest's recipe seeds the authorities its testers need and declares, in
 //! the env entry `TESTER_SEEDS`, which tester takes which:
@@ -103,6 +104,29 @@ pub const TESTERS: &str = "TESTERS";
 
 /// The env entry that bounds each tester's run, in milliseconds.
 pub const TESTER_BOUND_MS: &str = "TESTER_BOUND_MS";
+
+/// The env entry that bounds the whole run of the testers, in milliseconds.
+pub const TESTER_RUN_BOUND_MS: &str = "TESTER_RUN_BOUND_MS";
+
+/// The bound of the next tester's run, started `elapsed` into the whole run:
+/// its own bound `per_tester`, or the time left of the whole run's bound
+/// `run_bound` when that is less. `None` once the whole run's bound has
+/// passed: the tester is not started, and fails.
+///
+/// So the testers hold a boot at most `run_bound` and one kill's drain,
+/// however many the image holds and however many hang.
+#[must_use]
+pub fn tester_bound(
+    per_tester: Duration,
+    run_bound: Duration,
+    elapsed: Duration,
+) -> Option<Duration>
+{
+    let left = run_bound
+        .checked_sub(elapsed)
+        .filter(|left| !left.is_zero())?;
+    Some(per_tester.min(left))
+}
 
 /// Why a [`TESTERS`] list was refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -377,6 +401,27 @@ mod tests
     fn names(list: &[&str]) -> Vec<String>
     {
         list.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    // The defect caught: a tester whose bound runs past the whole run's, so
+    // hung testers hold a boot longer than the run's bound and its drain.
+    #[test]
+    fn a_tester_bound_is_cut_to_the_run_left()
+    {
+        let s = Duration::from_secs;
+        assert_eq!(tester_bound(s(20), s(60), s(0)), Some(s(20)));
+        assert_eq!(tester_bound(s(20), s(60), s(50)), Some(s(10)));
+        assert_eq!(tester_bound(s(20), s(60), s(40)), Some(s(20)));
+    }
+
+    // The defect caught: a tester started once the whole run's bound has
+    // passed, which would get a bound of zero or one past the run's.
+    #[test]
+    fn no_tester_starts_past_the_run_bound()
+    {
+        let s = Duration::from_secs;
+        assert_eq!(tester_bound(s(20), s(60), s(60)), None);
+        assert_eq!(tester_bound(s(20), s(60), s(61)), None);
     }
 
     // The defect caught: an empty list, which would let a run of no tester pass, or a tester

@@ -322,6 +322,50 @@ impl Command {
         CommandResolvedEnvs::new(self.env.capture())
     }
 
+    /// The child's environment: `CommandEnv::capture`, with its `PWD` entry
+    /// (`argv_env::WORKING_DIR_KEY`) naming the path of the directory the
+    /// child's cwd cap addresses, from which the child's `_start` records
+    /// the path `std::env::current_dir` reports. The entry is removed when
+    /// std does not know that path, so an inherited one never names another
+    /// directory. A `PWD` the caller set or removed itself is left as the
+    /// caller left it.
+    fn child_env(&self, inherited: Option<&Path>) -> crate::collections::BTreeMap<EnvKey, OsString> {
+        let mut env = self.env.capture();
+        let key = OsStr::new("PWD");
+        if self.env.iter().any(|(k, _)| k == key) {
+            return env;
+        }
+        match self.child_working_dir(inherited) {
+            Some(path) => {
+                env.insert(key.to_owned(), path);
+            }
+            None => {
+                env.remove(key);
+            }
+        }
+        env
+    }
+
+    /// The absolute path of the directory the child's cwd cap will address,
+    /// following the cwd cap's source chain in `spawn`: the `Command::cwd`
+    /// path, which `spawn` walks from the spawner's root, or `inherited`, the
+    /// path taken with the copy of the spawner's cwd cap the child inherits
+    /// (`InheritedCwd`), so the two name one directory. None when
+    /// std does not know it: a `cwd_dir_cap` override, a `namespace_cap`
+    /// override (the child's root is not the one the path is read from), a
+    /// relative or non-UTF-8 path, or no cwd cap or recorded path to inherit.
+    fn child_working_dir(&self, inherited: Option<&Path>) -> Option<OsString> {
+        if self.cwd_dir_cap != 0 || self.namespace_cap != 0 {
+            return None;
+        }
+        let path = match self.cwd.as_ref() {
+            Some(dir) => dir.clone(),
+            None => inherited?.as_os_str().to_owned(),
+        };
+        argv_env::working_dir(path.as_encoded_bytes())?;
+        Some(path)
+    }
+
     pub fn get_current_dir(&self) -> Option<&Path> {
         self.cwd.as_ref().map(|cs| Path::new(cs))
     }
@@ -409,11 +453,17 @@ impl Command {
         }
         let args_count = self.args.len() as u64;
 
-        // Pack env (NUL-terminated KEY=VALUE concatenation of CommandEnv.capture()),
-        // UTF-8 like argv.
+        // The spawner's cwd cap, copied with its path in one snapshot when the
+        // child inherits it, so a concurrent `set_current_dir` cannot give the
+        // child one directory's cap and another's `PWD`.
+        let mut inherited_cwd = (self.cwd_dir_cap == 0 && self.cwd.is_none())
+            .then(|| InheritedCwd::take(info.self_cspace));
+
+        // Pack env (NUL-terminated KEY=VALUE concatenation of CommandEnv.capture(),
+        // with the child's `PWD` entry, `Command::child_env`), UTF-8 like argv.
         let mut env_blob: Vec<u8> = Vec::new();
         let mut env_count: u64 = 0;
-        for (key, val) in self.env.capture() {
+        for (key, val) in self.child_env(inherited_cwd.as_ref().and_then(|c| c.path.as_deref())) {
             let (Some(key_str), Some(val_str)) = (key.to_str(), val.to_str()) else {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -852,21 +902,7 @@ impl Command {
                     }),
             }
         } else {
-            let parent_cwd = crate::os::seraph::current_dir_cap();
-            if parent_cwd != 0 {
-                Ok(
-                    match syscall::cap_copy(
-                        parent_cwd,
-                        info.self_cspace,
-                        syscall::RIGHTS_EP_SEND_GRANT,
-                    ) {
-                        Ok(slot) => slot,
-                        Err(_) => 0,
-                    },
-                )
-            } else {
-                Ok(0)
-            }
+            Ok(inherited_cwd.take().map_or(0, InheritedCwd::into_cap))
         };
         let cwd_cap_to_send: u64 = match cwd_resolution {
             Ok(c) => c,
@@ -1024,6 +1060,35 @@ impl Command {
 /// endpoint: the endpoint is the one spawn's own, so any non-zero badge names
 /// the child, and the serve refuses a request without it.
 const BOOTSTRAP_BADGE: u64 = 1;
+
+/// The copy of the spawner's cwd cap a child inherits, with the path the
+/// spawner recorded for it, both from one snapshot
+/// (`crate::os::seraph::current_dir_copy`). Dropped unsent, it deletes the
+/// copy, so every early return of `spawn` releases it.
+struct InheritedCwd {
+    cap: u64,
+    path: Option<crate::path::PathBuf>,
+}
+
+impl InheritedCwd {
+    fn take(cspace: u64) -> Self {
+        let (cap, path) = crate::os::seraph::current_dir_copy(cspace, syscall::RIGHTS_EP_SEND_GRANT);
+        Self { cap, path }
+    }
+
+    /// The copy, now the caller's to send or delete; 0 with no cwd cap.
+    fn into_cap(mut self) -> u64 {
+        core::mem::take(&mut self.cap)
+    }
+}
+
+impl Drop for InheritedCwd {
+    fn drop(&mut self) {
+        if self.cap != 0 {
+            let _ = syscall::cap_delete(self.cap);
+        }
+    }
+}
 
 /// Caps a `Command` hands its child over the bootstrap protocol
 /// (`CommandExt::bootstrap_caps`), positional, `0` for an absent slot or

@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+[package]
+name = "stat"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "stat"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+# Flags, operand resolution, error lines and exit status, shared by the tools.
+cli-support = { path = "../cli-support" }
+
+[lints]
+workspace = true

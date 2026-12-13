@@ -6,10 +6,11 @@
 //! Minimal interactive shell (#112). The leader of an operator session
 //! sessiond opens for `programs/terminal`.
 //!
-//! Reads `\n`-terminated lines from stdin, runs a small set of built-ins
-//! (`help`, `exit`, `echo`, `pwd`, `cd`, `ls`, `cat`), and otherwise spawns
-//! an external command: `/programs/<name>` for a bare name, the file a path
-//! names for a command holding a `/`. Pure `std`: no Seraph cap
+//! Reads `\n`-terminated lines from stdin, runs the built-ins that act on
+//! the shell itself (`help`, `exit`, `cd`), and otherwise spawns an external
+//! command: `/programs/<name>` for a bare name, the file a path names for a
+//! command holding a `/`. Commands such as `ls`, `cat`, `echo` and `pwd` are
+//! the programs under `/programs` (programs/README.md). Pure `std`: no Seraph cap
 //! awareness — stdin/stdout/stderr are the terminal's stdio pipes, and
 //! children are spawned through `std::process::Command`. The terminal renders
 //! no prompt; the shell owns the `$ ` prompt.
@@ -29,7 +30,9 @@
 //! Paths are resolved lexically by the `shell-path` crate (`resolve_path`) against
 //! an absolute working directory the shell owns: absolute and cwd-relative inputs
 //! both work, including
-//! `.`/`..`, and `cd` keeps the process cwd cap in lockstep. Limitations
+//! `.`/`..`, and `cd` keeps the process working directory, its capability and
+//! its recorded path, in lockstep, so each child starts in it and reads its
+//! path from `std::env::current_dir`. Limitations
 //! (v0.0.1): no pipes/redirection, quoting/escaping, variable expansion,
 //! globbing, or job control.
 
@@ -103,8 +106,9 @@ fn stdin_reader(tx: &Sender<Event>)
 fn repl(rx: &Receiver<Event>, tx: &Sender<Event>)
 {
     let mut out = std::io::stdout();
-    // Authoritative absolute working directory. Built-ins resolve relative
-    // inputs against it; `cd` keeps the process cwd cap in lockstep.
+    // Authoritative absolute working directory. `cd` and command paths
+    // resolve relative inputs against it; `cd` keeps the process working
+    // directory in lockstep, which children inherit.
     let mut cwd = String::from("/");
     loop
     {
@@ -134,11 +138,7 @@ fn repl(rx: &Receiver<Event>, tx: &Sender<Event>)
         {
             "exit" => return,
             "help" => help(&mut out),
-            "echo" => echo(&mut out, &args),
-            "pwd" => pwd(&mut out, &cwd),
             "cd" => cd(&mut cwd, &args),
-            "ls" => ls(&mut out, &cwd, &args),
-            "cat" => cat(&mut out, &cwd, &args),
             _ =>
             {
                 if run_external(cmd, &args, &cwd, rx, tx)
@@ -167,28 +167,10 @@ fn help(out: &mut std::io::Stdout)
     let text = "shell built-ins:\n\
                 help            show this help\n\
                 exit            exit the shell\n\
-                echo <args...>  print arguments\n\
-                pwd             print the working directory\n\
                 cd <path>       change directory\n\
-                ls [path]       list a directory\n\
-                cat <path>      print a file\n\
-                <name> [args]   run /programs/<name>\n\
+                <name> [args]   run /programs/<name> (ls, cat, pwd, echo, ...)\n\
                 <path> [args]   run the program at <path>\n";
     let _ = out.write_all(text.as_bytes());
-    let _ = out.flush();
-}
-
-/// `echo` — print the arguments separated by single spaces.
-fn echo(out: &mut std::io::Stdout, args: &[&str])
-{
-    let _ = writeln!(out, "{}", args.join(" "));
-    let _ = out.flush();
-}
-
-/// `pwd` — print the working directory.
-fn pwd(out: &mut std::io::Stdout, cwd: &str)
-{
-    let _ = writeln!(out, "{cwd}");
     let _ = out.flush();
 }
 
@@ -212,74 +194,6 @@ fn cd(cwd: &mut String, args: &[&str])
     {
         Ok(()) => *cwd = target,
         Err(e) => eprint_line(&format!("cd: {arg}: {e}")),
-    }
-}
-
-/// `ls [path]` — list a directory; with no argument, the working directory.
-fn ls(out: &mut std::io::Stdout, cwd: &str, args: &[&str])
-{
-    let dir = if args.is_empty()
-    {
-        cwd.to_string()
-    }
-    else if args.len() == 1
-    {
-        match args.first()
-        {
-            Some(&path) => resolve_path(cwd, path),
-            None => return,
-        }
-    }
-    else
-    {
-        eprint_line("ls: usage: ls [path]");
-        return;
-    };
-
-    match std::fs::read_dir(&dir)
-    {
-        Ok(entries) =>
-        {
-            for entry in entries
-            {
-                match entry
-                {
-                    Ok(ent) =>
-                    {
-                        let _ = writeln!(out, "{}", ent.file_name().to_string_lossy());
-                    }
-                    Err(e) => eprint_line(&format!("ls: {e}")),
-                }
-            }
-            let _ = out.flush();
-        }
-        Err(e) => eprint_line(&format!("ls: {dir}: {e}")),
-    }
-}
-
-/// `cat <path>` — print a file's bytes. Byte-oriented so non-UTF-8 files do
-/// not error.
-fn cat(out: &mut std::io::Stdout, cwd: &str, args: &[&str])
-{
-    if args.len() != 1
-    {
-        eprint_line("cat: usage: cat <path>");
-        return;
-    }
-    let Some(&arg) = args.first()
-    else
-    {
-        return;
-    };
-    let path = resolve_path(cwd, arg);
-    match std::fs::read(&path)
-    {
-        Ok(bytes) =>
-        {
-            let _ = out.write_all(&bytes);
-            let _ = out.flush();
-        }
-        Err(e) => eprint_line(&format!("cat: {arg}: {e}")),
     }
 }
 

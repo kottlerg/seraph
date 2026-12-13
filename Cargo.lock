@@ -72,6 +72,31 @@ name = "byte-size"
 version = "0.1.6"
 
 [[package]]
+name = "cat"
+version = "0.1.6"
+dependencies = [
+ "cli-support",
+]
+
+[[package]]
+name = "cat-tester"
+version = "0.1.6"
+dependencies = [
+ "cli-tester",
+]
+
+[[package]]
+name = "cli-support"
+version = "0.1.6"
+dependencies = [
+ "shell-path",
+]
+
+[[package]]
+name = "cli-tester"
+version = "0.1.6"
+
+[[package]]
 name = "cmos-rtc"
 version = "0.1.6"
 dependencies = [
@@ -85,6 +110,20 @@ dependencies = [
 [[package]]
 name = "console-prefix"
 version = "0.1.6"
+
+[[package]]
+name = "cp"
+version = "0.1.6"
+dependencies = [
+ "cli-support",
+]
+
+[[package]]
+name = "cp-tester"
+version = "0.1.6"
+dependencies = [
+ "cli-tester",
+]
 
 [[package]]
 name = "crash-report"
@@ -141,6 +180,20 @@ name = "crypto-testkit"
 version = "0.1.6"
 dependencies = [
  "json",
+]
+
+[[package]]
+name = "date"
+version = "0.1.6"
+dependencies = [
+ "cli-support",
+]
+
+[[package]]
+name = "date-tester"
+version = "0.1.6"
+dependencies = [
+ "cli-tester",
 ]
 
 [[package]]
@@ -233,6 +286,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "echo"
+version = "0.1.6"
+dependencies = [
+ "cli-support",
+]
+
+[[package]]
+name = "echo-tester"
+version = "0.1.6"
+dependencies = [
+ "cli-tester",
+]
+
+[[package]]
 name = "elf"
 version = "0.1.6"
 dependencies = [
@@ -293,6 +360,22 @@ dependencies = [
  "syscall",
  "syscall-abi",
  "text",
+]
+
+[[package]]
+name = "free"
+version = "0.1.6"
+dependencies = [
+ "cli-support",
+ "ipc",
+]
+
+[[package]]
+name = "free-tester"
+version = "0.1.6"
+dependencies = [
+ "cli-tester",
+ "free",
 ]
 
 [[package]]
@@ -357,6 +440,34 @@ dependencies = [
  "recv-pool",
  "syscall",
  "syscall-abi",
+]
+
+[[package]]
+name = "grep"
+version = "0.1.6"
+dependencies = [
+ "cli-support",
+]
+
+[[package]]
+name = "grep-tester"
+version = "0.1.6"
+dependencies = [
+ "cli-tester",
+]
+
+[[package]]
+name = "head"
+version = "0.1.6"
+dependencies = [
+ "cli-support",
+]
+
+[[package]]
+name = "head-tester"
+version = "0.1.6"
+dependencies = [
+ "cli-tester",
 ]
 
 [[package]]
@@ -613,6 +724,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ls"
+version = "0.1.6"
+dependencies = [
+ "cli-support",
+]
+
+[[package]]
+name = "ls-tester"
+version = "0.1.6"
+dependencies = [
+ "cli-tester",
+]
+
+[[package]]
 name = "mem-fill"
 version = "0.1.6"
 dependencies = [
@@ -644,8 +769,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "mkdir"
+version = "0.1.6"
+dependencies = [
+ "cli-support",
+]
+
+[[package]]
+name = "mkdir-tester"
+version = "0.1.6"
+dependencies = [
+ "cli-tester",
+]
+
+[[package]]
 name = "mmio"
 version = "0.1.6"
+
+[[package]]
+name = "mv"
+version = "0.1.6"
+dependencies = [
+ "cli-support",
+]
+
+[[package]]
+name = "mv-tester"
+version = "0.1.6"
+dependencies = [
+ "cli-tester",
+]
 
 [[package]]
 name = "namespace-protocol"
@@ -653,6 +806,22 @@ version = "0.1.6"
 dependencies = [
  "ipc",
  "rustc-std-workspace-core",
+ "syscall",
+ "syscall-abi",
+]
+
+[[package]]
+name = "nproc"
+version = "0.1.6"
+dependencies = [
+ "cli-support",
+]
+
+[[package]]
+name = "nproc-tester"
+version = "0.1.6"
+dependencies = [
+ "cli-tester",
  "syscall",
  "syscall-abi",
 ]
@@ -755,6 +924,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "pwd"
+version = "0.1.6"
+dependencies = [
+ "cli-support",
+]
+
+[[package]]
+name = "pwd-tester"
+version = "0.1.6"
+dependencies = [
+ "cli-tester",
+]
+
+[[package]]
 name = "pwrmgr"
 version = "0.1.6"
 dependencies = [
@@ -798,6 +981,20 @@ version = "0.1.6"
 [[package]]
 name = "riscv-step"
 version = "0.1.6"
+
+[[package]]
+name = "rm"
+version = "0.1.6"
+dependencies = [
+ "cli-support",
+]
+
+[[package]]
+name = "rm-tester"
+version = "0.1.6"
+dependencies = [
+ "cli-tester",
+]
 
 [[package]]
 name = "rustc-std-workspace-alloc"
@@ -925,6 +1122,20 @@ dependencies = [
 [[package]]
 name = "spawn-target"
 version = "0.1.6"
+
+[[package]]
+name = "stat"
+version = "0.1.6"
+dependencies = [
+ "cli-support",
+]
+
+[[package]]
+name = "stat-tester"
+version = "0.1.6"
+dependencies = [
+ "cli-tester",
+]
 
 [[package]]
 name = "stdiotest"
@@ -1057,6 +1268,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "tail"
+version = "0.1.6"
+dependencies = [
+ "cli-support",
+]
+
+[[package]]
+name = "tail-tester"
+version = "0.1.6"
+dependencies = [
+ "cli-tester",
+]
+
+[[package]]
 name = "terminal"
 version = "0.0.1"
 dependencies = [
@@ -1106,6 +1331,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "touch"
+version = "0.1.6"
+dependencies = [
+ "cli-support",
+]
+
+[[package]]
+name = "touch-tester"
+version = "0.1.6"
+dependencies = [
+ "cli-tester",
+]
+
+[[package]]
 name = "tpm"
 version = "0.1.6"
 dependencies = [
@@ -1129,6 +1368,22 @@ dependencies = [
  "shmem",
  "syscall",
  "syscall-abi",
+]
+
+[[package]]
+name = "uptime"
+version = "0.1.6"
+dependencies = [
+ "cli-support",
+ "syscall",
+ "syscall-abi",
+]
+
+[[package]]
+name = "uptime-tester"
+version = "0.1.6"
+dependencies = [
+ "cli-tester",
 ]
 
 [[package]]
@@ -1246,6 +1501,20 @@ dependencies = [
  "syscall",
  "syscall-abi",
  "virtio-core",
+]
+
+[[package]]
+name = "wc"
+version = "0.1.6"
+dependencies = [
+ "cli-support",
+]
+
+[[package]]
+name = "wc-tester"
+version = "0.1.6"
+dependencies = [
+ "cli-tester",
 ]
 
 [[package]]

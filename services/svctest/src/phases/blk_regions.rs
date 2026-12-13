@@ -12,6 +12,9 @@
 //! whose blocks it reads first and writes back before it unregisters its
 //! regions. On that partition:
 //!
+//! - `REGISTER_PARTITION` on the partition cap, a client badge with no right,
+//!   and on a region cap, a badge of the region kind, is refused
+//!   `REGISTER_REJECTED`;
 //! - a pattern written from one page of a region reads back into another page
 //!   of it;
 //! - a run past the region's end, an offset that is not a multiple of the
@@ -393,6 +396,7 @@ fn blk_regions_phase(caps: &Caps)
     );
     let saved = a.get(0, page().checked_mul(2).expect("two pages fit a usize"));
 
+    register_refused(partition, a.cap);
     round_trip(&a, per_page);
     refusals(&a, per_page, blocks);
     let (b, read_only) = own_regions(&a, partition, per_page);
@@ -460,6 +464,27 @@ fn scratch_partition(disk: u64) -> (u64, u64, u64)
         "blk_regions: the scratch partition's geometry"
     );
     (partition, block, blocks)
+}
+
+/// `REGISTER_PARTITION`, gated on the client kind with the mount right, is
+/// refused `REGISTER_REJECTED` with no cap on `partition`, a client badge
+/// with no right, and on `region`, a badge of the region kind.
+fn register_refused(partition: u64, region: u64)
+{
+    let msg = IpcMessage::builder(blk_labels::REGISTER_PARTITION)
+        .word(0, version())
+        .word(1, 0)
+        .word(2, 1)
+        .build();
+    for (cap, what) in [(partition, "a partition cap"), (region, "a region cap")]
+    {
+        let reply = call(cap, &msg, "REGISTER_PARTITION");
+        assert_eq!(
+            (reply.label, reply.caps().len()),
+            (blk_errors::REGISTER_REJECTED, 0),
+            "blk_regions: REGISTER_PARTITION on {what}"
+        );
+    }
 }
 
 /// With three regions on `partition`, a fourth registers and a fifth is

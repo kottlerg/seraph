@@ -33,7 +33,7 @@
 # drivers stray-cap phase and the devmgr ordinal phase query devices on.
 # devmgr.class.test-dma and devmgr.class.test-fault reach the test-only
 # fixtures, and devmgr.class.{serial,input,framebuffer}-deny are SENDs on
-# those classes whose only verb bit (58) no such driver checks, which the
+# those classes granting their client kind with no right, which the
 # drivers deny phase sends the gated labels on; the drivers stray-cap
 # phase floods the framebuffer driver through framebuffer-deny, and the
 # logd_sinks phase waits on it for the killed framebuffer driver's
@@ -51,8 +51,8 @@
 # operator sessions as an interface.
 # devmgr.class.hwrng is the class SEND the drivers hwrng read phase and
 # the drivers stray-cap phase read the hardware RNG driver through, and
-# devmgr.class.hwrng-deny its twin whose only verb bit (58) no such
-# driver checks, which the drivers deny phase sends READ on; its class
+# devmgr.class.hwrng-deny its twin granting the client kind with no right,
+# which the drivers deny phase sends READ on; its class
 # file lives in /system/config/devmgr/tests/ with the other deny classes.
 # memmgr.swap is memmgr's SWAP_AUTHORITY SEND|GRANT, through which the
 # memmgr_swap_client, memmgr_swap_raw and swapd phases act as a swap client
@@ -65,9 +65,9 @@
 # the timed_rtc_restart phase kills that driver, and the drivers stray-cap
 # phase floods the RTC driver through.
 # svcmgr.grant is a SEND|GRANT on svcmgr's own service endpoint with no
-# verb bit, svctest's test twin: the svcmgr_stray_cap_flood phase sends
+# right, svctest's test twin: the svcmgr_stray_cap_flood phase sends
 # requests carrying caps through it, which svcmgr must delete.
-# svctest resolves the public pwrmgr.deny no-auth twin itself via
+# svctest resolves the public pwrmgr.deny right-less twin itself via
 # QUERY_ENDPOINT. debug_authority = yes delivers procmgr's
 # DEBUG_AUTHORITY SEND|GRANT in the slot after the seeds, and svctest,
 # as every holder, declares itself undebuggable at startup; the

@@ -7,44 +7,24 @@
 //! svcmgr stamps on the SEND it publishes for it
 //! (`services/svcmgr/docs/service-definitions.md` § `provides`).
 //!
-//! An entry is a name, alone or with one suffix after a `:`:
-//!
-//! - `<kind>[+<right>]...[:grant]`: a kind of the provider's endpoint and
-//!   rights of that kind, each by its name, which the provider's row of
-//!   [`PROVIDERS`] defines; the badge is the kind and the rights over the
-//!   identity [`PROVIDED_IDENTITY`] (docs/capability-model.md § Kind and
-//!   rights pattern), and `:grant` publishes the SEND with `GRANT`. A name
-//!   that is a number, a raw bit position, is refused, and so is the stop kind
-//!   (`ipc::stop_labels::STOP_AUTHORITY`), which svcmgr alone mints.
-//! - `auth`, `grant` or `deny`, the forms of the providers that still gate on
-//!   a verb bit until their endpoints move to the kind and rights layout:
-//!   [`AUTH_BADGE`] for `auth` and `grant`, `grant` with `GRANT`, and
-//!   [`DENY_BADGE`] for `deny`.
+//! An entry is a name, alone, or with one suffix after a `:`,
+//! `<kind>[+<right>]...[:grant]`: a kind of the provider's endpoint and rights
+//! of that kind, each by its name, which the provider's row of [`PROVIDERS`]
+//! defines. The badge is the kind and the rights over the identity
+//! [`PROVIDED_IDENTITY`] (docs/capability-model.md § Kind and rights pattern),
+//! and `:grant` publishes the SEND with `GRANT`. A name that is a number, a
+//! raw bit position, is refused, and so is the stop kind
+//! (`ipc::stop_labels::STOP_AUTHORITY`), which svcmgr alone mints.
 //!
 //! [`entry`] reads an entry with no allocation, so its proofs take every
 //! entry up to their bounds (`crate::property`).
 
 use ipc::badge::{Badge, Kind, Rights};
 
-/// The badge of an `:auth` or `:grant` entry: the first verb bit
-/// (`1 << 63`), the one a verb-gated server's primary `*_AUTHORITY` gate
-/// tests.
-pub const AUTH_BADGE: u64 = 1 << 63;
-
-/// The badge of a `:deny` entry: nonzero, so the cap is badged and its holder
-/// cannot badge it, and without the verb bit, so an authority gate refuses it.
-/// It is the client kind with no rights over [`PROVIDED_IDENTITY`], the badge
-/// `<name>:client` mints.
-pub const DENY_BADGE: u64 = 1;
-
 /// The identity of every badge an entry naming a kind mints: nonzero, so the
 /// badge is nonzero even for the client kind with no rights, and the SEND is
-/// badged.
+/// badged, so its holder cannot badge it.
 pub const PROVIDED_IDENTITY: u64 = 1;
-
-const _: () = core::assert!(
-    DENY_BADGE == Badge::with_identity_bits(Kind::CLIENT, Rights::NONE, PROVIDED_IDENTITY).raw()
-);
 
 /// A right of a kind, by the name a recipe gives it.
 #[derive(Clone, Copy, Debug)]
@@ -81,23 +61,61 @@ pub struct Provider
 }
 
 /// The client kind with no named right.
-const CLIENT_ONLY: &[NamedKind] = &[NamedKind {
-    name: "client",
-    kind: Kind::CLIENT,
-    rights: &[],
-}];
+const CLIENT_ONLY: &[NamedKind] = &[client(&[])];
 
-/// Every provider whose recipe may name kinds, by its service name: the
-/// providers whose endpoints read their badges in the kind and rights layout.
-/// sessiond's operator right is still the verb bit of its `:grant` entry.
+/// The client kind with the rights `rights`.
+const fn client(rights: &'static [NamedRight]) -> NamedKind
+{
+    NamedKind {
+        name: "client",
+        kind: Kind::CLIENT,
+        rights,
+    }
+}
+
+/// Every provider whose recipe may name kinds, by its service name, with the
+/// rights of its endpoint's client kind
+/// (docs/capability-model.md § Kind and rights pattern). A provider with no
+/// row provides bare names alone.
 pub const PROVIDERS: &[Provider] = &[
     Provider {
+        service: "acpid",
+        kinds: &[client(&[NamedRight {
+            name: "power",
+            right: ipc::acpid_labels::POWER_AUTHORITY,
+        }])],
+    },
+    Provider {
+        service: "crashd",
+        kinds: &[client(&[NamedRight {
+            name: "live-core",
+            right: ipc::crashd_labels::LIVE_CORE_AUTHORITY,
+        }])],
+    },
+    Provider {
+        service: "pwrmgr",
+        kinds: &[client(&[NamedRight {
+            name: "shutdown",
+            right: ipc::pwrmgr_labels::SHUTDOWN_AUTHORITY,
+        }])],
+    },
+    Provider {
         service: "sessiond",
-        kinds: CLIENT_ONLY,
+        kinds: &[client(&[NamedRight {
+            name: "operator",
+            right: ipc::sessiond_labels::OPERATOR_AUTHORITY,
+        }])],
     },
     Provider {
         service: "stopsrc",
         kinds: CLIENT_ONLY,
+    },
+    Provider {
+        service: "swapd",
+        kinds: &[client(&[NamedRight {
+            name: "redirect",
+            right: ipc::swapd_labels::REDIRECT_AUTHORITY,
+        }])],
     },
 ];
 
@@ -130,7 +148,7 @@ pub enum Refusal
 {
     /// The name is empty or longer than `ipc::svcmgr_labels::NAME_MAX`.
     Name,
-    /// A suffix piece is empty, or a suffix is none of the forms.
+    /// A suffix piece is empty, or a suffix is not of the form.
     Suffix,
     /// A kind or right is a number: a raw bit position.
     RawBit,
@@ -157,7 +175,7 @@ impl Refusal
             Self::Name => "provides name must be non-empty and <= NAME_MAX bytes",
             Self::Suffix =>
             {
-                "provides suffix must be :auth, :grant, :deny or a kind with its rights"
+                "provides suffix must be a kind with its rights, then :grant or nothing"
             }
             Self::RawBit => "provides names a kind and rights, not a raw bit position",
             Self::StopKind => "provides cannot name the stop kind, which svcmgr alone mints",
@@ -207,13 +225,7 @@ pub fn entry(service: &str, token: &[u8]) -> Result<Entry, Refusal>
             grant: false,
         });
     };
-    let (badge, grant) = match suffix
-    {
-        b"auth" => (AUTH_BADGE, false),
-        b"grant" => (AUTH_BADGE, true),
-        b"deny" => (DENY_BADGE, false),
-        _ => kind_suffix(service, suffix)?,
-    };
+    let (badge, grant) = kind_suffix(service, suffix)?;
     Ok(Entry {
         name_len,
         badge,
@@ -283,9 +295,20 @@ fn kind_suffix(service: &str, suffix: &[u8]) -> Result<(u64, bool), Refusal>
     Ok((badge, grant))
 }
 
+/// Whether an entry of badge `badge` can be a shutdown actuator's: the
+/// client kind carrying a right, which the actuator's gate tests. The entry
+/// is published without `GRANT` too, since the shutdown request moves no cap
+/// and the actuator's name gives its seeders none, which the caller checks
+/// (`services/svcmgr/docs/service-definitions.md` § `shutdown_actuator`).
+#[must_use]
+pub const fn actuates(badge: u64) -> bool
+{
+    let badge = Badge::from_raw(badge);
+    badge.kind().code() == Kind::CLIENT.code() && badge.rights().raw() != 0
+}
+
 /// Whether an entry of badge `badge` is authority svcmgr publishes seed-only:
-/// a badge with a kind or a right (bits 48 to 63, the legacy `:auth` verb bit
-/// among them). An entry published with `GRANT` is seed-only too
+/// a badge with a kind or a right (bits 48 to 63). An entry published with `GRANT` is seed-only too
 /// ([`crate::ProvidedName::seed_only`]). `QUERY_ENDPOINT` answers such a name
 /// `UNKNOWN_NAME`; every other entry is public.
 #[must_use]
@@ -303,20 +326,18 @@ pub const fn badge_is_authority(badge: u64) -> bool
 /// entries at whitespace and the copy of each name, in `crate::parse::parse`,
 /// and the refusal of a name past `NAME_MAX` (64 bytes), longer than the
 /// bounds; the fuzz target `svcmgr-defs`, the replay of the checked-in
-/// inputs and the unit tests check them. No provider row defines a right yet,
-/// so the refusal of a repeated right is reached only by a unit test of the
-/// property's reading.
+/// inputs and the unit tests check them.
 #[cfg(kani)]
 mod proofs
 {
     use crate::property;
 
     /// Every entry of at most 20 bytes of the recipe of a provider whose
-    /// entries may name kinds (stopsrc) is read exactly: 20 bytes hold a
-    /// one-byte name with the longest suffix the provider's row admits,
-    /// `:client:grant`, a right after it, and each refusal of a suffix. The
-    /// longest loop is a search over the entry's bytes, so an unwind bound of
-    /// the length and two covers it.
+    /// entries may name a kind with no right (stopsrc) is read exactly: 20
+    /// bytes hold a one-byte name with the longest suffix the provider's row
+    /// admits, `:client:grant`, a right after it, and each refusal of a
+    /// suffix. The longest loop is a search over the entry's bytes, so an
+    /// unwind bound of the length and two covers it.
     #[kani::proof]
     #[kani::unwind(22)]
     fn every_short_entry_of_a_kind_provider_is_read_exactly()
@@ -327,13 +348,28 @@ mod proofs
         property::entry_holds("stopsrc", &bytes[..len]);
     }
 
-    /// Every entry of at most 12 bytes of the recipe of a provider whose
-    /// entries name no kind is read exactly: 12 bytes hold a name with each
-    /// verb-bit suffix (`:grant`, the longest, is 6), and a kind name, which
-    /// such a provider refuses.
+    /// Every entry of at most 26 bytes of the recipe of a provider whose
+    /// client kind has a right (sessiond, `operator`) is read exactly: 26
+    /// bytes hold a one-byte name with the right named once and `:grant`
+    /// (`s:client+operator:grant`, 23 bytes), the right named twice
+    /// (`s:client+operator+operator`, 26), a right the kind does not define,
+    /// and a raw bit position in place of a right.
+    #[kani::proof]
+    #[kani::unwind(28)]
+    fn every_short_entry_of_a_provider_with_a_right_is_read_exactly()
+    {
+        let bytes: [u8; 26] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        property::entry_holds("sessiond", &bytes[..len]);
+    }
+
+    /// Every entry of at most 12 bytes of the recipe of a provider with no row
+    /// is read exactly: 12 bytes hold a name with a kind suffix
+    /// (`:client`, 7 bytes), which such a provider refuses.
     #[kani::proof]
     #[kani::unwind(14)]
-    fn every_short_entry_of_a_verb_bit_provider_is_read_exactly()
+    fn every_short_entry_of_a_provider_with_no_row_is_read_exactly()
     {
         let bytes: [u8; 12] = kani::any();
         let len: usize = kani::any();
@@ -352,31 +388,73 @@ mod tests
         entry(service, token.as_bytes())
     }
 
-    // Defect caught: a suffix of today's verb-bit providers that changes its
-    // badge before the provider's endpoint moves.
+    // Defect caught: a verb-bit suffix still read as a badge once every
+    // provider names kinds, or a bare entry minted badged.
     #[test]
-    fn the_verb_bit_suffixes_keep_their_badges()
+    fn the_verb_bit_suffixes_are_refused()
     {
         for service in ["pwrmgr", "stopsrc"]
         {
+            for token in ["p.off:auth", "p.op:grant", "p.no:deny"]
+            {
+                assert_eq!(read(service, token), Err(Refusal::UnknownKind), "{token}");
+            }
             assert_eq!(
-                read(service, "p.off:auth"),
+                read(service, "p.pub"),
                 Ok(Entry {
                     name_len: 5,
-                    badge: AUTH_BADGE,
+                    badge: 0,
                     grant: false
                 })
             );
-            assert_eq!(
-                read(service, "p.op:grant").map(|e| (e.badge, e.grant)),
-                Ok((AUTH_BADGE, true))
-            );
-            assert_eq!(read(service, "p.no:deny").map(|e| e.badge), Ok(DENY_BADGE));
-            assert_eq!(
-                read(service, "p.pub").map(|e| (e.name_len, e.badge)),
-                Ok((5, 0))
-            );
         }
+        assert_eq!(read("x", "p.off:auth"), Err(Refusal::NoKinds));
+    }
+
+    // Defect caught: a provider's right minted as another bit than its
+    // protocol's constant, so the provider's gate refuses the holder it was
+    // meant to serve or serves one it was not.
+    #[test]
+    fn each_named_right_mints_its_protocol_constant()
+    {
+        for (service, token, right) in [
+            (
+                "acpid",
+                "a:client+power",
+                ipc::acpid_labels::POWER_AUTHORITY,
+            ),
+            (
+                "crashd",
+                "c:client+live-core",
+                ipc::crashd_labels::LIVE_CORE_AUTHORITY,
+            ),
+            (
+                "pwrmgr",
+                "p:client+shutdown",
+                ipc::pwrmgr_labels::SHUTDOWN_AUTHORITY,
+            ),
+            (
+                "sessiond",
+                "s:client+operator",
+                ipc::sessiond_labels::OPERATOR_AUTHORITY,
+            ),
+            (
+                "swapd",
+                "w:client+redirect",
+                ipc::swapd_labels::REDIRECT_AUTHORITY,
+            ),
+        ]
+        {
+            let badge = Badge::new(Kind::CLIENT, right, PROVIDED_IDENTITY)
+                .unwrap()
+                .raw();
+            assert_eq!(read(service, token).map(|e| e.badge), Ok(badge), "{token}");
+            assert!(badge_is_authority(badge));
+        }
+        assert_eq!(
+            read("sessiond", "s:client+operator+operator"),
+            Err(Refusal::RepeatedRight)
+        );
     }
 
     // Defect caught: a kind entry minted with another kind, rights or a zero
@@ -396,7 +474,6 @@ mod tests
             Ok((client, true))
         );
         assert!(!badge_is_authority(client));
-        assert!(badge_is_authority(AUTH_BADGE));
         assert!(badge_is_authority(
             Badge::new(Kind::CLIENT, Rights::bit::<0>(), 1)
                 .unwrap()
@@ -410,7 +487,8 @@ mod tests
     fn a_kind_the_provider_does_not_define_is_refused()
     {
         assert_eq!(read("stopsrc", "s:handle"), Err(Refusal::UnknownKind));
-        assert_eq!(read("pwrmgr", "p:client"), Err(Refusal::NoKinds));
+        assert_eq!(read("x", "p:client"), Err(Refusal::NoKinds));
+        assert_eq!(read("pwrmgr", "p:client+power"), Err(Refusal::UnknownRight));
         assert_eq!(
             read("stopsrc", "s:client+query"),
             Err(Refusal::UnknownRight)
@@ -424,7 +502,7 @@ mod tests
         assert_eq!(read("stopsrc", "s:63"), Err(Refusal::RawBit));
         assert_eq!(read("stopsrc", "s:client+3"), Err(Refusal::RawBit));
         assert_eq!(read("stopsrc", "s:stop"), Err(Refusal::StopKind));
-        assert_eq!(read("pwrmgr", "s:stop"), Err(Refusal::StopKind));
+        assert_eq!(read("x", "s:stop"), Err(Refusal::StopKind));
     }
 
     #[test]
@@ -441,7 +519,7 @@ mod tests
         {
             assert_eq!(read("stopsrc", token), Err(Refusal::Suffix), "{token}");
         }
-        // A verb-bit word is no kind, so it takes no `:grant` of its own.
+        // A verb-bit word is no kind.
         assert_eq!(read("stopsrc", "s:auth:grant"), Err(Refusal::UnknownKind));
         assert_eq!(read("stopsrc", ":client"), Err(Refusal::Name));
         let long = "x".repeat(ipc::svcmgr_labels::NAME_MAX + 1);

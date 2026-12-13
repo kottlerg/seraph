@@ -682,23 +682,24 @@ impl RegistryState
     /// `MINT_CLASS_SEND` handler, past its gate and version check: intern the
     /// class `msg` names and mark it configured; then derive from
     /// `registry_ep` the SEND badged with the class's slot and the request's
-    /// verb bits. `Err` with the reply label otherwise: `INVALID_REQUEST` for
-    /// a bad verb mask or name, a full class table, or a failed derivation.
+    /// rights. `Err` with the reply label otherwise: `INVALID_REQUEST` for
+    /// rights a class badge cannot carry, a bad name, a full class table, or a
+    /// failed derivation.
     fn mint_class_send(&mut self, registry_ep: u64, msg: &IpcMessage) -> Result<u64, u64>
     {
         let invalid = ipc::devmgr_errors::INVALID_REQUEST;
-        let verbs = msg.word(1);
         // Checked before the class is interned, so a refused request leaves the
         // table as it was.
-        if verbs == 0 || verbs & !ipc::VERB_BIT_MASK != 0
-        {
-            return Err(invalid);
-        }
+        let rights = u16::try_from(msg.word(1))
+            .ok()
+            .and_then(ipc::badge::Rights::from_raw)
+            .filter(|&r| ipc::devmgr_labels::CLASS_RIGHTS.contains(r))
+            .ok_or(invalid)?;
         let name = ipc::class_name_of(msg, 2)
             .and_then(ClassName::class)
             .ok_or(invalid)?;
         let slot = self.served.classes.configure(&name).map_err(|_| invalid)?;
-        let badge = ipc::devmgr_labels::class_badge::encode(slot, verbs).ok_or(invalid)?;
+        let badge = ipc::devmgr_labels::class_badge::encode(slot, rights).ok_or(invalid)?;
         syscall::cap_derive_badge(registry_ep, syscall::RIGHTS_EP_SEND, badge).map_err(|_| invalid)
     }
 
@@ -1330,12 +1331,12 @@ impl Registry
                 // Do not `seraph::log!` here: logd is a caller, blocked in
                 // this call outside its log loop, so a log line would
                 // deadlock (devmgr → log_ep → logd waiting on this reply).
-                // The class and the reply's verb bits are the badge's, so a
+                // The class and the reply's rights are the badge's, so a
                 // SEND not minted by MINT_CLASS_SEND reaches no driver. A
                 // class slot, once interned, stays for the boot.
                 let class = ipc::devmgr_labels::class_badge::decode(badge)
                     .filter(|&(slot, _)| self.lock().served.classes.get_slot(slot).is_some());
-                let Some((slot, verbs)) = class
+                let Some((slot, rights)) = class
                 else
                 {
                     reply.set_status(ipc::devmgr_errors::UNAUTHORIZED);
@@ -1352,7 +1353,7 @@ impl Registry
                 });
                 reply_served(
                     state.served.slot_lookup(slot, ordinal),
-                    verbs,
+                    rights,
                     ipc::devmgr_errors::NO_DEVICE,
                     reply,
                 );
@@ -1377,7 +1378,7 @@ impl Registry
             }
             ipc::devmgr_labels::QUERY_ACPI_RESOURCES if !acpi::on_control(msg.word(1)) =>
             {
-                if Self::admits(msg, ipc::devmgr_labels::ACPI_AUTHORITY, reply)
+                if Self::admits(msg, reply)
                 {
                     acpi::query_resources(&self.firmware, msg, reply);
                 }
@@ -1393,12 +1394,9 @@ impl Registry
             | ipc::devmgr_labels::PRT_TABLE
             | ipc::devmgr_labels::ACPI_HOTPLUG =>
             {
-                self.acpi_request(msg, ipc::devmgr_labels::ACPI_AUTHORITY, reply);
+                self.acpi_request(msg, reply);
             }
-            ipc::devmgr_labels::QUERY_HOST_BRIDGE =>
-            {
-                self.acpi_request(msg, ipc::devmgr_labels::REGISTRY_QUERY_AUTHORITY, reply);
-            }
+            ipc::devmgr_labels::QUERY_HOST_BRIDGE => self.acpi_request(msg, reply),
             ipc::devmgr_labels::BIND_DRIVERS => self.bind_drivers(msg, ipc_buf, reply),
             ipc::devmgr_labels::WATCH_CLASS => self.watch_class(msg, reply),
             ipc::devmgr_labels::DECLINE_RESTART => self.decline_restart(msg, reply),
@@ -1409,12 +1407,13 @@ impl Registry
         }
     }
 
-    /// Whether `msg`'s badge carries `authority` and `msg` the compiled
+    /// Whether `msg`'s badge is one its label is served on
+    /// (`ipc::devmgr_labels::served_on`) and `msg` carries the compiled
     /// labels version; replies `UNAUTHORIZED` or `LABEL_VERSION_MISMATCH`
     /// otherwise.
-    fn admits(msg: &IpcMessage, authority: u64, reply: &mut Reply) -> bool
+    fn admits(msg: &IpcMessage, reply: &mut Reply) -> bool
     {
-        if msg.badge & authority == 0
+        if !ipc::devmgr_labels::served_on(msg.label, msg.badge)
         {
             reply.set_status(ipc::devmgr_errors::UNAUTHORIZED);
             return false;
@@ -1427,12 +1426,12 @@ impl Registry
         true
     }
 
-    /// An acpid request the control thread runs, gated on `authority`:
-    /// decoded here, run there ([`acpi::run_on_control`]), and replied to
-    /// from here.
-    fn acpi_request(&self, msg: &IpcMessage, authority: u64, reply: &mut Reply)
+    /// An acpid request the control thread runs, gated on its label's right
+    /// ([`Registry::admits`]): decoded here, run there
+    /// ([`acpi::run_on_control`]), and replied to from here.
+    fn acpi_request(&self, msg: &IpcMessage, reply: &mut Reply)
     {
-        if !Self::admits(msg, authority, reply)
+        if !Self::admits(msg, reply)
         {
             return;
         }
@@ -1465,7 +1464,7 @@ impl Registry
                 let _ = syscall::cap_delete(c);
             }
         };
-        if msg.badge & ipc::devmgr_labels::DRIVERS_DIR_AUTHORITY == 0
+        if !ipc::devmgr_labels::served_on(msg.label, msg.badge)
         {
             std::os::seraph::log!(
                 warn: "SET_DRIVERS_DIR rejected: badge lacks DRIVERS_DIR_AUTHORITY"
@@ -1579,14 +1578,8 @@ impl Registry
     /// `QUERY_DEVICE` does not.
     fn mint_class_send(&self, msg: &IpcMessage, reply: &mut Reply)
     {
-        if msg.badge & ipc::devmgr_labels::CLASS_AUTHORITY == 0
+        if !Self::admits(msg, reply)
         {
-            reply.set_status(ipc::devmgr_errors::UNAUTHORIZED);
-            return;
-        }
-        if msg.word(0) != u64::from(ipc::DEVMGR_LABELS_VERSION)
-        {
-            reply.set_status(ipc::devmgr_errors::LABEL_VERSION_MISMATCH);
             return;
         }
         let minted = self.lock().mint_class_send(self.endpoint, msg);
@@ -1717,7 +1710,7 @@ impl Registry
             }
             reply.set_status(code);
         };
-        if msg.badge & ipc::devmgr_labels::BIND_AUTHORITY == 0
+        if !ipc::devmgr_labels::served_on(msg.label, msg.badge)
         {
             refuse(ipc::devmgr_errors::UNAUTHORIZED);
             return;
@@ -1784,14 +1777,20 @@ fn signal_watcher(note: u64) -> bool
 /// The IOMMU drivers a boot can spawn: one, of the architecture's family.
 const IOMMU_DRIVERS: usize = 1;
 
-/// Reply to a device query with a `SEND_GRANT` badged `verb_bits` on the
-/// service endpoint of the served driver `lookup` names; `WITHDRAWN` when
+/// Reply to a device query with a `SEND_GRANT` on the service endpoint of
+/// the served driver `lookup` names, badged
+/// `ipc::devmgr_labels::driver_badge` of `rights`; `WITHDRAWN` when
 /// that driver was withdrawn, `absent` when no driver is served there, and
 /// `INVALID_REQUEST` when the derivation fails. A reply that fails moves no
 /// cap, so the derived one is deleted. The caller holds the registry lock
 /// from the lookup until the reply is sent (`reply.flush`), so a withdrawal
 /// cannot revoke the derived SEND before the client holds it.
-fn reply_served(lookup: Lookup<'_, ServedDriver>, verb_bits: u64, absent: u64, reply: &mut Reply)
+fn reply_served(
+    lookup: Lookup<'_, ServedDriver>,
+    rights: ipc::badge::Rights,
+    absent: u64,
+    reply: &mut Reply,
+)
 {
     let driver = match lookup
     {
@@ -1799,8 +1798,8 @@ fn reply_served(lookup: Lookup<'_, ServedDriver>, verb_bits: u64, absent: u64, r
         Lookup::Withdrawn => return reply.set_status(ipc::devmgr_errors::WITHDRAWN),
         Lookup::Absent => return reply.set_status(absent),
     };
-    let Ok(derived) =
-        syscall::cap_derive_badge(driver.ep, syscall::RIGHTS_EP_SEND_GRANT, verb_bits)
+    let badge = ipc::devmgr_labels::driver_badge(rights);
+    let Ok(derived) = syscall::cap_derive_badge(driver.ep, syscall::RIGHTS_EP_SEND_GRANT, badge)
     else
     {
         return reply.set_status(ipc::devmgr_errors::INVALID_REQUEST);
@@ -1820,12 +1819,12 @@ fn instance_ordinal(msg: &IpcMessage) -> Option<usize>
 }
 
 /// `QUERY_DEVICE_INFO` handler, on a settle batch's driver endpoint: set in
-/// `reply` the catalog entry the caller's badge names (badge == entry
-/// index + 1), or `INVALID_REQUEST` when it names none or one that carries
-/// no startup info.
+/// `reply` the catalog entry the caller's device badge names
+/// (`ipc::devmgr_labels::device_badge`), or `INVALID_REQUEST` when it names
+/// none or one that carries no startup info.
 fn reply_device_info(catalog: &DeviceCatalog, msg: &IpcMessage, reply: &mut Reply)
 {
-    let dev_idx = usize::try_from(msg.badge.wrapping_sub(1)).unwrap_or(usize::MAX);
+    let dev_idx = ipc::devmgr_labels::device_badge::decode(msg.badge).unwrap_or(usize::MAX);
     if msg.word(0) != u64::from(ipc::DEVMGR_LABELS_VERSION)
     {
         return reply.set_status(ipc::devmgr_errors::LABEL_VERSION_MISMATCH);
@@ -1884,7 +1883,7 @@ fn handle_query_acpi_table(
     reply: &mut Reply,
 )
 {
-    if badge & ipc::devmgr_labels::REGISTRY_QUERY_AUTHORITY == 0
+    if !ipc::devmgr_labels::served_on(msg.label, badge)
     {
         reply.set_status(ipc::devmgr_errors::UNAUTHORIZED);
         return;
@@ -1929,7 +1928,7 @@ fn handle_query_shutdown_device(
     reply: &mut Reply,
 )
 {
-    if badge & ipc::devmgr_labels::SHUTDOWN_DEVICE_AUTHORITY == 0
+    if !ipc::devmgr_labels::served_on(msg.label, badge)
     {
         reply.set_status(ipc::devmgr_errors::UNAUTHORIZED);
         return;
@@ -2493,8 +2492,9 @@ impl DeviceInfoEntry
 /// drivers are spawned. Devmgr does not interpret payload bytes; the
 /// per-class shape lives in the driver crate (e.g.
 /// `virtio_core::VirtioPciStartupInfo::from_bytes`). An entry's badge is
-/// its index + 1. Entries are never removed, a failed or withdrawn driver's
-/// included, so a badge is never recycled.
+/// the device badge of its index (`ipc::devmgr_labels::device_badge`).
+/// Entries are never removed, a failed or withdrawn driver's included, so a
+/// badge is never recycled.
 #[derive(Default)]
 pub struct DeviceCatalog
 {
@@ -2513,9 +2513,10 @@ impl DeviceCatalog
         {
             return None;
         }
+        let badge = ipc::devmgr_labels::device_badge::encode(self.entries.len())?;
         self.entries.try_reserve(1).ok()?;
         self.entries.push(entry);
-        u64::try_from(self.entries.len()).ok()
+        Some(badge)
     }
 
     /// Append an entry that carries no startup info and return its badge,

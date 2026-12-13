@@ -291,7 +291,7 @@ impl Sessiond
                 _ => IpcMessage::new(sl::UNKNOWN_OPCODE),
             }
         }
-        else if msg.badge & sl::OPERATOR_AUTHORITY != 0
+        else if sl::served_on(msg.label, msg.badge)
         {
             match msg.label
             {
@@ -299,6 +299,15 @@ impl Sessiond
                 sl::OPEN_SESSION => self.open(msg.word(0), &mut caps),
                 sl::SESSION_STDIO => self.stdio(msg, &mut caps),
                 sl::START_SESSION => self.start_session(msg.word(0), msg.word(1)),
+                _ => IpcMessage::new(sl::UNKNOWN_OPCODE),
+            }
+        }
+        // A badge the operator labels are served on, carrying another label:
+        // a stop label is refused, any other is unknown.
+        else if sl::served_on(sl::REGISTER_INTERFACE, msg.badge)
+        {
+            match msg.label
+            {
                 stop::LIST_CANDIDATES | stop::STOP_CANDIDATE => IpcMessage::new(sl::UNAUTHORIZED),
                 _ => IpcMessage::new(sl::UNKNOWN_OPCODE),
             }

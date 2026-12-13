@@ -29,9 +29,11 @@
 //! entries ([`unpack_list_entry`], [`unpack_child_entry`]); memmgr reads a
 //! request's destination ([`dest_spans`]) and classes its labels
 //! ([`is_node_label`], [`node_label_right`], [`is_object_label`]) and gates
-//! them on a badge's kind and rights ([`served_on`]), svcmgr, logd and vfsd
-//! gate their labels likewise ([`svcmgr_labels::served_on`],
-//! [`log_labels::served_on`], [`vfsd_labels::served_on`]), and
+//! them on a badge's kind and rights ([`served_on`]), svcmgr, logd, vfsd,
+//! devmgr and the other verb-gated endpoints gate their labels likewise
+//! ([`svcmgr_labels::served_on`], [`log_labels::served_on`],
+//! [`vfsd_labels::served_on`], [`devmgr_labels::served_on`],
+//! [`client_gates_hold`]'s gates), and
 //! its client its grant reply ([`memmgr_grant_layout`]); vfsd reads its boot
 //! device record ([`BootDevice::from_words`]), devmgr a PCI function word
 //! ([`PciLocation::from_word`]) and a `MINT_CLASS_SEND` request's class name
@@ -124,9 +126,11 @@ use crate::svcmgr_labels::{
 };
 use crate::vfsd_bootstrap::{BOOT_DEVICE_WORDS, BootDevice};
 use crate::{
-    IpcMessage, LOG_LABELS_VERSION, bootstrap_errors, devmgr_dma_labels, devmgr_errors, log_labels,
-    memmgr_errors, memmgr_grant_layout, memmgr_labels, name_block, stop_labels, stream_labels,
-    svcmgr_labels, vfsd_labels,
+    IpcMessage, LOG_LABELS_VERSION, acpid_labels, bootstrap_errors, crashd_labels,
+    devmgr_dma_labels, devmgr_errors, devmgr_labels, fb_labels, input_labels, log_labels,
+    memmgr_errors, memmgr_grant_layout, memmgr_labels, name_block, pwrmgr_labels, rtc_labels,
+    serial_labels, sessiond_labels, stop_labels, stream_labels, svcmgr_labels, swapd_labels,
+    vfsd_labels,
 };
 
 /// Words of an input before a message's data words: its label, its shape
@@ -312,10 +316,7 @@ fn messages_hold(words: &[u64], shape: u64)
     // word, and each data word as a word of its own.
     grant_layout_holds(&msg);
     memmgr_label_holds(at(0));
-    memmgr_gate_holds(at(0), at(META_WORDS), u16::from(byte(shape, 4)) << 4);
-    svcmgr_gate_holds(at(0), at(META_WORDS), u16::from(byte(shape, 5)) << 4);
-    log_gate_holds(at(0), at(META_WORDS), u16::from(byte(shape, 6)) << 4);
-    vfsd_gate_holds(at(0), at(META_WORDS), u16::from(byte(shape, 7)) << 4);
+    gates_hold(at(0), at(META_WORDS), shape);
     stream_label_holds(at(0));
     pci_location_holds(at(0));
     process_reason_holds(at(META_WORDS), at(META_WORDS + 1), at(0));
@@ -2508,6 +2509,232 @@ pub(crate) fn vfsd_gate_holds(opcode: u64, raw: u64, more: u16)
         "a label was served without its right"
     );
     wider_still_served(vfsd_labels::served_on, opcode, badge, more);
+}
+
+/// Every endpoint's gate over `opcode` on badge `raw`, each widened by
+/// rights a byte of `shape` names.
+fn gates_hold(opcode: u64, raw: u64, shape: u64)
+{
+    let more = |i: usize| u16::from(byte(shape, i)) << 4;
+    memmgr_gate_holds(opcode, raw, more(4));
+    svcmgr_gate_holds(opcode, raw, more(5));
+    log_gate_holds(opcode, raw, more(6));
+    vfsd_gate_holds(opcode, raw, more(7));
+    client_gates_hold(opcode, raw, more(1));
+    devmgr_gate_holds(opcode, raw, more(2));
+}
+
+/// `gate` serves each label of `labels` on a client badge carrying the
+/// label's right; no other label, and no label on another kind; and a badge
+/// carrying more rights of its kind is served every label the badge is.
+fn client_gate_holds(
+    gate: fn(u64, u64) -> bool,
+    labels: &[(&[u64], Rights)],
+    opcode: u64,
+    raw: u64,
+    more: u16,
+)
+{
+    if !gate(opcode, raw)
+    {
+        return;
+    }
+    let badge = Badge::from_raw(raw);
+    let right = labels
+        .iter()
+        .find(|(defined, _)| defined.contains(&opcode))
+        .map(|&(_, right)| right);
+    assert!(right.is_some(), "a gate served a label it does not define");
+    let Some(right) = right
+    else
+    {
+        return;
+    };
+    assert!(
+        badge.kind() == Kind::CLIENT,
+        "a label was served on another kind"
+    );
+    assert!(
+        badge.rights().contains(right),
+        "a label was served without its right"
+    );
+    wider_still_served(gate, opcode, badge, more);
+}
+
+/// Every gate of an endpoint whose labels need a right of the client kind
+/// alone holds as [`client_gate_holds`] says: pwrmgr's, acpid's, crashd's,
+/// the framebuffer's, input's, the RTC's, serial's, sessiond's operator
+/// labels, and swapd's redirected fault (docs/capability-model.md § Kind and
+/// rights pattern).
+pub(crate) fn client_gates_hold(opcode: u64, raw: u64, more: u16)
+{
+    use acpid_labels as a;
+    use serial_labels as s;
+    use sessiond_labels as o;
+    client_gate_holds(
+        pwrmgr_labels::served_on,
+        &[(
+            &[pwrmgr_labels::SHUTDOWN, pwrmgr_labels::REBOOT],
+            pwrmgr_labels::SHUTDOWN_AUTHORITY,
+        )],
+        opcode,
+        raw,
+        more,
+    );
+    client_gate_holds(
+        a::served_on,
+        &[(
+            &[a::SLEEP, a::RESET, a::WAIT_EVENT, a::QUERY_SLEEP],
+            a::POWER_AUTHORITY,
+        )],
+        opcode,
+        raw,
+        more,
+    );
+    client_gate_holds(
+        crashd_labels::served_on,
+        &[(
+            &[crashd_labels::LIVE_CORE],
+            crashd_labels::LIVE_CORE_AUTHORITY,
+        )],
+        opcode,
+        raw,
+        more,
+    );
+    client_gate_holds(
+        fb_labels::served_on,
+        &[(
+            &[fb_labels::FB_WRITE_BYTES, fb_labels::FB_SET_ATTRS],
+            fb_labels::WRITE_AUTHORITY,
+        )],
+        opcode,
+        raw,
+        more,
+    );
+    client_gate_holds(
+        input_labels::served_on,
+        &[(
+            &[input_labels::INPUT_READ_EVENTS],
+            input_labels::READ_AUTHORITY,
+        )],
+        opcode,
+        raw,
+        more,
+    );
+    client_gate_holds(
+        rtc_labels::served_on,
+        &[(
+            &[rtc_labels::RTC_GET_EPOCH_TIME],
+            rtc_labels::READ_AUTHORITY,
+        )],
+        opcode,
+        raw,
+        more,
+    );
+    client_gate_holds(
+        s::served_on,
+        &[
+            (&[s::SERIAL_WRITE_BYTES], s::WRITE_AUTHORITY),
+            (
+                &[s::SERIAL_READ_BYTES, s::SERIAL_REGISTER_RX_NOTIFY],
+                s::READ_AUTHORITY,
+            ),
+        ],
+        opcode,
+        raw,
+        more,
+    );
+    client_gate_holds(
+        o::served_on,
+        &[(
+            &[
+                o::REGISTER_INTERFACE,
+                o::OPEN_SESSION,
+                o::SESSION_STDIO,
+                o::START_SESSION,
+            ],
+            o::OPERATOR_AUTHORITY,
+        )],
+        opcode,
+        raw,
+        more,
+    );
+    // swapd names no label: its gate reads the badge alone.
+    client_gate_holds(
+        |_, badge| swapd_labels::redirect_admitted(badge),
+        &[(&[opcode], swapd_labels::REDIRECT_AUTHORITY)],
+        opcode,
+        raw,
+        more,
+    );
+}
+
+/// [`devmgr_labels::served_on`] serves each client label of the registry
+/// as [`client_gate_holds`] says, and each class label on a badge of the
+/// class kind whose rights are within [`devmgr_labels::CLASS_RIGHTS`] and whose identity is a slot below
+/// [`devmgr_labels::class_badge::MAX_SLOTS`], a class badge with more rights
+/// within those still served; no label on the device kind
+/// (`services/devmgr/docs/responsibilities.md`).
+pub(crate) fn devmgr_gate_holds(opcode: u64, raw: u64, more: u16)
+{
+    use devmgr_labels as d;
+    let class_labels = [
+        d::QUERY_DEVICE,
+        d::WATCH_CLASS,
+        d::DECLINE_RESTART,
+        d::QUERY_DEVICE_LOCATION,
+    ];
+    if !class_labels.contains(&opcode)
+    {
+        client_gate_holds(
+            d::served_on,
+            &[
+                (
+                    &[d::QUERY_ACPI_TABLE, d::QUERY_HOST_BRIDGE],
+                    d::REGISTRY_QUERY_AUTHORITY,
+                ),
+                (&[d::SET_DRIVERS_DIR], d::DRIVERS_DIR_AUTHORITY),
+                (&[d::QUERY_SHUTDOWN_DEVICE], d::SHUTDOWN_DEVICE_AUTHORITY),
+                (&[d::BIND_DRIVERS], d::BIND_AUTHORITY),
+                (&[d::MINT_CLASS_SEND], d::CLASS_AUTHORITY),
+                (
+                    &[
+                        d::QUERY_ACPI_RESOURCES,
+                        d::ACPI_REGION_GRANT,
+                        d::ACPI_PCI_CONFIG,
+                        d::OSC_RESULT,
+                        d::BRIDGE_WINDOWS,
+                        d::PRT_TABLE,
+                        d::ACPI_HOTPLUG,
+                    ],
+                    d::ACPI_AUTHORITY,
+                ),
+            ],
+            opcode,
+            raw,
+            more,
+        );
+        return;
+    }
+    if !d::served_on(opcode, raw)
+    {
+        return;
+    }
+    let badge = Badge::from_raw(raw);
+    assert!(
+        badge.kind() == d::CLASS,
+        "a class label was served on another kind"
+    );
+    assert!(
+        d::CLASS_RIGHTS.contains(badge.rights()),
+        "a class label was served on rights no class grants"
+    );
+    assert!(
+        usize::try_from(badge.identity()).is_ok_and(|slot| slot < d::class_badge::MAX_SLOTS),
+        "a class label was served on a slot past the table"
+    );
+    let more = Rights::from_raw(more & d::CLASS_RIGHTS.raw()).unwrap_or(Rights::NONE);
+    wider_still_served(d::served_on, opcode, badge, more.raw());
 }
 
 // ── stream_labels: a STREAM_BYTES or STREAM_RECORD label ────────────────────

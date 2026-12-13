@@ -496,6 +496,7 @@ dependencies = [
 name = "hwrng-protocol"
 version = "0.1.6"
 dependencies = [
+ "ipc",
  "syscall-abi",
 ]
 
@@ -1175,6 +1176,7 @@ name = "svcmgr-defs"
 version = "0.1.6"
 dependencies = [
  "death-set",
+ "hwrng-protocol",
  "ipc",
  "logd-codec",
  "namespace-protocol",

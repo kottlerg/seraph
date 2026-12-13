@@ -15,6 +15,8 @@
 //! configures is its `class` key, the stem by default, so two files can
 //! publish differently attenuated SENDs for one class.
 
+use ipc::badge::Rights;
+
 use crate::parse::{ParseError, owned};
 
 /// A parsed class file.
@@ -26,9 +28,10 @@ pub struct ClassDefinition
     pub stem: String,
     /// The class the file configures: its `class` key, the stem by default.
     pub name: String,
-    /// The verb bits a `QUERY_DEVICE` reply through the class SEND carries,
-    /// a non-empty subset of `ipc::VERB_BIT_MASK`.
-    pub verbs: u64,
+    /// The rights of the client kind a `QUERY_DEVICE` reply through the class
+    /// SEND carries (`ipc::devmgr_labels::driver_badge`): rights of the
+    /// class's row of [`CLASSES`], none for a class with no row.
+    pub rights: Rights,
 }
 
 /// The directory svcmgr reads the class files from.
@@ -53,8 +56,106 @@ pub fn class_publication(stem: &[u8]) -> Option<Vec<u8>>
     Some(name)
 }
 
-/// The lowest bit position of `ipc::VERB_BIT_MASK`.
-const VERB_BIT_FIRST: u32 = ipc::VERB_BIT_MASK.trailing_zeros();
+/// The name of the one kind a class file grants: the client kind of the
+/// class's drivers' service endpoints, on which devmgr mints the
+/// `QUERY_DEVICE` reply (`ipc::devmgr_labels::driver_badge`).
+pub const GRANTED_KIND: &str = "client";
+
+/// A right of a class's drivers' client kind, by the name a class file gives
+/// it.
+#[derive(Clone, Copy, Debug)]
+pub struct ClassRight
+{
+    /// The name a class file gives the right.
+    pub name: &'static str,
+    /// The right.
+    pub right: Rights,
+}
+
+/// A device class whose class files may name rights, with the rights of its
+/// drivers' client kind.
+#[derive(Clone, Copy, Debug)]
+pub struct ClassRights
+{
+    /// The class, as a class file's `class` key or stem names it.
+    pub class: &'static str,
+    /// Every right of the class's drivers' client kind a class file may name,
+    /// each a right of its protocol's `CLIENT_RIGHTS`.
+    pub rights: &'static [ClassRight],
+}
+
+/// The serial protocol's rights, which the `serial` and `debug-port` classes
+/// share (`ipc::serial_labels`).
+const SERIAL_RIGHTS: &[ClassRight] = &[
+    ClassRight {
+        name: "write",
+        right: ipc::serial_labels::WRITE_AUTHORITY,
+    },
+    ClassRight {
+        name: "read",
+        right: ipc::serial_labels::READ_AUTHORITY,
+    },
+];
+
+/// Every class whose class files may name rights, by its name. A class with
+/// no row grants the client kind with no right: its drivers gate no label on
+/// a right.
+pub const CLASSES: &[ClassRights] = &[
+    ClassRights {
+        class: "block",
+        rights: &[ClassRight {
+            name: "mount",
+            right: ipc::blk_labels::MOUNT_AUTHORITY,
+        }],
+    },
+    ClassRights {
+        class: "debug-port",
+        rights: SERIAL_RIGHTS,
+    },
+    ClassRights {
+        class: "framebuffer",
+        rights: &[ClassRight {
+            name: "write",
+            right: ipc::fb_labels::WRITE_AUTHORITY,
+        }],
+    },
+    ClassRights {
+        class: "hwrng",
+        rights: &[ClassRight {
+            name: "read",
+            right: hwrng_protocol::READ_AUTHORITY,
+        }],
+    },
+    ClassRights {
+        class: "input",
+        rights: &[ClassRight {
+            name: "read",
+            right: ipc::input_labels::READ_AUTHORITY,
+        }],
+    },
+    ClassRights {
+        class: "rtc",
+        rights: &[ClassRight {
+            name: "read",
+            right: ipc::rtc_labels::READ_AUTHORITY,
+        }],
+    },
+    ClassRights {
+        class: "serial",
+        rights: SERIAL_RIGHTS,
+    },
+];
+
+/// The rights a class file of class `class` may name: its row of [`CLASSES`],
+/// none for a class with no row.
+#[must_use]
+pub fn class_rights(class: &str) -> &'static [ClassRight]
+{
+    CLASSES
+        .iter()
+        .find(|c| c.class == class)
+        .map_or(&[], |c| c.rights)
+}
 
 /// Whether `name` is 1 to `ipc::devmgr_labels::MAX_CLASS_NAME_BYTES`
 /// lowercase ASCII letters, digits, `-`, and `_`.
@@ -70,16 +171,16 @@ pub(crate) fn valid_class_name(name: &str) -> bool
 /// Parse the contents of one class file; `stem` is the file name without
 /// its `.class` suffix.
 ///
-/// Keys: `verbs` (required), the bit positions of the verb bits, separated
-/// by spaces, each in `ipc::VERB_BIT_MASK` (58 to 63) and none repeated;
+/// Keys: `grants` (required), the kind and rights a `QUERY_DEVICE` reply
+/// through the class SEND carries, `client[+<right>]...` ([`parse_grants`]);
 /// `class`, the class the file configures (default the stem).
 ///
 /// # Errors
 /// A [`ParseError`] naming the offending line: a stem (line 0) or `class`
 /// that is not 1 to `ipc::devmgr_labels::MAX_CLASS_NAME_BYTES` lowercase
 /// ASCII letters, digits, `-`, and `_`, a missing `=`, an unknown or repeated
-/// key, a missing or empty `verbs`, or a bit position outside the mask or
-/// repeated.
+/// key, a missing `grants`, or a `grants` value [`parse_grants`] refuses for
+/// the class.
 pub fn parse_class(stem: &str, contents: &str) -> Result<ClassDefinition, ParseError>
 {
     if !valid_class_name(stem)
@@ -89,7 +190,7 @@ pub fn parse_class(stem: &str, contents: &str) -> Result<ClassDefinition, ParseE
             "class name is not a valid class name",
         ));
     }
-    let mut verbs: Option<u64> = None;
+    let mut grants: Option<(usize, &str)> = None;
     let mut class: Option<&str> = None;
     for entry in svc_grammar::entries(contents)
     {
@@ -100,13 +201,13 @@ pub fn parse_class(stem: &str, contents: &str) -> Result<ClassDefinition, ParseE
         } = entry.map_err(|svc_grammar::MissingEquals(l)| ParseError::MissingEquals(l))?;
         match (key, value)
         {
-            ("verbs", value) =>
+            ("grants", value) =>
             {
-                if verbs.is_some()
+                if grants.is_some()
                 {
-                    return Err(ParseError::DuplicateKey(lineno, "verbs"));
+                    return Err(ParseError::DuplicateKey(lineno, "grants"));
                 }
-                verbs = Some(parse_verbs(lineno, value)?);
+                grants = Some((lineno, value));
             }
             ("class", value) =>
             {
@@ -126,103 +227,154 @@ pub fn parse_class(stem: &str, contents: &str) -> Result<ClassDefinition, ParseE
             (other, _) => return Err(ParseError::UnknownKey(lineno, owned(other)?)),
         }
     }
+    let name = class.unwrap_or(stem);
+    let (lineno, value) = grants.ok_or(ParseError::MissingKey("grants"))?;
+    let rights = parse_grants(class_rights(name), value.as_bytes())
+        .map_err(|why| ParseError::InvalidValue(lineno, why.message()))?;
     Ok(ClassDefinition {
         stem: owned(stem)?,
-        name: owned(class.unwrap_or(stem))?,
-        verbs: verbs.ok_or(ParseError::MissingKey("verbs"))?,
+        name: owned(name)?,
+        rights,
     })
 }
 
-/// The verb mask `value` names: space-separated bit positions of
-/// `ipc::VERB_BIT_MASK`, at least one, none repeated.
-pub(crate) fn parse_verbs(lineno: usize, value: &str) -> Result<u64, ParseError>
+/// Why a `grants` value is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrantsRefusal
 {
-    let mut mask = 0u64;
-    for token in value.split_whitespace()
-    {
-        mask = add_verb(mask, token).map_err(|why| ParseError::InvalidValue(lineno, why))?;
-    }
-    verbs_mask(mask).map_err(|why| ParseError::InvalidValue(lineno, why))
+    /// The value is empty, holds whitespace, or a piece of it is empty.
+    Form,
+    /// A kind or right is a number: a raw bit position.
+    RawBit,
+    /// The kind is not [`GRANTED_KIND`].
+    Kind,
+    /// The right is not one the class's drivers define.
+    UnknownRight,
+    /// A right is named twice.
+    RepeatedRight,
 }
 
-/// One step of [`parse_verbs`]: `mask` with the bit `token` names added.
-/// Refused, with the reason, when `token` is no bit position, names a bit
-/// outside `ipc::VERB_BIT_MASK`, or names a bit `mask` already holds.
-pub(crate) fn add_verb(mask: u64, token: &str) -> Result<u64, &'static str>
+impl GrantsRefusal
 {
-    let bit: u32 = token.parse().map_err(|_| "verbs takes bit positions")?;
-    let one = 1u64
-        .checked_shl(bit)
-        .filter(|&b| bit >= VERB_BIT_FIRST && b & ipc::VERB_BIT_MASK != 0)
-        .ok_or("a verb bit outside VERB_BIT_MASK")?;
-    if mask & one != 0
+    /// The message the parse error carries.
+    #[must_use]
+    pub const fn message(self) -> &'static str
     {
-        return Err("a verb bit repeated");
+        match self
+        {
+            Self::Form => "grants takes one client[+<right>]... value",
+            Self::RawBit => "grants names a kind and rights, not a raw bit position",
+            Self::Kind => "grants names a kind other than client",
+            Self::UnknownRight => "grants names a right the class's drivers do not define",
+            Self::RepeatedRight => "grants names a right twice",
+        }
     }
-    Ok(mask | one)
 }
 
-/// The end of [`parse_verbs`]: the mask its tokens built, refused when it
-/// names no bit.
-pub(crate) fn verbs_mask(mask: u64) -> Result<u64, &'static str>
+/// The rights a `grants` value `value` names, of the rights `rights` of its
+/// class's drivers' client kind: [`GRANTED_KIND`], then each right by its
+/// name after a `+`, none repeated. No right at all is a class whose
+/// `QUERY_DEVICE` reply carries the client kind alone, as a class with no
+/// row of [`CLASSES`] does.
+///
+/// # Errors
+///
+/// The [`GrantsRefusal`] of the first rule the value breaks, in the order
+/// the variants list them, piece by piece.
+pub fn parse_grants(rights: &[ClassRight], value: &[u8]) -> Result<Rights, GrantsRefusal>
 {
-    if mask == 0
+    if value.is_empty() || value.iter().any(u8::is_ascii_whitespace)
     {
-        return Err("verbs names no bit");
+        return Err(GrantsRefusal::Form);
     }
-    Ok(mask)
+    let mut pieces = value.split(|&b| b == b'+');
+    let kind = pieces.next().unwrap_or_default();
+    if kind.is_empty()
+    {
+        return Err(GrantsRefusal::Form);
+    }
+    if is_number(kind)
+    {
+        return Err(GrantsRefusal::RawBit);
+    }
+    if kind != GRANTED_KIND.as_bytes()
+    {
+        return Err(GrantsRefusal::Kind);
+    }
+    let mut held = Rights::NONE;
+    for piece in pieces
+    {
+        if piece.is_empty()
+        {
+            return Err(GrantsRefusal::Form);
+        }
+        if is_number(piece)
+        {
+            return Err(GrantsRefusal::RawBit);
+        }
+        let right = rights
+            .iter()
+            .find(|r| r.name.as_bytes() == piece)
+            .ok_or(GrantsRefusal::UnknownRight)?
+            .right;
+        if held.contains(right)
+        {
+            return Err(GrantsRefusal::RepeatedRight);
+        }
+        held = held.union(right);
+    }
+    Ok(held)
+}
+
+/// Whether `piece` is a number: one or more ASCII digits.
+fn is_number(piece: &[u8]) -> bool
+{
+    !piece.is_empty() && piece.iter().all(u8::is_ascii_digit)
 }
 
 /// Bounded proofs of the class-file parser's contract (`crate::property`,
-/// docs/testing.md § Bounded verification, Parser proofs): the `verbs` value,
-/// the one value the parser decodes, is read exactly, by induction over its
-/// tokens. [`parse_verbs`] starts from the empty mask, which holds no bit
-/// outside `ipc::VERB_BIT_MASK`. The step harness proves that [`add_verb`]
-/// takes any mask within `ipc::VERB_BIT_MASK` and any token up to its bound
-/// to the mask the property's reading gives, again within the mask, or
-/// refuses the token where the reading does; the end harness proves that
-/// [`verbs_mask`] takes any such mask exactly when it names a bit. What lies
-/// outside them is the split of the value into tokens at whitespace and the
-/// loop that drives the steps in [`parse_verbs`], the line grammar
-/// (`svc_grammar::entries`), the key dispatch and the class name check in
-/// [`parse_class`]; the fuzz target `svcmgr-defs`, the replay of the
-/// checked-in inputs and the unit tests check them.
+/// docs/testing.md § Bounded verification, Parser proofs): the `grants`
+/// value, the one value the parser decodes, is read exactly by
+/// [`parse_grants`], with the rights the property's own reading gives, each
+/// within the class's row and within `ipc::devmgr_labels::CLASS_RIGHTS`, or
+/// the same refusal, on every value up to the bounds below. What lies outside
+/// them is the line grammar (`svc_grammar::entries`), the key dispatch, the
+/// class name check and the pick of the class's row in [`parse_class`]; the
+/// fuzz target `svcmgr-defs`, the replay of the checked-in inputs and the
+/// unit tests check them.
 #[cfg(kani)]
 mod proofs
 {
     use crate::property;
 
-    /// Every token of at most 10 bytes, added to any mask within
-    /// `ipc::VERB_BIT_MASK`, is read exactly: 10 bytes hold each bit position
-    /// of the mask, one outside it on either side (`57`, `64`), a leading
-    /// sign or zero that `u32`'s parse takes (`+063`), a number past
-    /// `u32::MAX` (`4294967296`), and a token that is no number; a mask that
-    /// already holds the token's bit gives the repeat. The longest loop is the
-    /// walk of the token's bytes, so an unwind bound of the length and two
-    /// covers it.
+    /// Every value of at most 18 bytes of a class whose row names two rights
+    /// (`serial`, `write` and `read`) is read exactly: 18 bytes hold both
+    /// rights named (`client+write+read`, 17 bytes), a right named twice
+    /// (`client+read+read`, 16), a raw bit position in place of the kind or a
+    /// right, another kind, and each empty piece. The longest loop is a search
+    /// over the value's bytes, so an unwind bound of the length and two covers
+    /// it.
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn every_short_grants_value_of_a_class_with_rights_is_read_exactly()
+    {
+        let bytes: [u8; 18] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        property::grants_holds("serial", &bytes[..len]);
+    }
+
+    /// Every value of at most 10 bytes of a class with no row is read exactly:
+    /// 10 bytes hold the kind alone (`client`, 6 bytes) and with a right
+    /// after it, which such a class refuses.
     #[kani::proof]
     #[kani::unwind(12)]
-    fn every_short_verbs_token_is_read_exactly()
+    fn every_short_grants_value_of_a_class_with_no_row_is_read_exactly()
     {
-        let mask: u64 = kani::any();
-        kani::assume(mask & !ipc::VERB_BIT_MASK == 0);
         let bytes: [u8; 10] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= bytes.len());
-        if let Ok(token) = core::str::from_utf8(&bytes[..len])
-        {
-            property::verb_step_holds(mask, token);
-        }
-    }
-
-    /// Every mask within `ipc::VERB_BIT_MASK` is taken at the end exactly
-    /// when it names a bit. The harness holds no loop.
-    #[kani::proof]
-    fn every_verbs_mask_is_taken_exactly_when_it_names_a_bit()
-    {
-        let mask: u64 = kani::any();
-        kani::assume(mask & !ipc::VERB_BIT_MASK == 0);
-        property::verbs_end_holds(mask);
+        property::grants_holds("test-dma", &bytes[..len]);
     }
 }
 
@@ -243,84 +395,180 @@ mod tests
         assert!(name.len() <= ipc::svcmgr_labels::NAME_MAX);
     }
 
+    /// A client badge's rights from their raw bits.
+    fn rights(raw: u16) -> Rights
+    {
+        Rights::from_raw(raw).unwrap()
+    }
+
     #[test]
     fn a_class_file_parses_with_its_defaults()
     {
-        let def = parse_class("serial", "# the console UART\nverbs = 63 62\n").unwrap();
+        let def =
+            parse_class("serial", "# the console UART\ngrants = client+write+read\n").unwrap();
         assert_eq!(
             def,
             ClassDefinition {
                 stem: String::from("serial"),
                 name: String::from("serial"),
-                verbs: (1 << 63) | (1 << 62),
+                rights: ipc::serial_labels::CLIENT_RIGHTS,
             }
         );
-        assert_eq!(parse_class("block", "verbs=63").unwrap().verbs, 1 << 63);
         assert_eq!(
-            parse_class("debug-port", "verbs = 58").unwrap().verbs,
-            1 << 58
+            parse_class("block", "grants=client+mount").unwrap().rights,
+            ipc::blk_labels::MOUNT_AUTHORITY
+        );
+        assert_eq!(
+            parse_class("debug-port", "grants = client+read")
+                .unwrap()
+                .rights,
+            ipc::serial_labels::READ_AUTHORITY
+        );
+        assert_eq!(
+            parse_class("test-dma", "grants = client").unwrap().rights,
+            Rights::NONE
         );
     }
 
+    // Defect caught: a class right minted as another bit than its protocol's
+    // constant, or one outside the rights devmgr mints a class with, which
+    // devmgr refuses at boot.
     #[test]
-    fn verbs_are_required_and_bounded()
+    fn each_class_right_is_its_protocols_and_within_the_class_rights()
+    {
+        for row in CLASSES
+        {
+            assert!(valid_class_name(row.class), "{}", row.class);
+            for r in row.rights
+            {
+                assert!(
+                    ipc::devmgr_labels::CLASS_RIGHTS.contains(r.right),
+                    "{}+{}",
+                    row.class,
+                    r.name
+                );
+                assert!(!is_number(r.name.as_bytes()));
+            }
+        }
+        for (class, value, want) in [
+            (
+                "framebuffer",
+                "client+write",
+                ipc::fb_labels::WRITE_AUTHORITY,
+            ),
+            ("hwrng", "client+read", hwrng_protocol::READ_AUTHORITY),
+            ("input", "client+read", ipc::input_labels::READ_AUTHORITY),
+            ("rtc", "client+read", ipc::rtc_labels::READ_AUTHORITY),
+            (
+                "serial",
+                "client+write",
+                ipc::serial_labels::WRITE_AUTHORITY,
+            ),
+        ]
+        {
+            assert_eq!(
+                parse_grants(class_rights(class), value.as_bytes()),
+                Ok(want),
+                "{class}"
+            );
+        }
+        assert_eq!(rights(0b11), ipc::serial_labels::CLIENT_RIGHTS);
+    }
+
+    // Defect caught: a raw bit position, another kind or a right the class's
+    // drivers do not define read as a grant.
+    #[test]
+    fn grants_are_required_and_bounded()
     {
         assert!(matches!(
             parse_class("rtc", "class = rtc"),
-            Err(ParseError::MissingKey("verbs"))
+            Err(ParseError::MissingKey("grants"))
         ));
-        for bad in [
-            "verbs =",
-            "verbs = 57",
-            "verbs = 64",
-            "verbs = 99999999999",
-            "verbs = x",
-            "verbs = 63 63",
+        for (bad, why) in [
+            ("grants =", GrantsRefusal::Form),
+            ("grants = client+", GrantsRefusal::Form),
+            ("grants = +read", GrantsRefusal::Form),
+            ("grants = client +read", GrantsRefusal::Form),
+            ("grants = 63", GrantsRefusal::RawBit),
+            ("grants = client+0", GrantsRefusal::RawBit),
+            ("grants = stop", GrantsRefusal::Kind),
+            ("grants = class+read", GrantsRefusal::Kind),
+            ("grants = client+write", GrantsRefusal::UnknownRight),
+            ("grants = client+read+read", GrantsRefusal::RepeatedRight),
         ]
         {
             assert!(
-                matches!(parse_class("rtc", bad), Err(ParseError::InvalidValue(1, _))),
+                matches!(
+                    parse_class("rtc", bad),
+                    Err(ParseError::InvalidValue(1, got)) if got == why.message()
+                ),
                 "{bad}"
             );
         }
+        // A class with no row names no right.
+        assert!(matches!(
+            parse_class("test-dma", "grants = client+read"),
+            Err(ParseError::InvalidValue(1, got)) if got == GrantsRefusal::UnknownRight.message()
+        ));
+        // The old verbs key is no key.
+        assert!(matches!(
+            parse_class("rtc", "verbs = 63"),
+            Err(ParseError::UnknownKey(1, _))
+        ));
     }
 
     #[test]
     fn a_malformed_line_or_key_is_refused()
     {
         assert!(matches!(
-            parse_class("rtc", "verbs = 63\nverbs = 62"),
-            Err(ParseError::DuplicateKey(2, "verbs"))
+            parse_class("rtc", "grants = client+read\ngrants = client"),
+            Err(ParseError::DuplicateKey(2, "grants"))
         ));
         // No class is boot-bundle only: the key is not one.
         assert!(matches!(
-            parse_class("block", "verbs = 63\nboot_only = yes"),
+            parse_class("block", "grants = client+mount\nboot_only = yes"),
             Err(ParseError::UnknownKey(2, _))
         ));
         assert!(matches!(
-            parse_class("rtc", "verbs = 63\nmode = fast"),
+            parse_class("rtc", "grants = client\nmode = fast"),
             Err(ParseError::UnknownKey(2, _))
         ));
         assert!(matches!(
-            parse_class("rtc", "verbs 63"),
+            parse_class("rtc", "grants client"),
             Err(ParseError::MissingEquals(1))
         ));
     }
 
+    // Defect caught: the rights of a file whose class key names another class
+    // read from the stem's row, so a twin grants what its class does not.
     #[test]
     fn the_class_key_names_another_class_than_the_stem()
     {
-        let def = parse_class("serial-deny", "class = serial\nverbs = 58").unwrap();
+        let def = parse_class("serial-deny", "class = serial\ngrants = client").unwrap();
         assert_eq!(
             def,
             ClassDefinition {
                 stem: String::from("serial-deny"),
                 name: String::from("serial"),
-                verbs: 1 << 58,
+                rights: Rights::NONE,
             }
         );
+        // The rights are the class's, whichever line comes first.
+        assert_eq!(
+            parse_class("block-twin", "grants = client+mount\nclass = block")
+                .unwrap()
+                .rights,
+            ipc::blk_labels::MOUNT_AUTHORITY
+        );
         assert!(matches!(
-            parse_class("serial-deny", "class = serial\nclass = input\nverbs = 58"),
+            parse_class("block-twin", "grants = client+mount"),
+            Err(ParseError::InvalidValue(1, _))
+        ));
+        assert!(matches!(
+            parse_class(
+                "serial-deny",
+                "class = serial\nclass = input\ngrants = client"
+            ),
             Err(ParseError::DuplicateKey(2, "class"))
         ));
         let too_long = "a".repeat(ipc::devmgr_labels::MAX_CLASS_NAME_BYTES + 1);
@@ -328,7 +576,7 @@ mod tests
         {
             assert!(
                 matches!(
-                    parse_class("serial-deny", &format!("verbs = 58\nclass = {bad}")),
+                    parse_class("serial-deny", &format!("grants = client\nclass = {bad}")),
                     Err(ParseError::InvalidValue(2, _))
                 ),
                 "{bad:?}"
@@ -340,13 +588,13 @@ mod tests
     fn the_class_name_is_bounded_and_checked()
     {
         let longest = "a".repeat(ipc::devmgr_labels::MAX_CLASS_NAME_BYTES);
-        parse_class(&longest, "verbs = 63").unwrap();
+        parse_class(&longest, "grants = client").unwrap();
         let too_long = "a".repeat(ipc::devmgr_labels::MAX_CLASS_NAME_BYTES + 1);
         for name in ["", "Block", "with space", "dot.ted", too_long.as_str()]
         {
             assert!(
                 matches!(
-                    parse_class(name, "verbs = 63"),
+                    parse_class(name, "grants = client"),
                     Err(ParseError::InvalidValue(0, _))
                 ),
                 "{name:?}"

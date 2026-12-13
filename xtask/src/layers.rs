@@ -689,8 +689,8 @@ pub fn recipe(text: &str) -> Install
 /// negative-test twin, a name of the form `<provider>.deny`, which exists only
 /// for a refusal test to resolve (services/svcmgr/docs/service-definitions.md
 /// § `provides`), so the recipe that publishes it is a test feature and the
-/// default image holds none. A `:deny` entry under another name (a stop
-/// source's endpoint, § `stop_source` there) is no twin.
+/// default image holds none. A right-less `:client` entry under another name
+/// (a stop source's endpoint, § `stop_source` there) is no twin.
 fn provides_test_twin(line: &str) -> bool
 {
     line.split_once('=').is_some_and(|(key, value)| {
@@ -1344,7 +1344,7 @@ mod tests
     // Defect caught: a recipe publishing a negative-test twin (`pwrmgr.deny`,
     // `acpid.deny`) taken as a system file, so the default image could
     // publish a name that exists only for the refusal tests; or a recipe
-    // publishing another name `:deny` (a stop source's endpoint) taken as a
+    // publishing another name `:client` (a stop source's endpoint) taken as a
     // test feature.
     #[test]
     fn a_recipe_providing_a_deny_twin_is_a_test_feature()
@@ -1358,24 +1358,26 @@ mod tests
             (install.layer, install.role)
         };
         assert_eq!(
-            judged("binary = /system/services/pwrmgr\nprovides = pwrmgr.shutdown:auth\n"),
+            judged(
+                "binary = /system/services/pwrmgr\nprovides = pwrmgr.shutdown:client+shutdown\n"
+            ),
             (services, Role::System)
         );
         assert_eq!(
             judged(
-                "binary = /system/services/pwrmgr\nprovides  = pwrmgr.shutdown:auth \
-                 pwrmgr.deny:deny\n"
+                "binary = /system/services/pwrmgr\nprovides  = pwrmgr.shutdown:client+shutdown \
+                 pwrmgr.deny:client\n"
             ),
             (services, Role::Test)
         );
-        // A stop source's endpoint published `:deny` is no twin.
+        // A stop source's endpoint published `:client` is no twin.
         assert_eq!(
-            judged("binary = /system/services/x\nprovides = x.ctl:deny\nstop_source = program\n"),
+            judged("binary = /system/services/x\nprovides = x.ctl:client\nstop_source = program\n"),
             (services, Role::System)
         );
         // A comment naming the twin, or another key, publishes nothing.
         assert_eq!(
-            judged("# provides = pwrmgr.deny:deny\nbinary = /system/services/pwrmgr\n"),
+            judged("# provides = pwrmgr.deny:client\nbinary = /system/services/pwrmgr\n"),
             (services, Role::System)
         );
         assert_eq!(

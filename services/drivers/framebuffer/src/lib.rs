@@ -10,7 +10,7 @@
 //! arithmetic relies on. It touches only the memory it is handed, so a
 //! host test can drive it over a heap buffer; the driver binary
 //! (`main.rs`) supplies the real MMIO mapping. [`authority::authorized`]
-//! is the service endpoint's verb-bit gate.
+//! is the service endpoint's gate on the client kind and its rights.
 
 pub mod authority;
 pub mod render;

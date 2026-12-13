@@ -14,17 +14,21 @@
 #[cfg(feature = "rustc-dep-of-std")]
 use core::prelude::rust_2024::*;
 
+use crate::badge::{Badge, Kind, Rights};
+use crate::{blk_labels, fb_labels, input_labels, rtc_labels, serial_labels};
+
 /// Query the served driver of a device class: the one class SEND
 /// ([`MINT_CLASS_SEND`]) reaches.
 ///
-/// The class and the verb bits of the reply come from the caller's badge
+/// The class and the rights of the reply come from the caller's badge
 /// ([`class_badge`]), not from the message: a SEND badged otherwise (a
-/// registry SEND of an authority bit included) gets
+/// registry SEND of the client kind included) gets
 /// [`super::devmgr_errors::UNAUTHORIZED`]. Request: `data[0]` = caller's
 /// compiled [`super::DEVMGR_LABELS_VERSION`]; `data[1]`, when sent, the
 /// instance ordinal, an absent one being 0, the first. Reply
 /// ([`super::devmgr_errors::SUCCESS`]): `caps[0]` = a `SEND_GRANT` cap on
-/// the driver's service endpoint badged with the class SEND's verb bits.
+/// the driver's service endpoint badged [`driver_badge`] of the class SEND's
+/// rights.
 ///
 /// An ordinal counts the class's served drivers in the order devmgr
 /// served them (a settle batch's drivers in spawn order, PCI drivers in
@@ -92,9 +96,9 @@ pub const MAX_CLASS_WATCHERS: usize = 8;
 /// cap names (see [`DRIVER_READY`]); the registry endpoint replies
 /// `UNKNOWN_OPCODE` to it.
 ///
-/// The caller's badge identifies the device by indexing devmgr's
-/// `DeviceCatalog` (badge == entry index + 1); a badge that indexes no
-/// entry, or an entry that carries no startup info (the serial driver's,
+/// The caller's badge identifies the device: a badge of the [`DEVICE`] kind
+/// whose identity indexes devmgr's `DeviceCatalog` ([`device_badge`]); a
+/// badge that indexes no entry, or an entry that carries no startup info (the serial driver's,
 /// the goldfish RTC driver's, a CMOS RTC driver's when the FADT names no
 /// century register, and that of a PCI function whose driver declares no
 /// `VirtIO` status reset, and so is given no `VirtIO` register layout),
@@ -102,7 +106,7 @@ pub const MAX_CLASS_WATCHERS: usize = 8;
 /// otherwise carries [`super::device_info_kind::RTC_CENTURY`]. The
 /// catalog only grows (the entry of a driver that failed to spawn or was
 /// withdrawn stays), so a badge is never recycled and its `u64` width
-/// bounds no catalog size. No authority bit is checked. Devmgr stores the
+/// bounds no catalog size. No right is checked. Devmgr stores the
 /// payload bytes opaquely; the per-class shape lives in the driver crate.
 /// Reply schema (generic for every kind):
 /// - `word[0]` = `kind` discriminant ([`super::device_info_kind`])
@@ -617,15 +621,15 @@ pub const HOTPLUG_ADDED: u64 = 0;
 pub const HOTPLUG_REMOVED: u64 = 1;
 
 /// Mint a class SEND: a SEND on the registry endpoint whose badge names
-/// a device class and the verb bits its [`QUERY_DEVICE`] replies carry
+/// a device class and the rights its [`QUERY_DEVICE`] replies carry
 /// ([`class_badge`]), and nothing else, so its holder reaches that
 /// class's drivers and no other registry label.
 ///
 /// Request: `data[0]` = caller's compiled [`super::DEVMGR_LABELS_VERSION`];
-/// `data[1]` = the verb mask, a non-empty subset of
-/// [`super::VERB_BIT_MASK`] (an empty one would yield a SEND whose
-/// queries return un-badged caps, which their holder could badge at
-/// will); `data[2]` = the class name's length, 1 to
+/// `data[1]` = the rights the class grants on the driver endpoint, the raw
+/// rights field ([`Rights::raw`]), within [`CLASS_RIGHTS`] and possibly
+/// empty; the class SEND's queries return SENDs badged [`driver_badge`] of
+/// them; `data[2]` = the class name's length, 1 to
 /// [`MAX_CLASS_NAME_BYTES`]; `data[3..]` = the name's
 /// bytes, packed little-endian, lowercase ASCII letters, digits, `-`, and
 /// `_` (docs/driver-binding.md § Device Classes). Caller's badge MUST
@@ -635,7 +639,7 @@ pub const HOTPLUG_REMOVED: u64 = 1;
 /// devmgr interns the name in its class table, which only grows, and
 /// marks the class configured.
 /// Reply ([`super::devmgr_errors::SUCCESS`]): `caps[0]` = the class SEND.
-/// `INVALID_REQUEST` for an empty or out-of-mask verb mask, a bad name,
+/// `INVALID_REQUEST` for rights outside [`CLASS_RIGHTS`], a bad name,
 /// a full class table, or a failed derivation. The handler logs nothing, as [`QUERY_DEVICE`]'s does not.
 pub const MINT_CLASS_SEND: u64 = 21;
 /// Longest class name [`MINT_CLASS_SEND`] carries: the declaration
@@ -740,110 +744,215 @@ pub const SETTLE_TIMEOUT_MS: u64 = 10_000;
 /// sends it.
 pub const DRIVER_READY: u64 = 13;
 
-/// Authority bit gating [`QUERY_ACPI_TABLE`] and [`QUERY_HOST_BRIDGE`].
-/// Set on svcmgr's `devmgr.registry`, `devmgr.shutdown`, `devmgr.bind`,
-/// and `devmgr.acpi` publications; a class SEND ([`MINT_CLASS_SEND`]) and the per-device
-/// SENDs drivers hold for [`QUERY_DEVICE_INFO`] lack it. Without it the
-/// handler replies `UNAUTHORIZED`. It admits no device query: a device
-/// is reached through its class SEND alone.
-pub const REGISTRY_QUERY_AUTHORITY: u64 = 1u64 << 63;
-/// Authority bit gating [`SET_DRIVERS_DIR`]. svcmgr mints a SEND
-/// cap carrying this bit from the devmgr-registry source cap init
-/// endows it with at handover; the `REGISTRY_QUERY_AUTHORITY`-only
+/// Right of a client badge on the registry endpoint gating
+/// [`QUERY_ACPI_TABLE`] and [`QUERY_HOST_BRIDGE`], right 0 of kind 0
+/// (docs/capability-model.md § Kind and rights pattern). svcmgr mints it on
+/// its `devmgr.registry`, `devmgr.shutdown`, `devmgr.bind`, and
+/// `devmgr.acpi` publications; a class SEND ([`MINT_CLASS_SEND`]) and the
+/// device SENDs drivers hold for [`QUERY_DEVICE_INFO`] are of other kinds.
+/// Without it the handler replies `UNAUTHORIZED`. It admits no device
+/// query: a device is reached through its class SEND alone.
+pub const REGISTRY_QUERY_AUTHORITY: Rights = Rights::bit::<0>();
+/// Right gating [`SET_DRIVERS_DIR`]. svcmgr mints a SEND carrying it from
+/// the devmgr-registry source cap init endows it with at handover; the
 /// copy svcmgr publishes seed-only as `devmgr.registry` (which recipes
-/// seed) lacks this bit, so no seeding consumer can call
-/// `SET_DRIVERS_DIR`. Disjoint position from
-/// [`REGISTRY_QUERY_AUTHORITY`].
-pub const DRIVERS_DIR_AUTHORITY: u64 = 1u64 << 62;
-/// Authority bit gating [`QUERY_SHUTDOWN_DEVICE`]. svcmgr mints it,
-/// beside [`REGISTRY_QUERY_AUTHORITY`], only onto the SEND it publishes
-/// seed-only as [`crate::published_names::DEVMGR_SHUTDOWN`], which
-/// pwrmgr alone seeds and `QUERY_ENDPOINT` refuses, so no other process
-/// holds the bit. Disjoint position from the other authority bits.
-pub const SHUTDOWN_DEVICE_AUTHORITY: u64 = 1u64 << 61;
-/// Authority bit gating [`BIND_DRIVERS`]. svcmgr mints it, beside
-/// [`REGISTRY_QUERY_AUTHORITY`], only onto the SEND it publishes
-/// seed-only as [`crate::published_names::DEVMGR_BIND`], which svctest
-/// alone seeds. Disjoint position from the other authority bits.
-pub const BIND_AUTHORITY: u64 = 1u64 << 60;
-/// Authority bit gating [`MINT_CLASS_SEND`], which decides which
-/// classes' drivers a SEND reaches. init and svcmgr mint it from the
-/// devmgr-registry sources they hold, only onto a SEND they call
-/// `MINT_CLASS_SEND` on and then delete; no consumer holds it. Disjoint
-/// position from the other authority bits.
-pub const CLASS_AUTHORITY: u64 = 1u64 << 59;
-/// Authority bit gating the labels acpid alone calls:
-/// [`QUERY_ACPI_RESOURCES`], [`ACPI_REGION_GRANT`], [`ACPI_PCI_CONFIG`],
-/// [`OSC_RESULT`], [`BRIDGE_WINDOWS`], [`PRT_TABLE`], and [`ACPI_HOTPLUG`],
-/// which has devmgr add or remove a firmware-driven slot's devices and
-/// withdraw their drivers. svcmgr mints it, beside
-/// [`REGISTRY_QUERY_AUTHORITY`], only onto the SEND it publishes
-/// seed-only as [`crate::published_names::DEVMGR_ACPI`], which acpid
-/// alone seeds. Disjoint position from the other authority bits.
-pub const ACPI_AUTHORITY: u64 = 1u64 << 58;
+/// seed) carries [`REGISTRY_QUERY_AUTHORITY`] alone, so no seeding consumer
+/// can call `SET_DRIVERS_DIR`.
+pub const DRIVERS_DIR_AUTHORITY: Rights = Rights::bit::<1>();
+/// Right gating [`QUERY_SHUTDOWN_DEVICE`]. svcmgr mints it, beside
+/// [`REGISTRY_QUERY_AUTHORITY`], only onto the SEND it publishes seed-only
+/// as [`crate::published_names::DEVMGR_SHUTDOWN`], which pwrmgr alone seeds
+/// and `QUERY_ENDPOINT` refuses, so no other process holds the right.
+pub const SHUTDOWN_DEVICE_AUTHORITY: Rights = Rights::bit::<2>();
+/// Right gating [`BIND_DRIVERS`]. svcmgr mints it, beside
+/// [`REGISTRY_QUERY_AUTHORITY`], only onto the SEND it publishes seed-only
+/// as [`crate::published_names::DEVMGR_BIND`], which svctest alone seeds.
+pub const BIND_AUTHORITY: Rights = Rights::bit::<3>();
+/// Right gating [`MINT_CLASS_SEND`], which decides which classes' drivers
+/// a SEND reaches. init and svcmgr mint it from the devmgr-registry sources
+/// they hold, only onto a SEND they call `MINT_CLASS_SEND` on and then
+/// delete; no consumer holds it.
+pub const CLASS_AUTHORITY: Rights = Rights::bit::<4>();
+/// Right gating the labels acpid alone calls: [`QUERY_ACPI_RESOURCES`],
+/// [`ACPI_REGION_GRANT`], [`ACPI_PCI_CONFIG`], [`OSC_RESULT`],
+/// [`BRIDGE_WINDOWS`], [`PRT_TABLE`], and [`ACPI_HOTPLUG`], which has
+/// devmgr add or remove a firmware-driven slot's devices and withdraw their
+/// drivers. svcmgr mints it, beside [`REGISTRY_QUERY_AUTHORITY`], only onto
+/// the SEND it publishes seed-only as
+/// [`crate::published_names::DEVMGR_ACPI`], which acpid alone seeds.
+pub const ACPI_AUTHORITY: Rights = Rights::bit::<5>();
 
-/// The badge of a class SEND ([`MINT_CLASS_SEND`]): the class's slot in
-/// devmgr's class table plus one in bits 0..=15, and the verb bits its
-/// [`QUERY_DEVICE`] replies carry, moved down from
-/// [`crate::VERB_BIT_MASK`] into bits 16..=21. No other bit is set, so a
-/// class badge carries none of the registry's authority bits and reaches
-/// `QUERY_DEVICE`, `WATCH_CLASS`, `DECLINE_RESTART` and
-/// `QUERY_DEVICE_LOCATION` alone, and no
-/// registry SEND of an authority bit reads as a class badge.
+/// Every right a client badge on the registry endpoint may carry.
+pub const CLIENT_RIGHTS: Rights = REGISTRY_QUERY_AUTHORITY
+    .union(DRIVERS_DIR_AUTHORITY)
+    .union(SHUTDOWN_DEVICE_AUTHORITY)
+    .union(BIND_AUTHORITY)
+    .union(CLASS_AUTHORITY)
+    .union(ACPI_AUTHORITY);
+
+/// The class kind of the registry endpoint: a class SEND
+/// ([`MINT_CLASS_SEND`]), whose identity is the class's slot in devmgr's
+/// class table and whose rights are those its [`QUERY_DEVICE`] replies
+/// carry on the driver endpoint ([`class_badge`]).
+pub const CLASS: Kind = Kind::new::<1>();
+
+/// Every right a class badge may carry: every right a client badge on a
+/// driver endpoint a class reaches defines (a block device, a serial
+/// port, a framebuffer, an input device, an RTC, and a hardware RNG, whose
+/// one right is right 0 like the others'). A class may grant none of them,
+/// as the test classes that check a driver's refusal do.
+pub const CLASS_RIGHTS: Rights = blk_labels::CLIENT_RIGHTS
+    .union(serial_labels::CLIENT_RIGHTS)
+    .union(fb_labels::CLIENT_RIGHTS)
+    .union(input_labels::CLIENT_RIGHTS)
+    .union(rtc_labels::CLIENT_RIGHTS);
+
+/// The device kind: the badge of a driver's devmgr query cap, a SEND on its
+/// spawn batch's private driver endpoint, whose identity is the device's
+/// entry in devmgr's catalog ([`device_badge`]). It carries no right.
+pub const DEVICE: Kind = Kind::new::<2>();
+
+/// The identity of every client badge devmgr mints on a driver endpoint, the
+/// SEND a [`QUERY_DEVICE`] reply carries, reserved there by every driver
+/// whose endpoint mints client badges of its own (a block driver's partition
+/// badges): nonzero, so the reply of a class that grants no right is not the
+/// un-badged source's badge, which its holder could badge at will.
+pub const DRIVER_CLIENT_IDENTITY: u64 = 1;
+
+/// The client badge devmgr mints on a driver endpoint for a class granting
+/// `rights`: `rights` over [`DRIVER_CLIENT_IDENTITY`].
+#[must_use]
+pub const fn driver_badge(rights: Rights) -> u64
+{
+    Badge::with_identity_bits(Kind::CLIENT, rights, DRIVER_CLIENT_IDENTITY).raw()
+}
+
+/// The client badge carrying `rights` over identity 0, as svcmgr and init
+/// mint it on a registry SEND.
+#[must_use]
+pub const fn authority_badge(rights: Rights) -> u64
+{
+    Badge::with_identity_bits(Kind::CLIENT, rights, 0).raw()
+}
+
+/// Whether the registry endpoint serves `label` on `badge`: each client
+/// label on a client badge carrying its right, each class label
+/// ([`QUERY_DEVICE`], [`WATCH_CLASS`], [`DECLINE_RESTART`],
+/// [`QUERY_DEVICE_LOCATION`]) on a badge [`class_badge::decode`] reads;
+/// no label on the device kind, and no other label. devmgr checks too that
+/// a class badge's slot names an interned class.
+#[must_use]
+pub fn served_on(label: u64, badge: u64) -> bool
+{
+    let raw = badge;
+    let badge = Badge::from_raw(raw);
+    match label
+    {
+        QUERY_ACPI_TABLE | QUERY_HOST_BRIDGE =>
+        {
+            badge.grants(Kind::CLIENT, REGISTRY_QUERY_AUTHORITY)
+        }
+        SET_DRIVERS_DIR => badge.grants(Kind::CLIENT, DRIVERS_DIR_AUTHORITY),
+        QUERY_SHUTDOWN_DEVICE => badge.grants(Kind::CLIENT, SHUTDOWN_DEVICE_AUTHORITY),
+        BIND_DRIVERS => badge.grants(Kind::CLIENT, BIND_AUTHORITY),
+        MINT_CLASS_SEND => badge.grants(Kind::CLIENT, CLASS_AUTHORITY),
+        QUERY_ACPI_RESOURCES | ACPI_REGION_GRANT | ACPI_PCI_CONFIG | OSC_RESULT
+        | BRIDGE_WINDOWS | PRT_TABLE | ACPI_HOTPLUG => badge.grants(Kind::CLIENT, ACPI_AUTHORITY),
+        QUERY_DEVICE | WATCH_CLASS | DECLINE_RESTART | QUERY_DEVICE_LOCATION =>
+        {
+            class_badge::decode(raw).is_some()
+        }
+        _ => false,
+    }
+}
+
+/// The badge of a class SEND ([`MINT_CLASS_SEND`]): a badge of the
+/// [`CLASS`] kind whose identity is the class's slot in devmgr's class
+/// table and whose rights, within [`CLASS_RIGHTS`], are those its
+/// [`QUERY_DEVICE`] replies carry on the driver endpoint ([`driver_badge`]). Its kind is
+/// not the client kind, so a class badge reaches `QUERY_DEVICE`,
+/// `WATCH_CLASS`, `DECLINE_RESTART` and `QUERY_DEVICE_LOCATION` alone, and
+/// no registry SEND of the client kind reads as a class badge.
 pub mod class_badge
 {
+    #[cfg(feature = "rustc-dep-of-std")]
     use core::prelude::rust_2024::*;
 
-    /// Bits holding the class slot plus one; 0 is no class.
-    pub const SLOT_MASK: u64 = 0xFFFF;
-    /// How far the verb bits move down from their place in
-    /// [`crate::VERB_BIT_MASK`].
-    const VERB_SHIFT: u32 = 42;
-    /// Bits holding the verb bits.
-    pub const VERBS_MASK: u64 = crate::VERB_BIT_MASK >> VERB_SHIFT;
-    /// Slots a class badge can name.
-    pub const MAX_SLOTS: usize = 0xFFFF;
-    const _: () = core::assert!(
-        SLOT_MASK & VERBS_MASK == 0
-            && VERBS_MASK & crate::VERB_BIT_MASK == 0
-            && VERBS_MASK << VERB_SHIFT == crate::VERB_BIT_MASK
-    );
+    use super::{CLASS, CLASS_RIGHTS};
+    use crate::badge::{Badge, Rights};
 
-    /// The badge naming class slot `slot` with verb bits `verbs`; `None`
-    /// when `slot` is past [`MAX_SLOTS`] or `verbs` is empty or not a
-    /// subset of [`crate::VERB_BIT_MASK`].
+    /// Slots a class badge can name: devmgr's class-table bound.
+    pub const MAX_SLOTS: usize = 0xFFFF;
+
+    /// The badge naming class slot `slot` with driver-endpoint rights
+    /// `rights`; `None` when `slot` is past [`MAX_SLOTS`] or `rights` is
+    /// not within [`CLASS_RIGHTS`].
     #[must_use]
-    pub fn encode(slot: usize, verbs: u64) -> Option<u64>
+    pub fn encode(slot: usize, rights: Rights) -> Option<u64>
     {
-        if slot >= MAX_SLOTS || verbs == 0 || verbs & !crate::VERB_BIT_MASK != 0
+        if slot >= MAX_SLOTS || !CLASS_RIGHTS.contains(rights)
         {
             return None;
         }
-        let slot = u64::try_from(slot).ok()?.checked_add(1)?;
-        Some(slot | (verbs >> VERB_SHIFT))
+        Badge::new(CLASS, rights, u64::try_from(slot).ok()?).map(Badge::raw)
     }
 
-    /// The class slot and verb bits `badge` names; `None` for a badge
-    /// [`encode`] does not produce.
+    /// The class slot and driver-endpoint rights `badge` names; `None` for
+    /// a badge [`encode`] does not produce.
     #[must_use]
-    pub fn decode(badge: u64) -> Option<(usize, u64)>
+    pub fn decode(badge: u64) -> Option<(usize, Rights)>
     {
-        let slot = badge & SLOT_MASK;
-        let verbs = (badge & VERBS_MASK) << VERB_SHIFT;
-        if slot == 0 || verbs == 0 || badge & !(SLOT_MASK | VERBS_MASK) != 0
+        let badge = Badge::from_raw(badge);
+        let rights = badge.rights();
+        if badge.kind() != CLASS || !CLASS_RIGHTS.contains(rights)
         {
             return None;
         }
-        usize::try_from(slot.checked_sub(1)?)
+        usize::try_from(badge.identity())
             .ok()
-            .map(|s| (s, verbs))
+            .filter(|&slot| slot < MAX_SLOTS)
+            .map(|slot| (slot, rights))
+    }
+}
+
+/// The badge of a driver's devmgr query cap: a badge of the [`DEVICE`] kind
+/// whose identity is the device's index in devmgr's catalog, with no right.
+/// The catalog only grows, so a badge is never recycled.
+pub mod device_badge
+{
+    #[cfg(feature = "rustc-dep-of-std")]
+    use core::prelude::rust_2024::*;
+
+    use super::DEVICE;
+    use crate::badge::{Badge, Rights};
+
+    /// The badge naming catalog entry `index`; `None` when `index` is past
+    /// the identity field.
+    #[must_use]
+    pub fn encode(index: usize) -> Option<u64>
+    {
+        Badge::new(DEVICE, Rights::NONE, u64::try_from(index).ok()?).map(Badge::raw)
+    }
+
+    /// The catalog index `badge` names; `None` for a badge [`encode`] does
+    /// not produce.
+    #[must_use]
+    pub fn decode(badge: u64) -> Option<usize>
+    {
+        let badge = Badge::from_raw(badge);
+        if badge.kind() != DEVICE || badge.rights().raw() != 0
+        {
+            return None;
+        }
+        usize::try_from(badge.identity()).ok()
     }
 }
 
 #[cfg(kani)]
 mod proofs
 {
-    //! The contract of a PCI function word (`crate::property`) on every word.
+    //! The contract of a PCI function word and of the registry's gate
+    //! (`crate::property`) on every input.
 
     use crate::property;
 
@@ -854,12 +963,23 @@ mod proofs
     {
         property::pci_location_holds(kani::any());
     }
+
+    /// The registry's gate serves each client label on a client badge with
+    /// its right and each class label on a class badge within the class
+    /// rights, and adding a right never refuses a label. Loops only over the
+    /// fixed label tables.
+    #[kani::proof]
+    fn the_registry_gate_serves_by_kind_and_additive_rights()
+    {
+        property::devmgr_gate_holds(kani::any(), kani::any(), kani::any());
+    }
 }
 
 #[cfg(test)]
 mod tests
 {
-    use crate::{VERB_BIT_MASK, blk_labels, devmgr_labels, serial_labels};
+    use crate::badge::{Badge, Rights};
+    use crate::{blk_labels, devmgr_labels, serial_labels};
 
     #[test]
     fn a_pci_location_round_trips_through_its_word()
@@ -886,47 +1006,153 @@ mod tests
         }
     }
 
+    // Defect caught: a class badge whose slot or rights do not survive the
+    // round trip, or that reads as a client badge.
     #[test]
-    fn a_class_badge_round_trips_and_carries_no_authority_bit()
+    fn a_class_badge_round_trips_and_is_no_client_badge()
     {
         use devmgr_labels::class_badge::{MAX_SLOTS, decode, encode};
-        let verbs = serial_labels::WRITE_AUTHORITY | serial_labels::READ_AUTHORITY;
+        let rights = serial_labels::CLIENT_RIGHTS;
         for slot in [0, 1, 63, MAX_SLOTS - 1]
         {
-            let badge = encode(slot, verbs).unwrap();
-            assert_eq!(badge & VERB_BIT_MASK, 0, "slot {slot}");
-            assert_eq!(decode(badge), Some((slot, verbs)));
+            let badge = encode(slot, rights).unwrap();
+            assert_eq!(
+                Badge::from_raw(badge).kind(),
+                devmgr_labels::CLASS,
+                "slot {slot}"
+            );
+            assert_eq!(decode(badge), Some((slot, rights)));
+            assert!(!devmgr_labels::served_on(
+                devmgr_labels::QUERY_ACPI_TABLE,
+                badge
+            ));
         }
         assert_eq!(
-            decode(encode(5, VERB_BIT_MASK).unwrap()),
-            Some((5, VERB_BIT_MASK))
+            decode(encode(5, devmgr_labels::CLASS_RIGHTS).unwrap()),
+            Some((5, devmgr_labels::CLASS_RIGHTS))
         );
     }
 
+    // Defect caught: a class badge minted past the table or with a right no
+    // driver endpoint defines, or a client badge, a device
+    // badge or a class badge with a foreign right read as one.
     #[test]
     fn a_class_badge_refuses_what_it_cannot_name()
     {
         use devmgr_labels::class_badge::{MAX_SLOTS, decode, encode};
         assert_eq!(encode(MAX_SLOTS, blk_labels::MOUNT_AUTHORITY), None);
-        assert_eq!(encode(0, 0), None);
-        assert_eq!(encode(0, 1), None);
-        // No registry SEND of an authority bit reads as a class badge.
+        assert_eq!(encode(0, Rights::bit::<11>()), None);
+        // A class granting no right is a class badge still.
+        let none = encode(4, Rights::NONE).unwrap();
+        assert_eq!(decode(none), Some((4, Rights::NONE)));
         for badge in [
             0,
-            devmgr_labels::REGISTRY_QUERY_AUTHORITY,
-            devmgr_labels::REGISTRY_QUERY_AUTHORITY | devmgr_labels::BIND_AUTHORITY,
-            devmgr_labels::CLASS_AUTHORITY,
-            devmgr_labels::DRIVERS_DIR_AUTHORITY,
+            devmgr_labels::authority_badge(devmgr_labels::REGISTRY_QUERY_AUTHORITY),
+            devmgr_labels::authority_badge(devmgr_labels::CLIENT_RIGHTS),
+            devmgr_labels::device_badge::encode(3).unwrap(),
         ]
         {
             assert_eq!(decode(badge), None, "badge {badge:#x}");
         }
-        // A slot without verbs, verbs without a slot, and a class badge with
-        // an authority bit added are refused.
+        let foreign = Badge::new(devmgr_labels::CLASS, Rights::bit::<11>(), 2)
+            .unwrap()
+            .raw();
+        assert_eq!(decode(foreign), None);
+        let past = Badge::new(devmgr_labels::CLASS, blk_labels::MOUNT_AUTHORITY, 0xFFFF)
+            .unwrap()
+            .raw();
+        assert_eq!(decode(past), None);
+    }
+
+    // Defect caught: a driver badge that is the un-badged 0 for a class that
+    // grants no right, or that loses the class's rights.
+    #[test]
+    fn a_driver_badge_is_never_the_unbadged_badge()
+    {
+        use devmgr_labels::{DRIVER_CLIENT_IDENTITY, driver_badge};
+        assert_ne!(driver_badge(Rights::NONE), 0);
+        let badge = Badge::from_raw(driver_badge(serial_labels::CLIENT_RIGHTS));
+        assert_eq!(badge.kind(), crate::badge::Kind::CLIENT);
+        assert_eq!(badge.rights(), serial_labels::CLIENT_RIGHTS);
+        assert_eq!(badge.identity(), DRIVER_CLIENT_IDENTITY);
+    }
+
+    // Defect caught: a device badge whose index does not survive the round
+    // trip, or a client or class badge read as a device badge.
+    #[test]
+    fn a_device_badge_round_trips_and_refuses_other_kinds()
+    {
+        use devmgr_labels::device_badge::{decode, encode};
+        for index in [0, 1, 4096]
+        {
+            assert_eq!(decode(encode(index).unwrap()), Some(index));
+        }
+        assert_eq!(decode(0), None);
         assert_eq!(decode(1), None);
-        let good = encode(2, blk_labels::MOUNT_AUTHORITY).unwrap();
-        assert_eq!(decode(good & !devmgr_labels::class_badge::SLOT_MASK), None);
-        assert_eq!(decode(good | devmgr_labels::REGISTRY_QUERY_AUTHORITY), None);
-        assert_eq!(decode(good | (1 << 30)), None);
+        assert_eq!(
+            decode(devmgr_labels::class_badge::encode(0, blk_labels::MOUNT_AUTHORITY).unwrap()),
+            None
+        );
+        let with_right = Badge::new(devmgr_labels::DEVICE, Rights::bit::<0>(), 0)
+            .unwrap()
+            .raw();
+        assert_eq!(decode(with_right), None);
+    }
+
+    // Defect caught: a registry label served on a badge without its right, on
+    // the class or device kind, or a class label served on a client badge.
+    #[test]
+    fn the_gate_serves_each_label_on_its_kind_and_right()
+    {
+        use devmgr_labels::*;
+        let rights = [
+            (
+                REGISTRY_QUERY_AUTHORITY,
+                &[QUERY_ACPI_TABLE, QUERY_HOST_BRIDGE][..],
+            ),
+            (DRIVERS_DIR_AUTHORITY, &[SET_DRIVERS_DIR][..]),
+            (SHUTDOWN_DEVICE_AUTHORITY, &[QUERY_SHUTDOWN_DEVICE][..]),
+            (BIND_AUTHORITY, &[BIND_DRIVERS][..]),
+            (CLASS_AUTHORITY, &[MINT_CLASS_SEND][..]),
+            (
+                ACPI_AUTHORITY,
+                &[
+                    QUERY_ACPI_RESOURCES,
+                    ACPI_REGION_GRANT,
+                    ACPI_PCI_CONFIG,
+                    OSC_RESULT,
+                    BRIDGE_WINDOWS,
+                    PRT_TABLE,
+                    ACPI_HOTPLUG,
+                ][..],
+            ),
+        ];
+        let class_labels = [
+            QUERY_DEVICE,
+            WATCH_CLASS,
+            DECLINE_RESTART,
+            QUERY_DEVICE_LOCATION,
+        ];
+        let class = class_badge::encode(1, serial_labels::CLIENT_RIGHTS).unwrap();
+        let device = device_badge::encode(1).unwrap();
+        for label in 0..=0x40
+        {
+            for (right, labels) in rights
+            {
+                assert_eq!(
+                    served_on(label, authority_badge(right)),
+                    labels.contains(&label),
+                    "label {label}"
+                );
+            }
+            assert_eq!(
+                served_on(label, class),
+                class_labels.contains(&label),
+                "label {label}"
+            );
+            assert!(!served_on(label, device), "label {label}");
+            assert!(!served_on(label, 0), "label {label}");
+            assert!(!served_on(label, 1), "label {label}");
+        }
     }
 }

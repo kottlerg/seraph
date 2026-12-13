@@ -6,12 +6,8 @@
 //! The kind and rights badge layout: an identity in bits 0..=47, a rights
 //! field in bits 48..=59 and a kind in bits 60..=63, which
 //! docs/capability-model.md § Kind and rights pattern specifies for every
-//! endpoint that gates labels on its callers' badges. procmgr's main and crash
-//! endpoints, memmgr's, svcmgr's, logd's master log endpoint and vfsd's service
-//! endpoint mint and decode their badges through this module, and so does the
-//! stop kind every stop source serves; every other verb-gated endpoint still
-//! gates its labels on the verb bits of `VERB_BIT_MASK` (design intent for
-//! those; not yet implemented).
+//! endpoint that gates labels on its callers' badges. Every such endpoint
+//! mints and decodes its badges through this module.
 //!
 //! [`Badge`] reads any `u64` as the three fields and encodes them back;
 //! [`Kind`] and [`Rights`] hold a field's value within its width. A kind or a
@@ -24,7 +20,11 @@
 #[cfg(feature = "rustc-dep-of-std")]
 use core::prelude::rust_2024::*;
 
-use crate::{log_labels, memmgr_labels, procmgr_labels, stop_labels, svcmgr_labels, vfsd_labels};
+use crate::{
+    acpid_labels, blk_labels, crashd_labels, devmgr_labels, fb_labels, input_labels, log_labels,
+    memmgr_labels, procmgr_labels, pwrmgr_labels, rtc_labels, serial_labels, sessiond_labels,
+    stop_labels, svcmgr_labels, swapd_labels, vfsd_labels,
+};
 
 /// Width of a badge's identity field, in bits: bits 0..=47.
 pub const IDENTITY_BITS: u32 = 48;
@@ -37,9 +37,6 @@ pub const KIND_BITS: u32 = 4;
 
 /// Mask of the identity field, which holds the low [`IDENTITY_BITS`] bits.
 pub const IDENTITY_MASK: u64 = (1u64 << IDENTITY_BITS) - 1;
-// A badge with a bit of `VERB_BIT_MASK` set has a kind or a right, so a badge
-// that is an identity alone carries no verb bit.
-const _: () = assert!(IDENTITY_MASK & crate::VERB_BIT_MASK == 0);
 
 /// Mask of a rights value: [`RIGHTS_BITS`] bits.
 const RIGHTS_MASK: u16 = (1u16 << RIGHTS_BITS) - 1;
@@ -302,12 +299,12 @@ const fn counted<const CODE: u8, const RIGHTS: u32>() -> KindRights
 }
 
 /// The kinds the table in docs/capability-model.md § Kind and rights pattern
-/// specifies for every verb-gated endpoint (design intent), a row per row of
-/// the table, in its order. Each row
-/// stands for the table's counts: kind 0 first and the others in the table's
-/// order, each defining as many rights as the table counts for it. The kinds
-/// of an endpoint that has moved to the layout are its own kind and rights
-/// constants; a kind it does not yet define is counted.
+/// specifies for every verb-gated endpoint, a row per row of the table, in its
+/// order, and one per endpoint of a row that names several. Each row stands
+/// for the table's counts: kind 0 first and the others in the table's order,
+/// each defining as many rights as the table counts for it. A kind an endpoint
+/// defines is its own kind and rights constants; a kind it does not yet define
+/// is counted.
 const ENDPOINT_KINDS: &[&[KindRights]] = &[
     // procmgr's main endpoint: the client, the process handle and the release
     // token, then, counted, the launcher handle, the job-control handle, the
@@ -375,10 +372,13 @@ const ENDPOINT_KINDS: &[&[KindRights]] = &[
             rights: Rights::NONE,
         },
     ],
-    // sessiond's endpoint, a stop source: the client, its operator right
-    // counted (#2116 names it), and the stop kind.
+    // sessiond's endpoint, a stop source: the client, with its operator right,
+    // and the stop kind.
     &[
-        counted::<0, 1>(),
+        KindRights {
+            kind: Kind::CLIENT,
+            rights: sessiond_labels::CLIENT_RIGHTS,
+        },
         KindRights {
             kind: stop_labels::STOP_AUTHORITY,
             rights: Rights::NONE,
@@ -419,15 +419,68 @@ const ENDPOINT_KINDS: &[&[KindRights]] = &[
         },
     ],
     // devmgr's registry: the client, the class badge and the device badge.
-    &[counted::<0, 6>(), counted::<1, 2>(), counted::<2, 0>()],
+    &[
+        KindRights {
+            kind: Kind::CLIENT,
+            rights: devmgr_labels::CLIENT_RIGHTS,
+        },
+        KindRights {
+            kind: devmgr_labels::CLASS,
+            rights: devmgr_labels::CLASS_RIGHTS,
+        },
+        KindRights {
+            kind: devmgr_labels::DEVICE,
+            rights: Rights::NONE,
+        },
+    ],
     // virtio-blk, and svctest's ramdisk: the client (a partition or the whole
     // disk) and the region.
-    &[counted::<0, 1>(), counted::<1, 0>()],
+    &[
+        KindRights {
+            kind: Kind::CLIENT,
+            rights: blk_labels::CLIENT_RIGHTS,
+        },
+        KindRights {
+            kind: blk_labels::REGION,
+            rights: Rights::NONE,
+        },
+    ],
     // The single-right endpoints: pwrmgr, acpid, crashd, the framebuffer,
-    // input, rtc and the hardware RNG.
-    &[counted::<0, 1>()],
+    // input, rtc and swapd, a row each; the hardware RNG's row is asserted in
+    // `shared/hwrng-protocol`, which this crate cannot depend on.
+    &[KindRights {
+        kind: Kind::CLIENT,
+        rights: pwrmgr_labels::CLIENT_RIGHTS,
+    }],
+    &[KindRights {
+        kind: Kind::CLIENT,
+        rights: acpid_labels::CLIENT_RIGHTS,
+    }],
+    &[KindRights {
+        kind: Kind::CLIENT,
+        rights: crashd_labels::CLIENT_RIGHTS,
+    }],
+    &[KindRights {
+        kind: Kind::CLIENT,
+        rights: fb_labels::CLIENT_RIGHTS,
+    }],
+    &[KindRights {
+        kind: Kind::CLIENT,
+        rights: input_labels::CLIENT_RIGHTS,
+    }],
+    &[KindRights {
+        kind: Kind::CLIENT,
+        rights: rtc_labels::CLIENT_RIGHTS,
+    }],
+    &[KindRights {
+        kind: Kind::CLIENT,
+        rights: swapd_labels::CLIENT_RIGHTS,
+    }],
     // serial.
-    &[counted::<0, 2>()],
+    &[KindRights {
+        kind: Kind::CLIENT,
+        rights: serial_labels::CLIENT_RIGHTS,
+    }],
 ];
 
 /// Whether every row of `endpoints` holds ([`kinds_hold`]).
@@ -578,5 +631,14 @@ mod proofs
     fn every_word_keeps_its_identity_bits_alone()
     {
         property::badge_identity_bits_hold(kani::any(), kani::any(), kani::any());
+    }
+
+    /// Each gate of a client-kind endpoint serves each label on a client
+    /// badge with its right alone, and adding a right never refuses a label.
+    /// Loops only over the fixed label tables.
+    #[kani::proof]
+    fn the_client_gates_serve_by_kind_and_additive_rights()
+    {
+        property::client_gates_hold(kani::any(), kani::any(), kani::any());
     }
 }

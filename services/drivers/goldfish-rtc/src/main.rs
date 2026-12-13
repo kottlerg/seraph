@@ -95,19 +95,16 @@ fn handle_request(msg: &IpcMessage, base_va: u64, out: &mut Reply)
 {
     let reply = match msg.label
     {
+        rtc_labels::RTC_GET_EPOCH_TIME if !rtc_labels::served_on(msg.label, msg.badge) =>
+        {
+            IpcMessage::new(rtc_errors::UNAUTHORIZED)
+        }
         rtc_labels::RTC_GET_EPOCH_TIME =>
         {
-            if msg.badge & rtc_labels::READ_AUTHORITY == 0
-            {
-                IpcMessage::new(rtc_errors::UNAUTHORIZED)
-            }
-            else
-            {
-                let ns = read_epoch_ns(base_va);
-                IpcMessage::builder(rtc_errors::SUCCESS)
-                    .word(0, ns / 1000)
-                    .build()
-            }
+            let ns = read_epoch_ns(base_va);
+            IpcMessage::builder(rtc_errors::SUCCESS)
+                .word(0, ns / 1000)
+                .build()
         }
         _ => IpcMessage::new(rtc_errors::UNKNOWN_OPCODE),
     };

@@ -32,6 +32,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use ipc::serve::{Reply, next_request};
+use ipc::swapd_labels::{REDIRECT_BADGE, redirect_admitted};
 use ipc::{IpcMessage, blk_labels, memmgr_errors, memmgr_labels, vfsd_errors, vfsd_labels};
 use layout::{AfterTake, Extent, FaultReply, Geometry, Transfer};
 use std::os::seraph::thread::BuilderExt;
@@ -41,12 +42,6 @@ use syscall_abi::{
 
 /// Pages of a buffer: a slot, the most bytes a chunk on disk takes.
 const BUF_PAGES: u64 = memmgr_labels::DEMAND_CHUNK_BYTES / syscall_abi::PAGE_SIZE;
-
-/// The badge of the SEND swapd registers with memmgr, which memmgr's redirect
-/// of a fault names, so the fault arrives with it. svcmgr's published SEND on
-/// the endpoint carries another badge, and swapd serves no message without
-/// this one.
-const REDIRECT_BADGE: u64 = 1;
 
 /// The bits memmgr sends on the want Notification.
 const WANT_BITS: u64 = 1;
@@ -480,7 +475,7 @@ fn serve_faults(swap: &Swap, recv: u64, mut buf: Buffer, ipc_buf: *mut u64) -> !
                 continue;
             }
         };
-        let reply = if msg.label == FAULT_LABEL && msg.badge == REDIRECT_BADGE
+        let reply = if msg.label == FAULT_LABEL && redirect_admitted(msg.badge)
         {
             restore(swap, msg.word(FAULT_REDIRECT_WORD), &mut buf)
         }

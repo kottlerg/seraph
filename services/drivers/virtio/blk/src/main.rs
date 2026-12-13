@@ -614,8 +614,8 @@ pub struct BlkRuntime<'a>
     /// kept so `handle_register_partition` can `cap_derive_badge` per-
     /// partition badged caps from it. The kernel rejects re-badging
     /// of a badged source, so partition cap derivation must happen
-    /// here (server-side) and not at the caller (which holds a
-    /// MOUNT_AUTHORITY-badged cap).
+    /// here (server-side) and not at the caller (which holds a cap badged
+    /// with `MOUNT_AUTHORITY`).
     pub service_ep: u64,
     /// The device's DMA capability, through which each registered region is
     /// mapped for the device for its registration.
@@ -911,12 +911,13 @@ fn quiesce_device(rt: &mut BlkRuntime)
 /// Returns a [`blk_errors`] code on rejection.
 ///
 /// Badge semantics:
-/// * Badge bit [`MOUNT_AUTHORITY`] set → whole-disk read; bounded only
-///   by device capacity. Held by callers (currently just vfsd) that
-///   need to walk the partition table before partitioning is complete.
-/// * Badge with [`MOUNT_AUTHORITY`] clear and non-zero low bits →
-///   partition-identity badge issued by [`handle_register_partition`];
-///   bounded by the registered partition, and refused once retired.
+/// * A client badge carrying [`MOUNT_AUTHORITY`] → whole-disk read;
+///   bounded only by device capacity. Held by callers (currently just
+///   vfsd) that need to walk the partition table before partitioning is
+///   complete.
+/// * A partition badge (`blk_labels::partition_badge`) issued by
+///   [`handle_register_partition`]; bounded by the registered partition,
+///   and refused once retired.
 /// * `badge == 0` → un-badged caller; rejected. Every consumer of
 ///   this endpoint holds a badged cap.
 fn resolve_lba(badge: u64, lba: u64, rt: &BlkRuntime) -> Result<u64, u64>
@@ -943,8 +944,9 @@ fn resolve_lba(badge: u64, lba: u64, rt: &BlkRuntime) -> Result<u64, u64>
 
 /// Handle a `REGISTER_PARTITION` request.
 ///
-/// Authority: caller's badge must have [`MOUNT_AUTHORITY`] set. Un-
-/// badged callers and partition-badged callers are rejected — the
+/// Authority: caller's badge must be a client badge carrying
+/// [`MOUNT_AUTHORITY`] (`blk_labels::is_whole_disk`). Un-badged callers and
+/// partition-badged callers are rejected — the
 /// latter is already partition-scoped and has no authority to create
 /// additional scopes.
 ///
@@ -965,7 +967,7 @@ fn handle_register_partition(msg: &IpcMessage, rt: &mut BlkRuntime, out: &mut Re
         out.set_status(ipc::blk_errors::REGISTER_REJECTED);
     };
 
-    if msg.badge & ipc::blk_labels::MOUNT_AUTHORITY == 0
+    if !ipc::blk_labels::is_whole_disk(msg.badge)
     {
         reject(out);
         return;

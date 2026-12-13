@@ -8,8 +8,8 @@
 //! A hardware-RNG driver declares the `hwrng` class and serves this protocol
 //! on its service endpoint; a consumer reaches each driver of the class
 //! through `devmgr_labels::QUERY_DEVICE` on its `devmgr.class.hwrng` class
-//! SEND, which devmgr answers with a SEND stamped with the class file's verb
-//! bits (docs/driver-binding.md § Device Classes). The protocol is one label,
+//! SEND, which devmgr answers with a SEND badged with the rights the class file
+//! grants (docs/driver-binding.md § Device Classes). The protocol is one label,
 //! [`READ`]: the consumer asks for up to `n` bytes, and the driver answers
 //! with at most `n` bytes the device produced, never more than
 //! [`MAX_READ_BYTES`], the bytes one reply's data words carry beside the count.
@@ -20,6 +20,7 @@
 
 #![cfg_attr(not(test), no_std)]
 
+use ipc::badge::{Badge, Kind, KindRights, Rights, kinds_hold};
 use syscall_abi::MSG_DATA_WORDS_MAX;
 
 #[cfg(any(test, kani, fuzzing))]
@@ -31,7 +32,7 @@ pub mod property;
 /// on any breaking change (a label added, removed, or repurposed, or a
 /// payload shape changed), per docs/conventions.md § ABI / wire-protocol
 /// versions.
-pub const HWRNG_LABELS_VERSION: u32 = 1;
+pub const HWRNG_LABELS_VERSION: u32 = 2;
 
 /// Read random bytes from the device.
 ///
@@ -49,11 +50,29 @@ pub const HWRNG_LABELS_VERSION: u32 = 1;
 /// again later.
 pub const READ: u64 = 1;
 
-/// Verb bit in the badge of a SEND on a driver of the class, gating
-/// [`READ`]: devmgr stamps it on the SEND a `QUERY_DEVICE` through the
-/// `hwrng` class SEND returns, from the class file's verb mask. Shares the
-/// `1 << 63` position of the other classes' first verb bit.
-pub const READ_AUTHORITY: u64 = 1u64 << 63;
+/// Right of a client badge on a driver of the class, right 0 of kind 0
+/// (docs/capability-model.md § Kind and rights pattern), gating [`READ`]:
+/// devmgr mints it on the SEND a `QUERY_DEVICE` through the `hwrng` class
+/// SEND returns, as the class file grants.
+pub const READ_AUTHORITY: Rights = Rights::bit::<0>();
+
+/// Every right a client badge on a driver of the class may carry:
+/// [`READ_AUTHORITY`].
+pub const CLIENT_RIGHTS: Rights = READ_AUTHORITY;
+
+// The class's endpoint defines the client kind alone, with its rights.
+const _: () = assert!(kinds_hold(&[KindRights {
+    kind: Kind::CLIENT,
+    rights: CLIENT_RIGHTS,
+}]));
+
+/// Whether a driver of the class serves `label` on `badge`: [`READ`] on a
+/// client badge carrying [`READ_AUTHORITY`]; no other label.
+#[must_use]
+pub const fn served_on(label: u64, badge: u64) -> bool
+{
+    label == READ && Badge::from_raw(badge).grants(Kind::CLIENT, READ_AUTHORITY)
+}
 
 /// Most bytes one [`READ`] reply carries: every data word of a message but
 /// the count word, eight bytes each.

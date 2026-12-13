@@ -6,11 +6,11 @@
 //! Host-testable logic of the `VirtIO` input driver.
 //!
 //! The driver binary (`main.rs`) owns the device, the event virtqueue, and
-//! the IPC loop. This library holds the service endpoint's verb-bit gate:
-//! [`input_labels::INPUT_READ_EVENTS`] is gated on
-//! [`input_labels::READ_AUTHORITY`] in the caller's badge (see
-//! `docs/capability-model.md` on verb bits), so a holder of a SEND without
-//! the bit cannot read keystrokes; and the judgement of an eventq
+//! the IPC loop. This library holds the service endpoint's gate:
+//! [`input_labels::INPUT_READ_EVENTS`] is served on a client badge carrying
+//! [`input_labels::READ_AUTHORITY`] ([`input_labels::served_on`];
+//! docs/capability-model.md § Kind and rights pattern), so a holder of a
+//! SEND without the right cannot read keystrokes; and the judgement of an eventq
 //! completion's length ([`is_whole_event`]).
 
 use ipc::input_labels;
@@ -19,7 +19,7 @@ use ipc::input_labels;
 /// served.
 ///
 /// Returns `false` when `label` is [`input_labels::INPUT_READ_EVENTS`] and
-/// `badge` lacks [`input_labels::READ_AUTHORITY`]; the driver then replies
+/// `badge` is no client badge carrying [`input_labels::READ_AUTHORITY`]; the driver then replies
 /// `input_errors::UNAUTHORIZED` as soon as it reaches the request, without
 /// waiting for input, though the request still waits behind any authorized
 /// read already blocked. Returns `true` for every
@@ -28,7 +28,7 @@ use ipc::input_labels;
 #[must_use]
 pub fn authorized(label: u64, badge: u64) -> bool
 {
-    label != input_labels::INPUT_READ_EVENTS || badge & input_labels::READ_AUTHORITY != 0
+    label != input_labels::INPUT_READ_EVENTS || input_labels::served_on(label, badge)
 }
 
 /// Bytes of one virtio-input event (`VirtIO` 1.2 §5.8.6.2: `type` and `code`,
@@ -52,14 +52,26 @@ mod tests
 {
     use super::*;
 
+    // Defect caught: a read served on a badge without the read right or on
+    // another kind.
     #[test]
     fn read_events_is_refused_without_read_authority()
     {
-        // A badge carrying some other bit is no substitute for the verb bit.
+        use ipc::badge::{Badge, Kind, Rights};
         let label = input_labels::INPUT_READ_EVENTS;
+        let holder = Badge::new(Kind::CLIENT, input_labels::READ_AUTHORITY, 0)
+            .unwrap()
+            .raw();
+        let other_right = Badge::new(Kind::CLIENT, Rights::bit::<1>(), 0)
+            .unwrap()
+            .raw();
+        let other_kind = Badge::new(Kind::new::<1>(), input_labels::READ_AUTHORITY, 0)
+            .unwrap()
+            .raw();
         assert!(!authorized(label, 0));
-        assert!(!authorized(label, 1u64 << 62));
-        assert!(authorized(label, input_labels::READ_AUTHORITY));
+        assert!(!authorized(label, other_right));
+        assert!(!authorized(label, other_kind));
+        assert!(authorized(label, holder));
     }
 
     #[test]

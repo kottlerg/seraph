@@ -30,9 +30,9 @@
 //! [`published_names::VFSD_SESSIONS`](crate::published_names::VFSD_SESSIONS) and
 //! [`published_names::LOGD_SESSIONS`](crate::published_names::LOGD_SESSIONS), and
 //! each provider name whose badge has a bit from 48 to 63 set (a kind or a
-//! right) or whose entry carries `:grant` (today the `:auth` and `:grant`
-//! entries `pwrmgr.shutdown`, `acpid.power`, `swapd.restore`,
-//! `sessiond.operator` and `crashd.core`) resolve only through a recipe's
+//! right) or whose entry carries `:grant` (today the entries carrying a right,
+//! `pwrmgr.shutdown`, `acpid.power`, `swapd.restore`, `sessiond.operator`
+//! and `crashd.core`) resolve only through a recipe's
 //! `seed = ...` line, and `QUERY_ENDPOINT` answers them `UNKNOWN_NAME`. A
 //! client-kind entry with no rights, such as `stopsrc.ctl:client` in an svctest
 //! image, is public. A name resolves to a SEND
@@ -42,7 +42,7 @@
 //! [`published_names::LOGD_QUERY`](crate::published_names::LOGD_QUERY) and
 //! [`published_names::LOGD_FOLLOW`](crate::published_names::LOGD_FOLLOW), whose seeds move
 //! a subscription's signal to logd,
-//! and `sessiond.operator` and `crashd.core` (`:grant` entries), whose seeds move
+//! and `sessiond.operator` and `crashd.core` (entries with `:grant`), whose seeds move
 //! caps to sessiond and crashd;
 //! `QUERY_ENDPOINT` never yields `GRANT`.
 //! [`published_names::VFSD_DENY`](crate::published_names::VFSD_DENY) carries no authority but is seed-only
@@ -51,6 +51,7 @@
 //! `GRANT`. `svcmgr`, `timed`, any name published through
 //! [`svcmgr_labels::PUBLISH_ENDPOINT`](crate::svcmgr_labels::PUBLISH_ENDPOINT), and
 //! `pwrmgr.deny` and `acpid.deny`, which only an svctest image or a test
+//! image publishes, and `sessiond.deny`, which only an svctest or ubench
 //! image publishes, are public
 //! (services/svcmgr/docs/ipc-interface.md § Label 4).
 
@@ -59,16 +60,15 @@
 /// it are opaque to consumers.
 pub const ROOTFS_ROOT: &[u8] = b"rootfs.root";
 
-/// `pwrmgr_labels::SHUTDOWN_AUTHORITY`-badged SEND on pwrmgr's
-/// service endpoint. Seed-only: consumers needing power-off authority
+/// SEND on pwrmgr's service endpoint with a client badge carrying
+/// `pwrmgr_labels::SHUTDOWN_AUTHORITY`. Seed-only: consumers needing power-off authority
 /// seed this name and call [`pwrmgr_labels::SHUTDOWN`] /
 /// [`pwrmgr_labels::REBOOT`] through the returned cap.
 pub const PWRMGR_SHUTDOWN: &[u8] = b"pwrmgr.shutdown";
 
-/// No-authority SEND on pwrmgr's service endpoint, badgeised
-/// with a non-`SHUTDOWN_AUTHORITY` sentinel. Used by negative
-/// tests (e.g. svctest's `pwrmgr_cap_deny`) that need a cap
-/// pointing at pwrmgr without the shutdown bit to verify the
+/// No-authority SEND on pwrmgr's service endpoint: a client badge with no
+/// right. Used by negative tests (e.g. svctest's `pwrmgr_cap_deny`) that
+/// need a cap pointing at pwrmgr without the shutdown right to verify the
 /// authority gate rejects it.
 pub const PWRMGR_DENY: &[u8] = b"pwrmgr.deny";
 
@@ -77,41 +77,41 @@ pub const PWRMGR_DENY: &[u8] = b"pwrmgr.deny";
 /// `service_registry_cap` (today: crasher's `seed = svcmgr`).
 pub const SVCMGR: &[u8] = b"svcmgr";
 
-/// `REGISTRY_QUERY_AUTHORITY`-badged SEND on devmgr's registry
-/// endpoint: the `QUERY_ACPI_TABLE` surface, which reaches no device
+/// SEND on devmgr's registry endpoint with a client badge carrying
+/// `REGISTRY_QUERY_AUTHORITY`: the `QUERY_ACPI_TABLE` surface, which reaches no device
 /// driver (a driver is reached through its class's
 /// [`DEVMGR_CLASS_PREFIX`] publication). svcmgr publishes it seed-only,
 /// post-handover, from the devmgr-registry source cap init endows it
-/// with; the `REGISTRY_QUERY_AUTHORITY` badge bit is preserved through
-/// svcmgr's plain `cap_derive` in `registry_lookup_derived`.
+/// with; the badge is preserved through svcmgr's plain `cap_derive` in
+/// `registry_lookup_derived`.
 pub const DEVMGR_REGISTRY: &[u8] = b"devmgr.registry";
 
 /// Prefix of the names svcmgr publishes devmgr's class SENDs under:
 /// `devmgr.class.<stem>`, one for each class file of
 /// `/system/config/devmgr/classes/`, each the SEND
-/// `devmgr_labels::MINT_CLASS_SEND` returns for the class with the verb
-/// mask its file sets. Seed-only: a service reaches a class's drivers
+/// `devmgr_labels::MINT_CLASS_SEND` returns for the class with the rights
+/// its file grants. Seed-only: a service reaches a class's drivers
 /// only when its definition seeds the class's name, or, for logd, when
 /// svcmgr fills its bootstrap slots from them.
 pub const DEVMGR_CLASS_PREFIX: &[u8] = b"devmgr.class.";
 
-/// SEND on devmgr's registry endpoint badged
-/// `REGISTRY_QUERY_AUTHORITY | SHUTDOWN_DEVICE_AUTHORITY`: the
+/// SEND on devmgr's registry endpoint with a client badge carrying
+/// `REGISTRY_QUERY_AUTHORITY` and `SHUTDOWN_DEVICE_AUTHORITY`: the
 /// `devmgr.registry` surface plus `QUERY_SHUTDOWN_DEVICE`. Seed-only and
 /// seeded only by pwrmgr, which acquires the RISC-V SBI shutdown
 /// authority through it.
 pub const DEVMGR_SHUTDOWN: &[u8] = b"devmgr.shutdown";
 
-/// SEND on devmgr's registry endpoint badged
-/// `REGISTRY_QUERY_AUTHORITY | BIND_AUTHORITY`: the `devmgr.registry`
+/// SEND on devmgr's registry endpoint with a client badge carrying
+/// `REGISTRY_QUERY_AUTHORITY` and `BIND_AUTHORITY`: the `devmgr.registry`
 /// surface plus `devmgr_labels::BIND_DRIVERS`, which binds the drivers of
 /// a directory the caller names to the devices still unbound. Seed-only
 /// and seeded only by svctest, which binds the test fixtures of
 /// `/system/tests/drivers/` through it.
 pub const DEVMGR_BIND: &[u8] = b"devmgr.bind";
 
-/// SEND on devmgr's registry endpoint badged
-/// `REGISTRY_QUERY_AUTHORITY | ACPI_AUTHORITY`: the `devmgr.registry`
+/// SEND on devmgr's registry endpoint with a client badge carrying
+/// `REGISTRY_QUERY_AUTHORITY` and `ACPI_AUTHORITY`: the `devmgr.registry`
 /// surface plus the labels through which acpid acquires its register
 /// blocks, regions and configuration-space accesses, pushes its results,
 /// and posts the firmware's hotplug events, each of which has devmgr run
@@ -119,14 +119,14 @@ pub const DEVMGR_BIND: &[u8] = b"devmgr.bind";
 /// Seed-only and seeded only by acpid.
 pub const DEVMGR_ACPI: &[u8] = b"devmgr.acpi";
 
-/// `acpid_labels::POWER_AUTHORITY`-badged SEND on acpid's service
-/// endpoint: `acpid_labels::SLEEP`, `acpid_labels::QUERY_SLEEP`,
+/// SEND on acpid's service endpoint with a client badge carrying
+/// `acpid_labels::POWER_AUTHORITY`: `acpid_labels::SLEEP`, `acpid_labels::QUERY_SLEEP`,
 /// `acpid_labels::RESET` and `acpid_labels::WAIT_EVENT`. Seed-only and seeded
 /// only by pwrmgr.
 pub const ACPID_POWER: &[u8] = b"acpid.power";
 
-/// SEND on acpid's service endpoint badged with a sentinel that carries
-/// no verb bit, so acpid's gate refuses it: the public negative-test twin
+/// SEND on acpid's service endpoint with a client badge carrying no
+/// right, so acpid's gate refuses it: the public negative-test twin
 /// of [`ACPID_POWER`], which svctest resolves through `QUERY_ENDPOINT`.
 pub const ACPID_DENY: &[u8] = b"acpid.deny";
 
@@ -203,14 +203,20 @@ pub const LOGD_CONTROL: &[u8] = b"logd.control";
 /// (`services/logd/docs/ipc-interface.md` § Flush barrier).
 pub const LOGD_FLUSH: &[u8] = b"logd.flush";
 
-/// SEND on sessiond's service endpoint badged
+/// SEND on sessiond's service endpoint with a client badge carrying
 /// `sessiond_labels::OPERATOR_AUTHORITY`: the interface labels, through
 /// which an interface opens operator sessions
 /// (services/sessiond/docs/ipc-interface.md). Seed-only; seeded by the
 /// terminal, and by svctest, whose sessiond phases open sessions through it.
 pub const SESSIOND_OPERATOR: &[u8] = b"sessiond.operator";
 
-/// SEND|GRANT on crashd's live-core endpoint badged
+/// SEND on sessiond's service endpoint with a client badge carrying no
+/// right, so sessiond's gate refuses every operator label: the public
+/// negative-test twin of [`SESSIOND_OPERATOR`], published only by sessiond's
+/// svctest recipe, which svctest resolves through `QUERY_ENDPOINT`.
+pub const SESSIOND_DENY: &[u8] = b"sessiond.deny";
+
+/// SEND|GRANT on crashd's live-core endpoint with a client badge carrying
 /// `crashd_labels::LIVE_CORE_AUTHORITY`: the authority to ask crashd for an
 /// ELF core of a live process (services/crashd/docs/operation.md § Live
 /// Core), whose request moves the account the snapshot is charged to.

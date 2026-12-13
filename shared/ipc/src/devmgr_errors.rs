@@ -14,10 +14,10 @@ pub const SUCCESS: u64 = 0;
 /// argument was rejected (see `MINT_CLASS_SEND`, `QUERY_ACPI_TABLE`, and
 /// `QUERY_SHUTDOWN_DEVICE`).
 pub const INVALID_REQUEST: u64 = 1;
-/// Caller's badge lacks what the handler requires: an authority bit
-/// (e.g. `CLASS_AUTHORITY` for `MINT_CLASS_SEND`), or, for
-/// `QUERY_DEVICE`, `WATCH_CLASS`, `DECLINE_RESTART` and
-/// `QUERY_DEVICE_LOCATION`, a class slot
+/// Caller's badge lacks what the handler requires (`devmgr_labels::served_on`):
+/// a client badge's right (e.g. `CLASS_AUTHORITY` for `MINT_CLASS_SEND`), or,
+/// for `QUERY_DEVICE`, `WATCH_CLASS`, `DECLINE_RESTART` and
+/// `QUERY_DEVICE_LOCATION`, a class badge naming an interned class
 /// (`devmgr_labels::class_badge`).
 pub const UNAUTHORIZED: u64 = 2;
 /// Caller's compiled `DEVMGR_LABELS_VERSION`, carried in `data[0]` of

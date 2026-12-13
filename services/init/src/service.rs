@@ -1151,13 +1151,13 @@ pub struct VfsdSpawnCaps
 /// (`MOUNT_AUTHORITY`) caps on the block drivers. init asks devmgr for it
 /// with a `CLASS_AUTHORITY` SEND it derives from `registry_ep`, its own
 /// badge-0 registry source, and deletes that SEND, so vfsd holds the class
-/// SEND alone and no registry authority bit.
+/// SEND alone and no registry right.
 fn request_block_class(registry_ep: u64, ipc_buf: *mut u64) -> Option<u64>
 {
     let minter = syscall::cap_derive_badge(
         registry_ep,
         syscall::RIGHTS_EP_SEND,
-        ipc::devmgr_labels::CLASS_AUTHORITY,
+        ipc::devmgr_labels::authority_badge(ipc::devmgr_labels::CLASS_AUTHORITY),
     )
     .ok()?;
     // SAFETY: ipc_buf is the registered IPC buffer.

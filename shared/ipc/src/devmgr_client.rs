@@ -649,7 +649,7 @@ fn unwatched_outcome(
 
 /// Send [`devmgr_labels::MINT_CLASS_SEND`] on `registry`, a registry SEND
 /// carrying [`devmgr_labels::CLASS_AUTHORITY`], for the class named `class`
-/// with verb mask `verbs`, and return the class SEND.
+/// granting `rights` on its drivers' endpoints, and return the class SEND.
 ///
 /// # Safety
 /// `ipc_buf` must point to the calling thread's registered IPC buffer page.
@@ -666,7 +666,7 @@ fn unwatched_outcome(
 pub unsafe fn mint_class_send(
     registry: u64,
     class: &[u8],
-    verbs: u64,
+    rights: crate::badge::Rights,
     ipc_buf: *mut u64,
 ) -> Result<u64, ClassCallError>
 {
@@ -676,7 +676,7 @@ pub unsafe fn mint_class_send(
     }
     let request = IpcMessage::builder(devmgr_labels::MINT_CLASS_SEND)
         .word(0, u64::from(DEVMGR_LABELS_VERSION))
-        .word(1, verbs)
+        .word(1, u64::from(rights.raw()))
         .word(2, u64::try_from(class.len()).unwrap_or(u64::MAX))
         .bytes(3, class)
         .build();
@@ -1028,7 +1028,7 @@ mod tests
     {
         let msg = IpcMessage::builder(devmgr_labels::MINT_CLASS_SEND)
             .word(0, 17)
-            .word(1, 1 << 63)
+            .word(1, 3)
             .word(2, 11)
             .bytes(3, b"debug-port!")
             .build();

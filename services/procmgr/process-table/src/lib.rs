@@ -2091,9 +2091,7 @@ pub fn resync_exit_reason(
 /// (its procmgr, svcmgr-registry, and log SENDs), where a kind or a right
 /// would grant the child an authority its servers reserve to trusted
 /// minters, and is the identity of its process handle and release token,
-/// which carry their own kinds ([`request_badge`]). A badge with a bit of
-/// `ipc::VERB_BIT_MASK` set has a kind or a right, so none carries one of
-/// those bits either.
+/// which carry their own kinds ([`request_badge`]).
 ///
 /// Every case is reachable under random badge draws ([`draw_process_badge`]).
 #[must_use]
@@ -3202,9 +3200,8 @@ mod tests
     }
 
     // Defect caught: a process badge carrying a kind or a right, which
-    // would grant the child an authority on its procmgr or memmgr SEND, or
-    // a verb bit on its registry SEND (svcmgr's HANDOVER_AUTHORITY /
-    // PUBLISH_AUTHORITY among bits 58..=63).
+    // would grant the child an authority on its procmgr, memmgr or registry
+    // SEND.
     #[test]
     fn badge_is_rejected_past_the_identity_field()
     {

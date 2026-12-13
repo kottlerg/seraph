@@ -22,22 +22,48 @@ const SEPARATOR: u8 = b'.';
 #[must_use]
 pub fn is_prefix(prefix: &[u8]) -> bool
 {
-    prefix.len() <= PREFIX_MAX
-        && (prefix.is_empty() || prefix.split(|&byte| byte == SEPARATOR).all(is_component))
+    let mut field = [0u8; PREFIX_MAX];
+    let Some(head) = field.get_mut(..prefix.len())
+    else
+    {
+        return false;
+    };
+    head.copy_from_slice(prefix);
+    is_prefix_field(prefix.len(), &field)
 }
 
-/// Whether `component` is one component of an identifier: one or more of
-/// the bytes `a` to `z`, `0` to `9` and `-`, neither beginning nor ending
-/// with `-`.
-fn is_component(component: &[u8]) -> bool
+/// Whether `field` holds a prefix of `len` bytes, as a version-3
+/// certificate's prefix field does: `len` at most [`PREFIX_MAX`], the first
+/// `len` bytes in the prefix form ([`is_prefix`]) and every byte after them
+/// NUL.
+///
+/// Each byte is judged at its own offset with its neighbours, in one pass of
+/// the whole field that judges every byte: a `.` has a byte of a component
+/// on each side, so no component is empty, and a `-` has one on each side
+/// too, so none begins or ends with it. The pass does not stop at the first
+/// byte that breaks the form, so a proof's symbolic execution follows one
+/// path through the field rather than one for each byte it could stop at.
+#[must_use]
+pub fn is_prefix_field(len: usize, field: &[u8; PREFIX_MAX]) -> bool
 {
-    let ends = matches!(
-        (component.first(), component.last()),
-        (Some(&first), Some(&last)) if first != b'-' && last != b'-'
-    );
-    ends && component
-        .iter()
-        .all(|&byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    let in_component = |at: usize| at < len && field.get(at).is_some_and(|&byte| byte != SEPARATOR);
+    let mut held = len <= PREFIX_MAX;
+    for (at, &byte) in field.iter().enumerate()
+    {
+        held &= if at < len
+        {
+            let joined = at.checked_sub(1).is_some_and(in_component)
+                && at.checked_add(1).is_some_and(in_component);
+            byte.is_ascii_lowercase()
+                || byte.is_ascii_digit()
+                || ((byte == b'-' || byte == SEPARATOR) && joined)
+        }
+        else
+        {
+            byte == 0
+        };
+    }
+    held
 }
 
 /// Whether `name` lies under `prefix`: an identifier or a group under a
@@ -181,7 +207,7 @@ mod proofs
     /// Every input of at most 65 bytes is judged a prefix exactly when its
     /// reading takes it: 65 bytes hold the longest prefix and one byte past
     /// it, and each rule of the form is a rule of one byte and its
-    /// neighbours, reached within them. Loops: the split and the scan, one
+    /// neighbours, reached within them. Loops: the check and the reading, one
     /// pass of at most 65 bytes each.
     #[kani::proof]
     #[kani::unwind(67)]

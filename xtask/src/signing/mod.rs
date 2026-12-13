@@ -23,7 +23,10 @@
 //!   use; an external signer in place of the key.
 //! - [`store`]: the trust store, from the identity's anchors and a deployer's
 //!   store.
+//! - [`chain`]: keys and certificate chains no build holds, which the
+//!   `signing` test case signs objects with.
 
+pub mod chain;
 mod identity;
 pub mod request;
 mod store;
@@ -348,6 +351,25 @@ impl Signer
         store::with_scoped_anchors(&self.store, &pairs)
     }
 
+    /// The build's trust store with the anchors of the store `anchors` added
+    /// as they are, and the key ids of `revoked` among its revoked ones: a
+    /// store a test builds a bootloader under to have it verify and refuse
+    /// records of keys the build does not hold ([`chain`]).
+    ///
+    /// # Errors
+    ///
+    /// When a store does not parse; when the build's store holds an anchor of
+    /// a key `anchors` holds; when the result does not encode.
+    pub fn store_adding(&self, anchors: &[u8], revoked: &[KeyId]) -> Result<Vec<u8>>
+    {
+        let mut store = store::with_scoped_anchors(&self.store, &[(anchors, RoleSet::ALL)])?;
+        for id in revoked
+        {
+            store = store::with_revoked(&store, *id)?;
+        }
+        Ok(store)
+    }
+
     /// The build's trust store with its floor set to `security_floor`: under
     /// a higher floor, a store that refuses every record [`Self::sign`] makes
     /// (`RecordFailure::SecurityFloor`), as a later build's would.
@@ -404,38 +426,20 @@ impl Signer
                 "signing {name}: the name is not in the canonical form of docs/signing.md § Signed Attributes"
             );
         }
-        let body = body_of(object)?;
-        let refused = |e| err!("signing {name}: {e:?}");
-        let attrs = Attributes {
-            body_len: u64::try_from(body.len()).context("an object longer than u64")?,
-            security_version,
-            roles,
-            arch: self.arch,
-            body_hash: crypto::sha512(body),
-            name: name.as_bytes(),
-        };
-        let mut signed = vec![0u8; attrs.encoded_len().map_err(refused)?];
-        attrs.encode(&mut signed).map_err(refused)?;
-        let signature = self.identity.sign(&signed)?;
-        let record = RecordSpec {
-            signer_key_id: self.key_id(),
-            attrs,
-            certificates: self
-                .identity
+        let out = sign_body(
+            body_of(object)?,
+            Claims {
+                roles,
+                name,
+                arch: self.arch,
+                security_version,
+            },
+            self.key_id(),
+            self.identity
                 .certificate()
                 .map_or(&[][..], |certificate| &certificate[..]),
-            signature: &signature,
-        };
-        let trailer = objsig::trailer_len(&[record]).map_err(refused)?;
-        let mut out = body.to_vec();
-        out.resize(
-            body.len()
-                .checked_add(trailer)
-                .context("a signed object longer than usize")?,
-            0,
-        );
-        let (_, tail) = out.split_at_mut(body.len());
-        objsig::encode_trailer(body, &[record], tail).map_err(refused)?;
+            &|signed| self.identity.sign(signed),
+        )?;
         self.check(&out, roles, name)?;
         Ok(out)
     }
@@ -482,6 +486,64 @@ impl Signer
         fs::write(path, &signed).with_context(|| format!("writing {}", path.display()))?;
         Ok(true)
     }
+}
+
+/// What a record's signed attributes say of the object beside its body.
+#[derive(Clone, Copy)]
+struct Claims<'a>
+{
+    roles: RoleSet,
+    name: &'a str,
+    arch: objsig::Arch,
+    security_version: u32,
+}
+
+/// `body` followed by a trailer of one record of the key `signer_key_id`:
+/// the attributes of `body` and `claims`, their signature by `sign`, and
+/// `certificates`, the encoded certificates of the key's chain in chain
+/// order (docs/signing.md § Record). Nothing is verified.
+///
+/// # Errors
+///
+/// When the attributes or the trailer do not encode, or `sign` fails.
+fn sign_body(
+    body: &[u8],
+    claims: Claims<'_>,
+    signer_key_id: KeyId,
+    certificates: &[u8],
+    sign: &dyn Fn(&[u8]) -> Result<Box<objsig::Signature>>,
+) -> Result<Vec<u8>>
+{
+    let name = claims.name;
+    let refused = |e| err!("signing {name}: {e:?}");
+    let attrs = Attributes {
+        body_len: u64::try_from(body.len()).context("an object longer than u64")?,
+        security_version: claims.security_version,
+        roles: claims.roles,
+        arch: claims.arch,
+        body_hash: crypto::sha512(body),
+        name: name.as_bytes(),
+    };
+    let mut message = vec![0u8; attrs.encoded_len().map_err(refused)?];
+    attrs.encode(&mut message).map_err(refused)?;
+    let signature = sign(&message)?;
+    let record = RecordSpec {
+        signer_key_id,
+        attrs,
+        certificates,
+        signature: &signature,
+    };
+    let trailer = objsig::trailer_len(&[record]).map_err(refused)?;
+    let mut out = body.to_vec();
+    out.resize(
+        body.len()
+            .checked_add(trailer)
+            .context("a signed object longer than usize")?,
+        0,
+    );
+    let (_, tail) = out.split_at_mut(body.len());
+    objsig::encode_trailer(body, &[record], tail).map_err(refused)?;
+    Ok(out)
 }
 
 /// The roles of [`Role::ALL`] the store `store` does not trust the key `key`

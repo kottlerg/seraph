@@ -6,7 +6,7 @@
 //! Signature refusal test: each verifier of docs/signing.md refuses an object
 //! that does not verify, and the boot reports the refusal it is owed.
 //!
-//! The case boots the current sysroot ten times, each from disk images
+//! The case boots the current sysroot eleven times, each from disk images
 //! that carry objects no build makes, written in place of the sysroot's
 //! through [`crate::disk::create_disk_image_substituting`]:
 //!
@@ -77,6 +77,20 @@
 //!   that it read no recipe and configured no class, devmgr that it read no
 //!   driver of the directory, and svcmgr reports every service init
 //!   registered as one without a definition.
+//! - `chain`: a bootloader built under the build's store with a root added
+//!   that may certify, of two intermediates it certifies one revoked
+//!   ([`crate::signing::chain`]). The kernel and `/programs/terminal` carry
+//!   one record alone, of a key the root certifies through the other
+//!   intermediate, a chain of a version-3 and a version-2 certificate, which
+//!   the bootloader and procmgr accept, and the boot reaches the terminal's
+//!   READY line. procmgr refuses `/services/timed` signed through the revoked
+//!   intermediate (`Failed(Revoked)`), `/services/pwrmgr` signed by the root
+//!   with no certificate (`Failed(SignerCertifies)`), `/services/crashd`
+//!   signed by an intermediate under its own certificate
+//!   (`Parse(CertificateCertify)`), `/services/oomd` under a certificate
+//!   another key issued (`Failed(IssuerMismatch)`), and `/services/swapd`
+//!   under a certificate with an identifier prefix (`Failed(Prefix)`); svcmgr
+//!   reports each refused launch.
 //!
 //! Every boot packs the default-init harness's bundle, which the pack composes
 //! from the installed files; the substitutes are written in the images alone.
@@ -99,7 +113,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use objsig::{Role, RoleSet};
+use objsig::{Role, RoleSet, Usage, cert};
 
 use crate::arch::Arch;
 use crate::bundle::Harness;
@@ -113,6 +127,7 @@ use crate::qemu::{
     Firmware, GdbMode, InterruptRemapping, Iommu, QemuDisplay, QemuLaunchSpec, RiscvMmu, RiscvZkr,
     SecondDisk, X86Paging, X86ShadowStack, build_qemu_argv, validate_sysroot_for_launch,
 };
+use crate::signing::chain::{Grant, Key, replace_certificate};
 use crate::signing::{Config, Signer, os_random, prepend_records};
 use crate::util::{require_tool, step};
 
@@ -259,6 +274,20 @@ const RECIPE_UNINDEXED: &str = "swapd.svc";
 const RECIPE_REPLAYED: &str = "entropyd.svc";
 const RECIPE_REMOVED: &str = "removed.svc";
 const CLASS_TAMPERED: &str = "rtc.class";
+
+/// The services the `chain` case signs with a chain its bootloader's store
+/// refuses: through the revoked intermediate, by the root alone, by the
+/// intermediate under its own certificate, under a signing key's certificate
+/// another key issued, and under a signing key's certificate with an
+/// identifier prefix.
+const CHAIN_THROUGH_REVOKED: &str = "services/timed";
+const CHAIN_BY_ROOT: &str = "services/pwrmgr";
+const CHAIN_BY_INTERMEDIATE: &str = "services/crashd";
+const CHAIN_MISISSUED: &str = "services/oomd";
+const CHAIN_PREFIXED: &str = "services/swapd";
+
+/// The identifier prefix of the `chain` case's prefixed certificate.
+const CHAIN_PREFIX: &[u8] = b"org.example";
 
 /// One boot: the files its images carry in place of the sysroot's, the lines
 /// it owes, its deadline, and what it types at the bootloader's console.
@@ -409,6 +438,7 @@ fn prepare(ctx: &Context, args: &CaseArgs, dir: &Path) -> Result<Vec<Case>>
         configuration_case(ctx, dir, &signer, &scoped)?,
         policy_key_case(dir, &init_bundle, &scoped, &signer)?,
         index_case(ctx, dir)?,
+        chain_case(ctx, args, dir, &signer)?,
     ])
 }
 
@@ -642,6 +672,149 @@ fn revoked_case(ctx: &Context, args: &CaseArgs, dir: &Path, signer: &Signer) -> 
         timeout: BOOTLOADER_TIMEOUT,
         answer: None,
     })
+}
+
+/// The `chain` case: a bootloader built under the build's store with a
+/// chain root added, an anchor of every role that may certify, and one of the
+/// two intermediates it certifies revoked ([`Signer::store_adding`]). The
+/// kernel and [`EXTRA_RECORD`] each carry one record alone, of a signing key
+/// the root certifies through the other intermediate: a three-key chain of a
+/// version-3 and a version-2 certificate, which the bootloader and procmgr
+/// accept, and the boot reaches the terminal's READY line. procmgr refuses
+/// [`CHAIN_THROUGH_REVOKED`] (`Failed(Revoked)`), [`CHAIN_BY_ROOT`]
+/// (`Failed(SignerCertifies)`), [`CHAIN_BY_INTERMEDIATE`]
+/// (`Parse(CertificateCertify)`), [`CHAIN_MISISSUED`]
+/// (`Failed(IssuerMismatch)`) and [`CHAIN_PREFIXED`] (`Failed(Prefix)`), each
+/// signed in its installed roles under its install path, and svcmgr reports
+/// each refused launch.
+fn chain_case(ctx: &Context, args: &CaseArgs, dir: &Path, signer: &Signer) -> Result<Case>
+{
+    let arch = crate::signing::objsig_arch(args.arch);
+    let [root, intermediate, revoked, leaf, other]: [Key; 5] =
+        std::array::from_fn(|_| Key::drawn(&mut os_random));
+    let issuing = Grant::issuing(cert::Version::V3);
+    let signing = Grant::signing(cert::Version::V2);
+    let first = root.certify(&intermediate, issuing)?;
+    let chain = [first.clone(), intermediate.certify(&leaf, signing)?].concat();
+    let through_revoked = [
+        root.certify(&revoked, issuing)?,
+        revoked.certify(&leaf, signing)?,
+    ]
+    .concat();
+    let misissued = [first.clone(), other.certify(&leaf, signing)?].concat();
+    let prefixed = Grant {
+        prefix: CHAIN_PREFIX,
+        ..Grant::signing(cert::Version::V3)
+    };
+    let prefixed = [first.clone(), intermediate.certify(&leaf, prefixed)?].concat();
+    let anchors = root.anchor_store(
+        Usage {
+            roles: RoleSet::ALL,
+            certify: true,
+        },
+        "chain root",
+    )?;
+    let store = stage(
+        dir,
+        "trust-store.chain",
+        &signer.store_adding(&anchors, &[revoked.id()])?,
+    )?;
+    let resigned = |object: &[u8], name: &str, key: &Key, certificates: &[u8]| {
+        resign(object, name, key, certificates, arch)
+    };
+    step("signature test: building a bootloader under a store with a chain root");
+    let mut substitutes = bootloader_under(ctx, args, &store, &dir.join("boot.efi.chain"))?;
+    let kernel = resigned(&read_sysroot(ctx, KERNEL)?, "kernel", &leaf, &chain)?;
+    substitutes.push(sub(ESP_KERNEL, stage(dir, "kernel.chain", &kernel)?));
+    let terminal = resigned(
+        &read_sysroot(ctx, EXTRA_RECORD)?,
+        &install_name(EXTRA_RECORD),
+        &leaf,
+        &chain,
+    )?;
+    substitutes.push(sub(EXTRA_RECORD, stage(dir, "terminal.chain", &terminal)?));
+    let mut expect = Vec::new();
+    for (path, key, certificates, refusal) in [
+        (
+            CHAIN_THROUGH_REVOKED,
+            &leaf,
+            &through_revoked[..],
+            "Failed(Revoked)",
+        ),
+        (CHAIN_BY_ROOT, &root, &[][..], "Failed(SignerCertifies)"),
+        (
+            CHAIN_MISISSUED,
+            &leaf,
+            &misissued[..],
+            "Failed(IssuerMismatch)",
+        ),
+        (CHAIN_PREFIXED, &leaf, &prefixed[..], "Failed(Prefix)"),
+    ]
+    {
+        let name = install_name(path);
+        let object = resigned(&read_sysroot(ctx, path)?, &name, key, certificates)?;
+        let file = format!("{}.chain", path.rsplit('/').next().unwrap_or(path));
+        substitutes.push(sub(path, stage(dir, &file, &object)?));
+        expect.extend(refused_launch(&name, refusal));
+    }
+    // The encoder writes no record whose lone certificate holds CERTIFY, so
+    // the intermediate signs under a stand-in, its key certified without
+    // CERTIFY, and its own certificate then takes the stand-in's place.
+    let stand_in = root.certify(&intermediate, Grant::signing(cert::Version::V3))?;
+    let name = install_name(CHAIN_BY_INTERMEDIATE);
+    let object = read_sysroot(ctx, CHAIN_BY_INTERMEDIATE)?;
+    let by_intermediate = replace_certificate(
+        &resigned(&object, &name, &intermediate, &stand_in)?,
+        &stand_in,
+        &first,
+    )?;
+    let staged = stage(dir, "crashd.chain", &by_intermediate)?;
+    substitutes.push(sub(CHAIN_BY_INTERMEDIATE, staged));
+    expect.extend(refused_launch(&name, "Parse(CertificateCertify)"));
+    expect.push(TERMINAL_READY.to_owned());
+    Ok(Case {
+        name: "chain",
+        substitutes,
+        expect,
+        timeout: ROOTFS_TIMEOUT,
+        answer: None,
+    })
+}
+
+/// `object`'s body signed by `key` with `certificates`, in the roles of its
+/// first record, under `name` for `arch`.
+fn resign(
+    object: &[u8],
+    name: &str,
+    key: &Key,
+    certificates: &[u8],
+    arch: objsig::Arch,
+) -> Result<Vec<u8>>
+{
+    let roles = objsig::split(object)
+        .map_err(|e| err!("{name}: not a signed object ({e:?})"))?
+        .records()
+        .next()
+        .with_context(|| format!("{name} carries no record"))?
+        .attrs
+        .roles;
+    key.sign(
+        crate::signing::body_of(object)?,
+        certificates,
+        roles,
+        name,
+        arch,
+    )
+}
+
+/// The lines a boot logs when procmgr refuses `name`'s signature with
+/// `refusal` and svcmgr reports the refused launch.
+fn refused_launch(name: &str, refusal: &str) -> [String; 2]
+{
+    [
+        format!("signature verification refused: {name}: {refusal}"),
+        format!("create: {name:?} refused: its signature did not verify"),
+    ]
 }
 
 /// Build a bootloader embedding the trust store at `store` into `boot`, and

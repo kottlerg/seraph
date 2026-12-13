@@ -331,7 +331,7 @@ pub(crate) fn record_of_holds(parts: RecordParts<'_>) -> Result<Record<'_>, Pars
             .iter()
             .take_while(|raw| !raw.is_empty())
             .count();
-        for (link, raw) in links.iter_mut().zip(parts.certificates).take(count)
+        for (link, &raw) in links.iter_mut().zip(parts.certificates.iter()).take(count)
         {
             *link = Some(Certificate::parse(raw)?);
         }
@@ -624,7 +624,9 @@ fn certificate_refusal(bytes: &[u8]) -> Option<ParseError>
     {
         return Some(ParseError::CertificateDomain);
     };
-    if bytes.len() != len
+    // The length is compared with each version's constant, so a proof over
+    // bytes of one length reads them by that length alone.
+    if !matches!((len, bytes.len()), (5409, 5409) | (5474, 5474))
     {
         Some(ParseError::CertificateLength)
     }
@@ -636,7 +638,7 @@ fn certificate_refusal(bytes: &[u8]) -> Option<ParseError>
     {
         Some(ParseError::CertificateRange)
     }
-    else if len == 5474 && prefix_reading(bytes).is_none()
+    else if bytes.len() == 5474 && prefix_reading(bytes).is_none()
     {
         Some(ParseError::CertificatePrefix)
     }
@@ -647,39 +649,53 @@ fn certificate_refusal(bytes: &[u8]) -> Option<ParseError>
 }
 
 /// The prefix of a version-3 certificate, read at its offsets: `prefix_len`
-/// at 2,036 at most 64, the prefix in the 64 bytes at 2,037 and NUL bytes
-/// after it, and the prefix of the form `crate::prefix` defines: empty, or
-/// components of `a` to `z`, `0` to `9` and `-`, neither beginning nor
-/// ending with `-`, joined by single `.`. `None` for any other field.
+/// at 2,036 and the 64-byte field at 2,037, judged as [`prefix_form_reading`]
+/// says; the prefix at its place, or `None` for any other field.
 fn prefix_reading(bytes: &[u8]) -> Option<&[u8]>
 {
     let len = usize::from(*bytes.get(2036)?);
-    let field = range(bytes, 2037, 64);
-    if len > 64 || field.len() != 64 || field.iter().skip(len).any(|&byte| byte != 0)
+    (bytes.len() >= 2101 && prefix_form_reading(len, &bytes_at::<64>(bytes, 2037)))
+        .then(|| range(bytes, 2037, len))
+}
+
+/// Whether a 64-byte prefix field holds a prefix of `len` bytes: `len` at
+/// most 64, NUL bytes after the prefix, and the prefix of the form
+/// `crate::prefix` defines: empty, or components of `a` to `z`, `0` to `9`
+/// and `-`, neither beginning nor ending with `-`, joined by single `.`.
+fn prefix_form_reading(len: usize, field: &[u8; 64]) -> bool
+{
+    if len > 64
     {
-        return None;
+        return false;
     }
-    let prefix = range(bytes, 2037, len);
-    // Scan the prefix byte by byte: each byte a component's, or a `.`
-    // between two components; a `-` neither after nor before a boundary.
+    // Scan the whole field byte by byte, every byte judged: past the prefix
+    // a NUL; in it a component's byte, or a `.` between two components; a
+    // `-` neither after nor before a boundary.
+    let mut held = true;
     let mut boundary = true;
-    for (at, &byte) in prefix.iter().enumerate()
+    for (at, &byte) in field.iter().enumerate()
     {
-        let next = prefix.get(at.saturating_add(1)).copied();
-        let ok = match byte
+        let next = field
+            .get(at.saturating_add(1))
+            .copied()
+            .filter(|_| at.saturating_add(1) < len);
+        held &= if at >= len
         {
-            b'a'..=b'z' | b'0'..=b'9' => true,
-            b'-' => !boundary && next.is_some_and(|next| next != b'.'),
-            b'.' => !boundary && next.is_some(),
-            _ => false,
-        };
-        if !ok
-        {
-            return None;
+            byte == 0
         }
+        else
+        {
+            match byte
+            {
+                b'a'..=b'z' | b'0'..=b'9' => true,
+                b'-' => !boundary && next.is_some_and(|next| next != b'.'),
+                b'.' => !boundary && next.is_some(),
+                _ => false,
+            }
+        };
         boundary = byte == b'.';
     }
-    Some(prefix)
+    held
 }
 
 /// [`Certificate::parse`] refuses `bytes` as its reading does, and decodes

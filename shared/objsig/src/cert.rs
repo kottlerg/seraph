@@ -249,10 +249,22 @@ impl<'a> Certificate<'a>
             .first_chunk::<16>()
             .and_then(Version::of_domain)
             .ok_or(ParseError::CertificateDomain)?;
-        if bytes.len() != version.encoded_len()
+        // Each arm compares the length with its version's constant and
+        // decodes under that version alone, so a proof over bytes of one
+        // length follows one version's reads (docs/testing.md § Bounded
+        // verification).
+        match version
         {
-            return Err(ParseError::CertificateLength);
+            Version::V2 if bytes.len() == LEN_V2 => Self::decode(bytes, Version::V2),
+            Version::V3 if bytes.len() == LEN_V3 => Self::decode(bytes, Version::V3),
+            Version::V2 | Version::V3 => Err(ParseError::CertificateLength),
         }
+    }
+
+    /// Decode `bytes`, of `version`'s length, as a certificate of
+    /// `version`; [`Certificate::parse`] judges the tag and the length.
+    fn decode(bytes: &'a [u8], version: Version) -> Result<Self, ParseError>
+    {
         // The reads below cannot run short: bytes is the version's length,
         // the sum of the fields read.
         let short = ParseError::CertificateLength;
@@ -323,14 +335,15 @@ impl<'a> Certificate<'a>
 /// prefix is not NUL, or the prefix is not in its form.
 fn parse_prefix(len: u8, field: &[u8; PREFIX_MAX]) -> Result<&[u8], ParseError>
 {
-    let (prefix, padding) = field
-        .split_at_checked(usize::from(len))
-        .ok_or(ParseError::CertificatePrefix)?;
-    if padding.iter().any(|&byte| byte != 0) || !prefix::is_prefix(prefix)
+    let len = usize::from(len);
+    if prefix::is_prefix_field(len, field)
     {
-        return Err(ParseError::CertificatePrefix);
+        field.get(..len).ok_or(ParseError::CertificatePrefix)
     }
-    Ok(prefix)
+    else
+    {
+        Err(ParseError::CertificatePrefix)
+    }
 }
 
 #[cfg(test)]
@@ -568,10 +581,10 @@ mod proofs
     }
 
     /// Every 5,474 bytes hold the certificate's contract: a version-3
-    /// certificate with its prefix, or the refusal of one. Loops: the
-    /// compares of the 16-byte domain tags, and the reads of the 64-byte
-    /// prefix field (its padding, its split into components and the
-    /// reading's scan).
+    /// certificate with its prefix at its place, or the refusal of one.
+    /// Loops: the compares of the 16-byte domain tags, and the passes over the
+    /// 64-byte prefix field, the parse's and the reading's, each of every
+    /// byte.
     #[kani::proof]
     #[kani::unwind(67)]
     fn every_certificate_of_version_3_length_holds_the_contract()
@@ -584,14 +597,17 @@ mod proofs
     /// each is shorter than either version, so it is refused for its tag or
     /// its length, and 17 bytes hold a whole tag and a byte past it. An input
     /// of any other length is judged by the same two compares, its length
-    /// against the tag's version. Loops: the tag compares.
+    /// against the tag's version. Loops: the 18 lengths, each a constant of
+    /// its pass, so the proof follows the refusal and no version's reads, and
+    /// the tag compares.
     #[kani::proof]
-    #[kani::unwind(18)]
+    #[kani::unwind(19)]
     fn every_short_input_is_refused_as_a_certificate()
     {
         let bytes: [u8; 17] = kani::any();
-        let len: usize = kani::any();
-        kani::assume(len <= bytes.len());
-        let _ = property::certificate_holds(&bytes[..len]);
+        for len in 0..=bytes.len()
+        {
+            let _ = property::certificate_holds(bytes.get(..len).unwrap_or_default());
+        }
     }
 }

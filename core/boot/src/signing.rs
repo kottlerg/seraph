@@ -68,8 +68,9 @@ pub fn parse_store(bytes: &[u8]) -> Result<TrustStore<'_>, BootError>
 }
 
 /// The bootloader's verifier: the trust store, and the certificates whose
-/// signature has verified during this boot (`objsig::CertificateCache`), so the
-/// certificate every object of one signer carries is verified once.
+/// signature has verified during this boot (`objsig::CertificateCache`), so
+/// each certificate of the chain every object of one signer carries is
+/// verified once.
 pub struct Verifier<'s>
 {
     store: TrustStore<'s>,

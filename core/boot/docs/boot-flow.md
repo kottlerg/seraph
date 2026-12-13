@@ -100,7 +100,7 @@ runs on ([docs/signing.md](../../../docs/signing.md) § Trust Store):
   malformed variable is fatal (`BootError::EnrolledMalformed`, whose message names the
   recovery); a read the firmware fails is one warning, and the boot runs on the built-in store
   and applies no request.
-- When the ESP holds a trust request, `\EFI\seraph\trust-request` of at most 64 KiB, it decides
+- When the ESP holds a trust request, `\EFI\seraph\trust-request` of at most 128 KiB, it decides
   it against the kernel and the bundle as read: it skips one that changes nothing, refuses one
   past the enrolled store's bound or under whose resulting store the kernel or a bundle entry
   would not verify, applies one the current store verifies in the enrolment role or that the

@@ -451,11 +451,12 @@ pub(crate) fn decode_chain<'a>(
 {
     let mut links = [None; MAX_CERTIFICATES];
     let mut count = 0usize;
-    for (link, raw) in links
-        .iter_mut()
-        .zip(certificates)
-        .take_while(|(_, raw)| !raw.is_empty())
+    for (link, &raw) in links.iter_mut().zip(certificates.iter())
     {
+        if raw.is_empty()
+        {
+            break;
+        }
         *link = Some(Certificate::parse(raw)?);
         count = count.saturating_add(1);
     }

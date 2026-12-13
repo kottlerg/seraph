@@ -1192,7 +1192,7 @@ device cell of the local and release host runs (Coverage tiers below).
 
 Every verifier of [signing.md](signing.md) § Which Stage Verifies What refuses an object that
 does not verify, and a refusal path no boot takes is not shown to work. `cargo xtask test signing
-[--arch] [--release]` (both arches) boots the current sysroot ten times from disk images that
+[--arch] [--release]` (both arches) boots the current sysroot eleven times from disk images that
 carry objects no build makes, written in place of the sysroot's files at pack time, so the
 sysroot itself is never changed:
 
@@ -1250,6 +1250,17 @@ sysroot itself is never changed:
    `/services/drivers/` each with a body byte flipped. procmgr refuses each (`Failed(BodyHash)`),
    svcmgr reports that it read no recipe and configured no class, devmgr that it read no driver of
    the directory, and svcmgr reports every service init registered as one without a definition.
+11. `chain`: a bootloader built under the build's trust store with a chain root added, an anchor
+   of every role that may certify, and one of the two intermediates it certifies revoked. The
+   kernel and `/programs/terminal` each carry one record alone, of a signing key the root certifies
+   through the other intermediate, a three-key chain of a version-3 and a version-2 certificate,
+   which the bootloader and procmgr accept, and the boot reaches the terminal's READY line.
+   procmgr refuses `/services/timed` signed through the revoked intermediate (`Failed(Revoked)`),
+   `/services/pwrmgr` signed by the root with no certificate (`Failed(SignerCertifies)`),
+   `/services/crashd` signed by the intermediate under its own certificate
+   (`Parse(CertificateCertify)`), `/services/oomd` under a certificate another key issued
+   (`Failed(IssuerMismatch)`), and `/services/swapd` under a certificate with an identifier
+   prefix (`Failed(Prefix)`), and svcmgr reports each refused launch.
 
 A boot passes when every line it owes appears, and fails on any other refusal or fatal line, or at
 its deadline. The images are packed again from the sysroot afterwards, whatever the outcome. See
@@ -1755,12 +1766,12 @@ CI matrix cells follow these rules per boot. The `usertest` cell boots `usertest
 present), `cargo xtask test --cell usertest --lanes 3` runs the cell's cases in three lanes side by
 side, each lane on its own copy of the checkout and its cases one after another in the registry's
 order ([xtask/README.md § Cells](../xtask/README.md#cells)): the `terminal` case's boot, the
-`pstore-logd` case's three boots, the `signing` case's ten boots, the `dma-confinement` case's two
-boots, the `rollback` case's three boots, the `enrolment` case's six boots, the `secureboot` case's
-four boots, the `wedge` case's boots (two on x86_64, four on riscv64), on x86_64 the `vmgenid`
-case's save/restore boot pair, the `storage-roles` case's five boots, the `blk-stall` case's boot,
-the `launch-stall` case's boot, and the `shutdown` case's boots, nine on x86_64 (the reboot, the
-power button and the seven core deaths) and eight on riscv64.
+`pstore-logd` case's three boots, the `signing` case's eleven boots, the `dma-confinement` case's
+two boots, the `rollback` case's three boots, the `enrolment` case's six boots, the `secureboot`
+case's four boots, the `wedge` case's boots (two on x86_64, four on riscv64), on x86_64 the
+`vmgenid` case's save/restore boot pair, the `storage-roles` case's five boots, the `blk-stall`
+case's boot, the `launch-stall` case's boot, and the `shutdown` case's boots, nine on x86_64 (the
+reboot, the power button and the seven core deaths) and eight on riscv64.
 The `ktest` cell's cases are the `kaslr` case's three boots and the `pstore` case's three; the
 `svctest` cell has none. The terminal and wedge boots have *no* shutdown-invoking harness: the
 `terminal` and `wedge` cases compute the verdict host-side and kill QEMU themselves. The reboot

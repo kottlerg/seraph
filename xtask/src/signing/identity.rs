@@ -75,13 +75,13 @@ impl Seed
     }
 
     /// The secret's composite public key.
-    fn public_key(&self) -> PublicKey
+    pub(super) fn public_key(&self) -> PublicKey
     {
         composite::public_key(&self.0)
     }
 
     /// The composite signature of `message`.
-    fn sign(&self, message: &[u8]) -> Result<Signature>
+    pub(super) fn sign(&self, message: &[u8]) -> Result<Signature>
     {
         composite::sign(&self.0, message).map_err(|e| err!("signing ({e:?})"))
     }

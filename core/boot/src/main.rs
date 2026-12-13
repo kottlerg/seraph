@@ -385,16 +385,26 @@ impl PageBuffer
     }
 }
 
-/// The one page allocation in which the boot settles its trust store: the
-/// enrolled store as read, a new enrolled store, the current effective
-/// store, and a new effective store, in that order.
+/// The one page allocation in which the boot settles its trust store: a new
+/// enrolled store, the key files of the enrolled roots, the current
+/// effective store, a new effective store, and the store of `lock_root`
+/// alone, in that order. The enrolled store as read is in a static buffer
+/// (`read_trust`).
 struct TrustWorkspace
 {
     buffer: PageBuffer,
     /// The length of each of the two effective-store buffers
     /// (`enrolment::merged_capacity`).
     merged: usize,
+    /// The length of the `lock_root` store's buffer
+    /// (`enrolment::lock_root_capacity`).
+    lock_root: usize,
 }
+
+/// The length of the buffer of the enrolled roots' key files: one key file
+/// for each root the enrolled store holds at its bound, and one for its
+/// `lock_root`.
+const KEY_FILES_LEN: usize = objsig::enrol::MAX_KEYS * objsig::enrol::KEY_FILE_LEN;
 
 impl TrustWorkspace
 {
@@ -411,37 +421,49 @@ impl TrustWorkspace
     ) -> Result<Self, BootError>
     {
         let merged = enrolment::merged_capacity(builtin);
+        let lock_root = enrolment::lock_root_capacity(builtin);
         let len = objsig::enrol::MAX_STORE_LEN
-            .saturating_mul(2)
-            .saturating_add(merged.saturating_mul(2));
+            .saturating_add(KEY_FILES_LEN)
+            .saturating_add(merged.saturating_mul(2))
+            .saturating_add(lock_root);
         // SAFETY: caller contract.
         let buffer = unsafe { PageBuffer::allocate(ctx, len)? };
-        Ok(Self { buffer, merged })
+        Ok(Self {
+            buffer,
+            merged,
+            lock_root,
+        })
     }
 
-    /// The four buffers, disjoint.
+    /// The five buffers, disjoint.
     ///
     /// # Errors
     /// [`BootError::OutOfMemory`] when the allocation is shorter than the
-    /// four, which [`Self::allocate`] rules out.
+    /// five, which [`Self::allocate`] rules out.
     ///
     /// # Safety
     /// The allocation must be live, and no other view of it may be in use
     /// while the slices are.
-    unsafe fn buffers<'a>(&self) -> Result<[&'a mut [u8]; 4], BootError>
+    unsafe fn buffers<'a>(&self) -> Result<[&'a mut [u8]; 5], BootError>
     {
         // SAFETY: caller contract.
         let all = unsafe { self.buffer.bytes_mut() };
-        let (read, rest) = all
+        let (new, rest) = all
             .split_at_mut_checked(objsig::enrol::MAX_STORE_LEN)
             .ok_or(BootError::OutOfMemory)?;
-        let (new, rest) = rest
-            .split_at_mut_checked(objsig::enrol::MAX_STORE_LEN)
+        let (keys, rest) = rest
+            .split_at_mut_checked(KEY_FILES_LEN)
             .ok_or(BootError::OutOfMemory)?;
-        let (current, candidate) = rest
+        let (current, rest) = rest
             .split_at_mut_checked(self.merged)
             .ok_or(BootError::OutOfMemory)?;
-        Ok([read, new, current, candidate])
+        let (candidate, rest) = rest
+            .split_at_mut_checked(self.merged)
+            .ok_or(BootError::OutOfMemory)?;
+        let lock_root = rest
+            .get_mut(..self.lock_root)
+            .ok_or(BootError::OutOfMemory)?;
+        Ok([new, keys, current, candidate, lock_root])
     }
 }
 
@@ -702,13 +724,11 @@ unsafe fn boot_sequence(
 {
     // SAFETY: caller guarantees image and st are the UEFI-provided handles.
     let ctx = unsafe { step1_locate_uefi_protocols(image, st)? };
-    // The firmware's Secure Boot state, logged on every boot (docs/signing.md
-    // § Secure Boot); no state stops the boot.
+    // The firmware's Secure Boot state (docs/signing.md § Secure Boot), logged.
     // SAFETY: ctx.st is the valid system table; boot services have not exited,
     // and the value is dropped at the end of the statement.
-    secure_boot::log_state(secure_boot::read_state(&mut unsafe {
-        FirmwareVariables::new(ctx.st)
-    }));
+    let secure_boot = secure_boot::read_state(&mut unsafe { FirmwareVariables::new(ctx.st) });
+    secure_boot::log_state(secure_boot);
     // The trust store built into this bootloader (docs/signing.md § Trust
     // Store); one that does not parse halts the boot here.
     let builtin = parse_store(signing::embedded_store())?;
@@ -716,39 +736,60 @@ unsafe fn boot_sequence(
     // above the store's refuses this bootloader before it loads anything.
     // SAFETY: ctx.st is the valid system table; boot services have not exited,
     // and the value is dropped at the end of the statement.
-    let floor = rollback::read_floor(
+    let mut floor = rollback::Floor::new(rollback::read_floor(
         &mut unsafe { FirmwareVariables::new(ctx.st) },
         builtin.security_floor(),
-    )?;
+    )?);
+    // SAFETY: ctx.st is the valid system table; boot services have not exited.
+    let (enrolled, lock) = unsafe { read_trust(&ctx, &builtin, secure_boot)? };
+    let knobs = Knobs::of(lock);
     // SAFETY: ctx.esp_root is a valid FAT directory handle; ctx.st and ctx.bs
     // are valid pre-exit.
-    let pstore = unsafe { step2a_reserve_pstore(&ctx) };
+    let pstore = unsafe { step2a_reserve_pstore(&ctx, knobs) };
     // SAFETY: ctx.bs is valid pre-exit.
     let workspace = unsafe { TrustWorkspace::allocate(&ctx, &builtin)? };
     // SAFETY: ctx.esp_root is a valid FAT directory handle.
     let bundle_load = unsafe { step2_load_bundle(&ctx)? };
     // SAFETY: ctx.bs / esp_root are valid until ExitBootServices.
     let kernel_file = unsafe { step3_read_kernel(&ctx)? };
-    // SAFETY: the workspace, the bundle and the kernel file are this boot's
-    // live allocations, and boot services have not exited.
-    let (mut kernel, init, mods) =
-        unsafe { verify_and_load(&ctx, &builtin, &workspace, &bundle_load, kernel_file)? };
-    // The effective store is copied into the trust-store module: the
-    // workspace is dead.
-    // SAFETY: ctx.bs is valid pre-exit, and no view of the workspace remains.
-    unsafe { workspace.buffer.free(&ctx, "trust store workspace") };
-    // The kernel and every bundle entry have verified: raise the machine's
-    // floor to the store's when it is the higher one. The last variable call
-    // of the boot, ahead of the memory-map reads of steps 6 and 7; the
-    // enrolled store, when a trust request changed it, was written before.
-    // SAFETY: ctx.st is the valid system table; boot services have not exited,
-    // and the value is dropped at the end of the statement.
-    rollback::record_floor(&mut unsafe { FirmwareVariables::new(ctx.st) }, floor);
     // SAFETY: ctx.st is a valid UEFI system table.
     let firm = unsafe { step5_discover_firmware(&ctx, &snapshot) };
     // Every firmware table read of the boot, here and in step 9, lies where
     // this map gives it to firmware data (TableMap::view).
     let tables = snapshot.map();
+    let mut boot_entropy = BootEntropy::NONE;
+    // Drawn ahead of the trust store, whose version 2 is written only with a
+    // machine_id the draw gives (docs/signing.md § Trust Store, Migration).
+    // SAFETY: ctx.bs valid pre-exit; draws the boot entropy seed while boot
+    // services (and thus EFI_RNG_PROTOCOL) are still available; the device
+    // tree, read through `tables`, is identity-mapped and writable
+    // (pre-ExitBootServices) for the DTB rng-seed fallback's in-place scrub,
+    // and nothing else references it.
+    unsafe { step5c_fetch_boot_entropy(&ctx, &firm, tables, &mut boot_entropy) };
+    let trust = Trust::new(builtin, enrolled, lock, &boot_entropy);
+    // SAFETY: the workspace, the bundle and the kernel file are this boot's
+    // live allocations, and boot services have not exited.
+    let (mut kernel, init, mods) = unsafe {
+        verify_and_load(
+            &ctx,
+            &trust,
+            &mut floor,
+            &workspace,
+            &bundle_load,
+            kernel_file,
+        )?
+    };
+    // The effective store is copied into the trust-store module: the
+    // workspace is dead.
+    // SAFETY: ctx.bs is valid pre-exit, and no view of the workspace remains.
+    unsafe { workspace.buffer.free(&ctx, "trust store workspace") };
+    // The kernel and every bundle entry have verified: raise the machine's
+    // floor to the store's unless a first write at version 2 raised it. The
+    // last variable call of the boot, ahead of the memory-map reads of steps
+    // 6 and 7; a changed enrolled store was written before.
+    // SAFETY: ctx.st is the valid system table; boot services have not exited,
+    // and the value is dropped at the end of the statement.
+    floor.ensure(&mut unsafe { FirmwareVariables::new(ctx.st) });
     // SAFETY: ctx.st is valid; firmware tables are identity-mapped by UEFI
     // and nothing writes them.
     let mut cpus = unsafe { step5_discover_cpu_topology(&ctx, &firm, tables)? };
@@ -766,19 +807,13 @@ unsafe fn boot_sequence(
     };
     // SAFETY: ctx.bs valid pre-exit.
     let ap_trampoline_phys = unsafe { step5b_alloc_ap_trampoline(&ctx) };
-    let mut boot_entropy = BootEntropy::NONE;
-    // SAFETY: ctx.bs valid pre-exit; draws the boot entropy seed while boot
-    // services (and thus EFI_RNG_PROTOCOL) are still available; the device
-    // tree, read through `tables`, is identity-mapped and writable
-    // (pre-ExitBootServices) for the DTB rng-seed fallback's in-place scrub,
-    // and nothing else references it.
-    unsafe { step5c_fetch_boot_entropy(&ctx, &firm, tables, &mut boot_entropy) };
     // Apply the KASLR slide before step 6 maps the segments at their
     // (biased) virtual addresses.
     // SAFETY: kernel.info comes from load_kernel with its span allocation
     // live and identity-mapped; virtual addresses are still unbiased link VAs;
     // ctx.esp_root is valid until ExitBootServices.
-    let mut kaslr = unsafe { step5d_apply_kaslr_slide(&ctx, &mut kernel.info, &boot_entropy)? };
+    let mut kaslr =
+        unsafe { step5d_apply_kaslr_slide(&ctx, &mut kernel.info, &boot_entropy, knobs)? };
     // The aperture seeds the tables name, counted to size step 6's seed
     // buffers; step 9 writes them into those buffers by the same walk through
     // the same map.
@@ -799,6 +834,7 @@ unsafe fn boot_sequence(
             &cpus,
             counted.found,
             ap_trampoline_phys,
+            knobs,
         )?
     };
     // SAFETY: uefi_map produced by the immediately preceding get_memory_map;
@@ -1489,12 +1525,81 @@ unsafe fn copy_trust_store(ctx: &UefiContext, store: &[u8]) -> Result<BootModule
 
 // ── Steps 3 and 4: the trust store the boot runs on ─────────────────────────
 
+/// Read the enrolled store once the floor check has passed and before
+/// anything its lock governs, and settle the effective lock of it and
+/// `builtin` under `secure_boot`, the firmware's state
+/// (`enrolment::settle_lock`): the lock decides whether this boot may run
+/// without Secure Boot and whether it applies a knob. The store is read into
+/// the bootloader's static buffer (`enrolment::read_buffer`), since the
+/// persistent-store reservation must be the boot's first allocation and the
+/// lock decides whether it is made.
+///
+/// # Errors
+/// Those of `enrolment::read_enrolled` and `enrolment::settle_lock`.
+///
+/// # Safety
+/// `ctx.st` must be the valid system table before `ExitBootServices`.
+unsafe fn read_trust(
+    ctx: &UefiContext,
+    builtin: &objsig::TrustStore<'_>,
+    secure_boot: secure_boot::State,
+) -> Result<(enrolment::Enrolled<'static>, objsig::BuiltinLock), BootError>
+{
+    // Only this call takes the buffer, once a boot.
+    let buffer = enrolment::read_buffer().ok_or(BootError::OutOfMemory)?;
+    // SAFETY: caller contract; the value is dropped at the end of the
+    // statement.
+    let enrolled =
+        enrolment::read_enrolled(&mut unsafe { FirmwareVariables::new(ctx.st) }, buffer)?;
+    let lock = enrolment::settle_lock(builtin, &enrolled.store(), secure_boot)?;
+    Ok((enrolled, lock))
+}
+
+/// What the boot settled of its trust before the kernel and the bundle are
+/// verified: the built-in store, the enrolled store as read, the effective
+/// lock, and the `machine_id` the entropy draw gave.
+struct Trust<'a>
+{
+    builtin: objsig::TrustStore<'a>,
+    enrolled: enrolment::Enrolled<'a>,
+    lock: objsig::BuiltinLock,
+    machine_id: Option<objsig::enrol::MachineId>,
+}
+
+impl<'a> Trust<'a>
+{
+    /// The trust of `builtin`, `enrolled` and `lock`, with the `machine_id`
+    /// of `entropy`, this boot's draw (`objsig::enrol::machine_id`), `None`
+    /// when no source gave one.
+    fn new(
+        builtin: objsig::TrustStore<'a>,
+        enrolled: enrolment::Enrolled<'a>,
+        lock: objsig::BuiltinLock,
+        entropy: &BootEntropy,
+    ) -> Self
+    {
+        let machine_id = entropy
+            .seed
+            .get(..usize::try_from(entropy.len).unwrap_or(0))
+            .filter(|draw| !draw.is_empty())
+            .map(objsig::enrol::machine_id);
+        Self {
+            builtin,
+            enrolled,
+            lock,
+            machine_id,
+        }
+    }
+}
+
 /// Settle the trust store the boot runs on, then verify and load with it:
-/// read the enrolled store, merge it with `builtin` into the current store,
-/// decide the trust request on the ESP against them ([`decide_request`]),
-/// log the effective store, then verify and load the kernel (step 3) and
-/// verify and parse the bundle (step 4), whose trust-store module is a copy
-/// of the effective store (docs/signing.md § Trust Store).
+/// resolve the key files of the enrolled roots, merge the enrolled store with
+/// the built-in one into the current store, decide the trust request on the
+/// ESP against them ([`decide_request`]), log the effective store, then
+/// verify and load the kernel (step 3) and verify and parse the bundle (step
+/// 4), whose trust-store module is a copy of the effective store
+/// (docs/signing.md § Trust Store). Last, migrate an enrolled store of
+/// version 1 that no request rewrote, raising `floor` first.
 ///
 /// # Safety
 /// `ctx` must be valid pre-`ExitBootServices`; `workspace`, `bundle_load` and
@@ -1502,22 +1607,29 @@ unsafe fn copy_trust_store(ctx: &UefiContext, store: &[u8]) -> Result<BootModule
 /// them in use.
 unsafe fn verify_and_load(
     ctx: &UefiContext,
-    builtin: &objsig::TrustStore<'_>,
+    trust: &Trust<'_>,
+    floor: &mut rollback::Floor,
     workspace: &TrustWorkspace,
     bundle_load: &BundleLoad,
     kernel_file: PageBuffer,
 ) -> Result<(KernelLoad, InitLoad, ModulesLoad), BootError>
 {
-    // SAFETY: caller contract; the four buffers are disjoint, and live while
+    // SAFETY: caller contract; the five buffers are disjoint, and live while
     // this call runs.
-    let [read_buf, new_buf, current_buf, candidate_buf] = unsafe { workspace.buffers()? };
+    let [new_buf, keys_buf, current_buf, candidate_buf, lock_root_buf] =
+        unsafe { workspace.buffers()? };
     // SAFETY: ctx.st is the valid system table, and boot services do not
     // exit while this call runs.
     let mut vars = unsafe { FirmwareVariables::new(ctx.st) };
-    let enrolled = enrolment::read_enrolled(&mut vars, read_buf)?;
+    // SAFETY: ctx.esp_root is the ESP's root directory, and boot services do
+    // not exit while this call runs.
+    let mut files = unsafe { uefi::FirmwareFiles::new(ctx.esp_root) };
+    let builtin = &trust.builtin;
+    let store = trust.enrolled.store();
+    let resolved = enrolment::resolve_keys(&store, &mut files, keys_buf);
     let (current, current_bytes) =
-        enrolment::merge_current(builtin, &enrolled.store(), current_buf)?;
-    let applied = match enrolled
+        enrolment::merge_current(builtin, &store, trust.lock, resolved.held(), current_buf)?;
+    let applied = match trust.enrolled
     {
         enrolment::Enrolled::Store(store) =>
         {
@@ -1530,20 +1642,32 @@ unsafe fn verify_and_load(
                 builtin: *builtin,
                 enrolled: store,
                 current,
+                resolved: &resolved,
+                machine_id: trust.machine_id,
             };
             let scratch = enrolment::Scratch {
-                enrolled: new_buf,
+                enrolled: &mut *new_buf,
                 effective: &mut *candidate_buf,
+                lock_root: lock_root_buf,
+            };
+            // SAFETY: ctx.st is the valid system table, and boot services do
+            // not exit while the console lives, this arm.
+            let mut console = unsafe { uefi::FirmwareConsole::new(ctx.st) };
+            let firmware = enrolment::Firmware {
+                vars: &mut vars,
+                console: &mut console,
+                files: &mut files,
+                floor: &mut *floor,
             };
             // SAFETY: caller contract.
-            unsafe { decide_request(ctx, &mut vars, stores, scratch, kernel_bytes, bundle_bytes) }
+            unsafe { decide_request(ctx, &stores, scratch, firmware, kernel_bytes, bundle_bytes) }
         }
         // The enrolled store is unknown: no request is applied on top of it.
         enrolment::Enrolled::Unavailable(_) => None,
     };
     let effective_bytes: &[u8] = match applied
     {
-        Some(len) => candidate_buf.get(..len).unwrap_or_default(),
+        Some((len, _)) => candidate_buf.get(..len).unwrap_or_default(),
         None => current_bytes,
     };
     let effective = parse_store(effective_bytes)?;
@@ -1555,42 +1679,53 @@ unsafe fn verify_and_load(
     // SAFETY: bundle_load.phys/len name a valid identity-mapped UEFI allocation.
     let (init, mods) =
         unsafe { step4_parse_bundle(ctx, bundle_load, &mut verifier, effective_bytes)? };
+    // The kernel and every bundle entry have verified: a store of version 1
+    // that no request rewrote migrates now, when the draw gave a machine_id.
+    let rewritten = applied.is_some_and(|(_, change)| change.len.is_some());
+    if !rewritten
+        && store.version() == objsig::enrol::VERSION_1
+        && let Some(machine_id) = trust.machine_id
+    {
+        enrolment::migrate_store(&store, machine_id, new_buf, &mut vars, &mut files, floor);
+    }
     Ok((kernel, init, mods))
 }
 
 /// Read `\EFI\seraph\trust-request` when the ESP holds one, and decide it
-/// (`enrolment::decide`), the commit rule verifying `kernel` and every entry of
-/// `bundle` under the store it would give ([`verify_boot_set`]). Returns the
-/// length of the new effective store, at the start of `scratch.effective`,
-/// when the request was applied.
+/// (`enrolment::decide`) through `firmware`, the commit rule verifying `kernel` and every entry of `bundle` under the store
+/// it would give ([`verify_boot_set`]). Returns the length of the new
+/// effective store, at the start of `scratch.effective`, and what the request
+/// changed, when it was applied.
 ///
 /// # Safety
 /// `ctx` must be valid pre-`ExitBootServices`.
 unsafe fn decide_request(
     ctx: &UefiContext,
-    vars: &mut FirmwareVariables,
-    stores: enrolment::Stores<'_>,
+    stores: &enrolment::Stores<'_>,
     scratch: enrolment::Scratch<'_>,
+    firmware: enrolment::Firmware<
+        '_,
+        FirmwareVariables,
+        uefi::FirmwareConsole,
+        uefi::FirmwareFiles,
+    >,
     kernel: &[u8],
     bundle: &[u8],
-) -> Option<usize>
+) -> Option<(usize, objsig::enrol::Applied)>
 {
     // SAFETY: caller contract.
     let request = unsafe { read_request(ctx) }?;
-    // SAFETY: ctx.st is the valid system table, and boot services do not
-    // exit while the console lives, this call.
-    let mut console = unsafe { uefi::FirmwareConsole::new(ctx.st) };
     // SAFETY: the request's pages were allocated and read by read_request,
     // and this is their only view.
     let file = unsafe { request.bytes_mut() };
-    let outcome = enrolment::decide(file, stores, scratch, vars, &mut console, |store| {
+    let outcome = enrolment::decide(file, stores, scratch, firmware, |store| {
         verify_boot_set(store, kernel, bundle)
     });
     // SAFETY: ctx.bs is valid pre-exit; the request's view is dead.
     unsafe { request.free(ctx, "trust request read buffer") };
     match outcome
     {
-        enrolment::Outcome::Applied { len, .. } => Some(len),
+        enrolment::Outcome::Applied { len, change, .. } => Some((len, change)),
         enrolment::Outcome::Unchanged | enrolment::Outcome::Refused(_) => None,
     }
 }
@@ -2356,11 +2491,12 @@ unsafe fn step5d_apply_kaslr_slide(
     ctx: &UefiContext,
     info: &mut KernelInfo,
     entropy: &BootEntropy,
+    knobs: Knobs,
 ) -> Result<KaslrDecision, BootError>
 {
     // SAFETY: ctx.esp_root is a valid ESP root directory handle per the
     // caller's contract.
-    let knob = unsafe { nokaslr_override(ctx) };
+    let knob = unsafe { nokaslr_override(ctx, knobs) };
     let (slide, decision) = choose_kaslr_layout(knob, entropy, info.kind, info.size);
 
     // SAFETY: forwarded from the caller's contract; slide is a valid 2 MiB
@@ -2419,14 +2555,15 @@ fn choose_kaslr_layout(
     )
 }
 
-/// Whether the `\EFI\seraph\nokaslr` override knob file exists on the ESP.
+/// Whether the `\EFI\seraph\nokaslr` override knob file exists on the ESP
+/// and `knobs` applies it.
 ///
 /// # Safety
 /// `ctx.esp_root` must be a valid ESP root directory handle.
-unsafe fn nokaslr_override(ctx: &UefiContext) -> KaslrOverride
+unsafe fn nokaslr_override(ctx: &UefiContext, knobs: Knobs) -> KaslrOverride
 {
     // SAFETY: caller contract; the path is NUL-terminated UTF-16.
-    if unsafe { knob_present(ctx, &NOKASLR_PATH, "\\EFI\\seraph\\nokaslr") }
+    if unsafe { knob_present(ctx, &NOKASLR_PATH, "\\EFI\\seraph\\nokaslr", knobs) }
     {
         KaslrOverride::DisabledByKnob
     }
@@ -2437,7 +2574,8 @@ unsafe fn nokaslr_override(ctx: &UefiContext) -> KaslrOverride
 }
 
 /// Reserve the persistent-store region (`pstore::reserve`) unless the
-/// `\EFI\seraph\nopstore` knob is present; the first allocation of the boot
+/// `\EFI\seraph\nopstore` knob is present and `knobs` applies it; the first
+/// allocation of the boot
 /// after the bootloader's stack and the entry memory-map snapshot's buffer, so
 /// that no other allocation of this boot has taken the base an earlier boot
 /// recorded.
@@ -2445,10 +2583,10 @@ unsafe fn nokaslr_override(ctx: &UefiContext) -> KaslrOverride
 /// # Safety
 /// `ctx.esp_root` must be a valid ESP root directory handle, and `ctx.st`
 /// and `ctx.bs` valid before `ExitBootServices`.
-unsafe fn step2a_reserve_pstore(ctx: &UefiContext) -> PstoreRegion
+unsafe fn step2a_reserve_pstore(ctx: &UefiContext, knobs: Knobs) -> PstoreRegion
 {
     // SAFETY: caller contract; the path is NUL-terminated UTF-16.
-    if unsafe { knob_present(ctx, &NOPSTORE_PATH, "\\EFI\\seraph\\nopstore") }
+    if unsafe { knob_present(ctx, &NOPSTORE_PATH, "\\EFI\\seraph\\nopstore", knobs) }
     {
         bprintln!("[--------] boot: pstore: switched off by the nopstore knob");
         return PstoreRegion::NONE;
@@ -2461,14 +2599,43 @@ unsafe fn step2a_reserve_pstore(ctx: &UefiContext) -> PstoreRegion
     )
 }
 
+/// Whether the bootloader applies its presence-only knobs: the effective
+/// lock's `debug_knobs_refused` refuses each (docs/signing.md § Trust Store,
+/// The effective lock).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Knobs
+{
+    /// A knob found is applied.
+    Applied,
+    /// A knob found is logged and not applied.
+    Refused,
+}
+
+impl Knobs
+{
+    /// Whether the effective `lock` applies the knobs.
+    const fn of(lock: objsig::BuiltinLock) -> Self
+    {
+        if lock.debug_knobs_refused
+        {
+            Knobs::Refused
+        }
+        else
+        {
+            Knobs::Applied
+        }
+    }
+}
+
 /// Whether the presence-only knob file at `path` (NUL-terminated UTF-16,
-/// named `name` in logs) exists on the ESP. A failed open reads as an absent
-/// knob; the handle of a successful one is closed at once.
+/// named `name` in logs) exists on the ESP and `knobs` applies it. A failed
+/// open reads as an absent knob; the handle of a successful one is closed at
+/// once. A knob found under [`Knobs::Refused`] is logged and reads as absent.
 ///
 /// # Safety
 /// `ctx.esp_root` must be a valid ESP root directory handle and `path` must
 /// end in a NUL.
-unsafe fn knob_present(ctx: &UefiContext, path: &[u16], name: &'static str) -> bool
+unsafe fn knob_present(ctx: &UefiContext, path: &[u16], name: &'static str, knobs: Knobs) -> bool
 {
     // SAFETY: esp_root is a valid directory handle; path is NUL-terminated UTF-16.
     match unsafe { open_file(ctx.esp_root, path.as_ptr(), name) }
@@ -2480,6 +2647,14 @@ unsafe fn knob_present(ctx: &UefiContext, path: &[u16], name: &'static str) -> b
             // SAFETY: file is a valid open handle from open_file.
             unsafe {
                 close_fn(file);
+            }
+            if knobs == Knobs::Refused
+            {
+                bprintln!(
+                    "[--------] boot: knob {name} present; not applied: the lock sets \
+                     debug_knobs_refused"
+                );
+                return false;
             }
             true
         }
@@ -2911,6 +3086,7 @@ unsafe fn steps6_and_7_sized_to_the_map(
     cpus: &CpuTopology,
     seed_counts: (usize, usize),
     ap_trampoline_phys: u64,
+    knobs: Knobs,
 ) -> Result<
     (
         BootAllocations,
@@ -2924,7 +3100,7 @@ unsafe fn steps6_and_7_sized_to_the_map(
     // firmware allocations the first attempt's slack absorbs.
     // SAFETY: ctx.esp_root is valid until ExitBootServices; the path is
     // NUL-terminated UTF-16.
-    let knob = if unsafe { knob_present(ctx, &MAPREDO_PATH, "\\EFI\\seraph\\mapredo") }
+    let knob = if unsafe { knob_present(ctx, &MAPREDO_PATH, "\\EFI\\seraph\\mapredo", knobs) }
     {
         MapRedo::ForcedByKnob
     }

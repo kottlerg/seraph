@@ -688,8 +688,13 @@ prefix under its issuer's, and a revoked key id at any link refuses the record
 ([signing.md](signing.md) § Certificate Format, Chains). The machine's security floor is kept in
 firmware storage and raised, and the enrolled trust store changes only by a request signed in the
 enrolment role or confirmed at the console ([signing.md](signing.md) § Rollback Floor, § Trust
-Store). The code is `shared/objsig` (the formats and the verifier), `shared/crypto` (the
-primitives), `core/boot/src/main.rs`, `core/boot/src/rollback.rs`, `core/boot/src/enrolment.rs`,
+Store). The boot runs under the stricter of the lock in the enrolled store and the built-in store's,
+read once the floor check has passed and before any trust request, and the variable's lock loosens
+only under the store's `lock_root` for one `machine_id` and `generation`; the enrolled store holds
+root pins, each key in a key file on the ESP used only when its SHA-512 equals the pin, so a deleted
+key file denies its root and blocks no signed revocation ([signing.md](signing.md) § Trust Store).
+The code is `shared/objsig` (the formats and the verifier), `shared/crypto` (the primitives),
+`core/boot/src/main.rs`, `core/boot/src/rollback.rs`, `core/boot/src/enrolment.rs`,
 `core/boot/src/secure_boot.rs` and `services/procmgr/src/image.rs`.
 
 Planned mitigations, each design intent in [signing.md](signing.md) until its Issue builds it:
@@ -697,12 +702,6 @@ Planned mitigations, each design intent in [signing.md](signing.md) until its Is
 - An identifier prefix on an app-only certificate, which keeps the key to its party's identifiers;
   until then every non-empty prefix is refused (`shared/objsig/src/verify.rs`;
   [#2126](https://github.com/kottlerg/seraph/issues/2126)).
-- The lock in the enrolled store and the built-in store, read once the floor check has passed and
-  before any trust request, loosened only under the store's `lock_root` for one `machine_id` and
-  `generation`; and root pins in the variable with each key in a key file on the ESP, used only
-  when its SHA-512 equals the pin, so a deleted key file denies its root and blocks no signed
-  revocation (`core/boot/src/enrolment.rs`, `shared/objsig/src/enrol.rs`,
-  `shared/objsig/src/store.rs`; [#2124](https://github.com/kottlerg/seraph/issues/2124)).
 - Tree sets: a machine or an owner root counts for the app role alone, and only in the process trees
   given it, through an anchor set procmgr builds once per tree from a statement it verified
   (`services/procmgr`; [#2147](https://github.com/kottlerg/seraph/issues/2147),
@@ -714,11 +713,13 @@ Planned mitigations, each design intent in [signing.md](signing.md) until its Is
 **Fuzz targets and proof harnesses.**
 
 - `objsig` (`xtask/fuzz/targets/src/bin/objsig.rs`) drives `objsig::property::objsig_holds` over an
-  input read as a signed object, signed attributes, a certificate of either version, a trust store,
-  an enrolled store, a trust request and a directory or bundle index, from the seeds in
+  input read as a signed object, signed attributes, a certificate of either version, a trust store
+  with its built-in lock, an enrolled store and a trust request of either version with the lock and
+  `MACHINE_LOCAL`, a key file under a pin, and a directory or bundle index, from the seeds in
   `shared/objsig/fuzz/objsig/seeds/`: `split` and its records, `Attributes::parse`,
   `Certificate::parse` with the prefix's form, `TrustStore::parse`, `EnrolledStore::parse`,
-  `TrustRequest::parse`, and `index::Index::parse_as` under each names rule. CI's gating `fuzz` job
+  `TrustRequest::parse` with `enrol::Lock::decode`, `enrol::key_file_key`, and
+  `index::Index::parse_as` under each names rule. CI's gating `fuzz` job
   runs it on a pull request whose change can affect it and the campaign for 30 minutes.
 - The `proofs` modules of `shared/objsig/src/trailer.rs`, `shared/objsig/src/attrs.rs`,
   `shared/objsig/src/cert.rs`, `shared/objsig/src/prefix.rs`, `shared/objsig/src/store.rs` and
@@ -729,10 +730,12 @@ Planned mitigations, each design intent in [signing.md](signing.md) until its Is
   up to 103 bytes, the certificate on any input of either version's length and on any of up to 17
   bytes, the prefix's form on any input of up to 65 bytes and the rule of a name under a prefix on
   any of up to 6 bytes each, each store's header layout on any input up to one anchor and one
-  revoked key id, an anchor's check on any anchor, its checks on any usage and flags and on label
-  fields of up to 4 bytes, the order of its key id after any key id, and the order and lookup of
-  revoked key ids on up to 3. The loops that drive the steps, and the SHA-512 key id of each anchor,
-  are left to the fuzz target.
+  revoked key id, an enrolled store's or a request's of version 2 with its lock, the lock's read on
+  any 91 bytes, a pinned anchor's cut on any, an anchor's check on any anchor, its checks on any
+  usage and flags and on label fields of up to 4 bytes, the order of its key id after any key id, a
+  second `MACHINE_LOCAL` on any, the order and lookup of revoked key ids on up to 3, and a key
+  file's refusal by its length on any of up to 8 bytes. The loops that drive the steps, the SHA-512
+  key id of each anchor and a key file's SHA-512 are left to the fuzz target.
 - The primitives are tested against known-answer and Wycheproof vectors, `shared/objsig` is
   host-tested, and the booted `signing`, `rollback`, `enrolment` and `secureboot` cases boot each
   refusal ([testing.md](testing.md) § Gating).
@@ -751,10 +754,9 @@ Planned mitigations, each design intent in [signing.md](signing.md) until its Is
 - Secure Boot and a TPM are not required by the platform floor
   ([#1420](https://github.com/kottlerg/seraph/issues/1420)), and no project root key signs releases
   yet ([#1073](https://github.com/kottlerg/seraph/issues/1073)).
-- Planned with the lock ([#2124](https://github.com/kottlerg/seraph/issues/2124)): an attacker at
-  the firmware's shell who deletes the enrolled store drops its lock to the built-in one; and on
-  riscv64 the lock is not counted as in force until its variable-store isolation is verified
-  ([#2125](https://github.com/kottlerg/seraph/issues/2125)).
+- An attacker at the firmware's shell who deletes the enrolled store drops its lock to the built-in
+  one; and on riscv64 the lock is not counted as in force until its variable-store isolation is
+  verified ([#2125](https://github.com/kottlerg/seraph/issues/2125)).
 - Planned with the machine scope ([#2147](https://github.com/kottlerg/seraph/issues/2147)): an
   older signed provisioning statement or set restored while the system is off is accepted: a set's
   `sequence` holds within one boot, and a statement's, kept in machine state

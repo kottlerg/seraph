@@ -29,7 +29,7 @@ code reuse only.
 | `embed::{MARKER, Embedded, find}` | The layout that embeds a trust store in a bootloader image, `MARKER` (16 bytes) `\|\| len` (`u32` LE) `\|\| store`, and `find`, which locates the one `Embedded` store in an image's bytes |
 | `key_id` | The key id of a composite public key: the first 16 bytes of the SHA-512 of all 1,984 bytes |
 | `prefix::{is_prefix, is_prefix_field, lies_under}` | The identifier prefix's form (empty, or up to 64 bytes of identifier components joined by single `.`), and a 64-byte prefix field that holds one with NUL bytes after it, which the certificate's parse checks, and the rule by which a name lies under a prefix, at a component boundary alone, which the verifier applies to each link of a chain ([docs/signing.md](../../docs/signing.md) § Certificate Format, Prefix) |
-| `enrol::{EnrolledStore, TrustRequest, merge, apply}` | The trust store enrolled in firmware storage and the trust request that changes it ([docs/signing.md](../../docs/signing.md) § Trust Store): each type parses and encodes its format; `merge` writes the store a boot runs on from the built-in and the enrolled store (both stores' anchors and revoked key ids, the built-in floor); `apply` writes the enrolled store a request gives, or reports that it changes nothing or passes the bound (`MAX_ANCHORS`, 3; `MAX_REVOKED`, 120; `MAX_STORE_LEN`, 8,006 bytes). `REQUEST_NAME` is the name a request is signed under in the enrolment role |
+| `enrol::{EnrolledStore, TrustRequest, Lock, merge, apply, authorize, migrate}` | The trust store enrolled in firmware storage and the trust request that changes it ([docs/signing.md](../../docs/signing.md) § Trust Store): each type parses and encodes its format; `merge` writes the store a boot runs on from the built-in and the enrolled store (both stores' anchors, the enrolled pinned roots whose keys are held, both stores' revoked key ids, the built-in floor); `apply` writes the enrolled store a request gives, or reports that it changes nothing or passes the bound (`MAX_ANCHORS`, 16; `MAX_REVOKED`, 396; `MAX_KEYS`, 17; `MAX_STORE_LEN`, 8,105 bytes), and `authorize` names what may authorize it under the lock; an enrolled store and a request of version 2 carry the lock (`Lock`), and the store pins its roots, each key in a key file (`pin`, `key_file_key`) that a request of version 2 carries; `migrate` writes version 2 from version 1 under a `machine_id`. `REQUEST_NAME` is the name a request is signed under in the enrolment role |
 | `index::{Index, Names, encode, encode_as}` | The signed index of a configuration or drivers directory ([docs/signing.md](../../docs/signing.md) § Configuration) and of the bootstrap bundle (§ Which Stage Verifies What): `Index::parse_as` checks the format (one line per file, `\n`-terminated: a name, a space and the lowercase hex SHA-512 of the file's body (`body_digest`); names strictly ascending byte for byte) under a names rule, `Names::Directory` (a canonical path component, never `index` itself; `Index::parse`) or `Names::Bundle` (`init` or a canonical install path); `Index::contains` and `names` give the set, `Index::matches_digest` compares a body's digest with its line, and `encode` and `encode_as` write it, refusing what the parser refuses |
 
 A `Refusal` is a parse error, `Untrusted` when no record names an anchor of the store (by
@@ -54,15 +54,14 @@ is at least 131 bytes, so a proof would reach no input of more than a line or tw
 covers it.
 
 Design intent, not yet implemented ([docs/signing.md](../../docs/signing.md) § Implementation Status
-names each part's Issue): the enrolled store's version 2 with the lock and root pins, key files, the
-trust request's version 2, the `MACHINE_LOCAL` flag and the trust store's built-in lock (#2124); the
-app, machine-configuration, owner-trust and boot-configuration role bits (#2126); the seal, the set,
-the identifier name form and the identifier's check under a prefix (#2128); and the trust file, the
-anchor set and the statement index's names rule (#2147).
+names each part's Issue): the machine-configuration, owner-trust and boot-configuration role bits
+(#2126); the seal, the set, the identifier name form and the identifier's check under a prefix
+(#2128); and the trust file, the anchor set and the statement index's names rule (#2147).
 
 `MAX_RECORDS` (8), `MAX_CERTIFICATES` (2), `CERTIFICATE_CACHE_LEN` (8) and the enrolled store's
-`MAX_ANCHORS` (3) and `MAX_REVOKED` (120) are the crate's bounds beside the formats' field widths
-([docs/limits.md](../../docs/limits.md)); the codec holds no array sized from a count.
+`MAX_ANCHORS` (16), `MAX_REVOKED` (396) and `MAX_KEYS` (17) are the crate's bounds beside the
+formats' field widths ([docs/limits.md](../../docs/limits.md)); the codec holds no array sized from
+a count.
 
 ## Tests
 

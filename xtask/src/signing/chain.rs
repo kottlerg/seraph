@@ -13,7 +13,9 @@
 //! writes, so a test can write the records each verifier refuses as well as
 //! those it accepts. Every key is drawn fresh and lives only in the process.
 
-use objsig::{AnchorSpec, CertificateBody, KeyId, PublicKey, RoleSet, Usage, cert, key_id};
+use objsig::{
+    AnchorSpec, BuiltinLock, CertificateBody, KeyId, PublicKey, RoleSet, Usage, cert, key_id,
+};
 
 use super::identity::Seed;
 use super::{Claims, sign_body, store};
@@ -134,9 +136,10 @@ impl Key
             key: &self.public,
             usage,
             local: false,
+            machine_local: false,
             label,
         };
-        store::encode(super::SECURITY_VERSION, &[anchor], &[])
+        store::encode(super::SECURITY_VERSION, BuiltinLock::NONE, &[anchor], &[])
     }
 
     /// `body` signed by this key in `roles` under `name` for `arch`, at

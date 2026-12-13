@@ -27,11 +27,10 @@ against it before it parses it. The ESP is derived from the root filesystem: the
 bootstrap closure, what is needed to reach the root filesystem and begin loading from it, and every
 object on the ESP is a copy of an installed file, used during bootstrap alone, apart from the IOMMU
 driver's image, a copy of which devmgr keeps for the driver's restart
-([boot-media.md](boot-media.md)). Design intent: two files are not copies, the root keys the
-bootloader writes under `\EFI\seraph\keys\` from a trust request
-([#2124](https://github.com/kottlerg/seraph/issues/2124)), and the bundle index a machine's local
-signer signs for a bundle that differs from the image's
-([#1416](https://github.com/kottlerg/seraph/issues/1416); [boot-media.md](boot-media.md)
+([boot-media.md](boot-media.md)). The root keys the bootloader writes under `\EFI\seraph\keys\`
+from a trust request are not copies ([boot-media.md](boot-media.md) § Installed Copies). Design
+intent: nor is the bundle index a machine's local signer signs for a bundle that differs from the
+image's ([#1416](https://github.com/kottlerg/seraph/issues/1416); [boot-media.md](boot-media.md)
 § Installed Copies).
 
 Boot-time configuration on disk consists of only the two ESP files
@@ -44,8 +43,11 @@ first memory-map attempt redo
 ([memory-map.md § Sizing the Entry Array](../core/boot/docs/memory-map.md#sizing-the-entry-array)),
 the optional presence-only `\EFI\seraph\nopstore` knob, which boots with no persistent-store
 region ([boot-flow.md § Persistent store](../core/boot/docs/boot-flow.md#persistent-store)),
-the optional trust request `\EFI\seraph\trust-request`, which enrols roots and revokes key ids
+each knob ignored under a lock that refuses the debug knobs
 ([signing.md § Trust Store](signing.md#trust-store)),
+the optional trust request `\EFI\seraph\trust-request`, which enrols roots, revokes key ids and
+sets the boot chain's lock ([signing.md § Trust Store](signing.md#trust-store)),
+the key files under `\EFI\seraph\keys\`, which the bootloader writes from trust requests,
 and the bootloader binary itself, a copy of its installed file `/system/kernel/boot.efi`
 both at `\EFI\seraph\boot.efi` and at the EFI fallback path
 ([build-system.md § Build Output: the Sysroot](build-system.md#build-output-the-sysroot)).

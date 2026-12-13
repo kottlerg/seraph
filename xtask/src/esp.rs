@@ -47,6 +47,26 @@ const KERNEL_INSTALL: &str = "/system/kernel/kernel";
 /// kernel, the bundle and the bootloader's presence-only knobs.
 const VENDOR_DIR: &str = "/EFI/seraph";
 
+/// The directory, from the ESP's root, of the key files of the enrolled
+/// roots (docs/boot-media.md § The ESP).
+const KEYS_DIR: &str = "/EFI/seraph/keys";
+
+/// Whether `bytes` at `path` is a key file: in [`KEYS_DIR`], named by the
+/// SHA-512 of its contents in lower-case hex, `objsig::enrol::KEY_FILE_LEN`
+/// bytes long.
+fn is_key_file(path: &str, bytes: &[u8]) -> bool
+{
+    let Some(name) = path
+        .strip_prefix(KEYS_DIR)
+        .and_then(|rest| rest.strip_prefix('/'))
+    else
+    {
+        return false;
+    };
+    <&objsig::PublicKey>::try_from(bytes)
+        .is_ok_and(|key| name == crate::signing::store::hex(&objsig::enrol::pin(key)))
+}
+
 /// The paths, from the ESP's root, of the ESP copies of the installed
 /// bootloader: the one `\EFI\seraph\boot.efi` names and the removable-media
 /// default the firmware boots.
@@ -281,6 +301,7 @@ fn read_tree(dir: &Path, path: &str, out: &mut BTreeMap<String, Vec<u8>>) -> Res
 ///   `lists` whose entries the bundle's are, or the one list `lists` holds;
 /// - `\EFI\seraph\trust-request`, when present, is a trust request
 ///   (`crate::signing::request::is_request`);
+/// - each file in `\EFI\seraph\keys\` is a key file ([`is_key_file`]);
 /// - every other file is empty and in `\EFI\seraph\`: a presence-only knob of
 ///   the bootloader, which carries no content and so is no object.
 ///
@@ -290,7 +311,8 @@ fn read_tree(dir: &Path, path: &str, out: &mut BTreeMap<String, Vec<u8>>) -> Res
 /// copies an installed file that is missing; a bundle entry its list does not
 /// name, or one the list names that the bundle lacks; a bundle without its
 /// index last, or whose index does not name its entries with their bodies;
-/// and every other file that is not a knob. Also those of `installed`.
+/// and every other file that is not a knob or a key file. Also those of
+/// `installed`.
 pub fn check(
     esp: &BTreeMap<String, Vec<u8>>,
     installed: &dyn Fn(&str) -> Result<Option<Vec<u8>>>,
@@ -330,11 +352,11 @@ pub fn check(
                 .is_some_and(|name| !name.contains('/'));
         let request = *path == format!("{VENDOR_DIR}/{}", crate::signing::request::FILE_NAME)
             && crate::signing::request::is_request(bytes);
-        if !knob && !request && !objects.contains(path)
+        if !knob && !request && !is_key_file(path, bytes) && !objects.contains(path)
         {
             faults.push(format!(
                 "{path} is no object the ESP copies from an installed file, nor a knob, nor a \
-                 trust request"
+                 trust request, nor a key file"
             ));
         }
     }
@@ -899,8 +921,9 @@ mod tests
         let (mut installed, lists) = installed_files();
         let good = esp_of(&mut installed, &lists[1]);
         let revoke = [[1u8; objsig::KEY_ID_LEN]];
-        let mut request = vec![0u8; objsig::enrol::encoded_len(0, revoke.len()).unwrap()];
-        objsig::enrol::TrustRequest::encode(&[], &revoke, &mut request).unwrap();
+        let mut request =
+            vec![0u8; objsig::enrol::TrustRequest::encoded_len(0, revoke.len(), 0).unwrap()];
+        objsig::enrol::TrustRequest::encode(None, &[], &revoke, &[], &mut request).unwrap();
         let path = format!("{VENDOR_DIR}/{}", crate::signing::request::FILE_NAME);
 
         let mut esp = good.clone();
@@ -916,6 +939,47 @@ mod tests
             esp.insert(at.to_owned(), bytes.to_vec());
             let error = checked(&esp, &installed, &lists).unwrap_err();
             assert!(error.contains(&format!("{at} is no object")), "{error}");
+        }
+    }
+
+    // Defect caught: a key file the bootloader wrote or a case staged refused,
+    // so no image could keep an enrolled root usable, or a file accepted under
+    // `\EFI\seraph\keys\` whose name, length or SHA-512 is not a key file's,
+    // which the bootloader would read and never use.
+    #[test]
+    fn a_key_file_is_accepted_under_its_pin_alone()
+    {
+        let (mut installed, lists) = installed_files();
+        let good = esp_of(&mut installed, &lists[1]);
+        let key = objsig::composite::public_key(&[7; objsig::composite::SEED_LEN]);
+        let name = crate::signing::store::hex(&objsig::enrol::pin(&key));
+        let path = format!("{KEYS_DIR}/{name}");
+
+        let mut esp = good.clone();
+        esp.insert(path.clone(), key.to_vec());
+        checked(&esp, &installed, &lists).unwrap();
+
+        let other = objsig::composite::public_key(&[8; objsig::composite::SEED_LEN]);
+        let upper = format!("{KEYS_DIR}/{}", name.to_uppercase());
+        let short = format!("{KEYS_DIR}/{}", &name[..126]);
+        let nested = format!("{KEYS_DIR}/sub/{name}");
+        for (at, bytes) in [
+            (path.as_str(), other.to_vec()),
+            (path.as_str(), key[..key.len() - 1].to_vec()),
+            (path.as_str(), [key.as_slice(), &[0]].concat()),
+            (upper.as_str(), key.to_vec()),
+            (short.as_str(), key.to_vec()),
+            (nested.as_str(), key.to_vec()),
+            (format!("{VENDOR_DIR}/{name}").as_str(), key.to_vec()),
+        ]
+        {
+            let mut esp = good.clone();
+            esp.insert(at.to_owned(), bytes);
+            let error = checked(&esp, &installed, &lists).unwrap_err();
+            assert!(
+                error.contains(&format!("{at} is no object")),
+                "{at}: {error}"
+            );
         }
     }
 

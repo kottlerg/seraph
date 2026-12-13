@@ -1476,37 +1476,69 @@ for the lines and the logs. CI runs it in each usertest cell, in the cell's prof
 
 ### Root enrolment (`enrolment` case)
 
-The bootloader keeps an enrolled trust store in a boot-services-only UEFI variable and changes it by
-the trust requests it finds on the ESP ([signing.md](signing.md) § Trust Store), which only boots
-after one another on the same variable store can show. `cargo xtask test enrolment [--arch]` (both
-arches) boots the current sysroot six times on one store, a copy of the firmware's template kept
-across the six boots, with two local identities `E` and `F` whose roots the build's store does not
-trust:
+The bootloader keeps an enrolled trust store in a boot-services-only UEFI variable, holding the
+boot chain's lock and the pins of its roots, whose keys it keeps in key files on the ESP, and
+changes it by the trust requests it finds there ([signing.md](signing.md) § Trust Store), which
+only boots after one another on the same variable store can show. `cargo xtask test enrolment
+[--arch]` (both arches) boots the current sysroot twenty-two times on one store, a copy of the
+firmware's template given an enrolled store of version 1 holding `G`'s root and kept across the
+twenty-two boots, with four local identities `G`, `E`, `F` and `H` whose roots the build's store
+does not trust:
 
-1. `signed`: a request adding `E`'s root, signed for enrolment by the build's identity. The
+1. `migrated`: no request. The bootloader migrates the store to version 2 once every object has
+   verified, writing `G`'s key file.
+2. `restored`: `G`'s key file missing, so `G` is unusable, and an unsigned request carrying `G`'s
+   key alone, which restores the key file with no one asked.
+3. `signed`: a request adding `E`'s root, signed for enrolment by the build's identity. The
    bootloader applies it with no one present and boots with `E`'s root enrolled.
-2. `unanswered`: an unsigned request adding `F`'s root. The bootloader shows it and asks the
-   console; no answer comes, and it refuses the request after 60 seconds and boots.
-3. `confirmed`: the same request, answered `yes` at the console. The bootloader applies it.
-4. `commit-refused`: an unsigned request revoking the build's roots, with the sysroot's images. The
+4. `unanswered`: an unsigned request adding `F`'s root as the machine's local root. The
+   bootloader shows it and asks the console; no answer comes, and it refuses the request after 60
+   seconds and boots.
+5. `confirmed`: the same request, answered `yes` at the console. The bootloader applies it.
+6. `commit-refused`: an unsigned request revoking the build's roots, with the sysroot's images. The
    kernel would not verify under the store it gives, so the bootloader refuses it before asking.
-5. `revoked`: the same revocation signed for enrolment by `E`, with the kernel and every bundle
-   entry signed again by `E`. The bootloader applies it, and boots with the build's roots revoked.
-6. `holds`: the same request again, with the sysroot's images. The request changes nothing and is
-   skipped, and the bootloader refuses the build's kernel.
+7. `machine-local`: a signed request adding `H`'s root as a second machine's local root; refused.
+8. `both-flags`: an unsigned request adding `H`'s root marked both `LOCAL` and `MACHINE_LOCAL`;
+   refused as malformed.
+9. `not-alone`: an unsigned request tightening the lock and adding `H`'s root. The console may
+   tighten the lock only alone, so it is refused before asking.
+10. `tightened`: an unsigned request setting `enrolment = signed` and `debug_knobs_refused`, alone,
+    confirmed at the console and applied.
+11. `knobs-refused`: the `nokaslr` knob staged, which the lock refuses, so the kernel still logs a
+    slide; and an unsigned request adding `H`'s root, which `enrolment = signed` refuses unasked.
+12. `lock-root`: a signed request naming `E`'s root as `lock_root`; applied.
+13. `closed`: a signed request setting `enrolment = closed`; applied.
+14. `closed-add`: a signed request adding `H`'s root, refused under `closed`; and `G`'s key file
+    holding another key, so `G` is unusable.
+15. `loosen-unrooted`: a loosening naming this machine's `machine_id` and `generation`, signed by
+    the build's identity, not `lock_root`; refused.
+16. `loosen-elsewhere`: the loosening signed by `E` naming another `machine_id`; refused.
+17. `loosened`: the loosening signed by `E` naming this machine; applied, and `generation` rises.
+18. `replayed`: the loosening again, on the boot after it applied. It changes nothing and is
+    skipped ([signing.md](signing.md) § Trust Store), and the lock and `generation` stay as it left
+    them.
+19. `retightened`: the `lock-root` request again, setting `enrolment = signed`; applied, and
+    `generation` stays.
+20. `replayed-stale`: the loosening again, naming the old `generation`; refused.
+21. `revoked`: `F`'s key file deleted, and a revocation of the build's roots signed for enrolment
+    by `E`, with the kernel and every bundle entry signed again by `E`. The bootloader applies it,
+    and boots with the build's roots revoked.
+22. `holds`: the same request again, with the sysroot's images. The request changes nothing and is
+    skipped, and the bootloader refuses the build's kernel.
 
 A boot passes when every line it owes appears; a boot after a failed one is not made. A request past
-the enrolled store's bound, a refused write, and a malformed store are covered by the bootloader's
-host tests, since no QEMU firmware gives them on demand. See
-[xtask/README.md § The `enrolment` case](../xtask/README.md#the-enrolment-case) for the lines and
-the logs. CI runs it in each usertest cell.
+the enrolled store's bound, a refused write of the store or a key file, a boot with no entropy, and
+a malformed store are covered by the bootloader's host tests, since no QEMU firmware gives them on
+demand. See [xtask/README.md § The `enrolment` case](../xtask/README.md#the-enrolment-case) for
+the lines and the logs. CI runs it in each usertest cell.
 
 ### Secure Boot (`secureboot` case)
 
-UEFI Secure Boot of the bootloader ([signing.md](signing.md) § Secure Boot) is the firmware's
-check, which only a boot can show. `cargo xtask test secureboot [--arch]` (both arches) generates a
-development PK, KEK and db, signs the installed bootloader with the db key, and boots the current
-sysroot four times, each on a variable store of its own:
+UEFI Secure Boot of the bootloader ([signing.md](signing.md) § Secure Boot) is the firmware's check,
+which only a boot can show. `cargo xtask test secureboot [--arch] [--release]` (both arches)
+generates a development PK, KEK and db, signs the installed bootloader with the db key, builds a
+bootloader whose built-in lock requires Secure Boot, and boots the current sysroot five times, each
+on a variable store of its own:
 
 1. `enrolled`: the signed bootloader, on the Secure Boot firmware with the three keys enrolled.
    The firmware boots it, and the bootloader logs `boot: Secure Boot: on`.
@@ -1515,6 +1547,8 @@ sysroot four times, each on a variable store of its own:
 3. `unsigned`: the bootloader with no signature, likewise refused.
 4. `default`: the installed bootloader on the default firmware. The bootloader logs
    `boot: Secure Boot: off`.
+5. `required`: the bootloader whose lock requires Secure Boot, on the default firmware. It logs
+   `boot: Secure Boot: off` and the lock, and refuses the boot.
 
 The Secure Boot boots run on a firmware pair of their own, since the default pair has no Secure
 Boot on x86_64, and on riscv64 has it only on some distributions; CI takes Arch's `edk2-riscv64`
@@ -1522,7 +1556,7 @@ for riscv64 ([build-system.md](build-system.md) § QEMU and Firmware). A firmwar
 enforce Secure Boot fails the case, naming the firmware, so the case never passes on one that boots
 what it should refuse. See
 [xtask/README.md § The `secureboot` case](../xtask/README.md#the-secureboot-case) for the lines,
-the firmware search and the logs. CI runs it in each usertest cell.
+the firmware search and the logs. CI runs it in each usertest cell, in the cell's profile.
 
 ### GDB stub (`debug-port` case)
 
@@ -1938,9 +1972,9 @@ present), `cargo xtask test --cell usertest --lanes 3` runs the cell's cases in 
 side, each lane on its own copy of the checkout and its cases one after another in the registry's
 order ([xtask/README.md § Cells](../xtask/README.md#cells)): the `terminal` case's boot, the
 `pstore-logd` case's three boots, the `signing` case's eleven boots, the `dma-confinement` case's
-two boots, the `rollback` case's three boots, the `enrolment` case's six boots, the `secureboot`
-case's four boots, the `wedge` case's boots (two on x86_64, four on riscv64), on x86_64 the
-`vmgenid` case's save/restore boot pair, the `storage-roles` case's five boots, the `blk-stall`
+two boots, the `rollback` case's three boots, the `enrolment` case's twenty-two boots, the
+`secureboot` case's five boots, the `wedge` case's boots (two on x86_64, four on riscv64), on x86_64
+the `vmgenid` case's save/restore boot pair, the `storage-roles` case's five boots, the `blk-stall`
 case's boot, the `launch-stall` case's boot, and the `shutdown` case's boots, nine on x86_64 (the
 reboot, the power button and the seven core deaths) and eight on riscv64.
 The `ktest` cell's cases are the `kaslr` case's three boots and the `pstore` case's three; the

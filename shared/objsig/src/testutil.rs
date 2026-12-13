@@ -20,7 +20,7 @@ use std::vec::Vec;
 use crate::attrs::Attributes;
 use crate::cert::{self, CertificateBody, Version};
 use crate::composite::{self, SEED_LEN};
-use crate::store::{AnchorSpec, TrustStore};
+use crate::store::{AnchorSpec, BuiltinLock, TrustStore};
 use crate::trailer::{RecordSpec, encode_trailer, trailer_len};
 use crate::{Arch, KeyId, PublicKey, Role, RoleSet, Signature, Usage, key_id};
 
@@ -107,6 +107,7 @@ pub(crate) fn store(floor: u32, anchors: &[(&Key, Usage)], revoked: &[KeyId]) ->
             key: &key.public,
             usage: *usage,
             local: true,
+            machine_local: false,
             label: "test root",
         })
         .collect();
@@ -114,7 +115,7 @@ pub(crate) fn store(floor: u32, anchors: &[(&Key, Usage)], revoked: &[KeyId]) ->
     let mut revoked = revoked.to_vec();
     revoked.sort_unstable();
     let mut out = vec![0u8; TrustStore::encoded_len(specs.len(), revoked.len()).unwrap()];
-    TrustStore::encode(floor, &specs, &revoked, &mut out).unwrap();
+    TrustStore::encode(floor, BuiltinLock::NONE, &specs, &revoked, &mut out).unwrap();
     out
 }
 

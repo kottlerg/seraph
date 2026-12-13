@@ -133,6 +133,11 @@ pub enum BootError
     /// drop the revocations it holds.
     EnrolledMalformed(crate::enrolment::Malformed),
 
+    /// The effective lock sets `secure_boot_required`, and the firmware's
+    /// Secure Boot state is not on (docs/signing.md § Trust Store, The
+    /// effective lock).
+    SecureBootRequired,
+
     /// The bootloader's own stack reached past `bound` bytes
     /// (`crate::stack::report`): into the band below it, or, in a debug
     /// build, past the warn bound.
@@ -260,6 +265,7 @@ impl BootError
             | BootError::FloorAboveStore { .. }
             | BootError::FloorMalformed(_)
             | BootError::EnrolledMalformed(_)
+            | BootError::SecureBootRequired
             | BootError::StackPeak { .. } => None,
         }
     }
@@ -303,6 +309,10 @@ impl BootError
             {
                 "the enrolled trust store variable is malformed (the UEFI shell's dmpstore -d \
                  TrustStore -guid a53c3964-9d31-4f44-843a-526baa1271b8 deletes it)"
+            }
+            BootError::SecureBootRequired =>
+            {
+                "the trust store's lock requires Secure Boot, and it is not on"
             }
             BootError::StackPeak { .. } => "the bootloader's stack use passed its bound",
         }
@@ -417,6 +427,7 @@ mod tests
             },
             BootError::FloorMalformed(crate::rollback::Malformed::Length(0)),
             BootError::EnrolledMalformed(crate::enrolment::Malformed::Length(0)),
+            BootError::SecureBootRequired,
             BootError::StackPeak { peak: 1, bound: 0 },
         ];
         for v in variants

@@ -9,8 +9,9 @@
 //! swapd's, so svctest never makes one.
 //!
 //! svctest holds three SENDs on vfsd's service endpoint, all seed-only:
-//! `vfsd.mount`, badged `MOUNT_AUTHORITY`, `vfsd.deny`, badged with no
-//! verb bit, and `vfsd.swap`, badged `SWAP_AUTHORITY`. Every `MOUNT` case
+//! `vfsd.mount`, a client badge carrying `MOUNT_AUTHORITY`, `vfsd.deny`, a
+//! client badge with no right, and `vfsd.swap`, a client badge carrying
+//! `SWAP_AUTHORITY`. Every `MOUNT` case
 //! leaves the mount table as it found it: the deny case and the rejection
 //! cases (a mounted path, a mounted partition at a fresh path, a short
 //! path) install nothing and spawn no driver, which each checks through the

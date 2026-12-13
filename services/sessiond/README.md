@@ -23,6 +23,7 @@ svcmgr starts sessiond from `rootfs/system/config/svcmgr/services/sessiond.svc`:
 | `restart` | `on_failure` | A restart ends every session; each interface opens a new one |
 | `critical` | `no` | Without sessiond the system runs with no operator session |
 | `namespace` | `universal` | sessiond resolves the leader's binary and hands each leader a copy of its root |
+| `seed` | `vfsd.sessions logd.sessions` | The session-minter capabilities of vfsd and logd, seed-only names svcmgr publishes without `GRANT`; sessiond holds them unused until their servers serve labels on them (design intent; not yet implemented) |
 | `provides` | `sessiond.operator:grant` | The operator authority, a `SEND\|GRANT` seeded only to the interfaces whose recipes name it |
 | `stop_source` | `program` | svcmgr lists sessiond to oomd as the source of the program class, and creates it contained |
 | `reserve` | `yes` | sessiond lists and stops while the pool outside the system reserve is spent |
@@ -53,7 +54,7 @@ contained.
 
 sessiond is the stop source of the program class
 ([docs/session-supervision.md](../../docs/session-supervision.md) § Stop Sources). Through the
-stop-badged SEND svcmgr hands a stop-authority holder, it lists each started session, ranked
+stop-kind SEND svcmgr hands a stop-authority holder, it lists each started session, ranked
 `RANK_SESSION`, with its node's subtree pages, and each child of a session's leader, a job, ranked
 `RANK_JOB`, with the subtree pages procmgr's `LIST_CHILDREN` reports. It stops a session by
 destroying its leader, and a job with `DESTROY_CHILD` on its leader's handle. It opens no session
@@ -90,6 +91,11 @@ sessiond/
 | Slot | Cap |
 |---|---|
 | `caps[0]` | The service endpoint of `sessiond.operator`, which svcmgr delivers to the provider |
+| `caps[1]` | `vfsd.sessions`, vfsd's session-minter SEND |
+| `caps[2]` | `logd.sessions`, logd's session-minter SEND |
+
+sessiond requests the three at start and holds the two minters in its CSpace unused. It logs an
+error and exits when either is missing.
 
 memmgr's endpoint, procmgr's, the log endpoint and the namespace root come in through
 `ProcessInfo`, so they are not part of the bootstrap round.

@@ -1581,11 +1581,11 @@ unsafe fn populate_child_info(
     };
 
     // Mirror of the log_send derivation, for the system-wide service-
-    // discovery handle. The badge carries only the child's process badge
-    // — without `svcmgr_labels::PUBLISH_AUTHORITY` — so the cap answers
-    // QUERY_ENDPOINT only; svcmgr rejects PUBLISH_ENDPOINT calls whose
-    // badge lacks the verb-bit with `UNAUTHORIZED`. See
-    // `docs/capability-model.md` "verb-bit authority pattern".
+    // discovery handle. The badge carries only the child's process badge, a
+    // client badge with no rights — without `svcmgr_labels::PUBLISH_AUTHORITY`
+    // — so the cap answers QUERY_ENDPOINT only; svcmgr rejects
+    // PUBLISH_ENDPOINT calls whose badge lacks the right with `UNAUTHORIZED`.
+    // See `docs/capability-model.md` § Kind and rights pattern.
     let registry_send_in_child = if universals.registry_send_source != 0
     {
         let proc_side = CapGuard::new(

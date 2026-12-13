@@ -80,8 +80,8 @@ pub struct Caps
     /// The `rtc` class SEND on devmgr's registry endpoint
     /// (`devmgr.class.rtc`), in slot 19.
     pub rtc_class: u64,
-    /// `SEND|GRANT` on svcmgr's service endpoint with no verb bit
-    /// (`svcmgr.grant`), in slot 20.
+    /// `SEND|GRANT` on svcmgr's service endpoint, a client badge with no
+    /// right (`svcmgr.grant`), in slot 20.
     pub svcmgr_grant: u64,
     /// `LIVE_CORE_AUTHORITY`-badged `SEND|GRANT` on crashd's live-core
     /// endpoint (`crashd.core`), in slot 21; `0` in a boot that stages no

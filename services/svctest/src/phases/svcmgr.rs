@@ -824,7 +824,7 @@ fn svcmgr_handover_refused_phase(_caps: &Caps)
 /// `PUBLISH_ENDPOINT` through the per-process SEND must fail the
 /// `PUBLISH_AUTHORITY` gate. svcmgr checks the badge before the attached
 /// cap, so a request with a valid name and no cap replies `UNAUTHORIZED`
-/// only when the process badge lacks the verb-bit; a badge carrying it
+/// only when the process badge lacks the right; a client badge carrying it
 /// would reach the cap check and reply `INSUFFICIENT_CAPS`.
 fn svcmgr_publish_gate_phase(_caps: &Caps)
 {
@@ -848,10 +848,11 @@ fn svcmgr_publish_gate_phase(_caps: &Caps)
 /// consumer cannot mint `HANDOVER_AUTHORITY` from it: the kernel refuses a
 /// re-badge of a badged source with `InvalidArgument`. Lacking
 /// `PUBLISH_AUTHORITY`, it fails the publish gate: a nameful, capless
-/// `PUBLISH_ENDPOINT` through it replies `UNAUTHORIZED`, where the bit would
-/// reach the cap check. Whether the badge carries `HANDOVER_AUTHORITY` is
-/// not observable after the handover; a compile-time assertion beside
-/// `ipc::svcmgr_labels::PUBLISHED_SEND_BADGE` keeps every verb-bit out of it.
+/// `PUBLISH_ENDPOINT` through it replies `UNAUTHORIZED`, where the right
+/// would reach the cap check. Whether the badge carries `HANDOVER_AUTHORITY`
+/// is not observable after the handover; a compile-time assertion beside
+/// `ipc::svcmgr_labels::PUBLISHED_SEND_BADGE` keeps it a client badge with no
+/// rights.
 fn svcmgr_published_send_badged_phase(_caps: &Caps)
 {
     let (registry_cap, ipc_buf) = registry_cap_and_buf("svcmgr_published_send_badged");
@@ -924,7 +925,7 @@ struct StrayCapCase
 }
 
 /// One case per path that answers without taking a cap: every label
-/// svcmgr serves, through a badge that carries no verb bit, and a label it
+/// svcmgr serves, through a client badge that carries no right, and a label it
 /// does not serve. `PUBLISH_ENDPOINT`, the one label that takes a cap,
 /// refuses the badge and deletes the cap it would have stored.
 const STRAY_CAP_CASES: [StrayCapCase; 7] = [
@@ -1050,6 +1051,8 @@ const SEED_ONLY_NAMES: &[&[u8]] = &[
     ipc::published_names::LOGD_FOLLOW,
     ipc::published_names::LOGD_CONTROL,
     ipc::published_names::LOGD_FLUSH,
+    ipc::published_names::VFSD_SESSIONS,
+    ipc::published_names::LOGD_SESSIONS,
     b"devmgr.class.block",
     b"devmgr.class.serial",
     b"devmgr.class.framebuffer",
@@ -1075,7 +1078,7 @@ const PUBLIC_NAMES: &[&[u8]] = &[
 
 /// `QUERY_ENDPOINT` through the per-process SEND refuses every seed-only
 /// name with `UNKNOWN_NAME` and no cap, and resolves the public ones with a
-/// cap. svctest's own non-zero seeds show twenty-four of the refused names
+/// cap. svctest's own non-zero seeds show twenty-six of the refused names
 /// are published; `devmgr.shutdown`, which only pwrmgr seeds, and `devmgr.acpi`,
 /// which only acpid seeds, are published by the same loop as
 /// `devmgr.registry` and `devmgr.bind`, `acpid.power`,
@@ -1113,6 +1116,8 @@ fn svcmgr_seed_only_names_refused_phase(caps: &Caps)
         (caps.logd_follow, "logd.follow"),
         (caps.logd_control, "logd.control"),
         (caps.logd_flush, "logd.flush"),
+        (caps.vfsd_sessions, "vfsd.sessions"),
+        (caps.logd_sessions, "logd.sessions"),
     ]
     {
         assert_ne!(cap, 0, "svcmgr_seed_only_names_refused: no {shown} seed");

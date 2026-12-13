@@ -127,7 +127,7 @@ pub struct StartupInfo {
     pub memmgr_endpoint: u64,
     /// Cap slot of a SEND cap on svcmgr's service endpoint, the
     /// system-wide service-discovery handle. Carries only the per-process
-    /// badge (no `PUBLISH_AUTHORITY` verb-bit) so it can answer
+    /// badge (no `PUBLISH_AUTHORITY` right) so it can answer
     /// `svcmgr_labels::QUERY_ENDPOINT` but not `PUBLISH_ENDPOINT`.
     /// `_start` consumes this to install the cap into the
     /// `registry-client` cache, so later `registry_client::lookup(name)`

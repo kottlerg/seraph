@@ -397,7 +397,7 @@ The supported failure-handling primitives are:
   § Loss of the block device). The driver's exit is then an fs-driver
   crash, as above, unless the request was an `FS_UNMOUNT`, which
   replies success and ends as an unmount (§ Driver exit there).
-- **Unmount.** `UNMOUNT`, on the `MOUNT_AUTHORITY` badge, removes a
+- **Unmount.** `UNMOUNT`, on a badge carrying `MOUNT_AUTHORITY`, removes a
   mount below `/`. vfsd stops resolving lookups across it and sends the
   driver `FS_UNMOUNT`; the driver refuses an unforced unmount `BUSY`
   while a file is open, and the mount is kept. Otherwise vfsd tears the

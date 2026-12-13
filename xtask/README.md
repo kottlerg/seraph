@@ -2874,14 +2874,14 @@ them itself with the runtime's `workflow({scriptPath})` (§ Workflow data script
 cargo xtask release-scope --from <previous tag> [--head <rev>]
 ```
 
-The range runs from `--from` to `--head` (`HEAD` by default). The scope holds `head` and
-`from_sha` (full SHAs), `repo_root`, `tree_at_head` (the working tree is clean and checked out at
-the head), `from_ancestor`, `version_at_head` and `version_at_from` (`[workspace.package] version`
-of the root `Cargo.toml`), `milestones` (the open milestones' titles), for each of its three
-lists the count and the digest of the whole list (`range_file_count`, `range_files_digest`;
-`unit_count`, `units_digest`; `open_issue_count`, `open_issues_digest`), `unit_file_entries` (the
-files of all units together), `digest`, and the three lists whole: `range_files`, `units` and
-`open_issues`.
+The range runs from `--from` to `--head` (`HEAD` by default). The scope holds `from` (`--from` as
+given), `head` and `from_sha` (full SHAs), `repo_root`, `tree_at_head` (the working tree is clean
+and checked out at the head), `from_ancestor`, `version_at_head` and `version_at_from`
+(`[workspace.package] version` of the root `Cargo.toml`), `milestones` (the open milestones'
+titles), for each of its three lists the count and the digest of the whole list (`range_file_count`,
+`range_files_digest`; `unit_count`, `units_digest`; `open_issue_count`, `open_issues_digest`),
+`unit_file_entries` (the files of all units together), `digest`, and the three lists whole:
+`range_files`, `units` and `open_issues`.
 
 The three lists:
 
@@ -2904,14 +2904,16 @@ The fields:
 | Digest | Fields, in order |
 |---|---|
 | a whole list | the list's name (`files`, `units` or `issues`), then each entry's fields |
-| the scope | `summary`, `head`, `from_sha`, `repo_root`, `tree_at_head`, `from_ancestor`, `version_at_head`, `version_at_from`, the count and digest of `files`, `units` and `issues` in that order, `unit_file_entries`, the number of milestones, then each milestone |
+| the scope | `summary`, `from`, `head`, `from_sha`, `repo_root`, `tree_at_head`, `from_ancestor`, `version_at_head`, `version_at_from`, the count and digest of `files`, `units` and `issues` in that order, `unit_file_entries`, the number of milestones, then each milestone |
 | a range file | `path`, `changed`, `at_head`, `kind` |
 | a unit | `sha`, `pr`, `title`, the number of files, then each file |
 | an open Issue | `number`, `title` |
 
-The workflow recomputes every digest: a scope file that is stale, foreign, or altered fails the
-scope's digest or the name it was loaded by, and each list must match its count and digest, so a
-short, empty, or altered unit list ends the run with an error instead of a plan. The command's
+The workflow recomputes every digest: an altered scope file fails the scope's digest or the name it
+was loaded by, a scope read for another `--from` fails the check of `from`, and each list must
+match its count and digest, so a short, empty, or altered unit list ends the run with an error
+instead of a plan. The command removes every other scope's files when it writes one (§ Workflow
+data scripts), so the directory holds no index an earlier call left. The command's
 test `the_digest_of_the_shared_vector_is_pinned` and the workflow's self-test pin the digest of
 the same fields to the same value.
 
@@ -2972,9 +2974,10 @@ Each `digest` is the FNV-1a 64 of `cargo xtask release-scope`, over these fields
 | a list in the scope | its length, then each entry |
 | the whole open-Issue list | `issues`, then each Issue's `number` and `title` (the release scope's digest of the list) |
 
-The workflow recomputes each digest, so a section text that is stale or altered ends the run with
-an error before any reviewer runs, and the reviewers read the attacker model as the document
-states it.
+The workflow recomputes each digest and checks that `section` is the section it was called for, so
+an altered scope, or one of another section, ends the run with an error before any reviewer runs,
+and the reviewers read the attacker model as the document states it. The command removes every
+other scope's files when it writes one (§ Workflow data scripts).
 
 ### Workflow data scripts
 
@@ -2986,10 +2989,14 @@ scope reaches the workflow without passing through a model. Each file is an `exp
 line followed by `return (<JSON>)`, and each stays under the limit however large the scope: the
 scope's JSON text is cut into parts `scope-<digest>.<k>.js` (1-based), each returning
 `{ part, text }`, and the index `scope-<digest>.js`, written last, returns `{ digest, parts }`.
-Every file is written beside its name and renamed onto it, so no reader sees part of one. The
-command prints one JSON object on standard output: `path` (the index), `digest` and `parts`.
-The workflow's one scope agent runs the command and returns `path`; the workflow loads the index
-and each part, joins the parts' texts, parses them, and checks the digest.
+Every file is written beside its name and renamed onto it, so no reader sees part of one. Once
+the index is written, the command removes from its directory every file of another scope (a
+`scope-<digest>.js` or `scope-<digest>.<k>.js` another digest names). It prints one JSON object
+on standard output: `path` (the index), `digest` and `parts`. The workflow's one scope agent
+runs the command and returns `path`; the workflow loads the index and each part, joins the
+parts' texts, parses them, checks the digest, and accepts the scope only when it was read for the
+call's own arguments: `release-review`'s `from` (the release scope's `from` field, `--from` as
+given) and `threat-audit`'s `section`.
 
 ### `cargo xtask issue-edit`
 

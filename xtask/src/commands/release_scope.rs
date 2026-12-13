@@ -307,6 +307,9 @@ fn issue_json(i: &Issue) -> Value
 /// versions, and the open milestones.
 struct Scope
 {
+    /// `--from` as the command was given it, which the workflow compares with
+    /// the tag it was called for.
+    from: String,
     head: String,
     from_sha: String,
     repo_root: String,
@@ -333,6 +336,7 @@ impl Scope
         let unit_file_entries: usize = self.units.iter().map(|u| u.files.len()).sum();
         let mut d = Digest::new();
         d.field("summary")
+            .field(&self.from)
             .field(&self.head)
             .field(&self.from_sha)
             .field(&self.repo_root)
@@ -355,6 +359,7 @@ impl Scope
             d.field(m);
         }
         json!({
+            "from": self.from,
             "head": self.head,
             "from_sha": self.from_sha,
             "repo_root": self.repo_root,
@@ -467,7 +472,7 @@ fn write_whole(path: &Path, text: &str) -> Result<()>
 /// texts joined in order are `data` as JSON; the index `scope-<digest>.js`
 /// returns `{ digest, parts }` and is written last, so it names only parts
 /// already whole. Every file stays under `SCRIPT_LIMIT`, however large the
-/// scope.
+/// scope. The files of every other scope in the directory are then removed.
 pub(super) fn write_scope(root: &Path, dir: &str, name: &str, data: &Value) -> Result<Value>
 {
     let digest = data
@@ -491,11 +496,47 @@ pub(super) fn write_scope(root: &Path, dir: &str, name: &str, data: &Value) -> R
         &index,
         &data_script(name, &json!({ "digest": digest, "parts": parts.len() })),
     )?;
+    remove_other_scopes(&dir, digest)?;
     Ok(json!({
         "path": index.display().to_string(),
         "digest": digest,
         "parts": parts.len(),
     }))
+}
+
+/// The digest a scope file `scope-<digest>.js` or `scope-<digest>.<k>.js` is
+/// named by; `None` for any other name, a partial write's among them.
+fn scope_file_digest(name: &str) -> Option<&str>
+{
+    let rest = name.strip_prefix("scope-")?;
+    let (digest, tail) = rest.split_at_checked(16)?;
+    let part = tail.strip_prefix('.')?.strip_suffix("js")?;
+    let part_ok = part.is_empty()
+        || part
+            .strip_suffix('.')
+            .is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()));
+    (digest.bytes().all(|b| b.is_ascii_hexdigit()) && part_ok).then_some(digest)
+}
+
+/// Remove every scope file in `dir` that another digest names, so the
+/// directory holds only the scope just written and an index an earlier call
+/// left cannot be returned in place of this call's.
+fn remove_other_scopes(dir: &Path, digest: &str) -> Result<()>
+{
+    for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))?
+    {
+        let entry = entry.with_context(|| format!("reading {}", dir.display()))?;
+        let name = entry.file_name();
+        if name
+            .to_str()
+            .and_then(scope_file_digest)
+            .is_some_and(|d| d != digest)
+        {
+            std::fs::remove_file(entry.path())
+                .with_context(|| format!("removing {}", entry.path().display()))?;
+        }
+    }
+    Ok(())
 }
 
 // ── Reading the scope ─────────────────────────────────────────────────────────
@@ -631,6 +672,7 @@ fn read_scope(root: &Path, from: &str, head: &str) -> Result<Scope>
         .context("failed to launch git merge-base")?
         .success();
     Ok(Scope {
+        from: from.to_owned(),
         repo_root: git(root, &["rev-parse", "--show-toplevel"])?
             .trim()
             .to_owned(),
@@ -771,6 +813,7 @@ mod tests
     fn scope() -> Scope
     {
         Scope {
+            from: "v0.1.2".to_owned(),
             head: "h".repeat(40),
             from_sha: "f".repeat(40),
             repo_root: "/repo".to_owned(),
@@ -910,6 +953,55 @@ mod tests
             usize::try_from(parts).unwrap() + 1,
             "a file other than the scope's"
         );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    // Defect caught: an index an earlier call left beside this call's, which
+    // an agent could return in place of the one just written.
+    #[test]
+    fn writing_a_scope_removes_every_other_scope()
+    {
+        let root =
+            std::env::temp_dir().join(format!("seraph-release-scope-old-{}", std::process::id()));
+        let dir = root.join("out");
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in [
+            "scope-00000000000000aa.js",
+            "scope-00000000000000aa.1.js",
+            "scope-00000000000000aa.12.js",
+            "scope-00000000000000aa.js.77.partial",
+            "notes.txt",
+        ]
+        {
+            std::fs::write(dir.join(name), "old").unwrap();
+        }
+        let data = scope().data();
+        let digest = data["digest"].as_str().unwrap().to_owned();
+        write_scope(&root, "out", "release-scope-data", &data).unwrap();
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "notes.txt".to_owned(),
+                "scope-00000000000000aa.js.77.partial".to_owned(),
+                format!("scope-{digest}.1.js"),
+                format!("scope-{digest}.js"),
+            ]
+        );
+        assert_eq!(
+            scope_file_digest("scope-0123456789abcdef.js"),
+            Some("0123456789abcdef")
+        );
+        assert_eq!(
+            scope_file_digest("scope-0123456789abcdef.3.js"),
+            Some("0123456789abcdef")
+        );
+        assert_eq!(scope_file_digest("scope-0123456789abcdef..js"), None);
+        assert_eq!(scope_file_digest("scope-0123456789abcdeg.js"), None);
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

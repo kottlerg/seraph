@@ -383,7 +383,7 @@ const issue_fields = (i) => [i.number, i.title]
 const list_digest = (name, items, fields) => digest([name, ...items.flatMap(fields)])
 const summary_digest = (s) =>
     digest([
-        'summary', s.head, s.from_sha, s.repo_root, s.tree_at_head, s.from_ancestor,
+        'summary', s.from, s.head, s.from_sha, s.repo_root, s.tree_at_head, s.from_ancestor,
         s.version_at_head, s.version_at_from,
         s.range_file_count, s.range_files_digest,
         s.unit_count, s.units_digest,
@@ -413,15 +413,17 @@ const SCOPE_PROMPT = [
 // scope as such data scripts under `<repo_root>/target/xtask/release-scope/`,
 // each under that limit: parts `scope-<digest>.<k>.js` returning `{ part, text
 // }`, whose texts joined in order are the scope as JSON, and the index
-// `scope-<digest>.js` returning `{ digest, parts }`, written last. One agent
-// runs the command and returns only the index's path; the script derives each
-// part's path from it, loads every file, parses the joined text, and accepts
-// the scope only when its recomputed digest matches the digest the files are
-// named by. A transport failure (no result, a path that is not an index, a file
-// that does not load, parts that do not join, a digest mismatch) is asked
-// again, up to SCOPE_ATTEMPTS attempts in all; a failed command ends the stage
-// at once, since running it again fails the same way. A stage that fails names
-// each attempt and its reason.
+// `scope-<digest>.js` returning `{ digest, parts }`, written last; it then
+// removes every other scope's files, so no index an earlier call left remains.
+// One agent runs the command and returns only the index's path; the script
+// derives each part's path from it, loads every file, parses the joined text,
+// and accepts the scope only when its recomputed digest matches the digest the
+// files are named by and it was read for this call's `--from`. A transport
+// failure (no result, a path that is not an index, a file that does not load,
+// parts that do not join, a digest mismatch, a scope of other arguments) is
+// asked again, up to SCOPE_ATTEMPTS attempts in all; a failed command ends the
+// stage at once, since running it again fails the same way. A stage that fails
+// names each attempt and its reason.
 const SCOPE_ATTEMPTS = 3
 const SCOPE_INDEX = /^(\/.*)\/target\/xtask\/release-scope\/scope-([0-9a-f]{16})\.js$/
 
@@ -450,7 +452,8 @@ async function load_scope(prompt, intact) {
     }
 }
 
-// The scope the index at `path` names, as `{ scope }`, or why it is not one.
+// The scope the index at `path` names, as `{ scope }`, or why it is not one;
+// `intact` returns why a loaded scope is not this call's, or null.
 async function read_scope_files(path, intact) {
     const m = SCOPE_INDEX.exec(path)
     if (!m) return 'the returned path is not a scope index: ' + path.slice(0, 300)
@@ -479,16 +482,21 @@ async function read_scope_files(path, intact) {
     } catch (e) {
         return 'the ' + parts + ' parts do not join into the scope'
     }
-    if (!scope || scope.digest !== m[2] || !intact(scope)) {
-        return 'the scope does not match its digest'
-    }
+    if (!scope || scope.digest !== m[2]) return 'the scope does not match its digest'
+    const wrong = intact(scope)
+    if (wrong) return wrong
     if (scope.repo_root.replace(/\/+$/, '') !== m[1]) {
         return 'the scope of ' + scope.repo_root + ' was written under ' + m[1]
     }
     return { scope }
 }
 
-const loaded = await load_scope(SCOPE_PROMPT, (s) => s.digest === summary_digest(s))
+const loaded = await load_scope(SCOPE_PROMPT, (s) =>
+    s.digest !== summary_digest(s)
+        ? 'the scope does not match its digest'
+        : s.from !== FROM
+            ? 'the scope was read for --from ' + s.from + ', not ' + FROM
+            : null)
 if (loaded.error) return { error: loaded.error }
 const summary = loaded.scope
 if (TREE && summary.repo_root.replace(/\/+$/, '') !== TREE.replace(/\/+$/, '')) {

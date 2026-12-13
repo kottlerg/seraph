@@ -7,9 +7,11 @@
 //! field in bits 48..=59 and a kind in bits 60..=63, which
 //! docs/capability-model.md § Kind and rights pattern specifies for every
 //! endpoint that gates labels on its callers' badges. procmgr's main and crash
-//! endpoints and memmgr's mint and decode their badges through this module;
-//! every other verb-gated endpoint still gates its labels on the verb bits of
-//! `VERB_BIT_MASK` (design intent for those; not yet implemented).
+//! endpoints, memmgr's, svcmgr's, logd's master log endpoint and vfsd's service
+//! endpoint mint and decode their badges through this module, and so does the
+//! stop kind every stop source serves; every other verb-gated endpoint still
+//! gates its labels on the verb bits of `VERB_BIT_MASK` (design intent for
+//! those; not yet implemented).
 //!
 //! [`Badge`] reads any `u64` as the three fields and encodes them back;
 //! [`Kind`] and [`Rights`] hold a field's value within its width. A kind or a

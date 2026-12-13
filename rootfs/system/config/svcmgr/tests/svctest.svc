@@ -88,9 +88,9 @@
 # shipped definition seeds it.
 # vfsd.sessions and logd.sessions are vfsd's and logd's session minters, each
 # a SEND of its endpoint's session-minter kind, which only sessiond's recipes
-# and this one seed; the vfsd_caps and logd_sessions phases check that each
-# arrives and that its server refuses it every label. They ride after
-# devmgr.class.block.
+# and this one seed; the vfsd_session_minter and logd_session_minter phases
+# check that each arrives and that its server refuses it every label. They
+# ride after devmgr.class.block.
 # stop_authority = yes delivers svcmgr's stop-kind SEND in the slot
 # after that, through which the svcmgr_stop_service phase stops and lists
 # services and lists the stop sources. pmu_authority = yes delivers svcmgr's

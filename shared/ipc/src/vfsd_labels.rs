@@ -106,8 +106,8 @@ pub const CLIENT_RIGHTS: Rights = MOUNT_AUTHORITY.union(SEED_AUTHORITY).union(SW
 /// ([`crate::published_names::VFSD_SESSIONS`]), which init mints over
 /// identity 0 as [`SESSION_MINTER_BADGE`] onto a SEND it endows svcmgr with,
 /// and which sessiond's recipes and, in test images, svctest's seed. No label
-/// is served on it yet (the per-session namespace labels are #2138's), so
-/// [`served_on`] refuses it every label.
+/// is served on it, so [`served_on`] refuses it every label; minting a
+/// per-session namespace through it is design intent; not yet implemented.
 pub const SESSION_MINTER: Kind = Kind::new::<1>();
 
 /// The badge init mints vfsd's session minter with: [`SESSION_MINTER`] with no

@@ -218,17 +218,17 @@ pub const CRASHD_CORE: &[u8] = b"crashd.core";
 /// SEND on vfsd's service endpoint badged
 /// `vfsd_labels::SESSION_MINTER_BADGE`, of vfsd's session-minter kind: the
 /// capability from which per-session namespace endpoints are to be minted
-/// (docs/capability-model.md § Kind and rights pattern). vfsd serves it no
-/// label yet. init mints it and endows svcmgr with it. Seed-only, without
+/// (docs/capability-model.md § Kind and rights pattern). vfsd serves no label
+/// on it. init mints it and endows svcmgr with it. Seed-only, without
 /// `GRANT`; seeded by sessiond's recipes, and by svctest, whose
-/// `vfsd_caps` phase checks that vfsd refuses it every label.
+/// `vfsd_session_minter` phase checks that vfsd refuses it every label.
 pub const VFSD_SESSIONS: &[u8] = b"vfsd.sessions";
 
 /// SEND on the master log endpoint badged
 /// `log_labels::SESSION_MINTER_BADGE`, of logd's session-minter kind: the
 /// capability from which per-session log endpoints are to be minted
-/// (docs/capability-model.md § Kind and rights pattern). logd serves it no
-/// label yet. svcmgr mints it from its master-log source. Seed-only, without
+/// (docs/capability-model.md § Kind and rights pattern). logd serves no label
+/// on it. svcmgr mints it from its master-log source. Seed-only, without
 /// `GRANT`; seeded by sessiond's recipes, and by svctest, whose
-/// `logd_sessions` phase checks that logd refuses it every label.
+/// `logd_session_minter` phase checks that logd refuses it every label.
 pub const LOGD_SESSIONS: &[u8] = b"logd.sessions";

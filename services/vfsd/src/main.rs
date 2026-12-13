@@ -660,27 +660,27 @@ fn dispatch_service_request(
             // Kind and rights gate (docs/capability-model.md): MOUNT spawns a
             // driver and installs a mount, so only a client badge carrying
             // MOUNT_AUTHORITY reaches the handler.
-            if !served
+            if served
             {
-                std::os::seraph::log!(warn: "MOUNT rejected: badge lacks MOUNT_AUTHORITY");
-                reply.set_status(ipc::vfsd_errors::UNAUTHORIZED);
+                handle_mount_request(recv, ipc_buf, rt, reply);
             }
             else
             {
-                handle_mount_request(recv, ipc_buf, rt, reply);
+                std::os::seraph::log!(warn: "MOUNT rejected: badge lacks MOUNT_AUTHORITY");
+                reply.set_status(ipc::vfsd_errors::UNAUTHORIZED);
             }
         }
         ipc::vfsd_labels::UNMOUNT =>
         {
             // Who may mount may unmount: the same right gates it.
-            if !served
+            if served
             {
-                std::os::seraph::log!(warn: "UNMOUNT rejected: badge lacks MOUNT_AUTHORITY");
-                reply.set_status(ipc::vfsd_errors::UNAUTHORIZED);
+                handle_unmount_request(recv, ipc_buf, rt, reply);
             }
             else
             {
-                handle_unmount_request(recv, ipc_buf, rt, reply);
+                std::os::seraph::log!(warn: "UNMOUNT rejected: badge lacks MOUNT_AUTHORITY");
+                reply.set_status(ipc::vfsd_errors::UNAUTHORIZED);
             }
         }
         ipc::vfsd_labels::GET_SYSTEM_ROOT_CAP =>

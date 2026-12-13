@@ -191,8 +191,8 @@ pub const CLIENT_RIGHTS: Rights = LOG_QUERY_AUTHORITY
 /// ([`crate::published_names::LOGD_SESSIONS`]), which svcmgr mints over
 /// identity 0 from its master-log source as [`SESSION_MINTER_BADGE`] and
 /// which sessiond's recipes and, in test images, svctest's seed. No label is
-/// served on it yet (the per-session log endpoint's labels are #2159's), so
-/// [`served_on`] refuses it every label.
+/// served on it, so [`served_on`] refuses it every label; minting a
+/// per-session log endpoint through it is design intent; not yet implemented.
 pub const SESSION_MINTER: Kind = Kind::new::<1>();
 
 /// The badge svcmgr mints logd's session minter with: [`SESSION_MINTER`] with

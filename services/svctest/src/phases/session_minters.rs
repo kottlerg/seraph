@@ -183,6 +183,9 @@ fn slot_badges(query: u64, phase: &str) -> Vec<u64>
     }
 }
 
+/// A builder of one request message.
+type Request = fn() -> IpcMessage;
+
 /// Check logd's refusals of its session minter (see the module
 /// documentation).
 fn logd_session_minter_phase(caps: &Caps)
@@ -195,15 +198,18 @@ fn logd_session_minter_phase(caps: &Caps)
     assert_ne!(minter, 0, "{phase}: no logd.sessions seed in slot 27");
     assert_ne!(caps.logd_query, 0, "{phase}: no logd.query seed");
 
-    for (msg, shown) in [
-        (slots_request(None), "QUERY_SLOTS"),
-        (log_versioned(QUERY_HISTORY), "QUERY_HISTORY"),
-        (log_versioned(LOG_SUBSCRIBE), "LOG_SUBSCRIBE"),
-        (ipc::log_control::list_request(0), "SINK_LIST"),
-        (log_versioned(SINK_SET), "SINK_SET"),
-    ]
+    // Each request is built inside the loop, so the frame holds one message
+    // at a time.
+    let requests: [(Request, &str); 5] = [
+        (|| slots_request(None), "QUERY_SLOTS"),
+        (|| log_versioned(QUERY_HISTORY), "QUERY_HISTORY"),
+        (|| log_versioned(LOG_SUBSCRIBE), "LOG_SUBSCRIBE"),
+        (|| ipc::log_control::list_request(0), "SINK_LIST"),
+        (|| log_versioned(SINK_SET), "SINK_SET"),
+    ];
+    for (request, shown) in requests
     {
-        let (label, _) = call(minter, &msg, phase);
+        let (label, _) = call(minter, &request(), phase);
         assert_eq!(
             reply_status(label),
             QUERY_DENIED,

@@ -1554,6 +1554,33 @@ const MEMMGR_SWAP_BADGE: u64 = ipc::badge::Badge::with_identity_bits(
 )
 .raw();
 
+/// The SENDs on vfsd's service endpoint init endows svcmgr with, in the order
+/// mount, deny, swap, sessions: client badges carrying `MOUNT_AUTHORITY` alone
+/// (no `SEED_AUTHORITY`, which would hand over the system root), no right
+/// (`DENY_BADGE`) and `SWAP_AUTHORITY` alone, and one of vfsd's
+/// session-minter kind, on which vfsd serves no label. Each is badged, so
+/// svcmgr and the recipes seeding them cannot re-badge one into another
+/// authority. A slot is 0 when vfsd's endpoint is absent or its derive fails.
+fn vfsd_sends(vfsd_service_ep: u64) -> [u64; 4]
+{
+    use ipc::vfsd_labels::{
+        DENY_BADGE, MOUNT_AUTHORITY, SESSION_MINTER_BADGE, SWAP_AUTHORITY, authority_badge,
+    };
+    [
+        authority_badge(MOUNT_AUTHORITY),
+        DENY_BADGE,
+        authority_badge(SWAP_AUTHORITY),
+        SESSION_MINTER_BADGE,
+    ]
+    .map(|badge| {
+        if vfsd_service_ep == 0
+        {
+            return 0;
+        }
+        syscall::cap_derive_badge(vfsd_service_ep, syscall::RIGHTS_EP_SEND, badge).unwrap_or(0)
+    })
+}
+
 /// Start svcmgr, then serve the handover endowment over the bootstrap
 /// protocol.
 ///
@@ -1647,28 +1674,7 @@ fn endow_svcmgr(
     let devmgr_registry_src =
         derive_or_absent(endow.devmgr_registry_ep, syscall::RIGHTS_EP_SEND_GRANT);
 
-    // vfsd service-endpoint SENDs: client badges carrying MOUNT_AUTHORITY
-    // alone (no SEED_AUTHORITY, which would hand over the system root), no
-    // right (DENY_BADGE), and SWAP_AUTHORITY alone, and one of vfsd's
-    // session-minter kind, on which vfsd serves no label yet. Each is badged,
-    // so svcmgr and the recipes seeding them cannot re-badge one into another
-    // authority.
-    let vfsd_send = |badge: u64| {
-        if endow.vfsd_service_ep == 0
-        {
-            return 0;
-        }
-        syscall::cap_derive_badge(endow.vfsd_service_ep, syscall::RIGHTS_EP_SEND, badge)
-            .unwrap_or(0)
-    };
-    let vfsd_mount = vfsd_send(ipc::vfsd_labels::authority_badge(
-        ipc::vfsd_labels::MOUNT_AUTHORITY,
-    ));
-    let vfsd_deny = vfsd_send(ipc::vfsd_labels::DENY_BADGE);
-    let vfsd_swap = vfsd_send(ipc::vfsd_labels::authority_badge(
-        ipc::vfsd_labels::SWAP_AUTHORITY,
-    ));
-    let vfsd_sessions = vfsd_send(ipc::vfsd_labels::SESSION_MINTER_BADGE);
+    let [vfsd_mount, vfsd_deny, vfsd_swap, vfsd_sessions] = vfsd_sends(endow.vfsd_service_ep);
     // memmgr's swap authority (`MEMMGR_SWAP_BADGE`), with GRANT, since each
     // swap label but SWAP_DONE moves a cap to memmgr.
     let memmgr_swap = if endow.memmgr_service_ep == 0
@@ -1692,8 +1698,8 @@ fn endow_svcmgr(
 
     // The CAPS rounds: the positional slot list [service, bootstrap, rootfs,
     // devmgr_reg, vfsd_mount, vfsd_deny, vfsd_swap, entropy, memmgr_swap, pmu,
-    // vfsd_sessions], split over as many rounds as it needs, each carrying the present caps of its window, named
-    // by its presence word, and the count of CAPS rounds after it. The
+    // vfsd_sessions], split over as many rounds as it needs, each carrying
+    // the present caps of its window, named by its presence word, and the count of CAPS rounds after it. The
     // LOGD_SOURCES round is always terminal, so no earlier round is.
     let caps_rounds = svcmgr_endowment::encode_caps(&svcmgr_endowment::CapsRound {
         service_ep: service_copy,

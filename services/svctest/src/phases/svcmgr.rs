@@ -876,7 +876,7 @@ fn svcmgr_published_send_badged_phase(_caps: &Caps)
     let rebadged = syscall::cap_derive_badge(
         published,
         syscall::RIGHTS_EP_SEND,
-        ipc::svcmgr_labels::HANDOVER_AUTHORITY,
+        ipc::svcmgr_labels::HANDOVER_BADGE,
     );
     if let Ok(forged) = rebadged
     {

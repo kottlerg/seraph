@@ -448,7 +448,7 @@ fn publish_logd_names(registry: &mut registry::Registry, source: u64)
             Visibility::SeedOnly,
         ),
         // logd.sessions — logd's session minter, a SEND of its session-minter
-        // kind, on which logd serves no label yet. Seed-only, without
+        // kind, on which logd serves no label. Seed-only, without
         // `GRANT`: sessiond's recipes and svctest's seed it.
         (
             ipc::published_names::LOGD_SESSIONS,

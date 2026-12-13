@@ -222,8 +222,9 @@ holds and signs in the configuration role under `<dir>/index` (a subdirectory or
 suffix in those directories fails the pack), the drivers directories' index (`DRIVER_TREES` in
 `src/signing/mod.rs`: `system/services/drivers/` and `system/tests/drivers/`), which the pack writes
 from the driver images the directory holds that the image it composes holds (`test-dma` and
-`system/tests/drivers/` only in a test image), naming each with the SHA-512 of its signed body, and
-signs in the configuration role under `<dir>/index` (a subdirectory or a file that is not an ELF
+`system/tests/drivers/` only in a services-layer image or a test image), naming each with the
+SHA-512 of its signed body, and signs in the configuration role under `<dir>/index` (a subdirectory
+or a file that is not an ELF
 image fails the pack), and every other file a bundle list names, the configuration files installed
 under `/system/config/` (the configuration role, in which the bootloader verifies a bundle entry
 under `/system/config/`, a platform table excepted). A pack refuses a bundle whose list does not

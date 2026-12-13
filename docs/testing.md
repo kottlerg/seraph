@@ -162,8 +162,9 @@ images and the layer rules above are unchanged.
   names `/data`, which the session's view does not hold: usertest starts in `/files` and starts each
   tester there, with that directory's path, so the tester's `std::env::current_dir` reports it
   (#2141); from #2151 the directory is the `/scratch` of the tester's job. The `shell` tester's
-  read-only fixture is `/system/tests/data/test.txt`, reached through the test profile's read-only
-  view of `/system` (#2141), and from #2151 a file of the `shell` tester's app tree. From #2151
+  read-only fixture is `/system/tests/data/test.txt`, which it shares with svctest (#2122), reached
+  through the test profile's read-only view of `/system` (#2141); from #2151 the `shell` tester
+  writes its fixture into its job's `/scratch` instead. From #2151
   usertest and every tester are apps: usertest leads the session as one, and each tester runs in the
   launch view the view service composes for it, with what its manifest asks and the test profile's
   image grants allow (#2155). usertest keeps the reporting marker, and each tester the contract
@@ -304,10 +305,11 @@ default. A test fixture under `services/fixtures/` ships none: svctest's phases 
   rely on this line for the verdict.
 - The tester drives the program under test, `/programs/<name>`, through its real I/O surface — stdio
   (via `std::process::Command` with `Stdio::piped()`), argv, environment, filesystem — and asserts
-  whatever invariant fits that program. From #2141 a tester's fixtures are in the working directory
-  usertest starts it in, and no tester names `/data` (§ Harnesses in sessions; design intent; not
-  yet implemented, #2141). From #2151 the tester starts its subject through `/commands` or its job
-  badge, never by a path (design intent; not yet implemented, #2151).
+  whatever invariant fits that program. From #2141 a tester writes its fixtures only in the working
+  directory usertest starts it in, reads a read-only fixture only under `/system/tests/data/`, and
+  names no `/data` (§ Harnesses in sessions; design intent; not yet implemented, #2141). From #2151
+  the tester starts its subject through `/commands` or its job badge, never by a path (design
+  intent; not yet implemented, #2151).
 
 ### Seeds
 
@@ -417,14 +419,14 @@ procmgr's verified read, which every pack signs ([signing.md](signing.md) § Sig
 Design intent; not yet implemented (§ Harnesses in sessions): the test sets and their stores install
 under `/system/tests/` (#2130, which names their paths). The services layer's profiles and image
 policy, the test profile, and sessiond's usertest-image recipe are test features, each present where
-sessiond or svcmgr reads it only in the image its harness stages (#2135, #2141). No tester names
-`/data`: the `shell` tester's fixture is `/system/tests/data/test.txt`, and the command-line
-testers make their fixture directories in the working directory usertest starts them in (#2141);
-`/data/test.txt` stays svctest's. From #2151 usertest
-and the testers are test apps of the programs layer's test sets; the `leader` fixture,
-`stdiotest` and the job the `leader` fixture starts for svctest's session phases are test apps of
-the services layer's test sets; `/programs/` is removed; and the program-role fixtures svctest
-itself creates stay under `/system/tests/fixtures/programs/`.
+sessiond or svcmgr reads it only in the image its harness stages (#2135, #2141). `test.txt`, the
+fixture svctest and the `shell` tester share, moves to `/system/tests/data/test.txt` (#2122). No
+tester names `/data`: the command-line testers make their fixture directories in the working
+directory usertest starts them in (#2141). From #2151 usertest and the testers are test apps of the
+programs layer's test sets; the `leader` fixture, `stdiotest` and the job the `leader` fixture
+starts for svctest's session phases are test apps of the services layer's test sets; `/programs/` is
+removed; and the program-role fixtures svctest itself creates stay under
+`/system/tests/fixtures/programs/`.
 
 ---
 

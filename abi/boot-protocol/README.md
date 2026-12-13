@@ -82,18 +82,22 @@ A compliant bootloader MUST NOT:
 - Include in `BootInfo.mmio_apertures` any region that is inaccessible,
   RAM (a region the memory map classifies as `Usable`, `Loaded`,
   `AcpiReclaimable`, or `Persistent`), or reserved for firmware's exclusive
-  use: UEFI runtime-services code and data, ACPI NVS, and firmware-reserved
-  memory that no naming source names as a device's registers or frame buffer.
+  use: UEFI runtime-services code and data, ACPI NVS, firmware-reserved
+  memory that no naming source names as a device's registers or frame buffer,
+  and a range the memory map reports as MMIO (`EfiMemoryMappedIO`,
+  `EfiMemoryMappedIOPortSpace`) that no naming source names, which the
+  firmware keeps for its runtime services (its variable store's flash among
+  them on EDK2 and OVMF).
   The naming sources are a firmware table, the device tree, the framebuffer,
   and a register window the bootloader fixes at the address the platform it is
   built for defines (a UART, RTC, or ECAM window). Such a fixed window holds
   only on that platform: a bootloader that cannot identify the platform it
   runs on applies it on every boot of its architecture on which it uses that
   window (the reference bootloader: every riscv64 boot whose ACPI validates).
-  A region firmware reports as reserved MAY be included where a naming source
-  names it (the GOP framebuffer, an interrupt controller, an ECAM window). A
-  PCI window placed by a layout heuristic rather than named by such a source
-  MUST exclude every range the memory map describes other than MMIO. The
+  A region firmware reports as reserved or as MMIO MAY be included where a
+  naming source names it (the GOP framebuffer, an interrupt controller, an ECAM
+  window). A PCI window placed by a layout heuristic rather than named by such
+  a source MUST exclude every range the memory map describes. The
   reference bootloader's rule, and the platform its riscv64 fixed windows
   assume, are in
   [core/boot/docs/firmware-parsing.md](../../core/boot/docs/firmware-parsing.md)

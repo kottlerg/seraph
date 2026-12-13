@@ -131,11 +131,39 @@ pub const CLASS_PROGRAM: u64 = 1;
 
 /// The rank of every candidate of the service class.
 pub const RANK_SERVICE: u64 = 0;
-/// The program class's rank of a job: a child of a session's leader with
-/// every process below it.
-pub const RANK_JOB: u64 = 0;
-/// The program class's rank of a whole session, stopped after its jobs.
-pub const RANK_SESSION: u64 = 1;
+/// The program class's rank of a job of rank `r` (a child of a session's
+/// leader with every process below it): `r` itself, below `2^32` by its
+/// type, so every job ranks below every session ([`rank_session`])
+/// (docs/session-supervision.md § Stop Sources).
+#[must_use]
+pub const fn rank_job(r: u32) -> u64
+{
+    r as u64
+}
+
+/// The program class's rank of a whole session of rank `r`: `2^32 + r`,
+/// so a session is stopped after every job, whatever either's `r`.
+#[must_use]
+pub const fn rank_session(r: u32) -> u64
+{
+    SESSION_RANK_BASE + r as u64
+}
+
+/// The rank every program-class rank of a session is offset by: `2^32`,
+/// past every job's.
+pub const SESSION_RANK_BASE: u64 = 1 << 32;
+
+/// The program class's rank of a job of rank 0, every job's until a profile
+/// gives its sessions a rank of their own.
+pub const RANK_JOB: u64 = rank_job(0);
+/// The program class's rank of a whole session of rank 0, every session's
+/// until a profile gives it a rank of its own.
+pub const RANK_SESSION: u64 = rank_session(0);
+
+/// The least rank above every session's: `2^33`.
+pub const RANK_ABOVE_SESSIONS: u64 = SESSION_RANK_BASE << 1;
+
+const _: () = core::assert!(rank_session(u32::MAX) < RANK_ABOVE_SESSIONS);
 
 /// The reply label of a handled request.
 pub const SUCCESS: u64 = 0;

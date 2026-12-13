@@ -985,24 +985,40 @@ mod tests
 }
 
 /// Proofs of the gate's contract (`crate::property`, docs/testing.md
-/// § Bounded verification) over sessiond's table, the pilot's.
+/// § Bounded verification) over sessiond's tables, the pilot's: its service
+/// endpoint's and its stop endpoint's.
 #[cfg(kani)]
 mod proofs
 {
     use crate::{property, sessiond_labels};
 
     /// Every label, badge, capability set and request of up to 6 data words is
-    /// decided by the first check that fails, its badge decoded at its bits,
-    /// its capabilities deleted when it is refused, and its reply the refusal's.
-    /// The longest loop is the byte compare of the admitted request's 6 data
-    /// words with the message's, 48 bytes, so an unwind bound of 50 covers it
-    /// and the search of the 6 rows and the walks of the 4 capabilities.
+    /// decided by the service table's first check that fails, its badge
+    /// decoded at its bits, its capabilities deleted when it is refused, and
+    /// its reply the refusal's. The longest loop is the byte compare of the
+    /// admitted request's 6 data words with the message's, 48 bytes, so an
+    /// unwind bound of 50 covers it and the search of the 6 rows and the walks
+    /// of the 4 capabilities.
     #[kani::proof]
     #[kani::unwind(50)]
-    fn every_request_is_decided_by_the_first_failing_check()
+    fn every_service_request_is_decided_by_the_first_failing_check()
     {
         property::request_gate_holds(
-            &sessiond_labels::TABLE,
+            &sessiond_labels::SERVICE_TABLE,
+            &property::any_message::<6>(),
+            kani::any(),
+            kani::any(),
+        );
+    }
+
+    /// As [`every_service_request_is_decided_by_the_first_failing_check`],
+    /// over the stop table's 2 rows.
+    #[kani::proof]
+    #[kani::unwind(50)]
+    fn every_stop_request_is_decided_by_the_first_failing_check()
+    {
+        property::request_gate_holds(
+            &sessiond_labels::STOP_TABLE,
             &property::any_message::<6>(),
             kani::any(),
             kani::any(),

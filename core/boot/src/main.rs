@@ -3387,9 +3387,10 @@ unsafe fn step9_populate_boot_info(
     // SAFETY: the tables are identity-mapped and nothing writes them.
     unsafe { arch::current::populate_kernel_mmio(firm, tables, &mut kernel_mmio) };
 
-    // mmio_apertures: merge firmware-table seeds with the raw UEFI MMIO
-    // descriptors. Both ACPI and DTB parsers are tried on every architecture;
-    // derive_mmio_apertures merges duplicates.
+    // mmio_apertures: the windows the firmware tables, the arch defaults and
+    // the framebuffer name, clipped by the UEFI map; the map's MMIO
+    // descriptors are no source of their own. Both ACPI and DTB parsers are
+    // tried on every architecture; derive_mmio_apertures merges duplicates.
     // The buffers step 6 sized from the seeders' count pass. The ACPI
     // seeder's layout-heuristic PCI windows go to their own buffer:
     // derive_mmio_apertures clips them harder than the named seeds
@@ -3442,9 +3443,8 @@ unsafe fn step9_populate_boot_info(
     }
     let (mut seed_count, heuristic_count) = seeds.written;
     // GOP linear framebuffer: UEFI typically reports it as
-    // `EfiReservedMemoryType` rather than `EfiMemoryMappedIO`, so
-    // `derive_mmio_apertures` cannot recover it from the UEFI map alone.
-    // Seed it explicitly when present. The framebuffer's identity dies
+    // `EfiReservedMemoryType`, and no firmware table names it, so only GOP
+    // does. Seed it explicitly when present. The framebuffer's identity dies
     // at `ExitBootServices` (only GOP knows it pre-exit), so the
     // bootloader is the only entity that can carry this aperture
     // through to userspace.

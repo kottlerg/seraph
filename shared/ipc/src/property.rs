@@ -2665,18 +2665,16 @@ pub(crate) fn client_gates_hold(opcode: u64, raw: u64, more: u16)
     );
 }
 
-/// The request gate's checks on `msg`, badged `badge`: sessiond's table
-/// decides it as [`request_gate_holds`] says, a badge holding `shape`'s bytes 6
-/// and 7 as rights too admitted as one without them, and `shape`'s bytes 2 to 5
-/// read as two rights sets intersect as [`rights_intersect_holds`] says.
+/// The request gate's checks on `msg`, badged `badge`: each table of
+/// sessiond's, its service endpoint's and its stop endpoint's, decides it as
+/// [`request_gate_holds`] says, a badge holding `shape`'s bytes 6 and 7 as
+/// rights too admitted as one without them, and `shape`'s bytes 2 to 5 read as
+/// two rights sets intersect as [`rights_intersect_holds`] says.
 fn request_gates_hold(msg: &IpcMessage, badge: u64, shape: u64)
 {
-    request_gate_holds(
-        &sessiond_labels::TABLE,
-        msg,
-        badge,
-        u16::from_le_bytes([byte(shape, 6), byte(shape, 7)]),
-    );
+    let more = u16::from_le_bytes([byte(shape, 6), byte(shape, 7)]);
+    request_gate_holds(&sessiond_labels::SERVICE_TABLE, msg, badge, more);
+    request_gate_holds(&sessiond_labels::STOP_TABLE, msg, badge, more);
     rights_intersect_holds(
         u16::from_le_bytes([byte(shape, 2), byte(shape, 3)]),
         u16::from_le_bytes([byte(shape, 4), byte(shape, 5)]),

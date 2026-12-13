@@ -69,6 +69,14 @@ pub struct ServiceEntry
     /// fresh RECV from this slot and re-serves it, so the published SEND
     /// stays valid across the crash and cached client caps keep resolving.
     pub provided_endpoint: u64,
+    /// Persistent stop endpoint svcmgr created for a `stop_endpoint = yes`
+    /// service: the source half, held like [`Self::provided_endpoint`] for
+    /// the service's life. Each instance receives a RECV derivation in the
+    /// slot after its seeds and authority caps, and
+    /// `svcmgr_labels::LIST_STOP_SOURCES` hands a stop-authority holder its
+    /// stop-badged SEND on this endpoint in place of the service endpoint.
+    /// Zero for every other service.
+    pub stop_endpoint: u64,
     /// VFS path used to respawn this service via svcmgr-side walk +
     /// `CREATE_FROM_FILE`. The sole restart source: every restartable
     /// service is reloaded from the filesystem.
@@ -157,6 +165,7 @@ impl ServiceEntry
             instance: 0,
             aspace_cap: 0,
             provided_endpoint: 0,
+            stop_endpoint: 0,
             vfs_path: String::new(),
             restart_policy: 0,
             system_critical: false,

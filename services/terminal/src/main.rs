@@ -10,7 +10,7 @@
 //! from two sources — the virtio-input keyboard (#110) and serial RX (#66) —
 //! and output renders on the framebuffer (#67) and mirrors to serial TX (#66).
 //! The terminal is an interface of sessiond (`session.rs`): it opens the
-//! session through the `sessiond.operator` SEND, handing over the leader's
+//! session through the `sessiond.console` SEND, handing over the leader's
 //! pipes and death relay, and sessiond creates the leader (the shell its
 //! recipe names), so the terminal holds no process handle and no namespace.
 //!
@@ -269,7 +269,7 @@ fn pump_stream<R: std::io::Read>(mut reader: R, tx: &Sender<Msg>)
 
 /// Pull the bootstrap rounds; expect slots 0 to 3 from the recipe's
 /// `seed = devmgr.class.input devmgr.class.framebuffer devmgr.class.serial
-/// sessiond.operator`, in that order. `None` when any is absent.
+/// sessiond.console`, in that order. `None` when any is absent.
 fn bootstrap_seeds(creator_ep: u64, ipc_buf: *mut u64) -> Option<[u64; 4]>
 {
     if creator_ep == 0

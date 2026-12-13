@@ -18,5 +18,5 @@ restart           = on_failure
 critical          = no
 namespace         = none
 provides          = pwrmgr.shutdown:client+shutdown pwrmgr.deny:client
-seed              = devmgr.shutdown acpid.power logd.flush
+seed              = devmgr.shutdown acpid.power logd.flush sessiond.shutdown
 shutdown_actuator = pwrmgr.shutdown

@@ -17,8 +17,9 @@
 //! logged and changes nothing. The list reports each service a stop would
 //! stop with the pages its budget node and subtree hold, read through the
 //! node handle svcmgr asked procmgr for at the service's create. The list of
-//! sources hands out, per running `stop_source` service, a SEND on its
-//! service endpoint badged with the stop bit. See
+//! sources hands out, per running `stop_source` service, a SEND badged with
+//! the stop bit on its stop endpoint, or on its service endpoint when it has
+//! none. See
 //! `services/svcmgr/docs/ipc-interface.md` § Stop authority.
 
 use ipc::serve::Reply;
@@ -308,7 +309,9 @@ pub(crate) fn handle_list_candidates(
 /// Handle `svcmgr_labels::LIST_STOP_SOURCES`: one page of the running
 /// services whose recipes set `stop_source`, from the slot cursor in
 /// `data[0]`, each with its class and, in the cap slot of its index, a SEND
-/// on its service endpoint badged `stop_labels::STOP_BADGE`, of the stop kind.
+/// badged `stop_labels::STOP_BADGE`, of the stop kind, on its stop endpoint
+/// when its recipe sets `stop_endpoint` and on its service endpoint
+/// otherwise.
 ///
 /// A badge not of the stop kind is `UNAUTHORIZED`. Slots are examined
 /// in table order from the cursor; a source whose SEND svcmgr cannot derive
@@ -352,15 +355,22 @@ pub(crate) fn handle_list_stop_sources(msg: &IpcMessage, state: &SvcmgrState, re
         {
             continue;
         };
-        if !service_running(svc) || svc.provided_endpoint == 0
+        // A source with a stop endpoint of its own is stopped there, apart
+        // from the requests of its service endpoint.
+        let endpoint = if svc.stop_endpoint == 0
+        {
+            svc.provided_endpoint
+        }
+        else
+        {
+            svc.stop_endpoint
+        };
+        if !service_running(svc) || endpoint == 0
         {
             continue;
         }
-        let Ok(send) = syscall::cap_derive_badge(
-            svc.provided_endpoint,
-            syscall::RIGHTS_EP_SEND,
-            stop_labels::STOP_BADGE,
-        )
+        let Ok(send) =
+            syscall::cap_derive_badge(endpoint, syscall::RIGHTS_EP_SEND, stop_labels::STOP_BADGE)
         else
         {
             crate::log!(

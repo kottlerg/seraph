@@ -82,7 +82,7 @@ overlap with the MCFG-derived seeds is collapsed by `derive_mmio_apertures` (see
 [firmware-parsing.md](firmware-parsing.md) §"`mmio_apertures` construction"). Like the MCFG
 heuristic windows, the default PCI windows ignore the memory map (the riscv64 64-bit window `[16
 GiB, 32 GiB)` covers RAM on a virt guest with more than about 14 GiB); `derive_mmio_apertures` keeps
-only the parts of a heuristic window the map leaves undescribed or reports as MMIO (see
+only the parts of a heuristic window the map leaves undescribed (see
 [firmware-parsing.md](firmware-parsing.md) §"Firmware exclusion").
 
 Every signature outside this table is ignored by the bootloader. Userspace consumes

@@ -77,18 +77,19 @@ terminal/
   sessiond ends the terminal's sessions whatever ends the terminal. For each
   session it makes the leader's three pipes and death relay with
   `std::os::seraph::process::SessionStdio`, opens the session through its
-  `sessiond.operator` seed, hands over the pipes, and starts it
+  `sessiond.console` seed, hands over the pipes, and starts it
   ([sessiond IPC Interface](../../services/sessiond/docs/ipc-interface.md)).
   sessiond creates the leader, the shell its own recipe names, so the terminal
   holds no process handle and no namespace. When the relay gives the leader's
   end, the terminal opens a new session. It registers again when a new
   sessiond instance answers `UNKNOWN_INTERFACE`, waits for the pressure level
-  to change while sessiond answers `MEMORY_CRITICAL`, and asks again after a
-  second on any other refusal.
+  to change while sessiond answers `MEMORY_CRITICAL`, logs
+  `OPEN_SESSION refused, shutting down` once on a `SHUTTING_DOWN` refusal and asks again after its
+  retry wait, and asks again after a second on any other refusal.
 - **Supervision**: a non-bootstrap svcmgr service
   (`/system/config/svcmgr/services/terminal.svc`), `critical = no`,
   `restart = on_failure`, `namespace = none`, seeded with the input,
-  framebuffer and serial class SENDs and `sessiond.operator`. It autostarts on
+  framebuffer and serial class SENDs and `sessiond.console`. It autostarts on
   a normal `cargo xtask run`, launched by svcmgr once logd has opened its
   console writers, since it writes the serial driver
   ([svcmgr service definitions](../../services/svcmgr/docs/service-definitions.md#serial-clients)

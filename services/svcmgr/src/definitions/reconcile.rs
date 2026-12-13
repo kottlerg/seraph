@@ -843,6 +843,7 @@ fn attempt_launch(
     entry.thread_cap = launched.thread_cap;
     entry.process_handle = launched.process_handle;
     entry.provided_endpoint = launched.provided_endpoint;
+    entry.stop_endpoint = launched.stop_endpoint;
     entry.node_handle = launched.node_handle;
     entry.launched = true;
     if table.install(idx, entry, recipe).is_none()

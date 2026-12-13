@@ -745,24 +745,31 @@ the `kaslr` case.
 Whether the running system can change and delete a firmware variable written with the boot-chain
 lock's attributes decides whether the lock is in force on a firmware ([boot-media.md](boot-media.md)
 § Firmware Variable Store). ktest's case `integration::varstore_isolation` (Tier 2, in every ktest
-boot on both architectures) maps the variable store's flash, at each base the architecture's
-`varstore` module names, through the boot `Mmio` aperture that covers it, finds the one valid
+boot on both architectures) looks for a boot `Mmio` aperture over the variable store's flash, at
+each base the architecture's `varstore` module names, and where one covers a base maps the flash
+through it, finds the one valid
 `SecurityFloor` record, and from child threads changes its data and deletes it as the firmware's
 flash driver does (one 32-bit command on riscv64's two 16-bit devices, byte by byte on x86_64's
 8-bit one), then, when both reached the flash, writes it anew in the erased space after the last
 record. It logs each attempt as reached, unchanged, other or faulted with its cause, and ends with
 one verdict line: `writable` when the three reached the flash, `refused` when the change and the
 delete each left it unchanged or faulted and the record reads back intact, `unreachable` when no
-aperture covers a base. It fails on any other result: no firmware volume at any covered base, no
-healthy store or no valid record behind one, mixed outcomes, or a restore that did not reach the
-flash. The verdict is judged by `cargo xtask test varstore` (on the ktest bundle), which boots each
-firmware of its run table, each on a fresh store seeded with `SecurityFloor` at the build's floor,
+aperture reaches into the window at any base. It fails on any other result: an aperture that
+reaches into a window without covering it, no firmware volume at any covered base, no healthy store
+or no valid record behind one, mixed outcomes, or a restore that did not reach the flash. The
+bootloader hands on no aperture over the store
+([core/boot/docs/firmware-parsing.md](../core/boot/docs/firmware-parsing.md) § Firmware
+exclusion), so on a launch with no test-only window the case asserts that exclusion. The verdict is
+judged by `cargo xtask test varstore` (on the ktest bundle), which boots each firmware of its run
+table, each on a fresh store seeded with `SecurityFloor` at the build's floor,
 to the case's verdict, requires the verdict measured on that firmware and the bootloader's line that
 the lock is not in force where that firmware logs it, and compares the store file with its state
-before the boot. The runs are riscv64's EDK2 (`writable`), and on x86_64 OVMF without SMM
-(`writable`), OVMF with SMM (`unreachable`), and OVMF with SMM with an ACPI `MCFG` that names a
-window at the store's flash, so the bootloader hands the flash on and the case's write reaches the
-device as the kernel's would (`refused`). After `writable` the seeded record must be changed and
+before the boot. The runs are riscv64's EDK2 (`unreachable`), and on x86_64 OVMF without SMM
+(`unreachable`), OVMF with SMM (`unreachable`), and each OVMF build again with an ACPI `MCFG`
+that names a window at the store's flash, so the bootloader hands the flash on as a named window and
+the case's write reaches the device as the kernel's would: without SMM (`writable`), with SMM
+(`refused`). riscv64 has no such run: QEMU refuses `-acpitable` there, and the EDK2 publishes no
+device tree to name a window in. After `writable` the seeded record must be changed and
 deleted, and the one valid `SecurityFloor` the record the case restored, holding the same floor, and
 a second boot of the same store must read that floor; after `refused` or `unreachable` the seeded
 record must be the one valid `SecurityFloor`, unchanged. A firmware whose result changes changes its
@@ -1212,10 +1219,13 @@ ends in a power-off instead. `cargo xtask test shutdown --cause reboot [--arch]`
 2. Boot the current sysroot once with a QMP socket. The fixture logs
    `reboot fixture: requesting REBOOT` and sends pwrmgr `REBOOT`. On x86_64 pwrmgr has acpid write
    the FADT's `RESET_VALUE` to its `RESET_REG` (acpid logs `resetting, RESET_REG=`); on riscv64 it
-   makes the SBI system reset call (cold reboot).
-3. QEMU runs with `-no-reboot`, so the reset ends it. The test passes on the fixture's line, on
-   x86_64 acpid's line, a QMP `SHUTDOWN` event whose reason is `guest-reset` (a power-off gives
-   `guest-shutdown`), and QEMU's own exit.
+   makes the SBI system reset call (cold reboot). Before the reset pwrmgr ends every session
+   through sessiond's `END_SESSIONS`.
+3. QEMU runs with `-no-reboot`, so the reset ends it. The test passes on the fixture's line,
+   sessiond's `every session ended for shutdown` line and then pwrmgr's `sessions ended: ` line
+   before the reset (on x86_64 before acpid's `resetting, RESET_REG=` line, which it requires too),
+   a QMP `SHUTDOWN` event whose reason is `guest-reset` (a power-off gives `guest-shutdown`), and
+   QEMU's own exit.
 4. Remove the recipe and repack the images in that layout again, whatever the outcome.
 
 See [xtask/README.md § The `shutdown` case](../xtask/README.md#the-shutdown-case) for the command.
@@ -1233,10 +1243,13 @@ hardware-reduced ACPI with no fixed power button) checks it host-side:
    terminal's READY line.
 2. Send QMP `system_powerdown`, which on q35 sets `PWRBTN_STS` in the PM1 event block and
    raises the SCI. acpid's event thread finds the press and logs `power button pressed`; pwrmgr,
-   waiting in acpid's `WAIT_EVENT`, logs `power button: shutting down` and powers off through
-   acpid's `SLEEP(5)` (acpid logs `sleep: entering S5, PM1a_CNT=`).
-3. The test passes on the three lines, a QMP `SHUTDOWN` event whose reason is `guest-shutdown`, and
-   QEMU's own exit.
+   waiting in acpid's `WAIT_EVENT`, logs `power button: shutting down`, ends every session through
+   sessiond's `END_SESSIONS` (sessiond logs `every session ended for shutdown`, pwrmgr
+   `sessions ended: `) and powers off through acpid's `SLEEP(5)` (acpid logs
+   `sleep: entering S5, PM1a_CNT=`).
+3. The test passes on those lines, awaited in order (acpid's press line and pwrmgr's `power button:
+   shutting down`, then sessiond's line, then pwrmgr's `sessions ended: `, then acpid's sleep
+   line), a QMP `SHUTDOWN` event whose reason is `guest-shutdown`, and QEMU's own exit.
 
 See [xtask/README.md § The `shutdown` case](../xtask/README.md#the-shutdown-case) for the
 command and [services/acpid/README.md](../services/acpid/README.md) § Events for the event path.
@@ -1996,9 +2009,12 @@ beside sessiond, as a stop source of the program class and that a job it started
 its `oom_policy` phase has it start a job that oomd stops before memhog. The `oom_policy` phase also
 opens an operator session whose leader, the `leader` fixture, runs
 `/system/tests/fixtures/programs/crashme oom-hold 512`, a job oomd stops before `stopsrc`'s, and
-svctest's `sessiond_operator` phase checks sessiond's operator interface; oomd is a default service,
-which every svctest boot stages, and every svctest boot stages sessiond's test recipe in place of
-its default one, which names the `leader` fixture (`/system/tests/fixtures/programs/leader`) as the
+svctest's `sessiond_operator` phase checks sessiond's operator interface, its gates' refusals of a
+label its endpoint does not serve and of a missing right (`END_SESSIONS` and `RESUME_SESSIONS` among
+them), its stop endpoint answering `LIST_CANDIDATES` while a held `REGISTER_INTERFACE` waits, and 20
+sessions at once; oomd is a default service, which every svctest boot stages, and every svctest boot
+stages sessiond's test recipe in place of its default one, which names the `leader` fixture
+(`/system/tests/fixtures/programs/leader`) as the
 session leader. The `reserve-creator` fixture (`reserve-creator.svc`, `reserve = yes`) is in both
 sets: svctest's `logd_reserve` phase has it make a `CREATE_FROM_FILE | CREATE_RESERVE` of
 `/system/tests/fixtures/programs/spawn-target` while memhog holds memory critical, which must
@@ -2031,7 +2047,7 @@ the `vmgenid` case's save/restore boot pair, the `storage-roles` case's five boo
 case's boot, the `launch-stall` case's boot, and the `shutdown` case's boots, nine on x86_64 (the
 reboot, the power button and the seven core deaths) and eight on riscv64.
 The `ktest` cell's cases are the `kaslr` case's three boots, the `pstore` case's three and the
-`varstore` case's, four on x86_64 and two on riscv64; the
+`varstore` case's, five on x86_64 and one on riscv64; the
 `svctest` cell has none. The terminal and wedge boots have *no* shutdown-invoking harness: the
 `terminal` and `wedge` cases compute the verdict host-side and kill QEMU themselves. The reboot
 boot's fixture invokes `REBOOT`, the host reads the reset over QMP, and QEMU exits on its own. Each

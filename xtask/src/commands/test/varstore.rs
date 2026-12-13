@@ -33,8 +33,9 @@
 //!    - **refused**: the case attacked the record at `O`, and the device kept
 //!      it: the record at `O` must be as seeded and still the one valid
 //!      `SecurityFloor`.
-//!    - **unreachable**: no capability the case holds covers the store; the
-//!      record at `O` must be as seeded and the one valid `SecurityFloor`.
+//!    - **unreachable**: no capability the case holds reaches into the
+//!      store; the record at `O` must be as seeded and the one valid
+//!      `SecurityFloor`.
 //! 2. **Reuse**, after a writable attack: the same store booted again: the
 //!    bootloader must read the restored floor `F` (`machine F, trust store
 //!    F`), so the ktest case leaves a store that a later boot reads as the one
@@ -202,11 +203,13 @@ struct Run
 {
     platform: Platform,
     /// Whether the launch adds an `MCFG` whose one ECAM window starts at the
-    /// store's flash ([`store_ecam_table`]), so the bootloader hands the flash
-    /// on as an `Mmio` aperture on firmware that does not report it as runtime
-    /// MMIO. The ktest case then writes the flash as the kernel can, with no
-    /// SMM, and measures what the device does with a write from the running
-    /// system, where without it the case has no path to measure.
+    /// store's flash ([`store_ecam_table`]). A firmware table names that
+    /// window, so the bootloader hands the flash on as an `Mmio` aperture,
+    /// whether or not the firmware reports it as runtime MMIO, where without it
+    /// no aperture covers the store. The ktest case then writes the flash as
+    /// the kernel can, with no SMM, and measures what the device does with a
+    /// write from the running system, where without it the case has no path to
+    /// measure.
     store_aperture: bool,
     /// The verdict the ktest case gives on this firmware.
     verdict: Verdict,
@@ -215,9 +218,12 @@ struct Run
 }
 
 /// The runs of `arch`, each the result measured on its firmware
-/// (docs/boot-media.md § Firmware Variable Store). A firmware whose result
-/// changes (a boot aperture no longer covering the store, so a writable row
-/// becomes unreachable) changes its row here, and the case's checks follow.
+/// (docs/boot-media.md § Firmware Variable Store). A launch without the
+/// test-only window gives `unreachable` on every firmware, since the
+/// bootloader hands on no aperture over the store; a launch with it measures
+/// the device, which x86-64 alone can add (QEMU refuses `-acpitable` on
+/// riscv64). A firmware whose result changes changes its row here, and the
+/// case's checks follow.
 fn runs(arch: Arch) -> &'static [Run]
 {
     match arch
@@ -226,6 +232,12 @@ fn runs(arch: Arch) -> &'static [Run]
             Run {
                 platform: Platform::Default,
                 store_aperture: false,
+                verdict: Verdict::Unreachable,
+                not_in_force: true,
+            },
+            Run {
+                platform: Platform::Default,
+                store_aperture: true,
                 verdict: Verdict::Writable,
                 not_in_force: true,
             },
@@ -245,7 +257,7 @@ fn runs(arch: Arch) -> &'static [Run]
         Arch::Riscv64 => &[Run {
             platform: Platform::Default,
             store_aperture: false,
-            verdict: Verdict::Writable,
+            verdict: Verdict::Unreachable,
             not_in_force: true,
         }],
     }
@@ -1133,6 +1145,21 @@ mod tests
                     run.verdict != Verdict::Writable || run.not_in_force,
                     "{arch:?} {run:?}"
                 );
+            }
+        }
+    }
+
+    // Defect caught: a run table that expects the store reachable on a launch
+    // without the test-only window, so a bootloader that hands the store on
+    // again passes the case.
+    #[test]
+    fn every_run_without_the_test_window_is_unreachable()
+    {
+        for arch in [Arch::X86_64, Arch::Riscv64]
+        {
+            for run in runs(arch).iter().filter(|r| !r.store_aperture)
+            {
+                assert_eq!(run.verdict, Verdict::Unreachable, "{arch:?} {run:?}");
             }
         }
     }

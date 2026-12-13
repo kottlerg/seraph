@@ -387,8 +387,10 @@ fn events(act: &Actuator)
                 if reply.word(0) & acpid_labels::EVENT_POWER_BUTTON != 0
                 {
                     std::os::seraph::log!("power button: shutting down");
+                    crate::end_sessions();
                     crate::drain_log(crate::FLUSH_BOUND_MS, Flush::OrderlyEnd);
                     shutdown(act, Flush::OrderlyEnd, ipc_buf);
+                    crate::resume_sessions();
                     crate::orderly_end_failed();
                 }
             }

@@ -209,7 +209,7 @@ and, on a stop-kind badge (`stop_labels::is_stop_badge`), the shared stop labels
 | Label | Reply |
 |---|---|
 | `STOP_CANDIDATE` (5) | `SUCCESS` once the job the key names is destroyed through the process handle the fixture holds as its creator; `NO_CANDIDATE` for any other key, or with no job running; `UNAVAILABLE` when procmgr does not destroy it, and for the gate's key while the gate is set, logging `stop of the gate refused: svctest holds it` |
-| `LIST_CANDIDATES` (6) | `SUCCESS`, at cursor 0, with an entry while a job runs: its key, `RANK_JOB`, the pages the fixture's subtree holds beyond its own node (memmgr's `QUERY_MEMORY_USAGE`), and the name `stopsrc-job`; and, after it, while the gate is set, the gate's entry: the instance's nonce minus 1 as its key, `RANK_GATE` (`RANK_SESSION` + 1), 0 pages, and the name `stopsrc-gate`; no entry otherwise |
+| `LIST_CANDIDATES` (6) | `SUCCESS`, at cursor 0, with an entry while a job runs: its key, `RANK_JOB`, the pages the fixture's subtree holds beyond its own node (memmgr's `QUERY_MEMORY_USAGE`), and the name `stopsrc-job`; and, after it, while the gate is set, the gate's entry: the instance's nonce minus 1 as its key, `RANK_GATE` (`stop_labels::RANK_ABOVE_SESSIONS`, 2^33), 0 pages, and the name `stopsrc-gate`; no entry otherwise |
 
 `STOP_CANDIDATE` and `LIST_CANDIDATES` on any other badge, the `:client` SEND any process can
 query among them, reply `UNAUTHORIZED`. A job's key is new for each job of an instance, counted up

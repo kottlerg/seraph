@@ -924,7 +924,7 @@ options it takes:
 | `tpm` | x86_64 (2) | init | host run | none |
 | `kaslr` | x86_64 (3), riscv64 (3) | ktest | ktest | `--riscv-mmu`, `--x86-paging` |
 | `pstore` | x86_64 (3), riscv64 (3) | ktest | ktest | none |
-| `varstore` | x86_64 (4), riscv64 (2) | ktest | ktest | none |
+| `varstore` | x86_64 (5), riscv64 (1) | ktest | ktest | none |
 | `pstore-logd` | x86_64 (3), riscv64 (3) | init | usertest | none |
 | `shutdown` | x86_64 (11), riscv64 (10) | init | usertest | `--cause` |
 | `debug-port` | x86_64 (2), riscv64 (2) | init | host run | `--port`, `--gdb` |
@@ -1239,12 +1239,14 @@ See [docs/testing.md](../docs/testing.md#persistent-store-pstore-case) § Persis
 Show, in the launch's variable-store file, whether the running system can change and delete a
 firmware variable written with the boot-chain lock's attributes, on each firmware of the
 architecture's run table, each run requiring the result measured on its firmware: on riscv64 the
-EDK2 (`writable`); on x86_64 OVMF without SMM (`writable`), OVMF with SMM, launched with SMM
-(`unreachable`), and OVMF with SMM again with an ACPI `MCFG` (`-acpitable`) whose one ECAM window
-is the store's flash, so the bootloader hands the flash on and the write reaches the device
-(`refused`). Each run seeds `SecurityFloor` at the build's floor under the lock's attributes in a
-fresh copy of its firmware's variable store with `virt-fw-vars`, and parses the store: one valid
-record, at offset `O`. The attack boot runs the ktest bundle headless on that store until ktest's
+EDK2 (`unreachable`); on x86_64 OVMF without SMM (`unreachable`), OVMF with SMM, launched with SMM
+(`unreachable`), and each again with an ACPI `MCFG` (`-acpitable`) whose one ECAM window is the
+store's flash, so the bootloader hands the flash on as a named window and the write reaches the
+device (without SMM `writable`, with SMM `refused`). A run without that window requires
+`unreachable`: the bootloader hands on no aperture over the store. Each run seeds `SecurityFloor`
+at the build's floor under the lock's attributes in a fresh copy of its firmware's variable store
+with `virt-fw-vars`, and parses the store: one valid record, at offset `O`. The attack boot runs
+the ktest bundle headless on that store until ktest's
 `integration::varstore_isolation` verdict, and must show the bootloader's
 `boot: security floor: machine F, trust store F` line (it read the seeded floor and writes none),
 its `boot: lock: not in force` line where the run expects it and not elsewhere, and the case's pass
@@ -1320,21 +1322,25 @@ five minutes.
 (`rootfs/system/config/svcmgr/tests/reboot.svc`: svctest's `reboot` role, seeded with
 `pwrmgr.shutdown`) from `system/config/svcmgr/tests/` into `system/config/svcmgr/services/`, repacks
 the disk images in the layout they have, and boots the current sysroot. The fixture sends pwrmgr
-`REBOOT`. QEMU runs with `-no-reboot`, so the reset ends it, and QMP's `SHUTDOWN` event names the
-cause. It then removes the recipe and repacks the images in that layout again, whatever the outcome.
-It passes when the fixture's `reboot fixture: requesting REBOOT` line appears, on `x86_64` acpid's
-`resetting, RESET_REG=` line too, the `SHUTDOWN` event's reason is `guest-reset` (a power-off gives
-`guest-shutdown`), and QEMU exits on its own with success within 30 seconds of the event;
+`REBOOT`, and pwrmgr ends every session through sessiond first. QEMU runs with `-no-reboot`, so the
+reset ends it, and QMP's `SHUTDOWN` event names the cause. It then removes the recipe and repacks
+the images in that layout again, whatever the outcome. It passes when the fixture's
+`reboot fixture: requesting REBOOT` line appears, sessiond's `every session ended for shutdown` line
+and then pwrmgr's `sessions ended: ` line appear before the reset (on `x86_64` before acpid's
+`resetting, RESET_REG=` line, which appears too), the `SHUTDOWN` event's reason is `guest-reset` (a
+power-off gives `guest-shutdown`), and QEMU exits on its own with success within 30 seconds of the
+event;
 [docs/testing.md](../docs/testing.md#reboot-shutdown-case) § Reboot says what each architecture's
 path is. The QMP socket is `reboot.qmp` in the case's socket directory ([§ Cases](#cases)).
 
 **Power button** (x86_64 only: QEMU's riscv64 `virt` machine has no fixed power button). Boots the
-current sysroot, and waits up to five
-minutes for acpid's `events armed` line and the terminal's READY line. It then presses the ACPI
-power button with QMP `system_powerdown` and waits on the same connection for QMP's `SHUTDOWN`
-event. It passes when acpid's `power button pressed` line, pwrmgr's `power button: shutting down`
-line and acpid's `sleep: entering S5, PM1a_CNT=` line appear within a minute of the press, the
-`SHUTDOWN` event's reason is `guest-shutdown`, and QEMU exits on its own within 30 seconds;
+current sysroot, and waits up to five minutes for acpid's `events armed` line and the terminal's
+READY line. It then presses the ACPI power button with QMP `system_powerdown` and waits on the same
+connection for QMP's `SHUTDOWN` event. It passes when acpid's `power button pressed` line and
+pwrmgr's `power button: shutting down` line, then sessiond's `every session ended for shutdown`
+line, then pwrmgr's `sessions ended: ` line, then acpid's `sleep: entering S5, PM1a_CNT=` line
+appear, in that order, within a minute of the press, the `SHUTDOWN` event's reason is
+`guest-shutdown`, and QEMU exits on its own within 30 seconds;
 [docs/testing.md](../docs/testing.md#power-button-shutdown-case) § Power button says what the
 press runs through. The QMP socket is `power-button.qmp` in the case's socket directory
 ([§ Cases](#cases)).

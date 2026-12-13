@@ -142,10 +142,13 @@ Implementation status: provisional until v0.13.0
 choice: a program, or a service compromised through another boundary. It chooses the label, the data
 words, the capabilities a message carries and the memory it lends; it cannot choose the badge the
 server receives. The same attacker can sit on the server side of a call a trusted process makes (a
-file server answering devmgr), and then chooses the reply.
+file server answering devmgr), and then chooses the reply: its label, its data words, the
+capabilities it carries, and whether and when it comes.
 
 **Assets.** The service's memory, state and availability to its other clients; the capabilities it
-holds; the objects and data of its other clients.
+holds; the objects and data of its other clients. For a fatal service (memmgr, procmgr, svcmgr,
+devmgr and vfsd), whose death is system death, the availability of the whole system
+([supervision.md](supervision.md) § Fatal Services).
 
 **Assumptions.** The kernel delivers messages and badges as § Syscall Interface states. Every
 service executes as built, since procmgr verified it.
@@ -170,6 +173,24 @@ service executes as built, since procmgr verified it.
   `shared/ipc/src/log_control.rs`, `shared/ipc/src/procmgr_snapshot.rs`,
   `shared/ipc/src/memmgr_capture.rs` and the label modules), `shared/namespace-protocol` and
   `shared/hwrng-protocol`.
+- A fatal service's inputs follow the four rules of [supervision.md](supervision.md) § Fatal
+  Services, against this attacker as client and as server. (1) Each decoder of less-trusted input
+  carries a property, a fuzz target and proofs: the request decoders of `shared/ipc` and
+  `shared/namespace-protocol` listed below, and vfsd's partition-table decoder
+  (`services/vfsd/gpt`, § Disk Images). (2) Each wait on a less-trusted server is bounded: vfsd's
+  mount probe (`PROBE_TIMEOUT_MS` in `services/vfsd/src/driver.rs`), its fall-through calls and
+  its `FS_UNMOUNT` (`FALLTHROUGH_TIMEOUT_MS`, `FS_UNMOUNT_TIMEOUT_MS` in
+  `services/vfsd/src/main.rs`); procmgr's calls on a caller-supplied file capability
+  (`FILE_CAP_CALL_TIMEOUT_MS` in `services/procmgr/src/image.rs`) and on a snapshot's account
+  (`ACCOUNT_CALL_TIMEOUT_MS` in `services/procmgr/src/snapshot.rs`); svcmgr's emergency writes to
+  the serial driver (`services/svcmgr/src/emergency.rs`); and every log call
+  (`LOG_CALL_TIMEOUT_MS` in `shared/log/src/lib.rs`). (3) Each per-client resource is bounded:
+  a process's registered threads in procmgr (`REGISTERED_THREADS_MAX`, refused in
+  `services/procmgr/process-table/src/threads.rs`) and a device's DMA mappings in devmgr
+  (`MAX_MAPPINGS_PER_DEVICE` in `services/devmgr/firmware/src/dma.rs`). (4) A reply from a
+  less-trusted server decodes under rule 1: devmgr's and vfsd's decode of a lookup reply
+  (`PathWalk::advance` in `shared/namespace-protocol/src/client.rs`, through
+  `shared/ns-client`).
 
 **Fuzz targets and proof harnesses.**
 
@@ -224,6 +245,20 @@ service executes as built, since procmgr verified it.
   audit of this section ([#680](https://github.com/kottlerg/seraph/issues/680)) is the first.
 - No standard governs how a server reads a structure from memory a client lent it and can still
   write, so a check and a later read of the same bytes can see different values.
+- The fatal services do not yet meet the four rules everywhere. Requests are decoded by each
+  dispatcher, under no shared property, until the request gate's conversions
+  ([#1911](https://github.com/kottlerg/seraph/issues/1911) to
+  [#1915](https://github.com/kottlerg/seraph/issues/1915));
+  devmgr's PCI scan, message-capability and acpid request decoders
+  ([#1920](https://github.com/kottlerg/seraph/issues/1920)) and procmgr's create-blob and
+  memory-max decoders ([#1921](https://github.com/kottlerg/seraph/issues/1921)) carry no property,
+  fuzz target or proof. Calls to less-trusted servers wait unbounded and decode their replies in
+  place: vfsd's to the block driver (`services/vfsd/src/partition.rs`), devmgr's to the IOMMU
+  driver (`call_on` in `services/devmgr/src/iommu.rs`) and its listing of the drivers directory
+  (`list_dir` in `services/devmgr/src/decls.rs`), procmgr's park call to the crash service
+  (`services/procmgr/src/crash.rs`), and svcmgr's `SHUTDOWN` to the shutdown actuator
+  (`services/svcmgr/src/main.rs`); and no inventory bounds every per-client resource of the five
+  services ([#1922](https://github.com/kottlerg/seraph/issues/1922)).
 
 ---
 

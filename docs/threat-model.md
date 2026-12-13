@@ -741,8 +741,10 @@ Planned mitigations, each design intent in [signing.md](signing.md) until its Is
   riscv64 the lock is not counted as in force until its variable-store isolation is verified
   ([#2125](https://github.com/kottlerg/seraph/issues/2125)).
 - Planned with the machine scope ([#2147](https://github.com/kottlerg/seraph/issues/2147)): an
-  older signed provisioning statement or set restored while the system is off is accepted, a
-  `sequence` holding within one boot, until the local signer's counter
+  older signed provisioning statement or set restored while the system is off is accepted: a set's
+  `sequence` holds within one boot, and a statement's, kept in machine state
+  ([#2156](https://github.com/kottlerg/seraph/issues/2156)), is restored with it by the same
+  writer; until the local signer's counter
   ([#1416](https://github.com/kottlerg/seraph/issues/1416)).
 
 ---

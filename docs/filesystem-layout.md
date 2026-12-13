@@ -120,7 +120,7 @@ vfsd's root, which no session's view holds whole:
 | `/system/config/` | the image's configuration: service recipes, device classes, platform tables, the bundle lists, the storage statement (`vfsd/`), session profiles (`profiles/`), image grants (`grants/`), image policy (`sessiond/policy.conf`), and the image set (`apps.set`) | the updater |
 | `/system/apps/` | the image store, apps by seal hash | the updater |
 | `/system/tests/` | the harnesses, testers and fixtures, and in test images the test sets and their stores | the updater |
-| `/data/machine/config/` | the provisioning statement: its index, `trust/`, machine profiles and grants, and the machine set (`apps.set`) | written off the machine, signed in the machine-configuration role |
+| `/data/machine/config/` | the provisioning statement: its index, `trust/`, machine profiles and grants, and the machine set (`apps.set`) | written off the machine, or (design intent, [#1416](https://github.com/kottlerg/seraph/issues/1416)) on it by its local signer, signed in the machine-configuration role |
 | `/data/machine/apps/` | the machine store | the updater |
 | `/data/machine/state/<service>/` | a service's state, the directory its recipe's `state` field names | that service |
 | `/data/machine/log/` | persisted log records | logdisk |

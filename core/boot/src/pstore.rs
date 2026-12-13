@@ -36,10 +36,10 @@ pub static PSTORE_VARIABLE: [u16; 13] = [
 ];
 
 /// The base variable's attributes, exactly: kept across resets, reachable
-/// through the variable services before `ExitBootServices` alone. On riscv64
-/// the running system can still rewrite it in the variable store's flash
-/// (docs/boot-media.md § Firmware Variable Store); a base the firmware no longer
-/// gives is placed afresh.
+/// through the variable services before `ExitBootServices` alone. On riscv64,
+/// and on x86_64 under OVMF built without SMM, the running system can still
+/// rewrite it in the variable store's flash (docs/boot-media.md § Firmware
+/// Variable Store); a base the firmware no longer gives is placed afresh.
 pub const PSTORE_ATTRIBUTES: u32 = EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS;
 
 /// The base variable's length: one `u64`, little-endian.

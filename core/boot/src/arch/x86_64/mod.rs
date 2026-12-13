@@ -68,8 +68,9 @@ const EFI_MM_COMMUNICATION2_PROTOCOL_GUID: EfiGuid = EfiGuid {
 /// the boots after it, as it can on the OVMF build without SMM
 /// (docs/signing.md § Trust Store, The effective lock; docs/boot-media.md
 /// § Firmware Variable Store). A firmware that installs one writes the store
-/// from SMM, which confines it on OVMF's SMM build and is unverified
-/// elsewhere, so the bootloader cannot tell and logs nothing. Called before
+/// from SMM; on OVMF's SMM build under QEMU no aperture covers the store and
+/// the device refuses a direct write, and elsewhere it is unverified, so the
+/// bootloader cannot tell and logs nothing. Called before
 /// the floor or the lock is read, so a boot that either refuses logs it too.
 ///
 /// # Safety

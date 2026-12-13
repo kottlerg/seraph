@@ -910,7 +910,7 @@ fn		f	1
             "[    0.282779] INFO   [init] memmgr image bias=0x36fde57000",
             "[    0.283550] INFO   [init] procmgr image bias=0x30c0606000",
             "[0.350848] [procmgr] spawn image bias=0x34aeaa4000 (devmgr)",
-            "[0.502772] [procmgr] spawn image bias=0x37036e3000 (/services/drivers/virtio-blk)",
+            "[0.502772] [procmgr] spawn image bias=0x37036e3000 (/system/services/drivers/virtio-blk)",
             "[0.641718] [procmgr] spawn image bias=0x36c6f02000 (fatfs:/data)",
             "[0.900000] [svcmgr] launching acpid",
             "[1.000000] [procmgr] spawn image bias=0x30c0dc6000 ()",
@@ -928,7 +928,7 @@ fn		f	1
             ("memmgr", 0x36_fde5_7000),
             ("procmgr", 0x30_c060_6000),
             ("devmgr", 0x34_aeaa_4000),
-            ("/services/drivers/virtio-blk", 0x37_036e_3000),
+            ("/system/services/drivers/virtio-blk", 0x37_036e_3000),
             ("fatfs:/data", 0x36_c6f0_2000),
             // Unnamed: named by svcmgr's launch line, once.
             ("acpid", 0x30_c0dc_6000),

@@ -37,7 +37,6 @@ the table names the Issue that builds each part, and the PR that builds it remov
 
 | Part | Issue |
 |---|---|
-| `/system`: `kernel`, `services`, `config`, `tests` (§ The machine's tree) | #2121 |
 | `/data/machine` on the root, `/data/owners` the data partition, never served from the root (§ The machine's tree) | #2122 |
 | The image store `/system/apps` and the image set (§ The machine's tree) | #2130 |
 | The machine store and the machine set (§ The machine's tree) | #2147 |
@@ -64,9 +63,9 @@ the table names the Issue that builds each part, and the PR that builds it remov
 
 ## Today
 
-The root filesystem holds `/boot` (the kernel and the bootloader), `/services` (with
-`services/drivers/` and `services/fs/`), `/programs`, `/tests` and `/config`, as the image
-stages them ([Build System](build-system.md) § Build Output: the Sysroot). vfsd mounts the ESP at
+The root filesystem holds `/system`, with `kernel` (the kernel and the bootloader), `services`
+(with `drivers/` and `fs/`), `config` and `tests`, and `/programs`, as the image stages them
+([Build System](build-system.md) § Build Output: the Sysroot). vfsd mounts the ESP at
 `/esp` and the boot disk's `SERAPH_DATA` partition at `/data`, each best-effort, and serves the
 root filesystem's own `/data` when the partition is absent ([Storage](storage.md) § GPT Role-GUID
 Discovery). Logs and cores are written under `/log` and `/crash`. A session's leader receives
@@ -76,10 +75,6 @@ exists.
 
 | Today | Moves to | Issue |
 |---|---|---|
-| `/boot` | `/system/kernel` | #2121 |
-| `/services` | `/system/services` | #2121 |
-| `/config` | `/system/config` | #2121 |
-| `/tests` | `/system/tests` | #2121 |
 | `/data` (the data partition) | `/data/owners` | #2122 |
 | `/log`, `/crash` | `/data/machine/log`, `/data/machine/crash` | #2122 |
 | `/programs` | the base programs as apps, found through `/commands` | #2151 |

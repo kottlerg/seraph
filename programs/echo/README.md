@@ -25,7 +25,7 @@ It reads no standard input.
 
 ## Tester
 
-The `echo-tester` crate (`programs/echo/tester`) installs at `/tests/programs/echo`, per the
+The `echo-tester` crate (`programs/echo/tester`) installs at `/system/tests/programs/echo`, per the
 [per-program tester protocol](../../docs/testing.md#per-program-tester-protocol). It checks:
 
 - arguments are joined by single spaces

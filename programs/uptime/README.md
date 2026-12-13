@@ -24,8 +24,8 @@ It reads no standard input and writes no load average, user count or clock time.
 
 ## Tester
 
-The `uptime-tester` crate (`programs/uptime/tester`) installs at `/tests/programs/uptime`, per the
-[per-program tester protocol](../../docs/testing.md#per-program-tester-protocol). It checks:
+The `uptime-tester` crate (`programs/uptime/tester`) installs at `/system/tests/programs/uptime`,
+per the [per-program tester protocol](../../docs/testing.md#per-program-tester-protocol). It checks:
 
 - one line, starting `up ` and ending in `HH:MM:SS`
 - an argument exits `2`

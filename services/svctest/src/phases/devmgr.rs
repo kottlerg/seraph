@@ -30,7 +30,7 @@
 //! `NO_LOCATION`.
 //!
 //! The on-demand bind phase sends `BIND_DRIVERS` on `devmgr.bind` with a cap
-//! on `/tests/drivers/`, which holds the `test-fault` fixture, whose
+//! on `/system/tests/drivers/`, which holds the `test-fault` fixture, whose
 //! declaration matches the five `pci-testdev` functions a test launch
 //! attaches (`cargo xtask run --test-devices`): two the fixture serves, one
 //! on which it exits before its next bootstrap request, bound between the
@@ -109,7 +109,7 @@ use crate::runner::Phase;
 /// What a phase that needs the test-only devices or class files says when
 /// they are missing.
 pub(crate) const TEST_DEVICES_HINT: &str = "stage the test class files of \
-     /config/devmgr/tests/ with the svctest recipe and boot with \
+     /system/config/devmgr/tests/ with the svctest recipe and boot with \
      `cargo xtask run --test-devices` (docs/testing.md § Gating)";
 
 pub fn phases() -> &'static [Phase]
@@ -498,9 +498,9 @@ fn call_fixture(cap: u64, label: u64) -> Result<ipc::IpcMessage, i64>
 
 /// The absolute path of the directory the on-demand bind walks and names to
 /// devmgr.
-const TEST_DRIVERS_PATH: &str = "/tests/drivers";
+const TEST_DRIVERS_PATH: &str = "/system/tests/drivers";
 
-/// Send `BIND_DRIVERS` on `devmgr.bind` with a cap on `/tests/drivers/` and
+/// Send `BIND_DRIVERS` on `devmgr.bind` with a cap on `/system/tests/drivers/` and
 /// its path;
 /// asserts devmgr accepts it.
 fn bind_test_drivers(devmgr_bind: u64)

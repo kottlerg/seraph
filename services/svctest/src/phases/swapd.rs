@@ -102,7 +102,7 @@ const SWAPD_NAME: &[u8] = b"swapd";
 /// The processes of the storage path beside swapd, by their names in
 /// `LIST_PROCESSES`: devmgr, which init creates from its boot module, and
 /// the block driver, which devmgr creates from its install path.
-const STORAGE_NAMES: [&str; 2] = ["devmgr", "/services/drivers/virtio-blk"];
+const STORAGE_NAMES: [&str; 2] = ["devmgr", "/system/services/drivers/virtio-blk"];
 /// Chunks of the fixture's main region each part awaits swapped before it
 /// takes or writes any.
 const SWAPPED_CHUNKS: u64 = 6;

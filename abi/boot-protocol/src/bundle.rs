@@ -70,17 +70,17 @@ pub const BODY_ALIGNMENT: u64 = 4096;
 pub const INIT_ENTRY_NAME: &[u8] = b"init";
 
 /// The prefix of the name of every bundle entry that is configuration: the
-/// bootloader verifies an entry whose install path lies under `/config/`,
+/// bootloader verifies an entry whose install path lies under `/system/config/`,
 /// outside [`PLATFORM_TABLE_PREFIX`], in the configuration role, and every
 /// other entry but [`INIT_ENTRY_NAME`] in the boot-module role
 /// (docs/signing.md § Which Stage Verifies What).
-pub const CONFIG_PREFIX: &[u8] = b"/config/";
+pub const CONFIG_PREFIX: &[u8] = b"/system/config/";
 
 /// The prefix of the name of every platform description table a bundle
 /// carries: a data object devmgr applies, which keeps the boot-module role a
 /// bundle entry has, so a key trusted for configuration alone supplies none.
 /// devmgr takes a boot module as a table only under this prefix.
-pub const PLATFORM_TABLE_PREFIX: &[u8] = b"/config/devmgr/platform/";
+pub const PLATFORM_TABLE_PREFIX: &[u8] = b"/system/config/devmgr/platform/";
 
 /// Name of the bundle entry that holds the boot-time policy
 /// (docs/signing.md § Configuration), a configuration entry
@@ -88,7 +88,7 @@ pub const PLATFORM_TABLE_PREFIX: &[u8] = b"/config/devmgr/platform/";
 /// requirement the policy sets would be turned off by a bundle without the
 /// entry, so the bootloader refuses a bundle without it, as it refuses any
 /// name twice.
-pub const POLICY_ENTRY_NAME: &[u8] = b"/config/boot/policy.conf";
+pub const POLICY_ENTRY_NAME: &[u8] = b"/system/config/boot/policy.conf";
 
 /// Name of the bundle entry that holds the bundle's signed index
 /// (docs/signing.md § Which Stage Verifies What), a configuration entry
@@ -97,7 +97,7 @@ pub const POLICY_ENTRY_NAME: &[u8] = b"/config/boot/policy.conf";
 /// one unsigned part of the bundle, so the bootloader acts on no entry the
 /// index does not name with its body, refuses a bundle that lacks an entry it
 /// names, and refuses a bundle without the index or with two.
-pub const INDEX_ENTRY_NAME: &[u8] = b"/config/boot/bundle.index";
+pub const INDEX_ENTRY_NAME: &[u8] = b"/system/config/boot/bundle.index";
 
 /// Whether the bundle entry `name` (NUL-trimmed) is configuration, verified
 /// in the configuration role: an install path under [`CONFIG_PREFIX`] that
@@ -361,18 +361,18 @@ mod tests
 {
     use super::*;
 
-    // Defect caught: an entry outside `/config/` whose first component only
+    // Defect caught: an entry outside `/system/config/` whose first component only
     // begins with `config` verified as configuration, or a configuration
     // entry verified as a boot module.
     #[test]
     fn configuration_is_an_install_path_under_config()
     {
         assert!(is_configuration(POLICY_ENTRY_NAME));
-        assert!(is_configuration(b"/config/init/log-levels.conf"));
+        assert!(is_configuration(b"/system/config/init/log-levels.conf"));
         for name in [
             &b"/configs/x"[..],
-            b"/config",
-            b"/services/devmgr",
+            b"/system/config",
+            b"/system/services/devmgr",
             b"init",
             b"config/x",
         ]
@@ -387,16 +387,16 @@ mod tests
     #[test]
     fn a_platform_table_is_a_boot_module_and_nothing_else_is_a_table()
     {
-        let table = b"/config/devmgr/platform/qemu-virt.platform";
+        let table = b"/system/config/devmgr/platform/qemu-virt.platform";
         assert!(is_platform_table(table));
         assert!(!is_configuration(table));
         for name in [
             POLICY_ENTRY_NAME,
-            b"/config/init/log-levels.conf",
-            b"/config/svcmgr/services/x.svc",
-            b"/config/devmgr/platform",
-            b"/config/devmgr/platformx/t",
-            b"/services/drivers/virtio-blk",
+            b"/system/config/init/log-levels.conf",
+            b"/system/config/svcmgr/services/x.svc",
+            b"/system/config/devmgr/platform",
+            b"/system/config/devmgr/platformx/t",
+            b"/system/services/drivers/virtio-blk",
         ]
         {
             assert!(!is_platform_table(name), "{name:?}");

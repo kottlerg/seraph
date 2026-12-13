@@ -463,9 +463,9 @@ loader reached only through such an image is a defect, not an attack.
 
 **Gaps.**
 
-- A whole older `/services/drivers/` directory with its older signed index, at a security version
-  the floor admits, verifies, so the storage writer can put back the drivers the deployer once
-  installed, as for a configuration directory
+- A whole older `/system/services/drivers/` directory with its older signed index, at a security
+  version the floor admits, verifies, so the storage writer can put back the drivers the deployer
+  once installed, as for a configuration directory
   ([#1416](https://github.com/kottlerg/seraph/issues/1416)).
 
 ---

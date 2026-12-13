@@ -42,15 +42,15 @@ const RECLAIM_TAGS: [&str; 2] = ["[logd] reclaim: ", "[logd] reclaim (resync): "
 /// fixtures, and the per-program testers (last, since a tester installs
 /// under the name of the program or fixture it drives).
 const IMAGE_DIRS: [&str; 9] = [
-    "services",
-    "services/drivers",
-    "services/fs",
+    "system/services",
+    "system/services/drivers",
+    "system/services/fs",
     "programs",
-    "tests",
-    "tests/drivers",
-    "tests/fixtures",
-    "tests/fixtures/programs",
-    "tests/programs",
+    "system/tests",
+    "system/tests/drivers",
+    "system/tests/fixtures",
+    "system/tests/fixtures/programs",
+    "system/tests/programs",
 ];
 
 /// The badge and registered log name of each logd reclaim line of `log`,
@@ -1123,19 +1123,19 @@ mod tests
     #[test]
     fn a_log_name_is_searched_in_the_sysroot_directories_in_order()
     {
-        assert_eq!(candidate_paths("fatfs /data")[0], "services/fatfs");
+        assert_eq!(candidate_paths("fatfs /data")[0], "system/services/fatfs");
         assert_eq!(
             candidate_paths("crashme"),
             [
-                "services/crashme",
-                "services/drivers/crashme",
-                "services/fs/crashme",
+                "system/services/crashme",
+                "system/services/drivers/crashme",
+                "system/services/fs/crashme",
                 "programs/crashme",
-                "tests/crashme",
-                "tests/drivers/crashme",
-                "tests/fixtures/crashme",
-                "tests/fixtures/programs/crashme",
-                "tests/programs/crashme",
+                "system/tests/crashme",
+                "system/tests/drivers/crashme",
+                "system/tests/fixtures/crashme",
+                "system/tests/fixtures/programs/crashme",
+                "system/tests/programs/crashme",
             ]
         );
         for name in ["", ".", "..", "../kernel", "a/b", "a\\b"]
@@ -1228,14 +1228,17 @@ mod tests
 
         let twins = Fixture {
             arch: "x86_64",
-            images: vec![("programs/one", matching.clone()), ("tests/two", matching)],
+            images: vec![
+                ("programs/one", matching.clone()),
+                ("system/tests/two", matching),
+            ],
             symbols: Vec::new(),
             list_error: false,
         };
         let out = symbolize_log(&log, &twins).unwrap();
         assert!(out.contains(
             "not symbolized: the process is unnamed, and the text of several binaries matches the \
-             block's: programs/one, tests/two"
+             block's: programs/one, system/tests/two"
         ));
     }
 
@@ -1348,7 +1351,7 @@ mod tests
         let root = std::env::temp_dir().join(format!("seraph-crash-log-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("programs")).unwrap();
-        std::fs::create_dir_all(root.join("tests/programs/dir-not-file")).unwrap();
+        std::fs::create_dir_all(root.join("system/tests/programs/dir-not-file")).unwrap();
         std::fs::write(root.join("programs/crashme"), b"bytes").unwrap();
         std::fs::write(root.join(".arch"), "riscv64\n").unwrap();
         let images = SysrootImages {
@@ -1359,11 +1362,14 @@ mod tests
         assert_eq!(images.list(), Ok(vec!["programs/crashme".to_owned()]));
         assert_eq!(images.read("programs/crashme"), Ok(Some(b"bytes".to_vec())));
         assert_eq!(images.read("programs/absent"), Ok(None));
-        images.read("tests/programs/dir-not-file").unwrap_err();
+        images
+            .read("system/tests/programs/dir-not-file")
+            .unwrap_err();
 
         // A directory of the images that is a file, and an `.arch` that is a
         // directory, cannot be read: errors, not absences.
-        std::fs::write(root.join("services"), b"").unwrap();
+        std::fs::create_dir_all(root.join("system")).unwrap();
+        std::fs::write(root.join("system/services"), b"").unwrap();
         images.list().unwrap_err();
         std::fs::remove_file(root.join(".arch")).unwrap();
         std::fs::create_dir(root.join(".arch")).unwrap();
@@ -1431,7 +1437,11 @@ mod tests
             .keep_elf(crate::arch::Arch::X86_64, "/programs/crashme", &unstripped)
             .unwrap();
         store
-            .keep_elf(crate::arch::Arch::X86_64, "/boot/kernel", &unstripped)
+            .keep_elf(
+                crate::arch::Arch::X86_64,
+                "/system/kernel/kernel",
+                &unstripped,
+            )
             .unwrap();
         let images = StoreImages::open(dir.clone()).unwrap();
         assert_eq!(images.arch(), Ok(Some("x86_64".to_owned())));

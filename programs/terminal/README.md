@@ -86,7 +86,7 @@ terminal/
   to change while sessiond answers `MEMORY_CRITICAL`, and asks again after a
   second on any other refusal.
 - **Supervision**: a non-bootstrap svcmgr service
-  (`/config/svcmgr/services/terminal.svc`), `critical = no`,
+  (`/system/config/svcmgr/services/terminal.svc`), `critical = no`,
   `restart = on_failure`, `namespace = none`, seeded with the input,
   framebuffer and serial class SENDs and `sessiond.operator`. It autostarts on
   a normal `cargo xtask run`, launched by svcmgr once logd has opened its

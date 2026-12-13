@@ -7,7 +7,7 @@
 //!
 //! The implementation moved into the workspace-shared `shared/ns-client`
 //! crate so devmgr can use the same walker against the attenuated
-//! `/services/drivers/` subtree cap init delivers via
+//! `/system/services/drivers/` subtree cap init delivers via
 //! `devmgr_labels::SET_DRIVERS_DIR`. Init's call sites continue to import
 //! the two walk fns through this module to avoid churn; callers that
 //! need [`ns_client::WalkedFile`] by name go through `ns_client` directly

@@ -460,69 +460,70 @@ sysroot/
   .harness                # "init" or "ktest": the bundle every pack composes
   .image-harness          # The test harnesses the packed image boots, and its ktest's selection
   .ktest-selection        # A focused ktest build's test-name prefixes (build --ktest-only)
-  boot/                   # The installed kernel and bootloader
-    kernel                # Microkernel, signed here
-    boot.efi              # Bootloader, embedding the trust store
+  system/                 # Everything one image release defines
+    kernel/                 # The installed kernel and bootloader
+      kernel                # Microkernel, signed here
+      boot.efi              # Bootloader, embedding the trust store
+    services/               # Long-running userspace components sourced
+                            # from services/ in the repo tree (init,
+                            # procmgr, memmgr, devmgr, vfsd, svcmgr, logd,
+                            # pwrmgr, timed, entropyd).
+    services/drivers/       # Device drivers sourced from
+                            # services/drivers/<x>/ (the
+                            # InstallDest::ServicesDrivers entries in
+                            # xtask/src/commands/build.rs SPECS; per-arch
+                            # RTC drivers install only on their arch).
+                            # Grouped to anticipate per-spawner namespace
+                            # attenuation.
+    services/fs/            # Filesystem drivers sourced from
+                            # services/fs/<x>/ (fatfs today). VFS-loaded
+                            # respawns walk /system/services/fs/<name>.
+    tests/                  # Test harnesses, per-program testers, and
+                            # test fixtures: kernel-surface harness
+                            # (ktest), services-surface (svctest),
+                            # programs-surface orchestrator (usertest),
+                            # and the ubench benchmark suite. Some
+                            # test-only artifacts install outside it.
+    tests/fixtures/         # Test fixtures a harness recipe starts as
+                            # services, sourced from services/fixtures/
+                            # (the InstallDest::TestsFixtures entries in
+                            # xtask/src/commands/build.rs SPECS), and
+                            # cold-names/, the empty files svctest's
+                            # logd_reserve phase walks, synthesised by
+                            # the sysroot install.
+    tests/fixtures/programs/ # Test fixtures spawned as programs, sourced
+                            # from services/fixtures/ (the
+                            # InstallDest::TestsFixturesPrograms entries),
+                            # signed in the program role.
+    tests/drivers/          # Test-only drivers devmgr binds only on demand
+                            # (test-fault; the InstallDest::TestsDrivers
+                            # entries in xtask/src/commands/build.rs SPECS),
+                            # which no drivers-directory pass at boot reads.
+    tests/programs/         # Per-program tester binaries discovered by
+                            # the usertest orchestrator.
+    config/                 # System configuration (from rootfs/), the
+                            # bundle lists in system/config/bundle/ among it
   esp/                    # EFI System Partition contents, composed by
                           # every pack from installed files
     EFI/
       BOOT/               # UEFI fallback boot path
-        BOOTX64.EFI       # x86-64: a copy of boot/boot.efi
-        BOOTRISCV64.EFI   # RISC-V: a copy of boot/boot.efi
+        BOOTX64.EFI       # x86-64: a copy of system/kernel/boot.efi
+        BOOTRISCV64.EFI   # RISC-V: a copy of system/kernel/boot.efi
       seraph/             # Seraph vendor directory
-        boot.efi          # A copy of boot/boot.efi
-        kernel            # A copy of boot/kernel
+        boot.efi          # A copy of system/kernel/boot.efi
+        kernel            # A copy of system/kernel/kernel
         bootstrap.bundle  # The recorded harness's bundle, per
                           # `abi/boot-protocol::bundle`: the installed
-                          # files its list in config/bundle/ names.
+                          # files its list in system/config/bundle/ names.
                           # Exactly one of {init, ktest} appears as the
                           # bundle's `init` entry; ktest is monolithic
                           # so its bundle holds no module but the
                           # boot-time policy every bundle carries.
-  services/               # Long-running userspace components sourced
-                          # from services/ in the repo tree (init,
-                          # procmgr, memmgr, devmgr, vfsd, svcmgr, logd,
-                          # pwrmgr, timed, entropyd).
-  services/drivers/       # Device drivers sourced from
-                          # services/drivers/<x>/ (the
-                          # InstallDest::ServicesDrivers entries in
-                          # xtask/src/commands/build.rs SPECS; per-arch
-                          # RTC drivers install only on their arch).
-                          # Grouped to anticipate per-spawner namespace
-                          # attenuation.
-  services/fs/            # Filesystem drivers sourced from
-                          # services/fs/<x>/ (fatfs today). VFS-loaded
-                          # respawns walk /services/fs/<name>.
   programs/               # Userspace programs sourced from programs/
                           # in the repo tree (the InstallDest::Programs
                           # entries in xtask/src/commands/build.rs
                           # SPECS). Loaded by procmgr from the root
                           # partition via VFS at runtime.
-  tests/                  # Test harnesses, per-program testers, and
-                          # test fixtures: kernel-surface harness
-                          # (ktest), services-surface (svctest),
-                          # programs-surface orchestrator (usertest),
-                          # and the ubench benchmark suite. Some
-                          # test-only artifacts install outside it.
-  tests/fixtures/         # Test fixtures a harness recipe starts as
-                          # services, sourced from services/fixtures/
-                          # (the InstallDest::TestsFixtures entries in
-                          # xtask/src/commands/build.rs SPECS), and
-                          # cold-names/, the empty files svctest's
-                          # logd_reserve phase walks, synthesised by
-                          # the sysroot install.
-  tests/fixtures/programs/ # Test fixtures spawned as programs, sourced
-                          # from services/fixtures/ (the
-                          # InstallDest::TestsFixturesPrograms entries),
-                          # signed in the program role.
-  tests/drivers/          # Test-only drivers devmgr binds only on demand
-                          # (test-fault; the InstallDest::TestsDrivers
-                          # entries in xtask/src/commands/build.rs SPECS),
-                          # which no drivers-directory pass at boot reads.
-  tests/programs/         # Per-program tester binaries discovered by
-                          # the usertest orchestrator.
-  config/                 # System configuration (from rootfs/), the
-                          # bundle lists in config/bundle/ among it
   data/                   # Data files used by fs / namespace tests
                           # (from rootfs/), plus deterministic svctest
                           # fixtures synthesised under data/svctest/,
@@ -540,13 +541,13 @@ The UEFI firmware discovers the bootloader at `EFI/BOOT/BOOT<arch>.EFI`
 boot-loaded services live alongside it under `EFI/seraph/`, the Seraph vendor
 directory within the EFI partition.
 
-`tests/` holds the test harnesses, per-program testers, and test fixtures,
-but test-only artifacts also install under `services/drivers/`,
-`config/svcmgr/tests/`, `config/devmgr/tests/`, and `data/`;
+`system/tests/` holds the test harnesses, per-program testers, and test fixtures,
+but test-only artifacts also install under `system/services/drivers/`,
+`system/config/svcmgr/tests/`, `system/config/devmgr/tests/`, and `data/`;
 [testing.md § Sysroot layout](testing.md#sysroot-layout) lists them.
 
-Non-ESP, non-`data` directories (`boot/`, `services/`, `programs/`, `tests/`,
-`config/`, `crash/`, `log/`) populate the GPT image's root partition, which userspace
+Non-ESP, non-`data` directories (`system/kernel/`, `system/services/`, `programs/`, `system/tests/`,
+`system/config/`, `crash/`, `log/`) populate the GPT image's root partition, which userspace
 services mount via vfsd / fatfs after boot. `data/` populates a
 dedicated `SERAPH_DATA` partition instead of the root partition; vfsd
 auto-mounts it at `/data`. (vfsd would also serve `/data` from a root-fs
@@ -563,42 +564,40 @@ files, signs nothing and reads no key. Every pack composes it as its last
 step before it writes the images, and refuses it unless every object on it equals its installed
 file, so the ESP of every image equals the installed files. The
 bundle's entries are the installed files that the recorded harness's bundle list names
-(`config/bundle/<harness>.<arch>.list` where the architectures differ, `<harness>.list` where
-they do not, from [`rootfs/config/bundle/`](../rootfs/config/bundle/)), each by its install path;
-the list's `init` line names the object of the `init` slot; the compose appends the bundle's signed
-index, which no list names, as its last entry. The data files the build
-installs under `/config/` from the repository (`xtask/src/sysroot.rs`, `data_files`) are the
-log-level configuration, which a list names, and the platform description tables, which no list
-names.
+(`system/config/bundle/<harness>.<arch>.list` where the architectures differ, `<harness>.list` where
+they do not, from [`rootfs/system/config/bundle/`](../rootfs/system/config/bundle/)), each by its
+install path; the list's `init` line names the object of the `init` slot; the compose appends the
+bundle's signed index, which no list names, as its last entry. The data files the build installs
+under `/system/config/` from the repository (`xtask/src/sysroot.rs`, `data_files`) are the log-level
+configuration, which a list names, and the platform description tables, which no list names.
 
 The `esp/` and root-partition trees are populated from two sources:
 
 - Compiled binaries are installed by `cargo xtask build` to their
-  destinations (`boot/kernel` for the kernel and `boot/boot.efi` for the
+  destinations (`system/kernel/kernel` for the kernel and `system/kernel/boot.efi` for the
   bootloader, which reach the ESP as copies; boot modules reach the ESP only
   inside `bootstrap.bundle`),
-  `services/<name>`, `services/drivers/<name>`,
-  `services/fs/<name>`, or `programs/<name>` for std-userspace
-  binaries, `tests/<name>` or `tests/programs/<name>` for harness
-  binaries and per-program testers, `tests/fixtures/<name>` or
-  `tests/fixtures/programs/<name>` for the test fixtures,
-  `tests/drivers/<name>` for the test-only drivers bound on demand).
+  `system/services/<name>`, `system/services/drivers/<name>`,
+  `system/services/fs/<name>`, or `programs/<name>` for std-userspace
+  binaries, `system/tests/<name>` or `system/tests/programs/<name>` for harness
+  binaries and per-program testers, `system/tests/fixtures/<name>` or
+  `system/tests/fixtures/programs/<name>` for the test fixtures,
+  `system/tests/drivers/<name>` for the test-only drivers bound on demand).
 - Static files in [`rootfs/`](../rootfs/) are mirrored directly into
   the sysroot — every file's path under `rootfs/` is its path under
   `sysroot/`. The mirror is authoritative over the subtrees it owns
-  (`config/`, `data/`): files deleted from `rootfs/` are pruned from the
+  (`system/config/`, `data/`): files deleted from `rootfs/` are pruned from the
   sysroot on the next build, while the installed binaries above and the
   synthesised `data/svctest/` fixtures are left untouched (see
   [`rootfs/README.md`](../rootfs/README.md)).
 
-Each packing of a disk image signs the kernel, the ELF images under `services/`, `programs/` and
-`tests/` and every other file a bundle list names in place, before it composes the ESP, so each
-ends in a signature trailer
-([signing.md § Signed Object Format](signing.md#signed-object-format)); the bootloader verifies
-the kernel and each bundle entry, and procmgr every image it creates, and each loads only the body
-the verifier returns. In
-`bootstrap.bundle` every entry is its body plus a trailer, the data files included
-([xtask/README.md § Signing](../xtask/README.md#signing)).
+Each packing of a disk image signs the kernel, the ELF images under `system/services/`, `programs/`
+and `system/tests/` and every other file a bundle list names in place, before it composes the ESP,
+so each ends in a signature trailer ([signing.md § Signed Object
+Format](signing.md#signed-object-format)); the bootloader verifies the kernel and each bundle entry,
+and procmgr every image it creates, and each loads only the body the verifier returns. In
+`bootstrap.bundle` every entry is its body plus a trailer, the data files included ([xtask/README.md
+§ Signing](../xtask/README.md#signing)).
 
 The disk image is assembled by xtask after the sysroot is populated. Cargo's
 own `target/` directory contains intermediate compilation artifacts and is
@@ -606,13 +605,13 @@ not part of the sysroot.
 
 ### Symbols Store
 
-`cargo xtask build` installs every image procmgr loads, those under `services/`, `programs/` and
-`tests/`, stripped with `llvm-objcopy --strip-all`: no symbol table, no debug information, no
-`.comment`. procmgr reads an image whole through the filesystem to create a process, so a byte
-no loader maps costs every create of that image. The strip keeps the loadable segments, the
-section headers, and the notes: the `.note.seraph.*` notes the loaders find through the section
-headers, and the build-id note. The kernel and the bootloader, which the firmware and the
-bootloader load, are installed as linked.
+`cargo xtask build` installs every image procmgr loads, those under `system/services/`, `programs/`
+and `system/tests/`, stripped with `llvm-objcopy --strip-all`: no symbol table, no debug
+information, no `.comment`. procmgr reads an image whole through the filesystem to create a process,
+so a byte no loader maps costs every create of that image. The strip keeps the loadable segments,
+the section headers, and the notes: the `.note.seraph.*` notes the loaders find through the section
+headers, and the build-id note. The kernel and the bootloader, which the firmware and the bootloader
+load, are installed as linked.
 
 The link output of every image the build installs, the kernel's and the bootloader's included, is
 kept in `symbols/`, beside the sysroot:
@@ -624,7 +623,7 @@ symbols/
   <build-id>.elf      # An image's link output, named by the hex
                       # descriptor of its build-id note
   <GUID><age>.pdb     # x86-64: the bootloader's PDB, named by the
-                      # CodeView record of /boot/boot.efi
+                      # CodeView record of /system/kernel/boot.efi
 ```
 
 The store file of an image installed stripped is its link output rewritten by `llvm-objcopy` with
@@ -651,7 +650,7 @@ cases, and the GDB command line `run --debug-target` prints
 ([xtask/README.md](../xtask/README.md#cargo-xtask-symbolize) § `cargo xtask symbolize`).
 
 The riscv64 bootloader is a flat binary that `llvm-objcopy -O binary` makes from its ELF; the
-note is in its data, and the manifest names its ELF's store file as `/boot/boot.efi`'s. The
+note is in its data, and the manifest names its ELF's store file as `/system/kernel/boot.efi`'s. The
 x86-64 bootloader's PDB is kept under the name symbol servers give it, the GUID of its `CodeView`
 record in hex and then the record's age.
 

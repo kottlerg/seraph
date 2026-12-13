@@ -377,7 +377,7 @@ impl Snapped
     fn spawn(authority: u64) -> Self
     {
         let before = listed_badges(authority);
-        let mut child = Command::new("/tests/svctest")
+        let mut child = Command::new("/system/tests/svctest")
             .arg(CHILD_ROLE)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

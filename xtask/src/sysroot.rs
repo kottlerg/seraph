@@ -95,7 +95,7 @@ pub enum ImageHarness
 impl ImageHarness
 {
     /// The harnesses svcmgr launches, each from the recipe of its name
-    /// ([`Self::recipe`]) staged in `config/svcmgr/services/`.
+    /// ([`Self::recipe`]) staged in `system/config/svcmgr/services/`.
     pub const SUPERVISED: [Self; 3] = [Self::Svctest, Self::Usertest, Self::Ubench];
 
     /// The harness's name: the `<name>` of its terminal marker, and, for a
@@ -391,7 +391,7 @@ impl DataFile
 /// The log-level configuration init reads at boot
 /// (`services/init/docs/bootstrap.md` § Log levels), on every architecture.
 pub const LOG_LEVELS: DataFile = DataFile {
-    install: "/config/init/log-levels.conf",
+    install: "/system/config/init/log-levels.conf",
     source: "services/init/log-levels.conf",
 };
 
@@ -401,7 +401,7 @@ pub const LOG_LEVELS: DataFile = DataFile {
 const ARCH_DATA_FILES: &[(Arch, DataFile)] = &[(
     Arch::Riscv64,
     DataFile {
-        install: "/config/devmgr/platform/qemu-virt.platform",
+        install: "/system/config/devmgr/platform/qemu-virt.platform",
         source: "services/devmgr/platform/qemu-virt.platform",
     },
 )];
@@ -454,12 +454,12 @@ pub fn record_arch(ctx: &BuildContext, arch: Arch) -> Result<()>
 
 /// Top-level sysroot subtrees the rootfs mirror owns exclusively: rootfs static
 /// files, the repository's data files ([`install_data_files`]) and the
-/// synthesised `data/svctest/` fixtures. The prune pass is
-/// authoritative over these and only these. Build-owned trees (`boot/`, `esp/`,
-/// `services/`, `programs/`, `tests/`) and metadata (`.arch`, `.harness`, `.image-harness`,
-/// `.ktest-selection`, `NvVars`) are
-/// deliberately absent, so a scoping mistake cannot delete a binary.
-const ROOTFS_MANAGED_ROOTS: &[&str] = &["config", "data"];
+/// synthesised `data/svctest/` fixtures. The prune pass is authoritative over
+/// these and only these. Build-owned trees (`system/kernel/`, `esp/`,
+/// `system/services/`, `programs/`, `system/tests/`) and metadata (`.arch`,
+/// `.harness`, `.image-harness`, `.ktest-selection`, `NvVars`) are deliberately
+/// absent, so a scoping mistake cannot delete a binary.
+const ROOTFS_MANAGED_ROOTS: &[&str] = &["system/config", "data"];
 
 /// Directories the image holds empty, which `rootfs/` cannot carry since git
 /// tracks no empty directory: `crash/`, where crashd writes cores
@@ -663,7 +663,7 @@ fn synthesise_svctest_verified(ctx: &BuildContext) -> Result<PathBuf>
 /// named by `svctest_fixtures::cold_name` under
 /// `svctest_fixtures::COLD_NAMES_DIR`, which svctest's `logd_reserve` phase
 /// walks once each while memory is critical (services/svctest/README.md
-/// § `logd_reserve`). Their install row is `tests/fixtures/`, a test
+/// § `logd_reserve`). Their install row is `system/tests/fixtures/`, a test
 /// feature, so only an image that holds the test features packs them; the
 /// directory is outside the managed roots, so the prune pass leaves it.
 fn synthesise_svctest_cold_names(ctx: &BuildContext) -> Result<()>
@@ -692,7 +692,7 @@ fn bench_bin_bytes() -> Vec<u8>
 
 /// Make the rootfs mirror authoritative over `roots`: remove every regular file
 /// under each root that is not in `keep`. Directories are left in place — an
-/// empty `/config/svcmgr/services` is valid (svcmgr reads it at boot) and the
+/// empty `/system/config/svcmgr/services` is valid (svcmgr reads it at boot) and the
 /// disk packer recreates directories as needed. A non-existent root is skipped.
 fn prune_stale(roots: &[PathBuf], keep: &HashSet<PathBuf>) -> Result<()>
 {
@@ -778,10 +778,10 @@ mod tests
     {
         let sysroot = scratch("prune");
 
-        let services = sysroot.join("config/svcmgr/services");
-        let tests_dir = sysroot.join("config/svcmgr/tests");
+        let services = sysroot.join("system/config/svcmgr/services");
+        let tests_dir = sysroot.join("system/config/svcmgr/tests");
         let data_fix = sysroot.join("data/svctest");
-        let build_tree = sysroot.join("services");
+        let build_tree = sysroot.join("system/services");
         for d in [&services, &tests_dir, &data_fix, &build_tree]
         {
             fs::create_dir_all(d).unwrap();
@@ -801,7 +801,7 @@ mod tests
         keep.insert(kept.clone());
         keep.insert(synth.clone());
 
-        let roots = vec![sysroot.join("config"), sysroot.join("data")];
+        let roots = vec![sysroot.join("system/config"), sysroot.join("data")];
         prune_stale(&roots, &keep).unwrap();
 
         assert!(kept.exists(), "recipe in keep survives");
@@ -837,7 +837,7 @@ mod tests
     fn prune_stale_skips_missing_root()
     {
         let sysroot = scratch("prune-missing");
-        let roots = vec![sysroot.join("config")];
+        let roots = vec![sysroot.join("system/config")];
         prune_stale(&roots, &HashSet::new()).unwrap();
         fs::remove_dir_all(&sysroot).unwrap();
     }
@@ -855,11 +855,11 @@ mod tests
         let sysroot = base.join("sysroot");
 
         // Source rootfs/: one default recipe and one data file.
-        let rootfs_services = root.join("rootfs/config/svcmgr/services");
+        let rootfs_services = root.join("rootfs/system/config/svcmgr/services");
         fs::create_dir_all(&rootfs_services).unwrap();
         fs::write(
             rootfs_services.join("procmgr.svc"),
-            b"binary = /services/procmgr\n",
+            b"binary = /system/services/procmgr\n",
         )
         .unwrap();
         fs::create_dir_all(root.join("rootfs/data")).unwrap();
@@ -876,14 +876,14 @@ mod tests
 
         // Pre-existing sysroot: a stale recipe under a managed root (no rootfs
         // source) and a build-owned binary outside the managed roots.
-        let sys_services = sysroot.join("config/svcmgr/services");
+        let sys_services = sysroot.join("system/config/svcmgr/services");
         fs::create_dir_all(&sys_services).unwrap();
         fs::write(
             sys_services.join("stale.svc"),
-            b"binary = /services/stale\n",
+            b"binary = /system/services/stale\n",
         )
         .unwrap();
-        let bin_dir = sysroot.join("services");
+        let bin_dir = sysroot.join("system/services");
         fs::create_dir_all(&bin_dir).unwrap();
         fs::write(bin_dir.join("procmgr"), b"\x7fELF").unwrap();
         // The verified-read fixture as an earlier pack left it, its body
@@ -982,7 +982,7 @@ mod tests
                 assert_eq!(file.relative(), &file.install[1..]);
             }
         }
-        let platform = "/config/devmgr/platform/qemu-virt.platform";
+        let platform = "/system/config/devmgr/platform/qemu-virt.platform";
         let installs = |arch| -> Vec<&str> { data_files(arch).iter().map(|f| f.install).collect() };
         assert!(installs(Arch::Riscv64).contains(&platform));
         assert!(!installs(Arch::X86_64).contains(&platform));

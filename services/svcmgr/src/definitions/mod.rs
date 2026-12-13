@@ -6,7 +6,7 @@
 //! On-disk service definitions.
 //!
 //! Every userspace service supervised by svcmgr has a `.svc` file at
-//! `/config/svcmgr/services/<name>.svc`. The file is the **single
+//! `/system/config/svcmgr/services/<name>.svc`. The file is the **single
 //! source of truth** for the service's recipe: binary path, argv,
 //! env, restart policy, criticality, namespace shape, optional cwd,
 //! scheduling placement (`priority` / `sched_max`), and the named seed

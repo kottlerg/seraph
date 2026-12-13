@@ -444,15 +444,18 @@ mod tests
     fn a_spawn_bias_is_read_from_the_line_naming_its_process()
     {
         let lines = [
-            "[1.0] [procmgr] spawn image bias=0x1000 (/services/drivers/virtio-input)",
-            "[1.1] [procmgr] spawn image bias=0x2000 (/services/drivers/virtio-console)",
-            "[1.2] [procmgr] spawn image bias=0x3000 (/services/drivers/virtio-console)",
+            "[1.0] [procmgr] spawn image bias=0x1000 (/system/services/drivers/virtio-input)",
+            "[1.1] [procmgr] spawn image bias=0x2000 (/system/services/drivers/virtio-console)",
+            "[1.2] [procmgr] spawn image bias=0x3000 (/system/services/drivers/virtio-console)",
         ];
         assert_eq!(
-            spawn_bias(&lines, "/services/drivers/virtio-console"),
+            spawn_bias(&lines, "/system/services/drivers/virtio-console"),
             Some(0x2000)
         );
         assert_eq!(spawn_bias(&lines, "virtio-console"), None);
-        assert_eq!(spawn_bias(&lines, "/services/drivers/virtio-rng"), None);
+        assert_eq!(
+            spawn_bias(&lines, "/system/services/drivers/virtio-rng"),
+            None
+        );
     }
 }

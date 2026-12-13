@@ -772,7 +772,7 @@ mod tests
                 usertest,
             ),
             (
-                &["rootfs/config/svcmgr/services/terminal.svc"][..],
+                &["rootfs/system/config/svcmgr/services/terminal.svc"][..],
                 usertest,
             ),
             (&["services/vfsd/src/main.rs"][..], services),

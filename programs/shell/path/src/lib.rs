@@ -140,13 +140,13 @@ mod tests
     fn a_command_with_a_slash_is_a_path_from_the_working_directory()
     {
         assert_eq!(
-            command_path("/data", "/tests/fixtures/programs/stdiotest"),
-            "/tests/fixtures/programs/stdiotest"
+            command_path("/data", "/system/tests/fixtures/programs/stdiotest"),
+            "/system/tests/fixtures/programs/stdiotest"
         );
         assert_eq!(command_path("/programs", "./hello"), "/programs/hello");
         assert_eq!(
-            command_path("/tests/fixtures", "../programs/hello"),
-            "/tests/programs/hello"
+            command_path("/system/tests/fixtures", "../programs/hello"),
+            "/system/tests/programs/hello"
         );
     }
 }

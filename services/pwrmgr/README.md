@@ -154,11 +154,12 @@ its power-off is armed, and checks the power-off
 ## Cap flow
 
 1. svcmgr launches pwrmgr post-handover from its `pwrmgr.svc` recipe. The
-   `provides = pwrmgr.shutdown:auth pwrmgr.deny:deny` directive makes svcmgr
-   create pwrmgr's service endpoint, serve its RECV as bootstrap `cap[0]`,
-   and publish two SENDs into the discovery registry: `pwrmgr.shutdown`
-   (`SHUTDOWN_AUTHORITY`-badged) and `pwrmgr.deny` (a no-authority twin).
-   The endpoint persists across restarts. Both behaviours are specified in
+   `provides = pwrmgr.shutdown:auth` directive makes svcmgr create pwrmgr's
+   service endpoint, serve its RECV as bootstrap `cap[0]`, and publish the
+   `SHUTDOWN_AUTHORITY`-badged SEND `pwrmgr.shutdown` into the discovery
+   registry. A test image stages pwrmgr's test recipe, whose `provides` adds
+   `pwrmgr.deny:deny`, so svcmgr also publishes `pwrmgr.deny`, a no-authority
+   twin. The endpoint persists across restarts. Both behaviours are specified in
    [`provides`](../svcmgr/docs/service-definitions.md#provides).
 2. `seed = devmgr.shutdown acpid.power logd.flush` delivers, per
    [`seed`](../svcmgr/docs/service-definitions.md#seed), a `REGISTRY_QUERY_AUTHORITY |
@@ -177,7 +178,7 @@ its power-off is armed, and checks the power-off
    pwrmgr's endpoint, because `pwrmgr.svc` declares
    `shutdown_actuator = pwrmgr.shutdown`
    ([`shutdown_actuator`](../svcmgr/docs/service-definitions.md#shutdown_actuator)). svctest
-   also resolves the public `pwrmgr.deny`, the negative-test twin, to
+   also resolves the public `pwrmgr.deny`, the negative-test twin of the test images, to
    assert the gate rejects an unauthorised cap
    ([`provides`](../svcmgr/docs/service-definitions.md#provides);
    [svctest Capabilities](../svctest/README.md#capabilities)).
@@ -207,7 +208,7 @@ its power-off is armed, and checks the power-off
 
 pwrmgr is a `restart = on_failure` svcmgr service. Because it holds no
 unique source caps, a crashed pwrmgr is recoverable: svcmgr re-creates it
-from `/services/pwrmgr` and re-serves a fresh RECV on the persistent
+from `/system/services/pwrmgr` and re-serves a fresh RECV on the persistent
 service endpoint, so a `pwrmgr.shutdown` cap cached against the published
 name survives the restart (see
 [Supervision hierarchy](../svcmgr/docs/restart-protocol.md#supervision-hierarchy)).

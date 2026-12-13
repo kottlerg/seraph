@@ -55,7 +55,7 @@ pub fn phases() -> &'static [Phase]
 }
 
 /// The serial driver's process name, as `logd_sinks` finds it.
-const SERIAL_NAME: &[u8] = b"/services/drivers/serial";
+const SERIAL_NAME: &[u8] = b"/system/services/drivers/serial";
 
 /// The tag of the burst's lines and of the window that brackets them.
 const TAG: &str = "serial-burst";

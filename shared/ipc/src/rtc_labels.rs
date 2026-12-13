@@ -16,8 +16,8 @@
 //! [`timed_labels::GET_WALL_TIME`](crate::timed_labels::GET_WALL_TIME) thereafter without further driver IPC.
 //!
 //! **Acquisition path**: the RTC driver binary lives on the rootfs disk
-//! under `/services/drivers/` and is loaded by devmgr from there. svcmgr
-//! walks its system root to `/services/drivers/` and hands devmgr a
+//! under `/system/services/drivers/` and is loaded by devmgr from there. svcmgr
+//! walks its system root to `/system/services/drivers/` and hands devmgr a
 //! `LOOKUP | READ | READDIR`-attenuated subtree cap via
 //! [`devmgr_labels::SET_DRIVERS_DIR`](crate::devmgr_labels::SET_DRIVERS_DIR); devmgr replies before any spawn
 //! work. No step names an RTC driver: in the drivers-directory pass, on

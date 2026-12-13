@@ -142,11 +142,11 @@ pub fn random_phase(_: &Caps)
 
     // Gating property: a respawned child's per-process seed must differ from ours.
     let mine = base_fingerprint();
-    let status = std::process::Command::new("/tests/svctest")
+    let status = std::process::Command::new("/system/tests/svctest")
         .arg(ROLE_DIVERGE)
         .arg(format!("{mine:x}"))
         .status()
-        .expect("spawn /tests/svctest random-diverge-child failed");
+        .expect("spawn /system/tests/svctest random-diverge-child failed");
     assert!(
         status.success(),
         "child hash seed matched parent — per-process seed not divergent: {status}"
@@ -222,11 +222,11 @@ pub fn aslr_layout_phase(_: &Caps)
     // 23 bits of independent entropy, so a false failure (all four draws
     // colliding at once) is ~2⁻⁹² per run — negligible even under burn-in.
     let mine = layout_fingerprint();
-    let status = std::process::Command::new("/tests/svctest")
+    let status = std::process::Command::new("/system/tests/svctest")
         .arg(ROLE_LAYOUT_DIVERGE)
         .arg(&mine)
         .status()
-        .expect("spawn /tests/svctest aslr-layout-diverge-child failed");
+        .expect("spawn /system/tests/svctest aslr-layout-diverge-child failed");
     assert!(
         status.success(),
         "child bootstrap layout matched parent — ASLR not divergent: {status}"

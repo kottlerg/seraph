@@ -13,8 +13,8 @@
 //! (`services/svcmgr/docs/service-definitions.md` § `restart`), and the boot's
 //! other memhog windows spend them.
 //!
-//! 1. svctest's own `CREATE_FROM_FILE` of `/tests/fixtures/programs/spawn-target`, which is outside
-//!    the reserve, is refused with `OUT_OF_MEMORY`, and no other label:
+//! 1. svctest's own `CREATE_FROM_FILE` of `/system/tests/fixtures/programs/spawn-target`, which is
+//!    outside the reserve, is refused with `OUT_OF_MEMORY`, and no other label:
 //!    svcmgr's memory wait for a restart holds only that label, so a create
 //!    outside the reserve that failed otherwise would be a hard failure there.
 //!    The checks destroy each child they manage to create and wait for
@@ -117,19 +117,19 @@ const CREATE_FAILED: u64 = 0xFF;
 /// The label recorded for a call that returned no reply.
 const NO_REPLY: u64 = u64::MAX;
 
-/// The file caps of `/tests/fixtures/programs/spawn-target` each side looks up before the window,
-/// and so the most creates it makes in one.
+/// The file caps of `/system/tests/fixtures/programs/spawn-target` each side looks up before the
+/// window, and so the most creates it makes in one.
 const ATTEMPTS: usize = 4;
 
 /// The ticks of memhog (`mem_fill::TICK_MS`) the phase sleeps after a destroy,
 /// so memhog takes back what the destroy freed.
 const TAKE_BACK_TICKS: u64 = 3;
 
-/// The file caps of `/tests/fixtures/programs/spawn-target` and their sizes, as `spawn_target_file`
-/// returns them; `(0, 0)` for a cap spent or deleted.
+/// The file caps of `/system/tests/fixtures/programs/spawn-target` and their sizes, as
+/// `spawn_target_file` returns them; `(0, 0)` for a cap spent or deleted.
 type Files = [(u64, u64); ATTEMPTS];
 
-/// Look up [`ATTEMPTS`] file caps of `/tests/fixtures/programs/spawn-target`.
+/// Look up [`ATTEMPTS`] file caps of `/system/tests/fixtures/programs/spawn-target`.
 fn lookup_files() -> Files
 {
     let mut files = [(0, 0); ATTEMPTS];
@@ -140,8 +140,8 @@ fn lookup_files() -> Files
     files
 }
 
-/// A raw `CREATE_FROM_FILE` of `/tests/fixtures/programs/spawn-target` with `flags` added to the
-/// label, from `file` of `size` bytes: procmgr's reply, or `None` when the
+/// A raw `CREATE_FROM_FILE` of `/system/tests/fixtures/programs/spawn-target` with `flags` added to
+/// the label, from `file` of `size` bytes: procmgr's reply, or `None` when the
 /// call returned none. Allocates nothing.
 fn create_spawn_target(file: u64, size: u64, flags: u64) -> Option<IpcMessage>
 {

@@ -115,18 +115,18 @@ pub const MAX_CLASS_WATCHERS: usize = 8;
 /// the payload. Devmgr does not interpret payload bytes.
 pub const QUERY_DEVICE_INFO: u64 = 2;
 /// svcmgr-only handshake: install the
-/// `LOOKUP | READ | READDIR`-attenuated `/services/drivers/` namespace
+/// `LOOKUP | READ | READDIR`-attenuated `/system/services/drivers/` namespace
 /// cap from which devmgr lists, reads the declarations of, and walks to
 /// its on-disk driver binaries.
 ///
 /// Request: `data[0]` = caller's compiled
 /// [`super::DEVMGR_LABELS_VERSION`]; `caps[0]` = badged SEND on the
-/// `/services/drivers/` directory node, which svcmgr walks from its
+/// `/system/services/drivers/` directory node, which svcmgr walks from its
 /// system root via `namespace_lookup_dir(root_dir_cap, …, LOOKUP |
 /// READ | READDIR)` (so the node is served by the root filesystem, and
 /// devmgr can list it with `NS_READDIR`); from word
 /// [`DRIVERS_DIR_PATH_WORD`], the directory's absolute path
-/// (`/services/drivers`) as a name block (`crate::with_name_block`, at
+/// (`/system/services/drivers`) as a name block (`crate::with_name_block`, at
 /// most [`DRIVERS_DIR_PATH_MAX`] bytes), under which devmgr names each
 /// entry it starts, `<path>/<entry>`, the name procmgr verifies the entry
 /// was signed under (docs/signing.md § Signed Attributes); optionally
@@ -151,7 +151,7 @@ pub const QUERY_DEVICE_INFO: u64 = 2;
 /// the XSDT's and adds its device records, then deletes the cap
 /// (docs/driver-binding.md § Platform Description Tables). The
 /// drivers-directory pass (procmgr's read and verification of the
-/// directory's signed index, `/services/drivers/index`
+/// directory's signed index, `/system/services/drivers/index`
 /// ([`super::procmgr_labels::READ_VERIFIED`] in the configuration role),
 /// procmgr's read and verification of each entry the index names, in the
 /// driver role, accepted only when its body's SHA-512 is the index line's,
@@ -192,7 +192,7 @@ pub const DRIVERS_DIR_PATH_WORD: usize = 1;
 /// whose cap [`SET_DRIVERS_DIR`] carries as `caps[1]`; devmgr names each
 /// table it reads `<PLATFORM_TABLES_PATH>/<entry>`, its install path, the
 /// name procmgr verifies it was signed under in the data role.
-pub const PLATFORM_TABLES_PATH: &str = "/config/devmgr/platform";
+pub const PLATFORM_TABLES_PATH: &str = "/system/config/devmgr/platform";
 
 /// Longest drivers-directory path, in bytes, [`SET_DRIVERS_DIR`] and
 /// [`BIND_DRIVERS`] carry: the longest name procmgr verifies an object

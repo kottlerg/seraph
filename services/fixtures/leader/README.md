@@ -9,10 +9,10 @@ shell on a services-layer image.
 
 sessiond starts a session's leader from the recipe's `argv[1]` and passes it no argument. A
 services-layer image holds no program, so its sessiond recipe,
-`rootfs/config/svcmgr/tests/sessiond.svc`, names this fixture, which speaks the protocol svctest's
-`sessiond_operator` and `oom_policy` phases drive. It is its own binary because the recipe names an
-image and the services layer has no `/programs/shell`. It installs at
-`/tests/fixtures/programs/leader`.
+`rootfs/system/config/svcmgr/tests/sessiond.svc`, names this fixture, which speaks the protocol
+svctest's `sessiond_operator` and `oom_policy` phases drive. It is its own binary because the recipe
+names an image and the services layer has no `/programs/shell`. It installs at
+`/system/tests/fixtures/programs/leader`.
 
 ---
 
@@ -52,15 +52,15 @@ The `sessiond_operator` phase of svctest (`services/svctest/src/phases/sessiond.
 sessions through sessiond's operator interface and drives their leader. It asserts that:
 
 - the leader echoes `sessiond-echo-ok` for `echo sessiond-echo-ok`;
-- a job started by path (`/tests/fixtures/programs/crashme oom-hold 16`) prints `holding 16`, and
-  the session is listed as a stop candidate, and so is the job, named by that path and with at least
-  16 pages;
+- a job started by path (`/system/tests/fixtures/programs/crashme oom-hold 16`) prints `holding 16`,
+  and the session is listed as a stop candidate, and so is the job, named by that path and with at
+  least 16 pages;
 - after the job is stopped, the leader prompts `$ `, echoes again, and exits with status `0` on
   `exit`, which ends the session.
 
 The `oom_policy` phase (`oom.rs`) opens a session whose leader runs a job that oomd stops, and
 asserts that the leader does not exit cleanly while oomd stops programs. The `namespace` phase
-asserts that `NS_READDIR` of `/tests/fixtures/programs` surfaces `leader` verbatim.
+asserts that `NS_READDIR` of `/system/tests/fixtures/programs` surfaces `leader` verbatim.
 
 ---
 

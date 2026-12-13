@@ -562,7 +562,7 @@ fn name_probe_child_main() -> !
 /// the slot named [`NAME_PROBE_NAME`].
 fn check_name_probe(query: u64)
 {
-    let status = std::process::Command::new("/tests/svctest")
+    let status = std::process::Command::new("/system/tests/svctest")
         .arg(NAME_PROBE_ROLE)
         .status()
         .expect("logd_restart: spawning the name probe failed");

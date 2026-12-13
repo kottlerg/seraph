@@ -852,7 +852,10 @@ const SVCMGR_SENDER: &str = "[svcmgr] ";
 /// (`services/svcmgr/src/config.rs`): its recipes and devmgr's class files.
 /// Kept in sync with `svcmgr_defs::SERVICES_DIR` and
 /// `svcmgr_defs::class::CLASSES_DIR`, which a test checks.
-const CONFIG_DIRS: [&str; 2] = ["/config/svcmgr/services", "/config/devmgr/classes"];
+const CONFIG_DIRS: [&str; 2] = [
+    "/system/config/svcmgr/services",
+    "/system/config/devmgr/classes",
+];
 
 /// The level tags of a line that reports an anomaly or worse: warn and each
 /// more severe level (`services/logd/docs/ipc-interface.md` § Levels).
@@ -2401,25 +2404,25 @@ mod tests
     {
         let markers = markers(&[ImageHarness::Usertest]);
         let refusals = [
-            "WARN   [svcmgr] parse /config/svcmgr/services/logd.svc: not UTF-8",
-            "WARN   [svcmgr] parse /config/svcmgr/services/logd.svc: line 4: unknown key `sink`",
-            "WARN   [svcmgr] /config/svcmgr/services/logd.svc: body does not match the signed index",
-            "WARN   [svcmgr] /config/svcmgr/services/logd.svc: named by the index, not read, \
+            "WARN   [svcmgr] parse /system/config/svcmgr/services/logd.svc: not UTF-8",
+            "WARN   [svcmgr] parse /system/config/svcmgr/services/logd.svc: line 4: unknown key `sink`",
+            "WARN   [svcmgr] /system/config/svcmgr/services/logd.svc: body does not match the signed index",
+            "WARN   [svcmgr] /system/config/svcmgr/services/logd.svc: named by the index, not read, \
              err=InvalidData",
-            "WARN   [svcmgr] /config/svcmgr/services/index not read, err=InvalidData",
-            "WARN   [svcmgr] /config/svcmgr/services/stray.svc: not named by the index",
-            "WARN   [svcmgr] /config/svcmgr/services/notes: named by the index, not a recipe",
-            "WARN   [svcmgr] cannot list /config/svcmgr/services: NotFound",
-            "WARN   [svcmgr] /config/devmgr/classes/index not read, err=NotFound",
-            "WARN   [svcmgr] /config/devmgr/classes/rtc.class: named by the index, not read, \
+            "WARN   [svcmgr] /system/config/svcmgr/services/index not read, err=InvalidData",
+            "WARN   [svcmgr] /system/config/svcmgr/services/stray.svc: not named by the index",
+            "WARN   [svcmgr] /system/config/svcmgr/services/notes: named by the index, not a recipe",
+            "WARN   [svcmgr] cannot list /system/config/svcmgr/services: NotFound",
+            "WARN   [svcmgr] /system/config/devmgr/classes/index not read, err=NotFound",
+            "WARN   [svcmgr] /system/config/devmgr/classes/rtc.class: named by the index, not read, \
              err=InvalidData",
-            "WARN   [svcmgr] parse /config/devmgr/classes/rtc.class: line 1: unknown key `verb`",
-            "WARN   [svcmgr] /config/svcmgr/services/logd.svc: no memory to list",
-            "WARN   [svcmgr] /config/svcmgr/services: no memory to parse 14 recipes",
-            "WARN   [svcmgr] /config/devmgr/classes/rtc.class: MINT_CLASS_SEND failed, -12",
-            "WARN   [svcmgr] /config/devmgr/classes: device class pass ended, devmgr dead",
-            "CRIT   [svcmgr] /config/svcmgr/services: no recipe read, vfsd died before reconciliation, exit_reason=0x0",
-            "ERROR  [svcmgr] parse /config/svcmgr/services/logd.svc: not UTF-8",
+            "WARN   [svcmgr] parse /system/config/devmgr/classes/rtc.class: line 1: unknown key `verb`",
+            "WARN   [svcmgr] /system/config/svcmgr/services/logd.svc: no memory to list",
+            "WARN   [svcmgr] /system/config/svcmgr/services: no memory to parse 14 recipes",
+            "WARN   [svcmgr] /system/config/devmgr/classes/rtc.class: MINT_CLASS_SEND failed, -12",
+            "WARN   [svcmgr] /system/config/devmgr/classes: device class pass ended, devmgr dead",
+            "CRIT   [svcmgr] /system/config/svcmgr/services: no recipe read, vfsd died before reconciliation, exit_reason=0x0",
+            "ERROR  [svcmgr] parse /system/config/svcmgr/services/logd.svc: not UTF-8",
         ];
         for refusal in refusals
         {
@@ -2451,17 +2454,17 @@ mod tests
     {
         let markers = markers(&[ImageHarness::Usertest]);
         let others = [
-            "DEBUG  [svcmgr] scanning /config/svcmgr/services",
-            "INFO   [svcmgr] parse /config/svcmgr/services/logd.svc: not UTF-8",
-            "NOTICE [svcmgr] /config/devmgr/classes/rtc.class: class not configured",
-            "WARN   [devmgr] /config/devmgr/classes/rtc.class: named by the index, not read, \
+            "DEBUG  [svcmgr] scanning /system/config/svcmgr/services",
+            "INFO   [svcmgr] parse /system/config/svcmgr/services/logd.svc: not UTF-8",
+            "NOTICE [svcmgr] /system/config/devmgr/classes/rtc.class: class not configured",
+            "WARN   [devmgr] /system/config/devmgr/classes/rtc.class: named by the index, not read, \
              err=InvalidData",
-            "WARN   [devmgr] /services/drivers/tpm: not named by the index",
-            "WARN   [svcmgr] /config/svcmgr/tests/svctest.svc: not named by the index",
-            "WARN   [svcmgr] /config/svcmgr/services-old/logd.svc: not read",
+            "WARN   [devmgr] /system/services/drivers/tpm: not named by the index",
+            "WARN   [svcmgr] /system/config/svcmgr/tests/svctest.svc: not named by the index",
+            "WARN   [svcmgr] /system/config/svcmgr/services-old/logd.svc: not read",
             "WARN   [svcmgr] seed cycle: pwrmgr launched before a provider it seeds from",
-            "INFO   [kernel] /config/svcmgr/services/logd.svc",
-            "WARN   [svcmgr-shadow] /config/svcmgr/services/logd.svc: not read",
+            "INFO   [kernel] /system/config/svcmgr/services/logd.svc",
+            "WARN   [svcmgr-shadow] /system/config/svcmgr/services/logd.svc: not read",
         ];
         for other in others
         {
@@ -2487,14 +2490,14 @@ mod tests
         let mut last_len = 0u64;
         std::fs::write(
             &path,
-            "[    6.0] DEBUG  [svcmgr] scanning /config/svcmgr/services\n",
+            "[    6.0] DEBUG  [svcmgr] scanning /system/config/svcmgr/services\n",
         )
         .unwrap();
         assert!(!failure_present(&path, &mut last_len, &markers));
         std::fs::write(
             &path,
-            "[    6.0] DEBUG  [svcmgr] scanning /config/svcmgr/services\n\
-             [    6.1] WARN   [svcmgr] parse /config/svcmgr/services/logd.svc: not UTF-8\n",
+            "[    6.0] DEBUG  [svcmgr] scanning /system/config/svcmgr/services\n\
+             [    6.1] WARN   [svcmgr] parse /system/config/svcmgr/services/logd.svc: not UTF-8\n",
         )
         .unwrap();
         assert!(failure_present(&path, &mut last_len, &markers));

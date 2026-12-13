@@ -13,7 +13,7 @@
 //! instance down on the watch thread, revoking its service endpoint, so every
 //! cap a client held through the mount fails closed, and starts the new
 //! driver on a thread of its own ([`respawn`]): the new driver is created
-//! from the installed `/services/fs/fatfs` through vfsd's own walk, which
+//! from the installed `/system/services/fs/fatfs` through vfsd's own walk, which
 //! reads the root filesystem and can block, while the watch thread must stay
 //! free to see the root's death and a disk's loss.
 //!
@@ -106,7 +106,7 @@ fn respawn(rt: &'static VfsdRuntime, idx: u32, dead: &Mount)
 
 /// Start the new driver of the mount at node `idx`, at its path, which the
 /// driver's `argv` names as a mount's does, from the installed
-/// `/services/fs/fatfs` (`driver::spawn_fatfs_driver` with no boot-module
+/// `/system/services/fs/fatfs` (`driver::spawn_fatfs_driver` with no boot-module
 /// cap), on a derivation of a new grant of `dead`'s partition, registered
 /// through the disk's whole-disk cap, and probe it with `FS_MOUNT`. Returns
 /// the mount's path, the started driver and the new partition cap; `None`,

@@ -15,7 +15,7 @@ kill authority over them, so no interface holds a process handle: the terminal, 
 of the default image, opens its session through sessiond and keeps only the leader's standard
 streams and the relay its end is posted to.
 
-svcmgr starts sessiond from `rootfs/config/svcmgr/services/sessiond.svc`:
+svcmgr starts sessiond from `rootfs/system/config/svcmgr/services/sessiond.svc`:
 
 | Key | Value | Why |
 |---|---|---|
@@ -28,11 +28,11 @@ svcmgr starts sessiond from `rootfs/config/svcmgr/services/sessiond.svc`:
 | `reserve` | `yes` | sessiond lists and stops while the pool outside the system reserve is spent |
 
 sessiond has no default leader: it logs `no leader in argv` and exits when
-`argv[1]` is absent. The test recipe `rootfs/config/svcmgr/tests/sessiond.svc`, which `mkdisk
+`argv[1]` is absent. The test recipe `rootfs/system/config/svcmgr/tests/sessiond.svc`, which `mkdisk
 --svctest` and `mkdisk --ubench` stage over this one, names the fixture
-`/tests/fixtures/programs/leader`: it prints the prompt `$ `, answers `echo` and `exit`, starts a
-command with a `/` as a job whose stdout and stderr it copies and to which later lines go until it
-ends, and prints `leader: command not found: <cmd>` to stderr for any other.
+`/system/tests/fixtures/programs/leader`: it prints the prompt `$ `, answers `echo` and `exit`,
+starts a command with a `/` as a job whose stdout and stderr it copies and to which later lines go
+until it ends, and prints `leader: command not found: <cmd>` to stderr for any other.
 
 For each session sessiond makes a budget node under its own with memmgr's `CREATE_SUB_NODE`,
 outside the system reserve, and creates the leader through procmgr from the file `argv[1]` names:

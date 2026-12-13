@@ -47,7 +47,7 @@ use crate::socket_dir::SocketDir;
 use crate::util::{require_tool, step};
 
 /// The fixture's recipe, as `cargo xtask build` installs it under
-/// `config/svcmgr/tests/`, staged into `config/svcmgr/services/` for the boot.
+/// `system/config/svcmgr/tests/`, staged into `system/config/svcmgr/services/` for the boot.
 const RECIPE: &str = "debug-echo.svc";
 
 /// The fixture's line once it holds the debug port. Kept in sync with
@@ -63,8 +63,8 @@ const FOLLOWED_MARKER: &str = "[debug-echo] debug port driver at ordinal 1";
 /// function the kill breaks on, which the driver runs on every
 /// `SERIAL_READ_BYTES` and out of line in both profiles. Kept in sync with
 /// `services/drivers/virtio/console/src/main.rs`.
-const PORT_DRIVER_NAME: &str = "/services/drivers/virtio-console";
-const PORT_DRIVER_BINARY: &str = "services/drivers/virtio-console";
+const PORT_DRIVER_NAME: &str = "/system/services/drivers/virtio-console";
+const PORT_DRIVER_BINARY: &str = "system/services/drivers/virtio-console";
 const PORT_DRIVER_FUNCTION: &str = "<virtio_console::Console>::drain_rx";
 
 /// Budget for the restart, from the kill to [`FOLLOWED_MARKER`].
@@ -83,16 +83,9 @@ pub fn run(ctx: &Context, args: &CaseArgs) -> Result<()>
     let _host = crate::host_lock::admit_boot(ctx, &args.host, args.cpus, 1)?;
     let staged = ctx
         .sysroot
-        .join("config")
-        .join("svcmgr")
-        .join("services")
+        .join("system/config/svcmgr/services")
         .join(RECIPE);
-    let source = ctx
-        .sysroot
-        .join("config")
-        .join("svcmgr")
-        .join("tests")
-        .join(RECIPE);
+    let source = ctx.sysroot.join("system/config/svcmgr/tests").join(RECIPE);
     // Read before staging, so a failed staging repack cannot change the
     // layout the restore writes.
     let layout = crate::disk::current_layout(ctx)?;

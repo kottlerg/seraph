@@ -37,7 +37,7 @@ authority, and holds no fault. Its recipe also sets `reserve = yes`, so it runs 
 outside the reserve is spent; it touches its stack and heap and funds its CSpace headroom at start,
 and allocates nothing after.
 
-svcmgr starts oomd from `rootfs/config/svcmgr/services/oomd.svc`. Whether a system has the
+svcmgr starts oomd from `rootfs/system/config/svcmgr/services/oomd.svc`. Whether a system has the
 policy is a staging decision: an image without the recipe has none, and memory runs out for
 whichever process asks next while the reserve keeps the core alive.
 
@@ -78,15 +78,15 @@ the `stopsrc` fixture
 ([services/fixtures/service-modes/README.md#stopsrc](../fixtures/service-modes/README.md#stopsrc)),
 which the svctest boot stages: stopsrc restarts, so the source oomd finds started after oomd, and
 starts a job. svctest also opens an operator session whose leader, the `leader` fixture, runs
-`/tests/fixtures/programs/crashme oom-hold 512`, a job larger than stopsrc's 64-page one. memhog
-fills the pool up to the reserve; oomd stops the crashme job after the grace, then stopsrc's job,
-then the session or sessions, then memhog, a cooldown apart; the session's relay gives the leader's
-end. The level falls to `NORMAL`, memhog's next instance is idle, and oomd has logged one stop of
-each. In a boot that stages crashd with a stall, a child of svctest writes the pages of a demand
-region while the pool is full. svctest sets stopsrc's gate, which oomd stops after every job and
-session and fails to stop while it is set, so oomd stops nothing past it; svctest starts the write
-once sessiond lists no candidate and withdraws the gate once crashd holds the write, so the hold
-covers only memhog's stop, and crashd resumes the write once the stop frees memory. With
+`/system/tests/fixtures/programs/crashme oom-hold 512`, a job larger than stopsrc's 64-page one.
+memhog fills the pool up to the reserve; oomd stops the crashme job after the grace, then stopsrc's
+job, then the session or sessions, then memhog, a cooldown apart; the session's relay gives the
+leader's end. The level falls to `NORMAL`, memhog's next instance is idle, and oomd has logged one
+stop of each. In a boot that stages crashd with a stall, a child of svctest writes the pages of a
+demand region while the pool is full. svctest sets stopsrc's gate, which oomd stops after every job
+and session and fails to stop while it is set, so oomd stops nothing past it; svctest starts the
+write once sessiond lists no candidate and withdraws the gate once crashd holds the write, so the
+hold covers only memhog's stop, and crashd resumes the write once the stop frees memory. With
 `OOMD_STOP=no`, the phase checks that nothing stops memhog
 ([services/svctest/README.md](../svctest/README.md)).
 

@@ -45,7 +45,7 @@ a new file, numbered one more, so the line the failure may have cut stays the la
 Beyond the warnings of its start (a setting refused, the wall clock unread) and its own failures,
 logdisk logs nothing.
 
-svcmgr starts logdisk from `rootfs/config/svcmgr/services/logdisk.svc`, which seeds
+svcmgr starts logdisk from `rootfs/system/config/svcmgr/services/logdisk.svc`, which seeds
 `logd.follow` and `timed` and grants `/log` alone, without `READ`
 ([`.svc` Service Definitions](../svcmgr/docs/service-definitions.md) § `seed`, § `namespace`).
 
@@ -139,9 +139,9 @@ or lost to a failed write, the `relayed` and `previous` settings, a `previous` e
 time, and the rendering in each format.
 
 svctest's `logdisk` phase runs logdisk under its test recipe
-(`rootfs/config/svcmgr/tests/logdisk.svc`, files of 32 KiB, 64 kept): it logs numbered lines and
-requires them in the files in the order logged, the files within their bound and rotated at it, and,
-after it kills logdisk, the restarted one's start line in a new file with the old file kept
+(`rootfs/system/config/svcmgr/tests/logdisk.svc`, files of 32 KiB, 64 kept): it logs numbered lines
+and requires them in the files in the order logged, the files within their bound and rotated at it,
+and, after it kills logdisk, the restarted one's start line in a new file with the old file kept
 ([services/svctest/README.md](../svctest/README.md)).
 
 ---

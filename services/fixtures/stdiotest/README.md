@@ -19,7 +19,7 @@ services/fixtures/stdiotest/
     └── main.rs            # Read one stdin line, print the byte count, echo, and PASS
 ```
 
-`xtask` installs `stdiotest` at `/tests/fixtures/programs/stdiotest`.
+`xtask` installs `stdiotest` at `/system/tests/fixtures/programs/stdiotest`.
 
 ---
 
@@ -43,7 +43,7 @@ PASS
 ## Driven By
 
 Section 2 of the `pipes` phase of svctest (`services/svctest/src/phases/pipes.rs`) spawns
-`/tests/fixtures/programs/stdiotest` with piped stdin, stdout, and stderr and asserts:
+`/system/tests/fixtures/programs/stdiotest` with piped stdin, stdout, and stderr and asserts:
 
 - before the probe is written, `try_wait` on the child returns no exit status, since the child
   blocks on stdin (`stdiotest try_wait reported an exit before its stdin was written`);

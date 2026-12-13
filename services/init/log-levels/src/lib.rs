@@ -4,7 +4,7 @@
 // services/init/log-levels/src/lib.rs
 
 //! The log-level configuration init reads at boot: the parser of the
-//! `/config/init/log-levels.conf` boot module, which names the level of each
+//! `/system/config/init/log-levels.conf` boot module, which names the level of each
 //! service init spawns (`services/init/docs/bootstrap.md` § Log levels).
 //!
 //! The module is text, one setting per line, `<service> = <level>`: a
@@ -155,7 +155,7 @@ pub fn parse(text: &[u8], mut on_error: impl FnMut(&[u8], LineError)) -> Levels
     levels
 }
 
-/// Parse the `/config/init/log-levels.conf` boot module `module`: the configuration its body
+/// Parse the `/system/config/init/log-levels.conf` boot module `module`: the configuration its body
 /// holds, as [`parse`] reads it. The bootloader verified the module, so its
 /// trailer is split off with the parse checks alone (docs/signing.md
 /// § Verifier Discipline).
@@ -237,7 +237,7 @@ mod tests
                 roles: objsig::RoleSet::of(&[objsig::Role::Configuration]),
                 arch: objsig::Arch::X86_64,
                 body_hash: [0; 64],
-                name: b"/config/init/log-levels.conf",
+                name: b"/system/config/init/log-levels.conf",
             },
             certificate: None,
             signature: &[0; objsig::composite::SIGNATURE_LEN],

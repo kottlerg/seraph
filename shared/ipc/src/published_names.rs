@@ -43,8 +43,9 @@
 //! [`published_names::VFSD_DENY`](crate::published_names::VFSD_DENY) carries no authority but is seed-only
 //! too, as svctest's test twin, and so is
 //! [`published_names::SVCMGR_GRANT`](crate::published_names::SVCMGR_GRANT), whose seeds keep
-//! `GRANT`. `svcmgr`, `pwrmgr.deny`, `acpid.deny`, `timed`, and any
-//! name published through [`svcmgr_labels::PUBLISH_ENDPOINT`](crate::svcmgr_labels::PUBLISH_ENDPOINT) are public
+//! `GRANT`. `svcmgr`, `timed`, any name published through
+//! [`svcmgr_labels::PUBLISH_ENDPOINT`](crate::svcmgr_labels::PUBLISH_ENDPOINT), and
+//! `pwrmgr.deny` and `acpid.deny`, which only the test images publish, are public
 //! (services/svcmgr/docs/ipc-interface.md § Label 4).
 
 /// Badged SEND on vfsd's namespace endpoint at its synthetic root:
@@ -81,7 +82,7 @@ pub const DEVMGR_REGISTRY: &[u8] = b"devmgr.registry";
 
 /// Prefix of the names svcmgr publishes devmgr's class SENDs under:
 /// `devmgr.class.<stem>`, one for each class file of
-/// `/config/devmgr/classes/`, each the SEND
+/// `/system/config/devmgr/classes/`, each the SEND
 /// `devmgr_labels::MINT_CLASS_SEND` returns for the class with the verb
 /// mask its file sets. Seed-only: a service reaches a class's drivers
 /// only when its definition seeds the class's name, or, for logd, when
@@ -100,7 +101,7 @@ pub const DEVMGR_SHUTDOWN: &[u8] = b"devmgr.shutdown";
 /// surface plus `devmgr_labels::BIND_DRIVERS`, which binds the drivers of
 /// a directory the caller names to the devices still unbound. Seed-only
 /// and seeded only by svctest, which binds the test fixtures of
-/// `/tests/drivers/` through it.
+/// `/system/tests/drivers/` through it.
 pub const DEVMGR_BIND: &[u8] = b"devmgr.bind";
 
 /// SEND on devmgr's registry endpoint badged

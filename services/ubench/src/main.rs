@@ -5,7 +5,7 @@
 
 //! ubench: the userspace benchmark suite.
 //!
-//! Runs from `rootfs/config/svcmgr/tests/ubench.svc`, staged into a boot as
+//! Runs from `rootfs/system/config/svcmgr/tests/ubench.svc`, staged into a boot as
 //! svctest's recipe is, and measures, in cycles, what the system's userspace
 //! paths cost a process: an IPC round trip through `shared/ipc`, the backing
 //! of fresh memory by a demand fault and by a grant, the fault path on several

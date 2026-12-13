@@ -1337,7 +1337,7 @@ pub fn frame_reclaim_live_object_phase(_: &Caps)
         .expect("frame_reclaim_live_object: server thread spawn failed");
 
     let baseline = settled_deferred_bytes();
-    let mut child = std::process::Command::new("/tests/svctest")
+    let mut child = std::process::Command::new("/system/tests/svctest")
         .arg(RECLAIM_CHILD_ROLE)
         .namespace_cap(root)
         .spawn()
@@ -1381,7 +1381,7 @@ pub fn frame_reclaim_live_object_phase(_: &Caps)
 
     for i in 0..SPAWNS
     {
-        let status = std::process::Command::new("/tests/fixtures/programs/spawn-target")
+        let status = std::process::Command::new("/system/tests/fixtures/programs/spawn-target")
             .status()
             .unwrap_or_else(|e| panic!("frame_reclaim_live_object: spawn {i} failed: {e}"));
         assert!(
@@ -1865,7 +1865,7 @@ fn scrub_child_main() -> !
 pub fn frame_scrub_phase(_: &Caps)
 {
     let before = pool_free_and_largest().0;
-    let status = std::process::Command::new("/tests/svctest")
+    let status = std::process::Command::new("/system/tests/svctest")
         .arg(SCRUB_CHILD_ROLE)
         .status()
         .expect("memmgr_frame_scrub: spawning scrub-child failed");

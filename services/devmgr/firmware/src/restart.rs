@@ -445,7 +445,7 @@ mod tests
     use crate::binding::PciIdentity;
     use crate::pci_records::tests::function;
 
-    const DIR: &[u8] = b"/services/drivers";
+    const DIR: &[u8] = b"/system/services/drivers";
     const FAULT: u64 = EXIT_FAULT_BASE + 14;
     const KILLED: u64 = syscall_abi::EXIT_KILLED;
 
@@ -462,15 +462,15 @@ mod tests
     fn an_entry_is_one_name_directly_in_the_directory()
     {
         assert_eq!(
-            entry(DIR, b"/services/drivers/framebuffer"),
+            entry(DIR, b"/system/services/drivers/framebuffer"),
             Some(&b"framebuffer"[..])
         );
-        assert_eq!(entry(DIR, b"/tests/drivers/test-fault"), None);
-        assert_eq!(entry(DIR, b"/services/drivers"), None);
-        assert_eq!(entry(DIR, b"/services/drivers/"), None);
-        assert_eq!(entry(DIR, b"/services/drivers/virtio/blk"), None);
+        assert_eq!(entry(DIR, b"/system/tests/drivers/test-fault"), None);
+        assert_eq!(entry(DIR, b"/system/services/drivers"), None);
+        assert_eq!(entry(DIR, b"/system/services/drivers/"), None);
+        assert_eq!(entry(DIR, b"/system/services/drivers/virtio/blk"), None);
         // A sibling whose name extends the directory's is outside it.
-        assert_eq!(entry(DIR, b"/services/drivers-old/serial"), None);
+        assert_eq!(entry(DIR, b"/system/services/drivers-old/serial"), None);
     }
 
     #[test]
@@ -483,7 +483,7 @@ mod tests
                     posted(reason),
                     false,
                     Some(DIR),
-                    b"/services/drivers/serial"
+                    b"/system/services/drivers/serial"
                 ),
                 Ok(&b"serial"[..])
             );
@@ -493,7 +493,7 @@ mod tests
     #[test]
     fn the_death_refusals_are_read_in_order()
     {
-        let path = b"/services/drivers/serial";
+        let path = b"/system/services/drivers/serial";
         assert_eq!(
             restart_entry(posted(0), true, None, b"/x"),
             Err(Refusal::Exited),
@@ -516,7 +516,7 @@ mod tests
                 posted(FAULT),
                 false,
                 Some(DIR),
-                b"/tests/drivers/test-fault"
+                b"/system/tests/drivers/test-fault"
             ),
             Err(Refusal::NotInstalled)
         );
@@ -527,7 +527,7 @@ mod tests
     {
         use ipc::procmgr_process_state::{ALIVE, CREATED, EXITED, UNKNOWN};
 
-        let path = b"/services/drivers/serial";
+        let path = b"/system/services/drivers/serial";
         // The main thread's sys_thread_exit posted 0; another thread's fault
         // ended the process before procmgr read its end.
         let worker_fault = Death {

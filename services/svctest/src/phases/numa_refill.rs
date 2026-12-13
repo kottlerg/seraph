@@ -6,7 +6,7 @@
 //! memmgr backs a demand fault from the faulting CPU's NUMA node.
 //!
 //! The phase runs on a machine of more than one node and logs a skip on any
-//! other. A `numa-fixture` child of `/tests/svctest` is given the first CPU of
+//! other. A `numa-fixture` child of `/system/tests/svctest` is given the first CPU of
 //! each node. For each CPU in turn it pins its main thread there, registers
 //! and touches a small warm-up region, which lets that CPU's memmgr receive
 //! thread fill its cache from the node, then registers a demand region of
@@ -165,7 +165,7 @@ impl Fixture
     /// thread that passes each line it prints on.
     fn spawn(cpus: &[u64], seconds: &[u64]) -> Self
     {
-        let mut child = Command::new("/tests/svctest")
+        let mut child = Command::new("/system/tests/svctest")
             .arg(FIXTURE_ROLE)
             .args(cpus.iter().map(u64::to_string))
             .arg(CPU_SEPARATOR)

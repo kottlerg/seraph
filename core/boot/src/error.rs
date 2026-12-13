@@ -408,7 +408,7 @@ mod tests
                 refusal: objsig::Refusal::Untrusted,
             },
             BootError::BundleIndex {
-                object: ObjectName::new(b"/services/drivers/serial"),
+                object: ObjectName::new(b"/system/services/drivers/serial"),
                 reason: "not named by the index",
             },
             BootError::FloorAboveStore {
@@ -478,12 +478,12 @@ mod tests
     fn a_signature_refusal_names_the_object_and_the_refusal()
     {
         let err = BootError::SignatureRefused {
-            object: ObjectName::new(b"/config/devmgr/platform/qemu-virt.platform"),
+            object: ObjectName::new(b"/system/config/devmgr/platform/qemu-virt.platform"),
             refusal: objsig::Refusal::Failed(objsig::RecordFailure::BodyHash),
         };
         assert_eq!(
             std::format!("{err}"),
-            "signature verification refused: /config/devmgr/platform/qemu-virt.platform: \
+            "signature verification refused: /system/config/devmgr/platform/qemu-virt.platform: \
              Failed(BodyHash)"
         );
         let long = ObjectName::new(&[b'a'; boot_protocol::BOOT_MODULE_NAME_LEN]);
@@ -492,10 +492,10 @@ mod tests
             std::format!("{long}"),
             std::format!("{}...", "a".repeat(ObjectName::CAPACITY))
         );
-        let fits = ObjectName::new(b"/config/devmgr/platform/qemu-virt.platform");
+        let fits = ObjectName::new(b"/system/config/devmgr/platform/qemu-virt.platform");
         assert_eq!(
             std::format!("{fits}"),
-            "/config/devmgr/platform/qemu-virt.platform"
+            "/system/config/devmgr/platform/qemu-virt.platform"
         );
     }
 
@@ -506,12 +506,12 @@ mod tests
     fn a_bundle_index_refusal_names_the_entry_and_the_reason()
     {
         let err = BootError::BundleIndex {
-            object: ObjectName::new(b"/services/drivers/serial"),
+            object: ObjectName::new(b"/system/services/drivers/serial"),
             reason: "not named by the index",
         };
         assert_eq!(
             std::format!("{err}"),
-            "bootstrap.bundle does not match its signed index: /services/drivers/serial: not \
+            "bootstrap.bundle does not match its signed index: /system/services/drivers/serial: not \
              named by the index"
         );
     }

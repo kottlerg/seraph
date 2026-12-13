@@ -54,10 +54,10 @@ pub fn reentry_main(role: &str)
 )]
 fn setup_failure_phase(_: &Caps)
 {
-    let status = std::process::Command::new("/tests/svctest")
+    let status = std::process::Command::new("/system/tests/svctest")
         .arg("setup-failure-thread")
         .status()
-        .expect("spawn /tests/svctest setup-failure-thread failed");
+        .expect("spawn /system/tests/svctest setup-failure-thread failed");
     std::os::seraph::log!("setup-failure-thread exited: {status}");
     let raw = status
         .code()

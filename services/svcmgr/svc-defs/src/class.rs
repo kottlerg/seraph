@@ -3,7 +3,7 @@
 
 // services/svcmgr/svc-defs/src/class.rs
 
-//! Parser for the device class files of `/config/devmgr/classes/`: a
+//! Parser for the device class files of `/system/config/devmgr/classes/`: a
 //! class's access policy, which svcmgr turns into one class SEND
 //! (`ipc::devmgr_labels::MINT_CLASS_SEND`) and publishes seed-only as
 //! `devmgr.class.<stem>` (`services/svcmgr/docs/service-definitions.md`
@@ -32,7 +32,7 @@ pub struct ClassDefinition
 }
 
 /// The directory svcmgr reads the class files from.
-pub const CLASSES_DIR: &str = "/config/devmgr/classes";
+pub const CLASSES_DIR: &str = "/system/config/devmgr/classes";
 
 /// Suffix of a class file's name.
 pub const CLASS_FILE_SUFFIX: &str = ".class";

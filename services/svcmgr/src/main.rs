@@ -520,9 +520,9 @@ fn publish_minted_send(
 /// The absolute path of the drivers directory devmgr is handed, which
 /// `SET_DRIVERS_DIR` also carries so devmgr names each driver by its install
 /// path.
-const DRIVERS_DIR_PATH: &str = "/services/drivers";
+const DRIVERS_DIR_PATH: &str = "/system/services/drivers";
 
-/// Hand devmgr a `LOOKUP | READ | READDIR`-attenuated `/services/drivers/`
+/// Hand devmgr a `LOOKUP | READ | READDIR`-attenuated `/system/services/drivers/`
 /// subtree cap and its path via `SET_DRIVERS_DIR`, so devmgr can list the
 /// directory, read the declaration of each driver binary in it, and spawn the
 /// drivers that match its devices (the consoles and the per-arch RTC among

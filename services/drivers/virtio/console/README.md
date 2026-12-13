@@ -28,7 +28,7 @@ and `1AF4:1043`, class `debug-port`, instance limit 1, auxiliary tier). Devmgr b
 the device's capabilities (an `Mmio` cap for every range of the BARs its VirtIO register regions
 name, its interrupt: one MSI-X vector, which the declaration asks for, else its own derivation of
 its line's `Interrupt` cap; and the device's DMA capability) and spawns this
-driver from the rootfs (`/services/drivers/virtio-console`) through its `SET_DRIVERS_DIR`
+driver from the rootfs (`/system/services/drivers/virtio-console`) through its `SET_DRIVERS_DIR`
 subtree cap, in the same drivers-directory pass as the virtio-input drivers (see
 [docs/device-management.md](../../../../docs/device-management.md)). A further console device
 is left unbound. The driver reports `DRIVER_READY` on its devmgr query endpoint once its device

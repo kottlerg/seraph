@@ -4,7 +4,7 @@
 // services/svctest/src/phases/pstore_writer.rs
 
 //! The `pstore-writer` re-entry role, run by the `pstore-writer` test recipe
-//! (`rootfs/config/svcmgr/tests/pstore-writer.svc`) that the `pstore-logd`
+//! (`rootfs/system/config/svcmgr/tests/pstore-writer.svc`) that the `pstore-logd`
 //! case stages (xtask/README.md § The `pstore-logd` case).
 //!
 //! The role reads logd's slot table (`QUERY_SLOTS`). With no slot of the

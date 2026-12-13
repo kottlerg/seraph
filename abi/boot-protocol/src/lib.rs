@@ -195,7 +195,15 @@ pub use layout::{collect_mmio_direct_map_regions, direct_map_ceiling, max_ram_ad
 ///     firmware names, up to [`MAX_APLICS`], with the count of those past the
 ///     bound. [`AplicDomain`] gained `gsi_base`, the interrupt id its source 0
 ///     stands at, and its `sources` narrowed to a `u32`; its size is unchanged.
-pub const BOOT_PROTOCOL_VERSION: u32 = 28;
+/// v29: The image's tree moved under `/system`, and the install path that
+///     names each bundle entry and each [`BootModule`] moved with it: the
+///     configuration names under [`bundle::CONFIG_PREFIX`] (`/system/config/`,
+///     formerly `/config/`), the platform tables under
+///     [`bundle::PLATFORM_TABLE_PREFIX`] (`/system/config/devmgr/platform/`),
+///     [`bundle::POLICY_ENTRY_NAME`] and [`bundle::INDEX_ENTRY_NAME`] (under
+///     `/system/config/boot/`), and the boot modules (`/system/services/`,
+///     ktest's `/system/tests/ktest`). No layout change.
+pub const BOOT_PROTOCOL_VERSION: u32 = 29;
 
 // ── Memory map ───────────────────────────────────────────────────────────────
 

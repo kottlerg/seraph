@@ -112,7 +112,7 @@ pub fn call_no_receiver_phase(_: &Caps)
         .expect("call_no_receiver: wait set creation failed");
     syscall::wait_set_add(ws, ep, EP_BADGE).expect("call_no_receiver: wait_set_add failed");
 
-    let mut child = Command::new("/tests/svctest")
+    let mut child = Command::new("/system/tests/svctest")
         .arg(ROLE)
         .namespace_cap(handoff_send)
         .spawn()

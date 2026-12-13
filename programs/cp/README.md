@@ -27,7 +27,7 @@ source dest | source... directory
 
 ## Tester
 
-The `cp-tester` crate at `programs/cp/tester` installs at `/tests/programs/cp`, per the
+The `cp-tester` crate at `programs/cp/tester` installs at `/system/tests/programs/cp`, per the
 [per-program tester protocol](../../docs/testing.md#per-program-tester-protocol). It makes a fixture
 directory under `/data`, runs `/programs/cp` in it, and checks:
 

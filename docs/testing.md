@@ -25,8 +25,8 @@ layer and the layers below and nothing above.
 
 | Layer | Harness | What the layer holds | The harness's image |
 |---|---|---|---|
-| Kernel | `ktest` | the bootloader, the kernel, the ABI crates, and ktest | the ESP alone: the bootloader, the kernel, and the ktest bundle (`/tests/ktest` in the `init` slot and the boot-time policy); the root and data partitions hold no file |
-| Services | `svctest` | init, every core service, driver and filesystem driver, the runtime (`runtime/`), and the services' test features: svctest, its fixtures, the test-only drivers, and `ubench` | the kernel layer's, and the default service set (crashd included, except in the `crash-endpoint` set, which stages none), the test recipe of each service svctest configures for its checks, svctest, the fixtures of its set, and the test class files; no file of the programs layer: nothing under `/programs/` or `/tests/programs/`, and no recipe that names a file of the programs layer |
+| Kernel | `ktest` | the bootloader, the kernel, the ABI crates, and ktest | the ESP alone: the bootloader, the kernel, and the ktest bundle (`/system/tests/ktest` in the `init` slot and the boot-time policy); the root and data partitions hold no file |
+| Services | `svctest` | init, every core service, driver and filesystem driver, the runtime (`runtime/`), and the services' test features: svctest, its fixtures, the test-only drivers, and `ubench` | the kernel layer's, and the default service set (crashd included, except in the `crash-endpoint` set, which stages none), the test recipe of each service svctest configures for its checks, svctest, the fixtures of its set, and the test class files; no file of the programs layer: nothing under `/programs/` or `/system/tests/programs/`, and no recipe that names a file of the programs layer |
 | Programs | `usertest` | the programs a user runs for their own purpose, their testers, and usertest | the whole system |
 
 - **A component is in exactly one layer.** The record is
@@ -55,16 +55,19 @@ layer and the layers below and nothing above.
 - **A case** (`cargo xtask test`) belongs to the layer of the cell that runs it, and boots an image
   no higher than that layer's.
 - **A test feature** (a harness, a tester, a fixture, a test-only driver, or a recipe, class file or
-  data file only a test reads) installs under `/tests/` and reaches an image only through its
+  data file only a test reads) installs under `/system/tests/` and reaches an image only through its
   harness's staging. A fixture that the component under test finds by its install path installs
   where that component looks, and is still a test feature: `test-dma`, which devmgr binds from
-  `/services/drivers/`, and the test recipes, class files and data files under `/config/` and
-  `/data/` that the services read from their own directories. Nothing but a program installs under
-  `/programs/`.
+  `/system/services/drivers/`, and the test recipes, class files and data files under
+  `/system/config/` and `/data/` that the services read from their own directories. Nothing but a
+  program installs under `/programs/`.
 - **The default image holds no test feature.** The pack composes four kinds of image from the
   record ([`xtask/src/disk.rs`](../xtask/src/disk.rs)): the kernel layer's for the ktest bundle,
   a services-layer image when svctest or ubench is staged, a test image, the whole system with its
-  test features, when a staged recipe names a test feature (usertest's, a case's fixture's), and
+  test features, when a staged recipe names a test feature (usertest's, a case's fixture's) or
+  publishes a negative-test twin (a `provides` name of the form `<provider>.deny`, which only a
+  refusal test resolves: pwrmgr's and acpid's test recipes publish `pwrmgr.deny` and `acpid.deny`),
+  and
   the default image, the whole system without any test feature, otherwise. Every pack reads its
   images back and fails when they hold a file their kind does not
   ([xtask/README.md](../xtask/README.md#the-image-check) § The image check).
@@ -77,15 +80,15 @@ Each harness is launched as follows:
 | Harness | Crate | Launch mechanism |
 |---|---|---|
 | `ktest` | [`core/ktest/`](../core/ktest/README.md) | Bootloader-loaded init replacement (`cargo xtask mkdisk --harness ktest`) |
-| `svctest` | [`services/svctest/`](../services/svctest/README.md) | `svcmgr` spawns from `/config/svcmgr/services/` recipe (`cargo xtask mkdisk --svctest <set>`) |
-| `usertest` | [`programs/usertest/`](../programs/usertest/README.md) | `svcmgr` spawns from `/config/svcmgr/services/` recipe; drives binaries under `programs/` through their real I/O surfaces. The terminal interactive test (the `terminal` case, `cargo xtask test terminal`) runs as a separate boot in the `usertest` CI cell; it drives the autostarted terminal through both input sources — keys over QMP through the live virtio-input driver, then the same sequence over the guest serial RX — and then keys again after a restart of the virtio-input driver |
+| `svctest` | [`services/svctest/`](../services/svctest/README.md) | `svcmgr` spawns from `/system/config/svcmgr/services/` recipe (`cargo xtask mkdisk --svctest <set>`) |
+| `usertest` | [`programs/usertest/`](../programs/usertest/README.md) | `svcmgr` spawns from `/system/config/svcmgr/services/` recipe; drives binaries under `programs/` through their real I/O surfaces. The terminal interactive test (the `terminal` case, `cargo xtask test terminal`) runs as a separate boot in the `usertest` CI cell; it drives the autostarted terminal through both input sources — keys over QMP through the live virtio-input driver, then the same sequence over the guest serial RX — and then keys again after a restart of the virtio-input driver |
 
 `ktest` and `svctest` are authoritative for their own surface; the harness
 itself owns its phases. `usertest` is an orchestrator that runs the per-program
-tester binaries under `/tests/programs/` that its recipe names.
+tester binaries under `/system/tests/programs/` that its recipe names.
 
 [`ubench`](../services/ubench/README.md), the userspace benchmark suite, is launched as
-`svctest` is, from a recipe staged into `/config/svcmgr/services/`, and measures rather than
+`svctest` is, from a recipe staged into `/system/config/svcmgr/services/`, and measures rather than
 tests: it logs result lines, and passes when every benchmark ran
 ([Benchmarks](#benchmarks-bench-cell)).
 
@@ -145,15 +148,15 @@ default. A test fixture under `services/fixtures/` ships none: svctest's phases 
 
 ### Install
 
-- The tester binary lands at `/tests/programs/<name>` in the sysroot,
+- The tester binary lands at `/system/tests/programs/<name>` in the sysroot,
   regardless of the tester crate's `[[bin]]` name.
 - The install path is controlled by `xtask`'s `SPECS` entry for the tester
   crate; the tester crate MUST NOT rely on its own binary name to land at
   the correct sysroot path.
 - The tester MUST be named in the `TESTERS` env entry of usertest's recipe
-  (`rootfs/config/svcmgr/tests/usertest.svc`), the testers the image holds.
+  (`rootfs/system/config/svcmgr/tests/usertest.svc`), the testers the image holds.
   usertest fails the run for each tester named and absent from
-  `/tests/programs/`, for each one there that the list does not name, and
+  `/system/tests/programs/`, for each one there that the list does not name, and
   for an empty list
   ([programs/usertest/README.md](../programs/usertest/README.md) § Testers).
 
@@ -182,7 +185,7 @@ default. A test fixture under `services/fixtures/` ships none: svctest's phases 
 
 - A tester that needs an authority no lookup gives (a seed-only name, or a
   cap with `GRANT`) takes it as a seed of usertest's recipe
-  (`rootfs/config/svcmgr/tests/usertest.svc`): the recipe's `seed` line names
+  (`rootfs/system/config/svcmgr/tests/usertest.svc`): the recipe's `seed` line names
   it, and its env entry `TESTER_SEEDS` declares the slot for the tester
   (`<tester>:<slot>[,<slot>...]`, entries joined by `;`; slot 0 is usertest's
   own `pwrmgr.shutdown`).
@@ -199,77 +202,80 @@ default. A test fixture under `services/fixtures/` ships none: svctest's phases 
 
 ```
 sysroot/
-├── services/                 # long-running userspace services
-│   ├── …
-│   ├── drivers/              # device drivers (virtio-blk, virtio-input,
-│   │                         # virtio-console, virtio-rng, serial, framebuffer,
-│   │                         # cmos-rtc | goldfish-rtc, iommu-vtd |
-│   │                         # iommu-riscv, and the test-only test-dma)
-│   └── fs/                   # filesystem drivers (fatfs)
-├── programs/                 # program binaries
-│   ├── hello
-│   ├── log
-│   ├── shell
-│   ├── ls                    # one per command-line tool: cat, cp, date,
-│   │                         # echo, free, grep, head, ls, mkdir, mv,
-│   │                         # nproc, pwd, rm, stat, tail, touch, uptime, wc
-│   └── …
-└── tests/                    # test harnesses, per-program testers, and
-    │                         # test fixtures
-    ├── ktest                 # kernel-surface harness (bootloader-loaded)
-    ├── svctest               # services-surface harness
-    ├── usertest              # programs-surface orchestrator
-    ├── ubench                # userspace benchmark suite
-    ├── drivers/              # test-only drivers bound only on demand
-    │   └── test-fault        # fault-injection driver, bound by BIND_DRIVERS
-    ├── fixtures/             # fixtures started as services
-    │   ├── service-modes     # the service-role modes: crasher, memhog, stopsrc
-    │   ├── debug-echo        # debug-port fixture (`debug-port` case)
-    │   ├── hotplug-check     # PCI Express hotplug fixture (`hotplug` case)
-    │   ├── …
-    │   └── programs/         # fixtures spawned as programs
-    │       ├── crashme
-    │       ├── leader
-    │       ├── program-modes
-    │       ├── spawn-target
-    │       ├── stdiotest
-    │       └── …
-    └── programs/
-        ├── hello             # per-program tester for /programs/hello
-        ├── log               # per-program tester for /programs/log
-        ├── shell             # per-program tester for /programs/shell
-        ├── ls                # one per command-line tool, each the tester
-        │                     # of /programs/<tool>
-        └── …
+├── system/                   # everything one image release defines
+│   ├── kernel/               # the kernel and the bootloader
+│   ├── services/             # long-running userspace services
+│   │   ├── …
+│   │   ├── drivers/          # device drivers (virtio-blk, virtio-input,
+│   │   │                     # virtio-console, virtio-rng, serial, framebuffer,
+│   │   │                     # cmos-rtc | goldfish-rtc, iommu-vtd |
+│   │   │                     # iommu-riscv, and the test-only test-dma)
+│   │   └── fs/               # filesystem drivers (fatfs)
+│   ├── config/               # system configuration (from rootfs/system/config/)
+│   └── tests/                # test harnesses, per-program testers, and
+│       │                     # test fixtures
+│       ├── ktest             # kernel-surface harness (bootloader-loaded)
+│       ├── svctest           # services-surface harness
+│       ├── usertest          # programs-surface orchestrator
+│       ├── ubench            # userspace benchmark suite
+│       ├── drivers/          # test-only drivers bound only on demand
+│       │   └── test-fault    # fault-injection driver, bound by BIND_DRIVERS
+│       ├── fixtures/         # fixtures started as services
+│       │   ├── service-modes # the service-role modes: crasher, memhog, stopsrc
+│       │   ├── debug-echo    # debug-port fixture (`debug-port` case)
+│       │   ├── hotplug-check # PCI Express hotplug fixture (`hotplug` case)
+│       │   ├── …
+│       │   └── programs/     # fixtures spawned as programs
+│       │       ├── crashme
+│       │       ├── leader
+│       │       ├── program-modes
+│       │       ├── spawn-target
+│       │       ├── stdiotest
+│       │       └── …
+│       └── programs/
+│           ├── hello         # per-program tester for /programs/hello
+│           ├── log           # per-program tester for /programs/log
+│           ├── shell         # per-program tester for /programs/shell
+│           ├── ls            # one per command-line tool, each the tester
+│           │                 # of /programs/<tool>
+│           └── …
+└── programs/                 # program binaries
+    ├── hello
+    ├── log
+    ├── shell
+    ├── ls                    # one per command-line tool: cat, cp, date,
+    │                         # echo, free, grep, head, ls, mkdir, mv,
+    │                         # nproc, pwd, rm, stat, tail, touch, uptime, wc
+    └── …
 ```
 
-`/services/` and `/programs/` MUST NOT contain test harnesses, per-program testers or test
-fixtures; those live under `/tests/`. Test features also install under `/services/drivers/`,
-`/config/svcmgr/tests/`, `/config/devmgr/tests/`, `/config/bundle/` (the ktest bundle's list) and
-`/data/`, where the components under test look for them; the default image holds none of them, nor
-anything under `/tests/` ([Harnesses](#harnesses)), and the install rows of
-[`xtask/src/layers.rs`](../xtask/src/layers.rs) name each.
-Under `/services/drivers/` is [`test-dma`](../services/drivers/test-dma/README.md), the test-only
-driver of the `edu` DMA test device. Under `/tests/drivers/` is
-[`test-fault`](../services/drivers/test-fault/README.md), a test-only fault-injection driver that
-no drivers-directory pass at boot reads: devmgr binds it only through `BIND_DRIVERS`, from the
-signed index a test image's pack writes in that directory. Under
-`/tests/fixtures/` are the test fixtures the harnesses spawn, sourced from
-[`services/fixtures/`](../services/fixtures/README.md): under `/tests/fixtures/programs/` the ones
-spawned as programs, `crashme`, `debugger`, `fsbench`, `leader`, `program-modes`, `spawn-target`,
-and `stdiotest`, each an image of the program role, which the `programs` component keeps in the
-program signing role, and none of which installs under `/programs/`; directly under
-`/tests/fixtures/` the ones a harness recipe starts as services, `debug-echo`, `hotplug-check`, and
-`service-modes`. `program-modes` is one image whose first argument names the mode, `capexhaust`,
-`deadline`, `demandpaged`, `faultstorm`, `narrow`, `pipefault`, `pipestress`, `relrofault`,
-`stackoverflow`, `threadchurn` or `threadstack`; `service-modes` likewise, `crasher`, `memhog` or
-`stopsrc`. Which consumer spawns or drives each one is owned by
+`/system/services/` and `/programs/` MUST NOT contain test harnesses, per-program testers or test
+fixtures; those live under `/system/tests/`. Test features also install under
+`/system/services/drivers/`, `/system/config/svcmgr/tests/`, `/system/config/devmgr/tests/`,
+`/system/config/bundle/` (the ktest bundle's list) and `/data/`, where the components under test
+look for them; the default image holds none of them, nor anything under `/system/tests/`
+([Harnesses](#harnesses)), and the install rows of [`xtask/src/layers.rs`](../xtask/src/layers.rs)
+name each. Under `/system/services/drivers/` is
+[`test-dma`](../services/drivers/test-dma/README.md), the test-only driver of the `edu` DMA test
+device. Under `/system/tests/drivers/` is [`test-fault`](../services/drivers/test-fault/README.md),
+a test-only fault-injection driver that no drivers-directory pass at boot reads: devmgr binds it
+only through `BIND_DRIVERS`, from the signed index a test image's pack writes in that directory.
+Under `/system/tests/fixtures/` are the test fixtures the harnesses spawn, sourced from
+[`services/fixtures/`](../services/fixtures/README.md): under `/system/tests/fixtures/programs/` the
+ones spawned as programs, `crashme`, `debugger`, `fsbench`, `leader`, `program-modes`,
+`spawn-target`, and `stdiotest`, each an image of the program role, which the `programs` component
+keeps in the program signing role, and none of which installs under `/programs/`; directly under
+`/system/tests/fixtures/` the ones a harness recipe starts as services, `debug-echo`,
+`hotplug-check`, and `service-modes`. `program-modes` is one image whose first argument names the
+mode, `capexhaust`, `deadline`, `demandpaged`, `faultstorm`, `narrow`, `pipefault`, `pipestress`,
+`relrofault`, `stackoverflow`, `threadchurn` or `threadstack`; `service-modes` likewise, `crasher`,
+`memhog` or `stopsrc`. Which consumer spawns or drives each one is owned by
 [services/svctest/README.md § Fixtures](../services/svctest/README.md#fixtures) for `svctest` phases
 and by each fixture's README (`services/fixtures/<name>/README.md`, the modes of `program-modes` and
-`service-modes` each a section of theirs). Under `/config/svcmgr/tests/` are the harness recipes,
-and under `/config/devmgr/tests/` the test device class files the svctest recipe stages (see
-[Gating](#gating)). Under `/data/` are `/data/test.txt`, a fixture shared by `svctest` and the
-`shell` tester, and the build-synthesised `svctest`-only fixtures `/data/svctest/large.bin`,
+`service-modes` each a section of theirs). Under `/system/config/svcmgr/tests/` are the harness
+recipes, and under `/system/config/devmgr/tests/` the test device class files the svctest recipe
+stages (see [Gating](#gating)). Under `/data/` are `/data/test.txt`, a fixture shared by `svctest`
+and the `shell` tester, and the build-synthesised `svctest`-only fixtures `/data/svctest/large.bin`,
 `/data/svctest/bench.bin`, and `/data/svctest/signed/verified.dat`, the data-role fixture of
 procmgr's verified read, which every pack signs ([signing.md](signing.md) § Signing).
 
@@ -279,16 +285,16 @@ procmgr's verified read, which every pack signs ([signing.md](signing.md) § Sig
 
 The default boot is interactive: no harness runs. It brings up the system
 services and the `terminal` program, which autostarts from
-`/config/svcmgr/services/terminal.svc` and is the keyboard consumer (see
+`/system/config/svcmgr/services/terminal.svc` and is the keyboard consumer (see
 [programs/terminal/README.md](../programs/terminal/README.md)).
 
-`svcmgr` reads the recipes `/config/svcmgr/services/`'s signed index names and launches each
+`svcmgr` reads the recipes `/system/config/svcmgr/services/`'s signed index names and launches each
 (see [services/svcmgr/README.md](../services/svcmgr/README.md)).
 Test-harness recipes are not shipped there by default. Instead they live
 in a sibling directory that `svcmgr` does not read:
 
 ```
-rootfs/config/svcmgr/
+rootfs/system/config/svcmgr/
 ├── services/                 # always loaded by svcmgr
 │   ├── procmgr.svc
 │   └── …
@@ -307,6 +313,8 @@ rootfs/config/svcmgr/
 │   ├── crashd.svc            # crashd naming crashme; co-staged with svctest
 │   ├── oomd.svc              # oomd with a 1000 ms cooldown; co-staged with svctest
 │   ├── logdisk.svc           # logdisk with 32 KiB files; co-staged with svctest
+│   ├── pwrmgr.svc            # pwrmgr publishing pwrmgr.deny; co-staged with svctest, usertest
+│   ├── acpid.svc             # acpid publishing acpid.deny; co-staged with svctest, usertest
 │   ├── debug-echo.svc        # debug-port fixture; staged by `debug-port` case
 │   ├── hotplug-check.svc     # hotplug fixture; staged by `hotplug` case
 │   ├── hotplug-check-disk.svc # hotplug fixture's disk mode; staged by `hotplug` case
@@ -318,7 +326,7 @@ rootfs/config/svcmgr/
                               # by run --debug-target, and
                               # by `debug-port` case
 
-rootfs/config/devmgr/
+rootfs/system/config/devmgr/
 ├── classes/                  # device class files, scanned
 └── tests/                    # NOT scanned
     ├── test-dma.class
@@ -330,14 +338,15 @@ rootfs/config/devmgr/
 ```
 
 To enable a harness for a boot, copy its recipe from
-`sysroot/config/svcmgr/tests/` into `sysroot/config/svcmgr/services/` after
+`sysroot/system/config/svcmgr/tests/` into `sysroot/system/config/svcmgr/services/` after
 `cargo xtask build`, then repack with `cargo xtask mkdisk --repack-only` before
 `cargo xtask run` (`run` boots the existing `disk.img`, and a normal `mkdisk`
 re-mirror prunes the hand-staged recipe). A staged recipe that names a test feature, usertest's
-among them, makes the pack write a test image, the whole system with its test features; a sysroot
-that stages none packs the default image, which holds no test feature
-([Harnesses](#harnesses)). svctest and ubench are staged by `mkdisk` itself: svctest
-with a fixture set (`--svctest ci|burn-in|none|crash-endpoint`, below), ubench with `--ubench`:
+among them, or publishes a negative-test twin, as pwrmgr's and acpid's test recipes do, makes the
+pack write a test image, the whole system with its test features; a sysroot that stages none packs
+the default image, which holds no test feature ([Harnesses](#harnesses)). svctest and ubench are
+staged by `mkdisk` itself: svctest with a fixture set (`--svctest ci|burn-in|none|crash-endpoint`,
+below), ubench with `--ubench`:
 
 ```sh
 cargo xtask build
@@ -346,24 +355,26 @@ cargo xtask run --test-devices
 ```
 
 `mkdisk --svctest` and `mkdisk --ubench` (the two conflict) stage a services-layer image: they
-remove from `/config/svcmgr/services/` every recipe that names a file of the programs layer (the
-autostarted `terminal` and the default sessiond among them) and stage sessiond's test recipe
-(`tests/sessiond.svc`), whose session leader is the fixture `/tests/fixtures/programs/leader`, over
-the default one. The pack then writes a services-layer image, which holds no file of the programs
-layer (`/programs/`, `/tests/programs/`, `/tests/usertest`, and every recipe that names one,
-`/config/svcmgr/tests/usertest.svc` among them), whenever the staged services hold `svctest.svc` or
-`ubench.svc`, so a later `--repack-only` keeps the omission and the boot runs no program.
+remove from `/system/config/svcmgr/services/` every recipe that names a file of the programs layer
+(the autostarted `terminal` and the default sessiond among them) and stage sessiond's test recipe
+(`tests/sessiond.svc`), whose session leader is the fixture
+`/system/tests/fixtures/programs/leader`, over the default one. The pack then writes a
+services-layer image, which holds no file of the programs layer (`/programs/`,
+`/system/tests/programs/`, `/system/tests/usertest`, and every recipe that names one,
+`/system/config/svcmgr/tests/usertest.svc` among them), whenever the staged services hold
+`svctest.svc` or `ubench.svc`, so a later `--repack-only` keeps the omission and the boot runs no
+program.
 
-`mkdisk --svctest` also stages the test class files of `sysroot/config/devmgr/tests/` into
-`sysroot/config/devmgr/classes/`, the directory svcmgr reads class files from, and the svctest
-boot runs with `--test-devices`, which attaches `edu` and five QEMU `pci-testdev` functions that
-no other launch attaches and no production driver binds. svctest fails, naming the flag, when they
-are missing.
+`mkdisk --svctest` also stages the test class files of `sysroot/system/config/devmgr/tests/` into
+`sysroot/system/config/devmgr/classes/`, the directory svcmgr reads class files from, and the
+svctest boot runs with `--test-devices`, which attaches `edu` and five QEMU `pci-testdev` functions
+that no other launch attaches and no production driver binds. svctest fails, naming the flag, when
+they are missing.
 
 **svctest fixture sets.** A fixture is a test recipe that svctest's phases drive when it is staged
 beside svctest (`services/svctest/fixtures`). `cargo xtask mkdisk --svctest <set>` stages svctest's
 recipe with the fixtures of one named set, removes every other fixture's recipe from
-`/config/svcmgr/services/`, and writes the set into the staged recipe's `env` line as
+`/system/config/svcmgr/services/`, and writes the set into the staged recipe's `env` line as
 `SVCTEST_FIXTURES=<fixture>,...` (`none` for the empty set) before the pack signs it:
 
 | Set | Fixtures | Used by |
@@ -399,14 +410,15 @@ svctest's recipe, and `svctest_fixtures` fails an image with crashd staged when 
 and one without crashd when it is not.
 
 The usertest boot stages no crashd test recipe and runs no faulting fixture. Its testers are the 21
-under `/tests/programs/`, `hello`, `shell`, `log` and one per command-line tool
+under `/system/tests/programs/`, `hello`, `shell`, `log` and one per command-line tool
 ([programs/README.md](../programs/README.md)); it is staged by hand and booted with
 `--crash-reports none`:
 
 ```sh
 cargo xtask build
-cp sysroot/config/svcmgr/tests/usertest.svc sysroot/config/svcmgr/services/
-rm -f sysroot/config/svcmgr/services/terminal.svc
+(cd sysroot/system/config/svcmgr && cp tests/usertest.svc tests/pwrmgr.svc \
+    tests/acpid.svc services/)
+rm -f sysroot/system/config/svcmgr/services/terminal.svc
 cargo xtask mkdisk --repack-only
 cargo xtask run --crash-reports none
 ```
@@ -446,7 +458,7 @@ from real `EV_KEY` events on the virtio-input device, and serial bytes from a
 real UART receive, neither of which the guest can synthesise for itself. Input
 is also not tested by a second device reader — the `terminal` program is the
 system's input consumer (it autostarts from
-`/config/svcmgr/services/terminal.svc`), and each device delivers a given event
+`/system/config/svcmgr/services/terminal.svc`), and each device delivers a given event
 to one reader. So input is tested *through* the terminal.
 
 `cargo xtask test terminal` boots QEMU with a QMP control socket, waits for the
@@ -647,9 +659,8 @@ that are compared, then Tier I, whose cases assert counts exact under icount and
 when one misses ([core/ktest/README.md § Tier I](../core/ktest/README.md#tier-i--archrun_icount)).
 The userspace paths are measured by the
 [`ubench`](../services/ubench/README.md) suite, in a boot of the regular init image with its
-recipe (`/config/svcmgr/tests/ubench.svc`) staged by `cargo xtask mkdisk --ubench`, which leaves
-no program and no logdisk in the image; it logs its own
-lines and fsbench's.
+recipe (`/system/config/svcmgr/tests/ubench.svc`) staged by `cargo xtask mkdisk --ubench`, which
+leaves no program and no logdisk in the image; it logs its own lines and fsbench's.
 
 CI's `bench` cell, one per architecture, takes both in the release profile from its architecture's
 release build job (`cargo xtask build --release --ktest-bench-only`) and boots them under QEMU's
@@ -882,16 +893,16 @@ cargo xtask bench-check --mode host|icount --skip-suite ktest <dir>/<set>/*.log
 ### Crash reports
 
 The crash service, crashd, is in the default service set
-(`rootfs/config/svcmgr/services/crashd.svc`) and logs a report block for each process that dies
-on a fault ([services/crashd/README.md](../services/crashd/README.md)). No harness reads the
-system log from inside the guest, so `cargo xtask run --runs N --crash-reports reports|none`
-checks the blocks in each boot's serial log, with the parser of the format crashd emits
-([services/crashd/docs/block-format.md](../services/crashd/docs/block-format.md)): every block
-must be complete and hold the fields its kind, thread, and status require. That includes a block
-crashd logs across logd's restart, svctest's `logd_reserve` phase faulting a fixture's worker right
-after logd: crashd logs nothing after a decline until procmgr has torn the declined process down,
-so no line of it reaches a dying logd
-([crashd Operation § Per Fault](../services/crashd/docs/operation.md#per-fault)).
+(`rootfs/system/config/svcmgr/services/crashd.svc`) and logs a report block for each process that
+dies on a fault ([services/crashd/README.md](../services/crashd/README.md)). No harness reads the
+system log from inside the guest, so `cargo xtask run --runs N --crash-reports reports|none` checks
+the blocks in each boot's serial log, with the parser of the format crashd emits
+([services/crashd/docs/block-format.md](../services/crashd/docs/block-format.md)): every block must
+be complete and hold the fields its kind, thread, and status require. That includes a block crashd
+logs across logd's restart, svctest's `logd_reserve` phase faulting a fixture's worker right after
+logd: crashd logs nothing after a decline until procmgr has torn the declined process down, so no
+line of it reaches a dying logd ([crashd Operation § Per
+Fault](../services/crashd/docs/operation.md#per-fault)).
 - `--crash-reports reports` reads an svctest boot of a set that stages crashd, whose `crashd_faults`
   phase runs the `crashme` fixture
   ([services/fixtures/crashme/README.md](../services/fixtures/crashme/README.md)): the log must also
@@ -990,8 +1001,8 @@ appended line is signed as body and svcmgr refuses the recipe. Locally, after th
 of [Gating](#gating):
 
 ```sh
-cp rootfs/config/svcmgr/services/logd.svc sysroot/config/svcmgr/services/
-echo 'env = LOGD_SINK_SERIAL=level=debug' >> sysroot/config/svcmgr/services/logd.svc
+cp rootfs/system/config/svcmgr/services/logd.svc sysroot/system/config/svcmgr/services/
+echo 'env = LOGD_SINK_SERIAL=level=debug' >> sysroot/system/config/svcmgr/services/logd.svc
 cargo xtask mkdisk --arch <arch> --repack-only \
     --log-levels services/init/log-levels-vfsd-debug.conf
 cargo xtask run --arch <arch> --runs 1 --require 'DEBUG  \[vfsd\] ' \
@@ -1005,8 +1016,8 @@ ends in a power-off instead. `cargo xtask test shutdown --cause reboot [--arch]`
 `shutdown` case's reboot boot, checks it host-side:
 
 1. Stage the `reboot` fixture's recipe (svctest's `reboot` role, seeded with
-   `pwrmgr.shutdown`) from `/config/svcmgr/tests/` into `/config/svcmgr/services/`, and repack the
-   disk images in the layout they have.
+   `pwrmgr.shutdown`) from `/system/config/svcmgr/tests/` into `/system/config/svcmgr/services/`,
+   and repack the disk images in the layout they have.
 2. Boot the current sysroot once with a QMP socket. The fixture logs
    `reboot fixture: requesting REBOOT` and sends pwrmgr `REBOOT`. On x86_64 pwrmgr has acpid write
    the FADT's `RESET_VALUE` to its `RESET_REG` (acpid logs `resetting, RESET_REG=`); on riscv64 it
@@ -1163,8 +1174,8 @@ No guest-side check can show that bytes cross it, since its far end is the host.
 the case's first boot:
 
 1. Stage the [`debug-echo`](../services/fixtures/debug-echo/README.md) fixture's recipe from
-   `/config/svcmgr/tests/` into `/config/svcmgr/services/`, and repack the disk images in the
-   layout they have.
+   `/system/config/svcmgr/tests/` into `/system/config/svcmgr/services/`, and repack the disk images
+   in the layout they have.
 2. Boot the current sysroot once with the debug port, and wait for the fixture's
    `READY on the debug port` line on the serial stream.
 3. Connect to the port and drive one GDB remote serial protocol exchange, framed at both ends by
@@ -1175,8 +1186,8 @@ the case's first boot:
 4. On the same connection, restart the port's driver under the fixture: kill the
    `virtio-console` driver through QEMU's gdbstub, which the boot attaches, at a hardware
    breakpoint in the function it runs on each of the fixture's reads, its bias taken from
-   procmgr's `spawn image bias=0x… (/services/drivers/virtio-console)` line (the driver declares
-   itself undebuggable, so no guest debugger reaches it); wait for the fixture's
+   procmgr's `spawn image bias=0x… (/system/services/drivers/virtio-console)` line (the driver
+   declares itself undebuggable, so no guest debugger reaches it); wait for the fixture's
    `debug port driver at ordinal 1` line once devmgr has restarted the driver at the class's next
    ordinal ([services/devmgr/docs/responsibilities.md](../services/devmgr/docs/responsibilities.md)
    § Driver Restart); then echo through the restarted driver.
@@ -1198,58 +1209,59 @@ sysroot itself is never changed:
 
 1. `kernel`: the kernel with a body byte flipped. The bootloader refuses it,
    `Failed(BodyHash)`.
-2. `bundle`: the bundle's `/services/drivers/virtio-blk` entry with a body byte flipped. The
+2. `bundle`: the bundle's `/system/services/drivers/virtio-blk` entry with a body byte flipped. The
    bootloader refuses it, `Failed(BodyHash)`.
-3. `bundle-added`: the bundle with `/services/drivers/serial` added, validly signed under its
+3. `bundle-added`: the bundle with `/system/services/drivers/serial` added, validly signed under its
    install path in the driver and boot-module roles as a boot-bundle driver is, the bundle's index
    as it was, which does not name it. The bootloader refuses the bundle before it verifies that
    entry.
-4. `bundle-mixed`: the bundle's `/services/drivers/virtio-blk` entry validly signed, in the same
-   roles and under the same name, over its body with one byte appended, the bundle's index as it
-   was. The bootloader refuses the entry, whose body is not the one the index names.
-5. `policy-missing`: the bundle without its boot-time policy entry, `/config/boot/policy.conf`.
-   The bundle's index is signed again without that line. The bootloader refuses the bundle, naming
-   the entry it lacks.
+4. `bundle-mixed`: the bundle's `/system/services/drivers/virtio-blk` entry validly signed, in the
+   same roles and under the same name, over its body with one byte appended, the bundle's index as
+   it was. The bootloader refuses the entry, whose body is not the one the index names.
+5. `policy-missing`: the bundle without its boot-time policy entry,
+   `/system/config/boot/policy.conf`. The bundle's index is signed again without that line. The
+   bootloader refuses the bundle, naming the entry it lacks.
 6. `revoked`: a bootloader built under the build's trust store with the signing key revoked. It
    refuses the kernel, `Failed(Revoked)`.
-7. `rootfs`: `/services/timed` with a body byte flipped, `/services/pwrmgr` signed with the data
-   role alone, and `/services/crashd` signed by a key no anchor holds. procmgr refuses each
-   (`Failed(BodyHash)`, `Failed(Role)`, `Untrusted`) and svcmgr reports each refused launch.
-   The kernel and `/programs/terminal` each carry a record of that key before their own, which
-   the bootloader and procmgr skip, and the boot reaches the terminal's READY line. Two drivers of
-   `/services/drivers/` that devmgr creates from no file of the directory are replaced too:
-   `virtio-console`, whose device the launch does not attach, with a byte of its declaration note
-   flipped, and the directory's copy of `virtio-blk`, whose one device, the boot disk, the boot
-   pass binds from its boot module, unsigned. procmgr refuses each at devmgr's verified read
-   (`Failed(BodyHash)`, `Parse(Magic)`). The directory's index, validly signed, does not name one
-   driver whose device the launch does not attach (`tpm` on x86-64, `framebuffer` on riscv64) and
-   names a `removed` driver the directory lacks, and the directory's copy of the IOMMU driver
-   (`iommu-vtd`, `iommu-riscv`), which the boot pass binds from its boot module, is validly signed
-   over another body than the index's: devmgr reports the driver it does not read, the one the
-   directory lacks, and the body it refuses. On riscv64 the platform description table
-   `/config/devmgr/platform/qemu-virt.platform` also has a body byte flipped: procmgr refuses
+7. `rootfs`: `/system/services/timed` with a body byte flipped, `/system/services/pwrmgr` signed
+   with the data role alone, and `/system/services/crashd` signed by a key no anchor holds. procmgr
+   refuses each (`Failed(BodyHash)`, `Failed(Role)`, `Untrusted`) and svcmgr reports each refused
+   launch. The kernel and `/programs/terminal` each carry a record of that key before their own,
+   which the bootloader and procmgr skip, and the boot reaches the terminal's READY line. Two
+   drivers of `/system/services/drivers/` that devmgr creates from no file of the directory are
+   replaced too: `virtio-console`, whose device the launch does not attach, with a byte of its
+   declaration note flipped, and the directory's copy of `virtio-blk`, whose one device, the boot
+   disk, the boot pass binds from its boot module, unsigned. procmgr refuses each at devmgr's
+   verified read (`Failed(BodyHash)`, `Parse(Magic)`). The directory's index, validly signed, does
+   not name one driver whose device the launch does not attach (`tpm` on x86-64, `framebuffer` on
+   riscv64) and names a `removed` driver the directory lacks, and the directory's copy of the IOMMU
+   driver (`iommu-vtd`, `iommu-riscv`), which the boot pass binds from its boot module, is validly
+   signed over another body than the index's: devmgr reports the driver it does not read, the one
+   the directory lacks, and the body it refuses. On riscv64 the platform description table
+   `/system/config/devmgr/platform/qemu-virt.platform` also has a body byte flipped: procmgr refuses
    devmgr's verified read of it, `Failed(BodyHash)`, and devmgr passes it over and adds no
    platform-table record.
 8. `configuration`: a bootloader built under the build's trust store with two more anchors, one
    trusted for every role but configuration and one for configuration alone, and, in
-   `/config/svcmgr/services/`, `timed.svc` with a body byte flipped, `pwrmgr.svc` unsigned,
+   `/system/config/svcmgr/services/`, `timed.svc` with a body byte flipped, `pwrmgr.svc` unsigned,
    `crashd.svc` signed by the first anchor's key, and `oomd.svc` by the second's, which signs
-   `/services/oomd` as a service too; `entropyd.svc` validly signed over a body other than the one
-   the index holds, as an older signed copy is; the directory's index, validly signed, names a
-   `removed.svc` the directory lacks and omits the `swapd.svc` it holds; and
-   `/config/devmgr/classes/rtc.class` has a body byte flipped. procmgr refuses each configuration
-   file at svcmgr's verified read (`Failed(BodyHash)`, `Parse(Magic)`, `Failed(KeyUsage)`) and
-   svcmgr reports it passed over; svcmgr refuses `entropyd.svc`, whose body does not match its index
-   line; procmgr refuses the service `oomd.svc`'s anchor signs (`Failed(KeyUsage)`); svcmgr reports
-   the file the index names but the directory lacks, and the file it does not name; the boot reaches
-   the terminal's READY line.
+   `/system/services/oomd` as a service too; `entropyd.svc` validly signed over a body other than
+   the one the index holds, as an older signed copy is; the directory's index, validly signed, names
+   a `removed.svc` the directory lacks and omits the `swapd.svc` it holds; and
+   `/system/config/devmgr/classes/rtc.class` has a body byte flipped. procmgr refuses each
+   configuration file at svcmgr's verified read (`Failed(BodyHash)`, `Parse(Magic)`,
+   `Failed(KeyUsage)`) and svcmgr reports it passed over; svcmgr refuses `entropyd.svc`, whose body
+   does not match its index line; procmgr refuses the service `oomd.svc`'s anchor signs
+   (`Failed(KeyUsage)`); svcmgr reports the file the index names but the directory lacks, and the
+   file it does not name; the boot reaches the terminal's READY line.
 9. `policy-key`: the `configuration` boot's bootloader, and the bundle's policy entry signed in
    the configuration role by the key its store trusts for every role but configuration. The
    bootloader refuses the entry, `Failed(KeyUsage)`.
-10. `index`: the indexes of `/config/svcmgr/services/`, `/config/devmgr/classes/` and
-   `/services/drivers/` each with a body byte flipped. procmgr refuses each (`Failed(BodyHash)`),
-   svcmgr reports that it read no recipe and configured no class, devmgr that it read no driver of
-   the directory, and svcmgr reports every service init registered as one without a definition.
+10. `index`: the indexes of `/system/config/svcmgr/services/`, `/system/config/devmgr/classes/` and
+   `/system/services/drivers/` each with a body byte flipped. procmgr refuses each
+   (`Failed(BodyHash)`), svcmgr reports that it read no recipe and configured no class, devmgr that
+   it read no driver of the directory, and svcmgr reports every service init registered as one
+   without a definition.
 
 A boot passes when every line it owes appears, and fails on any other refusal or fatal line, or at
 its deadline. The images are packed again from the sysroot afterwards, whatever the outcome. See
@@ -1358,8 +1370,9 @@ boot, whatever the first boot's outcome:
 1. Stage the `gdb-target` recipe (`services/fixtures/debugger --gdb-target`, a process of two
    threads with an exported counter and tick function;
    [services/fixtures/debugger/README.md](../services/fixtures/debugger/README.md)) from
-   `/config/svcmgr/tests/`, and the stub's template from `/config/svcmgr/debug/` naming it, into
-   `/config/svcmgr/services/`, and repack the disk images in the layout they have.
+   `/system/config/svcmgr/tests/`, and the stub's template from `/system/config/svcmgr/debug/`
+   naming it, into `/system/config/svcmgr/services/`, and repack the disk images in the layout they
+   have.
 2. Boot the current sysroot once with the debug port, and wait for the stub's
    `[gdbstub] attached to gdb-target` line on the serial stream.
 3. Run `gdb -batch` against the port with the target's binary for symbols: list the threads,
@@ -1593,9 +1606,9 @@ namespace composition](../services/vfsd/docs/namespace-composition.md#driver-dea
 per hotplug control, and then makes a disk leave and arrive again and a second disk arrive:
 
 1. Stage the [`hotplug-check`](../services/fixtures/hotplug-check/README.md) fixture's recipe from
-   `/config/svcmgr/tests/` into `/config/svcmgr/services/`, and the `test-dma` class file from
-   `/config/devmgr/tests/` into `/config/devmgr/classes/`, and repack the disk images in the
-   layout they have.
+   `/system/config/svcmgr/tests/` into `/system/config/svcmgr/services/`, and the `test-dma` class
+   file from `/system/config/devmgr/tests/` into `/system/config/devmgr/classes/`, and repack the
+   disk images in the layout they have.
 2. Boot the current sysroot with two empty `pcie-root-port`s and a QMP control socket, on x86_64
    first under the machine's default, the firmware's ACPI PCI hotplug, whose `_OSC` withholds
    native hotplug control, then under native control (QEMU's ACPI PCI hotplug off, so `_OSC`
@@ -1699,7 +1712,7 @@ below).
 `svctest` and `usertest` invoke `pwrmgr` shutdown on completion. Two such
 harnesses staged together race on shutdown — the slower one may not finish.
 Per boot, at most one *shutdown-invoking* harness recipe MUST be staged in
-`/config/svcmgr/services/`.
+`/system/config/svcmgr/services/`.
 
 Non-shutdown fixtures may co-stage alongside one harness; svctest's are staged by the fixture sets
 above, and each phase below skips, logging the skip line, when the staged set does not declare its
@@ -1726,15 +1739,15 @@ committed draws), run in each of them. The `stopsrc` fixture (`stopsrc.svc`, `re
 that svcmgr lists it, beside sessiond, as a stop source of the program class and that a job it
 started ends with it, and its `oom_policy` phase has it start a job that oomd stops before memhog.
 The `oom_policy` phase also opens an operator session whose leader, the `leader` fixture, runs
-`/tests/fixtures/programs/crashme oom-hold 512`, a job oomd stops before `stopsrc`'s, and svctest's
-`sessiond_operator` phase checks sessiond's operator interface; oomd is a default service, which
-every svctest boot stages, and every svctest boot stages sessiond's test recipe in place of its
-default one, which names the `leader` fixture (`/tests/fixtures/programs/leader`) as the session
-leader. The `reserve-creator` fixture (`reserve-creator.svc`, `reserve = yes`) is in both sets:
-svctest's `logd_reserve` phase has it make a `CREATE_FROM_FILE | CREATE_RESERVE` of
-`/tests/fixtures/programs/spawn-target` while memhog holds memory critical, which must succeed, and
-of a copy of it renamed into place on `/data`. The build installs 128 empty files under
-`/tests/fixtures/cold-names/` on the root volume of every image that holds the test features
+`/system/tests/fixtures/programs/crashme oom-hold 512`, a job oomd stops before `stopsrc`'s, and
+svctest's `sessiond_operator` phase checks sessiond's operator interface; oomd is a default service,
+which every svctest boot stages, and every svctest boot stages sessiond's test recipe in place of
+its default one, which names the `leader` fixture (`/system/tests/fixtures/programs/leader`) as the
+session leader. The `reserve-creator` fixture (`reserve-creator.svc`, `reserve = yes`) is in both
+sets: svctest's `logd_reserve` phase has it make a `CREATE_FROM_FILE | CREATE_RESERVE` of
+`/system/tests/fixtures/programs/spawn-target` while memhog holds memory critical, which must
+succeed, and of a copy of it renamed into place on `/data`. The build installs 128 empty files under
+`/system/tests/fixtures/cold-names/` on the root volume of every image that holds the test features
 (`svctest_fixtures::COLD_NAMES`), which the same phase walks while memory is critical to show that
 the root filesystem's driver takes the pages of its node table outside the system reserve
 ([services/svctest/README.md](../services/svctest/README.md)).
@@ -2778,8 +2791,9 @@ cargo xtask mkdisk --arch <arch> --repack-only --svctest ci
 cargo xtask run --arch <arch> --cpus 1 --runs 1 --timeout 1020 --test-devices \
     --crash-reports reports
 cargo xtask mkdisk --arch <arch>
-cp sysroot/config/svcmgr/tests/usertest.svc sysroot/config/svcmgr/services/
-rm -f sysroot/config/svcmgr/services/terminal.svc
+(cd sysroot/system/config/svcmgr && cp tests/usertest.svc tests/pwrmgr.svc \
+    tests/acpid.svc services/)
+rm -f sysroot/system/config/svcmgr/services/terminal.svc
 cargo xtask mkdisk --arch <arch> --repack-only
 cargo xtask run --arch <arch> --cpus 1 --runs 1 --timeout 120 --crash-reports none
 ```
@@ -3288,13 +3302,13 @@ memmgr, procmgr) is not listed.
 # Debug the `gdb-target` fixture (staged by hand here; the `debug-port` case's GDB stub
 # boot does the same):
 cargo xtask build
-cp sysroot/config/svcmgr/tests/gdb-target.svc sysroot/config/svcmgr/services/
+cp sysroot/system/config/svcmgr/tests/gdb-target.svc sysroot/system/config/svcmgr/services/
 cargo xtask mkdisk --repack-only
 cargo xtask run --debug-port 4561 --debug-target gdb-target   # in one shell
 # in another shell:
 gdb -ex 'set architecture i386:x86-64' -ex 'set remotetimeout 30' \
     -ex 'target remote localhost:4561' \
-    "symbols/$(awk '$1 == "/tests/fixtures/programs/debugger" {print $2}' symbols/manifest)"
+    "symbols/$(awk '$1 == "/system/tests/fixtures/programs/debugger" {print $2}' symbols/manifest)"
 ```
 
 ---

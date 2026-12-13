@@ -679,7 +679,7 @@ fn send_only_root(svctest: u64, ipc_buf: *mut u64)
     {
         "no-grant"
     };
-    let mut cmd = std::process::Command::new("/tests/svctest");
+    let mut cmd = std::process::Command::new("/system/tests/svctest");
     cmd.arg(SEND_ONLY_ROLE).arg(cwd_grant);
     std::os::seraph::process::CommandExt::namespace_cap(&mut cmd, root);
     let status = cmd

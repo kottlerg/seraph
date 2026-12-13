@@ -418,7 +418,7 @@ impl Writer
     /// `first` pages written.
     fn start(phase: &'static str, pages: u64, first: u64) -> Self
     {
-        let mut child = Command::new("/tests/svctest")
+        let mut child = Command::new("/system/tests/svctest")
             .arg(WRITER_ROLE)
             .arg(pages.to_string())
             .arg(first.to_string())

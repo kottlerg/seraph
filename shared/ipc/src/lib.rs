@@ -247,7 +247,7 @@ pub mod vfsd_bootstrap;
 
 /// Wire-protocol version of [`ns_labels`]; bumped as the block comment above
 /// the label modules describes, which also lists its runtime check, if any.
-pub const NS_LABELS_VERSION: u32 = 2;
+pub const NS_LABELS_VERSION: u32 = 3;
 pub mod ns_labels;
 
 /// Wire-protocol version of [`fs_labels`]; bumped as the block comment above

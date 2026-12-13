@@ -576,6 +576,7 @@ Tracked by [#645](https://github.com/kottlerg/seraph/issues/645) (log).
 | `SharedBuffer.page_count` | `shared/shmem/src/lib.rs` | `u64` | ABI width (`mem_map` page count) | 8 B | correct as is | None |
 | `SpscHeader.head`, `tail` | `shared/shmem/src/lib.rs` | `u32`, free-running | provably unreachable (modular index, correct across wrap for capacity up to 2^31) | 24 B per ring (the whole header) | correct as is | None |
 | `SpscHeader.capacity` | `shared/shmem/src/lib.rs` | `u32` power of two | ABI width (shared header layout) | none | correct as is | None |
+| `PeerMemory` header word and count (`load_u32_clamped`, `read_counted`) | `shared/shmem/src/peer.rs` | `u32`, clamped to the reader's bound (the destination and the span for a count) | ABI width (a header word of a layout the caller defines) | none | correct as is | None |
 | `MAX_NAME_LEN` (`EntryName`) | `shared/namespace-protocol/src/name.rs` | 255 | ABI width (`u8` length; the POSIX `NAME_MAX` convention) | 255 B per name | correct as is | None |
 | `MIN_NAME_LEN` | `shared/namespace-protocol/src/name.rs` | 1 | encoding artefact (an empty name is meaningless) | none | correct as is | None |
 | `MAX_LOOKUP_PATH_LEN` | `shared/namespace-protocol/src/lib.rs` | 504 bytes, `(MSG_DATA_WORDS_MAX - 1) * 8`: the data words after the rights word | ABI width (`MSG_DATA_WORDS_MAX`) | none | correct as is | None; a client splits a longer path at a component boundary |

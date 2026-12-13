@@ -112,6 +112,8 @@ Overall project design documents live in [`docs/`](docs/):
   trust-store formats, which stage verifies what, verifier discipline
 - [Threat Model](docs/threat-model.md) — trust boundaries, the attacker each faces, its
   mitigations, fuzz and proof coverage, and gaps (provisional until v0.13.0)
+- [Peer-Writable Memory Inventory](docs/peer-writable-memory.md) — how the sites that read memory
+  another party can write are found, each site, and whether it follows the read-once rule
 - [Boot Media](docs/boot-media.md) — installed copies, the ESP as derived state, the bootstrap
   closure, and the bootstrap-only use of boot copies
 - [Limits](docs/limits.md) — catalogue of every in-tree bound, classified against

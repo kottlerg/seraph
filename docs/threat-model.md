@@ -222,8 +222,12 @@ service executes as built, since procmgr verified it.
 - Each server's dispatcher checks its own labels, word counts, versions and badges; no shared layer
   checks them, and no review has yet covered every label of every service against this attacker. The
   audit of this section ([#680](https://github.com/kottlerg/seraph/issues/680)) is the first.
-- No standard governs how a server reads a structure from memory a client lent it and can still
-  write, so a check and a later read of the same bytes can see different values.
+- [coding-standards.md](coding-standards.md) § Peer-Writable Memory governs how a server reads
+  memory a client lent it and can still write: each value is read once, and every check and use
+  reads that copy. The sites [peer-writable-memory.md](peer-writable-memory.md) marks as not
+  following it still read such memory through a slice or a plain copy, where a check and a later
+  read of the same bytes can see different values, until
+  [#1919](https://github.com/kottlerg/seraph/issues/1919) converts them.
 
 ---
 

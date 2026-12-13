@@ -1,0 +1,147 @@
+# Peer-Writable Memory Inventory
+
+Lists every site in the tree that reads peer-writable memory, as
+[coding-standards.md](coding-standards.md) § Peer-Writable Memory defines it, and marks each as
+following that section's rules or not.
+
+---
+
+## How sites are found
+
+A site is a function that reads memory another party can write during the read. The search that
+finds them runs over `core/kernel/src/`, `services/`, `runtime/` and `shared/`, test-only
+code aside, and covers three classes:
+
+- **Capability mappings and rings.** Every call that maps a Memory capability (`mem_map`,
+  `mem_map_funded`, `SharedBuffer::attach`, a service's window or scratch-mapping type), and
+  every raw read of a mapped address (`slice::from_raw_parts`, `ptr::copy_nonoverlapping`,
+  `ptr::read`, `ptr::read_volatile`, a dereference of a raw pointer). For each mapping, the
+  capability is followed from where it is minted or derived to the reader: the mapping is
+  peer-writable when another process holds a capability with a write right on the same frames
+  while the reader reads them, other than a party § Parties no read form defends against names.
+- **Device-written memory.** Every DMA buffer a driver hands a device (a virtqueue's rings, a
+  request's status or data buffer, an IOMMU queue, a device buffer of a filesystem cache), and
+  every read of it.
+- **The kernel's reads of user memory.** Every caller of the `uaccess` copies and of the
+  address space's software-walk copies (`AddressSpace::copy_caller_memory`,
+  `AddressSpace::copy_user_bytes`). `uaccess::copy_from_user` and its restartable form copy
+  through assembly the compiler cannot repeat, so a caller of them is listed only when it reads
+  one user range twice in one call; no caller does.
+
+A site is listed under the function that reads, with its file. A function that only writes
+peer-writable memory, a device's registers (`shared/mmio`), and a thread's IPC buffer (which the
+kernel writes only while that thread is in a call) are not sites.
+
+---
+
+## Parties no read form defends against
+
+The rule does not count as a peer a holder of a Thread capability with `RIGHTS_THREAD_CONTROL` on
+one of the reader's threads, which can write any page of the reader's address space
+(`SYS_THREAD_WRITE_MEM`), nor memmgr for a page it allocated. The parties that hold such a
+capability for another process are these:
+
+- procmgr: the main-thread capability of each process it creates, for that process's life
+  (`services/procmgr/src/process.rs`).
+- gdbstub: the thread capabilities of its target, which procmgr's `ATTACH_PROCESS` hands it, while
+  attached; it writes the target's memory with `thread_write_mem`.
+- crashd: the same capabilities of a process it attaches to, while attached; it only reads.
+- init, and svcmgr after it: the main-thread capabilities of memmgr, procmgr, devmgr and vfsd,
+  which init hands svcmgr in its substrate rounds (`serve_substrate_rounds` in
+  `services/init/src/service.rs`).
+- memmgr: a writable capability to each run it allocates, which it keeps when it derives the
+  caller's copy (`derive_for_caller` in `services/memmgr/src/main.rs`). It holds none to a boot
+  module, a firmware table, an MMIO aperture or the pstore region, which other parties mint, so
+  memory of those kinds is peer-writable to its reader whenever another process can write it.
+
+An AddressSpace capability with `RIGHTS_AS_MAP` (memmgr's copy of each process's space, init's and
+svcmgr's copies, devmgr's DMA hold space) maps pages but writes no page already mapped, so its
+holder is not among these parties.
+
+---
+
+## Memory a device writes
+
+[threat-model.md](threat-model.md) § Devices names a device that does not behave as its
+specification states as an attacker. A device writes its DMA buffers while the driver reads them,
+which is the double fetch the rule exists for, so memory a device writes is peer-writable to its
+driver and the rule binds every read of it. Since a device specification, not the project, defines
+such a layout, the rule admits a volatile read of a field there beside an atomic load.
+
+---
+
+## Sites
+
+**Following** reads each value once by an atomic or volatile load or by a read-once copy, and
+checks and uses that copy. **Not following** names the read form that breaks a rule;
+[#1919](https://github.com/kottlerg/seraph/issues/1919) converts the userspace sites, and
+**form only** marks a site whose bytes are moved and never checked, where only the read form is
+wrong.
+
+### Capability mappings and rings
+
+| Site | File | Status |
+|---|---|---|
+| `SpscReader`/`SpscWriter` capacity check (`checked_mask`) | `shared/shmem/src/lib.rs` | Following: one atomic load of the header's capacity, checked against the mapped capacity |
+| `SpscReader::read` body copy | `shared/shmem/src/lib.rs` | Not following, form only: `copy_nonoverlapping` from the ring body |
+| `SharedBuffer::as_bytes_mut` | `shared/shmem/src/lib.rs` | Not following: forms `&mut [u8]` over the peer's pages (no caller) |
+| `File::read_frame` | `runtime/ruststd/src/sys/fs/seraph.rs` | Following: one volatile read per byte into the caller's buffer |
+| `read_raw` | `services/memmgr/src/evict.rs` | Following: one volatile read per word |
+| `copy_argv_chunk` | `services/procmgr/src/process.rs` | Not following, form only: `copy_nonoverlapping` from the caller's pages; the strings are checked on the copy |
+| `copy_cache_page`, `read_module` | `services/procmgr/src/image.rs` | Not following: plain copies and slices over the file's pages |
+| `copy_out` | `services/procmgr/src/trust_store.rs` | Not following: a slice over the store's pages |
+| `read_block_sector` | `services/vfsd/src/partition.rs` | Not following: a slice over the block driver's pages |
+| `handle_write_memory` | `services/fs/fat/src/main.rs` | Not following: a slice over the client's lent pages |
+| `open_slot` | `services/memmgr/src/disk.rs` | Not following: a slice over the swap device's pages |
+| `with_table` | `services/acpid/src/startup.rs` | Not following: a slice over the firmware table's pages |
+| `with_module` | `services/devmgr/src/decls.rs` | Not following: a slice over a boot module init still holds writable |
+| `with_mapped` | `services/devmgr/src/tables.rs` | Not following: a slice over the firmware table's pages |
+
+### Device-written memory
+
+| Site | File | Status |
+|---|---|---|
+| `SplitVirtqueue::poll_used`, `Chains::take_used` | `services/drivers/virtio/core/src/virtqueue.rs` | Following: volatile reads of the used index and each element, once; a length is clamped to the chain's buffers |
+| `RngRuntime::take_bytes` | `services/drivers/virtio/rng/src/main.rs` | Following: volatile reads, the length clamped to the request |
+| `IoLayout::read_status`, `completed` | `services/drivers/virtio/blk/src/io.rs` | Following: one volatile read of the status byte |
+| `EventRing::read_event` | `services/drivers/virtio/input/src/input.rs` | Following: one volatile read of each event |
+| `poll_faults` | `services/drivers/iommu/riscv/src/backend.rs` | Following: volatile reads of each fault record, once |
+| `poll_faults` and the queue's wait | `services/drivers/iommu/vtd/src/backend.rs` | Following: each status read is a fresh volatile read, compared at once |
+| `Region::load` (the pstore ring and header) | `services/logd/src/pstore.rs` | Following: one volatile read per word, into a private copy |
+| `Console::drain_rx` | `services/drivers/virtio/console/src/main.rs` | Not following: a slice over the receive buffer |
+| `reload_sector`, `copy_from_transfer` | `services/fs/fat/src/cache.rs` | Not following: plain copies from the device buffer |
+
+### The kernel's reads of user memory
+
+| Site | File | Status |
+|---|---|---|
+| `read_ipc_buf`, `read_cap_handles` | `core/kernel/src/syscall/ipc.rs` | Following: `uaccess::copy_from_user` into kernel memory, once |
+| `sys_entropy_contribute` | `core/kernel/src/syscall/entropy.rs` | Following: `copy_from_user_restartable` into a kernel stage, once |
+| `sys_thread_write_regs` | `core/kernel/src/syscall/thread.rs` | Following: `copy_from_user_restartable` into kernel memory, once |
+| `uaccess::copy_from_caller` (`sys_thread_write_mem`) | `core/kernel/src/uaccess.rs` | Not following, form only: `AddressSpace::copy_caller_memory` copies with `copy_nonoverlapping` through the direct map |
+| `AddressSpace::copy_user_bytes` (`sys_thread_read_mem`, `sys_thread_write_mem`) | `core/kernel/src/mm/address_space.rs` | Not following, form only: a plain copy through the direct map |
+| `sys_memory_write` | `core/kernel/src/syscall/mem.rs` | Not following, form only: `ptr::copy` of the source frame |
+
+---
+
+## Not sites
+
+- init's reads of its boot modules: no other holder has a capability to them while init reads.
+- memmgr's reads of its own store's runs and of `bootstrap_from_init`'s pages.
+- A process's startup information and argv and environment region
+  (`runtime/ruststd/src/os/seraph.rs`): only procmgr holds a writable capability, and it holds
+  the process's main-thread capability.
+- `restored_argv_env` and the restore window (`services/procmgr/src/process.rs`,
+  `services/procmgr/src/restore.rs`): procmgr's own scratch, and a run memmgr wrote and whose
+  writable copy procmgr deleted before the read.
+- `VerifiedData::bytes` (`runtime/ruststd/src/os/seraph.rs`): procmgr derives a map-only
+  capability and deletes its own before the reply.
+- crashd's `Window::bytes` (`services/crashd/src/live.rs`): the object is sealed, and memmgr
+  refuses a writable shared attach of it.
+- `services/ubench`: its mappings are its own.
+
+---
+
+## Summarized By
+
+[Threat Model](threat-model.md)

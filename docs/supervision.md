@@ -13,6 +13,7 @@ This document is authoritative for:
   it.
 - The late-launch rule: which services init launches and which svcmgr launches.
 - The core set, the services that never restart, and system death.
+- The fatal services, and the rules a fatal service's inputs follow.
 - What a service or driver does when its setup fails, and what follows.
 - The restart shapes, and which service uses which.
 - The authority a supervisor holds to restart what it supervises.
@@ -143,21 +144,19 @@ under the limit ([limits.md § memmgr](limits.md#memmgr)). The cost is a false p
 memmgr thread that spins for 5 s on a lock whose holder's vCPU the host stalls that long is
 faulted, and the system powers off.
 
-devmgr and vfsd are `restart = never`, `critical = yes`, and are not in the core set: their restart
-is future work that no principle excludes, and no restart of either is designed yet. The death of
-either, of its main thread or of any worker thread, is system death through the same graceful
-shutdown, by its recipe, not by membership of the core set (§ Supervision Hierarchy). svcmgr calls
-both before its reconciliation records them, and checks the liveness of each before each step
-that calls it and after each call that fails. A devmgr death it finds is recorded at
-reconciliation and routed then. svcmgr reads its recipes through vfsd, so a vfsd death before
-reconciliation leaves it no recipe and no shutdown actuator: it routes the death as system death,
-which with no actuator is the logged degraded state
-([Restart Protocol § Death detection](../services/svcmgr/docs/restart-protocol.md#death-detection)).
-A server that dies after the check, while svcmgr's next call to it waits unreceived, fails that
-call: svcmgr and init hold no capability with the Receive right on the server's endpoints, so once
-the server's process is torn down none is left, and the kernel releases the call with
-`NoReceiver` ([IPC Design § Endpoints](ipc-design.md#endpoints)); the liveness check after the
-failed call routes the death.
+devmgr and vfsd are `restart = never`, `critical = yes`, and are not in the core set; neither
+restarts, by design (§ Fatal Services). The death of either, of its main thread or of any worker
+thread, is system death through the same graceful shutdown, by its recipe, not by membership of the
+core set (§ Supervision Hierarchy). svcmgr calls both before its reconciliation records them, and
+checks the liveness of each before each step that calls it and after each call that fails. A devmgr
+death it finds is recorded at reconciliation and routed then. svcmgr reads its recipes through vfsd,
+so a vfsd death before reconciliation leaves it no recipe and no shutdown actuator: it routes the
+death as system death, which with no actuator is the logged degraded state ([Restart Protocol §
+Death detection](../services/svcmgr/docs/restart-protocol.md#death-detection)). A server that dies
+after the check, while svcmgr's next call to it waits unreceived, fails that call: svcmgr and init
+hold no capability with the Receive right on the server's endpoints, so once the server's process is
+torn down none is left, and the kernel releases the call with `NoReceiver` ([IPC Design §
+Endpoints](ipc-design.md#endpoints)); the liveness check after the failed call routes the death.
 
 The root filesystem's driver and the driver of the disk under it never restart, and the root is not
 remounted in a running system ([Boot Media](boot-media.md) § Bootstrap-Only Boot Copies). The loss
@@ -237,6 +236,65 @@ next call that reaches the dead service waits for good (#1185), so the boot hang
 
 ---
 
+## Fatal Services
+
+memmgr, procmgr, svcmgr, devmgr and vfsd are the fatal services: none of them restarts, and the
+death of any of them is system death (§ Core Set and System Death). devmgr and vfsd are outside the
+core set, and are fatal by design for the reason its members are: each holds state that a fresh
+instance cannot rebuild, and authority from init that svcmgr cannot mint (§ Restart Authority).
+
+- devmgr holds the per-device capabilities it delegates to each driver and the release token of
+  each driver's DMA hold, and keeps quarantined, on the driver's record, the frames a device that
+  could not be quiesced may still reach ([Device Management §
+  DMA-Safe Teardown](device-management.md#dma-safe-teardown)). A fresh devmgr would hold none of
+  them, and a frame whose hold ended with devmgr could return to the pool while a device can still
+  write it.
+- vfsd holds every mount: the root mount, which is not remounted in a running system, and each fs
+  driver's service endpoint original, the partition capability it registered for the mount and the
+  mount's restart budget; it mints the mount's capabilities its clients hold from that original.
+
+The system's availability rests on what reaches a fatal service, not on a restart: an input that
+panics, hangs or exhausts a fatal service is a denial of service of the whole system. The inputs of
+a fatal service therefore follow the four rules below, and a parser whose input no fatal service
+should take runs in a restartable process: the enumeration of USB devices, whose descriptors a
+device on a hot-pluggable bus chooses, is design intent of that shape (#1985), and devmgr parses no
+USB descriptor.
+
+A process is less-trusted to a fatal service when it is not a fatal service: every driver and fs
+driver, every service svcmgr launches, and every program. The fatal services trust one another as
+each trusts itself, so the rules bind no call from one to another. Less-trusted input is what a
+less-trusted process chooses (a request, a reply, the capabilities either carries, and memory it
+lends or can still write) and the blocks of a disk, which the storage writer chooses ([Threat Model
+§ Disk Images](threat-model.md#disk-images)).
+
+1. **Decoders.** Every decoder of less-trusted input in a fatal service, the code that turns the
+   input's words or bytes into the values the service acts on, MUST carry a property, a fuzz target
+   that drives it, and proof harnesses, laid out as [Testing § Fuzzing](testing.md#fuzzing) and
+   [§ Bounded verification](testing.md#bounded-verification) describe.
+2. **Waits.** Every wait of a fatal service on a less-trusted server MUST be bounded in time, a
+   server whose endpoint or file capability a client supplied included: a call carries a timeout,
+   a wait for the server's reply or signal ends at a deadline, and the service's retries of it end
+   within a bound. The service handles an expired wait as the server's failure, and the waiting
+   thread goes on to its other work. The receive on a fatal service's own endpoints, which any
+   client's request ends, is no such wait.
+3. **Per-client resources.** Every resource a fatal service holds or creates on a less-trusted
+   client's behalf (a capability slot, heap, a table entry, a frame, a pending operation) MUST be
+   bounded so that no client exhausts it for the service or for its other clients: by a bound
+   counted against the client its badge identifies
+   ([Capability Model § Badges](capability-model.md#badges)), beneath a total the service can hold.
+   The service refuses a request past either bound with an error to its client, and serves its
+   other clients as before.
+4. **Replies.** A fatal service MUST decode a reply from a less-trusted server, its label, its data
+   words and its count of capabilities, under rule 1 before it acts on any part of it. It handles a
+   reply the decoder refuses as the server's failure, as it does an expired wait.
+
+The files that meet each rule are listed in [Threat Model § IPC
+Handlers](threat-model.md#ipc-handlers), whose gaps name the code that does not yet meet one, and
+treat as a gap every call and per-client resource the listed files do not cover. Until those gaps
+close, the rules are design intent for that code (§ Design Intent).
+
+---
+
 ## Setup Failure
 
 A setup failure (a capability a process needs not delivered, an object it needs not created) never
@@ -305,12 +363,12 @@ capabilities name, or its recipe states why its loss is critical.
   fails closed. It starts a fresh instance, and clients resolve the service again through the
   supervisor. It fits a stateful session service, whose badges name server-side state (an open node,
   a driver session) that a fresh instance cannot honour.
-- **No restart.** The core set (§ Core Set and System Death).
+- **No restart.** The fatal services: the core set, devmgr and vfsd (§ Fatal Services).
 
 | Service | Supervisor | Shape |
 |---|---|---|
 | memmgr, procmgr, svcmgr | none restarts them | no restart: core set |
-| devmgr, vfsd | svcmgr | no restart: `critical = yes`, outside the core set |
+| devmgr, vfsd | svcmgr | no restart: `critical = yes`, fatal services outside the core set (§ Fatal Services) |
 | timed, pwrmgr | svcmgr | persistent endpoint, held by svcmgr |
 | logd | svcmgr | persistent endpoint (the master log endpoint), held by svcmgr ([Restart Protocol § Supervision hierarchy](../services/svcmgr/docs/restart-protocol.md#supervision-hierarchy)) |
 | crashd | svcmgr | persistent endpoint (procmgr's crash endpoint), held by procmgr, which declines faults while no crash service is registered and hands the endpoint to the restarted crashd when it registers ([crashd Operation § Startup](../services/crashd/docs/operation.md#startup)) |
@@ -352,8 +410,8 @@ svcmgr holds:
 svcmgr holds no authority to recreate the substrate init launched. memmgr and procmgr were built by
 init's raw syscalls from boot modules, and devmgr and vfsd received firmware authority and tokened
 capabilities from init that svcmgr cannot mint ([init Bootstrap
-Stages](../services/init/docs/bootstrap.md#per-stage-authority-transfers)). A restart of devmgr or
-vfsd would first need that authority to reach svcmgr.
+Stages](../services/init/docs/bootstrap.md#per-stage-authority-transfers)), which is one reason
+neither restarts (§ Fatal Services).
 
 devmgr holds the per-device capabilities it delegates to each driver and the release token of each
 driver's DMA hold, the IOMMU driver's included
@@ -408,6 +466,11 @@ pwrmgr that is down when a core member dies leaves that death unobserved.
 Each item below is specified above or in the document it names, and is not yet implemented:
 
 - procmgr tears down the processes a dead pager other than memmgr served: #229.
+- Every fatal service meets the four input rules of § Fatal Services: the request gate's
+  conversions (#1911 to #1915), #1920, #1921 and #1922; the gaps are listed in [Threat Model §
+  IPC Handlers](threat-model.md#ipc-handlers).
+- The enumeration of USB devices runs in a restartable process, and devmgr parses no USB
+  descriptor: #1985.
 - sessiond supervises every session, and oomd stops a session's programs before any service
   ([Session Supervision](session-supervision.md)).
 
@@ -417,7 +480,7 @@ Each item below is specified above or in the document it names, and is not yet i
 
 [Architecture Overview](architecture.md), [Boot Media](boot-media.md),
 [Process Lifecycle](process-lifecycle.md),
-[Session Supervision](session-supervision.md),
+[Session Supervision](session-supervision.md), [Threat Model](threat-model.md),
 [services/procmgr/README.md](../services/procmgr/README.md),
 [services/pwrmgr/README.md](../services/pwrmgr/README.md),
 [services/svcmgr/README.md](../services/svcmgr/README.md),

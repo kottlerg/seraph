@@ -1,4 +1,4 @@
-# /programs/terminal — userspace terminal (v0.0.1, #111).
+# /system/services/terminal — the terminal (#111).
 #
 # Autostarts on a normal boot. Relays the virtio-input keyboard to the stdin of
 # an operator session's leader and the leader's stdout to the framebuffer +
@@ -18,7 +18,7 @@
 # has opened its console writers, so its bytes never reach the UART while
 # init-logd still writes it directly
 # (services/svcmgr/docs/service-definitions.md § Serial clients).
-binary    = /programs/terminal
+binary    = /system/services/terminal
 priority  = 10
 sched_max = 10
 argv      = terminal

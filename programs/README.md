@@ -25,10 +25,9 @@ fixtures the harnesses spawn are under [`services/fixtures/`](../services/fixtur
 | [`nproc/`](nproc/README.md) | Writes the number of CPUs |
 | [`pwd/`](pwd/README.md) | Writes the working directory |
 | [`rm/`](rm/README.md) | Removes files and directories |
-| [`shell/`](shell/README.md) | Minimal interactive shell; the child of `terminal` |
+| [`shell/`](shell/README.md) | Minimal interactive shell; the leader of the [terminal](../services/terminal/README.md)'s sessions |
 | [`stat/`](stat/README.md) | Writes a path's kind and size |
 | [`tail/`](tail/README.md) | Writes the last lines of files |
-| [`terminal/`](terminal/README.md) | Terminal: relays a byte stream between hardware drivers and a child's stdio |
 | [`touch/`](touch/README.md) | Creates empty files |
 | [`uptime/`](uptime/README.md) | Writes the time since the kernel timer started |
 | [`usertest/`](usertest/README.md) | Programs-surface test orchestrator, installed as `/system/tests/usertest` |

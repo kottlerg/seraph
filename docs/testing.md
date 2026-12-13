@@ -26,7 +26,7 @@ layer and the layers below and nothing above.
 | Layer | Harness | What the layer holds | The harness's image |
 |---|---|---|---|
 | Kernel | `ktest` | the bootloader, the kernel, the ABI crates, and ktest | the ESP alone: the bootloader, the kernel, and the ktest bundle (`/system/tests/ktest` in the `init` slot and the boot-time policy); the root and data partitions hold no file |
-| Services | `svctest` | init, every core service, driver and filesystem driver, the runtime (`runtime/`), and the services' test features: svctest, its fixtures, the test-only drivers, and `ubench` | the kernel layer's, and the default service set (crashd included, except in the `crash-endpoint` set, which stages none), the test recipe of each service svctest configures for its checks, svctest, the fixtures of its set, and the test class files; no file of the programs layer: nothing under `/programs/` or `/system/tests/programs/`, and no recipe that names a file of the programs layer |
+| Services | `svctest` | init, every core service, driver and filesystem driver, the terminal, the runtime (`runtime/`), and the services' test features: svctest, its fixtures, the test-only drivers, and `ubench` | the kernel layer's, and the default service set less the terminal's recipe (crashd included, except in the `crash-endpoint` set, which stages none), the test recipe of each service svctest configures for its checks, svctest, the fixtures of its set, and the test class files; no file of the programs layer: nothing under `/programs/` or `/system/tests/programs/`, and no recipe that names a file of the programs layer |
 | Programs | `usertest` | the programs a user runs for their own purpose, their testers, and usertest | the whole system |
 
 - **A component is in exactly one layer.** The record is
@@ -435,9 +435,9 @@ removed; and the program-role fixtures svctest itself creates stay under
 ## Gating
 
 The default boot is interactive: no harness runs. It brings up the system
-services and the `terminal` program, which autostarts from
+services and the `terminal` service, which autostarts from
 `/system/config/svcmgr/services/terminal.svc` and is the keyboard consumer (see
-[programs/terminal/README.md](../programs/terminal/README.md)).
+[services/terminal/README.md](../services/terminal/README.md)).
 
 `svcmgr` reads the recipes `/system/config/svcmgr/services/`'s signed index names and launches each
 (see [services/svcmgr/README.md](../services/svcmgr/README.md)).
@@ -507,7 +507,8 @@ cargo xtask run --test-devices
 
 `mkdisk --svctest` and `mkdisk --ubench` (the two conflict) stage a services-layer image: they
 remove from `/system/config/svcmgr/services/` every recipe that names a file of the programs layer
-(the autostarted `terminal` and the default sessiond among them) and stage sessiond's test recipe
+(the default sessiond among them), and the autostarted terminal's `terminal.svc` by name, and stage
+sessiond's test recipe
 (`tests/sessiond.svc`), whose session leader is the fixture
 `/system/tests/fixtures/programs/leader`, over the default one. The pack then writes a
 services-layer image, which holds no file of the programs layer (`/programs/`,
@@ -607,7 +608,7 @@ counts ([Benchmarks](#benchmarks-bench-cell)). A local boot at fewer CPUs keeps 
 Interactive input cannot be exercised by an autonomous recipe: keysyms must come
 from real `EV_KEY` events on the virtio-input device, and serial bytes from a
 real UART receive, neither of which the guest can synthesise for itself. Input
-is also not tested by a second device reader — the `terminal` program is the
+is also not tested by a second device reader — the `terminal` service is the
 system's input consumer (it autostarts from
 `/system/config/svcmgr/services/terminal.svc`), and each device delivers a given event
 to one reader. So input is tested *through* the terminal.
@@ -1377,8 +1378,8 @@ sysroot itself is never changed:
 7. `rootfs`: `/system/services/timed` with a body byte flipped, `/system/services/pwrmgr` signed
    with the data role alone, and `/system/services/crashd` signed by a key no anchor holds. procmgr
    refuses each (`Failed(BodyHash)`, `Failed(Role)`, `Untrusted`) and svcmgr reports each refused
-   launch. The kernel and `/programs/terminal` each carry a record of that key before their own,
-   which the bootloader and procmgr skip, and the boot reaches the terminal's READY line. Two
+   launch. The kernel and `/system/services/terminal` each carry a record of that key before their
+   own, which the bootloader and procmgr skip, and the boot reaches the terminal's READY line. Two
    drivers of `/system/services/drivers/` that devmgr creates from no file of the directory are
    replaced too: `virtio-console`, whose device the launch does not attach, with a byte of its
    declaration note flipped, and the directory's copy of `virtio-blk`, whose one device, the boot
@@ -1909,15 +1910,15 @@ the root filesystem's driver takes the pages of its node table outside the syste
 ([services/svctest/README.md](../services/svctest/README.md)).
 
 **Test isolation.** The functional harness boots run a controlled substrate:
-they drop the autostarted `terminal` (a user-facing program, not part of the
-services/programs surface under test). Because `terminal.svc` lives in the
-default service set, the harness staging removes it and repacks with
-`cargo xtask mkdisk --repack-only` (a normal repack re-mirrors `rootfs/`,
-which would restore it); `mkdisk --svctest` and `mkdisk --ubench` remove it with every other recipe
-that starts a program. The terminal is exercised in its own boot
-(the `terminal` case) and runs in the real default boot. The `crash-endpoint` svctest boot
-stages no crashd, so one boot per cell runs the image without the crash
-service (see Crash reports above).
+they drop the autostarted `terminal` (a service no harness phase tests).
+Because `terminal.svc` lives in the default service set, the harness staging
+removes it and repacks with `cargo xtask mkdisk --repack-only` (a normal
+repack re-mirrors `rootfs/`, which would restore it); `mkdisk --svctest` and
+`mkdisk --ubench` remove it by name, beside every recipe that starts a program.
+The terminal is exercised in its own boot (the `terminal` case) and runs in the
+real default boot. The `crash-endpoint` svctest boot stages no crashd, so one
+boot per cell runs the image without the crash service (see Crash reports
+above).
 
 CI matrix cells follow these rules per boot. The `usertest` cell boots `usertest` first (via `run
 --runs`, terminal dropped), then, after `cargo xtask mkdisk` restores the default boot (terminal
@@ -3499,7 +3500,6 @@ note in full.
 [programs/hello/README.md](../programs/hello/README.md),
 [programs/log/README.md](../programs/log/README.md),
 [programs/shell/README.md](../programs/shell/README.md),
-[programs/terminal/README.md](../programs/terminal/README.md),
 [programs/usertest/README.md](../programs/usertest/README.md),
 [services/crashd/README.md](../services/crashd/README.md),
 [services/drivers/virtio/console/README.md](../services/drivers/virtio/console/README.md),
@@ -3516,5 +3516,6 @@ note in full.
 [services/svcmgr/README.md](../services/svcmgr/README.md),
 [Restart Protocol](../services/svcmgr/docs/restart-protocol.md),
 [services/svctest/README.md](../services/svctest/README.md),
+[services/terminal/README.md](../services/terminal/README.md),
 [services/ubench/README.md](../services/ubench/README.md),
 [shared/aml/README.md](../shared/aml/README.md), [xtask/README.md](../xtask/README.md)

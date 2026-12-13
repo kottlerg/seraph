@@ -450,7 +450,7 @@ jobs:
         # recipe, and svctest fails a boot whose image stages other fixtures
         # than the record declares (docs/testing.md § Gating). The svctest
         # staging also composes a services-layer image: it drops the
-        # programs layer's recipes (the terminal's among them), stages
+        # programs layer's recipes and the terminal's, stages
         # sessiond's and crashd's svctest recipes, and the pack leaves the
         # programs layer (/programs/, /system/tests/programs/, usertest) out of the
         # image, so svctest's boot runs no program. `cargo xtask mkdisk`
@@ -829,8 +829,9 @@ jobs:
 
       - name: Stage the ubench suite (${{ matrix.arch }})
         # The init harness's services-layer image with ubench's recipe staged
-        # (`mkdisk --ubench`): it holds no program, so no terminal adds output
-        # of its own to the framebuffer console_write measures (logd's
+        # (`mkdisk --ubench`): it stages no terminal recipe (dropped by name)
+        # and holds no program, so no terminal adds output of its own to the
+        # framebuffer console_write measures (logd's
         # framebuffer sink, at critical, draws no line of a run that fails
         # nothing) (services/ubench/README.md § Running).
         run: |

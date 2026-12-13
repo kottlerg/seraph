@@ -231,7 +231,7 @@ direct console paths remain as fallbacks for the life of the system.
      before them that the sink shows as dropped, so serial stays the authoritative channel. The
      driver clears the screen when it starts (`FramebufferWriter::new`), so the kernel's console
      stays on it until then.
-   - **[`programs/terminal`](../programs/terminal/README.md)** (#111), which svcmgr launches
+   - **[`services/terminal`](../services/terminal/README.md)** (#111), which svcmgr launches
      once real-logd's writers are open since it also writes serial (item 3), resolves the
      framebuffer write cap via `QUERY_DEVICE` on its framebuffer class SEND, again on the class
      watch when devmgr restarts the driver, and renders the

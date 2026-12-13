@@ -11,7 +11,7 @@ It is **not** a service and does **not** auto-start. Run it from the shell:
 $ fb-charset
 ```
 
-The shell's stdout is relayed by [`programs/terminal`](../terminal/README.md) to
+The shell's stdout is relayed by [`services/terminal`](../../services/terminal/README.md) to
 the framebuffer (and serial), so this exercises the driver's glyph rendering
 through the normal stdio path — no driver or capability awareness in the program
 itself.

@@ -31,7 +31,7 @@
 //!   signed with the data role alone, and `/system/services/crashd` signed by a key
 //!   no anchor trusts; procmgr refuses each (`Failed(BodyHash)`,
 //!   `Failed(Role)`, `Untrusted`) and svcmgr reports the refused launch. The kernel and
-//!   `/programs/terminal` each carry a record of that untrusted key before
+//!   `/system/services/terminal` each carry a record of that untrusted key before
 //!   their own, which the bootloader and procmgr skip, and the boot reaches
 //!   the terminal's READY line. Two drivers of `/system/services/drivers/` that
 //!   devmgr creates from no file of the directory are replaced:
@@ -117,7 +117,7 @@ use crate::signing::{Config, Signer, os_random, prepend_records};
 use crate::util::{require_tool, step};
 
 /// The terminal's line once it reads input. Kept in sync with
-/// `programs/terminal/src/main.rs`.
+/// `services/terminal/src/main.rs`.
 pub(super) const TERMINAL_READY: &str = "terminal: READY for injection";
 
 /// The prefix of the bootloader's fatal line (`core/boot/src/error.rs`).
@@ -158,14 +158,14 @@ pub(super) const ROOTFS_TIMEOUT: Duration = Duration::from_mins(6);
 
 /// The sysroot-relative paths of the objects the cases read or replace: the
 /// installed kernel, its ESP copy, the bundle on the ESP, and installed
-/// services and programs.
+/// services.
 pub(super) const KERNEL: &str = "system/kernel/kernel";
 pub(super) const ESP_KERNEL: &str = "esp/EFI/seraph/kernel";
 pub(super) const BUNDLE: &str = "esp/EFI/seraph/bootstrap.bundle";
 const TAMPERED: &str = "system/services/timed";
 const WRONG_ROLE: &str = "system/services/pwrmgr";
 const UNTRUSTED: &str = "system/services/crashd";
-const EXTRA_RECORD: &str = "programs/terminal";
+const EXTRA_RECORD: &str = "system/services/terminal";
 /// The drivers-directory driver the `rootfs` case gives a tampered
 /// declaration note, and the one it installs unsigned, each in every image:
 /// virtio-console, whose device no launch of the case attaches (only
@@ -912,7 +912,7 @@ fn rootfs_case(ctx: &Context, arch: Arch, dir: &Path, signer: &Signer) -> Result
     let terminal = foreign_record(
         EXTRA_RECORD,
         &read_sysroot(ctx, EXTRA_RECORD)?,
-        Role::Program,
+        Role::Service,
     )?;
     let mut expect = Vec::new();
     for (path, refusal) in [

@@ -367,6 +367,13 @@ const SPECS: &[Spec] = &[
         arch_only: None,
     },
     Spec {
+        name: "terminal",
+        install_name: None,
+        profile: BuildProfile::StdUser,
+        dest: InstallDest::Services,
+        arch_only: None,
+    },
+    Spec {
         name: "svcmgr",
         install_name: None,
         profile: BuildProfile::StdUser,
@@ -466,13 +473,6 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         name: "fb-charset",
-        install_name: None,
-        profile: BuildProfile::StdUser,
-        dest: InstallDest::Programs,
-        arch_only: None,
-    },
-    Spec {
-        name: "terminal",
         install_name: None,
         profile: BuildProfile::StdUser,
         dest: InstallDest::Programs,

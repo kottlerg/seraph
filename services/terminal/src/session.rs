@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (C) 2026 George Kottler <mail@kottlerg.com>
 
-// programs/terminal/src/session.rs
+// services/terminal/src/session.rs
 
 //! The terminal as an interface of sessiond
 //! (services/sessiond/docs/ipc-interface.md): it registers itself once per

@@ -1,8 +1,6 @@
 [package]
 name = "terminal"
-# Independent version: distinct, non-core user-facing program (docs/conventions.md
-# §Versioning). The system boots without it; it could one day be optional or replaced.
-version = "0.0.1"
+version.workspace = true
 edition.workspace = true
 publish.workspace = true
 

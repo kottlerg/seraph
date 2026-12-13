@@ -76,7 +76,7 @@ a person starts a program:
   node. The leader receives sessiond's own recipe namespace, the system root in the default image.
   The terminal holds no process handle and no namespace; svcmgr supervises it
   (`restart = on_failure`), and when the leader ends it opens a new session
-  ([programs/terminal/README.md](../programs/terminal/README.md)).
+  ([services/terminal/README.md](../services/terminal/README.md)).
 - The shell starts each external command with std `Command`: a job of the session, whose process
   handle the shell holds as its creator ([programs/shell/README.md](../programs/shell/README.md)).
 - An interface's death ends its sessions at once.

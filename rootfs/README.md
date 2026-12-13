@@ -3,10 +3,10 @@
 Static source files mirrored into the sysroot during `cargo xtask build`. Every
 file's path under `rootfs/` becomes its path under `sysroot/`; no rename or
 remap table is involved. The mirror is authoritative over the subtrees it owns
-(`system/config/`, `data/`): a file deleted from `rootfs/` is removed from the sysroot
-(and the disk image) on the next `cargo xtask build` or `mkdisk`. Build-installed
-binaries and the synthesised `data/svctest/` fixtures live in the sysroot but
-outside `rootfs/`, and are never pruned.
+(`system/config/`, `system/tests/data/`, `data/machine/`): a file deleted from `rootfs/` is removed
+from the sysroot (and the disk image) on the next `cargo xtask build` or `mkdisk`. Build-installed
+binaries and the synthesised `data/owners/svctest/` and `system/tests/data/bench.bin` fixtures live
+in the sysroot but outside `rootfs/`, and are never pruned.
 
 This directory holds the non-binary parts of the runtime image: system
 configuration (svcmgr `.svc` recipes) and pre-populated data files for
@@ -32,19 +32,23 @@ rootfs/
           *.svc
         debug/          # The GDB stub's recipe template; staged by xtask (run
           gdbstub.svc   #   --debug-target, `debug-port` case), naming its target
+    tests/
+      data/
+        test.txt        # Read-only fixture for svctest fs / namespace phases and the shell tester
   data/
-    test.txt          # Marker fixture for svctest fs / namespace phases
-    crasher-boot/
-      die-early       # Token the crasher boot-fault fixture removes before it dies
+    machine/
+      state/
+        crasher-boot/
+          die-early     # Token the crasher boot-fault fixture removes before it dies
 ```
 
 xtask synthesises additional data fixtures at build time directly into
-the sysroot at `sysroot/data/svctest/{large.bin, bench.bin}` and
-`sysroot/data/svctest/signed/verified.dat`, the data-role fixture of
-procmgr's verified read, which every pack signs
+the sysroot at `sysroot/system/tests/data/bench.bin` on the root partition, and
+`sysroot/data/owners/svctest/large.bin` and `sysroot/data/owners/svctest/signed/verified.dat`, the
+data-role fixture of procmgr's verified read, which every pack signs
 ([docs/signing.md](../docs/signing.md) § Signing); they are not stored
 under `rootfs/` since they are deterministic build artifacts.
-It also creates `sysroot/crash/` and `sysroot/log/` empty, which git cannot
+It also creates `sysroot/data/machine/{crash,log,state}/` empty, which git cannot
 carry here: the directories crashd writes cores to
 ([services/crashd/docs/core-format.md](../services/crashd/docs/core-format.md))
 and logdisk writes the log to

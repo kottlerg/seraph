@@ -35,7 +35,8 @@ vfsd's heap. Each node carries:
 | `name` / `name_len` | Path component captured at install time |
 | `parent` / `first_child` / `next_sibling` | Tree links |
 | `slot` | The node's mount, with its state (§ Mount record): none, mounted, restarting, or being removed |
-| `live` | Count of mounted and restarting mounts in the node's subtree, the node's own included; a node other than the root is *visible* exactly when it is non-zero |
+| `live` | Count of mounted and restarting mounts in the node's subtree, the node's own included, and one for each sealed node there; a node other than the root is *visible* exactly when it is non-zero |
+| `sealed` / `seals` | Whether the node is sealed, and the count of sealed nodes in its subtree, the node included (§ Sealed nodes) |
 | `fallthrough_cap` | Badged SEND on the root mount's namespace endpoint addressing the directory at this node's path in the root filesystem; zero if no such fall-through is available |
 
 The synthetic root is `NodeId::ROOT` (pool index 0) and always
@@ -67,10 +68,38 @@ install made visible (a node it created, or a vacant node it reused) that
 has none. Only one install makes a node visible, so concurrent `MOUNT`s
 never walk for the same node, and the tree refuses a walked cap for a node
 that has one by then, which vfsd deletes.
-The in-tree mount set is the root mount (`/`) plus the single-component
-`/esp` and `/data` auto-mounts; svctest's unmount phases exercise the
-multi-component install path by mounting the data partition at
-`/system/config/svcmgr/tests`.
+The in-tree mount set is the root mount (`/`) plus the `/esp` and
+`/data/owners` auto-mounts. `/data` is the synthetic intermediate above
+`/data/owners`, and its fall-through cap reaches the root filesystem's
+`/data`, where `/data/machine` is. svctest's unmount phases also mount the
+data partition at `/system/config/svcmgr/tests`.
+
+### Sealed nodes
+
+vfsd seals `/data/owners` (`VfsdRootBackend::seal`) when it builds the
+tree, before the root mount, so owners' storage is never served from the
+root filesystem
+([`docs/storage.md`](../../../docs/storage.md#gpt-role-guid-discovery)).
+A sealed node counts itself in `live`, so it is visible for the life of
+the tree whatever the state of its mount, and its name never falls
+through. It never holds a fall-through cap. With no mount crossed on it,
+it is an empty synthetic directory: a walk below it stays in vfsd and ends
+`NotFound`, and a listing of it is empty. That holds alike when the mount
+was skipped at boot, is restarting or being removed, or was torn down; the
+crate's host tests show that one state.
+
+The relay from the parent honours the seal too. The root filesystem's FAT
+driver matches a name whatever its case, ignores trailing dots and spaces,
+and resolves 8.3 aliases, so a name that differs from the sealed node's
+could still reach the root filesystem's directory of that name.
+`VfsdRootBackend::relay_refused` refuses to relay a first component that
+the FAT driver could resolve to a sealed node or to a node above one
+(`fat_may_name`). Such a name is answered `NotFound` (§ NS_LOOKUP
+composition), and the readdir merge shadows it. svctest's unmount phases
+check this at boot. The root filesystem of the svctest image carries a
+decoy copy of the data partition's tree under `/data/owners`, and those
+phases check that no spelling of its path resolves while the data
+partition is unmounted or mounted again.
 
 ### Mount record
 
@@ -317,7 +346,8 @@ addressed node at the rights it asks for within its badge's
    on vfsd, where stage 2 can forward it.
 
 2. **Fall-through.** If the path's first component matches no local
-   child and the parent has a `fallthrough_cap`, vfsd's dispatcher (`try_forward_lookup_fallthrough`
+   child, `VfsdRootBackend::relay_refused` does not refuse it (§ Sealed
+   nodes), and the parent has a `fallthrough_cap`, vfsd's dispatcher (`try_forward_lookup_fallthrough`
    in `services/vfsd/src/main.rs`) relays the request to the
    fall-through cap and replies with the upstream response, or with
    `IoError` when the call has not returned within `FALLTHROUGH_TIMEOUT_MS`
@@ -353,7 +383,7 @@ addressed node at the rights it asks for within its badge's
 
 `NS_READDIR` against a synthetic tree node enumerates its local
 children first, then the fall-through directory's entries (skipping
-any name shadowed by a local child), via
+any name shadowed by a local child or refused by `relay_refused`), via
 `try_forward_readdir_fallthrough` in `services/vfsd/src/main.rs`. A
 listing therefore shows both the node's mounts and the underlying
 root-fs contents, consistent with lookup fall-through. `NS_STAT`
@@ -367,7 +397,7 @@ does not consult the fall-through.
 A successful terminal `MOUNT` mints **one** badged SEND on the driver's
 namespace endpoint at full rights — `caller_root_cap`, returned to the
 `MOUNT` caller (or dropped on the internal `auto_mount_role` path that
-handles the `/esp` and `/data` mounts without a synchronous caller). The
+handles the `/esp` and `/data/owners` mounts without a synchronous caller). The
 backend then retains the driver's **unbadged** namespace endpoint
 (`driver_ep`) as the `cap` of the terminal node's mount record.
 
@@ -482,9 +512,9 @@ vfsd holds two un-badged endpoints:
   or its `CSpace` cannot take the cap).
 
 At startup vfsd spawns the namespace dispatcher first, then self-mounts
-root, `/esp`, and `/data`, then spawns the service threads, and its
+root, `/esp`, and `/data/owners`, then spawns the service threads, and its
 main thread becomes the watch thread (§ Driver death and device loss). The
-dispatcher runs first because the `/esp` and `/data` mounts take the
+dispatcher runs first because the `/esp` and `/data/owners` mounts take the
 post-boot fatfs spawn path: vfsd resolves `/system/services/fs/fatfs` with an
 `NS_LOOKUP` walk through its own system-root cap, which re-enters the
 namespace endpoint, before handing the file cap to procmgr's
@@ -498,7 +528,7 @@ fatfs driver via `worker_pool` (or, on the very first mount, from the
 boot module). Each create names its binary for procmgr's verification
 by its install path, `/system/services/fs/fatfs`, the boot module's name and the
 on-disk file's alike. Each driver's `argv[0]` is `fatfs:` and its mount path
-(`fatfs:/`, `fatfs:/data`), the name procmgr's `LIST_PROCESSES` reports
+(`fatfs:/`, `fatfs:/data/owners`), the name procmgr's `LIST_PROCESSES` reports
 for it. The root mount's driver is created with `CREATE_RESERVE`, a node
 of the system reserve, since every binary a reserve service's restart
 reads is read through it; every other mount's driver, a restarted one

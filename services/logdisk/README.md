@@ -46,7 +46,7 @@ Beyond the warnings of its start (a setting refused, the wall clock unread) and 
 logdisk logs nothing.
 
 svcmgr starts logdisk from `rootfs/system/config/svcmgr/services/logdisk.svc`, which seeds
-`logd.follow` and `timed` and grants `/log` alone, without `READ`
+`logd.follow` and `timed` and grants `/data/machine/log` alone, without `READ`
 ([`.svc` Service Definitions](../svcmgr/docs/service-definitions.md) § `seed`, § `namespace`).
 
 ---
@@ -54,11 +54,11 @@ svcmgr starts logdisk from `rootfs/system/config/svcmgr/services/logdisk.svc`, w
 ## Files
 
 logdisk writes in the root of the namespace its recipe grants, so the recipe alone chooses where
-the log is kept. The shipped recipe grants `/log`, a directory of the root partition the build
-creates empty, as it does crashd's `/crash`
+the log is kept. The shipped recipe grants `/data/machine/log`, a directory of the root partition
+the build creates empty, as it does crashd's `/data/machine/crash`
 ([docs/build-system.md](../../docs/build-system.md) § Build Output: the Sysroot). The root partition
-is the mount vfsd must have; `/data` is not used, since vfsd's mount of it falls through to the root
-partition when the data partition is absent, and svctest unmounts it.
+is the mount vfsd must have; `/data/owners` is not used, since the data partition may be absent or
+torn down, and svctest unmounts it.
 
 - The files are `1.log`, `2.log` and on, in decimal with no leading zero. A file of any other name
   is left alone. The suffix is read in any case. fatfs keeps a name with the case it was created

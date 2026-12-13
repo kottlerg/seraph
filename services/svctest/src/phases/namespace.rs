@@ -80,8 +80,9 @@ fn sandbox_child_main() -> !
     {
         std::process::exit(3);
     }
-    // The delivered root cap *is* the stat-only `/data` node (namespace_cap
-    // overrides system_root_cap), so `test.txt` is `/test.txt` from this root.
+    // The delivered root cap *is* the stat-only `/system/tests/data` node
+    // (namespace_cap overrides system_root_cap), so `test.txt` is `/test.txt`
+    // from this root.
     // A stat-only cap must deny the read with PermissionDenied.
     match std::fs::File::open("/test.txt")
     {
@@ -106,7 +107,7 @@ fn fixtures_child_main() -> !
     {
         std::process::exit(1);
     }
-    match std::fs::File::open("/data/test.txt")
+    match std::fs::File::open("/system/tests/data/test.txt")
     {
         Ok(_) => std::process::exit(2),
         Err(e)
@@ -488,14 +489,14 @@ pub fn ns_multi_component_phase(_: &Caps)
 
     multi_component_lookups(system_root_cap, ipc_buf);
 
-    // `/data/test.txt` resolves through the SERAPH_DATA partition vfsd
-    // auto-mounts at `/data`; the in-tree image carries the fixture there.
-    // The marker check is content-only.
-    let body = std::fs::read_to_string("/data/test.txt")
-        .expect("ns_multi_component: std::fs::read_to_string(/data/test.txt) failed");
+    // `/system/tests/data/test.txt` resolves on the root filesystem, which
+    // the in-tree image carries the fixture on. The marker check is
+    // content-only.
+    let body = std::fs::read_to_string("/system/tests/data/test.txt")
+        .expect("ns_multi_component: std::fs::read_to_string(/system/tests/data/test.txt) failed");
     assert!(
         body.contains("srv-test-marker"),
-        "ns_multi_component: marker missing from /data/test.txt body: {body:?}"
+        "ns_multi_component: marker missing from /system/tests/data/test.txt body: {body:?}"
     );
 }
 
@@ -672,11 +673,14 @@ pub fn ns_sandbox_phase(_: &Caps)
     let ipc_buf = std::os::seraph::current_ipc_buf();
 
     let stat_only = NamespaceRights::from_raw(rights::STAT).raw();
-    let attenuated = match ns_lookup(root, b"data", u64::from(stat_only), ipc_buf)
+    let tests =
+        crate::ipc_util::fs::walk_from_root(&[b"system", b"tests"], "/system/tests", ipc_buf);
+    let attenuated = match ns_lookup(tests, b"data", u64::from(stat_only), ipc_buf)
     {
         Ok((cap, _kind, _size)) => cap,
-        Err(code) => panic!("ns_sandbox: walk-attenuate /data failed: code={code}"),
+        Err(code) => panic!("ns_sandbox: walk-attenuate /system/tests/data failed: code={code}"),
     };
+    let _ = syscall::cap_delete(tests);
 
     let mut cmd = std::process::Command::new("/system/tests/svctest");
     cmd.arg("sandbox-child");
@@ -743,8 +747,8 @@ pub fn ns_fixtures_subtree_phase(_: &Caps)
         status.success(),
         "ns_fixtures_subtree: child exit status {status:?}; expected 0. \
          1 = /spawn-target open failed (cap not rooted at /system/tests/fixtures/programs), \
-         2 = /data/test.txt unexpectedly opened (cap not attenuated), \
-         3 = /data/test.txt failed with unexpected error kind, \
+         2 = /system/tests/data/test.txt unexpectedly opened (cap not attenuated), \
+         3 = /system/tests/data/test.txt failed with unexpected error kind, \
          4 = no system_root_cap delivered to child"
     );
 }
@@ -759,15 +763,15 @@ pub fn ns_startup_cwd_phase(_: &Caps)
 
     let ipc_buf = std::os::seraph::current_ipc_buf();
 
-    let (file_cap, kind, _size) = ns_lookup(cwd, b"test.txt", 0xFFFF, ipc_buf).expect(
-        "ns_startup_cwd: NS_LOOKUP test.txt from startup cwd cap failed — cwd cap \
-         does not address /data",
+    let (dir_cap, kind, _size) = ns_lookup(cwd, b"svctest", 0xFFFF, ipc_buf).expect(
+        "ns_startup_cwd: NS_LOOKUP svctest from startup cwd cap failed — cwd cap \
+         does not address /data/owners",
     );
     assert_eq!(
-        kind, 0,
-        "ns_startup_cwd: test.txt should be a file (kind=0), got {kind}",
+        kind, 1,
+        "ns_startup_cwd: svctest should be a directory (kind=1), got {kind}",
     );
-    let _ = syscall::cap_delete(file_cap);
+    let _ = syscall::cap_delete(dir_cap);
 }
 
 // There is no ns_fallthrough_attenuation_phase here: the in-tree boot has

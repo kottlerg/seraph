@@ -30,19 +30,19 @@ memmgr is not evicting for it is re-asked: resumed into memmgr again, which back
 again and evicts, and its repeat is held again to the same deadline.
 
 Before the decline, when the `CORE_DUMP` entry of its recipe's environment names the process,
-crashd writes an ELF core of it to `/crash` on the root filesystem, which host `gdb` reads, under
-a per-core and a directory byte budget; the recipe sets `CORE_DUMP=no`, so no core is written by
-default. The core's directory, names and contents are in [docs/core-format.md](docs/core-format.md).
-crashd writes no core of a process a dump waits on, which declares itself so to procmgr: vfsd, the
-FAT driver, the block driver, devmgr and the IOMMU driver, through which the core is written, and
-logd, which the dump's outcome line waits on. Its recipe grants it `/crash` alone, without the right
-to read a core back.
+crashd writes an ELF core of it to `/data/machine/crash` on the root filesystem, which host `gdb`
+reads, under a per-core and a directory byte budget; the recipe sets `CORE_DUMP=no`, so no core is
+written by default. The core's directory, names and contents are in
+[docs/core-format.md](docs/core-format.md). crashd writes no core of a process a dump waits on,
+which declares itself so to procmgr: vfsd, the FAT driver, the block driver, devmgr and the IOMMU
+driver, through which the core is written, and logd, which the dump's outcome line waits on. Its
+recipe grants it `/data/machine/crash` alone, without the right to read a core back.
 
 A holder of the seed-only `crashd.core` name asks crashd for a live core of a process by name,
 presenting its own memmgr account: crashd has procmgr snapshot the process on that account, so the
 process is held for the capture alone and the requester pays for the capture's pages, and writes
-the core from the snapshot to `/crash` as it writes a crash core. A process that declared itself
-on the core path gets none.
+the core from the snapshot to `/data/machine/crash` as it writes a crash core. A process that
+declared itself on the core path gets none.
 
 svcmgr starts crashd from `rootfs/system/config/svcmgr/services/crashd.svc`, which sets
 `debug_authority = yes`, `provides = crashd.core:grant`, which no shipped recipe seeds,
@@ -114,7 +114,7 @@ The `crashme` fixture faults on purpose in both kinds, on its main thread and on
 phases run it, and `cargo xtask run --crash-reports` checks the blocks in that boot's log
 ([docs/testing.md](../../docs/testing.md) § Crash reports). That boot stages a crashd recipe whose
 `CORE_DUMP` names crashme, and the `crashd_cores` phase checks the core each faulting mode leaves in
-`/crash`. The recipe sets a stall of 5000 ms, and the `crashd_oom_hold` phase has the
+`/data/machine/crash`. The recipe sets a stall of 5000 ms, and the `crashd_oom_hold` phase has the
 fixture write a page while memory is critical, once resumed after the hold and once declined when
 the stall passes. svctest's recipe seeds `crashd.core`, and the `crashd_live_core` phase asks for a
 live core of the fixture running and checks the fixture ran on unchanged and the core holds its

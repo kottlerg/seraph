@@ -62,8 +62,8 @@ waits. It asserts:
 - stdout contains `faulting (<mode>)`;
 - the exit is not a success;
 - the exit reason is in the fault range, `0x1000` up to but not including `0x2000`;
-- exactly one core ending `-crashme.core` is new in `/crash` since before the spawn; the phase
-  records its name for `crashd_cores`.
+- exactly one core ending `-crashme.core` is new in `/data/machine/crash` since before the spawn;
+  the phase records its name for `crashd_cores`.
 
 It then runs `registry-declare` and asserts that the exit is a success and stdout contains
 `registry-declare: PASS`.
@@ -101,8 +101,8 @@ returned ([runtime/ruststd/README.md](../../../runtime/ruststd/README.md) § Run
 For `crashme live`: the fixture prints `ready mark=0x<address>` (otherwise it panics); the
 `LIVE_CORE` reply is `SUCCESS`; after the phase writes `check` to the fixture's stdin, the
 fixture exits with a success and prints `live: PASS`, so it ran on unchanged; exactly one core is
-new in `/crash`, its name starting with the reply's sequence number and its length equal to the
-reply's byte count; and the core is an `ET_CORE` of this machine holding at least three
+new in `/data/machine/crash`, its name starting with the reply's sequence number and its length
+equal to the reply's byte count; and the core is an `ET_CORE` of this machine holding at least three
 `NT_PRSTATUS` notes, each of signal 0, each stack pointer inside a written `PT_LOAD`, the main
 thread's instruction pointer, in the binary's text, inside no `PT_LOAD` (so a debugger reads the
 text from the binary), and every 8-byte word of the 4096 marked bytes inside a written `PT_LOAD` and
@@ -111,13 +111,13 @@ equal to the mark word `0x4c49_5645_434f_5245`.
 For `crashme live-no-core`: the fixture prints `ready`; the `LIVE_CORE` reply is `NO_CORE` on an
 account that cannot fund a snapshot, an endpoint of the phase's own that refuses every call, and
 nothing called that account, so no snapshot was asked for; after the phase writes `exit` to its
-stdin the fixture exits with a success; and no core is new in `/crash`.
+stdin the fixture exits with a success; and no core is new in `/data/machine/crash`.
 
 For `crashme live` on an account that forwards the snapshot's first frame request and refuses each
 later one: the `LIVE_CORE` reply is `SNAPSHOT_REFUSED`; the account forwarded a call and refused
 one, so procmgr failed the capture after it took frames; svctest's charge after the reply equals its
 charge before the request, so the refused capture's frames went back to the account; the fixture
-then prints `live: PASS`; and no core is new in `/crash`.
+then prints `live: PASS`; and no core is new in `/data/machine/crash`.
 
 For `crashme live-declare`: the fixture prints `ready`; at the account's first call, the snapshot's
 first frame request, the account's thread writes `declare` to the fixture's stdin and reads its
@@ -126,7 +126,7 @@ crash service's check before the snapshot read no declaration, and its check aft
 this one: the `LIVE_CORE` reply is `NO_CORE`; the account forwarded calls and refused none, so the
 snapshot was taken; svctest's charge after the reply equals its charge before the request, so the
 crash service released the refused snapshot; after the phase writes `exit` the fixture exits with a
-success; and no core is new in `/crash`.
+success; and no core is new in `/data/machine/crash`.
 
 ### `crashd_oom_hold`
 
@@ -145,7 +145,8 @@ case's `oom-touch`) is killed and the phase panics.
   since an oomd stop that frees memory ends the hold it finds and the fixture's next write is held
   anew. It asserts that the filler was still running when the fixture died; that the fixture does
   not exit with a success, its exit reason is in the fault range, and it died at least the stall
-  after it was told to write; and that no core is new in `/crash`, since memory was still critical.
+  after it was told to write; and that no core is new in `/data/machine/crash`, since memory was
+  still critical.
 
 ---
 

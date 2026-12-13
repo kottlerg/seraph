@@ -1,0 +1,7 @@
+binary    = /system/tests/fixtures/service-modes
+argv      = service-modes crasher boot-fault
+restart   = on_failure
+critical  = no
+namespace = subtree:/data/machine/state/x:LOOKUP+STAT+READ+WRITE+MUTATE_DIR
+state     = yes
+provides  = crasher.boot

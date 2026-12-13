@@ -8,22 +8,23 @@
 //! root filesystem's driver.
 //!
 //! `cargo xtask test hotplug` boots the split-data layout with the data disk
-//! behind the root port, so vfsd mounts its data partition at `/data` at
-//! startup. The fixture finds the root mount's driver by its name
-//! (`fatfs:/`, `LIST_PROCESSES`), writes a file under `/data` and keeps it
+//! behind the root port, so vfsd mounts its data partition at `/data/owners`
+//! at startup. The fixture finds the root mount's driver by its name
+//! (`fatfs:/`, `LIST_PROCESSES`), writes a file under `/data/owners` and keeps it
 //! open, and logs [`REMOVE_MARKER`]. The host removes the disk while the
 //! mount's driver is idle: the fixture makes no call that reaches it, so
 //! only vfsd's watch on the block class can see the loss. The fixture checks
 //! that vfsd marks the disk removed (`MOUNT` answers `NO_MOUNT` where it
-//! answered `TABLE_FULL`, `/data` taken), that the mount is torn down
-//! (`/data` falls through to the root filesystem, which has no `data`
-//! entry), and that the open file fails with `StaleNetworkFileHandle`; logs
+//! answered `TABLE_FULL`, `/data/owners` taken), that the mount is torn down
+//! (its file is not found under `/data/owners`, which vfsd keeps as an empty
+//! directory, never served from the root filesystem), and that the open file
+//! fails with `StaleNetworkFileHandle`; logs
 //! [`READD_MARKER`]; and, once the host has added the disk again, mounts it
 //! through a fresh `MOUNT`, which vfsd answers `NO_MOUNT` until devmgr
 //! serves the disk and then finds it by querying devmgr first, and reads its
 //! file back. Before it adds the disk again, the host adds a copy of it,
 //! taken before the boot, behind its second port, at a location the storage
-//! statement does not name, and requires vfsd's line that `/data`'s named
+//! statement does not name, and requires vfsd's line that `/data/owners`'s named
 //! partition is seen there and not taken: meanwhile `MOUNT` answers
 //! `NO_MOUNT`, and a mount before the disk is back fails the case on the
 //! host. Once the disk is back at its location, `MOUNT` takes it beside the
@@ -33,7 +34,7 @@
 //! It then stops every thread of the root mount's driver through an attach
 //! with the debug authority it holds: a lookup at `/` that falls through
 //! to the stopped driver ends in an error within vfsd's bound, and a read
-//! under `/data` still answers. It logs its verdict and, on a pass, kills
+//! under `/data/owners` still answers. It logs its verdict and, on a pass, kills
 //! the root mount's driver: it points the main thread's instruction pointer
 //! at an unmapped address and starts the threads again. vfsd exits on the
 //! loss of its root, and svcmgr shuts the system down; the host checks both.
@@ -47,19 +48,20 @@ use crate::arch::current::{IP_OFFSET, REGS_SIZE};
 use crate::{FAIL_MARKER, PASS_MARKER};
 
 /// Logged once the fixture knows the root mount's driver and holds a file
-/// open under `/data`: the host removes the disk behind the port on seeing
-/// it. Kept in sync with `xtask/src/commands/test/hotplug.rs`.
-const REMOVE_MARKER: &str = "HOLDING a file open on /data; READY for the removal of its disk";
+/// open under `/data/owners`: the host removes the disk behind the port on
+/// seeing it. Kept in sync with `xtask/src/commands/test/hotplug.rs`.
+const REMOVE_MARKER: &str =
+    "HOLDING a file open on /data/owners; READY for the removal of its disk";
 
 /// Logged once vfsd marked the removed disk removed and tore its mount
 /// down: the host adds the disk again on seeing it. Kept in sync with
 /// `xtask/src/commands/test/hotplug.rs`.
-const READD_MARKER: &str = "TORN DOWN /data, its disk removed; READY for the re-added disk";
+const READD_MARKER: &str = "TORN DOWN /data/owners, its disk removed; READY for the re-added disk";
 
-/// Logged once the fixture mounted `/data` on the re-added disk, beside
-/// the copy of it the host added before it. Kept in sync with
+/// Logged once the fixture mounted `/data/owners` on the re-added disk,
+/// beside the copy of it the host added before it. Kept in sync with
 /// `xtask/src/commands/test/hotplug.rs`.
-const MOUNTED_MARKER: &str = "MOUNTED /data on the re-added disk beside the copy of it";
+const MOUNTED_MARKER: &str = "MOUNTED /data/owners on the re-added disk beside the copy of it";
 
 /// The process name vfsd gives the root mount's driver: `fatfs:` and the
 /// mount path.
@@ -69,10 +71,10 @@ const ROOT_DRIVER_NAME: &[u8] = b"fatfs:/";
 const ROLE_DATA: u64 = 1;
 
 /// Where the fixture mounts the data partition.
-const MOUNT_PATH: &[u8] = b"/data";
+const MOUNT_PATH: &[u8] = b"/data/owners";
 
 /// The file the fixture writes on the data disk and reads back.
-const FILE_PATH: &str = "/data/hotplug-check.txt";
+const FILE_PATH: &str = "/data/owners/hotplug-check.txt";
 
 /// What [`FILE_PATH`] holds.
 const FILE_BYTES: &[u8] = b"hotplug-check: written before the removal\n";
@@ -113,10 +115,10 @@ pub fn run(info: &std::os::seraph::StartupInfo, ipc_buf: *mut u64)
         Ok(stopped) =>
         {
             std::os::seraph::log!(
-                "{PASS_MARKER}: /data torn down at its disk's removal with its driver idle and \
+                "{PASS_MARKER}: /data/owners torn down at its disk's removal with its driver idle and \
                  its disk marked removed, its open file stale; mounted again on the re-added \
                  disk through MOUNT beside a copy of it at another location; \
-                 with the root driver stopped a lookup at / ended in {:?} after {} ms and /data \
+                 with the root driver stopped a lookup at / ended in {:?} after {} ms and /data/owners \
                  answered; killing the root driver",
                 stopped.fallthrough,
                 stopped.took.as_millis()
@@ -295,7 +297,7 @@ fn mount_data(mount: u64, ipc_buf: *mut u64) -> Result<u64, String>
     Ok(reply.label)
 }
 
-/// Mount the data partition at `/data` once devmgr serves the disk that
+/// Mount the data partition at `/data/owners` once devmgr serves the disk that
 /// holds it, `what`: `NO_MOUNT` until then, within [`DISK_WAIT`]. Each
 /// `MOUNT` has vfsd query devmgr for the disks served since its last query
 /// before it looks the role up.
@@ -311,21 +313,29 @@ fn mount_when_served(mount: u64, ipc_buf: *mut u64, what: &str) -> Result<(), St
             vfsd_errors::NO_MOUNT =>
             {
                 return Err(format!(
-                    "MOUNT at /data found no data partition within {DISK_WAIT:?} of waiting for \
+                    "MOUNT at /data/owners found no data partition within {DISK_WAIT:?} of waiting for \
                      {what}"
                 ));
             }
-            label => return Err(format!("MOUNT at /data on {what} answered {label:#x}")),
+            label =>
+            {
+                return Err(format!(
+                    "MOUNT at /data/owners on {what} answered {label:#x}"
+                ));
+            }
         }
     }
 }
 
 /// Wait for vfsd to mark the removed disk removed and tear its mount down:
-/// `MOUNT` at `/data` answers `TABLE_FULL` while the mount stands on a
+/// `MOUNT` at `/data/owners` answers `TABLE_FULL` while the mount stands on a
 /// disk vfsd holds as present, and `NO_MOUNT` once vfsd holds the disk
-/// removed, with no other disk holding the partition; then `/data` falls
-/// through to the root filesystem, which has no `data` entry. Neither
-/// reaches the mount's driver.
+/// removed, with no other disk holding the partition, which reaches no
+/// driver; then, once the mount is torn down, [`FILE_PATH`] is not found and
+/// `/data/owners` is still a directory: vfsd keeps it as an empty directory
+/// and never serves it from the root filesystem (docs/storage.md § GPT
+/// Role-GUID Discovery). A lookup of the file before the teardown reaches
+/// the mount's driver, after vfsd has seen the disk's loss.
 fn await_removed(mount: u64, ipc_buf: *mut u64) -> Result<(), String>
 {
     let start = Instant::now();
@@ -347,16 +357,14 @@ fn await_removed(mount: u64, ipc_buf: *mut u64) -> Result<(), String>
         match mount_data(mount, ipc_buf)?
         {
             vfsd_errors::NO_MOUNT => break,
-            vfsd_errors::TABLE_FULL => in_time().map_err(|e| {
-                format!(
-                    "{e}: MOUNT at /data \
-                                                                  answers TABLE_FULL"
-                )
-            })?,
+            vfsd_errors::TABLE_FULL =>
+            {
+                in_time().map_err(|e| format!("{e}: MOUNT at /data/owners answers TABLE_FULL"))?;
+            }
             label =>
             {
                 return Err(format!(
-                    "MOUNT at /data after the removal answered {label:#x}, not TABLE_FULL or \
+                    "MOUNT at /data/owners after the removal answered {label:#x}, not TABLE_FULL or \
                      NO_MOUNT"
                 ));
             }
@@ -364,11 +372,18 @@ fn await_removed(mount: u64, ipc_buf: *mut u64) -> Result<(), String>
     }
     loop
     {
-        match std::fs::metadata("/data")
+        match std::fs::metadata(FILE_PATH)
         {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            _ => in_time().map_err(|e| format!("{e}: /data still resolves"))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            _ => in_time().map_err(|e| format!("{e}: {FILE_PATH} still resolves"))?,
         }
+    }
+    match std::fs::metadata("/data/owners")
+    {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        other => Err(format!(
+            "/data/owners after the teardown gave {other:?}, not the empty directory vfsd keeps"
+        )),
     }
 }
 

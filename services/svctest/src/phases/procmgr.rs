@@ -1001,9 +1001,9 @@ pub fn command_cwd_inherit_phase(_: &Caps)
 
     let mut child = Command::new("/system/tests/svctest")
         .arg("cwd-child")
-        .current_dir("/data")
+        .current_dir("/system/tests/data")
         .spawn()
-        .expect("Command::cwd(/data) must spawn cleanly");
+        .expect("Command::cwd(/system/tests/data) must spawn cleanly");
     let status = child.wait().expect("wait on cwd-inherit child failed");
     let code = status.code().unwrap_or(-1);
     assert_eq!(
@@ -1035,7 +1035,7 @@ pub fn command_invalid_elf_loop_phase(_: &Caps)
 
     for i in 0..16
     {
-        let err = Command::new("/data/test.txt")
+        let err = Command::new("/system/tests/data/test.txt")
             .spawn()
             .expect_err("spawning a non-ELF path must fail");
         let _ = i;
@@ -1284,7 +1284,8 @@ pub fn stdio_file_unsupported_phase(_: &Caps)
     use std::io::ErrorKind;
     use std::process::{Command, Stdio};
 
-    let file = File::open("/data/test.txt").expect("open /data/test.txt for stdio probe");
+    let file = File::open("/system/tests/data/test.txt")
+        .expect("open /system/tests/data/test.txt for stdio probe");
     let err = Command::new("/system/tests/fixtures/programs/spawn-target")
         .stdout(Stdio::from(file))
         .spawn()

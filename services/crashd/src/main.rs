@@ -11,7 +11,7 @@
 //! unresolvable page faults to. For each fault it attaches to the process
 //! (procmgr's `ATTACH_PROCESS`), reads what it can of the faulting thread,
 //! logs the report block (services/crashd/docs/block-format.md), writes a
-//! core of it to `/crash` when its `CORE_DUMP` setting names the process
+//! core of it to `/data/machine/crash` when its `CORE_DUMP` setting names the process
 //! (services/crashd/docs/core-format.md), and declines the fault with the
 //! report's id as the reason.
 //!
@@ -673,7 +673,7 @@ fn log_core(id: u64, outcome: &dump::Outcome)
         {
             // log-lint: allow(hex-prefix) the id in its crash block's form (block-format.md)
             std::os::seraph::log!(
-                notice: "core id={id:016x} written /crash/{name} size={}",
+                notice: "core id={id:016x} written /data/machine/crash/{name} size={}",
                 byte_size::ByteSize(*bytes)
             );
         }

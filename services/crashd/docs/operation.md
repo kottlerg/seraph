@@ -302,7 +302,7 @@ dump's outcome, carrying the block's `id`, a written core at notice and one not 
 warning:
 
 ```
-core id=<id> written /crash/<name> size=<size>
+core id=<id> written /data/machine/crash/<name> size=<size>
 core id=<id> not written: <reason>
 ```
 
@@ -372,7 +372,7 @@ the next core, and a request that passed its bound `TIMED_OUT`
 of the outcome:
 
 ```
-live core of <name> badge=<badge> written /crash/<file> size=<size>[, incomplete]
+live core of <name> badge=<badge> written /data/machine/crash/<file> size=<size>[, incomplete]
 live core of <name> not written: <reason>
 ```
 

@@ -35,6 +35,15 @@
 //! `fallthrough_cap` is the root mount cap captured when
 //! `MOUNT path="/"` succeeds.
 //!
+//! A *sealed* node ([`VfsdRootBackend::seal`]; vfsd seals `/data/owners`)
+//! never reaches the root filesystem, whatever its mount's state: it is
+//! visible for the life of the tree, so its name never falls through, and with
+//! no mount crossed on it it is an empty synthetic directory; it never holds a
+//! fall-through cap; and no relay to a fall-through directory carries a name a
+//! FAT driver could resolve to it or to a node above it
+//! ([`VfsdRootBackend::relay_refused`]). A skipped mount, a mount being
+//! removed or restarted, and a torn-down mount leave it in that one state.
+//!
 //! Every mount, the root mount included, keeps its [`Mount`] record on
 //! the node it is mounted on, with its state. A mount below `/` is
 //! removed in two steps: [`VfsdRootBackend::begin_unmount`] stops every
@@ -204,10 +213,16 @@ struct TreeNode
     /// The mount on this node, if any, with its state.
     slot: Slot,
     /// Mounts in [`Slot::Mounted`] or [`Slot::Restarting`] state in this
-    /// node's subtree, the node itself included. A node other than the root
-    /// is visible (lookups, listings, and shadowing see it) exactly when this
-    /// is non-zero.
+    /// node's subtree, the node itself included, and one for each sealed node
+    /// there. A node other than the root is visible (lookups, listings, and
+    /// shadowing see it) exactly when this is non-zero.
     live: u32,
+    /// Whether the node is sealed ([`VfsdRootBackend::seal`]).
+    sealed: bool,
+    /// Sealed nodes in this node's subtree, the node itself included: a node
+    /// with a non-zero count is a sealed node or one above it, which no relay
+    /// may name ([`VfsdRootBackend::relay_refused`]).
+    seals: u32,
     /// Badged SEND on the root mount's namespace endpoint addressing
     /// the directory at the path corresponding to this node, used to
     /// forward unmatched `NS_LOOKUP` requests so root-fs entries
@@ -310,6 +325,8 @@ impl VfsdRootBackend
                 next_sibling: NONE,
                 slot: Slot::Empty,
                 live: 0,
+                sealed: false,
+                seals: 0,
                 fallthrough_cap: 0,
             },
             nodes: Vec::new(),
@@ -332,7 +349,9 @@ impl VfsdRootBackend
     /// fs (the fall-through forwarder pre-composes the caller's rights).
     ///
     /// Returns `Some(InstallResult)` listing the intermediates this
-    /// install made visible that need a fall-through cap; the caller is
+    /// install made visible that need a fall-through cap, or, for the root
+    /// mount, every node that needs one (one a seal, or an install before the
+    /// root mount, made visible); the caller is
     /// expected to compute
     /// and store each one's `fallthrough_cap` via
     /// [`Self::set_fallthrough_cap`].
@@ -350,6 +369,19 @@ impl VfsdRootBackend
         let component_count = path_components(path).count();
         if component_count == 0
         {
+            // Nodes made visible before the root mount have no fall-through
+            // yet; pool order is root first, since a walk creates a parent
+            // before its child.
+            let waiting = || {
+                (1..=self.nodes.len())
+                    .filter_map(|i| u32::try_from(i).ok())
+                    .filter(|&idx| self.needs_fallthrough(idx))
+            };
+            let mut new_intermediates = Vec::new();
+            new_intermediates
+                .try_reserve_exact(waiting().count())
+                .ok()?;
+            new_intermediates.extend(waiting());
             self.root.fallthrough_cap = mount.cap;
             self.root.slot = Slot::Mounted {
                 mount,
@@ -357,9 +389,7 @@ impl VfsdRootBackend
             };
             self.root.live = self.root.live.saturating_add(1);
             self.mounts = self.mounts.saturating_add(1);
-            return Some(InstallResult {
-                new_intermediates: Vec::new(),
-            });
+            return Some(InstallResult { new_intermediates });
         }
 
         // The components past the last existing node are the new ones.
@@ -403,6 +433,8 @@ impl VfsdRootBackend
                     next_sibling: parent_first_child,
                     slot: Slot::Empty,
                     live: 0,
+                    sealed: false,
+                    seals: 0,
                     fallthrough_cap: 0,
                 });
                 self.node_mut(current)?.first_child = new_idx;
@@ -433,9 +465,9 @@ impl VfsdRootBackend
     }
 
     /// Whether the node at `idx` is a synthetic intermediate without a
-    /// fall-through cap: a node other than the root, holding no mount
-    /// lookups cross and none restarting, with a mount below it, and no
-    /// `fallthrough_cap`.
+    /// fall-through cap: a node other than the root, not sealed, holding no
+    /// mount lookups cross and none restarting, with a mount or a sealed node
+    /// below it, and no `fallthrough_cap`.
     /// An install lists such a node when it makes it visible; a node
     /// whose own mount [`Self::begin_unmount`] stopped while a mount
     /// below it stays becomes one when it had no fall-through cap before.
@@ -443,9 +475,131 @@ impl VfsdRootBackend
     pub fn needs_fallthrough(&self, idx: u32) -> bool
     {
         idx != 0
-            && self
-                .node(idx)
-                .is_some_and(|n| n.live != 0 && !n.holds_live_mount() && n.fallthrough_cap == 0)
+            && self.node(idx).is_some_and(|n| {
+                n.live != 0 && !n.sealed && !n.holds_live_mount() && n.fallthrough_cap == 0
+            })
+    }
+
+    /// Seal the node `path` names, creating it and the nodes above it as
+    /// synthetic intermediates when they do not exist: from now on it is
+    /// visible whatever its mount's state, never holds a fall-through cap,
+    /// and no relay may name it or a node above it
+    /// ([`Self::relay_refused`]). A mount may still be installed on it, and
+    /// lookups cross that mount while it is mounted. A seal is never undone.
+    ///
+    /// Returns `true` when the node is sealed, already or now; `false`,
+    /// leaving the tree unchanged, for the root, a component that fails
+    /// [`validate_name`], or a pool that cannot hold the new nodes.
+    pub fn seal(&mut self, path: &[u8]) -> bool
+    {
+        self.try_seal(path).is_some()
+    }
+
+    /// [`Self::seal`], `None` on a refusal.
+    fn try_seal(&mut self, path: &[u8]) -> Option<()>
+    {
+        // Validate the whole path, and allocate every node and name the
+        // walk creates, before mutating anything.
+        let mut existing = Some(0u32);
+        let mut new_nodes = 0usize;
+        let mut components = 0usize;
+        for component in path_components(path)
+        {
+            validate_name(component).ok()?;
+            components = components.saturating_add(1);
+            existing = existing.and_then(|idx| self.find_child(idx, component));
+            if existing.is_none()
+            {
+                new_nodes = new_nodes.saturating_add(1);
+            }
+        }
+        if components == 0
+        {
+            return None;
+        }
+        if let Some(idx) = existing
+            && self.node(idx)?.sealed
+        {
+            return Some(());
+        }
+        let total = self.nodes.len().checked_add(new_nodes.saturating_add(1))?;
+        if total > NONE as usize
+        {
+            return None;
+        }
+        let mut names: Vec<Vec<u8>> = Vec::new();
+        names.try_reserve_exact(new_nodes).ok()?;
+        for component in path_components(path).skip(components.saturating_sub(new_nodes))
+        {
+            let mut name = Vec::new();
+            name.try_reserve_exact(component.len()).ok()?;
+            name.extend_from_slice(component);
+            names.push(name);
+        }
+        self.nodes.try_reserve(new_nodes).ok()?;
+
+        // Nothing below allocates: every push lands in reserved capacity.
+        let mut names = names.into_iter();
+        let mut current = 0u32;
+        for component in path_components(path)
+        {
+            current = if let Some(child) = self.find_child(current, component)
+            {
+                child
+            }
+            else
+            {
+                let name = names.next()?;
+                let new_idx = self.next_index()?;
+                let parent_first_child = self.node(current)?.first_child;
+                self.nodes.push(TreeNode {
+                    name,
+                    parent: current,
+                    first_child: NONE,
+                    next_sibling: parent_first_child,
+                    slot: Slot::Empty,
+                    live: 0,
+                    sealed: false,
+                    seals: 0,
+                    fallthrough_cap: 0,
+                });
+                self.node_mut(current)?.first_child = new_idx;
+                new_idx
+            };
+        }
+        self.node_mut(current)?.sealed = true;
+        self.adjust_live(current, u32::saturating_add);
+        let mut cur = current;
+        while let Some(node) = self.node_mut(cur)
+        {
+            node.seals = node.seals.saturating_add(1);
+            cur = node.parent;
+        }
+        Some(())
+    }
+
+    /// Whether a path the dispatcher would relay from the node at `idx` to
+    /// its fall-through directory, `first` its first component, is refused:
+    /// a FAT driver could resolve `first` to a child that is sealed or lies
+    /// above a sealed node ([`fat_may_name`]). The root filesystem would
+    /// otherwise serve its own directory of that name, or hand out a cap on
+    /// one above it, under which it serves the sealed path itself. Only the
+    /// first component matters: the rest is resolved inside the root
+    /// filesystem's directory `first` names, which a refused `first`
+    /// never reaches. The readdir merge shadows the same names.
+    #[must_use]
+    pub fn relay_refused(&self, idx: u32, first: &[u8]) -> bool
+    {
+        let mut cur = self.node(idx).map_or(NONE, |n| n.first_child);
+        while let Some(n) = self.node(cur)
+        {
+            if n.seals != 0 && fat_may_name(first, &n.name)
+            {
+                return true;
+            }
+            cur = n.next_sibling;
+        }
+        false
     }
 
     /// The pool index of the existing node `path` names (`0` for `/`),
@@ -896,6 +1050,42 @@ impl VfsdRootBackend
 fn path_components(path: &[u8]) -> impl Iterator<Item = &[u8]>
 {
     path.split(|&b| b == b'/').filter(|c| !c.is_empty())
+}
+
+/// Whether a FAT driver may resolve the path component `component` to an
+/// entry named `name`, read conservatively: `component` without its
+/// trailing dots and spaces equals `name` ignoring ASCII case, as a long
+/// name or as the 8.3 short name it spells match
+/// (`services/fs/fat/fat-parse`, `LfnAccum::matches` and `name_matches`);
+/// or it has the form of a numbered short-name alias, `<base>~<digit>...`,
+/// whose `<base>` begins `name` ignoring ASCII case, which a FAT writer
+/// may have given the entry. A component the driver would resolve to
+/// another entry may also pass: [`VfsdRootBackend::relay_refused`] refuses
+/// it, a refusal that costs only a case or alias variant of a synthetic name.
+#[must_use]
+pub fn fat_may_name(component: &[u8], name: &[u8]) -> bool
+{
+    let trimmed = component
+        .iter()
+        .rposition(|&b| b != b'.' && b != b' ')
+        .and_then(|last| component.get(..=last))
+        .unwrap_or_default();
+    if !trimmed.is_empty() && trimmed.eq_ignore_ascii_case(name)
+    {
+        return true;
+    }
+    let Some(tilde) = trimmed.iter().rposition(|&b| b == b'~')
+    else
+    {
+        return false;
+    };
+    let (base, rest) = trimmed.split_at(tilde);
+    let numbered = rest.get(1).is_some_and(u8::is_ascii_digit);
+    numbered
+        && !base.is_empty()
+        && name
+            .get(..base.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(base))
 }
 
 impl NamespaceBackend for VfsdRootBackend
@@ -1861,5 +2051,156 @@ mod tests
         assert_eq!(b.abandon_restart(a), Some(mount(CAP)));
         assert!(b.needs_fallthrough(a));
         assert!(b.has_local_child(0, b"a"));
+    }
+
+    /// The path vfsd seals in these tests, as it seals `/data/owners`.
+    const SEALED: &[u8] = b"/data/owners";
+
+    /// A tree with the root mounted at `CAP`, `SEALED` sealed before it,
+    /// and `/data` given the fall-through cap `CAP + 50` the root install
+    /// asked for; returns the sealed node and its parent.
+    fn sealed_tree(b: &mut VfsdRootBackend) -> (u32, u32)
+    {
+        assert!(b.seal(SEALED));
+        let installed = b.install(b"/", mount(CAP)).expect("root mount");
+        let data = b.find(b"/data").expect("the seal made /data");
+        assert_eq!(installed.as_slice(), &[data]);
+        assert!(b.set_fallthrough_cap(data, CAP + 50));
+        (b.find(SEALED).expect("sealed node"), data)
+    }
+
+    /// The one state of a sealed node no mount is crossed on: a visible,
+    /// empty synthetic directory, with no fall-through, that a walk under it
+    /// stays in (so no name under it reaches the root filesystem) and that no
+    /// relay from its parent may name in any FAT spelling.
+    fn assert_sealed_and_empty(b: &mut VfsdRootBackend, sealed: u32, parent: u32)
+    {
+        let node = NodeId::from_raw_truncated(u64::from(sealed));
+        let view = b.lookup(NodeId::from_raw_truncated(u64::from(parent)), b"owners");
+        assert_eq!(view.map(|v| v.target), Ok(EntryTarget::Local(node)));
+        assert!(b.has_local_child(parent, b"owners"));
+        assert_eq!(b.fallthrough_of(sealed), 0);
+        assert!(!b.needs_fallthrough(sealed));
+        assert!(!b.set_fallthrough_cap(sealed, CAP + 60));
+        assert!(b.continues_walk(node), "a walk under the seal is forwarded");
+        assert_eq!(b.lookup(node, b"x").err(), Some(NsError::NotFound));
+        assert_eq!(b.readdir_entry(node, 0), Ok(None));
+        for spelling in [
+            &b"OWNERS"[..],
+            b"Owners",
+            b"owners.",
+            b"OWNERS. ",
+            b"OWNERS~1",
+            b"owner~2",
+        ]
+        {
+            assert!(b.relay_refused(parent, spelling), "{spelling:?} relayed");
+        }
+        // The parent stays visible, with its fall-through for other names.
+        assert!(b.has_local_child(0, b"data"));
+        assert!(!b.relay_refused(parent, b"machine"));
+    }
+
+    // Defect caught: `/data/owners` falling through to the root
+    // filesystem's directory of that name when its mount was skipped at boot.
+    #[test]
+    fn a_sealed_node_never_mounted_is_an_empty_directory_that_never_falls_through()
+    {
+        let mut b = VfsdRootBackend::new();
+        let (sealed, data) = sealed_tree(&mut b);
+        assert_sealed_and_empty(&mut b, sealed, data);
+    }
+
+    // Defect caught: a torn-down `/data/owners` (an unmount, a spent restart
+    // budget, a lost disk) falling through, or reaching another state than a
+    // skipped mount leaves.
+    #[test]
+    fn a_sealed_node_whose_mount_is_torn_down_is_in_the_never_mounted_state()
+    {
+        let mut b = VfsdRootBackend::new();
+        let (sealed, data) = sealed_tree(&mut b);
+        let installed = b
+            .install(SEALED, mount(CAP + 1))
+            .expect("mount on the seal");
+        assert_eq!(installed.as_slice(), &[] as &[u32]);
+        let node = NodeId::from_raw_truncated(u64::from(sealed));
+        let view = b.lookup(NodeId::from_raw_truncated(u64::from(data)), b"owners");
+        assert_eq!(
+            view.map(|v| v.target),
+            Ok(EntryTarget::External {
+                endpoint: CAP + 1,
+                node: NodeId::ROOT
+            })
+        );
+        // Being removed: not crossed, still sealed and empty.
+        assert_eq!(b.begin_unmount(sealed), Ok(mount(CAP + 1)));
+        assert_sealed_and_empty(&mut b, sealed, data);
+        assert_eq!(b.remove_mount(sealed), Some(mount(CAP + 1)));
+        assert_sealed_and_empty(&mut b, sealed, data);
+        // A restart abandoned after a spent budget is a removal too.
+        assert!(b.install(SEALED, mount(CAP + 2)).is_some());
+        assert_eq!(b.begin_restart(sealed, 1), Ok(mount(CAP + 2)));
+        assert_eq!(b.lookup(node, b"x").err(), Some(NsError::NotFound));
+        assert_eq!(
+            b.lookup(NodeId::from_raw_truncated(u64::from(data)), b"owners")
+                .err(),
+            Some(NsError::IoError)
+        );
+        assert_eq!(b.abandon_restart(sealed), Some(mount(CAP + 2)));
+        assert_eq!(b.remove_mount(sealed), Some(mount(CAP + 2)));
+        assert_sealed_and_empty(&mut b, sealed, data);
+    }
+
+    // Defect caught: a relay from the root naming `/data` in another case,
+    // which would hand out a root-fs cap on `data/` under which the root
+    // filesystem serves `owners/` itself.
+    #[test]
+    fn no_relay_from_the_root_names_a_node_above_the_seal()
+    {
+        let mut b = VfsdRootBackend::new();
+        let _ = sealed_tree(&mut b);
+        for spelling in [&b"DATA"[..], b"Data", b"data.", b"DATA~1"]
+        {
+            assert!(b.relay_refused(0, spelling), "{spelling:?} relayed");
+        }
+        for other in [&b"system"[..], b"dat", b"datum", b"~1", b"x~a"]
+        {
+            assert!(!b.relay_refused(0, other), "{other:?} refused");
+        }
+    }
+
+    #[test]
+    fn a_seal_is_kept_once_and_refuses_the_root_and_a_bad_name()
+    {
+        let mut b = VfsdRootBackend::new();
+        assert!(!b.seal(b"/"));
+        assert!(!b.seal(b"/a/."));
+        assert!(b.find(b"/a").is_none(), "a refused seal changed the tree");
+        assert!(b.seal(SEALED));
+        assert!(b.seal(SEALED));
+        let data = b.find(b"/data").expect("the seal made /data");
+        let sealed = b.find(SEALED).expect("sealed node");
+        // One seal counted once: a mount and its removal leave it visible.
+        assert!(b.install(SEALED, mount(CAP)).is_some());
+        assert_eq!(b.begin_unmount(sealed), Ok(mount(CAP)));
+        assert!(b.has_local_child(data, b"owners"));
+        assert!(b.has_local_child(0, b"data"));
+    }
+
+    #[test]
+    fn fat_may_name_reads_case_trailing_dots_and_numbered_aliases()
+    {
+        assert!(fat_may_name(b"owners", b"owners"));
+        assert!(fat_may_name(b"OwNeRs", b"owners"));
+        assert!(fat_may_name(b"owners.. .", b"owners"));
+        assert!(fat_may_name(b"OWNERS~1", b"owners"));
+        assert!(fat_may_name(b"OWN~12", b"owners"));
+        assert!(!fat_may_name(b"owner", b"owners"));
+        assert!(!fat_may_name(b" owners", b"owners"));
+        assert!(!fat_may_name(b"...", b"owners"));
+        assert!(!fat_may_name(b"", b"owners"));
+        assert!(!fat_may_name(b"~1", b"owners"));
+        assert!(!fat_may_name(b"own~", b"owners"));
+        assert!(!fat_may_name(b"ox~1", b"owners"));
     }
 }

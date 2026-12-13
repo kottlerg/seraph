@@ -32,7 +32,7 @@ const _: () = core::assert!(LIVE_CORE_AUTHORITY & crate::VERB_BIT_MASK != 0);
 ///
 /// Replies [`crate::crashd_errors::SUCCESS`] with `data[0]` the process
 /// badge, `data[1]` the core's sequence number (its file is
-/// `<seq>-<label>.core` in crashd's core directory, `/crash`), `data[2]` the
+/// `<seq>-<label>.core` in crashd's core directory, `/data/machine/crash`), `data[2]` the
 /// core's bytes, and `data[3]` [`LIVE_CORE_COMPLETE`] when the snapshot
 /// holds every page it listed, else `0`. The refusals are
 /// [`crate::crashd_errors`]'s; on every one crashd has released the

@@ -191,25 +191,33 @@ fn read_partition<T>(
 
 /// Check that every file of the root and data partitions of `volumes` is one an
 /// image of the kind `image` holds, by its install path (its path on the root
-/// partition, or `/data` and its path on the data partition), as the layer
-/// record places it ([`layers::installed`]).
+/// partition, or `/data/owners` and its path on the data partition), as the layer
+/// record places it ([`layers::installed`]), and that the root partition holds
+/// the owners' tree only as the decoy of a kind that carries one
+/// ([`disk::root_carries_decoy`]).
 ///
 /// # Errors
-/// Naming every file the kind does not hold, and every one no install row
-/// places.
+/// Naming every file the kind does not hold, every one no install row
+/// places, and every file of the owners' tree on the root partition of a kind
+/// that carries no decoy.
 fn check_contents(volumes: &Volumes, image: Image) -> Result<()>
 {
     let files = volumes
         .root
         .iter()
         .map(|(path, bytes)| (path.trim_start_matches('/').to_owned(), bytes))
-        .chain(
-            volumes
-                .data
-                .iter()
-                .map(|(path, bytes)| (format!("data/{}", path.trim_start_matches('/')), bytes)),
-        );
-    let mut faults = Vec::new();
+        .chain(volumes.data.iter().map(|(path, bytes)| {
+            (
+                format!("data/owners/{}", path.trim_start_matches('/')),
+                bytes,
+            )
+        }));
+    let mut faults: Vec<String> = volumes
+        .root
+        .keys()
+        .filter(|path| path.starts_with("/data/owners/") && !disk::root_carries_decoy(image))
+        .map(|path| format!("{path}, owners' storage on the root partition"))
+        .collect();
     for (install, bytes) in files
     {
         match layers::installed(&install, || Ok(bytes.clone()))
@@ -758,7 +766,7 @@ mod tests
         );
         let error = format!("{:#}", contents(&image, Image::Kernel).unwrap_err());
         assert!(
-            error.contains("/system/services/vfsd") && error.contains("/data/notes/a.txt"),
+            error.contains("/system/services/vfsd") && error.contains("/data/owners/notes/a.txt"),
             "{error}"
         );
 
@@ -783,6 +791,35 @@ mod tests
         pack(&image, &esp, &root, &data);
         let error = format!("{:#}", contents(&image, Image::Harness).unwrap_err());
         assert!(error.contains("stray/file: no install row"), "{error}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Defect caught: the owners' tree on the root partition of the default
+    // image, which carries no decoy, passing the check, or the decoy of an
+    // image that holds test features refused.
+    #[test]
+    fn the_owners_tree_on_the_root_partition_is_only_a_decoy()
+    {
+        let dir = scratch("decoy");
+        let (esp, root, image) = fixture(&dir);
+        let data = dir.join("data");
+        for test_feature in ["system/tests/ktest", "system/config/bundle/ktest.list"]
+        {
+            fs::remove_file(root.join(test_feature)).unwrap();
+        }
+        put(&root, "data/machine/log/seraph.log", b"log");
+        pack(&image, &esp, &root, &data);
+        contents(&image, Image::Default).unwrap();
+
+        put(&root, "data/owners/notes/a.txt", b"data");
+        pack(&image, &esp, &root, &data);
+        contents(&image, Image::Harness).unwrap();
+        contents(&image, Image::Services).unwrap();
+        let error = format!("{:#}", contents(&image, Image::Default).unwrap_err());
+        assert!(
+            error.contains("/data/owners/notes/a.txt, owners' storage on the root partition"),
+            "{error}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

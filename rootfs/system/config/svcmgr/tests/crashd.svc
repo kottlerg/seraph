@@ -4,7 +4,7 @@
 # `cargo xtask mkdisk --svctest <set>` stages it over
 # /system/config/svcmgr/services/crashd.svc for every set but crash-endpoint, so
 # svctest's crashd phases find a core of each faulting mode of the crashme
-# fixture in /crash (services/fixtures/crashme/README.md). See
+# fixture in /data/machine/crash (services/fixtures/crashme/README.md). See
 # docs/testing.md § Gating.
 #
 # The same recipe as services/crashd.svc but for its `env` line:
@@ -25,6 +25,6 @@ critical        = no
 provides        = crashd.core:grant
 seed            = logd.flush
 env             = CORE_DUMP=crashme CRASHD_OOM_STALL_MS=5000
-namespace       = subtree:/crash:LOOKUP+READDIR+STAT+WRITE+MUTATE_DIR
+namespace       = subtree:/data/machine/crash:LOOKUP+READDIR+STAT+WRITE+MUTATE_DIR
 debug_authority = yes
 reserve         = yes

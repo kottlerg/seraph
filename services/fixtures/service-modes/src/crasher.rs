@@ -10,8 +10,10 @@
 //! restart surfaces and faults its main thread; `worker-fault` serves `ipc::restart_probe_labels`
 //! and, on request, faults a worker thread; `boot-fault` faults its main
 //! thread before its bootstrap request when it finds a token file, and is
-//! `worker-fault` otherwise. Gating, the surface checks, the fail rules, and
-//! the capability slots are defined in
+//! `worker-fault` otherwise. With `state` after the role, a serving instance
+//! of `worker-fault` or `boot-fault` writes its nonce to its namespace's
+//! `/instance`, its recipe's state directory. Gating, the surface checks, the
+//! fail rules, and the capability slots are defined in
 //! `services/fixtures/service-modes/README.md#crasher`.
 
 use std::os::seraph::startup_info;
@@ -38,7 +40,15 @@ pub fn main()
         {
             take_boot_fault_token();
         }
-        worker_fault_role(info.creator_endpoint, ipc_buf);
+        let record = if std::env::args().nth(3).as_deref() == Some("state")
+        {
+            NonceRecord::InStateDir
+        }
+        else
+        {
+            NonceRecord::Unrecorded
+        };
+        worker_fault_role(info.creator_endpoint, ipc_buf, record);
     }
 
     // Assert the recipe surfaces are present on THIS spawn — first launch
@@ -81,9 +91,10 @@ fn fault_main() -> !
     unsafe { core::hint::unreachable_unchecked() }
 }
 
-/// The `boot-fault` role's token, in its namespace (`/data/crasher-boot` in
-/// its recipe, `rootfs/system/config/svcmgr/tests/crasher-boot.svc`). The data
-/// partition ships it (`rootfs/data/crasher-boot/die-early`), and svctest's
+/// The `boot-fault` role's token, in its namespace, the recipe's state
+/// directory `/data/machine/state/crasher-boot`
+/// (`rootfs/system/config/svcmgr/tests/crasher-boot.svc`). The root partition
+/// ships it (`rootfs/data/machine/state/crasher-boot/die-early`), and svctest's
 /// `svcmgr_boot_death` phase writes it again.
 const BOOT_FAULT_TOKEN: &str = "/die-early";
 
@@ -231,11 +242,26 @@ fn probe_svcmgr(svcmgr_cap: u64, ipc_buffer: *mut u8)
     }
 }
 
+/// Where a serving instance run with `state` writes its nonce, in its
+/// namespace, the recipe's state directory (`state = yes`).
+const INSTANCE_FILE: &str = "/instance";
+
+/// Whether a serving instance records its nonce in its state directory.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NonceRecord
+{
+    /// Run without `state`: nothing is written.
+    Unrecorded,
+    /// Run with `state`: the nonce goes to [`INSTANCE_FILE`].
+    InStateDir,
+}
+
 /// The `worker-fault` role: take the provided name's service endpoint from
-/// bootstrap slot 0, draw this instance's nonce, and serve
+/// bootstrap slot 0, draw this instance's nonce, write it to
+/// [`INSTANCE_FILE`] and read it back when `record` says so, and serve
 /// `restart_probe_labels` until a `PROBE_FAULT_WORKER` request, after which a
 /// worker thread faults while the main thread parks.
-fn worker_fault_role(creator_ep: u64, ipc_buf: *mut u64) -> !
+fn worker_fault_role(creator_ep: u64, ipc_buf: *mut u64, record: NonceRecord) -> !
 {
     let service_ep = if creator_ep == 0
     {
@@ -251,6 +277,10 @@ fn worker_fault_role(creator_ep: u64, ipc_buf: *mut u64) -> !
     {
         std::os::seraph::log!("FATAL: worker-fault: no service endpoint or nonce");
         syscall::thread_exit();
+    }
+    if record == NonceRecord::InStateDir
+    {
+        record_instance(nonce);
     }
     let worker = start_fault_worker_retrying();
     std::os::seraph::log!("worker-fault: serving");
@@ -291,6 +321,35 @@ fn worker_fault_role(creator_ep: u64, ipc_buf: *mut u64) -> !
         if msg.label == restart_probe_labels::PROBE_FAULT_WORKER
         {
             fault_worker(&worker);
+        }
+    }
+}
+
+/// Write `nonce` to [`INSTANCE_FILE`], little-endian, and read it back, so a
+/// reader of the state directory finds the serving instance's nonce before
+/// the instance answers a request. A write or a read-back that fails logs
+/// `FATAL:` and ends the thread.
+fn record_instance(nonce: u64)
+{
+    let bytes = nonce.to_le_bytes();
+    if let Err(e) = std::fs::write(INSTANCE_FILE, bytes)
+    {
+        std::os::seraph::log!("FATAL: worker-fault: {INSTANCE_FILE} not written: {e}");
+        syscall::thread_exit();
+    }
+    match std::fs::read(INSTANCE_FILE)
+    {
+        Ok(read) if read == bytes =>
+        {}
+        Ok(_) =>
+        {
+            std::os::seraph::log!("FATAL: worker-fault: {INSTANCE_FILE} read back changed");
+            syscall::thread_exit();
+        }
+        Err(e) =>
+        {
+            std::os::seraph::log!("FATAL: worker-fault: {INSTANCE_FILE} not read back: {e}");
+            syscall::thread_exit();
         }
     }
 }

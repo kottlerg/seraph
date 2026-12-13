@@ -13,17 +13,24 @@
 //! [`READY_MARKER`] and swapd's taking of the swap partition, or its line
 //! that it has none ([`NO_SWAP_MARKER`]), read vfsd's lines: the boot
 //! controller it was told of, the boot disk it found there, and, for each
-//! role (the root, `/esp`, `/data` and swap), the partition it took and the
-//! location of its disk, or why it took none.
+//! role (the root, `/esp`, `/data/owners` and swap), the partition it took
+//! and the location of its disk, or why it took none. Every boot also shows
+//! the machine's state on the root partition: svcmgr walked crashd's
+//! `/data/machine/crash` and logdisk's `/data/machine/log`, and logdisk
+//! used its directory ([`machine_state`]), whether or not the data partition
+//! was taken.
 //!
 //! 1. **Split**: the images in the split-data layout, `disk-data.img` on the
-//!    second slot. The statement the layout stages names `/data` and swap
-//!    on the disk at that slot's location: the root and `/esp` are on the
-//!    boot disk, `/data` and swap named on the second disk.
+//!    second slot. The statement the layout stages names `/data/owners` and
+//!    swap on the disk at that slot's location: the root and `/esp` are on
+//!    the boot disk, `/data/owners` and swap named on the second disk.
 //! 2. **Moved**: the same images, `disk-data.img` at another slot
 //!    (`SecondSlot::Moved`). The root and `/esp` are on the boot disk;
-//!    `/data` and swap are not taken, vfsd naming the disk it saw their
-//!    partitions on, and swapd has no partition.
+//!    `/data/owners` and swap are not taken, vfsd naming the disk it saw their
+//!    partitions on, and swapd has no partition. `/data/owners` is then the
+//!    empty directory vfsd seals it as (docs/storage.md § GPT Role-GUID
+//!    Discovery), which svctest's unmount phase shows refusing a walk; the
+//!    machine's state is on the root all the same.
 //! 3. **Foreign, higher priority**: the single image, and on the second slot a
 //!    foreign disk ([`crate::disk::create_foreign_image`]) whose ESP, root,
 //!    data and swap partitions carry priority `0xFFFF`, above `disk.img`'s.
@@ -81,11 +88,21 @@ const BOOT_DISK_MARKER: &str = "boot disk found, ";
 /// vfsd's line when it found no boot disk.
 const NO_BOOT_DISK_MARKER: &str = "no boot disk: ";
 
+/// svcmgr's line when the namespace walk of a launch fails, up to the path,
+/// for a path under the machine's tree. Kept in sync with
+/// `configure_namespace` in `services/svcmgr/src/definitions/launch.rs` and
+/// `apply_namespace_policy` in `services/svcmgr/src/restart.rs`.
+const MACHINE_WALK_FAILED: &str = "subtree walk \"/data/machine/";
+
+/// logdisk's line when its directory cannot be used. Kept in sync with
+/// `services/logdisk/src/main.rs`.
+const LOG_DIR_UNUSABLE: &str = "log directory not usable";
+
 /// Wall-clock budget of one boot, to both markers.
 const TIMEOUT: Duration = Duration::from_mins(4);
 
 /// The roles a boot resolves, as vfsd's lines name them.
-const ROLES: [&str; 4] = ["root", "/esp", "/data", "swap"];
+const ROLES: [&str; 4] = ["root", "/esp", "/data/owners", "swap"];
 
 /// Where a boot must find a role's partition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,13 +175,13 @@ pub fn run(ctx: &Context, args: &CaseArgs) -> Result<()>
         crate::disk::create_disk_image(ctx, args.arch, split)
             .context("packing the split layout")?;
         boot(&Boot {
-            label: "split: /data and swap named on the second disk",
+            label: "split: /data/owners and swap named on the second disk",
             second: &ctx.data_disk_image(),
             slot: SecondSlot::Named,
             roles: [On::BootDisk, On::BootDisk, On::Named, On::Named],
         })?;
         boot(&Boot {
-            label: "moved: /data and swap named on a disk at another slot",
+            label: "moved: /data/owners and swap named on a disk at another slot",
             second: &ctx.data_disk_image(),
             slot: SecondSlot::Moved,
             roles: [On::BootDisk, On::BootDisk, On::Untaken, On::Untaken],
@@ -292,9 +309,11 @@ fn collect(guest: &mut Guest) -> Result<Vec<String>>
 /// and each of [`ROLES`] where `roles` says: on the boot disk, at its
 /// location; named, by the statement and at another; untaken, its named
 /// partition seen on a disk at another location than the one the statement
-/// binds it to and not taken, and for swap, swapd given none.
+/// binds it to and not taken, and for swap, swapd given none; and the
+/// machine's state on the root ([`machine_state`]).
 fn check(lines: &[String], roles: [On; 4]) -> Result<()>
 {
+    machine_state(lines)?;
     if let Some(line) = lines.iter().find(|line| line.contains(NO_BOOT_DISK_MARKER))
     {
         bail!("vfsd found no boot disk: {line}");
@@ -368,6 +387,22 @@ fn untaken(lines: &[String], role: &str, controller: &str) -> Result<()>
     Ok(())
 }
 
+/// Check that a boot's `lines` show the machine's state on the root
+/// partition: no namespace walk of svcmgr under `/data/machine` failed
+/// ([`MACHINE_WALK_FAILED`]), so crashd and logdisk were launched on their
+/// directories there, and logdisk could use its directory
+/// ([`LOG_DIR_UNUSABLE`]).
+fn machine_state(lines: &[String]) -> Result<()>
+{
+    if let Some(line) = lines
+        .iter()
+        .find(|line| line.contains(MACHINE_WALK_FAILED) || line.contains(LOG_DIR_UNUSABLE))
+    {
+        bail!("the machine's state is not on the root partition: {line}");
+    }
+    Ok(())
+}
+
 /// The text after `marker` on the first of `lines` that holds it.
 fn after<'a>(lines: &'a [String], marker: &str) -> Option<&'a str>
 {
@@ -409,7 +444,7 @@ mod tests
             BOOT_DISK,
             ROOT,
             ESP,
-            "/data: partition on the boot disk, first_lba=264192 disk=0 location=PCI 0000:00:10.0",
+            "/data/owners: partition on the boot disk, first_lba=264192 disk=0 location=PCI 0000:00:10.0",
             "swap: partition on the boot disk, first_lba=395264 disk=0 location=PCI 0000:00:10.0",
         ]);
         check(&on_boot, [On::BootDisk; 4]).unwrap();
@@ -420,7 +455,7 @@ mod tests
             BOOT_DISK,
             ROOT,
             ESP,
-            "/data: partition named by the storage statement, first_lba=2048 disk=1 location=PCI 0000:00:12.0",
+            "/data/owners: partition named by the storage statement, first_lba=2048 disk=1 location=PCI 0000:00:12.0",
             "swap: partition named by the storage statement, first_lba=133120 disk=1 location=PCI 0000:00:12.0",
         ]);
         check(&named, [On::BootDisk, On::BootDisk, On::Named, On::Named]).unwrap();
@@ -431,7 +466,7 @@ mod tests
             BOOT_DISK,
             "root: partition on the boot disk, first_lba=133120 disk=1 location=PCI 0000:00:12.0",
             ESP,
-            "/data: partition on the boot disk, first_lba=264192 disk=0 location=PCI 0000:00:10.0",
+            "/data/owners: partition on the boot disk, first_lba=264192 disk=0 location=PCI 0000:00:10.0",
             "swap: partition on the boot disk, first_lba=395264 disk=0 location=PCI 0000:00:10.0",
         ]);
         check(&stray, [On::BootDisk; 4]).unwrap_err();
@@ -457,7 +492,7 @@ mod tests
             BOOT_DISK,
             ROOT,
             ESP,
-            "/data: no partition named by the storage statement, bound=PCI 0000:00:12.0 seen_disk=1 seen_location=PCI 0000:00:11.0",
+            "/data/owners: no partition named by the storage statement, bound=PCI 0000:00:12.0 seen_disk=1 seen_location=PCI 0000:00:11.0",
             "swap: no partition named by the storage statement, bound=PCI 0000:00:12.0 seen_disk=1 seen_location=PCI 0000:00:11.0",
         ]);
         untaken.push("[swapd] no swap partition".into());
@@ -470,7 +505,7 @@ mod tests
             BOOT_DISK,
             ROOT,
             ESP,
-            "/data: partition named by the storage statement, first_lba=2048 disk=1 location=PCI 0000:00:11.0",
+            "/data/owners: partition named by the storage statement, first_lba=2048 disk=1 location=PCI 0000:00:11.0",
             "swap: no partition named by the storage statement, bound=PCI 0000:00:12.0 seen_disk=1 seen_location=PCI 0000:00:11.0",
             "[swapd] no swap partition",
         ]);
@@ -481,11 +516,43 @@ mod tests
             BOOT_DISK,
             ROOT,
             ESP,
-            "/data: no partition named by the storage statement on PCI 0000:00:12.0, none found",
+            "/data/owners: no partition named by the storage statement on PCI 0000:00:12.0, none found",
             "swap: no partition named by the storage statement, bound=PCI 0000:00:12.0 seen_disk=1 seen_location=PCI 0000:00:11.0",
             "[swapd] no swap partition",
         ]);
         check(&unseen, moved).unwrap_err();
+    }
+
+    // Defect caught: a boot whose crashd or logdisk directory under
+    // /data/machine was not reached, read as a pass.
+    #[test]
+    fn a_machine_directory_not_reached_fails()
+    {
+        let on_boot = |extra: &str| {
+            let mut all = lines(&[
+                CONTROLLER,
+                BOOT_DISK,
+                ROOT,
+                ESP,
+                "/data/owners: partition on the boot disk, first_lba=264192 disk=0 location=PCI 0000:00:10.0",
+                "swap: partition on the boot disk, first_lba=395264 disk=0 location=PCI 0000:00:10.0",
+            ]);
+            all.push(extra.to_owned());
+            all
+        };
+        check(&on_boot("[crashd] reporting crashes"), [On::BootDisk; 4]).unwrap();
+        for failed in [
+            "WARN   [svcmgr] launch crashd: subtree walk \"/data/machine/crash\" failed: not found",
+            "WARN   [svcmgr] ns policy: subtree walk \"/data/machine/log\" failed: not found",
+            "ERROR  [logdisk] log directory not usable, not found",
+        ]
+        {
+            let error = format!(
+                "{:#}",
+                check(&on_boot(failed), [On::BootDisk; 4]).unwrap_err()
+            );
+            assert!(error.contains("not on the root partition"), "{error}");
+        }
     }
 
     // Defect caught: a boot with no boot disk, or a role vfsd logged no

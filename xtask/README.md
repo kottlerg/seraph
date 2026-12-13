@@ -664,8 +664,8 @@ ktest does not read; ktest is monolithic and does not spawn userspace.
 
 `disk.img` carries four GPT partitions: the EFI System Partition
 (from `sysroot/esp/`), the arch-specific Seraph root (from `sysroot/`,
-excluding `esp/` and `data/`), an arch-neutral `SERAPH_DATA`
-partition (from `sysroot/data/`), and a 256 MiB raw swap partition of the arch-neutral
+excluding `esp/` and `data/owners/`), an arch-neutral `SERAPH_DATA`
+partition (from `sysroot/data/owners/`), and a 256 MiB raw swap partition of the arch-neutral
 `SERAPH_SWAP` type GUID (no filesystem, left zero), always the last partition of its image. The
 data partition is authored unconditionally; `mkdisk --split-data` authors it and the swap
 partition on a second image, `disk-data.img` beside `disk.img`, which then carries the ESP and
@@ -676,14 +676,15 @@ configuration role under `/system/config/vfsd/storage.conf`: vfsd gives a disk o
 disk a role only where the statement names its partition on that disk. The `hotplug` case stages its
 own statement naming the location behind the first hotplug port instead. Every other authoring
 removes a `disk-data.img` left beside it, and a statement whose body is the staged one. vfsd
-auto-mounts the data partition at `/data`; the data tree lives only on this partition, not on root.
-Every GUID the images carry is fixed (each image's disk GUID and each partition's unique GUID), and
-so is every FAT volume's metadata, so two authorings of one layout from one sysroot write identical
-images. (vfsd's fall-through would also serve `/data` from a root-fs directory, so a dedicated
-partition is a disk-authoring choice — the in-tree image uses the partition, per
-[docs/storage.md](../docs/storage.md) § GPT Role-GUID Discovery.) The images' logical block size,
-the unit of their GPT LBAs and the sector size of their FAT volumes, is 512 bytes, or 4096 bytes
-(4Kn) from `mkdisk --block-size 4096`. `build` and `mkdisk` both author the partitions above;
+auto-mounts the data partition at `/data/owners` and never serves that path from the root partition
+([docs/storage.md](../docs/storage.md) § GPT Role-GUID Discovery), so owners' storage is on the data
+partition or nowhere. The root partition of a services-layer or harness image also carries a decoy
+copy of `sysroot/data/owners/`, which svctest's unmount phases show no walk reaches; the default
+and ktest images carry none (`disk::root_carries_decoy`). Every GUID the images carry is fixed
+(each image's disk GUID and each partition's unique GUID), and so is every FAT volume's metadata, so
+two authorings of one layout from one sysroot write identical images. The images' logical block
+size, the unit of their GPT LBAs and the sector size of their FAT volumes, is 512 bytes, or 4096
+bytes (4Kn) from `mkdisk --block-size 4096`. `build` and `mkdisk` both author the partitions above;
 `build` authors them at 512 bytes on a single image, so a 4Kn or split boot runs `mkdisk` after it.
 `run --debug-target` and the `terminal`, `debug-port`, `shutdown`, `hotplug`, `kaslr`, `signing` and
 `dma-confinement` cases repack the images in the layout they find: `disk.img`'s block size, and the
@@ -1637,14 +1638,14 @@ Then two storage boots on the split-data layout, under native control, with the 
    `device_del`), requires devmgr's removal lines and vfsd's `disk removed, ordinal=N`; it adds a
    raw block node over a copy of `disk-data.img` taken before the boot
    (`target/xtask/hotplug-copy-disk.img`, removed after the boot) and a `virtio-blk-pci` on it
-   behind the second port, with the data disk's properties, and requires vfsd's `/data: no partition
-   named by the storage statement, bound=` line, which names the bound disk's location, then the
-   copy's disk and location (`seen_disk=`, `seen_location=`, the second port's), with no mount
-   before the data disk is back; it adds the data disk again (`device_add` of a `virtio-blk-pci` on
-   the kept block node) and requires vfsd's line placing `/data`'s named partition on the disk at
-   the first port's location and the fixture's `MOUNTED /data on the re-added disk beside the copy
-   of it`; it then requires the fixture's `PASS`, vfsd's `FATAL: root filesystem lost`, svcmgr's
-   `critical service unrecoverable: vfsd`, and QEMU's exit;
+   behind the second port, with the data disk's properties, and requires vfsd's `/data/owners: no
+   partition named by the storage statement, bound=` line, which names the bound disk's location,
+   then the copy's disk and location (`seen_disk=`, `seen_location=`, the second port's), with no
+   mount before the data disk is back; it adds the data disk again (`device_add` of a
+   `virtio-blk-pci` on the kept block node) and requires vfsd's line placing `/data/owners`'s named
+   partition on the disk at the first port's location and the fixture's `MOUNTED /data/owners on the
+   re-added disk beside the copy of it`; it then requires the fixture's `PASS`, vfsd's `FATAL: root
+   filesystem lost`, svcmgr's `critical service unrecoverable: vfsd`, and QEMU's exit;
 4. the boot disk behind the first port and the data disk at the second disk's slot, which the
    statement the images are repacked with for this boot names: the host removes
    the boot disk and requires the same last three.
@@ -1676,13 +1677,15 @@ names on the disk it binds it to, and none to another disk, on either arch. Boot
 set headless five times, each with a second disk (`virtio-blk-pci`, drive `hd1`), to the terminal's
 `terminal: READY for injection` line and swapd's `swap partition:` line, or its `no swap partition`
 line in the boot that takes none, and reads vfsd's `boot controller:`, `boot
-disk found,` and role lines (`root:`, `/esp:`, `/data:`, `swap:`, each naming its disk's location):
+disk found,` and role lines (`root:`, `/esp:`, `/data/owners:`, `swap:`, each naming its disk's
+location):
 
 1. the images repacked in the split-data layout, `disk-data.img` on the second slot: the root and
-   `/esp` on the boot disk, `/data` and swap named by the staged statement on the second disk;
+   `/esp` on the boot disk, `/data/owners` and swap named by the staged statement on the second
+   disk;
 2. the same images, `disk-data.img` at slot `0x11`, a location the statement does not name: the
-   root and `/esp` on the boot disk, `/data` and swap not taken, each with vfsd's `no partition
-   named by the storage statement, bound=` line naming the disk it was seen on;
+   root and `/esp` on the boot disk, `/data/owners` and swap not taken, each with vfsd's `no
+   partition named by the storage statement, bound=` line naming the disk it was seen on;
 3. the single image, and a foreign disk (`target/xtask/storage-roles/foreign.img`, authored by
    `disk::create_foreign_image`) on the second slot whose four partitions carry priority `0xFFFF`
    under unique GUIDs of their own: every role on the boot disk;

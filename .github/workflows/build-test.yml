@@ -499,14 +499,15 @@ jobs:
         # to one.
         #
         # The `ci` set stages crashd's test recipe over the default one, so
-        # crashd writes a core of each crashme death to /crash, which svctest's
-        # crashd phases check, and the boot checks the crashme fixture's reports
-        # (`--crash-reports reports`, below). The svctest cell's second boot, of
-        # the `crash-endpoint` set, stages no crashd, so one boot per arch and
-        # profile runs an image without it: svctest takes procmgr's crash
-        # endpoint, and the faults it does not take must kill as with no handler
-        # and leave no crash report. The usertest image runs the default crashd
-        # without its test recipe and runs no faulting fixture.
+        # crashd writes a core of each crashme death to /data/machine/crash,
+        # which svctest's crashd phases check, and the boot checks the crashme
+        # fixture's reports (`--crash-reports reports`, below). The svctest
+        # cell's second boot, of the `crash-endpoint` set, stages no crashd,
+        # so one boot per arch and profile runs an image without it: svctest
+        # takes procmgr's crash endpoint, and the faults it does not take must
+        # kill as with no handler and leave no crash report. The usertest image
+        # runs the default crashd without its test recipe and runs no faulting
+        # fixture.
         #
         # `mkdisk --svctest` also stages the test-only device class files of
         # `sysroot/system/config/devmgr/tests/` (svcmgr does not scan that directory)

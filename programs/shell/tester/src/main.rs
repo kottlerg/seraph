@@ -196,12 +196,12 @@ fn main()
     // Defect guarded: a child given the shell's working directory as a
     // capability but not as a path: `ls` with no operand, a relative file
     // operand and a `..` operand all resolve through the path.
-    sh.turn("cd /data\n");
+    sh.turn("cd /system/tests/data\n");
     let out = sh.turn("ls\n");
     expect_line(
         &out,
         "test.txt",
-        "no-operand `ls` in /data did not list `test.txt`",
+        "no-operand `ls` in /system/tests/data did not list `test.txt`",
     );
     let out = sh.turn("cat test.txt\n");
     expect_line(
@@ -210,7 +210,7 @@ fn main()
         "relative `cat test.txt` content missing",
     );
     let out = sh.turn("ls ..\n");
-    expect_line(&out, "programs", "`ls ..` in /data did not list the root");
+    expect_line(&out, "fixtures", "`ls ..` missed /system/tests");
 
     let out = sh.turn("hello\n");
     if !out.contains("hello from seraph userspace")
@@ -242,7 +242,7 @@ fn main()
             "after-missing-path",
         ),
         ("absent", "after-missing-name"),
-        ("/data/test.txt", "after-not-a-program"),
+        ("/system/tests/data/test.txt", "after-not-a-program"),
     ]
     {
         sh.turn(&format!("{command}\n"));
@@ -264,7 +264,7 @@ fn main()
     }
     if !err
         .lines()
-        .any(|l| l.starts_with("shell: ") && l.contains("/data/test.txt"))
+        .any(|l| l.starts_with("shell: ") && l.contains("/system/tests/data/test.txt"))
     {
         fail("no error line for a file that is no program", &err);
     }

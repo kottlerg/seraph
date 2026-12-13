@@ -34,6 +34,6 @@ argv      = usertest
 restart   = never
 critical  = no
 namespace = universal
-cwd       = /data
+cwd       = /system/tests/data
 env       = TESTERS=hello;shell;log;cat;head;tail;ls;cp;mv;mkdir;rm;pwd;echo;touch;wc;grep;stat;free;uptime;date;nproc TESTER_BOUND_MS=20000 TESTER_RUN_BOUND_MS=75000 TESTER_SEEDS=hello:1;log:2,3
 seed      = pwrmgr.shutdown pwrmgr.deny logd.query logd.control

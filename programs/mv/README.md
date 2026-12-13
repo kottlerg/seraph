@@ -34,7 +34,7 @@ source dest | source... directory
 
 The `mv-tester` crate at `programs/mv/tester` installs at `/system/tests/programs/mv`, per the
 [per-program tester protocol](../../docs/testing.md#per-program-tester-protocol). It makes a fixture
-directory under `/data`, runs `/programs/mv` in it, and checks:
+directory under `/data/owners/usertest/mv-t`, runs `/programs/mv` in it, and checks:
 
 - a file renames, the source gone and the target holding its bytes;
 - several sources move into a directory;

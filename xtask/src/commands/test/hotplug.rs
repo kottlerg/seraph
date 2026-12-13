@@ -50,7 +50,7 @@
 //! that image, and swapd takes its partition from that disk. The first
 //! places that image's `virtio-blk-pci` behind the first port from boot
 //! (`PortDisk::Data`), its statement naming the port's location
-//! (`DataDisk::HotplugPort`), so vfsd mounts `/data` on it at startup: once
+//! (`DataDisk::HotplugPort`), so vfsd mounts `/data/owners` on it at startup: once
 //! devmgr manages the slot and the fixture holds a file open there
 //! ([`DISK_REMOVE_MARKER`]), the host removes the disk and requires
 //! devmgr's removal lines and vfsd's [`VFSD_REMOVED_MARKER`]. Once the
@@ -61,7 +61,7 @@
 //! must log that the partition is not on its disk and is seen on the copy,
 //! and take nothing ([`ELSEWHERE_MARKER`]); the fixture's mount before the
 //! data disk is back fails the case. The host then adds the data disk again
-//! on the same block node, and requires vfsd's line placing `/data` on the
+//! on the same block node, and requires vfsd's line placing `/data/owners` on the
 //! disk at the port's location and the fixture's mount there
 //! ([`DISK_MOUNTED_MARKER`]): the copy beside it denies nothing. The
 //! fixture then stops and kills the root mount's driver, and the host
@@ -129,33 +129,33 @@ const REMOVE_MARKER: &str = "[hotplug-check] READY for the removal";
 const READD_MARKER: &str = "[hotplug-check] WITHDRAWN at ordinal 0; READY for the re-added device";
 
 /// The disk-mode fixture's line once it knows the root mount's driver and
-/// holds a file open under `/data`. Kept in sync with
+/// holds a file open under `/data/owners`. Kept in sync with
 /// `services/fixtures/hotplug-check/src/disk.rs`.
 const DISK_REMOVE_MARKER: &str =
-    "[hotplug-check] HOLDING a file open on /data; READY for the removal of its disk";
+    "[hotplug-check] HOLDING a file open on /data/owners; READY for the removal of its disk";
 
 /// The disk-mode fixture's line once vfsd tore the removed disk's mount
 /// down. Kept in sync with `services/fixtures/hotplug-check/src/disk.rs`.
 const DISK_READD_MARKER: &str =
-    "[hotplug-check] TORN DOWN /data, its disk removed; READY for the re-added disk";
+    "[hotplug-check] TORN DOWN /data/owners, its disk removed; READY for the re-added disk";
 
-/// The disk-mode fixture's line once it mounted `/data` on the re-added
+/// The disk-mode fixture's line once it mounted `/data/owners` on the re-added
 /// disk, beside the copy of it. Kept in sync with
 /// `services/fixtures/hotplug-check/src/disk.rs`.
 const DISK_MOUNTED_MARKER: &str =
-    "[hotplug-check] MOUNTED /data on the re-added disk beside the copy of it";
+    "[hotplug-check] MOUNTED /data/owners on the re-added disk beside the copy of it";
 
-/// The text of vfsd's line, a warning, for `/data` when the partition the
+/// The text of vfsd's line, a warning, for `/data/owners` when the partition the
 /// storage statement names is not on the disk it binds it to and a disk
 /// elsewhere carries it, up to the bound disk's location. Kept in sync with
 /// `resolve_role` in `services/vfsd/src/main.rs`.
-const ELSEWHERE_MARKER: &str = "/data: no partition named by the storage statement, bound=";
+const ELSEWHERE_MARKER: &str = "/data/owners: no partition named by the storage statement, bound=";
 
-/// vfsd's line for `/data` once it took the partition the storage statement
+/// vfsd's line for `/data/owners` once it took the partition the storage statement
 /// names, up to the block it starts at. Kept in sync with `resolve_role` in
 /// `services/vfsd/src/main.rs`.
 const NAMED_DATA_MARKER: &str =
-    "[vfsd] /data: partition named by the storage statement, first_lba=";
+    "[vfsd] /data/owners: partition named by the storage statement, first_lba=";
 
 /// The id `device_add` gives the storage boot's copy of the data disk.
 const COPY_DISK_ID: &str = "hotplug-copy-disk";
@@ -702,11 +702,11 @@ fn disk_bound(lines: &Lines) -> Result<()>
 /// the slot is managed and the fixture holds a file open on the disk, the
 /// host removes it; once vfsd has torn its mount down, the host adds
 /// `copy_image`, a copy of the disk, behind the second port
-/// ([`add_copy_disk`]), and requires vfsd's line that `/data`'s named
+/// ([`add_copy_disk`]), and requires vfsd's line that `/data/owners`'s named
 /// partition is not on the disk at the port's location and is seen on the
 /// copy, with no mount before it; then adds the disk again, a
 /// `virtio-blk-pci` of `block_size`-byte blocks on the same node, and
-/// requires vfsd's line placing `/data` at the port's location and the
+/// requires vfsd's line placing `/data/owners` at the port's location and the
 /// fixture's mount there; the fixture passes, kills the root mount's driver,
 /// and the system shuts down ([`root_lost`]).
 fn disk_check(lines: &mut Lines, socket: &Path, block_size: u32, copy_image: &Path) -> Result<()>
@@ -736,7 +736,7 @@ fn disk_check(lines: &mut Lines, socket: &Path, block_size: u32, copy_image: &Pa
     })?;
     elsewhere_seen(&seen, &port)?;
     step(
-        "hotplug test: vfsd saw /data's named partition on the copy, off its disk, and took \
+        "hotplug test: vfsd saw /data/owners's named partition on the copy, off its disk, and took \
          nothing; adding the disk again",
     );
     qmp::device_add(
@@ -759,7 +759,7 @@ fn disk_check(lines: &mut Lines, socket: &Path, block_size: u32, copy_image: &Pa
         placed |= on_port;
         mounted |= is_mount;
     }
-    step("hotplug test: /data mounted again on its disk beside the copy");
+    step("hotplug test: /data/owners mounted again on its disk beside the copy");
     lines.start = Instant::now();
     verdict(lines)?;
     step("hotplug test: the fixture passed; the root driver is killed");
@@ -778,7 +778,7 @@ fn vfsd_location(at: storage_statement::PciLocation) -> String
 
 /// Check `line`, the first after the copy's add that is vfsd's sighting,
 /// the fixture's mount, or its failure: it must be vfsd's line that
-/// `/data`'s named partition is not on the disk at `port` and is seen on
+/// `/data/owners`'s named partition is not on the disk at `port` and is seen on
 /// another disk, at another location, and not taken.
 fn elsewhere_seen(line: &str, port: &str) -> Result<()>
 {
@@ -799,8 +799,8 @@ fn elsewhere_seen(line: &str, port: &str) -> Result<()>
 }
 
 /// Read `line`, one after the data disk's re-add: whether it is vfsd's line
-/// placing `/data` on the disk at `port`, and whether it is the fixture's
-/// mount. A failure of the fixture, or `/data` placed elsewhere, fails.
+/// placing `/data/owners` on the disk at `port`, and whether it is the fixture's
+/// mount. A failure of the fixture, or `/data/owners` placed elsewhere, fails.
 fn mounted_on(line: &str, port: &str) -> Result<(bool, bool)>
 {
     if line.contains(FAIL_MARKER)
@@ -811,7 +811,7 @@ fn mounted_on(line: &str, port: &str) -> Result<(bool, bool)>
     {
         if !line.trim_end().ends_with(&format!(" location={port}"))
         {
-            bail!("vfsd placed /data on another disk than the one at {port}: {line}");
+            bail!("vfsd placed /data/owners on another disk than the one at {port}: {line}");
         }
         return Ok((true, false));
     }
@@ -1087,32 +1087,32 @@ mod tests
     fn only_a_sighting_off_the_named_location_passes_the_copy_step()
     {
         elsewhere_seen(
-            "WARN   [vfsd] /data: no partition named by the storage statement, bound=PCI \
+            "WARN   [vfsd] /data/owners: no partition named by the storage statement, bound=PCI \
              0000:01:00.0 seen_disk=2 seen_location=PCI 0000:02:00.0",
             PORT,
         )
         .unwrap();
         for line in [
-            "WARN   [vfsd] /data: no partition named by the storage statement, bound=PCI \
+            "WARN   [vfsd] /data/owners: no partition named by the storage statement, bound=PCI \
              0000:01:00.0 seen_disk=2 seen_location=PCI 0000:01:00.0",
-            "WARN   [vfsd] /data: no partition named by the storage statement, bound=PCI \
+            "WARN   [vfsd] /data/owners: no partition named by the storage statement, bound=PCI \
              0000:02:00.0 seen_disk=2 seen_location=PCI 0000:03:00.0",
-            "[hotplug-check] MOUNTED /data on the re-added disk beside the copy of it",
-            "[hotplug-check] FAIL: MOUNT at /data answered 0x7",
+            "[hotplug-check] MOUNTED /data/owners on the re-added disk beside the copy of it",
+            "[hotplug-check] FAIL: MOUNT at /data/owners answered 0x7",
         ]
         {
             elsewhere_seen(line, PORT).unwrap_err();
         }
     }
 
-    // Defect caught: /data placed on the copy after the re-add, or a
+    // Defect caught: /data/owners placed on the copy after the re-add, or a
     // failure of the fixture, read as the re-added disk's mount.
     #[test]
     fn the_re_added_mount_must_be_at_the_port()
     {
         assert_eq!(
             mounted_on(
-                "[vfsd] /data: partition named by the storage statement, first_lba=2048 disk=3 \
+                "[vfsd] /data/owners: partition named by the storage statement, first_lba=2048 disk=3 \
                  location=PCI 0000:01:00.0",
                 PORT
             )
@@ -1124,7 +1124,7 @@ mod tests
             (false, true)
         );
         mounted_on(
-            "[vfsd] /data: partition named by the storage statement, first_lba=2048 disk=2 \
+            "[vfsd] /data/owners: partition named by the storage statement, first_lba=2048 disk=2 \
              location=PCI 0000:02:00.0",
             PORT,
         )

@@ -19,7 +19,7 @@
 //!
 //! Every set but one also stages crashd's svctest recipe
 //! ([`CRASHD_RECIPE`]) over the default one, so svctest's crashd phases find
-//! a core of each faulting mode of the `crashme` fixture in `/crash`. The
+//! a core of each faulting mode of the `crashme` fixture in `/data/machine/crash`. The
 //! `crash-endpoint` set stages no crashd, which leaves procmgr's crash
 //! endpoint free for svctest to register as the crash service, and selects
 //! the one phase that does: its staging writes [`PHASES_ENV`]`=crash_endpoint`

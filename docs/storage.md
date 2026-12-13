@@ -180,15 +180,22 @@ label, or a filesystem UUID. The model is:
   one.
 - **Data partitions are auto-mounted.** After `/esp`, vfsd mounts each data
   partition the statement names at its path, then, unless the statement
-  names one for `/data`, the boot disk's `SERAPH_DATA` partition at
-  `/data`. Each mount is best-effort: when no partition resolves (none
-  present, a tie, or a named partition not on its disk), vfsd skips the mount and
-  the path falls through to the root partition, serving any tree present
-  there (or resolving as absent if none); never fatal. Whether `/data` is
-  a dedicated partition or a root-fs directory is therefore a
-  disk-authoring choice, not a vfsd concern; the in-tree image (see
-  [build-system.md](build-system.md)) carries the tree on the partition
-  only.
+  names one for `/data/owners`, the boot disk's `SERAPH_DATA` partition at
+  `/data/owners`, owners' storage
+  ([filesystem-layout.md](filesystem-layout.md) § The machine's tree). Each
+  mount is best-effort: when no partition resolves (none present, a tie, or
+  a named partition not on its disk), vfsd skips the mount, never fatally,
+  and a path other than `/data/owners` falls through to the root partition,
+  serving any tree present there (or resolving as absent if none).
+- **`/data/owners` is never served from the root partition.** vfsd seals
+  the node in its synthetic tree before the root mount: with no partition
+  mounted there (the mount skipped, being removed or restarted, or torn
+  down) it is an empty directory, and no lookup or listing reaches the root
+  filesystem through it, or through a name of `/data` that the root
+  filesystem's FAT driver would match to it (another case, trailing dots or
+  spaces, an 8.3 alias). Owners' files are therefore on the data partition
+  or nowhere, whatever the root partition holds at that path. The root
+  partition holds `/data/machine`, the machine's state.
 - **The swap partition is never mounted.** It carries no filesystem: vfsd
   resolves it, by the statement's `swap` line or else on the boot disk by
   the arch-neutral `SERAPH_SWAP` type GUID, on each
@@ -219,7 +226,7 @@ label, or a filesystem UUID. The model is:
   carry a role's type GUID, GPT attribute bits 48–63 are compared as an
   unsigned priority; the highest wins. A tie at the highest priority is
   ambiguous: for the root role a fatal boot error that must be repaired;
-  the `/data` auto-mount skips the mount, and `GET_SWAP_PARTITION`
+  the `/data/owners` auto-mount skips the mount, and `GET_SWAP_PARTITION`
   replies `NO_MOUNT`. Priority is read on the boot disk alone: no
   partition of another disk is ranked against the boot disk's.
 - **Nothing else binds.** There is no `mounts.conf`, no `/etc/fstab`,
@@ -415,7 +422,8 @@ The supported failure-handling primitives are:
   through the root filesystem, as a skipped auto-mount does: lookups
   and listings serve the root partition's directory of the same name,
   or resolve the name as absent when the root partition has none (the
-  in-tree image has none for `/data` or `/esp`). Only lookups and
+  in-tree image has none for `/esp`). `/data/owners` stays the empty
+  sealed directory instead (§ GPT Role-GUID Discovery). Only lookups and
   listings fall through a synthetic node, so nothing is created on the
   root filesystem through one.
 - **Stale handles.** A call on a cap that died with its mount fails;

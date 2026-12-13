@@ -543,19 +543,18 @@ directory within the EFI partition.
 
 `system/tests/` holds the test harnesses, per-program testers, and test fixtures,
 but test-only artifacts also install under `system/services/drivers/`,
-`system/config/svcmgr/tests/`, `system/config/devmgr/tests/`, and `data/`;
+`system/config/svcmgr/tests/`, `system/config/devmgr/tests/`, and `data/owners/`;
 [testing.md § Sysroot layout](testing.md#sysroot-layout) lists them.
 
-Non-ESP, non-`data` directories (`system/kernel/`, `system/services/`, `programs/`, `system/tests/`,
-`system/config/`, `crash/`, `log/`) populate the GPT image's root partition, which userspace
-services mount via vfsd / fatfs after boot. `data/` populates a
+Non-ESP, non-`data/owners` directories (`system/kernel/`, `system/services/`, `programs/`,
+`system/tests/`, `system/config/`, `data/machine/`) populate the GPT image's root partition, which
+userspace services mount via vfsd / fatfs after boot. `data/owners/` populates a
 dedicated `SERAPH_DATA` partition instead of the root partition; vfsd
-auto-mounts it at `/data`. (vfsd would also serve `/data` from a root-fs
-directory via fall-through, so carrying it on its own partition is a
-disk-authoring choice — see [storage.md](storage.md); the in-tree image
-uses the partition.) The split mirrors real deployments: anything the
+auto-mounts it at `/data/owners` and never serves that path from the root
+partition, so owners' storage is on the data partition or nowhere (see
+[storage.md](storage.md)). The split mirrors real deployments: anything the
 firmware must reach lives on the ESP; everything else lives on the root
-partition, except the discoverable `/data` mountpoint.
+partition, except the discoverable `/data/owners` mountpoint.
 
 The ESP is derived from the installed files ([boot-media.md](boot-media.md)): every object on it,
 the bootloader and the kernel included, is a byte copy of a file installed in the sysroot (on the

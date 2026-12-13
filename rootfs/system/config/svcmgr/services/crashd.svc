@@ -27,12 +27,12 @@
 # request moves the memmgr account the capture is charged to. No recipe here
 # seeds it; a recipe that seeds it can copy any live process's memory.
 #
-# `CORE_DUMP` names the processes whose faults leave an ELF core in /crash:
+# `CORE_DUMP` names the processes whose faults leave an ELF core in /data/machine/crash:
 # `no` (the default) writes none, a comma-separated list of process names
 # writes one for each process named (services/crashd/docs/operation.md
-# § Core Dump). The namespace grants /crash alone, with the rights the core
+# § Core Dump). The namespace grants /data/machine/crash alone, with the rights the core
 # store uses (create, write, list, size, delete, rename) and not READ: a
-# core holds the process's memory, so reading one needs a cap to /crash.
+# core holds the process's memory, so reading one needs a cap to /data/machine/crash.
 #
 # `CRASHD_OOM_STALL_MS` holds a fault memmgr declined for want of memory for up
 # to 10000 ms (services/crashd/docs/operation.md § Hold): longer than oomd's
@@ -53,6 +53,6 @@ critical        = no
 provides        = crashd.core:grant
 seed            = logd.flush
 env             = CORE_DUMP=no CRASHD_OOM_STALL_MS=10000
-namespace       = subtree:/crash:LOOKUP+READDIR+STAT+WRITE+MUTATE_DIR
+namespace       = subtree:/data/machine/crash:LOOKUP+READDIR+STAT+WRITE+MUTATE_DIR
 debug_authority = yes
 reserve         = yes

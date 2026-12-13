@@ -24,8 +24,8 @@ Clients consume it via
 procmgr's behalf — there is no boot-time push.
 
 vfsd self-mounts the Seraph root partition at `/` at startup, then mounts the EFI System
-Partition at `/esp` and the data partition at `/data` (both best-effort); additional partitions
-are discovered by their type GUID, not by a config file (see
+Partition at `/esp` and the data partition at `/data/owners` (both best-effort); additional
+partitions are discovered by their type GUID, not by a config file (see
 [docs/storage.md](../../../docs/storage.md#gpt-role-guid-discovery)).
 Label `12` on the service endpoint is reserved and MUST NOT be reused for an unrelated request.
 
@@ -112,7 +112,7 @@ statement names, its named partition
 self-mounts root, `/esp`, and the data paths at startup through the same
 resolution path; the in-tree callers are test fixtures alone: svctest,
 whose cases drive the rejection paths below and mount the data partition
-again after an `UNMOUNT`, at `/data` and elsewhere, and the
+again after an `UNMOUNT`, at `/data/owners` and elsewhere, and the
 `hotplug-check` disk fixture. The caller's badge MUST be a
 client badge carrying `MOUNT_AUTHORITY`: vfsd replies `UNAUTHORIZED` otherwise, before it
 reads the request.
@@ -166,8 +166,8 @@ driver's process handle and death queue.
 When the requested role is the rootfs (`MountRole::Root`, byte `0`),
 vfsd additionally reads the storage statement and auto-mounts the boot
 ESP at `/esp`, each data partition the statement names at its path, and,
-unless the statement names one for `/data`, the boot disk's data
-partition at `/data`, inside the same handler before replying — the
+unless the statement names one for `/data/owners`, the boot disk's data
+partition at `/data/owners`, inside the same handler before replying — the
 same logic the startup self-mount uses. Every auto-mount is
 best-effort: a partition that is missing, tied, or not taken logs a
 diagnostic and is skipped (leaving its path to resolve through the
@@ -221,7 +221,7 @@ directory still fall through
 Unmount the filesystem mounted at a path. Who may mount may unmount: the caller's badge MUST
 be a client badge carrying `MOUNT_AUTHORITY`, and vfsd replies `UNAUTHORIZED` otherwise, before it
 reads the request. `/` is never unmounted. The path is the mount point a `MOUNT` named, so `/esp`
-and `/data` are covered.
+and `/data/owners` are covered.
 
 vfsd stops resolving lookups across the mount, then sends the driver `FS_UNMOUNT`
 ([fs-driver-protocol.md](../../fs/docs/fs-driver-protocol.md#label-19-fs_unmount) § Label 19),

@@ -441,7 +441,7 @@ fn main() -> !
         boot_module_cap: Mutex::new(boot_module_cap),
         namespace_ep,
         system_root_cap,
-        root_backend: Mutex::new(VfsdRootBackend::new()),
+        root_backend: Mutex::new(owners_sealed_tree()),
         swap: Mutex::new(swap::SwapPartition::new()),
         boot_disk,
         statement: OnceLock::new(),
@@ -911,7 +911,10 @@ fn try_forward_lookup_fallthrough(
     {
         return false;
     };
-    if backend.has_local_child(parent_idx, first)
+    // A name the tree refuses to relay (one a FAT driver could resolve to a
+    // sealed node or a node above one) goes to normal dispatch, which
+    // answers it from the synthetic tree alone.
+    if backend.has_local_child(parent_idx, first) || backend.relay_refused(parent_idx, first)
     {
         return false;
     }
@@ -974,8 +977,8 @@ fn fallthrough_call(fallthrough: u64, msg: &IpcMessage, ipc_buf: *mut u64) -> Op
 /// handler serves higher indices from the fall-through directory,
 /// skipping any name shadowed by a local child. Without it, listing a
 /// synthetic node would show only its in-tree mounts and hide root-fs
-/// entries reachable by name (e.g. `/programs`, `/data` under the
-/// synthetic root), making enumeration inconsistent with lookup. An
+/// entries reachable by name (e.g. `/programs` under the synthetic root,
+/// `machine` under `/data`), making enumeration inconsistent with lookup. An
 /// index beyond `u32` is answered `END_OF_DIR` here, on any node the
 /// caller may read, as the protocol crate answers it.
 ///
@@ -1099,7 +1102,7 @@ fn try_forward_readdir_fallthrough(
                 .root_backend
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            backend.has_local_child(parent_idx, name)
+            backend.has_local_child(parent_idx, name) || backend.relay_refused(parent_idx, name)
         };
         if !shadowed
         {
@@ -1553,8 +1556,9 @@ fn self_mount(rt: &VfsdRuntime, ipc_buf: *mut u64) -> bool
 /// Once the root is mounted: read the storage statement, if it has not
 /// been read, then auto-mount the boot ESP at `/esp`, each data partition
 /// the statement names at its path, and, unless the statement names one for
-/// `/data`, the boot disk's data partition there. Each auto-mount is
-/// best-effort ([`auto_mount_role`]).
+/// [`OWNERS_PATH`], the boot disk's data partition there. Each auto-mount is
+/// best-effort ([`auto_mount_role`]); a skipped mount at [`OWNERS_PATH`]
+/// leaves its sealed node empty ([`owners_sealed_tree`]).
 fn after_root_mount(rt: &VfsdRuntime, ipc_buf: *mut u64)
 {
     if rt.statement.get().is_none()
@@ -1575,11 +1579,33 @@ fn after_root_mount(rt: &VfsdRuntime, ipc_buf: *mut u64)
         }
     }
     if statement
-        .named(storage_statement::Role::Data, Some(b"/data"))
+        .named(storage_statement::Role::Data, Some(OWNERS_PATH))
         .is_none()
     {
-        auto_mount_role(rt, ipc_buf, Want::Data(b"/data"), b"/data");
+        auto_mount_role(rt, ipc_buf, Want::Data(OWNERS_PATH), OWNERS_PATH);
     }
+}
+
+/// Where the data partition holding owners' storage mounts
+/// (docs/filesystem-layout.md § The machine's tree): the boot disk's
+/// `SERAPH_DATA` partition unless the storage statement names one for it.
+const OWNERS_PATH: &[u8] = b"/data/owners";
+
+/// vfsd's synthetic root with [`OWNERS_PATH`] sealed
+/// (`root_backend::VfsdRootBackend::seal`), before any mount: owners'
+/// storage is never served from the root filesystem, whether its mount was
+/// skipped at boot, is being removed or restarted, or was torn down
+/// (docs/storage.md § GPT Role-GUID Discovery). A tree that cannot hold the
+/// seal ends vfsd, which serves no root without it.
+fn owners_sealed_tree() -> VfsdRootBackend
+{
+    let mut tree = VfsdRootBackend::new();
+    if !tree.seal(OWNERS_PATH)
+    {
+        std::os::seraph::log!(emergency: "FATAL: /data/owners not sealed");
+        ipc::setup_failure::exit();
+    }
+    tree
 }
 
 /// The storage statement at `storage_statement::PATH`, walked from
@@ -2403,7 +2429,7 @@ fn do_mount_internal(
     //     badge here cannot over-grant; `driver_ep` is
     //     not retained, and is deleted once the badged caps exist (they
     //     stay derived from `fatfs.endpoint`).
-    //   - Terminal mount (`/esp`, `/data`, …): the *unbadged* driver
+    //   - Terminal mount (`/esp`, `/data/owners`, …): the *unbadged* driver
     //     endpoint itself. Every `NS_LOOKUP` crossing the mount mints a
     //     freshly-attenuated badged SEND from it (the
     //     `EntryTarget::External` arm of the protocol crate's walk). Storing the

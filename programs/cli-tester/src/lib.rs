@@ -4,7 +4,7 @@
 // programs/cli-tester/src/lib.rs
 
 //! What the per-program testers of the command-line tools share: a fixture
-//! directory of the tester's own under `/data`, a run of the tool under test
+//! directory of the tester's own under `/data/owners/usertest`, a run of the tool under test
 //! in it, and the tester's verdict lines (docs/testing.md § Per-program
 //! tester protocol).
 //!
@@ -23,7 +23,7 @@
 use std::process::Command;
 
 /// The directory under which each tester makes its fixture directory.
-const FIXTURE_ROOT: &str = "/data";
+const FIXTURE_ROOT: &str = "/data/owners/usertest";
 
 /// One tool's tester: the tool's name and its fixture directory.
 pub struct Tester
@@ -56,7 +56,8 @@ impl Run
 impl Tester
 {
     /// The tester of `/programs/<tool>`, with an empty fixture directory
-    /// `/data/<tool>-t`; one a failed earlier run left is removed first.
+    /// `/data/owners/usertest/<tool>-t`, under a root made when absent; one a
+    /// failed earlier run left is removed first.
     ///
     /// # Panics
     ///
@@ -69,6 +70,7 @@ impl Tester
         {
             std::fs::remove_dir_all(&dir).expect("remove the fixture directory a run left");
         }
+        std::fs::create_dir_all(FIXTURE_ROOT).expect("create the fixtures' root");
         std::fs::create_dir(&dir).expect("create the fixture directory");
         Self { tool, dir }
     }

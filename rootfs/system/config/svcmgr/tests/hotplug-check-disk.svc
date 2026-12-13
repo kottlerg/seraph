@@ -15,8 +15,8 @@
 # (LIST_PROCESSES), stops and kills it through (ATTACH_PROCESS); as every
 # holder, it declares itself undebuggable at startup. namespace = universal
 # gives it the system root, which crosses mounts, for the files it writes
-# and reads under /data. It invokes no shutdown: the kill of the root driver
-# ends vfsd, and svcmgr shuts the system down.
+# and reads under /data/owners. It invokes no shutdown: the kill of the root
+# driver ends vfsd, and svcmgr shuts the system down.
 binary    = /system/tests/fixtures/hotplug-check
 argv      = hotplug-check disk
 restart   = never

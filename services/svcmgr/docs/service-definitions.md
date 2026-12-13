@@ -52,7 +52,7 @@ env       = SERAPH_TEST=1 SERAPH_MODE=boot
 restart   = never
 critical  = no
 namespace = universal
-cwd       = /data
+cwd       = /data/owners
 seed      = rootfs.root pwrmgr.shutdown devmgr.registry devmgr.bind vfsd.mount vfsd.deny
 ```
 
@@ -79,6 +79,7 @@ seed      = rootfs.root pwrmgr.shutdown devmgr.registry devmgr.bind vfsd.mount v
 | `oom_stop` | no | `yes` or `no` (default `no`). Opts the service in to being stopped by a stop-authority holder. Refused, as a parser error, on a recipe the eligibility rule refuses. See [`oom_stop`](#oom_stop). |
 | `reserve` | no | `yes` or `no` (default `no`). Creates the service inside memmgr's system reserve. A core role: the eligibility rule never stops it. See [`reserve`](#reserve). |
 | `private_image` | no | `yes` or `no` (default `no`). Loads the service's image private, so its text and read-only data are not shared with the binary's other instances. Not a core role. See [`private_image`](#private_image). |
+| `state` | no | `yes` or `no` (default `no`). svcmgr makes the service's state directory, `/data/machine/state/<name>`, before each launch and restart walks its namespace. Needs a namespace that reaches the directory. See [`state`](#state). |
 | `priority` | no | Priority level (`1..=30`) the service's initial thread is created at. Unset: procmgr's default (`sched_policy::DEFAULT_SPAWN_PRIORITY`, clamped to the band). See [`priority` / `sched_max`](#priority--sched_max). |
 | `sched_max` | no | Band ceiling (`1..=30`): the service's `SchedControl` covers `[1, sched_max]`. Must be ≥ `priority` when both are set. Unset: the service inherits a copy of svcmgr's own band. |
 
@@ -691,6 +692,25 @@ shared with the binary's other instances, and a process that maps that text can 
 timing which of its code runs. A service that holds keys sets it. The key is not a core role: it
 does not affect whether a stop-authority holder may stop the service.
 
+## `state`
+
+`yes` gives the service a state directory on the root partition,
+`/data/machine/state/<name>` (`svcmgr_defs::state_dir`, `<name>` the recipe's file name
+without `.svc`), for the machine state the service keeps across its restarts and across boots
+([docs/filesystem-layout.md](../../../docs/filesystem-layout.md) § The machine's tree). Before
+each launch and each restart walks the service's namespace and `cwd`, svcmgr makes the directory
+when it is absent, through its own universal root; it uses no other authority, and a directory
+already there is kept with its contents. A launch or restart that can neither make nor find the
+directory fails as a failed namespace walk does. The namespace must reach the directory:
+`universal`, or a `subtree:` whose path is the directory or a directory above it, compared by
+whole components. Any other namespace, `none` included, is a parser error. A subtree on the
+directory itself confines the service to its own state:
+
+```
+namespace = subtree:/data/machine/state/crasher-worker:LOOKUP+STAT+READ+WRITE+MUTATE_DIR
+state     = yes
+```
+
 ## Device class files
 
 devmgr's device classes are configured from class files, not from source. svcmgr reads the signed
@@ -746,8 +766,8 @@ At `HANDOVER_COMPLETE` svcmgr reads the recipes of `/system/config/svcmgr/servic
 
 | Definition | Pending registration | Outcome |
 |---|---|---|
-| present | present | **bind only** — bind both death observers through the endowed thread cap and observer cap (devmgr and vfsd; memmgr's and procmgr's are bound at svcmgr's start on the core-death queue, [Supervision § Observing the Core Set](../../../docs/supervision.md#observing-the-core-set)); record the recipe's fixed fields on a `ServiceEntry` and its argv/env/cwd/seed, log-sink, debug-authority, stop-authority, entropy-authority, PMU-authority, `oom_stop`, `reserve` and `private_image` flags, `stop_source` class, and scheduling fields in the parallel `RestartRecipe` table for restart use. |
-| present | absent | **launching** — svcmgr launches the service via [`definitions::launch`](../src/definitions/launch.rs): walk `binary`, `CREATE_FROM_FILE` with argv/env, the scheduling fields and the create flags `reserve`, `oom_stop`, `stop_source` and `private_image` ask for (`CREATE_RESERVE`, `CREATE_NODE_HANDLE`, `CREATE_CONTAIN`, `CREATE_PRIVATE_IMAGE`), `CONFIGURE_NAMESPACE` with the namespace+cwd, bind both death observers (whatever the `restart` policy, so they are in place before the thread runs; a bind that fails destroys the child and the launch fails), `START_PROCESS`, serve the seed bootstrap rounds, and record a `ServiceEntry`. A create that failed because the binary was not read is made again within a bound ([Restart Protocol § Launch retry](restart-protocol.md#launch-retry)). |
+| present | present | **bind only** — bind both death observers through the endowed thread cap and observer cap (devmgr and vfsd; memmgr's and procmgr's are bound at svcmgr's start on the core-death queue, [Supervision § Observing the Core Set](../../../docs/supervision.md#observing-the-core-set)); record the recipe's fixed fields on a `ServiceEntry` and its argv/env/cwd/seed, log-sink, debug-authority, stop-authority, entropy-authority, PMU-authority, `oom_stop`, `reserve` and `private_image` and `state` flags, `stop_source` class, and scheduling fields in the parallel `RestartRecipe` table for restart use. |
+| present | absent | **launching** — svcmgr launches the service via [`definitions::launch`](../src/definitions/launch.rs): walk `binary`, `CREATE_FROM_FILE` with argv/env, the scheduling fields and the create flags `reserve`, `oom_stop`, `stop_source` and `private_image` ask for (`CREATE_RESERVE`, `CREATE_NODE_HANDLE`, `CREATE_CONTAIN`, `CREATE_PRIVATE_IMAGE`), `CONFIGURE_NAMESPACE` with the namespace+cwd (the state directory made first for `state = yes`), bind both death observers (whatever the `restart` policy, so they are in place before the thread runs; a bind that fails destroys the child and the launch fails), `START_PROCESS`, serve the seed bootstrap rounds, and record a `ServiceEntry`. A create that failed because the binary was not read is made again within a bound ([Restart Protocol § Launch retry](restart-protocol.md#launch-retry)). |
 | absent | present | **warn** — `registered without definition: <name>`, and svcmgr does not bind it. svcmgr has no recipe; an endowed name without a matching `.svc` is a configuration error. |
 
 svcmgr reads the directory's signed `index` file through procmgr's `READ_VERIFIED` in the

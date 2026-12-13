@@ -453,20 +453,29 @@ pub fn record_arch(ctx: &BuildContext, arch: Arch) -> Result<()>
 }
 
 /// Top-level sysroot subtrees the rootfs mirror owns exclusively: rootfs static
-/// files, the repository's data files ([`install_data_files`]) and the
-/// synthesised `data/svctest/` fixtures. The prune pass is authoritative over
-/// these and only these. Build-owned trees (`system/kernel/`, `esp/`,
-/// `system/services/`, `programs/`, `system/tests/`) and metadata (`.arch`,
-/// `.harness`, `.image-harness`, `.ktest-selection`, `NvVars`) are deliberately
-/// absent, so a scoping mistake cannot delete a binary.
-const ROOTFS_MANAGED_ROOTS: &[&str] = &["system/config", "data"];
+/// files, the repository's data files ([`install_data_files`]), the files the
+/// file-system tests read (`system/tests/data/`) and the synthesised
+/// `data/owners/svctest/` and `system/tests/data/bench.bin` fixtures. The prune pass is authoritative over these
+/// and only these. Build-owned trees (`system/kernel/`, `esp/`,
+/// `system/services/`, `programs/`, the rest of `system/tests/`) and metadata
+/// (`.arch`, `.harness`, `.image-harness`, `.ktest-selection`, `NvVars`) are
+/// deliberately absent, so a scoping mistake cannot delete a binary.
+const ROOTFS_MANAGED_ROOTS: &[&str] = &["system/config", "system/tests/data", "data"];
 
 /// Directories the image holds empty, which `rootfs/` cannot carry since git
-/// tracks no empty directory: `crash/`, where crashd writes cores
-/// (services/crashd/docs/operation.md § Core Dump), and `log/`, where
-/// logdisk writes the log (services/logdisk/README.md). The disk packer
+/// tracks no empty directory, the machine's state on the root partition
+/// (docs/filesystem-layout.md § The machine's tree): `data/machine/crash/`,
+/// where crashd writes cores (services/crashd/docs/operation.md § Core Dump),
+/// `data/machine/log/`, where logdisk writes the log
+/// (services/logdisk/README.md), and `data/machine/state/`, where svcmgr makes
+/// each `state = yes` service's directory
+/// (services/svcmgr/docs/service-definitions.md § `state`). The disk packer
 /// copies a sysroot directory, empty or not.
-const EMPTY_DIRS: &[&str] = &["crash", "log"];
+const EMPTY_DIRS: &[&str] = &[
+    "data/machine/crash",
+    "data/machine/log",
+    "data/machine/state",
+];
 
 /// Mirror `rootfs/` into the sysroot (skipping README.md), install the data
 /// files of `arch` ([`install_data_files`]), create
@@ -576,7 +585,7 @@ pub fn install_data_files(ctx: &BuildContext, arch: Arch) -> Result<Vec<PathBuf>
 const SVCTEST_LARGE_BIN_PAGES: usize = 4;
 const SVCTEST_LARGE_BIN_PAGE_SIZE: usize = 4096;
 
-/// Emit `/data/svctest/large.bin`, a 16 KiB deterministic fixture
+/// Emit `/data/owners/svctest/large.bin`, a 16 KiB deterministic fixture
 /// consumed by `svctest`'s `fs_release_on_close_phase`. Each 4 KiB page
 /// is filled with the ASCII tag `PAGE_NN_` repeated, where `NN` is the
 /// page index. The phase asserts the first 8 bytes equal `PAGE_00_` to
@@ -586,7 +595,7 @@ const SVCTEST_LARGE_BIN_PAGE_SIZE: usize = 4096;
 /// keeps it through the prune pass.
 fn synthesise_svctest_large_bin(ctx: &BuildContext) -> Result<PathBuf>
 {
-    let dst = ctx.sysroot.join("data/svctest/large.bin");
+    let dst = ctx.sysroot.join("data/owners/svctest/large.bin");
     if dst.exists()
     {
         return Ok(dst);
@@ -611,7 +620,7 @@ fn synthesise_svctest_large_bin(ctx: &BuildContext) -> Result<PathBuf>
 
 const SVCTEST_BENCH_BIN_SIZE: usize = 65536;
 
-/// Emit `/data/svctest/bench.bin`, a 64 KiB deterministic fixture
+/// Emit `/system/tests/data/bench.bin`, a 64 KiB deterministic fixture
 /// consumed by `fsbench` (the `FS_READ` vs `FS_READ_FRAME` crossover
 /// benchmark) and held open by svctest's per-open eviction phase. Filled with a byte-position-derived pattern so any
 /// read-path corruption shows up as a content mismatch at the byte
@@ -619,7 +628,7 @@ const SVCTEST_BENCH_BIN_SIZE: usize = 65536;
 /// Returns the destination path (kept through the prune pass).
 fn synthesise_svctest_bench_bin(ctx: &BuildContext) -> Result<PathBuf>
 {
-    let dst = ctx.sysroot.join("data/svctest/bench.bin");
+    let dst = ctx.sysroot.join("system/tests/data/bench.bin");
     if dst.exists()
     {
         return Ok(dst);
@@ -633,11 +642,11 @@ fn synthesise_svctest_bench_bin(ctx: &BuildContext) -> Result<PathBuf>
     Ok(dst)
 }
 
-/// The body of `/data/svctest/signed/verified.dat`. Kept in sync with
+/// The body of `/data/owners/svctest/signed/verified.dat`. Kept in sync with
 /// `services/svctest/src/phases/verified_read.rs`, `VERIFIED_BODY`.
 const SVCTEST_VERIFIED_BODY: &[u8] = b"seraph: the body procmgr's verified read returns\n";
 
-/// Emit `/data/svctest/signed/verified.dat`, the fixture svctest's
+/// Emit `/data/owners/svctest/signed/verified.dat`, the fixture svctest's
 /// `procmgr_read_verified` phase reads through procmgr's verified read: a
 /// file under a data tree, which the sign before every pack signs in the
 /// data role under its install path (`crate::signing::sign_sysroot`).
@@ -646,7 +655,7 @@ const SVCTEST_VERIFIED_BODY: &[u8] = b"seraph: the body procmgr's verified read 
 /// signed. Returns the destination path (kept through the prune pass).
 fn synthesise_svctest_verified(ctx: &BuildContext) -> Result<PathBuf>
 {
-    let dst = ctx.sysroot.join("data/svctest/signed/verified.dat");
+    let dst = ctx.sysroot.join("data/owners/svctest/signed/verified.dat");
     if let Some(parent) = dst.parent()
     {
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
@@ -771,7 +780,7 @@ mod tests
     }
 
     /// `prune_stale` deletes files with no source, keeps those in `keep`
-    /// (including a synthesised fixture under `data/`), and never touches a
+    /// (including a synthesised fixture under `data/owners/`), and never touches a
     /// build-owned tree that sits outside the managed roots.
     #[test]
     fn prune_stale_removes_unkept_spares_kept_and_unmanaged()
@@ -780,7 +789,7 @@ mod tests
 
         let services = sysroot.join("system/config/svcmgr/services");
         let tests_dir = sysroot.join("system/config/svcmgr/tests");
-        let data_fix = sysroot.join("data/svctest");
+        let data_fix = sysroot.join("data/owners/svctest");
         let build_tree = sysroot.join("system/services");
         for d in [&services, &tests_dir, &data_fix, &build_tree]
         {
@@ -862,8 +871,8 @@ mod tests
             b"binary = /system/services/procmgr\n",
         )
         .unwrap();
-        fs::create_dir_all(root.join("rootfs/data")).unwrap();
-        fs::write(root.join("rootfs/data/test.txt"), b"marker").unwrap();
+        fs::create_dir_all(root.join("rootfs/system/tests/data")).unwrap();
+        fs::write(root.join("rootfs/system/tests/data/test.txt"), b"marker").unwrap();
         // The repository sources of the data files.
         let arch = Arch::Riscv64;
         let data = data_files(arch);
@@ -889,7 +898,7 @@ mod tests
         // The verified-read fixture as an earlier pack left it, its body
         // followed by a trailer: one of an earlier signature format, which
         // the signer before the next pack refuses.
-        let verified = sysroot.join("data/svctest/signed/verified.dat");
+        let verified = sysroot.join("data/owners/svctest/signed/verified.dat");
         fs::create_dir_all(verified.parent().unwrap()).unwrap();
         fs::write(
             &verified,
@@ -909,15 +918,15 @@ mod tests
             "rootfs recipe mirrored"
         );
         assert!(
-            sysroot.join("data/test.txt").exists(),
+            sysroot.join("system/tests/data/test.txt").exists(),
             "rootfs data file mirrored"
         );
         assert!(
-            sysroot.join("data/svctest/large.bin").exists(),
+            sysroot.join("data/owners/svctest/large.bin").exists(),
             "large fixture kept"
         );
         assert!(
-            sysroot.join("data/svctest/bench.bin").exists(),
+            sysroot.join("system/tests/data/bench.bin").exists(),
             "bench fixture kept"
         );
         let cold = sysroot.join(svctest_fixtures::COLD_NAMES_DIR);
@@ -933,7 +942,7 @@ mod tests
             "the cold-name files are a test feature"
         );
         assert_eq!(
-            fs::read(sysroot.join("data/svctest/signed/verified.dat")).unwrap(),
+            fs::read(sysroot.join("data/owners/svctest/signed/verified.dat")).unwrap(),
             SVCTEST_VERIFIED_BODY,
             "verified-read fixture written unsigned over the signed one"
         );
@@ -945,7 +954,7 @@ mod tests
             bin_dir.join("procmgr").exists(),
             "build-owned binary untouched"
         );
-        for dir in ["crash", "log"]
+        for dir in EMPTY_DIRS
         {
             assert!(
                 sysroot.join(dir).is_dir(),

@@ -40,7 +40,7 @@ bootloader carries its hardcoded ESP paths in
 | Persistent-store off knob | `\EFI\seraph\nopstore` (presence-only; [boot-flow.md](boot-flow.md#persistent-store)) |
 | Steps 6 and 7 redo test knob | `\EFI\seraph\mapredo` (presence-only; [memory-map.md](memory-map.md#sizing-the-entry-array)) |
 | Trust request | `\EFI\seraph\trust-request` (optional; [docs/signing.md](../../../docs/signing.md) § Trust Store) |
-| Key files | `\EFI\seraph\keys\<pin>`, the directory in `core/boot/src/enrolment.rs`, each name the 128 lowercase hex digits of a pinned root's pin (read, and written when a request or a migration adds one; [docs/signing.md](../../../docs/signing.md) § Trust Store, Key files) |
+| Key files | `\EFI\seraph\keys\<pin>`, the directory in `core/boot/src/enrolment.rs`, each name the 128 lowercase hex digits of the pin of a pinned root or of `lock_root` (read, and written when a request or a migration adds one; [docs/signing.md](../../../docs/signing.md) § Trust Store, Key files) |
 
 All paths use backslash separators as required by the UEFI file
 protocol. There is no per-file extension mechanism: the bundle is a

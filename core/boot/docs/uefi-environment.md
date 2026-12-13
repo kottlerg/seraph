@@ -60,7 +60,8 @@ The EFI System Partition is accessed as follows:
 4. root->Open("\EFI\seraph\bootstrap.bundle") → bundle file handle (step 2)
 5. root->Open("\EFI\seraph\kernel") → kernel file handle (step 3)
 6. root->Open("\EFI\seraph\trust-request") → optional; read whole when present (step 3)
-6a. root->Open("\EFI\seraph\keys\<pin>") → each pinned root's key file, read whole (step 3)
+6a. root->Open("\EFI\seraph\keys\<pin>") → each pinned root's key file, and lock_root's,
+    read whole (step 3)
 7. root->Open("\EFI\seraph\nokaslr") → presence probe only; the handle is closed at once (step 5d)
 8. root->Open("\EFI\seraph\mapredo") → presence probe only; the handle is closed at once (step 6)
 ```

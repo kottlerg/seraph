@@ -910,6 +910,9 @@ fuzz targets and proof harnesses in [#2135](https://github.com/kottlerg/seraph/i
 **Gaps.**
 
 - procmgr's seal cache stays shared across owners under `private_image`.
+- An older signed provisioning statement restored with machine state while the system is off is
+  accepted, since the highest `sequence` applied is kept in that machine state (§ Boot-Chain
+  Signatures, Gaps).
 - Every person who opens a session of one owner is that owner: people are not principals apart from
   owners until accounts ([#152](https://github.com/kottlerg/seraph/issues/152), v0.5.0;
   § Attackers Out of Scope).

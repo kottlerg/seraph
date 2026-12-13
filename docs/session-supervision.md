@@ -279,7 +279,8 @@ session's end; no revoke waits on the server the endpoint reaches.
 
 ## The configuration reader
 
-A provisioning statement is signed off the machine, and sessiond never decodes it. A short-lived
+A provisioning statement is signed in the machine-configuration role, off the machine or by its
+local signer (#1416), and sessiond never decodes it. A short-lived
 configuration reader does: a service-role process sessiond creates through the session-creator
 capability, one at a time, in a budget node with a fixed max, under a deadline after which sessiond
 destroys it, and listed to oomd as a candidate. It reads only through procmgr's verified-index

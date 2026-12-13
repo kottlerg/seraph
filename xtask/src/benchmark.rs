@@ -259,6 +259,14 @@ pub struct Measured
     pub unit: Unit,
     /// The lowest p50 over the runs that reported it.
     pub lowest: u64,
+    /// The run that reported `lowest` first, by its 1-based place among the
+    /// logs given.
+    pub lowest_run: usize,
+    /// The highest p50 over the runs that reported it.
+    pub highest: u64,
+    /// The run that reported `highest` first, by its 1-based place among the
+    /// logs given.
+    pub highest_run: usize,
     /// The runs that reported it.
     pub runs: usize,
     /// The runs at its CPU count that reported its suite, every one of which
@@ -271,6 +279,24 @@ pub struct Measured
     /// shared/bench/README.md § Idle halts); `None` when a run's line did not
     /// report the count.
     pub idle_halts: Option<u64>,
+}
+
+impl Measured
+{
+    /// Take `p50`, run `run`'s, into the lowest and the highest.
+    fn take_p50(&mut self, p50: u64, run: usize)
+    {
+        if p50 < self.lowest
+        {
+            self.lowest = p50;
+            self.lowest_run = run;
+        }
+        if p50 > self.highest
+        {
+            self.highest = p50;
+            self.highest_run = run;
+        }
+    }
 }
 
 /// A set of runs of one architecture and mode, measurement by measurement.
@@ -358,6 +384,7 @@ pub fn gather(mode: BenchMode, runs: &[RunLog]) -> Result<RunSet>
                 .iter()
                 .map(|b| format!("{b} (run {})", i.saturating_add(1))),
         );
+        let n = i.saturating_add(1);
         for (key, unit, p50, idle_halts) in &run.lines
         {
             let expected = runs_at
@@ -367,12 +394,15 @@ pub fn gather(mode: BenchMode, runs: &[RunLog]) -> Result<RunSet>
             let entry = measured.entry(key.clone()).or_insert(Measured {
                 unit: *unit,
                 lowest: *p50,
+                lowest_run: n,
+                highest: *p50,
+                highest_run: n,
                 runs: 0,
                 expected,
                 idle_halts: Some(0),
             });
             ensure!(entry.unit == *unit, "{key} is reported in two units");
-            entry.lowest = entry.lowest.min(*p50);
+            entry.take_p50(*p50, n);
             entry.runs = entry.runs.saturating_add(1);
             entry.idle_halts = entry
                 .idle_halts
@@ -380,10 +410,7 @@ pub fn gather(mode: BenchMode, runs: &[RunLog]) -> Result<RunSet>
                 .map(|(sum, halts)| sum.saturating_add(halts));
             if idle_halts.is_some_and(|halts| halts > 0)
             {
-                idled
-                    .entry(key.clone())
-                    .or_default()
-                    .push(i.saturating_add(1));
+                idled.entry(key.clone()).or_default().push(n);
             }
         }
     }
@@ -847,7 +874,22 @@ fn verdict_fails(row: &Row) -> bool
         && (row.gated || (row.presence_gated && row.verdict == Verdict::Missing))
 }
 
-/// The comparison's table, then a line per failing row with its remedy.
+/// A host-mode measurement whose highest p50 over the runs is more than this
+/// many times its lowest is reported with a `WARNING:` line: one boot read it
+/// high, for a cause below the reference host or one in the guest
+/// (docs/testing.md § Benchmarks).
+pub const HOST_SPREAD_WARN_RATIO: u64 = 2;
+
+/// Whether a host-mode measurement's p50s spread over
+/// `HOST_SPREAD_WARN_RATIO` times across the runs.
+pub fn spread_warns(mode: BenchMode, m: &Measured) -> bool
+{
+    mode == BenchMode::Host && m.highest > m.lowest.saturating_mul(HOST_SPREAD_WARN_RATIO)
+}
+
+/// The comparison's table, then a line per failing row with its remedy, then
+/// in host mode a `WARNING:` line per measurement whose p50s spread past
+/// [`HOST_SPREAD_WARN_RATIO`] ([`spread_warns`]).
 pub fn report(mode: BenchMode, set: &RunSet, rows: &[Row]) -> String
 {
     let mut out = String::new();
@@ -927,6 +969,16 @@ pub fn report(mode: BenchMode, set: &RunSet, rows: &[Row]) -> String
     for bench in &set.failed
     {
         let _ = writeln!(out, "FAIL: benchmark {bench} logged a FAIL line");
+    }
+    for (key, m) in set.measured.iter().filter(|(_, m)| spread_warns(mode, m))
+    {
+        let _ = writeln!(
+            out,
+            "WARNING: {key}: p50 {} in run {} is over {HOST_SPREAD_WARN_RATIO} times its lowest, \
+             {} in run {}: a boot read it high; the lowest is the figure (docs/testing.md \
+             § Benchmarks)",
+            m.highest, m.highest_run, m.lowest, m.lowest_run
+        );
     }
     out
 }
@@ -2078,6 +2130,50 @@ mod tests
         assert_eq!(all[&key("kept", "", 4)], 300);
         assert_eq!(all[&other], 4000);
         assert_eq!(all.len(), 3);
+    }
+
+    // Defect caught: a host-mode report that prints nothing of a measurement one
+    // boot read several times high, so a reader of that boot's log, or of a
+    // set most of whose boots ran slow, has no sign of it.
+    #[test]
+    fn a_host_mode_spread_over_twofold_warns_naming_the_measurement_and_both_values()
+    {
+        let runs = host_runs(&[
+            ("below", &[100, 199, 150]),
+            ("at", &[100, 200, 150]),
+            ("above", &[150, 100, 201]),
+        ]);
+        let set = gather(BenchMode::Host, &runs).unwrap();
+        let rows = compare(BenchMode::Host, &set, &BTreeMap::new(), &BTreeMap::new());
+        let text = report(BenchMode::Host, &set, &rows);
+        let warnings: Vec<&str> = text.lines().filter(|l| l.starts_with("WARNING:")).collect();
+        assert_eq!(
+            warnings,
+            [
+                "WARNING: ktest.above cpus=4: p50 201 in run 3 is over 2 times its lowest, 100 in run \
+              2: a boot read it high; the lowest is the figure (docs/testing.md § Benchmarks)"
+            ],
+            "{text}"
+        );
+        let above = set.measured[&key("above", "", 4)];
+        assert_eq!(
+            (
+                above.lowest,
+                above.lowest_run,
+                above.highest,
+                above.highest_run
+            ),
+            (100, 2, 201, 3)
+        );
+        assert!(!text.contains("FAIL"), "{text}");
+
+        let icount = [
+            log(1, "on", &[line("above", 1, 100)]),
+            log(1, "on", &[line("above", 1, 201)]),
+        ];
+        let set = gather(BenchMode::Icount, &icount).unwrap();
+        let rows = compare(BenchMode::Icount, &set, &BTreeMap::new(), &BTreeMap::new());
+        assert!(!report(BenchMode::Icount, &set, &rows).contains("WARNING:"));
     }
 
     // Defect caught: a host-mode comparison or rewrite taking runs measured

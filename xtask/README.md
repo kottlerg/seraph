@@ -2326,7 +2326,8 @@ change, its band and its halts (`idle`, `-` for none), then one `FAIL:` line per
 measurement whose verdict is not `ok` and per icount measurement that does not gate and is
 `MISSING`, with its remedy, one per gating measurement whose loops
 idled, naming the halts and the runs that saw them (each by its place among the logs given), or
-whose lines lack the count, then a
+whose lines lack the count, then in host mode a `WARNING:` line per measurement whose highest p50
+over the logs is more than twice its lowest, naming both values and the log of each, then a
 `WARNING:` line per key of the stored `ENV` whose value differs here.
 
 - **icount.** The band is the larger of 1% of the baseline (rounded up) and 8 instructions. A
@@ -2349,10 +2350,10 @@ whose lines lack the count, then a
   only.
 - **host.** Each measurement's band is its line in `BANDS`, a percentage of its baseline,
   calibrated on the reference host (`<suite>.<name> [<variant> ...] cpus=<k> band=<percent>`).
-  Nothing gates: the command reports and succeeds. A log whose trailer records another
-  clocksource than `tsc` (`REFERENCE_CLOCKSOURCE`, `src/host_lock.rs`), or none, fails the
-  command, naming the run: its times read a host whose kernel had marked its TSC unstable
-  ([docs/testing.md](../docs/testing.md#benchmarks-bench-cell) § Benchmarks).
+  Nothing gates, the spread warnings included: the command reports and succeeds. A log whose
+  trailer records another clocksource than `tsc` (`REFERENCE_CLOCKSOURCE`, `src/host_lock.rs`),
+  or none, fails the command, naming the run: its times read a host whose kernel had marked its
+  TSC unstable ([docs/testing.md](../docs/testing.md#benchmarks-bench-cell) § Benchmarks).
 
 **Baseline format.** `xtask/baselines/bench/<mode>/<arch>/<suite>.<name>`, one file per
 benchmark: `#` comment lines, then one line per measurement,

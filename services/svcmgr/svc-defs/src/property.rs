@@ -282,49 +282,103 @@ fn grants_reading(class: &str, value: &[u8]) -> Result<Rights, GrantsRefusal>
         return Err(GrantsRefusal::Form);
     }
     let mut pieces = value.split(|&b| b == b'+');
-    let kind = pieces.next().unwrap_or_default();
-    if kind.is_empty()
-    {
-        return Err(GrantsRefusal::Form);
-    }
-    if number(kind)
-    {
-        return Err(GrantsRefusal::RawBit);
-    }
-    if kind != b"client"
-    {
-        return Err(GrantsRefusal::Kind);
-    }
-    let row = class::CLASSES.iter().find(|c| c.class == class);
+    grants_kind_reading(pieces.next().unwrap_or_default())?;
     let mut held = 0u16;
     for piece in pieces
     {
-        if piece.is_empty()
-        {
-            return Err(GrantsRefusal::Form);
-        }
-        if number(piece)
-        {
-            return Err(GrantsRefusal::RawBit);
-        }
-        let Some(right) = row.and_then(|c| c.rights.iter().find(|r| r.name.as_bytes() == piece))
-        else
-        {
-            return Err(GrantsRefusal::UnknownRight);
-        };
-        if held & right.right.raw() != 0
-        {
-            return Err(GrantsRefusal::RepeatedRight);
-        }
-        held |= right.right.raw();
+        held = grants_step_reading(class, held, piece)?;
     }
     Rights::from_raw(held).ok_or(GrantsRefusal::Form)
+}
+
+/// What the first piece `piece` of a `grants` value reads as, read apart from
+/// `class::grants_kind`: `client`, or the refusal of an empty piece, a number
+/// or another name, in that order.
+fn grants_kind_reading(piece: &[u8]) -> Result<(), GrantsRefusal>
+{
+    if piece.is_empty()
+    {
+        return Err(GrantsRefusal::Form);
+    }
+    if number(piece)
+    {
+        return Err(GrantsRefusal::RawBit);
+    }
+    if piece != b"client"
+    {
+        return Err(GrantsRefusal::Kind);
+    }
+    Ok(())
+}
+
+/// The rights, as bits, that a later piece `piece` of a `grants` value of a
+/// class file of class `class` adds to the rights `held` before it, read
+/// apart from `class::grants_step`: a right of the class's row of
+/// `class::CLASSES` by name, or the refusal of an empty piece, a number, a
+/// name the row does not hold or a right already held, in that order.
+fn grants_step_reading(class: &str, held: u16, piece: &[u8]) -> Result<u16, GrantsRefusal>
+{
+    if piece.is_empty()
+    {
+        return Err(GrantsRefusal::Form);
+    }
+    if number(piece)
+    {
+        return Err(GrantsRefusal::RawBit);
+    }
+    let row = class::CLASSES.iter().find(|c| c.class == class);
+    let Some(right) = row.and_then(|c| c.rights.iter().find(|r| r.name.as_bytes() == piece))
+    else
+    {
+        return Err(GrantsRefusal::UnknownRight);
+    };
+    if held & right.right.raw() != 0
+    {
+        return Err(GrantsRefusal::RepeatedRight);
+    }
+    Ok(held | right.right.raw())
+}
+
+/// `class::grants_kind` reads the first piece `piece` of a `grants` value as
+/// [`grants_kind_reading`] does.
+pub(crate) fn grants_kind_holds(piece: &[u8])
+{
+    assert_eq!(
+        class::grants_kind(piece),
+        grants_kind_reading(piece),
+        "a grants kind misread"
+    );
+}
+
+/// `class::grants_step` adds the right a later piece `piece` of a `grants`
+/// value of a class file of class `class` names to the rights `held` as
+/// [`grants_step_reading`] does: the same rights or the same refusal; and
+/// the rights it gives are within those devmgr mints a class with
+/// (`ipc::devmgr_labels::CLASS_RIGHTS`) when `held` is.
+pub(crate) fn grants_step_holds(class: &str, held: Rights, piece: &[u8])
+{
+    let got = class::grants_step(class::class_rights(class), held, piece);
+    assert_eq!(
+        got.map(Rights::raw),
+        grants_step_reading(class, held.raw(), piece),
+        "a grants right misread"
+    );
+    if let Ok(rights) = got
+        && ipc::devmgr_labels::CLASS_RIGHTS.contains(held)
+    {
+        assert!(
+            ipc::devmgr_labels::CLASS_RIGHTS.contains(rights),
+            "a grant outside the class rights"
+        );
+    }
 }
 
 /// `class::parse_grants` reads the `grants` value `value` of a class file
 /// of class `class` as [`grants_reading`] does: the same rights or the same
 /// refusal; and the rights it takes are within those devmgr mints a class with
-/// (`ipc::devmgr_labels::CLASS_RIGHTS`).
+/// (`ipc::devmgr_labels::CLASS_RIGHTS`). Each piece the value is split into at
+/// `+` is read as [`grants_kind_holds`] and [`grants_step_holds`] state, the
+/// checks the Kani proofs make of every short piece.
 pub(crate) fn grants_holds(class: &str, value: &[u8])
 {
     let got = class::parse_grants(class::class_rights(class), value);
@@ -335,6 +389,19 @@ pub(crate) fn grants_holds(class: &str, value: &[u8])
             ipc::devmgr_labels::CLASS_RIGHTS.contains(rights),
             "a grant outside the class rights"
         );
+    }
+    let mut pieces = value.split(|&b| b == b'+');
+    let kind = pieces.next().unwrap_or_default();
+    grants_kind_holds(kind);
+    let mut held = Rights::NONE;
+    for piece in pieces
+    {
+        grants_step_holds(class, held, piece);
+        match class::grants_step(class::class_rights(class), held, piece)
+        {
+            Ok(more) => held = more,
+            Err(_) => break,
+        }
     }
 }
 

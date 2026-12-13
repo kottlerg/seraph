@@ -288,42 +288,73 @@ pub fn parse_grants(rights: &[ClassRight], value: &[u8]) -> Result<Rights, Grant
         return Err(GrantsRefusal::Form);
     }
     let mut pieces = value.split(|&b| b == b'+');
-    let kind = pieces.next().unwrap_or_default();
-    if kind.is_empty()
-    {
-        return Err(GrantsRefusal::Form);
-    }
-    if is_number(kind)
-    {
-        return Err(GrantsRefusal::RawBit);
-    }
-    if kind != GRANTED_KIND.as_bytes()
-    {
-        return Err(GrantsRefusal::Kind);
-    }
+    grants_kind(pieces.next().unwrap_or_default())?;
     let mut held = Rights::NONE;
     for piece in pieces
     {
-        if piece.is_empty()
-        {
-            return Err(GrantsRefusal::Form);
-        }
-        if is_number(piece)
-        {
-            return Err(GrantsRefusal::RawBit);
-        }
-        let right = rights
-            .iter()
-            .find(|r| r.name.as_bytes() == piece)
-            .ok_or(GrantsRefusal::UnknownRight)?
-            .right;
-        if held.contains(right)
-        {
-            return Err(GrantsRefusal::RepeatedRight);
-        }
-        held = held.union(right);
+        held = grants_step(rights, held, piece)?;
     }
     Ok(held)
+}
+
+/// Whether `piece`, the first piece of a `grants` value, names
+/// [`GRANTED_KIND`].
+///
+/// # Errors
+///
+/// [`GrantsRefusal::Form`] for an empty piece, [`GrantsRefusal::RawBit`] for
+/// a number, and [`GrantsRefusal::Kind`] for any other name.
+pub fn grants_kind(piece: &[u8]) -> Result<(), GrantsRefusal>
+{
+    if piece.is_empty()
+    {
+        return Err(GrantsRefusal::Form);
+    }
+    if is_number(piece)
+    {
+        return Err(GrantsRefusal::RawBit);
+    }
+    if piece != GRANTED_KIND.as_bytes()
+    {
+        return Err(GrantsRefusal::Kind);
+    }
+    Ok(())
+}
+
+/// The rights `held` with the right `piece` names added, `piece` being a
+/// piece after the first of a `grants` value of a class whose drivers'
+/// client kind has the rights `rights`.
+///
+/// # Errors
+///
+/// [`GrantsRefusal::Form`] for an empty piece, [`GrantsRefusal::RawBit`] for
+/// a number, [`GrantsRefusal::UnknownRight`] for a name none of `rights`
+/// has, and [`GrantsRefusal::RepeatedRight`] for a right `held` already
+/// holds.
+pub fn grants_step(
+    rights: &[ClassRight],
+    held: Rights,
+    piece: &[u8],
+) -> Result<Rights, GrantsRefusal>
+{
+    if piece.is_empty()
+    {
+        return Err(GrantsRefusal::Form);
+    }
+    if is_number(piece)
+    {
+        return Err(GrantsRefusal::RawBit);
+    }
+    let right = rights
+        .iter()
+        .find(|r| r.name.as_bytes() == piece)
+        .ok_or(GrantsRefusal::UnknownRight)?
+        .right;
+    if held.contains(right)
+    {
+        return Err(GrantsRefusal::RepeatedRight);
+    }
+    Ok(held.union(right))
 }
 
 /// Whether `piece` is a number: one or more ASCII digits.
@@ -334,47 +365,72 @@ fn is_number(piece: &[u8]) -> bool
 
 /// Bounded proofs of the class-file parser's contract (`crate::property`,
 /// docs/testing.md § Bounded verification, Parser proofs): the `grants`
-/// value, the one value the parser decodes, is read exactly by
-/// [`parse_grants`], with the rights the property's own reading gives, each
-/// within the class's row and within `ipc::devmgr_labels::CLASS_RIGHTS`, or
-/// the same refusal, on every value up to the bounds below. What lies outside
-/// them is the line grammar (`svc_grammar::entries`), the key dispatch, the
-/// class name check and the pick of the class's row in [`parse_class`]; the
-/// fuzz target `svcmgr-defs`, the replay of the checked-in inputs and the
-/// unit tests check them.
+/// value, the one value the parser decodes, is read by its steps, its first
+/// piece by [`grants_kind`] and each later piece by [`grants_step`], and each
+/// step is read exactly, with the rights the property's own reading gives,
+/// each within the class's row and within `ipc::devmgr_labels::CLASS_RIGHTS`,
+/// or the same refusal, on every piece up to the bounds below. What lies
+/// outside them is the split of the value at `+` and its empty-value and
+/// whitespace refusals in [`parse_grants`], the line grammar
+/// (`svc_grammar::entries`), the key dispatch, the class name check and the
+/// pick of the class's row in [`parse_class`]; the fuzz target
+/// `svcmgr-defs`, the replay of the checked-in inputs and the unit tests
+/// check them, the whole value against the property's own reading.
 #[cfg(kani)]
 mod proofs
 {
+    use ipc::badge::Rights;
+
     use crate::property;
 
-    /// Every value of at most 18 bytes of a class whose row names two rights
-    /// (`serial`, `write` and `read`) is read exactly: 18 bytes hold both
-    /// rights named (`client+write+read`, 17 bytes), a right named twice
-    /// (`client+read+read`, 16), a raw bit position in place of the kind or a
-    /// right, another kind, and each empty piece. The longest loop is a search
-    /// over the value's bytes, so an unwind bound of the length and two covers
-    /// it.
+    /// Every first piece of at most 8 bytes is read exactly: 8 bytes hold the
+    /// empty piece, `client` (6 bytes) and every name that differs from it in
+    /// a byte or by one or two bytes more, and the numbers a raw bit position
+    /// takes. The longest loop is the walk of the piece's bytes, so an unwind
+    /// bound of the length and two covers it.
     #[kani::proof]
-    #[kani::unwind(20)]
-    fn every_short_grants_value_of_a_class_with_rights_is_read_exactly()
+    #[kani::unwind(10)]
+    fn every_short_grants_kind_is_read_exactly()
     {
-        let bytes: [u8; 18] = kani::any();
+        let bytes: [u8; 8] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= bytes.len());
-        property::grants_holds("serial", &bytes[..len]);
+        property::grants_kind_holds(&bytes[..len]);
     }
 
-    /// Every value of at most 10 bytes of a class with no row is read exactly:
-    /// 10 bytes hold the kind alone (`client`, 6 bytes) and with a right
-    /// after it, which such a class refuses.
+    /// Every later piece of at most 7 bytes, added to any rights of a class
+    /// whose row names two rights (`serial`, `write` and `read`), is read
+    /// exactly: 7 bytes hold the empty piece, each right's name (`write`, 5
+    /// bytes) and every name that differs from one in a byte or by a byte or
+    /// two more, and the numbers a raw bit position takes; rights that already
+    /// hold the piece's right give the repeat. The longest loop is the walk of
+    /// the piece's bytes, so an unwind bound of the length and two covers it.
     #[kani::proof]
-    #[kani::unwind(12)]
-    fn every_short_grants_value_of_a_class_with_no_row_is_read_exactly()
+    #[kani::unwind(9)]
+    fn every_short_grants_right_of_a_class_with_rights_is_read_exactly()
     {
-        let bytes: [u8; 10] = kani::any();
+        let held = Rights::from_raw(kani::any());
+        kani::assume(held.is_some());
+        let bytes: [u8; 7] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= bytes.len());
-        property::grants_holds("test-dma", &bytes[..len]);
+        if let Some(held) = held
+        {
+            property::grants_step_holds("serial", held, &bytes[..len]);
+        }
+    }
+
+    /// Every later piece of at most 7 bytes of a class with no row is read
+    /// exactly: such a class refuses every right, `write` and `read` among
+    /// them.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn every_short_grants_right_of_a_class_with_no_row_is_read_exactly()
+    {
+        let bytes: [u8; 7] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        property::grants_step_holds("test-dma", Rights::NONE, &bytes[..len]);
     }
 }
 

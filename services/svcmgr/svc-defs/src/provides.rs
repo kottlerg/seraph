@@ -348,20 +348,21 @@ mod proofs
         property::entry_holds("stopsrc", &bytes[..len]);
     }
 
-    /// Every entry of at most 26 bytes of the recipe of a provider whose
-    /// client kind has a right (sessiond, `operator`) is read exactly: 26
-    /// bytes hold a one-byte name with the right named once and `:grant`
-    /// (`s:client+operator:grant`, 23 bytes), the right named twice
-    /// (`s:client+operator+operator`, 26), a right the kind does not define,
-    /// and a raw bit position in place of a right.
+    /// Every entry of at most 20 bytes of the recipe of a provider whose
+    /// client kind has a right (acpid, `power`) is read exactly: 20 bytes hold
+    /// a one-byte name with the right named once and `:grant`
+    /// (`a:client+power:grant`, 20 bytes), the right named twice
+    /// (`a:client+power+power`, 20), a right the kind does not define, and a
+    /// raw bit position in place of a right. The longest loop is a search over
+    /// the entry's bytes, so an unwind bound of the length and two covers it.
     #[kani::proof]
-    #[kani::unwind(28)]
+    #[kani::unwind(22)]
     fn every_short_entry_of_a_provider_with_a_right_is_read_exactly()
     {
-        let bytes: [u8; 26] = kani::any();
+        let bytes: [u8; 20] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= bytes.len());
-        property::entry_holds("sessiond", &bytes[..len]);
+        property::entry_holds("acpid", &bytes[..len]);
     }
 
     /// Every entry of at most 12 bytes of the recipe of a provider with no row

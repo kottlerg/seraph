@@ -238,8 +238,7 @@ its class:
   heuristic rather than named by firmware. Every range the memory map describes is
   subtracted, `EfiReservedMemoryType` and MMIO included, so only the map's holes
   remain. Firmware-reserved DRAM inside such a window (SMM memory, graphics stolen
-  memory) and firmware runtime MMIO (OVMF's flash just below the 64-bit window) therefore
-  never become apertures.
+  memory) and firmware runtime MMIO therefore never become apertures.
 - **MMIO descriptors** are no source. The UEFI specification gives
   `EfiMemoryMappedIO` and `EfiMemoryMappedIOPortSpace` one use, the ranges the
   firmware's runtime services need mapped, and leaves the description of the

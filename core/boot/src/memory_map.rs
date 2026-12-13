@@ -1236,16 +1236,11 @@ mod tests
     #[test]
     fn the_aperture_capacity_holds_the_worst_case_derivation()
     {
-        // Disjoint MMIO descriptors, which derive no aperture, and full seed
-        // buffers of disjoint three-page windows, each cut in two by a one-page
-        // descriptor in its middle (RAM in a named seed, MMIO in a heuristic
-        // window), so half the apertures start at the end of a clipped
-        // descriptor and the derivation fills the capacity exactly.
+        // Full seed buffers of disjoint three-page windows, each cut in two by a
+        // one-page descriptor in its middle (RAM in a named seed, MMIO in a
+        // heuristic window), so half the apertures start at the end of a
+        // clipped descriptor and the derivation fills the capacity exactly.
         let mut descs = Vec::new();
-        for i in 0..40u64
-        {
-            descs.push(mmio_desc(0x1_0000_0000 + i * 0x20_0000, 1));
-        }
         let mut seeds = Vec::new();
         let mut heuristic = Vec::new();
         for i in 0..SEEDS_PER_CLASS as u64
@@ -1268,9 +1263,8 @@ mod tests
         let mut out = vec![ap(0, 0); capacity];
         // SAFETY: `descs` is a live, aligned descriptor array covering `map_size`.
         let n = unsafe { derive_mmio_apertures(&uefi_map, &seeds, &heuristic, &mut out) };
-        assert_eq!(n, 4 * SEEDS_PER_CLASS);
-        assert_eq!(capacity, 40 + 4 * SEEDS_PER_CLASS);
-        assert!(n <= capacity);
+        assert_eq!(n, capacity);
+        assert_eq!(capacity, 4 * SEEDS_PER_CLASS);
         let derived = pairs(&out[..n]);
         assert!(derived.contains(&(0x2_0000_0000, 0x1000)));
         assert!(derived.contains(&(0x2_0000_2000, 0x1000)));

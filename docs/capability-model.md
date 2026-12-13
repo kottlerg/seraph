@@ -1007,12 +1007,13 @@ wherever the capability went:
 - At the session's end the creator revokes the original, which reaches every capability derived
   from it in every CSpace (§ Revocation), and tells the server, which frees its records of the
   session. No revoke waits on the server.
-- A restarted server that keeps its records across a restart (a server session, by default) is
-  handed its live sessions' receive sides again, and the capabilities clients hold outlive the
-  restart. A server whose state its restart loses (a filesystem driver) is restarted revoke and
-  re-resolve: the creator revokes the original, so every capability minted for the session fails
-  closed, and makes a fresh endpoint for the new instance
-  ([storage.md](storage.md) § Failure and Revocation Invariants).
+- A restarted server whose session capabilities name nothing its restart loses is handed its live
+  sessions' receive sides again, and the capabilities clients hold outlive the restart: a server
+  session that keeps its records (the default), and logd, whose log capabilities name only their
+  session's record, which the creator hands the new instance with the receive side. A server whose
+  state its restart loses (a filesystem driver) is restarted revoke and re-resolve: the creator
+  revokes the original, so every capability minted for the session fails closed, and makes a fresh
+  endpoint for the new instance ([storage.md](storage.md) § Failure and Revocation Invariants).
 
 sessiond is the creator for the session's vfsd and logd endpoints and for the endpoints a server
 session declares, and vfsd for each fs driver a session's walks reach

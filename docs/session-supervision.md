@@ -39,9 +39,9 @@ Elsewhere:
 ## Implementation Status
 
 § Today states the system as built. Elsewhere, what the code builds today is stated as fact (the
-procmgr mechanism of § procmgr Mechanism but its last two items, the attribution to a session's
-node, the stop sources and oomd's order), and the parts below state design intent, not yet
-implemented, each under the Issue that builds it; the PR that builds a part removes its row.
+procmgr mechanism of § procmgr Mechanism but the tree attributes of its last item, the attribution
+to a session's node, the stop sources and oomd's order), and the parts below state design intent,
+not yet implemented, each under the Issue that builds it; the PR that builds a part removes its row.
 
 | Part | Issue |
 |---|---|
@@ -215,8 +215,12 @@ profile to the authority its processes receive, stay in sessiond and out of ever
   capabilities in its bootstrap rounds, and starts it. A session starts only after the sessions
   and services its profile `requires`. sessiond hands a session no capability that svcmgr
   publishes seed-only, its own seeds included (the session-creator capability, vfsd's and logd's
-  session-minter capabilities), save the exception for test images that
-  [Testing](testing.md) states.
+  session-minter capabilities). The one exception is a test image's (design intent,
+  [#2120](https://github.com/kottlerg/seraph/issues/2120), which states it in
+  [Testing](testing.md)): sessiond's recipe there is seeded `pwrmgr.shutdown`, and only while it
+  holds that seed does sessiond hand the test profile's leader, as named capabilities, the
+  test-image seeds that profile names (`pwrmgr.shutdown`, `logd.query`, `logd.control`,
+  `pwrmgr.deny`); without the seed it refuses the field.
 - **Restart.** A server session that ends, by its leader's end or an oomd stop, is started again as
   a new session of its profile under the profile's restart limit and backoff. The originals of its
   declared endpoints are held for the profile, not the session (§ Per-session endpoints), so its
@@ -254,7 +258,7 @@ session's end; no revoke waits on the server the endpoint reaches.
 |---|---|---|
 | vfsd | sessiond, over vfsd's seed-only session-minter capability; vfsd charges its records for the session to a charge-only handle of the session's services node | every node capability the session's walks reach in vfsd's root: the owner's directory, the stores the profile's sets name, each space granted to the owner, and what the operator option exposes |
 | Each fs driver the session's walks reach | vfsd, the first time a walk of the session reaches the driver; at the driver's restart vfsd revokes it, so every capability minted on it fails closed, and creates a fresh one for the new driver | every node, open and filesystem-session capability for the session |
-| logd | sessiond, over logd's seed-only session-minter capability, with the owner, the profile's name and the origin class | nothing: procmgr mints each of the session's processes' log capability from the session's source (§ procmgr Mechanism) |
+| logd | sessiond, over logd's seed-only session-minter capability, with the owner, the profile's name and the origin class; a restarted logd, which serves a fresh table, is handed each live session's receive side and record again, so the endpoint and every log capability minted from it persist | nothing: procmgr mints each of the session's processes' log capability from the session's source (§ procmgr Mechanism) |
 | A server session's declared endpoints | sessiond, from the profile's `endpoints` | a SEND for each client session whose profile names the endpoint in `uses` and which image policy admits, badged with an identity sessiond draws for that (client, endpoint) pair, never reused within a boot |
 | The view service | the view service | the session namespace's entries and every view's root |
 
@@ -357,7 +361,9 @@ What procmgr records and guarantees. The labels and their wire format are
   subtree. procmgr reads a child's subtree pages from memmgr with `QUERY_MEMORY_USAGE` over the
   memmgr SEND it holds for that child, which carries the child's memmgr badge, so memmgr needs no
   new label. The handle is the authority: its holder may already destroy the process with every
-  process below it, and the badge only names one of its children.
+  process below it, and the badge only names one of its children. On a job root's launcher handle,
+  procmgr also lists the jobs below the root and destroys one, named by a key of the listing
+  (design intent, #2133; [Process Lifecycle](process-lifecycle.md) § Jobs and Job Control).
 - **End post.** procmgr keeps the death relay a create request carries (`CREATE_DEATH_RELAY`) for
   the child's life and posts the child's end to it once, whoever ends the child: a terminal fault in
   any thread as the fault class, and an exit as the exit reason, at the reap; a destroy, a
@@ -451,12 +457,14 @@ the one class, and sessiond its one source.
   holds, and oomd holds no process handle. svcmgr serves the shared labels for the service class, a
   service's key naming its table slot and instance.
 - **sessiond's candidates.** Each job, with the pages of its processes; each session, with its
-  node's subtree pages; and the configuration reader while it runs. The stop of a job destroys
-  every process of its job id, and the job's starter sees the job end through its observation. The
-  stop of a session destroys the leader, which ends the session. Jobs by job id and the reader as a
-  candidate are design intent (#2133, #2156): today a job is a child of the leader, listed with the
-  subtree pages procmgr's child list gives, and its stop destroys that child with its subtree, the
-  starter seeing it end through its death relay.
+  node's subtree pages; and the configuration reader while it runs. sessiond lists a session's jobs
+  and stops one through the leader's launcher handle ([Process Lifecycle](process-lifecycle.md) §
+  Jobs and Job Control, **Jobs below a root**). The stop of a job destroys every process of the job,
+  and the job's starter sees the job end through its observation. The stop of a session destroys the
+  leader, which ends the session. Jobs by job id and the reader as a candidate are design intent
+  (#2133, #2156): today a job is a child of the leader, listed with the subtree pages procmgr's
+  child list gives, and its stop destroys that child with its subtree, the starter seeing it end
+  through its death relay.
 - **Rank encoding.** A job of a session ranks `r` and the session `2^32 + r`, where `r < 2^32` is
   the rank image policy gives the session's profile, so no session ranks below any job. Today a job
   ranks `RANK_JOB` (0) and a session `RANK_SESSION` (1).

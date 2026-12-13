@@ -527,6 +527,12 @@ process as a concept below the language runtimes
   its memory. A job-control handle carries `STOP`, `CONTINUE`, `INTERRUPT` and `OBSERVE`. `NARROW`
   is the only way to a narrower handle. Each verb acts on what its handle names: one process, or a
   whole job.
+- **Jobs below a root.** The launcher handle of a process `CONFIGURE_TREE` marked a job root (a
+  session's leader) also carries `LIST_JOBS`, which lists the jobs whose first process the root
+  created, each under an opaque key drawn per listing and with the pages of its processes, and
+  `DESTROY_JOB`, which destroys every process of the job a key names; a key names no job id, and
+  the destroy of a job that has ended is refused. sessiond uses them for its stop candidates
+  ([session-supervision.md](session-supervision.md) § Stop Sources).
 - **Observation.** `OBSERVE` binds an observer, to which procmgr posts every end of what the handle
   names (an exit, a destroy, a reap) with its cause and event code, and each stop and continue.
 - **Interrupt.** `INTERRUPT(code, default)` delivers an opaque code to the process's main thread as

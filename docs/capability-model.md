@@ -828,10 +828,10 @@ endpoint and memmgr, which mint and decode their badges through the badge type
 `ipc::badge::Badge`
 ([procmgr IPC Interface](../services/procmgr/docs/ipc-interface.md) § Messages;
 [memmgr IPC Interface](../services/memmgr/docs/ipc-interface.md) § Badge
-Discipline). procmgr's launcher, job-control, view-installer and
-session-creator kinds are design intent; not yet implemented. Every other
-endpoint this section names is design intent; not yet implemented: it gates its
-labels as § Verb-bit authority pattern says.
+Discipline). procmgr's launcher, job-control, view-installer, session-creator
+and job-root kinds are design intent; not yet implemented. Every other endpoint
+this section names is design intent; not yet implemented: it gates its labels
+as § Verb-bit authority pattern says.
 
 Every endpoint that gates labels on its callers' badges reads a badge as three
 fields:

@@ -309,7 +309,7 @@ const fn counted<const CODE: u8, const RIGHTS: u32>() -> KindRights
 const ENDPOINT_KINDS: &[&[KindRights]] = &[
     // procmgr's main endpoint: the client, the process handle and the release
     // token, then, counted, the launcher handle, the job-control handle, the
-    // view installer and the session creator.
+    // view installer, the session creator and the job root.
     &[
         KindRights {
             kind: Kind::CLIENT,

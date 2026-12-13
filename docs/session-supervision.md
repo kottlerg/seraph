@@ -324,4 +324,5 @@ when sessiond refused the open, as ruststd's `std::os::seraph::process::SessionS
 
 ## Summarized By
 
+[Application Model](application-model.md), [Filesystem Layout](filesystem-layout.md),
 [Supervision](supervision.md)

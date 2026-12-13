@@ -1,0 +1,267 @@
+# Filesystem Layout
+
+The names of Seraph's tree: the machine's tree of `/system`, `/data/machine` and `/data/owners`,
+the owners every persistent byte of a session belongs to, the names of a session's namespace, and
+the compatibility mapping that ported programs read.
+
+---
+
+## Scope
+
+This document is authoritative for:
+
+- The machine's tree: what lives under `/system`, `/data/machine` and `/data/owners`, and who
+  writes each.
+- Owners: their identifiers, the owner directory's layout, spaces, and what the tree does while
+  owners' storage is absent.
+- The names of the session namespace, the tree each names, and where each lies in storage.
+- The names a launch view holds that no other view holds.
+- The compatibility mapping: the variables a language runtime sets and the compatibility paths it
+  resolves.
+
+Elsewhere:
+
+- The session and launch views as a mechanism (absent entries, forwarded entries, the trees passed
+  down a job, the working directory) are [Namespace Model](namespace-model.md)'s.
+- Which entries an app holds, by its declarations, its asks and its grants, are
+  [Application Model](application-model.md)'s.
+- How vfsd composes its root and mounts the partitions is [Storage](storage.md)'s, and the image's
+  staging is [Build System](build-system.md)'s.
+
+---
+
+## Implementation Status
+
+§ Today states the tree as built. Every other section states design intent, not yet implemented;
+the table names the Issue that builds each part, and the PR that builds it removes its row.
+
+| Part | Issue |
+|---|---|
+| `/system`: `kernel`, `services`, `config`, `tests` (§ The machine's tree) | #2121 |
+| `/data/machine` on the root, `/data/owners` the data partition, never served from the root (§ The machine's tree) | #2122 |
+| The image store `/system/apps` and the image set (§ The machine's tree) | #2130 |
+| The machine store and the machine set (§ The machine's tree) | #2147 |
+| The terminal at `/system/services/terminal` (§ The machine's tree) | #2150 |
+| `/programs` removed (§ Today, § Session view) | #2151 |
+| Owner identifiers and the owner registry (§ Owners) | #2136 |
+| An owner's directory created on its first session; the loss of owners' storage (§ Owners) | #2138 |
+| Spaces (§ Owners) | #2156 |
+| The session view: `/apps`, `/commands`, `/files`, `/settings`, `/spaces`, the operator option (§ Session view) | #2141 |
+| `/scratch`, `/temp`, `/runtime`, the recovery console (§ Owners, § Session view) | #2142 |
+| App trees served from the store (§ Session view) | #2143 |
+| Launch views, `/self`, `/tmp`, containers and groups (§ Session view, § Launch view) | #2144 |
+| `/volumes` (§ Session view) | #2145 |
+| The compatibility variables (§ Compatibility mapping) | #2152 |
+| `/unattended` (§ Owners, § Session view) | #2171 (v0.5.0) |
+| Designated items at their own paths (§ Launch view) | #153 (v0.6.0) |
+| The split `/home` and libc's compatibility paths (§ Compatibility mapping) | #2177 (v0.7.0) |
+| `/usr/share/<x>` and `/etc/<x>` from apps that declare `provides-compat` (§ Compatibility mapping) | #2180 (v0.7.0) |
+| A boot environment as one dataset (§ The machine's tree) | #2012 (v0.2.10) |
+
+---
+
+## Today
+
+The root filesystem holds `/boot` (the kernel and the bootloader), `/services` (with
+`services/drivers/` and `services/fs/`), `/programs`, `/tests` and `/config`, as the image
+stages them ([Build System](build-system.md) § Build Output: the Sysroot). vfsd mounts the ESP at
+`/esp` and the boot disk's `SERAPH_DATA` partition at `/data`, each best-effort, and serves the
+root filesystem's own `/data` when the partition is absent ([Storage](storage.md) § GPT Role-GUID
+Discovery). Logs and cores are written under `/log` and `/crash`. A session's leader receives
+sessiond's recipe namespace, the system root in the default image
+([Session Supervision](session-supervision.md) § sessiond and usermgr). No owner, view or app
+exists.
+
+| Today | Moves to | Issue |
+|---|---|---|
+| `/boot` | `/system/kernel` | #2121 |
+| `/services` | `/system/services` | #2121 |
+| `/config` | `/system/config` | #2121 |
+| `/tests` | `/system/tests` | #2121 |
+| `/data` (the data partition) | `/data/owners` | #2122 |
+| `/log`, `/crash` | `/data/machine/log`, `/data/machine/crash` | #2122 |
+| `/programs` | the base programs as apps, found through `/commands` | #2151 |
+
+---
+
+## Principles
+
+- **No inherited hierarchy.** The tree follows no FHS. Each top-level name has one writer and one
+  lifetime, and a ported program's expected paths are compatibility names (§ Compatibility
+  mapping).
+- **One image, one tree.** Everything one image release defines lives under `/system`, so a boot
+  environment is one dataset, and only the updater writes it.
+- **Machine state apart from owners' storage.** Machine state lives on the root partition, mounted
+  whenever the system runs, and never shares a filesystem without quotas with owners' storage.
+  vfsd never serves a `/data/owners` path from the root filesystem.
+- **Every persistent byte of a session belongs to an owner** (§ Owners).
+- **One name per thing in a session.** Every entry any view of a session holds lies at one path of
+  the session namespace and names the same tree in every view that holds it. The only names one
+  process holds and another does not see the same are `/self` and `/scratch` (§ Launch view).
+- **A name grants nothing.** A path names a node within a view; the capability the view holds is
+  the authority ([Namespace Model](namespace-model.md) § Principles).
+
+---
+
+## The machine's tree
+
+vfsd's root, which no session's view holds whole:
+
+| Path | Holds | Written by |
+|---|---|---|
+| `/system/kernel/` | the kernel and the bootloader | the updater |
+| `/system/services/` | the services, with `drivers/` and `fs/`, and the terminal | the updater |
+| `/system/config/` | the image's configuration: service recipes, device classes, platform tables, the bundle lists, the storage statement (`vfsd/`), session profiles (`profiles/`), image grants (`grants/`), image policy (`sessiond/policy.conf`), and the image set (`apps.set`) | the updater |
+| `/system/apps/` | the image store, apps by seal hash | the updater |
+| `/system/tests/` | the harnesses, testers and fixtures, and in test images the test sets and their stores | the updater |
+| `/data/machine/config/` | the provisioning statement: its index, `trust/`, machine profiles and grants, and the machine set (`apps.set`) | written off the machine, signed in the machine-configuration role |
+| `/data/machine/apps/` | the machine store | the updater |
+| `/data/machine/state/<service>/` | a service's state, the directory its recipe's `state` field names | that service |
+| `/data/machine/log/` | persisted log records | logdisk |
+| `/data/machine/crash/` | crash blocks and cores | crashd |
+| `/data/owners/` | the data partition: one directory per owner (§ Owners) | vfsd, sessiond's sessions |
+| `/esp` | the ESP, derived state ([Boot Media](boot-media.md)) | the image's tools |
+
+- Until the updater exists (#2176, v0.9.0), the image's tree is written when the image is built,
+  and changes only with the image.
+- A boot environment is `/system` as one dataset, selected at boot (#2012, v0.2.10).
+- `/data/machine` lives on the root partition, so logs, cores and service state remain when the
+  data partition is absent or full.
+
+---
+
+## Owners
+
+An owner is the holder of persistent storage. Every byte a session writes to persistent storage
+belongs to its session's owner, and an owner holds nothing outside its directory.
+
+- **Identifier.** An owner is named by a 128-bit identifier, written as 32 lower-case hexadecimal
+  digits. An image profile's owner is derived: the first 128 bits of SHA-512 over the pin of the
+  root that verified the image's profile and the profile's name, so it needs no stored state and
+  the console never depends on `/data`. Every other owner's identifier is drawn at random when its
+  record is made.
+- **The registry.** Machine-profile owners and space owners are recorded in sessiond's owner
+  registry under `/data/machine/state/sessiond/`: identifier, kind, label and source, in
+  fixed-size records each with a checksum. A record that fails to decode refuses its owner's
+  sessions and no other owner's. `owner` is never a profile field.
+- **Accounts** are owners from v0.5.0 (#152).
+
+**The owner directory**, `/data/owners/<owner id>/`:
+
+| Path | Holds |
+|---|---|
+| `files/` | the owner's files |
+| `settings/<root pin>/<identifier>/` | an app's own settings |
+| `settings/common/` | ported tools' dotfiles and XDG configuration |
+| `containers/<root pin>/<identifier>/<instance>/` | an app's container for one instance, with `state/` and `cache/` |
+| `groups/<root pin>/<group name>/` | a group's shared storage |
+| `unattended/` | an account's delegation to its linger sessions, with `files/`, `settings/`, `containers/`, `groups/` and `crash/` (#2171, v0.5.0) |
+
+- vfsd creates an owner's directory, with `files/` and `settings/`, on the owner's first session;
+  the view service creates `containers/` and `groups/` entries on first use.
+- **Spaces.** A space is storage with an owner of its own, created by the image's configuration or a
+  provisioning statement and granted to named owners at named rights. A granted owner's sessions
+  reach it at `/spaces/<name>`.
+- **Loss of owners' storage.** When `/data/owners` is absent at boot, or torn down while the system
+  runs, vfsd leaves the node empty, and sessiond hangs up every session that holds owner storage,
+  ends it after its grace, and starts no profile that uses owner storage until the partition
+  returns ([Storage](storage.md)).
+- **The recovery console.** A profile with `persist = none` keeps its owner's storage in memory,
+  ending with the session. The image's recovery console is such a profile, and is the only profile
+  sessiond starts while `/data/owners` is absent.
+
+---
+
+## Session view
+
+The session namespace is the tree a session's view service composes. The leader's view is the
+session namespace, less the containers of apps other than the leader's own; every other view of
+the session is a restriction of it ([Namespace Model](namespace-model.md), design intent there;
+#2119). An entry a view does not hold is absent from it.
+
+| Name | Tree | In storage, or source |
+|---|---|---|
+| `/apps/<identifier>/` | an app's read-only tree, served from its store, every block checked against its seal; the leader's `/apps` holds every app of the session's sets that the profile's `trust` admits, whatever its entries present, in the profile's order | the store, by seal hash |
+| `/commands` | the command-name index of the session's sets | composed by the view service |
+| `/files` | the owner's files | `files/` |
+| `/settings/<identifier>/` | an app's own settings | `settings/<root pin>/<identifier>/` |
+| `/settings/common/` | ported tools' dotfiles and XDG configuration | `settings/common/` |
+| `/containers/<identifier>/state/`, `/cache/` | an app's container for the session's instance | `containers/<root pin>/<identifier>/<instance>/` |
+| `/groups/<group name>/` | a group's shared storage | `groups/<root pin>/<group name>/` |
+| `/scratch` | the job's scratch, its own for each job | memory, charged to the job's node |
+| `/temp` | the session's scratch | memory, charged to the session-scratch node under the jobs node |
+| `/runtime` | rendezvous nodes: sockets and FIFOs; its own tree, beside `/temp` | memory, charged to the session-scratch node |
+| `/volumes/<name>` | a removable medium's or an unlocked volume's root, placed in the session | the root vfsd minted |
+| `/spaces/<name>` | a space granted to the session's owner, listed only to a holder | the space's storage |
+| `/unattended` | the account's linger delegation; no session holds it before v0.5.0 (#2171) | `unattended/` |
+| `/self/` | the process's own entries at a second name (§ Launch view) | the same nodes |
+
+- **Storage mapping.** Within a session an identifier names one app and the profile fixes the
+  instance, so neither the root pin nor the instance is in a session path; the view service maps
+  each path to storage with the root pin the session's sets give the identifier.
+- **`common`** is never an identifier: an identifier has at least two components
+  ([Application Model](application-model.md) § Apps).
+- **`/tmp`** is only a compatibility alias of `/temp` (§ Launch view).
+- **`/volumes/<name>`.** `<name>` is one path component, derived by the server that minted the
+  root from a medium's location or a statement line's path, never from an on-disk label.
+- **The operator option.** A profile may add a read-only view of `/system`; the test profile and
+  the services layer's profiles add it. Until the base programs are apps (#2151), a profile whose
+  leader is not an app also adds a read-only view of `/programs`, and both views end then.
+
+---
+
+## Launch view
+
+A launch view is the session namespace restricted by one launch's grants, and is never wider than
+the leader's view ([Namespace Model](namespace-model.md), design intent there; #2119). Which entries
+it holds is [Application Model](application-model.md)'s (§ Asks and declarations, § Base
+environment); each lies at its session path. Two kinds of name are a process's own:
+
+- **`/self/`**: `bundle` (the process's own app tree, the same node as `/apps/<own id>`), and,
+  as its manifest declares, `settings` (`/settings/<own id>`), `state` and `cache`
+  (`/containers/<own id>/state` and `/cache`). They are the same nodes at a second name, which
+  the view service places, not symbolic links.
+- **`/scratch`**: its job's.
+
+`/tmp` is the same node as `/temp`, held by an entry whose manifest's `compat` declares `tmp` and
+that holds `/temp`. A designated item appears at its own path, each ancestor directory up to the
+root present and listing only the designated items and other granted entries below it (design
+intent for #153, v0.6.0).
+
+---
+
+## Compatibility mapping
+
+A language runtime sets each variable only when it is absent, from what the process's view holds
+([runtime/ruststd/README.md](../runtime/ruststd/README.md)):
+
+| Variable | Value |
+|---|---|
+| `PATH` | `/commands` |
+| `TMPDIR` | `/scratch` |
+| `HOME` | `/files` for a process that holds `/files`; else `/self/state`; else `/scratch` |
+| `XDG_RUNTIME_DIR` | `/runtime`, for a process that holds it |
+| `XDG_CONFIG_HOME` | `/settings/common` for a process that holds it; else `/self/settings` when the manifest declares `settings`; else `/self/state/config`; else `/scratch/config` |
+| `XDG_DATA_HOME` | `/self/state`; else `/scratch` |
+| `XDG_CACHE_HOME` | `/self/cache`; else `/scratch` |
+| `PKG_CONFIG_PATH`, `CMAKE_PREFIX_PATH`, `CPATH`, `LIBRARY_PATH` | computed from the `/apps/<identifier>` trees the process holds other than its own |
+
+The "else" values apply to an entry with no container (`/scratch`) or no settings declaration. The
+computed values are dropped at a spawn across an app boundary.
+
+libc's compatibility work (design intent for #2177, v0.7.0) adds:
+
+- **The split `/home`.** A name under `/home` that begins with `.` resolves into
+  `/settings/common`, for an entry granted `home` or `namespace`, and any other into `/files`, for
+  one granted `files` or `namespace`. `HOME` moves to `/home`, and the XDG variables are left
+  unset for a process that holds `/settings/common`, so their defaults lie under `HOME`.
+- **Paths a ported program expects**, for an entry whose manifest declares them: `/dev/*`,
+  `/proc/self/*`, `/etc/passwd` and `/etc/group` generated from the delivered identity,
+  `/bin/<x>` and `/usr/bin` resolved to `/commands` entries, and `/usr/share/<x>` and
+  `/etc/<x>` from an app whose manifest declares `provides-compat` (#2180).
+
+---
+
+## Summarized By
+
+None

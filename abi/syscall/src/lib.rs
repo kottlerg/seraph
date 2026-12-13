@@ -533,9 +533,11 @@ pub const CAP_INFO_IRQ_MSG_DATA: u64 = 16;
 /// names needs (a routed line, or a message-signaled target), with the
 /// kernel's remappable formats on (`SYS_IRQ_REMAP`): the entry's handle in
 /// bits 15:0, the vector it delivers in bits 23:16, and the destination
-/// CPU's APIC id in bits 63:32 ([`remap_entry_unpack`]). devmgr has the IOMMU
-/// driver write the entry before a device can raise the source. Returns
-/// [`SyscallError::InvalidState`] with remapping off or for a line not
+/// CPU's 32-bit APIC id in bits 55:24 ([`remap_entry_unpack`]). Bits 63:56
+/// are zero, so the word is non-negative as the `i64` a syscall returns,
+/// whatever the APIC id, and no wrapper reads it as an error code. devmgr has
+/// the IOMMU driver write the entry before a device can raise the source.
+/// Returns [`SyscallError::InvalidState`] with remapping off or for a line not
 /// routed, [`SyscallError::NotSupported`] on an architecture with no
 /// interrupt remapping (riscv64), and [`SyscallError::InvalidArgument`] on
 /// another capability type or a range capability.
@@ -637,23 +639,54 @@ pub const THREAD_PLACEMENT_SYNC_LOCAL: u64 = 6;
 /// skips the segment. Zero unless the scan breaks that rule.
 pub const THREAD_PLACEMENT_FRONT_STEALS: u64 = 7;
 
+/// Bit offset and width of the handle in a [`CAP_INFO_IRQ_REMAP_ENTRY`] word.
+const REMAP_ENTRY_HANDLE_SHIFT: u32 = 0;
+const REMAP_ENTRY_HANDLE_BITS: u32 = 16;
+/// Bit offset and width of the vector in a [`CAP_INFO_IRQ_REMAP_ENTRY`] word.
+const REMAP_ENTRY_VECTOR_SHIFT: u32 = REMAP_ENTRY_HANDLE_SHIFT + REMAP_ENTRY_HANDLE_BITS;
+const REMAP_ENTRY_VECTOR_BITS: u32 = 8;
+/// Bit offset and width of the destination APIC id in a
+/// [`CAP_INFO_IRQ_REMAP_ENTRY`] word: a whole x2APIC id.
+const REMAP_ENTRY_APIC_ID_SHIFT: u32 = REMAP_ENTRY_VECTOR_SHIFT + REMAP_ENTRY_VECTOR_BITS;
+const REMAP_ENTRY_APIC_ID_BITS: u32 = 32;
+
+// The fields abut in order and end at or below bit 56, so bits 63:56, the sign
+// bit of the `i64` a syscall returns among them, stay zero: a widened field
+// that reached them would make `cap_info` read a successful answer as an error.
+const _: () = assert!(
+    REMAP_ENTRY_APIC_ID_SHIFT + REMAP_ENTRY_APIC_ID_BITS <= 56,
+    "a CAP_INFO_IRQ_REMAP_ENTRY field reaches bits 63:56"
+);
+
+/// The masks of the three fields' widths, at bit 0.
+const REMAP_ENTRY_HANDLE_MASK: u64 = (1 << REMAP_ENTRY_HANDLE_BITS) - 1;
+const REMAP_ENTRY_VECTOR_MASK: u64 = (1 << REMAP_ENTRY_VECTOR_BITS) - 1;
+const REMAP_ENTRY_APIC_ID_MASK: u64 = (1 << REMAP_ENTRY_APIC_ID_BITS) - 1;
+
 /// The word [`CAP_INFO_IRQ_REMAP_ENTRY`] answers, from a remapping entry's
-/// handle, the vector it delivers, and its destination APIC id.
+/// handle, the vector it delivers, and its destination APIC id: the handle in
+/// bits 15:0, the vector in bits 23:16, and the APIC id in bits 55:24, leaving
+/// bits 63:56, the sign bit among them, zero. A vector is a byte: `vector`'s
+/// bits above 7 are dropped, and every caller passes a vector below 256.
 #[must_use]
 pub const fn remap_entry_pack(handle: u16, vector: u32, apic_id: u32) -> u64
 {
-    (handle as u64) | (((vector & 0xFF) as u64) << 16) | ((apic_id as u64) << 32)
+    ((handle as u64) << REMAP_ENTRY_HANDLE_SHIFT)
+        | (((vector as u64) & REMAP_ENTRY_VECTOR_MASK) << REMAP_ENTRY_VECTOR_SHIFT)
+        | ((apic_id as u64) << REMAP_ENTRY_APIC_ID_SHIFT)
 }
 
 /// The handle, vector, and destination APIC id a
-/// [`CAP_INFO_IRQ_REMAP_ENTRY`] word carries.
+/// [`CAP_INFO_IRQ_REMAP_ENTRY`] word carries. Bits 63:56 are not read: the
+/// kernel answers them zero ([`remap_entry_pack`]), and `cap_info` returns any
+/// word with bit 63 set as an error before it reaches this function.
 #[must_use]
 pub const fn remap_entry_unpack(word: u64) -> (u16, u8, u32)
 {
     (
-        (word & 0xFFFF) as u16,
-        ((word >> 16) & 0xFF) as u8,
-        (word >> 32) as u32,
+        ((word >> REMAP_ENTRY_HANDLE_SHIFT) & REMAP_ENTRY_HANDLE_MASK) as u16,
+        ((word >> REMAP_ENTRY_VECTOR_SHIFT) & REMAP_ENTRY_VECTOR_MASK) as u8,
+        ((word >> REMAP_ENTRY_APIC_ID_SHIFT) & REMAP_ENTRY_APIC_ID_MASK) as u32,
     )
 }
 
@@ -3049,5 +3082,31 @@ mod tests
                 Err(error as i64)
             );
         }
+    }
+
+    // Defect guarded: a destination APIC id with bit 31 set (an x2APIC id the
+    // boot admits) packed into the sign bit, so `cap_info` reads the entry of a
+    // query that succeeded as an error code, or a field that loses bits or
+    // spills into its neighbour on the round trip.
+    #[test]
+    fn remap_entry_word_is_non_negative_and_round_trips_every_apic_id()
+    {
+        for apic_id in [0, 0xFF, 0x7FFF_FFFF, 0x8000_0000, u32::MAX]
+        {
+            for (handle, vector) in [(0, 0), (u16::MAX, 0xFF), (0x1234, 0x21)]
+            {
+                let word = remap_entry_pack(handle, u32::from(vector), apic_id);
+                assert!(
+                    word.cast_signed() >= 0,
+                    "{handle:#x}/{vector:#x}/{apic_id:#x} packs to a negative word {word:#x}"
+                );
+                assert_eq!(
+                    remap_entry_unpack(word),
+                    (handle, vector, apic_id),
+                    "{word:#x}"
+                );
+            }
+        }
+        assert_eq!(remap_entry_pack(u16::MAX, 0xFF, u32::MAX) >> 56, 0);
     }
 }

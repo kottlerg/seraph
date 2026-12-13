@@ -89,8 +89,8 @@ pub const REGISTER_INTERFACE: u64 = 1;
 /// registered); [`MEMORY_CRITICAL`] while memmgr's pressure level reads
 /// `CRITICAL`; [`TABLE_FULL`] when the interface holds its quota of
 /// sessions or no slot is free to it (the table cannot grow, or the free slots
-/// are the console's reserve); [`SHUTTING_DOWN`] once [`END_SESSIONS`] has
-/// been received; [`INVALID_ARGUMENT`] without a cap;
+/// are the console's reserve); [`SHUTTING_DOWN`] from [`END_SESSIONS`] until
+/// a [`RESUME_SESSIONS`]; [`INVALID_ARGUMENT`] without a cap;
 /// [`CREATE_FAILED`] when the node or the leader is not made, with
 /// `data[0]` the label of memmgr's or procmgr's refusal, or 0 for a step of
 /// sessiond's own (the lookup of the leader's binary, a derivation). On every
@@ -169,7 +169,9 @@ pub const CREATE_FAILED: u64 = 6;
 /// The key names no session of the interface that has not started.
 pub const NO_SESSION: u64 = 7;
 /// [`OPEN_SESSION`]: the shutdown step has begun ([`END_SESSIONS`]); no
-/// session opens again in this boot.
+/// session opens until a [`RESUME_SESSIONS`], which pwrmgr sends when the
+/// power-off or reset did not take effect, so an interface asks again after
+/// its retry wait.
 pub const SHUTTING_DOWN: u64 = 8;
 
 /// The operations of sessiond's service endpoint, one for each label it

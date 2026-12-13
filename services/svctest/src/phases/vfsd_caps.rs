@@ -25,7 +25,7 @@
 use std::os::seraph::{current_ipc_buf, startup_info};
 
 use ipc::{IpcMessage, IpcMessageBuilder};
-use namespace_protocol::NsError;
+use namespace_protocol::{NamespaceRights, NsError, forward_rights_word};
 use syscall_abi::MSG_CAP_SLOTS_MAX;
 
 use super::unmount::{
@@ -67,6 +67,16 @@ pub fn reentry_main(role: &str)
 /// waits it out only when vfsd no longer receives.
 const PROBE_BOUND_MS: u32 = 30_000;
 
+/// `NS_FORWARD` of `path` (none for a re-mint of the node itself) asking
+/// every right, within a bound of every right.
+fn forward_request(path: &[u8]) -> IpcMessageBuilder
+{
+    let all = NamespaceRights::ALL;
+    IpcMessage::builder(ipc::ns_labels::NS_FORWARD | ((path.len() as u64) << 16))
+        .word(0, forward_rights_word(all, all))
+        .bytes(1, path)
+}
+
 /// `NS_LOOKUP` of `name` asking every right the parent allows.
 fn lookup_request(name: &[u8]) -> IpcMessageBuilder
 {
@@ -85,9 +95,10 @@ struct Case
 
 /// The requests on `/config`: a label outside `NS_*` (`FS_SESSION`, which
 /// std's create sends through a parent directory's cap), and each path of the
-/// namespace dispatcher: a lookup and a listing served by the fall-through to
-/// the root filesystem, and a lookup and a stat served by vfsd's own tree.
-const CASES: [Case; 5] = [
+/// namespace dispatcher: a lookup, a forwarded walk and a listing served by the
+/// fall-through to the root filesystem, and a lookup, a re-mint and a stat
+/// served by vfsd's own tree.
+const CASES: [Case; 7] = [
     Case {
         what: "FS_SESSION",
         request: || IpcMessage::builder(ipc::fs_labels::FS_SESSION),
@@ -96,6 +107,11 @@ const CASES: [Case; 5] = [
     Case {
         what: "NS_LOOKUP of devmgr (fall-through)",
         request: || lookup_request(b"devmgr"),
+        expected: 0,
+    },
+    Case {
+        what: "NS_FORWARD of devmgr (fall-through relay)",
+        request: || forward_request(b"devmgr"),
         expected: 0,
     },
     Case {
@@ -108,6 +124,11 @@ const CASES: [Case; 5] = [
     Case {
         what: "NS_LOOKUP of svcmgr (local child)",
         request: || lookup_request(b"svcmgr"),
+        expected: 0,
+    },
+    Case {
+        what: "NS_FORWARD with no path (re-mint)",
+        request: || forward_request(b""),
         expected: 0,
     },
     Case {

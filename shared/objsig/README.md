@@ -52,6 +52,14 @@ their bounds and how they compose into the property. The index's parse has no pr
 parses only a body whose signature has verified, and one line is at least 131 bytes, so a proof
 would reach no input of more than a line or two; the fuzz target covers it.
 
+Design intent, not yet implemented ([docs/signing.md](../../docs/signing.md) § Implementation
+Status names each part's Issue): certificate version 3 with an identifier prefix, and records of up
+to two certificates (#2123); the enrolled store's version 2 with the lock and root pins, key files,
+the trust request's version 2, the `MACHINE_LOCAL` flag and the trust store's built-in lock
+(#2124); the app, machine-configuration, owner-trust and boot-configuration role bits (#2126); the
+seal, the set, the identifier name form and the prefix check (#2128); and the trust file, the
+anchor set and the statement index's names rule (#2147).
+
 `MAX_RECORDS` (8), `CERTIFICATE_CACHE_LEN` (4) and the enrolled store's `MAX_ANCHORS` (3) and
 `MAX_REVOKED` (120) are the crate's bounds beside the formats'
 field widths ([docs/limits.md](../../docs/limits.md)); the codec holds no array sized from a count.

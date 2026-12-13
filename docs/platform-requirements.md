@@ -197,9 +197,9 @@ Each feature is classified per architecture as one of:
 - **UEFI Secure Boot** — the firmware verifies the bootloader, Authenticode-signed with a key the
   deployer enrols in its db, before it runs it ([signing.md](signing.md) § Secure Boot). Used when
   the platform enables it, and never a default boot dependency: without it the system boots
-  unchanged, and the bootloader logs on every boot whether it is on. A system's signed
-  configuration may require it (design intent;
-  [#1416](https://github.com/kottlerg/seraph/issues/1416)).
+  unchanged, and the bootloader logs on every boot whether it is on. A machine's boot-chain lock may
+  require it (design intent, [#2124](https://github.com/kottlerg/seraph/issues/2124);
+  [signing.md](signing.md) § Trust Store).
 - **RTC (CMOS / MC146818)** — the wall clock: when firmware describes one, the `cmos-rtc` driver
   answers `timed`'s wall-time reads ([services/drivers/README.md](../services/drivers/README.md)
   § Existing Drivers). It is not a boot dependency: without one, wall-time reads fail and the

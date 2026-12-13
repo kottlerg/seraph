@@ -288,9 +288,10 @@ lends or can still write) and the blocks of a disk, which the storage writer cho
    words and its count of capabilities, under rule 1 before it acts on any part of it. It handles a
    reply the decoder refuses as the server's failure, as it does an expired wait.
 
-The files that meet each rule, and the code that does not yet meet one, are listed in [Threat Model
-§ IPC Handlers](threat-model.md#ipc-handlers). Until a gap listed there closes, the rule it names is
-design intent for the code it names (§ Design Intent).
+The files that meet each rule are listed in [Threat Model § IPC
+Handlers](threat-model.md#ipc-handlers), whose gaps name the code that does not yet meet one, and
+treat as a gap every call and per-client resource the listed files do not cover. Until those gaps
+close, the rules are design intent for that code (§ Design Intent).
 
 ---
 

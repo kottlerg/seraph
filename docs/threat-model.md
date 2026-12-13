@@ -188,9 +188,10 @@ service executes as built, since procmgr verified it.
   a process's registered threads in procmgr (`REGISTERED_THREADS_MAX`, refused in
   `services/procmgr/process-table/src/threads.rs`) and a device's DMA mappings in devmgr
   (`MAX_MAPPINGS_PER_DEVICE` in `services/devmgr/firmware/src/dma.rs`). (4) A reply from a
-  less-trusted server decodes under rule 1: devmgr's and vfsd's decode of a lookup reply
-  (`PathWalk::advance` in `shared/namespace-protocol/src/client.rs`, through
-  `shared/ns-client`).
+  less-trusted server decodes under rule 1: no reply decode meets it whole yet; the nearest is a
+  lookup reply's consumed count and kind (`PathWalk::advance` in
+  `shared/namespace-protocol/src/client.rs`), which `walk` in `shared/ns-client/src/lib.rs` runs
+  for devmgr and vfsd (Gaps).
 
 **Fuzz targets and proof harnesses.**
 
@@ -252,13 +253,19 @@ service executes as built, since procmgr verified it.
   devmgr's PCI scan, message-capability and acpid request decoders
   ([#1920](https://github.com/kottlerg/seraph/issues/1920)) and procmgr's create-blob and
   memory-max decoders ([#1921](https://github.com/kottlerg/seraph/issues/1921)) carry no property,
-  fuzz target or proof. Calls to less-trusted servers wait unbounded and decode their replies in
-  place: vfsd's to the block driver (`services/vfsd/src/partition.rs`), devmgr's to the IOMMU
-  driver (`call_on` in `services/devmgr/src/iommu.rs`) and its listing of the drivers directory
-  (`list_dir` in `services/devmgr/src/decls.rs`), procmgr's park call to the crash service
-  (`services/procmgr/src/crash.rs`), and svcmgr's `SHUTDOWN` to the shutdown actuator
-  (`services/svcmgr/src/main.rs`); and no inventory bounds every per-client resource of the five
-  services ([#1922](https://github.com/kottlerg/seraph/issues/1922)).
+  fuzz target or proof. Every call of a fatal service to a less-trusted server, and every
+  per-client resource, that the Mitigations above do not name is a gap until the inventory of
+  [#1922](https://github.com/kottlerg/seraph/issues/1922) lists it with its bound; no reply from a
+  less-trusted server is yet decoded whole under rule 1. The calls known to wait unbounded and to
+  decode their replies in place are vfsd's to the block driver (`services/vfsd/src/partition.rs`,
+  and `BLK_RETIRE_PARTITION` and `REGISTER_PARTITION` in `services/vfsd/src/main.rs`), devmgr's
+  to the IOMMU driver (`call_on` in `services/devmgr/src/iommu.rs`) and its listing of the
+  drivers directory (`list_dir` in `services/devmgr/src/decls.rs`), procmgr's park call to the
+  crash service (`services/procmgr/src/crash.rs`), svcmgr's `SHUTDOWN` to the shutdown actuator
+  (`services/svcmgr/src/main.rs`), and every path walk of devmgr and vfsd into a filesystem
+  driver: `walk` in `shared/ns-client/src/lib.rs` checks the reply's label and takes its first
+  capability in place and leaves its capability count unchecked, and vfsd's
+  `walk_root_mount_path` (`services/vfsd/src/main.rs`) walks with no `PathWalk` at all.
 
 ---
 

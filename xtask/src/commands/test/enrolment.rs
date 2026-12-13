@@ -8,7 +8,7 @@
 //! firmware storage and their keys in key files, with no rebuild of the
 //! bootloader (docs/signing.md § Trust Store).
 //!
-//! The case boots twenty-one times on one variable store, the firmware's
+//! The case boots twenty-two times on one variable store, the firmware's
 //! template copied once and given an enrolled store of version 1 holding
 //! `G`'s root, so each boot sees the enrolled store the one before it left.
 //! `R` is the build's identity, whose roots the bootloader carries; `G`, `E`,
@@ -56,12 +56,13 @@
 //!   `machine_id`; refused.
 //! - `loosened`: the loosening signed by `E` naming this machine; applied,
 //!   and `generation` rises.
+//! - `replayed`: the loosening again, on the boot after it applied; it
+//!   changes nothing and is skipped (docs/signing.md § Trust Store), and the
+//!   lock and `generation` stay as it left them.
 //! - `retightened`: the `lock-root` request again, setting
 //!   `enrolment = signed`; applied, and `generation` stays.
-//! - `replayed`: the loosening again; it names the old `generation`, and is
-//!   refused. Replayed on the boot after it applied, it would change nothing
-//!   and be skipped (docs/signing.md § Trust Store), as `holds` shows of
-//!   another request.
+//! - `replayed-stale`: the loosening again; it names the old `generation`,
+//!   and is refused.
 //! - `revoked`: `F`'s key file deleted; a request revoking `R`'s roots,
 //!   signed by `E`, with the kernel and every bundle entry signed again by
 //!   `E`; applied.
@@ -109,6 +110,10 @@ use crate::util::step;
 
 /// The bootloader's line once the bundle has verified (`core/boot/src/main.rs`).
 const BUNDLE_VERIFIED: &str = "entries verified";
+
+/// The bootloader's line when a request changes nothing, as every replay of
+/// an applied request does.
+const SKIPPED: &str = "boot: trust request: changes nothing (already applied); skipped";
 
 /// The sysroot-relative directory of the bootloader's files on the ESP, where
 /// a boot's substituted request and key files land.
@@ -221,7 +226,7 @@ pub fn run(ctx: &Context, args: &CaseArgs) -> Result<()>
     step(
         "enrolment test: PASS (a version-1 store migrated and a key file restored, roots \
          enrolled signed and confirmed, requests refused at the timeout, by the commit rule and \
-         under the lock, the lock tightened, rooted, loosened and its replay refused, the \
+         under the lock, the lock tightened, rooted, loosened, its replay skipped and, tightened again, refused, the \
          build's roots revoked and the revocation held)",
     );
     Ok(())
@@ -652,7 +657,7 @@ fn slide_randomized(text: &str) -> Result<()>
 /// of the default-init bundle signed.
 #[expect(
     clippy::too_many_lines,
-    reason = "the twenty-one boots are one sequence on one variable store, each with its request, \
+    reason = "the twenty-two boots are one sequence on one variable store, each with its request, \
               key files and owed lines, read in their order"
 )]
 fn prepare(ctx: &Context, ids: &Identities, dir: &Path) -> Result<Vec<Boot>>
@@ -1021,6 +1026,21 @@ fn prepare(ctx: &Context, ids: &Identities, dir: &Path) -> Result<Vec<Boot>>
             ),
         ),
         boot(
+            "replayed",
+            Request::Replay,
+            right(&enrolled_3),
+            owed.lines(
+                &enrolled_3,
+                Status::Trusted,
+                [
+                    lock_least.clone(),
+                    e_rooted(1),
+                    SKIPPED.to_owned(),
+                    BUNDLE_VERIFIED.to_owned(),
+                ],
+            ),
+        ),
+        boot(
             "retightened",
             Request::Bytes(rooted),
             right(&enrolled_3),
@@ -1036,7 +1056,7 @@ fn prepare(ctx: &Context, ids: &Identities, dir: &Path) -> Result<Vec<Boot>>
             ),
         ),
         boot(
-            "replayed",
+            "replayed-stale",
             Request::Replay,
             right(&enrolled_3),
             owed.lines(
@@ -1076,7 +1096,7 @@ fn prepare(ctx: &Context, ids: &Identities, dir: &Path) -> Result<Vec<Boot>>
             &[g, e],
             [
                 key_file_line(f, "is missing"),
-                "boot: trust request: changes nothing (already applied); skipped".to_owned(),
+                SKIPPED.to_owned(),
                 format!("{BOOT_FATAL}signature verification refused: kernel: Failed(Revoked)"),
             ],
         ),

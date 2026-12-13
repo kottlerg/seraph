@@ -197,11 +197,11 @@ pub fn case(case: TestCase) -> Case
         // A version-1 store migrated, its key files restored, roots enrolled
         // signed and confirmed, a commit refused, the anchor flags, the lock
         // tightened, its knob refusal, lock_root and closed enrolment, the
-        // loosenings refused and made, the lock tightened again and the
-        // loosening's replay refused, the build's roots revoked and the
-        // revocation holding: 21 boots on one variable store.
+        // loosenings refused and made, the loosening's replay skipped, the
+        // lock tightened again and the replay refused, the build's roots
+        // revoked and the revocation holding: 22 boots on one variable store.
         TestCase::Enrolment => Case {
-            arches: &[(Arch::X86_64, 21), (Arch::Riscv64, 21)],
+            arches: &[(Arch::X86_64, 22), (Arch::Riscv64, 22)],
             bundle: Harness::Init,
             cell: Cell::Ci(Tester::Usertest),
             options: &[],

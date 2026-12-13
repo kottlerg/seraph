@@ -46,9 +46,9 @@ pub const GATE: u64 = 4;
 /// The name the fixture lists its gate under.
 pub const GATE_NAME: &[u8] = b"stopsrc-gate";
 /// The gate's rank in the program class: after every job
-/// (`crate::stop_labels::RANK_JOB`) and whole session
-/// (`crate::stop_labels::RANK_SESSION`).
-pub const RANK_GATE: u64 = crate::stop_labels::RANK_SESSION + 1;
+/// (`crate::stop_labels::rank_job`) and whole session
+/// (`crate::stop_labels::rank_session`) of any rank, `2^33`.
+pub const RANK_GATE: u64 = crate::stop_labels::RANK_ABOVE_SESSIONS;
 /// [`PROBE`]: no job has run in this instance.
 pub const JOB_NONE: u64 = 0;
 /// [`PROBE`]: the job runs, and the fixture lists it.

@@ -520,6 +520,15 @@ pub struct Definition
     /// badged and a restarted service (`restart` other than `never`). `None`
     /// for every other service.
     pub stop_source: Option<stop::StopClass>,
+    /// `stop_endpoint = yes` gives a stop source an endpoint of its own for
+    /// the stop protocol: svcmgr creates it with the service, holds its
+    /// original across the service's restarts, delivers its RECV in the
+    /// bootstrap slot after the seeds and the authority caps, and derives from
+    /// it the SEND `svcmgr_labels::LIST_STOP_SOURCES` hands a stop-authority
+    /// holder, in place of one on the service endpoint. No name is published
+    /// for it. The parser requires `stop_source`. `false` for every other
+    /// service.
+    pub stop_endpoint: bool,
     /// Priority level the service's initial thread is created at
     /// (`priority = ...`, range `1..=30`). `None` = unspecified: procmgr
     /// applies its default (`sched_policy::DEFAULT_SPAWN_PRIORITY` clamped

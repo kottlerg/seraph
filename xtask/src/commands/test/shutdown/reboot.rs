@@ -13,7 +13,11 @@
 //! reset call. QEMU runs with `-no-reboot`, so a guest reset ends it, and
 //! QMP's `SHUTDOWN` event names the cause: `guest-reset` for a reset,
 //! `guest-shutdown` for a power-off. The test passes on the fixture's
-//! [`FIXTURE_MARKER`], on `x86_64` acpid's [`ACPID_RESET_MARKER`], a
+//! [`FIXTURE_MARKER`], sessiond's [`SESSIOND_END_MARKER`] and then pwrmgr's
+//! [`PWRMGR_END_MARKER`] (the shutdown step: pwrmgr logs it only when
+//! sessiond answered `END_SESSIONS` within `SHUTDOWN_GRACE_CEILING_MS`, and
+//! before it waits on logd's flush), on `x86_64` acpid's
+//! [`ACPID_RESET_MARKER`] after them, a
 //! `SHUTDOWN` event with reason `guest-reset`, and QEMU exiting on its own.
 //! The fixture's recipe is always removed and the images repacked in that
 //! layout afterwards.
@@ -48,6 +52,15 @@ const RECIPE: &str = "reboot.svc";
 /// The fixture's line before it sends `REBOOT`. Kept in sync with
 /// `services/svctest/src/phases/pwrmgr.rs`.
 const FIXTURE_MARKER: &str = "reboot fixture: requesting REBOOT";
+
+/// sessiond's line once it has ended every session for the shutdown. Kept in
+/// sync with `services/sessiond/src/service.rs`.
+pub(super) const SESSIOND_END_MARKER: &str = "every session ended for shutdown";
+
+/// pwrmgr's line once sessiond has answered its `END_SESSIONS` within the
+/// ceiling, before it waits on logd's flush. Kept in sync with
+/// `services/pwrmgr/src/main.rs`.
+pub(super) const PWRMGR_END_MARKER: &str = "sessions ended: ";
 
 /// acpid's line before its `RESET_REG` write on `x86_64`. Kept in sync with
 /// `services/acpid/src/arch/x86_64/mod.rs`.
@@ -92,7 +105,23 @@ pub(super) fn run(ctx: &Context, args: &CaseArgs) -> Result<()>
 struct Seen
 {
     fixture: bool,
+    /// How far the shutdown step went before acpid's reset line.
+    step: Step,
     acpid_reset: bool,
+}
+
+/// The shutdown step's lines, as far as the serial stream showed them in
+/// order before acpid's reset line.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Step
+{
+    /// Neither line.
+    #[default]
+    None,
+    /// sessiond's [`SESSIOND_END_MARKER`].
+    Sessiond,
+    /// pwrmgr's [`PWRMGR_END_MARKER`] after it.
+    Ended,
 }
 
 /// Boot the images of `layout` with a QMP socket, wait for the `SHUTDOWN`
@@ -169,6 +198,17 @@ fn boot(ctx: &Context, args: &CaseArgs, layout: DiskLayout) -> Result<()>
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 seen.fixture |= l.contains(FIXTURE_MARKER);
+                if !seen.acpid_reset
+                {
+                    if seen.step == Step::None && l.contains(SESSIOND_END_MARKER)
+                    {
+                        seen.step = Step::Sessiond;
+                    }
+                    else if seen.step == Step::Sessiond && l.contains(PWRMGR_END_MARKER)
+                    {
+                        seen.step = Step::Ended;
+                    }
+                }
                 seen.acpid_reset |= l.contains(ACPID_RESET_MARKER);
             }
         })
@@ -213,6 +253,13 @@ fn judge(arch: Arch, reason: &str, exited: Option<bool>, seen: &Seen) -> Result<
     {
         bail!("the fixture's {FIXTURE_MARKER:?} line did not appear");
     }
+    if seen.step != Step::Ended
+    {
+        bail!(
+            "sessiond's {SESSIOND_END_MARKER:?} line and then pwrmgr's {PWRMGR_END_MARKER:?} \
+             line did not appear before the reset"
+        );
+    }
     if reason != RESET_REASON
     {
         bail!("QEMU's SHUTDOWN event gave reason {reason:?}, not {RESET_REASON:?}");
@@ -239,6 +286,7 @@ mod tests
 
     const BOTH: Seen = Seen {
         fixture: true,
+        step: Step::Ended,
         acpid_reset: true,
     };
 
@@ -246,11 +294,11 @@ mod tests
     fn a_reset_with_both_lines_and_a_clean_exit_passes()
     {
         judge(Arch::X86_64, RESET_REASON, Some(true), &BOTH).unwrap();
-        let fixture_only = Seen {
-            fixture: true,
+        let no_acpid = Seen {
             acpid_reset: false,
+            ..BOTH
         };
-        judge(Arch::Riscv64, RESET_REASON, Some(true), &fixture_only).unwrap();
+        judge(Arch::Riscv64, RESET_REASON, Some(true), &no_acpid).unwrap();
     }
 
     #[test]
@@ -260,10 +308,18 @@ mod tests
         judge(Arch::X86_64, RESET_REASON, None, &BOTH).unwrap_err();
         judge(Arch::X86_64, RESET_REASON, Some(false), &BOTH).unwrap_err();
         let no_acpid = Seen {
-            fixture: true,
             acpid_reset: false,
+            ..BOTH
         };
         judge(Arch::X86_64, RESET_REASON, Some(true), &no_acpid).unwrap_err();
+        // Defect caught: a reset with no shutdown step, or one whose sessions
+        // were not ended before the reset, judged a pass.
+        let not_ended = Seen {
+            step: Step::Sessiond,
+            ..BOTH
+        };
+        judge(Arch::X86_64, RESET_REASON, Some(true), &not_ended).unwrap_err();
+        judge(Arch::Riscv64, RESET_REASON, Some(true), &not_ended).unwrap_err();
         judge(Arch::X86_64, RESET_REASON, Some(true), &Seen::default()).unwrap_err();
     }
 }

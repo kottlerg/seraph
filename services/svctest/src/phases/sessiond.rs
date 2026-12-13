@@ -14,7 +14,8 @@
 use std::io::{Read, Write};
 use std::os::seraph::process::SessionStdio;
 use std::process::{ChildStderr, ChildStdin, ChildStdout, ExitStatus};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use ipc::gate::{REQUEST_REFUSED, Refusal, refusal_of};
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels, sessiond_labels as sl, stop_labels};
@@ -35,6 +36,19 @@ const PHASE_JOB_PAGES: u64 = 16;
 /// The path procmgr names a job of the leader by: the first word of the
 /// argv the leader creates it with.
 pub(super) const CRASHME_PATH: &str = "/system/tests/fixtures/programs/crashme";
+
+/// The sessions the many-sessions step runs at once: more than the 16 a
+/// fixed table held.
+const MANY_SESSIONS: usize = 20;
+
+/// How long the held step waits after sending its registration before it
+/// calls the stop endpoint, so the registration has reached a service thread.
+/// The outcome does not rest on it: sessiond cannot answer the held request
+/// before svctest posts its end queue, whenever it took it.
+const HOLD_SETTLE: Duration = Duration::from_millis(100);
+
+/// Whether sessiond has answered the held registration.
+static HELD_ANSWERED: AtomicBool = AtomicBool::new(false);
 
 /// The end queue svctest registered with procmgr; 0 until it has.
 static END_QUEUE: AtomicU64 = AtomicU64::new(0);
@@ -340,14 +354,17 @@ impl Session
     }
 }
 
-/// sessiond's request gate, a session's life through the relay, and the
+/// sessiond's request gates, a session's life through the relay, and the
 /// list and stop of its candidates through svcmgr's stop authority.
 ///
-/// - The gate refuses, with `REQUEST_REFUSED`, its reason and no cap: a label
-///   sessiond does not define (an unknown label); the operator labels through
-///   sessiond's stop SEND, and the stop labels through the operator SEND (a
-///   wrong kind); the operator labels through the public `sessiond.deny`, the
-///   client kind without `OPERATOR_AUTHORITY` (a missing right);
+/// - Each endpoint's gate refuses, with `REQUEST_REFUSED`, its reason and no
+///   cap: a label sessiond does not define, the service endpoint's labels
+///   through sessiond's stop SEND, and the stop labels through the operator
+///   SEND (each a label its endpoint does not serve: the stop SEND is on the
+///   stop endpoint, whose table holds the stop labels alone); the operator
+///   labels through the public `sessiond.deny`, the client kind without
+///   `OPERATOR_AUTHORITY`, and `END_SESSIONS` through it and through the
+///   operator SEND, neither carrying `SHUTDOWN_AUTHORITY` (a missing right);
 ///   `REGISTER_INTERFACE` with a second data word, as a client of the
 ///   versioned protocol sent it (the word count); and `REGISTER_INTERFACE`
 ///   without its cap and `OPEN_SESSION` with a second one (the cap count).
@@ -367,6 +384,13 @@ impl Session
 ///   relay gives status 0, and its key is no candidate after.
 /// - `STOP_CANDIDATE` of a second session's key ends it, and its relay
 ///   gives `EXIT_KILLED`.
+/// - The stop endpoint answers `LIST_CANDIDATES` while a `REGISTER_INTERFACE`
+///   on the service endpoint is held: under `HOLD_NONCE`, which the
+///   services layer's recipe has sessiond hold until svctest posts the end
+///   queue the request carries, so the stop reply comes while the held
+///   request is unanswered.
+/// - [`MANY_SESSIONS`] sessions, more than a fixed table of 16 held, run at
+///   once, and each ends on its leader's exit.
 fn sessiond_phase(caps: &Caps)
 {
     let phase = "sessiond_operator";
@@ -374,13 +398,15 @@ fn sessiond_phase(caps: &Caps)
     let send = stop_send(caps, phase);
     gates(operator, send, phase);
     cap_checks(operator, phase);
+    held_stop(operator, send, phase);
+    many_sessions(operator, phase);
     session_life(operator, send, phase);
     session_stop(operator, send, phase);
     let _ = syscall::cap_delete(send);
 }
 
-/// The gate's refusals by label, kind and right, and the refusal of an open
-/// under an unregistered nonce.
+/// The gates' refusals by label and right, and the refusal of an open under
+/// an unregistered nonce.
 fn gates(operator: u64, send: u64, phase: &str)
 {
     let deny = std::os::seraph::registry::lookup(ipc::published_names::SESSIOND_DENY)
@@ -394,22 +420,35 @@ fn gates(operator: u64, send: u64, phase: &str)
         "a label sessiond does not define",
         phase,
     );
-    for label in [
-        sl::REGISTER_INTERFACE,
-        sl::OPEN_SESSION,
-        sl::SESSION_STDIO,
-        sl::START_SESSION,
-    ]
+    for label in sl::SERVICE_LABELS
     {
         expect_refused(
             send,
             label,
             &[],
             &[],
-            Refusal::WrongKind,
-            "an operator label through the stop SEND",
+            Refusal::UnknownLabel,
+            "a service-endpoint label through the stop SEND",
             phase,
         );
+    }
+    expect_refused(
+        operator,
+        sl::END_SESSIONS,
+        &[],
+        &[],
+        Refusal::MissingRight,
+        "END_SESSIONS through the operator SEND",
+        phase,
+    );
+    for label in [
+        sl::REGISTER_INTERFACE,
+        sl::OPEN_SESSION,
+        sl::SESSION_STDIO,
+        sl::START_SESSION,
+        sl::END_SESSIONS,
+    ]
+    {
         expect_refused(
             deny,
             label,
@@ -428,7 +467,7 @@ fn gates(operator: u64, send: u64, phase: &str)
             label,
             &[0],
             &[],
-            Refusal::WrongKind,
+            Refusal::UnknownLabel,
             "a stop label through the operator SEND",
             phase,
         );
@@ -549,6 +588,70 @@ fn cap_checks(operator: u64, phase: &str)
     let _ = streams
         .wait()
         .unwrap_or_else(|e| panic!("{phase}: the refused session's relay was not read: {e}"));
+}
+
+/// The stop endpoint answers while a request on the service endpoint is held:
+/// a `REGISTER_INTERFACE` under `HOLD_NONCE`, sent from a thread of its own,
+/// which sessiond does not answer before svctest posts the end queue the
+/// request carries. The `LIST_CANDIDATES` reply through the stop SEND comes
+/// first; the post then lets the held registration finish.
+fn held_stop(operator: u64, send: u64, phase: &'static str)
+{
+    let queue = std::os::seraph::object_slab_retype(
+        std::os::seraph::event_queue_retype_bytes(1, 0),
+        |slab| syscall::event_queue_create(slab, 1).ok(),
+    )
+    .unwrap_or_else(|| panic!("{phase}: held end queue creation failed"));
+    let post = syscall::cap_derive(queue, syscall::RIGHTS_EQ_POST)
+        .unwrap_or_else(|e| panic!("{phase}: POST derivation failed: {e}"));
+    let recv = syscall::cap_derive(queue, syscall::RIGHTS_EQ_RECV)
+        .unwrap_or_else(|e| panic!("{phase}: RECV derivation failed: {e}"));
+    let held = std::thread::spawn(move || {
+        let (label, _) = call(
+            operator,
+            sl::REGISTER_INTERFACE,
+            &[sl::HOLD_NONCE],
+            &[recv],
+            phase,
+        );
+        HELD_ANSWERED.store(true, Ordering::Release);
+        label
+    });
+    std::thread::sleep(HOLD_SETTLE);
+    let _ = candidate_count(send, phase);
+    assert!(
+        !HELD_ANSWERED.load(Ordering::Acquire),
+        "{phase}: sessiond answered the held registration before its end queue was posted"
+    );
+    syscall::event_post(post, 0).unwrap_or_else(|e| panic!("{phase}: held post failed: {e}"));
+    let label = held
+        .join()
+        .unwrap_or_else(|_| panic!("{phase}: the held registration's thread panicked"));
+    assert_eq!(
+        label,
+        sl::SUCCESS,
+        "{phase}: the held REGISTER_INTERFACE replied {label:#x}"
+    );
+    let _ = syscall::cap_delete(post);
+}
+
+/// [`MANY_SESSIONS`] sessions open and run at once; each ends on its
+/// leader's exit, with status 0.
+fn many_sessions(operator: u64, phase: &str)
+{
+    let mut sessions = Vec::with_capacity(MANY_SESSIONS);
+    for _ in 0..MANY_SESSIONS
+    {
+        let mut session = Session::open(operator, phase);
+        session.expect(PROMPT, phase);
+        sessions.push(session);
+    }
+    for mut session in sessions
+    {
+        session.send("exit", phase);
+        let status = session.wait(phase);
+        assert!(status.success(), "{phase}: a leader's exit gave {status}");
+    }
 }
 
 /// A session's life: it runs, it and its job are listed, the job is stopped,

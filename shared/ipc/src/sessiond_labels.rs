@@ -4,20 +4,24 @@
 // shared/ipc/src/sessiond_labels.rs
 
 //! sessiond's labels (services/sessiond/docs/ipc-interface.md): an interface
-//! registers itself and opens operator sessions, and a stop-authority holder
-//! lists and stops the programs of those sessions
-//! (docs/session-supervision.md).
+//! registers itself and opens operator sessions, pwrmgr ends every session
+//! before the machine goes down, and a stop-authority holder lists and stops
+//! the programs of those sessions (docs/session-supervision.md).
 //!
-//! sessiond serves every label on the one endpoint its recipe provides, as
-//! [`crate::published_names::SESSIOND_OPERATOR`] on a client badge carrying
-//! [`OPERATOR_AUTHORITY`], through the request gate ([`crate::gate`]) and its
-//! table [`TABLE`]: the interface labels on a client badge carrying that
-//! right, and [`crate::stop_labels`] on a badge of the stop kind
-//! [`crate::stop_labels::STOP_AUTHORITY`], which only the SEND svcmgr hands a
-//! stop-authority holder carries. The gate refuses every other request, with
-//! [`crate::gate::REQUEST_REFUSED`], and deletes its capabilities; the reply
-//! codes below answer the refusals the handlers make on a request's content.
-//! The interface labels avoid the stop labels' values.
+//! sessiond serves two endpoints, each through the request gate
+//! ([`crate::gate`]) and a table of its own. Its service endpoint, the one its
+//! recipe provides, serves the interface labels and [`END_SESSIONS`] on client
+//! badges, by [`SERVICE_TABLE`]: svcmgr mints them on the recipe's `provides`
+//! entries, [`crate::published_names::SESSIOND_OPERATOR`] carrying
+//! [`OPERATOR_AUTHORITY`]. Its stop endpoint, the one its recipe's
+//! `stop_endpoint` key has svcmgr create, serves [`crate::stop_labels`] on a
+//! badge of the stop kind [`crate::stop_labels::STOP_AUTHORITY`], by
+//! [`STOP_TABLE`]: only the SEND svcmgr hands a stop-authority holder carries
+//! it, and one thread of sessiond's alone receives on it. Each gate refuses
+//! every request its table has no row for, the other endpoint's labels among
+//! them, with [`crate::gate::REQUEST_REFUSED`], and deletes its capabilities;
+//! the reply codes below answer the refusals the handlers make on a request's
+//! content. The interface labels avoid the stop labels' values.
 //!
 //! An interface names itself by a nonce, a random nonzero value it draws and
 //! registers ([`REGISTER_INTERFACE`]); the nonce confers nothing beyond the
@@ -43,10 +47,26 @@ use crate::stop_labels;
 /// [`crate::published_names::SESSIOND_OPERATOR`].
 pub const OPERATOR_AUTHORITY: Rights = Rights::bit::<0>();
 
-/// Every right a client badge on sessiond's endpoint may carry:
-/// [`OPERATOR_AUTHORITY`]. The endpoint's other kind is the stop kind every
-/// stop source serves (`crate::stop_labels`).
-pub const CLIENT_RIGHTS: Rights = OPERATOR_AUTHORITY;
+/// Right of a client badge on sessiond's service endpoint, right 1 of kind 0:
+/// the authority to end every session ([`END_SESSIONS`]). svcmgr mints it on
+/// the recipe's `sessiond.shutdown` entry, which pwrmgr's recipe seeds.
+pub const SHUTDOWN_AUTHORITY: Rights = Rights::bit::<1>();
+
+/// Right of a client badge on sessiond's service endpoint, right 2 of kind 0:
+/// an interface registered on a badge carrying it, beside
+/// [`OPERATOR_AUTHORITY`], is a local console, whose sessions take the
+/// session slots sessiond keeps in reserve (services/sessiond/README.md
+/// § Tables). svcmgr mints it on the recipe's `sessiond.console` entry, which
+/// the terminal's recipe seeds.
+pub const CONSOLE_AUTHORITY: Rights = Rights::bit::<2>();
+
+/// Every right a client badge on sessiond's service endpoint may carry. The
+/// service endpoint defines no other kind; the stop endpoint defines the
+/// client kind with no right and the stop kind every stop source serves
+/// (`crate::stop_labels`).
+pub const CLIENT_RIGHTS: Rights = OPERATOR_AUTHORITY
+    .union(SHUTDOWN_AUTHORITY)
+    .union(CONSOLE_AUTHORITY);
 
 /// Register an interface: `data[0]` its nonce, nonzero, `caps[0]` a RECV
 /// cap on the end queue the interface registered on itself with procmgr
@@ -54,7 +74,8 @@ pub const CLIENT_RIGHTS: Rights = OPERATOR_AUTHORITY;
 /// sessions when the queue receives the interface's end. Replies
 /// [`SUCCESS`]; [`INVALID_ARGUMENT`] for a zero or registered nonce or a
 /// cap that is not such a RECV cap; [`TABLE_FULL`] when no interface slot is
-/// free. The cap of a refused request is deleted.
+/// free. A badge that carries [`CONSOLE_AUTHORITY`] registers a local
+/// console. The cap of a refused request is deleted.
 pub const REGISTER_INTERFACE: u64 = 1;
 
 /// Open a session for the interface whose nonce is `data[0]`: `caps[0]` a
@@ -64,7 +85,10 @@ pub const REGISTER_INTERFACE: u64 = 1;
 /// Replies [`SUCCESS`] with `data[0]` the session's key; [`UNKNOWN_INTERFACE`]
 /// when no interface holds the nonce (sessiond restarted since it
 /// registered); [`MEMORY_CRITICAL`] while memmgr's pressure level reads
-/// `CRITICAL`; [`TABLE_FULL`]; [`INVALID_ARGUMENT`] without a cap;
+/// `CRITICAL`; [`TABLE_FULL`] when the interface holds its quota of
+/// sessions or no slot is free to it (the table cannot grow, or the free slots
+/// are the console's reserve); [`SHUTTING_DOWN`] once [`END_SESSIONS`] has
+/// been received; [`INVALID_ARGUMENT`] without a cap;
 /// [`CREATE_FAILED`] when the node or the leader is not made, with
 /// `data[0]` the label of memmgr's or procmgr's refusal, or 0 for a step of
 /// sessiond's own (the lookup of the leader's binary, a derivation). On every
@@ -94,6 +118,32 @@ pub const SESSION_STDIO: u64 = 3;
 /// session then ended and its relay posted.
 pub const START_SESSION: u64 = 4;
 
+/// End every session, before the machine goes down: from its receipt on,
+/// every [`OPEN_SESSION`] is refused [`SHUTTING_DOWN`], and sessiond destroys
+/// each session's leader, with every process below it, and posts its relay.
+/// No data word and no cap. Replies [`SUCCESS`] with `data[0]` the sessions
+/// ended, once every leader is destroyed. pwrmgr calls it before logd's flush
+/// with a deadline of [`SHUTDOWN_GRACE_CEILING_MS`]
+/// (docs/session-supervision.md § Session end).
+pub const END_SESSIONS: u64 = 7;
+
+/// The bound on the shutdown step, in milliseconds: pwrmgr's deadline on
+/// [`END_SESSIONS`], past which it goes on with the shutdown whether or not
+/// sessiond has replied.
+pub const SHUTDOWN_GRACE_CEILING_MS: u64 = 2_000;
+
+/// The nonce of the held interface, in a services-layer image only: there
+/// sessiond's recipe gives it the argument [`HOLD_ARG`], and a
+/// [`REGISTER_INTERFACE`] under this nonce holds the service thread that took
+/// it until one entry arrives on the end queue the request carries, so svctest
+/// can show the stop endpoint answering while a request on the service
+/// endpoint is held. Without the argument the nonce is an ordinary one.
+pub const HOLD_NONCE: u64 = 0x686f_6c64_6e6f_6e63;
+
+/// sessiond's `argv[2]` in a services-layer image, which makes it hold a
+/// registration under [`HOLD_NONCE`].
+pub const HOLD_ARG: &str = "hold";
+
 /// The reply label of a handled request.
 pub const SUCCESS: u64 = 0;
 /// No registered interface holds the nonce: the interface registers again.
@@ -109,10 +159,14 @@ pub const INVALID_ARGUMENT: u64 = 5;
 pub const CREATE_FAILED: u64 = 6;
 /// The key names no session of the interface that has not started.
 pub const NO_SESSION: u64 = 7;
+/// [`OPEN_SESSION`]: the shutdown step has begun ([`END_SESSIONS`]); no
+/// session opens again in this boot.
+pub const SHUTTING_DOWN: u64 = 8;
 
-/// sessiond's operations, one for each label it serves.
+/// The operations of sessiond's service endpoint, one for each label it
+/// serves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Op
+pub enum ServiceOp
 {
     /// [`REGISTER_INTERFACE`].
     Register,
@@ -122,72 +176,123 @@ pub enum Op
     Stdio,
     /// [`START_SESSION`].
     Start,
-    /// [`stop_labels::STOP_CANDIDATE`].
-    StopCandidate,
-    /// [`stop_labels::LIST_CANDIDATES`].
-    ListCandidates,
+    /// [`END_SESSIONS`].
+    EndSessions,
 }
 
-/// The row of an operator label: a client badge carrying
-/// [`OPERATOR_AUTHORITY`].
-const fn operator(op: Op, opcode: u64, words: u8, caps: Count) -> Row<Op>
+/// The operations of sessiond's stop endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopOp
+{
+    /// [`stop_labels::STOP_CANDIDATE`].
+    Stop,
+    /// [`stop_labels::LIST_CANDIDATES`].
+    List,
+}
+
+/// The row of a service label: a client badge carrying `right`.
+const fn client(op: ServiceOp, opcode: u64, right: Rights, words: u8, caps: Count)
+-> Row<ServiceOp>
 {
     Row {
         op,
         opcode,
         mask: WHOLE_LABEL,
         kind: Kind::CLIENT,
-        rights: Need::Every(OPERATOR_AUTHORITY),
+        rights: Need::Every(right),
         words: Count::exactly(words),
         caps,
     }
 }
 
-/// The stop protocol's rows, as every stop source serves them.
-const STOP_ROWS: [Row<Op>; 2] = stop_labels::rows(Op::StopCandidate, Op::ListCandidates);
-
-/// sessiond's gate rows. [`SESSION_STDIO`] admits fewer than its three caps,
-/// since the kernel delivers a request whose transfer failed after the sender
-/// was committed with none (docs/ipc-design.md § Receive-Failure Policy): the
-/// handler then refuses it with [`INVALID_ARGUMENT`] and ends the session,
-/// as it does a request whose caps are of the wrong type.
-const ROWS: [Row<Op>; 6] = [
-    operator(Op::Register, REGISTER_INTERFACE, 1, Count::exactly(1)),
-    operator(Op::Open, OPEN_SESSION, 1, Count::exactly(1)),
-    operator(Op::Stdio, SESSION_STDIO, 4, Count::between(0, 3)),
-    operator(Op::Start, START_SESSION, 2, Count::exactly(0)),
-    STOP_ROWS[0],
-    STOP_ROWS[1],
+/// The service endpoint's gate rows. [`SESSION_STDIO`] admits fewer than its
+/// three caps, since the kernel delivers a request whose transfer failed after
+/// the sender was committed with none (docs/ipc-design.md § Receive-Failure
+/// Policy): the handler then refuses it with [`INVALID_ARGUMENT`] and ends the
+/// session, as it does a request whose caps are of the wrong type.
+const SERVICE_ROWS: [Row<ServiceOp>; 5] = [
+    client(
+        ServiceOp::Register,
+        REGISTER_INTERFACE,
+        OPERATOR_AUTHORITY,
+        1,
+        Count::exactly(1),
+    ),
+    client(
+        ServiceOp::Open,
+        OPEN_SESSION,
+        OPERATOR_AUTHORITY,
+        1,
+        Count::exactly(1),
+    ),
+    client(
+        ServiceOp::Stdio,
+        SESSION_STDIO,
+        OPERATOR_AUTHORITY,
+        4,
+        Count::between(0, 3),
+    ),
+    client(
+        ServiceOp::Start,
+        START_SESSION,
+        OPERATOR_AUTHORITY,
+        2,
+        Count::exactly(0),
+    ),
+    client(
+        ServiceOp::EndSessions,
+        END_SESSIONS,
+        SHUTDOWN_AUTHORITY,
+        0,
+        Count::exactly(0),
+    ),
 ];
 
-/// The table sessiond's gate checks every request against.
-pub const TABLE: Table<Op, BadgeLayout> = Table::new(&ROWS);
+/// The table sessiond's service endpoint checks every request against.
+pub const SERVICE_TABLE: Table<ServiceOp, BadgeLayout> = Table::new(&SERVICE_ROWS);
 
-/// Every label sessiond serves.
-pub const LABELS: [u64; 6] = [
+/// Every label the service endpoint serves.
+pub const SERVICE_LABELS: [u64; 5] = [
     REGISTER_INTERFACE,
     OPEN_SESSION,
     SESSION_STDIO,
     START_SESSION,
-    stop_labels::LABELS[0],
-    stop_labels::LABELS[1],
+    END_SESSIONS,
 ];
 
+/// The stop endpoint's gate rows: the stop protocol's, as every stop source
+/// serves them.
+const STOP_ROWS: [Row<StopOp>; 2] = stop_labels::rows(StopOp::Stop, StopOp::List);
+
+/// The table sessiond's stop endpoint checks every request against.
+pub const STOP_TABLE: Table<StopOp, BadgeLayout> = Table::new(&STOP_ROWS);
+
 const _: () = core::assert!(
-    TABLE.serves_labels(&LABELS),
-    "a sessiond label has no row, or a row no label"
+    SERVICE_TABLE.serves_labels(&SERVICE_LABELS),
+    "a sessiond service label has no row, or a row no label"
 );
 
 const _: () = core::assert!(
-    REGISTER_INTERFACE != crate::stop_labels::STOP_CANDIDATE
-        && REGISTER_INTERFACE != crate::stop_labels::LIST_CANDIDATES
-        && OPEN_SESSION != crate::stop_labels::STOP_CANDIDATE
-        && OPEN_SESSION != crate::stop_labels::LIST_CANDIDATES
-        && SESSION_STDIO != crate::stop_labels::STOP_CANDIDATE
-        && SESSION_STDIO != crate::stop_labels::LIST_CANDIDATES
-        && START_SESSION != crate::stop_labels::STOP_CANDIDATE
-        && START_SESSION != crate::stop_labels::LIST_CANDIDATES
+    STOP_TABLE.serves_labels(&stop_labels::LABELS),
+    "a stop label has no row on sessiond's stop endpoint, or a row no label"
 );
+
+/// Whether no service label is a stop label.
+const fn service_labels_avoid_stop_labels() -> bool
+{
+    let mut rest: &[u64] = &SERVICE_LABELS;
+    while let Some((&label, tail)) = rest.split_first()
+    {
+        if label == stop_labels::STOP_CANDIDATE || label == stop_labels::LIST_CANDIDATES
+        {
+            return false;
+        }
+        rest = tail;
+    }
+    true
+}
+
+const _: () = core::assert!(service_labels_avoid_stop_labels());
 
 #[cfg(test)]
 mod tests
@@ -196,46 +301,90 @@ mod tests
     use crate::badge::Badge;
     use crate::gate::Refusal;
 
-    // Defect caught: a row that serves an operator label without its right,
-    // on the stop kind or on the un-badged 0, or a stop label on a client
-    // badge, so a holder of one SEND reaches the other's operations.
-    #[test]
-    fn each_label_is_admitted_on_its_kind_and_right_alone()
+    /// A client badge carrying `rights`.
+    fn client(rights: Rights) -> u64
     {
-        let operator = Badge::new(Kind::CLIENT, OPERATOR_AUTHORITY, 1)
-            .unwrap()
-            .raw();
-        let without = Badge::new(Kind::CLIENT, Rights::NONE, 1).unwrap().raw();
+        Badge::new(Kind::CLIENT, rights, 1).unwrap().raw()
+    }
+
+    // Defect caught: a row that serves a service label without its right, on
+    // the stop kind or on the un-badged 0, or one right standing for another,
+    // so a holder of one SEND reaches another's operations.
+    #[test]
+    fn each_service_label_is_admitted_on_its_right_alone()
+    {
         let stopper = stop_labels::STOP_BADGE;
         let shapes = [
-            (REGISTER_INTERFACE, 1, 1),
-            (OPEN_SESSION, 1, 1),
-            (SESSION_STDIO, 4, 3),
-            (START_SESSION, 2, 0),
+            (REGISTER_INTERFACE, OPERATOR_AUTHORITY, 1, 1),
+            (OPEN_SESSION, OPERATOR_AUTHORITY, 1, 1),
+            (SESSION_STDIO, OPERATOR_AUTHORITY, 4, 3),
+            (START_SESSION, OPERATOR_AUTHORITY, 2, 0),
+            (END_SESSIONS, SHUTDOWN_AUTHORITY, 0, 0),
         ];
-        for (label, words, caps) in shapes
+        for (label, right, words, caps) in shapes
         {
             assert!(
-                TABLE.admit(label, operator, words, caps).is_ok(),
+                SERVICE_TABLE
+                    .admit(label, client(right), words, caps)
+                    .is_ok(),
                 "label {label}"
             );
+            SERVICE_TABLE
+                .admit(label, client(CLIENT_RIGHTS), words, caps)
+                .unwrap();
+            let other = CLIENT_RIGHTS.raw() & !right.raw();
             assert_eq!(
-                TABLE.admit(label, without, words, caps),
+                SERVICE_TABLE.admit(label, client(Rights::from_raw(other).unwrap()), words, caps),
                 Err(Refusal::MissingRight)
             );
             assert_eq!(
-                TABLE.admit(label, 0, words, caps),
+                SERVICE_TABLE.admit(label, 0, words, caps),
                 Err(Refusal::MissingRight)
             );
             assert_eq!(
-                TABLE.admit(label, stopper, words, caps),
+                SERVICE_TABLE.admit(label, stopper, words, caps),
                 Err(Refusal::WrongKind)
             );
         }
+        // The console right alone opens nothing.
+        assert_eq!(
+            SERVICE_TABLE.admit(REGISTER_INTERFACE, client(CONSOLE_AUTHORITY), 1, 1),
+            Err(Refusal::MissingRight)
+        );
+    }
+
+    // Defect caught: one endpoint serving the other's labels, so a holder of
+    // the operator SEND reaches the thread that must answer oomd's stops, or
+    // a stop-authority holder sends service requests to the stop thread.
+    #[test]
+    fn each_endpoint_refuses_the_others_labels_by_the_gate()
+    {
+        let stopper = stop_labels::STOP_BADGE;
         for label in stop_labels::LABELS
         {
-            assert!(TABLE.admit(label, stopper, 1, 0).is_ok(), "label {label}");
-            assert_eq!(TABLE.admit(label, operator, 1, 0), Err(Refusal::WrongKind));
+            assert!(
+                STOP_TABLE.admit(label, stopper, 1, 0).is_ok(),
+                "label {label}"
+            );
+            assert_eq!(
+                STOP_TABLE.admit(label, client(CLIENT_RIGHTS), 1, 0),
+                Err(Refusal::WrongKind)
+            );
+            assert_eq!(
+                SERVICE_TABLE.admit(label, stopper, 1, 0),
+                Err(Refusal::UnknownLabel)
+            );
+        }
+        for label in SERVICE_LABELS
+        {
+            assert_eq!(
+                STOP_TABLE.admit(label, client(CLIENT_RIGHTS), 1, 1),
+                Err(Refusal::UnknownLabel)
+            );
+            assert_eq!(
+                STOP_TABLE.admit(label, stopper, 0, 0),
+                Err(Refusal::UnknownLabel)
+            );
         }
     }
 }

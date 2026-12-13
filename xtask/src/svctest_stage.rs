@@ -920,11 +920,15 @@ mod tests
                 &[
                     (
                         "argv = sessiond /programs/shell",
-                        "argv = sessiond /system/tests/fixtures/programs/leader",
+                        "argv = sessiond /system/tests/fixtures/programs/leader hold",
                     ),
                     (
-                        "provides = sessiond.operator:client+operator:grant",
-                        "provides = sessiond.operator:client+operator:grant sessiond.deny:client",
+                        "provides = sessiond.operator:client+operator:grant \
+                         sessiond.console:client+operator+console:grant \
+                         sessiond.shutdown:client+shutdown",
+                        "provides = sessiond.operator:client+operator:grant \
+                         sessiond.console:client+operator+console:grant \
+                         sessiond.shutdown:client+shutdown sessiond.deny:client",
                     ),
                 ],
             ),

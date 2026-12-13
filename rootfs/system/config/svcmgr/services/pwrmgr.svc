@@ -9,7 +9,8 @@
 # publishes pwrmgr.deny:client, a twin carrying no right that the
 # SHUTDOWN/REBOOT gate rejects, for svctest and the hello tester to assert the
 # deny path; the default image publishes no such name.
-# `seed = devmgr.shutdown acpid.power logd.flush` delivers cap[1] to cap[3]:
+# `seed = devmgr.shutdown acpid.power logd.flush sessiond.shutdown` delivers
+# cap[1] to cap[4]:
 #   * devmgr.shutdown — the SEND on devmgr's registry whose client badge
 #     carries REGISTRY_QUERY_AUTHORITY and SHUTDOWN_DEVICE_AUTHORITY; on
 #     RISC-V pwrmgr acquires its SbiControl through QUERY_SHUTDOWN_DEVICE.
@@ -24,6 +25,13 @@
 #     barrier before every power-off and reset, so the lines logged before it
 #     reach the serial console (services/logd/docs/ipc-interface.md § Flush
 #     barrier). pwrmgr is the only service recipe seeding it.
+#   * sessiond.shutdown — the SEND on sessiond's service endpoint carrying
+#     SHUTDOWN_AUTHORITY; before a requested power-off or reset pwrmgr calls
+#     END_SESSIONS through it, so every operator session ends, within
+#     SHUTDOWN_GRACE_CEILING_MS, before logd's flush (docs/session-supervision.md
+#     § Session end). svcmgr launches sessiond before pwrmgr because of this
+#     seed; an image without sessiond leaves the slot absent, and pwrmgr skips
+#     the step. pwrmgr is the only recipe seeding it.
 # Each architecture deletes the one of devmgr.shutdown and acpid.power it does
 # not use. devmgr is the hardware
 # authority and acpid holds the ACPI registers; on x86-64 pwrmgr also holds a
@@ -39,7 +47,7 @@
 # shutdown actuator: when a `critical = yes` service is permanently down,
 # svcmgr calls SHUTDOWN through a SEND it derives from pwrmgr's endpoint
 # with the `pwrmgr.shutdown` entry's SHUTDOWN_AUTHORITY badge, and serves
-# pwrmgr as cap[4] the RECV-only derivation of the core-death queue, on
+# pwrmgr as cap[5] the RECV-only derivation of the core-death queue, on
 # which pwrmgr observes the death of svcmgr, memmgr and procmgr and powers
 # the platform off. svcmgr creates pwrmgr pinned (CREATE_PINNED) for this role.
 # `critical = no`: a permanently-dead pwrmgr cannot power the system off,
@@ -51,5 +59,5 @@ restart           = on_failure
 critical          = no
 namespace         = none
 provides          = pwrmgr.shutdown:client+shutdown
-seed              = devmgr.shutdown acpid.power logd.flush
+seed              = devmgr.shutdown acpid.power logd.flush sessiond.shutdown
 shutdown_actuator = pwrmgr.shutdown

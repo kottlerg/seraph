@@ -173,7 +173,8 @@ fn parse_priority_value(lineno: usize, value: &str, key: &'static str) -> Result
 /// or sits on a `restart = never` service, `oom_stop = yes` on a recipe the
 /// stop rule refuses (`super::stop::stop_refusal`), `stop_source` on a
 /// recipe without `provides`, with an unbadged `provides` entry, or with
-/// `restart = never`, `sched_max` below
+/// `restart = never`, `stop_endpoint = yes` without `stop_source`,
+/// `sched_max` below
 /// `priority`), a
 /// `binary` that is not a canonical install path of at most
 /// `procmgr_labels::CREATE_NAME_MAX` bytes, a subtree path over
@@ -223,6 +224,7 @@ pub fn parse(name: &str, contents: &str) -> Result<Definition, ParseError>
     let mut reserve: Option<bool> = None;
     let mut private_image: Option<bool> = None;
     let mut stop_source: Option<StopClass> = None;
+    let mut stop_endpoint: Option<bool> = None;
     let mut shutdown_name: Option<String> = None;
     let mut priority: Option<u8> = None;
     let mut sched_max: Option<u8> = None;
@@ -489,6 +491,16 @@ pub fn parse(name: &str, contents: &str) -> Result<Definition, ParseError>
                     "stop_source must be program",
                 ))?);
             }
+            "stop_endpoint" =>
+            {
+                set_yes_no(
+                    &mut stop_endpoint,
+                    lineno,
+                    value,
+                    "stop_endpoint",
+                    "stop_endpoint must be yes or no",
+                )?;
+            }
             "reserve" =>
             {
                 set_yes_no(
@@ -658,6 +670,17 @@ pub fn parse(name: &str, contents: &str) -> Result<Definition, ParseError>
     {
         check_stop_source(restart, &provides)?;
     }
+    let stop_endpoint = stop_endpoint.unwrap_or(false);
+    if stop_endpoint && stop_source.is_none()
+    {
+        // The endpoint serves the stop protocol and nothing else: a service
+        // that is no stop source has no use for it, and svcmgr hands no SEND
+        // on it to anyone.
+        return Err(ParseError::InvalidValue(
+            0,
+            "stop_endpoint needs stop_source",
+        ));
+    }
 
     let reserve = reserve.unwrap_or(false);
     let private_image = private_image.unwrap_or(false);
@@ -721,6 +744,7 @@ pub fn parse(name: &str, contents: &str) -> Result<Definition, ParseError>
         reserve,
         private_image,
         stop_source,
+        stop_endpoint,
         priority,
         sched_max,
     })
@@ -1318,6 +1342,46 @@ sched_max = 12\n";
         assert!(matches!(
             parse("x", &recipe("x.ctl:client")),
             Err(ParseError::InvalidValue(5, got)) if got == provides::Refusal::NoKinds.message()
+        ));
+    }
+
+    // Defect caught: a stop endpoint on a service that is no stop source,
+    // which svcmgr would create and hand no one, or a key read under another
+    // spelling of yes.
+    #[test]
+    fn a_stop_endpoint_needs_a_stop_source()
+    {
+        let def = supervised_with(
+            "provides = s.ctl:client\nstop_source = program\nstop_endpoint = yes\n",
+        )
+        .expect("a stop source with its own stop endpoint");
+        assert!(def.stop_endpoint);
+        assert!(
+            !supervised_with("provides = s.ctl:client\nstop_source = program\n")
+                .expect("a stop source served on its service endpoint")
+                .stop_endpoint
+        );
+        assert!(matches!(
+            supervised_with("provides = s.ctl:client\nstop_endpoint = yes\n"),
+            Err(ParseError::InvalidValue(
+                0,
+                "stop_endpoint needs stop_source"
+            ))
+        ));
+        assert!(supervised_with("stop_endpoint = no\n").is_ok_and(|d| !d.stop_endpoint));
+        assert!(matches!(
+            supervised_with("provides = s.ctl:client\nstop_source = program\nstop_endpoint = on\n"),
+            Err(ParseError::InvalidValue(
+                _,
+                "stop_endpoint must be yes or no"
+            ))
+        ));
+        assert!(matches!(
+            supervised_with(
+                "provides = s.ctl:client\nstop_source = program\nstop_endpoint = yes\n\
+                 stop_endpoint = yes\n"
+            ),
+            Err(ParseError::DuplicateKey(_, "stop_endpoint"))
         ));
     }
 

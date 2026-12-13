@@ -42,6 +42,10 @@ pub struct Launched
     /// stored on the `ServiceEntry` so restarts re-serve a fresh RECV on
     /// the same object. Zero for pure-consumer services.
     pub provided_endpoint: u64,
+    /// Persistent stop-endpoint source for a `stop_endpoint = yes` service,
+    /// stored on the `ServiceEntry` like [`Self::provided_endpoint`]. Zero
+    /// for every other service.
+    pub stop_endpoint: u64,
     /// The node handle of the child's budget node for an `oom_stop = yes`
     /// service ([`CreatedProcess::node_handle`]); zero for every other.
     pub node_handle: u64,
@@ -386,19 +390,21 @@ fn publish_provided(
 /// provider service endpoint (when `provides` is non-empty) so svcmgr owns the
 /// restart-stable source, resolve the `seed` caps, and lead with the provider
 /// RECV as cap[0] ahead of the positional seeds. Returns
-/// `(provided_endpoint, boot_caps)`; `provided_endpoint` is `0` for a pure
-/// consumer. Runs after namespace + death bind and before `START_PROCESS`, so
+/// `(provided_endpoint, stop_endpoint, boot_caps)`; `provided_endpoint` is
+/// `0` for a pure consumer, `stop_endpoint` `0` without `stop_endpoint = yes`. Runs after namespace + death bind and before `START_PROCESS`, so
 /// any failure destroys the partial child and returns `None`. The recognised
 /// shutdown actuator ([`Role::ShutdownActuator`]) also receives a receive-only
 /// derivation of the core-death queue, in the slot after its seeds and
-/// authority caps.
+/// authority caps. A `stop_endpoint = yes` service's persistent stop
+/// endpoint is created here too, and its RECV rides the last slot, after
+/// those.
 fn assemble_provided_boot_caps(
     def: &Definition,
     created: &CreatedProcess,
     ctx: &RestartCtx,
     registry: &mut registry::Registry,
     role: Role,
-) -> Option<(u64, Vec<u64>)>
+) -> Option<(u64, u64, Vec<u64>)>
 {
     let provided_endpoint = if def.provides.is_empty()
     {
@@ -414,6 +420,22 @@ fn assemble_provided_boot_caps(
             return None;
         };
         ep
+    };
+    let stop_endpoint = if def.stop_endpoint
+    {
+        let Some(ep) = std::os::seraph::create_endpoint()
+        else
+        {
+            crate::log!(warn: "launch {}: stop endpoint create failed", def.name);
+            delete_caps(&[provided_endpoint]);
+            destroy_partial_child(created.process_handle, created.thread_cap, ctx.ipc_buf);
+            return None;
+        };
+        ep
+    }
+    else
+    {
+        0
     };
 
     // Resolve seeds after namespace setup. Resolution cannot fail: an
@@ -442,6 +464,19 @@ fn assemble_provided_boot_caps(
     {
         seed_caps.push(mint_core_death_recv(ctx));
     }
+    if stop_endpoint != 0
+    {
+        let Ok(recv) = syscall::cap_derive(stop_endpoint, syscall::RIGHTS_EP_RECEIVE)
+        else
+        {
+            crate::log!(warn: "launch {}: stop RECV derive failed", def.name);
+            delete_caps(&seed_caps);
+            delete_caps(&[provided_endpoint, stop_endpoint]);
+            destroy_partial_child(created.process_handle, created.thread_cap, ctx.ipc_buf);
+            return None;
+        };
+        seed_caps.push(recv);
+    }
 
     // A provider's own service-endpoint RECV is cap[0], ahead of the positional
     // seeds. Derive it before assembly so a derive failure tears the partial
@@ -453,7 +488,7 @@ fn assemble_provided_boot_caps(
         {
             crate::log!(warn: "launch {}: provider RECV derive failed", def.name);
             delete_caps(&seed_caps);
-            let _ = syscall::cap_delete(provided_endpoint);
+            delete_caps(&[provided_endpoint, stop_endpoint]);
             destroy_partial_child(created.process_handle, created.thread_cap, ctx.ipc_buf);
             return None;
         };
@@ -465,6 +500,7 @@ fn assemble_provided_boot_caps(
     };
     Some((
         provided_endpoint,
+        stop_endpoint,
         assemble_boot_caps(provided_recv, seed_caps),
     ))
 }
@@ -584,9 +620,9 @@ fn launch_created(
     // The log-sink service (real-logd) gets a svcmgr-minted round from the
     // reserved log-sink sources; the parser guarantees it declares neither
     // `provides` nor `seed`, so it never enters the provider/seed path.
-    let (provided_endpoint, boot_caps) = if def.log_sink
+    let (provided_endpoint, stop_endpoint, boot_caps) = if def.log_sink
     {
-        (0, mint_logd_boot_caps(ctx, LaunchKind::First, registry))
+        (0, 0, mint_logd_boot_caps(ctx, LaunchKind::First, registry))
     }
     else
     {
@@ -601,10 +637,7 @@ fn launch_created(
     if !start_process(created.process_handle, ctx.ipc_buf, FailureLine::Written)
     {
         delete_caps(&boot_caps);
-        if provided_endpoint != 0
-        {
-            let _ = syscall::cap_delete(provided_endpoint);
-        }
+        delete_caps(&[provided_endpoint, stop_endpoint]);
         destroy_partial_child(created.process_handle, created.thread_cap, ctx.ipc_buf);
         return None;
     }
@@ -656,10 +689,7 @@ fn launch_created(
             // The started child is blocked in its bootstrap request; destroy
             // it rather than leave it waiting on a round that will not come.
             delete_caps(&boot_caps);
-            if provided_endpoint != 0
-            {
-                let _ = syscall::cap_delete(provided_endpoint);
-            }
+            delete_caps(&[provided_endpoint, stop_endpoint]);
             destroy_partial_child(created.process_handle, created.thread_cap, ctx.ipc_buf);
             return None;
         }
@@ -679,6 +709,7 @@ fn launch_created(
         thread_cap: created.thread_cap,
         process_handle,
         provided_endpoint,
+        stop_endpoint,
         node_handle: created.node_handle,
         died,
         not_destroyed,

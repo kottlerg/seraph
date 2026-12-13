@@ -5,7 +5,7 @@
 
 //! The terminal as an interface of sessiond
 //! (services/sessiond/docs/ipc-interface.md): it registers itself once per
-//! sessiond instance, and opens each session through the `sessiond.operator`
+//! sessiond instance, and opens each session through the `sessiond.console`
 //! SEND, handing over the leader's three pipes and the relay its end is
 //! posted to.
 //!
@@ -44,7 +44,7 @@ enum Unstarted
 /// The terminal's standing with sessiond.
 pub(crate) struct Client
 {
-    /// The `sessiond.operator` SEND.
+    /// The `sessiond.console` SEND.
     operator: u64,
     /// The end queue registered with procmgr; 0 until it is.
     end_queue: u64,
@@ -52,6 +52,9 @@ pub(crate) struct Client
     nonce: u64,
     /// Whether the wait for memory pressure to change was logged.
     pressure_logged: bool,
+    /// Whether sessiond's refusal to open while the machine goes down was
+    /// logged.
+    shutdown_logged: bool,
 }
 
 impl Client
@@ -63,6 +66,7 @@ impl Client
             end_queue: 0,
             nonce: 0,
             pressure_logged: false,
+            shutdown_logged: false,
         }
     }
 
@@ -146,6 +150,20 @@ impl Client
                 {
                     std::thread::sleep(RETRY);
                 }
+                return None;
+            }
+            sl::SHUTTING_DOWN =>
+            {
+                // sessiond has ended every session for a power-off or reset:
+                // the machine goes down, and the terminal asks again only in
+                // case it does not.
+                stdio.refused();
+                if !self.shutdown_logged
+                {
+                    self.shutdown_logged = true;
+                    std::os::seraph::log!("OPEN_SESSION refused, shutting down");
+                }
+                std::thread::sleep(RETRY);
                 return None;
             }
             label =>

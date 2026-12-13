@@ -32,6 +32,12 @@
 //! is logd's flush barrier, for at most logd's stall bound, whose failure or
 //! silence only ends that wait, so it holds no matter which member died.
 //!
+//! Before a requested power-off or reset (a `SHUTDOWN`, a `REBOOT` or the
+//! power button) pwrmgr ends every operator session, through its
+//! `sessiond.shutdown` seed, for at most
+//! `sessiond_labels::SHUTDOWN_GRACE_CEILING_MS` ([`end_sessions`]), so the
+//! lines sessiond logs as it ends them are in the log the flush below writes.
+//!
 //! Before every power-off and reset pwrmgr waits on logd's flush barrier
 //! (`LOG_FLUSH`, through its `logd.flush` seed; [`drain_log`]), so the lines
 //! logged before it, the test harness's pass marker and crash reports among
@@ -52,7 +58,7 @@ mod caps;
 use core::sync::atomic::{AtomicU64, Ordering};
 use ipc::log_flush::Flush;
 use ipc::serve::{Reply, next_request};
-use ipc::{IpcMessage, pwrmgr_errors, pwrmgr_labels};
+use ipc::{IpcMessage, pwrmgr_errors, pwrmgr_labels, sessiond_labels};
 use pwrmgr::guard::AllocGuard;
 use std::alloc::System;
 use std::os::seraph::startup_info;
@@ -93,6 +99,10 @@ const CORE_DEATH_FLUSH_BOUND_MS: u32 = logd_codec::sink::SINK_STALL_MS;
 /// any thread that powers off or resets runs.
 static LOG_FLUSH: AtomicU64 = AtomicU64::new(0);
 
+/// pwrmgr's `sessiond.shutdown` seed, `0` when absent: set once at start,
+/// before any thread that powers off or resets runs.
+static SESSIONS: AtomicU64 = AtomicU64::new(0);
+
 fn main() -> !
 {
     std::os::seraph::log::register_name(b"pwrmgr");
@@ -117,6 +127,7 @@ fn main() -> !
         syscall::thread_exit();
     }
     LOG_FLUSH.store(bootstrap.log_flush, Ordering::Relaxed);
+    SESSIONS.store(bootstrap.sessions, Ordering::Relaxed);
 
     // Resolve the actuation state. `None` means the platform authority
     // could not be resolved; pwrmgr still serves so callers get a clean
@@ -231,6 +242,7 @@ fn serve(
             }
             if let Some(act) = actuator
             {
+                end_sessions();
                 drain_log(FLUSH_BOUND_MS, flush);
                 arch::current::shutdown(act, flush, ipc_buf);
                 // Only an orderly end's flush cleared the persistent store.
@@ -248,6 +260,7 @@ fn serve(
             std::os::seraph::log!("REBOOT requested");
             if let Some(act) = actuator
             {
+                end_sessions();
                 drain_log(FLUSH_BOUND_MS, Flush::OrderlyEnd);
                 arch::current::reboot(act, Flush::OrderlyEnd, ipc_buf);
                 orderly_end_failed();
@@ -455,6 +468,37 @@ pub(crate) fn drain_log(bound_ms: u32, flush: Flush)
         |request, timeout| unsafe { ipc::ipc_call_timeout(cap, request, ipc_buf, timeout) }.ok(),
         |ms| std::thread::sleep(Duration::from_millis(ms)),
     );
+}
+
+/// End every operator session before a requested power-off or reset:
+/// `END_SESSIONS` through [`SESSIONS`], for at most
+/// `sessiond_labels::SHUTDOWN_GRACE_CEILING_MS`, after which pwrmgr goes on
+/// whether or not sessiond has answered. Returns at once without the seed
+/// (an image without sessiond). The power-off of a core death does not call
+/// it: it calls no service but logd's flush barrier.
+pub(crate) fn end_sessions()
+{
+    let cap = SESSIONS.load(Ordering::Relaxed);
+    if cap == 0
+    {
+        return;
+    }
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let bound = u32::try_from(sessiond_labels::SHUTDOWN_GRACE_CEILING_MS).unwrap_or(u32::MAX);
+    let request = IpcMessage::new(sessiond_labels::END_SESSIONS);
+    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer.
+    match unsafe { ipc::ipc_call_timeout(cap, &request, ipc_buf, bound) }
+    {
+        Ok(reply) if reply.label == sessiond_labels::SUCCESS =>
+        {
+            std::os::seraph::log!("sessions ended: {}", reply.word(0));
+        }
+        Ok(reply) =>
+        {
+            std::os::seraph::log!(warn: "sessions not ended, label={:#x}", reply.label);
+        }
+        Err(e) => std::os::seraph::log!(warn: "sessions not ended, err={e}"),
+    }
 }
 
 /// The orderly end pwrmgr asked for did not happen: the power-off or reset

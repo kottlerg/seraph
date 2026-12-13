@@ -1,0 +1,331 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+// services/sessiond/src/calls.rs
+
+//! sessiond's calls to procmgr and memmgr, which never call sessiond, so a
+//! thread of sessiond's waits in them on nothing of sessiond's own. Each call
+//! uses the calling thread's own IPC buffer ([`call`]), and none takes a lock.
+
+use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors, procmgr_labels};
+use syscall_abi::SyscallError;
+
+/// Priority level, and the band ceiling, of every leader: the least-trusted
+/// processes of the system, below the interface that serves them.
+const LEADER_PRIORITY: u8 = 5;
+
+/// Call `ep` with `msg` on the calling thread's IPC buffer.
+pub fn call(ep: u64, msg: &IpcMessage) -> Result<IpcMessage, i64>
+{
+    // SAFETY: current_ipc_buf is the calling thread's registered IPC buffer
+    // page: ruststd registers one for the main thread and each spawned thread
+    // before it runs any of sessiond's code.
+    unsafe { ipc::ipc_call(ep, msg, std::os::seraph::current_ipc_buf()) }
+}
+
+/// `CREATE_SUB_NODE` with no max: the handle of a session's node, or the
+/// code `CREATE_FAILED` carries.
+#[inline(never)]
+pub fn create_node() -> Result<u64, u64>
+{
+    let req = IpcMessage::builder(memmgr_labels::CREATE_SUB_NODE)
+        .word(0, u64::MAX)
+        .build();
+    let reply = call(std::os::seraph::startup_info().memmgr_endpoint, &req).map_err(|_| 0u64)?;
+    let node = reply.caps().first().copied().unwrap_or(0);
+    if reply.label != memmgr_errors::SUCCESS || node == 0
+    {
+        for &cap in reply.caps()
+        {
+            let _ = syscall::cap_delete(cap);
+        }
+        return Err(reply.label);
+    }
+    Ok(node)
+}
+
+/// Release the node `node` names and delete its handle.
+#[inline(never)]
+pub fn release_node(node: u64)
+{
+    let _ = call(node, &IpcMessage::new(memmgr_labels::NODE_RELEASE));
+    let _ = syscall::cap_delete(node);
+}
+
+/// Create the leader `leader` names, suspended, contained and charged to
+/// `node`, with the death relay `relay` (moved to procmgr, or deleted): its
+/// process handle and main-thread cap, or the code `CREATE_FAILED` carries.
+#[inline(never)]
+#[expect(
+    clippy::large_stack_frames,
+    reason = "clippy adds up each 576-byte message of the builder chains and calls without \
+              overlap; this is the open path, on a service thread, which runs only while memory \
+              is not critical"
+)]
+pub fn create_process(leader: &str, node: u64, relay: u64) -> Result<(u64, u64), u64>
+{
+    let unmade = |code: u64| {
+        let _ = syscall::cap_delete(relay);
+        code
+    };
+    let mut blob = leader.as_bytes().to_vec();
+    blob.push(0);
+    let Ok(Some(argv)) = std::os::seraph::process::ArgvEnvCap::new(&blob, 1, b"", 0)
+    else
+    {
+        return Err(unmade(0));
+    };
+    let (file, size) =
+        std::os::seraph::namespace_lookup_file(std::os::seraph::root_dir_cap(), leader)
+            .map_err(|_| unmade(0))?;
+    let Ok(charge) = syscall::cap_derive(node, syscall::RIGHTS_ALL)
+    else
+    {
+        let _ = syscall::cap_delete(file);
+        return Err(unmade(0));
+    };
+    let label = procmgr_labels::CREATE_FROM_FILE
+        | procmgr_labels::CREATE_DEATH_RELAY
+        | procmgr_labels::CREATE_ARGV_ENV
+        | procmgr_labels::CREATE_CHARGE_NODE
+        | procmgr_labels::CREATE_CONTAIN
+        | procmgr_labels::create_sched_bits(LEADER_PRIORITY, LEADER_PRIORITY);
+    let builder = IpcMessage::builder(label)
+        .word(0, size)
+        .words(procmgr_labels::CREATE_FIRST_WORD, &argv.header_words());
+    let Some(builder) = procmgr_labels::with_create_name(builder, label, leader.as_bytes())
+    else
+    {
+        for cap in [file, charge]
+        {
+            let _ = syscall::cap_delete(cap);
+        }
+        return Err(unmade(0));
+    };
+    // The tail caps in the order procmgr reads them: the file, the charge
+    // node's handle, the argv/env cap, the relay last.
+    let req = builder
+        .cap(file)
+        .cap(charge)
+        .cap(argv.cap())
+        .cap(relay)
+        .build();
+    let reply = call(std::os::seraph::startup_info().procmgr_endpoint, &req);
+    argv.settle(reply.as_ref().map_or(0, |r| r.label));
+    let Ok(reply) = reply
+    else
+    {
+        // The call moved nothing: delete what it would have.
+        for cap in [file, charge]
+        {
+            let _ = syscall::cap_delete(cap);
+        }
+        return Err(unmade(0));
+    };
+    match (reply.label, reply.caps())
+    {
+        (procmgr_errors::SUCCESS, &[handle, thread, ..]) => Ok((handle, thread)),
+        (code, caps) =>
+        {
+            // procmgr deletes the caps of a refused create, the relay
+            // unposted.
+            for &cap in caps
+            {
+                let _ = syscall::cap_delete(cap);
+            }
+            Err(code)
+        }
+    }
+}
+
+/// `BIND_DEATH_OBSERVER` on the leader `handle` names, posting `key` to the
+/// queue `queue` at the end of its address space; the error
+/// `death_set::DeathSet::bind_with` reads, `OutOfMemory` for a queue with
+/// no free node.
+pub fn bind_aspace_death(handle: u64, queue: u64, key: u64) -> Result<(), i64>
+{
+    let post = syscall::cap_derive(queue, syscall::RIGHTS_EQ_POST)?;
+    let req = IpcMessage::builder(procmgr_labels::BIND_DEATH_OBSERVER)
+        .word(0, key)
+        .cap(post)
+        .build();
+    match call(handle, &req)
+    {
+        // procmgr deletes its copy on every reply.
+        Ok(reply) if reply.label == procmgr_errors::SUCCESS => Ok(()),
+        Ok(reply) if reply.label == procmgr_errors::OUT_OF_MEMORY =>
+        {
+            Err(SyscallError::OutOfMemory as i64)
+        }
+        Ok(_) => Err(SyscallError::InvalidArgument as i64),
+        Err(e) =>
+        {
+            // The call did not transfer the copy.
+            let _ = syscall::cap_delete(post);
+            Err(e)
+        }
+    }
+}
+
+/// `CONFIGURE_PIPE` on the leader `handle` names: `direction` and
+/// `capacity` with the ring's caps, which the call moves when procmgr
+/// accepts them; procmgr's error, or 0 when the call failed.
+#[inline(never)]
+pub fn configure_pipe(handle: u64, direction: u64, capacity: u64, ring: [u64; 3])
+-> Result<(), u64>
+{
+    let [memory, data, space] = ring;
+    let req = IpcMessage::builder(procmgr_labels::CONFIGURE_PIPE)
+        .word(0, direction)
+        .word(1, capacity)
+        .cap(memory)
+        .cap(data)
+        .cap(space)
+        .build();
+    match call(handle, &req)
+    {
+        Ok(reply) if reply.label == procmgr_errors::SUCCESS => Ok(()),
+        Ok(reply) => Err(reply.label),
+        Err(_) => Err(0),
+    }
+}
+
+/// `CONFIGURE_NAMESPACE` with a copy of sessiond's root and no cwd, then
+/// `START_PROCESS`; the code `CREATE_FAILED` carries on a failure.
+#[inline(never)]
+#[expect(
+    clippy::large_stack_frames,
+    reason = "clippy adds up each 576-byte message of the builder chains and calls without \
+              overlap; this is the open path, on a service thread"
+)]
+pub fn configure_and_start(handle: u64) -> Result<(), u64>
+{
+    let info = std::os::seraph::startup_info();
+    let root = syscall::cap_copy(
+        std::os::seraph::root_dir_cap(),
+        info.self_cspace,
+        syscall::RIGHTS_EP_SEND,
+    )
+    .map_err(|_| 0u64)?;
+    let configure = IpcMessage::builder(procmgr_labels::CONFIGURE_NAMESPACE)
+        .cap(root)
+        .build();
+    // procmgr consumes the cap whatever it replies.
+    let reply = call(handle, &configure).map_err(|_| {
+        let _ = syscall::cap_delete(root);
+        0u64
+    })?;
+    if reply.label != procmgr_errors::SUCCESS
+    {
+        return Err(reply.label);
+    }
+    let reply = call(handle, &IpcMessage::new(procmgr_labels::START_PROCESS)).map_err(|_| 0u64)?;
+    if reply.label != procmgr_errors::SUCCESS
+    {
+        return Err(reply.label);
+    }
+    Ok(())
+}
+
+/// `QUERY_PROCESS` on `handle`: the state and the exit reason procmgr gives
+/// the process, or `None` when it does not answer.
+pub fn query_process(handle: u64) -> Option<(u64, u64)>
+{
+    call(handle, &IpcMessage::new(procmgr_labels::QUERY_PROCESS))
+        .ok()
+        .filter(|reply| reply.label == procmgr_errors::SUCCESS)
+        .map(|reply| (reply.word(0), reply.word(1)))
+}
+
+/// The exit reason of the ended leader `handle` names: the one procmgr gives
+/// the process, which `QUERY_PROCESS` answers once it has ended and the
+/// relay, logd and the end queue carry (docs/process-lifecycle.md § Exit
+/// reason), or `posted`, the death entry's, as
+/// `ipc::procmgr_process_state::process_reason` chooses.
+#[inline(never)]
+pub fn leader_end(handle: u64, posted: u64) -> u64
+{
+    ipc::procmgr_process_state::process_reason(query_process(handle), posted)
+}
+
+/// Send `DESTROY_PROCESS` on `handle`, retrying a call a stop of this thread
+/// interrupted.
+#[inline(never)]
+pub fn destroy_process(handle: u64)
+{
+    let req = IpcMessage::new(procmgr_labels::DESTROY_PROCESS);
+    loop
+    {
+        match call(handle, &req)
+        {
+            Err(e) if e == SyscallError::Interrupted as i64 =>
+            {}
+            Ok(_) | Err(_) => return,
+        }
+    }
+}
+
+/// The pages the subtree of the node `node` names holds; `None` when memmgr
+/// does not answer.
+#[inline(never)]
+pub fn node_pages(node: u64) -> Option<u64>
+{
+    let reply = call(node, &IpcMessage::new(memmgr_labels::NODE_QUERY_USAGE)).ok()?;
+    (reply.label == memmgr_errors::SUCCESS).then(|| reply.word(2))
+}
+
+/// One `LIST_CHILDREN` page of the leader `handle` names, after the badge
+/// `after`; an empty page for a leader procmgr no longer knows, whose death
+/// the queue holds; `None` when procmgr does not answer.
+#[inline(never)]
+#[expect(
+    clippy::large_stack_frames,
+    reason = "clippy adds up each 576-byte message of the builder chain and the call without \
+              overlap; the list path's depth is what STACK_TOUCH_BYTES touches at start"
+)]
+pub fn children(handle: u64, after: Option<u64>) -> Option<IpcMessage>
+{
+    let req = match after
+    {
+        None => IpcMessage::builder(procmgr_labels::LIST_CHILDREN).word(0, 0),
+        Some(badge) => IpcMessage::builder(procmgr_labels::LIST_CHILDREN)
+            .word(0, 1)
+            .word(1, badge),
+    }
+    .build();
+    let reply = call(handle, &req).ok()?;
+    match reply.label
+    {
+        procmgr_errors::SUCCESS => Some(reply),
+        procmgr_errors::INVALID_BADGE => Some(
+            IpcMessage::builder(procmgr_errors::SUCCESS)
+                .word(0, 0)
+                .build(),
+        ),
+        _ => None,
+    }
+}
+
+/// `DESTROY_CHILD` of the job `badge` on the leader `handle` names:
+/// procmgr's reply label, or `None` when the call failed.
+#[inline(never)]
+pub fn destroy_child(handle: u64, badge: u64) -> Option<u64>
+{
+    let req = IpcMessage::builder(procmgr_labels::DESTROY_CHILD)
+        .word(0, badge)
+        .build();
+    call(handle, &req).ok().map(|r| r.label)
+}
+
+/// Whether `cap` is a capability of type `tag` holding every right in
+/// `rights`; `false` for slot 0. sessiond checks each cap an interface hands
+/// it this way before keeping or forwarding it: the operator SEND carries
+/// `GRANT`, so its holder can pass any cap, and one of another type or with
+/// fewer rights would otherwise fail only where sessiond, or procmgr after
+/// it, first uses it.
+pub fn cap_is(cap: u64, tag: u8, rights: u64) -> bool
+{
+    cap != 0
+        && syscall::cap_info(cap, syscall::CAP_INFO_TAG_RIGHTS)
+            .is_ok_and(|packed| packed >> 32 == u64::from(tag) && packed & rights == rights)
+}

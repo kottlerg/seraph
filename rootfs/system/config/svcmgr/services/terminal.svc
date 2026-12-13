@@ -6,14 +6,17 @@
 # backspace, CR->LF). It is never in the ESP bundle and init never loads it.
 #
 # The terminal is an interface of sessiond (docs/session-supervision.md): it
-# opens its session through the sessiond.operator SEND, and sessiond creates
+# opens its session through the sessiond.console SEND, and sessiond creates
 # the leader (the shell sessiond's recipe names), so the terminal holds no
 # process handle and needs no namespace. sessiond ends the terminal's sessions
 # when the terminal ends, whatever ends it, so svcmgr supervises it:
 # `restart = on_failure`, `critical = no`.
 #
 # The seeds are the input, framebuffer, and serial class SENDs, each queried
-# with QUERY_DEVICE, and the sessiond.operator SEND, in that order. Seeding
+# with QUERY_DEVICE, and the sessiond.console SEND, in that order: the
+# operator right with the console right, so sessiond registers the terminal as
+# a local console, whose opens may take the slots sessiond reserves for local
+# console logins (docs/session-supervision.md). Seeding
 # the serial class makes it a serial client, which svcmgr launches once logd
 # has opened its console writers, so its bytes never reach the UART while
 # init-logd still writes it directly
@@ -25,4 +28,4 @@ argv      = terminal
 restart   = on_failure
 critical  = no
 namespace = none
-seed      = devmgr.class.input devmgr.class.framebuffer devmgr.class.serial sessiond.operator
+seed      = devmgr.class.input devmgr.class.framebuffer devmgr.class.serial sessiond.console

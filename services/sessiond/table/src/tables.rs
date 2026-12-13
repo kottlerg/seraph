@@ -40,6 +40,10 @@ pub struct Session
     pub started: bool,
     /// Whether it holds a slot of the console reserve's class.
     pub console: bool,
+    /// Whether a request of its interface's is working on it: an open that
+    /// has not made its leader yet, or a `SESSION_STDIO` or `START_SESSION`
+    /// in its call to procmgr. No second such request takes it meanwhile.
+    pub busy: bool,
 }
 
 /// A registered interface.
@@ -154,8 +158,8 @@ impl Tables
     }
 
     /// Take a session slot for the interface `interface` names, its entry
-    /// holding no cap yet, and count it against the interface's quota and the
-    /// reserve; its key.
+    /// busy and holding no cap yet, and count it against the interface's quota
+    /// and the reserve; its key.
     ///
     /// # Errors
     /// The [`Refused`] that holds, checked in its order.
@@ -182,6 +186,7 @@ impl Tables
             .insert(Session {
                 interface,
                 console: entry.console,
+                busy: true,
                 ..Session::default()
             })
             .map_err(|_| Refused::Full)?;

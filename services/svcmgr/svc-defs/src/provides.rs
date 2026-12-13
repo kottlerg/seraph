@@ -101,10 +101,20 @@ pub const PROVIDERS: &[Provider] = &[
     },
     Provider {
         service: "sessiond",
-        kinds: &[client(&[NamedRight {
-            name: "operator",
-            right: ipc::sessiond_labels::OPERATOR_AUTHORITY,
-        }])],
+        kinds: &[client(&[
+            NamedRight {
+                name: "operator",
+                right: ipc::sessiond_labels::OPERATOR_AUTHORITY,
+            },
+            NamedRight {
+                name: "shutdown",
+                right: ipc::sessiond_labels::SHUTDOWN_AUTHORITY,
+            },
+            NamedRight {
+                name: "console",
+                right: ipc::sessiond_labels::CONSOLE_AUTHORITY,
+            },
+        ])],
     },
     Provider {
         service: "stopsrc",

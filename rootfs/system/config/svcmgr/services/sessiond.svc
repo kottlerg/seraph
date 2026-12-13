@@ -10,11 +10,22 @@
 # `stop_source = program` makes svcmgr create sessiond contained and list it
 # to a stop-authority holder (oomd) with a stop-badged SEND on its endpoint:
 # sessiond lists each started session and the jobs of its leader, and stops
-# one by its key. The one provided name is the client kind carrying the
-# operator right, which is not of the stop kind, with `:grant`: its seeders
-# hold it with GRANT, since an
-# interface hands sessiond the caps of each session (its end queue, the
-# relay, the stdio rings), which sessiond checks before it keeps any.
+# one by its key. `stop_endpoint = yes` makes svcmgr create a second
+# endpoint for those stops and serve sessiond its RECV after the seeds, and
+# the stop-badged SEND svcmgr lists is on it, so sessiond answers oomd on a
+# thread of its own that no operator request can hold up; no provided name
+# is on the stop endpoint.
+#
+# The provided names are of the client kind, none of the stop kind:
+#   * sessiond.operator — the operator right, with `:grant`: its seeders hold
+#     it with GRANT, since an interface hands sessiond the caps of each
+#     session (its end queue, the relay, the stdio rings), which sessiond
+#     checks before it keeps any.
+#   * sessiond.console — the operator right and the console right, with
+#     `:grant`, for the local console (the terminal): its opens may take the
+#     slots sessiond reserves for local console logins.
+#   * sessiond.shutdown — the shutdown right, for END_SESSIONS, which ends
+#     every session before a power-off or reset (seeded by pwrmgr only).
 #
 # The seeds are vfsd's and logd's session minters (`vfsd.sessions`,
 # `logd.sessions`), from which per-session namespace and log endpoints are to
@@ -38,6 +49,7 @@ restart     = on_failure
 critical    = no
 namespace   = universal
 seed        = vfsd.sessions logd.sessions
-provides    = sessiond.operator:client+operator:grant
+provides    = sessiond.operator:client+operator:grant sessiond.console:client+operator+console:grant sessiond.shutdown:client+shutdown
 stop_source = program
+stop_endpoint = yes
 reserve     = yes

@@ -1422,14 +1422,14 @@ ESP's or the sysroot's files (`disk::create_disk_image_substituting`):
 
 The `chain` boot's keys are drawn for the run and held only by the process, and its certificates
 written by `xtask/src/signing/chain.rs`, a writer no build uses; a record the encoder refuses to
-write, `/services/crashd`'s, is written with the intermediate's key certified without `CERTIFY` and
-its own certificate then put in that one's place. The untrusted key is a local identity generated
-for the run in a directory under the host's temporary directory, outside the work tree, and removed
-again. A boot passes once every owed line has appeared, in any order; it fails at once on another
-refusal line or a fatal marker (`KERNEL EXCEPTION`, `FATAL:`, a panic, the watchdog, the entropy
-self-test), and fails at its deadline, three minutes for a boot the bootloader ends and six for one
-that reaches the root filesystem, naming the lines still missing. A staged test harness's own
-verdict is not judged. The host kills QEMU. Every boot's serial log is saved as
+write, `/system/services/crashd`'s, is written with the intermediate's key certified without
+`CERTIFY` and its own certificate then put in that one's place. The untrusted key is a local
+identity generated for the run in a directory under the host's temporary directory, outside the work
+tree, and removed again. A boot passes once every owed line has appeared, in any order; it fails at
+once on another refusal line or a fatal marker (`KERNEL EXCEPTION`, `FATAL:`, a panic, the watchdog,
+the entropy self-test), and fails at its deadline, three minutes for a boot the bootloader ends and
+six for one that reaches the root filesystem, naming the lines still missing. A staged test
+harness's own verdict is not judged. The host kills QEMU. Every boot's serial log is saved as
 `target/xtask/test/signing/<arch>/<boot>.log`, and the case reports every boot before it fails. The
 images are packed again from the sysroot in the layout they had, with the recorded harness's bundle,
 whatever the outcome; no boot changes a sysroot file, so a later pack cannot sign a tampered body.

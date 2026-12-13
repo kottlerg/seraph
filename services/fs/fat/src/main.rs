@@ -6,7 +6,7 @@
 //! Seraph FAT filesystem driver.
 //!
 //! Implements read-write FAT16/FAT32 filesystem support. Serves the
-//! cap-native namespace protocol (`NS_LOOKUP` / `NS_STAT` /
+//! cap-native namespace protocol (`NS_LOOKUP` / `NS_FORWARD` / `NS_STAT` /
 //! `NS_READDIR`) for directory walks; per-node badged caps carry
 //! `FS_SESSION`, `FS_OPEN`, the stateless file labels (`FS_READ`, `FS_WRITE`,
 //! `FS_WRITE_MEMORY`, `FS_TRUNCATE`), and directory mutation (`FS_CREATE`,
@@ -20,7 +20,7 @@
 //! revoked ends the driver once the request in flight is answered
 //! ([`cache::block_call`]).
 //!
-//! Per-node badges are minted by `NS_LOOKUP` (badge = `(NodeId,
+//! Per-node badges are minted by `NS_LOOKUP` and `NS_FORWARD` (badge = `(NodeId,
 //! NamespaceRights)`); per-node ops look the node up in `NodeTable`. Session
 //! badges are minted by `FS_SESSION` (badge = the session's id with
 //! `namespace_protocol::SESSION` set): each names one session, whose records
@@ -584,8 +584,8 @@ fn query_geometry(block_dev: u64, ipc_buf: *mut u64) -> Option<(u32, u64)>
 /// Four request shapes share one endpoint:
 /// - `FS_MOUNT` and `FS_UNMOUNT` — unbadged (badge == 0); vfsd's
 ///   BPB-validation probe and its unmount ([`handle_unmount`]).
-/// - `NS_LOOKUP` / `NS_STAT` / `NS_READDIR` — namespace dispatch via
-///   the protocol crate.
+/// - `NS_LOOKUP` / `NS_FORWARD` / `NS_STAT` / `NS_READDIR` — namespace
+///   dispatch via the protocol crate.
 /// - Per-node `FS_*` requests — badge packs `(NodeId, NamespaceRights)`
 ///   and the node is resolved through `NodeTable`: `FS_SESSION`, `FS_OPEN`, the stateless
 ///   file ops (`FS_READ`, `FS_WRITE`, `FS_WRITE_MEMORY`, `FS_TRUNCATE`), and
@@ -751,7 +751,10 @@ fn service_loop(
         // for those opcodes.
         if matches!(
             opcode,
-            ns_labels::NS_LOOKUP | ns_labels::NS_STAT | ns_labels::NS_READDIR
+            ns_labels::NS_LOOKUP
+                | ns_labels::NS_FORWARD
+                | ns_labels::NS_STAT
+                | ns_labels::NS_READDIR
         )
         {
             // No NS_* request carries a cap; any it does carry is deleted
@@ -2159,7 +2162,7 @@ fn device_gone_refusal(call: &IpcMessage) -> u64
 {
     if matches!(
         call.label & 0xFFFF,
-        ns_labels::NS_LOOKUP | ns_labels::NS_STAT | ns_labels::NS_READDIR
+        ns_labels::NS_LOOKUP | ns_labels::NS_FORWARD | ns_labels::NS_STAT | ns_labels::NS_READDIR
     )
     {
         namespace_protocol::NsError::IoError.as_label()

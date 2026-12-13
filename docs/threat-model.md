@@ -207,15 +207,17 @@ service executes as built, since procmgr verified it.
   ([testing.md](testing.md) § Bounded verification); CI's `kani` jobs run them.
 - `namespace-protocol` (`xtask/fuzz/targets/src/bin/namespace-protocol.rs`) drives
   `namespace_protocol::property::namespace_protocol_holds` over a server's rights gate (`gate`,
-  `gate_open`), its rights composition of a forwarded lookup (`compose_forward_lookup_rights`), its
-  decode of an `NS_LOOKUP` path (`validate_name` on each component), and a client's decode of a
-  lookup reply (`PathWalk::advance`), from the seeds in
+  `gate_open`), its decode of an `NS_FORWARD` rights word (`forward_start`) and its build of a
+  relayed one (`relay_rights_word`), its decode of an `NS_LOOKUP` path (`validate_name` on each
+  component), its answer to the reply of a forwarded walk (`ForwardedWalk`), and a client's decode
+  of a lookup reply (`PathWalk::advance`), from the seeds in
   `shared/namespace-protocol/fuzz/namespace-protocol/seeds/`; CI's gating `fuzz` job runs it as it
   runs `hwrng-protocol`.
 - The `proofs` modules of `shared/namespace-protocol` prove the badge decode and the rights gate on
-  every badge and label, the forwarded rights on every pair of rights words, the path's cut on every
-  request, the name and path checks by their steps (each character from any scan state, and every
-  name and path to a short bound), and a reply's count on every count and its kind on every kind
+  every badge and label, the `NS_FORWARD` rights word on every label, badge and word, the answer
+  to every upstream reply of a forwarded walk, the path's cut on every request, the name and path
+  checks by their steps (each character from any scan state, and every name and path to a short
+  bound), and a reply's count on every count and its kind on every kind
   ([testing.md](testing.md) § Bounded verification); CI's `kani` jobs run them.
 - `ipc` (`xtask/fuzz/targets/src/bin/ipc.rs`) drives `ipc::property::ipc_holds` over a log record's
   payload and a snapshot object's bytes, and over a received message's words, from the seeds in

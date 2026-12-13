@@ -5,7 +5,7 @@
 
 //! IPC labels for the namespace protocol (cap-as-namespace surface).
 //!
-//! Numbered in a reserved range (20 through 22) that no
+//! Numbered 20 through 22 and 24, numbers no
 //! [`fs_labels`](crate::fs_labels) code takes, so node-cap and per-file
 //! requests share one fs-driver endpoint with no opcode collisions.
 //! [`fs_labels::END_OF_DIR`](crate::fs_labels::END_OF_DIR) is reused unchanged as the readdir
@@ -52,3 +52,21 @@ pub const NS_STAT: u64 = 21;
 /// with [`NS_LOOKUP`] when they want a node cap for a returned
 /// name.
 pub const NS_READDIR: u64 = 22;
+/// Walk zero or more components from the node addressed by the caller's
+/// badge as a cap of the badge's rights within a bound would: the request a
+/// server sends to a forwarded entry's cap, and with which it relays a
+/// request it cannot resolve to another server's cap.
+///
+/// Request label encodes the path length in bits 16..32, zero or at most
+/// `namespace_protocol::MAX_LOOKUP_PATH_LEN`. Request data: `data[0]` =
+/// the requested namespace rights in bits 0..24 (no sentinel) and the bound
+/// on the rights the walk acts with in bits 32..56, bits 24..32 and 56..64
+/// zero; subsequent data words carry the path as [`NS_LOOKUP`]'s do. No
+/// request caps. With a path, the walk and its replies are
+/// [`NS_LOOKUP`]'s, made with the badge's rights within the bound in place
+/// of the badge's. With no path, the reply on success carries the cap of
+/// the addressed node at the badge's rights within the bound and the
+/// requested rights in `caps[0]`, with `data[0]` through `data[2]` zero;
+/// those rights empty answer `PermissionDenied`. A reserved bit set answers
+/// `NotSupported`.
+pub const NS_FORWARD: u64 = 24;

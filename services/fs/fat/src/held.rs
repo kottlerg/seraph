@@ -101,6 +101,7 @@ fn label_name(opcode: u64) -> &'static str
         fs_labels::FS_SESSION => "FS_SESSION",
         fs_labels::FS_UNMOUNT => "FS_UNMOUNT",
         ns_labels::NS_LOOKUP => "NS_LOOKUP",
+        ns_labels::NS_FORWARD => "NS_FORWARD",
         ns_labels::NS_STAT => "NS_STAT",
         ns_labels::NS_READDIR => "NS_READDIR",
         _ => "an unknown label",

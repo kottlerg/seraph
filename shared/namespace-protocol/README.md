@@ -7,14 +7,15 @@ server calls from its own receive loop.
 The request and reply decoders read hostile input, so they carry the parser rule's property and
 its three drivers ([docs/testing.md](../../docs/testing.md#fuzzing) § Fuzzing, § Bounded
 verification). The property, `property::namespace_protocol_holds`, holds each decoder to its
-documented contract on any input: a server's rights gate (`gate`, `gate_open`), its rights
-composition of a forwarded lookup (`compose_forward_lookup_rights`), its decode of an
-`NS_LOOKUP` path (`validate_name` on each component), and a client's decode of a lookup reply
+documented contract on any input: a server's rights gate (`gate`, `gate_open`), its decode of an
+`NS_FORWARD` rights word (`forward_start`) and its build of a relayed one (`relay_rights_word`),
+its decode of an `NS_LOOKUP` path (`validate_name` on each component), its answer to the reply of
+a forwarded walk (`ForwardedWalk`), and a client's decode of a lookup reply
 (`PathWalk::advance`). Its drivers are the fuzz target `namespace-protocol`
 (`xtask/fuzz/targets`), which starts from the seeds under `fuzz/namespace-protocol/seeds/`; the
 replay of those seeds and any `fuzz/namespace-protocol/regressions/` in the crate's tests; and the
-Kani proofs in `badge.rs`, `gate.rs`, `name.rs`, `lib.rs` and `client.rs`, whose module
-comments state their bounds and how the name and path checks compose from proven steps.
+Kani proofs in `badge.rs`, `gate.rs`, `name.rs`, `lib.rs`, `client.rs` and `forward.rs`, whose
+module comments state their bounds and how the name and path checks compose from proven steps.
 
 ---
 
@@ -45,9 +46,12 @@ capability slots ([docs/ipc-design.md](../../docs/ipc-design.md)
 | 20 | `NS_LOOKUP` | client → server | Walk a path of one or more components from a directory cap |
 | 21 | `NS_STAT` | client → server | Attribute snapshot for the addressed node |
 | 22 | `NS_READDIR` | client → server | Enumerate one entry of a directory by index |
+| 24 | `NS_FORWARD` | server → server | Walk zero or more components from a node cap within a bound on its rights |
 
 Label bits 0..16 carry the opcode; bits 16..32 carry an opcode-defined
-header (today: path length for `NS_LOOKUP`); bits 32..64 are zero.
+header (today: path length for `NS_LOOKUP` and `NS_FORWARD`); bits 32..64
+are zero. Opcode 23 is `FS_SESSION`'s, a label of the filesystem driver
+protocol on the same endpoint.
 
 Error replies use the matching `NsError` discriminant value as the
 reply label; success replies use label `0`.
@@ -167,8 +171,8 @@ The server MUST:
       Reject with `PermissionDenied` if they are empty, whatever the
       entry's node: a cap with no rights can do nothing.
 4. Stop the walk at the last component; at an entry that is not
-   `EntryTarget::Local` (a mount point or another cross-server entry,
-   whose components another server resolves); and at a local directory
+   `EntryTarget::Local` (a mount point or a forwarded entry, whose
+   components another server resolves); and at a local directory
    for which `NamespaceBackend::continues_walk` returns `false`. Reject
    with `NotADirectory` a local entry that is not a directory with
    components after it.
@@ -182,6 +186,8 @@ The server MUST:
    ([docs/capability-model.md](../../docs/capability-model.md)
    § Badges), so attenuation can only cross the boundary by a fresh mint
    ([docs/namespace-model.md](../../docs/namespace-model.md) § Cross-server entries).
+   For `EntryTarget::Forwarded`, mint nothing: the walk goes on in the
+   server that minted the entry's cap (§ Forwarded entries).
 
 An error names the component it failed at: steps 1 and 2 name component
 0 or the failing one, step 3 and step 4's `NotADirectory` the component
@@ -202,6 +208,55 @@ consume, until none are left. It refuses a reply whose consumed count is
 zero or more than the request carried, and one that reached a file with
 components after it. `client::PathWalk` holds that state, for std's walk
 and `shared/ns-client`'s alike.
+
+---
+
+## NS_FORWARD
+
+Walk zero or more components from the node addressed by the caller's
+badge as a cap of the badge's rights within a bound would. A server sends
+it to a forwarded entry's cap (§ Forwarded entries), and relays with it a
+request it cannot resolve to another server's cap of wider rights, as
+vfsd's fall-through does
+([services/vfsd/docs/namespace-composition.md](../../services/vfsd/docs/namespace-composition.md)
+§ NS_LOOKUP composition).
+
+**Request**
+
+| Field | Value |
+|---|---|
+| `label` bits 0..16 | `24` |
+| `label` bits 16..32 | `path_len`: `0` for no path, or 1..=504 (`MAX_LOOKUP_PATH_LEN`) |
+| `data[0]` bits 0..24 | Requested rights `R` (no sentinel: every bit is a right) |
+| `data[0]` bits 32..56 | Bound `K` on the rights the walk acts with |
+| `data[0]` bits 24..32 and 56..64 | Reserved: zero |
+| `data[1..]` | Path bytes as for `NS_LOOKUP` |
+| `caps` | empty |
+
+`forward_rights_word` builds `data[0]`. With `B` the badge's rights, the
+walk acts with `A = B ∩ K`. The server MUST:
+
+1. Reject with `NotSupported` if a reserved bit of `data[0]` is set.
+2. With no path, reject with `PermissionDenied` if `A ∩ R` is empty, and
+   otherwise mint the cap of the addressed node itself, carrying `A ∩ R`.
+   The reply is label `0`, `data[0]` through `data[2]` zero (no entry was
+   walked, so no kind, no size hint and no component), and `caps[0]` the cap.
+   An error reply carries index `0`.
+3. With a path, apply `NS_LOOKUP`'s steps 1 to 5 with `A` in place of the
+   badge's rights and `R` as `caller_requested`. The replies are
+   `NS_LOOKUP`'s.
+
+So the walk is the `NS_LOOKUP` of the same path from a cap of rights `A`
+on the addressed node: when `K` lies within `B`, a cap of rights `K`,
+whatever wider rights the cap the request is sent to carries. Visibility
+and `LOOKUP` are checked against `A`, so an entry hidden from `K` stays
+hidden and the walk acts with no right the bound lacks.
+
+The rights gate requires only a non-empty badge (§ Rights gate): the walk
+checks `LOOKUP` itself, and the form with no path needs none. That form
+lets any holder of a node cap re-mint the node at fewer rights, which is
+attenuation by request: the cap carries no right its badge lacks, and an
+empty result is refused, never minted.
 
 ---
 
@@ -273,7 +328,7 @@ to obtain a node cap for an entry of interest.
 
 ## Names
 
-Each component of an `NS_LOOKUP` path MUST satisfy `validate_name`:
+Each component of an `NS_LOOKUP` or `NS_FORWARD` path MUST satisfy `validate_name`:
 
 - UTF-8 encoded.
 - Length 1..=255 bytes (`MAX_NAME_LEN`).
@@ -300,7 +355,7 @@ flags (§ Badge shape), and fourteen are reserved.
 
 | Bit | Constant | Meaning |
 |---:|---|---|
-| 0 | `LOOKUP` | `NS_LOOKUP` into this directory |
+| 0 | `LOOKUP` | `NS_LOOKUP` into this directory, and an `NS_FORWARD` path from it (checked against the badge's rights within the bound) |
 | 1 | `READDIR` | `NS_READDIR` enumeration |
 | 2 | `STAT` | `NS_STAT` |
 | 3 | `READ` | `FS_READ` / `FS_READ_MEMORY` (file) |
@@ -316,13 +371,17 @@ Every node cap is a `SEND` cap from the kernel's perspective; the
 rights mask above is opaque to the kernel and inspected only by the
 server. Rights MUST narrow on every walk ([docs/namespace-model.md](../../docs/namespace-model.md)
 § Namespace Rights); the dispatch crate enforces
-this through the intersection at step 5 of `NS_LOOKUP`.
+this through the intersection at step 3 of `NS_LOOKUP`. Any holder can
+also narrow its own cap: an `NS_FORWARD` with no path re-mints the
+addressed node at the badge's rights within the request's bound and its
+requested rights, and refuses them empty (§ `NS_FORWARD`).
 
 ### Rights gate
 
 `gate(label, badge)` is the only public path from a badged request to its `NodeId` and rights. It
 looks the opcode up in the crate's per-label table, applies the requirement in the table above
-(`FS_RELEASE_MEMORY`, `FS_CLOSE`, `FS_OPEN`, and `FS_SESSION` require only a non-empty rights mask),
+(`NS_FORWARD`, `FS_RELEASE_MEMORY`, `FS_CLOSE`, `FS_OPEN`, and `FS_SESSION` require only a non-empty
+rights mask),
 and returns `GateError::UnknownLabel` for an opcode the table does not list, `GateError::WrongKind`
 for a badge with a kind flag (an open's or a session's), or `GateError::PermissionDenied` when the
 badge lacks the requirement. `gate_open(label, badge)` applies the same table to an open-instance
@@ -339,7 +398,7 @@ service-level labels (`FS_MOUNT`, `FS_UNMOUNT`) are dispatched outside both.
 | Code | Variant | Meaning |
 |---:|---|---|
 | 1 | `NotFound` | Name absent or hidden by visibility |
-| 2 | `PermissionDenied` | Caller's badge lacks the required right, or an `NS_LOOKUP` would mint a cap with no rights |
+| 2 | `PermissionDenied` | Caller's badge lacks the required right, or an `NS_LOOKUP` or `NS_FORWARD` would mint a cap with no rights |
 | 3 | `NotADirectory` | Operation requires a directory; node is a file |
 | 4 | `IsADirectory` | Operation requires a file; node is a directory |
 | 5 | `InvalidName` | Name failed `validate_name` |
@@ -348,7 +407,7 @@ service-level labels (`FS_MOUNT`, `FS_UNMOUNT`) are dispatched outside both.
 | 8 | `InvalidCookie` | Memory-cap cookie zero or duplicate |
 | 9 | `Evicted` | Page referenced by a held cookie has been evicted |
 | 10 | `IoError` | Backend storage failed |
-| 11 | `NotSupported` | Operation not implemented on this server |
+| 11 | `NotSupported` | Operation not implemented on this server, an `NS_FORWARD` rights word with a reserved bit set, or a walk that reaches a forwarded entry on a server that does not forward |
 | 12 | `OutOfResources` | Server resource exhaustion |
 
 Reordering or renumbering breaks the wire contract. The crate's
@@ -363,15 +422,15 @@ Filesystem drivers (`fs/fat`, future `fs/ext4`, future `tmpfs`) and
 composing servers (`vfsd`'s synthetic root) embed this crate: they implement
 `NamespaceBackend` over their storage layer, and the crate owns every
 security-relevant code path. `dispatch_request` decodes each request and
-runs the caller-rights checks (and, for `NS_LOOKUP`, the name validation)
+runs the caller-rights checks (and, for `NS_LOOKUP` and `NS_FORWARD`, the name validation)
 before it calls a trait method; it then filters what `lookup` and
 `readdir_entry` return by visibility and, for a lookup, composes the
 rights of each component it walks and of the minted cap. Backends never re-implement those checks.
 
 | Method | Called from |
 |---|---|
-| `lookup` | `NS_LOOKUP`, once per component walked |
-| `continues_walk` | `NS_LOOKUP`, at a local directory with components after it |
+| `lookup` | `NS_LOOKUP` and `NS_FORWARD`, once per component walked |
+| `continues_walk` | `NS_LOOKUP` and `NS_FORWARD`, at a local directory with components after it |
 | `readdir_entry` | `NS_READDIR` |
 | `may_hide_entries` | `NS_READDIR` |
 | `stat` | `NS_STAT` |
@@ -413,6 +472,52 @@ operations bypass the composing server ([docs/namespace-model.md](../../docs/nam
 [`services/vfsd/docs/namespace-composition.md`](../../services/vfsd/docs/namespace-composition.md)
 describes vfsd's synthetic-root composition in detail.
 
+### Forwarded entries
+
+A server MAY return an entry whose target is a node cap that another server
+minted and this server holds (`EntryTarget::Forwarded`), as a view service
+serves the entries of a view ([docs/namespace-model.md](../../docs/namespace-model.md)
+§ Views). This server serves the entry's name, its ceiling and its
+visibility; the other server serves everything beneath it.
+
+A walk that reaches the entry stops there, as at a mount, with the entry's
+composed rights `K = parent_rights ∩ entry.max_rights ∩ caller_requested`
+(`NS_LOOKUP` step 3). The server sends the components after the entry, none
+when the entry ends the path, to the entry's cap in one `NS_FORWARD` with
+`K` as both the requested rights and the bound, and answers the client from
+the reply:
+
+- A success with exactly one cap passes the cap on unchanged, with the
+  consumed count of this server's walk (the entry's component included)
+  added to the reply's. With no path forwarded, the reply's consumed count
+  must be `0`, and the client gets the entry's own kind and size hint and
+  the entry's component as the last consumed. Otherwise the reply's count
+  must be 1 up to the components forwarded and its kind `0` or `1`.
+- An error with no cap passes the error on, its index offset the same way.
+  With no path forwarded, its index must be `0`, and the client gets the
+  entry's component.
+- Any other reply (another cap count, a count or index out of range, a
+  label no `NsError` has) is answered `IoError` at the entry's component,
+  and its caps are deleted. A call that fails is answered with its error at
+  the entry's component.
+
+With `B` the rights of the entry's cap, the other server walks with
+`B ∩ K` and requests `K`. So when the entry's cap holds `K`, the client
+reaches exactly the cap, the rights and the error that a walk through a
+local directory of the entry's ceiling and visibility on the same node would
+reach; with a narrower cap, the rights narrow further. The rights the
+forwarding server's own cap carries never reach the client, and an entry
+hidden from the client's rights stays hidden.
+
+The forwarding server makes the call itself: `dispatch_request_or_forward`
+answers every other request as `dispatch_request` does, and returns a walk
+that reaches a forwarded entry as a `ForwardedWalk` (the cap, the
+`NS_FORWARD` request, and `reply`, which answers the client from the
+outcome). The server bounds the call's time and holds no lock across it
+([docs/coding-standards.md](../../docs/coding-standards.md)).
+`dispatch_request` answers a walk that reaches a forwarded entry
+`NotSupported` at the entry's component.
+
 ---
 
 ## Source Layout
@@ -426,11 +531,14 @@ namespace-protocol/
 │       └── seeds/     # Checked-in inputs of the `namespace-protocol` fuzz target
 └── src/
     ├── lib.rs         # NodeKind, NodeStat, EntryName, EntryTarget, EntryView, MemoryReply,
-    │                  #   NamespaceBackend, dispatch_request, the NS_LOOKUP walk and its path
-    │                  #   scan, MAX_LOOKUP_PATH_LEN; the proofs of the path decode
+    │                  #   NamespaceBackend, dispatch_request, dispatch_request_or_forward, the
+    │                  #   NS_LOOKUP and NS_FORWARD walk and its path scan, MAX_LOOKUP_PATH_LEN;
+    │                  #   the proofs of the path decode
     ├── badge.rs       # NodeId and badge packing (pack)
     ├── client.rs      # PathWalk: the client's NS_LOOKUP requests and continuation
-    ├── gate.rs        # gate, GateError, compose_forward_lookup_rights, the per-label table
+    ├── forward.rs     # ForwardedWalk, the NS_FORWARD rights word (forward_rights_word,
+    │                  #   relay_rights_word); the proofs of the word's decode and the reply
+    ├── gate.rs        # gate, GateError, the per-label table
     ├── name.rs        # validate_name and its character scan, MAX_NAME_LEN
     ├── property.rs    # The decoders' contract as one property (host tests, proofs and
     │                  #   fuzzing only)

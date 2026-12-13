@@ -102,7 +102,6 @@ builds each part. The PR that builds a part removes its row and its marks.
 
 | Part | Issue |
 |---|---|
-| The enrolled store's version 2: the lock, root pins and key files; the trust request's version 2; `MACHINE_LOCAL`; the built-in lock; the migration and its floor raise (§ Trust Store, § Rollback Floor, § Secure Boot) | #2124 |
 | riscv64's variable-store isolation, before riscv64 counts as locked (§ Trust Store, § Secure Boot) | #2125 |
 | The app, machine-configuration, owner-trust and boot-configuration roles; `READ_VERIFIED`'s role word and pin; the floor on release-line roles; the prefix on app-only certificates (§ Signed Attributes, § Certificate Format, § Rollback Floor, § Configuration) | #2126 |
 | Three-key chains in xtask's signing (§ Roots) | #2127 |
@@ -177,8 +176,8 @@ holds to code it runs (§ Code with no signer).
 | **Verifier bypass.** Reach a path that loads without verifying, or that continues after a failed check. | Every check has one exit on failure and no fallback; the verifier returns the body only on success, and loaders read only what it returns. | None. |
 | **Carrier confusion.** Duplicate, nested, truncated or malformed trailers, or bytes after the trailer. | The footer and every record parse strictly; any parse error rejects the whole object; a body that itself ends in a trailer is rejected. | None. |
 | **TOCTOU.** Change the bytes between verification and use. | The verifier reads the object once into memory no other process can write, verifies that copy, and the loader parses and loads only from it. | None. |
-| **Trust-store substitution.** Replace the roots the system trusts. | The built-in trust store is built into the bootloader; replacing it means replacing the bootloader. The enrolled store lies in a variable boot services alone reach, and changes only by a trust request that a key the store trusts signed in the enrolment role, or that someone at the console confirms after seeing each change (§ Trust Store). Design intent (#2124): the enrolled store holds root pins, and the bootloader uses a root's key file only when its SHA-512 equals the pin, so a changed key file makes no other key trusted. | Without Secure Boot, an attacker who can write the ESP replaces the bootloader and its roots: the chain is as strong as the ESP's integrity (§ Secure Boot). Someone at the console who confirms a request an attacker placed on the ESP enrols its roots. An attacker at the firmware's shell can delete the enrolled store, and its revocations with it. Design intent: an ESP writer who deletes or changes key files makes their roots unusable, a denial, and blocks no signed revocation. |
-| **Lock rollback.** Loosen the boot chain's lock (whether Secure Boot is required, who may enrol roots, whether the debug knobs apply) by putting back an older signed object. | Design intent (#2124): the lock is in no signed object a storage writer can put back: it lives in the enrolled store and the built-in store, the boot runs under the stricter of the two, read once the floor check has passed and before any trust request, and the variable's lock loosens only by a request signed under its `lock_root` that names this machine's `machine_id` and `generation`, which the loosening raises, so no request replays (§ Trust Store). | An attacker at the firmware's shell who deletes the variable drops the lock to the built-in one. On riscv64 the lock is not counted as in force until its variable-store isolation is verified ([#2125](https://github.com/kottlerg/seraph/issues/2125)). |
+| **Trust-store substitution.** Replace the roots the system trusts. | The built-in trust store is built into the bootloader; replacing it means replacing the bootloader. The enrolled store lies in a variable boot services alone reach, and changes only by a trust request that a key the store trusts signed in the enrolment role, or that someone at the console confirms after seeing each change (§ Trust Store). The enrolled store holds root pins, and the bootloader uses a root's key file only when its SHA-512 equals the pin, so a changed key file makes no other key trusted. | Without Secure Boot, an attacker who can write the ESP replaces the bootloader and its roots: the chain is as strong as the ESP's integrity (§ Secure Boot). Someone at the console who confirms a request an attacker placed on the ESP enrols its roots. An attacker at the firmware's shell can delete the enrolled store, and its revocations with it. An ESP writer who deletes or changes key files makes their roots unusable, a denial, and blocks no signed revocation. |
+| **Lock rollback.** Loosen the boot chain's lock (whether Secure Boot is required, who may enrol roots, whether the debug knobs apply) by putting back an older signed object. | The lock is in no signed object a storage writer can put back: it lives in the enrolled store and the built-in store, the boot runs under the stricter of the two, read once the floor check has passed and before any trust request, and the variable's lock loosens only by a request signed under its `lock_root` that names this machine's `machine_id` and `generation`, which the loosening raises, so no request replays (§ Trust Store). | An attacker at the firmware's shell who deletes the variable drops the lock to the built-in one. On riscv64 the lock is not counted as in force until its variable-store isolation is verified ([#2125](https://github.com/kottlerg/seraph/issues/2125)). |
 | **Scope widening.** A machine or an owner root signs software that runs outside its scope (a service, a driver, an app in another owner's session), or an app takes another party's identifier. | Design intent (#2147, #2148, #2172): a machine or an owner root counts for the app role alone, only in the process trees sessiond gives it, and never under a boot-store root's key id with another pin (§ Scopes); an identifier lies under every prefix of the chain that signed its seal (§ Certificate Format); an identity shown to a person carries its root's scope and label from trust material (§ Showing scope). | Two roots of different scopes may sign one identifier; a session holds one of them, and a person tells them apart by scope and label. |
 | **Unverified code.** Run code no trusted key signed. | Design intent (#2158): only a process of an entry whose seal carries `runs-unsealed`, in a process tree its profile flags, creates unsealed code, which runs as an agent of its creator, under its creator's view and with nothing more (§ Code with no signer). | An agent holds everything its creator's view holds: a creator that runs code an attacker supplied hands it that view. |
 | **Configuration tampering.** Change a policy-bearing configuration file (`/system/config/svcmgr/services/*.svc`) so a verified binary runs under altered policy. | Each policy-bearing file is signed in the configuration role, which no binary is accepted in, and its consumer has procmgr verify it before it parses it (§ Configuration). | None within the chain. |
@@ -512,11 +511,11 @@ Security versions and revocation take the place of expiry: `min_security_version
 `max_security_version` bound what the key may sign, so a key of one release line cannot sign an
 object of a later one.
 
-**Version 3.** The bootloader, procmgr and `shared/objsig` read version 3 beside version 2. A
-build signs with version 2 alone until the floor raise of § Trust Store, Migration, has retired
-every bootloader unable to read version 3 (#2124, #2127); until then only the `signing` test case
-writes it ([testing.md](testing.md) § Gating, Signature refusals). A version-3 certificate is a
-fixed 5,474-byte record:
+**Version 3.** The bootloader, procmgr and `shared/objsig` read version 3 beside version 2. A build
+signs with version 2 alone until #2127 moves it to version 3, which the floor raise of § Trust
+Store, Migration, allows: no bootloader unable to read version 3 boots a machine that has booted the
+release that raised it. Until then only the `signing` test case writes it ([testing.md](testing.md)
+§ Gating, Signature refusals). A version-3 certificate is a fixed 5,474-byte record:
 
 | Offset | Size | Field |
 |---|---|---|
@@ -562,12 +561,13 @@ lowest security version it runs.
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 8 | magic `SRPHTRST` |
-| 8 | 2 | `version`: 2 |
+| 8 | 2 | `version`: 3 |
 | 10 | 2 | `anchor_count`: 1 or more |
 | 12 | 2 | `revoked_count` |
 | 14 | 4 | `security_floor` |
-| 18 | 2,024 × `anchor_count` | The anchors |
-| 18 + 2,024 × `anchor_count` | 16 × `revoked_count` | The revoked key ids |
+| 18 | 3 | The built-in lock (below) |
+| 21 | 2,024 × `anchor_count` | The anchors |
+| 21 + 2,024 × `anchor_count` | 16 × `revoked_count` | The revoked key ids |
 
 An anchor is 2,024 bytes:
 
@@ -575,24 +575,27 @@ An anchor is 2,024 bytes:
 |---|---|---|
 | 0 | 1,984 | `key`: the root's composite public key |
 | 1,984 | 4 | `usage`: as a certificate's, `CERTIFY` allowed |
-| 1,988 | 4 | `flags`: bit 0, `LOCAL`, marks a root generated on the build machine; design intent (#2124), bit 1, `MACHINE_LOCAL`, marks the machine's local root (below); every other bit is zero |
+| 1,988 | 4 | `flags`: bit 0, `LOCAL`, marks a root generated on the build machine; bit 1, `MACHINE_LOCAL`, marks the machine's local root (below); every other bit is zero |
 | 1,992 | 32 | `label`: a nonempty UTF-8 name, padded with NUL bytes |
 
 The anchors are sorted by key id, strictly ascending, so no two share one and a lookup is a binary
 search; the revoked key ids are sorted the same way. The blob's length is exactly the sum of its
 parts. A store that breaks any rule of this section is refused whole.
 
-**The built-in lock.** Design intent, not yet implemented (#2124). The trust store's version 3 adds
-the three fields of the lock (below) that a build sets, one byte each, after `security_floor`:
-`secure_boot_required` at 18, `enrolment` at 19 and `debug_knobs_refused` at 20, the anchors
-following at 21. A deployer's built-in store sets the least lock its bootloader boots under; the
-store the bootloader hands procmgr carries the effective lock, which procmgr does not read.
+**The built-in lock.** The trust store's version 3 holds the three fields of the lock (below) that
+a build sets, one byte each, after `security_floor`: `secure_boot_required` at 18, `enrolment` at
+19 and `debug_knobs_refused` at 20, each with the values the variable's lock gives them. A
+deployer's built-in store sets the least lock its bootloader boots under; the store the bootloader
+hands procmgr carries the effective lock, which procmgr does not read. A trust store file of
+version 2, which a build before the lock wrote, xtask reads as version 3 with the least lock
+(§ Signing); the bootloader and procmgr read version 3 alone.
 
-**`MACHINE_LOCAL`.** Design intent, not yet implemented (#2124, #2126). The flag marks the root of
-the machine's local signer (§ Configuration, Local signer). An anchor never carries it with
-`LOCAL`; at most one anchor across the built-in and the enrolled store carries it; its usage lies
-within machine-configuration, owner-trust, boot-configuration and `CERTIFY`, and a store holding
-one with another usage is refused; and the console prompt shows it.
+**`MACHINE_LOCAL`.** The flag marks the root of the machine's local signer (§ Configuration, Local
+signer, design intent). An anchor never carries it with `LOCAL`; at most one anchor across the
+built-in and the enrolled store carries it, and a store or a merge holding two is refused; and the
+console prompt shows it. Design intent, not yet implemented (#2126): its usage lies within
+machine-configuration, owner-trust, boot-configuration and `CERTIFY`, and a store holding one with
+another usage is refused.
 
 **Where it lives.** A boot runs on two stores, merged. The built-in store is built into the
 bootloader, which firmware Secure Boot covers on a platform that enables it; a deployer replaces or
@@ -627,8 +630,9 @@ line names the recovery, deleting the variable from the UEFI shell (`dmpstore -d
 a53c3964-9d31-4f44-843a-526baa1271b8`), which drops every enrolment with it. A read the firmware
 fails boots on the built-in store alone and applies no request, with a warning.
 
-**Version 2.** Design intent, not yet implemented (#2124). The variable holds the lock and root
-pins, not keys; each root's key is a key file on the ESP (below):
+**Version 2.** The bootloader writes version 2, and reads version 1 to migrate it (Migration,
+below); a boot that draws no entropy writes version 1 (Migration). Version 2 holds the lock and
+root pins, not keys; each root's key is a key file on the ESP (below):
 
 | Offset | Size | Field |
 |---|---|---|
@@ -643,8 +647,8 @@ pins, not keys; each root's key is a key file on the ESP (below):
 A pinned anchor is 104 bytes: `pin` (64), the SHA-512 of the root's composite public key, whose
 first 16 bytes are its key id; then `usage` (4), `flags` (4) and `label` (32), as an anchor's.
 The lists are sorted as version 1's are. At its bounds the variable is 8,105 bytes, within the
-8,110 data bytes of the smallest limit met (Bound, below); whether supported firmware has a lower
-limit is unverified, and a store past the bound is refused whole.
+8,110 data bytes of the smallest limit met (Bound, below); whether a hardware platform's firmware
+has a lower limit is unverified, and a store past the bound is refused whole.
 
 The lock is 91 bytes:
 
@@ -657,7 +661,7 @@ The lock is 91 bytes:
 | 67 | 16 | `machine_id`: drawn from the firmware's entropy when version 2 is first written |
 | 83 | 8 | `generation`: a `u64`, raised by each loosening |
 
-**The effective lock**, design intent (#2124), is the stricter of the built-in lock and the
+**The effective lock** is the stricter of the built-in lock and the
 variable's: `secure_boot_required` and `debug_knobs_refused` are set when either sets them, and
 `enrolment` is the later in the order `console`, `signed`, `closed`. The bootloader reads it once
 the floor check has passed (§ Rollback Floor) and before it reads a trust request, so neither a
@@ -666,7 +670,7 @@ entry. Under `debug_knobs_refused` the bootloader logs each knob it finds and ap
 intent (#2125): riscv64 counts as locked only once its firmware's isolation of the variable store
 from the running system is verified; until then no document counts the lock as a boundary there.
 
-**Key files.** Design intent (#2124): each pinned root's key, and `lock_root`'s, is the file
+**Key files.** Each pinned root's key, and `lock_root`'s, is the file
 `\EFI\seraph\keys\<pin>` on the ESP, `<pin>` being the 128 lowercase hex digits of the pin: the
 root's 1,984-byte composite public key, with no trailer ([boot-media.md](boot-media.md) § The ESP).
 The bootloader reads each key file once and uses it only when its SHA-512 equals the pin; a root
@@ -674,7 +678,7 @@ whose key file is missing or differs is unusable for the boot, with a warning th
 label, and the store's revocations stay in force. A key file is public: an ESP writer who deletes or
 changes one denies its root and makes no other key trusted.
 
-**Requests under the lock.** Design intent (#2124): a trust request of version 2 (below) adds
+**Requests under the lock.** A trust request of version 2 (below) adds
 anchors, revokes key ids, changes the variable's lock, and carries keys. Each change needs its own
 authorization:
 
@@ -700,29 +704,29 @@ request that would pin a root whose key file it cannot write. The commit rule (s
 the kernel and the bundle against the keys this boot resolved and those the request carries, so a
 root whose key file is missing does not stop a signed revocation of another.
 
-**Migration.** Design intent (#2124): a bootloader that reads version 2 reads version 1 too. Once
+**Migration.** A bootloader that reads version 2 reads version 1 too. Once
 the kernel and every bundle entry have verified, it migrates a version-1 store: it writes each
 enrolled anchor's key file, then the raised floor (§ Rollback Floor), then the variable at version
 2, its lock all zero but `machine_id`; a failure at any step leaves version 1, which the next boot
 migrates again. It writes version 2, and a first variable when none exists, only with an entropy
 draw for `machine_id` (`EFI_RNG_PROTOCOL`, or the device tree's `rng-seed`); a boot with neither
-stays on version 1, and whether a supported platform lacks both is unverified. The release that
+stays on version 1. The riscv64 EDK2, which has no RNG of its own and hands the kernel ACPI rather
+than a device tree, has neither without a virtio-rng device, which every QEMU launch xtask makes
+attaches; whether a hardware platform lacks both is unverified. The release that
 brings version 2 raises its store's floor, so no older bootloader, which reads neither version 2 nor
 certificate version 3, runs on a migrated machine.
 
-**Bound.** The enrolled store holds at most 3 anchors and 120 revoked key ids, 8,006 bytes (design
-intent, #2124: version 2's bounds are above). The bound is set so the store fits in one variable on
-every firmware met so far: the smallest limit, the riscv64 EDK2's, is 8,132 bytes of name and data,
-which leaves 8,110 bytes of data beside the 22-byte name. Before it writes, the bootloader asks the
-firmware's `QueryVariableInfo` for its largest variable where the firmware provides it, and refuses
-a store that would not fit. A request whose result would pass the bound is refused whole, the log
-naming the bound; nothing of it is applied.
+**Bound.** A store of version 1 holds at most 3 anchors and 120 revoked key ids, 8,006 bytes;
+version 2's bounds are above. The bound is set so the store fits in one variable on every firmware
+met so far: the smallest limit, the riscv64 EDK2's, is 8,132 bytes of name and data, which leaves
+8,110 bytes of data beside the 22-byte name. Before it writes, the bootloader asks the firmware's
+`QueryVariableInfo` for its largest variable where the firmware provides it, and refuses a store
+that would not fit. A request whose result would pass the bound is refused whole, the log naming the
+bound; nothing of it is applied.
 
 **Trust requests.** A trust request is the file `\EFI\seraph\trust-request` on the ESP
-([boot-media.md](boot-media.md) § The ESP), at most 128 KiB, which holds a request the enrolled
-store's bound admits with a trailer of `MAX_RECORDS` records of two version-3 certificates each
-(design intent, #2124: `REQUEST_MAX_LEN`, the length of the largest well-formed request of version
-2, trailer included):
+([boot-media.md](boot-media.md) § The ESP), at most `REQUEST_MAX_LEN`, 190,172 bytes: the largest
+well-formed request of version 2 (below), trailer included. Version 1 is laid out so:
 
 | Offset | Size | Field |
 |---|---|---|
@@ -754,17 +758,18 @@ verifies either for loading:
    a request revokes the key that signed it.
 4. Applies a request the current store verifies in the enrolment role. Otherwise it shows the
    request at the console, why no signature authorizes it, each root it adds with its label, roles
-   and key id (design intent, #2124: and its flags, `MACHINE_LOCAL` among them), each key id it
-   revokes (design intent: and each change to the lock), and applies it only when `yes` and Enter
-   are typed within 60 seconds; any other answer, no answer, or a console it cannot read refuses it.
-   Design intent (#2124): under the lock, Requests under the lock (above) decides which of a
-   request's changes a signature or the console may authorize, and a request holding a change
-   neither may authorize is refused whole.
-5. Writes the new enrolled store before the security floor (§ Rollback Floor), and boots on the new
-   merged store. A write the firmware refuses refuses the request, and the log reports the
-   firmware's free space and largest variable.
+   and key id and its flags, `MACHINE_LOCAL` among them, each key id it revokes, and the lock it
+   sets when it tightens the lock, and applies it only when `yes` and Enter are typed within 60
+   seconds; any other answer, no answer, or a console it cannot read refuses it. Under the lock,
+   Requests under the lock (above) decides which of a request's changes a signature or the console
+   may authorize, and a request holding a change neither may authorize is refused whole.
+5. Writes the key files the request adds or restores, then the new enrolled store, and boots on the
+   new merged store; the security floor (§ Rollback Floor) is written after it. A store of version 2
+   written over one of version 1 is written as Migration (above) writes it: the key files, then the
+   raised floor, then the variable. A write the firmware refuses refuses the request, and the log
+   reports the firmware's free space and largest variable.
 
-Design intent (#2124): a request's version 2 carries the lock field and the keys:
+A request's version 2 carries the lock field and the keys:
 
 | Offset | Size | Field |
 |---|---|---|
@@ -802,8 +807,8 @@ no process.
 **On every boot** the bootloader logs what it read of the enrolled store, then each anchor of the
 store it runs on with its label, key id and source (built in, or enrolled), marking an anchor with
 `LOCAL` as locally generated and one whose key id is revoked as revoked, then the store's counts
-and floor; design intent (#2124), then the effective lock and which store set each field, and each
-pinned root whose key file is missing or differs. Here and at the console prompt a label is written
+and floor, then the effective lock and which store set each field, and each pinned root whose key
+file is missing or differs. Here and at the console prompt a label is written
 in printable ASCII, with a backslash,
 a double quote and every other character escaped as `\u{..}`, since a request's label is
 untrusted input that a terminal escape sequence could otherwise turn into hidden lines.
@@ -835,8 +840,8 @@ On every boot:
    variable of another length or with other attributes, which no bootloader wrote, refuses the boot
    as malformed (`BootError::FloorMalformed`). A read the firmware fails (no variable services, a
    store that fails) is one warning, after which the boot runs on the store's floor and writes
-   none. Design intent (#2124): the bootloader then reads the enrolled store's lock, before any
-   trust request (§ Trust Store, The effective lock).
+   none. The bootloader then reads the enrolled store's lock, before any trust request (§ Trust
+   Store, The effective lock).
 2. Once the kernel and every bundle entry have verified, ahead of the memory-map reads of the steps
    that lead to `ExitBootServices`, the bootloader writes the store's floor when it is above the
    variable's, an absent variable included. A write the firmware refuses is one warning: the boot
@@ -859,8 +864,8 @@ index's `sequence` (§ Scopes), and a boot configuration the local signer signs 
 still bound every record it signs.
 
 The floor rises only when a release raises its store's floor (§ Signing), a deliberate revocation,
-and not on every release; design intent (#2124), the release that brings the enrolled store's
-version 2 is one (§ Trust Store, Migration). Once a bootloader with the raised floor has booted a
+and not on every release; the release that brings the enrolled store's version 2 is one, at
+security version 2 (§ Trust Store, Migration). Once a bootloader with the raised floor has booted a
 machine, the earlier release no longer boots there: a revoking release cannot be backed out.
 
 **The Secure Boot condition.** Without Secure Boot the floor is no security boundary: an attacker
@@ -1473,16 +1478,16 @@ then turned on in the firmware's setup, which with a PK enrolled refuses every i
 admit, a tampered bootloader among them.
 
 **State.** The bootloader reads the firmware's `SecureBoot` and `SetupMode` variables, under the
-global GUID, and logs the state on every boot: `on`, `off` with its reason (the firmware does
-not implement Secure Boot, setup mode, or keys enrolled with verification off), or `unknown` for
-a `SecureBoot` of another shape. A variable that is not exactly one byte of 0 or 1 with the
+global GUID, and logs the state on every boot: `on`, `off` with its reason (the firmware does not
+implement Secure Boot, setup mode, or keys enrolled with verification off), or `unknown` for a
+`SecureBoot` of another shape. A variable that is not exactly one byte of 0 or 1 with the
 boot-services and runtime attributes is not the firmware's, and never reads as `on`: with
-`SecureBoot` at 0, a `SetupMode` of another shape, or none, reads as `off` with that as its
-reason. No state stops the boot: that Secure Boot is on is reported, not required. Design intent
-(#2124): under an effective lock that sets `secure_boot_required` (§ Trust Store), every state but
-`on` refuses the boot.
+`SecureBoot` at 0, a `SetupMode` of another shape, or none, reads as `off` with that as its reason.
+That Secure Boot is on is reported, and required only by the lock: under an effective lock that sets
+`secure_boot_required` (§ Trust Store), every state but `on` refuses the boot
+(`BootError::SecureBootRequired`), and under any other lock no state stops it.
 
-**The locked posture.** Design intent, not yet implemented (#2124, #2125); guidance, not a default.
+**The locked posture.** Guidance, not a default.
 A deployer who locks a machine enrols their own db key and turns Secure Boot on; sets, in the
 built-in lock of the bootloader they sign or in the variable's by a signed request,
 `secure_boot_required`, `enrolment = signed` or `closed`, and `debug_knobs_refused`; and keeps
@@ -1494,7 +1499,9 @@ its firmware's isolation of the variable store from the running system is verifi
 
 **Testing.** `cargo xtask test secureboot` signs the bootloader with development keys, enrols
 them in a variable store, and checks that the firmware boots the signed bootloader and refuses it
-tampered or unsigned, on both architectures ([testing.md](testing.md) § Gating, Secure Boot).
+tampered or unsigned, and that a bootloader whose built-in lock sets `secure_boot_required`
+refuses a boot with Secure Boot off, on both architectures ([testing.md](testing.md) § Gating,
+Secure Boot).
 
 ---
 

@@ -9,10 +9,9 @@
 
 use crate::attrs::{Attributes, HASH_LEN};
 use crate::cert::Certificate;
-use crate::composite;
 use crate::store::{Anchor, TrustStore};
-use crate::trailer::{Record, split};
-use crate::{Arch, ParseError, PublicKey, RoleSet, key_id};
+use crate::trailer::{Chain, MAX_CERTIFICATES, Record, split};
+use crate::{Arch, KeyId, ParseError, PublicKey, RoleSet, composite, key_id, prefix};
 
 /// What the caller expects of the object it loads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,19 +56,31 @@ pub enum Refusal
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecordFailure
 {
-    /// The record's certificate was issued by an anchor without `CERTIFY`.
+    /// The record carries no certificate and its anchor's usage holds
+    /// `CERTIFY`: a root that certifies signs no record.
+    SignerCertifies,
+    /// The record's first certificate was issued by an anchor without
+    /// `CERTIFY`.
     IssuerCannotCertify,
-    /// The record's `signer_key_id` is not the key id of its certificate's
-    /// subject key.
+    /// A certificate after the first does not name the key id of the
+    /// previous certificate's subject key as its issuer.
+    IssuerMismatch,
+    /// The record's `signer_key_id` is not the key id of its last
+    /// certificate's subject key.
     SignerMismatch,
-    /// The anchor's key id or the signing key's is revoked.
+    /// The anchor's key id, an intermediate's, or the signing key's is
+    /// revoked.
     Revoked,
     /// The signing key may not sign every role of the signed set: the
-    /// anchor's usage, or with a certificate the certificate's and the
-    /// anchor's, lack one.
+    /// anchor's usage, or a certificate's of the chain, lacks one.
     KeyUsage,
     /// The signed set holds no role the caller accepts.
     Role,
+    /// A certificate's prefix does not lie under its issuer's.
+    PrefixNotUnder,
+    /// A certificate carries a non-empty prefix, which no role the verifier
+    /// checks yet constrains.
+    Prefix,
     /// The signed name is not the caller's.
     Name,
     /// The signed architecture is not the caller's.
@@ -80,10 +91,11 @@ pub enum RecordFailure
     BodyHash,
     /// The signed security version is below the store's floor.
     SecurityFloor,
-    /// The signed security version is outside the certificate's range.
+    /// The signed security version is outside a certificate's range.
     SecurityRange,
-    /// The certificate's composite signature does not verify under the
-    /// anchor's key: either half, or both, is invalid.
+    /// A certificate's composite signature does not verify under its
+    /// issuer's key, the anchor's or the intermediate's: either half, or
+    /// both, is invalid.
     CertificateSignature,
     /// The record's composite signature does not verify under the signing
     /// key: either half, or both, is invalid.
@@ -166,6 +178,12 @@ pub fn verify_cached<'a, 's>(
 }
 
 /// Check one record; returns the anchor it chained to when it passes.
+///
+/// The checks run in the order of [`RecordFailure`]: the chain's links,
+/// revocation, roles, prefixes, the caller's name and architecture, the body,
+/// the security version, then the composite verifications, each
+/// certificate's under its issuer's key and the record's under the signing
+/// key, which cost the most.
 fn check<'s>(
     record: &Record<'_>,
     body: &[u8],
@@ -177,38 +195,18 @@ fn check<'s>(
 {
     let fail = Miss::Failed;
     let attrs = &record.attrs;
-    let (anchor, signing_key, usable) = match &record.certificate
-    {
-        None =>
-        {
-            let anchor = store.anchor(&record.signer_key_id).ok_or(Miss::Untrusted)?;
-            (anchor, anchor.key, anchor.usage.roles)
-        }
-        Some(certificate) =>
-        {
-            let cert = &certificate.body;
-            let anchor = store.anchor(&cert.issuer_key_id).ok_or(Miss::Untrusted)?;
-            if !anchor.usage.certify
-            {
-                return Err(fail(RecordFailure::IssuerCannotCertify));
-            }
-            if key_id(cert.subject_key) != record.signer_key_id
-            {
-                return Err(fail(RecordFailure::SignerMismatch));
-            }
-            (
-                anchor,
-                cert.subject_key,
-                cert.usage.roles.intersection(anchor.usage.roles),
-            )
-        }
-    };
+    let chain = &record.certificates;
+    let anchor = anchor_of(record, store)?;
+    let subjects = linked_subjects(record).map_err(fail)?;
     // Without a certificate the signing key is the anchor, so its id is the
-    // anchor's; with one, signer_key_id was checked against the subject key.
-    if store.is_revoked(&anchor.key_id) || store.is_revoked(&record.signer_key_id)
+    // anchor's; with certificates, signer_key_id is the last subject's.
+    if store.is_revoked(&anchor.key_id) || subjects.iter().flatten().any(|id| store.is_revoked(id))
     {
         return Err(fail(RecordFailure::Revoked));
     }
+    let usable = chain.iter().fold(anchor.usage.roles, |roles, link| {
+        roles.intersection(link.body.usage.roles)
+    });
     if !attrs.roles.is_subset(usable)
     {
         return Err(fail(RecordFailure::KeyUsage));
@@ -216,6 +214,10 @@ fn check<'s>(
     if !attrs.roles.meets(expect.roles)
     {
         return Err(fail(RecordFailure::Role));
+    }
+    if let Some(failure) = prefix_failure(chain)
+    {
+        return Err(fail(failure));
     }
     if attrs.name != expect.name
     {
@@ -237,24 +239,125 @@ fn check<'s>(
     {
         return Err(fail(RecordFailure::SecurityFloor));
     }
-    if let Some(certificate) = &record.certificate
+    if !chain
+        .iter()
+        .all(|link| link.body.allows(attrs.security_version))
     {
-        if !certificate.body.allows(attrs.security_version)
-        {
-            return Err(fail(RecordFailure::SecurityRange));
-        }
-        if !cache.verify(anchor.key, certificate)
+        return Err(fail(RecordFailure::SecurityRange));
+    }
+    // Each certificate under its issuer's key; what remains is the signing
+    // key's, the anchor's own without a certificate.
+    let mut signing_key = anchor.key;
+    for link in chain.iter()
+    {
+        if !cache.verify(signing_key, link)
         {
             return Err(fail(RecordFailure::CertificateSignature));
         }
+        signing_key = link.body.subject_key;
     }
     composite::verify(signing_key, record.signed, record.signature)
         .map_err(|_| fail(RecordFailure::Signature))?;
     Ok(anchor)
 }
 
-/// How many certificates a [`CertificateCache`] holds.
-pub const CERTIFICATE_CACHE_LEN: usize = 4;
+/// The anchor `record` chains to: with no certificate, the anchor whose key
+/// id is `signer_key_id`, which lacks `CERTIFY`; with certificates, the
+/// anchor that issued the first, which holds it.
+///
+/// # Errors
+///
+/// `Untrusted` when no anchor has that key id; `SignerCertifies` or
+/// `IssuerCannotCertify` when the anchor's `CERTIFY` is not as above.
+fn anchor_of<'s>(record: &Record<'_>, store: &TrustStore<'s>) -> Result<Anchor<'s>, Miss>
+{
+    match record.certificates.first()
+    {
+        None =>
+        {
+            let anchor = store.anchor(&record.signer_key_id).ok_or(Miss::Untrusted)?;
+            if anchor.usage.certify
+            {
+                return Err(Miss::Failed(RecordFailure::SignerCertifies));
+            }
+            Ok(anchor)
+        }
+        Some(first) =>
+        {
+            let anchor = store
+                .anchor(&first.body.issuer_key_id)
+                .ok_or(Miss::Untrusted)?;
+            if !anchor.usage.certify
+            {
+                return Err(Miss::Failed(RecordFailure::IssuerCannotCertify));
+            }
+            Ok(anchor)
+        }
+    }
+}
+
+/// The key id of each certificate's subject key in `record`'s chain, in
+/// order (the intermediate's, then the signing key's), once each certificate
+/// after the first names the previous subject as its issuer and
+/// `signer_key_id` names the last subject.
+///
+/// # Errors
+///
+/// `IssuerMismatch` or `SignerMismatch` for a link that does not join.
+fn linked_subjects(record: &Record<'_>)
+-> Result<[Option<KeyId>; MAX_CERTIFICATES], RecordFailure>
+{
+    let chain = &record.certificates;
+    let mut subjects: [Option<KeyId>; MAX_CERTIFICATES] = [None; MAX_CERTIFICATES];
+    for (id, link) in subjects.iter_mut().zip(chain.iter())
+    {
+        *id = Some(key_id(link.body.subject_key));
+    }
+    let linked = chain
+        .iter()
+        .skip(1)
+        .zip(subjects.iter().flatten())
+        .all(|(link, issuer)| link.body.issuer_key_id == *issuer);
+    if !linked
+    {
+        return Err(RecordFailure::IssuerMismatch);
+    }
+    if subjects
+        .iter()
+        .flatten()
+        .next_back()
+        .is_some_and(|signer| *signer != record.signer_key_id)
+    {
+        return Err(RecordFailure::SignerMismatch);
+    }
+    Ok(subjects)
+}
+
+/// The prefix check `chain` fails, if any: `PrefixNotUnder` for a
+/// certificate's prefix not under its issuer's, then `Prefix` for any
+/// non-empty prefix, which no role the verifier checks yet constrains.
+fn prefix_failure(chain: &Chain<'_>) -> Option<RecordFailure>
+{
+    // An anchor carries no prefix, so the first certificate's lies under the
+    // empty one, which holds every prefix.
+    let mut issuer_prefix: &[u8] = &[];
+    for link in chain.iter()
+    {
+        if !prefix::lies_under(link.body.prefix, issuer_prefix)
+        {
+            return Some(RecordFailure::PrefixNotUnder);
+        }
+        issuer_prefix = link.body.prefix;
+    }
+    chain
+        .iter()
+        .any(|link| !link.body.prefix.is_empty())
+        .then_some(RecordFailure::Prefix)
+}
+
+/// How many certificates a [`CertificateCache`] holds: the two of a
+/// three-key chain for each of four signing keys.
+pub const CERTIFICATE_CACHE_LEN: usize = 8;
 
 /// Certificates whose signature has verified, each with the issuer key it
 /// verified under ([`verify_cached`]).
@@ -262,11 +365,13 @@ pub const CERTIFICATE_CACHE_LEN: usize = 4;
 /// It holds [`CERTIFICATE_CACHE_LEN`] entries, the oldest replaced first.
 /// An entry is the SHA-512 of the issuer key followed by the certificate's
 /// encoding, 64 bytes, so the cache holds no copy of a 1,984-byte key or a
-/// 5,409-byte certificate. An entry matches only the same issuer key and the
-/// same certificate, signed bytes and signature, unless SHA-512 collides, on
-/// which every signature already rests. It holds no trust decision: the
-/// anchor, `CERTIFY`, revocation, usage and range checks are made for every
-/// record.
+/// certificate of up to 5,474 bytes. Each certificate of a chain is held
+/// under its own issuer's key: an intermediate's under the anchor's, and the
+/// signing key's under the intermediate's. An entry matches only the same
+/// issuer key and the same certificate, signed bytes and signature, unless
+/// SHA-512 collides, on which every signature already rests. It holds no
+/// trust decision: the anchor, `CERTIFY`, link, revocation, usage, prefix
+/// and range checks are made for every record.
 #[derive(Clone, Copy, Debug)]
 pub struct CertificateCache
 {
@@ -337,7 +442,11 @@ mod tests
     use std::vec::Vec;
 
     use super::*;
-    use crate::testutil::{ROOT, attrs, certify, certify_as, keys, leak, object, record, store};
+    use crate::cert::{self, CertificateBody, Version};
+    use crate::testutil::{
+        Key, ROOT, SIGNING_ROOT, attrs, body, certify, certify_as, chain, issue, keys, leak,
+        object, record, store,
+    };
     use crate::trailer::RecordSpec;
     use crate::{Role, Usage};
     use crypto_testkit::rng::Rng;
@@ -351,10 +460,18 @@ mod tests
         arch: Arch::X86_64,
     };
 
-    /// The store that trusts the root alone, floor 0.
+    /// The store that trusts the root alone, as a root that certifies,
+    /// floor 0.
     fn root_store() -> Vec<u8>
     {
         store(0, &[(&keys().root, ROOT)], &[])
+    }
+
+    /// The store that trusts the root alone, as a root that signs records
+    /// directly, floor 0.
+    fn signing_store() -> Vec<u8>
+    {
+        store(0, &[(&keys().root, SIGNING_ROOT)], &[])
     }
 
     /// A service record signed by the root directly.
@@ -362,7 +479,7 @@ mod tests
     {
         record(
             &keys().root,
-            None,
+            &[],
             attrs(BODY, &[Role::Service], NAME, security_version),
         )
     }
@@ -381,8 +498,88 @@ mod tests
         );
         record(
             &k.signer,
-            Some(cert),
+            cert,
             attrs(BODY, &[Role::Service], NAME, security_version),
+        )
+    }
+
+    /// The usage of a key that may sign `roles` and certify.
+    const fn certifying(roles: RoleSet) -> Usage
+    {
+        Usage {
+            roles,
+            certify: true,
+        }
+    }
+
+    /// The usage of a key that may sign `roles` and certify none.
+    const fn signing(roles: RoleSet) -> Usage
+    {
+        Usage {
+            roles,
+            certify: false,
+        }
+    }
+
+    /// The root's version-3 certificate of the intermediate, holding
+    /// `CERTIFY`, for `roles` at security versions `min` to `max`, with
+    /// `prefix`.
+    fn intermediate(roles: RoleSet, min: u32, max: u32, prefix: &'static [u8]) -> &'static [u8]
+    {
+        let k = keys();
+        let grant = CertificateBody {
+            version: Version::V3,
+            prefix,
+            ..body(k.root.id(), &k.intermediate, certifying(roles), min, max)
+        };
+        issue(&k.root, &grant)
+    }
+
+    /// The certificate `issuer` signs for the signing key, naming the
+    /// intermediate as its issuer, for services and drivers at security
+    /// versions 2 to 5, with `prefix` (version 3 when it is not empty).
+    fn leaf(issuer: &Key, prefix: &'static [u8]) -> &'static [u8]
+    {
+        let k = keys();
+        let roles = RoleSet::of(&[Role::Service, Role::Driver]);
+        let grant = CertificateBody {
+            version: if prefix.is_empty()
+            {
+                Version::V2
+            }
+            else
+            {
+                Version::V3
+            },
+            prefix,
+            ..body(k.intermediate.id(), &k.signer, signing(roles), 2, 5)
+        };
+        issue(issuer, &grant)
+    }
+
+    /// A service record of the signing key under the three-key chain of
+    /// `links`.
+    fn chained_by(links: &[&[u8]], security_version: u32) -> RecordSpec<'static>
+    {
+        record(
+            &keys().signer,
+            chain(links),
+            attrs(BODY, &[Role::Service], NAME, security_version),
+        )
+    }
+
+    /// A service record of the signing key, certified by the intermediate
+    /// for services and drivers at security versions 2 to 5, which the root
+    /// certifies for every role at 0 to 9.
+    fn chained(security_version: u32) -> RecordSpec<'static>
+    {
+        let k = keys();
+        chained_by(
+            &[
+                intermediate(RoleSet::ALL, 0, 9, b""),
+                leaf(&k.intermediate, b""),
+            ],
+            security_version,
         )
     }
 
@@ -391,7 +588,7 @@ mod tests
     {
         record(
             &keys().stranger,
-            None,
+            &[],
             attrs(BODY, &[Role::Service], NAME, 3),
         )
     }
@@ -418,7 +615,7 @@ mod tests
     #[test]
     fn passes_a_record_of_a_root()
     {
-        let store_bytes = root_store();
+        let store_bytes = signing_store();
         let store = TrustStore::parse(&store_bytes).unwrap();
         let bytes = object(BODY, &[direct(3)]);
         let verified = verify(&bytes, &store, &EXPECT).unwrap();
@@ -437,18 +634,36 @@ mod tests
     #[test]
     fn passes_on_any_one_record()
     {
-        let root = root_store();
-        assert_eq!(run(&root, &[stranger(), direct(3)], &EXPECT), Ok(()));
-        let wrong_name = record(&keys().root, None, attrs(BODY, &[Role::Service], b"/x", 3));
         assert_eq!(
-            run(&root, &[wrong_name, stranger(), certified(3)], &EXPECT),
+            run(&signing_store(), &[stranger(), direct(3)], &EXPECT),
+            Ok(())
+        );
+        let wrong_name = record(&keys().root, &[], attrs(BODY, &[Role::Service], b"/x", 3));
+        assert_eq!(
+            run(
+                &root_store(),
+                &[wrong_name, stranger(), certified(3)],
+                &EXPECT
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            run(
+                &root_store(),
+                &[stranger(), certified(1), chained(3)],
+                &EXPECT
+            ),
             Ok(())
         );
         // A second trusted root: either record passes alone.
-        let both = store(0, &[(&keys().root, ROOT), (&keys().second_root, ROOT)], &[]);
+        let both = store(
+            0,
+            &[(&keys().root, ROOT), (&keys().second_root, SIGNING_ROOT)],
+            &[],
+        );
         let second = record(
             &keys().second_root,
-            None,
+            &[],
             attrs(BODY, &[Role::Service], NAME, 3),
         );
         let store_view = TrustStore::parse(&both).unwrap();
@@ -466,11 +681,7 @@ mod tests
         );
         let k = keys();
         let cert = certify(&k.stranger, &k.signer, RoleSet::ALL, 0, 9);
-        let by_stranger = record(
-            &k.signer,
-            Some(cert),
-            attrs(BODY, &[Role::Service], NAME, 3),
-        );
+        let by_stranger = record(&k.signer, cert, attrs(BODY, &[Role::Service], NAME, 3));
         assert_eq!(
             run(&root_store(), &[stranger(), by_stranger], &EXPECT),
             Err(Refusal::Untrusted)
@@ -480,9 +691,9 @@ mod tests
     #[test]
     fn reports_the_first_trusted_failure()
     {
-        let store = root_store();
-        let wrong_name = record(&keys().root, None, attrs(BODY, &[Role::Service], b"/x", 3));
-        let wrong_role = record(&keys().root, None, attrs(BODY, &[Role::Driver], NAME, 3));
+        let store = signing_store();
+        let wrong_name = record(&keys().root, &[], attrs(BODY, &[Role::Service], b"/x", 3));
+        let wrong_role = record(&keys().root, &[], attrs(BODY, &[Role::Driver], NAME, 3));
         assert_eq!(
             run(&store, &[stranger(), wrong_name, wrong_role], &EXPECT),
             failed(RecordFailure::Name)
@@ -496,16 +707,38 @@ mod tests
     #[test]
     fn refuses_a_certificate_of_a_root_without_certify()
     {
-        let usage = Usage {
-            roles: RoleSet::ALL,
-            certify: false,
-        };
-        let store_bytes = store(0, &[(&keys().root, usage)], &[]);
+        let store_bytes = signing_store();
         assert_eq!(run(&store_bytes, &[direct(3)], &EXPECT), Ok(()));
         assert_eq!(
             run(&store_bytes, &[certified(3)], &EXPECT),
             failed(RecordFailure::IssuerCannotCertify)
         );
+        assert_eq!(
+            run(&store_bytes, &[chained(3)], &EXPECT),
+            failed(RecordFailure::IssuerCannotCertify)
+        );
+    }
+
+    // Defect caught: a root that certifies signing a record itself, so it
+    // cannot be kept offline by the check, whether its usage holds the
+    // record's roles or not.
+    #[test]
+    fn refuses_a_record_a_root_that_certifies_signs()
+    {
+        assert_eq!(
+            run(&root_store(), &[direct(3)], &EXPECT),
+            failed(RecordFailure::SignerCertifies)
+        );
+        let drivers = Usage {
+            roles: RoleSet::of(&[Role::Driver]),
+            certify: true,
+        };
+        let narrow = store(0, &[(&keys().root, drivers)], &[]);
+        assert_eq!(
+            run(&narrow, &[direct(3)], &EXPECT),
+            failed(RecordFailure::SignerCertifies)
+        );
+        assert_eq!(run(&root_store(), &[certified(3)], &EXPECT), Ok(()));
     }
 
     #[test]
@@ -523,20 +756,37 @@ mod tests
     fn refuses_a_revoked_root_or_signing_key()
     {
         let k = keys();
-        let revoked_root = store(0, &[(&k.root, ROOT)], &[k.root.id()]);
+        let revoked_root = [k.root.id()];
+        let revoked_signer = [k.signer.id(), [0xff; 16]];
+        let revoked_intermediate = [k.intermediate.id()];
+        let signing = |revoked: &[KeyId]| store(0, &[(&k.root, SIGNING_ROOT)], revoked);
+        let certifying = |revoked: &[KeyId]| store(0, &[(&k.root, ROOT)], revoked);
         assert_eq!(
-            run(&revoked_root, &[direct(3)], &EXPECT),
+            run(&signing(&revoked_root), &[direct(3)], &EXPECT),
+            failed(RecordFailure::Revoked)
+        );
+        for spec in [certified(3), chained(3)]
+        {
+            assert_eq!(
+                run(&certifying(&revoked_root), &[spec], &EXPECT),
+                failed(RecordFailure::Revoked)
+            );
+            assert_eq!(
+                run(&certifying(&revoked_signer), &[spec], &EXPECT),
+                failed(RecordFailure::Revoked)
+            );
+        }
+        assert_eq!(
+            run(&signing(&revoked_signer), &[direct(3)], &EXPECT),
+            Ok(())
+        );
+        assert_eq!(
+            run(&certifying(&revoked_intermediate), &[chained(3)], &EXPECT),
             failed(RecordFailure::Revoked)
         );
         assert_eq!(
-            run(&revoked_root, &[certified(3)], &EXPECT),
-            failed(RecordFailure::Revoked)
-        );
-        let revoked_signer = store(0, &[(&k.root, ROOT)], &[k.signer.id(), [0xff; 16]]);
-        assert_eq!(run(&revoked_signer, &[direct(3)], &EXPECT), Ok(()));
-        assert_eq!(
-            run(&revoked_signer, &[certified(3)], &EXPECT),
-            failed(RecordFailure::Revoked)
+            run(&certifying(&revoked_intermediate), &[certified(3)], &EXPECT),
+            Ok(())
         );
     }
 
@@ -544,26 +794,47 @@ mod tests
     fn refuses_a_role_the_key_may_not_sign()
     {
         let k = keys();
-        let programs_only = Usage {
-            roles: RoleSet::of(&[Role::Program]),
-            certify: true,
+        let programs = RoleSet::of(&[Role::Program]);
+        let narrow = |certify| {
+            store(
+                0,
+                &[(
+                    &k.root,
+                    Usage {
+                        roles: programs,
+                        certify,
+                    },
+                )],
+                &[],
+            )
         };
-        let narrow = store(0, &[(&k.root, programs_only)], &[]);
         assert_eq!(
-            run(&narrow, &[direct(3)], &EXPECT),
+            run(&narrow(false), &[direct(3)], &EXPECT),
             failed(RecordFailure::KeyUsage)
         );
-        // The certificate allows services, but its issuer does not.
-        assert_eq!(
-            run(&narrow, &[certified(3)], &EXPECT),
-            failed(RecordFailure::KeyUsage)
-        );
+        // The certificates allow services, but the anchor does not.
+        for spec in [certified(3), chained(3)]
+        {
+            assert_eq!(
+                run(&narrow(true), &[spec], &EXPECT),
+                failed(RecordFailure::KeyUsage)
+            );
+        }
         // The issuer allows services, but the certificate does not.
         let drivers = certify(&k.root, &k.signer, RoleSet::of(&[Role::Driver]), 0, 9);
-        let spec = record(
-            &k.signer,
-            Some(drivers),
-            attrs(BODY, &[Role::Service], NAME, 3),
+        let spec = record(&k.signer, drivers, attrs(BODY, &[Role::Service], NAME, 3));
+        assert_eq!(
+            run(&root_store(), &[spec], &EXPECT),
+            failed(RecordFailure::KeyUsage)
+        );
+        // The anchor and the signing key's certificate allow services, but
+        // the intermediate's does not: each link narrows the roles.
+        let spec = chained_by(
+            &[
+                intermediate(programs, 0, 9, b""),
+                leaf(&k.intermediate, b""),
+            ],
+            3,
         );
         assert_eq!(
             run(&root_store(), &[spec], &EXPECT),
@@ -574,7 +845,7 @@ mod tests
     #[test]
     fn refuses_what_the_caller_does_not_expect()
     {
-        let store = root_store();
+        let store = signing_store();
         let drivers = Expectation {
             roles: RoleSet::of(&[Role::Driver, Role::Program]),
             ..EXPECT
@@ -611,15 +882,15 @@ mod tests
         let both = &[Role::Service, Role::BootModule];
         let services = Usage {
             roles: RoleSet::of(&[Role::Service]),
-            certify: true,
+            certify: false,
         };
         let narrow = store(0, &[(&k.root, services)], &[]);
-        let spec = record(&k.root, None, attrs(BODY, both, NAME, 3));
+        let spec = record(&k.root, &[], attrs(BODY, both, NAME, 3));
         assert_eq!(
             run(&narrow, &[spec], &EXPECT),
             failed(RecordFailure::KeyUsage)
         );
-        assert_eq!(run(&root_store(), &[spec], &EXPECT), Ok(()));
+        assert_eq!(run(&signing_store(), &[spec], &EXPECT), Ok(()));
         // The certificate allows services and drivers, not boot modules.
         let cert = certify(
             &k.root,
@@ -628,7 +899,7 @@ mod tests
             0,
             9,
         );
-        let spec = record(&k.signer, Some(cert), attrs(BODY, both, NAME, 3));
+        let spec = record(&k.signer, cert, attrs(BODY, both, NAME, 3));
         assert_eq!(
             run(&root_store(), &[spec], &EXPECT),
             failed(RecordFailure::KeyUsage)
@@ -642,7 +913,7 @@ mod tests
     {
         let spec = record(
             &keys().root,
-            None,
+            &[],
             attrs(BODY, &[Role::Service, Role::BootModule], NAME, 3),
         );
         for accepted in [
@@ -656,7 +927,11 @@ mod tests
                 roles: RoleSet::of(accepted),
                 ..EXPECT
             };
-            assert_eq!(run(&root_store(), &[spec], &expect), Ok(()), "{accepted:?}");
+            assert_eq!(
+                run(&signing_store(), &[spec], &expect),
+                Ok(()),
+                "{accepted:?}"
+            );
         }
         for refused in [&[Role::Driver, Role::Program][..], &[Role::Init], &[]]
         {
@@ -665,7 +940,7 @@ mod tests
                 ..EXPECT
             };
             assert_eq!(
-                run(&root_store(), &[spec], &expect),
+                run(&signing_store(), &[spec], &expect),
                 failed(RecordFailure::Role),
                 "{refused:?}"
             );
@@ -679,14 +954,14 @@ mod tests
         let mut longer = attrs(BODY, &[Role::Service], NAME, 3);
         longer.body_len += 1;
         assert_eq!(
-            run(&root_store(), &[record(&k.root, None, longer)], &EXPECT),
+            run(&signing_store(), &[record(&k.root, &[], longer)], &EXPECT),
             failed(RecordFailure::BodyLength)
         );
         let mut other = BODY.to_vec();
         other[0] ^= 1;
-        let spec = record(&k.root, None, attrs(&other, &[Role::Service], NAME, 3));
+        let spec = record(&k.root, &[], attrs(&other, &[Role::Service], NAME, 3));
         assert_eq!(
-            run(&root_store(), &[spec], &EXPECT),
+            run(&signing_store(), &[spec], &EXPECT),
             failed(RecordFailure::BodyHash)
         );
     }
@@ -695,22 +970,40 @@ mod tests
     fn refuses_a_security_version_out_of_bounds()
     {
         let k = keys();
-        let floor_4 = store(4, &[(&k.root, ROOT)], &[]);
+        let floor_4 = |usage| store(4, &[(&k.root, usage)], &[]);
         assert_eq!(
-            run(&floor_4, &[direct(3)], &EXPECT),
+            run(&floor_4(SIGNING_ROOT), &[direct(3)], &EXPECT),
             failed(RecordFailure::SecurityFloor)
         );
-        assert_eq!(run(&floor_4, &[direct(4)], &EXPECT), Ok(()));
+        assert_eq!(run(&floor_4(SIGNING_ROOT), &[direct(4)], &EXPECT), Ok(()));
+        for spec in [certified(3), chained(3)]
+        {
+            assert_eq!(
+                run(&floor_4(ROOT), &[spec], &EXPECT),
+                failed(RecordFailure::SecurityFloor)
+            );
+        }
+        for spec in [certified(1), certified(6), chained(1), chained(6)]
+        {
+            assert_eq!(
+                run(&root_store(), &[spec], &EXPECT),
+                failed(RecordFailure::SecurityRange)
+            );
+        }
+        // The signing key's certificate allows 2 to 5, the intermediate's 0
+        // to 3: the version lies in every certificate's range or none.
+        let narrow = |security_version| {
+            chained_by(
+                &[
+                    intermediate(RoleSet::ALL, 0, 3, b""),
+                    leaf(&k.intermediate, b""),
+                ],
+                security_version,
+            )
+        };
+        assert_eq!(run(&root_store(), &[narrow(3)], &EXPECT), Ok(()));
         assert_eq!(
-            run(&floor_4, &[certified(3)], &EXPECT),
-            failed(RecordFailure::SecurityFloor)
-        );
-        assert_eq!(
-            run(&root_store(), &[certified(1)], &EXPECT),
-            failed(RecordFailure::SecurityRange)
-        );
-        assert_eq!(
-            run(&root_store(), &[certified(6)], &EXPECT),
+            run(&root_store(), &[narrow(4)], &EXPECT),
             failed(RecordFailure::SecurityRange)
         );
     }
@@ -726,10 +1019,34 @@ mod tests
         );
         // A certificate the stranger signed that names the root as issuer.
         let forged = certify_as(&k.stranger, k.root.id(), &k.signer, RoleSet::ALL, 0, 9);
-        let spec = record(
-            &k.signer,
-            Some(forged),
-            attrs(BODY, &[Role::Service], NAME, 3),
+        let spec = record(&k.signer, forged, attrs(BODY, &[Role::Service], NAME, 3));
+        assert_eq!(
+            run(&root_store(), &[spec], &EXPECT),
+            failed(RecordFailure::CertificateSignature)
+        );
+        // In a chain, the intermediate's certificate tampered, and the
+        // signing key's signed by the stranger naming the intermediate.
+        let tampered = with_certificate_byte_flipped(chained(3), 0);
+        assert_eq!(
+            run(&root_store(), &[tampered], &EXPECT),
+            failed(RecordFailure::CertificateSignature)
+        );
+        let spec = chained_by(
+            &[
+                intermediate(RoleSet::ALL, 0, 9, b""),
+                leaf(&k.stranger, b""),
+            ],
+            3,
+        );
+        assert_eq!(
+            run(&root_store(), &[spec], &EXPECT),
+            failed(RecordFailure::CertificateSignature)
+        );
+        // The signing key's certificate signed by the root, which it does
+        // not name: verified under the intermediate's key, it fails.
+        let spec = chained_by(
+            &[intermediate(RoleSet::ALL, 0, 9, b""), leaf(&k.root, b"")],
+            3,
         );
         assert_eq!(
             run(&root_store(), &[spec], &EXPECT),
@@ -737,22 +1054,115 @@ mod tests
         );
     }
 
+    // Defect caught: a chain whose second certificate another key issued,
+    // or whose record names another signer, taken as linked.
+    #[test]
+    fn refuses_a_chain_whose_links_do_not_join()
+    {
+        let k = keys();
+        // The signing key's certificate names the root as its issuer.
+        let skipped = certify_as(&k.intermediate, k.root.id(), &k.signer, RoleSet::ALL, 0, 9);
+        let spec = chained_by(&[intermediate(RoleSet::ALL, 0, 9, b""), skipped], 3);
+        assert_eq!(
+            run(&root_store(), &[spec], &EXPECT),
+            failed(RecordFailure::IssuerMismatch)
+        );
+        // The record names the intermediate, not the signing key.
+        let mut spec = chained(3);
+        spec.signer_key_id = k.intermediate.id();
+        assert_eq!(
+            run(&root_store(), &[spec], &EXPECT),
+            failed(RecordFailure::SignerMismatch)
+        );
+    }
+
+    #[test]
+    fn passes_a_record_of_a_three_key_chain()
+    {
+        assert_eq!(run(&root_store(), &[chained(2)], &EXPECT), Ok(()));
+        assert_eq!(run(&root_store(), &[chained(5)], &EXPECT), Ok(()));
+        // A version-2 intermediate certificate: a certificate's version is
+        // not its place in the chain.
+        let k = keys();
+        let v2 = issue(&k.root, &body(k.root.id(), &k.intermediate, ROOT, 0, 9));
+        let spec = chained_by(&[v2, leaf(&k.intermediate, b"")], 3);
+        assert_eq!(run(&root_store(), &[spec], &EXPECT), Ok(()));
+    }
+
+    // Defect caught: a certificate's prefix that escapes its issuer's taken,
+    // or a non-empty prefix taken before a check reads it (#2126).
+    #[test]
+    fn refuses_a_prefix_not_under_its_issuers_and_any_prefix_yet()
+    {
+        let k = keys();
+        let refuse = |links: &[&[u8]], failure| {
+            assert_eq!(
+                run(&root_store(), &[chained_by(links, 3)], &EXPECT),
+                failed(failure),
+                "{links:?}"
+            );
+        };
+        let org = intermediate(RoleSet::ALL, 0, 9, b"org.example");
+        refuse(
+            &[org, leaf(&k.intermediate, b"org.other")],
+            RecordFailure::PrefixNotUnder,
+        );
+        refuse(
+            &[org, leaf(&k.intermediate, b"org.examples")],
+            RecordFailure::PrefixNotUnder,
+        );
+        // An empty prefix holds every identifier: wider than its issuer's.
+        refuse(
+            &[org, leaf(&k.intermediate, b"")],
+            RecordFailure::PrefixNotUnder,
+        );
+        refuse(
+            &[org, leaf(&k.intermediate, b"org.example.signing")],
+            RecordFailure::Prefix,
+        );
+        refuse(
+            &[org, leaf(&k.intermediate, b"org.example")],
+            RecordFailure::Prefix,
+        );
+        let open = intermediate(RoleSet::ALL, 0, 9, b"");
+        refuse(
+            &[open, leaf(&k.intermediate, b"org")],
+            RecordFailure::Prefix,
+        );
+        // A signing key's prefix under an anchor, which carries none.
+        let grant = CertificateBody {
+            version: Version::V3,
+            prefix: b"org",
+            ..body(k.root.id(), &k.signer, SIGNING_ROOT, 0, 9)
+        };
+        let spec = record(
+            &k.signer,
+            issue(&k.root, &grant),
+            attrs(BODY, &[Role::Service], NAME, 3),
+        );
+        assert_eq!(
+            run(&root_store(), &[spec], &EXPECT),
+            failed(RecordFailure::Prefix)
+        );
+    }
+
     /// The cache entry of the certificate of a record that passes, under
     /// the root's key.
     fn held(security_version: u32) -> [u8; HASH_LEN]
     {
-        let cert = Certificate::parse(certified(security_version).certificate.unwrap()).unwrap();
+        let cert = Certificate::parse(certified(security_version).certificates).unwrap();
         CertificateCache::entry(&keys().root.public, &cert)
     }
 
-    /// The record of `spec` with its certificate's signature byte `at`
-    /// flipped.
+    /// The record of `spec` with its first certificate's signature byte
+    /// `at` flipped.
     fn with_certificate_byte_flipped(spec: RecordSpec<'static>, at: usize) -> RecordSpec<'static>
     {
-        let mut cert = *spec.certificate.unwrap();
-        cert[crate::cert::SIGNED_LEN + at] ^= 1;
+        let mut certificates = spec.certificates.to_vec();
+        let version = Version::of_domain(certificates.first_chunk().unwrap()).unwrap();
+        certificates[version.signed_len() + at] ^= 1;
         RecordSpec {
-            certificate: Some(leak(cert)),
+            certificates: certificates.leak(),
             ..spec
         }
     }
@@ -776,9 +1186,35 @@ mod tests
         );
         assert_eq!(cache.entries[1], None);
         // The held certificate under another issuer key is no match.
-        let cert = Certificate::parse(certified(3).certificate.unwrap()).unwrap();
+        let cert = Certificate::parse(certified(3).certificates).unwrap();
         assert!(!cache.verify(&keys().second_root.public, &cert));
         assert!(cache.verify(&keys().root.public, &cert));
+    }
+
+    // Defect caught: a chain's certificate held under another key than its
+    // issuer's, which a later record of another chain could then match.
+    #[test]
+    fn a_cache_holds_each_certificate_of_a_chain_under_its_issuer()
+    {
+        let k = keys();
+        let store_bytes = root_store();
+        let store = TrustStore::parse(&store_bytes).unwrap();
+        let mut cache = CertificateCache::new();
+        let spec = chained(3);
+        let bytes = object(BODY, &[spec]);
+        verify_cached(&bytes, &store, &EXPECT, &mut cache).unwrap();
+        let (first, second) = spec.certificates.split_at(cert::LEN_V3);
+        let first = Certificate::parse(first).unwrap();
+        let second = Certificate::parse(second).unwrap();
+        assert_eq!(
+            cache.entries[0],
+            Some(CertificateCache::entry(&k.root.public, &first))
+        );
+        assert_eq!(
+            cache.entries[1],
+            Some(CertificateCache::entry(&k.intermediate.public, &second))
+        );
+        assert_eq!(cache.entries[2], None);
     }
 
     #[test]
@@ -791,7 +1227,7 @@ mod tests
         // A cache that holds the pair answers for it without the signature
         // check, which this signature would fail.
         let mut cache = CertificateCache::new();
-        let cert = Certificate::parse(tampered.certificate.unwrap()).unwrap();
+        let cert = Certificate::parse(tampered.certificates).unwrap();
         cache.entries[0] = Some(CertificateCache::entry(&keys().root.public, &cert));
         verify_cached(&bytes, &store, &EXPECT, &mut cache).unwrap();
         assert_eq!(
@@ -829,7 +1265,11 @@ mod tests
     {
         for at in [0, 63, 64, 64 + 1700, crate::trailer::SIGNATURE_LEN - 1]
         {
-            for spec in [direct(3), certified(3)]
+            for (store_bytes, spec) in [
+                (signing_store(), direct(3)),
+                (root_store(), certified(3)),
+                (root_store(), chained(3)),
+            ]
             {
                 let mut signature = *spec.signature;
                 signature[at] ^= 0x10;
@@ -838,7 +1278,7 @@ mod tests
                     ..spec
                 };
                 assert_eq!(
-                    run(&root_store(), &[tampered], &EXPECT),
+                    run(&store_bytes, &[tampered], &EXPECT),
                     failed(RecordFailure::Signature),
                     "byte {at}"
                 );
@@ -854,12 +1294,15 @@ mod tests
     {
         for at in [0, 63, 64, 64 + 1700, crate::trailer::SIGNATURE_LEN - 1]
         {
-            let tampered = with_certificate_byte_flipped(certified(3), at);
-            assert_eq!(
-                run(&root_store(), &[tampered], &EXPECT),
-                failed(RecordFailure::CertificateSignature),
-                "byte {at}"
-            );
+            for spec in [certified(3), chained(3)]
+            {
+                let tampered = with_certificate_byte_flipped(spec, at);
+                assert_eq!(
+                    run(&root_store(), &[tampered], &EXPECT),
+                    failed(RecordFailure::CertificateSignature),
+                    "byte {at}"
+                );
+            }
         }
     }
 
@@ -871,14 +1314,25 @@ mod tests
         let mut forged = stranger();
         forged.signer_key_id = k.root.id();
         assert_eq!(
-            run(&root_store(), &[forged], &EXPECT),
+            run(&signing_store(), &[forged], &EXPECT),
             failed(RecordFailure::Signature)
         );
         // A record whose signature covers other attributes.
         let mut swapped = direct(3);
         swapped.signature = direct(4).signature;
         assert_eq!(
-            run(&root_store(), &[swapped], &EXPECT),
+            run(&signing_store(), &[swapped], &EXPECT),
+            failed(RecordFailure::Signature)
+        );
+        // The intermediate's signature under the signing key's id.
+        let mut by_intermediate = record(
+            &k.intermediate,
+            chained(3).certificates,
+            attrs(BODY, &[Role::Service], NAME, 3),
+        );
+        by_intermediate.signer_key_id = k.signer.id();
+        assert_eq!(
+            run(&root_store(), &[by_intermediate], &EXPECT),
             failed(RecordFailure::Signature)
         );
     }
@@ -932,8 +1386,8 @@ mod tests
         let record = BODY.len();
         let cert = record + 24 + crate::attrs::FIXED_LEN + NAME.len();
         let key = cert + 16..cert + 16 + crate::composite::PUBLIC_KEY_LEN;
-        let cert_signature = cert + crate::cert::SIGNED_LEN..cert + crate::cert::LEN;
-        let signature = cert + crate::cert::LEN..good.len() - 16;
+        let cert_signature = cert + cert::SIGNED_LEN_V2..cert + cert::LEN_V2;
+        let signature = cert + cert::LEN_V2..good.len() - 16;
         for index in 0..good.len()
         {
             let sampled = [&key, &cert_signature, &signature]
@@ -959,6 +1413,38 @@ mod tests
         }
     }
 
+    /// Every bit of a version-3 intermediate certificate is bound: a flip of
+    /// any bit of its fields other than the subject key and the signature,
+    /// which [`refuses_every_bit_flip`] samples for a certificate, its
+    /// prefix field included, refuses the record.
+    #[test]
+    fn refuses_every_bit_flip_of_an_intermediate_certificate()
+    {
+        let store_bytes = root_store();
+        let store = TrustStore::parse(&store_bytes).unwrap();
+        let k = keys();
+        let spec = chained_by(
+            &[
+                intermediate(RoleSet::ALL, 0, 9, b""),
+                leaf(&k.intermediate, b""),
+            ],
+            3,
+        );
+        let good = object(BODY, &[spec]);
+        verify(&good, &store, &EXPECT).unwrap();
+        let cert = BODY.len() + 24 + crate::attrs::FIXED_LEN + NAME.len();
+        let fields = (cert..cert + 16).chain(cert + 2000..cert + cert::SIGNED_LEN_V3);
+        for index in fields
+        {
+            for bit in 0..8
+            {
+                let mut bytes = good.clone();
+                bytes[index] ^= 1 << bit;
+                verify(&bytes, &store, &EXPECT).expect_err("a flipped bit verified");
+            }
+        }
+    }
+
     /// The parsers are total: arbitrary and mutated inputs are refused or
     /// parsed, never a panic. A mutated object of one trusted record never
     /// verifies; one that also carries an untrusted record may, since nothing
@@ -969,7 +1455,7 @@ mod tests
         let store_bytes = root_store();
         let store = TrustStore::parse(&store_bytes).unwrap();
         let single = object(BODY, &[certified(3)]);
-        let pair = object(BODY, &[stranger(), certified(3)]);
+        let pair = object(BODY, &[stranger(), chained(3)]);
         let mut rng = Rng::new(0x0b75_1960);
         for round in 0..4000
         {

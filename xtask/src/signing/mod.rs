@@ -276,6 +276,17 @@ impl Signer
                 .map(|(bytes, mode)| (bytes.as_slice(), *mode)),
             SECURITY_VERSION,
         )?;
+        if identity.certificate().is_none() && anchor_certifies(&store, identity.public_key())?
+        {
+            bail!(
+                "the signing identity in {} has no certificate, and its key is an anchor of the \
+                 build's trust store whose usage holds CERTIFY: a root that certifies signs no \
+                 record, so every object it signed would be refused. Sign with a key the root \
+                 certifies, or enrol the root without CERTIFY to sign directly (docs/signing.md \
+                 § Certificate Format, Chains)",
+                config.dir.display()
+            );
+        }
         let missing = missing_roles(&store, identity.public_key(), identity.certificate())?;
         if !missing.is_empty()
         {
@@ -409,7 +420,10 @@ impl Signer
         let record = RecordSpec {
             signer_key_id: self.key_id(),
             attrs,
-            certificate: self.identity.certificate(),
+            certificates: self
+                .identity
+                .certificate()
+                .map_or(&[][..], |certificate| &certificate[..]),
             signature: &signature,
         };
         let trailer = objsig::trailer_len(&[record]).map_err(refused)?;
@@ -484,7 +498,7 @@ impl Signer
 fn missing_roles(
     store: &[u8],
     key: &objsig::PublicKey,
-    certificate: Option<&[u8; objsig::cert::LEN]>,
+    certificate: Option<&[u8; objsig::cert::LEN_V2]>,
 ) -> Result<Vec<Role>>
 {
     let store = TrustStore::parse(store)
@@ -514,6 +528,22 @@ fn missing_roles(
         .into_iter()
         .filter(|&role| !roles.contains(role))
         .collect())
+}
+
+/// Whether `key` is an anchor of `store` whose usage holds `CERTIFY`: a
+/// key the verifier refuses as the signer of a record that carries no
+/// certificate (docs/signing.md § Verification).
+///
+/// # Errors
+///
+/// When the store does not parse.
+fn anchor_certifies(store: &[u8], key: &objsig::PublicKey) -> Result<bool>
+{
+    let store = TrustStore::parse(store)
+        .map_err(|e| err!("the build's trust store does not parse ({e:?})"))?;
+    Ok(store
+        .anchor(&objsig::key_id(key))
+        .is_some_and(|anchor| anchor.usage.certify))
 }
 
 /// The body of `object`: the object less its trailer when it ends in one,
@@ -2203,6 +2233,57 @@ mod tests
         fs::remove_file(services.join("notes.txt")).unwrap();
         fs::create_dir(ctx.sysroot.join("config/devmgr/classes/sub.class")).unwrap();
         sign_sysroot(&ctx, &signer, arch, Harness::Init).unwrap_err();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // Defect caught: a build that signs every object with a root whose
+    // anchor holds CERTIFY, each of which the verifier then refuses as
+    // signed by a key that certifies, found only at the boot.
+    #[test]
+    fn a_root_signer_whose_anchor_certifies_is_refused()
+    {
+        let root = scratch("certifying-root");
+        let write_root = |dir: &Path, certify| {
+            fs::create_dir_all(dir).unwrap();
+            let seed = [0x6bu8; objsig::composite::SEED_LEN];
+            let public = objsig::composite::public_key(&seed);
+            let anchor = objsig::AnchorSpec {
+                key: &public,
+                usage: objsig::Usage {
+                    roles: RoleSet::ALL,
+                    certify,
+                },
+                local: true,
+                label: "test root",
+            };
+            let store = store::encode(SECURITY_VERSION, &[anchor], &[]).unwrap();
+            fs::write(dir.join(identity::SEED_FILE), seed).unwrap();
+            fs::write(dir.join(identity::PUB_FILE), public).unwrap();
+            fs::write(dir.join(identity::STORE_FILE), store).unwrap();
+        };
+        let certifying = root.join("certifying");
+        write_root(&certifying, true);
+        let Err(refused) = Signer::new(
+            &config(&certifying),
+            &work_tree(),
+            Arch::Riscv64,
+            &mut counter(1),
+        )
+        else
+        {
+            panic!("a root signer whose anchor certifies was accepted");
+        };
+        let refused = refused.to_string();
+        assert!(refused.contains("CERTIFY"), "{refused}");
+        let signing = root.join("signing");
+        write_root(&signing, false);
+        Signer::new(
+            &config(&signing),
+            &work_tree(),
+            Arch::Riscv64,
+            &mut counter(1),
+        )
+        .unwrap();
         let _ = fs::remove_dir_all(&root);
     }
 

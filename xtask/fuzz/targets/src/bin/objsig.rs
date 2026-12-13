@@ -14,10 +14,11 @@ fn main()
     fuzz_engine::main(&fuzz_engine::Target {
         name: "objsig",
         inputs: Some("shared/objsig/fuzz/objsig"),
-        // Room past the largest seed, an object of two records (12,450
-        // bytes), for a third record with a certificate (8,906 bytes at
-        // least), and past a trust store of three anchors (6,090 bytes).
-        max_len: 24_576,
+        // Room past the largest seed, an object of a record of a three-key
+        // chain (14,422 bytes), for a second record of two version-3
+        // certificates (14,446 bytes at least), and past a trust store of
+        // three anchors (6,090 bytes).
+        max_len: 32_768,
         property: objsig::property::objsig_holds,
     })
 }

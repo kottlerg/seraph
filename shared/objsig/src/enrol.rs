@@ -642,7 +642,7 @@ mod tests
 
     use super::*;
     use crate::composite::PUBLIC_KEY_LEN;
-    use crate::testutil::{Key, ROOT, attrs, keys, object, record, store};
+    use crate::testutil::{Key, ROOT, SIGNING_ROOT, attrs, keys, object, record, store};
     use crate::verify::{Expectation, RecordFailure, Refusal, verify};
     use crate::{Arch, PublicKey, Role, RoleSet, Usage};
 
@@ -664,6 +664,15 @@ mod tests
             usage: ROOT,
             local: false,
             label: "enrolled root",
+        }
+    }
+
+    /// The enrolment of `key` as a root that signs records directly.
+    fn signing(key: &PublicKey) -> AnchorSpec<'_>
+    {
+        AnchorSpec {
+            usage: SIGNING_ROOT,
+            ..spec(key)
         }
     }
 
@@ -894,11 +903,7 @@ mod tests
         let body = b"kernel image";
         object(
             body,
-            &[record(
-                key,
-                None,
-                attrs(body, &[Role::Kernel], b"kernel", 3),
-            )],
+            &[record(key, &[], attrs(body, &[Role::Kernel], b"kernel", 3))],
         )
     }
 
@@ -923,12 +928,12 @@ mod tests
     fn the_merged_store_unites_both_and_a_revocation_beats_an_anchor()
     {
         let k = keys();
-        let builtin_bytes = store(3, &[(&k.root, ROOT)], &[[7; 16]]);
+        let builtin_bytes = store(3, &[(&k.root, SIGNING_ROOT)], &[[7; 16]]);
         let builtin = TrustStore::parse(&builtin_bytes).unwrap();
 
         let bytes = merged(
             &builtin,
-            &enrolled_bytes(&[spec(&k.second_root.public)], &[[5; 16]]),
+            &enrolled_bytes(&[signing(&k.second_root.public)], &[[5; 16]]),
         );
         let store = TrustStore::parse(&bytes).unwrap();
         assert_eq!(store.security_floor(), 3);
@@ -947,7 +952,7 @@ mod tests
         // refused, the enrolled root's still verifies.
         let bytes = merged(
             &builtin,
-            &enrolled_bytes(&[spec(&k.second_root.public)], &[k.root.id()]),
+            &enrolled_bytes(&[signing(&k.second_root.public)], &[k.root.id()]),
         );
         let store = TrustStore::parse(&bytes).unwrap();
         assert_eq!(
@@ -967,7 +972,10 @@ mod tests
         let bytes = merged(&builtin, &enrolled_bytes(&[narrow], &[[7; 16]]));
         let store = TrustStore::parse(&bytes).unwrap();
         assert_eq!(store.anchors().count(), 1);
-        assert_eq!(store.anchor(&k.root.id()).map(|a| a.usage), Some(ROOT));
+        assert_eq!(
+            store.anchor(&k.root.id()).map(|a| a.usage),
+            Some(SIGNING_ROOT)
+        );
         assert_eq!(store.revoked(), &[[7; 16]]);
 
         // Nothing enrolled: the built-in store, byte for byte.

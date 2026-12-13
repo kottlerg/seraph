@@ -200,7 +200,9 @@ pub(crate) mod testing
         store_scoped(seed, RoleSet::ALL)
     }
 
-    /// A store of one anchor, the key of `seed`, which may sign `roles`.
+    /// A store of one anchor, the key of `seed`, which may sign `roles`
+    /// directly: it lacks `CERTIFY`, since a root that certifies signs no
+    /// record.
     pub(crate) fn store_scoped(seed: &[u8; SEED_LEN], roles: RoleSet) -> Vec<u8>
     {
         let key = composite::public_key(seed);
@@ -208,7 +210,7 @@ pub(crate) mod testing
             key: &key,
             usage: Usage {
                 roles,
-                certify: true,
+                certify: false,
             },
             local: true,
             label: "test root",
@@ -237,7 +239,7 @@ pub(crate) mod testing
         let record = RecordSpec {
             signer_key_id: key_id(&composite::public_key(seed)),
             attrs,
-            certificate: None,
+            certificates: &[],
             signature: &signature,
         };
         let mut trailer = vec![0u8; trailer_len(&[record]).unwrap()];

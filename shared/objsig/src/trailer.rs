@@ -12,7 +12,7 @@
 //! signature check.
 
 use crate::attrs::Attributes;
-use crate::cert::{self, Certificate};
+use crate::cert::{Certificate, Version};
 use crate::composite;
 use crate::wire::{Reader, Writer};
 use crate::{EncodeError, KeyId, ParseError, Signature};
@@ -27,8 +27,13 @@ pub const VERSION: u16 = 2;
 pub const FOOTER_LEN: usize = 16;
 
 /// The most records one object carries: a bound on the verifier's work per
-/// object.
+/// object, up to three composite verifications a record that chains to a
+/// trusted root.
 pub const MAX_RECORDS: u16 = 8;
+
+/// The most certificates one record carries: a chain of a root, at most one
+/// intermediate, and the signing key.
+pub const MAX_CERTIFICATES: usize = 2;
 
 /// The length of a record's fixed header.
 pub const RECORD_HEADER_LEN: usize = 24;
@@ -36,11 +41,8 @@ pub const RECORD_HEADER_LEN: usize = 24;
 /// The length of a record's signature, a composite signature.
 pub const SIGNATURE_LEN: usize = composite::SIGNATURE_LEN;
 
-/// The length of a record with no certificate, less its attributes.
+/// The length of a record less its attributes and certificates.
 const RECORD_FIXED_LEN: usize = RECORD_HEADER_LEN + SIGNATURE_LEN;
-
-/// The length of a record with a certificate, less its attributes.
-const RECORD_CERT_LEN: usize = RECORD_FIXED_LEN + cert::LEN;
 
 /// The `algorithm` of a record: the composite of Ed25519 and ML-DSA-65, the
 /// one algorithm a record carries. Value 1, Ed25519 alone, is retired and
@@ -57,8 +59,9 @@ pub struct Record<'a>
     pub attrs: Attributes<'a>,
     /// The encoded signed attributes: the bytes the signature covers.
     pub signed: &'a [u8],
-    /// The signing key's certificate, when the key is not a root.
-    pub certificate: Option<Certificate<'a>>,
+    /// The certificates from an anchor to the signing key, none when the
+    /// signing key is an anchor.
+    pub certificates: Chain<'a>,
     /// The composite signature over [`Self::signed`].
     pub signature: &'a Signature,
 }
@@ -67,14 +70,71 @@ impl<'a> Record<'a>
 {
     /// The record as an encoder input, to write it into another trailer.
     #[must_use]
-    pub fn spec(&self) -> RecordSpec<'a>
+    pub const fn spec(&self) -> RecordSpec<'a>
     {
         RecordSpec {
             signer_key_id: self.signer_key_id,
             attrs: self.attrs,
-            certificate: self.certificate.map(|certificate| certificate.as_bytes()),
+            certificates: self.certificates.as_bytes(),
             signature: self.signature,
         }
+    }
+}
+
+/// The certificates of a record, in chain order: none, when an anchor signed
+/// the record; the anchor's certificate of the signing key; or the anchor's
+/// certificate of an intermediate, which holds `CERTIFY`, then the
+/// intermediate's of the signing key, which does not
+/// ([docs/signing.md](../../../docs/signing.md) § Record).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Chain<'a>
+{
+    bytes: &'a [u8],
+    links: [Option<Certificate<'a>>; MAX_CERTIFICATES],
+}
+
+impl<'a> Chain<'a>
+{
+    /// The certificates' encodings, back to back, as the record holds them.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &'a [u8]
+    {
+        self.bytes
+    }
+
+    /// The certificates, from the one an anchor issued to the one of the
+    /// signing key.
+    pub fn iter(&self) -> impl Iterator<Item = &Certificate<'a>>
+    {
+        self.links.iter().flatten()
+    }
+
+    /// The number of certificates, 0 to [`MAX_CERTIFICATES`].
+    #[must_use]
+    pub fn len(&self) -> usize
+    {
+        self.iter().count()
+    }
+
+    /// Whether the record carries no certificate: an anchor signed it.
+    #[must_use]
+    pub fn is_empty(&self) -> bool
+    {
+        self.first().is_none()
+    }
+
+    /// The certificate an anchor issued, the chain's first.
+    #[must_use]
+    pub fn first(&self) -> Option<&Certificate<'a>>
+    {
+        self.iter().next()
+    }
+
+    /// The signing key's certificate, the chain's last.
+    #[must_use]
+    pub fn signing(&self) -> Option<&Certificate<'a>>
+    {
+        self.iter().last()
     }
 }
 
@@ -86,29 +146,23 @@ pub struct RecordSpec<'a>
     pub signer_key_id: KeyId,
     /// The signed attributes.
     pub attrs: Attributes<'a>,
-    /// The signing key's encoded certificate, when the key is not a root.
-    pub certificate: Option<&'a [u8; cert::LEN]>,
+    /// The encoded certificates from an anchor to the signing key, back to
+    /// back in chain order; empty when the signing key is an anchor.
+    pub certificates: &'a [u8],
     /// The composite signature over the encoded [`Self::attrs`].
     pub signature: &'a Signature,
 }
 
 impl RecordSpec<'_>
 {
-    /// The record's encoded length, 3,397 + `attrs_len` + 5,409 ×
-    /// `cert_count`.
+    /// The record's encoded length, 3,397 + `attrs_len` + the
+    /// certificates' lengths.
     fn encoded_len(&self) -> Result<usize, EncodeError>
     {
-        let fixed = if self.certificate.is_some()
-        {
-            RECORD_CERT_LEN
-        }
-        else
-        {
-            RECORD_FIXED_LEN
-        };
         self.attrs
             .encoded_len()?
-            .checked_add(fixed)
+            .checked_add(RECORD_FIXED_LEN)
+            .and_then(|len| len.checked_add(self.certificates.len()))
             .ok_or(EncodeError::TooLong)
     }
 
@@ -118,22 +172,13 @@ impl RecordSpec<'_>
         let record_len = u32::try_from(self.encoded_len()?).map_err(|_| EncodeError::TooLong)?;
         let attrs_len =
             u16::try_from(self.attrs.encoded_len()?).map_err(|_| EncodeError::TooLong)?;
-        if let Some(certificate) = self.certificate
-        {
-            Certificate::parse(certificate).map_err(|_| EncodeError::Certificate)?;
-        }
+        let cert_count = encodable_chain(self.certificates)?;
         writer.put(&record_len.to_le_bytes())?;
-        writer.put(&[
-            ALGORITHM_ED25519_ML_DSA_65,
-            u8::from(self.certificate.is_some()),
-        ])?;
+        writer.put(&[ALGORITHM_ED25519_ML_DSA_65, cert_count])?;
         writer.put(&attrs_len.to_le_bytes())?;
         writer.put(&self.signer_key_id)?;
         self.attrs.write(writer)?;
-        if let Some(certificate) = self.certificate
-        {
-            writer.put(certificate)?;
-        }
+        writer.put(self.certificates)?;
         writer.put(self.signature)
     }
 }
@@ -197,10 +242,9 @@ impl<'a> Iterator for Records<'a>
 ///
 /// The [`ParseError`] of the first rule the object breaks: the footer's
 /// (`TooShort`, `Magic`, `Version`, `RecordCount`, `RecordsLength`),
-/// then each record's in order (`RecordBlock`, `Algorithm`,
-/// `CertificateCount`, `RecordLength`, then the errors of
-/// [`Attributes::parse`] and [`Certificate::parse`]), `RecordBlock` for
-/// bytes of the block no record uses, then `NestedTrailer`.
+/// then each record's in order (the errors of [`record_parts`], then those
+/// of [`record_of`]), `RecordBlock` for bytes of the block no record uses,
+/// then `NestedTrailer`.
 pub fn split(object: &[u8]) -> Result<Signed<'_>, ParseError>
 {
     let (body, block, count) = parse_footer(object)?;
@@ -284,8 +328,11 @@ pub(crate) struct RecordParts<'a>
     pub(crate) signer_key_id: KeyId,
     /// The encoded signed attributes.
     pub(crate) signed: &'a [u8],
-    /// The certificate's bytes: none, or [`cert::LEN`].
-    pub(crate) certificate: &'a [u8],
+    /// The certificates' bytes, back to back.
+    pub(crate) chain: &'a [u8],
+    /// Each certificate's bytes, in chain order, of its version's length;
+    /// empty past the record's `cert_count`.
+    pub(crate) certificates: [&'a [u8]; MAX_CERTIFICATES],
     /// The composite signature.
     pub(crate) signature: &'a Signature,
 }
@@ -293,10 +340,19 @@ pub(crate) struct RecordParts<'a>
 /// Read the header of the record at the start of `block` and cut the
 /// record into its fields; returns them and the bytes after the record.
 ///
+/// The record is the first `record_len` bytes of the block. After its
+/// header come `attrs_len` bytes of attributes, then `cert_count`
+/// certificates, each as long as the version its domain tag names, then the
+/// signature, which ends the record exactly: `record_len` is 3,397 +
+/// `attrs_len` + the certificates' lengths.
+///
 /// # Errors
 ///
-/// `RecordBlock`, `Algorithm`, `CertificateCount` or `RecordLength`, as
-/// [`split`] orders them.
+/// `RecordBlock` for a header or a record past the block, `Algorithm`,
+/// `CertificateCount` for more than [`MAX_CERTIFICATES`], then, inside the
+/// record, `RecordLength` for a field past its end or bytes after the
+/// signature, and `CertificateDomain` for a certificate whose tag names no
+/// version.
 pub(crate) fn record_parts(block: &[u8]) -> Result<(RecordParts<'_>, &[u8]), ParseError>
 {
     let mut reader = Reader::new(block);
@@ -310,57 +366,141 @@ pub(crate) fn record_parts(block: &[u8]) -> Result<(RecordParts<'_>, &[u8]), Par
     {
         return Err(ParseError::Algorithm);
     }
-    let (fixed, cert_len) = match cert_count
+    let count = usize::from(cert_count);
+    if count > MAX_CERTIFICATES
     {
-        0 => (RECORD_FIXED_LEN, 0),
-        1 => (RECORD_CERT_LEN, cert::LEN),
-        _ => return Err(ParseError::CertificateCount),
-    };
-    let expected = usize::from(attrs_len).saturating_add(fixed);
-    if usize::try_from(record_len) != Ok(expected)
-    {
-        return Err(ParseError::RecordLength);
+        return Err(ParseError::CertificateCount);
     }
-    let signed = reader.take(usize::from(attrs_len)).ok_or(short)?;
-    let certificate = reader.take(cert_len).ok_or(short)?;
-    let signature = reader.array_ref::<SIGNATURE_LEN>().ok_or(short)?;
+    let (record, rest) = usize::try_from(record_len)
+        .ok()
+        .and_then(|len| block.split_at_checked(len))
+        .ok_or(short)?;
+    let inside = ParseError::RecordLength;
+    let mut fields = Reader::new(record.get(RECORD_HEADER_LEN..).ok_or(inside)?);
+    let signed = fields.take(usize::from(attrs_len)).ok_or(inside)?;
+    let after_attrs = fields.rest();
+    let mut certificates = [&[][..]; MAX_CERTIFICATES];
+    for slot in certificates.iter_mut().take(count)
+    {
+        let (certificate, tail) = cut_certificate(fields.rest())?;
+        *slot = certificate;
+        fields = Reader::new(tail);
+    }
+    let chain_len = after_attrs.len().saturating_sub(fields.rest().len());
+    let chain = after_attrs.get(..chain_len).ok_or(inside)?;
+    let signature = fields.array_ref::<SIGNATURE_LEN>().ok_or(inside)?;
+    if !fields.rest().is_empty()
+    {
+        return Err(inside);
+    }
     let parts = RecordParts {
         signer_key_id,
         signed,
-        certificate,
+        chain,
+        certificates,
         signature,
     };
-    Ok((parts, reader.rest()))
+    Ok((parts, rest))
+}
+
+/// The certificate at the start of `bytes`, as long as the version its
+/// domain tag names, and the bytes after it.
+///
+/// # Errors
+///
+/// `RecordLength` when the tag or the certificate runs past `bytes`;
+/// `CertificateDomain` when the tag names no version.
+fn cut_certificate(bytes: &[u8]) -> Result<(&[u8], &[u8]), ParseError>
+{
+    let tag = bytes.first_chunk::<16>().ok_or(ParseError::RecordLength)?;
+    let version = Version::of_domain(tag).ok_or(ParseError::CertificateDomain)?;
+    bytes
+        .split_at_checked(version.encoded_len())
+        .ok_or(ParseError::RecordLength)
 }
 
 /// Decode the fields of a record.
 ///
 /// # Errors
 ///
-/// The errors of [`Attributes::parse`], then those of
-/// [`Certificate::parse`], and `RecordBlock` for a certificate of neither
-/// length.
+/// The errors of [`Attributes::parse`], then those of [`decode_chain`].
 pub(crate) fn record_of(parts: RecordParts<'_>) -> Result<Record<'_>, ParseError>
 {
     Ok(Record {
         signer_key_id: parts.signer_key_id,
         attrs: Attributes::parse(parts.signed)?,
         signed: parts.signed,
-        certificate: parse_certificate(parts.certificate)?,
+        certificates: decode_chain(parts.chain, parts.certificates)?,
         signature: parts.signature,
     })
 }
 
-/// The certificate a record holds in `bytes`: none in 0 bytes, one in
-/// [`cert::LEN`].
-fn parse_certificate(bytes: &[u8]) -> Result<Option<Certificate<'_>>, ParseError>
+/// The chain of the certificates `certificates` holds, in order up to the
+/// first empty one, whose encodings `bytes` holds back to back.
+///
+/// # Errors
+///
+/// The errors of [`Certificate::parse`], in chain order; then
+/// `CertificateCertify` unless every certificate but the last holds
+/// `CERTIFY` and the last does not: an intermediate certifies the next key,
+/// and the signing key certifies none.
+pub(crate) fn decode_chain<'a>(
+    bytes: &'a [u8],
+    certificates: [&'a [u8]; MAX_CERTIFICATES],
+) -> Result<Chain<'a>, ParseError>
 {
-    if bytes.is_empty()
+    let mut links = [None; MAX_CERTIFICATES];
+    let mut count = 0usize;
+    for (link, raw) in links
+        .iter_mut()
+        .zip(certificates)
+        .take_while(|(_, raw)| !raw.is_empty())
     {
-        return Ok(None);
+        *link = Some(Certificate::parse(raw)?);
+        count = count.saturating_add(1);
     }
-    let raw = <&[u8; cert::LEN]>::try_from(bytes).map_err(|_| ParseError::RecordBlock)?;
-    Certificate::parse(raw).map(Some)
+    let placed = links
+        .iter()
+        .flatten()
+        .enumerate()
+        .all(|(at, link)| link.body.usage.certify == (at.saturating_add(1) < count));
+    if !placed
+    {
+        return Err(ParseError::CertificateCertify);
+    }
+    Ok(Chain { bytes, links })
+}
+
+/// The number of certificates of the chain `bytes` encodes, back to back,
+/// when the parser takes it as a record's.
+///
+/// # Errors
+///
+/// `Certificate` when `bytes` holds more than [`MAX_CERTIFICATES`]
+/// certificates, bytes no certificate fills, or a chain [`decode_chain`]
+/// refuses.
+fn encodable_chain(bytes: &[u8]) -> Result<u8, EncodeError>
+{
+    let mut certificates = [&[][..]; MAX_CERTIFICATES];
+    let mut rest = bytes;
+    let mut count = 0u8;
+    for slot in &mut certificates
+    {
+        if rest.is_empty()
+        {
+            break;
+        }
+        let (certificate, tail) = cut_certificate(rest).map_err(|_| EncodeError::Certificate)?;
+        *slot = certificate;
+        rest = tail;
+        count = count.saturating_add(1);
+    }
+    if !rest.is_empty()
+    {
+        return Err(EncodeError::Certificate);
+    }
+    decode_chain(bytes, certificates).map_err(|_| EncodeError::Certificate)?;
+    Ok(count)
 }
 
 /// The length of the trailer of `records`.
@@ -396,9 +536,11 @@ pub fn trailer_len(records: &[RecordSpec<'_>]) -> Result<usize, EncodeError>
 /// # Errors
 ///
 /// `NestedTrailer` when `body` ends in the footer magic; the errors of
-/// [`trailer_len`]; `Certificate` for a certificate [`Certificate::parse`]
-/// refuses; `BufferTooSmall` when
-/// `out` is shorter than the trailer.
+/// [`trailer_len`]; `Certificate` for a record's certificates that are
+/// not a chain the parser takes (more than [`MAX_CERTIFICATES`], bytes no
+/// certificate fills, a certificate [`Certificate::parse`] refuses, or
+/// `CERTIFY` out of its place); `BufferTooSmall` when `out` is shorter
+/// than the trailer.
 pub fn encode_trailer(
     body: &[u8],
     records: &[RecordSpec<'_>],
@@ -429,19 +571,19 @@ pub fn encode_trailer(
 mod tests
 {
     extern crate std;
-    use std::boxed::Box;
     use std::sync::OnceLock;
     use std::vec;
     use std::vec::Vec;
 
     use super::*;
-    use crate::cert::CertificateBody;
+    use crate::cert::{self, CertificateBody, LEN_V2, LEN_V3};
     use crate::composite::PUBLIC_KEY_LEN;
     use crate::{Arch, Role, RoleSet, Usage};
 
     const BODY: &[u8] = b"\x7fELF and the rest of an image";
 
     static SUBJECT: crate::PublicKey = [0x55; PUBLIC_KEY_LEN];
+    static INTERMEDIATE: crate::PublicKey = [0x5a; PUBLIC_KEY_LEN];
     static SIGNATURE: Signature = [0x99; SIGNATURE_LEN];
 
     fn attrs(name: &[u8]) -> Attributes<'_>
@@ -456,33 +598,64 @@ mod tests
         }
     }
 
-    fn certificate() -> &'static [u8; cert::LEN]
+    /// Every role, and `CERTIFY`: an intermediate's usage.
+    const CERTIFIES: Usage = Usage {
+        roles: RoleSet::ALL,
+        certify: true,
+    };
+
+    /// Every role, without `CERTIFY`: a signing key's usage.
+    const SIGNS: Usage = Usage {
+        roles: RoleSet::ALL,
+        certify: false,
+    };
+
+    /// The encoding of a certificate of `version` for `subject`, of `usage`.
+    fn encode(version: cert::Version, subject: &crate::PublicKey, usage: Usage) -> Vec<u8>
     {
-        static CERT: OnceLock<Box<[u8; cert::LEN]>> = OnceLock::new();
-        CERT.get_or_init(|| {
-            let body = CertificateBody {
-                subject_key: &SUBJECT,
-                issuer_key_id: [0x66; 16],
-                serial: 1,
-                usage: Usage {
-                    roles: RoleSet::ALL,
-                    certify: false,
-                },
-                min_security_version: 0,
-                max_security_version: u32::MAX,
-            };
-            let mut out = Box::new([0u8; cert::LEN]);
-            body.encode(&[0x77; SIGNATURE_LEN], &mut out).unwrap();
-            out
+        let body = CertificateBody {
+            version,
+            subject_key: subject,
+            issuer_key_id: [0x66; 16],
+            serial: 1,
+            usage,
+            min_security_version: 0,
+            max_security_version: u32::MAX,
+            prefix: b"",
+        };
+        let mut out = vec![0u8; cert::MAX_LEN];
+        let len = body.encode(&[0x77; SIGNATURE_LEN], &mut out).unwrap();
+        out.truncate(len);
+        out
+    }
+
+    /// A version-2 certificate of a signing key.
+    fn certificate() -> &'static [u8]
+    {
+        static CERT: OnceLock<Vec<u8>> = OnceLock::new();
+        CERT.get_or_init(|| encode(cert::Version::V2, &SUBJECT, SIGNS))
+    }
+
+    /// A three-key chain: a version-3 certificate of an intermediate, which
+    /// holds `CERTIFY`, then a version-2 one of a signing key.
+    fn chain() -> &'static [u8]
+    {
+        static CHAIN: OnceLock<Vec<u8>> = OnceLock::new();
+        CHAIN.get_or_init(|| {
+            [
+                encode(cert::Version::V3, &INTERMEDIATE, CERTIFIES),
+                encode(cert::Version::V2, &SUBJECT, SIGNS),
+            ]
+            .concat()
         })
     }
 
-    fn record<'a>(name: &'a [u8], certificate: Option<&'a [u8; cert::LEN]>) -> RecordSpec<'a>
+    fn record<'a>(name: &'a [u8], certificates: &'a [u8]) -> RecordSpec<'a>
     {
         RecordSpec {
             signer_key_id: [0x88; 16],
             attrs: attrs(name),
-            certificate,
+            certificates,
             signature: &SIGNATURE,
         }
     }
@@ -503,9 +676,9 @@ mod tests
     #[test]
     fn layout_matches_the_specification()
     {
-        let bytes = object(&[record(b"kernel", Some(certificate()))]);
+        let bytes = object(&[record(b"kernel", certificate())]);
         let record_len = 3397 + 99 + 6 + 5409;
-        assert_eq!(record_len, 24 + 105 + cert::LEN + SIGNATURE_LEN);
+        assert_eq!(record_len, 24 + 105 + LEN_V2 + SIGNATURE_LEN);
         assert_eq!(bytes.len(), BODY.len() + record_len + 16);
         let r = &bytes[BODY.len()..];
         assert_eq!(&r[0..4], &u32::try_from(record_len).unwrap().to_le_bytes());
@@ -515,7 +688,7 @@ mod tests
         assert_eq!(&r[8..24], &[0x88; 16]);
         assert_eq!(&r[24..40], &crate::attrs::DOMAIN);
         assert_eq!(&r[123..129], b"kernel");
-        assert_eq!(&r[129..5538], &certificate()[..]);
+        assert_eq!(&r[129..5538], certificate());
         assert_eq!(&r[5538..8911], &SIGNATURE[..]);
         let footer = &r[8911..];
         assert_eq!(
@@ -527,6 +700,33 @@ mod tests
         assert_eq!(&footer[8..16], b"SERAPHSG");
     }
 
+    // Defect caught: a record of two certificates whose length, count or
+    // chain order differs from the specification's, so another verifier
+    // would read its certificates at other offsets.
+    #[test]
+    fn a_three_key_chain_lies_in_chain_order()
+    {
+        let bytes = object(&[record(b"kernel", chain())]);
+        let record_len = 3397 + 105 + LEN_V3 + LEN_V2;
+        let r = &bytes[BODY.len()..];
+        assert_eq!(&r[0..4], &u32::try_from(record_len).unwrap().to_le_bytes());
+        assert_eq!(r[5], 2, "cert_count");
+        assert_eq!(&r[129..129 + LEN_V3], &chain()[..LEN_V3]);
+        assert_eq!(&r[129 + LEN_V3 + 16..129 + LEN_V3 + 2000], &SUBJECT[..]);
+        assert_eq!(&r[record_len - SIGNATURE_LEN..record_len], &SIGNATURE[..]);
+        let signed = split(&bytes).unwrap();
+        let parsed = signed.records().next().unwrap();
+        let links: Vec<_> = parsed.certificates.iter().collect();
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0].body.subject_key, &INTERMEDIATE);
+        assert!(links[0].body.usage.certify);
+        assert_eq!(
+            parsed.certificates.signing().unwrap().body.subject_key,
+            &SUBJECT
+        );
+        assert_eq!(parsed.certificates.as_bytes(), chain());
+    }
+
     #[test]
     fn round_trips()
     {
@@ -536,7 +736,15 @@ mod tests
         let specs: Vec<RecordSpec<'_>> = names
             .iter()
             .enumerate()
-            .map(|(i, name)| record(name, (i % 2 == 1).then(certificate)))
+            .map(|(i, name)| {
+                let certificates: &[u8] = match i % 3
+                {
+                    0 => &[],
+                    1 => certificate(),
+                    _ => chain(),
+                };
+                record(name, certificates)
+            })
             .collect();
         for count in 1..=specs.len()
         {
@@ -561,7 +769,7 @@ mod tests
     #[test]
     fn refuses_each_malformed_footer_field()
     {
-        let good = object(&[record(b"kernel", None)]);
+        let good = object(&[record(b"kernel", &[])]);
         let end = good.len();
         let refuse = |edit: &dyn Fn(&mut Vec<u8>), error| {
             let mut bytes = good.clone();
@@ -611,7 +819,7 @@ mod tests
     fn refuses_unused_bytes_of_the_block()
     {
         // Two records whose footer claims one: the second is unused.
-        let mut bytes = object(&[record(b"kernel", None), record(b"init", None)]);
+        let mut bytes = object(&[record(b"kernel", &[]), record(b"init", &[])]);
         let end = bytes.len();
         bytes[end - 12] = 1;
         assert_eq!(split(&bytes), Err(ParseError::RecordBlock));
@@ -620,7 +828,7 @@ mod tests
     #[test]
     fn refuses_each_malformed_record_field()
     {
-        let good = object(&[record(b"kernel", Some(certificate()))]);
+        let good = object(&[record(b"kernel", certificate())]);
         let at = BODY.len();
         let cert_at = at + 129;
         let refuse = |edit: &dyn Fn(&mut Vec<u8>), error| {
@@ -628,14 +836,26 @@ mod tests
             edit(&mut bytes);
             assert_eq!(split(&bytes), Err(error));
         };
-        refuse(&|b| b[at] ^= 1, ParseError::RecordLength);
-        refuse(&|b| b[at + 3] = 0x80, ParseError::RecordLength);
+        // record_len one short and one past the record: the signature does
+        // not end it, and a record past the block.
+        refuse(&|b| b[at] -= 1, ParseError::RecordLength);
+        refuse(&|b| b[at] += 1, ParseError::RecordBlock);
+        refuse(&|b| b[at + 3] = 0x80, ParseError::RecordBlock);
+        // A record_len shorter than the header.
+        refuse(
+            &|b| b[at..at + 4].copy_from_slice(&3u32.to_le_bytes()),
+            ParseError::RecordLength,
+        );
         refuse(&|b| b[at + 4] = 0, ParseError::Algorithm);
         // Algorithm 1, Ed25519 alone, is retired.
         refuse(&|b| b[at + 4] = 1, ParseError::Algorithm);
         refuse(&|b| b[at + 4] = 3, ParseError::Algorithm);
-        refuse(&|b| b[at + 5] = 2, ParseError::CertificateCount);
+        refuse(&|b| b[at + 5] = 3, ParseError::CertificateCount);
+        // No certificate counted: the certificate's bytes follow the
+        // signature.
         refuse(&|b| b[at + 5] = 0, ParseError::RecordLength);
+        // Two counted: the second's tag is the signature's first bytes.
+        refuse(&|b| b[at + 5] = 2, ParseError::CertificateDomain);
         // attrs_len one more, record_len to match: the record overruns the
         // block by a byte.
         refuse(
@@ -649,10 +869,9 @@ mod tests
         refuse(&|b| b[at + 24 + 28] = 9, ParseError::Roles);
         refuse(&|b| b[at + 24 + 98] = 9, ParseError::Arch);
         refuse(&|b| b[cert_at] = 0, ParseError::CertificateDomain);
-        refuse(
-            &|b| b[cert_at + 2027] = 0x80,
-            ParseError::CertificateCertify,
-        );
+        // A version-3 tag on a version-2 certificate's bytes: the record's
+        // length no longer holds it.
+        refuse(&|b| b[cert_at + 13] = b'3', ParseError::RecordLength);
         refuse(&|b| b[cert_at + 2024] = 1, ParseError::CertificateUsage);
         refuse(
             &|b| {
@@ -663,11 +882,36 @@ mod tests
         );
     }
 
+    // Defect caught: a chain whose `CERTIFY` bits are out of place taken,
+    // so a key that may certify signs an object, or a key that may not
+    // certifies the signing key.
+    #[test]
+    fn refuses_certify_out_of_its_place()
+    {
+        let single = object(&[record(b"kernel", certificate())]);
+        let mut certifying = single.clone();
+        certifying[BODY.len() + 129 + 2027] |= 0x80;
+        assert_eq!(split(&certifying), Err(ParseError::CertificateCertify));
+        let pair = object(&[record(b"kernel", chain())]);
+        let first = BODY.len() + 129;
+        let second = first + LEN_V3;
+        for edit in [first + 2027, second + 2027]
+        {
+            let mut bytes = pair.clone();
+            bytes[edit] ^= 0x80;
+            assert_eq!(
+                split(&bytes),
+                Err(ParseError::CertificateCertify),
+                "byte {edit}"
+            );
+        }
+    }
+
     #[test]
     fn refuses_a_nested_trailer()
     {
-        let inner = object(&[record(b"init", None)]);
-        let records = [record(b"init", None)];
+        let inner = object(&[record(b"init", &[])]);
+        let records = [record(b"init", &[])];
         let len = trailer_len(&records).unwrap();
         let mut out = vec![0u8; len];
         assert_eq!(
@@ -682,24 +926,32 @@ mod tests
     #[test]
     fn encoder_refuses_what_the_parser_refuses()
     {
-        let one = [record(b"kernel", None)];
+        let one = [record(b"kernel", &[])];
         assert_eq!(trailer_len(&[]), Err(EncodeError::RecordCount));
         assert_eq!(trailer_len(&[one[0]; 9]), Err(EncodeError::RecordCount));
         assert_eq!(
-            trailer_len(&[record(b"", None)]),
+            trailer_len(&[record(b"", &[])]),
             Err(EncodeError::EmptyName)
         );
-        // A certificate whose usage has CERTIFY, which no encoder of a
-        // certificate writes.
-        let mut certify = Box::new(*certificate());
-        certify[2027] |= 0x80;
-        let with_certify = [record(b"kernel", Some(&*certify))];
-        let mut out = vec![0u8; trailer_len(&with_certify).unwrap()];
-        assert_eq!(
-            encode_trailer(BODY, &with_certify, &mut out),
-            Err(EncodeError::Certificate)
-        );
+        // A signing key's certificate holding CERTIFY, three certificates,
+        // a certificate cut short, bytes past the certificates, and a chain
+        // whose intermediate lacks CERTIFY.
+        let certify = encode(cert::Version::V2, &SUBJECT, CERTIFIES);
+        let three = [chain(), certificate()].concat();
+        let short = &certificate()[..LEN_V2 - 1];
+        let trailing = [certificate(), &[0u8][..]].concat();
+        let flat = [certificate(), certificate()].concat();
+        for certificates in [&certify[..], &three, short, &trailing, &flat]
+        {
+            let records = [record(b"kernel", certificates)];
+            let mut out = vec![0u8; trailer_len(&records).unwrap()];
+            assert_eq!(
+                encode_trailer(BODY, &records, &mut out),
+                Err(EncodeError::Certificate)
+            );
+        }
         let len = trailer_len(&one).unwrap();
+        let mut out = vec![0u8; len];
         assert_eq!(
             encode_trailer(BODY, &one, &mut out[..len - 1]),
             Err(EncodeError::BufferTooSmall)
@@ -719,16 +971,16 @@ mod tests
 /// footer; the record-cut proof runs the step's cut on any block, so the rest
 /// it hands the next step is the block after the record, wherever the record
 /// ends; the record-decode proofs run its decode on any fields of each
-/// certificate length; and the close proof checks what the walk leaves. The
-/// attributes and the certificate the decode reads are proven on any input by
-/// the proofs of `attrs.rs` and `cert.rs`. What lies outside the proofs is
-/// the loop that drives the steps, `count` times in [`split`] and one step
-/// a call in [`Records::next`]; the fuzz target `objsig`, the replay of the
-/// checked-in inputs and the unit tests check it.
+/// certificate count and length; and the close proof checks what the walk
+/// leaves. The attributes and the certificates the decode reads are proven on
+/// any input by the proofs of `attrs.rs` and `cert.rs`. What lies outside
+/// the proofs is the loop that drives the steps, `count` times in [`split`]
+/// and one step a call in [`Records::next`]; the fuzz target `objsig`, the
+/// replay of the checked-in inputs and the unit tests check it.
 #[cfg(kani)]
 mod proofs
 {
-    use super::RecordParts;
+    use super::{MAX_CERTIFICATES, RecordParts};
     use crate::{cert, property};
 
     /// Every object of at most 40 bytes holds the footer's contract: shorter
@@ -747,28 +999,35 @@ mod proofs
         let _ = property::footer_holds(&bytes[..len]);
     }
 
-    /// Every block of at most 8,908 bytes is cut into the fields of the
-    /// record at its start, or refused as the record's header and length
-    /// judge it: 8,908 bytes hold a record with a certificate whose
-    /// attributes are 100 bytes (the fixed part and a one-byte name), and one
-    /// byte after it, so each refusal, a record with and without a
-    /// certificate, a record overrunning the block and one leaving bytes
-    /// after it are reached. No loop: the fields are cut by length.
+    /// Every block of at most 14,446 bytes is cut into the fields of the
+    /// record at its start, or refused as the record's header, length and
+    /// certificates' tags judge it: 14,446 bytes hold a record of two
+    /// version-3 certificates whose attributes are 100 bytes (the fixed part
+    /// and a one-byte name), and one byte after it, so each refusal, a record
+    /// of no, one and two certificates of either version, a record
+    /// overrunning the block and one leaving bytes after it are reached.
+    /// Loops: the cut of at most two certificates, and in each the compares
+    /// of its 16-byte tag with the two versions' tags.
     #[kani::proof]
+    #[kani::unwind(17)]
     fn every_block_cuts_into_its_record_fields()
     {
-        let bytes: [u8; 8908] = kani::any();
+        let bytes: [u8; 14_446] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= bytes.len());
         let _ = property::parts_holds(&bytes[..len]);
     }
 
-    /// A record's fields of any signer, any signature, any `certificate`, and
-    /// attributes of any of at most 103 bytes (the fixed part, a name of up
-    /// to 3 and one more: every refusal of `Attributes::parse` but the one of
-    /// a length past 65,535, a compare the unit tests check at the bound),
-    /// decode into the record of their decodes, or the first refusal.
-    fn record_decodes_its_fields<const N: usize>(certificate: &[u8])
+    /// A record's fields of any signer, any signature, the certificates of
+    /// `certificates` (empty past the record's count) back to back as its
+    /// chain, and attributes of any of at most 103 bytes (the fixed part, a
+    /// name of up to 3 and one more: every refusal of `Attributes::parse` but
+    /// the one of a length past 65,535, a compare the unit tests check at the
+    /// bound), decode into the record of their decodes, or the first refusal.
+    fn record_decodes_its_fields<const N: usize>(
+        chain: &[u8],
+        certificates: [&[u8]; MAX_CERTIFICATES],
+    )
     {
         let signed: [u8; N] = kani::any();
         let len: usize = kani::any();
@@ -777,7 +1036,8 @@ mod proofs
         let parts = RecordParts {
             signer_key_id: kani::any(),
             signed: &signed[..len],
-            certificate,
+            chain,
+            certificates,
             signature: &signature,
         };
         let _ = property::record_of_holds(parts);
@@ -788,16 +1048,41 @@ mod proofs
     #[kani::unwind(65)]
     fn a_record_without_a_certificate_decodes_its_fields()
     {
-        record_decodes_its_fields::<103>(&[]);
+        record_decodes_its_fields::<103>(&[], [&[], &[]]);
     }
 
-    /// [`record_decodes_its_fields`] for a record with any certificate.
+    /// [`record_decodes_its_fields`] for a record of one certificate of any
+    /// bytes of version 2's length, which [`super::record_parts`] cuts for a
+    /// version-2 tag.
     #[kani::proof]
     #[kani::unwind(65)]
-    fn a_record_with_a_certificate_decodes_its_fields()
+    fn a_record_with_a_version_2_length_certificate_decodes_its_fields()
     {
-        let certificate: [u8; cert::LEN] = kani::any();
-        record_decodes_its_fields::<103>(&certificate);
+        let certificate: [u8; cert::LEN_V2] = kani::any();
+        record_decodes_its_fields::<103>(&certificate, [&certificate, &[]]);
+    }
+
+    /// [`record_decodes_its_fields`] for a record of one certificate of any
+    /// bytes of version 3's length, prefix field included.
+    #[kani::proof]
+    #[kani::unwind(67)]
+    fn a_record_with_a_version_3_length_certificate_decodes_its_fields()
+    {
+        let certificate: [u8; cert::LEN_V3] = kani::any();
+        record_decodes_its_fields::<103>(&certificate, [&certificate, &[]]);
+    }
+
+    /// [`record_decodes_its_fields`] for a record of two certificates of any
+    /// bytes, each of version 2's length: the chain's `CERTIFY` rule judges
+    /// the pair whatever their versions, which the proofs of one certificate
+    /// of each length decode.
+    #[kani::proof]
+    #[kani::unwind(65)]
+    fn a_record_with_two_certificates_decodes_its_fields()
+    {
+        let chain: [u8; 2 * cert::LEN_V2] = kani::any();
+        let (first, second) = chain.split_at(cert::LEN_V2);
+        record_decodes_its_fields::<103>(&chain, [first, second]);
     }
 
     /// [`record_decodes_its_fields`] for a certificate of neither length,
@@ -807,7 +1092,7 @@ mod proofs
     fn a_certificate_of_another_length_is_refused()
     {
         let certificate: [u8; 1] = kani::any();
-        record_decodes_its_fields::<103>(&certificate);
+        record_decodes_its_fields::<103>(&certificate, [&certificate, &[]]);
     }
 
     /// Every body of at most 9 bytes and every rest of at most one holds the

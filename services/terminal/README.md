@@ -170,7 +170,7 @@ leader output appear on the serial stream. It runs as a boot in the `usertest` c
 
 ## Summarized By
 
-[Console Model](../../docs/console-model.md),
+[Architecture Overview](../../docs/architecture.md), [Console Model](../../docs/console-model.md),
 [Session Supervision](../../docs/session-supervision.md), [Testing](../../docs/testing.md),
 [programs/fb-charset/README.md](../../programs/fb-charset/README.md),
 [programs/shell/README.md](../../programs/shell/README.md),

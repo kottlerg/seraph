@@ -491,7 +491,8 @@ cargo xtask run --test-devices
 
 `mkdisk --svctest` and `mkdisk --ubench` (the two conflict) stage a services-layer image: they
 remove from `/system/config/svcmgr/services/` every recipe that names a file of the programs layer
-(the autostarted `terminal` and the default sessiond among them) and stage sessiond's test recipe
+(the default sessiond among them), and the autostarted terminal's `terminal.svc` by name, and stage
+sessiond's test recipe
 (`tests/sessiond.svc`), whose session leader is the fixture
 `/system/tests/fixtures/programs/leader`, over the default one. The pack then writes a
 services-layer image, which holds no file of the programs layer (`/programs/`,

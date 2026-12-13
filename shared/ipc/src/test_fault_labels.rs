@@ -8,7 +8,7 @@
 //!
 //! devmgr binds the fixture to QEMU's `pci-testdev` functions (PCI `1b36:0005`)
 //! only through [`devmgr_labels::BIND_DRIVERS`](crate::devmgr_labels::BIND_DRIVERS), since it is installed outside
-//! `/services/drivers/`. Each instance takes its role from the resource list
+//! `/system/services/drivers/`. Each instance takes its role from the resource list
 //! devmgr delivers it: a function with no BAR 2 serves; one whose BAR 2 is
 //! [`HANG_BAR_BYTES`] long holds [`HOLD_BYTES`] and never reports ready; one
 //! whose BAR 2 is [`ORPHAN_BAR_BYTES`] long holds [`HOLD_BYTES`] and fails its

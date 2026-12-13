@@ -13,7 +13,7 @@
 //! - a `CHECKPOINT` of the child before it quiesces is refused
 //!   `NOT_QUIESCED`, one without an account `INVALID_ARGUMENT`, and one on
 //!   svctest's own procmgr cap, which is no process handle, `UNAUTHORIZED`;
-//!   a `QUIESCE` on the child's process handle is refused `INVALID_BADGE`;
+//!   a `QUIESCE` on the child's process handle is refused `UNAUTHORIZED`;
 //! - the child's quiesce with a `std::fs::File` open is refused
 //!   `ResourceBusy`, and once the file is closed the fs release handler, the
 //!   runtime's own thread, does not refuse it;
@@ -121,7 +121,7 @@ fn child_main() -> !
         {
             (Some("file"), None) =>
             {
-                let file = std::fs::File::open("/tests/svctest");
+                let file = std::fs::File::open("/system/tests/svctest");
                 let result = quiesce(Duration::from_millis(50));
                 drop(file);
                 println!("{}", outcome(result));
@@ -131,10 +131,10 @@ fn child_main() -> !
                 // A File dropped past its thread's call deadline sends no
                 // FS_CLOSE and keeps its open cap, which still counts as an
                 // open File until the next File::open sends the close.
-                let file = std::fs::File::open("/tests/svctest");
+                let file = std::fs::File::open("/system/tests/svctest");
                 with_call_deadline(Instant::now(), || drop(file));
                 println!("{}", outcome(quiesce(Duration::from_millis(50))));
-                drop(std::fs::File::open("/tests/svctest"));
+                drop(std::fs::File::open("/system/tests/svctest"));
                 println!("{}", outcome(quiesce(Duration::from_millis(50))));
             }
             (Some("quiesce"), Some(ms)) =>
@@ -193,7 +193,7 @@ impl Quiescer
 {
     pub(super) fn spawn() -> Self
     {
-        let mut child = Command::new("/tests/svctest")
+        let mut child = Command::new("/system/tests/svctest")
             .arg(CHILD_ROLE)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -391,7 +391,7 @@ fn refusals(handle: u64)
     let quiesce = IpcMessage::builder(procmgr_labels::QUIESCE).build();
     assert_eq!(
         call(handle, &quiesce, "QUIESCE").label,
-        procmgr_errors::INVALID_BADGE,
+        procmgr_errors::UNAUTHORIZED,
         "{PHASE}: a QUIESCE on a process handle"
     );
 }
@@ -437,7 +437,7 @@ fn check_section(object: &Attached)
 /// A pinned child's `QUIESCE` is refused `NOT_RESTORABLE`.
 fn pinned()
 {
-    let mut child = Command::new("/tests/svctest")
+    let mut child = Command::new("/system/tests/svctest")
         .arg(PINNED_ROLE)
         .pinned(true)
         .stdout(Stdio::piped())

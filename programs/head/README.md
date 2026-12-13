@@ -34,7 +34,7 @@ It does not take the POSIX options `-c`, nor the `+count` form of `-n`.
 
 ## Tester
 
-The `head-tester` crate, `programs/head/tester`, installs at `/tests/programs/head`, per the
+The `head-tester` crate, `programs/head/tester`, installs at `/system/tests/programs/head`, per the
 [per-program tester protocol](../../docs/testing.md#per-program-tester-protocol). It writes its
 fixtures in a directory of its own, runs `/programs/head` there, and checks:
 

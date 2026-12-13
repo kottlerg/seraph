@@ -776,7 +776,11 @@ procmgr reaps once both its threads have exited after init's
 procmgr, svcmgr, devmgr, and vfsd, which hold un-badged sources on other servers'
 endpoints for the system's lifetime to mint per-client badges: devmgr on the
 driver service endpoints it creates, from which it mints the verb-bit query caps,
-and vfsd on the fs-driver endpoint it keeps for each terminal mount until its unmount. Every other
+and vfsd on the fs-driver endpoint it keeps for each terminal mount until its unmount.
+sessiond and vfsd are trusted minters of per-session endpoints (§ Per-session endpoint
+pattern; design intent, not yet implemented): sessiond holds the original of each
+server session's declared endpoints and of each session's vfsd and logd endpoints for the
+session's life, and vfsd the original of each fs driver's endpoint for a session. Every other
 client receives a badged cap whose badge value is chosen by the trusted minter —
 the client cannot subsequently re-badgeize it because of the set-once rule above.
 
@@ -799,21 +803,9 @@ authority cap. The server's dispatcher checks
 replies `UNAUTHORIZED` otherwise. The verb-bits in use are bits 58 through 63
 (`ipc::VERB_BIT_MASK`). On an endpoint that gates labels this way, a
 minter that hands out badges carrying other information keeps them clear:
-procmgr's random per-process badge, stamped on every SEND procmgr mints
-for a child (its procmgr, registry, and log SENDs) and on its process
-handle, is redrawn until none of them is set; the handle alone also
-carries a verb-bit procmgr sets itself,
-`procmgr_labels::PROCESS_HANDLE_TAG`, which tells it from the child's own
-procmgr SEND ([procmgr IPC Interface](../services/procmgr/docs/ipc-interface.md)
-§ Messages). memmgr does the same on its endpoint: its per-process badges keep
-bits 58 to 62 clear, bit 63 marking a phys-class process, its node
-handles carry `memmgr_labels::NODE_HANDLE_TAG` (bit 62), which selects the
-labels that act on a budget node, and a charge-only node handle also
-`memmgr_labels::NODE_CHARGE_ONLY` (bit 59), which narrows them to
-`NODE_QUERY_USAGE` and `NODE_CHARGE_HANDLE` ([memmgr IPC
-Interface](../services/memmgr/docs/ipc-interface.md) § Node Handles), and its
-object handles `memmgr_labels::OBJECT_HANDLE_TAG` (bit 60), which selects the
-label that releases a memory object (§ Object Handles there). An
+procmgr's random per-process badge, stamped on the child's svcmgr registry and
+log SENDs, is a kind 0 badge with no rights over 48 bits of identity (§ Kind and
+rights pattern), so it sets none of them. An
 un-badged SEND on such an endpoint stays with the server and its trusted
 minters, since its holder could badge it with any verb-bit. svcmgr's `QUERY_ENDPOINT` answers every
 process, so a queryable verb-bit cap would be ambient: a verb-bit cap
@@ -824,15 +816,22 @@ external publisher MUST NOT publish a verb-bit cap there
 ([services/svcmgr/docs/ipc-interface.md](../services/svcmgr/docs/ipc-interface.md)
 § Label 3 and § Label 4).
 
-§ Kind and rights pattern below is to replace this pattern (design intent; not
-yet implemented).
+§ Kind and rights pattern below replaces this pattern. procmgr's main and crash
+endpoints and memmgr's endpoint gate their labels on it; on every other endpoint
+this section's pattern still holds, and the move to the kind and rights pattern
+is design intent; not yet implemented.
 
 ### Kind and rights pattern
 
-Implementation status: design intent; not yet implemented. The badge type
-`ipc::badge::Badge` and its build-time check of the table below exist; no
-endpoint mints or decodes its badges through them yet, and every endpoint this
-section names gates its labels as § Verb-bit authority pattern says.
+Implementation status: implemented for procmgr's main endpoint, procmgr's crash
+endpoint and memmgr, which mint and decode their badges through the badge type
+`ipc::badge::Badge`
+([procmgr IPC Interface](../services/procmgr/docs/ipc-interface.md) § Messages;
+[memmgr IPC Interface](../services/memmgr/docs/ipc-interface.md) § Badge
+Discipline). procmgr's launcher, job-control, view-installer, session-creator
+and job-root kinds are design intent; not yet implemented. Every other endpoint
+this section names is design intent; not yet implemented: it gates its labels
+as § Verb-bit authority pattern says.
 
 Every endpoint that gates labels on its callers' badges reads a badge as three
 fields:
@@ -872,7 +871,7 @@ number of rights it defines:
 
 | Endpoint | Kinds (rights) | Kinds | Most rights |
 |---|---|---|---|
-| procmgr main | client (2: death event queue, debug); process handle (0); release token (0); launcher (11); job control (4); view installer (0); session creator (4) | 7 | 11 |
+| procmgr main | client (2: death event queue, debug); process handle (0); release token (0); launcher (11); job control (4); view installer (0); session creator (4); job root (2: list jobs, destroy a job) | 8 | 11 |
 | procmgr crash endpoint | process binding (0); thread crash binding (0); debugger binding (0) | 3 | 0 |
 | memmgr | client (2: phys class, swap); node handle (8: its 7 node labels and registering a process under the node, a charge-only handle holding a subset); object handle (0) | 3 | 8 |
 | svcmgr | client (2: publish, handover); stop (0) | 2 | 2 |
@@ -885,14 +884,15 @@ number of rights it defines:
 | pwrmgr, acpid, crashd, framebuffer, input, rtc, hwrng | client (1) | 1 | 1 |
 | serial | client (2: write, read) | 1 | 2 |
 
-The widths hold the largest of each with room: 7 kinds of 16, and 11 rights of
+The widths hold the largest of each with room: 8 kinds of 16, and 11 rights of
 12. A badge whose meaning its endpoint fixes is a kind 0 badge with a reserved
 nonzero identity: logd's identities 1 to 4, vfsd's `DENY_BADGE` and svcmgr's
 `PUBLISHED_SEND_BADGE`; virtio-blk's sweeper holds a region badge of a reserved
-region identity. procmgr's hold-release authority becomes the release token
-kind. A name a provider publishes through svcmgr's `provides` selects a kind on
-the provider's endpoint and needs no row of its own. `ENDPOINT_KINDS` in
-`shared/ipc/src/badge.rs` holds a row per row of this table, and a build-time
+region identity. procmgr's hold-release authority is the release token kind. A
+name a provider publishes through svcmgr's `provides` selects a kind on the
+provider's endpoint and needs no row of its own. `ENDPOINT_KINDS` in
+`shared/ipc/src/badge.rs` holds a row per row of this table, built from an
+endpoint's own kind and rights constants where it defines them, and a build-time
 assertion checks that each defines kind 0 and no kind twice; every kind and
 right already fits its field by construction.
 
@@ -981,6 +981,41 @@ intermediate holder therefore cannot take a lineage out of its ancestors' reach,
 by exiting. While a CSpace is being torn down, no IPC transfer moves a capability into or out of
 it (see [capability-internals.md](../core/kernel/docs/capability-internals.md#teardown-drain)
 § Teardown Drain).
+
+### Per-session endpoint pattern
+
+Implementation status: design intent; not yet implemented. sessiond's endpoints for vfsd, logd and
+server sessions are built by [#2138](https://github.com/kottlerg/seraph/issues/2138),
+[#2159](https://github.com/kottlerg/seraph/issues/2159) and
+[#2137](https://github.com/kottlerg/seraph/issues/2137), and vfsd's for the fs drivers by
+[#2139](https://github.com/kottlerg/seraph/issues/2139).
+
+A per-session service capability is one a server mints for one session on an endpoint made for that
+session alone, so that one revoke at the session's end withdraws every capability minted for it,
+wherever the capability went:
+
+- The endpoint's creator, a trusted minter of the server (§ Server-side rule for authority-bearing
+  endpoints), creates the endpoint when the session starts or when the session first needs the
+  server, keeps its original, and hands the server the receive side, with a charge-only handle to a
+  budget node of the session for the server's records of it.
+- The server mints every capability it issues for the session from that endpoint, and receives on
+  its sessions' endpoints through wait sets.
+- At the session's end the creator revokes the original, which reaches every capability derived
+  from it in every CSpace (§ Revocation), and tells the server, which frees its records of the
+  session. No revoke waits on the server.
+- A restarted server whose session capabilities name nothing its restart loses is handed its live
+  sessions' receive sides again, and the capabilities clients hold outlive the restart: a server
+  session that keeps its records (the default), and logd, whose log capabilities name only their
+  session's record, which the creator hands the new instance with the receive side. A server whose
+  state its restart loses (a filesystem driver) is restarted revoke and re-resolve: the creator
+  revokes the original, so every capability minted for the session fails closed, and makes a fresh
+  endpoint for the new instance ([storage.md](storage.md) § Failure and Revocation Invariants).
+
+sessiond is the creator for the session's vfsd and logd endpoints and for the endpoints a server
+session declares, and vfsd for each fs driver a session's walks reach
+([session-supervision.md](session-supervision.md) § Per-session endpoints).
+[namespace-model.md](namespace-model.md) § Revocation makes the pattern a MUST for every system
+namespace server.
 
 ---
 

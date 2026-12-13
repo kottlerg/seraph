@@ -89,10 +89,10 @@ pub fn exit_code_phase(_: &Caps)
     use std::process::Command;
 
     // Non-zero voluntary exit: success() is false and code() carries the value.
-    let mut child = Command::new("/tests/svctest")
+    let mut child = Command::new("/system/tests/svctest")
         .arg("exit-code-nonzero")
         .spawn()
-        .expect("spawn /tests/svctest exit-code-nonzero failed");
+        .expect("spawn /system/tests/svctest exit-code-nonzero failed");
     let id = child.process_handle();
     let status = child.wait().expect("exit-code-nonzero wait failed");
     std::os::seraph::log!("exit-code-nonzero exited: {status}");
@@ -113,10 +113,10 @@ pub fn exit_code_phase(_: &Caps)
     drop(child);
 
     // Clean voluntary exit: success() is true, code() is 0.
-    let zero = Command::new("/tests/svctest")
+    let zero = Command::new("/system/tests/svctest")
         .arg("exit-code-zero")
         .status()
-        .expect("spawn /tests/svctest exit-code-zero failed");
+        .expect("spawn /system/tests/svctest exit-code-zero failed");
     assert!(zero.success(), "exit(0) child must report success: {zero}");
     assert_eq!(zero.code(), Some(0), "exit(0) code mismatch: {zero:?}");
 }
@@ -131,10 +131,10 @@ pub fn exit_code_thread_phase(_: &Caps)
 {
     use std::process::Command;
 
-    let mut child = Command::new("/tests/svctest")
+    let mut child = Command::new("/system/tests/svctest")
         .arg("exit-code-thread")
         .spawn()
-        .expect("spawn /tests/svctest exit-code-thread failed");
+        .expect("spawn /system/tests/svctest exit-code-thread failed");
     let id = child.process_handle();
     let status = child.wait().expect("exit-code-thread wait failed");
     std::os::seraph::log!("exit-code-thread exited: {status}");
@@ -162,11 +162,11 @@ pub fn exit_code_thread_race_phase(_: &Caps)
 
     for (what, stdout) in [("inherited", Stdio::inherit()), ("piped", Stdio::piped())]
     {
-        let mut child = Command::new("/tests/svctest")
+        let mut child = Command::new("/system/tests/svctest")
             .arg("exit-code-thread-race")
             .stdout(stdout)
             .spawn()
-            .expect("spawn /tests/svctest exit-code-thread-race failed");
+            .expect("spawn /system/tests/svctest exit-code-thread-race failed");
         let id = child.process_handle();
         let status = child.wait().expect("exit-code-thread-race wait failed");
         std::os::seraph::log!("exit-code-thread-race ({what} stdout) exited: {status}");

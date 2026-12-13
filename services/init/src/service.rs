@@ -179,7 +179,7 @@ fn derive_badged_creator(bootstrap_ep: u64) -> Option<(u64, u64)>
 /// child's `current_dir_cap` is non-zero from the first instruction.
 ///
 /// Per-service subtree attenuation lives in svcmgr (parsed from each
-/// `/config/svcmgr/services/<name>.svc`'s `namespace =` line); init
+/// `/system/config/svcmgr/services/<name>.svc`'s `namespace =` line); init
 /// hands its sole namespace consumer — svcmgr — the universal root.
 ///
 /// On any failure the partial child is destroyed (`DESTROY_PROCESS`
@@ -1323,9 +1323,9 @@ pub fn create_vfsd_with_caps(
 
 /// Where svcmgr is installed: the path init walks to start it, and the name
 /// its signed object is verified under.
-const SVCMGR_PATH: &[u8] = b"/services/svcmgr";
+const SVCMGR_PATH: &[u8] = b"/system/services/svcmgr";
 
-/// Create svcmgr from `/services/svcmgr` via `CREATE_FROM_FILE` and install
+/// Create svcmgr from `/system/services/svcmgr` via `CREATE_FROM_FILE` and install
 /// init's seed system-root cap on the child via `CONFIGURE_NAMESPACE`.
 ///
 /// Returns svcmgr's process handle and the [`BootChild`] its endowment is
@@ -1432,9 +1432,9 @@ pub fn create_svcmgr_from_file(
     };
 
     // svcmgr is the supervisor and holds the universal root: it
-    // reads `/config/svcmgr/services/*.svc` at handover,
+    // reads `/system/config/svcmgr/services/*.svc` at handover,
     // walks the recipe's `binary` path (typically
-    // `/services/<name>` or `/programs/<name>`) for first-launch of
+    // `/system/services/<name>` or `/programs/<name>`) for first-launch of
     // defined-but-unregistered services, and applies per-service
     // namespace attenuation from each `.svc` recipe when configuring
     // the child. svcmgr therefore holds the universal root.
@@ -1542,6 +1542,17 @@ fn derive_or_absent(source: u64, rights: u64) -> u64
     syscall::cap_derive(source, rights).unwrap_or(0)
 }
 
+/// memmgr's swap authority's badge: a client badge carrying
+/// [`ipc::memmgr_labels::SWAP_AUTHORITY`] over identity 0, which names no
+/// process record. Badged, so neither svcmgr nor a recipe seeding the cap can
+/// re-badge it into a process or node-handle badge.
+const MEMMGR_SWAP_BADGE: u64 = ipc::badge::Badge::with_identity_bits(
+    ipc::badge::Kind::CLIENT,
+    ipc::memmgr_labels::SWAP_AUTHORITY,
+    0,
+)
+.raw();
+
 /// Start svcmgr, then serve the handover endowment over the bootstrap
 /// protocol.
 ///
@@ -1558,8 +1569,8 @@ fn derive_or_absent(source: u64, rights: u64) -> u64
 /// (`vfsd.mount`), `DENY_BADGE`-badged (`vfsd.deny`), and
 /// `SWAP_AUTHORITY`-badged (`vfsd.swap`), and an `EntropyControl` copy
 /// carrying `Contribute`, which svcmgr keeps as a source and never
-/// publishes, and a `SWAP_AUTHORITY`-badged `SEND|GRANT` on memmgr's
-/// endpoint, which svcmgr publishes seed-only as `memmgr.swap`, and a
+/// publishes, and a `SEND|GRANT` on memmgr's endpoint badged
+/// [`MEMMGR_SWAP_BADGE`], which svcmgr publishes seed-only as `memmgr.swap`, and a
 /// `PmuControl` copy carrying `Configure`, which svcmgr keeps as a source
 /// while a recipe holds `pmu_authority` and never publishes. An absent source
 /// cap is left off its round and its presence bit clear (the
@@ -1650,10 +1661,8 @@ fn endow_svcmgr(
     let vfsd_mount = vfsd_send(ipc::vfsd_labels::MOUNT_AUTHORITY);
     let vfsd_deny = vfsd_send(ipc::vfsd_labels::DENY_BADGE);
     let vfsd_swap = vfsd_send(ipc::vfsd_labels::SWAP_AUTHORITY);
-    // memmgr's swap authority: a SEND badged SWAP_AUTHORITY alone, with
-    // GRANT, since each swap label but SWAP_DONE moves a cap to memmgr.
-    // Badged, so neither svcmgr nor a recipe seeding it can re-badge it into
-    // a process or node-handle badge.
+    // memmgr's swap authority (`MEMMGR_SWAP_BADGE`), with GRANT, since each
+    // swap label but SWAP_DONE moves a cap to memmgr.
     let memmgr_swap = if endow.memmgr_service_ep == 0
     {
         0
@@ -1663,7 +1672,7 @@ fn endow_svcmgr(
         syscall::cap_derive_badge(
             endow.memmgr_service_ep,
             syscall::RIGHTS_EP_SEND_GRANT,
-            ipc::memmgr_labels::SWAP_AUTHORITY,
+            MEMMGR_SWAP_BADGE,
         )
         .unwrap_or(0)
     };
@@ -1844,8 +1853,8 @@ fn end_endowment(bootstrap_ep: u64, child: &BootChild, ipc_buf: *mut u64)
 /// endpoints + publish-role source caps + one `(name, thread_cap, observer)`
 /// round per init-bootstrapped substrate service + the reserved log-sink
 /// sources), then notification `HANDOVER_COMPLETE` so svcmgr reads
-/// `/config/svcmgr/services/` through its signed index. svcmgr owns all post-handover work from the
-/// endowment: it publishes the well-known names, installs devmgr's drivers
+/// `/system/config/svcmgr/services/` through its signed index. svcmgr owns all post-handover work
+/// from the endowment: it publishes the well-known names, installs devmgr's drivers
 /// dir, and launches + supervises the non-bootstrap services. On a normal
 /// boot the defined services are the bind-only substrate plus the
 /// svcmgr-launched services (`logd`, `timed`, `pwrmgr`, `entropyd`, ...); svcmgr's
@@ -1911,7 +1920,7 @@ pub fn phase3_svcmgr_handover(
     // round carries the reserved log-sink sources. svcmgr drains it all in `bootstrap_caps`, publishes
     // the well-known names it owns (`rootfs.root` / `svcmgr` / the `devmgr.*`
     // and `vfsd.*` names), installs devmgr's drivers dir, and reconciles
-    // `/config/svcmgr/services/` on HANDOVER_COMPLETE — launching
+    // `/system/config/svcmgr/services/` on HANDOVER_COMPLETE — launching
     // logd/timed/pwrmgr and acquiring their caps for them.
     //
     // The publish source for `rootfs.root` is the seed system-root cap

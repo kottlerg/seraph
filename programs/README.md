@@ -2,8 +2,8 @@
 
 General-purpose userspace applications and utilities, among them the command-line tools a shell user
 runs (`ls`, `cat`, `cp` and the rest, each installed as `/programs/<name>`, its tester as
-`/tests/programs/<name>`), and `usertest`, the programs-surface test orchestrator. The test fixtures
-the harnesses spawn are under [`services/fixtures/`](../services/fixtures/README.md).
+`/system/tests/programs/<name>`), and `usertest`, the programs-surface test orchestrator. The test
+fixtures the harnesses spawn are under [`services/fixtures/`](../services/fixtures/README.md).
 
 | Crate | Purpose |
 |---|---|
@@ -25,13 +25,12 @@ the harnesses spawn are under [`services/fixtures/`](../services/fixtures/README
 | [`nproc/`](nproc/README.md) | Writes the number of CPUs |
 | [`pwd/`](pwd/README.md) | Writes the working directory |
 | [`rm/`](rm/README.md) | Removes files and directories |
-| [`shell/`](shell/README.md) | Minimal interactive shell; the child of `terminal` |
+| [`shell/`](shell/README.md) | Minimal interactive shell; the leader of the [terminal](../services/terminal/README.md)'s sessions |
 | [`stat/`](stat/README.md) | Writes a path's kind and size |
 | [`tail/`](tail/README.md) | Writes the last lines of files |
-| [`terminal/`](terminal/README.md) | Terminal: relays a byte stream between hardware drivers and a child's stdio |
 | [`touch/`](touch/README.md) | Creates empty files |
 | [`uptime/`](uptime/README.md) | Writes the time since the kernel timer started |
-| [`usertest/`](usertest/README.md) | Programs-surface test orchestrator, installed as `/tests/usertest` |
+| [`usertest/`](usertest/README.md) | Programs-surface test orchestrator, installed as `/system/tests/usertest` |
 | [`wc/`](wc/README.md) | Counts the lines, words and bytes of files |
 
 ---

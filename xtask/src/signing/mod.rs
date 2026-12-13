@@ -8,7 +8,7 @@
 //!
 //! Every object is signed once, in the sysroot, under its install path and the
 //! roles it may be loaded in ([`sign_sysroot`]): the kernel, every ELF image
-//! under `services/`, `programs/` and `tests/`, the data files, the
+//! under `system/services/`, `programs/` and `system/tests/`, the data files, the
 //! configuration files with the index of each of their directories, every
 //! other file a bundle list names, and, last, the index of the bundle a pack
 //! composes. [`crate::disk::create_disk_image`] signs the sysroot as
@@ -79,15 +79,15 @@ const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
 
 /// The sysroot trees whose ELF images [`sign_sysroot`] signs, each installed
 /// on the root filesystem at its sysroot path.
-const SIGNED_TREES: &[&str] = &["services", "programs", "tests"];
+const SIGNED_TREES: &[&str] = &["system/services", "programs", "system/tests"];
 
 /// The sysroot trees whose every regular file [`sign_sysroot`] signs in the
 /// data role, each under its install path: the data files a process reads
 /// from the root filesystem as trusted input through procmgr's verified
-/// read (docs/signing.md § Which Stage Verifies What): `config/devmgr/platform`
+/// read (docs/signing.md § Which Stage Verifies What): `system/config/devmgr/platform`
 /// the platform description tables devmgr reads, and `data/svctest/signed`
 /// svctest's fixture of that read.
-const DATA_TREES: &[&str] = &["config/devmgr/platform", "data/svctest/signed"];
+const DATA_TREES: &[&str] = &["system/config/devmgr/platform", "data/svctest/signed"];
 
 /// The sysroot directories of configuration files a service reads through
 /// the directory's signed index (docs/signing.md § Configuration), each
@@ -96,8 +96,8 @@ const DATA_TREES: &[&str] = &["config/devmgr/platform", "data/svctest/signed"];
 /// signs it and every file in it in the configuration role, under its
 /// install path.
 const CONFIG_TREES: &[(&str, &str)] = &[
-    ("config/svcmgr/services", ".svc"),
-    ("config/devmgr/classes", ".class"),
+    ("system/config/svcmgr/services", ".svc"),
+    ("system/config/devmgr/classes", ".class"),
 ];
 
 /// The sysroot directories of driver images devmgr reads through the
@@ -107,7 +107,7 @@ const CONFIG_TREES: &[(&str, &str)] = &[
 /// directory's index of the driver images the kind of image the pack composes
 /// holds ([`driver_files`]), and signs it in the configuration role under
 /// `<directory>/index`; each image is signed as one of [`SIGNED_TREES`].
-const DRIVER_TREES: &[&str] = &["services/drivers", "tests/drivers"];
+const DRIVER_TREES: &[&str] = &["system/services/drivers", "system/tests/drivers"];
 
 /// The configuration files a service reads alone, through procmgr's
 /// verified read in the configuration role under the file's install path
@@ -1369,7 +1369,7 @@ pub fn write_boot_store(ctx: &BuildContext, signer: &Signer) -> Result<PathBuf>
     Ok(path)
 }
 
-/// The trust store the installed bootloader (`/boot/boot.efi`) embeds: the
+/// The trust store the installed bootloader (`/system/kernel/boot.efi`) embeds: the
 /// one a boot of a pack verifies under, since the ESP's bootloader images are
 /// its copies.
 ///
@@ -1438,7 +1438,7 @@ pub mod testing
     use crate::arch::Arch;
     use crate::context::Context as BuildContext;
 
-    /// Install the repository's bundle lists (`rootfs/config/bundle/`) in the
+    /// Install the repository's bundle lists (`rootfs/system/config/bundle/`) in the
     /// sysroot of `ctx`, as the rootfs mirror does.
     pub fn install_lists(ctx: &BuildContext)
     {
@@ -1542,11 +1542,24 @@ mod tests
                 .collect()
         };
         let small = root.join("small");
-        assert!(write_index(&signer, &small, "/services/drivers/index", &entries(10)).unwrap());
+        assert!(
+            write_index(
+                &signer,
+                &small,
+                "/system/services/drivers/index",
+                &entries(10)
+            )
+            .unwrap()
+        );
         let large = root.join("large");
-        let refused = write_index(&signer, &large, "/services/drivers/index", &entries(400))
-            .unwrap_err()
-            .to_string();
+        let refused = write_index(
+            &signer,
+            &large,
+            "/system/services/drivers/index",
+            &entries(400),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(refused.contains("READ_VERIFIED_MAX"), "{refused}");
         assert!(refused.contains("large"), "{refused}");
         assert!(!large.exists());
@@ -1564,6 +1577,17 @@ mod tests
         assert!(first.is_dir() && second.is_dir());
         std::fs::remove_dir_all(first).unwrap();
         std::fs::remove_dir_all(second).unwrap();
+    }
+
+    /// The attributes of the first signature record of `object`.
+    fn first_attrs(object: &[u8]) -> objsig::Attributes<'_>
+    {
+        objsig::split(object)
+            .unwrap()
+            .records()
+            .next()
+            .unwrap()
+            .attrs
     }
 
     /// `object` verified under `signer`'s store for a loader of `role`
@@ -1602,7 +1626,7 @@ mod tests
             }
             else
             {
-                "/services/x"
+                "/system/services/x"
             };
             let object = signer.sign(b"\x7fELF image", set(&[role]), name).unwrap();
             assert!(verifies(&signer, &object, role, name), "{role:?}");
@@ -1612,13 +1636,13 @@ mod tests
             .sign(
                 b"\x7fELF image",
                 set(&[Role::Driver, Role::BootModule]),
-                "/services/drivers/x",
+                "/system/services/drivers/x",
             )
             .unwrap();
         for role in Role::ALL
         {
             assert_eq!(
-                verifies(&signer, &both, role, "/services/drivers/x"),
+                verifies(&signer, &both, role, "/system/services/drivers/x"),
                 matches!(role, Role::Driver | Role::BootModule),
                 "{role:?}"
             );
@@ -1643,19 +1667,28 @@ mod tests
         let root = scratch("again");
         let signer = signer(&root.join("keys"), Arch::Riscv64);
         let once = signer
-            .sign(b"\x7fELF image", set(&[Role::Service]), "/services/x")
+            .sign(
+                b"\x7fELF image",
+                set(&[Role::Service]),
+                "/system/services/x",
+            )
             .unwrap();
         assert_eq!(
             signer
-                .sign(&once, set(&[Role::Service]), "/services/x")
+                .sign(&once, set(&[Role::Service]), "/system/services/x")
                 .unwrap(),
             once
         );
         let renamed = signer
-            .sign(&once, set(&[Role::BootModule]), "/services/y")
+            .sign(&once, set(&[Role::BootModule]), "/system/services/y")
             .unwrap();
         assert_eq!(objsig::split(&renamed).unwrap().body(), b"\x7fELF image");
-        assert!(verifies(&signer, &renamed, Role::BootModule, "/services/y"));
+        assert!(verifies(
+            &signer,
+            &renamed,
+            Role::BootModule,
+            "/system/services/y"
+        ));
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1669,10 +1702,10 @@ mod tests
         let signer = signer(&root.join("keys"), Arch::Riscv64);
         for name in [
             "",
-            "/services//x",
-            "/services/x/",
-            "services/x",
-            "/services/./x",
+            "/system/services//x",
+            "/system/services/x/",
+            "system/services/x",
+            "/system/services/./x",
             "x\0",
         ]
         {
@@ -1694,7 +1727,11 @@ mod tests
         let root = scratch("malformed");
         let signer = signer(&root.join("keys"), Arch::Riscv64);
         let good = signer
-            .sign(b"\x7fELF image", set(&[Role::Service]), "/services/x")
+            .sign(
+                b"\x7fELF image",
+                set(&[Role::Service]),
+                "/system/services/x",
+            )
             .unwrap();
         // The footer's version field: 8 bytes of magic end the footer, after
         // the 2-byte version; its record count lies before the version.
@@ -1704,7 +1741,7 @@ mod tests
             let mut object = good.clone();
             object[version] = earlier;
             let error = signer
-                .sign(&object, set(&[Role::Service]), "/services/x")
+                .sign(&object, set(&[Role::Service]), "/system/services/x")
                 .unwrap_err();
             let error = format!("{error:#}");
             assert!(error.contains("cargo xtask build"), "{error}");
@@ -1713,7 +1750,7 @@ mod tests
         let mut object = good;
         object[version - 2] = 0;
         let error = signer
-            .sign(&object, set(&[Role::Service]), "/services/x")
+            .sign(&object, set(&[Role::Service]), "/system/services/x")
             .unwrap_err();
         assert!(
             format!("{error:#}").contains("malformed signature trailer"),
@@ -1734,7 +1771,11 @@ mod tests
         replaced.deployer_store = Some((other.join("trust.store"), StoreMode::Replace));
         let signer = Signer::new(&replaced, &work_tree(), Arch::Riscv64, &mut counter(1)).unwrap();
         signer
-            .sign(b"\x7fELF image", set(&[Role::Service]), "/services/x")
+            .sign(
+                b"\x7fELF image",
+                set(&[Role::Service]),
+                "/system/services/x",
+            )
             .unwrap_err();
         let _ = fs::remove_dir_all(&root);
     }
@@ -1784,10 +1825,14 @@ mod tests
         )
         .unwrap();
         let trusted = ours
-            .sign(b"\x7fELF image", set(&[Role::Service]), "/services/x")
+            .sign(
+                b"\x7fELF image",
+                set(&[Role::Service]),
+                "/system/services/x",
+            )
             .unwrap();
         let untrusted = theirs
-            .sign(&trusted, set(&[Role::Service]), "/services/x")
+            .sign(&trusted, set(&[Role::Service]), "/system/services/x")
             .unwrap();
         let both = prepend_records(&trusted, &untrusted).unwrap();
         let signed = objsig::split(&both).unwrap();
@@ -1797,9 +1842,13 @@ mod tests
             .map(|record| record.signer_key_id)
             .collect();
         assert_eq!(signers, [theirs.key_id(), ours.key_id()]);
-        assert!(verifies(&ours, &both, Role::Service, "/services/x"));
+        assert!(verifies(&ours, &both, Role::Service, "/system/services/x"));
         let other = theirs
-            .sign(b"\x7fELF other", set(&[Role::Service]), "/services/x")
+            .sign(
+                b"\x7fELF other",
+                set(&[Role::Service]),
+                "/system/services/x",
+            )
             .unwrap();
         prepend_records(&trusted, &other).unwrap_err();
         let _ = fs::remove_dir_all(&root);
@@ -1826,44 +1875,48 @@ mod tests
     /// Each ELF image of the test sysroot of riscv64 under the init harness:
     /// its sysroot-relative path, its role set and its name.
     const SIGNED_IMAGES: [(&str, &[Role], &str); 11] = [
-        ("boot/kernel", &[Role::Kernel], "kernel"),
-        ("services/init", &[Role::Init], "init"),
+        ("system/kernel/kernel", &[Role::Kernel], "kernel"),
+        ("system/services/init", &[Role::Init], "init"),
         (
-            "services/devmgr",
+            "system/services/devmgr",
             &[Role::Service, Role::BootModule],
-            "/services/devmgr",
+            "/system/services/devmgr",
         ),
-        ("services/svcmgr", &[Role::Service], "/services/svcmgr"),
         (
-            "services/fs/fatfs",
+            "system/services/svcmgr",
+            &[Role::Service],
+            "/system/services/svcmgr",
+        ),
+        (
+            "system/services/fs/fatfs",
             &[Role::Service, Role::BootModule],
-            "/services/fs/fatfs",
+            "/system/services/fs/fatfs",
         ),
         (
-            "services/drivers/virtio-blk",
+            "system/services/drivers/virtio-blk",
             &[Role::Driver, Role::BootModule],
-            "/services/drivers/virtio-blk",
+            "/system/services/drivers/virtio-blk",
         ),
         (
-            "services/drivers/iommu-riscv",
+            "system/services/drivers/iommu-riscv",
             &[Role::Driver, Role::BootModule],
-            "/services/drivers/iommu-riscv",
+            "/system/services/drivers/iommu-riscv",
         ),
         ("programs/hello", &[Role::Program], "/programs/hello"),
         (
-            "tests/programs/fixture",
+            "system/tests/programs/fixture",
             &[Role::Program],
-            "/tests/programs/fixture",
+            "/system/tests/programs/fixture",
         ),
         (
-            "tests/fixtures/programs/fixture",
+            "system/tests/fixtures/programs/fixture",
             &[Role::Program],
-            "/tests/fixtures/programs/fixture",
+            "/system/tests/fixtures/programs/fixture",
         ),
         (
-            "tests/fixtures/fixture",
+            "system/tests/fixtures/fixture",
             &[Role::Service],
-            "/tests/fixtures/fixture",
+            "/system/tests/fixtures/fixture",
         ),
     ];
 
@@ -1908,17 +1961,21 @@ mod tests
     {
         let arch = Arch::Riscv64;
         let images = SIGNED_IMAGES;
-        let table = "/config/devmgr/platform/qemu-virt.platform";
-        let listed = "/config/init/log-levels.conf";
+        let table = "/system/config/devmgr/platform/qemu-virt.platform";
+        let listed = "/system/config/init/log-levels.conf";
         let data: Vec<&str> = [table, listed].into();
         // ELF files outside the signed trees, and a text file inside one.
-        let outside = ["config/x", "boot/boot.efi", "esp/EFI/seraph/kernel"];
-        let text = "services/init.conf";
+        let outside = [
+            "system/config/x",
+            "system/kernel/boot.efi",
+            "esp/EFI/seraph/kernel",
+        ];
+        let text = "system/services/init.conf";
         let mut files: Vec<(&str, &[u8])> = images
             .iter()
             .map(|(path, _, _)| (*path, b"\x7fELF image".as_slice()))
             .collect();
-        files.push(("tests/ktest", b"\x7fELF ktest"));
+        files.push(("system/tests/ktest", b"\x7fELF ktest"));
         files.extend(
             outside
                 .iter()
@@ -1944,12 +2001,7 @@ mod tests
         for (path, roles, name) in images
         {
             let object = fs::read(ctx.sysroot.join(path)).unwrap();
-            let attrs = objsig::split(&object)
-                .unwrap()
-                .records()
-                .next()
-                .unwrap()
-                .attrs;
+            let attrs = first_attrs(&object);
             assert_eq!(attrs.roles, RoleSet::of(roles), "{path}");
             assert_eq!(attrs.name, name.as_bytes(), "{path}");
             for &role in roles
@@ -1957,18 +2009,18 @@ mod tests
                 assert!(verifies(&signer, &object, role, name), "{path}");
             }
         }
-        let ktest = fs::read(ctx.sysroot.join("tests/ktest")).unwrap();
-        assert!(verifies(&signer, &ktest, Role::Service, "/tests/ktest"));
+        let ktest = fs::read(ctx.sysroot.join("system/tests/ktest")).unwrap();
+        assert!(verifies(
+            &signer,
+            &ktest,
+            Role::Service,
+            "/system/tests/ktest"
+        ));
         assert!(!verifies(&signer, &ktest, Role::Init, "init"));
         for (install, role) in [(table, Role::Data), (listed, Role::Configuration)]
         {
             let object = fs::read(ctx.sysroot.join(&install[1..])).unwrap();
-            let attrs = objsig::split(&object)
-                .unwrap()
-                .records()
-                .next()
-                .unwrap()
-                .attrs;
+            let attrs = first_attrs(&object);
             assert_eq!(attrs.roles, RoleSet::of(&[role]), "{install}");
             assert!(verifies(&signer, &object, role, install));
         }
@@ -1996,7 +2048,7 @@ mod tests
             (objects - 1, 2)
         );
         bundle_index_holds(&ctx, &signer, arch, Harness::Ktest);
-        let ktest = fs::read(ctx.sysroot.join("tests/ktest")).unwrap();
+        let ktest = fs::read(ctx.sysroot.join("system/tests/ktest")).unwrap();
         assert!(verifies(&signer, &ktest, Role::Init, "init"));
         assert_eq!(objsig::split(&ktest).unwrap().body(), b"\x7fELF ktest");
         // A file a list names that the sysroot does not install is not
@@ -2008,8 +2060,8 @@ mod tests
         );
         // An object both in an `init` slot and an entry of a list is refused.
         fs::write(
-            ctx.sysroot.join("config/bundle/ktest.list"),
-            "init /tests/ktest\n/services/init\n",
+            ctx.sysroot.join("system/config/bundle/ktest.list"),
+            "init /system/tests/ktest\n/system/services/init\n",
         )
         .unwrap();
         sign_sysroot(&ctx, &signer, arch, Harness::Init).unwrap_err();
@@ -2120,25 +2172,28 @@ mod tests
     fn a_configuration_directory_is_signed_with_an_index_of_its_files()
     {
         let arch = Arch::Riscv64;
-        let services = "config/svcmgr/services";
-        let classes = "config/devmgr/classes";
+        let services = "system/config/svcmgr/services";
+        let classes = "system/config/devmgr/classes";
         let (root, ctx) = sysroot_of(
             "config-trees",
             &[
                 (
-                    "config/svcmgr/services/timed.svc",
+                    "system/config/svcmgr/services/timed.svc",
                     b"binary = x\n".as_slice(),
                 ),
                 (
-                    "config/svcmgr/services/crashd.svc",
+                    "system/config/svcmgr/services/crashd.svc",
                     b"binary = y\n".as_slice(),
                 ),
                 (
-                    "config/devmgr/classes/rtc.class",
+                    "system/config/devmgr/classes/rtc.class",
                     b"class = rtc\n".as_slice(),
                 ),
                 // A stale index of an earlier pack, which the pack replaces.
-                ("config/svcmgr/services/index", b"gone.svc\n".as_slice()),
+                (
+                    "system/config/svcmgr/services/index",
+                    b"gone.svc\n".as_slice(),
+                ),
             ],
         );
         testing::install_lists(&ctx);
@@ -2229,9 +2284,9 @@ mod tests
         let (root, ctx) = sysroot_of(
             "driver-trees",
             &[
-                ("services/drivers/virtio-rng", rng),
-                ("services/drivers/test-dma", dma),
-                ("tests/drivers/test-fault", fault),
+                ("system/services/drivers/virtio-rng", rng),
+                ("system/services/drivers/test-dma", dma),
+                ("system/tests/drivers/test-fault", fault),
             ],
         );
         testing::install_lists(&ctx);
@@ -2245,24 +2300,35 @@ mod tests
         // The default image holds no test feature: test-dma is not in it,
         // nor the test drivers directory, whose index is not written.
         sign_sysroot(&ctx, &signer, arch, Harness::Init).unwrap();
-        assert_eq!(index("services/drivers"), index_of(&[("virtio-rng", rng)]));
-        assert!(!ctx.sysroot.join("tests/drivers/index").exists());
+        assert_eq!(
+            index("system/services/drivers"),
+            index_of(&[("virtio-rng", rng)])
+        );
+        assert!(!ctx.sysroot.join("system/tests/drivers/index").exists());
         // The ktest image holds no drivers directory: the index is left as
         // the last pack of an image holding it wrote it.
         sign_sysroot(&ctx, &signer, arch, Harness::Ktest).unwrap();
-        assert_eq!(index("services/drivers"), index_of(&[("virtio-rng", rng)]));
+        assert_eq!(
+            index("system/services/drivers"),
+            index_of(&[("virtio-rng", rng)])
+        );
         // A staged recipe naming a test feature makes the image a test image,
         // which holds every driver.
-        let recipe = ctx.sysroot.join("config/svcmgr/services/usertest.svc");
+        let recipe = ctx
+            .sysroot
+            .join("system/config/svcmgr/services/usertest.svc");
         fs::create_dir_all(recipe.parent().unwrap()).unwrap();
-        fs::write(&recipe, b"binary = /tests/usertest\n").unwrap();
+        fs::write(&recipe, b"binary = /system/tests/usertest\n").unwrap();
         sign_sysroot(&ctx, &signer, arch, Harness::Init).unwrap();
         assert_eq!(
-            index("services/drivers"),
+            index("system/services/drivers"),
             index_of(&[("test-dma", dma), ("virtio-rng", rng)])
         );
-        assert_eq!(index("tests/drivers"), index_of(&[("test-fault", fault)]));
-        fs::write(ctx.sysroot.join("services/drivers/notes.txt"), b"x").unwrap();
+        assert_eq!(
+            index("system/tests/drivers"),
+            index_of(&[("test-fault", fault)])
+        );
+        fs::write(ctx.sysroot.join("system/services/drivers/notes.txt"), b"x").unwrap();
         sign_sysroot(&ctx, &signer, arch, Harness::Init).unwrap_err();
         let _ = fs::remove_dir_all(&root);
     }
@@ -2277,11 +2343,11 @@ mod tests
             "config-strays",
             &[
                 (
-                    "config/svcmgr/services/timed.svc",
+                    "system/config/svcmgr/services/timed.svc",
                     b"binary = x\n".as_slice(),
                 ),
                 (
-                    "config/devmgr/classes/rtc.class",
+                    "system/config/devmgr/classes/rtc.class",
                     b"class = rtc\n".as_slice(),
                 ),
             ],
@@ -2289,11 +2355,11 @@ mod tests
         testing::install_lists(&ctx);
         let signer = signer(&root.join("keys"), arch);
         sign_sysroot(&ctx, &signer, arch, Harness::Init).unwrap();
-        let services = ctx.sysroot.join("config/svcmgr/services");
+        let services = ctx.sysroot.join("system/config/svcmgr/services");
         fs::write(services.join("notes.txt"), b"x").unwrap();
         sign_sysroot(&ctx, &signer, arch, Harness::Init).unwrap_err();
         fs::remove_file(services.join("notes.txt")).unwrap();
-        fs::create_dir(ctx.sysroot.join("config/devmgr/classes/sub.class")).unwrap();
+        fs::create_dir(ctx.sysroot.join("system/config/devmgr/classes/sub.class")).unwrap();
         sign_sysroot(&ctx, &signer, arch, Harness::Init).unwrap_err();
         let _ = fs::remove_dir_all(&root);
     }

@@ -3,8 +3,8 @@
 svctest's shared program-role fixture: the processes svctest's phases, and ubench's `fault_rate`,
 spawn in the program role whose checks need no image of their own. One binary serves every mode,
 chosen by the first argument, with the mode's own arguments after it. It installs at
-`/tests/fixtures/programs/program-modes`, whose `programs` path component gives it the program
-signing role ([docs/signing.md](../../../docs/signing.md)); see
+`/system/tests/fixtures/programs/program-modes`, whose `programs` path component gives it the
+program signing role ([docs/signing.md](../../../docs/signing.md)); see
 [docs/testing.md](../../../docs/testing.md#sysroot-layout) for where test fixtures install.
 
 Each mode is a module under `src/` named for it (`src/<mode>.rs`); `src/main.rs` dispatches on the
@@ -364,11 +364,11 @@ The mode takes no further argument.
 
 | Output | Exit |
 |---|---|
-| `refused: <error>` when starting `/tests/fixtures/service-modes` fails `PermissionDenied` | `0` |
-| `starting /tests/fixtures/service-modes: <error>, not PermissionDenied` when the start fails another way | `3` |
-| `started the service /tests/fixtures/service-modes` when the start succeeds; the mode kills the started process first | `4` |
+| `refused: <error>` when starting `/system/tests/fixtures/service-modes` fails `PermissionDenied` | `0` |
+| `starting /system/tests/fixtures/service-modes: <error>, not PermissionDenied` when the start fails another way | `3` |
+| `started the service /system/tests/fixtures/service-modes` when the start succeeds; the mode kills the started process first | `4` |
 
-`/tests/fixtures/service-modes` is a service-role image
+`/system/tests/fixtures/service-modes` is a service-role image
 ([docs/signing.md](../../../docs/signing.md) § Signature Policy in procmgr).
 
 ---
@@ -466,12 +466,12 @@ pipestress: sink <bytes> bytes <sends> sends <waits> waits
 ### Driven By
 
 The `pipestress` phase of svctest (`services/svctest/src/phases/pipestress.rs`) spawns a fresh
-child, `/tests/svctest pipestress-spawner`, with a piped stdout, so the slot bound measures that
-process's own growth. It logs each line the child prints with a `pipestress-spawner:` prefix, waits
-for it, and asserts that it exited successfully; otherwise it panics with `pipestress: spawner
-exited non-zero`, the exit code, and the captured stdout. The child prints `pipestress: FAIL
-<reason>` and the captured output of the failing trial, then exits `1`, on the first failed check
-below, which it makes in this order:
+child, `/system/tests/svctest pipestress-spawner`, with a piped stdout, so the slot bound measures
+that process's own growth. It logs each line the child prints with a `pipestress-spawner:` prefix,
+waits for it, and asserts that it exited successfully; otherwise it panics with
+`pipestress: spawner exited non-zero`, the exit code, and the captured stdout. The child prints
+`pipestress: FAIL <reason>` and the captured output of the failing trial, then exits `1`, on the
+first failed check below, which it makes in this order:
 
 - Spawn-drain loop: `ITERATIONS` (250) trials, each spawning
   `program-modes pipestress` with the iteration index as its argument and a piped stdout,

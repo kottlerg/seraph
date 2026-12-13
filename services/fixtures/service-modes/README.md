@@ -3,10 +3,10 @@
 svctest's shared service-role fixture: the services svctest's recipes have svcmgr start in the
 service role whose checks need no image of their own. One binary serves every mode, chosen by the
 first argument the recipe's `argv` gives after the program name, with the mode's own arguments after
-it. It installs at `/tests/fixtures/service-modes`, whose path gives it the service signing role
-([docs/signing.md](../../../docs/signing.md)); see
+it. It installs at `/system/tests/fixtures/service-modes`, whose path gives it the service signing
+role ([docs/signing.md](../../../docs/signing.md)); see
 [docs/testing.md](../../../docs/testing.md#sysroot-layout) for where test fixtures install. Each
-recipe is under `/config/svcmgr/tests/` and is staged only by the harness that runs it.
+recipe is under `/system/config/svcmgr/tests/` and is staged only by the harness that runs it.
 
 Each mode is a module under `src/` named for it (`src/<mode>.rs`); `src/main.rs` dispatches on the
 first argument.
@@ -18,7 +18,7 @@ first argument.
 | [`crasher`](#crasher) | `crasher-worker.svc` | `service-modes crasher worker-fault` |
 | [`crasher`](#crasher) | `crasher-once.svc` | `service-modes crasher worker-fault` |
 | [`memhog`](#memhog) | `memhog.svc` | `service-modes memhog` |
-| [`stopsrc`](#stopsrc) | `stopsrc.svc` | `service-modes stopsrc`; its job `/tests/fixtures/service-modes stopsrc job <pages>` |
+| [`stopsrc`](#stopsrc) | `stopsrc.svc` | `service-modes stopsrc`; its job `/system/tests/fixtures/service-modes stopsrc job <pages>` |
 
 Unknown or missing mode: it registers the log name `service-modes`, logs an error
 `no mode <argument>`, the argument in Rust's debug form (`Some("x")`, or `None` when there is
@@ -29,24 +29,23 @@ none), and returns (`src/main.rs`).
 ## crasher
 
 Test-tier fixture that validates svcmgr's restart path by crashing on purpose. It is gated and
-opt-in: its recipes live in `/config/svcmgr/tests/`, are co-staged with `svctest` in CI, and are
-never launched on a normal boot. Source: `src/crasher.rs`.
+opt-in: its recipes live in `/system/config/svcmgr/tests/`, are co-staged with `svctest` in CI, and
+are never launched on a normal boot. Source: `src/crasher.rs`.
 
 On every spawn of the `selftest` role (`crasher.svc`, `argv = service-modes crasher selftest`) it
 checks that the recipe surfaces (argv, env, cwd, and bootstrap seeds) survived
 and logs `<surface> ok` for each; the argv check wants `[service-modes, crasher, selftest]`, and the
-cwd check resolves the relative path `service-modes` through the recipe's cwd `/tests/fixtures`.
-It then logs `alive` and probes the svcmgr seed with a
-`QUERY_ENDPOINT` for the unknown name `__probe__`, logging the reply label; any reply shows the
-cap is live, and a call that gets no reply is a failed round-trip. Finally it faults on purpose
-(a NULL write) so svcmgr respawns it under `restart = always`. A surface that fails to
-round-trip, such as one dropped on restart, is logged with a `FATAL:` prefix, which the
-`run --runs` fail regex catches to fail the run. The deliberate `USERSPACE FAULT` does not
-count as a failure.
+cwd check resolves the relative path `service-modes` through the recipe's cwd
+`/system/tests/fixtures`. It then logs `alive` and probes the svcmgr seed with a `QUERY_ENDPOINT`
+for the unknown name `__probe__`, logging the reply label; any reply shows the cap is live, and a
+call that gets no reply is a failed round-trip. Finally it faults on purpose (a NULL write) so
+svcmgr respawns it under `restart = always`. A surface that fails to round-trip, such as one dropped
+on restart, is logged with a `FATAL:` prefix, which the `run --runs` fail regex catches to fail the
+run. The deliberate `USERSPACE FAULT` does not count as a failure.
 
 A second role, selected by argv `service-modes crasher worker-fault`, checks that svcmgr routes the
 fault of a thread other than the main thread. Its recipe,
-`rootfs/config/svcmgr/tests/crasher-worker.svc`
+`rootfs/system/config/svcmgr/tests/crasher-worker.svc`
 (`restart = on_failure`, `critical = no`, `namespace = none`, `provides = crasher.worker`,
 `oom_stop = yes`), is
 co-staged with `svctest` wherever `crasher.svc` is. The role takes the provided name's service
@@ -69,7 +68,7 @@ that lacks its endpoint or nonce logs `FATAL: worker-fault: ...`.
 
 A third role, selected by argv `service-modes crasher boot-fault`, checks that svcmgr routes the
 death of a service that dies before its bootstrap request. Its recipe,
-`rootfs/config/svcmgr/tests/crasher-boot.svc` (`restart = on_failure`, `critical = no`,
+`rootfs/system/config/svcmgr/tests/crasher-boot.svc` (`restart = on_failure`, `critical = no`,
 `namespace = subtree:/data/crasher-boot:LOOKUP+STAT+MUTATE_DIR`, `provides = crasher.boot`), is
 co-staged with `svctest` wherever `crasher.svc` is. Before it asks for its bootstrap round, an
 instance removes the token `/die-early` of its namespace (`/data/crasher-boot/die-early`): when the
@@ -81,7 +80,7 @@ ships the token (`rootfs/data/crasher-boot/die-early`), so the first launch dies
 restart dies so too.
 
 The `worker-fault` role also runs under a second recipe,
-`rootfs/config/svcmgr/tests/crasher-once.svc` (`restart = never`, `critical = no`,
+`rootfs/system/config/svcmgr/tests/crasher-once.svc` (`restart = never`, `critical = no`,
 `namespace = none`, `provides = crasher.once`), co-staged with `svctest` wherever `crasher.svc` is.
 svctest's `svcmgr_one_shot_death` phase faults its instance's worker and checks that svcmgr logs the
 death and the decision not to restart it.
@@ -119,10 +118,10 @@ bootstrap round.
 Test-tier fixture for the out-of-memory policy service: a supervised service that, on request,
 takes what memmgr can still promise a process outside the system reserve, until the pressure level
 reads `CRITICAL`, and holds it until it is stopped. It is gated and opt-in: its recipe,
-`rootfs/config/svcmgr/tests/memhog.svc`, lives in `/config/svcmgr/tests/`, is co-staged with
-`svctest` in CI, and is never launched on a normal boot.
+`rootfs/system/config/svcmgr/tests/memhog.svc`, lives in `/system/config/svcmgr/tests/`, is
+co-staged with `svctest` in CI, and is never launched on a normal boot.
 
-The recipe sets `binary = /tests/fixtures/service-modes`, `argv = service-modes memhog`,
+The recipe sets `binary = /system/tests/fixtures/service-modes`, `argv = service-modes memhog`,
 `restart = on_failure`, `critical = no`, `namespace = none`,
 `provides = memhog.ctl` and `oom_stop = yes`, with no `reserve`, so it is a service
 oomd may stop ([services/oomd/README.md](../../oomd/README.md)), and a stop's `EXIT_KILLED` death
@@ -181,18 +180,18 @@ bootstrap round.
 Test-tier fixture for stop sources: a supervised stop source of the program class that, on
 request, starts one job, a child process holding memory, lists it to a stop-authority holder, and
 destroys it on a stop. It is a second source of the program class beside sessiond, the default
-image's. It is gated and opt-in: its recipe, `rootfs/config/svcmgr/tests/stopsrc.svc`,
-lives in `/config/svcmgr/tests/`, is co-staged with `svctest` in CI, and is never launched on a
-normal boot.
+image's. It is gated and opt-in: its recipe, `rootfs/system/config/svcmgr/tests/stopsrc.svc`,
+lives in `/system/config/svcmgr/tests/`, is co-staged with `svctest` in CI, and is never launched on
+a normal boot.
 
-The recipe sets `binary = /tests/fixtures/service-modes`, `argv = service-modes stopsrc`,
+The recipe sets `binary = /system/tests/fixtures/service-modes`, `argv = service-modes stopsrc`,
 `restart = always`, `critical = no`, `namespace = universal`,
 `provides = stopsrc.ctl:deny` and `stop_source = program`, so svcmgr lists it to oomd, with the
 program class and a SEND on its endpoint badged with the stop bit ([`.svc` Service
 Definitions](../../svcmgr/docs/service-definitions.md) § `stop_source`). Its namespace is the
-universal root because it starts its job from `/tests/fixtures/service-modes`, the path its image is
-signed under, which procmgr verifies. The fixture takes the provided name's service endpoint from
-bootstrap slot 0, touches its stack, logs `serving`, and serves, on any badge,
+universal root because it starts its job from `/system/tests/fixtures/service-modes`, the path its
+image is signed under, which procmgr verifies. The fixture takes the provided name's service
+endpoint from bootstrap slot 0, touches its stack, logs `serving`, and serves, on any badge,
 `ipc::stopsrc_labels`:
 
 | Label | Reply |
@@ -217,8 +216,8 @@ from the instance's nonce, so a key an earlier instance handed out names a later
 chance. The gate ranks after every job and session of the program class and before every service,
 so oomd stops it after them; while it is set oomd's stop of it fails, and oomd stops nothing past
 it. The job is the fixture's own binary run as
-`/tests/fixtures/service-modes stopsrc job <pages>`, so
-procmgr lists it under `/tests/fixtures/service-modes`: it touches that many pages
+`/system/tests/fixtures/service-modes stopsrc job <pages>`, so
+procmgr lists it under `/system/tests/fixtures/service-modes`: it touches that many pages
 of heap and sleeps until it is destroyed.
 
 svctest's `svcmgr_stop_service` phase reads that svcmgr lists the fixture as a source of the

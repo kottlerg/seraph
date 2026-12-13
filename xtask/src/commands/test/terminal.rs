@@ -71,7 +71,7 @@ use crate::socket_dir::SocketDir;
 use crate::util::{require_tool, step};
 
 /// Marker the guest `terminal` prints once it holds every driver cap and the
-/// keyboard thread is running. Kept in sync with `programs/terminal`.
+/// keyboard thread is running. Kept in sync with `services/terminal`.
 const READY_MARKER: &str = "terminal: READY for injection";
 
 /// Injected key events as `(qcode, down)`: types `help`, then a stray `x`
@@ -121,7 +121,7 @@ const SERIAL_INPUT: &[u8] = b"helpx\x7f\r";
 
 /// The virtio-input driver's process name, which the GDB stub is staged on:
 /// its install path, which devmgr creates it with as its `argv[0]`.
-const INPUT_DRIVER: &str = "/services/drivers/virtio-input";
+const INPUT_DRIVER: &str = "/system/services/drivers/virtio-input";
 
 /// The terminal's line once it holds the input driver devmgr restarted at the
 /// class's next ordinal. Kept in sync with `shared/device-tracker`.

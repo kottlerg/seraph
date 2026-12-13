@@ -28,7 +28,7 @@ It does not take the POSIX option `-u`, nor the `-` operand that names standard 
 
 ## Tester
 
-The `cat-tester` crate, `programs/cat/tester`, installs at `/tests/programs/cat`, per the
+The `cat-tester` crate, `programs/cat/tester`, installs at `/system/tests/programs/cat`, per the
 [per-program tester protocol](../../docs/testing.md#per-program-tester-protocol). It writes its
 fixtures in a directory of its own, runs `/programs/cat` there, and checks:
 

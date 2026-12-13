@@ -34,7 +34,7 @@ It does not take the POSIX options `-c` and `-f`, nor the `+count` form of `-n`.
 
 ## Tester
 
-The `tail-tester` crate, `programs/tail/tester`, installs at `/tests/programs/tail`, per the
+The `tail-tester` crate, `programs/tail/tester`, installs at `/system/tests/programs/tail`, per the
 [per-program tester protocol](../../docs/testing.md#per-program-tester-protocol). It writes its
 fixtures in a directory of its own, runs `/programs/tail` there, and checks:
 

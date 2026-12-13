@@ -3,7 +3,7 @@
 
 // shared/boot-policy/src/lib.rs
 
-//! The boot-time policy: the parser of the `/config/boot/policy.conf` bundle
+//! The boot-time policy: the parser of the `/system/config/boot/policy.conf` bundle
 //! entry (`boot_protocol::bundle::POLICY_ENTRY_NAME`), which holds the
 //! settings by which a system's signed configuration makes hardware a boot
 //! requirement (docs/signing.md § Configuration).
@@ -159,7 +159,7 @@ pub enum ModuleError
     Policy(Error),
 }
 
-/// Parse the `/config/boot/policy.conf` boot module `module`: the policy its
+/// Parse the `/system/config/boot/policy.conf` boot module `module`: the policy its
 /// body holds, as [`parse`] reads it. The bootloader verified the module in
 /// the configuration role, so its trailer is split off with the parse checks
 /// alone (docs/signing.md § Verifier Discipline).
@@ -197,7 +197,7 @@ mod tests
                 roles: objsig::RoleSet::of(&[objsig::Role::Configuration]),
                 arch: objsig::Arch::X86_64,
                 body_hash: [0; 64],
-                name: b"/config/boot/policy.conf",
+                name: b"/system/config/boot/policy.conf",
             },
             certificates: &[],
             signature: &[0; objsig::composite::SIGNATURE_LEN],
@@ -213,7 +213,7 @@ mod tests
     #[test]
     fn the_committed_policy_states_the_defaults()
     {
-        let committed = include_str!("../../../rootfs/config/boot/policy.conf");
+        let committed = include_str!("../../../rootfs/system/config/boot/policy.conf");
         assert_eq!(parse(committed.as_bytes()), Ok(Policy::DEFAULT));
     }
 

@@ -6,9 +6,9 @@
 //! Staging the GDB stub for one boot, the GDB command line that connects to
 //! it, and the kill of the process it holds that the host tests make.
 //!
-//! The stub's recipe template lives at `config/svcmgr/debug/gdbstub.svc`,
+//! The stub's recipe template lives at `system/config/svcmgr/debug/gdbstub.svc`,
 //! which svcmgr does not scan. Staging writes it into
-//! `config/svcmgr/services/` with the target's name appended to its `argv`
+//! `system/config/svcmgr/services/` with the target's name appended to its `argv`
 //! and repacks the disk images in the layout they already had (the block
 //! size of `disk.img`, and the data partition on `disk-data.img` when one
 //! is there), so a 4Kn or split boot stays one; unstaging removes it and
@@ -52,13 +52,15 @@ const NAME_MAX: usize = 64;
 /// Where the stub's recipe template is installed in the sysroot.
 fn template(ctx: &Context) -> PathBuf
 {
-    ctx.sysroot.join("config/svcmgr/debug").join(RECIPE)
+    ctx.sysroot.join("system/config/svcmgr/debug").join(RECIPE)
 }
 
 /// Where the staged recipe goes.
 fn staged(ctx: &Context) -> PathBuf
 {
-    ctx.sysroot.join("config/svcmgr/services").join(RECIPE)
+    ctx.sysroot
+        .join("system/config/svcmgr/services")
+        .join(RECIPE)
 }
 
 /// The template's recipe with `target` appended to its `argv` line.
@@ -136,8 +138,8 @@ pub fn unstage(ctx: &Context, arch: Arch, layout: DiskLayout) -> Result<()>
 /// `target` runs, best effort: the symbols store's file of the binary's build
 /// id, the binary being the `binary` of a staged recipe whose `argv` begins
 /// with the name, or else the first of `/programs/<target>`,
-/// `/services/<target>`, `/tests/fixtures/programs/<target>` and
-/// `/tests/fixtures/<target>` that exists.
+/// `/system/services/<target>`, `/system/tests/fixtures/programs/<target>` and
+/// `/system/tests/fixtures/<target>` that exists.
 pub fn binary_for(ctx: &Context, target: &str) -> Option<PathBuf>
 {
     let installed = installed_binary_for(ctx, target)?;
@@ -156,15 +158,16 @@ pub fn binary_for(ctx: &Context, target: &str) -> Option<PathBuf>
 /// finds it.
 fn installed_binary_for(ctx: &Context, target: &str) -> Option<PathBuf>
 {
-    if let Some(binary) = recipe_binary_in(&ctx.sysroot.join("config/svcmgr/services"), target)
+    if let Some(binary) =
+        recipe_binary_in(&ctx.sysroot.join("system/config/svcmgr/services"), target)
     {
         return Some(ctx.sysroot.join(binary.trim_start_matches('/')));
     }
     [
         "programs",
-        "services",
-        "tests/fixtures/programs",
-        "tests/fixtures",
+        "system/services",
+        "system/tests/fixtures/programs",
+        "system/tests/fixtures",
     ]
     .iter()
     .map(|d| ctx.sysroot.join(d).join(target))
@@ -368,10 +371,10 @@ mod tests
     #[test]
     fn staging_appends_the_target_to_the_argv_line_alone()
     {
-        let template = "# stub\nbinary = /services/gdbstub\nargv   = gdbstub\nseed = x\n";
+        let template = "# stub\nbinary = /system/services/gdbstub\nargv   = gdbstub\nseed = x\n";
         let recipe = recipe_for(template, "gdb-target").unwrap();
         assert!(recipe.contains("argv   = gdbstub gdb-target\n"));
-        assert!(recipe.contains("binary = /services/gdbstub\n"));
+        assert!(recipe.contains("binary = /system/services/gdbstub\n"));
         recipe_for(template, "two words").unwrap_err();
         recipe_for("binary = /x\n", "t").unwrap_err();
         // A name procmgr would truncate can never match.
@@ -382,10 +385,11 @@ mod tests
     #[test]
     fn a_recipe_names_its_binary_by_its_first_argv_word()
     {
-        let recipe = "binary = /tests/fixtures/programs/debugger\nargv = gdb-target --gdb-target\n";
+        let recipe =
+            "binary = /system/tests/fixtures/programs/debugger\nargv = gdb-target --gdb-target\n";
         assert_eq!(
             recipe_binary_named(recipe, "gdb-target"),
-            Some("/tests/fixtures/programs/debugger")
+            Some("/system/tests/fixtures/programs/debugger")
         );
         assert_eq!(recipe_binary_named(recipe, "debugger"), None);
     }
@@ -401,18 +405,18 @@ mod tests
         let signer = signer(&dir.join("keys"), crate::arch::Arch::Riscv64);
         let services = dir.join("services");
         std::fs::create_dir_all(&services).unwrap();
-        let body = b"binary = /tests/fixtures/programs/debugger\nargv = gdb-target\n";
+        let body = b"binary = /system/tests/fixtures/programs/debugger\nargv = gdb-target\n";
         let recipe = signer
             .sign(
                 body,
                 objsig::RoleSet::of(&[objsig::Role::Configuration]),
-                "/config/svcmgr/services/gdb-target.svc",
+                "/system/config/svcmgr/services/gdb-target.svc",
             )
             .unwrap();
         std::fs::write(services.join("gdb-target.svc"), &recipe).unwrap();
         assert_eq!(
             recipe_binary_in(&services, "gdb-target").as_deref(),
-            Some("/tests/fixtures/programs/debugger")
+            Some("/system/tests/fixtures/programs/debugger")
         );
         assert_eq!(recipe_binary_in(&services, "debugger"), None);
         let _ = std::fs::remove_dir_all(&dir);

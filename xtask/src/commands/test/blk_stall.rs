@@ -55,7 +55,7 @@ use crate::socket_dir::SocketDir;
 use crate::util::{require_tool, step};
 
 /// Marker the guest `terminal` prints once it holds every driver cap. Kept in
-/// sync with `programs/terminal`.
+/// sync with `services/terminal`.
 const READY_MARKER: &str = "terminal: READY for injection";
 
 /// The drive the throttle is set on: the boot disk's name in QEMU's command

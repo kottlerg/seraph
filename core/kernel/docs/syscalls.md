@@ -1529,11 +1529,12 @@ Interrupt cap naming a wired line, or a range, answers `InvalidArgument`.
 `CAP_INFO_IRQ_REMAP_ENTRY` (17) returns, for a single-id Interrupt cap naming a routed line
 (§ `SYS_IRQ_ROUTE`) or a message-signaled target, the interrupt remapping entry the source needs
 while the kernel's remappable formats are on (§ `SYS_IRQ_REMAP`): the entry's handle in bits 15:0,
-the vector the entry must deliver in bits 23:16, and the destination CPU's APIC id in bits 63:32
-(`remap_entry_unpack` in `abi/syscall`). The handle is the vector's place among every CPU's device
-vectors laid end to end, `cpu * 217 + (vector - 33)`, so the entry stays the source's from its
-route or mint until its release. devmgr reads it and has the IOMMU driver write the entry before a
-device can raise the source
+the vector the entry must deliver in bits 23:16, and the destination CPU's APIC id in bits 55:24
+(`remap_entry_unpack` in `abi/syscall`), bits 63:56 zero, so the word is non-negative whatever
+the APIC id and no wrapper reads it as an error. The handle is the vector's place among every
+CPU's device vectors laid end to end, `cpu * 217 + (vector - 33)`, so the entry stays the
+source's from its route or mint until its release. devmgr reads it and has the IOMMU driver write
+the entry before a device can raise the source
 ([docs/device-management.md](../../../docs/device-management.md#iommu-discovery-and-programming)
 § IOMMU Discovery and Programming). It answers `InvalidState` with remapping off or for a line not
 routed.
@@ -4855,7 +4856,7 @@ intact (see [capability-internals.md](capability-internals.md) § Safe Delegatio
 | `KLOG_READ_MAX` | 16384 | Most bytes one `SYS_KERNEL_LOG_READ` writes |
 | `KLOG_STALL_MS` | 1000 | Milliseconds an attached kernel log reader may leave a record unread, measured from its append or from the reader's last read of a new record when that came later, before the kernel writes its lines directly |
 | `PMU_CONFIGURE_MAX` | 8 | Most events one `SYS_PMU_CONFIGURE` takes |
-| `BOOT_PROTOCOL_VERSION` | 28 | Expected version in `BootInfo.version` |
+| `BOOT_PROTOCOL_VERSION` | 29 | Expected version in `BootInfo.version` |
 
 The values are those of the [`abi/syscall`](../../../abi/syscall/src/lib.rs) and
 [`abi/boot-protocol`](../../../abi/boot-protocol/src/lib.rs) crates, which are the

@@ -725,8 +725,10 @@ mod tests
     // core service change owing a ktest cell or no svctest cell; a crate a
     // service and a program both link owed by the program's layer, so a
     // change to it boots no svctest, or one the kernel and a program both
-    // link owing less than every cell; or a changed file no row places owing
-    // nothing instead of failing the selection.
+    // link owing less than every cell; a recipe owed by another layer than
+    // its row's (sessiond's default, whose leader is the shell, owing svctest;
+    // the terminal's, a service's, owing usertest alone); or a changed file no
+    // row places owing nothing instead of failing the selection.
     #[test]
     fn a_change_owes_by_the_lowest_layer_its_files_reach()
     {
@@ -772,8 +774,12 @@ mod tests
                 usertest,
             ),
             (
-                &["rootfs/config/svcmgr/services/terminal.svc"][..],
+                &["rootfs/system/config/svcmgr/services/sessiond.svc"][..],
                 usertest,
+            ),
+            (
+                &["rootfs/system/config/svcmgr/services/terminal.svc"][..],
+                services,
             ),
             (&["services/vfsd/src/main.rs"][..], services),
             (&["shared/both/src/lib.rs"][..], services),

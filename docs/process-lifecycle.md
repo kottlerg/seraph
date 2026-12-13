@@ -14,7 +14,8 @@ This document is authoritative for:
 - The capability flow at each step — who hands what to whom.
 - The `ProcessInfo` / `InitInfo` handover discipline: which fields are
   parent-chosen runtime values and which are ABI constants.
-- The steady-state process-creation flow under procmgr.
+- The steady-state process-creation flow under procmgr, and creation from an app.
+- Jobs and job control, and the attributes procmgr keeps for a process tree.
 - The process-death notification flow that drives memmgr reclamation.
 
 Component-internal details (memmgr's pool structure, procmgr's ELF
@@ -127,7 +128,8 @@ procmgr's ELF identically to memmgr. Before starting procmgr's thread,
 init:
 
 1. Mints a badged `SEND|GRANT` cap on memmgr's endpoint (`cap_derive_badge`
-   with a bootstrap badge, its phys-class bit clear so procmgr's own grants
+   with a client badge (kind 0) over 48 random bits of nonzero identity and
+   without the `memmgr_labels::PHYS_CLASS` right, so procmgr's own grants
    lack the Memory `Phys` right) identifying procmgr, and passes that badge to
    memmgr in memmgr's bootstrap round so memmgr gates the procmgr-only
    labels on it.
@@ -146,20 +148,20 @@ mechanism — but procmgr is the chooser from that point forward (see
 
 Init requests procmgr to start only the bootstrap-essential services
 — devmgr and vfsd (`CREATE_PROCESS`, from boot modules), then svcmgr
-(`CREATE_FROM_FILE`, from `/services/svcmgr`) — by IPC to procmgr's service
+(`CREATE_FROM_FILE`, from `/system/services/svcmgr`) — by IPC to procmgr's service
 endpoint. The
 non-bootstrap services (`logd`, `timed`, `pwrmgr`, `crashd`, `entropyd`, `terminal`, the staged test
 harnesses) are not in this list: svcmgr launches them itself
 post-handover from
-their `/config/svcmgr/services/*.svc` recipes. Nor is the per-arch RTC
-chip driver: devmgr spawns it from `/services/drivers/` once svcmgr installs
+their `/system/config/svcmgr/services/*.svc` recipes. Nor is the per-arch RTC
+chip driver: devmgr spawns it from `/system/services/drivers/` once svcmgr installs
 the drivers-dir cap (`devmgr_labels::SET_DRIVERS_DIR`), and
 [timed](../services/timed/README.md) resolves it via
 `devmgr_labels::QUERY_DEVICE` on its rtc class SEND at startup. For each
 service init starts, it delegates the appropriate capability subset (see
 [`capability-model.md`](capability-model.md) §"Initial Capability
 Distribution"). svcmgr is configured with the universal
-`system_root_cap` so it can read `/config/svcmgr/services/*.svc`
+`system_root_cap` so it can read `/system/config/svcmgr/services/*.svc`
 post-handover.
 
 Init then serves svcmgr the **handover endowment** (see
@@ -189,12 +191,12 @@ well-known names it owns into its own registry
 `DEVMGR_ACPI`, the `DEVMGR_CLASS_PREFIX` class names, `VFSD_MOUNT`, `VFSD_DENY`, `VFSD_SWAP`,
 `MEMMGR_SWAP` (seed-only, its seeds keeping `GRANT`), `LOGD_QUERY`, `LOGD_FLUSH`, minted from the
 endowed sources) and
-installs devmgr's `/services/drivers/` cap via
+installs devmgr's `/system/services/drivers/` cap via
 `devmgr_labels::SET_DRIVERS_DIR`.
-The provider names (`timed`, `pwrmgr.shutdown`, `pwrmgr.deny`, `acpid.power`, `acpid.deny`) are
-published by svcmgr's provider path on each provider's launch. Recipes for
-all svcmgr-supervised services live on disk at
-`/config/svcmgr/services/<name>.svc`, not on the wire — see
+The provider names (`timed`, `pwrmgr.shutdown`, `acpid.power`, and, in a test image only,
+`pwrmgr.deny` and `acpid.deny`) are published by svcmgr's provider path on each provider's launch.
+Recipes for all svcmgr-supervised services live on disk at
+`/system/config/svcmgr/services/<name>.svc`, not on the wire — see
 [`services/svcmgr/docs/service-definitions.md`](../services/svcmgr/docs/service-definitions.md).
 
 A boot module runs only during bootstrap: devmgr starts its driver modules in its IOMMU and boot
@@ -212,7 +214,7 @@ kernel-object caps (`AddressSpace`, `CSpace`, main `Thread`, init-logd
 `Thread`) to procmgr in the first `procmgr_labels::REGISTER_INIT_TEARDOWN`
 round, so procmgr's death observers are bound before real-logd can release
 init-logd. After the handover reply (svcmgr replies immediately, then reads the signed recipes of
-`/config/svcmgr/services/`, binds the endowed substrate bind-only, and
+`/system/config/svcmgr/services/`, binds the endowed substrate bind-only, and
 launches every defined-but-unparked service — `logd`, the `timed` and
 `pwrmgr` providers, `entropyd`, and `terminal` on a normal boot, plus any staged test
 recipes such as `svctest.svc` / `usertest.svc` and the co-staged
@@ -345,7 +347,8 @@ at creation time. Examples:
 - `ProcessInfo.log_send_cap` — badged SEND cap on the master log
   endpoint, minted by procmgr per child via
   `cap_derive_badge(log_send_source, RIGHTS_EP_SEND, process_badge)`.
-  The cap's kernel-attached badge equals procmgr's process badge,
+  The cap's kernel-attached badge equals procmgr's process badge, a
+  client badge (kind 0, no rights) over 48 random bits of identity,
   which is also the death-EQ correlator procmgr binds and the
   correlator of the death entry procmgr posts to logd's death queue
   (logd evicts the slot of that exact badge). Identity is
@@ -396,7 +399,8 @@ CSpace slot conventions"). These are slot indices, not VAs.
 After bootstrap, every process is created by procmgr. The flow:
 
 1. **Caller IPC.** A service (init, svcmgr, devmgr, vfsd) sends
-   `CREATE_PROCESS` (or `CREATE_FROM_FILE`) to procmgr.
+   `CREATE_PROCESS` (or `CREATE_FROM_FILE`) to procmgr; a process of a session
+   sends `CREATE_FROM_APP` (§ Creation from an App; design intent).
 2. **Procmgr → memmgr.** Procmgr calls `memmgr.REGISTER_PROCESS` and
    receives a badged SEND cap identifying the new process; every later
    allocation for the child uses it.
@@ -442,7 +446,8 @@ After bootstrap, every process is created by procmgr. The flow:
    ([memmgr memory-pool.md](../services/memmgr/docs/memory-pool.md#memory-objects) § Memory
    objects).
 8. **Procmgr replies to caller.** `CREATE_PROCESS` returns the badged
-   process handle and a thread cap to the original caller.
+   process handle and a thread cap to the original caller; `CREATE_FROM_APP`
+   returns a launcher handle alone (§ Jobs and Job Control; design intent).
 9. **Caller sends `START_PROCESS`.** Procmgr runs `thread_configure` +
    `thread_start`; the child's std `_start` registers its IPC buffer,
    bootstraps the heap by calling `REQUEST_MEMORY_CAPS` on its own
@@ -467,6 +472,133 @@ its own. procmgr drops the thread when it exits or the runtime's reclaim of it r
 releases every registered thread at the process's teardown
 ([procmgr IPC Interface](../services/procmgr/docs/ipc-interface.md) § Label 22: `REGISTER_THREAD`;
 [runtime/ruststd/README.md](../runtime/ruststd/README.md) § Thread registration).
+
+---
+
+## Creation from an App
+
+Implementation status: design intent; not yet implemented. `CREATE_FROM_APP` is built by
+[#2131](https://github.com/kottlerg/seraph/issues/2131), its launcher-handle reply by
+[#2132](https://github.com/kottlerg/seraph/issues/2132), and the view committed before the start by
+[#2133](https://github.com/kottlerg/seraph/issues/2133); `CREATE_UNSEALED` by
+[#2158](https://github.com/kottlerg/seraph/issues/2158).
+
+Every process of a session is created from an app's entry
+([application-model.md](application-model.md) § Identity, § Launching). `CREATE_FROM_APP` names the
+app's directory, an entry, and the root pin, identifier and seal hash the creator expects, which it
+takes from the session's set; for an interpreted entry, the interpreter's directory and triple too.
+procmgr verifies the seal in the app role against a record that chains to the expected root, and
+refuses the create unless the identifier and seal hash equal what the creator passed and the
+identifier and groups lie under the prefixes of the chain that signed the seal. It verifies the
+entry's executable, a program-role file the seal names, and loads it as steps 2 to 7 of
+§ Steady-State Process Creation do. It records on the process its identity (root pin, identifier),
+its entry and its seal hash; an interpreted entry runs its interpreter's executable, recorded as the
+script's app's identity via the interpreter. procmgr refuses a hidden entry unless the creator's
+recorded identity is the app's own, or the creator holds the session-creator capability (§ Tree
+Attributes) and is starting a server profile's leader. procmgr holds no set and decodes no
+manifest.
+
+The reply is a launcher handle alone (§ Jobs and Job Control): no process handle and no capability
+of the child's threads reaches the creator. procmgr refuses `START` of the child until the session's
+view service has committed its view ([namespace-model.md](namespace-model.md) § Views). Code no key
+signed is created only as an agent of its creator's identity, through `CREATE_UNSEALED`
+([application-model.md](application-model.md) § Unsealed agents).
+
+---
+
+## Jobs and Job Control
+
+Implementation status: design intent; not yet implemented. The handle kinds, observation,
+`INTERRUPT` and the stop are built by [#2132](https://github.com/kottlerg/seraph/issues/2132), and
+job ids and the verbs on a job by [#2133](https://github.com/kottlerg/seraph/issues/2133).
+
+A job is the set of processes started together for one task, kept whole by procmgr so that it can be
+stopped, continued, interrupted and observed as one, with no process group, signal or foreground
+process as a concept below the language runtimes
+([architecture.md](architecture.md) § Project Goals).
+
+- **Job ids.** procmgr keeps a job id on every process. A process created by a process that
+  `CONFIGURE_TREE` marked a job root (a session's leader) draws a fresh one; every other process
+  inherits its creator's. Re-parenting never changes a job id, so a job stays whole when its first
+  process exits. No process can learn a job id: a job is reached only through a handle that names
+  it. A job ends when its last process ends, and procmgr posts the job's end to its observers.
+- **Handles.** `CREATE_FROM_APP` returns a launcher handle, whose rights are `START`, `DESTROY`,
+  `QUERY` (with the identity), `CONFIGURE_PIPE` before the start, `OBSERVE`, `LIST_CHILDREN`,
+  `DESTROY_CHILD`, `STOP`, `CONTINUE`, `INTERRUPT` and `NARROW`; it never carries
+  `CONFIGURE_NAMESPACE`, `CHECKPOINT` or `DEBUG`, so it reaches neither the process's namespace nor
+  its memory. A job-control handle carries `STOP`, `CONTINUE`, `INTERRUPT` and `OBSERVE`. `NARROW`
+  is the only way to a narrower handle, and it never yields a job-root capability. Each verb acts
+  on what its handle names: one process, or a whole job.
+- **Jobs below a root.** The job-root capability is a kind of procmgr's main endpoint of its own,
+  whose identity names one job root and whose two rights are `LIST_JOBS`, which lists the jobs whose
+  first process the root created, each under an opaque key drawn per listing and with the pages of
+  its processes, and `DESTROY_JOB`, which destroys every process of the job a key names; a key names
+  no job id, and the destroy of a job that has ended is refused. procmgr mints it when
+  `CONFIGURE_TREE` marks the job root, and returns it in the reply to the commit that sets the
+  mark, to the marker alone; no other request mints one. sessiond uses it for its stop candidates
+  ([session-supervision.md](session-supervision.md) § Stop Sources).
+- **Observation.** `OBSERVE` binds an observer, to which procmgr posts every end of what the handle
+  names (an exit, a destroy, a reap) with its cause and event code, and each stop and continue.
+- **Interrupt.** `INTERRUPT(code, default)` delivers an opaque code to the process's main thread as
+  an upcall at any instruction. When the process has bound no upcall class, procmgr applies the
+  caller's default: destroy, stop, or none. Each process has a bounded queue of such events, which
+  drops the oldest and counts the drops. procmgr knows no signal name; a runtime maps its standard's
+  names onto codes.
+- **Stop as an address-space hold.** `STOP` is procmgr's hold of the process's address space and
+  `CONTINUE` its release (`SYS_ASPACE_HOLD`, `SYS_ASPACE_RELEASE`): no thread executes a user
+  instruction while the space is held, and no park is cancelled, so a call in flight completes and
+  returns its outcome after the release
+  ([syscalls.md](../core/kernel/docs/syscalls.md) § `SYS_ASPACE_HOLD` (71)). How a stop's hold and a
+  capture's hold of the same space share the kernel's one hold is specified here by #2132 before
+  its code.
+- **A process's own SEND.** A process may stop itself (`STOP_SELF`), take the events queued for it
+  (`TAKE_EVENTS`), and end with a stated end cause (`EXIT_AS`), which a runtime uses to end as
+  another process it stood in for ended.
+- **Holders.** sessiond holds each leader's launcher handle and the leader's job-root capability; a
+  leader holds the handles of the jobs
+  it starts, and passes a job-control handle to whatever presents the job to a person (the PTY
+  service from v0.3.0, [#150](https://github.com/kottlerg/seraph/issues/150)).
+
+---
+
+## Tree Attributes
+
+Implementation status: design intent; not yet implemented. The session-creator capability,
+`CONFIGURE_TREE` and the job-root mark are built by
+[#2133](https://github.com/kottlerg/seraph/issues/2133); the anchor set by
+[#2147](https://github.com/kottlerg/seraph/issues/2147), the session mark by
+[#2154](https://github.com/kottlerg/seraph/issues/2154), the private-image attribute by
+[#2135](https://github.com/kottlerg/seraph/issues/2135), the unsealed flag by
+[#2158](https://github.com/kottlerg/seraph/issues/2158), the log source by
+[#2159](https://github.com/kottlerg/seraph/issues/2159) and the origin token by
+[#2161](https://github.com/kottlerg/seraph/issues/2161).
+
+A tree attribute is a value procmgr keeps for a process and gives every process that process
+creates, so it holds for a whole process tree; the job-root mark alone is the marked process's own
+and passes to no process it creates (§ Jobs and Job Control). Only the holder of the session-creator
+capability sets one, and only on a process it created through that capability. The session-creator
+capability is a kind of procmgr's main endpoint, minted only on a create flag of an un-badged
+creator (svcmgr, for sessiond); its rights are minting a view installer, starting a profile's hidden
+entry, `CONFIGURE_TREE` and `TRUST_EXTEND`.
+
+- **At the create**, the attributes that must hold from the process's first instruction: the anchor
+  set, given through `TRUST_EXTEND` at `CREATE_FROM_APP` so that procmgr verifies the leader against
+  the boot store and that set; the session mark, which procmgr passes to memmgr at registration and
+  which withholds memmgr's full pool-status right; and the private-image attribute
+  (`CREATE_PRIVATE_IMAGE`), under which no process of the tree attaches a shared image of its text.
+- **Through `CONFIGURE_TREE`**, between the create and the start, in bounded rounds ended by a
+  commit and refused after the start or outside the tree: the job-root mark, whose commit returns
+  the job-root capability (§ Jobs and Job Control), the unsealed flag, the log source and the origin
+  token.
+- **The per-tree log source.** procmgr mints each process's `log_send_cap` from its tree's log
+  source: a session's leader and services from the session's source, which sessiond configures, and
+  every other process of a session from its creator's. A process outside every session is minted
+  from the master source. For a process created with the session mark, procmgr leaves
+  `log_send_cap` empty at the create, installs it from the configured source at `START`, and refuses
+  `START` before the source is configured, since it cannot take back a capability it copied into a
+  child. logd thereby tells from the endpoint a line arrives on whether a system service or a
+  session sent it, and which session
+  ([session-supervision.md](session-supervision.md) § Per-session endpoints).
 
 ---
 
@@ -639,8 +771,10 @@ Death](supervision.md#core-set-and-system-death)).
 
 ## Out of Scope
 
-Seraph has no `fork()`. A process is always created from an image by `CREATE_PROCESS` or
-`CREATE_FROM_FILE`, with the capabilities its creator gives it and none inherited. A restore of a
+Seraph has no `fork()`. A process is always created from an image by `CREATE_PROCESS`,
+`CREATE_FROM_FILE` or `CREATE_FROM_APP` (§ Creation from an App; design intent), with the
+capabilities its creator, or for a process created from an app the session's view service, gives
+it and none inherited. A restore of a
 process that quiesced for a checkpoint is such a creation too, from the same signed image, whose
 memory takes the snapshot's bytes and whose capabilities are the new process's alone
 ([Checkpoint and Restore](checkpoint-restore.md)). The kernel implements no copy-on-write. memmgr,

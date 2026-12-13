@@ -87,7 +87,7 @@ use crate::socket_dir::SocketDir;
 use crate::util::{require_tool, step};
 
 /// The terminal's line once the default boot is up. Kept in sync with
-/// `programs/terminal`.
+/// `services/terminal`.
 const READY_MARKER: &str = "terminal: READY for injection";
 
 /// What the host types at the shell: a program whose spawn runs procmgr's
@@ -343,7 +343,7 @@ fn route(target: Target) -> Route
         // function the release build keeps out of line, as it does not
         // `memmgr::select`.
         Target::Memmgr => Route::Hardware(Breakpoint {
-            binary: "services/memmgr",
+            binary: "system/services/memmgr",
             bias_line: MEMMGR_BIAS,
             function: "memmgr::admit",
             take: MEMMGR_RECEIVE_STACKS,
@@ -353,14 +353,14 @@ fn route(target: Target) -> Route
         // wedge needs no particular thread, and a boot of 1 CPU has the main
         // one alone.
         Target::MemmgrLoop => Route::Hardware(Breakpoint {
-            binary: "services/memmgr",
+            binary: "system/services/memmgr",
             bias_line: MEMMGR_BIAS,
             function: "memmgr::admit",
             take: breakpoint_kill::Take::Any,
             deed: Deed::Spin,
         }),
         Target::MemmgrDeadlock => Route::Hardware(Breakpoint {
-            binary: "services/memmgr",
+            binary: "system/services/memmgr",
             bias_line: MEMMGR_BIAS,
             function: "memmgr::admit",
             take: breakpoint_kill::Take::Any,
@@ -368,7 +368,7 @@ fn route(target: Target) -> Route
         }),
         // A request worker (the main thread is one), in the spawn's create.
         Target::Procmgr => Route::Hardware(Breakpoint {
-            binary: "services/procmgr",
+            binary: "system/services/procmgr",
             bias_line: PROCMGR_BIAS,
             function: "procmgr::handle_create",
             take: breakpoint_kill::Take::Any,
@@ -376,7 +376,7 @@ fn route(target: Target) -> Route
         }),
         // The reaper thread, never the main thread, in the program's reap.
         Target::ProcmgrReaper => Route::Hardware(Breakpoint {
-            binary: "services/procmgr",
+            binary: "system/services/procmgr",
             bias_line: PROCMGR_BIAS,
             function: "procmgr::process::reap_dead",
             take: breakpoint_kill::Take::Any,

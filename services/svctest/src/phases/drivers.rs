@@ -15,9 +15,9 @@
 //! reply the driver's `UNAUTHORIZED` at once, without blocking for input or
 //! consuming a byte. The serial, input, and entropy drivers are part of every
 //! boot's device set; the framebuffer case skips on a headless boot (CI's debug
-//! svctest cells), where devmgr runs no framebuffer driver. The svctest image
-//! stages no program, so no terminal reads the input driver or the UART beside
-//! the phases.
+//! svctest cells), where devmgr runs no framebuffer driver. The svctest
+//! staging drops the terminal's recipe, so no terminal reads the input driver
+//! or the UART beside the phases.
 //!
 //! The stray-cap flood phase checks the serial, input, entropy, RTC, and
 //! framebuffer drivers' cap hygiene: a cap a request carries that the driver
@@ -561,7 +561,7 @@ fn hwrng_read_phase(caps: &Caps)
 
 /// The entropy driver's process name: its install path, which devmgr creates
 /// it with as its `argv[0]`.
-const HWRNG_NAME: &[u8] = b"/services/drivers/virtio-rng";
+const HWRNG_NAME: &[u8] = b"/system/services/drivers/virtio-rng";
 
 /// How long the restart phase waits, at most, for the killed driver to be
 /// gone and its ordinal withdrawn.

@@ -50,7 +50,7 @@ client reuses the same wire without inheriting ANSI's colour vocabulary.
 
 | Consumer | Use |
 |---|---|
-| [`programs/terminal`](../../programs/terminal/README.md) | Holds one `AnsiParser` in its output sink; the framebuffer path emits `FB_SET_ATTRS` on `Event::Attrs` and `FB_WRITE_BYTES` on `Event::Text`. The serial mirror is fed the raw bytes (ANSI passes through unchanged). |
+| [`services/terminal`](../../services/terminal/README.md) | Holds one `AnsiParser` in its output sink; the framebuffer path emits `FB_SET_ATTRS` on `Event::Attrs` and `FB_WRITE_BYTES` on `Event::Text`. The serial mirror is fed the raw bytes (ANSI passes through unchanged). |
 
 ---
 
@@ -66,5 +66,5 @@ client reuses the same wire without inheriting ANSI's colour vocabulary.
 ## Summarized By
 
 [programs/fb-charset/README.md](../../programs/fb-charset/README.md),
-[programs/terminal/README.md](../../programs/terminal/README.md),
-[services/drivers/framebuffer/README.md](../../services/drivers/framebuffer/README.md)
+[services/drivers/framebuffer/README.md](../../services/drivers/framebuffer/README.md),
+[services/terminal/README.md](../../services/terminal/README.md)

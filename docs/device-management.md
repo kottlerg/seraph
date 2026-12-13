@@ -78,7 +78,7 @@ boundary devmgr sits inside.
 
 devmgr's hardware, platform, and scheduling authority is only what it receives at bootstrap
 (the platform set init delegates, plus the SchedControl band procmgr delivers in its
-`ProcessInfo`) and the `/services/drivers/` cap svcmgr sends after handover (see Driver
+`ProcessInfo`) and the `/system/services/drivers/` cap svcmgr sends after handover (see Driver
 binary sources). Its authority is not re-delegable after bootstrap: init exits, and svcmgr
 treats devmgr as `restart = never`, `critical = yes`, so devmgr's death triggers a graceful
 shutdown.
@@ -193,12 +193,12 @@ its own or devmgr withdrew it:
    counted and never handed out again, for the rest of the boot.
 
 Only devmgr can release the hold. procmgr serves `RELEASE_HOLD` only on the release token the
-driver's create reply carries, a capability badged with the driver's process badge and a verb bit
-no process badge carries, and refuses it on the driver's process handle and on every copy of the
-driver's own procmgr capability (procmgr's
-[§ Label 3](../services/procmgr/docs/ipc-interface.md#label-3-release_hold)). devmgr keeps the
-token with the device and passes it to no one, so a compromised driver that granted its procmgr
-capability onward before it died cannot have its frames freed early.
+driver's create reply carries, a capability badged with a badge of kind
+`procmgr_labels::RELEASE_TOKEN` over the driver's process badge, and refuses it on the driver's
+process handle and on every copy of the driver's own procmgr capability (procmgr's [§ Label
+3](../services/procmgr/docs/ipc-interface.md#label-3-release_hold)). devmgr keeps the token with the
+device and passes it to no one, so a compromised driver that granted its procmgr capability onward
+before it died cannot have its frames freed early.
 
 A frame a client lends a driver for a registered region (the memory capability a virtio-blk client
 registers) is on the client's memmgr record, which no hold covers. devmgr holds it instead, by a
@@ -883,63 +883,63 @@ devmgr loads driver binaries from one of two places:
   bootstrap rounds, with any platform description table a root mount needs; each module's round
   words carry its size and its bundle entry name, which devmgr gives procmgr to verify the module
   under. devmgr tells a module by its content: it reads the declaration of each ELF image, parses
-  valid UTF-8 text named under `/config/devmgr/platform/` as a platform description table (a
+  valid UTF-8 text named under `/system/config/devmgr/platform/` as a platform description table (a
   bundled table keeps the boot-module role, [signing.md](signing.md) § Configuration), and logs and
   releases anything else. It binds the PCI and platform records those declarations match in the
   boot settle batch (the IOMMU family record in a batch of its own before it), and spawns every
   driver via `procmgr_labels::CREATE_PROCESS`. A bundle copy runs only in the pass that binds it,
   apart from devmgr's copy of the IOMMU driver's image, from which every restart of that driver
   starts (§ IOMMU Driver Restart); a device added later, a disk included, binds the copy under
-  `/services/drivers/` at the auxiliary tier ([driver-binding.md](driver-binding.md) § Declaration
-  Bounds).
+  `/system/services/drivers/` at the auxiliary tier ([driver-binding.md](driver-binding.md) §
+  Declaration Bounds).
 - **On-disk rootfs** — non-essentials (the serial and framebuffer drivers of the consoles, the
   per-arch RTC, bound to its platform record, the [virtio-input keyboard
   driver](../services/drivers/virtio/input/README.md), the debug port's virtio-console driver, the
   virtio-rng driver, the [TPM driver](../services/drivers/tpm/README.md), and the test-only
-  `test-dma`) live at `/services/drivers/` and are created by `procmgr_labels::CREATE_PROCESS` from
-  a copy of the run procmgr verified for the file (`READ_VERIFIED`, driver role) that the
-  directory's signed `index` names. The test-only `test-fault` binary lives in `/tests/drivers/`,
-  which no boot-time pass reads; devmgr binds it only on `devmgr_labels::BIND_DRIVERS` (gated on
-  `BIND_AUTHORITY`, which only svctest's seed-only `devmgr.bind` cap carries), so a boot without
-  svctest binds none. Every binary there carries its declaration in the ELF note section
-  `.note.seraph.driver`; devmgr reads the declaration of each named entry's verified body once
-  `SET_DRIVERS_DIR` arrives and binds the PCI devices still unbound: virtio-input, virtio-console,
-  virtio-rng, and test-dma, none of which is on the read-the-disk critical path, ship only there
-  and are bound there. A device whose declaration takes its interrupt as optional and for which
-  devmgr can give no wired line (for instance, its line lies outside the Interrupt range devmgr
-  holds) is delivered a resource list with no `Interrupt` resource, and its driver polls its queue.
-  Post-handover, svcmgr walks its universal root to `/services/drivers/` and
-  hands devmgr that subtree cap via `devmgr_labels::SET_DRIVERS_DIR` (gated by
-  `DRIVERS_DIR_AUTHORITY`, minted from the devmgr-registry source init endows svcmgr with; sent at
-  `LOOKUP | READ | READDIR` rights only — devmgr lists the directory and cannot reach outside the
-  drivers subtree), with the directory's absolute path as a name block, under which devmgr names
-  each driver it starts (`<path>/<entry>`), and, when the walk finds it, the directory of the
-  platform description tables as an optional second cap at the same rights
-  ([driver-binding.md](driver-binding.md#platform-description-tables) § Platform Description
-  Tables). The handshake is specified in
+  `test-dma`) live at `/system/services/drivers/` and are created by
+  `procmgr_labels::CREATE_PROCESS` from a copy of the run procmgr verified for the file
+  (`READ_VERIFIED`, driver role) that the directory's signed `index` names. The test-only
+  `test-fault` binary lives in `/system/tests/drivers/`, which no boot-time pass reads; devmgr binds
+  it only on `devmgr_labels::BIND_DRIVERS` (gated on `BIND_AUTHORITY`, which only svctest's
+  seed-only `devmgr.bind` cap carries), so a boot without svctest binds none. Every binary there
+  carries its declaration in the ELF note section `.note.seraph.driver`; devmgr reads the
+  declaration of each named entry's verified body once `SET_DRIVERS_DIR` arrives and binds the PCI
+  devices still unbound: virtio-input, virtio-console, virtio-rng, and test-dma, none of which is on
+  the read-the-disk critical path, ship only there and are bound there. A device whose declaration
+  takes its interrupt as optional and for which devmgr can give no wired line (for instance, its
+  line lies outside the Interrupt range devmgr holds) is delivered a resource list with no
+  `Interrupt` resource, and its driver polls its queue. Post-handover, svcmgr walks its universal
+  root to `/system/services/drivers/` and hands devmgr that subtree cap via
+  `devmgr_labels::SET_DRIVERS_DIR` (gated by `DRIVERS_DIR_AUTHORITY`, minted from the
+  devmgr-registry source init endows svcmgr with; sent at `LOOKUP | READ | READDIR` rights only —
+  devmgr lists the directory and cannot reach outside the drivers subtree), with the directory's
+  absolute path as a name block, under which devmgr names each driver it starts (`<path>/<entry>`),
+  and, when the walk finds it, the directory of the platform description tables as an optional
+  second cap at the same rights ([driver-binding.md](driver-binding.md#platform-description-tables)
+  § Platform Description Tables). The handshake is specified in
   [`services/init/docs/bootstrap.md`](../services/init/docs/bootstrap.md) and
   [`services/svcmgr/docs/ipc-interface.md`](../services/svcmgr/docs/ipc-interface.md). Devmgr
   replies SUCCESS before doing any spawn work so svcmgr never blocks on driver bring-up; the actual
   walk + verified reads + `CREATE_PROCESS` + bootstrap rounds, and the settle of those drivers, run
-  on devmgr's control thread after the reply, while its registry workers go on serving; a query
-  that would find no driver waits until the settle has ended. The spawn is at-most-once per boot,
-  apart from the restart of a served driver that dies, which devmgr serves at the class's next
-  ordinal ([Driver Restart](../services/devmgr/docs/responsibilities.md#driver-restart)), and the
-  retry of a drivers-directory start or restart whose verified read or create procmgr refuses with
-  an error a later one can outlive ([Create
-  retry](../services/devmgr/docs/responsibilities.md#create-retry)); on failure (binary missing, ELF
-  corrupt, hardware-carve failure, OOM, a driver that died or did not report ready within the settle
-  bound, etc.) devmgr replies `devmgr_errors::NO_DEVICE` on subsequent `QUERY_DEVICE` calls on the
-  rtc, input, hwrng, and debug-port classes and clients ([timed](../services/timed/README.md)
-  degrades to its no-RTC path; the terminal, today's only input class consumer, keeps waiting, and
-  [entropyd](../services/entropyd/README.md) waits on its class watch). Before `SET_DRIVERS_DIR`
-  arrives the reply is the same `NO_DEVICE`, so a client that cannot proceed without the device
-  waits on a `WATCH_CLASS` watch ([driver-binding.md](driver-binding.md) § Device Classes; the
-  terminal, entropyd, the GDB stub and the debug-echo fixture do), while a client with a no-device
-  path treats the first `NO_DEVICE` as terminal (`devmgr_errors::NO_DEVICE` in `shared/ipc` owns the
-  rule). Keeping non-essentials out of the boot bundle keeps the ESP-loaded image to what the system
-  needs before the rootfs is mounted, so on-disk loading is preferred for anything not on the
-  read-the-disk-in-the-first-place critical path.
+  on devmgr's control thread after the reply, while its registry workers go on serving; a query that
+  would find no driver waits until the settle has ended. The spawn is at-most-once per boot, apart
+  from the restart of a served driver that dies, which devmgr serves at the class's next ordinal
+  ([Driver Restart](../services/devmgr/docs/responsibilities.md#driver-restart)), and the retry of a
+  drivers-directory start or restart whose verified read or create procmgr refuses with an error a
+  later one can outlive ([Create retry](../services/devmgr/docs/responsibilities.md#create-retry));
+  on failure (binary missing, ELF corrupt, hardware-carve failure, OOM, a driver that died or did
+  not report ready within the settle bound, etc.) devmgr replies `devmgr_errors::NO_DEVICE` on
+  subsequent `QUERY_DEVICE` calls on the rtc, input, hwrng, and debug-port classes and clients
+  ([timed](../services/timed/README.md) degrades to its no-RTC path; the terminal, today's only
+  input class consumer, keeps waiting, and [entropyd](../services/entropyd/README.md) waits on its
+  class watch). Before `SET_DRIVERS_DIR` arrives the reply is the same `NO_DEVICE`, so a client that
+  cannot proceed without the device waits on a `WATCH_CLASS` watch
+  ([driver-binding.md](driver-binding.md) § Device Classes; the terminal, entropyd, the GDB stub and
+  the debug-echo fixture do), while a client with a no-device path treats the first `NO_DEVICE` as
+  terminal (`devmgr_errors::NO_DEVICE` in `shared/ipc` owns the rule). Keeping non-essentials out of
+  the boot bundle keeps the ESP-loaded image to what the system needs before the rootfs is mounted,
+  so on-disk loading is preferred for anything not on the read-the-disk-in-the-first-place critical
+  path.
 
 Storage-side cap delegation downstream of devmgr (whole-disk
 endpoint → vfsd → partition-scoped endpoint → fs driver) is

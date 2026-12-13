@@ -69,7 +69,7 @@ const FIXTURE_PUBLISH_WAIT_MS: u64 = 10_000;
 /// End to end: a terminal fault of a thread other than the main thread of a
 /// supervised service reaches svcmgr, which restarts the service under its
 /// `restart = on-failure` policy. The `crasher` fixture's `worker-fault`
-/// role (`rootfs/config/svcmgr/tests/crasher-worker.svc`) serves
+/// role (`rootfs/system/config/svcmgr/tests/crasher-worker.svc`) serves
 /// `ipc::restart_probe_labels` on the name it provides: the phase reads the
 /// instance's nonce, has a worker thread fault, and reads the nonce again
 /// through the same SEND. procmgr's teardown stops the old instance's main
@@ -127,7 +127,7 @@ const BOOT_FAULT_NAME: &[u8] = b"crasher.boot";
 /// bootstrap request, on its first launch and on a restart, by its restart
 /// policy (`services/svcmgr/docs/restart-protocol.md` § Death detection). The
 /// `crasher` fixture's `boot-fault` role
-/// (`rootfs/config/svcmgr/tests/crasher-boot.svc`, `restart = on_failure`)
+/// (`rootfs/system/config/svcmgr/tests/crasher-boot.svc`, `restart = on_failure`)
 /// removes the token [`BOOT_FAULT_TOKEN`] and faults before its request when
 /// it finds it, and otherwise serves `ipc::restart_probe_labels` on the name
 /// it provides. The data partition ships the token, so the first launch dies
@@ -209,7 +209,7 @@ const ONE_SHOT_LINES: [&[u8]; 2] = [
 /// under `restart = never`, and does not restart it
 /// (`services/svcmgr/docs/restart-protocol.md` § Supervision hierarchy). The
 /// `crasher` fixture's `worker-fault` role
-/// (`rootfs/config/svcmgr/tests/crasher-once.svc`, `restart = never`) serves
+/// (`rootfs/system/config/svcmgr/tests/crasher-once.svc`, `restart = never`) serves
 /// `ipc::restart_probe_labels` on the name it provides: the phase reads the
 /// instance's nonce, has a worker thread fault, and requires, in logd's
 /// history and stamped after the fault, svcmgr's `service died:` line for the
@@ -339,13 +339,13 @@ pub(super) struct Listed
 
 /// sessiond's recipe, a stop source (`stop_source = program`) of the default
 /// service set, which svctest requires staged ([`super::fixtures`]).
-pub(super) const SESSIOND_RECIPE: &str = "/config/svcmgr/services/sessiond.svc";
+pub(super) const SESSIOND_RECIPE: &str = "/system/config/svcmgr/services/sessiond.svc";
 
 /// The name procmgr lists `stopsrc`'s job under: the first word of its argv,
 /// the path of the shared service fixture the job is created from. The
 /// fixture's own instances, which svcmgr creates with their recipes' argv, are
 /// listed as `service-modes`, and no other process is created from that path.
-const STOPSRC_PATH: &[u8] = b"/tests/fixtures/service-modes";
+const STOPSRC_PATH: &[u8] = b"/system/tests/fixtures/service-modes";
 
 /// The pages of the job [`check_source_contained`] has `stopsrc` start: one,
 /// since only its process is looked for.

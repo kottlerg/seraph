@@ -1,20 +1,21 @@
 # ubench
 
 The userspace benchmark suite: it measures, in cycles, what the system's userspace paths cost a
-process, and logs one result line per measurement. It is a harness, installed as `/tests/ubench`
-([docs/testing.md § Sysroot layout](../../docs/testing.md#sysroot-layout)), and the CI `bench`
-cell boots it under icount beside the ktest benchmarks
-([docs/testing.md § Benchmarks](../../docs/testing.md#benchmarks-bench-cell)).
+process, and logs one result line per measurement. It is a harness, installed as
+`/system/tests/ubench` ([docs/testing.md § Sysroot layout](../../docs/testing.md#sysroot-layout)),
+and the CI `bench` cell boots it under icount beside the ktest benchmarks ([docs/testing.md §
+Benchmarks](../../docs/testing.md#benchmarks-bench-cell)).
 
 ---
 
 ## Running
 
 svcmgr spawns ubench from
-[`rootfs/config/svcmgr/tests/ubench.svc`](../../rootfs/config/svcmgr/tests/ubench.svc), which
-svcmgr does not scan. To run it, stage it with `mkdisk --ubench`, which copies the recipe into
-`/config/svcmgr/services/`, removes every recipe that starts a program (the terminal among them,
-so that it adds no output of its own to the framebuffer `console_write` measures), and stages
+[`rootfs/system/config/svcmgr/tests/ubench.svc`](../../rootfs/system/config/svcmgr/tests/ubench.svc),
+which svcmgr does not scan. To run it, stage it with `mkdisk --ubench`, which copies the recipe into
+`/system/config/svcmgr/services/`, removes every recipe that starts a program and the terminal's
+recipe by name (so that the terminal adds no output of its own to the framebuffer `console_write`
+measures), and stages
 sessiond's test recipe over its default ([docs/testing.md § Gating](../../docs/testing.md#gating));
 logd's framebuffer sink, at its default level of critical, draws no line of a run that fails
 nothing:
@@ -53,7 +54,7 @@ services/ubench/
     ├── shmem_ring.rs      # shmem_ring: the stdio pipe's byte ring
     ├── pipeline.rs        # pipeline: a producer and a consumer thread, neither pinned
     ├── console.rs         # console_write: FB_WRITE_BYTES to the framebuffer driver
-    ├── fsbench.rs         # fsbench: /tests/fixtures/programs/fsbench at its full counts
+    ├── fsbench.rs         # fsbench: /system/tests/fixtures/programs/fsbench at its full counts
     ├── empty_window.rs    # empty_window: two counter reads with nothing between them
     ├── fault_rate.rs      # fault_rate: one faulting process per CPU, timed from CPU 0
     └── tlb_reach.rs       # tlb_reach: dependent reads in a demand region, 4 MiB and 256 MiB
@@ -79,8 +80,8 @@ untimed warm-up iterations before its timed ones, on a settled CPU (§ Settled C
 | `cap_lookup` | `threads=1\|4\|8 slots=distinct\|shared` | 16 `SYS_CAP_INFO` calls reading `CAP_INFO_TAG_RIGHTS` of a Notification cap (`calls=`), each of which resolves the handle in ubench's `CSpace`, pins the object, reads the slot's tag and rights and drops the pin ([core/kernel/docs/capability-internals.md § Storage: Hybrid Radix Directory](../../core/kernel/docs/capability-internals.md#storage-hybrid-radix-directory)), taken by k threads at once: thread i is pinned to CPU i and opens its own counters there. `distinct` gives each thread a cap of its own to a Notification of its own, so no two threads share a slot or an object; `shared` gives every thread one cap. The line of k holds every thread's samples. A count above the CPUs online logs a SKIP line | 256 per thread, after 32 |
 | `shmem_ring` | `bytes=64\|512\|4096\|65536 wrap=no\|yes` | `bytes` moved through a byte ring of the stdio pipe's capacity, 2048 bytes ([shared/shmem](../../shared/shmem/README.md), `runtime/ruststd/src/sys/pipe/seraph.rs`): `SpscWriter::write` of what fits, `SpscReader::read` of it, until every byte passed, as a pipe's writer and reader take turns. One thread does both, so a sample is the copies and the index updates, with no notification or IPC. The ring copies a write or a read as two segments where it passes the body's end, so every sample starts at a stated ring index, reached by an untimed transfer before it. `wrap=no` starts at index 0, where no copy splits. `wrap=yes` starts half the transfer, or half the ring when the transfer is larger, before the body's end: the first write and read split into halves, as does every ring-full of a larger transfer | 256 per size and `wrap`, after 16 |
 | `pipeline` | `work=0\|1024\|8192\|65536` | A window of 64 items, 64 bytes each, passed from a producer thread to a consumer thread through a byte ring of the stdio pipe's capacity, 2048 bytes, with the pipe's doorbell protocol ([shared/shmem § Doorbell protocol](../../shared/shmem/README.md#doorbell-protocol)); each side runs `work` iterations of a multiply-add chain per item, a fixed instruction count wherever it runs. Neither thread is pinned: ubench's thread spawns the producer and the producer the consumer. ubench's thread times the window from CPU 0 (below) | 32 per `work`, after a calibration and 2 |
-| `console_write` | `bytes=64\|4096` | `bytes` of text, lines of 63 letters and a newline, sent to the framebuffer driver as `FB_WRITE_BYTES` calls of at most 512 bytes each, as the terminal sends its child's output (`programs/terminal/src/output.rs`). Before each size's warm-up, untimed writes of 4096 bytes fill the screen, so every timed write of either size scrolls it, whatever the screen held before | 64 per size, after 16 |
-| `fsbench` | — | [`/tests/fixtures/programs/fsbench`](../fixtures/fsbench/README.md) spawned with no iteration count, its full benchmark, which logs its own `fsbench.read`, `fsbench.write` and `fsbench.open` lines | as fsbench's |
+| `console_write` | `bytes=64\|4096` | `bytes` of text, lines of 63 letters and a newline, sent to the framebuffer driver as `FB_WRITE_BYTES` calls of at most 512 bytes each, as the terminal sends its child's output (`services/terminal/src/output.rs`). Before each size's warm-up, untimed writes of 4096 bytes fill the screen, so every timed write of either size scrolls it, whatever the screen held before | 64 per size, after 16 |
+| `fsbench` | — | [`/system/tests/fixtures/programs/fsbench`](../fixtures/fsbench/README.md) spawned with no iteration count, its full benchmark, which logs its own `fsbench.read`, `fsbench.write` and `fsbench.open` lines | as fsbench's |
 | `empty_window` | — | Two counter reads with nothing between them: the offset every other line includes ([docs/testing.md § Benchmarks](../../docs/testing.md#benchmarks-bench-cell)) | 1024, after 64 |
 | `fault_rate` | `procs=1\|2\|4\|8 pages=16` | A window in which k processes, process i pinned to CPU i, each take the first store into 16 chunks of a region of its own, `DEMAND_CHUNK_PAGES` pages each, so that memmgr backs `window_ops=` 16·k chunks, one fault each. Each process is [`program-modes faultstorm`](../fixtures/program-modes/README.md#faultstorm) in `touch` and the `paired` layout, whose chunks no fault's window joins; between two windows each replaces its region with a fresh one, untimed. So each window draws the frames the processes' previous regions freed, after the untimed windows, a frame state the row sets itself. The turns of the replacement's requests fill memmgr's caches to their bound ([memmgr Memory Pool § Per-CPU caches](../memmgr/docs/memory-pool.md#per-cpu-caches)). At one CPU in the bench cell's 512 MiB a receive thread's run cache holds 32 chunks (`CACHE_CHUNKS_MAX`), so a window's 16 chunks take half of it: the line at one CPU measures demand faults served from the caches, with no refill in the window, and fails when its windows held one (`refill` holds, below). A 17th chunk would put a refill in every window. A refill's selection from the pool walks the free pool's trees, whose layout the boot's host-timed history leaves and no benchmark can set, so no row gates its cost: it is reported, ungated, in the upper percentiles of `fault_fill` and `fault_scaling` and in the lines at more than one CPU, where the bound is 15 chunks and the windows hold refills. ubench's thread times the window from CPU 0 (below). A count above the CPUs online logs a SKIP line | 16 per count, after a calibration and 2 |
 | `tlb_reach` | `mib=4\|256` | 4096 dependent 8-byte reads (`accesses=`) in one demand region of 256 MiB, each read's word holding the address of the next: a chase round one random cycle (Sattolo's shuffle, fixed seed) through 32768 words, each alone in its aligned pair of cache lines and at the same offset in its page in either case. `mib=256` puts each word in a page of its own, every other page of the region; `mib=4` packs 32 into each of the region's first 1024 pages | 64 per case, after 8 (one lap of the cycle) |

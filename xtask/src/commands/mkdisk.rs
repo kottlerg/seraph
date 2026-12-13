@@ -10,7 +10,7 @@
 //! regenerate `disk.img` (and `disk-data.img` under `--split-data`) at the
 //! requested block size without invoking cargo. The pack checks the images it
 //! writes ([`crate::image_check`]). Hand-staging a test recipe (copying it
-//! from `sysroot/config/svcmgr/tests/` into `sysroot/config/svcmgr/services/`)
+//! from `sysroot/system/config/svcmgr/tests/` into `sysroot/system/config/svcmgr/services/`)
 //! requires `--repack-only`, since a normal re-mirror is authoritative and
 //! would prune the hand-added file.
 //!

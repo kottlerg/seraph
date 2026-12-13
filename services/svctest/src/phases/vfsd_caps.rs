@@ -12,8 +12,8 @@
 //! A cap reaches that endpoint only through the cap vfsd mints for a
 //! synthetic intermediate directory, `SEND_GRANT`; the system root is `SEND`
 //! alone. The phase mounts the data partition over [`SHADOWED_DIR`], which
-//! makes `/config` such a directory, with a fall-through to the root
-//! filesystem's `/config`. Each request carries the Receive right of fresh
+//! makes `/system/config` such a directory, with a fall-through to the root
+//! filesystem's `/system/config`. Each request carries the Receive right of fresh
 //! endpoints, and once it is answered a call on each endpoint must fail with
 //! `NoReceiver`: the kernel fails it at once when no capability with the
 //! Receive right is left (docs/ipc-design.md § Endpoints), and queues it while
@@ -83,7 +83,7 @@ struct Case
     expected: u64,
 }
 
-/// The requests on `/config`: a label outside `NS_*` (`FS_SESSION`, which
+/// The requests on `/system/config`: a label outside `NS_*` (`FS_SESSION`, which
 /// std's create sends through a parent directory's cap), and each path of the
 /// namespace dispatcher: a lookup and a listing served by the fall-through to
 /// the root filesystem, and a lookup and a stat served by vfsd's own tree.
@@ -167,9 +167,9 @@ fn send_with_stray_caps(dir: u64, case: &Case, ipc_buf: *mut u64)
 }
 
 /// Mount the data partition over [`SHADOWED_DIR`], send each of [`CASES`]
-/// with stray caps on the synthetic `/config`, then mount the partition at
+/// with stray caps on the synthetic `/system/config`, then mount the partition at
 /// `/data` again and set the cwd to it. With the data partition named for
-/// `/data` alone ([`data_named_for_data_path`]) nothing can make `/config`
+/// `/data` alone ([`data_named_for_data_path`]) nothing can make `/system/config`
 /// synthetic, and the phase is skipped.
 fn stray_caps_phase(caps: &Caps)
 {
@@ -191,11 +191,19 @@ fn stray_caps_phase(caps: &Caps)
     let ipc_buf = current_ipc_buf();
     let root = std::os::seraph::root_dir_cap();
     assert_ne!(root, 0, "vfsd_namespace_stray_caps: no root_dir_cap");
-    let (config, kind, _) = ns_lookup(root, b"config", 0xFFFF, ipc_buf)
-        .unwrap_or_else(|e| panic!("vfsd_namespace_stray_caps: NS_LOOKUP(/, config): {e:#x}"));
+    let (system, kind, _) = ns_lookup(root, b"system", 0xFFFF, ipc_buf)
+        .unwrap_or_else(|e| panic!("vfsd_namespace_stray_caps: NS_LOOKUP(/, system): {e:#x}"));
     assert_eq!(
         kind, 1,
-        "vfsd_namespace_stray_caps: /config must be a directory"
+        "vfsd_namespace_stray_caps: /system must be a directory"
+    );
+    let (config, kind, _) = ns_lookup(system, b"config", 0xFFFF, ipc_buf).unwrap_or_else(|e| {
+        panic!("vfsd_namespace_stray_caps: NS_LOOKUP(/system, config): {e:#x}")
+    });
+    let _ = syscall::cap_delete(system);
+    assert_eq!(
+        kind, 1,
+        "vfsd_namespace_stray_caps: /system/config must be a directory"
     );
     for case in &CASES
     {
@@ -214,7 +222,7 @@ fn stray_caps_phase(caps: &Caps)
     std::env::set_current_dir("/data")
         .expect("vfsd_namespace_stray_caps: set_current_dir(/data) after the remount");
     std::os::seraph::log!(
-        "vfsd_namespace_stray_caps: vfsd deleted the caps of {} requests on /config",
+        "vfsd_namespace_stray_caps: vfsd deleted the caps of {} requests on /system/config",
         CASES.len()
     );
 }
@@ -225,7 +233,7 @@ const UNDELIVERED_LOOKUP_CHILD_ROLE: &str = "undelivered-lookup-child";
 /// An entry of the root filesystem's `/` that no mount shadows, so vfsd
 /// answers its lookup on the system root through the fall-through call to the
 /// root filesystem.
-const FALLTHROUGH_NAME: &[u8] = b"tests";
+const FALLTHROUGH_NAME: &[u8] = b"system";
 
 /// Fall-through lookups the child makes with no slot free for the reply's
 /// node cap. Each such reply, left with the cap in vfsd's `CSpace`, would
@@ -323,7 +331,7 @@ fn undelivered_lookup_child_main() -> !
 /// own `CSpace`, so any holder of a namespace cap could fill it.
 fn undelivered_lookup_phase(_: &Caps)
 {
-    let status = std::process::Command::new("/tests/svctest")
+    let status = std::process::Command::new("/system/tests/svctest")
         .arg(UNDELIVERED_LOOKUP_CHILD_ROLE)
         .status()
         .expect("vfsd_undelivered_lookup_caps: spawning undelivered-lookup-child failed");

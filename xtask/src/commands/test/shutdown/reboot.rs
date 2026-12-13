@@ -42,7 +42,7 @@ use crate::socket_dir::SocketDir;
 use crate::util::{require_tool, step};
 
 /// The fixture's recipe, as `cargo xtask build` installs it under
-/// `config/svcmgr/tests/`, staged into `config/svcmgr/services/` for the boot.
+/// `system/config/svcmgr/tests/`, staged into `system/config/svcmgr/services/` for the boot.
 const RECIPE: &str = "reboot.svc";
 
 /// The fixture's line before it sends `REBOOT`. Kept in sync with
@@ -66,7 +66,7 @@ const EXIT_TIMEOUT: Duration = Duration::from_secs(30);
 /// the boot.
 pub(super) fn run(ctx: &Context, args: &CaseArgs) -> Result<()>
 {
-    let services = ctx.sysroot.join("config").join("svcmgr");
+    let services = ctx.sysroot.join("system/config/svcmgr");
     let staged = services.join("services").join(RECIPE);
     let source = services.join("tests").join(RECIPE);
     // Read before staging, so a failed staging repack cannot change the

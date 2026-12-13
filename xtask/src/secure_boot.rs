@@ -7,7 +7,7 @@
 //! Authenticode signature of the installed bootloader, development keys, and
 //! the enrolment of keys in a firmware variable store.
 //!
-//! - [`DbKey`]: the configured key the build signs `/boot/boot.efi` with,
+//! - [`DbKey`]: the configured key the build signs `/system/kernel/boot.efi` with,
 //!   from [`ENV_SECURE_BOOT_KEY`] and [`ENV_SECURE_BOOT_CERT`]; with none
 //!   configured the bootloader is not signed, and Secure Boot stays optional.
 //! - [`sign`]: `sbsign`, then `sbverify` against the key's certificate.

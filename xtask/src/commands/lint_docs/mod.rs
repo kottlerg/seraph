@@ -2247,7 +2247,7 @@ mod tests
     {
         let doc = device_doc(
             " `services/blk/`, `services/*/src/`, `services/gone/`, `services/blk/src/main.rs/`, \
-             `/config/guest/`",
+             `/system/config/guest/`",
             "git diff --stat \"$B\" <head> -- services/blk/ core/moved/",
         );
         let diags = coverage_check(&doc);

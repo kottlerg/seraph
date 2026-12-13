@@ -47,7 +47,7 @@ use ipc::{IpcMessage, memmgr_errors, memmgr_labels};
 use crate::harness::{IdleSpan, Outcome, calibrate, elapsed_us, report, settle, skip};
 
 /// Where the build installs the fixture whose `faultstorm` mode faults.
-const PROGRAM_MODES: &str = "/tests/fixtures/programs/program-modes";
+const PROGRAM_MODES: &str = "/system/tests/fixtures/programs/program-modes";
 
 /// The process counts measured.
 const PROCS: [u32; 4] = [1, 2, 4, 8];

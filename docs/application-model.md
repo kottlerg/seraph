@@ -310,12 +310,14 @@ A process is created from an app inside a job of its session:
   scratch and records are freed when its last process ends.
 - **Same-app children.** A process starts a program of its own seal as a same-app child, which runs
   under its creator's view. A process of the app's own identity may start any program-role file of
-  its seal, a hidden entry's among them.
+  its seal, a hidden entry's among them. The leader never starts a same-app child, since one would
+  run under the leader's whole view: it runs a program of its own app as a job, which gets a launch
+  view.
 - **Another app's entry.** A process in a job launches another app's entry through the job badge,
   so the child gets that app's launch view, built from what the job holds, never its parent's.
 
 The launch view itself, the trees passed down a job, and the working directory's rule are
-[Namespace Model](namespace-model.md)'s (design intent there; #2119).
+[Namespace Model](namespace-model.md)'s (§ Views, design intent there).
 
 ---
 
@@ -426,7 +428,8 @@ transport of one app (#683, v0.9.0).
 - The image store and the image set are written when the image is built, by xtask's packer, and
   change only with the image.
 - The machine store and the machine set arrive with a provisioning statement signed off the
-  machine.
+  machine or, design intent ([#1416](https://github.com/kottlerg/seraph/issues/1416), v0.5.0), on
+  it by its local signer ([signing.md](signing.md) § Configuration, Local signer).
 - On the running system, the updater is the one writer of stores and sets (#2176, v0.9.0): it
   installs apps into the machine's store and into owners' stores for their owners, and has the
   sets it replaces signed. procmgr stays the only verifier of signatures, and the system itself is

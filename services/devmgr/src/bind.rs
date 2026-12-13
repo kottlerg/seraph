@@ -10,7 +10,7 @@
 //!
 //! Two passes bind: the boot pass, over the declarations of the boot modules
 //! devmgr holds, in the boot settle batch; and the drivers-directory pass,
-//! over the declarations of the `/services/drivers/` entries, once svcmgr
+//! over the declarations of the `/system/services/drivers/` entries, once svcmgr
 //! hands devmgr that directory. Each pass collects the declarations that
 //! match an unbound record ([`crate::decls`]) into a
 //! [`MatchTable`], walks the records in record order, and binds each to the
@@ -285,7 +285,7 @@ pub fn boot_pass(
 }
 
 /// The drivers-directory pass: read the signed index of `dir_cap`, the
-/// `/services/drivers/` directory svcmgr handed devmgr or a `BIND_DRIVERS`
+/// `/system/services/drivers/` directory svcmgr handed devmgr or a `BIND_DRIVERS`
 /// request's directory ([`decls::DirIndex`]), have procmgr read and verify
 /// each entry the index names as a driver image, its body the one the index
 /// holds, read the declaration of each verified one

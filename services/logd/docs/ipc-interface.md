@@ -178,7 +178,7 @@ that sets no level logs at info.
   `env` key ([`.svc` Service Definitions](../../svcmgr/docs/service-definitions.md)
   § `argv` / `env`), a spawner with `Command::env`. The services init
   spawns (procmgr, devmgr, vfsd, and svcmgr) take their level from the
-  boot bundle's log-level configuration, `/config/init/log-levels.conf` (installed from
+  boot bundle's log-level configuration, `/system/config/init/log-levels.conf` (installed from
   `services/init/log-levels.conf`), which init reads at boot and passes to each as its `SERAPH_LOG`
   entry ([init bootstrap](../../init/docs/bootstrap.md) § Log levels); svcmgr only binds the
   services init spawns, so an `env` key in their `.svc` recipes reaches nothing. A driver devmgr
@@ -410,7 +410,7 @@ master-log source and publishes them seed-only as `logd.query` and
 ([`.svc` Service Definitions](../../svcmgr/docs/service-definitions.md) § `seed`),
 so only a recipe that seeds a name holds it. The two differ only in the pool a
 subscription on them draws from (§ Subscriptions). No sender's badge carries a
-verb bit: procmgr redraws a process badge that does
+verb bit: a process badge procmgr draws is 48 bits of identity, below every verb bit
 ([`log_badges`](../../../shared/ipc/src/log_badges.rs)), and `LOG_BADGE_INIT` and
 `LOG_BADGE_PROCMGR` carry none. A query on any other badge is refused with
 `QUERY_DENIED`.

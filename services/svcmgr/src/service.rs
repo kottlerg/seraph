@@ -273,7 +273,7 @@ pub struct RestartRecipe
 // Each `SUBSTRATE` round parks one service's name, main thread cap and
 // address-space observer cap in `pending`;
 // `HANDOVER_COMPLETE` later reconciles them against
-// `/config/svcmgr/services/`. log and procmgr endpoints arrive via
+// `/system/config/svcmgr/services/`. log and procmgr endpoints arrive via
 // `ProcessInfo` / `StartupInfo`, not these rounds.
 
 /// Well-known capability slots acquired from the handover endowment.

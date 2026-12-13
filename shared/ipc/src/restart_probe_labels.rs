@@ -14,7 +14,7 @@
 //! request carries no data; no badge bit is checked.
 
 /// The name the `worker-fault` recipe provides
-/// (`rootfs/config/svcmgr/tests/crasher-worker.svc`).
+/// (`rootfs/system/config/svcmgr/tests/crasher-worker.svc`).
 pub const NAME: &[u8] = b"crasher.worker";
 /// Reply `SUCCESS` with data word 0 the instance's nonce: a random value
 /// the process draws once at startup, so a caller tells two instances

@@ -12,28 +12,28 @@
 //!
 //! - `kernel`: the kernel with a body byte flipped; the bootloader refuses
 //!   it (`Failed(BodyHash)`).
-//! - `bundle`: the `/services/drivers/virtio-blk` entry of the bundle with a
+//! - `bundle`: the `/system/services/drivers/virtio-blk` entry of the bundle with a
 //!   body byte flipped; the bootloader refuses it (`Failed(BodyHash)`).
 //! - `bundle-added`: the bundle with an entry its signed index does not
-//!   name, the serial driver `/services/drivers/serial` validly signed under
+//!   name, the serial driver `/system/services/drivers/serial` validly signed under
 //!   its install path in the driver and boot-module roles, as a boot-bundle
 //!   driver is; the bootloader refuses the bundle before it verifies that
 //!   entry, so devmgr is never handed it.
-//! - `bundle-mixed`: the bundle's `/services/drivers/virtio-blk` entry
+//! - `bundle-mixed`: the bundle's `/system/services/drivers/virtio-blk` entry
 //!   validly signed over another body than the one the index names, as an
 //!   entry of another signed bundle is; the bootloader refuses the bundle.
 //! - `policy-missing`: the bundle without its boot-time policy entry,
-//!   `/config/boot/policy.conf`, and with its index signed again without it;
+//!   `/system/config/boot/policy.conf`, and with its index signed again without it;
 //!   the bootloader refuses the bundle.
 //! - `revoked`: a bootloader built under the build's trust store with the
 //!   signing key revoked; it refuses the kernel (`Failed(Revoked)`).
-//! - `rootfs`: `/services/timed` with a body byte flipped, `/services/pwrmgr`
-//!   signed with the data role alone, and `/services/crashd` signed by a key
+//! - `rootfs`: `/system/services/timed` with a body byte flipped, `/system/services/pwrmgr`
+//!   signed with the data role alone, and `/system/services/crashd` signed by a key
 //!   no anchor trusts; procmgr refuses each (`Failed(BodyHash)`,
 //!   `Failed(Role)`, `Untrusted`) and svcmgr reports the refused launch. The kernel and
-//!   `/programs/terminal` each carry a record of that untrusted key before
+//!   `/system/services/terminal` each carry a record of that untrusted key before
 //!   their own, which the bootloader and procmgr skip, and the boot reaches
-//!   the terminal's READY line. Two drivers of `/services/drivers/` that
+//!   the terminal's READY line. Two drivers of `/system/services/drivers/` that
 //!   devmgr creates from no file of the directory are replaced:
 //!   `virtio-console`, whose device the launch does not attach, with a byte
 //!   of its declaration note flipped, and the directory's copy of
@@ -48,19 +48,19 @@
 //!   its boot module, is validly signed over another body than the one the
 //!   index holds. devmgr reports the driver it does not read, the one the
 //!   directory lacks, and the body it refuses. On riscv64 the platform description table
-//!   `/config/devmgr/platform/qemu-virt.platform` has a body byte flipped
+//!   `/system/config/devmgr/platform/qemu-virt.platform` has a body byte flipped
 //!   too: procmgr refuses it at devmgr's verified read (`Failed(BodyHash)`),
 //!   and devmgr passes it over and adds no platform-table record.
 //! - `configuration`: a bootloader built under the build's trust store with
 //!   two more anchors, one trusted for every role but configuration and one
-//!   for configuration alone. In `/config/svcmgr/services/`, `timed.svc` has a
+//!   for configuration alone. In `/system/config/svcmgr/services/`, `timed.svc` has a
 //!   body byte flipped, `pwrmgr.svc` is unsigned, `crashd.svc` is signed by
 //!   the first anchor's key, and `oomd.svc` by the second's, which signs
-//!   `/services/oomd` as a service too; `entropyd.svc` is validly signed
+//!   `/system/services/oomd` as a service too; `entropyd.svc` is validly signed
 //!   over another body than the one the index holds, as an older signed copy
 //!   is; the directory's index, validly signed, names a `removed.svc` the
 //!   directory lacks and omits the `swapd.svc` it holds;
-//!   `/config/devmgr/classes/rtc.class` has a body byte flipped. procmgr
+//!   `/system/config/devmgr/classes/rtc.class` has a body byte flipped. procmgr
 //!   refuses each configuration file at svcmgr's verified read
 //!   (`Failed(BodyHash)`, `Parse(Magic)`, `Failed(KeyUsage)`) and svcmgr
 //!   reports it passed over; svcmgr refuses `entropyd.svc`, whose body does
@@ -71,26 +71,26 @@
 //! - `policy-key`: the `configuration` case's bootloader, and the bundle's
 //!   policy entry signed by the key its store trusts for every role but
 //!   configuration; the bootloader refuses it (`Failed(KeyUsage)`).
-//! - `index`: the indexes of `/config/svcmgr/services/`,
-//!   `/config/devmgr/classes/` and `/services/drivers/` each with a body
+//! - `index`: the indexes of `/system/config/svcmgr/services/`,
+//!   `/system/config/devmgr/classes/` and `/system/services/drivers/` each with a body
 //!   byte flipped. procmgr refuses each (`Failed(BodyHash)`), svcmgr reports
 //!   that it read no recipe and configured no class, devmgr that it read no
 //!   driver of the directory, and svcmgr reports every service init
 //!   registered as one without a definition.
-//! - `chain`: a bootloader built under the build's store with a root added
-//!   that may certify, of two intermediates it certifies one revoked
-//!   ([`crate::signing::chain`]). The kernel and `/programs/terminal` carry
-//!   one record alone, of a key the root certifies through the other
+//! - `chain`: a bootloader built under the build's store with a root added that
+//!   may certify, of two intermediates it certifies one revoked
+//!   ([`crate::signing::chain`]). The kernel and `/system/services/terminal`
+//!   carry one record alone, of a key the root certifies through the other
 //!   intermediate, a chain of a version-3 and a version-2 certificate, which
 //!   the bootloader and procmgr accept, and the boot reaches the terminal's
-//!   READY line. procmgr refuses `/services/timed` signed through the revoked
-//!   intermediate (`Failed(Revoked)`), `/services/pwrmgr` signed by the root
-//!   with no certificate (`Failed(SignerCertifies)`), `/services/crashd`
-//!   signed by an intermediate under its own certificate
-//!   (`Parse(CertificateCertify)`), `/services/oomd` under a certificate
-//!   another key issued (`Failed(IssuerMismatch)`), and `/services/swapd`
-//!   under a certificate with an identifier prefix (`Failed(Prefix)`); svcmgr
-//!   reports each refused launch.
+//!   READY line. procmgr refuses `/system/services/timed` signed through the
+//!   revoked intermediate (`Failed(Revoked)`), `/system/services/pwrmgr` signed
+//!   by the root with no certificate (`Failed(SignerCertifies)`),
+//!   `/system/services/crashd` signed by an intermediate under its own
+//!   certificate (`Parse(CertificateCertify)`), `/system/services/oomd` under a
+//!   certificate another key issued (`Failed(IssuerMismatch)`), and
+//!   `/system/services/swapd` under a certificate with an identifier prefix
+//!   (`Failed(Prefix)`); svcmgr reports each refused launch.
 //!
 //! Every boot packs the default-init harness's bundle, which the pack composes
 //! from the installed files; the substitutes are written in the images alone.
@@ -132,7 +132,7 @@ use crate::signing::{Config, Signer, os_random, prepend_records};
 use crate::util::{require_tool, step};
 
 /// The terminal's line once it reads input. Kept in sync with
-/// `programs/terminal/src/main.rs`.
+/// `services/terminal/src/main.rs`.
 pub(super) const TERMINAL_READY: &str = "terminal: READY for injection";
 
 /// The prefix of the bootloader's fatal line (`core/boot/src/error.rs`).
@@ -173,14 +173,14 @@ pub(super) const ROOTFS_TIMEOUT: Duration = Duration::from_mins(6);
 
 /// The sysroot-relative paths of the objects the cases read or replace: the
 /// installed kernel, its ESP copy, the bundle on the ESP, and installed
-/// services and programs.
-pub(super) const KERNEL: &str = "boot/kernel";
+/// services.
+pub(super) const KERNEL: &str = "system/kernel/kernel";
 pub(super) const ESP_KERNEL: &str = "esp/EFI/seraph/kernel";
 pub(super) const BUNDLE: &str = "esp/EFI/seraph/bootstrap.bundle";
-const TAMPERED: &str = "services/timed";
-const WRONG_ROLE: &str = "services/pwrmgr";
-const UNTRUSTED: &str = "services/crashd";
-const EXTRA_RECORD: &str = "programs/terminal";
+const TAMPERED: &str = "system/services/timed";
+const WRONG_ROLE: &str = "system/services/pwrmgr";
+const UNTRUSTED: &str = "system/services/crashd";
+const EXTRA_RECORD: &str = "system/services/terminal";
 /// The drivers-directory driver the `rootfs` case gives a tampered
 /// declaration note, and the one it installs unsigned, each in every image:
 /// virtio-console, whose device no launch of the case attaches (only
@@ -189,16 +189,16 @@ const EXTRA_RECORD: &str = "programs/terminal";
 /// boot module. devmgr creates neither from the directory, so the only
 /// verifier that reaches either file is devmgr's verified read of its
 /// declaration.
-const TAMPERED_DECLARATION: &str = "services/drivers/virtio-console";
-const UNSIGNED_DRIVER: &str = "services/drivers/virtio-blk";
+const TAMPERED_DECLARATION: &str = "system/services/drivers/virtio-console";
+const UNSIGNED_DRIVER: &str = "system/services/drivers/virtio-blk";
 /// The drivers directory devmgr reads through its signed index, which the
 /// `rootfs` case replaces with one that does not name
 /// [`unindexed_driver`] and names [`DRIVER_REMOVED`], which the directory
 /// lacks, and the `index` case with one with a body byte flipped.
-const DRIVERS_DIR: &str = "services/drivers";
+const DRIVERS_DIR: &str = "system/services/drivers";
 /// The driver the `rootfs` case's drivers index names that the directory
 /// lacks.
-const DRIVER_REMOVED: &str = "services/drivers/removed";
+const DRIVER_REMOVED: &str = "system/services/drivers/removed";
 /// The directory's copy of the IOMMU driver of `arch`, which the `rootfs`
 /// case signs validly, in the driver role and under its install path, over
 /// a body the drivers index does not hold, as an older signed copy is.
@@ -208,8 +208,8 @@ fn replayed_driver(arch: Arch) -> &'static str
 {
     match arch
     {
-        Arch::X86_64 => "services/drivers/iommu-vtd",
-        Arch::Riscv64 => "services/drivers/iommu-riscv",
+        Arch::X86_64 => "system/services/drivers/iommu-vtd",
+        Arch::Riscv64 => "system/services/drivers/iommu-riscv",
     }
 }
 /// The driver of `arch` the `rootfs` case's drivers index does not name,
@@ -220,8 +220,8 @@ fn unindexed_driver(arch: Arch) -> &'static str
 {
     match arch
     {
-        Arch::X86_64 => "services/drivers/tpm",
-        Arch::Riscv64 => "services/drivers/framebuffer",
+        Arch::X86_64 => "system/services/drivers/tpm",
+        Arch::Riscv64 => "system/services/drivers/framebuffer",
     }
 }
 /// The section of a driver's declaration note
@@ -229,22 +229,22 @@ fn unindexed_driver(arch: Arch) -> &'static str
 const DRIVER_NOTE_SECTION: &[u8] = b".note.seraph.driver";
 /// The platform description table riscv64 installs, which the `rootfs` case
 /// tampers with there.
-const PLATFORM_TABLE: &str = "config/devmgr/platform/qemu-virt.platform";
+const PLATFORM_TABLE: &str = "system/config/devmgr/platform/qemu-virt.platform";
 
 /// devmgr's lines once procmgr refuses its read of [`PLATFORM_TABLE`] and it
 /// has no other table (`services/devmgr/src/platform.rs`).
-const TABLE_REFUSED: &str = "platform table /config/devmgr/platform/qemu-virt.platform: verified read refused, err=InvalidData";
+const TABLE_REFUSED: &str = "platform table /system/config/devmgr/platform/qemu-virt.platform: verified read refused, err=InvalidData";
 const NO_TABLE: &str = "no platform description table";
 
 /// The bundle entry the `bundle` case tampers with, and the one the
 /// `bundle-mixed` case signs over another body.
-const BUNDLE_ENTRY: &str = "/services/drivers/virtio-blk";
+const BUNDLE_ENTRY: &str = "/system/services/drivers/virtio-blk";
 
 /// The driver the `bundle-added` case adds to the bundle, which no bundle
 /// list names: a console, outside the bootstrap closure
 /// (docs/boot-media.md § The Bootstrap Closure), installed on both
 /// architectures.
-const ADDED_DRIVER: &str = "services/drivers/serial";
+const ADDED_DRIVER: &str = "system/services/drivers/serial";
 
 /// The bootloader's reasons for a bundle entry its signed index does not
 /// name, and for one whose body is not the one the index names
@@ -254,22 +254,22 @@ const NOT_INDEXED_BODY: &str = "its body is not the one the index names";
 
 /// The bundle's boot-time policy entry
 /// (`boot_protocol::bundle::POLICY_ENTRY_NAME`).
-pub(super) const POLICY: &str = "/config/boot/policy.conf";
+pub(super) const POLICY: &str = "/system/config/boot/policy.conf";
 
 /// The bootloader's fatal line for a bundle without [`POLICY`]
 /// (`core/boot/src/error.rs` and `verify_bundle` in `core/boot/src/main.rs`).
 const POLICY_MISSING: &str = "SERAPH BOOT FATAL: bootstrap.bundle is malformed or missing: bundle \
-                              missing `/config/boot/policy.conf` entry";
+                              missing `/system/config/boot/policy.conf` entry";
 
 /// The configuration directories svcmgr reads through their indexes, and
 /// the files of them the `configuration` case replaces.
-const SERVICES_DIR: &str = "config/svcmgr/services";
-const CLASSES_DIR: &str = "config/devmgr/classes";
+const SERVICES_DIR: &str = "system/config/svcmgr/services";
+const CLASSES_DIR: &str = "system/config/devmgr/classes";
 const RECIPE_TAMPERED: &str = "timed.svc";
 const RECIPE_UNSIGNED: &str = "pwrmgr.svc";
 const RECIPE_NOT_CONFIGURATION: &str = "crashd.svc";
 const RECIPE_CONFIGURATION_KEY: &str = "oomd.svc";
-const SERVICE_CONFIGURATION_KEY: &str = "services/oomd";
+const SERVICE_CONFIGURATION_KEY: &str = "system/services/oomd";
 const RECIPE_UNINDEXED: &str = "swapd.svc";
 const RECIPE_REPLAYED: &str = "entropyd.svc";
 const RECIPE_REMOVED: &str = "removed.svc";
@@ -280,11 +280,11 @@ const CLASS_TAMPERED: &str = "rtc.class";
 /// intermediate under its own certificate, under a signing key's certificate
 /// another key issued, and under a signing key's certificate with an
 /// identifier prefix.
-const CHAIN_THROUGH_REVOKED: &str = "services/timed";
-const CHAIN_BY_ROOT: &str = "services/pwrmgr";
-const CHAIN_BY_INTERMEDIATE: &str = "services/crashd";
-const CHAIN_MISISSUED: &str = "services/oomd";
-const CHAIN_PREFIXED: &str = "services/swapd";
+const CHAIN_THROUGH_REVOKED: &str = "system/services/timed";
+const CHAIN_BY_ROOT: &str = "system/services/pwrmgr";
+const CHAIN_BY_INTERMEDIATE: &str = "system/services/crashd";
+const CHAIN_MISISSUED: &str = "system/services/oomd";
+const CHAIN_PREFIXED: &str = "system/services/swapd";
 
 /// The identifier prefix of the `chain` case's prefixed certificate.
 const CHAIN_PREFIX: &[u8] = b"org.example";
@@ -1085,7 +1085,7 @@ fn rootfs_case(ctx: &Context, arch: Arch, dir: &Path, signer: &Signer) -> Result
     let terminal = foreign_record(
         EXTRA_RECORD,
         &read_sysroot(ctx, EXTRA_RECORD)?,
-        Role::Program,
+        Role::Service,
     )?;
     let mut expect = Vec::new();
     for (path, refusal) in [
@@ -1716,15 +1716,15 @@ mod tests
     {
         let mut judge = Judge::new(&owed(&[&boot_refusal("kernel", "Failed(BodyHash)")]));
         let Verdict::Fail(why) =
-            judge.line("signature verification refused: /services/vfsd: Untrusted")
+            judge.line("signature verification refused: /system/services/vfsd: Untrusted")
         else
         {
             panic!("an unowed refusal passed");
         };
-        assert!(why.contains("/services/vfsd"));
+        assert!(why.contains("/system/services/vfsd"));
         let mut judge = Judge::new(&owed(&["x"]));
         assert!(matches!(
-            judge.line("create: \"/services/logd\" refused: its signature did not verify"),
+            judge.line("create: \"/system/services/logd\" refused: its signature did not verify"),
             Verdict::Fail(_)
         ));
     }
@@ -1777,7 +1777,7 @@ mod tests
         let root = crate::signing::testing::scratch("test-signing");
         let signer = crate::signing::testing::signer(&root.join("keys"), Arch::X86_64);
         let object = signer
-            .sign(body, RoleSet::of(&[Role::Service]), "/services/x")
+            .sign(body, RoleSet::of(&[Role::Service]), "/system/services/x")
             .unwrap();
         let _ = fs::remove_dir_all(&root);
         object
@@ -1860,7 +1860,7 @@ mod tests
         let signer = crate::signing::testing::signer(&root.join("keys"), Arch::X86_64);
         let sign = |body: &[u8]| {
             signer
-                .sign(body, RoleSet::of(&[Role::Service]), "/services/x")
+                .sign(body, RoleSet::of(&[Role::Service]), "/system/services/x")
                 .unwrap()
         };
         let mut entries = vec![
@@ -1915,11 +1915,18 @@ mod tests
         // the index as it was.
         let added = sign(b"\x7fELF serial");
         let with_added = fs::read(
-            bundle_with_entry(&root, "added", &bundle, "/services/drivers/serial", &added).unwrap(),
+            bundle_with_entry(
+                &root,
+                "added",
+                &bundle,
+                "/system/services/drivers/serial",
+                &added,
+            )
+            .unwrap(),
         )
         .unwrap();
         let mut want = entries.clone();
-        want.insert(3, ("/services/drivers/serial".to_owned(), added));
+        want.insert(3, ("/system/services/drivers/serial".to_owned(), added));
         assert_eq!(owned(&with_added), want);
         let mixed = sign(b"\x7fELF blk\0");
         let with_mixed =
@@ -1939,11 +1946,11 @@ mod tests
         assert_eq!(
             index_refusal(BUNDLE_ENTRY, NOT_INDEXED_BODY),
             "SERAPH BOOT FATAL: bootstrap.bundle does not match its signed index: \
-             /services/drivers/virtio-blk: its body is not the one the index names"
+             /system/services/drivers/virtio-blk: its body is not the one the index names"
         );
         assert_eq!(
             format!("/{ADDED_DRIVER}").as_bytes(),
-            b"/services/drivers/serial".as_slice()
+            b"/system/services/drivers/serial".as_slice()
         );
     }
 

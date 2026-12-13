@@ -162,10 +162,10 @@ fn stopped_regs(thread: u64) -> Option<[u8; REGS_BYTES]>
     (held != syscall_abi::THREAD_REGS_SYSCALL).then_some(file)
 }
 
-/// Spawn `/tests/fixtures/programs/crashme <mode>`.
+/// Spawn `/system/tests/fixtures/programs/crashme <mode>`.
 fn crashme(mode: &str) -> std::process::Child
 {
-    Command::new("/tests/fixtures/programs/crashme")
+    Command::new("/system/tests/fixtures/programs/crashme")
         .arg(mode)
         .stdout(Stdio::null())
         .spawn()
@@ -359,8 +359,13 @@ fn take_child_fault(endpoint: u64, authority: u64, child: &std::process::Child, 
 }
 
 /// The badge a debugger's binding carries in [`debugger_session`]: procmgr's
-/// debugger tag, as procmgr requires of a debugger.
-const DEBUGGER_BADGE: u64 = procmgr_labels::DEBUGGER_BADGE_TAG | 1;
+/// debugger binding kind over identity 1, as procmgr requires of a debugger.
+const DEBUGGER_BADGE: u64 = ipc::badge::Badge::with_identity_bits(
+    procmgr_labels::DEBUGGER_BINDING,
+    ipc::badge::Rights::NONE,
+    1,
+)
+.raw();
 
 /// The badge `thread`'s exception class is bound under.
 fn exception_badge(thread: u64, what: &str) -> Option<u64>
@@ -461,7 +466,7 @@ fn debugger_session(authority: u64, process: u64, threads: &[u64])
 {
     assert_eq!(
         listed_name(authority, process).as_deref(),
-        Some(&b"/tests/fixtures/programs/crashme"[..]),
+        Some(&b"/system/tests/fixtures/programs/crashme"[..]),
         "crash_endpoint: LIST_PROCESSES names the child by its argv[0]"
     );
     let parked = *threads
@@ -545,7 +550,7 @@ fn debugger_session(authority: u64, process: u64, threads: &[u64])
 const STEP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Drive `crashme debugger-tag`, as a debugger that binds its main thread
-/// under the debugger tag (`procmgr_labels::DEBUGGER_BADGE_TAG`): first with
+/// under a debugger's binding (`procmgr_labels::DEBUGGER_BINDING`): first with
 /// no debugger watched, so the thread the child then spawns, which copies
 /// that binding, is bound back to the crash endpoint at its registration;
 /// then attached with a watch, after which the child declares itself
@@ -555,7 +560,7 @@ fn debugger_tag_check(authority: u64)
 {
     use std::io::{BufRead, BufReader, Write};
 
-    let mut child = Command::new("/tests/fixtures/programs/crashme")
+    let mut child = Command::new("/system/tests/fixtures/programs/crashme")
         .arg("debugger-tag")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -595,7 +600,7 @@ fn debugger_tag_check(authority: u64)
         "crash_endpoint: a registration with a gone debugger's binding: {line}"
     );
 
-    let process = badge_named(authority, b"/tests/fixtures/programs/crashme")
+    let process = badge_named(authority, b"/system/tests/fixtures/programs/crashme")
         .expect("crash_endpoint: LIST_PROCESSES lists crashme debugger-tag");
     let debugger = Registrant::spawn();
     let reply = call(
@@ -658,7 +663,7 @@ fn debugger_tag_check(authority: u64)
 /// thread of it (`REGISTER_THREAD`, `NOT_ATTACHABLE`), as its runtime's
 /// first registration found, and first unbinds the thread as the declaration
 /// unbinds a declared process's threads: a helper thread bound under the
-/// debugger tag comes back unbound.
+/// debugger's binding comes back unbound.
 fn expect_registration_refused()
 {
     let (cap_tx, cap_rx) = mpsc::channel();
@@ -674,7 +679,7 @@ fn expect_registration_refused()
     let send = syscall::cap_derive_badge(endpoint, syscall::RIGHTS_EP_SEND, DEBUGGER_BADGE)
         .expect("crash_endpoint: a debugger SEND");
     syscall::thread_set_fault_handler(own, send, FAULT_CLASS_EXCEPTION | FAULT_CLASS_UPCALL)
-        .expect("crash_endpoint: binding the helper under the debugger tag");
+        .expect("crash_endpoint: binding the helper under a debugger's binding");
     let thread = syscall::cap_derive(own, RIGHTS_THREAD)
         .expect("crash_endpoint: deriving a thread cap to register");
     let procmgr = std::os::seraph::startup_info().procmgr_endpoint;

@@ -141,15 +141,15 @@ ok build debug=["kernel","procmgr","boot"]
 
 ["build","--debug","kernel,,procmgr"]
 ValueValidation
-error: invalid value '' for '--debug <DEBUG>': no component named ""; expected boot, all, or one of: kernel, init, ktest, procmgr, memmgr, devmgr, vfsd, virtio-blk, virtio-input, virtio-rng, virtio-console, serial, framebuffer, cmos-rtc, tpm, goldfish-rtc, test-fault, test-dma, iommu-vtd, iommu-riscv, fatfs, service-modes, gdbstub, debug-echo, hotplug-check, crashd, oomd, swapd, sessiond, svcmgr, pwrmgr, acpid, logd, timed, logdisk, entropyd, svctest, usertest, ubench, hello, hello-tester, log-cli, log-tester, fb-charset, terminal, shell, shell-tester, ls, ls-tester, cp, cp-tester, mv, mv-tester, mkdir, mkdir-tester, rm, rm-tester, pwd, pwd-tester, echo, echo-tester, touch, touch-tester, wc, wc-tester, grep, grep-tester, stat, stat-tester, free, free-tester, uptime, uptime-tester, date, date-tester, nproc, nproc-tester, cat, cat-tester, head, head-tester, tail, tail-tester, fsbench, stdiotest, spawn-target, program-modes, leader, debugger, crashme
+error: invalid value '' for '--debug <DEBUG>': no component named ""; expected boot, all, or one of: kernel, init, ktest, procmgr, memmgr, devmgr, vfsd, virtio-blk, virtio-input, virtio-rng, virtio-console, serial, framebuffer, cmos-rtc, tpm, goldfish-rtc, test-fault, test-dma, iommu-vtd, iommu-riscv, fatfs, service-modes, gdbstub, debug-echo, hotplug-check, crashd, oomd, swapd, sessiond, terminal, svcmgr, pwrmgr, acpid, logd, timed, logdisk, entropyd, svctest, usertest, ubench, hello, hello-tester, log-cli, log-tester, fb-charset, shell, shell-tester, ls, ls-tester, cp, cp-tester, mv, mv-tester, mkdir, mkdir-tester, rm, rm-tester, pwd, pwd-tester, echo, echo-tester, touch, touch-tester, wc, wc-tester, grep, grep-tester, stat, stat-tester, free, free-tester, uptime, uptime-tester, date, date-tester, nproc, nproc-tester, cat, cat-tester, head, head-tester, tail, tail-tester, fsbench, stdiotest, spawn-target, program-modes, leader, debugger, crashme
 
 ["build","--debug",""]
 ValueValidation
-error: invalid value '' for '--debug <DEBUG>': no component named ""; expected boot, all, or one of: kernel, init, ktest, procmgr, memmgr, devmgr, vfsd, virtio-blk, virtio-input, virtio-rng, virtio-console, serial, framebuffer, cmos-rtc, tpm, goldfish-rtc, test-fault, test-dma, iommu-vtd, iommu-riscv, fatfs, service-modes, gdbstub, debug-echo, hotplug-check, crashd, oomd, swapd, sessiond, svcmgr, pwrmgr, acpid, logd, timed, logdisk, entropyd, svctest, usertest, ubench, hello, hello-tester, log-cli, log-tester, fb-charset, terminal, shell, shell-tester, ls, ls-tester, cp, cp-tester, mv, mv-tester, mkdir, mkdir-tester, rm, rm-tester, pwd, pwd-tester, echo, echo-tester, touch, touch-tester, wc, wc-tester, grep, grep-tester, stat, stat-tester, free, free-tester, uptime, uptime-tester, date, date-tester, nproc, nproc-tester, cat, cat-tester, head, head-tester, tail, tail-tester, fsbench, stdiotest, spawn-target, program-modes, leader, debugger, crashme
+error: invalid value '' for '--debug <DEBUG>': no component named ""; expected boot, all, or one of: kernel, init, ktest, procmgr, memmgr, devmgr, vfsd, virtio-blk, virtio-input, virtio-rng, virtio-console, serial, framebuffer, cmos-rtc, tpm, goldfish-rtc, test-fault, test-dma, iommu-vtd, iommu-riscv, fatfs, service-modes, gdbstub, debug-echo, hotplug-check, crashd, oomd, swapd, sessiond, terminal, svcmgr, pwrmgr, acpid, logd, timed, logdisk, entropyd, svctest, usertest, ubench, hello, hello-tester, log-cli, log-tester, fb-charset, shell, shell-tester, ls, ls-tester, cp, cp-tester, mv, mv-tester, mkdir, mkdir-tester, rm, rm-tester, pwd, pwd-tester, echo, echo-tester, touch, touch-tester, wc, wc-tester, grep, grep-tester, stat, stat-tester, free, free-tester, uptime, uptime-tester, date, date-tester, nproc, nproc-tester, cat, cat-tester, head, head-tester, tail, tail-tester, fsbench, stdiotest, spawn-target, program-modes, leader, debugger, crashme
 
 ["build","--debug","kernel,"]
 ValueValidation
-error: invalid value '' for '--debug <DEBUG>': no component named ""; expected boot, all, or one of: kernel, init, ktest, procmgr, memmgr, devmgr, vfsd, virtio-blk, virtio-input, virtio-rng, virtio-console, serial, framebuffer, cmos-rtc, tpm, goldfish-rtc, test-fault, test-dma, iommu-vtd, iommu-riscv, fatfs, service-modes, gdbstub, debug-echo, hotplug-check, crashd, oomd, swapd, sessiond, svcmgr, pwrmgr, acpid, logd, timed, logdisk, entropyd, svctest, usertest, ubench, hello, hello-tester, log-cli, log-tester, fb-charset, terminal, shell, shell-tester, ls, ls-tester, cp, cp-tester, mv, mv-tester, mkdir, mkdir-tester, rm, rm-tester, pwd, pwd-tester, echo, echo-tester, touch, touch-tester, wc, wc-tester, grep, grep-tester, stat, stat-tester, free, free-tester, uptime, uptime-tester, date, date-tester, nproc, nproc-tester, cat, cat-tester, head, head-tester, tail, tail-tester, fsbench, stdiotest, spawn-target, program-modes, leader, debugger, crashme
+error: invalid value '' for '--debug <DEBUG>': no component named ""; expected boot, all, or one of: kernel, init, ktest, procmgr, memmgr, devmgr, vfsd, virtio-blk, virtio-input, virtio-rng, virtio-console, serial, framebuffer, cmos-rtc, tpm, goldfish-rtc, test-fault, test-dma, iommu-vtd, iommu-riscv, fatfs, service-modes, gdbstub, debug-echo, hotplug-check, crashd, oomd, swapd, sessiond, terminal, svcmgr, pwrmgr, acpid, logd, timed, logdisk, entropyd, svctest, usertest, ubench, hello, hello-tester, log-cli, log-tester, fb-charset, shell, shell-tester, ls, ls-tester, cp, cp-tester, mv, mv-tester, mkdir, mkdir-tester, rm, rm-tester, pwd, pwd-tester, echo, echo-tester, touch, touch-tester, wc, wc-tester, grep, grep-tester, stat, stat-tester, free, free-tester, uptime, uptime-tester, date, date-tester, nproc, nproc-tester, cat, cat-tester, head, head-tester, tail, tail-tester, fsbench, stdiotest, spawn-target, program-modes, leader, debugger, crashme
 
 ["run","--parallel","1","--runs","1","--fail","$.^"]
 ok run runs=["1"] parallel=["1"] fail=["$.^"]
@@ -211,8 +211,8 @@ error: the following required arguments were not provided:
   --write-baseline <FILE>
 
 ["release-scope","--from","v0","--page-entries","0"]
-ValueValidation
-error: invalid value '0' for '--page-entries <PAGE_ENTRIES>': 0 is not in 1..18446744073709551615
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["issue-file","--title","t","--body-file","f","--unscheduled","--reason","not-possible"]
 ok issue-file title=["t"] body_file=["f"] unscheduled reason=["not-possible"]
@@ -354,7 +354,7 @@ error: a value is required for '--component <COMPONENT>' but none was supplied
 
 ["build","--component","7"]
 ValueValidation
-error: invalid value '7' for '--component <COMPONENT>': no component named "7"; expected boot, all, or one of: kernel, init, ktest, procmgr, memmgr, devmgr, vfsd, virtio-blk, virtio-input, virtio-rng, virtio-console, serial, framebuffer, cmos-rtc, tpm, goldfish-rtc, test-fault, test-dma, iommu-vtd, iommu-riscv, fatfs, service-modes, gdbstub, debug-echo, hotplug-check, crashd, oomd, swapd, sessiond, svcmgr, pwrmgr, acpid, logd, timed, logdisk, entropyd, svctest, usertest, ubench, hello, hello-tester, log-cli, log-tester, fb-charset, terminal, shell, shell-tester, ls, ls-tester, cp, cp-tester, mv, mv-tester, mkdir, mkdir-tester, rm, rm-tester, pwd, pwd-tester, echo, echo-tester, touch, touch-tester, wc, wc-tester, grep, grep-tester, stat, stat-tester, free, free-tester, uptime, uptime-tester, date, date-tester, nproc, nproc-tester, cat, cat-tester, head, head-tester, tail, tail-tester, fsbench, stdiotest, spawn-target, program-modes, leader, debugger, crashme
+error: invalid value '7' for '--component <COMPONENT>': no component named "7"; expected boot, all, or one of: kernel, init, ktest, procmgr, memmgr, devmgr, vfsd, virtio-blk, virtio-input, virtio-rng, virtio-console, serial, framebuffer, cmos-rtc, tpm, goldfish-rtc, test-fault, test-dma, iommu-vtd, iommu-riscv, fatfs, service-modes, gdbstub, debug-echo, hotplug-check, crashd, oomd, swapd, sessiond, terminal, svcmgr, pwrmgr, acpid, logd, timed, logdisk, entropyd, svctest, usertest, ubench, hello, hello-tester, log-cli, log-tester, fb-charset, shell, shell-tester, ls, ls-tester, cp, cp-tester, mv, mv-tester, mkdir, mkdir-tester, rm, rm-tester, pwd, pwd-tester, echo, echo-tester, touch, touch-tester, wc, wc-tester, grep, grep-tester, stat, stat-tester, free, free-tester, uptime, uptime-tester, date, date-tester, nproc, nproc-tester, cat, cat-tester, head, head-tester, tail, tail-tester, fsbench, stdiotest, spawn-target, program-modes, leader, debugger, crashme
 
 ["build","--component","-1"]
 UnknownArgument
@@ -365,7 +365,7 @@ ok build component=["kernel"]
 
 ["build","--component",""]
 ValueValidation
-error: invalid value '' for '--component <COMPONENT>': no component named ""; expected boot, all, or one of: kernel, init, ktest, procmgr, memmgr, devmgr, vfsd, virtio-blk, virtio-input, virtio-rng, virtio-console, serial, framebuffer, cmos-rtc, tpm, goldfish-rtc, test-fault, test-dma, iommu-vtd, iommu-riscv, fatfs, service-modes, gdbstub, debug-echo, hotplug-check, crashd, oomd, swapd, sessiond, svcmgr, pwrmgr, acpid, logd, timed, logdisk, entropyd, svctest, usertest, ubench, hello, hello-tester, log-cli, log-tester, fb-charset, terminal, shell, shell-tester, ls, ls-tester, cp, cp-tester, mv, mv-tester, mkdir, mkdir-tester, rm, rm-tester, pwd, pwd-tester, echo, echo-tester, touch, touch-tester, wc, wc-tester, grep, grep-tester, stat, stat-tester, free, free-tester, uptime, uptime-tester, date, date-tester, nproc, nproc-tester, cat, cat-tester, head, head-tester, tail, tail-tester, fsbench, stdiotest, spawn-target, program-modes, leader, debugger, crashme
+error: invalid value '' for '--component <COMPONENT>': no component named ""; expected boot, all, or one of: kernel, init, ktest, procmgr, memmgr, devmgr, vfsd, virtio-blk, virtio-input, virtio-rng, virtio-console, serial, framebuffer, cmos-rtc, tpm, goldfish-rtc, test-fault, test-dma, iommu-vtd, iommu-riscv, fatfs, service-modes, gdbstub, debug-echo, hotplug-check, crashd, oomd, swapd, sessiond, terminal, svcmgr, pwrmgr, acpid, logd, timed, logdisk, entropyd, svctest, usertest, ubench, hello, hello-tester, log-cli, log-tester, fb-charset, shell, shell-tester, ls, ls-tester, cp, cp-tester, mv, mv-tester, mkdir, mkdir-tester, rm, rm-tester, pwd, pwd-tester, echo, echo-tester, touch, touch-tester, wc, wc-tester, grep, grep-tester, stat, stat-tester, free, free-tester, uptime, uptime-tester, date, date-tester, nproc, nproc-tester, cat, cat-tester, head, head-tester, tail, tail-tester, fsbench, stdiotest, spawn-target, program-modes, leader, debugger, crashme
 
 ["build","--component","--"]
 InvalidValue
@@ -373,7 +373,7 @@ error: a value is required for '--component <COMPONENT>' but none was supplied
 
 ["build","--component=--"]
 ValueValidation
-error: invalid value '--' for '--component <COMPONENT>': no component named "--"; expected boot, all, or one of: kernel, init, ktest, procmgr, memmgr, devmgr, vfsd, virtio-blk, virtio-input, virtio-rng, virtio-console, serial, framebuffer, cmos-rtc, tpm, goldfish-rtc, test-fault, test-dma, iommu-vtd, iommu-riscv, fatfs, service-modes, gdbstub, debug-echo, hotplug-check, crashd, oomd, swapd, sessiond, svcmgr, pwrmgr, acpid, logd, timed, logdisk, entropyd, svctest, usertest, ubench, hello, hello-tester, log-cli, log-tester, fb-charset, terminal, shell, shell-tester, ls, ls-tester, cp, cp-tester, mv, mv-tester, mkdir, mkdir-tester, rm, rm-tester, pwd, pwd-tester, echo, echo-tester, touch, touch-tester, wc, wc-tester, grep, grep-tester, stat, stat-tester, free, free-tester, uptime, uptime-tester, date, date-tester, nproc, nproc-tester, cat, cat-tester, head, head-tester, tail, tail-tester, fsbench, stdiotest, spawn-target, program-modes, leader, debugger, crashme
+error: invalid value '--' for '--component <COMPONENT>': no component named "--"; expected boot, all, or one of: kernel, init, ktest, procmgr, memmgr, devmgr, vfsd, virtio-blk, virtio-input, virtio-rng, virtio-console, serial, framebuffer, cmos-rtc, tpm, goldfish-rtc, test-fault, test-dma, iommu-vtd, iommu-riscv, fatfs, service-modes, gdbstub, debug-echo, hotplug-check, crashd, oomd, swapd, sessiond, terminal, svcmgr, pwrmgr, acpid, logd, timed, logdisk, entropyd, svctest, usertest, ubench, hello, hello-tester, log-cli, log-tester, fb-charset, shell, shell-tester, ls, ls-tester, cp, cp-tester, mv, mv-tester, mkdir, mkdir-tester, rm, rm-tester, pwd, pwd-tester, echo, echo-tester, touch, touch-tester, wc, wc-tester, grep, grep-tester, stat, stat-tester, free, free-tester, uptime, uptime-tester, date, date-tester, nproc, nproc-tester, cat, cat-tester, head, head-tester, tail, tail-tester, fsbench, stdiotest, spawn-target, program-modes, leader, debugger, crashme
 
 ["build","--component","--x"]
 UnknownArgument
@@ -381,11 +381,11 @@ error: unexpected argument '--x' found
 
 ["build","--component=--x"]
 ValueValidation
-error: invalid value '--x' for '--component <COMPONENT>': no component named "--x"; expected boot, all, or one of: kernel, init, ktest, procmgr, memmgr, devmgr, vfsd, virtio-blk, virtio-input, virtio-rng, virtio-console, serial, framebuffer, cmos-rtc, tpm, goldfish-rtc, test-fault, test-dma, iommu-vtd, iommu-riscv, fatfs, service-modes, gdbstub, debug-echo, hotplug-check, crashd, oomd, swapd, sessiond, svcmgr, pwrmgr, acpid, logd, timed, logdisk, entropyd, svctest, usertest, ubench, hello, hello-tester, log-cli, log-tester, fb-charset, terminal, shell, shell-tester, ls, ls-tester, cp, cp-tester, mv, mv-tester, mkdir, mkdir-tester, rm, rm-tester, pwd, pwd-tester, echo, echo-tester, touch, touch-tester, wc, wc-tester, grep, grep-tester, stat, stat-tester, free, free-tester, uptime, uptime-tester, date, date-tester, nproc, nproc-tester, cat, cat-tester, head, head-tester, tail, tail-tester, fsbench, stdiotest, spawn-target, program-modes, leader, debugger, crashme
+error: invalid value '--x' for '--component <COMPONENT>': no component named "--x"; expected boot, all, or one of: kernel, init, ktest, procmgr, memmgr, devmgr, vfsd, virtio-blk, virtio-input, virtio-rng, virtio-console, serial, framebuffer, cmos-rtc, tpm, goldfish-rtc, test-fault, test-dma, iommu-vtd, iommu-riscv, fatfs, service-modes, gdbstub, debug-echo, hotplug-check, crashd, oomd, swapd, sessiond, terminal, svcmgr, pwrmgr, acpid, logd, timed, logdisk, entropyd, svctest, usertest, ubench, hello, hello-tester, log-cli, log-tester, fb-charset, shell, shell-tester, ls, ls-tester, cp, cp-tester, mv, mv-tester, mkdir, mkdir-tester, rm, rm-tester, pwd, pwd-tester, echo, echo-tester, touch, touch-tester, wc, wc-tester, grep, grep-tester, stat, stat-tester, free, free-tester, uptime, uptime-tester, date, date-tester, nproc, nproc-tester, cat, cat-tester, head, head-tester, tail, tail-tester, fsbench, stdiotest, spawn-target, program-modes, leader, debugger, crashme
 
 ["build","--component","7","--component","7"]
 ValueValidation
-error: invalid value '7' for '--component <COMPONENT>': no component named "7"; expected boot, all, or one of: kernel, init, ktest, procmgr, memmgr, devmgr, vfsd, virtio-blk, virtio-input, virtio-rng, virtio-console, serial, framebuffer, cmos-rtc, tpm, goldfish-rtc, test-fault, test-dma, iommu-vtd, iommu-riscv, fatfs, service-modes, gdbstub, debug-echo, hotplug-check, crashd, oomd, swapd, sessiond, svcmgr, pwrmgr, acpid, logd, timed, logdisk, entropyd, svctest, usertest, ubench, hello, hello-tester, log-cli, log-tester, fb-charset, terminal, shell, shell-tester, ls, ls-tester, cp, cp-tester, mv, mv-tester, mkdir, mkdir-tester, rm, rm-tester, pwd, pwd-tester, echo, echo-tester, touch, touch-tester, wc, wc-tester, grep, grep-tester, stat, stat-tester, free, free-tester, uptime, uptime-tester, date, date-tester, nproc, nproc-tester, cat, cat-tester, head, head-tester, tail, tail-tester, fsbench, stdiotest, spawn-target, program-modes, leader, debugger, crashme
+error: invalid value '7' for '--component <COMPONENT>': no component named "7"; expected boot, all, or one of: kernel, init, ktest, procmgr, memmgr, devmgr, vfsd, virtio-blk, virtio-input, virtio-rng, virtio-console, serial, framebuffer, cmos-rtc, tpm, goldfish-rtc, test-fault, test-dma, iommu-vtd, iommu-riscv, fatfs, service-modes, gdbstub, debug-echo, hotplug-check, crashd, oomd, swapd, sessiond, terminal, svcmgr, pwrmgr, acpid, logd, timed, logdisk, entropyd, svctest, usertest, ubench, hello, hello-tester, log-cli, log-tester, fb-charset, shell, shell-tester, ls, ls-tester, cp, cp-tester, mv, mv-tester, mkdir, mkdir-tester, rm, rm-tester, pwd, pwd-tester, echo, echo-tester, touch, touch-tester, wc, wc-tester, grep, grep-tester, stat, stat-tester, free, free-tester, uptime, uptime-tester, date, date-tester, nproc, nproc-tester, cat, cat-tester, head, head-tester, tail, tail-tester, fsbench, stdiotest, spawn-target, program-modes, leader, debugger, crashme
 
 ["build","--component","kernel","--component","kernel"]
 ArgumentConflict
@@ -397,7 +397,7 @@ error: a value is required for '--debug <DEBUG>' but none was supplied
 
 ["build","--debug","7"]
 ValueValidation
-error: invalid value '7' for '--debug <DEBUG>': no component named "7"; expected boot, all, or one of: kernel, init, ktest, procmgr, memmgr, devmgr, vfsd, virtio-blk, virtio-input, virtio-rng, virtio-console, serial, framebuffer, cmos-rtc, tpm, goldfish-rtc, test-fault, test-dma, iommu-vtd, iommu-riscv, fatfs, service-modes, gdbstub, debug-echo, hotplug-check, crashd, oomd, swapd, sessiond, svcmgr, pwrmgr, acpid, logd, timed, logdisk, entropyd, svctest, usertest, ubench, hello, hello-tester, log-cli, log-tester, fb-charset, terminal, shell, shell-tester, ls, ls-tester, cp, cp-tester, mv, mv-tester, mkdir, mkdir-tester, rm, rm-tester, pwd, pwd-tester, echo, echo-tester, touch, touch-tester, wc, wc-tester, grep, grep-tester, stat, stat-tester, free, free-tester, uptime, uptime-tester, date, date-tester, nproc, nproc-tester, cat, cat-tester, head, head-tester, tail, tail-tester, fsbench, stdiotest, spawn-target, program-modes, leader, debugger, crashme
+error: invalid value '7' for '--debug <DEBUG>': no component named "7"; expected boot, all, or one of: kernel, init, ktest, procmgr, memmgr, devmgr, vfsd, virtio-blk, virtio-input, virtio-rng, virtio-console, serial, framebuffer, cmos-rtc, tpm, goldfish-rtc, test-fault, test-dma, iommu-vtd, iommu-riscv, fatfs, service-modes, gdbstub, debug-echo, hotplug-check, crashd, oomd, swapd, sessiond, terminal, svcmgr, pwrmgr, acpid, logd, timed, logdisk, entropyd, svctest, usertest, ubench, hello, hello-tester, log-cli, log-tester, fb-charset, shell, shell-tester, ls, ls-tester, cp, cp-tester, mv, mv-tester, mkdir, mkdir-tester, rm, rm-tester, pwd, pwd-tester, echo, echo-tester, touch, touch-tester, wc, wc-tester, grep, grep-tester, stat, stat-tester, free, free-tester, uptime, uptime-tester, date, date-tester, nproc, nproc-tester, cat, cat-tester, head, head-tester, tail, tail-tester, fsbench, stdiotest, spawn-target, program-modes, leader, debugger, crashme
 
 ["build","--debug","-1"]
 UnknownArgument
@@ -411,11 +411,11 @@ ok build debug=["kernel","procmgr"]
 
 ["build","--debug","a,b"]
 ValueValidation
-error: invalid value 'a' for '--debug <DEBUG>': no component named "a"; expected boot, all, or one of: kernel, init, ktest, procmgr, memmgr, devmgr, vfsd, virtio-blk, virtio-input, virtio-rng, virtio-console, serial, framebuffer, cmos-rtc, tpm, goldfish-rtc, test-fault, test-dma, iommu-vtd, iommu-riscv, fatfs, service-modes, gdbstub, debug-echo, hotplug-check, crashd, oomd, swapd, sessiond, svcmgr, pwrmgr, acpid, logd, timed, logdisk, entropyd, svctest, usertest, ubench, hello, hello-tester, log-cli, log-tester, fb-charset, terminal, shell, shell-tester, ls, ls-tester, cp, cp-tester, mv, mv-tester, mkdir, mkdir-tester, rm, rm-tester, pwd, pwd-tester, echo, echo-tester, touch, touch-tester, wc, wc-tester, grep, grep-tester, stat, stat-tester, free, free-tester, uptime, uptime-tester, date, date-tester, nproc, nproc-tester, cat, cat-tester, head, head-tester, tail, tail-tester, fsbench, stdiotest, spawn-target, program-modes, leader, debugger, crashme
+error: invalid value 'a' for '--debug <DEBUG>': no component named "a"; expected boot, all, or one of: kernel, init, ktest, procmgr, memmgr, devmgr, vfsd, virtio-blk, virtio-input, virtio-rng, virtio-console, serial, framebuffer, cmos-rtc, tpm, goldfish-rtc, test-fault, test-dma, iommu-vtd, iommu-riscv, fatfs, service-modes, gdbstub, debug-echo, hotplug-check, crashd, oomd, swapd, sessiond, terminal, svcmgr, pwrmgr, acpid, logd, timed, logdisk, entropyd, svctest, usertest, ubench, hello, hello-tester, log-cli, log-tester, fb-charset, shell, shell-tester, ls, ls-tester, cp, cp-tester, mv, mv-tester, mkdir, mkdir-tester, rm, rm-tester, pwd, pwd-tester, echo, echo-tester, touch, touch-tester, wc, wc-tester, grep, grep-tester, stat, stat-tester, free, free-tester, uptime, uptime-tester, date, date-tester, nproc, nproc-tester, cat, cat-tester, head, head-tester, tail, tail-tester, fsbench, stdiotest, spawn-target, program-modes, leader, debugger, crashme
 
 ["build","--debug",","]
 ValueValidation
-error: invalid value '' for '--debug <DEBUG>': no component named ""; expected boot, all, or one of: kernel, init, ktest, procmgr, memmgr, devmgr, vfsd, virtio-blk, virtio-input, virtio-rng, virtio-console, serial, framebuffer, cmos-rtc, tpm, goldfish-rtc, test-fault, test-dma, iommu-vtd, iommu-riscv, fatfs, service-modes, gdbstub, debug-echo, hotplug-check, crashd, oomd, swapd, sessiond, svcmgr, pwrmgr, acpid, logd, timed, logdisk, entropyd, svctest, usertest, ubench, hello, hello-tester, log-cli, log-tester, fb-charset, terminal, shell, shell-tester, ls, ls-tester, cp, cp-tester, mv, mv-tester, mkdir, mkdir-tester, rm, rm-tester, pwd, pwd-tester, echo, echo-tester, touch, touch-tester, wc, wc-tester, grep, grep-tester, stat, stat-tester, free, free-tester, uptime, uptime-tester, date, date-tester, nproc, nproc-tester, cat, cat-tester, head, head-tester, tail, tail-tester, fsbench, stdiotest, spawn-target, program-modes, leader, debugger, crashme
+error: invalid value '' for '--debug <DEBUG>': no component named ""; expected boot, all, or one of: kernel, init, ktest, procmgr, memmgr, devmgr, vfsd, virtio-blk, virtio-input, virtio-rng, virtio-console, serial, framebuffer, cmos-rtc, tpm, goldfish-rtc, test-fault, test-dma, iommu-vtd, iommu-riscv, fatfs, service-modes, gdbstub, debug-echo, hotplug-check, crashd, oomd, swapd, sessiond, terminal, svcmgr, pwrmgr, acpid, logd, timed, logdisk, entropyd, svctest, usertest, ubench, hello, hello-tester, log-cli, log-tester, fb-charset, shell, shell-tester, ls, ls-tester, cp, cp-tester, mv, mv-tester, mkdir, mkdir-tester, rm, rm-tester, pwd, pwd-tester, echo, echo-tester, touch, touch-tester, wc, wc-tester, grep, grep-tester, stat, stat-tester, free, free-tester, uptime, uptime-tester, date, date-tester, nproc, nproc-tester, cat, cat-tester, head, head-tester, tail, tail-tester, fsbench, stdiotest, spawn-target, program-modes, leader, debugger, crashme
 
 ["build","--debug","--"]
 InvalidValue
@@ -423,7 +423,7 @@ error: a value is required for '--debug <DEBUG>' but none was supplied
 
 ["build","--debug=--"]
 ValueValidation
-error: invalid value '--' for '--debug <DEBUG>': no component named "--"; expected boot, all, or one of: kernel, init, ktest, procmgr, memmgr, devmgr, vfsd, virtio-blk, virtio-input, virtio-rng, virtio-console, serial, framebuffer, cmos-rtc, tpm, goldfish-rtc, test-fault, test-dma, iommu-vtd, iommu-riscv, fatfs, service-modes, gdbstub, debug-echo, hotplug-check, crashd, oomd, swapd, sessiond, svcmgr, pwrmgr, acpid, logd, timed, logdisk, entropyd, svctest, usertest, ubench, hello, hello-tester, log-cli, log-tester, fb-charset, terminal, shell, shell-tester, ls, ls-tester, cp, cp-tester, mv, mv-tester, mkdir, mkdir-tester, rm, rm-tester, pwd, pwd-tester, echo, echo-tester, touch, touch-tester, wc, wc-tester, grep, grep-tester, stat, stat-tester, free, free-tester, uptime, uptime-tester, date, date-tester, nproc, nproc-tester, cat, cat-tester, head, head-tester, tail, tail-tester, fsbench, stdiotest, spawn-target, program-modes, leader, debugger, crashme
+error: invalid value '--' for '--debug <DEBUG>': no component named "--"; expected boot, all, or one of: kernel, init, ktest, procmgr, memmgr, devmgr, vfsd, virtio-blk, virtio-input, virtio-rng, virtio-console, serial, framebuffer, cmos-rtc, tpm, goldfish-rtc, test-fault, test-dma, iommu-vtd, iommu-riscv, fatfs, service-modes, gdbstub, debug-echo, hotplug-check, crashd, oomd, swapd, sessiond, terminal, svcmgr, pwrmgr, acpid, logd, timed, logdisk, entropyd, svctest, usertest, ubench, hello, hello-tester, log-cli, log-tester, fb-charset, shell, shell-tester, ls, ls-tester, cp, cp-tester, mv, mv-tester, mkdir, mkdir-tester, rm, rm-tester, pwd, pwd-tester, echo, echo-tester, touch, touch-tester, wc, wc-tester, grep, grep-tester, stat, stat-tester, free, free-tester, uptime, uptime-tester, date, date-tester, nproc, nproc-tester, cat, cat-tester, head, head-tester, tail, tail-tester, fsbench, stdiotest, spawn-target, program-modes, leader, debugger, crashme
 
 ["build","--debug","--x"]
 UnknownArgument
@@ -431,19 +431,19 @@ error: unexpected argument '--x' found
 
 ["build","--debug=--x"]
 ValueValidation
-error: invalid value '--x' for '--debug <DEBUG>': no component named "--x"; expected boot, all, or one of: kernel, init, ktest, procmgr, memmgr, devmgr, vfsd, virtio-blk, virtio-input, virtio-rng, virtio-console, serial, framebuffer, cmos-rtc, tpm, goldfish-rtc, test-fault, test-dma, iommu-vtd, iommu-riscv, fatfs, service-modes, gdbstub, debug-echo, hotplug-check, crashd, oomd, swapd, sessiond, svcmgr, pwrmgr, acpid, logd, timed, logdisk, entropyd, svctest, usertest, ubench, hello, hello-tester, log-cli, log-tester, fb-charset, terminal, shell, shell-tester, ls, ls-tester, cp, cp-tester, mv, mv-tester, mkdir, mkdir-tester, rm, rm-tester, pwd, pwd-tester, echo, echo-tester, touch, touch-tester, wc, wc-tester, grep, grep-tester, stat, stat-tester, free, free-tester, uptime, uptime-tester, date, date-tester, nproc, nproc-tester, cat, cat-tester, head, head-tester, tail, tail-tester, fsbench, stdiotest, spawn-target, program-modes, leader, debugger, crashme
+error: invalid value '--x' for '--debug <DEBUG>': no component named "--x"; expected boot, all, or one of: kernel, init, ktest, procmgr, memmgr, devmgr, vfsd, virtio-blk, virtio-input, virtio-rng, virtio-console, serial, framebuffer, cmos-rtc, tpm, goldfish-rtc, test-fault, test-dma, iommu-vtd, iommu-riscv, fatfs, service-modes, gdbstub, debug-echo, hotplug-check, crashd, oomd, swapd, sessiond, terminal, svcmgr, pwrmgr, acpid, logd, timed, logdisk, entropyd, svctest, usertest, ubench, hello, hello-tester, log-cli, log-tester, fb-charset, shell, shell-tester, ls, ls-tester, cp, cp-tester, mv, mv-tester, mkdir, mkdir-tester, rm, rm-tester, pwd, pwd-tester, echo, echo-tester, touch, touch-tester, wc, wc-tester, grep, grep-tester, stat, stat-tester, free, free-tester, uptime, uptime-tester, date, date-tester, nproc, nproc-tester, cat, cat-tester, head, head-tester, tail, tail-tester, fsbench, stdiotest, spawn-target, program-modes, leader, debugger, crashme
 
 ["build","--debug","debug,release"]
 ValueValidation
-error: invalid value 'debug' for '--debug <DEBUG>': no component named "debug"; expected boot, all, or one of: kernel, init, ktest, procmgr, memmgr, devmgr, vfsd, virtio-blk, virtio-input, virtio-rng, virtio-console, serial, framebuffer, cmos-rtc, tpm, goldfish-rtc, test-fault, test-dma, iommu-vtd, iommu-riscv, fatfs, service-modes, gdbstub, debug-echo, hotplug-check, crashd, oomd, swapd, sessiond, svcmgr, pwrmgr, acpid, logd, timed, logdisk, entropyd, svctest, usertest, ubench, hello, hello-tester, log-cli, log-tester, fb-charset, terminal, shell, shell-tester, ls, ls-tester, cp, cp-tester, mv, mv-tester, mkdir, mkdir-tester, rm, rm-tester, pwd, pwd-tester, echo, echo-tester, touch, touch-tester, wc, wc-tester, grep, grep-tester, stat, stat-tester, free, free-tester, uptime, uptime-tester, date, date-tester, nproc, nproc-tester, cat, cat-tester, head, head-tester, tail, tail-tester, fsbench, stdiotest, spawn-target, program-modes, leader, debugger, crashme
+error: invalid value 'debug' for '--debug <DEBUG>': no component named "debug"; expected boot, all, or one of: kernel, init, ktest, procmgr, memmgr, devmgr, vfsd, virtio-blk, virtio-input, virtio-rng, virtio-console, serial, framebuffer, cmos-rtc, tpm, goldfish-rtc, test-fault, test-dma, iommu-vtd, iommu-riscv, fatfs, service-modes, gdbstub, debug-echo, hotplug-check, crashd, oomd, swapd, sessiond, terminal, svcmgr, pwrmgr, acpid, logd, timed, logdisk, entropyd, svctest, usertest, ubench, hello, hello-tester, log-cli, log-tester, fb-charset, shell, shell-tester, ls, ls-tester, cp, cp-tester, mv, mv-tester, mkdir, mkdir-tester, rm, rm-tester, pwd, pwd-tester, echo, echo-tester, touch, touch-tester, wc, wc-tester, grep, grep-tester, stat, stat-tester, free, free-tester, uptime, uptime-tester, date, date-tester, nproc, nproc-tester, cat, cat-tester, head, head-tester, tail, tail-tester, fsbench, stdiotest, spawn-target, program-modes, leader, debugger, crashme
 
 ["build","--debug","x86_64,riscv64"]
 ValueValidation
-error: invalid value 'x86_64' for '--debug <DEBUG>': no component named "x86_64"; expected boot, all, or one of: kernel, init, ktest, procmgr, memmgr, devmgr, vfsd, virtio-blk, virtio-input, virtio-rng, virtio-console, serial, framebuffer, cmos-rtc, tpm, goldfish-rtc, test-fault, test-dma, iommu-vtd, iommu-riscv, fatfs, service-modes, gdbstub, debug-echo, hotplug-check, crashd, oomd, swapd, sessiond, svcmgr, pwrmgr, acpid, logd, timed, logdisk, entropyd, svctest, usertest, ubench, hello, hello-tester, log-cli, log-tester, fb-charset, terminal, shell, shell-tester, ls, ls-tester, cp, cp-tester, mv, mv-tester, mkdir, mkdir-tester, rm, rm-tester, pwd, pwd-tester, echo, echo-tester, touch, touch-tester, wc, wc-tester, grep, grep-tester, stat, stat-tester, free, free-tester, uptime, uptime-tester, date, date-tester, nproc, nproc-tester, cat, cat-tester, head, head-tester, tail, tail-tester, fsbench, stdiotest, spawn-target, program-modes, leader, debugger, crashme
+error: invalid value 'x86_64' for '--debug <DEBUG>': no component named "x86_64"; expected boot, all, or one of: kernel, init, ktest, procmgr, memmgr, devmgr, vfsd, virtio-blk, virtio-input, virtio-rng, virtio-console, serial, framebuffer, cmos-rtc, tpm, goldfish-rtc, test-fault, test-dma, iommu-vtd, iommu-riscv, fatfs, service-modes, gdbstub, debug-echo, hotplug-check, crashd, oomd, swapd, sessiond, terminal, svcmgr, pwrmgr, acpid, logd, timed, logdisk, entropyd, svctest, usertest, ubench, hello, hello-tester, log-cli, log-tester, fb-charset, shell, shell-tester, ls, ls-tester, cp, cp-tester, mv, mv-tester, mkdir, mkdir-tester, rm, rm-tester, pwd, pwd-tester, echo, echo-tester, touch, touch-tester, wc, wc-tester, grep, grep-tester, stat, stat-tester, free, free-tester, uptime, uptime-tester, date, date-tester, nproc, nproc-tester, cat, cat-tester, head, head-tester, tail, tail-tester, fsbench, stdiotest, spawn-target, program-modes, leader, debugger, crashme
 
 ["build","--debug","7","--debug","7"]
 ValueValidation
-error: invalid value '7' for '--debug <DEBUG>': no component named "7"; expected boot, all, or one of: kernel, init, ktest, procmgr, memmgr, devmgr, vfsd, virtio-blk, virtio-input, virtio-rng, virtio-console, serial, framebuffer, cmos-rtc, tpm, goldfish-rtc, test-fault, test-dma, iommu-vtd, iommu-riscv, fatfs, service-modes, gdbstub, debug-echo, hotplug-check, crashd, oomd, swapd, sessiond, svcmgr, pwrmgr, acpid, logd, timed, logdisk, entropyd, svctest, usertest, ubench, hello, hello-tester, log-cli, log-tester, fb-charset, terminal, shell, shell-tester, ls, ls-tester, cp, cp-tester, mv, mv-tester, mkdir, mkdir-tester, rm, rm-tester, pwd, pwd-tester, echo, echo-tester, touch, touch-tester, wc, wc-tester, grep, grep-tester, stat, stat-tester, free, free-tester, uptime, uptime-tester, date, date-tester, nproc, nproc-tester, cat, cat-tester, head, head-tester, tail, tail-tester, fsbench, stdiotest, spawn-target, program-modes, leader, debugger, crashme
+error: invalid value '7' for '--debug <DEBUG>': no component named "7"; expected boot, all, or one of: kernel, init, ktest, procmgr, memmgr, devmgr, vfsd, virtio-blk, virtio-input, virtio-rng, virtio-console, serial, framebuffer, cmos-rtc, tpm, goldfish-rtc, test-fault, test-dma, iommu-vtd, iommu-riscv, fatfs, service-modes, gdbstub, debug-echo, hotplug-check, crashd, oomd, swapd, sessiond, terminal, svcmgr, pwrmgr, acpid, logd, timed, logdisk, entropyd, svctest, usertest, ubench, hello, hello-tester, log-cli, log-tester, fb-charset, shell, shell-tester, ls, ls-tester, cp, cp-tester, mv, mv-tester, mkdir, mkdir-tester, rm, rm-tester, pwd, pwd-tester, echo, echo-tester, touch, touch-tester, wc, wc-tester, grep, grep-tester, stat, stat-tester, free, free-tester, uptime, uptime-tester, date, date-tester, nproc, nproc-tester, cat, cat-tester, head, head-tester, tail, tail-tester, fsbench, stdiotest, spawn-target, program-modes, leader, debugger, crashme
 
 ["build","--debug","kernel","--debug","kernel"]
 ok build debug=["kernel","kernel"]
@@ -15215,7 +15215,7 @@ error: the following required arguments were not provided:
   --from <FROM>
 
 ["release-scope","--from","v0"]
-ok-all release-scope from=["v0"] head=default["HEAD"] page_entries=default["200"]
+ok-all release-scope from=["v0"] head=default["HEAD"]
 
 ["release-scope","-h"]
 help xtask release-scope -h
@@ -15408,219 +15408,220 @@ ArgumentConflict
 error: the argument '--head <HEAD>' cannot be used multiple times
 
 ["release-scope","--page-entries"]
-InvalidValue
-error: a value is required for '--page-entries <PAGE_ENTRIES>' but none was supplied
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--page-entries","7"]
-MissingRequiredArgument
-error: the following required arguments were not provided:
-  --from <FROM>
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--page-entries","0"]
-ValueValidation
-error: invalid value '0' for '--page-entries <PAGE_ENTRIES>': 0 is not in 1..18446744073709551615
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--page-entries","-1"]
 UnknownArgument
-error: unexpected argument '-1' found
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--page-entries=-1"]
-ValueValidation
-error: invalid value '-1' for '--page-entries <PAGE_ENTRIES>': invalid digit found in string
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--page-entries","18446744073709551616"]
-ValueValidation
-error: invalid value '18446744073709551616' for '--page-entries <PAGE_ENTRIES>': number too large to fit in target type
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--page-entries",""]
-ValueValidation
-error: invalid value '' for '--page-entries <PAGE_ENTRIES>': cannot parse integer from empty string
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--page-entries","--"]
-InvalidValue
-error: a value is required for '--page-entries <PAGE_ENTRIES>' but none was supplied
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--page-entries=--"]
-ValueValidation
-error: invalid value '--' for '--page-entries <PAGE_ENTRIES>': invalid digit found in string
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--page-entries","--x"]
 UnknownArgument
-error: unexpected argument '--x' found
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--page-entries=--x"]
-ValueValidation
-error: invalid value '--x' for '--page-entries <PAGE_ENTRIES>': invalid digit found in string
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--page-entries","7","--page-entries","7"]
-ArgumentConflict
-error: the argument '--page-entries <PAGE_ENTRIES>' cannot be used multiple times
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--from","v0","--page-entries"]
-InvalidValue
-error: a value is required for '--page-entries <PAGE_ENTRIES>' but none was supplied
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--from","v0","--page-entries","7"]
-ok release-scope from=["v0"] page_entries=["7"]
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--from","v0","--page-entries","-1"]
 UnknownArgument
-error: unexpected argument '-1' found
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--from","v0","--page-entries=-1"]
-ValueValidation
-error: invalid value '-1' for '--page-entries <PAGE_ENTRIES>': invalid digit found in string
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--from","v0","--page-entries","18446744073709551616"]
-ValueValidation
-error: invalid value '18446744073709551616' for '--page-entries <PAGE_ENTRIES>': number too large to fit in target type
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--from","v0","--page-entries",""]
-ValueValidation
-error: invalid value '' for '--page-entries <PAGE_ENTRIES>': cannot parse integer from empty string
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--from","v0","--page-entries","--"]
-InvalidValue
-error: a value is required for '--page-entries <PAGE_ENTRIES>' but none was supplied
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--from","v0","--page-entries=--"]
-ValueValidation
-error: invalid value '--' for '--page-entries <PAGE_ENTRIES>': invalid digit found in string
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--from","v0","--page-entries","--x"]
 UnknownArgument
-error: unexpected argument '--x' found
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--from","v0","--page-entries=--x"]
-ValueValidation
-error: invalid value '--x' for '--page-entries <PAGE_ENTRIES>': invalid digit found in string
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--from","v0","--page-entries","7","--page-entries","7"]
-ArgumentConflict
-error: the argument '--page-entries <PAGE_ENTRIES>' cannot be used multiple times
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--page"]
-InvalidValue
-error: a value is required for '--page <LIST:N>' but none was supplied
+UnknownArgument
+error: unexpected argument '--page' found
 
 ["release-scope","--page","7"]
-MissingRequiredArgument
-error: the following required arguments were not provided:
-  --from <FROM>
+UnknownArgument
+error: unexpected argument '--page' found
 
 ["release-scope","--page","-1"]
 UnknownArgument
-error: unexpected argument '-1' found
+error: unexpected argument '--page' found
 
 ["release-scope","--page",""]
-MissingRequiredArgument
-error: the following required arguments were not provided:
-  --from <FROM>
+UnknownArgument
+error: unexpected argument '--page' found
 
 ["release-scope","--page","--"]
-InvalidValue
-error: a value is required for '--page <LIST:N>' but none was supplied
+UnknownArgument
+error: unexpected argument '--page' found
 
 ["release-scope","--page=--"]
-MissingRequiredArgument
-error: the following required arguments were not provided:
-  --from <FROM>
+UnknownArgument
+error: unexpected argument '--page' found
 
 ["release-scope","--page","--x"]
 UnknownArgument
-error: unexpected argument '--x' found
+error: unexpected argument '--page' found
 
 ["release-scope","--page=--x"]
-MissingRequiredArgument
-error: the following required arguments were not provided:
-  --from <FROM>
+UnknownArgument
+error: unexpected argument '--page' found
 
 ["release-scope","--page","7","--page","7"]
-ArgumentConflict
-error: the argument '--page <LIST:N>' cannot be used multiple times
+UnknownArgument
+error: unexpected argument '--page' found
 
 ["release-scope","--from","v0","--page"]
-InvalidValue
-error: a value is required for '--page <LIST:N>' but none was supplied
+UnknownArgument
+error: unexpected argument '--page' found
 
 ["release-scope","--from","v0","--page","7"]
-ok release-scope from=["v0"] page=["7"]
+UnknownArgument
+error: unexpected argument '--page' found
 
 ["release-scope","--from","v0","--page","-1"]
 UnknownArgument
-error: unexpected argument '-1' found
+error: unexpected argument '--page' found
 
 ["release-scope","--from","v0","--page",""]
-ok release-scope from=["v0"] page=[""]
+UnknownArgument
+error: unexpected argument '--page' found
 
 ["release-scope","--from","v0","--page","--"]
-InvalidValue
-error: a value is required for '--page <LIST:N>' but none was supplied
+UnknownArgument
+error: unexpected argument '--page' found
 
 ["release-scope","--from","v0","--page=--"]
-ok release-scope from=["v0"] page=["--"]
+UnknownArgument
+error: unexpected argument '--page' found
 
 ["release-scope","--from","v0","--page","--x"]
 UnknownArgument
-error: unexpected argument '--x' found
+error: unexpected argument '--page' found
 
 ["release-scope","--from","v0","--page=--x"]
-ok release-scope from=["v0"] page=["--x"]
+UnknownArgument
+error: unexpected argument '--page' found
 
 ["release-scope","--from","v0","--page","7","--page","7"]
-ArgumentConflict
-error: the argument '--page <LIST:N>' cannot be used multiple times
+UnknownArgument
+error: unexpected argument '--page' found
 
 ["release-scope","--from","v0","--head","7","--page-entries","7"]
-ok release-scope from=["v0"] head=["7"] page_entries=["7"]
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--head","7","--page-entries","7"]
-MissingRequiredArgument
-error: the following required arguments were not provided:
-  --from <FROM>
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--from","v0","--head","7","--page","7"]
-ok release-scope from=["v0"] head=["7"] page=["7"]
+UnknownArgument
+error: unexpected argument '--page' found
 
 ["release-scope","--head","7","--page","7"]
-MissingRequiredArgument
-error: the following required arguments were not provided:
-  --from <FROM>
+UnknownArgument
+error: unexpected argument '--page' found
 
 ["release-scope","--from","v0","--page-entries","7","--head","7"]
-ok release-scope from=["v0"] head=["7"] page_entries=["7"]
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--page-entries","7","--head","7"]
-MissingRequiredArgument
-error: the following required arguments were not provided:
-  --from <FROM>
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--from","v0","--page-entries","7","--page","7"]
-ok release-scope from=["v0"] page_entries=["7"] page=["7"]
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--page-entries","7","--page","7"]
-MissingRequiredArgument
-error: the following required arguments were not provided:
-  --from <FROM>
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["release-scope","--from","v0","--page","7","--head","7"]
-ok release-scope from=["v0"] head=["7"] page=["7"]
+UnknownArgument
+error: unexpected argument '--page' found
 
 ["release-scope","--page","7","--head","7"]
-MissingRequiredArgument
-error: the following required arguments were not provided:
-  --from <FROM>
+UnknownArgument
+error: unexpected argument '--page' found
 
 ["release-scope","--from","v0","--page","7","--page-entries","7"]
-ok release-scope from=["v0"] page_entries=["7"] page=["7"]
+UnknownArgument
+error: unexpected argument '--page' found
 
 ["release-scope","--page","7","--page-entries","7"]
-MissingRequiredArgument
-error: the following required arguments were not provided:
-  --from <FROM>
+UnknownArgument
+error: unexpected argument '--page' found
 
 ["release-scope","--from","v0","--head","7","--page-entries","7","--page","7"]
-ok release-scope from=["v0"] head=["7"] page_entries=["7"] page=["7"]
+UnknownArgument
+error: unexpected argument '--page-entries' found
 
 ["issue-edit"]
 MissingRequiredArgument

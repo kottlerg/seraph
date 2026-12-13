@@ -158,7 +158,7 @@ subcommands! {
         /// Mirror `rootfs/` into the sysroot, re-synthesise test fixtures,
         /// choose the harness, the bootloader knobs and the log-level
         /// configuration the image boots, and regenerate `disk.img` without
-        /// invoking cargo. The mirror is authoritative over `config/`+`data/`
+        /// invoking cargo. The mirror is authoritative over `system/config/`+`data/`
         /// (deletions in `rootfs/` are pruned); use `--repack-only` to pack a
         /// hand-staged sysroot without it (the repository's data files, the
         /// log-level configuration among them, are installed either way; pack
@@ -219,16 +219,17 @@ subcommands! {
         /// xtask/README.md).
         ReviewLedger(ReviewLedgerArgs),
 
-        /// Print the scope of a release review as JSON, in pages of bounded
-        /// size with a digest each: the range's files, its first-parent units
-        /// and their files, and the open Issues (see xtask/README.md).
+        /// Write the scope of a release review, with its digests, as a workflow
+        /// data script and print its path: the range's files, its first-parent
+        /// units and their files, and the open Issues (see xtask/README.md).
         ReleaseScope(ReleaseScopeArgs),
 
-        /// Print the scope of a threat audit of one section of
-        /// `docs/threat-model.md` as JSON with a digest: the section's blocks
-        /// verbatim, the files its mitigations and coverage name, the
-        /// references that resolve to nothing, the reviewer shards, and the
-        /// open Issues in pages (see xtask/README.md).
+        /// Write the scope of a threat audit of one section of
+        /// `docs/threat-model.md`, with its digest, as a workflow data script
+        /// and print its path: the section's blocks verbatim, the files its
+        /// mitigations and coverage name, the references that resolve to
+        /// nothing, the reviewer shards, and the open Issues (see
+        /// xtask/README.md).
         ThreatScope(ThreatScopeArgs),
 
         /// Replace a GitHub Issue's body from a file, refusing an empty body or
@@ -972,13 +973,13 @@ args! {
 
         /// Stage the svctest boot with the fixture set SET on the services
         /// layer: every recipe that starts a program, or another
-        /// services-layer harness, removed from `config/svcmgr/services/`;
+        /// services-layer harness, removed from `system/config/svcmgr/services/`;
         /// svctest's recipe, sessiond's test recipe, the set's fixture
         /// recipes, crashd's test recipe (no crashd for `crash-endpoint`),
         /// and oomd's and logdisk's test recipes copied into it from
-        /// `config/svcmgr/tests/`, every
+        /// `system/config/svcmgr/tests/`, every
         /// other fixture's recipe removed from it; the test class files of
-        /// `config/devmgr/tests/` copied into `config/devmgr/classes/`; and
+        /// `system/config/devmgr/tests/` copied into `system/config/devmgr/classes/`; and
         /// the set's record written into the staged recipe's `env` line as
         /// `SVCTEST_FIXTURES`, with `SVCTEST_PHASES` for a set that selects
         /// phases, which svctest checks the image against. The pack then
@@ -988,7 +989,7 @@ args! {
         pub svctest: Option<SvctestSet>,
 
         /// Stage the ubench boot: ubench's recipe copied from
-        /// `config/svcmgr/tests/` into `config/svcmgr/services/` on the
+        /// `system/config/svcmgr/tests/` into `system/config/svcmgr/services/` on the
         /// services layer, as `--svctest` stages svctest's: every recipe that
         /// starts a program, or another services-layer harness, removed,
         /// logdisk's recipe removed, svctest's fixture recipes removed, and
@@ -1009,7 +1010,7 @@ args! {
         pub knob: Vec<Knob>,
 
         /// Install FILE as the log-level configuration init reads
-        /// (`/config/init/log-levels.conf`) in place of the repository's
+        /// (`/system/config/init/log-levels.conf`) in place of the repository's
         /// `services/init/log-levels.conf`, which mkdisk installs without it.
         /// Refused unless init's parser accepts every line.
         #[arg(long, value_name = "FILE")]
@@ -1919,30 +1920,7 @@ args! {
         /// The candidate head the range ends at.
         #[arg(long, default_value = "HEAD")]
         pub head: String,
-
-        /// The most entries one page holds: a range file, an open Issue, or a
-        /// file of a unit (a unit with no file counts one).
-        #[arg(long, default_value_t = 200, value_parser = parse_page_entries)]
-        pub page_entries: u64,
-
-        /// Print page `<list>:<n>` (1-based) of `files`, `units`, or `issues`
-        /// instead of the summary.
-        #[arg(long, value_name = "LIST:N")]
-        pub page: Option<String>,
     }
-}
-
-/// The value parser of `--page-entries`: a count of at least 1.
-fn parse_page_entries(text: &str) -> Result<u64, String>
-{
-    let value: u64 = text
-        .parse()
-        .map_err(|err: std::num::ParseIntError| err.to_string())?;
-    if value == 0
-    {
-        return Err(format!("{value} is not in 1..{}", u64::MAX));
-    }
-    Ok(value)
 }
 
 // ── ThreatScope ───────────────────────────────────────────────────────────────
@@ -1959,21 +1937,7 @@ args! {
         #[arg(long, default_value = "HEAD")]
         pub head: String,
 
-        /// The most open Issues one page holds.
-        #[arg(long, default_value_t = 200, value_parser = parse_page_entries)]
-        pub page_entries: u64,
-
-        /// Print page `issues:<n>` (1-based) of the open Issues instead of the
-        /// summary, from the list `--issues` names.
-        #[arg(long, value_name = "issues:N", requires = "issues")]
-        pub page: Option<String>,
-
-        /// The open Issues' digest a summary printed: a page is cut from the
-        /// list that summary saved, not from the tracker as it stands.
-        #[arg(long, value_name = "DIGEST")]
-        pub issues: Option<String>,
-
-        /// Print the summary of a section whose scope is incomplete (a
+        /// Write the scope of a section whose scope is incomplete (a
         /// Mitigations item naming no file, or a reference resolving to
         /// nothing) instead of refusing it.
         #[arg(long)]

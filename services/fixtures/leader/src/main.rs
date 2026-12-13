@@ -4,7 +4,7 @@
 // services/fixtures/leader/src/main.rs
 
 //! The session leader of svctest's operator sessions: the leader sessiond's
-//! svctest recipe names (`rootfs/config/svcmgr/tests/sessiond.svc`), so the
+//! svctest recipe names (`rootfs/system/config/svcmgr/tests/sessiond.svc`), so the
 //! services layer's sessions run no program
 //! (services/fixtures/leader/README.md).
 //!

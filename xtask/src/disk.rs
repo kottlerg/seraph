@@ -48,7 +48,7 @@ use crate::util::step;
 const ESP_PARTITION_SIZE: u64 = 64 * 1024 * 1024;
 
 /// Root partition size. Holds every installed userspace binary under
-/// `/services/` and `/programs/` plus the test binaries under `/tests/`. With
+/// `/system/services/` and `/programs/` plus the test binaries under `/system/tests/`. With
 /// debuginfo off by default the tree is ~10 MiB; 192 MiB covers a full
 /// `--debug` rebuild and ample future components.
 const ROOT_PARTITION_SIZE: u64 = 192 * 1024 * 1024;
@@ -418,14 +418,14 @@ fn pack(
 }
 
 /// The sysroot-relative directory of the recipes svcmgr starts.
-const STAGED_RECIPES: &str = "config/svcmgr/services";
+const STAGED_RECIPES: &str = "system/config/svcmgr/services";
 
 /// The kind of image a pack of the sysroot at `sysroot` with `harness`'s
 /// bundle writes: the kernel layer's for ktest; a services-layer image when
 /// the sysroot stages a services-layer harness
 /// (`crate::svctest_stage::services_layer`); a test image when a recipe it
-/// stages in `config/svcmgr/services/` names a test feature
-/// ([`layers::installed`]); the default image otherwise.
+/// stages in `system/config/svcmgr/services/` names a test feature or
+/// publishes a negative-test twin ([`layers::installed`]); the default image otherwise.
 ///
 /// # Errors
 /// When the staged recipes are two harnesses' (`services_layer`), or a staged
@@ -473,7 +473,7 @@ pub fn image_of(sysroot: &Path, harness: Harness) -> Result<Image>
 /// The harnesses an image of kind `image`, packed from the sysroot at
 /// `sysroot` with `harness`'s bundle, boots: ktest for the ktest bundle, and
 /// otherwise each harness svcmgr launches whose recipe is staged in
-/// `config/svcmgr/services/` and held by the image (a services-layer image
+/// `system/config/svcmgr/services/` and held by the image (a services-layer image
 /// leaves usertest's out).
 ///
 /// # Errors
@@ -1727,8 +1727,8 @@ mod tests
         let sysroot = scratch.0.join("sysroot");
         let files = [
             ("esp/EFI/seraph/kernel", b"kernel".as_slice()),
-            ("services/timed", b"timed"),
-            ("services/drivers/timed", b"driver"),
+            ("system/services/timed", b"timed"),
+            ("system/services/drivers/timed", b"driver"),
             ("data/note", b"note"),
         ];
         for (path, bytes) in files
@@ -1757,7 +1757,7 @@ mod tests
                 source: staged("kernel.new", b"tampered kernel"),
             },
             Substitute {
-                path: PathBuf::from("services/timed"),
+                path: PathBuf::from("system/services/timed"),
                 source: staged("timed.new", b"tampered timed"),
             },
             Substitute {
@@ -1783,11 +1783,11 @@ mod tests
         );
         let root = read_volume(&mut image, IMAGE_MARGIN + ESP_PARTITION_SIZE, 512).unwrap();
         assert_eq!(
-            root.get("/services/timed"),
+            root.get("/system/services/timed"),
             file(b"tampered timed").as_ref()
         );
         assert_eq!(
-            root.get("/services/drivers/timed"),
+            root.get("/system/services/drivers/timed"),
             file(b"driver").as_ref()
         );
         let data = read_volume(
@@ -1797,13 +1797,16 @@ mod tests
         )
         .unwrap();
         assert_eq!(data.get("/note"), file(b"tampered note").as_ref());
-        assert_eq!(fs::read(sysroot.join("services/timed")).unwrap(), b"timed");
+        assert_eq!(
+            fs::read(sysroot.join("system/services/timed")).unwrap(),
+            b"timed"
+        );
 
         for path in [
-            "services/absent",
-            "services/drivers",
+            "system/services/absent",
+            "system/services/drivers",
             "esp",
-            "/services/timed",
+            "/system/services/timed",
         ]
         {
             let refused = vec![Substitute {
@@ -1832,8 +1835,8 @@ mod tests
         let scratch = Scratch::new("root-content");
         let sysroot = scratch.0.join("sysroot");
         for (path, bytes) in [
-            ("boot/kernel", b"kernel".as_slice()),
-            ("boot/boot.efi", b"bootloader"),
+            ("system/kernel/kernel", b"kernel".as_slice()),
+            ("system/kernel/boot.efi", b"bootloader"),
             ("esp/EFI/seraph/kernel", b"kernel"),
             (".arch", b"x86_64"),
             (".harness", b"init\n"),
@@ -1864,8 +1867,11 @@ mod tests
         let mut image = File::open(&main).unwrap();
         let root = read_volume(&mut image, IMAGE_MARGIN + ESP_PARTITION_SIZE, 512).unwrap();
         let file = |bytes: &[u8]| Some(Node::File(bytes.to_vec()));
-        assert_eq!(root.get("/boot/kernel"), file(b"kernel").as_ref());
-        assert_eq!(root.get("/boot/boot.efi"), file(b"bootloader").as_ref());
+        assert_eq!(root.get("/system/kernel/kernel"), file(b"kernel").as_ref());
+        assert_eq!(
+            root.get("/system/kernel/boot.efi"),
+            file(b"bootloader").as_ref()
+        );
         for absent in [
             "/.arch",
             "/.harness",
@@ -1888,25 +1894,26 @@ mod tests
     const EVERY: &[&str] = &[
         "/programs",
         "/programs/shell",
-        "/tests",
-        "/tests/programs",
-        "/tests/programs/hello",
-        "/tests/usertest",
-        "/tests/svctest",
-        "/tests/fixtures",
-        "/tests/fixtures/programs",
-        "/tests/fixtures/programs/leader",
-        "/services",
-        "/services/vfsd",
-        "/services/drivers",
-        "/services/drivers/test-dma",
-        "/config",
-        "/config/svcmgr",
-        "/config/svcmgr/tests",
-        "/config/svcmgr/tests/usertest.svc",
-        "/config/svcmgr/tests/svctest.svc",
-        "/config/svcmgr/services",
-        "/config/svcmgr/services/sessiond.svc",
+        "/system",
+        "/system/tests",
+        "/system/tests/programs",
+        "/system/tests/programs/hello",
+        "/system/tests/usertest",
+        "/system/tests/svctest",
+        "/system/tests/fixtures",
+        "/system/tests/fixtures/programs",
+        "/system/tests/fixtures/programs/leader",
+        "/system/services",
+        "/system/services/vfsd",
+        "/system/services/drivers",
+        "/system/services/drivers/test-dma",
+        "/system/config",
+        "/system/config/svcmgr",
+        "/system/config/svcmgr/tests",
+        "/system/config/svcmgr/tests/usertest.svc",
+        "/system/config/svcmgr/tests/svctest.svc",
+        "/system/config/svcmgr/services",
+        "/system/config/svcmgr/services/sessiond.svc",
         "/crash",
         "/log",
         "/data/test.txt",
@@ -1930,23 +1937,23 @@ mod tests
         let sysroot = scratch.0.join("sysroot");
         for (path, bytes) in [
             ("programs/shell", "shell"),
-            ("tests/programs/hello", "hello's tester"),
-            ("tests/usertest", "usertest"),
-            ("tests/svctest", "svctest"),
-            ("tests/fixtures/programs/leader", "leader"),
-            ("services/vfsd", "vfsd"),
-            ("services/drivers/test-dma", "test-dma"),
+            ("system/tests/programs/hello", "hello's tester"),
+            ("system/tests/usertest", "usertest"),
+            ("system/tests/svctest", "svctest"),
+            ("system/tests/fixtures/programs/leader", "leader"),
+            ("system/services/vfsd", "vfsd"),
+            ("system/services/drivers/test-dma", "test-dma"),
             (
-                "config/svcmgr/tests/usertest.svc",
-                "binary = /tests/usertest\n",
+                "system/config/svcmgr/tests/usertest.svc",
+                "binary = /system/tests/usertest\n",
             ),
             (
-                "config/svcmgr/tests/svctest.svc",
-                "binary = /tests/svctest\n",
+                "system/config/svcmgr/tests/svctest.svc",
+                "binary = /system/tests/svctest\n",
             ),
             (
-                "config/svcmgr/services/sessiond.svc",
-                "binary = /services/sessiond\nargv = sessiond /programs/shell\n",
+                "system/config/svcmgr/services/sessiond.svc",
+                "binary = /system/services/sessiond\nargv = sessiond /programs/shell\n",
             ),
             ("data/test.txt", "seraph"),
             ("data/notes/a.txt", "a"),
@@ -2003,18 +2010,18 @@ mod tests
             held(Image::Services),
             but(&[
                 "/programs",
-                "/tests/programs",
-                "/tests/usertest",
-                "/config/svcmgr/tests/usertest.svc",
-                "/config/svcmgr/services",
+                "/system/tests/programs",
+                "/system/tests/usertest",
+                "/system/config/svcmgr/tests/usertest.svc",
+                "/system/config/svcmgr/services",
             ])
         );
         assert_eq!(
             held(Image::Default),
             but(&[
-                "/tests",
-                "/services/drivers",
-                "/config/svcmgr/tests",
+                "/system/tests",
+                "/system/services/drivers",
+                "/system/config/svcmgr/tests",
                 "/data/test.txt",
             ])
         );
@@ -2062,17 +2069,29 @@ mod tests
         let sysroot = scratch.0.join("sysroot");
         let services = sysroot.join(STAGED_RECIPES);
         fs::create_dir_all(&services).unwrap();
-        fs::write(services.join("vfsd.svc"), "binary = /services/vfsd\n").unwrap();
+        fs::write(
+            services.join("vfsd.svc"),
+            "binary = /system/services/vfsd\n",
+        )
+        .unwrap();
         fs::write(
             services.join("sessiond.svc"),
-            "binary = /services/sessiond\nargv = sessiond /programs/shell\n",
+            "binary = /system/services/sessiond\nargv = sessiond /programs/shell\n",
         )
         .unwrap();
         assert_eq!(image_of(&sysroot, Harness::Init).unwrap(), Image::Default);
         assert_eq!(image_of(&sysroot, Harness::Ktest).unwrap(), Image::Kernel);
-        fs::write(services.join("usertest.svc"), "binary = /tests/usertest\n").unwrap();
+        fs::write(
+            services.join("usertest.svc"),
+            "binary = /system/tests/usertest\n",
+        )
+        .unwrap();
         assert_eq!(image_of(&sysroot, Harness::Init).unwrap(), Image::Harness);
-        fs::write(services.join("svctest.svc"), "binary = /tests/svctest\n").unwrap();
+        fs::write(
+            services.join("svctest.svc"),
+            "binary = /system/tests/svctest\n",
+        )
+        .unwrap();
         // Two harnesses' recipes: refused, but not under the ktest bundle,
         // whose image holds no recipe.
         image_of(&sysroot, Harness::Init).unwrap_err();
@@ -2092,14 +2111,26 @@ mod tests
         let sysroot = scratch.0.join("sysroot");
         let services = sysroot.join(STAGED_RECIPES);
         fs::create_dir_all(&services).unwrap();
-        fs::write(services.join("vfsd.svc"), "binary = /services/vfsd\n").unwrap();
+        fs::write(
+            services.join("vfsd.svc"),
+            "binary = /system/services/vfsd\n",
+        )
+        .unwrap();
         let of = |harness| image_harnesses(&sysroot, harness, image_of(&sysroot, harness).unwrap());
         assert_eq!(of(Harness::Init).unwrap(), []);
-        fs::write(services.join("usertest.svc"), "binary = /tests/usertest\n").unwrap();
+        fs::write(
+            services.join("usertest.svc"),
+            "binary = /system/tests/usertest\n",
+        )
+        .unwrap();
         assert_eq!(of(Harness::Init).unwrap(), [ImageHarness::Usertest]);
         assert_eq!(of(Harness::Ktest).unwrap(), [ImageHarness::Ktest]);
         fs::remove_file(services.join("usertest.svc")).unwrap();
-        fs::write(services.join("svctest.svc"), "binary = /tests/svctest\n").unwrap();
+        fs::write(
+            services.join("svctest.svc"),
+            "binary = /system/tests/svctest\n",
+        )
+        .unwrap();
         assert_eq!(of(Harness::Init).unwrap(), [ImageHarness::Svctest]);
     }
 

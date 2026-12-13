@@ -1101,7 +1101,7 @@ fn handle_of(target: crate::irq::Target) -> Option<u16>
 
 /// The remapping entry an IOMMU needs for `target` (`irq::remap_entry`), packed for
 /// `SYS_CAP_INFO`'s `CAP_INFO_IRQ_REMAP_ENTRY`: the handle in bits 15:0, the vector in
-/// bits 23:16, and the destination CPU's APIC id in bits 63:32.
+/// bits 23:16, and the destination CPU's APIC id in bits 55:24, bits 63:56 zero.
 ///
 /// # Errors
 /// `RemapError::State` with remapping off, or for a target with no handle.

@@ -460,69 +460,70 @@ sysroot/
   .harness                # "init" or "ktest": the bundle every pack composes
   .image-harness          # The test harnesses the packed image boots, and its ktest's selection
   .ktest-selection        # A focused ktest build's test-name prefixes (build --ktest-only)
-  boot/                   # The installed kernel and bootloader
-    kernel                # Microkernel, signed here
-    boot.efi              # Bootloader, embedding the trust store
+  system/                 # Everything one image release defines
+    kernel/                 # The installed kernel and bootloader
+      kernel                # Microkernel, signed here
+      boot.efi              # Bootloader, embedding the trust store
+    services/               # Long-running userspace components sourced
+                            # from services/ in the repo tree (init,
+                            # procmgr, memmgr, devmgr, vfsd, svcmgr, logd,
+                            # pwrmgr, timed, entropyd).
+    services/drivers/       # Device drivers sourced from
+                            # services/drivers/<x>/ (the
+                            # InstallDest::ServicesDrivers entries in
+                            # xtask/src/commands/build.rs SPECS; per-arch
+                            # RTC drivers install only on their arch).
+                            # Grouped to anticipate per-spawner namespace
+                            # attenuation.
+    services/fs/            # Filesystem drivers sourced from
+                            # services/fs/<x>/ (fatfs today). VFS-loaded
+                            # respawns walk /system/services/fs/<name>.
+    tests/                  # Test harnesses, per-program testers, and
+                            # test fixtures: kernel-surface harness
+                            # (ktest), services-surface (svctest),
+                            # programs-surface orchestrator (usertest),
+                            # and the ubench benchmark suite. Some
+                            # test-only artifacts install outside it.
+    tests/fixtures/         # Test fixtures a harness recipe starts as
+                            # services, sourced from services/fixtures/
+                            # (the InstallDest::TestsFixtures entries in
+                            # xtask/src/commands/build.rs SPECS), and
+                            # cold-names/, the empty files svctest's
+                            # logd_reserve phase walks, synthesised by
+                            # the sysroot install.
+    tests/fixtures/programs/ # Test fixtures spawned as programs, sourced
+                            # from services/fixtures/ (the
+                            # InstallDest::TestsFixturesPrograms entries),
+                            # signed in the program role.
+    tests/drivers/          # Test-only drivers devmgr binds only on demand
+                            # (test-fault; the InstallDest::TestsDrivers
+                            # entries in xtask/src/commands/build.rs SPECS),
+                            # which no drivers-directory pass at boot reads.
+    tests/programs/         # Per-program tester binaries discovered by
+                            # the usertest orchestrator.
+    config/                 # System configuration (from rootfs/), the
+                            # bundle lists in system/config/bundle/ among it
   esp/                    # EFI System Partition contents, composed by
                           # every pack from installed files
     EFI/
       BOOT/               # UEFI fallback boot path
-        BOOTX64.EFI       # x86-64: a copy of boot/boot.efi
-        BOOTRISCV64.EFI   # RISC-V: a copy of boot/boot.efi
+        BOOTX64.EFI       # x86-64: a copy of system/kernel/boot.efi
+        BOOTRISCV64.EFI   # RISC-V: a copy of system/kernel/boot.efi
       seraph/             # Seraph vendor directory
-        boot.efi          # A copy of boot/boot.efi
-        kernel            # A copy of boot/kernel
+        boot.efi          # A copy of system/kernel/boot.efi
+        kernel            # A copy of system/kernel/kernel
         bootstrap.bundle  # The recorded harness's bundle, per
                           # `abi/boot-protocol::bundle`: the installed
-                          # files its list in config/bundle/ names.
+                          # files its list in system/config/bundle/ names.
                           # Exactly one of {init, ktest} appears as the
                           # bundle's `init` entry; ktest is monolithic
                           # so its bundle holds no module but the
                           # boot-time policy every bundle carries.
-  services/               # Long-running userspace components sourced
-                          # from services/ in the repo tree (init,
-                          # procmgr, memmgr, devmgr, vfsd, svcmgr, logd,
-                          # pwrmgr, timed, entropyd).
-  services/drivers/       # Device drivers sourced from
-                          # services/drivers/<x>/ (the
-                          # InstallDest::ServicesDrivers entries in
-                          # xtask/src/commands/build.rs SPECS; per-arch
-                          # RTC drivers install only on their arch).
-                          # Grouped to anticipate per-spawner namespace
-                          # attenuation.
-  services/fs/            # Filesystem drivers sourced from
-                          # services/fs/<x>/ (fatfs today). VFS-loaded
-                          # respawns walk /services/fs/<name>.
   programs/               # Userspace programs sourced from programs/
                           # in the repo tree (the InstallDest::Programs
                           # entries in xtask/src/commands/build.rs
                           # SPECS). Loaded by procmgr from the root
                           # partition via VFS at runtime.
-  tests/                  # Test harnesses, per-program testers, and
-                          # test fixtures: kernel-surface harness
-                          # (ktest), services-surface (svctest),
-                          # programs-surface orchestrator (usertest),
-                          # and the ubench benchmark suite. Some
-                          # test-only artifacts install outside it.
-  tests/fixtures/         # Test fixtures a harness recipe starts as
-                          # services, sourced from services/fixtures/
-                          # (the InstallDest::TestsFixtures entries in
-                          # xtask/src/commands/build.rs SPECS), and
-                          # cold-names/, the empty files svctest's
-                          # logd_reserve phase walks, synthesised by
-                          # the sysroot install.
-  tests/fixtures/programs/ # Test fixtures spawned as programs, sourced
-                          # from services/fixtures/ (the
-                          # InstallDest::TestsFixturesPrograms entries),
-                          # signed in the program role.
-  tests/drivers/          # Test-only drivers devmgr binds only on demand
-                          # (test-fault; the InstallDest::TestsDrivers
-                          # entries in xtask/src/commands/build.rs SPECS),
-                          # which no drivers-directory pass at boot reads.
-  tests/programs/         # Per-program tester binaries discovered by
-                          # the usertest orchestrator.
-  config/                 # System configuration (from rootfs/), the
-                          # bundle lists in config/bundle/ among it
   data/                   # Data files used by fs / namespace tests
                           # (from rootfs/), plus deterministic svctest
                           # fixtures synthesised under data/svctest/,
@@ -540,13 +541,13 @@ The UEFI firmware discovers the bootloader at `EFI/BOOT/BOOT<arch>.EFI`
 boot-loaded services live alongside it under `EFI/seraph/`, the Seraph vendor
 directory within the EFI partition.
 
-`tests/` holds the test harnesses, per-program testers, and test fixtures,
-but test-only artifacts also install under `services/drivers/`,
-`config/svcmgr/tests/`, `config/devmgr/tests/`, and `data/`;
+`system/tests/` holds the test harnesses, per-program testers, and test fixtures,
+but test-only artifacts also install under `system/services/drivers/`,
+`system/config/svcmgr/tests/`, `system/config/devmgr/tests/`, and `data/`;
 [testing.md § Sysroot layout](testing.md#sysroot-layout) lists them.
 
-Non-ESP, non-`data` directories (`boot/`, `services/`, `programs/`, `tests/`,
-`config/`, `crash/`, `log/`) populate the GPT image's root partition, which userspace
+Non-ESP, non-`data` directories (`system/kernel/`, `system/services/`, `programs/`, `system/tests/`,
+`system/config/`, `crash/`, `log/`) populate the GPT image's root partition, which userspace
 services mount via vfsd / fatfs after boot. `data/` populates a
 dedicated `SERAPH_DATA` partition instead of the root partition; vfsd
 auto-mounts it at `/data`. (vfsd would also serve `/data` from a root-fs
@@ -563,42 +564,40 @@ files, signs nothing and reads no key. Every pack composes it as its last
 step before it writes the images, and refuses it unless every object on it equals its installed
 file, so the ESP of every image equals the installed files. The
 bundle's entries are the installed files that the recorded harness's bundle list names
-(`config/bundle/<harness>.<arch>.list` where the architectures differ, `<harness>.list` where
-they do not, from [`rootfs/config/bundle/`](../rootfs/config/bundle/)), each by its install path;
-the list's `init` line names the object of the `init` slot; the compose appends the bundle's signed
-index, which no list names, as its last entry. The data files the build
-installs under `/config/` from the repository (`xtask/src/sysroot.rs`, `data_files`) are the
-log-level configuration, which a list names, and the platform description tables, which no list
-names.
+(`system/config/bundle/<harness>.<arch>.list` where the architectures differ, `<harness>.list` where
+they do not, from [`rootfs/system/config/bundle/`](../rootfs/system/config/bundle/)), each by its
+install path; the list's `init` line names the object of the `init` slot; the compose appends the
+bundle's signed index, which no list names, as its last entry. The data files the build installs
+under `/system/config/` from the repository (`xtask/src/sysroot.rs`, `data_files`) are the log-level
+configuration, which a list names, and the platform description tables, which no list names.
 
 The `esp/` and root-partition trees are populated from two sources:
 
 - Compiled binaries are installed by `cargo xtask build` to their
-  destinations (`boot/kernel` for the kernel and `boot/boot.efi` for the
+  destinations (`system/kernel/kernel` for the kernel and `system/kernel/boot.efi` for the
   bootloader, which reach the ESP as copies; boot modules reach the ESP only
   inside `bootstrap.bundle`),
-  `services/<name>`, `services/drivers/<name>`,
-  `services/fs/<name>`, or `programs/<name>` for std-userspace
-  binaries, `tests/<name>` or `tests/programs/<name>` for harness
-  binaries and per-program testers, `tests/fixtures/<name>` or
-  `tests/fixtures/programs/<name>` for the test fixtures,
-  `tests/drivers/<name>` for the test-only drivers bound on demand).
+  `system/services/<name>`, `system/services/drivers/<name>`,
+  `system/services/fs/<name>`, or `programs/<name>` for std-userspace
+  binaries, `system/tests/<name>` or `system/tests/programs/<name>` for harness
+  binaries and per-program testers, `system/tests/fixtures/<name>` or
+  `system/tests/fixtures/programs/<name>` for the test fixtures,
+  `system/tests/drivers/<name>` for the test-only drivers bound on demand).
 - Static files in [`rootfs/`](../rootfs/) are mirrored directly into
   the sysroot — every file's path under `rootfs/` is its path under
   `sysroot/`. The mirror is authoritative over the subtrees it owns
-  (`config/`, `data/`): files deleted from `rootfs/` are pruned from the
+  (`system/config/`, `data/`): files deleted from `rootfs/` are pruned from the
   sysroot on the next build, while the installed binaries above and the
   synthesised `data/svctest/` fixtures are left untouched (see
   [`rootfs/README.md`](../rootfs/README.md)).
 
-Each packing of a disk image signs the kernel, the ELF images under `services/`, `programs/` and
-`tests/` and every other file a bundle list names in place, before it composes the ESP, so each
-ends in a signature trailer
-([signing.md § Signed Object Format](signing.md#signed-object-format)); the bootloader verifies
-the kernel and each bundle entry, and procmgr every image it creates, and each loads only the body
-the verifier returns. In
-`bootstrap.bundle` every entry is its body plus a trailer, the data files included
-([xtask/README.md § Signing](../xtask/README.md#signing)).
+Each packing of a disk image signs the kernel, the ELF images under `system/services/`, `programs/`
+and `system/tests/` and every other file a bundle list names in place, before it composes the ESP,
+so each ends in a signature trailer ([signing.md § Signed Object
+Format](signing.md#signed-object-format)); the bootloader verifies the kernel and each bundle entry,
+and procmgr every image it creates, and each loads only the body the verifier returns. In
+`bootstrap.bundle` every entry is its body plus a trailer, the data files included ([xtask/README.md
+§ Signing](../xtask/README.md#signing)).
 
 The disk image is assembled by xtask after the sysroot is populated. Cargo's
 own `target/` directory contains intermediate compilation artifacts and is
@@ -606,13 +605,13 @@ not part of the sysroot.
 
 ### Symbols Store
 
-`cargo xtask build` installs every image procmgr loads, those under `services/`, `programs/` and
-`tests/`, stripped with `llvm-objcopy --strip-all`: no symbol table, no debug information, no
-`.comment`. procmgr reads an image whole through the filesystem to create a process, so a byte
-no loader maps costs every create of that image. The strip keeps the loadable segments, the
-section headers, and the notes: the `.note.seraph.*` notes the loaders find through the section
-headers, and the build-id note. The kernel and the bootloader, which the firmware and the
-bootloader load, are installed as linked.
+`cargo xtask build` installs every image procmgr loads, those under `system/services/`, `programs/`
+and `system/tests/`, stripped with `llvm-objcopy --strip-all`: no symbol table, no debug
+information, no `.comment`. procmgr reads an image whole through the filesystem to create a process,
+so a byte no loader maps costs every create of that image. The strip keeps the loadable segments,
+the section headers, and the notes: the `.note.seraph.*` notes the loaders find through the section
+headers, and the build-id note. The kernel and the bootloader, which the firmware and the bootloader
+load, are installed as linked.
 
 The link output of every image the build installs, the kernel's and the bootloader's included, is
 kept in `symbols/`, beside the sysroot:
@@ -624,7 +623,7 @@ symbols/
   <build-id>.elf      # An image's link output, named by the hex
                       # descriptor of its build-id note
   <GUID><age>.pdb     # x86-64: the bootloader's PDB, named by the
-                      # CodeView record of /boot/boot.efi
+                      # CodeView record of /system/kernel/boot.efi
 ```
 
 The store file of an image installed stripped is its link output rewritten by `llvm-objcopy` with
@@ -651,7 +650,7 @@ cases, and the GDB command line `run --debug-target` prints
 ([xtask/README.md](../xtask/README.md#cargo-xtask-symbolize) § `cargo xtask symbolize`).
 
 The riscv64 bootloader is a flat binary that `llvm-objcopy -O binary` makes from its ELF; the
-note is in its data, and the manifest names its ELF's store file as `/boot/boot.efi`'s. The
+note is in its data, and the manifest names its ELF's store file as `/system/kernel/boot.efi`'s. The
 x86-64 bootloader's PDB is kept under the name symbol servers give it, the GUID of its `CodeView`
 record in hex and then the record's age.
 
@@ -887,7 +886,7 @@ request, a tag, or a manual dispatch, so a test runs where a change requires it.
 
 | Workflow | Trigger | Purpose |
 |---|---|---|
-| `build-test.yml` | push to `master`, PR to `master`, manual dispatch | Light validation, of the cells the change owes: a `select` job, from a checkout of the whole history and with `actions: read` to list the `master` runs, runs `cargo xtask cells --since-green HEAD^1` on a push and `--since-covered HEAD^1` on a pull request, so a pull request is not charged a `master` commit whose own run is still proving it (on a manual dispatch `--since` its `cells-since` input, whose absence owes every cell; [xtask/README.md § `cargo xtask cells`](../xtask/README.md#cargo-xtask-cells)), writes the step's log to the run's summary, and gives the `build`, `validate` and `bench` jobs the matrices the change owes and the `kani` jobs its base ([conventions.md § CI Gating](conventions.md#ci-gating)); one `host-tests` job runs `cargo xtask lint-docs`, on a pull request `cargo xtask commit-check` over its commits, and then, after installing the riscv64 test emulation packages and dosfstools from the package cache (below), `cargo xtask test`, which checks the formatting of the Rust source, lints the test code and the host crates as `cargo xtask build` does before it runs the tests on the host and under riscv64 emulation; the `kani` jobs (`kani.yml`, below) prove the crates the change can affect, `--since` the base `select` gives them (every crate when it found none), or a manual dispatch's `kani-since` input, whose absence selects every crate, each job skipped when a run of this repository stored its pass unless the dispatch's `kani-prove-all` input asks ([testing.md § Bounded verification](testing.md#bounded-verification)); a `qemu-debs` job (`qemu-debs.yml`) provides the QEMU and firmware packages (below); the matrix `build` job, skipped when `select` owes no cell, builds each tree the owed cells boot once (`cargo xtask build`), one job per `arch × profile` a `validate` cell is owed in and the release trees when the `bench` cell is owed, whose job then builds the bench-only ktest image (`build --release --ktest-bench-only --skip-lints`), and the x86_64 debug job, when the x86_64 debug ktest cell is owed, the focused ktest that cell boots on the monitored idle wait (`build --ktest-only <selection> --skip-lints`), and ships each tree to its cells as artifacts (below); the matrix `validate` job, of the cells `select` owes and skipped when it owes none, boots the tree of its `arch × profile`'s build job and builds nothing (a job that `needs:` a matrix job starts once every entry has ended, and the cells run whatever the other entries' outcomes, so a cell whose build failed fails at its fetch under its own name), running the build job's `xtask` binary in place of `cargo xtask`: per-tester it either stages a recipe (svctest through `mkdisk --repack-only --svctest ci`, which co-stages its `ci` fixture set, `crasher`, `crasher-worker`, `crasher-boot`, `crasher-once`, `memhog`, `reserve-creator` and `stopsrc`, and records it for svctest to check, drops every recipe that names a file of the programs layer (the autostarted `terminal` and the default sessiond among them), stages sessiond's, oomd's, crashd's and logdisk's test recipes over the default ones, and packs an image without the programs layer; usertest by copying its recipe, dropping the autostarted `terminal` and running `mkdisk --repack-only`), or re-composes the bundle via `mkdisk --harness ktest`, each pack checking the images it writes (each FAT volume with `fsck.fat -n`, then that the root and data partitions hold only what the image's kind holds, then that every object on the ESP equals its installed file on the root partition; [xtask/README.md § The image check](../xtask/README.md#the-image-check)), and runs one `run --runs 1` boot with `--save-logs`, which passes only on the pass marker of the harness the image boots and fails when the harness dies before it or the boot crashes QEMU ([xtask/README.md § `cargo xtask run`](../xtask/README.md#cargo-xtask-run)), under a per-cell `--timeout`, svctest's with `--crash-reports reports` and, in the release cells alone, a framebuffer (`--display framebuffer`) and a `--fail-also` on `framebuffer case skipped`, so its drivers and `logd_sinks` phases run their framebuffer cases while the debug cells boot with no display ([testing.md § Coverage tiers](testing.md#coverage-tiers), Framebuffer cell), its `crash-endpoint` boot (`mkdisk --repack-only --svctest crash-endpoint`, no crashd) and usertest's with `--crash-reports none`: the rule [testing.md § Coverage tiers](testing.md#coverage-tiers) gives the boundary budgets, applied to the cell's worst CI pass with ktest's 100 s bound at 4 CPUs as the added bound for every cell, which also holds usertest's hung tester's bound and the drain after its kill (25 s a hung tester, 75 s all three, [programs/usertest/README.md § Testers](../programs/usertest/README.md#testers)), and re-derived when that worst changes, which a pass taking more than half its budget flags with a warning annotation on the run; the non-passing runs' logs upload as one artifact per cell at the repository's default retention, and every run's saved log, a PASS included, as a second artifact kept 14 days, each with the symbolized crash reports `run` writes beside its logs; each cell then runs `mkdisk --arch A` (the plain repack: it re-mirrors the rootfs with the repository's log levels and no knobs, and keeps the recorded harness) and `cargo xtask test --cell <tester> --arch A --lanes 3`, which runs every case the registry assigns to that tester, in three lanes side by side ([xtask/README.md § Cells](../xtask/README.md#cells)): usertest runs `terminal`, `pstore-logd`, `signing`, `dma-confinement`, `rollback`, `enrolment`, `secureboot`, `wedge`, `vmgenid` (x86_64 only), `storage-roles`, `blk-stall`, `launch-stall` and `shutdown`, ktest runs `kaslr` and `pstore`, and svctest runs none; the ktest cell stages the `mapredo` knob (`mkdisk --harness ktest --knob mapredo`) and its own boot carries the redo check and fails on a `SKIP` line (`--fail-also ' SKIP '`; [testing.md § Gating](testing.md#gating)), and the usertest cell packs `services/init/log-levels-vfsd-debug.conf` (`mkdisk --repack-only --log-levels`) and its own boot carries the log-level check; a `fuzz` job, run when `select` owes it (the change reaches the build of the fuzz targets, of the engine or of a crate they fuzz, xtask, or the workflows), runs `cargo xtask fuzz --self-test`, then `cargo xtask fuzz --all` for the default execution count from seed 0 over a cleared working directory, each target under the 20-minute cap of that count, within a `timeout-minutes` of 45, and uploads the failing inputs as an artifact when it fails ([testing.md § Fuzzing](testing.md#fuzzing)); the matrix `bench` job, one cell per architecture, run when `select` owes it, takes the release bench-only ktest image its architecture's release build job built and packs it (`mkdisk --harness ktest`), and when `select` owes the ktest boots boots it under icount three times at one CPU and once at four (`run --icount --save-logs`, each under a 300 s `--timeout`), then stages the init image with ubench's recipe on the services layer (`mkdisk --harness init --ubench`) and boots it the same four times with a framebuffer (`--display framebuffer`, each under a 900 s `--timeout`), runs `cargo xtask bench-check --mode icount` over the eight logs (over the four ubench logs with `--skip-suite ktest` when the ktest boots were not owed), which fails the cell on a gating one-CPU count past its band, a measurement with no baseline, or a benchmark's `FAIL` line ([xtask/README.md § `cargo xtask bench-check`](../xtask/README.md#cargo-xtask-bench-check)), and uploads the logs and the cell's environment as the artifact `bench-<arch>`, which `cargo xtask bench-baseline --from-run` reads; a `summary` job, after every other job whatever their outcomes, fails when one failed or was cancelled, or was skipped although `select` owed it, and is the check branch protection requires ([conventions.md § Branch protection](conventions.md#branch-protection)). |
+| `build-test.yml` | push to `master`, PR to `master`, manual dispatch | Light validation, of the cells the change owes: a `select` job, from a checkout of the whole history and with `actions: read` to list the `master` runs, runs `cargo xtask cells --since-green HEAD^1` on a push and `--since-covered HEAD^1` on a pull request, so a pull request is not charged a `master` commit whose own run is still proving it (on a manual dispatch `--since` its `cells-since` input, whose absence owes every cell; [xtask/README.md § `cargo xtask cells`](../xtask/README.md#cargo-xtask-cells)), writes the step's log to the run's summary, and gives the `build`, `validate` and `bench` jobs the matrices the change owes and the `kani` jobs its base ([conventions.md § CI Gating](conventions.md#ci-gating)); one `host-tests` job runs `cargo xtask lint-docs`, on a pull request `cargo xtask commit-check` over its commits, and then, after installing the riscv64 test emulation packages and dosfstools from the package cache (below), `cargo xtask test`, which checks the formatting of the Rust source, lints the test code and the host crates as `cargo xtask build` does before it runs the tests on the host and under riscv64 emulation; the `kani` jobs (`kani.yml`, below) prove the crates the change can affect, `--since` the base `select` gives them (every crate when it found none), or a manual dispatch's `kani-since` input, whose absence selects every crate, each job skipped when a run of this repository stored its pass unless the dispatch's `kani-prove-all` input asks ([testing.md § Bounded verification](testing.md#bounded-verification)); a `qemu-debs` job (`qemu-debs.yml`) provides the QEMU and firmware packages (below); the matrix `build` job, skipped when `select` owes no cell, builds each tree the owed cells boot once (`cargo xtask build`), one job per `arch × profile` a `validate` cell is owed in and the release trees when the `bench` cell is owed, whose job then builds the bench-only ktest image (`build --release --ktest-bench-only --skip-lints`), and the x86_64 debug job, when the x86_64 debug ktest cell is owed, the focused ktest that cell boots on the monitored idle wait (`build --ktest-only <selection> --skip-lints`), and ships each tree to its cells as artifacts (below); the matrix `validate` job, of the cells `select` owes and skipped when it owes none, boots the tree of its `arch × profile`'s build job and builds nothing (a job that `needs:` a matrix job starts once every entry has ended, and the cells run whatever the other entries' outcomes, so a cell whose build failed fails at its fetch under its own name), running the build job's `xtask` binary in place of `cargo xtask`: per-tester it either stages a recipe (svctest through `mkdisk --repack-only --svctest ci`, which co-stages its `ci` fixture set, `crasher`, `crasher-worker`, `crasher-boot`, `crasher-once`, `memhog`, `reserve-creator` and `stopsrc`, and records it for svctest to check, drops every recipe that names a file of the programs layer (the default sessiond among them) and the autostarted `terminal`'s, stages sessiond's, oomd's, crashd's and logdisk's test recipes over the default ones, and packs an image without the programs layer; usertest by copying its recipe, dropping the autostarted `terminal` and running `mkdisk --repack-only`), or re-composes the bundle via `mkdisk --harness ktest`, each pack checking the images it writes (each FAT volume with `fsck.fat -n`, then that the root and data partitions hold only what the image's kind holds, then that every object on the ESP equals its installed file on the root partition; [xtask/README.md § The image check](../xtask/README.md#the-image-check)), and runs one `run --runs 1` boot with `--save-logs`, which passes only on the pass marker of the harness the image boots and fails when the harness dies before it or the boot crashes QEMU ([xtask/README.md § `cargo xtask run`](../xtask/README.md#cargo-xtask-run)), under a per-cell `--timeout`, svctest's with `--crash-reports reports` and, in the release cells alone, a framebuffer (`--display framebuffer`) and a `--fail-also` on `framebuffer case skipped`, so its drivers and `logd_sinks` phases run their framebuffer cases while the debug cells boot with no display ([testing.md § Coverage tiers](testing.md#coverage-tiers), Framebuffer cell), its `crash-endpoint` boot (`mkdisk --repack-only --svctest crash-endpoint`, no crashd) and usertest's with `--crash-reports none`: the rule [testing.md § Coverage tiers](testing.md#coverage-tiers) gives the boundary budgets, applied to the cell's worst CI pass with ktest's 100 s bound at 4 CPUs as the added bound for every cell, which also holds usertest's hung tester's bound and the drain after its kill (25 s a hung tester, 75 s all three, [programs/usertest/README.md § Testers](../programs/usertest/README.md#testers)), and re-derived when that worst changes, which a pass taking more than half its budget flags with a warning annotation on the run; the non-passing runs' logs upload as one artifact per cell at the repository's default retention, and every run's saved log, a PASS included, as a second artifact kept 14 days, each with the symbolized crash reports `run` writes beside its logs; each cell then runs `mkdisk --arch A` (the plain repack: it re-mirrors the rootfs with the repository's log levels and no knobs, and keeps the recorded harness) and `cargo xtask test --cell <tester> --arch A --lanes 3`, which runs every case the registry assigns to that tester, in three lanes side by side ([xtask/README.md § Cells](../xtask/README.md#cells)): usertest runs `terminal`, `pstore-logd`, `signing`, `dma-confinement`, `rollback`, `enrolment`, `secureboot`, `wedge`, `vmgenid` (x86_64 only), `storage-roles`, `blk-stall`, `launch-stall` and `shutdown`, ktest runs `kaslr` and `pstore`, and svctest runs none; the ktest cell stages the `mapredo` knob (`mkdisk --harness ktest --knob mapredo`) and its own boot carries the redo check and fails on a `SKIP` line (`--fail-also ' SKIP '`; [testing.md § Gating](testing.md#gating)), and the usertest cell packs `services/init/log-levels-vfsd-debug.conf` (`mkdisk --repack-only --log-levels`) and its own boot carries the log-level check; a `fuzz` job, run when `select` owes it (the change reaches the build of the fuzz targets, of the engine or of a crate they fuzz, xtask, or the workflows), runs `cargo xtask fuzz --self-test`, then `cargo xtask fuzz --all` for the default execution count from seed 0 over a cleared working directory, each target under the 20-minute cap of that count, within a `timeout-minutes` of 45, and uploads the failing inputs as an artifact when it fails ([testing.md § Fuzzing](testing.md#fuzzing)); the matrix `bench` job, one cell per architecture, run when `select` owes it, takes the release bench-only ktest image its architecture's release build job built and packs it (`mkdisk --harness ktest`), and when `select` owes the ktest boots boots it under icount three times at one CPU and once at four (`run --icount --save-logs`, each under a 300 s `--timeout`), then stages the init image with ubench's recipe on the services layer (`mkdisk --harness init --ubench`) and boots it the same four times with a framebuffer (`--display framebuffer`, each under a 900 s `--timeout`), runs `cargo xtask bench-check --mode icount` over the eight logs (over the four ubench logs with `--skip-suite ktest` when the ktest boots were not owed), which fails the cell on a gating one-CPU count past its band, a measurement with no baseline, or a benchmark's `FAIL` line ([xtask/README.md § `cargo xtask bench-check`](../xtask/README.md#cargo-xtask-bench-check)), and uploads the logs and the cell's environment as the artifact `bench-<arch>`, which `cargo xtask bench-baseline --from-run` reads; a `summary` job, after every other job whatever their outcomes, fails when one failed or was cancelled, or was skipped although `select` owed it, and is the check branch protection requires ([conventions.md § Branch protection](conventions.md#branch-protection)). |
 | `burnin.yml` | tag push (`v*.*.*`), manual dispatch | Heavy validation: the `kani` jobs (`kani.yml`, below) prove every crate that holds a harness, each job skipped when a run of this repository stored its pass unless a dispatch's `kani-prove-all` input asks; a `qemu-debs` job (`qemu-debs.yml`) provides the QEMU and firmware packages (below); the `arch × profile × tester` matrix builds each cell, stages that one harness (svctest through `mkdisk --repack-only --svctest burn-in`; usertest drops the autostarted `terminal` and `mkdisk --repack-only`; ktest via `mkdisk --harness ktest`), then burns it in with `run --parallel 2 --runs 20` under a per-cell `--timeout`, derived from the cell's worst 2-way burn-in pass by the rule the `validate` job's budgets follow, and re-derived when that worst changes; the ktest boots fail on a `SKIP` line (`--fail-also ' SKIP '`). |
 | `fuzz.yml` | manual dispatch (one of them in the release host runs, [testing.md § Coverage tiers](testing.md#coverage-tiers)) | The fuzz campaign ([testing.md § Fuzzing](testing.md#fuzzing)): a `targets` job fails a dispatch whose time is not 1 to 2700 seconds, which the campaign job's timeout holds with its build and minimization, and lists the targets (`cargo xtask fuzz --list`), and the matrix `campaign` job runs one job per target side by side, each under a `timeout-minutes` of 60: it restores the newest working corpus of its target the Actions cache still holds (none when no campaign ran within the cache's lifetime, and the run then starts from the checked-in inputs alone), runs `cargo xtask fuzz <target>` for a fixed time (30 minutes, or the dispatch's input of at most 2700 seconds) from a seed of the run's number, minimizes the corpus and saves it under a new cache key, and uploads the failing inputs as an artifact when it fails. It gates no merge. |
 | `kani.yml` | `workflow_call` from `build-test.yml` (input `since`, the base of the selection) and `burnin.yml` (none), each with `skip-passed` true unless a dispatch's `kani-prove-all` input asks for every job, and with `actions: read` | The bounded proofs ([testing.md § Bounded verification](testing.md#bounded-verification)): a `plan` job, from a checkout of the whole history, runs `cargo xtask kani --plan`, `--since` the input when one is given and `--skip-passed` when `skip-passed` is true, which writes the jobs the run owes as a matrix, one entry for each crate it selects or for each shard of a crate `SHARDS` splits, and none for a crate it does not select or a job whose pass a run of this repository stored (`kani-pass-<key>`, [testing.md § Bounded verification](testing.md#bounded-verification)), writes its log to the run's summary, and, when it owes none, ends with a notice on the run that no job was owed ([xtask/README.md § `cargo xtask kani`](../xtask/README.md#cargo-xtask-kani)); the matrix `prove` job, run only when the plan owes a job, one job named `prove (<package> <K/N>)` for each entry, installs the Kani release `cargo xtask kani --pin` prints, outside the checkout (`cargo install --locked kani-verifier`, then `cargo kani setup`), runs `cargo xtask kani --component <package> --shard <K/N> --pass-record`, with `--reuse-parts` when `skip-passed` is true, so it proves only the harnesses no stored part of its key holds (`kani-part-<key>`, [testing.md § Bounded verification](testing.md#bounded-verification)), with `actions: read` and the run's token to read them, writes the counts of harnesses reused and proved to the run's summary, and, when every harness of its shard passed there or in a part, uploads the pass record as the artifact `kani-pass-<key>`, or, when the job failed or was cancelled, the record of the harnesses that passed as the artifact `kani-part-<key>`, each kept 90 days and replacing the artifact of that name an earlier attempt of the run stored, each job under a `timeout-minutes` of 40, every entry running whatever the others' outcomes; the `kani-result` job runs in every run and fails when the plan failed, or a `prove` job failed, ran past its timeout or was cancelled, or the `prove` jobs were skipped although the plan owed them, so it is fit to be a required check where a matrix job, which runs only when owed, cannot be. The jobs run in the caller's run, under its concurrency group, so a pull request's newer push cancels them with the rest of its older run. The file is an input of every pass's key, so a change to it proves every crate. |

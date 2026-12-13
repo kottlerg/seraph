@@ -147,18 +147,18 @@ What sets, each step only once the one before it has passed:
    starting at or past the page boundary after the previous entry's body (bodies are in header
    order, no two on one page, [bundle.rs](../../../abi/boot-protocol/src/bundle.rs)); every name
    `init` or an install path, so none is `trust-store`, a name the bootloader reserves; no name
-   twice; and the index entry `/config/boot/bundle.index` (`bundle::INDEX_ENTRY_NAME`) among them.
-   A failure is `BootError::InvalidBundle`.
+   twice; and the index entry `/system/config/boot/bundle.index` (`bundle::INDEX_ENTRY_NAME`) among
+   them. A failure is `BootError::InvalidBundle`.
 2. The index, verified in the configuration role under its name; only then is its verified body
    parsed (`objsig::index`, `Names::Bundle`), a body that does not parse being
    `BootError::InvalidBundle`.
 3. The set, on names alone (`bundle_set_matches`): every entry but the index named by the index,
    every name of the index an entry's, and the index not naming itself. No other entry is verified
    before the set matches.
-4. Each other entry, verified under its entry name, `init` as init, an entry under `/config/` but
-   a platform table (`bundle::is_configuration`) as configuration, and every other entry, the
+4. Each other entry, verified under its entry name, `init` as init, an entry under `/system/config/`
+   but a platform table (`bundle::is_configuration`) as configuration, and every other entry, the
    tables included, as a boot module, its body's SHA-512 compared with its index line; and a
-   boot-time policy entry `/config/boot/policy.conf` (`bundle::POLICY_ENTRY_NAME`) among them
+   boot-time policy entry `/system/config/boot/policy.conf` (`bundle::POLICY_ENTRY_NAME`) among them
    ([docs/signing.md](../../../docs/signing.md) § Configuration), its absence being
    `BootError::InvalidBundle`.
 
@@ -185,13 +185,14 @@ the bundle bodies are already 4096-byte aligned within the bundle allocation. At
 `MAX_BOOT_MODULES - 1` entries are modules; a larger bundle fails here by name. Past its signature,
 the bootloader does not inspect module content; what each module does and in what order init spawns
 them is init's concern ([elf-loading.md § Boot Module Loading](elf-loading.md#boot-module-loading)).
-Each module is named by its install path: typically `/services/procmgr`, `/services/memmgr`,
-`/services/devmgr`, `/services/vfsd`, `/services/drivers/virtio-blk`, `/services/fs/fatfs`, and
-`/services/drivers/iommu-vtd` on x86-64 or `/services/drivers/iommu-riscv` on riscv64, the
-log-level configuration `/config/init/log-levels.conf`, and the boot-time policy
-`/config/boot/policy.conf` (the authoritative lists are the init
-harness's bundle lists, `init.x86_64.list` and `init.riscv64.list` in
-[`rootfs/config/bundle/`](../../../rootfs/config/bundle/)).
+Each module is named by its install path: typically `/system/services/procmgr`,
+`/system/services/memmgr`, `/system/services/devmgr`, `/system/services/vfsd`,
+`/system/services/drivers/virtio-blk`, `/system/services/fs/fatfs`, and
+`/system/services/drivers/iommu-vtd` on x86-64 or `/system/services/drivers/iommu-riscv` on riscv64,
+the log-level configuration `/system/config/init/log-levels.conf`, and the boot-time policy
+`/system/config/boot/policy.conf` (the authoritative lists are the init harness's bundle lists,
+`init.x86_64.list` and `init.riscv64.list` in
+[`rootfs/system/config/bundle/`](../../../rootfs/system/config/bundle/)).
 
 Last, the bootloader copies the trust store the boot verified with into a page allocation of its
 own, the slack after it zeroed, and describes it as the boot module `trust-store`
@@ -388,7 +389,7 @@ Pointer and resource-address fields hold physical addresses; `init_image` carrie
 unbiased link virtual addresses, and the only kernel virtual addresses are the
 KASLR-biased `kernel_virtual_base` and `direct_map_base`, which the kernel scrubs from
 this donated page after consuming them. The `version` field is set to
-`BOOT_PROTOCOL_VERSION` (currently `28`). Fields are populated as follows:
+`BOOT_PROTOCOL_VERSION` (currently `29`). Fields are populated as follows:
 
 | Field | Source |
 |---|---|

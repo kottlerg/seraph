@@ -15,7 +15,7 @@
 //! the stop labels' values.
 
 /// The name the fixture's recipe provides, badged `:deny`
-/// (`rootfs/config/svcmgr/tests/stopsrc.svc`).
+/// (`rootfs/system/config/svcmgr/tests/stopsrc.svc`).
 pub const NAME: &[u8] = b"stopsrc.ctl";
 /// The name the fixture lists its job under.
 pub const JOB_NAME: &[u8] = b"stopsrc-job";

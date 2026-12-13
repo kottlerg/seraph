@@ -6,23 +6,25 @@
 //! The staging of the services-layer boots: the svctest boot
 //! (`cargo xtask mkdisk --svctest <set>`) and the ubench boot
 //! (`cargo xtask mkdisk --ubench`). Both stage the services layer
-//! ([`stage_services_layer`]): every recipe in `config/svcmgr/services/`
-//! that names a file of the programs layer (`crate::layers::recipe`), or
-//! another services-layer harness, is removed, and sessiond's svctest recipe,
-//! whose session leader is the fixture `/tests/fixtures/programs/leader`, is
-//! staged over the default one. A pack of a sysroot so staged writes a
+//! ([`stage_services_layer`]): every recipe in `system/config/svcmgr/services/`
+//! that names a file of the programs layer (`crate::layers::recipe`) or
+//! another services-layer harness is removed, and the terminal's with them,
+//! and sessiond's svctest recipe, whose session leader is the fixture
+//! `/system/tests/fixtures/programs/leader`, is staged over the default one. A pack of a sysroot so staged writes a
 //! services-layer image ([`services_layer`], `crate::layers::Image`), which
 //! holds no file of the programs layer, so the image runs no program.
 //!
 //! The svctest boot then stages svctest's recipe and the fixtures of one
-//! named set ([`svctest_fixtures::Set`]) copied from `config/svcmgr/tests/`
-//! into `config/svcmgr/services/`, every other fixture's recipe removed from
+//! named set ([`svctest_fixtures::Set`]) copied from `system/config/svcmgr/tests/`
+//! into `system/config/svcmgr/services/`, every other fixture's recipe removed from
 //! it; crashd's svctest recipe over the default one, or, for a set that
 //! stages no crashd, no crashd recipe; oomd's svctest recipe, whose cooldown
 //! is shorter than the default's, over the default one; logdisk's svctest
-//! recipe, which rotates at a smaller size, over the default one; the test
-//! class files of `config/devmgr/tests/` copied into
-//! `config/devmgr/classes/`; and the
+//! recipe, which rotates at a smaller size, over the default one; pwrmgr's
+//! and acpid's test recipes, which publish the no-authority `pwrmgr.deny` and
+//! `acpid.deny` the refusal phases resolve, over the default ones; the test
+//! class files of `system/config/devmgr/tests/` copied into
+//! `system/config/devmgr/classes/`; and the
 //! set's record, and its phase selection when it makes one, written into the
 //! staged recipe's `env` line, which svctest checks the image against
 //! (docs/testing.md § Gating). The ubench boot stages ubench's recipe and
@@ -82,13 +84,13 @@ impl SvctestSet
 }
 
 /// The sysroot-relative directory of the test recipes.
-const TESTS_DIR: &str = "config/svcmgr/tests";
+const TESTS_DIR: &str = "system/config/svcmgr/tests";
 /// The sysroot-relative directory svcmgr starts the recipes of.
-const SERVICES_DIR: &str = "config/svcmgr/services";
+const SERVICES_DIR: &str = "system/config/svcmgr/services";
 /// The sysroot-relative directory of the test class files.
-const TEST_CLASSES_DIR: &str = "config/devmgr/tests";
+const TEST_CLASSES_DIR: &str = "system/config/devmgr/tests";
 /// The sysroot-relative directory devmgr reads class files from.
-const CLASSES_DIR: &str = "config/devmgr/classes";
+const CLASSES_DIR: &str = "system/config/devmgr/classes";
 /// svctest's recipe's file name.
 const SVCTEST_RECIPE: &str = "svctest.svc";
 /// ubench's recipe's file name.
@@ -99,6 +101,18 @@ const SESSIOND_RECIPE: &str = "sessiond.svc";
 const OOMD_RECIPE: &str = "oomd.svc";
 /// logdisk's recipe's file name, the default's and the svctest one's.
 const LOGDISK_RECIPE: &str = "logdisk.svc";
+/// pwrmgr's recipe's file name, the default's and the test one's, which alone
+/// publishes `pwrmgr.deny`.
+const PWRMGR_RECIPE: &str = "pwrmgr.svc";
+/// acpid's recipe's file name, the default's and the test one's, which alone
+/// publishes `acpid.deny`.
+const ACPID_RECIPE: &str = "acpid.svc";
+/// The terminal's recipe, which the services-layer staging removes by name:
+/// the terminal is exercised in its own boot (the `terminal` case), and in a
+/// harness's boot it would open operator sessions beside the phases and write
+/// the serial line the verdict is read from. It names no file of the programs
+/// layer, so the layer rule alone would keep it.
+const TERMINAL_RECIPE: &str = "terminal.svc";
 /// The recipes of the services-layer harnesses, one of which, staged, makes
 /// a sysroot's image a services-layer image.
 const SERVICES_LAYER_HARNESSES: [&str; 2] = [SVCTEST_RECIPE, UBENCH_RECIPE];
@@ -112,8 +126,9 @@ fn staged_by(harness: ImageHarness) -> &'static str
         ImageHarness::Ubench => "staged by `cargo xtask mkdisk --ubench`",
         ImageHarness::Usertest =>
         {
-            "copied from config/svcmgr/tests/ into the default staging, with terminal.svc \
-             removed, and packed by `cargo xtask mkdisk --repack-only` (docs/testing.md § Gating)"
+            "copied from system/config/svcmgr/tests/ into the default staging with pwrmgr's and \
+             acpid's test recipes, with terminal.svc removed, and packed by `cargo xtask mkdisk \
+             --repack-only` (docs/testing.md § Gating)"
         }
         // The ktest bundle's init has no recipe, so no staging holds it.
         ImageHarness::Ktest => "booted by `cargo xtask mkdisk --harness ktest`, with no recipe",
@@ -125,7 +140,7 @@ fn staged_by(harness: ImageHarness) -> &'static str
 ///
 /// # Errors
 ///
-/// When its `config/svcmgr/services/` holds the recipes of two harnesses
+/// When its `system/config/svcmgr/services/` holds the recipes of two harnesses
 /// svcmgr launches ([`ImageHarness::SUPERVISED`]): an image boots one, so the
 /// pack would leave the other's recipe out and the boot would run a harness
 /// it was not staged for. The refusal names each recipe and how it is staged.
@@ -217,9 +232,9 @@ fn refuse_svctest_recipes(sysroot: &Path) -> Result<()>
 }
 
 /// Stage the services layer in `sysroot`: remove each staged recipe that
-/// names a file of the programs layer (`crate::layers::installed`) or is a
-/// services-layer harness's, and stage sessiond's svctest recipe over the
-/// default one.
+/// names a file of the programs layer (`crate::layers::installed`), is the
+/// terminal's ([`TERMINAL_RECIPE`]) or is a services-layer harness's, and
+/// stage sessiond's svctest recipe over the default one.
 ///
 /// # Errors
 ///
@@ -244,11 +259,11 @@ fn stage_services_layer(sysroot: &Path) -> Result<()>
         {
             bail!("{} has a name that is not UTF-8", path.display());
         };
-        let harness = SERVICES_LAYER_HARNESSES.contains(&name);
+        let dropped = name == TERMINAL_RECIPE || SERVICES_LAYER_HARNESSES.contains(&name);
         let install = layers::installed(&format!("{SERVICES_DIR}/{name}"), || {
             fs::read(&path).with_context(|| format!("reading {}", path.display()))
         })?;
-        if harness || install.layer == Layer::Programs
+        if dropped || install.layer == Layer::Programs
         {
             fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
         }
@@ -333,6 +348,8 @@ pub fn stage(sysroot: &Path, set: Set) -> Result<()>
     }
     copy_recipe(sysroot, OOMD_RECIPE)?;
     copy_recipe(sysroot, LOGDISK_RECIPE)?;
+    copy_recipe(sysroot, PWRMGR_RECIPE)?;
+    copy_recipe(sysroot, ACPID_RECIPE)?;
 
     let source = tests.join(SVCTEST_RECIPE);
     let object = fs::read(&source).with_context(|| format!("reading {}", source.display()))?;
@@ -472,7 +489,7 @@ mod tests
     /// A sysroot holding every fixture's test recipe, svctest's, ubench's,
     /// crashd's, oomd's and sessiond's, one test class file, and the services
     /// and classes directories; the services directory holds a default
-    /// crashd, oomd and sessiond, a program's recipe (the terminal's) and a
+    /// crashd, oomd and sessiond, the terminal's recipe and another
     /// service's.
     fn sysroot(tag: &str) -> PathBuf
     {
@@ -485,34 +502,48 @@ mod tests
         }
         fs::write(
             tests.join(SVCTEST_RECIPE),
-            "# svctest\nbinary = /tests/svctest\nenv       = SERAPH_TEST=1\nrestart = never\n",
+            "# svctest\nbinary = /system/tests/svctest\nenv       = SERAPH_TEST=1\nrestart = never\n",
         )
         .unwrap();
-        fs::write(tests.join(UBENCH_RECIPE), "binary = /tests/ubench\n").unwrap();
+        fs::write(tests.join(UBENCH_RECIPE), "binary = /system/tests/ubench\n").unwrap();
         fs::write(tests.join(CRASHD_RECIPE), "test crashd").unwrap();
         fs::write(tests.join(SESSIOND_RECIPE), "test sessiond").unwrap();
         fs::write(tests.join(OOMD_RECIPE), "test oomd").unwrap();
         fs::write(tests.join(LOGDISK_RECIPE), "test logdisk").unwrap();
+        fs::write(tests.join(PWRMGR_RECIPE), "test pwrmgr").unwrap();
+        fs::write(tests.join(ACPID_RECIPE), "test acpid").unwrap();
         let services = root.join(SERVICES_DIR);
         fs::create_dir_all(&services).unwrap();
-        fs::write(services.join(CRASHD_RECIPE), "binary = /services/crashd\n").unwrap();
-        fs::write(services.join(OOMD_RECIPE), "binary = /services/oomd\n").unwrap();
+        fs::write(
+            services.join(CRASHD_RECIPE),
+            "binary = /system/services/crashd\n",
+        )
+        .unwrap();
+        fs::write(
+            services.join(OOMD_RECIPE),
+            "binary = /system/services/oomd\n",
+        )
+        .unwrap();
         fs::write(
             services.join(LOGDISK_RECIPE),
-            "binary = /services/logdisk\n",
+            "binary = /system/services/logdisk\n",
         )
         .unwrap();
         fs::write(
             services.join(SESSIOND_RECIPE),
-            "binary = /services/sessiond\n",
+            "binary = /system/services/sessiond\n",
         )
         .unwrap();
         fs::write(
-            services.join("terminal.svc"),
-            "binary    = /programs/terminal\n",
+            services.join(TERMINAL_RECIPE),
+            "binary    = /system/services/terminal\n",
         )
         .unwrap();
-        fs::write(services.join("timed.svc"), "binary = /services/timed\n").unwrap();
+        fs::write(
+            services.join("timed.svc"),
+            "binary = /system/services/timed\n",
+        )
+        .unwrap();
         fs::create_dir_all(root.join(TEST_CLASSES_DIR)).unwrap();
         fs::write(root.join(TEST_CLASSES_DIR).join("test-dma.class"), "dma").unwrap();
         fs::create_dir_all(root.join(CLASSES_DIR)).unwrap();
@@ -591,12 +622,22 @@ mod tests
                 "{set:?}"
             );
             assert_eq!(
+                staged(&root, PWRMGR_RECIPE).as_deref(),
+                Some("test pwrmgr"),
+                "{set:?}"
+            );
+            assert_eq!(
+                staged(&root, ACPID_RECIPE).as_deref(),
+                Some("test acpid"),
+                "{set:?}"
+            );
+            assert_eq!(
                 fs::read_to_string(root.join(CLASSES_DIR).join("test-dma.class")).unwrap(),
                 "dma"
             );
             let recipe = staged(&root, SVCTEST_RECIPE).unwrap();
             assert!(
-                recipe.starts_with("# svctest\nbinary = /tests/svctest\n")
+                recipe.starts_with("# svctest\nbinary = /system/tests/svctest\n")
                     && recipe.ends_with("\nrestart = never\n"),
                 "{recipe}"
             );
@@ -604,9 +645,9 @@ mod tests
         }
     }
 
-    // Defect caught: a services-layer boot that still starts a program (the
-    // terminal, a hand-staged usertest, a service handed a program in its
-    // argv), leads its sessions with a program, or keeps the other
+    // Defect caught: a services-layer boot that still starts a program (a
+    // hand-staged usertest, a service handed a program in its argv) or the
+    // terminal, leads its sessions with a program, or keeps the other
     // services-layer harness of an earlier staging; a ubench boot that keeps
     // logdisk writing beside its measurements; a service removed because
     // its path shares a prefix with the programs layer's; or a sysroot so
@@ -628,17 +669,17 @@ mod tests
             );
             fs::write(
                 root.join(SERVICES_DIR).join("usertest.svc"),
-                "binary = /tests/usertest\n",
+                "binary = /system/tests/usertest\n",
             )
             .unwrap();
             fs::write(
                 root.join(SERVICES_DIR).join("launcher.svc"),
-                "binary = /services/launcher\nargv = launcher /programs/shell\n",
+                "binary = /system/services/launcher\nargv = launcher /programs/shell\n",
             )
             .unwrap();
             fs::write(
                 root.join(SERVICES_DIR).join("near.svc"),
-                "binary = /services/programsd\n# argv = near /programs/shell\n",
+                "binary = /system/services/programsd\n# argv = near /programs/shell\n",
             )
             .unwrap();
             let earlier = if ubench
@@ -661,7 +702,7 @@ mod tests
             {
                 stage(&root, Set::Ci).unwrap();
             }
-            assert_eq!(staged(&root, "terminal.svc"), None);
+            assert_eq!(staged(&root, TERMINAL_RECIPE), None);
             assert_eq!(staged(&root, "usertest.svc"), None);
             assert_eq!(staged(&root, "launcher.svc"), None);
             assert!(staged(&root, "near.svc").is_some());
@@ -856,7 +897,7 @@ mod tests
         // services layer's: crashd's names crashme for core dumps and holds a
         // fault for a shorter stall, oomd's acts after a shorter cooldown,
         // sessiond's leads sessions with the leader fixture, logdisk's keeps
-        // smaller files.
+        // smaller files, pwrmgr's and acpid's publish their no-authority twins.
         for (name, default_line, test_line) in [
             (
                 CRASHD_RECIPE,
@@ -871,12 +912,22 @@ mod tests
             (
                 SESSIOND_RECIPE,
                 "argv = sessiond /programs/shell",
-                "argv = sessiond /tests/fixtures/programs/leader",
+                "argv = sessiond /system/tests/fixtures/programs/leader",
             ),
             (
                 LOGDISK_RECIPE,
                 "env = LOGDISK_FILES=4 LOGDISK_FILE_BYTES=1048576",
                 "env = LOGDISK_FILES=64 LOGDISK_FILE_BYTES=32768",
+            ),
+            (
+                PWRMGR_RECIPE,
+                "provides = pwrmgr.shutdown:auth",
+                "provides = pwrmgr.shutdown:auth pwrmgr.deny:deny",
+            ),
+            (
+                ACPID_RECIPE,
+                "provides = acpid.power:auth",
+                "provides = acpid.power:auth acpid.deny:deny",
             ),
         ]
         {

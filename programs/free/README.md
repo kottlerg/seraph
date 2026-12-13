@@ -29,7 +29,7 @@ It does not take the POSIX unit options (`-b`, `-m`, `-h`) and writes no swap li
 
 ## Tester
 
-The `free-tester` crate, `programs/free/tester`, installs at `/tests/programs/free`, per the
+The `free-tester` crate, `programs/free/tester`, installs at `/system/tests/programs/free`, per the
 [per-program tester protocol](../../docs/testing.md#per-program-tester-protocol). It checks the
 header line, a `Mem:` line of four counts with a non-zero total that holds the free count, and an
 argument refused with exit `2`.

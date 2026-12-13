@@ -276,7 +276,7 @@ fn registry_declare()
 
 /// What procmgr does with a debugger's binding, in the steps svctest's
 /// `crash_endpoint` phase sets up, each let go by a line on stdin: with the
-/// main thread bound under the debugger tag and no debugger watched, a
+/// main thread bound under a debugger's binding and no debugger watched, a
 /// thread spawned now copies that binding, and its registration binds it to
 /// the crash endpoint under a crash badge of its own and unbinds the upcall
 /// class; with a debugger attached and watched, the declaration unbinds the
@@ -307,9 +307,11 @@ fn debugger_tag()
         binding(thread, FAULT_CLASS_EXCEPTION),
         binding(thread, FAULT_CLASS_UPCALL),
     );
-    // A crash badge carries bit 63 (services/procmgr/docs/ipc-interface.md
-    // § REGISTER_THREAD).
-    let taken_back = exception.is_some_and(|b| b & (1 << 63) != 0) && upcall.is_none();
+    // A crash badge is of kind THREAD_CRASH_BINDING
+    // (services/procmgr/docs/ipc-interface.md § REGISTER_THREAD).
+    let taken_back = exception.is_some_and(|b| {
+        ipc::badge::Badge::from_raw(b).kind() == ipc::procmgr_labels::THREAD_CRASH_BINDING
+    }) && upcall.is_none();
     println!(
         "debugger-tag: registration took the binding back: {taken_back} \
          ({exception:x?}, {upcall:x?})"

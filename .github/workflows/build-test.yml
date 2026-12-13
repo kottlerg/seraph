@@ -441,16 +441,18 @@ jobs:
 
       - name: Stage ${{ matrix.tester }} and repack disk
         # Recipe staging: svctest and usertest live in
-        # `sysroot/config/svcmgr/tests/` (svcmgr does not scan that
-        # directory). usertest is cp'd into services/ to enable it; svctest is
+        # `sysroot/system/config/svcmgr/tests/` (svcmgr does not scan that
+        # directory). usertest is cp'd into services/ to enable it, with
+        # pwrmgr's and acpid's test recipes, which publish the `pwrmgr.deny`
+        # and `acpid.deny` twins the default image leaves out; svctest is
         # staged by `cargo xtask mkdisk --svctest ci`, which co-stages the
         # `ci` fixture set below and records the set in svctest's staged
         # recipe, and svctest fails a boot whose image stages other fixtures
         # than the record declares (docs/testing.md § Gating). The svctest
         # staging also composes a services-layer image: it drops the
-        # programs layer's recipes (the terminal's among them), stages
+        # programs layer's recipes and the terminal's, stages
         # sessiond's and crashd's svctest recipes, and the pack leaves the
-        # programs layer (/programs/, /tests/programs/, usertest) out of the
+        # programs layer (/programs/, /system/tests/programs/, usertest) out of the
         # image, so svctest's boot runs no program. `cargo xtask mkdisk`
         # re-mirrors rootfs and repacks the FAT image without invoking
         # cargo. ktest swaps the bundle's `init` entry via
@@ -507,7 +509,7 @@ jobs:
         # without its test recipe and runs no faulting fixture.
         #
         # `mkdisk --svctest` also stages the test-only device class files of
-        # `sysroot/config/devmgr/tests/` (svcmgr does not scan that directory)
+        # `sysroot/system/config/devmgr/tests/` (svcmgr does not scan that directory)
         # into `classes/`, and the svctest cell's boot attaches the test devices
         # (`--test-devices`, below) the test-only drivers bind.
         run: |
@@ -517,16 +519,16 @@ jobs:
                 --svctest ci
               ;;
             usertest)
-              cp sysroot/config/svcmgr/tests/usertest.svc \
-                 sysroot/config/svcmgr/services/
-              rm -f sysroot/config/svcmgr/services/terminal.svc
+              (cd sysroot/system/config/svcmgr &&
+                cp tests/usertest.svc tests/pwrmgr.svc tests/acpid.svc services/)
+              rm -f sysroot/system/config/svcmgr/services/terminal.svc
               # The build's copy ends in its signature trailer, after which an
               # appended line would be signed as body; the pack signs the
               # source copy afresh.
-              cp rootfs/config/svcmgr/services/logd.svc \
-                 sysroot/config/svcmgr/services/
+              cp rootfs/system/config/svcmgr/services/logd.svc \
+                 sysroot/system/config/svcmgr/services/
               echo 'env = LOGD_SINK_SERIAL=level=debug' \
-                >> sysroot/config/svcmgr/services/logd.svc
+                >> sysroot/system/config/svcmgr/services/logd.svc
               xtask mkdisk --arch ${{ matrix.arch }} --repack-only \
                 --log-levels services/init/log-levels-vfsd-debug.conf
               ;;
@@ -827,8 +829,9 @@ jobs:
 
       - name: Stage the ubench suite (${{ matrix.arch }})
         # The init harness's services-layer image with ubench's recipe staged
-        # (`mkdisk --ubench`): it holds no program, so no terminal adds output
-        # of its own to the framebuffer console_write measures (logd's
+        # (`mkdisk --ubench`): it stages no terminal recipe (dropped by name)
+        # and holds no program, so no terminal adds output of its own to the
+        # framebuffer console_write measures (logd's
         # framebuffer sink, at critical, draws no line of a run that fails
         # nothing) (services/ubench/README.md § Running).
         run: |

@@ -13,6 +13,14 @@
 //! See `services/memmgr/docs/ipc-interface.md` for the authoritative wire
 //! shape.
 
+// Under `rustc-dep-of-std` the crate is `no_core`, so this module, which
+// defines functions returning `Option`, imports the prelude the crate root
+// imports.
+#[cfg(feature = "rustc-dep-of-std")]
+use core::prelude::rust_2024::*;
+
+use crate::badge::{Badge, Kind, Rights};
+
 /// Allocate one or more Memory caps covering `want_pages` pages, or fewer
 /// for a best-effort partial grant, whose caller requests the remainder
 /// again; with `REQUIRE_CONTIGUOUS`, exactly one cap covering all
@@ -58,103 +66,119 @@ pub const REGISTER_RESERVE: u64 = 1 << 1;
 /// every ancestor have left. Without it the node has no max.
 pub const REGISTER_MAX: u64 = 1 << 2;
 /// [`REGISTER_PROCESS`] flag (`data[1]` bit 3): the reply carries a node
-/// handle ([`NODE_HANDLE_TAG`]) to the new process's budget node in
+/// handle ([`NODE_HANDLE`]) to the new process's budget node in
 /// `caps[1]`.
 pub const REGISTER_NODE_HANDLE: u64 = 1 << 3;
 /// [`REGISTER_PROCESS`] flag (`data[1]` bit 4): the request's `caps[0]` is
-/// a node handle ([`NODE_HANDLE_TAG`]), and the new budget node is made
+/// a node handle ([`NODE_HANDLE`]), and the new budget node is made
 /// under the node it names, `data[2]` being ignored. memmgr reads the
 /// handle's badge with `SYS_ENDPOINT_BADGE` and refuses a cap that is not
 /// a SEND on its endpoint carrying a live node handle's key.
 pub const REGISTER_CHARGE_NODE: u64 = 1 << 4;
-/// The bit of a memmgr process badge that marks a phys-class process
-/// ([`REGISTER_PHYS_CLASS`]). memmgr draws the bits outside
-/// [`VERB_BIT_MASK`](crate::VERB_BIT_MASK) at random and keeps every other
-/// verb bit clear. init clears every verb bit in the badge it mints for
-/// procmgr on memmgr's endpoint, so procmgr's own grants lack
-/// `RIGHTS_MEM_PHYS` and its badge is no node handle.
-pub const PHYS_CLASS_BADGE_BIT: u64 = 1 << 63;
-/// Badge bit of a node handle: a SEND on memmgr's endpoint badged with
-/// this bit and a random key, which names one budget node and is the
-/// authority to serve the node labels ([`is_node_label`]) on it. No process
-/// badge carries it, so memmgr serves the node labels only on a badge
-/// carrying it and the other labels only on one without it, and refuses the
-/// rest with `UNAUTHORIZED`. Specified in
-/// `services/memmgr/docs/ipc-interface.md` § Node Handles.
-pub const NODE_HANDLE_TAG: u64 = 1 << 62;
-const _: () = core::assert!(
-    NODE_HANDLE_TAG & crate::VERB_BIT_MASK != 0 && NODE_HANDLE_TAG != PHYS_CLASS_BADGE_BIT
-);
-/// Badge bit of a charge-only node handle, beside [`NODE_HANDLE_TAG`] and
-/// the key of the node's handles: [`NODE_CHARGE_HANDLE`] returns one. It
-/// names the same node, which a grant may be charged to
-/// ([`REQUEST_CHARGE_NODE`]) and whose usage it may read, but it serves only
-/// the charge-only labels ([`is_charge_only_label`]), refusing the other node
-/// labels with `UNAUTHORIZED`, and is no node handle to `REGISTER_PROCESS`
-/// ([`REGISTER_CHARGE_NODE`]). Specified in
-/// `services/memmgr/docs/ipc-interface.md` § Node Handles.
-pub const NODE_CHARGE_ONLY: u64 = 1 << 59;
-const _: () = core::assert!(
-    NODE_CHARGE_ONLY & crate::VERB_BIT_MASK != 0
-        && NODE_CHARGE_ONLY != NODE_HANDLE_TAG
-        && NODE_CHARGE_ONLY != PHYS_CLASS_BADGE_BIT
-        && NODE_CHARGE_ONLY != SWAP_AUTHORITY
-        && NODE_CHARGE_ONLY != OBJECT_HANDLE_TAG
-);
-/// Whether `opcode` is a node label, which memmgr serves only on a node
-/// handle ([`NODE_HANDLE_TAG`]): [`NODE_SET_MAX`] to [`NODE_RELEASE`],
-/// [`NODE_SET_RECLAIM`] and [`NODE_CHARGE_HANDLE`]. Specified in
+/// Right of a client badge on memmgr's endpoint, right 0 of kind 0, that
+/// marks a phys-class process ([`REGISTER_PHYS_CLASS`]): its grants keep
+/// `RIGHTS_MEM_PHYS`. memmgr mints each process badge of kind 0 over 48
+/// random bits, carrying this right for a phys-class process and no right for
+/// any other. init mints procmgr's badge on memmgr's endpoint of kind 0 with
+/// no right, so procmgr's own grants lack `RIGHTS_MEM_PHYS`.
+pub const PHYS_CLASS: Rights = Rights::bit::<0>();
+/// Right of a client badge on memmgr's endpoint, right 1 of kind 0: the
+/// authority to serve the swap labels ([`SWAP_REGISTER`] to
+/// [`SWAP_WANTED`]), the swap service's interface to memmgr's disk tier.
+/// init mints it over identity 0, and no process badge carries it, so memmgr
+/// serves the swap labels only on a client badge carrying it, and refuses
+/// them with `UNAUTHORIZED` otherwise. Specified in
 /// `services/memmgr/docs/ipc-interface.md` § Badge Discipline.
+pub const SWAP_AUTHORITY: Rights = Rights::bit::<1>();
+/// Every right a client badge on memmgr's endpoint may carry: [`PHYS_CLASS`]
+/// and [`SWAP_AUTHORITY`] (docs/capability-model.md § Kind and rights
+/// pattern).
+pub const CLIENT_RIGHTS: Rights = PHYS_CLASS.union(SWAP_AUTHORITY);
+
+/// Kind of a node handle on memmgr's endpoint, kind 1: a SEND whose
+/// identity is a random key naming one budget node, and whose rights are the
+/// node labels ([`node_label_right`]) it may be served and
+/// [`NODE_REGISTER`]. memmgr serves a node label only on a badge of this
+/// kind carrying the label's right, and no other label on one, and refuses
+/// the rest with `UNAUTHORIZED`. A full handle carries
+/// [`NODE_HANDLE_RIGHTS`], a charge-only one [`NODE_CHARGE_ONLY`].
+/// Specified in `services/memmgr/docs/ipc-interface.md` § Node Handles.
+pub const NODE_HANDLE: Kind = Kind::new::<1>();
+/// Node-handle right of [`NODE_SET_MAX`].
+pub const NODE_RIGHT_SET_MAX: Rights = Rights::bit::<0>();
+/// Node-handle right of [`NODE_CREATE`].
+pub const NODE_RIGHT_CREATE: Rights = Rights::bit::<1>();
+/// Node-handle right of [`NODE_QUERY_USAGE`].
+pub const NODE_RIGHT_QUERY_USAGE: Rights = Rights::bit::<2>();
+/// Node-handle right of [`NODE_REGISTER_LIMIT`].
+pub const NODE_RIGHT_REGISTER_LIMIT: Rights = Rights::bit::<3>();
+/// Node-handle right of [`NODE_RELEASE`].
+pub const NODE_RIGHT_RELEASE: Rights = Rights::bit::<4>();
+/// Node-handle right of [`NODE_SET_RECLAIM`].
+pub const NODE_RIGHT_SET_RECLAIM: Rights = Rights::bit::<5>();
+/// Node-handle right of [`NODE_CHARGE_HANDLE`].
+pub const NODE_RIGHT_CHARGE_HANDLE: Rights = Rights::bit::<6>();
+/// Node-handle right to register a process under the handle's node: the
+/// handle a [`REGISTER_PROCESS`] with [`REGISTER_CHARGE_NODE`] carries.
+pub const NODE_REGISTER: Rights = Rights::bit::<7>();
+/// The rights of a full node handle: every node label's and
+/// [`NODE_REGISTER`].
+pub const NODE_HANDLE_RIGHTS: Rights = NODE_RIGHT_SET_MAX
+    .union(NODE_RIGHT_CREATE)
+    .union(NODE_RIGHT_QUERY_USAGE)
+    .union(NODE_RIGHT_REGISTER_LIMIT)
+    .union(NODE_RIGHT_RELEASE)
+    .union(NODE_RIGHT_SET_RECLAIM)
+    .union(NODE_RIGHT_CHARGE_HANDLE)
+    .union(NODE_REGISTER);
+/// The rights of a charge-only node handle, which [`NODE_CHARGE_HANDLE`]
+/// returns over the identity of the handle it is sent on: reading the node's
+/// usage ([`NODE_QUERY_USAGE`]) and returning another charge-only handle
+/// ([`NODE_CHARGE_HANDLE`]). It names the same node, which a grant may be
+/// charged to ([`REQUEST_CHARGE_NODE`]), but lacks every other node label's
+/// right and [`NODE_REGISTER`], so it is no node handle to
+/// `REGISTER_PROCESS` ([`REGISTER_CHARGE_NODE`]). Specified in
+/// `services/memmgr/docs/ipc-interface.md` § Node Handles.
+pub const NODE_CHARGE_ONLY: Rights = NODE_RIGHT_QUERY_USAGE.union(NODE_RIGHT_CHARGE_HANDLE);
+/// The right of a node handle that node label `opcode` needs: one per
+/// label, [`NODE_SET_MAX`] to [`NODE_RELEASE`], [`NODE_SET_RECLAIM`] and
+/// [`NODE_CHARGE_HANDLE`]; `None` for every other label. Specified in
+/// `services/memmgr/docs/ipc-interface.md` § Badge Discipline.
+#[must_use]
+pub const fn node_label_right(opcode: u64) -> Option<Rights>
+{
+    match opcode
+    {
+        NODE_SET_MAX => Some(NODE_RIGHT_SET_MAX),
+        NODE_CREATE => Some(NODE_RIGHT_CREATE),
+        NODE_QUERY_USAGE => Some(NODE_RIGHT_QUERY_USAGE),
+        NODE_REGISTER_LIMIT => Some(NODE_RIGHT_REGISTER_LIMIT),
+        NODE_RELEASE => Some(NODE_RIGHT_RELEASE),
+        NODE_SET_RECLAIM => Some(NODE_RIGHT_SET_RECLAIM),
+        NODE_CHARGE_HANDLE => Some(NODE_RIGHT_CHARGE_HANDLE),
+        _ => None,
+    }
+}
+/// Whether `opcode` is a node label, which memmgr serves only on a node
+/// handle ([`NODE_HANDLE`]) carrying its right ([`node_label_right`]).
 #[must_use]
 pub const fn is_node_label(opcode: u64) -> bool
 {
-    core::matches!(
-        opcode,
-        NODE_SET_MAX..=NODE_RELEASE | NODE_SET_RECLAIM | NODE_CHARGE_HANDLE
-    )
+    node_label_right(opcode).is_some()
 }
-/// Whether `opcode` is a node label memmgr serves on a charge-only node
-/// handle ([`NODE_CHARGE_ONLY`]): [`NODE_QUERY_USAGE`] and
-/// [`NODE_CHARGE_HANDLE`]. Specified in
-/// `services/memmgr/docs/ipc-interface.md` § Badge Discipline.
-#[must_use]
-pub const fn is_charge_only_label(opcode: u64) -> bool
-{
-    core::matches!(opcode, NODE_QUERY_USAGE | NODE_CHARGE_HANDLE)
-}
-/// Badge bit of the swap authority: a SEND on memmgr's endpoint badged with
-/// this bit alone, which init mints, is the authority to serve the swap
-/// labels ([`SWAP_REGISTER`] to [`SWAP_WANTED`]), the swap service's
-/// interface to memmgr's disk tier. No process badge or node handle carries
-/// it, so memmgr serves the swap labels only on a badge carrying it and the
-/// other labels only on one without it, and refuses the rest with
-/// `UNAUTHORIZED`. Specified in `services/memmgr/docs/ipc-interface.md`
-/// § Badge Discipline.
-pub const SWAP_AUTHORITY: u64 = 1 << 61;
-const _: () = core::assert!(
-    SWAP_AUTHORITY & crate::VERB_BIT_MASK != 0
-        && SWAP_AUTHORITY != NODE_HANDLE_TAG
-        && SWAP_AUTHORITY != PHYS_CLASS_BADGE_BIT
-);
-/// Badge bit of an object handle: a SEND on memmgr's endpoint badged with
-/// this bit and a random key, which names one memory object
+
+/// Kind of an object handle on memmgr's endpoint, kind 2 with no rights: a
+/// SEND whose identity is a random key naming one memory object
 /// ([`SEAL_OBJECT`]). It is the authority to attach the object
 /// ([`ATTACH_OBJECT`]), to read its pages ([`OBJECT_READ`]) and to back the
 /// caller's own pages with copies of them ([`FILL_REGION`]), each of which
 /// is sent on the caller's own memmgr SEND and takes the handle as a cap, and
 /// to release the object's handle state ([`OBJECT_RELEASE`], the object label
-/// of [`is_object_label`]), which is sent on the handle itself. No process
-/// badge, node handle or swap authority carries it, so memmgr serves the
-/// object label only on a badge carrying it and the other labels only on one
-/// without it, and refuses the rest with `UNAUTHORIZED`. Specified in
+/// of [`is_object_label`]), which is sent on the handle itself. memmgr serves
+/// the object label only on a badge of this kind, and no other label on one,
+/// and refuses the rest with `UNAUTHORIZED`. Specified in
 /// `services/memmgr/docs/ipc-interface.md` § Object Handles.
-pub const OBJECT_HANDLE_TAG: u64 = 1 << 60;
-const _: () = core::assert!(
-    OBJECT_HANDLE_TAG & crate::VERB_BIT_MASK != 0
-        && OBJECT_HANDLE_TAG != SWAP_AUTHORITY
-        && OBJECT_HANDLE_TAG != NODE_HANDLE_TAG
-        && OBJECT_HANDLE_TAG != PHYS_CLASS_BADGE_BIT
-);
+pub const OBJECT_HANDLE: Kind = Kind::new::<2>();
 /// Procmgr-only: notify process death. `data[0]` carries the dead process's
 /// memmgr badge (no cap is required); memmgr reclaims every Memory cap
 /// it had issued to that badge, each run merging with its free neighbours as
@@ -506,7 +530,7 @@ pub const EXTEND_REGION: u64 = 12;
 pub const SHRINK_REGION: u64 = 13;
 
 /// Set the max of the handle's budget node, on a node handle
-/// ([`NODE_HANDLE_TAG`]). `data[0]` is the max in pages, `u64::MAX` for
+/// ([`NODE_HANDLE`]). `data[0]` is the max in pages, `u64::MAX` for
 /// none; memmgr clamps it to the node's usage plus what its parent chain
 /// has left, and on a reserve sub-node ([`SUB_NODE_RESERVE`]) first to the
 /// node's current max, so that max only falls. A max below the usage reclaims and kills
@@ -714,7 +738,7 @@ pub const SWAP_WANTED_WORDS: u64 = 8;
 /// whose charge the object, which outlives the caller, could not return,
 /// refuses the seal whole. The frames stay charged to the caller's budget
 /// node until the object is freed. Reply: `SUCCESS` with `data[0]` the
-/// object's pages and `caps[0]` an object handle ([`OBJECT_HANDLE_TAG`]);
+/// object's pages and `caps[0]` an object handle ([`OBJECT_HANDLE`]);
 /// `INVALID_ARGUMENT` (unknown badge, a count out of range, an id that names
 /// no grant of the caller or is named twice, a grant charged to a node
 /// handle's node, or a grant still held, mapped or retyped);
@@ -727,7 +751,7 @@ pub const SEAL_OBJECT: u64 = 27;
 /// The most grants one [`SEAL_OBJECT`] names: the data words after the count.
 pub const SEAL_OBJECT_MAX_GRANTS: u64 = 63;
 /// Attach pages of a memory object as a region of the caller, attributed by
-/// `recv.badge`. `caps[0]` is the object handle ([`OBJECT_HANDLE_TAG`]),
+/// `recv.badge`. `caps[0]` is the object handle ([`OBJECT_HANDLE`]),
 /// which memmgr deletes, or absent for the zero object, whose every page reads
 /// as zeros. `data[0]` the region's base, `data[1]` its length in bytes (both
 /// page-aligned, the length nonzero), `data[2]` its protection (`MAP_READ`,
@@ -851,7 +875,7 @@ pub const CAPTURE_COUNT: u64 = 1;
 pub const CAPTURE_IMAGE: u64 = 1 << 1;
 
 /// Set the floor and the weight of the handle's budget node, on a node
-/// handle ([`NODE_HANDLE_TAG`]). `data[0]` is the floor in pages, 0 for
+/// handle ([`NODE_HANDLE`]). `data[0]` is the floor in pages, 0 for
 /// none: eviction never takes the evictable resident pages of the node's
 /// subtree below it. `data[1]` is the weight, [`NODE_WEIGHT_MIN`] to
 /// [`NODE_WEIGHT_MAX`]: above its floor the subtree is reclaimed from in
@@ -934,7 +958,7 @@ pub const REGISTER_DONATION_END: u64 = 34;
 
 /// Copy pages of a memory object into Memory caps the request carries, sent
 /// on the caller's own memmgr SEND. `caps[0]` is the object handle
-/// ([`OBJECT_HANDLE_TAG`]), the authority to read the object, which memmgr
+/// ([`OBJECT_HANDLE`]), the authority to read the object, which memmgr
 /// reads with `SYS_ENDPOINT_BADGE`, so the reply comes from memmgr whoever
 /// handed the caller the handle.
 ///
@@ -970,7 +994,7 @@ pub const OBJECT_CHECKPOINT: u64 = 1 << 0;
 
 /// Back pages of chunks of the caller's own regions with copies of a memory
 /// object's pages, as a write fault backs a page, attributed by
-/// `recv.badge`. `caps[0]` is the object handle ([`OBJECT_HANDLE_TAG`]),
+/// `recv.badge`. `caps[0]` is the object handle ([`OBJECT_HANDLE`]),
 /// which memmgr deletes.
 ///
 /// Wire format:
@@ -1102,7 +1126,7 @@ pub const RESIDENCY_ON_NODE: usize = 10;
 pub const RESIDENCY_WORDS: usize = 11;
 
 /// Whether `opcode` is an object label, served only over an object handle
-/// ([`OBJECT_HANDLE_TAG`]): [`OBJECT_RELEASE`] alone. The labels that
+/// ([`OBJECT_HANDLE`]): [`OBJECT_RELEASE`] alone. The labels that
 /// answer about an object (`OBJECT_READ`, `FILL_REGION`) take its handle
 /// as a cap on the caller's own memmgr SEND instead, so a process never
 /// relies on an answer from a cap another party handed it.
@@ -1110,6 +1134,45 @@ pub const RESIDENCY_WORDS: usize = 11;
 pub const fn is_object_label(opcode: u64) -> bool
 {
     opcode == OBJECT_RELEASE
+}
+
+/// Whether `opcode` is a swap label, [`SWAP_REGISTER`] to [`SWAP_WANTED`],
+/// served only on a client badge carrying [`SWAP_AUTHORITY`].
+#[must_use]
+pub const fn is_swap_label(opcode: u64) -> bool
+{
+    opcode >= SWAP_REGISTER && opcode <= SWAP_WANTED
+}
+
+/// Whether memmgr's request gate serves label `opcode` on a request badged
+/// `badge`, by the badge's kind and rights: a node label on a node handle
+/// ([`NODE_HANDLE`]) carrying its right ([`node_label_right`]), a swap label
+/// on a client badge carrying [`SWAP_AUTHORITY`], the object label on an
+/// object handle ([`OBJECT_HANDLE`]), and every other label on a client badge
+/// (kind 0), whatever its rights. A badge of any other kind is served nothing.
+/// The gate refuses the rest `UNAUTHORIZED`; a served label still looks the
+/// badge's record or state up. Specified in
+/// `services/memmgr/docs/ipc-interface.md` § Badge Discipline.
+#[must_use]
+pub const fn served_on(opcode: u64, badge: u64) -> bool
+{
+    let badge = Badge::from_raw(badge);
+    if let Some(right) = node_label_right(opcode)
+    {
+        badge.grants(NODE_HANDLE, right)
+    }
+    else if is_swap_label(opcode)
+    {
+        badge.grants(Kind::CLIENT, SWAP_AUTHORITY)
+    }
+    else if is_object_label(opcode)
+    {
+        badge.grants(OBJECT_HANDLE, Rights::NONE)
+    }
+    else
+    {
+        badge.grants(Kind::CLIENT, Rights::NONE)
+    }
 }
 
 #[cfg(kani)]
@@ -1126,12 +1189,64 @@ mod proofs
     {
         property::memmgr_label_holds(kani::any());
     }
+
+    /// The request gate serves each label on its own kind alone, and adding a
+    /// right to a badge never refuses a label. No loop.
+    #[kani::proof]
+    fn the_gate_serves_by_kind_and_additive_rights()
+    {
+        property::memmgr_gate_holds(kani::any(), kani::any(), kani::any());
+    }
 }
 
 #[cfg(test)]
 mod tests
 {
     use super::*;
+
+    /// The badge of `kind` carrying `rights` over identity 0x40.
+    fn badge(kind: Kind, rights: Rights) -> u64
+    {
+        Badge::new(kind, rights, 0x40).unwrap().raw()
+    }
+
+    // Defect caught: a gate that serves a label on a badge of the wrong kind
+    // or without its right, or refuses one a badge's kind and rights admit.
+    #[test]
+    fn the_gate_serves_each_label_on_its_kind_and_right()
+    {
+        let full = badge(NODE_HANDLE, NODE_HANDLE_RIGHTS);
+        let charge_only = badge(NODE_HANDLE, NODE_CHARGE_ONLY);
+        let object = badge(OBJECT_HANDLE, Rights::NONE);
+        let swap = badge(Kind::CLIENT, SWAP_AUTHORITY);
+        let phys = badge(Kind::CLIENT, PHYS_CLASS);
+        let other_kind = badge(Kind::new::<3>(), Rights::NONE);
+        for op in 0..=MARK_CHECKPOINT
+        {
+            let node = is_node_label(op);
+            let swap_label = is_swap_label(op);
+            let object_label = is_object_label(op);
+            let universal = !node && !swap_label && !object_label;
+            assert_eq!(served_on(op, full), node, "label {op}");
+            assert_eq!(
+                served_on(op, charge_only),
+                op == NODE_QUERY_USAGE || op == NODE_CHARGE_HANDLE,
+                "label {op}"
+            );
+            assert_eq!(served_on(op, object), object_label, "label {op}");
+            assert_eq!(served_on(op, swap), swap_label || universal, "label {op}");
+            assert_eq!(served_on(op, phys), universal, "label {op}");
+            assert_eq!(served_on(op, 0), universal, "label {op}");
+            assert!(!served_on(op, other_kind), "label {op}");
+        }
+        // A node handle lacking one label's right is refused that label alone.
+        let no_release = badge(
+            NODE_HANDLE,
+            Rights::from_raw(NODE_HANDLE_RIGHTS.raw() & !NODE_RIGHT_RELEASE.raw()).unwrap(),
+        );
+        assert!(!served_on(NODE_RELEASE, no_release));
+        assert!(served_on(NODE_SET_MAX, no_release));
+    }
 
     #[test]
     fn the_node_labels_are_node_set_max_to_node_release_node_set_reclaim_and_node_charge_handle()
@@ -1174,14 +1289,41 @@ mod tests
         }
     }
 
+    // Defect caught: a charge-only handle served a node label beyond reading
+    // usage and returning a charge-only handle, or a full handle missing a
+    // node label's right.
     #[test]
     fn a_charge_only_handle_is_served_node_query_usage_and_node_charge_handle_alone()
     {
         for op in 0..=MARK_CHECKPOINT
         {
             let served = op == NODE_QUERY_USAGE || op == NODE_CHARGE_HANDLE;
-            assert_eq!(is_charge_only_label(op), served, "label {op}");
-            assert!(!is_charge_only_label(op) || is_node_label(op), "label {op}");
+            let charge_only = node_label_right(op).is_some_and(|r| NODE_CHARGE_ONLY.contains(r));
+            assert_eq!(charge_only, served, "label {op}");
+            if let Some(right) = node_label_right(op)
+            {
+                assert!(NODE_HANDLE_RIGHTS.contains(right), "label {op}");
+            }
         }
+        assert!(!NODE_CHARGE_ONLY.contains(NODE_REGISTER));
+        assert!(NODE_HANDLE_RIGHTS.contains(NODE_REGISTER));
+    }
+
+    // Defect caught: two node labels sharing one right, so a handle granted
+    // one is served the other.
+    #[test]
+    fn each_node_label_needs_a_right_of_its_own()
+    {
+        let mut seen = Rights::NONE;
+        for op in 0..=MARK_CHECKPOINT
+        {
+            if let Some(right) = node_label_right(op)
+            {
+                assert_eq!(right.raw().count_ones(), 1, "label {op}");
+                assert!(!seen.contains(right), "label {op}");
+                seen = seen.union(right);
+            }
+        }
+        assert_eq!(seen.union(NODE_REGISTER), NODE_HANDLE_RIGHTS);
     }
 }

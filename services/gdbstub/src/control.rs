@@ -16,20 +16,26 @@ use alloc::vec::Vec;
 
 use gdb_rsp::command::{Resume, ThreadId, VContAction};
 
-/// The tag of a target thread's binding badge: procmgr's debugger tag
-/// (`ipc::procmgr_labels::DEBUGGER_BADGE_TAG`), with bit 63 clear, so procmgr
-/// tells the binding as a debugger's and neither the target's process badge
-/// nor a crash badge (`services/procmgr/docs/ipc-interface.md`
-/// § `ATTACH_PROCESS`).
-pub const THREAD_BADGE_TAG: u64 = ipc::procmgr_labels::DEBUGGER_BADGE_TAG;
+use ipc::badge::{Badge, Rights};
+use ipc::procmgr_labels::DEBUGGER_BINDING;
 
-/// The badge thread `index` of the stub's table is bound under: the tag with
-/// the index plus one. Each thread is bound under the index it is stored at,
-/// so the badge of a stop names the table entry that holds the thread.
+/// The badge thread `index` of the stub's table is bound under: procmgr's
+/// debugger binding kind (`ipc::procmgr_labels::DEBUGGER_BINDING`) with no
+/// rights over the index plus one, so procmgr tells the binding as a
+/// debugger's and neither the target's process badge nor a crash badge
+/// (`services/procmgr/docs/ipc-interface.md` § `ATTACH_PROCESS`). Each
+/// thread is bound under the index it is stored at, so the badge of a stop
+/// names the table entry that holds the thread. A table index is far below
+/// the 48-bit identity field.
 #[must_use]
 pub fn thread_badge(index: usize) -> u64
 {
-    THREAD_BADGE_TAG | (index as u64).saturating_add(1)
+    Badge::with_identity_bits(
+        DEBUGGER_BINDING,
+        Rights::NONE,
+        (index as u64).saturating_add(1),
+    )
+    .raw()
 }
 
 /// The table index a binding's badge names; `None` for a badge the stub
@@ -37,13 +43,12 @@ pub fn thread_badge(index: usize) -> u64
 #[must_use]
 pub fn thread_index(badge: u64) -> Option<usize>
 {
-    if badge & THREAD_BADGE_TAG == 0 || badge & (1 << 63) != 0
+    let badge = Badge::from_raw(badge);
+    if badge.kind() != DEBUGGER_BINDING || badge.rights() != Rights::NONE
     {
         return None;
     }
-    usize::try_from(badge & !THREAD_BADGE_TAG)
-        .ok()?
-        .checked_sub(1)
+    usize::try_from(badge.identity()).ok()?.checked_sub(1)
 }
 
 /// Whose stop a fault or upcall message is.
@@ -443,9 +448,16 @@ mod tests
             assert_eq!(thread_index(thread_badge(index)), Some(index));
         }
         assert_eq!(thread_index(0x1234), None);
-        assert_eq!(thread_index(THREAD_BADGE_TAG), None);
-        // A crash badge (bit 63) is procmgr's, never the stub's.
-        assert_eq!(thread_index((1 << 63) | THREAD_BADGE_TAG | 1), None);
+        let binding = |rights, identity| {
+            Badge::new(DEBUGGER_BINDING, rights, identity)
+                .unwrap()
+                .raw()
+        };
+        assert_eq!(thread_index(binding(Rights::NONE, 0)), None);
+        assert_eq!(thread_index(binding(Rights::bit::<0>(), 1)), None);
+        // A crash badge is procmgr's, never the stub's.
+        let crash = Badge::new(ipc::procmgr_labels::THREAD_CRASH_BINDING, Rights::NONE, 1).unwrap();
+        assert_eq!(thread_index(crash.raw()), None);
     }
 
     // Defect caught: a stop of a thread spawned after the attach, under its

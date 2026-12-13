@@ -107,7 +107,7 @@ pub enum Role
     /// The object of the bundle's `init` slot.
     Init = 2,
     /// An object the bootloader may load as a bundle entry other than
-    /// `init` and outside `/config/`.
+    /// `init` and outside `/system/config/`.
     BootModule = 3,
     /// A service image.
     Service = 4,
@@ -119,7 +119,7 @@ pub enum Role
     Data = 7,
     /// A policy-bearing configuration file procmgr verifies for its
     /// consumer, or the index of a directory of them; and a bundle entry
-    /// under `/config/`, a platform table excepted, which the bootloader
+    /// under `/system/config/`, a platform table excepted, which the bootloader
     /// verifies.
     Configuration = 8,
     /// A change request to the trust store enrolled in firmware storage,

@@ -145,43 +145,38 @@ pub const FILE_ROWS: &[(&str, Class, &str)] = &[
         "the Rust formatter's settings, which the host tests check",
     ),
     (
-        "rootfs/config/boot/",
+        "rootfs/system/config/boot/",
         Class::Layer(Layer::Kernel),
         "the boot-time policy the bootloader reads",
     ),
     (
-        "rootfs/config/bundle/ktest.list",
+        "rootfs/system/config/bundle/ktest.list",
         Class::Layer(Layer::Kernel),
         "the ktest bundle",
     ),
     (
-        "rootfs/config/bundle/",
+        "rootfs/system/config/bundle/",
         Class::Layer(Layer::Services),
         "the init bundle",
     ),
     (
-        "rootfs/config/devmgr/",
+        "rootfs/system/config/devmgr/",
         Class::Layer(Layer::Services),
         "devmgr's device classes",
     ),
     (
-        "rootfs/config/svcmgr/",
+        "rootfs/system/config/svcmgr/",
         Class::Layer(Layer::Services),
         "svcmgr's recipes",
     ),
     (
-        "rootfs/config/svcmgr/services/sessiond.svc",
+        "rootfs/system/config/svcmgr/services/sessiond.svc",
         Class::Layer(Layer::Programs),
         "sessiond's default recipe, whose session leader is the shell; the services layer \
          stages its own",
     ),
     (
-        "rootfs/config/svcmgr/services/terminal.svc",
-        Class::Layer(Layer::Programs),
-        "the terminal's recipe",
-    ),
-    (
-        "rootfs/config/svcmgr/tests/usertest.svc",
+        "rootfs/system/config/svcmgr/tests/usertest.svc",
         Class::Layer(Layer::Programs),
         "usertest's recipe",
     ),
@@ -464,44 +459,44 @@ pub struct Install
 /// exactly when the source is a harness's, a tester's, a fixture's or a test
 /// driver's.
 ///
-/// A test feature installs under `tests/`, apart from one a component under
+/// A test feature installs under `system/tests/`, apart from one a component under
 /// test finds by its install path, which installs where that component looks
 /// and takes its own row: `test-dma`, which devmgr binds from the drivers
 /// directory, and the test recipes, classes and data the services read from
 /// their own directories.
 pub const INSTALL_ROWS: &[(&str, Layer, Role, &str)] = &[
     (
-        "boot/",
+        "system/kernel/",
         Layer::Kernel,
         Role::System,
         "the kernel and the bootloader",
     ),
     (
-        "config/",
+        "system/config/",
         Layer::Services,
         Role::System,
         "the services' configuration",
     ),
     (
-        "config/boot/",
+        "system/config/boot/",
         Layer::Kernel,
         Role::System,
         "the boot-time policy and the bundle's index, which the bootloader reads",
     ),
     (
-        "config/bundle/ktest.list",
+        "system/config/bundle/ktest.list",
         Layer::Kernel,
         Role::Test,
         "the ktest bundle's list",
     ),
     (
-        "config/devmgr/tests/",
+        "system/config/devmgr/tests/",
         Layer::Services,
         Role::Test,
         "the test device classes",
     ),
     (
-        "config/svcmgr/tests/",
+        "system/config/svcmgr/tests/",
         Layer::Services,
         Role::Test,
         "the recipes of the harnesses and the fixtures",
@@ -544,44 +539,54 @@ pub const INSTALL_ROWS: &[(&str, Layer, Role, &str)] = &[
     ),
     ("programs/", Layer::Programs, Role::System, "the programs"),
     (
-        "services/",
+        "system/services/",
         Layer::Services,
         Role::System,
         "init, the services, the drivers and the filesystems",
     ),
     (
-        "services/drivers/test-dma",
+        "system/services/drivers/test-dma",
         Layer::Services,
         Role::Test,
         "the test DMA driver, which devmgr binds from the drivers directory",
     ),
-    ("tests/ktest", Layer::Kernel, Role::Test, "ktest"),
-    ("tests/svctest", Layer::Services, Role::Test, "svctest"),
-    ("tests/ubench", Layer::Services, Role::Test, "ubench"),
+    ("system/tests/ktest", Layer::Kernel, Role::Test, "ktest"),
     (
-        "tests/fixtures/",
+        "system/tests/svctest",
+        Layer::Services,
+        Role::Test,
+        "svctest",
+    ),
+    ("system/tests/ubench", Layer::Services, Role::Test, "ubench"),
+    (
+        "system/tests/fixtures/",
         Layer::Services,
         Role::Test,
         "the services layer's fixtures",
     ),
     (
-        "tests/drivers/",
+        "system/tests/drivers/",
         Layer::Services,
         Role::Test,
         "the test drivers",
     ),
     (
-        "tests/programs/",
+        "system/tests/programs/",
         Layer::Programs,
         Role::Test,
         "the programs' testers",
     ),
-    ("tests/usertest", Layer::Programs, Role::Test, "usertest"),
+    (
+        "system/tests/usertest",
+        Layer::Programs,
+        Role::Test,
+        "usertest",
+    ),
 ];
 
 /// The directory of svcmgr's recipes, which are judged by what they name as
 /// well as by their row ([`recipe`]).
-const RECIPES: &str = "config/svcmgr/";
+const RECIPES: &str = "system/config/svcmgr/";
 
 /// The install row of `path`, relative to the sysroot, by its name alone.
 #[must_use]
@@ -599,7 +604,7 @@ pub fn install_row(path: &str) -> Option<Install>
 
 /// Place the installed file at `path`, relative to the sysroot, as an image
 /// holds it: its install row and, for a recipe (a `.svc` file under
-/// `config/svcmgr/`), what the recipe names ([`recipe`]), the higher layer
+/// `system/config/svcmgr/`), what the recipe names ([`recipe`]), the higher layer
 /// and the test role winning. `read` gives the file's bytes, a signed object
 /// or not; it is called for a recipe alone.
 ///
@@ -646,8 +651,9 @@ pub fn installed(path: &str, read: impl FnOnce() -> Result<Vec<u8>>) -> Result<I
 /// What the recipe text `text` starts, by the install paths its lines name
 /// (its `binary`, its `argv`, its `env`, its `namespace`; comment lines
 /// aside): the highest layer of them, the services layer, which svcmgr is of,
-/// at least; and the test role when it names a test feature. A path no install
-/// row holds counts for nothing.
+/// at least; and the test role when it names a test feature or publishes a
+/// negative-test twin ([`provides_test_twin`]). A path no install row holds
+/// counts for nothing.
 #[must_use]
 pub fn recipe(text: &str) -> Install
 {
@@ -660,6 +666,10 @@ pub fn recipe(text: &str) -> Install
         .filter(|line| !line.trim_start().starts_with('#'));
     for line in lines
     {
+        if provides_test_twin(line)
+        {
+            named.role = Role::Test;
+        }
         for path in named_paths(line)
         {
             if let Some(install) = path.strip_prefix('/').and_then(install_row)
@@ -673,6 +683,24 @@ pub fn recipe(text: &str) -> Install
         }
     }
     named
+}
+
+/// Whether the recipe line `line` is a `provides` line that publishes a
+/// negative-test twin, a name of the form `<provider>.deny`, which exists only
+/// for a refusal test to resolve (services/svcmgr/docs/service-definitions.md
+/// § `provides`), so the recipe that publishes it is a test feature and the
+/// default image holds none. A `:deny` entry under another name (a stop
+/// source's endpoint, § `stop_source` there) is no twin.
+fn provides_test_twin(line: &str) -> bool
+{
+    line.split_once('=').is_some_and(|(key, value)| {
+        key.trim() == "provides"
+            && value.split_whitespace().any(|entry| {
+                let name = entry.split_once(':').map_or(entry, |(name, _)| name);
+                name.rsplit_once('.')
+                    .is_some_and(|(_, last)| last == "deny")
+            })
+    })
 }
 
 /// The absolute paths `text` names: each run of path characters (letters,
@@ -730,7 +758,8 @@ pub enum Image
     /// of the programs layer.
     Services,
     /// An image whose staged recipes name a test feature (usertest's, a case's
-    /// fixture's): the whole system with its test features.
+    /// fixture's) or publish a negative-test twin (pwrmgr's and acpid's test
+    /// recipes): the whole system with its test features.
     Harness,
     /// The default image, which stages no test: the whole system and no test
     /// feature.
@@ -889,11 +918,11 @@ mod tests
     {
         let ws = workspace(&[]);
         assert_eq!(
-            class(&ws, "rootfs/config/bundle/ktest.list"),
+            class(&ws, "rootfs/system/config/bundle/ktest.list"),
             Class::Layer(Layer::Kernel)
         );
         assert_eq!(
-            class(&ws, "rootfs/config/bundle/init.x86_64.list"),
+            class(&ws, "rootfs/system/config/bundle/init.x86_64.list"),
             Class::Layer(Layer::Services)
         );
         assert_eq!(class(&ws, ".github/workflows/build-test.yml"), Class::Build);
@@ -1190,32 +1219,44 @@ mod tests
             role: Role::System,
         };
         for (text, layer, role) in [
-            ("binary = /services/vfsd\n", Layer::Services, Role::System),
             (
-                "binary = /services/sessiond\nargv = sessiond /programs/shell\n",
+                "binary = /system/services/vfsd\n",
+                Layer::Services,
+                Role::System,
+            ),
+            (
+                "binary = /system/services/sessiond\nargv = sessiond /programs/shell\n",
                 Layer::Programs,
                 Role::System,
             ),
             (
-                "binary = /services/sessiond\nargv = sessiond /tests/fixtures/programs/leader\n",
+                "binary = /system/services/sessiond\nargv = sessiond /system/tests/fixtures/programs/leader\n",
                 Layer::Services,
                 Role::Test,
             ),
-            ("binary = /tests/usertest\n", Layer::Programs, Role::Test),
             (
-                "binary = /services/x\nnamespace = subtree:/data/crasher-boot:LOOKUP\n",
+                "binary = /system/tests/usertest\n",
+                Layer::Programs,
+                Role::Test,
+            ),
+            (
+                "binary = /system/services/x\nnamespace = subtree:/data/crasher-boot:LOOKUP\n",
                 Layer::Services,
                 Role::Test,
             ),
-            ("binary = /tests/ktest\n", Layer::Services, Role::Test),
+            (
+                "binary = /system/tests/ktest\n",
+                Layer::Services,
+                Role::Test,
+            ),
         ]
         {
             assert_eq!(recipe(text), Install { layer, role }, "{text}");
         }
         for text in [
-            "# argv = x /programs/shell\nbinary = /services/x\n",
-            "binary = /services/programsd\nargv = x a/programs/b https://host/programs\n",
-            "binary = /programsx/a\nargv = x /tests/programsy /tests/usertest2\n",
+            "# argv = x /programs/shell\nbinary = /system/services/x\n",
+            "binary = /system/services/programsd\nargv = x a/programs/b https://host/programs\n",
+            "binary = /programsx/a\nargv = x /system/tests/programsy /system/tests/usertest2\n",
         ]
         {
             assert_eq!(recipe(text), services, "{text}");
@@ -1246,24 +1287,36 @@ mod tests
         let (kernel, services, programs) = (Layer::Kernel, Layer::Services, Layer::Programs);
         let (system, test) = (Role::System, Role::Test);
         for (path, want) in [
-            ("boot/kernel", Some((kernel, system))),
-            ("config/boot/policy.conf", Some((kernel, system))),
-            ("config/boot/bundle.index", Some((kernel, system))),
-            ("config/bundle/ktest.list", Some((kernel, test))),
-            ("config/bundle/init.x86_64.list", Some((services, system))),
-            ("config/svcmgr/tests/svctest.svc", Some((services, test))),
-            ("services/drivers/test-dma", Some((services, test))),
-            ("services/drivers/test-dmax", Some((services, system))),
+            ("system/kernel/kernel", Some((kernel, system))),
+            ("system/config/boot/policy.conf", Some((kernel, system))),
+            ("system/config/boot/bundle.index", Some((kernel, system))),
+            ("system/config/bundle/ktest.list", Some((kernel, test))),
+            (
+                "system/config/bundle/init.x86_64.list",
+                Some((services, system)),
+            ),
+            (
+                "system/config/svcmgr/tests/svctest.svc",
+                Some((services, test)),
+            ),
+            ("system/services/drivers/test-dma", Some((services, test))),
+            (
+                "system/services/drivers/test-dmax",
+                Some((services, system)),
+            ),
             ("data/svctest/large.bin", Some((services, test))),
             ("data/notes", Some((services, system))),
             ("log/1.log", Some((services, system))),
-            ("tests/ktest", Some((kernel, test))),
-            ("tests/fixtures/programs/leader", Some((services, test))),
-            ("tests/programs/hello", Some((programs, test))),
-            ("tests/usertest", Some((programs, test))),
+            ("system/tests/ktest", Some((kernel, test))),
+            (
+                "system/tests/fixtures/programs/leader",
+                Some((services, test)),
+            ),
+            ("system/tests/programs/hello", Some((programs, test))),
+            ("system/tests/usertest", Some((programs, test))),
             ("programs/shell", Some((programs, system))),
-            ("tests/usertest2", None),
-            ("tests/other", None),
+            ("system/tests/usertest2", None),
+            ("system/tests/other", None),
             ("stray", None),
         ]
         {
@@ -1274,18 +1327,72 @@ mod tests
             .to_string();
         assert!(refused.contains("stray/file: no install row"), "{refused}");
         // A recipe is judged by what it names as well as by its row.
-        let staged = installed("config/svcmgr/services/usertest.svc", || {
-            Ok(b"binary = /tests/usertest\n".to_vec())
+        let staged = installed("system/config/svcmgr/services/usertest.svc", || {
+            Ok(b"binary = /system/tests/usertest\n".to_vec())
         })
         .unwrap();
         assert_eq!((staged.layer, staged.role), (programs, test));
         // A recipe that is not UTF-8 (the `signing` case's tampered one) is
         // judged by the paths its decodable text names, not refused.
-        let tampered = installed("config/svcmgr/services/timed.svc", || {
-            Ok(b"binary = /services/timed\n\xff\nargv = timed /programs/shell\n".to_vec())
+        let tampered = installed("system/config/svcmgr/services/timed.svc", || {
+            Ok(b"binary = /system/services/timed\n\xff\nargv = timed /programs/shell\n".to_vec())
         })
         .unwrap();
         assert_eq!((tampered.layer, tampered.role), (programs, system));
+    }
+
+    // Defect caught: a recipe publishing a negative-test twin (`pwrmgr.deny`,
+    // `acpid.deny`) taken as a system file, so the default image could
+    // publish a name that exists only for the refusal tests; or a recipe
+    // publishing another name `:deny` (a stop source's endpoint) taken as a
+    // test feature.
+    #[test]
+    fn a_recipe_providing_a_deny_twin_is_a_test_feature()
+    {
+        let services = Layer::Services;
+        let judged = |text: &'static str| {
+            let install = installed("system/config/svcmgr/services/pwrmgr.svc", || {
+                Ok(text.into())
+            })
+            .unwrap();
+            (install.layer, install.role)
+        };
+        assert_eq!(
+            judged("binary = /system/services/pwrmgr\nprovides = pwrmgr.shutdown:auth\n"),
+            (services, Role::System)
+        );
+        assert_eq!(
+            judged(
+                "binary = /system/services/pwrmgr\nprovides  = pwrmgr.shutdown:auth \
+                 pwrmgr.deny:deny\n"
+            ),
+            (services, Role::Test)
+        );
+        // A stop source's endpoint published `:deny` is no twin.
+        assert_eq!(
+            judged("binary = /system/services/x\nprovides = x.ctl:deny\nstop_source = program\n"),
+            (services, Role::System)
+        );
+        // A comment naming the twin, or another key, publishes nothing.
+        assert_eq!(
+            judged("# provides = pwrmgr.deny:deny\nbinary = /system/services/pwrmgr\n"),
+            (services, Role::System)
+        );
+        assert_eq!(
+            judged("binary = /system/services/pwrmgr\nseed = pwrmgr.deny\n"),
+            (services, Role::System)
+        );
+        // The repository's recipes: the default ones publish no twin, the test
+        // ones do.
+        let rootfs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rootfs/system/config/svcmgr");
+        for (dir, role) in [("services", Role::System), ("tests", Role::Test)]
+        {
+            for name in ["pwrmgr.svc", "acpid.svc"]
+            {
+                let text = std::fs::read_to_string(rootfs.join(dir).join(name)).unwrap();
+                assert_eq!(recipe(&text).role, role, "{dir}/{name}");
+            }
+        }
     }
 
     // Defect caught: an image kind holding what it may not: a test feature on
@@ -1349,7 +1456,7 @@ mod tests
     // layer than its crate's, or a role other than its source's (a harness, a
     // tester or a fixture installed under /programs/ or among the services,
     // where the default image would keep it, or a system binary under
-    // /tests/); a rootfs file whose install row disagrees with its source
+    // /system/tests/); a rootfs file whose install row disagrees with its source
     // row, so CI selection and the image composition differ on its layer; or
     // a file a build installs that no install row places, which would fail
     // every pack.

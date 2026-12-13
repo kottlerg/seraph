@@ -596,7 +596,7 @@ fn spawn_reclaim_child(node: u64, release: u64) -> (std::process::Child, u64)
         .name("fs_reclaim_server".into())
         .spawn(move || serve_reclaim_child(ep, node, release))
         .expect("fs_reclaim: server thread spawn failed");
-    let mut child = std::process::Command::new("/tests/svctest")
+    let mut child = std::process::Command::new("/system/tests/svctest")
         .arg(OPEN_RECLAIM_CHILD_ROLE)
         .namespace_cap(root)
         .spawn()
@@ -692,7 +692,7 @@ pub fn fs_reclaims_dead_opens_phase(_: &Caps)
         "fs_reclaim: a sweep ended svctest's own session"
     );
 
-    let status = std::process::Command::new("/tests/svctest")
+    let status = std::process::Command::new("/system/tests/svctest")
         .arg(SESSION_UNDELIVERABLE_CHILD_ROLE)
         .status()
         .expect("fs_reclaim: spawning session-undeliverable-child failed");
@@ -702,7 +702,7 @@ pub fn fs_reclaims_dead_opens_phase(_: &Caps)
          handle, 4 = CSpace exhaustion, 5 = the FS_SESSION reply landed, 6 = the call failed, \
          7 = fatfs kept the session's page)"
     );
-    let status = std::process::Command::new("/tests/svctest")
+    let status = std::process::Command::new("/system/tests/svctest")
         .arg(READ_UNDELIVERABLE_CHILD_ROLE)
         .status()
         .expect("fs_reclaim: spawning read-undeliverable-child failed");

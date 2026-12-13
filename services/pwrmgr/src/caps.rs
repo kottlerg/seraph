@@ -10,7 +10,7 @@
 //!
 //! * `caps[0]` = pwrmgr's own service endpoint (RECV; the SHUTDOWN/REBOOT
 //!   receive end). svcmgr holds the persistent source and publishes
-//!   `pwrmgr.shutdown` / `pwrmgr.deny` SENDs against it.
+//!   `pwrmgr.shutdown`, and in a test image `pwrmgr.deny`, SENDs against it.
 //! * `caps[1]` = `REGISTRY_QUERY_AUTHORITY | SHUTDOWN_DEVICE_AUTHORITY`-badged
 //!   SEND on devmgr's registry endpoint (the `devmgr.shutdown` seed), through
 //!   which the RISC-V arch module acquires the SBI shutdown authority.

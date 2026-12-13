@@ -22,11 +22,12 @@ Userspace OS processes — managers, the crate-collections they bind, and freest
 | [`logdisk/`](logdisk/README.md) | Disk sink — follows logd's journal and appends it to files in `/log`, rotated by size, so the log outlives a reboot |
 | [`entropyd/`](entropyd/README.md) | Entropy contributor — mixes the `hwrng` class drivers' bytes into the kernel entropy pool, with no credit |
 | [`sessiond/`](sessiond/README.md) | Operator-session supervisor — creates each session's leader for the interface that opens it, ends the session with its leader, and offers oomd the stop of its programs |
+| [`terminal/`](terminal/README.md) | Terminal — relays a byte stream between the input, framebuffer and serial drivers and the standard streams of an operator session's leader |
 | [`oomd/`](oomd/README.md) | Out-of-memory policy service — stops a service that opted in to being stopped when memory stays critical |
 | [`swapd/`](swapd/README.md) | Swap service — holds the swap partition and moves memmgr's sealed chunks between it and memmgr, writing chunks out while memory is critical and restoring each on a fault or a debugger's read |
 | [`svctest/`](svctest/README.md) | Services-surface test harness |
-| [`ubench/`](ubench/README.md) | Userspace benchmark suite, installed as `/tests/ubench`: IPC, demand faults, the pipe ring, console output, and fsbench |
-| [`fixtures/`](fixtures/README.md) | Test fixtures the harnesses and per-program testers spawn, installed under `/tests/fixtures/` (gated, opt-in) |
+| [`ubench/`](ubench/README.md) | Userspace benchmark suite, installed as `/system/tests/ubench`: IPC, demand faults, the pipe ring, console output, and fsbench |
+| [`fixtures/`](fixtures/README.md) | Test fixtures the harnesses and per-program testers spawn, installed under `/system/tests/fixtures/` (gated, opt-in) |
 
 ---
 

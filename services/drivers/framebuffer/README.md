@@ -71,8 +71,8 @@ stream for at most logd's `SINK_STALL_MS` once, after which logd queues and then
 the lines meant for the framebuffer until the driver writes again, and keeps writing them to serial
 and retaining them in its history. A sink whose writer logd cannot spawn is absent: it writes
 nothing and holds no sender ([logd IPC Interface](../../logd/docs/ipc-interface.md#output-sinks)
-§ Output sinks). devmgr creates it with its install path `/services/drivers/framebuffer` as its
-`argv[0]`, under which procmgr's `LIST_PROCESSES` names it to a debugger.
+§ Output sinks). devmgr creates it with its install path `/system/services/drivers/framebuffer` as
+its `argv[0]`, under which procmgr's `LIST_PROCESSES` names it to a debugger.
 
 ---
 
@@ -95,7 +95,7 @@ The driver feeds each byte to its `text::Utf8Decoder`:
 * `\n` advances to the start of the next line (scrolling if at the
   bottom); `\r` returns the cursor to column 0; `\x08` (backspace) moves
   the cursor back one column (clamped at column 0). All three bypass the
-  decoder. The terminal ([programs/terminal](../../../programs/terminal/README.md))
+  decoder. The terminal ([services/terminal](../../../services/terminal/README.md))
   pairs `\x08` with an overwriting space for a destructive backspace.
 * Other bytes drive the decoder; on a completed codepoint the driver
   calls `text::render_codepoint` ([`shared/text`](../../../shared/text/README.md)), which
@@ -129,7 +129,7 @@ There is one decoder per driver process, alongside the single cursor.
 The driver's UTF-8 / font output is exercised by
 [`programs/fb-charset`](../../../programs/fb-charset/README.md), a
 manual demo run from the shell — it prints a representative sample of every
-glyph class to stdout, which `programs/terminal` relays to this driver. It is
+glyph class to stdout, which `services/terminal` relays to this driver. It is
 no longer auto-started.
 
 ### Label 2: `FB_SET_ATTRS`
@@ -204,6 +204,6 @@ and mode-set are deferred to a follow-up issue when a real consumer
 
 [Console Model](../../../docs/console-model.md),
 [programs/fb-charset/README.md](../../../programs/fb-charset/README.md),
-[programs/terminal/README.md](../../../programs/terminal/README.md),
+[services/terminal/README.md](../../../services/terminal/README.md),
 [shared/ansi/README.md](../../../shared/ansi/README.md),
 [shared/text/README.md](../../../shared/text/README.md)

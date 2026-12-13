@@ -452,7 +452,7 @@ mod tests
     use crypto_testkit::rng::Rng;
 
     const BODY: &[u8] = b"\x7fELF the body of a service image, any bytes at all";
-    const NAME: &[u8] = b"/services/svcmgr";
+    const NAME: &[u8] = b"/system/services/svcmgr";
 
     const EXPECT: Expectation<'static> = Expectation {
         roles: RoleSet::of(&[Role::Service]),
@@ -855,7 +855,7 @@ mod tests
             failed(RecordFailure::Role)
         );
         let other_name = Expectation {
-            name: b"/services/svcmgr2",
+            name: b"/system/services/svcmgr2",
             ..EXPECT
         };
         assert_eq!(

@@ -11,9 +11,10 @@
 //! procmgr-spawned children the badge equals the child's procmgr-
 //! assigned process badge; the kernel-side identity, the receiver's
 //! per-sender slot key, and procmgr's death-notification correlator
-//! thus all share one u64. To leave room for system-special senders
-//! whose identity is not a procmgr process badge, every per-child badge
-//! is at least [`LOG_BADGE_FIRST_CHILD`].
+//! thus all share one u64, a badge of kind 0 with no rights over 48 random
+//! bits of identity (`crate::badge`). To leave room for system-special
+//! senders whose identity is not a procmgr process badge, every per-child
+//! badge is at least [`LOG_BADGE_FIRST_CHILD`].
 
 /// init's self-identity. Init derives `cap_derive_badge(log_ep,
 /// SEND, LOG_BADGE_INIT)` at boot and uses the cap for its own
@@ -33,7 +34,7 @@ pub const LOG_BADGE_KERNEL: u64 = 3;
 /// under this key, named `logd`, and reach its sinks as a sender's do. No
 /// SEND cap on the log endpoint carries it, so no message arrives under it.
 pub const LOG_BADGE_LOGD: u64 = 4;
-/// Floor of every per-child badge: procmgr draws child badges at
-/// random and redraws any below it. Lower values are reserved for the
+/// Floor of every per-child badge: procmgr draws child badges as 48
+/// random bits and redraws any below it. Lower values are reserved for the
 /// system specials above; raising this leaves room to reserve more.
 pub const LOG_BADGE_FIRST_CHILD: u64 = 16;

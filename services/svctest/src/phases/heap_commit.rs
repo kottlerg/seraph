@@ -9,7 +9,7 @@
 //! (docs/userspace-memory-model.md § Byte Heap).
 //!
 //! The phase first drives the labels on a region of its own
-//! ([`region_resize`]). It then runs two children of `/tests/svctest`: a
+//! ([`region_resize`]). It then runs two children of `/system/tests/svctest`: a
 //! `heap-commit-limited` child under a max of [`LIMITED_MAX_PAGES`]
 //! ([`limited_child_main`]), whose `try_reserve` past the max returns `Err`
 //! and which keeps running, and a `heap-commit-hog` ([`hog_main`]), which
@@ -689,7 +689,7 @@ fn run_limited_child()
 /// Run the hog to its exit and check its exit code.
 fn run_hog()
 {
-    let status = std::process::Command::new("/tests/svctest")
+    let status = std::process::Command::new("/system/tests/svctest")
         .arg(HOG_ROLE)
         .status()
         .expect("spawning the heap-commit hog failed");

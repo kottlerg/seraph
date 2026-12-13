@@ -121,19 +121,25 @@ pub struct StartupBlobs<'a>
 }
 
 /// Mint a `DEBUG_AUTHORITY` `SEND|GRANT` on procmgr for a `debug_authority`
-/// service's bootstrap round, from the un-badged procmgr source init endows;
-/// `GRANT` because `REGISTER_CRASH_SERVICE` transfers a cap. `0` when the
-/// source is absent or the derive fails, and the slot is then absent.
+/// service's bootstrap round, from the un-badged procmgr source init endows:
+/// a client badge carrying the debug right over identity 0, which names no
+/// process; `GRANT` because `REGISTER_CRASH_SERVICE` transfers a cap. `0`
+/// when the source is absent or the derive fails, and the slot is then absent.
 pub(crate) fn mint_debug_authority(ctx: &RestartCtx) -> u64
 {
     if ctx.procmgr_death_auth_source == 0
     {
         return 0;
     }
+    let badge = ipc::badge::Badge::with_identity_bits(
+        ipc::badge::Kind::CLIENT,
+        procmgr_labels::DEBUG_AUTHORITY,
+        0,
+    );
     syscall::cap_derive_badge(
         ctx.procmgr_death_auth_source,
         syscall::RIGHTS_EP_SEND_GRANT,
-        procmgr_labels::DEBUG_AUTHORITY,
+        badge.raw(),
     )
     .unwrap_or(0)
 }
@@ -261,7 +267,7 @@ fn create_msg(
 ///
 /// `path` is interpreted relative to svcmgr's own `root_dir_cap`
 /// (universal), so callers pass paths exactly
-/// as they appear in `.svc` files — e.g. `"/services/logd"`.
+/// as they appear in `.svc` files — e.g. `"/system/services/logd"`.
 ///
 /// `blobs` carries argv/env for the child. Both paths build them from
 /// the recipe: launch from the parsed `Definition`, restart from the

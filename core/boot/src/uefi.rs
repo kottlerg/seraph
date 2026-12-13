@@ -910,11 +910,16 @@ pub unsafe fn open_file(
     Ok(file)
 }
 
-/// Byte length of [`FileInfoBuf`]: an `EfiFileInfo` plus room for a short
-/// UTF-16 file name. Provably sufficient: [`file_size`] queries only the
-/// bootloader's own fixed ESP files (`kernel`, `bootstrap.bundle`), far below
-/// 128 UTF-16 units, and a longer name fails the call rather than truncating.
-const FILE_INFO_BUF_LEN: usize = core::mem::size_of::<EfiFileInfo>() + 256;
+/// The longest name, in UTF-16 units with its NUL, of a file [`file_size`]
+/// sizes: a key file's, the 128 hex digits of a pin
+/// (`crate::enrolment::key_path`). The bootloader's other files (`kernel`,
+/// `bootstrap.bundle`, `trust-request`) have shorter names.
+const LONGEST_FILE_NAME_UNITS: usize = 2 * objsig::enrol::PIN_LEN + 1;
+
+/// Byte length of [`FileInfoBuf`]: an `EfiFileInfo` and the longest name
+/// [`file_size`] is asked about ([`LONGEST_FILE_NAME_UNITS`]). A longer
+/// name fails the call rather than truncating.
+const FILE_INFO_BUF_LEN: usize = core::mem::size_of::<EfiFileInfo>() + 2 * LONGEST_FILE_NAME_UNITS;
 
 /// Receive buffer for `GetInfo(EFI_FILE_INFO_ID)`, aligned so its filled
 /// `EfiFileInfo` prefix can be read in place through an aligned pointer.
@@ -954,7 +959,7 @@ pub unsafe fn file_size(file: *mut EfiFileProtocol) -> Result<u64, BootError>
         return Err(BootError::UefiError(status));
     }
 
-    // Stack-allocate a buffer large enough for EfiFileInfo plus a short name.
+    // Stack-allocate a buffer large enough for EfiFileInfo and the longest name.
     let mut buf = FileInfoBuf([0u8; FILE_INFO_BUF_LEN]);
     let mut buf_size = FILE_INFO_BUF_LEN;
     // SAFETY: `file` is a valid file protocol (caller contract), so the `get_info` entry is
@@ -2995,5 +3000,22 @@ mod tests
             (EFI_SUCCESS, u16::from(b'\r')),
         ];
         assert_eq!(read_fake(usize::MAX, &reads), LineRead::Line { len: 3 });
+    }
+
+    // Defect caught: an info buffer sized for short names, so sizing a key
+    // file, whose name is a pin's 128 hex digits, fails with
+    // `EFI_BUFFER_TOO_SMALL` and every pinned root is unusable on firmware.
+    #[test]
+    fn the_file_info_buffer_holds_a_key_files_name()
+    {
+        let path = crate::enrolment::key_path(&[0xab; objsig::enrol::PIN_LEN]);
+        let name = path
+            .rsplit(|&unit| unit == u16::from(b'\\'))
+            .next()
+            .unwrap();
+        assert_eq!(name.len(), 2 * objsig::enrol::PIN_LEN + 1);
+        assert!(
+            core::mem::size_of::<super::EfiFileInfo>() + 2 * name.len() <= super::FILE_INFO_BUF_LEN
+        );
     }
 }

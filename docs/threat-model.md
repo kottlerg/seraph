@@ -380,8 +380,11 @@ Implementation status: provisional until v0.13.0
 ([#686](https://github.com/kottlerg/seraph/issues/686)).
 
 **Attacker.** The storage writer of § Boot-Chain Signatures, who supplies the bytes of any image in
-the bootstrap bundle or the root filesystem but holds no trusted key; and a process that asks
-procmgr to create a process from a Memory capability it holds.
+the bootstrap bundle or the root filesystem but holds no trusted key; a process that asks procmgr
+to create a process from a Memory capability it holds; and, planned with unsealed agents
+([#2158](https://github.com/kottlerg/seraph/issues/2158)), the creator of an agent, which hands
+procmgr an ELF that no record verifies and whose every byte it chose
+([signing.md](signing.md) § Code with no signer).
 
 **Assets.** The integrity of the loading stage (the bootloader, init, procmgr) and of the process it
 builds.
@@ -414,6 +417,11 @@ loader reached only through such an image is a defect, not an attack.
   `BootInfo.init_image` and, for a position-independent `init`, applies the relocation table the
   bootloader located (refusing a record of another type, or a table over 4 MiB) at a randomized bias
   (`pie_rebase_init_image` in `core/kernel/src/main.rs`, `core/kernel/src/mm/init_reloc.rs`).
+- Planned ([#2158](https://github.com/kottlerg/seraph/issues/2158)): procmgr loads an unsealed
+  agent's ELF only for a creator whose entry declares `runs-unsealed` in a flagged process tree,
+  reads it once into frames only it maps, and parses it with the same `shared/elf` parser, fuzzed
+  and proven on that path, under `services/procmgr`; the agent runs under its creator's view and
+  holds nothing more ([signing.md](signing.md) § Verifier Discipline, The unsealed exception).
 
 **Fuzz targets and proof harnesses.**
 
@@ -671,6 +679,26 @@ and the verifier), `shared/crypto` (the primitives), `core/boot/src/main.rs`,
 `core/boot/src/rollback.rs`, `core/boot/src/enrolment.rs`, `core/boot/src/secure_boot.rs` and
 `services/procmgr/src/image.rs`.
 
+Planned mitigations, each design intent in [signing.md](signing.md) until its Issue builds it:
+
+- Three-key chains, whose links each narrow roles, security versions and identifier prefix, with
+  revocation at every link (`shared/objsig/src/cert.rs`, `shared/objsig/src/verify.rs`;
+  [#2123](https://github.com/kottlerg/seraph/issues/2123),
+  [#2126](https://github.com/kottlerg/seraph/issues/2126)).
+- The lock in the enrolled store and the built-in store, read once the floor check has passed and
+  before any trust request, loosened only under the store's `lock_root` for one `machine_id` and
+  `generation`; and root pins in the variable with each key in a key file on the ESP, used only
+  when its SHA-512 equals the pin, so a deleted key file denies its root and blocks no signed
+  revocation (`core/boot/src/enrolment.rs`, `shared/objsig/src/enrol.rs`,
+  `shared/objsig/src/store.rs`; [#2124](https://github.com/kottlerg/seraph/issues/2124)).
+- Tree sets: a machine or an owner root counts for the app role alone, and only in the process trees
+  given it, through an anchor set procmgr builds once per tree from a statement it verified
+  (`services/procmgr`; [#2147](https://github.com/kottlerg/seraph/issues/2147),
+  [#2172](https://github.com/kottlerg/seraph/issues/2172)).
+- Unsealed agents: code no key signed runs only as an agent of an app entry that declares
+  `runs-unsealed`, in a process tree its profile flags, under its creator's view
+  (`services/procmgr`; [#2158](https://github.com/kottlerg/seraph/issues/2158)).
+
 **Fuzz targets and proof harnesses.**
 
 - `objsig` (`xtask/fuzz/targets/src/bin/objsig.rs`) drives `objsig::property::objsig_holds` over
@@ -708,6 +736,14 @@ and the verifier), `shared/crypto` (the primitives), `core/boot/src/main.rs`,
 - Secure Boot and a TPM are not required by the platform floor
   ([#1420](https://github.com/kottlerg/seraph/issues/1420)), and no project root key signs releases
   yet ([#1073](https://github.com/kottlerg/seraph/issues/1073)).
+- Planned with the lock ([#2124](https://github.com/kottlerg/seraph/issues/2124)): an attacker at
+  the firmware's shell who deletes the enrolled store drops its lock to the built-in one; and on
+  riscv64 the lock is not counted as in force until its variable-store isolation is verified
+  ([#2125](https://github.com/kottlerg/seraph/issues/2125)).
+- Planned with the machine scope ([#2147](https://github.com/kottlerg/seraph/issues/2147)): an
+  older signed provisioning statement or set restored while the system is off is accepted, a
+  `sequence` holding within one boot, until the local signer's counter
+  ([#1416](https://github.com/kottlerg/seraph/issues/1416)).
 
 ---
 
@@ -721,7 +757,8 @@ No section above is held against these attackers yet. Each enters with the miles
 | Another user of the same system | v0.5.0, identity and authority ([#152](https://github.com/kottlerg/seraph/issues/152)) |
 | A co-resident process attacking another through shared microarchitectural state; capability isolation does not stop it ([capability-model.md](capability-model.md) § Microarchitectural Isolation) | v0.5.0, security domains ([#1086](https://github.com/kottlerg/seraph/issues/1086)) |
 | A supplier of the toolchain, a dependency or the build host | v0.13.0, whose audit covers the build chain ([#686](https://github.com/kottlerg/seraph/issues/686)) |
-| An attacker with physical access to memory or buses, or with the storage while the system is off, against confidentiality | No milestone yet; storage encryption is planned in v0.5.0 ([#152](https://github.com/kottlerg/seraph/issues/152)) and v0.13.0 ([#686](https://github.com/kottlerg/seraph/issues/686)) |
+| An attacker with the storage while the system is off, against confidentiality | v0.2.7, an encrypted data volume ([#1999](https://github.com/kottlerg/seraph/issues/1999), [#2000](https://github.com/kottlerg/seraph/issues/2000)); v0.2.11, encrypted per-owner datasets ([#2013](https://github.com/kottlerg/seraph/issues/2013)); v0.5.0, per-account unlock at login ([#152](https://github.com/kottlerg/seraph/issues/152)); v0.13.0, root-volume encryption ([#686](https://github.com/kottlerg/seraph/issues/686)) |
+| An attacker with physical access to memory or buses | No milestone yet |
 | Malicious firmware | None: firmware is in the trusted base |
 
 ---

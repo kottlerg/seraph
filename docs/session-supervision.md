@@ -333,11 +333,12 @@ terminal does.
   sessiond to end every session (`END_SESSIONS`, through the `sessiond.shutdown` seed, which only
   pwrmgr's recipe names) and waits for the answer at most `SHUTDOWN_GRACE_CEILING_MS`
   ([services/pwrmgr/README.md](../services/pwrmgr/README.md)). From then on sessiond opens no
-  session. It posts the terminate code to every session and waits for their ends, at most the
-  profile's `hangup_grace` clamped to image policy's `shutdown_grace_max` and to
-  `SHUTDOWN_GRACE_CEILING_MS`, and then destroys each leader still running. The terminate code
-  and the wait are design intent (#2135), since procmgr has no `INTERRUPT` yet (#2132): today
-  sessiond destroys every leader at once.
+  session, until pwrmgr finds that the power-off or reset returned and the machine runs on and asks
+  it to open sessions again (`RESUME_SESSIONS`). It posts the terminate code to every session and
+  waits for their ends, at most the profile's `hangup_grace` clamped to image policy's
+  `shutdown_grace_max` and to `SHUTDOWN_GRACE_CEILING_MS`, and then destroys each leader still
+  running. The terminate code and the wait are design intent (#2135), since procmgr has no
+  `INTERRUPT` yet (#2132): today sessiond destroys every leader at once.
 - **sessiond's death.** procmgr destroys every session with it, servers and clients alike. The
   teardown of sessiond's CSpace revokes nothing ([Capability Model](capability-model.md)
   § Revocation), so the restarted sessiond's first request over each session-minter capability

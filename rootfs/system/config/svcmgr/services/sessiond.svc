@@ -1,7 +1,7 @@
 # sessiond — the supervisor of operator sessions (services/sessiond/README.md).
 #
-# An interface holding the sessiond.operator SEND (the terminal) opens its
-# sessions through it. sessiond creates each session's leader, the binary
+# An interface holding the sessiond.console SEND (the terminal, the local
+# console) or the sessiond.operator SEND opens its sessions through it. sessiond creates each session's leader, the binary
 # argv[1] names, charged to a budget node of the session's own and contained,
 # so the leader's end destroys every process it started
 # (docs/session-supervision.md). The leader runs at priority 5 with a band

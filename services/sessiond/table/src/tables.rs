@@ -233,6 +233,13 @@ impl Tables
         self.closing = true;
     }
 
+    /// End the shutdown step: the power-off or reset it came before did not
+    /// take effect, so opens are admitted again.
+    pub const fn reopen(&mut self)
+    {
+        self.closing = false;
+    }
+
     /// Whether the shutdown step has begun.
     #[must_use]
     pub const fn is_closing(&self) -> bool
@@ -355,6 +362,10 @@ mod tests
         let slot = t.retire_first(|_| true).unwrap();
         assert_eq!(t.sessions.unpin(slot).map(|s| s.interface), Some(other));
         assert_eq!(t.retire_first(|_| true), None);
+        // A power-off that did not take effect admits opens again.
+        t.reopen();
+        assert!(!t.is_closing());
+        t.open(console).unwrap();
     }
 
     #[test]

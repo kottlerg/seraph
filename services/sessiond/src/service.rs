@@ -136,13 +136,21 @@ impl Sessiond
     }
 
     /// Give up a pin on the interface in `slot`; when that gives the entry
-    /// back, take its end queue out of the wait set and delete it.
+    /// back, take its end queue out of the wait set and delete it. The death
+    /// set's lock is held across the unpin and the removal, so a registration
+    /// that takes the freed slot adds its own queue only once the old one has
+    /// left the wait set's reserved members.
     fn release_interface(&self, slot: usize)
     {
+        let deaths = self.deaths();
         let entry = self.tables().interfaces.unpin(slot);
+        if let Some(interface) = &entry
+        {
+            let _ = deaths.remove_member(interface.end_queue);
+        }
+        drop(deaths);
         if let Some(interface) = entry
         {
-            let _ = self.deaths().remove_member(interface.end_queue);
             let _ = syscall::cap_delete(interface.end_queue);
         }
     }
@@ -465,6 +473,15 @@ impl Sessiond
         }
         std::os::seraph::log!(notice: "every session ended for shutdown ({ended} ended)");
         IpcMessage::builder(sl::SUCCESS).word(0, ended).build()
+    }
+
+    /// `RESUME_SESSIONS`: the power-off or reset did not take effect, so
+    /// opens are admitted again; the sessions `END_SESSIONS` ended stay ended.
+    pub(crate) fn resume_sessions(&self) -> IpcMessage
+    {
+        self.tables().reopen();
+        std::os::seraph::log!(notice: "sessions open again: the machine did not go down");
+        IpcMessage::new(sl::SUCCESS)
     }
 
     // ── Deaths ───────────────────────────────────────────────────────────

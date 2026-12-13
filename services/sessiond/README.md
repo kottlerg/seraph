@@ -26,7 +26,7 @@ svcmgr starts sessiond from `rootfs/system/config/svcmgr/services/sessiond.svc`:
 | `seed` | `vfsd.sessions logd.sessions` | The session-minter capabilities of vfsd and logd, seed-only names svcmgr publishes without `GRANT`; sessiond holds them unused until their servers serve labels on them (design intent; not yet implemented) |
 | `provides` | `sessiond.operator:client+operator:grant` | The operator authority, a `SEND\|GRANT` seeded only to the interfaces whose recipes name it |
 | | `sessiond.console:client+operator+console:grant` | The operator authority of the local console, the terminal's seed: its opens may take the slots reserved for local-console logins |
-| | `sessiond.shutdown:client+shutdown` | The shutdown step, `END_SESSIONS`, seeded only to pwrmgr |
+| | `sessiond.shutdown:client+shutdown` | The shutdown step, `END_SESSIONS`, and `RESUME_SESSIONS` after an act that did not take effect, seeded only to pwrmgr |
 | `stop_source` | `program` | svcmgr lists sessiond to oomd as the source of the program class, and creates it contained |
 | `stop_endpoint` | `yes` | svcmgr creates sessiond a stop endpoint apart from its service endpoint, and hands a stop-authority holder its SEND on that one |
 | `reserve` | `yes` | sessiond lists and stops while the pool outside the system reserve is spent |
@@ -51,13 +51,14 @@ it. The wire exchange is [docs/ipc-interface.md](docs/ipc-interface.md)'s.
 A session ends when its leader ends, when its interface ends, when a stop-authority holder stops it,
 or when pwrmgr ends every session before a power-off or reset (`END_SESSIONS`, through its
 `sessiond.shutdown` seed, within `SHUTDOWN_GRACE_CEILING_MS`): from then on sessiond opens no
-session, and it destroys every leader at once. sessiond observes the leader's end through one death
-queue, bound to the leader's main thread and, through procmgr's `BIND_DEATH_OBSERVER`, to its
-process, each with the session's key as the correlator. It observes the interface's end through the
-end queue the interface registered on itself with procmgr and handed sessiond the receive right of.
-At the end it destroys the leader, which procmgr does with every process below it and then posts the
-leader's end to the relay, and releases the session's node. sessiond's own death ends every session,
-since svcmgr creates it contained.
+session, until pwrmgr finds the power-off or reset did not take effect (`RESUME_SESSIONS`), and it
+destroys every leader at once. sessiond observes the leader's end through one death queue, bound to
+the leader's main thread and, through procmgr's `BIND_DEATH_OBSERVER`, to its process, each with the
+session's key as the correlator. It observes the interface's end through the end queue the interface
+registered on itself with procmgr and handed sessiond the receive right of. At the end it destroys
+the leader, which procmgr does with every process below it and then posts the leader's end to the
+relay, and releases the session's node. sessiond's own death ends every session, since svcmgr
+creates it contained.
 
 sessiond is the stop source of the program class
 ([docs/session-supervision.md](../../docs/session-supervision.md) § Stop Sources). Through the

@@ -51,6 +51,7 @@ codes of each label below answer the refusals sessiond makes on a request's cont
 | Service | `SESSION_STDIO` (3) | Client kind with `OPERATOR_AUTHORITY` | 4 | 0 to 3 |
 | Service | `START_SESSION` (4) | Client kind with `OPERATOR_AUTHORITY` | 2 | 0 |
 | Service | `END_SESSIONS` (7) | Client kind with `SHUTDOWN_AUTHORITY` (right 1) | 0 | 0 |
+| Service | `RESUME_SESSIONS` (8) | Client kind with `SHUTDOWN_AUTHORITY` | 0 | 0 |
 | Stop | `STOP_CANDIDATE` (5) | The stop kind (`stop_labels::STOP_AUTHORITY`) | 1 | 0 |
 | Stop | `LIST_CANDIDATES` (6) | The stop kind | 1 | 0 |
 
@@ -141,7 +142,7 @@ argument the nonce is an ordinary one.
 | `INVALID_ARGUMENT` (5) | A cap that is not an EventQueue with `POST` |
 | `MEMORY_CRITICAL` (3) | memmgr's pressure level reads `CRITICAL`; the interface waits for it to change and asks again |
 | `TABLE_FULL` (4) | The interface holds `SESSIONS_PER_INTERFACE` sessions, or no slot is free to it and the table did not grow: an interface without `CONSOLE_AUTHORITY` takes a slot only while the free slots after it cover the `CONSOLE_RESERVE` slots kept for local consoles that no console session holds, and the table grows on demand unless the heap cannot hold the larger table |
-| `SHUTTING_DOWN` (8) | `END_SESSIONS` was received: sessiond opens no session again; also when the shutdown step or the interface's end ended the session while it was being opened |
+| `SHUTTING_DOWN` (8) | `END_SESSIONS` was received and no `RESUME_SESSIONS` after it: sessiond opens no session until the power-off or reset is found not to have taken effect; also when the shutdown step or the interface's end ended the session while it was being opened |
 | `CREATE_FAILED` (6) | The node or the leader was not made; `data[0]` is memmgr's or procmgr's error, or 0 for a step of sessiond's own (the lookup of the leader's binary, a derivation, a death binding) |
 
 On every refusal no leader exists: the relay is deleted, or posted when a leader was made and
@@ -235,6 +236,19 @@ with the shutdown whatever the answer
 | Reply | When |
 |---|---|
 | `SUCCESS` (0) | Every session is ended; `data[0]` is the number ended |
+
+---
+
+## Label 8: `RESUME_SESSIONS`
+
+No data word and no cap, on the service endpoint, from the holder of `sessiond.shutdown` (pwrmgr),
+when the power-off or reset that `END_SESSIONS` came before returned and the platform runs on.
+sessiond admits `OPEN_SESSION` again, so the interfaces open their logins anew; the sessions
+`END_SESSIONS` ended stay ended. pwrmgr waits for the reply at most `SHUTDOWN_GRACE_CEILING_MS`.
+
+| Reply | When |
+|---|---|
+| `SUCCESS` (0) | Opens are admitted again |
 
 ---
 

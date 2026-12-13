@@ -363,8 +363,9 @@ impl Session
 ///   SEND (each a label its endpoint does not serve: the stop SEND is on the
 ///   stop endpoint, whose table holds the stop labels alone); the operator
 ///   labels through the public `sessiond.deny`, the client kind without
-///   `OPERATOR_AUTHORITY`, and `END_SESSIONS` through it and through the
-///   operator SEND, neither carrying `SHUTDOWN_AUTHORITY` (a missing right);
+///   `OPERATOR_AUTHORITY`, and `END_SESSIONS` and `RESUME_SESSIONS` through
+///   it and through the operator SEND, neither carrying `SHUTDOWN_AUTHORITY`
+///   (a missing right);
 ///   `REGISTER_INTERFACE` with a second data word, as a client of the
 ///   versioned protocol sent it (the word count); and `REGISTER_INTERFACE`
 ///   without its cap and `OPEN_SESSION` with a second one (the cap count).
@@ -432,21 +433,25 @@ fn gates(operator: u64, send: u64, phase: &str)
             phase,
         );
     }
-    expect_refused(
-        operator,
-        sl::END_SESSIONS,
-        &[],
-        &[],
-        Refusal::MissingRight,
-        "END_SESSIONS through the operator SEND",
-        phase,
-    );
+    for label in [sl::END_SESSIONS, sl::RESUME_SESSIONS]
+    {
+        expect_refused(
+            operator,
+            label,
+            &[],
+            &[],
+            Refusal::MissingRight,
+            "a shutdown label through the operator SEND",
+            phase,
+        );
+    }
     for label in [
         sl::REGISTER_INTERFACE,
         sl::OPEN_SESSION,
         sl::SESSION_STDIO,
         sl::START_SESSION,
         sl::END_SESSIONS,
+        sl::RESUME_SESSIONS,
     ]
     {
         expect_refused(

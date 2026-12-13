@@ -245,6 +245,7 @@ fn serve(
                 end_sessions();
                 drain_log(FLUSH_BOUND_MS, flush);
                 arch::current::shutdown(act, flush, ipc_buf);
+                resume_sessions();
                 // Only an orderly end's flush cleared the persistent store.
                 if flush == Flush::OrderlyEnd
                 {
@@ -263,6 +264,7 @@ fn serve(
                 end_sessions();
                 drain_log(FLUSH_BOUND_MS, Flush::OrderlyEnd);
                 arch::current::reboot(act, Flush::OrderlyEnd, ipc_buf);
+                resume_sessions();
                 orderly_end_failed();
             }
             reply.set_status(pwrmgr_errors::INVALID_REQUEST);
@@ -498,6 +500,36 @@ pub(crate) fn end_sessions()
             std::os::seraph::log!(warn: "sessions not ended, label={:#x}", reply.label);
         }
         Err(e) => std::os::seraph::log!(warn: "sessions not ended, err={e}"),
+    }
+}
+
+/// The power-off or reset [`end_sessions`] came before returned, and the
+/// platform runs on: `RESUME_SESSIONS` through [`SESSIONS`], for at most
+/// `sessiond_labels::SHUTDOWN_GRACE_CEILING_MS`, so sessiond admits opens
+/// again and the machine keeps its interfaces' logins. Returns at once
+/// without the seed.
+pub(crate) fn resume_sessions()
+{
+    let cap = SESSIONS.load(Ordering::Relaxed);
+    if cap == 0
+    {
+        return;
+    }
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let bound = u32::try_from(sessiond_labels::SHUTDOWN_GRACE_CEILING_MS).unwrap_or(u32::MAX);
+    let request = IpcMessage::new(sessiond_labels::RESUME_SESSIONS);
+    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer.
+    match unsafe { ipc::ipc_call_timeout(cap, &request, ipc_buf, bound) }
+    {
+        Ok(reply) if reply.label == sessiond_labels::SUCCESS =>
+        {
+            std::os::seraph::log!("sessions resumed");
+        }
+        Ok(reply) =>
+        {
+            std::os::seraph::log!(warn: "sessions not resumed, label={:#x}", reply.label);
+        }
+        Err(e) => std::os::seraph::log!(warn: "sessions not resumed, err={e}"),
     }
 }
 

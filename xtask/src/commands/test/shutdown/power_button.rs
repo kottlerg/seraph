@@ -27,7 +27,7 @@
 
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::error::{Context as _, Result, bail};
 
@@ -103,11 +103,14 @@ pub(super) fn run(ctx: &Context, args: &CaseArgs) -> Result<()>
     // In order: the press, sessiond's end of every session and pwrmgr's line
     // that it was answered within the ceiling (the shutdown step, before
     // logd's flush), then acpid's sleep.
+    // Every stage takes what is left of one `PRESS_TIMEOUT` from the press.
+    let pressed = Instant::now();
+    let left = || PRESS_TIMEOUT.saturating_sub(pressed.elapsed());
     let lines = guest
-        .wait_for_markers(&[PRESS_MARKER, PWRMGR_MARKER], PRESS_TIMEOUT)
-        .and_then(|()| guest.wait_for_markers(&[SESSIOND_END_MARKER], PRESS_TIMEOUT))
-        .and_then(|()| guest.wait_for_markers(&[PWRMGR_END_MARKER], PRESS_TIMEOUT))
-        .and_then(|()| guest.wait_for_markers(&[SLEEP_MARKER], PRESS_TIMEOUT));
+        .wait_for_markers(&[PRESS_MARKER, PWRMGR_MARKER], left())
+        .and_then(|()| guest.wait_for_markers(&[SESSIOND_END_MARKER], left()))
+        .and_then(|()| guest.wait_for_markers(&[PWRMGR_END_MARKER], left()))
+        .and_then(|()| guest.wait_for_markers(&[SLEEP_MARKER], left()));
     let reason = reason
         .join()
         .map_err(|_| crate::error::Error::msg("the QMP thread panicked"))?;

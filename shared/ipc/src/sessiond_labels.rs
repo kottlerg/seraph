@@ -5,14 +5,16 @@
 
 //! sessiond's labels (services/sessiond/docs/ipc-interface.md): an interface
 //! registers itself and opens operator sessions, pwrmgr ends every session
-//! before the machine goes down, and a stop-authority holder lists and stops
-//! the programs of those sessions (docs/session-supervision.md).
+//! before the machine goes down (and admits opens again when it does not),
+//! and a stop-authority holder lists and stops the programs of those sessions
+//! (docs/session-supervision.md).
 //!
 //! sessiond serves two endpoints, each through the request gate
 //! ([`crate::gate`]) and a table of its own. Its service endpoint, the one its
-//! recipe provides, serves the interface labels and [`END_SESSIONS`] on client
-//! badges, by [`SERVICE_TABLE`]: svcmgr mints them on the recipe's `provides`
-//! entries, [`crate::published_names::SESSIOND_OPERATOR`] carrying
+//! recipe provides, serves the interface labels, [`END_SESSIONS`] and
+//! [`RESUME_SESSIONS`] on client badges, by [`SERVICE_TABLE`]: svcmgr mints
+//! them on the recipe's `provides` entries,
+//! [`crate::published_names::SESSIOND_OPERATOR`] carrying
 //! [`OPERATOR_AUTHORITY`]. Its stop endpoint, the one its recipe's
 //! `stop_endpoint` key has svcmgr create, serves [`crate::stop_labels`] on a
 //! badge of the stop kind [`crate::stop_labels::STOP_AUTHORITY`], by
@@ -127,9 +129,16 @@ pub const START_SESSION: u64 = 4;
 /// (docs/session-supervision.md § Session end).
 pub const END_SESSIONS: u64 = 7;
 
+/// Admit opens again after [`END_SESSIONS`]: the power-off or reset it came
+/// before did not take effect, and the machine runs on. The sessions it ended
+/// stay ended. No data word and no cap. Replies [`SUCCESS`]. pwrmgr calls it,
+/// with a deadline of [`SHUTDOWN_GRACE_CEILING_MS`], whenever its act returns
+/// (docs/session-supervision.md § Session end).
+pub const RESUME_SESSIONS: u64 = 8;
+
 /// The bound on the shutdown step, in milliseconds: pwrmgr's deadline on
 /// [`END_SESSIONS`], past which it goes on with the shutdown whether or not
-/// sessiond has replied.
+/// sessiond has replied, and on [`RESUME_SESSIONS`].
 pub const SHUTDOWN_GRACE_CEILING_MS: u64 = 2_000;
 
 /// The nonce of the held interface, in a services-layer image only: there
@@ -178,6 +187,8 @@ pub enum ServiceOp
     Start,
     /// [`END_SESSIONS`].
     EndSessions,
+    /// [`RESUME_SESSIONS`].
+    ResumeSessions,
 }
 
 /// The operations of sessiond's stop endpoint.
@@ -210,7 +221,7 @@ const fn client(op: ServiceOp, opcode: u64, right: Rights, words: u8, caps: Coun
 /// the sender was committed with none (docs/ipc-design.md § Receive-Failure
 /// Policy): the handler then refuses it with [`INVALID_ARGUMENT`] and ends the
 /// session, as it does a request whose caps are of the wrong type.
-const SERVICE_ROWS: [Row<ServiceOp>; 5] = [
+const SERVICE_ROWS: [Row<ServiceOp>; 6] = [
     client(
         ServiceOp::Register,
         REGISTER_INTERFACE,
@@ -246,18 +257,26 @@ const SERVICE_ROWS: [Row<ServiceOp>; 5] = [
         0,
         Count::exactly(0),
     ),
+    client(
+        ServiceOp::ResumeSessions,
+        RESUME_SESSIONS,
+        SHUTDOWN_AUTHORITY,
+        0,
+        Count::exactly(0),
+    ),
 ];
 
 /// The table sessiond's service endpoint checks every request against.
 pub const SERVICE_TABLE: Table<ServiceOp, BadgeLayout> = Table::new(&SERVICE_ROWS);
 
 /// Every label the service endpoint serves.
-pub const SERVICE_LABELS: [u64; 5] = [
+pub const SERVICE_LABELS: [u64; 6] = [
     REGISTER_INTERFACE,
     OPEN_SESSION,
     SESSION_STDIO,
     START_SESSION,
     END_SESSIONS,
+    RESUME_SESSIONS,
 ];
 
 /// The stop endpoint's gate rows: the stop protocol's, as every stop source
@@ -320,6 +339,7 @@ mod tests
             (SESSION_STDIO, OPERATOR_AUTHORITY, 4, 3),
             (START_SESSION, OPERATOR_AUTHORITY, 2, 0),
             (END_SESSIONS, SHUTDOWN_AUTHORITY, 0, 0),
+            (RESUME_SESSIONS, SHUTDOWN_AUTHORITY, 0, 0),
         ];
         for (label, right, words, caps) in shapes
         {

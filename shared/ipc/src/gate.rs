@@ -997,7 +997,7 @@ mod proofs
     /// decoded at its bits, its capabilities deleted when it is refused, and
     /// its reply the refusal's. The longest loop is the byte compare of the
     /// admitted request's 6 data words with the message's, 48 bytes, so an
-    /// unwind bound of 50 covers it and the search of the 5 rows and the walks
+    /// unwind bound of 50 covers it and the search of the 6 rows and the walks
     /// of the 4 capabilities.
     #[kani::proof]
     #[kani::unwind(50)]

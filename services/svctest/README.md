@@ -794,28 +794,28 @@ it under before the fill. In every case memhog's next instance answers `PROBE` w
 0 pages ([oomd](../oomd/README.md)).
 
 The `sessiond_operator` phase (`phases/sessiond.rs`, right after the svcmgr phases) fails when
-`caps[15]` is not set. sessiond's request gate must refuse with `REQUEST_REFUSED`, its reason and
-no cap: a label sessiond does not define (an unknown label); each service-endpoint label through the
+`caps[15]` is not set. sessiond's request gate must refuse with `REQUEST_REFUSED`, its reason and no
+cap: a label sessiond does not define (an unknown label); each service-endpoint label through the
 stop SEND svcmgr hands svctest for sessiond (on sessiond's stop endpoint), and each stop label
 through the operator SEND, as a label the endpoint does not serve (`Refusal::UnknownLabel`);
-operator labels through `sessiond.deny` (a missing right); `END_SESSIONS` through the operator SEND
-and through `sessiond.deny` (the missing shutdown right); `REGISTER_INTERFACE` with a second data
-word (the word count); and `REGISTER_INTERFACE` without its cap and `OPEN_SESSION` with a second
-one (the cap count). `OPEN_SESSION` under an unregistered nonce replies `UNKNOWN_INTERFACE`, and a
-second `REGISTER_INTERFACE` under one nonce `INVALID_ARGUMENT`. A cap of the wrong type or
-rights replies `INVALID_ARGUMENT`: a POST cap as `REGISTER_INTERFACE`'s end queue, a RECV cap as
-`OPEN_SESSION`'s relay, and a notification as `SESSION_STDIO`'s memory cap, which also ends the
-session, whose relay is then posted. A session runs the [`leader`](../fixtures/leader/README.md)
-fixture (`echo`), lists with `RANK_SESSION` (2^32) under its key and its job
-(`/system/tests/fixtures/programs/crashme oom-hold 16`) with `RANK_JOB` (0) under
-`/system/tests/fixtures/programs/crashme` with at least 16 pages; `STOP_CANDIDATE` of the job leaves
-the leader answering. The leader's exit gives status 0 on the relay and its key `NO_CANDIDATE`
-after; a second session stopped whole gives `EXIT_KILLED` ([sessiond](../sessiond/README.md)). The
-phase shows the stop endpoint answering `LIST_CANDIDATES` while a `REGISTER_INTERFACE` under
-`sessiond_labels::HOLD_NONCE` is held (the services-layer recipe gives sessiond `argv[2]` `hold`,
-under which such a registration waits until svctest posts the end queue it carries), and 20
-sessions (`MANY_SESSIONS`, more than the 16 a fixed table held) run at once, each ending on its
-leader's exit.
+operator labels through `sessiond.deny` (a missing right); `END_SESSIONS` and `RESUME_SESSIONS`
+through the operator SEND and through `sessiond.deny` (the missing shutdown right);
+`REGISTER_INTERFACE` with a second data word (the word count); and `REGISTER_INTERFACE` without its
+cap and `OPEN_SESSION` with a second one (the cap count). `OPEN_SESSION` under an unregistered nonce
+replies `UNKNOWN_INTERFACE`, and a second `REGISTER_INTERFACE` under one nonce `INVALID_ARGUMENT`. A
+cap of the wrong type or rights replies `INVALID_ARGUMENT`: a POST cap as `REGISTER_INTERFACE`'s end
+queue, a RECV cap as `OPEN_SESSION`'s relay, and a notification as `SESSION_STDIO`'s memory cap,
+which also ends the session, whose relay is then posted. A session runs the
+[`leader`](../fixtures/leader/README.md) fixture (`echo`), lists with `RANK_SESSION` (2^32) under
+its key and its job (`/system/tests/fixtures/programs/crashme oom-hold 16`) with `RANK_JOB` (0)
+under `/system/tests/fixtures/programs/crashme` with at least 16 pages; `STOP_CANDIDATE` of the job
+leaves the leader answering. The leader's exit gives status 0 on the relay and its key
+`NO_CANDIDATE` after; a second session stopped whole gives `EXIT_KILLED`
+([sessiond](../sessiond/README.md)). The phase shows the stop endpoint answering `LIST_CANDIDATES`
+while a `REGISTER_INTERFACE` under `sessiond_labels::HOLD_NONCE` is held (the services-layer recipe
+gives sessiond `argv[2]` `hold`, under which such a registration waits until svctest posts the end
+queue it carries), and 20 sessions (`MANY_SESSIONS`, more than the 16 a fixed table held) run at
+once, each ending on its leader's exit.
 
 ---
 

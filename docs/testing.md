@@ -1951,12 +1951,12 @@ a job that oomd stops before memhog. The `oom_policy` phase also opens an operat
 leader, the `leader` fixture, runs `/system/tests/fixtures/programs/crashme oom-hold 512`, a job
 oomd stops before `stopsrc`'s, and svctest's `sessiond_operator` phase checks sessiond's operator
 interface, its gates' refusals of a label its endpoint does not serve and of a missing right
-(`END_SESSIONS` among them), its stop endpoint answering `LIST_CANDIDATES` while a held
-`REGISTER_INTERFACE` waits, and 20 sessions at once; oomd is a default service, which every svctest
-boot stages, and every svctest boot stages sessiond's test recipe in place of its default one, which
-names the `leader` fixture (`/system/tests/fixtures/programs/leader`) as the session leader. The
-`reserve-creator` fixture (`reserve-creator.svc`, `reserve = yes`) is in both sets: svctest's
-`logd_reserve` phase has it make a `CREATE_FROM_FILE | CREATE_RESERVE` of
+(`END_SESSIONS` and `RESUME_SESSIONS` among them), its stop endpoint answering `LIST_CANDIDATES`
+while a held `REGISTER_INTERFACE` waits, and 20 sessions at once; oomd is a default service, which
+every svctest boot stages, and every svctest boot stages sessiond's test recipe in place of its
+default one, which names the `leader` fixture (`/system/tests/fixtures/programs/leader`) as the
+session leader. The `reserve-creator` fixture (`reserve-creator.svc`, `reserve = yes`) is in both
+sets: svctest's `logd_reserve` phase has it make a `CREATE_FROM_FILE | CREATE_RESERVE` of
 `/system/tests/fixtures/programs/spawn-target` while memhog holds memory critical, which must
 succeed, and of a copy of it renamed into place on `/data`. The build installs 128 empty files under
 `/system/tests/fixtures/cold-names/` on the root volume of every image that holds the test features

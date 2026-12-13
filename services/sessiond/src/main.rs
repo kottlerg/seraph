@@ -283,7 +283,9 @@ impl Sessiond
     }
 
     /// The death set, locked; a service thread's alone, never taken with the
-    /// tables' lock held.
+    /// tables' lock held. The tables' lock may be taken under it, so that an
+    /// interface's slot and its wait-set member are given back together
+    /// ([`Self::release_interface`]).
     fn deaths(&self) -> MutexGuard<'_, DeathSet>
     {
         self.deaths.lock().unwrap_or_else(PoisonError::into_inner)
@@ -360,6 +362,7 @@ impl Sessiond
             sl::ServiceOp::Stdio => self.stdio(&request, &mut caps),
             sl::ServiceOp::Start => self.start_session(request.word(0), request.word(1)),
             sl::ServiceOp::EndSessions => self.end_sessions(),
+            sl::ServiceOp::ResumeSessions => self.resume_sessions(),
         };
         for cap in caps.into_iter().filter(|&cap| cap != 0)
         {

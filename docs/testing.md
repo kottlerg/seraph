@@ -306,10 +306,12 @@ default. A test fixture under `services/fixtures/` ships none: svctest's phases 
 - The tester drives the program under test, `/programs/<name>`, through its real I/O surface — stdio
   (via `std::process::Command` with `Stdio::piped()`), argv, environment, filesystem — and asserts
   whatever invariant fits that program. From #2141 a tester writes its fixtures only in the working
-  directory usertest starts it in, reads a read-only fixture only under `/system/tests/data/`, and
-  names no `/data` (§ Harnesses in sessions; design intent; not yet implemented, #2141). From #2151
-  the tester starts its subject through `/commands` or its job badge, never by a path (design
-  intent; not yet implemented, #2151).
+  directory usertest starts it in, names no `/data`, and until #2151 reads a read-only fixture only
+  under `/system/tests/data/`, through the test profile's read-only view of `/system` (§ Harnesses
+  in sessions; design intent; not yet implemented, #2141). From #2151 the tester has no `/system`
+  view: it writes every fixture it needs in its job's `/scratch`, its working directory, and starts
+  its subject through `/commands` or its job badge, never by a path (design intent; not yet
+  implemented, #2151).
 
 ### Seeds
 

@@ -332,6 +332,8 @@ pub mod keysym;
 pub const STREAM_LABELS_VERSION: u32 = 5;
 pub mod stream_labels;
 
+pub mod badge;
+
 /// Badge bits that endpoints gating a label on a verb-bit use for it: each
 /// `*_AUTHORITY` constant in this crate is one of these bits, as are
 /// `procmgr_labels::PROCESS_HANDLE_TAG`, `memmgr_labels::NODE_HANDLE_TAG` and

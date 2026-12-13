@@ -63,6 +63,24 @@ whether or not the peer waits.
 
 ---
 
+## Peer-writable memory
+
+`PeerMemory` reads memory a peer can still write during the read, in the read-once form
+[docs/coding-standards.md](../../docs/coding-standards.md) § Peer-Writable Memory requires. It
+views a mapped span as bytes the reader loads only atomically and never through a reference to
+plain bytes: `read` copies a range into private memory, loading each byte once (whole 8-byte
+words where aligned, single bytes at the ends); `load_u32` and `load_u64` load one aligned word
+once, relaxed or acquire; `load_u32_clamped` loads a header word once and clamps it to a bound
+the reader holds; and `read_counted` loads a count once, clamps it to the destination and the
+span, and copies that many bytes, returning the count it loaded beside the length it used. A
+read past the span or a word off its alignment is refused (`PeerError`) before any load. Relaxed
+atomic loads of at most 8 bytes are defined on read-only memory on both targets, so the type reads
+a read-only mapping too; an acquire load is a relaxed load followed by an acquire fence.
+[docs/peer-writable-memory.md](../../docs/peer-writable-memory.md) lists each site that reads
+peer-writable memory and whether it follows the rule.
+
+---
+
 ## Source Layout
 
 ```
@@ -70,7 +88,8 @@ shared/shmem/
 ├── Cargo.toml
 ├── README.md
 └── src/
-    └── lib.rs                  # ShmemError, SharedRegion, SharedBuffer, SPSC ring
+    ├── lib.rs                  # ShmemError, SharedRegion, SharedBuffer, SPSC ring
+    └── peer.rs                 # PeerMemory: read-once reads of peer-writable memory
 ```
 
 ---
@@ -86,4 +105,4 @@ shared/shmem/
 
 ## Summarized By
 
-None
+[Coding Standards](../../docs/coding-standards.md)

@@ -504,6 +504,19 @@ together. `std::env::current_dir` returns the recorded path, or
 `Unsupported` until one is recorded, because the startup cwd cap carries
 no path string.
 
+`Command::spawn` passes the child the path of the cwd it delivers, as the
+child's `PWD` environment entry: the `Command::cwd` path when it is
+absolute, or, for an inherited cwd, the spawner's recorded path. When the
+path is unknown (a `cwd_dir_cap` or `namespace_cap` override, a relative
+`Command::cwd` path, or a spawner with no recorded path or no cwd cap), the
+entry is removed, so an inherited `PWD` never names another directory. A
+`PWD` the caller sets or removes with `Command::env` or
+`Command::env_remove` is left as it is. The child's `_start` records an
+absolute UTF-8 `PWD` as its cwd path when its cwd cap is non-zero, so
+`std::env::current_dir` answers from `main`'s first line; the path is the
+spawner's word and is not walked again. A process svcmgr starts gets no
+`PWD` from it.
+
 `Command::spawn` defaults the child's root cap to a `cap_copy` of the
 spawner's `root_dir_cap()`, and its cwd cap to one of the spawner's
 `current_dir_cap()` (parent-inherit); explicit override via
@@ -768,6 +781,9 @@ on runs at that client's level
 ([core/kernel/docs/scheduler.md](../../core/kernel/docs/scheduler.md) § Priority Inversion
 Mitigation); devmgr's DMA thread runs at the boot drivers' level this way. A level of 0, a
 process with no `SchedControl` cap, or a level outside the band fails the spawn.
+
+`std::thread::available_parallelism` returns the number of CPUs the kernel brought up
+(`SYS_SYSTEM_INFO` `CpuCount`), and `Unsupported` when the call fails.
 
 ---
 

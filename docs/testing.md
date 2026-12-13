@@ -160,14 +160,15 @@ default. A test fixture under `services/fixtures/` ships none: svctest's phases 
   for an empty list
   ([programs/usertest/README.md](../programs/usertest/README.md) § Testers).
 
-### Contract
+  ### Contract
 
 - The tester binary MUST exit `0` on pass and non-zero on fail.
 - The tester MUST exit, and its stdout and stderr MUST close, within the
-  bound usertest's recipe sets in `TESTER_BOUND_MS`. usertest kills a tester
-  still running at the bound, reports it as FAIL, and runs the testers after
-  it ([programs/usertest/README.md](../programs/usertest/README.md)
-  § Testers).
+  bound usertest's recipe sets in `TESTER_BOUND_MS`, cut to the time the whole
+  run has left of `TESTER_RUN_BOUND_MS`. usertest kills a tester still running
+  at the bound, reports it as FAIL, runs the testers after it, and fails each
+  tester not started when the whole run's bound passes
+  ([programs/usertest/README.md](../programs/usertest/README.md) § Testers).
 - The tester binary's exit code is the authoritative verdict. Seraph propagates
   it natively, without POSIX 8-bit truncation (see
   [syscalls.md § `SYS_ASPACE_EXIT`](../core/kernel/docs/syscalls.md#sys_aspace_exit-54));
@@ -235,11 +236,16 @@ sysroot/
 │           ├── hello         # per-program tester for /programs/hello
 │           ├── log           # per-program tester for /programs/log
 │           ├── shell         # per-program tester for /programs/shell
+│           ├── ls            # one per command-line tool, each the tester
+│           │                 # of /programs/<tool>
 │           └── …
 └── programs/                 # program binaries
     ├── hello
     ├── log
     ├── shell
+    ├── ls                    # one per command-line tool: cat, cp, date,
+    │                         # echo, free, grep, head, ls, mkdir, mv,
+    │                         # nproc, pwd, rm, stat, tail, touch, uptime, wc
     └── …
 ```
 
@@ -403,9 +409,10 @@ is free for svctest's `crash_endpoint` phase; the set records `SVCTEST_PHASES=cr
 svctest's recipe, and `svctest_fixtures` fails an image with crashd staged when that record is set,
 and one without crashd when it is not.
 
-The usertest boot stages no crashd test recipe and runs no faulting fixture. Its testers, `hello`,
-`shell` and `log`, are the three under `/system/tests/programs/`; it is staged by hand and booted
-with `--crash-reports none`:
+The usertest boot stages no crashd test recipe and runs no faulting fixture. Its testers are the 21
+under `/system/tests/programs/`, `hello`, `shell`, `log` and one per command-line tool
+([programs/README.md](../programs/README.md)); it is staged by hand and booted with
+`--crash-reports none`:
 
 ```sh
 cargo xtask build

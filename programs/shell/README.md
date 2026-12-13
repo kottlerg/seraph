@@ -2,7 +2,7 @@
 
 Minimal interactive shell: the leader of an operator session that sessiond opens for
 [`programs/terminal`](../terminal/README.md).
-It reads `\n`-terminated lines from stdin, runs a small set of built-ins, and
+It reads `\n`-terminated lines from stdin, runs its built-ins (`help`, `exit`, `cd`), and
 otherwise spawns an external command: `/programs/<name>` for a bare name, the
 file a path names for a command holding a `/`. Pure `std` — no
 Seraph cap awareness; stdin/stdout/stderr are the terminal's stdio pipes and
@@ -34,16 +34,18 @@ shell/
 - **Built-ins**:
   - `help` — list the built-ins.
   - `exit` — exit the shell (the [terminal](../terminal/README.md) opens a new session).
-  - `echo <args...>` — print the arguments separated by single spaces.
-  - `pwd` — print the working directory.
   - `cd <path>` — change directory.
-  - `ls [path]` — list a directory; with no argument, the working directory.
-  - `cat <path>` — print a file's bytes.
+
+  Only commands that act on the shell itself are built in. `ls`, `cat`, `echo`, `pwd` and the
+  other command-line tools are programs under `/programs` ([programs/README.md](../README.md)).
 - **Paths**: absolute and cwd-relative paths both work, including `.` and `..`.
-  The shell owns an absolute working directory and resolves every path argument
-  against it lexically (collapsing `.`/`..`) into an absolute path before calling
-  `std` — so `cd`, `pwd`, `ls`, and `cat` are consistent. `cd` also keeps the
-  process cwd cap (which external children inherit) in lockstep.
+  The shell owns an absolute working directory and resolves `cd`'s argument and a
+  command path against it lexically (collapsing `.`/`..`) into an absolute path
+  before calling `std`. `cd` keeps the process working directory, its capability
+  and its recorded path, in lockstep, so each external command starts in it and
+  reads its path from `std::env::current_dir` (the runtime passes it to the child,
+  [runtime/ruststd/README.md](../../runtime/ruststd/README.md)); the tools resolve
+  their relative operands against it.
 - **External commands**: a bare name `<cmd>` resolves to `/programs/<cmd>`; a
   command holding a `/` is a path, resolved against the working directory as
   every path argument is, and runs the file it names. Either is spawned with
@@ -86,7 +88,7 @@ capabilities of its own.
 - **Lexical path resolution only.** `.`/`..` and relative paths are resolved
   by the shell as text against its cwd; there are no symlinks to follow, and a
   resolved path is validated only when used (`cd` validates the target exists;
-  `ls`/`cat` surface the namespace error otherwise).
+  a command reports the namespace error of an operand otherwise).
 - **stdin-handoff race.** A line typed in the instant between an external
   child's last read and its exit may be delivered to the child rather than the
   shell. A kernel tty would avoid this via atomic foreground-group switching;
@@ -100,12 +102,15 @@ capabilities of its own.
 ## Testing
 
 Per-program tester at `tester/` (crate `shell-tester`), installed to
-`/system/tests/programs/shell` and run by the `usertest` orchestrator. It drives the
-shell over piped stdio across three invocations — built-ins plus an external
-`/programs/hello` spawn; `/system/tests/fixtures/programs/stdiotest`, a command given as
-a path, fed one line to prove stdin forwarding; and a missing path, a missing
-bare name and a file that is no program, each of which fails with an error line
-while the shell reads on — and exits non-zero on any mismatch. The terminal interactive
+`/system/tests/programs/shell` and run by the `usertest` orchestrator. It drives one
+shell over piped stdio a command at a time, reading to each next prompt before it
+writes the next line: `echo`, `pwd`, `ls` and `cat` run as programs in the
+shell's working directory after absolute and relative `cd`s, with relative and
+`..` operands; an external `/programs/hello` spawn;
+`/system/tests/fixtures/programs/stdiotest`, a command given as a path, fed one line to
+prove stdin forwarding; and a missing path, a missing bare name and a file that is
+no program, each of which fails with an error line while the shell reads on. It
+exits non-zero on any mismatch. The terminal interactive
 path (the `$ ` prompt rendered via the terminal) is covered by
 `cargo xtask test terminal`. See [docs/testing.md](../../docs/testing.md).
 

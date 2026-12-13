@@ -549,6 +549,7 @@ Tracked by [#645](https://github.com/kottlerg/seraph/issues/645) (log).
 | `INPUT_MAX_EVENTS_PER_READ` | `shared/ipc/src/keysym.rs` | 32 | per-message bound (readers loop) | 256 B stack | correct as is | Could use 63 words at no cost |
 | `keysym::pack_event` widths | `shared/ipc/src/keysym.rs` | 32 / 31 bits | encoding artefact (one word per event) | none | correct as is | None |
 | `VERB_BIT_MASK` | `shared/ipc/src/lib.rs` | bits 58..63 | encoding artefact (badge high bits) | none | correct as is | None (#76) |
+| `badge::IDENTITY_BITS`, `RIGHTS_BITS`, `KIND_BITS` | `shared/ipc/src/badge.rs` | 48 / 12 / 4 bits | encoding artefact (one word per badge; at most 7 kinds and 11 rights, [Capability Model](capability-model.md) § Kind and rights pattern) | none | correct as is | None |
 | `LOG_BADGE_FIRST_CHILD` | `shared/ipc/src/log_badges.rs` | 16 | encoding artefact (reserved specials) | none | correct as is | None |
 | `IpcMessage.data`, `cap_slots` | `shared/ipc/src/lib.rs` | `MSG_DATA_WORDS_MAX`, `MSG_CAP_SLOTS_MAX` | ABI width | about 552 B per message on the stack | correct as is | None |
 | `IpcMessage.data_len`, `cap_count` | `shared/ipc/src/lib.rs` | `u8` | provably unreachable (at most 64 and 4) | 2 B | correct as is | Pin both against `u8::MAX` with a const assert |
@@ -575,6 +576,7 @@ Tracked by [#645](https://github.com/kottlerg/seraph/issues/645) (log).
 | `SharedBuffer.page_count` | `shared/shmem/src/lib.rs` | `u64` | ABI width (`mem_map` page count) | 8 B | correct as is | None |
 | `SpscHeader.head`, `tail` | `shared/shmem/src/lib.rs` | `u32`, free-running | provably unreachable (modular index, correct across wrap for capacity up to 2^31) | 24 B per ring (the whole header) | correct as is | None |
 | `SpscHeader.capacity` | `shared/shmem/src/lib.rs` | `u32` power of two | ABI width (shared header layout) | none | correct as is | None |
+| `PeerMemory` header word and count (`load_u32_clamped`, `read_counted`) | `shared/shmem/src/peer.rs` | `u32`, clamped to the reader's bound (the destination and the span for a count) | ABI width (a header word of a layout the caller defines) | none | correct as is | None |
 | `MAX_NAME_LEN` (`EntryName`) | `shared/namespace-protocol/src/name.rs` | 255 | ABI width (`u8` length; the POSIX `NAME_MAX` convention) | 255 B per name | correct as is | None |
 | `MIN_NAME_LEN` | `shared/namespace-protocol/src/name.rs` | 1 | encoding artefact (an empty name is meaningless) | none | correct as is | None |
 | `MAX_LOOKUP_PATH_LEN` | `shared/namespace-protocol/src/lib.rs` | 504 bytes, `(MSG_DATA_WORDS_MAX - 1) * 8`: the data words after the rights word | ABI width (`MSG_DATA_WORDS_MAX`) | none | correct as is | None; a client splits a longer path at a component boundary |

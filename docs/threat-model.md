@@ -18,7 +18,10 @@ and by the code it names. The trust boundaries are:
 - ELF loading, between an image's bytes and the process that runs it;
 - the boot handover, between the bootloader, the kernel and init;
 - devices, between a device or its driver and the rest of the machine;
-- the boot chain's signatures, between storage and the code that runs.
+- the boot chain's signatures, between storage and the code that runs;
+- sessions and apps, between an app and the person, the owner and the other apps of its session;
+- owners and provisioning, between the owners of one machine, and between the machine's
+  configuration and sessiond.
 
 Each boundary's section names its **Attacker**, its **Assets**, its **Assumptions**, its
 **Mitigations** with the files that implement them, its **Fuzz targets and proof harnesses**
@@ -715,6 +718,162 @@ and the verifier), `shared/crypto` (the primitives), `core/boot/src/main.rs`,
 
 ---
 
+## Sessions and Apps
+
+Implementation status: design intent; not yet implemented, and provisional until v0.13.0
+([#686](https://github.com/kottlerg/seraph/issues/686)). No session runs from a profile and no
+program is an app: today's session is the operator session, whose leader receives sessiond's recipe
+namespace ([session-supervision.md](session-supervision.md) § Today), and sessiond's handlers are
+§ IPC Handlers'. Each mitigation below is planned, under the Issue that builds it.
+[application-model.md](application-model.md), [session-supervision.md](session-supervision.md) and
+[namespace-model.md](namespace-model.md) § Views are authoritative for the mechanisms it names.
+
+**Attacker.** An app a session runs, whose seal verifies under a root the session's `trust` admits,
+acting against the person, the owner or another app: it asks for more than it needs, launches other
+apps or passes them trees and working directories to widen its reach, keeps capabilities past its
+session, or spends its session's memory to starve the session's services. A job acting against its
+session's leader or services is this attacker too.
+
+**Assets.** Each app's own settings and containers; the owner's files and settings; what a grant or
+a referral allows; the identity a process is recorded under, on which grants, containers, settings
+and log origin key; the availability of a session's services; and the end, with the session, of
+every capability minted for it.
+
+**Assumptions.** The system-wide assumptions above. Seals, sets and profiles verify as
+[signing.md](signing.md) specifies (§ Boot-Chain Signatures). sessiond, the view service and the
+servers of a session's endpoints execute as built.
+
+**Mitigations.** Planned:
+
+- Identity from trust material: procmgr creates a process from an app's entry only when the seal
+  verifies in the app role against the root the creator expects and the identifier and seal hash
+  equal the ones the creator took from the session's set, and records the identity, the entry and
+  the seal hash; the view service composes no launch view for a process whose record differs from
+  the session's set row (`services/procmgr`;
+  [#2131](https://github.com/kottlerg/seraph/issues/2131),
+  [#2144](https://github.com/kottlerg/seraph/issues/2144)).
+- A parent never holds what its child was granted: a launcher's handle carries no
+  `CONFIGURE_NAMESPACE`, `CHECKPOINT` or `DEBUG`; the view service installs the child's view through
+  a view installer scoped to the session's process tree, and procmgr starts the child only after the
+  install's commit (`services/procmgr`; [#2132](https://github.com/kottlerg/seraph/issues/2132),
+  [#2133](https://github.com/kottlerg/seraph/issues/2133)).
+- Views under the rules of [namespace-model.md](namespace-model.md) § Views: an entry not granted is
+  absent and answers not found; the view service composes each granted entry from its own session
+  namespace by path, never from a capability a caller hands it; only `/apps/<identifier>` trees pass
+  down a job, each accepted only as a node of the view service's own verified backend; `/temp` and
+  `/runtime` never pass across an app boundary; a working directory passes only when its path is in
+  the child's view, under `/scratch` only within the job, and never under `/self`
+  (`shared/namespace-protocol`, and the view service's component, which #2141 adds;
+  [#2140](https://github.com/kottlerg/seraph/issues/2140),
+  [#2141](https://github.com/kottlerg/seraph/issues/2141),
+  [#2144](https://github.com/kottlerg/seraph/issues/2144)).
+- Grants are ceilings: a manifest requests and never grants, and an ask beyond the launching job's
+  ceiling is referred to the leader under the stricter rule of every identity on the job's creation
+  path ([application-model.md](application-model.md) § Grants; `services/sessiond`;
+  [#2145](https://github.com/kottlerg/seraph/issues/2145),
+  [#2155](https://github.com/kottlerg/seraph/issues/2155)).
+- Per-session revocation: vfsd, every fs driver, logd and each server session serve a session on an
+  endpoint made for it, whose original sessiond or vfsd revokes at the session's end
+  ([capability-model.md](capability-model.md) § Per-session endpoint pattern; `services/sessiond`,
+  `services/vfsd`, `services/fs/fat`, `services/logd`;
+  [#2137](https://github.com/kottlerg/seraph/issues/2137),
+  [#2138](https://github.com/kottlerg/seraph/issues/2138),
+  [#2139](https://github.com/kottlerg/seraph/issues/2139),
+  [#2159](https://github.com/kottlerg/seraph/issues/2159)).
+- The budget split: a session's services and the servers' records for it are charged to a services
+  node whose share the jobs node cannot take, and oomd stops every job before any session
+  (`services/sessiond`, `services/oomd/policy`;
+  [#2134](https://github.com/kottlerg/seraph/issues/2134),
+  [#2135](https://github.com/kottlerg/seraph/issues/2135)).
+- Code no key signed runs only as an agent of an entry that declares `runs-unsealed`, in a process
+  tree its profile flags, under its creator's view (`services/procmgr`;
+  [#2158](https://github.com/kottlerg/seraph/issues/2158)).
+
+**Fuzz targets and proof harnesses.** None yet. Each decoder the planned mitigations add (the
+manifest, the profile and image-policy grammar, and the new requests of procmgr, sessiond, vfsd,
+logd and the view service) lands with its property, seeds, fuzz target and proof harnesses in the
+Issue that builds it.
+
+**Gaps.**
+
+- Whether `namespace` and `namespace:read` may reach other apps' settings, which hold their tokens
+  and configuration, and the account's linger delegation `/unattended`, through which a broadly
+  granted tool could plant input for code that runs while no one is logged in, is undecided; a
+  security review decides it ([#2181](https://github.com/kottlerg/seraph/issues/2181), v0.5.0).
+  Until it decides, `namespace` includes neither.
+- Until the default rules ([#2155](https://github.com/kottlerg/seraph/issues/2155)), the view
+  service grants every ask within the launching job's ceiling, the leader's own included.
+- Until the attention screen ([#2166](https://github.com/kottlerg/seraph/issues/2166), v0.3.0), no
+  person consents: the leader refuses every referral.
+
+---
+
+## Owners and Provisioning
+
+Implementation status: design intent; not yet implemented, and provisional until v0.13.0
+([#686](https://github.com/kottlerg/seraph/issues/686)). No owner exists today: every session is an
+operator session with the system root. Each mitigation below is planned, under the Issue that builds
+it. [filesystem-layout.md](filesystem-layout.md) § Owners and
+[session-supervision.md](session-supervision.md) are authoritative for the mechanisms it names.
+
+**Attacker.** Another owner of the same machine: a session of one owner, its leader or any app it
+runs, acting against another owner's storage, sessions or servers, among them a person at a shared
+seat or a remote peer who opens a session through an interface. And a provisioning statement or an
+owner registry that is malformed or hostile in its content, within its signature.
+
+**Assets.** Each owner's directory under `/data/owners` and the spaces granted to it; the servers
+an owner's sessions run and their clients; sessiond's availability, on which every session depends;
+the console's availability whatever `/data` holds; and machine state on the root partition.
+
+**Assumptions.** The system-wide assumptions above. A provisioning statement verifies in the
+machine-configuration role under its signed index, and image profiles and image policy in the
+configuration role ([signing.md](signing.md)).
+
+**Mitigations.** Planned:
+
+- An interface opens only the profiles image policy binds to it, so a person at a shared seat or a
+  remote peer cannot open another profile's owner (`services/sessiond`;
+  [#2135](https://github.com/kottlerg/seraph/issues/2135)).
+- A session's owner comes from its profile, never from a request: derived for an image profile,
+  recorded for a machine profile, and never a profile field; vfsd mints on the session's endpoint
+  only that owner's directory and the spaces granted to it (`services/sessiond`, `services/vfsd`;
+  [#2136](https://github.com/kottlerg/seraph/issues/2136),
+  [#2138](https://github.com/kottlerg/seraph/issues/2138)).
+- A server session's endpoints serve only sessions of its own owner unless the image or a statement
+  admits another, and each client's badge identity is drawn per (client, endpoint) pair, so two
+  servers cannot correlate a client (`services/sessiond`;
+  [#2137](https://github.com/kottlerg/seraph/issues/2137),
+  [#2157](https://github.com/kottlerg/seraph/issues/2157)).
+- A profile that sets `private_image` keeps its session's text out of the image shared across
+  owners, so another owner cannot time its starts through that image (`services/procmgr`;
+  [#2135](https://github.com/kottlerg/seraph/issues/2135)).
+- The owner registry's records are fixed-size and checksummed, and a record that fails to decode
+  refuses its own owner's sessions alone (`services/sessiond`;
+  [#2136](https://github.com/kottlerg/seraph/issues/2136)).
+- sessiond never decodes a provisioning statement: a configuration reader in a budget node with a
+  fixed max, under a deadline, returns fixed-form records, so a hostile or malformed statement costs
+  at most its own sessions; an index below the highest `sequence` applied is refused
+  (`services/sessiond`; [#2156](https://github.com/kottlerg/seraph/issues/2156)).
+- Machine state lives apart from owners' storage, vfsd never serves a `/data/owners` path from the
+  root filesystem, and on the loss of owners' storage sessiond hangs up every session that holds it
+  (`services/vfsd`, `services/sessiond`; [#2122](https://github.com/kottlerg/seraph/issues/2122),
+  [#2138](https://github.com/kottlerg/seraph/issues/2138)).
+
+**Fuzz targets and proof harnesses.** None yet. The owner registry's record decoder, the profile
+and image-policy grammar and the configuration reader's records land with their properties, seeds,
+fuzz targets and proof harnesses in [#2135](https://github.com/kottlerg/seraph/issues/2135),
+[#2136](https://github.com/kottlerg/seraph/issues/2136) and
+[#2156](https://github.com/kottlerg/seraph/issues/2156).
+
+**Gaps.**
+
+- procmgr's seal cache stays shared across owners under `private_image`.
+- Every person who opens a session of one owner is that owner: people are not principals apart from
+  owners until accounts ([#152](https://github.com/kottlerg/seraph/issues/152), v0.5.0;
+  § Attackers Out of Scope).
+
+---
+
 ## Attackers Out of Scope
 
 No section above is held against these attackers yet. Each enters with the milestone named.
@@ -722,7 +881,8 @@ No section above is held against these attackers yet. Each enters with the miles
 | Attacker | Enters with |
 |---|---|
 | A remote attacker on a network | v0.4.0, networking ([#151](https://github.com/kottlerg/seraph/issues/151)) |
-| Another user of the same system | v0.5.0, identity and authority ([#152](https://github.com/kottlerg/seraph/issues/152)) |
+| Another owner of the same system | v0.1.7, sessions and apps, which § Owners and Provisioning states ([#2112](https://github.com/kottlerg/seraph/issues/2112)) |
+| Another person using the same system, apart from the owner whose sessions they open | v0.5.0, identity and authority ([#152](https://github.com/kottlerg/seraph/issues/152)) |
 | A co-resident process attacking another through shared microarchitectural state; capability isolation does not stop it ([capability-model.md](capability-model.md) § Microarchitectural Isolation) | v0.5.0, security domains ([#1086](https://github.com/kottlerg/seraph/issues/1086)) |
 | A supplier of the toolchain, a dependency or the build host | v0.13.0, whose audit covers the build chain ([#686](https://github.com/kottlerg/seraph/issues/686)) |
 | An attacker with physical access to memory or buses, or with the storage while the system is off, against confidentiality | No milestone yet; storage encryption is planned in v0.5.0 ([#152](https://github.com/kottlerg/seraph/issues/152)) and v0.13.0 ([#686](https://github.com/kottlerg/seraph/issues/686)) |

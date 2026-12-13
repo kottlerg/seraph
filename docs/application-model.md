@@ -309,7 +309,7 @@ A process is created from an app inside a job of its session:
   so the child gets that app's launch view, built from what the job holds, never its parent's.
 
 The launch view itself, the trees passed down a job, and the working directory's rule are
-[Namespace Model](namespace-model.md)'s (design intent there; #2119).
+[Namespace Model](namespace-model.md)'s (§ Views, design intent there).
 
 ---
 

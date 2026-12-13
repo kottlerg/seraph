@@ -20,9 +20,10 @@ override.
 - Walking is monotonically attenuating. A capability obtained by walking
   from a parent capability MUST NOT carry rights that exceed the parent's.
 - Authority is delivered, not discovered. Every namespace capability a
-  process holds arrived via the spawner's delivery at process creation
-  (see [Initial Capability Delivery](#initial-capability-delivery)) or via
-  IPC from another process that already held it.
+  process holds arrived via the delivery at its creation, by its spawner
+  or, for a process created from an app in a session, by the session's
+  view service (see [Initial Capability Delivery](#initial-capability-delivery)
+  and [Views](#views)), or via IPC from another process that already held it.
 
 ---
 
@@ -84,10 +85,26 @@ preserved (see [docs/capability-model.md](capability-model.md)
 §Revocation). Node capabilities derived elsewhere in the namespace tree
 remain valid until their holders close them or the server is killed.
 
-Per-namespace-subtree revocation requires server-side bookkeeping
-(revocation epochs in the badge, or per-server revoked-subtree
-tracking). A server MAY implement it; the protocol contract does
-not require it.
+A system namespace server (vfsd, every filesystem driver, and a
+session's view service) MUST serve each session on an endpoint made for
+that session, and MUST mint every capability it issues for the session
+(node, open and filesystem-session capabilities) on that endpoint. The
+endpoint's creator keeps its original for the session's life and
+revokes it at the session's end, which revokes every capability minted
+for the session, wherever it went
+([capability-model.md](capability-model.md) § Per-session endpoint
+pattern; [session-supervision.md](session-supervision.md) § Per-session
+endpoints). Design intent; not yet implemented: vfsd
+([#2138](https://github.com/kottlerg/seraph/issues/2138)), fatfs
+([#2139](https://github.com/kottlerg/seraph/issues/2139)) and the view
+service ([#2141](https://github.com/kottlerg/seraph/issues/2141)); until
+then a server mints every client's capabilities on its one namespace
+endpoint, and they outlive the session.
+
+Revocation of one subtree within an endpoint requires server-side
+bookkeeping (revocation epochs in the badge, or per-server
+revoked-subtree tracking). A server MAY implement it; the protocol
+contract does not require it.
 
 ---
 
@@ -191,7 +208,9 @@ and any other path against the cwd cap, but this is a userspace
 convention — the namespace protocol interprets no path string beyond the
 `/`-separated components of an `NS_LOOKUP` request.
 The std bindings are specified in
-[runtime/ruststd/README.md](../runtime/ruststd/README.md).
+[runtime/ruststd/README.md](../runtime/ruststd/README.md). For a process
+created from an app in a session, the view service installs the working
+directory under the rule of [Views](#views) § Working directory.
 
 ---
 
@@ -235,7 +254,14 @@ A directory entry's stored target is one of:
   copied at its original rights, laundering authority (see
   [docs/capability-model.md](capability-model.md) § Badges). The
   composing server therefore stores the peer's unbadged endpoint and
-  badges each crossing lookup's result itself.
+  badges each crossing lookup's result itself, or
+- a capability another server minted (a forwarded entry) — `NS_LOOKUP`
+  forwards the walk to that capability with the caller's rights
+  intersected into the forwarded request, and the reply's capability is
+  the other server's, minted by it at the intersected rights. A view is
+  composed of forwarded entries, so its server serves names without
+  serving their contents ([Views](#views); design intent, not yet
+  implemented: [#2140](https://github.com/kottlerg/seraph/issues/2140)).
 
 This is how mounting works: there is no runtime mount-resolution table.
 A "mount" is a directory entry whose stored target is the mounted
@@ -252,7 +278,9 @@ request so walking stays monotonically attenuating.
 A "view" — for example, a per-process sandbox root — is a directory
 constructed in any backend (typically a small in-memory backend) whose
 entries are capabilities chosen by the view's constructor.
-[Sandboxing](#sandboxing) is the application of this primitive.
+[Sandboxing](#sandboxing) is the application of this primitive, and a
+session's views ([Views](#views)) are its application to every process
+of a session.
 
 ---
 
@@ -266,6 +294,15 @@ slots in `ProcessInfo.system_root_cap` and `ProcessInfo.current_dir_cap`
 (see [procmgr IPC Interface](../services/procmgr/docs/ipc-interface.md#label-12-configure_namespace)
 § Label 12 and [process-lifecycle.md](process-lifecycle.md) § ProcessInfo /
 InitInfo Handover Discipline).
+
+A child created from an app in a session receives its root, its
+working directory, its own app tree in `ProcessInfo`'s `bundle` slot and
+a table of the capabilities granted to it by name from the session's
+view service, through procmgr's view installer (`INSTALL_VIEW`), never
+from its spawner: the handle its launcher holds carries no
+`CONFIGURE_NAMESPACE` ([Views](#views); design intent, not yet
+implemented: [#2133](https://github.com/kottlerg/seraph/issues/2133),
+[#2144](https://github.com/kottlerg/seraph/issues/2144)).
 
 A process that is delivered no namespace capability has no namespace
 access. The runtime library (`std`) treats this as the absence of
@@ -294,13 +331,104 @@ There is no chroot syscall, no mount namespace, no per-process mount
 table, and no permission-check syscall. The capability delivered *is*
 the sandbox boundary.
 
-The spawner is the cap-distribution authority on every spawn: it
-delivers the child's root capability at process-creation time, and
-absent delivery the child has no namespace access. Procmgr holds no
+Outside a session's launches, the spawner is the cap-distribution
+authority: it delivers the child's root capability at process-creation
+time, and absent delivery the child has no namespace access. A process
+created from an app in a session is the exception: the session's view
+service installs its view, never its spawner, and procmgr refuses to
+start it before that view is committed, so a parent never holds what its
+child was granted ([Views](#views); design intent, not yet implemented:
+[#2133](https://github.com/kottlerg/seraph/issues/2133),
+[#2144](https://github.com/kottlerg/seraph/issues/2144)). Procmgr holds no
 namespace cap of its own. For the wire mechanism see
 [`services/procmgr/README.md`](../services/procmgr/README.md); for the
 std bindings see
 [`runtime/ruststd/README.md`](../runtime/ruststd/README.md).
+
+---
+
+## Views
+
+Implementation status: design intent; not yet implemented. The view service and the session view
+are built by [#2141](https://github.com/kottlerg/seraph/issues/2141), the forwarded entry by
+[#2140](https://github.com/kottlerg/seraph/issues/2140), and launch views, the trees passed down a
+job and the working directory's rule by [#2144](https://github.com/kottlerg/seraph/issues/2144).
+Designation stays design intent for [#153](https://github.com/kottlerg/seraph/issues/153) (v0.6.0).
+
+Each session's namespace is composed by its view service, a namespace server sessiond starts for
+the session ([session-supervision.md](session-supervision.md) § A session's services). The names a
+session namespace holds and where each lies in storage are
+[filesystem-layout.md](filesystem-layout.md)'s, and which entries a launch is granted are
+[application-model.md](application-model.md)'s.
+
+### The view rules
+
+- **One session namespace.** The view service composes one namespace for its session. The
+  leader's view is that namespace, less the containers of apps other than the leader's own. Every
+  other process's view is the session namespace restricted by that process's grants: its
+  manifest's declarations, its asks, the person's designation and the profile's rules
+  ([application-model.md](application-model.md) § Asks and declarations, § Grants). A view is never
+  wider than the session namespace, and a launch view never wider than the leader's.
+- **Absent, not hidden.** An entry a view is not granted is absent from it: not in it, not listed,
+  and not a stub. A lookup of it answers not found, never a refusal, so nothing beyond a grant can
+  be enumerated.
+- **One name per thing.** Every entry a view holds lies at its path in the session namespace and
+  names the same tree there as in every other view that holds it. The only names one process holds
+  that another does not see the same are `/self`, whose entries are aliases the view service places
+  (the same nodes at a second name, not symbolic links), and `/scratch`, the process's job's, with
+  the compatibility paths [filesystem-layout.md](filesystem-layout.md) § Principles lists.
+- **One sandbox.** Terminal and graphical programs differ in their input and output only: every
+  process of a session runs in a view these rules compose.
+
+### Composition
+
+- **Forwarded entries.** The view service holds the session's storage as capabilities other servers
+  minted on the session's endpoints (§ Revocation): the owner's directory, the stores, the spaces.
+  Each entry that lies in another server is a forwarded entry (§ Cross-server entries), so a walk
+  that reaches it goes to the server that holds the tree, and later operations go there directly.
+  A forward is bounded by a call timeout. A forward that fails with `InvalidCapability` or
+  `NoReceiver` re-walks the held ancestor's path through the session's vfsd root and replaces the
+  entry's capability; an absent mount answers absent.
+- **The leader's root.** sessiond hands the view service the session's storage, its sets and the
+  profile's view settings, a view installer scoped to the session's process tree, and the leader's
+  handle; the view service composes the session namespace and installs the leader's root before the
+  leader starts.
+- **A launch view.** For each child launched from an app, the view service composes the child's
+  view and installs it through procmgr's view installer (`INSTALL_VIEW`): the root, the working
+  directory, the app's own tree in the `bundle` slot, and the granted capabilities by name.
+  procmgr refuses to start such a child before the view is committed, and refuses an install
+  outside the installer's tree or after the start. The child's parent never holds what the child
+  was granted.
+- **By path, never by capability.** The view service composes every entry it grants from its own
+  session namespace, by path. A launcher names granted entries as session paths, and each is
+  accepted only when it is present in the launcher's view; the view service never composes an entry
+  from a capability a caller hands it.
+- **Trees passed down a job.** Only `/apps/<identifier>` trees pass from a parent to a child. A
+  passed tree is accepted only when it is a node of the view service's own verified backend for that
+  identifier's app in the session's sets, and refused otherwise; one equal to a tree the child
+  already holds (its own, its interpreter's, or one its manifest's `views` names) is the same node,
+  and merged. `/commands` is always composed by the view service, and `/temp` and `/runtime` never
+  pass across an app boundary: the view service composes them for the child from the child's own
+  asks.
+- **Same-app children.** A same-app child and an unsealed agent run under their creator's view;
+  the leader's own badge cannot ask for one.
+
+### Working directory
+
+A working directory passes to a child when its path is present in the child's view; otherwise the
+spawn fails with a stated error, and the working directory is never silently replaced. One
+under `/scratch` passes only to a child in the same job. The runtime canonicalises one under
+`/self` to its name in the session namespace (`/apps/…`, `/settings/…`, `/containers/…`) before
+the spawn, so it never names another tree in the child, and the view service refuses a working
+directory under `/self`.
+
+### Designation
+
+Design intent for [#153](https://github.com/kottlerg/seraph/issues/153) (v0.6.0), which builds
+designation. A designated item appears in the child's view at its
+own path, each ancestor directory up to the root present and listing only the designated items
+below it and other granted entries, with the rights the manifest declares and never above the
+leader's. A working directory passes when it is a designated item's ancestor.
 
 ---
 
@@ -319,10 +447,13 @@ This makes the mechanism agnostic to:
   per spawner policy. No user notion exists.
 - **Single-user systems** — the operator's process holds the system
   root. Other processes hold attenuations.
-- **Multi-user systems** — a per-user capability-distribution service
-  composes per-user views and delivers them at session establishment.
-  Per-user identity becomes the policy-layer mapping from authenticated
-  identity to a particular root capability.
+- **Sessions** — each session's view service composes every process's
+  view from the session's profile, its owner's storage and the grants of
+  the launch, and installs it ([Views](#views); design intent, not yet
+  implemented: [#2141](https://github.com/kottlerg/seraph/issues/2141),
+  [#2144](https://github.com/kottlerg/seraph/issues/2144)). An owner, and
+  from v0.5.0 an authenticated account, becomes the policy-layer mapping
+  from a session to the storage its views hold.
 
 ---
 

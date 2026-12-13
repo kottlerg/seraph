@@ -225,9 +225,9 @@ firmware after `ExitBootServices`, the boot protocol carries no runtime-services
 capability covers the firmware's runtime code. Were they called, the UEFI specification has them
 refuse a variable without `RUNTIME_ACCESS` after the exit, which is cited, not measured. On riscv64
 the floor, the enrolled store and the variable's lock are therefore no boundary against the running
-system, nor are Secure Boot's keys, which the firmware keeps in the same store, and the bootloader
-logs at every boot that the lock is not in force ([signing.md](signing.md) § Trust Store, The
-effective lock).
+system, nor, by inference and not measurement, are Secure Boot's keys, which the firmware keeps in
+the same store, and the bootloader logs at every boot that the lock is not in force
+([signing.md](signing.md) § Trust Store, The effective lock).
 
 Unverified: riscv64 hardware firmware and other EDK2 builds. A firmware that keeps its variable
 store where S-mode cannot write it, behind M-mode code and its physical-memory protection, would

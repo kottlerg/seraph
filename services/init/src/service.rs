@@ -1584,7 +1584,8 @@ fn vfsd_sends(vfsd_service_ep: u64) -> [u64; 4]
 /// Start svcmgr, then serve the handover endowment over the bootstrap
 /// protocol.
 ///
-/// The `CAPS` rounds (three rounds for the ten slots) deliver
+/// The `CAPS` rounds (`svcmgr_endowment::CAPS_ROUNDS` of them, for the
+/// `CAPS_SLOTS` slots) deliver
 /// svcmgr's service + bootstrap endpoints (full
 /// rights) and the publish-role source caps: a `SEND` on vfsd's synthetic
 /// root derived from the system-root cap (svcmgr publishes it as

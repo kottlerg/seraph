@@ -536,6 +536,8 @@ pub fn install_rootfs(ctx: &BuildContext, arch: Arch) -> Result<()>
     keep.insert(synthesise_svctest_large_bin(ctx)?);
     keep.insert(synthesise_svctest_bench_bin(ctx)?);
     keep.insert(synthesise_svctest_verified(ctx)?);
+    // Written by the pack's sign (`write_svctest_root_pin`).
+    keep.insert(ctx.sysroot.join(SVCTEST_ROOT_PIN));
     synthesise_svctest_cold_names(ctx)?;
     // Each configuration and drivers directory's index, which every pack
     // writes afresh from the files the directory holds then.
@@ -667,6 +669,47 @@ fn synthesise_svctest_verified(ctx: &BuildContext) -> Result<PathBuf>
         dst.display()
     ));
     Ok(dst)
+}
+
+/// The install path, under the sysroot, of the root pin svctest's
+/// `procmgr_read_verified` phase compares the pin of each verified read
+/// against ([`write_svctest_root_pin`]).
+const SVCTEST_ROOT_PIN: &str = "data/owners/svctest/signed/root.pin";
+
+/// Write `/data/owners/svctest/signed/root.pin` beside the verified-read
+/// fixture: the pin of the root the build's signing key chains to
+/// (`Signer::root_pin`), as 128 lower-case hex digits and a newline. The
+/// sign that follows signs it in the data role with the rest of its tree,
+/// and svctest's `procmgr_read_verified` phase requires the root pin
+/// procmgr reports for it, and for the fixture, to be the one it states.
+/// Left alone when its body already holds the pin, so an unchanged identity
+/// leaves the signed file as it is; nothing is written when the fixture's
+/// directory is absent.
+///
+/// # Errors
+///
+/// Those of `Signer::root_pin`; when the file cannot be read or written.
+pub(crate) fn write_svctest_root_pin(
+    ctx: &BuildContext,
+    signer: &crate::signing::Signer,
+) -> Result<()>
+{
+    let path = ctx.sysroot.join(SVCTEST_ROOT_PIN);
+    if !path.parent().is_some_and(Path::is_dir)
+    {
+        return Ok(());
+    }
+    let body = format!("{}\n", crate::signing::store::hex(&signer.root_pin()?));
+    if path.is_file()
+    {
+        let held = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+        if held.starts_with(body.as_bytes())
+        {
+            return Ok(());
+        }
+    }
+    fs::write(&path, body).with_context(|| format!("writing {}", path.display()))?;
+    Ok(())
 }
 
 /// Emit the cold-name files, `svctest_fixtures::COLD_NAMES` empty files

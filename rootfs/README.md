@@ -48,7 +48,8 @@ rootfs/
 xtask synthesises additional data fixtures at build time directly into
 the sysroot at `sysroot/system/tests/data/bench.bin` on the root partition, and
 `sysroot/data/owners/svctest/large.bin` and `sysroot/data/owners/svctest/signed/verified.dat`, the
-data-role fixture of procmgr's verified read, which every pack signs
+data-role fixture of procmgr's verified read, with `root.pin` beside it, the pin of the root the
+build's signing key chains to, both of which every pack signs
 ([docs/signing.md](../docs/signing.md) § Signing); they are not stored
 under `rootfs/` since they are deterministic build artifacts.
 It also creates `sysroot/data/machine/{crash,log,state}/` empty, which git cannot

@@ -259,8 +259,8 @@ pub enum EnrolError
     /// range, or a request's absent lock field is not all zero.
     Lock,
     /// An anchor breaks a rule of the trust store's anchor
-    /// (`AnchorUsage`, `AnchorFlags`, `Label`, or `MachineLocal` for a
-    /// second anchor marked `MACHINE_LOCAL`).
+    /// (`AnchorUsage`, `AnchorFlags`, `MachineLocalUsage`, `Label`, or
+    /// `MachineLocal` for a second anchor marked `MACHINE_LOCAL`).
     Anchor(StoreError),
     /// The anchors are not sorted strictly ascending by key id.
     AnchorOrder,
@@ -685,10 +685,11 @@ fn lists_are_valid(ids: impl Iterator<Item = KeyId> + Clone, revoked: &[KeyId]) 
 /// anchors.
 fn pinned_are_valid(pinned: &[PinnedSpec<'_>]) -> bool
 {
-    pinned
-        .iter()
-        .all(|p| label_is_valid(p.label) && !(p.local && p.machine_local))
-        && pinned.iter().filter(|p| p.machine_local).count() <= 1
+    pinned.iter().all(|p| {
+        label_is_valid(p.label)
+            && !(p.local && p.machine_local)
+            && (!p.machine_local || p.usage.fits_machine_local())
+    }) && pinned.iter().filter(|p| p.machine_local).count() <= 1
 }
 
 /// Write the counts every header begins with after its magic and version.
@@ -1813,7 +1814,9 @@ mod tests
     use std::vec::Vec;
 
     use super::*;
-    use crate::testutil::{Key, ROOT, SIGNING_ROOT, attrs, keys, object, record, store};
+    use crate::testutil::{
+        Key, MACHINE_ROOT, ROOT, SIGNING_ROOT, attrs, keys, object, record, store,
+    };
     use crate::verify::{Expectation, RecordFailure, Refusal as VerifyRefusal, verify};
     use crate::{Arch, Role, RoleSet};
 
@@ -1851,6 +1854,7 @@ mod tests
     fn machine(key: &PublicKey) -> AnchorSpec<'_>
     {
         AnchorSpec {
+            usage: MACHINE_ROOT,
             machine_local: true,
             ..spec(key)
         }
@@ -1971,7 +1975,7 @@ mod tests
             assert_eq!(&bytes[10..12], &1u16.to_le_bytes());
             assert_eq!(&bytes[12..14], &2u16.to_le_bytes());
             assert_eq!(&bytes[14..1998], &a[..]);
-            assert_eq!(&bytes[1998..2002], &(0x3feu32 | (1 << 31)).to_le_bytes());
+            assert_eq!(&bytes[1998..2002], &(0x3ffeu32 | (1 << 31)).to_le_bytes());
             assert_eq!(&bytes[2002..2006], &0u32.to_le_bytes());
             assert_eq!(&bytes[2006..2019], b"enrolled root");
             assert_eq!(&bytes[2038..2054], &revoked[0]);
@@ -1995,7 +1999,7 @@ mod tests
         assert_eq!(&bytes[97..105], &5u64.to_le_bytes());
         assert_eq!(&bytes[105..169], &pin(a));
         assert_eq!(&bytes[105..121], &key_id(a));
-        assert_eq!(&bytes[169..173], &(0x3feu32 | (1 << 31)).to_le_bytes());
+        assert_eq!(&bytes[169..173], &(0x3800u32 | (1 << 31)).to_le_bytes());
         assert_eq!(&bytes[173..177], &2u32.to_le_bytes());
         assert_eq!(&bytes[177..190], b"enrolled root");
         assert_eq!(&bytes[209..225], &revoked[0]);
@@ -2119,7 +2123,7 @@ mod tests
         refuse(&|b| b[8] = 0, EnrolError::Version);
         // Bit 10, which no role has.
         refuse(
-            &|b| b[anchor(1, usage + 1)] |= 4,
+            &|b| b[anchor(1, usage + 1)] |= 0x40,
             EnrolError::Anchor(StoreError::AnchorUsage),
         );
         refuse(
@@ -2130,10 +2134,18 @@ mod tests
             &|b| b[anchor(0, usage + 4)] |= 3,
             EnrolError::Anchor(StoreError::AnchorFlags),
         );
+        let machine = MACHINE_ROOT.to_bits().to_le_bytes();
+        refuse(
+            &|b| b[anchor(0, usage + 4)] |= 2,
+            EnrolError::Anchor(StoreError::MachineLocalUsage),
+        );
         refuse(
             &|b| {
-                b[anchor(0, usage + 4)] |= 2;
-                b[anchor(1, usage + 4)] |= 2;
+                for index in [0, 1]
+                {
+                    b[anchor(index, usage + 4)] |= 2;
+                    b[anchor(index, usage)..anchor(index, usage + 4)].copy_from_slice(&machine);
+                }
             },
             EnrolError::Anchor(StoreError::MachineLocal),
         );
@@ -2181,9 +2193,16 @@ mod tests
             EnrolError::Anchor(StoreError::AnchorFlags),
         );
         refuse(
+            &|b| b[pinned_at(1, 68)] = 2,
+            EnrolError::Anchor(StoreError::MachineLocalUsage),
+        );
+        refuse(
             &|b| {
-                b[pinned_at(0, 68)] = 2;
-                b[pinned_at(1, 68)] = 2;
+                for index in [0, 1]
+                {
+                    b[pinned_at(index, 68)] = 2;
+                    b[pinned_at(index, 64)..pinned_at(index, 68)].copy_from_slice(&machine);
+                }
             },
             EnrolError::Anchor(StoreError::MachineLocal),
         );
@@ -3489,6 +3508,7 @@ mod proofs
             StoreError::AnchorOrder,
             StoreError::RevokedOrder,
             StoreError::MachineLocal,
+            StoreError::MachineLocalUsage,
         ];
         let index: usize = kani::any();
         kani::assume(index < errors.len());

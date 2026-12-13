@@ -558,13 +558,15 @@ protocol is in
 
 ## Verified data files
 
-`std::os::seraph::read_verified(file_cap, len, name, role)` reads a data, configuration or driver
-file a process takes as trusted input through procmgr (`procmgr_labels::READ_VERIFIED`): procmgr
-copies the file once into frames on the caller's memmgr account, verifies the copy in `role`, a
-`std::os::seraph::VerifiedRole` (`Data`, `Configuration` or `Driver`), under the install path
-`name`, and hands the run back through a capability that maps it read-only. The returned
-`VerifiedData` maps it and gives the verified body (`bytes`) and its SHA-512, the digest procmgr's
-verification checked (`body_digest()`); `cap()` is the slot of the run's map-only Memory cap, which
+`std::os::seraph::read_verified(file_cap, len, name, role)` reads a file a process takes as trusted
+input through procmgr (`procmgr_labels::READ_VERIFIED`): procmgr copies the file once into frames
+on the caller's memmgr account, verifies the copy in `role`, a `std::os::seraph::VerifiedRole`
+(`Data`, `Configuration`, `Driver`, `MachineConfiguration`, `OwnerTrust` or
+`BootConfiguration`), under the install path `name`, and hands the run back through a capability
+that maps it read-only. The returned `VerifiedData` maps it and gives the verified body (`bytes`),
+its SHA-512, the digest procmgr's verification checked (`body_digest()`), and the pin of the root
+the copy verified under (`root_pin()`), which a reader that admits roots by pin compares with its
+own; `cap()` is the slot of the run's map-only Memory cap, which
 holds the whole file with its trailer and from which a caller derives a copy to hand on. Dropping it
 unmaps the run, deletes the cap and returns the frames to memmgr. `len` is the size hint of the
 lookup that resolved the file cap (`namespace_lookup_file`), and the file cap moves to procmgr. A

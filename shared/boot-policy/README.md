@@ -8,8 +8,8 @@ The policy holds no part of the boot chain's lock: whether Secure Boot is requir
 roots and whether the presence-only knobs apply live in the enrolled store and the bootloader's
 built-in store, since any older signed bundle would put back an older policy
 ([docs/signing.md](../../docs/signing.md#trust-store) § Trust Store). The bootloader verifies the
-policy in the configuration role and, design intent (#2126), in boot-configuration too, in which a
-machine's local signer signs only a policy equal to the image's (#1416).
+policy in the configuration role or in boot-configuration, in which, design intent (#1416), a
+machine's local signer signs only a policy equal to the image's.
 
 ---
 

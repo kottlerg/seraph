@@ -96,10 +96,18 @@ fn range(bytes: &[u8], from: usize, len: usize) -> &[u8]
 }
 
 /// Whether a usage mask holds a bit no role and not `CERTIFY` (bit 31) has:
-/// the roles are bits 1 to 9.
+/// the roles are bits 1 to 13.
 const fn usage_is_foreign(bits: u32) -> bool
 {
-    bits & !(0x3fe | 0x8000_0000) != 0
+    bits & !(0x3ffe | 0x8000_0000) != 0
+}
+
+/// Whether a usage mask holds a role a `MACHINE_LOCAL` anchor may not: any
+/// but machine-configuration (bit 11), owner-trust (bit 12) and
+/// boot-configuration (bit 13), `CERTIFY` (bit 31) aside.
+const fn usage_exceeds_machine_local(bits: u32) -> bool
+{
+    bits & !(0x3800 | 0x8000_0000) != 0
 }
 
 /// Whether a usage mask holds `CERTIFY` (bit 31).
@@ -533,7 +541,7 @@ struct AttributesReading<'a>
 /// The signed attributes `bytes` fills, read at their offsets: the domain
 /// tag `seraph/obj/v3`, `body_len`, `security_version`, `roles`,
 /// `body_hash`, `name_len` and `arch`, then the name, 99 to 65,535 bytes in
-/// all. A role set holds bits 1 to 9 only, at least one, and kernel (1), init
+/// all. A role set holds bits 1 to 13 only, at least one, and kernel (1), init
 /// (2) or enrolment (9) only alone; `arch` is 1 or 2.
 fn attributes_reading(bytes: &[u8]) -> Result<AttributesReading<'_>, ParseError>
 {
@@ -547,7 +555,7 @@ fn attributes_reading(bytes: &[u8]) -> Result<AttributesReading<'_>, ParseError>
     }
     let roles = u32_at(bytes, 28);
     let alone = (1 << 1) | (1 << 2) | (1 << 9);
-    if roles & !0x3fe != 0 || roles == 0 || (roles & alone != 0 && roles.count_ones() != 1)
+    if roles & !0x3ffe != 0 || roles == 0 || (roles & alone != 0 && roles.count_ones() != 1)
     {
         return Err(ParseError::Roles);
     }
@@ -825,6 +833,10 @@ pub(crate) fn anchor_checks_holds(usage: u32, flags: u32, field: &[u8])
     else if flags & !3 != 0 || flags == 3
     {
         Err(StoreError::AnchorFlags)
+    }
+    else if flags == 2 && usage_exceeds_machine_local(usage)
+    {
+        Err(StoreError::MachineLocalUsage)
     }
     else if label.is_none()
     {
@@ -1375,7 +1387,8 @@ pub(crate) fn anchor_error_holds(error: StoreError) -> EnrolError
         | StoreError::AnchorFlags
         | StoreError::Label
         | StoreError::RevokedOrder
-        | StoreError::MachineLocal => EnrolError::Anchor(error),
+        | StoreError::MachineLocal
+        | StoreError::MachineLocalUsage => EnrolError::Anchor(error),
     };
     assert_eq!(
         enrol::anchor_error(error),

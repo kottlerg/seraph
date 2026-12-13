@@ -466,8 +466,8 @@ mod tests
             refuse(&|b| b.truncate(b.len() - 1), ParseError::CertificateLength);
             refuse(&|b| b.push(0), ParseError::CertificateLength);
             refuse(&|b| b[2024] |= 1, ParseError::CertificateUsage);
-            // Bit 10, which no role has yet.
-            refuse(&|b| b[2025] |= 4, ParseError::CertificateUsage);
+            // Bit 14, which no role has yet.
+            refuse(&|b| b[2025] |= 0x40, ParseError::CertificateUsage);
             refuse(&|b| b[2027] |= 0x40, ParseError::CertificateUsage);
             refuse(&|b| b[2032] = 2, ParseError::CertificateRange);
         }

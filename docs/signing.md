@@ -61,8 +61,9 @@ policy (§ Configuration), and hands the store to procmgr (§ Trust Store), whic
 it. procmgr verifies every image it creates against that store before it parses it (§ Verifier
 Discipline), under its creator's signature policy and the name the creator gives (§ Signature Policy
 in procmgr), and verifies a data file in the data role, a configuration file in the configuration
-role, or a driver image in the driver role for a reader whose policy loads drivers, at its reader's
-request (`procmgr_labels::READ_VERIFIED`, § Verifier Discipline), which svctest's
+role, a file of a machine role in that role, or a driver image in the driver role for a reader whose
+policy loads drivers, at its reader's request, and returns the pin of the root that verified it
+(`procmgr_labels::READ_VERIFIED`, § Verifier Discipline), which svctest's
 `procmgr_read_verified` phase exercises on both architectures, which devmgr uses for the platform
 description tables and for the drivers directory's signed index and each driver image it names,
 whose declaration devmgr reads from the verified copy before it binds the driver, and which svcmgr
@@ -73,28 +74,31 @@ no creator can hold it, so procmgr creates no process from an image that does no
 xtask test signing` boots each refusal on both architectures: a tampered kernel, a tampered bundle
 entry, a validly signed driver added to the bundle under a name its index does not hold, a bundle
 entry validly signed over a body other than its index line's, a revoked signing key, a bundle
-without its boot-time policy, and a policy signed by a key not trusted for the configuration role in
-the bootloader; a tampered service, one signed without a role its creator's policy admits and one
-signed by an untrusted key in procmgr, beside a kernel and a service whose untrusted record both
-verifiers skip; a drivers-directory driver whose declaration note is tampered with and one unsigned,
-each refused at devmgr's verified read of its declaration, and a drivers index that omits a present
-driver and names a missing one beside a driver validly signed over a body other than its index
-line's; configuration files tampered with, unsigned, or signed by a key not trusted for the
-configuration role, a service signed by a key trusted for configuration alone, a recipe validly
+without its boot-time policy, a policy signed by a key not trusted for the configuration role, a
+policy signed in machine-configuration, and a boot module signed under a certificate with a prefix
+and roles other than app in the bootloader; a policy signed in boot-configuration below the floor,
+which boots, beside a service signed below it, which procmgr refuses; a tampered service, one signed
+without a role its creator's policy admits and one signed by an untrusted key in procmgr, beside a
+kernel and a service whose untrusted record both verifiers skip; a drivers-directory driver whose
+declaration note is tampered with and one unsigned, each refused at devmgr's verified read of its
+declaration, and a drivers index that omits a present driver and names a missing one beside a driver
+validly signed over a body other than its index line's; configuration files tampered with, unsigned,
+signed by a key not trusted for the configuration role, or signed in machine-configuration or
+boot-configuration, a service signed by a key trusted for configuration alone, a recipe validly
 signed over a body other than its index line's, and a directory index that names a missing file and
 omits a present one; and the indexes of both configuration directories and of the drivers directory
 tampered with; and a three-key chain both verifiers accept, beside chains procmgr refuses: through a
 revoked intermediate, from a root that certifies signing with no certificate, from an intermediate
-signing, under a certificate another key issued, and under a certificate with a prefix
-([testing.md](testing.md) § Gating, Signature refusals). The bootloader keeps the machine's security
-floor in a boot-services-only UEFI variable, raises it, and refuses itself below it (§ Rollback
-Floor); `cargo xtask test rollback` boots the floor written, raised, and refusing an older
-bootloader on both architectures ([testing.md](testing.md) § Gating, Rollback floor). The bootloader
-keeps the enrolled trust store in firmware storage and applies trust requests to it (§ Trust Store);
-`cargo xtask test enrolment` boots a root enrolled by a signed request and by one confirmed at the
-console, a request refused at the timeout and by the commit rule, and the build's roots revoked, on
-both architectures ([testing.md](testing.md) § Gating, Root enrolment). The local signer of
-§ Configuration is design intent, not yet implemented.
+signing, under a certificate another key issued, and under a certificate with a prefix and roles
+other than app ([testing.md](testing.md) § Gating, Signature refusals). The bootloader keeps the
+machine's security floor in a boot-services-only UEFI variable, raises it, and refuses itself below
+it (§ Rollback Floor); `cargo xtask test rollback` boots the floor written, raised, and refusing an
+older bootloader on both architectures ([testing.md](testing.md) § Gating, Rollback floor). The
+bootloader keeps the enrolled trust store in firmware storage and applies trust requests to it
+(§ Trust Store); `cargo xtask test enrolment` boots a root enrolled by a signed request and by one
+confirmed at the console, a request refused at the timeout and by the commit rule, and the build's
+roots revoked, on both architectures ([testing.md](testing.md) § Gating, Root enrolment). The local
+signer of § Configuration is design intent, not yet implemented.
 
 The trust design this document states beside the system as built is design intent, not yet
 implemented: each statement of it is marked where it is made, and the table names the Issue that
@@ -102,7 +106,6 @@ builds each part. The PR that builds a part removes its row and its marks.
 
 | Part | Issue |
 |---|---|
-| The app, machine-configuration, owner-trust and boot-configuration roles; `READ_VERIFIED`'s role word and pin; the floor on release-line roles; the prefix on app-only certificates (§ Signed Attributes, § Certificate Format, § Rollback Floor, § Configuration) | #2126 |
 | Three-key chains in xtask's signing (§ Roots) | #2127 |
 | The seal, the set and the identifier name form (§ Signed Attributes, § Seals and Sets) | #2128 |
 | Creation from an app in the app role (§ Signature Policy in procmgr, § Which Stage Verifies What) | #2131 |
@@ -170,8 +173,8 @@ holds to code it runs (§ Code with no signer).
 | **Tampering.** Change the bytes of a signed object. | The signed attributes carry the SHA-512 of the body and the body's length; the verifier hashes the bytes it will load. | None within the chain. |
 | **Signature substitution.** Copy a valid record onto another body. | The record signs the body's hash, so it verifies only over the body it was made for. | None. |
 | **Object swap.** Put one legitimately signed object where another is expected (a signed program in place of a service, `fatfs` in place of `procmgr`). | The signed attributes carry the object's roles and name; the verifier requires a role its caller accepts and the name it is loading. | An image packed with a test harness in its `init` slot carries the harness signed `init` (§ Signing); a system whose store trusts the key that signed that image boots the harness if it is copied into its own `init` slot. |
-| **Replay.** Replace an object with an older, legitimately signed one that has a known vulnerability. | The signed attributes carry a security version; the trust store sets a floor, a key's certificate bounds the versions it may sign, and a compromised key is revoked. Design intent (#2126): the floor binds the release-line roles (§ Rollback Floor); an app's freshness is its set's `sequence`, and a machine statement's its index's `sequence` (§ Seals and Sets, § Scopes). | Design intent: an older signed set or provisioning statement restored while the system is off is accepted: a set's `sequence` is held within one boot, and a statement's, kept in machine state (#2156), is restored with it by the same writer; until the local signer's counter ([#1416](https://github.com/kottlerg/seraph/issues/1416)). Without Secure Boot, a whole older image boots whose bootloader ignores the machine's floor in firmware storage (§ Rollback Floor); with it, every Seraph bootloader the firmware admits refuses itself below that floor. A platform whose firmware refuses the floor's write, or fails its read, never raises the machine's floor, so there even under Secure Boot a whole older image boots, its bootloader carrying its own lower floor. On riscv64 and on x86_64's OVMF built without SMM the running system can lower or delete the machine's floor, with the same result (§ Rollback Floor). |
-| **Key compromise.** Steal a signing key. | A key signs only the object roles and security versions every link of its chain allows; the chain is at most three keys deep, a root, at most one intermediate and the signing key; each certificate's identifier prefix lies under its issuer's; a revoked key id at any link refuses the record. Design intent (#2126): an app key's prefix keeps it to its party's identifiers (§ Certificate Format). | An intermediate's compromise is that of every key it certifies, which revoking its key id retires. Revocation reaches a system whose bootloader carries the updated trust store, or that has applied a trust request revoking the key id (§ Trust Store). A key trusted for the enrolment role enrols roots on every system that trusts it, so its compromise is that of the systems' stores. A locally generated root's compromise is its builder's own risk. |
+| **Replay.** Replace an object with an older, legitimately signed one that has a known vulnerability. | The signed attributes carry a security version; the trust store sets a floor, a key's certificate bounds the versions it may sign, and a compromised key is revoked. The floor binds the release-line roles alone (§ Rollback Floor). Design intent (#2128, #2156): an app's freshness is its set's `sequence`, and a machine statement's its index's `sequence` (§ Seals and Sets, § Scopes). | Design intent: an older signed set or provisioning statement restored while the system is off is accepted: a set's `sequence` is held within one boot, and a statement's, kept in machine state (#2156), is restored with it by the same writer; until the local signer's counter ([#1416](https://github.com/kottlerg/seraph/issues/1416)). Without Secure Boot, a whole older image boots whose bootloader ignores the machine's floor in firmware storage (§ Rollback Floor); with it, every Seraph bootloader the firmware admits refuses itself below that floor. A platform whose firmware refuses the floor's write, or fails its read, never raises the machine's floor, so there even under Secure Boot a whole older image boots, its bootloader carrying its own lower floor. On riscv64 and on x86_64's OVMF built without SMM the running system can lower or delete the machine's floor, with the same result (§ Rollback Floor). |
+| **Key compromise.** Steal a signing key. | A key signs only the object roles and security versions every link of its chain allows; the chain is at most three keys deep, a root, at most one intermediate and the signing key; each certificate's identifier prefix lies under its issuer's; a revoked key id at any link refuses the record; a certificate with a prefix holds the app role alone (§ Certificate Format). Design intent (#2128): an app key's prefix keeps it to its party's identifiers. | An intermediate's compromise is that of every key it certifies, which revoking its key id retires. Revocation reaches a system whose bootloader carries the updated trust store, or that has applied a trust request revoking the key id (§ Trust Store). A key trusted for the enrolment role enrols roots on every system that trusts it, so its compromise is that of the systems' stores. A locally generated root's compromise is its builder's own risk. |
 | **Verifier bypass.** Reach a path that loads without verifying, or that continues after a failed check. | Every check has one exit on failure and no fallback; the verifier returns the body only on success, and loaders read only what it returns. | None. |
 | **Carrier confusion.** Duplicate, nested, truncated or malformed trailers, or bytes after the trailer. | The footer and every record parse strictly; any parse error rejects the whole object; a body that itself ends in a trailer is rejected. | None. |
 | **TOCTOU.** Change the bytes between verification and use. | The verifier reads the object once into memory no other process can write, verifies that copy, and the loader parses and loads only from it. | None. |
@@ -203,7 +206,7 @@ holds to code it runs (§ Code with no signer).
 | A policy-bearing configuration file, and the index of its directory (§ Configuration) | procmgr, at its consumer's request (`procmgr_labels::READ_VERIFIED`) | The same store | configuration, its install path |
 | The index of a drivers directory (§ Configuration, Directory index) | procmgr, at devmgr's request (`procmgr_labels::READ_VERIFIED`) | The same store | configuration, `<directory>/index` |
 | A driver image the drivers directory's index names, whose declaration devmgr reads before it binds the driver ([driver-binding.md](driver-binding.md) § Driver Declarations) | procmgr, at devmgr's request (`procmgr_labels::READ_VERIFIED`), and again when devmgr creates the driver from that copy; devmgr compares the body's SHA-512, which the reply carries, with the index's | The same store | driver, its install path |
-| The bundle's boot policy and its index; design intent (#2126) | Bootloader | The store the boot runs on | configuration or boot-configuration, its entry name |
+| The bundle's boot policy and its index | Bootloader | The store the boot runs on | configuration or boot-configuration, its entry name |
 | An app's seal, at `CREATE_FROM_APP` and at a reader's request; design intent (#2131, #2143) | procmgr | The store the bootloader hands forward together with the creator's process-tree anchor set (§ Scopes); the chain ends in the root pin the creator passes | app, the app's identifier |
 | A file of an app's tree; design intent (#2131, #2143) | No signature: procmgr at create for an entry's executable, and the view service for each block it serves, check it against the seal procmgr verified | Its seal line's length and SHA-512, or the root of its hash tree (§ Seals and Sets) | Not applicable |
 | The provisioning statement's index and each file it names, the trust files and the machine set among them; design intent (#2147) | procmgr, through the verified-index handle (§ Scopes) | The store the bootloader hands forward; the root is one of the pins image policy admits | machine-configuration, its install path |
@@ -327,12 +330,12 @@ one name.
 
 **Role bits.** Every 32-bit set of roles in the system has one numbering: a record's `roles`, and
 the `usage` of a certificate (§ Certificate Format) and of an anchor (§ Trust Store). Bit `n` is
-role `n` of the table below, for bits 1 to 9, and, design intent (#2126), for bits 10 to 13. Bit 31
-is `CERTIFY`, the right to issue certificates, valid in a `usage` alone and refused in a record's
-`roles`. Bit 0 and bits 10 to 30 (design intent: bits 14 to 30) are no role: a set with any of
-them set is refused wherever it appears, until a role is defined for the bit. A record's `roles`
-has at least one role, and a set that holds kernel, init or enrolment holds no other role; design
-intent (#2128), nor does a set that holds app, whose name is an identifier.
+role `n` of the table below, for bits 1 to 13. Bit 31 is `CERTIFY`, the right to issue
+certificates, valid in a `usage` alone and refused in a record's `roles`. Bit 0 and bits 14 to 30
+are no role: a set with any of them set is refused wherever it appears, until a role is defined for
+the bit. A record's `roles` has at least one role, and a set that holds kernel, init or enrolment
+holds no other role; design intent (#2128), nor does a set that holds app, whose name is an
+identifier.
 
 | Role `n` | Name | Objects |
 |---|---|---|
@@ -345,14 +348,14 @@ intent (#2128), nor does a set that holds app, whose name is an identifier.
 | 7 | data | A data file procmgr verifies for its reader (§ Verifier Discipline) |
 | 8 | configuration | A policy-bearing configuration file, or a configuration directory's index, procmgr verifies for its consumer, or the bootloader as a bundle entry under `/system/config/` but a platform table (§ Configuration) |
 | 9 | enrolment | A trust request the bootloader applies to the enrolled trust store with no one present (§ Trust Store) |
-| 10 | app | Design intent (#2126, #2128): an app's seal (§ Seals and Sets) |
-| 11 | machine-configuration | Design intent (#2126, #2147): a file of a machine's provisioning statement, and its index (§ Scopes) |
-| 12 | owner-trust | Design intent (#2126, #2172): an owner's trust file, the index of its trust directory, and its set (§ Scopes) |
-| 13 | boot-configuration | Design intent (#2126, #1416): the bundle's boot policy and its index as the machine's local signer signs them, and the per-machine storage statement (§ Configuration) |
+| 10 | app | The one role a certificate with a prefix holds (§ Certificate Format); design intent (#2128): an app's seal (§ Seals and Sets) |
+| 11 | machine-configuration | Design intent (#2147): a file of a machine's provisioning statement, and its index (§ Scopes) |
+| 12 | owner-trust | Design intent (#2172): an owner's trust file, the index of its trust directory, and its set (§ Scopes) |
+| 13 | boot-configuration | The bundle's boot policy and its index (§ Configuration); design intent (#1416): as the machine's local signer signs them, and the per-machine storage statement |
 
 The roles of the project's release line are kernel, init, boot module, service, driver, program,
-data, configuration and enrolment: the roles the security floor binds. Design intent (#2126): the
-floor binds no other role (§ Rollback Floor).
+data, configuration and enrolment: the roles the security floor binds, and it binds no other role
+(§ Rollback Floor).
 
 A role is a permission the signer grants, not a place: an installed service the bootstrap needs
 carries service and boot module, and the bundle's copy of it is the same bytes.
@@ -531,9 +534,9 @@ A version-2 certificate reads as one with an empty prefix.
 group lies under a non-empty prefix when it equals the prefix or begins with the prefix followed by
 `.`, so a prefix matches only at a component boundary. A certificate's prefix lies under its
 issuer's when its issuer is a certified key with a non-empty prefix; an anchor carries no prefix. A
-certificate whose usage holds any role but app carries an empty prefix (#2126), so a prefix is never
-read as a limit on a role it does not constrain; until #2126 defines the app role, every non-empty
-prefix is refused at verification.
+certificate whose usage holds any role but app carries an empty prefix, so a prefix is never read
+as a limit on a role it does not constrain: a record whose chain holds a certificate with a
+non-empty prefix and a role but app in its usage is refused at verification (`Failed(Prefix)`).
 
 **Chains.** A chain is at most three keys deep: a root, at most one intermediate, and the signing
 key. The intermediate's certificate, issued by the root, has `CERTIFY` set; the signing key's,
@@ -592,9 +595,9 @@ version 2, which a build before the lock wrote, xtask reads as version 3 with th
 **`MACHINE_LOCAL`.** The flag marks the root of the machine's local signer (§ Configuration, Local
 signer, design intent). An anchor never carries it with `LOCAL`; at most one anchor across the
 built-in and the enrolled store carries it, and a store or a merge holding two is refused; and the
-console prompt shows it. Design intent, not yet implemented (#2126): its usage lies within
-machine-configuration, owner-trust, boot-configuration and `CERTIFY`, and a store holding one with
-another usage is refused.
+console prompt shows it. Its usage lies within machine-configuration, owner-trust,
+boot-configuration and `CERTIFY` (`objsig::RoleSet::MACHINE_LOCAL`), and a store, a merge or a
+trust request holding one with another role in its usage is refused.
 
 **Where it lives.** A boot runs on two stores, merged. The built-in store is built into the
 bootloader, which firmware Secure Boot covers on a platform that enables it; a deployer replaces or
@@ -874,14 +877,14 @@ store to the running system, on riscv64 and on x86_64's OVMF built without SMM, 
 system writes the store's flash directly and can lower or delete the floor for the boots after it
 (§ Trust Store, The effective lock).
 
-**Release-line roles.** Design intent, not yet implemented (#2126). The floor binds a record whose
-`roles` holds a role of the project's release line (kernel, init, boot module, service, driver,
-program, data, configuration, enrolment), whatever else it holds, and no other record: app,
+**Release-line roles.** The floor binds a record whose `roles` holds a role of the project's
+release line (kernel, init, boot module, service, driver, program, data, configuration, enrolment;
+`objsig::RoleSet::RELEASE_LINE`), whatever else it holds, and no other record: app,
 machine-configuration, owner-trust and boot-configuration are bound by the freshness of their own
-kind, an app's by its set's `sequence` (§ Seals and Sets), a provisioning statement's by its
-index's `sequence` (§ Scopes), and a boot configuration the local signer signs by its counter
-([#1416](https://github.com/kottlerg/seraph/issues/1416)). The certificate ranges of a key's chain
-still bound every record it signs.
+kind, design intent: an app's by its set's `sequence` (§ Seals and Sets, #2128), a provisioning
+statement's by its index's `sequence` (§ Scopes, #2156), and a boot configuration the local signer
+signs by its counter ([#1416](https://github.com/kottlerg/seraph/issues/1416)). The certificate
+ranges of a key's chain still bound every record it signs.
 
 The floor rises only when a release raises its store's floor (§ Signing), a deliberate revocation,
 and not on every release; the release that brings the enrolled store's version 2 is one, at
@@ -939,13 +942,12 @@ returns the body, with the attributes and the anchor of the record that passed, 
    - no key id of the chain is revoked: the anchor's, the intermediate's or the signing key's;
    - every role of `roles` is in the usage of the anchor and of every certificate of the chain,
      and `roles` holds a role of the caller's set;
-   - each certificate's prefix lies under its issuer's, and, until #2126 defines the app role, every
-     prefix is empty; design intent (#2126): a certificate whose usage holds a role but app carries
-     none;
+   - each certificate's prefix lies under its issuer's, and a certificate whose usage holds a role
+     but app carries none;
    - `name` and `arch` equal the caller's;
    - `body_len` and `body_hash` equal the body's length and hash;
-   - `security_version` is at least the store's floor (design intent, #2126: when `roles` holds a
-     release-line role, § Rollback Floor) and inside the range of every certificate of the chain;
+   - `security_version` is at least the store's floor when `roles` holds a release-line role
+     (§ Rollback Floor), and inside the range of every certificate of the chain;
    - `signature` verifies under the signing key as a composite signature, both halves
      (§ Composite Signature).
 5. **Refusal.** When no record passes, the object is refused. The refusal says whether any record
@@ -974,14 +976,19 @@ it does.
 
 The bootloader and procmgr follow it. procmgr follows it for a file it verifies at its reader's
 request too (`procmgr_labels::READ_VERIFIED`): before it reads any byte, it refuses a file past its
-role's bound (`procmgr_labels::READ_VERIFIED_MAX`, 32 KiB, for a data or configuration file;
+role's bound (`procmgr_labels::READ_VERIFIED_MAX`, 64 KiB, for a file of any role but driver;
 `READ_VERIFIED_IMAGE_MAX`, 16 MiB, for a driver image), and a driver image a reader whose signature
 policy loads no driver asks for. It copies the file once into one run of frames it requests on the
-reader's account and maps in its own address space alone, verifies that copy in the role the reader
-names, data, configuration or driver, and under the name the reader gives, and gives the reader the
-run through a capability that maps it read-only, keeping none of its own, so the reader parses only
-the verified body, in bytes no process but memmgr can write
+reader's account and maps in its own address space alone, verifies that copy in the one role the
+reader names (data, configuration, driver, machine-configuration, owner-trust or
+boot-configuration) and under the name the reader gives, and gives the reader the run through a
+capability that maps it read-only, keeping none of its own, with the pin of the root that verified
+it, so the reader parses only the verified body, in bytes no process but memmgr can write
 ([procmgr IPC Interface](../services/procmgr/docs/ipc-interface.md) § Label 31: `READ_VERIFIED`).
+No reader names the app role: an app's seal is verified when procmgr creates from the app, against
+the roots its creator's process tree admits (§ Scopes, design intent, #2131, #2147), which a
+reader's request does not carry, so procmgr refuses a request in the app role before it reads the
+file.
 A driver image read this way is never code to its reader; only a create runs it, verified again:
 devmgr reads the driver's declaration from the verified body and creates the driver from the same
 run, which procmgr copies and verifies as it does every image it creates, so the bytes devmgr bound
@@ -1260,13 +1267,14 @@ written out; the bootloader refuses a bundle without it (`BootError::InvalidBund
 whose signed index omits it fails too, and a bundle that lacks an entry its index names (§ Which
 Stage Verifies What); xtask refuses to pack a bundle without it, or with a policy `boot-policy`
 refuses; and a consumer handed no policy, or one that does not parse, applies every requirement.
-Design intent (#2126): the bootloader accepts the bundle's boot policy and its index signed in
-boot-configuration as well as configuration, so a machine's local signer can sign the bundle index
-of its own bundle (Local signer, below); it signs a boot policy only when it equals the image's, so
-no key of the machine changes a key of the policy. The lock is no key of the policy (§ Trust Store,
-The effective lock). An older validly signed policy still verifies, as an older signed configuration
-file does (§ Threat Model, Configuration removal, addition or mixing); a policy whose freshness a
-TPM counter attests is [#1416](https://github.com/kottlerg/seraph/issues/1416).
+The bootloader accepts the bundle's boot policy and its index signed in boot-configuration as well
+as configuration (`objsig::RoleSet::BOOT_POLICY`), so a machine's local signer can sign the bundle
+index of its own bundle (Local signer, below, design intent); it signs a boot policy only when it
+equals the image's, so no key of the machine changes a key of the policy. The lock is no key of the
+policy (§ Trust Store, The effective lock). An older validly signed policy still verifies, as an
+older signed configuration file does (§ Threat Model, Configuration removal, addition or mixing); a
+policy whose freshness a TPM counter attests is
+[#1416](https://github.com/kottlerg/seraph/issues/1416).
 
 **Directory index.** A per-file signature does not show that a file was removed: a consumer that
 lists a directory starts a system without the recipe an attacker deleted, and one that binds the
@@ -1317,12 +1325,12 @@ trusted for configuration alone, which signs configuration and no image. A recor
 whose usage lacks the configuration role is refused for configuration (`Failed(KeyUsage)`), as a
 record of a configuration-only key is for any image.
 
-Design intent (#2126): a reader that requires configuration (the recipes, the class files, and
+A reader that requires configuration (the recipes and the class files, and, design intent (#2135),
 image policy, profiles and grants) refuses boot-configuration and machine-configuration, and each
 reader of a machine role names its role and refuses another, so a machine's configuration key signs
-neither image policy nor a recipe. `READ_VERIFIED`'s role word names the role its reader requires,
-and its reply carries the pin of the root that verified the file, which a reader that admits roots
-by pin compares with its own; `READ_VERIFIED` takes no expected roots.
+neither image policy nor a recipe: `READ_VERIFIED`'s role word names the one role its reader
+requires. Its reply carries the pin of the root that verified the file, which a reader that admits
+roots by pin compares with its own; `READ_VERIFIED` takes no expected roots.
 
 **Local signer.** Design intent, not yet implemented
 ([#1416](https://github.com/kottlerg/seraph/issues/1416)). Some configuration is per system, and
@@ -1349,15 +1357,15 @@ Implemented in xtask; the options are in
 [xtask/README.md](../xtask/README.md#signing) § Signing.
 
 **Keys.** Every builder generates a local root and a signing key on its first build, in a per-user
-directory outside the work tree (`seraph/signing/ed25519-ml-dsa-65-roles-1-9` in the user's data
+directory outside the work tree (`seraph/signing/ed25519-ml-dsa-65-roles-1-13` in the user's data
 directory, or the directory `SERAPH_SIGNING_DIR` names); the root certifies the signing key for
 every role, and the store lists the root with `LOCAL`, trusted for every role. The root's secret key
 certifies the signing key once and is never written: the directory holds the signing key's secret,
 its two seeds (§ Composite Signature), readable by its owner alone, its certificate, and the store
 of the anchors it contributes. The default directory's last component names the signature algorithm
-and the roles, 1 to 9, the key is certified for, so an identity of the earlier Ed25519 format, or
-one certified before the configuration or the enrolment role existed, in the directory it used, is
-never loaded;
+and the roles, 1 to 13, the key is certified for, so an identity of the earlier Ed25519 format, or
+one certified before the configuration, the enrolment or the machine roles existed, in the
+directory it used, is never loaded;
 xtask refuses a directory `SERAPH_SIGNING_DIR` names that holds one of another format, saying that
 its format is the reason, a signing key the build's trust store does not trust for every role,
 naming the roles it lacks, and an identity without a certificate whose key is an anchor of that

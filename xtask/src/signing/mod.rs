@@ -55,7 +55,7 @@ pub use store::StoreMode;
 pub const SECURITY_VERSION: u32 = 2;
 
 /// The directory of the signing identity; by default
-/// `seraph/signing/ed25519-ml-dsa-65-roles-1-9` in the user's data directory
+/// `seraph/signing/ed25519-ml-dsa-65-roles-1-13` in the user's data directory
 /// ([`default_dir`]).
 pub const ENV_SIGNING_DIR: &str = "SERAPH_SIGNING_DIR";
 
@@ -73,8 +73,8 @@ pub const ENV_TRUST_STORE_MODE: &str = "SERAPH_TRUST_STORE_MODE";
 
 /// The last component of the default identity directory: the signature
 /// algorithm of the identity it holds, and the roles its key is certified for
-/// (1 to 9, [`Role::ALL`]).
-const IDENTITY_DIR: &str = "ed25519-ml-dsa-65-roles-1-9";
+/// (1 to 13, [`Role::ALL`]).
+const IDENTITY_DIR: &str = "ed25519-ml-dsa-65-roles-1-13";
 
 /// The first four bytes of an ELF image.
 const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
@@ -397,6 +397,30 @@ impl Signer
         store::with_lock(&self.store, lock)
     }
 
+    /// The pin (`objsig::enrol::pin`) of the anchor this signer's records
+    /// chain to under the build's trust store: the root procmgr's verified
+    /// read reports for each object the build signs.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::sign`], for a probe signed in the data role.
+    pub fn root_pin(&self) -> Result<objsig::enrol::Pin>
+    {
+        const PROBE: &str = "/data/root-pin-probe";
+        let roles = RoleSet::of(&[Role::Data]);
+        let probe = self.sign(b"root pin probe", roles, PROBE)?;
+        let store = TrustStore::parse(&self.store)
+            .map_err(|e| err!("the build's trust store does not parse ({e:?})"))?;
+        let expect = Expectation {
+            roles,
+            name: PROBE.as_bytes(),
+            arch: self.arch,
+        };
+        let verified = objsig::verify(&probe, &store, &expect)
+            .map_err(|refusal| err!("the root pin's probe does not verify ({refusal:?})"))?;
+        Ok(objsig::enrol::pin(verified.anchor.key))
+    }
+
     /// `object` signed with the role set `roles` under `name`: its body, the
     /// object less any trailer it carries, followed by a trailer of one
     /// record of the signing key. The result is verified under the build's
@@ -435,6 +459,41 @@ impl Signer
         security_version: u32,
     ) -> Result<Vec<u8>>
     {
+        self.sign_under(&self.store, object, roles, name, security_version)
+    }
+
+    /// [`Self::sign_at`] at a `security_version` below the build's floor:
+    /// the object is verified under the build's store with its floor lowered
+    /// to that version, as an older build's was. A loader of a role the floor
+    /// binds (`objsig::RoleSet::binds_floor`) refuses it
+    /// (`RecordFailure::SecurityFloor`).
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::sign_at`] but the floor's.
+    pub fn sign_below_floor(
+        &self,
+        object: &[u8],
+        roles: RoleSet,
+        name: &str,
+        security_version: u32,
+    ) -> Result<Vec<u8>>
+    {
+        let store = self.store_with_floor(security_version)?;
+        self.sign_under(&store, object, roles, name, security_version)
+    }
+
+    /// [`Self::sign_at`], the result verified under the encoded trust store
+    /// `store`.
+    fn sign_under(
+        &self,
+        store: &[u8],
+        object: &[u8],
+        roles: RoleSet,
+        name: &str,
+        security_version: u32,
+    ) -> Result<Vec<u8>>
+    {
         if !objsig::name_is_canonical(name.as_bytes())
         {
             bail!(
@@ -455,15 +514,15 @@ impl Signer
                 .map_or(&[][..], |certificate| &certificate[..]),
             &|signed| self.identity.sign(signed),
         )?;
-        self.check(&out, roles, name)?;
+        self.check(store, &out, roles, name)?;
         Ok(out)
     }
 
     /// Verify the signed `object` as the loader of each of `roles` will,
-    /// under the name `name`.
-    fn check(&self, object: &[u8], roles: RoleSet, name: &str) -> Result<()>
+    /// under the name `name` and the encoded trust store `store`.
+    fn check(&self, store: &[u8], object: &[u8], roles: RoleSet, name: &str) -> Result<()>
     {
-        let store = TrustStore::parse(&self.store)
+        let store = TrustStore::parse(store)
             .map_err(|e| err!("the build's trust store does not parse ({e:?})"))?;
         for role in Role::ALL.into_iter().filter(|&role| roles.contains(role))
         {
@@ -849,6 +908,7 @@ pub fn sign_sysroot(
     }
     let image = crate::disk::image_of(&ctx.sysroot, harness)?;
     index_driver_trees(ctx, signer, image, &mut done, &mut count)?;
+    crate::sysroot::write_svctest_root_pin(ctx, signer)?;
     for tree in DATA_TREES
     {
         for relative in tree_files(&ctx.sysroot, Path::new(tree), Files::All)?
@@ -1571,13 +1631,73 @@ mod tests
             &signer,
             &large,
             "/system/services/drivers/index",
-            &entries(400),
+            &entries(600),
         )
         .unwrap_err()
         .to_string();
         assert!(refused.contains("READ_VERIFIED_MAX"), "{refused}");
         assert!(refused.contains("large"), "{refused}");
         assert!(!large.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // Defect caught: the pin a build writes for svctest naming the signing
+    // key rather than the root its certificate chains to, so the boot's
+    // comparison against procmgr's reported pin fails, or passes on a reply
+    // that names the leaf.
+    #[test]
+    fn the_root_pin_names_the_anchor_the_signing_key_chains_to()
+    {
+        let root = scratch("root-pin");
+        let signer = signer(&root.join("keys"), Arch::Riscv64);
+        let store = TrustStore::parse(signer.identity.store()).unwrap();
+        let mut anchors = store.anchors();
+        let anchor = anchors.next().unwrap();
+        assert!(anchors.next().is_none());
+        let pin = signer.root_pin().unwrap();
+        assert_eq!(pin, objsig::enrol::pin(anchor.key));
+        assert!(signer.identity.certificate().is_some());
+        assert_ne!(pin, objsig::enrol::pin(signer.identity.public_key()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // Defect caught: a signer that cannot make the object an older build
+    // made, so the signing case's floor boot has no service below the floor;
+    // or a build's own sign taking a version below the floor in a role the
+    // floor binds, or refusing one in a role it does not bind.
+    #[test]
+    fn signs_below_the_floor_only_when_asked_or_where_it_does_not_bind()
+    {
+        let root = scratch("below-floor");
+        let signer = signer(&root.join("keys"), Arch::Riscv64);
+        let service = RoleSet::of(&[Role::Service]);
+        let name = "/system/services/x";
+        signer
+            .sign_at(b"\x7fELF image", service, name, 1)
+            .unwrap_err();
+        let older = signer
+            .sign_below_floor(b"\x7fELF image", service, name, 1)
+            .unwrap();
+        let store = TrustStore::parse(signer.store()).unwrap();
+        let expect = Expectation {
+            roles: service,
+            name: name.as_bytes(),
+            arch: signer.arch,
+        };
+        assert_eq!(
+            objsig::verify(&older, &store, &expect).err(),
+            Some(objsig::verify::Refusal::Failed(
+                objsig::verify::RecordFailure::SecurityFloor
+            ))
+        );
+        signer
+            .sign_at(
+                b"policy",
+                RoleSet::of(&[Role::BootConfiguration]),
+                "/system/config/boot/policy.conf",
+                1,
+            )
+            .unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2498,7 +2618,7 @@ mod tests
         let home = config_of(&[("HOME", "/home/u"), ("SERAPH_TRUST_STORE", "/s")]).unwrap();
         assert_eq!(
             home.dir,
-            Path::new("/home/u/.local/share/seraph/signing/ed25519-ml-dsa-65-roles-1-9")
+            Path::new("/home/u/.local/share/seraph/signing/ed25519-ml-dsa-65-roles-1-13")
         );
         assert_eq!(
             home.deployer_store,
@@ -2507,7 +2627,7 @@ mod tests
         let xdg = config_of(&[("HOME", "/home/u"), ("XDG_DATA_HOME", "/x")]).unwrap();
         assert_eq!(
             xdg.dir,
-            Path::new("/x/seraph/signing/ed25519-ml-dsa-65-roles-1-9")
+            Path::new("/x/seraph/signing/ed25519-ml-dsa-65-roles-1-13")
         );
         let named = config_of(&[("HOME", "/home/u"), ("SERAPH_SIGNING_DIR", "/k")]).unwrap();
         assert_eq!(named.dir, Path::new("/k"));

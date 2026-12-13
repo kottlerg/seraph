@@ -371,7 +371,8 @@ impl<'a> TrustStore<'a>
     ///
     /// `Store` when there is no anchor, a label breaks the rule of
     /// [`AnchorSpec::label`], an anchor is both `LOCAL` and
-    /// `MACHINE_LOCAL`, two are `MACHINE_LOCAL`, or the anchors or the
+    /// `MACHINE_LOCAL`, a `MACHINE_LOCAL` one has a usage role outside
+    /// `RoleSet::MACHINE_LOCAL`, two are `MACHINE_LOCAL`, or the anchors or the
     /// revoked key ids are not sorted strictly ascending by key id; the
     /// errors of [`Self::encoded_len`]; `BufferTooSmall` when `out` is
     /// shorter than the encoding.
@@ -487,14 +488,16 @@ pub(crate) fn one_machine_local(seen: bool, marked: bool) -> Result<bool, StoreE
 }
 
 /// Whether `anchors` may be encoded: each label 1 to [`LABEL_LEN`] bytes with
-/// no NUL, no anchor both `LOCAL` and `MACHINE_LOCAL`, and at most one
+/// no NUL, no anchor both `LOCAL` and `MACHINE_LOCAL`, every `MACHINE_LOCAL`
+/// one's usage within `RoleSet::MACHINE_LOCAL`, and at most one
 /// `MACHINE_LOCAL`.
 pub(crate) fn anchors_are_valid(anchors: &[AnchorSpec<'_>]) -> bool
 {
-    anchors
-        .iter()
-        .all(|anchor| label_is_valid(anchor.label) && !(anchor.local && anchor.machine_local))
-        && anchors.iter().filter(|anchor| anchor.machine_local).count() <= 1
+    anchors.iter().all(|anchor| {
+        label_is_valid(anchor.label)
+            && !(anchor.local && anchor.machine_local)
+            && (!anchor.machine_local || anchor.usage.fits_machine_local())
+    }) && anchors.iter().filter(|anchor| anchor.machine_local).count() <= 1
 }
 
 /// `id`, when it follows `previous`, the key id of the anchor before it, in
@@ -625,7 +628,8 @@ pub(crate) type AnchorFields<'a> = (Usage, bool, bool, &'a str);
 /// # Errors
 ///
 /// `AnchorUsage`, `AnchorFlags` (a bit other than the two flags', or
-/// both), then `Label`.
+/// both), `MachineLocalUsage` (`MACHINE_LOCAL` with a usage role outside
+/// `RoleSet::MACHINE_LOCAL`), then `Label`.
 pub(crate) fn anchor_checks(
     usage: u32,
     flags: u32,
@@ -636,6 +640,10 @@ pub(crate) fn anchor_checks(
     if flags & !(FLAG_LOCAL | FLAG_MACHINE_LOCAL) != 0 || flags == FLAG_LOCAL | FLAG_MACHINE_LOCAL
     {
         return Err(StoreError::AnchorFlags);
+    }
+    if flags & FLAG_MACHINE_LOCAL != 0 && !usage.fits_machine_local()
+    {
+        return Err(StoreError::MachineLocalUsage);
     }
     let end = label
         .iter()
@@ -668,6 +676,12 @@ mod tests
 
     const ROOT: Usage = Usage {
         roles: RoleSet::ALL,
+        certify: true,
+    };
+
+    /// The widest usage of an anchor marked `MACHINE_LOCAL`.
+    const MACHINE_ROOT: Usage = Usage {
+        roles: RoleSet::MACHINE_LOCAL,
         certify: true,
     };
 
@@ -755,13 +769,14 @@ mod tests
         assert_eq!(&bytes[14..18], &0x0a0b_0c0du32.to_le_bytes());
         assert_eq!(&bytes[18..21], &[1, 1, 0]);
         assert_eq!(&bytes[21..2005], &specs[0].key[..]);
-        assert_eq!(&bytes[2005..2009], &(0x3feu32 | (1 << 31)).to_le_bytes());
+        assert_eq!(&bytes[2005..2009], &(0x3ffeu32 | (1 << 31)).to_le_bytes());
         assert_eq!(&bytes[2009..2013], &1u32.to_le_bytes());
         assert_eq!(&bytes[2013..2023], b"local root");
         assert_eq!(&bytes[2023..2045], &[0u8; 22]);
         assert_eq!(&bytes[2045..2061], &revoked()[0]);
         assert_eq!(&bytes[2061..2077], &revoked()[1]);
         let machine = AnchorSpec {
+            usage: MACHINE_ROOT,
             local: false,
             machine_local: true,
             ..specs[0]
@@ -857,6 +872,58 @@ mod tests
         assert_eq!(store.anchors().count(), 1);
     }
 
+    // Defect caught: an anchor marked MACHINE_LOCAL taken with a usage role
+    // outside the machine-local set, so a machine's local signer could sign
+    // services or the image's configuration; or a second MACHINE_LOCAL anchor
+    // taken.
+    #[test]
+    fn refuses_a_machine_local_anchor_beyond_its_roles_or_a_second()
+    {
+        let good = encode(5, &specs(), &revoked());
+        let refuse = |edit: &dyn Fn(&mut Vec<u8>), error| {
+            let mut bytes = good.clone();
+            edit(&mut bytes);
+            assert_eq!(TrustStore::parse(&bytes), Err(error));
+        };
+        let anchor = |index: usize, offset: usize| 21 + ANCHOR_LEN * index + offset;
+        let usage = PUBLIC_KEY_LEN;
+        let flags = usage + 4;
+        // MACHINE_LOCAL on an anchor whose usage holds a role outside the
+        // machine-local set (anchor 1 holds program alone; anchor 2 every
+        // role), and on one whose usage holds them alone but beside another
+        // role's bit.
+        let machine = MACHINE_ROOT.to_bits().to_le_bytes();
+        let mark = |b: &mut Vec<u8>, index: usize| {
+            b[anchor(index, flags)] = 2;
+            b[anchor(index, usage)..anchor(index, flags)].copy_from_slice(&machine);
+        };
+        refuse(&|b| b[anchor(1, flags)] = 2, StoreError::MachineLocalUsage);
+        refuse(&|b| b[anchor(2, flags)] = 2, StoreError::MachineLocalUsage);
+        refuse(
+            &|b| {
+                mark(b, 2);
+                b[anchor(2, usage)] |= 1 << Role::Service as u8;
+            },
+            StoreError::MachineLocalUsage,
+        );
+        // Two anchors MACHINE_LOCAL; one alone is taken.
+        refuse(
+            &|b| {
+                mark(b, 1);
+                mark(b, 2);
+            },
+            StoreError::MachineLocal,
+        );
+        let mut one = good.clone();
+        mark(&mut one, 2);
+        assert!(
+            TrustStore::parse(&one)
+                .unwrap()
+                .anchors()
+                .any(|a| a.machine_local)
+        );
+    }
+
     #[test]
     fn refuses_each_malformed_field()
     {
@@ -892,8 +959,11 @@ mod tests
         refuse(&|b| b[20] = 0xff, StoreError::Lock);
         refuse(&|b| b[10] = 0, StoreError::NoAnchor);
         refuse(&|b| b[anchor(1, usage)] |= 1, StoreError::AnchorUsage);
-        // Bit 10, which no role has yet.
-        refuse(&|b| b[anchor(1, usage + 1)] |= 4, StoreError::AnchorUsage);
+        // Bit 14, which no role has yet.
+        refuse(
+            &|b| b[anchor(1, usage + 1)] |= 0x40,
+            StoreError::AnchorUsage,
+        );
         refuse(
             &|b| b[anchor(1, usage + 3)] |= 0x40,
             StoreError::AnchorUsage,
@@ -901,22 +971,6 @@ mod tests
         refuse(&|b| b[anchor(1, flags)] |= 4, StoreError::AnchorFlags);
         // LOCAL and MACHINE_LOCAL on one anchor.
         refuse(&|b| b[anchor(0, flags)] |= 2, StoreError::AnchorFlags);
-        // Two anchors MACHINE_LOCAL; one alone is taken.
-        refuse(
-            &|b| {
-                b[anchor(1, flags)] = 2;
-                b[anchor(2, flags)] = 2;
-            },
-            StoreError::MachineLocal,
-        );
-        let mut one = good.clone();
-        one[anchor(2, flags)] = 2;
-        assert!(
-            TrustStore::parse(&one)
-                .unwrap()
-                .anchors()
-                .any(|a| a.machine_local)
-        );
         refuse(
             &|b| b[anchor(1, flags + 3)] |= 0x80,
             StoreError::AnchorFlags,
@@ -983,10 +1037,12 @@ mod tests
         refuse(
             &[
                 AnchorSpec {
+                    usage: MACHINE_ROOT,
                     machine_local: true,
                     ..specs[1]
                 },
                 AnchorSpec {
+                    usage: MACHINE_ROOT,
                     machine_local: true,
                     ..specs[2]
                 },
@@ -994,6 +1050,20 @@ mod tests
             &[],
             EncodeError::Store,
         );
+        // A MACHINE_LOCAL anchor whose usage holds a role outside the
+        // machine-local set.
+        for usage in [specs[1].usage, specs[2].usage]
+        {
+            refuse(
+                &[AnchorSpec {
+                    usage,
+                    machine_local: true,
+                    ..specs[1]
+                }],
+                &[],
+                EncodeError::Store,
+            );
+        }
         refuse(&[specs[1], specs[0]], &[], EncodeError::Store);
         refuse(&[specs[0], specs[0]], &[], EncodeError::Store);
         let mut descending = revoked();

@@ -131,8 +131,8 @@ endowment svcmgr publishes the well-known names it owns (`rootfs.root`,
 `vfsd.mount`, `vfsd.deny`, `vfsd.swap`, `memmgr.swap`, `logd.query`,
 `logd.follow`, `logd.control`, `logd.flush`) into its own registry,
 configures devmgr's device classes and publishes each as `devmgr.class.<stem>` (the class file's
-name without `.class`), and installs devmgr's `/services/drivers/` cap via `SET_DRIVERS_DIR`,
-with the cap of `/config/devmgr/platform/` as its optional second cap when the walk to it
+name without `.class`), and installs devmgr's `/system/services/drivers/` cap via `SET_DRIVERS_DIR`,
+with the cap of `/system/config/devmgr/platform/` as its optional second cap when the walk to it
 succeeds, before entering the event loop. Both read through vfsd and call devmgr, and are skipped
 when either is dead ([restart-protocol.md § Death detection](restart-protocol.md#death-detection)).
 
@@ -165,7 +165,7 @@ honoured call svcmgr replies `SUCCESS` immediately (so init can proceed
 to teardown), then runs
 [`definitions::reconcile::reconcile_and_launch`](../src/definitions/reconcile.rs):
 
-1. Read the signed `index` of `/config/svcmgr/services/` and each `.svc` it names through
+1. Read the signed `index` of `/system/config/svcmgr/services/` and each `.svc` it names through
    procmgr's `READ_VERIFIED` in the configuration role, and parse each verified body into a
    [`Definition`](../src/definitions/mod.rs).
 2. Reconcile against the pending-registration table (the substrate triples
@@ -247,8 +247,9 @@ it ([service-definitions.md § `seed`](service-definitions.md#seed)). A seed is 
 (`sessiond.operator`, `crashd.core`), which are `SEND|GRANT`: `BIND_DRIVERS` moves a directory cap
 and the kernel requires `GRANT` for that, the swap labels move caps to memmgr, `LOG_SUBSCRIBE` moves
 a signal to logd, and a `:grant` name's seeds move caps to its provider. The public
-names are `svcmgr`, `pwrmgr.deny`, `acpid.deny`, `timed`, and any name published through
-[`PUBLISH_ENDPOINT`](#label-3-publish_endpoint).
+names are `svcmgr`, `timed`, any name published through
+[`PUBLISH_ENDPOINT`](#label-3-publish_endpoint), and, in a test image only, `pwrmgr.deny` and
+`acpid.deny`.
 
 **Request:**
 

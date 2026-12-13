@@ -1,0 +1,37 @@
+# /system/tests/usertest — programs-surface test orchestrator.
+#
+# One-shot: exits cleanly on completion; svcmgr never restarts it. The
+# orchestrator compares /system/tests/programs/ with TESTERS, the testers the image
+# holds, failing for each one named and absent or present and unnamed; spawns
+# each named one present, sequentially, killing one still running after
+# TESTER_BOUND_MS; then powers off via the pwrmgr.shutdown seed. A new tester
+# is added to TESTERS. The bound detects a hung tester and does not judge a
+# tester's speed: 20 s is 13.7 times the slowest tester's worst CI pass (shell,
+# 1.46 s on riscv64 debug); with the 5 s drain after a kill, all three testers
+# hung hold a boot 75 s, below the 100 s added bound the CI cells' budgets are
+# derived with, so a change that takes it past that re-derives them
+# (programs/usertest/README.md § Testers).
+#
+# The later seed is an authority a tester takes: TESTER_SEEDS names, per
+# tester, the seed slots usertest hands it as its bootstrap caps (slot 0,
+# pwrmgr.shutdown, is usertest's own). The hello tester takes pwrmgr.deny to
+# check the delivery; the log tester takes logd.query and logd.control, which
+# it hands /programs/log. See docs/testing.md § Per-program tester protocol.
+#
+# Recipe lives under /system/config/svcmgr/tests/, which svcmgr does NOT scan.
+# To enable in a boot, after `cargo xtask build` copy this file, with
+# pwrmgr's and acpid's test recipes (tests/pwrmgr.svc, tests/acpid.svc),
+# which publish the pwrmgr.deny the hello tester takes, into
+# sysroot/system/config/svcmgr/services/, remove terminal.svc there, run
+# `cargo xtask mkdisk --repack-only`, then `cargo xtask run --crash-reports
+# none`. docs/testing.md § Gating gives the staging.
+binary    = /system/tests/usertest
+priority  = 10
+sched_max = 10
+argv      = usertest
+restart   = never
+critical  = no
+namespace = universal
+cwd       = /data
+env       = TESTERS=hello;shell;log TESTER_BOUND_MS=20000 TESTER_SEEDS=hello:1;log:2,3
+seed      = pwrmgr.shutdown pwrmgr.deny logd.query logd.control

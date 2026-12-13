@@ -340,7 +340,7 @@ impl TextChild
             .name("memory_object_text_server".into())
             .spawn(move || serve_handle(ep, copy))
             .expect("memory_object_text: server thread spawn failed");
-        let mut child = std::process::Command::new("/tests/svctest")
+        let mut child = std::process::Command::new("/system/tests/svctest")
             .arg(TEXT_CHILD_ROLE)
             .namespace_cap(root)
             .stdin(Stdio::piped())

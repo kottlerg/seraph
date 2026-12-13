@@ -11,7 +11,7 @@
 //! to a running external child: any command after an external one would be
 //! consumed by that child's stdin. Each invocation therefore puts its external
 //! command last, before EOF — (A) the built-ins plus `/programs/hello`, and
-//! (B) `/tests/fixtures/programs/stdiotest`, a command given as a path, fed one
+//! (B) `/system/tests/fixtures/programs/stdiotest`, a command given as a path, fed one
 //! line to prove stdin forwarding. (C) runs no program: a missing path, a
 //! missing bare name and a file that is no program each fail with an error
 //! line, and the shell reads on.
@@ -183,7 +183,7 @@ fn main()
     // Invocation B: an external child that reads stdin, last, to prove the
     // shell forwards stdin to it, named by its path, which proves a command
     // given as a path runs. stdiotest uppercases the line it reads.
-    let script_b = "/tests/fixtures/programs/stdiotest\nhello-stdio\n";
+    let script_b = "/system/tests/fixtures/programs/stdiotest\nhello-stdio\n";
     let (out_b, _, ok_b) = run_shell(script_b);
 
     if !out_b.contains("shouted: HELLO-STDIO")
@@ -213,7 +213,7 @@ fn main()
 /// each the shell reads its next command, which the `echo` lines prove.
 fn commands_that_name_no_program()
 {
-    let script_c = "/tests/fixtures/programs/absent\n\
+    let script_c = "/system/tests/fixtures/programs/absent\n\
                     echo after-missing-path\n\
                     absent\n\
                     echo after-missing-name\n\
@@ -238,7 +238,7 @@ fn commands_that_name_no_program()
     }
     for line in [
         "shell: command not found: absent",
-        "shell: command not found: /tests/fixtures/programs/absent",
+        "shell: command not found: /system/tests/fixtures/programs/absent",
     ]
     {
         if !err_c.lines().any(|l| l.trim_end() == line)

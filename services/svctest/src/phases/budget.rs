@@ -57,7 +57,7 @@ const CHILD_MAX_PAGES: u64 = 4096;
 const CHILD_USAGE_QUERY_FAILED: i32 = 2;
 /// Exit code: the child's node holds a max other than [`CHILD_MAX_PAGES`].
 const CHILD_MAX_NOT_TAKEN: i32 = 3;
-/// Exit code: the lookup of `/tests/fixtures/programs/spawn-target` failed.
+/// Exit code: the lookup of `/system/tests/fixtures/programs/spawn-target` failed.
 const CHILD_LOOKUP_FAILED: i32 = 4;
 /// Exit code: the grandchild's create call failed or was refused.
 const CHILD_GRANDCHILD_REFUSED: i32 = 5;
@@ -152,16 +152,28 @@ fn memory_max_phase(_: &Caps)
     );
 }
 
-/// The file cap and size of `/<dir>/<name>`.
-fn file_at(dir: &[u8], name: &[u8]) -> (u64, u64)
+/// The file cap and size of `/<dirs, joined by />/<name>`.
+fn file_at(dirs: &[&[u8]], name: &[u8]) -> (u64, u64)
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let root = std::os::seraph::root_dir_cap();
-    let (dir_cap, _, _) = crate::ipc_util::ns::ns_lookup(root, dir, 0xFFFF, ipc_buf)
-        .expect("ns_lookup of the directory failed");
+    let mut dir_cap = root;
+    for dir in dirs
+    {
+        let (next, _, _) = crate::ipc_util::ns::ns_lookup(dir_cap, dir, 0xFFFF, ipc_buf)
+            .expect("ns_lookup of the directory failed");
+        if dir_cap != root
+        {
+            let _ = syscall::cap_delete(dir_cap);
+        }
+        dir_cap = next;
+    }
     let (file, _, size) = crate::ipc_util::ns::ns_lookup(dir_cap, name, 0xFFFF, ipc_buf)
         .expect("ns_lookup of the file failed");
-    let _ = syscall::cap_delete(dir_cap);
+    if dir_cap != root
+    {
+        let _ = syscall::cap_delete(dir_cap);
+    }
     (file, size)
 }
 
@@ -232,7 +244,7 @@ fn memory_max_word_refused()
         procmgr_errors::INVALID_ARGUMENT,
         "CREATE_FROM_FILE with CREATE_MEMORY_MAX and no max word",
     );
-    let argv_env = ArgvEnvCap::new(b"/tests/fixtures/programs/spawn-target\0", 1, b"", 0)
+    let argv_env = ArgvEnvCap::new(b"/system/tests/fixtures/programs/spawn-target\0", 1, b"", 0)
         .expect("building the argv/env cap failed")
         .expect("a nonempty argv builds a cap");
     let (file, size) = spawn_target_file();
@@ -418,9 +430,9 @@ pub(crate) fn finish(handle: u64, what: &str) -> u64
     reason
 }
 
-/// Create `/tests/svctest <role>` (`what`, for the messages) through a raw `CREATE_FROM_FILE` with `CREATE_MEMORY_MAX` of
-/// `max` pages after the argv/env header, assert the reply carries the max
-/// asked (svctest's node has no max, so memmgr's clamp leaves it), and return
+/// Create `/system/tests/svctest <role>` (`what`, for the messages) through a raw
+/// `CREATE_FROM_FILE` with `CREATE_MEMORY_MAX` of `max` pages after the argv/env header, assert the
+/// reply carries the max asked (svctest's node has no max, so memmgr's clamp leaves it), and return
 /// `(process handle, thread)`.
 pub(crate) fn create_with_max(role: &str, max: u64, what: &str) -> (u64, u64)
 {
@@ -433,7 +445,7 @@ pub(crate) fn create_with_max(role: &str, max: u64, what: &str) -> (u64, u64)
     }
 }
 
-/// Create `/tests/svctest <role>` (`what`, for the messages) through a raw
+/// Create `/system/tests/svctest <role>` (`what`, for the messages) through a raw
 /// `CREATE_FROM_FILE` with the create flags `flags`, and with
 /// `CREATE_MEMORY_MAX` of `max` pages after the argv/env header when `max`
 /// is given, and with `CREATE_CHARGE_NODE` of the node handle `charge` (moved
@@ -471,11 +483,11 @@ pub(crate) fn try_create_role(
     use ipc::procmgr_labels;
     use std::os::seraph::process::ArgvEnvCap;
 
-    let args = format!("/tests/svctest\0{role}\0");
+    let args = format!("/system/tests/svctest\0{role}\0");
     let argv_env = ArgvEnvCap::new(args.as_bytes(), 2, b"", 0)
         .unwrap_or_else(|e| panic!("building the argv/env cap of {what} failed ({e:?})"))
         .expect("a nonempty argv builds a cap");
-    let (file, size) = file_at(b"tests", b"svctest");
+    let (file, size) = file_at(&[&b"system"[..], &b"tests"[..]], b"svctest");
     let max_flag = if max.is_some()
     {
         procmgr_labels::CREATE_MEMORY_MAX
@@ -509,7 +521,7 @@ pub(crate) fn try_create_role(
         startup_info().procmgr_endpoint,
         label,
         &words,
-        "/tests/svctest",
+        "/system/tests/svctest",
         &caps,
     );
     argv_env.settle(reply.as_ref().map_or(0, |r| r.label));
@@ -680,8 +692,8 @@ pub(crate) fn fill_to(max: u64, ask: u64, requests: u32) -> Result<Option<(u64, 
     Err(())
 }
 
-/// Create `/tests/fixtures/programs/spawn-target` under the child with a max above the child's
-/// own, check its node took what the child's node had left (memmgr's clamp,
+/// Create `/system/tests/fixtures/programs/spawn-target` under the child with a max above the
+/// child's own, check its node took what the child's node had left (memmgr's clamp,
 /// which procmgr relays in the create reply), destroy it unstarted, and wait
 /// until its charge has left the child's subtree.
 fn grandchild_clamped()
@@ -695,7 +707,12 @@ fn grandchild_clamped()
             .unwrap_or_else(|_| exit(CHILD_LOOKUP_FAILED))
     };
     let mut programs = std::os::seraph::root_dir_cap();
-    for name in [&b"tests"[..], &b"fixtures"[..], &b"programs"[..]]
+    for name in [
+        &b"system"[..],
+        &b"tests"[..],
+        &b"fixtures"[..],
+        &b"programs"[..],
+    ]
     {
         let next = lookup(programs, name).0;
         if programs != std::os::seraph::root_dir_cap()

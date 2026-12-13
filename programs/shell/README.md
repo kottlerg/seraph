@@ -100,9 +100,9 @@ capabilities of its own.
 ## Testing
 
 Per-program tester at `tester/` (crate `shell-tester`), installed to
-`/tests/programs/shell` and run by the `usertest` orchestrator. It drives the
+`/system/tests/programs/shell` and run by the `usertest` orchestrator. It drives the
 shell over piped stdio across three invocations — built-ins plus an external
-`/programs/hello` spawn; `/tests/fixtures/programs/stdiotest`, a command given as
+`/programs/hello` spawn; `/system/tests/fixtures/programs/stdiotest`, a command given as
 a path, fed one line to prove stdin forwarding; and a missing path, a missing
 bare name and a file that is no program, each of which fails with an error line
 while the shell reads on — and exits non-zero on any mismatch. The terminal interactive

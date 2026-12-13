@@ -11,7 +11,7 @@ orchestrator. The test fixtures the harnesses spawn are under
 | [`log/`](log/README.md) | Shows, filters and follows logd's history; lists and sets its sinks |
 | [`shell/`](shell/README.md) | Minimal interactive shell; the child of `terminal` |
 | [`terminal/`](terminal/README.md) | Terminal: relays a byte stream between hardware drivers and a child's stdio |
-| [`usertest/`](usertest/README.md) | Programs-surface test orchestrator, installed as `/tests/usertest` |
+| [`usertest/`](usertest/README.md) | Programs-surface test orchestrator, installed as `/system/tests/usertest` |
 
 ---
 

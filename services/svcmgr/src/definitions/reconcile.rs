@@ -5,7 +5,7 @@
 
 //! Post-handover reconciliation between the substrate registrations init
 //! delivers in the handover endowment and the on-disk
-//! `/config/svcmgr/services/` recipe set.
+//! `/system/config/svcmgr/services/` recipe set.
 //!
 //! Three outcomes per `.svc` file:
 //!
@@ -259,7 +259,7 @@ fn is_recipe_name(name: &str) -> bool
 
 /// Top-level entry called from `dispatch_ipc` on `HANDOVER_COMPLETE`.
 ///
-/// Reads `/config/svcmgr/services/` through its signed index
+/// Reads `/system/config/svcmgr/services/` through its signed index
 /// ([`IndexedDir`]), parses every `.svc` file the index names, and routes each
 /// definition through the right path. An index that is missing or that
 /// procmgr refuses reads no recipe: it is logged, and every pending

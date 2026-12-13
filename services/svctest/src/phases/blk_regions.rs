@@ -1198,7 +1198,7 @@ fn spawn_region_child(partition: u64) -> (std::process::Child, u64)
         .name("blk_regions_server".into())
         .spawn(move || serve_region_child(ep, partition))
         .expect("blk_regions: server thread spawn failed");
-    let mut child = std::process::Command::new("/tests/svctest")
+    let mut child = std::process::Command::new("/system/tests/svctest")
         .arg(REGION_CHILD_ROLE)
         .namespace_cap(root)
         .spawn()

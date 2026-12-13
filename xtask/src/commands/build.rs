@@ -44,65 +44,65 @@ enum BuildProfile
 /// Where the built binary is installed in the sysroot.
 ///
 /// Mirrors the repo's source-tree shape: a service under `services/<x>/`
-/// installs under `/services/`, a program under `programs/<x>/` under
+/// installs under `/system/services/`, a program under `programs/<x>/` under
 /// `/programs/`. The test features (harnesses, per-program testers, and the
-/// fixtures of `services/fixtures/<x>/`) install under `/tests/`, their own
+/// fixtures of `services/fixtures/<x>/`) install under `/system/tests/`, their own
 /// Seraph-native tree rather than borrowed FHS spelling.
 #[derive(Clone, Copy, Debug)]
 enum InstallDest
 {
-    /// Installed under `sysroot/boot/<install_name>`: only the kernel ELF,
+    /// Installed under `sysroot/system/kernel/<install_name>`: only the kernel ELF,
     /// signed there, which every pack copies to `\EFI\seraph\kernel` on the
     /// ESP for the bootloader to load (`xtask/src/esp.rs`). Init, ktest, and
     /// the userspace modules live under [`Self::Services`] and
     /// [`Self::Tests`], and reach the ESP through the bundle
     /// (`xtask/src/bundle.rs`).
-    Boot,
-    /// Installed under `sysroot/services/<install_name>`. Holds the
+    Kernel,
+    /// Installed under `sysroot/system/services/<install_name>`. Holds the
     /// non-driver, non-fs userspace components sourced from
     /// `services/<x>/` (init, procmgr, memmgr, devmgr, vfsd, svcmgr,
     /// logd, pwrmgr, acpid, timed, entropyd).
     Services,
-    /// Installed under `sysroot/services/drivers/<install_name>`.
+    /// Installed under `sysroot/system/services/drivers/<install_name>`.
     /// Holds device drivers sourced from `services/drivers/<x>/`
     /// (cmos-rtc, goldfish-rtc, virtio-blk). Grouping anticipates
     /// future per-component namespace attenuation: devmgr / init can
-    /// be confined to walking `/services/drivers/` rather than the
-    /// whole `/services/` tree.
+    /// be confined to walking `/system/services/drivers/` rather than the
+    /// whole `/system/services/` tree.
     ServicesDrivers,
-    /// Installed under `sysroot/services/fs/<install_name>`. Holds
+    /// Installed under `sysroot/system/services/fs/<install_name>`. Holds
     /// filesystem drivers sourced from `services/fs/<x>/` (fatfs).
     /// Grouped for the same future-attenuation reason as
     /// [`Self::ServicesDrivers`] — vfsd is the sole spawner of fs
-    /// drivers and can be confined to `/services/fs/`.
+    /// drivers and can be confined to `/system/services/fs/`.
     ServicesFs,
     /// Installed under `sysroot/programs/<install_name>` — the userspace
     /// programs sourced from `programs/<x>/`. Loaded by procmgr from the
     /// root partition via VFS at runtime.
     Programs,
-    /// Installed under `sysroot/tests/<install_name>` — the test
+    /// Installed under `sysroot/system/tests/<install_name>` — the test
     /// harnesses (kernel-surface `ktest`, service-surface `svctest`,
     /// programs-surface orchestrator `usertest`) and the `ubench`
     /// benchmark suite.
     /// svcmgr does not scan this path; harness recipes live in
-    /// `rootfs/config/svcmgr/tests/`. See
+    /// `rootfs/system/config/svcmgr/tests/`. See
     /// docs/testing.md § Sysroot layout.
     Tests,
-    /// Installed under `sysroot/tests/programs/<install_name>` —
+    /// Installed under `sysroot/system/tests/programs/<install_name>` —
     /// per-program tester binaries discovered by the `usertest`
     /// orchestrator. See docs/testing.md § Sysroot layout.
     TestsPrograms,
-    /// Installed under `sysroot/tests/fixtures/<install_name>` — the test
+    /// Installed under `sysroot/system/tests/fixtures/<install_name>` — the test
     /// fixtures that run as services, sourced from
     /// `services/fixtures/<x>/` (`service-modes`, `debug-echo`,
     /// `hotplug-check`). See docs/testing.md § Sysroot layout.
     TestsFixtures,
-    /// Installed under `sysroot/tests/fixtures/programs/<install_name>` —
+    /// Installed under `sysroot/system/tests/fixtures/programs/<install_name>` —
     /// the test fixtures that run as programs, sourced from
     /// `services/fixtures/<x>/`: the `programs` component keeps their
     /// program signing role. See docs/testing.md § Sysroot layout.
     TestsFixturesPrograms,
-    /// Installed under `sysroot/tests/drivers/<install_name>` — test-only
+    /// Installed under `sysroot/system/tests/drivers/<install_name>` — test-only
     /// drivers no drivers-directory pass of the boot lists, which devmgr
     /// binds only on svctest's `BIND_DRIVERS` with a cap on that directory.
     /// See docs/testing.md § Sysroot layout.
@@ -119,7 +119,7 @@ struct Spec
     /// — the long-standing default for every production component. Set
     /// to `Some(...)` only when the install filename differs from the
     /// cargo crate name (per-program testers: crate `hello-tester` →
-    /// installs as `/tests/programs/hello`).
+    /// installs as `/system/tests/programs/hello`).
     install_name: Option<&'static str>,
     profile: BuildProfile,
     dest: InstallDest,
@@ -145,7 +145,7 @@ const SPECS: &[Spec] = &[
         name: "kernel",
         install_name: None,
         profile: BuildProfile::Kernel,
-        dest: InstallDest::Boot,
+        dest: InstallDest::Kernel,
         arch_only: None,
     },
     Spec {
@@ -279,7 +279,7 @@ const SPECS: &[Spec] = &[
         arch_only: None,
     },
     // The VT-d IOMMU driver: a module of the init harness's bundle
-    // (`rootfs/config/bundle/init.x86_64.list`) devmgr spawns before any
+    // (`rootfs/system/config/bundle/init.x86_64.list`) devmgr spawns before any
     // DMA-capable driver.
     Spec {
         name: "iommu-vtd",
@@ -637,9 +637,9 @@ fn build_boot(ctx: &BuildContext, args: &BuildArgs) -> Result<()>
     let store = crate::signing::write_boot_store(ctx, &signer)?;
     step(&format!("Trust store: {}", store.display()));
 
-    // Installed at `/boot/boot.efi`; every pack copies it to the ESP
+    // Installed at `/system/kernel/boot.efi`; every pack copies it to the ESP
     // (`xtask/src/esp.rs`).
-    let boot_dir = ctx.sysroot_boot();
+    let boot_dir = ctx.sysroot_kernel();
     fs::create_dir_all(&boot_dir).with_context(|| format!("creating {}", boot_dir.display()))?;
     let dst_boot = ctx.installed_bootloader();
     compile_boot(ctx, args, &store, &dst_boot)?;
@@ -667,7 +667,7 @@ fn build_boot(ctx: &BuildContext, args: &BuildArgs) -> Result<()>
 }
 
 /// Keep the symbols of the bootloader `build_boot` installed in the symbols
-/// store, as `/boot/boot.efi`'s: on riscv64 the ELF the flat image is made
+/// store, as `/system/kernel/boot.efi`'s: on riscv64 the ELF the flat image is made
 /// from, keyed by its build id; on x86-64 the PDB of the PE image, keyed by
 /// the image's `CodeView` record (docs/build-system.md § Symbols Store).
 fn keep_boot_symbols(ctx: &BuildContext, args: &BuildArgs) -> Result<()>
@@ -696,7 +696,7 @@ fn keep_boot_symbols(ctx: &BuildContext, args: &BuildArgs) -> Result<()>
 }
 
 /// The bootloader's install path.
-const BOOTLOADER_INSTALL: &str = "/boot/boot.efi";
+const BOOTLOADER_INSTALL: &str = "/system/kernel/boot.efi";
 
 /// Compile the bootloader for `args.arch` in `args`'s profile, embedding the
 /// trust store in the file `store`, and write its PE image to `out`; the
@@ -1196,7 +1196,7 @@ fn build_spec(ctx: &BuildContext, args: &BuildArgs, spec: &Spec) -> Result<()>
 /// keep its symbols in the symbols store as those of its install path. Every
 /// image procmgr loads is installed stripped ([`install_stripped`]), since
 /// procmgr reads an image whole through the filesystem to load it; the
-/// kernel, under `/boot`, is installed and kept as linked
+/// kernel, under `/system/kernel`, is installed and kept as linked
 /// (docs/build-system.md § Symbols Store).
 ///
 /// # Errors
@@ -1208,7 +1208,7 @@ fn install(ctx: &BuildContext, arch: Arch, spec: &Spec, cargo_out: &Path, dst: &
 {
     let install = format!("/{}", install_relative(spec).display());
     let store = Store::at(ctx.symbols_dir());
-    if matches!(spec.dest, InstallDest::Boot)
+    if matches!(spec.dest, InstallDest::Kernel)
     {
         let linked =
             fs::read(cargo_out).with_context(|| format!("reading {}", cargo_out.display()))?;
@@ -1396,16 +1396,16 @@ fn install_relative(spec: &Spec) -> PathBuf
 {
     let dir: &[&str] = match spec.dest
     {
-        InstallDest::Boot => &["boot"],
-        InstallDest::Services => &["services"],
-        InstallDest::ServicesDrivers => &["services", "drivers"],
-        InstallDest::ServicesFs => &["services", "fs"],
+        InstallDest::Kernel => &["system", "kernel"],
+        InstallDest::Services => &["system", "services"],
+        InstallDest::ServicesDrivers => &["system", "services", "drivers"],
+        InstallDest::ServicesFs => &["system", "services", "fs"],
         InstallDest::Programs => &["programs"],
-        InstallDest::Tests => &["tests"],
-        InstallDest::TestsPrograms => &["tests", "programs"],
-        InstallDest::TestsFixtures => &["tests", "fixtures"],
-        InstallDest::TestsFixturesPrograms => &["tests", "fixtures", "programs"],
-        InstallDest::TestsDrivers => &["tests", "drivers"],
+        InstallDest::Tests => &["system", "tests"],
+        InstallDest::TestsPrograms => &["system", "tests", "programs"],
+        InstallDest::TestsFixtures => &["system", "tests", "fixtures"],
+        InstallDest::TestsFixturesPrograms => &["system", "tests", "fixtures", "programs"],
+        InstallDest::TestsDrivers => &["system", "tests", "drivers"],
     };
     dir.iter().collect::<PathBuf>().join(spec.install_name())
 }
@@ -1419,7 +1419,7 @@ pub(crate) fn install_names(arch: Arch) -> Vec<String>
         .iter()
         .filter(|spec| arch_refusal(spec, arch).is_none())
         .map(|spec| format!("/{}", install_relative(spec).display()))
-        .chain(["/boot/boot.efi".to_owned()])
+        .chain(["/system/kernel/boot.efi".to_owned()])
         .collect()
 }
 
@@ -1432,7 +1432,7 @@ pub(crate) fn crate_installs(arch: Arch) -> Vec<(&'static str, String)>
         .iter()
         .filter(|spec| arch_refusal(spec, arch).is_none())
         .map(|spec| (spec.name, install_relative(spec).display().to_string()))
-        .chain([("boot", "boot/boot.efi".to_owned())])
+        .chain([("boot", "system/kernel/boot.efi".to_owned())])
         .collect()
 }
 

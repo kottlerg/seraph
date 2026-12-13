@@ -80,8 +80,8 @@ step holds; a failed step panics it, a non-clean exit.
 ## Driven By
 
 The `debugger` phase of svctest (`services/svctest/src/phases/debugger.rs`) spawns
-`/tests/fixtures/programs/debugger` once with `CommandExt::private_image(true)` and stdout piped,
-reads its stdout to the end, and waits for it. It asserts:
+`/system/tests/fixtures/programs/debugger` once with `CommandExt::private_image(true)` and stdout
+piped, reads its stdout to the end, and waits for it. It asserts:
 
 - a stdout line, trimmed, is `PASS`; otherwise the phase logs the stdout and panics with
   `debugger: PASS marker missing`;
@@ -95,7 +95,7 @@ reads its stdout to the end, and waits for it. It asserts:
 With `--gdb-target` the binary is the process the GDB stub's host test debugs
 ([services/gdbstub/README.md](../../gdbstub/README.md), `cargo xtask test debug-port`,
 [docs/testing.md](../../../docs/testing.md) § GDB stub (`debug-port` case)). Its recipe,
-`rootfs/config/svcmgr/tests/gdb-target.svc`, runs it as a service named `gdb-target` (its
+`rootfs/system/config/svcmgr/tests/gdb-target.svc`, runs it as a service named `gdb-target` (its
 `argv[0]`), and only the `debug-port` case stages it. It takes the empty bootstrap round svcmgr
 serves a recipe with no seeds, spawns a worker thread, which registers with procmgr as every `std`
 thread does, prints `gdb-target: running`, and runs for ever: the main thread calls

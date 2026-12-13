@@ -196,18 +196,17 @@ live in the component scope:
   [`services/init/docs/bootstrap.md`](../services/init/docs/bootstrap.md).
 
 Boot modules (the files the init harness's bundle list of the architecture in
-[`rootfs/config/bundle/`](../rootfs/config/bundle/) names: procmgr, memmgr,
+[`rootfs/system/config/bundle/`](../rootfs/system/config/bundle/) names: procmgr, memmgr,
 devmgr, vfsd, virtio-blk, fatfs, the architecture's IOMMU driver, iommu-vtd on
 x86-64 and iommu-riscv on riscv64, the log-level configuration, and the boot-time policy
-`/config/boot/policy.conf`), each named by its install path (`/services/drivers/virtio-blk`) and
-copied from its installed file, are packed into
+`/system/config/boot/policy.conf`), each named by its install path
+(`/system/services/drivers/virtio-blk`) and copied from its installed file, are packed into
 `\EFI\seraph\bootstrap.bundle` by every pack of the disk image (see
 [`xtask/README.md`](../xtask/README.md) for the producer side and
 [`abi/boot-protocol`](../abi/boot-protocol/README.md)'s
-[`bundle.rs`](../abi/boot-protocol/src/bundle.rs) for the
-wire format); the bootloader exposes each entry but `init` and the bundle's signed index as a
-named `BootModule`, the kernel publishes those names in the `InitInfo` module-name table,
-and init looks each module up by name there.
+[`bundle.rs`](../abi/boot-protocol/src/bundle.rs) for the wire format); the bootloader exposes each
+entry but `init` and the bundle's signed index as a named `BootModule`, the kernel publishes those
+names in the `InitInfo` module-name table, and init looks each module up by name there.
 
 ---
 

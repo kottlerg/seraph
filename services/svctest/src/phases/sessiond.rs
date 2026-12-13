@@ -33,7 +33,7 @@ const PHASE_JOB_PAGES: u64 = 16;
 
 /// The path procmgr names a job of the leader by: the first word of the
 /// argv the leader creates it with.
-pub(super) const CRASHME_PATH: &str = "/tests/fixtures/programs/crashme";
+pub(super) const CRASHME_PATH: &str = "/system/tests/fixtures/programs/crashme";
 
 /// The end queue svctest registered with procmgr; 0 until it has.
 static END_QUEUE: AtomicU64 = AtomicU64::new(0);

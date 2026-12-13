@@ -30,7 +30,7 @@ use crate::runner::Phase;
 
 /// oomd's recipe, of the default service set, which svctest requires staged
 /// ([`super::fixtures`]).
-pub(super) const OOMD_RECIPE: &str = "/config/svcmgr/services/oomd.svc";
+pub(super) const OOMD_RECIPE: &str = "/system/config/svcmgr/services/oomd.svc";
 
 /// crashd's recipe, when the image starts crashd.
 const CRASHD_RECIPE: &str = svctest_fixtures::CRASHD_STAGED_PATH;
@@ -70,7 +70,7 @@ const JOB_STOP_LINE: &[u8] = b"stopped stopsrc-job: ";
 const JOB_PAGES: u64 = 64;
 
 /// The prefix of oomd's line for a stop of the session's job.
-const HOLD_STOP_LINE: &[u8] = b"stopped /tests/fixtures/programs/crashme: ";
+const HOLD_STOP_LINE: &[u8] = b"stopped /system/tests/fixtures/programs/crashme: ";
 
 /// The prefix of oomd's line for a stop of a session.
 const SESSION_STOP_LINE: &[u8] = b"stopped session ";
@@ -185,7 +185,7 @@ fn env_value<'a>(recipe: &'a str, key: &str) -> Option<&'a str>
 /// gives its leader's end. With crashd holding faults and `stopsrc` staged,
 /// the phase sets `stopsrc`'s gate (`ipc::stopsrc_labels::GATE`), a candidate
 /// oomd tries after every session and fails to stop, and a child
-/// (`/tests/fixtures/programs/crashme oom-touch` [`TOUCH_PAGES`]) writes the pages
+/// (`/system/tests/fixtures/programs/crashme oom-touch` [`TOUCH_PAGES`]) writes the pages
 /// of a demand region in turn while the pool is full, once sessiond lists no
 /// candidate. No stop frees memory while the gate is set, so a write is
 /// declined and crashd holds it; once crashd logs that, the phase withdraws
@@ -872,7 +872,7 @@ impl Held
     }
 }
 
-/// A `/tests/fixtures/programs/crashme oom-touch` [`TOUCH_PAGES`] child, between its
+/// A `/system/tests/fixtures/programs/crashme oom-touch` [`TOUCH_PAGES`] child, between its
 /// `ready` and its writes.
 struct Toucher
 {
@@ -899,7 +899,7 @@ impl Toucher
             .stdout(Stdio::piped())
             .spawn()
             .unwrap_or_else(|e| {
-                panic!("{phase}: spawn /tests/fixtures/programs/crashme oom-touch: {e:?}")
+                panic!("{phase}: spawn /system/tests/fixtures/programs/crashme oom-touch: {e:?}")
             });
         let mut stdin = child.stdin.take().expect("piped stdin");
         let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));

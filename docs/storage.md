@@ -147,7 +147,7 @@ label, or a filesystem UUID. The model is:
   immediately after the root self-mount and the statement's read; the
   mount is best-effort and its failure non-fatal.
 - **Another disk takes a role only by the storage statement.** The
-  statement is `/config/vfsd/storage.conf` on the root filesystem
+  statement is `/system/config/vfsd/storage.conf` on the root filesystem
   ([`shared/storage-statement`](../shared/storage-statement/README.md)
   owns its format), signed in the configuration role under its install
   path ([signing.md](signing.md#configuration)). vfsd reads it once per
@@ -292,10 +292,10 @@ LBA. See
 ### First-mount structural constraint
 
 The first fatfs process is spawned from the boot-module cap, not via
-the namespace. `/services/fs/fatfs` is unreachable until root mounts, so the
+the namespace. `/system/services/fs/fatfs` is unreachable until root mounts, so the
 fatfs that brings root online cannot be spawned from disk —
 chicken-and-egg. Every subsequent mount's fs-driver spawn walks vfsd's own
-held system-root cap to `/services/fs/fatfs` and passes the resulting file cap
+held system-root cap to `/system/services/fs/fatfs` and passes the resulting file cap
 to procmgr via `CREATE_FROM_FILE`. The first-mount path is permanent
 by structure. See
 [`services/vfsd/docs/namespace-composition.md`](../services/vfsd/docs/namespace-composition.md)
@@ -355,7 +355,7 @@ The supported failure-handling primitives are:
   revoke and re-resolve: it revokes every derivation of the dead
   driver's endpoint, so every cap a client held through the mount
   fails closed, and starts a new driver on the same partition from the
-  installed `/services/fs/fatfs`, never from the boot module. Until the
+  installed `/system/services/fs/fatfs`, never from the boot module. Until the
   new driver serves, a lookup into the mount is answered `IoError` and
   its path does not fall through; then clients resolve the path again
   and reach the new driver. Restarts are bounded by a per-mount budget

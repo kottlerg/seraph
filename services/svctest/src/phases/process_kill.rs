@@ -12,11 +12,11 @@ use crate::arch::current::{IP_OFFSET, REGS_SIZE};
 /// The IOMMU driver's name in `LIST_PROCESSES` on this architecture; it runs
 /// only where the platform has an IOMMU.
 #[cfg(target_arch = "x86_64")]
-pub(super) const IOMMU_NAME: &str = "/services/drivers/iommu-vtd";
+pub(super) const IOMMU_NAME: &str = "/system/services/drivers/iommu-vtd";
 /// The IOMMU driver's name in `LIST_PROCESSES` on this architecture; it runs
 /// only where the platform has an IOMMU.
 #[cfg(target_arch = "riscv64")]
-pub(super) const IOMMU_NAME: &str = "/services/drivers/iommu-riscv";
+pub(super) const IOMMU_NAME: &str = "/system/services/drivers/iommu-riscv";
 
 /// Kill the process `process` through an attach: stop its main thread, set its
 /// instruction pointer to the first page, which no process maps, and start it,

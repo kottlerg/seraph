@@ -12,7 +12,7 @@
 //! [`NAME`]. No badge bit is checked.
 
 /// The name the fixture's recipe provides
-/// (`rootfs/config/svcmgr/tests/memhog.svc`).
+/// (`rootfs/system/config/svcmgr/tests/memhog.svc`).
 pub const NAME: &[u8] = b"memhog.ctl";
 /// Reply [`SUCCESS`] with data word 0 the instance's nonce, a random
 /// value the process draws once at startup, so a caller tells two

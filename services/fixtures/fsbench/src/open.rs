@@ -7,7 +7,7 @@
 //! the root filesystem owns, and the check that its walk makes one
 //! `NS_LOOKUP` call.
 //!
-//! `/services/fs/fatfs` is reached through vfsd's synthetic root, which
+//! `/system/services/fs/fatfs` is reached through vfsd's synthetic root, which
 //! forwards the whole path to the root filesystem; that walks all three
 //! components in the one request (shared/namespace-protocol/README.md
 //! § `NS_LOOKUP`). The open then makes its `FS_OPEN` on the file's cap.
@@ -20,7 +20,7 @@ use crate::{Bench, IdleSpan, WARMUP_ITERS, idle_extras, settle};
 
 /// The path the case opens: three components, every one on the root
 /// filesystem.
-pub(crate) const OPEN_PATH: &str = "/services/fs/fatfs";
+pub(crate) const OPEN_PATH: &str = "/system/services/fs/fatfs";
 /// The number of components of [`OPEN_PATH`], the `depth=` of the result line.
 pub(crate) const OPEN_DEPTH: u64 = 3;
 

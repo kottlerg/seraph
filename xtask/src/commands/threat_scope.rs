@@ -281,7 +281,7 @@ fn link_targets(text: &str) -> Vec<&str>
 
 /// The repository path a span names: it holds a `/` and no whitespace, and
 /// does not begin with `/`, which marks a path of the running system's
-/// namespace (`/services/drivers/`), not of the repository.
+/// namespace (`/system/services/drivers/`), not of the repository.
 fn path_span(span: &str) -> Option<&str>
 {
     (span.contains('/') && !span.starts_with('/') && !span.contains(char::is_whitespace))
@@ -1267,13 +1267,13 @@ mod tests
     #[test]
     fn a_namespace_path_is_not_a_repository_reference()
     {
-        assert_eq!(path_span("/services/drivers/"), None);
-        assert_eq!(path_span("/config/boot.conf"), None);
+        assert_eq!(path_span("/system/services/drivers/"), None);
+        assert_eq!(path_span("/system/config/boot.conf"), None);
         assert_eq!(path_span("a/gpt/"), Some("a/gpt"));
         assert_eq!(path_span("read or write"), None);
         let doc = DOC.replace(
             "- Overlap is unchecked.",
-            "- Overlap in `/services/drivers/` is unchecked.",
+            "- Overlap in `/system/services/drivers/` is unchecked.",
         );
         let mut s = parse_section(&doc, "Disk Images").unwrap();
         resolve(&mut s, &tree());

@@ -708,7 +708,7 @@ fn run_child(handle: u64, arg: Option<&str>) -> std::process::ExitStatus
         .name("memory_objects_server".into())
         .spawn(move || serve_handle(ep, copy))
         .expect("memory_objects: server thread spawn failed");
-    let mut cmd = std::process::Command::new("/tests/svctest");
+    let mut cmd = std::process::Command::new("/system/tests/svctest");
     cmd.arg(OBJECT_CHILD_ROLE).namespace_cap(root);
     if let Some(arg) = arg
     {

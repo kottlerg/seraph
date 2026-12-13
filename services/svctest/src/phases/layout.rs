@@ -514,7 +514,7 @@ pub fn stack_note_parsed_phase(_: &Caps)
     #[cfg(target_arch = "riscv64")]
     const MACHINE: u16 = elf::EM_RISCV;
 
-    let image = std::fs::read("/tests/svctest").expect("read /tests/svctest");
+    let image = std::fs::read("/system/tests/svctest").expect("read /system/tests/svctest");
     let (ehdr, _) =
         elf::validate_executable(&image, MACHINE).expect("svctest's image is a valid executable");
     // Defect guarded: std's copy of the note layout drifts from the one the

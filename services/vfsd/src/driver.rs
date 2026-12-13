@@ -9,7 +9,7 @@
 //! `services/vfsd/README.md` § Responsibilities (Filesystem driver
 //! lifecycle) specifies: the root self-mount spawns from the boot-module
 //! fatfs cap (`spawn_via_module`), and every later mount (`spawn_via_vfs`)
-//! from the file cap vfsd walks to `/services/fs/fatfs` through
+//! from the file cap vfsd walks to `/system/services/fs/fatfs` through
 //! `CREATE_FROM_FILE`, whose `FS_READ` re-entry the worker pool absorbs so
 //! vfsd's main reply path is not blocked.
 //!
@@ -42,7 +42,7 @@ use crate::worker_pool::{
 /// filesystem, and the name its signed object is verified under, whether
 /// vfsd starts it from that file or from the boot module init hands it, a
 /// byte copy of the same file.
-pub const FATFS_PATH: &str = "/services/fs/fatfs";
+pub const FATFS_PATH: &str = "/system/services/fs/fatfs";
 
 // The fatfs name fits a create request's name block, so a request built with
 // it carries its name.
@@ -81,7 +81,7 @@ const DEATH_QUEUE_CAPACITY: u32 = 1;
 /// Spawn a fatfs driver instance for a partition, to be mounted at
 /// `mount_path`, which names it ([`driver_argv`]), and return it.
 /// `module_cap` is non-zero only for the root mount; pass zero to use the
-/// post-boot path that resolves `/services/fs/fatfs` via vfsd's own held
+/// post-boot path that resolves `/system/services/fs/fatfs` via vfsd's own held
 /// namespace cap (`system_root_cap`) and submits `CREATE_FROM_FILE` to
 /// procmgr.
 ///
@@ -434,7 +434,7 @@ pub fn start_child(reply_caps: &[u64], ipc_buf: *mut u64) -> Option<u64>
 
 /// Boot-module spawn path: register the bootstrap order, then issue
 /// `CREATE_PROCESS` directly from main and `START_PROCESS`. Used for the
-/// root mount only; `/services/fs/fatfs` is not yet reachable when this runs.
+/// root mount only; `/system/services/fs/fatfs` is not yet reachable when this runs.
 ///
 /// Returns the child's process handle once the child holds its bootstrap
 /// caps. On `None` no cap of `bootstrap`, no `badged_creator` and no cap
@@ -633,7 +633,7 @@ fn driver_argv_env(mount_path: &[u8]) -> Option<ArgvEnvCap>
     }
 }
 
-/// Post-boot spawn path: resolve `/services/fs/fatfs` via vfsd's held namespace
+/// Post-boot spawn path: resolve `/system/services/fs/fatfs` via vfsd's held namespace
 /// cap, then hand the resulting file cap plus size hint to an active
 /// worker that issues `CREATE_FROM_FILE` and `START_PROCESS` from
 /// outside main. The walk runs on the calling thread (cross-thread to
@@ -660,7 +660,7 @@ fn spawn_via_vfs(
             Err(e) =>
             {
                 std::os::seraph::log!(
-                    warn: "fatfs spawn: NS_LOOKUP /services/fs/fatfs failed: {e}"
+                    warn: "fatfs spawn: NS_LOOKUP /system/services/fs/fatfs failed: {e}"
                 );
                 let _ = syscall::cap_delete(badged_creator);
                 delete_bootstrap_caps(bootstrap.blk, bootstrap.service);

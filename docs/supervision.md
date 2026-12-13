@@ -92,9 +92,9 @@ Media](boot-media.md) § The Bootstrap Closure); devmgr starts the console's `se
 `framebuffer` drivers from the root filesystem. Every other top-level service MUST be
 first-launched by svcmgr from its recipe, never by init, so that one recipe defines its first launch
 and its restart, and the authority it receives is what that recipe grants. A new service adds a
-recipe under `/config/svcmgr/services/`, not an init stage. The stage-by-stage bring-up is specified
-in [Process Lifecycle § Userspace Boot Order](process-lifecycle.md#userspace-boot-order) and [init
-Bootstrap Stages](../services/init/docs/bootstrap.md).
+recipe under `/system/config/svcmgr/services/`, not an init stage. The stage-by-stage bring-up is
+specified in [Process Lifecycle § Userspace Boot Order](process-lifecycle.md#userspace-boot-order)
+and [init Bootstrap Stages](../services/init/docs/bootstrap.md).
 
 ---
 

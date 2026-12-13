@@ -3,17 +3,17 @@
 
 // services/svctest/src/phases/crashd.rs
 
-//! Crash-service surfaces, driven through `/tests/fixtures/programs/crashme`. The faults phase
-//! (`crashd_faults`) runs it in each mode the crash-report check reads, `vm`, `exception`, and
-//! `worker`, and checks that it reached its fault and died of it: a non-clean exit whose reason
+//! Crash-service surfaces, driven through `/system/tests/fixtures/programs/crashme`. The faults
+//! phase (`crashd_faults`) runs it in each mode the crash-report check reads, `vm`, `exception`,
+//! and `worker`, and checks that it reached its fault and died of it: a non-clean exit whose reason
 //! is a fault class, so the crash service's decline ended the thread as the kernel would have. It
 //! also runs `registry-declare`, which faults on nothing, and checks that it passed. The report
 //! block each death leaves in the log is checked host-side, from the boot's serial log, by
 //! `cargo xtask run --crash-reports` (docs/testing.md § Crash reports).
 //!
 //! svctest's staging stages a crash service whose `CORE_DUMP` names crashme
-//! (rootfs/config/svcmgr/tests/crashd.svc), so each faulting mode also leaves one ELF core in
-//! `/crash`; the cores phase (`crashd_cores`) checks the ones the faults phase recorded
+//! (rootfs/system/config/svcmgr/tests/crashd.svc), so each faulting mode also leaves one ELF core
+//! in `/crash`; the cores phase (`crashd_cores`) checks the ones the faults phase recorded
 //! (services/crashd/docs/core-format.md): an `ET_CORE` of this machine whose first
 //! `NT_PRSTATUS` carries the fault's signal, an instruction pointer in a written `PT_LOAD` (at
 //! the illegal instruction, for the modes that execute it) and a stack pointer in one, and, for
@@ -119,7 +119,7 @@ mod machine
     pub const ILLEGAL: &[u8] = &[0x00, 0x00];
 }
 
-/// Run `/tests/fixtures/programs/crashme <mode>` and check it reached its fault and died of
+/// Run `/system/tests/fixtures/programs/crashme <mode>` and check it reached its fault and died of
 /// it.
 #[expect(
     clippy::cast_sign_loss,
@@ -129,19 +129,21 @@ mod machine
 fn check(mode: &str)
 {
     let before = cores();
-    let mut child = Command::new("/tests/fixtures/programs/crashme")
+    let mut child = Command::new("/system/tests/fixtures/programs/crashme")
         .arg(mode)
         .stdout(Stdio::piped())
         .spawn()
-        .expect("spawn /tests/fixtures/programs/crashme");
+        .expect("spawn /system/tests/fixtures/programs/crashme");
     let mut bytes = Vec::new();
     child
         .stdout
         .take()
         .expect("piped stdout")
         .read_to_end(&mut bytes)
-        .expect("read /tests/fixtures/programs/crashme stdout");
-    let status = child.wait().expect("wait /tests/fixtures/programs/crashme");
+        .expect("read /system/tests/fixtures/programs/crashme stdout");
+    let status = child
+        .wait()
+        .expect("wait /system/tests/fixtures/programs/crashme");
     let out = String::from_utf8_lossy(&bytes);
     assert!(
         out.contains(&format!("faulting ({mode})")),
@@ -402,15 +404,15 @@ fn prstatus_notes(notes: &[u8]) -> Result<Vec<&[u8]>, String>
     Ok(out)
 }
 
-/// Run `/tests/fixtures/programs/crashme registry-declare`, which faults on nothing, and
+/// Run `/system/tests/fixtures/programs/crashme registry-declare`, which faults on nothing, and
 /// check that it passed: its declaration unbound a registered thread's crash
 /// binding with the main thread's.
 fn check_declare()
 {
-    let out = Command::new("/tests/fixtures/programs/crashme")
+    let out = Command::new("/system/tests/fixtures/programs/crashme")
         .arg("registry-declare")
         .output()
-        .expect("run /tests/fixtures/programs/crashme registry-declare");
+        .expect("run /system/tests/fixtures/programs/crashme registry-declare");
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(
         out.status.success() && text.contains("registry-declare: PASS"),
@@ -455,17 +457,17 @@ struct Toucher
     line: String,
 }
 
-/// Start `/tests/fixtures/programs/crashme oom-touch` [`TOUCH_PAGES`] and wait for its
+/// Start `/system/tests/fixtures/programs/crashme oom-touch` [`TOUCH_PAGES`] and wait for its
 /// `ready`.
 fn start_toucher() -> Toucher
 {
-    let mut child = Command::new("/tests/fixtures/programs/crashme")
+    let mut child = Command::new("/system/tests/fixtures/programs/crashme")
         .arg("oom-touch")
         .arg(TOUCH_PAGES)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
-        .expect("spawn /tests/fixtures/programs/crashme oom-touch");
+        .expect("spawn /system/tests/fixtures/programs/crashme oom-touch");
     let mut stdin = child.stdin.take().expect("piped stdin");
     let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
     let mut line = String::with_capacity(256);
@@ -484,7 +486,7 @@ fn start_toucher() -> Toucher
     }
 }
 
-/// Start `/tests/fixtures/programs/crashme oom-fill <hold_ms>` and wait for its `full`: the
+/// Start `/system/tests/fixtures/programs/crashme oom-fill <hold_ms>` and wait for its `full`: the
 /// pool is then full down to the growth floor, and memmgr declines a demand
 /// fault of any process outside it.
 #[expect(
@@ -493,12 +495,12 @@ fn start_toucher() -> Toucher
 )]
 fn start_filler(hold_ms: u64) -> Child
 {
-    let mut child = Command::new("/tests/fixtures/programs/crashme")
+    let mut child = Command::new("/system/tests/fixtures/programs/crashme")
         .arg("oom-fill")
         .arg(hold_ms.to_string())
         .stdout(Stdio::piped())
         .spawn()
-        .expect("spawn /tests/fixtures/programs/crashme oom-fill");
+        .expect("spawn /system/tests/fixtures/programs/crashme oom-fill");
     let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
     let mut line = String::new();
     loop
@@ -662,12 +664,12 @@ fn check_live(crashd: u64)
     let ipc_buf = std::os::seraph::current_ipc_buf();
 
     let before = cores();
-    let mut child = Command::new("/tests/fixtures/programs/crashme")
+    let mut child = Command::new("/system/tests/fixtures/programs/crashme")
         .arg("live")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
-        .expect("spawn /tests/fixtures/programs/crashme live");
+        .expect("spawn /system/tests/fixtures/programs/crashme live");
     let mut stdin = child.stdin.take().expect("piped stdin");
     let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
     let mut line = String::new();
@@ -701,7 +703,7 @@ fn check_live(crashd: u64)
         .expect("read crashme live stdout");
     let status = child
         .wait()
-        .expect("wait /tests/fixtures/programs/crashme live");
+        .expect("wait /system/tests/fixtures/programs/crashme live");
     assert!(
         status.success() && line.contains("live: PASS"),
         "crashd_live_core: live: the fixture did not run on unchanged: {status}, {line:?}"
@@ -750,7 +752,7 @@ fn live_core_request(account: u64) -> ipc::IpcMessage
     ipc::with_name_block(
         ipc::IpcMessage::builder(ipc::crashd_labels::LIVE_CORE),
         0,
-        b"/tests/fixtures/programs/crashme",
+        b"/system/tests/fixtures/programs/crashme",
         ipc::svcmgr_labels::NAME_MAX,
     )
     .expect("a name within NAME_MAX")
@@ -927,12 +929,12 @@ const SPAWN_CHECK_LEVEL: u8 = 21;
 /// returned and move a charge its spawner reads.
 fn spawn_and_read(spin: &AtomicBool) -> (u64, u64)
 {
-    let mut child = Command::new("/tests/fixtures/programs/crashme")
+    let mut child = Command::new("/system/tests/fixtures/programs/crashme")
         .arg("live-no-core")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
-        .expect("spawn /tests/fixtures/programs/crashme live-no-core");
+        .expect("spawn /system/tests/fixtures/programs/crashme live-no-core");
     let spawned = own_charge("spawn");
     spin.store(false, Ordering::Relaxed);
     let mut stdin = child.stdin.take().expect("piped stdin");
@@ -946,7 +948,7 @@ fn spawn_and_read(spin: &AtomicBool) -> (u64, u64)
         .expect("write to crashme live-no-core");
     let status = child
         .wait()
-        .expect("wait /tests/fixtures/programs/crashme live-no-core");
+        .expect("wait /system/tests/fixtures/programs/crashme live-no-core");
     assert!(
         ready && status.success(),
         "crashd_live_core: spawn: the fixture did not run: ready {ready}, {status}"
@@ -1121,12 +1123,12 @@ fn check_live_no_core(crashd: u64)
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let before = cores();
     let account = Account::start("live-no-core", |ep| serve_account(ep, |_| Answer::Refuse));
-    let mut child = Command::new("/tests/fixtures/programs/crashme")
+    let mut child = Command::new("/system/tests/fixtures/programs/crashme")
         .arg("live-no-core")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
-        .expect("spawn /tests/fixtures/programs/crashme live-no-core");
+        .expect("spawn /system/tests/fixtures/programs/crashme live-no-core");
     let mut stdin = child.stdin.take().expect("piped stdin");
     let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
     let mut line = String::new();
@@ -1165,7 +1167,7 @@ fn check_live_no_core(crashd: u64)
         .expect("write to crashme live-no-core");
     let status = child
         .wait()
-        .expect("wait /tests/fixtures/programs/crashme live-no-core");
+        .expect("wait /system/tests/fixtures/programs/crashme live-no-core");
     assert!(
         status.success(),
         "crashd_live_core: live-no-core: the fixture exited {status}"
@@ -1191,12 +1193,12 @@ fn check_live_refused(crashd: u64)
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let before = cores();
-    let mut child = Command::new("/tests/fixtures/programs/crashme")
+    let mut child = Command::new("/system/tests/fixtures/programs/crashme")
         .arg("live")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
-        .expect("spawn /tests/fixtures/programs/crashme live");
+        .expect("spawn /system/tests/fixtures/programs/crashme live");
     let mut stdin = child.stdin.take().expect("piped stdin");
     let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
     let mut line = String::new();
@@ -1263,7 +1265,7 @@ fn check_live_refused(crashd: u64)
         .expect("read crashme live stdout");
     let status = child
         .wait()
-        .expect("wait /tests/fixtures/programs/crashme live");
+        .expect("wait /system/tests/fixtures/programs/crashme live");
     assert!(
         status.success() && line.contains("live: PASS"),
         "crashd_live_core: live-refused: the fixture did not run on unchanged: {status}, {line:?}"
@@ -1293,12 +1295,12 @@ fn check_live_declared(crashd: u64)
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let before = cores();
-    let mut child = Command::new("/tests/fixtures/programs/crashme")
+    let mut child = Command::new("/system/tests/fixtures/programs/crashme")
         .arg("live-declare")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
-        .expect("spawn /tests/fixtures/programs/crashme live-declare");
+        .expect("spawn /system/tests/fixtures/programs/crashme live-declare");
     let mut stdin = child.stdin.take().expect("piped stdin");
     let mut stdout = child.stdout.take().expect("piped stdout");
     let mut buf = [0u8; LINE_BYTES];
@@ -1361,7 +1363,7 @@ fn check_live_declared(crashd: u64)
         .expect("write to crashme live-declare");
     let status = child
         .wait()
-        .expect("wait /tests/fixtures/programs/crashme live-declare");
+        .expect("wait /system/tests/fixtures/programs/crashme live-declare");
     assert!(
         status.success(),
         "crashd_live_core: live-declare: the fixture exited {status}"

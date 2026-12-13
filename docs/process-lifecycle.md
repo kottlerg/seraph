@@ -146,20 +146,20 @@ mechanism — but procmgr is the chooser from that point forward (see
 
 Init requests procmgr to start only the bootstrap-essential services
 — devmgr and vfsd (`CREATE_PROCESS`, from boot modules), then svcmgr
-(`CREATE_FROM_FILE`, from `/services/svcmgr`) — by IPC to procmgr's service
+(`CREATE_FROM_FILE`, from `/system/services/svcmgr`) — by IPC to procmgr's service
 endpoint. The
 non-bootstrap services (`logd`, `timed`, `pwrmgr`, `crashd`, `entropyd`, `terminal`, the staged test
 harnesses) are not in this list: svcmgr launches them itself
 post-handover from
-their `/config/svcmgr/services/*.svc` recipes. Nor is the per-arch RTC
-chip driver: devmgr spawns it from `/services/drivers/` once svcmgr installs
+their `/system/config/svcmgr/services/*.svc` recipes. Nor is the per-arch RTC
+chip driver: devmgr spawns it from `/system/services/drivers/` once svcmgr installs
 the drivers-dir cap (`devmgr_labels::SET_DRIVERS_DIR`), and
 [timed](../services/timed/README.md) resolves it via
 `devmgr_labels::QUERY_DEVICE` on its rtc class SEND at startup. For each
 service init starts, it delegates the appropriate capability subset (see
 [`capability-model.md`](capability-model.md) §"Initial Capability
 Distribution"). svcmgr is configured with the universal
-`system_root_cap` so it can read `/config/svcmgr/services/*.svc`
+`system_root_cap` so it can read `/system/config/svcmgr/services/*.svc`
 post-handover.
 
 Init then serves svcmgr the **handover endowment** (see
@@ -189,12 +189,12 @@ well-known names it owns into its own registry
 `DEVMGR_ACPI`, the `DEVMGR_CLASS_PREFIX` class names, `VFSD_MOUNT`, `VFSD_DENY`, `VFSD_SWAP`,
 `MEMMGR_SWAP` (seed-only, its seeds keeping `GRANT`), `LOGD_QUERY`, `LOGD_FLUSH`, minted from the
 endowed sources) and
-installs devmgr's `/services/drivers/` cap via
+installs devmgr's `/system/services/drivers/` cap via
 `devmgr_labels::SET_DRIVERS_DIR`.
-The provider names (`timed`, `pwrmgr.shutdown`, `pwrmgr.deny`, `acpid.power`, `acpid.deny`) are
-published by svcmgr's provider path on each provider's launch. Recipes for
-all svcmgr-supervised services live on disk at
-`/config/svcmgr/services/<name>.svc`, not on the wire — see
+The provider names (`timed`, `pwrmgr.shutdown`, `acpid.power`, and, in a test image only,
+`pwrmgr.deny` and `acpid.deny`) are published by svcmgr's provider path on each provider's launch.
+Recipes for all svcmgr-supervised services live on disk at
+`/system/config/svcmgr/services/<name>.svc`, not on the wire — see
 [`services/svcmgr/docs/service-definitions.md`](../services/svcmgr/docs/service-definitions.md).
 
 A boot module runs only during bootstrap: devmgr starts its driver modules in its IOMMU and boot
@@ -212,7 +212,7 @@ kernel-object caps (`AddressSpace`, `CSpace`, main `Thread`, init-logd
 `Thread`) to procmgr in the first `procmgr_labels::REGISTER_INIT_TEARDOWN`
 round, so procmgr's death observers are bound before real-logd can release
 init-logd. After the handover reply (svcmgr replies immediately, then reads the signed recipes of
-`/config/svcmgr/services/`, binds the endowed substrate bind-only, and
+`/system/config/svcmgr/services/`, binds the endowed substrate bind-only, and
 launches every defined-but-unparked service — `logd`, the `timed` and
 `pwrmgr` providers, `entropyd`, and `terminal` on a normal boot, plus any staged test
 recipes such as `svctest.svc` / `usertest.svc` and the co-staged

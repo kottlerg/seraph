@@ -9,8 +9,8 @@ test hotplug` follows an arrival from the slot to a bound driver, and a removal 
 slot, under each hotplug control. The disk mode (`hotplug-check disk`) proves vfsd's handling of a
 disk removed and added again behind a root port, its resolution of a named partition on the disk the
 storage statement binds it to, added after start, beside a copy at another location, and the loss of
-its root filesystem's driver. It is gated and opt-in: its recipes live in `/config/svcmgr/tests/`,
-and only the `hotplug` case stages them, each for its own boots.
+its root filesystem's driver. It is gated and opt-in: its recipes live in
+`/system/config/svcmgr/tests/`, and only the `hotplug` case stages them, each for its own boots.
 
 ---
 

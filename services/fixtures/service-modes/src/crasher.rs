@@ -82,7 +82,7 @@ fn fault_main() -> !
 }
 
 /// The `boot-fault` role's token, in its namespace (`/data/crasher-boot` in
-/// its recipe, `rootfs/config/svcmgr/tests/crasher-boot.svc`). The data
+/// its recipe, `rootfs/system/config/svcmgr/tests/crasher-boot.svc`). The data
 /// partition ships it (`rootfs/data/crasher-boot/die-early`), and svctest's
 /// `svcmgr_boot_death` phase writes it again.
 const BOOT_FAULT_TOKEN: &str = "/die-early";
@@ -144,7 +144,7 @@ fn check_env()
     }
 }
 
-/// Assert cwd survived the (re)spawn: the recipe declares `cwd = /tests/fixtures`,
+/// Assert cwd survived the (re)spawn: the recipe declares `cwd = /system/tests/fixtures`,
 /// where this binary lives. A **relative** lookup of `service-modes`
 /// resolves through the child's `current_dir_cap`; if cwd were dropped on
 /// restart that cap is zero and the lookup fails. The path is relative (no

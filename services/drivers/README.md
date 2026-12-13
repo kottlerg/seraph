@@ -212,7 +212,7 @@ The full driver lifecycle is specified in
 | [`iommu/store/`](iommu/store/README.md) | Library | The table-page store both IOMMU drivers build their translation structures in: zeroed pages from memmgr, mapped, with their physical addresses |
 | [`iommu/vtd/`](iommu/vtd/README.md) | Binary + library | VT-d IOMMU driver (x86-64) — devmgr-spawned at boot; programs the remapping units' tables and confines each DMA-capable device to its own domain |
 | [`test-dma/`](test-dma/README.md) | Binary | Test-only driver for QEMU's `edu` device — svctest checks a mapped DMA copy arrives and one to an unmapped IOVA is stopped |
-| [`test-fault/`](test-fault/README.md) | Binary | Test-only fault-injection driver, installed in `/tests/drivers/` and bound through `BIND_DRIVERS` — serves and dies on request, never reports ready, or fails its bootstrap, so svctest exercises devmgr's settle bound, orphan teardown, and driver withdrawal |
+| [`test-fault/`](test-fault/README.md) | Binary | Test-only fault-injection driver, installed in `/system/tests/drivers/` and bound through `BIND_DRIVERS` — serves and dies on request, never reports ready, or fails its bootstrap, so svctest exercises devmgr's settle bound, orphan teardown, and driver withdrawal |
 
 ---
 

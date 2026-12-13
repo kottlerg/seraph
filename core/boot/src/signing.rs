@@ -305,7 +305,7 @@ mod tests
     }
 
     /// The install path of the module the refusal tests load.
-    const DEVMGR: &[u8] = b"/services/devmgr";
+    const DEVMGR: &[u8] = b"/system/services/devmgr";
 
     // Defect caught: a tampered, renamed, misused or unsigned object, or one
     // signed by a key the store does not trust, loaded rather than refused,
@@ -338,7 +338,7 @@ mod tests
             Refusal::Failed(RecordFailure::BodyHash)
         );
         assert_eq!(
-            refused(&object, Role::BootModule, b"/services/vfsd"),
+            refused(&object, Role::BootModule, b"/system/services/vfsd"),
             Refusal::Failed(RecordFailure::Name)
         );
         assert_eq!(
@@ -372,7 +372,7 @@ mod tests
                 .unwrap_err()
         );
         assert!(
-            message.contains("/services/devmgr") && message.contains("BodyHash"),
+            message.contains("/system/services/devmgr") && message.contains("BodyHash"),
             "{message}"
         );
     }

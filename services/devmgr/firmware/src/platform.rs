@@ -406,7 +406,7 @@ mod tests
                 roles: objsig::RoleSet::of(&[objsig::Role::BootModule]),
                 arch: objsig::Arch::Riscv64,
                 body_hash: [0; 64],
-                name: b"/config/devmgr/platform/qemu-virt.platform",
+                name: b"/system/config/devmgr/platform/qemu-virt.platform",
             },
             certificate: None,
             signature: &[0; objsig::composite::SIGNATURE_LEN],

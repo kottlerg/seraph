@@ -553,7 +553,7 @@ pub struct ProvidedName
 /// Directory svcmgr scans for service definitions. Absolute path
 /// against svcmgr's `system_root_cap`. That cap is universal, so
 /// absolute lookups via `std::fs` resolve normally.
-pub const SERVICES_DIR: &str = "/config/svcmgr/services";
+pub const SERVICES_DIR: &str = "/system/config/svcmgr/services";
 
 #[cfg(test)]
 mod tests
@@ -581,7 +581,7 @@ mod tests
     fn recipe(name: &str, actuator: bool) -> Definition
     {
         let mut contents = String::from(
-            "binary = /services/x\nrestart = on_failure\ncritical = no\nnamespace = none\n\
+            "binary = /system/services/x\nrestart = on_failure\ncritical = no\nnamespace = none\n\
              provides = p:auth\n",
         );
         if actuator
@@ -609,7 +609,7 @@ mod tests
     {
         let value = if holds { "yes" } else { "no" };
         let contents = format!(
-            "binary = /services/x\nrestart = on_failure\ncritical = no\nnamespace = none\n\
+            "binary = /system/services/x\nrestart = on_failure\ncritical = no\nnamespace = none\n\
              entropy_authority = {value}\n"
         );
         parse::parse(name, &contents).expect("valid recipe")
@@ -658,7 +658,7 @@ mod tests
     {
         let value = if holds { "yes" } else { "no" };
         let contents = format!(
-            "binary = /services/x\nrestart = on_failure\ncritical = no\nnamespace = none\n\
+            "binary = /system/services/x\nrestart = on_failure\ncritical = no\nnamespace = none\n\
              pmu_authority = {value}\n"
         );
         parse::parse(name, &contents).expect("valid recipe")
@@ -710,7 +710,7 @@ mod tests
             }
         };
         let contents = format!(
-            "binary = /services/x\nrestart = on_failure\ncritical = no\nnamespace = none\n{}{}",
+            "binary = /system/services/x\nrestart = on_failure\ncritical = no\nnamespace = none\n{}{}",
             line("provides", provides),
             line("seed", seed)
         );

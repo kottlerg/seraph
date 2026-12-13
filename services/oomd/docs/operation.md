@@ -52,12 +52,12 @@ holds; one past 600 000 ms (`DURATION_MAX_MS`, ten minutes) is clamped to it, lo
 `OOMD_STOP` other than `yes` or `no` is logged and gives advice, so a misspelt setting stops
 nothing.
 
-The shipped recipe, `rootfs/config/svcmgr/services/oomd.svc`, sets the defaults. crashd's shipped
-recipe holds a fault declined for want of memory for 10 000 ms (`CRASHD_OOM_STALL_MS`), longer than
-the grace and the cooldown together, so a fault held from the level's rise outlasts the first two
-acts and the time after the second in which its stop's memory comes back. An act past the stall,
-due when the stops before it gave back too little to lift the level, finds the fault reported and
-declined: the stall bounds the hold, and does not grow with the ladder
+The shipped recipe, `rootfs/system/config/svcmgr/services/oomd.svc`, sets the defaults. crashd's
+shipped recipe holds a fault declined for want of memory for 10 000 ms (`CRASHD_OOM_STALL_MS`),
+longer than the grace and the cooldown together, so a fault held from the level's rise outlasts the
+first two acts and the time after the second in which its stop's memory comes back. An act past the
+stall, due when the stops before it gave back too little to lift the level, finds the fault reported
+and declined: the stall bounds the hold, and does not grow with the ladder
 ([services/crashd/docs/operation.md](../../crashd/docs/operation.md) § Hold, The stall and oomd's
 ladder). svctest's boot stages a test recipe with `OOMD_COOLDOWN_MS=1000`, and crashd's test recipe
 a stall of 5000 ms, still longer than the grace and the cooldown together (3000 ms).

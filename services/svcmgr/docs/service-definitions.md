@@ -1,6 +1,6 @@
 # `.svc` Service Definitions
 
-Authoritative spec for the `/config/svcmgr/services/<name>.svc` files
+Authoritative spec for the `/system/config/svcmgr/services/<name>.svc` files
 svcmgr reads at `HANDOVER_COMPLETE` to reconcile the substrate
 registrations init delivers in the handover endowment with the on-disk
 service recipes.
@@ -14,7 +14,7 @@ recipe travels on the wire.
 
 ## Filesystem layout
 
-* Directory: `/config/svcmgr/services/`
+* Directory: `/system/config/svcmgr/services/`
 * Filename: `<name>.svc`. The `<name>` portion is the key under which
   the service is reconciled with svcmgr — for a substrate service, the
   `name` carried in its
@@ -22,16 +22,16 @@ recipe travels on the wire.
   `<name>` is 1 to `ipc::svcmgr_labels::NAME_MAX` (64) bytes, the svcmgr
   protocol's one name limit; a longer name is a parser error.
   Filenames are ASCII; case-sensitive `.svc` suffix.
-* Files are shipped via `rootfs/config/svcmgr/services/` and installed
+* Files are shipped via `rootfs/system/config/svcmgr/services/` and installed
   into the sysroot by xtask's recursive `install_rootfs` copy (see
   [Build System](../../../docs/build-system.md#build-output-the-sysroot)). No
   build-system change is required to add a new recipe — drop the
-  file in `rootfs/config/svcmgr/services/` and rebuild.
+  file in `rootfs/system/config/svcmgr/services/` and rebuild.
 * Every file is signed in the configuration role under its install path, and the directory's
   `index` file, which the pack writes from the files the directory holds, is signed under
-  `/config/svcmgr/services/index` ([docs/signing.md](../../../docs/signing.md) § Configuration).
-  A directory holds only `.svc` files and its index. A recipe edited on an image is refused until
-  it is signed again, which the repack path (`cargo xtask mkdisk --repack-only`) does.
+  `/system/config/svcmgr/services/index` ([docs/signing.md](../../../docs/signing.md) §
+  Configuration). A directory holds only `.svc` files and its index. A recipe edited on an image is
+  refused until it is signed again, which the repack path (`cargo xtask mkdisk --repack-only`) does.
 
 ## Grammar
 
@@ -43,8 +43,8 @@ Unknown keys are **hard errors** — a typo cannot silently degrade a
 service.
 
 ```
-# /tests/svctest — services-surface test harness.
-binary    = /tests/svctest
+# /system/tests/svctest — services-surface test harness.
+binary    = /system/tests/svctest
 priority  = 10
 sched_max = 21
 argv      = svctest run
@@ -270,9 +270,9 @@ through `QUERY_ENDPOINT`, which refuses a seed-only name and never yields `GRANT
 |---|---|---|---|
 | `rootfs.root` | svcmgr (endowed `rootfs.root` SEND) | badged SEND on vfsd's namespace endpoint at its synthetic root, with full namespace rights: the namespace root, which crosses mounts (derived from init's system-root cap) | no |
 | `pwrmgr.shutdown` | svcmgr (`pwrmgr.svc` provider) | `SHUTDOWN_AUTHORITY`-badged SEND on pwrmgr's service endpoint | no |
-| `pwrmgr.deny` | svcmgr (`pwrmgr.svc` provider) | no-authority SEND on pwrmgr's service endpoint (negative-test twin) | yes |
+| `pwrmgr.deny` | svcmgr (the test `pwrmgr.svc` provider, test images only) | no-authority SEND on pwrmgr's service endpoint (negative-test twin) | yes |
 | `acpid.power` | svcmgr (`acpid.svc` provider) | `POWER_AUTHORITY`-badged SEND on acpid's service endpoint, gating `SLEEP`, `RESET` and `WAIT_EVENT` (seeded by pwrmgr only) | no |
-| `acpid.deny` | svcmgr (`acpid.svc` provider) | no-authority SEND on acpid's service endpoint (negative-test twin) | yes |
+| `acpid.deny` | svcmgr (the test `acpid.svc` provider, test images only) | no-authority SEND on acpid's service endpoint (negative-test twin) | yes |
 | `timed` | svcmgr (`timed.svc` provider) | un-badged SEND on timed's service endpoint (wall-clock) | yes |
 | `svcmgr` | svcmgr (its own service endpoint) | `PUBLISHED_SEND_BADGE`-badged SEND on svcmgr's own service endpoint (no verb-bit) | yes |
 | `svcmgr.grant` | svcmgr (its own service ep) | `PUBLISHED_SEND_BADGE`-badged `SEND\|GRANT` on svcmgr's own service endpoint (no verb-bit), svctest's test twin for requests that carry caps, which svcmgr deletes; its seeds keep `GRANT` (seeded by svctest only) | no |
@@ -320,6 +320,13 @@ seed-only ([ipc-interface.md § Label 4](ipc-interface.md#label-4-query_endpoint
 ```
 provides = pwrmgr.shutdown:auth pwrmgr.deny:deny
 ```
+
+A `:deny` name exists only for a test to resolve, so a recipe that provides one is a test feature:
+the image packer makes an image staging one a test image and the image check refuses one in the
+default image ([Testing](../../../docs/testing.md) § Harnesses). pwrmgr's and acpid's default
+recipes provide no `:deny` name; their test recipes under `/system/config/svcmgr/tests/`, which the
+test images stage over them ([Testing](../../../docs/testing.md) § Gating), add `pwrmgr.deny:deny`
+and `acpid.deny:deny`.
 
 A `:grant` name is for a server whose clients hand it capabilities: sessiond's interfaces hand it
 each session's end queue, death relay and stdio rings. A seeder of the name can send the provider
@@ -381,7 +388,7 @@ one exception is a first launch that dies before its bootstrap request, whose
 receives on the endpoint then ([restart-protocol.md](restart-protocol.md#death-detection)).
 
 ```
-binary    = /services/logd
+binary    = /system/services/logd
 restart   = on_failure
 critical  = yes
 namespace = none
@@ -431,11 +438,11 @@ fails, or a queue svcmgr could not make, leaves the slot absent. A recipe that d
 is not recognised is created demand-paged and gets no such slot.
 
 ```
-binary            = /services/pwrmgr
+binary            = /system/services/pwrmgr
 restart           = on_failure
 critical          = no
 namespace         = none
-provides          = pwrmgr.shutdown:auth pwrmgr.deny:deny
+provides          = pwrmgr.shutdown:auth
 seed              = devmgr.shutdown acpid.power
 shutdown_actuator = pwrmgr.shutdown
 ```
@@ -453,14 +460,14 @@ and Debug Authority); this key is the only path that mints it, so an image whose
 nowhere has no attach path. A holder declares itself undebuggable to procmgr itself
 (`DECLARE_NO_DEBUG`), so no holder attaches to another or to itself. The crash service's recipe,
 `crashd.svc`, sets it ([services/crashd/README.md](../../crashd/README.md)), as does the GDB
-stub's template, `config/svcmgr/debug/gdbstub.svc`
+stub's template, `system/config/svcmgr/debug/gdbstub.svc`
 ([services/gdbstub/README.md](../../gdbstub/README.md)).
 
 `debug_authority = yes` alongside `log_sink = yes` is a parser error: the log sink's round is
 minted from the log-sink sources and has no slot for it.
 
 ```
-binary          = /services/crashd
+binary          = /system/services/crashd
 restart         = on_failure
 critical        = no
 namespace       = none
@@ -506,7 +513,7 @@ default image's holder is entropyd ([services/entropyd/README.md](../../entropyd
 The key is a core role, so the [`oom_stop`](#oom_stop) rule never stops the holder.
 
 ```
-binary            = /services/entropyd
+binary            = /system/services/entropyd
 restart           = on_failure
 critical          = no
 namespace         = none
@@ -571,7 +578,7 @@ instance ends, procmgr destroys what is left of its subtree, so no process the s
 outlives it, a candidate it listed is gone with it, and its next instance starts with none.
 
 ```
-binary      = /tests/fixtures/service-modes
+binary      = /system/tests/fixtures/service-modes
 argv        = service-modes stopsrc
 restart     = always
 critical    = no
@@ -610,7 +617,7 @@ an `on_failure` or `always` service restarts while its budget lasts
 ([Restart Protocol](restart-protocol.md)).
 
 ```
-binary    = /tests/fixtures/service-modes
+binary    = /system/tests/fixtures/service-modes
 argv      = service-modes crasher worker-fault
 restart   = on_failure
 critical  = no
@@ -670,12 +677,12 @@ does not affect whether a stop-authority holder may stop the service.
 ## Device class files
 
 devmgr's device classes are configured from class files, not from source. svcmgr reads the signed
-`index` of `/config/devmgr/classes/` and every `<class>.class` file it names, shipped from
-`rootfs/config/devmgr/classes/`, each through procmgr's `READ_VERIFIED` in the configuration role,
-before it sends `SET_DRIVERS_DIR`; it parses only the verified bodies. A named file that is
-missing or refused is reported and passed over, a file of the directory the index does not name
-is reported and not read, and an index that is missing or refused leaves no class configured. The
-files are signed as the recipes are, the index under `/config/devmgr/classes/index`. For each file
+`index` of `/system/config/devmgr/classes/` and every `<class>.class` file it names, shipped from
+`rootfs/system/config/devmgr/classes/`, each through procmgr's `READ_VERIFIED` in the configuration
+role, before it sends `SET_DRIVERS_DIR`; it parses only the verified bodies. A named file that is
+missing or refused is reported and passed over, a file of the directory the index does not name is
+reported and not read, and an index that is missing or refused leaves no class configured. The files
+are signed as the recipes are, the index under `/system/config/devmgr/classes/index`. For each file
 it sends devmgr `devmgr_labels::MINT_CLASS_SEND`, on a `CLASS_AUTHORITY`-badged derivation of its
 endowed badge-0 devmgr-registry source, and publishes the class SEND devmgr replies with seed-only
 as `devmgr.class.<stem>`, `<stem>` being the file name without `.class`
@@ -716,7 +723,7 @@ init requests the `block` class SEND itself, for vfsd's root mount.
 
 ## Reconciliation
 
-At `HANDOVER_COMPLETE` svcmgr reads the recipes of `/config/svcmgr/services/`, parses each
+At `HANDOVER_COMPLETE` svcmgr reads the recipes of `/system/config/svcmgr/services/`, parses each
 `<name>.svc`, and reconciles against the pending-registration table
 (substrate triples parked from the handover endowment):
 

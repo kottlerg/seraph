@@ -88,7 +88,7 @@ const ACCOUNTS: [Account; 2] = [
 
 /// The svcmgr recipe that runs ubench, which the userspace account's image
 /// boots staged among the services (services/ubench/README.md).
-const UBENCH_RECIPE: &str = "config/svcmgr/services/ubench.svc";
+const UBENCH_RECIPE: &str = "system/config/svcmgr/services/ubench.svc";
 
 /// Entry point for `cargo xtask path-account`.
 pub fn run(ctx: &Context, args: &PathAccountArgs) -> Result<()>
@@ -243,7 +243,7 @@ impl<'a> Resolver<'a>
     }
 
     /// The text of the image of program `name`: the placed image of that
-    /// name, or of a path whose file is that name (`/tests/fixtures/programs/fsbench`).
+    /// name, or of a path whose file is that name (`/system/tests/fixtures/programs/fsbench`).
     fn text_of(&self, name: &str) -> Result<Range<u64>>
     {
         let mut found = self
@@ -355,9 +355,9 @@ fn nearest_symbol(symbols: &[(u64, String)], vaddr: u64) -> String
 
 /// The file in the sysroot of the image a boot placed as `name`: the
 /// kernel's installed image, which keeps its symbols; a process's by the path
-/// procmgr was given (`/services/drivers/virtio-blk`), the filesystem
+/// procmgr was given (`/system/services/drivers/virtio-blk`), the filesystem
 /// service for a `fatfs:<mount>` instance, or else the file of that name
-/// under `services/`, `tests/` or `programs/`.
+/// under `system/services/`, `system/tests/` or `programs/`.
 fn image_file(ctx: &Context, name: &str) -> Result<PathBuf>
 {
     if name == KERNEL
@@ -370,9 +370,9 @@ fn image_file(ctx: &Context, name: &str) -> Result<PathBuf>
     }
     if name.starts_with("fatfs:")
     {
-        return Ok(ctx.sysroot.join("services/fs/fatfs"));
+        return Ok(ctx.sysroot.join("system/services/fs/fatfs"));
     }
-    let mut dirs: Vec<PathBuf> = ["services", "tests", "programs"]
+    let mut dirs: Vec<PathBuf> = ["system/services", "system/tests", "programs"]
         .iter()
         .map(|d| ctx.sysroot.join(d))
         .collect();

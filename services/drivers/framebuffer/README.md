@@ -71,8 +71,8 @@ stream for at most logd's `SINK_STALL_MS` once, after which logd queues and then
 the lines meant for the framebuffer until the driver writes again, and keeps writing them to serial
 and retaining them in its history. A sink whose writer logd cannot spawn is absent: it writes
 nothing and holds no sender ([logd IPC Interface](../../logd/docs/ipc-interface.md#output-sinks)
-§ Output sinks). devmgr creates it with its install path `/services/drivers/framebuffer` as its
-`argv[0]`, under which procmgr's `LIST_PROCESSES` names it to a debugger.
+§ Output sinks). devmgr creates it with its install path `/system/services/drivers/framebuffer` as
+its `argv[0]`, under which procmgr's `LIST_PROCESSES` names it to a debugger.
 
 ---
 

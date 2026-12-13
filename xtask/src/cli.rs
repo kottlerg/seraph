@@ -158,7 +158,7 @@ subcommands! {
         /// Mirror `rootfs/` into the sysroot, re-synthesise test fixtures,
         /// choose the harness, the bootloader knobs and the log-level
         /// configuration the image boots, and regenerate `disk.img` without
-        /// invoking cargo. The mirror is authoritative over `config/`+`data/`
+        /// invoking cargo. The mirror is authoritative over `system/config/`+`data/`
         /// (deletions in `rootfs/` are pruned); use `--repack-only` to pack a
         /// hand-staged sysroot without it (the repository's data files, the
         /// log-level configuration among them, are installed either way; pack
@@ -972,13 +972,13 @@ args! {
 
         /// Stage the svctest boot with the fixture set SET on the services
         /// layer: every recipe that starts a program, or another
-        /// services-layer harness, removed from `config/svcmgr/services/`;
+        /// services-layer harness, removed from `system/config/svcmgr/services/`;
         /// svctest's recipe, sessiond's test recipe, the set's fixture
         /// recipes, crashd's test recipe (no crashd for `crash-endpoint`),
         /// and oomd's and logdisk's test recipes copied into it from
-        /// `config/svcmgr/tests/`, every
+        /// `system/config/svcmgr/tests/`, every
         /// other fixture's recipe removed from it; the test class files of
-        /// `config/devmgr/tests/` copied into `config/devmgr/classes/`; and
+        /// `system/config/devmgr/tests/` copied into `system/config/devmgr/classes/`; and
         /// the set's record written into the staged recipe's `env` line as
         /// `SVCTEST_FIXTURES`, with `SVCTEST_PHASES` for a set that selects
         /// phases, which svctest checks the image against. The pack then
@@ -988,7 +988,7 @@ args! {
         pub svctest: Option<SvctestSet>,
 
         /// Stage the ubench boot: ubench's recipe copied from
-        /// `config/svcmgr/tests/` into `config/svcmgr/services/` on the
+        /// `system/config/svcmgr/tests/` into `system/config/svcmgr/services/` on the
         /// services layer, as `--svctest` stages svctest's: every recipe that
         /// starts a program, or another services-layer harness, removed,
         /// logdisk's recipe removed, svctest's fixture recipes removed, and
@@ -1009,7 +1009,7 @@ args! {
         pub knob: Vec<Knob>,
 
         /// Install FILE as the log-level configuration init reads
-        /// (`/config/init/log-levels.conf`) in place of the repository's
+        /// (`/system/config/init/log-levels.conf`) in place of the repository's
         /// `services/init/log-levels.conf`, which mkdisk installs without it.
         /// Refused unless init's parser accepts every line.
         #[arg(long, value_name = "FILE")]

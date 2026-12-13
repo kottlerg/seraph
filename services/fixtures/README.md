@@ -3,17 +3,17 @@
 The test fixtures: the binaries the harnesses (`svctest`, `usertest`, `ubench`) spawn, and that no
 other process runs. Each is a test feature
 ([docs/testing.md](../../docs/testing.md) § Sysroot layout): it installs under
-`/tests/fixtures/` and reaches a disk image only through a harness's staging.
+`/system/tests/fixtures/` and reaches a disk image only through a harness's staging.
 
 Where a fixture installs sets the signing role it is signed under
 ([docs/signing.md](../../docs/signing.md)):
 
 - A fixture a harness spawns as a program installs at
-  `/tests/fixtures/programs/<name>`, whose `programs` component gives it the program role, the
-  role of a process a program may start.
-- A fixture a harness recipe starts as a service installs at `/tests/fixtures/<name>`, with the
-  service role. Its recipe is under `/config/svcmgr/tests/` and is staged only by the harness
-  that runs it.
+  `/system/tests/fixtures/programs/<name>`, whose `programs` component gives it the program role,
+  the role of a process a program may start.
+- A fixture a harness recipe starts as a service installs at `/system/tests/fixtures/<name>`, with
+  the service role. Its recipe is under `/system/config/svcmgr/tests/` and is staged only by the
+  harness that runs it.
 
 A fixture has no tester crate of its own: the harness that spawns it runs its checks, as a phase of
 `svctest` ([services/svctest/README.md](../svctest/README.md)).
@@ -22,7 +22,7 @@ A fixture has no tester crate of its own: the harness that spawns it runs its ch
 
 ## Program fixtures
 
-Installed at `/tests/fixtures/programs/<name>`.
+Installed at `/system/tests/fixtures/programs/<name>`.
 
 | Crate | Purpose |
 |---|---|
@@ -48,7 +48,7 @@ The other program fixtures keep a binary of their own, each for a reason the sha
 
 ## Service fixtures
 
-Installed at `/tests/fixtures/<name>`.
+Installed at `/system/tests/fixtures/<name>`.
 
 | Crate | Purpose |
 |---|---|

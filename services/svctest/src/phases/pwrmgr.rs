@@ -44,7 +44,7 @@ pub fn pwrmgr_cap_deny_phase(caps: &Caps)
 }
 
 /// The `reboot` role, run by the `reboot` test recipe
-/// (`rootfs/config/svcmgr/tests/reboot.svc`, which the
+/// (`rootfs/system/config/svcmgr/tests/reboot.svc`, which the
 /// `shutdown` case's reboot boot stages): drain the one-seed bootstrap round
 /// (`pwrmgr.shutdown`) and send `REBOOT` through it. On the success path
 /// the machine resets, which ends QEMU under `-no-reboot`; a reply, or no

@@ -149,10 +149,10 @@ pub fn phases() -> &'static [Phase]
 
 /// The serial driver's process name: its bundle entry name, its install
 /// path, which devmgr creates it with as its `argv[0]`.
-const SERIAL_NAME: &[u8] = b"/services/drivers/serial";
+const SERIAL_NAME: &[u8] = b"/system/services/drivers/serial";
 
 /// The framebuffer driver's process name, as the serial driver's.
-pub(super) const FRAMEBUFFER_NAME: &[u8] = b"/services/drivers/framebuffer";
+pub(super) const FRAMEBUFFER_NAME: &[u8] = b"/system/services/drivers/framebuffer";
 
 /// The line the phase sends at debug, which the serial sink, at its default
 /// level of info, must not write: the svctest cell's boot fails on it

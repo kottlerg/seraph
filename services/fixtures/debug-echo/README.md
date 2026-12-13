@@ -3,7 +3,8 @@
 Test-tier fixture that proves the debug port's transport: it answers fixed GDB remote serial
 protocol packets on the debug port, so the `debug-port` case drives a round trip from
 the host to a guest service and back without a debugger stub. It is gated and opt-in: its
-recipe lives in `/config/svcmgr/tests/`, and only the `debug-port` case stages it, for its own boot.
+recipe lives in `/system/config/svcmgr/tests/`, and only the `debug-port` case stages it, for its
+own boot.
 
 ---
 

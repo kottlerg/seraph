@@ -13,10 +13,10 @@ three-component path.
 integer). When it is omitted, the full benchmark runs 256 per read and per open and 64 per write,
 since every write goes through to the disk. The [`svctest`](../../svctest/README.md) phase
 `fs_crossover_bench` ([fs_ipc.rs](../../svctest/src/phases/fs_ipc.rs)) spawns `fsbench 8` from
-`/tests/fixtures/programs/fsbench`, enough to exercise every path at every size, and passes when it
-exits cleanly. The [`ubench`](../../ubench/README.md) suite spawns `fsbench` with no count, the full
-benchmark, whose lines the `bench` cell compares. `fsbench` is one of the test-only fixtures
-installed under `/tests/fixtures/programs/`, per [docs/testing.md § Sysroot
+`/system/tests/fixtures/programs/fsbench`, enough to exercise every path at every size, and passes
+when it exits cleanly. The [`ubench`](../../ubench/README.md) suite spawns `fsbench` with no count,
+the full benchmark, whose lines the `bench` cell compares. `fsbench` is one of the test-only
+fixtures installed under `/system/tests/fixtures/programs/`, per [docs/testing.md § Sysroot
 layout](../../../docs/testing.md#sysroot-layout).
 
 ---
@@ -30,7 +30,7 @@ services/fixtures/fsbench/
 └── src/
     ├── main.rs            # Fixture check, the timed inline and memory-cap read loops, then the
     │                      # timed write loops and their read-back
-    ├── open.rs            # The timed open of /services/fs/fatfs and its NS_LOOKUP count
+    ├── open.rs            # The timed open of /system/services/fs/fatfs and its NS_LOOKUP count
     └── unpinned.rs        # The windows of a client with no affinity, at more than one CPU
 ```
 
@@ -95,7 +95,7 @@ flush of the host's disk. Once the timed
 writes end, `fsbench` reads the 64 KiB back and panics on any page that differs from what it
 wrote.
 
-The `open` case then opens `/services/fs/fatfs`, a file three components deep that the root
+The `open` case then opens `/system/services/fs/fatfs`, a file three components deep that the root
 filesystem owns, after 8 untimed warm-up opens, the timed ones (as many as each read size: 256, or
 `ITERS`). Each sample is one `File::open`: vfsd forwards the whole path to the root filesystem,
 which walks all three components in one `NS_LOOKUP`

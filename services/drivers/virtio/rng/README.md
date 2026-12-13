@@ -28,13 +28,13 @@ region, auxiliary tier, no instance limit). Devmgr binds it to each matching vir
 carves the device's per-device capabilities (an `Mmio` cap for every range of the BARs its VirtIO
 register regions name, its interrupt: one MSI-X vector, else its own derivation of its line's
 `Interrupt` cap, a line another device shares included; and the device's DMA capability), and
-spawns this driver from the rootfs (`/services/drivers/virtio-rng`). It is not
+spawns this driver from the rootfs (`/system/services/drivers/virtio-rng`). It is not
 bootstrap-essential, so it loads lazily through devmgr's `SET_DRIVERS_DIR` subtree cap (see
 [docs/device-management.md](../../../../docs/device-management.md)). The driver reports
 `DRIVER_READY` on its devmgr query endpoint once its device is set up, immediately before its
 service loop, and devmgr serves its endpoint only after that report. Devmgr owns the service
 endpoint and mints clients a SEND badged with the `hwrng` class file's verb bits
-(`rootfs/config/devmgr/classes/hwrng.class`: `hwrng_protocol::READ_AUTHORITY`) via
+(`rootfs/system/config/devmgr/classes/hwrng.class`: `hwrng_protocol::READ_AUTHORITY`) via
 `devmgr_labels::QUERY_DEVICE` on the `devmgr.class.hwrng` class SEND (see [devmgr
 Responsibilities](../../../devmgr/docs/responsibilities.md#responsibilities)).
 

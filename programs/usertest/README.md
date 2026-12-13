@@ -1,7 +1,7 @@
 # usertest
 
 Programs-surface test orchestrator. Checks the per-program tester binaries
-under `/tests/programs/` against the testers its recipe names, spawns each,
+under `/system/tests/programs/` against the testers its recipe names, spawns each,
 and reports a pass/fail verdict from the child's exit status, per the
 harness model in [docs/testing.md](../../docs/testing.md).
 
@@ -15,13 +15,13 @@ for the tester's exit status and the end of both streams within the run's bound 
 ## Testers
 
 The recipe's env entry `TESTERS` names the testers the image holds, entries joined by `;`
-(`rootfs/config/svcmgr/tests/usertest.svc`); a new tester is added to it. The list is written by
-hand rather than derived from the build, so a build or a staging that drops or renames a tester
-fails the run instead of shrinking it. Before any tester starts, `usertest` compares the files
-under `/tests/programs/` with the list: each tester named and absent, and each present and
-unnamed, is a FAIL line of its own (`<tester>: FAIL, not in /tests/programs`,
-`<tester>: FAIL, not named in TESTERS`), and an unnamed one is not run. An empty or missing list,
-a tester named twice, and a `TESTER_SEEDS` entry for a tester the list does not name fail the run
+(`rootfs/system/config/svcmgr/tests/usertest.svc`); a new tester is added to it. The list is written
+by hand rather than derived from the build, so a build or a staging that drops or renames a tester
+fails the run instead of shrinking it. Before any tester starts, `usertest` compares the files under
+`/system/tests/programs/` with the list: each tester named and absent, and each present and unnamed,
+is a FAIL line of its own (`<tester>: FAIL, not in /system/tests/programs`,
+`<tester>: FAIL, not named in TESTERS`), and an unnamed one is not run. An empty or missing list, a
+tester named twice, and a `TESTER_SEEDS` entry for a tester the list does not name fail the run
 before any tester starts.
 
 The env entry `TESTER_BOUND_MS` bounds each tester's run, from its spawn to its exit and the end of
@@ -75,8 +75,8 @@ programs/usertest/
 ```
 
 `usertest` ships no per-program testers itself. Each program under `programs/<name>/` may ship a
-tester at `programs/<name>/tester/`; the tester binary lands at `/tests/programs/<name>`, is named
-in the recipe's `TESTERS` (§ Testers), and is discovered at runtime, per [docs/testing.md §
+tester at `programs/<name>/tester/`; the tester binary lands at `/system/tests/programs/<name>`, is
+named in the recipe's `TESTERS` (§ Testers), and is discovered at runtime, per [docs/testing.md §
 Per-program tester protocol](../../docs/testing.md#per-program-tester-protocol).
 
 ---

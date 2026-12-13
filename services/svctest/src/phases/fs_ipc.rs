@@ -276,10 +276,10 @@ pub fn fs_crossover_bench_phase(_: &Caps)
 {
     use std::process::Command;
 
-    let mut child = Command::new("/tests/fixtures/programs/fsbench")
+    let mut child = Command::new("/system/tests/fixtures/programs/fsbench")
         .arg(FSBENCH_PHASE_ITERS)
         .spawn()
-        .expect("spawn /tests/fixtures/programs/fsbench failed");
+        .expect("spawn /system/tests/fixtures/programs/fsbench failed");
     let status = child.wait().expect("fsbench wait failed");
     assert!(status.success(), "fsbench did not exit cleanly: {status}");
 }

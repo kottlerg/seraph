@@ -328,7 +328,8 @@ This makes the mechanism agnostic to:
 
 ## Summarized By
 
-[Capability Model](capability-model.md), [Storage](storage.md),
+[Application Model](application-model.md), [Capability Model](capability-model.md),
+[Filesystem Layout](filesystem-layout.md), [Storage](storage.md),
 [runtime/ruststd/README.md](../runtime/ruststd/README.md),
 [services/procmgr/README.md](../services/procmgr/README.md),
 [`.svc` Service Definitions](../services/svcmgr/docs/service-definitions.md),

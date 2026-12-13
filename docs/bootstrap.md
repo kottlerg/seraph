@@ -27,7 +27,12 @@ against it before it parses it. The ESP is derived from the root filesystem: the
 bootstrap closure, what is needed to reach the root filesystem and begin loading from it, and every
 object on the ESP is a copy of an installed file, used during bootstrap alone, apart from the IOMMU
 driver's image, a copy of which devmgr keeps for the driver's restart
-([boot-media.md](boot-media.md)).
+([boot-media.md](boot-media.md)). Design intent: two files are not copies, the root keys the
+bootloader writes under `\EFI\seraph\keys\` from a trust request
+([#2124](https://github.com/kottlerg/seraph/issues/2124)), and the bundle index a machine's local
+signer signs for a bundle that differs from the image's
+([#1416](https://github.com/kottlerg/seraph/issues/1416); [boot-media.md](boot-media.md)
+§ Installed Copies).
 
 Boot-time configuration on disk consists of only the two ESP files
 named above, the optional presence-only `\EFI\seraph\nokaslr` KASLR

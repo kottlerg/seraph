@@ -219,16 +219,17 @@ subcommands! {
         /// xtask/README.md).
         ReviewLedger(ReviewLedgerArgs),
 
-        /// Print the scope of a release review as JSON, in pages of bounded
-        /// size with a digest each: the range's files, its first-parent units
-        /// and their files, and the open Issues (see xtask/README.md).
+        /// Write the scope of a release review, with its digests, as a workflow
+        /// data script and print its path: the range's files, its first-parent
+        /// units and their files, and the open Issues (see xtask/README.md).
         ReleaseScope(ReleaseScopeArgs),
 
-        /// Print the scope of a threat audit of one section of
-        /// `docs/threat-model.md` as JSON with a digest: the section's blocks
-        /// verbatim, the files its mitigations and coverage name, the
-        /// references that resolve to nothing, the reviewer shards, and the
-        /// open Issues in pages (see xtask/README.md).
+        /// Write the scope of a threat audit of one section of
+        /// `docs/threat-model.md`, with its digest, as a workflow data script
+        /// and print its path: the section's blocks verbatim, the files its
+        /// mitigations and coverage name, the references that resolve to
+        /// nothing, the reviewer shards, and the open Issues (see
+        /// xtask/README.md).
         ThreatScope(ThreatScopeArgs),
 
         /// Replace a GitHub Issue's body from a file, refusing an empty body or
@@ -1919,30 +1920,7 @@ args! {
         /// The candidate head the range ends at.
         #[arg(long, default_value = "HEAD")]
         pub head: String,
-
-        /// The most entries one page holds: a range file, an open Issue, or a
-        /// file of a unit (a unit with no file counts one).
-        #[arg(long, default_value_t = 200, value_parser = parse_page_entries)]
-        pub page_entries: u64,
-
-        /// Print page `<list>:<n>` (1-based) of `files`, `units`, or `issues`
-        /// instead of the summary.
-        #[arg(long, value_name = "LIST:N")]
-        pub page: Option<String>,
     }
-}
-
-/// The value parser of `--page-entries`: a count of at least 1.
-fn parse_page_entries(text: &str) -> Result<u64, String>
-{
-    let value: u64 = text
-        .parse()
-        .map_err(|err: std::num::ParseIntError| err.to_string())?;
-    if value == 0
-    {
-        return Err(format!("{value} is not in 1..{}", u64::MAX));
-    }
-    Ok(value)
 }
 
 // ── ThreatScope ───────────────────────────────────────────────────────────────
@@ -1959,21 +1937,7 @@ args! {
         #[arg(long, default_value = "HEAD")]
         pub head: String,
 
-        /// The most open Issues one page holds.
-        #[arg(long, default_value_t = 200, value_parser = parse_page_entries)]
-        pub page_entries: u64,
-
-        /// Print page `issues:<n>` (1-based) of the open Issues instead of the
-        /// summary, from the list `--issues` names.
-        #[arg(long, value_name = "issues:N", requires = "issues")]
-        pub page: Option<String>,
-
-        /// The open Issues' digest a summary printed: a page is cut from the
-        /// list that summary saved, not from the tracker as it stands.
-        #[arg(long, value_name = "DIGEST")]
-        pub issues: Option<String>,
-
-        /// Print the summary of a section whose scope is incomplete (a
+        /// Write the scope of a section whose scope is incomplete (a
         /// Mitigations item naming no file, or a reference resolving to
         /// nothing) instead of refusing it.
         #[arg(long)]

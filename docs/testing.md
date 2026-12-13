@@ -832,6 +832,18 @@ different thread or process counts (`ubench.fault_scaling threads=`, `ubench.fau
 one row at different CPU counts, includes that slowdown beside what the measured threads cost each
 other in the guest. The slowdown is a property of the reference host, not of the system's code.
 
+A host-mode line can also read several times high in one boot for causes below the reference host:
+in one set of boots (#2301), `ubench.tlb_reach mib=256` read a p50 of 1562301 cycles in one boot
+against about 196000 in the boots beside it, and `mib=4` 1.9 times high in the same boot, with the
+guest's mappings and the host's huge-page backing the same in every boot. Such a cause adds time and
+never takes it away, so the report's figure for a measurement is its lowest p50 over the boots, and
+a slow boot does not move it. `bench-check --mode host` prints a `WARNING:` line for each
+measurement whose highest p50 over the runs is more than twice its lowest, naming the measurement,
+both values and the run of each. It tells the reader that a boot read the line high, which neither
+that boot's log nor the report's lowest p50 shows; in a set most of whose boots read high, the
+lowest may come from the one boot that did not. The warning gates nothing and asks nothing of a PR,
+as host mode gates nothing.
+
 A PR states a performance purpose when its body states that its purpose is to make a benchmarked
 path faster, or rests a claim on the time a benchmark measures. Such a PR, unless its changes
 outside Markdown are all inert, owes the host-mode runs above, 5 of each boot, at a head that covers
@@ -848,7 +860,7 @@ host runs take the same report once per release candidate (Coverage tiers, Relea
 time that PRs with no performance purpose moved is seen before the tag. The bands and the baselines
 are calibrated together, from 10 runs of each boot (`cargo xtask bench-baseline --host --all
 --bands`), and again when the reference host, its kernel or its QEMU changes, as `bench-check`'s
-`WARNING:` lines show.
+`WARNING:` lines on the baselines' `ENV` show.
 
 The bound on the cost confinement adds to a block transfer
 ([device-management.md](device-management.md#dma-authorisation) § DMA Authorisation) is measured

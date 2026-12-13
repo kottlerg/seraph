@@ -70,7 +70,7 @@ The root filesystem holds `/system`, with `kernel` (the kernel and the bootloade
 root filesystem's own `/data` when the partition is absent ([Storage](storage.md) § GPT Role-GUID
 Discovery). Logs and cores are written under `/log` and `/crash`. A session's leader receives
 sessiond's recipe namespace, the system root in the default image
-([Session Supervision](session-supervision.md) § sessiond and usermgr). No owner, view or app
+([Session Supervision](session-supervision.md) § Today). No owner, view or app
 exists.
 
 | Today | Moves to | Issue |
@@ -115,7 +115,7 @@ vfsd's root, which no session's view holds whole:
 | `/system/config/` | the image's configuration: service recipes, device classes, platform tables, the bundle lists, the storage statement (`vfsd/`), session profiles (`profiles/`), image grants (`grants/`), image policy (`sessiond/policy.conf`), and the image set (`apps.set`) | the updater |
 | `/system/apps/` | the image store, apps by seal hash | the updater |
 | `/system/tests/` | the harnesses, testers and fixtures, and in test images the test sets and their stores | the updater |
-| `/data/machine/config/` | the provisioning statement: its index, `trust/`, machine profiles and grants, and the machine set (`apps.set`) | written off the machine, signed in the machine-configuration role |
+| `/data/machine/config/` | the provisioning statement: its index, `trust/`, machine profiles and grants, and the machine set (`apps.set`) | written off the machine, or (design intent, [#1416](https://github.com/kottlerg/seraph/issues/1416)) on it by its local signer, signed in the machine-configuration role |
 | `/data/machine/apps/` | the machine store | the updater |
 | `/data/machine/state/<service>/` | a service's state, the directory its recipe's `state` field names | that service |
 | `/data/machine/log/` | persisted log records | logdisk |
@@ -177,10 +177,13 @@ belongs to its session's owner, and an owner holds nothing outside its directory
 
 ## Session view
 
-The session namespace is the tree a session's view service composes. The leader's view is the
-session namespace, less the containers of apps other than the leader's own; every other view of
-the session is a restriction of it ([Namespace Model](namespace-model.md), design intent there;
-#2119). An entry a view does not hold is absent from it.
+The session namespace is the tree a session's view service composes. An interactive session's
+leader's view is the session namespace, less the containers of apps other than the leader's own; a
+server session's leader's view is composed as a launch view is
+([Application Model](application-model.md) § Server preset); every other view of the session is a
+restriction of it, never wider than the leader's, and an entry a view does not hold
+is absent from it: not listed, and a lookup of it answers not found
+([Namespace Model](namespace-model.md) § Views, design intent there).
 
 | Name | Tree | In storage, or source |
 |---|---|---|
@@ -216,9 +219,12 @@ the session is a restriction of it ([Namespace Model](namespace-model.md), desig
 ## Launch view
 
 A launch view is the session namespace restricted by one launch's grants, and is never wider than
-the leader's view ([Namespace Model](namespace-model.md), design intent there; #2119). Which entries
-it holds is [Application Model](application-model.md)'s (§ Asks and declarations, § Base
-environment); each lies at its session path. Two kinds of name are a process's own:
+the leader's view. The view service composes each of its entries from the session namespace by
+path, never from a capability the launcher hands it; only `/apps/<identifier>` trees pass down a
+job, and the working directory passes only when its path is in the child's view
+([Namespace Model](namespace-model.md) § Views, design intent there). Which entries it holds is
+[Application Model](application-model.md)'s (§ Asks and declarations, § Base environment); each lies
+at its session path. Two kinds of name are a process's own:
 
 - **`/self/`**: `bundle` (the process's own app tree, the same node as `/apps/<own id>`), and,
   as its manifest declares, `settings` (`/settings/<own id>`), `state` and `cache`

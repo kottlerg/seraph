@@ -7,23 +7,25 @@
 //! `docs/threat-model.md`, read from the document and git at a head.
 //!
 //! The `threat-audit` workflow (`.claude/workflows/threat-audit.js`) has no
-//! file or process access of its own: every fact reaches it through an agent's
-//! structured output. This command parses the section, resolves the files its
-//! mitigations and coverage name, reports the references that resolve to
-//! nothing, cuts the files into reviewer shards, and prints the result with an
-//! FNV-1a 64 digest the workflow recomputes, so the section's text reaches the
-//! reviewers byte for byte as the document states it (xtask/README.md
+//! file or process access of its own; it reads the scope as a data script it
+//! loads with the runtime's `workflow({scriptPath})`, as the `release-review`
+//! workflow does (`release_scope`). This command parses the section, resolves
+//! the files its mitigations and coverage name, reports the references that
+//! resolve to nothing, cuts the files into reviewer shards, reads the open
+//! Issues, and writes the result with an FNV-1a 64 digest the workflow
+//! recomputes, so the section's text reaches the reviewers byte for byte as
+//! the document states it, and no agent reproduces it (xtask/README.md
 //! § `cargo xtask threat-scope` states the format and the encoding).
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use crate::error::{Context, Result, bail};
 use json::{Value, json};
 
 use super::orch::{now_secs, timestamp};
-use super::release_scope::{Digest, Issue, issue_fields, issues_digest, read_issues};
+use super::release_scope::{Digest, Issue, issues_digest, read_issues, write_scope};
 use crate::cli::ThreatScopeArgs;
 use crate::context::Context as BuildContext;
 use crate::util::run_cmd_capture;
@@ -679,12 +681,11 @@ impl Scope
         self.unanchored.is_empty() && self.unresolved.is_empty()
     }
 
-    /// The summary: everything but the open Issues, which it counts and
-    /// digests, and the digest of its fields in the order xtask/README.md
-    /// states.
-    fn summary(&self, per_page: usize) -> Value
+    /// The scope as the data script returns it: every field, the open
+    /// Issues with their count and digest, and the digest of the fields in
+    /// the order xtask/README.md states.
+    fn data(&self) -> Value
     {
-        let pages = self.issues.len().div_ceil(per_page.max(1));
         let issues = issues_digest(&self.issues);
         let name_slug = slug(&self.section.name);
         let mut d = Digest::new();
@@ -725,9 +726,7 @@ impl Scope
             }
             strings(&mut d, &s.items);
         }
-        d.field(&per_page.to_string())
-            .field(&self.issues.len().to_string())
-            .field(&pages.to_string())
+        d.field(&self.issues.len().to_string())
             .field(&issues)
             .field(&self.issues_as_of);
         let blocks: Vec<Value> = self
@@ -749,6 +748,11 @@ impl Scope
                     .collect();
                 json!({ "label": b.label, "text": b.text, "items": items })
             })
+            .collect();
+        let open_issues: Vec<Value> = self
+            .issues
+            .iter()
+            .map(|i| json!({ "number": i.number, "title": i.title }))
             .collect();
         let shards: Vec<Value> = self
             .shards
@@ -776,155 +780,17 @@ impl Scope
             "unresolved": self.unresolved,
             "complete": self.complete(),
             "shards": shards,
-            "page_entries": per_page,
             "open_issue_count": self.issues.len(),
-            "open_issue_pages": pages,
             "open_issues_digest": issues,
             "issues_as_of": self.issues_as_of,
             "digest": d.hex(),
+            "open_issues": open_issues,
         })
     }
-
-    /// Page `page` (1-based) of the open Issues, with its digest.
-    fn issue_page(&self, page: usize, per_page: usize) -> Result<Value>
-    {
-        let chunks: Vec<&[Issue]> = self.issues.chunks(per_page.max(1)).collect();
-        let slice = page
-            .checked_sub(1)
-            .and_then(|i| chunks.get(i))
-            .with_context(|| {
-                format!(
-                    "the open Issues fill {} page(s); page {page} does not exist",
-                    chunks.len()
-                )
-            })?;
-        let mut d = Digest::new();
-        d.field("threat-issues")
-            .field(&self.head)
-            .field(&page.to_string())
-            .field(&chunks.len().to_string())
-            .field(&per_page.to_string());
-        for i in *slice
-        {
-            issue_fields(&mut d, i);
-        }
-        let items: Vec<Value> = slice
-            .iter()
-            .map(|i| json!({ "number": i.number, "title": i.title }))
-            .collect();
-        Ok(json!({
-            "list": "issues",
-            "head": self.head,
-            "page": page,
-            "pages": chunks.len(),
-            "page_entries": per_page,
-            "items": items,
-            "digest": d.hex(),
-        }))
-    }
 }
 
-// ── The open Issues ───────────────────────────────────────────────────────────
-
-/// Where a summary saves the open Issues it read, by their digest, for the
-/// pages cut from them: a tracker that moves while the workflow fetches the
-/// pages then changes nothing it receives.
-const SNAPSHOT_DIR: &str = "target/xtask/threat-scope";
-
-/// The open Issues one summary read, and when.
-#[derive(Debug)]
-struct Snapshot
-{
-    as_of: String,
-    issues: Vec<Issue>,
-}
-
-fn snapshot_path(root: &Path, digest: &str) -> PathBuf
-{
-    root.join(SNAPSHOT_DIR)
-        .join(format!("issues-{digest}.json"))
-}
-
-fn snapshot_json(as_of: &str, issues: &[Issue]) -> Value
-{
-    let items: Vec<Value> = issues
-        .iter()
-        .map(|i| json!({ "number": i.number, "title": i.title }))
-        .collect();
-    json!({ "as_of": as_of, "issues": items })
-}
-
-/// The snapshot saved as `text`, refused unless its Issues digest to
-/// `digest`, the name it was asked for by.
-fn parse_snapshot(text: &str, digest: &str) -> Result<Snapshot>
-{
-    let v = json::parse(text).context("parsing the saved open-Issue list")?;
-    let as_of = v
-        .get("as_of")
-        .and_then(Value::as_str)
-        .context("the saved open-Issue list has no as_of")?
-        .to_owned();
-    let issues = v
-        .get("issues")
-        .and_then(Value::as_array)
-        .context("the saved open-Issue list has no issues")?
-        .iter()
-        .map(|i| {
-            Ok(Issue {
-                number: i["number"]
-                    .as_u64()
-                    .context("a saved Issue without a number")?,
-                title: i["title"]
-                    .as_str()
-                    .context("a saved Issue without a title")?
-                    .to_owned(),
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    if issues_digest(&issues) != digest
-    {
-        bail!("the open-Issue list saved under {digest} does not digest to it");
-    }
-    Ok(Snapshot { as_of, issues })
-}
-
-/// The open Issues: the list saved under `digest`, or the tracker's now.
-fn open_issues(root: &Path, digest: Option<&str>) -> Result<Snapshot>
-{
-    match digest
-    {
-        Some(d) =>
-        {
-            let path = snapshot_path(root, d);
-            let text = std::fs::read_to_string(&path).with_context(|| {
-                format!(
-                    "no open-Issue list is saved under {d} ({}); a summary saves it",
-                    path.display()
-                )
-            })?;
-            parse_snapshot(&text, d)
-        }
-        None => Ok(Snapshot {
-            issues: read_issues(root)?,
-            as_of: timestamp(now_secs()?),
-        }),
-    }
-}
-
-/// Save the summary's open Issues under their digest.
-fn save_snapshot(root: &Path, scope: &Scope) -> Result<()>
-{
-    let path = snapshot_path(root, &issues_digest(&scope.issues));
-    if let Some(dir) = path.parent()
-    {
-        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    }
-    std::fs::write(
-        &path,
-        snapshot_json(&scope.issues_as_of, &scope.issues).to_string_pretty(),
-    )
-    .with_context(|| format!("writing {}", path.display()))
-}
+/// Where the command writes its data scripts, under the repository root.
+const DATA_DIR: &str = "target/xtask/threat-scope";
 
 // ── Reading ───────────────────────────────────────────────────────────────────
 
@@ -994,7 +860,8 @@ fn read_scope(root: &Path, args: &ThreatScopeArgs) -> Result<Scope>
     };
     let mut section = parse_section(&doc, &args.section)?;
     resolve(&mut section, &tree);
-    let issues = open_issues(root, args.issues.as_deref())?;
+    let issues = read_issues(root)?;
+    let issues_as_of = timestamp(now_secs()?);
     let files = scope_files(&section, &tree);
     Ok(Scope {
         repo_root: git(root, &["rev-parse", "--show-toplevel"])?
@@ -1005,8 +872,8 @@ fn read_scope(root: &Path, args: &ThreatScopeArgs) -> Result<Scope>
         unanchored: unanchored(&section),
         unresolved: unresolved(&section),
         shards: shards_of(&section, files),
-        issues: issues.issues,
-        issues_as_of: issues.as_of,
+        issues,
+        issues_as_of,
         section,
         head,
     })
@@ -1015,41 +882,25 @@ fn read_scope(root: &Path, args: &ThreatScopeArgs) -> Result<Scope>
 /// Entry point for `cargo xtask threat-scope`.
 pub fn run(ctx: &BuildContext, args: &ThreatScopeArgs) -> Result<()>
 {
-    let per_page = usize::try_from(args.page_entries).context("--page-entries is too large")?;
-    let page = args
-        .page
-        .as_deref()
-        .map(|spec| {
-            spec.strip_prefix("issues:")
-                .and_then(|n| n.parse::<usize>().ok())
-                .with_context(|| format!("--page takes issues:<n>, not {spec}"))
-        })
-        .transpose()?;
     let scope = read_scope(&ctx.root, args)?;
-    if page.is_none() && !scope.complete() && !args.allow_incomplete
+    if !scope.complete() && !args.allow_incomplete
     {
         bail!(
             "the scope of section {:?} is incomplete: Mitigations items naming no file {:?}, \
-             items with an unresolved reference {:?} (pass --allow-incomplete to print it as it \
+             items with an unresolved reference {:?} (pass --allow-incomplete to write it as it \
              stands)",
             args.section,
             scope.unanchored,
             scope.unresolved
         );
     }
-    let out = if let Some(n) = page
-    {
-        scope.issue_page(n, per_page)?
-    }
-    else
-    {
-        if args.issues.is_none()
-        {
-            save_snapshot(&ctx.root, &scope)?;
-        }
-        scope.summary(per_page)
-    };
-    println!("{}", out.to_string_pretty());
+    let printed = write_scope(
+        Path::new(&scope.repo_root),
+        DATA_DIR,
+        "threat-scope-data",
+        &scope.data(),
+    )?;
+    println!("{}", printed.to_string_pretty());
     Ok(())
 }
 
@@ -1376,52 +1227,35 @@ mod tests
     #[test]
     fn the_summary_digest_covers_the_lens_text()
     {
-        let a = scope(DOC).summary(200);
-        let b = scope(&DOC.replace("Anyone who writes", "Anyone who edits")).summary(200);
+        let a = scope(DOC).data();
+        let b = scope(&DOC.replace("Anyone who writes", "Anyone who edits")).data();
         assert_ne!(a["digest"], b["digest"]);
         assert_eq!(a["documents"], json!(["docs/signing.md"]));
         assert_eq!(a["complete"], json!(false));
-        assert_eq!(a["open_issue_pages"], json!(1));
     }
 
-    // Defect caught: a page cut from the tracker as it stands when the page is
-    // asked for, not from the list its summary counted, so an Issue filed
-    // between the two fails the run; or a saved list read back altered.
+    // Defect caught: an open Issue missing from the data script, or a list
+    // or a time the digest does not cover, so a stale scope file passes.
     #[test]
-    fn a_saved_open_issue_list_reads_back_only_under_its_digest()
+    fn the_data_holds_every_open_issue_under_the_digest()
     {
         let s = scope(DOC);
-        let digest = issues_digest(&s.issues);
-        let text = snapshot_json(&s.issues_as_of, &s.issues).to_string_pretty();
-        let back = parse_snapshot(&text, &digest).unwrap();
-        assert_eq!(back.issues, s.issues);
-        assert_eq!(back.as_of, s.issues_as_of);
-        let altered = text.replace("issue 3", "issue three");
-        let err = parse_snapshot(&altered, &digest).unwrap_err().to_string();
-        assert!(err.contains("does not digest"), "{err}");
-        assert_eq!(s.summary(200)["issues_as_of"], json!("2026-11-23T10:00Z"));
-    }
-
-    // Defect caught: an Issue page past the list, or pages that drop an Issue.
-    #[test]
-    fn the_issue_pages_hold_every_issue_once()
-    {
-        let s = scope(DOC);
-        let numbers: Vec<Value> = (1..=3)
-            .flat_map(|p| {
-                s.issue_page(p, 2).unwrap()["items"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|i| i["number"].clone())
-                    .collect::<Vec<_>>()
-            })
+        let data = s.data();
+        let numbers: Vec<Value> = data["open_issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["number"].clone())
             .collect();
         assert_eq!(numbers, (1..=5).map(|n| json!(n)).collect::<Vec<_>>());
-        for page in [0, 4]
-        {
-            let err = s.issue_page(page, 2).unwrap_err().to_string();
-            assert!(err.contains("does not exist"), "{err}");
-        }
+        assert_eq!(data["open_issue_count"], json!(5));
+        assert_eq!(data["open_issues_digest"], json!(issues_digest(&s.issues)));
+        assert_eq!(data["issues_as_of"], json!("2026-11-23T10:00Z"));
+        let mut t = scope(DOC);
+        t.issues[2].title = "issue three".to_owned();
+        assert_ne!(t.data()["digest"], data["digest"]);
+        let mut t = scope(DOC);
+        t.issues_as_of = "2026-11-23T10:01Z".to_owned();
+        assert_ne!(t.data()["digest"], data["digest"]);
     }
 }

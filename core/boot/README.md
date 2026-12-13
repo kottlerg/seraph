@@ -10,6 +10,15 @@ initial page tables with W^X enforcement, discovers firmware table addresses (AC
 RSDP / Device Tree blob) for passthrough to userspace, and jumps to the kernel entry
 point. The full sequence is in [core/boot/docs/boot-flow.md](docs/boot-flow.md).
 
+Design intent, not yet implemented ([docs/signing.md](../../docs/signing.md) § Certificate Format,
+§ Trust Store, § Configuration; #2123, #2124, #2126): the bootloader verifies records of up to two
+certificates of version 3; keeps the enrolled store at version 2, holding the boot chain's lock and
+root pins, migrating version 1 to it; reads each pinned root's key from its key file under
+`\EFI\seraph\keys\`, and writes the key files a trust request carries; boots under the stricter of
+its built-in lock and the variable's (Secure Boot required, who may enrol roots, whether the
+presence-only knobs apply), read before any trust request; and accepts the bundle's boot policy and
+index signed in boot-configuration as well as configuration.
+
 The boot protocol contract — `BootInfo` layout, `BOOT_PROTOCOL_VERSION`,
 `KernelMmio` / `MmioAperture` shape, and the compliant-bootloader
 requirements — is owned by the
@@ -192,7 +201,8 @@ The CPU state established at the kernel entry point is specified in
   device-level assignment are userspace's responsibility. Extraction scope is in
   [core/boot/docs/firmware-parsing.md](docs/firmware-parsing.md).
 - **No boot menu.** The kernel, bundle, `nokaslr` knob, `nopstore` knob, `mapredo` test knob
-  and trust request ESP paths are hardcoded and are the only files the bootloader opens, so there
+  and trust request ESP paths are hardcoded and are the only files the bootloader opens (design
+  intent, #2124: beside the key files under `\EFI\seraph\keys\`, which it also writes), so there
   is no boot configuration file beyond the three presence-only knobs
   ([core/boot/docs/elf-loading.md](docs/elf-loading.md) § File Paths). The one question the
   bootloader asks at the console is whether to apply a trust request no signature authorizes

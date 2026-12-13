@@ -12,16 +12,17 @@
 // § Findings).
 //
 // Scope reads the section from `cargo xtask threat-scope` (xtask/README.md),
-// never from an agent's own reading of the document: one agent returns the
-// command's summary and one each of its pages of open Issues, cut from the
-// list the summary saved (the report states when it was read), and the script
-// recomputes the digest each carries, so the attacker, the assets, the
-// assumptions and every claim reach the reviewers byte for byte as the
-// document states them; the script frames them and never rewrites them. The
-// scope is the files the section's Mitigations and Fuzz targets items name,
-// in the command's shards. A section whose scope is incomplete (a mitigation
-// naming no file, a reference resolving to nothing) is refused by the command
-// unless the call passes `allow_incomplete`.
+// never from an agent's own reading of the document, and no model reproduces
+// it: the command writes the section, its shards and the open Issues as data
+// scripts this script loads itself with `workflow({scriptPath})` (`load_scope`
+// below), one agent returning only the index's path (the report states when the
+// open Issues were read). The script recomputes the digest the scope carries,
+// so the attacker, the assets, the assumptions and every claim reach the
+// reviewers byte for byte as the document states them; the script frames them
+// and never rewrites them. The scope is the files the section's Mitigations and
+// Fuzz targets items name, in the command's shards. A section whose scope is
+// incomplete (a mitigation naming no file, a reference resolving to nothing) is
+// refused by the command unless the call passes `allow_incomplete`.
 //
 // Review runs, in parallel, one `pr-reviewer` per shard, with the section's
 // attacker model as its lens and the shard's items as the claims to break,
@@ -45,8 +46,8 @@
 //         max_agents?: number, allow_incomplete?: boolean }
 //   section      the section's `##` heading, as `Disk Images`.
 //   mode 'scope' stops after Scope and returns the plan, its agent count
-//                before verification, and sample prompts (the scope's agents
-//                only). docs/conventions.md § Threat audit has the count
+//                before verification, and sample prompts (the scope's one
+//                agent only). docs/conventions.md § Threat audit has the count
 //                approved before a 'full' run.
 //   tree         the absolute path of the working tree to audit instead of the
 //                session's: it lets a branch that changes this script or the
@@ -106,7 +107,6 @@ if (TREE !== null && !/^\/[^'\s]*$/.test(TREE)) {
 
 const DEDUP_LINE_SLACK = 3 // lines apart at which two findings in one file are one
 const VERIFY_LENSES = ['reality', 'reach']
-const PAGE_ENTRIES = 200
 const INVESTIGATOR = 'release-verifier'
 const REVIEWER = 'pr-reviewer'
 
@@ -115,101 +115,20 @@ const REVIEWER = 'pr-reviewer'
 const PATH_DESCRIPTION =
     'Repository-relative path, exactly as `git ls-files` prints it: no leading `./`, ' +
     'no absolute prefix.'
-const COUNT = { type: 'integer' }
-const DIGEST = { type: 'string', description: 'The `digest` field exactly as printed.' }
-const STRINGS = { type: 'array', items: { type: 'string' } }
-
-const SUMMARY_SCHEMA = {
+// What the scope's one agent returns: the index path the command prints, or
+// the command's error.
+const LOCATE_SCHEMA = {
     type: 'object',
-    required: [
-        'head', 'repo_root', 'tree_at_head', 'document', 'section', 'slug',
-        'system_assumptions', 'blocks', 'documents', 'unanchored', 'unresolved', 'complete',
-        'shards', 'page_entries', 'open_issue_count', 'open_issue_pages',
-        'open_issues_digest', 'issues_as_of', 'digest',
-    ],
+    required: ['path', 'error'],
     properties: {
-        head: { type: 'string' },
-        repo_root: { type: 'string' },
-        tree_at_head: { type: 'boolean' },
-        document: { type: 'string' },
-        section: { type: 'string' },
-        slug: { type: 'string' },
-        system_assumptions: { type: 'string' },
-        blocks: {
-            type: 'array',
-            items: {
-                type: 'object',
-                required: ['label', 'text', 'items'],
-                properties: {
-                    label: { type: 'string' },
-                    text: { type: 'string' },
-                    items: {
-                        type: 'array',
-                        items: {
-                            type: 'object',
-                            required: ['text', 'files', 'unresolved', 'unlocated'],
-                            properties: {
-                                text: { type: 'string' },
-                                files: STRINGS,
-                                unresolved: STRINGS,
-                                unlocated: STRINGS,
-                            },
-                        },
-                    },
-                },
-            },
+        path: {
+            type: 'string',
+            description: 'The `path` field the command printed, exactly; empty when it failed.',
         },
-        documents: STRINGS,
-        unanchored: STRINGS,
-        unresolved: STRINGS,
-        complete: { type: 'boolean' },
-        shards: {
-            type: 'array',
-            items: {
-                type: 'object',
-                required: ['lines', 'files', 'items'],
-                properties: {
-                    lines: COUNT,
-                    files: {
-                        type: 'array',
-                        items: {
-                            type: 'object',
-                            required: ['path', 'lines'],
-                            properties: { path: { type: 'string' }, lines: COUNT },
-                        },
-                    },
-                    items: STRINGS,
-                },
-            },
+        error: {
+            type: 'string',
+            description: 'The command\'s error message when it failed; empty otherwise.',
         },
-        page_entries: COUNT,
-        open_issue_count: COUNT,
-        open_issue_pages: COUNT,
-        open_issues_digest: DIGEST,
-        issues_as_of: { type: 'string' },
-        digest: DIGEST,
-    },
-}
-
-const PAGE_SCHEMA = {
-    type: 'object',
-    required: ['list', 'head', 'page', 'pages', 'page_entries', 'items', 'digest'],
-    properties: {
-        list: { enum: ['issues'] },
-        head: { type: 'string' },
-        page: COUNT,
-        pages: COUNT,
-        page_entries: COUNT,
-        items: {
-            type: 'array',
-            description: 'Every item, in the printed order.',
-            items: {
-                type: 'object',
-                required: ['number', 'title'],
-                properties: { number: COUNT, title: { type: 'string' } },
-            },
-        },
-        digest: DIGEST,
     },
 }
 
@@ -331,7 +250,7 @@ if (digest(['seraph', '', 'é→1']) !== 'cd2f6e72302ab053') {
     return { error: 'the script\'s digest does not match the one cargo xtask threat-scope prints' }
 }
 
-// The fields of the summary and of a page, in the command's order
+// The fields of the scope's digest, in the command's order
 // (xtask/README.md § `cargo xtask threat-scope`).
 const list_fields = (l) => [l.length, ...l]
 const summary_digest = (s) =>
@@ -351,74 +270,122 @@ const summary_digest = (s) =>
             sh.lines, sh.files.length, ...sh.files.flatMap((f) => [f.path, f.lines]),
             ...list_fields(sh.items),
         ]),
-        s.page_entries, s.open_issue_count, s.open_issue_pages, s.open_issues_digest,
-        s.issues_as_of,
-    ])
-const page_digest = (p) =>
-    digest([
-        'threat-issues', p.head, p.page, p.pages, p.page_entries,
-        ...p.items.flatMap((i) => [i.number, i.title]),
+        s.open_issue_count, s.open_issues_digest, s.issues_as_of,
     ])
 const issues_digest = (items) => digest(['issues', ...items.flatMap((i) => [i.number, i.title])])
 
 const quoted_section = "'" + SECTION + "'"
 const SCOPE_COMMAND =
-    'cargo xtask threat-scope --section ' + quoted_section + ' --page-entries ' + PAGE_ENTRIES +
+    'cargo xtask threat-scope --section ' + quoted_section +
     (ALLOW_INCOMPLETE ? ' --allow-incomplete' : '')
 
-const transport_prompt = (command, what) => [
-    'Scope a threat audit of docs/threat-model.md § ' + SECTION + ': ' + what + '.',
+const SCOPE_PROMPT = [
+    'Scope a threat audit of docs/threat-model.md § ' + SECTION + ' at the checked-out head.',
     '',
-    'Run `' + (TREE ? 'cd ' + TREE + ' && ' : '') + command + '` at the working tree ' +
-        'root. Its standard output is one JSON object (cargo\'s progress goes to standard ' +
-        'error). Return that object as the structured output: every field exactly as ' +
-        'printed, every list complete and in the printed order, every string unchanged, ' +
-        'line breaks included. Run no other command, and do not derive, correct, or abridge ' +
-        'a value: the workflow checks the object against the digest it carries. When the ' +
-        'command fails, return its error message as `head` and leave every other field ' +
-        'empty, false, or zero.',
+    'Run `' + (TREE ? 'cd ' + TREE + ' && ' : '') + SCOPE_COMMAND + '` at the working tree ' +
+        'root. It writes the scope to files and prints one JSON object on standard output ' +
+        '(cargo\'s progress goes to standard error). Return its `path` field exactly as ' +
+        'printed, and `error` empty. Run no other command, and do not open the files. When the ' +
+        'command fails, return its error message as `error` and `path` empty.',
     '',
     'Structured output only.',
 ].join('\n')
 
-// One agent returns one object; an object that does not match its digest is
-// asked for again once, and then the scope fails. A failed command's message
-// arrives as `head` and is logged and returned.
-const SHA = /^[0-9a-f]{40}$/
-let scope_failure = null
-async function transported(prompt, label, schema, intact) {
-    for (const attempt of [1, 2]) {
+// The scope reaches this script without passing through a model. The runtime
+// gives a script no file or process access; its one read of a file is
+// `workflow({scriptPath})`, which runs a script file of at most 524288 bytes
+// and returns the value it returns. `cargo xtask threat-scope` writes the scope
+// as such data scripts under `<repo_root>/target/xtask/threat-scope/`, each
+// under that limit: parts `scope-<digest>.<k>.js` returning `{ part, text }`,
+// whose texts joined in order are the scope as JSON, and the index
+// `scope-<digest>.js` returning `{ digest, parts }`, written last; it then
+// removes every other scope's files, so no index an earlier call left remains.
+// One agent runs the command and returns only the index's path; the script
+// derives each part's path from it, loads every file, parses the joined text,
+// and accepts the scope only when its recomputed digest matches the digest the
+// files are named by and it was read for this call's section. A transport
+// failure (no result, a path that is not an index, a file that does not load,
+// parts that do not join, a digest mismatch, a scope of other arguments) is
+// asked again, up to SCOPE_ATTEMPTS attempts in all; a failed command ends the
+// stage at once, since running it again fails the same way. A stage that fails
+// names each attempt and its reason.
+const SCOPE_ATTEMPTS = 3
+const SCOPE_INDEX = /^(\/.*)\/target\/xtask\/threat-scope\/scope-([0-9a-f]{16})\.js$/
+
+async function load_scope(prompt, intact) {
+    const reasons = []
+    for (let attempt = 1; attempt <= SCOPE_ATTEMPTS; attempt++) {
+        const label = attempt === 1 ? 'scope' : 'scope:retry' + (attempt - 1)
         const out = await run(prompt, {
-            agentType: INVESTIGATOR, label: attempt === 1 ? label : label + ':retry',
-            phase: 'Scope', schema,
+            agentType: INVESTIGATOR, label, phase: 'Scope', schema: LOCATE_SCHEMA,
         }).catch(() => null)
-        if (out && intact(out)) return out
+        const failed = out && String(out.error).trim() !== ''
         const why = !out
             ? 'no result'
-            : SHA.test(String(out.head))
-                ? 'the object does not match its digest, or is not the one asked for'
-                : 'the command failed: ' + String(out.head).slice(0, 600)
-        if (out && !SHA.test(String(out.head))) scope_failure = why
-        log(label + ': ' + why + (attempt === 1 ? '; asking again' : ''))
+            : failed
+                ? 'the command failed: ' + String(out.error).slice(0, 600)
+                : await read_scope_files(String(out.path).trim(), intact)
+        if (why && typeof why === 'object') return { scope: why.scope }
+        reasons.push('attempt ' + attempt + ': ' + why)
+        log(label + ': ' + why + (failed || attempt === SCOPE_ATTEMPTS ? '' : '; asking again'))
+        if (failed) break
     }
-    return null
+    return {
+        error: 'the scope did not arrive (' + reasons.length + ' attempt' +
+            (reasons.length === 1 ? '' : 's') + ': ' + reasons.join('; ') + '); nothing was ' +
+            'reviewed',
+    }
 }
 
-const scope = await transported(
-    transport_prompt(SCOPE_COMMAND, 'the summary of the section at the checked-out head'),
-    'scope', SUMMARY_SCHEMA, (s) => s.digest === summary_digest(s),
-)
-if (!scope) {
-    return {
-        error: 'the scope summary did not arrive intact; nothing was reviewed' +
-            (scope_failure ? ' (' + scope_failure + ')' : ''),
+// The scope the index at `path` names, as `{ scope }`, or why it is not one;
+// `intact` returns why a loaded scope is not this call's, or null.
+async function read_scope_files(path, intact) {
+    const m = SCOPE_INDEX.exec(path)
+    if (!m) return 'the returned path is not a scope index: ' + path.slice(0, 300)
+    const load = (file) => workflow({ scriptPath: file }).then(
+        (v) => ({ v }),
+        (e) => ({ e: String((e && e.message) || e).slice(0, 300) }),
+    )
+    const index = await load(path)
+    if (index.e) return 'the index did not load: ' + index.e
+    const parts = index.v && index.v.parts
+    if (!index.v || index.v.digest !== m[2] || !Number.isInteger(parts) || parts < 1) {
+        return 'the index ' + path + ' is not the scope\'s'
     }
+    const texts = []
+    for (let k = 1; k <= parts; k++) {
+        const part = await load(path.replace(/\.js$/, '.' + k + '.js'))
+        if (part.e) return 'part ' + k + ' of ' + parts + ' did not load: ' + part.e
+        if (!part.v || part.v.part !== k || typeof part.v.text !== 'string') {
+            return 'part ' + k + ' of ' + parts + ' is not the scope\'s'
+        }
+        texts.push(part.v.text)
+    }
+    let scope = null
+    try {
+        scope = JSON.parse(texts.join(''))
+    } catch (e) {
+        return 'the ' + parts + ' parts do not join into the scope'
+    }
+    if (!scope || scope.digest !== m[2]) return 'the scope does not match its digest'
+    const wrong = intact(scope)
+    if (wrong) return wrong
+    if (scope.repo_root.replace(/\/+$/, '') !== m[1]) {
+        return 'the scope of ' + scope.repo_root + ' was written under ' + m[1]
+    }
+    return { scope }
 }
+
+const loaded = await load_scope(SCOPE_PROMPT, (s) =>
+    s.digest !== summary_digest(s)
+        ? 'the scope does not match its digest'
+        : s.section !== SECTION
+            ? 'the scope is of section ' + s.section + ', not ' + SECTION
+            : null)
+if (loaded.error) return { error: loaded.error }
+const scope = loaded.scope
 if (TREE && scope.repo_root.replace(/\/+$/, '') !== TREE.replace(/\/+$/, '')) {
     return { error: 'the scope was read in ' + scope.repo_root + ', not in ' + TREE }
-}
-if (scope.page_entries !== PAGE_ENTRIES) {
-    return { error: 'the scope summary was cut at ' + scope.page_entries + ' entries a page' }
 }
 if (!scope.tree_at_head) {
     return {
@@ -433,30 +400,14 @@ if (scope.shards.length === 0) {
     return { error: 'section ' + SECTION + ' names no file to audit' }
 }
 
-const page_jobs = Array.from({ length: scope.open_issue_pages }, (_, i) => i + 1)
-const pages = await parallel(page_jobs.map((page) => () => transported(
-    transport_prompt(
-        SCOPE_COMMAND + ' --head ' + scope.head + ' --page issues:' + page + ' --issues ' +
-            scope.open_issues_digest,
-        'page ' + page + ' of ' + scope.open_issue_pages + ' of its open Issues',
-    ),
-    'scope:issues#' + page, PAGE_SCHEMA,
-    (p) => p.digest === page_digest(p) && p.page === page &&
-        p.pages === scope.open_issue_pages && p.head === scope.head &&
-        p.page_entries === PAGE_ENTRIES,
-)))
-if (pages.some((p) => !p)) {
-    return { error: 'the pages of open Issues did not arrive intact; nothing was reviewed' }
-}
-const open_issues = pages.sort((a, b) => a.page - b.page).flatMap((p) => p.items)
+const open_issues = scope.open_issues
 if (
     open_issues.length !== scope.open_issue_count ||
     issues_digest(open_issues) !== scope.open_issues_digest
 ) {
     return {
-        error: 'the pages returned ' + open_issues.length + ' open Issues of the ' +
-            scope.open_issue_count + ' the summary saved, or an Issue differs: the pages are ' +
-            'cut from that saved list, so the transport altered one',
+        error: 'the scope holds ' + open_issues.length + ' open Issues of ' +
+            scope.open_issue_count + ', or an Issue differs',
     }
 }
 const open_issue_numbers = new Set(open_issues.map((i) => i.number))
@@ -913,7 +864,7 @@ const report = [
     '# Threat audit: ' + TARGET,
     '',
     'Head ' + scope.head + ', tree ' + scope.repo_root + '. Open Issues as of ' +
-        scope.issues_as_of + ' (' + scope.open_issue_count + ', the list the scope saved). ' +
+        scope.issues_as_of + ' (' + scope.open_issue_count + ', the list the scope read). ' +
         scope.shards.length +
         ' shards and the ' +
         'document lens; ' + agent_calls + ' agents. ' + all.length + ' defects: ' +

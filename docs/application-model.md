@@ -113,11 +113,11 @@ An app is a directory in a store (§ Stores and sets) that holds the app's files
 manifest (§ The manifest).
 
 **The seal** is the app's signed listing, signed in the app role. Its signed root names the app's
-identifier, its version, its `library` mark, its groups, its entry table, and one line per file:
-the file's relative path, its role (program or data), its length and SHA-512, and, for a data file
-over one page, the root of a hash tree over its 4 KiB blocks. An app whose lines exceed one
-verified read lists sub-listings by SHA-512. A file the seal does not name is not the app's. The
-formats are [Signing and Chain of Trust](signing.md)'s (design intent there; #2118, #2128).
+identifier, its version, its `library` mark, its groups, its entry table, and one line per file: the
+file's relative path, its role (program or data), its length and SHA-512, and, for a data file over
+one page, the root of a hash tree over its 4 KiB blocks. An app whose lines exceed one verified read
+lists sub-listings by SHA-512. A file the seal does not name is not the app's. The formats are
+[Signing and Chain of Trust](signing.md)'s § Seals and Sets (design intent there; #2128).
 
 **The identifier** is a name of at least two dot-separated components of lower-case ASCII, which
 lies under every identifier prefix of the chain that signed the seal; its name form is
@@ -164,7 +164,7 @@ key the system holds for an app reads that record:
 - An unsealed agent is recorded as an agent of its creator's identity (§ Unsealed agents).
 - An identity shown to a person carries its root's scope and label, taken from trust material,
   never from the app's own text ([Signing and Chain of Trust](signing.md) § Showing scope, design
-  intent; not yet written, #2118).
+  intent there; #2148).
 
 ---
 
@@ -191,10 +191,16 @@ The launch view's check (§ Launching) compares the recorded root pin, identifie
 with the session's set row, so neither an older signed release nor an app no set admits gets a
 view under a current app's identity.
 
-**Scopes.** Every root an app chains to belongs to one trust scope: system, machine or owner. What
-each scope is, where its roots are held, and the anchor set of a process tree are
-[Signing and Chain of Trust](signing.md) § Scopes's (design intent; not yet written, #2118). A
-profile's `trust` rule names the scopes a session's launches accept (§ Discovery).
+**Scopes.** Every root an app chains to belongs to one trust scope, given by where the root is
+held: system, a root of the boot store (built into the bootloader, or enrolled in firmware storage),
+trusted for the roles its usage holds; machine, a root in the `trust/` directory of the machine's
+provisioning statement, which a root image policy admits signed; and owner, a root in an owner's
+`trust/` directory (#2172). A machine or an owner root counts for the app role alone, and only in
+the process trees given it: each process tree verifies apps against the boot store together with
+an anchor set that procmgr builds when the tree's first process is created, which every child
+inherits and no later request widens. [Signing and Chain of Trust](signing.md) § Scopes is
+authoritative for the scopes, where their roots are held and the anchor set (design intent there;
+#2147). A profile's `trust` rule names the scopes a session's launches accept (§ Discovery).
 
 ---
 
@@ -309,15 +315,15 @@ A process is created from an app inside a job of its session:
   so the child gets that app's launch view, built from what the job holds, never its parent's.
 
 The launch view itself, the trees passed down a job, and the working directory's rule are
-[Namespace Model](namespace-model.md)'s (design intent there; #2119).
+[Namespace Model](namespace-model.md)'s (§ Views, design intent there).
 
 ---
 
 ## Unsealed agents
 
 Code with no signer (a build script, a program a person just compiled) runs as an agent of the app
-that starts it ([Signing and Chain of Trust](signing.md) § Code with no signer, design intent; not
-yet written, #2118):
+that starts it ([Signing and Chain of Trust](signing.md) § Code with no signer, design intent there;
+#2158):
 
 - Only an entry whose seal carries `runs-unsealed`, in a process tree its profile's
   `unsealed = allow` flags, or an agent of one, creates an agent; both are off by default.
@@ -430,4 +436,4 @@ transport of one app (#683, v0.9.0).
 
 ## Summarized By
 
-None
+[Signing and Chain of Trust](signing.md)

@@ -23,8 +23,8 @@ touch file...
 
 ## Tester
 
-The `touch-tester` crate (`programs/touch/tester`) installs at `/tests/programs/touch`, per the
-[per-program tester protocol](../../docs/testing.md#per-program-tester-protocol). It checks:
+The `touch-tester` crate (`programs/touch/tester`) installs at `/system/tests/programs/touch`, per
+the [per-program tester protocol](../../docs/testing.md#per-program-tester-protocol). It checks:
 
 - a new file is created empty
 - an existing file keeps its contents

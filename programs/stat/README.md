@@ -24,7 +24,7 @@ stat path...
 
 ## Tester
 
-The `stat-tester` crate (`programs/stat/tester`) installs at `/tests/programs/stat`, per the
+The `stat-tester` crate (`programs/stat/tester`) installs at `/system/tests/programs/stat`, per the
 [per-program tester protocol](../../docs/testing.md#per-program-tester-protocol). It checks:
 
 - a file's line with its size

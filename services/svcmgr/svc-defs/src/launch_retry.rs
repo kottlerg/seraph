@@ -185,7 +185,7 @@ mod tests
     fn definition(name: &str, provides: &[&str], seeds: &[&str]) -> Definition
     {
         let mut contents = String::from(
-            "binary = /services/x\nrestart = always\ncritical = no\nnamespace = none\n",
+            "binary = /system/services/x\nrestart = always\ncritical = no\nnamespace = none\n",
         );
         if !provides.is_empty()
         {

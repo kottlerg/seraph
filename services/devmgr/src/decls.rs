@@ -6,7 +6,7 @@
 //! Driver declarations read from the binaries devmgr may start
 //! ([docs/driver-binding.md](../../../docs/driver-binding.md) § Driver
 //! Declarations): the `.note.seraph.driver` note of a boot module devmgr
-//! holds, and of each entry of the `/services/drivers/` directory svcmgr
+//! holds, and of each entry of the `/system/services/drivers/` directory svcmgr
 //! hands it at `SET_DRIVERS_DIR`. devmgr parses no byte of a
 //! drivers-directory entry that a key did not sign
 //! ([docs/signing.md](../../../docs/signing.md) § Verifier Discipline):

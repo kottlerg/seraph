@@ -8,7 +8,7 @@
 //!
 //! It declares QEMU's `pci-testdev` (PCI `1b36:0005`), which only the test
 //! launches attach (`cargo xtask run --test-devices`), and is installed in
-//! `/tests/drivers/`, which no drivers-directory pass of the boot lists:
+//! `/system/tests/drivers/`, which no drivers-directory pass of the boot lists:
 //! devmgr binds it only when svctest sends `BIND_DRIVERS` with a cap on that
 //! directory. devmgr delivers each instance the resource list of
 //! `driver_binding::resources`, from which the instance takes its role

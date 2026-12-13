@@ -27,7 +27,7 @@
 //! slot bound below trips.
 //!
 //! The slot bound measures the spawner's own slot growth, so the body runs in
-//! a fresh `/tests/svctest pipestress-spawner` process: `pipestress_phase`
+//! a fresh `/system/tests/svctest pipestress-spawner` process: `pipestress_phase`
 //! spawns it with a piped stdout, logs every line it prints, and asserts it
 //! exited successfully. The child prints a failure's message and the captured
 //! output of the failing trial to its stdout and exits non-zero.
@@ -91,11 +91,11 @@ pub fn reentry_main(role: &str)
 /// exited successfully.
 pub fn pipestress_phase(_: &Caps)
 {
-    let mut child = Command::new("/tests/svctest")
+    let mut child = Command::new("/system/tests/svctest")
         .arg(SPAWNER_ROLE)
         .stdout(Stdio::piped())
         .spawn()
-        .expect("spawn /tests/svctest pipestress-spawner failed");
+        .expect("spawn /system/tests/svctest pipestress-spawner failed");
 
     let mut out = String::new();
     child

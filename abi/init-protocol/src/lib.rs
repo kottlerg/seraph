@@ -645,14 +645,17 @@ mod tests
         };
         let longest = [b'/'; INIT_MODULE_NAME_LEN];
         let names = [
-            entry(3, b"/services/memmgr"),
+            entry(3, b"/system/services/memmgr"),
             entry(5, b"trust-store"),
             entry(7, &longest),
         ];
-        assert_eq!(find_module_slot(&names, b"/services/memmgr"), Some(3));
+        assert_eq!(
+            find_module_slot(&names, b"/system/services/memmgr"),
+            Some(3)
+        );
         assert_eq!(find_module_slot(&names, b"trust-store"), Some(5));
         assert_eq!(find_module_slot(&names, &longest), Some(7));
-        assert_eq!(find_module_slot(&names, b"/services/mem"), None);
+        assert_eq!(find_module_slot(&names, b"/system/services/mem"), None);
         assert_eq!(find_module_slot(&names, b"memmgr"), None);
     }
 

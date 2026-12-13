@@ -337,7 +337,7 @@ impl Store
     }
 
     /// Keep the ELF link output `elf` as the symbols of the image a build
-    /// for `arch` installs at `install` (an install path, `/services/procmgr`)
+    /// for `arch` installs at `install` (an install path, `/system/services/procmgr`)
     /// and record it in the manifest; return its store file's name.
     ///
     /// # Errors
@@ -570,17 +570,17 @@ mod tests
     #[test]
     fn a_manifest_renders_what_it_parses_and_refuses_a_malformed_line()
     {
-        let text = "arch riscv64\n/boot/kernel ab.elf\n/services/procmgr cd.elf\n";
+        let text = "arch riscv64\n/system/kernel/kernel ab.elf\n/system/services/procmgr cd.elf\n";
         let manifest = Manifest::parse(text).unwrap();
         assert_eq!(manifest.arch, "riscv64");
-        assert_eq!(manifest.files["/services/procmgr"], "cd.elf");
+        assert_eq!(manifest.files["/system/services/procmgr"], "cd.elf");
         assert_eq!(manifest.render(), text);
         for bad in [
             "",
-            "/boot/kernel ab.elf\n",
+            "/system/kernel/kernel ab.elf\n",
             "arch \n",
-            "arch riscv64\n/boot/kernel\n",
-            "arch riscv64\n/boot/kernel ab.elf extra\n",
+            "arch riscv64\n/system/kernel/kernel\n",
+            "arch riscv64\n/system/kernel/kernel ab.elf extra\n",
         ]
         {
             Manifest::parse(bad).unwrap_err();
@@ -605,12 +605,17 @@ mod tests
         assert_eq!(store.symbols_path(&installed).unwrap(), dir.join(&name));
 
         let pdb = store
-            .keep_pdb(Arch::Riscv64, "/boot/boot.efi", &pe(&[7; 16], 3), b"pdb")
+            .keep_pdb(
+                Arch::Riscv64,
+                "/system/kernel/boot.efi",
+                &pe(&[7; 16], 3),
+                b"pdb",
+            )
             .unwrap();
         let manifest = store.manifest().unwrap().unwrap();
         assert_eq!(manifest.arch, "riscv64");
         assert_eq!(manifest.files["/programs/hello"], name);
-        assert_eq!(manifest.files["/boot/boot.efi"], pdb);
+        assert_eq!(manifest.files["/system/kernel/boot.efi"], pdb);
 
         // A rebuild of an image replaces its file; a file another image's
         // entry names stays.

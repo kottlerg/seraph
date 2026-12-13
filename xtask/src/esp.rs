@@ -7,7 +7,7 @@
 //! (docs/boot-media.md § The ESP): the bootloader at `\EFI\seraph\boot.efi`
 //! and at the firmware's removable-media default, the kernel at
 //! `\EFI\seraph\kernel`, each a byte copy of its installed file under
-//! `/boot/`, and the bundle ([`crate::bundle::compose`]). Every pack composes
+//! `/system/kernel/`, and the bundle ([`crate::bundle::compose`]). Every pack composes
 //! it as its last step before it writes the images
 //! (`crate::disk::create_disk_image`), and checks, once it has written it,
 //! that every object on it equals the installed file it copies ([`check`]),
@@ -38,10 +38,10 @@ use crate::signing::{INIT_SLOT, installed_store, objsig_arch};
 const KERNEL_NAME: &str = "kernel";
 
 /// The install path of the bootloader.
-const BOOTLOADER_INSTALL: &str = "/boot/boot.efi";
+const BOOTLOADER_INSTALL: &str = "/system/kernel/boot.efi";
 
 /// The install path of the kernel.
-const KERNEL_INSTALL: &str = "/boot/kernel";
+const KERNEL_INSTALL: &str = "/system/kernel/kernel";
 
 /// The directory, from the ESP's root, of the bootloader's own copy, the
 /// kernel, the bundle and the bootloader's presence-only knobs.
@@ -271,7 +271,7 @@ fn read_tree(dir: &Path, path: &str, out: &mut BTreeMap<String, Vec<u8>>) -> Res
 /// not installed) (docs/boot-media.md § The ESP):
 ///
 /// - the bootloader's two copies ([`bootloader_copies`]) equal
-///   `/boot/boot.efi`, and the kernel's copy ([`kernel_copy`]) `/boot/kernel`;
+///   `/system/kernel/boot.efi`, and the kernel's copy ([`kernel_copy`]) `/system/kernel/kernel`;
 /// - the bundle ([`bundle::ESP_PATH`]) parses, its first entry is `init`, its
 ///   last its index ([`bundle::INDEX_NAME`]), the entries between them are the
 ///   entries of its bundle list, once each in the list's order, each entry
@@ -617,22 +617,25 @@ mod tests
         for path in [
             BOOTLOADER_INSTALL,
             KERNEL_INSTALL,
-            "/services/init",
-            "/services/vfsd",
-            "/config/table",
-            "/tests/ktest",
+            "/system/services/init",
+            "/system/services/vfsd",
+            "/system/config/table",
+            "/system/tests/ktest",
         ]
         {
             installed.insert(path.to_owned(), format!("the bytes of {path}").into_bytes());
         }
         let lists = [
             BundleList {
-                init: "/tests/ktest".to_owned(),
+                init: "/system/tests/ktest".to_owned(),
                 entries: Vec::new(),
             },
             BundleList {
-                init: "/services/init".to_owned(),
-                entries: vec!["/services/vfsd".to_owned(), "/config/table".to_owned()],
+                init: "/system/services/init".to_owned(),
+                entries: vec![
+                    "/system/services/vfsd".to_owned(),
+                    "/system/config/table".to_owned(),
+                ],
             },
         ];
         (installed, lists)
@@ -680,8 +683,8 @@ mod tests
             assert!(error.contains(&format!("{path} differs")), "{error}");
         }
         for (install, entry) in [
-            ("/services/init", "init"),
-            ("/config/table", "/config/table"),
+            ("/system/services/init", "init"),
+            ("/system/config/table", "/system/config/table"),
         ]
         {
             let mut changed = installed.clone();
@@ -703,7 +706,7 @@ mod tests
     {
         let (mut installed, lists) = installed_files();
         let good = esp_of(&mut installed, &lists[1]);
-        for install in [KERNEL_INSTALL, "/services/vfsd"]
+        for install in [KERNEL_INSTALL, "/system/services/vfsd"]
         {
             let mut gone = installed.clone();
             gone.remove(install);
@@ -749,24 +752,28 @@ mod tests
             assert!(error.contains(says), "{error}");
         };
         refused(
-            vec!["/services/vfsd", "/config/table", "/tests/ktest"],
+            vec![
+                "/system/services/vfsd",
+                "/system/config/table",
+                "/system/tests/ktest",
+            ],
             None,
-            "entry /tests/ktest is no object its list names",
+            "entry /system/tests/ktest is no object its list names",
         );
         refused(
-            vec!["/services/vfsd"],
+            vec!["/system/services/vfsd"],
             None,
-            "lacks the entry /config/table",
+            "lacks the entry /system/config/table",
         );
         refused(
-            vec!["/config/table", "/services/vfsd"],
+            vec!["/system/config/table", "/system/services/vfsd"],
             None,
             "not its list's, once each in its order",
         );
         refused(
-            vec!["/services/vfsd", "/config/table"],
-            Some("/services/init"),
-            "its first entry is /services/init",
+            vec!["/system/services/vfsd", "/system/config/table"],
+            Some("/system/services/init"),
+            "its first entry is /system/services/init",
         );
         // Among several lists, one whose entries the bundle's are none of.
         let mut held = installed.clone();
@@ -774,7 +781,7 @@ mod tests
             &mut held,
             &BundleList {
                 init: list.init.clone(),
-                entries: vec!["/services/vfsd".to_owned()],
+                entries: vec!["/system/services/vfsd".to_owned()],
             },
         );
         let error = checked(&esp, &held, &lists).unwrap_err();
@@ -830,7 +837,7 @@ mod tests
         refused(
             &good,
             &stale,
-            "entry /config/boot/bundle.index differs from its installed file",
+            "entry /system/config/boot/bundle.index differs from its installed file",
         );
         // An index of other bodies, installed and carried alike.
         let mut other = entries(&good);
@@ -843,12 +850,12 @@ mod tests
         refused(
             &with_bundle(&other),
             &held,
-            "its index does not name its entry /services/vfsd with its body",
+            "its index does not name its entry /system/services/vfsd with its body",
         );
         // An index naming an entry the bundle lacks.
         let mut more = changed.clone();
         more[1].1.pop();
-        more.push(("/services/extra".to_owned(), b"extra".to_vec()));
+        more.push(("/system/services/extra".to_owned(), b"extra".to_vec()));
         other[named].1 = index_of(&more);
         held.insert(bundle::INDEX_NAME.to_owned(), other[named].1.clone());
         refused(
@@ -945,7 +952,7 @@ mod tests
         image.extend_from_slice(&objsig::embed::MARKER);
         image.extend_from_slice(&u32::try_from(signer.store().len()).unwrap().to_le_bytes());
         image.extend_from_slice(signer.store());
-        fs::create_dir_all(ctx.sysroot_boot()).unwrap();
+        fs::create_dir_all(ctx.sysroot_kernel()).unwrap();
         fs::write(ctx.installed_bootloader(), &image).unwrap();
         fs::write(ctx.installed_kernel(), b"\x7fELF kernel").unwrap();
         // A stale copy of an earlier pack.
@@ -981,7 +988,7 @@ mod tests
             .sign_file(
                 &ctx.installed_kernel(),
                 RoleSet::of(&[Role::Kernel]),
-                "/boot/kernel",
+                "/system/kernel/kernel",
             )
             .unwrap();
         compose(&ctx, arch, Harness::Init).unwrap_err();

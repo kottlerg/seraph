@@ -25,7 +25,7 @@ It reads no standard input, sets no clock and writes no other format or time zon
 
 ## Tester
 
-The `date-tester` crate (`programs/date/tester`) installs at `/tests/programs/date`, per the
+The `date-tester` crate (`programs/date/tester`) installs at `/system/tests/programs/date`, per the
 [per-program tester protocol](../../docs/testing.md#per-program-tester-protocol). It checks:
 
 - one 28-character line with a weekday name, a month name, `HH:MM:SS`, `UTC` and a year from 2026

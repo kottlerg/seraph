@@ -27,7 +27,7 @@
 
 ## Tester
 
-The `rm-tester` crate at `programs/rm/tester` installs at `/tests/programs/rm`, per the
+The `rm-tester` crate at `programs/rm/tester` installs at `/system/tests/programs/rm`, per the
 [per-program tester protocol](../../docs/testing.md#per-program-tester-protocol). It makes a fixture
 directory under `/data`, runs `/programs/rm` in it, and checks:
 

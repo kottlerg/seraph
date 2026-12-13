@@ -25,10 +25,10 @@ into through the kernel (`SYS_MEMORY_WRITE`) and reads from through its own read
 bytes are ciphertext under memmgr's per-boot key ([docs/storage.md](../../docs/storage.md) § Data at
 Rest).
 
-svcmgr starts swapd from `rootfs/config/svcmgr/services/swapd.svc`, which provides its endpoint,
-seeds `vfsd.swap` and `memmgr.swap`, and sets `reserve = yes`: swapd acts to end a pressure
-episode. With no swap partition on any disk swapd exits cleanly and swap stays in RAM. Its threads,
-its policy and its failure handling are in [docs/operation.md](docs/operation.md).
+svcmgr starts swapd from `rootfs/system/config/svcmgr/services/swapd.svc`, which provides its
+endpoint, seeds `vfsd.swap` and `memmgr.swap`, and sets `reserve = yes`: swapd acts to end a
+pressure episode. With no swap partition on any disk swapd exits cleanly and swap stays in RAM. Its
+threads, its policy and its failure handling are in [docs/operation.md](docs/operation.md).
 
 ---
 

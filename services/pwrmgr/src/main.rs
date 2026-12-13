@@ -14,8 +14,9 @@
 //! binds or a page it maps into its address space for its whole life; on
 //! RISC-V it drives SBI SRST through a `SbiControl` derivation it acquires
 //! from devmgr at startup. svcmgr
-//! publishes a `SHUTDOWN_AUTHORITY`-badged SEND (`pwrmgr.shutdown`) and its
-//! no-auth twin (`pwrmgr.deny`) on pwrmgr's service endpoint; the recipes
+//! publishes a `SHUTDOWN_AUTHORITY`-badged SEND (`pwrmgr.shutdown`), and in a
+//! test image its no-auth twin (`pwrmgr.deny`), on pwrmgr's service endpoint;
+//! the recipes
 //! that seed `pwrmgr.shutdown` hold the authority, and svcmgr calls it as
 //! the shutdown actuator. On x86-64 a second thread waits on acpid for the
 //! power button and powers the platform off when it is pressed.

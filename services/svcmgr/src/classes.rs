@@ -4,7 +4,7 @@
 // services/svcmgr/src/classes.rs
 
 //! devmgr's device classes, configured from the class files of
-//! `/config/devmgr/classes/` (`services/svcmgr/docs/service-definitions.md`
+//! `/system/config/devmgr/classes/` (`services/svcmgr/docs/service-definitions.md`
 //! § Device class files), read through the directory's signed index
 //! (`crate::config`): for each file the index names svcmgr asks devmgr for the SEND of
 //! the class the file configures (`ipc::devmgr_labels::MINT_CLASS_SEND`) and

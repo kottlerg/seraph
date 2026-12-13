@@ -35,11 +35,11 @@ binds it to the TPM's ACPI namespace record and delivers the record's register w
 table ([services/drivers/docs/tpm.md](../docs/tpm.md) § Discovery). It is not
 bootstrap-essential, so it loads lazily through devmgr's `SET_DRIVERS_DIR` subtree cap (see
 [docs/device-management.md](../../../docs/device-management.md)), from
-`/services/drivers/tpm`, on x86-64 alone. The driver reports `DRIVER_READY` on its devmgr query
-endpoint once a first `TPM2_GetRandom` has answered, immediately before its service loop; a TPM
-that does not answer ends the driver before that report, and the system runs on without it.
-Devmgr owns the service endpoint and mints clients a SEND badged with the `hwrng` class file's
-verb bits (`rootfs/config/devmgr/classes/hwrng.class`: `hwrng_protocol::READ_AUTHORITY`) via
+`/system/services/drivers/tpm`, on x86-64 alone. The driver reports `DRIVER_READY` on its devmgr
+query endpoint once a first `TPM2_GetRandom` has answered, immediately before its service loop; a
+TPM that does not answer ends the driver before that report, and the system runs on without it.
+Devmgr owns the service endpoint and mints clients a SEND badged with the `hwrng` class file's verb
+bits (`rootfs/system/config/devmgr/classes/hwrng.class`: `hwrng_protocol::READ_AUTHORITY`) via
 `devmgr_labels::QUERY_DEVICE` on the `devmgr.class.hwrng` class SEND (see [devmgr
 Responsibilities](../../devmgr/docs/responsibilities.md#responsibilities)).
 

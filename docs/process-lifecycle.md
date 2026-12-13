@@ -147,20 +147,20 @@ mechanism — but procmgr is the chooser from that point forward (see
 
 Init requests procmgr to start only the bootstrap-essential services
 — devmgr and vfsd (`CREATE_PROCESS`, from boot modules), then svcmgr
-(`CREATE_FROM_FILE`, from `/services/svcmgr`) — by IPC to procmgr's service
+(`CREATE_FROM_FILE`, from `/system/services/svcmgr`) — by IPC to procmgr's service
 endpoint. The
 non-bootstrap services (`logd`, `timed`, `pwrmgr`, `crashd`, `entropyd`, `terminal`, the staged test
 harnesses) are not in this list: svcmgr launches them itself
 post-handover from
-their `/config/svcmgr/services/*.svc` recipes. Nor is the per-arch RTC
-chip driver: devmgr spawns it from `/services/drivers/` once svcmgr installs
+their `/system/config/svcmgr/services/*.svc` recipes. Nor is the per-arch RTC
+chip driver: devmgr spawns it from `/system/services/drivers/` once svcmgr installs
 the drivers-dir cap (`devmgr_labels::SET_DRIVERS_DIR`), and
 [timed](../services/timed/README.md) resolves it via
 `devmgr_labels::QUERY_DEVICE` on its rtc class SEND at startup. For each
 service init starts, it delegates the appropriate capability subset (see
 [`capability-model.md`](capability-model.md) §"Initial Capability
 Distribution"). svcmgr is configured with the universal
-`system_root_cap` so it can read `/config/svcmgr/services/*.svc`
+`system_root_cap` so it can read `/system/config/svcmgr/services/*.svc`
 post-handover.
 
 Init then serves svcmgr the **handover endowment** (see
@@ -190,12 +190,12 @@ well-known names it owns into its own registry
 `DEVMGR_ACPI`, the `DEVMGR_CLASS_PREFIX` class names, `VFSD_MOUNT`, `VFSD_DENY`, `VFSD_SWAP`,
 `MEMMGR_SWAP` (seed-only, its seeds keeping `GRANT`), `LOGD_QUERY`, `LOGD_FLUSH`, minted from the
 endowed sources) and
-installs devmgr's `/services/drivers/` cap via
+installs devmgr's `/system/services/drivers/` cap via
 `devmgr_labels::SET_DRIVERS_DIR`.
-The provider names (`timed`, `pwrmgr.shutdown`, `pwrmgr.deny`, `acpid.power`, `acpid.deny`) are
-published by svcmgr's provider path on each provider's launch. Recipes for
-all svcmgr-supervised services live on disk at
-`/config/svcmgr/services/<name>.svc`, not on the wire — see
+The provider names (`timed`, `pwrmgr.shutdown`, `acpid.power`, and, in a test image only,
+`pwrmgr.deny` and `acpid.deny`) are published by svcmgr's provider path on each provider's launch.
+Recipes for all svcmgr-supervised services live on disk at
+`/system/config/svcmgr/services/<name>.svc`, not on the wire — see
 [`services/svcmgr/docs/service-definitions.md`](../services/svcmgr/docs/service-definitions.md).
 
 A boot module runs only during bootstrap: devmgr starts its driver modules in its IOMMU and boot
@@ -213,7 +213,7 @@ kernel-object caps (`AddressSpace`, `CSpace`, main `Thread`, init-logd
 `Thread`) to procmgr in the first `procmgr_labels::REGISTER_INIT_TEARDOWN`
 round, so procmgr's death observers are bound before real-logd can release
 init-logd. After the handover reply (svcmgr replies immediately, then reads the signed recipes of
-`/config/svcmgr/services/`, binds the endowed substrate bind-only, and
+`/system/config/svcmgr/services/`, binds the endowed substrate bind-only, and
 launches every defined-but-unparked service — `logd`, the `timed` and
 `pwrmgr` providers, `entropyd`, and `terminal` on a normal boot, plus any staged test
 recipes such as `svctest.svc` / `usertest.svc` and the co-staged
@@ -525,13 +525,15 @@ process as a concept below the language runtimes
   `DESTROY_CHILD`, `STOP`, `CONTINUE`, `INTERRUPT` and `NARROW`; it never carries
   `CONFIGURE_NAMESPACE`, `CHECKPOINT` or `DEBUG`, so it reaches neither the process's namespace nor
   its memory. A job-control handle carries `STOP`, `CONTINUE`, `INTERRUPT` and `OBSERVE`. `NARROW`
-  is the only way to a narrower handle. Each verb acts on what its handle names: one process, or a
-  whole job.
-- **Jobs below a root.** The launcher handle of a process `CONFIGURE_TREE` marked a job root (a
-  session's leader) also carries `LIST_JOBS`, which lists the jobs whose first process the root
-  created, each under an opaque key drawn per listing and with the pages of its processes, and
-  `DESTROY_JOB`, which destroys every process of the job a key names; a key names no job id, and
-  the destroy of a job that has ended is refused. sessiond uses them for its stop candidates
+  is the only way to a narrower handle, and it never yields a job-root capability. Each verb acts
+  on what its handle names: one process, or a whole job.
+- **Jobs below a root.** The job-root capability is a kind of procmgr's main endpoint of its own,
+  whose identity names one job root and whose two rights are `LIST_JOBS`, which lists the jobs whose
+  first process the root created, each under an opaque key drawn per listing and with the pages of
+  its processes, and `DESTROY_JOB`, which destroys every process of the job a key names; a key names
+  no job id, and the destroy of a job that has ended is refused. procmgr mints it when
+  `CONFIGURE_TREE` marks the job root, and returns it in the reply to the commit that sets the
+  mark, to the marker alone; no other request mints one. sessiond uses it for its stop candidates
   ([session-supervision.md](session-supervision.md) § Stop Sources).
 - **Observation.** `OBSERVE` binds an observer, to which procmgr posts every end of what the handle
   names (an exit, a destroy, a reap) with its cause and event code, and each stop and continue.
@@ -550,7 +552,8 @@ process as a concept below the language runtimes
 - **A process's own SEND.** A process may stop itself (`STOP_SELF`), take the events queued for it
   (`TAKE_EVENTS`), and end with a stated end cause (`EXIT_AS`), which a runtime uses to end as
   another process it stood in for ended.
-- **Holders.** sessiond holds each leader's launcher handle; a leader holds the handles of the jobs
+- **Holders.** sessiond holds each leader's launcher handle and the leader's job-root capability; a
+  leader holds the handles of the jobs
   it starts, and passes a job-control handle to whatever presents the job to a person (the PTY
   service from v0.3.0, [#150](https://github.com/kottlerg/seraph/issues/150)).
 
@@ -582,8 +585,9 @@ entry, `CONFIGURE_TREE` and `TRUST_EXTEND`.
   which withholds memmgr's full pool-status right; and the private-image attribute
   (`CREATE_PRIVATE_IMAGE`), under which no process of the tree attaches a shared image of its text.
 - **Through `CONFIGURE_TREE`**, between the create and the start, in bounded rounds ended by a
-  commit and refused after the start or outside the tree: the job-root mark, the unsealed flag, the
-  log source and the origin token.
+  commit and refused after the start or outside the tree: the job-root mark, whose commit returns
+  the job-root capability (§ Jobs and Job Control), the unsealed flag, the log source and the origin
+  token.
 - **The per-tree log source.** procmgr mints each process's `log_send_cap` from its tree's log
   source: a session's leader and services from the session's source, which sessiond configures, and
   every other process of a session from its creator's. A process outside every session is minted

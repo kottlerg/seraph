@@ -46,7 +46,7 @@ single composed artifact carrying the userspace `init` entry plus every
 module init needs to bootstrap the system, parsed by the bundle module
 in [`abi/boot-protocol/src/bundle.rs`](../../../abi/boot-protocol/src/bundle.rs).
 Adding a new boot module is therefore a line in its harness's bundle list
-in [`rootfs/config/bundle/`](../../../rootfs/config/bundle/), not a
+in [`rootfs/system/config/bundle/`](../../../rootfs/system/config/bundle/), not a
 bootloader change.
 
 ---
@@ -232,7 +232,7 @@ and is responsible for validating and starting each service.
 
 The bundle is the single boot-module container. Adding a new boot
 module is a line in its harness's bundle list in
-[`rootfs/config/bundle/`](../../../rootfs/config/bundle/); the bootloader
+[`rootfs/system/config/bundle/`](../../../rootfs/system/config/bundle/); the bootloader
 binary needs no change. `BootInfo.modules.count` is the bundle's
 entry count without `init` and the index, plus one, the `trust-store`
 module, which is always last; the kernel iterates the modules without assuming a fixed

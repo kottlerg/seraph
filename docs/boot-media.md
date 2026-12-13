@@ -27,21 +27,20 @@ mount in [storage.md](storage.md).
 
 ## Implementation Status
 
-Partly implemented. Implemented: every shipped object, the kernel (`/boot/kernel`) and the
-bootloader (`/boot/boot.efi`) included, is installed on the root filesystem at its install path,
-and every signed one is signed there once, with the set of roles it may be loaded in
-([signing.md](signing.md) § Signing); every pack composes the ESP from the installed files, so
-each object on it is its installed file byte for byte, and the composition copies files, signs
-nothing and reads no key; the bundle's entries are chosen by a list per harness in configuration
-(`/config/bundle/`), and every entry other than `init` is named by its install path; every pack
-checks, once it has composed the ESP, that each object on it equals its installed file, and
-the pack then checks the same of the image it wrote, its ESP against the installed files
-(§ The ESP); the
-bootloader refuses an entry without the boot-module role, or, under `/config/` (a platform table
-excepted), without the configuration role, and a bundle without the boot-time policy
-`/config/boot/policy.conf` ([signing.md](signing.md) § Configuration); the default bundle is the
-bootstrap closure, the consoles' drivers and the platform description tables loaded from the root
-filesystem (§ The Bootstrap Closure); the bundle is used during bootstrap alone, apart from the
+Partly implemented. Implemented: every shipped object, the kernel (`/system/kernel/kernel`) and the
+bootloader (`/system/kernel/boot.efi`) included, is installed on the root filesystem at its install
+path, and every signed one is signed there once, with the set of roles it may be loaded in
+([signing.md](signing.md) § Signing); every pack composes the ESP from the installed files, so each
+object on it is its installed file byte for byte, and the composition copies files, signs nothing
+and reads no key; the bundle's entries are chosen by a list per harness in configuration
+(`/system/config/bundle/`), and every entry other than `init` is named by its install path; every
+pack checks, once it has composed the ESP, that each object on it equals its installed file, and the
+pack then checks the same of the image it wrote, its ESP against the installed files (§ The ESP);
+the bootloader refuses an entry without the boot-module role, or, under `/system/config/` (a
+platform table excepted), without the configuration role, and a bundle without the boot-time policy
+`/system/config/boot/policy.conf` ([signing.md](signing.md) § Configuration); the default bundle is
+the bootstrap closure, the consoles' drivers and the platform description tables loaded from the
+root filesystem (§ The Bootstrap Closure); the bundle is used during bootstrap alone, apart from the
 IOMMU driver's image, which devmgr keeps for the driver's restart (§ Bootstrap-Only Boot Copies);
 the loss of the root filesystem's driver or of its disk is system death; and the ESP holds no
 secret.
@@ -96,9 +95,9 @@ Composing the ESP copies files. It never signs, needs no key, and writes nothing
 object on the ESP is signed and public, and the trust stores the bootloader verifies against are
 built into it or kept in firmware storage ([signing.md](signing.md) § Trust Store). The build
 composes the ESP this way, and so does any later recomposition on a running system. The list names
-only objects that carry the boot-module role, or, under `/config/` (a platform table excepted), the
-configuration role; the bootloader refuses an entry without it, so writing the list cannot make an
-object bootable that its signer did not permit.
+only objects that carry the boot-module role, or, under `/system/config/` (a platform table
+excepted), the configuration role; the bootloader refuses an entry without it, so writing the list
+cannot make an object bootable that its signer did not permit.
 
 An ESP whose objects all equal their installed files verifies as those files do. Composition checks
 that equality once it has written the ESP, and refuses an ESP it cannot establish it for: one whose
@@ -125,9 +124,9 @@ loading from it, and nothing else. On the default boot that is:
 
 - `init`, which starts the bootstrap services, and the log-level configuration it reads before
   the root is mounted;
-- the boot-time policy, `/config/boot/policy.conf`, which every bundle carries: the bootloader
-  refuses a bundle without it ([signing.md](signing.md) § Configuration);
-- the bundle's signed index, `/config/boot/bundle.index`, which names every other entry: the
+- the boot-time policy, `/system/config/boot/policy.conf`, which every bundle carries: the
+  bootloader refuses a bundle without it ([signing.md](signing.md) § Configuration);
+- the bundle's signed index, `/system/config/boot/bundle.index`, which names every other entry: the
   bootloader refuses a bundle with an entry the index does not name, and exposes the index as no
   boot module ([signing.md](signing.md) § Which Stage Verifies What);
 - memmgr and procmgr, which init loads itself, and devmgr and vfsd, which it starts through
@@ -139,11 +138,11 @@ loading from it, and nothing else. On the default boot that is:
 
 A test harness in the `init` slot (ktest) is its own closure together with the boot-time policy
 every bundle carries. Anything else is loaded from the root filesystem once vfsd has mounted it: by
-svcmgr from its recipes, by devmgr from `/services/drivers/`, the serial and framebuffer drivers of
-the consoles included, by vfsd from `/services/fs/`. Each is verified before it is used: an image by
-procmgr as it creates the process, and a data file by procmgr at its reader's request, the platform
-description tables devmgr reads from `/config/devmgr/platform/` among them
-([driver-binding.md](driver-binding.md) § Platform Description Tables) and svcmgr's recipes and
+svcmgr from its recipes, by devmgr from `/system/services/drivers/`, the serial and framebuffer
+drivers of the consoles included, by vfsd from `/system/services/fs/`. Each is verified before it is
+used: an image by procmgr as it creates the process, and a data file by procmgr at its reader's
+request, the platform description tables devmgr reads from `/system/config/devmgr/platform/` among
+them ([driver-binding.md](driver-binding.md) § Platform Description Tables) and svcmgr's recipes and
 class files, in the configuration role ([signing.md](signing.md) § Configuration). An object outside
 the closure costs memory on every boot and is a second path by which the same object starts.
 
@@ -167,7 +166,7 @@ boot passes), and init donates the modules' sources to memmgr at its reap
 
 Every later start of an object, a restart of the IOMMU driver aside (below), is from its installed
 path, a further instance of a driver that also booted included: vfsd starts `fatfs` from the
-bundle for the root mount alone and from `/services/fs/fatfs` for every later mount
+bundle for the root mount alone and from `/system/services/fs/fatfs` for every later mount
 ([storage.md](storage.md) § First-mount structural
 constraint), and devmgr starts a driver from its bundle copy in its IOMMU and boot passes alone, and
 from the root filesystem in every later pass, a hot-added device's included

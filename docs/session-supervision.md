@@ -209,12 +209,13 @@ profile to the authority its processes receive, stay in sessiond and out of ever
   session's budget nodes (§ Attribution), finds or records its owner, creates the endpoints the
   session is served on (§ Per-session endpoints), starts its services (§ A session's services), and
   creates the leader through the session-creator capability: contained, charged to the jobs node,
-  marked a job root, with the interface's queue as its death relay. It observes the leader's end
-  through procmgr's observation of the handle the create returns, delivers the leader's named
-  capabilities in its bootstrap rounds, and starts it. A session starts only after the sessions
-  and services its profile `requires`. sessiond hands a session no capability that svcmgr
-  publishes seed-only, its own seeds included (the session-creator capability, vfsd's and logd's
-  session-minter capabilities). The one exception is a test image's (design intent, #2141;
+  marked a job root, keeping the job-root capability the mark returns, with the interface's queue
+  as its death relay. It observes the leader's end through procmgr's observation of the handle the
+  create returns, delivers the leader's named capabilities in its bootstrap rounds, and starts it.
+  A session starts only after the sessions and services its profile `requires`. sessiond hands a
+  session no capability that svcmgr publishes seed-only, its own seeds included (the
+  session-creator capability, vfsd's and logd's session-minter capabilities). The one exception is
+  a test image's (design intent, #2141;
   [#2120](https://github.com/kottlerg/seraph/issues/2120) writes it into [Testing](testing.md)
   § Test-image exception): sessiond's usertest-image recipe, and no other recipe of sessiond's, is
   seeded `pwrmgr.shutdown`, `pwrmgr.deny`, `logd.query` and `logd.control`. The test profile's
@@ -367,9 +368,10 @@ What procmgr records and guarantees. The labels and their wire format are
   subtree. procmgr reads a child's subtree pages from memmgr with `QUERY_MEMORY_USAGE` over the
   memmgr SEND it holds for that child, which carries the child's memmgr badge, so memmgr needs no
   new label. The handle is the authority: its holder may already destroy the process with every
-  process below it, and the badge only names one of its children. On a job root's launcher handle,
-  procmgr also lists the jobs below the root and destroys one, named by a key of the listing
-  (design intent, #2133; [Process Lifecycle](process-lifecycle.md) § Jobs and Job Control).
+  process below it, and the badge only names one of its children. A job-root capability, which
+  `CONFIGURE_TREE` returns for a job root, lists the jobs below the root and destroys one, named by
+  a key of the listing (design intent, #2133;
+  [Process Lifecycle](process-lifecycle.md) § Jobs and Job Control).
 - **End post.** procmgr keeps the death relay a create request carries (`CREATE_DEATH_RELAY`) for
   the child's life and posts the child's end to it once, whoever ends the child: a terminal fault in
   any thread as the fault class, and an exit as the exit reason, at the reap; a destroy, a
@@ -464,7 +466,7 @@ the one class, and sessiond its one source.
   service's key naming its table slot and instance.
 - **sessiond's candidates.** Each job, with the pages of its processes; each session, with its
   node's subtree pages; and the configuration reader while it runs. sessiond lists a session's jobs
-  and stops one through the leader's launcher handle ([Process Lifecycle](process-lifecycle.md)
+  and stops one through the leader's job-root capability ([Process Lifecycle](process-lifecycle.md)
   § Jobs and Job Control, **Jobs below a root**). The stop of a job destroys every process of the
   job, and the job's starter sees the job end through its observation. The stop of a session
   destroys the leader, which ends the session. Jobs by job id and the reader as a candidate are

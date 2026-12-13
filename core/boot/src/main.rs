@@ -1293,7 +1293,7 @@ fn verify_bundle<'a>(
     if !policy
     {
         return Err(BootError::InvalidBundle(
-            "bundle missing `/config/boot/policy.conf` entry",
+            "bundle missing `/system/config/boot/policy.conf` entry",
         ));
     }
     Ok(init_body)
@@ -1355,7 +1355,7 @@ fn bundle_index_entry(bytes: &[u8], entry_count: u32) -> Result<&[u8], BootError
         }
     }
     index.ok_or(BootError::InvalidBundle(
-        "bundle missing `/config/boot/bundle.index` entry",
+        "bundle missing `/system/config/boot/bundle.index` entry",
     ))
 }
 
@@ -1407,7 +1407,7 @@ fn bundle_set_matches(bytes: &[u8], entry_count: u32, index: Index<'_>) -> Resul
 }
 
 /// The role the bootloader verifies the bundle entry `name` in: init for
-/// `init`, configuration for a name under `/config/` but a platform table
+/// `init`, configuration for a name under `/system/config/` but a platform table
 /// (`bundle::is_configuration`), boot module for every other.
 fn bundle_entry_role(name: &[u8]) -> Role
 {
@@ -3884,8 +3884,8 @@ mod tests
     #[test]
     fn every_bundle_entry_is_verified_under_its_name_and_role()
     {
-        const DEVMGR: &str = "/services/devmgr";
-        const TABLE: &str = "/config/devmgr/platform/qemu-virt.platform";
+        const DEVMGR: &str = "/system/services/devmgr";
+        const TABLE: &str = "/system/config/devmgr/platform/qemu-virt.platform";
         let init = signed(&ROOT_SEED, b"init image", &[Role::Init], b"init");
         let devmgr = signed(
             &ROOT_SEED,
@@ -3925,17 +3925,20 @@ mod tests
             &STRANGER_SEED,
             b"vfsd image",
             &[Role::Service, Role::BootModule],
-            b"/services/vfsd",
+            b"/system/services/vfsd",
         );
         assert_eq!(
-            refusal(&[("init", init.clone()), ("/services/vfsd", untrusted)]),
-            ("/services/vfsd".into(), Refusal::Untrusted)
+            refusal(&[("init", init.clone()), ("/system/services/vfsd", untrusted)]),
+            ("/system/services/vfsd".into(), Refusal::Untrusted)
         );
         // A module renamed in the header, and init signed as a module.
         assert_eq!(
-            refusal(&[("init", init.clone()), ("/services/vfsd", devmgr.clone())]),
+            refusal(&[
+                ("init", init.clone()),
+                ("/system/services/vfsd", devmgr.clone())
+            ]),
             (
-                "/services/vfsd".into(),
+                "/system/services/vfsd".into(),
                 Refusal::Failed(RecordFailure::Name)
             )
         );
@@ -3949,12 +3952,12 @@ mod tests
             &ROOT_SEED,
             b"vfsd image",
             &[Role::Service],
-            b"/services/vfsd",
+            b"/system/services/vfsd",
         );
         assert_eq!(
-            refusal(&[("init", init.clone()), ("/services/vfsd", service)]),
+            refusal(&[("init", init.clone()), ("/system/services/vfsd", service)]),
             (
-                "/services/vfsd".into(),
+                "/system/services/vfsd".into(),
                 Refusal::Failed(RecordFailure::Role)
             )
         );
@@ -3962,9 +3965,9 @@ mod tests
         assert!(matches!(
             refusal(&[
                 ("init", init.clone()),
-                ("/config/init/log-levels.conf", b"vfsd = debug\n".to_vec())
+                ("/system/config/init/log-levels.conf", b"vfsd = debug\n".to_vec())
             ]),
-            (name, Refusal::Parse(_)) if name == "/config/init/log-levels.conf"
+            (name, Refusal::Parse(_)) if name == "/system/config/init/log-levels.conf"
         ));
 
         // Names no entry but init may carry: the module the bootloader adds,
@@ -4006,8 +4009,8 @@ mod tests
         };
         let entries = [
             ("init", init),
-            ("/services/a", module("/services/a")),
-            ("/services/b", module("/services/b")),
+            ("/system/services/a", module("/system/services/a")),
+            ("/system/services/b", module("/system/services/b")),
             policy(&[Role::Configuration]),
         ];
         let bytes = bundle_of(&indexed(&entries));
@@ -4050,12 +4053,12 @@ mod tests
     #[test]
     fn the_policy_and_every_configuration_entry_verify_as_configuration()
     {
-        const LEVELS: &str = "/config/init/log-levels.conf";
+        const LEVELS: &str = "/system/config/init/log-levels.conf";
         let init = signed(&ROOT_SEED, b"init image", &[Role::Init], b"init");
         assert!(matches!(
             verified(&[("init", init.clone())]),
             Err(BootError::InvalidBundle(
-                "bundle missing `/config/boot/policy.conf` entry"
+                "bundle missing `/system/config/boot/policy.conf` entry"
             ))
         ));
         assert!(matches!(
@@ -4117,8 +4120,8 @@ mod tests
     #[test]
     fn the_bundle_is_the_set_its_signed_index_names()
     {
-        const DEVMGR: &str = "/services/devmgr";
-        const SERIAL: &str = "/services/drivers/serial";
+        const DEVMGR: &str = "/system/services/devmgr";
+        const SERIAL: &str = "/system/services/drivers/serial";
         let init = (
             "init",
             signed(&ROOT_SEED, b"init image", &[Role::Init], b"init"),
@@ -4228,7 +4231,7 @@ mod tests
         assert!(matches!(
             as_is(&base),
             Err(BootError::InvalidBundle(
-                "bundle missing `/config/boot/bundle.index` entry"
+                "bundle missing `/system/config/boot/bundle.index` entry"
             ))
         ));
         assert!(matches!(
@@ -4288,7 +4291,7 @@ mod tests
     #[test]
     fn a_platform_table_verifies_as_a_boot_module_alone()
     {
-        const TABLE: &str = "/config/devmgr/platform/qemu-virt.platform";
+        const TABLE: &str = "/system/config/devmgr/platform/qemu-virt.platform";
         let init = signed(&ROOT_SEED, b"init image", &[Role::Init], b"init");
         let as_configuration = signed(
             &ROOT_SEED,

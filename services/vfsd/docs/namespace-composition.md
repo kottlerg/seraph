@@ -70,7 +70,7 @@ that has one by then, which vfsd deletes.
 The in-tree mount set is the root mount (`/`) plus the single-component
 `/esp` and `/data` auto-mounts; svctest's unmount phases exercise the
 multi-component install path by mounting the data partition at
-`/config/svcmgr/tests`.
+`/system/config/svcmgr/tests`.
 
 ### Mount record
 
@@ -229,8 +229,8 @@ remover claimed the mount, or one for a node a later mount reuses, finds nothing
   `sys_aspace_exit`, which ends the whole process whichever thread makes it
   ([docs/process-lifecycle.md](../../../docs/process-lifecycle.md#exit-reason)
   § Exit reason). vfsd is critical and never restarted
-  ([vfsd.svc](../../../rootfs/config/svcmgr/services/vfsd.svc)), so svcmgr shuts the system down
-  ([docs/supervision.md](../../../docs/supervision.md)).
+  ([vfsd.svc](../../../rootfs/system/config/svcmgr/services/vfsd.svc)), so svcmgr shuts the system
+  down ([docs/supervision.md](../../../docs/supervision.md)).
 
 ### Driver restart
 
@@ -260,7 +260,7 @@ restarted: its driver's death ends vfsd (§ Driver death and device loss).
 - **Start.** The restart thread checks that the disk is not removed, registers the partition's range
   (`first_lba`, `length_lba`) again through the disk's whole-disk cap, a new grant under a new
   badge, derives the driver's partition cap from it, and starts a driver on a new service endpoint,
-  with a new death queue, as a runtime `MOUNT` does: from the installed `/services/fs/fatfs`,
+  with a new death queue, as a runtime `MOUNT` does: from the installed `/system/services/fs/fatfs`,
   through `CREATE_FROM_FILE`, never from the boot module, named `fatfs:` and the mount's path, and
   probed with `FS_MOUNT`. Every spawn, a `MOUNT`'s and a restart's, ends: the wait for the new
   driver's bootstrap round ends at its death, and the probe at a bound (`PROBE_TIMEOUT_MS`, 10 s),
@@ -342,9 +342,9 @@ addressed node at the rights it asks for within its badge's
 
    The fall-through preserves the namespace-model rule that root-fs
    entries remain reachable unless explicitly shadowed by a
-   registered mount: paths like `/services/svcmgr` reach the root
+   registered mount: paths like `/system/services/svcmgr` reach the root
    fs through the synthetic root's fall-through. Mount-point names
-   take precedence so that a future `/services` mount (if installed)
+   take precedence so that a future `/system/services` mount (if installed)
    shadows the root-fs entry without changing the root filesystem's
    on-disk contents.
 
@@ -443,7 +443,7 @@ vfsd holds two un-badged endpoints:
   correctness bound: no service-endpoint request waits on another's
   IPC, since what a `MOUNT` handler blocks on (the worker pool,
   procmgr's `CREATE_FROM_FILE`, whose `FS_READ_MEMORY`s go to the fs driver
-  that minted the file cap, the `/services/fs/fatfs` walk the namespace
+  that minted the file cap, the `/system/services/fs/fatfs` walk the namespace
   dispatcher serves, the new driver's bootstrap round, which its death ends, and the `FS_MOUNT`
   probe, within a bound) and what an `UNMOUNT`
   handler blocks on (the driver's `FS_UNMOUNT` and its death, each
@@ -485,7 +485,7 @@ At startup vfsd spawns the namespace dispatcher first, then self-mounts
 root, `/esp`, and `/data`, then spawns the service threads, and its
 main thread becomes the watch thread (§ Driver death and device loss). The
 dispatcher runs first because the `/esp` and `/data` mounts take the
-post-boot fatfs spawn path: vfsd resolves `/services/fs/fatfs` with an
+post-boot fatfs spawn path: vfsd resolves `/system/services/fs/fatfs` with an
 `NS_LOOKUP` walk through its own system-root cap, which re-enters the
 namespace endpoint, before handing the file cap to procmgr's
 `CREATE_FROM_FILE`. Service threads start only after the self-mounts,
@@ -496,7 +496,7 @@ is specified in [`vfs-ipc-interface.md`](vfs-ipc-interface.md).
 vfsd is also the owner of fs-process lifecycle: `MOUNT` spawns the
 fatfs driver via `worker_pool` (or, on the very first mount, from the
 boot module). Each create names its binary for procmgr's verification
-by its install path, `/services/fs/fatfs`, the boot module's name and the
+by its install path, `/system/services/fs/fatfs`, the boot module's name and the
 on-disk file's alike. Each driver's `argv[0]` is `fatfs:` and its mount path
 (`fatfs:/`, `fatfs:/data`), the name procmgr's `LIST_PROCESSES` reports
 for it. The root mount's driver is created with `CREATE_RESERVE`, a node
@@ -505,7 +505,7 @@ reads is read through it; every other mount's driver, a restarted one
 included, is created outside the reserve
 ([memory-pool.md](../../memmgr/docs/memory-pool.md) § Distribution
 policy, **System reserve**). The first-mount `CREATE_PROCESS` is permanent and structural —
-`/services/fs/fatfs` is unreachable until root mounts, so moving spawn
+`/system/services/fs/fatfs` is unreachable until root mounts, so moving spawn
 responsibility elsewhere is a chicken-and-egg inversion.
 
 Wire-label numbers for both surfaces live in `ipc::vfsd_labels` and

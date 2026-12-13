@@ -434,7 +434,7 @@ pub fn restore_claim(
 
 /// End vfsd: its root filesystem is gone, and with it every path the
 /// system-root cap resolves. vfsd is critical and never restarted
-/// (`rootfs/config/svcmgr/services/vfsd.svc`), so svcmgr shuts the system
+/// (`rootfs/system/config/svcmgr/services/vfsd.svc`), so svcmgr shuts the system
 /// down.
 ///
 /// `std::process::exit` is `sys_aspace_exit`, which ends the whole process

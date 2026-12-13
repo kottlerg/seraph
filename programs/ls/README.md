@@ -25,7 +25,7 @@ ls [path...]
 
 ## Tester
 
-The `ls-tester` crate (`programs/ls/tester`) installs at `/tests/programs/ls`, per the
+The `ls-tester` crate (`programs/ls/tester`) installs at `/system/tests/programs/ls`, per the
 [per-program tester protocol](../../docs/testing.md#per-program-tester-protocol). It checks:
 
 - no operand lists the working directory, sorted

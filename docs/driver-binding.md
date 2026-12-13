@@ -162,12 +162,12 @@ device; a table past a bound is rejected whole and logged.
 
 Tables live in the tree at `services/devmgr/platform/<machine>.platform`. The build
 (`xtask/src/sysroot.rs`, `data_files`) installs them per architecture under
-`/config/devmgr/platform/` (`devmgr_labels::PLATFORM_TABLES_PATH`; riscv64:
-`/config/devmgr/platform/qemu-virt.platform`, from `services/devmgr/platform/qemu-virt.platform`;
-x86-64: none), and signs each with the data role alone under its install path
-([signing.md](signing.md) § Signed Attributes). devmgr uses the table whose `oem_table_id` equals
-the XSDT's OEM table ID. With no such table there are no platform-table records, and devmgr logs
-that once.
+`/system/config/devmgr/platform/` (`devmgr_labels::PLATFORM_TABLES_PATH`; riscv64:
+`/system/config/devmgr/platform/qemu-virt.platform`, from
+`services/devmgr/platform/qemu-virt.platform`; x86-64: none), and signs each with the data role
+alone under its install path ([signing.md](signing.md) § Signed Attributes). devmgr uses the table
+whose `oem_table_id` equals the XSDT's OEM table ID. With no such table there are no platform-table
+records, and devmgr logs that once.
 
 A table belongs to the bundle only when it describes a device the root mount needs, since the bundle
 is the bootstrap closure ([boot-media.md](boot-media.md) § The Bootstrap Closure); none in the tree
@@ -187,8 +187,8 @@ pass that follows binds them, `qemu-virt.platform`'s RTC among them.
 A table that does describe a device the root mount needs is a boot module of the bundle, by its
 install path, which the bootloader verified in the boot-module role; init forwards it to devmgr with
 the driver modules, devmgr tells it from a driver image by its content and its name under
-`/config/devmgr/platform/` (§ Driver Declarations) and parses its body after the parse-only split
-of its trailer (`firmware::platform::parse_module`). When a boot module's table matches the
+`/system/config/devmgr/platform/` (§ Driver Declarations) and parses its body after the parse-only
+split of its trailer (`firmware::platform::parse_module`). When a boot module's table matches the
 machine, devmgr reads no table from the root filesystem.
 
 Until devmgr knows its tables (a boot module's table matched, or the read from the root filesystem
@@ -232,17 +232,19 @@ devmgr collects declarations from two places:
 
 - **Boot modules.** init forwards to devmgr, untagged, a copy of every boot module outside the
   bootstrap set (init, procmgr, memmgr, devmgr, vfsd, `fatfs`, which init delivers to vfsd until
-  filesystem drivers declare themselves, `/config/init/log-levels.conf`, the log-level configuration
-  init reads itself, and `trust-store`, which init hands to procmgr), and devmgr tells them apart by
-  content, apart from the boot-time policy (`/config/boot/policy.conf`), which it tells by its name
-  and reads ([device-management.md](device-management.md#required-dma-confinement) § Required DMA
+  filesystem drivers declare themselves, `/system/config/init/log-levels.conf`, the log-level
+  configuration init reads itself, and `trust-store`, which init hands to procmgr), and devmgr tells
+  them apart by content, apart from the boot-time policy (`/system/config/boot/policy.conf`), which
+  it tells by its name and reads
+  ([device-management.md](device-management.md#required-dma-confinement) § Required DMA
   Confinement): an ELF image is a driver, whose `.note.seraph.driver` note devmgr decodes; valid
-  UTF-8 text named under `/config/devmgr/platform/` (`boot_protocol::bundle::is_platform_table`)
-  is a platform description table (§ Platform Description Tables), the name binding it to the
-  boot-module role the bootloader verified it in, so a key trusted for configuration alone supplies
-  none ([signing.md](signing.md) § Configuration). A driver image whose note is missing or does
-  not decode, a table that is rejected, and any other module are logged and released.
-- **The drivers directory.** On `SET_DRIVERS_DIR` devmgr reads `/services/drivers/index`, the
+  UTF-8 text named under `/system/config/devmgr/platform/`
+  (`boot_protocol::bundle::is_platform_table`) is a platform description table (§ Platform
+  Description Tables), the name binding it to the boot-module role the bootloader verified it in, so
+  a key trusted for configuration alone supplies none ([signing.md](signing.md) § Configuration). A
+  driver image whose note is missing or does not decode, a table that is rejected, and any other
+  module are logged and released.
+- **The drivers directory.** On `SET_DRIVERS_DIR` devmgr reads `/system/services/drivers/index`, the
   directory's signed index, through procmgr's verified read in the configuration role, has
   procmgr read each entry the index names once and verify it as a driver image under its
   install path (`procmgr_labels::READ_VERIFIED` in the driver role), accepts the verified copy
@@ -264,15 +266,15 @@ A declaration is untrusted input to devmgr, and devmgr acts only on one a key th
 signed for its driver: a boot-bundle declaration from a module the bootloader verified whose body
 is the one the bundle's signed index holds, a drivers-directory one from a copy procmgr verified in
 the driver role under the entry's install path whose body is the one the directory's signed index
-holds ([signing.md](signing.md) § Threat Model). Writing `/services/drivers/` therefore supplies
-no declaration, and runs no driver, that the deployer did not install: a driver the index does not
-name is not read, an older signed copy of one it names is refused, and a removed one is reported.
-Writing the bootstrap bundle supplies none either: the bootloader refuses a bundle with an entry its
-index does not name, or with a body its index does not hold. A whole older directory or bundle with
-its older index still verifies, as an older configuration directory does ([signing.md](signing.md)
-§ Threat Model, Driver removal, addition or mixing, and Bundle entry removal, addition or
-mixing). The bounds below make sure a declaration never claims more than its device and the
-system's policy give it, whoever signed it:
+holds ([signing.md](signing.md) § Threat Model). Writing `/system/services/drivers/` therefore
+supplies no declaration, and runs no driver, that the deployer did not install: a driver the index
+does not name is not read, an older signed copy of one it names is refused, and a removed one is
+reported. Writing the bootstrap bundle supplies none either: the bootloader refuses a bundle with an
+entry its index does not name, or with a body its index does not hold. A whole older directory or
+bundle with its older index still verifies, as an older configuration directory does
+([signing.md](signing.md) § Threat Model, Driver removal, addition or mixing, and Bundle entry
+removal, addition or mixing). The bounds below make sure a declaration never claims more than its
+device and the system's policy give it, whoever signed it:
 
 - **Resources.** devmgr carves only from the device record. A declaration selects among the
   record's resources; it cannot name an address, a port, an interrupt, or a DMA right the
@@ -287,9 +289,9 @@ system's policy give it, whoever signed it:
   ignored, and a drivers-directory driver runs at the auxiliary tier. A boot-bundle copy of a
   driver runs only for the bootstrap, in the IOMMU pass or the boot pass; every later start of a
   driver, a device's bind after a hot-add included, is from its canonical path under
-  `/services/drivers/`, as vfsd starts fatfs from the bundle for the root mount alone and from
-  `/services/fs/fatfs` for every later mount. The one exception is a restart of the IOMMU driver,
-  which devmgr starts from the copy of the driver's image it keeps for the boot
+  `/system/services/drivers/`, as vfsd starts fatfs from the bundle for the root mount alone and
+  from `/system/services/fs/fatfs` for every later mount. The one exception is a restart of the
+  IOMMU driver, which devmgr starts from the copy of the driver's image it keeps for the boot
   ([boot-media.md](boot-media.md) § Bootstrap-Only Boot Copies).
 - **Withdrawal.** devmgr shares a wired line only among PCI functions; it carves the line of
   any other record exclusive, as it carves the console UART's. Whatever reset a declaration
@@ -448,7 +450,7 @@ and no source or shared crate lists the classes.
 A class's access policy is configuration, set where every other access is set, never by a
 driver:
 
-- **Class file.** `/config/devmgr/classes/<name>.class`, in the `.svc` grammar
+- **Class file.** `/system/config/devmgr/classes/<name>.class`, in the `.svc` grammar
   ([service-definitions.md](../services/svcmgr/docs/service-definitions.md#grammar)), gives
   the class's name (an optional `class = <name>` key; the file's stem when absent) and the
   client verb mask devmgr stamps on the SEND it hands out.
@@ -522,15 +524,15 @@ edits no existing crate.
 Hotplug adds no binding path: an enumerator that learns of an added device appends its
 record and runs a bind pass over it; one that learns of a removed device withdraws its
 driver, which leaves a tombstone at its ordinal. The pass is a drivers-directory pass, so an
-added device binds from `/services/drivers/` at the auxiliary tier, whatever its class, a disk
-included (§ Declaration Bounds, Source). Either change signals the class's watches
-(§ Device Classes), so a consumer learns of it without probing. The event sources are
-specified in [services/devmgr/docs/hotplug.md](../services/devmgr/docs/hotplug.md): devmgr
-appends and binds a function added to a PCI Express slot it controls natively, under the host
-bridge's `_OSC` or the platform description table's `pcie_native_hotplug` grant, and withdraws
-the driver of a function removed from one before it powers the slot off. On a slot the firmware
-drives, it does the same on the device checks and eject requests acpid posts from the firmware's
-`Notify`, and withdraws before acpid ejects the card.
+added device binds from `/system/services/drivers/` at the auxiliary tier, whatever its class, a
+disk included (§ Declaration Bounds, Source). Either change signals the class's watches (§ Device
+Classes), so a consumer learns of it without probing. The event sources are specified in
+[services/devmgr/docs/hotplug.md](../services/devmgr/docs/hotplug.md): devmgr appends and binds a
+function added to a PCI Express slot it controls natively, under the host bridge's `_OSC` or the
+platform description table's `pcie_native_hotplug` grant, and withdraws the driver of a function
+removed from one before it powers the slot off. On a slot the firmware drives, it does the same on
+the device checks and eject requests acpid posts from the firmware's `Notify`, and withdraws before
+acpid ejects the card.
 
 ---
 
@@ -541,7 +543,7 @@ attaches (`cargo xtask run --test-devices`), like any driver, and a test reaches
 `QUERY_DEVICE` on the test class, whose class file only a test deployment installs.
 
 - `test-dma` binds QEMU's `edu` device (PCI `1234:11e8`) in the `SET_DRIVERS_DIR` pass.
-- `test-fault` is installed in `/tests/drivers/`, whose signed index a test image's pack
+- `test-fault` is installed in `/system/tests/drivers/`, whose signed index a test image's pack
   writes and which no boot-time pass reads, and binds the
   QEMU `pci-testdev` functions (PCI `1b36:0005`) only through `BIND_DRIVERS`. Each instance takes
   its role from its resource list: no BAR 2 serves, a 16 KiB BAR 2 exits once its round arrives so

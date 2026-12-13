@@ -54,7 +54,7 @@ use super::pstore::{KernelLine, Serial, launch, open_log, parse_kernel_line};
 use super::wedge::{Image, image_spans, move_idle_cpu, parse_boot};
 
 /// The fixture's recipe, as `cargo xtask build` installs it under
-/// `config/svcmgr/tests/`, staged into `config/svcmgr/services/` for the boot.
+/// `system/config/svcmgr/tests/`, staged into `system/config/svcmgr/services/` for the boot.
 const RECIPE: &str = "pstore-writer.svc";
 
 /// How many marks the fixture logs. Kept in sync with
@@ -121,7 +121,7 @@ pub fn run(ctx: &Context, args: &CaseArgs) -> Result<()>
 
     // Held until the case returns, after its QEMU has exited.
     let _host = crate::host_lock::admit_boot(ctx, &args.host, args.cpus, 1)?;
-    let services = ctx.sysroot.join("config").join("svcmgr");
+    let services = ctx.sysroot.join("system/config/svcmgr");
     let staged = services.join("services").join(RECIPE);
     let source = services.join("tests").join(RECIPE);
     // Read before staging, so a failed staging repack cannot change the

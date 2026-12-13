@@ -416,7 +416,7 @@ fn main() -> !
     };
 
     // Vfsd-internal system-root cap. Used for vfsd's own walks (e.g.
-    // resolving `/services/fs/fatfs` before a worker spawns a fresh fatfs
+    // resolving `/system/services/fs/fatfs` before a worker spawns a fresh fatfs
     // instance via procmgr `CREATE_FROM_FILE`). Mirrors the cap shape
     // returned by `GET_SYSTEM_ROOT_CAP` to external callers.
     let badge = namespace_protocol::pack(
@@ -449,7 +449,7 @@ fn main() -> !
 
     // Spawn the namespace dispatcher first: the `/esp` self-mount below
     // takes the VFS spawn path, which re-enters vfsd's namespace endpoint
-    // to resolve `/services/fs/fatfs`.
+    // to resolve `/system/services/fs/fatfs`.
     if std::thread::Builder::new()
         .name("vfsd-namespace".into())
         .spawn(move || namespace_loop(runtime))
@@ -526,7 +526,7 @@ pub struct VfsdRuntime
     /// Badged SEND on `namespace_ep` addressing the synthetic root at
     /// full namespace rights. Vfsd's own copy of the system-root cap,
     /// minted at boot. Used by worker threads to walk the namespace
-    /// (e.g. resolving `/services/fs/fatfs`) before issuing
+    /// (e.g. resolving `/system/services/fs/fatfs`) before issuing
     /// `procmgr_labels::CREATE_FROM_FILE`.
     pub system_root_cap: u64,
     /// Synthetic system-root backend. Service handlers append entries
@@ -1520,7 +1520,7 @@ fn resolve_role(
 /// `GET_SYSTEM_ROOT_CAP` request can never observe an unmounted root.
 /// The namespace dispatcher must already be running: the walk to the
 /// statement, and the `/esp` and data mounts, which take the VFS spawn
-/// path to resolve `/services/fs/fatfs`, re-enter vfsd's namespace
+/// path to resolve `/system/services/fs/fatfs`, re-enter vfsd's namespace
 /// endpoint. Returns whether the root mount succeeded; the auto-mounts are
 /// best-effort and never gate the return value. With no boot disk the root
 /// resolves on no disk and the mount fails.
@@ -2336,7 +2336,7 @@ fn do_mount_internal(
     };
 
     // First MOUNT (root) consumes the boot module cap; later mounts pass 0
-    // and the spawn path walks vfsd's own system-root cap to /services/fs/fatfs
+    // and the spawn path walks vfsd's own system-root cap to /system/services/fs/fatfs
     // and uses procmgr `CREATE_FROM_FILE` via a worker. Hold the lock
     // only across the swap so other handlers can read it (and observe
     // 0) immediately.

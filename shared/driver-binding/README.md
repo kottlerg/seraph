@@ -38,15 +38,14 @@ it depends on `shared/ipc`, `shared/syscall`, `abi/process-abi`, and `abi/syscal
   `PlatformDelivery::from_list` reads the list a platform record's bind delivers: one register
   resource (`Mmio` or `IoPort`), an optional wired line, and the endpoints.
 
-devmgr decodes the declaration of every file in `/services/drivers/` before any signature over it
-is checked, so the decoder carries the parser rule's property and its three drivers
-([docs/testing.md](../../docs/testing.md#fuzzing) § Fuzzing, § Bounded verification). The
-property, `property::decl_holds`, holds `decode` to the wire format on any input, and a
-declaration it takes to the round trip through `encode`. Its drivers are the fuzz target
-`driver-binding` (`xtask/fuzz/targets`), which starts from the seeds under
-`fuzz/driver-binding/seeds/`; the replay of those seeds and any `fuzz/driver-binding/regressions/`
-in the crate's tests; and the Kani proofs in `decl.rs`, whose module comment states their bounds
-and how they compose into the property.
+devmgr decodes the declaration of every file in `/system/services/drivers/` before any signature
+over it is checked, so the decoder carries the parser rule's property and its three drivers
+([docs/testing.md](../../docs/testing.md#fuzzing) § Fuzzing, § Bounded verification). The property,
+`property::decl_holds`, holds `decode` to the wire format on any input, and a declaration it takes
+to the round trip through `encode`. Its drivers are the fuzz target `driver-binding`
+(`xtask/fuzz/targets`), which starts from the seeds under `fuzz/driver-binding/seeds/`; the replay
+of those seeds and any `fuzz/driver-binding/regressions/` in the crate's tests; and the Kani proofs
+in `decl.rs`, whose module comment states their bounds and how they compose into the property.
 
 The crate names standards and the system's own structure only: no driver, device, or device
 class appears in it, so it does not grow with the drivers a deployment ships

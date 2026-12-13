@@ -371,11 +371,11 @@ unsafe fn region_slice<T>(info: &InitInfo, offset: usize, count: usize) -> &[T]
 /// install path its signature names (docs/signing.md § Signed Attributes).
 pub(crate) mod module_name
 {
-    pub const MEMMGR: &[u8] = b"/services/memmgr";
-    pub const PROCMGR: &[u8] = b"/services/procmgr";
-    pub const DEVMGR: &[u8] = b"/services/devmgr";
-    pub const VFSD: &[u8] = b"/services/vfsd";
-    pub const FATFS: &[u8] = b"/services/fs/fatfs";
+    pub const MEMMGR: &[u8] = b"/system/services/memmgr";
+    pub const PROCMGR: &[u8] = b"/system/services/procmgr";
+    pub const DEVMGR: &[u8] = b"/system/services/devmgr";
+    pub const VFSD: &[u8] = b"/system/services/vfsd";
+    pub const FATFS: &[u8] = b"/system/services/fs/fatfs";
 }
 
 /// A map-only derivation of the `trust-store` boot module's cap and the

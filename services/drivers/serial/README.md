@@ -61,8 +61,8 @@ absent: it writes nothing and holds no sender
 ([logd IPC Interface](../../logd/docs/ipc-interface.md#output-sinks) § Output sinks). A stopped
 transmitter alone, the driver's main thread, holds no read and no write its transmit ring has room
 for, and answers a write that waits on it `STALLED` after `TX_STALL_MS` (§ Transmit and receive).
-devmgr creates it with its install path `/services/drivers/serial` as its `argv[0]`, under which
-procmgr's `LIST_PROCESSES` names it to a debugger.
+devmgr creates it with its install path `/system/services/drivers/serial` as its `argv[0]`, under
+which procmgr's `LIST_PROCESSES` names it to a debugger.
 
 The bootstrap is the resource list (`driver_binding::resources`), decoded with
 `PlatformDelivery`: the register resource, the wired line when present, and in the end round the

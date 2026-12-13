@@ -27,7 +27,7 @@ mod threadstack;
 
 /// Where the build installs this binary, which a mode that spawns itself
 /// starts.
-pub(crate) const PATH: &str = "/tests/fixtures/programs/program-modes";
+pub(crate) const PATH: &str = "/system/tests/fixtures/programs/program-modes";
 
 /// Exit code: the first argument names no mode.
 const EXIT_NO_MODE: u8 = 2;

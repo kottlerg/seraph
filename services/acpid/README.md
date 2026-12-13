@@ -48,21 +48,22 @@ binary gives it a `Host` that reaches hardware only through devmgr.
 ## Responsibilities
 
 acpid is a svcmgr service, launched on every boot of both architectures from
-`rootfs/config/svcmgr/services/acpid.svc` (`restart = on_failure`, `critical = no`). It is the only
-process that evaluates AML: devmgr evaluates none
+`rootfs/system/config/svcmgr/services/acpid.svc` (`restart = on_failure`, `critical = no`). It is
+the only process that evaluates AML: devmgr evaluates none
 ([docs/driver-binding.md](../../docs/driver-binding.md) § Device Records). It loads the DSDT and the
 SSDTs devmgr serves, switches an x86-64 platform into ACPI mode, runs the initialization walk, and
-evaluates each PCI host bridge's `_OSC`, `_CRS` and `_PRT`, and the `_PRT` of each PCI-to-PCI
-bridge below one that has its own ([docs/startup.md](docs/startup.md)). It
-pushes the results to devmgr, which keeps those that agree with its boot records and serves them per
-bridge with `QUERY_HOST_BRIDGE` ([docs/devmgr.md](docs/devmgr.md) § Pushes). On x86-64 it then takes
-the SCI and handles the ACPI events: the fixed power button, which it reports to pwrmgr, and the
-general-purpose events (GPEs), whose `\_GPE` methods it runs (§ Events). It posts the firmware's PCI
-hotplug events to devmgr and completes each with the slot's `_EJ0` and `_OST` (§ Hotplug).
+evaluates each PCI host bridge's `_OSC`, `_CRS` and `_PRT`, and the `_PRT` of each PCI-to-PCI bridge
+below one that has its own ([docs/startup.md](docs/startup.md)). It pushes the results to devmgr,
+which keeps those that agree with its boot records and serves them per bridge with
+`QUERY_HOST_BRIDGE` ([docs/devmgr.md](docs/devmgr.md) § Pushes). On x86-64 it then takes the SCI and
+handles the ACPI events: the fixed power button, which it reports to pwrmgr, and the general-purpose
+events (GPEs), whose `\_GPE` methods it runs (§ Events). It posts the firmware's PCI hotplug events
+to devmgr and completes each with the slot's `_EJ0` and `_OST` (§ Hotplug).
 
-acpid is a provider: its recipe's `provides = acpid.power:auth acpid.deny:deny` makes svcmgr
-create its service endpoint and publish two SENDs on it, the seed-only `acpid.power`, carrying
-`POWER_AUTHORITY`, which only pwrmgr seeds, and the public `acpid.deny` without it. Once its
+acpid is a provider: its recipe's `provides = acpid.power:auth` makes svcmgr create its service
+endpoint and publish on it the seed-only `acpid.power`, carrying `POWER_AUTHORITY`, which only
+pwrmgr seeds. A test image stages acpid's test recipe, whose `provides` adds `acpid.deny:deny`, so
+svcmgr also publishes the public `acpid.deny`, a SEND without that authority. Once its
 start-up ends, two receiver threads serve the power requests on that endpoint (§ Power
 requests); a request sent during start-up waits in the endpoint's queue.
 

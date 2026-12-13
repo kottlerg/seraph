@@ -5,7 +5,7 @@ init exits; runs for the lifetime of the system (boot order in
 [docs/process-lifecycle.md](../../docs/process-lifecycle.md)). svcmgr is a
 self-driven process: it spawns into an already-running system (root
 mounted; vfsd, procmgr, devmgr, fs/block drivers up), reads service
-*definitions* from `/config/svcmgr/services/`, and reconciles them
+*definitions* from `/system/config/svcmgr/services/`, and reconciles them
 against the substrate registrations init delivers in the handover
 endowment to either supervise the running instance or launch a fresh
 one ([docs/service-definitions.md](docs/service-definitions.md) § Reconciliation).
@@ -18,7 +18,8 @@ name without `.class`), and each provider's `provides` names like `pwrmgr.shutdo
 / `timed`) into the registry
 itself — from the source caps init endows it with at handover, and from each provider's launch.
 Consumers resolve any name through their `.svc` `seed = ...` line at launch time, and the public
-names (`svcmgr`, `pwrmgr.deny`, `acpid.deny`, `timed`) also via `QUERY_ENDPOINT`; a name whose cap
+names (`svcmgr`, `timed`, and in a test image `pwrmgr.deny` and `acpid.deny`) also via
+`QUERY_ENDPOINT`; a name whose cap
 carries authority is seed-only, so `QUERY_ENDPOINT` answers it `UNKNOWN_NAME`. `QUERY_ENDPOINT`
 never yields `GRANT`; a seed is `SEND` except `devmgr.bind`, `memmgr.swap`, `logd.query`,
 `logd.follow`, `svcmgr.grant` and each `:grant` name (`sessiond.operator`, `crashd.core`), which are
@@ -135,19 +136,15 @@ svcmgr/
   layout is specified in
   [docs/ipc-interface.md](docs/ipc-interface.md#handover-endowment-bootstrap-rounds).
 - **Reconciliation** — at `HANDOVER_COMPLETE` read the
-  signed `index` of `/config/svcmgr/services/` and each `<name>.svc` it names through procmgr's
-  verified read, parse each verified body, and pair it
-  with the pending-registration table (substrate triples parked from the
-  endowment). Three outcomes: `bind only` (parked AND defined),
-  `launching` (defined only), `registered without definition`
-  (parked AND no recipe → hard error). With no memory for the parsed
-  list, or for a bind-only entry's record, an endowed service runs on
-  unsupervised (logged, not reported as a configuration error); a recipe
-  dropped for memory is reported like a malformed one. A vfsd found dead
-  before or during the read, which goes through it, ends reconciliation
-  with every endowed service unsupervised, and its death is routed as
-  system death ([docs/restart-protocol.md](docs/restart-protocol.md)
-  § Death detection). See
+  signed `index` of `/system/config/svcmgr/services/` and each `<name>.svc` it names through
+  procmgr's verified read, parse each verified body, and pair it with the pending-registration table
+  (substrate triples parked from the endowment). Three outcomes: `bind only` (parked AND defined),
+  `launching` (defined only), `registered without definition` (parked AND no recipe → hard error).
+  With no memory for the parsed list, or for a bind-only entry's record, an endowed service runs on
+  unsupervised (logged, not reported as a configuration error); a recipe dropped for memory is
+  reported like a malformed one. A vfsd found dead before or during the read, which goes through it,
+  ends reconciliation with every endowed service unsupervised, and its death is routed as system
+  death ([docs/restart-protocol.md](docs/restart-protocol.md) § Death detection). See
   [docs/service-definitions.md](docs/service-definitions.md) § Reconciliation.
 - **Launch** — for `defined only` services, spawn via the shared
   primitives in [`restart.rs`](src/restart.rs)
@@ -201,7 +198,7 @@ svcmgr/
 
 Init spawns svcmgr with the **universal** `system_root_cap`
 ([docs/process-lifecycle.md](../../docs/process-lifecycle.md) § Init → remaining services).
-svcmgr reads `/config/svcmgr/services/*.svc` directly via `std::fs`,
+svcmgr reads `/system/config/svcmgr/services/*.svc` directly via `std::fs`,
 walks the recipe's `binary` path for first-launch, and applies per-service
 namespace attenuation from each `.svc` `namespace = ...` line via
 `procmgr_labels::CONFIGURE_NAMESPACE`
@@ -210,9 +207,9 @@ Restart-time attenuation reads the same `ServiceEntry`-stored policy that
 reconcile installed ([docs/restart-protocol.md](docs/restart-protocol.md)
 § Recipe storage).
 
-svcmgr reads only `/config/svcmgr/services/`, through its signed index. The sibling directory
-`/config/svcmgr/tests/` holds opt-in test-harness recipes, and
-`/config/svcmgr/debug/` the GDB stub's recipe template
+svcmgr reads only `/system/config/svcmgr/services/`, through its signed index. The sibling directory
+`/system/config/svcmgr/tests/` holds opt-in test-harness recipes, and
+`/system/config/svcmgr/debug/` the GDB stub's recipe template
 ([services/gdbstub/README.md](../gdbstub/README.md)); svcmgr never reads
 either. The test gating contract — copy a `tests/<harness>.svc` into
 `services/` between build and run — is owned by
@@ -227,7 +224,7 @@ The authoritative spec lives in
 minimal example:
 
 ```
-binary    = /tests/svctest
+binary    = /system/tests/svctest
 argv      = svctest run
 env       = SERAPH_TEST=1 SERAPH_MODE=boot
 restart   = never
@@ -284,9 +281,9 @@ column). The handover endowment and
 | `logd.control` | svcmgr (minted from the reserved master-log source) | `LOG_CONTROL_AUTHORITY`-badged (bit 61) SEND on the master log endpoint: logd's `SINK_LIST` and `SINK_SET` ([logd IPC interface](../logd/docs/ipc-interface.md) § Sink control; seeded by svctest, and by usertest for the log tester, which passes it to `/programs/log`) | no |
 | `logd.flush` | svcmgr (minted from the reserved master-log source) | `LOG_FLUSH_AUTHORITY`-badged SEND on the master log endpoint: logd's `LOG_FLUSH` barrier ([logd IPC interface](../logd/docs/ipc-interface.md) § Flush barrier; seeded by pwrmgr, which waits on it before a power-off or reset, acpid, which waits on it before the register write of one, crashd, which waits on it before it declines a fault, and svctest) | no |
 | `pwrmgr.shutdown` | svcmgr (`pwrmgr.svc` [provider](docs/service-definitions.md)) | `SHUTDOWN_AUTHORITY`-badged SEND on pwrmgr's service endpoint | no |
-| `pwrmgr.deny` | svcmgr (`pwrmgr.svc` [provider](docs/service-definitions.md)) | no-authority SEND on pwrmgr's service endpoint (negative-test twin) | yes |
+| `pwrmgr.deny` | svcmgr (the test `pwrmgr.svc` [provider](docs/service-definitions.md), test images only) | no-authority SEND on pwrmgr's service endpoint (negative-test twin) | yes |
 | `acpid.power` | svcmgr (`acpid.svc` [provider](docs/service-definitions.md)) | `POWER_AUTHORITY`-badged SEND on acpid's service endpoint, gating `SLEEP`, `RESET` and `WAIT_EVENT` (seeded by pwrmgr only) | no |
-| `acpid.deny` | svcmgr (`acpid.svc` [provider](docs/service-definitions.md)) | no-authority SEND on acpid's service endpoint (negative-test twin) | yes |
+| `acpid.deny` | svcmgr (the test `acpid.svc` [provider](docs/service-definitions.md), test images only) | no-authority SEND on acpid's service endpoint (negative-test twin) | yes |
 | `timed` | svcmgr (`timed.svc` [provider](docs/service-definitions.md)) | SEND on timed's service endpoint | yes |
 
 Centralised name constants live in `ipc::published_names`.

@@ -266,7 +266,7 @@ fn cross_process(ep: u64, ipc_buf: *mut u64)
 {
     // A private image, so the breakpoint lands on text frames the debuggee
     // alone maps (README.md § Private images).
-    let mut child = Command::new("/tests/fixtures/programs/debugger")
+    let mut child = Command::new("/system/tests/fixtures/programs/debugger")
         .arg("--debuggee")
         .private_image(true)
         .stdout(Stdio::piped())

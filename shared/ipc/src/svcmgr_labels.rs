@@ -81,7 +81,7 @@ pub fn unpack_name(words: &[u64], len: usize) -> Option<[u8; NAME_MAX]>
 // `LOGD_SOURCES` round carries the master-log, procmgr death-auth,
 // `KernelLog` and persistent-store `Memory` sources svcmgr launches logd
 // with. On `HANDOVER_COMPLETE` svcmgr reconciles every parked name
-// against `/config/svcmgr/services/`: a parked name with a definition is
+// against `/system/config/svcmgr/services/`: a parked name with a definition is
 // bound and supervised using the on-disk recipe; a defined name not parked is launched by svcmgr
 // itself; a parked name with no definition is a hard error (svcmgr
 // has no recipe to restart it). The round kinds and the encoding of
@@ -98,7 +98,7 @@ pub fn unpack_name(words: &[u64], len: usize) -> Option<[u8; NAME_MAX]>
 
 /// Internal namespace-policy descriptor stored on `ServiceEntry`
 /// (one of the values below). Parsed by svcmgr from each
-/// service's `namespace = ...` line in `/config/svcmgr/services/<name>.svc`.
+/// service's `namespace = ...` line in `/system/config/svcmgr/services/<name>.svc`.
 ///
 /// Namespace-policy descriptor: hand the child a `cap_copy` of
 /// svcmgr's own root cap at full rights. Reserved for the services
@@ -116,7 +116,7 @@ pub const NS_POLICY_NONE: u8 = 1;
 /// per-service path with a per-service rights mask, and hand
 /// the resulting directory cap as the child's namespace root.
 /// Path and rights come from the `namespace = subtree:<path>:<rights>`
-/// line in `/config/svcmgr/services/<name>.svc` so attenuation survives a
+/// line in `/system/config/svcmgr/services/<name>.svc` so attenuation survives a
 /// crash-restart cycle.
 pub const NS_POLICY_SUBTREE: u8 = 2;
 /// Notification that init handover is complete. Honoured once, and

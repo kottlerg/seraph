@@ -4,7 +4,7 @@
 // services/svctest/src/phases/logdisk.rs
 
 //! logd's disk sink, logdisk (services/logdisk/README.md), as svctest's
-//! recipe of it runs it (rootfs/config/svcmgr/tests/logdisk.svc): files of
+//! recipe of it runs it (rootfs/system/config/svcmgr/tests/logdisk.svc): files of
 //! [`FILE_BYTES`] in `/log`, at most [`FILES`] of them.
 //!
 //! The phase sends [`LINES`] lines of its own at debug on its log cap, past

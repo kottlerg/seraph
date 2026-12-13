@@ -58,7 +58,7 @@ std::os::seraph::stack_pages!(SVCTEST_STACK_PAGES);
 
 fn main()
 {
-    // Re-entry hook: phases that respawn `/tests/svctest` with a role token
+    // Re-entry hook: phases that respawn `/system/tests/svctest` with a role token
     // as argv[1] (some roles take further arguments after it) jump here.
     // The reentry module dispatches into the phase module that owns each
     // role. A matching role's child main diverges, by exiting or by parking

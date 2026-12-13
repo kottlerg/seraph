@@ -189,10 +189,10 @@ mod tests
     fn an_install_path_is_the_requested_name()
     {
         let label = CREATE_FROM_FILE | CREATE_MEMORY_MAX;
-        let msg = request(label, b"/services/svcmgr");
-        assert_eq!(requested_name(&msg), Some(&b"/services/svcmgr"[..]));
-        let msg = request(CREATE_PROCESS, b"/services/devmgr");
-        assert_eq!(requested_name(&msg), Some(&b"/services/devmgr"[..]));
+        let msg = request(label, b"/system/services/svcmgr");
+        assert_eq!(requested_name(&msg), Some(&b"/system/services/svcmgr"[..]));
+        let msg = request(CREATE_PROCESS, b"/system/services/devmgr");
+        assert_eq!(requested_name(&msg), Some(&b"/system/services/devmgr"[..]));
     }
 
     // Defect guarded: a creator passing a name that names the file another
@@ -205,9 +205,9 @@ mod tests
         for label in [CREATE_FROM_FILE, CREATE_PROCESS]
         {
             for name in [
-                &b"/services//svcmgr"[..],
+                &b"/system/services//svcmgr"[..],
                 b"services/svcmgr",
-                b"/services/../svcmgr",
+                b"/system/services/../svcmgr",
                 b"a\0",
                 b"init",
                 b"kernel",
@@ -244,7 +244,7 @@ mod tests
     fn a_read_within_the_bound_under_an_install_path_is_admitted()
     {
         use ipc::procmgr_labels::{READ_VERIFIED_CONFIGURATION, READ_VERIFIED_MAX};
-        let name = &b"/config/devmgr/platform/qemu-virt.platform"[..];
+        let name = &b"/system/config/devmgr/platform/qemu-virt.platform"[..];
         for len in [1, 4096, READ_VERIFIED_MAX]
         {
             assert_eq!(
@@ -257,7 +257,7 @@ mod tests
                 "{len}"
             );
         }
-        let name = &b"/config/svcmgr/services/index"[..];
+        let name = &b"/system/config/svcmgr/services/index"[..];
         let request = role_request(64, READ_VERIFIED_CONFIGURATION, name);
         let read = verified_read(&request).unwrap();
         assert_eq!(read.roles(), RoleSet::of(&[Role::Configuration]));
@@ -319,7 +319,7 @@ mod tests
         use ipc::procmgr_labels::{
             READ_VERIFIED_DRIVER, READ_VERIFIED_IMAGE_MAX, READ_VERIFIED_MAX,
         };
-        let name = &b"/services/drivers/virtio-rng"[..];
+        let name = &b"/system/services/drivers/virtio-rng"[..];
         for len in [READ_VERIFIED_MAX + 1, READ_VERIFIED_IMAGE_MAX]
         {
             let request = role_request(len, READ_VERIFIED_DRIVER, name);
@@ -344,7 +344,7 @@ mod tests
     fn a_driver_read_is_admitted_only_to_a_policy_that_loads_drivers()
     {
         use ipc::procmgr_labels::READ_VERIFIED_DRIVER;
-        let driver = role_request(64, READ_VERIFIED_DRIVER, b"/services/drivers/x");
+        let driver = role_request(64, READ_VERIFIED_DRIVER, b"/system/services/drivers/x");
         let driver = verified_read(&driver).unwrap();
         assert!(driver.admitted_by(LOADABLE));
         assert!(driver.admitted_by(RoleSet::of(&[Role::Driver])));
@@ -358,7 +358,7 @@ mod tests
         let configuration = role_request(
             64,
             ipc::procmgr_labels::READ_VERIFIED_CONFIGURATION,
-            b"/config/x",
+            b"/system/config/x",
         );
         assert!(verified_read(&configuration).unwrap().admitted_by(program));
     }

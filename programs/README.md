@@ -2,8 +2,8 @@
 
 General-purpose userspace applications and utilities, among them the command-line tools a shell user
 runs (`ls`, `cat`, `cp` and the rest, each installed as `/programs/<name>`, its tester as
-`/tests/programs/<name>`), and `usertest`, the programs-surface test orchestrator. The test fixtures
-the harnesses spawn are under [`services/fixtures/`](../services/fixtures/README.md).
+`/system/tests/programs/<name>`), and `usertest`, the programs-surface test orchestrator. The test
+fixtures the harnesses spawn are under [`services/fixtures/`](../services/fixtures/README.md).
 
 | Crate | Purpose |
 |---|---|
@@ -31,7 +31,7 @@ the harnesses spawn are under [`services/fixtures/`](../services/fixtures/README
 | [`terminal/`](terminal/README.md) | Terminal: relays a byte stream between hardware drivers and a child's stdio |
 | [`touch/`](touch/README.md) | Creates empty files |
 | [`uptime/`](uptime/README.md) | Writes the time since the kernel timer started |
-| [`usertest/`](usertest/README.md) | Programs-surface test orchestrator, installed as `/tests/usertest` |
+| [`usertest/`](usertest/README.md) | Programs-surface test orchestrator, installed as `/system/tests/usertest` |
 | [`wc/`](wc/README.md) | Counts the lines, words and bytes of files |
 
 ---

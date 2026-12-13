@@ -34,7 +34,7 @@ pub enum Source
 {
     /// A boot module init forwarded.
     BootModule,
-    /// An entry of `/services/drivers/`.
+    /// An entry of `/system/services/drivers/`.
     DriversDir,
 }
 

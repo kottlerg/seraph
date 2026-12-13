@@ -3476,7 +3476,7 @@ mod tests
     {
         let modules = [
             boot_protocol::BootModule {
-                name: module_name(b"/services/procmgr"),
+                name: module_name(b"/system/services/procmgr"),
                 physical_base: 0x2000_0000,
                 size: 0x1800,
             },
@@ -3515,7 +3515,7 @@ mod tests
         // entries were written above, and which nothing else writes.
         let names =
             unsafe { core::slice::from_raw_parts(table, header.module_name_count as usize) };
-        let procmgr = init_protocol::find_module_slot(names, b"/services/procmgr").unwrap();
+        let procmgr = init_protocol::find_module_slot(names, b"/system/services/procmgr").unwrap();
         let longest = init_protocol::find_module_slot(names, &longest).unwrap();
         assert_ne!(procmgr, longest);
         for slot in [procmgr, longest]

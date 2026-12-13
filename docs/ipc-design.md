@@ -298,6 +298,97 @@ services it with the ordinary receive/reply cycle. See [Fault Handling](fault-ha
 
 ---
 
+## Request Contract
+
+Implementation status: design intent; not yet implemented. The gate, its table type, the refusal
+reply and the capability-deletion rule below are built by
+[#1910](https://github.com/kottlerg/seraph/issues/1910), with one pilot namespace, and every other
+server moves to them in [#1911](https://github.com/kottlerg/seraph/issues/1911) to
+[#1918](https://github.com/kottlerg/seraph/issues/1918). Until its server moves, a protocol's
+dispatcher checks its own labels, word counts and badges
+([threat-model.md](threat-model.md) § IPC Handlers), and the namespace protocol checks its badged
+labels against its rights table
+([shared/namespace-protocol/README.md](../shared/namespace-protocol/README.md)).
+
+Every server checks each request it receives against one constant table before any handler runs,
+through one generic gate in `shared/ipc`. A request the table does not admit is refused by the gate
+with one reply, and no handler sees it.
+
+### Gate table
+
+Each protocol's table lives in the crate that owns the protocol, beside its label constants. A row
+names one operation for one badge kind:
+
+| Field | Meaning |
+|---|---|
+| `op` | The protocol's operation, a value of its operation enum, which the handler matches exhaustively |
+| `opcode`, `mask` | A label is the row's when `label & mask == opcode`; the label's bits outside `mask` are packed fields (a length, a level, a count), which the operation's typed decoder reads |
+| `kind` | The one badge kind the row admits |
+| `rights` | What the badge's rights field must hold: every bit of a non-empty mask, any bit, or nothing |
+| `words` | The least and the most data words the request carries |
+| `caps` | The least and the most capabilities the request carries |
+
+A label served to badges of two kinds has a row for each, since a rights field means what its kind
+says. The table has no version column: no request carries a version word.
+
+### Badge decode
+
+The gate reads a badge's kind and rights through the layout its table names. A verb-gated
+endpoint's badge uses the shared badge type of `shared/ipc`
+([#2113](https://github.com/kottlerg/seraph/issues/2113)): an identity, a rights field and a kind.
+A namespace endpoint's badge keeps the namespace layout, whose node, open and session forms are its
+kinds and whose rights field is its 24 rights bits
+([shared/namespace-protocol/README.md](../shared/namespace-protocol/README.md)). An un-badged
+capability's badge, 0, is kind 0 with no rights.
+
+### Admission
+
+The gate refuses a request on the first of these that holds, in this order:
+
+1. No row's `opcode` matches the label (unknown label).
+2. Rows match the label, but none is for the badge's kind (wrong kind).
+3. The badge's rights field does not satisfy the row's `rights` (missing right).
+4. The data-word count is outside the row's `words`.
+5. The capability count is outside the row's `caps`.
+
+A request none of these refuses is admitted: the gate returns a typed admitted request carrying the
+row's `op`, the whole label, the badge's identity, kind and rights, the data words, whose count is
+within the row's bounds, and the delivered capabilities. The handler takes only that type. The
+decision is a pure function of the table, the label, the badge, the word count and the capability
+count; the receive, the reply and the deletion wrap it.
+
+### Refusal reply
+
+A refused request is answered with the label `REQUEST_REFUSED` (`u64::MAX - 2`), no capabilities,
+and data word 0 holding the reason: 1 for an unknown label, 2 for a wrong kind, 3 for a missing
+right, 4 for the word count and 5 for the capability count, in the order of § Admission. A
+protocol's own error codes answer only the refusals a handler makes on a request's content.
+
+Labels with bits 48 to 63 all set are reserved for labels every protocol shares: the kernel's
+`IPC_REPLY_TRANSFER_FAILED` (`u64::MAX`) and `FAULT_LABEL` (`u64::MAX - 1`) (§ Message Format,
+§ Fault Delivery), and `REQUEST_REFUSED`. No request label and no label a reply packs fields into
+sets them all, so a refusal never reads as a packed reply. A client compares a reply's whole label
+with `REQUEST_REFUSED` before it decodes a packed status.
+
+### Capability deletion
+
+When the gate refuses a request, it deletes every capability the request delivered before it
+replies. When it admits one, the handler owns the delivered capabilities and deletes each one it
+does not keep before its reply or its next receive. A request carrying more capabilities than its
+row's `caps` allows is refused, and its capabilities deleted, so no client fills a server's CSpace
+through requests the server does not serve.
+
+### Fault endpoints
+
+An endpoint that receives fault messages has a `FAULT_LABEL` row in its table of the kernel's
+shape: the data words of a fault message (four, or five for a forward or a redirect), no
+capabilities, and the kind of the badge its binding carries ([fault-handling.md](fault-handling.md)
+§ Fault Message). Every fault message the kernel delivers matches that row, so no refusal is sent
+to a fault-blocked thread, whose reply the kernel reads as a disposition
+([fault-handling.md](fault-handling.md) § Reply).
+
+---
+
 ## Receive-Failure Policy
 
 `SYS_IPC_RECV` grows the receiver's CSpace to `MSG_CAP_SLOTS_MAX` free slots before parking.

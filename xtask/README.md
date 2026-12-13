@@ -237,8 +237,7 @@ verifies the kernel and each bundle entry as the bootloader will before it write
 has written the ESP, reads it back and refuses it unless every object on it equals its installed
 file and it holds no other file than a presence-only knob, a staged trust request ([§ `cargo xtask
 trust-request`](#cargo-xtask-trust-request)) or a key file under `\EFI\seraph\keys\` (named by the
-128 lowercase hex digits of a pin, of 1,984 bytes, whose key the bootloader uses only when its
-SHA-512 equals its name;
+128 lowercase hex digits of a pin, of 1,984 bytes, whose SHA-512 equals its name;
 [docs/boot-media.md](../docs/boot-media.md) § The ESP; [§ The image check](#the-image-check) makes
 the same check of the image the pack writes). Every signed object is verified under the build's
 trust store, with each of its roles, its name and the architecture its loaders expect, before it is
@@ -1532,7 +1531,10 @@ so each boot reads the enrolled store the one before it left. `R` is the build's
 enrolled as the machine's local root (`MACHINE_LOCAL`). Before each boot the case stages its trust
 request in the sysroot's ESP ([§ `cargo xtask trust-request`](#cargo-xtask-trust-request)), with
 the key file of each enrolled root the boot should find under `EFI/seraph/keys/`, and the boot's
-pack carries them. A key file not named below is staged as it should be:
+pack carries them. Staging and the image check refuse a request that does not parse and a key file
+whose SHA-512 is not its name, so `both-flags`'s request and `closed-add`'s key file holding
+another key are written in the boot's image alone, in place of a request that parses and the
+root's own key file in the sysroot. A key file not named below is staged as it should be:
 
 | Boot | Trust request | Beside it | Console | Owed lines |
 |---|---|---|---|---|

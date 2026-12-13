@@ -52,10 +52,8 @@ const VENDOR_DIR: &str = "/EFI/seraph";
 const KEYS_DIR: &str = "/EFI/seraph/keys";
 
 /// Whether `bytes` at `path` is a key file: in [`KEYS_DIR`], named by the
-/// lower-case hex digits of a pin, `objsig::enrol::KEY_FILE_LEN` bytes long.
-/// Whether its SHA-512 is its name is the bootloader's to judge: it uses no
-/// key file whose SHA-512 is not a pin its store holds, so a case can stage
-/// one that holds another key for a boot that shows the warning.
+/// SHA-512 of its contents in lower-case hex, `objsig::enrol::KEY_FILE_LEN`
+/// bytes long.
 fn is_key_file(path: &str, bytes: &[u8]) -> bool
 {
     let Some(name) = path
@@ -65,9 +63,8 @@ fn is_key_file(path: &str, bytes: &[u8]) -> bool
     {
         return false;
     };
-    name.len() == objsig::enrol::PIN_LEN.saturating_mul(2)
-        && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        && bytes.len() == objsig::enrol::KEY_FILE_LEN
+    <&objsig::PublicKey>::try_from(bytes)
+        .is_ok_and(|key| name == crate::signing::store::hex(&objsig::enrol::pin(key)))
 }
 
 /// The paths, from the ESP's root, of the ESP copies of the installed
@@ -945,10 +942,10 @@ mod tests
         }
     }
 
-    // Defect caught: a key file the bootloader wrote or a case staged refused
-    // (one holding another key among them, which the bootloader warns of), so
-    // no image could keep an enrolled root usable, or a file accepted under
-    // `\EFI\seraph\keys\` whose name or length is not a key file's.
+    // Defect caught: a key file the bootloader wrote or a case staged refused,
+    // so no image could keep an enrolled root usable, or a file accepted under
+    // `\EFI\seraph\keys\` whose name, length or SHA-512 is not a key file's,
+    // which the bootloader would read and never use.
     #[test]
     fn a_key_file_is_accepted_under_its_pin_alone()
     {
@@ -958,18 +955,16 @@ mod tests
         let name = crate::signing::store::hex(&objsig::enrol::pin(&key));
         let path = format!("{KEYS_DIR}/{name}");
 
-        let other = objsig::composite::public_key(&[8; objsig::composite::SEED_LEN]);
-        for bytes in [key.to_vec(), other.to_vec()]
-        {
-            let mut esp = good.clone();
-            esp.insert(path.clone(), bytes);
-            checked(&esp, &installed, &lists).unwrap();
-        }
+        let mut esp = good.clone();
+        esp.insert(path.clone(), key.to_vec());
+        checked(&esp, &installed, &lists).unwrap();
 
+        let other = objsig::composite::public_key(&[8; objsig::composite::SEED_LEN]);
         let upper = format!("{KEYS_DIR}/{}", name.to_uppercase());
         let short = format!("{KEYS_DIR}/{}", &name[..126]);
         let nested = format!("{KEYS_DIR}/sub/{name}");
         for (at, bytes) in [
+            (path.as_str(), other.to_vec()),
             (path.as_str(), key[..key.len() - 1].to_vec()),
             (path.as_str(), [key.as_slice(), &[0]].concat()),
             (upper.as_str(), key.to_vec()),

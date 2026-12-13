@@ -110,6 +110,10 @@ use crate::util::step;
 /// The bootloader's line once the bundle has verified (`core/boot/src/main.rs`).
 const BUNDLE_VERIFIED: &str = "entries verified";
 
+/// The sysroot-relative directory of the bootloader's files on the ESP, where
+/// a boot's substituted request and key files land.
+const ESP_VENDOR: &str = "esp/EFI/seraph";
+
 /// The kernel's line of its layout (`core/kernel/src/main.rs`).
 const KASLR_LINE: &str = "kaslr: slide=";
 
@@ -471,6 +475,10 @@ enum Request
     },
     /// The last [`Request::Loosen`] staged, again.
     Replay,
+    /// These bytes, which do not parse as a trust request, in the image
+    /// alone: staging and the image check refuse them, so the sysroot stages
+    /// a request that parses in their place and the image substitutes them.
+    Malformed(Vec<u8>),
 }
 
 /// The key file a boot finds for a root.
@@ -479,7 +487,9 @@ enum KeyFile
 {
     /// Its key.
     Right,
-    /// Another root's key.
+    /// Another root's key, in the image alone: the composition and the
+    /// image check refuse a key file whose SHA-512 is not its name, so the
+    /// sysroot holds the root's own key file and the image substitutes it.
     Wrong,
 }
 
@@ -518,10 +528,23 @@ fn run_boot(
     loosening: &mut Option<Vec<u8>>,
 ) -> Result<()>
 {
+    let mut substitutes = boot.substitutes.clone();
     let bytes = match &boot.request
     {
         Request::None => None,
         Request::Bytes(bytes) => Some(bytes.clone()),
+        Request::Malformed(bytes) =>
+        {
+            substitutes.push(sub(
+                &format!("{ESP_VENDOR}/{}", request::FILE_NAME),
+                stage(dir, &format!("{}.request", boot.name), bytes)?,
+            ));
+            let in_its_place = request::Contents {
+                keys: vec![ids.g.key],
+                ..request::Contents::default()
+            };
+            Some(request::build(&in_its_place, None)?)
+        }
         Request::Loosen { by_root, elsewhere } =>
         {
             let mut id = machine_id.context("no machine_id was logged before a loosening")?;
@@ -563,14 +586,16 @@ fn run_boot(
         .keys
         .iter()
         .map(|(root, file)| {
-            let key = match file
+            if *file == KeyFile::Wrong
             {
-                KeyFile::Right => root.key,
-                KeyFile::Wrong => ids.h.key,
-            };
-            (root.key_file(), key.to_vec())
+                substitutes.push(sub(
+                    &format!("{ESP_VENDOR}/keys/{}", root.key_file()),
+                    stage(dir, &format!("{}.key", boot.name), &ids.h.key)?,
+                ));
+            }
+            Ok((root.key_file(), root.key.to_vec()))
         })
-        .collect();
+        .collect::<Result<BTreeMap<_, _>>>()?;
     write_keys(&keys_dir(ctx), &keys)?;
     if boot.knob
     {
@@ -583,7 +608,7 @@ fn run_boot(
     let machine = machine_id.map_or_else(String::new, |id| hex(&id));
     let case = Case {
         name: boot.name,
-        substitutes: boot.substitutes.clone(),
+        substitutes,
         expect: boot
             .expect
             .iter()
@@ -841,7 +866,7 @@ fn prepare(ctx: &Context, ids: &Identities, dir: &Path) -> Result<Vec<Boot>>
         ),
         boot(
             "both-flags",
-            Request::Bytes(add_h_both_flags),
+            Request::Malformed(add_h_both_flags),
             right(&enrolled_3),
             owed.lines(
                 &enrolled_3,

@@ -131,11 +131,9 @@ pub fn build(contents: &Contents, signer: Option<&Signer>) -> Result<Vec<u8>>
     }
 }
 
-/// Whether `bytes` is a trust request: a body that opens with the request's
-/// magic, with or without a signature trailer. Whether the rest parses, and
-/// whether it is signed by a key the store trusts, is the bootloader's to
-/// decide, so a request it refuses can be staged for a boot that shows the
-/// refusal.
+/// Whether `bytes` is a trust request: a request body, with or without a
+/// signature trailer. Whether it is signed by a key the store trusts is the
+/// bootloader's to decide.
 #[must_use]
 pub fn is_request(bytes: &[u8]) -> bool
 {
@@ -145,7 +143,7 @@ pub fn is_request(bytes: &[u8]) -> bool
         Err(ParseError::Magic | ParseError::TooShort) => bytes,
         Err(_) => return false,
     };
-    body.starts_with(&objsig::enrol::REQUEST_MAGIC)
+    TrustRequest::parse(body).is_ok()
 }
 
 /// The key id `hex` names: `objsig::KEY_ID_LEN` bytes as lowercase or uppercase
@@ -277,24 +275,6 @@ mod tests
         );
         assert!(!is_request(b"not a request"));
         assert!(!is_request(&store));
-    }
-
-    // Defect caught: staging, and the image check, judging a request by
-    // whether it parses, so a request the bootloader must refuse (an anchor
-    // marked both `LOCAL` and `MACHINE_LOCAL`) cannot reach a boot.
-    #[test]
-    fn a_request_that_does_not_parse_is_still_a_request()
-    {
-        let dir = scratch("request-unparsed");
-        let signer = signer(&dir, crate::arch::Arch::X86_64);
-        let contents = Contents {
-            add: vec![signer.store().to_vec()],
-            ..Contents::default()
-        };
-        let mut cut = build(&contents, None).unwrap();
-        cut.pop();
-        TrustRequest::parse(&cut).unwrap_err();
-        assert!(is_request(&cut));
     }
 
     // Defect caught: a key id read from the bootloader's log taken with a

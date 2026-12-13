@@ -674,9 +674,10 @@ OVMF built with SMM, which the `secureboot` case boots on x86_64, writes its sto
 QEMU its flash refuses a direct write made outside SMM, and no aperture the bootloader hands on
 covers it, so the lock holds there against that write. OVMF built without SMM, which ordinary
 x86_64 launches boot, and the riscv64 EDK2 write their stores from the operating system's own
-privilege, and the bootloader hands the flash on in a device aperture, which init receives, so
-today a userspace holder of the aperture writes it as well
-([#2351](https://github.com/kottlerg/seraph/issues/2351)). Boots on QEMU show both
+privilege, so the kernel's privilege level reaches the store; the bootloader hands on no aperture
+over the flash, so no userspace holder of a device window reaches it
+([core/boot/docs/firmware-parsing.md](../core/boot/docs/firmware-parsing.md) § Firmware
+exclusion). Boots on QEMU show both
 ([boot-media.md](boot-media.md) § Firmware Variable Store). Where the store is not confined, the
 running system can rewrite the lock, the enrolled store and the floor for the boots after it, so
 the lock is not a security boundary there; it still decides the boot that reads it. The bootloader

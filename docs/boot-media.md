@@ -213,27 +213,33 @@ variable store and what guards that storage.
 **riscv64 (QEMU `virt`, the EDK2 the project runs): not isolated, measured.** The riscv64 EDK2
 keeps its variable store in `virt`'s second pflash unit, at physical `0x2200_0000`, and its
 flash driver writes that flash from S-mode, so no M-mode code stands between the flash and the
-supervisor. The firmware reports the flash as runtime MMIO in its memory map, so the bootloader
-hands it on in a device aperture and init receives it with the other device windows: a userspace
-holder of that aperture writes the store as well as the kernel does. ktest's
-`integration::varstore_isolation` case, from a user thread through that aperture, changes the
-`SecurityFloor` record's data and deletes the record with the flash commands EDK2 itself uses,
-and the `varstore` case finds the record changed and deleted in the launch's store file after the
-boot ([testing.md](testing.md) § Variable-store isolation). The firmware's runtime variable
+supervisor, and the kernel's privilege level reaches the store. The firmware reports the flash as
+runtime MMIO in its memory map, from which the bootloader derives no aperture: only a window a
+firmware table, the device tree or the platform names becomes one
+([core/boot/docs/firmware-parsing.md](../core/boot/docs/firmware-parsing.md) § Firmware
+exclusion), so no aperture the bootloader hands on covers the store and no userspace holder of a
+device window reaches it. ktest's `integration::varstore_isolation` case finds no capability that
+reaches into the store (`unreachable`), and the `varstore` case finds the store file as seeded
+([testing.md](testing.md) § Variable-store isolation). The supervisor's write was measured while
+the bootloader still handed the flash on in an aperture: the case, from a user thread through that
+mapping, which makes the same write to the device the kernel would, changed the `SecurityFloor`
+record's data and deleted the record with the flash commands EDK2 itself uses, and the store file
+showed the record changed and deleted. No launch measures it since: QEMU accepts no added ACPI
+table on riscv64, and the EDK2 publishes no device tree, so no test-only window can name the
+flash there. The firmware's runtime variable
 services are no path to the store from the running system as Seraph is built: nothing calls
 firmware after `ExitBootServices`, the boot protocol carries no runtime-services table, and no
 capability covers the firmware's runtime code. Were they called, the UEFI specification has them
 refuse a variable without `RUNTIME_ACCESS` after the exit, which is cited, not measured. On riscv64
 the floor, the enrolled store and the variable's lock are therefore no boundary against the running
-system, nor, by inference and not measurement, are Secure Boot's keys, which the firmware keeps in
-the same store, and the bootloader logs at every boot that the lock is not in force
-([signing.md](signing.md) § Trust Store, The effective lock).
+system's supervisor level, a compromised kernel, nor, by inference and not measurement, are Secure
+Boot's keys, which the firmware keeps in the same store, and the bootloader logs at every boot that
+the lock is not in force ([signing.md](signing.md) § Trust Store, The effective lock).
 
 Unverified: riscv64 hardware firmware and other EDK2 builds. A firmware that keeps its variable
 store where S-mode cannot write it, behind M-mode code and its physical-memory protection, would
-make the lock a boundary there, and the two cases booted on it would show it. Leaving the store's
-flash out of every aperture the bootloader hands on, so only S-mode reaches it, is
-[#2351](https://github.com/kottlerg/seraph/issues/2351).
+make the lock a boundary there; the two cases do not show it on riscv64, where no launch gives the
+case a capability over the flash.
 
 **x86_64 (QEMU `q35`, the OVMF builds the project runs): not isolated without SMM, a direct write
 refused with SMM, measured.** QEMU maps OVMF's two pflash units contiguously below 4 GiB, the code
@@ -242,17 +248,17 @@ builds. The same two cases boot both builds the launches use, each on a store se
 `SecurityFloor` ([testing.md](testing.md) § Variable-store isolation):
 
 - OVMF built without SMM, which ordinary x86_64 launches boot, writes its store's flash from the
-  operating system's own privilege, as the riscv64 EDK2 does, and reports the flash as runtime MMIO,
-  so the bootloader hands it on in a device aperture and init receives it: today a userspace holder
-  of that aperture writes the store as well as the kernel does
-  ([#2351](https://github.com/kottlerg/seraph/issues/2351)). ktest's case, from a user thread
-  through that aperture, changes and deletes the `SecurityFloor` record with the flash's own
-  commands, one byte at a time as OVMF's flash driver writes, and the `varstore` case finds the
-  record changed and deleted in the store file.
+  operating system's own privilege, as the riscv64 EDK2 does, so the kernel's privilege level
+  reaches the store. It reports its whole flash as runtime MMIO, from which the bootloader derives
+  no aperture, so no userspace holder of a device window reaches the store and ktest's case finds
+  no path to it. To measure the flash itself, a further launch adds an ACPI `MCFG` that names a
+  window at the flash, which the bootloader hands on as a named window: ktest's case, from a user
+  thread through it, writes as the kernel would, changes and deletes the `SecurityFloor` record
+  with the flash's own commands, one byte at a time as OVMF's flash driver writes, and the
+  `varstore` case finds the record changed and deleted in the store file.
 - OVMF built with SMM, which the `secureboot` case boots, launched with SMM as it requires: the
-  firmware does not report the flash as runtime MMIO, so no aperture the bootloader hands on covers
-  it and ktest's case finds no path to it. To measure the flash itself, a further launch adds an
-  ACPI `MCFG` that names a window at the flash, so the bootloader hands the flash on and a write
+  firmware does not report the flash as runtime MMIO, and no aperture the bootloader hands on covers
+  it, so ktest's case finds no path to it. The same further launch hands the flash on, and a write
   from the running system reaches the device as the kernel's would: the device drops the change and
   the delete without a fault, the record reads back as it was, and the store file holds it
   unchanged.
@@ -260,10 +266,10 @@ builds. The same two cases boot both builds the launches use, each on a store se
 The firmware's runtime variable services are no path on either build, as on riscv64: nothing calls
 firmware after `ExitBootServices`, and the specification's refusal of a variable without
 `RUNTIME_ACCESS` after the exit is cited, not measured. Under OVMF without SMM the floor, the
-enrolled store and the variable's lock are therefore no boundary against the running system, and
-the bootloader logs at every boot that the lock is not in force. Under OVMF with SMM the running
-system's direct write of the store is refused, which is what this measures; the firmware's SMM
-handler, which a kernel could call, is not measured.
+enrolled store and the variable's lock are therefore no boundary against the running system's
+kernel level, and the bootloader logs at every boot that the lock is not in force. Under OVMF with
+SMM the running system's direct write of the store is refused, which is what this measures; the
+firmware's SMM handler, which a kernel could call, is not measured.
 
 The x86_64 bootloader logs the line when the firmware installs neither MM communication protocol
 (`EFI_MM_COMMUNICATION_PROTOCOL`, `EFI_MM_COMMUNICATION2_PROTOCOL`): such a firmware runs its

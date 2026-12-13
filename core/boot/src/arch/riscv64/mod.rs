@@ -340,7 +340,7 @@ pub fn default_mmio_apertures() -> &'static [(u64, u64)]
 ///
 /// Like the MCFG-derived windows, these name no device the firmware
 /// reported, so [`crate::memory_map::derive_mmio_apertures`] keeps only the
-/// parts the memory map leaves undescribed or reports as MMIO
+/// parts the memory map leaves undescribed
 /// (`core/boot/docs/firmware-parsing.md` § Firmware exclusion). Appended by
 /// [`crate::tables::aperture_seeds`] with [`default_mmio_apertures`].
 pub fn default_pci_windows() -> &'static [(u64, u64)]

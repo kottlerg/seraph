@@ -1061,12 +1061,6 @@ impl Command {
 /// the child, and the serve refuses a request without it.
 const BOOTSTRAP_BADGE: u64 = 1;
 
-/// Caps a `Command` hands its child over the bootstrap protocol
-/// (`CommandExt::bootstrap_caps`), positional, `0` for an absent slot or
-/// one a round has moved to the child. Dropping it deletes every cap still
-/// held, so caps no round delivered, through a failed spawn or a `Command`
-/// dropped unspawned, are released. A value that holds a cap is counted for a
-/// quiesce point to refuse (docs/checkpoint-restore.md § Quiesce point).
 /// The copy of the spawner's cwd cap a child inherits, with the path the
 /// spawner recorded for it, both from one snapshot
 /// (`crate::os::seraph::current_dir_copy`). Dropped unsent, it deletes the
@@ -1096,6 +1090,12 @@ impl Drop for InheritedCwd {
     }
 }
 
+/// Caps a `Command` hands its child over the bootstrap protocol
+/// (`CommandExt::bootstrap_caps`), positional, `0` for an absent slot or
+/// one a round has moved to the child. Dropping it deletes every cap still
+/// held, so caps no round delivered, through a failed spawn or a `Command`
+/// dropped unspawned, are released. A value that holds a cap is counted for a
+/// quiesce point to refuse (docs/checkpoint-restore.md § Quiesce point).
 struct BootstrapCaps(Vec<u64>, Option<crate::os::seraph::checkpoint::Held<{ crate::os::seraph::checkpoint::CAP }>>);
 
 impl BootstrapCaps {

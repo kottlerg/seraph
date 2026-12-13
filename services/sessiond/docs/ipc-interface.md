@@ -1,42 +1,58 @@
 # sessiond IPC Interface
 
 IPC interface specification for sessiond: the operator labels an interface registers itself and
-opens sessions with, and the stop labels a stop-authority holder lists and stops a session's
-programs with. The label values, the reply codes and their documentation are
-`shared/ipc/src/sessiond_labels.rs`; the stop labels are `shared/ipc/src/stop_labels.rs`, shared
-with every stop source.
+opens sessions with, the label pwrmgr ends every session with before the machine goes down, and the
+stop labels a stop-authority holder lists and stops a session's programs with. The label values, the
+reply codes and their documentation are `shared/ipc/src/sessiond_labels.rs`; the stop labels are
+`shared/ipc/src/stop_labels.rs`, shared with every stop source.
 
 ---
 
-## Endpoint
+## Endpoints
 
-sessiond serves one endpoint, the one its recipe provides. svcmgr publishes a SEND on it as
-`sessiond.operator`, badged `OPERATOR_AUTHORITY` (right 0 of the client kind, the recipe's `:grant`
-entry) with `SEND|GRANT`, and seeds it only to the recipes that name it. sessiond's test recipe
-also provides the public `sessiond.deny`, a client-kind SEND carrying no right. The `GRANT` lets an
+sessiond serves two endpoints, each with a gate table of its own, and receives each on threads of
+its own:
+
+- **The service endpoint**, the one its recipe provides, served by sessiond's service threads.
+  svcmgr publishes three SENDs on it, each of the client kind, and seeds each only to the recipes
+  that name it: `sessiond.operator`, badged `OPERATOR_AUTHORITY` (right 0) with `SEND|GRANT` (the
+  recipe's `:grant` entry); `sessiond.console`, badged `OPERATOR_AUTHORITY` and
+  `CONSOLE_AUTHORITY` (right 2) with `SEND|GRANT`, the local console's, the terminal's seed; and
+  `sessiond.shutdown`, badged `SHUTDOWN_AUTHORITY` (right 1), pwrmgr's seed. sessiond's test
+  recipe also provides the public `sessiond.deny`, a client-kind SEND carrying no right.
+- **The stop endpoint**, which svcmgr creates for sessiond's `stop_endpoint = yes` and holds the
+  original of for sessiond's life, and serves sessiond its RECV after the seeds; the stop thread is
+  its one receiver. svcmgr publishes no name on it: its only SENDs are those of the stop kind
+  (`stop_labels::STOP_BADGE`) svcmgr's `LIST_STOP_SOURCES` hands a stop-authority holder
+  ([svcmgr IPC Interface](../../svcmgr/docs/ipc-interface.md) § Label 7). The stop thread takes no
+  lock but that of sessiond's tables, which no thread holds across a call, so a request on the
+  service endpoint, however slow, does not hold up a stop.
+
+On the service endpoint, the `GRANT` lets an
 interface move its end queue, relay and stdio caps to sessiond, and so lets it send any cap:
 sessiond checks the type and rights of each cap a request carries (`cap_info`) before it keeps or
 forwards one, replies `INVALID_ARGUMENT` to a cap that fails, and deletes every cap it does not
-keep. A stop-authority holder receives a SEND on it of the stop kind (`stop_labels::STOP_BADGE`)
-from svcmgr's `LIST_STOP_SOURCES` ([svcmgr IPC Interface](../../svcmgr/docs/ipc-interface.md) §
-Label 7). The endpoint persists across sessiond's restarts, so a SEND that is held reaches the next
+keep. Both endpoints persist across sessiond's restarts, so a SEND that is held reaches the next
 instance.
 
-sessiond checks every request against its gate table, `sessiond_labels::TABLE`, before any handler
-runs, through the request gate of `shared/ipc` ([IPC Design](../../../docs/ipc-design.md) § Request
-Contract). Each row admits one label on one badge kind with the data words and caps below; the gate
-refuses any other request with `REQUEST_REFUSED` and its reason in `data[0]`, deletes its caps, and
-changes nothing, so a gate refusal at any step of § Opening a session leaves the session as it was.
-The reply codes of each label below answer the refusals sessiond makes on a request's content.
+sessiond checks every request against its endpoint's gate table, `sessiond_labels::SERVICE_TABLE`
+on the service endpoint and `STOP_TABLE` on the stop endpoint, before any handler runs, through the
+request gate of `shared/ipc` ([IPC Design](../../../docs/ipc-design.md) § Request Contract). Each
+row admits one label on one badge kind with the data words and caps below; the gate refuses any
+other request with `REQUEST_REFUSED` and its reason in `data[0]`, deletes its caps, and changes
+nothing, so a gate refusal at any step of § Opening a session leaves the session as it was. A label
+of one endpoint sent on the other is refused as a label that endpoint does not serve. The reply
+codes of each label below answer the refusals sessiond makes on a request's content.
 
-| Label | Badge | Data words | Caps |
-|---|---|---|---|
-| `REGISTER_INTERFACE` (1) | Client kind with `OPERATOR_AUTHORITY` (right 0) | 1 | 1 |
-| `OPEN_SESSION` (2) | Client kind with `OPERATOR_AUTHORITY` | 1 | 1 |
-| `SESSION_STDIO` (3) | Client kind with `OPERATOR_AUTHORITY` | 4 | 0 to 3 |
-| `START_SESSION` (4) | Client kind with `OPERATOR_AUTHORITY` | 2 | 0 |
-| `STOP_CANDIDATE` (5) | The stop kind (`stop_labels::STOP_AUTHORITY`) | 1 | 0 |
-| `LIST_CANDIDATES` (6) | The stop kind | 1 | 0 |
+| Endpoint | Label | Badge | Data words | Caps |
+|---|---|---|---|---|
+| Service | `REGISTER_INTERFACE` (1) | Client kind with `OPERATOR_AUTHORITY` (right 0) | 1 | 1 |
+| Service | `OPEN_SESSION` (2) | Client kind with `OPERATOR_AUTHORITY` | 1 | 1 |
+| Service | `SESSION_STDIO` (3) | Client kind with `OPERATOR_AUTHORITY` | 4 | 0 to 3 |
+| Service | `START_SESSION` (4) | Client kind with `OPERATOR_AUTHORITY` | 2 | 0 |
+| Service | `END_SESSIONS` (7) | Client kind with `SHUTDOWN_AUTHORITY` (right 1) | 0 | 0 |
+| Stop | `STOP_CANDIDATE` (5) | The stop kind (`stop_labels::STOP_AUTHORITY`) | 1 | 0 |
+| Stop | `LIST_CANDIDATES` (6) | The stop kind | 1 | 0 |
 
 `SESSION_STDIO` admits fewer than its three caps because the kernel delivers a request whose cap
 transfer failed after the sender was committed with none ([IPC Design](../../../docs/ipc-design.md)
@@ -63,7 +79,7 @@ move is deleted, whatever the reply.
 ## Opening a session
 
 An interface registers once per sessiond instance, then opens each session in three steps, all on
-the operator SEND:
+its operator SEND (`sessiond.operator`, or `sessiond.console` for the local console):
 
 1. `OPEN_SESSION` with its nonce and a POST cap on an event queue of its own, the leader's death
    relay. sessiond makes the session's node and creates the leader, suspended, and replies the
@@ -93,7 +109,15 @@ step 1 ([runtime/ruststd/README.md](../../../runtime/ruststd/README.md)).
 | `caps[0]` | A RECV cap on the end queue the interface registered on itself with procmgr's `REGISTER_END_QUEUE`; kept on success |
 
 sessiond adds the queue to its wait set, and ends every session of the interface when the queue
-receives an entry, the interface's end, whatever ended it.
+receives an entry, the interface's end, whatever ended it. A badge that carries `CONSOLE_AUTHORITY`
+registers a local console, whose opens may take the slots kept for local-console logins
+(Label 2).
+
+In a services-layer image, whose recipe gives sessiond the argument `hold`
+(`sessiond_labels::HOLD_ARG`), a registration under `sessiond_labels::HOLD_NONCE` holds the
+service thread that took it, holding no lock, until one entry arrives on the queue it carries,
+then goes on as any other; svctest shows the stop endpoint answering while it is held. Without the
+argument the nonce is an ordinary one.
 
 | Reply | When |
 |---|---|
@@ -116,7 +140,8 @@ receives an entry, the interface's end, whatever ended it.
 | `UNKNOWN_INTERFACE` (2) | No interface holds the nonce |
 | `INVALID_ARGUMENT` (5) | A cap that is not an EventQueue with `POST` |
 | `MEMORY_CRITICAL` (3) | memmgr's pressure level reads `CRITICAL`; the interface waits for it to change and asks again |
-| `TABLE_FULL` (4) | `SESSION_MAX` sessions are held |
+| `TABLE_FULL` (4) | The interface holds `SESSIONS_PER_INTERFACE` sessions, or no slot is free to it and the table did not grow: an interface without `CONSOLE_AUTHORITY` takes a slot only while the free slots after it cover the `CONSOLE_RESERVE` slots kept for local consoles that no console session holds, and the table grows on demand unless the heap cannot hold the larger table |
+| `SHUTTING_DOWN` (8) | `END_SESSIONS` was received: sessiond opens no session again; also when the shutdown step or the interface's end ended the session while it was being opened |
 | `CREATE_FAILED` (6) | The node or the leader was not made; `data[0]` is memmgr's or procmgr's error, or 0 for a step of sessiond's own (the lookup of the leader's binary, a derivation, a death binding) |
 
 On every refusal no leader exists: the relay is deleted, or posted when a leader was made and
@@ -187,12 +212,29 @@ leader:
 
 | Candidate | Key | Rank | Pages | Name |
 |---|---|---|---|---|
-| A session | Its key | `RANK_SESSION` (1) | Its node's subtree pages (memmgr's `NODE_QUERY_USAGE`) | `session <slot>` |
-| A job | Its process badge | `RANK_JOB` (0) | Its subtree pages (procmgr's `LIST_CHILDREN`) | procmgr's name of the child, or `job` when it has none |
+| A session | Its key | `RANK_SESSION`, `rank_session(0)` (`2^32`) | Its node's subtree pages (memmgr's `NODE_QUERY_USAGE`) | `session <slot>` |
+| A job | Its process badge | `RANK_JOB`, `rank_job(0)` (0) | Its subtree pages (procmgr's `LIST_CHILDREN`) | procmgr's name of the child, or `job` when it has none |
 
 The cursor is the ordinal of the next entry of the walk, which sessiond makes again for each page;
 a reply's next cursor is greater than the one asked. A session not started is not listed. The reply
 is `UNAVAILABLE` (3) when memmgr or procmgr does not answer.
+
+---
+
+## Label 7: `END_SESSIONS`
+
+No data word and no cap, on the service endpoint, from the holder of `sessiond.shutdown` (pwrmgr),
+before logd's flush on a power-off or reset. sessiond stops opening sessions, so every later
+`OPEN_SESSION` is refused `SHUTTING_DOWN`, then ends every session it holds, opened or started:
+it destroys the leader, procmgr destroys every process below it and posts the relay, and sessiond
+releases the session's node. A session another thread is opening is ended by that thread when it
+finds the session gone. pwrmgr waits for the reply at most `SHUTDOWN_GRACE_CEILING_MS` and goes on
+with the shutdown whatever the answer
+([services/pwrmgr/README.md](../../pwrmgr/README.md)).
+
+| Reply | When |
+|---|---|
+| `SUCCESS` (0) | Every session is ended; `data[0]` is the number ended |
 
 ---
 

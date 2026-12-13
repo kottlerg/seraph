@@ -76,6 +76,7 @@ seed      = rootfs.root pwrmgr.shutdown devmgr.registry devmgr.bind vfsd.mount v
 | `entropy_authority` | no | `yes` or `no` (default `no`). Endows the service with the kernel's entropy-contribution authority, an `EntropyControl` capability carrying `Contribute`, in the bootstrap slot after its `seed` caps and its debug- and stop-authority slots. One service holds it: the first recipe in launch order that sets it. Mutually exclusive with `log_sink`. A core role. See [`entropy_authority`](#entropy_authority). |
 | `pmu_authority` | no | `yes` or `no` (default `no`). Endows the service with the kernel's performance-counter authority, a `PmuControl` capability carrying `Configure`, in the bootstrap slot after its `seed` caps and its debug-, stop- and entropy-authority slots. One service holds it: the first recipe in launch order that sets it. With no recipe holding it, svcmgr deletes its source once the recipes are read. Mutually exclusive with `log_sink`. A core role. See [`pmu_authority`](#pmu_authority). |
 | `stop_source` | no | `program`. Makes the service a stop source of that class: svcmgr creates it contained and lists it, with a stop-badged SEND on its endpoint, to a stop-authority holder. A core role. Needs `provides` with every entry badged (no bare name), and `restart` other than `never`. See [`stop_source`](#stop_source). |
+| `stop_endpoint` | no | `yes` \| `no` (default `no`). Gives a stop source a stop endpoint apart from its service endpoint: svcmgr creates and holds it, serves its RECV after the seeds and authority caps, and lists the source with a stop-badged SEND on it. Needs `stop_source`. See [`stop_endpoint`](#stop_endpoint). |
 | `oom_stop` | no | `yes` or `no` (default `no`). Opts the service in to being stopped by a stop-authority holder. Refused, as a parser error, on a recipe the eligibility rule refuses. See [`oom_stop`](#oom_stop). |
 | `reserve` | no | `yes` or `no` (default `no`). Creates the service inside memmgr's system reserve. A core role: the eligibility rule never stops it. See [`reserve`](#reserve). |
 | `private_image` | no | `yes` or `no` (default `no`). Loads the service's image private, so its text and read-only data are not shared with the binary's other instances. Not a core role. See [`private_image`](#private_image). |
@@ -286,7 +287,9 @@ through `QUERY_ENDPOINT`, which refuses a seed-only name and never yields `GRANT
 | `vfsd.deny` | svcmgr (endowed `DENY_BADGE` SEND) | no-rights (`DENY_BADGE`: client kind, identity 1) SEND on vfsd's service endpoint, the negative-test twin (seeded by svctest only) | no |
 | `vfsd.swap` | svcmgr (endowed `SWAP_AUTHORITY` SEND) | client-kind SEND on vfsd's service endpoint carrying the swap right over identity 0, the `GET_SWAP_PARTITION` surface (seeded by swapd's recipe; by svctest's too, to drive only the stale-version refusal of `GET_SWAP_PARTITION`) | no |
 | `memmgr.swap` | svcmgr (endowed `SWAP_AUTHORITY` `SEND\|GRANT`) | `SWAP_AUTHORITY`-badged `SEND\|GRANT` on memmgr's endpoint, the swap labels of memmgr's disk tier; its seeds keep `GRANT` (seeded by swapd's recipe; by svctest's too, as a second swap client that registers nothing) | no |
-| `sessiond.operator` | svcmgr (`sessiond.svc` provider) | client-kind `SEND\|GRANT` on sessiond's service endpoint carrying `OPERATOR_AUTHORITY`, the operator authority, which is not of the stop kind (seeded by terminal and svctest) | no |
+| `sessiond.operator` | svcmgr (`sessiond.svc` provider) | client-kind `SEND\|GRANT` on sessiond's service endpoint carrying `OPERATOR_AUTHORITY`, the operator authority, which is not of the stop kind (seeded by svctest) | no |
+| `sessiond.console` | svcmgr (`sessiond.svc` provider) | client-kind `SEND\|GRANT` on sessiond's service endpoint carrying `OPERATOR_AUTHORITY` and `CONSOLE_AUTHORITY`, the local console's operator authority, whose opens may take the slots sessiond reserves for local-console logins (seeded by terminal) | no |
+| `sessiond.shutdown` | svcmgr (`sessiond.svc` provider) | client-kind SEND on sessiond's service endpoint carrying `SHUTDOWN_AUTHORITY`, gating `END_SESSIONS`, which ends every session before a power-off or reset (seeded by pwrmgr only) | no |
 | `swapd.restore` | svcmgr (`swapd.svc` provider) | client-kind SEND on swapd's endpoint carrying `REDIRECT_AUTHORITY` over identity 1, which swapd's gate refuses: it admits the right over identity 0 alone (`swapd_labels::REDIRECT_BADGE`, which swapd mints for memmgr) (seeded by no recipe) | no |
 | `crashd.core` | svcmgr (`crashd.svc` provider) | client-kind `SEND\|GRANT` carrying `LIVE_CORE_AUTHORITY` on crashd's live-core endpoint, the authority to ask for a live core, whose request moves the account the capture is charged to (seeded by svctest only) | no |
 | `logd.query` | svcmgr (minted from the reserved master-log source) | client-kind `SEND\|GRANT` carrying the query right (`log_labels::authority_badge`) over identity 0 on the master log endpoint: logd's `QUERY_SLOTS`, `QUERY_HISTORY` and `LOG_SUBSCRIBE` from the `SUBSCRIBERS_MAX` pool ([logd IPC interface](../../logd/docs/ipc-interface.md) § Queries, § Subscriptions); its seeds keep `GRANT`, since `LOG_SUBSCRIBE` moves a signal to logd (seeded by svctest, and by usertest for the log tester, which passes it to `/programs/log`) | no |
@@ -452,7 +455,7 @@ Pager](../../../docs/fault-handling.md#default-system-pager)); the role sets the
 recipe key does. On each launch it also serves the actuator a derivation carrying only the receive
 right of the core-death queue, which the death observers of svcmgr's, memmgr's and procmgr's main
 threads and address spaces post to, in the bootstrap slot after the `seed` caps and after any
-debug-, stop-, entropy- and PMU-authority slots (`cap[4]` for pwrmgr). A derive that
+debug-, stop-, entropy- and PMU-authority slots (`cap[5]` for pwrmgr). A derive that
 fails, or a queue svcmgr could not make, leaves the slot absent. A recipe that declares the key but
 is not recognised is created demand-paged and gets no such slot.
 
@@ -572,10 +575,11 @@ key is a core role, so the [`oom_stop`](#oom_stop) rule never stops the holder.
 `program` makes the service a stop source of the program class ([Session Supervision § Stop
 Sources](../../../docs/session-supervision.md#stop-sources)): a service that holds kill authority
 over a set of processes and offers a stop-authority holder the stop of them. It serves the shared
-stop labels (`ipc::stop_labels`) on its service endpoint, on a badge of the stop kind, which a
-source tests with `stop_labels::is_stop_badge`. While an instance runs, svcmgr lists it in
-`LIST_STOP_SOURCES` ([ipc-interface.md § Label 7](ipc-interface.md#label-7-list_stop_sources)) with
-the class this key names and a SEND on that endpoint badged `stop_labels::STOP_BADGE`. The class is
+stop labels (`ipc::stop_labels`) on its service endpoint, or on a stop endpoint of its own when its
+recipe sets [`stop_endpoint`](#stop_endpoint), on a badge of the stop kind, which a source tests
+with `stop_labels::is_stop_badge`. While an instance runs, svcmgr lists it in `LIST_STOP_SOURCES`
+([ipc-interface.md § Label 7](ipc-interface.md#label-7-list_stop_sources)) with the class this key
+names and a SEND on that endpoint badged `stop_labels::STOP_BADGE`. The class is
 read from the recipe, never from the source, so a source cannot claim the service class to delay its
 own stop. `program` is the one value; any other is a parser error. sessiond's recipe sets it, the
 default image's program-class source ([services/sessiond/README.md](../../sessiond/README.md)); the
@@ -604,6 +608,30 @@ critical    = no
 namespace   = universal
 provides    = stopsrc.ctl:client
 stop_source = program
+```
+
+## `stop_endpoint`
+
+`yes` gives a [`stop_source`](#stop_source) a stop endpoint apart from its service endpoint, so
+its answers to a stop-authority holder do not queue behind its other callers
+([Session Supervision § Stop Sources](../../../docs/session-supervision.md#stop-sources)). svcmgr
+creates the endpoint at the service's first launch and holds its original for the service's life,
+as it holds the provided endpoint, so a SEND on it that is still held reaches the next instance. On
+every launch it serves the instance a derivation of it carrying the receive right alone, in the
+bootstrap slot after the `seed` caps and after any authority slots, the last slot (`cap[3]` for
+sessiond, after its two seeds), and `LIST_STOP_SOURCES` hands a stop-authority holder the
+stop-badged SEND on this endpoint in place of one on the service endpoint. svcmgr publishes no name
+on it, so the only SENDs on it are those the stop-source list hands out. A create or derive that
+fails fails the launch.
+
+The parser rejects `yes` on a recipe without `stop_source`, since only a stop source is listed.
+sessiond's recipe sets it: its stop thread is the stop endpoint's one receiver
+([services/sessiond/README.md](../../sessiond/README.md)).
+
+```
+provides      = sessiond.operator:client+operator:grant
+stop_source   = program
+stop_endpoint = yes
 ```
 
 ## `oom_stop`

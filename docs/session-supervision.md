@@ -45,8 +45,8 @@ not yet implemented, each under the Issue that builds it; the PR that builds a p
 
 | Part | Issue |
 |---|---|
-| Growing tables, threads on a wait set, the stop endpoint apart, the rank encoding, the shutdown step (§ sessiond, § Stop Sources, § Session end) | #2134 |
-| Profiles and image policy: sessions started as profiles name them, interface binding, the budget split, the image-policy rank, the restart charge of a stop, the leader observed through procmgr's observation (§ Profiles, § sessiond, § Attribution) | #2135 |
+| A leader's bootstrap rounds, its capabilities found by name and served from the wait set under a deadline (§ sessiond) | #2134 |
+| Profiles and image policy: sessions started as profiles name them, interface binding, the budget split, the image-policy rank, the restart charge of a stop, the leader observed through procmgr's observation, the terminate code and the grace of the shutdown step (§ Profiles, § sessiond, § Attribution, § Session end) | #2135 |
 | Owners of image profiles and the owner registry (§ Profiles) | #2136 |
 | Server-session endpoints (§ Per-session endpoints) | #2137 |
 | The session's vfsd endpoint and the loss of owners' storage (§ Per-session endpoints, § Session end) | #2138 |
@@ -54,7 +54,7 @@ not yet implemented, each under the Issue that builds it; the PR that builds a p
 | The view service and the test profile (§ A session's services, § Profiles) | #2141 |
 | The recovery console and `persist = none` (§ Profiles) | #2142 |
 | The configuration reader and machine profiles, the reader as a stop candidate (§ The configuration reader, § Stop Sources) | #2156 |
-| Server sessions started from profiles (§ Sessions, § Per-session endpoints, § Session end) | #2157 |
+| Server sessions started from profiles, and the slots reserved for their restarts (§ Sessions, § sessiond, § Per-session endpoints, § Session end) | #2157 |
 | The session's log endpoint and the per-tree log source (§ Per-session endpoints) | #2159 |
 | The session-creator capability, the tree attributes, job ids and sessiond's jobs (§ Sessions, § sessiond, § procmgr Mechanism, § Stop Sources) | #2133 |
 | Every leader an app (§ Sessions) | #2151 |
@@ -71,7 +71,7 @@ The system runs with no profile and no owner, and the terminal is the only inter
 a person starts a program:
 
 - sessiond runs in operator mode ([services/sessiond/README.md](../services/sessiond/README.md)).
-  The terminal opens an operator session through its `sessiond.operator` seed, and sessiond
+  The terminal opens an operator session through its `sessiond.console` seed, and sessiond
   creates the leader, the shell its recipe's `argv` names, contained and charged to the session's
   node. The leader receives sessiond's own recipe namespace, the system root in the default image.
   The terminal holds no process handle and no namespace; svcmgr supervises it
@@ -79,13 +79,14 @@ a person starts a program:
   ([services/terminal/README.md](../services/terminal/README.md)).
 - The shell starts each external command with std `Command`: a job of the session, whose process
   handle the shell holds as its creator ([programs/shell/README.md](../programs/shell/README.md)).
-- An interface's death ends its sessions at once.
-- sessiond is the one stop source of the program class in the default image, and serves oomd's
-  list and stop on its one endpoint. oomd, the holder of svcmgr's stop authority, stops a session's
-  job, then a whole session, before any service that opted in, when memory stays critical
-  ([services/oomd/README.md](../services/oomd/README.md)). The `stopsrc` test fixture is a second
-  source of the class, staged in the svctest boot
-  ([service-modes § stopsrc](../services/fixtures/service-modes/README.md#stopsrc)).
+- An interface's death ends its sessions at once, and pwrmgr's shutdown step ends every session at
+  once (§ Session end).
+-  sessiond is the one stop source of the program class in the default image, and serves oomd's list
+  and stop on its stop endpoint, apart from its service endpoint. oomd, the holder of svcmgr's stop
+  authority, stops a session's job, then a whole session, before any service that opted in, when
+  memory stays critical ([services/oomd/README.md](../services/oomd/README.md)). The `stopsrc` test
+  fixture is a second source of the class, staged in the svctest boot ([service-modes §
+  stopsrc](../services/fixtures/service-modes/README.md#stopsrc)).
 
 ---
 
@@ -173,19 +174,20 @@ starts each from its profile, creates its leader and its services, holds their h
 their ends, and ends the session. Kill authority over a session's programs, and the path from a
 profile to the authority its processes receive, stay in sessiond and out of every interface.
 
-- **Recipe.** `restart = on_failure`, `critical = no`, `reserve = yes` and `stop_source = program`
-  (§ Stop Sources; [`.svc` Service Definitions
-  § `stop_source`](../services/svcmgr/docs/service-definitions.md#stop_source)). The last two are
-  core roles, so svcmgr never offers sessiond to oomd. A reserve service, it touches what it uses at
-  start and allocates nothing on its list and stop paths, so it answers oomd while the free pool is
-  spent. svcmgr creates every `stop_source` service contained (§ Stop Sources): sessiond's death
-  ends every session, and no session outlives its supervisor. A recipe key has svcmgr give
-  sessiond's procmgr SEND the session-creator capability (§ procmgr Mechanism).
+-  **Recipe.** `restart = on_failure`, `critical = no`, `reserve = yes`, `stop_source = program` and
+  `stop_endpoint = yes` (§ Stop Sources; [`.svc` Service Definitions §
+  `stop_source`](../services/svcmgr/docs/service-definitions.md#stop_source)). `reserve` and
+  `stop_source` are core roles, so svcmgr never offers sessiond to oomd. A reserve service, it
+  touches what it uses at start and allocates nothing on its list and stop paths, so it answers oomd
+  while the free pool is spent. svcmgr creates every `stop_source` service contained (§ Stop
+  Sources): sessiond's death ends every session, and no session outlives its supervisor. A recipe
+  key has svcmgr give sessiond's procmgr SEND the session-creator capability (§ procmgr Mechanism).
 - **Requirements.** sessiond carries every session on the machine and is not a fatal service, so
   its availability is every session's:
   - its tables grow on demand, with a quota per interface in place of a global cap, and slots
     reserved for local-console logins and server restarts, so no interface fills it and the
-    console and the servers always start;
+    console and the servers always start; a console is an interface whose badge carries the
+    console right, the terminal's `sessiond.console` seed;
   - several threads receive on a wait set, and a leader's bootstrap rounds are served from the
     wait set under a deadline, never by a thread that blocks on the leader;
   - oomd's list and stop arrive on a stop endpoint apart from sessiond's service endpoint, received
@@ -205,7 +207,9 @@ profile to the authority its processes receive, stay in sessiond and out of ever
   [sessiond IPC Interface](../services/sessiond/docs/ipc-interface.md)'s.
 - **Who may open.** Opening a session is itself an authority: a seed-only name sessiond provides,
   which svcmgr seeds only to the interfaces whose recipes name it, the terminal in the default
-  image. Which profiles an interface may open is image policy's, never the interface's request.
+  image. The local console's name, `sessiond.console`, carries the console right besides, and
+  only its opens take the slots reserved for local-console logins. Which profiles an interface
+  may open is image policy's, never the interface's request.
 - **Starting a session.** For an opened session, or a server profile at boot, sessiond makes the
   session's budget nodes (§ Attribution), finds or records its owner, creates the endpoints the
   session is served on (§ Per-session endpoints), starts its services (§ A session's services), and
@@ -325,10 +329,15 @@ terminal does.
   uncharged to their limits, and starts no profile that uses owner storage until vfsd reports the
   partition mounted again; it never polls vfsd's mount state
   ([Filesystem Layout](filesystem-layout.md) § Owners).
-- **Shutdown.** Before logd's flush on pwrmgr's shutdown, reboot and power button, sessiond posts
-  the terminate code to every session and waits for their ends, at most the profile's
-  `hangup_grace` clamped to image policy's `shutdown_grace_max` and to `SHUTDOWN_GRACE_CEILING_MS`
-  ([services/pwrmgr/README.md](../services/pwrmgr/README.md)).
+- **Shutdown.** Before logd's flush on pwrmgr's shutdown, reboot and power button, pwrmgr asks
+  sessiond to end every session (`END_SESSIONS`, through the `sessiond.shutdown` seed, which only
+  pwrmgr's recipe names) and waits for the answer at most `SHUTDOWN_GRACE_CEILING_MS`
+  ([services/pwrmgr/README.md](../services/pwrmgr/README.md)). From then on sessiond opens no
+  session. It posts the terminate code to every session and waits for their ends, at most the
+  profile's `hangup_grace` clamped to image policy's `shutdown_grace_max` and to
+  `SHUTDOWN_GRACE_CEILING_MS`, and then destroys each leader still running. The terminate code
+  and the wait are design intent (#2135), since procmgr has no `INTERRUPT` yet (#2132): today
+  sessiond destroys every leader at once.
 - **sessiond's death.** procmgr destroys every session with it, servers and clients alike. The
   teardown of sessiond's CSpace revokes nothing ([Capability Model](capability-model.md)
   § Revocation), so the restarted sessiond's first request over each session-minter capability
@@ -447,8 +456,10 @@ the one class, and sessiond its one source.
   the SENDs it received once the act is done. The endpoint persists across the source's restarts,
   so a SEND that is still held reaches the next instance. A message carries at most
   `MSG_CAP_SLOTS_MAX` caps, so the list is paged. A source whose stop path must not queue behind
-  its other callers names a stop endpoint of its own in its recipe, and svcmgr hands oomd a SEND
-  on that endpoint instead; sessiond does.
+  its other callers names a stop endpoint of its own in its recipe (`stop_endpoint = yes`): svcmgr
+  creates that endpoint too, holds its original for the service's life, serves each instance its
+  receive side after the seeds, and hands oomd a SEND on it instead; no name is published on it.
+  sessiond does, and receives it on a thread of its own.
 - **Class.** A source's class is read from its recipe, never from the source: a source that
   declared its own class could claim the service class and delay its own stop. The key is a core
   role, and svcmgr creates every `stop_source` service contained (§ procmgr Mechanism), so no
@@ -475,8 +486,9 @@ the one class, and sessiond its one source.
   procmgr's child list gives, and its stop destroys that child with its subtree, the starter seeing
   it end through its death relay.
 - **Rank encoding.** A job of a session ranks `r` and the session `2^32 + r`, where `r < 2^32` is
-  the rank image policy gives the session's profile, so no session ranks below any job. Today a job
-  ranks `RANK_JOB` (0) and a session `RANK_SESSION` (1).
+  the rank image policy gives the session's profile, so no session ranks below any job
+  (`stop_labels::rank_job`, `rank_session`). Until image policy gives it (#2135), `r` is 0 for
+  every session: a job ranks `RANK_JOB` (0) and a session `RANK_SESSION` (`2^32`).
 - **Order.** oomd stops one candidate per cooldown, as #1098 sets: the program class before the
   service class, and within a class the lowest rank first, then the most subtree pages, ties to the
   earlier source and then the earlier entry. A rank orders candidates within the class its source

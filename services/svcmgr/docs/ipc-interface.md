@@ -268,24 +268,24 @@ Only public names resolve. A name whose cap carries authority is published seed-
 `devmgr.acpi` included), `vfsd.mount`, `vfsd.swap`, `vfsd.sessions`, `memmgr.swap`, `logd.query`,
 `logd.follow`, `logd.control`, `logd.flush`, `logd.sessions`, and each provider name whose badge
 carries a kind or rights bit, or whose SEND carries `GRANT` (today `pwrmgr.shutdown`,
-`acpid.power`, `swapd.restore`, `sessiond.operator` and `crashd.core`). `vfsd.deny` and
-`svcmgr.grant` carry no authority but are seed-only too: they are svctest's test twins, reached
-only through svctest's recipe. `vfsd.sessions` and `logd.sessions` are SENDs of the session-minter
-kind of vfsd and logd, which serve no label on it; sessiond's and svctest's recipes seed them.
-Labels on a session minter are design intent; not yet implemented.
+`acpid.power`, `swapd.restore`, `sessiond.operator`, `sessiond.console`, `sessiond.shutdown` and
+`crashd.core`). `vfsd.deny` and `svcmgr.grant` carry no authority but are seed-only too: they are
+svctest's test twins, reached only through svctest's recipe. `vfsd.sessions` and `logd.sessions` are
+SENDs of the session-minter kind of vfsd and logd, which serve no label on it; sessiond's and
+svctest's recipes seed them. Labels on a session minter are design intent; not yet implemented.
 `svcmgr.grant` is a `SEND|GRANT` on svcmgr's own service endpoint under the published `svcmgr`
 badge, through which svctest sends requests that carry caps, which svcmgr deletes. A seed-only name
 reaches a process only through a recipe's `seed = ...` line, which svcmgr resolves itself, so its
 authority stays with the recipes that seed it ([service-definitions.md §
 `seed`](service-definitions.md#seed)). A seed is `SEND` except `devmgr.bind`, `memmgr.swap`,
 `logd.query`, `logd.follow`, `svcmgr.grant` and each `:grant` entry (`sessiond.operator`,
-`crashd.core`), which are `SEND|GRANT`: `BIND_DRIVERS` moves a directory cap and the kernel requires
-`GRANT` for that, the swap labels move caps to memmgr, `LOG_SUBSCRIBE` moves a signal to logd, and a
-`:grant` name's seeds move caps to its provider. The public names are `svcmgr`, `timed`, any name
-published through [`PUBLISH_ENDPOINT`](#label-3-publish_endpoint), and, only in an image that
-stages pwrmgr's and acpid's test recipes (an svctest image or a test image), `pwrmgr.deny` and
-`acpid.deny`, and only in an image that stages sessiond's test recipe (an svctest or ubench image),
-`sessiond.deny`.
+`sessiond.console`, `crashd.core`), which are `SEND|GRANT`: `BIND_DRIVERS` moves a directory cap and
+the kernel requires `GRANT` for that, the swap labels move caps to memmgr, `LOG_SUBSCRIBE` moves a
+signal to logd, and a `:grant` name's seeds move caps to its provider. The public names are
+`svcmgr`, `timed`, any name published through [`PUBLISH_ENDPOINT`](#label-3-publish_endpoint), and,
+only in an image that stages pwrmgr's and acpid's test recipes (an svctest image or a test image),
+`pwrmgr.deny` and `acpid.deny`, and only in an image that stages sessiond's test recipe (an svctest
+or ubench image), `sessiond.deny`.
 
 **Request:**
 
@@ -362,8 +362,10 @@ state at the call that reaches its slot. A request delivers no cap, and svcmgr d
 carries.
 
 Every stop source serves this label with this layout, and a source of the program class lists its
-jobs at `stop_labels::RANK_JOB` (0) and its sessions at `stop_labels::RANK_SESSION` (1); its
-cursor is its own.
+jobs at `stop_labels::rank_job(r)` (r) and its sessions at `stop_labels::rank_session(r)` (2^32 + r
+for r < 2^32). r is 0 for every session today, so `RANK_JOB` is `rank_job(0)` (0) and `RANK_SESSION`
+is `rank_session(0)` (2^32, 4294967296); `stop_labels::RANK_ABOVE_SESSIONS` (2^33) is above every
+session rank. Its cursor is its own.
 
 **Request:**
 
@@ -396,14 +398,17 @@ cursor is its own.
 ### Label 7: `LIST_STOP_SOURCES`
 
 List, one page per call, the stop sources other than svcmgr: the running services whose recipes set
-[`stop_source`](service-definitions.md#stop_source), each with its class and a SEND on its service
-endpoint badged `stop_labels::STOP_BADGE`, of the [stop kind](#stop-authority), on which the source
+[`stop_source`](service-definitions.md#stop_source), each with its class and a SEND badged
+`stop_labels::STOP_BADGE`, of the [stop kind](#stop-authority), on the endpoint on which the source
 serves [`STOP_CANDIDATE`](#label-5-stop_candidate) and [`LIST_CANDIDATES`](#label-6-list_candidates)
-([Session Supervision § Stop Sources](../../../docs/session-supervision.md#stop-sources)). svcmgr
-derives each SEND (`cap_derive_badge`) from the original of the endpoint it holds for the service's
-life, the one it provides the service's names from; the endpoint persists across the source's
-restarts. The class is the recipe's, never the source's own claim. A service is listed while an
-instance runs; one whose SEND svcmgr cannot derive is logged and left out of the page.
+([Session Supervision § Stop Sources](../../../docs/session-supervision.md#stop-sources)). That
+endpoint is the service endpoint, or, for a recipe that sets
+[`stop_endpoint = yes`](service-definitions.md#stop_endpoint), the second, stop endpoint svcmgr
+creates for it, on which no name is published and whose RECV the instance receives in the last
+bootstrap slot. svcmgr derives each SEND (`cap_derive_badge`) from the original of that endpoint it
+holds for the service's life; the endpoint persists across the source's restarts. The class is the
+recipe's, never the source's own claim. A service is listed while an instance runs; one whose SEND
+svcmgr cannot derive is logged and left out of the page.
 
 The walk is in svcmgr's table order, from a slot cursor, as
 [`LIST_CANDIDATES`](#label-6-list_candidates)' is. A page holds at most

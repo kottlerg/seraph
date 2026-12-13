@@ -1175,10 +1175,13 @@ ends in a power-off instead. `cargo xtask test shutdown --cause reboot [--arch]`
 2. Boot the current sysroot once with a QMP socket. The fixture logs
    `reboot fixture: requesting REBOOT` and sends pwrmgr `REBOOT`. On x86_64 pwrmgr has acpid write
    the FADT's `RESET_VALUE` to its `RESET_REG` (acpid logs `resetting, RESET_REG=`); on riscv64 it
-   makes the SBI system reset call (cold reboot).
-3. QEMU runs with `-no-reboot`, so the reset ends it. The test passes on the fixture's line, on
-   x86_64 acpid's line, a QMP `SHUTDOWN` event whose reason is `guest-reset` (a power-off gives
-   `guest-shutdown`), and QEMU's own exit.
+   makes the SBI system reset call (cold reboot). Before the reset pwrmgr ends every session
+   through sessiond's `END_SESSIONS`.
+3. QEMU runs with `-no-reboot`, so the reset ends it. The test passes on the fixture's line,
+   sessiond's `every session ended for shutdown` line and then pwrmgr's `sessions ended: ` line
+   before the reset (on x86_64 before acpid's `resetting, RESET_REG=` line, which it requires too),
+   a QMP `SHUTDOWN` event whose reason is `guest-reset` (a power-off gives `guest-shutdown`), and
+   QEMU's own exit.
 4. Remove the recipe and repack the images in that layout again, whatever the outcome.
 
 See [xtask/README.md § The `shutdown` case](../xtask/README.md#the-shutdown-case) for the command.
@@ -1196,10 +1199,13 @@ hardware-reduced ACPI with no fixed power button) checks it host-side:
    terminal's READY line.
 2. Send QMP `system_powerdown`, which on q35 sets `PWRBTN_STS` in the PM1 event block and
    raises the SCI. acpid's event thread finds the press and logs `power button pressed`; pwrmgr,
-   waiting in acpid's `WAIT_EVENT`, logs `power button: shutting down` and powers off through
-   acpid's `SLEEP(5)` (acpid logs `sleep: entering S5, PM1a_CNT=`).
-3. The test passes on the three lines, a QMP `SHUTDOWN` event whose reason is `guest-shutdown`, and
-   QEMU's own exit.
+   waiting in acpid's `WAIT_EVENT`, logs `power button: shutting down`, ends every session through
+   sessiond's `END_SESSIONS` (sessiond logs `every session ended for shutdown`, pwrmgr
+   `sessions ended: `) and powers off through acpid's `SLEEP(5)` (acpid logs
+   `sleep: entering S5, PM1a_CNT=`).
+3. The test passes on those lines, awaited in order (acpid's press line and pwrmgr's `power button:
+   shutting down`, then sessiond's line, then pwrmgr's `sessions ended: `, then acpid's sleep
+   line), a QMP `SHUTDOWN` event whose reason is `guest-shutdown`, and QEMU's own exit.
 
 See [xtask/README.md § The `shutdown` case](../xtask/README.md#the-shutdown-case) for the
 command and [services/acpid/README.md](../services/acpid/README.md) § Events for the event path.
@@ -1929,26 +1935,28 @@ instance that finds the token `/data/crasher-boot/die-early`, which the data par
 removes it and dies before its bootstrap request (svctest's `svcmgr_boot_death` phase), and its
 one-shot role (`crasher-once.svc`, `restart = never`), whose death svcmgr logs and does not restart
 (svctest's `svcmgr_one_shot_death` phase); its bounded faults complete long before `svctest`'s
-terminal marker, so the kernel fault dump never clobbers it.
-The `memhog` fixture (`memhog.svc`, `restart = on_failure`, `oom_stop = yes`) is in the `ci` and
-`burn-in` sets: svctest's `oom_policy` phase has it fill memory until oomd stops it, and its
-`logd_reserve` phase has it fill memory while logd is killed and restarted. The `ci`, `burn-in` and
-`none` sets stage crashd, so the held-write path of that phase (a child's page fault crashd holds
-until oomd's stop frees memory), and the write part of the `memmgr_swap_commit` phase (a child's
-commitment past the draw room, served by memmgr's direct reclaim or held by crashd until write-out
-to swap opens memmgr's draw room, neither required), and the `memmgr_commit_lend` phase (the same
-commitment written with none of it resident at the floor, served by uncommitted chunks lent to the
-committed draws), run in each of them. The `stopsrc` fixture (`stopsrc.svc`, `restart
-= always`, `stop_source = program`) is in both sets: svctest's `svcmgr_stop_service` phase reads
-that svcmgr lists it, beside sessiond, as a stop source of the program class and that a job it
-started ends with it, and its `oom_policy` phase has it start a job that oomd stops before memhog.
-The `oom_policy` phase also opens an operator session whose leader, the `leader` fixture, runs
-`/system/tests/fixtures/programs/crashme oom-hold 512`, a job oomd stops before `stopsrc`'s, and
-svctest's `sessiond_operator` phase checks sessiond's operator interface; oomd is a default service,
-which every svctest boot stages, and every svctest boot stages sessiond's test recipe in place of
-its default one, which names the `leader` fixture (`/system/tests/fixtures/programs/leader`) as the
-session leader. The `reserve-creator` fixture (`reserve-creator.svc`, `reserve = yes`) is in both
-sets: svctest's `logd_reserve` phase has it make a `CREATE_FROM_FILE | CREATE_RESERVE` of
+terminal marker, so the kernel fault dump never clobbers it. The `memhog` fixture (`memhog.svc`,
+`restart = on_failure`, `oom_stop = yes`) is in the `ci` and `burn-in` sets: svctest's `oom_policy`
+phase has it fill memory until oomd stops it, and its `logd_reserve` phase has it fill memory while
+logd is killed and restarted. The `ci`, `burn-in` and `none` sets stage crashd, so the held-write
+path of that phase (a child's page fault crashd holds until oomd's stop frees memory), and the write
+part of the `memmgr_swap_commit` phase (a child's commitment past the draw room, served by memmgr's
+direct reclaim or held by crashd until write-out to swap opens memmgr's draw room, neither
+required), and the `memmgr_commit_lend` phase (the same commitment written with none of it resident
+at the floor, served by uncommitted chunks lent to the committed draws), run in each of them. The
+`stopsrc` fixture (`stopsrc.svc`, `restart = always`, `stop_source = program`) is in both sets:
+svctest's `svcmgr_stop_service` phase reads that svcmgr lists it, beside sessiond, as a stop source
+of the program class and that a job it started ends with it, and its `oom_policy` phase has it start
+a job that oomd stops before memhog. The `oom_policy` phase also opens an operator session whose
+leader, the `leader` fixture, runs `/system/tests/fixtures/programs/crashme oom-hold 512`, a job
+oomd stops before `stopsrc`'s, and svctest's `sessiond_operator` phase checks sessiond's operator
+interface, its gates' refusals of a label its endpoint does not serve and of a missing right
+(`END_SESSIONS` among them), its stop endpoint answering `LIST_CANDIDATES` while a held
+`REGISTER_INTERFACE` waits, and 20 sessions at once; oomd is a default service, which every svctest
+boot stages, and every svctest boot stages sessiond's test recipe in place of its default one, which
+names the `leader` fixture (`/system/tests/fixtures/programs/leader`) as the session leader. The
+`reserve-creator` fixture (`reserve-creator.svc`, `reserve = yes`) is in both sets: svctest's
+`logd_reserve` phase has it make a `CREATE_FROM_FILE | CREATE_RESERVE` of
 `/system/tests/fixtures/programs/spawn-target` while memhog holds memory critical, which must
 succeed, and of a copy of it renamed into place on `/data`. The build installs 128 empty files under
 `/system/tests/fixtures/cold-names/` on the root volume of every image that holds the test features

@@ -83,6 +83,17 @@ after its writes ([acpid § Power requests](../acpid/README.md#power-requests)),
 so a power-off the platform does not act on fails about 11 s after it was
 issued, and a reboot about one second after.
 
+Before logd's flush on `SHUTDOWN`, `REBOOT` and the x86-64 power button, pwrmgr calls sessiond's
+`END_SESSIONS` (`sessiond_labels::END_SESSIONS`, label 7, no data word, no cap) through its
+`sessiond.shutdown` seed, bounded by `sessiond_labels::SHUTDOWN_GRACE_CEILING_MS` (2000 ms), and
+goes on whether or not sessiond answered. sessiond then refuses every `OPEN_SESSION` with
+`SHUTTING_DOWN` (8), destroys every session's leader at once (procmgr destroys every process below
+it and posts its relay), logs `every session ended for shutdown (<n> ended)` and replies `SUCCESS`
+with `data[0]` the number ended. pwrmgr logs `sessions ended: <n>` on that reply when it comes
+within the ceiling, before it waits on logd's flush, or `sessions not ended, ...` at warn
+otherwise. An image without sessiond leaves the seed absent and pwrmgr skips the step; the
+core-death power-off does not take it.
+
 Before it acts on `SHUTDOWN`, `REBOOT` or the power button, pwrmgr waits on logd's flush barrier
 (`log_labels::LOG_FLUSH`, with the `ORDERLY` flag in `data[1]` for an orderly end, through its
 `logd.flush` seed; [logd IPC interface § Flush
@@ -162,13 +173,15 @@ its power-off is armed, and checks the power-off
    `pwrmgr.deny`, a no-right twin. The endpoint persists across restarts.
    Both behaviours are specified in
    [`provides`](../svcmgr/docs/service-definitions.md#provides).
-2. `seed = devmgr.shutdown acpid.power logd.flush` delivers, per
+2. `seed = devmgr.shutdown acpid.power logd.flush sessiond.shutdown` delivers, per
    [`seed`](../svcmgr/docs/service-definitions.md#seed), a `REGISTRY_QUERY_AUTHORITY |
    SHUTDOWN_DEVICE_AUTHORITY`-badged SEND on devmgr's registry as bootstrap `cap[1]`, and the
    `POWER_AUTHORITY`-badged SEND on acpid's endpoint as `cap[2]`, and the
    `LOG_FLUSH_AUTHORITY`-badged SEND on logd's master log endpoint as `cap[3]`, the flush barrier
-   pwrmgr waits on before every power-off and reset; pwrmgr is the only recipe seeding the first
-   two. RISC-V uses the first and x86-64 the second (see Responsibilities). svcmgr
+   pwrmgr waits on before every power-off and reset, and the SEND on sessiond's service endpoint
+   carrying `sessiond_labels::SHUTDOWN_AUTHORITY` (right 1) as `cap[4]`, for `END_SESSIONS`, which
+   pwrmgr alone seeds; pwrmgr is the only recipe seeding the first two. RISC-V uses the first and
+   x86-64 the second (see Responsibilities). svcmgr
    publishes `acpid.power` once acpid has launched, and launches acpid before pwrmgr because
    pwrmgr seeds it ([Reconciliation](../svcmgr/docs/service-definitions.md#reconciliation)).
 3. Consumers permitted to power the platform off seed `pwrmgr.shutdown`
@@ -186,7 +199,7 @@ its power-off is armed, and checks the power-off
 4. svcmgr creates pwrmgr, the recognised shutdown actuator, pinned, and serves
    it a RECV-only derivation of the core-death queue, which the death
    observers of svcmgr's, memmgr's and procmgr's main threads and address
-   spaces post to, as bootstrap `cap[4]`, on its first launch and on every
+   spaces post to, as bootstrap `cap[5]`, on its first launch and on every
    restart
    ([`shutdown_actuator`](../svcmgr/docs/service-definitions.md#shutdown_actuator)).
    The queue is svcmgr's, so its death observers outlive every pwrmgr

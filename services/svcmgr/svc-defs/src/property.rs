@@ -277,9 +277,9 @@ fn definition_holds(service: &str, def: &Definition)
 /// none repeated, with no whitespace.
 fn grants_reading(class: &str, value: &[u8]) -> Result<Rights, GrantsRefusal>
 {
-    if value.is_empty() || value.iter().any(u8::is_ascii_whitespace)
+    for &byte in value
     {
-        return Err(GrantsRefusal::Form);
+        grants_byte_reading(byte)?;
     }
     let mut pieces = value.split(|&b| b == b'+');
     grants_kind_reading(pieces.next().unwrap_or_default())?;
@@ -289,6 +289,18 @@ fn grants_reading(class: &str, value: &[u8]) -> Result<Rights, GrantsRefusal>
         held = grants_step_reading(class, held, piece)?;
     }
     Rights::from_raw(held).ok_or(GrantsRefusal::Form)
+}
+
+/// What the byte `byte` of a `grants` value reads as, read apart from
+/// `class::grants_byte`: the refusal of an ASCII whitespace byte: a space, a
+/// tab, a line feed, a form feed or a carriage return.
+fn grants_byte_reading(byte: u8) -> Result<(), GrantsRefusal>
+{
+    match byte
+    {
+        b' ' | b'\t' | b'\n' | 0x0c | b'\r' => Err(GrantsRefusal::Form),
+        _ => Ok(()),
+    }
 }
 
 /// What the first piece `piece` of a `grants` value reads as, read apart from
@@ -339,6 +351,17 @@ fn grants_step_reading(class: &str, held: u16, piece: &[u8]) -> Result<u16, Gran
     Ok(held | right.right.raw())
 }
 
+/// `class::grants_byte` reads the byte `byte` of a `grants` value as
+/// [`grants_byte_reading`] does.
+pub(crate) fn grants_byte_holds(byte: u8)
+{
+    assert_eq!(
+        class::grants_byte(byte),
+        grants_byte_reading(byte),
+        "a grants byte misread"
+    );
+}
+
 /// `class::grants_kind` reads the first piece `piece` of a `grants` value as
 /// [`grants_kind_reading`] does.
 pub(crate) fn grants_kind_holds(piece: &[u8])
@@ -376,9 +399,10 @@ pub(crate) fn grants_step_holds(class: &str, held: Rights, piece: &[u8])
 /// `class::parse_grants` reads the `grants` value `value` of a class file
 /// of class `class` as [`grants_reading`] does: the same rights or the same
 /// refusal; and the rights it takes are within those devmgr mints a class with
-/// (`ipc::devmgr_labels::CLASS_RIGHTS`). Each piece the value is split into at
-/// `+` is read as [`grants_kind_holds`] and [`grants_step_holds`] state, the
-/// checks the Kani proofs make of every short piece.
+/// (`ipc::devmgr_labels::CLASS_RIGHTS`). Each byte of the value is read as
+/// [`grants_byte_holds`] states, and each piece it is split into at `+` as
+/// [`grants_kind_holds`] and [`grants_step_holds`] state, the checks the Kani
+/// proofs make of every byte and every short piece.
 pub(crate) fn grants_holds(class: &str, value: &[u8])
 {
     let got = class::parse_grants(class::class_rights(class), value);
@@ -389,6 +413,10 @@ pub(crate) fn grants_holds(class: &str, value: &[u8])
             ipc::devmgr_labels::CLASS_RIGHTS.contains(rights),
             "a grant outside the class rights"
         );
+    }
+    for &byte in value
+    {
+        grants_byte_holds(byte);
     }
     let mut pieces = value.split(|&b| b == b'+');
     let kind = pieces.next().unwrap_or_default();

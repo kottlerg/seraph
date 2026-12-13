@@ -279,14 +279,12 @@ impl GrantsRefusal
 ///
 /// # Errors
 ///
-/// The [`GrantsRefusal`] of the first rule the value breaks, in the order
-/// the variants list them, piece by piece.
+/// The [`GrantsRefusal`] of the first rule the value breaks: a byte
+/// [`grants_byte`] refuses, then the first piece's refusal, then each later
+/// piece's, in the order the variants list them.
 pub fn parse_grants(rights: &[ClassRight], value: &[u8]) -> Result<Rights, GrantsRefusal>
 {
-    if value.is_empty() || value.iter().any(u8::is_ascii_whitespace)
-    {
-        return Err(GrantsRefusal::Form);
-    }
+    value.iter().copied().try_for_each(grants_byte)?;
     let mut pieces = value.split(|&b| b == b'+');
     grants_kind(pieces.next().unwrap_or_default())?;
     let mut held = Rights::NONE;
@@ -295,6 +293,21 @@ pub fn parse_grants(rights: &[ClassRight], value: &[u8]) -> Result<Rights, Grant
         held = grants_step(rights, held, piece)?;
     }
     Ok(held)
+}
+
+/// Whether `byte` may stand in a `grants` value: any byte but ASCII
+/// whitespace.
+///
+/// # Errors
+///
+/// [`GrantsRefusal::Form`] for an ASCII whitespace byte.
+pub fn grants_byte(byte: u8) -> Result<(), GrantsRefusal>
+{
+    if byte.is_ascii_whitespace()
+    {
+        return Err(GrantsRefusal::Form);
+    }
+    Ok(())
 }
 
 /// Whether `piece`, the first piece of a `grants` value, names
@@ -365,15 +378,18 @@ fn is_number(piece: &[u8]) -> bool
 
 /// Bounded proofs of the class-file parser's contract (`crate::property`,
 /// docs/testing.md § Bounded verification, Parser proofs): the `grants`
-/// value, the one value the parser decodes, is read by its steps, its first
-/// piece by [`grants_kind`] and each later piece by [`grants_step`], and each
-/// step is read exactly, with the rights the property's own reading gives,
-/// each within the class's row and within `ipc::devmgr_labels::CLASS_RIGHTS`,
-/// or the same refusal, on every piece up to the bounds below. What lies
-/// outside them is the split of the value at `+` and its empty-value and
-/// whitespace refusals in [`parse_grants`], the line grammar
+/// value, the one value the parser decodes, is read by its steps, each of its
+/// bytes by [`grants_byte`], then its first piece by [`grants_kind`] and each
+/// later piece by [`grants_step`] from no rights, which lie within the class's
+/// row and within `ipc::devmgr_labels::CLASS_RIGHTS`. Each step is read
+/// exactly, with the result the property's own reading gives: every byte, and
+/// every piece up to the bounds below from any rights, the rights it gives
+/// within the class's row and within `ipc::devmgr_labels::CLASS_RIGHTS` when
+/// those it starts from are. What lies outside them is the loop over the
+/// value's bytes, its split at `+` and the loop over the pieces, which drive
+/// the steps, in [`parse_grants`], and the line grammar
 /// (`svc_grammar::entries`), the key dispatch, the class name check and the
-/// pick of the class's row in [`parse_class`]; the fuzz target
+/// pick of the class's row in [`parse_class`], which feed it; the fuzz target
 /// `svcmgr-defs`, the replay of the checked-in inputs and the unit tests
 /// check them, the whole value against the property's own reading.
 #[cfg(kani)]
@@ -382,6 +398,14 @@ mod proofs
     use ipc::badge::Rights;
 
     use crate::property;
+
+    /// Every byte is read exactly: ASCII whitespace refused, any other byte
+    /// taken. A byte has no loop to unwind.
+    #[kani::proof]
+    fn every_grants_byte_is_read_exactly()
+    {
+        property::grants_byte_holds(kani::any());
+    }
 
     /// Every first piece of at most 8 bytes is read exactly: 8 bytes hold the
     /// empty piece, `client` (6 bytes) and every name that differs from it in

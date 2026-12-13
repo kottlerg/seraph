@@ -18,9 +18,9 @@ name without `.class`), and each provider's `provides` names like `pwrmgr.shutdo
 / `timed`) into the registry
 itself — from the source caps init endows it with at handover, and from each provider's launch.
 Consumers resolve any name through their `.svc` `seed = ...` line at launch time, and the public
-names (`svcmgr`, `timed`, and in a test image `pwrmgr.deny` and `acpid.deny`) also via
-`QUERY_ENDPOINT`; a name whose cap
-carries authority is seed-only, so `QUERY_ENDPOINT` answers it `UNKNOWN_NAME`. `QUERY_ENDPOINT`
+names (`svcmgr`, `timed`, and in an svctest image or a test image `pwrmgr.deny` and `acpid.deny`)
+also via `QUERY_ENDPOINT`; a name whose cap carries authority is seed-only, so `QUERY_ENDPOINT`
+answers it `UNKNOWN_NAME`. `QUERY_ENDPOINT`
 never yields `GRANT`; a seed is `SEND` except `devmgr.bind`, `memmgr.swap`, `logd.query`,
 `logd.follow`, `svcmgr.grant` and each `:grant` name (`sessiond.operator`, `crashd.core`), which are
 `SEND|GRANT`. The endowment and registry wire
@@ -281,9 +281,9 @@ column). The handover endowment and
 | `logd.control` | svcmgr (minted from the reserved master-log source) | `LOG_CONTROL_AUTHORITY`-badged (bit 61) SEND on the master log endpoint: logd's `SINK_LIST` and `SINK_SET` ([logd IPC interface](../logd/docs/ipc-interface.md) § Sink control; seeded by svctest, and by usertest for the log tester, which passes it to `/programs/log`) | no |
 | `logd.flush` | svcmgr (minted from the reserved master-log source) | `LOG_FLUSH_AUTHORITY`-badged SEND on the master log endpoint: logd's `LOG_FLUSH` barrier ([logd IPC interface](../logd/docs/ipc-interface.md) § Flush barrier; seeded by pwrmgr, which waits on it before a power-off or reset, acpid, which waits on it before the register write of one, crashd, which waits on it before it declines a fault, and svctest) | no |
 | `pwrmgr.shutdown` | svcmgr (`pwrmgr.svc` [provider](docs/service-definitions.md)) | `SHUTDOWN_AUTHORITY`-badged SEND on pwrmgr's service endpoint | no |
-| `pwrmgr.deny` | svcmgr (the test `pwrmgr.svc` [provider](docs/service-definitions.md), test images only) | no-authority SEND on pwrmgr's service endpoint (negative-test twin) | yes |
+| `pwrmgr.deny` | svcmgr (the test `pwrmgr.svc` [provider](docs/service-definitions.md), svctest images and test images only) | no-authority SEND on pwrmgr's service endpoint (negative-test twin) | yes |
 | `acpid.power` | svcmgr (`acpid.svc` [provider](docs/service-definitions.md)) | `POWER_AUTHORITY`-badged SEND on acpid's service endpoint, gating `SLEEP`, `RESET` and `WAIT_EVENT` (seeded by pwrmgr only) | no |
-| `acpid.deny` | svcmgr (the test `acpid.svc` [provider](docs/service-definitions.md), test images only) | no-authority SEND on acpid's service endpoint (negative-test twin) | yes |
+| `acpid.deny` | svcmgr (the test `acpid.svc` [provider](docs/service-definitions.md), svctest images and test images only) | no-authority SEND on acpid's service endpoint (negative-test twin) | yes |
 | `timed` | svcmgr (`timed.svc` [provider](docs/service-definitions.md)) | SEND on timed's service endpoint | yes |
 
 Centralised name constants live in `ipc::published_names`.

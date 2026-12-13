@@ -4,11 +4,11 @@
 # svcmgr create pwrmgr's service endpoint, serve its RECV as bootstrap
 # cap[0], and publish a SEND on it, pwrmgr.shutdown:auth, SHUTDOWN_AUTHORITY-
 # tokened (1 << 63), for consumers permitted to power the platform off;
-# seed-only, so only recipes that seed it hold it. The test images stage
-# tests/pwrmgr.svc over this recipe, which also publishes pwrmgr.deny:deny, a
-# no-authority twin (sentinel token 1) that the SHUTDOWN/REBOOT gate rejects,
-# for svctest and the hello tester to assert the deny path; the default image
-# publishes no such name.
+# seed-only, so only recipes that seed it hold it. The svctest and test images
+# stage tests/pwrmgr.svc over this recipe, which also publishes
+# pwrmgr.deny:deny, a no-authority twin (sentinel token 1) that the
+# SHUTDOWN/REBOOT gate rejects, for svctest and the hello tester to assert the
+# deny path; the default image publishes no such name.
 # `seed = devmgr.shutdown acpid.power logd.flush` delivers cap[1] to cap[3]:
 #   * devmgr.shutdown — the REGISTRY_QUERY_AUTHORITY |
 #     SHUTDOWN_DEVICE_AUTHORITY-tokened SEND on devmgr's registry; on

@@ -193,8 +193,9 @@ well-known names it owns into its own registry
 endowed sources) and
 installs devmgr's `/system/services/drivers/` cap via
 `devmgr_labels::SET_DRIVERS_DIR`.
-The provider names (`timed`, `pwrmgr.shutdown`, `acpid.power`, and, in a test image only,
-`pwrmgr.deny` and `acpid.deny`) are published by svcmgr's provider path on each provider's launch.
+The provider names (`timed`, `pwrmgr.shutdown`, `acpid.power`, and, only in an image that stages
+pwrmgr's and acpid's test recipes, an svctest image or a test image, `pwrmgr.deny` and
+`acpid.deny`) are published by svcmgr's provider path on each provider's launch.
 Recipes for all svcmgr-supervised services live on disk at
 `/system/config/svcmgr/services/<name>.svc`, not on the wire — see
 [`services/svcmgr/docs/service-definitions.md`](../services/svcmgr/docs/service-definitions.md).

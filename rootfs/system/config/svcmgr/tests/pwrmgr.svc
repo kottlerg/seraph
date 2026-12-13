@@ -1,4 +1,4 @@
-# /system/config/svcmgr/tests/pwrmgr.svc — pwrmgr with pwrmgr.deny, for test images.
+# /system/config/svcmgr/tests/pwrmgr.svc — pwrmgr with pwrmgr.deny, for svctest and test images.
 #
 # Recipe lives under /system/config/svcmgr/tests/, which svcmgr does NOT scan.
 # `cargo xtask mkdisk --svctest <set>` stages it over

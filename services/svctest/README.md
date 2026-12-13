@@ -46,7 +46,7 @@ services/svctest/
     ├── ipc_util/
     │   ├── mod.rs             # Raw-IPC helpers shared across phase modules
     │   ├── fs.rs              # `FS_*` wire transactions
-    │   ├── ns.rs              # `NS_LOOKUP`, `NS_STAT`, `NS_READDIR`
+    │   ├── ns.rs              # `NS_LOOKUP`, `NS_FORWARD`, `NS_STAT`, `NS_READDIR`
     │   └── time.rs            # Wall-clock conversion helpers
     └── phases/
         ├── mod.rs             # Ordered phase registry; one module per surface under test
